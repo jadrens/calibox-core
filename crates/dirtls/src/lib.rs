@@ -49,6 +49,7 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 #[derive(Clone)]
 pub struct Outbound {
+    resolver: Option<Arc<calibox_transport::net::HostResolver>>,
     dialer: Option<calibox_transport::Dialer>,
     server: String,
     port: u16,
@@ -381,11 +382,20 @@ impl Outbound {
         self
     }
 
-    #[cfg(target_os = "linux")]
+    pub fn with_resolver(
+        mut self,
+        resolver: Option<Arc<calibox_transport::net::HostResolver>>,
+    ) -> Self {
+        self.resolver = resolver;
+        self
+    }
+
     async fn dial_tcp(&self) -> Result<TcpStream> {
-        let socket =
-            calibox_transport::net::connect_with_tfo((self.server.as_str(), self.port), self.tfo)
+        let addresses =
+            calibox_transport::net::resolve_host(&self.server, self.port, self.resolver.as_deref())
                 .await?;
+        let socket =
+            calibox_transport::net::connect_with_tfo(addresses.as_slice(), self.tfo).await?;
         socket.set_nodelay(true)?;
         Ok(socket)
     }
@@ -643,11 +653,7 @@ impl Outbound {
         if let Some(dialer) = &self.dialer {
             return dialer.tcp(&self.server, self.port).await;
         }
-        let socket =
-            calibox_transport::net::connect_with_tfo((self.server.as_str(), self.port), self.tfo)
-                .await?;
-        socket.set_nodelay(true)?;
-        Ok(Box::new(socket))
+        Ok(Box::new(self.dial_tcp().await?))
     }
     async fn fallback(&self, socket: Stream, tcp: Option<&Flow>) -> Result<vless::VlessStream> {
         let conn = Connection::Client(RealityClientConnection::with_fingerprint(

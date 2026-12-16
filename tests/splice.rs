@@ -2,10 +2,18 @@
 //! the per-node dialer wrapper, up to the raw-socket VLESS outbound.
 #![cfg(target_os = "linux")]
 use anyhow::{Result, ensure};
-use std::{net::SocketAddr, process::Stdio, time::Duration};
+use hickory_proto::{
+    op::{Message, MessageType},
+    rr::{RData, Record, RecordType, rdata::A},
+};
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    process::Stdio,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpStream, UdpSocket},
     process::Command,
     time::timeout,
 };
@@ -40,6 +48,8 @@ async fn socks5_connect_reaches_raw_vless_relay_and_api_close_cancels_it() -> Re
     let socks = TcpListener::bind("127.0.0.1:0").await?;
     let api_listener = TcpListener::bind("127.0.0.1:0").await?;
     let server = TcpListener::bind("127.0.0.1:0").await?;
+    let dns = UdpSocket::bind("127.0.0.1:0").await?;
+    let dns_addr = dns.local_addr()?;
     let socks_addr = socks.local_addr()?;
     let controller = api_listener.local_addr()?;
     drop((socks, api_listener));
@@ -53,6 +63,8 @@ async fn socks5_connect_reaches_raw_vless_relay_and_api_close_cancels_it() -> Re
 external-controller: {controller}
 dns:
   enable: false
+  ipv6: false
+  proxy-server-nameserver: ['udp://{dns_addr}']
 inbounds:
   - name: local
     type: socks5
@@ -60,7 +72,7 @@ inbounds:
 outbounds:
   - name: v
     type: vless
-    server: 127.0.0.1
+    server: edge.invalid
     port: {}
     uuid: 6ba7b810-9dad-11d1-80b4-00c04fd430c8
     server-name: example.com
@@ -111,6 +123,22 @@ route:
     assert_eq!(app.read_u16().await?, 0x0500);
     app.write_all(&[5, 1, 0, 1, 198, 51, 100, 7, 1, 187])
         .await?;
+
+    // Only the configured proxy DNS can resolve the VLESS server address.
+    let mut packet = [0; 1500];
+    let (len, peer) = timeout(WAIT, dns.recv_from(&mut packet)).await??;
+    let mut answer = Message::from_vec(&packet[..len])?;
+    let query = answer.queries()[0].clone();
+    assert_eq!(query.name().to_ascii(), "edge.invalid.");
+    assert_eq!(query.query_type(), RecordType::A);
+    answer
+        .set_message_type(MessageType::Response)
+        .add_answer(Record::from_rdata(
+            query.name().clone(),
+            60,
+            RData::A(A(Ipv4Addr::LOCALHOST)),
+        ));
+    dns.send_to(&answer.to_vec()?, peer).await?;
 
     // The node dials before the client sees the SOCKS5 success reply.
     let (mut upstream, _) = timeout(WAIT, server.accept()).await??;
