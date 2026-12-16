@@ -18,11 +18,13 @@ pub const VERSION_TLS_1_2_MAJOR: u8 = 0x03;
 pub const VERSION_TLS_1_2_MINOR: u8 = 0x03;
 
 // TLS 1.3 handshake message types
+pub const HANDSHAKE_TYPE_NEW_SESSION_TICKET: u8 = 4;
 pub const HANDSHAKE_TYPE_SERVER_HELLO: u8 = 2;
 pub const HANDSHAKE_TYPE_ENCRYPTED_EXTENSIONS: u8 = 8;
 pub const HANDSHAKE_TYPE_CERTIFICATE: u8 = 11;
 pub const HANDSHAKE_TYPE_CERTIFICATE_VERIFY: u8 = 15;
 pub const HANDSHAKE_TYPE_FINISHED: u8 = 20;
+pub const HANDSHAKE_TYPE_KEY_UPDATE: u8 = 24;
 
 // TLS 1.3 record size limits per RFC 8446
 //

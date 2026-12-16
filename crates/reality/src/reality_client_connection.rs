@@ -11,8 +11,9 @@ use super::common::{
     ALERT_DESC_CLOSE_NOTIFY, ALERT_LEVEL_WARNING, CIPHERTEXT_READ_BUF_CAPACITY, CONTENT_TYPE_ALERT,
     CONTENT_TYPE_APPLICATION_DATA, CONTENT_TYPE_CHANGE_CIPHER_SPEC, CONTENT_TYPE_HANDSHAKE,
     HANDSHAKE_TYPE_CERTIFICATE, HANDSHAKE_TYPE_CERTIFICATE_VERIFY,
-    HANDSHAKE_TYPE_ENCRYPTED_EXTENSIONS, HANDSHAKE_TYPE_FINISHED, MAX_TLS_PLAINTEXT_LEN,
-    PLAINTEXT_READ_BUF_CAPACITY, TLS_MAX_RECORD_SIZE, TLS_RECORD_HEADER_SIZE,
+    HANDSHAKE_TYPE_ENCRYPTED_EXTENSIONS, HANDSHAKE_TYPE_FINISHED, HANDSHAKE_TYPE_KEY_UPDATE,
+    HANDSHAKE_TYPE_NEW_SESSION_TICKET, MAX_TLS_PLAINTEXT_LEN, PLAINTEXT_READ_BUF_CAPACITY,
+    TLS_MAX_RECORD_SIZE, TLS_RECORD_HEADER_SIZE,
 };
 use super::reality_aead::{AeadKey, decrypt_handshake_message};
 use super::reality_auth::{derive_auth_key, encrypt_session_id, perform_ecdh};
@@ -131,6 +132,7 @@ pub struct RealityClientConnection {
     ciphertext_write_buf: Vec<u8>,    // Outgoing encrypted TLS records
     plaintext_read_buf: SlideBuffer,  // Decrypted application data
     plaintext_write_buf: Vec<u8>,     // Application data to encrypt
+    post_handshake_buf: Vec<u8>,      // Reassembly buffer for post-handshake 0x16 records
 
     // Connection state flags (mirrors rustls patterns)
     received_close_notify: bool,        // Peer sent close_notify alert
@@ -160,6 +162,7 @@ impl RealityClientConnection {
             ciphertext_write_buf: Vec::new(),
             plaintext_read_buf: SlideBuffer::new(PLAINTEXT_READ_BUF_CAPACITY),
             plaintext_write_buf: Vec::new(),
+            post_handshake_buf: Vec::new(),
             received_close_notify: false,
             fatal_error: None,
         }
@@ -820,7 +823,7 @@ impl RealityClientConnection {
     fn process_application_data(&mut self) -> io::Result<()> {
         let (app_read_key, app_read_iv) = match (&self.app_read_key, &self.app_read_iv) {
             (Some(key), Some(iv)) => (key, iv),
-            _ => unreachable!(), // Wrong state
+            _ => return Err(io::Error::other("missing application read keys")),
         };
 
         while self.ciphertext_read_buf.len() >= TLS_RECORD_HEADER_SIZE {
@@ -845,9 +848,18 @@ impl RealityClientConnection {
 
             match content_type {
                 CONTENT_TYPE_APPLICATION_DATA => {
+                    if !self.post_handshake_buf.is_empty() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "interleaved application data during post-handshake message",
+                        ));
+                    }
                     // Compact plaintext buffer if needed before extending
                     self.plaintext_read_buf.maybe_compact(4096);
                     self.plaintext_read_buf.extend_from_slice(plaintext);
+                }
+                CONTENT_TYPE_HANDSHAKE => {
+                    Self::consume_post_handshake_record(&mut self.post_handshake_buf, plaintext)?;
                 }
                 CONTENT_TYPE_ALERT => {
                     // Parse alert: level (1 byte) + description (1 byte)
@@ -857,6 +869,7 @@ impl RealityClientConnection {
 
                         if alert_desc == ALERT_DESC_CLOSE_NOTIFY {
                             self.received_close_notify = true;
+                            self.ciphertext_read_buf.consume(total_record_len);
                             // Per RFC 8446: "Any data received after a closure alert
                             // has been received MUST be ignored."
                             return Ok(());
@@ -870,18 +883,80 @@ impl RealityClientConnection {
                         }
                     }
                 }
-                // CONTENT_TYPE_HANDSHAKE is invalid after handshake complete
-                // strip_content_type() validates and returns error for invalid types
-                _ => unreachable!(
-                    "strip_content_type validates content type; unexpected: 0x{:02x}",
-                    content_type
-                ),
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "unexpected post-handshake content type: 0x{:02x}",
+                            content_type
+                        ),
+                    ));
+                }
             }
 
             // Consume the processed record from the buffer (after plaintext borrow ends)
             self.ciphertext_read_buf.consume(total_record_len);
         }
 
+        Ok(())
+    }
+
+    fn consume_post_handshake_record(buf: &mut Vec<u8>, plaintext: &[u8]) -> io::Result<()> {
+        if plaintext.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "empty post-handshake handshake record",
+            ));
+        }
+        if buf.len().saturating_add(plaintext.len()) > MAX_HANDSHAKE_PLAINTEXT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "post-handshake message exceeds maximum size",
+            ));
+        }
+        buf.extend_from_slice(plaintext);
+
+        while buf.len() >= 4 {
+            let msg_type = buf[0];
+            let msg_len = ((buf[1] as usize) << 16) | ((buf[2] as usize) << 8) | (buf[3] as usize);
+            match msg_type {
+                HANDSHAKE_TYPE_NEW_SESSION_TICKET => {
+                    if 4 + msg_len > MAX_HANDSHAKE_PLAINTEXT {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "NewSessionTicket exceeds maximum size",
+                        ));
+                    }
+                    if buf.len() < 4 + msg_len {
+                        break;
+                    }
+                    // REALITY does not resume tickets; drain ignored NewSessionTicket messages.
+                    buf.drain(..4 + msg_len);
+                }
+                HANDSHAKE_TYPE_KEY_UPDATE => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unsupported post-handshake KeyUpdate",
+                    ));
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "unexpected post-handshake handshake type: 0x{:02x}",
+                            msg_type
+                        ),
+                    ));
+                }
+            }
+        }
+
+        if !buf.is_empty() && buf.len() < 4 && buf[0] != HANDSHAKE_TYPE_NEW_SESSION_TICKET {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected post-handshake handshake type: 0x{:02x}", buf[0]),
+            ));
+        }
         Ok(())
     }
 
@@ -995,5 +1070,15 @@ impl RealityClientConnection {
         // Encrypt close_notify alert using RecordEncryptor
         let mut encryptor = RecordEncryptor::new(app_write_key, app_write_iv, &mut self.write_seq);
         let _ = encryptor.encrypt_close_notify(&mut self.ciphertext_write_buf);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_handshake_for_test(&mut self, data: &[u8]) -> io::Result<()> {
+        let (app_write_key, app_write_iv) = match (&self.app_write_key, &self.app_write_iv) {
+            (Some(key), Some(iv)) => (key, iv),
+            _ => return Err(io::Error::other("missing application write keys")),
+        };
+        let mut encryptor = RecordEncryptor::new(app_write_key, app_write_iv, &mut self.write_seq);
+        encryptor.encrypt_handshake(data, &mut self.ciphertext_write_buf)
     }
 }

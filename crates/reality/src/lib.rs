@@ -14,6 +14,8 @@ pub mod in_place;
 mod in_place_tests;
 #[cfg(test)]
 mod mldsa65_tests;
+#[cfg(test)]
+mod post_handshake_tests;
 mod reality_aead;
 mod reality_auth;
 mod reality_certificate;

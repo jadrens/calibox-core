@@ -890,7 +890,7 @@ impl RealityServerConnection {
         // Check if we have application keys
         let (app_read_key, app_read_iv) = match (&self.app_read_key, &self.app_read_iv) {
             (Some(key), Some(iv)) => (key, iv),
-            _ => unreachable!(), // Wrong state
+            _ => return Err(io::Error::other("missing application read keys")),
         };
 
         // Process all complete TLS records in the buffer
@@ -930,6 +930,7 @@ impl RealityServerConnection {
 
                         if alert_desc == ALERT_DESC_CLOSE_NOTIFY {
                             self.received_close_notify = true;
+                            self.ciphertext_read_buf.consume(total_record_len);
                             // Per RFC 8446: "Any data received after a closure alert
                             // has been received MUST be ignored."
                             return Ok(());
@@ -943,12 +944,21 @@ impl RealityServerConnection {
                         }
                     }
                 }
-                // CONTENT_TYPE_HANDSHAKE is invalid after handshake complete
-                // strip_content_type() validates and returns error for invalid types
-                _ => unreachable!(
-                    "strip_content_type validates content type; unexpected: 0x{:02x}",
-                    content_type
-                ),
+                CONTENT_TYPE_HANDSHAKE => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected post-handshake handshake record from client",
+                    ));
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "unexpected post-handshake content type: 0x{:02x}",
+                            content_type
+                        ),
+                    ));
+                }
             }
 
             // Consume the processed record from the buffer (after plaintext borrow ends)
@@ -1070,5 +1080,15 @@ impl RealityServerConnection {
         // Encrypt close_notify alert using RecordEncryptor
         let mut encryptor = RecordEncryptor::new(app_write_key, app_write_iv, &mut self.write_seq);
         let _ = encryptor.encrypt_close_notify(&mut self.ciphertext_write_buf);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_handshake_for_test(&mut self, data: &[u8]) -> io::Result<()> {
+        let (app_write_key, app_write_iv) = match (&self.app_write_key, &self.app_write_iv) {
+            (Some(key), Some(iv)) => (key, iv),
+            _ => return Err(io::Error::other("missing application write keys")),
+        };
+        let mut encryptor = RecordEncryptor::new(app_write_key, app_write_iv, &mut self.write_seq);
+        encryptor.encrypt_handshake(data, &mut self.ciphertext_write_buf)
     }
 }

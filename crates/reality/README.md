@@ -28,6 +28,11 @@ REALITY 客户端与服务端的 TLS 1.3 记录层和握手，改编自 shoes 0.
 
 `RealityClientConnection::new`、`with_hybrid` 与 `with_fingerprint(config, hybrid, Fingerprint::Chrome)` 默认按 uTLS `HelloChrome_155` / `HelloChrome_Auto`（`Chrome 155.0.8059.40` macOS）生成 ClientHello：包含套件表、GREASE 与首尾 GREASE 扩展、随机排列的 17 个中间扩展、ML-DSA（0x0904–0x0906）签名算法、28 个 Chrome Root Store `trust_anchors`（0xca34）、新版 ALPS（0x44cd）与 GREASE ECH（0xfe0d，含新 X25519 密钥与 144/176/208/240 字节随机负载），首条记录版本为 0x0301。`Fingerprint::parse` 只接受 `chrome`。
 
+## 握手后 `0x16` 记录处理
+
+- `RealityClientConnection`：握手完成后收到服务端加密的 `CONTENT_TYPE_HANDSHAKE`（`0x16`）记录时，按 TLS 1.3 握手消息头分片/粘连重组，安全消费并忽略 `NewSessionTicket`（`0x04`，兼容 Xray v26 等服务端），对未支持的 `KeyUpdate`（`0x18`）或其他握手类型以及跨不完整消息穿插的 `ApplicationData` 返回 `InvalidData` 错误（不再 `unreachable!()` panic）。
+- `RealityServerConnection`：握手完成后拒绝客户端发来的任何 `0x16` 记录并返回 `InvalidData`（不再触发可被已认证客户端利用的 `unreachable!()` panic）。
+
 ## 测试
 
 `cargo test -p calibox-reality`：76 项。`hybrid_tests` 4 项；`in_place_tests` 4 项（3 种套件 × 2 种份额组的握手与 ServerHello 字段、密钥对共享密钥/盐/ClientHello 的绑定、HRR/截断/改 session ID/改份额/改密文/错误 Finished 的拒绝、不可用的 ClientHello）；`fingerprint_tests` 4 项（Chrome 155 布局与默认构造逐字段、关闭混合组、与服务端及原地升级握手、不支持的名称）；`mldsa65_tests` 4 项（Go 1.27 `crypto/mldsa` FIPS 204 公钥向量、`Extensions[0]` OID `0.0` 编码与篡改拒绝、ML-DSA-65 握手互通与兼容性、客户端版本上下界检查）。
