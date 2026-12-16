@@ -31,6 +31,8 @@ security:
 - 出站可填 `xudp-reuse-mode`：`source`（默认）或 `multi-session`。开启 `multi-session` 时可填 `xudp-max-sessions`（`1..=65535`，默认 `16`）限定单条底层 VLESS Mux 隧道复用的最大并发会话数；`source` 模式下不允许设置 `xudp-max-sessions`。
 - 入站与出站分别设置 `tfo`，默认关闭。Linux、Android 可启用，内核需要支持对应方向。启用时监听套接字设置 `TCP_FASTOPEN`，拨号在出站标记和 VPN 保护后设置 `TCP_FASTOPEN_CONNECT`。系统调用失败时返回错误。
 
+- 入站 `vless::accept` 与出站 `vision::Reader` 均按 Protobuf wire 格式解码 VLESS v0 请求与响应 `addons`（解析字段 1 `Flow` 与字段 2 `Seed`、跳过未知有效字段并拒绝畸形编码），兼容带额外 `Seed` 或非空响应 `addons` 的 Xray v26 实现；畸形请求按配置走 `fallbacks` 回落。
+
 ## TCP 握手和回落
 
 对明文端口（21、22、23、25、80、110、143、587、3306、5432、6379、11211、27017）和已识别的服务端先发目标，客户端直接走 REALITY/Vision。其他连接最多等 350 毫秒收集首部。符合条件的 TLS 连接使用应用的 ClientHello 尝试拼接。

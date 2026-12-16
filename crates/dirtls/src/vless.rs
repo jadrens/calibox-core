@@ -79,10 +79,78 @@ impl AsyncWrite for VlessStream {
     }
 }
 
-// VLESS v0 addons contain protobuf field 1 (flow). The UDP/443 suffix is local policy.
+// VLESS v0 addons contain protobuf field 1 (flow) and optional field 2 (seed).
+const VISION_FLOW: &str = "xtls-rprx-vision";
 const VISION: &[u8] = b"\x0a\x10xtls-rprx-vision";
 const TCP: u8 = 1;
 const MUX: u8 = 3;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Addons {
+    pub flow: String,
+    pub seed: Vec<u8>,
+}
+
+fn read_varint(buf: &mut &[u8]) -> Result<u64> {
+    let mut value = 0u64;
+    for shift in (0..64).step_by(7) {
+        ensure!(!buf.is_empty(), "truncated protobuf varint");
+        let byte = buf[0];
+        *buf = &buf[1..];
+        if shift == 63 && byte > 0x01 {
+            anyhow::bail!("protobuf varint overflow");
+        }
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+    }
+    anyhow::bail!("protobuf varint too long")
+}
+
+pub(crate) fn decode_addons(mut bytes: &[u8]) -> Result<Addons> {
+    let mut addons = Addons::default();
+    while !bytes.is_empty() {
+        let tag = read_varint(&mut bytes)?;
+        let field_number = tag >> 3;
+        let wire_type = (tag & 0x07) as u8;
+        ensure!(field_number != 0, "invalid protobuf field number 0");
+        match wire_type {
+            0 => {
+                let _ = read_varint(&mut bytes)?;
+            }
+            1 => {
+                ensure!(bytes.len() >= 8, "truncated protobuf 64-bit field");
+                bytes = &bytes[8..];
+            }
+            2 => {
+                let len = usize::try_from(read_varint(&mut bytes)?)
+                    .context("protobuf length overflow")?;
+                ensure!(
+                    bytes.len() >= len,
+                    "truncated protobuf length-delimited field"
+                );
+                let (value, rest) = bytes.split_at(len);
+                bytes = rest;
+                match field_number {
+                    1 => {
+                        addons.flow = std::str::from_utf8(value)
+                            .context("non-UTF-8 VLESS addons flow")?
+                            .to_owned();
+                    }
+                    2 => addons.seed = value.to_vec(),
+                    _ => {}
+                }
+            }
+            5 => {
+                ensure!(bytes.len() >= 4, "truncated protobuf 32-bit field");
+                bytes = &bytes[4..];
+            }
+            _ => anyhow::bail!("unsupported protobuf wire type {wire_type}"),
+        }
+    }
+    Ok(addons)
+}
 
 pub(super) fn address(flow: &Flow) -> Result<Vec<u8>> {
     splice::validate(&flow.host, flow.port)?;
@@ -186,7 +254,10 @@ pub async fn accept(
     let mut addons = vec![0; addons_len as usize];
     stream.read_exact(&mut addons).await?;
     recorded.extend_from_slice(&addons);
-    if addons != VISION {
+    let valid_flow = decode_addons(&addons)
+        .map(|parsed| parsed.flow == VISION_FLOW)
+        .unwrap_or(false);
+    if !valid_flow {
         if !server.fallbacks.is_empty() {
             return Ok(AcceptOutcome::Fallback(recorded));
         }
@@ -627,5 +698,153 @@ impl Xudp {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod addons_tests {
+    use super::*;
+    use crate::{
+        config::sample_with_fallback,
+        direct_tests::tunnel,
+        vision::{CONTINUE, END, Reader, Writer},
+    };
+    use tokio::io::duplex;
+
+    #[test]
+    fn decode_addons_parses_protobuf_fields_and_rejects_malformed() {
+        let standard = decode_addons(VISION).unwrap();
+        assert_eq!(standard.flow, VISION_FLOW);
+        assert!(standard.seed.is_empty());
+
+        // Field 2 (Seed) before field 1 (Flow) plus unknown varint (field 3), fixed64 (field 4),
+        // fixed32 (field 5), and unknown length-delimited (field 6).
+        let mut custom = vec![
+            0x12, 0x04, 1, 2, 3, 4, // field 2 Seed
+            0x18, 0xac, 0x02, // field 3 varint
+            0x21, 1, 2, 3, 4, 5, 6, 7, 8, // field 4 fixed64
+            0x2d, 1, 2, 3, 4, // field 5 fixed32
+            0x32, 0x03, b'f', b'o', b'o', // field 6 bytes
+        ];
+        custom.extend_from_slice(VISION);
+        let decoded = decode_addons(&custom).unwrap();
+        assert_eq!(decoded.flow, VISION_FLOW);
+        assert_eq!(decoded.seed, vec![1, 2, 3, 4]);
+
+        // Field 1 followed by field 2.
+        let mut ordered = VISION.to_vec();
+        ordered.extend_from_slice(&[0x12, 0x02, 0xaa, 0xbb]);
+        let decoded = decode_addons(&ordered).unwrap();
+        assert_eq!(decoded.flow, VISION_FLOW);
+        assert_eq!(decoded.seed, vec![0xaa, 0xbb]);
+
+        assert_eq!(decode_addons(&[]).unwrap(), Addons::default());
+
+        // Malformed wire cases.
+        assert!(decode_addons(&[0x08]).is_err()); // truncated varint value
+        assert!(decode_addons(&[0x0a, 0x05, b'a', b'b']).is_err()); // length past end
+        assert!(decode_addons(&[0x00, 0x01]).is_err()); // field number 0
+        assert!(decode_addons(&[0x0b]).is_err()); // deprecated group wire type 3
+        assert!(decode_addons(&[0x0c]).is_err()); // wire type 4
+        assert!(decode_addons(&[0x0e]).is_err()); // wire type 6
+        assert!(decode_addons(&[0x0f]).is_err()); // wire type 7
+        assert!(decode_addons(&[0x0a, 0x02, 0xff, 0xfe]).is_err()); // non-UTF-8 flow
+    }
+
+    #[tokio::test]
+    async fn accept_supports_protobuf_addons_and_fallback() -> Result<()> {
+        let (_out, server, _) = sample_with_fallback(
+            443,
+            "127.0.0.1:9",
+            0,
+            vec![crate::config::Fallback {
+                name: None,
+                alpn: None,
+                path: None,
+                dest: "127.0.0.1:10".into(),
+                xver: 0,
+            }],
+            None,
+            None,
+            None,
+        )?;
+        let id = *server.users.keys().next().unwrap();
+        let source: SocketAddr = "127.0.0.1:50000".parse()?;
+
+        // Request with Flow + Seed + unknown protobuf field.
+        let (mut client_tr, server_tr, _, _) = tunnel().await?;
+        let mut addons = vec![0x12, 0x04, 9, 8, 7, 6, 0x18, 0x01];
+        addons.extend_from_slice(VISION);
+        let mut req = vec![0u8];
+        req.extend_from_slice(&id);
+        req.push(addons.len() as u8);
+        req.extend_from_slice(&addons);
+        req.push(TCP);
+        req.extend_from_slice(&443u16.to_be_bytes());
+        req.push(2);
+        req.push(11);
+        req.extend_from_slice(b"example.com");
+        client_tr.write_all(&req).await?;
+        client_tr.flush().await?;
+
+        let mut vstream = VlessStream::plain(server_tr);
+        let outcome = accept(&server, &mut vstream, source, "in".into()).await?;
+        match outcome {
+            AcceptOutcome::Vless(got_id, _, _, Some(flow)) => {
+                assert_eq!(got_id, id);
+                assert_eq!(flow.host, "example.com");
+                assert_eq!(flow.port, 443);
+            }
+            _ => anyhow::bail!("expected accepted VLESS flow"),
+        }
+
+        // Malformed protobuf addons falls back cleanly when fallbacks exist.
+        let (mut client_tr2, server_tr2, _, _) = tunnel().await?;
+        let bad_addons = [0x0f, 0x01];
+        let mut req2 = vec![0u8];
+        req2.extend_from_slice(&id);
+        req2.push(bad_addons.len() as u8);
+        req2.extend_from_slice(&bad_addons);
+        client_tr2.write_all(&req2).await?;
+        client_tr2.flush().await?;
+        let mut vstream2 = VlessStream::plain(server_tr2);
+        let outcome2 = accept(&server, &mut vstream2, source, "in".into()).await?;
+        assert!(matches!(outcome2, AcceptOutcome::Fallback(_)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn vision_reader_parses_nonempty_response_addons_and_rejects_malformed() -> Result<()> {
+        let id: Id = rand::random();
+        let (c_io, mut s_io) = duplex(8192);
+        let resp_addons = [
+            0x0a, 0x10, b'x', b't', b'l', b's', b'-', b'r', b'p', b'r', b'x', b'-', b'v', b'i',
+            b's', b'i', b'o', b'n', 0x12, 0x02, 0xde, 0xad,
+        ];
+        s_io.write_all(&[0, resp_addons.len() as u8]).await?;
+        s_io.write_all(&resp_addons).await?;
+        let mut writer = Writer::new(s_io, id, Seed::standard());
+        let payload = b"hello-response-addons";
+        // Write a framed CONTINUE + END payload directly via Writer.
+        writer.send(payload).await?;
+        drop(writer);
+
+        let mut reader = Reader::new(c_io, id, true);
+        let mut out = Vec::new();
+        while let Some(chunk) = reader.read().await? {
+            out.extend_from_slice(&chunk);
+        }
+        assert_eq!(out, payload);
+
+        // Malformed response addons must fail instead of skipping unchecked bytes.
+        let (c_bad, mut s_bad) = duplex(4096);
+        let bad = [0x0f, 0x01];
+        s_bad.write_all(&[0, bad.len() as u8]).await?;
+        s_bad.write_all(&bad).await?;
+        s_bad.write_all(&id).await?;
+        s_bad.write_all(&[END, 0, 1, 0, 0, CONTINUE]).await?;
+        let mut bad_reader = Reader::new(c_bad, id, true);
+        assert!(bad_reader.read().await.is_err());
+        Ok(())
     }
 }

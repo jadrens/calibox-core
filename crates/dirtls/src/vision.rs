@@ -432,10 +432,19 @@ impl<R: AsyncRead + Unpin> Reader<R> {
     pub async fn read(&mut self) -> Result<Option<BytesMut>> {
         if self.response {
             ensure!(
-                self.fill(2).await? && self.buffer[..2] == [0, 0],
+                self.fill(2).await? && self.buffer[0] == 0,
                 "invalid VLESS response"
             );
-            self.buffer.advance(2);
+            let addons_len = self.buffer[1] as usize;
+            ensure!(
+                self.fill(2 + addons_len).await?,
+                "truncated VLESS response addons"
+            );
+            if addons_len > 0 {
+                crate::vless::decode_addons(&self.buffer[2..2 + addons_len])
+                    .context("invalid VLESS response addons")?;
+            }
+            self.buffer.advance(2 + addons_len);
             self.response = false;
         }
         if let Some(id) = self.id {
