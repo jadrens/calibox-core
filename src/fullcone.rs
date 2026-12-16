@@ -2,7 +2,7 @@
 //! Route and account each destination separately before sharing the socket.
 use crate::engine::Engine;
 use anyhow::{Context, Result, ensure};
-use calibox_core::{
+use calibox_transport::{
     Flow, Handler, Stream, TcpSession,
     udp::{Association, Datagram, same_reply_family},
 };
@@ -55,7 +55,7 @@ struct Binding {
 impl Binding {
     fn new(v4: bool) -> Result<Self> {
         let address = if v4 { "0.0.0.0:0" } else { "[::]:0" };
-        let socket = Arc::new(UdpSocket::from_std(calibox_core::net::udp_socket(
+        let socket = Arc::new(UdpSocket::from_std(calibox_transport::net::udp_socket(
             address,
         )?)?);
         let peers = Peers::default();
@@ -79,7 +79,7 @@ impl Drop for Binding {
 }
 
 async fn receive(socket: Arc<UdpSocket>, peers: Peers) {
-    while let Ok((packet, sender)) = calibox_core::udp::recv_from(&socket).await {
+    while let Ok((packet, sender)) = calibox_transport::udp::recv_from(&socket).await {
         let peers = peers.lock();
         // Previously unseen senders belong to the same internal endpoint.
         // Match XUDP's accounting owner for unsolicited packets in this family.

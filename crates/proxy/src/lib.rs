@@ -5,7 +5,7 @@ mod tls;
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
-use calibox_core::{Flow, Handler, Stream};
+use calibox_transport::{Flow, Handler, Stream};
 use serde::Deserialize;
 use std::{fmt, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
@@ -115,7 +115,7 @@ impl Session {
         }
     }
 
-    async fn connect(&self, host: String, port: u16) -> Result<calibox_core::TcpSession> {
+    async fn connect(&self, host: String, port: u16) -> Result<calibox_transport::TcpSession> {
         timeout(HANDSHAKE, self.handler.open_tcp(self.flow(host, port))).await?
     }
 }
@@ -171,7 +171,7 @@ pub async fn serve(
         .unwrap_or_else(|| config.auth.into_iter().collect())
         .into();
     loop {
-        let (socket, peer) = calibox_core::net::accept(&listener).await?;
+        let (socket, peer) = calibox_transport::net::accept(&listener).await?;
         let session = Session {
             name: name.clone(),
             peer,
@@ -207,7 +207,7 @@ async fn serve_mixed(socket: TcpStream, session: Session) -> Result<()> {
 pub struct Outbound {
     config: Proxy,
     tls: Option<tls::Client>,
-    dialer: Option<calibox_core::Dialer>,
+    dialer: Option<calibox_transport::Dialer>,
 }
 
 impl Outbound {
@@ -233,13 +233,13 @@ impl Outbound {
         })
     }
 
-    pub fn with_dialer(mut self, dialer: Option<calibox_core::Dialer>) -> Self {
+    pub fn with_dialer(mut self, dialer: Option<calibox_transport::Dialer>) -> Self {
         self.dialer = dialer;
         self
     }
 
     async fn dial_direct(&self) -> Result<TcpStream> {
-        calibox_core::net::connect((self.config.server.as_str(), self.config.port))
+        calibox_transport::net::connect((self.config.server.as_str(), self.config.port))
             .await
             .context("connecting to upstream proxy")
     }
@@ -271,7 +271,7 @@ impl Handler for Outbound {
         .context("proxy handshake timeout")?
     }
 
-    async fn associate(&self, flow: Flow) -> Result<Option<calibox_core::udp::Association>> {
+    async fn associate(&self, flow: Flow) -> Result<Option<calibox_transport::udp::Association>> {
         ensure!(
             self.config.protocol == Protocol::Socks5,
             "UDP requires SOCKS5"

@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
-use calibox_core::{Flow, Handler, Stream};
+use calibox_transport::{Flow, Handler, Stream};
 use http::HeaderValue;
 use quinn::{AsyncUdpSocket, Connection, Endpoint, Runtime};
 use tokio::{
@@ -32,7 +32,7 @@ const NO_ERROR: u32 = 0x100;
 pub(crate) const PROTOCOL_ERROR: u32 = 0x101;
 
 pub struct Outbound {
-    dialer: Option<calibox_core::Dialer>,
+    dialer: Option<calibox_transport::Dialer>,
     server: String,
     port: u16,
     sni: String,
@@ -155,7 +155,7 @@ impl Outbound {
         })
     }
 
-    pub fn with_dialer(mut self, dialer: Option<calibox_core::Dialer>) -> Result<Self> {
+    pub fn with_dialer(mut self, dialer: Option<calibox_transport::Dialer>) -> Result<Self> {
         ensure!(
             dialer.is_none() || self.hop.is_none(),
             "HY2 port hopping needs a direct UDP socket"
@@ -204,7 +204,7 @@ impl Outbound {
                 let runtime = Arc::new(quinn::TokioRuntime);
                 let mut socket: Arc<dyn AsyncUdpSocket> = match tunnel {
                     Some(tunnel) => Arc::new(tunnel),
-                    None => runtime.wrap_udp_socket(calibox_core::net::udp_socket(bind)?)?,
+                    None => runtime.wrap_udp_socket(calibox_transport::net::udp_socket(bind)?)?,
                 };
                 if let Some((ports, interval)) = hop {
                     socket = Arc::new(hop::Client::new(socket, remote, ports, interval));
@@ -375,7 +375,7 @@ impl Handler for Outbound {
         .context("HY2 TCP connect timeout")?
     }
 
-    async fn associate(&self, flow: Flow) -> Result<Option<calibox_core::udp::Association>> {
+    async fn associate(&self, flow: Flow) -> Result<Option<calibox_transport::udp::Association>> {
         ensure!(self.udp, "HY2 UDP disabled");
         let address = wire::target(&flow)?;
         timeout(TIMEOUT, async {

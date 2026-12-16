@@ -461,7 +461,7 @@ async def run(binary, quick, report):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, required=True, help="calibox release 可执行文件路径")
+    parser.add_argument("--binary", type=Path, required=True, help="calibox-core release 可执行文件路径")
     parser.add_argument("--quick", action="store_true", help="缩小负载，快速检查中转")
     parser.add_argument("--lua", action="store_true", help="每跳使用 LuaJIT 选择同一出站")
     args = parser.parse_args()

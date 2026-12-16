@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-calibox-core = { path = "../core" }
+calibox-transport = { path = "../core" }
 anyhow = "1"
 bytes = "1"
 hickory-proto = "0.24.4"

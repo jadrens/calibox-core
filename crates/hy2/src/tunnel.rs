@@ -1,5 +1,5 @@
 //! Adapt one connected proxy association to Quinn's non-blocking socket contract.
-use calibox_core::udp::Association;
+use calibox_transport::udp::Association;
 use quinn::{
     AsyncUdpSocket, UdpPoller,
     udp::{RecvMeta, Transmit},

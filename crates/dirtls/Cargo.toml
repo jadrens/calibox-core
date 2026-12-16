@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow = "1"
 tokio = { version = "1", features = ["full"] }
-calibox-core = { path = "../core" }
+calibox-transport = { path = "../core" }
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 base64 = "0.22"

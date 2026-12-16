@@ -1,7 +1,7 @@
 use anyhow::{Result, bail};
 use async_trait::async_trait;
-use calibox_core::{Flow, Handler, Stream};
 use calibox_proxy::{Inbound, Outbound, Proxy, serve};
+use calibox_transport::{Flow, Handler, Stream};
 use serde_json::{Value, from_value, json};
 use std::{
     net::SocketAddr,

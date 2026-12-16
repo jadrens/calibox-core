@@ -3,7 +3,7 @@ use crate::{
     stack::{self, PacketDevice},
 };
 use anyhow::{Result, ensure};
-use calibox_core::Handler;
+use calibox_transport::Handler;
 use std::{
     fs::File,
     io::{self, Read, Write},

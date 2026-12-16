@@ -14,7 +14,7 @@ use std::{
 
 use anyhow::{Result, anyhow, bail, ensure};
 use async_trait::async_trait;
-use calibox_core::{Flow, Handler, Stream, udp::Association};
+use calibox_transport::{Flow, Handler, Stream, udp::Association};
 use serde::Deserialize;
 use shadowsocks::{
     ServerAddr, ServerConfig,
@@ -183,7 +183,7 @@ struct Endpoint {
     config: ServerConfig,
     tfo: bool,
     client_plugin: plugin::ClientPlugin,
-    dialer: Option<calibox_core::Dialer>,
+    dialer: Option<calibox_transport::Dialer>,
 }
 
 impl Endpoint {
@@ -192,7 +192,7 @@ impl Endpoint {
         config: ServerConfig,
         tfo: bool,
         client_plugin: plugin::ClientPlugin,
-        dialer: Option<calibox_core::Dialer>,
+        dialer: Option<calibox_transport::Dialer>,
     ) -> Arc<Self> {
         let mut context = Context::new(role);
         context.set_replay_attack_policy(ReplayAttackPolicy::Reject);
@@ -283,7 +283,7 @@ pub fn outbound(kind: &str, config: Proxy) -> Result<Arc<dyn Handler>> {
 pub fn outbound_with_dialer(
     kind: &str,
     config: Proxy,
-    dialer: Option<calibox_core::Dialer>,
+    dialer: Option<calibox_transport::Dialer>,
 ) -> Result<Arc<dyn Handler>> {
     check_target(&config.server, config.port)?;
     let uot_version = config.udp_over_tcp.resolve(config.udp_over_tcp_version)?;
@@ -315,7 +315,11 @@ impl Handler for Client {
             .associate(flow)
             .await?
             .ok_or_else(|| anyhow!("Shadowsocks UDP disabled"))?;
-        timeout(SETUP_TIMEOUT, calibox_core::udp::exchange(session, data)).await?
+        timeout(
+            SETUP_TIMEOUT,
+            calibox_transport::udp::exchange(session, data),
+        )
+        .await?
     }
 
     async fn associate(&self, flow: Flow) -> Result<Option<Association>> {

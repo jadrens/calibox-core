@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 
-use calibox_core::Stream;
-use calibox_core::udp::{Association, Datagram};
+use calibox_transport::Stream;
+use calibox_transport::udp::{Association, Datagram};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, futures::OwnedNotified};

@@ -3,11 +3,11 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use anyhow::{Result, bail, ensure};
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use calibox_core::{
+use calibox_ss::{Inbound, PluginOpts, Proxy, UdpOverTcp, outbound, prepare, validate};
+use calibox_transport::{
     Flow, Handler, Stream,
     udp::{Association, Datagram},
 };
-use calibox_ss::{Inbound, PluginOpts, Proxy, UdpOverTcp, outbound, prepare, validate};
 use rand::Rng;
 use rustls::{
     ServerConfig as TlsServerConfig,
@@ -387,7 +387,7 @@ async fn ss2022_via_dialer() -> Result<()> {
     let (inbound, mut proxy) = configs("2022-blake3-aes-256-gcm", 32);
     let (addr, server) = bind_server("ss2022", inbound, &mut proxy).await?;
     proxy.server = "ss.invalid".into();
-    let dialer = calibox_core::Dialer::new(Arc::new(Relay(addr)));
+    let dialer = calibox_transport::Dialer::new(Arc::new(Relay(addr)));
     let client = calibox_ss::outbound_with_dialer("ss2022", proxy, Some(dialer))?;
     let check = async {
         tcp_roundtrip(client.as_ref()).await?;

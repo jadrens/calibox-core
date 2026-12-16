@@ -2,7 +2,7 @@ use std::net::Ipv6Addr;
 
 use anyhow::{Context, Result, ensure};
 use bytes::BufMut;
-use calibox_core::Flow;
+use calibox_transport::Flow;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const TCP_REQUEST: u16 = 0x401;

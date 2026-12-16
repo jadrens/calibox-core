@@ -13,8 +13,8 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use bytes::{Buf, Bytes};
-use calibox_core::{Flow, Handler, Stream};
 use calibox_hy2::{Inbound, Outbound, Proxy, serve};
+use calibox_transport::{Flow, Handler, Stream};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::{

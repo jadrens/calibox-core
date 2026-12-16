@@ -69,7 +69,7 @@ impl Relay {
             return pending().await;
         };
         tokio::select! {
-            result = calibox_core::net::accept(&relay.tcp) => {
+            result = calibox_transport::net::accept(&relay.tcp) => {
                 let (stream, peer) = result?;
                 Ok(Event::Accept(stream, peer))
             }
@@ -125,8 +125,9 @@ pub(super) async fn run(
     let mut udp_map = Table::default();
     let mut tcp = JoinSet::new();
     // Mixed returns a packet for the TUN. System sends through the UDP socket.
-    let mut udp =
-        calibox_core::udp::Sessions::<Endpoints>::new(udp_session_limit(config.max_udp_sessions));
+    let mut udp = calibox_transport::udp::Sessions::<Endpoints>::new(udp_session_limit(
+        config.max_udp_sessions,
+    ));
     if config.endpoint_independent_nat {
         udp.set_reply_peer(|key, peer| key.target = peer);
     }

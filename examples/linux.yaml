@@ -25,7 +25,7 @@ find-process-mode: always  # always 尝试填充连接进程，strict 仅按规�
 
 # 更新源只从启动配置读取，Geo 两项成对设置。每个 sha256 填入 64 位十六进制摘要。
 # updates:
-#   core: {url: 'https://updates.example.org/calibox', sha256: '<核心摘要>'}
+#   core: {url: 'https://updates.example.org/calibox-core', sha256: '<核心摘要>'}
 #   geoip: {url: 'https://updates.example.org/GeoIP.dat', sha256: '<IP 数据摘要>'}
 #   geosite: {url: 'https://updates.example.org/GeoSite.dat', sha256: '<域名数据摘要>'}
 #   ui: {url: 'https://updates.example.org/ui.zip', sha256: '<面板摘要>'}
@@ -123,7 +123,7 @@ inbounds:
   #     status-code: 200  # 200–599，233 留给认证成功
   #     headers:
   #       content-type: 'text/plain; charset=utf-8'
-  #     content: 'Hello from calibox'
+  #     content: 'Hello from calibox-core'
   #   quic:
   #     congestion: bbr  # cubic（默认）/ reno / bbr / brutal / force-brutal
   #     bbr-profile: standard  # 也可选 aggressive、conservative，仅用于 bbr

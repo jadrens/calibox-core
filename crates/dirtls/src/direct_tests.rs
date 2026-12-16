@@ -401,7 +401,7 @@ async fn writer_emits_direct_only_on_a_record_boundary() -> Result<()> {
 /// XUDP framing as written by Xray's xudp.PacketWriter and mux server.
 #[tokio::test]
 async fn xudp_matches_xray_frames() -> Result<()> {
-    use calibox_core::Flow;
+    use calibox_transport::Flow;
     let (client, mut server, _, _) = tunnel().await?;
     let id: Id = rand::random();
     let flow = Flow {

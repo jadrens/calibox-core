@@ -5,9 +5,9 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream, lookup_host};
 /// Connect to a TCP address, optionally enabling TCP Fast Open (`TCP_FASTOPEN_CONNECT` on Linux/Android).
 pub(crate) async fn connect(host: &str, port: u16, tfo: bool) -> io::Result<TcpStream> {
     if !tfo {
-        return calibox_core::net::connect((host, port)).await;
+        return calibox_transport::net::connect((host, port)).await;
     }
-    calibox_core::net::check_capacity()?;
+    calibox_transport::net::check_capacity()?;
     let mut last = io::Error::new(io::ErrorKind::InvalidInput, "no destination addresses");
     for address in lookup_host((host, port)).await? {
         let socket = if address.is_ipv4() {
@@ -22,7 +22,7 @@ pub(crate) async fn connect(host: &str, port: u16, tfo: bool) -> io::Result<TcpS
                 continue;
             }
         };
-        calibox_core::net::mark(&socket)?;
+        calibox_transport::net::mark(&socket)?;
         enable_tfo_connect(&socket);
         match socket.connect(address).await {
             Ok(stream) => return Ok(stream),

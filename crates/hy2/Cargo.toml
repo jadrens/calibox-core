@@ -8,7 +8,7 @@ publish = false
 anyhow = "1"
 async-trait = "0.1"
 bytes = "1"
-calibox-core = { path = "../core" }
+calibox-transport = { path = "../core" }
 h3 = { package = "xray-h3", version = "=0.0.800" }
 h3-quinn = { package = "xray-h3-quinn", version = "=0.0.1000" }
 http = "1"

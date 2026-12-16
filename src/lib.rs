@@ -34,7 +34,7 @@ pub async fn run_cli(path: &std::path::Path, check: bool) -> Result<()> {
     if let Some(tun) = &cfg.proxy.tun
         && (tun.options.auto_route || tun.options.auto_redirect)
     {
-        calibox_core::net::set_routing_mark(tun.options.routing_mark)?;
+        calibox_transport::net::set_routing_mark(tun.options.routing_mark)?;
     }
     run(path, cfg, Arc::new(platform::Native), check, None).await
 }
@@ -98,7 +98,7 @@ impl Runtime {
             .filter(|tun| tun.options.auto_route || tun.options.auto_redirect)
             .map_or(0, |tun| tun.options.routing_mark);
         ensure!(
-            mark == calibox_core::net::routing_mark(),
+            mark == calibox_transport::net::routing_mark(),
             "changing the routing mark requires process restart"
         );
         let previous = self.current.read().upgrade();
@@ -262,7 +262,7 @@ impl reload::Generation for Services {
         tracing::info!(
             dns = self.cfg.dns.enable,
             inbounds = self.cfg.inbounds.len(),
-            "calibox starting"
+            "calibox-core starting"
         );
     }
 }
@@ -308,7 +308,7 @@ async fn run(
     }
 }
 
-fn packet_handler(engine: Arc<Engine>, use_nat: bool) -> Arc<dyn calibox_core::Handler> {
+fn packet_handler(engine: Arc<Engine>, use_nat: bool) -> Arc<dyn calibox_transport::Handler> {
     if use_nat {
         Arc::new(fullcone::PacketHandler {
             endpoint: None,

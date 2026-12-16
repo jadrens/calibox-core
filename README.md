@@ -1,4 +1,4 @@
-# calibox
+# calibox-core
 
 支持 Linux、Android ARM64 原生 CLI 和 VpnService 宿主接入的 Rust 代理内核。客户端从 DNS 得到 Fake-IP，连接到达后由内核还原域名、按顺序匹配规则、解析策略组，再把原始目标交给选中的出站。选择结果只属于这条连接。DNS 缓存里只保存地址和域名的对应关系。
 
@@ -10,8 +10,8 @@
 
 ```sh
 cargo build --locked
-target/debug/calibox --check -c examples/linux.yaml
-target/debug/calibox -c examples/linux.yaml
+target/debug/calibox-core --check -c examples/linux.yaml
+target/debug/calibox-core -c examples/linux.yaml
 ```
 
 示例默认启用 `dns.ipv6`，A 和 AAAA 各用独立的 Fake-IP 地址池。`dns.cache.algorithm` 选择满容量策略，`dns.hosts.enable` 控制静态解析。将 `dns-hijack` 设为 `true` 可统一接管进入核心的 TCP/UDP 53 请求，支持有 TUN 和无 TUN 两种接入方式。详见[开关组合](docs/configuration.md#dns)。
@@ -32,7 +32,7 @@ Android 可从[原生 CLI 示例](examples/android.yaml)开始。手动设置客
 
 | 层 | 职责 |
 | --- | --- |
-| core、config | `Flow`、`Handler`、异步流和 YAML 配置模型 |
+| core（calibox-transport）、config | `Flow`、`Handler`、异步流和 YAML 配置模型 |
 | inbound、outbound | 协议注册、监听及内置 DIRECT |
 | [DNS](crates/dns/README.md)、[route](crates/route/README.md)、[sniffer](crates/sniffer/README.md)、group | Fake-IP 租约、离线规则、TLS/HTTP/QUIC 协议嗅探、嵌套 select 组 |
 | [proxy](crates/proxy/README.md)、[HY2](crates/hy2/README.md)、[dirtls](crates/dirtls/README.md) | 两端的协议适配器 |

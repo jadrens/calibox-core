@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Result, bail, ensure};
-use calibox_core::{Handler, Stream};
+use calibox_transport::{Handler, Stream};
 use rand::Rng;
 use shadowsocks::{
     context::SharedContext,
@@ -44,7 +44,7 @@ pub(super) async fn serve(
     loop {
         tokio::select! {
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
-            accepted = calibox_core::net::accept(&listener), if tasks.len() < MAX_CONNECTIONS => {
+            accepted = calibox_transport::net::accept(&listener), if tasks.len() < MAX_CONNECTIONS => {
                 let (socket, source) = accepted?;
                 let endpoint = endpoint.clone();
                 let plugin = plugin.clone();

@@ -1,6 +1,6 @@
 //! Real CLI and protocol listeners. Only the dialers can resolve edge.invalid.
 use anyhow::{Context, Result, ensure};
-use calibox_core::{
+use calibox_transport::{
     Flow, Handler, Stream,
     udp::{Association, Connected},
 };
@@ -206,7 +206,7 @@ async fn exercise() -> Result<()> {
     let path = dir.path().join("config.yaml");
     std::fs::write(&path, config.to_string())?;
     drop((input, control));
-    let mut child = Command::new(env!("CARGO_BIN_EXE_calibox"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_calibox-core"))
         .arg("-c")
         .arg(&path)
         .kill_on_drop(true)

@@ -344,7 +344,7 @@ route:
         ),
     )?;
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_calibox"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_calibox-core"))
         .arg("-c")
         .arg(&config_path)
         .kill_on_drop(true)
@@ -359,7 +359,7 @@ route:
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    ensure!(ready, "calibox controller did not start");
+    ensure!(ready, "calibox-core controller did not start");
 
     let cfg_resp = api(controller, "GET", "/configs", "").await?;
     ensure!(

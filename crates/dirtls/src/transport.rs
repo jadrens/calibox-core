@@ -46,7 +46,7 @@ impl Connection {
     /// Like [`Self::handshake`], with `received` already read from `socket`.
     pub async fn resume(
         mut self,
-        mut socket: calibox_core::Stream,
+        mut socket: calibox_transport::Stream,
         received: &[u8],
     ) -> io::Result<Transport> {
         let mut output = Vec::new();
@@ -109,7 +109,7 @@ impl Connection {
 }
 
 pub struct Transport {
-    socket: calibox_core::Stream,
+    socket: calibox_transport::Stream,
     conn: Connection,
     output: Vec<u8>,
     offset: usize,

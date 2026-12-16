@@ -1,4 +1,4 @@
-"""Linux loopback TLS and Fake-IP tests with two calibox instances."""
+"""Linux loopback TLS and Fake-IP tests with two calibox-core instances."""
 
 import base64
 import contextlib
@@ -111,7 +111,7 @@ def launch(config):
         )
         path = Path(folder) / "config.yaml"
         path.symlink_to(f"/proc/self/fd/{f}")
-        args = ["target/debug/calibox"]
+        args = ["target/debug/calibox-core"]
         proc = subprocess.Popen(
             args + ["-c", str(path)],
             pass_fds=(f,),

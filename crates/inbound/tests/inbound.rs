@@ -1,7 +1,7 @@
 use anyhow::Result;
 use async_trait::async_trait;
-use calibox_core::{CancellationToken, Flow, Handler, Stream, TcpSession};
 use calibox_inbound::Listener;
+use calibox_transport::{CancellationToken, Flow, Handler, Stream, TcpSession};
 use serde_json::json;
 use std::{
     net::SocketAddr,

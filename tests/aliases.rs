@@ -8,7 +8,7 @@ fn only_canonical_fields_and_protocols_are_accepted() {
     let base = json!({"inbounds":[{"name":"local","type":"socks5","listen":"127.0.0.1:34567"}],"route":["MATCH,DIRECT"]});
     let check = |config: &serde_json::Value| {
         std::fs::write(&path, config.to_string()).unwrap();
-        Command::new(env!("CARGO_BIN_EXE_calibox"))
+        Command::new(env!("CARGO_BIN_EXE_calibox-core"))
             .arg("--check")
             .arg("-c")
             .arg(&path)

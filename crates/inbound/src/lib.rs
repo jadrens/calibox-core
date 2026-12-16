@@ -1,7 +1,7 @@
 pub mod tproxy;
 
 use anyhow::{Result, bail};
-use calibox_core::Handler;
+use calibox_transport::Handler;
 use std::{net::SocketAddr, sync::Arc};
 use tokio::net::TcpListener;
 
