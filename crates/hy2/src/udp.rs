@@ -144,7 +144,47 @@ impl Receiver {
     }
 }
 
-type Pending = Mutex<HashMap<u32, mpsc::Sender<(String, Vec<u8>)>>>;
+type Reply = (String, Vec<u8>);
+/// Local flows that may share one HY2 session: inbound name, account and client endpoint.
+pub type Source = (String, Option<usize>, SocketAddr);
+
+enum Route {
+    Single(mpsc::Sender<Reply>),
+    /// Numeric targets of one local endpoint. The server keeps one socket per
+    /// session, so sharing it is what gives the endpoint a stable mapping.
+    Shared(HashMap<SocketAddr, mpsc::Sender<Reply>>),
+}
+
+impl Route {
+    fn sender(&self, address: &str) -> Option<&mpsc::Sender<Reply>> {
+        match self {
+            Self::Single(tx) => Some(tx),
+            Self::Shared(peers) => {
+                let sender = address.parse::<SocketAddr>().ok()?;
+                // An unsolicited sender goes to the same owner the DIRECT
+                // full-cone table picks: the smallest target of that family.
+                peers.get(&sender).or_else(|| {
+                    peers
+                        .iter()
+                        .filter(|(target, _)| {
+                            calibox_transport::udp::same_reply_family(**target, sender)
+                        })
+                        .min_by_key(|(target, _)| *target)
+                        .map(|(_, tx)| tx)
+                })
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Table {
+    sessions: HashMap<u32, Route>,
+    sources: HashMap<Source, u32>,
+    associations: usize,
+}
+
+type Pending = Mutex<Table>;
 
 pub struct Client {
     pending: Arc<Pending>,
@@ -158,11 +198,17 @@ impl Client {
         tokio::spawn(async move {
             let mut receiver = Receiver::default();
             while let Ok(packet) = receiver.receive(&conn).await {
-                if let Some(tx) = replies.lock().unwrap().get(&packet.session) {
+                let table = replies.lock().unwrap();
+                if let Some(tx) = table
+                    .sessions
+                    .get(&packet.session)
+                    .and_then(|route| route.sender(&packet.address))
+                {
                     let _ = tx.try_send((packet.address, packet.payload));
                 }
             }
-            replies.lock().unwrap().clear();
+            // Dropping the senders ends every association; their Drop keeps the count.
+            replies.lock().unwrap().sessions.clear();
         });
         Self {
             pending,
@@ -174,19 +220,53 @@ impl Client {
         &self,
         owner: Arc<crate::client::Session>,
         address: String,
+        source: Source,
     ) -> Result<calibox_transport::udp::Association> {
         let conn = owner.conn.clone();
-        let session = self.next_session.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(64);
-        let mut pending = self.pending.lock().unwrap();
+        let target = address.parse::<SocketAddr>().ok();
+        let mut table = self.pending.lock().unwrap();
         ensure!(conn.close_reason().is_none(), "HY2 UDP connection closed");
         ensure!(
-            pending.len() < MAX_ASSOCIATIONS,
+            table.associations < MAX_ASSOCIATIONS,
             "HY2 UDP session limit reached"
         );
-        ensure!(!pending.contains_key(&session), "HY2 UDP session busy");
-        pending.insert(session, tx);
-        let target = address.parse::<SocketAddr>().ok();
+        let joined = target.and_then(|target| {
+            let session = *table.sources.get(&source)?;
+            match table.sessions.get_mut(&session)? {
+                Route::Shared(peers) if !peers.contains_key(&target) => {
+                    peers.insert(target, tx.clone());
+                    Some(session)
+                }
+                _ => None,
+            }
+        });
+        let (session, shared) = match joined {
+            Some(session) => (session, Some(source)),
+            None => {
+                let session = self.next_session.fetch_add(1, Ordering::Relaxed);
+                ensure!(
+                    !table.sessions.contains_key(&session),
+                    "HY2 UDP session busy"
+                );
+                // A domain target, or a second flow to a target the shared
+                // session already has, keeps a session of its own.
+                match target {
+                    Some(target) if !table.sources.contains_key(&source) => {
+                        table
+                            .sessions
+                            .insert(session, Route::Shared(HashMap::from([(target, tx)])));
+                        table.sources.insert(source.clone(), session);
+                        (session, Some(source))
+                    }
+                    _ => {
+                        table.sessions.insert(session, Route::Single(tx));
+                        (session, None)
+                    }
+                }
+            }
+        };
+        table.associations += 1;
         Ok(Box::new(Association {
             _owner: owner,
             pending: self.pending.clone(),
@@ -194,6 +274,7 @@ impl Client {
             conn,
             address,
             target,
+            shared,
             reply_peer: None,
             rx,
             packet_id: 0,
@@ -209,14 +290,30 @@ struct Association {
     conn: Connection,
     address: String,
     target: Option<SocketAddr>,
+    shared: Option<Source>,
     reply_peer: Option<SocketAddr>,
-    rx: mpsc::Receiver<(String, Vec<u8>)>,
+    rx: mpsc::Receiver<Reply>,
     packet_id: u16,
 }
 
 impl Drop for Association {
     fn drop(&mut self) {
-        self.pending.lock().unwrap().remove(&self.session);
+        let mut table = self.pending.lock().unwrap();
+        table.associations -= 1;
+        let (Some(source), Some(target)) = (&self.shared, self.target) else {
+            table.sessions.remove(&self.session);
+            return;
+        };
+        if let Some(Route::Shared(peers)) = table.sessions.get_mut(&self.session) {
+            peers.remove(&target);
+            if !peers.is_empty() {
+                return;
+            }
+            table.sessions.remove(&self.session);
+        }
+        if table.sources.get(source) == Some(&self.session) {
+            table.sources.remove(source);
+        }
     }
 }
 

@@ -399,6 +399,7 @@ impl Handler for Outbound {
     async fn associate(&self, flow: Flow) -> Result<Option<calibox_transport::udp::Association>> {
         ensure!(self.udp, "HY2 UDP disabled");
         let address = wire::target(&flow)?;
+        let source = (flow.inbound, flow.user, flow.source);
         timeout(TIMEOUT, async {
             let session = self.session().await?;
             let live = session.ready().await?;
@@ -406,7 +407,7 @@ impl Handler for Outbound {
                 .udp
                 .as_ref()
                 .context("HY2 server does not support UDP")?;
-            udp.associate(session, address).map(Some)
+            udp.associate(session, address, source).map(Some)
         })
         .await
         .context("HY2 UDP association timeout")?

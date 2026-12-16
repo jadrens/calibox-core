@@ -63,7 +63,7 @@ route:
 
 HY2 客户端默认使用 Chrome Parrot，启用 0-RTT 或设 `quic.disable-chrome-parrot: true` 时关闭。两端 `congestion: bbr` 支持 `standard`、`aggressive`、`conservative`。握手后可应用自定义窗口和双向流数。Chrome Parrot 的 `max-idle-timeout` 固定 30 秒，冲突值会产生警告。两端 `enable-zero-rtt` 默认关闭。持有票据时可提前发送认证、TCP 请求和数据，拒绝早期数据后最多重发一次，每条流最多 64 KiB，含请求头。
 
-两端可以设置 `obfs.type: salamander` 和相同的 `obfs.password`。出站 `ports` 配合 `hop-interval` 每次跳跃同步轮换本地临时 UDP 套接字，入站 `hop-ports` 额外监听。HY2 UDP 两端支持 Fullcone（入站按会话共享端点、出站保留真实回包来源）。出站默认验证证书，`skip-cert-verify: true` 与 `ca` 互斥，`pin-sha256` 钉住叶证书。入站 `masquerade.type` 可选 `404`、`string`、`file`（静态目录，带路径穿越防护与 `index.html`）或 `proxy`（支持 HTTP/HTTPS/Unix 套接字、上游连接复用及 `Upgrade: websocket`）。未实现项包括跨进程 0-RTT 票据持久化、ECH、客户端证书（mTLS）、自定义 ALPN 与其他 finalmask 伪装。完整示例见 [Linux 配置](../examples/linux.yaml)。
+两端可以设置 `obfs.type: salamander` 和相同的 `obfs.password`。出站 `ports` 配合 `hop-interval` 每次跳跃同步轮换本地临时 UDP 套接字，入站 `hop-ports` 额外监听。HY2 UDP 两端支持 Fullcone（入站按会话共享端点；出站让同一本地端点的数字 IP 目标共用会话，并保留真实回包来源；域名目标各用独立会话）。出站默认验证证书，`skip-cert-verify: true` 与 `ca` 互斥，`pin-sha256` 钉住叶证书。入站 `masquerade.type` 可选 `404`、`string`、`file`（静态目录，带路径穿越防护与 `index.html`）或 `proxy`（支持 HTTP/HTTPS/Unix 套接字、上游连接复用及 `Upgrade: websocket`）。未实现项包括跨进程 0-RTT 票据持久化、ECH、客户端证书（mTLS）、自定义 ALPN 与其他 finalmask 伪装。完整示例见 [Linux 配置](../examples/linux.yaml)。
 
 以下片段追加到相应的私有节点中。完整字段和作用范围见 [HY2](../crates/hy2/README.md) 和 [VLESS dirtls](../crates/dirtls/README.md)。
 
