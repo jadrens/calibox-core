@@ -776,6 +776,12 @@ impl RealityClientConnection {
 
         let (client_hs_key, client_hs_iv) = derive_traffic_keys(&client_hs_secret, cipher_suite)?;
 
+        // TLS 1.3 middlebox compatibility mode (RFC 8446 Appendix D.4):
+        // emit dummy ChangeCipherSpec before encrypted Client Finished.
+        self.ciphertext_write_buf
+            .extend_from_slice(&write_record_header(CONTENT_TYPE_CHANGE_CIPHER_SPEC, 1));
+        self.ciphertext_write_buf.push(0x01);
+
         let mut client_hs_seq = 0u64;
         let hs_aead_key = AeadKey::new(cipher_suite, &client_hs_key)?;
         {

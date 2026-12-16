@@ -61,6 +61,8 @@ fn handshake(hybrid: bool, edit: impl Fn(&mut Vec<u8>)) -> std::io::Result<(Vec<
     client.read_tls(&mut flight.as_slice())?;
     client.process_new_packets()?;
     let finished = flush_client(&mut client);
+    assert!(finished.starts_with(&[20, 3, 3, 0, 1, 1]));
+    assert_eq!(finished.get(6), Some(&23));
     server.read_tls(&mut finished.as_slice())?;
     server.process_new_packets()?;
     assert!(!client.is_handshaking() && !server.is_handshaking());
