@@ -21,3 +21,7 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 tracing = "0.1"
 calibox-reality = { path = "../reality" }
 bytes = "1"
+aws-lc-rs = "1"
+aes-gcm = "0.10"
+chacha20poly1305 = "0.10"
+blake3 = "1"

@@ -1,5 +1,6 @@
 use crate::{
     Outbound, Server,
+    encryption::{ClientInstance, ServerInstance},
     fallback::{FallbackRule, RateLimit, TargetAddr},
     splice::{Identity, key},
     vision::Seed,
@@ -106,10 +107,7 @@ impl Outbound {
             !c.server.is_empty() && c.port > 0,
             "invalid dirtls endpoint"
         );
-        ensure!(
-            c.encryption.as_deref().unwrap_or("none") == "none",
-            "unsupported VLESS encryption"
-        );
+        let encryption = ClientInstance::parse(c.encryption.as_deref().unwrap_or("none"))?;
         let udp443 = match c.flow.as_deref() {
             Some("xtls-rprx-vision") => false,
             None | Some("xtls-rprx-vision-udp443") => true,
@@ -154,6 +152,7 @@ impl Outbound {
                 .as_deref()
                 .map(Fingerprint::parse)
                 .transpose()?,
+            encryption,
             guards: Arc::default(),
             tunnels: Arc::default(),
         })
@@ -220,10 +219,7 @@ impl Server {
             !c.tfo || cfg!(any(target_os = "linux", target_os = "android")),
             "tfo requires Linux or Android"
         );
-        ensure!(
-            c.decryption.as_deref().unwrap_or("none") == "none",
-            "unsupported VLESS decryption"
-        );
+        let decryption = ServerInstance::parse(c.decryption.as_deref().unwrap_or("none"))?;
         ensure!(
             c.flow.as_deref().is_none_or(|f| f == "xtls-rprx-vision"),
             "invalid inbound flow"
@@ -352,6 +348,7 @@ impl Server {
             fallbacks,
             limit_fallback_upload,
             limit_fallback_download,
+            decryption,
             udp: c.udp,
             tfo: c.tfo,
             recent: Mutex::default(),
@@ -429,4 +426,61 @@ pub(crate) fn sample_with_fallback(
         tfo: false,
     })?;
     Ok((outbound, server, public))
+}
+
+#[cfg(test)]
+pub(crate) fn sample_with_encryption(
+    port: u16,
+    target: &str,
+    encryption: Option<String>,
+    decryption: Option<String>,
+) -> Result<(Outbound, Server)> {
+    use base64::Engine;
+    let private = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let public = PublicKey::from(&private).to_bytes();
+    let encode = |key: [u8; 32]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key);
+    let uuid = uuid::Uuid::from_bytes(rand::random()).to_string();
+    let secret = uuid::Uuid::from_bytes(rand::random()).to_string();
+    let security = || Security {
+        _kind: SecurityType::Vision,
+        config: Options::default(),
+    };
+    let outbound = Outbound::new(Proxy {
+        server: "127.0.0.1".into(),
+        port,
+        public_key: encode(public),
+        server_name: "cover.example".into(),
+        splice_secret: secret.clone(),
+        uuid: uuid.clone(),
+        security: security(),
+        short_id: "01".into(),
+        udp: true,
+        tfo: false,
+        flow: None,
+        encryption,
+        hybrid: true,
+        client_fingerprint: None,
+    })?;
+    let server = Server::new(Inbound {
+        private_key: encode(private.to_bytes()),
+        server_name: Some("cover.example".into()),
+        server_names: None,
+        splice_secret: secret,
+        target: target.into(),
+        xver: 0,
+        fallbacks: Vec::new(),
+        limit_fallback_upload: None,
+        limit_fallback_download: None,
+        uuid: Some(uuid),
+        users: None,
+        security: security(),
+        short_id: Some("01".into()),
+        short_ids: None,
+        max_time_diff: None,
+        decryption,
+        flow: None,
+        udp: true,
+        tfo: false,
+    })?;
+    Ok((outbound, server))
 }
