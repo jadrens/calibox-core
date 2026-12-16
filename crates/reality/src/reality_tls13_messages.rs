@@ -259,6 +259,7 @@ pub fn construct_finished(verify_data: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Default ALPN protocols for REALITY client (matches browser fingerprints)
+#[cfg(test)]
 pub const DEFAULT_ALPN_PROTOCOLS: &[&str] = &["h2", "http/1.1"];
 
 /// Construct TLS 1.3 ClientHello message
@@ -272,6 +273,7 @@ pub const DEFAULT_ALPN_PROTOCOLS: &[&str] = &["h2", "http/1.1"];
 /// * `server_name` - SNI hostname
 /// * `cipher_suites` - Cipher suite IDs to offer (e.g., &[0x1301, 0x1302, 0x1303])
 /// * `alpn_protocols` - ALPN protocols to offer (e.g., &["h2", "http/1.1"])
+#[cfg(test)]
 pub fn construct_client_hello(
     client_random: &[u8; 32],
     session_id: &[u8; 32],

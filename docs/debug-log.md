@@ -303,3 +303,9 @@ x86-64 双跳吞吐第一轮，16384 个 UDP 包中 32 个未在本批 50 ms 内
 - 快检命令（Linux Rust 1.100.0）：`cargo fmt -p calibox-dirtls -- --check` 通过；`git diff --cached --check` 通过；`cargo test -p calibox-dirtls --locked xudp` 12 项通过（1.82s）；`cargo test -p calibox-dirtls --locked encryption_tests` 6 项通过（0.18s）。
 - 回归有效性：临时让 `Session`/`MultiSession` 的 `Drop` 不回收时，两个取消用例和 source 复用用例失败；临时把入站投递改回 `send().await` 时，洪泛用例 3 次均超时 20 秒失败，恢复后 3 次通过。
 - 局限：未跑全工作区测试、clippy、`calibox-reality`、Xray-core/mihomo 跨实现联调；`establish_udp` 15 秒超时与 Fullcone 入站组合只在 dirtls 单元层模拟，未经真实进程验证。source 模式域名与同族 IP 目的地并存时的回包归属是按端口的启发式。
+
+## 2026-12-16 · VLESS REALITY Chrome 155 默认指纹回归
+
+- 对照 `jadrens/Xray-core`（固定 `refraction-networking/utls v1.8.3-0.20261108164504-a13c59ffe98b`，默认与 `chrome` 均为 `utls.HelloChrome_Auto` = `HelloChrome_155`，即 `Chrome 155.0.8059.40` macOS），核对 `crates/reality/src/fingerprint.rs` 输出的套件表、GREASE、ML-DSA 签名算法、`trust_anchors`（`0xca34` 共 28 项）、ALPS（`0x44cd`）、X25519 GREASE ECH（`0xfe0d`）、扩展洗牌与 `0x0301` 记录头。
+- `cargo test -p calibox-reality -p calibox-dirtls --locked`：`calibox-reality` 72 项通过（覆盖 Chrome 155 逐字段与 1955 字节抓包长度校验、默认构造、关闭混合组、服务端及原地升级握手、`firefox` 及其他名称拒绝），`calibox-dirtls` 22 项通过（验证省略 `client-fingerprint` 与显式 `chrome` 均回落发送 Chrome 155 ClientHello，拒绝 `firefox` 及其他非法名称）。
+- Linux Rust 1.100.0 下 `cargo fmt --all -- --check` 通过；`cargo test --workspace --locked` 337 项通过、0 项失败、2 项需隔离网络命名空间与 `CAP_NET_ADMIN` 的 TPROXY/TUN 测试忽略；`cargo clippy -p calibox-reality --all-targets --locked -- -D warnings` 0 警告；`cargo clippy -p calibox-dirtls --all-targets --locked` 仅余未改动 `crates/dirtls/src/hello.rs:109` 既有 `chunks_exact_to_as_chunks` 提示；`cargo run --locked -- --check -c examples/linux.yaml` 与 `examples/android.yaml` 均输出 `configuration valid`。本轮未实测 Go `xtls/reality` 在线对端互通。

@@ -91,7 +91,11 @@ fn hybrid_share_precedes_x25519_and_is_negotiated() {
             .unwrap()
     };
     assert!(find(&[0x11, 0xec, 0x04, 0xc0]) < find(&[0x00, 0x1d, 0x00, 0x20]));
-    assert!(hello.windows(6).any(|w| w == [0, 4, 0x11, 0xec, 0, 0x1d]));
+    assert!(
+        hello
+            .windows(8)
+            .any(|w| w == [0x11, 0xec, 0x00, 0x1d, 0x00, 0x17, 0x00, 0x18])
+    );
 }
 
 #[test]
