@@ -16,7 +16,11 @@ security:
 
 - 两端都需要 `server-name`、`splice-secret` 和 `security`。`udp` 默认开启。节点密钥和用户身份由部署者单独配置。
 - 出站配置 `server`、`port`、`public-key`、`uuid`，可填 `short-id`。`encryption` 仅允许 `none`。`flow` 默认 `xtls-rprx-vision-udp443`，显式选择 `xtls-rprx-vision` 会拒绝 UDP/443。
-- 入站配置 `listen`、`private-key` 和 `target`（主机和端口）。使用单个 `uuid` 或非空 `users` 数组。每项需要 `uuid`，可在 `security.config.vision-seed` 整体覆盖节点默认值。入站 `flow` 允许 `xtls-rprx-vision`，`decryption` 允许 `none`。
+- 入站配置 `listen`、`private-key` 和 `target`（`host:port`、本地端口或 Unix 套接字路径）。入站伪装域名可填 `server-name` 或非空 `server-names` 数组。使用单个 `uuid` 或非空 `users` 数组。每项需要 `uuid`，可在 `security.config.vision-seed` 整体覆盖节点默认值。入站 `flow` 允许 `xtls-rprx-vision`，`decryption` 允许 `none`。
+- 入站支持未授权流量透明回落：任何未通过 dirtls 拼接与 REALITY 认证的连接（含非 TLS 明文探测、SNI 不匹配、shortId/身份校验失败、重放等）均保留已读首包字节并原样透明转发到 `target`（或 `fallbacks` 中按 `name` 精确匹配的项）。
+- 入站可选 `xver`（`0` 关闭、`1` PROXY protocol v1、`2` PROXY protocol v2，默认 `0`），同时作用于未授权流量回落和 REALITY 认证通过后向 `target` 借证书模板时的建连。
+- 入站可选 `fallbacks` 数组，每项支持 `name`（SNI）、`alpn`、`path`（须以 `/` 开头）、`dest`（`host:port`、本地端口或 Unix 套接字路径）和 `xver`（`0`/`1`/`2`，默认 `0`）；覆盖按 SNI 分流的 TLS 回落及 REALITY 握手后非合法 VLESS 首包的回落。
+- 入站可选 `limit-fallback-upload` 与 `limit-fallback-download`，支持 `after-bytes`、`bytes-per-sec`、`burst-bytes-per-sec`，对回落连接进行令牌桶限速。
 - 入站可填 `short-id` 或 `short-ids`。每个 ID 为偶数个十六进制字符，上限 16。REALITY 的 `max-time-diff` 以毫秒计，默认 60000，时间戳精度为秒。
 - `vision-seed` 可省略，仅适用于包含 Vision 的安全类型。`packets` 上限 64，`regular-min`、`regular-max`、`long-min`、`long-max` 上限 2048 字节，`delay-min-ms`、`delay-max-ms` 和 `interval-ms` 上限 100 毫秒。`scheme` 支持从零开始的包索引、固定长度或长度区间及 `stop`。禁止将 `vision-seed` 直接放在节点或用户顶层。
 - 出站可填 `support-x25519mlkem768`（布尔，默认 `true`）：REALITY ClientHello 先发 X25519MLKEM768 再发 X25519，REALITY 认证使用普通 X25519。仅在对端早于该密钥交换的 REALITY 版本时设为 `false`。
