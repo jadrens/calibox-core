@@ -10,6 +10,7 @@ use parking_lot::Mutex;
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 use tokio::{net::UdpSocket, sync::mpsc, task::JoinHandle};
 
+#[derive(Clone)]
 pub struct PacketHandler {
     pub endpoint: Option<[u8; 8]>,
     pub engine: Arc<Engine>,
