@@ -284,3 +284,9 @@ x86-64 双跳吞吐第一轮，16384 个 UDP 包中 32 个未在本批 50 ms 内
 ## 2026-12-16 · REALITY 分支快速检查
 
 - `git diff --check` 和 `cargo check --locked --offline -p calibox-core -p calibox-dirtls -j 6` 通过，合并树与 `6938e2b` 一致。交付者记录了 DirTLS 27 项、REALITY 73 项测试通过，集成时按要求暂缓重复测试。
+
+## 2026-12-16 · DirTLS 原地升级连接复用核对
+
+- 代码走查：出站 `relay` 识别标签后在已有上游连接上 `resume`，只有握手失败才 `dial`。入站 `accept` 保留 `open_tcp` 得到的源站连接，把已读响应作为 Vision 首包转发。成功升级不写入非 TLS 1.3 缓存，后续连接继续先拼接再原地升级。未发现复用问题。
+- `cargo test -p calibox-dirtls --locked upgrade_tests` 7 项通过。本机回环计数：TLS 1.3、TLS 1.2、HRR 均为代理连接 1、源站连接 1、REALITY 目标 0；连续三条为 3、3、0；损坏升级为 2、2、1。
+- 按快速检查要求未跑全量测试和 clippy。源站首包在测试中一次写出，分段到达和 Go fork 对端未在本分支复测。

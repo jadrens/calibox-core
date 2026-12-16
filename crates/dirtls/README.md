@@ -49,4 +49,4 @@ Vision 支持命令 0、1、2。仅内层 TLS 1.3 使用非 CCM_8 套件、处�
 
 ## 互通验证
 
-`cargo test -p calibox-dirtls -p calibox-reality --locked` 覆盖直通、原地升级、升级失败回落和指纹设置。`python3 tests/interop/native.py` 检查源站连接次数、多目标 UDP、第三方回包和账号计量。独立 fork 测试的前提与结果见[调试日志](../../docs/debug-log.md#dirtls-与-xudp-互通)。
+`cargo test -p calibox-dirtls -p calibox-reality --locked` 覆盖直通、原地升级、升级失败回落和指纹设置。`upgrade_tests` 按连接计数核对复用：TLS 1.3 直通、TLS 1.2 升级和 HRR 升级各占一条客户端到代理的 TCP 和一条代理到源站的 TCP，源站只收到一次应用的 ClientHello，REALITY 目标不被拨号。同一出站对同一源站连续三条连接都保持原地升级。升级握手损坏时才出现第二条代理连接和一次 REALITY 目标拨号。`python3 tests/interop/native.py` 检查源站连接次数、多目标 UDP、第三方回包和账号计量。独立 fork 测试的前提与结果见[调试日志](../../docs/debug-log.md#dirtls-与-xudp-互通)。

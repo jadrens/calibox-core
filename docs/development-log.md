@@ -150,3 +150,7 @@ TUN 使用逻辑入站名交付 TCP/UDP 流量，53 端口也交给根引擎。H
 ## 2026-12-16 · REALITY 服务端回落
 
 - 集成 `feat/reality-fallback` 的 `6938e2b`，包括服务端回落、多个服务名、PROXY protocol 和上下行限速。配置字段见[配置说明](configuration.md)。
+
+## 2026-12-16 · DirTLS 原地升级连接复用核对
+
+- 原地升级的实现未改。`crates/dirtls/src/upgrade_tests.rs` 增加源站和 REALITY 目标的 TCP 接受计数，新增同一出站连续三条连接的复用用例。行为和配置契约不变，说明见 [dirtls README](../crates/dirtls/README.md#互通验证)。
