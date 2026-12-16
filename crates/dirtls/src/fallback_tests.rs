@@ -6,7 +6,10 @@ use anyhow::Result;
 use calibox_reality::{RealityClientConfig, RealityClientConnection};
 use calibox_transport::{Flow, Handler, Stream};
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -364,5 +367,264 @@ async fn fallback_download_rate_limit_throttles_after_bytes() -> Result<()> {
 
     target_task.await??;
     server_task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn reality_caches_target_template_across_connections() -> Result<()> {
+    let target_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let target_addr = target_listener.local_addr()?;
+    let target_accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_counter = target_accepts.clone();
+    let target_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = target_listener.accept().await {
+            accepts_counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut rec_hdr = [0u8; 5];
+                if sock.read_exact(&mut rec_hdr).await.is_ok() {
+                    let len = u16::from_be_bytes([rec_hdr[3], rec_hdr[4]]) as usize;
+                    let mut body = vec![0u8; len];
+                    let _ = sock.read_exact(&mut body).await;
+                    let _ = sock.write_all(&mock_target_tls13_flight()).await;
+                    let _ = sock.flush().await;
+                }
+            });
+        }
+    });
+
+    let server_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let server_addr = server_listener.local_addr()?;
+    let (outbound, server, _public) = make_server_and_outbound(
+        server_addr.port(),
+        target_addr.to_string(),
+        0,
+        Vec::new(),
+        None,
+        None,
+    )?;
+    let server_task =
+        tokio::spawn(server.serve(server_listener, "vless-in".into(), Arc::new(EchoHandler)));
+
+    for i in 0..3 {
+        let mut stream = outbound
+            .connect(Flow {
+                user: None,
+                source: "127.0.0.1:12345".parse()?,
+                inbound: "test".into(),
+                host: "example.com".into(),
+                port: 80,
+            })
+            .await?;
+        let msg = format!("cached-reality-{i}");
+        stream.write_all(msg.as_bytes()).await?;
+        let mut got = vec![0u8; msg.len()];
+        timeout(Duration::from_secs(5), stream.read_exact(&mut got)).await??;
+        assert_eq!(got, msg.as_bytes());
+    }
+
+    assert_eq!(target_accepts.load(Ordering::SeqCst), 1);
+    server_task.abort();
+    target_task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn reality_succeeds_when_target_returns_hrr_or_is_unreachable() -> Result<()> {
+    // Sub-case A: target replies with a TLS 1.3 HelloRetryRequest.
+    let hrr_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let hrr_addr = hrr_listener.local_addr()?;
+    let hrr_task = tokio::spawn(async move {
+        let (mut sock, _) = hrr_listener.accept().await?;
+        let mut rec_hdr = [0u8; 5];
+        sock.read_exact(&mut rec_hdr).await?;
+        let len = u16::from_be_bytes([rec_hdr[3], rec_hdr[4]]) as usize;
+        let mut body = vec![0u8; len];
+        sock.read_exact(&mut body).await?;
+        let mut hrr = vec![2, 0, 0, 46, 3, 3];
+        hrr.extend_from_slice(&[
+            0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65,
+            0xb8, 0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2,
+            0xc8, 0xa8, 0x33, 0x9c,
+        ]);
+        hrr.extend_from_slice(&[0, 0x13, 1, 0, 0, 6, 0, 43, 0, 2, 3, 4]);
+        let mut record = vec![22, 3, 3];
+        record.extend_from_slice(&(hrr.len() as u16).to_be_bytes());
+        record.extend_from_slice(&hrr);
+        sock.write_all(&record).await?;
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let server_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let server_addr = server_listener.local_addr()?;
+    let (outbound, server, _public) = make_server_and_outbound(
+        server_addr.port(),
+        hrr_addr.to_string(),
+        0,
+        Vec::new(),
+        None,
+        None,
+    )?;
+    let server_task =
+        tokio::spawn(server.serve(server_listener, "vless-in".into(), Arc::new(EchoHandler)));
+
+    let mut stream = outbound
+        .connect(Flow {
+            user: None,
+            source: "127.0.0.1:12345".parse()?,
+            inbound: "test".into(),
+            host: "example.com".into(),
+            port: 80,
+        })
+        .await?;
+    let msg = b"hrr-resilient-reality";
+    stream.write_all(msg).await?;
+    let mut got = vec![0u8; msg.len()];
+    timeout(Duration::from_secs(5), stream.read_exact(&mut got)).await??;
+    assert_eq!(&got, msg);
+    hrr_task.await??;
+    server_task.abort();
+
+    // Sub-case B: unreachable target address.
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let closed_addr = closed_listener.local_addr()?;
+    drop(closed_listener);
+
+    let server_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let server_addr = server_listener.local_addr()?;
+    let (outbound, server, _public) = make_server_and_outbound(
+        server_addr.port(),
+        closed_addr.to_string(),
+        0,
+        Vec::new(),
+        None,
+        None,
+    )?;
+    let server_task =
+        tokio::spawn(server.serve(server_listener, "vless-in".into(), Arc::new(EchoHandler)));
+
+    let mut stream = outbound
+        .connect(Flow {
+            user: None,
+            source: "127.0.0.1:12346".parse()?,
+            inbound: "test".into(),
+            host: "example.com".into(),
+            port: 80,
+        })
+        .await?;
+    let msg = b"unreachable-target-resilient-reality";
+    stream.write_all(msg).await?;
+    let mut got = vec![0u8; msg.len()];
+    timeout(Duration::from_secs(5), stream.read_exact(&mut got)).await??;
+    assert_eq!(&got, msg);
+    server_task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn reality_target_probe_collects_multiple_separate_encrypted_records() -> Result<()> {
+    let target_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let target_addr = target_listener.local_addr()?;
+    let mut expected_flight = Vec::new();
+    let mut sh = vec![2, 0, 0, 46, 3, 3];
+    sh.extend_from_slice(&[0x11; 32]);
+    sh.extend_from_slice(&[0, 0x13, 1, 0, 0, 6, 0, 43, 0, 2, 3, 4]);
+    expected_flight.extend_from_slice(&[22, 3, 3]);
+    expected_flight.extend_from_slice(&(sh.len() as u16).to_be_bytes());
+    expected_flight.extend_from_slice(&sh);
+    expected_flight.extend_from_slice(&[20, 3, 3, 0, 1, 1]);
+    let separate_payload_lens = [59usize, 895, 123, 59];
+    for (idx, payload_len) in separate_payload_lens.iter().enumerate() {
+        expected_flight.extend_from_slice(&[23, 3, 3]);
+        expected_flight.extend_from_slice(&(*payload_len as u16).to_be_bytes());
+        expected_flight.extend(vec![(idx + 1) as u8; *payload_len]);
+    }
+    let flight_bytes = expected_flight.clone();
+
+    let target_task = tokio::spawn(async move {
+        let (mut sock, _) = target_listener.accept().await?;
+        let mut rec_hdr = [0u8; 5];
+        sock.read_exact(&mut rec_hdr).await?;
+        let len = u16::from_be_bytes([rec_hdr[3], rec_hdr[4]]) as usize;
+        let mut body = vec![0u8; len];
+        sock.read_exact(&mut body).await?;
+        sock.write_all(&flight_bytes).await?;
+        sock.flush().await?;
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let server_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let server_addr = server_listener.local_addr()?;
+    let (_outbound, server, _public) = make_server_and_outbound(
+        server_addr.port(),
+        target_addr.to_string(),
+        0,
+        Vec::new(),
+        None,
+        None,
+    )?;
+
+    let local_addr: std::net::SocketAddr = "127.0.0.1:443".parse()?;
+    let source_addr: std::net::SocketAddr = "127.0.0.1:50000".parse()?;
+    let probed = server
+        .probe_target_template("cover.example", source_addr, local_addr)
+        .await?;
+    target_task.await??;
+    assert_eq!(probed.len(), 6);
+    assert_eq!(
+        probed.iter().skip(2).map(|r| r.len()).collect::<Vec<_>>(),
+        separate_payload_lens
+            .iter()
+            .map(|len| 5 + len)
+            .collect::<Vec<_>>()
+    );
+    drop(server_listener);
+
+    // Verify a REALITY handshake completes cleanly using a target serving this multi-record flight.
+    let target_listener2 = TcpListener::bind("127.0.0.1:0").await?;
+    let target_addr2 = target_listener2.local_addr()?;
+    let flight_bytes2 = expected_flight;
+    let target_task2 = tokio::spawn(async move {
+        let (mut sock, _) = target_listener2.accept().await?;
+        let mut rec_hdr = [0u8; 5];
+        sock.read_exact(&mut rec_hdr).await?;
+        let len = u16::from_be_bytes([rec_hdr[3], rec_hdr[4]]) as usize;
+        let mut body = vec![0u8; len];
+        sock.read_exact(&mut body).await?;
+        sock.write_all(&flight_bytes2).await?;
+        sock.flush().await?;
+        Ok::<_, anyhow::Error>(())
+    });
+    let server_listener2 = TcpListener::bind("127.0.0.1:0").await?;
+    let server_addr2 = server_listener2.local_addr()?;
+    let (outbound2, server2, _public2) = make_server_and_outbound(
+        server_addr2.port(),
+        target_addr2.to_string(),
+        0,
+        Vec::new(),
+        None,
+        None,
+    )?;
+    let server_task2 = tokio::spawn(server2.serve(
+        server_listener2,
+        "vless-in".into(),
+        Arc::new(EchoHandler),
+    ));
+
+    let mut stream = outbound2
+        .connect(Flow {
+            user: None,
+            source: "127.0.0.1:12347".parse()?,
+            inbound: "test".into(),
+            host: "example.com".into(),
+            port: 80,
+        })
+        .await?;
+    let msg = b"multi-record-separate-template";
+    stream.write_all(msg).await?;
+    let mut got = vec![0u8; msg.len()];
+    timeout(Duration::from_secs(5), stream.read_exact(&mut got)).await??;
+    assert_eq!(&got, msg);
+    target_task2.await??;
+    server_task2.abort();
     Ok(())
 }

@@ -213,3 +213,7 @@ TUN 使用逻辑入站名交付 TCP/UDP 流量，53 端口也交给根引擎。H
 ## 2026-12-16 · REALITY 客户端补发 TLS 1.3 ChangeCipherSpec
 
 - 在 `crates/reality/src/reality_client_connection.rs` 中发送加密 `Client Finished` 之前先写入 6 字节 RFC 8446 Middlebox Compatibility Mode `ChangeCipherSpec` 记录（`14 03 03 00 01 01`），同时覆盖标准 REALITY 握手与 DirTLS `in_place` 原地升级路径；`hybrid_tests` 与 `in_place_tests` 验证线缆前置字节及分片 `CCS + Finished` 处理。
+
+## 2026-12-16 · REALITY 服务端目标模板缓存与 HRR 容错
+
+- 在 `crates/reality` 提供干净纯 X25519 的 `probe_client_hello`，并在 `crates/dirtls` 为 `Server` 增加按命中 SNI 惰性并发去重的 `TargetTemplateCache`（成功缓存 300s、失败负缓存 30s、最多 64 项）。`probe_target_template` 支持读取 `target` 返回的最多 4 条独立 `0x17` 握手记录（单条合包 `>512` 字节时提前结束），遇到 `target` 返回 HRR 或不可达时回退默认 `vec![]` 响应构建，不再让已认证 REALITY 握手失败。

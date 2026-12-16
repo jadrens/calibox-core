@@ -35,6 +35,7 @@ pub use reality_certificate::{
 };
 pub use reality_client_connection::{RealityClientConfig, RealityClientConnection};
 pub use reality_server_connection::{RealityServerConfig, RealityServerConnection};
+pub use reality_tls13_messages::probe_client_hello;
 
 fn allocate_vec(size: usize) -> Vec<u8> {
     vec![0; size]

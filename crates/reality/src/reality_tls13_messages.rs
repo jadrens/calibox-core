@@ -4,12 +4,13 @@
 // Construct TLS 1.3 handshake messages for REALITY protocol
 
 use super::common::{
-    HANDSHAKE_TYPE_CERTIFICATE, HANDSHAKE_TYPE_CERTIFICATE_VERIFY,
+    CONTENT_TYPE_HANDSHAKE, HANDSHAKE_TYPE_CERTIFICATE, HANDSHAKE_TYPE_CERTIFICATE_VERIFY,
     HANDSHAKE_TYPE_ENCRYPTED_EXTENSIONS, HANDSHAKE_TYPE_FINISHED, HANDSHAKE_TYPE_SERVER_HELLO,
     VERSION_TLS_1_2_MAJOR, VERSION_TLS_1_2_MINOR,
 };
-use aws_lc_rs::signature::Ed25519KeyPair;
-use std::io::Result;
+use aws_lc_rs::{agreement, signature::Ed25519KeyPair};
+use rand::Rng;
+use std::io::{self, Result};
 
 /// Construct ServerHello message
 ///
@@ -259,8 +260,38 @@ pub fn construct_finished(verify_data: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Default ALPN protocols for REALITY client (matches browser fingerprints)
-#[cfg(test)]
 pub const DEFAULT_ALPN_PROTOCOLS: &[&str] = &["h2", "http/1.1"];
+
+/// Construct a clean TLS 1.3 ClientHello record (X25519 only, random session ID)
+/// for probing a REALITY target's record framing without leaking client auth
+/// material or triggering hybrid ML-KEM HelloRetryRequests.
+pub fn probe_client_hello(server_name: &str) -> Result<Vec<u8>> {
+    let mut rng = rand::rng();
+    let mut private_bytes = [0u8; 32];
+    rng.fill_bytes(&mut private_bytes);
+    let private_key = agreement::PrivateKey::from_private_key(&agreement::X25519, &private_bytes)
+        .map_err(|_| io::Error::other("Failed to create X25519 probe key"))?;
+    let public_key = private_key
+        .compute_public_key()
+        .map_err(|_| io::Error::other("Failed to compute X25519 probe key"))?;
+    let mut client_random = [0u8; 32];
+    let mut session_id = [0u8; 32];
+    rng.fill_bytes(&mut client_random);
+    rng.fill_bytes(&mut session_id);
+    let client_hello = construct_client_hello(
+        &client_random,
+        &session_id,
+        public_key.as_ref(),
+        server_name,
+        &[0x1301, 0x1302, 0x1303],
+        DEFAULT_ALPN_PROTOCOLS,
+        None,
+    )?;
+    let mut record = write_record_header(CONTENT_TYPE_HANDSHAKE, client_hello.len() as u16);
+    record[2] = 1;
+    record.extend_from_slice(&client_hello);
+    Ok(record)
+}
 
 /// Construct TLS 1.3 ClientHello message
 ///
@@ -273,7 +304,6 @@ pub const DEFAULT_ALPN_PROTOCOLS: &[&str] = &["h2", "http/1.1"];
 /// * `server_name` - SNI hostname
 /// * `cipher_suites` - Cipher suite IDs to offer (e.g., &[0x1301, 0x1302, 0x1303])
 /// * `alpn_protocols` - ALPN protocols to offer (e.g., &["h2", "http/1.1"])
-#[cfg(test)]
 pub fn construct_client_hello(
     client_random: &[u8; 32],
     session_id: &[u8; 32],
