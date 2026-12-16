@@ -207,6 +207,7 @@ async fn serve_mixed(socket: TcpStream, session: Session) -> Result<()> {
 pub struct Outbound {
     config: Proxy,
     tls: Option<tls::Client>,
+    dialer: Option<calibox_core::Dialer>,
 }
 
 impl Outbound {
@@ -225,10 +226,19 @@ impl Outbound {
         } else {
             None
         };
-        Ok(Self { config, tls })
+        Ok(Self {
+            config,
+            tls,
+            dialer: None,
+        })
     }
 
-    async fn dial(&self) -> Result<TcpStream> {
+    pub fn with_dialer(mut self, dialer: Option<calibox_core::Dialer>) -> Self {
+        self.dialer = dialer;
+        self
+    }
+
+    async fn dial_direct(&self) -> Result<TcpStream> {
         calibox_core::net::connect((self.config.server.as_str(), self.config.port))
             .await
             .context("connecting to upstream proxy")
@@ -240,14 +250,17 @@ impl Handler for Outbound {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
         ensure!(flow.port != 0, "invalid destination port");
         timeout(HANDSHAKE, async {
-            let socket = self.dial().await?;
+            let socket: Stream = match &self.dialer {
+                Some(dialer) => dialer.tcp(&self.config.server, self.config.port).await?,
+                None => Box::new(self.dial_direct().await?),
+            };
             let auth = self.config.auth.as_ref();
             match self.config.protocol {
                 Protocol::Socks5 => socks::connect(socket, auth, flow).await,
                 Protocol::Http | Protocol::Https => {
                     let stream: Stream = match &self.tls {
                         Some(client) => client.connect(socket).await?,
-                        None => Box::new(socket),
+                        None => socket,
                     };
                     http::connect(stream, auth, flow).await
                 }
@@ -265,9 +278,7 @@ impl Handler for Outbound {
         );
         ensure!(flow.port != 0, "invalid destination port");
         timeout(HANDSHAKE, async {
-            socks::associate(self.dial().await?, self.config.auth.as_ref(), flow)
-                .await
-                .map(Some)
+            socks::associate(self, flow).await.map(Some)
         })
         .await
         .context("SOCKS5 UDP timeout")?

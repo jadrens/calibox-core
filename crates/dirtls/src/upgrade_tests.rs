@@ -28,7 +28,9 @@ struct Route {
 impl Handler for Route {
     async fn connect(&self, _: Flow) -> Result<Stream> {
         self.opened.fetch_add(1, Ordering::SeqCst);
-        Ok(Box::new(TcpStream::connect(self.origin).await?))
+        let socket = TcpStream::connect(self.origin).await?;
+        // Dialers may return a buffered stream without a directly usable fd.
+        Ok(Box::new(tokio::io::BufReader::new(socket)))
     }
 }
 
@@ -109,7 +111,17 @@ async fn flow(answer: Vec<u8>, corrupt: bool, fingerprint: Option<&str>) -> Resu
     // shows up as a second connection.
     let front = TcpListener::bind("127.0.0.1:0").await?;
     let inbound = TcpListener::bind("127.0.0.1:0").await?;
-    let (outbound, server) = sample(front.local_addr()?.port(), &target_address, fingerprint)?;
+    let (mut outbound, server) = sample(front.local_addr()?.port(), &target_address, fingerprint)?;
+    // A failed upgrade must redial through the same handler, including after
+    // the first connect future returns and the relay is running on its own.
+    let dialer = Arc::new(Route {
+        origin: front.local_addr()?,
+        opened: AtomicUsize::new(0),
+    });
+    if corrupt {
+        outbound.server = "edge.invalid".into();
+        outbound = outbound.with_dialer(Some(calibox_core::Dialer::new(dialer.clone())));
+    }
     let address = inbound.local_addr()?;
     tokio::spawn(server.serve(inbound, "in".into(), route.clone()));
     let wire = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
@@ -174,6 +186,9 @@ async fn flow(answer: Vec<u8>, corrupt: bool, fingerprint: Option<&str>) -> Resu
         assert!(pong == ping);
     }
     let wire = wire.lock().unwrap().clone();
+    if corrupt {
+        assert_eq!(dialer.opened.load(Ordering::SeqCst), 2);
+    }
     Ok(Outcome {
         answer: got,
         wire,

@@ -261,6 +261,7 @@ pub(crate) fn build_client(
     plugin_opts: Option<&PluginOpts>,
     server_host: &str,
     server_port: u16,
+    chained: bool,
 ) -> Result<ClientPlugin> {
     let Some(name) = plugin else {
         ensure!(
@@ -320,6 +321,7 @@ pub(crate) fn build_client(
             )?))
         }
         program => {
+            ensure!(!chained, "external SIP003 cannot use dialer-proxy");
             let opts_str = plugin_opts.map(PluginOpts::to_sip003_string);
             let proc = Sip003Process::spawn_client(
                 program,
@@ -399,14 +401,23 @@ pub(crate) fn build_server(
 }
 
 impl ClientPlugin {
-    pub(crate) async fn dial(&self, host: &str, port: u16, tfo: bool) -> Result<Stream> {
+    pub(crate) async fn dial(
+        &self,
+        host: &str,
+        port: u16,
+        tfo: bool,
+        dialer: Option<&calibox_core::Dialer>,
+    ) -> Result<Stream> {
         if let Self::External(proc) = self {
             let stream = proc.connect_local().await?;
             return Ok(Box::new(stream));
         }
-        let tcp = crate::tfo::connect(host, port, tfo).await?;
+        let tcp: Stream = match dialer {
+            Some(d) => d.tcp(host, port).await?,
+            None => Box::new(crate::tfo::connect(host, port, tfo).await?),
+        };
         match self {
-            Self::None => Ok(Box::new(tcp)),
+            Self::None => Ok(tcp),
             Self::Obfs(cfg) => match cfg.mode {
                 ObfsMode::Http => Ok(Box::new(HttpObfsClient::new(
                     tcp,

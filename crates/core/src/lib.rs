@@ -1,3 +1,5 @@
+mod dialer;
+pub use dialer::Dialer;
 pub mod net;
 #[cfg(target_os = "linux")]
 pub mod splice;

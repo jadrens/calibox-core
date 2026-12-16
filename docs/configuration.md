@@ -28,6 +28,35 @@ route:
 
 证书、CA、`dns.cache.database` 和 `data-dir` 相对 YAML 所在目录解析。`DIRECT` 优先使用已启用的 hosts，未命中时查询 `dns.nameserver`，省略上游时使用操作系统解析器，结果过滤本池地址。该解析器应能返回真实 IP，代理服务器自身也需要可达的地址。`REJECT` 终止请求。两者是内置名称。
 
+## 出站拨号代理
+
+路由选中 `edge` 后，calibox 先通过 `a` 连接 `edge.example:1080`，再由 `edge` 连接业务目标。以下片段中的地址需要替换为实际服务地址。
+
+```yaml
+outbounds:
+  - { name: a, type: socks5, server: a.example, port: 1080 }
+  - { name: b, type: socks5, server: b.example, port: 1080, allowed-dialer-group: [] }
+  - name: edge
+    type: socks5
+    server: edge.example
+    port: 1080
+    dialer-proxy: pool
+    allowed-dialer-group: [pool]
+groups:
+  - { name: pool, type: dialer, proxies: [a, b] }
+route:
+  - MATCH,edge
+```
+
+- 出站的 `dialer-proxy` 可写出站名、拨号组名或 `DIRECT`，省略时直接连接该出站的服务器。代理建连失败时返回错误。
+- `type: dialer` 的 `proxies` 至少包含一个出站或 `DIRECT`，默认采用首项。组内不能嵌套组。出站自身可以再指定上游。启动校验包含默认拨号组的所有成员，拒绝未知引用、环路和超过 16 个出站的链路。
+- 拨号组默认隐藏，普通路由、策略组、`/proxies`、`/group` 和自动 `GLOBAL` 均排除隐藏组。设置 `hidden: false` 后该组同时作为普通选择组，沿用成员选择持久化规则。
+- `allowed-dialer-group` 限定 API 可切换的组及其成员，省略时授权所有拨号组，空数组禁止覆盖。配置默认值独立生效。只有授权组显式包含 `DIRECT` 时，API 才能直接选它。
+
+控制器沿用 REST 鉴权。查询 `GET /dialers/edge` 后，向 `PUT /dialers/edge` 发送 `{"name":"b"}` 将该出站固定到成员 b，发送 `{"name":"pool"}` 恢复跟随组。选择成员只覆盖该出站。可见组还可用 `PUT /proxies/{组名}` 改变所有跟随者的上游。`DELETE /dialers/edge` 恢复配置默认值。逐出站覆盖仅在当前运行实例有效，重载或重启后清除。[控制器字段](../crates/webapi/README.md#拨号选择)
+
+切换时，依赖该节点的新连接和新 UDP 会话同时采用新链路。已有连接和 UDP 会话继续使用原链路。HTTP(S)、VLESS（含 XUDP）、SS 的 UoT 通过 TCP 拨号。SOCKS5 UDP 需要 TCP 控制通道及 UDP 数据通道，SS 和 SS2022 原生 UDP 也需要上游支持 UDP。HY2 的所有业务都通过 UDP 建立 QUIC。链式 HY2 不支持跳端口，链式 SS 不支持外部 SIP003 客户端。上游无法承载时，配置检查、切换或实际建连会返回错误。
+
 ## 协议后端
 
 `--check` 和运行时使用同一组 Rust 适配器。默认只需一个 calibox 可执行文件。SS 和 SS2022 的 `obfs`、`v2ray-plugin` 和 `shadow-tls` 在进程内运行。显式指定其他 SIP003 程序名时需另行提供该可执行文件，出站构建时可能启动它。入站将客户端地址、逻辑入口和目标直接提交给核心。配置检查失败时返回错误，连接失败时沿用已选节点的错误处理策略。
@@ -335,7 +364,7 @@ curl -fsS -X POST http://127.0.0.1:19090/cache/fakeip/flush
 
 `PATCH /configs` 接收 `mode` 和 `find-process-mode` 任意非空组合。所有字段通过校验后一次生效，未知字段或非法值返回 400。只影响新建会话，重载后采用 YAML 值。
 
-- `rule`（默认）按 `route` 首次命中选路。`direct` 选 DIRECT。`global` 选 GLOBAL。未声明同名组或节点时，自动按配置顺序加入全部组、全部节点、DIRECT 和 REJECT。
+- `rule`（默认）按 `route` 首次命中选路。`direct` 选 DIRECT。`global` 选 GLOBAL。未声明同名组或节点时，自动按配置顺序加入可见组、全部节点、DIRECT 和 REJECT。
 - `always` 尝试为每条连接获取进程信息，启用控制器时默认使用。`strict` 仅按规则需求查询，关闭控制器时默认使用。权限不足时进程字段可能为空。
 
 `PUT /configs` 传空对象或启动文件的 `path` 时重读磁盘，也接受 `{"payload":"<完整 YAML>"}` 临时替换。`POST /restart` 在进程内重新读取启动文件并重建服务。绑定失败时回滚。成功后旧连接与订阅关闭。修改路由标记需重新启动进程。

@@ -128,3 +128,9 @@ TUN 使用逻辑入站名交付 TCP/UDP 流量，53 端口也交给根引擎。H
 - `Resolver::exchange_udp` 用于独立监听与两条 UDP 接管路径，按客户端容量设置截断标志。TCP 和面板沿用完整应答。地址策略覆盖应答、权威和附加区。
 - DIRECT 正缓存受应答链 TTL 限制。引导使用独立的 `AnswerCache` 实例，以代次检查阻止清理前的结果回填。`GET /configs` 公开两组上游的协议、主机和显式端口，省略路径和参数。
 - 增加混合上游与 UDP 大应答、零 TTL 与引导并发清理回归，更新控制器脱敏和根配置契约测试。详见 [DNS 验收修复记录](../.agent/logs/20261216-devin-2c12c71c-dns-fixes.md)。
+
+## 2026-12-16 · 出站拨号代理
+
+- 新增出站 `dialer-proxy`、`allowed-dialer-group` 和默认隐藏的 `type: dialer`。控制器支持逐出站查询、切换到组或其成员、恢复配置值。可见拨号组复用普通选择组的持久化。
+- `src/dialer.rs` 解析引用并校验依赖图，切换时替换上游路径变化的节点及下游协议实例，避免新会话沿用旧 QUIC 连接或 XUDP 隧道。引擎继续通过节点表调用 `Handler`。
+- HTTP(S)、SOCKS5、SS、SS2022、HY2 和 VLESS 适配器经 `core::Dialer` 连接服务器。SOCKS5 的控制与中继、VLESS 的重拨和 SS 的 UoT 均沿用同一链路。HY2 通过 Quinn 抽象套接字使用上游 UDP 会话。[配置与限制](configuration.md#出站拨号代理)

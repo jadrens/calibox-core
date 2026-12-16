@@ -33,6 +33,7 @@ pub struct Engine {
     pub stats: Arc<Stats>,
     public_config: Value,
     public_nodes: Value,
+    dialers: Arc<crate::dialer::Dialers>,
     history: crate::delay::History,
     probes: tokio::sync::Semaphore,
     routing: parking_lot::RwLock<Routing>,
@@ -44,7 +45,7 @@ impl Engine {
         check: bool,
         previous: Option<&Self>,
     ) -> Result<Self> {
-        let mut selectors = cfg.groups.clone();
+        let mut selectors = crate::dialer::selectors(cfg)?;
         if !selectors.iter().any(|group| group.name == "GLOBAL")
             && !cfg.outbounds.iter().any(|node| node.name == "GLOBAL")
         {
@@ -57,6 +58,7 @@ impl Engine {
             selectors.push(calibox_group::Group {
                 name: "GLOBAL".into(),
                 kind: "select".into(),
+                hidden: None,
                 proxies,
             });
         }
@@ -89,6 +91,7 @@ impl Engine {
             String::new()
         };
         let dns = Resolver::new(settings, &system_hosts)?;
+        let dialers = crate::dialer::Dialers::new(cfg, &groups)?;
         let mut nodes: HashMap<String, Arc<dyn Handler>> = HashMap::new();
         nodes.insert(
             "DIRECT".into(),
@@ -99,7 +102,7 @@ impl Engine {
             "REJECT": {"name":"REJECT", "type":"Reject", "history":[]}
         });
         for node in &cfg.outbounds {
-            let outbound = calibox_outbound::build(node)?;
+            let outbound = dialers.handler(&node.name);
             nodes.insert(node.name.clone(), outbound);
             let kind = match node.kind.as_str() {
                 "http" | "https" => "Http",
@@ -189,6 +192,7 @@ impl Engine {
             stats: Arc::default(),
             public_config,
             public_nodes,
+            dialers,
             history: crate::delay::History::new(),
             probes: tokio::sync::Semaphore::new(16),
             routing: parking_lot::RwLock::new(Routing {
@@ -202,6 +206,14 @@ impl Engine {
                     }),
             }),
         })
+    }
+    fn selection_guard(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, ControlError> {
+        let runtime = self.runtime.as_ref().ok_or(ControlError::Internal)?;
+        let guard = runtime.operation.blocking_lock();
+        if !std::ptr::eq(runtime.current.read().as_ptr(), self) {
+            return Err(ControlError::Invalid);
+        }
+        Ok(guard)
     }
     async fn measure(&self, name: &str, query: &calibox_webapi::Delay) -> u16 {
         let probe = async {
@@ -588,18 +600,19 @@ impl Control for Engine {
     fn traffic(&self) -> Value {
         self.stats.traffic()
     }
+    fn dialers(&self, name: Option<&str>) -> Result<Value, ControlError> {
+        self.dialers.snapshot(name)
+    }
+    fn set_dialer(&self, name: &str, choice: Option<&str>) -> Result<(), ControlError> {
+        let _guard = self.selection_guard()?;
+        self.dialers.change(name, choice)
+    }
     fn select(&self, group: &str, name: &str) -> Result<(), ControlError> {
         if !self.groups.has_member(group, name) {
             return Err(ControlError::Invalid);
         }
-        let runtime = self.runtime.as_ref().ok_or(ControlError::Internal)?;
-        let _guard = runtime.operation.blocking_lock();
-        if !std::ptr::eq(runtime.current.read().as_ptr(), self) {
-            return Err(ControlError::Invalid);
-        }
-        self.groups
-            .select(group, name)
-            .map_err(|_| ControlError::Internal)
+        let _guard = self.selection_guard()?;
+        self.dialers.select(&self.groups, group, name)
     }
     fn flush_fakeip(&self) -> Result<(), ControlError> {
         self.dns

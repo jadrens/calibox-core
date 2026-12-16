@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use calibox_core::Stream;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
 use std::sync::Arc;
-use tokio::net::TcpStream;
+
 use tokio_rustls::{
     TlsAcceptor, TlsConnector,
     rustls::{ClientConfig, RootCertStore, ServerConfig, crypto::aws_lc_rs},
@@ -47,7 +47,7 @@ impl Client {
         })
     }
 
-    pub async fn connect(&self, socket: TcpStream) -> Result<Stream> {
+    pub async fn connect(&self, socket: Stream) -> Result<Stream> {
         Ok(Box::new(
             self.connector.connect(self.name.clone(), socket).await?,
         ))

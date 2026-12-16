@@ -32,6 +32,7 @@ const NO_ERROR: u32 = 0x100;
 pub(crate) const PROTOCOL_ERROR: u32 = 0x101;
 
 pub struct Outbound {
+    dialer: Option<calibox_core::Dialer>,
     server: String,
     port: u16,
     sni: String,
@@ -150,16 +151,41 @@ impl Outbound {
                 .transpose()?,
             hop,
             session: Mutex::new(None),
+            dialer: None,
         })
     }
 
+    pub fn with_dialer(mut self, dialer: Option<calibox_core::Dialer>) -> Result<Self> {
+        ensure!(
+            dialer.is_none() || self.hop.is_none(),
+            "HY2 port hopping needs a direct UDP socket"
+        );
+        self.dialer = dialer;
+        Ok(self)
+    }
+
     async fn dial(&self) -> Result<(Connection, Option<quinn::ZeroRttAccepted>)> {
-        // Only the proxy's address goes through the local resolver.
+        // The abstract socket uses a stable peer label. The dialer receives the
+        // original domain, so it can resolve it on the far side of the tunnel.
+        let peers = if let Some(dialer) = &self.dialer {
+            let ip = self
+                .server
+                .parse()
+                .unwrap_or_else(|_| [192, 0, 2, 1].into());
+            let remote = SocketAddr::new(ip, self.port);
+            let association = dialer.udp(&self.server, self.port).await?;
+            vec![(
+                remote,
+                Some(crate::tunnel::Tunnel::new(remote, association)),
+            )]
+        } else {
+            lookup_host((self.server.as_str(), self.port))
+                .await?
+                .map(|remote| (remote, None))
+                .collect()
+        };
         let mut attempts = JoinSet::new();
-        for (i, remote) in lookup_host((self.server.as_str(), self.port))
-            .await?
-            .enumerate()
-        {
+        for (i, (remote, tunnel)) in peers.into_iter().enumerate() {
             let early = self.early;
             let chrome = self.chrome;
             let tls = self.tls.clone();
@@ -176,8 +202,10 @@ impl Outbound {
                     SocketAddr::from(([0; 16], 0))
                 };
                 let runtime = Arc::new(quinn::TokioRuntime);
-                let mut socket: Arc<dyn AsyncUdpSocket> =
-                    runtime.wrap_udp_socket(calibox_core::net::udp_socket(bind)?)?;
+                let mut socket: Arc<dyn AsyncUdpSocket> = match tunnel {
+                    Some(tunnel) => Arc::new(tunnel),
+                    None => runtime.wrap_udp_socket(calibox_core::net::udp_socket(bind)?)?,
+                };
                 if let Some((ports, interval)) = hop {
                     socket = Arc::new(hop::Client::new(socket, remote, ports, interval));
                 }
@@ -357,7 +385,7 @@ impl Handler for Outbound {
                 .udp
                 .as_ref()
                 .context("HY2 server does not support UDP")?;
-            udp.associate(session.conn.clone(), address).map(Some)
+            udp.associate(session, address).map(Some)
         })
         .await
         .context("HY2 UDP association timeout")?

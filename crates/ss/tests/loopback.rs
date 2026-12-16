@@ -367,6 +367,42 @@ async fn all_ciphers() -> Result<()> {
 }
 
 #[tokio::test]
+async fn ss2022_via_dialer() -> Result<()> {
+    struct Relay(SocketAddr);
+    #[async_trait]
+    impl Handler for Relay {
+        async fn connect(&self, flow: Flow) -> Result<Stream> {
+            ensure!(flow.host == "ss.invalid" && flow.port == self.0.port());
+            Ok(Box::new(TcpStream::connect(self.0).await?))
+        }
+
+        async fn associate(&self, flow: Flow) -> Result<Option<Association>> {
+            ensure!(flow.host == "ss.invalid" && flow.port == self.0.port());
+            let socket = UdpSocket::bind(LOCAL).await?;
+            socket.connect(self.0).await?;
+            Ok(Some(Box::new(Peer(socket))))
+        }
+    }
+
+    let (inbound, mut proxy) = configs("2022-blake3-aes-256-gcm", 32);
+    let (addr, server) = bind_server("ss2022", inbound, &mut proxy).await?;
+    proxy.server = "ss.invalid".into();
+    let dialer = calibox_core::Dialer::new(Arc::new(Relay(addr)));
+    let client = calibox_ss::outbound_with_dialer("ss2022", proxy, Some(dialer))?;
+    let check = async {
+        tcp_roundtrip(client.as_ref()).await?;
+        udp_roundtrip(client.as_ref()).await
+    };
+    tokio::select! {
+        result = server => {
+            result?;
+            bail!("unexpected server exit")
+        }
+        result = timeout(Duration::from_secs(5), check) => result?,
+    }
+}
+
+#[tokio::test]
 async fn tfo_roundtrip() -> Result<()> {
     for (kind, cipher, len) in [
         ("ss", "aes-256-gcm", 32),

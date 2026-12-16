@@ -183,6 +183,7 @@ struct Endpoint {
     config: ServerConfig,
     tfo: bool,
     client_plugin: plugin::ClientPlugin,
+    dialer: Option<calibox_core::Dialer>,
 }
 
 impl Endpoint {
@@ -191,6 +192,7 @@ impl Endpoint {
         config: ServerConfig,
         tfo: bool,
         client_plugin: plugin::ClientPlugin,
+        dialer: Option<calibox_core::Dialer>,
     ) -> Arc<Self> {
         let mut context = Context::new(role);
         context.set_replay_attack_policy(ReplayAttackPolicy::Reject);
@@ -199,6 +201,7 @@ impl Endpoint {
             config,
             tfo,
             client_plugin,
+            dialer,
         })
     }
 }
@@ -228,6 +231,7 @@ pub async fn prepare(
         server,
         config.tfo,
         plugin::ClientPlugin::None,
+        None,
     );
 
     let (listener, udp_bind_addr, external_guard) = if server_plugin.is_external() {
@@ -273,6 +277,14 @@ struct Client {
 }
 
 pub fn outbound(kind: &str, config: Proxy) -> Result<Arc<dyn Handler>> {
+    outbound_with_dialer(kind, config, None)
+}
+
+pub fn outbound_with_dialer(
+    kind: &str,
+    config: Proxy,
+    dialer: Option<calibox_core::Dialer>,
+) -> Result<Arc<dyn Handler>> {
     check_target(&config.server, config.port)?;
     let uot_version = config.udp_over_tcp.resolve(config.udp_over_tcp_version)?;
     let client_plugin = plugin::build_client(
@@ -280,11 +292,12 @@ pub fn outbound(kind: &str, config: Proxy) -> Result<Arc<dyn Handler>> {
         config.plugin_opts.as_ref(),
         &config.server,
         config.port,
+        dialer.is_some(),
     )?;
     let addr = ServerAddr::from((config.server, config.port));
     let server = server_config(kind, addr, &config.cipher, &config.password)?;
     Ok(Arc::new(Client {
-        endpoint: Endpoint::new(ServerType::Local, server, config.tfo, client_plugin),
+        endpoint: Endpoint::new(ServerType::Local, server, config.tfo, client_plugin, dialer),
         udp: config.udp,
         uot_version,
     }))

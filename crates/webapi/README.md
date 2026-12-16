@@ -29,6 +29,8 @@ async fn run_controller(control: Arc<dyn Control>, secret: Option<String>) -> an
 | `fn connections(&self) -> Value` | `{"connections":[],"downloadTotal":0,"uploadTotal":0}`。连接条目使用 Clash 的 id、metadata、chains、start、upload、download、rule、rulePayload 等字段 |
 | `fn traffic(&self) -> Value` | `{"up":0,"down":0}`，单位为字节每秒。多个订阅者共享采样结果，读取时保留计数 |
 | `fn select(&self, group: &str, name: &str) -> Result<(), ControlError>` | 原子校验组、成员并切换。组不存在返回 NotFound，成员无效返回 Invalid |
+| `fn dialers(&self, name: Option<&str>) -> Result<Value, ControlError>` | 返回全部出站或单个出站的拨号选择快照，仅含名称和成员 |
+| `fn set_dialer(&self, name: &str, choice: Option<&str>) -> Result<(), ControlError>` | 设置单个出站的上游，传 None 恢复配置默认值 |
 | `fn flush_fakeip(&self) -> Result<(), ControlError>` | 通知运行时清空 Fake-IP 映射 |
 
 以下两个可选方法由根引擎实现。
@@ -45,6 +47,9 @@ async fn run_controller(control: Arc<dyn Control>, secret: Option<String>) -> an
 | `GET /`、`GET /version` | Clash 问候语、版本对象（使用本 crate 版本，premium 和 meta 均为 false） |
 | `GET /configs`、`PATCH /configs` | 读取配置、应用局部更新。`dns.nameserver` 和 `dns.default-nameserver` 只显示地址，URL 省略路径、查询参数和片段 |
 | `GET /proxies`、`GET /proxies/{name}` | `{"proxies":{...}}`、单个节点或组对象 |
+| `GET /group` | `{"proxies":[...]}`，只列可见策略组 |
+| `GET /dialers`、`GET /dialers/{name}` | `{"dialers":{"出站名":{...}}}` 或单个出站的拨号选择对象 |
+| `PUT /dialers/{name}`、`DELETE /dialers/{name}` | 发送 `{"name":"组名或授权成员"}` 覆盖上游，DELETE 恢复默认值 |
 | `PUT /proxies/{name}` | 用 `{"name":"DIRECT"}` 选择成员。路径段按 UTF-8 百分号编码，斜杠编码为 `%2F` |
 | `GET /users` | 全局用户公开统计、额度、活动会话数 |
 | `GET /proxies/{name}/delay`、`GET /group/{name}/delay` | `url` 必填，`timeout` 默认 5000 ms，范围 1–60000，`expected` 可指定状态码或区间。保留最近十次 history，失败记 0 |
@@ -59,6 +64,25 @@ async fn run_controller(control: Arc<dyn Control>, secret: Option<String>) -> an
 | `POST /cache/fakeip/flush` | 清空 Fake-IP 缓存 |
 
 流接口可用 `interval` 指定毫秒数，范围 100 到 60000，默认 1000。首帧立即发送。更新成功返回 204。控制操作失败时返回 `{"message":"..."}`，Invalid、NotFound、Unsupported、Internal 分别映射到 400、404、501、500。
+
+### 拨号选择
+
+路径中的 `name` 是出站名。以下为 `GET /dialers/edge` 选择成员 b 后的响应。
+
+```json
+{
+  "name": "edge",
+  "default": "pool",
+  "override": "b",
+  "selected": "b",
+  "now": "b",
+  "groups": [{"name": "pool", "all": ["a", "b"], "now": "a"}]
+}
+```
+
+`default` 为配置默认值，缺省为 `DIRECT`。`override` 未设置时为 null。`selected` 为覆盖或默认名称，`now` 为解组后的实际上一跳。`groups` 按出站授权列出候选组，每组的 `all`、`now` 分别为成员列表和组当前成员。直接选成员只改变目标出站。选择组名时跟随该组。隐藏组默认选择第一项。
+
+读写均沿用 REST 鉴权。成功切换或恢复返回 204，未知出站返回 404，未授权选择、环路或无法构造的链路返回 400，原选择继续生效。候选列表表达配置授权，实际切换时会根据最新链路再次校验。逐出站覆盖在重载时清除。
 
 ### 鉴权
 
