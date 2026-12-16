@@ -1,5 +1,5 @@
 use crate::{
-    Outbound, Server,
+    Outbound, Server, TargetTemplateCache,
     encryption::{ClientInstance, ServerInstance},
     fallback::{FallbackRule, RateLimit, TargetAddr},
     splice::{Identity, key},
@@ -439,6 +439,7 @@ impl Server {
             udp: c.udp,
             tfo: c.tfo,
             recent: Mutex::default(),
+            target_templates: TargetTemplateCache::default(),
         })
     }
 }
