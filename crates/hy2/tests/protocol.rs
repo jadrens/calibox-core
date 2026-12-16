@@ -1304,19 +1304,11 @@ async fn masquerade_proxy_reuses_connections_and_upgrades_websocket() -> Result<
 
 #[tokio::test]
 async fn client_resolves_server_domain_via_transport_resolver() -> Result<()> {
-    struct ClearResolver;
-    impl Drop for ClearResolver {
-        fn drop(&mut self) {
-            calibox_transport::net::set_resolver(None);
-        }
-    }
-
     let fixture = Fixture::new()?;
     let _server = fixture.serve(fixture.inbound(json!({}))?);
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_clone = calls.clone();
-    let _guard = ClearResolver;
-    calibox_transport::net::set_resolver(Some(Arc::new(move |host, port| {
+    let resolver: Arc<calibox_transport::net::HostResolver> = Arc::new(move |host, port| {
         let calls = calls_clone.clone();
         Box::pin(async move {
             if host == "hy2-server.invalid" {
@@ -1326,12 +1318,13 @@ async fn client_resolves_server_domain_via_transport_resolver() -> Result<()> {
                 Ok(Vec::new())
             }
         })
-    })));
+    });
 
     let outbound = Outbound::new(fixture.proxy(json!({
         "server": "hy2-server.invalid",
         "sni": "localhost",
-    }))?)?;
+    }))?)?
+    .with_resolver(Some(resolver));
     echo(&outbound, b"resolved-via-hook").await?;
     assert!(calls.load(Ordering::SeqCst) >= 1);
     Ok(())

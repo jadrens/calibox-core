@@ -41,13 +41,23 @@ pub fn build_with_dialer(
     node: &calibox_config::Node,
     dialer: Option<calibox_transport::Dialer>,
 ) -> Result<Arc<dyn Handler>> {
+    build_with_resolver(node, dialer, None)
+}
+
+pub fn build_with_resolver(
+    node: &calibox_config::Node,
+    dialer: Option<calibox_transport::Dialer>,
+    resolver: Option<Arc<calibox_transport::net::HostResolver>>,
+) -> Result<Arc<dyn Handler>> {
     match node.kind.as_str() {
         "http" | "https" | "socks5" => Ok(Arc::new(
             calibox_proxy::Outbound::new(node.decode()?)?.with_dialer(dialer),
         )),
         "ss" | "ss2022" => calibox_ss::outbound_with_dialer(&node.kind, node.decode()?, dialer),
         "hy2" => Ok(Arc::new(
-            calibox_hy2::Outbound::new(node.decode()?)?.with_dialer(dialer)?,
+            calibox_hy2::Outbound::new(node.decode()?)?
+                .with_resolver(resolver)
+                .with_dialer(dialer)?,
         )),
         "vless" => Ok(Arc::new(
             calibox_dirtls::Outbound::new(node.decode()?)?.with_dialer(dialer),

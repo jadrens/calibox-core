@@ -75,13 +75,18 @@ struct Graph {
 }
 
 pub(crate) struct Dialers {
+    resolver: Option<Arc<calibox_transport::net::HostResolver>>,
     nodes: BTreeMap<String, Node>,
     groups: BTreeMap<String, Vec<String>>,
     graph: RwLock<Arc<Graph>>,
 }
 
 impl Dialers {
-    pub(crate) fn new(cfg: &Config, selectors: &Groups) -> Result<Arc<Self>> {
+    pub(crate) fn new(
+        cfg: &Config,
+        selectors: &Groups,
+        resolver: Option<Arc<calibox_transport::net::HostResolver>>,
+    ) -> Result<Arc<Self>> {
         let nodes: BTreeMap<_, _> = cfg
             .outbounds
             .iter()
@@ -126,6 +131,7 @@ impl Dialers {
             }
         }
         let mut this = Self {
+            resolver,
             nodes,
             groups,
             graph: RwLock::default(),
@@ -204,9 +210,10 @@ impl Dialers {
                         "HY2 requires UDP from dialer {via}"
                     );
                 }
-                let handler = calibox_outbound::build_with_dialer(
+                let handler = calibox_outbound::build_with_resolver(
                     node,
                     parent.map(|p| calibox_transport::Dialer::new(p.handler.clone())),
+                    self.resolver.clone(),
                 )
                 .with_context(|| format!("building outbound {current}"))?;
                 entries.insert(
@@ -360,7 +367,7 @@ route: [ 'MATCH,c' ]
             cfg.outbounds.iter().map(|n| n.name.clone()),
             selectors(&cfg)?,
         )?;
-        Dialers::new(&cfg, &groups)
+        Dialers::new(&cfg, &groups, None)
     }
 
     #[test]

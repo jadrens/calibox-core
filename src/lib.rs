@@ -259,15 +259,6 @@ impl reload::Generation for Services {
             old.stats.retired.cancel();
         }
         *current = Arc::downgrade(&self.engine);
-        let dns = self.engine.dns.clone();
-        calibox_transport::net::set_resolver(Some(Arc::new(move |host, port| {
-            let dns = dns.clone();
-            Box::pin(async move {
-                dns.proxy_server_addresses(&host, port)
-                    .await
-                    .map_err(std::io::Error::other)
-            })
-        })));
         tracing::info!(
             dns = self.cfg.dns.enable,
             inbounds = self.cfg.inbounds.len(),
