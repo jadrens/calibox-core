@@ -7,7 +7,7 @@
 | 配置 → 适配器 | YAML → Serde 数据模型 → 类型化选项 | kebab-case；根层取走 name、listen、type，HTTP(S)/SOCKS5 共享适配器保留 type。server 为主机字符串，port 为 u16 |
 | 入站 → Handler | open_tcp(Flow) → (Stream, CancellationToken)，associate(Flow) → Option<Association> | source 是客户端套接字地址；inbound 是逻辑入站名；host 是域名或去掉方括号的 IP；port 非零。返回 Some 时持续发包和收包，None 时调用 exchange 处理单次请求 |
 | TUN / 系统代理 | inbound 显式引用已声明入站 | `smoltcp`、`system`、`mixed` 均交付原始客户端和目标的 IP、端口及逻辑入站名。内核中继地址只在 TUN 内部使用。系统代理指向入站的监听地址。Windows Wintun 与 macOS utun 使用 smoltcp |
-| 入站 → DNS | 统一由根 Handler 判断 TCP/UDP 目标端口 | `dns.dns-hijack` 开启时，53 端口在选路前进入 Resolver。TUN 和普通代理入站遵循相同规则。`dns.enable` 开启时共用监听服务的 Fake-IP 池，关闭时由本机解析 |
+| 入站 → DNS | 统一由根 Handler 判断 TCP/UDP 目标端口 | `dns.dns-hijack` 开启时，53 端口在选路前进入 Resolver。TUN 和普通代理入站遵循相同规则。`dns.enable` 开启时共用监听服务的 Fake-IP 池，关闭时按 `dns.nameserver` 解析，省略时使用系统解析器。UDP 入口使用 `Resolver::exchange_udp` 按请求限制应答长度，TCP 和面板使用 `Resolver::exchange` 获取完整结果 |
 | 平台 → DNS | `Platform::system_hosts` → 系统 hosts 文本 | 内置 DNS、hosts 和系统来源同时开启时读取一次。配置按域名覆盖系统条目。DNS 和 DIRECT 共用 Resolver |
 | DNS → 路由 | 启用 Fake-IP 时池内 IP → 原始域名，池外地址原样保留 | 未分配、过期、淘汰和清除的池内地址均拒绝。hosts 返回真实地址，跳过分配。同一域名的两种地址族按需分配，共享过期时间。`dns.fake-ip.mode` 只决定新地址的选择。DNS 不存节点选择 |
 | 路由 → 引擎 | `Router::owner_lookup()` → `OwnerLookup` | 解析逻辑条件及本地规则集时汇总需求。`None` 跳过查询，`Uid` 只读套接字表，`Process` 再按 inode 查进程 |
@@ -23,7 +23,7 @@
 - 配置层按认证顺序构造入站账号映射。协议层认证通过后写入 `Flow.user` 索引。内联用户在映射中保留空位。引擎校验索引，在出站流外包裹共享计量器。协议层只传索引，控制器只接收公开快照。
 - TCP 中继持有 `open_tcp` 返回的令牌，在取消和双向复制之间等待。单向 EOF 继续读取另一方向。UDP 的 send 与 recv 均监听取消。会话销毁时一次性合并统计，取消请求本身不重复计费。
 - `Router::matched` 同时返回实际目标和规则元数据。`Groups::chains` 在一次读锁下解析完整链。连接存储建连时的选择。组写入与运行实例替换串行，先同步临时文件再原子替换并发布内存选择。
-- 控制器由当前运行实例提供。新实例准备和绑定完成后再取消旧实例的转发任务。重载失败时恢复旧服务。普通 DNS 清理和 Fake-IP 租约清理各自独立。
+- 控制器由当前运行实例提供。新实例准备和绑定完成后再取消旧实例的转发任务。重载失败时恢复旧服务。普通 DNS 清理同时使 DIRECT 和上游引导缓存失效，Fake-IP 租约单独清理。
 
 ## 脚本选路和统计
 

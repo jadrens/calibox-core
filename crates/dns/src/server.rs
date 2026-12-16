@@ -65,7 +65,6 @@ impl Resolver {
         })
     }
 
-    /// Only DIRECT resolves target domains here. Numeric destinations bypass DNS.
     pub fn flush_dns(&self) {
         self.answers.flush();
         self.upstream.flush();
@@ -92,6 +91,7 @@ impl Resolver {
             .insert_for_generation(name, ips.clone(), generation);
         Ok(ips)
     }
+    /// Only DIRECT resolves target domains here. Numeric destinations bypass DNS.
     pub async fn direct_addresses(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
         let mut addresses = if let Ok(ip) = host.parse::<IpAddr>() {
             vec![SocketAddr::new(ip, port)]
@@ -108,10 +108,11 @@ impl Resolver {
                                 .await
                         } else {
                             let addresses = tokio::net::lookup_host((host, port)).await?;
-                            Ok(addresses
+                            let ips = addresses
                                 .map(|addr| addr.ip())
                                 .filter(|ip| self.usable(*ip))
-                                .collect())
+                                .collect();
+                            Ok((ips, Duration::MAX))
                         }
                     })
                     .await?
@@ -136,23 +137,33 @@ impl Resolver {
     }
 
     pub async fn exchange(&self, data: Vec<u8>) -> Result<Vec<u8>> {
+        self.exchange_packet(data, false).await
+    }
+
+    pub async fn exchange_udp(&self, data: Vec<u8>) -> Result<Vec<u8>> {
+        self.exchange_packet(data, true).await
+    }
+
+    async fn exchange_packet(&self, data: Vec<u8>, udp: bool) -> Result<Vec<u8>> {
         ensure!(data.len() <= 4096, "oversized DNS request");
         let permit = self.queries.clone().try_acquire_owned()?;
         let resolver = self.clone();
         let fut = async move {
             let _permit = permit;
             let request = Message::from_vec(&data)?;
+            let limit = udp.then(|| usize::from(request.max_payload()).min(65507));
             if !resolver.upstream.is_configured() {
-                let r = resolver.clone();
-                return tokio::task::spawn_blocking(move || Ok(answer(&r, &request)?.to_vec()?))
-                    .await?;
+                return tokio::task::spawn_blocking(move || {
+                    encode_response(answer(&resolver, &request)?, limit)
+                })
+                .await?;
             }
             let r = resolver.clone();
             let req_for_local = request.clone();
             if let Some(local) =
                 tokio::task::spawn_blocking(move || local_answer(&r, &req_for_local)).await??
             {
-                return Ok(local.to_vec()?);
+                return encode_response(local, limit);
             }
             let r = resolver.clone();
             let response = match resolver
@@ -169,7 +180,7 @@ impl Resolver {
                     servfail(&request)
                 }
             };
-            Ok(response.to_vec()?)
+            encode_response(response, limit)
         };
         timeout(Duration::from_secs(10), fut).await?
     }
@@ -257,13 +268,44 @@ fn local_answer(resolver: &Resolver, request: &Message) -> Result<Option<Message
     Ok(None)
 }
 
+fn encode_response(response: Message, limit: Option<usize>) -> Result<Vec<u8>> {
+    let wire = response.to_vec()?;
+    if limit.is_none_or(|max| wire.len() <= max) {
+        return Ok(wire);
+    }
+    // Keep the question intact for TCP retry and avoid splitting an RRset.
+    let mut truncated = Message::new();
+    truncated
+        .set_header(*response.header())
+        .set_truncated(true)
+        .set_authentic_data(false);
+    if let Some(query) = response.queries().first() {
+        truncated.add_query(query.clone());
+    }
+    if let Some(edns) = response.extensions() {
+        let mut opt = hickory_proto::op::Edns::new();
+        opt.set_max_payload(edns.max_payload())
+            .set_dnssec_ok(edns.dnssec_ok());
+        truncated.set_edns(opt);
+    }
+    Ok(truncated.to_vec()?)
+}
+
 fn sanitize_upstream_response(resolver: &Resolver, response: &mut Message) {
-    let ipv6 = resolver.ipv6;
-    response.answers_mut().retain(|record| match record.data() {
+    let keep = |record: &Record| match record.data() {
         Some(RData::A(A(v4))) => resolver.usable(IpAddr::V4(*v4)),
-        Some(RData::AAAA(AAAA(v6))) => ipv6 && resolver.usable(IpAddr::V6(*v6)),
+        Some(RData::AAAA(AAAA(v6))) => resolver.ipv6 && resolver.usable(IpAddr::V6(*v6)),
         _ => true,
-    });
+    };
+    let count =
+        |msg: &Message| msg.answers().len() + msg.name_servers().len() + msg.additionals().len();
+    let original = count(response);
+    response.answers_mut().retain(keep);
+    response.name_servers_mut().retain(keep);
+    response.additionals_mut().retain(keep);
+    if count(response) != original {
+        response.set_authentic_data(false);
+    }
 }
 
 fn servfail(request: &Message) -> Message {
@@ -388,7 +430,7 @@ async fn run(resolver: Resolver, udp: Arc<UdpSocket>, tcp: TcpListener) -> Resul
                 let bytes = buf[..n].to_vec();
                 let socket = udp.clone();
                 tokio::spawn(async move {
-                    if let Ok(response) = resolver.exchange(bytes).await {
+                    if let Ok(response) = resolver.exchange_udp(bytes).await {
                         let _ = socket.send_to(&response, addr).await;
                     }
                 });

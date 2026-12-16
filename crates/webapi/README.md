@@ -43,13 +43,13 @@ async fn run_controller(control: Arc<dyn Control>, secret: Option<String>) -> an
 | 请求 | 响应 |
 | --- | --- |
 | `GET /`、`GET /version` | Clash 问候语、版本对象（使用本 crate 版本，premium 和 meta 均为 false） |
-| `GET /configs`、`PATCH /configs` | 读取配置、应用局部更新 |
+| `GET /configs`、`PATCH /configs` | 读取配置、应用局部更新。`dns.nameserver` 和 `dns.default-nameserver` 只显示地址，URL 省略路径、查询参数和片段 |
 | `GET /proxies`、`GET /proxies/{name}` | `{"proxies":{...}}`、单个节点或组对象 |
 | `PUT /proxies/{name}` | 用 `{"name":"DIRECT"}` 选择成员。路径段按 UTF-8 百分号编码，斜杠编码为 `%2F` |
 | `GET /users` | 全局用户公开统计、额度、活动会话数 |
 | `GET /proxies/{name}/delay`、`GET /group/{name}/delay` | `url` 必填，`timeout` 默认 5000 ms，范围 1–60000，`expected` 可指定状态码或区间。保留最近十次 history，失败记 0 |
 | `GET /logs`、`GET /memory` | HTTP 流或 WebSocket。日志支持 level 过滤，内存提供 inuse 和 oslimit |
-| `GET /dns/query?name=localhost&type=A`、`POST /cache/dns/flush` | 查询内置解析器、清普通解析缓存 |
+| `GET /dns/query?name=localhost&type=A`、`POST /cache/dns/flush` | 查询内置解析器、清普通解析和引导缓存，保留 Fake-IP 租约 |
 | `PUT /configs`、`POST /restart` | 加载配置、进程内重启 |
 | `POST /upgrade`、`POST /upgrade/geo`、`POST /upgrade/ui` | 从启动时指定的更新源下载并校验，缺少对应更新源时返回 501 |
 | `GET /rules` | `{"rules":[...]}` |
