@@ -171,3 +171,8 @@ TUN 使用逻辑入站名交付 TCP/UDP 流量，53 端口也交给根引擎。H
 - 将 `crates/reality` 的客户端指纹升级为 uTLS `HelloChrome_155`（`HelloChrome_Auto`，`Chrome 155.0.8059.40` macOS）：在 `signature_algorithms` 增加独立 GREASE 与 ML-DSA（`0x0904`–`0x0906`），携带 28 个 Chrome Root Store `trust_anchors`（`0xca34`）、新版 ALPS（`0x44cd`）及带新 X25519 密钥的 GREASE ECH（`0xfe0d`），保留中间 17 个扩展随机洗牌与首条记录版本 `0x0301`。
 - 移除 `firefox` 指纹预设与极简非浏览器默认握手；`RealityClientConnection::new` 与 `with_hybrid` 默认生成 Chrome 155 ClientHello，`Fingerprint::parse` 仅接受 `chrome`。
 - `crates/dirtls` 出站保留可选字段 `client-fingerprint`，省略时默认使用 `chrome`（Chrome 155），配置 `firefox` 或其他名称在加载阶段拒绝；同步更新配置说明、模块 README 与 Linux 示例模板。
+
+## 2026-12-16 · Chrome 155 默认指纹候选集成
+
+- 在独立分支 `fix/chrome-integration` 上将 `origin/fix/chrome-client-fingerprint`（`572c885`）合并到主线 `9b80a0c`（合并提交 `d145e09`），保留双方提交历史与原日志。
+- 7 处文本冲突（`crates/dirtls/src/{lib.rs,config.rs,upgrade_tests.rs}`、`crates/dirtls/README.md`、`docs/{configuration.md,development-log.md,debug-log.md}`）均按双方保留解决：保留 Chrome 155 默认指纹及默认/显式 `chrome` 线缆校验，同时完整保留主线 VLESS 后量子加密、REALITY 回落、原地升级连接次数断言与 XUDP 复用模式。详见[集成日志](../.agent/logs/20261216-devin-130b2239-chrome-integration.md)。
