@@ -1,4 +1,4 @@
-use calibox_core::{CancellationToken, Flow, Stream, TcpSession};
+use calibox_core::{CancellationToken, Flow, Stream};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::{
@@ -61,6 +61,7 @@ pub struct Decision {
     pub process: Option<String>,
     pub path: Option<std::path::PathBuf>,
     pub uid: Option<u32>,
+    pub sniff_host: Option<String>,
 }
 
 struct Connection {
@@ -86,6 +87,7 @@ impl Connection {
                 "uid": self.route.uid,
                 "inboundName": self.flow.inbound,
                 "host": self.flow.host,
+                "sniffHost": self.route.sniff_host.as_deref().unwrap_or_default(),
                 "sourceIP": self.flow.source.ip(),
                 "sourcePort": self.flow.source.port().to_string(),
                 "destinationPort": self.flow.port.to_string()
@@ -150,17 +152,44 @@ impl Stats {
         }
         true
     }
-    pub fn track(self: &Arc<Self>, stream: Stream, flow: Flow, route: Decision) -> TcpSession {
-        let meter = self.open(flow, route, "tcp");
-        let close = meter.connection.close.clone();
-        (Box::new(Tracked { stream, meter }), close)
+    #[cfg(test)]
+    pub fn track(
+        self: &Arc<Self>,
+        stream: Stream,
+        flow: Flow,
+        route: Decision,
+    ) -> calibox_core::TcpSession {
+        let close = self.retired.child_token();
+        let stream = self.track_with_token(stream, flow, route, close.clone());
+        (stream, close)
+    }
+
+    pub fn track_with_token(
+        self: &Arc<Self>,
+        stream: Stream,
+        flow: Flow,
+        route: Decision,
+        close: CancellationToken,
+    ) -> Stream {
+        let meter = self.open_with_token(flow, route, "tcp", close);
+        Box::new(Tracked { stream, meter })
     }
 
     pub fn open(self: &Arc<Self>, flow: Flow, route: Decision, network: &'static str) -> Meter {
+        self.open_with_token(flow, route, network, self.retired.child_token())
+    }
+
+    pub fn open_with_token(
+        self: &Arc<Self>,
+        flow: Flow,
+        route: Decision,
+        network: &'static str,
+        close: CancellationToken,
+    ) -> Meter {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Relaxed);
         let connection = Arc::new(Connection {
-            close: self.retired.child_token(),
+            close,
             flow,
             network,
             route,
@@ -281,6 +310,7 @@ mod tests {
             process: None,
             path: None,
             uid: None,
+            sniff_host: None,
         }
     }
     fn flow() -> Flow {

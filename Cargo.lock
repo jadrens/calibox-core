@@ -403,6 +403,8 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 name = "calibox"
 version = "0.1.0"
 dependencies = [
+ "aes",
+ "aes-gcm",
  "anyhow",
  "async-trait",
  "calibox-config",
@@ -413,10 +415,12 @@ dependencies = [
  "calibox-linux",
  "calibox-outbound",
  "calibox-route",
+ "calibox-sniffer",
  "calibox-tun",
  "calibox-webapi",
  "futures-util",
  "hickory-proto",
+ "hkdf",
  "http",
  "libc",
  "parking_lot",
@@ -442,6 +446,7 @@ dependencies = [
  "anyhow",
  "calibox-dns",
  "calibox-group",
+ "calibox-sniffer",
  "calibox-tun",
  "serde",
  "serde_json",
@@ -651,6 +656,19 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "tempfile",
+]
+
+[[package]]
+name = "calibox-sniffer"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "aes-gcm",
+ "anyhow",
+ "hkdf",
+ "ipnet",
+ "serde",
+ "sha2",
 ]
 
 [[package]]

@@ -10,6 +10,7 @@
 | 入站 → DNS | 统一由根 Handler 判断 TCP/UDP 目标端口 | `dns.dns-hijack` 开启时，53 端口在选路前进入 Resolver。TUN 和普通代理入站遵循相同规则。`dns.enable` 开启时共用监听服务的 Fake-IP 池，关闭时按 `dns.nameserver` 解析，省略时使用系统解析器。UDP 入口使用 `Resolver::exchange_udp` 按请求限制应答长度，TCP 和面板使用 `Resolver::exchange` 获取完整结果 |
 | 平台 → DNS | `Platform::system_hosts` → 系统 hosts 文本 | 内置 DNS、hosts 和系统来源同时开启时读取一次。配置按域名覆盖系统条目。DNS 和 DIRECT 共用 Resolver |
 | DNS → 路由 | 启用 Fake-IP 时池内 IP → 原始域名，池外地址原样保留 | 未分配、过期、淘汰和清除的池内地址均拒绝。hosts 返回真实地址，跳过分配。同一域名的两种地址族按需分配，共享过期时间。`dns.fake-ip.mode` 只决定新地址的选择。DNS 不存节点选择 |
+| 嗅探 → 路由 | 首包（TLS SNI / HTTP Host / QUIC Initial SNI）→ 嗅探域名 | `sniffer.enable` 开启且命中端口与过滤条件时，在 Fake-IP 还原之后、选路与拨号之前缓冲 TCP 首包（超时回退）或检查 UDP 首包。命中时按嗅探域名选路，`override-destination` 控制是否同时覆盖出站目标；未命中或超时回退原目标。未触发嗅探的流走原直通路径（保留 Linux `splice`） |
 | 路由 → 引擎 | `Router::owner_lookup()` → `OwnerLookup` | 解析逻辑条件及本地规则集时汇总需求。`None` 跳过查询，`Uid` 只读套接字表，`Process` 再按 inode 查进程 |
 | 平台 → 路由 | `Platform::owner(source, original_target, network, inspect_process)` → `Option<SocketOwner>` | 阻塞工作线程查找。`uid` 为内核套接字 UID，`path` 和 `name` 分别可缺失。引擎把路径写入 `Context.process`，显式传名称和 UID 给 `Router::matched`。TUN 传入 Fake-IP 还原前的目标地址，域名目标无原始 IP 时传 None |
 | 路由 → 组 | Context → 目标名称 | 规则按序首个命中。还原域名时 ip=None，禁止提前解析。无命中拒绝 |
