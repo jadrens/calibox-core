@@ -4,10 +4,12 @@
 use std::io;
 
 use aws_lc_rs::hmac;
-use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
+use aws_lc_rs::signature::{ED25519, ML_DSA_65, ParsedPublicKey, UnparsedPublicKey};
 use subtle::ConstantTimeEq;
 use x509_parser::certificate::X509Certificate;
 use x509_parser::prelude::FromDer;
+
+use super::reality_certificate::MLDSA65_PUBLIC_KEY_LEN;
 
 /// Extract the DER-encoded certificate from a TLS 1.3 Certificate message
 ///
@@ -294,4 +296,45 @@ pub fn verify_certificate_verify_signature(
     })?;
 
     Ok(())
+}
+
+/// Verify the optional ML-DSA-65 signature stored in `certs[0].Extensions[0]`.
+///
+/// Matches `xtls/reality` & `Xray-core`: signs
+/// `HMAC-SHA512(auth_key, ed25519_public_key || client_hello_handshake || server_hello_handshake)`.
+pub fn verify_certificate_mldsa65(
+    cert_der: &[u8],
+    auth_key: &[u8; 32],
+    ed25519_public_key: &[u8; 32],
+    ch_sh_transcript: &[u8],
+    verify_key: &[u8; MLDSA65_PUBLIC_KEY_LEN],
+) -> io::Result<()> {
+    let (_, cert) = X509Certificate::from_der(cert_der).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Failed to parse X.509 certificate: {e}"),
+        )
+    })?;
+
+    let ext = cert.extensions().first().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Certificate missing ML-DSA-65 extension",
+        )
+    })?;
+
+    let hmac_key = hmac::Key::new(hmac::HMAC_SHA512, auth_key);
+    let mut ctx = hmac::Context::with_key(&hmac_key);
+    ctx.update(ed25519_public_key);
+    ctx.update(ch_sh_transcript);
+    let digest = ctx.sign();
+
+    let parsed = ParsedPublicKey::new(&ML_DSA_65, verify_key)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Invalid ML-DSA-65 public key"))?;
+    parsed.verify_sig(digest.as_ref(), ext.value).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Certificate ML-DSA-65 verification failed",
+        )
+    })
 }

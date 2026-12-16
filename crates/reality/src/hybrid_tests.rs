@@ -19,6 +19,7 @@ pub(crate) fn configs() -> (RealityClientConfig, RealityServerConfig) {
             short_id,
             server_name: "test.example".into(),
             cipher_suites: vec![],
+            mldsa65_verify: None,
         },
         RealityServerConfig {
             private_key,
@@ -28,6 +29,7 @@ pub(crate) fn configs() -> (RealityClientConfig, RealityServerConfig) {
             min_client_version: None,
             max_client_version: None,
             cipher_suites: vec![],
+            mldsa65_seed: None,
         },
     )
 }

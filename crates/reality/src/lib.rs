@@ -12,6 +12,8 @@ mod hybrid_tests;
 pub mod in_place;
 #[cfg(test)]
 mod in_place_tests;
+#[cfg(test)]
+mod mldsa65_tests;
 mod reality_aead;
 mod reality_auth;
 mod reality_certificate;
@@ -27,6 +29,10 @@ mod reality_tls13_messages;
 mod reality_util;
 mod slide_buffer;
 
+pub use reality_certificate::{
+    MLDSA65_PUBLIC_KEY_LEN, MLDSA65_SEED_LEN, MLDSA65_SIGNATURE_LEN, mldsa65_public_key,
+    validate_mldsa65_verify,
+};
 pub use reality_client_connection::{RealityClientConfig, RealityClientConnection};
 pub use reality_server_connection::{RealityServerConfig, RealityServerConnection};
 
