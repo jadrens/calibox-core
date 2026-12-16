@@ -294,7 +294,8 @@ async fn exercise() -> Result<()> {
         &config_path,
         format!(
             r#"
-external-controller: {controller}
+config:
+  external-controller: {controller}
 dns:
   enable: false
 sniffer:

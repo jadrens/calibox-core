@@ -184,7 +184,7 @@ async fn exercise() -> Result<()> {
     let config = json!({
         "inbounds":[{"type":"socks5","name":"app","listen":addr}],
         "dns":{"enable":false},
-        "external-controller":api.addr,"secret":api.secret,
+        "config":{"external-controller":api.addr,"secret":api.secret},
         "outbounds":[
             {"name":"a","type":"socks5","server":"127.0.0.1","port":a},
             {"name":"b","type":"socks5","server":"127.0.0.1","port":b,"allowed-dialer-group":[]},

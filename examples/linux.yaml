@@ -2,13 +2,24 @@
 # 在工作区根目录校验：cargo run --locked -- --check -c examples/linux.yaml
 # 启用模板时去掉行首一层「# 」，保留内层注释。尖括号是待替换的占位符。
 # 证书、CA、缓存和 data-dir 相对本文件解析。
+# 根层仅允许以下顶级配置块：config、users、inbounds、outbounds、groups、dns、sniffer、proxy、route。
 
-data-dir: .  # Geo、RULE-SET 和 Lua 脚本的根目录
-external-controller: '127.0.0.1:19090'  # 省略则关闭控制器
-# secret: '<控制器认证值>'  # 非回环监听必填
-
-mode: rule  # rule、global 或 direct。global 使用 GLOBAL 选择组。
-find-process-mode: always  # always 尝试填充连接进程，strict 仅按规则需要查询。
+# ── 内核杂项配置 ──
+# 所有内核杂项设置与开关集中在 config 块，禁止放在文件根层。
+config:
+  data-dir: .  # Geo、RULE-SET、Lua 脚本及运行态数据库（select.db / config.db / history.db）目录
+  external-controller: '127.0.0.1:19090'  # 省略则关闭控制器
+  # secret: '<控制器认证值>'  # 非回环监听必填
+  mode: rule  # rule、global 或 direct。global 使用 GLOBAL 选择组。
+  find-process-mode: always  # always 尝试填充连接进程，strict 仅按规则需要查询。
+  persist-runtime-config: false  # 开启后 PATCH /configs 的 mode/find-process-mode/sniffing 持久化到 config.db
+  save-test-history: false  # 开启后节点与组测速历史持久化到 history.db（每目标最多 10 条）
+  # 更新源只从启动配置读取，Geo 两项成对设置。每个 sha256 填入 64 位十六进制摘要。
+  # updates:
+  #   core: {url: 'https://updates.example.org/calibox-core', sha256: '<核心摘要>'}
+  #   geoip: {url: 'https://updates.example.org/GeoIP.dat', sha256: '<IP 数据摘要>'}
+  #   geosite: {url: 'https://updates.example.org/GeoSite.dat', sha256: '<域名数据摘要>'}
+  #   ui: {url: 'https://updates.example.org/ui.zip', sha256: '<面板摘要>'}
 
 # 按需启用全局账号。name 和 id 会在 /users 公开，凭据仅填需要的协议字段。
 # users:
@@ -110,8 +121,9 @@ inbounds:
   #   #       key-file: ./certs/key.pem
   #   #       # certificate: ['<证书 PEM 第一行>', '<其余各行>']
   #   #       # key: ['<私钥 PEM 第一行>', '<其余各行>']
-  #   # 未认证 HTTP/3 请求的应答。三种类型互斥，默认 '404'。
+  #   # 未认证 HTTP/3 请求的应答。四种类型互斥，默认 '404'。
   #   # masquerade: { type: '404' }
+  #   # masquerade: { type: file, dir: ./www }  # 静态文件目录（支持 index.html）
   #   # masquerade:  # 替换下方 string 整段
   #   #   type: proxy
   #   #   url: 'http://127.0.0.1:1444'  # 或 https://、unix:/run/site.sock
@@ -159,6 +171,11 @@ inbounds:
   #   max-time-diff: 60000  # 毫秒
   #   # min-client-ver: '1.8.0'  # 允许的最低客户端版本（1-3 段十进制，0-255）；仅检查普通 REALITY 握手，不符则透明回落
   #   # max-client-ver: '26.3.27'  # 允许的最高客户端版本
+  #   # xver: 0  # PROXY protocol 版本：0 关闭、1 v1、2 v2，同时作用于 target 回落与借证书模板建连
+  #   # fallbacks:
+  #   #   - { name: cover.example.org, dest: '127.0.0.1:8443', xver: 1 }  # 也支持 alpn、path（需以 / 开头）
+  #   # limit-fallback-upload: { after-bytes: 65536, bytes-per-sec: 1048576, burst-bytes-per-sec: 2097152 }
+  #   # limit-fallback-download: { after-bytes: 65536, bytes-per-sec: 2097152, burst-bytes-per-sec: 4194304 }
   #   tfo: false  # Linux、Android，依赖内核支持
   #   decryption: none
   #   flow: xtls-rprx-vision
@@ -196,6 +213,8 @@ outbounds: []
 #     type: http
 #     server: http.example.org
 #     port: 8080
+#     # dialer-proxy: DIRECT  # 出站名、dialer 组名或 DIRECT；省略时直连目标服务器
+#     # allowed-dialer-group: [pool]  # 限定控制器 /dialers 可切换的 dialer 组；空数组禁止覆盖；省略不限
 #     auth: { username: '<用户名>', password: '<口令>' }  # 可省略
 #
 #   - name: upstream-https
@@ -287,6 +306,8 @@ outbounds: []
 #     # client-fingerprint: chrome  # 仅支持 chrome，省略时默认使用 Chrome 155 指纹
 #     encryption: none
 #     flow: xtls-rprx-vision-udp443  # 默认允许 UDP/443，改为 xtls-rprx-vision 则拒绝该端口
+#     xudp-reuse-mode: source  # source（默认）或 multi-session
+#     # xudp-max-sessions: 16  # 仅 multi-session 允许，范围 1..=65535
 #     udp: true
 #     security:
 #       type: dirtls-reality-vision
@@ -312,6 +333,12 @@ dns:
   # fake-ip-filter: ['localhost', '*.home.arpa', '+.lan']
   prefer: default  # DIRECT 解析顺序：default / ipv4 / ipv6
   dns-hijack: false  # 独立开关，截获进入核心的 TCP/UDP 53 流量
+  # default-nameserver:
+  #   - 223.5.5.5
+  # nameserver:
+  #   - system
+  # proxy-server-nameserver:
+  #   - tls://dns.alidns.com:853
   fake-ip:
     ipv4-range: [198.18.0.0/15]  # A，支持多个网段
     ipv6-range: ['2001:2::/64']  # AAAA，支持多个网段
@@ -331,6 +358,28 @@ dns:
       demo.test: [127.0.0.1, '::1']
       single.test: 127.0.0.1
 
+# ── 协议嗅探 ──
+# sniffer:
+#   enable: false
+#   parse-pure-ip: true
+#   force-dns-mapping: true
+#   override-destination: true
+#   timeout: 100  # 毫秒，1..=10000
+#   sniff:
+#     http:
+#       ports: [80, 8080-8880]
+#       override-destination: false
+#     tls:
+#       ports: [443, 8443]
+#       override-destination: true
+#     quic:
+#       ports: [443, 8443]
+#       override-destination: true
+#   force-domain: ['+.v2ex.com']
+#   skip-domain: ['*.push.apple.com']
+#   skip-src-address: [192.168.0.3/32]
+#   skip-dst-address: [192.168.0.4/32]
+
 # ── 策略组 ──
 # select 默认选首项，可引用其他组，禁止循环。
 groups:
@@ -338,6 +387,10 @@ groups:
     type: select
     proxies: [DIRECT, REJECT]
     # proxies: [upstreams, DIRECT, REJECT]  # 启用下方分组后替换上一行
+  # - name: pool
+  #   type: dialer
+  #   hidden: true  # dialer 组默认隐藏；设为 false 可在常规组/面板可见并参与 select.db 持久化
+  #   proxies: [upstream-socks, DIRECT]
   # - name: upstreams  # 只保留已启用的出站名
   #   type: select
   #   proxies: [upstream-http, upstream-https, upstream-socks, upstream-ss, upstream-ss2022, upstream-hy2, upstream-vless]

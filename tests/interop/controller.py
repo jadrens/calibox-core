@@ -162,10 +162,12 @@ def check(origin, directory):
         bundle.writestr('index.html', 'example')
     origin.files = {'/ui': archive.getvalue(), '/geoip': b'ip', '/geosite': b'site'}
     config = {
-        'external-controller': f'{LOCAL}:{controller}', 'secret': secret,
-        'data-dir': str(directory),
-        'updates': {path[1:]: {'url': base + path, 'sha256': hashlib.sha256(data).hexdigest()}
-                    for path, data in origin.files.items()},
+        'config': {
+            'external-controller': f'{LOCAL}:{controller}', 'secret': secret,
+            'data-dir': str(directory),
+            'updates': {path[1:]: {'url': base + path, 'sha256': hashlib.sha256(data).hexdigest()}
+                        for path, data in origin.files.items()},
+        },
         'users': [{'name': 'alice', 'id': 7, 'short-password': password, 'traffic-limit': 12}],
         'inbounds': [
             {'name': 's', 'listen': f'{LOCAL}:{socks}', 'type': 'socks5',

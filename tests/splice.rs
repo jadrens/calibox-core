@@ -60,7 +60,8 @@ async fn socks5_connect_reaches_raw_vless_relay_and_api_close_cancels_it() -> Re
         &config_path,
         format!(
             r#"
-external-controller: {controller}
+config:
+  external-controller: {controller}
 dns:
   enable: false
   ipv6: false

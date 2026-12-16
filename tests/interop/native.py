@@ -237,7 +237,7 @@ def udp_stats():
         'inbounds': [dict(name='app', type='socks5', listen=f'{LOCAL}:{entry}')],
         'groups': [dict(name='selected', type='select', proxies=['DIRECT', 'REJECT'])],
         'route': ['LUA,select.lua,selected', 'MATCH,REJECT'],
-        'external-controller': f'{LOCAL}:{api}', 'dns': {'enable': False},
+        'config': {'external-controller': f'{LOCAL}:{api}'}, 'dns': {'enable': False},
     }
     def request(method='GET', path='/connections', body=None):
         conn = http.client.HTTPConnection(LOCAL, api, timeout=2)
@@ -250,7 +250,7 @@ def udp_stats():
             conn.close()
 
     with tempfile.TemporaryDirectory() as data:
-        config['data-dir'] = data
+        config['config']['data-dir'] = data
         (Path(data) / 'select.lua').write_text('return function(f) return f.network == "udp" end')
         with launch(config), socket.socket(type=socket.SOCK_DGRAM) as origin, socket.socket(type=socket.SOCK_DGRAM) as app:
             origin.bind((LOCAL, 0))
@@ -305,7 +305,7 @@ def verify_account(entry, config):
     outbound['user'] = {'id': 42}
     cfg['users'] = [account]
     api = port()
-    cfg['external-controller'] = f'{LOCAL}:{api}'
+    cfg.setdefault('config', {})['external-controller'] = f'{LOCAL}:{api}'
     with launch(cfg):
         verify_tcp(entry)
         verify_udp(entry)

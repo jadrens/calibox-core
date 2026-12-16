@@ -4,7 +4,9 @@
 
 ## 入口与出口
 
-`inbounds` 至少声明一项，各项使用唯一 `name`、协议 `type` 和 `listen` 套接字地址。`outbounds` 可省略。远端节点填写 `name`、`type`、`server` 与 `port`。下例可以替换示例中的同名顶层字段，运行时需有对应 SOCKS5 服务。
+`inbounds` 至少声明一项，各项使用唯一 `name`、协议 `type` 和 `listen` 套接字地址。`outbounds` 可省略。远端节点填写 `name`、`type`、`server` 与 `port`。**所有内核杂项开关与控制字段均收拢在顶层 `config` 块中，根目录仅允许 `config`、`users`、`inbounds`、`outbounds`、`groups`、`dns`、`sniffer`、`proxy`、`route` 九个顶级配置块，拒绝任何散落根层的杂项或未知字段。**
+
+下例可以替换示例中的同名顶层字段，运行时需有对应 SOCKS5 服务。
 
 ```yaml
 outbounds:
@@ -385,9 +387,11 @@ GNOME 系统代理接受 `http` 或 `socks5` 监听地址。正常退出时恢�
 
 `traffic-limit` 为正整数字节，省略时不限量。认证入站的 TCP 与 UDP 共用上下行合计额度，出站引用仅用于登录。TCP 可以使用最后一部分额度，UDP 按整包计量。`GET /users` 按名称返回 `id`、`name`、`upload`、`download`、`limit`、`remaining`、`active`。无限额的 `limit` 与 `remaining` 为 null。重载或进程内重启时，名称、ID、上限均相同的账号保留计量。进程退出后归零。
 
+内核杂项配置字段 `data-dir`、`external-controller`、`secret`、`mode`、`find-process-mode`、`persist-runtime-config`、`save-test-history` 与 `updates` 均位于顶层 `config:` 块下。
+
 ## 控制器
 
-`external-controller` 启用 HTTP 控制器。非回环监听需设置非空 `secret`。示例在本机使用免认证回环地址，以下命令查询策略、临时拒绝新连接、恢复直连并清理 Fake-IP 映射。
+`config.external-controller` 启用 HTTP 控制器。非回环监听需设置非空 `config.secret`。示例在本机使用免认证回环地址，以下命令查询策略、临时拒绝新连接、恢复直连并清理 Fake-IP 映射。
 
 ```sh
 curl -fsS http://127.0.0.1:19090/proxies/default
@@ -406,7 +410,7 @@ curl -fsS -X POST http://127.0.0.1:19090/cache/fakeip/flush
 
 `PUT /configs` 传空对象或启动文件的 `path` 时重读磁盘，也接受 `{"payload":"<完整 YAML>"}` 临时替换。`POST /restart` 在进程内重新读取启动文件并重建服务。绑定失败时回滚。成功后旧连接与订阅关闭。修改路由标记需重新启动进程。
 
-`updates` 的每个条目要求 `url` 和 `sha256`，仅允许 HTTPS 或回环 HTTP，禁止重定向。启动后更新源固定。`POST /upgrade` 替换 CLI 可执行文件，下次启动加载。`POST /upgrade/geo` 成对替换启动数据目录中的 GeoIP 与 GeoSite，随后重载配置生效。`POST /upgrade/ui` 将 ZIP 解包并替换启动数据目录下的 `ui` 目录。详见 [Web API](../crates/webapi/README.md)。
+`updates` 位于 `config.updates` 下，每个条目要求 `url` 和 `sha256`，仅允许 HTTPS 或回环 HTTP，禁止重定向。启动后更新源固定。`POST /upgrade` 替换 CLI 可执行文件，下次启动加载。`POST /upgrade/geo` 成对替换启动数据目录中的 GeoIP 与 GeoSite，随后重载配置生效。`POST /upgrade/ui` 将 ZIP 解包并替换启动数据目录下的 `ui` 目录。详见 [Web API](../crates/webapi/README.md)。
 
 
 ### 流量口径

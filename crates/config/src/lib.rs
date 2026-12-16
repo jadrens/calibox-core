@@ -92,7 +92,7 @@ pub struct Tun {
     #[serde(flatten)]
     pub options: calibox_tun::Config,
 }
-#[derive(Default, Clone, Copy, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[derive(Default, Clone, Copy, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
     #[default]
@@ -101,19 +101,31 @@ pub enum Mode {
     Direct,
 }
 
-#[derive(Clone, Copy, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ProcessMode {
     Strict,
     Always,
 }
 
+#[derive(Default, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct CoreConfig {
+    pub data_dir: Option<PathBuf>,
+    pub external_controller: Option<SocketAddr>,
+    pub secret: Option<String>,
+    pub mode: Mode,
+    pub find_process_mode: Option<ProcessMode>,
+    pub persist_runtime_config: bool,
+    pub save_test_history: bool,
+    pub updates: Updates,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
     #[serde(default)]
-    pub mode: Mode,
-    pub find_process_mode: Option<ProcessMode>,
+    pub config: CoreConfig,
     #[serde(default)]
     pub users: Vec<User>,
     pub inbounds: Vec<Inbound>,
@@ -128,11 +140,6 @@ pub struct Config {
     #[serde(default)]
     pub proxy: Proxy,
     pub route: Vec<String>,
-    pub external_controller: Option<SocketAddr>,
-    pub secret: Option<String>,
-    pub data_dir: Option<PathBuf>,
-    #[serde(default)]
-    pub updates: Updates,
 }
 
 fn relative_paths(base: &Path, options: &mut Map<String, Value>, keys: &[&str]) -> Result<()> {
@@ -176,7 +183,8 @@ impl Config {
         }
         cfg.dns.normalize();
         let base = path.parent().unwrap_or(Path::new("."));
-        cfg.data_dir = Some(base.join(cfg.data_dir.unwrap_or_else(|| PathBuf::from("."))));
+        cfg.config.data_dir =
+            Some(base.join(cfg.config.data_dir.unwrap_or_else(|| PathBuf::from("."))));
         cfg.dns.resolve_paths(base);
         for node in cfg
             .inbounds
@@ -235,14 +243,18 @@ impl Config {
                 i.listen
             );
         }
-        if let Some(api) = self.external_controller {
+        if let Some(api) = self.config.external_controller {
             ensure!(
                 api.port() != 0 && addresses.insert(api),
                 "invalid controller address"
             );
             ensure!(
                 api.ip().is_loopback()
-                    || self.secret.as_ref().is_some_and(|s| !s.trim().is_empty()),
+                    || self
+                        .config
+                        .secret
+                        .as_ref()
+                        .is_some_and(|s| !s.trim().is_empty()),
                 "non-loopback API requires secret"
             );
         }
@@ -257,5 +269,78 @@ impl Config {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn core_config_block_parses_all_fields_and_rejects_stray_top_level_keys() {
+        let base = |extra: &str| {
+            format!(
+                r#"
+inbounds:
+  - {{ name: local, type: socks5, listen: '127.0.0.1:17891' }}
+route:
+  - 'MATCH,DIRECT'
+{extra}
+"#
+            )
+        };
+
+        let minimal = Config::parse(Path::new("cfg.yaml"), &base("")).unwrap();
+        assert_eq!(minimal.config.mode, Mode::Rule);
+        assert!(!minimal.config.persist_runtime_config);
+        assert!(!minimal.config.save_test_history);
+        assert!(minimal.config.external_controller.is_none());
+
+        let full = Config::parse(
+            Path::new("dir/cfg.yaml"),
+            &base(
+                r#"
+config:
+  data-dir: ./state
+  external-controller: '127.0.0.1:19090'
+  secret: test-secret
+  mode: global
+  find-process-mode: always
+  persist-runtime-config: true
+  save-test-history: true
+  updates:
+    core: { url: 'https://updates.example.org/core', sha256: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }
+"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(full.config.data_dir, Some(PathBuf::from("dir/./state")));
+        assert_eq!(
+            full.config.external_controller,
+            Some("127.0.0.1:19090".parse().unwrap())
+        );
+        assert_eq!(full.config.secret.as_deref(), Some("test-secret"));
+        assert_eq!(full.config.mode, Mode::Global);
+        assert_eq!(full.config.find_process_mode, Some(ProcessMode::Always));
+        assert!(full.config.persist_runtime_config);
+        assert!(full.config.save_test_history);
+        assert!(full.config.updates.core.is_some());
+
+        for stray in [
+            "data-dir: .",
+            "external-controller: '127.0.0.1:19090'",
+            "secret: s",
+            "mode: rule",
+            "find-process-mode: strict",
+            "persist-runtime-config: true",
+            "save-test-history: true",
+            "updates: {}",
+            "unknown-top-key: 1",
+        ] {
+            assert!(
+                Config::parse(Path::new("cfg.yaml"), &base(stray)).is_err(),
+                "stray root key must fail: {stray}"
+            );
+        }
     }
 }

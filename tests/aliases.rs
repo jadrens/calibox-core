@@ -18,11 +18,42 @@ fn only_canonical_fields_and_protocols_are_accepted() {
             .success()
     };
     assert!(check(&base));
-    for key in ["proxies", "proxy-groups", "rule", "rules"] {
+    for key in [
+        "proxies",
+        "proxy-groups",
+        "rule",
+        "rules",
+        "data-dir",
+        "external-controller",
+        "secret",
+        "mode",
+        "find-process-mode",
+        "updates",
+        "persist-runtime-config",
+        "save-test-history",
+    ] {
         let mut config = base.clone();
-        config[key] = json!([]);
+        config[key] = if key == "updates" {
+            json!({})
+        } else if matches!(key, "persist-runtime-config" | "save-test-history") {
+            json!(true)
+        } else if matches!(
+            key,
+            "data-dir" | "external-controller" | "secret" | "mode" | "find-process-mode"
+        ) {
+            json!("x")
+        } else {
+            json!([])
+        };
         assert!(!check(&config), "{key}");
     }
+    let mut valid_cfg_block = base.clone();
+    valid_cfg_block["config"] = json!({
+        "mode": "rule",
+        "persist-runtime-config": false,
+        "save-test-history": false
+    });
+    assert!(check(&valid_cfg_block));
     let mut config = base;
     config["outbounds"] = json!([{"name":"test","type":"https","server":"localhost","port":443,"tls":{"server-name":"localhost"}}]);
     assert!(check(&config));

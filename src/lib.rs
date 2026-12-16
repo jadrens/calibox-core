@@ -71,10 +71,10 @@ struct Services {
 impl Runtime {
     fn prepare(self: &Arc<Self>, cfg: Config, check: bool) -> Result<Services> {
         ensure!(
-            cfg.updates == self.updates,
+            cfg.config.updates == self.updates,
             "update sources are fixed at startup"
         );
-        upgrade::validate(&cfg.updates)?;
+        upgrade::validate(&cfg.config.updates)?;
         #[cfg(any(target_os = "macos", windows))]
         ensure!(
             cfg.proxy.system_proxy.is_none(),
@@ -194,11 +194,11 @@ impl reload::Generation for Services {
         let runtime = engine.runtime.as_ref().unwrap();
         // Hold the bound services unpolled until the last fallible setup operation succeeds.
         let mut servers: Vec<calibox_tun::Service> = Vec::new();
-        if let Some(address) = cfg.external_controller {
+        if let Some(address) = cfg.config.external_controller {
             let listener = TcpListener::bind(address).await?;
             servers.push(Box::pin(calibox_webapi::serve(
                 listener,
-                cfg.secret.clone(),
+                cfg.config.secret.clone(),
                 engine.clone(),
             )));
         }
@@ -280,8 +280,8 @@ async fn run(
         os,
         vpn,
         handle,
-        updates: cfg.updates.clone(),
-        data_dir: cfg.data_dir.clone().context("missing data-dir")?,
+        updates: cfg.config.updates.clone(),
+        data_dir: cfg.config.data_dir.clone().context("missing data-dir")?,
         operation: Default::default(),
         current: Default::default(),
     });

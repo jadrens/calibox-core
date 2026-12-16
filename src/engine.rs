@@ -87,7 +87,8 @@ impl Engine {
             groups
         } else {
             groups.with_store(
-                cfg.data_dir
+                cfg.config
+                    .data_dir
                     .as_deref()
                     .context("missing data-dir")?
                     .join("selections.json"),
@@ -95,7 +96,7 @@ impl Engine {
         };
         let router = Router::new(
             &cfg.route,
-            cfg.data_dir.as_deref().context("missing data-dir")?,
+            cfg.config.data_dir.as_deref().context("missing data-dir")?,
         )?;
         for target in router.targets() {
             groups.resolve(&target)?;
@@ -227,14 +228,14 @@ impl Engine {
             history: crate::delay::History::new(),
             probes: tokio::sync::Semaphore::new(16),
             routing: Arc::new(parking_lot::RwLock::new(Routing {
-                mode: cfg.mode,
-                process: cfg
-                    .find_process_mode
-                    .unwrap_or(if cfg.external_controller.is_some() {
+                mode: cfg.config.mode,
+                process: cfg.config.find_process_mode.unwrap_or(
+                    if cfg.config.external_controller.is_some() {
                         ProcessMode::Always
                     } else {
                         ProcessMode::Strict
-                    }),
+                    },
+                ),
                 sniffing: sniffer.enabled_by_default(),
             })),
             sniffer,
