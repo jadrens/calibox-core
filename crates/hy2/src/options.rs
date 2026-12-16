@@ -40,6 +40,9 @@ pub enum Masquerade {
         #[serde(rename = "status-code")]
         status_code: Option<u16>,
     },
+    /// Static file directory served to unauthenticated HTTP/3 requests.
+    #[serde(rename = "file", rename_all = "kebab-case")]
+    File { dir: PathBuf },
     /// Reverse proxy to an HTTP/1.1 origin, e.g. `http://127.0.0.1:1444`.
     #[serde(rename = "proxy", rename_all = "kebab-case")]
     Proxy {
@@ -57,7 +60,9 @@ impl Masquerade {
     pub fn response(&self) -> Result<(http::Response<()>, bytes::Bytes)> {
         let mut response = http::Response::builder();
         let body = match self {
-            Self::Proxy { .. } => anyhow::bail!("HY2 proxy masquerade has no fixed response"),
+            Self::File { .. } | Self::Proxy { .. } => {
+                anyhow::bail!("HY2 file/proxy masquerade has no fixed response")
+            }
             Self::NotFound => {
                 response = response.status(404);
                 bytes::Bytes::new()
@@ -233,6 +238,12 @@ impl Quic {
         self.chrome(early)
             && self.max_idle_timeout != 0
             && Duration::from_secs(self.max_idle_timeout) != crate::chrome::MAX_IDLE_TIMEOUT
+    }
+
+    pub fn keep_alive_exceeds_chrome_idle(&self, early: bool) -> bool {
+        self.chrome(early)
+            && self.keep_alive_period != 0
+            && Duration::from_secs(self.keep_alive_period) >= crate::chrome::MAX_IDLE_TIMEOUT
     }
 
     pub fn transport(&self, client: bool, early: bool, obfs: bool) -> Result<Arc<TransportConfig>> {

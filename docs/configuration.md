@@ -63,7 +63,7 @@ route:
 
 HY2 客户端默认使用 Chrome Parrot，启用 0-RTT 或设 `quic.disable-chrome-parrot: true` 时关闭。两端 `congestion: bbr` 支持 `standard`、`aggressive`、`conservative`。握手后可应用自定义窗口和双向流数。Chrome Parrot 的 `max-idle-timeout` 固定 30 秒，冲突值会产生警告。两端 `enable-zero-rtt` 默认关闭。持有票据时可提前发送认证、TCP 请求和数据，拒绝早期数据后最多重发一次，每条流最多 64 KiB，含请求头。
 
-两端可以设置 `obfs.type: salamander` 和相同的 `obfs.password`。出站 `ports` 配合 `hop-interval`，入站 `hop-ports` 额外监听。出站默认验证证书，`skip-cert-verify: true` 与 `ca` 互斥，`pin-sha256` 钉住叶证书。入站 `masquerade.type` 可选 `404`、`string` 或 `proxy`，反代支持 HTTP、HTTPS 和 Unix 套接字。完整示例见 [Linux 配置](../examples/linux.yaml)。
+两端可以设置 `obfs.type: salamander` 和相同的 `obfs.password`。出站 `ports` 配合 `hop-interval` 每次跳跃同步轮换本地临时 UDP 套接字，入站 `hop-ports` 额外监听。HY2 UDP 两端支持 Fullcone（入站按会话共享端点、出站保留真实回包来源）。出站默认验证证书，`skip-cert-verify: true` 与 `ca` 互斥，`pin-sha256` 钉住叶证书。入站 `masquerade.type` 可选 `404`、`string`、`file`（静态目录，带路径穿越防护与 `index.html`）或 `proxy`（支持 HTTP/HTTPS/Unix 套接字、上游连接复用及 `Upgrade: websocket`）。未实现项包括跨进程 0-RTT 票据持久化、ECH、客户端证书（mTLS）、自定义 ALPN 与其他 finalmask 伪装。完整示例见 [Linux 配置](../examples/linux.yaml)。
 
 以下片段追加到相应的私有节点中。完整字段和作用范围见 [HY2](../crates/hy2/README.md) 和 [VLESS dirtls](../crates/dirtls/README.md)。
 
@@ -175,7 +175,7 @@ dns:
 
 `dns.fake-ip-filter` 默认为空。`['printer.lan', '*.office.example', '+.home.arpa']` 分别匹配完整名称、一层子域、后缀本身及任意层子域，忽略大小写和末尾根点。hosts 优先，命中后从已配置的 `dns.nameserver`（未配置时使用系统解析器）取得真实 IP，解析失败返回 SERVFAIL。未命中时沿用 Fake-IP 分配流程。过滤器对独立 DNS 监听、53 端口接管和面板查询使用同一套规则。`POST /cache/dns/flush` 清理普通解析缓存与上游引导缓存，清除 Fake-IP 租约请调用 `POST /cache/fakeip/flush`。
 
-`dns.nameserver` 默认为空（沿用系统解析器），支持 `udp://`（或裸 IP/`IP:port`，收到 `TC=1` 自动回退 TCP）、`tcp://`、`tls://`（DoT）、`https://` / `http://`（DoH，默认路径 `/dns-query`）、`quic://`（DoQ）和 `system`。TLS 类地址支持可选查询参数 `sni`、`ca`（相对 YAML 所在目录解析）和 `skip-cert-verify`。配置多个上游时，在支持该记录类型的上游间并发查询并取首个非 `SERVFAIL` 结果。`system` 只参与 IN 类 A/AAAA 查询。`dns.default-nameserver` 仅允许 IP 或 `system`，用于解析 `nameserver` 中的域名，避免引导环路。详见 [DNS 上游传输](../crates/dns/README.md)。
+`dns.nameserver` 默认为空（沿用系统解析器），支持 `udp://`（或裸 IP/`IP:port`，收到 `TC=1` 自动回退 TCP）、`tcp://`、`tls://`（DoT）、`https://` / `http://`（DoH，默认路径 `/dns-query`）、`quic://`（DoQ）和 `system`。TLS 类地址支持可选查询参数 `sni`、`ca`（相对 YAML 所在目录解析）和 `skip-cert-verify`。配置多个上游时，在支持该记录类型的上游间并发查询并取首个非 `SERVFAIL` 结果。`system` 只参与 IN 类 A/AAAA 查询。`dns.default-nameserver` 仅允许 IP 或 `system`，用于解析 `nameserver` 中的域名，避免引导环路。`dns.proxy-server-nameserver`（可选，格式同 `nameserver`）用于解析出站代理服务器自身域名（如 HY2 `server`），未配置时自动回退至 `nameserver` / `default-nameserver` / 系统解析器。详见 [DNS 上游传输](../crates/dns/README.md)。
 
 `enable` 默认开启，`dns-hijack` 默认关闭。`mode` 目前只支持 `fake-ip`。升级旧配置时把模式字段改为 `mode`。需要沿用 TUN 接管 53 端口的行为时显式写 `dns-hijack: true`。
 

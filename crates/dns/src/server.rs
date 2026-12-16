@@ -24,6 +24,8 @@ pub struct Resolver {
     filter: Arc<filter::FakeIpFilter>,
     answers: Arc<debug::AnswerCache>,
     upstream: upstream::UpstreamPool,
+    proxy_server_answers: Arc<debug::AnswerCache>,
+    proxy_server_upstream: upstream::UpstreamPool,
     hijack: bool,
     queries: Arc<Semaphore>,
     connections: Arc<Semaphore>,
@@ -35,6 +37,16 @@ impl Resolver {
         let filter = filter::FakeIpFilter::new(&std::mem::take(&mut config.fake_ip_filter))
             .map_err(anyhow::Error::msg)?;
         let upstream = upstream::UpstreamPool::new(&config.nameserver, &config.default_nameserver)?;
+        let proxy_server_upstream = if !config.proxy_server_nameserver.is_empty() {
+            upstream::UpstreamPool::new(
+                &config.proxy_server_nameserver,
+                &config.default_nameserver,
+            )?
+        } else if !config.default_nameserver.is_empty() && config.nameserver.is_empty() {
+            upstream::UpstreamPool::new(&config.default_nameserver, &[])?
+        } else {
+            upstream::UpstreamPool::new(&[], &[])?
+        };
         let ipv6 = config.ipv6;
         let prefer = config.prefer;
         let hosts = if config.enable {
@@ -59,6 +71,8 @@ impl Resolver {
             filter: Arc::new(filter),
             answers: Arc::default(),
             upstream,
+            proxy_server_answers: Arc::default(),
+            proxy_server_upstream,
             hijack,
             queries: Arc::new(Semaphore::new(256)),
             connections: Arc::new(Semaphore::new(128)),
@@ -68,6 +82,8 @@ impl Resolver {
     pub fn flush_dns(&self) {
         self.answers.flush();
         self.upstream.flush();
+        self.proxy_server_answers.flush();
+        self.proxy_server_upstream.flush();
     }
 
     fn usable(&self, ip: IpAddr) -> bool {
@@ -130,6 +146,43 @@ impl Resolver {
         addresses.retain(|addr| self.usable(addr.ip()));
         ensure!(!addresses.is_empty(), "DIRECT found no usable address");
         Ok(addresses)
+    }
+
+    /// Resolves outbound proxy server hostnames using `proxy-server-nameserver`
+    /// when configured, falling back to `nameserver`, `default-nameserver`, or OS DNS.
+    pub async fn proxy_server_addresses(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(vec![SocketAddr::new(ip, port)]);
+        }
+        if !self.proxy_server_upstream.is_configured() {
+            return self.direct_addresses(host, port).await;
+        }
+        let mut answers: Vec<_> = match self.hosts.lookup(host) {
+            Some(ips) => ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect(),
+            None => self
+                .proxy_server_answers
+                .lookup_or_resolve(host, || async {
+                    let resolver = self.clone();
+                    self.proxy_server_upstream
+                        .lookup_ips(host, self.ipv6, move |ip| resolver.usable(ip))
+                        .await
+                })
+                .await?
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, port))
+                .collect(),
+        };
+        if self.ipv6 {
+            self.prefer.order(&mut answers);
+        } else {
+            answers.retain(SocketAddr::is_ipv4);
+        }
+        answers.retain(|addr| self.usable(addr.ip()));
+        ensure!(
+            !answers.is_empty(),
+            "proxy server DNS found no usable address"
+        );
+        Ok(answers)
     }
 
     pub fn intercepts(&self, port: u16) -> bool {

@@ -604,8 +604,13 @@ async fn client_hops_between_the_configured_ports_only() -> Result<()> {
     let mut hopped = false;
     for (at, port, from) in seen {
         assert!(ports.contains(&port), "sent to {port}");
-        assert_eq!(from, source, "the local socket changed");
         let late = at.duration_since(start) > Duration::from_secs(5);
+        assert_eq!(
+            from != source,
+            late,
+            "local socket {from} vs {source} at {:?}",
+            at.duration_since(start)
+        );
         assert_eq!(
             port != first,
             late,
@@ -921,4 +926,370 @@ async fn fixed_masquerade_serves_several_requests() -> Result<()> {
     echo(&Outbound::new(fixture.proxy(json!({}))?)?, b"hello")
         .await
         .context("auth after probe")
+}
+
+#[tokio::test]
+async fn udp_fullcone_shares_endpoint_and_preserves_third_party_reply_peer() -> Result<()> {
+    use calibox_transport::udp::{Association, Datagram};
+    use std::collections::HashMap;
+    use tokio::sync::mpsc;
+
+    type PeerMap = Arc<Mutex<HashMap<SocketAddr, mpsc::Sender<(SocketAddr, Vec<u8>)>>>>;
+
+    struct SharedSocket {
+        socket: Arc<tokio::net::UdpSocket>,
+        peers: PeerMap,
+    }
+
+    struct FullconeEndpoint {
+        shared: Arc<SharedSocket>,
+    }
+
+    struct FullconeAssoc {
+        socket: Arc<tokio::net::UdpSocket>,
+        target: SocketAddr,
+        rx: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+        peer: Option<SocketAddr>,
+    }
+
+    #[async_trait]
+    impl Datagram for FullconeAssoc {
+        async fn send(&mut self, packet: Vec<u8>) -> Result<()> {
+            self.socket.send_to(&packet, self.target).await?;
+            Ok(())
+        }
+        async fn recv(&mut self) -> Result<Vec<u8>> {
+            let (sender, payload) = self.rx.recv().await.context("fullcone socket closed")?;
+            self.peer = Some(sender);
+            Ok(payload)
+        }
+        fn reply_peer(&self) -> Option<SocketAddr> {
+            self.peer
+        }
+    }
+
+    #[async_trait]
+    impl Handler for FullconeEndpoint {
+        async fn connect(&self, _: Flow) -> Result<Stream> {
+            anyhow::bail!("tcp unused")
+        }
+        async fn associate(&self, flow: Flow) -> Result<Option<Association>> {
+            let target: SocketAddr = format!("{}:{}", flow.host, flow.port).parse()?;
+            let (tx, rx) = mpsc::channel(16);
+            self.shared.peers.lock().unwrap().insert(target, tx);
+            Ok(Some(Box::new(FullconeAssoc {
+                socket: self.shared.socket.clone(),
+                target,
+                rx,
+                peer: None,
+            })))
+        }
+    }
+
+    #[derive(Default)]
+    struct FullconeHandler {
+        endpoints: Mutex<HashMap<[u8; 8], Arc<SharedSocket>>>,
+    }
+
+    #[async_trait]
+    impl Handler for FullconeHandler {
+        async fn connect(&self, _: Flow) -> Result<Stream> {
+            anyhow::bail!("tcp unused")
+        }
+        fn udp_endpoint(self: Arc<Self>, id: [u8; 8]) -> Option<Arc<dyn Handler>> {
+            let mut map = self.endpoints.lock().unwrap();
+            let shared = map
+                .entry(id)
+                .or_insert_with(|| {
+                    let std_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+                    std_sock.set_nonblocking(true).unwrap();
+                    let socket = Arc::new(tokio::net::UdpSocket::from_std(std_sock).unwrap());
+                    let peers: PeerMap = Arc::default();
+                    let recv_sock = socket.clone();
+                    let recv_peers = peers.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        while let Ok((len, sender)) = recv_sock.recv_from(&mut buf).await {
+                            let guard = recv_peers.lock().unwrap();
+                            let tx = guard
+                                .get(&sender)
+                                .or_else(|| guard.values().next())
+                                .cloned();
+                            drop(guard);
+                            if let Some(tx) = tx {
+                                let _ = tx.try_send((sender, buf[..len].to_vec()));
+                            }
+                        }
+                    });
+                    Arc::new(SharedSocket { socket, peers })
+                })
+                .clone();
+            Some(Arc::new(FullconeEndpoint { shared }))
+        }
+    }
+
+    let fixture = Fixture::new()?;
+    let fullcone = Arc::new(FullconeHandler::default());
+    let _server = tokio::spawn(serve(
+        SocketAddr::from(([127, 0, 0, 1], fixture.port)),
+        "test-in".into(),
+        fixture.inbound(json!({}))?,
+        fullcone,
+    ));
+
+    let peer_a = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let peer_c = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let addr_a = peer_a.local_addr()?;
+    let addr_c = peer_c.local_addr()?;
+
+    let outbound = Outbound::new(fixture.proxy(json!({}))?)?;
+    let mut assoc = outbound
+        .associate(Flow {
+            user: None,
+            inbound: "client".into(),
+            source: SocketAddr::from(([192, 0, 2, 42], 5555)),
+            host: addr_a.ip().to_string(),
+            port: addr_a.port(),
+        })
+        .await?
+        .context("missing UDP association")?;
+
+    assoc.send(b"ping-a".to_vec()).await?;
+    let mut buf = [0u8; 64];
+    let (n, external) = timeout(Duration::from_secs(3), peer_a.recv_from(&mut buf)).await??;
+    assert_eq!(&buf[..n], b"ping-a");
+
+    // Normal reply from peer A preserves peer A as reply_peer().
+    peer_a.send_to(b"reply-a", external).await?;
+    assert_eq!(
+        timeout(Duration::from_secs(3), assoc.recv()).await??,
+        b"reply-a"
+    );
+    assert_eq!(assoc.reply_peer(), Some(addr_a));
+
+    // Unsolicited third-party packet from peer C arrives on the same Fullcone socket
+    // and is delivered to the client with peer C as reply_peer().
+    peer_c.send_to(b"unsolicited-c", external).await?;
+    assert_eq!(
+        timeout(Duration::from_secs(3), assoc.recv()).await??,
+        b"unsolicited-c"
+    );
+    assert_eq!(assoc.reply_peer(), Some(addr_c));
+    Ok(())
+}
+
+#[tokio::test]
+async fn masquerade_file_serves_static_and_blocks_traversal() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let site_root = fixture.dir.path().join("site");
+    let sub = site_root.join("sub");
+    fs::create_dir_all(&sub)?;
+    fs::write(site_root.join("index.html"), b"<h1>hello</h1>")?;
+    fs::write(sub.join("hello.txt"), b"plain text")?;
+    fs::write(site_root.join("app.js"), b"console.log(1);")?;
+    fs::write(fixture.dir.path().join("secret.txt"), b"top-secret")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        fixture.dir.path().join("secret.txt"),
+        site_root.join("escape.txt"),
+    )?;
+
+    // Nonexistent directory is rejected by check().
+    assert!(
+        fixture
+            .inbound(
+                json!({"masquerade": {"type": "file", "dir": fixture.dir.path().join("missing")}})
+            )?
+            .check()
+            .is_err()
+    );
+
+    let masquerade = json!({"type": "file", "dir": site_root});
+    let _server = fixture.serve(fixture.inbound(json!({"masquerade": masquerade}))?);
+    let browser = Browser::open(&fixture).await?;
+
+    let (resp, body) = browser.fetch(get("/"), b"").await?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(seen(&resp, "content-type"), "text/html; charset=utf-8");
+    assert_eq!(body, b"<h1>hello</h1>");
+
+    let (resp, body) = browser.fetch(get("/app.js"), b"").await?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        seen(&resp, "content-type"),
+        "application/javascript; charset=utf-8"
+    );
+    assert_eq!(body, b"console.log(1);");
+
+    let head_req = http::Request::head("https://localhost/sub/hello.txt");
+    let (resp, body) = browser.fetch(head_req, b"").await?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(seen(&resp, "content-type"), "text/plain; charset=utf-8");
+    assert_eq!(seen(&resp, "content-length"), "10");
+    assert!(body.is_empty());
+
+    let (resp, _) = browser.fetch(get("/does-not-exist"), b"").await?;
+    assert_eq!(resp.status(), 404);
+
+    let (resp, _) = browser
+        .fetch(http::Request::post("https://localhost/"), b"")
+        .await?;
+    assert_eq!(resp.status(), 405);
+    assert_eq!(seen(&resp, "allow"), "GET, HEAD");
+
+    for bad in [
+        "/../secret.txt",
+        "/%2e%2e/secret.txt",
+        "/sub/../../secret.txt",
+        "/sub/%2e%2e/%2e%2e/secret.txt",
+    ] {
+        let (resp, body) = browser.fetch(get(bad), b"").await?;
+        assert_eq!(resp.status(), 403, "{bad}");
+        assert!(body.is_empty());
+    }
+    #[cfg(unix)]
+    {
+        let (resp, body) = browser.fetch(get("/escape.txt"), b"").await?;
+        assert_eq!(resp.status(), 403);
+        assert!(body.is_empty());
+    }
+
+    // Authenticated HY2 clients still work alongside static file masquerade.
+    echo(&Outbound::new(fixture.proxy(json!({}))?)?, b"hello").await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn masquerade_proxy_reuses_connections_and_upgrades_websocket() -> Result<()> {
+    use http_body_util::Full;
+    use hyper::{Request, Response, body::Incoming, service::service_fn};
+    use hyper_util::rt::TokioIo;
+
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let origin_port = listener.local_addr()?.port();
+    let accepts_clone = accepts.clone();
+    tokio::spawn(async move {
+        while let Ok((io, _)) = listener.accept().await {
+            accepts_clone.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    let is_ws = req
+                        .headers()
+                        .get(http::header::UPGRADE)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+                    if req.uri().path() == "/ws" && is_ws {
+                        tokio::spawn(async move {
+                            if let Ok(upgraded) = hyper::upgrade::on(req).await {
+                                let mut io = TokioIo::new(upgraded);
+                                let mut buf = [0u8; 1024];
+                                while let Ok(n) = io.read(&mut buf).await {
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    if io.write_all(&buf[..n]).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+                        return Ok::<_, anyhow::Error>(
+                            Response::builder()
+                                .status(http::StatusCode::SWITCHING_PROTOCOLS)
+                                .header(http::header::CONNECTION, "Upgrade")
+                                .header(http::header::UPGRADE, "websocket")
+                                .header("sec-websocket-accept", "test-accept")
+                                .body(Full::new(Bytes::new()))?,
+                        );
+                    }
+                    Ok(Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from_static(b"pong")))?)
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(io), svc)
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+
+    let fixture = Fixture::new()?;
+    let masquerade = json!({"type": "proxy", "url": format!("http://127.0.0.1:{origin_port}")});
+    let _server = fixture.serve(fixture.inbound(json!({"masquerade": masquerade}))?);
+    let browser = Browser::open(&fixture).await?;
+
+    // 4 sequential requests reuse the single pooled HTTP/1.1 origin connection.
+    for _ in 0..4 {
+        let (resp, body) = browser.fetch(get("/ping"), b"").await?;
+        assert_eq!(resp.status(), 200);
+        assert_eq!(body, b"pong");
+    }
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "expected HTTP/1.1 connection reuse"
+    );
+
+    // WebSocket upgrade over masquerade proxy relays bidirectional frames.
+    let ws_req = get("/ws")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("sec-websocket-version", "13")
+        .body(())?;
+    let mut stream = browser.sender.clone().send_request(ws_req).await?;
+    let resp = timeout(Duration::from_secs(3), stream.recv_response()).await??;
+    assert_eq!(resp.status(), http::StatusCode::SWITCHING_PROTOCOLS);
+    assert_eq!(seen(&resp, "upgrade"), "websocket");
+    assert_eq!(seen(&resp, "sec-websocket-accept"), "test-accept");
+
+    for msg in [&b"hello ws"[..], &b"second frame"[..]] {
+        stream.send_data(Bytes::copy_from_slice(msg)).await?;
+        let mut received = Vec::new();
+        while received.len() < msg.len() {
+            let mut chunk = timeout(Duration::from_secs(3), stream.recv_data())
+                .await??
+                .context("unexpected ws EOF")?;
+            received.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+        }
+        assert_eq!(&received[..], msg);
+    }
+    stream.finish().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn client_resolves_server_domain_via_transport_resolver() -> Result<()> {
+    struct ClearResolver;
+    impl Drop for ClearResolver {
+        fn drop(&mut self) {
+            calibox_transport::net::set_resolver(None);
+        }
+    }
+
+    let fixture = Fixture::new()?;
+    let _server = fixture.serve(fixture.inbound(json!({}))?);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_clone = calls.clone();
+    let _guard = ClearResolver;
+    calibox_transport::net::set_resolver(Some(Arc::new(move |host, port| {
+        let calls = calls_clone.clone();
+        Box::pin(async move {
+            if host == "hy2-server.invalid" {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))])
+            } else {
+                Ok(Vec::new())
+            }
+        })
+    })));
+
+    let outbound = Outbound::new(fixture.proxy(json!({
+        "server": "hy2-server.invalid",
+        "sni": "localhost",
+    }))?)?;
+    echo(&outbound, b"resolved-via-hook").await?;
+    assert!(calls.load(Ordering::SeqCst) >= 1);
+    Ok(())
 }

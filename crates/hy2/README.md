@@ -65,13 +65,19 @@ impl Outbound {
 
 ## 入站和 QUIC 参数
 
-`version` 省略或为 2。入站可用非空 `users` 数组代替 `password`，每项填写 `auth`，认证值必须唯一。`udp-idle-timeout` 控制入站 UDP 会话，0 或省略使用 60 秒，显式值为 2–600 秒。出站复用 QUIC 连接，UDP 按目标保持会话并支持异步多回包。
+`version` 省略或为 2。入站可用非空 `users` 数组代替 `password`，每项填写 `auth`，认证值必须唯一。`udp-idle-timeout` 控制入站 UDP 会话，0 或省略使用 60 秒，显式值为 2–600 秒。出站复用 QUIC 连接，UDP 支持 Fullcone：出站通过 `Datagram::reply_peer()` 保留服务端回包中的真实来源地址（按地址族校验，域名目标返回 `None` 以保留 Fake-IP 映射）；入站按 HY2 `session` 复用 `Handler::udp_endpoint` 共享 Fullcone 套接字，支持同会话向多目标发包并回传第三方来包。出站拨号域名通过 `calibox_transport::net::resolve_host` 走内置 DNS（优先 `dns.proxy-server-nameserver`，未设时回退 `dns.nameserver` / `dns.default-nameserver` / 系统解析器），避免 TUN 模式下 DNS 回环。
 
 入站也可使用 `tls.certificates`，目前接受一组证书与私钥。`certificate-file` 和 `key-file` 指向 PEM 文件，`certificate` 和 `key` 各自接受 PEM 文本行数组。每项材料只选一种来源。
 
 ## 伪装
 
-未认证的 HTTP/3 请求默认返回 404。`masquerade.type` 可选 `404`、`string` 或 `proxy`。`string` 需要 `content`，可设置 `headers` 和 `status-code`（200–599，保留认证成功码 233）。
+未认证的 HTTP/3 请求默认返回 404。`masquerade.type` 可选 `404`、`string`、`file` 或 `proxy`。`string` 需要 `content`，可设置 `headers` 和 `status-code`（200–599，保留认证成功码 233）。
+
+`file` 将静态目录提供给未认证请求（支持 `GET`/`HEAD`、目录默认 `index.html`、常见扩展名 `Content-Type`，并阻止 `..`、编码穿越及越界软链接）。
+
+```json
+{"masquerade": {"type": "file", "dir": "/var/www/site"}}
+```
 
 `proxy` 把请求反向代理到 HTTP/1.1 源站，例如现网的 nginx。
 
@@ -86,7 +92,7 @@ impl Outbound {
 | `x-forwarded` | 默认 false。true 时写入 `X-Forwarded-For`、`X-Forwarded-Proto: https` 和 `X-Forwarded-Host` |
 | `insecure` | 默认 false，仅 `https://` 可用，true 时不校验源站证书 |
 
-行为与 Go `httputil.ReverseProxy` 的 Rewrite 模式一致。客户端自带的 `Forwarded` 和 `X-Forwarded-*` 一律丢弃，逐跳头不转发，请求体和响应体流式转发。源站不可达返回 502。每个请求单独连接源站，不复用连接。同一 QUIC 连接最多并行 32 个伪装请求。未认证连接 10 秒内没有在途请求即关闭。响应头已发出后源站出错会重置该流。
+行为与 Go `httputil.ReverseProxy` 的 Rewrite 模式一致。客户端自带的 `Forwarded` 和 `X-Forwarded-*` 一律丢弃，逐跳头不转发，请求体和响应体流式转发。源站不可达返回 502。普通 HTTP/1.1 源站连接按池复用（空闲保留 30 秒，最多 16 条），支持 `Upgrade: websocket` 双向升级转发。同一 QUIC 连接最多并行 32 个伪装请求。未认证连接 10 秒内没有在途请求即关闭。响应头已发出后源站出错会重置该流。
 
 ## 0-RTT
 
@@ -94,7 +100,7 @@ impl Outbound {
 
 服务器拒绝早期数据时（重启、票据过期），它没有收到其中任何内容。客户端在完整握手后重新认证，把每条早期流已写入的数据在新流上重发一次，上限 64 KiB（含请求帧）。超过上限的流返回错误，不重发也不丢弃后静默继续。认证失败时连接关闭，早期流读写报错。
 
-票据由 rustls 服务端内存保存，每张只能用一次，重放同一首包不会再被当作早期数据接受。0-RTT 数据本身没有前向保密。进程重启后票据失效。
+票据由 rustls 在进程内存中保存并跨重连复用，每张只能用一次，重放同一首包不会再被当作早期数据接受。0-RTT 数据本身没有前向保密。进程重启后票据失效。
 
 | `quic` 子项 | 取值和作用 |
 | --- | --- |
@@ -109,7 +115,7 @@ impl Outbound {
 | `disable-path-mtu-discovery`、`disable-gso` | 分别关闭路径 MTU 探测和分段卸载 |
 | `disable-chrome-parrot` | 客户端默认 `false`，`true` 或开启 `enable-zero-rtt` 时使用普通 QUIC。入站不接受显式 `false` |
 
-本模块固定使用 Rust 的 xray-quinn、xray-h3 与 shaped-rustls 分支。[源码授权](THIRD-PARTY.md)覆盖本地适配的 BBR 和 ClientHello。Chrome Parrot 对 TLS 1.3 ClientHello、QUIC 参数、Initial 分片与填充生效。客户端启用时握手固定通告单流 6 MiB、连接 15 MiB、最大空闲 30 秒、双向流 100、单向流 103、Initial 1250 字节。配置的窗口和 `max-incoming-streams` 在握手完成后生效，可与 Chrome Parrot 并存。已通告的额度不能收回，所以小于 6 MiB 的单流窗口要等该流读完初始额度后才起作用。`max-idle-timeout` 属于指纹，启用时仍为 30 秒，配置了其他值会在构造时输出警告。TLS 扩展由 Rust 随机洗牌，未逐字节复现同一随机种子的 Go 输出。
+本模块固定使用 Rust 的 xray-quinn、xray-h3 与 shaped-rustls 分支。[源码授权](THIRD-PARTY.md)覆盖本地适配的 BBR 和 ClientHello。Chrome Parrot 对 TLS 1.3 ClientHello、QUIC 参数、Initial 分片与填充生效。客户端启用时握手固定通告单流 6 MiB、连接 15 MiB、最大空闲 30 秒、双向流 100、单向流 103、Initial 1250 字节。配置的窗口和 `max-incoming-streams` 在握手完成后生效，可与 Chrome Parrot 并存。已通告的额度不能收回，所以小于 6 MiB 的单流窗口要等该流读完初始额度后才起作用。`max-idle-timeout` 属于握手指纹，启用 Chrome Parrot 时固定为 30 秒，配置了其他值或 `keep-alive-period >= 30` 会在构造时输出警告。TLS 扩展由 Rust 随机洗牌，未逐字节复现同一随机种子的 Go 输出。
 
 ## 拥塞控制
 
@@ -119,14 +125,11 @@ impl Outbound {
 
 Salamander 与官方实现一致，每个 UDP 包为 8 字节随机盐加上载荷与 BLAKE2b-256(口令 ‖ 盐) 的异或。BLAKE2b 在本模块内实现，用 Python hashlib 的结果作测试向量。开启后关闭分段卸载，路径 MTU 探测上限减 8 字节。开启混淆的端口不再像 HTTP/3，伪装对未持有口令的探测无效。
 
-端口跳跃时客户端保持同一个本地套接字和同一条 QUIC 路径，每隔 `hop-interval` 换一个集合内的随机端口发包，相邻两次不重复。服务端可用 `hop-ports` 自行监听这些端口，按各客户端最近来包的端口回包，也可以不设该项而用 DNAT 把端口段转到 `listen`。超过 256 个端口请用 DNAT。
+端口跳跃时客户端每隔 `hop-interval` 换一个集合内的随机目标端口（相邻两次不重复），同时通过 `calibox_transport::net::udp_socket` 分配新的本地临时 UDP 套接字（保持 Linux fwmark / Android VPN 保护），旧套接字短时排空在途回包后平滑关闭，QUIC 连接不中断。服务端可用 `hop-ports` 自行监听这些端口，按各客户端最近来包的端口回包，也可以不设该项而用 DNAT 把端口段转到 `listen`。超过 256 个端口请用 DNAT。
 
 ## 尚未实现
 
-- `masquerade.type: file` 静态目录。
-- 伪装代理的源站连接复用和 WebSocket 等协议升级。
 - 0-RTT 票据跨进程持久化，以及握手已确认连接上的 TCP fast open。
-- 端口跳跃时更换本地端口，官方客户端每次跳跃新建套接字。
-- finalmask 的其他伪装和完整 TLS 选项（ECH、客户端证书、ALPN 定制）。
+- finalmask 的其他伪装和完整 TLS 选项（ECH、客户端证书 mTLS、自定义 ALPN）。
 
 未知字段由 `--check` 拒绝。认证请求和应答带 `Hysteria-Padding`，TCP 请求和应答带随机填充，长度范围与 reference 相同。回环测试在 `tests/loopback.rs` 和 `tests/protocol.rs`，协议测试见[调试日志](../../docs/debug-log.md)。

@@ -153,6 +153,9 @@ pub async fn server(
         }
         let Some(user) = account else {
             match site {
+                Site::File(dir) => {
+                    requests.spawn(crate::masquerade::serve_file(dir.clone(), request, stream));
+                }
                 Site::Proxy(origin) => {
                     let peer = conn.remote_address().ip();
                     requests.spawn(crate::masquerade::proxy(
