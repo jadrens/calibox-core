@@ -129,6 +129,12 @@ TUN 使用逻辑入站名交付 TCP/UDP 流量，53 端口也交给根引擎。H
 - DIRECT 正缓存受应答链 TTL 限制。引导使用独立的 `AnswerCache` 实例，以代次检查阻止清理前的结果回填。`GET /configs` 公开两组上游的协议、主机和显式端口，省略路径和参数。
 - 增加混合上游与 UDP 大应答、零 TTL 与引导并发清理回归，更新控制器脱敏和根配置契约测试。详见 [DNS 验收修复记录](../.agent/logs/20261216-devin-2c12c71c-dns-fixes.md)。
 
+## 2026-12-16 · 协议嗅探合并验收
+
+- 在 DNS 修复基线上合并 `feat/sniffer`。引擎先处理 53 端口接管与 Fake-IP 还原，再按配置决定是否从 TLS ClientHello、HTTP/1.x Host 或 QUIC Initial 获取路由域名。各协议可独立控制出站目标覆盖。
+- TCP 读写和 flush 共用嗅探截止时间，超时按原目标选路，已缓冲字节通过原计量流发送。UDP 在首次 send 时选择出站，后续数据报复用该会话。出站仍通过 `Handler::connect` 和 `Handler::associate` 建立。
+- 控制器支持 `GET/PATCH /configs` 的 `sniffing` 和连接快照的 `metadata.sniffHost`。增加逾期写入、HTTP 版本、UDP 连续包和首包计量回归。详见[嗅探验收记录](../.agent/logs/20261216-devin-17da3343-sniffer-acceptance.md)。
+
 ## 2026-12-16 · 出站拨号代理
 
 - 新增出站 `dialer-proxy`、`allowed-dialer-group` 和默认隐藏的 `type: dialer`。控制器支持逐出站查询、切换到组或其成员、恢复配置值。可见拨号组复用普通选择组的持久化。

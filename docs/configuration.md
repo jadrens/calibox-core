@@ -208,6 +208,40 @@ hosts 直接返回真实 IP，客户端后续按 IP 连接时使用 IP 路由规
 
 `ttl` 和 `retention` 单位为秒，满足 `0 < ttl <= retention`。DNS 命中会续期，`sliding` 控制反查续期。指定 `database: leases.sqlite` 可持久化租约和隔离地址。升级配置时将原 `range` 按地址族拆成两个数组，并将原 DNS 下的 `ttl`、`retention`、`capacity`、`sliding`、`database` 移到 `dns.cache`。详见 [DNS 生命周期](../crates/dns/README.md)。
 
+## Sniffer（协议嗅探）
+
+```yaml
+sniffer:
+  enable: true
+  parse-pure-ip: true
+  force-dns-mapping: true
+  override-destination: true
+  timeout: 100
+  sniff:
+    http:
+      ports: [80, 8080-8880]
+      override-destination: false
+    tls:
+      ports: [443, 8443]
+    quic:
+      ports: [443, 8443]
+  force-domain:
+    - '+.v2ex.com'
+  skip-domain:
+    - '*.push.apple.com'
+  skip-src-address:
+    - 192.168.0.3/32
+  skip-dst-address:
+    - 192.168.0.4/32
+```
+
+- `enable` 默认 `false`。未显式配置 `sniff` 时默认启用 `http`（`80`、`8080-8880`）、`tls`（`443`、`8443`）与 `quic`（`443`、`8443`）；显式配置 `sniff` 时仅启用已声明且端口非空的协议。
+- `parse-pure-ip`（默认 `true`）控制是否嗅探纯 IP 目标，`force-dns-mapping`（默认 `true`）控制是否对 Fake-IP 还原后的域名继续嗅探。`force-domain` 强制嗅探命中域名，`skip-domain` 同时跳过入站与嗅探结果中的命中域名（支持精确、`*.` 单层与 `+.` 后缀模式），`skip-src-address` / `skip-dst-address` 跳过指定源/目的 IP 或 CIDR。
+- `override-destination`（默认 `true`）控制是否用嗅探域名覆盖出站目标，各协议可单独设置。设为 `false` 时，域名只参与选路，出站沿用原始 IP 或还原后的域名。原始真实 IP 仍可参与 IP 规则，按规则顺序取首个命中。`/connections` 的 `metadata.host` 显示实际出站目标，`metadata.sniffHost` 显示嗅探域名，未命中时为空字符串。
+- `timeout`（默认 `100` ms，范围 `1..=10000`）从进入 TCP 嗅探起计时，后续分片共用同一截止时间。TCP 最多缓冲 16 KiB，HTTP/1.x 在前 8 KiB 中查找 Host。超时、达到上限仍无法识别、协议不匹配或提前半关闭时按原目标选路，缓冲数据按序转发一次。服务端先发的协议可能增加一次等待。
+- UDP 每个会话只检查首个数据报开头的 QUIC v1/v2 Initial，可在该包内重组 CRYPTO 帧。ClientHello 跨包时按原目标选路。首包原样转发，后续包沿用该出站。TCP 和 UDP 的 DNS 接管均优先于嗅探。
+- 对符合嗅探条件的 TCP 连接，入站可先向客户端确认建连，再根据首包选路。此时拒绝规则或拨号失败会关闭已确认的连接。
+
 ## 路由与策略组
 
 [Fake-IP 参数和生命周期](../crates/dns/README.md) 说明如何选择双栈、过期、滑动续期和持久化。顶层 `route` 是必填的非空规则列表。按顺序取首条命中，未命中则拒绝。还原为域名后，目标 `GEOIP`、`IP-CIDR` 缺少真实 IP 时跳过，域名匹配使用 `DOMAIN` 系列和 `GEOSITE`。`data-dir` 指向本地 DAT、MMDB 或规则集目录。进程查找失败时继续匹配后续规则。[规则类型与格式](../crates/route/README.md)
@@ -362,8 +396,9 @@ curl -fsS -X POST http://127.0.0.1:19090/cache/fakeip/flush
 
 `/version`、`/configs`、`/proxies`、`/rules`、`/connections` 和 `/traffic` 提供查询。`DELETE /connections/{id}` 取消单个 TCP 或 UDP 转发任务，未知 ID 返回 404。`DELETE /connections` 取消当前全部任务。任务退出时归并字节数。
 
-`PATCH /configs` 接收 `mode` 和 `find-process-mode` 任意非空组合。所有字段通过校验后一次生效，未知字段或非法值返回 400。只影响新建会话，重载后采用 YAML 值。
+`PATCH /configs` 接收 `mode`、`find-process-mode` 和 `sniffing` 的任意非空组合。所有字段通过校验后一次生效，未知字段或非法值返回 400。只影响新建会话，重载后采用 YAML 值。
 
+- `GET /configs` 返回布尔值 `sniffing`，初始值取自 `sniffer.enable`。可用 `PATCH /configs` 传入 `{"sniffing":true}` 开启，传入 `{"sniffing":false}` 关闭。
 - `rule`（默认）按 `route` 首次命中选路。`direct` 选 DIRECT。`global` 选 GLOBAL。未声明同名组或节点时，自动按配置顺序加入可见组、全部节点、DIRECT 和 REJECT。
 - `always` 尝试为每条连接获取进程信息，启用控制器时默认使用。`strict` 仅按规则需求查询，关闭控制器时默认使用。权限不足时进程字段可能为空。
 
