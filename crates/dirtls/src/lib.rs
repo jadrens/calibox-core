@@ -70,6 +70,22 @@ const HANDSHAKE: Duration = Duration::from_secs(8);
 const PROBE: Duration = Duration::from_secs(10);
 #[cfg(target_os = "linux")]
 const DIAL: Duration = Duration::from_secs(15);
+const TARGET_CACHE_TTL: Duration = Duration::from_secs(300);
+const TARGET_CACHE_ERROR_TTL: Duration = Duration::from_secs(30);
+const TARGET_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+const TARGET_SEPARATE_RECORD_IDLE: Duration = Duration::from_millis(150);
+const TARGET_CACHE_MAX_ENTRIES: usize = 64;
+
+struct CachedTemplate {
+    records: Vec<bytes::Bytes>,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct TargetTemplateCache {
+    entries: Mutex<HashMap<String, CachedTemplate>>,
+    refresh: tokio::sync::Mutex<()>,
+}
 
 /// Splice history shared by all flows of one outbound.
 pub(crate) struct Guards {
@@ -834,6 +850,7 @@ pub struct Server {
     decryption: Option<Arc<encryption::ServerInstance>>,
     udp: bool,
     tfo: bool,
+    target_templates: TargetTemplateCache,
 }
 
 /// Read the initial client bytes while preserving every byte read so that
@@ -924,35 +941,161 @@ impl Server {
         Ok((conn, matched_sni))
     }
 
+    async fn probe_target_template(
+        &self,
+        sni: &str,
+        source: SocketAddr,
+        local: SocketAddr,
+    ) -> Result<Vec<bytes::Bytes>> {
+        let probe_hello = calibox_reality::probe_client_hello(sni)?;
+        let mut target = timeout(
+            TARGET_PROBE_TIMEOUT,
+            fallback::connect_target(&self.target, self.xver, source, local),
+        )
+        .await??;
+        timeout(TARGET_PROBE_TIMEOUT, target.write_all(&probe_hello)).await??;
+        let sh = timeout(TARGET_PROBE_TIMEOUT, server_hello(&mut target)).await??;
+        let mut records: Vec<bytes::Bytes> = vec![sh.into()];
+        let mut saw_ccs = false;
+        let mut encrypted_count = 0usize;
+        for _ in 0..6 {
+            let wait = if encrypted_count == 0 {
+                TARGET_PROBE_TIMEOUT
+            } else {
+                TARGET_SEPARATE_RECORD_IDLE
+            };
+            let mut hdr = [0u8; 5];
+            match timeout(wait, target.read_exact(&mut hdr)).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(err))
+                    if encrypted_count > 0
+                        || matches!(
+                            err.kind(),
+                            std::io::ErrorKind::UnexpectedEof
+                                | std::io::ErrorKind::ConnectionReset
+                        ) =>
+                {
+                    break;
+                }
+                Ok(Err(err)) => return Err(err.into()),
+                Err(_) => break,
+            }
+            let rec_type = hdr[0];
+            let n = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+            if !((1..=16640).contains(&n) && matches!(rec_type, 20 | 23)) {
+                if encrypted_count > 0 {
+                    break;
+                }
+                anyhow::bail!("invalid target TLS record type {rec_type} len {n}");
+            }
+            let mut body = vec![0u8; 5 + n];
+            body[..5].copy_from_slice(&hdr);
+            match timeout(TARGET_PROBE_TIMEOUT, target.read_exact(&mut body[5..])).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(_err)) if encrypted_count > 0 => break,
+                Ok(Err(err)) => return Err(err.into()),
+                Err(_) if encrypted_count > 0 => break,
+                Err(err) => return Err(err.into()),
+            }
+            if rec_type == 20 {
+                if !saw_ccs && encrypted_count == 0 {
+                    saw_ccs = true;
+                    records.push(body.into());
+                }
+                continue;
+            }
+            if !saw_ccs && encrypted_count == 0 {
+                // Align dest_records[2..] in RealityServerConnection::build_server_response.
+                records.push(bytes::Bytes::from_static(&[20, 3, 3, 0, 1, 1]));
+                saw_ccs = true;
+            }
+            let record_len = body.len();
+            records.push(body.into());
+            encrypted_count += 1;
+            if encrypted_count == 1 && record_len > 512 {
+                // Combined mode only inspects the first encrypted record.
+                break;
+            }
+            if encrypted_count >= 4 {
+                // Separate mode needs at most 4 handshake records (EE, Cert, CV, Finished).
+                break;
+            }
+        }
+        ensure!(
+            encrypted_count > 0,
+            "target sent no encrypted handshake records"
+        );
+        drop(target);
+        Ok(records)
+    }
+
+    async fn cached_target_template(
+        &self,
+        sni: &str,
+        source: SocketAddr,
+        local: SocketAddr,
+    ) -> Vec<bytes::Bytes> {
+        let now = Instant::now();
+        {
+            let entries = self.target_templates.entries.lock().unwrap();
+            if let Some(cached) = entries.get(sni)
+                && cached.expires_at > now
+            {
+                return cached.records.clone();
+            }
+        }
+        let _refresh = self.target_templates.refresh.lock().await;
+        let now = Instant::now();
+        {
+            let entries = self.target_templates.entries.lock().unwrap();
+            if let Some(cached) = entries.get(sni)
+                && cached.expires_at > now
+            {
+                return cached.records.clone();
+            }
+        }
+        let (records, ttl) = match self.probe_target_template(sni, source, local).await {
+            Ok(records) => (records, TARGET_CACHE_TTL),
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    sni,
+                    "REALITY target template probe failed; using default framing"
+                );
+                (Vec::new(), TARGET_CACHE_ERROR_TTL)
+            }
+        };
+        let now = Instant::now();
+        let mut entries = self.target_templates.entries.lock().unwrap();
+        if entries.len() >= TARGET_CACHE_MAX_ENTRIES {
+            entries.retain(|_, entry| entry.expires_at > now);
+            if entries.len() >= TARGET_CACHE_MAX_ENTRIES
+                && let Some(evict) = entries.keys().next().cloned()
+            {
+                entries.remove(&evict);
+            }
+        }
+        entries.insert(
+            sni.to_owned(),
+            CachedTemplate {
+                records: records.clone(),
+                expires_at: now + ttl,
+            },
+        );
+        records
+    }
+
     async fn finish_reality(
         &self,
         mut conn: RealityServerConnection,
-        bytes: &[u8],
+        matched_sni: &str,
         client: TcpStream,
         source: SocketAddr,
         local: SocketAddr,
     ) -> Result<transport::Transport> {
-        // Use the configured TLS target only after the REALITY identity has been verified.
-        let mut target = fallback::connect_target(&self.target, self.xver, source, local).await?;
-        target.write_all(bytes).await?;
-        let mut records = vec![server_hello(&mut target).await?.into()];
-        for _ in 0..2 {
-            let mut record = vec![0; 5];
-            target.read_exact(&mut record).await?;
-            let n = u16::from_be_bytes([record[3], record[4]]) as usize;
-            ensure!(
-                (1..=16640).contains(&n) && matches!(record[0], 20 | 23),
-                "invalid target TLS record"
-            );
-            record.resize(5 + n, 0);
-            target.read_exact(&mut record[5..]).await?;
-            let done = record[0] == 23;
-            records.push(record.into());
-            if done {
-                break;
-            }
-        }
-        drop(target);
+        let records = self
+            .cached_target_template(matched_sni, source, local)
+            .await;
         conn.build_server_response(records)?;
         Connection::Server(conn)
             .handshake(client)
@@ -1052,7 +1195,7 @@ impl Server {
                 Ok((conn, matched_sni)) => {
                     let stream = timeout(
                         HANDSHAKE,
-                        self.finish_reality(conn, &bytes, client, source, local),
+                        self.finish_reality(conn, &matched_sni, client, source, local),
                     )
                     .await??;
                     let mut stream = if let Some(dec) = &self.decryption {
