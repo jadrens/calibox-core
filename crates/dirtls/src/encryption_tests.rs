@@ -315,3 +315,179 @@ async fn end_to_end_vless_reality_with_pq_encryption() -> Result<()> {
     let _ = TcpStream::connect(("127.0.0.1", server_port)).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn pq_encryption_vision_direct_copy_preserves_outer_reality_across_modes() -> Result<()> {
+    use crate::{
+        config::Id,
+        direct_tests::{CCS, client_hello, random, record, server_hello, tunnel},
+        vision::Seed,
+        vless,
+    };
+    use std::sync::atomic::Ordering;
+
+    let (m_sk, m_pk) = gen_mlkem_pair();
+    let specs = [
+        (
+            format!("mlkem768x25519plus.native.1rtt.100-35-50.{m_pk}"),
+            format!("mlkem768x25519plus.native.0s.100-35-50.{m_sk}"),
+            1,
+        ),
+        (
+            format!("mlkem768x25519plus.xorpub.1rtt.100-35-50.{m_pk}"),
+            format!("mlkem768x25519plus.xorpub.0s.100-35-50.{m_sk}"),
+            1,
+        ),
+        (
+            format!("mlkem768x25519plus.random.0rtt.100-35-50.{m_pk}"),
+            format!("mlkem768x25519plus.random.600s.100-35-50.{m_sk}"),
+            2,
+        ),
+    ];
+
+    for (enc_spec, dec_spec, iterations) in specs {
+        let client_enc_cfg = ClientInstance::parse(&enc_spec)?.unwrap();
+        let server_enc_cfg = ServerInstance::parse(&dec_spec)?.unwrap();
+
+        for iter in 0..iterations {
+            let (client_transport, server_transport, _, _) = tunnel().await?;
+            let client_reality_switch = client_transport.switch();
+            let server_reality_switch = server_transport.switch();
+
+            let id: Id = rand::random();
+            let (mut app, app_side) = duplex(65536);
+            let (mut origin, origin_side) = duplex(65536);
+            let (c_sw_tx, c_sw_rx) = tokio::sync::oneshot::channel();
+            let (s_sw_tx, s_sw_rx) = tokio::sync::oneshot::channel();
+            let client_cfg = client_enc_cfg.clone();
+            let server_cfg = server_enc_cfg.clone();
+            let c_task = tokio::spawn(async move {
+                let client_enc = client_cfg.handshake(client_transport).await?;
+                let _ = c_sw_tx.send(client_enc.switch());
+                vless::relay(
+                    vless::VlessStream::Encrypted(Box::new(client_enc)),
+                    app_side,
+                    id,
+                    Seed::standard(),
+                    true,
+                    true,
+                    &[],
+                )
+                .await
+            });
+            let s_task = tokio::spawn(async move {
+                let mut server_enc = server_cfg.handshake(server_transport, None).await?;
+                let _ = s_sw_tx.send(server_enc.switch());
+                server_enc.write_all(&[0, 0]).await?;
+                server_enc.flush().await?;
+                vless::relay(
+                    vless::VlessStream::Encrypted(Box::new(server_enc)),
+                    origin_side,
+                    id,
+                    Seed::standard(),
+                    false,
+                    true,
+                    &[],
+                )
+                .await
+            });
+
+            let hello = client_hello();
+            app.write_all(&hello).await?;
+            let mut got = vec![0; hello.len()];
+            timeout(Duration::from_secs(5), origin.read_exact(&mut got)).await??;
+            assert_eq!(got, hello, "iter {iter}");
+
+            let client_enc_switch = timeout(Duration::from_secs(5), c_sw_rx).await??;
+            let server_enc_switch = timeout(Duration::from_secs(5), s_sw_rx).await??;
+
+            let mut flight = server_hello(0x1301, true);
+            flight.extend(CCS);
+            let encrypted = record(23, &random(1500));
+            flight.extend(&encrypted[..700]);
+            origin.write_all(&flight).await?;
+            origin.flush().await?;
+            got.resize(flight.len(), 0);
+            timeout(Duration::from_secs(5), app.read_exact(&mut got)).await??;
+            assert_eq!(got, flight);
+
+            origin.write_all(&encrypted[700..]).await?;
+            origin.flush().await?;
+            got.resize(encrypted.len() - 700, 0);
+            timeout(Duration::from_secs(5), app.read_exact(&mut got)).await??;
+            assert_eq!(got, &encrypted[700..]);
+
+            let mut finished = CCS.to_vec();
+            finished.extend(record(23, &random(64)));
+            app.write_all(&finished).await?;
+            app.flush().await?;
+            got.resize(finished.len(), 0);
+            timeout(Duration::from_secs(5), origin.read_exact(&mut got)).await??;
+            assert_eq!(got, finished);
+
+            // Both sides have entered CommandPaddingDirect mode above EncryptedStream while
+            // keeping outer REALITY record encryption active.
+            assert!(
+                client_enc_switch.write.load(Ordering::Acquire)
+                    && client_enc_switch.read.load(Ordering::Acquire)
+                    && server_enc_switch.write.load(Ordering::Acquire)
+                    && server_enc_switch.read.load(Ordering::Acquire),
+                "expected Vision CommandPaddingDirect on EncryptedStream ({enc_spec} iter {iter})"
+            );
+            assert!(
+                !client_reality_switch.write.load(Ordering::Acquire)
+                    && !client_reality_switch.read.load(Ordering::Acquire)
+                    && !server_reality_switch.write.load(Ordering::Acquire)
+                    && !server_reality_switch.read.load(Ordering::Acquire),
+                "outer REALITY transport switch must remain inactive under VLESS PQ encryption"
+            );
+
+            // Post-direct records > MAX_WRITE_CHUNK (8192) test split XorHalf writes/reads.
+            let uplink_rec = record(23, &random(12000));
+            let downlink_rec = record(23, &random(11000));
+            for _ in 0..3 {
+                app.write_all(&uplink_rec).await?;
+                app.flush().await?;
+                got.resize(uplink_rec.len(), 0);
+                timeout(Duration::from_secs(5), origin.read_exact(&mut got)).await??;
+                assert_eq!(got, uplink_rec);
+
+                origin.write_all(&downlink_rec).await?;
+                origin.flush().await?;
+                got.resize(downlink_rec.len(), 0);
+                timeout(Duration::from_secs(5), app.read_exact(&mut got)).await??;
+                assert_eq!(got, downlink_rec);
+            }
+
+            drop(app);
+            drop(origin);
+            timeout(Duration::from_secs(5), c_task).await???;
+            timeout(Duration::from_secs(5), s_task).await???;
+        }
+    }
+
+    // Leftover AEAD plaintext inside an EncryptedStream frame after CommandPaddingDirect
+    // must be rejected as InvalidData.
+    let (client_cfg, server_cfg) = {
+        let (sk, pk) = gen_mlkem_pair();
+        (
+            ClientInstance::parse(&format!("mlkem768x25519plus.native.1rtt.100-35-50.{pk}"))?
+                .unwrap(),
+            ServerInstance::parse(&format!("mlkem768x25519plus.native.0s.100-35-50.{sk}"))?
+                .unwrap(),
+        )
+    };
+    let (a, b) = duplex(65536);
+    let (mut c_enc, mut s_enc) =
+        tokio::try_join!(client_cfg.handshake(a), server_cfg.handshake(b, None))?;
+    c_enc.write_all(b"abcdef").await?;
+    c_enc.flush().await?;
+    let mut partial = [0u8; 2];
+    s_enc.read_exact(&mut partial).await?;
+    assert_eq!(&partial, b"ab");
+    s_enc.switch().read.store(true, Ordering::Release);
+    let err = s_enc.read_u8().await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    Ok(())
+}

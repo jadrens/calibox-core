@@ -628,8 +628,7 @@ impl Outbound {
             drop(upstream);
             upstream = self.dial_tcp().await?;
         }
-        let direct =
-            self.encryption.is_none() && guards.legacy.lookup(host, port, Instant::now()).is_none();
+        let direct = guards.legacy.lookup(host, port, Instant::now()).is_none();
         let stream = timeout(HANDSHAKE, self.fallback(Box::new(upstream), Some(&flow))).await??;
         tracing::debug!("dirtls REALITY fallback negotiated");
         if let Some(m) = meter
@@ -780,8 +779,7 @@ impl Outbound {
             drop(upstream);
             upstream = self.dial().await?;
         }
-        let direct =
-            self.encryption.is_none() && guards.legacy.lookup(host, port, Instant::now()).is_none();
+        let direct = guards.legacy.lookup(host, port, Instant::now()).is_none();
         let stream = timeout(HANDSHAKE, self.fallback(upstream, Some(&flow))).await??;
         tracing::debug!("dirtls REALITY fallback negotiated");
         vless::relay(stream, app, self.id, self.seed, true, direct, &original).await
@@ -1386,7 +1384,7 @@ impl Server {
                                                 id,
                                                 seed,
                                                 false,
-                                                false,
+                                                true,
                                                 &[],
                                             )
                                             .await

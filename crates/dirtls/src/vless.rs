@@ -31,10 +31,10 @@ impl VlessStream {
         Self::Plain(Box::new(stream))
     }
 
-    fn switch(&self) -> Option<Arc<Switch>> {
+    fn switch(&self) -> Arc<Switch> {
         match self {
-            Self::Plain(stream) => Some(stream.switch()),
-            Self::Encrypted(_) => None,
+            Self::Plain(stream) => stream.switch(),
+            Self::Encrypted(stream) => stream.switch(),
         }
     }
 }
@@ -223,7 +223,7 @@ pub async fn relay(
 ) -> Result<()> {
     // Direct copy needs both halves to agree on what the inner handshake was.
     let traffic = Traffic::shared();
-    let switch = direct.then(|| stream.switch()).flatten();
+    let switch = direct.then(|| stream.switch());
     let (read, write) = split(stream);
     let reader = Reader::with(read, id, client, traffic.clone(), switch.clone());
     let writer = Writer::with(write, id, seed, traffic, switch);

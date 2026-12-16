@@ -9,7 +9,7 @@
 //! - Ephemeral ML-KEM-768 + X25519 PFS handshake, AES-256-GCM / ChaCha20-Poly1305 AEAD,
 //!   `MaxNonce` rekeying, and `XorConn` header obfuscation.
 
-use crate::mlkem_seed;
+use crate::{mlkem_seed, vision::Switch};
 use aes::Aes256;
 use aes_gcm::{
     Aes256Gcm, KeyInit as AeadKeyInit,
@@ -25,8 +25,8 @@ use std::{
     collections::{HashMap, HashSet},
     io,
     pin::Pin,
-    sync::{Arc, Mutex, RwLock},
-    task::{Context as TaskContext, Poll},
+    sync::{Arc, Mutex, RwLock, atomic::Ordering},
+    task::{Context as TaskContext, Poll, ready},
     time::{Duration, Instant},
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -1325,9 +1325,15 @@ pub(crate) struct EncryptedStream<S> {
     read_state: ReadState,
     plain_buf: Vec<u8>,
     plain_pos: usize,
+    switch: Arc<Switch>,
+    direct_read: bool,
 }
 
 impl<S> EncryptedStream<S> {
+    pub(crate) fn switch(&self) -> Arc<Switch> {
+        self.switch.clone()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new_client_0rtt(
         inner: S,
@@ -1357,6 +1363,8 @@ impl<S> EncryptedStream<S> {
             },
             plain_buf: Vec::new(),
             plain_pos: 0,
+            switch: Arc::default(),
+            direct_read: false,
         }
     }
 
@@ -1389,6 +1397,8 @@ impl<S> EncryptedStream<S> {
             },
             plain_buf: Vec::new(),
             plain_pos: 0,
+            switch: Arc::default(),
+            direct_read: false,
         }
     }
 
@@ -1421,6 +1431,8 @@ impl<S> EncryptedStream<S> {
             },
             plain_buf: Vec::new(),
             plain_pos: 0,
+            switch: Arc::default(),
+            direct_read: false,
         }
     }
 
@@ -1490,6 +1502,20 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EncryptedStream<S> {
         if this.poll_drain_write(cx)?.is_pending() {
             return Poll::Pending;
         }
+        // Vision CommandPaddingDirect bypasses CommonConn AEAD only; outer REALITY stays intact
+        // and random xor_mode continues applying out_xor to record headers.
+        if this.switch.write.load(Ordering::Acquire) {
+            if let Some(xor) = &mut this.out_xor {
+                let chunk = &buf[..buf.len().min(MAX_WRITE_CHUNK)];
+                let mut raw = chunk.to_vec();
+                xor.process_write(&mut raw);
+                this.write_buf = raw;
+                this.write_pos = 0;
+                let _ = this.poll_drain_write(cx)?;
+                return Poll::Ready(Ok(chunk.len()));
+            }
+            return Pin::new(&mut this.inner).poll_write(cx, buf);
+        }
         let chunk = &buf[..buf.len().min(MAX_WRITE_CHUNK)];
         let header = encode_header(chunk.len() + 16);
         let at_max = this.out_aead.is_max_nonce();
@@ -1545,6 +1571,32 @@ impl<S: AsyncRead + Unpin> AsyncRead for EncryptedStream<S> {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if this.switch.read.load(Ordering::Acquire) {
+            if !this.direct_read {
+                if this.plain_pos < this.plain_buf.len() {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "outer encrypted data after Vision direct switch",
+                    )));
+                }
+                if !matches!(this.read_state, ReadState::Header { filled: 0, .. }) {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected encrypted stream state at Vision direct switch",
+                    )));
+                }
+                this.direct_read = true;
+            }
+            let before = buf.filled().len();
+            ready!(Pin::new(&mut this.inner).poll_read(cx, buf))?;
+            let after = buf.filled().len();
+            if after > before
+                && let Some(xor) = this.in_xor.as_mut()
+            {
+                xor.process_read(&mut buf.filled_mut()[before..after]);
+            }
             return Poll::Ready(Ok(()));
         }
         loop {

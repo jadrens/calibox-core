@@ -20,16 +20,16 @@ use tokio::{
 };
 use x25519_dalek::{PublicKey, StaticSecret};
 
-fn record(kind: u8, body: &[u8]) -> Vec<u8> {
+pub(crate) fn record(kind: u8, body: &[u8]) -> Vec<u8> {
     let mut data = vec![kind, 3, 3];
     data.extend((body.len() as u16).to_be_bytes());
     data.extend(body);
     data
 }
-fn random(n: usize) -> Vec<u8> {
+pub(crate) fn random(n: usize) -> Vec<u8> {
     (0..n).map(|_| rand::random()).collect()
 }
-fn client_hello() -> Vec<u8> {
+pub(crate) fn client_hello() -> Vec<u8> {
     let mut body = vec![1, 0, 0, 120];
     body.extend(random(120));
     let mut data = record(22, &body);
@@ -55,11 +55,11 @@ pub(crate) fn server_hello(cipher: u16, tls13: bool) -> Vec<u8> {
     handshake.extend(body);
     record(22, &handshake)
 }
-const CCS: [u8; 6] = [20, 3, 3, 0, 1, 1];
+pub(crate) const CCS: [u8; 6] = [20, 3, 3, 0, 1, 1];
 
-type Tap = Arc<Mutex<Vec<u8>>>;
+pub(crate) type Tap = Arc<Mutex<Vec<u8>>>;
 /// REALITY client and server transports joined through a byte-recording relay.
-async fn tunnel() -> Result<(Transport, Transport, Tap, Tap)> {
+pub(crate) async fn tunnel() -> Result<(Transport, Transport, Tap, Tap)> {
     let private = StaticSecret::random_from_rng(rand::rngs::OsRng);
     let short_id = rand::random();
     let client = RealityClientConnection::new(RealityClientConfig {
