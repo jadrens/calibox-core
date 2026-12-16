@@ -54,9 +54,11 @@ route:
 #     stack: smoltcp  # 与 Linux 的 mixed、system、auto-route 互斥
 #     addresses: [172.19.0.1/32]  # 与 Builder.addAddress 一致
 #
-# # 可选全局用户、出站节点、策略组与协议嗅探（完整字段参考 examples/linux.yaml）：
+# # 可选全局用户、出站节点、策略组与协议嗅探（DIRECT/REJECT 始终内置，可在 outbounds 中声明或覆盖，完整字段参考 examples/linux.yaml）：
 # users: []
-# outbounds: []
+# outbounds:
+#   - { name: DIRECT, type: direct }
+#   - { name: REJECT, type: reject }
 # groups: []
 # sniffer:
 #   enable: false

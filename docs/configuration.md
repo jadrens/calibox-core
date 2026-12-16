@@ -27,8 +27,9 @@ route:
 | `ss`、`ss2022` | TCP 和持续 UDP。两端使用同一组 `cipher`、`password`。`udp` 默认 true。可选 `tfo`、`plugin`、`plugin-opts`。出站 `udp-over-tcp` 支持 v1 和 v2 |
 | [hy2](../crates/hy2/README.md) | QUIC，TCP 和 UDP，入站提供证书及私钥，出站可指定 `sni` 和 `ca` |
 | [vless](../crates/dirtls/README.md) | `security.type: dirtls-reality-vision`，自动处理 TLS 1.3、其他 TCP 和 UDP |
+| `direct`、`reject` | 内置行为类型，可用于自定义命名直连/拒绝节点，或在 `outbounds` 中同名覆盖内置的 `DIRECT`、`REJECT`（不允许 `dialer-proxy` / `allowed-dialer-group`） |
 
-证书、CA、`dns.cache.database` 和 `data-dir` 相对 YAML 所在目录解析。`DIRECT` 优先使用已启用的 hosts，未命中时查询 `dns.nameserver`，省略上游时使用操作系统解析器，结果过滤本池地址。该解析器应能返回真实 IP，代理服务器自身也需要可达的地址。`REJECT` 终止请求。两者是内置名称。
+证书、CA、`dns.cache.database` 和 `data-dir` 相对 YAML 所在目录解析。默认 `DIRECT` 优先使用已启用的 hosts，未命中时查询 `dns.nameserver`，省略上游时使用操作系统解析器，结果过滤本池地址（该解析器应能返回真实 IP，代理服务器自身也需要可达的地址）。默认 `REJECT` 终止请求。**`DIRECT` 与 `REJECT` 始终作为内置出站存在，即使省略或未在 `outbounds` 中列出也可在规则、分组及 `dialer-proxy` 中使用；同时支持在 `outbounds` 里以同名 `DIRECT` / `REJECT`（`type: direct`、`type: reject` 或任意代理类型如 `socks5`、`vless`、`hy2` 等）显式声明或覆盖默认行为。** 未被覆盖的出站省略 `dialer-proxy` 时仍直接走物理套接字出站，即使 `DIRECT` 已被代理类型覆盖也不会循环拨号。
 
 ## 出站拨号代理
 

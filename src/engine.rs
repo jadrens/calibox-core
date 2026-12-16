@@ -9,7 +9,11 @@ use calibox_route::{Context, OwnerLookup, Router};
 use calibox_transport::{Flow, Handler, Stream};
 use calibox_webapi::{Control, ControlError};
 use serde_json::{Value, json};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::time::timeout;
 
 type Bindings = HashMap<String, Vec<Option<Arc<Account>>>>;
@@ -34,6 +38,8 @@ pub(crate) struct Dispatcher {
     router: Arc<Router>,
     groups: Arc<Groups>,
     nodes: Arc<HashMap<String, Arc<dyn Handler>>>,
+    direct_nodes: Arc<HashSet<String>>,
+    reject_nodes: Arc<HashSet<String>>,
     stats: Arc<Stats>,
     routing: Arc<parking_lot::RwLock<Routing>>,
     pub(crate) sniffer: Arc<calibox_sniffer::Sniffer>,
@@ -49,6 +55,8 @@ pub struct Engine {
     router: Arc<Router>,
     groups: Arc<Groups>,
     nodes: Arc<HashMap<String, Arc<dyn Handler>>>,
+    direct_nodes: Arc<HashSet<String>>,
+    reject_nodes: Arc<HashSet<String>>,
     pub stats: Arc<Stats>,
     public_config: Value,
     public_nodes: Value,
@@ -70,12 +78,16 @@ impl Engine {
         if !selectors.iter().any(|group| group.name == "GLOBAL")
             && !cfg.outbounds.iter().any(|node| node.name == "GLOBAL")
         {
-            let proxies = selectors
+            let mut proxies: Vec<String> = selectors
                 .iter()
                 .map(|g| g.name.clone())
                 .chain(cfg.outbounds.iter().map(|n| n.name.clone()))
-                .chain(["DIRECT".into(), "REJECT".into()])
                 .collect();
+            for builtin in ["DIRECT", "REJECT"] {
+                if !cfg.outbounds.iter().any(|node| node.name == builtin) {
+                    proxies.push(builtin.into());
+                }
+            }
             selectors.push(calibox_group::Group {
                 name: "GLOBAL".into(),
                 kind: "select".into(),
@@ -117,31 +129,60 @@ impl Engine {
             })
         });
         let dialers = crate::dialer::Dialers::new(cfg, &groups, Some(resolver), select_store)?;
+        let direct_handler: Arc<dyn Handler> = Arc::new(calibox_outbound::Direct(dns.clone()));
+        let reject_handler: Arc<dyn Handler> = Arc::new(calibox_outbound::Reject);
+        let mut direct_nodes = HashSet::from(["DIRECT".to_owned()]);
+        let mut reject_nodes = HashSet::from(["REJECT".to_owned()]);
         let mut nodes: HashMap<String, Arc<dyn Handler>> = HashMap::new();
-        nodes.insert(
-            "DIRECT".into(),
-            Arc::new(calibox_outbound::Direct(dns.clone())),
-        );
+        nodes.insert("DIRECT".into(), direct_handler.clone());
+        nodes.insert("REJECT".into(), reject_handler.clone());
         let mut public_nodes = json!({
             "DIRECT": {"name":"DIRECT", "type":"Direct", "udp":true, "history":[]},
             "REJECT": {"name":"REJECT", "type":"Reject", "history":[]}
         });
         for node in &cfg.outbounds {
-            let outbound = dialers.handler(&node.name);
-            nodes.insert(node.name.clone(), outbound);
-            let kind = match node.kind.as_str() {
-                "http" | "https" => "Http",
-                "socks5" => "Socks5",
-                "hy2" => "Hysteria2",
-                "vless" => "VLESS",
-                k => k,
-            };
-            public_nodes[&node.name] = json!({
-                "name": node.name,
-                "type": kind,
-                "udp": node.udp_enabled(),
-                "history": []
-            });
+            match node.kind.as_str() {
+                "direct" => {
+                    direct_nodes.insert(node.name.clone());
+                    reject_nodes.remove(&node.name);
+                    nodes.insert(node.name.clone(), direct_handler.clone());
+                    public_nodes[&node.name] = json!({
+                        "name": node.name,
+                        "type": "Direct",
+                        "udp": true,
+                        "history": []
+                    });
+                }
+                "reject" => {
+                    reject_nodes.insert(node.name.clone());
+                    direct_nodes.remove(&node.name);
+                    nodes.insert(node.name.clone(), reject_handler.clone());
+                    public_nodes[&node.name] = json!({
+                        "name": node.name,
+                        "type": "Reject",
+                        "history": []
+                    });
+                }
+                other => {
+                    direct_nodes.remove(&node.name);
+                    reject_nodes.remove(&node.name);
+                    let outbound = dialers.handler(&node.name);
+                    nodes.insert(node.name.clone(), outbound);
+                    let kind = match other {
+                        "http" | "https" => "Http",
+                        "socks5" => "Socks5",
+                        "hy2" => "Hysteria2",
+                        "vless" => "VLESS",
+                        k => k,
+                    };
+                    public_nodes[&node.name] = json!({
+                        "name": node.name,
+                        "type": kind,
+                        "udp": node.udp_enabled(),
+                        "history": []
+                    });
+                }
+            }
         }
         let mut public_config = json!({
             "mode-list": ["rule", "global", "direct"],
@@ -229,6 +270,8 @@ impl Engine {
             router: Arc::new(router),
             groups: Arc::new(groups),
             nodes: Arc::new(nodes),
+            direct_nodes: Arc::new(direct_nodes),
+            reject_nodes: Arc::new(reject_nodes),
             stats: Arc::default(),
             public_config,
             public_nodes,
@@ -300,6 +343,8 @@ impl Engine {
             router: self.router.clone(),
             groups: self.groups.clone(),
             nodes: self.nodes.clone(),
+            direct_nodes: self.direct_nodes.clone(),
+            reject_nodes: self.reject_nodes.clone(),
             stats: self.stats.clone(),
             routing: self.routing.clone(),
             sniffer: self.sniffer.clone(),
@@ -461,7 +506,7 @@ impl Dispatcher {
             tracing::debug!(inbound=%flow.inbound,%source,host=%flow.host,port=flow.port,network,%target,%name,"route");
         }
         calibox_webapi::monitor::route(network, &flow.inbound, name);
-        ensure!(name != "REJECT", "route rejected");
+        ensure!(!self.reject_nodes.contains(name), "route rejected");
         Ok(Decision {
             chains,
             rule,
@@ -503,7 +548,7 @@ impl Dispatcher {
     ) -> Result<calibox_transport::udp::Association> {
         let decision = self.dispatch(&mut flow, pre, "udp", sniffed).await?;
         let session = if let Some(mappings) = mappings
-            && decision.chains[0] == "DIRECT"
+            && self.direct_nodes.contains(&decision.chains[0])
             && (account.is_none() || mappings.endpoint.is_some())
             && let Ok(ip) = flow.host.parse::<std::net::IpAddr>()
         {
@@ -533,7 +578,7 @@ impl Handler for Engine {
         &self,
         stream: &'a mut Stream,
     ) -> Option<calibox_transport::splice::Direct<'a>> {
-        crate::stats::direct_tcp(stream)
+        crate::stats::direct_tcp_if(stream, |name| self.direct_nodes.contains(name))
     }
 
     fn udp_endpoint(self: Arc<Self>, id: [u8; 8]) -> Option<Arc<dyn Handler>> {
@@ -667,7 +712,7 @@ impl Handler for Engine {
         } else {
             reply
         };
-        let is_direct = decision.chains[0] == "DIRECT";
+        let is_direct = self.direct_nodes.contains(&decision.chains[0]);
         let node = self.nodes[&decision.chains[0]].clone();
         let meter = self
             .stats

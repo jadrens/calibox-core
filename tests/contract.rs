@@ -368,3 +368,185 @@ route: ["MATCH,DIRECT"]
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn builtin_direct_and_reject_always_exist_and_can_be_overridden() -> Result<()> {
+    timeout(Duration::from_secs(20), async {
+        // 1. Omitting `outbounds` keeps built-in DIRECT & REJECT working and exposed in /proxies.
+        let dir = tempfile::tempdir()?;
+        let (socks_addr, api_addr, echo_addr, mut child1, echo_upstream) = {
+            let _startup = STARTUP.lock().await;
+            let (socks, api_listener, echo_upstream) =
+                (reserve().await?, reserve().await?, reserve().await?);
+            let (socks_addr, api_addr, echo_addr) = (
+                socks.local_addr()?,
+                api_listener.local_addr()?,
+                echo_upstream.local_addr()?,
+            );
+            let cfg1 = dir.path().join("default.yaml");
+            std::fs::write(
+                &cfg1,
+                format!(
+                    "inbounds:\n  - {{name: app, type: socks5, listen: '{socks_addr}'}}\ndns:\n  enable: false\napi:\n  listen: '{api_addr}'\nroute:\n  - DOMAIN,drop.test,REJECT\n  - MATCH,DIRECT\n"
+                ),
+            )?;
+            drop((socks, api_listener));
+            let mut child1 = Command::new(env!("CARGO_BIN_EXE_calibox-core"))
+                .arg("-c")
+                .arg(&cfg1)
+                .kill_on_drop(true)
+                .spawn()?;
+            loop {
+                ensure!(child1.try_wait()?.is_none(), "child1 failed");
+                if TcpStream::connect(socks_addr).await.is_ok()
+                    && TcpStream::connect(api_addr).await.is_ok()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            (socks_addr, api_addr, echo_addr, child1, echo_upstream)
+        };
+        let proxies1: serde_json::Value =
+            serde_json::from_str(api(api_addr, "GET", "/proxies", "").await?.split("\r\n\r\n").nth(1).unwrap())?;
+        assert_eq!(proxies1["proxies"]["DIRECT"]["type"], "Direct");
+        assert_eq!(proxies1["proxies"]["REJECT"]["type"], "Reject");
+        let global_all: Vec<&str> = proxies1["proxies"]["GLOBAL"]["all"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(global_all.iter().filter(|&&n| n == "DIRECT").count(), 1);
+        assert_eq!(global_all.iter().filter(|&&n| n == "REJECT").count(), 1);
+        // MATCH,DIRECT connects directly to echo_upstream and echoes payload.
+        let accept_task = tokio::spawn(async move {
+            if let Ok((s, _)) = echo_upstream.accept().await {
+                let (mut r, mut w) = s.into_split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            }
+        });
+        let mut stream = connect(socks_addr, Ipv4Addr::LOCALHOST, echo_addr.port(), true).await?;
+        stream.write_all(b"direct-ok").await?;
+        let mut buf = [0u8; 9];
+        stream.read_exact(&mut buf).await?;
+        assert_eq!(&buf, b"direct-ok");
+        drop(stream);
+        let _ = accept_task.await;
+        child1.kill().await?;
+
+        // 2. Overriding DIRECT -> socks5 proxy and REJECT -> direct routes traffic accordingly.
+        let (socks2_addr, api2_addr, target_addr, mut child2, socks_backend, target_listener) = {
+            let _startup = STARTUP.lock().await;
+            let (socks2, api2, socks_backend, target_listener) = (
+                reserve().await?,
+                reserve().await?,
+                reserve().await?,
+                reserve().await?,
+            );
+            let (socks2_addr, api2_addr, backend_addr, target_addr) = (
+                socks2.local_addr()?,
+                api2.local_addr()?,
+                socks_backend.local_addr()?,
+                target_listener.local_addr()?,
+            );
+            let cfg2 = dir.path().join("override.yaml");
+            std::fs::write(
+                &cfg2,
+                format!(
+                    r#"inbounds:
+  - {{name: app, type: socks5, listen: '{socks2_addr}'}}
+dns:
+  enable: false
+api:
+  listen: '{api2_addr}'
+outbounds:
+  - {{name: DIRECT, type: socks5, server: 127.0.0.1, port: {}}}
+  - {{name: REJECT, type: direct}}
+route:
+  - IP-CIDR,127.0.0.1/32,REJECT,no-resolve
+  - MATCH,DIRECT
+"#,
+                    backend_addr.port()
+                ),
+            )?;
+            drop((socks2, api2));
+            let mut child2 = Command::new(env!("CARGO_BIN_EXE_calibox-core"))
+                .arg("-c")
+                .arg(&cfg2)
+                .kill_on_drop(true)
+                .spawn()?;
+            loop {
+                ensure!(child2.try_wait()?.is_none(), "child2 failed");
+                if TcpStream::connect(socks2_addr).await.is_ok()
+                    && TcpStream::connect(api2_addr).await.is_ok()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            (
+                socks2_addr,
+                api2_addr,
+                target_addr,
+                child2,
+                socks_backend,
+                target_listener,
+            )
+        };
+        let proxies2: serde_json::Value =
+            serde_json::from_str(api(api2_addr, "GET", "/proxies", "").await?.split("\r\n\r\n").nth(1).unwrap())?;
+        assert_eq!(proxies2["proxies"]["DIRECT"]["type"], "Socks5");
+        assert_eq!(proxies2["proxies"]["REJECT"]["type"], "Direct");
+        let global2: Vec<&str> = proxies2["proxies"]["GLOBAL"]["all"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(global2.iter().filter(|&&n| n == "DIRECT").count(), 1);
+        assert_eq!(global2.iter().filter(|&&n| n == "REJECT").count(), 1);
+
+        // Connection routed to DIRECT actually dials the overriding SOCKS5 backend.
+        let backend_task = tokio::spawn(async move {
+            let s = upstream(&socks_backend).await?;
+            let (mut r, mut w) = s.into_split();
+            tokio::io::copy(&mut r, &mut w).await?;
+            Result::<()>::Ok(())
+        });
+        let mut s_via_direct = TcpStream::connect(socks2_addr).await?;
+        s_via_direct.write_all(&[5, 1, 0]).await?;
+        assert_eq!(s_via_direct.read_u16().await?, 0x0500);
+        let domain = b"one.example.test";
+        s_via_direct.write_all(&[5, 1, 0, 3, domain.len() as u8]).await?;
+        s_via_direct.write_all(domain).await?;
+        s_via_direct.write_u16(443).await?;
+        let mut rep = [0u8; 10];
+        s_via_direct.read_exact(&mut rep).await?;
+        assert_eq!(rep[1], 0);
+        s_via_direct.write_all(b"overridden-direct").await?;
+        let mut got = [0u8; 17];
+        s_via_direct.read_exact(&mut got).await?;
+        assert_eq!(&got, b"overridden-direct");
+        drop(s_via_direct);
+        backend_task.await??;
+
+        // Connection routed to REJECT (overridden to type: direct) actually connects directly.
+        let target_task = tokio::spawn(async move {
+            if let Ok((s, _)) = target_listener.accept().await {
+                let (mut r, mut w) = s.into_split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            }
+        });
+        let mut s_via_reject = connect(socks2_addr, Ipv4Addr::LOCALHOST, target_addr.port(), true).await?;
+        s_via_reject.write_all(b"overridden-reject").await?;
+        let mut got2 = [0u8; 17];
+        s_via_reject.read_exact(&mut got2).await?;
+        assert_eq!(&got2, b"overridden-reject");
+        drop(s_via_reject);
+        let _ = target_task.await;
+        child2.kill().await?;
+        Ok(())
+    })
+    .await?
+}

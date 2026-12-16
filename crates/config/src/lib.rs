@@ -49,7 +49,7 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 impl Node {
     pub fn udp_enabled(&self) -> bool {
         match self.kind.as_str() {
-            "socks5" | "mixed" => true,
+            "direct" | "socks5" | "mixed" => true,
             "tproxy" | "vless" | "hy2" | "ss" | "ss2022" => self
                 .options
                 .get("udp")

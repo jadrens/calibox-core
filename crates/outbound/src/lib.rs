@@ -1,7 +1,29 @@
 use anyhow::{Result, bail};
 use calibox_transport::{Flow, Handler, Stream};
+use serde::Deserialize;
 use std::sync::Arc;
 use tokio::net::UdpSocket;
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectOptions {}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RejectOptions {}
+
+pub struct Reject;
+
+#[async_trait::async_trait]
+impl Handler for Reject {
+    async fn connect(&self, _flow: Flow) -> Result<Stream> {
+        bail!("route rejected")
+    }
+
+    async fn associate(&self, _flow: Flow) -> Result<Option<calibox_transport::udp::Association>> {
+        bail!("route rejected")
+    }
+}
 
 pub struct Direct(pub calibox_dns::Resolver);
 #[async_trait::async_trait]

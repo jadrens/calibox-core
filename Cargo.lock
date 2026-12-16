@@ -595,6 +595,7 @@ dependencies = [
  "calibox-proxy",
  "calibox-ss",
  "calibox-transport",
+ "serde",
  "tokio",
 ]
 

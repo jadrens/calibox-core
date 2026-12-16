@@ -248,11 +248,22 @@ impl calibox_transport::splice::Meter for Meter {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+fn direct_tcp(stream: &mut Stream) -> Option<calibox_transport::splice::Direct<'_>> {
+    direct_tcp_if(stream, |name| name == "DIRECT")
+}
+
 #[cfg(target_os = "linux")]
-pub fn direct_tcp(stream: &mut Stream) -> Option<calibox_transport::splice::Direct<'_>> {
+pub fn direct_tcp_if<F>(
+    stream: &mut Stream,
+    is_direct: F,
+) -> Option<calibox_transport::splice::Direct<'_>>
+where
+    F: FnOnce(&str) -> bool,
+{
     use std::any::Any;
     let tracked = (stream.as_mut() as &mut dyn Any).downcast_mut::<Tracked>()?;
-    if tracked.meter.connection.route.chains.first()?.as_str() != "DIRECT" {
+    if !is_direct(tracked.meter.connection.route.chains.first()?.as_str()) {
         return None;
     }
     // An accounting wrapper must observe and limit every byte. Never unwrap it.

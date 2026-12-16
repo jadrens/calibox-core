@@ -44,7 +44,7 @@ pub(crate) fn selectors(cfg: &Config) -> Result<Vec<Group>> {
 
 struct Entry {
     handler: Arc<dyn Handler>,
-    via: String,
+    via: Option<String>,
     depth: usize,
 }
 
@@ -55,16 +55,15 @@ struct Choices {
 }
 
 impl Choices {
-    fn selected<'a>(&'a self, node: &'a Node) -> &'a str {
+    fn selected<'a>(&'a self, node: &'a Node) -> Option<&'a str> {
         self.overrides
             .get(&node.name)
             .map(String::as_str)
             .or(node.dialer_proxy.as_deref())
-            .unwrap_or(DIRECT)
     }
-    fn via<'a>(&'a self, node: &'a Node) -> &'a str {
-        let selected = self.selected(node);
-        self.members.get(selected).map_or(selected, String::as_str)
+    fn via<'a>(&'a self, node: &'a Node) -> Option<&'a str> {
+        let selected = self.selected(node)?;
+        Some(self.members.get(selected).map_or(selected, String::as_str))
     }
 }
 
@@ -77,6 +76,7 @@ struct Graph {
 pub(crate) struct Dialers {
     resolver: Option<Arc<calibox_transport::net::HostResolver>>,
     store: Option<Arc<crate::state::SelectStore>>,
+    direct_names: HashSet<String>,
     nodes: BTreeMap<String, Node>,
     groups: BTreeMap<String, Vec<String>>,
     graph: RwLock<Arc<Graph>>,
@@ -89,12 +89,35 @@ impl Dialers {
         resolver: Option<Arc<calibox_transport::net::HostResolver>>,
         store: Option<Arc<crate::state::SelectStore>>,
     ) -> Result<Arc<Self>> {
-        let nodes: BTreeMap<_, _> = cfg
-            .outbounds
-            .iter()
-            .map(|n| (n.name.clone(), n.clone()))
-            .collect();
-        let is_node = |name: &str| name == DIRECT || nodes.contains_key(name);
+        let mut direct_names = HashSet::from([DIRECT.to_owned()]);
+        let mut nodes = BTreeMap::new();
+        for node in &cfg.outbounds {
+            match node.kind.as_str() {
+                "direct" => {
+                    ensure!(
+                        node.dialer_proxy.is_none() && node.allowed_dialer_group.is_none(),
+                        "direct outbound {} cannot configure dialer-proxy or allowed-dialer-group",
+                        node.name
+                    );
+                    let _: calibox_outbound::DirectOptions = node.decode()?;
+                    direct_names.insert(node.name.clone());
+                }
+                "reject" => {
+                    ensure!(
+                        node.dialer_proxy.is_none() && node.allowed_dialer_group.is_none(),
+                        "reject outbound {} cannot configure dialer-proxy or allowed-dialer-group",
+                        node.name
+                    );
+                    let _: calibox_outbound::RejectOptions = node.decode()?;
+                    direct_names.remove(&node.name);
+                }
+                _ => {
+                    direct_names.remove(&node.name);
+                    nodes.insert(node.name.clone(), node.clone());
+                }
+            }
+        }
+        let is_node = |name: &str| direct_names.contains(name) || nodes.contains_key(name);
         let mut groups = BTreeMap::new();
         let mut choices = Choices::default();
         for group in cfg.groups.iter().filter(|g| g.kind == "dialer") {
@@ -135,6 +158,7 @@ impl Dialers {
         let mut this = Self {
             resolver,
             store,
+            direct_names,
             nodes,
             groups,
             graph: RwLock::default(),
@@ -170,10 +194,15 @@ impl Dialers {
         Ok(Arc::new(this))
     }
 
+    fn via_proxy<'a>(&self, choices: &'a Choices, node: &'a Node) -> Option<&'a str> {
+        let via = choices.via(node)?;
+        (!self.direct_names.contains(via)).then_some(via)
+    }
+
     // Validate even unselected group members in configured paths. API allowlists
     // are permissions, not graph edges, and are checked at the time of selection.
     fn check_defaults(&self) -> Result<()> {
-        let mut ready = HashSet::from([DIRECT]);
+        let mut ready: HashSet<&str> = HashSet::new();
         for _ in 0..MAX_DEPTH {
             let next: Vec<_> = self
                 .nodes
@@ -182,10 +211,14 @@ impl Dialers {
                     if ready.contains(node.name.as_str()) {
                         return false;
                     }
-                    let via = node.dialer_proxy.as_deref().unwrap_or(DIRECT);
-                    match self.groups.get(via) {
-                        Some(members) => members.iter().all(|m| ready.contains(m.as_str())),
-                        None => ready.contains(via),
+                    match node.dialer_proxy.as_deref() {
+                        None => true,
+                        Some(via) => match self.groups.get(via) {
+                            Some(members) => members.iter().all(|m| {
+                                self.direct_names.contains(m.as_str()) || ready.contains(m.as_str())
+                            }),
+                            None => self.direct_names.contains(via) || ready.contains(via),
+                        },
                     }
                 })
                 .map(|node| node.name.as_str())
@@ -208,34 +241,41 @@ impl Dialers {
         let mut entries = BTreeMap::<String, Arc<Entry>>::new();
         for name in self.nodes.keys() {
             let mut path = Vec::new();
-            let mut next = name.as_str();
-            while next != DIRECT && !entries.contains_key(next) {
-                ensure!(!path.contains(&next), "dialer cycle at {next}");
+            let mut next = Some(name.as_str());
+            while let Some(cur) = next {
+                if entries.contains_key(cur) {
+                    break;
+                }
+                ensure!(!path.contains(&cur), "dialer cycle at {cur}");
                 ensure!(
                     path.len() < MAX_DEPTH,
                     "dialer chain exceeds {MAX_DEPTH} nodes"
                 );
-                path.push(next);
-                next = choices.via(&self.nodes[next]);
+                path.push(cur);
+                next = self.via_proxy(&choices, &self.nodes[cur]);
             }
             while let Some(current) = path.pop() {
                 let node = &self.nodes[current];
-                let via = choices.via(node);
-                let parent = entries.get(via);
+                let via = self.via_proxy(&choices, node);
+                let parent = via.and_then(|v| entries.get(v));
                 let depth = parent.map_or(1, |p| p.depth + 1);
                 ensure!(depth <= MAX_DEPTH, "dialer chain exceeds {MAX_DEPTH} nodes");
                 if let Some(previous) = old.entries.get(current)
-                    && previous.via == via
-                    && parent
-                        .is_none_or(|p| old.entries.get(via).is_some_and(|old| Arc::ptr_eq(p, old)))
+                    && previous.via.as_deref() == via
+                    && parent.is_none_or(|p| {
+                        via.and_then(|v| old.entries.get(v))
+                            .is_some_and(|old| Arc::ptr_eq(p, old))
+                    })
                 {
                     entries.insert(current.into(), previous.clone());
                     continue;
                 }
-                if node.kind == "hy2" && via != DIRECT {
+                if node.kind == "hy2"
+                    && let Some(via_name) = via
+                {
                     ensure!(
-                        self.nodes[via].udp_enabled(),
-                        "HY2 requires UDP from dialer {via}"
+                        self.nodes[via_name].udp_enabled(),
+                        "HY2 requires UDP from dialer {via_name}"
                     );
                 }
                 let handler = calibox_outbound::build_with_resolver(
@@ -248,7 +288,7 @@ impl Dialers {
                     current.into(),
                     Arc::new(Entry {
                         handler,
-                        via: via.into(),
+                        via: via.map(Into::into),
                         depth,
                     }),
                 );
@@ -279,8 +319,8 @@ impl Dialers {
                 .map(|(name, all)| json!({"name":name,"all":all,"now":choices.members[name]}))
                 .collect();
             json!({"name":node.name, "default":node.dialer_proxy.as_deref().unwrap_or(DIRECT),
-                "override":choices.overrides.get(&node.name), "selected":choices.selected(node),
-                "now":choices.via(node), "groups":groups})
+                "override":choices.overrides.get(&node.name), "selected":choices.selected(node).unwrap_or(DIRECT),
+                "now":choices.via(node).unwrap_or(DIRECT), "groups":groups})
         };
         if let Some(name) = name {
             return self
@@ -483,6 +523,65 @@ route: ['MATCH,a']
         let (cfg4, groups4) = parse(yaml_cycle)?;
         let dialers4 = Dialers::new(&cfg4, &groups4, None, Some(reopened))?;
         assert_eq!(dialers4.snapshot(Some("a")).unwrap()["now"], "DIRECT");
+        Ok(())
+    }
+
+    #[test]
+    fn supports_direct_reject_overrides_and_rejects_invalid_options() -> Result<()> {
+        let parse = |outbounds: &str, groups: &str| -> Result<(Config, Groups)> {
+            let cfg = Config::parse(
+                std::path::Path::new("test.yaml"),
+                &format!(
+                    "inbounds:\n  - {{name: app, type: socks5, listen: '127.0.0.1:1080'}}\n{outbounds}\n{groups}\nroute: ['MATCH,DIRECT']\n"
+                ),
+            )?;
+            let groups = Groups::new(
+                cfg.outbounds.iter().map(|n| n.name.clone()),
+                selectors(&cfg)?,
+            )?;
+            Ok((cfg, groups))
+        };
+
+        // Built-in explicit DIRECT & REJECT + proxy node without dialer-proxy.
+        let (cfg, groups) = parse(
+            "outbounds:\n  - {name: DIRECT, type: direct}\n  - {name: REJECT, type: reject}\n  - {name: a, type: socks5, server: 127.0.0.1, port: 1081}",
+            "groups: []",
+        )?;
+        let dialers = Dialers::new(&cfg, &groups, None, None)?;
+        assert!(dialers.snapshot(None).unwrap().as_object().is_some());
+
+        // Overriding DIRECT with socks5: node with dialer_proxy=None stays independent (no cycle),
+        // while node with dialer-proxy=DIRECT chains through overridden DIRECT (depth 2).
+        let (cfg2, groups2) = parse(
+            "outbounds:\n  - {name: DIRECT, type: socks5, server: 127.0.0.1, port: 1081}\n  - {name: free, type: socks5, server: 127.0.0.1, port: 1082}\n  - {name: via_direct, type: socks5, server: 127.0.0.1, port: 1083, dialer-proxy: DIRECT}",
+            "groups: []",
+        )?;
+        let dialers2 = Dialers::new(&cfg2, &groups2, None, None)?;
+        let g = dialers2.graph.read();
+        assert_eq!(g.entries["DIRECT"].depth, 1);
+        assert_eq!(g.entries["free"].depth, 1);
+        assert_eq!(g.entries["via_direct"].depth, 2);
+
+        // Overriding DIRECT with reject forbids dialer-proxy: DIRECT.
+        let (cfg_rej, groups_rej) = parse(
+            "outbounds:\n  - {name: DIRECT, type: reject}\n  - {name: a, type: socks5, server: 127.0.0.1, port: 1081, dialer-proxy: DIRECT}",
+            "groups: []",
+        )?;
+        assert!(Dialers::new(&cfg_rej, &groups_rej, None, None).is_err());
+
+        // Extra unknown options or dialer-proxy on direct/reject must fail.
+        for bad_out in [
+            "outbounds:\n  - {name: DIRECT, type: direct, extra: 1}",
+            "outbounds:\n  - {name: REJECT, type: reject, extra: 1}",
+            "outbounds:\n  - {name: DIRECT, type: direct, dialer-proxy: a}\n  - {name: a, type: socks5, server: 127.0.0.1, port: 1081}",
+            "outbounds:\n  - {name: REJECT, type: reject, allowed-dialer-group: []}",
+        ] {
+            let (bad_cfg, bad_groups) = parse(bad_out, "groups: []")?;
+            assert!(
+                Dialers::new(&bad_cfg, &bad_groups, None, None).is_err(),
+                "{bad_out}"
+            );
+        }
         Ok(())
     }
 

@@ -23,13 +23,16 @@ pub struct Groups {
 }
 impl Groups {
     pub fn new(nodes: impl IntoIterator<Item = String>, groups: Vec<Group>) -> Result<Self> {
-        let mut all = HashSet::from(["DIRECT".to_owned(), "REJECT".to_owned()]);
+        let mut seen = HashSet::new();
         for node in nodes {
             ensure!(
-                !node.trim().is_empty() && all.insert(node.clone()),
-                "duplicate or invalid outbound {node}"
+                !node.trim().is_empty() && seen.insert(node),
+                "duplicate or invalid outbound"
             );
         }
+        let mut all = seen;
+        all.insert("DIRECT".to_owned());
+        all.insert("REJECT".to_owned());
         let mut choices = BTreeMap::new();
         let mut selected = BTreeMap::new();
         for group in groups {
@@ -197,4 +200,39 @@ fn restore_valid_members_and_reject_failed_writes() {
     std::fs::create_dir(&path).unwrap();
     assert!(restored.select("pool", "DIRECT").is_err());
     assert_eq!(restored.resolve("pool").unwrap(), "REJECT");
+}
+
+#[test]
+fn builtin_direct_and_reject_can_be_overridden_without_duplicates() {
+    let groups = Groups::new(
+        ["DIRECT".into(), "REJECT".into(), "edge".into()],
+        vec![Group {
+            name: "pick".into(),
+            kind: "select".into(),
+            hidden: None,
+            proxies: vec!["edge".into(), "DIRECT".into(), "REJECT".into()],
+        }],
+    )
+    .unwrap();
+    assert_eq!(groups.resolve("DIRECT").unwrap(), "DIRECT");
+    assert_eq!(groups.resolve("REJECT").unwrap(), "REJECT");
+    assert_eq!(groups.resolve("pick").unwrap(), "edge");
+
+    assert!(Groups::new(["DIRECT".into(), "DIRECT".into()], Vec::new()).is_err());
+    assert!(Groups::new(["REJECT".into(), "REJECT".into()], Vec::new()).is_err());
+
+    for reserved in ["DIRECT", "REJECT"] {
+        assert!(
+            Groups::new(
+                [],
+                vec![Group {
+                    name: reserved.into(),
+                    kind: "select".into(),
+                    hidden: None,
+                    proxies: vec!["DIRECT".into()],
+                }],
+            )
+            .is_err()
+        );
+    }
 }

@@ -208,10 +208,13 @@ inbounds:
   #             packets: 1
 
 # ── 出站 ──
-# DIRECT、REJECT 为内置目标。启用下方任意节点时，先注释掉 outbounds: []，
-# 再取消第二个 outbounds 和所选节点的注释。
-outbounds: []
-# outbounds:
+# DIRECT、REJECT 始终作为内置出站存在（省略 outbounds 或为空时仍可用），也可在此显式声明或按任意出站类型覆盖；
+# 启用下方任意节点时直接取消对应条目注释即可，无需改动 DIRECT/REJECT。
+outbounds:
+  - name: DIRECT
+    type: direct
+  - name: REJECT
+    type: reject
 #   - name: upstream-http
 #     type: http
 #     server: http.example.org
