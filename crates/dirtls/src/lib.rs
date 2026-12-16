@@ -68,6 +68,8 @@ pub struct Outbound {
 }
 const HANDSHAKE: Duration = Duration::from_secs(8);
 const PROBE: Duration = Duration::from_secs(10);
+#[cfg(target_os = "linux")]
+const DIAL: Duration = Duration::from_secs(15);
 
 /// Splice history shared by all flows of one outbound.
 pub(crate) struct Guards {
@@ -786,7 +788,13 @@ impl Handler for Outbound {
         if self.dialer.is_some() {
             return Ok(Some(client));
         }
-        let upstream = match self.dial_tcp().await {
+        tracing::debug!("dirtls client raw TCP relay");
+        // The engine cannot bound this dial without also bounding the relay.
+        let dialed = timeout(DIAL, self.dial_tcp())
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|socket| socket);
+        let upstream = match dialed {
             Ok(socket) => socket,
             Err(error) => {
                 if !reply.err.is_empty() {

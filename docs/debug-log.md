@@ -328,3 +328,12 @@ x86-64 双跳吞吐第一轮，16384 个 UDP 包中 32 个未在本批 50 ms 内
 - 协议核对：对照 XTLS/REALITY `handshake_server_tls13.go` 与 jadrens/Xray-core `transport/internet/reality/reality.go`，签名输入 `HMAC-SHA512(auth_key, ed25519 公钥 ‖ ClientHello ‖ ServerHello)`、空上下文、`Extensions[0]`（OID `0.0`，3309 字节）一致；Go 端使用确定性签名，本实现使用随机化签名，验签结果相同。版本比较为三字节字典序，与 Go 的 `Value()` 比较等价。
 - 快检命令（Linux Rust 1.100.0）：`git diff --check` 与 `cargo fmt --all -- --check` 通过；`cargo test -p calibox-reality -p calibox-dirtls --locked` 通过（`calibox-reality` 76/76，`calibox-dirtls` 51/51，含新增 `plain_reality_reports_the_matched_server_name`）；`cargo clippy -p calibox-reality --all-targets --locked -- -D warnings` 0 警告；`cargo clippy -p calibox-dirtls --all-targets --locked` 仅余未改动的 `crates/dirtls/src/hello.rs:148` 既有 `chunks_exact_to_as_chunks` 提示；`--check` 对 `examples/linux.yaml`、`examples/android.yaml` 和含 `server-names`（大小写与根点变体）、`mldsa65-seed`、`min/max-client-ver` 的临时配置输出 `configuration valid`，对同时填写 `server-name`/`server-names`、IP 域名、上下限颠倒、长度错误的 `mldsa65-verify` 均报错。
 - 局限：按快速专项检查要求未跑全工作区测试；未与 Go `xtls/reality` / Xray-core 在线对端互通；服务端每次握手从种子重新派生 ML-DSA-65 密钥，未做缓存与性能测量。
+
+## 2026-12-16 · 客户端 TCP splice 集成快检
+
+- 现象：合并后 SOCKS5 CONNECT 经真实引擎到 `type: vless` 节点时，调试输出里没有任何客户端直通记录，连接走的仍是 `connect` 加 `duplex` 的旧路径。原分支的 3 项回环测试直接构造 `dirtls::Outbound`，绕过了引擎登记的拨号包装，所以没有发现。
+- 根因与修复：`src/dialer.rs` 的包装未转发 `relay_direct_tcp`，补上转发后恢复。撤掉转发时，下面两项新增测试分别以“引擎未把套接字交给出站”和等待上游连接超时失败，恢复后通过。
+- 新增 `tests/splice.rs`（Linux）：启动真实 CLI，SOCKS5 CONNECT 到 `vless` 节点，确认上游先被拨通、随后收到十字节成功应答、调试输出出现 `dirtls client raw TCP relay`、`/connections` 有登记；`DELETE /connections` 后两端套接字都读到 EOF，登记消失。
+- 新增 `dialer::tests::wrapper_forwards_raw_relay_and_pins_one_graph_entry`：经 `Dialers::handler` 包装发起直通，切换该节点拨号代理后，新连接被交还且没有新的上游连接，旧连接保持原条目不受影响；中止任务后上游与应用侧都读到 EOF。
+- 快检命令（Linux）：`cargo fmt --all -- --check` 通过；`cargo test --lib dialer` 3/3；`cargo test --test splice --test dialer` 各 1/1；`cargo test -p calibox-dirtls client_direct` 3/3，`upgrade` 14/14；`cargo clippy --all-targets` 仅余未改动的 `crates/dirtls/src/hello.rs:148` 既有提示；`cargo check --target x86_64-pc-windows-gnu` 通过。
+- 局限：未跑全工作区测试。真实入口测试的上游是只接受连接的监听器，没有覆盖经引擎的 TLS 1.3 拼接成功、字节计数与半关闭，这三项仍只由直接构造出站的回环测试覆盖。TPROXY 与 TUN `auto-redirect` 入口未实测，它们与 SOCKS5 共用 `Engine::relay_tcp`。
