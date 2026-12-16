@@ -13,7 +13,6 @@ use http::HeaderValue;
 use quinn::{AsyncUdpSocket, Connection, Endpoint, Runtime};
 use tokio::{
     io::{AsyncRead, ReadBuf, join},
-    net::lookup_host,
     sync::{Mutex, watch},
     task::JoinSet,
     time::{sleep, timeout},
@@ -133,6 +132,15 @@ impl Outbound {
                 "HY2 max-idle-timeout is replaced by Chrome Parrot's 30 seconds"
             );
         }
+        if config
+            .quic
+            .keep_alive_exceeds_chrome_idle(config.enable_zero_rtt)
+        {
+            tracing::warn!(
+                server = %config.server,
+                "HY2 keep-alive-period >= 30s will not prevent Chrome Parrot's 30s idle timeout"
+            );
+        }
         Ok(Self {
             tls,
             sni: config.sni.unwrap_or_else(|| config.server.clone()),
@@ -179,8 +187,9 @@ impl Outbound {
                 Some(crate::tunnel::Tunnel::new(remote, association)),
             )]
         } else {
-            lookup_host((self.server.as_str(), self.port))
+            calibox_transport::net::resolve_host(&self.server, self.port)
                 .await?
+                .into_iter()
                 .map(|remote| (remote, None))
                 .collect()
         };
@@ -207,7 +216,19 @@ impl Outbound {
                     None => runtime.wrap_udp_socket(calibox_transport::net::udp_socket(bind)?)?,
                 };
                 if let Some((ports, interval)) = hop {
-                    socket = Arc::new(hop::Client::new(socket, remote, ports, interval));
+                    let factory_runtime = runtime.clone();
+                    let make_socket =
+                        Arc::new(move || -> std::io::Result<Arc<dyn AsyncUdpSocket>> {
+                            let raw = calibox_transport::net::udp_socket(bind)?;
+                            factory_runtime.wrap_udp_socket(raw)
+                        });
+                    socket = Arc::new(hop::Client::new(
+                        socket,
+                        remote,
+                        ports,
+                        interval,
+                        make_socket,
+                    ));
                 }
                 if let Some(obfs) = obfs {
                     socket = Arc::new(obfs::Socket {
