@@ -121,3 +121,10 @@ TUN 使用逻辑入站名交付 TCP/UDP 流量，53 端口也交给根引擎。H
 - `crates/core/src/udp.rs` 提供 `same_reply_family`，Fullcone 和 XUDP 只在同族目标内分配第三方回包，IPv4 映射地址与原生 IPv6 单独处理。
 - `tests/interop/tls_echo.py` 在配置生成期间去重回环端口，并检查同一地址上的 TCP 和 UDP 可用性。子进程提前退出时报告退出码。`tests/interop/native.py` 将 HTTP/3 转发线程异常传回测试主线程，报告当前 HY2 档位、curl 状态及 SOCKS5 数据报收发数。
 - 工作区 319 项通过，2 项特权测试另验。更新测试脚本后本机 TLS、控制器、原生协议、FD 压力通过。ARM64 静态版完整回环连续五轮通过，先前偶发的 HTTP/3 超时保留为待定位问题，详见[调试记录](debug-log.md)。
+
+## 2026-12-16 · DNS 上游与验收修复
+
+- 集成 `feat/dns-transports` 的 UDP、TCP、DoT、DoH（HTTP/1.1）、DoQ 和系统解析。`dns.default-nameserver` 负责引导，`dns.nameserver` 服务 DIRECT、过滤域名、接管和面板查询。配置文件目录作为相对 CA 的基准。
+- `Resolver::exchange_udp` 用于独立监听与两条 UDP 接管路径，按客户端容量设置截断标志。TCP 和面板沿用完整应答。地址策略覆盖应答、权威和附加区。
+- DIRECT 正缓存受应答链 TTL 限制。引导使用独立的 `AnswerCache` 实例，以代次检查阻止清理前的结果回填。`GET /configs` 公开两组上游的协议、主机和显式端口，省略路径和参数。
+- 增加混合上游与 UDP 大应答、零 TTL 与引导并发清理回归，更新控制器脱敏和根配置契约测试。详见 [DNS 验收修复记录](../.agent/logs/20261216-devin-2c12c71c-dns-fixes.md)。

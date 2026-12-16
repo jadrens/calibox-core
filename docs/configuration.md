@@ -26,7 +26,7 @@ route:
 | [hy2](../crates/hy2/README.md) | QUIC，TCP 和 UDP，入站提供证书及私钥，出站可指定 `sni` 和 `ca` |
 | [vless](../crates/dirtls/README.md) | `security.type: dirtls-reality-vision`，自动处理 TLS 1.3、其他 TCP 和 UDP |
 
-证书、CA、`dns.cache.database` 和 `data-dir` 相对 YAML 所在目录解析。`DIRECT` 优先使用已启用的 hosts，未命中时使用操作系统解析器并过滤本池地址。该解析器应能返回真实 IP，代理服务器自身也需要可达的地址。`REJECT` 终止请求。两者是内置名称。
+证书、CA、`dns.cache.database` 和 `data-dir` 相对 YAML 所在目录解析。`DIRECT` 优先使用已启用的 hosts，未命中时查询 `dns.nameserver`，省略上游时使用操作系统解析器，结果过滤本池地址。该解析器应能返回真实 IP，代理服务器自身也需要可达的地址。`REJECT` 终止请求。两者是内置名称。
 
 ## 协议后端
 
@@ -146,7 +146,7 @@ dns:
 
 `dns.fake-ip-filter` 默认为空。`['printer.lan', '*.office.example', '+.home.arpa']` 分别匹配完整名称、一层子域、后缀本身及任意层子域，忽略大小写和末尾根点。hosts 优先，命中后从已配置的 `dns.nameserver`（未配置时使用系统解析器）取得真实 IP，解析失败返回 SERVFAIL。未命中时沿用 Fake-IP 分配流程。过滤器对独立 DNS 监听、53 端口接管和面板查询使用同一套规则。`POST /cache/dns/flush` 清理普通解析缓存与上游引导缓存，清除 Fake-IP 租约请调用 `POST /cache/fakeip/flush`。
 
-`dns.nameserver` 默认为空（沿用系统解析器），支持 `udp://`（或裸 IP/`IP:port`，收到 `TC=1` 自动回退 TCP）、`tcp://`、`tls://`（DoT）、`https://` / `http://`（DoH，默认路径 `/dns-query`）、`quic://`（DoQ）和 `system`。TLS 类地址支持可选查询参数 `sni`、`ca`（相对 YAML 所在目录解析）和 `skip-cert-verify`。配置多个上游时并发查询并取首个非 `SERVFAIL` 结果。`dns.default-nameserver` 仅允许 IP 或 `system`，用于解析 `nameserver` 中的域名，避免引导环路。详见 [DNS 上游传输](../crates/dns/README.md)。
+`dns.nameserver` 默认为空（沿用系统解析器），支持 `udp://`（或裸 IP/`IP:port`，收到 `TC=1` 自动回退 TCP）、`tcp://`、`tls://`（DoT）、`https://` / `http://`（DoH，默认路径 `/dns-query`）、`quic://`（DoQ）和 `system`。TLS 类地址支持可选查询参数 `sni`、`ca`（相对 YAML 所在目录解析）和 `skip-cert-verify`。配置多个上游时，在支持该记录类型的上游间并发查询并取首个非 `SERVFAIL` 结果。`system` 只参与 IN 类 A/AAAA 查询。`dns.default-nameserver` 仅允许 IP 或 `system`，用于解析 `nameserver` 中的域名，避免引导环路。详见 [DNS 上游传输](../crates/dns/README.md)。
 
 `enable` 默认开启，`dns-hijack` 默认关闭。`mode` 目前只支持 `fake-ip`。升级旧配置时把模式字段改为 `mode`。需要沿用 TUN 接管 53 端口的行为时显式写 `dns-hijack: true`。
 
@@ -155,9 +155,9 @@ dns:
 | `true` | `false` | 开启 | 按原目的地址走路由规则 |
 | `true` | `true` | 开启 | 交给内置 DNS，和独立监听共用 Fake-IP 映射 |
 | `false` | `false` | 关闭 | 按原目的地址走路由规则，本机应用沿用系统解析 |
-| `false` | `true` | 关闭 | 截获后交给本机系统解析器，A/AAAA 返回真实地址 |
+| `false` | `true` | 关闭 | 截获后查询配置的上游，未配置时使用系统解析器，A/AAAA 返回真实地址 |
 
-显式发往 `listen` 的查询由开启的内置 DNS 应答。普通连接在启用时先反查 Fake-IP，再按原始域名选路。关闭后跳过反查。域名目标交给命中的节点。拦截范围是进入 calibox 的明文 TCP/UDP 53 流量。绕过所有入站的 DNS 由系统处理。`GET /configs` 在 `dns` 下展示生效配置，省略数据库路径和 hosts 条目。
+显式发往 `listen` 的查询由开启的内置 DNS 应答。普通连接在启用时先反查 Fake-IP，再按原始域名选路。关闭后跳过反查。域名目标交给命中的节点。拦截范围是进入 calibox 的明文 TCP/UDP 53 流量。绕过所有入站的 DNS 由系统处理。`GET /configs` 在 `dns` 下展示生效配置，省略数据库路径和 hosts 条目。`nameserver` 和 `default-nameserver` 列出上游地址，URL 只展示协议、主机和显式端口。
 
 ### 双栈地址池
 
@@ -171,7 +171,7 @@ dns:
 
 开启 `dns.hosts.enable` 后，`use-config` 和 `use-system` 分别选择 `entries` 和系统 hosts。默认仅选择配置来源。启动时读取一次系统文件，Linux 使用 `/etc/hosts`，Android 使用 `/system/etc/hosts`。修改后需重启。`entries` 的值可以是单个 IP 或地址数组。按完整域名匹配，忽略大小写和末尾的点。配置按域名整体覆盖系统记录。已命中域名缺少所查地址族时返回空应答。未命中才分配 Fake-IP。
 
-hosts 直接返回真实 IP，客户端后续按 IP 连接时使用 IP 路由规则。DIRECT 收到域名时先查同一张表，未命中交给系统。`dns.enable: false` 时截获查询交给本机，跳过内置 hosts 表。系统解析器仍按本机 NSS 配置处理 hosts。
+hosts 直接返回真实 IP，客户端后续按 IP 连接时使用 IP 路由规则。DIRECT 收到域名时先查同一张表，未命中按上游配置解析。网络上游的地址缓存最多保留 30 秒，受应答链最短 TTL 限制，TTL 为 0 时仅用于当前查询。`dns.enable: false` 时截获查询跳过内置 hosts 表。系统解析器仍按本机 NSS 配置处理 hosts。
 
 ### 租约缓存
 

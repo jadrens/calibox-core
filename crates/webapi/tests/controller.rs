@@ -42,6 +42,10 @@ struct Mock {
 impl Control for Mock {
     fn configs(&self) -> Value {
         json!({"mode":"rule","mixed-port":7890,"secret":String::new(),
+               "dns": {
+                   "nameserver":["https://dns.example.test/private?ca=local.pem", "system", "tls://[::1]:853?sni=dns.test", "invalid"],
+                   "default-nameserver":["127.0.0.1:5353", "::1", null]
+               },
                "authentication":[],"tun":{"enable":true,"private-key":null}})
     }
 
@@ -218,7 +222,12 @@ async fn snapshots_follow_clash_envelopes_and_encoded_names() {
     assert!(s.get("/version").await["version"].is_string());
     assert_eq!(
         s.get("/configs").await,
-        json!({"mode":"rule","mixed-port":7890,"tun":{"enable":true}})
+        json!({"mode":"rule","mixed-port":7890,"tun":{"enable":true},
+            "dns": {
+                "nameserver":["https://dns.example.test", "system", "tls://[::1]:853"],
+                "default-nameserver":["127.0.0.1:5353", "::1"]
+            }
+        })
     );
     let expected = json!({"name": GROUP, "type":"Selector", "now":"DIRECT",
         "all":["DIRECT","香港"], "history":[{"delay":1}]});

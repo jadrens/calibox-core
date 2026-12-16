@@ -29,9 +29,9 @@
 
 ## 查询入口
 
-`dns-hijack` 开启后，根引擎在普通选路前处理 53 端口。`enable` 关闭时跳过监听和数据库，截获的 A、AAAA 通过系统解析器查询，按请求的地址族返回真实 IP，TTL 为 0。系统查询失败返回 `SERVFAIL`。目前其他记录类型返回空应答。四种组合见[配置说明](../../docs/configuration.md)。
+`dns-hijack` 开启后，根引擎在普通选路前处理 53 端口。`enable` 关闭时跳过监听和数据库，截获查询使用配置的上游。未配置上游时由系统解析器回答 A、AAAA，返回真实 IP，TTL 为 0，查询失败返回 `SERVFAIL`，其他记录类型返回空应答。四种组合见[配置说明](../../docs/configuration.md)。
 
-TCP 使用两字节长度前缀，可在同一连接上顺序发送多次查询。所有入口共享 128 个 DNS TCP 会话和 256 个并发查询额度。
+UDP 监听和接管入口按请求的 EDNS 容量应答，默认 512 字节。超出容量时保留问题并设置 `TC=1`，客户端可通过 TCP 获取完整结果。TCP 使用两字节长度前缀，可在同一连接上顺序发送多次查询。所有入口共享 128 个 DNS TCP 会话和 256 个并发查询额度。
 
 ## 上游传输协议
 
@@ -40,11 +40,12 @@ TCP 使用两字节长度前缀，可在同一连接上顺序发送多次查询�
 - `udp://host[:53]`（或裸 `1.1.1.1`、`1.1.1.1:53`、`[2606:4700:4700::1111]:53`）：标准 UDP DNS，收到 `TC=1` 截断应答时自动回退到同地址 TCP 重试。
 - `tcp://host[:53]`：RFC 1035 两字节长度前缀 DNS-over-TCP。
 - `tls://host[:853]`：RFC 7858 DNS-over-TLS（ALPN `dot`）。
-- `https://host[:443][/dns-query]` / `http://host[:80][/dns-query]`：RFC 8484 DNS-over-HTTPS（`POST application/dns-message`，默认路径 `/dns-query`，请求 ID 置 0 并在返回时还原客户端 ID）。
+- `https://host[:443][/dns-query]` / `http://host[:80][/dns-query]`：RFC 8484 DNS-over-HTTPS（HTTP/1.1，`POST application/dns-message`，默认路径 `/dns-query`，请求 ID 置 0 并在返回时还原客户端 ID）。
 - `quic://host[:853]`：RFC 9250 DNS-over-QUIC（ALPN `doq`，两字节长度前缀，请求 ID 置 0 并还原）。
-- `system`：显式回落到本机系统解析器。
+- `system` 使用本机系统解析器。和网络上游并用时，仅参与 IN 类 A/AAAA 查询。
 - TLS 类协议（`tls://`、`https://`、`quic://`）支持可选查询参数 `sni=<域名>`、`ca=<PEM 路径>`（相对配置文件目录解析）和 `skip-cert-verify=true`。
-- 配置多个 `nameserver` 时并发查询并取首个非 `SERVFAIL` 应答；返回的 A/AAAA 应答会自动过滤 Fake-IP 网段地址，并在 `ipv6: false` 时剔除 AAAA。
+- 配置多个 `nameserver` 时并发查询并取首个非 `SERVFAIL` 应答。应答、权威和附加区的地址记录均过滤活动 Fake-IP 网段，并在 `ipv6: false` 时剔除 AAAA。
+- DIRECT 网络解析按应答链最短 TTL 缓存至多 30 秒，TTL 为 0 时跳过缓存。清缓存后，已在途的地址和引导查询无法回填旧结果。
 - `nameserver` 使用域名时，优先通过 `default-nameserver` 解析其 IP（缓存 300 秒，`POST /cache/dns/flush` 一并清空）；未配置 `default-nameserver` 时使用系统解析器。
 
 ## Fake-IP 分配

@@ -10,6 +10,34 @@ fn strings(value: &Value) -> bool {
         .is_some_and(|values| values.iter().all(Value::is_string))
 }
 
+// DoH paths and queries can contain private identifiers, and ca= is a local path.
+fn public_nameserver(value: &Value) -> Option<Value> {
+    let raw = value.as_str()?.trim();
+    if raw.eq_ignore_ascii_case("system")
+        || raw.parse::<std::net::IpAddr>().is_ok()
+        || raw.parse::<std::net::SocketAddr>().is_ok()
+    {
+        return Some(Value::String(raw.to_owned()));
+    }
+    let (scheme, rest) = raw.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if !matches!(
+        scheme.as_str(),
+        "udp" | "tcp" | "tls" | "quic" | "https" | "http"
+    ) {
+        return None;
+    }
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()?
+        .parse::<axum::http::uri::Authority>()
+        .ok()?;
+    if authority.as_str().contains('@') || authority.host().is_empty() {
+        return None;
+    }
+    Some(Value::String(format!("{scheme}://{authority}")))
+}
+
 pub(super) fn configs(mut value: Value) -> Result<Value, ControlError> {
     let config = value.as_object_mut().ok_or(ControlError::Internal)?;
     config.retain(|key, value| match key.as_str() {
@@ -37,6 +65,13 @@ pub(super) fn configs(mut value: Value) -> Result<Value, ControlError> {
             };
             dns.retain(|key, value| match key.as_str() {
                 "enable" | "dns-hijack" | "ipv6" => value.is_boolean(),
+                "nameserver" | "default-nameserver" => {
+                    let Some(servers) = value.as_array_mut() else {
+                        return false;
+                    };
+                    *servers = servers.iter().filter_map(public_nameserver).collect();
+                    true
+                }
                 "cache" => {
                     let Some(cache) = value.as_object_mut() else {
                         return false;

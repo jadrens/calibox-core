@@ -1,11 +1,12 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
 
+use super::debug::AnswerCache;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use bytes::Bytes;
 use hickory_proto::{
@@ -19,7 +20,6 @@ use http::{Request, header};
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
-use parking_lot::Mutex;
 use rustls::{
     ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -82,13 +82,11 @@ struct Upstream {
     transport: Transport,
 }
 
-type BootstrapCache = Arc<Mutex<HashMap<String, (Vec<IpAddr>, Instant)>>>;
-
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct UpstreamPool {
     servers: Arc<Vec<Upstream>>,
     bootstrap: Arc<Vec<Upstream>>,
-    bootstrap_cache: BootstrapCache,
+    bootstrap_cache: Arc<AnswerCache>,
 }
 
 impl UpstreamPool {
@@ -110,7 +108,7 @@ impl UpstreamPool {
         Ok(Self {
             servers: Arc::new(servers),
             bootstrap: Arc::new(bootstrap),
-            bootstrap_cache: Arc::default(),
+            bootstrap_cache: Arc::new(AnswerCache::with_config(BOOTSTRAP_TTL, nameservers.len())),
         })
     }
 
@@ -119,7 +117,7 @@ impl UpstreamPool {
     }
 
     pub(crate) fn flush(&self) {
-        self.bootstrap_cache.lock().clear();
+        self.bootstrap_cache.flush();
     }
 
     pub(crate) async fn exchange<F>(
@@ -144,7 +142,7 @@ impl UpstreamPool {
         host: &str,
         ipv6: bool,
         usable: F,
-    ) -> Result<Vec<IpAddr>>
+    ) -> Result<(Vec<IpAddr>, Duration)>
     where
         F: Fn(IpAddr) -> bool + Send + Sync + Clone + 'static,
     {
@@ -154,9 +152,12 @@ impl UpstreamPool {
         let q4 = make_query(name.clone(), RecordType::A);
         if !ipv6 {
             let r4 = self.exchange(&q4, false, usable.clone()).await?;
-            return Ok(extract_ips(&r4, false, &usable));
+            return Ok((extract_ips(&r4, false, &usable), answer_ttl(&r4)));
         }
         let q6 = make_query(name, RecordType::AAAA);
+        // A fast family may already have expired while the other was pending.
+        let started = Instant::now();
+        let mut ttl = Duration::MAX;
         let (res4, res6) = tokio::join!(
             self.exchange(&q4, true, usable.clone()),
             self.exchange(&q6, true, usable.clone())
@@ -167,6 +168,7 @@ impl UpstreamPool {
         for (res, is_v6) in [(res4, false), (res6, true)] {
             match res {
                 Ok(msg) => {
+                    ttl = ttl.min(answer_ttl(&msg));
                     for ip in extract_ips(&msg, is_v6, &usable) {
                         if seen.insert(ip) {
                             ips.push(ip);
@@ -181,7 +183,7 @@ impl UpstreamPool {
         {
             return Err(err);
         }
-        Ok(ips)
+        Ok((ips, ttl.saturating_sub(started.elapsed())))
     }
 
     async fn exchange_group<F>(
@@ -198,8 +200,20 @@ impl UpstreamPool {
             let addrs = self.resolve_upstream(&group[0], ipv6, &usable).await?;
             return exchange_with_addrs(&group[0], &addrs, request, ipv6, &usable).await;
         }
+        // NSS can only answer address queries. An empty synthetic answer must
+        // not cancel the network resolvers for other types.
+        let skip_system = group
+            .iter()
+            .any(|server| !matches!(server.transport, Transport::System))
+            && request
+                .queries()
+                .first()
+                .is_some_and(|q| !system_supports(q, ipv6));
         let mut set = JoinSet::new();
         for upstream in group.iter().cloned() {
+            if skip_system && matches!(upstream.transport, Transport::System) {
+                continue;
+            }
             let pool = self.clone();
             let req = request.clone();
             let usable = usable.clone();
@@ -232,10 +246,8 @@ impl UpstreamPool {
             HostTarget::Ip(ip) => return Ok(vec![SocketAddr::new(*ip, port)]),
             HostTarget::Domain(domain) => domain,
         };
-        let key = domain.to_ascii_lowercase();
-        if let Some((ips, expires)) = self.bootstrap_cache.lock().get(&key).cloned()
-            && Instant::now() < expires
-        {
+        let generation = self.bootstrap_cache.generation();
+        if let Some(ips) = self.bootstrap_cache.get(domain) {
             let addrs: Vec<_> = ips
                 .into_iter()
                 .filter(|ip| (ipv6 || ip.is_ipv4()) && usable(*ip))
@@ -287,8 +299,7 @@ impl UpstreamPool {
         };
         ensure!(!ips.is_empty(), "no usable IP for DNS server {domain}");
         self.bootstrap_cache
-            .lock()
-            .insert(key, (ips.clone(), Instant::now() + BOOTSTRAP_TTL));
+            .insert_for_generation(domain, ips.clone(), generation);
         Ok(ips
             .into_iter()
             .map(|ip| SocketAddr::new(ip, port))
@@ -762,6 +773,15 @@ fn make_query(name: Name, kind: RecordType) -> Message {
     msg
 }
 
+fn answer_ttl(msg: &Message) -> Duration {
+    // Include CNAMEs: a cached address is only valid while its chain is valid.
+    msg.answers()
+        .iter()
+        .map(|record| Duration::from_secs(record.ttl().into()))
+        .min()
+        .unwrap_or(Duration::MAX)
+}
+
 fn extract_ips<F>(msg: &Message, v6: bool, usable: &F) -> Vec<IpAddr>
 where
     F: Fn(IpAddr) -> bool,
@@ -798,6 +818,11 @@ where
     Err(last_err.unwrap_or_else(|| anyhow!("no DNS server address available")))
 }
 
+fn system_supports(query: &Query, ipv6: bool) -> bool {
+    query.query_class() == DNSClass::IN
+        && (query.query_type() == RecordType::A || (ipv6 && query.query_type() == RecordType::AAAA))
+}
+
 async fn exchange_system<F>(request: &Message, ipv6: bool, usable: &F) -> Result<Message>
 where
     F: Fn(IpAddr) -> bool,
@@ -814,8 +839,7 @@ where
     };
     response.add_query(query.clone());
     let v6 = query.query_type() == RecordType::AAAA;
-    if query.query_class() != DNSClass::IN || !(query.query_type() == RecordType::A || (v6 && ipv6))
-    {
+    if !system_supports(query, ipv6) {
         return Ok(response);
     }
     let name = query.name().to_ascii();

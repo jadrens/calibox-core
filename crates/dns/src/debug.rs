@@ -209,8 +209,7 @@ struct CacheState {
     entries: HashMap<String, CacheEntry>,
 }
 
-/// Shared, flushable, bounded, short-TTL positive forward cache for real system
-/// DNS answers (kept separate from Fake-IP leases).
+/// Shared, bounded positive cache for real addresses, separate from Fake-IP leases.
 ///
 /// Network I/O must never run while holding the cache lock. To prevent an
 /// in-flight resolution started before [`AnswerCache::flush`] from repopulating
@@ -262,7 +261,7 @@ impl AnswerCache {
             return;
         };
         let mut state = self.lock_state();
-        self.insert_locked(&mut state, key, addresses);
+        self.insert_locked(&mut state, key, addresses, self.ttl);
     }
 
     pub(crate) fn flush(&self) {
@@ -291,7 +290,7 @@ impl AnswerCache {
         if state.generation != generation {
             return false;
         }
-        self.insert_locked(&mut state, key, addresses);
+        self.insert_locked(&mut state, key, addresses, self.ttl);
         true
     }
 
@@ -302,10 +301,10 @@ impl AnswerCache {
     ) -> std::result::Result<Vec<IpAddr>, E>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = std::result::Result<Vec<IpAddr>, E>>,
+        Fut: Future<Output = std::result::Result<(Vec<IpAddr>, Duration), E>>,
     {
         let Some(key) = normalize_cache_key(name) else {
-            return resolve().await;
+            return resolve().await.map(|(addresses, _)| addresses);
         };
         let generation = {
             let now = Instant::now();
@@ -319,11 +318,12 @@ impl AnswerCache {
             state.generation
         };
 
-        let addresses = resolve().await?;
-        if !addresses.is_empty() && self.max_entries > 0 && !self.ttl.is_zero() {
+        let (addresses, answer_ttl) = resolve().await?;
+        let ttl = self.ttl.min(answer_ttl);
+        if !addresses.is_empty() && self.max_entries > 0 && !ttl.is_zero() {
             let mut state = self.lock_state();
             if state.generation == generation {
-                self.insert_locked(&mut state, key, addresses.clone());
+                self.insert_locked(&mut state, key, addresses.clone(), ttl);
             }
         }
         Ok(addresses)
@@ -333,7 +333,13 @@ impl AnswerCache {
         self.state.lock().unwrap_or_else(|err| err.into_inner())
     }
 
-    fn insert_locked(&self, state: &mut CacheState, key: String, addresses: Vec<IpAddr>) {
+    fn insert_locked(
+        &self,
+        state: &mut CacheState,
+        key: String,
+        addresses: Vec<IpAddr>,
+        ttl: Duration,
+    ) {
         let now = Instant::now();
         if !state.entries.contains_key(&key) && state.entries.len() >= self.max_entries {
             state.entries.retain(|_, entry| entry.expires_at > now);
@@ -356,7 +362,7 @@ impl AnswerCache {
             key,
             CacheEntry {
                 addresses,
-                expires_at: now + self.ttl,
+                expires_at: now + ttl,
                 seq,
             },
         );
@@ -657,7 +663,10 @@ mod tests {
                     calls_bg.fetch_add(1, Ordering::SeqCst);
                     started_bg.notify_one();
                     release_bg.notified().await;
-                    Ok(vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))])
+                    Ok((
+                        vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))],
+                        Duration::from_secs(5),
+                    ))
                 })
                 .await
         });
@@ -685,7 +694,7 @@ mod tests {
         let empty_res = cache
             .lookup_or_resolve::<_, _, anyhow::Error>("race.example", || async {
                 calls.fetch_add(1, Ordering::SeqCst);
-                Ok(Vec::new())
+                Ok((Vec::new(), Duration::from_secs(5)))
             })
             .await
             .unwrap();
@@ -696,7 +705,10 @@ mod tests {
         let fresh = cache
             .lookup_or_resolve::<_, _, anyhow::Error>("race.example", || async {
                 calls.fetch_add(1, Ordering::SeqCst);
-                Ok(vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))])
+                Ok((
+                    vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))],
+                    Duration::from_secs(5),
+                ))
             })
             .await
             .unwrap();
@@ -706,7 +718,10 @@ mod tests {
         let cached = cache
             .lookup_or_resolve::<_, _, anyhow::Error>("RACE.EXAMPLE.", || async {
                 calls.fetch_add(1, Ordering::SeqCst);
-                Ok(vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3))])
+                Ok((
+                    vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3))],
+                    Duration::from_secs(5),
+                ))
             })
             .await
             .unwrap();

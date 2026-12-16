@@ -130,6 +130,123 @@ fn resolver_with(
     Resolver::new(cfg, "")
 }
 
+async fn receive_query(socket: &UdpSocket) -> Result<(Message, SocketAddr)> {
+    let mut buf = [0; 4096];
+    let (n, peer) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        socket.recv_from(&mut buf),
+    )
+    .await??;
+    Ok((Message::from_vec(&buf[..n])?, peer))
+}
+
+#[tokio::test]
+async fn mixed_system_txt_respects_client_udp_budget_and_filters_glue() -> Result<()> {
+    let socket = UdpSocket::bind("127.0.0.1:0").await?;
+    let resolver = resolver_with(
+        vec!["system".into(), socket.local_addr()?.to_string()],
+        vec![],
+        false,
+    )?;
+    let server = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (req, peer) = receive_query(&socket).await?;
+            let mut resp = build_mock_response(&req, false, false);
+            let name = req.queries()[0].name().clone();
+            resp.add_answer(Record::from_rdata(
+                name.clone(),
+                60,
+                RData::TXT(TXT::new(vec!["x".repeat(200); 3])),
+            ));
+            resp.add_additional(Record::from_rdata(
+                name.clone(),
+                60,
+                RData::A(A("198.18.0.10".parse()?)),
+            ));
+            resp.add_additional(Record::from_rdata(
+                name.clone(),
+                60,
+                RData::AAAA(AAAA("2001:db8::1".parse()?)),
+            ));
+            resp.add_additional(Record::from_rdata(
+                name,
+                60,
+                RData::A(A("192.0.2.1".parse()?)),
+            ));
+            socket.send_to(&resp.to_vec()?, peer).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+    let query = make_wire_query("large.example.test.", RecordType::TXT, 42)?;
+    let small = resolver.exchange_udp(query.clone()).await?;
+    assert!(small.len() <= 512);
+    let truncated = Message::from_vec(&small)?;
+    assert!(truncated.truncated());
+    assert_eq!(truncated.id(), 42);
+    let mut edns_query = Message::from_vec(&query)?;
+    assert_eq!(truncated.queries(), edns_query.queries());
+    edns_query
+        .extensions_mut()
+        .get_or_insert_default()
+        .set_max_payload(1232);
+    for full in [
+        resolver.exchange_udp(edns_query.to_vec()?).await?,
+        resolver.exchange(query).await?,
+    ] {
+        assert!((513..=1232).contains(&full.len()));
+        let response = Message::from_vec(&full)?;
+        assert!(!response.truncated());
+        assert_eq!(response.answers().len(), 2);
+        assert_eq!(response.additionals().len(), 1);
+        assert_eq!(
+            response.additionals()[0].data().unwrap().to_string(),
+            "192.0.2.1"
+        );
+    }
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn direct_observes_zero_ttl_and_flush_during_bootstrap() -> Result<()> {
+    let bootstrap = UdpSocket::bind("127.0.0.1:0").await?;
+    let upstream = UdpSocket::bind("127.0.0.1:0").await?;
+    let resolver = resolver_with(
+        vec![format!(
+            "udp://dot.example.test:{}",
+            upstream.local_addr()?.port()
+        )],
+        vec![bootstrap.local_addr()?.to_string()],
+        false,
+    )?;
+    for round in 0..2 {
+        let client = resolver.clone();
+        let lookup =
+            tokio::spawn(async move { client.direct_addresses("app.example.test", 443).await });
+        let (req, peer) = receive_query(&bootstrap).await?;
+        if round == 0 {
+            resolver.flush_dns();
+        }
+        bootstrap
+            .send_to(&build_mock_response(&req, false, false).to_vec()?, peer)
+            .await?;
+        let (req, peer) = receive_query(&upstream).await?;
+        let mut resp = build_mock_response(&req, false, false);
+        resp.answers_mut()[0].set_ttl(0);
+        upstream.send_to(&resp.to_vec()?, peer).await?;
+        assert_eq!(lookup.await??, ["203.0.113.10:443".parse::<SocketAddr>()?]);
+    }
+    // The second query began after the flush. Only its zero TTL prevents reuse.
+    let lookup =
+        tokio::spawn(async move { resolver.direct_addresses("app.example.test", 443).await });
+    let (req, peer) = receive_query(&upstream).await?;
+    upstream
+        .send_to(&build_mock_response(&req, false, false).to_vec()?, peer)
+        .await?;
+    assert_eq!(lookup.await??.len(), 1);
+    Ok(())
+}
+
 #[test]
 fn config_validation_rejects_invalid_upstreams() -> Result<()> {
     for bad in [
@@ -187,11 +304,23 @@ fn config_validation_rejects_invalid_upstreams() -> Result<()> {
     Ok(())
 }
 
+async fn bind_dns_pair() -> Result<(TcpListener, UdpSocket)> {
+    for _ in 0..32 {
+        let tcp = TcpListener::bind("127.0.0.1:0").await?;
+        match UdpSocket::bind(tcp.local_addr()?).await {
+            Ok(udp) => return Ok((tcp, udp)),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    anyhow::bail!("no loopback port available for both TCP and UDP")
+}
+
 #[tokio::test]
 async fn udp_and_truncated_tcp_fallback() -> Result<()> {
-    let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+    let (tcp, udp) = bind_dns_pair().await?;
+    let udp = Arc::new(udp);
     let addr = udp.local_addr()?;
-    let tcp = TcpListener::bind(addr).await?;
 
     let udp_srv = tokio::spawn({
         let udp = udp.clone();

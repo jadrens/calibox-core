@@ -394,7 +394,7 @@ impl Handler for Engine {
                     }));
                     calibox_core::udp::exchange(session, data).await
                 }
-                None => self.dns.exchange(data).await,
+                None => self.dns.exchange_udp(data).await,
             },
         }
     }
@@ -408,7 +408,7 @@ struct DnsDatagram {
 #[async_trait::async_trait]
 impl calibox_core::udp::Datagram for DnsDatagram {
     async fn send(&mut self, packet: Vec<u8>) -> Result<()> {
-        self.reply = Some(self.resolver.exchange(packet).await?);
+        self.reply = Some(self.resolver.exchange_udp(packet).await?);
         Ok(())
     }
     async fn recv(&mut self) -> Result<Vec<u8>> {

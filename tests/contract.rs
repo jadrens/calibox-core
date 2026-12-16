@@ -266,7 +266,7 @@ route:
         snapshot["dns"],
         serde_json::json!({
             "enable":enable, "mode":"fake-ip", "prefer":"default", "dns-hijack":hijack,
-            "ipv6":true,
+            "nameserver":[], "default-nameserver":[], "ipv6":true,
             "hosts":{"enable":false,"use-system":false,"use-config":true},
             "cache":{"algorithm":"reject","capacity":65536,"sliding":true,"ttl":60,"retention":86400},
             "fake-ip": {"ipv4-range":["198.18.0.0/15"], "ipv6-range":["2001:2::/64"], "mode":"random"}
