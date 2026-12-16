@@ -1,0 +1,610 @@
+use crate::accounting::Account;
+use crate::stats::Decision;
+use crate::{platform::Platform, stats::Stats};
+use anyhow::{Context as _, Result, ensure};
+use calibox_config::{Config, Mode, ProcessMode};
+use calibox_core::{Flow, Handler, Stream};
+use calibox_dns::Resolver;
+use calibox_group::Groups;
+use calibox_route::{Context, OwnerLookup, Router};
+use calibox_webapi::{Control, ControlError};
+use serde_json::{Value, json};
+use std::{collections::HashMap, sync::Arc, time::Duration};
+use tokio::time::timeout;
+
+type Bindings = HashMap<String, Vec<Option<Arc<Account>>>>;
+
+#[derive(Clone, Copy)]
+struct Routing {
+    mode: Mode,
+    process: ProcessMode,
+}
+
+pub struct Engine {
+    pub runtime: Option<Arc<crate::Runtime>>,
+    accounts: HashMap<String, Arc<Account>>,
+    bindings: Bindings,
+    udp_endpoints: crate::fullcone::Mappings,
+    platform: Arc<dyn Platform>,
+    pub dns: Resolver,
+    router: Arc<Router>,
+    groups: Groups,
+    nodes: HashMap<String, Arc<dyn Handler>>,
+    pub stats: Arc<Stats>,
+    public_config: Value,
+    public_nodes: Value,
+    history: crate::delay::History,
+    probes: tokio::sync::Semaphore,
+    routing: parking_lot::RwLock<Routing>,
+}
+impl Engine {
+    pub fn build(
+        cfg: &Config,
+        platform: Arc<dyn Platform>,
+        check: bool,
+        previous: Option<&Self>,
+    ) -> Result<Self> {
+        let mut selectors = cfg.groups.clone();
+        if !selectors.iter().any(|group| group.name == "GLOBAL")
+            && !cfg.outbounds.iter().any(|node| node.name == "GLOBAL")
+        {
+            let proxies = selectors
+                .iter()
+                .map(|g| g.name.clone())
+                .chain(cfg.outbounds.iter().map(|n| n.name.clone()))
+                .chain(["DIRECT".into(), "REJECT".into()])
+                .collect();
+            selectors.push(calibox_group::Group {
+                name: "GLOBAL".into(),
+                kind: "select".into(),
+                proxies,
+            });
+        }
+        let groups = Groups::new(cfg.outbounds.iter().map(|n| n.name.clone()), selectors)?;
+        let groups = if check {
+            groups
+        } else {
+            groups.with_store(
+                cfg.data_dir
+                    .as_deref()
+                    .context("missing data-dir")?
+                    .join("selections.json"),
+            )?
+        };
+        let router = Router::new(
+            &cfg.route,
+            cfg.data_dir.as_deref().context("missing data-dir")?,
+        )?;
+        for target in router.targets() {
+            groups.resolve(&target)?;
+        }
+        let mut settings = cfg.dns.clone();
+        if check {
+            settings.cache.database = None;
+        }
+        let system_hosts = if settings.enable && settings.hosts.enable && settings.hosts.use_system
+        {
+            platform.system_hosts()?
+        } else {
+            String::new()
+        };
+        let dns = Resolver::new(settings, &system_hosts)?;
+        let mut nodes: HashMap<String, Arc<dyn Handler>> = HashMap::new();
+        nodes.insert(
+            "DIRECT".into(),
+            Arc::new(calibox_outbound::Direct(dns.clone())),
+        );
+        let mut public_nodes = json!({
+            "DIRECT": {"name":"DIRECT", "type":"Direct", "udp":true, "history":[]},
+            "REJECT": {"name":"REJECT", "type":"Reject", "history":[]}
+        });
+        for node in &cfg.outbounds {
+            let outbound = calibox_outbound::build(node)?;
+            nodes.insert(node.name.clone(), outbound);
+            let kind = match node.kind.as_str() {
+                "http" | "https" => "Http",
+                "socks5" => "Socks5",
+                "hy2" => "Hysteria2",
+                "vless" => "VLESS",
+                k => k,
+            };
+            public_nodes[&node.name] = json!({
+                "name": node.name,
+                "type": kind,
+                "udp": node.udp_enabled(),
+                "history": []
+            });
+        }
+        let mut public_config = json!({
+            "mode-list": ["rule", "global", "direct"],
+            "dns": {
+                "ipv6": cfg.dns.ipv6,
+                "cache": cfg.dns.cache,
+                "hosts": cfg.dns.hosts,
+                "enable": cfg.dns.enable,
+                "mode": cfg.dns.mode,
+                "prefer": cfg.dns.prefer,
+                "fake-ip": cfg.dns.fake_ip,
+                "dns-hijack": cfg.dns.dns_hijack,
+            },
+            "tun": {"enable": cfg.proxy.tun.is_some()}
+        });
+        if let Some(tun) = &cfg.proxy.tun {
+            public_config["tun"] = json!(tun.options);
+            public_config["tun"]["enable"] = json!(true);
+        }
+        for listener in &cfg.inbounds {
+            match listener.node.kind.as_str() {
+                "mixed" => public_config["mixed-port"] = json!(listener.listen.port()),
+                "tproxy" => public_config["tproxy-port"] = json!(listener.listen.port()),
+                "http" => public_config["port"] = json!(listener.listen.port()),
+                "socks5" => public_config["socks-port"] = json!(listener.listen.port()),
+                _ => {}
+            }
+        }
+        let accounts: HashMap<_, _> = cfg
+            .users
+            .iter()
+            .map(|user| {
+                let account = previous
+                    .and_then(|engine| engine.accounts.get(&user.name))
+                    .filter(|account| account.matches(user))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        Arc::new(Account::new(
+                            user.name.clone(),
+                            user.id.clone(),
+                            user.traffic_limit,
+                        ))
+                    });
+                (user.name.clone(), account)
+            })
+            .collect();
+        let bindings = cfg
+            .inbounds
+            .iter()
+            .map(|i| &i.node)
+            .filter(|node| !node.accounts.is_empty())
+            .map(|node| {
+                let list = node
+                    .accounts
+                    .iter()
+                    .map(|name| name.as_deref().map(|name| accounts[name].clone()))
+                    .collect();
+                (node.name.clone(), list)
+            })
+            .collect();
+        Ok(Self {
+            runtime: None,
+            udp_endpoints: Default::default(),
+            accounts,
+            bindings,
+            platform,
+            dns,
+            router: Arc::new(router),
+            groups,
+            nodes,
+            stats: Arc::default(),
+            public_config,
+            public_nodes,
+            history: crate::delay::History::new(),
+            probes: tokio::sync::Semaphore::new(16),
+            routing: parking_lot::RwLock::new(Routing {
+                mode: cfg.mode,
+                process: cfg
+                    .find_process_mode
+                    .unwrap_or(if cfg.external_controller.is_some() {
+                        ProcessMode::Always
+                    } else {
+                        ProcessMode::Strict
+                    }),
+            }),
+        })
+    }
+    async fn measure(&self, name: &str, query: &calibox_webapi::Delay) -> u16 {
+        let probe = async {
+            let node = self.groups.resolve(name)?;
+            let handler = self.nodes.get(&node).context("unavailable node")?;
+            let _slot = self.probes.acquire().await?;
+            crate::delay::probe(
+                handler.as_ref(),
+                &query.url,
+                query.timeout.unwrap_or(5000),
+                query.expected.as_deref(),
+            )
+            .await
+        };
+        let delay = probe.await.unwrap_or(0);
+        self.history.record(name, delay);
+        delay
+    }
+    fn account(&self, flow: &Flow) -> Result<Option<&Arc<Account>>> {
+        ensure!(!self.stats.retired.is_cancelled(), "retired generation");
+        let (Some(index), Some(list)) = (flow.user, self.bindings.get(&flow.inbound)) else {
+            return Ok(None);
+        };
+        let account = list
+            .get(index)
+            .context("invalid authenticated user index")?
+            .as_ref();
+        if let Some(account) = account {
+            account.check()?;
+        }
+        Ok(account)
+    }
+    pub(crate) async fn associate_udp(
+        &self,
+        mut flow: Flow,
+        mappings: Option<&crate::fullcone::PacketHandler>,
+    ) -> Result<Option<calibox_core::udp::Association>> {
+        let account = self.account(&flow)?;
+        if self.dns.intercepts(flow.port) {
+            return Ok(None);
+        }
+        let decision = self.dispatch(&mut flow, "udp").await?;
+        let session = if let Some(mappings) = mappings
+            && decision.chains[0] == "DIRECT"
+            && (account.is_none() || mappings.endpoint.is_some())
+            && let Ok(ip) = flow.host.parse::<std::net::IpAddr>()
+        {
+            mappings.direct(&flow, std::net::SocketAddr::new(ip, flow.port))?
+        } else {
+            timeout(
+                Duration::from_secs(15),
+                self.nodes[&decision.chains[0]].associate(flow.clone()),
+            )
+            .await??
+            .context("selected outbound does not support UDP")?
+        };
+        let session = match account {
+            Some(a) => a.datagram(session),
+            None => session,
+        };
+        Ok(Some(Box::new(TrackedUdp {
+            session,
+            meter: self.stats.open(flow, decision, "udp"),
+        })))
+    }
+
+    async fn dispatch(&self, flow: &mut Flow, network: &'static str) -> Result<Decision> {
+        ensure!(flow.port != 0 && !flow.host.is_empty(), "invalid target");
+        let host = flow.host.clone();
+        let source = flow.source;
+        let pool = self.dns.pool.clone();
+        let routing = *self.routing.read();
+        let lookup = match (routing.process, routing.mode) {
+            (ProcessMode::Always, _) => OwnerLookup::Process,
+            (_, Mode::Rule) => self.router.owner_lookup(),
+            _ => OwnerLookup::None,
+        };
+        let platform = (lookup != OwnerLookup::None).then(|| self.platform.clone());
+        let router = self.router.clone();
+        let inbound = flow.inbound.clone();
+        let port = flow.port;
+        let (host, target, rule, process, path, uid) =
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                // getConnectionOwnerUid needs the original IP tuple, before Fake-IP restoration.
+                let original = host
+                    .parse()
+                    .ok()
+                    .map(|ip| std::net::SocketAddr::new(ip, port));
+                let host = match pool {
+                    Some(pool) => pool
+                        .restore(&host)
+                        .inspect_err(|e| tracing::warn!(%source,%e,"Fake-IP rejected"))?,
+                    None => host,
+                };
+                let mut owner = platform.and_then(|os| {
+                    os.owner(source, original, network, lookup == OwnerLookup::Process)
+                });
+                let ctx = Context {
+                    ip: host.parse().ok(),
+                    host,
+                    source,
+                    port,
+                    inbound,
+                    network: network.into(),
+                    process: owner.as_mut().and_then(|o| o.path.take()),
+                };
+                let uid = owner.as_ref().map(|o| o.uid);
+                let process = owner.and_then(|o| o.name);
+                let (target, rule) = match routing.mode {
+                    Mode::Rule => {
+                        let (target, info) = router
+                            .matched(&ctx, process.as_deref(), uid)?
+                            .context("no route matched")?;
+                        (target, Some(info))
+                    }
+                    Mode::Global => ("GLOBAL".into(), None),
+                    Mode::Direct => ("DIRECT".into(), None),
+                };
+                Ok((ctx.host, target, rule, process, ctx.process, uid))
+            })
+            .await??;
+        flow.host = host;
+        let chains = self.groups.chains(&target)?;
+        let name = &chains[0];
+        tracing::debug!(inbound=%flow.inbound,%source,host=%flow.host,port=flow.port,network,%target,%name,"route");
+        calibox_webapi::monitor::route(network, &flow.inbound, name);
+        ensure!(name != "REJECT", "route rejected");
+        Ok(Decision {
+            chains,
+            rule,
+            process,
+            path,
+            uid,
+        })
+    }
+}
+#[async_trait::async_trait]
+impl Handler for Engine {
+    #[cfg(target_os = "linux")]
+    fn direct_tcp<'a>(&self, stream: &'a mut Stream) -> Option<calibox_core::splice::Direct<'a>> {
+        crate::stats::direct_tcp(stream)
+    }
+
+    fn udp_endpoint(self: Arc<Self>, id: [u8; 8]) -> Option<Arc<dyn Handler>> {
+        Some(Arc::new(crate::fullcone::PacketHandler {
+            endpoint: Some(id),
+            mappings: self.udp_endpoints.clone(),
+            engine: self,
+        }))
+    }
+
+    async fn connect(&self, flow: Flow) -> Result<Stream> {
+        Ok(self.open_tcp(flow).await?.0)
+    }
+    async fn open_tcp(&self, mut flow: Flow) -> Result<calibox_core::TcpSession> {
+        let account = self.account(&flow)?;
+        if self.dns.intercepts(flow.port) {
+            let stream: Stream = Box::new(self.dns.connect()?);
+            return Ok((
+                match account {
+                    Some(a) => a.stream(stream),
+                    None => stream,
+                },
+                self.stats.retired.child_token(),
+            ));
+        }
+        let decision = self.dispatch(&mut flow, "tcp").await?;
+        let stream = timeout(
+            Duration::from_secs(15),
+            self.nodes[&decision.chains[0]].connect(flow.clone()),
+        )
+        .await??;
+        let stream = match account {
+            Some(a) => a.stream(stream),
+            None => stream,
+        };
+        Ok(self.stats.track(stream, flow, decision))
+    }
+    async fn associate(&self, flow: Flow) -> Result<Option<calibox_core::udp::Association>> {
+        self.associate_udp(flow, None).await
+    }
+    async fn exchange(&self, flow: Flow, data: Vec<u8>) -> Result<Vec<u8>> {
+        match self.associate(flow.clone()).await? {
+            Some(session) => calibox_core::udp::exchange(session, data).await,
+            None => match self.account(&flow)? {
+                Some(account) => {
+                    let session = account.datagram(Box::new(DnsDatagram {
+                        resolver: self.dns.clone(),
+                        reply: None,
+                    }));
+                    calibox_core::udp::exchange(session, data).await
+                }
+                None => self.dns.exchange(data).await,
+            },
+        }
+    }
+}
+
+struct DnsDatagram {
+    resolver: Resolver,
+    reply: Option<Vec<u8>>,
+}
+
+#[async_trait::async_trait]
+impl calibox_core::udp::Datagram for DnsDatagram {
+    async fn send(&mut self, packet: Vec<u8>) -> Result<()> {
+        self.reply = Some(self.resolver.exchange(packet).await?);
+        Ok(())
+    }
+    async fn recv(&mut self) -> Result<Vec<u8>> {
+        match self.reply.take() {
+            Some(reply) => Ok(reply),
+            None => std::future::pending().await,
+        }
+    }
+}
+
+struct TrackedUdp {
+    session: calibox_core::udp::Association,
+    meter: crate::stats::Meter,
+}
+
+#[async_trait::async_trait]
+impl calibox_core::udp::Datagram for TrackedUdp {
+    fn reply_peer(&self) -> Option<std::net::SocketAddr> {
+        self.session.reply_peer()
+    }
+    async fn send(&mut self, packet: Vec<u8>) -> Result<()> {
+        let len = packet.len();
+        tokio::select! {
+            biased;
+            _ = self.meter.cancelled() => anyhow::bail!("UDP session closed"),
+            result = self.session.send(packet) => result?,
+        }
+        self.meter.upload(len);
+        Ok(())
+    }
+    async fn recv(&mut self) -> Result<Vec<u8>> {
+        let packet = tokio::select! {
+            biased;
+            _ = self.meter.cancelled() => anyhow::bail!("UDP session closed"),
+            result = self.session.recv() => result?,
+        };
+        self.meter.download(packet.len());
+        Ok(packet)
+    }
+}
+#[async_trait::async_trait]
+impl Control for Engine {
+    fn close_connections(&self, id: Option<&str>) -> Result<(), ControlError> {
+        self.stats
+            .close(id)
+            .then_some(())
+            .ok_or(ControlError::NotFound)
+    }
+    async fn delay(
+        &self,
+        name: &str,
+        group: bool,
+        query: calibox_webapi::Delay,
+    ) -> Result<Value, ControlError> {
+        use futures_util::{StreamExt, stream};
+        if !(1..=60000).contains(&query.timeout.unwrap_or(5000)) {
+            return Err(ControlError::Invalid);
+        }
+        crate::delay::validate(&query.url, query.expected.as_deref())
+            .map_err(|_| ControlError::Invalid)?;
+        if !group {
+            self.groups
+                .resolve(name)
+                .map_err(|_| ControlError::NotFound)?;
+            let delay = self.measure(name, &query).await;
+            if delay == 0 {
+                return Err(ControlError::Timeout);
+            }
+            return Ok(json!({"delay":delay}));
+        }
+        let (_, members, selected) = self
+            .groups
+            .snapshot()
+            .into_iter()
+            .find(|(key, _, _)| *key == name)
+            .ok_or(ControlError::NotFound)?;
+        let query = &query;
+        let result: HashMap<String, u16> = stream::iter(members.to_vec())
+            .map(|member| async move {
+                let delay = self.measure(&member, query).await;
+                (member, delay)
+            })
+            .buffer_unordered(16)
+            .collect()
+            .await;
+        self.history.record(name, result[&selected]);
+        Ok(json!(result))
+    }
+    fn flush_dns(&self) -> Result<(), ControlError> {
+        self.dns.flush_dns();
+        Ok(())
+    }
+    async fn dns_query(&self, name: &str, kind: &str) -> Result<Value, ControlError> {
+        self.dns
+            .query(name, kind)
+            .await
+            .map_err(|_| ControlError::Invalid)
+    }
+    async fn manage(&self, action: &str, body: Value) -> Result<(), ControlError> {
+        self.runtime
+            .as_ref()
+            .ok_or(ControlError::Unsupported)?
+            .manage(self, action, body)
+            .await
+    }
+    fn users(&self) -> Value {
+        Value::Object(
+            self.accounts
+                .iter()
+                .map(|(name, account)| (name.clone(), account.snapshot()))
+                .collect(),
+        )
+    }
+    fn configs(&self) -> Value {
+        let routing = *self.routing.read();
+        let mut config = self.public_config.clone();
+        config["mode"] = json!(routing.mode);
+        config["find-process-mode"] = json!(routing.process);
+        config
+    }
+    fn patch_configs(&self, patch: Value) -> Result<(), ControlError> {
+        let fields = patch
+            .as_object()
+            .filter(|o| !o.is_empty())
+            .ok_or(ControlError::Invalid)?;
+        let mut routing = self.routing.write();
+        let mut next = *routing;
+        for (key, value) in fields {
+            let value = value
+                .as_str()
+                .ok_or(ControlError::Invalid)?
+                .to_ascii_lowercase();
+            match key.as_str() {
+                "mode" => {
+                    next.mode = serde_json::from_value(Value::String(value))
+                        .map_err(|_| ControlError::Invalid)?
+                }
+                "find-process-mode" => {
+                    next.process = serde_json::from_value(Value::String(value))
+                        .map_err(|_| ControlError::Invalid)?
+                }
+                _ => return Err(ControlError::Invalid),
+            }
+        }
+        *routing = next;
+        Ok(())
+    }
+    fn proxies(&self) -> Value {
+        let mut result = self.public_nodes.clone();
+        for (name, all, now) in self.groups.snapshot() {
+            result[name] = json!({"name":name,"type":"Selector","all":all,"now":now,"history":[]});
+        }
+        for (name, proxy) in result.as_object_mut().unwrap() {
+            let history = self.history.get(name);
+            if let Some(last) = history.as_array().and_then(|list| list.last()) {
+                proxy["alive"] = json!(last["delay"] != 0);
+            }
+            proxy["history"] = history;
+        }
+        result
+    }
+    fn rules(&self) -> Value {
+        Value::Array(
+            self.router
+                .rules()
+                .map(|rule| {
+                    json!({
+                        "type":rule.kind, "payload":rule.payload, "proxy":rule.target
+                    })
+                })
+                .collect(),
+        )
+    }
+    fn connections(&self) -> Value {
+        self.stats.connections()
+    }
+    fn traffic(&self) -> Value {
+        self.stats.traffic()
+    }
+    fn select(&self, group: &str, name: &str) -> Result<(), ControlError> {
+        if !self.groups.has_member(group, name) {
+            return Err(ControlError::Invalid);
+        }
+        let runtime = self.runtime.as_ref().ok_or(ControlError::Internal)?;
+        let _guard = runtime.operation.blocking_lock();
+        if !std::ptr::eq(runtime.current.read().as_ptr(), self) {
+            return Err(ControlError::Invalid);
+        }
+        self.groups
+            .select(group, name)
+            .map_err(|_| ControlError::Internal)
+    }
+    fn flush_fakeip(&self) -> Result<(), ControlError> {
+        self.dns
+            .pool
+            .as_ref()
+            .ok_or(ControlError::Unsupported)?
+            .flush()
+            .map_err(|_| ControlError::Internal)
+    }
+}

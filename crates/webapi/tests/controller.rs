@@ -1,0 +1,369 @@
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use calibox_webapi::{Control, ControlError, serve};
+use futures_util::StreamExt;
+use reqwest::{Client, Method, StatusCode};
+use serde_json::{Value, json};
+use tokio::{net::TcpListener, time::timeout};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Error, client::IntoClientRequest},
+};
+
+const GROUP: &str = "策略 / 1";
+const PATH: &str = "/proxies/%E7%AD%96%E7%95%A5%20%2F%201";
+const LIMIT: Duration = Duration::from_secs(3);
+
+#[test]
+fn public_api_matches_workspace_contract() {
+    fn check_serve<F: Future<Output = anyhow::Result<()>> + Send + 'static>(
+        _: fn(TcpListener, Option<String>, Arc<dyn Control>) -> F,
+    ) {
+    }
+    check_serve(serve);
+    let _: Arc<dyn Control> = Arc::new(Mock::default());
+    let _: fn(&Mock, Value) -> Result<(), ControlError> = Mock::patch_configs;
+}
+
+#[derive(Default)]
+struct Mock {
+    selected: AtomicBool,
+    flushed: AtomicBool,
+    closed: Mutex<Vec<Option<String>>>,
+}
+
+impl Control for Mock {
+    fn configs(&self) -> Value {
+        json!({"mode":"rule","mixed-port":7890,"secret":String::new(),
+               "authentication":[],"tun":{"enable":true,"private-key":null}})
+    }
+
+    fn proxies(&self) -> Value {
+        let now = if self.selected.load(Ordering::Relaxed) {
+            "香港"
+        } else {
+            "DIRECT"
+        };
+        json!({ (GROUP): {"name": GROUP, "type":"Selector", "now":now, "all":["DIRECT","香港"],
+            "password":null, "history":[{"delay":1, "token":null}]} })
+    }
+
+    fn rules(&self) -> Value {
+        json!([{"type":"ProcessName","payload":"curl","proxy":GROUP},
+               {"type":"GeoSite","payload":"cn","proxy":"DIRECT"},
+               {"type":"GeoIP","payload":"CN","proxy":"DIRECT"}])
+    }
+
+    fn connections(&self) -> Value {
+        json!({"connections":[],"uploadTotal":100,"downloadTotal":200})
+    }
+
+    fn traffic(&self) -> Value {
+        json!({"up":1,"down":2})
+    }
+
+    fn select(&self, group: &str, name: &str) -> Result<(), ControlError> {
+        if group != GROUP {
+            return Err(ControlError::NotFound);
+        }
+        if name != "香港" {
+            return Err(ControlError::Invalid);
+        }
+        self.selected.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn flush_fakeip(&self) -> Result<(), ControlError> {
+        self.flushed.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn close_connections(&self, id: Option<&str>) -> Result<(), ControlError> {
+        self.closed.lock().unwrap().push(id.map(String::from));
+        Ok(())
+    }
+}
+
+struct Server {
+    addr: SocketAddr,
+    control: Arc<Mock>,
+    client: Client,
+    token: String,
+}
+
+impl Server {
+    async fn start(protected: bool) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token = format!("test+{}&", addr.port());
+        let control = Arc::new(Mock::default());
+        tokio::spawn(serve(
+            listener,
+            protected.then(|| token.clone()),
+            control.clone(),
+        ));
+        let client = Client::builder().timeout(LIMIT).no_proxy().build().unwrap();
+        Self {
+            addr,
+            control,
+            client,
+            token,
+        }
+    }
+
+    fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
+        self.client
+            .request(method, format!("http://{}{path}", self.addr))
+    }
+
+    async fn get(&self, path: &str) -> Value {
+        self.request(Method::GET, path)
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn rest_auth_precedes_mutations_and_query_tokens_only_work_with_websockets() {
+    let s = Server::start(true).await;
+    for (method, path) in [
+        (Method::GET, "/version"),
+        (Method::GET, "/configs"),
+        (Method::GET, "/traffic"),
+        (Method::GET, "/connections"),
+        (Method::GET, "/proxies"),
+        (Method::GET, "/rules"),
+        (Method::PUT, PATH),
+        (Method::DELETE, "/connections"),
+        (Method::POST, "/cache/fakeip/flush"),
+    ] {
+        let res = s
+            .request(method, path)
+            .query(&[("token", &s.token)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{path}");
+        assert_eq!(res.headers()["www-authenticate"], "Bearer");
+        assert_eq!(
+            res.json::<Value>().await.unwrap(),
+            json!({"message":"Unauthorized"})
+        );
+    }
+    assert!(!s.control.flushed.load(Ordering::Relaxed));
+    assert!(s.control.closed.lock().unwrap().is_empty());
+
+    let res = s
+        .request(Method::OPTIONS, PATH)
+        .header("origin", "http://localhost:3000")
+        .header("access-control-request-method", "PUT")
+        .header(
+            "access-control-request-headers",
+            "authorization,content-type",
+        )
+        .send()
+        .await
+        .unwrap();
+    assert!(res.status().is_success());
+    assert_eq!(res.headers()["access-control-allow-origin"], "*");
+}
+
+#[tokio::test]
+async fn public_local_requests_and_browser_origin_guard() {
+    let s = Server::start(false).await;
+    for origin in [
+        "http://localhost:3000",
+        "http://127.0.0.1",
+        "http://[::1]:9090",
+    ] {
+        let res = s
+            .request(Method::GET, "/configs")
+            .header("origin", origin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+    assert_eq!(
+        s.request(Method::GET, "/").send().await.unwrap().status(),
+        StatusCode::OK
+    );
+    let res = s
+        .request(Method::POST, "/cache/fakeip/flush")
+        .header("origin", "https://example.org")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert!(!s.control.flushed.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn snapshots_follow_clash_envelopes_and_encoded_names() {
+    let s = Server::start(true).await;
+    assert!(s.get("/version").await["version"].is_string());
+    assert_eq!(
+        s.get("/configs").await,
+        json!({"mode":"rule","mixed-port":7890,"tun":{"enable":true}})
+    );
+    let expected = json!({"name": GROUP, "type":"Selector", "now":"DIRECT",
+        "all":["DIRECT","香港"], "history":[{"delay":1}]});
+    assert_eq!(s.get("/proxies").await["proxies"][GROUP], expected);
+    assert_eq!(s.get(PATH).await, expected);
+    assert_eq!(s.get("/rules").await["rules"], s.control.rules());
+    assert_eq!(s.get("/connections").await, s.control.connections());
+
+    let res = s
+        .request(Method::GET, "/proxies/missing")
+        .bearer_auth(&s.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert!(res.json::<Value>().await.unwrap()["message"].is_string());
+}
+
+#[tokio::test]
+async fn selection_checks_bad_input_and_updates_the_snapshot() {
+    let s = Server::start(true).await;
+    for body in ["{", "{}", r#"{"name":""}"#, r#"{"name":"missing"}"#] {
+        let res = s
+            .request(Method::PUT, PATH)
+            .bearer_auth(&s.token)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(s.get(PATH).await["now"], "DIRECT");
+    let res = s
+        .request(Method::PUT, PATH)
+        .bearer_auth(&s.token)
+        .json(&json!({"name":"香港"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    assert_eq!(s.get(PATH).await["now"], "香港");
+}
+
+#[tokio::test]
+async fn mutations_are_delegated_and_unsupported_operations_are_explicit() {
+    let s = Server::start(true).await;
+    for (method, path) in [
+        (Method::DELETE, "/connections/123"),
+        (Method::DELETE, "/connections"),
+        (Method::POST, "/cache/fakeip/flush"),
+    ] {
+        let res = s
+            .request(method, path)
+            .bearer_auth(&s.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    }
+    assert_eq!(
+        *s.control.closed.lock().unwrap(),
+        [Some("123".to_owned()), None]
+    );
+    assert!(s.control.flushed.load(Ordering::Relaxed));
+    let res = s
+        .request(Method::PATCH, "/configs")
+        .bearer_auth(&s.token)
+        .json(&json!({"mode":"global"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_IMPLEMENTED);
+}
+
+#[tokio::test]
+async fn http_traffic_streams_json_lines_and_rejects_zero_interval() {
+    let s = Server::start(true).await;
+    let res = s
+        .request(Method::GET, "/traffic?interval=0")
+        .bearer_auth(&s.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let mut res = s
+        .request(Method::GET, "/traffic?interval=100")
+        .bearer_auth(&s.token)
+        .send()
+        .await
+        .unwrap();
+    let mut buf = vec![];
+    while buf.iter().filter(|&&b| b == b'\n').count() < 2 {
+        buf.extend_from_slice(&res.chunk().await.unwrap().unwrap());
+    }
+    for line in buf.split(|&b| b == b'\n').take(2) {
+        assert_eq!(
+            serde_json::from_slice::<Value>(line).unwrap(),
+            s.control.traffic()
+        );
+    }
+}
+
+#[tokio::test]
+async fn websocket_rejects_missing_or_invalid_credentials_before_upgrade() {
+    let s = Server::start(true).await;
+    for path in ["/connections", "/traffic?token=wrong"] {
+        let url = format!("ws://{}{path}", s.addr);
+        let err = timeout(LIMIT, connect_async(url))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err,Error::Http(res) if res.status()==StatusCode::UNAUTHORIZED));
+    }
+}
+
+#[tokio::test]
+async fn websocket_supports_encoded_query_and_bearer_and_repeats_snapshots() {
+    let s = Server::start(true).await;
+    let mut traffic =
+        reqwest::Url::parse(&format!("ws://{}/traffic?interval=100", s.addr)).unwrap();
+    traffic.query_pairs_mut().append_pair("token", &s.token);
+    let traffic = traffic.as_str().into_client_request().unwrap();
+    let mut connections = format!("ws://{}/connections?interval=100", s.addr)
+        .into_client_request()
+        .unwrap();
+    connections.headers_mut().insert(
+        "authorization",
+        format!("Bearer {}", s.token).parse().unwrap(),
+    );
+    for (request, expected) in [
+        (traffic, s.control.traffic()),
+        (connections, s.control.connections()),
+    ] {
+        let (mut ws, _) = timeout(LIMIT, connect_async(request))
+            .await
+            .unwrap()
+            .unwrap();
+        for _ in 0..2 {
+            let msg = timeout(LIMIT, ws.next()).await.unwrap().unwrap().unwrap();
+            assert!(msg.is_text());
+            assert_eq!(
+                serde_json::from_str::<Value>(msg.to_text().unwrap()).unwrap(),
+                expected
+            );
+        }
+        ws.close(None).await.unwrap();
+    }
+}

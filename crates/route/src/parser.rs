@@ -1,0 +1,256 @@
+use std::collections::HashMap;
+use std::ops::RangeInclusive;
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail, ensure};
+use regex::RegexBuilder;
+
+use crate::geo::GeoData;
+use crate::ruleset::RuleSet;
+use crate::{OwnerLookup, Pattern, Predicate};
+
+pub(super) struct Parser<'a> {
+    pub(super) lookup: OwnerLookup,
+    data_dir: &'a Path,
+    geo: GeoData,
+    sets: HashMap<String, Arc<RuleSet>>,
+}
+
+impl<'a> Parser<'a> {
+    pub(super) fn new(data_dir: &'a Path) -> Self {
+        Self {
+            data_dir,
+            lookup: OwnerLookup::None,
+            geo: GeoData::default(),
+            sets: HashMap::new(),
+        }
+    }
+
+    pub(super) fn rule(&mut self, line: &str) -> Result<(Predicate, String)> {
+        let (rule, target) = self.parse(line, true, 0, false)?;
+        Ok((rule, target.to_owned()))
+    }
+
+    pub(super) fn set_entry(&mut self, line: &str) -> Result<Predicate> {
+        self.parse(line, false, 0, true).map(|(rule, _)| rule)
+    }
+
+    fn parse<'s>(
+        &mut self,
+        line: &'s str,
+        top: bool,
+        depth: usize,
+        in_set: bool,
+    ) -> Result<(Predicate, &'s str)> {
+        ensure!(depth < 64, "logical rules nested too deeply");
+        let (kind, rest) = line
+            .split_once(',')
+            .context("missing rule payload or target")?;
+        let kind = kind.trim().to_ascii_uppercase();
+        let kind = kind.as_str();
+        let (value, target, source) = fields(kind, rest.trim(), top)?;
+        let regex = || {
+            RegexBuilder::new(value)
+                .case_insensitive(true)
+                .build()
+                .map_err(|_| anyhow::anyhow!("invalid {kind} regex"))
+        };
+        let rule = match kind {
+            "MATCH" => Predicate::Match,
+            "DOMAIN" | "DOMAIN-SUFFIX" => {
+                let name = value.trim_end_matches('.').to_ascii_lowercase();
+                ensure!(!name.is_empty(), "empty domain");
+                if kind == "DOMAIN" {
+                    Predicate::Domain(name)
+                } else {
+                    Predicate::Suffix(name)
+                }
+            }
+            "DOMAIN-KEYWORD" => Predicate::Keyword(value.to_ascii_lowercase()),
+            "DOMAIN-REGEX" => Predicate::DomainRegex(regex()?),
+            "IP-CIDR" | "IP-CIDR6" | "SRC-IP-CIDR" | "SRC-IP-CIDR6" => Predicate::Cidr {
+                net: value.parse()?,
+                source,
+            },
+            "GEOIP" | "SRC-GEOIP" => Predicate::GeoIp {
+                matcher: self.geo.ip(self.data_dir, value)?,
+                source,
+            },
+            "GEOSITE" => {
+                let (set, invert) = self.geo.site(self.data_dir, value)?;
+                Predicate::GeoSite(set, invert)
+            }
+            "DST-PORT" | "SRC-PORT" => Predicate::Port {
+                ranges: ranges(value)?,
+                source,
+            },
+            "NETWORK" => {
+                let network = value.to_ascii_lowercase();
+                ensure!(matches!(network.as_str(), "tcp" | "udp"), "invalid network");
+                Predicate::Network(network)
+            }
+            "IN-NAME" => {
+                let names: Vec<_> = value.split('/').map(|s| s.trim().to_owned()).collect();
+                ensure!(names.iter().all(|s| !s.is_empty()), "empty inbound name");
+                Predicate::Inbound(names)
+            }
+            "UID" => {
+                if self.lookup == OwnerLookup::None {
+                    self.lookup = OwnerLookup::Uid;
+                }
+                Predicate::Uid(ranges(value)?)
+            }
+            "PROCESS-NAME" | "PROCESS-PATH" | "PROCESS-NAME-REGEX" | "PROCESS-PATH-REGEX" => {
+                self.lookup = OwnerLookup::Process;
+                let pattern = if kind.ends_with("-REGEX") {
+                    Pattern::Regex(regex()?)
+                } else {
+                    Pattern::Exact(value.to_owned())
+                };
+                Predicate::Process {
+                    path: kind.starts_with("PROCESS-PATH"),
+                    pattern,
+                }
+            }
+            "AND" | "OR" | "NOT" => {
+                let mut children = Vec::new();
+                let mut rest = value;
+                if kind == "NOT" && !rest.starts_with('(') {
+                    children.push(self.parse(rest, false, depth + 1, in_set)?.0);
+                } else {
+                    loop {
+                        let (child, tail) = group(rest)?;
+                        children.push(self.parse(child, false, depth + 1, in_set)?.0);
+                        if tail.is_empty() {
+                            break;
+                        }
+                        rest = tail
+                            .strip_prefix(',')
+                            .context("expected comma between conditions")?
+                            .trim();
+                    }
+                }
+                match kind {
+                    "AND" => Predicate::All(children),
+                    "OR" => Predicate::Any(children),
+                    _ => {
+                        ensure!(children.len() == 1, "NOT expects one condition");
+                        Predicate::Not(Box::new(children.remove(0)))
+                    }
+                }
+            }
+            "RULE-SET" => {
+                ensure!(!in_set, "nested RULE-SET references are unsupported");
+                if let Some(set) = self.sets.get(value) {
+                    Predicate::Set(Arc::clone(set))
+                } else {
+                    let set = Arc::new(RuleSet::load(self.data_dir, value, self)?);
+                    self.sets.insert(value.to_owned(), Arc::clone(&set));
+                    Predicate::Set(set)
+                }
+            }
+            _ => bail!("unsupported rule type"),
+        };
+        Ok((rule, target))
+    }
+}
+
+pub(super) fn fields<'a>(kind: &str, rest: &'a str, top: bool) -> Result<(&'a str, &'a str, bool)> {
+    let logic = matches!(kind, "AND" | "OR" | "NOT");
+    let (value, tail) = match kind {
+        "MATCH" => {
+            ensure!(top, "MATCH must be a top-level rule");
+            ("", rest)
+        }
+        _ if logic => {
+            let (inner, tail) = group(rest)?;
+            let tail = if tail.is_empty() {
+                ""
+            } else {
+                tail.strip_prefix(',')
+                    .context("expected comma after group")?
+            };
+            (inner, tail)
+        }
+        "DOMAIN-REGEX" | "PROCESS-NAME-REGEX" | "PROCESS-PATH-REGEX" => {
+            // Regex quantifiers like {1,3} contain commas.
+            if top {
+                rest.rsplit_once(',').context("missing regex target")?
+            } else {
+                (rest, "")
+            }
+        }
+        _ => rest.split_once(',').unwrap_or((rest, "")),
+    };
+    let value = value.trim();
+    ensure!(!value.is_empty() || kind == "MATCH", "empty rule payload");
+
+    let mut fields = tail.split(',').map(str::trim);
+    let target = if top {
+        fields.next().unwrap_or_default()
+    } else {
+        ""
+    };
+    ensure!(!top || !target.is_empty(), "missing rule target");
+
+    let mut source = kind.starts_with("SRC-");
+    let ip_rule = matches!(
+        kind.trim_start_matches("SRC-"),
+        "GEOIP" | "IP-CIDR" | "IP-CIDR6"
+    );
+    if !tail.is_empty() {
+        for option in fields {
+            match option.to_ascii_lowercase().as_str() {
+                "no-resolve" if ip_rule || logic || kind == "RULE-SET" => {}
+                "src" if ip_rule => source = true,
+                _ => bail!("unexpected rule parameter"),
+            }
+        }
+    }
+    Ok((value, target, source))
+}
+
+fn ranges<T>(value: &str) -> Result<Vec<RangeInclusive<T>>>
+where
+    T: std::str::FromStr<Err = std::num::ParseIntError> + Ord,
+{
+    value
+        .split('/')
+        .map(|range| {
+            let (start, end) = range.split_once('-').unwrap_or((range, range));
+            let start = start.trim().parse::<T>()?;
+            let end = end.trim().parse::<T>()?;
+            ensure!(start <= end, "reversed numeric range");
+            Ok(start..=end)
+        })
+        .collect()
+}
+
+// Extract one balanced group, ignoring escaped parentheses and regex character classes.
+fn group(input: &str) -> Result<(&str, &str)> {
+    ensure!(input.starts_with('('), "expected '('");
+    let mut depth = 0;
+    let mut escaped = false;
+    let mut class = false;
+    for (index, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '[' => class = true,
+            ']' => class = false,
+            '(' if !class => depth += 1,
+            ')' if !class => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok((input[1..index].trim(), input[index + 1..].trim()));
+                }
+            }
+            _ => {}
+        }
+    }
+    bail!("unclosed rule group")
+}

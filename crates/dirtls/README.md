@@ -1,0 +1,48 @@
+# calibox-dirtls
+
+VLESS 入站和出站使用同一个安全配置。以下片段补入节点，完整层级见[配置说明](../../docs/configuration.md#协议后端)。
+
+```yaml
+type: vless
+security:
+  type: dirtls-reality-vision
+  config:
+    vision-seed:
+      packets: 2
+      scheme: ['0=128-256', 'stop=2']
+```
+
+## 配置
+
+- 两端都需要 `server-name`、`splice-secret` 和 `security`。`udp` 默认开启。节点密钥和用户身份由部署者单独配置。
+- 出站配置 `server`、`port`、`public-key`、`uuid`，可填 `short-id`。`encryption` 仅允许 `none`。`flow` 默认 `xtls-rprx-vision-udp443`，显式选择 `xtls-rprx-vision` 会拒绝 UDP/443。
+- 入站配置 `listen`、`private-key` 和 `target`（主机和端口）。使用单个 `uuid` 或非空 `users` 数组。每项需要 `uuid`，可在 `security.config.vision-seed` 整体覆盖节点默认值。入站 `flow` 允许 `xtls-rprx-vision`，`decryption` 允许 `none`。
+- 入站可填 `short-id` 或 `short-ids`。每个 ID 为偶数个十六进制字符，上限 16。REALITY 的 `max-time-diff` 以毫秒计，默认 60000，时间戳精度为秒。
+- `vision-seed` 可省略，仅适用于包含 Vision 的安全类型。`packets` 上限 64，`regular-min`、`regular-max`、`long-min`、`long-max` 上限 2048 字节，`delay-min-ms`、`delay-max-ms` 和 `interval-ms` 上限 100 毫秒。`scheme` 支持从零开始的包索引、固定长度或长度区间及 `stop`。禁止将 `vision-seed` 直接放在节点或用户顶层。
+- 出站可填 `support-x25519mlkem768`（布尔，默认 `true`）：REALITY ClientHello 先发 X25519MLKEM768 再发 X25519，REALITY 认证使用普通 X25519。仅在对端早于该密钥交换的 REALITY 版本时设为 `false`。
+- 出站可填 `client-fingerprint`：`chrome` 或 `firefox`，默认不设。该选项控制回落时新建的 REALITY ClientHello，拼接和原地升级使用应用的 ClientHello。
+- 入站与出站分别设置 `tfo`，默认关闭。Linux、Android 可启用，内核需要支持对应方向。启用时监听套接字设置 `TCP_FASTOPEN`，拨号在出站标记和 VPN 保护后设置 `TCP_FASTOPEN_CONNECT`。系统调用失败时返回错误。
+
+## TCP 握手和回落
+
+对明文端口（21、22、23、25、80、110、143、587、3306、5432、6379、11211、27017）和已识别的服务端先发目标，客户端直接走 REALITY/Vision。其他连接最多等 350 毫秒收集首部。符合条件的 TLS 连接使用应用的 ClientHello 尝试拼接。
+
+- 源站返回 TLS 1.3 ServerHello 时，服务端发回已读响应，开始双向转发。
+- 源站返回 TLS 1.2 ServerHello 或 HelloRetryRequest 且双方支持 UpgradeTag 时，复用客户端和源站两条已有连接。服务端返回含标签的合成 ServerHello，原地完成 REALITY TLS 1.3。Vision 使用按连接派生的 ID，在握手后转发源站首包，关闭直通。升级失败时客户端重拨 REALITY 并重发保留的首部。
+- 每个出站按主机和端口缓存非 TLS 1.3 目标 10 分钟，无响应目标从 30 秒起倍增退避到 10 分钟。ServerHello 后的告警特征或 5 秒内早断用于估计失败。30 秒内两次失败触发熔断，首次 30 秒，最长 5 分钟。每类状态最多 4096 项。
+
+Vision 支持命令 0、1、2。仅内层 TLS 1.3 使用非 CCM_8 套件、处在密文记录边界且外层明文已排空时，命令 2 才会切换到直通。两个方向分别切换，上行继续验证 TLS 记录。
+
+## Linux 内核复制
+
+入站经引擎选中 DIRECT 且统计层内为裸 TCP 时，TLS 1.3 拼接在 ServerHello 后可双向使用 `splice(2)`。Vision 在下行直通帧写完并刷新后可切到下行 `splice(2)`。每次向目标套接字成功交付后累计字节，两个方向独立处理半关闭并共享连接取消令牌。管道或复制描述符创建失败时继续异步读写。账号配额包装、协议转换、原地升级和客户端内存流使用普通读写路径。
+
+## XUDP
+
+同一出站下，入站名、认证用户序号和客户端源地址相同的 IP 目标共用一条隧道。首包带 8 字节 GlobalID，后续帧可携带不同目标。域名使用独立关联。KeepAlive 帧连同负载丢弃。每个目标独立选路、计量、检查配额。回包携带实际来源地址。精确命中的回包计入原目标，第三方回包计入同一端点、同一地址族内按 IP 和端口排序的第一条活跃关联。多个 IP 目标共享隧道时，缺失来源的回包会被丢弃。
+
+入站 DIRECT 的端口映射按入站名、认证用户序号、GlobalID 和地址族隔离。最后一个目标释放后，映射表不超过 2048 项时保留端口 60 秒用于重连。没有 GlobalID 的连接使用普通 UDP 关联。
+
+## 互通验证
+
+`cargo test -p calibox-dirtls -p calibox-reality --locked` 覆盖直通、原地升级、升级失败回落和指纹设置。`python3 tests/interop/native.py` 检查源站连接次数、多目标 UDP、第三方回包和账号计量。独立 fork 测试的前提与结果见[调试日志](../../docs/debug-log.md#dirtls-与-xudp-互通)。

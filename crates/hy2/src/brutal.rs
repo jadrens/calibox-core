@@ -1,0 +1,313 @@
+//! HY2 rate negotiation. Each Quinn connection owns its own negotiated rate.
+use anyhow::{Result, ensure};
+use http::HeaderMap;
+use quinn::congestion::{BbrConfig, Controller, ControllerFactory, ControllerMetrics};
+use quinn_proto::RttEstimator;
+use std::{
+    any::Any,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+pub const RX: &str = "hysteria-cc-rx";
+
+// Xray Bandwidth uses binary prefixes for bits/s. The wire and Quinn use bytes/s.
+pub fn bandwidth(input: &str) -> Result<u64> {
+    let text = input.trim();
+    let end = text
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(text.len());
+    let value: f64 = text[..end].parse()?;
+    let power = match text[end..].trim().to_ascii_lowercase().as_str() {
+        "" | "bps" => 0,
+        "kbps" => 1,
+        "mbps" => 2,
+        "gbps" => 3,
+        "tbps" => 4,
+        _ => anyhow::bail!("invalid Brutal bandwidth unit"),
+    };
+    let bits = value * 1024_f64.powi(power);
+    ensure!(
+        bits >= 524288.0 && bits < u64::MAX as f64,
+        "Brutal rate must be at least 65536 bytes/s and fit in u64 bits/s"
+    );
+    Ok(bits as u64 / 8)
+}
+
+#[derive(Clone, Copy)]
+pub struct Policy {
+    pub up: u64,
+    pub down: u64,
+    pub force: bool,
+    pub compensate: bool,
+}
+
+impl Policy {
+    fn rate(&self, peer: u64) -> u64 {
+        if self.force {
+            self.up
+        } else {
+            self.up.min(peer)
+        }
+    }
+
+    pub fn negotiate(self, conn: &quinn::Connection, headers: &HeaderMap) -> Result<()> {
+        let peer = headers
+            .get(RX)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        // Quinn exposes a snapshot via clone_box. Only the rate is shared with the live path.
+        let controller = conn
+            .congestion_state()
+            .into_any()
+            .downcast::<Brutal>()
+            .map_err(|_| anyhow::anyhow!("HY2 controller mismatch"))?;
+        controller.rate.store(self.rate(peer), Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+impl ControllerFactory for Policy {
+    fn build(self: Arc<Self>, now: Instant, mtu: u16) -> Box<dyn Controller> {
+        Box::new(Brutal {
+            rate: Arc::new(AtomicU64::new(0)),
+            fallback: Arc::new(BbrConfig::default()).build(now, mtu),
+            mtu: mtu.into(),
+            rtt: Duration::ZERO,
+            samples: self.compensate.then(|| Samples::new(now)),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Bucket {
+    second: u64,
+    acked: u64,
+    lost: u64,
+}
+
+#[derive(Clone)]
+struct Samples {
+    start: Instant,
+    recent: [Bucket; 5],
+    factor: f64,
+}
+
+impl Samples {
+    fn new(start: Instant) -> Self {
+        Self {
+            start,
+            recent: [Bucket::default(); 5],
+            factor: 1.0,
+        }
+    }
+
+    fn record(&mut self, now: Instant, acked: u64, lost: u64) {
+        let second = now.saturating_duration_since(self.start).as_secs();
+        let slot = &mut self.recent[second as usize % 5];
+        if slot.second != second {
+            *slot = Bucket {
+                second,
+                ..Bucket::default()
+            };
+        }
+        slot.acked += acked;
+        slot.lost += lost;
+        let mut delivered = 0;
+        let mut total = 0;
+        for b in self
+            .recent
+            .iter()
+            .filter(|b| second.saturating_sub(b.second) < 5)
+        {
+            delivered += b.acked;
+            total += b.acked + b.lost;
+        }
+        self.factor = if total < 50 {
+            1.0
+        } else {
+            (total as f64 / delivered as f64).min(1.25)
+        };
+    }
+}
+
+struct Brutal {
+    rate: Arc<AtomicU64>,
+    fallback: Box<dyn Controller>,
+    mtu: u64,
+    rtt: Duration,
+    samples: Option<Samples>,
+}
+
+impl Brutal {
+    fn active_rate(&self) -> Option<u64> {
+        let rate = self.rate.load(Ordering::Relaxed);
+        (rate != 0).then(|| (rate as f64 * self.samples.as_ref().map_or(1.0, |s| s.factor)) as u64)
+    }
+}
+
+impl Controller for Brutal {
+    fn on_sent_with_in_flight(
+        &mut self,
+        now: Instant,
+        bytes: u64,
+        number: u64,
+        flight: u64,
+        limited: bool,
+    ) -> u64 {
+        if self.active_rate().is_some() {
+            return 0;
+        }
+        self.fallback
+            .on_sent_with_in_flight(now, bytes, number, flight, limited)
+    }
+    fn on_rtt_sample(&mut self, now: Instant, rtt: Duration, limited: bool) {
+        if self.active_rate().is_none() {
+            self.fallback.on_rtt_sample(now, rtt, limited);
+        }
+    }
+    fn on_ack_with_token(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        limited: bool,
+        rtt: &RttEstimator,
+        token: u64,
+    ) {
+        self.rtt = rtt.get();
+        if self.active_rate().is_none() {
+            self.fallback
+                .on_ack_with_token(now, sent, bytes, limited, rtt, token);
+        } else if let Some(samples) = &mut self.samples {
+            samples.record(now, 1, 0);
+        }
+    }
+    fn on_end_acks(&mut self, now: Instant, flight: u64, limited: bool, largest: Option<u64>) {
+        if self.active_rate().is_none() {
+            self.fallback.on_end_acks(now, flight, limited, largest);
+        }
+    }
+    fn on_packets_lost(&mut self, now: Instant, packets: u64, bytes: u64) {
+        if self.active_rate().is_none() {
+            self.fallback.on_packets_lost(now, packets, bytes);
+        } else if let Some(samples) = &mut self.samples {
+            samples.record(now, 0, packets);
+        }
+    }
+    fn on_congestion_event(&mut self, now: Instant, sent: Instant, persistent: bool, lost: u64) {
+        if self.active_rate().is_none() {
+            self.fallback
+                .on_congestion_event(now, sent, persistent, lost);
+        }
+    }
+    fn on_mtu_update(&mut self, mtu: u16) {
+        self.mtu = mtu.into();
+        self.fallback.on_mtu_update(mtu);
+    }
+    fn window(&self) -> u64 {
+        let Some(rate) = self.active_rate() else {
+            return self.fallback.window();
+        };
+        // Admit one Quinn pacer burst even when the measured RTT is sub-millisecond.
+        let bdp = (2.0 * rate as f64 * self.rtt.as_secs_f64()) as u64;
+        bdp.max(rate / 250).max(4 * self.mtu)
+    }
+    fn pacing_rate(&self) -> Option<u64> {
+        self.active_rate().or_else(|| self.fallback.pacing_rate())
+    }
+    fn metrics(&self) -> ControllerMetrics {
+        let Some(rate) = self.active_rate() else {
+            return self.fallback.metrics();
+        };
+        let mut metrics = ControllerMetrics::default();
+        metrics.congestion_window = self.window();
+        metrics.pacing_rate = Some(rate.saturating_mul(8));
+        metrics
+    }
+    fn initial_window(&self) -> u64 {
+        self.fallback.initial_window()
+    }
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(Self {
+            rate: self.rate.clone(),
+            fallback: self.fallback.clone_box(),
+            mtu: self.mtu,
+            rtt: self.rtt,
+            samples: self.samples.clone(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rate_units_and_limits() {
+        assert_eq!(bandwidth("0.5 Mbps").unwrap(), 65536);
+        assert_eq!(bandwidth("1 gbps").unwrap(), 134217728);
+        for text in [
+            "",
+            "0",
+            "511 kbps",
+            "1.2.3 Mbps",
+            "-1 Gbps",
+            "999999999 Tbps",
+            "NaN",
+            "1 G",
+        ] {
+            assert!(bandwidth(text).is_err());
+        }
+    }
+    #[test]
+    fn negotiated_rate_is_per_connection() {
+        let now = Instant::now();
+        let policy = Arc::new(Policy {
+            up: 500000,
+            down: 800000,
+            force: false,
+            compensate: true,
+        });
+        let a = policy.clone().build(now, 1200);
+        let b = policy.clone().build(now, 1200);
+        let state = a.clone_box().into_any().downcast::<Brutal>().ok().unwrap();
+        state.rate.store(policy.rate(200000), Ordering::Relaxed);
+        assert_eq!(a.pacing_rate(), Some(200000));
+        assert_eq!(
+            b.into_any()
+                .downcast::<Brutal>()
+                .ok()
+                .unwrap()
+                .active_rate(),
+            None
+        );
+        assert_eq!(policy.rate(0), 0);
+        assert_eq!(policy.rate(700000), 500000);
+        assert_eq!(
+            Policy {
+                force: true,
+                ..*policy
+            }
+            .rate(0),
+            500000
+        );
+    }
+    #[test]
+    fn compensation_is_bounded_and_expires() {
+        let start = Instant::now();
+        let mut samples = Samples::new(start);
+        samples.record(start, 20, 29);
+        assert_eq!(samples.factor, 1.0);
+        samples.record(start, 0, 1);
+        assert_eq!(samples.factor, 1.25);
+        samples.record(start + Duration::from_secs(5), 1, 0);
+        assert_eq!(samples.factor, 1.0);
+    }
+}

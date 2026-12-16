@@ -1,0 +1,17 @@
+[package]
+name = "calibox-dns"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+calibox-core = { path = "../core" }
+anyhow = "1"
+hickory-proto = "0.24.4"
+ipnet = { version = "2", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["net", "io-util", "rt", "sync", "macros", "time"] }
+tracing = "0.1"
+parking_lot = "0.12"
+rand = "0.9"
+rusqlite = { version = "0.37", features = ["bundled"] }

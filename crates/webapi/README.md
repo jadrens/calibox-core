@@ -1,0 +1,87 @@
+# calibox-webapi
+
+基于 axum 的 Clash 兼容控制器，提供 HTTP 和 WebSocket 接口。主程序持有运行时状态、绑定地址及监听器，控制器通过 `Arc<dyn Control>` 访问公开状态。该 crate 只依赖通用 Rust 库，已在 Linux 验证。Windows 仍需实机验证。
+
+## 接入工作区
+
+在调用方实现 `calibox_webapi::Control`，将共享状态和已绑定的监听器传给 `serve`。调用方可直接等待服务，也可以在 Tokio 运行时中用 `tokio::spawn` 启动，保留任务句柄以获取错误。
+
+```rust
+use std::sync::Arc;
+use calibox_webapi::{Control, serve};
+use tokio::net::TcpListener;
+
+async fn run_controller(control: Arc<dyn Control>, secret: Option<String>) -> anyhow::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:9090").await?;
+    serve(listener, secret, control).await
+}
+```
+
+### Control 契约
+
+`Control: Send + Sync`。查询方法返回自有快照，测速、DNS 调试和运维方法异步执行。
+
+| 必需方法 | 返回值与语义 |
+| --- | --- |
+| `fn configs(&self) -> Value` | 公开配置对象，键使用 kebab-case，如 `{"mode":"rule","mixed-port":7890}` |
+| `fn proxies(&self) -> Value` | 内层映射，如 `{"节点组":{"name":"节点组","type":"Selector","all":["DIRECT"],"now":"DIRECT","history":[]}}` |
+| `fn rules(&self) -> Value` | 内层有序数组，如 `[{"type":"GeoIP","payload":"CN","proxy":"DIRECT"}]`，支持透传 ProcessName、GeoSite 等规则 |
+| `fn connections(&self) -> Value` | `{"connections":[],"downloadTotal":0,"uploadTotal":0}`。连接条目使用 Clash 的 id、metadata、chains、start、upload、download、rule、rulePayload 等字段 |
+| `fn traffic(&self) -> Value` | `{"up":0,"down":0}`，单位为字节每秒。多个订阅者共享采样结果，读取时保留计数 |
+| `fn select(&self, group: &str, name: &str) -> Result<(), ControlError>` | 原子校验组、成员并切换。组不存在返回 NotFound，成员无效返回 Invalid |
+| `fn flush_fakeip(&self) -> Result<(), ControlError>` | 通知运行时清空 Fake-IP 映射 |
+
+以下两个可选方法由根引擎实现。
+
+- `fn patch_configs(&self, patch: Value) -> Result<(), ControlError>` 接收 JSON 对象。用 `serde_json::from_value` 转成派生 `Deserialize` 且标注 `#[serde(rename_all = "kebab-case")]` 的局部配置类型，校验后整体应用。
+- `fn close_connections(&self, id: Option<&str>) -> Result<(), ControlError>` 接收单条连接 ID，`None` 表示全部。
+
+`Value` 是 `serde_json::Value`，`Result` 是标准库类型。配置及节点快照仅提供面板公开字段。控制器对两者再按字段和类型过滤，包括 tun 和 history 内的字段。规则、连接和流量快照由主程序直接生成公开数据。主程序负责域名保留、Fake-IP 还原、路由匹配和出站选择。本模块不依赖平台进程查询接口。
+
+## 接口
+
+| 请求 | 响应 |
+| --- | --- |
+| `GET /`、`GET /version` | Clash 问候语、版本对象（使用本 crate 版本，premium 和 meta 均为 false） |
+| `GET /configs`、`PATCH /configs` | 读取配置、应用局部更新 |
+| `GET /proxies`、`GET /proxies/{name}` | `{"proxies":{...}}`、单个节点或组对象 |
+| `PUT /proxies/{name}` | 用 `{"name":"DIRECT"}` 选择成员。路径段按 UTF-8 百分号编码，斜杠编码为 `%2F` |
+| `GET /users` | 全局用户公开统计、额度、活动会话数 |
+| `GET /proxies/{name}/delay`、`GET /group/{name}/delay` | `url` 必填，`timeout` 默认 5000 ms，范围 1–60000，`expected` 可指定状态码或区间。保留最近十次 history，失败记 0 |
+| `GET /logs`、`GET /memory` | HTTP 流或 WebSocket。日志支持 level 过滤，内存提供 inuse 和 oslimit |
+| `GET /dns/query?name=localhost&type=A`、`POST /cache/dns/flush` | 查询内置解析器、清普通解析缓存 |
+| `PUT /configs`、`POST /restart` | 加载配置、进程内重启 |
+| `POST /upgrade`、`POST /upgrade/geo`、`POST /upgrade/ui` | 从启动时指定的更新源下载并校验，缺少对应更新源时返回 501 |
+| `GET /rules` | `{"rules":[...]}` |
+| `GET /connections` | HTTP 返回一次快照，WebSocket 持续推送 |
+| `DELETE /connections`、`DELETE /connections/{id}` | 关闭全部或单条连接 |
+| `GET /traffic` | HTTP 持续输出每行一个 JSON 对象，WebSocket 每条文本消息一个对象 |
+| `POST /cache/fakeip/flush` | 清空 Fake-IP 缓存 |
+
+流接口可用 `interval` 指定毫秒数，范围 100 到 60000，默认 1000。首帧立即发送。更新成功返回 204。控制操作失败时返回 `{"message":"..."}`，Invalid、NotFound、Unsupported、Internal 分别映射到 400、404、501、500。
+
+### 鉴权
+
+- 设置非空密钥时，HTTP 请求使用 `Authorization: Bearer <token>`。WebSocket 握手也支持 URL 编码的 `?token=`，同时提供时优先校验请求头。CORS 预检由中间件处理。反向代理应省略查询串日志。
+- `None` 或空串关闭密钥校验。此时带 Origin 的请求仅接受 localhost、127.0.0.1 和 [::1] 来源。无 Origin 的客户端可直接访问，建议使用回环监听地址。
+- 本服务使用 HTTP/WS，启用 HTTPS/WSS 时由前置代理终止 TLS 并传递 Upgrade 头。
+
+## 调试与范围
+
+在工作区根目录运行以下检查。测试以临时回环端口启动真实服务，使用模拟运行时覆盖 HTTP、WebSocket、字段过滤及公开 API 签名。
+
+```sh
+cargo build -p calibox-webapi
+cargo fmt -p calibox-webapi --check
+cargo clippy -p calibox-webapi --all-targets -- -D warnings
+cargo test -p calibox-webapi
+```
+
+用已设置的环境变量检查控制器。流量调试命令会持续运行，按 Ctrl+C 结束。
+
+```sh
+curl -fsS -H "Authorization: Bearer $CALIBOX_SECRET" http://127.0.0.1:9090/version
+curl -N -H "Authorization: Bearer $CALIBOX_SECRET" http://127.0.0.1:9090/traffic
+```
+
+401 时检查 Bearer 或 WebSocket 查询参数编码，403 时检查浏览器 Origin 和密钥配置。若面板收到 501，检查主程序是否覆盖了对应的可选方法。完整配置语义见[控制器](../../docs/configuration.md#控制器)。

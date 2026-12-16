@@ -1,0 +1,254 @@
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Instant,
+};
+
+use anyhow::{Context, Result, ensure};
+use bytes::{Buf, BufMut, Bytes};
+use quinn::Connection;
+use tokio::sync::mpsc;
+
+use crate::{TIMEOUT, wire};
+
+const MAX_PAYLOAD: usize = 65_507;
+const MAX_PARTIAL: usize = 64;
+const MAX_ASSOCIATIONS: usize = 1024;
+
+pub struct Packet {
+    pub session: u32,
+    pub address: String,
+    pub payload: Vec<u8>,
+}
+
+impl Packet {
+    pub async fn send(self, conn: &Connection, packet_id: u16) -> Result<()> {
+        ensure!(
+            self.payload.len() <= MAX_PAYLOAD,
+            "oversized HY2 UDP payload"
+        );
+        let mut header = Vec::new();
+        header.put_u32(self.session);
+        header.put_u16(packet_id);
+        header.extend_from_slice(&[0, 1]);
+        wire::put_field(&mut header, self.address.as_bytes());
+
+        let mtu = conn
+            .max_datagram_size()
+            .context("QUIC DATAGRAM unavailable")?;
+        let chunk = mtu
+            .checked_sub(header.len())
+            .filter(|n| *n > 0)
+            .context("HY2 address exceeds datagram size")?;
+        let count = self.payload.len().div_ceil(chunk).max(1);
+        header[7] = u8::try_from(count).context("too many HY2 UDP fragments")?;
+        let header_len = header.len();
+        for index in 0..count {
+            header[6] = index as u8;
+            let end = ((index + 1) * chunk).min(self.payload.len());
+            header.extend_from_slice(&self.payload[index * chunk..end]);
+            conn.send_datagram_wait(Bytes::copy_from_slice(&header))
+                .await?;
+            header.truncate(header_len);
+        }
+        Ok(())
+    }
+}
+
+struct PartialPacket {
+    address: String,
+    created: Instant,
+    fragments: Vec<Option<Vec<u8>>>,
+    size: usize,
+    remaining: u8,
+}
+
+#[derive(Default)]
+pub struct Receiver {
+    partial: HashMap<(u32, u16), PartialPacket>,
+}
+
+impl Receiver {
+    pub async fn receive(&mut self, conn: &Connection) -> Result<Packet> {
+        loop {
+            let frame = conn.read_datagram().await?;
+            if let Ok(Some(packet)) = self.decode(&frame).await {
+                return Ok(packet);
+            }
+        }
+    }
+
+    async fn decode(&mut self, mut frame: &[u8]) -> Result<Option<Packet>> {
+        ensure!(frame.len() >= 9, "truncated HY2 UDP header");
+        let session = frame.get_u32();
+        let packet_id = frame.get_u16();
+        let index = frame.get_u8() as usize;
+        let count = frame.get_u8();
+        let address = wire::field(&mut frame).await?;
+        ensure!(
+            !address.is_empty() && frame.len() <= MAX_PAYLOAD,
+            "invalid HY2 UDP frame"
+        );
+        if count == 1 {
+            return Ok(Some(Packet {
+                session,
+                address,
+                payload: frame.to_vec(),
+            }));
+        }
+
+        ensure!(index < count as usize, "invalid HY2 fragment number");
+        let key = (session, packet_id);
+        self.partial.retain(|_, p| p.created.elapsed() < TIMEOUT);
+        if self.partial.len() >= MAX_PARTIAL && !self.partial.contains_key(&key) {
+            return Ok(None);
+        }
+        let partial = self.partial.entry(key).or_insert_with(|| PartialPacket {
+            address: address.clone(),
+            created: Instant::now(),
+            fragments: vec![None; count as usize],
+            size: 0,
+            remaining: count,
+        });
+        ensure!(
+            partial.address == address && partial.fragments.len() == count as usize,
+            "inconsistent HY2 UDP fragments"
+        );
+        if partial.fragments[index].is_some() {
+            return Ok(None);
+        }
+        ensure!(
+            partial.size + frame.len() <= MAX_PAYLOAD,
+            "oversized fragmented HY2 payload"
+        );
+        partial.size += frame.len();
+        partial.fragments[index] = Some(frame.to_vec());
+        partial.remaining -= 1;
+        if partial.remaining != 0 {
+            return Ok(None);
+        }
+        let mut payload = Vec::with_capacity(partial.size);
+        let packet = self.partial.remove(&key).unwrap();
+        for fragment in packet.fragments.into_iter().flatten() {
+            payload.extend(fragment);
+        }
+        Ok(Some(Packet {
+            session,
+            address,
+            payload,
+        }))
+    }
+}
+
+type Pending = Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>;
+
+pub struct Client {
+    pending: Arc<Pending>,
+    next_session: AtomicU32,
+}
+
+impl Client {
+    pub fn new(conn: Connection) -> Self {
+        let pending = Arc::new(Pending::default());
+        let replies = pending.clone();
+        tokio::spawn(async move {
+            let mut receiver = Receiver::default();
+            while let Ok(packet) = receiver.receive(&conn).await {
+                if let Some(tx) = replies.lock().unwrap().get(&packet.session) {
+                    let _ = tx.try_send(packet.payload);
+                }
+            }
+            replies.lock().unwrap().clear();
+        });
+        Self {
+            pending,
+            next_session: AtomicU32::new(1),
+        }
+    }
+
+    pub fn associate(
+        &self,
+        conn: Connection,
+        address: String,
+    ) -> Result<calibox_core::udp::Association> {
+        let session = self.next_session.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel(64);
+        let mut pending = self.pending.lock().unwrap();
+        ensure!(conn.close_reason().is_none(), "HY2 UDP connection closed");
+        ensure!(
+            pending.len() < MAX_ASSOCIATIONS,
+            "HY2 UDP session limit reached"
+        );
+        ensure!(!pending.contains_key(&session), "HY2 UDP session busy");
+        pending.insert(session, tx);
+        Ok(Box::new(Association {
+            pending: self.pending.clone(),
+            session,
+            conn,
+            address,
+            rx,
+            packet_id: 0,
+        }))
+    }
+}
+
+struct Association {
+    pending: Arc<Pending>,
+    session: u32,
+    conn: Connection,
+    address: String,
+    rx: mpsc::Receiver<Vec<u8>>,
+    packet_id: u16,
+}
+
+impl Drop for Association {
+    fn drop(&mut self) {
+        self.pending.lock().unwrap().remove(&self.session);
+    }
+}
+
+#[async_trait::async_trait]
+impl calibox_core::udp::Datagram for Association {
+    async fn send(&mut self, payload: Vec<u8>) -> Result<()> {
+        self.packet_id = self.packet_id.wrapping_add(1).max(1);
+        Packet {
+            session: self.session,
+            address: self.address.clone(),
+            payload,
+        }
+        .send(&self.conn, self.packet_id)
+        .await
+    }
+
+    async fn recv(&mut self) -> Result<Vec<u8>> {
+        self.rx.recv().await.context("HY2 UDP connection closed")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reassembles_out_of_order_and_discards_duplicates() -> Result<()> {
+        let mut rx = Receiver::default();
+        let mut frame = vec![0, 0, 0, 9, 0, 1, 1, 2];
+        wire::put_field(&mut frame, b"host.invalid:53");
+        frame.extend_from_slice(b"two");
+        assert!(rx.decode(&frame).await?.is_none());
+        assert!(rx.decode(&frame).await?.is_none());
+        frame[6] = 2;
+        assert!(rx.decode(&frame).await.is_err());
+        frame[6] = 0;
+        frame.truncate(frame.len() - 3);
+        frame.extend_from_slice(b"one");
+        let packet = rx.decode(&frame).await?.unwrap();
+        assert_eq!(packet.session, 9);
+        assert_eq!(packet.payload, b"onetwo");
+        assert!(rx.partial.is_empty());
+        Ok(())
+    }
+}

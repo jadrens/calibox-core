@@ -1,0 +1,31 @@
+[package]
+name = "calibox-tun"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+calibox-core = { path = "../core" }
+etherparse = "0.21.1"
+futures-util = { version = "0.3", features = ["sink"] }
+ipnet = "2"
+netstack-smoltcp = "0.2.5"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
+tracing = "0.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+serde_json = "1"
+socket2 = { version = "0.6", features = ["all"] }
+rtnetlink = "0.20"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
+tun-rs = { version = "2.8", default-features = false, features = ["async_tokio"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+async-trait = "0.1"
+serde_json = "1"

@@ -1,0 +1,664 @@
+//! VLESS with dirtls splice and automatic REALITY/Vision fallback.
+#![forbid(unsafe_code)]
+mod config;
+#[cfg(test)]
+mod direct_tests;
+mod guard;
+mod hello;
+mod splice;
+mod tokens;
+mod transport;
+#[cfg(test)]
+mod upgrade_tests;
+mod vision;
+mod vless;
+mod xudp;
+
+use anyhow::{Result, ensure};
+use calibox_core::{Flow, Handler, Stream};
+use calibox_reality::{
+    RealityClientConfig, RealityClientConnection, RealityServerConfig, RealityServerConnection,
+    fingerprint::Fingerprint,
+};
+use config::Id;
+pub use config::{Inbound, Proxy};
+use transport::Connection;
+use vision::Seed;
+
+use splice::Identity;
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt, copy_bidirectional, duplex},
+    net::{TcpListener, TcpStream},
+    time::timeout,
+};
+use x25519_dalek::{PublicKey, StaticSecret};
+
+#[derive(Clone)]
+pub struct Outbound {
+    server: String,
+    port: u16,
+    public: PublicKey,
+    identity: Arc<Identity>,
+    id: Id,
+    reality: RealityClientConfig,
+    seed: Seed,
+    udp: bool,
+    tfo: bool,
+    udp443: bool,
+    hybrid: bool,
+    fingerprint: Option<Fingerprint>,
+    guards: Arc<Guards>,
+    tunnels: Arc<xudp::Pool>,
+}
+const HANDSHAKE: Duration = Duration::from_secs(8);
+const PROBE: Duration = Duration::from_secs(10);
+
+/// Splice history shared by all flows of one outbound.
+pub(crate) struct Guards {
+    /// Origins that answered without TLS 1.3.
+    legacy: guard::Cache,
+    /// Origins that stayed silent or broke right after the ServerHello.
+    skip: guard::Cache,
+    breaker: guard::Breaker,
+}
+impl Default for Guards {
+    fn default() -> Self {
+        Self {
+            legacy: guard::Cache::new(Duration::from_secs(600), Duration::from_secs(600)),
+            skip: guard::Cache::new(Duration::from_secs(30), Duration::from_secs(600)),
+            breaker: guard::Breaker::default(),
+        }
+    }
+}
+async fn record(input: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
+    let mut buf = vec![0; 5];
+    input.read_exact(&mut buf).await?;
+    let n = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+    ensure!(
+        buf[0] == 22 && buf[1] == 3 && (1..=4).contains(&buf[2]) && (1..=16384).contains(&n),
+        "expected TLS handshake"
+    );
+    buf.resize(5 + n, 0);
+    input.read_exact(&mut buf[5..]).await?;
+    Ok(buf)
+}
+
+// A ServerHello may span several records. Forward the original bytes only after
+// confirming the negotiated version.
+async fn server_hello(input: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
+    let mut records = Vec::new();
+    let mut handshake = Vec::new();
+    loop {
+        let fragment = record(input).await?;
+        ensure!(
+            records.len() + fragment.len() <= 16389,
+            "oversized ServerHello"
+        );
+        records.extend_from_slice(&fragment);
+        handshake.extend_from_slice(&fragment[5..]);
+        ensure!(handshake[0] == 2, "expected ServerHello");
+        if handshake.len() < 4 {
+            continue;
+        }
+        let size = u32::from_be_bytes([0, handshake[1], handshake[2], handshake[3]]) as usize;
+        ensure!((38..=16380).contains(&size), "invalid ServerHello size");
+        if let Some(body) = handshake.get(4..4 + size) {
+            hello::check_server_hello(body)?;
+            return Ok(records);
+        }
+    }
+}
+
+async fn relay_tls(
+    client: &mut TcpStream,
+    upstream: &mut Stream,
+    _handler: &dyn Handler,
+) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if let Some(path) = _handler.direct_tcp(upstream)
+        && let Ok(up) = calibox_core::splice::Pipe::new()
+        && let Ok(down) = calibox_core::splice::Pipe::new()
+    {
+        tracing::debug!("dirtls TCP splice");
+        tokio::try_join!(
+            up.copy(client, path.socket, |n| path.meter.upload(n)),
+            down.copy(path.socket, client, |n| path.meter.download(n))
+        )?;
+        return Ok(());
+    }
+    copy_bidirectional(client, upstream).await?;
+    Ok(())
+}
+
+// Keep the prefix across timeouts. Only the ClientHello may be retried, never application data.
+async fn prefix(input: &mut tokio::io::DuplexStream, data: &mut Vec<u8>) -> Result<()> {
+    data.push(input.read_u8().await?);
+    if data[0] != 22 {
+        return Ok(());
+    }
+    while data.len() < 5 {
+        let byte = input.read_u8().await?;
+        data.push(byte);
+    }
+    let n = u16::from_be_bytes([data[3], data[4]]) as usize;
+    if n <= 16384 {
+        let mut rest = input.take(n as u64);
+        rest.read_to_end(data).await?;
+    }
+    Ok(())
+}
+impl Outbound {
+    /// Raw relay after a spliced TLS 1.3 ServerHello. The client's first
+    /// records tell whether the splice produced a working session.
+    async fn spliced(
+        &self,
+        app: tokio::io::DuplexStream,
+        upstream: TcpStream,
+        host: &str,
+        port: u16,
+    ) -> Result<()> {
+        let guards = &self.guards;
+        let mut tracker = guard::Tracker::new(Instant::now());
+        let (mut app_read, mut app_write) = tokio::io::split(app);
+        let (mut up_read, mut up_write) = upstream.into_split();
+        let uplink = async {
+            let mut data = vec![0; 16384];
+            loop {
+                let n = app_read.read(&mut data).await?;
+                if n == 0 {
+                    break;
+                }
+                match tracker.feed(&data[..n]) {
+                    guard::Verdict::Healthy => {
+                        guards.breaker.success();
+                        guards.skip.clear(host, port);
+                    }
+                    guard::Verdict::Failed => {
+                        let now = Instant::now();
+                        guards.breaker.failure(now);
+                        guards.skip.mark_backoff(host, port, now, false);
+                    }
+                    guard::Verdict::Open => {}
+                }
+                up_write.write_all(&data[..n]).await?;
+            }
+            up_write.shutdown().await
+        };
+        let downlink = async {
+            tokio::io::copy(&mut up_read, &mut app_write).await?;
+            app_write.shutdown().await
+        };
+        let result = tokio::try_join!(uplink, downlink);
+        if tracker.early_close(Instant::now()) {
+            guards.skip.mark_early_close(host, port, Instant::now());
+        }
+        result?;
+        Ok(())
+    }
+    async fn dial(&self) -> Result<TcpStream> {
+        let socket =
+            calibox_core::net::connect_with_tfo((self.server.as_str(), self.port), self.tfo)
+                .await?;
+        socket.set_nodelay(true)?;
+        Ok(socket)
+    }
+    async fn fallback(
+        &self,
+        socket: TcpStream,
+        tcp: Option<&Flow>,
+    ) -> Result<transport::Transport> {
+        let conn = Connection::Client(RealityClientConnection::with_fingerprint(
+            self.reality.clone(),
+            self.hybrid,
+            self.fingerprint,
+        )?);
+        let mut stream = conn.handshake(socket).await?;
+        vless::request(&mut stream, self.id, tcp).await?;
+        Ok(stream)
+    }
+    async fn relay(
+        self,
+        mut app: tokio::io::DuplexStream,
+        mut upstream: TcpStream,
+        flow: Flow,
+    ) -> Result<()> {
+        let mut original = Vec::new();
+        // Server-first and plaintext protocols never produce a ClientHello.
+        let wait = if guard::PLAINTEXT.contains(&flow.port)
+            || self
+                .guards
+                .skip
+                .lookup(&flow.host, flow.port, Instant::now())
+                == Some(true)
+        {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(350)
+        };
+        if let Ok(result) = timeout(wait, prefix(&mut app, &mut original)).await {
+            result?;
+        }
+        let (host, port) = (flow.host.as_str(), flow.port);
+        let guards = &self.guards;
+        let now = Instant::now();
+        // A TLS 1.2 origin keeps Vision padding but never direct copy.
+        let legacy = guards.legacy.lookup(host, port, now).is_some();
+        let skip =
+            legacy || guards.skip.lookup(host, port, now).is_some() || guards.breaker.is_open(now);
+        if !skip && let Ok(sealed) = self.identity.mask(&original, host, port, &self.public) {
+            upstream.write_all(&sealed.record).await?;
+            let mut response = Vec::new();
+            let kind = timeout(PROBE, async {
+                let mut data = [0; 4096];
+                loop {
+                    let kind = guard::classify(&response);
+                    if kind != guard::Kind::Incomplete || response.len() > 16389 {
+                        return kind;
+                    }
+                    match upstream.read(&mut data).await {
+                        Ok(n) if n > 0 => response.extend_from_slice(&data[..n]),
+                        _ => return guard::Kind::Incomplete,
+                    }
+                }
+            })
+            .await
+            .unwrap_or(guard::Kind::Incomplete);
+            // The server may answer a TLS 1.2 or retrying origin with its own
+            // ServerHello and continue as REALITY on this connection.
+            let first = response
+                .get(3..5)
+                .map_or(0, |len| 5 + u16::from_be_bytes([len[0], len[1]]) as usize);
+            if kind == guard::Kind::Tls13
+                && response.len() >= first
+                && sealed.upgrade.matches(&response[..first])
+            {
+                let id = sealed.upgrade.vision;
+                let conn = RealityClientConnection::in_place(
+                    &sealed.record,
+                    sealed.ephemeral,
+                    sealed.upgrade,
+                )?;
+                let stream = timeout(
+                    HANDSHAKE,
+                    Connection::Client(conn).resume(upstream, &response),
+                )
+                .await;
+                return match stream {
+                    Ok(Ok(stream)) => {
+                        tracing::debug!("dirtls upgraded in place to REALITY");
+                        guards.breaker.success();
+                        guards.skip.clear(host, port);
+                        // The origin already has the ClientHello.
+                        vless::upgraded(stream, app, id, self.seed, true, &[]).await
+                    }
+                    // Like the fork: start over with a plain REALITY
+                    // connection and the original ClientHello.
+                    _ => {
+                        tracing::debug!("dirtls in-place upgrade failed, using REALITY");
+                        let direct = guards.legacy.lookup(host, port, Instant::now()).is_none();
+                        let upstream = self.dial().await?;
+                        let stream =
+                            timeout(HANDSHAKE, self.fallback(upstream, Some(&flow))).await??;
+                        vless::relay(stream, app, self.id, self.seed, true, direct, &original).await
+                    }
+                };
+            }
+            if kind == guard::Kind::Tls13 {
+                tracing::debug!("dirtls splice negotiated");
+                app.write_all(&response).await?;
+                return self.spliced(app, upstream, host, port).await;
+            }
+            match kind {
+                guard::Kind::Other => guards.legacy.mark(host, port, Instant::now()),
+                // A retry or an alert says nothing about the next attempt.
+                guard::Kind::Retry | guard::Kind::Alert => {}
+                _ => guards
+                    .skip
+                    .mark_backoff(host, port, Instant::now(), response.is_empty()),
+            }
+            tracing::debug!(?kind, "dirtls splice refused, using REALITY");
+            drop(upstream);
+            upstream = self.dial().await?;
+        }
+        let direct = guards.legacy.lookup(host, port, Instant::now()).is_none();
+        let stream = timeout(HANDSHAKE, self.fallback(upstream, Some(&flow))).await??;
+        tracing::debug!("dirtls REALITY fallback negotiated");
+        vless::relay(stream, app, self.id, self.seed, true, direct, &original).await
+    }
+}
+#[async_trait::async_trait]
+impl Handler for Outbound {
+    async fn connect(&self, flow: Flow) -> Result<Stream> {
+        let upstream = self.dial().await?;
+        let (app, transport) = duplex(32768);
+        let node = self.clone();
+        tokio::spawn(async move {
+            if let Err(error) = node.relay(transport, upstream, flow).await {
+                tracing::debug!(%error,"dirtls outbound ended");
+            }
+        });
+        Ok(Box::new(app))
+    }
+    async fn associate(&self, flow: Flow) -> Result<Option<calibox_core::udp::Association>> {
+        ensure!(
+            self.udp && (self.udp443 || flow.port != 443),
+            "VLESS UDP disabled"
+        );
+        Ok(Some(self.tunnels.associate(self, flow).await?))
+    }
+}
+
+pub struct Server {
+    identity: Identity,
+    private: StaticSecret,
+    recent: Mutex<HashMap<[u8; 32], Instant>>,
+    tags: HashMap<[u8; 2], usize>,
+    users: HashMap<Id, (usize, Seed)>,
+    reality: RealityServerConfig,
+    target: String,
+    udp: bool,
+    tfo: bool,
+}
+impl Server {
+    pub async fn bind(&self, address: SocketAddr) -> Result<TcpListener> {
+        if self.tfo {
+            return Ok(calibox_core::net::listen_tfo(address)?);
+        }
+        Ok(TcpListener::bind(address).await?)
+    }
+
+    fn remember(&self, nonce: [u8; 32]) -> Result<()> {
+        let mut recent = self.recent.lock().unwrap();
+        let window = Duration::from_millis(self.reality.max_time_diff.unwrap_or_default())
+            .saturating_mul(2)
+            .saturating_add(Duration::from_secs(2))
+            .max(Duration::from_secs(122));
+        if recent.len() >= 65536 {
+            recent.retain(|_, instant| instant.elapsed() < window);
+        }
+        ensure!(
+            recent.len() < 65536 && recent.get(&nonce).is_none_or(|t| t.elapsed() >= window),
+            "replayed or full"
+        );
+        recent.insert(nonce, Instant::now());
+        Ok(())
+    }
+    async fn reality(&self, bytes: &[u8], client: TcpStream) -> Result<transport::Transport> {
+        let hello = hello::Hello::parse(bytes)?;
+        ensure!(
+            hello.extensions.iter().any(
+                |(kind, data)| *kind == hello::SNI && *data == hello::sni(&self.identity.cover)
+            ),
+            "unexpected REALITY SNI"
+        );
+        let mut conn = RealityServerConnection::new(self.reality.clone())?;
+        conn.validate_client_hello(bytes)?;
+        self.remember(bytes[11..43].try_into()?)?;
+        // Use the configured TLS target only after the REALITY identity has been verified.
+        let mut target = calibox_core::net::connect(self.target.as_str()).await?;
+        target.write_all(bytes).await?;
+        let mut records = vec![server_hello(&mut target).await?.into()];
+        for _ in 0..2 {
+            let mut record = vec![0; 5];
+            target.read_exact(&mut record).await?;
+            let n = u16::from_be_bytes([record[3], record[4]]) as usize;
+            ensure!(
+                (1..=16640).contains(&n) && matches!(record[0], 20 | 23),
+                "invalid target TLS record"
+            );
+            record.resize(5 + n, 0);
+            target.read_exact(&mut record[5..]).await?;
+            let done = record[0] == 23;
+            records.push(record.into());
+            if done {
+                break;
+            }
+        }
+        drop(target);
+        conn.build_server_response(records)?;
+        Connection::Server(conn)
+            .handshake(client)
+            .await
+            .map_err(Into::into)
+    }
+    async fn accept(
+        &self,
+        mut client: TcpStream,
+        source: SocketAddr,
+        inbound: String,
+        handler: Arc<dyn Handler>,
+    ) -> Result<()> {
+        client.set_nodelay(true)?;
+        let bytes = timeout(HANDSHAKE, record(&mut client)).await??;
+        if let Ok(opened) = self.identity.open(&bytes, &self.private, &self.tags) {
+            self.remember(opened.ephemeral)?;
+            let (mut stream, close) = handler
+                .open_tcp(Flow {
+                    user: Some(opened.user),
+                    source,
+                    inbound,
+                    host: opened.host,
+                    port: opened.port,
+                })
+                .await?;
+            let seed = self
+                .users
+                .values()
+                .find(|(user, _)| *user == opened.user)
+                .map(|(_, seed)| seed.clone());
+            return close
+                .run_until_cancelled(async {
+                    let (Some(keys), Some(seed)) = (opened.upgrade, seed) else {
+                        stream.write_all(&opened.original).await?;
+                        let response =
+                            timeout(Duration::from_secs(6), server_hello(&mut stream)).await??;
+                        client.write_all(&response).await?;
+                        return relay_tls(&mut client, &mut stream, handler.as_ref()).await;
+                    };
+                    stream.write_all(&opened.original).await?;
+                    let mut response = Vec::new();
+                    let kind = timeout(Duration::from_secs(6), async {
+                        let mut data = [0; 4096];
+                        loop {
+                            let kind = guard::classify(&response);
+                            if kind != guard::Kind::Incomplete || response.len() > 16389 {
+                                return kind;
+                            }
+                            match stream.read(&mut data).await {
+                                Ok(n) if n > 0 => response.extend_from_slice(&data[..n]),
+                                _ => return guard::Kind::Incomplete,
+                            }
+                        }
+                    })
+                    .await
+                    .unwrap_or(guard::Kind::Incomplete);
+                    match kind {
+                        guard::Kind::Tls13 => {
+                            client.write_all(&response).await?;
+                            relay_tls(&mut client, &mut stream, handler.as_ref()).await
+                        }
+                        // The origin connection and its first bytes are kept:
+                        // the client reads them through REALITY and Vision.
+                        guard::Kind::Retry | guard::Kind::Other => {
+                            let id = keys.vision;
+                            let conn =
+                                RealityServerConnection::in_place(&bytes, opened.ephemeral, keys)?;
+                            let transport =
+                                timeout(HANDSHAKE, Connection::Server(conn).handshake(client))
+                                    .await??;
+                            tracing::debug!("dirtls upgraded in place to REALITY");
+                            vless::upgraded(transport, stream, id, seed, false, &response).await
+                        }
+                        _ => anyhow::bail!("origin sent no usable ServerHello"),
+                    }
+                })
+                .await
+                .unwrap_or(Ok(()));
+        }
+        let mut stream = timeout(HANDSHAKE, self.reality(&bytes, client)).await??;
+        let (id, user, seed, tcp) = timeout(
+            HANDSHAKE,
+            vless::accept(self, &mut stream, source, inbound.clone()),
+        )
+        .await??;
+        match tcp {
+            Some(flow) => {
+                let (upstream, close) = handler.open_tcp(flow).await?;
+                close
+                    .run_until_cancelled(async {
+                        #[cfg(target_os = "linux")]
+                        let mut upstream = upstream;
+                        #[cfg(target_os = "linux")]
+                        if let Some(path) = handler.direct_tcp(&mut upstream)
+                            && let Ok(output) = stream.duplicate_socket()
+                        {
+                            return vless::relay_direct(stream, output, path, id, seed).await;
+                        }
+                        vless::relay(stream, upstream, id, seed, false, true, &[]).await
+                    })
+                    .await
+                    .unwrap_or(Ok(()))
+            }
+            None => {
+                vless::Xudp::new(stream, id, seed, false)
+                    .serve(source, inbound, handler, user)
+                    .await
+            }
+        }
+    }
+    pub async fn serve(
+        self,
+        listener: TcpListener,
+        name: String,
+        handler: Arc<dyn Handler>,
+    ) -> Result<()> {
+        let server = Arc::new(self);
+        let limit = Arc::new(tokio::sync::Semaphore::new(1024));
+        loop {
+            let permit = limit.clone().acquire_owned().await?;
+            let (client, source) = calibox_core::net::accept(&listener).await?;
+            let server = server.clone();
+            let handler = handler.clone();
+            let name = name.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                if let Err(error) = server.accept(client, source, name, handler).await {
+                    tracing::debug!(%error,"dirtls inbound ended");
+                }
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn pair() -> Result<(RealityClientConnection, RealityServerConfig)> {
+        let private = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let name = "test.example".to_string();
+        let short_id = rand::random();
+        let client = RealityClientConnection::new(RealityClientConfig {
+            public_key: PublicKey::from(&private).to_bytes(),
+            server_name: name.clone(),
+            short_id,
+            cipher_suites: vec![],
+        })?;
+        Ok((
+            client,
+            RealityServerConfig {
+                private_key: private.to_bytes(),
+                short_ids: vec![short_id],
+                dest: name,
+                max_time_diff: Some(60000),
+                min_client_version: None,
+                max_client_version: None,
+                cipher_suites: vec![],
+            },
+        ))
+    }
+
+    #[test]
+    fn dirtls_restores_hello_and_rejects_modification() -> Result<()> {
+        let (mut client, server) = pair()?;
+        let private = StaticSecret::from(server.private_key);
+        let mut original = vec![];
+        client.write_tls(&mut original)?;
+        let identity = Identity::new(
+            "relay.example".into(),
+            uuid::Uuid::from_bytes(rand::random()).to_string(),
+            uuid::Uuid::from_bytes(rand::random()).to_string(),
+        )?;
+        let tags = HashMap::from([(identity.user, 0)]);
+        let mut sealed =
+            identity.seal(&original, "test.example", 8443, &PublicKey::from(&private))?;
+        let opened = identity.open(&sealed, &private, &tags)?;
+        assert!(opened.original == original);
+        assert_eq!((opened.host.as_str(), opened.port), ("test.example", 8443));
+        assert!(identity.open(&sealed, &private, &HashMap::new()).is_err());
+        sealed[12] ^= 1;
+        assert!(identity.open(&sealed, &private, &tags).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reality_records_and_vision_survive_fragmented_streams() -> Result<()> {
+        let (client, config) = pair()?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let socket = TcpStream::connect(listener.local_addr()?).await?;
+        let (mut peer, _) = listener.accept().await?;
+        let id: Id = rand::random();
+        let serve = async {
+            let hello = record(&mut peer).await?;
+            let mut wrong = config.clone();
+            wrong.short_ids[0][0] ^= 1;
+            assert!(
+                RealityServerConnection::new(wrong)?
+                    .validate_client_hello(&hello)
+                    .is_err()
+            );
+            let mut server = RealityServerConnection::new(config)?;
+            server.validate_client_hello(&hello)?;
+            server.build_server_response(vec![])?;
+            let stream = Connection::Server(server).handshake(peer).await?;
+            let mut reader = vision::Reader::new(stream, id, false);
+            let mut data = Vec::new();
+            while let Some(chunk) = reader.read().await? {
+                data.extend(chunk);
+            }
+            Ok::<_, anyhow::Error>(data)
+        };
+        let payload = vec![42; 131072];
+        let send = async {
+            let stream = Connection::Client(client).handshake(socket).await?;
+            let mut writer = vision::Writer::new(stream, id, Seed::standard());
+            writer.send(&payload).await?;
+            writer.shutdown().await
+        };
+        let (received, ()) = timeout(HANDSHAKE, async { tokio::try_join!(serve, send) }).await??;
+        assert!(received == payload);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn fragmented_server_hello_requires_tls13() -> Result<()> {
+        let mut handshake = vec![2, 0, 0, 46, 3, 3];
+        handshake.extend([0; 32]);
+        handshake.extend([0, 0x13, 1, 0, 0, 6, 0, 43, 0, 2, 3, 4]);
+        let mut records = Vec::new();
+        for part in handshake.chunks(3) {
+            records.extend([22, 3, 3, 0, part.len() as u8]);
+            records.extend_from_slice(part);
+        }
+        assert_eq!(server_hello(&mut records.as_slice()).await?, records);
+        records.pop();
+        assert!(server_hello(&mut records.as_slice()).await.is_err());
+        records.push(3);
+        assert!(server_hello(&mut records.as_slice()).await.is_err());
+        Ok(())
+    }
+}
