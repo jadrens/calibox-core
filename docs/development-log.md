@@ -146,3 +146,9 @@ TUN 使用逻辑入站名交付 TCP/UDP 流量，53 端口也交给根引擎。H
 - HTTP(S)、SOCKS5、SS、SS2022、HY2 和 VLESS 适配器经 `calibox_transport::Dialer` 连接服务器。SOCKS5 的控制与中继、VLESS 的重拨和 SS 的 UoT 均沿用同一链路。HY2 通过 Quinn 抽象套接字使用上游 UDP 会话。[配置与限制](configuration.md#出站拨号代理)
 
 - 合入 `calibox-core` 主线时同步 `calibox-transport` 导入和 CLI 测试入口，拨号与嗅探共用已验收的引擎接口。
+
+## 2026-12-16 · VLESS REALITY 默认 Chrome 155 指纹
+
+- 将 `crates/reality` 的客户端指纹升级为 uTLS `HelloChrome_155`（`HelloChrome_Auto`，`Chrome 155.0.8059.40` macOS）：在 `signature_algorithms` 增加独立 GREASE 与 ML-DSA（`0x0904`–`0x0906`），携带 28 个 Chrome Root Store `trust_anchors`（`0xca34`）、新版 ALPS（`0x44cd`）及带新 X25519 密钥的 GREASE ECH（`0xfe0d`），保留中间 17 个扩展随机洗牌与首条记录版本 `0x0301`。
+- 移除 `firefox` 指纹预设与极简非浏览器默认握手；`RealityClientConnection::new` 与 `with_hybrid` 默认生成 Chrome 155 ClientHello，`Fingerprint::parse` 仅接受 `chrome`。
+- `crates/dirtls` 出站保留可选字段 `client-fingerprint`，省略时默认使用 `chrome`（Chrome 155），配置 `firefox` 或其他名称在加载阶段拒绝；同步更新配置说明、模块 README 与 Linux 示例模板。

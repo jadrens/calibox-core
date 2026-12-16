@@ -53,7 +53,7 @@ pub struct Outbound {
     tfo: bool,
     udp443: bool,
     hybrid: bool,
-    fingerprint: Option<Fingerprint>,
+    fingerprint: Fingerprint,
     guards: Arc<Guards>,
     tunnels: Arc<xudp::Pool>,
 }

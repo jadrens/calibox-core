@@ -280,3 +280,9 @@ x86-64 双跳吞吐第一轮，16384 个 UDP 包中 32 个未在本批 50 ms 内
 - Linux Rust 1.96.0 下工作区 fmt 检查、check、全目标严格 Clippy 和 test 通过，332 项成功，2 项需隔离网络命名空间与 CAP_NET_ADMIN 的 TPROXY、TUN 测试默认忽略。Rust 1.100 的严格 Clippy 另在既有 `crates/dirtls/src/hello.rs` 触发 `chunks_exact_to_as_chunks`。
 
 - 与 sniffer 和改名版集成后，Linux Rust 1.96 工作区 338 项通过，2 项特权测试跳过。真实进程 DNS 22/22、sniffer 8/8。组合版严格 Clippy 暂缓。
+
+## 2026-12-16 · VLESS REALITY Chrome 155 默认指纹回归
+
+- 对照 `jadrens/Xray-core`（固定 `refraction-networking/utls v1.8.3-0.20261108164504-a13c59ffe98b`，默认与 `chrome` 均为 `utls.HelloChrome_Auto` = `HelloChrome_155`，即 `Chrome 155.0.8059.40` macOS），核对 `crates/reality/src/fingerprint.rs` 输出的套件表、GREASE、ML-DSA 签名算法、`trust_anchors`（`0xca34` 共 28 项）、ALPS（`0x44cd`）、X25519 GREASE ECH（`0xfe0d`）、扩展洗牌与 `0x0301` 记录头。
+- `cargo test -p calibox-reality -p calibox-dirtls --locked`：`calibox-reality` 72 项通过（覆盖 Chrome 155 逐字段与 1955 字节抓包长度校验、默认构造、关闭混合组、服务端及原地升级握手、`firefox` 及其他名称拒绝），`calibox-dirtls` 22 项通过（验证省略 `client-fingerprint` 与显式 `chrome` 均回落发送 Chrome 155 ClientHello，拒绝 `firefox` 及其他非法名称）。
+- Linux Rust 1.100.0 下 `cargo fmt --all -- --check` 通过；`cargo test --workspace --locked` 337 项通过、0 项失败、2 项需隔离网络命名空间与 `CAP_NET_ADMIN` 的 TPROXY/TUN 测试忽略；`cargo clippy -p calibox-reality --all-targets --locked -- -D warnings` 0 警告；`cargo clippy -p calibox-dirtls --all-targets --locked` 仅余未改动 `crates/dirtls/src/hello.rs:109` 既有 `chunks_exact_to_as_chunks` 提示；`cargo run --locked -- --check -c examples/linux.yaml` 与 `examples/android.yaml` 均输出 `configuration valid`。本轮未实测 Go `xtls/reality` 在线对端互通。

@@ -279,7 +279,7 @@ outbounds: []
 #     splice-secret: '<双方共享值>'
 #     tfo: false  # Linux、Android，默认关闭
 #     support-x25519mlkem768: true
-#     # client-fingerprint: chrome  # 或 firefox，省略时使用精简握手
+#     # client-fingerprint: chrome  # 仅支持 chrome，省略时默认使用 Chrome 155 指纹
 #     encryption: none
 #     flow: xtls-rprx-vision-udp443  # 默认允许 UDP/443，改为 xtls-rprx-vision 则拒绝该端口
 #     udp: true

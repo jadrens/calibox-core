@@ -90,8 +90,8 @@ pub struct Proxy {
     /// Offer X25519MLKEM768 ahead of X25519 in the REALITY ClientHello.
     #[serde(default = "enabled", rename = "support-x25519mlkem768")]
     hybrid: bool,
-    /// Browser whose ClientHello the REALITY connection imitates: `chrome`
-    /// or `firefox`. Unset keeps the minimal TLS 1.3 hello.
+    /// Browser whose ClientHello the REALITY connection imitates: only `chrome`
+    /// is supported, and omitting it defaults to `chrome`.
     client_fingerprint: Option<String>,
 }
 
@@ -148,11 +148,10 @@ impl Outbound {
             tfo: c.tfo,
             udp443,
             hybrid: c.hybrid,
-            fingerprint: c
-                .client_fingerprint
-                .as_deref()
-                .map(Fingerprint::parse)
-                .transpose()?,
+            fingerprint: match c.client_fingerprint.as_deref() {
+                Some(name) => Fingerprint::parse(name)?,
+                None => Fingerprint::default(),
+            },
             guards: Arc::default(),
             tunnels: Arc::default(),
         })

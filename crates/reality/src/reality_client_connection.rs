@@ -15,7 +15,7 @@ use super::common::{
 };
 use super::reality_aead::{AeadKey, decrypt_handshake_message};
 use super::reality_auth::{derive_auth_key, encrypt_session_id, perform_ecdh};
-use super::reality_cipher_suite::{CipherSuite, DEFAULT_CIPHER_SUITES};
+use super::reality_cipher_suite::CipherSuite;
 use super::reality_client_verify::{
     extract_certificate_der, extract_certificate_verify_signature, extract_ed25519_public_key,
     verify_certificate_hmac, verify_certificate_verify_signature,
@@ -27,9 +27,7 @@ use super::reality_tls13_keys::{
     compute_finished_verify_data, derive_application_secrets, derive_handshake_keys,
     derive_traffic_keys,
 };
-use super::reality_tls13_messages::{
-    DEFAULT_ALPN_PROTOCOLS, construct_client_hello, construct_finished, write_record_header,
-};
+use super::reality_tls13_messages::{construct_finished, write_record_header};
 use super::reality_util::{
     GROUP_X25519MLKEM768, MLKEM768_CIPHERTEXT_LEN, extract_server_cipher_suite,
     extract_server_key_share, x25519,
@@ -64,7 +62,8 @@ pub struct RealityClientConfig {
     pub short_id: [u8; 8],
     /// Server name for SNI
     pub server_name: String,
-    /// Supported TLS 1.3 cipher suites (empty = use defaults)
+    /// Supported TLS 1.3 cipher suites (unused by browser-fingerprinted ClientHello;
+    /// the fingerprint preset defines the offered cipher suite list)
     pub cipher_suites: Vec<CipherSuite>,
 }
 
@@ -135,59 +134,8 @@ pub struct RealityClientConnection {
 }
 
 impl RealityClientConnection {
-    /// Create a new REALITY client connection and generate ClientHello.
-    ///
-    /// Offers X25519MLKEM768 followed by X25519, the order current
-    /// xtls/reality servers require.
-    pub fn new(config: RealityClientConfig) -> io::Result<Self> {
-        Self::with_hybrid(config, true)
-    }
-
-    /// Continues a handshake whose ClientHello, the splice `masked` record,
-    /// is already on the wire. `ephemeral` is the X25519 private key of the
-    /// splice mask. Feed the ServerHello that matched [`InPlace::matches`]
-    /// and everything after it to [`Self::read_tls`].
-    pub fn in_place(masked: &[u8], ephemeral: [u8; 32], keys: InPlace) -> io::Result<Self> {
-        if masked.len() < 5 + 39 || masked.len() < 5 + 39 + masked[5 + 38] as usize {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "ClientHello too short",
-            ));
-        }
-        let mut conn = Self::with_hybrid(
-            RealityClientConfig {
-                public_key: [9; 32],
-                short_id: [0; 8],
-                server_name: String::new(),
-                cipher_suites: Vec::new(),
-            },
-            false,
-        )?;
-        conn.ciphertext_write_buf.clear();
-        conn.handshake_state = HandshakeState::AwaitingServerHello {
-            client_hello_bytes: masked[5..].to_vec(),
-            client_private_key: ephemeral,
-            auth_key: keys.auth,
-            mlkem: None,
-            in_place: Some(keys),
-        };
-        Ok(conn)
-    }
-
-    /// Like [`Self::new`]. `hybrid: false` offers X25519 only, for servers
-    /// older than the X25519MLKEM768 key share.
-    pub fn with_hybrid(config: RealityClientConfig, hybrid: bool) -> io::Result<Self> {
-        Self::with_fingerprint(config, hybrid, None)
-    }
-
-    /// Like [`Self::with_hybrid`], with the ClientHello of a browser. Without
-    /// a fingerprint the hello is a minimal TLS 1.3 one.
-    pub fn with_fingerprint(
-        config: RealityClientConfig,
-        hybrid: bool,
-        fingerprint: Option<Fingerprint>,
-    ) -> io::Result<Self> {
-        let mut conn = RealityClientConnection {
+    fn empty(config: RealityClientConfig) -> Self {
+        RealityClientConnection {
             config,
             handshake_state: HandshakeState::AwaitingServerHello {
                 client_hello_bytes: Vec::new(),
@@ -210,19 +158,64 @@ impl RealityClientConnection {
             plaintext_write_buf: Vec::new(),
             received_close_notify: false,
             fatal_error: None,
+        }
+    }
+
+    /// Create a new REALITY client connection and generate a Chrome ClientHello.
+    ///
+    /// Offers X25519MLKEM768 followed by X25519, the order current
+    /// xtls/reality servers require.
+    pub fn new(config: RealityClientConfig) -> io::Result<Self> {
+        Self::with_hybrid(config, true)
+    }
+
+    /// Continues a handshake whose ClientHello, the splice `masked` record,
+    /// is already on the wire. `ephemeral` is the X25519 private key of the
+    /// splice mask. Feed the ServerHello that matched [`InPlace::matches`]
+    /// and everything after it to [`Self::read_tls`].
+    pub fn in_place(masked: &[u8], ephemeral: [u8; 32], keys: InPlace) -> io::Result<Self> {
+        if masked.len() < 5 + 39 || masked.len() < 5 + 39 + masked[5 + 38] as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ClientHello too short",
+            ));
+        }
+        let mut conn = Self::empty(RealityClientConfig {
+            public_key: [9; 32],
+            short_id: [0; 8],
+            server_name: String::new(),
+            cipher_suites: Vec::new(),
+        });
+        conn.handshake_state = HandshakeState::AwaitingServerHello {
+            client_hello_bytes: masked[5..].to_vec(),
+            client_private_key: ephemeral,
+            auth_key: keys.auth,
+            mlkem: None,
+            in_place: Some(keys),
         };
+        Ok(conn)
+    }
 
+    /// Like [`Self::new`], emitting the default Chrome ClientHello.
+    /// `hybrid: false` offers X25519 only, for servers older than the
+    /// X25519MLKEM768 key share.
+    pub fn with_hybrid(config: RealityClientConfig, hybrid: bool) -> io::Result<Self> {
+        Self::with_fingerprint(config, hybrid, Fingerprint::default())
+    }
+
+    /// Like [`Self::with_hybrid`], with an explicit browser [`Fingerprint`].
+    pub fn with_fingerprint(
+        config: RealityClientConfig,
+        hybrid: bool,
+        fingerprint: Fingerprint,
+    ) -> io::Result<Self> {
+        let mut conn = Self::empty(config);
         conn.generate_client_hello(hybrid, fingerprint)?;
-
         Ok(conn)
     }
 
     /// Generate and buffer ClientHello
-    fn generate_client_hello(
-        &mut self,
-        hybrid: bool,
-        fingerprint: Option<Fingerprint>,
-    ) -> io::Result<()> {
+    fn generate_client_hello(&mut self, hybrid: bool, fingerprint: Fingerprint) -> io::Result<()> {
         let mut rng = rand::rng();
 
         let mut our_private_bytes = [0u8; 32];
@@ -266,14 +259,6 @@ impl RealityClientConnection {
         let mut session_id_for_hello = [0u8; 32];
         session_id_for_hello[0..16].copy_from_slice(&session_id_plaintext);
 
-        // Build ClientHello with plaintext SessionId first
-        // Use configured cipher suites or defaults if none specified
-        let cipher_suites = if self.config.cipher_suites.is_empty() {
-            DEFAULT_CIPHER_SUITES.to_vec()
-        } else {
-            self.config.cipher_suites.clone()
-        };
-        let cipher_suite_ids: Vec<u16> = cipher_suites.iter().map(|cs| cs.id()).collect();
         let mlkem = hybrid
             .then(|| kem::DecapsulationKey::generate(&kem::ML_KEM_768))
             .transpose()
@@ -284,26 +269,14 @@ impl RealityClientConnection {
             .transpose()
             .map_err(|_| io::Error::other("Failed to encode ML-KEM key"))?;
         let mlkem_public = mlkem_public.as_ref().map(|key| key.as_ref());
-        let mut client_hello = match fingerprint {
-            // A browser's cipher suite list is part of its fingerprint.
-            Some(fingerprint) => fingerprint::client_hello(
-                fingerprint,
-                &client_random,
-                &session_id_for_hello,
-                our_public_key_bytes.as_ref(),
-                &self.config.server_name,
-                mlkem_public,
-            )?,
-            None => construct_client_hello(
-                &client_random,
-                &session_id_for_hello,
-                our_public_key_bytes.as_ref(),
-                &self.config.server_name,
-                &cipher_suite_ids,
-                DEFAULT_ALPN_PROTOCOLS,
-                mlkem_public,
-            )?,
-        };
+        let mut client_hello = fingerprint::client_hello(
+            fingerprint,
+            &client_random,
+            &session_id_for_hello,
+            our_public_key_bytes.as_ref(),
+            &self.config.server_name,
+            mlkem_public,
+        )?;
 
         // Now encrypt the SessionId using the ClientHello with zeroed SessionId as AAD
         // Use slice directly from client_random to avoid copying
@@ -322,10 +295,8 @@ impl RealityClientConnection {
         client_hello[39..71].copy_from_slice(&encrypted_session_id);
 
         let mut record = write_record_header(CONTENT_TYPE_HANDSHAKE, client_hello.len() as u16);
-        if fingerprint.is_some() {
-            // Browsers send the first record as TLS 1.0.
-            record[2] = 1;
-        }
+        // Browsers send the first record as TLS 1.0.
+        record[2] = 1;
         record.extend_from_slice(&client_hello);
         self.ciphertext_write_buf.extend_from_slice(&record);
 
