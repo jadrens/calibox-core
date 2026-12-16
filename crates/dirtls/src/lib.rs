@@ -3,11 +3,15 @@
 mod config;
 #[cfg(test)]
 mod direct_tests;
+mod encryption;
+#[cfg(test)]
+mod encryption_tests;
 mod fallback;
 #[cfg(test)]
 mod fallback_tests;
 mod guard;
 mod hello;
+mod mlkem_seed;
 mod proxy_protocol;
 mod splice;
 mod tokens;
@@ -58,6 +62,7 @@ pub struct Outbound {
     udp443: bool,
     hybrid: bool,
     fingerprint: Option<Fingerprint>,
+    encryption: Option<Arc<encryption::ClientInstance>>,
     guards: Arc<Guards>,
     tunnels: Arc<xudp::Pool>,
 }
@@ -221,13 +226,18 @@ impl Outbound {
         socket.set_nodelay(true)?;
         Ok(Box::new(socket))
     }
-    async fn fallback(&self, socket: Stream, tcp: Option<&Flow>) -> Result<transport::Transport> {
+    async fn fallback(&self, socket: Stream, tcp: Option<&Flow>) -> Result<vless::VlessStream> {
         let conn = Connection::Client(RealityClientConnection::with_fingerprint(
             self.reality.clone(),
             self.hybrid,
             self.fingerprint,
         )?);
-        let mut stream = conn.resume(socket, &[]).await?;
+        let stream = conn.resume(socket, &[]).await?;
+        let mut stream = if let Some(enc) = &self.encryption {
+            vless::VlessStream::Encrypted(Box::new(enc.handshake(stream).await?))
+        } else {
+            vless::VlessStream::plain(stream)
+        };
         vless::request(&mut stream, self.id, tcp).await?;
         Ok(stream)
     }
@@ -238,8 +248,9 @@ impl Outbound {
         flow: Flow,
     ) -> Result<()> {
         let mut original = Vec::new();
-        // Server-first and plaintext protocols never produce a ClientHello.
-        let wait = if guard::PLAINTEXT.contains(&flow.port)
+        // Server-first, plaintext, and VLESS-encrypted connections skip the dirtls splice probe.
+        let wait = if self.encryption.is_some()
+            || guard::PLAINTEXT.contains(&flow.port)
             || self
                 .guards
                 .skip
@@ -250,7 +261,9 @@ impl Outbound {
         } else {
             Duration::from_millis(350)
         };
-        if let Ok(result) = timeout(wait, prefix(&mut app, &mut original)).await {
+        if !wait.is_zero()
+            && let Ok(result) = timeout(wait, prefix(&mut app, &mut original)).await
+        {
             result?;
         }
         let (host, port) = (flow.host.as_str(), flow.port);
@@ -258,8 +271,10 @@ impl Outbound {
         let now = Instant::now();
         // A TLS 1.2 origin keeps Vision padding but never direct copy.
         let legacy = guards.legacy.lookup(host, port, now).is_some();
-        let skip =
-            legacy || guards.skip.lookup(host, port, now).is_some() || guards.breaker.is_open(now);
+        let skip = self.encryption.is_some()
+            || legacy
+            || guards.skip.lookup(host, port, now).is_some()
+            || guards.breaker.is_open(now);
         if !skip && let Ok(sealed) = self.identity.mask(&original, host, port, &self.public) {
             upstream.write_all(&sealed.record).await?;
             let mut response = Vec::new();
@@ -335,7 +350,8 @@ impl Outbound {
             drop(upstream);
             upstream = self.dial().await?;
         }
-        let direct = guards.legacy.lookup(host, port, Instant::now()).is_none();
+        let direct =
+            self.encryption.is_none() && guards.legacy.lookup(host, port, Instant::now()).is_none();
         let stream = timeout(HANDSHAKE, self.fallback(upstream, Some(&flow))).await??;
         tracing::debug!("dirtls REALITY fallback negotiated");
         vless::relay(stream, app, self.id, self.seed, true, direct, &original).await
@@ -376,6 +392,7 @@ pub struct Server {
     fallbacks: Vec<fallback::FallbackRule>,
     limit_fallback_upload: Option<fallback::RateLimit>,
     limit_fallback_download: Option<fallback::RateLimit>,
+    decryption: Option<Arc<encryption::ServerInstance>>,
     udp: bool,
     tfo: bool,
 }
@@ -524,12 +541,14 @@ impl Server {
             return Ok(());
         }
         if is_tls_record {
-            if let Ok(opened) = self.identity.open_with_covers(
-                &bytes,
-                &self.private,
-                &self.tags,
-                &self.server_names,
-            ) && self.remember(opened.ephemeral).is_ok()
+            if self.decryption.is_none()
+                && let Ok(opened) = self.identity.open_with_covers(
+                    &bytes,
+                    &self.private,
+                    &self.tags,
+                    &self.server_names,
+                )
+                && self.remember(opened.ephemeral).is_ok()
             {
                 let (mut stream, close) = handler
                     .open_tcp(Flow {
@@ -601,11 +620,17 @@ impl Server {
 
             match self.validate_reality(&bytes) {
                 Ok((conn, matched_sni)) => {
-                    let mut stream = timeout(
+                    let stream = timeout(
                         HANDSHAKE,
                         self.finish_reality(conn, &bytes, client, source, local),
                     )
                     .await??;
+                    let mut stream = if let Some(dec) = &self.decryption {
+                        let enc = timeout(HANDSHAKE, dec.handshake(stream, None)).await??;
+                        vless::VlessStream::Encrypted(Box::new(enc))
+                    } else {
+                        vless::VlessStream::plain(stream)
+                    };
                     return match timeout(
                         HANDSHAKE,
                         vless::accept(self, &mut stream, source, inbound.clone()),
@@ -617,16 +642,43 @@ impl Server {
                             let (upstream, close) = handler.open_tcp(flow).await?;
                             close
                                 .run_until_cancelled(async {
-                                    #[cfg(target_os = "linux")]
-                                    let mut upstream = upstream;
-                                    #[cfg(target_os = "linux")]
-                                    if let Some(path) = handler.direct_tcp(&mut upstream)
-                                        && let Ok(output) = stream.duplicate_socket()
-                                    {
-                                        return vless::relay_direct(stream, output, path, id, seed)
-                                            .await;
+                                    match stream {
+                                        vless::VlessStream::Plain(plain) => {
+                                            #[cfg(target_os = "linux")]
+                                            let mut upstream = upstream;
+                                            #[cfg(target_os = "linux")]
+                                            if let Some(path) = handler.direct_tcp(&mut upstream)
+                                                && let Ok(output) = plain.duplicate_socket()
+                                            {
+                                                return vless::relay_direct(
+                                                    *plain, output, path, id, seed,
+                                                )
+                                                .await;
+                                            }
+                                            vless::relay(
+                                                vless::VlessStream::Plain(plain),
+                                                upstream,
+                                                id,
+                                                seed,
+                                                false,
+                                                true,
+                                                &[],
+                                            )
+                                            .await
+                                        }
+                                        encrypted @ vless::VlessStream::Encrypted(_) => {
+                                            vless::relay(
+                                                encrypted,
+                                                upstream,
+                                                id,
+                                                seed,
+                                                false,
+                                                false,
+                                                &[],
+                                            )
+                                            .await
+                                        }
                                     }
-                                    vless::relay(stream, upstream, id, seed, false, true, &[]).await
                                 })
                                 .await
                                 .unwrap_or(Ok(()))

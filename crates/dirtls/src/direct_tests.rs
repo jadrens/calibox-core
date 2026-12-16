@@ -144,7 +144,7 @@ async fn session(cipher: u16, tls13: bool, direct: bool) -> Result<(bool, bool)>
     server.flush().await?;
     let hello = client_hello();
     let c = tokio::spawn(vless::relay(
-        client,
+        vless::VlessStream::plain(client),
         app_side,
         id,
         Seed::standard(),
@@ -153,7 +153,7 @@ async fn session(cipher: u16, tls13: bool, direct: bool) -> Result<(bool, bool)>
         &[],
     ));
     let s = tokio::spawn(vless::relay(
-        server,
+        vless::VlessStream::plain(server),
         origin_side,
         id,
         Seed::standard(),
@@ -411,7 +411,12 @@ async fn xudp_matches_xray_frames() -> Result<()> {
         host: "dns.example".into(),
         port: 53,
     };
-    let mut xudp = vless::Xudp::new(client, id, Seed::standard(), true);
+    let mut xudp = vless::Xudp::new(
+        vless::VlessStream::plain(client),
+        id,
+        Seed::standard(),
+        true,
+    );
     let target = vless::address(&flow)?;
     xudp.send_to(&target, b"one".to_vec(), Some([5; 8])).await?;
     xudp.send_to(&target, b"two".to_vec(), Some([5; 8])).await?;

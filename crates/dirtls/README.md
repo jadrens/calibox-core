@@ -15,8 +15,8 @@ security:
 ## 配置
 
 - 两端都需要 `server-name`、`splice-secret` 和 `security`。`udp` 默认开启。节点密钥和用户身份由部署者单独配置。
-- 出站配置 `server`、`port`、`public-key`、`uuid`，可填 `short-id`。`encryption` 仅允许 `none`。`flow` 默认 `xtls-rprx-vision-udp443`，显式选择 `xtls-rprx-vision` 会拒绝 UDP/443。
-- 入站配置 `listen`、`private-key` 和 `target`（`host:port`、本地端口或 Unix 套接字路径）。入站伪装域名可填 `server-name` 或非空 `server-names` 数组。使用单个 `uuid` 或非空 `users` 数组。每项需要 `uuid`，可在 `security.config.vision-seed` 整体覆盖节点默认值。入站 `flow` 允许 `xtls-rprx-vision`，`decryption` 允许 `none`。
+- 出站配置 `server`、`port`、`public-key`、`uuid`，可填 `short-id`。`encryption` 默认 `none`，支持 Xray v26 的 VLESS 后量子加密字符串 `mlkem768x25519plus.<native|xorpub|random>.<1rtt|0rtt>[.<padding>...].<公钥...>`（Base64 RawURL 编码的 32 字节 X25519 公钥或 1184 字节 ML-KEM-768 封装密钥，支持多密钥级联）。`flow` 默认 `xtls-rprx-vision-udp443`，显式选择 `xtls-rprx-vision` 会拒绝 UDP/443。
+- 入站配置 `listen`、`private-key` 和 `target`（`host:port`、本地端口或 Unix 套接字路径）。入站伪装域名可填 `server-name` 或非空 `server-names` 数组。使用单个 `uuid` 或非空 `users` 数组。每项需要 `uuid`，可在 `security.config.vision-seed` 整体覆盖节点默认值。入站 `flow` 允许 `xtls-rprx-vision`，`decryption` 默认 `none`，支持 `mlkem768x25519plus.<native|xorpub|random>.<Ns|from-tos>[.<padding>...].<私钥...>`（Base64 RawURL 编码的 32 字节 X25519 私钥或 64 字节 FIPS 203 ML-KEM-768 seed）。启用 `encryption`/`decryption` 时自动绕过 dirtls 原始拼接与 Linux 内核直通 `splice(2)`，在 REALITY 传输层之上完成加密握手后再进行 VLESS/Vision/XUDP 转发。
 - 入站支持未授权流量透明回落：任何未通过 dirtls 拼接与 REALITY 认证的连接（含非 TLS 明文探测、SNI 不匹配、shortId/身份校验失败、重放等）均保留已读首包字节并原样透明转发到 `target`（或 `fallbacks` 中按 `name` 精确匹配的项）。
 - 入站可选 `xver`（`0` 关闭、`1` PROXY protocol v1、`2` PROXY protocol v2，默认 `0`），同时作用于未授权流量回落和 REALITY 认证通过后向 `target` 借证书模板时的建连。
 - 入站可选 `fallbacks` 数组，每项支持 `name`（SNI）、`alpn`、`path`（须以 `/` 开头）、`dest`（`host:port`、本地端口或 Unix 套接字路径）和 `xver`（`0`/`1`/`2`，默认 `0`）；覆盖按 SNI 分流的 TLS 回落及 REALITY 握手后非合法 VLESS 首包的回落。

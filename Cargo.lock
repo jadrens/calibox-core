@@ -459,12 +459,16 @@ name = "calibox-dirtls"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "aes-gcm",
  "anyhow",
  "async-trait",
+ "aws-lc-rs",
  "base64 0.22.1",
+ "blake3",
  "bytes",
  "calibox-reality",
  "calibox-transport",
+ "chacha20poly1305",
  "ctr",
  "hkdf",
  "hmac",
