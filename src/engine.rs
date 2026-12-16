@@ -564,6 +564,158 @@ impl Handler for Engine {
             .await?;
         Ok((stream, close))
     }
+    #[cfg(target_os = "linux")]
+    async fn relay_tcp(
+        &self,
+        mut client: tokio::net::TcpStream,
+        mut flow: Flow,
+        reply: calibox_transport::TcpReply<'_>,
+    ) -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+
+        let account = match self.account(&flow) {
+            Ok(acc) => acc.cloned(),
+            Err(error) => {
+                if !reply.err.is_empty() {
+                    let _ = client.write_all(reply.err).await;
+                }
+                return Err(error);
+            }
+        };
+        if account.is_some() || self.dns.intercepts(flow.port) {
+            let (mut upstream, close) = match self.open_tcp(flow).await {
+                Ok(session) => session,
+                Err(error) => {
+                    if !reply.err.is_empty() {
+                        let _ = client.write_all(reply.err).await;
+                    }
+                    return Err(error);
+                }
+            };
+            if !reply.ok.is_empty() {
+                client.write_all(reply.ok).await?;
+            }
+            close
+                .run_until_cancelled(tokio::io::copy_bidirectional(&mut client, &mut upstream))
+                .await
+                .transpose()?;
+            return Ok(());
+        }
+        let dispatcher = self.dispatcher();
+        let pre = match dispatcher.prepare(&flow).await {
+            Ok(pre) => pre,
+            Err(error) => {
+                if !reply.err.is_empty() {
+                    let _ = client.write_all(reply.err).await;
+                }
+                return Err(error);
+            }
+        };
+        let close = self.stats.retired.child_token();
+        let mut reply_sent = false;
+        let (prefix, sniffed) = if self.routing.read().sniffing
+            && let Some(plan) = self.sniffer.tcp_plan(
+                flow.source,
+                pre.original.map(|s| s.ip()),
+                &pre.restored_host,
+                flow.port,
+                pre.is_fake_ip,
+            ) {
+            if !reply.ok.is_empty() {
+                client.write_all(reply.ok).await?;
+                reply_sent = true;
+            }
+            crate::sniff::sniff_tcp_prefix(&mut client, &self.sniffer, &plan).await?
+        } else {
+            (Vec::new(), None)
+        };
+        let decision = match dispatcher.dispatch(&mut flow, pre, "tcp", sniffed).await {
+            Ok(decision) => decision,
+            Err(error) => {
+                if !reply_sent && !reply.err.is_empty() {
+                    let _ = client.write_all(reply.err).await;
+                }
+                return Err(error);
+            }
+        };
+        let pending_reply = if reply_sent {
+            calibox_transport::TcpReply::default()
+        } else {
+            reply
+        };
+        let is_direct = decision.chains[0] == "DIRECT";
+        let node = self.nodes[&decision.chains[0]].clone();
+        let meter = self
+            .stats
+            .open_with_token(flow.clone(), decision, "tcp", close.clone());
+
+        // Fast path 1: outbound directly takes ownership of the kernel TcpStream (e.g. dirtls).
+        let maybe_client = close
+            .run_until_cancelled(node.relay_direct_tcp(
+                client,
+                flow.clone(),
+                &prefix,
+                pending_reply,
+                Some(&meter),
+            ))
+            .await;
+        let Some(res) = maybe_client else {
+            return Ok(());
+        };
+        let Some(mut client) = res? else {
+            return Ok(());
+        };
+
+        // Fast path 2: DIRECT outbound — bidirectional Linux splice(2) between raw TcpStreams.
+        let mut upstream = match timeout(Duration::from_secs(15), node.connect(flow)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => {
+                if !pending_reply.err.is_empty() {
+                    let _ = client.write_all(pending_reply.err).await;
+                }
+                return Err(error);
+            }
+            Err(error) => {
+                if !pending_reply.err.is_empty() {
+                    let _ = client.write_all(pending_reply.err).await;
+                }
+                return Err(error.into());
+            }
+        };
+        if !pending_reply.ok.is_empty() {
+            client.write_all(pending_reply.ok).await?;
+        }
+        if !prefix.is_empty() {
+            upstream.write_all(&prefix).await?;
+            meter.upload(prefix.len());
+        }
+        if is_direct
+            && let Some(raw_up) = (upstream.as_mut() as &mut dyn std::any::Any)
+                .downcast_mut::<tokio::net::TcpStream>()
+            && let Ok(up) = calibox_transport::splice::Pipe::new()
+            && let Ok(down) = calibox_transport::splice::Pipe::new()
+        {
+            tracing::debug!("client DIRECT TCP splice");
+            close
+                .run_until_cancelled(async {
+                    tokio::try_join!(
+                        up.copy(&client, raw_up, |n| meter.upload(n)),
+                        down.copy(raw_up, &client, |n| meter.download(n))
+                    )
+                })
+                .await
+                .transpose()?;
+            return Ok(());
+        }
+
+        // Fallback: user-space copy_bidirectional with stats meter.
+        let mut tracked = crate::stats::Stats::wrap_with_meter(upstream, meter);
+        close
+            .run_until_cancelled(tokio::io::copy_bidirectional(&mut client, &mut tracked))
+            .await
+            .transpose()?;
+        Ok(())
+    }
     async fn associate(&self, flow: Flow) -> Result<Option<calibox_transport::udp::Association>> {
         self.associate_udp(flow, None).await
     }

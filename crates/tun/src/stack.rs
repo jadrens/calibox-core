@@ -195,6 +195,23 @@ impl Dispatcher {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn tcp_direct(
+        &self,
+        _slot: OwnedSemaphorePermit,
+        client: tokio::net::TcpStream,
+        source: SocketAddr,
+        target: SocketAddr,
+    ) -> Result<()> {
+        self.handler
+            .relay_tcp(
+                client,
+                self.flow(source, target),
+                calibox_transport::TcpReply::default(),
+            )
+            .await
+    }
+
     fn udp(
         &self,
         sessions: &mut calibox_transport::udp::Sessions<Endpoints>,

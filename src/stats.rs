@@ -179,6 +179,11 @@ impl Stats {
         self.open_with_token(flow, route, network, self.retired.child_token())
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn wrap_with_meter(stream: Stream, meter: Meter) -> Stream {
+        Box::new(Tracked { stream, meter })
+    }
+
     pub fn open_with_token(
         self: &Arc<Self>,
         flow: Flow,

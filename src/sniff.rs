@@ -16,6 +16,36 @@ use tokio::time::{Instant, Sleep};
 
 const MAX_SNIFF_BUF: usize = 16384;
 
+/// Read initial bytes directly from a raw TCP socket to run TCP sniffing
+/// without wrapping the socket in a user-space buffering stream.
+#[cfg(target_os = "linux")]
+pub(crate) async fn sniff_tcp_prefix(
+    client: &mut tokio::net::TcpStream,
+    sniffer: &calibox_sniffer::Sniffer,
+    plan: &TcpPlan,
+) -> Result<(Vec<u8>, Option<SniffResult>)> {
+    use tokio::io::AsyncReadExt;
+
+    let mut buf = Vec::new();
+    let deadline = Instant::now() + sniffer.timeout();
+    let mut chunk = [0u8; 4096];
+    while buf.len() < MAX_SNIFF_BUF {
+        let cap = (MAX_SNIFF_BUF - buf.len()).min(chunk.len());
+        let read = match tokio::time::timeout_at(deadline, client.read(&mut chunk[..cap])).await {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(n)) => n,
+            Ok(Err(err)) => return Err(err.into()),
+        };
+        buf.extend_from_slice(&chunk[..read]);
+        match sniffer.sniff_tcp(*plan, &buf) {
+            SniffStatus::Matched(res) => return Ok((buf, Some(res))),
+            SniffStatus::NotMatched => return Ok((buf, None)),
+            SniffStatus::NeedMore => {}
+        }
+    }
+    Ok((buf, None))
+}
+
 type ConnectFut = Pin<Box<dyn Future<Output = Result<Stream>> + Send>>;
 
 pub(crate) struct SniffingTcpStream {
