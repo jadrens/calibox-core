@@ -18,3 +18,11 @@
 - 验证命令与结果：扩展后的 `udp_fullcone_shares_endpoint_and_preserves_third_party_reply_peer` 在修复前失败（第二目标外部端口不同），修复后通过。`cargo test -p calibox-hy2 -p calibox-transport -p calibox-dns` 通过（dns 30+9，hy2 35+8+17，transport 3）；`cargo fmt --all -- --check`、`git diff --check` 通过；`cargo clippy -p calibox-hy2 --all-targets` 0 警告，根程序 `cargo check` 通过。
 - 局限：未跑全工作区测试；未与官方 Hysteria 2 对端互通；`GET /configs` 的 `dns` 未列出 `proxy-server-nameserver`，未改；进程级解析器在进程退出前不清除。
 - 交接：`/home/ubuntu/calibox-hy2-integrated.bundle`（`fix/hy2-integration ^9bac650 ^d42f21e`）交 2c12c71c 做最终整合、推送与分支清理。未推送，未开 PR。
+
+## 2026-12-16T20:40+08:00
+
+- 目标与分工：2c12c71c 复核 `223918a` 指出共享会话后各关联的 `packet_id` 各自从 0 起，对端按 `(session, packet_id)` 重组分片，两个目标的大包会互相冲突。本轮只改 `crates/hy2/src/udp.rs` 与本日志；主线开发/调试日志和 DNS 修复由 2c12c71c 负责。
+- 改动及原因：出站 `Route::Shared` 持有该会话的 `Arc<AtomicU16>`，并入会话的关联共用它取号（跳过 0）；独立会话各有自己的计数器。会话归属逻辑移入 `Table::attach` 以便单测，行为不变。入站 `crates/hy2/src/server.rs` 未改：回包已由每连接一个 `packet_id` 在同一 select 分支内串行发送，跨会话也不重复。
+- 验证命令与结果：新增 `udp::tests::flows_sharing_a_session_share_packet_ids`（同会话交替取号为 1、2、3，独立会话从 1 起，回绕跳过 0）。`cargo test -p calibox-hy2` 通过（单元 36，loopback 8，protocol 17）；`cargo fmt --all -- --check`、`git diff --check`、`cargo clippy -p calibox-hy2 --all-targets` 0 警告。
+- 局限：冲突需要分片交错或丢失才出现，未做端到端复现，只有取号单测和既有 Fullcone 回环测试。
+- 交接：`/home/ubuntu/calibox-hy2-fragments.bundle`（`fix/hy2-integration ^223918a`）。未推送，未开 PR。
