@@ -160,7 +160,7 @@ impl Config {
         cfg.dns.normalize();
         let base = path.parent().unwrap_or(Path::new("."));
         cfg.data_dir = Some(base.join(cfg.data_dir.unwrap_or_else(|| PathBuf::from("."))));
-        cfg.dns.cache.database = cfg.dns.cache.database.map(|db| base.join(db));
+        cfg.dns.resolve_paths(base);
         for node in cfg
             .inbounds
             .iter_mut()
