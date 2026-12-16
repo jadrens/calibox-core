@@ -1,10 +1,19 @@
-use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    io,
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    task::{Context as TaskContext, Poll},
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
+use bytes::{Buf, Bytes};
 use calibox_transport::{Flow, Handler};
 use quinn::{AsyncUdpSocket, Endpoint, Runtime};
 use tokio::{
-    io::{copy_bidirectional, join},
+    io::{AsyncRead, AsyncWrite, ReadBuf, copy_bidirectional, join},
     sync::mpsc,
     task::JoinSet,
     time::timeout,
@@ -110,6 +119,54 @@ async fn run(
     }
 }
 
+struct PrefixedIo<T> {
+    prefix: Bytes,
+    inner: T,
+}
+
+impl<T> PrefixedIo<T> {
+    fn new(prefix: Vec<u8>, inner: T) -> Self {
+        Self {
+            prefix: Bytes::from(prefix),
+            inner,
+        }
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for PrefixedIo<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.prefix.is_empty() && buf.remaining() > 0 {
+            let n = self.prefix.len().min(buf.remaining());
+            buf.put_slice(&self.prefix[..n]);
+            self.prefix.advance(n);
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for PrefixedIo<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 async fn connection(
     incoming: quinn::Incoming,
     name: String,
@@ -118,9 +175,9 @@ async fn connection(
 ) -> Result<()> {
     let (config, site, tuning) = &*shared;
     let conn = if config.enable_zero_rtt {
-        // Serve early data as it arrives instead of after the client's
-        // Finished. A resumption ticket is single use, so a replayed first
-        // flight is not accepted as early data again.
+        // Accept early data before the client finishes the TLS handshake.
+        // Uses rustls's default stateless Ticketer without server-side
+        // single-use replay rejection, matching Xray's 0-RTT baseline.
         match incoming.accept()?.into_0rtt() {
             Ok((conn, _)) => conn,
             Err(connecting) => timeout(TIMEOUT, connecting).await??,
@@ -129,9 +186,8 @@ async fn connection(
         timeout(TIMEOUT, incoming).await??
     };
     tuning.apply(&conn);
-    let (_http, udp_enabled, user) = auth::server(&conn, config, site).await?;
+    let (_http, udp_enabled, user, early_streams) = auth::server(&conn, config, site).await?;
     let mut receiver = udp::Receiver::default();
-    let mut packet_id = 0u16;
     let conn_id: u32 = rand::random();
     let udp_idle = if config.udp_idle_timeout != 0 {
         Duration::from_secs(config.udp_idle_timeout)
@@ -141,7 +197,46 @@ async fn connection(
     let mut udp_sessions: HashMap<u32, mpsc::Sender<(Flow, String, Vec<u8>)>> = HashMap::new();
     let mut udp_tasks = JoinSet::new();
     let (reply_tx, mut reply_rx) = mpsc::channel::<(u32, String, Vec<u8>)>(256);
+    if udp_enabled {
+        let send_conn = conn.clone();
+        udp_tasks.spawn(async move {
+            let mut packet_id = 0u16;
+            while let Some((session, address, payload)) = reply_rx.recv().await {
+                packet_id = packet_id.wrapping_add(1).max(1);
+                let packet = udp::Packet {
+                    session,
+                    address,
+                    payload,
+                };
+                if !matches!(
+                    timeout(TIMEOUT, packet.send(&send_conn, packet_id)).await,
+                    Ok(Ok(()))
+                ) {
+                    tracing::debug!("HY2 UDP send failed");
+                    if send_conn.close_reason().is_some() {
+                        break;
+                    }
+                }
+            }
+        });
+    } else {
+        drop(reply_rx);
+    }
     let mut tasks = JoinSet::new();
+    for early in early_streams {
+        if tasks.len() >= MAX_REQUESTS {
+            tracing::debug!("HY2 request limit reached for 0-RTT early stream");
+            break;
+        }
+        let source = conn.remote_address();
+        tasks.spawn(relay(
+            PrefixedIo::new(early.prefix, join(early.recv, early.send)),
+            source,
+            name.clone(),
+            user,
+            handler.clone(),
+        ));
+    }
     loop {
         tokio::select! {
             Some(result) = tasks.join_next(), if !tasks.is_empty() => {
@@ -206,20 +301,17 @@ async fn connection(
                             }
                             (address, reply) = sessions.recv() => {
                                 deadline.as_mut().reset(tokio::time::Instant::now() + udp_idle);
-                                if reply_tx.send((session_id, address, reply)).await.is_err() {
-                                    break;
+                                match reply_tx.try_send((session_id, address, reply)) {
+                                    Ok(()) => {}
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        tracing::debug!("HY2 UDP reply queue full, dropping datagram");
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => break,
                                 }
                             }
                         }
                     }
                 });
-            }
-            Some((session, address, payload)) = reply_rx.recv(), if udp_enabled => {
-                packet_id = packet_id.wrapping_add(1).max(1);
-                let packet = udp::Packet { session, address, payload };
-                if !matches!(timeout(TIMEOUT, packet.send(&conn, packet_id)).await, Ok(Ok(()))) {
-                    tracing::debug!("HY2 UDP send failed");
-                }
             }
         }
     }

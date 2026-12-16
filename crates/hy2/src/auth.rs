@@ -5,6 +5,8 @@ use quinn::Connection;
 use subtle::ConstantTimeEq;
 
 use tokio::{
+    io::AsyncReadExt,
+    sync::{mpsc, watch},
     task::JoinSet,
     time::{sleep, timeout},
 };
@@ -12,11 +14,12 @@ use tokio::{
 use crate::{
     Inbound, TIMEOUT,
     brutal::{Policy, RX},
+    dispatch::{DispatchConn, ServerBidi, convert_connection_error},
     masquerade::Site,
 };
 
 pub type Sender = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
-type Server = h3::server::Connection<h3_quinn::Connection, Bytes>;
+pub type Server = h3::server::Connection<DispatchConn, Bytes>;
 
 const SUCCESS: u16 = 233;
 const PADDING: &str = "hysteria-padding";
@@ -106,24 +109,121 @@ pub async fn client(
 
 /// How many masquerade requests one connection may have in flight.
 const MAX_SITE_REQUESTS: usize = 32;
+/// How many 0-RTT early streams may wait ahead of `/auth` on one connection.
+const MAX_EARLY_PENDING: usize = 64;
+
+pub struct EarlyStream {
+    pub send: quinn::SendStream,
+    pub recv: quinn::RecvStream,
+    pub prefix: Vec<u8>,
+}
+
+enum PeekOutcome {
+    Early(EarlyStream),
+    Http(Box<ServerBidi<Bytes>>),
+}
+
+async fn peek_leading_varint(recv: &mut quinn::RecvStream, prefix: &mut Vec<u8>) -> Option<u64> {
+    let first = recv.read_u8().await.ok()?;
+    prefix.push(first);
+    let width = 1usize << (first >> 6);
+    let mut raw = [0u8; 8];
+    raw[8 - width] = first & 0x3f;
+    for offset in 1..width {
+        let byte = recv.read_u8().await.ok()?;
+        prefix.push(byte);
+        raw[8 - width + offset] = byte;
+    }
+    Some(u64::from_be_bytes(raw))
+}
+
+async fn peek_stream(
+    send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    mut authed: watch::Receiver<bool>,
+) -> PeekOutcome {
+    let mut prefix = Vec::new();
+    let deadline = sleep(TIMEOUT);
+    tokio::pin!(deadline);
+    if *authed.borrow() {
+        return PeekOutcome::Early(EarlyStream { send, recv, prefix });
+    }
+    tokio::select! {
+        biased;
+        res = authed.changed() => {
+            if res.is_ok() && *authed.borrow() {
+                PeekOutcome::Early(EarlyStream { send, recv, prefix })
+            } else {
+                PeekOutcome::Http(Box::new(ServerBidi::new(send, recv, Bytes::from(prefix))))
+            }
+        }
+        _ = &mut deadline => {
+            PeekOutcome::Http(Box::new(ServerBidi::new(send, recv, Bytes::from(prefix))))
+        }
+        frame = peek_leading_varint(&mut recv, &mut prefix) => {
+            if frame == Some(u64::from(crate::wire::TCP_REQUEST)) {
+                PeekOutcome::Early(EarlyStream { send, recv, prefix })
+            } else {
+                PeekOutcome::Http(Box::new(ServerBidi::new(send, recv, Bytes::from(prefix))))
+            }
+        }
+    }
+}
 
 // Keep the HTTP/3 control streams alive, but give subsequent bidirectional
 // streams directly to the HY2 frame reader once authentication succeeds.
-// Until then the connection is an ordinary HTTP/3 one, closed after
-// `TIMEOUT` without a request in flight.
+// With `enable-zero-rtt`, non-HTTP/3 `0x401` TCP streams arriving before `/auth`
+// are held until `/auth` succeeds and handed back to `server` with their prefix.
 pub async fn server(
     conn: &Connection,
     config: &Inbound,
     site: &Site,
-) -> Result<(Server, bool, usize)> {
+) -> Result<(Server, bool, usize, Vec<EarlyStream>)> {
+    let (h3_bi_tx, h3_bi_rx) = mpsc::channel(MAX_EARLY_PENDING);
     let mut server: Server = h3::server::builder()
         .max_field_section_size(MAX_HEADERS)
         .send_grease(false)
-        .build(h3_quinn::Connection::new(conn.clone()))
+        .build(DispatchConn::new(conn.clone(), h3_bi_rx))
         .await?;
     let mut requests = JoinSet::new();
+    let mut peek_tasks = JoinSet::new();
+    let mut early_tcp = Vec::new();
+    let (authed_tx, authed_rx) = watch::channel(false);
+    let mut accept_closed = false;
     loop {
         let resolver = tokio::select! {
+            accepted = conn.accept_bi(), if !accept_closed && peek_tasks.len() + early_tcp.len() < MAX_EARLY_PENDING => {
+                match accepted {
+                    Ok((send, recv)) => {
+                        if !config.enable_zero_rtt {
+                            let _ = h3_bi_tx.send(Ok(ServerBidi::new(send, recv, Bytes::new()))).await;
+                        } else {
+                            let rx = authed_rx.clone();
+                            peek_tasks.spawn(peek_stream(send, recv, rx));
+                        }
+                    }
+                    Err(err) => {
+                        accept_closed = true;
+                        let _ = h3_bi_tx.send(Err(convert_connection_error(err))).await;
+                    }
+                }
+                continue;
+            }
+            Some(result) = peek_tasks.join_next(), if !peek_tasks.is_empty() => {
+                if let Ok(outcome) = result {
+                    match outcome {
+                        PeekOutcome::Early(stream) => {
+                            if early_tcp.len() < MAX_EARLY_PENDING {
+                                early_tcp.push(stream);
+                            }
+                        }
+                        PeekOutcome::Http(bidi) => {
+                            let _ = h3_bi_tx.send(Ok(*bidi)).await;
+                        }
+                    }
+                }
+                continue;
+            }
             resolver = server.accept(), if requests.len() < MAX_SITE_REQUESTS => resolver?,
             Some(_) = requests.join_next(), if !requests.is_empty() => continue,
             _ = sleep(TIMEOUT), if requests.is_empty() => {
@@ -192,7 +292,15 @@ pub async fn server(
             .body(())?;
         stream.send_response(response).await?;
         stream.finish().await?;
-        return Ok((server, udp, user));
+        let _ = authed_tx.send(true);
+        while let Some(res) = peek_tasks.join_next().await {
+            if let Ok(PeekOutcome::Early(early)) = res
+                && early_tcp.len() < MAX_EARLY_PENDING
+            {
+                early_tcp.push(early);
+            }
+        }
+        return Ok((server, udp, user, early_tcp));
     }
     anyhow::bail!("HTTP/3 closed before HY2 authentication")
 }

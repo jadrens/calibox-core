@@ -48,6 +48,8 @@ pub fn server(config: &Inbound) -> Result<quinn::ServerConfig> {
             .with_single_cert(certs, key)?;
     tls.alpn_protocols = vec![b"h3".to_vec()];
     if config.enable_zero_rtt {
+        // Uses rustls's default stateless Ticketer without single-use anti-replay tracking,
+        // matching Xray's 0-RTT baseline.
         tls.max_early_data_size = u32::MAX;
     }
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));

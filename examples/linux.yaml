@@ -38,13 +38,6 @@ api:
 # 单账号入出站将原认证字段替换为 user: alice 或 user: {id: 7}。
 # 多用户入站可使用 users: [{user: {name: alice}}]，与单 user、auth 互斥。
 
-# 更新源只从启动配置读取，Geo 两项成对设置。每个 sha256 填入 64 位十六进制摘要。
-# updates:
-#   core: {url: 'https://updates.example.org/calibox-core', sha256: '<核心摘要>'}
-#   geoip: {url: 'https://updates.example.org/GeoIP.dat', sha256: '<IP 数据摘要>'}
-#   geosite: {url: 'https://updates.example.org/GeoSite.dat', sha256: '<域名数据摘要>'}
-#   ui: {url: 'https://updates.example.org/ui.zip', sha256: '<面板摘要>'}
-
 # ── 入站 ──
 inbounds:
   - name: local-http
@@ -57,48 +50,48 @@ inbounds:
     listen: '127.0.0.1:17891'  # 支持 TCP 和 UDP ASSOCIATE
     # auth: { username: '<用户名>', password: '<口令>' }
 
-  # - name: local-mixed
-  #   type: mixed  # 一个 TCP 端口接受 HTTP CONNECT、HTTP 和 SOCKS5
-  #   listen: '127.0.0.1:17897'
-  #   # user: alice  # 或使用 HTTP/SOCKS5 的 auth 写法
-  # - name: local-tproxy  # Linux，由管理员配置策略路由与 TPROXY 规则
-  #   type: tproxy
-  #   listen: '127.0.0.1:17899'
-  #   tcp: true  # TCP、UDP 至少启用一项
-  #   udp: true
-  #   max-udp-sessions: 2048  # 正整数
-  #   endpoint-independent-nat: false
+  - name: local-mixed
+    type: mixed  # 一个 TCP 端口接受 HTTP CONNECT、HTTP 和 SOCKS5
+    listen: '127.0.0.1:17897'
+    # user: alice  # 或使用 HTTP/SOCKS5 的 auth 写法
+  - name: local-tproxy  # Linux，由管理员配置策略路由与 TPROXY 规则
+    type: tproxy
+    listen: '127.0.0.1:17899'
+    tcp: true  # TCP、UDP 至少启用一项
+    udp: true
+    max-udp-sessions: 2048  # 正整数
+    endpoint-independent-nat: false
 
   # HTTPS 需要证书链和对应的 PEM 私钥。只有 HTTPS 使用下列 tls 结构。
-  # - name: local-https
-  #   type: https
-  #   listen: '127.0.0.1:17892'
-  #   auth: { username: '<用户名>', password: '<口令>' }
-  #   tls:
-  #     cert: ./certs/fullchain.pem
-  #     key: ./certs/key.pem
+  - name: local-https
+    type: https
+    listen: '127.0.0.1:17892'
+    auth: { username: '<用户名>', password: '<口令>' }
+    tls:
+      cert: ./certs/fullchain.pem
+      key: ./certs/key.pem
 
   # SS 和 SS2022 均可同时启用。每个端口只选一种 cipher。
-  # - name: local-ss
-  #   type: ss
-  #   listen: '127.0.0.1:17895'
-  #   cipher: aes-128-gcm  # 或 aes-256-gcm、chacha20-ietf-poly1305
-  #   password: '<非空口令>'
-  #   udp: true  # 默认 true，false 只监听 TCP
-  #   tfo: false  # SS 和 SS2022 的两端都支持。入站 udp 开启时也能接收 UoT。
-  #   # 下列 plugin 和 plugin-opts 成对选一组，默认无插件。
-  #   # plugin: obfs
-  #   # plugin-opts: {mode: http, host: cover.example.org}  # mode 也可填 tls
-  #   # plugin: v2ray-plugin
-  #   # plugin-opts: {mode: websocket, host: ws.example.org, path: /ws, tls: true, certificate: ./certs/site.pem, private-key: ./certs/site.key}
-  #   # plugin: shadow-tls
-  #   # plugin-opts: {version: 3, host: cover.example.org, handshake-server: 'cover.example.org:443', password: '<插件口令>', strict-mode: false}  # 或 version: 2
-  # - name: local-ss2022
-  #   type: ss2022
-  #   listen: '127.0.0.1:17896'
-  #   cipher: 2022-blake3-aes-128-gcm  # 16 字节，另两种 32 字节算法见出站
-  #   password: '<单个 Base64 密钥>'
-  #   udp: true
+  - name: local-ss
+    type: ss
+    listen: '127.0.0.1:17895'
+    cipher: aes-128-gcm  # 或 aes-256-gcm、chacha20-ietf-poly1305
+    password: '<非空口令>'
+    udp: true  # 默认 true，false 只监听 TCP
+    tfo: false  # SS 和 SS2022 的两端都支持。入站 udp 开启时也能接收 UoT。
+    # 下列 plugin 和 plugin-opts 成对选一组，默认无插件。
+    # plugin: obfs
+    # plugin-opts: {mode: http, host: cover.example.org}  # mode 也可填 tls
+    # plugin: v2ray-plugin
+    # plugin-opts: {mode: websocket, host: ws.example.org, path: /ws, tls: true, certificate: ./certs/site.pem, private-key: ./certs/site.key}
+    # plugin: shadow-tls
+    # plugin-opts: {version: 3, host: cover.example.org, handshake-server: 'cover.example.org:443', password: '<插件口令>', strict-mode: false}  # 或 version: 2
+  - name: local-ss2022
+    type: ss2022
+    listen: '127.0.0.1:17896'
+    cipher: 2022-blake3-aes-128-gcm  # 16 字节，另两种 32 字节算法见出站
+    password: '<单个 Base64 密钥>'
+    udp: true
 
   # HY2。认证和证书分别选择一种写法。
   # - name: local-hy2

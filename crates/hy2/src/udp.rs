@@ -62,6 +62,7 @@ impl Packet {
 struct PartialPacket {
     address: String,
     created: Instant,
+    seq: u64,
     fragments: Vec<Option<Vec<u8>>>,
     size: usize,
     remaining: u8,
@@ -70,6 +71,7 @@ struct PartialPacket {
 #[derive(Default)]
 pub struct Receiver {
     partial: HashMap<(u32, u16), PartialPacket>,
+    next_seq: u64,
 }
 
 impl Receiver {
@@ -104,15 +106,26 @@ impl Receiver {
         ensure!(index < count as usize, "invalid HY2 fragment number");
         let key = (session, packet_id);
         self.partial.retain(|_, p| p.created.elapsed() < TIMEOUT);
-        if self.partial.len() >= MAX_PARTIAL && !self.partial.contains_key(&key) {
-            return Ok(None);
+        if self.partial.len() >= MAX_PARTIAL
+            && !self.partial.contains_key(&key)
+            && let Some(oldest) = self
+                .partial
+                .iter()
+                .min_by_key(|(_, p)| (p.created, p.seq))
+                .map(|(k, _)| *k)
+        {
+            self.partial.remove(&oldest);
         }
-        let partial = self.partial.entry(key).or_insert_with(|| PartialPacket {
-            address: address.clone(),
-            created: Instant::now(),
-            fragments: vec![None; count as usize],
-            size: 0,
-            remaining: count,
+        let partial = self.partial.entry(key).or_insert_with(|| {
+            self.next_seq = self.next_seq.wrapping_add(1);
+            PartialPacket {
+                address: address.clone(),
+                created: Instant::now(),
+                seq: self.next_seq,
+                fragments: vec![None; count as usize],
+                size: 0,
+                remaining: count,
+            }
         });
         ensure!(
             partial.address == address && partial.fragments.len() == count as usize,
@@ -434,6 +447,45 @@ mod tests {
         assert_eq!(packet.session, 9);
         assert_eq!(packet.payload, b"onetwo");
         assert!(rx.partial.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fragment_table_evicts_oldest_when_full() -> Result<()> {
+        let mut rx = Receiver::default();
+        for pid in 1..=(MAX_PARTIAL as u16) {
+            let mut frame = Vec::new();
+            frame.extend_from_slice(&1u32.to_be_bytes());
+            frame.extend_from_slice(&pid.to_be_bytes());
+            frame.extend_from_slice(&[0, 2]);
+            wire::put_field(&mut frame, b"host.invalid:53");
+            frame.extend_from_slice(b"part1");
+            assert!(rx.decode(&frame).await?.is_none());
+        }
+        assert_eq!(rx.partial.len(), MAX_PARTIAL);
+
+        // A 65th incomplete packet evicts the oldest entry (pid = 1) rather than being dropped.
+        let new_pid = (MAX_PARTIAL as u16) + 1;
+        let mut f0 = Vec::new();
+        f0.extend_from_slice(&1u32.to_be_bytes());
+        f0.extend_from_slice(&new_pid.to_be_bytes());
+        f0.extend_from_slice(&[0, 2]);
+        wire::put_field(&mut f0, b"host.invalid:53");
+        f0.extend_from_slice(b"alpha");
+        assert!(rx.decode(&f0).await?.is_none());
+        assert_eq!(rx.partial.len(), MAX_PARTIAL);
+        assert!(!rx.partial.contains_key(&(1, 1)));
+
+        // Completing the 65th packet succeeds and frees its slot.
+        let mut f1 = Vec::new();
+        f1.extend_from_slice(&1u32.to_be_bytes());
+        f1.extend_from_slice(&new_pid.to_be_bytes());
+        f1.extend_from_slice(&[1, 2]);
+        wire::put_field(&mut f1, b"host.invalid:53");
+        f1.extend_from_slice(b"beta");
+        let packet = rx.decode(&f1).await?.unwrap();
+        assert_eq!(packet.payload, b"alphabeta");
+        assert_eq!(rx.partial.len(), MAX_PARTIAL - 1);
         Ok(())
     }
 }

@@ -41,9 +41,9 @@ const POOL_IDLE_TTL: Duration = Duration::from_secs(30);
 /// Chunk size for streaming static files.
 const FILE_CHUNK: usize = 64 * 1024;
 
-pub type Stream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
-type Sender = h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
-type Receiver = h3::server::RequestStream<h3_quinn::RecvStream, Bytes>;
+pub type Stream = h3::server::RequestStream<crate::dispatch::ServerBidi<Bytes>, Bytes>;
+type Sender = h3::server::RequestStream<crate::dispatch::ServerSend<Bytes>, Bytes>;
+type Receiver = h3::server::RequestStream<crate::dispatch::ServerRecv, Bytes>;
 
 pub enum Site {
     Fixed(Masquerade),

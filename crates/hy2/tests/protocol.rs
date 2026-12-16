@@ -734,7 +734,7 @@ struct Browser {
 }
 
 impl Browser {
-    async fn open(fixture: &Fixture) -> Result<Self> {
+    async fn connect_raw(fixture: &Fixture) -> Result<(quinn::Endpoint, quinn::Connection)> {
         use rustls::pki_types::{CertificateDer, pem::PemObject};
         let mut roots = rustls::RootCertStore::empty();
         roots.add(CertificateDer::from_pem_file(fixture.cert())?)?;
@@ -750,6 +750,11 @@ impl Browser {
         let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
         let server = SocketAddr::from(([127, 0, 0, 1], fixture.port));
         let conn = endpoint.connect_with(config, server, "localhost")?.await?;
+        Ok((endpoint, conn))
+    }
+
+    async fn open(fixture: &Fixture) -> Result<Self> {
+        let (endpoint, conn) = Self::connect_raw(fixture).await?;
         let (mut driver, sender) = h3::client::new(h3_quinn::Connection::new(conn)).await?;
         tokio::spawn(async move { driver.wait_idle().await });
         Ok(Self {
@@ -1327,5 +1332,88 @@ async fn client_resolves_server_domain_via_transport_resolver() -> Result<()> {
     .with_resolver(Some(resolver));
     echo(&outbound, b"resolved-via-hook").await?;
     assert!(calls.load(Ordering::SeqCst) >= 1);
+    Ok(())
+}
+
+async fn read_varint(recv: &mut quinn::RecvStream) -> Result<u64> {
+    let first = recv.read_u8().await?;
+    let width = 1usize << (first >> 6);
+    let mut raw = [0u8; 8];
+    raw[8 - width] = first & 0x3f;
+    recv.read_exact(&mut raw[9 - width..]).await?;
+    Ok(u64::from_be_bytes(raw))
+}
+
+#[tokio::test]
+async fn zero_rtt_out_of_order_early_tcp_stream_before_auth_succeeds() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let (seen, _server) = fixture.serve(fixture.inbound(json!({"enable-zero-rtt": true}))?);
+
+    // 1. Authenticated connection where a `0x401` TCP stream arrives BEFORE `POST /auth`.
+    let (endpoint, conn) = Browser::connect_raw(&fixture).await?;
+    let (mut early_send, mut early_recv) = conn.open_bi().await?;
+    let target = b"echo.invalid:443";
+    let mut frame = vec![0x44, 0x01, target.len() as u8];
+    frame.extend_from_slice(target);
+    frame.push(0); // 0-byte padding
+    early_send.write_all(&frame).await?;
+    early_send.write_all(b"early-before-auth").await?;
+    early_send.finish()?;
+
+    // Ensure the server accepts and holds the `0x401` stream before `/auth` is sent.
+    sleep(Duration::from_millis(80)).await;
+
+    let (mut driver, mut sender) = h3::client::builder()
+        .send_grease(false)
+        .build::<_, _, Bytes>(h3_quinn::Connection::new(conn.clone()))
+        .await?;
+    tokio::spawn(async move { driver.wait_idle().await });
+    let auth_req = http::Request::post("https://hysteria/auth")
+        .header("hysteria-auth", &fixture.password)
+        .header("hysteria-cc-rx", "0")
+        .body(())?;
+    let mut auth_stream = sender.send_request(auth_req).await?;
+    auth_stream.finish().await?;
+    let resp = timeout(Duration::from_secs(3), auth_stream.recv_response()).await??;
+    assert_eq!(resp.status().as_u16(), 233);
+
+    // Read HY2 TCP response status/message/padding then echoed early payload.
+    assert_eq!(
+        timeout(Duration::from_secs(3), early_recv.read_u8()).await??,
+        0
+    );
+    let msg_len = read_varint(&mut early_recv).await? as usize;
+    early_recv.read_exact(&mut vec![0u8; msg_len]).await?;
+    let pad_len = read_varint(&mut early_recv).await? as usize;
+    early_recv.read_exact(&mut vec![0u8; pad_len]).await?;
+    let echo = timeout(Duration::from_secs(3), early_recv.read_to_end(1024)).await??;
+    assert_eq!(echo, b"early-before-auth");
+    assert_eq!(seen.connects.load(Ordering::SeqCst), 1);
+    drop((sender, endpoint));
+
+    // 2. Unauthenticated connection with an early `0x401` stream must NEVER dispatch to target.
+    let (endpoint2, conn2) = Browser::connect_raw(&fixture).await?;
+    let (mut early2_send, _early2_recv) = conn2.open_bi().await?;
+    early2_send.write_all(&frame).await?;
+    early2_send.write_all(b"unauth").await?;
+    early2_send.finish()?;
+    sleep(Duration::from_millis(40)).await;
+    let (mut driver2, mut sender2) = h3::client::builder()
+        .send_grease(false)
+        .build::<_, _, Bytes>(h3_quinn::Connection::new(conn2.clone()))
+        .await?;
+    tokio::spawn(async move { driver2.wait_idle().await });
+    let bad_req = http::Request::post("https://hysteria/auth")
+        .header("hysteria-auth", "wrong-password")
+        .body(())?;
+    let mut bad_stream = sender2.send_request(bad_req).await?;
+    bad_stream.finish().await?;
+    let bad_resp = timeout(Duration::from_secs(3), bad_stream.recv_response()).await??;
+    assert_eq!(bad_resp.status().as_u16(), 404);
+    conn2.close(0u32.into(), b"done");
+    drop((sender2, endpoint2));
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(seen.connects.load(Ordering::SeqCst), 1);
+
     Ok(())
 }

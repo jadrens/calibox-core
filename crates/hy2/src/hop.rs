@@ -2,7 +2,7 @@
 //! sends each datagram to the current port of the configured set. The server
 //! can listen on extra ports itself instead of relying on a DNAT rule.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fmt,
     io::{self, IoSliceMut},
     net::SocketAddr,
@@ -27,6 +27,8 @@ pub const MIN_INTERVAL: u64 = 5;
 /// Sockets one inbound may open for its own hop ports.
 pub const MAX_LISTEN_PORTS: usize = 256;
 const MAX_ROUTES: usize = 16384;
+const ROUTE_IDLE_TTL: Duration = Duration::from_secs(180);
+const ROUTE_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const DRAIN_GRACE: Duration = Duration::from_secs(5);
 const MAX_DRAINING: usize = 2;
 
@@ -288,13 +290,122 @@ impl AsyncUdpSocket for Client {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct RouteEntry {
+    index: usize,
+    last_seen: Instant,
+    seq: u64,
+}
+
+#[derive(Debug)]
+struct RouteTable {
+    entries: HashMap<SocketAddr, RouteEntry>,
+    order: VecDeque<(SocketAddr, u64)>,
+    seq: u64,
+    capacity: usize,
+    ttl: Duration,
+}
+
+impl Default for RouteTable {
+    fn default() -> Self {
+        Self::with_limits(MAX_ROUTES, ROUTE_IDLE_TTL)
+    }
+}
+
+impl RouteTable {
+    fn with_limits(capacity: usize, ttl: Duration) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            seq: 0,
+            capacity: capacity.max(1),
+            ttl,
+        }
+    }
+
+    fn get(&self, addr: &SocketAddr, now: Instant) -> Option<usize> {
+        let entry = self.entries.get(addr)?;
+        if now.saturating_duration_since(entry.last_seen) <= self.ttl {
+            Some(entry.index)
+        } else {
+            None
+        }
+    }
+
+    fn pop_expired_front(&mut self, now: Instant) {
+        while let Some(&(addr, seq)) = self.order.front() {
+            let Some(&entry) = self.entries.get(&addr) else {
+                self.order.pop_front();
+                continue;
+            };
+            if entry.seq != seq {
+                self.order.pop_front();
+                continue;
+            }
+            if now.saturating_duration_since(entry.last_seen) > self.ttl {
+                self.order.pop_front();
+                self.entries.remove(&addr);
+                continue;
+            }
+            break;
+        }
+    }
+
+    fn record(&mut self, addr: SocketAddr, index: usize, now: Instant) {
+        if let Some(entry) = self.entries.get(&addr)
+            && entry.index == index
+            && now.saturating_duration_since(entry.last_seen) < ROUTE_REFRESH_INTERVAL
+        {
+            return;
+        }
+
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        if let Some(entry) = self.entries.get_mut(&addr) {
+            entry.index = index;
+            entry.last_seen = now;
+            entry.seq = seq;
+            self.order.push_back((addr, seq));
+        } else {
+            self.pop_expired_front(now);
+            while self.entries.len() >= self.capacity {
+                let Some((old_addr, old_seq)) = self.order.pop_front() else {
+                    break;
+                };
+                if self
+                    .entries
+                    .get(&old_addr)
+                    .is_some_and(|e| e.seq == old_seq)
+                {
+                    self.entries.remove(&old_addr);
+                }
+            }
+            self.entries.insert(
+                addr,
+                RouteEntry {
+                    index,
+                    last_seen: now,
+                    seq,
+                },
+            );
+            self.order.push_back((addr, seq));
+        }
+
+        if self.order.len() > self.capacity.saturating_mul(4) {
+            let entries = &self.entries;
+            self.order
+                .retain(|(a, s)| entries.get(a).is_some_and(|e| e.seq == *s));
+        }
+    }
+}
+
 /// Server side: several sockets behind one endpoint. A reply leaves through
 /// the socket that last heard from that client, which is the only port a
 /// client-side NAT lets back in.
 #[derive(Debug)]
 pub struct Listener {
     sockets: Vec<Arc<dyn AsyncUdpSocket>>,
-    routes: Mutex<HashMap<SocketAddr, usize>>,
+    routes: Mutex<RouteTable>,
     next: AtomicUsize,
 }
 
@@ -340,8 +451,7 @@ impl AsyncUdpSocket for Listener {
             .routes
             .lock()
             .unwrap()
-            .get(&transmit.destination)
-            .copied()
+            .get(&transmit.destination, Instant::now())
             .unwrap_or(0);
         self.sockets[index].try_send(transmit)
     }
@@ -360,14 +470,10 @@ impl AsyncUdpSocket for Listener {
                 Poll::Pending => {}
                 Poll::Ready(Ok(count)) => {
                     self.next.store(index + 1, Ordering::Relaxed);
+                    let now = Instant::now();
                     let mut routes = self.routes.lock().unwrap();
                     for meta in &meta[..count] {
-                        if routes.get(&meta.addr) != Some(&index) {
-                            if routes.len() >= MAX_ROUTES {
-                                routes.clear();
-                            }
-                            routes.insert(meta.addr, index);
-                        }
+                        routes.record(meta.addr, index, now);
                     }
                     return Poll::Ready(Ok(count));
                 }
@@ -508,5 +614,38 @@ mod tests {
         assert_eq!(&recv_buf[..meta[0].len], b"late-reply");
         assert_eq!(meta[0].addr, server);
         Ok(())
+    }
+
+    #[test]
+    fn route_table_evicts_lru_and_expires_idle_without_clearing_active() {
+        let ttl = Duration::from_secs(60);
+        let mut table = RouteTable::with_limits(4, ttl);
+        let t0 = Instant::now();
+        let peer = |port: u16| SocketAddr::from(([192, 0, 2, 10], port));
+
+        for i in 1..=4u16 {
+            table.record(peer(i), i as usize, t0);
+        }
+        // Refresh peer(1) after ROUTE_REFRESH_INTERVAL so peer(2) becomes the LRU entry.
+        let t1 = t0 + Duration::from_secs(2);
+        table.record(peer(1), 1, t1);
+
+        // Inserting peer(5) and peer(6) evicts peer(2) then peer(3) without wiping peer(1) or peer(4).
+        table.record(peer(5), 5, t1);
+        table.record(peer(6), 6, t1);
+        assert_eq!(table.entries.len(), 4);
+        assert_eq!(table.get(&peer(1), t1), Some(1));
+        assert_eq!(table.get(&peer(2), t1), None);
+        assert_eq!(table.get(&peer(3), t1), None);
+        assert_eq!(table.get(&peer(4), t1), Some(4));
+        assert_eq!(table.get(&peer(5), t1), Some(5));
+        assert_eq!(table.get(&peer(6), t1), Some(6));
+
+        // After TTL passes for stale entries, expired entries are evicted without discarding newly added active ones.
+        let t_exp = t1 + ttl + Duration::from_secs(1);
+        assert_eq!(table.get(&peer(1), t_exp), None);
+        table.record(peer(7), 7, t_exp);
+        assert_eq!(table.entries.len(), 1);
+        assert_eq!(table.get(&peer(7), t_exp), Some(7));
     }
 }

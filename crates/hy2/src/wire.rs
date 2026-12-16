@@ -5,7 +5,7 @@ use bytes::BufMut;
 use calibox_transport::Flow;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-const TCP_REQUEST: u16 = 0x401;
+pub const TCP_REQUEST: u16 = 0x401;
 const MAX_FIELD: usize = 2048;
 const MAX_PADDING: usize = 4096;
 
