@@ -106,8 +106,8 @@ with tempfile.TemporaryDirectory() as workspace:
         print(f"TUN stack={stack} enable={enable} dns-hijack={hijack} ipv6={ipv6}", flush=True)
         config.write_text(f"""inbounds:
   - {{ name: local, type: socks5, listen: '127.0.0.1:17890' }}
-config:
-  external-controller: 127.0.0.1:19090
+api:
+  listen: 127.0.0.1:19090
 dns:
   enable: {str(enable).lower()}
   mode: fake-ip

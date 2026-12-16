@@ -127,8 +127,8 @@ async fn exercise() -> Result<()> {
         r#"inbounds:
   - {{name: app, type: socks5, listen: '{listener}'}}
 dns: {{listen: '{resolver}'}}
-config:
-  external-controller: '{controller}'
+api:
+  listen: '{controller}'
 outbounds:
   - {{name: a, type: socks5, server: 127.0.0.1, port: {}}}
   - {{name: b, type: socks5, server: 127.0.0.1, port: {}}}
@@ -236,8 +236,8 @@ dns:
   proxy-server-nameserver: ['https://127.0.0.1:8443/private/dns-query']
   listen: '{resolver}'
   cache: {{database: leases.db}}
-config:
-  external-controller: '{controller}'
+api:
+  listen: '{controller}'
 route:
   - MATCH,REJECT
 "#

@@ -26,6 +26,9 @@ fn only_canonical_fields_and_protocols_are_accepted() {
         "data-dir",
         "external-controller",
         "secret",
+        "ui",
+        "external-ui",
+        "listen",
         "mode",
         "find-process-mode",
         "updates",
@@ -39,7 +42,14 @@ fn only_canonical_fields_and_protocols_are_accepted() {
             json!(true)
         } else if matches!(
             key,
-            "data-dir" | "external-controller" | "secret" | "mode" | "find-process-mode"
+            "data-dir"
+                | "external-controller"
+                | "secret"
+                | "ui"
+                | "external-ui"
+                | "listen"
+                | "mode"
+                | "find-process-mode"
         ) {
             json!("x")
         } else {
@@ -47,13 +57,23 @@ fn only_canonical_fields_and_protocols_are_accepted() {
         };
         assert!(!check(&config), "{key}");
     }
-    let mut valid_cfg_block = base.clone();
-    valid_cfg_block["config"] = json!({
+    let mut valid_blocks = base.clone();
+    valid_blocks["config"] = json!({
         "mode": "rule",
         "persist-runtime-config": false,
         "save-test-history": false
     });
-    assert!(check(&valid_cfg_block));
+    valid_blocks["api"] = json!({
+        "listen": "127.0.0.1:19090",
+        "secret": "test-secret",
+        "ui": "./ui"
+    });
+    assert!(check(&valid_blocks));
+    for key in ["external-controller", "secret", "ui"] {
+        let mut bad_cfg = base.clone();
+        bad_cfg["config"] = json!({ key: "x" });
+        assert!(!check(&bad_cfg), "config.{key}");
+    }
     let mut config = base;
     config["outbounds"] = json!([{"name":"test","type":"https","server":"localhost","port":443,"tls":{"server-name":"localhost"}}]);
     assert!(check(&config));

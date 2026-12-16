@@ -237,7 +237,7 @@ def udp_stats():
         'inbounds': [dict(name='app', type='socks5', listen=f'{LOCAL}:{entry}')],
         'groups': [dict(name='selected', type='select', proxies=['DIRECT', 'REJECT'])],
         'route': ['LUA,select.lua,selected', 'MATCH,REJECT'],
-        'config': {'external-controller': f'{LOCAL}:{api}'}, 'dns': {'enable': False},
+        'config': {}, 'api': {'listen': f'{LOCAL}:{api}'}, 'dns': {'enable': False},
     }
     def request(method='GET', path='/connections', body=None):
         conn = http.client.HTTPConnection(LOCAL, api, timeout=2)
@@ -305,7 +305,7 @@ def verify_account(entry, config):
     outbound['user'] = {'id': 42}
     cfg['users'] = [account]
     api = port()
-    cfg.setdefault('config', {})['external-controller'] = f'{LOCAL}:{api}'
+    cfg.setdefault('api', {})['listen'] = f'{LOCAL}:{api}'
     with launch(cfg):
         verify_tcp(entry)
         verify_udp(entry)

@@ -239,13 +239,13 @@ impl Engine {
             routing: Arc::new(parking_lot::RwLock::new(Routing {
                 mode: saved_runtime.mode.unwrap_or(cfg.config.mode),
                 process: saved_runtime.find_process_mode.unwrap_or_else(|| {
-                    cfg.config.find_process_mode.unwrap_or(
-                        if cfg.config.external_controller.is_some() {
+                    cfg.config
+                        .find_process_mode
+                        .unwrap_or(if cfg.api.listen.is_some() {
                             ProcessMode::Always
                         } else {
                             ProcessMode::Strict
-                        },
-                    )
+                        })
                 }),
                 sniffing: saved_runtime
                     .sniffing

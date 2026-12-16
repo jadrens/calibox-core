@@ -185,11 +185,13 @@ async fn select_db_persists_group_and_dialer_and_respects_opt_in_dbs() -> Result
         let cfg = json!({
             "config": {
                 "data-dir": data_dir,
-                "external-controller": controller_addr,
                 "mode": "rule",
                 "find-process-mode": "always",
                 "persist-runtime-config": false,
                 "save-test-history": false
+            },
+            "api": {
+                "listen": controller_addr
             },
             "dns": { "enable": false },
             "sniffer": { "enable": true },
@@ -343,11 +345,13 @@ async fn opt_in_config_db_and_history_db_persist_across_restart() -> Result<()> 
         let cfg = json!({
             "config": {
                 "data-dir": data_dir,
-                "external-controller": controller_addr,
                 "mode": "rule",
                 "find-process-mode": "always",
                 "persist-runtime-config": true,
                 "save-test-history": true
+            },
+            "api": {
+                "listen": controller_addr
             },
             "dns": { "enable": false },
             "sniffer": { "enable": true },
@@ -416,13 +420,22 @@ async fn migrates_legacy_selections_json_into_select_db() -> Result<()> {
         std::fs::create_dir_all(&data_dir)?;
         std::fs::write(data_dir.join("selections.json"), r#"{"pick":"b"}"#)?;
 
+        let ui_dir = dir.path().join("dashboard");
+        std::fs::create_dir_all(&ui_dir)?;
+        std::fs::write(ui_dir.join("index.html"), b"<html>calibox-ui</html>")?;
+        let secret = "api-test-secret";
+
         let socks_addr = reserve_port().await?;
         let controller_addr = reserve_port().await?;
         let cfg_path = dir.path().join("config.yaml");
         let cfg = json!({
             "config": {
-                "data-dir": data_dir,
-                "external-controller": controller_addr
+                "data-dir": data_dir
+            },
+            "api": {
+                "listen": controller_addr,
+                "secret": secret,
+                "ui": "./dashboard"
             },
             "dns": { "enable": false },
             "inbounds": [
@@ -440,15 +453,26 @@ async fn migrates_legacy_selections_json_into_select_db() -> Result<()> {
 
         let client = Client::builder().no_proxy().build()?;
         let child = start_core(&cfg_path, socks_addr, controller_addr).await?;
-        let pick = api_json(
-            &client,
-            controller_addr,
-            Method::GET,
-            "/proxies/pick",
-            None,
-            200,
-        )
-        .await?;
+        let ui_resp = client
+            .get(format!("http://{controller_addr}/ui/"))
+            .send()
+            .await?;
+        assert_eq!(ui_resp.status().as_u16(), 200);
+        assert_eq!(ui_resp.text().await?, "<html>calibox-ui</html>");
+
+        let unauth = client
+            .get(format!("http://{controller_addr}/proxies/pick"))
+            .send()
+            .await?;
+        assert_eq!(unauth.status().as_u16(), 401);
+
+        let pick_resp = client
+            .get(format!("http://{controller_addr}/proxies/pick"))
+            .bearer_auth(secret)
+            .send()
+            .await?;
+        assert_eq!(pick_resp.status().as_u16(), 200);
+        let pick: Value = pick_resp.json().await?;
         assert_eq!(pick["now"], "b");
         assert!(data_dir.join("select.db").is_file());
         stop_core(child).await?;

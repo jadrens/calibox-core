@@ -59,6 +59,7 @@ struct Runtime {
     vpn: Option<VpnFds>,
     updates: calibox_config::Updates,
     data_dir: PathBuf,
+    ui_dir: PathBuf,
     handle: reload::Handle,
     operation: tokio::sync::Mutex<()>,
     current: parking_lot::RwLock<std::sync::Weak<Engine>>,
@@ -179,7 +180,7 @@ impl Runtime {
             _ => return Err(ControlError::Unsupported),
         };
         self.updates
-            .apply(kind, &self.data_dir, Some(&self.data_dir.join("ui")))
+            .apply(kind, &self.data_dir, Some(&self.ui_dir))
             .await
             .map_err(|_| ControlError::Internal)?;
         tracing::info!(kind, "update installed");
@@ -195,11 +196,12 @@ impl reload::Generation for Services {
         let runtime = engine.runtime.as_ref().unwrap();
         // Hold the bound services unpolled until the last fallible setup operation succeeds.
         let mut servers: Vec<calibox_tun::Service> = Vec::new();
-        if let Some(address) = cfg.config.external_controller {
+        if let Some(address) = cfg.api.listen {
             let listener = TcpListener::bind(address).await?;
-            servers.push(Box::pin(calibox_webapi::serve(
+            servers.push(Box::pin(calibox_webapi::serve_with_ui(
                 listener,
-                cfg.config.secret.clone(),
+                cfg.api.secret.clone(),
+                cfg.api.ui.clone(),
                 engine.clone(),
             )));
         }
@@ -276,13 +278,16 @@ async fn run(
     vpn: Option<VpnFds>,
 ) -> Result<()> {
     let (handle, supervisor) = reload::channel();
+    let data_dir = cfg.config.data_dir.clone().context("missing data-dir")?;
+    let ui_dir = cfg.api.ui.clone().unwrap_or_else(|| data_dir.join("ui"));
     let runtime = Arc::new(Runtime {
         path: path.to_owned(),
         os,
         vpn,
         handle,
         updates: cfg.config.updates.clone(),
-        data_dir: cfg.config.data_dir.clone().context("missing data-dir")?,
+        data_dir,
+        ui_dir,
         operation: Default::default(),
         current: Default::default(),
     });

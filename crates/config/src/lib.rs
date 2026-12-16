@@ -112,8 +112,6 @@ pub enum ProcessMode {
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct CoreConfig {
     pub data_dir: Option<PathBuf>,
-    pub external_controller: Option<SocketAddr>,
-    pub secret: Option<String>,
     pub mode: Mode,
     pub find_process_mode: Option<ProcessMode>,
     pub persist_runtime_config: bool,
@@ -121,11 +119,21 @@ pub struct CoreConfig {
     pub updates: Updates,
 }
 
+#[derive(Default, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ApiConfig {
+    pub listen: Option<SocketAddr>,
+    pub secret: Option<String>,
+    pub ui: Option<PathBuf>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
     #[serde(default)]
     pub config: CoreConfig,
+    #[serde(default)]
+    pub api: ApiConfig,
     #[serde(default)]
     pub users: Vec<User>,
     pub inbounds: Vec<Inbound>,
@@ -185,6 +193,10 @@ impl Config {
         let base = path.parent().unwrap_or(Path::new("."));
         cfg.config.data_dir =
             Some(base.join(cfg.config.data_dir.unwrap_or_else(|| PathBuf::from("."))));
+        if let Some(ui) = cfg.api.ui.take() {
+            ensure!(!ui.as_os_str().is_empty(), "api.ui cannot be empty");
+            cfg.api.ui = Some(base.join(ui));
+        }
         cfg.dns.resolve_paths(base);
         for node in cfg
             .inbounds
@@ -243,15 +255,15 @@ impl Config {
                 i.listen
             );
         }
-        if let Some(api) = self.config.external_controller {
+        if let Some(api) = self.api.listen {
             ensure!(
                 api.port() != 0 && addresses.insert(api),
-                "invalid controller address"
+                "invalid API listen address"
             );
             ensure!(
                 api.ip().is_loopback()
                     || self
-                        .config
+                        .api
                         .secret
                         .as_ref()
                         .is_some_and(|s| !s.trim().is_empty()),
@@ -294,7 +306,8 @@ route:
         assert_eq!(minimal.config.mode, Mode::Rule);
         assert!(!minimal.config.persist_runtime_config);
         assert!(!minimal.config.save_test_history);
-        assert!(minimal.config.external_controller.is_none());
+        assert!(minimal.api.listen.is_none());
+        assert!(minimal.api.ui.is_none());
 
         let full = Config::parse(
             Path::new("dir/cfg.yaml"),
@@ -302,44 +315,52 @@ route:
                 r#"
 config:
   data-dir: ./state
-  external-controller: '127.0.0.1:19090'
-  secret: test-secret
   mode: global
   find-process-mode: always
   persist-runtime-config: true
   save-test-history: true
   updates:
     core: { url: 'https://updates.example.org/core', sha256: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }
+api:
+  listen: '127.0.0.1:19090'
+  secret: test-secret
+  ui: ./dashboard
 "#,
             ),
         )
         .unwrap();
         assert_eq!(full.config.data_dir, Some(PathBuf::from("dir/./state")));
-        assert_eq!(
-            full.config.external_controller,
-            Some("127.0.0.1:19090".parse().unwrap())
-        );
-        assert_eq!(full.config.secret.as_deref(), Some("test-secret"));
+        assert_eq!(full.api.listen, Some("127.0.0.1:19090".parse().unwrap()));
+        assert_eq!(full.api.secret.as_deref(), Some("test-secret"));
+        assert_eq!(full.api.ui, Some(PathBuf::from("dir/./dashboard")));
         assert_eq!(full.config.mode, Mode::Global);
         assert_eq!(full.config.find_process_mode, Some(ProcessMode::Always));
         assert!(full.config.persist_runtime_config);
         assert!(full.config.save_test_history);
         assert!(full.config.updates.core.is_some());
 
+        assert!(Config::parse(Path::new("cfg.yaml"), &base("api: { ui: '' }"),).is_err());
+
         for stray in [
             "data-dir: .",
             "external-controller: '127.0.0.1:19090'",
             "secret: s",
+            "ui: ./dashboard",
+            "external-ui: ./dashboard",
+            "listen: '127.0.0.1:19090'",
             "mode: rule",
             "find-process-mode: strict",
             "persist-runtime-config: true",
             "save-test-history: true",
             "updates: {}",
             "unknown-top-key: 1",
+            "config:\n  external-controller: '127.0.0.1:19090'",
+            "config:\n  secret: s",
+            "config:\n  ui: ./dashboard",
         ] {
             assert!(
                 Config::parse(Path::new("cfg.yaml"), &base(stray)).is_err(),
-                "stray root key must fail: {stray}"
+                "stray/misplaced key must fail: {stray}"
             );
         }
     }

@@ -163,10 +163,12 @@ def check(origin, directory):
     origin.files = {'/ui': archive.getvalue(), '/geoip': b'ip', '/geosite': b'site'}
     config = {
         'config': {
-            'external-controller': f'{LOCAL}:{controller}', 'secret': secret,
             'data-dir': str(directory),
             'updates': {path[1:]: {'url': base + path, 'sha256': hashlib.sha256(data).hexdigest()}
                         for path, data in origin.files.items()},
+        },
+        'api': {
+            'listen': f'{LOCAL}:{controller}', 'secret': secret,
         },
         'users': [{'name': 'alice', 'id': 7, 'short-password': password, 'traffic-limit': 12}],
         'inbounds': [

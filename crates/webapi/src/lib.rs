@@ -5,6 +5,7 @@
 pub mod monitor;
 mod snapshot;
 mod stream;
+mod ui;
 
 use std::sync::Arc;
 
@@ -341,6 +342,16 @@ pub async fn serve(
     secret: Option<String>,
     control: Arc<dyn Control>,
 ) -> anyhow::Result<()> {
+    serve_with_ui(listener, secret, None, control).await
+}
+
+/// 启动 HTTP 服务并在配置了 `ui_dir` 时在 `/ui/` 挂载静态控制面板前端。
+pub async fn serve_with_ui(
+    listener: TcpListener,
+    secret: Option<String>,
+    ui_dir: Option<std::path::PathBuf>,
+    control: Arc<dyn Control>,
+) -> anyhow::Result<()> {
     let (_life, lifetime) = tokio::sync::watch::channel(());
     let app = App {
         lifetime,
@@ -385,19 +396,23 @@ pub async fn serve(
         .method_not_allowed_fallback(|| async {
             error(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed")
         })
-        .with_state(app)
-        .layer(
-            CorsLayer::new()
-                .allow_origin(Any)
-                .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
-                .allow_methods([
-                    Method::GET,
-                    Method::POST,
-                    Method::PUT,
-                    Method::PATCH,
-                    Method::DELETE,
-                ]),
-        );
+        .with_state(app);
+    let routes = match ui_dir {
+        Some(dir) => routes.merge(ui::router(dir)),
+        None => routes,
+    };
+    let routes = routes.layer(
+        CorsLayer::new()
+            .allow_origin(Any)
+            .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+            .allow_methods([
+                Method::GET,
+                Method::POST,
+                Method::PUT,
+                Method::PATCH,
+                Method::DELETE,
+            ]),
+    );
     axum::serve(listener, routes).await?;
     Ok(())
 }

@@ -2,14 +2,12 @@
 # 在工作区根目录校验：cargo run --locked -- --check -c examples/linux.yaml
 # 启用模板时去掉行首一层「# 」，保留内层注释。尖括号是待替换的占位符。
 # 证书、CA、缓存和 data-dir 相对本文件解析。
-# 根层仅允许以下顶级配置块：config、users、inbounds、outbounds、groups、dns、sniffer、proxy、route。
+# 根层仅允许以下顶级配置块：config、api、users、inbounds、outbounds、groups、dns、sniffer、proxy、route。
 
 # ── 内核杂项配置 ──
 # 所有内核杂项设置与开关集中在 config 块，禁止放在文件根层。
 config:
   data-dir: .  # Geo、RULE-SET、Lua 脚本及运行态数据库（select.db / config.db / history.db）目录
-  external-controller: '127.0.0.1:19090'  # 省略则关闭控制器
-  # secret: '<控制器认证值>'  # 非回环监听必填
   mode: rule  # rule、global 或 direct。global 使用 GLOBAL 选择组。
   find-process-mode: always  # always 尝试填充连接进程，strict 仅按规则需要查询。
   persist-runtime-config: false  # 开启后 PATCH /configs 的 mode/find-process-mode/sniffing 持久化到 config.db
@@ -20,6 +18,12 @@ config:
   #   geoip: {url: 'https://updates.example.org/GeoIP.dat', sha256: '<IP 数据摘要>'}
   #   geosite: {url: 'https://updates.example.org/GeoSite.dat', sha256: '<域名数据摘要>'}
   #   ui: {url: 'https://updates.example.org/ui.zip', sha256: '<面板摘要>'}
+
+# ── 外部控制面板与 REST API ──
+api:
+  listen: '127.0.0.1:19090'  # 省略则关闭 HTTP/WS API 与控制面板服务
+  # secret: '<控制器认证值>'  # 非回环监听必填
+  # ui: ./ui  # 静态控制面板目录（相对本文件解析），访问 GET /ui/ 提供 HTML/JS/CSS 服务；/upgrade/ui 也更新此处
 
 # 按需启用全局账号。name 和 id 会在 /users 公开，凭据仅填需要的协议字段。
 # users:
@@ -42,7 +46,6 @@ config:
 #   ui: {url: 'https://updates.example.org/ui.zip', sha256: '<面板摘要>'}
 
 # ── 入站 ──
-# name 唯一，listen 为 IP:端口。HTTP、HTTPS、SOCKS5 均可省略整个 auth。
 inbounds:
   - name: local-http
     type: http

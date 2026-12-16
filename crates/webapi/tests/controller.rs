@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use calibox_webapi::{Control, ControlError, serve};
+use calibox_webapi::{Control, ControlError, serve, serve_with_ui};
 use futures_util::StreamExt;
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{Value, json};
@@ -375,4 +375,138 @@ async fn websocket_supports_encoded_query_and_bearer_and_repeats_snapshots() {
         }
         ws.close(None).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn static_ui_routes_serve_dashboard_without_rest_token_and_block_escapes() {
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!(
+        "calibox-webapi-ui-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _cleanup = TempDir(root.clone());
+    let ui_dir = root.join("ui");
+    std::fs::create_dir_all(ui_dir.join("assets")).unwrap();
+    std::fs::write(ui_dir.join("index.html"), b"<html>panel</html>").unwrap();
+    std::fs::write(ui_dir.join("assets/app.js"), b"console.log('ok');").unwrap();
+    std::fs::write(root.join("secret.txt"), b"top-secret").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("secret.txt"), ui_dir.join("leak.txt")).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let token = "secret-token".to_owned();
+    tokio::spawn(serve_with_ui(
+        listener,
+        Some(token.clone()),
+        Some(ui_dir),
+        Arc::new(Mock::default()),
+    ));
+
+    let client = Client::builder()
+        .timeout(LIMIT)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    let redir = client
+        .get(format!("http://{addr}/ui"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(redir.status(), StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(redir.headers()[reqwest::header::LOCATION], "/ui/");
+
+    let index = client
+        .get(format!("http://{addr}/ui/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(index.status(), StatusCode::OK);
+    assert_eq!(
+        index.headers()[reqwest::header::CONTENT_TYPE],
+        "text/html; charset=utf-8"
+    );
+    assert_eq!(index.text().await.unwrap(), "<html>panel</html>");
+
+    let asset = client
+        .get(format!("http://{addr}/ui/assets/app.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(asset.status(), StatusCode::OK);
+    assert_eq!(
+        asset.headers()[reqwest::header::CONTENT_TYPE],
+        "application/javascript; charset=utf-8"
+    );
+    assert_eq!(asset.text().await.unwrap(), "console.log('ok');");
+
+    // Extensionless client route falls back to index.html for SPA routing.
+    let spa = client
+        .get(format!("http://{addr}/ui/proxies"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spa.status(), StatusCode::OK);
+    assert_eq!(spa.text().await.unwrap(), "<html>panel</html>");
+
+    // Missing asset with extension returns 404.
+    let missing = client
+        .get(format!("http://{addr}/ui/assets/missing.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    // Raw HTTP path traversal (bypassing client-side URL normalization) is rejected by /ui handler.
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut raw = tokio::net::TcpStream::connect(addr).await.unwrap();
+        raw.write_all(
+            b"GET /ui/%2e%2e/secret.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut resp = String::new();
+        raw.read_to_string(&mut resp).await.unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 400 ") || resp.starts_with("HTTP/1.1 404 "),
+            "unexpected traversal response: {resp}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        let symlink = client
+            .get(format!("http://{addr}/ui/leak.txt"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(symlink.status(), StatusCode::NOT_FOUND);
+    }
+
+    // REST endpoints still require authorization even when /ui is mounted.
+    let unauth = client
+        .get(format!("http://{addr}/proxies"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    let auth = client
+        .get(format!("http://{addr}/proxies"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auth.status(), StatusCode::OK);
 }

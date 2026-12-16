@@ -4,16 +4,20 @@
 
 ## 接入工作区
 
-在调用方实现 `calibox_webapi::Control`，将共享状态和已绑定的监听器传给 `serve`。调用方可直接等待服务，也可以在 Tokio 运行时中用 `tokio::spawn` 启动，保留任务句柄以获取错误。
+在调用方实现 `calibox_webapi::Control`，将共享状态和已绑定的监听器传给 `serve` 或 `serve_with_ui`（传入 `ui_dir` 时额外在 `/ui`、`/ui/` 与 `/ui/{*path}` 提供静态控制面板 HTML/JS/CSS 服务）。调用方可直接等待服务，也可以在 Tokio 运行时中用 `tokio::spawn` 启动，保留任务句柄以获取错误。
 
 ```rust
-use std::sync::Arc;
-use calibox_webapi::{Control, serve};
+use std::{path::PathBuf, sync::Arc};
+use calibox_webapi::{Control, serve_with_ui};
 use tokio::net::TcpListener;
 
-async fn run_controller(control: Arc<dyn Control>, secret: Option<String>) -> anyhow::Result<()> {
+async fn run_controller(
+    control: Arc<dyn Control>,
+    secret: Option<String>,
+    ui_dir: Option<PathBuf>,
+) -> anyhow::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:9090").await?;
-    serve(listener, secret, control).await
+    serve_with_ui(listener, secret, ui_dir, control).await
 }
 ```
 
