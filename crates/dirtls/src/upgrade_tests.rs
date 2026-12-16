@@ -716,3 +716,292 @@ async fn client_version_bounds_enforce_reality_handshakes() -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+mod client_splice_tests {
+    use super::*;
+    use calibox_transport::TcpReply;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TestMeter {
+        up: AtomicUsize,
+        down: AtomicUsize,
+    }
+
+    impl TestMeter {
+        fn new() -> Self {
+            Self {
+                up: AtomicUsize::new(0),
+                down: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl calibox_transport::splice::Meter for TestMeter {
+        fn upload(&self, bytes: usize) {
+            self.up.fetch_add(bytes, Ordering::SeqCst);
+        }
+        fn download(&self, bytes: usize) {
+            self.down.fetch_add(bytes, Ordering::SeqCst);
+        }
+    }
+
+    struct RawOriginHandler {
+        addr: std::net::SocketAddr,
+    }
+
+    #[async_trait::async_trait]
+    impl Handler for RawOriginHandler {
+        async fn connect(&self, _flow: Flow) -> Result<Stream> {
+            Ok(Box::new(TcpStream::connect(self.addr).await?))
+        }
+    }
+
+    #[tokio::test]
+    async fn client_direct_tcp_splice_transfers_bulk_data_and_meters_exact_bytes() -> Result<()> {
+        let origin = TcpListener::bind("127.0.0.1:0").await?;
+        let origin_addr = origin.local_addr()?;
+        let server_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let (outbound, server) = sample(server_listener.local_addr()?.port(), "127.0.0.1:1", None)?;
+        let server = Arc::new(server);
+        let handler: Arc<dyn Handler> = Arc::new(RawOriginHandler { addr: origin_addr });
+
+        let mut server_flight = server_hello(0x1301, true);
+        server_flight.extend([20, 3, 3, 0, 1, 1]);
+        let down_bulk = vec![0x5Au8; 128 * 1024];
+        let mut up_first = vec![23, 3, 3, 0, 140];
+        up_first.extend(vec![0x33u8; 140]);
+        let up_bulk = vec![0xA5u8; 128 * 1024];
+        let hello = client_hello()?;
+
+        let expected_origin_rx_len = hello.len() + up_first.len() + up_bulk.len();
+        let hello_len = hello.len();
+        let server_flight_c = server_flight.clone();
+        let down_bulk_c = down_bulk.clone();
+        let origin_task = tokio::spawn(async move {
+            let (mut s, _) = origin.accept().await?;
+            let mut hello_buf = vec![0u8; hello_len];
+            s.read_exact(&mut hello_buf).await?;
+            s.write_all(&server_flight_c).await?;
+            s.write_all(&down_bulk_c).await?;
+            s.shutdown().await?;
+            let mut rest = Vec::new();
+            s.read_to_end(&mut rest).await?;
+            Ok::<_, anyhow::Error>(hello_buf.len() + rest.len())
+        });
+
+        let server_task = tokio::spawn(async move {
+            let (s, peer) = server_listener.accept().await?;
+            server.accept(s, peer, "in".into(), handler).await
+        });
+
+        let local = TcpListener::bind("127.0.0.1:0").await?;
+        let local_addr = local.local_addr()?;
+        let meter = Arc::new(TestMeter::new());
+        let meter_c = meter.clone();
+        let outbound_c = outbound.clone();
+        let relay_task = tokio::spawn(async move {
+            let (client_sock, peer) = local.accept().await?;
+            let flow = Flow {
+                user: None,
+                inbound: "tproxy".into(),
+                source: peer,
+                host: "origin.example".into(),
+                port: 443,
+            };
+            let rest = outbound_c
+                .relay_direct_tcp(client_sock, flow, &[], TcpReply::default(), Some(&*meter_c))
+                .await?;
+            assert!(rest.is_none());
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let mut app = TcpStream::connect(local_addr).await?;
+        app.write_all(&hello).await?;
+        let mut got_sh = vec![0u8; server_flight.len()];
+        app.read_exact(&mut got_sh).await?;
+        assert_eq!(got_sh, server_flight);
+
+        // Send >128 bytes app record so guard::Tracker settles Healthy and switches uplink to splice(2),
+        // then push 128 KiB uplink while concurrently draining 128 KiB downlink.
+        app.write_all(&up_first).await?;
+        let (mut app_r, mut app_w) = app.into_split();
+        let write_up = async {
+            app_w.write_all(&up_bulk).await?;
+            app_w.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let read_down = async {
+            let mut buf = Vec::new();
+            app_r.read_to_end(&mut buf).await?;
+            Ok::<_, anyhow::Error>(buf)
+        };
+        let (_, got_down) = tokio::try_join!(write_up, read_down)?;
+        assert_eq!(got_down, down_bulk);
+
+        timeout(Duration::from_secs(5), relay_task).await???;
+        let origin_rx = timeout(Duration::from_secs(5), origin_task).await???;
+        assert_eq!(origin_rx, expected_origin_rx_len);
+        assert_eq!(meter.up.load(Ordering::SeqCst), expected_origin_rx_len);
+        assert_eq!(
+            meter.down.load(Ordering::SeqCst),
+            server_flight.len() + down_bulk.len()
+        );
+        server_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn client_direct_tcp_splice_with_pre_sniffed_prefix_and_reply() -> Result<()> {
+        let origin = TcpListener::bind("127.0.0.1:0").await?;
+        let origin_addr = origin.local_addr()?;
+        let server_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let (outbound, server) = sample(server_listener.local_addr()?.port(), "127.0.0.1:1", None)?;
+        let server = Arc::new(server);
+        let handler: Arc<dyn Handler> = Arc::new(RawOriginHandler { addr: origin_addr });
+
+        let mut server_flight = server_hello(0x1301, true);
+        server_flight.extend([20, 3, 3, 0, 1, 1]);
+        let hello = client_hello()?;
+        let mut up_payload = vec![23, 3, 3, 0, 200];
+        up_payload.extend(vec![0x42u8; 200]);
+
+        let server_flight_c = server_flight.clone();
+        let hello_c = hello.clone();
+        let origin_task = tokio::spawn(async move {
+            let (mut s, _) = origin.accept().await?;
+            let mut got_hello = vec![0u8; hello_c.len()];
+            s.read_exact(&mut got_hello).await?;
+            assert_eq!(got_hello, hello_c);
+            s.write_all(&server_flight_c).await?;
+            let mut rest = Vec::new();
+            s.read_to_end(&mut rest).await?;
+            s.shutdown().await?;
+            Ok::<_, anyhow::Error>(rest)
+        });
+
+        let server_task = tokio::spawn(async move {
+            let (s, peer) = server_listener.accept().await?;
+            server.accept(s, peer, "in".into(), handler).await
+        });
+
+        let local = TcpListener::bind("127.0.0.1:0").await?;
+        let local_addr = local.local_addr()?;
+        let meter = Arc::new(TestMeter::new());
+        let meter_c = meter.clone();
+        let hello_prefix = hello.clone();
+        let relay_task = tokio::spawn(async move {
+            let (client_sock, peer) = local.accept().await?;
+            let flow = Flow {
+                user: None,
+                inbound: "socks5".into(),
+                source: peer,
+                host: "origin.example".into(),
+                port: 443,
+            };
+            const OK: [u8; 10] = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+            outbound
+                .relay_direct_tcp(
+                    client_sock,
+                    flow,
+                    &hello_prefix,
+                    TcpReply { ok: &OK, err: &[] },
+                    Some(&*meter_c),
+                )
+                .await?;
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let mut app = TcpStream::connect(local_addr).await?;
+        let mut socks_ok = [0u8; 10];
+        app.read_exact(&mut socks_ok).await?;
+        assert_eq!(socks_ok, [5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+        let mut got_sh = vec![0u8; server_flight.len()];
+        app.read_exact(&mut got_sh).await?;
+        assert_eq!(got_sh, server_flight);
+        app.write_all(&up_payload).await?;
+        app.shutdown().await?;
+
+        timeout(Duration::from_secs(5), relay_task).await???;
+        let got_up = timeout(Duration::from_secs(5), origin_task).await???;
+        assert_eq!(got_up, up_payload);
+        assert_eq!(
+            meter.up.load(Ordering::SeqCst),
+            hello.len() + up_payload.len()
+        );
+        assert_eq!(meter.down.load(Ordering::SeqCst), server_flight.len());
+        server_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn client_direct_tcp_splice_preserves_tracker_failure_circuit_breaker() -> Result<()> {
+        let origin = TcpListener::bind("127.0.0.1:0").await?;
+        let origin_addr = origin.local_addr()?;
+        let server_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let (outbound, server) = sample(server_listener.local_addr()?.port(), "127.0.0.1:1", None)?;
+        let server = Arc::new(server);
+        let handler: Arc<dyn Handler> = Arc::new(RawOriginHandler { addr: origin_addr });
+
+        let mut server_flight = server_hello(0x1301, true);
+        server_flight.extend([20, 3, 3, 0, 1, 1]);
+        let hello = client_hello()?;
+
+        let server_flight_c = server_flight.clone();
+        let hello_len = hello.len();
+        let origin_task = tokio::spawn(async move {
+            let (mut s, _) = origin.accept().await?;
+            let mut buf = vec![0u8; hello_len];
+            s.read_exact(&mut buf).await?;
+            s.write_all(&server_flight_c).await?;
+            let mut alert = Vec::new();
+            s.read_to_end(&mut alert).await?;
+            s.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let server_task = tokio::spawn(async move {
+            let (s, peer) = server_listener.accept().await?;
+            server.accept(s, peer, "in".into(), handler).await
+        });
+
+        let local = TcpListener::bind("127.0.0.1:0").await?;
+        let local_addr = local.local_addr()?;
+        let outbound_c = outbound.clone();
+        let relay_task = tokio::spawn(async move {
+            let (client_sock, peer) = local.accept().await?;
+            let flow = Flow {
+                user: None,
+                inbound: "tproxy".into(),
+                source: peer,
+                host: "bad-mac.example".into(),
+                port: 443,
+            };
+            outbound_c
+                .relay_direct_tcp(client_sock, flow, &[], TcpReply::default(), None)
+                .await?;
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let mut app = TcpStream::connect(local_addr).await?;
+        app.write_all(&hello).await?;
+        let mut got_sh = vec![0u8; server_flight.len()];
+        app.read_exact(&mut got_sh).await?;
+        // Send TLS fatal bad_record_mac alert (record=21, ver=3.3, len=2, level=2, desc=20).
+        app.write_all(&[21, 3, 3, 0, 2, 2, 20]).await?;
+        app.shutdown().await?;
+
+        timeout(Duration::from_secs(5), relay_task).await???;
+        timeout(Duration::from_secs(5), origin_task).await???;
+        assert!(
+            outbound
+                .guards
+                .skip
+                .lookup("bad-mac.example", 443, std::time::Instant::now())
+                .is_some(),
+            "guard::Tracker must mark backoff on fatal bad_record_mac"
+        );
+        server_task.abort();
+        Ok(())
+    }
+}
