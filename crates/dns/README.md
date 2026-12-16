@@ -14,6 +14,7 @@
 | `ipv6` | `true` | 控制 AAAA 应答、IPv6 地址池和 DIRECT 域名解析的 IPv6 候选 |
 | `nameserver` | `[]` | 上游 DNS 服务器列表，支持 `udp://`（或裸 IP/`IP:port`）、`tcp://`、`tls://`（DoT）、`https://` / `http://`（DoH）、`quic://`（DoQ）与 `system`；留空时使用系统解析器 |
 | `default-nameserver` | `[]` | 引导（bootstrap）DNS 服务器列表，仅允许 IP 地址或 `system`，用于解析 `nameserver` 中的域名 |
+| `proxy-server-nameserver` | `[]` | 直拨 HY2 服务器域名使用的上游，格式同 `nameserver`。留空时按 `nameserver`、`default-nameserver`、系统解析器的顺序选择已配置的上游 |
 | `fake-ip.ipv4-range` | `[198.18.0.0/15]` | A 查询的 IPv4 CIDR 数组 |
 | `fake-ip.ipv6-range` | `['2001:2::/64']` | AAAA 查询的 IPv6 CIDR 数组 |
 | `hosts.enable` | `false` | 启用内置静态域名表 |

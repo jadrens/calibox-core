@@ -45,7 +45,7 @@ async fn run_controller(control: Arc<dyn Control>, secret: Option<String>) -> an
 | 请求 | 响应 |
 | --- | --- |
 | `GET /`、`GET /version` | Clash 问候语、版本对象（使用本 crate 版本，premium 和 meta 均为 false） |
-| `GET /configs`、`PATCH /configs` | 读取配置、原子更新 `mode`、`find-process-mode` 和布尔值 `sniffing` 的任意非空组合。`dns.nameserver` 和 `dns.default-nameserver` 只显示地址，URL 省略路径、查询参数和片段 |
+| `GET /configs`、`PATCH /configs` | 读取配置、原子更新 `mode`、`find-process-mode` 和布尔值 `sniffing` 的任意非空组合。`dns.nameserver`、`dns.default-nameserver` 和 `dns.proxy-server-nameserver` 只显示地址，URL 省略路径、查询参数和片段 |
 | `GET /proxies`、`GET /proxies/{name}` | `{"proxies":{...}}`、单个节点或组对象 |
 | `GET /group` | `{"proxies":[...]}`，只列可见策略组 |
 | `GET /dialers`、`GET /dialers/{name}` | `{"dialers":{"出站名":{...}}}` 或单个出站的拨号选择对象 |
