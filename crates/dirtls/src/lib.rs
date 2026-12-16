@@ -386,7 +386,6 @@ pub struct Server {
     tags: HashMap<[u8; 2], usize>,
     users: HashMap<Id, (usize, Seed)>,
     reality: RealityServerConfig,
-    server_names: Vec<String>,
     target: fallback::TargetAddr,
     xver: u8,
     fallbacks: Vec<fallback::FallbackRule>,
@@ -470,16 +469,12 @@ impl Server {
 
     fn validate_reality(&self, bytes: &[u8]) -> Result<(RealityServerConnection, String)> {
         let hello = hello::Hello::parse(bytes)?;
-        let matched_sni = self
-            .server_names
+        let matched_sni = hello
+            .extensions
             .iter()
-            .find(|cover| {
-                hello
-                    .extensions
-                    .iter()
-                    .any(|(kind, data)| *kind == hello::SNI && *data == hello::sni(cover))
-            })
-            .cloned()
+            .filter(|(kind, _)| *kind == hello::SNI)
+            .find_map(|(_, data)| self.identity.matched_cover(data))
+            .map(str::to_owned)
             .ok_or_else(|| anyhow::anyhow!("unexpected REALITY SNI"))?;
         let mut config = self.reality.clone();
         config.dest = matched_sni.clone();
@@ -542,12 +537,7 @@ impl Server {
         }
         if is_tls_record {
             if self.decryption.is_none()
-                && let Ok(opened) = self.identity.open_with_covers(
-                    &bytes,
-                    &self.private,
-                    &self.tags,
-                    &self.server_names,
-                )
+                && let Ok(opened) = self.identity.open(&bytes, &self.private, &self.tags)
                 && self.remember(opened.ephemeral).is_ok()
             {
                 let (mut stream, close) = handler
@@ -768,6 +758,7 @@ mod tests {
             server_name: name.clone(),
             short_id,
             cipher_suites: vec![],
+            mldsa65_verify: None,
         })?;
         Ok((
             client,
@@ -779,6 +770,7 @@ mod tests {
                 min_client_version: None,
                 max_client_version: None,
                 cipher_suites: vec![],
+                mldsa65_seed: None,
             },
         ))
     }

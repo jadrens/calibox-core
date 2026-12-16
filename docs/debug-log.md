@@ -315,3 +315,9 @@ x86-64 双跳吞吐第一轮，16384 个 UDP 包中 32 个未在本批 50 ms 内
 - `fix/chrome-integration` 基于 `9b80a0c` 合并 `572c885`（合并提交 `d145e09`），7 处冲突按双方保留解决，未发现集成缺陷。
 - 快检命令（Linux Rust 1.100.0）：`git diff --check` 通过；`cargo fmt -p calibox-reality -p calibox-dirtls -- --check` 与 `cargo fmt --all -- --check` 通过；`cargo test -p calibox-reality -p calibox-dirtls --locked` 通过（`calibox-reality` 72/72，0.05s；`calibox-dirtls` 44/44，1.56s）；`cargo clippy -p calibox-reality --all-targets --locked -- -D warnings` 0 警告。
 - 局限：按快速专项检查要求未跑全工作区测试、`calibox-dirtls` clippy、示例 `--check` 及与 Go `xtls/reality` / Xray-core 的在线对端互通。
+
+## 2026-12-16 · VLESS REALITY 多域名 server-names、ML-DSA-65 与版本上下限回归
+
+- ML-DSA-65 证书扩展定位：`rcgen 0.14` 默认先写 `subject_alt_names` 再写 `custom_extensions`，而 `Xray-core` 固定读取 `certs[0].Extensions[0].Value`；因此携带 `mldsa65-seed` 时置空 `subject_alt_names`，仅写入 OID `0.0`（DER 内容字节 `[0x00]`）的 3309 字节签名扩展。验证时发现 `asn1-rs` 的 `to_id_string()` 对单字节 `0x00` 省略第二个 `0` 而返回 `"0"`，单元测试改为直接校验扩展原始 OID 字节 `&[0]`。
+- 公钥派生与验签对拍：使用本机工作区既有 `aws-lc-rs 1.20.0` 稳定接口（无新增依赖）从测试种子 `1..=32` 派生的 1952 字节公钥，在 `crates/reality/src/mldsa65_tests.rs` 中与 Go 1.27 `crypto/mldsa` 生成的 FIPS 204 公钥首尾摘要逐字节一致；同时验证 `in_place` 原地升级不携带也不要求 ML-DSA-65。
+- Linux Rust 1.100.0 下 `cargo fmt --all -- --check` 通过；`cargo test --workspace --locked` 347 项通过（含 `calibox-reality` 76 项、`calibox-dirtls` 28 项）、0 项失败、2 项需隔离网络命名空间与 `CAP_NET_ADMIN` 的 TPROXY/TUN 测试忽略；`cargo clippy -p calibox-reality --all-targets --locked -- -D warnings` 0 警告；`cargo clippy -p calibox-dirtls --all-targets --locked` 改动文件 0 警告（仅余未改动 `crates/dirtls/src/hello.rs:109` 既有 `chunks_exact_to_as_chunks` 提示）；`cargo run --locked -- --check` 对 `examples/linux.yaml`、`examples/android.yaml` 及含 `server-names`/`mldsa65-seed`/`mldsa65-verify`/`min-client-ver`/`max-client-ver` 的临时配置均输出 `configuration valid`。本轮未实测 Go `xtls/reality` 在线连接对端。

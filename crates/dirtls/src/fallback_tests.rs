@@ -231,6 +231,7 @@ async fn wrong_short_id_falls_back_with_xver_v2_and_sni_fallback_override() -> R
         server_name: "cover.example".into(),
         short_id: [0xde, 0xad, 0, 0, 0, 0, 0, 0],
         cipher_suites: vec![],
+        mldsa65_verify: None,
     })?;
     let mut bad_hello = Vec::new();
     bad_client.write_tls(&mut bad_hello)?;

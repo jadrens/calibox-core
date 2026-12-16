@@ -176,3 +176,9 @@ TUN 使用逻辑入站名交付 TCP/UDP 流量，53 端口也交给根引擎。H
 
 - 在独立分支 `fix/chrome-integration` 上将 `origin/fix/chrome-client-fingerprint`（`572c885`）合并到主线 `9b80a0c`（合并提交 `d145e09`），保留双方提交历史与原日志。
 - 7 处文本冲突（`crates/dirtls/src/{lib.rs,config.rs,upgrade_tests.rs}`、`crates/dirtls/README.md`、`docs/{configuration.md,development-log.md,debug-log.md}`）均按双方保留解决：保留 Chrome 155 默认指纹及默认/显式 `chrome` 线缆校验，同时完整保留主线 VLESS 后量子加密、REALITY 回落、原地升级连接次数断言与 XUDP 复用模式。详见[集成日志](../.agent/logs/20261216-devin-130b2239-chrome-integration.md)。
+
+## 2026-12-16 · VLESS REALITY 多域名 server-names、ML-DSA-65 与客户端版本限制
+
+- `crates/dirtls` 入站新增 `server-names`（非空数组，与单值 `server-name` 互斥，规范化小写并去除末尾根点）：`Identity::with_covers` 与 `Identity::matches_sni` 通过 RFC 6066 `ServerNameList` 解析对齐入站 `Identity::open` 与回落 `Server::reality` 两条路径；回落证书伪装使用首项规范化域名。
+- `crates/reality` 复用现有 `aws-lc-rs` 稳定 PQDSA 接口实现 ML-DSA-65：服务端配置 `mldsa65_seed`（32 字节 FIPS 204 种子）时对 `HMAC-SHA512(auth_key, ed25519_public_key || ClientHello || ServerHello)` 签名并写入叶证书 `Extensions[0]`（OID `0.0`，省略 SAN 以确保扩展顺序与 `xtls/reality`、`Xray-core` 一致）；客户端配置 `mldsa65_verify`（1952 字节公钥）时校验证书 HMAC 后验签扩展，未配置客户端仍兼容；ECH 原地升级（`in_place`）沿用 `ech_in_place_tls13.go` 语义不启用 ML-DSA-65。
+- `crates/dirtls` 暴露入站 `mldsa65-seed`、出站 `mldsa65-verify`（均采用无填充 Base64URL 编码，前者拒绝与 `private-key` 相同，加载期即校验密钥）以及入站 `min-client-ver` / `max-client-ver`（1–3 段 `0–255` 十进制版本并校验下限不大于上限），并同步更新文档与示例。

@@ -67,6 +67,7 @@ async fn tunnel() -> Result<(Transport, Transport, Tap, Tap)> {
         server_name: "test.example".into(),
         short_id,
         cipher_suites: vec![],
+        mldsa65_verify: None,
     })?;
     let config = RealityServerConfig {
         private_key: private.to_bytes(),
@@ -76,6 +77,7 @@ async fn tunnel() -> Result<(Transport, Transport, Tap, Tap)> {
         min_client_version: None,
         max_client_version: None,
         cipher_suites: vec![],
+        mldsa65_seed: None,
     };
     let server = TcpListener::bind("127.0.0.1:0").await?;
     let relay = TcpListener::bind("127.0.0.1:0").await?;

@@ -2,6 +2,7 @@
 // REALITY client connection with rustls-compatible API
 
 use std::io::{self, Read, Write};
+use std::sync::Arc;
 
 use aws_lc_rs::{agreement, digest};
 use rand::Rng;
@@ -15,10 +16,11 @@ use super::common::{
 };
 use super::reality_aead::{AeadKey, decrypt_handshake_message};
 use super::reality_auth::{derive_auth_key, encrypt_session_id, perform_ecdh};
+use super::reality_certificate::MLDSA65_PUBLIC_KEY_LEN;
 use super::reality_cipher_suite::CipherSuite;
 use super::reality_client_verify::{
     extract_certificate_der, extract_certificate_verify_signature, extract_ed25519_public_key,
-    verify_certificate_hmac, verify_certificate_verify_signature,
+    verify_certificate_hmac, verify_certificate_mldsa65, verify_certificate_verify_signature,
 };
 use super::reality_io_state::RealityIoState;
 use super::reality_reader_writer::{RealityReader, RealityWriter};
@@ -65,6 +67,8 @@ pub struct RealityClientConfig {
     /// Supported TLS 1.3 cipher suites (unused by browser-fingerprinted ClientHello;
     /// the fingerprint preset defines the offered cipher suite list)
     pub cipher_suites: Vec<CipherSuite>,
+    /// Optional 1952-byte ML-DSA-65 public key for verifying the server certificate extension.
+    pub mldsa65_verify: Option<Arc<[u8; MLDSA65_PUBLIC_KEY_LEN]>>,
 }
 
 /// Handshake state machine for REALITY client
@@ -185,6 +189,7 @@ impl RealityClientConnection {
             short_id: [0; 8],
             server_name: String::new(),
             cipher_suites: Vec::new(),
+            mldsa65_verify: None,
         });
         conn.handshake_state = HandshakeState::AwaitingServerHello {
             client_hello_bytes: masked[5..].to_vec(),
@@ -669,12 +674,22 @@ impl RealityClientConnection {
                     ));
                 }
             }
-            // Verify HMAC signature when we encounter the Certificate message
+            // Verify HMAC signature (and optional ML-DSA-65 extension) when we encounter Certificate
             if msg_type == HANDSHAKE_TYPE_CERTIFICATE {
                 let cert_der =
                     extract_certificate_der(&accumulated_plaintext[offset..offset + 4 + msg_len])?;
                 verify_certificate_hmac(cert_der, &auth_key)?;
-                ed25519_public_key = Some(extract_ed25519_public_key(cert_der)?);
+                let pubkey = extract_ed25519_public_key(cert_der)?;
+                if let Some(verify_key) = self.config.mldsa65_verify.as_deref() {
+                    verify_certificate_mldsa65(
+                        cert_der,
+                        &auth_key,
+                        &pubkey,
+                        &transcript_bytes,
+                        verify_key,
+                    )?;
+                }
+                ed25519_public_key = Some(pubkey);
                 certificate_verified = true;
             }
 
