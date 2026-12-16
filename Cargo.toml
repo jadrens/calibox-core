@@ -3,13 +3,16 @@ members = ["crates/*"]
 resolver = "3"
 
 [package]
-name = "calibox"
+name = "calibox-core"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+name = "calibox"
+
 [dependencies]
 calibox-route = { path = "crates/route" }
-calibox-core = { path = "crates/core" }
+calibox-transport = { path = "crates/core" }
 calibox-sniffer = { path = "crates/sniffer" }
 anyhow = "1"
 async-trait = "0.1"

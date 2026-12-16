@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Result, anyhow, bail, ensure};
 use async_trait::async_trait;
 use bytes::BytesMut;
-use calibox_core::{
+use calibox_transport::{
     Flow, Handler,
     udp::{Association, Datagram},
 };
@@ -184,7 +184,7 @@ pub(super) async fn connect(endpoint: Arc<Endpoint>, target: Address) -> Result<
             SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
             SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
         };
-        let socket = match calibox_core::net::udp_socket(bind) {
+        let socket = match calibox_transport::net::udp_socket(bind) {
             Ok(socket) => socket,
             Err(error) => {
                 last_error = Some(error);

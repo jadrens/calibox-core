@@ -1,5 +1,5 @@
 //! REALITY record layer adapted from cfal/shoes 0.3.2 (MIT, see LICENSE).
-//! Only the synchronous handshake and record codecs are included. calibox owns
+//! Only the synchronous handshake and record codecs are included. calibox-core owns
 //! routing, transport I/O, authentication policy and the application protocol.
 #![forbid(unsafe_code)]
 mod buf_reader;

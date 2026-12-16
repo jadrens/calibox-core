@@ -400,7 +400,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
-name = "calibox"
+name = "calibox-config"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "calibox-dns",
+ "calibox-group",
+ "calibox-sniffer",
+ "calibox-tun",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "uuid",
+]
+
+[[package]]
+name = "calibox-core"
 version = "0.1.0"
 dependencies = [
  "aes",
@@ -408,7 +423,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "calibox-config",
- "calibox-core",
  "calibox-dns",
  "calibox-group",
  "calibox-inbound",
@@ -416,6 +430,7 @@ dependencies = [
  "calibox-outbound",
  "calibox-route",
  "calibox-sniffer",
+ "calibox-transport",
  "calibox-tun",
  "calibox-webapi",
  "futures-util",
@@ -440,34 +455,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "calibox-config"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "calibox-dns",
- "calibox-group",
- "calibox-sniffer",
- "calibox-tun",
- "serde",
- "serde_json",
- "serde_yaml_ng",
- "uuid",
-]
-
-[[package]]
-name = "calibox-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "libc",
- "socket2",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
 name = "calibox-dirtls"
 version = "0.1.0"
 dependencies = [
@@ -476,8 +463,8 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bytes",
- "calibox-core",
  "calibox-reality",
+ "calibox-transport",
  "ctr",
  "hkdf",
  "hmac",
@@ -496,7 +483,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytes",
- "calibox-core",
+ "calibox-transport",
  "hickory-proto",
  "http",
  "http-body-util",
@@ -537,7 +524,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "bytes",
- "calibox-core",
+ "calibox-transport",
  "http",
  "http-body",
  "http-body-util",
@@ -569,11 +556,11 @@ dependencies = [
  "anyhow",
  "async-trait",
  "calibox-config",
- "calibox-core",
  "calibox-dirtls",
  "calibox-hy2",
  "calibox-proxy",
  "calibox-ss",
+ "calibox-transport",
  "libc",
  "serde",
  "serde_json",
@@ -597,12 +584,12 @@ dependencies = [
  "anyhow",
  "async-trait",
  "calibox-config",
- "calibox-core",
  "calibox-dirtls",
  "calibox-dns",
  "calibox-hy2",
  "calibox-proxy",
  "calibox-ss",
+ "calibox-transport",
  "tokio",
 ]
 
@@ -614,7 +601,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bytes",
- "calibox-core",
+ "calibox-transport",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -679,7 +666,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bytes",
- "calibox-core",
+ "calibox-transport",
  "futures-util",
  "hmac",
  "http",
@@ -701,12 +688,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "calibox-transport"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "libc",
+ "socket2",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "calibox-tun"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "calibox-core",
+ "calibox-transport",
  "etherparse 0.21.1",
  "futures-util",
  "ipnet",

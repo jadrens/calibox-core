@@ -133,7 +133,7 @@ route:
 """)
         log = Path(workspace) / "calibox.log"
         with log.open("w") as output:
-            proc = sp.Popen(["target/debug/calibox", "-c", str(config)], env=env, stdout=output)
+            proc = sp.Popen(["target/debug/calibox-core", "-c", str(config)], env=env, stdout=output)
         try:
             for _ in range(80):
                 assert proc.poll() is None
@@ -325,7 +325,7 @@ route:
                      ['-4', 'route', 'add', 'table', '2022', '192.0.2.0/24', 'dev', 'test0']]:
         sp.run(['ip', *conflict], check=True)
         before = policy_state()
-        result = sp.run(['target/debug/calibox', '-c', str(config)], env=env, timeout=5, capture_output=True)
+        result = sp.run(['target/debug/calibox-core', '-c', str(config)], env=env, timeout=5, capture_output=True)
         assert result.returncode != 0 and b'is in use' in result.stderr, result.stderr
         assert policy_state() == before and snapshot() == previous
         conflict[2] = 'del'

@@ -233,7 +233,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let request = format!(
-        "GET {target} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: calibox\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+        "GET {target} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: calibox-core\r\nAccept: */*\r\nConnection: close\r\n\r\n"
     );
     stream
         .write_all(request.as_bytes())
@@ -274,8 +274,8 @@ async fn probe_with_connector<F, Fut>(
     tls_config: Option<Arc<ClientConfig>>,
 ) -> Result<u16>
 where
-    F: FnOnce(calibox_core::Flow) -> Fut,
-    Fut: Future<Output = Result<calibox_core::Stream>>,
+    F: FnOnce(calibox_transport::Flow) -> Fut,
+    Fut: Future<Output = Result<calibox_transport::Stream>>,
 {
     if timeout_ms == 0 {
         bail!("timeout_ms must be greater than 0");
@@ -292,7 +292,7 @@ where
         None
     };
 
-    let flow = calibox_core::Flow {
+    let flow = calibox_transport::Flow {
         inbound: PROBE_INBOUND.to_string(),
         source: SocketAddr::from(([127, 0, 0, 1], 0)),
         host: parsed.host.clone(),
@@ -340,7 +340,7 @@ pub fn validate(url: &str, expected: Option<&str>) -> Result<()> {
 }
 
 pub async fn probe(
-    handler: &dyn calibox_core::Handler,
+    handler: &dyn calibox_transport::Handler,
     url: &str,
     timeout_ms: u64,
     expected_status: Option<&str>,
@@ -520,7 +520,7 @@ mod tests {
                         .await
                         .unwrap();
                 });
-                Ok(Box::new(client) as calibox_core::Stream)
+                Ok(Box::new(client) as calibox_transport::Stream)
             },
             "http://www.gstatic.com/generate_204",
             2000,
@@ -554,7 +554,7 @@ mod tests {
                         .write_all(b"HTTP/1.1 503 Service Unavailable\r\n\r\n")
                         .await;
                 });
-                Ok(Box::new(client) as calibox_core::Stream)
+                Ok(Box::new(client) as calibox_transport::Stream)
             },
             "http://example.test/generate_204",
             2000,
@@ -573,7 +573,7 @@ mod tests {
                     let _ = server.read(&mut buf).await;
                     let _ = server.write_all(b"GARBAGE\r\n\r\n").await;
                 });
-                Ok(Box::new(client) as calibox_core::Stream)
+                Ok(Box::new(client) as calibox_transport::Stream)
             },
             "http://example.test/generate_204",
             2000,
@@ -591,7 +591,7 @@ mod tests {
             |_flow| async {
                 let (client, _server) = duplex(4096);
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                Ok(Box::new(client) as calibox_core::Stream)
+                Ok(Box::new(client) as calibox_transport::Stream)
             },
             "http://example.test/generate_204",
             50,
@@ -626,7 +626,7 @@ mod tests {
                         .unwrap();
                     tls.flush().await.unwrap();
                 });
-                Ok(Box::new(client) as calibox_core::Stream)
+                Ok(Box::new(client) as calibox_transport::Stream)
             },
             "https://example.test/generate_204",
             3000,
@@ -655,7 +655,7 @@ mod tests {
                         .unwrap();
                     tls.flush().await.unwrap();
                 });
-                Ok(Box::new(client) as calibox_core::Stream)
+                Ok(Box::new(client) as calibox_transport::Stream)
             },
             "https://[::1]/generate_204",
             3000,
@@ -674,7 +674,7 @@ mod tests {
                 tokio::spawn(async move {
                     let _ = acc.accept(server).await;
                 });
-                Ok(Box::new(client) as calibox_core::Stream)
+                Ok(Box::new(client) as calibox_transport::Stream)
             },
             "https://wrong-host.test/generate_204",
             3000,
@@ -692,7 +692,7 @@ mod tests {
                 tokio::spawn(async move {
                     let _ = acc.accept(server).await;
                 });
-                Ok(Box::new(client) as calibox_core::Stream)
+                Ok(Box::new(client) as calibox_transport::Stream)
             },
             "https://example.test/generate_204",
             3000,

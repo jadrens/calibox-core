@@ -6,7 +6,7 @@ pub(crate) mod v2ray;
 use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
 
 use anyhow::{Result, anyhow, bail, ensure};
-use calibox_core::Stream;
+use calibox_transport::Stream;
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::net::TcpStream;

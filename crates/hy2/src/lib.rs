@@ -1,4 +1,4 @@
-//! Hysteria 2 transport for calibox.
+//! Hysteria 2 transport for calibox-core.
 #![forbid(unsafe_code)]
 
 mod auth;

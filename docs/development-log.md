@@ -134,3 +134,7 @@ TUN 使用逻辑入站名交付 TCP/UDP 流量，53 端口也交给根引擎。H
 - 在 DNS 修复基线上合并 `feat/sniffer`。引擎先处理 53 端口接管与 Fake-IP 还原，再按配置决定是否从 TLS ClientHello、HTTP/1.x Host 或 QUIC Initial 获取路由域名。各协议可独立控制出站目标覆盖。
 - TCP 读写和 flush 共用嗅探截止时间，超时按原目标选路，已缓冲字节通过原计量流发送。UDP 在首次 send 时选择出站，后续数据报复用该会话。出站仍通过 `Handler::connect` 和 `Handler::associate` 建立。
 - 控制器支持 `GET/PATCH /configs` 的 `sniffing` 和连接快照的 `metadata.sniffHost`。增加逾期写入、HTTP 版本、UDP 连续包和首包计量回归。详见[嗅探验收记录](../.agent/logs/20261216-devin-17da3343-sniffer-acceptance.md)。
+
+## 2026-12-16 · calibox-core 命名
+
+- 根 Cargo 包、CLI、控制器版本与示例统一使用 `calibox-core`。`crates/core` 提供的基础传输库改名 `calibox-transport`。宿主动态库使用显式库名 `calibox`，导出 `calibox_run_v1`。

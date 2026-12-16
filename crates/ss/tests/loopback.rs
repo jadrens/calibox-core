@@ -3,11 +3,11 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use anyhow::{Result, bail, ensure};
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use calibox_core::{
+use calibox_ss::{Inbound, PluginOpts, Proxy, UdpOverTcp, outbound, prepare, validate};
+use calibox_transport::{
     Flow, Handler, Stream,
     udp::{Association, Datagram},
 };
-use calibox_ss::{Inbound, PluginOpts, Proxy, UdpOverTcp, outbound, prepare, validate};
 use rand::Rng;
 use rustls::{
     ServerConfig as TlsServerConfig,

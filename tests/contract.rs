@@ -142,7 +142,7 @@ route:
     );
     std::fs::write(&cfg, &yaml)?;
     drop((socks, dns, dns_udp, api_listener));
-    let mut child = Command::new(env!("CARGO_BIN_EXE_calibox"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_calibox-core"))
         .arg("-c")
         .arg(&cfg)
         .kill_on_drop(true)
@@ -195,7 +195,7 @@ route:
     ] {
         std::fs::write(&cfg, format!("{yaml}\n{extra}\n"))?;
         let _startup = STARTUP.lock().await;
-        let result = Command::new(env!("CARGO_BIN_EXE_calibox"))
+        let result = Command::new(env!("CARGO_BIN_EXE_calibox-core"))
             .args(["--check", "-c"])
             .arg(&cfg)
             .output()
@@ -243,7 +243,7 @@ route:
     // Keep the configured TCP port busy when the DNS service is disabled.
     let _reserved = (!enable).then_some(dns);
     drop((socks, dns_udp, api_listener));
-    let mut child = Command::new(env!("CARGO_BIN_EXE_calibox"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_calibox-core"))
         .arg("-c")
         .arg(&cfg)
         .kill_on_drop(true)
@@ -285,7 +285,7 @@ route:
         let proxy = calibox_outbound::build(&serde_json::from_value(serde_json::json!({
             "name":"test", "type":"socks5", "server":"127.0.0.1", "port":listener.port()
         }))?)?;
-        let flow = calibox_core::Flow {
+        let flow = calibox_transport::Flow {
             user: None,
             inbound: "test".into(),
             source: listener,
@@ -355,7 +355,7 @@ route: ["MATCH,DIRECT"]
         );
         std::fs::write(&cfg, yaml)?;
         let _startup = STARTUP.lock().await;
-        let result = Command::new(env!("CARGO_BIN_EXE_calibox"))
+        let result = Command::new(env!("CARGO_BIN_EXE_calibox-core"))
             .args(["--check", "-c"])
             .arg(&cfg)
             .output()

@@ -3,7 +3,7 @@ use std::{convert::Infallible, net::Ipv6Addr};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use calibox_core::{Flow, Stream};
+use calibox_transport::{Flow, Stream};
 use http_body_util::{Either, Empty};
 use hyper::{
     HeaderMap, Method, Request, Response, StatusCode, Uri, body::Incoming,
@@ -123,7 +123,7 @@ async fn forward(mut req: Request<Incoming>, mut session: Session) -> Result<Rep
         let mut reply = status(StatusCode::PROXY_AUTHENTICATION_REQUIRED);
         reply.headers_mut().insert(
             header::PROXY_AUTHENTICATE,
-            header::HeaderValue::from_static("Basic realm=\"calibox\""),
+            header::HeaderValue::from_static("Basic realm=\"calibox-core\""),
         );
         return Ok(reply);
     }

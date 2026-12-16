@@ -874,7 +874,7 @@ async fn exchange_udp(addr: SocketAddr, wire: &[u8], expected_id: u16) -> Result
         "0.0.0.0:0".parse().unwrap()
     };
     let socket = UdpSocket::bind(bind_addr).await?;
-    calibox_core::net::mark(&socket)?;
+    calibox_transport::net::mark(&socket)?;
     socket.connect(addr).await?;
     socket.send(wire).await?;
     let mut buf = [0u8; 4096];
@@ -888,7 +888,7 @@ async fn exchange_udp(addr: SocketAddr, wire: &[u8], expected_id: u16) -> Result
 }
 
 async fn exchange_tcp(addr: SocketAddr, wire: &[u8], expected_id: u16) -> Result<Message> {
-    let mut stream = calibox_core::net::connect(addr).await?;
+    let mut stream = calibox_transport::net::connect(addr).await?;
     write_framed(&mut stream, wire).await?;
     let resp_bytes = read_framed(&mut stream).await?;
     let resp = Message::from_vec(&resp_bytes)?;
@@ -903,7 +903,7 @@ async fn exchange_dot(
     wire: &[u8],
     expected_id: u16,
 ) -> Result<Message> {
-    let tcp = calibox_core::net::connect(addr).await?;
+    let tcp = calibox_transport::net::connect(addr).await?;
     let server_name = validate_server_name(sni)?;
     let mut tls = TlsConnector::from(tls_config)
         .connect(server_name, tcp)
@@ -923,7 +923,7 @@ async fn exchange_doh(
     zero_id_wire: &[u8],
     orig_id: u16,
 ) -> Result<Message> {
-    let tcp = calibox_core::net::connect(addr).await?;
+    let tcp = calibox_transport::net::connect(addr).await?;
     let body = if let Some((sni, tls_config)) = tls {
         let server_name = validate_server_name(sni)?;
         let stream = TlsConnector::from(tls_config.clone())
@@ -982,7 +982,7 @@ async fn exchange_doq(
         "0.0.0.0:0".parse().unwrap()
     };
     let std_socket = std::net::UdpSocket::bind(bind_addr)?;
-    calibox_core::net::mark(&std_socket)?;
+    calibox_transport::net::mark(&std_socket)?;
     let mut endpoint = quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
         None,

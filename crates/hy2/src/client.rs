@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
-use calibox_core::{Flow, Handler, Stream};
+use calibox_transport::{Flow, Handler, Stream};
 use http::HeaderValue;
 use quinn::{AsyncUdpSocket, Connection, Endpoint, Runtime};
 use tokio::{
@@ -177,7 +177,7 @@ impl Outbound {
                 };
                 let runtime = Arc::new(quinn::TokioRuntime);
                 let mut socket: Arc<dyn AsyncUdpSocket> =
-                    runtime.wrap_udp_socket(calibox_core::net::udp_socket(bind)?)?;
+                    runtime.wrap_udp_socket(calibox_transport::net::udp_socket(bind)?)?;
                 if let Some((ports, interval)) = hop {
                     socket = Arc::new(hop::Client::new(socket, remote, ports, interval));
                 }
@@ -347,7 +347,7 @@ impl Handler for Outbound {
         .context("HY2 TCP connect timeout")?
     }
 
-    async fn associate(&self, flow: Flow) -> Result<Option<calibox_core::udp::Association>> {
+    async fn associate(&self, flow: Flow) -> Result<Option<calibox_transport::udp::Association>> {
         ensure!(self.udp, "HY2 UDP disabled");
         let address = wire::target(&flow)?;
         timeout(TIMEOUT, async {

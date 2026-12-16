@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Result, anyhow, bail};
 use bytes::Bytes;
-use calibox_core::Stream;
+use calibox_transport::Stream;
 use futures_util::{Sink, Stream as FuturesStream};
 use http::Request;
 use rustls::{

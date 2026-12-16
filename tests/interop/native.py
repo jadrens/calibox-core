@@ -27,7 +27,7 @@ def validate(config, valid):
         path = Path(directory) / 'test.yaml'
         path.symlink_to(f'/proc/self/fd/{config_fd}')
         try:
-            result = subprocess.run(['target/debug/calibox', '--check', '-c', str(path)],
+            result = subprocess.run(['target/debug/calibox-core', '--check', '-c', str(path)],
                                     pass_fds=(config_fd,), capture_output=True, timeout=10, env=dict(os.environ, PATH=''))
         finally:
             os.close(config_fd)

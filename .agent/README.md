@@ -1,4 +1,4 @@
-# calibox 多 AI 协作日志
+# calibox-core 多 AI 协作日志
 
 每个会话在每条任务分支的 [logs/](logs/) 下单独写一份 Markdown。使用仓库相对路径，便于其他 AI 检索同一模块的改动。
 

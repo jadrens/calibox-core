@@ -18,11 +18,11 @@ async fn main() -> Result<()> {
             "-c" | "--config" => path = args.next().context("missing config path")?.into(),
             "-t" | "--check" => check = true,
             "-h" | "--help" => {
-                println!("calibox [-c config.yaml] [--check]");
+                println!("{} [-c config.yaml] [--check]", env!("CARGO_PKG_NAME"));
                 return Ok(());
             }
             "-V" | "--version" => {
-                println!("calibox {}", env!("CARGO_PKG_VERSION"));
+                println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
             _ => anyhow::bail!("unknown option {arg}"),

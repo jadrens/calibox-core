@@ -9,7 +9,7 @@
 ```rust
 use std::sync::Arc;
 use anyhow::Result;
-use calibox_core::Handler;
+use calibox_transport::Handler;
 use calibox_proxy::{Inbound, Outbound, Proxy, serve};
 use serde_json::{Value, from_value};
 use tokio::net::TcpListener;

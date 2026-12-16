@@ -264,7 +264,7 @@ async fn flush_fakeip(State(app): State<App>) -> Result<StatusCode, ControlError
 
 async fn version() -> Json<Value> {
     Json(json!({
-        "version": concat!("calibox ", env!("CARGO_PKG_VERSION")),
+        "version": concat!("calibox-core ", env!("CARGO_PKG_VERSION")),
         "premium": false,
         "meta": false,
     }))

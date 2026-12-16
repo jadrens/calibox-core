@@ -8,7 +8,7 @@ use std::{
 
 use crate::{Config, Stack};
 use anyhow::{Context, Result, bail, ensure};
-use calibox_core::{Flow, Handler};
+use calibox_transport::{Flow, Handler};
 use etherparse::{IpNumber, IpSlice, PacketBuilder, TcpSlice, UdpSlice};
 use futures_util::{SinkExt, StreamExt};
 use netstack_smoltcp::{IpFilters, StackBuilder};
@@ -180,7 +180,7 @@ impl Dispatcher {
     pub(crate) async fn tcp(
         &self,
         _slot: OwnedSemaphorePermit,
-        mut client: impl calibox_core::Io,
+        mut client: impl calibox_transport::Io,
         source: SocketAddr,
         target: SocketAddr,
     ) -> Result<()> {
@@ -197,7 +197,7 @@ impl Dispatcher {
 
     fn udp(
         &self,
-        sessions: &mut calibox_core::udp::Sessions<Endpoints>,
+        sessions: &mut calibox_transport::udp::Sessions<Endpoints>,
         source: SocketAddr,
         target: SocketAddr,
         data: Vec<u8>,
@@ -268,8 +268,9 @@ pub(crate) async fn run_with_dispatcher(
     let runner = runner.context("missing TCP runner")?;
     let mut listener = listener.context("missing TCP listener")?;
     let mut tcp = JoinSet::new();
-    let mut udp =
-        calibox_core::udp::Sessions::<Endpoints>::new(udp_session_limit(config.max_udp_sessions));
+    let mut udp = calibox_transport::udp::Sessions::<Endpoints>::new(udp_session_limit(
+        config.max_udp_sessions,
+    ));
     if config.endpoint_independent_nat {
         udp.set_reply_peer(|key, peer| key.target = peer);
     }

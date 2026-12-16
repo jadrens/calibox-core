@@ -15,11 +15,11 @@ mod vless;
 mod xudp;
 
 use anyhow::{Result, ensure};
-use calibox_core::{Flow, Handler, Stream};
 use calibox_reality::{
     RealityClientConfig, RealityClientConnection, RealityServerConfig, RealityServerConnection,
     fingerprint::Fingerprint,
 };
+use calibox_transport::{Flow, Handler, Stream};
 use config::Id;
 pub use config::{Inbound, Proxy};
 use transport::Connection;
@@ -122,8 +122,8 @@ async fn relay_tls(
 ) -> Result<()> {
     #[cfg(target_os = "linux")]
     if let Some(path) = _handler.direct_tcp(upstream)
-        && let Ok(up) = calibox_core::splice::Pipe::new()
-        && let Ok(down) = calibox_core::splice::Pipe::new()
+        && let Ok(up) = calibox_transport::splice::Pipe::new()
+        && let Ok(down) = calibox_transport::splice::Pipe::new()
     {
         tracing::debug!("dirtls TCP splice");
         tokio::try_join!(
@@ -203,7 +203,7 @@ impl Outbound {
     }
     async fn dial(&self) -> Result<TcpStream> {
         let socket =
-            calibox_core::net::connect_with_tfo((self.server.as_str(), self.port), self.tfo)
+            calibox_transport::net::connect_with_tfo((self.server.as_str(), self.port), self.tfo)
                 .await?;
         socket.set_nodelay(true)?;
         Ok(socket)
@@ -345,7 +345,7 @@ impl Handler for Outbound {
         });
         Ok(Box::new(app))
     }
-    async fn associate(&self, flow: Flow) -> Result<Option<calibox_core::udp::Association>> {
+    async fn associate(&self, flow: Flow) -> Result<Option<calibox_transport::udp::Association>> {
         ensure!(
             self.udp && (self.udp443 || flow.port != 443),
             "VLESS UDP disabled"
@@ -368,7 +368,7 @@ pub struct Server {
 impl Server {
     pub async fn bind(&self, address: SocketAddr) -> Result<TcpListener> {
         if self.tfo {
-            return Ok(calibox_core::net::listen_tfo(address)?);
+            return Ok(calibox_transport::net::listen_tfo(address)?);
         }
         Ok(TcpListener::bind(address).await?)
     }
@@ -401,7 +401,7 @@ impl Server {
         conn.validate_client_hello(bytes)?;
         self.remember(bytes[11..43].try_into()?)?;
         // Use the configured TLS target only after the REALITY identity has been verified.
-        let mut target = calibox_core::net::connect(self.target.as_str()).await?;
+        let mut target = calibox_transport::net::connect(self.target.as_str()).await?;
         target.write_all(bytes).await?;
         let mut records = vec![server_hello(&mut target).await?.into()];
         for _ in 0..2 {
@@ -542,7 +542,7 @@ impl Server {
         let limit = Arc::new(tokio::sync::Semaphore::new(1024));
         loop {
             let permit = limit.clone().acquire_owned().await?;
-            let (client, source) = calibox_core::net::accept(&listener).await?;
+            let (client, source) = calibox_transport::net::accept(&listener).await?;
             let server = server.clone();
             let handler = handler.clone();
             let name = name.clone();

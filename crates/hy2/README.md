@@ -1,6 +1,6 @@
 # calibox-hy2
 
-Rust 2024 的 Hysteria 2 入站和出站。传输层使用 Quinn、rustls 和 h3，依赖同级的 calibox-core。已在 Linux 验证，网络接口只依赖 Tokio 和标准库，便于后续适配 Windows。
+Rust 2024 的 Hysteria 2 入站和出站。传输层使用 Quinn、rustls 和 h3，依赖同级的 calibox-transport。已在 Linux 验证，网络接口只依赖 Tokio 和标准库，便于后续适配 Windows。
 
 ## 接入 v1
 
@@ -28,8 +28,8 @@ impl Outbound {
 ```json
 {
   "password": "<由调用方填入>",
-  "cert": "/etc/calibox/fullchain.pem",
-  "key": "/etc/calibox/key.pem",
+  "cert": "/etc/calibox-core/fullchain.pem",
+  "key": "/etc/calibox-core/key.pem",
   "udp": true
 }
 ```

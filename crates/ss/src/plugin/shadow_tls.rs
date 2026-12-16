@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Result, anyhow, bail, ensure};
-use calibox_core::Stream;
+use calibox_transport::Stream;
 use hmac::{Hmac, Mac};
 use rand::Rng;
 use rustls::pki_types::ServerName;
@@ -221,7 +221,7 @@ impl ShadowTlsConfig {
     {
         let client_hello = read_tls_frame(&mut client).await?;
         let (hs_host, hs_port) = split_host_port(&self.handshake_server)?;
-        let mut handshake = calibox_core::net::connect((hs_host, hs_port)).await?;
+        let mut handshake = calibox_transport::net::connect((hs_host, hs_port)).await?;
         handshake.write_all(&client_hello).await?;
 
         if !verify_v3_client_hello(&client_hello, &self.password)? {
@@ -310,7 +310,7 @@ impl ShadowTlsConfig {
     {
         let client_hello = read_tls_frame(&mut client).await?;
         let (hs_host, hs_port) = split_host_port(&self.handshake_server)?;
-        let mut handshake = calibox_core::net::connect((hs_host, hs_port)).await?;
+        let mut handshake = calibox_transport::net::connect((hs_host, hs_port)).await?;
         handshake.write_all(&client_hello).await?;
 
         let (mut client_read, mut client_write) = tokio::io::split(client);

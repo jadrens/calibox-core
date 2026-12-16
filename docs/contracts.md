@@ -1,4 +1,4 @@
-# calibox 模块契约 v2
+# calibox-core 模块契约 v2
 
 共享 ABI 以 `crates/core/src/lib.rs` 中的 `Flow`、`Stream`、`Handler` 为准。根应用负责把配置、平台适配器、DNS、路由和组装配到同一个运行时。协议实现通过 core 交换业务流。接口变更须先更新 core、本文和集成用例，再同步所有调用方。
 
@@ -52,7 +52,7 @@ TUN、SOCKS5 和 HY2 入口使用 `udp::Sessions`。TUN 以端点对为键，SOC
 
 ## Linux 自动路由
 
-根程序在构建节点前配置进程级 `routing-mark`。出站通过 `calibox_core::net::connect` 或在连接前调用 `mark`。Linux TUN 管理策略的生命周期，在释放设备前逆序删除本实例添加的规则和路由。路由策略仅对启用 `auto-route` 的地址族生效。系统解析器的例外见[配置](configuration.md#平台接入)。
+根程序在构建节点前配置进程级 `routing-mark`。出站通过 `calibox_transport::net::connect` 或在连接前调用 `mark`。Linux TUN 管理策略的生命周期，在释放设备前逆序删除本实例添加的规则和路由。路由策略仅对启用 `auto-route` 的地址族生效。系统解析器的例外见[配置](configuration.md#平台接入)。
 
 
 ## UDP 缓冲与 Unix 资源压力

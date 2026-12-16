@@ -173,7 +173,7 @@ impl Client {
         &self,
         conn: Connection,
         address: String,
-    ) -> Result<calibox_core::udp::Association> {
+    ) -> Result<calibox_transport::udp::Association> {
         let session = self.next_session.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(64);
         let mut pending = self.pending.lock().unwrap();
@@ -211,7 +211,7 @@ impl Drop for Association {
 }
 
 #[async_trait::async_trait]
-impl calibox_core::udp::Datagram for Association {
+impl calibox_transport::udp::Datagram for Association {
     async fn send(&mut self, payload: Vec<u8>) -> Result<()> {
         self.packet_id = self.packet_id.wrapping_add(1).max(1);
         Packet {

@@ -1,5 +1,5 @@
 use anyhow::{Result, bail};
-use calibox_core::{Flow, Handler, Stream};
+use calibox_transport::{Flow, Handler, Stream};
 use std::sync::Arc;
 use tokio::net::UdpSocket;
 
@@ -8,7 +8,7 @@ pub struct Direct(pub calibox_dns::Resolver);
 impl Handler for Direct {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
         Ok(Box::new(
-            calibox_core::net::connect(
+            calibox_transport::net::connect(
                 self.0
                     .direct_addresses(&flow.host, flow.port)
                     .await?
@@ -17,9 +17,9 @@ impl Handler for Direct {
             .await?,
         ))
     }
-    async fn associate(&self, flow: Flow) -> Result<Option<calibox_core::udp::Association>> {
+    async fn associate(&self, flow: Flow) -> Result<Option<calibox_transport::udp::Association>> {
         let addr = self.0.direct_addresses(&flow.host, flow.port).await?[0];
-        let socket = UdpSocket::from_std(calibox_core::net::udp_socket(if addr.is_ipv4() {
+        let socket = UdpSocket::from_std(calibox_transport::net::udp_socket(if addr.is_ipv4() {
             "0.0.0.0:0"
         } else {
             "[::]:0"
@@ -32,13 +32,13 @@ impl Handler for Direct {
 struct DirectUdp(UdpSocket);
 
 #[async_trait::async_trait]
-impl calibox_core::udp::Datagram for DirectUdp {
+impl calibox_transport::udp::Datagram for DirectUdp {
     async fn send(&mut self, payload: Vec<u8>) -> Result<()> {
         self.0.send(&payload).await?;
         Ok(())
     }
     async fn recv(&mut self) -> Result<Vec<u8>> {
-        Ok(calibox_core::udp::recv_packet(&self.0).await?)
+        Ok(calibox_transport::udp::recv_packet(&self.0).await?)
     }
 }
 

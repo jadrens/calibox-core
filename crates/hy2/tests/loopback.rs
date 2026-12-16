@@ -8,8 +8,8 @@ use std::{
 
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
-use calibox_core::{Flow, Handler, Stream};
 use calibox_hy2::{Inbound, Outbound, Proxy, serve};
+use calibox_transport::{Flow, Handler, Stream};
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::{

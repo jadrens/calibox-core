@@ -30,7 +30,7 @@ route:
 
 ## 协议后端
 
-`--check` 和运行时使用同一组 Rust 适配器。默认只需一个 calibox 可执行文件。SS 和 SS2022 的 `obfs`、`v2ray-plugin` 和 `shadow-tls` 在进程内运行。显式指定其他 SIP003 程序名时需另行提供该可执行文件，出站构建时可能启动它。入站将客户端地址、逻辑入口和目标直接提交给核心。配置检查失败时返回错误，连接失败时沿用已选节点的错误处理策略。
+`--check` 和运行时使用同一组 Rust 适配器。默认只需一个 calibox-core 可执行文件。SS 和 SS2022 的 `obfs`、`v2ray-plugin` 和 `shadow-tls` 在进程内运行。显式指定其他 SIP003 程序名时需另行提供该可执行文件，出站构建时可能启动它。入站将客户端地址、逻辑入口和目标直接提交给核心。配置检查失败时返回错误，连接失败时沿用已选节点的错误处理策略。
 
 HY2 客户端默认使用 Chrome Parrot，启用 0-RTT 或设 `quic.disable-chrome-parrot: true` 时关闭。两端 `congestion: bbr` 支持 `standard`、`aggressive`、`conservative`。握手后可应用自定义窗口和双向流数。Chrome Parrot 的 `max-idle-timeout` 固定 30 秒，冲突值会产生警告。两端 `enable-zero-rtt` 默认关闭。持有票据时可提前发送认证、TCP 请求和数据，拒绝早期数据后最多重发一次，每条流最多 64 KiB，含请求头。
 
@@ -157,7 +157,7 @@ dns:
 | `false` | `false` | 关闭 | 按原目的地址走路由规则，本机应用沿用系统解析 |
 | `false` | `true` | 关闭 | 截获后查询配置的上游，未配置时使用系统解析器，A/AAAA 返回真实地址 |
 
-显式发往 `listen` 的查询由开启的内置 DNS 应答。普通连接在启用时先反查 Fake-IP，再按原始域名选路。关闭后跳过反查。域名目标交给命中的节点。拦截范围是进入 calibox 的明文 TCP/UDP 53 流量。绕过所有入站的 DNS 由系统处理。`GET /configs` 在 `dns` 下展示生效配置，省略数据库路径和 hosts 条目。`nameserver` 和 `default-nameserver` 列出上游地址，URL 只展示协议、主机和显式端口。
+显式发往 `listen` 的查询由开启的内置 DNS 应答。普通连接在启用时先反查 Fake-IP，再按原始域名选路。关闭后跳过反查。域名目标交给命中的节点。拦截范围是进入 calibox-core 的明文 TCP/UDP 53 流量。绕过所有入站的 DNS 由系统处理。`GET /configs` 在 `dns` 下展示生效配置，省略数据库路径和 hosts 条目。`nameserver` 和 `default-nameserver` 列出上游地址，URL 只展示协议、主机和显式端口。
 
 ### 双栈地址池
 
@@ -261,14 +261,14 @@ endif
 MAKE
 export MAKEFILES="$PWD/target/luajit-library.mk"
 export TARGET_AR="$ndk/llvm-ar rcus"
-cargo rustc --locked --bin calibox --target aarch64-linux-android -- \
+cargo rustc --locked --bin calibox-core --target aarch64-linux-android -- \
   -C link-arg="$("$CC_aarch64_linux_android" --print-libgcc-file-name)"
-"$ndk/llvm-strip" -o target/calibox-android target/aarch64-linux-android/debug/calibox
-adb push target/calibox-android /data/local/tmp/calibox-android
-adb push examples/android.yaml /data/local/tmp/calibox-android.yaml
-adb shell chmod 700 /data/local/tmp/calibox-android
-adb shell /data/local/tmp/calibox-android --check -c /data/local/tmp/calibox-android.yaml
-adb shell /data/local/tmp/calibox-android -c /data/local/tmp/calibox-android.yaml
+"$ndk/llvm-strip" -o target/calibox-core-android target/aarch64-linux-android/debug/calibox-core
+adb push target/calibox-core-android /data/local/tmp/calibox-core-android
+adb push examples/android.yaml /data/local/tmp/calibox-core-android.yaml
+adb shell chmod 700 /data/local/tmp/calibox-core-android
+adb shell /data/local/tmp/calibox-core-android --check -c /data/local/tmp/calibox-core-android.yaml
+adb shell /data/local/tmp/calibox-core-android -c /data/local/tmp/calibox-core-android.yaml
 ```
 
 客户端手动指定 SOCKS5 `127.0.0.1:17891`，需要内置 DNS 时向 `127.0.0.1:11053` 查询。SIGINT 和 SIGTERM 触发正常退出。Android CLI 在 `--check` 阶段拒绝 `proxy.tun` 和 `proxy.system-proxy`。APK 接入使用下文的 VpnService 共享库接口。

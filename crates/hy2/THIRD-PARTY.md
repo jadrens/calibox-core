@@ -2,4 +2,4 @@
 
 The congestion adapter, BBR sender and tests under `src/congestion` and `src/congestion.rs`, and the QUIC ClientHello plan in `src/chrome.rs` are adapted from [xray-rust, xray-transport](https://github.com/aimalygin/xray-rust/tree/06ad5e23e60da92c7c5e1b12a40baa71de5a05fa/crates/xray-transport/src), revision `06ad5e23e60da92c7c5e1b12a40baa71de5a05fa`. The original files are `quic_congestion.rs`, `quic_congestion/bbr.rs`, its submodules and `chrome_parrot.rs`. These files and modifications are covered by the Mozilla Public License 2.0 (see `LICENSE-MPL-2.0`). Distributors of binaries must make the corresponding covered source available and tell recipients how to obtain it under the MPL.
 
-calibox selects the controller directly at connection creation, retains the stock BBR factory for standard and uses Rust random shuffling for the TLS extension order. The reference trace harness and unrelated protocols are omitted.
+calibox-core selects the controller directly at connection creation, retains the stock BBR factory for standard and uses Rust random shuffling for the TLS extension order. The reference trace harness and unrelated protocols are omitted.

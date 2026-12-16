@@ -1,5 +1,5 @@
 use anyhow::{Result, bail, ensure};
-use calibox_core::Flow;
+use calibox_transport::Flow;
 use std::net::{IpAddr, SocketAddr};
 use tokio::{
     io::AsyncReadExt,
@@ -25,7 +25,7 @@ async fn unpack(mut packet: &[u8]) -> Result<(String, u16, &[u8])> {
 
 pub(super) async fn serve(mut control: TcpStream, session: Session, mut port: u16) -> Result<()> {
     let bind = SocketAddr::new(control.local_addr()?.ip(), 0);
-    let socket = match calibox_core::net::bind_udp(bind).await {
+    let socket = match calibox_transport::net::bind_udp(bind).await {
         Ok(socket) => socket,
         Err(error) => {
             reply(&mut control, 1, None).await?;
@@ -34,7 +34,7 @@ pub(super) async fn serve(mut control: TcpStream, session: Session, mut port: u1
     };
     reply(&mut control, 0, Some(socket.local_addr()?)).await?;
     let mut buffer = vec![0; MAX_DATAGRAM];
-    let mut sessions = calibox_core::udp::Sessions::<(SocketAddr, Vec<u8>)>::new(MAX_PENDING);
+    let mut sessions = calibox_transport::udp::Sessions::<(SocketAddr, Vec<u8>)>::new(MAX_PENDING);
     sessions.set_reply_peer(|(_, header), peer| {
         header.truncate(3);
         put_address(header, &peer.ip().to_string(), peer.port()).expect("valid UDP peer");
@@ -78,11 +78,11 @@ pub async fn associate(
     mut control: TcpStream,
     auth: Option<&Auth>,
     flow: Flow,
-) -> Result<calibox_core::udp::Association> {
+) -> Result<calibox_transport::udp::Association> {
     let peer = control.peer_addr()?;
     let unspecified = if peer.is_ipv4() { "0.0.0.0" } else { "::" };
     let (relay, port) = command(&mut control, auth, UDP_ASSOCIATE, unspecified, 0).await?;
-    let socket = UdpSocket::from_std(calibox_core::net::udp_socket((unspecified, 0))?)?;
+    let socket = UdpSocket::from_std(calibox_transport::net::udp_socket((unspecified, 0))?)?;
     // Some servers return a wildcard BND.ADDR; use the control peer in that case.
     if relay.parse::<IpAddr>().is_ok_and(|ip| ip.is_unspecified()) {
         socket.connect(SocketAddr::new(peer.ip(), port)).await?;
@@ -99,7 +99,7 @@ pub async fn associate(
 }
 
 #[async_trait::async_trait]
-impl calibox_core::udp::Datagram for Associate {
+impl calibox_transport::udp::Datagram for Associate {
     async fn send(&mut self, payload: Vec<u8>) -> Result<()> {
         let mut packet = self.header.clone();
         packet.extend(payload);
@@ -110,7 +110,7 @@ impl calibox_core::udp::Datagram for Associate {
         loop {
             let mut packet = tokio::select! {
                 _ = self.control.read_u8() => bail!("SOCKS5 UDP association closed"),
-                result = calibox_core::udp::recv_packet(&self.socket) => result?,
+                result = calibox_transport::udp::recv_packet(&self.socket) => result?,
             };
             if let Ok((_, _, data)) = unpack(&packet).await {
                 let header_len = packet.len() - data.len();

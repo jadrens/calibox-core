@@ -28,7 +28,7 @@ proxy:
     addresses: [172.19.0.1/32, 'fd00:19::1/128']
 ```
 
-- `stack` 默认为 `smoltcp`，使用 `netstack-smoltcp` 处理 TCP，UDP 直接交给 `calibox_core::udp::Sessions`。Linux 上 `mixed` 用内核 TCP 取代用户态 TCP；`system` 同时使用 Linux TCP 和 UDP 套接字。macOS/Windows/Android 仅支持 `smoltcp`。
+- `stack` 默认为 `smoltcp`，使用 `netstack-smoltcp` 处理 TCP，UDP 直接交给 `calibox_transport::udp::Sessions`。Linux 上 `mixed` 用内核 TCP 取代用户态 TCP；`system` 同时使用 Linux TCP 和 UDP 套接字。macOS/Windows/Android 仅支持 `smoltcp`。
 - `device` 默认值：Linux/Windows 为 `calibox0`，macOS 为 `utun`（内核自动分配 `utunN`）。
 - `mtu` 默认 `1500`，可配置为 `1420` 等值（IPv4 最低 `576`，启用 IPv6 时最低 `1280`）。
 - `addresses` 是本机接口的 CIDR 地址列表，默认值为 `["172.19.0.1/32"]`。仅手动路由下的 `smoltcp` 可用空列表让外部管理接口地址。
@@ -43,7 +43,7 @@ proxy:
 
 ```rust
 use std::sync::Arc;
-use calibox_core::Handler;
+use calibox_transport::Handler;
 use calibox_tun::{Config, prepare, serve};
 
 async fn start(

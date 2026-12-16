@@ -14,7 +14,7 @@ use std::{
 
 use anyhow::{Result, anyhow, bail, ensure};
 use async_trait::async_trait;
-use calibox_core::{Flow, Handler, Stream, udp::Association};
+use calibox_transport::{Flow, Handler, Stream, udp::Association};
 use serde::Deserialize;
 use shadowsocks::{
     ServerAddr, ServerConfig,
@@ -302,7 +302,11 @@ impl Handler for Client {
             .associate(flow)
             .await?
             .ok_or_else(|| anyhow!("Shadowsocks UDP disabled"))?;
-        timeout(SETUP_TIMEOUT, calibox_core::udp::exchange(session, data)).await?
+        timeout(
+            SETUP_TIMEOUT,
+            calibox_transport::udp::exchange(session, data),
+        )
+        .await?
     }
 
     async fn associate(&self, flow: Flow) -> Result<Option<Association>> {

@@ -1,7 +1,7 @@
 use super::*;
 use crate::{Config, serve};
 use async_trait::async_trait;
-use calibox_core::Stream;
+use calibox_transport::Stream;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, duplex},
     net::UnixDatagram,
@@ -150,7 +150,7 @@ async fn tcp_handshake_and_bidirectional_payload() {
 #[tokio::test]
 async fn rejected_udp_does_not_generate_a_reply() {
     let dispatcher = Dispatcher::new("vpn".into(), Arc::new(Mock), 0);
-    let mut sessions = calibox_core::udp::Sessions::new(1);
+    let mut sessions = calibox_transport::udp::Sessions::new(1);
     dispatcher.udp(
         &mut sessions,
         "[2001:db8::1]:32000".parse().unwrap(),
