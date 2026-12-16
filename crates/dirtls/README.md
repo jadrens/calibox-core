@@ -14,9 +14,9 @@ security:
 
 ## 配置
 
-- 两端都需要 `server-name`、`splice-secret` 和 `security`。`udp` 默认开启。节点密钥和用户身份由部署者单独配置。
-- 出站配置 `server`、`port`、`public-key`、`uuid`，可填 `short-id`。`encryption` 仅允许 `none`。`flow` 默认 `xtls-rprx-vision-udp443`，显式选择 `xtls-rprx-vision` 会拒绝 UDP/443。
-- 入站配置 `listen`、`private-key` 和 `target`（主机和端口）。使用单个 `uuid` 或非空 `users` 数组。每项需要 `uuid`，可在 `security.config.vision-seed` 整体覆盖节点默认值。入站 `flow` 允许 `xtls-rprx-vision`，`decryption` 允许 `none`。
+- 两端都需要 `splice-secret` 和 `security`。出站配置单个伪装域名 `server-name`；入站使用 `server-name` 或非空 `server-names` 数组（二选一互斥），在 ECH 拼接、原地升级和 REALITY 回落路径均按大小写无关且忽略末尾根点的域名集合匹配 SNI，证书生成回落使用首项规范化域名。`udp` 默认开启。节点密钥和用户身份由部署者单独配置。
+- 出站配置 `server`、`port`、`public-key`、`uuid`，可填 `short-id`。可选 `mldsa65-verify`（无填充 Base64URL 编码的 1952 字节 ML-DSA-65 公钥，用于校验服务端 REALITY 证书扩展；原地升级不受影响）。`encryption` 仅允许 `none`。`flow` 默认 `xtls-rprx-vision-udp443`，显式选择 `xtls-rprx-vision` 会拒绝 UDP/443。
+- 入站配置 `listen`、`private-key` 和 `target`（主机和端口）。可选 `mldsa65-seed`（无填充 Base64URL 编码的 32 字节 ML-DSA-65 种子，不得与 `private-key` 相同）与 `min-client-ver` / `max-client-ver`（1–3 段十进制数字如 `1.8.0` 或 `26.3.27`，每段 `0–255` 且满足下限不大于上限）。使用单个 `uuid` 或非空 `users` 数组。每项需要 `uuid`，可在 `security.config.vision-seed` 整体覆盖节点默认值。入站 `flow` 允许 `xtls-rprx-vision`，`decryption` 允许 `none`。
 - 入站可填 `short-id` 或 `short-ids`。每个 ID 为偶数个十六进制字符，上限 16。REALITY 的 `max-time-diff` 以毫秒计，默认 60000，时间戳精度为秒。
 - `vision-seed` 可省略，仅适用于包含 Vision 的安全类型。`packets` 上限 64，`regular-min`、`regular-max`、`long-min`、`long-max` 上限 2048 字节，`delay-min-ms`、`delay-max-ms` 和 `interval-ms` 上限 100 毫秒。`scheme` 支持从零开始的包索引、固定长度或长度区间及 `stop`。禁止将 `vision-seed` 直接放在节点或用户顶层。
 - 出站可填 `support-x25519mlkem768`（布尔，默认 `true`）：REALITY ClientHello 先发 X25519MLKEM768 再发 X25519，REALITY 认证使用普通 X25519。仅在对端早于该密钥交换的 REALITY 版本时设为 `false`。

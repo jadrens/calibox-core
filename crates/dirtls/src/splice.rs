@@ -25,16 +25,31 @@ const COMPACT: u8 = 32;
 
 pub struct Identity {
     pub cover: String,
+    covers: Vec<String>,
     salt: [u8; 32],
     pub(crate) user: [u8; 2],
 }
 impl Identity {
     pub fn new(cover: String, secret: String, id: String) -> Result<Self> {
-        validate(&cover, 443)?;
+        Self::with_covers(vec![cover], secret, id)
+    }
+    pub fn with_covers(covers: Vec<String>, secret: String, id: String) -> Result<Self> {
         ensure!(
-            cover.parse::<IpAddr>().is_err() && secret.len() >= 8,
+            !covers.is_empty() && secret.len() >= 8,
             "invalid dirtls identity"
         );
+        let mut normalized = Vec::with_capacity(covers.len());
+        for raw in covers {
+            validate(&raw, 443)?;
+            let name = raw.trim_end_matches('.').to_ascii_lowercase();
+            ensure!(
+                !name.is_empty() && name.parse::<IpAddr>().is_err(),
+                "invalid dirtls identity"
+            );
+            if !normalized.contains(&name) {
+                normalized.push(name);
+            }
+        }
         let mut uuid = crate::config::user_id(&id)?;
         uuid[6..8].fill(0);
         let hash = Sha256::new()
@@ -47,10 +62,18 @@ impl Identity {
             .finalize()
             .into();
         Ok(Self {
-            cover,
+            cover: normalized[0].clone(),
+            covers: normalized,
             salt,
             user: [hash[0], hash[1]],
         })
+    }
+    pub fn matches_sni(&self, ext: &[u8]) -> bool {
+        let Some(host) = sni_host(ext) else {
+            return false;
+        };
+        let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+        self.covers.iter().any(|cover| cover == &normalized)
     }
     fn keys(
         &self,
@@ -179,7 +202,7 @@ impl Identity {
         let mut hello = Hello::parse(raw)?;
         let i = hello.find(ECH).context("no ECH")?;
         let j = hello.find(SNI).context("no SNI")?;
-        ensure!(hello.extensions[j].1 == sni(&self.cover), "SNI mismatch");
+        ensure!(self.matches_sni(&hello.extensions[j].1), "SNI mismatch");
         let ext = &hello.extensions[i].1;
         ensure!(valid_header(ext) && ext.len() >= 42 + 144, "bad ECH header");
         let ephemeral: [u8; 32] = ext[8..40].try_into()?;
@@ -315,6 +338,24 @@ fn valid_header(ext: &[u8]) -> bool {
         && ext[..5] == HEADER
         && ext[6..8] == [0, 32]
         && u16::from_be_bytes([ext[40], ext[41]]) as usize == ext.len() - 42
+}
+fn sni_host(mut ext: &[u8]) -> Option<&str> {
+    let mut list = block(&mut ext).ok()?;
+    if !ext.is_empty() || list.is_empty() {
+        return None;
+    }
+    let mut host = None;
+    while !list.is_empty() {
+        let kind = byte(&mut list).ok()?;
+        let data = block(&mut list).ok()?;
+        if kind == 0 {
+            if host.is_some() || data.is_empty() {
+                return None;
+            }
+            host = Some(std::str::from_utf8(data).ok()?);
+        }
+    }
+    host
 }
 fn compact(ext: &[u8]) -> Option<u8> {
     if !valid_header(ext) {

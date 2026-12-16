@@ -1,7 +1,10 @@
 //! Outbound and inbound over loopback, with origins that do and do not
 //! complete a TLS 1.3 splice.
-use crate::{config::sample, direct_tests::server_hello};
-use anyhow::Result;
+use crate::{
+    config::{SampleOptions, sample, sample_with},
+    direct_tests::server_hello,
+};
+use anyhow::{Result, ensure};
 use calibox_reality::{RealityClientConfig, RealityClientConnection};
 use calibox_transport::{Flow, Handler, Stream};
 use std::sync::{
@@ -42,6 +45,7 @@ fn client_hello() -> Result<Vec<u8>> {
         short_id: [0; 8],
         server_name: "origin.example".into(),
         cipher_suites: vec![],
+        mldsa65_verify: None,
     })?
     .write_tls(&mut hello)?;
     Ok(hello)
@@ -61,6 +65,18 @@ struct Outcome {
 /// `answer` and then echoes. `corrupt` damages the end of the first flight
 /// the proxy server sends on the first connection.
 async fn flow(answer: Vec<u8>, corrupt: bool, fingerprint: Option<&str>) -> Result<Outcome> {
+    flow_with(
+        answer,
+        corrupt,
+        SampleOptions {
+            fingerprint: fingerprint.map(Into::into),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+async fn flow_with(answer: Vec<u8>, corrupt: bool, opts: SampleOptions) -> Result<Outcome> {
     let origin = TcpListener::bind("127.0.0.1:0").await?;
     let hello = client_hello()?;
     let expected = hello.clone();
@@ -113,7 +129,7 @@ async fn flow(answer: Vec<u8>, corrupt: bool, fingerprint: Option<&str>) -> Resu
     // shows up as a second connection.
     let front = TcpListener::bind("127.0.0.1:0").await?;
     let inbound = TcpListener::bind("127.0.0.1:0").await?;
-    let (mut outbound, server) = sample(front.local_addr()?.port(), &target_address, fingerprint)?;
+    let (mut outbound, server) = sample_with(front.local_addr()?.port(), &target_address, opts)?;
     // A failed upgrade must redial through the same handler, including after
     // the first connect future returns and the relay is running on its own.
     let dialer = Arc::new(Route {
@@ -360,4 +376,257 @@ fn unsupported_fingerprints_are_refused_at_load() {
     ] {
         assert!(sample(1, "127.0.0.1:1", Some(name)).is_err(), "{name}");
     }
+}
+
+async fn direct_reality_roundtrip(opts: SampleOptions) -> Result<()> {
+    let origin = TcpListener::bind("127.0.0.1:0").await?;
+    let route = Arc::new(Route {
+        origin: origin.local_addr()?,
+        opened: AtomicUsize::new(0),
+    });
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = origin.accept().await {
+            tokio::spawn(async move {
+                let mut data = [0; 4096];
+                loop {
+                    let n = socket.read(&mut data).await?;
+                    if n == 0 {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    socket.write_all(&data[..n]).await?;
+                }
+            });
+        }
+        #[allow(unreachable_code)]
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let target = TcpListener::bind("127.0.0.1:0").await?;
+    let target_address = target.local_addr()?.to_string();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = target.accept().await {
+            let mut data = [0; 4096];
+            let _ = socket.read(&mut data).await;
+            let mut flight = server_hello(0x1301, true);
+            flight.extend([20, 3, 3, 0, 1, 1, 23, 3, 3, 0, 40]);
+            flight.extend([5; 40]);
+            let _ = socket.write_all(&flight).await;
+        }
+    });
+
+    let inbound = TcpListener::bind("127.0.0.1:0").await?;
+    let inbound_port = inbound.local_addr()?.port();
+    let (outbound, server) = sample_with(inbound_port, &target_address, opts)?;
+    tokio::spawn(server.serve(inbound, "in".into(), route));
+
+    let mut app = outbound
+        .connect(Flow {
+            user: None,
+            inbound: "test".into(),
+            source: "127.0.0.1:9".parse()?,
+            host: "origin.example".into(),
+            port: 80,
+        })
+        .await?;
+    app.write_all(b"ping").await?;
+    let mut got = [0; 4];
+    timeout(Duration::from_secs(5), app.read_exact(&mut got)).await??;
+    ensure!(&got == b"ping", "unexpected echo");
+    Ok(())
+}
+
+async fn reject_unlisted_splice_roundtrip(opts: SampleOptions) -> Result<()> {
+    let origin = TcpListener::bind("127.0.0.1:0").await?;
+    let route = Arc::new(Route {
+        origin: origin.local_addr()?,
+        opened: AtomicUsize::new(0),
+    });
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = origin.accept().await {
+            let mut data = [0; 4096];
+            let _ = socket.read(&mut data).await;
+            let _ = socket.write_all(&server_hello(0x1301, true)).await;
+        }
+    });
+
+    let inbound = TcpListener::bind("127.0.0.1:0").await?;
+    let inbound_port = inbound.local_addr()?.port();
+    let (outbound, server) = sample_with(inbound_port, "127.0.0.1:1", opts)?;
+    tokio::spawn(server.serve(inbound, "in".into(), route));
+
+    let mut app = outbound
+        .connect(Flow {
+            user: None,
+            inbound: "test".into(),
+            source: "127.0.0.1:9".parse()?,
+            host: "origin.example".into(),
+            port: 443,
+        })
+        .await?;
+    app.write_all(&client_hello()?).await?;
+    let mut buf = [0; 16];
+    let n = timeout(Duration::from_secs(5), app.read(&mut buf)).await??;
+    ensure!(n == 0, "expected rejected connection, read {n} bytes");
+    Ok(())
+}
+
+#[tokio::test]
+async fn multi_domain_server_names_work_for_splice_upgrade_and_reality_fallback() -> Result<()> {
+    let tls13_answer = {
+        let mut answer = server_hello(0x1301, true);
+        answer.extend([20, 3, 3, 0, 1, 1]);
+        answer
+    };
+    let tls12_answer = {
+        let mut answer = server_hello(0xc02f, false);
+        answer.extend(b"certificate and the rest");
+        answer
+    };
+
+    for (client_name, expected_wire_sni) in [
+        ("cover.example", "cover.example"),
+        ("alt.example", "alt.example"),
+        ("ALT.EXAMPLE.", "alt.example"),
+    ] {
+        let opts = || SampleOptions {
+            outbound_server_name: client_name.into(),
+            inbound_server_name: None,
+            inbound_server_names: Some(vec!["Cover.Example.".into(), "alt.example".into()]),
+            ..Default::default()
+        };
+
+        let splice = flow_with(tls13_answer.clone(), false, opts()).await?;
+        assert!(splice.answer == tls13_answer);
+        assert_eq!((splice.wire.len(), splice.opened), (1, 1));
+        assert!(
+            client_hello_extensions(&splice.client_wire[0])
+                .iter()
+                .any(|(kind, body)| {
+                    *kind == crate::hello::SNI && *body == crate::hello::sni(expected_wire_sni)
+                })
+        );
+
+        let upgrade = flow_with(tls12_answer.clone(), false, opts()).await?;
+        assert!(upgrade.answer == tls12_answer);
+        assert_eq!((upgrade.wire.len(), upgrade.opened), (1, 1));
+
+        let fallback = flow_with(tls12_answer.clone(), true, opts()).await?;
+        assert!(fallback.answer == tls12_answer);
+        assert_eq!((fallback.wire.len(), fallback.opened), (2, 2));
+        assert!(
+            client_hello_extensions(&fallback.client_wire[1])
+                .iter()
+                .any(|(kind, body)| {
+                    *kind == crate::hello::SNI && *body == crate::hello::sni(expected_wire_sni)
+                })
+        );
+    }
+
+    let rejected_opts = || SampleOptions {
+        outbound_server_name: "other.example".into(),
+        inbound_server_name: None,
+        inbound_server_names: Some(vec!["cover.example".into(), "alt.example".into()]),
+        ..Default::default()
+    };
+    assert!(direct_reality_roundtrip(rejected_opts()).await.is_err());
+    reject_unlisted_splice_roundtrip(rejected_opts()).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mldsa65_seed_and_verify_work_across_reality_and_in_place_upgrade() -> Result<()> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    let seed = [0x33u8; calibox_reality::MLDSA65_SEED_LEN];
+    let verify_key = calibox_reality::mldsa65_public_key(&seed)?;
+    let wrong_verify = calibox_reality::mldsa65_public_key(&[0x34u8; 32])?;
+    let seed_b64 = URL_SAFE_NO_PAD.encode(seed);
+    let verify_b64 = URL_SAFE_NO_PAD.encode(verify_key);
+    let wrong_verify_b64 = URL_SAFE_NO_PAD.encode(wrong_verify);
+
+    let mut tls12_answer = server_hello(0xc02f, false);
+    tls12_answer.extend(b"certificate and the rest");
+
+    let upgrade = flow_with(
+        tls12_answer.clone(),
+        false,
+        SampleOptions {
+            mldsa65_seed: Some(seed_b64.clone()),
+            mldsa65_verify: Some(verify_b64.clone()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert!(upgrade.answer == tls12_answer);
+    assert_eq!((upgrade.wire.len(), upgrade.opened), (1, 1));
+
+    let fallback = flow_with(
+        tls12_answer.clone(),
+        true,
+        SampleOptions {
+            mldsa65_seed: Some(seed_b64.clone()),
+            mldsa65_verify: Some(verify_b64.clone()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert!(fallback.answer == tls12_answer);
+    assert_eq!((fallback.wire.len(), fallback.opened), (2, 2));
+
+    direct_reality_roundtrip(SampleOptions {
+        mldsa65_seed: Some(seed_b64.clone()),
+        mldsa65_verify: None,
+        ..Default::default()
+    })
+    .await?;
+
+    assert!(
+        direct_reality_roundtrip(SampleOptions {
+            mldsa65_seed: Some(seed_b64),
+            mldsa65_verify: Some(wrong_verify_b64),
+            ..Default::default()
+        })
+        .await
+        .is_err()
+    );
+
+    assert!(
+        direct_reality_roundtrip(SampleOptions {
+            mldsa65_seed: None,
+            mldsa65_verify: Some(verify_b64),
+            ..Default::default()
+        })
+        .await
+        .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn client_version_bounds_enforce_reality_handshakes() -> Result<()> {
+    direct_reality_roundtrip(SampleOptions {
+        min_client_ver: Some("1.8.0".into()),
+        max_client_ver: Some("1.8.0".into()),
+        ..Default::default()
+    })
+    .await?;
+
+    assert!(
+        direct_reality_roundtrip(SampleOptions {
+            min_client_ver: Some("1.8.1".into()),
+            ..Default::default()
+        })
+        .await
+        .is_err()
+    );
+
+    assert!(
+        direct_reality_roundtrip(SampleOptions {
+            max_client_ver: Some("1.7.9".into()),
+            ..Default::default()
+        })
+        .await
+        .is_err()
+    );
+    Ok(())
 }

@@ -98,7 +98,7 @@ security:
 
 出站 `flow` 默认 `xtls-rprx-vision-udp443`，支持通过 UDP/443 代理 HTTP/3。显式指定 `xtls-rprx-vision` 会拒绝 UDP/443。入站使用 `xtls-rprx-vision`。`udp: false` 关闭该节点的 UDP 转发。
 
-VLESS 出站默认启用 `support-x25519mlkem768`，`client-fingerprint` 仅支持 `chrome`（Chrome 155），省略时默认使用 `chrome`。两端可选 `tfo: true`，仅 Linux 和 Android 支持。TLS 1.2 和 HelloRetryRequest 可在同一 TCP 连接上升级，失败时回落。XUDP 的 IP 目标按源、账号和入出站复用隧道，域名保留独立关联。详见 [dirtls](../crates/dirtls/README.md)。
+VLESS 出站默认启用 `support-x25519mlkem768`，`client-fingerprint` 仅支持 `chrome`（Chrome 155），省略时默认使用 `chrome`，可选 `mldsa65-verify` 验证服务端 ML-DSA-65 证书扩展。入站支持单值 `server-name` 或多域名 `server-names`（互斥），并可选 `mldsa65-seed` 与 `min-client-ver` / `max-client-ver`。两端可选 `tfo: true`，仅 Linux 和 Android 支持。TLS 1.2 和 HelloRetryRequest 可在同一 TCP 连接上升级，失败时回落。XUDP 的 IP 目标按源、账号和入出站复用隧道，域名保留独立关联。详见 [dirtls](../crates/dirtls/README.md)。
 
 ### HY2 Brutal
 

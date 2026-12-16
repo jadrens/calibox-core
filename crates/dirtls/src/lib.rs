@@ -397,9 +397,10 @@ impl Server {
     async fn reality(&self, bytes: &[u8], client: TcpStream) -> Result<transport::Transport> {
         let hello = hello::Hello::parse(bytes)?;
         ensure!(
-            hello.extensions.iter().any(
-                |(kind, data)| *kind == hello::SNI && *data == hello::sni(&self.identity.cover)
-            ),
+            hello
+                .extensions
+                .iter()
+                .any(|(kind, data)| *kind == hello::SNI && self.identity.matches_sni(data)),
             "unexpected REALITY SNI"
         );
         let mut conn = RealityServerConnection::new(self.reality.clone())?;
@@ -573,6 +574,7 @@ mod tests {
             server_name: name.clone(),
             short_id,
             cipher_suites: vec![],
+            mldsa65_verify: None,
         })?;
         Ok((
             client,
@@ -584,6 +586,7 @@ mod tests {
                 min_client_version: None,
                 max_client_version: None,
                 cipher_suites: vec![],
+                mldsa65_seed: None,
             },
         ))
     }

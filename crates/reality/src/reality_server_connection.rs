@@ -57,6 +57,8 @@ pub struct RealityServerConfig {
     pub max_client_version: Option<[u8; 3]>,
     /// Supported TLS 1.3 cipher suites (empty = use defaults)
     pub cipher_suites: Vec<CipherSuite>,
+    /// Optional 32-byte ML-DSA-65 seed for signing the REALITY certificate extension.
+    pub mldsa65_seed: Option<[u8; 32]>,
 }
 
 /// Handshake state machine for REALITY server
@@ -308,6 +310,7 @@ impl RealityServerConnection {
             min_client_version: None,
             max_client_version: None,
             cipher_suites: Vec::new(),
+            mldsa65_seed: None,
         })?;
         conn.handshake_state = HandshakeState::ClientHelloValidated {
             info: ClientHelloInfo {
@@ -582,8 +585,16 @@ impl RealityServerConnection {
 
         // Get destination hostname for certificate
         let dest_hostname = self.config.dest.as_str();
-        // Generate HMAC-signed certificate
-        let (cert, signing_key) = generate_hmac_certificate(&info.auth_key, dest_hostname)?;
+        // Generate HMAC-signed certificate (with optional ML-DSA-65 extension)
+        let mldsa65 = self.config.mldsa65_seed.as_ref().map(|seed| {
+            (
+                seed,
+                info.client_hello_handshake.as_slice(),
+                server_hello.as_slice(),
+            )
+        });
+        let (cert, signing_key) =
+            generate_hmac_certificate(&info.auth_key, dest_hostname, mldsa65)?;
 
         // Build encrypted handshake messages
         let encrypted_extensions = match info.in_place.as_deref() {

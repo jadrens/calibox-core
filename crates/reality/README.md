@@ -17,12 +17,18 @@ REALITY 客户端与服务端的 TLS 1.3 记录层和握手，改编自 shoes 0.
 - `RealityServerConnection::in_place(masked, ephemeral_pub, keys)`：对掩码 ClientHello 直接生成 ServerHello（随机数前 16 字节为标签，回显 session ID，取客户端第一个 0x1301–0x1303 套件和第一个 0x11ec/0x001d 份额组）、ChangeCipherSpec 和一条填充到 2400–4200 字节的加密握手记录。混合组的 ML-KEM 密文是随机填充，握手密钥由 `X25519(服务端临时, 掩码临时) || 掩码共享密钥` 派生，长度等于套件哈希长度。
 - `RealityClientConnection::in_place(masked, ephemeral_priv, keys)`：从等待 ServerHello 开始，要求标签匹配和 session ID 回显，其余证书 HMAC、CertificateVerify、Finished 校验与普通 REALITY 相同。
 
+## ML-DSA-65 证书扩展签名与校验
+
+- `RealityServerConfig.mldsa65_seed` 可配置 32 字节 FIPS 204 种子（`MLDSA65_SEED_LEN`），在普通 REALITY 握手中通过 `aws-lc-rs` 对 `HMAC-SHA512(auth_key, ed25519_public_key || ClientHello || ServerHello)` 计算 ML-DSA-65 签名（3309 字节，空上下文），并写入叶证书首个扩展 `Extensions[0]`（OID `0.0`，省略 SAN 扩展以确保位置对齐 `xtls/reality` / `Xray-core`）。
+- `RealityClientConfig.mldsa65_verify` 可配置 1952 字节 ML-DSA-65 公钥（`MLDSA65_PUBLIC_KEY_LEN`），校验证书 HMAC 后进一步验签 `Extensions[0]`。省略该字段的客户端仍兼容携带 ML-DSA-65 扩展的服务端。
+- `RealityServerConnection::in_place` 与 `RealityClientConnection::in_place`（ECH 拼接原地升级）不使用 ML-DSA-65 扩展，与 `Xray-core` 的 `ech_in_place_tls13.go` 一致。
+
 ## 指纹
 
 `RealityClientConnection::new`、`with_hybrid` 与 `with_fingerprint(config, hybrid, Fingerprint::Chrome)` 默认按 uTLS `HelloChrome_155` / `HelloChrome_Auto`（`Chrome 155.0.8059.40` macOS）生成 ClientHello：包含套件表、GREASE 与首尾 GREASE 扩展、随机排列的 17 个中间扩展、ML-DSA（0x0904–0x0906）签名算法、28 个 Chrome Root Store `trust_anchors`（0xca34）、新版 ALPS（0x44cd）与 GREASE ECH（0xfe0d，含新 X25519 密钥与 144/176/208/240 字节随机负载），首条记录版本为 0x0301。`Fingerprint::parse` 只接受 `chrome`。
 
 ## 测试
 
-`cargo test -p calibox-reality`：72 项。`hybrid_tests` 4 项；`in_place_tests` 4 项（3 种套件 × 2 种份额组的握手与 ServerHello 字段、密钥对共享密钥/盐/ClientHello 的绑定、HRR/截断/改 session ID/改份额/改密文/错误 Finished 的拒绝、不可用的 ClientHello）；`fingerprint_tests` 4 项（Chrome 155 布局与默认构造逐字段、关闭混合组、与服务端及原地升级握手、不支持的名称）。
+`cargo test -p calibox-reality`：76 项。`hybrid_tests` 4 项；`in_place_tests` 4 项（3 种套件 × 2 种份额组的握手与 ServerHello 字段、密钥对共享密钥/盐/ClientHello 的绑定、HRR/截断/改 session ID/改份额/改密文/错误 Finished 的拒绝、不可用的 ClientHello）；`fingerprint_tests` 4 项（Chrome 155 布局与默认构造逐字段、关闭混合组、与服务端及原地升级握手、不支持的名称）；`mldsa65_tests` 4 项（Go 1.27 `crypto/mldsa` FIPS 204 公钥向量、`Extensions[0]` OID `0.0` 编码与篡改拒绝、ML-DSA-65 握手互通与兼容性、客户端版本上下界检查）。
 
-未与 Go 实现的 xtls/reality 实测互通。
+未与 Go 实现的 xtls/reality 在线实测互通；公钥派生已在 `mldsa65_tests` 对照 Go 1.27 实测向量。

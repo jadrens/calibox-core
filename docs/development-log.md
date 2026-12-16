@@ -152,3 +152,9 @@ TUN 使用逻辑入站名交付 TCP/UDP 流量，53 端口也交给根引擎。H
 - 将 `crates/reality` 的客户端指纹升级为 uTLS `HelloChrome_155`（`HelloChrome_Auto`，`Chrome 155.0.8059.40` macOS）：在 `signature_algorithms` 增加独立 GREASE 与 ML-DSA（`0x0904`–`0x0906`），携带 28 个 Chrome Root Store `trust_anchors`（`0xca34`）、新版 ALPS（`0x44cd`）及带新 X25519 密钥的 GREASE ECH（`0xfe0d`），保留中间 17 个扩展随机洗牌与首条记录版本 `0x0301`。
 - 移除 `firefox` 指纹预设与极简非浏览器默认握手；`RealityClientConnection::new` 与 `with_hybrid` 默认生成 Chrome 155 ClientHello，`Fingerprint::parse` 仅接受 `chrome`。
 - `crates/dirtls` 出站保留可选字段 `client-fingerprint`，省略时默认使用 `chrome`（Chrome 155），配置 `firefox` 或其他名称在加载阶段拒绝；同步更新配置说明、模块 README 与 Linux 示例模板。
+
+## 2026-12-16 · VLESS REALITY 多域名 server-names、ML-DSA-65 与客户端版本限制
+
+- `crates/dirtls` 入站新增 `server-names`（非空数组，与单值 `server-name` 互斥，规范化小写并去除末尾根点）：`Identity::with_covers` 与 `Identity::matches_sni` 通过 RFC 6066 `ServerNameList` 解析对齐入站 `Identity::open` 与回落 `Server::reality` 两条路径；回落证书伪装使用首项规范化域名。
+- `crates/reality` 复用现有 `aws-lc-rs` 稳定 PQDSA 接口实现 ML-DSA-65：服务端配置 `mldsa65_seed`（32 字节 FIPS 204 种子）时对 `HMAC-SHA512(auth_key, ed25519_public_key || ClientHello || ServerHello)` 签名并写入叶证书 `Extensions[0]`（OID `0.0`，省略 SAN 以确保扩展顺序与 `xtls/reality`、`Xray-core` 一致）；客户端配置 `mldsa65_verify`（1952 字节公钥）时校验证书 HMAC 后验签扩展，未配置客户端仍兼容；ECH 原地升级（`in_place`）沿用 `ech_in_place_tls13.go` 语义不启用 ML-DSA-65。
+- `crates/dirtls` 暴露入站 `mldsa65-seed`、出站 `mldsa65-verify`（均采用无填充 Base64URL 编码，前者拒绝与 `private-key` 相同，加载期即校验密钥）以及入站 `min-client-ver` / `max-client-ver`（1–3 段 `0–255` 十进制版本并校验下限不大于上限），并同步更新文档与示例。

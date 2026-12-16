@@ -40,5 +40,5 @@ route:
 #     stack: smoltcp  # 与 Linux 的 mixed、system、auto-route 互斥
 #     addresses: [172.19.0.1/32]  # 与 Builder.addAddress 一致
 # 宿主下 PROCESS-NAME 取 resolve_package 的结果，UID 取 resolve_uid 的结果。
-# 协议与 route 参数详见 linux.yaml。VLESS 可选 tfo、support-x25519mlkem768 和 client-fingerprint。
+# 协议与 route 参数详见 linux.yaml。VLESS 可选 tfo、support-x25519mlkem768、client-fingerprint 和 mldsa65-verify。
 # 路由、热点和应用排除由宿主配置。Linux 专用的 tproxy、auto-redirect 和 exclude-uid 不适用于这里。
