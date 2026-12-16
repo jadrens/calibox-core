@@ -53,12 +53,25 @@ struct Outcome {
     /// Bytes the proxy server wrote to the outbound, per connection.
     wire: Vec<Vec<u8>>,
     opened: usize,
+    /// TCP connections and ClientHellos the origin received.
+    origin: usize,
+    /// TCP connections the REALITY target received.
+    target: usize,
 }
 
-/// Runs one flow against an origin that answers the ClientHello with
+async fn flow(answer: Vec<u8>, corrupt: bool, fingerprint: Option<&str>) -> Result<Outcome> {
+    flows(answer, corrupt, fingerprint, 1).await
+}
+
+/// Runs `count` flows in turn through one outbound against an origin that answers the ClientHello with
 /// `answer` and then echoes. `corrupt` damages the end of the first flight
 /// the proxy server sends on the first connection.
-async fn flow(answer: Vec<u8>, corrupt: bool, fingerprint: Option<&str>) -> Result<Outcome> {
+async fn flows(
+    answer: Vec<u8>,
+    corrupt: bool,
+    fingerprint: Option<&str>,
+    count: usize,
+) -> Result<Outcome> {
     let origin = TcpListener::bind("127.0.0.1:0").await?;
     let hello = client_hello()?;
     let expected = hello.clone();
@@ -67,15 +80,19 @@ async fn flow(answer: Vec<u8>, corrupt: bool, fingerprint: Option<&str>) -> Resu
         origin: origin.local_addr()?,
         opened: AtomicUsize::new(0),
     });
+    let origin_seen = Arc::new(AtomicUsize::new(0));
+    let target_seen = Arc::new(AtomicUsize::new(0));
+    let (seen, redials) = (origin_seen.clone(), target_seen.clone());
     tokio::spawn(async move {
         loop {
             let (mut socket, _) = origin.accept().await?;
-            let (expected, reply) = (expected.clone(), reply.clone());
+            let (expected, reply, seen) = (expected.clone(), reply.clone(), seen.clone());
             tokio::spawn(async move {
                 let mut got = vec![0; expected.len()];
                 socket.read_exact(&mut got).await?;
                 // The origin sees the application's ClientHello, not the masked one.
                 assert!(got == expected);
+                seen.fetch_add(1, Ordering::SeqCst);
                 socket.write_all(&reply).await?;
                 let mut data = [0; 4096];
                 loop {
@@ -96,6 +113,7 @@ async fn flow(answer: Vec<u8>, corrupt: bool, fingerprint: Option<&str>) -> Resu
     tokio::spawn(async move {
         loop {
             let (mut socket, _) = target.accept().await?;
+            redials.fetch_add(1, Ordering::SeqCst);
             let mut data = [0; 4096];
             let _ = socket.read(&mut data).await?;
             let mut flight = server_hello(0x1301, true);
@@ -166,24 +184,27 @@ async fn flow(answer: Vec<u8>, corrupt: bool, fingerprint: Option<&str>) -> Resu
         Ok::<_, anyhow::Error>(())
     });
 
-    let mut app = outbound
-        .connect(Flow {
-            user: None,
-            inbound: "test".into(),
-            source: "127.0.0.1:9".parse()?,
-            host: "origin.example".into(),
-            port: 443,
-        })
-        .await?;
-    app.write_all(&hello).await?;
     let mut got = vec![0; answer.len()];
-    timeout(Duration::from_secs(10), app.read_exact(&mut got)).await??;
-    for round in 0..3u8 {
-        let ping = vec![round; 3000];
-        app.write_all(&ping).await?;
-        let mut pong = vec![0; ping.len()];
-        timeout(Duration::from_secs(10), app.read_exact(&mut pong)).await??;
-        assert!(pong == ping);
+    for _ in 0..count {
+        let mut app = outbound
+            .connect(Flow {
+                user: None,
+                inbound: "test".into(),
+                source: "127.0.0.1:9".parse()?,
+                host: "origin.example".into(),
+                port: 443,
+            })
+            .await?;
+        app.write_all(&hello).await?;
+        timeout(Duration::from_secs(10), app.read_exact(&mut got)).await??;
+        assert!(got == answer);
+        for round in 0..3u8 {
+            let ping = vec![round; 3000];
+            app.write_all(&ping).await?;
+            let mut pong = vec![0; ping.len()];
+            timeout(Duration::from_secs(10), app.read_exact(&mut pong)).await??;
+            assert!(pong == ping);
+        }
     }
     let wire = wire.lock().unwrap().clone();
     if corrupt {
@@ -193,6 +214,8 @@ async fn flow(answer: Vec<u8>, corrupt: bool, fingerprint: Option<&str>) -> Resu
         answer: got,
         wire,
         opened: route.opened.load(Ordering::SeqCst),
+        origin: origin_seen.load(Ordering::SeqCst),
+        target: target_seen.load(Ordering::SeqCst),
     })
 }
 
@@ -207,6 +230,7 @@ async fn tls13_origin_is_spliced_without_upgrade() -> Result<()> {
     let outcome = flow(answer.clone(), false, None).await?;
     assert!(outcome.answer == answer);
     assert_eq!((outcome.wire.len(), outcome.opened), (1, 1));
+    assert_eq!((outcome.origin, outcome.target), (1, 0));
     // The origin's ServerHello is on the wire as is.
     assert!(outcome.wire[0].starts_with(&answer));
     Ok(())
@@ -220,6 +244,9 @@ async fn tls12_origin_is_upgraded_on_the_same_connection() -> Result<()> {
     assert!(outcome.answer == answer);
     // One proxy connection, one origin connection.
     assert_eq!((outcome.wire.len(), outcome.opened), (1, 1));
+    // The origin got one TCP connection and one ClientHello, and the
+    // REALITY target was never dialed.
+    assert_eq!((outcome.origin, outcome.target), (1, 0));
     // The wire starts with a synthetic TLS 1.3 ServerHello and never shows
     // the origin's bytes.
     let wire = &outcome.wire[0];
@@ -238,7 +265,28 @@ async fn retrying_origin_is_upgraded_on_the_same_connection() -> Result<()> {
     let outcome = flow(answer.clone(), false, None).await?;
     assert!(outcome.answer == answer);
     assert_eq!((outcome.wire.len(), outcome.opened), (1, 1));
+    assert_eq!((outcome.origin, outcome.target), (1, 0));
     assert!(!contains(&outcome.wire[0], &RETRY));
+    Ok(())
+}
+
+/// A successful upgrade must not push later flows to the same origin onto
+/// the redial path: every flow keeps one proxy and one origin connection.
+#[tokio::test]
+async fn repeated_flows_keep_upgrading_in_place() -> Result<()> {
+    let mut legacy = server_hello(0xc02f, false);
+    legacy.extend(b"certificate and the rest");
+    let mut retry = server_hello(0x1301, true);
+    retry[11..43].copy_from_slice(&RETRY);
+    for answer in [legacy, retry] {
+        let outcome = flows(answer.clone(), false, None, 3).await?;
+        assert_eq!((outcome.wire.len(), outcome.opened), (3, 3));
+        assert_eq!((outcome.origin, outcome.target), (3, 0));
+        for wire in &outcome.wire {
+            assert!(crate::guard::classify(wire) == crate::guard::Kind::Tls13);
+            assert!(!wire.starts_with(&answer));
+        }
+    }
     Ok(())
 }
 
@@ -253,6 +301,7 @@ async fn damaged_upgrade_falls_back_to_a_new_reality_connection() -> Result<()> 
         // connection that starts with the REALITY target's ServerHello.
         assert!(outcome.answer == answer);
         assert_eq!((outcome.wire.len(), outcome.opened), (2, 2));
+        assert_eq!((outcome.origin, outcome.target), (2, 1));
         assert!(!contains(&outcome.wire[1], b"certificate and the rest"));
     }
     Ok(())
