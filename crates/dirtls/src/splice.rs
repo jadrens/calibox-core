@@ -170,16 +170,32 @@ impl Identity {
             ephemeral: ephemeral.to_bytes(),
         })
     }
+    #[cfg(test)]
     pub fn open(
         &self,
         raw: &[u8],
         private: &StaticSecret,
         users: &std::collections::HashMap<[u8; 2], usize>,
     ) -> Result<Opened> {
+        self.open_with_covers(raw, private, users, std::slice::from_ref(&self.cover))
+    }
+
+    pub fn open_with_covers(
+        &self,
+        raw: &[u8],
+        private: &StaticSecret,
+        users: &std::collections::HashMap<[u8; 2], usize>,
+        covers: &[String],
+    ) -> Result<Opened> {
         let mut hello = Hello::parse(raw)?;
         let i = hello.find(ECH).context("no ECH")?;
         let j = hello.find(SNI).context("no SNI")?;
-        ensure!(hello.extensions[j].1 == sni(&self.cover), "SNI mismatch");
+        ensure!(
+            covers
+                .iter()
+                .any(|cover| hello.extensions[j].1 == sni(cover)),
+            "SNI mismatch"
+        );
         let ext = &hello.extensions[i].1;
         ensure!(valid_header(ext) && ext.len() >= 42 + 144, "bad ECH header");
         let ephemeral: [u8; 32] = ext[8..40].try_into()?;

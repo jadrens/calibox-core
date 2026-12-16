@@ -3,8 +3,12 @@
 mod config;
 #[cfg(test)]
 mod direct_tests;
+mod fallback;
+#[cfg(test)]
+mod fallback_tests;
 mod guard;
 mod hello;
+mod proxy_protocol;
 mod splice;
 mod tokens;
 mod transport;
@@ -366,10 +370,62 @@ pub struct Server {
     tags: HashMap<[u8; 2], usize>,
     users: HashMap<Id, (usize, Seed)>,
     reality: RealityServerConfig,
-    target: String,
+    server_names: Vec<String>,
+    target: fallback::TargetAddr,
+    xver: u8,
+    fallbacks: Vec<fallback::FallbackRule>,
+    limit_fallback_upload: Option<fallback::RateLimit>,
+    limit_fallback_download: Option<fallback::RateLimit>,
     udp: bool,
     tfo: bool,
 }
+
+/// Read the initial client bytes while preserving every byte read so that
+/// non-TLS, truncated, or malformed handshakes can be forwarded verbatim to
+/// the fallback target without dropping or hanging.
+async fn read_initial(input: &mut TcpStream) -> Result<(Vec<u8>, bool)> {
+    let mut buf = Vec::with_capacity(512);
+    let mut header = [0u8; 5];
+    let first = match timeout(HANDSHAKE, input.read(&mut header)).await {
+        Ok(Ok(n)) => n,
+        Ok(Err(err)) => return Err(err.into()),
+        Err(_) => return Ok((buf, false)),
+    };
+    if first == 0 {
+        return Ok((buf, false));
+    }
+    buf.extend_from_slice(&header[..first]);
+    // Non-TLS traffic (plaintext HTTP, SSH, raw probes) falls back immediately.
+    if buf[0] != 22 {
+        return Ok((buf, false));
+    }
+    while buf.len() < 5 {
+        let mut tmp = [0u8; 5];
+        let want = 5 - buf.len();
+        match timeout(HANDSHAKE, input.read(&mut tmp[..want])).await {
+            Ok(Ok(0)) | Err(_) => return Ok((buf, false)),
+            Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
+            Ok(Err(err)) => return Err(err.into()),
+        }
+    }
+    let n = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+    if !(buf[1] == 3 && (1..=4).contains(&buf[2]) && (1..=16384).contains(&n)) {
+        return Ok((buf, false));
+    }
+    let total = 5 + n;
+    buf.reserve(n);
+    while buf.len() < total {
+        let mut tmp = [0u8; 4096];
+        let want = (total - buf.len()).min(tmp.len());
+        match timeout(HANDSHAKE, input.read(&mut tmp[..want])).await {
+            Ok(Ok(0)) | Err(_) => return Ok((buf, false)),
+            Ok(Ok(read)) => buf.extend_from_slice(&tmp[..read]),
+            Ok(Err(err)) => return Err(err.into()),
+        }
+    }
+    Ok((buf, true))
+}
+
 impl Server {
     pub async fn bind(&self, address: SocketAddr) -> Result<TcpListener> {
         if self.tfo {
@@ -394,19 +450,38 @@ impl Server {
         recent.insert(nonce, Instant::now());
         Ok(())
     }
-    async fn reality(&self, bytes: &[u8], client: TcpStream) -> Result<transport::Transport> {
+
+    fn validate_reality(&self, bytes: &[u8]) -> Result<(RealityServerConnection, String)> {
         let hello = hello::Hello::parse(bytes)?;
-        ensure!(
-            hello.extensions.iter().any(
-                |(kind, data)| *kind == hello::SNI && *data == hello::sni(&self.identity.cover)
-            ),
-            "unexpected REALITY SNI"
-        );
-        let mut conn = RealityServerConnection::new(self.reality.clone())?;
+        let matched_sni = self
+            .server_names
+            .iter()
+            .find(|cover| {
+                hello
+                    .extensions
+                    .iter()
+                    .any(|(kind, data)| *kind == hello::SNI && *data == hello::sni(cover))
+            })
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("unexpected REALITY SNI"))?;
+        let mut config = self.reality.clone();
+        config.dest = matched_sni.clone();
+        let mut conn = RealityServerConnection::new(config)?;
         conn.validate_client_hello(bytes)?;
         self.remember(bytes[11..43].try_into()?)?;
+        Ok((conn, matched_sni))
+    }
+
+    async fn finish_reality(
+        &self,
+        mut conn: RealityServerConnection,
+        bytes: &[u8],
+        client: TcpStream,
+        source: SocketAddr,
+        local: SocketAddr,
+    ) -> Result<transport::Transport> {
         // Use the configured TLS target only after the REALITY identity has been verified.
-        let mut target = calibox_transport::net::connect(self.target.as_str()).await?;
+        let mut target = fallback::connect_target(&self.target, self.xver, source, local).await?;
         target.write_all(bytes).await?;
         let mut records = vec![server_hello(&mut target).await?.into()];
         for _ in 0..2 {
@@ -432,6 +507,7 @@ impl Server {
             .await
             .map_err(Into::into)
     }
+
     async fn accept(
         &self,
         mut client: TcpStream,
@@ -440,102 +516,169 @@ impl Server {
         handler: Arc<dyn Handler>,
     ) -> Result<()> {
         client.set_nodelay(true)?;
-        let bytes = timeout(HANDSHAKE, record(&mut client)).await??;
-        if let Ok(opened) = self.identity.open(&bytes, &self.private, &self.tags) {
-            self.remember(opened.ephemeral)?;
-            let (mut stream, close) = handler
-                .open_tcp(Flow {
-                    user: Some(opened.user),
-                    source,
-                    inbound,
-                    host: opened.host,
-                    port: opened.port,
-                })
-                .await?;
-            let seed = self
-                .users
-                .values()
-                .find(|(user, _)| *user == opened.user)
-                .map(|(_, seed)| seed.clone());
-            return close
-                .run_until_cancelled(async {
-                    let (Some(keys), Some(seed)) = (opened.upgrade, seed) else {
-                        stream.write_all(&opened.original).await?;
-                        let response =
-                            timeout(Duration::from_secs(6), server_hello(&mut stream)).await??;
-                        client.write_all(&response).await?;
-                        return relay_tls(&mut client, &mut stream, handler.as_ref()).await;
-                    };
-                    stream.write_all(&opened.original).await?;
-                    let mut response = Vec::new();
-                    let kind = timeout(Duration::from_secs(6), async {
-                        let mut data = [0; 4096];
-                        loop {
-                            let kind = guard::classify(&response);
-                            if kind != guard::Kind::Incomplete || response.len() > 16389 {
-                                return kind;
-                            }
-                            match stream.read(&mut data).await {
-                                Ok(n) if n > 0 => response.extend_from_slice(&data[..n]),
-                                _ => return guard::Kind::Incomplete,
-                            }
-                        }
-                    })
-                    .await
-                    .unwrap_or(guard::Kind::Incomplete);
-                    match kind {
-                        guard::Kind::Tls13 => {
-                            client.write_all(&response).await?;
-                            relay_tls(&mut client, &mut stream, handler.as_ref()).await
-                        }
-                        // The origin connection and its first bytes are kept:
-                        // the client reads them through REALITY and Vision.
-                        guard::Kind::Retry | guard::Kind::Other => {
-                            let id = keys.vision;
-                            let conn =
-                                RealityServerConnection::in_place(&bytes, opened.ephemeral, keys)?;
-                            let transport =
-                                timeout(HANDSHAKE, Connection::Server(conn).handshake(client))
-                                    .await??;
-                            tracing::debug!("dirtls upgraded in place to REALITY");
-                            vless::upgraded(transport, stream, id, seed, false, &response).await
-                        }
-                        _ => anyhow::bail!("origin sent no usable ServerHello"),
-                    }
-                })
-                .await
-                .unwrap_or(Ok(()));
+        let local = client
+            .local_addr()
+            .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 443)));
+        let (bytes, is_tls_record) = read_initial(&mut client).await?;
+        if bytes.is_empty() {
+            return Ok(());
         }
-        let mut stream = timeout(HANDSHAKE, self.reality(&bytes, client)).await??;
-        let (id, user, seed, tcp) = timeout(
-            HANDSHAKE,
-            vless::accept(self, &mut stream, source, inbound.clone()),
-        )
-        .await??;
-        match tcp {
-            Some(flow) => {
-                let (upstream, close) = handler.open_tcp(flow).await?;
-                close
+        if is_tls_record {
+            if let Ok(opened) = self.identity.open_with_covers(
+                &bytes,
+                &self.private,
+                &self.tags,
+                &self.server_names,
+            ) && self.remember(opened.ephemeral).is_ok()
+            {
+                let (mut stream, close) = handler
+                    .open_tcp(Flow {
+                        user: Some(opened.user),
+                        source,
+                        inbound,
+                        host: opened.host,
+                        port: opened.port,
+                    })
+                    .await?;
+                let seed = self
+                    .users
+                    .values()
+                    .find(|(user, _)| *user == opened.user)
+                    .map(|(_, seed)| seed.clone());
+                return close
                     .run_until_cancelled(async {
-                        #[cfg(target_os = "linux")]
-                        let mut upstream = upstream;
-                        #[cfg(target_os = "linux")]
-                        if let Some(path) = handler.direct_tcp(&mut upstream)
-                            && let Ok(output) = stream.duplicate_socket()
-                        {
-                            return vless::relay_direct(stream, output, path, id, seed).await;
+                        let (Some(keys), Some(seed)) = (opened.upgrade, seed) else {
+                            stream.write_all(&opened.original).await?;
+                            let response =
+                                timeout(Duration::from_secs(6), server_hello(&mut stream))
+                                    .await??;
+                            client.write_all(&response).await?;
+                            return relay_tls(&mut client, &mut stream, handler.as_ref()).await;
+                        };
+                        stream.write_all(&opened.original).await?;
+                        let mut response = Vec::new();
+                        let kind = timeout(Duration::from_secs(6), async {
+                            let mut data = [0; 4096];
+                            loop {
+                                let kind = guard::classify(&response);
+                                if kind != guard::Kind::Incomplete || response.len() > 16389 {
+                                    return kind;
+                                }
+                                match stream.read(&mut data).await {
+                                    Ok(n) if n > 0 => response.extend_from_slice(&data[..n]),
+                                    _ => return guard::Kind::Incomplete,
+                                }
+                            }
+                        })
+                        .await
+                        .unwrap_or(guard::Kind::Incomplete);
+                        match kind {
+                            guard::Kind::Tls13 => {
+                                client.write_all(&response).await?;
+                                relay_tls(&mut client, &mut stream, handler.as_ref()).await
+                            }
+                            // The origin connection and its first bytes are kept:
+                            // the client reads them through REALITY and Vision.
+                            guard::Kind::Retry | guard::Kind::Other => {
+                                let id = keys.vision;
+                                let conn = RealityServerConnection::in_place(
+                                    &bytes,
+                                    opened.ephemeral,
+                                    keys,
+                                )?;
+                                let transport =
+                                    timeout(HANDSHAKE, Connection::Server(conn).handshake(client))
+                                        .await??;
+                                tracing::debug!("dirtls upgraded in place to REALITY");
+                                vless::upgraded(transport, stream, id, seed, false, &response).await
+                            }
+                            _ => anyhow::bail!("origin sent no usable ServerHello"),
                         }
-                        vless::relay(stream, upstream, id, seed, false, true, &[]).await
                     })
                     .await
-                    .unwrap_or(Ok(()))
+                    .unwrap_or(Ok(()));
             }
-            None => {
-                vless::Xudp::new(stream, id, seed, false)
-                    .serve(source, inbound, handler, user)
-                    .await
+
+            match self.validate_reality(&bytes) {
+                Ok((conn, matched_sni)) => {
+                    let mut stream = timeout(
+                        HANDSHAKE,
+                        self.finish_reality(conn, &bytes, client, source, local),
+                    )
+                    .await??;
+                    return match timeout(
+                        HANDSHAKE,
+                        vless::accept(self, &mut stream, source, inbound.clone()),
+                    )
+                    .await??
+                    {
+                        vless::AcceptOutcome::Vless(id, _user, seed, Some(flow)) => {
+                            let seed = *seed;
+                            let (upstream, close) = handler.open_tcp(flow).await?;
+                            close
+                                .run_until_cancelled(async {
+                                    #[cfg(target_os = "linux")]
+                                    let mut upstream = upstream;
+                                    #[cfg(target_os = "linux")]
+                                    if let Some(path) = handler.direct_tcp(&mut upstream)
+                                        && let Ok(output) = stream.duplicate_socket()
+                                    {
+                                        return vless::relay_direct(stream, output, path, id, seed)
+                                            .await;
+                                    }
+                                    vless::relay(stream, upstream, id, seed, false, true, &[]).await
+                                })
+                                .await
+                                .unwrap_or(Ok(()))
+                        }
+                        vless::AcceptOutcome::Vless(id, user, seed, None) => {
+                            vless::Xudp::new(stream, id, *seed, false)
+                                .serve(source, inbound, handler, user)
+                                .await
+                        }
+                        vless::AcceptOutcome::Fallback(initial) => {
+                            let Some((dest, xver)) = fallback::select_vless_fallback(
+                                &self.fallbacks,
+                                Some(&matched_sni),
+                                None,
+                                &initial,
+                            ) else {
+                                anyhow::bail!("no matching VLESS fallback");
+                            };
+                            fallback::relay(
+                                stream,
+                                dest,
+                                xver,
+                                source,
+                                local,
+                                &initial,
+                                self.limit_fallback_upload,
+                                self.limit_fallback_download,
+                            )
+                            .await
+                        }
+                    };
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "REALITY authentication failed, falling back");
+                }
             }
         }
+
+        let sni = hello::extract_sni(&bytes);
+        let (dest, xver) =
+            fallback::select_tls_target(&self.fallbacks, sni.as_deref(), &self.target, self.xver);
+        fallback::relay(
+            client,
+            dest,
+            xver,
+            source,
+            local,
+            &bytes,
+            self.limit_fallback_upload,
+            self.limit_fallback_download,
+        )
+        .await
     }
     pub async fn serve(
         self,

@@ -1,5 +1,6 @@
 use crate::{
     Outbound, Server,
+    fallback::{FallbackRule, RateLimit, TargetAddr},
     splice::{Identity, key},
     vision::Seed,
 };
@@ -161,13 +162,47 @@ impl Outbound {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Fallback {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub alpn: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    pub dest: String,
+    #[serde(default)]
+    pub xver: u8,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct LimitFallback {
+    #[serde(default)]
+    pub after_bytes: u64,
+    #[serde(default)]
+    pub bytes_per_sec: u64,
+    #[serde(default)]
+    pub burst_bytes_per_sec: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Inbound {
     private_key: String,
-    server_name: String,
+    server_name: Option<String>,
+    server_names: Option<Vec<String>>,
     splice_secret: String,
     #[serde(default)]
     tfo: bool,
     target: String,
+    #[serde(default)]
+    xver: u8,
+    #[serde(default)]
+    fallbacks: Vec<Fallback>,
+    #[serde(default)]
+    limit_fallback_upload: Option<LimitFallback>,
+    #[serde(default)]
+    limit_fallback_download: Option<LimitFallback>,
     uuid: Option<String>,
     users: Option<Vec<User>>,
     security: Security,
@@ -193,24 +228,75 @@ impl Server {
             c.flow.as_deref().is_none_or(|f| f == "xtls-rprx-vision"),
             "invalid inbound flow"
         );
-        let (host, port) = c
-            .target
-            .rsplit_once(':')
-            .context("expected REALITY target host:port")?;
         ensure!(
-            !host.is_empty() && port.parse::<u16>().is_ok_and(|p| p > 0),
-            "invalid REALITY target"
+            c.xver <= 2,
+            "invalid PROXY protocol xver (expected 0, 1, or 2)"
         );
+        let target = TargetAddr::parse(&c.target)?;
+        let server_names = match (c.server_name, c.server_names) {
+            (Some(name), None) => vec![name],
+            (None, Some(names)) if !names.is_empty() => names,
+            _ => anyhow::bail!("expected server-name or nonempty server-names"),
+        };
+        for name in &server_names {
+            ensure!(!name.trim().is_empty(), "empty REALITY server name");
+        }
+        let mut fallbacks = Vec::with_capacity(c.fallbacks.len());
+        for fb in c.fallbacks {
+            ensure!(
+                fb.xver <= 2,
+                "invalid fallback PROXY protocol xver (expected 0, 1, or 2)"
+            );
+            let name = fb
+                .name
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let alpn = fb
+                .alpn
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let path = match fb.path {
+                Some(p) if !p.is_empty() => {
+                    ensure!(p.starts_with('/'), "fallback path must start with '/'");
+                    Some(p)
+                }
+                _ => None,
+            };
+            fallbacks.push(FallbackRule {
+                name,
+                alpn,
+                path,
+                dest: TargetAddr::parse(&fb.dest)?,
+                xver: fb.xver,
+            });
+        }
+        let limit_fallback_upload = c.limit_fallback_upload.and_then(|l| {
+            RateLimit {
+                after_bytes: l.after_bytes,
+                bytes_per_sec: l.bytes_per_sec,
+                burst_bytes_per_sec: l.burst_bytes_per_sec,
+            }
+            .effective()
+        });
+        let limit_fallback_download = c.limit_fallback_download.and_then(|l| {
+            RateLimit {
+                after_bytes: l.after_bytes,
+                bytes_per_sec: l.bytes_per_sec,
+                burst_bytes_per_sec: l.burst_bytes_per_sec,
+            }
+            .effective()
+        });
         let ids = match (c.short_id, c.short_ids) {
             (None, Some(ids)) if !ids.is_empty() => ids,
             (one, None) => vec![one.unwrap_or_default()],
             _ => anyhow::bail!("invalid REALITY short IDs"),
         };
         let private_key = key(&c.private_key)?;
+        let primary_cover = server_names[0].clone();
         let reality = RealityServerConfig {
             private_key,
             short_ids: ids.iter().map(|s| short_id(s)).collect::<Result<_>>()?,
-            dest: c.server_name.clone(),
+            dest: primary_cover.clone(),
             max_time_diff: Some(c.max_time_diff.unwrap_or(60_000)),
             min_client_version: None,
             max_client_version: None,
@@ -247,7 +333,7 @@ impl Server {
                 users.insert(user_id(&user.uuid)?, (index, seed)).is_none(),
                 "duplicate VLESS identity"
             );
-            let account = Identity::new(c.server_name.clone(), c.splice_secret.clone(), user.uuid)?;
+            let account = Identity::new(primary_cover.clone(), c.splice_secret.clone(), user.uuid)?;
             ensure!(
                 tags.insert(account.user, index).is_none(),
                 "ambiguous dirtls user tag"
@@ -260,7 +346,12 @@ impl Server {
             users,
             tags,
             reality,
-            target: c.target,
+            server_names,
+            target,
+            xver: c.xver,
+            fallbacks,
+            limit_fallback_upload,
+            limit_fallback_download,
             udp: c.udp,
             tfo: c.tfo,
             recent: Mutex::default(),
@@ -275,8 +366,24 @@ pub(crate) fn sample(
     target: &str,
     fingerprint: Option<&str>,
 ) -> Result<(Outbound, Server)> {
+    let (outbound, server, _) =
+        sample_with_fallback(port, target, 0, Vec::new(), None, None, fingerprint)?;
+    Ok((outbound, server))
+}
+
+#[cfg(test)]
+pub(crate) fn sample_with_fallback(
+    port: u16,
+    target: &str,
+    xver: u8,
+    fallbacks: Vec<Fallback>,
+    limit_fallback_upload: Option<LimitFallback>,
+    limit_fallback_download: Option<LimitFallback>,
+    fingerprint: Option<&str>,
+) -> Result<(Outbound, Server, [u8; 32])> {
     use base64::Engine;
     let private = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let public = PublicKey::from(&private).to_bytes();
     let encode = |key: [u8; 32]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key);
     let uuid = uuid::Uuid::from_bytes(rand::random()).to_string();
     let secret = uuid::Uuid::from_bytes(rand::random()).to_string();
@@ -287,7 +394,7 @@ pub(crate) fn sample(
     let outbound = Outbound::new(Proxy {
         server: "127.0.0.1".into(),
         port,
-        public_key: encode(PublicKey::from(&private).to_bytes()),
+        public_key: encode(public),
         server_name: "cover.example".into(),
         splice_secret: secret.clone(),
         uuid: uuid.clone(),
@@ -302,9 +409,14 @@ pub(crate) fn sample(
     })?;
     let server = Server::new(Inbound {
         private_key: encode(private.to_bytes()),
-        server_name: "cover.example".into(),
+        server_name: None,
+        server_names: Some(vec!["cover.example".into(), "panel.example.com".into()]),
         splice_secret: secret,
         target: target.into(),
+        xver,
+        fallbacks,
+        limit_fallback_upload,
+        limit_fallback_download,
         uuid: Some(uuid),
         users: None,
         security: security(),
@@ -316,5 +428,5 @@ pub(crate) fn sample(
         udp: true,
         tfo: false,
     })?;
-    Ok((outbound, server))
+    Ok((outbound, server, public))
 }

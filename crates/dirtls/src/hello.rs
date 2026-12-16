@@ -32,6 +32,45 @@ pub fn sni(name: &str) -> Vec<u8> {
     append(&mut result, &field);
     result
 }
+
+/// Permissively extract the SNI hostname from a TLS ClientHello record
+/// (any TLS 1.x version), returning `None` for non-TLS or malformed input.
+pub fn extract_sni(raw: &[u8]) -> Option<String> {
+    if raw.len() < 45 || raw[0] != 22 || raw[1] != 3 || raw[5] != 1 {
+        return None;
+    }
+    let rec_len = u16::from_be_bytes([raw[3], raw[4]]) as usize;
+    let payload = raw.get(5..5 + rec_len)?;
+    let hs_len = u32::from_be_bytes([0, payload[1], payload[2], payload[3]]) as usize;
+    let body = payload.get(4..payload.len().min(4 + hs_len))?;
+    if body.len() < 35 {
+        return None;
+    }
+    let mut input = &body[34..];
+    let sid = byte(&mut input).ok()? as usize;
+    take(&mut input, sid).ok()?;
+    block(&mut input).ok()?;
+    let comp = byte(&mut input).ok()? as usize;
+    take(&mut input, comp).ok()?;
+    let mut exts = block(&mut input).ok()?;
+    while !exts.is_empty() {
+        let ty = number(&mut exts).ok()?;
+        let data = block(&mut exts).ok()?;
+        if ty == SNI {
+            let mut list = data;
+            let mut names = block(&mut list).ok()?;
+            while !names.is_empty() {
+                let kind = byte(&mut names).ok()?;
+                let host = block(&mut names).ok()?;
+                if kind == 0 {
+                    return std::str::from_utf8(host).ok().map(str::to_string);
+                }
+            }
+            return None;
+        }
+    }
+    None
+}
 fn grease(t: u16) -> bool {
     t & 0x0f0f == 0x0a0a && t >> 8 == t & 255
 }
