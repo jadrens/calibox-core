@@ -154,3 +154,8 @@ TUN 使用逻辑入站名交付 TCP/UDP 流量，53 端口也交给根引擎。H
 ## 2026-12-16 · DirTLS 原地升级连接复用核对
 
 - 原地升级的实现未改。`crates/dirtls/src/upgrade_tests.rs` 增加源站和 REALITY 目标的 TCP 接受计数，新增同一出站连续三条连接的复用用例。行为和配置契约不变，说明见 [dirtls README](../crates/dirtls/README.md#互通验证)。
+
+## 2026-12-16 · VLESS 后量子加密候选集成
+
+- 在独立集成候选分支 `fix/vless-encryption-integration` 上将 `feat/vless-encryption`（`c78a6c8`）合并到 `main`（`872679a`），合并提交为 `357bf42`，保留双方提交历史，无冲突自动合并。
+- `crates/dirtls` 接入 Xray v26 的 VLESS 后量子加密（`mlkem768x25519plus`）出站 `encryption` 与入站 `decryption`，涵盖 `native`/`xorpub`/`random`、`1rtt`/`0rtt`、服务端票据 TTL、自定义 padding、X25519/ML-KEM-768 密钥链与 FIPS 203 seed 展开；启用加密时跳过 dirtls 原始拼接与 Linux 内核直通 `splice(2)`。详见 [dirtls README](../crates/dirtls/README.md) 与 [集成日志](../.agent/logs/20261216-devin-81319dab-vless-encryption-integration.md)。
