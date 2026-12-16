@@ -351,3 +351,10 @@ x86-64 双跳吞吐第一轮，16384 个 UDP 包中 32 个未在本批 50 ms 内
 - HY2 分片重组键为 `(session, packet_id)`。同一 session 的不同目标从同一个计数器取号，新增测试覆盖交替取号、独立会话与回绕。未注入丢包或乱序复现原冲突。
 - `a9070e6` 运行 `cargo test --offline --locked -j 6 -p calibox-core -p calibox-hy2 -p calibox-transport -p calibox-dirtls --lib --test contract --test splice --test dialer --test sniffer --test protocol --test loopback`，166 项全部通过。`cargo fmt --all --check` 和 `git diff --check` 通过。
 - 同一真实 CLI 回环从 mixed 入口发 SOCKS5 请求，按 HTTP Host 嗅探命中 DIRECT，传输双向各 65536 字节和 42 字节前缀、4 字节半关闭尾包。脚本初版只读一次，TCP 分段时仅取到 8192 字节，改为循环读满。加入客户端 splice 前后，`strace` 观测到返回正字节数的 splice 调用分别为 0 和 6。两次面板计量均为上传 65578、下载 65540，按连接 ID 关闭后两端 EOF，连接表为空。
+
+## 2026-12-16 · DirTLS 节点域名绕过代理 DNS
+
+- 在 `8d40a38` 使用 `tests/splice.rs` 的新回环场景，关闭 DNS 监听，配置独立 UDP 代理 DNS 并将 VLESS 节点设为 `edge.invalid`。原版在等待查询时超时（5 秒）。两处直拨都把域名直接传给 `connect_with_tfo`，系统解析绕过了引擎。
+- 统一直拨后，测试上游收到 `edge.invalid.` 的 A 查询并应答回环地址。CLI 连接到测试监听器、返回 SOCKS5 成功应答、进入原始 TCP 处理并响应 API 断开。完整 TLS 数据转发由模块回环覆盖。
+- 升级回环统计每次 TCP 连接时的解析器调用。TLS 1.2 和 HRR 原地升级各调用一次，损坏首轮响应触发直连重拨时共两次，代理重拨和 IP 字面量为零。代理两次均收到原域名和端口。解析器调用次数包含可能命中缓存的调用。
+- Linux 执行 `cargo test --offline --locked -j 6 -p calibox-core -p calibox-dirtls -p calibox-transport -p calibox-reality --lib --test splice --test dialer --quiet`，189 项通过。未跑全工作区或跨实现互通。

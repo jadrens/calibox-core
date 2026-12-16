@@ -29,7 +29,11 @@ struct Route {
 }
 #[async_trait::async_trait]
 impl Handler for Route {
-    async fn connect(&self, _: Flow) -> Result<Stream> {
+    async fn connect(&self, flow: Flow) -> Result<Stream> {
+        if flow.inbound.starts_with("dialer/") {
+            assert_eq!(flow.host, "edge.invalid");
+            assert_eq!(flow.port, self.origin.port());
+        }
         self.opened.fetch_add(1, Ordering::SeqCst);
         let socket = TcpStream::connect(self.origin).await?;
         // Dialers may return a buffered stream without a directly usable fd.
@@ -65,22 +69,28 @@ struct Outcome {
     target: usize,
 }
 
-async fn flow(answer: Vec<u8>, corrupt: bool, fingerprint: Option<&str>) -> Result<Outcome> {
-    flows(answer, corrupt, fingerprint, 1).await
+enum Redial {
+    None,
+    Direct,
+    ViaDialer,
+}
+
+async fn flow(answer: Vec<u8>, redial: Redial, fingerprint: Option<&str>) -> Result<Outcome> {
+    flows(answer, redial, fingerprint, 1).await
 }
 
 /// Runs `count` flows in turn through one outbound against an origin that answers the ClientHello with
-/// `answer` and then echoes. `corrupt` damages the end of the first flight
+/// `answer` and then echoes. To force a redial, the relay damages the end of the first flight
 /// the proxy server sends on the first connection.
 async fn flows(
     answer: Vec<u8>,
-    corrupt: bool,
+    redial: Redial,
     fingerprint: Option<&str>,
     count: usize,
 ) -> Result<Outcome> {
     flows_with(
         answer,
-        corrupt,
+        redial,
         SampleOptions {
             fingerprint: fingerprint.map(Into::into),
             ..Default::default()
@@ -90,13 +100,13 @@ async fn flows(
     .await
 }
 
-async fn flow_with(answer: Vec<u8>, corrupt: bool, opts: SampleOptions) -> Result<Outcome> {
-    flows_with(answer, corrupt, opts, 1).await
+async fn flow_with(answer: Vec<u8>, redial: Redial, opts: SampleOptions) -> Result<Outcome> {
+    flows_with(answer, redial, opts, 1).await
 }
 
 async fn flows_with(
     answer: Vec<u8>,
-    corrupt: bool,
+    redial: Redial,
     opts: SampleOptions,
     count: usize,
 ) -> Result<Outcome> {
@@ -164,10 +174,20 @@ async fn flows_with(
         origin: front.local_addr()?,
         opened: AtomicUsize::new(0),
     });
-    if corrupt {
-        outbound.server = "edge.invalid".into();
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let calls = lookups.clone();
+    let address = front.local_addr()?;
+    outbound.server = "edge.invalid".into();
+    outbound = outbound.with_resolver(Some(Arc::new(move |host, port| {
+        assert_eq!(host, "edge.invalid");
+        assert_eq!(port, address.port());
+        calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { Ok(vec![address]) })
+    })));
+    if matches!(redial, Redial::ViaDialer) {
         outbound = outbound.with_dialer(Some(calibox_transport::Dialer::new(dialer.clone())));
     }
+    let corrupt = !matches!(redial, Redial::None);
     let address = inbound.local_addr()?;
     tokio::spawn(server.serve(inbound, "in".into(), route.clone()));
     let wire = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
@@ -253,8 +273,11 @@ async fn flows_with(
     }
     let wire = wire.lock().unwrap().clone();
     let client_wire = client_wire.lock().unwrap().clone();
-    if corrupt {
-        assert_eq!(dialer.opened.load(Ordering::SeqCst), 2);
+    if matches!(redial, Redial::ViaDialer) {
+        assert_eq!(lookups.load(Ordering::SeqCst), 0);
+        assert_eq!(dialer.opened.load(Ordering::SeqCst), wire.len());
+    } else {
+        assert_eq!(lookups.load(Ordering::SeqCst), wire.len());
     }
     Ok(Outcome {
         answer: got,
@@ -294,7 +317,7 @@ fn client_hello_extensions(record: &[u8]) -> Vec<(u16, Vec<u8>)> {
 async fn tls13_origin_is_spliced_without_upgrade() -> Result<()> {
     let mut answer = server_hello(0x1301, true);
     answer.extend([20, 3, 3, 0, 1, 1]);
-    let outcome = flow(answer.clone(), false, None).await?;
+    let outcome = flow(answer.clone(), Redial::None, None).await?;
     assert!(outcome.answer == answer);
     assert_eq!((outcome.wire.len(), outcome.opened), (1, 1));
     assert_eq!((outcome.origin, outcome.target), (1, 0));
@@ -307,7 +330,7 @@ async fn tls13_origin_is_spliced_without_upgrade() -> Result<()> {
 async fn tls12_origin_is_upgraded_on_the_same_connection() -> Result<()> {
     let mut answer = server_hello(0xc02f, false);
     answer.extend(b"certificate and the rest");
-    let outcome = flow(answer.clone(), false, None).await?;
+    let outcome = flow(answer.clone(), Redial::None, None).await?;
     assert!(outcome.answer == answer);
     // One proxy connection, one origin connection.
     assert_eq!((outcome.wire.len(), outcome.opened), (1, 1));
@@ -329,7 +352,7 @@ async fn tls12_origin_is_upgraded_on_the_same_connection() -> Result<()> {
 async fn retrying_origin_is_upgraded_on_the_same_connection() -> Result<()> {
     let mut answer = server_hello(0x1301, true);
     answer[11..43].copy_from_slice(&RETRY);
-    let outcome = flow(answer.clone(), false, None).await?;
+    let outcome = flow(answer.clone(), Redial::None, None).await?;
     assert!(outcome.answer == answer);
     assert_eq!((outcome.wire.len(), outcome.opened), (1, 1));
     assert_eq!((outcome.origin, outcome.target), (1, 0));
@@ -346,7 +369,7 @@ async fn repeated_flows_keep_upgrading_in_place() -> Result<()> {
     let mut retry = server_hello(0x1301, true);
     retry[11..43].copy_from_slice(&RETRY);
     for answer in [legacy, retry] {
-        let outcome = flows(answer.clone(), false, None, 3).await?;
+        let outcome = flows(answer.clone(), Redial::None, None, 3).await?;
         assert_eq!((outcome.wire.len(), outcome.opened), (3, 3));
         assert_eq!((outcome.origin, outcome.target), (3, 0));
         for wire in &outcome.wire {
@@ -358,12 +381,30 @@ async fn repeated_flows_keep_upgrading_in_place() -> Result<()> {
 }
 
 #[tokio::test]
+async fn direct_redial_resolves_the_server_again() -> Result<()> {
+    let mut answer = server_hello(0xc02f, false);
+    answer.extend(b"certificate and the rest");
+    let outcome = flow(answer, Redial::Direct, None).await?;
+    assert_eq!(outcome.wire.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn literal_server_skips_the_resolver() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let (outbound, _) = sample(listener.local_addr()?.port(), "127.0.0.1:443", None)?;
+    let outbound = outbound.with_resolver(Some(Arc::new(|_, _| panic!("unexpected DNS lookup"))));
+    let _stream = outbound.dial().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn damaged_upgrade_falls_back_to_a_new_reality_connection() -> Result<()> {
     let mut answer = server_hello(0xc02f, false);
     answer.extend(b"certificate and the rest");
     // The redial always uses Chrome 155, even when client-fingerprint is omitted.
     for fingerprint in [None, Some("chrome")] {
-        let outcome = flow(answer.clone(), true, fingerprint).await?;
+        let outcome = flow(answer.clone(), Redial::ViaDialer, fingerprint).await?;
         // The application still gets the origin's answer, over a second
         // connection that starts with the REALITY target's ServerHello.
         assert!(outcome.answer == answer);
@@ -554,7 +595,7 @@ async fn multi_domain_server_names_work_for_splice_upgrade_and_reality_fallback(
             ..Default::default()
         };
 
-        let splice = flow_with(tls13_answer.clone(), false, opts()).await?;
+        let splice = flow_with(tls13_answer.clone(), Redial::None, opts()).await?;
         assert!(splice.answer == tls13_answer);
         assert_eq!((splice.wire.len(), splice.opened), (1, 1));
         assert!(
@@ -565,11 +606,11 @@ async fn multi_domain_server_names_work_for_splice_upgrade_and_reality_fallback(
                 })
         );
 
-        let upgrade = flow_with(tls12_answer.clone(), false, opts()).await?;
+        let upgrade = flow_with(tls12_answer.clone(), Redial::None, opts()).await?;
         assert!(upgrade.answer == tls12_answer);
         assert_eq!((upgrade.wire.len(), upgrade.opened), (1, 1));
 
-        let fallback = flow_with(tls12_answer.clone(), true, opts()).await?;
+        let fallback = flow_with(tls12_answer.clone(), Redial::ViaDialer, opts()).await?;
         assert!(fallback.answer == tls12_answer);
         assert_eq!((fallback.wire.len(), fallback.opened), (2, 2));
         assert!(
@@ -635,7 +676,7 @@ async fn mldsa65_seed_and_verify_work_across_reality_and_in_place_upgrade() -> R
 
     let upgrade = flow_with(
         tls12_answer.clone(),
-        false,
+        Redial::None,
         SampleOptions {
             mldsa65_seed: Some(seed_b64.clone()),
             mldsa65_verify: Some(verify_b64.clone()),
@@ -648,7 +689,7 @@ async fn mldsa65_seed_and_verify_work_across_reality_and_in_place_upgrade() -> R
 
     let fallback = flow_with(
         tls12_answer.clone(),
-        true,
+        Redial::ViaDialer,
         SampleOptions {
             mldsa65_seed: Some(seed_b64.clone()),
             mldsa65_verify: Some(verify_b64.clone()),

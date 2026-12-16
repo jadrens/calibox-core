@@ -60,7 +60,9 @@ pub fn build_with_resolver(
                 .with_dialer(dialer)?,
         )),
         "vless" => Ok(Arc::new(
-            calibox_dirtls::Outbound::new(node.decode()?)?.with_dialer(dialer),
+            calibox_dirtls::Outbound::new(node.decode()?)?
+                .with_resolver(resolver)
+                .with_dialer(dialer),
         )),
         other => bail!("unknown outbound type {other}"),
     }
