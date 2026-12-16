@@ -184,6 +184,46 @@ async fn prefix(input: &mut (impl AsyncRead + Unpin), data: &mut Vec<u8>) -> Res
     Ok(())
 }
 
+/// Splits a leading TLS handshake record (`5 + n` bytes) from any trailing bytes
+/// that arrived in the same initial read (e.g. Sniffer prefetch or coalesced records).
+fn split_client_hello(original: &[u8]) -> (&[u8], &[u8]) {
+    if original.len() >= 5
+        && original[0] == 22
+        && original[1] == 3
+        && (1..=4).contains(&original[2])
+    {
+        let n = u16::from_be_bytes([original[3], original[4]]) as usize;
+        let end = 5 + n;
+        if (1..=16384).contains(&n) && end <= original.len() {
+            return (&original[..end], &original[end..]);
+        }
+    }
+    (original, &[])
+}
+
+fn observe_splice_verdict(
+    guards: &Guards,
+    tracker: &mut guard::Tracker,
+    host: &str,
+    port: u16,
+    data: &[u8],
+) -> bool {
+    match tracker.feed(data) {
+        guard::Verdict::Healthy => {
+            guards.breaker.success();
+            guards.skip.clear(host, port);
+            true
+        }
+        guard::Verdict::Failed => {
+            let now = Instant::now();
+            guards.breaker.failure(now);
+            guards.skip.mark_backoff(host, port, now, false);
+            false
+        }
+        guard::Verdict::Open => false,
+    }
+}
+
 #[cfg(target_os = "linux")]
 async fn read_tcp_ref(socket: &TcpStream, buf: &mut [u8]) -> std::io::Result<usize> {
     loop {
@@ -303,30 +343,24 @@ impl Outbound {
         upstream: Stream,
         host: &str,
         port: u16,
+        trailing: &[u8],
     ) -> Result<()> {
         let guards = &self.guards;
         let mut tracker = guard::Tracker::new(Instant::now());
         let (mut app_read, mut app_write) = tokio::io::split(app);
         let (mut up_read, mut up_write) = tokio::io::split(upstream);
         let uplink = async {
+            if !trailing.is_empty() {
+                observe_splice_verdict(guards, &mut tracker, host, port, trailing);
+                up_write.write_all(trailing).await?;
+            }
             let mut data = vec![0; 16384];
             loop {
                 let n = app_read.read(&mut data).await?;
                 if n == 0 {
                     break;
                 }
-                match tracker.feed(&data[..n]) {
-                    guard::Verdict::Healthy => {
-                        guards.breaker.success();
-                        guards.skip.clear(host, port);
-                    }
-                    guard::Verdict::Failed => {
-                        let now = Instant::now();
-                        guards.breaker.failure(now);
-                        guards.skip.mark_backoff(host, port, now, false);
-                    }
-                    guard::Verdict::Open => {}
-                }
+                observe_splice_verdict(guards, &mut tracker, host, port, &data[..n]);
                 up_write.write_all(&data[..n]).await?;
             }
             up_write.shutdown().await
@@ -367,6 +401,7 @@ impl Outbound {
         upstream: TcpStream,
         host: &str,
         port: u16,
+        trailing: &[u8],
         meter: Option<&dyn calibox_transport::splice::Meter>,
     ) -> Result<()> {
         let guards = &self.guards;
@@ -374,33 +409,27 @@ impl Outbound {
         let uplink = async {
             let mut data = vec![0u8; 16384];
             let mut healthy = false;
-            loop {
+            if !trailing.is_empty() {
+                healthy = observe_splice_verdict(guards, &mut tracker, host, port, trailing);
+                write_all_tcp_ref(&upstream, trailing, |written| {
+                    if let Some(m) = meter {
+                        m.upload(written);
+                    }
+                })
+                .await?;
+            }
+            while !healthy {
                 let n = read_tcp_ref(&client, &mut data).await?;
                 if n == 0 {
                     return calibox_transport::splice::shutdown_write(&upstream);
                 }
-                match tracker.feed(&data[..n]) {
-                    guard::Verdict::Healthy => {
-                        guards.breaker.success();
-                        guards.skip.clear(host, port);
-                        healthy = true;
-                    }
-                    guard::Verdict::Failed => {
-                        let now = Instant::now();
-                        guards.breaker.failure(now);
-                        guards.skip.mark_backoff(host, port, now, false);
-                    }
-                    guard::Verdict::Open => {}
-                }
+                healthy = observe_splice_verdict(guards, &mut tracker, host, port, &data[..n]);
                 write_all_tcp_ref(&upstream, &data[..n], |written| {
                     if let Some(m) = meter {
                         m.upload(written);
                     }
                 })
                 .await?;
-                if healthy {
-                    break;
-                }
             }
             if let Ok(pipe) = calibox_transport::splice::Pipe::new() {
                 tracing::debug!("dirtls client uplink TCP splice");
@@ -482,7 +511,8 @@ impl Outbound {
             || legacy
             || guards.skip.lookup(host, port, now).is_some()
             || guards.breaker.is_open(now);
-        if !skip && let Ok(sealed) = self.identity.mask(&original, host, port, &self.public) {
+        let (hello_part, trailing) = split_client_hello(&original);
+        if !skip && let Ok(sealed) = self.identity.mask(hello_part, host, port, &self.public) {
             upstream.write_all(&sealed.record).await?;
             let mut response = Vec::new();
             let kind = timeout(PROBE, async {
@@ -534,7 +564,7 @@ impl Outbound {
                             id,
                             self.seed.clone(),
                             true,
-                            &[],
+                            trailing,
                         )
                         .await
                     }
@@ -565,15 +595,17 @@ impl Outbound {
             if kind == guard::Kind::Tls13 {
                 tracing::debug!("dirtls client splice negotiated");
                 if let Some(m) = meter
-                    && !original.is_empty()
+                    && !hello_part.is_empty()
                 {
-                    m.upload(original.len());
+                    m.upload(hello_part.len());
                 }
                 client.write_all(&response).await?;
                 if let Some(m) = meter {
                     m.download(response.len());
                 }
-                return self.spliced_tcp(client, upstream, host, port, meter).await;
+                return self
+                    .spliced_tcp(client, upstream, host, port, trailing, meter)
+                    .await;
             }
             match kind {
                 guard::Kind::Other => guards.legacy.mark(host, port, Instant::now()),
@@ -666,7 +698,8 @@ impl Outbound {
             || legacy
             || guards.skip.lookup(host, port, now).is_some()
             || guards.breaker.is_open(now);
-        if !skip && let Ok(sealed) = self.identity.mask(&original, host, port, &self.public) {
+        let (hello_part, trailing) = split_client_hello(&original);
+        if !skip && let Ok(sealed) = self.identity.mask(hello_part, host, port, &self.public) {
             upstream.write_all(&sealed.record).await?;
             let mut response = Vec::new();
             let kind = timeout(PROBE, async {
@@ -709,8 +742,8 @@ impl Outbound {
                         tracing::debug!("dirtls upgraded in place to REALITY");
                         guards.breaker.success();
                         guards.skip.clear(host, port);
-                        // The origin already has the ClientHello.
-                        vless::upgraded(stream, app, id, self.seed, true, &[]).await
+                        // The origin already has the ClientHello; forward any prefetched trailing bytes.
+                        vless::upgraded(stream, app, id, self.seed, true, trailing).await
                     }
                     // Like the fork: start over with a plain REALITY
                     // connection and the original ClientHello.
@@ -727,7 +760,7 @@ impl Outbound {
             if kind == guard::Kind::Tls13 {
                 tracing::debug!("dirtls splice negotiated");
                 app.write_all(&response).await?;
-                return self.spliced(app, upstream, host, port).await;
+                return self.spliced(app, upstream, host, port, trailing).await;
             }
             match kind {
                 guard::Kind::Other => guards.legacy.mark(host, port, Instant::now()),
@@ -1073,8 +1106,7 @@ impl Server {
                     if encrypted_count > 0
                         || matches!(
                             err.kind(),
-                            std::io::ErrorKind::UnexpectedEof
-                                | std::io::ErrorKind::ConnectionReset
+                            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
                         ) =>
                 {
                     break;
@@ -1597,6 +1629,40 @@ mod tests {
         let parsed_http = read_initial_from(&mut http.as_slice()).await?;
         assert_eq!(parsed_http.raw, &http[..5]);
         assert!(parsed_http.client_hello.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn split_client_hello_slices_leading_record_and_trailing_bytes() -> Result<()> {
+        let (mut client, _) = pair()?;
+        let mut hello = Vec::new();
+        client.write_tls(&mut hello)?;
+
+        // Exact single record
+        assert_eq!(split_client_hello(&hello), (hello.as_slice(), &[][..]));
+
+        // Single record + trailing CCS and application data
+        let trailing = [20, 3, 3, 0, 1, 1, 23, 3, 3, 0, 4, 1, 2, 3, 4];
+        let mut combined = hello.clone();
+        combined.extend_from_slice(&trailing);
+        assert_eq!(
+            split_client_hello(&combined),
+            (hello.as_slice(), trailing.as_slice())
+        );
+
+        // Truncated record -> not sliced
+        let truncated = &hello[..hello.len() - 1];
+        assert_eq!(split_client_hello(truncated), (truncated, &[][..]));
+
+        // Non-TLS or oversized record -> not sliced
+        let non_tls = b"GET / HTTP/1.1\r\n";
+        assert_eq!(split_client_hello(non_tls), (non_tls.as_slice(), &[][..]));
+        let mut oversized = vec![22, 3, 3, 0x40, 0x01]; // 16385 > 16384
+        oversized.extend(vec![0u8; 16390]);
+        assert_eq!(
+            split_client_hello(&oversized),
+            (oversized.as_slice(), &[][..])
+        );
         Ok(())
     }
 }

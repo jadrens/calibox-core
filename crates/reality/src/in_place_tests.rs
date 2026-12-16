@@ -208,7 +208,11 @@ fn rejects_foreign_or_altered_server_hello() {
     }
     assert!(second_flight.starts_with(&[20, 3, 3, 0, 1, 1]));
     assert_eq!(second_flight.get(6), Some(&23));
-    for chunk in [&second_flight[..3], &second_flight[3..6], &second_flight[6..]] {
+    for chunk in [
+        &second_flight[..3],
+        &second_flight[3..6],
+        &second_flight[6..],
+    ] {
         let mut slice = chunk;
         peers_.server.read_tls(&mut slice).unwrap();
         peers_.server.process_new_packets().unwrap();

@@ -42,7 +42,7 @@ Vision 支持命令 0、1、2。仅内层 TLS 1.3 使用非 CCM_8 套件、处�
 ## Linux 内核复制
 
 - **服务端**：入站经引擎选中 DIRECT 且统计层内为裸 TCP 时，TLS 1.3 拼接在 ServerHello 后可双向使用 `splice(2)`。Vision 在下行直通帧写完并刷新后可切到下行 `splice(2)`。
-- **客户端**：当入站为真实内核 TCP 套接字（`tproxy`、TUN `auto-redirect`、`socks5`/`mixed` 的 SOCKS5 CONNECT）且未启用账号配额与 `dialer-proxy` 时，引擎通过 `relay_tcp` / `relay_direct_tcp` 直接将入站 `TcpStream` 交给 `dirtls` 出站（或 `DIRECT` 双向 `splice(2)`），移除中间 `duplex` 内存管道并兼容嗅探首包。每条连接在开始时固定当时的拨号图，之后切换 `dialer-proxy` 只影响新连接：
+- **客户端**：当入站为真实内核 TCP 套接字（`tproxy`、TUN `auto-redirect`、`socks5`/`mixed` 的 SOCKS5 CONNECT）且未启用账号配额与 `dialer-proxy` 时，引擎通过 `relay_tcp` / `relay_direct_tcp` 直接将入站 `TcpStream` 交给 `dirtls` 出站（或 `DIRECT` 双向 `splice(2)`），移除中间 `duplex` 内存管道并兼容嗅探首包；当预读首包包含完整 `ClientHello`（`5 + n` 字节）及紧随其后的尾字节时，出站按单条 `ClientHello` 切片进行 `mask`，并在 TLS 1.3 直通（经 `guard::Tracker` 观察后切 `splice(2)`）或原地升级时把尾字节无缝透传给源站，不触发不必要的 REALITY 回落或重复计量。每条连接在开始时固定当时的拨号图，之后切换 `dialer-proxy` 只影响新连接：
   - TLS 1.3 拼接成功后，下行在写入 ServerHello 后立即切入内核 `splice(2)`；
   - 上行分两阶段：阶段 1 在用户态将前几个 TLS 记录喂给 `guard::Tracker` 保留熔断观察，一旦判定 `Healthy` 立即切入内核 `splice(2)` 零拷贝直至连接结束。
 

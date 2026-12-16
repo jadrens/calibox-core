@@ -1004,4 +1004,200 @@ mod client_splice_tests {
         server_task.abort();
         Ok(())
     }
+
+    #[tokio::test]
+    async fn direct_tcp_splice_handles_prefetched_trailing_bytes() -> Result<()> {
+        let origin = TcpListener::bind("127.0.0.1:0").await?;
+        let origin_addr = origin.local_addr()?;
+        let target = TcpListener::bind("127.0.0.1:0").await?;
+        let target_addr = target.local_addr()?.to_string();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_c = target_hits.clone();
+        let target_task = tokio::spawn(async move {
+            while let Ok((_s, _)) = target.accept().await {
+                target_hits_c.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let server_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let (outbound, server) = sample(server_listener.local_addr()?.port(), &target_addr, None)?;
+        let server = Arc::new(server);
+        let handler: Arc<dyn Handler> = Arc::new(RawOriginHandler { addr: origin_addr });
+
+        let mut server_flight = server_hello(0x1301, true);
+        server_flight.extend([20, 3, 3, 0, 1, 1]);
+        let hello = client_hello()?;
+        let mut trailing = vec![20, 3, 3, 0, 1, 1, 23, 3, 3, 0, 140];
+        trailing.extend(vec![0x51u8; 140]);
+        let mut extra = vec![23, 3, 3, 0, 64];
+        extra.extend(vec![0x7Au8; 64]);
+
+        let expected_rx = [hello.as_slice(), trailing.as_slice(), extra.as_slice()].concat();
+        let hello_len = hello.len();
+        let server_flight_c = server_flight.clone();
+        let origin_task = tokio::spawn(async move {
+            let (mut s, _) = origin.accept().await?;
+            let mut got_hello = vec![0u8; hello_len];
+            s.read_exact(&mut got_hello).await?;
+            s.write_all(&server_flight_c).await?;
+            let mut rest = Vec::new();
+            s.read_to_end(&mut rest).await?;
+            s.shutdown().await?;
+            Ok::<_, anyhow::Error>([got_hello, rest].concat())
+        });
+
+        let server_task = tokio::spawn(async move {
+            let (s, peer) = server_listener.accept().await?;
+            server.accept(s, peer, "in".into(), handler).await
+        });
+
+        let local = TcpListener::bind("127.0.0.1:0").await?;
+        let local_addr = local.local_addr()?;
+        let meter = Arc::new(TestMeter::new());
+        let meter_c = meter.clone();
+        let prefetched = [hello.as_slice(), trailing.as_slice()].concat();
+        let relay_task = tokio::spawn(async move {
+            let (client_sock, peer) = local.accept().await?;
+            let flow = Flow {
+                user: None,
+                inbound: "tproxy".into(),
+                source: peer,
+                host: "origin.example".into(),
+                port: 443,
+            };
+            let rest = outbound
+                .relay_direct_tcp(
+                    client_sock,
+                    flow,
+                    &prefetched,
+                    TcpReply::default(),
+                    Some(&*meter_c),
+                )
+                .await?;
+            assert!(rest.is_none());
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let mut app = TcpStream::connect(local_addr).await?;
+        let mut got_sh = vec![0u8; server_flight.len()];
+        app.read_exact(&mut got_sh).await?;
+        assert_eq!(got_sh, server_flight);
+        app.write_all(&extra).await?;
+        app.shutdown().await?;
+
+        timeout(Duration::from_secs(5), relay_task).await???;
+        let got_origin = timeout(Duration::from_secs(5), origin_task).await???;
+        assert_eq!(got_origin, expected_rx);
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(meter.up.load(Ordering::SeqCst), expected_rx.len());
+        assert_eq!(meter.down.load(Ordering::SeqCst), server_flight.len());
+        target_task.abort();
+        server_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_tcp_in_place_upgrade_forwards_prefetched_trailing_bytes() -> Result<()> {
+        let origin = TcpListener::bind("127.0.0.1:0").await?;
+        let origin_addr = origin.local_addr()?;
+        let target = TcpListener::bind("127.0.0.1:0").await?;
+        let target_addr = target.local_addr()?.to_string();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_c = target_hits.clone();
+        let target_task = tokio::spawn(async move {
+            while let Ok((_s, _)) = target.accept().await {
+                target_hits_c.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let server_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let (outbound, server) = sample(server_listener.local_addr()?.port(), &target_addr, None)?;
+        let server = Arc::new(server);
+        let handler: Arc<dyn Handler> = Arc::new(RawOriginHandler { addr: origin_addr });
+
+        let mut tls12_answer = server_hello(0xc02f, false);
+        tls12_answer.extend(b"tls12-origin-cert");
+        let hello = client_hello()?;
+        let trailing = b"prefetched-trailing-app-data".to_vec();
+        let extra = b"-after-upgrade".to_vec();
+
+        let expected_rx = [hello.as_slice(), trailing.as_slice(), extra.as_slice()].concat();
+        let expected_rx_len = expected_rx.len();
+        let hello_len = hello.len();
+        let tls12_answer_c = tls12_answer.clone();
+        let origin_task = tokio::spawn(async move {
+            let (mut s, _) = origin.accept().await?;
+            let mut got_hello = vec![0u8; hello_len];
+            s.read_exact(&mut got_hello).await?;
+            s.write_all(&tls12_answer_c).await?;
+            s.flush().await?;
+            let mut rest = Vec::with_capacity(expected_rx_len - hello_len);
+            while rest.len() < expected_rx_len - hello_len {
+                let mut buf = [0u8; 512];
+                let n = s.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                rest.extend_from_slice(&buf[..n]);
+            }
+            s.write_all(b"origin-done").await?;
+            s.shutdown().await?;
+            Ok::<_, anyhow::Error>([got_hello, rest].concat())
+        });
+
+        let server_task = tokio::spawn(async move {
+            let (s, peer) = server_listener.accept().await?;
+            server.accept(s, peer, "in".into(), handler).await
+        });
+
+        let local = TcpListener::bind("127.0.0.1:0").await?;
+        let local_addr = local.local_addr()?;
+        let meter = Arc::new(TestMeter::new());
+        let meter_c = meter.clone();
+        let prefetched = [hello.as_slice(), trailing.as_slice()].concat();
+        let relay_task = tokio::spawn(async move {
+            let (client_sock, peer) = local.accept().await?;
+            let flow = Flow {
+                user: None,
+                inbound: "tproxy".into(),
+                source: peer,
+                host: "origin.example".into(),
+                port: 443,
+            };
+            let rest = outbound
+                .relay_direct_tcp(
+                    client_sock,
+                    flow,
+                    &prefetched,
+                    TcpReply::default(),
+                    Some(&*meter_c),
+                )
+                .await?;
+            assert!(rest.is_none());
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let mut app = TcpStream::connect(local_addr).await?;
+        let mut got_answer = vec![0u8; tls12_answer.len()];
+        timeout(Duration::from_secs(5), app.read_exact(&mut got_answer)).await??;
+        assert_eq!(got_answer, tls12_answer);
+        app.write_all(&extra).await?;
+        app.shutdown().await?;
+        let mut tail = Vec::new();
+        timeout(Duration::from_secs(5), app.read_to_end(&mut tail)).await??;
+        assert_eq!(tail, b"origin-done");
+
+        timeout(Duration::from_secs(5), relay_task).await???;
+        let got_origin = timeout(Duration::from_secs(5), origin_task).await???;
+        assert_eq!(got_origin, expected_rx);
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(meter.up.load(Ordering::SeqCst), expected_rx_len);
+        assert_eq!(
+            meter.down.load(Ordering::SeqCst),
+            tls12_answer.len() + b"origin-done".len()
+        );
+        target_task.abort();
+        server_task.abort();
+        Ok(())
+    }
 }
