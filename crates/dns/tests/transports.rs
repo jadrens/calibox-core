@@ -1,0 +1,634 @@
+use std::{
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::PathBuf,
+    sync::Arc,
+};
+
+use anyhow::{Result, ensure};
+use bytes::Bytes;
+use calibox_dns::{Config, Resolver};
+use hickory_proto::{
+    op::{Message, MessageType, OpCode, Query, ResponseCode},
+    rr::{
+        Name, RData, Record, RecordType,
+        rdata::{A, AAAA, TXT},
+    },
+};
+use http::{Request, Response, StatusCode, header};
+use http_body_util::{BodyExt, Full};
+use hyper::{body::Incoming, server::conn::http1, service::service_fn};
+use hyper_util::rt::TokioIo;
+use rustls::{
+    ServerConfig,
+    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+};
+use serde_json::json;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, UdpSocket},
+};
+use tokio_rustls::TlsAcceptor;
+
+fn build_mock_response(req: &Message, force_servfail: bool, truncate_big: bool) -> Message {
+    let mut resp = Message::new();
+    resp.set_id(req.id())
+        .set_message_type(MessageType::Response)
+        .set_recursion_desired(req.recursion_desired())
+        .set_recursion_available(true);
+    let Some(q) = req.queries().first() else {
+        resp.set_response_code(ResponseCode::FormErr);
+        return resp;
+    };
+    resp.add_query(q.clone());
+    if force_servfail {
+        resp.set_response_code(ResponseCode::ServFail);
+        return resp;
+    }
+    let name = q.name().to_ascii().to_ascii_lowercase();
+    let trimmed = name.trim_end_matches('.');
+    if truncate_big && trimmed == "big.example.test" {
+        resp.set_truncated(true);
+        return resp;
+    }
+    match q.query_type() {
+        RecordType::A => {
+            let ip = match trimmed {
+                "dot.example.test" => Ipv4Addr::new(127, 0, 0, 1),
+                "big.example.test" => Ipv4Addr::new(203, 0, 113, 99),
+                "fakeleak.example.test" => Ipv4Addr::new(198, 18, 0, 42),
+                _ => Ipv4Addr::new(203, 0, 113, 10),
+            };
+            resp.add_answer(Record::from_rdata(q.name().clone(), 60, RData::A(A(ip))));
+        }
+        RecordType::AAAA => {
+            let ip: Ipv6Addr = "2001:db8::10".parse().unwrap();
+            resp.add_answer(Record::from_rdata(
+                q.name().clone(),
+                60,
+                RData::AAAA(AAAA(ip)),
+            ));
+        }
+        RecordType::TXT => {
+            resp.add_answer(Record::from_rdata(
+                q.name().clone(),
+                60,
+                RData::TXT(TXT::new(vec!["hello-dns".into()])),
+            ));
+        }
+        _ => {}
+    }
+    resp
+}
+
+fn self_signed_cert(domain: &str) -> Result<(String, String, PathBuf)> {
+    let cert = rcgen::generate_simple_self_signed(vec![domain.to_owned()])?;
+    let cert_pem = cert.cert.pem();
+    let key_pem = cert.key_pair.serialize_pem();
+    let ca_path = std::env::temp_dir().join(format!(
+        "calibox-dns-test-ca-{}-{}.pem",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::write(&ca_path, &cert_pem)?;
+    Ok((cert_pem, key_pem, ca_path))
+}
+
+fn server_tls_config(cert_pem: &str, key_pem: &str, alpn: Vec<Vec<u8>>) -> Result<ServerConfig> {
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+        .collect::<std::result::Result<_, _>>()?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())?;
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut cfg = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)?;
+    cfg.alpn_protocols = alpn;
+    Ok(cfg)
+}
+
+fn make_wire_query(name: &str, kind: RecordType, id: u16) -> Result<Vec<u8>> {
+    let mut msg = Message::new();
+    msg.set_id(id)
+        .set_message_type(MessageType::Query)
+        .set_op_code(OpCode::Query)
+        .set_recursion_desired(true)
+        .add_query(Query::query(Name::from_ascii(name)?, kind));
+    Ok(msg.to_vec()?)
+}
+
+fn resolver_with(
+    nameserver: Vec<String>,
+    default_nameserver: Vec<String>,
+    ipv6: bool,
+) -> Result<Resolver> {
+    let cfg: Config = serde_json::from_value(json!({
+        "ipv6": ipv6,
+        "fake-ip-filter": ["+.example.test"],
+        "nameserver": nameserver,
+        "default-nameserver": default_nameserver,
+    }))?;
+    Resolver::new(cfg, "")
+}
+
+#[test]
+fn config_validation_rejects_invalid_upstreams() -> Result<()> {
+    for bad in [
+        "",
+        "ftp://1.1.1.1",
+        "1.1.1.1:0",
+        "udp://1.1.1.1:0",
+        "tcp://1.1.1.1/path",
+        "tls://1.1.1.1:853/path",
+        "udp://1.1.1.1:53?sni=a.test",
+        "tls://1.1.1.1:853?unknown=1",
+        "tls://1.1.1.1:853?skip-cert-verify=maybe",
+        "tls://1.1.1.1:853?ca=/nonexistent/calibox-ca-missing.pem",
+        "https://user:pass@1.1.1.1/dns-query",
+        "not-a-valid-ip-or-url",
+    ] {
+        assert!(
+            resolver_with(vec![bad.into()], vec![], true).is_err(),
+            "expected failure for nameserver {bad:?}"
+        );
+    }
+    // default-nameserver rejects domain names to prevent bootstrap recursion.
+    for bad_bootstrap in [
+        "udp://dns.example.test:53",
+        "tls://dns.example.test:853",
+        "https://dns.example.test/dns-query",
+        "quic://dns.example.test:853",
+    ] {
+        assert!(
+            resolver_with(vec![], vec![bad_bootstrap.into()], true).is_err(),
+            "expected failure for default-nameserver {bad_bootstrap:?}"
+        );
+    }
+    // Valid formats parse cleanly.
+    let ok_list = vec![
+        "system".into(),
+        "1.1.1.1".into(),
+        "1.1.1.1:5353".into(),
+        "[2606:4700:4700::1111]".into(),
+        "[2606:4700:4700::1111]:5353".into(),
+        "udp://8.8.8.8:53".into(),
+        "tcp://8.8.8.8:53".into(),
+        "tls://1.1.1.1:853?sni=cloudflare-dns.com".into(),
+        "https://dns.google/dns-query".into(),
+        "http://127.0.0.1:8080/dns-query".into(),
+        "quic://dns.adguard-dns.com:853".into(),
+    ];
+    let ok_bootstrap = vec![
+        "system".into(),
+        "223.5.5.5".into(),
+        "tcp://1.1.1.1:53".into(),
+        "tls://1.1.1.1:853?sni=cloudflare-dns.com".into(),
+    ];
+    let _ = resolver_with(ok_list, ok_bootstrap, true)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn udp_and_truncated_tcp_fallback() -> Result<()> {
+    let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+    let addr = udp.local_addr()?;
+    let tcp = TcpListener::bind(addr).await?;
+
+    let udp_srv = tokio::spawn({
+        let udp = udp.clone();
+        async move {
+            let mut buf = [0u8; 4096];
+            while let Ok((n, peer)) = udp.recv_from(&mut buf).await {
+                if let Ok(req) = Message::from_vec(&buf[..n]) {
+                    let resp = build_mock_response(&req, false, true);
+                    if let Ok(wire) = resp.to_vec() {
+                        let _ = udp.send_to(&wire, peer).await;
+                    }
+                }
+            }
+        }
+    });
+    let tcp_srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = tcp.accept().await {
+            tokio::spawn(async move {
+                let Ok(len) = s.read_u16().await else { return };
+                let mut buf = vec![0u8; len as usize];
+                if s.read_exact(&mut buf).await.is_err() {
+                    return;
+                }
+                if let Ok(req) = Message::from_vec(&buf) {
+                    let resp = build_mock_response(&req, false, false);
+                    if let Ok(wire) = resp.to_vec() {
+                        let _ = s.write_u16(wire.len() as u16).await;
+                        let _ = s.write_all(&wire).await;
+                    }
+                }
+            });
+        }
+    });
+
+    // Test bare IP:port format as UDP upstream.
+    let resolver = resolver_with(vec![addr.to_string()], vec![], true)?;
+    let addrs = resolver.direct_addresses("app.example.test", 443).await?;
+    ensure!(addrs.contains(&"203.0.113.10:443".parse()?));
+    ensure!(addrs.contains(&"[2001:db8::10]:443".parse()?));
+
+    // Truncated UDP answer automatically retries over TCP.
+    let raw = resolver
+        .exchange(make_wire_query("big.example.test.", RecordType::A, 0x1234)?)
+        .await?;
+    let resp = Message::from_vec(&raw)?;
+    assert_eq!(resp.id(), 0x1234);
+    assert!(!resp.truncated());
+    assert_eq!(
+        resp.answers()[0].data().unwrap().to_string(),
+        "203.0.113.99"
+    );
+
+    // Non-A/AAAA record (TXT) forwards cleanly to upstream.
+    let txt_json = resolver.query("app.example.test", "TXT").await?;
+    assert_eq!(txt_json["Answer"][0]["data"], "hello-dns");
+
+    udp_srv.abort();
+    tcp_srv.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn dns_over_tcp_roundtrip() -> Result<()> {
+    let tcp = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = tcp.local_addr()?;
+    let srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = tcp.accept().await {
+            tokio::spawn(async move {
+                let Ok(len) = s.read_u16().await else { return };
+                let mut buf = vec![0u8; len as usize];
+                if s.read_exact(&mut buf).await.is_err() {
+                    return;
+                }
+                if let Ok(req) = Message::from_vec(&buf) {
+                    let resp = build_mock_response(&req, false, false);
+                    if let Ok(wire) = resp.to_vec() {
+                        let _ = s.write_u16(wire.len() as u16).await;
+                        let _ = s.write_all(&wire).await;
+                    }
+                }
+            });
+        }
+    });
+
+    let resolver = resolver_with(vec![format!("tcp://{addr}")], vec![], false)?;
+    let addrs = resolver.direct_addresses("app.example.test", 80).await?;
+    assert_eq!(addrs, vec!["203.0.113.10:80".parse::<SocketAddr>()?]);
+
+    // ipv6: false returns empty NOERROR for AAAA.
+    let raw = resolver
+        .exchange(make_wire_query(
+            "app.example.test.",
+            RecordType::AAAA,
+            0x2222,
+        )?)
+        .await?;
+    let resp = Message::from_vec(&raw)?;
+    assert_eq!(resp.response_code(), ResponseCode::NoError);
+    assert!(resp.answers().is_empty());
+
+    srv.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn dot_roundtrip_with_ca_and_skip_verify() -> Result<()> {
+    let (cert_pem, key_pem, ca_path) = self_signed_cert("dns.example.test")?;
+    let tls_cfg = server_tls_config(&cert_pem, &key_pem, vec![b"dot".to_vec()])?;
+    let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
+    let tcp = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = tcp.local_addr()?;
+
+    let srv = tokio::spawn(async move {
+        while let Ok((s, _)) = tcp.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(s).await else {
+                    return;
+                };
+                let Ok(len) = tls.read_u16().await else {
+                    return;
+                };
+                let mut buf = vec![0u8; len as usize];
+                if tls.read_exact(&mut buf).await.is_err() {
+                    return;
+                }
+                if let Ok(req) = Message::from_vec(&buf) {
+                    let resp = build_mock_response(&req, false, false);
+                    if let Ok(wire) = resp.to_vec() {
+                        let _ = tls.write_u16(wire.len() as u16).await;
+                        let _ = tls.write_all(&wire).await;
+                        let _ = tls.flush().await;
+                    }
+                }
+            });
+        }
+    });
+
+    // Verified with custom CA.
+    let with_ca = resolver_with(
+        vec![format!(
+            "tls://{addr}?sni=dns.example.test&ca={}",
+            ca_path.display()
+        )],
+        vec![],
+        true,
+    )?;
+    let addrs = with_ca.direct_addresses("app.example.test", 443).await?;
+    ensure!(addrs.contains(&"203.0.113.10:443".parse()?));
+
+    // Verified with skip-cert-verify=true.
+    let skip_verify = resolver_with(
+        vec![format!(
+            "tls://{addr}?sni=dns.example.test&skip-cert-verify=true"
+        )],
+        vec![],
+        true,
+    )?;
+    let raw = skip_verify
+        .exchange(make_wire_query("app.example.test.", RecordType::A, 0x3333)?)
+        .await?;
+    let resp = Message::from_vec(&raw)?;
+    assert_eq!(resp.id(), 0x3333);
+    assert_eq!(
+        resp.answers()[0].data().unwrap().to_string(),
+        "203.0.113.10"
+    );
+
+    // Without CA or skip-cert-verify, self-signed cert must be rejected.
+    let strict = resolver_with(
+        vec![format!("tls://{addr}?sni=dns.example.test")],
+        vec![],
+        true,
+    )?;
+    assert!(
+        strict
+            .direct_addresses("app.example.test", 443)
+            .await
+            .is_err()
+    );
+
+    srv.abort();
+    let _ = std::fs::remove_file(&ca_path);
+    Ok(())
+}
+
+#[tokio::test]
+async fn doh_https_and_http_roundtrip() -> Result<()> {
+    let (cert_pem, key_pem, ca_path) = self_signed_cert("doh.example.test")?;
+    let tls_cfg = server_tls_config(&cert_pem, &key_pem, vec![b"http/1.1".to_vec()])?;
+    let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
+    let https_tcp = TcpListener::bind("127.0.0.1:0").await?;
+    let https_addr = https_tcp.local_addr()?;
+    let http_tcp = TcpListener::bind("127.0.0.1:0").await?;
+    let http_addr = http_tcp.local_addr()?;
+
+    async fn handle_doh(
+        req: Request<Incoming>,
+    ) -> std::result::Result<Response<Full<Bytes>>, hyper::Error> {
+        let ct_ok = req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            == Some("application/dns-message");
+        let path_ok = req.uri().path() == "/custom-dns" || req.uri().path() == "/dns-query";
+        if !ct_ok || !path_ok {
+            return Ok(Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .body(Full::new(Bytes::new()))
+                .unwrap());
+        }
+        let body = req.into_body().collect().await?.to_bytes();
+        let dns_req = Message::from_vec(&body).unwrap();
+        // RFC 8484 §4.1: DoH client sets DNS message ID to 0.
+        assert_eq!(dns_req.id(), 0);
+        let resp = build_mock_response(&dns_req, false, false);
+        let wire = resp.to_vec().unwrap();
+        Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/dns-message")
+            .body(Full::new(Bytes::from(wire)))
+            .unwrap())
+    }
+
+    let https_srv = tokio::spawn(async move {
+        while let Ok((s, _)) = https_tcp.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(s).await else {
+                    return;
+                };
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(tls), service_fn(handle_doh))
+                    .await;
+            });
+        }
+    });
+    let http_srv = tokio::spawn(async move {
+        while let Ok((s, _)) = http_tcp.accept().await {
+            tokio::spawn(async move {
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(s), service_fn(handle_doh))
+                    .await;
+            });
+        }
+    });
+
+    // HTTPS DoH with custom path + CA verification.
+    let doh_https = resolver_with(
+        vec![format!(
+            "https://{https_addr}/custom-dns?sni=doh.example.test&ca={}",
+            ca_path.display()
+        )],
+        vec![],
+        true,
+    )?;
+    let raw = doh_https
+        .exchange(make_wire_query("app.example.test.", RecordType::A, 0x4444)?)
+        .await?;
+    let resp = Message::from_vec(&raw)?;
+    assert_eq!(resp.id(), 0x4444);
+    assert_eq!(
+        resp.answers()[0].data().unwrap().to_string(),
+        "203.0.113.10"
+    );
+
+    // Plaintext HTTP DoH with default /dns-query path.
+    let doh_http = resolver_with(vec![format!("http://{http_addr}")], vec![], true)?;
+    let addrs = doh_http.direct_addresses("app.example.test", 80).await?;
+    ensure!(addrs.contains(&"203.0.113.10:80".parse()?));
+
+    https_srv.abort();
+    http_srv.abort();
+    let _ = std::fs::remove_file(&ca_path);
+    Ok(())
+}
+
+#[tokio::test]
+async fn doq_roundtrip() -> Result<()> {
+    let (cert_pem, key_pem, ca_path) = self_signed_cert("doq.example.test")?;
+    let tls_cfg = server_tls_config(&cert_pem, &key_pem, vec![b"doq".to_vec()])?;
+    let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls_cfg)?;
+    let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
+    let endpoint = quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse()?)?;
+    let addr = endpoint.local_addr()?;
+
+    let srv = tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else { return };
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let mut len_buf = [0u8; 2];
+                    if recv.read_exact(&mut len_buf).await.is_err() {
+                        break;
+                    }
+                    let len = u16::from_be_bytes(len_buf) as usize;
+                    let mut buf = vec![0u8; len];
+                    if recv.read_exact(&mut buf).await.is_err() {
+                        break;
+                    }
+                    let req = Message::from_vec(&buf).unwrap();
+                    // RFC 9250 §4.2.1: DoQ client sets DNS message ID to 0.
+                    assert_eq!(req.id(), 0);
+                    let resp = build_mock_response(&req, false, false);
+                    let wire = resp.to_vec().unwrap();
+                    let _ = send.write_all(&(wire.len() as u16).to_be_bytes()).await;
+                    let _ = send.write_all(&wire).await;
+                    let _ = send.finish();
+                }
+            });
+        }
+    });
+
+    let resolver = resolver_with(
+        vec![format!(
+            "quic://{addr}?sni=doq.example.test&ca={}",
+            ca_path.display()
+        )],
+        vec![],
+        true,
+    )?;
+    let raw = resolver
+        .exchange(make_wire_query("app.example.test.", RecordType::A, 0x5555)?)
+        .await?;
+    let resp = Message::from_vec(&raw)?;
+    assert_eq!(resp.id(), 0x5555);
+    assert_eq!(
+        resp.answers()[0].data().unwrap().to_string(),
+        "203.0.113.10"
+    );
+
+    srv.abort();
+    let _ = std::fs::remove_file(&ca_path);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bootstrap_default_nameserver_and_failover() -> Result<()> {
+    // 1. UDP bootstrap server resolves dot.example.test -> 127.0.0.1.
+    let boot_udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+    let boot_addr = boot_udp.local_addr()?;
+    let boot_srv = tokio::spawn({
+        let boot_udp = boot_udp.clone();
+        async move {
+            let mut buf = [0u8; 4096];
+            while let Ok((n, peer)) = boot_udp.recv_from(&mut buf).await {
+                if let Ok(req) = Message::from_vec(&buf[..n]) {
+                    let resp = build_mock_response(&req, false, false);
+                    if let Ok(wire) = resp.to_vec() {
+                        let _ = boot_udp.send_to(&wire, peer).await;
+                    }
+                }
+            }
+        }
+    });
+
+    // 2. Broken TCP server always returns SERVFAIL.
+    let bad_tcp = TcpListener::bind("127.0.0.1:0").await?;
+    let bad_addr = bad_tcp.local_addr()?;
+    let bad_srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = bad_tcp.accept().await {
+            tokio::spawn(async move {
+                let Ok(len) = s.read_u16().await else { return };
+                let mut buf = vec![0u8; len as usize];
+                if s.read_exact(&mut buf).await.is_err() {
+                    return;
+                }
+                if let Ok(req) = Message::from_vec(&buf) {
+                    let resp = build_mock_response(&req, true, false);
+                    if let Ok(wire) = resp.to_vec() {
+                        let _ = s.write_u16(wire.len() as u16).await;
+                        let _ = s.write_all(&wire).await;
+                    }
+                }
+            });
+        }
+    });
+
+    // 3. Healthy DoT server with cert for dot.example.test.
+    let (cert_pem, key_pem, ca_path) = self_signed_cert("dot.example.test")?;
+    let tls_cfg = server_tls_config(&cert_pem, &key_pem, vec![b"dot".to_vec()])?;
+    let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
+    let dot_tcp = TcpListener::bind("127.0.0.1:0").await?;
+    let dot_port = dot_tcp.local_addr()?.port();
+    let dot_srv = tokio::spawn(async move {
+        while let Ok((s, _)) = dot_tcp.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(s).await else {
+                    return;
+                };
+                let Ok(len) = tls.read_u16().await else {
+                    return;
+                };
+                let mut buf = vec![0u8; len as usize];
+                if tls.read_exact(&mut buf).await.is_err() {
+                    return;
+                }
+                if let Ok(req) = Message::from_vec(&buf) {
+                    let resp = build_mock_response(&req, false, false);
+                    if let Ok(wire) = resp.to_vec() {
+                        let _ = tls.write_u16(wire.len() as u16).await;
+                        let _ = tls.write_all(&wire).await;
+                        let _ = tls.flush().await;
+                    }
+                }
+            });
+        }
+    });
+
+    let resolver = resolver_with(
+        vec![
+            format!("tcp://{bad_addr}"),
+            format!("tls://dot.example.test:{dot_port}?ca={}", ca_path.display()),
+        ],
+        vec![format!("udp://{boot_addr}")],
+        true,
+    )?;
+
+    // Failover skips SERVFAIL TCP and uses bootstrapped DoT.
+    let addrs = resolver.direct_addresses("app.example.test", 443).await?;
+    ensure!(addrs.contains(&"203.0.113.10:443".parse()?));
+
+    // Upstream returning an IP inside Fake-IP range (198.18.0.42) is sanitized out.
+    let raw = resolver
+        .exchange(make_wire_query(
+            "fakeleak.example.test.",
+            RecordType::A,
+            0x6666,
+        )?)
+        .await?;
+    let resp = Message::from_vec(&raw)?;
+    assert!(resp.answers().is_empty());
+
+    boot_srv.abort();
+    bad_srv.abort();
+    dot_srv.abort();
+    let _ = std::fs::remove_file(&ca_path);
+    Ok(())
+}

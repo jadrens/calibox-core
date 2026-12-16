@@ -23,6 +23,7 @@ pub struct Resolver {
     hosts: Arc<hosts::HostTable>,
     filter: Arc<filter::FakeIpFilter>,
     answers: Arc<debug::AnswerCache>,
+    upstream: upstream::UpstreamPool,
     hijack: bool,
     queries: Arc<Semaphore>,
     connections: Arc<Semaphore>,
@@ -33,6 +34,7 @@ impl Resolver {
         config.normalize();
         let filter = filter::FakeIpFilter::new(&std::mem::take(&mut config.fake_ip_filter))
             .map_err(anyhow::Error::msg)?;
+        let upstream = upstream::UpstreamPool::new(&config.nameserver, &config.default_nameserver)?;
         let ipv6 = config.ipv6;
         let prefer = config.prefer;
         let hosts = if config.enable {
@@ -56,6 +58,7 @@ impl Resolver {
             hosts: Arc::new(hosts),
             filter: Arc::new(filter),
             answers: Arc::default(),
+            upstream,
             hijack,
             queries: Arc::new(Semaphore::new(256)),
             connections: Arc::new(Semaphore::new(128)),
@@ -65,6 +68,7 @@ impl Resolver {
     /// Only DIRECT resolves target domains here. Numeric destinations bypass DNS.
     pub fn flush_dns(&self) {
         self.answers.flush();
+        self.upstream.flush();
     }
 
     fn usable(&self, ip: IpAddr) -> bool {
@@ -97,13 +101,18 @@ impl Resolver {
                 None => self
                     .answers
                     .lookup_or_resolve(host, || async {
-                        let addresses = tokio::net::lookup_host((host, port)).await?;
-                        Ok::<_, std::io::Error>(
-                            addresses
+                        if self.upstream.is_configured() {
+                            let resolver = self.clone();
+                            self.upstream
+                                .lookup_ips(host, self.ipv6, move |ip| resolver.usable(ip))
+                                .await
+                        } else {
+                            let addresses = tokio::net::lookup_host((host, port)).await?;
+                            Ok(addresses
                                 .map(|addr| addr.ip())
                                 .filter(|ip| self.usable(*ip))
-                                .collect(),
-                        )
+                                .collect())
+                        }
                     })
                     .await?
                     .into_iter()
@@ -130,13 +139,39 @@ impl Resolver {
         ensure!(data.len() <= 4096, "oversized DNS request");
         let permit = self.queries.clone().try_acquire_owned()?;
         let resolver = self.clone();
-        let job = tokio::task::spawn_blocking(move || {
-            // Keep the permit until NSS or SQLite returns, even after a timeout.
+        let fut = async move {
             let _permit = permit;
             let request = Message::from_vec(&data)?;
-            Ok(answer(&resolver, &request)?.to_vec()?)
-        });
-        timeout(Duration::from_secs(10), job).await??
+            if !resolver.upstream.is_configured() {
+                let r = resolver.clone();
+                return tokio::task::spawn_blocking(move || Ok(answer(&r, &request)?.to_vec()?))
+                    .await?;
+            }
+            let r = resolver.clone();
+            let req_for_local = request.clone();
+            if let Some(local) =
+                tokio::task::spawn_blocking(move || local_answer(&r, &req_for_local)).await??
+            {
+                return Ok(local.to_vec()?);
+            }
+            let r = resolver.clone();
+            let response = match resolver
+                .upstream
+                .exchange(&request, resolver.ipv6, move |ip| r.usable(ip))
+                .await
+            {
+                Ok(mut resp) => {
+                    sanitize_upstream_response(&resolver, &mut resp);
+                    resp
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "DNS upstream exchange failed");
+                    servfail(&request)
+                }
+            };
+            Ok(response.to_vec()?)
+        };
+        timeout(Duration::from_secs(10), fut).await?
     }
 
     pub fn connect(&self) -> Result<DuplexStream> {
@@ -159,6 +194,90 @@ impl Resolver {
             }
         }
     }
+}
+
+fn local_answer(resolver: &Resolver, request: &Message) -> Result<Option<Message>> {
+    let mut response = Message::new();
+    response
+        .set_id(request.id())
+        .set_message_type(MessageType::Response)
+        .set_recursion_desired(request.recursion_desired())
+        .set_recursion_available(true);
+    if request.message_type() != MessageType::Query
+        || request.op_code() != OpCode::Query
+        || request.queries().len() != 1
+    {
+        response.set_response_code(ResponseCode::FormErr);
+        return Ok(Some(response));
+    }
+    let query = &request.queries()[0];
+    response.add_query(query.clone());
+    let v6 = query.query_type() == RecordType::AAAA;
+    if v6 && !resolver.ipv6 {
+        return Ok(Some(response));
+    }
+    if query.query_class() != DNSClass::IN || !(query.query_type() == RecordType::A || v6) {
+        return Ok(None);
+    }
+    let Some(pool) = resolver.pool.as_deref() else {
+        return Ok(None);
+    };
+    let name = query.name().to_ascii();
+    let mut add = |ip, ttl| {
+        let data = match ip {
+            IpAddr::V4(ip) if !v6 => RData::A(A(ip)),
+            IpAddr::V6(ip) if v6 => RData::AAAA(AAAA(ip)),
+            _ => return,
+        };
+        response.add_answer(Record::from_rdata(query.name().clone(), ttl, data));
+    };
+    if let Some(ips) = resolver.hosts.lookup(&name) {
+        for &ip in ips {
+            add(ip, pool.cfg.cache.ttl);
+        }
+        return Ok(Some(response));
+    }
+    if !resolver.filter.matches(&name) {
+        let space = if v6 { &pool.v6 } else { &pool.v4 };
+        if space.size == 0 {
+            return Ok(Some(response));
+        }
+        match pool.lease(&name, now()?, v6) {
+            Ok(ip) => {
+                add(ip, pool.cfg.cache.ttl);
+                tracing::debug!(%name,%ip,"fake-ip lease");
+            }
+            Err(error) => {
+                tracing::warn!(%error,"DNS lease failed");
+                response.set_response_code(ResponseCode::ServFail);
+            }
+        }
+        return Ok(Some(response));
+    }
+    Ok(None)
+}
+
+fn sanitize_upstream_response(resolver: &Resolver, response: &mut Message) {
+    let ipv6 = resolver.ipv6;
+    response.answers_mut().retain(|record| match record.data() {
+        Some(RData::A(A(v4))) => resolver.usable(IpAddr::V4(*v4)),
+        Some(RData::AAAA(AAAA(v6))) => ipv6 && resolver.usable(IpAddr::V6(*v6)),
+        _ => true,
+    });
+}
+
+fn servfail(request: &Message) -> Message {
+    let mut response = Message::new();
+    response
+        .set_id(request.id())
+        .set_message_type(MessageType::Response)
+        .set_recursion_desired(request.recursion_desired())
+        .set_recursion_available(true)
+        .set_response_code(ResponseCode::ServFail);
+    if let Some(query) = request.queries().first() {
+        response.add_query(query.clone());
+    }
+    response
 }
 
 fn answer(resolver: &Resolver, request: &Message) -> Result<Message> {

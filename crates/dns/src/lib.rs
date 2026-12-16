@@ -9,6 +9,7 @@ pub use allocation::{AllocationMode, FakeIp};
 pub use cache::{Algorithm, Cache};
 pub use hosts::{Addresses, Hosts};
 mod server;
+mod upstream;
 use anyhow::{Context, Result, ensure};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -50,6 +51,8 @@ pub struct Config {
     pub dns_hijack: bool,
     pub fake_ip: FakeIp,
     pub fake_ip_filter: Vec<String>,
+    pub nameserver: Vec<String>,
+    pub default_nameserver: Vec<String>,
     pub cache: Cache,
     pub hosts: Hosts,
 }
@@ -64,6 +67,8 @@ impl Default for Config {
             dns_hijack: false,
             fake_ip: FakeIp::default(),
             fake_ip_filter: Vec::new(),
+            nameserver: Vec::new(),
+            default_nameserver: Vec::new(),
             cache: Cache::default(),
             hosts: Hosts::default(),
         }
@@ -75,6 +80,16 @@ impl Config {
         if !self.ipv6 {
             self.prefer = Preference::Default;
             self.fake_ip.ipv6_range.clear();
+        }
+    }
+
+    pub fn resolve_paths(&mut self, base: &std::path::Path) {
+        self.cache.database = self.cache.database.take().map(|db| base.join(db));
+        for entry in &mut self.nameserver {
+            *entry = upstream::resolve_ca_in_spec(entry, base);
+        }
+        for entry in &mut self.default_nameserver {
+            *entry = upstream::resolve_ca_in_spec(entry, base);
         }
     }
 }

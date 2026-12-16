@@ -119,6 +119,13 @@ dns:
   mode: fake-ip
   prefer: default
   dns-hijack: false
+  default-nameserver:
+    - 223.5.5.5
+    - tls://1.1.1.1:853?sni=cloudflare-dns.com
+  nameserver:
+    - https://dns.google/dns-query
+    - tls://dns.alidns.com:853
+    - quic://dns.adguard-dns.com:853
   fake-ip:
     ipv4-range: [198.18.0.0/15]
     ipv6-range: ['2001:2::/64']
@@ -137,7 +144,9 @@ dns:
       demo.test: [127.0.0.1, '::1']
 ```
 
-`dns.fake-ip-filter` 默认为空。`['printer.lan', '*.office.example', '+.home.arpa']` 分别匹配完整名称、一层子域、后缀本身及任意层子域，忽略大小写和末尾根点。hosts 优先，命中后从系统解析器取得真实 IP，解析失败返回 SERVFAIL。未命中时沿用 Fake-IP 分配流程。过滤器对独立 DNS 监听、53 端口接管和面板查询使用同一套规则。`POST /cache/dns/flush` 清理普通解析缓存，清除 Fake-IP 租约请调用 `POST /cache/fakeip/flush`。
+`dns.fake-ip-filter` 默认为空。`['printer.lan', '*.office.example', '+.home.arpa']` 分别匹配完整名称、一层子域、后缀本身及任意层子域，忽略大小写和末尾根点。hosts 优先，命中后从已配置的 `dns.nameserver`（未配置时使用系统解析器）取得真实 IP，解析失败返回 SERVFAIL。未命中时沿用 Fake-IP 分配流程。过滤器对独立 DNS 监听、53 端口接管和面板查询使用同一套规则。`POST /cache/dns/flush` 清理普通解析缓存与上游引导缓存，清除 Fake-IP 租约请调用 `POST /cache/fakeip/flush`。
+
+`dns.nameserver` 默认为空（沿用系统解析器），支持 `udp://`（或裸 IP/`IP:port`，收到 `TC=1` 自动回退 TCP）、`tcp://`、`tls://`（DoT）、`https://` / `http://`（DoH，默认路径 `/dns-query`）、`quic://`（DoQ）和 `system`。TLS 类地址支持可选查询参数 `sni`、`ca`（相对 YAML 所在目录解析）和 `skip-cert-verify`。配置多个上游时并发查询并取首个非 `SERVFAIL` 结果。`dns.default-nameserver` 仅允许 IP 或 `system`，用于解析 `nameserver` 中的域名，避免引导环路。详见 [DNS 上游传输](../crates/dns/README.md)。
 
 `enable` 默认开启，`dns-hijack` 默认关闭。`mode` 目前只支持 `fake-ip`。升级旧配置时把模式字段改为 `mode`。需要沿用 TUN 接管 53 端口的行为时显式写 `dns-hijack: true`。
 

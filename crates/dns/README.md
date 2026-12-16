@@ -12,6 +12,8 @@
 | `dns-hijack` | `false` | 在所有支持的入站截获进入核心的 TCP/UDP 53 查询 |
 | `listen` | `127.0.0.1:1053` | 内置 DNS 的 TCP 和 UDP 监听地址 |
 | `ipv6` | `true` | 控制 AAAA 应答、IPv6 地址池和 DIRECT 域名解析的 IPv6 候选 |
+| `nameserver` | `[]` | 上游 DNS 服务器列表，支持 `udp://`（或裸 IP/`IP:port`）、`tcp://`、`tls://`（DoT）、`https://` / `http://`（DoH）、`quic://`（DoQ）与 `system`；留空时使用系统解析器 |
+| `default-nameserver` | `[]` | 引导（bootstrap）DNS 服务器列表，仅允许 IP 地址或 `system`，用于解析 `nameserver` 中的域名 |
 | `fake-ip.ipv4-range` | `[198.18.0.0/15]` | A 查询的 IPv4 CIDR 数组 |
 | `fake-ip.ipv6-range` | `['2001:2::/64']` | AAAA 查询的 IPv6 CIDR 数组 |
 | `hosts.enable` | `false` | 启用内置静态域名表 |
@@ -30,6 +32,20 @@
 `dns-hijack` 开启后，根引擎在普通选路前处理 53 端口。`enable` 关闭时跳过监听和数据库，截获的 A、AAAA 通过系统解析器查询，按请求的地址族返回真实 IP，TTL 为 0。系统查询失败返回 `SERVFAIL`。目前其他记录类型返回空应答。四种组合见[配置说明](../../docs/configuration.md)。
 
 TCP 使用两字节长度前缀，可在同一连接上顺序发送多次查询。所有入口共享 128 个 DNS TCP 会话和 256 个并发查询额度。
+
+## 上游传输协议
+
+配置 `nameserver` 后，`DIRECT` 域名解析、`fake-ip-filter` 命中域名、`enable: false` 时的 53 端口劫持查询以及非 A/AAAA 记录查询（如 TXT、MX、SRV、CNAME、HTTPS）均通过上游转发，不再受限于系统 NSS。所有出站套接字均调用 `calibox_core::net::mark` / `calibox_core::net::connect` 避免 TUN/TPROXY 回环。
+
+- `udp://host[:53]`（或裸 `1.1.1.1`、`1.1.1.1:53`、`[2606:4700:4700::1111]:53`）：标准 UDP DNS，收到 `TC=1` 截断应答时自动回退到同地址 TCP 重试。
+- `tcp://host[:53]`：RFC 1035 两字节长度前缀 DNS-over-TCP。
+- `tls://host[:853]`：RFC 7858 DNS-over-TLS（ALPN `dot`）。
+- `https://host[:443][/dns-query]` / `http://host[:80][/dns-query]`：RFC 8484 DNS-over-HTTPS（`POST application/dns-message`，默认路径 `/dns-query`，请求 ID 置 0 并在返回时还原客户端 ID）。
+- `quic://host[:853]`：RFC 9250 DNS-over-QUIC（ALPN `doq`，两字节长度前缀，请求 ID 置 0 并还原）。
+- `system`：显式回落到本机系统解析器。
+- TLS 类协议（`tls://`、`https://`、`quic://`）支持可选查询参数 `sni=<域名>`、`ca=<PEM 路径>`（相对配置文件目录解析）和 `skip-cert-verify=true`。
+- 配置多个 `nameserver` 时并发查询并取首个非 `SERVFAIL` 应答；返回的 A/AAAA 应答会自动过滤 Fake-IP 网段地址，并在 `ipv6: false` 时剔除 AAAA。
+- `nameserver` 使用域名时，优先通过 `default-nameserver` 解析其 IP（缓存 300 秒，`POST /cache/dns/flush` 一并清空）；未配置 `default-nameserver` 时使用系统解析器。
 
 ## Fake-IP 分配
 
@@ -59,4 +75,4 @@ dns:
 
 ## 验证
 
-`cargo test -p calibox-dns` 覆盖同名并发、双栈、过期、清缓存隔离、容量与重启恢复。`cargo test -p calibox --test contract` 通过真实监听端口验证两种 DNS 传输和切换策略组后的目标域名。
+`cargo test -p calibox-dns` 覆盖同名并发、双栈、过期、清缓存隔离、容量与重启恢复，以及 `tests/transports.rs` 中的 UDP（含 `TC=1` TCP 回退）、DNS-over-TCP、DoT（自定义 CA 与证书校验拒绝）、DoH（HTTPS 与 HTTP）、DoQ、`default-nameserver` 引导、并发故障转移和 Fake-IP 泄露过滤。`cargo test -p calibox --test contract` 通过真实监听端口验证两种 DNS 传输和切换策略组后的目标域名。

@@ -126,6 +126,8 @@ impl Engine {
                 "prefer": cfg.dns.prefer,
                 "fake-ip": cfg.dns.fake_ip,
                 "dns-hijack": cfg.dns.dns_hijack,
+                "nameserver": cfg.dns.nameserver,
+                "default-nameserver": cfg.dns.default_nameserver,
             },
             "tun": {"enable": cfg.proxy.tun.is_some()}
         });
