@@ -25,7 +25,7 @@ fn gen_x25519_pair() -> (String, String) {
     (b64(&sk.to_bytes()), b64(pk.as_bytes()))
 }
 
-fn gen_mlkem_pair() -> (String, String) {
+pub(crate) fn gen_mlkem_pair() -> (String, String) {
     let mut seed = [0u8; 64];
     OsRng.fill_bytes(&mut seed);
     let (_, ek) = mlkem_seed::expand_seed(seed);

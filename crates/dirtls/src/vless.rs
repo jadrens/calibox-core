@@ -329,7 +329,19 @@ async fn pump<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// One XUDP tunnel, with an explicit UDP destination on Keep frames.
+/// Inbound frame parsed on a client XUDP / Mux tunnel.
+pub(super) enum XudpFrame {
+    Keep {
+        session: [u8; 2],
+        sender: Option<SocketAddr>,
+        payload: Vec<u8>,
+    },
+    End {
+        session: [u8; 2],
+    },
+}
+
+/// One XUDP / Mux tunnel, supporting both single-session and multi-session UDP.
 pub struct Xudp {
     reader: Reader<ReadHalf<VlessStream>>,
     writer: Writer<WriteHalf<VlessStream>>,
@@ -355,7 +367,7 @@ impl Xudp {
         }
         Ok(())
     }
-    async fn packet(&mut self) -> Result<(BytesMut, Vec<u8>)> {
+    async fn raw_frame(&mut self) -> Result<(BytesMut, Option<Vec<u8>>)> {
         loop {
             self.fill(2).await?;
             let len = u16::from_be_bytes([self.pending[0], self.pending[1]]) as usize;
@@ -376,55 +388,121 @@ impl Xudp {
             if meta[2] == 4 {
                 continue;
             }
-            ensure!(n >= 2, "expected XUDP data");
-            packet.advance(2);
-            return Ok((meta, packet.to_vec()));
+            let payload = if n >= 2 {
+                packet.advance(2);
+                Some(packet.to_vec())
+            } else {
+                None
+            };
+            return Ok((meta, payload));
         }
     }
-    pub(super) async fn send_to(
+
+    pub(super) async fn send_session_new(
         &mut self,
+        session: [u8; 2],
         target: &[u8],
         payload: Vec<u8>,
         global: Option<[u8; 8]>,
     ) -> Result<()> {
         let mut data = vec![0, 0];
-        data.extend(self.session);
-        data.extend([if self.started { 2 } else { 1 }, 1, 2]);
+        data.extend(session);
+        data.extend([1, 1, 2]);
         data.extend(target);
-        if !self.started
-            && let Some(id) = global
-        {
+        if let Some(id) = global {
             data.extend(id);
         }
         let len = u16::try_from(data.len() - 2)?;
         data[..2].copy_from_slice(&len.to_be_bytes());
         data.extend(u16::try_from(payload.len())?.to_be_bytes());
         data.extend(payload);
-        self.writer.send(&data).await?;
-        self.started = true;
-        Ok(())
+        self.writer.send(&data).await
+    }
+
+    pub(super) async fn send_session_keep(
+        &mut self,
+        session: [u8; 2],
+        target: Option<&[u8]>,
+        payload: Vec<u8>,
+    ) -> Result<()> {
+        let mut data = vec![0, 0];
+        data.extend(session);
+        data.extend([2, 1]);
+        if let Some(target) = target {
+            data.push(2);
+            data.extend(target);
+        }
+        let len = u16::try_from(data.len() - 2)?;
+        data[..2].copy_from_slice(&len.to_be_bytes());
+        data.extend(u16::try_from(payload.len())?.to_be_bytes());
+        data.extend(payload);
+        self.writer.send(&data).await
+    }
+
+    pub(super) async fn send_session_end(&mut self, session: [u8; 2]) -> Result<()> {
+        let data = [0, 4, session[0], session[1], 3, 0];
+        self.writer.send(&data).await
+    }
+
+    pub(super) async fn send_to(
+        &mut self,
+        target: &[u8],
+        payload: Vec<u8>,
+        global: Option<[u8; 8]>,
+    ) -> Result<()> {
+        if self.started {
+            self.send_session_keep(self.session, Some(target), payload)
+                .await
+        } else {
+            self.send_session_new(self.session, target, payload, global)
+                .await?;
+            self.started = true;
+            Ok(())
+        }
+    }
+
+    pub(super) async fn receive_frame(&mut self) -> Result<XudpFrame> {
+        let (meta, payload) = self.raw_frame().await?;
+        let session = [meta[0], meta[1]];
+        match meta[2] {
+            2 => {
+                let payload = payload.context("expected XUDP data")?;
+                let sender = if meta.len() == 4 {
+                    None
+                } else {
+                    ensure!(meta[4] == 2, "invalid XUDP destination");
+                    let mut addr = &meta[5..];
+                    let peer = destination(&mut addr, SocketAddr::from(([0; 4], 0)), String::new())
+                        .await?;
+                    ensure!(addr.is_empty(), "invalid XUDP reply");
+                    peer.host
+                        .parse()
+                        .ok()
+                        .map(|ip| SocketAddr::new(ip, peer.port))
+                };
+                Ok(XudpFrame::Keep {
+                    session,
+                    sender,
+                    payload,
+                })
+            }
+            3 => Ok(XudpFrame::End { session }),
+            _ => anyhow::bail!("unexpected XUDP frame status"),
+        }
     }
 
     pub(super) async fn receive(&mut self) -> Result<(Option<SocketAddr>, Vec<u8>)> {
-        let (meta, packet) = self.packet().await?;
-        ensure!(
-            meta[..2] == self.session && meta[2] == 2,
-            "unexpected XUDP session"
-        );
-        if meta.len() == 4 {
-            return Ok((None, packet));
+        match self.receive_frame().await? {
+            XudpFrame::Keep {
+                session,
+                sender,
+                payload,
+            } => {
+                ensure!(session == self.session, "unexpected XUDP session");
+                Ok((sender, payload))
+            }
+            XudpFrame::End { .. } => anyhow::bail!("XUDP session ended"),
         }
-        ensure!(meta[4] == 2, "invalid XUDP destination");
-        let mut addr = &meta[5..];
-        let peer = destination(&mut addr, SocketAddr::from(([0; 4], 0)), String::new()).await?;
-        ensure!(addr.is_empty(), "invalid XUDP reply");
-        Ok((
-            peer.host
-                .parse()
-                .ok()
-                .map(|ip| SocketAddr::new(ip, peer.port)),
-            packet,
-        ))
     }
 
     pub async fn serve(
@@ -434,53 +512,119 @@ impl Xudp {
         handler: Arc<dyn Handler>,
         user: usize,
     ) -> Result<()> {
+        type SessionEntry = (Flow, tokio::sync::mpsc::Sender<(Flow, Vec<u8>)>);
         let idle = Duration::from_secs(60);
-        let (meta, packet) = tokio::time::timeout(idle, self.packet()).await??;
-        ensure!(
-            meta.len() > 5 && meta[2] == 1 && meta[4] == 2,
-            "expected XUDP start"
-        );
-        self.session.copy_from_slice(&meta[..2]);
-        self.started = true;
-        let mut addr = &meta[5..];
-        let mut first = destination(&mut addr, source, inbound.clone()).await?;
-        first.user = Some(user);
-        let handler = if addr.is_empty() || addr == [0; 8] {
-            handler
-        } else {
-            let id = addr.try_into().context("invalid XUDP GlobalID")?;
-            handler.clone().udp_endpoint(id).unwrap_or(handler)
-        };
-        let mut sessions = Sessions::<(String, u16)>::new(2048);
-        sessions.set_reply_peer(|target, peer| *target = (peer.ip().to_string(), peer.port()));
-        sessions.send(
-            (first.host.clone(), first.port),
-            &handler,
-            first.clone(),
-            packet,
-        );
+        let mut active: std::collections::HashMap<[u8; 2], SessionEntry> =
+            std::collections::HashMap::new();
+        let (reply_tx, mut reply_rx) =
+            tokio::sync::mpsc::channel::<([u8; 2], String, u16, Vec<u8>)>(256);
+
+        let deadline = tokio::time::sleep(idle);
+        tokio::pin!(deadline);
+
         loop {
             tokio::select! {
-                _ = tokio::time::sleep(idle) => return Ok(()),
-                packet = self.packet() => {
-                    let (meta, packet) = packet?;
-                    ensure!(meta[..2] == self.session && meta[2] == 2, "unexpected XUDP session");
-                    let mut flow = if meta.len() == 4 {
-                        first.clone()
-                    } else {
-                        ensure!(meta[4] == 2, "invalid XUDP network");
-                        let mut addr = &meta[5..];
-                        let flow = destination(&mut addr, source, inbound.clone()).await?;
-                        ensure!(addr.is_empty(), "invalid XUDP Keep frame");
-                        flow
+                _ = &mut deadline => return Ok(()),
+                frame = self.raw_frame() => {
+                    deadline.as_mut().reset(tokio::time::Instant::now() + idle);
+                    let (meta, payload) = frame?;
+                    let session = [meta[0], meta[1]];
+                    match meta[2] {
+                        1 => {
+                            ensure!(
+                                meta.len() > 5 && meta[4] == 2,
+                                "expected XUDP start"
+                            );
+                            let mut addr = &meta[5..];
+                            let mut first =
+                                destination(&mut addr, source, inbound.clone()).await?;
+                            first.user = Some(user);
+                            let session_handler = if addr.is_empty() || addr == [0; 8] {
+                                handler.clone()
+                            } else {
+                                let id = addr.try_into().context("invalid XUDP GlobalID")?;
+                                handler.clone().udp_endpoint(id).unwrap_or_else(|| handler.clone())
+                            };
+                            let (tx, mut rx) = tokio::sync::mpsc::channel::<(Flow, Vec<u8>)>(64);
+                            let reply_tx = reply_tx.clone();
+                            tokio::spawn(async move {
+                                let mut sessions = Sessions::<(String, u16)>::new(2048);
+                                sessions.set_reply_peer(|target, peer| {
+                                    *target = (peer.ip().to_string(), peer.port())
+                                });
+                                loop {
+                                    tokio::select! {
+                                        pkt = rx.recv() => {
+                                            let Some((flow, data)) = pkt else { break };
+                                            sessions.send(
+                                                (flow.host.clone(), flow.port),
+                                                &session_handler,
+                                                flow,
+                                                data,
+                                            );
+                                        }
+                                        ((host, port), reply) = sessions.recv() => {
+                                            if reply_tx.send((session, host, port, reply)).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                            if let Some(packet) = payload {
+                                let _ = tx.try_send((first.clone(), packet));
+                            }
+                            active.insert(session, (first, tx));
+                        }
+                        2 => {
+                            let Some((first, tx)) = active.get(&session) else {
+                                // Notify peer that this session is unknown/closed.
+                                let _ = self.send_session_end(session).await;
+                                continue;
+                            };
+                            let packet = payload.context("expected XUDP data")?;
+                            let mut flow = if meta.len() == 4 {
+                                first.clone()
+                            } else {
+                                ensure!(meta[4] == 2, "invalid XUDP network");
+                                let mut addr = &meta[5..];
+                                let flow = destination(&mut addr, source, inbound.clone()).await?;
+                                ensure!(addr.is_empty(), "invalid XUDP Keep frame");
+                                flow
+                            };
+                            flow.user = Some(user);
+                            // Never wait here: the session task may itself be waiting
+                            // for this loop to drain its replies.
+                            if let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) =
+                                tx.try_send((flow, packet))
+                            {
+                                active.remove(&session);
+                            }
+                        }
+                        3 => {
+                            active.remove(&session);
+                        }
+                        _ => anyhow::bail!("unexpected XUDP status"),
+                    }
+                }
+                reply = reply_rx.recv() => {
+                    let Some((session, host, port, data)) = reply else {
+                        return Ok(());
                     };
-                    flow.user = Some(user);
-                    sessions.send((flow.host.clone(), flow.port), &handler, flow, packet);
-                },
-                ((host, port), reply) = sessions.recv() => {
-                    let target = address(&Flow { host, port, ..first.clone() })?;
-                    tokio::time::timeout(idle, self.send_to(&target, reply, None)).await??;
-                },
+                    if let Some((first, _)) = active.get(&session) {
+                        deadline.as_mut().reset(tokio::time::Instant::now() + idle);
+                        let target = address(&Flow {
+                            host,
+                            port,
+                            ..first.clone()
+                        })?;
+                        tokio::time::timeout(
+                            idle,
+                            self.send_session_keep(session, Some(&target), data),
+                        )
+                        .await??;
+                    }
+                }
             }
         }
     }
