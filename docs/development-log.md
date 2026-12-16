@@ -217,3 +217,7 @@ TUN 使用逻辑入站名交付 TCP/UDP 流量，53 端口也交给根引擎。H
 ## 2026-12-16 · REALITY 服务端目标模板缓存与 HRR 容错
 
 - 在 `crates/reality` 提供干净纯 X25519 的 `probe_client_hello`，并在 `crates/dirtls` 为 `Server` 增加按命中 SNI 惰性并发去重的 `TargetTemplateCache`（成功缓存 300s、失败负缓存 30s、最多 64 项）。`probe_target_template` 支持读取 `target` 返回的最多 4 条独立 `0x17` 握手记录（单条合包 `>512` 字节时提前结束），遇到 `target` 返回 HRR 或不可达时回退默认 `vec![]` 响应构建，不再让已认证 REALITY 握手失败。
+
+## 2026-12-16 · DirTLS 服务端支持分片 ClientHello 重组
+
+- 在 `crates/dirtls/src/lib.rs` 中将 `read_initial` 拆为 `InitialRead { raw, client_hello }`，在单次 `HANDSHAKE` 共享截止时间内连续读取同一 ClientHello 的多条 TLS 握手记录并重组成标准单记录（16384 字节上限），同时原封不动保留 `raw` 供未授权/畸形握手的透明回落使用。

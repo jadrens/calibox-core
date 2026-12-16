@@ -628,3 +628,160 @@ async fn reality_target_probe_collects_multiple_separate_encrypted_records() -> 
     server_task2.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn fragmented_reality_client_hello_authenticates() -> Result<()> {
+    let target_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let target_addr = target_listener.local_addr()?;
+    let target_task = tokio::spawn(async move {
+        let (mut sock, _) = target_listener.accept().await?;
+        let mut rec_hdr = [0u8; 5];
+        sock.read_exact(&mut rec_hdr).await?;
+        let len = u16::from_be_bytes([rec_hdr[3], rec_hdr[4]]) as usize;
+        let mut body = vec![0u8; len];
+        sock.read_exact(&mut body).await?;
+        sock.write_all(&mock_target_tls13_flight()).await?;
+        sock.flush().await?;
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let server_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let server_addr = server_listener.local_addr()?;
+
+    // TCP relay that fragments the outbound's first ClientHello TLS record into two records.
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let relay_addr = relay_listener.local_addr()?;
+    let relay_task = tokio::spawn(async move {
+        let (mut client_sock, _) = relay_listener.accept().await?;
+        let mut server_sock = TcpStream::connect(server_addr).await?;
+        let mut hdr = [0u8; 5];
+        client_sock.read_exact(&mut hdr).await?;
+        assert_eq!(hdr[0], 22);
+        let len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+        let mut hs = vec![0u8; len];
+        client_sock.read_exact(&mut hs).await?;
+
+        let mid = hs.len() / 2;
+        let mut rec1 = vec![22, hdr[1], hdr[2]];
+        rec1.extend_from_slice(&(mid as u16).to_be_bytes());
+        rec1.extend_from_slice(&hs[..mid]);
+        let mut rec2 = vec![22, 3, 3];
+        rec2.extend_from_slice(&((hs.len() - mid) as u16).to_be_bytes());
+        rec2.extend_from_slice(&hs[mid..]);
+
+        server_sock.write_all(&rec1).await?;
+        server_sock.flush().await?;
+        server_sock.write_all(&rec2).await?;
+        server_sock.flush().await?;
+
+        tokio::io::copy_bidirectional(&mut client_sock, &mut server_sock).await?;
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let (outbound, server, _public) = make_server_and_outbound(
+        relay_addr.port(),
+        target_addr.to_string(),
+        0,
+        Vec::new(),
+        None,
+        None,
+    )?;
+    let server_task =
+        tokio::spawn(server.serve(server_listener, "vless-in".into(), Arc::new(EchoHandler)));
+
+    let mut stream = outbound
+        .connect(Flow {
+            user: None,
+            source: "127.0.0.1:12350".parse()?,
+            inbound: "test".into(),
+            host: "example.com".into(),
+            port: 80,
+        })
+        .await?;
+    let msg = b"fragmented-reality-client-hello-ok";
+    stream.write_all(msg).await?;
+    let mut got = vec![0u8; msg.len()];
+    timeout(Duration::from_secs(5), stream.read_exact(&mut got)).await??;
+    assert_eq!(&got, msg);
+    drop(stream);
+
+    target_task.await??;
+    let _ = relay_task.await;
+    server_task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn fragmented_unauthorized_client_hello_preserves_raw_and_matches_sni_fallback() -> Result<()>
+{
+    let primary_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let primary_addr = primary_listener.local_addr()?;
+    let primary_hits = Arc::new(AtomicUsize::new(0));
+    let primary_counter = primary_hits.clone();
+    let primary_task = tokio::spawn(async move {
+        if let Ok((_sock, _)) = primary_listener.accept().await {
+            primary_counter.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let single = build_client_hello_with_sni("special.koi.ci");
+    let hs = &single[5..];
+    // Split right after the ClientHello random/session/suites so SNI lives in record #2.
+    let split = 76;
+    assert!(hs.len() > split + 10);
+    let mut fragmented = Vec::new();
+    fragmented.extend_from_slice(&[22, 3, 1]);
+    fragmented.extend_from_slice(&(split as u16).to_be_bytes());
+    fragmented.extend_from_slice(&hs[..split]);
+    fragmented.extend_from_slice(&[22, 3, 3]);
+    fragmented.extend_from_slice(&((hs.len() - split) as u16).to_be_bytes());
+    fragmented.extend_from_slice(&hs[split..]);
+    let expected_wire = fragmented.clone();
+
+    let special_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let special_addr = special_listener.local_addr()?;
+    let special_task = tokio::spawn(async move {
+        let (mut sock, _) = special_listener.accept().await?;
+        let mut received = vec![0u8; expected_wire.len()];
+        sock.read_exact(&mut received).await?;
+        assert_eq!(received, expected_wire);
+        sock.write_all(b"SPECIAL_FRAG_OK").await?;
+        let _ = sock.shutdown().await;
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let server_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let server_addr = server_listener.local_addr()?;
+    let (_outbound, server, _public) = make_server_and_outbound(
+        server_addr.port(),
+        primary_addr.to_string(),
+        0,
+        vec![Fallback {
+            name: Some("special.koi.ci".into()),
+            alpn: None,
+            path: None,
+            dest: special_addr.to_string(),
+            xver: 0,
+        }],
+        None,
+        None,
+    )?;
+    let server_task =
+        tokio::spawn(server.serve(server_listener, "vless-in".into(), Arc::new(EchoHandler)));
+
+    let mut client = TcpStream::connect(server_addr).await?;
+    client.write_all(&fragmented[..split]).await?;
+    client.flush().await?;
+    client.write_all(&fragmented[split..]).await?;
+    client.shutdown().await?;
+
+    let mut resp = Vec::new();
+    timeout(Duration::from_secs(3), client.read_to_end(&mut resp)).await??;
+    assert_eq!(resp, b"SPECIAL_FRAG_OK");
+    assert_eq!(primary_hits.load(Ordering::SeqCst), 0);
+
+    special_task.await??;
+    primary_task.abort();
+    server_task.abort();
+    Ok(())
+}
