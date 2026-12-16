@@ -225,3 +225,8 @@ TUN 使用逻辑入站名交付 TCP/UDP 流量，53 端口也交给根引擎。H
 ## 2026-12-16 · DirTLS 客户端切片 ClientHello 与预读尾字节透传
 
 - 在 `crates/dirtls/src/lib.rs` 增加 `split_client_hello`，对嗅探等预读缓冲中超过单条 TLS 记录长度（`5 + n`）的首包按 `ClientHello` 与尾字节拆分，避免 `identity.mask` 失败退回 REALITY；`spliced`、`spliced_tcp` 与原地升级 `vless::upgraded` 均先喂入 `guard::Tracker` 并透传预读尾字节，同时保证上传流量计量不重复累计。
+
+## 2026-12-16 · DirTLS 直拨使用引擎 DNS
+
+- `calibox_outbound::build_with_resolver` 把引擎的 `HostResolver` 传给 VLESS 出站。普通 TCP、Linux 原始 TCP、XUDP 建隧道和重拨共用 `dial_tcp`。`resolve_host` 返回的地址切片按原顺序传给 `connect_with_tfo`，沿用传输层的逐地址连接、路由标记和 TFO 设置。
+- `dialer-proxy` 接收原始节点域名和端口。IP 字面量跳过 DNS。独立创建的 `Outbound` 默认通过系统解析，可用 `with_resolver` 注入自定义实现。

@@ -175,7 +175,9 @@ dns:
 
 `dns.fake-ip-filter` 默认为空。`['printer.lan', '*.office.example', '+.home.arpa']` 分别匹配完整名称、一层子域、后缀本身及任意层子域，忽略大小写和末尾根点。hosts 优先，命中后从已配置的 `dns.nameserver`（未配置时使用系统解析器）取得真实 IP，解析失败返回 SERVFAIL。未命中时沿用 Fake-IP 分配流程。过滤器对独立 DNS 监听、53 端口接管和面板查询使用同一套规则。`POST /cache/dns/flush` 清理普通解析缓存与上游引导缓存，清除 Fake-IP 租约请调用 `POST /cache/fakeip/flush`。
 
-`dns.nameserver` 默认为空（沿用系统解析器），支持 `udp://`（或裸 IP/`IP:port`，收到 `TC=1` 自动回退 TCP）、`tcp://`、`tls://`（DoT）、`https://` / `http://`（DoH，默认路径 `/dns-query`）、`quic://`（DoQ）和 `system`。TLS 类地址支持可选查询参数 `sni`、`ca`（相对 YAML 所在目录解析）和 `skip-cert-verify`。配置多个上游时，在支持该记录类型的上游间并发查询并取首个非 `SERVFAIL` 结果。`system` 只参与 IN 类 A/AAAA 查询。`dns.default-nameserver` 仅允许 IP 或 `system`，用于解析 `nameserver` 中的域名，避免引导环路。`dns.proxy-server-nameserver`（可选，格式同 `nameserver`）用于直拨 HY2 `server` 域名，未配置时依次回退至 `nameserver` / `default-nameserver` / 系统解析器。每个引擎的拨号器独立持有解析器，热重载或回滚时随引擎切换。经上游代理拨号时，HY2 把原域名交给上游。详见 [DNS 上游传输](../crates/dns/README.md)。
+`dns.nameserver` 默认为空（沿用系统解析器），支持 `udp://`（或裸 IP/`IP:port`，收到 `TC=1` 自动回退 TCP）、`tcp://`、`tls://`（DoT）、`https://` / `http://`（DoH，默认路径 `/dns-query`）、`quic://`（DoQ）和 `system`。TLS 类地址支持可选查询参数 `sni`、`ca`（相对 YAML 所在目录解析）和 `skip-cert-verify`。配置多个上游时，在支持该记录类型的上游间并发查询并取首个非 `SERVFAIL` 结果。`system` 只参与 IN 类 A/AAAA 查询。`dns.default-nameserver` 仅允许 IP 或 `system`，用于解析 `nameserver` 中的域名，避免引导环路。
+
+`dns.proxy-server-nameserver`（可选，格式同 `nameserver`）用于直拨 HY2 和 VLESS（DirTLS）节点的 `server` 域名，IP 地址跳过解析。留空时按 `nameserver`、`default-nameserver`、系统解析器的顺序选择可用配置。即使 `dns.enable: false`，节点直拨仍会使用配置的代理 DNS。每个引擎独立持有解析器，热重载或回滚时随引擎切换。DirTLS 每次直拨和重拨都调用该解析器，可命中缓存。经 `dialer-proxy` 拨号时，两种协议都把原域名交给上游。详见 [DNS 上游传输](../crates/dns/README.md)。
 
 `enable` 默认开启，`dns-hijack` 默认关闭。`mode` 目前只支持 `fake-ip`。升级旧配置时把模式字段改为 `mode`。需要沿用 TUN 接管 53 端口的行为时显式写 `dns-hijack: true`。
 
