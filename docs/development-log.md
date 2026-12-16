@@ -221,3 +221,7 @@ TUN 使用逻辑入站名交付 TCP/UDP 流量，53 端口也交给根引擎。H
 ## 2026-12-16 · DirTLS 服务端支持分片 ClientHello 重组
 
 - 在 `crates/dirtls/src/lib.rs` 中将 `read_initial` 拆为 `InitialRead { raw, client_hello }`，在单次 `HANDSHAKE` 共享截止时间内连续读取同一 ClientHello 的多条 TLS 握手记录并重组成标准单记录（16384 字节上限），同时原封不动保留 `raw` 供未授权/畸形握手的透明回落使用。
+
+## 2026-12-16 · DirTLS 客户端切片 ClientHello 与预读尾字节透传
+
+- 在 `crates/dirtls/src/lib.rs` 增加 `split_client_hello`，对嗅探等预读缓冲中超过单条 TLS 记录长度（`5 + n`）的首包按 `ClientHello` 与尾字节拆分，避免 `identity.mask` 失败退回 REALITY；`spliced`、`spliced_tcp` 与原地升级 `vless::upgraded` 均先喂入 `guard::Tracker` 并透传预读尾字节，同时保证上传流量计量不重复累计。
