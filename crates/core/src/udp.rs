@@ -22,6 +22,22 @@ pub trait Datagram: Send {
 
 pub type Association = Box<dyn Datagram>;
 
+pub struct Connected(pub tokio::net::UdpSocket);
+
+#[async_trait::async_trait]
+impl Datagram for Connected {
+    async fn send(&mut self, payload: Vec<u8>) -> Result<()> {
+        anyhow::ensure!(
+            self.0.send(&payload).await? == payload.len(),
+            "short UDP send"
+        );
+        Ok(())
+    }
+    async fn recv(&mut self) -> Result<Vec<u8>> {
+        Ok(recv_packet(&self.0).await?)
+    }
+}
+
 /// A dual-stack socket can also receive IPv4 as IPv4-mapped IPv6. Keep
 /// unsolicited replies in the target's address format and network family.
 pub fn same_reply_family(target: SocketAddr, sender: SocketAddr) -> bool {

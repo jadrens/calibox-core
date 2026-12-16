@@ -25,29 +25,33 @@ impl Handler for Direct {
             "[::]:0"
         })?)?;
         socket.connect(addr).await?;
-        Ok(Some(Box::new(DirectUdp(socket))))
-    }
-}
-
-struct DirectUdp(UdpSocket);
-
-#[async_trait::async_trait]
-impl calibox_core::udp::Datagram for DirectUdp {
-    async fn send(&mut self, payload: Vec<u8>) -> Result<()> {
-        self.0.send(&payload).await?;
-        Ok(())
-    }
-    async fn recv(&mut self) -> Result<Vec<u8>> {
-        Ok(calibox_core::udp::recv_packet(&self.0).await?)
+        Ok(Some(Box::new(calibox_core::udp::Connected(socket))))
     }
 }
 
 pub fn build(node: &calibox_config::Node) -> Result<Arc<dyn Handler>> {
+    anyhow::ensure!(
+        node.dialer_proxy.is_none(),
+        "dialer-proxy needs a resolved graph"
+    );
+    build_with_dialer(node, None)
+}
+
+pub fn build_with_dialer(
+    node: &calibox_config::Node,
+    dialer: Option<calibox_core::Dialer>,
+) -> Result<Arc<dyn Handler>> {
     match node.kind.as_str() {
-        "http" | "https" | "socks5" => Ok(Arc::new(calibox_proxy::Outbound::new(node.decode()?)?)),
-        "ss" | "ss2022" => calibox_ss::outbound(&node.kind, node.decode()?),
-        "hy2" => Ok(Arc::new(calibox_hy2::Outbound::new(node.decode()?)?)),
-        "vless" => Ok(Arc::new(calibox_dirtls::Outbound::new(node.decode()?)?)),
+        "http" | "https" | "socks5" => Ok(Arc::new(
+            calibox_proxy::Outbound::new(node.decode()?)?.with_dialer(dialer),
+        )),
+        "ss" | "ss2022" => calibox_ss::outbound_with_dialer(&node.kind, node.decode()?, dialer),
+        "hy2" => Ok(Arc::new(
+            calibox_hy2::Outbound::new(node.decode()?)?.with_dialer(dialer)?,
+        )),
+        "vless" => Ok(Arc::new(
+            calibox_dirtls::Outbound::new(node.decode()?)?.with_dialer(dialer),
+        )),
         other => bail!("unknown outbound type {other}"),
     }
 }

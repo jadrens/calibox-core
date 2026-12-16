@@ -14,6 +14,7 @@ use options::{Masquerade, Quic, ServerTls, User};
 mod client;
 mod server;
 mod tls;
+mod tunnel;
 mod udp;
 mod wire;
 

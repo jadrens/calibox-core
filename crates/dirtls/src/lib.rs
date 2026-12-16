@@ -41,6 +41,7 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 #[derive(Clone)]
 pub struct Outbound {
+    dialer: Option<calibox_core::Dialer>,
     server: String,
     port: u16,
     public: PublicKey,
@@ -159,14 +160,14 @@ impl Outbound {
     async fn spliced(
         &self,
         app: tokio::io::DuplexStream,
-        upstream: TcpStream,
+        upstream: Stream,
         host: &str,
         port: u16,
     ) -> Result<()> {
         let guards = &self.guards;
         let mut tracker = guard::Tracker::new(Instant::now());
         let (mut app_read, mut app_write) = tokio::io::split(app);
-        let (mut up_read, mut up_write) = upstream.into_split();
+        let (mut up_read, mut up_write) = tokio::io::split(upstream);
         let uplink = async {
             let mut data = vec![0; 16384];
             loop {
@@ -201,31 +202,35 @@ impl Outbound {
         result?;
         Ok(())
     }
-    async fn dial(&self) -> Result<TcpStream> {
+    pub fn with_dialer(mut self, dialer: Option<calibox_core::Dialer>) -> Self {
+        self.dialer = dialer;
+        self
+    }
+
+    async fn dial(&self) -> Result<Stream> {
+        if let Some(dialer) = &self.dialer {
+            return dialer.tcp(&self.server, self.port).await;
+        }
         let socket =
             calibox_core::net::connect_with_tfo((self.server.as_str(), self.port), self.tfo)
                 .await?;
         socket.set_nodelay(true)?;
-        Ok(socket)
+        Ok(Box::new(socket))
     }
-    async fn fallback(
-        &self,
-        socket: TcpStream,
-        tcp: Option<&Flow>,
-    ) -> Result<transport::Transport> {
+    async fn fallback(&self, socket: Stream, tcp: Option<&Flow>) -> Result<transport::Transport> {
         let conn = Connection::Client(RealityClientConnection::with_fingerprint(
             self.reality.clone(),
             self.hybrid,
             self.fingerprint,
         )?);
-        let mut stream = conn.handshake(socket).await?;
+        let mut stream = conn.resume(socket, &[]).await?;
         vless::request(&mut stream, self.id, tcp).await?;
         Ok(stream)
     }
     async fn relay(
         self,
         mut app: tokio::io::DuplexStream,
-        mut upstream: TcpStream,
+        mut upstream: Stream,
         flow: Flow,
     ) -> Result<()> {
         let mut original = Vec::new();

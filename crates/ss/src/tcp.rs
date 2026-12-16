@@ -116,7 +116,12 @@ pub(super) async fn connect(endpoint: &Endpoint, target: Address) -> Result<Stre
     let addr = config.addr();
     let socket = endpoint
         .client_plugin
-        .dial(addr.host().as_str(), addr.port(), endpoint.tfo)
+        .dial(
+            addr.host().as_str(),
+            addr.port(),
+            endpoint.tfo,
+            endpoint.dialer.as_ref(),
+        )
         .await?;
     let stream = CryptoStream::from_stream(
         &endpoint.context,

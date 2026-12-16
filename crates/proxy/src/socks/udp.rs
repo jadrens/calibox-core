@@ -7,7 +7,7 @@ use tokio::{
 };
 
 use super::{UDP_ASSOCIATE, address, command, put_address, reply};
-use crate::{Auth, Session};
+use crate::{Outbound, Session};
 
 const MAX_DATAGRAM: usize = 65535;
 const MAX_PENDING: usize = 64;
@@ -69,26 +69,51 @@ pub(super) async fn serve(mut control: TcpStream, session: Session, mut port: u1
 }
 
 struct Associate {
-    control: TcpStream,
-    socket: UdpSocket,
+    control: calibox_core::Stream,
+    socket: calibox_core::udp::Association,
     header: Vec<u8>,
 }
 
-pub async fn associate(
-    mut control: TcpStream,
-    auth: Option<&Auth>,
-    flow: Flow,
-) -> Result<calibox_core::udp::Association> {
-    let peer = control.peer_addr()?;
-    let unspecified = if peer.is_ipv4() { "0.0.0.0" } else { "::" };
-    let (relay, port) = command(&mut control, auth, UDP_ASSOCIATE, unspecified, 0).await?;
-    let socket = UdpSocket::from_std(calibox_core::net::udp_socket((unspecified, 0))?)?;
-    // Some servers return a wildcard BND.ADDR; use the control peer in that case.
-    if relay.parse::<IpAddr>().is_ok_and(|ip| ip.is_unspecified()) {
-        socket.connect(SocketAddr::new(peer.ip(), port)).await?;
+pub async fn associate(outbound: &Outbound, flow: Flow) -> Result<calibox_core::udp::Association> {
+    let config = &outbound.config;
+    // A nested CONNECT stream's physical peer is not the SOCKS5 server.
+    let (mut control, peer): (calibox_core::Stream, String) = match &outbound.dialer {
+        Some(dialer) => (
+            dialer.tcp(&config.server, config.port).await?,
+            config.server.clone(),
+        ),
+        None => {
+            let socket = outbound.dial_direct().await?;
+            let peer = socket.peer_addr()?.ip();
+            (Box::new(socket), peer.to_string())
+        }
+    };
+    let unspecified = if peer.parse::<std::net::Ipv6Addr>().is_ok() {
+        "::"
     } else {
-        socket.connect((relay.as_str(), port)).await?;
-    }
+        "0.0.0.0"
+    };
+    let (relay, port) = command(
+        &mut control,
+        config.auth.as_ref(),
+        UDP_ASSOCIATE,
+        unspecified,
+        0,
+    )
+    .await?;
+    ensure!(port != 0, "invalid SOCKS5 relay port");
+    let host = if relay.parse::<IpAddr>().is_ok_and(|ip| ip.is_unspecified()) {
+        peer
+    } else {
+        relay
+    };
+    let socket: calibox_core::udp::Association = if let Some(dialer) = &outbound.dialer {
+        dialer.udp(&host, port).await?
+    } else {
+        let socket = UdpSocket::from_std(calibox_core::net::udp_socket((unspecified, 0))?)?;
+        socket.connect((host.as_str(), port)).await?;
+        Box::new(calibox_core::udp::Connected(socket))
+    };
     let mut header = vec![0, 0, 0];
     put_address(&mut header, &flow.host, flow.port)?;
     Ok(Box::new(Associate {
@@ -103,14 +128,14 @@ impl calibox_core::udp::Datagram for Associate {
     async fn send(&mut self, payload: Vec<u8>) -> Result<()> {
         let mut packet = self.header.clone();
         packet.extend(payload);
-        self.socket.send(&packet).await?;
+        self.socket.send(packet).await?;
         Ok(())
     }
     async fn recv(&mut self) -> Result<Vec<u8>> {
         loop {
             let mut packet = tokio::select! {
                 _ = self.control.read_u8() => bail!("SOCKS5 UDP association closed"),
-                result = calibox_core::udp::recv_packet(&self.socket) => result?,
+                result = self.socket.recv() => result?,
             };
             if let Ok((_, _, data)) = unpack(&packet).await {
                 let header_len = packet.len() - data.len();

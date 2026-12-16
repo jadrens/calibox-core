@@ -1,0 +1,405 @@
+//! A switch publishes one immutable handler graph. No forwarding lock spans an await.
+use anyhow::{Context, Result, ensure};
+use calibox_config::{Config, Node};
+use calibox_core::{Flow, Handler, Stream, udp::Association};
+use calibox_group::{Group, Groups};
+use calibox_webapi::ControlError;
+use parking_lot::RwLock;
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+};
+
+const DIRECT: &str = "DIRECT";
+// Each nested Handler adds stack to every poll, including on Android worker threads.
+const MAX_DEPTH: usize = 16;
+
+// Hidden dialers live outside the router's namespace, including the synthetic GLOBAL.
+pub(crate) fn selectors(cfg: &Config) -> Result<Vec<Group>> {
+    let mut names: HashSet<_> = cfg.outbounds.iter().map(|n| n.name.as_str()).collect();
+    names.extend([DIRECT, "REJECT"]);
+    let mut selectors = Vec::new();
+    for group in &cfg.groups {
+        ensure!(
+            !group.name.trim().is_empty() && names.insert(&group.name),
+            "invalid or duplicate group {}",
+            group.name
+        );
+        let mut selector = group.clone();
+        if group.kind == "dialer" {
+            ensure!(group.name != "GLOBAL", "GLOBAL cannot be a dialer group");
+            if group.hidden.unwrap_or(true) {
+                continue;
+            }
+            selector.kind = "select".into();
+            selector.hidden = None;
+        } else {
+            ensure!(group.hidden.is_none(), "hidden requires a dialer group");
+        }
+        selectors.push(selector);
+    }
+    Ok(selectors)
+}
+
+struct Entry {
+    handler: Arc<dyn Handler>,
+    via: String,
+    depth: usize,
+}
+
+#[derive(Default, Clone)]
+struct Choices {
+    members: BTreeMap<String, String>,
+    overrides: BTreeMap<String, String>,
+}
+
+impl Choices {
+    fn selected<'a>(&'a self, node: &'a Node) -> &'a str {
+        self.overrides
+            .get(&node.name)
+            .map(String::as_str)
+            .or(node.dialer_proxy.as_deref())
+            .unwrap_or(DIRECT)
+    }
+    fn via<'a>(&'a self, node: &'a Node) -> &'a str {
+        let selected = self.selected(node);
+        self.members.get(selected).map_or(selected, String::as_str)
+    }
+}
+
+#[derive(Default)]
+struct Graph {
+    choices: Choices,
+    entries: BTreeMap<String, Arc<Entry>>,
+}
+
+pub(crate) struct Dialers {
+    nodes: BTreeMap<String, Node>,
+    groups: BTreeMap<String, Vec<String>>,
+    graph: RwLock<Arc<Graph>>,
+}
+
+impl Dialers {
+    pub(crate) fn new(cfg: &Config, selectors: &Groups) -> Result<Arc<Self>> {
+        let nodes: BTreeMap<_, _> = cfg
+            .outbounds
+            .iter()
+            .map(|n| (n.name.clone(), n.clone()))
+            .collect();
+        let is_node = |name: &str| name == DIRECT || nodes.contains_key(name);
+        let mut groups = BTreeMap::new();
+        let mut choices = Choices::default();
+        for group in cfg.groups.iter().filter(|g| g.kind == "dialer") {
+            let first = group.proxies.first().context("empty dialer group")?;
+            for member in &group.proxies {
+                ensure!(
+                    is_node(member),
+                    "unknown dialer member {member} in {}",
+                    group.name
+                );
+            }
+            let member = if group.hidden.unwrap_or(true) {
+                first.clone()
+            } else {
+                selectors.resolve(&group.name)?
+            };
+            choices.members.insert(group.name.clone(), member);
+            groups.insert(group.name.clone(), group.proxies.clone());
+        }
+        for node in nodes.values() {
+            if let Some(name) = &node.dialer_proxy {
+                ensure!(
+                    is_node(name) || groups.contains_key(name),
+                    "invalid dialer-proxy {name} for {}",
+                    node.name
+                );
+            }
+            if let Some(allowed) = &node.allowed_dialer_group {
+                for name in allowed {
+                    ensure!(
+                        groups.contains_key(name),
+                        "invalid allowed-dialer-group {name} for {}",
+                        node.name
+                    );
+                }
+            }
+        }
+        let mut this = Self {
+            nodes,
+            groups,
+            graph: RwLock::default(),
+        };
+        this.check_defaults()?;
+        let graph = this.build(choices)?;
+        *this.graph.get_mut() = Arc::new(graph);
+        Ok(Arc::new(this))
+    }
+
+    // Validate even unselected group members in configured paths. API allowlists
+    // are permissions, not graph edges, and are checked at the time of selection.
+    fn check_defaults(&self) -> Result<()> {
+        let mut ready = HashSet::from([DIRECT]);
+        for _ in 0..MAX_DEPTH {
+            let next: Vec<_> = self
+                .nodes
+                .values()
+                .filter(|node| {
+                    if ready.contains(node.name.as_str()) {
+                        return false;
+                    }
+                    let via = node.dialer_proxy.as_deref().unwrap_or(DIRECT);
+                    match self.groups.get(via) {
+                        Some(members) => members.iter().all(|m| ready.contains(m.as_str())),
+                        None => ready.contains(via),
+                    }
+                })
+                .map(|node| node.name.as_str())
+                .collect();
+            if next.is_empty() {
+                break;
+            }
+            ready.extend(next);
+        }
+        if let Some(name) = self.nodes.keys().find(|n| !ready.contains(n.as_str())) {
+            anyhow::bail!("dialer cycle or chain longer than {MAX_DEPTH} nodes at {name}");
+        }
+        Ok(())
+    }
+
+    // Walk towards the physical socket, then build from the outside in. Reuse an
+    // existing pool only when its entire upstream path has the same identity.
+    fn build(&self, choices: Choices) -> Result<Graph> {
+        let old = self.graph.read().clone();
+        let mut entries = BTreeMap::<String, Arc<Entry>>::new();
+        for name in self.nodes.keys() {
+            let mut path = Vec::new();
+            let mut next = name.as_str();
+            while next != DIRECT && !entries.contains_key(next) {
+                ensure!(!path.contains(&next), "dialer cycle at {next}");
+                ensure!(
+                    path.len() < MAX_DEPTH,
+                    "dialer chain exceeds {MAX_DEPTH} nodes"
+                );
+                path.push(next);
+                next = choices.via(&self.nodes[next]);
+            }
+            while let Some(current) = path.pop() {
+                let node = &self.nodes[current];
+                let via = choices.via(node);
+                let parent = entries.get(via);
+                let depth = parent.map_or(1, |p| p.depth + 1);
+                ensure!(depth <= MAX_DEPTH, "dialer chain exceeds {MAX_DEPTH} nodes");
+                if let Some(previous) = old.entries.get(current)
+                    && previous.via == via
+                    && parent
+                        .is_none_or(|p| old.entries.get(via).is_some_and(|old| Arc::ptr_eq(p, old)))
+                {
+                    entries.insert(current.into(), previous.clone());
+                    continue;
+                }
+                if node.kind == "hy2" && via != DIRECT {
+                    ensure!(
+                        self.nodes[via].udp_enabled(),
+                        "HY2 requires UDP from dialer {via}"
+                    );
+                }
+                let handler = calibox_outbound::build_with_dialer(
+                    node,
+                    parent.map(|p| calibox_core::Dialer::new(p.handler.clone())),
+                )
+                .with_context(|| format!("building outbound {current}"))?;
+                entries.insert(
+                    current.into(),
+                    Arc::new(Entry {
+                        handler,
+                        via: via.into(),
+                        depth,
+                    }),
+                );
+            }
+        }
+        Ok(Graph { choices, entries })
+    }
+
+    fn allowed(&self, node: &Node) -> impl Iterator<Item = (&String, &Vec<String>)> {
+        self.groups.iter().filter(move |(group, _)| {
+            node.allowed_dialer_group
+                .as_ref()
+                .is_none_or(|list| list.contains(group))
+        })
+    }
+
+    pub(crate) fn snapshot(&self, name: Option<&str>) -> Result<Value, ControlError> {
+        let graph = self.graph.read().clone();
+        let choices = &graph.choices;
+        let describe = |node: &Node| {
+            let groups: Vec<_> = self
+                .allowed(node)
+                .map(|(name, all)| json!({"name":name,"all":all,"now":choices.members[name]}))
+                .collect();
+            json!({"name":node.name, "default":node.dialer_proxy.as_deref().unwrap_or(DIRECT),
+                "override":choices.overrides.get(&node.name), "selected":choices.selected(node),
+                "now":choices.via(node), "groups":groups})
+        };
+        if let Some(name) = name {
+            return self
+                .nodes
+                .get(name)
+                .map(describe)
+                .ok_or(ControlError::NotFound);
+        }
+        let dialers: BTreeMap<_, _> = self
+            .nodes
+            .iter()
+            .map(|(name, node)| (name, describe(node)))
+            .collect();
+        Ok(json!({"dialers":dialers}))
+    }
+
+    // Engine serializes all writers (including reload and ordinary group selection)
+    // with Runtime::operation. Readers continue using the last successful graph.
+    pub(crate) fn change(&self, name: &str, choice: Option<&str>) -> Result<(), ControlError> {
+        let node = self.nodes.get(name).ok_or(ControlError::NotFound)?;
+        let mut choices = self.graph.read().choices.clone();
+        if let Some(value) = choice {
+            if !self
+                .allowed(node)
+                .any(|(group, list)| group == value || list.iter().any(|member| member == value))
+            {
+                return Err(ControlError::Invalid);
+            }
+            choices.overrides.insert(name.into(), value.into());
+        } else {
+            choices.overrides.remove(name);
+        }
+        let graph = self
+            .build(choices)
+            .map_err(|_| ControlError::InvalidDialer)?;
+        *self.graph.write() = Arc::new(graph);
+        Ok(())
+    }
+
+    pub(crate) fn select(
+        &self,
+        selectors: &Groups,
+        group: &str,
+        member: &str,
+    ) -> Result<(), ControlError> {
+        let graph = if self.groups.contains_key(group) {
+            let mut choices = self.graph.read().choices.clone();
+            choices.members.insert(group.into(), member.into());
+            Some(
+                self.build(choices)
+                    .map_err(|_| ControlError::InvalidDialer)?,
+            )
+        } else {
+            None
+        };
+        selectors
+            .select(group, member)
+            .map_err(|_| ControlError::Internal)?;
+        if let Some(graph) = graph {
+            *self.graph.write() = Arc::new(graph);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn handler(self: &Arc<Self>, name: &str) -> Arc<dyn Handler> {
+        Arc::new(Outbound {
+            name: name.into(),
+            dialers: self.clone(),
+        })
+    }
+}
+
+struct Outbound {
+    name: String,
+    dialers: Arc<Dialers>,
+}
+
+impl Outbound {
+    fn current(&self) -> Arc<Entry> {
+        self.dialers.graph.read().entries[&self.name].clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl Handler for Outbound {
+    async fn connect(&self, flow: Flow) -> Result<Stream> {
+        self.current().handler.connect(flow).await
+    }
+    async fn associate(&self, flow: Flow) -> Result<Option<Association>> {
+        self.current().handler.associate(flow).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(extra: &str, members: &str) -> Result<Arc<Dialers>> {
+        let cfg = Config::parse(
+            std::path::Path::new("test.yaml"),
+            &format!(
+                r#"
+inbounds:
+  - {{name: app, type: socks5, listen: '127.0.0.1:1080'}}
+outbounds:
+  - {{name: a, type: socks5, server: localhost, port: 1234}}
+  - {{name: b, type: socks5, server: localhost, port: 1235, {extra}}}
+  - {{name: c, type: socks5, server: localhost, port: 1236, dialer-proxy: b}}
+groups:
+  - {{name: pick, type: select, proxies: [a]}}
+  - {{name: pool, type: dialer, proxies: [{members}]}}
+route: [ 'MATCH,c' ]
+"#
+            ),
+        )?;
+        let groups = Groups::new(
+            cfg.outbounds.iter().map(|n| n.name.clone()),
+            selectors(&cfg)?,
+        )?;
+        Dialers::new(&cfg, &groups)
+    }
+
+    #[test]
+    fn rejects_invalid_defaults_and_permissions() {
+        for extra in [
+            "dialer-proxy: b",
+            "dialer-proxy: c",
+            "dialer-proxy: missing",
+            "dialer-proxy: pick",
+            "dialer-proxy: null",
+            "allowed-dialer-group: null",
+            "allowed-dialer-group: pool",
+            "allowed-dialer-group: [a]",
+            "allowed-dialer-group: [pick]",
+            "allowed-dialer-group: [pool, missing]",
+        ] {
+            assert!(load(extra, "a").is_err(), "{extra}");
+        }
+        for members in ["", "unknown", "pick", "REJECT", "pool", "a, c"] {
+            assert!(load("dialer-proxy: pool", members).is_err(), "{members}");
+        }
+        // Restricting API overrides does not invalidate the configured default.
+        assert!(load("dialer-proxy: a, allowed-dialer-group: []", "a").is_ok());
+    }
+
+    #[test]
+    fn updates_only_transitive_dependents() -> Result<()> {
+        let dialers = load("dialer-proxy: a", "a, DIRECT, c")?;
+        let before = dialers.graph.read().clone();
+        assert!(dialers.change("b", Some("c")).is_err());
+        assert!(Arc::ptr_eq(&before, &dialers.graph.read()));
+        dialers.change("b", Some(DIRECT)).unwrap();
+        let after = dialers.graph.read().clone();
+        assert!(Arc::ptr_eq(&before.entries["a"], &after.entries["a"]));
+        for name in ["b", "c"] {
+            assert!(!Arc::ptr_eq(&before.entries[name], &after.entries[name]));
+        }
+        assert_eq!(before.entries["c"].depth, 3);
+        assert_eq!(after.entries["c"].depth, 2);
+        Ok(())
+    }
+}

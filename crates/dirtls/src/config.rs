@@ -132,6 +132,7 @@ impl Outbound {
         };
         Ok(Self {
             server: c.server,
+            dialer: None,
             port: c.port,
             identity: Arc::new(identity),
             public,

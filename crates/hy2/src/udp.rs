@@ -171,9 +171,10 @@ impl Client {
 
     pub fn associate(
         &self,
-        conn: Connection,
+        owner: Arc<crate::client::Session>,
         address: String,
     ) -> Result<calibox_core::udp::Association> {
+        let conn = owner.conn.clone();
         let session = self.next_session.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(64);
         let mut pending = self.pending.lock().unwrap();
@@ -185,6 +186,7 @@ impl Client {
         ensure!(!pending.contains_key(&session), "HY2 UDP session busy");
         pending.insert(session, tx);
         Ok(Box::new(Association {
+            _owner: owner,
             pending: self.pending.clone(),
             session,
             conn,
@@ -196,6 +198,8 @@ impl Client {
 }
 
 struct Association {
+    // A dialer switch may drop the old outbound before this UDP flow closes.
+    _owner: Arc<crate::client::Session>,
     pending: Arc<Pending>,
     session: u32,
     conn: Connection,

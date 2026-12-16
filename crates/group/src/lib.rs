@@ -11,6 +11,7 @@ pub struct Group {
     #[serde(rename = "type")]
     pub kind: String,
     pub proxies: Vec<String>,
+    pub hidden: Option<bool>,
 }
 
 pub struct Groups {
@@ -145,6 +146,7 @@ fn reject_unselected_loop_and_reselect() {
     let group = |name: &str, second: &str| Group {
         name: name.into(),
         kind: "select".into(),
+        hidden: None,
         proxies: vec!["DIRECT".into(), second.into()],
     };
     assert!(Groups::new([], vec![group("a", "b"), group("b", "a")]).is_err());
@@ -165,6 +167,7 @@ fn restore_valid_members_and_reject_failed_writes() {
             vec![Group {
                 name: "pool".into(),
                 kind: "select".into(),
+                hidden: None,
                 proxies: vec!["DIRECT".into(), second.into()],
             }],
         )

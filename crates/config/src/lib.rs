@@ -32,9 +32,20 @@ pub struct Node {
     pub name: String,
     #[serde(rename = "type")]
     pub kind: String,
+    #[serde(rename = "dialer-proxy", default, deserialize_with = "present")]
+    pub dialer_proxy: Option<String>,
+    #[serde(rename = "allowed-dialer-group", default, deserialize_with = "present")]
+    pub allowed_dialer_group: Option<Vec<String>>,
     #[serde(flatten)]
     options: Map<String, Value>,
 }
+// An explicit null must never widen the API allowlist or turn a proxy into a direct dial.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
 impl Node {
     pub fn udp_enabled(&self) -> bool {
         match self.kind.as_str() {
@@ -152,6 +163,10 @@ impl Config {
         let directory = users::Directory::new(&cfg.users)?;
         for inbound in &mut cfg.inbounds {
             let node = &mut inbound.node;
+            ensure!(
+                node.dialer_proxy.is_none() && node.allowed_dialer_group.is_none(),
+                "dialer settings are outbound-only"
+            );
             node.accounts = directory.expand(&node.kind, &mut node.options, true)?;
         }
         for node in &mut cfg.outbounds {

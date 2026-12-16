@@ -130,7 +130,7 @@ pub async fn serve(mut socket: TcpStream, mut session: Session) -> Result<()> {
 }
 
 async fn command(
-    socket: &mut TcpStream,
+    socket: &mut Stream,
     auth: Option<&Auth>,
     cmd: u8,
     host: &str,
@@ -160,7 +160,7 @@ async fn command(
     address(socket).await
 }
 
-pub async fn connect(mut socket: TcpStream, auth: Option<&Auth>, flow: Flow) -> Result<Stream> {
+pub async fn connect(mut socket: Stream, auth: Option<&Auth>, flow: Flow) -> Result<Stream> {
     command(&mut socket, auth, CONNECT, &flow.host, flow.port).await?;
-    Ok(Box::new(socket))
+    Ok(socket)
 }

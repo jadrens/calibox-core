@@ -40,11 +40,15 @@ impl Connection {
     }
 
     pub async fn handshake(self, socket: TcpStream) -> io::Result<Transport> {
-        self.resume(socket, &[]).await
+        self.resume(Box::new(socket), &[]).await
     }
 
     /// Like [`Self::handshake`], with `received` already read from `socket`.
-    pub async fn resume(mut self, mut socket: TcpStream, received: &[u8]) -> io::Result<Transport> {
+    pub async fn resume(
+        mut self,
+        mut socket: calibox_core::Stream,
+        received: &[u8],
+    ) -> io::Result<Transport> {
         let mut output = Vec::new();
         let mut header = [0; 5];
         let mut input = Vec::new();
@@ -105,7 +109,7 @@ impl Connection {
 }
 
 pub struct Transport {
-    socket: TcpStream,
+    socket: calibox_core::Stream,
     conn: Connection,
     output: Vec<u8>,
     offset: usize,
@@ -122,7 +126,10 @@ impl Transport {
     #[cfg(target_os = "linux")]
     pub fn duplicate_socket(&self) -> io::Result<TcpStream> {
         use std::os::fd::AsFd;
-        TcpStream::from_std(self.socket.as_fd().try_clone_to_owned()?.into())
+        let socket = (&*self.socket as &dyn std::any::Any)
+            .downcast_ref::<TcpStream>()
+            .ok_or(io::ErrorKind::Unsupported)?;
+        TcpStream::from_std(socket.as_fd().try_clone_to_owned()?.into())
     }
 
     /// Shared flags that move each direction below the REALITY record layer.

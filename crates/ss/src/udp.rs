@@ -167,19 +167,34 @@ impl Endpoint {
 }
 
 struct Client {
-    socket: UdpSocket,
+    socket: Association,
     endpoint: Arc<Endpoint>,
     target: Address,
     control: Control,
     replies: Sessions,
-    buf: Vec<u8>,
 }
 
 pub(super) async fn connect(endpoint: Arc<Endpoint>, target: Address) -> Result<Association> {
     let addr = endpoint.config.addr();
     let host = addr.host();
+    let socket = match &endpoint.dialer {
+        Some(dialer) => dialer.udp(&host, addr.port()).await?,
+        None => direct_socket(&host, addr.port()).await?,
+    };
+    let mut control = Control::default();
+    control.client_session_id = rand::random();
+    Ok(Box::new(Client {
+        socket,
+        endpoint,
+        target,
+        control,
+        replies: Sessions::default(),
+    }))
+}
+
+async fn direct_socket(host: &str, port: u16) -> Result<Association> {
     let mut last_error = None;
-    for peer in lookup_host((host.as_str(), addr.port())).await? {
+    for peer in lookup_host((host, port)).await? {
         let bind = match peer {
             SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
             SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
@@ -197,16 +212,7 @@ pub(super) async fn connect(endpoint: Arc<Endpoint>, target: Address) -> Result<
             last_error = Some(error);
             continue;
         }
-        let mut control = Control::default();
-        control.client_session_id = rand::random();
-        return Ok(Box::new(Client {
-            socket,
-            endpoint,
-            target,
-            control,
-            replies: Sessions::default(),
-            buf: vec![0; MAXIMUM_UDP_PAYLOAD_SIZE],
-        }));
+        return Ok(Box::new(calibox_core::udp::Connected(socket)));
     }
     Err(last_error
         .map(Into::into)
@@ -219,17 +225,14 @@ impl Datagram for Client {
         let wire =
             self.endpoint
                 .encode(Direction::Request, &self.target, &mut self.control, &packet)?;
-        let n = timeout(SETUP_TIMEOUT, self.socket.send(&wire)).await??;
-        ensure!(n == wire.len(), "short Shadowsocks UDP send");
-        Ok(())
+        timeout(SETUP_TIMEOUT, self.socket.send(wire.into())).await?
     }
 
     async fn recv(&mut self) -> Result<Vec<u8>> {
         timeout(IDLE, async {
             loop {
-                let n = self.socket.recv(&mut self.buf).await?;
-                let Some((len, source, ctrl)) =
-                    self.endpoint.decode(Direction::Reply, &mut self.buf[..n])
+                let mut buf = self.socket.recv().await?;
+                let Some((len, source, ctrl)) = self.endpoint.decode(Direction::Reply, &mut buf)
                 else {
                     continue;
                 };
@@ -245,7 +248,8 @@ impl Datagram for Client {
                 if matches!(self.target, Address::SocketAddress(_)) && source != self.target {
                     continue;
                 }
-                return Ok(self.buf[..len].to_vec());
+                buf.truncate(len);
+                return Ok(buf);
             }
         })
         .await?

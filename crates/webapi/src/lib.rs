@@ -43,6 +43,12 @@ pub trait Control: Send + Sync {
 
     /// 原子校验策略组、成员并切换。
     fn select(&self, group: &str, name: &str) -> Result<(), ControlError>;
+    fn dialers(&self, _name: Option<&str>) -> Result<Value, ControlError> {
+        Err(ControlError::Unsupported)
+    }
+    fn set_dialer(&self, _name: &str, _choice: Option<&str>) -> Result<(), ControlError> {
+        Err(ControlError::Unsupported)
+    }
     fn flush_dns(&self) -> Result<(), ControlError> {
         Err(ControlError::Unsupported)
     }
@@ -72,6 +78,7 @@ pub trait Control: Send + Sync {
 #[derive(Debug, Clone, Copy)]
 pub enum ControlError {
     Invalid,
+    InvalidDialer,
     NotFound,
     Unsupported,
     Timeout,
@@ -82,6 +89,10 @@ impl IntoResponse for ControlError {
     fn into_response(self) -> Response {
         let (status, message) = match self {
             Self::Invalid => (StatusCode::BAD_REQUEST, "Bad request"),
+            Self::InvalidDialer => (
+                StatusCode::BAD_REQUEST,
+                "Invalid dialer chain or unsupported transport",
+            ),
             Self::NotFound => (StatusCode::NOT_FOUND, "Not found"),
             Self::Timeout => (StatusCode::GATEWAY_TIMEOUT, "Delay test failed"),
             Self::Unsupported => (StatusCode::NOT_IMPLEMENTED, "Not implemented"),
@@ -185,6 +196,36 @@ async fn select(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn dialers(State(app): State<App>) -> Result<Json<Value>, ControlError> {
+    app.control.dialers(None).map(Json)
+}
+
+async fn dialer(
+    State(app): State<App>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ControlError> {
+    app.control.dialers(Some(&name)).map(Json)
+}
+
+async fn set_dialer(
+    State(app): State<App>,
+    Path(name): Path<String>,
+    method: Method,
+    body: Bytes,
+) -> Result<StatusCode, ControlError> {
+    let choice = if method == Method::PUT {
+        let selection: Selection =
+            serde_json::from_slice(&body).map_err(|_| ControlError::Invalid)?;
+        Some(selection.name)
+    } else {
+        None
+    };
+    tokio::task::spawn_blocking(move || app.control.set_dialer(&name, choice.as_deref()))
+        .await
+        .map_err(|_| ControlError::Internal)??;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn patch_configs(State(app): State<App>, body: Bytes) -> Result<StatusCode, ControlError> {
     let patch: Value = serde_json::from_slice(&body).map_err(|_| ControlError::Invalid)?;
     if !patch.is_object() {
@@ -279,6 +320,17 @@ async fn proxies(State(app): State<App>) -> Result<Json<Value>, ControlError> {
     Ok(Json(json!({"proxies": proxies})))
 }
 
+async fn groups(State(app): State<App>) -> Result<Json<Value>, ControlError> {
+    let proxies = snapshot::proxies(app.control.proxies())?;
+    let groups: Vec<_> = proxies
+        .as_object()
+        .ok_or(ControlError::Internal)?
+        .values()
+        .filter(|node| node["all"].is_array())
+        .collect();
+    Ok(Json(json!({"proxies":groups})))
+}
+
 async fn rules(State(app): State<App>) -> Json<Value> {
     Json(json!({"rules": app.control.rules()}))
 }
@@ -299,8 +351,14 @@ pub async fn serve(
         .route("/", get(|| async { Json(json!({"hello": "clash"})) }))
         .route("/version", get(version))
         .route("/configs", get(configs).patch(patch_configs).put(manage))
+        .route("/dialers", get(dialers))
+        .route(
+            "/dialers/{name}",
+            get(dialer).put(set_dialer).delete(set_dialer),
+        )
         .route("/proxies", get(proxies))
         .route("/proxies/{name}/delay", get(delay))
+        .route("/group", get(groups))
         .route("/group/{name}/delay", get(delay))
         .route("/proxies/{name}", get(proxy).put(select))
         .route(
