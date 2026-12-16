@@ -1,19 +1,83 @@
 use crate::{
     Server,
     config::Id,
+    encryption::EncryptedStream,
     splice,
     transport::Transport,
-    vision::{Reader, Seed, Traffic, Writer},
+    vision::{Reader, Seed, Switch, Traffic, Writer},
 };
 use anyhow::{Context, Result, ensure};
 use bytes::{Buf, BytesMut};
 use calibox_transport::{Flow, Handler, udp::Sessions};
 use std::{
+    io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    pin::Pin,
     sync::Arc,
+    task::{Context as TaskContext, Poll},
     time::Duration,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf, split};
+use tokio::io::{
+    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf, split,
+};
+
+pub enum VlessStream {
+    Plain(Box<Transport>),
+    Encrypted(Box<EncryptedStream<Transport>>),
+}
+
+impl VlessStream {
+    pub(crate) fn plain(stream: Transport) -> Self {
+        Self::Plain(Box::new(stream))
+    }
+
+    fn switch(&self) -> Option<Arc<Switch>> {
+        match self {
+            Self::Plain(stream) => Some(stream.switch()),
+            Self::Encrypted(_) => None,
+        }
+    }
+}
+
+impl AsyncRead for VlessStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+            Self::Encrypted(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for VlessStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+            Self::Encrypted(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s.as_mut()).poll_flush(cx),
+            Self::Encrypted(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+            Self::Encrypted(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
 
 // VLESS v0 addons contain protobuf field 1 (flow). The UDP/443 suffix is local policy.
 const VISION: &[u8] = b"\x0a\x10xtls-rprx-vision";
@@ -64,7 +128,7 @@ async fn destination(
         inbound,
     })
 }
-pub async fn request(stream: &mut Transport, id: Id, tcp: Option<&Flow>) -> Result<()> {
+pub async fn request(stream: &mut VlessStream, id: Id, tcp: Option<&Flow>) -> Result<()> {
     let mut data = vec![0];
     data.extend(id);
     data.push(VISION.len() as u8);
@@ -87,7 +151,7 @@ pub enum AcceptOutcome {
 
 pub async fn accept(
     server: &Server,
-    stream: &mut Transport,
+    stream: &mut VlessStream,
     source: SocketAddr,
     inbound: String,
 ) -> Result<AcceptOutcome> {
@@ -149,7 +213,7 @@ pub async fn accept(
 }
 
 pub async fn relay(
-    stream: Transport,
+    stream: VlessStream,
     plain: impl AsyncRead + AsyncWrite + Unpin,
     id: Id,
     seed: Seed,
@@ -159,7 +223,7 @@ pub async fn relay(
 ) -> Result<()> {
     // Direct copy needs both halves to agree on what the inner handshake was.
     let traffic = Traffic::shared();
-    let switch = direct.then(|| stream.switch());
+    let switch = direct.then(|| stream.switch()).flatten();
     let (read, write) = split(stream);
     let reader = Reader::with(read, id, client, traffic.clone(), switch.clone());
     let writer = Writer::with(write, id, seed, traffic, switch);
@@ -235,9 +299,9 @@ pub async fn upgraded(
     pump(reader, writer, plain, prefix).await
 }
 
-async fn pump(
-    mut reader: Reader<ReadHalf<Transport>>,
-    mut writer: Writer<WriteHalf<Transport>>,
+async fn pump<S: AsyncRead + AsyncWrite + Unpin>(
+    mut reader: Reader<ReadHalf<S>>,
+    mut writer: Writer<WriteHalf<S>>,
     plain: impl AsyncRead + AsyncWrite + Unpin,
     prefix: &[u8],
 ) -> Result<()> {
@@ -267,14 +331,14 @@ async fn pump(
 
 /// One XUDP tunnel, with an explicit UDP destination on Keep frames.
 pub struct Xudp {
-    reader: Reader<ReadHalf<Transport>>,
-    writer: Writer<WriteHalf<Transport>>,
+    reader: Reader<ReadHalf<VlessStream>>,
+    writer: Writer<WriteHalf<VlessStream>>,
     pending: BytesMut,
     session: [u8; 2],
     started: bool,
 }
 impl Xudp {
-    pub fn new(stream: Transport, id: Id, seed: Seed, client: bool) -> Self {
+    pub fn new(stream: VlessStream, id: Id, seed: Seed, client: bool) -> Self {
         let (read, write) = split(stream);
         Self {
             reader: Reader::new(read, id, client),
