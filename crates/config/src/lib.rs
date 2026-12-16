@@ -1,0 +1,243 @@
+mod users;
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Map, Value};
+use std::{
+    collections::HashSet,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+};
+pub use users::User;
+
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Artifact {
+    pub url: String,
+    pub sha256: String,
+}
+
+#[derive(Default, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Updates {
+    pub core: Option<Artifact>,
+    pub geoip: Option<Artifact>,
+    pub geosite: Option<Artifact>,
+    pub ui: Option<Artifact>,
+}
+
+#[derive(Deserialize, Clone)]
+pub struct Node {
+    #[serde(skip)]
+    pub accounts: Vec<Option<std::sync::Arc<str>>>,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(flatten)]
+    options: Map<String, Value>,
+}
+impl Node {
+    pub fn udp_enabled(&self) -> bool {
+        match self.kind.as_str() {
+            "socks5" | "mixed" => true,
+            "tproxy" | "vless" | "hy2" | "ss" | "ss2022" => self
+                .options
+                .get("udp")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            _ => false,
+        }
+    }
+
+    pub fn decode<T: DeserializeOwned>(&self) -> Result<T> {
+        let mut fields = self.options.clone();
+        if matches!(self.kind.as_str(), "http" | "https" | "socks5" | "mixed") {
+            fields.insert("type".into(), Value::String(self.kind.clone()));
+        }
+        serde_json::from_value(Value::Object(fields))
+            .map_err(|_| anyhow::anyhow!("invalid {} settings for {}", self.kind, self.name))
+    }
+}
+#[derive(Deserialize, Clone)]
+pub struct Inbound {
+    pub listen: SocketAddr,
+    #[serde(flatten)]
+    pub node: Node,
+}
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Proxy {
+    pub tun: Option<Tun>,
+    pub system_proxy: Option<Binding>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Binding {
+    pub inbound: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tun {
+    pub inbound: String,
+    #[serde(flatten)]
+    pub options: calibox_tun::Config,
+}
+#[derive(Default, Clone, Copy, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    #[default]
+    Rule,
+    Global,
+    Direct,
+}
+
+#[derive(Clone, Copy, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ProcessMode {
+    Strict,
+    Always,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Config {
+    #[serde(default)]
+    pub mode: Mode,
+    pub find_process_mode: Option<ProcessMode>,
+    #[serde(default)]
+    pub users: Vec<User>,
+    pub inbounds: Vec<Inbound>,
+    #[serde(default)]
+    pub outbounds: Vec<Node>,
+    #[serde(default)]
+    pub groups: Vec<calibox_group::Group>,
+    #[serde(default)]
+    pub dns: calibox_dns::Config,
+    #[serde(default)]
+    pub proxy: Proxy,
+    pub route: Vec<String>,
+    pub external_controller: Option<SocketAddr>,
+    pub secret: Option<String>,
+    pub data_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub updates: Updates,
+}
+
+fn relative_paths(base: &Path, options: &mut Map<String, Value>, keys: &[&str]) -> Result<()> {
+    for key in keys {
+        if let Some(Value::String(path)) = options.get_mut(*key) {
+            *path = base
+                .join(&*path)
+                .to_str()
+                .context("invalid config path")?
+                .to_owned();
+        }
+    }
+    Ok(())
+}
+impl Config {
+    pub fn load(path: &Path) -> Result<Self> {
+        let data = std::fs::read_to_string(path)?;
+        Self::parse(path, &data)
+    }
+    pub fn parse(path: &Path, data: &str) -> Result<Self> {
+        let mut cfg: Self = match path.extension().and_then(|s| s.to_str()) {
+            Some("yaml" | "yml") => serde_yaml_ng::from_str(data).map_err(|e| {
+                anyhow::anyhow!(
+                    "invalid YAML configuration at {:?}",
+                    e.location().map(|l| (l.line(), l.column()))
+                )
+            })?,
+            _ => anyhow::bail!("expected .yaml or .yml"),
+        };
+        let directory = users::Directory::new(&cfg.users)?;
+        for inbound in &mut cfg.inbounds {
+            let node = &mut inbound.node;
+            node.accounts = directory.expand(&node.kind, &mut node.options, true)?;
+        }
+        for node in &mut cfg.outbounds {
+            directory.expand(&node.kind, &mut node.options, false)?;
+        }
+        cfg.dns.normalize();
+        let base = path.parent().unwrap_or(Path::new("."));
+        cfg.data_dir = Some(base.join(cfg.data_dir.unwrap_or_else(|| PathBuf::from("."))));
+        cfg.dns.cache.database = cfg.dns.cache.database.map(|db| base.join(db));
+        for node in cfg
+            .inbounds
+            .iter_mut()
+            .map(|i| &mut i.node)
+            .chain(&mut cfg.outbounds)
+        {
+            let options = &mut node.options;
+            if let Some(tls) = options.get_mut("tls").and_then(Value::as_object_mut) {
+                relative_paths(base, tls, &["cert", "key", "ca-file"])?;
+                if let Some(certs) = tls.get_mut("certificates").and_then(Value::as_array_mut) {
+                    for cert in certs.iter_mut().filter_map(Value::as_object_mut) {
+                        relative_paths(base, cert, &["certificate-file", "key-file"])?;
+                    }
+                }
+            }
+            if node.kind == "hy2" {
+                if let Some(masquerade) =
+                    options.get_mut("masquerade").and_then(Value::as_object_mut)
+                {
+                    relative_paths(base, masquerade, &["dir"])?;
+                }
+                relative_paths(base, options, &["cert", "key", "ca"])?;
+            }
+        }
+        cfg.validate()?;
+        Ok(cfg)
+    }
+    pub fn inbound(&self, name: &str) -> Result<&Inbound> {
+        self.inbounds
+            .iter()
+            .find(|i| i.node.name == name)
+            .with_context(|| format!("unknown inbound {name}"))
+    }
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.inbounds.is_empty() && !self.route.is_empty(),
+            "inbounds and route required"
+        );
+        let mut names = HashSet::new();
+        let mut addresses = HashSet::new();
+        ensure!(self.dns.mode == "fake-ip", "only fake-ip DNS is supported");
+        if self.dns.enable {
+            ensure!(self.dns.listen.port() != 0, "DNS port must be nonzero");
+            addresses.insert(self.dns.listen);
+        }
+        for i in &self.inbounds {
+            ensure!(
+                !i.node.name.trim().is_empty() && names.insert(&i.node.name),
+                "duplicate or empty inbound"
+            );
+            ensure!(
+                i.listen.port() != 0 && addresses.insert(i.listen),
+                "conflicting listen address {}",
+                i.listen
+            );
+        }
+        if let Some(api) = self.external_controller {
+            ensure!(
+                api.port() != 0 && addresses.insert(api),
+                "invalid controller address"
+            );
+            ensure!(
+                api.ip().is_loopback()
+                    || self.secret.as_ref().is_some_and(|s| !s.trim().is_empty()),
+                "non-loopback API requires secret"
+            );
+        }
+        if let Some(tun) = &self.proxy.tun {
+            self.inbound(&tun.inbound)?;
+        }
+        if let Some(system) = &self.proxy.system_proxy {
+            let listener = self.inbound(&system.inbound)?;
+            ensure!(
+                matches!(listener.node.kind.as_str(), "http" | "socks5" | "mixed"),
+                "system-proxy requires HTTP, SOCKS5 or mixed"
+            );
+        }
+        Ok(())
+    }
+}

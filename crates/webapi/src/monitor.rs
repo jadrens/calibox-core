@@ -1,0 +1,1377 @@
+use std::convert::Infallible;
+use std::fmt::{self, Write as _};
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::Response;
+use futures_util::stream;
+use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
+use tokio::time::{MissedTickBehavior, timeout};
+use tracing::field::{Field, Visit};
+use tracing::{Event, Level, Subscriber};
+use tracing_subscriber::Layer;
+use tracing_subscriber::layer::Context;
+
+const LOG_CHANNEL_CAPACITY: usize = 256;
+const MAX_PAYLOAD_BYTES: usize = 1024;
+const MAX_FIELD_BYTES: usize = 256;
+const MEMORY_INTERVAL: Duration = Duration::from_secs(1);
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
+const ALLOWED_FIELDS: &[&str] = &[
+    "addr",
+    "bytes",
+    "code",
+    "conn_id",
+    "delay_ms",
+    "dns",
+    "domain",
+    "down",
+    "dst",
+    "duration_ms",
+    "group",
+    "host",
+    "id",
+    "iface",
+    "inbound",
+    "ip",
+    "kind",
+    "latency_ms",
+    "local",
+    "method",
+    "mode",
+    "net",
+    "network",
+    "outbound",
+    "peer",
+    "port",
+    "proto",
+    "protocol",
+    "proxy",
+    "reason",
+    "remote",
+    "route",
+    "rule",
+    "src",
+    "stage",
+    "status",
+    "target",
+    "tun",
+    "up",
+];
+
+const SENSITIVE_KEYS: &[&str] = &[
+    "access_token",
+    "api_key",
+    "apikey",
+    "auth",
+    "authorization",
+    "cookie",
+    "passwd",
+    "password",
+    "private_key",
+    "secret",
+    "token",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum LogLevel {
+    Debug = 0,
+    Info = 1,
+    Warning = 2,
+    Error = 3,
+    Silent = 4,
+}
+
+impl LogLevel {
+    fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None => Self::Info,
+            Some(s) if s.eq_ignore_ascii_case("debug") => Self::Debug,
+            Some(s) if s.eq_ignore_ascii_case("info") => Self::Info,
+            Some(s) if s.eq_ignore_ascii_case("warning") || s.eq_ignore_ascii_case("warn") => {
+                Self::Warning
+            }
+            Some(s) if s.eq_ignore_ascii_case("error") || s.eq_ignore_ascii_case("err") => {
+                Self::Error
+            }
+            Some(s)
+                if s.eq_ignore_ascii_case("silent")
+                    || s.eq_ignore_ascii_case("off")
+                    || s.eq_ignore_ascii_case("none") =>
+            {
+                Self::Silent
+            }
+            Some(_) => Self::Info,
+        }
+    }
+
+    fn from_tracing(level: &Level) -> Option<Self> {
+        match *level {
+            Level::ERROR => Some(Self::Error),
+            Level::WARN => Some(Self::Warning),
+            Level::INFO => Some(Self::Info),
+            Level::DEBUG => Some(Self::Debug),
+            Level::TRACE => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Debug => "debug",
+            Self::Info => "info",
+            Self::Warning => "warning",
+            Self::Error => "error",
+            Self::Silent => "silent",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LogEntry {
+    level: LogLevel,
+    payload: String,
+}
+
+#[derive(Serialize)]
+struct LogWireMessage<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    payload: &'a str,
+}
+
+impl LogEntry {
+    fn to_json(&self) -> String {
+        serde_json::to_string(&LogWireMessage {
+            kind: self.level.as_str(),
+            payload: &self.payload,
+        })
+        .unwrap_or_else(|_| r#"{"type":"error","payload":"log serialization failed"}"#.to_owned())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+struct MemorySnapshot {
+    inuse: u64,
+    oslimit: u64,
+}
+
+impl MemorySnapshot {
+    fn to_json(self) -> String {
+        serde_json::to_string(&self).unwrap_or_else(|_| r#"{"inuse":0,"oslimit":0}"#.to_owned())
+    }
+}
+
+struct LogHub {
+    tx: broadcast::Sender<LogEntry>,
+}
+
+impl LogHub {
+    fn new(capacity: usize) -> Self {
+        let (tx, _) = broadcast::channel(capacity.max(1));
+        Self { tx }
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<LogEntry> {
+        self.tx.subscribe()
+    }
+
+    #[cfg(test)]
+    fn receiver_count(&self) -> usize {
+        self.tx.receiver_count()
+    }
+}
+
+/// Emit an info-level routing decision even when the embedding host owns tracing.
+pub fn route(network: &str, inbound: &str, outbound: &str) {
+    let Some(hub) = GLOBAL_LOG_HUB.get() else {
+        return;
+    };
+    if hub.tx.receiver_count() == 0 {
+        return;
+    }
+    let payload = format!("{network} inbound={inbound} outbound={outbound}");
+    let _ = hub.tx.send(LogEntry {
+        level: LogLevel::Info,
+        payload: sanitize_text(&payload, MAX_PAYLOAD_BYTES),
+    });
+}
+
+static GLOBAL_LOG_HUB: OnceLock<LogHub> = OnceLock::new();
+
+fn global_log_hub() -> &'static LogHub {
+    GLOBAL_LOG_HUB.get_or_init(|| LogHub::new(LOG_CHANNEL_CAPACITY))
+}
+
+#[derive(Clone)]
+pub struct LogLayer {
+    tx: broadcast::Sender<LogEntry>,
+}
+
+impl LogLayer {
+    pub fn new() -> Self {
+        Self {
+            tx: global_log_hub().tx.clone(),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_hub(hub: &LogHub) -> Self {
+        Self { tx: hub.tx.clone() }
+    }
+}
+
+impl Default for LogLayer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<S: Subscriber> Layer<S> for LogLayer {
+    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+        if self.tx.receiver_count() == 0 {
+            return;
+        }
+
+        let meta = event.metadata();
+        if !is_calibox_target(meta.target()) {
+            return;
+        }
+
+        let Some(level) = LogLevel::from_tracing(meta.level()) else {
+            return;
+        };
+
+        let mut visitor = SafeFieldVisitor::default();
+        event.record(&mut visitor);
+
+        let Some(payload) = visitor.finish() else {
+            return;
+        };
+
+        let _ = self.tx.send(LogEntry { level, payload });
+    }
+}
+
+fn is_calibox_target(target: &str) -> bool {
+    target == "calibox" || target.starts_with("calibox::") || target.starts_with("calibox_")
+}
+
+fn is_allowed_field(name: &str) -> bool {
+    ALLOWED_FIELDS.binary_search(&name).is_ok()
+}
+
+#[derive(Default)]
+struct SafeFieldVisitor {
+    message: Option<String>,
+    fields: Vec<(&'static str, String)>,
+}
+
+impl SafeFieldVisitor {
+    fn record_value(&mut self, field: &Field, raw: String) {
+        let name = field.name();
+        if name == "message" {
+            self.message = Some(sanitize_text(&raw, MAX_PAYLOAD_BYTES));
+            return;
+        }
+        if is_allowed_field(name) {
+            let clean = sanitize_text(&raw, MAX_FIELD_BYTES);
+            if !clean.is_empty() {
+                self.fields.push((name, clean));
+            }
+        }
+    }
+
+    fn finish(self) -> Option<String> {
+        let mut out = String::new();
+        if let Some(msg) = self.message
+            && !msg.is_empty()
+        {
+            out.push_str(&msg);
+        }
+        for (name, val) in self.fields {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            let _ = write!(out, "{name}={val}");
+            if out.len() >= MAX_PAYLOAD_BYTES {
+                break;
+            }
+        }
+        if out.is_empty() {
+            return None;
+        }
+        Some(truncate_utf8(&out, MAX_PAYLOAD_BYTES))
+    }
+}
+
+impl Visit for SafeFieldVisitor {
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        self.record_value(field, value.to_string());
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.record_value(field, value.to_string());
+    }
+
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        self.record_value(field, value.to_string());
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.record_value(field, value.to_owned());
+    }
+
+    fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
+        self.record_value(field, value.to_string());
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        let name = field.name();
+        if name != "message" && !is_allowed_field(name) {
+            return;
+        }
+        self.record_value(field, format!("{value:?}"));
+    }
+}
+
+fn sanitize_text(input: &str, max_bytes: usize) -> String {
+    let mut normalized = String::with_capacity(input.len().min(max_bytes));
+    let mut prev_space = false;
+    for ch in input.chars() {
+        let mapped = if ch.is_control() { ' ' } else { ch };
+        if mapped == ' ' {
+            if !prev_space && !normalized.is_empty() {
+                normalized.push(' ');
+                prev_space = true;
+            }
+        } else {
+            normalized.push(mapped);
+            prev_space = false;
+        }
+    }
+    while normalized.ends_with(' ') {
+        normalized.pop();
+    }
+    let redacted = redact_sensitive(&normalized);
+    truncate_utf8(&redacted, max_bytes)
+}
+
+fn redact_sensitive(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < input.len() {
+        if let Some((prefix_len, value_end)) = match_auth_scheme(&lower, i) {
+            out.push_str(&input[i..i + prefix_len]);
+            out.push_str("[REDACTED]");
+            i = value_end;
+            continue;
+        }
+        if let Some((prefix_len, value_end)) = match_sensitive_kv(&lower, bytes, i) {
+            out.push_str(&input[i..i + prefix_len]);
+            out.push_str("[REDACTED]");
+            i = value_end;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn is_boundary_before(bytes: &[u8], idx: usize) -> bool {
+    if idx == 0 {
+        return true;
+    }
+    matches!(
+        bytes[idx - 1],
+        b' ' | b'?' | b'&' | b';' | b',' | b'(' | b'[' | b'{' | b'"' | b'\''
+    )
+}
+
+fn find_value_end(bytes: &[u8], start: usize) -> usize {
+    let mut end = start;
+    while end < bytes.len() {
+        if matches!(
+            bytes[end],
+            b' ' | b'&' | b';' | b',' | b')' | b']' | b'}' | b'"' | b'\''
+        ) {
+            break;
+        }
+        end += 1;
+    }
+    end
+}
+
+fn match_auth_scheme(lower: &str, idx: usize) -> Option<(usize, usize)> {
+    let bytes = lower.as_bytes();
+    if !is_boundary_before(bytes, idx) {
+        return None;
+    }
+    for scheme in ["bearer ", "basic "] {
+        if lower[idx..].starts_with(scheme) {
+            let mut val_start = idx + scheme.len();
+            while val_start < bytes.len() && bytes[val_start] == b' ' {
+                val_start += 1;
+            }
+            let val_end = find_value_end(bytes, val_start);
+            if val_end > val_start {
+                return Some((val_start - idx, val_end));
+            }
+        }
+    }
+    None
+}
+
+fn match_sensitive_kv(lower: &str, bytes: &[u8], idx: usize) -> Option<(usize, usize)> {
+    if !is_boundary_before(bytes, idx) {
+        return None;
+    }
+    for key in SENSITIVE_KEYS {
+        if !lower[idx..].starts_with(key) {
+            continue;
+        }
+        let after_key = idx + key.len();
+        if after_key >= bytes.len() {
+            continue;
+        }
+        let sep = bytes[after_key];
+        if sep != b'=' && sep != b':' {
+            continue;
+        }
+        let mut val_start = after_key + 1;
+        while val_start < bytes.len() && bytes[val_start] == b' ' {
+            val_start += 1;
+        }
+        let val_end = find_value_end(bytes, val_start);
+        if val_end > val_start {
+            return Some((val_start - idx, val_end));
+        }
+    }
+    None
+}
+
+fn truncate_utf8(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_owned();
+    }
+    if max_bytes <= 3 {
+        return ".".repeat(max_bytes);
+    }
+    let mut end = max_bytes - 3;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + 3);
+    out.push_str(&input[..end]);
+    out.push_str("...");
+    out
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct LogsQuery {
+    level: Option<String>,
+    token: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct MemoryQuery {
+    token: Option<String>,
+}
+
+trait Authorizer {
+    fn lifetime(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        None
+    }
+    fn authorize(&self, headers: &HeaderMap, ws_token: Option<&str>) -> Result<(), Response>;
+}
+
+async fn expired(lifetime: Option<tokio::sync::watch::Receiver<()>>) {
+    if let Some(mut rx) = lifetime {
+        let _ = rx.changed().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+impl Authorizer for super::App {
+    fn lifetime(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        Some(self.lifetime.clone())
+    }
+    fn authorize(&self, headers: &HeaderMap, ws_token: Option<&str>) -> Result<(), Response> {
+        super::App::authorize(self, headers, ws_token)
+    }
+}
+
+pub(super) async fn logs(
+    State(app): State<super::App>,
+    headers: HeaderMap,
+    Query(query): Query<LogsQuery>,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Response {
+    handle_logs(&app, &headers, query, ws, global_log_hub())
+}
+
+pub(super) async fn memory(
+    State(app): State<super::App>,
+    headers: HeaderMap,
+    Query(query): Query<MemoryQuery>,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Response {
+    handle_memory(&app, &headers, query, ws, MEMORY_INTERVAL)
+}
+
+fn handle_logs(
+    app: &impl Authorizer,
+    headers: &HeaderMap,
+    query: LogsQuery,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+    hub: &'static LogHub,
+) -> Response {
+    let min_level = LogLevel::parse(query.level.as_deref());
+    match ws {
+        Ok(upgrade) => {
+            let ws_token = query.token.as_deref().filter(|t| !t.is_empty());
+            if let Err(resp) = app.authorize(headers, ws_token) {
+                return resp;
+            }
+            let stop = expired(app.lifetime());
+            upgrade.on_upgrade(move |socket| async move {
+                tokio::select! { _ = stop => (), _ = serve_logs_ws(socket, hub, min_level) => () }
+            })
+        }
+        Err(_) => {
+            if let Err(resp) = app.authorize(headers, None) {
+                return resp;
+            }
+            serve_logs_http(hub, min_level, expired(app.lifetime()))
+        }
+    }
+}
+
+fn handle_memory(
+    app: &impl Authorizer,
+    headers: &HeaderMap,
+    query: MemoryQuery,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+    interval: Duration,
+) -> Response {
+    match ws {
+        Ok(upgrade) => {
+            let ws_token = query.token.as_deref().filter(|t| !t.is_empty());
+            if let Err(resp) = app.authorize(headers, ws_token) {
+                return resp;
+            }
+            let stop = expired(app.lifetime());
+            upgrade.on_upgrade(move |socket| async move {
+                tokio::select! { _ = stop => (), _ = serve_memory_ws(socket, interval) => () }
+            })
+        }
+        Err(_) => {
+            if let Err(resp) = app.authorize(headers, None) {
+                return resp;
+            }
+            serve_memory_http(interval, expired(app.lifetime()))
+        }
+    }
+}
+
+fn ndjson_response(body: Body) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header("x-content-type-options", "nosniff")
+        .body(body)
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+async fn ws_send_text(socket: &mut WebSocket, text: String) -> bool {
+    matches!(
+        timeout(WS_SEND_TIMEOUT, socket.send(Message::Text(text.into()))).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn serve_logs_ws(mut socket: WebSocket, hub: &'static LogHub, min_level: LogLevel) {
+    if min_level == LogLevel::Silent {
+        while let Some(Ok(msg)) = socket.recv().await {
+            if matches!(msg, Message::Close(_)) {
+                break;
+            }
+        }
+        return;
+    }
+
+    let mut rx = hub.subscribe();
+    loop {
+        tokio::select! {
+            recv = rx.recv() => {
+                match recv {
+                    Ok(entry) => {
+                        if entry.level < min_level {
+                            continue;
+                        }
+                        if !ws_send_text(&mut socket, entry.to_json()).await {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        if LogLevel::Warning >= min_level {
+                            let notice = LogEntry {
+                                level: LogLevel::Warning,
+                                payload: format!("skipped {skipped} log entries (slow consumer)"),
+                            };
+                            if !ws_send_text(&mut socket, notice.to_json()).await {
+                                break;
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+        }
+    }
+}
+
+fn serve_logs_http(
+    hub: &'static LogHub,
+    min_level: LogLevel,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> Response {
+    if min_level == LogLevel::Silent {
+        let pending = stream::pending::<Result<String, Infallible>>();
+        return ndjson_response(Body::from_stream(futures_util::StreamExt::take_until(
+            pending, stop,
+        )));
+    }
+
+    let rx = hub.subscribe();
+    let line_stream = stream::unfold(rx, move |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(entry) => {
+                    if entry.level < min_level {
+                        continue;
+                    }
+                    let mut line = entry.to_json();
+                    line.push('\n');
+                    return Some((Ok::<String, Infallible>(line), rx));
+                }
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    if LogLevel::Warning >= min_level {
+                        let notice = LogEntry {
+                            level: LogLevel::Warning,
+                            payload: format!("skipped {skipped} log entries (slow consumer)"),
+                        };
+                        let mut line = notice.to_json();
+                        line.push('\n');
+                        return Some((Ok::<String, Infallible>(line), rx));
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+
+    ndjson_response(Body::from_stream(futures_util::StreamExt::take_until(
+        line_stream,
+        stop,
+    )))
+}
+
+async fn serve_memory_ws(mut socket: WebSocket, interval_duration: Duration) {
+    let mut ticker = tokio::time::interval(interval_duration);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {
+                let payload = read_memory_snapshot().to_json();
+                if !ws_send_text(&mut socket, payload).await {
+                    break;
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+        }
+    }
+}
+
+fn serve_memory_http(
+    interval_duration: Duration,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> Response {
+    let mut ticker = tokio::time::interval(interval_duration);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+    let line_stream = stream::unfold(ticker, |mut ticker| async move {
+        ticker.tick().await;
+        let mut line = read_memory_snapshot().to_json();
+        line.push('\n');
+        Some((Ok::<String, Infallible>(line), ticker))
+    });
+
+    ndjson_response(Body::from_stream(futures_util::StreamExt::take_until(
+        line_stream,
+        stop,
+    )))
+}
+
+fn read_memory_snapshot() -> MemorySnapshot {
+    MemorySnapshot {
+        inuse: read_process_rss_bytes(),
+        oslimit: read_os_memory_limit_bytes(),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn read_process_rss_bytes() -> u64 {
+    if let Ok(statm) = std::fs::read_to_string("/proc/self/statm")
+        && let Some(bytes) = parse_statm_rss_bytes(&statm, page_size_bytes())
+    {
+        return bytes;
+    }
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status")
+        && let Some(bytes) = parse_status_vm_rss_bytes(&status)
+    {
+        return bytes;
+    }
+    getrusage_rss_bytes().unwrap_or(0)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+fn read_process_rss_bytes() -> u64 {
+    getrusage_rss_bytes().unwrap_or(0)
+}
+
+#[cfg(not(unix))]
+fn read_process_rss_bytes() -> u64 {
+    0
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn page_size_bytes() -> u64 {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` is thread-safe and has no pointer preconditions.
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    u64::try_from(size).ok().filter(|&v| v > 0).unwrap_or(4096)
+}
+
+#[cfg(unix)]
+fn getrusage_rss_bytes() -> Option<u64> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: `usage` is a valid writable `libc::rusage` buffer.
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: `getrusage` succeeded and initialized `usage`.
+    let usage = unsafe { usage.assume_init() };
+    let rss = u64::try_from(usage.ru_maxrss).ok()?;
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        Some(rss)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        Some(rss.saturating_mul(1024))
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn read_os_memory_limit_bytes() -> u64 {
+    if let Ok(raw) = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+        && let Some(limit) = parse_cgroup_memory_limit(&raw)
+    {
+        return limit;
+    }
+    if let Ok(raw) = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+        && let Some(limit) = parse_cgroup_memory_limit(&raw)
+    {
+        return limit;
+    }
+    read_rlimit_as_bytes().unwrap_or(0)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+fn read_os_memory_limit_bytes() -> u64 {
+    read_rlimit_as_bytes().unwrap_or(0)
+}
+
+#[cfg(not(unix))]
+fn read_os_memory_limit_bytes() -> u64 {
+    0
+}
+
+#[cfg(unix)]
+fn read_rlimit_as_bytes() -> Option<u64> {
+    let mut rlim = std::mem::MaybeUninit::<libc::rlimit>::zeroed();
+    // SAFETY: `rlim` is a valid writable `libc::rlimit` buffer.
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_AS, rlim.as_mut_ptr()) };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: `getrlimit` succeeded and initialized `rlim`.
+    let rlim = unsafe { rlim.assume_init() };
+    if rlim.rlim_cur == libc::RLIM_INFINITY || rlim.rlim_cur == 0 {
+        return None;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    Some(rlim.rlim_cur as u64)
+}
+
+#[cfg(any(test, target_os = "linux", target_os = "android"))]
+fn parse_statm_rss_bytes(statm: &str, page_size: u64) -> Option<u64> {
+    let mut parts = statm.split_whitespace();
+    let _total_pages = parts.next()?;
+    let resident_pages = parts.next()?.parse::<u64>().ok()?;
+    Some(resident_pages.saturating_mul(page_size))
+}
+
+#[cfg(any(test, target_os = "linux", target_os = "android"))]
+fn parse_status_vm_rss_bytes(status: &str) -> Option<u64> {
+    for line in status.lines() {
+        let Some(rest) = line.strip_prefix("VmRSS:") else {
+            continue;
+        };
+        let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+        return Some(kb.saturating_mul(1024));
+    }
+    None
+}
+
+#[cfg(any(test, target_os = "linux", target_os = "android"))]
+fn parse_cgroup_memory_limit(raw: &str) -> Option<u64> {
+    const UNLIMITED_THRESHOLD: u64 = 1u64 << 60;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("max") {
+        return None;
+    }
+    let bytes = trimmed.parse::<u64>().ok()?;
+    if bytes == 0 || bytes >= UNLIMITED_THRESHOLD {
+        return None;
+    }
+    Some(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::Router;
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+    use tracing_subscriber::layer::SubscriberExt;
+
+    #[derive(Clone)]
+    struct TestApp {
+        secret: Option<String>,
+    }
+
+    impl Authorizer for TestApp {
+        fn authorize(&self, headers: &HeaderMap, ws_token: Option<&str>) -> Result<(), Response> {
+            let Some(expected) = self.secret.as_deref() else {
+                return Ok(());
+            };
+            if let Some(auth) = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                && auth == format!("Bearer {expected}")
+            {
+                return Ok(());
+            }
+            if ws_token == Some(expected) {
+                return Ok(());
+            }
+            Err((StatusCode::UNAUTHORIZED, "unauthorized").into_response())
+        }
+    }
+
+    async fn spawn_test_server(
+        app: TestApp,
+        hub: &'static LogHub,
+        mem_interval: Duration,
+    ) -> std::net::SocketAddr {
+        let router = Router::new()
+            .route(
+                "/logs",
+                get(
+                    move |State(app): State<TestApp>,
+                          headers: HeaderMap,
+                          Query(query): Query<LogsQuery>,
+                          ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>| async move {
+                        handle_logs(&app, &headers, query, ws, hub)
+                    },
+                ),
+            )
+            .route(
+                "/memory",
+                get(
+                    move |State(app): State<TestApp>,
+                          headers: HeaderMap,
+                          Query(query): Query<MemoryQuery>,
+                          ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>| async move {
+                        handle_memory(&app, &headers, query, ws, mem_interval)
+                    },
+                ),
+            )
+            .with_state(app);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        addr
+    }
+
+    async fn read_http_head(reader: &mut BufReader<TcpStream>) -> (String, String) {
+        let mut status = String::new();
+        reader.read_line(&mut status).await.expect("status line");
+        let mut headers = String::new();
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).await.expect("header line");
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            headers.push_str(&line);
+        }
+        (status, headers)
+    }
+
+    async fn read_chunked_line(reader: &mut BufReader<TcpStream>) -> String {
+        let mut size_line = String::new();
+        reader
+            .read_line(&mut size_line)
+            .await
+            .expect("chunk size line");
+        let size = usize::from_str_radix(size_line.trim(), 16).expect("hex chunk size");
+        let mut buf = vec![0u8; size];
+        reader.read_exact(&mut buf).await.expect("chunk body");
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf).await.expect("chunk crlf");
+        String::from_utf8(buf).expect("utf8 chunk")
+    }
+
+    async fn read_ws_text_frame(reader: &mut BufReader<TcpStream>) -> String {
+        let mut hdr = [0u8; 2];
+        reader.read_exact(&mut hdr).await.expect("ws header");
+        assert_eq!(hdr[0] & 0x0f, 0x1, "expected text frame opcode");
+        assert_eq!(hdr[1] & 0x80, 0, "server frames must be unmasked");
+        let len = match hdr[1] & 0x7f {
+            126 => {
+                let mut ext = [0u8; 2];
+                reader.read_exact(&mut ext).await.expect("ws len16");
+                u16::from_be_bytes(ext) as usize
+            }
+            127 => {
+                let mut ext = [0u8; 8];
+                reader.read_exact(&mut ext).await.expect("ws len64");
+                u64::from_be_bytes(ext) as usize
+            }
+            n => n as usize,
+        };
+        let mut payload = vec![0u8; len];
+        reader.read_exact(&mut payload).await.expect("ws payload");
+        String::from_utf8(payload).expect("utf8 ws text")
+    }
+
+    async fn send_ws_close(stream: &mut TcpStream) {
+        // Masked empty Close frame (FIN=1, opcode=8, MASK=1, len=0, 4-byte mask)
+        let frame = [0x88u8, 0x80, 0x12, 0x34, 0x56, 0x78];
+        let _ = stream.write_all(&frame).await;
+    }
+
+    #[test]
+    fn allowed_fields_are_sorted_for_binary_search() {
+        assert!(ALLOWED_FIELDS.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn log_level_parsing_and_ordering() {
+        assert_eq!(LogLevel::parse(None), LogLevel::Info);
+        assert_eq!(LogLevel::parse(Some("")), LogLevel::Info);
+        assert_eq!(LogLevel::parse(Some("DEBUG")), LogLevel::Debug);
+        assert_eq!(LogLevel::parse(Some("info")), LogLevel::Info);
+        assert_eq!(LogLevel::parse(Some("warn")), LogLevel::Warning);
+        assert_eq!(LogLevel::parse(Some("Warning")), LogLevel::Warning);
+        assert_eq!(LogLevel::parse(Some("error")), LogLevel::Error);
+        assert_eq!(LogLevel::parse(Some("silent")), LogLevel::Silent);
+        assert_eq!(LogLevel::parse(Some("unknown")), LogLevel::Info);
+        assert!(LogLevel::Debug < LogLevel::Info);
+        assert!(LogLevel::Info < LogLevel::Warning);
+        assert!(LogLevel::Warning < LogLevel::Error);
+        assert_eq!(LogLevel::Warning.as_str(), "warning");
+    }
+
+    #[test]
+    fn log_layer_filters_targets_fields_and_redacts_secrets() {
+        let hub = LogHub::new(16);
+        let layer = LogLayer::with_hub(&hub);
+        let subscriber = tracing_subscriber::registry().with(layer);
+
+        // No subscribers yet: events must be ignored cleanly.
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(target: "calibox::proxy", "no subscriber");
+
+            let mut rx = hub.subscribe();
+
+            // Non-calibox targets must be dropped.
+            tracing::info!(target: "hyper::proto", "external crate log");
+            tracing::info!(target: "caliboxer::other", "prefix mismatch");
+            // TRACE must be dropped.
+            tracing::trace!(target: "calibox::core", "trace noise");
+
+            // Calibox target with mix of allowlisted and sensitive fields.
+            tracing::warn!(
+                target: "calibox::proxy",
+                host = "example.com",
+                port = 443u16,
+                token = "raw-secret-token",
+                authorization = "Bearer leaked-header",
+                config = "proxies: [secret]",
+                password = "hunter2",
+                "dialing with Bearer abc123 and ?token=xyz789\nnext"
+            );
+
+            // Calibox crate underscore target.
+            tracing::error!(
+                target: "calibox_webapi",
+                rule = "MATCH",
+                proxy = "DIRECT",
+                secret = "do-not-leak",
+                "route failed"
+            );
+
+            let first = rx.try_recv().expect("first calibox event");
+            assert_eq!(first.level, LogLevel::Warning);
+            assert!(first.payload.contains("host=example.com"));
+            assert!(first.payload.contains("port=443"));
+            assert!(first.payload.contains("Bearer [REDACTED]"));
+            assert!(first.payload.contains("token=[REDACTED]"));
+            assert!(!first.payload.contains("raw-secret-token"));
+            assert!(!first.payload.contains("leaked-header"));
+            assert!(!first.payload.contains("proxies:"));
+            assert!(!first.payload.contains("hunter2"));
+            assert!(!first.payload.contains("abc123"));
+            assert!(!first.payload.contains("xyz789"));
+            assert!(!first.payload.contains('\n'));
+
+            let second = rx.try_recv().expect("second calibox event");
+            assert_eq!(second.level, LogLevel::Error);
+            assert!(second.payload.contains("route failed"));
+            assert!(second.payload.contains("rule=MATCH"));
+            assert!(second.payload.contains("proxy=DIRECT"));
+            assert!(!second.payload.contains("do-not-leak"));
+            assert!(rx.try_recv().is_err());
+        });
+    }
+
+    #[test]
+    fn memory_parsers_handle_valid_and_edge_inputs() {
+        assert_eq!(
+            parse_statm_rss_bytes("12345 100 50 1 0 20 0\n", 4096),
+            Some(409_600)
+        );
+        assert_eq!(parse_statm_rss_bytes("onlyone", 4096), None);
+        assert_eq!(
+            parse_status_vm_rss_bytes("Name:\tcalibox\nVmRSS:\t   2048 kB\n"),
+            Some(2_097_152)
+        );
+        assert_eq!(parse_status_vm_rss_bytes("Name:\tcalibox\n"), None);
+        assert_eq!(parse_cgroup_memory_limit("max\n"), None);
+        assert_eq!(parse_cgroup_memory_limit("0\n"), None);
+        assert_eq!(parse_cgroup_memory_limit("9223372036854771712\n"), None);
+        assert_eq!(parse_cgroup_memory_limit("536870912\n"), Some(536_870_912));
+
+        let snap = read_memory_snapshot();
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert!(snap.inuse > 0, "expected non-zero RSS on Linux/Android");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&snap.to_json()).expect("valid memory json");
+        assert!(parsed.get("inuse").and_then(|v| v.as_u64()).is_some());
+        assert!(parsed.get("oslimit").and_then(|v| v.as_u64()).is_some());
+    }
+
+    #[tokio::test]
+    async fn rest_rejects_query_token_and_streams_ndjson_with_header() {
+        let hub: &'static LogHub = Box::leak(Box::new(LogHub::new(16)));
+        let addr = spawn_test_server(
+            TestApp {
+                secret: Some("s3cr3t".to_owned()),
+            },
+            hub,
+            Duration::from_millis(50),
+        )
+        .await;
+
+        // 1. REST with query token only must be rejected.
+        let mut s = TcpStream::connect(addr).await.expect("connect");
+        s.write_all(
+            b"GET /logs?token=s3cr3t&level=info HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .expect("write");
+        let mut r = BufReader::new(s);
+        let (status, _) = read_http_head(&mut r).await;
+        assert!(status.contains("401"), "unexpected status: {status}");
+
+        // 2. Partial/invalid WS upgrade with query token must also be rejected.
+        let mut s = TcpStream::connect(addr).await.expect("connect");
+        s.write_all(
+            b"GET /logs?token=s3cr3t HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .expect("write");
+        let mut r = BufReader::new(s);
+        let (status, _) = read_http_head(&mut r).await;
+        assert!(status.contains("401"), "unexpected status: {status}");
+
+        // 3. REST with Authorization header streams filtered NDJSON.
+        let mut s = TcpStream::connect(addr).await.expect("connect");
+        s.write_all(
+            b"GET /logs?level=warning HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer s3cr3t\r\n\r\n",
+        )
+        .await
+        .expect("write");
+        let mut r = BufReader::new(s);
+        let (status, headers) = read_http_head(&mut r).await;
+        assert!(status.contains("200"), "unexpected status: {status}");
+        assert!(
+            headers
+                .to_ascii_lowercase()
+                .contains("content-type: application/json")
+        );
+
+        // Wait briefly for subscription to register.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(hub.receiver_count(), 1);
+
+        let _ = hub.tx.send(LogEntry {
+            level: LogLevel::Info,
+            payload: "filtered out".to_owned(),
+        });
+        let _ = hub.tx.send(LogEntry {
+            level: LogLevel::Warning,
+            payload: "warn visible".to_owned(),
+        });
+
+        let chunk = timeout(Duration::from_secs(2), read_chunked_line(&mut r))
+            .await
+            .expect("chunk timeout");
+        let val: serde_json::Value = serde_json::from_str(chunk.trim()).expect("ndjson");
+        assert_eq!(val["type"], "warning");
+        assert_eq!(val["payload"], "warn visible");
+
+        // Dropping client connection must clean up subscriber.
+        drop(r);
+        let mut cleaned = false;
+        for _ in 0..30 {
+            let _ = hub.tx.send(LogEntry {
+                level: LogLevel::Error,
+                payload: "probe".to_owned(),
+            });
+            if hub.receiver_count() == 0 {
+                cleaned = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(cleaned, "expected subscriber to drop after HTTP disconnect");
+    }
+
+    #[tokio::test]
+    async fn ws_logs_accepts_query_token_handles_slow_consumer_and_disconnects() {
+        let hub: &'static LogHub = Box::leak(Box::new(LogHub::new(2)));
+        let addr = spawn_test_server(
+            TestApp {
+                secret: Some("ws-pass".to_owned()),
+            },
+            hub,
+            Duration::from_millis(50),
+        )
+        .await;
+
+        let mut s = TcpStream::connect(addr).await.expect("connect");
+        s.write_all(
+            b"GET /logs?token=ws-pass&level=info HTTP/1.1\r\n\
+              Host: localhost\r\n\
+              Upgrade: websocket\r\n\
+              Connection: Upgrade\r\n\
+              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+              Sec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .await
+        .expect("write");
+
+        let mut r = BufReader::new(s);
+        let (status, _) = read_http_head(&mut r).await;
+        assert!(status.contains("101"), "unexpected status: {status}");
+
+        for _ in 0..20 {
+            if hub.receiver_count() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(hub.receiver_count(), 1);
+
+        // Overflow bounded channel (capacity 2) to trigger Lagged handling.
+        for i in 0..6 {
+            let _ = hub.tx.send(LogEntry {
+                level: LogLevel::Info,
+                payload: format!("msg-{i}"),
+            });
+        }
+
+        let mut saw_lag_or_msg = false;
+        let mut saw_latest = false;
+        for _ in 0..4 {
+            let frame = timeout(Duration::from_secs(2), read_ws_text_frame(&mut r))
+                .await
+                .expect("ws frame timeout");
+            let val: serde_json::Value = serde_json::from_str(&frame).expect("ws json");
+            let payload = val["payload"].as_str().unwrap_or("");
+            if payload.contains("skipped") || payload.starts_with("msg-") {
+                saw_lag_or_msg = true;
+            }
+            if payload == "msg-5" {
+                saw_latest = true;
+                break;
+            }
+        }
+        assert!(saw_lag_or_msg);
+        assert!(saw_latest, "expected latest message after lag recovery");
+
+        let mut stream = r.into_inner();
+        send_ws_close(&mut stream).await;
+        drop(stream);
+
+        for _ in 0..30 {
+            if hub.receiver_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(hub.receiver_count(), 0);
+    }
+
+    #[test]
+    fn sanitize_truncates_utf8_safely() {
+        let long = "日志消息".repeat(400);
+        let out = sanitize_text(&long, 32);
+        assert!(out.len() <= 32);
+        assert!(out.ends_with("..."));
+    }
+
+    #[tokio::test]
+    async fn silent_level_does_not_subscribe_to_log_hub() {
+        let hub: &'static LogHub = Box::leak(Box::new(LogHub::new(4)));
+        let addr =
+            spawn_test_server(TestApp { secret: None }, hub, Duration::from_millis(50)).await;
+
+        let mut s = TcpStream::connect(addr).await.expect("connect");
+        s.write_all(b"GET /logs?level=silent HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .expect("write");
+        let mut r = BufReader::new(s);
+        let (status, _) = read_http_head(&mut r).await;
+        assert!(status.contains("200"), "unexpected status: {status}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(hub.receiver_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn memory_endpoint_supports_http_stream_and_ws_with_auth_rules() {
+        let hub: &'static LogHub = Box::leak(Box::new(LogHub::new(4)));
+        let addr = spawn_test_server(
+            TestApp {
+                secret: Some("mem-secret".to_owned()),
+            },
+            hub,
+            Duration::from_millis(30),
+        )
+        .await;
+
+        // REST with query token only must fail.
+        let mut s = TcpStream::connect(addr).await.expect("connect");
+        s.write_all(
+            b"GET /memory?token=mem-secret HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .expect("write");
+        let mut r = BufReader::new(s);
+        let (status, _) = read_http_head(&mut r).await;
+        assert!(status.contains("401"), "unexpected status: {status}");
+
+        // REST with Bearer header streams periodic memory NDJSON.
+        let mut s = TcpStream::connect(addr).await.expect("connect");
+        s.write_all(
+            b"GET /memory HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer mem-secret\r\n\r\n",
+        )
+        .await
+        .expect("write");
+        let mut r = BufReader::new(s);
+        let (status, _) = read_http_head(&mut r).await;
+        assert!(status.contains("200"), "unexpected status: {status}");
+        let line1 = timeout(Duration::from_secs(2), read_chunked_line(&mut r))
+            .await
+            .expect("mem chunk 1");
+        let line2 = timeout(Duration::from_secs(2), read_chunked_line(&mut r))
+            .await
+            .expect("mem chunk 2");
+        for line in [line1, line2] {
+            let val: serde_json::Value = serde_json::from_str(line.trim()).expect("mem json");
+            assert!(val["inuse"].as_u64().is_some());
+            assert!(val["oslimit"].as_u64().is_some());
+        }
+        drop(r);
+
+        // Valid WS upgrade with query token streams JSON frames.
+        let mut s = TcpStream::connect(addr).await.expect("connect");
+        s.write_all(
+            b"GET /memory?token=mem-secret HTTP/1.1\r\n\
+              Host: localhost\r\n\
+              Upgrade: websocket\r\n\
+              Connection: Upgrade\r\n\
+              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+              Sec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .await
+        .expect("write");
+        let mut r = BufReader::new(s);
+        let (status, _) = read_http_head(&mut r).await;
+        assert!(status.contains("101"), "unexpected status: {status}");
+        let frame = timeout(Duration::from_secs(2), read_ws_text_frame(&mut r))
+            .await
+            .expect("ws mem frame");
+        let val: serde_json::Value = serde_json::from_str(&frame).expect("ws mem json");
+        assert!(val["inuse"].as_u64().is_some());
+        assert!(val["oslimit"].as_u64().is_some());
+        let mut stream = r.into_inner();
+        send_ws_close(&mut stream).await;
+    }
+}

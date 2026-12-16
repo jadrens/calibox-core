@@ -1,0 +1,142 @@
+//! 限制公开字段，避免运行时误传完整配置时将认证信息、节点凭据等发给面板。
+
+use serde_json::Value;
+
+use super::ControlError;
+
+fn strings(value: &Value) -> bool {
+    value
+        .as_array()
+        .is_some_and(|values| values.iter().all(Value::is_string))
+}
+
+pub(super) fn configs(mut value: Value) -> Result<Value, ControlError> {
+    let config = value.as_object_mut().ok_or(ControlError::Internal)?;
+    config.retain(|key, value| match key.as_str() {
+        "port"
+        | "socks-port"
+        | "mixed-port"
+        | "redir-port"
+        | "tproxy-port"
+        | "mitm-port"
+        | "routing-mark"
+        | "keep-alive-interval"
+        | "keep-alive-idle" => value.is_number(),
+        "allow-lan" | "ipv6" | "sniffing" | "tcp-concurrent" | "unified-delay"
+        | "disable-keep-alive" => value.is_boolean(),
+        "mode"
+        | "log-level"
+        | "interface-name"
+        | "bind-address"
+        | "find-process-mode"
+        | "external-controller" => value.is_string(),
+        "mode-list" => strings(value),
+        "dns" => {
+            let Some(dns) = value.as_object_mut() else {
+                return false;
+            };
+            dns.retain(|key, value| match key.as_str() {
+                "enable" | "dns-hijack" | "ipv6" => value.is_boolean(),
+                "cache" => {
+                    let Some(cache) = value.as_object_mut() else {
+                        return false;
+                    };
+                    cache.retain(|key, value| match key.as_str() {
+                        "algorithm" => {
+                            matches!(value.as_str(), Some("reject" | "fifo" | "lfu" | "lru"))
+                        }
+                        "capacity" | "retention" | "ttl" => value.is_u64(),
+                        "sliding" => value.is_boolean(),
+                        _ => false,
+                    });
+                    true
+                }
+                "hosts" => {
+                    let Some(hosts) = value.as_object_mut() else {
+                        return false;
+                    };
+                    hosts.retain(|key, value| {
+                        matches!(key.as_str(), "enable" | "use-system" | "use-config")
+                            && value.is_boolean()
+                    });
+                    true
+                }
+                "mode" => value.is_string(),
+                "fake-ip" => {
+                    let Some(fake) = value.as_object_mut() else {
+                        return false;
+                    };
+                    fake.retain(|key, value| match key.as_str() {
+                        "ipv4-range" | "ipv6-range" => strings(value),
+                        "mode" => matches!(value.as_str(), Some("random" | "sequential")),
+                        _ => false,
+                    });
+                    true
+                }
+                "prefer" => matches!(value.as_str(), Some("ipv4" | "ipv6" | "default")),
+                _ => false,
+            });
+            true
+        }
+        "tun" => {
+            let Some(tun) = value.as_object_mut() else {
+                return false;
+            };
+            tun.retain(|key, value| match key.as_str() {
+                "enable"
+                | "auto-route"
+                | "auto-detect-interface"
+                | "strict-route"
+                | "auto-redirect"
+                | "icmp"
+                | "endpoint-independent-nat" => value.is_boolean(),
+                "device" | "stack" => value.is_string(),
+                "dns-hijack"
+                | "addresses"
+                | "route-exclude-address"
+                | "exclude-interface"
+                | "exclude-uid-range" => strings(value),
+                "exclude-uid" => value
+                    .as_array()
+                    .is_some_and(|ids| ids.iter().all(Value::is_u64)),
+                "mtu" | "routing-mark" | "max-tcp-sessions" | "max-udp-sessions" => value.is_u64(),
+                _ => false,
+            });
+            true
+        }
+        _ => false,
+    });
+    Ok(value)
+}
+
+pub(super) fn proxies(mut value: Value) -> Result<Value, ControlError> {
+    let proxies = value.as_object_mut().ok_or(ControlError::Internal)?;
+    for proxy in proxies.values_mut() {
+        let fields = proxy.as_object_mut().ok_or(ControlError::Internal)?;
+        fields.retain(|key, value| match key.as_str() {
+            "name" | "type" | "now" | "fixed" | "icon" | "providerName" | "dialer-proxy"
+            | "expectedStatus" => value.is_string(),
+            "udp" | "xudp" | "tfo" | "alive" | "hidden" | "mptcp" | "smux" => value.is_boolean(),
+            "all" => strings(value),
+            "history" => {
+                let Some(entries) = value.as_array_mut() else {
+                    return false;
+                };
+                entries.retain_mut(|item| {
+                    let Some(entry) = item.as_object_mut() else {
+                        return false;
+                    };
+                    entry.retain(|key, value| match key.as_str() {
+                        "time" => value.is_string(),
+                        "delay" => value.is_number(),
+                        _ => false,
+                    });
+                    true
+                });
+                true
+            }
+            _ => false,
+        });
+    }
+    Ok(value)
+}

@@ -1,0 +1,44 @@
+# Android ARM64 原生 CLI。客户端手动连接回环 SOCKS5，支持 TCP 和 UDP。
+# 默认直连。启用进程规则前，先确认运行 calibox 的用户能读取目标进程的 procfs 信息。
+mode: rule
+find-process-mode: strict  # 面板需要每条连接的进程信息时选 always
+inbounds:
+  - name: local-socks
+    type: socks5
+    listen: '127.0.0.1:17891'
+
+dns:
+  enable: true
+  listen: '127.0.0.1:11053'
+  mode: fake-ip
+  # 命中时先查 hosts，再走系统解析。* 匹配一层，+. 包含自身和各级子域。
+  # fake-ip-filter: ['localhost', '*.home.arpa', '+.lan']
+  # dns-hijack: true  # VpnService 可在此截获进入核心的 TCP/UDP 53
+  hosts:
+    enable: true
+    use-system: true  # /system/etc/hosts
+    use-config: false
+
+route:
+  # 按需启用，替换为实际进程名或完整 UID。规则从上到下匹配。
+  # - 'PROCESS-NAME,org.example.app:worker,REJECT'
+  # - 'PROCESS-NAME-REGEX,^org\.example\.app(:.*)?$,DIRECT'
+  # - 'UID,10123/110000-119999,REJECT'
+  # - 'PROCESS-PATH,/system/bin/toybox,DIRECT'
+  - 'MATCH,DIRECT'
+
+# 仅在 VpnService 通过 calibox_run_v1 提供非阻塞 TUN 时展开。CLI 拒绝该段。
+# 宿主用 Builder 设置相同的 MTU（此处 1420）、地址、路由、排除项和 DNS。核心只接收原始 IP 包。
+# proxy:
+#   tun:
+#     inbound: local-socks
+#     mtu: 1420  # 默认 1500，IPv6 至少 1280
+#     icmp: true  # 本地响应 IPv4 和 IPv6 Echo
+#     max-tcp-sessions: 8192  # 设 0 取消 TCP 会话上限
+#     max-udp-sessions: 2048  # 设 0 取消 UDP 会话上限
+#     endpoint-independent-nat: false  # true 让 TUN 直连 IP 的 UDP 复用端口并接受第三方回包
+#     stack: smoltcp  # 与 Linux 的 mixed、system、auto-route 互斥
+#     addresses: [172.19.0.1/32]  # 与 Builder.addAddress 一致
+# 宿主下 PROCESS-NAME 取 resolve_package 的结果，UID 取 resolve_uid 的结果。
+# 协议与 route 参数详见 linux.yaml。VLESS 可选 tfo、support-x25519mlkem768 和 client-fingerprint。
+# 路由、热点和应用排除由宿主配置。Linux 专用的 tproxy、auto-redirect 和 exclude-uid 不适用于这里。

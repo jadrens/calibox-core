@@ -1,0 +1,421 @@
+# Linux 完整示例。默认只监听回环，出站选择 DIRECT。
+# 在工作区根目录校验：cargo run --locked -- --check -c examples/linux.yaml
+# 启用模板时去掉行首一层「# 」，保留内层注释。尖括号是待替换的占位符。
+# 证书、CA、缓存和 data-dir 相对本文件解析。
+
+data-dir: .  # Geo、RULE-SET 和 Lua 脚本的根目录
+external-controller: '127.0.0.1:19090'  # 省略则关闭控制器
+# secret: '<控制器认证值>'  # 非回环监听必填
+
+mode: rule  # rule、global 或 direct。global 使用 GLOBAL 选择组。
+find-process-mode: always  # always 尝试填充连接进程，strict 仅按规则需要查询。
+
+# 按需启用全局账号。name 和 id 会在 /users 公开，凭据仅填需要的协议字段。
+# users:
+#   - name: alice
+#     id: 7  # 非负整数或字符串
+#     traffic-limit: 1073741824  # 收发合计字节，省略代表不限量
+#     username: '<登录名>'  # 默认取 name
+#     short-password: '<短口令>'  # HTTP(S) 和 SOCKS5 优先使用
+#     password: '<口令>'  # HY2、SS、SS2022。SS2022 按算法填写对应长度的 Base64 密钥。
+#     uuid: '<VLESS 用户标识>'
+#     short-id: '<REALITY 短标识>'
+# 单账号入出站将原认证字段替换为 user: alice 或 user: {id: 7}。
+# 多用户入站可使用 users: [{user: {name: alice}}]，与单 user、auth 互斥。
+
+# 更新源只从启动配置读取，Geo 两项成对设置。每个 sha256 填入 64 位十六进制摘要。
+# updates:
+#   core: {url: 'https://updates.example.org/calibox', sha256: '<核心摘要>'}
+#   geoip: {url: 'https://updates.example.org/GeoIP.dat', sha256: '<IP 数据摘要>'}
+#   geosite: {url: 'https://updates.example.org/GeoSite.dat', sha256: '<域名数据摘要>'}
+#   ui: {url: 'https://updates.example.org/ui.zip', sha256: '<面板摘要>'}
+
+# ── 入站 ──
+# name 唯一，listen 为 IP:端口。HTTP、HTTPS、SOCKS5 均可省略整个 auth。
+inbounds:
+  - name: local-http
+    type: http
+    listen: '127.0.0.1:17890'
+    # auth: { username: '<用户名>', password: '<口令>' }
+
+  - name: local-socks
+    type: socks5
+    listen: '127.0.0.1:17891'  # 支持 TCP 和 UDP ASSOCIATE
+    # auth: { username: '<用户名>', password: '<口令>' }
+
+  # - name: local-mixed
+  #   type: mixed  # 一个 TCP 端口接受 HTTP CONNECT、HTTP 和 SOCKS5
+  #   listen: '127.0.0.1:17897'
+  #   # user: alice  # 或使用 HTTP/SOCKS5 的 auth 写法
+  # - name: local-tproxy  # Linux，由管理员配置策略路由与 TPROXY 规则
+  #   type: tproxy
+  #   listen: '127.0.0.1:17899'
+  #   tcp: true  # TCP、UDP 至少启用一项
+  #   udp: true
+  #   max-udp-sessions: 2048  # 正整数
+  #   endpoint-independent-nat: false
+
+  # HTTPS 需要证书链和对应的 PEM 私钥。只有 HTTPS 使用下列 tls 结构。
+  # - name: local-https
+  #   type: https
+  #   listen: '127.0.0.1:17892'
+  #   auth: { username: '<用户名>', password: '<口令>' }
+  #   tls:
+  #     cert: ./certs/fullchain.pem
+  #     key: ./certs/key.pem
+
+  # SS 和 SS2022 均可同时启用。每个端口只选一种 cipher。
+  # - name: local-ss
+  #   type: ss
+  #   listen: '127.0.0.1:17895'
+  #   cipher: aes-128-gcm  # 或 aes-256-gcm、chacha20-ietf-poly1305
+  #   password: '<非空口令>'
+  #   udp: true  # 默认 true，false 只监听 TCP
+  #   tfo: false  # SS 和 SS2022 的两端都支持。入站 udp 开启时也能接收 UoT。
+  #   # 下列 plugin 和 plugin-opts 成对选一组，默认无插件。
+  #   # plugin: obfs
+  #   # plugin-opts: {mode: http, host: cover.example.org}  # mode 也可填 tls
+  #   # plugin: v2ray-plugin
+  #   # plugin-opts: {mode: websocket, host: ws.example.org, path: /ws, tls: true, certificate: ./certs/site.pem, private-key: ./certs/site.key}
+  #   # plugin: shadow-tls
+  #   # plugin-opts: {version: 3, host: cover.example.org, handshake-server: 'cover.example.org:443', password: '<插件口令>', strict-mode: false}  # 或 version: 2
+  # - name: local-ss2022
+  #   type: ss2022
+  #   listen: '127.0.0.1:17896'
+  #   cipher: 2022-blake3-aes-128-gcm  # 16 字节，另两种 32 字节算法见出站
+  #   password: '<单个 Base64 密钥>'
+  #   udp: true
+
+  # HY2。认证和证书分别选择一种写法。
+  # - name: local-hy2
+  #   type: hy2
+  #   listen: '127.0.0.1:17893'
+  #   version: 2
+  #   # 单用户 password与 users互斥。
+  #   # password: '<单用户口令>'
+  #   users:
+  #     - auth: '<用户一口令>'
+  #     - auth: '<用户二口令>'
+  #   udp: true
+  #   udp-idle-timeout: 60  # 入站 UDP 会话空闲秒数，2–600，0 使用默认 60
+  #   enable-zero-rtt: false
+  #   # hop-ports: '20000-20010'  # 额外 UDP 端口，最多 256 个
+  #   # obfs: {type: salamander, password: '<双方约定的混淆口令>'}
+  #   # cert + key与 tls.certificates 互斥。
+  #   cert: ./certs/fullchain.pem
+  #   key: ./certs/key.pem
+  #   # tls:
+  #   #   certificates:  # 当前只接受一组。每项材料的文件和内联写法互斥。
+  #   #     - certificate-file: ./certs/fullchain.pem
+  #   #       key-file: ./certs/key.pem
+  #   #       # certificate: ['<证书 PEM 第一行>', '<其余各行>']
+  #   #       # key: ['<私钥 PEM 第一行>', '<其余各行>']
+  #   # 未认证 HTTP/3 请求的应答。三种类型互斥，默认 '404'。
+  #   # masquerade: { type: '404' }
+  #   # masquerade:  # 替换下方 string 整段
+  #   #   type: proxy
+  #   #   url: 'http://127.0.0.1:1444'  # 或 https://、unix:/run/site.sock
+  #   #   rewrite-host: false
+  #   #   x-forwarded: false
+  #   #   # insecure: false  # 仅 HTTPS 源站
+  #   masquerade:
+  #     type: string
+  #     status-code: 200  # 200–599，233 留给认证成功
+  #     headers:
+  #       content-type: 'text/plain; charset=utf-8'
+  #     content: 'Hello from calibox'
+  #   quic:
+  #     congestion: bbr  # cubic（默认）/ reno / bbr / brutal / force-brutal
+  #     bbr-profile: standard  # 也可选 aggressive、conservative，仅用于 bbr
+  #     # 使用以下配置时删掉上面的 congestion 和 bbr-profile。
+  #     # congestion: brutal  # 或 force-brutal，后者必须配 brutal-up，忽略对方接收上限
+  #     # brutal-up: 64 Mbps  # 本端发送速率，普通模式与对方 down 取较小值
+  #     # brutal-down: 32 Mbps  # 本端通告的接收速率。普通模式两个方向至少填一个
+  #     # brutal-disable-loss-compensation: false  # 默认补偿，上限 25%
+  #     # 窗口单位为字节。非零值至少 16384，初始窗口不得超过最大值。
+  #     init-stream-receive-window: 1048576
+  #     max-stream-receive-window: 1048576
+  #     init-connection-receive-window: 8388608
+  #     max-connection-receive-window: 8388608
+  #     max-idle-timeout: 30  # 秒，4–120
+  #     keep-alive-period: 10  # 秒，2–60
+  #     max-incoming-streams: 128  # 双向流，8–1073741824
+  #     disable-path-mtu-discovery: false
+  #     disable-gso: false
+  #     disable-chrome-parrot: true  # 入站建议省略，Chrome Parrot 仅用于客户端
+
+  # VLESS 的 dirtls 安全配置。直通和回落共用一个节点。
+  # - name: local-vless
+  #   type: vless
+  #   listen: '127.0.0.1:17894'
+  #   server-name: cover.example.org
+  #   target: 'cover.example.org:443'
+  #   private-key: '<服务端私钥>'
+  #   splice-secret: '<双方共享值>'
+  #   # short-id: '<单个短标识>'  # 与 short-ids 互斥
+  #   short-ids: ['<短标识一>', '<短标识二>']  # 每项为偶数个十六进制字符，最多 16 个
+  #   max-time-diff: 60000  # 毫秒
+  #   tfo: false  # Linux、Android，依赖内核支持
+  #   decryption: none
+  #   flow: xtls-rprx-vision
+  #   udp: true
+  #   security:
+  #     type: dirtls-reality-vision
+  #     config:
+  #       vision-seed:  # 仅 Vision 可用，整个 config 可省略
+  #         packets: 2  # 最多 64 包
+  #         regular-min: 8  # 填充范围 0–2048 字节，最小值不能超过最大值
+  #         regular-max: 16
+  #         long-min: 16
+  #         long-max: 32
+  #         delay-min-ms: 0  # 延迟和间隔均为 0–100 毫秒
+  #         delay-max-ms: 1
+  #         interval-ms: 1
+  #         scheme: ['0=128-256', '1=256', 'stop=2']  # 从第 0 包起，stop 覆盖包数
+  #   # uuid: '<单用户标识>'  # 与 users 互斥
+  #   users:
+  #     - uuid: '<用户一标识>'  # 继承入站配置
+  #     - uuid: '<用户二标识>'
+  #       flow: xtls-rprx-vision
+  #       security:
+  #         type: dirtls-reality-vision  # 用户层可省略 type
+  #         config:
+  #           vision-seed:  # 整体替换入站种子，支持上方全部字段
+  #             packets: 1
+
+# ── 出站 ──
+# DIRECT、REJECT 为内置目标。启用下方任意节点时，先注释掉 outbounds: []，
+# 再取消第二个 outbounds 和所选节点的注释。
+outbounds: []
+# outbounds:
+#   - name: upstream-http
+#     type: http
+#     server: http.example.org
+#     port: 8080
+#     auth: { username: '<用户名>', password: '<口令>' }  # 可省略
+#
+#   - name: upstream-https
+#     type: https
+#     server: https.example.org
+#     port: 443
+#     auth: { username: '<用户名>', password: '<口令>' }  # 可省略
+#     tls:
+#       server-name: https.example.org  # 默认使用 server
+#       ca-file: ./certs/ca.pem  # 省略则使用内置根证书
+#
+#   - name: upstream-socks
+#     type: socks5
+#     server: socks.example.org
+#     port: 1080
+#     auth: { username: '<用户名>', password: '<口令>' }  # 可省略
+#
+#   - name: upstream-ss
+#     type: ss
+#     server: ss.example.org
+#     port: 8388
+#     cipher: chacha20-ietf-poly1305  # 或 aes-128-gcm、aes-256-gcm
+#     password: '<非空口令>'
+#     udp: true
+#     tfo: false
+#     udp-over-tcp: false  # 也可填 1、2 或 {enabled: true, version: 2}，两代 SS 均支持
+#     # udp-over-tcp-version: 2  # 配合 udp-over-tcp: true，可选 1 或 2
+#     # plugin 与 plugin-opts 成对选一组。也接受 SIP003 字符串。
+#     # plugin: obfs
+#     # plugin-opts: {mode: http, host: cover.example.org}  # 或 'mode=tls;host=cover.example.org'
+#     # plugin: v2ray-plugin
+#     # plugin-opts: {mode: websocket, host: ws.example.org, path: /ws, tls: true, headers: {}, skip-cert-verify: false, mux: false}
+#     # plugin: shadow-tls
+#     # plugin-opts: {version: 3, host: cover.example.org, password: '<插件口令>', alpn: [h2], strict-mode: false, skip-cert-verify: false}
+#   - name: upstream-ss2022
+#     type: ss2022
+#     server: ss2022.example.org
+#     port: 8389
+#     cipher: 2022-blake3-aes-256-gcm  # 或 2022-blake3-chacha20-poly1305、2022-blake3-aes-128-gcm
+#     password: '<单个 Base64 密钥>'  # AES-128 解码后 16 字节，其余 32 字节
+#     udp: true
+
+#   - name: upstream-hy2
+#     type: hy2
+#     server: hy2.example.org
+#     port: 443
+#     version: 2
+#     password: '<口令>'
+#     sni: hy2.example.org
+#     ca: ./certs/ca.pem  # 可省略，指定后替换内置根证书
+#     # skip-cert-verify: false  # true 与 ca 互斥，默认校验证书
+#     # pin-sha256: '<叶证书 DER 的 SHA-256 十六进制摘要>'
+#     # obfs: {type: salamander, password: '<双方约定的混淆口令>'}
+#     # ports: '443,20000-20010'  # 保留 port，发送到集合中的端口
+#     # hop-interval: 30  # 秒，最小 5，依赖 ports
+#     udp: true
+#     enable-zero-rtt: false
+#     quic:  # 字段与 HY2 入站相同
+#       congestion: bbr
+#       bbr-profile: aggressive  # 或 standard（默认）、conservative
+#       # 使用以下配置时删掉上面的 congestion 和 bbr-profile。
+#       # congestion: brutal  # 或 force-brutal，后者必须配 brutal-up，忽略对方接收上限
+#       # brutal-up: 64 Mbps  # 本端发送速率，普通模式与对方 down 取较小值
+#       # brutal-down: 32 Mbps  # 本端通告的接收速率。普通模式两个方向至少填一个
+#       # brutal-disable-loss-compensation: false  # 默认补偿，上限 25%
+#       init-stream-receive-window: 1048576
+#       max-stream-receive-window: 1048576
+#       init-connection-receive-window: 8388608
+#       max-connection-receive-window: 8388608
+#       max-idle-timeout: 30
+#       keep-alive-period: 10
+#       max-incoming-streams: 128
+#       disable-path-mtu-discovery: false
+#       disable-gso: false
+#       disable-chrome-parrot: true  # 默认 false，0-RTT 自动关闭 Chrome Parrot。启用时握手后应用自定义窗口和流数，空闲超时固定 30 秒，冲突时警告
+#
+#   - name: upstream-vless
+#     type: vless
+#     server: vless.example.org
+#     port: 443
+#     uuid: '<用户标识>'
+#     server-name: cover.example.org
+#     public-key: '<服务端公钥>'
+#     short-id: '<短标识>'
+#     splice-secret: '<双方共享值>'
+#     tfo: false  # Linux、Android，默认关闭
+#     support-x25519mlkem768: true
+#     # client-fingerprint: chrome  # 或 firefox，省略时使用精简握手
+#     encryption: none
+#     flow: xtls-rprx-vision-udp443  # 默认允许 UDP/443，改为 xtls-rprx-vision 则拒绝该端口
+#     udp: true
+#     security:
+#       type: dirtls-reality-vision
+#       config:
+#         vision-seed:
+#           packets: 2
+#           regular-min: 8
+#           regular-max: 16
+#           long-min: 16
+#           long-max: 32
+#           delay-min-ms: 0
+#           delay-max-ms: 1
+#           interval-ms: 1
+#           scheme: ['0=128-256', 'stop=2']
+
+# ── DNS ──
+dns:
+  listen: '127.0.0.1:11053'  # TCP 和 UDP
+  enable: true  # false 时交给本机解析器
+  ipv6: true  # false 时忽略 ipv6-range 和 prefer
+  mode: fake-ip
+  # 命中时先查 hosts，再走系统解析。* 匹配一层，+. 包含自身和各级子域。
+  # fake-ip-filter: ['localhost', '*.home.arpa', '+.lan']
+  prefer: default  # DIRECT 解析顺序：default / ipv4 / ipv6
+  dns-hijack: false  # 独立开关，截获进入核心的 TCP/UDP 53 流量
+  fake-ip:
+    ipv4-range: [198.18.0.0/15]  # A，支持多个网段
+    ipv6-range: ['2001:2::/64']  # AAAA，支持多个网段
+    mode: random  # random / sequential
+  cache:
+    algorithm: reject  # 满容量策略：reject / fifo / lru / lfu
+    ttl: 60  # DNS 应答 TTL，秒
+    retention: 86400  # 租约保留秒数，至少等于 ttl
+    sliding: true  # 命中时续期
+    capacity: 65536  # 按域名计数
+    # database: ./fake-ip.sqlite  # 省略使用内存，指定路径启用 SQLite 持久化
+  hosts:
+    enable: false  # 开启后优先使用配置，再查系统 hosts
+    use-system: false
+    use-config: true
+    entries:
+      demo.test: [127.0.0.1, '::1']
+      single.test: 127.0.0.1
+
+# ── 策略组 ──
+# select 默认选首项，可引用其他组，禁止循环。
+groups:
+  - name: default
+    type: select
+    proxies: [DIRECT, REJECT]
+    # proxies: [upstreams, DIRECT, REJECT]  # 启用下方分组后替换上一行
+  # - name: upstreams  # 只保留已启用的出站名
+  #   type: select
+  #   proxies: [upstream-http, upstream-https, upstream-socks, upstream-ss, upstream-ss2022, upstream-hy2, upstream-vless]
+
+# ── 路由 ──
+# 按顺序首次匹配。目标可写内置动作、出站名或组名。按需启用并调整顺序。
+route:
+  # 脚本在 data-dir 下，按顺序选路。以下三种查询方式任选一项。
+  # - 'LUA,route.lua,default'          # 无需进程信息
+  # - 'LUA,route.lua,uid,default'      # 仅请求 UID
+  # - 'LUA,route.lua,process,default'  # 请求 UID、进程名和路径
+  # route.lua 内容示例（独立文件）
+  # return function(f) return f.network == 'tcp' and f.host == 'example.org' end
+  - 'AND,((DOMAIN,localhost),(NETWORK,TCP)),default'
+  - 'IP-CIDR,127.0.0.0/8,DIRECT,no-resolve'
+
+  # 域名。DOMAIN-SUFFIX 同时匹配根域和子域。正则使用 YAML 单引号保留反斜杠。
+  # - 'DOMAIN,api.example.org,upstream-vless'  # 直接指定节点，须先启用同名出站
+  # - 'DOMAIN-SUFFIX,example.org,upstreams'  # 引用上方可选策略组
+  # - 'DOMAIN-KEYWORD,tracker,REJECT'
+  # - 'DOMAIN-REGEX,^cdn[0-9]+\.example\.net$,default'
+
+  # IP。还原为域名的目标不会主动解析。src 将目标 IP 条件改成源地址条件。
+  # - 'IP-CIDR6,2001:db8::/32,default,no-resolve'
+  # - 'SRC-IP-CIDR,192.0.2.0/24,default'
+  # - 'SRC-IP-CIDR6,fd00::/8,default'
+  # - 'IP-CIDR,198.51.100.0/24,default,src,no-resolve'
+
+  # 客户端套接字 UID（十进制单值、闭区间和 / 列表），以及进程名与路径。
+  # - 'UID,1000/2000-2005,default'
+  # - 'PROCESS-NAME,curl,default'
+  # - 'PROCESS-PATH,/usr/bin/firefox,default'
+  # - 'PROCESS-NAME-REGEX,^(firefox|chromium)$,default'
+  # - 'PROCESS-PATH-REGEX,^/opt/tools/.*$,default'
+
+  # 入口、网络及端口。斜杠分隔多个值，端口范围包含两端。
+  # - 'IN-NAME,local-http/local-socks,default'
+  # - 'NETWORK,UDP,default'  # TCP / UDP
+  # - 'SRC-PORT,50000-51000,default'
+  # - 'DST-PORT,80/443/8000-8100,default'
+
+  # 逻辑子条件省略目标。NOT 只能有一个子条件，AND 和 OR 可嵌套。
+  # - 'OR,((DOMAIN,one.test),(DOMAIN,two.test)),default'
+  # - 'NOT,((NETWORK,TCP)),default'
+  # - 'AND,((NETWORK,TCP),(OR,((DST-PORT,80),(DST-PORT,443))),(NOT,((PROCESS-NAME,curl)))),default,no-resolve'
+
+  # LAN 内置。其他 GEOIP 分组需要 geoip.dat 或国家 MMDB，GEOSITE 需要 geosite.dat。
+  # - 'GEOIP,LAN,DIRECT,no-resolve'
+  # - 'SRC-GEOIP,LAN,default'
+  # - 'GEOIP,!CN,default,no-resolve'  # ! 表示取反
+  # - 'GEOSITE,video@cn@!ads,default'  # 同时要求 cn 属性且排除 ads 属性
+  # - 'RULE-SET,lists/media.yaml,default,no-resolve'  # 相对 data-dir，文件示例见下方
+
+  # 兜底必须放在其他要生效的规则之后。省略兜底且无命中时拒绝连接。
+  - 'MATCH,default'
+
+# lists/media.yaml 的独立文件内容，勿合并到本文件根层。也支持逐行文本和 YAML 数组。
+# payload:
+#   - '+.media.example.org'
+#   - '*.video.example.org'
+#   - '203.0.113.0/24'
+#   - 'PROCESS-NAME,firefox'
+
+# ── Linux 平台 ──
+# TUN 和系统代理可独立启用，inbound 引用上方入站名。
+# proxy:
+#   tun:
+#     inbound: local-socks
+#     device: calibox0
+#     mtu: 1420  # 默认 1500，启用 IPv6 至少 1280
+#     icmp: true  # 在本地应答 Echo
+#     max-tcp-sessions: 8192  # 两项设 0 可取消对应会话上限
+#     max-udp-sessions: 2048
+#     auto-redirect: false  # Linux TCP 透明重定向
+#     strict-route: false  # 依赖 auto-route
+#     exclude-interface: []  # 如 ['ap0']，排除热点接口
+#     exclude-uid: []  # 如 [1000]
+#     exclude-uid-range: []  # 如 ['110000-119999']
+#     endpoint-independent-nat: false  # true 让 TUN 直连 IP 的 UDP 复用端口并接受第三方回包
+#     stack: mixed  # smoltcp（默认）/ mixed / system
+#     addresses: [172.19.0.1/32, 'fd00:19::1/128']
+#     auto-route: true  # 默认 false。关闭时删除 route-exclude-address，手动配置路由。
+#     routing-mark: 2022  # 自动路由时标记出站套接字，防止回环
+#     route-exclude-address: [172.31.0.0/16, 'fd31::/64']
+#   system-proxy:
+#     inbound: local-http  # GNOME 系统代理仅可引用 HTTP 或 SOCKS5 入站

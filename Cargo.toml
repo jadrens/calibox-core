@@ -1,0 +1,45 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[package]
+name = "calibox"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+calibox-route = { path = "crates/route" }
+calibox-core = { path = "crates/core" }
+anyhow = "1"
+async-trait = "0.1"
+tokio = { version = "1", features = ["full"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+calibox-group = { path = "crates/group" }
+calibox-dns = { path = "crates/dns" }
+calibox-config = { path = "crates/config" }
+calibox-webapi = { path = "crates/webapi" }
+calibox-tun = { path = "crates/tun" }
+calibox-inbound = { path = "crates/inbound" }
+calibox-outbound = { path = "crates/outbound" }
+http = "1"
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+time = { version = "0.3", features = ["formatting"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
+webpki-roots = "1"
+futures-util = "0.3"
+
+parking_lot = "0.12"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+sha2 = "0.10"
+tempfile = "3"
+zip = { version = "2.4", default-features = false, features = ["deflate"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+calibox-linux = { path = "crates/linux" }
+libc = "0.2"
+
+[dev-dependencies]
+rcgen = "0.13"
+hickory-proto = "0.24.4"

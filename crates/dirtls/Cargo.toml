@@ -1,0 +1,23 @@
+[package]
+name = "calibox-dirtls"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+tokio = { version = "1", features = ["full"] }
+calibox-core = { path = "../core" }
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+base64 = "0.22"
+rand = "0.8"
+uuid = "1"
+sha2 = "0.10"
+hmac = "0.12"
+hkdf = "0.12"
+aes = "0.8"
+ctr = "0.9"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+tracing = "0.1"
+calibox-reality = { path = "../reality" }
+bytes = "1"

@@ -1,0 +1,5 @@
+/target
+/.ai-data
+/config.yaml
+/cache
+__pycache__/

@@ -1,0 +1,62 @@
+# calibox-dns
+
+`Pool` 在 SQLite 中管理域名租约。`serve` 在同一地址和端口提供 UDP 和 TCP DNS。每个域名可按需获得一个 IPv4 和一个 IPv6，两个地址共用到期时间和一个域名配额。根程序创建一个 `Resolver`，显式监听和各入站截获的 DNS 共享同一组并发限制和租约。
+
+## 参数
+
+| `dns` 字段 | 默认值 | 语义 |
+| --- | --- | --- |
+| `enable` | `true` | 启用内置 DNS 监听、Fake-IP 分配、反查和持久化 |
+| `mode` | `fake-ip` | 目前唯一模式 |
+| `prefer` | `default` | DIRECT 解析目标时的地址优先级，可选 `ipv4`、`ipv6`、`default` |
+| `dns-hijack` | `false` | 在所有支持的入站截获进入核心的 TCP/UDP 53 查询 |
+| `listen` | `127.0.0.1:1053` | 内置 DNS 的 TCP 和 UDP 监听地址 |
+| `ipv6` | `true` | 控制 AAAA 应答、IPv6 地址池和 DIRECT 域名解析的 IPv6 候选 |
+| `fake-ip.ipv4-range` | `[198.18.0.0/15]` | A 查询的 IPv4 CIDR 数组 |
+| `fake-ip.ipv6-range` | `['2001:2::/64']` | AAAA 查询的 IPv6 CIDR 数组 |
+| `hosts.enable` | `false` | 启用内置静态域名表 |
+| `hosts.use-config` | `true` | 优先匹配 `hosts.entries` 中的域名和单个 IP 或 IP 数组 |
+| `hosts.use-system` | `false` | 从平台读取系统 hosts 和别名 |
+| `cache.algorithm` | `reject` | 满容量时支持 `reject`、`fifo`、`lru`、`lfu` |
+| `fake-ip.mode` | `random` | 新地址分配策略，支持 `random` 和 `sequential` |
+| `cache.ttl` | 60 | DNS 应答有效秒数，必须为正 |
+| `cache.retention` | 86400 | 映射保留秒数，至少等于 `cache.ttl` |
+| `cache.sliding` | `true` | 成功反查时续期，关闭时仍会在每次 DNS 应答时续期 |
+| `cache.capacity` | 65536 | 活跃域名上限，受地址空间大小进一步限制 |
+| `cache.database` | 内存 | 指定 SQLite 文件可跨重启恢复，父目录需存在且可写 |
+
+## 查询入口
+
+`dns-hijack` 开启后，根引擎在普通选路前处理 53 端口。`enable` 关闭时跳过监听和数据库，截获的 A、AAAA 通过系统解析器查询，按请求的地址族返回真实 IP，TTL 为 0。系统查询失败返回 `SERVFAIL`。目前其他记录类型返回空应答。四种组合见[配置说明](../../docs/configuration.md)。
+
+TCP 使用两字节长度前缀，可在同一连接上顺序发送多次查询。所有入口共享 128 个 DNS TCP 会话和 256 个并发查询额度。
+
+## Fake-IP 分配
+
+```yaml
+dns:
+  mode: fake-ip
+  fake-ip:
+    ipv4-range: [198.19.0.0/30, 198.18.0.0/29]
+    ipv6-range: ['2001:2::/64']
+    mode: sequential
+```
+
+每个网段保留开头两个和最后一个地址。IPv4 前缀最长 `/30`，IPv6 最长 `/126`。配置检查会拒绝重叠网段和 IPv4 映射的 IPv6 区间。显式将某一地址族的数组设为空时，对应查询返回空应答。
+
+- `random` 对该地址族的可用地址空间随机抽样。遇到占用时重新抽样，连续冲突后从随机位置查找空位。大网段按可用地址数参与抽样，内存中只保存网段边界。
+- `sequential` 按每个地址族在数组中的出现顺序分配。上例的 IPv4 依次为 `198.19.0.2`、`198.18.0.2`、`198.18.0.3`，IPv6 从 `2001:2::2` 开始。到末尾后回绕，跳过已分配和隔离中的地址。
+
+旧配置中的混合网段按地址族拆分，各族内保持原顺序。旧 SQLite 数据库会在首次启动时按原网段迁移，包括清缓存后尚在隔离期的地址。切换分配策略保留有效租约和顺序游标。关闭 `dns.ipv6` 时保留库里的 IPv6 地址，重新启用时可继续复用有效租约。原 IPv4 单栈库可首次增加 IPv6 地址段。更换已有地址段或族内顺序时需使用匹配的数据库。
+
+## Fake-IP 生命周期
+
+1. 收到已配置地址族的 IN A 或 AAAA 查询时，将域名转成小写并去除末尾的点。先检查已启用的 hosts，命中时返回同族真实地址，跳过租约分配。其他记录类型返回空应答。
+2. 在同一事务中清除到期租约、查找已有域名、按需分配对应地址族并续期。达到容量仍可复用已有域名。新域名按缓存策略拒绝或淘汰，淘汰与清缓存使用相同的地址隔离机制。分配失败时回滚淘汰。请求的地址族耗尽或存储失败时返回 `SERVFAIL`。
+3. 每个 TCP 新连接或 UDP 新会话通过 `restore` 反查。池外地址和普通域名原样传递。池内缺少有效租约就报错，含 IPv4 映射的 IPv6 地址。
+4. `POST /cache/fakeip/flush` 立即解除域名绑定，旧地址保留到原到期时间。小地址池在清空后可能暂时耗尽。过期后地址可复用，请按客户端实际缓存周期设置 `cache.retention`。
+5. 内存模式重启会丢失全部映射和隔离记录。客户端会跨重启缓存地址时配置 `cache.database`。文件中含域名，存放在私有可写目录。更换网段需改用对应的数据库，启动时会校验地址范围。
+
+## 验证
+
+`cargo test -p calibox-dns` 覆盖同名并发、双栈、过期、清缓存隔离、容量与重启恢复。`cargo test -p calibox --test contract` 通过真实监听端口验证两种 DNS 传输和切换策略组后的目标域名。

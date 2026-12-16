@@ -1,0 +1,28 @@
+# calibox-reality
+
+REALITY 客户端与服务端的 TLS 1.3 记录层和握手，改编自 shoes 0.3.2（见 [LICENSE](LICENSE)）。
+
+## 密钥交换
+
+- `RealityClientConnection::new(config)` 在 `supported_groups` 和 `key_share` 中先发 X25519MLKEM768（0x11ec），再发 X25519（0x001d）。两个份额使用同一个 X25519 密钥，REALITY 认证由普通 X25519 份额派生，与 xtls/reality 的选择一致。
+- `RealityClientConnection::with_hybrid(config, false)` 只发 X25519，用于旧版服务端。
+- 服务端选中 0x11ec 时，握手密钥为 ML-KEM-768 共享密钥后接 X25519 共享密钥（64 字节）；选中 0x001d 时为 32 字节。服务端选中未提供的组会报错。
+- `RealityServerConnection` 接受两种份额。两者都有时用普通 X25519 做认证，TLS 密钥交换优先用混合组；只有混合份额时用其中的 X25519 部分认证。
+- ML-KEM 来自 `aws-lc-rs`，没有新增依赖。
+
+## 原地升级（第二阶段）
+
+`in_place::InPlace::new(shared, salt, masked_record)` 按 fork 的 `ech_in_place_tls13.go` 派生 UpgradeTag、认证密钥和 Vision ID；`matches(record)` 判断一条 ServerHello 记录是否带标签。
+
+- `RealityServerConnection::in_place(masked, ephemeral_pub, keys)`：对掩码 ClientHello 直接生成 ServerHello（随机数前 16 字节为标签，回显 session ID，取客户端第一个 0x1301–0x1303 套件和第一个 0x11ec/0x001d 份额组）、ChangeCipherSpec 和一条填充到 2400–4200 字节的加密握手记录。混合组的 ML-KEM 密文是随机填充，握手密钥由 `X25519(服务端临时, 掩码临时) || 掩码共享密钥` 派生，长度等于套件哈希长度。
+- `RealityClientConnection::in_place(masked, ephemeral_priv, keys)`：从等待 ServerHello 开始，要求标签匹配和 session ID 回显，其余证书 HMAC、CertificateVerify、Finished 校验与普通 REALITY 相同。
+
+## 指纹（第二阶段）
+
+`RealityClientConnection::with_fingerprint(config, hybrid, Some(Fingerprint::Chrome | Fingerprint::Firefox))` 按 uTLS `HelloChrome_133` / `HelloFirefox_148` 生成 ClientHello：套件表、扩展集合与顺序（Chrome 除首尾 GREASE 外随机排列）、GREASE、GREASE ECH、Firefox 的 P-256 份额，首条记录版本为 0x0301。`Fingerprint::parse` 只接受 `chrome` 和 `firefox`。
+
+## 测试
+
+`cargo test -p calibox-reality`：73 项。`hybrid_tests` 4 项；`in_place_tests` 4 项（3 种套件 × 2 种份额组的握手与 ServerHello 字段、密钥对共享密钥/盐/ClientHello 的绑定、HRR/截断/改 session ID/改份额/改密文/错误 Finished 的拒绝、不可用的 ClientHello）；`fingerprint_tests` 5 项（两种布局逐字段、关闭混合组、与服务端及原地升级握手、不支持的名称）。
+
+未与 Go 实现的 xtls/reality 实测互通。

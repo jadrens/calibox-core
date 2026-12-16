@@ -1,0 +1,19 @@
+[package]
+name = "calibox-route"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+mlua = { version = "0.11", features = ["luajit", "vendored", "send"] }
+anyhow = "1"
+ipnet = "2"
+maxminddb = "0.26"
+prost = "0.14"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_yaml_ng = "0.10"
+
+[dev-dependencies]
+maxminddb-writer = "0.1.4"
+serde_json = "1"
+tempfile = "3"
