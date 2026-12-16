@@ -296,3 +296,10 @@ x86-64 双跳吞吐第一轮，16384 个 UDP 包中 32 个未在本批 50 ms 内
 - `fix/vless-encryption-integration` 基于 `872679a` 合并 `c78a6c8`（合并提交 `357bf42`），仅 `crates/dirtls/README.md` 发生非冲突自动合并，核对差异无异常。
 - 快检命令（Linux Rust 1.100.0）：`git diff --check 872679a..HEAD` 通过；`cargo fmt -p calibox-dirtls -- --check` 与 `cargo fmt --all -- --check` 通过；`cargo test -p calibox-dirtls --locked encryption_tests` 6 项通过（0.17s）；`cargo test -p calibox-dirtls --locked mlkem_seed` 1 项通过（0.02s）。
 - 局限：按快速验证要求未执行全工作区测试、clippy、Xray-core/mihomo 跨实现实测，亦未拓展协议行为；待主会话复核并同步到主线及远端。
+
+## 2026-12-16 · XUDP 复用模式集成验证
+
+- `fix/xudp-reuse-integration` 基于 `71b66e7` 合并 `9f8f009`，`crates/dirtls/src/config.rs` 与 `docs/configuration.md` 冲突按双方保留解决。
+- 快检命令（Linux Rust 1.100.0）：`cargo fmt -p calibox-dirtls -- --check` 通过；`git diff --cached --check` 通过；`cargo test -p calibox-dirtls --locked xudp` 12 项通过（1.82s）；`cargo test -p calibox-dirtls --locked encryption_tests` 6 项通过（0.18s）。
+- 回归有效性：临时让 `Session`/`MultiSession` 的 `Drop` 不回收时，两个取消用例和 source 复用用例失败；临时把入站投递改回 `send().await` 时，洪泛用例 3 次均超时 20 秒失败，恢复后 3 次通过。
+- 局限：未跑全工作区测试、clippy、`calibox-reality`、Xray-core/mihomo 跨实现联调；`establish_udp` 15 秒超时与 Fullcone 入站组合只在 dirtls 单元层模拟，未经真实进程验证。source 模式域名与同族 IP 目的地并存时的回包归属是按端口的启发式。

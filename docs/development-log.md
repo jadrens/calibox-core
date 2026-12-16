@@ -159,3 +159,9 @@ TUN 使用逻辑入站名交付 TCP/UDP 流量，53 端口也交给根引擎。H
 
 - 在独立集成候选分支 `fix/vless-encryption-integration` 上将 `feat/vless-encryption`（`c78a6c8`）合并到 `main`（`872679a`），合并提交为 `357bf42`，保留双方提交历史，无冲突自动合并。
 - `crates/dirtls` 接入 Xray v26 的 VLESS 后量子加密（`mlkem768x25519plus`）出站 `encryption` 与入站 `decryption`，涵盖 `native`/`xorpub`/`random`、`1rtt`/`0rtt`、服务端票据 TTL、自定义 padding、X25519/ML-KEM-768 密钥链与 FIPS 203 seed 展开；启用加密时跳过 dirtls 原始拼接与 Linux 内核直通 `splice(2)`。详见 [dirtls README](../crates/dirtls/README.md) 与 [集成日志](../.agent/logs/20261216-devin-81319dab-vless-encryption-integration.md)。
+
+## 2026-12-16 · XUDP 复用模式审核与集成
+
+- 在 `fix/xudp-reuse-integration` 上把 `feat/xudp-reuse-mode`（`9f8f009`）合并到含 VLESS 加密的 `main`（`71b66e7`），保留双方历史。VLESS 出站新增 `xudp-reuse-mode`（`source` 默认、`multi-session`）和 `xudp-max-sessions`（`1..=65535`，默认 `16`），字段见[配置说明](configuration.md)。
+- 集成时修复四处：`associate` 被取消时回收预先登记的回包队列、会话槽位和 Global ID；New 帧发出后被取消仍补发 End；source 模式下第三方 IP 回包优先归同地址族 IP 目的地，域名会话只接收目的端口一致的回包；入站 XUDP 对每会话队列改为非阻塞投递，避免一个会话拖住同隧道其他会话。
+- source 模式的回包帧不带域名，域名与同族 IP 目的地并存时按端口归属，属于启发式。需要严格归属时使用 `multi-session`。详见[集成日志](../.agent/logs/20261216-devin-d5e31092-xudp-reuse-integration.md)。
