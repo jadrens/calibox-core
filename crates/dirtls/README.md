@@ -24,7 +24,7 @@ security:
 - 入站可填 `short-id` 或 `short-ids`。每个 ID 为偶数个十六进制字符，上限 16。REALITY 的 `max-time-diff` 以毫秒计，默认 60000，时间戳精度为秒。
 - `vision-seed` 可省略，仅适用于包含 Vision 的安全类型。`packets` 上限 64，`regular-min`、`regular-max`、`long-min`、`long-max` 上限 2048 字节，`delay-min-ms`、`delay-max-ms` 和 `interval-ms` 上限 100 毫秒。`scheme` 支持从零开始的包索引、固定长度或长度区间及 `stop`。禁止将 `vision-seed` 直接放在节点或用户顶层。
 - 出站可填 `support-x25519mlkem768`（布尔，默认 `true`）：REALITY ClientHello 先发 X25519MLKEM768 再发 X25519，REALITY 认证使用普通 X25519。仅在对端早于该密钥交换的 REALITY 版本时设为 `false`。
-- 出站可填 `client-fingerprint`：`chrome` 或 `firefox`，默认不设。该选项控制回落时新建的 REALITY ClientHello，拼接和原地升级使用应用的 ClientHello。
+- 出站可填 `client-fingerprint`：仅支持 `chrome`（Chrome 155），省略时默认使用 `chrome`。该选项控制回落时新建的 REALITY ClientHello，拼接和原地升级使用应用的 ClientHello。
 - 出站可填 `xudp-reuse-mode`：`source`（默认）或 `multi-session`。开启 `multi-session` 时可填 `xudp-max-sessions`（`1..=65535`，默认 `16`）限定单条底层 VLESS Mux 隧道复用的最大并发会话数；`source` 模式下不允许设置 `xudp-max-sessions`。
 - 入站与出站分别设置 `tfo`，默认关闭。Linux、Android 可启用，内核需要支持对应方向。启用时监听套接字设置 `TCP_FASTOPEN`，拨号在出站标记和 VPN 保护后设置 `TCP_FASTOPEN_CONNECT`。系统调用失败时返回错误。
 

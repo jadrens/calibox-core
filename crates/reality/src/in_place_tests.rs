@@ -1,9 +1,12 @@
 //! In-place REALITY upgrade between the Rust client and server.
 use crate::{
-    RealityClientConfig, RealityClientConnection, RealityServerConnection,
+    RealityClientConnection, RealityServerConnection,
+    common::CONTENT_TYPE_HANDSHAKE,
     in_place::InPlace,
+    reality_tls13_messages::{DEFAULT_ALPN_PROTOCOLS, construct_client_hello, write_record_header},
     reality_util::{extract_server_cipher_suite, extract_server_key_share, x25519},
 };
+use aws_lc_rs::kem;
 use std::io::{Read, Write};
 
 const BASE: [u8; 32] = {
@@ -14,18 +17,27 @@ const BASE: [u8; 32] = {
 
 /// A ClientHello record offering `suite` and either key share order.
 fn hello(suite: u16, hybrid: bool) -> Vec<u8> {
-    let mut client = RealityClientConnection::with_hybrid(
-        RealityClientConfig {
-            public_key: [9; 32],
-            short_id: [0; 8],
-            server_name: "cover.example".into(),
-            cipher_suites: vec![crate::reality_cipher_suite::CipherSuite::from_id(suite).unwrap()],
-        },
-        hybrid,
+    let public = x25519(&[7; 32], &BASE).unwrap();
+    let mlkem_public = hybrid.then(|| {
+        kem::DecapsulationKey::generate(&kem::ML_KEM_768)
+            .unwrap()
+            .encapsulation_key()
+            .unwrap()
+            .key_bytes()
+            .unwrap()
+    });
+    let client_hello = construct_client_hello(
+        &[1; 32],
+        &[2; 32],
+        &public,
+        "cover.example",
+        &[suite],
+        DEFAULT_ALPN_PROTOCOLS,
+        mlkem_public.as_ref().map(|bytes| bytes.as_ref()),
     )
     .unwrap();
-    let mut out = Vec::new();
-    client.write_tls(&mut out).unwrap();
+    let mut out = write_record_header(CONTENT_TYPE_HANDSHAKE, client_hello.len() as u16);
+    out.extend_from_slice(&client_hello);
     out
 }
 

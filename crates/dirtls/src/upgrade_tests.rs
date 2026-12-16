@@ -52,6 +52,8 @@ struct Outcome {
     answer: Vec<u8>,
     /// Bytes the proxy server wrote to the outbound, per connection.
     wire: Vec<Vec<u8>>,
+    /// Bytes the outbound wrote to the proxy server, per connection.
+    client_wire: Vec<Vec<u8>>,
     opened: usize,
     /// TCP connections and ClientHellos the origin received.
     origin: usize,
@@ -143,7 +145,9 @@ async fn flows(
     let address = inbound.local_addr()?;
     tokio::spawn(server.serve(inbound, "in".into(), route.clone()));
     let wire = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let client_wire = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
     let tap = wire.clone();
+    let client_tap = client_wire.clone();
     tokio::spawn(async move {
         loop {
             let (client, _) = front.accept().await?;
@@ -151,15 +155,30 @@ async fn flows(
             let index = {
                 let mut wire = tap.lock().unwrap();
                 wire.push(Vec::new());
+                client_tap.lock().unwrap().push(Vec::new());
                 wire.len() - 1
             };
             let tap = tap.clone();
+            let client_tap = client_tap.clone();
             tokio::spawn(async move {
                 let (mut client_read, mut client_write) = client.into_split();
                 let (mut server_read, mut server_write) = server.into_split();
-                tokio::spawn(
-                    async move { tokio::io::copy(&mut client_read, &mut server_write).await },
-                );
+                tokio::spawn(async move {
+                    let mut data = [0; 4096];
+                    loop {
+                        let n = client_read.read(&mut data).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        {
+                            let mut tap = client_tap.lock().unwrap();
+                            tap[index].extend_from_slice(&data[..n]);
+                        }
+                        if server_write.write_all(&data[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
                 let mut data = [0; 4096];
                 loop {
                     let n = server_read.read(&mut data).await.unwrap_or(0);
@@ -207,12 +226,14 @@ async fn flows(
         }
     }
     let wire = wire.lock().unwrap().clone();
+    let client_wire = client_wire.lock().unwrap().clone();
     if corrupt {
         assert_eq!(dialer.opened.load(Ordering::SeqCst), 2);
     }
     Ok(Outcome {
         answer: got,
         wire,
+        client_wire,
         opened: route.opened.load(Ordering::SeqCst),
         origin: origin_seen.load(Ordering::SeqCst),
         target: target_seen.load(Ordering::SeqCst),
@@ -221,6 +242,26 @@ async fn flows(
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn client_hello_extensions(record: &[u8]) -> Vec<(u16, Vec<u8>)> {
+    assert_eq!(record[..3], [22, 3, 1]);
+    let record_len = u16::from_be_bytes([record[3], record[4]]) as usize;
+    let hello = &record[5..5 + record_len];
+    let mut at = 39 + hello[38] as usize;
+    let suites_len = u16::from_be_bytes([hello[at], hello[at + 1]]) as usize;
+    at += 2 + suites_len;
+    at += 1 + hello[at] as usize;
+    let exts_len = u16::from_be_bytes([hello[at], hello[at + 1]]) as usize;
+    let mut data = &hello[at + 2..at + 2 + exts_len];
+    let mut extensions = Vec::new();
+    while !data.is_empty() {
+        let kind = u16::from_be_bytes([data[0], data[1]]);
+        let len = u16::from_be_bytes([data[2], data[3]]) as usize;
+        extensions.push((kind, data[4..4 + len].to_vec()));
+        data = &data[4 + len..];
+    }
+    extensions
 }
 
 #[tokio::test]
@@ -294,14 +335,23 @@ async fn repeated_flows_keep_upgrading_in_place() -> Result<()> {
 async fn damaged_upgrade_falls_back_to_a_new_reality_connection() -> Result<()> {
     let mut answer = server_hello(0xc02f, false);
     answer.extend(b"certificate and the rest");
-    // The redial uses the minimal hello or a browser's.
-    for fingerprint in [None, Some("chrome"), Some("firefox")] {
+    // The redial always uses Chrome 155, even when client-fingerprint is omitted.
+    for fingerprint in [None, Some("chrome")] {
         let outcome = flow(answer.clone(), true, fingerprint).await?;
         // The application still gets the origin's answer, over a second
         // connection that starts with the REALITY target's ServerHello.
         assert!(outcome.answer == answer);
         assert_eq!((outcome.wire.len(), outcome.opened), (2, 2));
         assert_eq!((outcome.origin, outcome.target), (2, 1));
+        assert_eq!(outcome.client_wire.len(), 2);
+        let exts = client_hello_extensions(&outcome.client_wire[1]);
+        assert!(
+            exts.iter()
+                .any(|(kind, body)| *kind == 0xca34 && body.len() == 186)
+        );
+        assert!(exts.iter().any(|(kind, _)| *kind == 0xfe0d));
+        let sigs = &exts.iter().find(|(kind, _)| *kind == 13).unwrap().1;
+        assert!(contains(&sigs[2..], &[0x09, 0x04, 0x09, 0x05, 0x09, 0x06]));
         assert!(!contains(&outcome.wire[1], b"certificate and the rest"));
     }
     Ok(())
@@ -345,8 +395,18 @@ fn both_ends_derive_the_same_upgrade_keys() -> Result<()> {
 
 #[test]
 fn unsupported_fingerprints_are_refused_at_load() {
+    assert!(sample(1, "127.0.0.1:1", None).is_ok());
     assert!(sample(1, "127.0.0.1:1", Some("chrome")).is_ok());
-    for name in ["safari", "random", ""] {
-        assert!(sample(1, "127.0.0.1:1", Some(name)).is_err());
+    for name in [
+        "firefox",
+        "safari",
+        "ios",
+        "edge",
+        "random",
+        "randomized",
+        "Chrome",
+        "",
+    ] {
+        assert!(sample(1, "127.0.0.1:1", Some(name)).is_err(), "{name}");
     }
 }
