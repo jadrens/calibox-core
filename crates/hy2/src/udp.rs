@@ -3,7 +3,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU16, AtomicU32, Ordering},
     },
     time::Instant,
 };
@@ -152,14 +152,25 @@ enum Route {
     Single(mpsc::Sender<Reply>),
     /// Numeric targets of one local endpoint. The server keeps one socket per
     /// session, so sharing it is what gives the endpoint a stable mapping.
-    Shared(HashMap<SocketAddr, mpsc::Sender<Reply>>),
+    /// The peer reassembles fragments by session and packet ID, so the flows
+    /// of a shared session draw their IDs from one counter.
+    Shared(HashMap<SocketAddr, mpsc::Sender<Reply>>, Arc<AtomicU16>),
+}
+
+fn next_packet_id(ids: &AtomicU16) -> u16 {
+    loop {
+        let id = ids.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        if id != 0 {
+            return id;
+        }
+    }
 }
 
 impl Route {
     fn sender(&self, address: &str) -> Option<&mpsc::Sender<Reply>> {
         match self {
             Self::Single(tx) => Some(tx),
-            Self::Shared(peers) => {
+            Self::Shared(peers, _) => {
                 let sender = address.parse::<SocketAddr>().ok()?;
                 // An unsolicited sender goes to the same owner the DIRECT
                 // full-cone table picks: the smallest target of that family.
@@ -182,6 +193,51 @@ struct Table {
     sessions: HashMap<u32, Route>,
     sources: HashMap<Source, u32>,
     associations: usize,
+}
+
+impl Table {
+    fn attach(
+        &mut self,
+        next_session: &AtomicU32,
+        target: Option<SocketAddr>,
+        source: Source,
+        tx: mpsc::Sender<Reply>,
+    ) -> Result<(u32, Option<Source>, Arc<AtomicU16>)> {
+        let joined = target.and_then(|target| {
+            let session = *self.sources.get(&source)?;
+            match self.sessions.get_mut(&session)? {
+                Route::Shared(peers, ids) if !peers.contains_key(&target) => {
+                    peers.insert(target, tx.clone());
+                    Some((session, ids.clone()))
+                }
+                _ => None,
+            }
+        });
+        if let Some((session, ids)) = joined {
+            return Ok((session, Some(source), ids));
+        }
+        let session = next_session.fetch_add(1, Ordering::Relaxed);
+        ensure!(
+            !self.sessions.contains_key(&session),
+            "HY2 UDP session busy"
+        );
+        let ids = Arc::<AtomicU16>::default();
+        // A domain target, or a second flow to a target the shared
+        // session already has, keeps a session of its own.
+        match target {
+            Some(target) if !self.sources.contains_key(&source) => {
+                let peers = HashMap::from([(target, tx)]);
+                self.sessions
+                    .insert(session, Route::Shared(peers, ids.clone()));
+                self.sources.insert(source.clone(), session);
+                Ok((session, Some(source), ids))
+            }
+            _ => {
+                self.sessions.insert(session, Route::Single(tx));
+                Ok((session, None, ids))
+            }
+        }
+    }
 }
 
 type Pending = Mutex<Table>;
@@ -231,41 +287,7 @@ impl Client {
             table.associations < MAX_ASSOCIATIONS,
             "HY2 UDP session limit reached"
         );
-        let joined = target.and_then(|target| {
-            let session = *table.sources.get(&source)?;
-            match table.sessions.get_mut(&session)? {
-                Route::Shared(peers) if !peers.contains_key(&target) => {
-                    peers.insert(target, tx.clone());
-                    Some(session)
-                }
-                _ => None,
-            }
-        });
-        let (session, shared) = match joined {
-            Some(session) => (session, Some(source)),
-            None => {
-                let session = self.next_session.fetch_add(1, Ordering::Relaxed);
-                ensure!(
-                    !table.sessions.contains_key(&session),
-                    "HY2 UDP session busy"
-                );
-                // A domain target, or a second flow to a target the shared
-                // session already has, keeps a session of its own.
-                match target {
-                    Some(target) if !table.sources.contains_key(&source) => {
-                        table
-                            .sessions
-                            .insert(session, Route::Shared(HashMap::from([(target, tx)])));
-                        table.sources.insert(source.clone(), session);
-                        (session, Some(source))
-                    }
-                    _ => {
-                        table.sessions.insert(session, Route::Single(tx));
-                        (session, None)
-                    }
-                }
-            }
-        };
+        let (session, shared, packet_ids) = table.attach(&self.next_session, target, source, tx)?;
         table.associations += 1;
         Ok(Box::new(Association {
             _owner: owner,
@@ -277,7 +299,7 @@ impl Client {
             shared,
             reply_peer: None,
             rx,
-            packet_id: 0,
+            packet_ids,
         }))
     }
 }
@@ -293,7 +315,7 @@ struct Association {
     shared: Option<Source>,
     reply_peer: Option<SocketAddr>,
     rx: mpsc::Receiver<Reply>,
-    packet_id: u16,
+    packet_ids: Arc<AtomicU16>,
 }
 
 impl Drop for Association {
@@ -304,7 +326,7 @@ impl Drop for Association {
             table.sessions.remove(&self.session);
             return;
         };
-        if let Some(Route::Shared(peers)) = table.sessions.get_mut(&self.session) {
+        if let Some(Route::Shared(peers, _)) = table.sessions.get_mut(&self.session) {
             peers.remove(&target);
             if !peers.is_empty() {
                 return;
@@ -320,13 +342,12 @@ impl Drop for Association {
 #[async_trait::async_trait]
 impl calibox_transport::udp::Datagram for Association {
     async fn send(&mut self, payload: Vec<u8>) -> Result<()> {
-        self.packet_id = self.packet_id.wrapping_add(1).max(1);
         Packet {
             session: self.session,
             address: self.address.clone(),
             payload,
         }
-        .send(&self.conn, self.packet_id)
+        .send(&self.conn, next_packet_id(&self.packet_ids))
         .await
     }
 
@@ -357,6 +378,44 @@ impl calibox_transport::udp::Datagram for Association {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flows_sharing_a_session_share_packet_ids() -> Result<()> {
+        let mut table = Table::default();
+        let next = AtomicU32::new(1);
+        let source = |port| {
+            (
+                "in".to_owned(),
+                None,
+                SocketAddr::from(([192, 0, 2, 1], port)),
+            )
+        };
+        let target = |port| Some(SocketAddr::from(([198, 51, 100, 1], port)));
+        let tx = || mpsc::channel(1).0;
+
+        let (first, _, a) = table.attach(&next, target(1), source(1), tx())?;
+        let (second, _, b) = table.attach(&next, target(2), source(1), tx())?;
+        assert_eq!(first, second);
+        assert_eq!(
+            [next_packet_id(&a), next_packet_id(&b), next_packet_id(&a)],
+            [1, 2, 3]
+        );
+
+        // Separate sessions number their packets independently.
+        for (target, source) in [
+            (target(1), source(1)),
+            (target(1), source(2)),
+            (None, source(1)),
+        ] {
+            let (session, _, ids) = table.attach(&next, target, source, tx())?;
+            assert_ne!(session, first);
+            assert_eq!(next_packet_id(&ids), 1);
+        }
+
+        a.store(u16::MAX, Ordering::Relaxed);
+        assert_eq!(next_packet_id(&b), 1);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn reassembles_out_of_order_and_discards_duplicates() -> Result<()> {
