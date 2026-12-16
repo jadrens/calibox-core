@@ -344,3 +344,10 @@ x86-64 双跳吞吐第一轮，16384 个 UDP 包中 32 个未在本批 50 ms 内
 - 新增 `dialer::tests::wrapper_forwards_raw_relay_and_pins_one_graph_entry`：经 `Dialers::handler` 包装发起直通，切换该节点拨号代理后，新连接被交还且没有新的上游连接，旧连接保持原条目不受影响；中止任务后上游与应用侧都读到 EOF。
 - 快检命令（Linux）：`cargo fmt --all -- --check` 通过；`cargo test --lib dialer` 3/3；`cargo test --test splice --test dialer` 各 1/1；`cargo test -p calibox-dirtls client_direct` 3/3，`upgrade` 14/14；`cargo clippy --all-targets` 仅余未改动的 `crates/dirtls/src/hello.rs:148` 既有提示；`cargo check --target x86_64-pc-windows-gnu` 通过。
 - 局限：未跑全工作区测试。真实入口测试的上游是只接受连接的监听器，没有覆盖经引擎的 TLS 1.3 拼接成功、字节计数与半关闭，这三项仍只由直接构造出站的回环测试覆盖。TPROXY 与 TUN `auto-redirect` 入口未实测，它们与 SOCKS5 共用 `Engine::relay_tcp`。
+
+## 2026-12-16 · 联合集成复验（Linux Rust 1.96）
+
+- 原 HY2 解析器由进程全局变量持有，多个引擎会覆盖彼此的配置。改成逐引擎注入。真实 CLI 在四种 DNS enable / hijack 组合下均能展示代理 DNS，DoH 私有路径被过滤。并行多实例的释放依据对象所有权检查，未做多实例压力测试。
+- HY2 分片重组键为 `(session, packet_id)`。同一 session 的不同目标从同一个计数器取号，新增测试覆盖交替取号、独立会话与回绕。未注入丢包或乱序复现原冲突。
+- `a9070e6` 运行 `cargo test --offline --locked -j 6 -p calibox-core -p calibox-hy2 -p calibox-transport -p calibox-dirtls --lib --test contract --test splice --test dialer --test sniffer --test protocol --test loopback`，166 项全部通过。`cargo fmt --all --check` 和 `git diff --check` 通过。
+- 同一真实 CLI 回环从 mixed 入口发 SOCKS5 请求，按 HTTP Host 嗅探命中 DIRECT，传输双向各 65536 字节和 42 字节前缀、4 字节半关闭尾包。脚本初版只读一次，TCP 分段时仅取到 8192 字节，改为循环读满。加入客户端 splice 前后，`strace` 观测到返回正字节数的 splice 调用分别为 0 和 6。两次面板计量均为上传 65578、下载 65540，按连接 ID 关闭后两端 EOF，连接表为空。

@@ -203,3 +203,9 @@ TUN 使用逻辑入站名交付 TCP/UDP 流量，53 端口也交给根引擎。H
 - 入口接线：`Engine::build` 给每个自定义节点登记的是 `Dialers::handler` 返回的包装，原分支的包装只转发 `connect` 与 `associate`，`relay_direct_tcp` 落入 trait 默认实现并原样交还套接字，`dirtls` 客户端直通在真实入口从未生效。`src/dialer.rs` 的包装现在转发 `relay_direct_tcp`：进入时取一次图条目并持有到转发结束，切换拨号代理只影响之后的连接。带 `dialer-proxy` 的节点不做任何读写就交还套接字，引擎随后按当时的图走普通 `connect`。
 - 建连时限：`dirtls` 直通路径的首次拨号加 15 秒上限，与引擎普通路径一致。引擎无法在外层限时，否则会连同整个转发一起截断。
 - 调试输出：`relay_direct_tcp` 接管套接字时输出 `dirtls client raw TCP relay`，用于确认真实入口走到直通路径。详见[集成日志](../.agent/logs/20261216-devin-af3a83f9-splice-integration.md)。
+
+## 2026-12-16 · HY2 与客户端 TCP splice 联合集成
+
+- `ca37525` 将 HY2 直拨域名的解析器从发布时设置的进程全局变量移到每个引擎的 `Dialers`。重建拨号图时复用所属引擎的解析器，回滚时恢复原图，停止后由最后一个持有者释放。`GET /configs` 的 `dns.proxy-server-nameserver` 与其他上游共用脱敏逻辑。
+- `cb5c77d` 让同一个 HY2 UDP 会话内的不同目标共用分片序号计数器。服务端已有连接级计数器。`fd05c33` 合并这两项修复。
+- `a9070e6` 合入 `4dddae2`，保留拨号包装的 TCP 直通与 HY2 域名解析。新增的包装测试显式使用系统解析器。
