@@ -1075,6 +1075,49 @@ async fn udp_fullcone_shares_endpoint_and_preserves_third_party_reply_peer() -> 
         b"unsolicited-c"
     );
     assert_eq!(assoc.reply_peer(), Some(addr_c));
+
+    // A second target of the same local endpoint keeps the server-side mapping.
+    let local = |source: u16, target: SocketAddr| Flow {
+        user: None,
+        inbound: "client".into(),
+        source: SocketAddr::from(([192, 0, 2, 42], source)),
+        host: target.ip().to_string(),
+        port: target.port(),
+    };
+    let mut second = outbound
+        .associate(local(5555, addr_c))
+        .await?
+        .context("missing UDP association")?;
+    second.send(b"ping-c".to_vec()).await?;
+    let (n, from) = timeout(Duration::from_secs(3), peer_c.recv_from(&mut buf)).await??;
+    assert_eq!((&buf[..n], from), (&b"ping-c"[..], external));
+    peer_c.send_to(b"reply-c", external).await?;
+    assert_eq!(
+        timeout(Duration::from_secs(3), second.recv()).await??,
+        b"reply-c"
+    );
+    assert_eq!(second.reply_peer(), Some(addr_c));
+    peer_a.send_to(b"again-a", external).await?;
+    assert_eq!(
+        timeout(Duration::from_secs(3), assoc.recv()).await??,
+        b"again-a"
+    );
+
+    // Another local endpoint gets a mapping of its own.
+    let mut other = outbound
+        .associate(local(5556, addr_a))
+        .await?
+        .context("missing UDP association")?;
+    other.send(b"other".to_vec()).await?;
+    let (n, from) = timeout(Duration::from_secs(3), peer_a.recv_from(&mut buf)).await??;
+    assert_eq!(&buf[..n], b"other");
+    assert_ne!(from, external);
+
+    // The shared session survives its first flow.
+    drop(assoc);
+    second.send(b"still-c".to_vec()).await?;
+    let (n, from) = timeout(Duration::from_secs(3), peer_c.recv_from(&mut buf)).await??;
+    assert_eq!((&buf[..n], from), (&b"still-c"[..], external));
     Ok(())
 }
 

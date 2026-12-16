@@ -65,7 +65,7 @@ impl Outbound {
 
 ## 入站和 QUIC 参数
 
-`version` 省略或为 2。入站可用非空 `users` 数组代替 `password`，每项填写 `auth`，认证值必须唯一。`udp-idle-timeout` 控制入站 UDP 会话，0 或省略使用 60 秒，显式值为 2–600 秒。出站复用 QUIC 连接，UDP 支持 Fullcone：出站通过 `Datagram::reply_peer()` 保留服务端回包中的真实来源地址（按地址族校验，域名目标返回 `None` 以保留 Fake-IP 映射）；入站按 HY2 `session` 复用 `Handler::udp_endpoint` 共享 Fullcone 套接字，支持同会话向多目标发包并回传第三方来包。出站拨号域名通过 `calibox_transport::net::resolve_host` 走内置 DNS（优先 `dns.proxy-server-nameserver`，未设时回退 `dns.nameserver` / `dns.default-nameserver` / 系统解析器），避免 TUN 模式下 DNS 回环。
+`version` 省略或为 2。入站可用非空 `users` 数组代替 `password`，每项填写 `auth`，认证值必须唯一。`udp-idle-timeout` 控制入站 UDP 会话，0 或省略使用 60 秒，显式值为 2–600 秒。出站复用 QUIC 连接，UDP 支持 Fullcone：出站通过 `Datagram::reply_peer()` 保留服务端回包中的真实来源地址（按地址族校验，域名目标返回 `None` 以保留 Fake-IP 映射）；同一本地端点（入站名、账号、来源地址相同）发往数字 IP 目标的流共用一个 HY2 `session`，在服务端保持同一外部映射，第三方来包交给同族最小目标的流；域名目标，以及同一端点到同一目标的重复流，各用独立会话。入站按 HY2 `session` 复用 `Handler::udp_endpoint` 共享 Fullcone 套接字，支持同会话向多目标发包并回传第三方来包。出站拨号域名通过 `calibox_transport::net::resolve_host` 走内置 DNS（优先 `dns.proxy-server-nameserver`，未设时回退 `dns.nameserver` / `dns.default-nameserver` / 系统解析器），避免 TUN 模式下 DNS 回环。
 
 入站也可使用 `tls.certificates`，目前接受一组证书与私钥。`certificate-file` 和 `key-file` 指向 PEM 文件，`certificate` 和 `key` 各自接受 PEM 文本行数组。每项材料只选一种来源。
 

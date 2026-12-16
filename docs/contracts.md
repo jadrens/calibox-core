@@ -54,7 +54,7 @@ Linux 的 `Handler::direct_tcp` 默认拒绝内核复制。引擎仅在统计包
 
 SS 和 SS2022 由 `calibox-ss` 按客户端地址、可选会话 ID 和目标地址维护 UDP 会话，复用 `Handler::associate`。SS2022 另对数据包序号维护重放窗口。
 
-TUN、SOCKS5 和 HY2 入口使用 `udp::Sessions`。TUN 以端点对为键，SOCKS5 以控制连接内的客户端地址和目标头为键，HY2 以 QUIC 连接内的会话 ID 和目标为键。每个会话排队 32 个数据报，表内共享 256 个回包槽。满载时丢弃超额输入。建连和发送限制 15 秒，默认空闲 60 秒释放，HY2 入站可覆盖。入口结束会取消其全部中继任务。每个 SOCKS5 控制连接最多 64 个会话，每个 HY2 入站连接和每张 TUN 会话表最多 256 个。
+TUN、SOCKS5 和 HY2 入口使用 `udp::Sessions`。TUN 以端点对为键，SOCKS5 以控制连接内的客户端地址和目标头为键，HY2 以 QUIC 连接内的会话 ID 和目标为键。HY2 出站把同一 `Flow` 的 `inbound`、`user`、`source` 下发往数字 IP 目标的关联并入一个会话 ID，入站再按该 ID 调用 `Handler::udp_endpoint`。每个会话排队 32 个数据报，表内共享 256 个回包槽。满载时丢弃超额输入。建连和发送限制 15 秒，默认空闲 60 秒释放，HY2 入站可覆盖。入口结束会取消其全部中继任务。每个 SOCKS5 控制连接最多 64 个会话，每个 HY2 入站连接和每张 TUN 会话表最多 256 个。
 
 ## Linux 自动路由
 

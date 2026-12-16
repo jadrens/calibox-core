@@ -190,3 +190,9 @@ TUN 使用逻辑入站名交付 TCP/UDP 流量，53 端口也交给根引擎。H
 - `Server::new` 按主线结构并入 `mldsa65-seed`、`min-client-ver`、`max-client-ver`，域名校验改用分支的逐项校验（拒绝 IP 与非法主机名）；`RealityServerConfig` 在身份建立后构造，默认 `dest` 为首项规范化域名。
 - 适用路径：ML-DSA-65 签名/校验与版本上下限只作用于普通 REALITY 握手（含升级失败后的重拨，以及启用 VLESS 加密时的全部连接）；ECH 拼接与原地升级由 `splice-secret` 认证，不受约束。版本不符的连接进入主线的透明回落。出站固定上报 `1.8.0`。
 - 测试夹具：`sample_with_fallback` 与新的 `sample_with(SampleOptions)` 共用 `sample_full`，加密与 XUDP 夹具补齐新字段。详见[集成日志](../.agent/logs/20261216-devin-78d6f63d-reality-mldsa-integration.md)。
+
+## 2026-12-16 · HY2 Fullcone、端口轮换、文件/WS 伪装与内置 DNS 候选集成
+
+- 在独立分支 `fix/hy2-integration` 上将 `feat/hy2-fullcone-hop-masq`（`d42f21e`，分叉点 `80a727a`）合并到主线 `9bac650`（合并提交 `663c066`），无冲突，保留双方提交历史与原日志。
+- 分支内容：HY2 入站按 `(连接, session)` 调用 `Handler::udp_endpoint`，出站经 `Datagram::reply_peer()` 回传真实来源；`ports` 跳跃时轮换本地 UDP 套接字，旧套接字保留 `min(hop-interval, 5s)`，最多两个；`masquerade.type: file`、反代 HTTP/1.1 连接池与 WebSocket 升级；`dns.proxy-server-nameserver` 与进程级 `calibox_transport::net::resolve_host`，由 `Services::publish` 在每次发布（含回滚）时换成当前代的解析器。
+- 集成修复：出站原先每个 `associate` 分配一个新的 HY2 `session`，而入站按 `session` 建端点，同一本地端点发往两个目标会得到两个外部端口，Fullcone 只对单目标成立。现在 `crates/hy2/src/udp.rs` 让 `(inbound, user, source)` 相同的数字 IP 目标共用会话，回包按来源地址分发，未知来源交给同地址族的最小目标（与 `src/fullcone.rs` 的选择一致）；域名目标与同目标重复流仍用独立会话，会话在最后一个流释放后回收。详见[集成日志](../.agent/logs/20261216-devin-c3c44bab-hy2-integration.md)。

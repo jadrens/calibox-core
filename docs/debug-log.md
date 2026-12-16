@@ -328,3 +328,10 @@ x86-64 双跳吞吐第一轮，16384 个 UDP 包中 32 个未在本批 50 ms 内
 - 协议核对：对照 XTLS/REALITY `handshake_server_tls13.go` 与 jadrens/Xray-core `transport/internet/reality/reality.go`，签名输入 `HMAC-SHA512(auth_key, ed25519 公钥 ‖ ClientHello ‖ ServerHello)`、空上下文、`Extensions[0]`（OID `0.0`，3309 字节）一致；Go 端使用确定性签名，本实现使用随机化签名，验签结果相同。版本比较为三字节字典序，与 Go 的 `Value()` 比较等价。
 - 快检命令（Linux Rust 1.100.0）：`git diff --check` 与 `cargo fmt --all -- --check` 通过；`cargo test -p calibox-reality -p calibox-dirtls --locked` 通过（`calibox-reality` 76/76，`calibox-dirtls` 51/51，含新增 `plain_reality_reports_the_matched_server_name`）；`cargo clippy -p calibox-reality --all-targets --locked -- -D warnings` 0 警告；`cargo clippy -p calibox-dirtls --all-targets --locked` 仅余未改动的 `crates/dirtls/src/hello.rs:148` 既有 `chunks_exact_to_as_chunks` 提示；`--check` 对 `examples/linux.yaml`、`examples/android.yaml` 和含 `server-names`（大小写与根点变体）、`mldsa65-seed`、`min/max-client-ver` 的临时配置输出 `configuration valid`，对同时填写 `server-name`/`server-names`、IP 域名、上下限颠倒、长度错误的 `mldsa65-verify` 均报错。
 - 局限：按快速专项检查要求未跑全工作区测试；未与 Go `xtls/reality` / Xray-core 在线对端互通；服务端每次握手从种子重新派生 ML-DSA-65 密钥，未做缓存与性能测量。
+
+## 2026-12-16 · HY2 Fullcone、端口轮换、伪装与内置 DNS 集成快检
+
+- `fix/hy2-integration` 基于 `9bac650` 合并 `d42f21e`（合并提交 `663c066`），无文本冲突，合并后直接通过编译。
+- 现象与定位：`crates/hy2/src/udp.rs` 的 `next_session.fetch_add` 对每个出站关联取新会话，`crates/hy2/src/server.rs` 以 `conn_id << 32 | session` 作端点 ID，两者叠加后同一本地端点的第二个目标落到另一个端点。原测试只建了一个关联，未覆盖。扩展 `udp_fullcone_shares_endpoint_and_preserves_third_party_reply_peer`：同源第二目标的外部地址与第一目标相同、各自回包归各自的流、另一来源地址得到不同外部地址、首个流释放后会话仍可用。修复前第二目标的外部地址断言失败。
+- 快检命令（Linux）：合并后 `cargo test -p calibox-hy2 -p calibox-transport -p calibox-dns` 通过（dns 30+9，hy2 35+8+17，transport 3）；修复后结果见[集成日志](../.agent/logs/20261216-devin-c3c44bab-hy2-integration.md)。
+- 局限：按快速专项检查要求未跑全工作区测试；未与官方 Hysteria 2 对端互通；端口轮换、文件/WS 伪装只有本机回环测试；`GET /configs` 的 `dns` 未列出 `proxy-server-nameserver`。
