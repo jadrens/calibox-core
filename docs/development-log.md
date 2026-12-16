@@ -135,8 +135,14 @@ TUN 使用逻辑入站名交付 TCP/UDP 流量，53 端口也交给根引擎。H
 - TCP 读写和 flush 共用嗅探截止时间，超时按原目标选路，已缓冲字节通过原计量流发送。UDP 在首次 send 时选择出站，后续数据报复用该会话。出站仍通过 `Handler::connect` 和 `Handler::associate` 建立。
 - 控制器支持 `GET/PATCH /configs` 的 `sniffing` 和连接快照的 `metadata.sniffHost`。增加逾期写入、HTTP 版本、UDP 连续包和首包计量回归。详见[嗅探验收记录](../.agent/logs/20261216-devin-17da3343-sniffer-acceptance.md)。
 
+## 2026-12-16 · calibox-core 命名
+
+- 根 Cargo 包、CLI、控制器版本与示例统一使用 `calibox-core`。`crates/core` 提供的基础传输库改名 `calibox-transport`。宿主动态库使用显式库名 `calibox`，导出 `calibox_run_v1`。
+
 ## 2026-12-16 · 出站拨号代理
 
 - 新增出站 `dialer-proxy`、`allowed-dialer-group` 和默认隐藏的 `type: dialer`。控制器支持逐出站查询、切换到组或其成员、恢复配置值。可见拨号组复用普通选择组的持久化。
 - `src/dialer.rs` 解析引用并校验依赖图，切换时替换上游路径变化的节点及下游协议实例，避免新会话沿用旧 QUIC 连接或 XUDP 隧道。引擎继续通过节点表调用 `Handler`。
-- HTTP(S)、SOCKS5、SS、SS2022、HY2 和 VLESS 适配器经 `core::Dialer` 连接服务器。SOCKS5 的控制与中继、VLESS 的重拨和 SS 的 UoT 均沿用同一链路。HY2 通过 Quinn 抽象套接字使用上游 UDP 会话。[配置与限制](configuration.md#出站拨号代理)
+- HTTP(S)、SOCKS5、SS、SS2022、HY2 和 VLESS 适配器经 `calibox_transport::Dialer` 连接服务器。SOCKS5 的控制与中继、VLESS 的重拨和 SS 的 UoT 均沿用同一链路。HY2 通过 Quinn 抽象套接字使用上游 UDP 会话。[配置与限制](configuration.md#出站拨号代理)
+
+- 合入 `calibox-core` 主线时同步 `calibox-transport` 导入和 CLI 测试入口，拨号与嗅探共用已验收的引擎接口。

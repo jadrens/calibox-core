@@ -1,8 +1,8 @@
 //! A switch publishes one immutable handler graph. No forwarding lock spans an await.
 use anyhow::{Context, Result, ensure};
 use calibox_config::{Config, Node};
-use calibox_core::{Flow, Handler, Stream, udp::Association};
 use calibox_group::{Group, Groups};
+use calibox_transport::{Flow, Handler, Stream, udp::Association};
 use calibox_webapi::ControlError;
 use parking_lot::RwLock;
 use serde_json::{Value, json};
@@ -206,7 +206,7 @@ impl Dialers {
                 }
                 let handler = calibox_outbound::build_with_dialer(
                     node,
-                    parent.map(|p| calibox_core::Dialer::new(p.handler.clone())),
+                    parent.map(|p| calibox_transport::Dialer::new(p.handler.clone())),
                 )
                 .with_context(|| format!("building outbound {current}"))?;
                 entries.insert(

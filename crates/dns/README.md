@@ -35,7 +35,7 @@ UDP 监听和接管入口按请求的 EDNS 容量应答，默认 512 字节。�
 
 ## 上游传输协议
 
-配置 `nameserver` 后，`DIRECT` 域名解析、`fake-ip-filter` 命中域名、`enable: false` 时的 53 端口劫持查询以及非 A/AAAA 记录查询（如 TXT、MX、SRV、CNAME、HTTPS）均通过上游转发，不再受限于系统 NSS。所有出站套接字均调用 `calibox_core::net::mark` / `calibox_core::net::connect` 避免 TUN/TPROXY 回环。
+配置 `nameserver` 后，`DIRECT` 域名解析、`fake-ip-filter` 命中域名、`enable: false` 时的 53 端口劫持查询以及非 A/AAAA 记录查询（如 TXT、MX、SRV、CNAME、HTTPS）均通过上游转发，不再受限于系统 NSS。所有出站套接字均调用 `calibox_transport::net::mark` / `calibox_transport::net::connect` 避免 TUN/TPROXY 回环。
 
 - `udp://host[:53]`（或裸 `1.1.1.1`、`1.1.1.1:53`、`[2606:4700:4700::1111]:53`）：标准 UDP DNS，收到 `TC=1` 截断应答时自动回退到同地址 TCP 重试。
 - `tcp://host[:53]`：RFC 1035 两字节长度前缀 DNS-over-TCP。
@@ -76,4 +76,4 @@ dns:
 
 ## 验证
 
-`cargo test -p calibox-dns` 覆盖同名并发、双栈、过期、清缓存隔离、容量与重启恢复，以及 `tests/transports.rs` 中的 UDP（含 `TC=1` TCP 回退）、DNS-over-TCP、DoT（自定义 CA 与证书校验拒绝）、DoH（HTTPS 与 HTTP）、DoQ、`default-nameserver` 引导、并发故障转移和 Fake-IP 泄露过滤。`cargo test -p calibox --test contract` 通过真实监听端口验证两种 DNS 传输和切换策略组后的目标域名。
+`cargo test -p calibox-dns` 覆盖同名并发、双栈、过期、清缓存隔离、容量与重启恢复，以及 `tests/transports.rs` 中的 UDP（含 `TC=1` TCP 回退）、DNS-over-TCP、DoT（自定义 CA 与证书校验拒绝）、DoH（HTTPS 与 HTTP）、DoQ、`default-nameserver` 引导、并发故障转移和 Fake-IP 泄露过滤。`cargo test -p calibox-core --test contract` 通过真实监听端口验证两种 DNS 传输和切换策略组后的目标域名。

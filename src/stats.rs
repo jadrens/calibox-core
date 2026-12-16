@@ -1,4 +1,4 @@
-use calibox_core::{CancellationToken, Flow, Stream};
+use calibox_transport::{CancellationToken, Flow, Stream};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::{
@@ -158,7 +158,7 @@ impl Stats {
         stream: Stream,
         flow: Flow,
         route: Decision,
-    ) -> calibox_core::TcpSession {
+    ) -> calibox_transport::TcpSession {
         let close = self.retired.child_token();
         let stream = self.track_with_token(stream, flow, route, close.clone());
         (stream, close)
@@ -234,7 +234,7 @@ impl Drop for Meter {
     }
 }
 #[cfg(target_os = "linux")]
-impl calibox_core::splice::Meter for Meter {
+impl calibox_transport::splice::Meter for Meter {
     fn upload(&self, bytes: usize) {
         self.upload(bytes);
     }
@@ -244,7 +244,7 @@ impl calibox_core::splice::Meter for Meter {
 }
 
 #[cfg(target_os = "linux")]
-pub fn direct_tcp(stream: &mut Stream) -> Option<calibox_core::splice::Direct<'_>> {
+pub fn direct_tcp(stream: &mut Stream) -> Option<calibox_transport::splice::Direct<'_>> {
     use std::any::Any;
     let tracked = (stream.as_mut() as &mut dyn Any).downcast_mut::<Tracked>()?;
     if tracked.meter.connection.route.chains.first()?.as_str() != "DIRECT" {
@@ -253,7 +253,7 @@ pub fn direct_tcp(stream: &mut Stream) -> Option<calibox_core::splice::Direct<'_
     // An accounting wrapper must observe and limit every byte. Never unwrap it.
     let socket =
         (tracked.stream.as_mut() as &mut dyn Any).downcast_mut::<tokio::net::TcpStream>()?;
-    Some(calibox_core::splice::Direct {
+    Some(calibox_transport::splice::Direct {
         socket,
         meter: &tracked.meter,
     })
@@ -326,7 +326,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn splice_counts_both_directions_and_cancels_after_half_close() -> std::io::Result<()> {
-        use calibox_core::splice::Pipe;
+        use calibox_transport::splice::Pipe;
         use tokio::net::{TcpListener, TcpStream};
 
         async fn pair() -> std::io::Result<(TcpStream, TcpStream)> {

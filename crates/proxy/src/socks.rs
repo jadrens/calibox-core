@@ -3,7 +3,7 @@ mod udp;
 
 use crate::{Auth, HANDSHAKE, Session};
 use anyhow::{Result, bail, ensure};
-use calibox_core::{Flow, Stream};
+use calibox_transport::{Flow, Stream};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt, copy_bidirectional},

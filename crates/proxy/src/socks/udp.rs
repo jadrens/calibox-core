@@ -1,5 +1,5 @@
 use anyhow::{Result, bail, ensure};
-use calibox_core::Flow;
+use calibox_transport::Flow;
 use std::net::{IpAddr, SocketAddr};
 use tokio::{
     io::AsyncReadExt,
@@ -25,7 +25,7 @@ async fn unpack(mut packet: &[u8]) -> Result<(String, u16, &[u8])> {
 
 pub(super) async fn serve(mut control: TcpStream, session: Session, mut port: u16) -> Result<()> {
     let bind = SocketAddr::new(control.local_addr()?.ip(), 0);
-    let socket = match calibox_core::net::bind_udp(bind).await {
+    let socket = match calibox_transport::net::bind_udp(bind).await {
         Ok(socket) => socket,
         Err(error) => {
             reply(&mut control, 1, None).await?;
@@ -34,7 +34,7 @@ pub(super) async fn serve(mut control: TcpStream, session: Session, mut port: u1
     };
     reply(&mut control, 0, Some(socket.local_addr()?)).await?;
     let mut buffer = vec![0; MAX_DATAGRAM];
-    let mut sessions = calibox_core::udp::Sessions::<(SocketAddr, Vec<u8>)>::new(MAX_PENDING);
+    let mut sessions = calibox_transport::udp::Sessions::<(SocketAddr, Vec<u8>)>::new(MAX_PENDING);
     sessions.set_reply_peer(|(_, header), peer| {
         header.truncate(3);
         put_address(header, &peer.ip().to_string(), peer.port()).expect("valid UDP peer");
@@ -69,15 +69,18 @@ pub(super) async fn serve(mut control: TcpStream, session: Session, mut port: u1
 }
 
 struct Associate {
-    control: calibox_core::Stream,
-    socket: calibox_core::udp::Association,
+    control: calibox_transport::Stream,
+    socket: calibox_transport::udp::Association,
     header: Vec<u8>,
 }
 
-pub async fn associate(outbound: &Outbound, flow: Flow) -> Result<calibox_core::udp::Association> {
+pub async fn associate(
+    outbound: &Outbound,
+    flow: Flow,
+) -> Result<calibox_transport::udp::Association> {
     let config = &outbound.config;
     // A nested CONNECT stream's physical peer is not the SOCKS5 server.
-    let (mut control, peer): (calibox_core::Stream, String) = match &outbound.dialer {
+    let (mut control, peer): (calibox_transport::Stream, String) = match &outbound.dialer {
         Some(dialer) => (
             dialer.tcp(&config.server, config.port).await?,
             config.server.clone(),
@@ -107,12 +110,12 @@ pub async fn associate(outbound: &Outbound, flow: Flow) -> Result<calibox_core::
     } else {
         relay
     };
-    let socket: calibox_core::udp::Association = if let Some(dialer) = &outbound.dialer {
+    let socket: calibox_transport::udp::Association = if let Some(dialer) = &outbound.dialer {
         dialer.udp(&host, port).await?
     } else {
-        let socket = UdpSocket::from_std(calibox_core::net::udp_socket((unspecified, 0))?)?;
+        let socket = UdpSocket::from_std(calibox_transport::net::udp_socket((unspecified, 0))?)?;
         socket.connect((host.as_str(), port)).await?;
-        Box::new(calibox_core::udp::Connected(socket))
+        Box::new(calibox_transport::udp::Connected(socket))
     };
     let mut header = vec![0, 0, 0];
     put_address(&mut header, &flow.host, flow.port)?;
@@ -124,7 +127,7 @@ pub async fn associate(outbound: &Outbound, flow: Flow) -> Result<calibox_core::
 }
 
 #[async_trait::async_trait]
-impl calibox_core::udp::Datagram for Associate {
+impl calibox_transport::udp::Datagram for Associate {
     async fn send(&mut self, payload: Vec<u8>) -> Result<()> {
         let mut packet = self.header.clone();
         packet.extend(payload);

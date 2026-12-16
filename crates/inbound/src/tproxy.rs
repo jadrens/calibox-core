@@ -2,7 +2,7 @@
 use anyhow::Result;
 #[cfg(target_os = "linux")]
 use anyhow::ensure;
-use calibox_core::Handler;
+use calibox_transport::Handler;
 use serde::Deserialize;
 use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc};
 
@@ -67,7 +67,7 @@ pub fn prepare(
 mod linux {
     use super::Config;
     use anyhow::{Context, Result};
-    use calibox_core::{Flow, Handler};
+    use calibox_transport::{Flow, Handler};
     use socket2::{Domain, Protocol, Socket, Type};
     use std::{
         collections::HashMap,
@@ -196,7 +196,7 @@ mod linux {
         socket.set_nonblocking(true)?;
         set_transparent(&socket, orig_dst.is_ipv6())?;
         // Mark reply socket so policy routing does not loop it back into TPROXY/TUN if needed.
-        let _ = calibox_core::net::mark(&socket);
+        let _ = calibox_transport::net::mark(&socket);
         socket.bind(&orig_dst.into())?;
         UdpSocket::from_std(socket.into())
     }
@@ -329,7 +329,7 @@ mod linux {
         handler: Arc<dyn Handler>,
     ) -> Result<()> {
         loop {
-            let (stream, source) = calibox_core::net::accept(&listener).await?;
+            let (stream, source) = calibox_transport::net::accept(&listener).await?;
             let inbound = inbound.clone();
             let handler = handler.clone();
             tokio::spawn(async move {
@@ -347,7 +347,8 @@ mod linux {
         handler: Arc<dyn Handler>,
     ) -> Result<()> {
         let mut buf = vec![0u8; MAX_DATAGRAM];
-        let mut sessions = calibox_core::udp::Sessions::<Endpoints>::new(config.max_udp_sessions);
+        let mut sessions =
+            calibox_transport::udp::Sessions::<Endpoints>::new(config.max_udp_sessions);
         if config.endpoint_independent_nat {
             sessions.set_reply_peer(|key, peer| key.target = peer);
         }

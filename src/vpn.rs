@@ -109,7 +109,7 @@ fn serve(path: &Path, fds: VpnFds, host: Arc<Host>) -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("missing protect"))?;
     let owner = host.clone();
     // Drop the runtime (including blocking owner lookups) before unregistering the callback.
-    let _guard = calibox_core::net::install_protection(Arc::new(move |fd| {
+    let _guard = calibox_transport::net::install_protection(Arc::new(move |fd| {
         // SAFETY: fd is borrowed for this call, owner retains the callback context.
         if unsafe { protect(owner.0.context, fd) } != 1 {
             return Err(io::Error::new(

@@ -1,6 +1,6 @@
 # calibox-ss
 
-Rust 2024 进程内 Shadowsocks 入站和出站。协议加解密使用 shadowsocks-rust 1.24.0，依赖同级的 calibox-core。入出站注册器按 `type` 调用下列入口。
+Rust 2024 进程内 Shadowsocks 入站和出站。协议加解密使用 shadowsocks-rust 1.24.0，依赖同级的 calibox-transport。入出站注册器按 `type` 调用下列入口。
 
 - `validate(kind, &config)` 校验入站配置。
 - `serve(listen, name, kind, config, handler).await` 启动入站，把目标地址、源地址及入站名交给路由处理器。取消此 future 会中止所管理的连接与会话。
@@ -72,7 +72,7 @@ SS2022 使用单一预共享密钥，两端系统时钟需同步。下面的占�
 
 ## 转发约定
 
-TCP 出站通过 `tfo::connect` 建连（内部调用 `calibox_core::net::check_capacity` 与 `calibox_core::net::mark`），经可选插件包装后发送目标头并刷新，支持服务端先发数据。UDP 出站在未启用 UoT 时通过原生 UDP 套接字建连并调用 `calibox_core::net::mark(&socket)`；启用 UoT 时复用 Shadowsocks TCP 通道（含 TFO 与插件）封装 UDP 数据报。域名形式的代理服务器地址使用 Tokio 系统解析，目标域名通过协议交给对端。IPv6 地址使用裸地址。
+TCP 出站通过 `tfo::connect` 建连（内部调用 `calibox_transport::net::check_capacity` 与 `calibox_transport::net::mark`），经可选插件包装后发送目标头并刷新，支持服务端先发数据。UDP 出站在未启用 UoT 时通过原生 UDP 套接字建连并调用 `calibox_transport::net::mark(&socket)`；启用 UoT 时复用 Shadowsocks TCP 通道（含 TFO 与插件）封装 UDP 数据报。域名形式的代理服务器地址使用 Tokio 系统解析，目标域名通过协议交给对端。IPv6 地址使用裸地址。
 
 每个原生 UDP 会话固定一个目标。入站按客户端地址、SS2022 客户端会话 ID 和目标复用上游。上游返回 `Some(association)` 时支持一发多收，要求其 `recv` 能安全取消。上游返回 `None` 时按包调用 `exchange`。核心接口只返回数据，回包地址使用原请求目标。SS2022 按发送端会话 ID 保存 128 个包号的滑动窗口，容许乱序并丢弃重复包。
 

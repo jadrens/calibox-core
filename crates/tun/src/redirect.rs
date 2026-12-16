@@ -453,13 +453,13 @@ impl Redirect {
                 }
                 res = async {
                     match &self.v4 {
-                        Some(l) => calibox_core::net::accept(l).await,
+                        Some(l) => calibox_transport::net::accept(l).await,
                         None => std::future::pending().await,
                     }
                 } => res?,
                 res = async {
                     match &self.v6 {
-                        Some(l) => calibox_core::net::accept(l).await,
+                        Some(l) => calibox_transport::net::accept(l).await,
                         None => std::future::pending().await,
                     }
                 } => res?,

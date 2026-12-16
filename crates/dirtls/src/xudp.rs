@@ -4,7 +4,7 @@ use super::{
     vless::{self, Xudp},
 };
 use anyhow::{Context, Result, ensure};
-use calibox_core::{
+use calibox_transport::{
     Flow,
     udp::{Association, Datagram, same_reply_family},
 };

@@ -2,9 +2,9 @@ use crate::accounting::Account;
 use crate::engine::{Dispatcher, PreSniff};
 use crate::fullcone::PacketHandler;
 use anyhow::Result;
-use calibox_core::udp::{Association, Datagram};
-use calibox_core::{CancellationToken, Flow, Stream};
 use calibox_sniffer::{SniffResult, SniffStatus, TcpPlan, UdpPlan};
+use calibox_transport::udp::{Association, Datagram};
+use calibox_transport::{CancellationToken, Flow, Stream};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -382,7 +382,7 @@ impl Datagram for SniffingUdp {
 mod tests {
     use super::*;
     use crate::{Config, Engine, platform::Native};
-    use calibox_core::Handler;
+    use calibox_transport::Handler;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;

@@ -1,11 +1,11 @@
-# calibox 回环中转基准
+# calibox-core 回环中转基准
 
 在 Linux 上用 Python 3.9 及以上版本运行，只依赖标准库。以下命令从项目根目录执行，按实际位置替换 release 二进制路径。先快速确认链路，再在同一台空闲机器上跑完整负载。
 
 ```sh
-python3 tests/interop/relay_bench.py --binary ./target/release/calibox --quick > quick.json
-python3 tests/interop/relay_bench.py --binary ./target/release/calibox > relay.json
-python3 tests/interop/relay_bench.py --binary ./target/release/calibox --lua > lua.json
+python3 tests/interop/relay_bench.py --binary ./target/release/calibox-core --quick > quick.json
+python3 tests/interop/relay_bench.py --binary ./target/release/calibox-core > relay.json
+python3 tests/interop/relay_bench.py --binary ./target/release/calibox-core --lua > lua.json
 ```
 
 标准输出是一份 JSON，子进程失败时日志末尾写入标准错误。退出码 0 表示三条路径均完成且通过检查，1 表示有失败，2 表示命令行参数有误。可用 `python3 -m json.tool relay.json` 查看结果。

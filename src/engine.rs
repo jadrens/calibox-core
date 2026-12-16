@@ -3,10 +3,10 @@ use crate::stats::Decision;
 use crate::{platform::Platform, stats::Stats};
 use anyhow::{Context as _, Result, ensure};
 use calibox_config::{Config, Mode, ProcessMode};
-use calibox_core::{Flow, Handler, Stream};
 use calibox_dns::Resolver;
 use calibox_group::Groups;
 use calibox_route::{Context, OwnerLookup, Router};
+use calibox_transport::{Flow, Handler, Stream};
 use calibox_webapi::{Control, ControlError};
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -286,7 +286,7 @@ impl Engine {
         &self,
         flow: Flow,
         mappings: Option<&crate::fullcone::PacketHandler>,
-    ) -> Result<Option<calibox_core::udp::Association>> {
+    ) -> Result<Option<calibox_transport::udp::Association>> {
         let account = self.account(&flow)?.cloned();
         if self.dns.intercepts(flow.port) {
             return Ok(None);
@@ -453,7 +453,7 @@ impl Dispatcher {
         mut flow: Flow,
         pre: PreSniff,
         account: Option<Arc<Account>>,
-        close: calibox_core::CancellationToken,
+        close: calibox_transport::CancellationToken,
         sniffed: Option<calibox_sniffer::SniffResult>,
     ) -> Result<Stream> {
         let decision = self.dispatch(&mut flow, pre, "tcp", sniffed).await?;
@@ -476,7 +476,7 @@ impl Dispatcher {
         account: Option<Arc<Account>>,
         mappings: Option<crate::fullcone::PacketHandler>,
         sniffed: Option<calibox_sniffer::SniffResult>,
-    ) -> Result<calibox_core::udp::Association> {
+    ) -> Result<calibox_transport::udp::Association> {
         let decision = self.dispatch(&mut flow, pre, "udp", sniffed).await?;
         let session = if let Some(mappings) = mappings
             && decision.chains[0] == "DIRECT"
@@ -505,7 +505,10 @@ impl Dispatcher {
 #[async_trait::async_trait]
 impl Handler for Engine {
     #[cfg(target_os = "linux")]
-    fn direct_tcp<'a>(&self, stream: &'a mut Stream) -> Option<calibox_core::splice::Direct<'a>> {
+    fn direct_tcp<'a>(
+        &self,
+        stream: &'a mut Stream,
+    ) -> Option<calibox_transport::splice::Direct<'a>> {
         crate::stats::direct_tcp(stream)
     }
 
@@ -520,7 +523,7 @@ impl Handler for Engine {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
         Ok(self.open_tcp(flow).await?.0)
     }
-    async fn open_tcp(&self, flow: Flow) -> Result<calibox_core::TcpSession> {
+    async fn open_tcp(&self, flow: Flow) -> Result<calibox_transport::TcpSession> {
         let account = self.account(&flow)?.cloned();
         if self.dns.intercepts(flow.port) {
             let stream: Stream = Box::new(self.dns.connect()?);
@@ -561,19 +564,19 @@ impl Handler for Engine {
             .await?;
         Ok((stream, close))
     }
-    async fn associate(&self, flow: Flow) -> Result<Option<calibox_core::udp::Association>> {
+    async fn associate(&self, flow: Flow) -> Result<Option<calibox_transport::udp::Association>> {
         self.associate_udp(flow, None).await
     }
     async fn exchange(&self, flow: Flow, data: Vec<u8>) -> Result<Vec<u8>> {
         match self.associate(flow.clone()).await? {
-            Some(session) => calibox_core::udp::exchange(session, data).await,
+            Some(session) => calibox_transport::udp::exchange(session, data).await,
             None => match self.account(&flow)? {
                 Some(account) => {
                     let session = account.datagram(Box::new(DnsDatagram {
                         resolver: self.dns.clone(),
                         reply: None,
                     }));
-                    calibox_core::udp::exchange(session, data).await
+                    calibox_transport::udp::exchange(session, data).await
                 }
                 None => self.dns.exchange_udp(data).await,
             },
@@ -587,7 +590,7 @@ struct DnsDatagram {
 }
 
 #[async_trait::async_trait]
-impl calibox_core::udp::Datagram for DnsDatagram {
+impl calibox_transport::udp::Datagram for DnsDatagram {
     async fn send(&mut self, packet: Vec<u8>) -> Result<()> {
         self.reply = Some(self.resolver.exchange_udp(packet).await?);
         Ok(())
@@ -601,12 +604,12 @@ impl calibox_core::udp::Datagram for DnsDatagram {
 }
 
 struct TrackedUdp {
-    session: calibox_core::udp::Association,
+    session: calibox_transport::udp::Association,
     meter: crate::stats::Meter,
 }
 
 #[async_trait::async_trait]
-impl calibox_core::udp::Datagram for TrackedUdp {
+impl calibox_transport::udp::Datagram for TrackedUdp {
     fn reply_peer(&self) -> Option<std::net::SocketAddr> {
         self.session.reply_peer()
     }

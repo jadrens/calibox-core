@@ -1,7 +1,7 @@
 use std::{net::SocketAddr, sync::Arc};
 
 use anyhow::{Context, Result};
-use calibox_core::{Flow, Handler};
+use calibox_transport::{Flow, Handler};
 use quinn::{AsyncUdpSocket, Endpoint, Runtime};
 use tokio::{
     io::{copy_bidirectional, join},
@@ -131,7 +131,7 @@ async fn connection(
     let (_http, udp_enabled, user) = auth::server(&conn, config, site).await?;
     let mut receiver = udp::Receiver::default();
     let mut packet_id = 0u16;
-    let mut sessions = calibox_core::udp::Sessions::<(u32, String)>::new(UDP_THRESHOLD);
+    let mut sessions = calibox_transport::udp::Sessions::<(u32, String)>::new(UDP_THRESHOLD);
     if config.udp_idle_timeout != 0 {
         sessions.set_idle(std::time::Duration::from_secs(config.udp_idle_timeout));
     }
@@ -168,7 +168,7 @@ async fn connection(
 }
 
 async fn relay(
-    mut io: impl calibox_core::Io,
+    mut io: impl calibox_transport::Io,
     source: SocketAddr,
     inbound: String,
     user: usize,

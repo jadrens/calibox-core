@@ -2,8 +2,8 @@
 //! complete a TLS 1.3 splice.
 use crate::{config::sample, direct_tests::server_hello};
 use anyhow::Result;
-use calibox_core::{Flow, Handler, Stream};
 use calibox_reality::{RealityClientConfig, RealityClientConnection};
+use calibox_transport::{Flow, Handler, Stream};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -120,7 +120,7 @@ async fn flow(answer: Vec<u8>, corrupt: bool, fingerprint: Option<&str>) -> Resu
     });
     if corrupt {
         outbound.server = "edge.invalid".into();
-        outbound = outbound.with_dialer(Some(calibox_core::Dialer::new(dialer.clone())));
+        outbound = outbound.with_dialer(Some(calibox_transport::Dialer::new(dialer.clone())));
     }
     let address = inbound.local_addr()?;
     tokio::spawn(server.serve(inbound, "in".into(), route.clone()));

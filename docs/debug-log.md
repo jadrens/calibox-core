@@ -268,9 +268,15 @@ x86-64 双跳吞吐第一轮，16384 个 UDP 包中 32 个未在本批 50 ms 内
 - 原 CLI 回环测试中，模拟 SOCKS5 上游发出 UDP 应答后立即关闭控制连接，15 轮里有 2 轮在会话结束后等不到回包。现持有控制连接直至两次回包完成。新增的计量断言首次循环第 19 轮在发送返回前读到 0，改为客户端收到回复再查快照。修订后 `tests/sniffer.rs` 连续 50 轮通过。
 - 合成回环探针让 DNS 接管与嗅探端口重叠。41 条静态 A 记录经 SOCKS5 UDP 得到 27 字节、TC=1，经 TCP 取得完整 683 字节。Fake-IP 清除后拒绝旧地址。64 KiB 请求体逐字节重放和计量、运行时开关、非法 PATCH 整体回滚、控制器关闭活动连接及非 QUIC 连续数据报均通过。
 
+## 2026-12-16 · 改名验证
+
+- 原传输包与新根包重名，调整内部依赖与 Rust 导入后核对锁文件，第三方包及版本一致。Linux Rust 1.96 工作区测试 334 项通过、2 项特权测试忽略，严格 Clippy 和格式检查通过。`--version` 与 `/version` 一致，两个平台示例通过 `--check`。
+
 ## 2026-12-16 · 拨号链回环
 
-- `cargo +1.96.0 test --locked -p calibox --test dialer` 启动 CLI 和本机协议服务。仅上游能定位 `edge.invalid`，按上游收到的 TCP 与 UDP 请求确认切换，校验旧会话、并发写入、鉴权、隐藏组和恢复配置。目标可直达但上游拒绝时，新连接失败且旧连接可用。
+- `cargo +1.96.0 test --locked -p calibox-core --test dialer` 启动 CLI 和本机协议服务。仅上游能定位 `edge.invalid`，按上游收到的 TCP 与 UDP 请求确认切换，校验旧会话、并发写入、鉴权、隐藏组和恢复配置。目标可直达但上游拒绝时，新连接失败且旧连接可用。
 - SOCKS5 遇到未指定的 UDP 中继地址时，链式连接使用配置的代理主机，直拨使用控制连接对端。HY2 的 UDP 会话保留创建时的 Session，切换后旧 TCP 与 UDP 均继续收发，新 TCP 触发另一条 QUIC 链路。
 - HTTPS、SS TCP/UDP、经 HTTP 的 UoT、SS2022 拨号器回环通过。VLESS 损坏升级测试记录同一拨号器的两次建连，验证 REALITY 重试。非法引用、空授权和环路均有负例。
 - Linux Rust 1.96.0 下工作区 fmt 检查、check、全目标严格 Clippy 和 test 通过，332 项成功，2 项需隔离网络命名空间与 CAP_NET_ADMIN 的 TPROXY、TUN 测试默认忽略。Rust 1.100 的严格 Clippy 另在既有 `crates/dirtls/src/hello.rs` 触发 `chunks_exact_to_as_chunks`。
+
+- 与 sniffer 和改名版集成后，Linux Rust 1.96 工作区 338 项通过，2 项特权测试跳过。真实进程 DNS 22/22、sniffer 8/8。组合版严格 Clippy 暂缓。

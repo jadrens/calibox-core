@@ -1,4 +1,4 @@
-# calibox 模块契约 v2
+# calibox-core 模块契约 v2
 
 共享 ABI 以 `crates/core/src/lib.rs` 中的 `Flow`、`Stream`、`Handler` 为准。根应用负责把配置、平台适配器、DNS、路由和组装配到同一个运行时。协议实现通过 core 交换业务流。接口变更须先更新 core、本文和集成用例，再同步所有调用方。
 
@@ -40,7 +40,7 @@ HY2 入站将 QUIC 对端、VLESS 入站将 TCP 对端写入 `Flow.source`。各
 
 ## 出站拨号链
 
-`src/dialer.rs` 给节点表提供稳定的 `Handler`。每次调用 `connect` 或 `associate` 时读取一次当前节点，后续的握手、重拨和协议复用都持有固定的上游。适配器通过 `core::Dialer` 调用上游的 `Handler`，目标是本级服务器或中继地址。每个内部拨号使用独立的逻辑入口名，来源为占位端点，避免复用同一个 XUDP 来源。内部拨号跳过业务选路与计量。
+`src/dialer.rs` 给节点表提供稳定的 `Handler`。每次调用 `connect` 或 `associate` 时读取一次当前节点，后续的握手、重拨和协议复用都持有固定的上游。适配器通过 `calibox_transport::Dialer` 调用上游的 `Handler`，目标是本级服务器或中继地址。每个内部拨号使用独立的逻辑入口名，来源为占位端点，避免复用同一个 XUDP 来源。内部拨号跳过业务选路与计量。
 
 选择操作与运行实例替换共用写入互斥。先校验并构造完整链路，可见组成功持久化后再发布拨号快照。只有上游路径完全相同的节点保留旧实例。上游改变时同步重建依赖它的节点，隔离 HY2 连接和 VLESS XUDP 池。转发过程中不跨异步等待持有图锁。
 
@@ -58,7 +58,7 @@ TUN、SOCKS5 和 HY2 入口使用 `udp::Sessions`。TUN 以端点对为键，SOC
 
 ## Linux 自动路由
 
-根程序在构建节点前配置进程级 `routing-mark`。出站通过 `calibox_core::net::connect` 或在连接前调用 `mark`。Linux TUN 管理策略的生命周期，在释放设备前逆序删除本实例添加的规则和路由。路由策略仅对启用 `auto-route` 的地址族生效。系统解析器的例外见[配置](configuration.md#平台接入)。
+根程序在构建节点前配置进程级 `routing-mark`。出站通过 `calibox_transport::net::connect` 或在连接前调用 `mark`。Linux TUN 管理策略的生命周期，在释放设备前逆序删除本实例添加的规则和路由。路由策略仅对启用 `auto-route` 的地址族生效。系统解析器的例外见[配置](configuration.md#平台接入)。
 
 
 ## UDP 缓冲与 Unix 资源压力

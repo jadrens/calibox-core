@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Result, anyhow, bail, ensure};
 use async_trait::async_trait;
-use calibox_core::{
+use calibox_transport::{
     Handler, Stream,
     udp::{Association, Datagram},
 };

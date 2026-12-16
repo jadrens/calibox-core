@@ -802,7 +802,7 @@ mod tests {
         let base = spawn_server(routes).await;
 
         let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("calibox");
+        let target = dir.path().join("calibox-core");
         fs::write(&target, b"old-binary").unwrap();
 
         let bad_updates = Updates {

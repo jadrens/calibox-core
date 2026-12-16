@@ -1,5 +1,5 @@
 # Android ARM64 原生 CLI。客户端手动连接回环 SOCKS5，支持 TCP 和 UDP。
-# 默认直连。启用进程规则前，先确认运行 calibox 的用户能读取目标进程的 procfs 信息。
+# 默认直连。启用进程规则前，先确认运行 calibox-core 的用户能读取目标进程的 procfs 信息。
 mode: rule
 find-process-mode: strict  # 面板需要每条连接的进程信息时选 always
 inbounds:

@@ -1,5 +1,5 @@
 use anyhow::{Result, bail};
-use calibox_core::{Flow, Handler, Stream};
+use calibox_transport::{Flow, Handler, Stream};
 use std::sync::Arc;
 use tokio::net::UdpSocket;
 
@@ -8,7 +8,7 @@ pub struct Direct(pub calibox_dns::Resolver);
 impl Handler for Direct {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
         Ok(Box::new(
-            calibox_core::net::connect(
+            calibox_transport::net::connect(
                 self.0
                     .direct_addresses(&flow.host, flow.port)
                     .await?
@@ -17,15 +17,15 @@ impl Handler for Direct {
             .await?,
         ))
     }
-    async fn associate(&self, flow: Flow) -> Result<Option<calibox_core::udp::Association>> {
+    async fn associate(&self, flow: Flow) -> Result<Option<calibox_transport::udp::Association>> {
         let addr = self.0.direct_addresses(&flow.host, flow.port).await?[0];
-        let socket = UdpSocket::from_std(calibox_core::net::udp_socket(if addr.is_ipv4() {
+        let socket = UdpSocket::from_std(calibox_transport::net::udp_socket(if addr.is_ipv4() {
             "0.0.0.0:0"
         } else {
             "[::]:0"
         })?)?;
         socket.connect(addr).await?;
-        Ok(Some(Box::new(calibox_core::udp::Connected(socket))))
+        Ok(Some(Box::new(calibox_transport::udp::Connected(socket))))
     }
 }
 
@@ -39,7 +39,7 @@ pub fn build(node: &calibox_config::Node) -> Result<Arc<dyn Handler>> {
 
 pub fn build_with_dialer(
     node: &calibox_config::Node,
-    dialer: Option<calibox_core::Dialer>,
+    dialer: Option<calibox_transport::Dialer>,
 ) -> Result<Arc<dyn Handler>> {
     match node.kind.as_str() {
         "http" | "https" | "socks5" => Ok(Arc::new(

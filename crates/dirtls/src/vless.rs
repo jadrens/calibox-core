@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use bytes::{Buf, BytesMut};
-use calibox_core::{Flow, Handler, udp::Sessions};
+use calibox_transport::{Flow, Handler, udp::Sessions};
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
@@ -130,7 +130,7 @@ pub async fn relay(
 pub async fn relay_direct(
     stream: Transport,
     output: tokio::net::TcpStream,
-    path: calibox_core::splice::Direct<'_>,
+    path: calibox_transport::splice::Direct<'_>,
     id: Id,
     seed: Seed,
 ) -> Result<()> {
@@ -150,7 +150,7 @@ pub async fn relay_direct(
             path.meter.download(n);
             writer.send(&data[..n]).await?;
             if writer.direct()
-                && let Ok(pipe) = calibox_core::splice::Pipe::new()
+                && let Ok(pipe) = calibox_transport::splice::Pipe::new()
             {
                 tracing::debug!("Vision direct download splice");
                 pipe.copy(source.as_ref(), &output, |n| path.meter.download(n))

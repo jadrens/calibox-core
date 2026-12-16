@@ -7,7 +7,7 @@ edition = "2024"
 calibox-ss = { path = "../ss" }
 anyhow = "1"
 tokio = { version = "1", features = ["full"] }
-calibox-core = { path = "../core" }
+calibox-transport = { path = "../core" }
 async-trait = "0.1"
 calibox-dns = { path = "../dns" }
 calibox-config = { path = "../config" }

@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::Result;
 use async_trait::async_trait;
-use calibox_core::{CancellationToken, Flow, Handler, Stream, TcpSession};
+use calibox_transport::{CancellationToken, Flow, Handler, Stream, TcpSession};
 use calibox_tun::{Config, Stack, prepare};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, copy, duplex, split},
@@ -58,7 +58,7 @@ fn cmd_out(bin: &str, args: &[&str]) -> String {
 #[tokio::test]
 #[ignore = "run inside isolated netns with CAP_NET_ADMIN"]
 async fn linux_tun_mtu_1420_strict_route_exclusions_and_auto_redirect() -> Result<()> {
-    let _ = calibox_core::net::set_routing_mark(7001);
+    let _ = calibox_transport::net::set_routing_mark(7001);
 
     let rules_v4_before = cmd_out("ip", &["-4", "rule", "show"]);
     let rules_v6_before = cmd_out("ip", &["-6", "rule", "show"]);

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use calibox_core::Handler;
+use calibox_transport::Handler;
 use calibox_tun::{Config, Stack, prepare, serve};
 use serde_json::json;
 

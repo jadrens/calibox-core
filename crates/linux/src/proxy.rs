@@ -146,7 +146,7 @@ impl Drop for Guard {
             if let Err(error) = self.set(key, &previous) {
                 let _ = writeln!(
                     std::io::stderr(),
-                    "calibox: proxy restore failed: {error:#}"
+                    "calibox-core: proxy restore failed: {error:#}"
                 );
             }
         }

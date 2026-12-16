@@ -6,7 +6,7 @@ pub(crate) mod v2ray;
 use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
 
 use anyhow::{Result, anyhow, bail, ensure};
-use calibox_core::Stream;
+use calibox_transport::Stream;
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::net::TcpStream;
@@ -406,7 +406,7 @@ impl ClientPlugin {
         host: &str,
         port: u16,
         tfo: bool,
-        dialer: Option<&calibox_core::Dialer>,
+        dialer: Option<&calibox_transport::Dialer>,
     ) -> Result<Stream> {
         if let Self::External(proc) = self {
             let stream = proc.connect_local().await?;

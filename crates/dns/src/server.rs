@@ -435,7 +435,7 @@ async fn run(resolver: Resolver, udp: Arc<UdpSocket>, tcp: TcpListener) -> Resul
                     }
                 });
             }
-            result = calibox_core::net::accept(&tcp) => {
+            result = calibox_transport::net::accept(&tcp) => {
                 let (stream, _) = result?;
                 let Ok(permit) = resolver.connections.clone().try_acquire_owned() else {continue};
                 tokio::spawn(async move {

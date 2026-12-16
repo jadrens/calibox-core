@@ -1,4 +1,4 @@
-# calibox 延后需求验收
+# calibox-core 延后需求验收
 
 2026-12-16 完成五项功能。使用方法见[配置说明](configuration.md)，测试范围及测量结果见[调试日志](debug-log.md#延后需求与跨实现回归)。
 

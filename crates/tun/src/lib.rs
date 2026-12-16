@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use calibox_core::Handler;
+use calibox_transport::Handler;
 use serde::{Deserialize, Serialize};
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -164,7 +164,7 @@ pub async fn prepare(
         let device = linux::open(&config).await?;
         if config.auto_route || config.auto_redirect {
             anyhow::ensure!(
-                calibox_core::net::routing_mark() == config.routing_mark,
+                calibox_transport::net::routing_mark() == config.routing_mark,
                 "missing egress routing mark"
             );
         }
