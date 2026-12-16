@@ -553,6 +553,17 @@ mod tests {
             .unwrap();
 
         assert_eq!(sniffer.sniff_tcp(plan, b"GE"), SniffStatus::NeedMore);
+        for line in [
+            "GET / HTTP/1.invalid",
+            "GET / HTTP/2",
+            "GET / HTTP/1.1 extra",
+        ] {
+            let request = format!("{line}\r\nHost: example.test\r\n\r\n");
+            assert_eq!(
+                sniffer.sniff_tcp(plan, request.as_bytes()),
+                SniffStatus::NotMatched
+            );
+        }
         assert_eq!(
             sniffer.sniff_tcp(plan, b"GET / HTTP/1.1\r\nHost: Example.COM:8080\r\n\r\n"),
             SniffStatus::Matched(SniffResult {

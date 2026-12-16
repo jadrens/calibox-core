@@ -43,7 +43,7 @@ async fn run_controller(control: Arc<dyn Control>, secret: Option<String>) -> an
 | 请求 | 响应 |
 | --- | --- |
 | `GET /`、`GET /version` | Clash 问候语、版本对象（使用本 crate 版本，premium 和 meta 均为 false） |
-| `GET /configs`、`PATCH /configs` | 读取配置、应用局部更新。`dns.nameserver` 和 `dns.default-nameserver` 只显示地址，URL 省略路径、查询参数和片段 |
+| `GET /configs`、`PATCH /configs` | 读取配置、原子更新 `mode`、`find-process-mode` 和布尔值 `sniffing` 的任意非空组合。`dns.nameserver` 和 `dns.default-nameserver` 只显示地址，URL 省略路径、查询参数和片段 |
 | `GET /proxies`、`GET /proxies/{name}` | `{"proxies":{...}}`、单个节点或组对象 |
 | `PUT /proxies/{name}` | 用 `{"name":"DIRECT"}` 选择成员。路径段按 UTF-8 百分号编码，斜杠编码为 `%2F` |
 | `GET /users` | 全局用户公开统计、额度、活动会话数 |
@@ -53,7 +53,7 @@ async fn run_controller(control: Arc<dyn Control>, secret: Option<String>) -> an
 | `PUT /configs`、`POST /restart` | 加载配置、进程内重启 |
 | `POST /upgrade`、`POST /upgrade/geo`、`POST /upgrade/ui` | 从启动时指定的更新源下载并校验，缺少对应更新源时返回 501 |
 | `GET /rules` | `{"rules":[...]}` |
-| `GET /connections` | HTTP 返回一次快照，WebSocket 持续推送 |
+| `GET /connections` | HTTP 返回一次快照，WebSocket 持续推送。`metadata.host` 为出站目标，`metadata.sniffHost` 为嗅探域名，未命中时为空字符串 |
 | `DELETE /connections`、`DELETE /connections/{id}` | 关闭全部或单条连接 |
 | `GET /traffic` | HTTP 持续输出每行一个 JSON 对象，WebSocket 每条文本消息一个对象 |
 | `POST /cache/fakeip/flush` | 清空 Fake-IP 缓存 |

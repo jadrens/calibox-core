@@ -91,7 +91,7 @@ async fn accept_upstream_tcp(server: &TcpListener) -> Result<(TcpStream, SocksTa
     Ok((socket, target))
 }
 
-async fn serve_upstream_udp_once(server: &TcpListener) -> Result<(SocksTarget, Vec<u8>)> {
+async fn serve_upstream_udp(server: &TcpListener) -> Result<(TcpStream, SocksTarget, Vec<u8>)> {
     let (mut ctrl, _) = server.accept().await?;
     let mut greeting = [0u8; 3];
     ctrl.read_exact(&mut greeting).await?;
@@ -137,7 +137,16 @@ async fn serve_upstream_udp_once(server: &TcpListener) -> Result<(SocksTarget, V
     let mut resp = buf[..hdr_len].to_vec();
     resp.extend_from_slice(b"QUIC-OK");
     relay.send_to(&resp, peer).await?;
-    Ok((target, payload))
+
+    // Later packets must keep the same relay, target and payload.
+    let mut next = [0; 4096];
+    let (n, next_peer) = relay.recv_from(&mut next).await?;
+    assert_eq!(next_peer, peer);
+    assert_eq!(&next[..hdr_len], &buf[..hdr_len]);
+    assert_eq!(&next[hdr_len..n], b"second");
+    relay.send_to(&next[..n], peer).await?;
+    // Keep the SOCKS5 control connection open until the client receives the reply.
+    Ok((ctrl, target, payload))
 }
 
 fn build_client_hello_handshake(sni: &str) -> Vec<u8> {
@@ -398,6 +407,19 @@ route:
             let mut reply = [0u8; 7];
             client.read_exact(&mut reply).await?;
             assert_eq!(&reply, b"HTTP-OK");
+            // The return trip ensures the proxy has recorded the upstream write.
+            let response = api(controller, "GET", "/connections", "").await?;
+            let (_, body) = response.split_once("\r\n\r\n").unwrap();
+            let snapshot: serde_json::Value = serde_json::from_str(body)?;
+            let active = snapshot["connections"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|conn| conn["chains"][0] == "up_http")
+                .unwrap();
+            assert_eq!(active["metadata"]["host"], "198.51.100.20");
+            assert_eq!(active["metadata"]["sniffHost"], "http-sniffed.example");
+            assert_eq!(active["upload"], http_req.len());
             Ok::<_, anyhow::Error>(())
         },
         async {
@@ -410,6 +432,7 @@ route:
             sock.read_exact(&mut got).await?;
             assert_eq!(got, http_req);
             sock.write_all(b"HTTP-OK").await?;
+            assert_eq!(sock.read(&mut [0]).await?, 0);
             Ok::<_, anyhow::Error>(())
         }
     );
@@ -462,21 +485,24 @@ route:
 
             let mut resp = vec![0u8; 128];
             let n = udp.recv(&mut resp).await?;
+            assert_eq!(&resp[..10], &dgram[..10]);
             assert_eq!(&resp[10..n], b"QUIC-OK");
+            dgram.truncate(10);
+            dgram.extend_from_slice(b"second");
+            udp.send_to(&dgram, relay_addr).await?;
+            let n = udp.recv(&mut resp).await?;
+            assert_eq!(&resp[..n], &dgram);
             Ok::<_, anyhow::Error>(())
         },
-        async {
-            let (target, payload) = serve_upstream_udp_once(&up_quic).await?;
-            assert_eq!(
-                target,
-                SocksTarget::Domain("quic-sniffed.example".into(), 443)
-            );
-            assert_eq!(payload, quic_pkt);
-            Ok::<_, anyhow::Error>(())
-        }
+        serve_upstream_udp(&up_quic)
     );
     client_res?;
-    server_res?;
+    let (_control, target, payload) = server_res?;
+    assert_eq!(
+        target,
+        SocksTarget::Domain("quic-sniffed.example".into(), 443)
+    );
+    assert_eq!(payload, quic_pkt);
 
     // 5. Runtime toggle via PATCH /configs {"sniffing": false}
     api(controller, "PATCH", "/configs", r#"{"sniffing":false}"#).await?;

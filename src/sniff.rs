@@ -12,7 +12,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker, ready};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::time::Sleep;
+use tokio::time::{Instant, Sleep};
 
 const MAX_SNIFF_BUF: usize = 16384;
 
@@ -30,7 +30,7 @@ struct TcpBuffering {
     close: CancellationToken,
     plan: TcpPlan,
     buf: Vec<u8>,
-    deadline: Pin<Box<Sleep>>,
+    timer: Pin<Box<Sleep>>,
     read_waker: Option<Waker>,
 }
 
@@ -60,7 +60,7 @@ impl SniffingTcpStream {
         close: CancellationToken,
         plan: TcpPlan,
     ) -> Self {
-        let deadline = Box::pin(tokio::time::sleep(dispatcher.sniffer.timeout()));
+        let timer = Box::pin(tokio::time::sleep(dispatcher.sniffer.timeout()));
         Self {
             state: TcpState::Buffering(Box::new(TcpBuffering {
                 dispatcher,
@@ -70,9 +70,18 @@ impl SniffingTcpStream {
                 close,
                 plan,
                 buf: Vec::new(),
-                deadline,
+                timer,
                 read_waker: None,
             })),
+        }
+    }
+
+    // Writes and flushes may be polled before the reader gets its timer wakeup.
+    fn check_deadline(&mut self) {
+        if let TcpState::Buffering(buffering) = &self.state
+            && Instant::now() >= buffering.timer.deadline()
+        {
+            self.start_connect(None, false);
         }
     }
 
@@ -201,7 +210,7 @@ impl AsyncRead for SniffingTcpStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         if let TcpState::Buffering(buffering) = &mut self.state {
-            if buffering.deadline.as_mut().poll(cx).is_pending() {
+            if buffering.timer.as_mut().poll(cx).is_pending() {
                 buffering.read_waker = Some(cx.waker().clone());
                 return Poll::Pending;
             }
@@ -221,6 +230,7 @@ impl AsyncWrite for SniffingTcpStream {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
+        self.check_deadline();
         if let TcpState::Buffering(buffering) = &mut self.state {
             if data.is_empty() {
                 return Poll::Ready(Ok(0));
@@ -250,6 +260,7 @@ impl AsyncWrite for SniffingTcpStream {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.check_deadline();
         if matches!(self.state, TcpState::Buffering(_)) {
             return Poll::Ready(Ok(()));
         }
@@ -364,5 +375,55 @@ impl Datagram for SniffingUdp {
             UdpState::Pending(_) => std::future::pending().await,
             UdpState::Failed => anyhow::bail!("UDP sniffed session failed"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Config, Engine, platform::Native};
+    use calibox_core::Handler;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::time::{sleep, timeout};
+
+    #[tokio::test]
+    async fn late_write_falls_back_without_a_pending_read() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let target = listener.local_addr()?;
+        let yaml = format!(
+            "inbounds: [{{name: local, type: socks5, listen: '127.0.0.1:1080'}}]
+dns: {{enable: false}}
+sniffer: {{enable: true, timeout: 20, sniff: {{http: {{ports: [{}]}}}}}}
+route:
+  - DOMAIN,late.test,REJECT
+  - MATCH,DIRECT",
+            target.port()
+        );
+        let cfg = Config::parse("test.yaml".as_ref(), &yaml)?;
+        let engine = Engine::build(&cfg, Arc::new(Native), true, None)?;
+        let flow = Flow {
+            inbound: "local".into(),
+            user: None,
+            source: "127.0.0.1:12345".parse()?,
+            host: target.ip().to_string(),
+            port: target.port(),
+        };
+        let mut stream = engine.connect(flow).await?;
+        let request = b"GET / HTTP/1.1\r\nHost: late.test\r\n\r\n";
+        stream.write_all(&request[..3]).await?;
+        sleep(Duration::from_millis(40)).await;
+        stream.write_all(&request[3..]).await?;
+        stream.shutdown().await?;
+        let (mut peer, _) = timeout(Duration::from_secs(2), listener.accept()).await??;
+        let mut got = Vec::new();
+        timeout(Duration::from_secs(2), peer.read_to_end(&mut got)).await??;
+        assert_eq!(got, request);
+        peer.write_all(b"ok").await?;
+        let mut response = [0; 2];
+        timeout(Duration::from_secs(2), stream.read_exact(&mut response)).await??;
+        assert_eq!(&response, b"ok");
+        Ok(())
     }
 }

@@ -59,10 +59,12 @@ pub fn parse_http(buf: &[u8]) -> HttpParse {
         };
     };
 
-    let request_line = trim_cr(&head[..first_nl]);
-    // Basic sanity: request line should contain " HTTP/" (e.g., HTTP/1.0 or HTTP/1.1).
-    if !contains_subslice(request_line, b" HTTP/1.") && !contains_subslice(request_line, b" HTTP/2")
-    {
+    let mut fields = trim_cr(&head[..first_nl]).splitn(3, |&b| b == b' ');
+    // The method was checked above. Require a target and a complete HTTP/1.x version.
+    fields.next();
+    let target = fields.next().unwrap_or_default();
+    let minor = fields.next().and_then(|v| v.strip_prefix(b"HTTP/1."));
+    if target.is_empty() || !matches!(minor, Some([b'0'..=b'9'])) {
         return HttpParse::NotMatched;
     }
 
@@ -108,10 +110,6 @@ pub fn parse_http(buf: &[u8]) -> HttpParse {
 
 fn trim_cr(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\r").unwrap_or(line)
-}
-
-fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 fn extract_host_from_header(value: &str) -> Option<&str> {
