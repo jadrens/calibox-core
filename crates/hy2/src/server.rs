@@ -1,10 +1,11 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use calibox_transport::{Flow, Handler};
 use quinn::{AsyncUdpSocket, Endpoint, Runtime};
 use tokio::{
     io::{copy_bidirectional, join},
+    sync::mpsc,
     task::JoinSet,
     time::timeout,
 };
@@ -131,10 +132,15 @@ async fn connection(
     let (_http, udp_enabled, user) = auth::server(&conn, config, site).await?;
     let mut receiver = udp::Receiver::default();
     let mut packet_id = 0u16;
-    let mut sessions = calibox_transport::udp::Sessions::<(u32, String)>::new(UDP_THRESHOLD);
-    if config.udp_idle_timeout != 0 {
-        sessions.set_idle(std::time::Duration::from_secs(config.udp_idle_timeout));
-    }
+    let conn_id: u32 = rand::random();
+    let udp_idle = if config.udp_idle_timeout != 0 {
+        Duration::from_secs(config.udp_idle_timeout)
+    } else {
+        Duration::from_secs(60)
+    };
+    let mut udp_sessions: HashMap<u32, mpsc::Sender<(Flow, String, Vec<u8>)>> = HashMap::new();
+    let mut udp_tasks = JoinSet::new();
+    let (reply_tx, mut reply_rx) = mpsc::channel::<(u32, String, Vec<u8>)>(256);
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
@@ -143,6 +149,7 @@ async fn connection(
                     tracing::debug!(%error, "HY2 request failed");
                 }
             }
+            Some(_) = udp_tasks.join_next(), if !udp_tasks.is_empty() => {}
             stream = conn.accept_bi(), if tasks.len() < MAX_REQUESTS => {
                 let (send, recv) = stream?;
                 let source = conn.remote_address();
@@ -154,9 +161,60 @@ async fn connection(
                 let packet = packet?;
                 let Ok((host, port)) = wire::split_target(&packet.address) else { continue };
                 let flow = Flow {user: Some(user), inbound: name.clone(), source: conn.remote_address(), host, port};
-                sessions.send((packet.session, packet.address), &handler, flow, packet.payload);
+                let item = (flow, packet.address, packet.payload);
+                let item = match udp_sessions.get(&packet.session) {
+                    Some(tx) => match tx.try_send(item) {
+                        Ok(()) => continue,
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            tracing::debug!("HY2 UDP session queue full, dropping datagram");
+                            continue;
+                        }
+                        Err(mpsc::error::TrySendError::Closed(item)) => item,
+                    },
+                    None => item,
+                };
+                if udp_sessions.len() >= UDP_THRESHOLD {
+                    udp_sessions.retain(|_, tx| !tx.is_closed());
+                    if udp_sessions.len() >= UDP_THRESHOLD {
+                        tracing::debug!("HY2 UDP session limit reached, dropping datagram");
+                        continue;
+                    }
+                }
+                let endpoint_id = ((u64::from(conn_id) << 32) | u64::from(packet.session)).to_be_bytes();
+                let session_handler = handler
+                    .clone()
+                    .udp_endpoint(endpoint_id)
+                    .unwrap_or_else(|| handler.clone());
+                let (tx, mut rx) = mpsc::channel::<(Flow, String, Vec<u8>)>(64);
+                let _ = tx.try_send(item);
+                udp_sessions.insert(packet.session, tx);
+                let reply_tx = reply_tx.clone();
+                let session_id = packet.session;
+                udp_tasks.spawn(async move {
+                    let mut sessions = calibox_transport::udp::Sessions::<String>::new(UDP_THRESHOLD);
+                    sessions.set_idle(udp_idle);
+                    sessions.set_reply_peer(|address, peer| *address = peer.to_string());
+                    let deadline = tokio::time::sleep(udp_idle);
+                    tokio::pin!(deadline);
+                    loop {
+                        tokio::select! {
+                            _ = &mut deadline => break,
+                            pkt = rx.recv() => {
+                                let Some((flow, address, payload)) = pkt else { break };
+                                deadline.as_mut().reset(tokio::time::Instant::now() + udp_idle);
+                                sessions.send(address, &session_handler, flow, payload);
+                            }
+                            (address, reply) = sessions.recv() => {
+                                deadline.as_mut().reset(tokio::time::Instant::now() + udp_idle);
+                                if reply_tx.send((session_id, address, reply)).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
             }
-            ((session, address), payload) = sessions.recv(), if udp_enabled => {
+            Some((session, address, payload)) = reply_rx.recv(), if udp_enabled => {
                 packet_id = packet_id.wrapping_add(1).max(1);
                 let packet = udp::Packet { session, address, payload };
                 if !matches!(timeout(TIMEOUT, packet.send(&conn, packet_id)).await, Ok(Ok(()))) {

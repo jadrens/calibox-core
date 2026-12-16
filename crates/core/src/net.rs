@@ -1,6 +1,43 @@
 //! The binary sets its egress mark once, before constructing any node.
-use std::{io, sync::OnceLock};
+use std::{
+    future::Future,
+    io,
+    net::{IpAddr, SocketAddr},
+    pin::Pin,
+    sync::{Arc, OnceLock, RwLock},
+};
 use tokio::net::{TcpSocket, TcpStream, ToSocketAddrs, lookup_host};
+
+pub type LookupFuture = Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>>;
+pub type HostResolver = dyn Fn(String, u16) -> LookupFuture + Send + Sync;
+
+static RESOLVER: RwLock<Option<Arc<HostResolver>>> = RwLock::new(None);
+
+/// Installs or clears the process-wide host resolver used by outbound server dials.
+/// Passing `None` falls back to the OS resolver.
+pub fn set_resolver(resolver: Option<Arc<HostResolver>>) {
+    *RESOLVER.write().unwrap() = resolver;
+}
+
+/// Resolves an outbound server hostname using the installed resolver hook when set,
+/// falling back to the OS resolver otherwise. IP literals bypass DNS completely.
+pub async fn resolve_host(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let resolver = RESOLVER.read().unwrap().clone();
+    if let Some(resolver) = resolver {
+        let addresses = resolver(host.to_owned(), port).await?;
+        if addresses.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no address resolved for {host}:{port}"),
+            ));
+        }
+        return Ok(addresses);
+    }
+    Ok(lookup_host((host, port)).await?.collect())
+}
 
 static MARK: OnceLock<u32> = OnceLock::new();
 
@@ -278,5 +315,34 @@ mod tests {
         }
         std::thread::sleep(std::time::Duration::from_millis(270));
         check_capacity().unwrap();
+    }
+
+    #[tokio::test]
+    async fn resolve_host_uses_installed_resolver_and_falls_back() {
+        // IP literals bypass the custom resolver.
+        set_resolver(Some(Arc::new(|host, port| {
+            Box::pin(async move {
+                if host == "custom.invalid" {
+                    Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))])
+                } else {
+                    Ok(Vec::new())
+                }
+            })
+        })));
+        assert_eq!(
+            resolve_host("192.0.2.1", 443).await.unwrap(),
+            vec![SocketAddr::from(([192, 0, 2, 1], 443))]
+        );
+        assert_eq!(
+            resolve_host("custom.invalid", 8443).await.unwrap(),
+            vec![SocketAddr::from(([127, 0, 0, 1], 8443))]
+        );
+        assert_eq!(
+            resolve_host("empty.invalid", 443).await.unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        set_resolver(None);
+        let loopback = resolve_host("localhost", 80).await.unwrap();
+        assert!(loopback.iter().any(|addr| addr.ip().is_loopback()));
     }
 }

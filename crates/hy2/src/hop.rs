@@ -3,6 +3,7 @@
 //! can listen on extra ports itself instead of relying on a DNAT rule.
 use std::{
     collections::HashMap,
+    fmt,
     io::{self, IoSliceMut},
     net::SocketAddr,
     pin::Pin,
@@ -10,7 +11,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
 
@@ -26,6 +27,10 @@ pub const MIN_INTERVAL: u64 = 5;
 /// Sockets one inbound may open for its own hop ports.
 pub const MAX_LISTEN_PORTS: usize = 256;
 const MAX_ROUTES: usize = 16384;
+const DRAIN_GRACE: Duration = Duration::from_secs(5);
+const MAX_DRAINING: usize = 2;
+
+pub type SocketFactory = Arc<dyn Fn() -> io::Result<Arc<dyn AsyncUdpSocket>> + Send + Sync>;
 
 /// A port list such as `443,20000-20100`.
 #[derive(Clone, Debug)]
@@ -77,14 +82,33 @@ impl Ports {
     }
 }
 
-/// Client side: QUIC addresses `server`, the wire uses the hop ports.
-#[derive(Debug)]
+struct HopState {
+    port: u16,
+    next_hop: Instant,
+    generation: u64,
+    active: Arc<dyn AsyncUdpSocket>,
+    draining: Vec<(Arc<dyn AsyncUdpSocket>, Instant)>,
+    recv_waker: Option<Waker>,
+}
+
+/// Client side: QUIC addresses `server`, the wire uses the hop ports and rotates
+/// to a fresh local UDP socket on each hop while draining the previous socket.
 pub struct Client {
-    inner: Arc<dyn AsyncUdpSocket>,
     server: SocketAddr,
     ports: Ports,
     interval: Duration,
-    current: Mutex<(u16, Instant)>,
+    make_socket: SocketFactory,
+    state: Mutex<HopState>,
+}
+
+impl fmt::Debug for Client {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Client")
+            .field("server", &self.server)
+            .field("ports", &self.ports)
+            .field("interval", &self.interval)
+            .finish()
+    }
 }
 
 impl Client {
@@ -93,43 +117,110 @@ impl Client {
         server: SocketAddr,
         ports: Ports,
         interval: Duration,
+        make_socket: SocketFactory,
     ) -> Self {
-        let current = Mutex::new((ports.pick(), Instant::now() + interval));
+        let state = Mutex::new(HopState {
+            port: ports.pick(),
+            next_hop: Instant::now() + interval,
+            generation: 0,
+            active: inner,
+            draining: Vec::new(),
+            recv_waker: None,
+        });
         Self {
-            inner,
             server,
             ports,
             interval,
-            current,
+            make_socket,
+            state,
         }
     }
 
-    fn port(&self) -> u16 {
-        let mut current = self.current.lock().unwrap();
+    fn active_and_port(&self) -> (Arc<dyn AsyncUdpSocket>, u16) {
+        let mut state = self.state.lock().unwrap();
         let now = Instant::now();
-        if now >= current.1 {
+        state.draining.retain(|(_, retire_at)| now < *retire_at);
+        if now >= state.next_hop {
             let mut next = self.ports.pick();
             // A hop always moves when there is another port to move to.
-            while next == current.0 && self.ports.len() > 1 {
+            while next == state.port && self.ports.len() > 1 {
                 next = self.ports.pick();
             }
-            *current = (next, now + self.interval);
+            state.port = next;
+            state.next_hop = now + self.interval;
+            match (self.make_socket)() {
+                Ok(fresh) => {
+                    let old = std::mem::replace(&mut state.active, fresh);
+                    let grace = self.interval.min(DRAIN_GRACE);
+                    state.draining.push((old, now + grace));
+                    while state.draining.len() > MAX_DRAINING {
+                        state.draining.remove(0);
+                    }
+                    state.generation = state.generation.wrapping_add(1);
+                    if let Some(waker) = state.recv_waker.take() {
+                        waker.wake();
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "HY2 hop failed to open fresh local UDP socket, keeping current socket"
+                    );
+                }
+            }
         }
-        current.0
+        (state.active.clone(), state.port)
+    }
+}
+
+struct ClientPoller {
+    client: Arc<Client>,
+    generation: u64,
+    inner: Pin<Box<dyn UdpPoller>>,
+}
+
+impl fmt::Debug for ClientPoller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientPoller")
+            .field("generation", &self.generation)
+            .finish()
+    }
+}
+
+impl UdpPoller for ClientPoller {
+    fn poll_writable(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
+        let (generation, active) = {
+            let state = self.client.state.lock().unwrap();
+            (state.generation, state.active.clone())
+        };
+        if self.generation != generation {
+            self.generation = generation;
+            self.inner = active.create_io_poller();
+        }
+        self.inner.as_mut().poll_writable(cx)
     }
 }
 
 impl AsyncUdpSocket for Client {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        self.inner.clone().create_io_poller()
+        let (generation, active) = {
+            let state = self.state.lock().unwrap();
+            (state.generation, state.active.clone())
+        };
+        Box::pin(ClientPoller {
+            client: self,
+            generation,
+            inner: active.create_io_poller(),
+        })
     }
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
+        let (socket, port) = self.active_and_port();
         let mut destination = transmit.destination;
         if destination == self.server {
-            destination.set_port(self.port());
+            destination.set_port(port);
         }
-        self.inner.try_send(&Transmit {
+        socket.try_send(&Transmit {
             destination,
             ecn: transmit.ecn,
             contents: transmit.contents,
@@ -144,35 +235,56 @@ impl AsyncUdpSocket for Client {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        let result = self.inner.poll_recv(cx, bufs, meta);
-        if let Poll::Ready(Ok(count)) = result {
-            for meta in &mut meta[..count] {
-                if meta.addr.ip() == self.server.ip() && self.ports.contains(meta.addr.port()) {
-                    meta.addr.set_port(self.server.port());
+        let (active, draining) = {
+            let mut state = self.state.lock().unwrap();
+            let now = Instant::now();
+            state.draining.retain(|(_, retire_at)| now < *retire_at);
+            state.recv_waker = Some(cx.waker().clone());
+            let draining: Vec<_> = state.draining.iter().map(|(s, _)| s.clone()).collect();
+            (state.active.clone(), draining)
+        };
+        let rewrite = |count: usize, meta: &mut [RecvMeta]| {
+            for item in &mut meta[..count] {
+                if item.addr.ip() == self.server.ip() && self.ports.contains(item.addr.port()) {
+                    item.addr.set_port(self.server.port());
                 }
             }
+        };
+        match active.poll_recv(cx, bufs, meta) {
+            Poll::Ready(Ok(count)) => {
+                rewrite(count, meta);
+                return Poll::Ready(Ok(count));
+            }
+            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+            Poll::Pending => {}
         }
-        result
+        for old in draining {
+            if let Poll::Ready(Ok(count)) = old.poll_recv(cx, bufs, meta) {
+                rewrite(count, meta);
+                return Poll::Ready(Ok(count));
+            }
+        }
+        Poll::Pending
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.inner.local_addr()
+        self.state.lock().unwrap().active.local_addr()
     }
 
     fn max_transmit_segments(&self) -> usize {
-        self.inner.max_transmit_segments()
+        self.state.lock().unwrap().active.max_transmit_segments()
     }
 
     fn max_receive_segments(&self) -> usize {
-        self.inner.max_receive_segments()
+        self.state.lock().unwrap().active.max_receive_segments()
     }
 
     fn max_receive_batch(&self) -> usize {
-        self.inner.max_receive_batch()
+        self.state.lock().unwrap().active.max_receive_batch()
     }
 
     fn may_fragment(&self) -> bool {
-        self.inner.may_fragment()
+        self.state.lock().unwrap().active.may_fragment()
     }
 }
 
@@ -307,6 +419,94 @@ mod tests {
         for spec in ["", "0", "2-1", "1-3,3-4", "a", "70000", "1,,2"] {
             assert!(Ports::parse(spec).is_err(), "{spec}");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn client_rotates_local_socket_and_drains_previous() -> Result<()> {
+        use quinn::Runtime;
+
+        let runtime = Arc::new(quinn::TokioRuntime);
+        let peer_a = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let peer_b = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let port_a = peer_a.local_addr()?.port();
+        let port_b = peer_b.local_addr()?.port();
+        let ports = Ports::parse(&format!("{port_a},{port_b}"))?;
+        let server = SocketAddr::from(([127, 0, 0, 1], port_a));
+
+        let bind: SocketAddr = "127.0.0.1:0".parse()?;
+        let initial = runtime.wrap_udp_socket(calibox_transport::net::udp_socket(bind)?)?;
+        let factory_rt = runtime.clone();
+        let client = Arc::new(Client::new(
+            initial,
+            server,
+            ports,
+            Duration::from_millis(60),
+            Arc::new(move || {
+                let raw = calibox_transport::net::udp_socket(bind)?;
+                factory_rt.wrap_udp_socket(raw)
+            }),
+        ));
+
+        async fn send_one(
+            client: &Client,
+            poller: &mut Pin<Box<dyn UdpPoller>>,
+            destination: SocketAddr,
+            payload: &[u8],
+        ) -> io::Result<()> {
+            loop {
+                std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx)).await?;
+                match client.try_send(&Transmit {
+                    destination,
+                    ecn: None,
+                    contents: payload,
+                    segment_size: None,
+                    src_ip: None,
+                }) {
+                    Ok(()) => return Ok(()),
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+
+        let mut poller = client.clone().create_io_poller();
+        let first_local = client.local_addr()?;
+        send_one(&client, &mut poller, server, b"first").await?;
+        let mut buf_a = [0u8; 64];
+        let mut buf_b = [0u8; 64];
+        let (first_peer, first_from) = tokio::select! {
+            r = peer_a.recv_from(&mut buf_a) => (&peer_a, r?.1),
+            r = peer_b.recv_from(&mut buf_b) => (&peer_b, r?.1),
+        };
+        assert_eq!(first_from, first_local);
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        send_one(&client, &mut poller, server, b"second").await?;
+        let second_local = client.local_addr()?;
+        assert_ne!(second_local, first_local, "local UDP port did not rotate");
+        let (second_peer, second_from) = tokio::select! {
+            r = peer_a.recv_from(&mut buf_a) => (&peer_a, r?.1),
+            r = peer_b.recv_from(&mut buf_b) => (&peer_b, r?.1),
+        };
+        assert_eq!(second_from, second_local);
+        assert_ne!(
+            first_peer.local_addr()?.port(),
+            second_peer.local_addr()?.port()
+        );
+
+        // An in-flight reply sent to the OLD local socket is still received while draining.
+        first_peer.send_to(b"late-reply", first_local).await?;
+        let mut recv_buf = [0u8; 64];
+        let mut meta = [RecvMeta::default()];
+        let count = std::future::poll_fn(|cx| {
+            let mut slices = [IoSliceMut::new(&mut recv_buf)];
+            client.poll_recv(cx, &mut slices, &mut meta)
+        })
+        .await?;
+        assert_eq!(count, 1);
+        assert_eq!(&recv_buf[..meta[0].len], b"late-reply");
+        assert_eq!(meta[0].addr, server);
         Ok(())
     }
 }

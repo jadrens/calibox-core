@@ -53,6 +53,7 @@ pub struct Config {
     pub fake_ip_filter: Vec<String>,
     pub nameserver: Vec<String>,
     pub default_nameserver: Vec<String>,
+    pub proxy_server_nameserver: Vec<String>,
     pub cache: Cache,
     pub hosts: Hosts,
 }
@@ -69,6 +70,7 @@ impl Default for Config {
             fake_ip_filter: Vec::new(),
             nameserver: Vec::new(),
             default_nameserver: Vec::new(),
+            proxy_server_nameserver: Vec::new(),
             cache: Cache::default(),
             hosts: Hosts::default(),
         }
@@ -89,6 +91,9 @@ impl Config {
             *entry = upstream::resolve_ca_in_spec(entry, base);
         }
         for entry in &mut self.default_nameserver {
+            *entry = upstream::resolve_ca_in_spec(entry, base);
+        }
+        for entry in &mut self.proxy_server_nameserver {
             *entry = upstream::resolve_ca_in_spec(entry, base);
         }
     }

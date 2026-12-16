@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    net::SocketAddr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU32, Ordering},
@@ -143,7 +144,7 @@ impl Receiver {
     }
 }
 
-type Pending = Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>;
+type Pending = Mutex<HashMap<u32, mpsc::Sender<(String, Vec<u8>)>>>;
 
 pub struct Client {
     pending: Arc<Pending>,
@@ -158,7 +159,7 @@ impl Client {
             let mut receiver = Receiver::default();
             while let Ok(packet) = receiver.receive(&conn).await {
                 if let Some(tx) = replies.lock().unwrap().get(&packet.session) {
-                    let _ = tx.try_send(packet.payload);
+                    let _ = tx.try_send((packet.address, packet.payload));
                 }
             }
             replies.lock().unwrap().clear();
@@ -185,12 +186,15 @@ impl Client {
         );
         ensure!(!pending.contains_key(&session), "HY2 UDP session busy");
         pending.insert(session, tx);
+        let target = address.parse::<SocketAddr>().ok();
         Ok(Box::new(Association {
             _owner: owner,
             pending: self.pending.clone(),
             session,
             conn,
             address,
+            target,
+            reply_peer: None,
             rx,
             packet_id: 0,
         }))
@@ -204,7 +208,9 @@ struct Association {
     session: u32,
     conn: Connection,
     address: String,
-    rx: mpsc::Receiver<Vec<u8>>,
+    target: Option<SocketAddr>,
+    reply_peer: Option<SocketAddr>,
+    rx: mpsc::Receiver<(String, Vec<u8>)>,
     packet_id: u16,
 }
 
@@ -228,7 +234,26 @@ impl calibox_transport::udp::Datagram for Association {
     }
 
     async fn recv(&mut self) -> Result<Vec<u8>> {
-        self.rx.recv().await.context("HY2 UDP connection closed")
+        loop {
+            let (address, payload) = self.rx.recv().await.context("HY2 UDP connection closed")?;
+            if let Some(target) = self.target {
+                if let Ok(sender) = address.parse::<SocketAddr>() {
+                    if !calibox_transport::udp::same_reply_family(target, sender) {
+                        continue;
+                    }
+                    self.reply_peer = Some(sender);
+                } else {
+                    self.reply_peer = None;
+                }
+            } else {
+                self.reply_peer = None;
+            }
+            return Ok(payload);
+        }
+    }
+
+    fn reply_peer(&self) -> Option<SocketAddr> {
+        self.reply_peer
     }
 }
 
