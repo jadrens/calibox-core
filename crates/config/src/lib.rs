@@ -113,6 +113,8 @@ pub struct Config {
     #[serde(default)]
     pub dns: calibox_dns::Config,
     #[serde(default)]
+    pub sniffer: calibox_sniffer::Config,
+    #[serde(default)]
     pub proxy: Proxy,
     pub route: Vec<String>,
     pub external_controller: Option<SocketAddr>,
@@ -202,6 +204,7 @@ impl Config {
         let mut names = HashSet::new();
         let mut addresses = HashSet::new();
         ensure!(self.dns.mode == "fake-ip", "only fake-ip DNS is supported");
+        self.sniffer.validate()?;
         if self.dns.enable {
             ensure!(self.dns.listen.port() != 0, "DNS port must be nonzero");
             addresses.insert(self.dns.listen);

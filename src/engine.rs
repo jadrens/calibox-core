@@ -18,6 +18,25 @@ type Bindings = HashMap<String, Vec<Option<Arc<Account>>>>;
 struct Routing {
     mode: Mode,
     process: ProcessMode,
+    sniffing: bool,
+}
+
+pub(crate) struct PreSniff {
+    pub(crate) original: Option<std::net::SocketAddr>,
+    pub(crate) restored_host: String,
+    pub(crate) is_fake_ip: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct Dispatcher {
+    platform: Arc<dyn Platform>,
+    dns: Resolver,
+    router: Arc<Router>,
+    groups: Arc<Groups>,
+    nodes: Arc<HashMap<String, Arc<dyn Handler>>>,
+    stats: Arc<Stats>,
+    routing: Arc<parking_lot::RwLock<Routing>>,
+    pub(crate) sniffer: Arc<calibox_sniffer::Sniffer>,
 }
 
 pub struct Engine {
@@ -28,14 +47,15 @@ pub struct Engine {
     platform: Arc<dyn Platform>,
     pub dns: Resolver,
     router: Arc<Router>,
-    groups: Groups,
-    nodes: HashMap<String, Arc<dyn Handler>>,
+    groups: Arc<Groups>,
+    nodes: Arc<HashMap<String, Arc<dyn Handler>>>,
     pub stats: Arc<Stats>,
     public_config: Value,
     public_nodes: Value,
     history: crate::delay::History,
     probes: tokio::sync::Semaphore,
-    routing: parking_lot::RwLock<Routing>,
+    routing: Arc<parking_lot::RwLock<Routing>>,
+    sniffer: Arc<calibox_sniffer::Sniffer>,
 }
 impl Engine {
     pub fn build(
@@ -174,6 +194,7 @@ impl Engine {
                 (node.name.clone(), list)
             })
             .collect();
+        let sniffer = Arc::new(calibox_sniffer::Sniffer::new(cfg.sniffer.clone())?);
         Ok(Self {
             runtime: None,
             udp_endpoints: Default::default(),
@@ -182,14 +203,14 @@ impl Engine {
             platform,
             dns,
             router: Arc::new(router),
-            groups,
-            nodes,
+            groups: Arc::new(groups),
+            nodes: Arc::new(nodes),
             stats: Arc::default(),
             public_config,
             public_nodes,
             history: crate::delay::History::new(),
             probes: tokio::sync::Semaphore::new(16),
-            routing: parking_lot::RwLock::new(Routing {
+            routing: Arc::new(parking_lot::RwLock::new(Routing {
                 mode: cfg.mode,
                 process: cfg
                     .find_process_mode
@@ -198,7 +219,9 @@ impl Engine {
                     } else {
                         ProcessMode::Strict
                     }),
-            }),
+                sniffing: sniffer.enabled_by_default(),
+            })),
+            sniffer,
         })
     }
     async fn measure(&self, name: &str, query: &calibox_webapi::Delay) -> u16 {
@@ -232,45 +255,95 @@ impl Engine {
         }
         Ok(account)
     }
+    fn dispatcher(&self) -> Dispatcher {
+        Dispatcher {
+            platform: self.platform.clone(),
+            dns: self.dns.clone(),
+            router: self.router.clone(),
+            groups: self.groups.clone(),
+            nodes: self.nodes.clone(),
+            stats: self.stats.clone(),
+            routing: self.routing.clone(),
+            sniffer: self.sniffer.clone(),
+        }
+    }
+
     pub(crate) async fn associate_udp(
         &self,
-        mut flow: Flow,
+        flow: Flow,
         mappings: Option<&crate::fullcone::PacketHandler>,
     ) -> Result<Option<calibox_core::udp::Association>> {
-        let account = self.account(&flow)?;
+        let account = self.account(&flow)?.cloned();
         if self.dns.intercepts(flow.port) {
             return Ok(None);
         }
-        let decision = self.dispatch(&mut flow, "udp").await?;
-        let session = if let Some(mappings) = mappings
-            && decision.chains[0] == "DIRECT"
-            && (account.is_none() || mappings.endpoint.is_some())
-            && let Ok(ip) = flow.host.parse::<std::net::IpAddr>()
-        {
-            mappings.direct(&flow, std::net::SocketAddr::new(ip, flow.port))?
-        } else {
-            timeout(
-                Duration::from_secs(15),
-                self.nodes[&decision.chains[0]].associate(flow.clone()),
+        let dispatcher = self.dispatcher();
+        let pre = dispatcher.prepare(&flow).await?;
+        if self.routing.read().sniffing
+            && let Some(plan) = self.sniffer.udp_plan(
+                flow.source,
+                pre.original.map(|s| s.ip()),
+                &pre.restored_host,
+                flow.port,
+                pre.is_fake_ip,
             )
-            .await??
-            .context("selected outbound does not support UDP")?
-        };
-        let session = match account {
-            Some(a) => a.datagram(session),
-            None => session,
-        };
-        Ok(Some(Box::new(TrackedUdp {
-            session,
-            meter: self.stats.open(flow, decision, "udp"),
-        })))
+        {
+            return Ok(Some(Box::new(crate::sniff::SniffingUdp::new(
+                dispatcher,
+                flow,
+                pre,
+                account,
+                mappings.cloned(),
+                plan,
+            ))));
+        }
+        Ok(Some(
+            dispatcher
+                .establish_udp(flow, pre, account, mappings.cloned(), None)
+                .await?,
+        ))
     }
+}
 
-    async fn dispatch(&self, flow: &mut Flow, network: &'static str) -> Result<Decision> {
+impl Dispatcher {
+    pub(crate) async fn prepare(&self, flow: &Flow) -> Result<PreSniff> {
         ensure!(flow.port != 0 && !flow.host.is_empty(), "invalid target");
         let host = flow.host.clone();
         let source = flow.source;
-        let pool = self.dns.pool.clone();
+        let port = flow.port;
+        let original = host
+            .parse()
+            .ok()
+            .map(|ip| std::net::SocketAddr::new(ip, port));
+        let Some(pool) = self.dns.pool.clone() else {
+            return Ok(PreSniff {
+                original,
+                restored_host: host,
+                is_fake_ip: false,
+            });
+        };
+        tokio::task::spawn_blocking(move || -> Result<PreSniff> {
+            let restored = pool
+                .restore(&host)
+                .inspect_err(|e| tracing::warn!(%source, %e, "Fake-IP rejected"))?;
+            let is_fake_ip = original.is_some() && restored != host;
+            Ok(PreSniff {
+                original,
+                restored_host: restored,
+                is_fake_ip,
+            })
+        })
+        .await?
+    }
+
+    async fn dispatch(
+        &self,
+        flow: &mut Flow,
+        pre: PreSniff,
+        network: &'static str,
+        sniffed: Option<calibox_sniffer::SniffResult>,
+    ) -> Result<Decision> {
+        let source = flow.source;
         let routing = *self.routing.read();
         let lookup = match (routing.process, routing.mode) {
             (ProcessMode::Always, _) => OwnerLookup::Process,
@@ -281,25 +354,33 @@ impl Engine {
         let router = self.router.clone();
         let inbound = flow.inbound.clone();
         let port = flow.port;
-        let (host, target, rule, process, path, uid) =
+
+        let sniff_host = sniffed.as_ref().map(|s| s.domain.clone());
+        let sniff_proto = sniffed.as_ref().map(|s| s.protocol.as_str());
+        let override_dest = sniffed.as_ref().is_some_and(|s| s.override_destination);
+        let route_host = sniff_host
+            .clone()
+            .unwrap_or_else(|| pre.restored_host.clone());
+        let dial_host = if override_dest {
+            route_host.clone()
+        } else {
+            pre.restored_host
+        };
+        let route_ip = if pre.is_fake_ip {
+            None
+        } else {
+            pre.original.map(|s| s.ip())
+        };
+        let original = pre.original;
+
+        let (target, rule, process, path, uid) =
             tokio::task::spawn_blocking(move || -> Result<_> {
-                // getConnectionOwnerUid needs the original IP tuple, before Fake-IP restoration.
-                let original = host
-                    .parse()
-                    .ok()
-                    .map(|ip| std::net::SocketAddr::new(ip, port));
-                let host = match pool {
-                    Some(pool) => pool
-                        .restore(&host)
-                        .inspect_err(|e| tracing::warn!(%source,%e,"Fake-IP rejected"))?,
-                    None => host,
-                };
                 let mut owner = platform.and_then(|os| {
                     os.owner(source, original, network, lookup == OwnerLookup::Process)
                 });
                 let ctx = Context {
-                    ip: host.parse().ok(),
-                    host,
+                    ip: route_ip,
+                    host: route_host,
                     source,
                     port,
                     inbound,
@@ -318,13 +399,29 @@ impl Engine {
                     Mode::Global => ("GLOBAL".into(), None),
                     Mode::Direct => ("DIRECT".into(), None),
                 };
-                Ok((ctx.host, target, rule, process, ctx.process, uid))
+                Ok((target, rule, process, ctx.process, uid))
             })
             .await??;
-        flow.host = host;
+        flow.host = dial_host;
         let chains = self.groups.chains(&target)?;
         let name = &chains[0];
-        tracing::debug!(inbound=%flow.inbound,%source,host=%flow.host,port=flow.port,network,%target,%name,"route");
+        if let (Some(proto), Some(sniffed_domain)) = (sniff_proto, sniff_host.as_deref()) {
+            tracing::debug!(
+                inbound=%flow.inbound,
+                %source,
+                host=%flow.host,
+                sniff_protocol=%proto,
+                sniff_host=%sniffed_domain,
+                override_destination=override_dest,
+                port=flow.port,
+                network,
+                %target,
+                %name,
+                "route"
+            );
+        } else {
+            tracing::debug!(inbound=%flow.inbound,%source,host=%flow.host,port=flow.port,network,%target,%name,"route");
+        }
         calibox_webapi::monitor::route(network, &flow.inbound, name);
         ensure!(name != "REJECT", "route rejected");
         Ok(Decision {
@@ -333,7 +430,62 @@ impl Engine {
             process,
             path,
             uid,
+            sniff_host,
         })
+    }
+
+    pub(crate) async fn connect_tcp(
+        &self,
+        mut flow: Flow,
+        pre: PreSniff,
+        account: Option<Arc<Account>>,
+        close: calibox_core::CancellationToken,
+        sniffed: Option<calibox_sniffer::SniffResult>,
+    ) -> Result<Stream> {
+        let decision = self.dispatch(&mut flow, pre, "tcp", sniffed).await?;
+        let stream = timeout(
+            Duration::from_secs(15),
+            self.nodes[&decision.chains[0]].connect(flow.clone()),
+        )
+        .await??;
+        let stream = match account {
+            Some(a) => a.stream(stream),
+            None => stream,
+        };
+        Ok(self.stats.track_with_token(stream, flow, decision, close))
+    }
+
+    pub(crate) async fn establish_udp(
+        &self,
+        mut flow: Flow,
+        pre: PreSniff,
+        account: Option<Arc<Account>>,
+        mappings: Option<crate::fullcone::PacketHandler>,
+        sniffed: Option<calibox_sniffer::SniffResult>,
+    ) -> Result<calibox_core::udp::Association> {
+        let decision = self.dispatch(&mut flow, pre, "udp", sniffed).await?;
+        let session = if let Some(mappings) = mappings
+            && decision.chains[0] == "DIRECT"
+            && (account.is_none() || mappings.endpoint.is_some())
+            && let Ok(ip) = flow.host.parse::<std::net::IpAddr>()
+        {
+            mappings.direct(&flow, std::net::SocketAddr::new(ip, flow.port))?
+        } else {
+            timeout(
+                Duration::from_secs(15),
+                self.nodes[&decision.chains[0]].associate(flow.clone()),
+            )
+            .await??
+            .context("selected outbound does not support UDP")?
+        };
+        let session = match account {
+            Some(a) => a.datagram(session),
+            None => session,
+        };
+        Ok(Box::new(TrackedUdp {
+            session,
+            meter: self.stats.open(flow, decision, "udp"),
+        }))
     }
 }
 #[async_trait::async_trait]
@@ -354,8 +506,8 @@ impl Handler for Engine {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
         Ok(self.open_tcp(flow).await?.0)
     }
-    async fn open_tcp(&self, mut flow: Flow) -> Result<calibox_core::TcpSession> {
-        let account = self.account(&flow)?;
+    async fn open_tcp(&self, flow: Flow) -> Result<calibox_core::TcpSession> {
+        let account = self.account(&flow)?.cloned();
         if self.dns.intercepts(flow.port) {
             let stream: Stream = Box::new(self.dns.connect()?);
             return Ok((
@@ -366,17 +518,34 @@ impl Handler for Engine {
                 self.stats.retired.child_token(),
             ));
         }
-        let decision = self.dispatch(&mut flow, "tcp").await?;
-        let stream = timeout(
-            Duration::from_secs(15),
-            self.nodes[&decision.chains[0]].connect(flow.clone()),
-        )
-        .await??;
-        let stream = match account {
-            Some(a) => a.stream(stream),
-            None => stream,
-        };
-        Ok(self.stats.track(stream, flow, decision))
+        let dispatcher = self.dispatcher();
+        let pre = dispatcher.prepare(&flow).await?;
+        let close = self.stats.retired.child_token();
+        if self.routing.read().sniffing
+            && let Some(plan) = self.sniffer.tcp_plan(
+                flow.source,
+                pre.original.map(|s| s.ip()),
+                &pre.restored_host,
+                flow.port,
+                pre.is_fake_ip,
+            )
+        {
+            return Ok((
+                Box::new(crate::sniff::SniffingTcpStream::new(
+                    dispatcher,
+                    flow,
+                    pre,
+                    account,
+                    close.clone(),
+                    plan,
+                )),
+                close,
+            ));
+        }
+        let stream = dispatcher
+            .connect_tcp(flow, pre, account, close.clone(), None)
+            .await?;
+        Ok((stream, close))
     }
     async fn associate(&self, flow: Flow) -> Result<Option<calibox_core::udp::Association>> {
         self.associate_udp(flow, None).await
@@ -525,6 +694,7 @@ impl Control for Engine {
         let mut config = self.public_config.clone();
         config["mode"] = json!(routing.mode);
         config["find-process-mode"] = json!(routing.process);
+        config["sniffing"] = json!(routing.sniffing);
         config
     }
     fn patch_configs(&self, patch: Value) -> Result<(), ControlError> {
@@ -535,18 +705,25 @@ impl Control for Engine {
         let mut routing = self.routing.write();
         let mut next = *routing;
         for (key, value) in fields {
-            let value = value
-                .as_str()
-                .ok_or(ControlError::Invalid)?
-                .to_ascii_lowercase();
             match key.as_str() {
                 "mode" => {
+                    let value = value
+                        .as_str()
+                        .ok_or(ControlError::Invalid)?
+                        .to_ascii_lowercase();
                     next.mode = serde_json::from_value(Value::String(value))
                         .map_err(|_| ControlError::Invalid)?
                 }
                 "find-process-mode" => {
+                    let value = value
+                        .as_str()
+                        .ok_or(ControlError::Invalid)?
+                        .to_ascii_lowercase();
                     next.process = serde_json::from_value(Value::String(value))
                         .map_err(|_| ControlError::Invalid)?
+                }
+                "sniffing" => {
+                    next.sniffing = value.as_bool().ok_or(ControlError::Invalid)?;
                 }
                 _ => return Err(ControlError::Invalid),
             }

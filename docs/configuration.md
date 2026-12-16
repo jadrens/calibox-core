@@ -170,6 +170,38 @@ hosts 直接返回真实 IP，客户端后续按 IP 连接时使用 IP 路由规
 
 `ttl` 和 `retention` 单位为秒，满足 `0 < ttl <= retention`。DNS 命中会续期，`sliding` 控制反查续期。指定 `database: leases.sqlite` 可持久化租约和隔离地址。升级配置时将原 `range` 按地址族拆成两个数组，并将原 DNS 下的 `ttl`、`retention`、`capacity`、`sliding`、`database` 移到 `dns.cache`。详见 [DNS 生命周期](../crates/dns/README.md)。
 
+## Sniffer（协议嗅探）
+
+```yaml
+sniffer:
+  enable: true
+  parse-pure-ip: true
+  force-dns-mapping: true
+  override-destination: true
+  timeout: 100
+  sniff:
+    http:
+      ports: [80, 8080-8880]
+      override-destination: false
+    tls:
+      ports: [443, 8443]
+    quic:
+      ports: [443, 8443]
+  force-domain:
+    - '+.v2ex.com'
+  skip-domain:
+    - '*.push.apple.com'
+  skip-src-address:
+    - 192.168.0.3/32
+  skip-dst-address:
+    - 192.168.0.4/32
+```
+
+- `enable` 默认 `false`。未显式配置 `sniff` 时默认启用 `http`（`80`、`8080-8880`）、`tls`（`443`、`8443`）与 `quic`（`443`、`8443`）；显式配置 `sniff` 时仅启用已声明且端口非空的协议。
+- `parse-pure-ip`（默认 `true`）控制是否嗅探纯 IP 目标，`force-dns-mapping`（默认 `true`）控制是否对 Fake-IP 还原后的域名继续嗅探。`force-domain` 强制嗅探命中域名，`skip-domain` 同时跳过入站与嗅探结果中的命中域名（支持精确、`*.` 单层与 `+.` 后缀模式），`skip-src-address` / `skip-dst-address` 跳过指定源/目的 IP 或 CIDR。
+- `override-destination`（默认 `true`）控制是否用嗅探域名覆盖发往出站的目标，各协议可单独覆盖该值；设为 `false` 时仅用于路由匹配并在 `/connections` 的 `metadata.sniffHost` 中记录。
+- `timeout`（默认 `100` ms，范围 `1..=10000`）限制 TCP 首包等待时长，超时或非目标协议时自动回退原目标（兼容服务端先发数据的协议）。可通过控制器 `GET /configs` 查看 `sniffing` 状态，并用 `PATCH /configs`（`{"sniffing": true|false}`）运行时切换。
+
 ## 路由与策略组
 
 [Fake-IP 参数和生命周期](../crates/dns/README.md) 说明如何选择双栈、过期、滑动续期和持久化。顶层 `route` 是必填的非空规则列表。按顺序取首条命中，未命中则拒绝。还原为域名后，目标 `GEOIP`、`IP-CIDR` 缺少真实 IP 时跳过，域名匹配使用 `DOMAIN` 系列和 `GEOSITE`。`data-dir` 指向本地 DAT、MMDB 或规则集目录。进程查找失败时继续匹配后续规则。[规则类型与格式](../crates/route/README.md)

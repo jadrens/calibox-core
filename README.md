@@ -34,7 +34,7 @@ Android 可从[原生 CLI 示例](examples/android.yaml)开始。手动设置客
 | --- | --- |
 | core、config | `Flow`、`Handler`、异步流和 YAML 配置模型 |
 | inbound、outbound | 协议注册、监听及内置 DIRECT |
-| [DNS](crates/dns/README.md)、[route](crates/route/README.md)、group | Fake-IP 租约、离线规则、嵌套 select 组 |
+| [DNS](crates/dns/README.md)、[route](crates/route/README.md)、[sniffer](crates/sniffer/README.md)、group | Fake-IP 租约、离线规则、TLS/HTTP/QUIC 协议嗅探、嵌套 select 组 |
 | [proxy](crates/proxy/README.md)、[HY2](crates/hy2/README.md)、[dirtls](crates/dirtls/README.md) | 两端的协议适配器 |
 | [Linux](crates/linux/README.md)、[TUN](crates/tun/README.md) | 进程查找、GNOME 系统代理和三层设备 |
 | [Web API](crates/webapi/README.md) | Clash 风格的控制和流量查询 |
