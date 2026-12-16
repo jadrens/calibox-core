@@ -147,8 +147,10 @@ async fn relay_tls(
 }
 
 // Keep the prefix across timeouts. Only the ClientHello may be retried, never application data.
-async fn prefix(input: &mut tokio::io::DuplexStream, data: &mut Vec<u8>) -> Result<()> {
-    data.push(input.read_u8().await?);
+async fn prefix(input: &mut (impl AsyncRead + Unpin), data: &mut Vec<u8>) -> Result<()> {
+    if data.is_empty() {
+        data.push(input.read_u8().await?);
+    }
     if data[0] != 22 {
         return Ok(());
     }
@@ -157,11 +159,122 @@ async fn prefix(input: &mut tokio::io::DuplexStream, data: &mut Vec<u8>) -> Resu
         data.push(byte);
     }
     let n = u16::from_be_bytes([data[3], data[4]]) as usize;
-    if n <= 16384 {
-        let mut rest = input.take(n as u64);
+    if n <= 16384 && data.len() < 5 + n {
+        let mut rest = input.take((5 + n - data.len()) as u64);
         rest.read_to_end(data).await?;
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn read_tcp_ref(socket: &TcpStream, buf: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        socket.readable().await?;
+        match socket.try_read(buf) {
+            Ok(n) => return Ok(n),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn write_all_tcp_ref(
+    socket: &TcpStream,
+    mut data: &[u8],
+    on_written: impl Fn(usize),
+) -> std::io::Result<()> {
+    while !data.is_empty() {
+        socket.writable().await?;
+        match socket.try_write(data) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                on_written(n);
+                data = &data[n..];
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn copy_tcp_ref(
+    from: &TcpStream,
+    to: &TcpStream,
+    delivered: impl Fn(usize),
+) -> std::io::Result<()> {
+    let mut buf = vec![0u8; 16384];
+    loop {
+        let n = read_tcp_ref(from, &mut buf).await?;
+        if n == 0 {
+            return calibox_transport::splice::shutdown_write(to);
+        }
+        write_all_tcp_ref(to, &buf[..n], &delivered).await?;
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct MeteredTcp<'a> {
+    inner: TcpStream,
+    meter: Option<&'a dyn calibox_transport::splice::Meter>,
+}
+
+#[cfg(target_os = "linux")]
+impl<'a> MeteredTcp<'a> {
+    fn new(inner: TcpStream, meter: Option<&'a dyn calibox_transport::splice::Meter>) -> Self {
+        Self { inner, meter }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl AsyncRead for MeteredTcp<'_> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        let added = buf.filled().len() - before;
+        if added > 0
+            && let Some(m) = self.meter
+        {
+            m.upload(added);
+        }
+        poll
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl tokio::io::AsyncWrite for MeteredTcp<'_> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let poll = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = poll
+            && n > 0
+            && let Some(m) = self.meter
+        {
+            m.download(n);
+        }
+        poll
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 impl Outbound {
     /// Raw relay after a spliced TLS 1.3 ServerHello. The client's first
@@ -214,6 +327,266 @@ impl Outbound {
     pub fn with_dialer(mut self, dialer: Option<calibox_transport::Dialer>) -> Self {
         self.dialer = dialer;
         self
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn dial_tcp(&self) -> Result<TcpStream> {
+        let socket =
+            calibox_transport::net::connect_with_tfo((self.server.as_str(), self.port), self.tfo)
+                .await?;
+        socket.set_nodelay(true)?;
+        Ok(socket)
+    }
+
+    /// Two-phase Linux zero-copy relay after a spliced TLS 1.3 ServerHello:
+    /// - Downlink switches immediately to kernel `splice(2)`.
+    /// - Uplink observes the first records with `guard::Tracker` in userspace,
+    ///   then switches immediately to kernel `splice(2)` once `Verdict::Healthy`.
+    #[cfg(target_os = "linux")]
+    async fn spliced_tcp(
+        &self,
+        client: TcpStream,
+        upstream: TcpStream,
+        host: &str,
+        port: u16,
+        meter: Option<&dyn calibox_transport::splice::Meter>,
+    ) -> Result<()> {
+        let guards = &self.guards;
+        let mut tracker = guard::Tracker::new(Instant::now());
+        let uplink = async {
+            let mut data = vec![0u8; 16384];
+            let mut healthy = false;
+            loop {
+                let n = read_tcp_ref(&client, &mut data).await?;
+                if n == 0 {
+                    return calibox_transport::splice::shutdown_write(&upstream);
+                }
+                match tracker.feed(&data[..n]) {
+                    guard::Verdict::Healthy => {
+                        guards.breaker.success();
+                        guards.skip.clear(host, port);
+                        healthy = true;
+                    }
+                    guard::Verdict::Failed => {
+                        let now = Instant::now();
+                        guards.breaker.failure(now);
+                        guards.skip.mark_backoff(host, port, now, false);
+                    }
+                    guard::Verdict::Open => {}
+                }
+                write_all_tcp_ref(&upstream, &data[..n], |written| {
+                    if let Some(m) = meter {
+                        m.upload(written);
+                    }
+                })
+                .await?;
+                if healthy {
+                    break;
+                }
+            }
+            if let Ok(pipe) = calibox_transport::splice::Pipe::new() {
+                tracing::debug!("dirtls client uplink TCP splice");
+                pipe.copy(&client, &upstream, |n| {
+                    if let Some(m) = meter {
+                        m.upload(n);
+                    }
+                })
+                .await
+            } else {
+                copy_tcp_ref(&client, &upstream, |n| {
+                    if let Some(m) = meter {
+                        m.upload(n);
+                    }
+                })
+                .await
+            }
+        };
+        let downlink = async {
+            if let Ok(pipe) = calibox_transport::splice::Pipe::new() {
+                tracing::debug!("dirtls client downlink TCP splice");
+                pipe.copy(&upstream, &client, |n| {
+                    if let Some(m) = meter {
+                        m.download(n);
+                    }
+                })
+                .await
+            } else {
+                copy_tcp_ref(&upstream, &client, |n| {
+                    if let Some(m) = meter {
+                        m.download(n);
+                    }
+                })
+                .await
+            }
+        };
+        let result = tokio::try_join!(uplink, downlink);
+        if tracker.early_close(Instant::now()) {
+            guards.skip.mark_early_close(host, port, Instant::now());
+        }
+        result?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn relay_tcp_direct(
+        &self,
+        mut client: TcpStream,
+        mut upstream: TcpStream,
+        flow: Flow,
+        initial: &[u8],
+        meter: Option<&dyn calibox_transport::splice::Meter>,
+    ) -> Result<()> {
+        let mut original = initial.to_vec();
+        // Server-first, plaintext, and VLESS-encrypted connections skip the dirtls splice probe.
+        let wait = if self.encryption.is_some()
+            || guard::PLAINTEXT.contains(&flow.port)
+            || self
+                .guards
+                .skip
+                .lookup(&flow.host, flow.port, Instant::now())
+                == Some(true)
+        {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(350)
+        };
+        if !wait.is_zero()
+            && let Ok(result) = timeout(wait, prefix(&mut client, &mut original)).await
+        {
+            result?;
+        }
+        let (host, port) = (flow.host.as_str(), flow.port);
+        let guards = &self.guards;
+        let now = Instant::now();
+        // A TLS 1.2 origin keeps Vision padding but never direct copy.
+        let legacy = guards.legacy.lookup(host, port, now).is_some();
+        let skip = self.encryption.is_some()
+            || legacy
+            || guards.skip.lookup(host, port, now).is_some()
+            || guards.breaker.is_open(now);
+        if !skip && let Ok(sealed) = self.identity.mask(&original, host, port, &self.public) {
+            upstream.write_all(&sealed.record).await?;
+            let mut response = Vec::new();
+            let kind = timeout(PROBE, async {
+                let mut data = [0; 4096];
+                loop {
+                    let kind = guard::classify(&response);
+                    if kind != guard::Kind::Incomplete || response.len() > 16389 {
+                        return kind;
+                    }
+                    match upstream.read(&mut data).await {
+                        Ok(n) if n > 0 => response.extend_from_slice(&data[..n]),
+                        _ => return guard::Kind::Incomplete,
+                    }
+                }
+            })
+            .await
+            .unwrap_or(guard::Kind::Incomplete);
+            let first = response
+                .get(3..5)
+                .map_or(0, |len| 5 + u16::from_be_bytes([len[0], len[1]]) as usize);
+            if kind == guard::Kind::Tls13
+                && response.len() >= first
+                && sealed.upgrade.matches(&response[..first])
+            {
+                let id = sealed.upgrade.vision;
+                let conn = RealityClientConnection::in_place(
+                    &sealed.record,
+                    sealed.ephemeral,
+                    sealed.upgrade,
+                )?;
+                let stream = timeout(
+                    HANDSHAKE,
+                    Connection::Client(conn).resume(Box::new(upstream), &response),
+                )
+                .await;
+                return match stream {
+                    Ok(Ok(stream)) => {
+                        tracing::debug!("dirtls upgraded in place to REALITY");
+                        guards.breaker.success();
+                        guards.skip.clear(host, port);
+                        if let Some(m) = meter
+                            && !original.is_empty()
+                        {
+                            m.upload(original.len());
+                        }
+                        vless::upgraded(
+                            stream,
+                            MeteredTcp::new(client, meter),
+                            id,
+                            self.seed.clone(),
+                            true,
+                            &[],
+                        )
+                        .await
+                    }
+                    _ => {
+                        tracing::debug!("dirtls in-place upgrade failed, using REALITY");
+                        let direct = guards.legacy.lookup(host, port, Instant::now()).is_none();
+                        let upstream = self.dial().await?;
+                        let stream =
+                            timeout(HANDSHAKE, self.fallback(upstream, Some(&flow))).await??;
+                        if let Some(m) = meter
+                            && !original.is_empty()
+                        {
+                            m.upload(original.len());
+                        }
+                        vless::relay(
+                            stream,
+                            MeteredTcp::new(client, meter),
+                            self.id,
+                            self.seed.clone(),
+                            true,
+                            direct,
+                            &original,
+                        )
+                        .await
+                    }
+                };
+            }
+            if kind == guard::Kind::Tls13 {
+                tracing::debug!("dirtls client splice negotiated");
+                if let Some(m) = meter
+                    && !original.is_empty()
+                {
+                    m.upload(original.len());
+                }
+                client.write_all(&response).await?;
+                if let Some(m) = meter {
+                    m.download(response.len());
+                }
+                return self.spliced_tcp(client, upstream, host, port, meter).await;
+            }
+            match kind {
+                guard::Kind::Other => guards.legacy.mark(host, port, Instant::now()),
+                guard::Kind::Retry | guard::Kind::Alert => {}
+                _ => guards
+                    .skip
+                    .mark_backoff(host, port, Instant::now(), response.is_empty()),
+            }
+            tracing::debug!(?kind, "dirtls splice refused, using REALITY");
+            drop(upstream);
+            upstream = self.dial_tcp().await?;
+        }
+        let direct =
+            self.encryption.is_none() && guards.legacy.lookup(host, port, Instant::now()).is_none();
+        let stream = timeout(HANDSHAKE, self.fallback(Box::new(upstream), Some(&flow))).await??;
+        tracing::debug!("dirtls REALITY fallback negotiated");
+        if let Some(m) = meter
+            && !original.is_empty()
+        {
+            m.upload(original.len());
+        }
+        vless::relay(
+            stream,
+            MeteredTcp::new(client, meter),
+            self.id,
+            self.seed.clone(),
+            true,
+            direct,
+            &original,
+        )
+        .await
     }
 
     async fn dial(&self) -> Result<Stream> {
@@ -369,6 +742,65 @@ impl Handler for Outbound {
             }
         });
         Ok(Box::new(app))
+    }
+    #[cfg(target_os = "linux")]
+    async fn relay_tcp(
+        &self,
+        mut client: TcpStream,
+        flow: Flow,
+        reply: calibox_transport::TcpReply<'_>,
+    ) -> Result<()> {
+        if let Some(rest) = self
+            .relay_direct_tcp(client, flow.clone(), &[], reply, None)
+            .await?
+        {
+            client = rest;
+            let (mut upstream, close) = match self.open_tcp(flow).await {
+                Ok(session) => session,
+                Err(error) => {
+                    if !reply.err.is_empty() {
+                        let _ = client.write_all(reply.err).await;
+                    }
+                    return Err(error);
+                }
+            };
+            if !reply.ok.is_empty() {
+                client.write_all(reply.ok).await?;
+            }
+            close
+                .run_until_cancelled(copy_bidirectional(&mut client, &mut upstream))
+                .await
+                .transpose()?;
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    async fn relay_direct_tcp(
+        &self,
+        mut client: TcpStream,
+        flow: Flow,
+        prefix: &[u8],
+        reply: calibox_transport::TcpReply<'_>,
+        meter: Option<&dyn calibox_transport::splice::Meter>,
+    ) -> Result<Option<TcpStream>> {
+        if self.dialer.is_some() {
+            return Ok(Some(client));
+        }
+        let upstream = match self.dial_tcp().await {
+            Ok(socket) => socket,
+            Err(error) => {
+                if !reply.err.is_empty() {
+                    let _ = client.write_all(reply.err).await;
+                }
+                return Err(error);
+            }
+        };
+        if !reply.ok.is_empty() {
+            client.write_all(reply.ok).await?;
+        }
+        self.relay_tcp_direct(client, upstream, flow, prefix, meter)
+            .await?;
+        Ok(None)
     }
     async fn associate(&self, flow: Flow) -> Result<Option<calibox_transport::udp::Association>> {
         ensure!(

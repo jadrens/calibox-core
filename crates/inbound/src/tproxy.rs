@@ -78,16 +78,13 @@ mod linux {
         os::fd::{AsRawFd, RawFd},
         pin::Pin,
         sync::Arc,
-        time::Duration,
     };
     use tokio::{
-        io::{Interest, copy_bidirectional},
+        io::Interest,
         net::{TcpListener, TcpStream, UdpSocket},
-        time::timeout,
     };
     use tracing::debug;
 
-    const HANDSHAKE: Duration = Duration::from_secs(30);
     const MAX_DATAGRAM: usize = 65535;
     const MAX_REPLY_SOCKETS: usize = 256;
 
@@ -299,7 +296,7 @@ mod linux {
     }
 
     async fn handle_tcp(
-        mut stream: TcpStream,
+        stream: TcpStream,
         source: SocketAddr,
         inbound: Arc<str>,
         handler: Arc<dyn Handler>,
@@ -313,14 +310,9 @@ mod linux {
             host: target.ip().to_string(),
             port: target.port(),
         };
-        let (mut upstream, close) = timeout(HANDSHAKE, handler.open_tcp(flow))
+        handler
+            .relay_tcp(stream, flow, calibox_transport::TcpReply::default())
             .await
-            .context("TPROXY TCP connect timeout")??;
-        close
-            .run_until_cancelled(copy_bidirectional(&mut stream, &mut upstream))
-            .await
-            .transpose()?;
-        Ok(())
     }
 
     async fn serve_tcp(

@@ -26,6 +26,14 @@ pub struct Flow {
     pub port: u16,
 }
 
+/// Optional bytes an inbound wants written to a raw `TcpStream` once the
+/// upstream route/connection is established (or if setup fails before data).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TcpReply<'a> {
+    pub ok: &'a [u8],
+    pub err: &'a [u8],
+}
+
 #[async_trait]
 pub trait Handler: Send + Sync {
     async fn connect(&self, flow: Flow) -> Result<Stream>;
@@ -33,10 +41,53 @@ pub trait Handler: Send + Sync {
     async fn open_tcp(&self, flow: Flow) -> Result<TcpSession> {
         Ok((self.connect(flow).await?, CancellationToken::new()))
     }
+    /// Relay a raw kernel `TcpStream` end-to-end, allowing implementations to bypass
+    /// user-space pipes (such as Linux `splice(2)` in `dirtls` or `DIRECT`).
+    async fn relay_tcp(
+        &self,
+        mut client: tokio::net::TcpStream,
+        flow: Flow,
+        reply: TcpReply<'_>,
+    ) -> Result<()> {
+        let (mut upstream, close) = match self.open_tcp(flow).await {
+            Ok(session) => session,
+            Err(error) => {
+                if !reply.err.is_empty() {
+                    let _ = tokio::io::AsyncWriteExt::write_all(&mut client, reply.err).await;
+                }
+                return Err(error);
+            }
+        };
+        if !reply.ok.is_empty() {
+            tokio::io::AsyncWriteExt::write_all(&mut client, reply.ok).await?;
+        }
+        close
+            .run_until_cancelled(tokio::io::copy_bidirectional(&mut client, &mut upstream))
+            .await
+            .transpose()?;
+        Ok(())
+    }
     /// Opt in only for unbuffered TCP sockets with no remaining protocol or quota layer.
     #[cfg(target_os = "linux")]
     fn direct_tcp<'a>(&self, _stream: &'a mut Stream) -> Option<splice::Direct<'a>> {
         None
+    }
+    /// Linux-only direct TCP relay opt-in for outbounds (such as `dirtls`) that can
+    /// take ownership of a real inbound `TcpStream` without an intermediate `duplex`.
+    ///
+    /// Returns `Ok(None)` when the outbound took ownership and finished the relay
+    /// (recording transferred bytes in `meter`), or `Ok(Some(client))` when it declines
+    /// so the caller can fall back to `connect()`.
+    #[cfg(target_os = "linux")]
+    async fn relay_direct_tcp(
+        &self,
+        client: tokio::net::TcpStream,
+        _flow: Flow,
+        _prefix: &[u8],
+        _reply: TcpReply<'_>,
+        _meter: Option<&dyn splice::Meter>,
+    ) -> Result<Option<tokio::net::TcpStream>> {
+        Ok(Some(client))
     }
     /// Optionally reuse a UDP endpoint across authenticated tunnels. Implementations
     /// must scope the opaque ID by inbound and authenticated user before sharing.

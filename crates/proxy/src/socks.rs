@@ -6,7 +6,7 @@ use anyhow::{Result, bail, ensure};
 use calibox_transport::{Flow, Stream};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt, copy_bidirectional},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     time::timeout,
 };
@@ -109,19 +109,16 @@ pub async fn serve(mut socket: TcpStream, mut session: Session) -> Result<()> {
     let (command, host, port) = timeout(HANDSHAKE, request(&mut socket, &mut session)).await??;
     match command {
         CONNECT if port != 0 => {
-            let (mut stream, close) = match session.connect(host, port).await {
-                Ok(stream) => stream,
-                Err(error) => {
-                    reply(&mut socket, 1, None).await?;
-                    return Err(error);
-                }
-            };
-            reply(&mut socket, 0, None).await?;
-            close
-                .run_until_cancelled(copy_bidirectional(&mut socket, &mut stream))
+            const OK: [u8; 10] = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+            const ERR: [u8; 10] = [5, 1, 0, 1, 0, 0, 0, 0, 0, 0];
+            session
+                .relay_tcp(
+                    socket,
+                    host,
+                    port,
+                    calibox_transport::TcpReply { ok: &OK, err: &ERR },
+                )
                 .await
-                .transpose()?;
-            Ok(())
         }
         UDP_ASSOCIATE => udp::serve(socket, session, port).await,
         CONNECT => reply(&mut socket, 1, None).await,
