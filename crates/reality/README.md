@@ -5,6 +5,7 @@ REALITY 客户端与服务端的 TLS 1.3 记录层和握手，改编自 shoes 0.
 ## 密钥交换
 
 - `RealityClientConnection::new(config)` 与 `with_hybrid(config, hybrid)` 默认使用 `Fingerprint::Chrome`（uTLS `HelloChrome_155` / `HelloChrome_Auto`），并在 `supported_groups` 和 `key_share` 中先发 X25519MLKEM768（0x11ec），再发 X25519（0x001d）。两个份额使用同一个 X25519 密钥，REALITY 认证由普通 X25519 份额派生，与 xtls/reality 的选择一致。
+- 客户端第二跳（无论标准 REALITY 还是 `RealityClientConnection::in_place` 原地升级）在发送加密 `Client Finished`（`0x17`）之前均先发送 6 字节 RFC 8446 Appendix D.4 Middlebox Compatibility Mode 假 `ChangeCipherSpec`（`14 03 03 00 01 01`），与 Chrome 155及 `xtls/reality` 一致。
 - `RealityClientConnection::with_hybrid(config, false)` 只发 X25519，用于旧版服务端。
 - 服务端选中 0x11ec 时，握手密钥为 ML-KEM-768 共享密钥后接 X25519 共享密钥（64 字节）；选中 0x001d 时为 32 字节。服务端选中未提供的组会报错。
 - `RealityServerConnection` 接受两种份额。两者都有时用普通 X25519 做认证，TLS 密钥交换优先用混合组；只有混合份额时用其中的 X25519 部分认证。

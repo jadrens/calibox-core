@@ -209,3 +209,7 @@ TUN 使用逻辑入站名交付 TCP/UDP 流量，53 端口也交给根引擎。H
 - `ca37525` 将 HY2 直拨域名的解析器从发布时设置的进程全局变量移到每个引擎的 `Dialers`。重建拨号图时复用所属引擎的解析器，回滚时恢复原图，停止后由最后一个持有者释放。`GET /configs` 的 `dns.proxy-server-nameserver` 与其他上游共用脱敏逻辑。
 - `cb5c77d` 让同一个 HY2 UDP 会话内的不同目标共用分片序号计数器。服务端已有连接级计数器。`fd05c33` 合并这两项修复。
 - `a9070e6` 合入 `4dddae2`，保留拨号包装的 TCP 直通与 HY2 域名解析。新增的包装测试显式使用系统解析器。
+
+## 2026-12-16 · REALITY 客户端补发 TLS 1.3 ChangeCipherSpec
+
+- 在 `crates/reality/src/reality_client_connection.rs` 中发送加密 `Client Finished` 之前先写入 6 字节 RFC 8446 Middlebox Compatibility Mode `ChangeCipherSpec` 记录（`14 03 03 00 01 01`），同时覆盖标准 REALITY 握手与 DirTLS `in_place` 原地升级路径；`hybrid_tests` 与 `in_place_tests` 验证线缆前置字节及分片 `CCS + Finished` 处理。

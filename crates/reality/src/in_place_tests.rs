@@ -77,6 +77,8 @@ fn finish(mut peers: Peers) -> std::io::Result<()> {
     while peers.client.wants_write() {
         peers.client.write_tls(&mut finished)?;
     }
+    assert!(finished.starts_with(&[20, 3, 3, 0, 1, 1]));
+    assert_eq!(finished.get(6), Some(&23));
     peers.server.read_tls(&mut finished.as_slice())?;
     peers.server.process_new_packets()?;
     assert!(!peers.client.is_handshaking() && !peers.server.is_handshaking());
@@ -192,6 +194,26 @@ fn rejects_foreign_or_altered_server_hello() {
     wrong.client.write_tls(&mut finished).unwrap();
     peers_.server.read_tls(&mut finished.as_slice()).unwrap();
     assert!(peers_.server.process_new_packets().is_err());
+
+    // Fragmented client CCS + Finished across small reads still completes.
+    let mut peers_ = fresh();
+    peers_
+        .client
+        .read_tls(&mut peers_.flight.as_slice())
+        .unwrap();
+    peers_.client.process_new_packets().unwrap();
+    let mut second_flight = Vec::new();
+    while peers_.client.wants_write() {
+        peers_.client.write_tls(&mut second_flight).unwrap();
+    }
+    assert!(second_flight.starts_with(&[20, 3, 3, 0, 1, 1]));
+    assert_eq!(second_flight.get(6), Some(&23));
+    for chunk in [&second_flight[..3], &second_flight[3..6], &second_flight[6..]] {
+        let mut slice = chunk;
+        peers_.server.read_tls(&mut slice).unwrap();
+        peers_.server.process_new_packets().unwrap();
+    }
+    assert!(!peers_.client.is_handshaking() && !peers_.server.is_handshaking());
 }
 
 #[test]
