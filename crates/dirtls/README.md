@@ -41,7 +41,12 @@ Vision 支持命令 0、1、2。仅内层 TLS 1.3 使用非 CCM_8 套件、处�
 
 ## Linux 内核复制
 
-入站经引擎选中 DIRECT 且统计层内为裸 TCP 时，TLS 1.3 拼接在 ServerHello 后可双向使用 `splice(2)`。Vision 在下行直通帧写完并刷新后可切到下行 `splice(2)`。每次向目标套接字成功交付后累计字节，两个方向独立处理半关闭并共享连接取消令牌。管道或复制描述符创建失败时继续异步读写。账号配额包装、协议转换、原地升级和客户端内存流使用普通读写路径。
+- **服务端**：入站经引擎选中 DIRECT 且统计层内为裸 TCP 时，TLS 1.3 拼接在 ServerHello 后可双向使用 `splice(2)`。Vision 在下行直通帧写完并刷新后可切到下行 `splice(2)`。
+- **客户端**：当入站为真实内核 TCP 套接字（`tproxy`、TUN `auto-redirect`、`socks5`/`mixed` 的 SOCKS5 CONNECT）且未启用账号配额与 `dialer-proxy` 时，引擎通过 `relay_tcp` / `relay_direct_tcp` 直接将入站 `TcpStream` 交给 `dirtls` 出站（或 `DIRECT` 双向 `splice(2)`），移除中间 `duplex` 内存管道并兼容嗅探首包。每条连接在开始时固定当时的拨号图，之后切换 `dialer-proxy` 只影响新连接：
+  - TLS 1.3 拼接成功后，下行在写入 ServerHello 后立即切入内核 `splice(2)`；
+  - 上行分两阶段：阶段 1 在用户态将前几个 TLS 记录喂给 `guard::Tracker` 保留熔断观察，一旦判定 `Healthy` 立即切入内核 `splice(2)` 零拷贝直至连接结束。
+
+每次向目标套接字成功交付后累计字节，两个方向独立处理半关闭并共享连接取消令牌。管道或复制描述符创建失败时继续异步读写。账号配额包装、协议转换、原地升级、拨号代理链和用户态内存流（如纯 smoltcp TUN）使用普通读写路径。
 
 ## XUDP
 

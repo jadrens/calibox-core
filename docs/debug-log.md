@@ -335,3 +335,12 @@ x86-64 双跳吞吐第一轮，16384 个 UDP 包中 32 个未在本批 50 ms 内
 - 现象与定位：`crates/hy2/src/udp.rs` 的 `next_session.fetch_add` 对每个出站关联取新会话，`crates/hy2/src/server.rs` 以 `conn_id << 32 | session` 作端点 ID，两者叠加后同一本地端点的第二个目标落到另一个端点。原测试只建了一个关联，未覆盖。扩展 `udp_fullcone_shares_endpoint_and_preserves_third_party_reply_peer`：同源第二目标的外部地址与第一目标相同、各自回包归各自的流、另一来源地址得到不同外部地址、首个流释放后会话仍可用。修复前第二目标的外部地址断言失败。
 - 快检命令（Linux）：合并后 `cargo test -p calibox-hy2 -p calibox-transport -p calibox-dns` 通过（dns 30+9，hy2 35+8+17，transport 3）；修复后结果见[集成日志](../.agent/logs/20261216-devin-c3c44bab-hy2-integration.md)。
 - 局限：按快速专项检查要求未跑全工作区测试；未与官方 Hysteria 2 对端互通；端口轮换、文件/WS 伪装只有本机回环测试；`GET /configs` 的 `dns` 未列出 `proxy-server-nameserver`。
+
+## 2026-12-16 · 客户端 TCP splice 集成快检
+
+- 现象：合并后 SOCKS5 CONNECT 经真实引擎到 `type: vless` 节点时，调试输出里没有任何客户端直通记录，连接走的仍是 `connect` 加 `duplex` 的旧路径。原分支的 3 项回环测试直接构造 `dirtls::Outbound`，绕过了引擎登记的拨号包装，所以没有发现。
+- 根因与修复：`src/dialer.rs` 的包装未转发 `relay_direct_tcp`，补上转发后恢复。撤掉转发时，下面两项新增测试分别以“引擎未把套接字交给出站”和等待上游连接超时失败，恢复后通过。
+- 新增 `tests/splice.rs`（Linux）：启动真实 CLI，SOCKS5 CONNECT 到 `vless` 节点，确认上游先被拨通、随后收到十字节成功应答、调试输出出现 `dirtls client raw TCP relay`、`/connections` 有登记；`DELETE /connections` 后两端套接字都读到 EOF，登记消失。
+- 新增 `dialer::tests::wrapper_forwards_raw_relay_and_pins_one_graph_entry`：经 `Dialers::handler` 包装发起直通，切换该节点拨号代理后，新连接被交还且没有新的上游连接，旧连接保持原条目不受影响；中止任务后上游与应用侧都读到 EOF。
+- 快检命令（Linux）：`cargo fmt --all -- --check` 通过；`cargo test --lib dialer` 3/3；`cargo test --test splice --test dialer` 各 1/1；`cargo test -p calibox-dirtls client_direct` 3/3，`upgrade` 14/14；`cargo clippy --all-targets` 仅余未改动的 `crates/dirtls/src/hello.rs:148` 既有提示；`cargo check --target x86_64-pc-windows-gnu` 通过。
+- 局限：未跑全工作区测试。真实入口测试的上游是只接受连接的监听器，没有覆盖经引擎的 TLS 1.3 拼接成功、字节计数与半关闭，这三项仍只由直接构造出站的回环测试覆盖。TPROXY 与 TUN `auto-redirect` 入口未实测，它们与 SOCKS5 共用 `Engine::relay_tcp`。

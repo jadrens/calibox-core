@@ -66,6 +66,11 @@ impl Pipe {
     }
 }
 
+/// Half-close the write side of a TCP socket while sharing `&TcpStream`.
+pub fn shutdown_write(socket: &TcpStream) -> io::Result<()> {
+    socket2::SockRef::from(socket).shutdown(std::net::Shutdown::Write)
+}
+
 fn transfer(from: &impl AsRawFd, to: &impl AsRawFd, len: usize) -> io::Result<usize> {
     loop {
         // SAFETY: both ends remain borrowed, one end is a pipe, offsets are unused.

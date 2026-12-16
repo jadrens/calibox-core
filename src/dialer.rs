@@ -339,6 +339,23 @@ impl Handler for Outbound {
     async fn associate(&self, flow: Flow) -> Result<Option<Association>> {
         self.current().handler.associate(flow).await
     }
+    // One snapshot owns the relay until it ends. A node that declines has done no
+    // I/O, so the caller's later connect() may use a newer graph.
+    #[cfg(target_os = "linux")]
+    async fn relay_direct_tcp(
+        &self,
+        client: tokio::net::TcpStream,
+        flow: Flow,
+        prefix: &[u8],
+        reply: calibox_transport::TcpReply<'_>,
+        meter: Option<&dyn calibox_transport::splice::Meter>,
+    ) -> Result<Option<tokio::net::TcpStream>> {
+        let entry = self.current();
+        entry
+            .handler
+            .relay_direct_tcp(client, flow, prefix, reply, meter)
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -407,6 +424,108 @@ route: [ 'MATCH,c' ]
         }
         assert_eq!(before.entries["c"].depth, 3);
         assert_eq!(after.entries["c"].depth, 2);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn pair() -> Result<(tokio::net::TcpStream, tokio::net::TcpStream)> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let near = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
+        Ok((near, listener.accept().await?.0))
+    }
+
+    // Exercises the wrapper that Engine::build installs for every node, not a
+    // directly constructed dirtls outbound.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn wrapper_forwards_raw_relay_and_pins_one_graph_entry() -> Result<()> {
+        use std::time::Duration;
+        use tokio::{io::AsyncReadExt, time::timeout};
+
+        const WAIT: Duration = Duration::from_secs(5);
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = server.local_addr()?.port();
+        let cfg = Config::parse(
+            std::path::Path::new("test.yaml"),
+            &format!(
+                r#"
+inbounds:
+  - {{name: app, type: socks5, listen: '127.0.0.1:1080'}}
+outbounds:
+  - {{name: a, type: socks5, server: 127.0.0.1, port: 9}}
+  - name: v
+    type: vless
+    server: 127.0.0.1
+    port: {port}
+    uuid: 6ba7b810-9dad-11d1-80b4-00c04fd430c8
+    server-name: example.com
+    public-key: hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo
+    splice-secret: wrapper-test
+    security: {{type: dirtls-reality-vision}}
+groups:
+  - {{name: pool, type: dialer, proxies: [a, DIRECT]}}
+route: [ 'MATCH,v' ]
+"#
+            ),
+        )?;
+        let groups = Groups::new(
+            cfg.outbounds.iter().map(|n| n.name.clone()),
+            selectors(&cfg)?,
+        )?;
+        let dialers = Dialers::new(&cfg, &groups, None)?;
+        let node = dialers.handler("v");
+        let flow = || Flow {
+            user: None,
+            inbound: "app".into(),
+            source: "127.0.0.1:1".parse().unwrap(),
+            host: "example.org".into(),
+            port: 443,
+        };
+        let reply = calibox_transport::TcpReply {
+            ok: b"OK",
+            err: b"NO",
+        };
+
+        // No dialer-proxy: the node takes the socket, dials and answers first.
+        let (mut app, client) = pair().await?;
+        let held = node.clone();
+        let relay = tokio::spawn(async move {
+            held.relay_direct_tcp(client, flow(), &[], reply, None)
+                .await
+        });
+        let (mut upstream, _) = timeout(WAIT, server.accept()).await??;
+        let mut ok = [0u8; 2];
+        timeout(WAIT, app.read_exact(&mut ok)).await??;
+        assert_eq!(&ok, b"OK");
+
+        // Later connections follow the new graph and decline without any I/O.
+        dialers.change("v", Some("a")).unwrap();
+        let (mut app2, client2) = pair().await?;
+        let declined = node
+            .relay_direct_tcp(client2, flow(), &[], reply, None)
+            .await?;
+        assert!(declined.is_some());
+        assert!(
+            timeout(Duration::from_millis(100), server.accept())
+                .await
+                .is_err()
+        );
+        drop(declined);
+        assert_eq!(timeout(WAIT, app2.read(&mut ok)).await??, 0);
+
+        // The first connection keeps the entry it started with.
+        assert!(!relay.is_finished());
+        assert!(
+            timeout(Duration::from_millis(100), upstream.read(&mut ok))
+                .await
+                .is_err()
+        );
+
+        // Cancellation drops the relay and both sockets with it.
+        relay.abort();
+        assert!(relay.await.unwrap_err().is_cancelled());
+        assert_eq!(timeout(WAIT, upstream.read(&mut ok)).await??, 0);
+        assert_eq!(timeout(WAIT, app.read(&mut ok)).await??, 0);
         Ok(())
     }
 }

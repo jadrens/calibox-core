@@ -196,3 +196,10 @@ TUN 使用逻辑入站名交付 TCP/UDP 流量，53 端口也交给根引擎。H
 - 在独立分支 `fix/hy2-integration` 上将 `feat/hy2-fullcone-hop-masq`（`d42f21e`，分叉点 `80a727a`）合并到主线 `9bac650`（合并提交 `663c066`），无冲突，保留双方提交历史与原日志。
 - 分支内容：HY2 入站按 `(连接, session)` 调用 `Handler::udp_endpoint`，出站经 `Datagram::reply_peer()` 回传真实来源；`ports` 跳跃时轮换本地 UDP 套接字，旧套接字保留 `min(hop-interval, 5s)`，最多两个；`masquerade.type: file`、反代 HTTP/1.1 连接池与 WebSocket 升级；`dns.proxy-server-nameserver` 与进程级 `calibox_transport::net::resolve_host`，由 `Services::publish` 在每次发布（含回滚）时换成当前代的解析器。
 - 集成修复：出站原先每个 `associate` 分配一个新的 HY2 `session`，而入站按 `session` 建端点，同一本地端点发往两个目标会得到两个外部端口，Fullcone 只对单目标成立。现在 `crates/hy2/src/udp.rs` 让 `(inbound, user, source)` 相同的数字 IP 目标共用会话，回包按来源地址分发，未知来源交给同地址族的最小目标（与 `src/fullcone.rs` 的选择一致）；域名目标与同目标重复流仍用独立会话，会话在最后一个流释放后回收。详见[集成日志](../.agent/logs/20261216-devin-c3c44bab-hy2-integration.md)。
+
+## 2026-12-16 · 客户端 TCP splice 候选集成
+
+- `fix/splice-integration` 基于 `9bac650` 以 `--no-ff` 合并 `feat/client-tcp-splice`（`78b254d`）。`crates/dirtls/src/upgrade_tests.rs` 与 `docs/configuration.md` 同位置新增冲突，保留双方。
+- 入口接线：`Engine::build` 给每个自定义节点登记的是 `Dialers::handler` 返回的包装，原分支的包装只转发 `connect` 与 `associate`，`relay_direct_tcp` 落入 trait 默认实现并原样交还套接字，`dirtls` 客户端直通在真实入口从未生效。`src/dialer.rs` 的包装现在转发 `relay_direct_tcp`：进入时取一次图条目并持有到转发结束，切换拨号代理只影响之后的连接。带 `dialer-proxy` 的节点不做任何读写就交还套接字，引擎随后按当时的图走普通 `connect`。
+- 建连时限：`dirtls` 直通路径的首次拨号加 15 秒上限，与引擎普通路径一致。引擎无法在外层限时，否则会连同整个转发一起截断。
+- 调试输出：`relay_direct_tcp` 接管套接字时输出 `dirtls client raw TCP relay`，用于确认真实入口走到直通路径。详见[集成日志](../.agent/logs/20261216-devin-af3a83f9-splice-integration.md)。

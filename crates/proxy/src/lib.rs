@@ -118,6 +118,18 @@ impl Session {
     async fn connect(&self, host: String, port: u16) -> Result<calibox_transport::TcpSession> {
         timeout(HANDSHAKE, self.handler.open_tcp(self.flow(host, port))).await?
     }
+
+    async fn relay_tcp(
+        &self,
+        socket: TcpStream,
+        host: String,
+        port: u16,
+        reply: calibox_transport::TcpReply<'_>,
+    ) -> Result<()> {
+        self.handler
+            .relay_tcp(socket, self.flow(host, port), reply)
+            .await
+    }
 }
 
 impl Inbound {
