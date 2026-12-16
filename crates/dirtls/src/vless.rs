@@ -80,30 +80,72 @@ pub async fn request(stream: &mut Transport, id: Id, tcp: Option<&Flow>) -> Resu
     Ok(())
 }
 
+pub enum AcceptOutcome {
+    Vless(Id, usize, Box<Seed>, Option<Flow>),
+    Fallback(Vec<u8>),
+}
+
 pub async fn accept(
     server: &Server,
     stream: &mut Transport,
     source: SocketAddr,
     inbound: String,
-) -> Result<(Id, usize, Seed, Option<Flow>)> {
-    ensure!(stream.read_u8().await? == 0, "invalid VLESS version");
+) -> Result<AcceptOutcome> {
+    let mut recorded = Vec::with_capacity(64);
+    let version = stream.read_u8().await?;
+    recorded.push(version);
+    if version != 0 {
+        if !server.fallbacks.is_empty() {
+            if version.is_ascii_alphabetic() {
+                while recorded.len() < 1024 && !recorded.ends_with(b"\n") {
+                    match tokio::time::timeout(Duration::from_millis(50), stream.read_u8()).await {
+                        Ok(Ok(b)) => recorded.push(b),
+                        _ => break,
+                    }
+                }
+            }
+            return Ok(AcceptOutcome::Fallback(recorded));
+        }
+        anyhow::bail!("invalid VLESS version");
+    }
     let mut id = [0; 16];
     stream.read_exact(&mut id).await?;
-    let (user, seed) = server.users.get(&id).context("unknown VLESS user")?.clone();
-    let mut addons = vec![0; stream.read_u8().await? as usize];
+    recorded.extend_from_slice(&id);
+    let Some((user, seed)) = server.users.get(&id).cloned() else {
+        if !server.fallbacks.is_empty() {
+            return Ok(AcceptOutcome::Fallback(recorded));
+        }
+        anyhow::bail!("unknown VLESS user");
+    };
+    let addons_len = stream.read_u8().await?;
+    recorded.push(addons_len);
+    let mut addons = vec![0; addons_len as usize];
     stream.read_exact(&mut addons).await?;
-    ensure!(addons == VISION, "expected Vision flow");
-    let mut flow = match stream.read_u8().await? {
+    recorded.extend_from_slice(&addons);
+    if addons != VISION {
+        if !server.fallbacks.is_empty() {
+            return Ok(AcceptOutcome::Fallback(recorded));
+        }
+        anyhow::bail!("expected Vision flow");
+    }
+    let cmd = stream.read_u8().await?;
+    recorded.push(cmd);
+    let mut flow = match cmd {
         TCP => Some(destination(stream, source, inbound).await?),
         MUX if server.udp => None,
-        _ => anyhow::bail!("unsupported VLESS command"),
+        _ => {
+            if !server.fallbacks.is_empty() {
+                return Ok(AcceptOutcome::Fallback(recorded));
+            }
+            anyhow::bail!("unsupported VLESS command");
+        }
     };
     stream.write_all(&[0, 0]).await?;
     stream.flush().await?;
     if let Some(flow) = &mut flow {
         flow.user = Some(user);
     }
-    Ok((id, user, seed, flow))
+    Ok(AcceptOutcome::Vless(id, user, Box::new(seed), flow))
 }
 
 pub async fn relay(

@@ -146,3 +146,7 @@ TUN 使用逻辑入站名交付 TCP/UDP 流量，53 端口也交给根引擎。H
 - HTTP(S)、SOCKS5、SS、SS2022、HY2 和 VLESS 适配器经 `calibox_transport::Dialer` 连接服务器。SOCKS5 的控制与中继、VLESS 的重拨和 SS 的 UoT 均沿用同一链路。HY2 通过 Quinn 抽象套接字使用上游 UDP 会话。[配置与限制](configuration.md#出站拨号代理)
 
 - 合入 `calibox-core` 主线时同步 `calibox-transport` 导入和 CLI 测试入口，拨号与嗅探共用已验收的引擎接口。
+
+## 2026-12-16 · REALITY 服务端回落
+
+- 集成 `feat/reality-fallback` 的 `6938e2b`，包括服务端回落、多个服务名、PROXY protocol 和上下行限速。配置字段见[配置说明](configuration.md)。

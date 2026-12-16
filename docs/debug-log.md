@@ -280,3 +280,7 @@ x86-64 双跳吞吐第一轮，16384 个 UDP 包中 32 个未在本批 50 ms 内
 - Linux Rust 1.96.0 下工作区 fmt 检查、check、全目标严格 Clippy 和 test 通过，332 项成功，2 项需隔离网络命名空间与 CAP_NET_ADMIN 的 TPROXY、TUN 测试默认忽略。Rust 1.100 的严格 Clippy 另在既有 `crates/dirtls/src/hello.rs` 触发 `chunks_exact_to_as_chunks`。
 
 - 与 sniffer 和改名版集成后，Linux Rust 1.96 工作区 338 项通过，2 项特权测试跳过。真实进程 DNS 22/22、sniffer 8/8。组合版严格 Clippy 暂缓。
+
+## 2026-12-16 · REALITY 分支快速检查
+
+- `git diff --check` 和 `cargo check --locked --offline -p calibox-core -p calibox-dirtls -j 6` 通过，合并树与 `6938e2b` 一致。交付者记录了 DirTLS 27 项、REALITY 73 项测试通过，集成时按要求暂缓重复测试。
