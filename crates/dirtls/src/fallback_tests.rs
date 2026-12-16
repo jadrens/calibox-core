@@ -604,11 +604,8 @@ async fn reality_target_probe_collects_multiple_separate_encrypted_records() -> 
         None,
         None,
     )?;
-    let server_task2 = tokio::spawn(server2.serve(
-        server_listener2,
-        "vless-in".into(),
-        Arc::new(EchoHandler),
-    ));
+    let server_task2 =
+        tokio::spawn(server2.serve(server_listener2, "vless-in".into(), Arc::new(EchoHandler)));
 
     let mut stream = outbound2
         .connect(Flow {
