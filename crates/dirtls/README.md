@@ -25,6 +25,7 @@ security:
 - `vision-seed` 可省略，仅适用于包含 Vision 的安全类型。`packets` 上限 64，`regular-min`、`regular-max`、`long-min`、`long-max` 上限 2048 字节，`delay-min-ms`、`delay-max-ms` 和 `interval-ms` 上限 100 毫秒。`scheme` 支持从零开始的包索引、固定长度或长度区间及 `stop`。禁止将 `vision-seed` 直接放在节点或用户顶层。
 - 出站可填 `support-x25519mlkem768`（布尔，默认 `true`）：REALITY ClientHello 先发 X25519MLKEM768 再发 X25519，REALITY 认证使用普通 X25519。仅在对端早于该密钥交换的 REALITY 版本时设为 `false`。
 - 出站可填 `client-fingerprint`：`chrome` 或 `firefox`，默认不设。该选项控制回落时新建的 REALITY ClientHello，拼接和原地升级使用应用的 ClientHello。
+- 出站可填 `xudp-reuse-mode`：`source`（默认）或 `multi-session`。开启 `multi-session` 时可填 `xudp-max-sessions`（`1..=65535`，默认 `16`）限定单条底层 VLESS Mux 隧道复用的最大并发会话数；`source` 模式下不允许设置 `xudp-max-sessions`。
 - 入站与出站分别设置 `tfo`，默认关闭。Linux、Android 可启用，内核需要支持对应方向。启用时监听套接字设置 `TCP_FASTOPEN`，拨号在出站标记和 VPN 保护后设置 `TCP_FASTOPEN_CONNECT`。系统调用失败时返回错误。
 
 ## TCP 握手和回落
@@ -43,7 +44,12 @@ Vision 支持命令 0、1、2。仅内层 TLS 1.3 使用非 CCM_8 套件、处�
 
 ## XUDP
 
-同一出站下，入站名、认证用户序号和客户端源地址相同的 IP 目标共用一条隧道。首包带 8 字节 GlobalID，后续帧可携带不同目标。域名使用独立关联。KeepAlive 帧连同负载丢弃。每个目标独立选路、计量、检查配额。回包携带实际来源地址。精确命中的回包计入原目标，第三方回包计入同一端点、同一地址族内按 IP 和端口排序的第一条活跃关联。多个 IP 目标共享隧道时，缺失来源的回包会被丢弃。
+出站通过 `xudp-reuse-mode` 选择 UDP 隧道复用策略，入站同时兼容单会话和多会话 Mux 帧（`New`/`Keep`/`End`/`KeepAlive`）：
+
+- `source`（默认，对齐 Xray 语义）：同一出站下，入站名、认证用户序号和客户端源地址相同的 IP 目标与首个活跃域名目标共用一条隧道并携带 8 字节 GlobalID，后续帧可携带不同目标；仅当同一源地址同时并发第二个域名目标时，为避免回包归属冲突才单独开启不带 GlobalID 的私有隧道。精确命中的回包计入原目标，第三方回包计入同一端点、同一地址族内按 IP 和端口排序的第一条活跃关联。多个 IP 目标共享隧道时，缺失来源的回包会被丢弃。
+- `multi-session`：基于 VLESS Mux 16 位 `SessionID` 的多会话隧道池。不同域名或不同客户端源端口的 UDP 关联均可复用同一条底层 VLESS/REALITY 隧道，单条隧道上限由 `xudp-max-sessions`（默认 `16`，范围 `1..=65535`）控制，满载后自动新开隧道；关联关闭时发送 `End` 帧释放槽位供后续关联复用，回包严格按 `SessionID` 路由，避免 Fake-IP/域名回包冲突，并对并发同源会话去重 GlobalID 以兼容 Xray 服务端。
+
+KeepAlive 帧连同负载丢弃。每个目标独立选路、计量、检查配额。回包携带实际来源地址。
 
 入站 DIRECT 的端口映射按入站名、认证用户序号、GlobalID 和地址族隔离。最后一个目标释放后，映射表不超过 2048 项时保留端口 60 秒用于重连。没有 GlobalID 的连接使用普通 UDP 关联。
 

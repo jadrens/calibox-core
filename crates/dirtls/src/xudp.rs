@@ -1,7 +1,7 @@
-//! Multiplex numeric destinations behind one authenticated UDP source.
+//! Multiplex UDP associations over XUDP / VLESS Mux tunnels.
 use super::{
     HANDSHAKE, Outbound,
-    vless::{self, Xudp},
+    vless::{self, Xudp, XudpFrame},
 };
 use anyhow::{Context, Result, ensure};
 use calibox_transport::{
@@ -9,9 +9,10 @@ use calibox_transport::{
     udp::{Association, Datagram, same_reply_family},
 };
 use hmac::{Hmac, Mac};
+use serde::Deserialize;
 use sha2::Sha256;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::{Arc, Mutex, Weak},
 };
@@ -19,6 +20,23 @@ use tokio::{
     sync::{OnceCell, mpsc, oneshot},
     time::timeout,
 };
+
+/// Default maximum concurrent UDP sessions per VLESS Mux tunnel in `multi-session` mode.
+pub(crate) const DEFAULT_MULTI_SESSION_MAX: usize = 16;
+
+/// XUDP tunnel reuse strategy for outbound UDP associations.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum XudpReuseMode {
+    /// Per-(inbound, user, source) reuse: IP targets and the first active domain
+    /// target share one tunnel with a deterministic GlobalID; a second concurrent
+    /// domain target from the same source opens a separate private tunnel.
+    #[default]
+    Source,
+    /// Multi-session VLESS Mux pooling: up to `xudp-max-sessions` concurrent UDP
+    /// associations share one VLESS/REALITY Mux tunnel, isolated by 16-bit SessionID.
+    MultiSession,
+}
 
 #[derive(Clone, Hash, Eq, PartialEq)]
 struct Key {
@@ -29,15 +47,253 @@ struct Key {
 
 pub(super) struct Pool {
     secret: [u8; 32],
+    mode: XudpReuseMode,
+    max_sessions: usize,
     tunnels: Mutex<HashMap<Key, Weak<Tunnel>>>,
+    multi: Mutex<Vec<Weak<MultiTunnel>>>,
+    active_globals: Mutex<HashSet<[u8; 8]>>,
 }
 
 impl Default for Pool {
     fn default() -> Self {
+        Self::new(XudpReuseMode::Source, DEFAULT_MULTI_SESSION_MAX)
+    }
+}
+
+impl Pool {
+    pub(super) fn new(mode: XudpReuseMode, max_sessions: usize) -> Self {
         Self {
             secret: rand::random(),
+            mode,
+            max_sessions: max_sessions.clamp(1, u16::MAX as usize),
             tunnels: Mutex::default(),
+            multi: Mutex::default(),
+            active_globals: Mutex::default(),
         }
+    }
+
+    fn global_id(&self, flow: &Flow) -> [u8; 8] {
+        let mut hash = Hmac::<Sha256>::new_from_slice(&self.secret).expect("HMAC key");
+        hash.update(&flow.user.unwrap_or(usize::MAX).to_be_bytes());
+        hash.update(flow.source.to_string().as_bytes());
+        hash.update(&[0]);
+        hash.update(flow.inbound.as_bytes());
+        let mut global = [0; 8];
+        global.copy_from_slice(&hash.finalize().into_bytes()[..8]);
+        global
+    }
+
+    fn claim_global(&self, flow: &Flow) -> Option<[u8; 8]> {
+        let id = self.global_id(flow);
+        let mut active = self.active_globals.lock().unwrap();
+        active.insert(id).then_some(id)
+    }
+
+    fn release_global(&self, id: [u8; 8]) {
+        self.active_globals.lock().unwrap().remove(&id);
+    }
+
+    pub(super) async fn associate(
+        self: &Arc<Self>,
+        node: &Outbound,
+        flow: Flow,
+    ) -> Result<Association> {
+        match self.mode {
+            XudpReuseMode::Source => self.associate_source(node, flow).await,
+            XudpReuseMode::MultiSession => self.associate_multi(node, flow).await,
+        }
+    }
+
+    fn tunnel(self: &Arc<Self>, flow: &Flow) -> (Arc<Tunnel>, [u8; 8]) {
+        let key = Key {
+            inbound: flow.inbound.clone(),
+            user: flow.user,
+            source: flow.source,
+        };
+        let global = self.global_id(flow);
+        let mut tunnels = self.tunnels.lock().unwrap();
+        let entry = tunnels.entry(key.clone()).or_default();
+        if let Some(tunnel) = entry.upgrade() {
+            return (tunnel, global);
+        }
+        let tunnel = Arc::new(Tunnel {
+            owner: Some((Arc::downgrade(self), key)),
+            tx: OnceCell::new(),
+            peers: Peers::default(),
+        });
+        *entry = Arc::downgrade(&tunnel);
+        (tunnel, global)
+    }
+
+    async fn associate_source(
+        self: &Arc<Self>,
+        node: &Outbound,
+        flow: Flow,
+    ) -> Result<Association> {
+        let target = vless::address(&flow)?;
+        let peer = flow
+            .host
+            .parse()
+            .ok()
+            .map(|ip| SocketAddr::new(ip, flow.port));
+        let (reply, rx) = mpsc::channel(32);
+
+        // IP targets and the first active domain target share the per-source tunnel
+        // with GlobalID. If the same source already has an active domain target on
+        // the shared tunnel, open a private tunnel without GlobalID so replies never
+        // collide and Xray's XUDPManager does not detach the shared tunnel.
+        let (shared, id) = self.tunnel(&flow);
+        let (tunnel, global) = {
+            let mut peers = shared.peers.lock().unwrap();
+            let shared_closed = shared.tx.get().is_some_and(mpsc::Sender::is_closed);
+            if peer.is_some() {
+                ensure!(!shared_closed, "XUDP tunnel closed");
+                ensure!(!peers.contains_key(&peer), "duplicate XUDP destination");
+                peers.insert(peer, reply);
+                drop(peers);
+                (shared, Some(id))
+            } else if !shared_closed && !peers.contains_key(&None) {
+                peers.insert(None, reply);
+                drop(peers);
+                (shared, Some(id))
+            } else {
+                drop(peers);
+                let private = Arc::new(Tunnel::default());
+                private.peers.lock().unwrap().insert(None, reply);
+                (private, None)
+            }
+        };
+
+        let init = tunnel
+            .tx
+            .get_or_try_init(|| async {
+                let stream = timeout(HANDSHAKE, node.fallback(node.dial().await?, None)).await??;
+                let transport = Xudp::new(stream, node.id, node.seed.clone(), true);
+                let (tx, rx) = mpsc::channel(64);
+                let peers = tunnel.peers.clone();
+                tokio::spawn(async move {
+                    let _ = pump(transport, global, rx, &peers).await;
+                    peers.lock().unwrap().clear();
+                });
+                Ok::<_, anyhow::Error>(tx)
+            })
+            .await;
+
+        match init {
+            Ok(tx) => {
+                if tx.is_closed() {
+                    tunnel.peers.lock().unwrap().remove(&peer);
+                    anyhow::bail!("XUDP tunnel closed");
+                }
+            }
+            Err(err) => {
+                tunnel.peers.lock().unwrap().remove(&peer);
+                return Err(err);
+            }
+        }
+
+        Ok(Box::new(Session {
+            tunnel,
+            target,
+            peer,
+            rx,
+            sender: None,
+        }))
+    }
+
+    fn alloc_multi_slot(&self, reply: mpsc::Sender<Packet>) -> (Arc<MultiTunnel>, [u8; 2]) {
+        let mut pool = self.multi.lock().unwrap();
+        let mut chosen = None;
+        pool.retain(|weak| {
+            let Some(tunnel) = weak.upgrade() else {
+                return false;
+            };
+            let mut state = tunnel.state.lock().unwrap();
+            if state.closed {
+                return false;
+            }
+            if chosen.is_none()
+                && state.sessions.len() < tunnel.max_sessions
+                && let Some(sid) = state.alloc_id()
+            {
+                state.sessions.insert(sid, reply.clone());
+                chosen = Some((tunnel.clone(), sid));
+            }
+            true
+        });
+        if let Some(slot) = chosen {
+            return slot;
+        }
+        let mut state = MultiState::default();
+        let sid = state.alloc_id().expect("fresh MultiTunnel has free IDs");
+        state.sessions.insert(sid, reply);
+        let tunnel = Arc::new(MultiTunnel {
+            tx: OnceCell::new(),
+            state: Arc::new(Mutex::new(state)),
+            max_sessions: self.max_sessions,
+        });
+        pool.push(Arc::downgrade(&tunnel));
+        (tunnel, sid)
+    }
+
+    async fn associate_multi(self: &Arc<Self>, node: &Outbound, flow: Flow) -> Result<Association> {
+        let target = vless::address(&flow)?;
+        let peer = flow
+            .host
+            .parse()
+            .ok()
+            .map(|ip| SocketAddr::new(ip, flow.port));
+        let (reply, rx) = mpsc::channel(32);
+        let (tunnel, sid) = self.alloc_multi_slot(reply);
+        let global = self.claim_global(&flow);
+
+        let init = tunnel
+            .tx
+            .get_or_try_init(|| async {
+                let stream = timeout(HANDSHAKE, node.fallback(node.dial().await?, None)).await??;
+                let transport = Xudp::new(stream, node.id, node.seed.clone(), true);
+                let (tx, rx) = mpsc::channel(128);
+                let state = tunnel.state.clone();
+                tokio::spawn(async move {
+                    let _ = pump_multi(transport, rx, &state).await;
+                    let mut st = state.lock().unwrap();
+                    st.closed = true;
+                    st.sessions.clear();
+                });
+                Ok::<_, anyhow::Error>(tx)
+            })
+            .await;
+
+        match init {
+            Ok(tx) => {
+                if tx.is_closed() {
+                    tunnel.state.lock().unwrap().sessions.remove(&sid);
+                    if let Some(id) = global {
+                        self.release_global(id);
+                    }
+                    anyhow::bail!("XUDP tunnel closed");
+                }
+            }
+            Err(err) => {
+                tunnel.state.lock().unwrap().sessions.remove(&sid);
+                if let Some(id) = global {
+                    self.release_global(id);
+                }
+                return Err(err);
+            }
+        }
+
+        Ok(Box::new(MultiSession {
+            pool: self.clone(),
+            tunnel,
+            sid,
+            target,
+            peer,
+            global,
+            started: false,
+            rx,
+            sender: None,
+        }))
     }
 }
 
@@ -52,7 +308,8 @@ type ReplyMap = HashMap<Option<SocketAddr>, mpsc::Sender<Packet>>;
 type Peers = Arc<Mutex<ReplyMap>>;
 
 fn reply_queue(peers: &ReplyMap, sender: Option<SocketAddr>) -> Option<&mpsc::Sender<Packet>> {
-    // Domain associations own a private tunnel and accept any resolved address.
+    // Prefer an exact IP match; fall back to the active domain association (key `None`)
+    // if one shares this tunnel.
     if let Some(queue) = peers.get(&sender).or_else(|| peers.get(&None)) {
         return Some(queue);
     }
@@ -92,83 +349,6 @@ impl Drop for Tunnel {
                 tunnels.remove(key);
             }
         }
-    }
-}
-
-impl Pool {
-    fn tunnel(self: &Arc<Self>, flow: &Flow) -> (Arc<Tunnel>, [u8; 8]) {
-        let key = Key {
-            inbound: flow.inbound.clone(),
-            user: flow.user,
-            source: flow.source,
-        };
-        let mut hash = Hmac::<Sha256>::new_from_slice(&self.secret).expect("HMAC key");
-        hash.update(&key.user.unwrap_or(usize::MAX).to_be_bytes());
-        hash.update(key.source.to_string().as_bytes());
-        hash.update(&[0]);
-        hash.update(key.inbound.as_bytes());
-        let mut global = [0; 8];
-        global.copy_from_slice(&hash.finalize().into_bytes()[..8]);
-        let mut tunnels = self.tunnels.lock().unwrap();
-        let entry = tunnels.entry(key.clone()).or_default();
-        if let Some(tunnel) = entry.upgrade() {
-            return (tunnel, global);
-        }
-        let tunnel = Arc::new(Tunnel {
-            owner: Some((Arc::downgrade(self), key)),
-            tx: OnceCell::new(),
-            peers: Peers::default(),
-        });
-        *entry = Arc::downgrade(&tunnel);
-        (tunnel, global)
-    }
-
-    pub(super) async fn associate(
-        self: &Arc<Self>,
-        node: &Outbound,
-        flow: Flow,
-    ) -> Result<Association> {
-        let target = vless::address(&flow)?;
-        let peer = flow
-            .host
-            .parse()
-            .ok()
-            .map(|ip| SocketAddr::new(ip, flow.port));
-        // A resolver can return a different IP for each domain. Keep those replies unambiguous.
-        let (tunnel, global) = if peer.is_some() {
-            let (shared, id) = self.tunnel(&flow);
-            (shared, Some(id))
-        } else {
-            (Arc::new(Tunnel::default()), None)
-        };
-        let tx = tunnel
-            .tx
-            .get_or_try_init(|| async {
-                let stream = timeout(HANDSHAKE, node.fallback(node.dial().await?, None)).await??;
-                let transport = Xudp::new(stream, node.id, node.seed.clone(), true);
-                let (tx, rx) = mpsc::channel(64);
-                let peers = tunnel.peers.clone();
-                tokio::spawn(async move {
-                    let _ = pump(transport, global, rx, &peers).await;
-                    peers.lock().unwrap().clear();
-                });
-                Ok::<_, anyhow::Error>(tx)
-            })
-            .await?;
-        let (reply, rx) = mpsc::channel(32);
-        {
-            let mut peers = tunnel.peers.lock().unwrap();
-            ensure!(!tx.is_closed(), "XUDP tunnel closed");
-            ensure!(!peers.contains_key(&peer), "duplicate XUDP destination");
-            peers.insert(peer, reply);
-        }
-        Ok(Box::new(Session {
-            tunnel,
-            target,
-            peer,
-            rx,
-            sender: None,
-        }))
     }
 }
 
@@ -236,9 +416,182 @@ impl Datagram for Session {
     }
 }
 
+#[derive(Default)]
+struct MultiState {
+    sessions: HashMap<[u8; 2], mpsc::Sender<Packet>>,
+    next_id: u16,
+    closed: bool,
+}
+
+impl MultiState {
+    fn alloc_id(&mut self) -> Option<[u8; 2]> {
+        for _ in 0..=u16::MAX {
+            let sid = self.next_id.to_be_bytes();
+            self.next_id = self.next_id.wrapping_add(1);
+            if !self.sessions.contains_key(&sid) {
+                return Some(sid);
+            }
+        }
+        None
+    }
+}
+
+enum MultiCmd {
+    New {
+        session: [u8; 2],
+        target: Vec<u8>,
+        data: Vec<u8>,
+        global: Option<[u8; 8]>,
+        sent: oneshot::Sender<()>,
+    },
+    Keep {
+        session: [u8; 2],
+        target: Vec<u8>,
+        data: Vec<u8>,
+        sent: oneshot::Sender<()>,
+    },
+    End {
+        session: [u8; 2],
+    },
+}
+
+struct MultiTunnel {
+    tx: OnceCell<mpsc::Sender<MultiCmd>>,
+    state: Arc<Mutex<MultiState>>,
+    max_sessions: usize,
+}
+
+async fn pump_multi(
+    mut transport: Xudp,
+    mut rx: mpsc::Receiver<MultiCmd>,
+    state: &Arc<Mutex<MultiState>>,
+) -> Result<()> {
+    loop {
+        tokio::select! {
+            cmd = rx.recv() => {
+                let Some(cmd) = cmd else { return Ok(()) };
+                match cmd {
+                    MultiCmd::New { session, target, data, global, sent } => {
+                        if sent.is_closed() { continue; }
+                        timeout(HANDSHAKE, transport.send_session_new(session, &target, data, global)).await??;
+                        let _ = sent.send(());
+                    }
+                    MultiCmd::Keep { session, target, data, sent } => {
+                        if sent.is_closed() { continue; }
+                        timeout(HANDSHAKE, transport.send_session_keep(session, Some(&target), data)).await??;
+                        let _ = sent.send(());
+                    }
+                    MultiCmd::End { session } => {
+                        timeout(HANDSHAKE, transport.send_session_end(session)).await??;
+                    }
+                }
+            }
+            frame = transport.receive_frame() => {
+                match frame? {
+                    XudpFrame::Keep { session, sender, payload } => {
+                        let tx = state.lock().unwrap().sessions.get(&session).cloned();
+                        if let Some(tx) = tx {
+                            let _ = tx.try_send((sender, payload));
+                        }
+                    }
+                    XudpFrame::End { session } => {
+                        state.lock().unwrap().sessions.remove(&session);
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct MultiSession {
+    pool: Arc<Pool>,
+    tunnel: Arc<MultiTunnel>,
+    sid: [u8; 2],
+    target: Vec<u8>,
+    peer: Option<SocketAddr>,
+    global: Option<[u8; 8]>,
+    started: bool,
+    rx: mpsc::Receiver<Packet>,
+    sender: Option<SocketAddr>,
+}
+
+impl Drop for MultiSession {
+    fn drop(&mut self) {
+        self.tunnel.state.lock().unwrap().sessions.remove(&self.sid);
+        if let Some(id) = self.global {
+            self.pool.release_global(id);
+        }
+        if self.started
+            && let Some(tx) = self.tunnel.tx.get()
+        {
+            match tx.try_send(MultiCmd::End { session: self.sid }) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(cmd)) => {
+                    let tx = tx.clone();
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            let _ = tx.send(cmd).await;
+                        });
+                    }
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Datagram for MultiSession {
+    async fn send(&mut self, data: Vec<u8>) -> Result<()> {
+        ensure!(data.len() <= u16::MAX as usize, "XUDP datagram too large");
+        let (sent, result) = oneshot::channel();
+        let tx = self.tunnel.tx.get().context("missing XUDP tunnel")?;
+        let cmd = if self.started {
+            MultiCmd::Keep {
+                session: self.sid,
+                target: self.target.clone(),
+                data,
+                sent,
+            }
+        } else {
+            MultiCmd::New {
+                session: self.sid,
+                target: self.target.clone(),
+                data,
+                global: self.global,
+                sent,
+            }
+        };
+        tx.send(cmd)
+            .await
+            .map_err(|_| anyhow::anyhow!("XUDP tunnel closed"))?;
+        result.await.context("XUDP send failed")?;
+        self.started = true;
+        Ok(())
+    }
+    async fn recv(&mut self) -> Result<Vec<u8>> {
+        let (sender, packet) = self.rx.recv().await.context("XUDP tunnel closed")?;
+        self.sender = self.peer.and(sender);
+        Ok(packet)
+    }
+    fn reply_peer(&self) -> Option<SocketAddr> {
+        self.sender
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::sample_with_xudp;
+    use calibox_transport::{Handler, Stream};
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
 
     #[test]
     fn replies_prefer_exact_targets_and_keep_families_separate() {
@@ -314,5 +667,366 @@ mod tests {
         drop((first, second));
         assert!(pool.tunnels.lock().unwrap().is_empty());
         assert_eq!(pool.tunnel(&flow).1, id);
+    }
+
+    #[test]
+    fn config_validates_xudp_reuse_mode_and_max_sessions() {
+        // source mode rejects xudp-max-sessions
+        assert!(sample_with_xudp(443, "127.0.0.1:1", XudpReuseMode::Source, Some(4)).is_err());
+        // multi-session rejects 0 and > 65535
+        assert!(
+            sample_with_xudp(443, "127.0.0.1:1", XudpReuseMode::MultiSession, Some(0)).is_err()
+        );
+        assert!(
+            sample_with_xudp(443, "127.0.0.1:1", XudpReuseMode::MultiSession, Some(65536)).is_err()
+        );
+        // valid configs
+        assert!(sample_with_xudp(443, "127.0.0.1:1", XudpReuseMode::Source, None).is_ok());
+        assert!(sample_with_xudp(443, "127.0.0.1:1", XudpReuseMode::MultiSession, None).is_ok());
+        assert!(sample_with_xudp(443, "127.0.0.1:1", XudpReuseMode::MultiSession, Some(2)).is_ok());
+    }
+
+    #[test]
+    fn multi_session_claim_global_deduplicates_active_source_ids() {
+        let pool = Pool::new(XudpReuseMode::MultiSession, 4);
+        let flow = Flow {
+            inbound: "tun".into(),
+            user: Some(0),
+            source: "10.0.0.2:40000".parse().unwrap(),
+            host: "a.example".into(),
+            port: 443,
+        };
+        let first = pool.claim_global(&flow);
+        assert!(first.is_some());
+        // Second concurrent session from same source must not reuse the active GlobalID
+        assert!(pool.claim_global(&flow).is_none());
+        pool.release_global(first.unwrap());
+        // After releasing, the next session from that source can claim it again
+        assert_eq!(pool.claim_global(&flow), first);
+    }
+
+    struct TaggedUdp {
+        tag: String,
+        peer: SocketAddr,
+        rx: mpsc::Receiver<Vec<u8>>,
+        tx: mpsc::Sender<Vec<u8>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Datagram for TaggedUdp {
+        async fn send(&mut self, data: Vec<u8>) -> Result<()> {
+            let mut reply = format!("{}:", self.tag).into_bytes();
+            reply.extend_from_slice(&data);
+            self.tx
+                .send(reply)
+                .await
+                .map_err(|_| anyhow::anyhow!("closed"))
+        }
+        async fn recv(&mut self) -> Result<Vec<u8>> {
+            self.rx.recv().await.context("closed")
+        }
+        fn reply_peer(&self) -> Option<SocketAddr> {
+            Some(self.peer)
+        }
+    }
+
+    struct UdpEchoHandler {
+        endpoints_seen: Arc<Mutex<Vec<[u8; 8]>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Handler for UdpEchoHandler {
+        async fn connect(&self, _flow: Flow) -> Result<Stream> {
+            anyhow::bail!("tcp unused in udp test")
+        }
+        async fn associate(&self, flow: Flow) -> Result<Option<Association>> {
+            let (tx, rx) = mpsc::channel(16);
+            let peer = flow
+                .host
+                .parse()
+                .map(|ip| SocketAddr::new(ip, flow.port))
+                .unwrap_or_else(|_| SocketAddr::from(([198, 51, 100, 1], flow.port)));
+            Ok(Some(Box::new(TaggedUdp {
+                tag: format!("{}:{}", flow.host, flow.port),
+                peer,
+                rx,
+                tx,
+            })))
+        }
+        fn udp_endpoint(self: Arc<Self>, id: [u8; 8]) -> Option<Arc<dyn Handler>> {
+            self.endpoints_seen.lock().unwrap().push(id);
+            Some(self)
+        }
+    }
+
+    fn mock_target_tls13_flight() -> Vec<u8> {
+        let mut sh = vec![2, 0, 0, 46, 3, 3];
+        sh.extend_from_slice(&[0x11; 32]);
+        sh.extend_from_slice(&[0, 0x13, 1, 0, 0, 6, 0, 43, 0, 2, 3, 4]);
+        let mut out = Vec::new();
+        out.extend_from_slice(&[22, 3, 3]);
+        out.extend_from_slice(&(sh.len() as u16).to_be_bytes());
+        out.extend_from_slice(&sh);
+        out.extend_from_slice(&[20, 3, 3, 0, 1, 1]);
+        let fake_enc = vec![0x77; 1200];
+        out.extend_from_slice(&[23, 3, 3]);
+        out.extend_from_slice(&(fake_enc.len() as u16).to_be_bytes());
+        out.extend_from_slice(&fake_enc);
+        out
+    }
+
+    async fn spawn_loopback_env(
+        mode: XudpReuseMode,
+        max_sessions: Option<usize>,
+    ) -> Result<(
+        Outbound,
+        Arc<AtomicUsize>,
+        Arc<Mutex<Vec<[u8; 8]>>>,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<()>,
+    )> {
+        let target_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let target_addr = target_listener.local_addr()?;
+        let target_task = tokio::spawn(async move {
+            let flight = mock_target_tls13_flight();
+            while let Ok((mut s, _)) = target_listener.accept().await {
+                let flight = flight.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(&flight).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let server_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let server_port = server_listener.local_addr()?.port();
+        let (outbound, server) =
+            sample_with_xudp(server_port, &target_addr.to_string(), mode, max_sessions)?;
+        let server = Arc::new(server);
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let endpoints_seen = Arc::new(Mutex::new(Vec::new()));
+        let handler: Arc<dyn Handler> = Arc::new(UdpEchoHandler {
+            endpoints_seen: endpoints_seen.clone(),
+        });
+
+        let accepted_c = accepted.clone();
+        let server_task = tokio::spawn(async move {
+            while let Ok((stream, peer)) = server_listener.accept().await {
+                accepted_c.fetch_add(1, Ordering::SeqCst);
+                let server = server.clone();
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let _ = server.accept(stream, peer, "in".into(), handler).await;
+                });
+            }
+        });
+
+        Ok((outbound, accepted, endpoints_seen, server_task, target_task))
+    }
+
+    #[tokio::test]
+    async fn source_mode_reuses_tunnel_for_ip_and_first_domain_then_splits_second_domain() {
+        let (outbound, accepted, endpoints_seen, server_task, target_task) =
+            spawn_loopback_env(XudpReuseMode::Source, None)
+                .await
+                .unwrap();
+
+        let src: SocketAddr = "10.0.0.10:50001".parse().unwrap();
+        let mut ip_assoc = outbound
+            .associate(Flow {
+                inbound: "tun".into(),
+                user: Some(0),
+                source: src,
+                host: "192.0.2.10".into(),
+                port: 53,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        ip_assoc.send(b"ping-ip".to_vec()).await.unwrap();
+        let reply = timeout(Duration::from_secs(5), ip_assoc.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply, b"192.0.2.10:53:ping-ip");
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+        // First active domain from the same source shares the tunnel.
+        let mut dom1 = outbound
+            .associate(Flow {
+                inbound: "tun".into(),
+                user: Some(0),
+                source: src,
+                host: "alpha.example".into(),
+                port: 443,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        dom1.send(b"hello-a".to_vec()).await.unwrap();
+        let reply = timeout(Duration::from_secs(5), dom1.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply, b"alpha.example:443:hello-a");
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+        assert_eq!(endpoints_seen.lock().unwrap().len(), 1);
+
+        // Second concurrent domain from the same source opens a private tunnel (no GlobalID).
+        let mut dom2 = outbound
+            .associate(Flow {
+                inbound: "tun".into(),
+                user: Some(0),
+                source: src,
+                host: "beta.example".into(),
+                port: 443,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        dom2.send(b"hello-b".to_vec()).await.unwrap();
+        let reply = timeout(Duration::from_secs(5), dom2.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply, b"beta.example:443:hello-b");
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        // Private tunnel did not send GlobalID, so endpoints_seen count stays 1.
+        assert_eq!(endpoints_seen.lock().unwrap().len(), 1);
+
+        // Dropping dom1 frees the shared domain slot for a subsequent domain.
+        drop(dom1);
+        let mut dom3 = outbound
+            .associate(Flow {
+                inbound: "tun".into(),
+                user: Some(0),
+                source: src,
+                host: "gamma.example".into(),
+                port: 443,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        dom3.send(b"hello-g".to_vec()).await.unwrap();
+        let reply = timeout(Duration::from_secs(5), dom3.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply, b"gamma.example:443:hello-g");
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+
+        server_task.abort();
+        target_task.abort();
+    }
+
+    #[tokio::test]
+    async fn multi_session_multiplexes_domains_respects_fixed_limit_and_reuses_ended_slots() {
+        let (outbound, accepted, _endpoints_seen, server_task, target_task) =
+            spawn_loopback_env(XudpReuseMode::MultiSession, Some(2))
+                .await
+                .unwrap();
+
+        // Session 1 & Session 2 (different domains & different sources) share Tunnel 1.
+        let mut s1 = outbound
+            .associate(Flow {
+                inbound: "tun".into(),
+                user: Some(0),
+                source: "10.0.0.1:41001".parse().unwrap(),
+                host: "one.example".into(),
+                port: 443,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let mut s2 = outbound
+            .associate(Flow {
+                inbound: "tun".into(),
+                user: Some(0),
+                source: "10.0.0.2:41002".parse().unwrap(),
+                host: "two.example".into(),
+                port: 443,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+        s1.send(b"m1".to_vec()).await.unwrap();
+        s2.send(b"m2".to_vec()).await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(5), s1.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            b"one.example:443:m1"
+        );
+        assert_eq!(
+            timeout(Duration::from_secs(5), s2.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            b"two.example:443:m2"
+        );
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+        // Session 3 exceeds xudp-max-sessions=2 -> opens Tunnel 2.
+        let mut s3 = outbound
+            .associate(Flow {
+                inbound: "tun".into(),
+                user: Some(0),
+                source: "10.0.0.3:41003".parse().unwrap(),
+                host: "three.example".into(),
+                port: 443,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        s3.send(b"m3".to_vec()).await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(5), s3.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            b"three.example:443:m3"
+        );
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+
+        // Drop Session 1 -> sends End frame and frees a slot on Tunnel 1.
+        drop(s1);
+        let mut s4 = outbound
+            .associate(Flow {
+                inbound: "tun".into(),
+                user: Some(0),
+                source: "10.0.0.4:41004".parse().unwrap(),
+                host: "four.example".into(),
+                port: 443,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        s4.send(b"m4".to_vec()).await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(5), s4.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            b"four.example:443:m4"
+        );
+        // Reused Tunnel 1 instead of opening a 3rd VLESS connection!
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+
+        // Verify Session 2 on Tunnel 1 still works after Session 1 ended.
+        s2.send(b"m2-again".to_vec()).await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(5), s2.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            b"two.example:443:m2-again"
+        );
+
+        server_task.abort();
+        target_task.abort();
     }
 }

@@ -3,6 +3,7 @@ use crate::{
     fallback::{FallbackRule, RateLimit, TargetAddr},
     splice::{Identity, key},
     vision::Seed,
+    xudp::{DEFAULT_MULTI_SESSION_MAX, Pool as XudpPool, XudpReuseMode},
 };
 use anyhow::{Context, Result, ensure};
 use calibox_reality::{RealityClientConfig, RealityServerConfig, fingerprint::Fingerprint};
@@ -94,6 +95,12 @@ pub struct Proxy {
     /// Browser whose ClientHello the REALITY connection imitates: `chrome`
     /// or `firefox`. Unset keeps the minimal TLS 1.3 hello.
     client_fingerprint: Option<String>,
+    /// XUDP tunnel reuse strategy: `source` (default) or `multi-session`.
+    #[serde(default)]
+    xudp_reuse_mode: XudpReuseMode,
+    /// Fixed maximum concurrent sessions per underlying VLESS Mux connection
+    /// when `xudp-reuse-mode: multi-session` is enabled (1..=65535, default 16).
+    xudp_max_sessions: Option<usize>,
 }
 
 impl Outbound {
@@ -124,6 +131,20 @@ impl Outbound {
                 .was_contributory(),
             "invalid public key"
         );
+        let max_sessions = match (c.xudp_reuse_mode, c.xudp_max_sessions) {
+            (XudpReuseMode::Source, Some(_)) => {
+                anyhow::bail!("xudp-max-sessions requires xudp-reuse-mode: multi-session")
+            }
+            (XudpReuseMode::Source, None) => DEFAULT_MULTI_SESSION_MAX,
+            (XudpReuseMode::MultiSession, None) => DEFAULT_MULTI_SESSION_MAX,
+            (XudpReuseMode::MultiSession, Some(n)) => {
+                ensure!(
+                    (1..=u16::MAX as usize).contains(&n),
+                    "xudp-max-sessions must be between 1 and 65535"
+                );
+                n
+            }
+        };
         let identity = Identity::new(c.server_name.clone(), c.splice_secret, c.uuid)?;
         let reality = RealityClientConfig {
             public_key,
@@ -155,7 +176,7 @@ impl Outbound {
                 .map(Fingerprint::parse)
                 .transpose()?,
             guards: Arc::default(),
-            tunnels: Arc::default(),
+            tunnels: Arc::new(XudpPool::new(c.xudp_reuse_mode, max_sessions)),
         })
     }
 }
@@ -406,6 +427,8 @@ pub(crate) fn sample_with_fallback(
         encryption: None,
         hybrid: true,
         client_fingerprint: fingerprint.map(Into::into),
+        xudp_reuse_mode: XudpReuseMode::Source,
+        xudp_max_sessions: None,
     })?;
     let server = Server::new(Inbound {
         private_key: encode(private.to_bytes()),
@@ -429,4 +452,63 @@ pub(crate) fn sample_with_fallback(
         tfo: false,
     })?;
     Ok((outbound, server, public))
+}
+
+#[cfg(test)]
+pub(crate) fn sample_with_xudp(
+    port: u16,
+    target: &str,
+    mode: XudpReuseMode,
+    max_sessions: Option<usize>,
+) -> Result<(Outbound, Server)> {
+    use base64::Engine;
+    let private = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let public = PublicKey::from(&private).to_bytes();
+    let encode = |key: [u8; 32]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key);
+    let uuid = uuid::Uuid::from_bytes(rand::random()).to_string();
+    let secret = uuid::Uuid::from_bytes(rand::random()).to_string();
+    let security = || Security {
+        _kind: SecurityType::Vision,
+        config: Options::default(),
+    };
+    let outbound = Outbound::new(Proxy {
+        server: "127.0.0.1".into(),
+        port,
+        public_key: encode(public),
+        server_name: "cover.example".into(),
+        splice_secret: secret.clone(),
+        uuid: uuid.clone(),
+        security: security(),
+        short_id: "01".into(),
+        udp: true,
+        tfo: false,
+        flow: None,
+        encryption: None,
+        hybrid: true,
+        client_fingerprint: None,
+        xudp_reuse_mode: mode,
+        xudp_max_sessions: max_sessions,
+    })?;
+    let server = Server::new(Inbound {
+        private_key: encode(private.to_bytes()),
+        server_name: Some("cover.example".into()),
+        server_names: None,
+        splice_secret: secret,
+        target: target.into(),
+        xver: 0,
+        fallbacks: Vec::new(),
+        limit_fallback_upload: None,
+        limit_fallback_download: None,
+        uuid: Some(uuid),
+        users: None,
+        security: security(),
+        short_id: Some("01".into()),
+        short_ids: None,
+        max_time_diff: None,
+        decryption: None,
+        flow: None,
+        udp: true,
+        tfo: false,
+    })?;
+    Ok((outbound, server))
 }
