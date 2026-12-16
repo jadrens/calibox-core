@@ -853,50 +853,152 @@ pub struct Server {
     target_templates: TargetTemplateCache,
 }
 
-/// Read the initial client bytes while preserving every byte read so that
-/// non-TLS, truncated, or malformed handshakes can be forwarded verbatim to
-/// the fallback target without dropping or hanging.
-async fn read_initial(input: &mut TcpStream) -> Result<(Vec<u8>, bool)> {
-    let mut buf = Vec::with_capacity(512);
+struct InitialRead {
+    /// Exact bytes read from the client wire (preserved verbatim for fallback).
+    raw: Vec<u8>,
+    /// Canonical single-record TLS ClientHello (`[22, 3, minor, len_hi, len_lo, 1, ...]`),
+    /// reassembled across multiple TLS handshake records when fragmented.
+    client_hello: Option<Vec<u8>>,
+}
+
+/// Read the initial client bytes while preserving every byte read verbatim for
+/// transparent fallback, and reassemble a fragmented multi-record TLS ClientHello
+/// into a canonical single-record buffer for inspection and authentication.
+async fn read_initial_from(input: &mut (impl AsyncRead + Unpin)) -> Result<InitialRead> {
+    let deadline = tokio::time::Instant::now() + HANDSHAKE;
+    let mut raw = Vec::with_capacity(512);
     let mut header = [0u8; 5];
-    let first = match timeout(HANDSHAKE, input.read(&mut header)).await {
+    let first = match tokio::time::timeout_at(deadline, input.read(&mut header)).await {
         Ok(Ok(n)) => n,
         Ok(Err(err)) => return Err(err.into()),
-        Err(_) => return Ok((buf, false)),
+        Err(_) => {
+            return Ok(InitialRead {
+                raw,
+                client_hello: None,
+            });
+        }
     };
     if first == 0 {
-        return Ok((buf, false));
+        return Ok(InitialRead {
+            raw,
+            client_hello: None,
+        });
     }
-    buf.extend_from_slice(&header[..first]);
+    raw.extend_from_slice(&header[..first]);
     // Non-TLS traffic (plaintext HTTP, SSH, raw probes) falls back immediately.
-    if buf[0] != 22 {
-        return Ok((buf, false));
+    if raw[0] != 22 {
+        return Ok(InitialRead {
+            raw,
+            client_hello: None,
+        });
     }
-    while buf.len() < 5 {
-        let mut tmp = [0u8; 5];
-        let want = 5 - buf.len();
-        match timeout(HANDSHAKE, input.read(&mut tmp[..want])).await {
-            Ok(Ok(0)) | Err(_) => return Ok((buf, false)),
-            Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
-            Ok(Err(err)) => return Err(err.into()),
+
+    let mut offset = 0usize;
+    let mut first_version = [0u8; 2];
+    let mut handshake = Vec::new();
+    let mut record_count = 0usize;
+
+    loop {
+        while raw.len() < offset + 5 {
+            let mut tmp = [0u8; 5];
+            let want = offset + 5 - raw.len();
+            match tokio::time::timeout_at(deadline, input.read(&mut tmp[..want])).await {
+                Ok(Ok(0)) | Err(_) => {
+                    return Ok(InitialRead {
+                        raw,
+                        client_hello: None,
+                    });
+                }
+                Ok(Ok(n)) => raw.extend_from_slice(&tmp[..n]),
+                Ok(Err(err)) => return Err(err.into()),
+            }
         }
-    }
-    let n = u16::from_be_bytes([buf[3], buf[4]]) as usize;
-    if !(buf[1] == 3 && (1..=4).contains(&buf[2]) && (1..=16384).contains(&n)) {
-        return Ok((buf, false));
-    }
-    let total = 5 + n;
-    buf.reserve(n);
-    while buf.len() < total {
-        let mut tmp = [0u8; 4096];
-        let want = (total - buf.len()).min(tmp.len());
-        match timeout(HANDSHAKE, input.read(&mut tmp[..want])).await {
-            Ok(Ok(0)) | Err(_) => return Ok((buf, false)),
-            Ok(Ok(read)) => buf.extend_from_slice(&tmp[..read]),
-            Ok(Err(err)) => return Err(err.into()),
+
+        let rec_type = raw[offset];
+        let major = raw[offset + 1];
+        let minor = raw[offset + 2];
+        let rec_len = u16::from_be_bytes([raw[offset + 3], raw[offset + 4]]) as usize;
+        if rec_type != 22
+            || major != 3
+            || !(1..=4).contains(&minor)
+            || !(1..=16384).contains(&rec_len)
+            || handshake.len() + rec_len > 16384
+        {
+            return Ok(InitialRead {
+                raw,
+                client_hello: None,
+            });
         }
+
+        if record_count == 0 {
+            first_version = [major, minor];
+        }
+
+        let rec_end = offset + 5 + rec_len;
+        raw.reserve(rec_end.saturating_sub(raw.len()));
+        while raw.len() < rec_end {
+            let mut tmp = [0u8; 4096];
+            let want = (rec_end - raw.len()).min(tmp.len());
+            match tokio::time::timeout_at(deadline, input.read(&mut tmp[..want])).await {
+                Ok(Ok(0)) | Err(_) => {
+                    return Ok(InitialRead {
+                        raw,
+                        client_hello: None,
+                    });
+                }
+                Ok(Ok(read)) => raw.extend_from_slice(&tmp[..read]),
+                Ok(Err(err)) => return Err(err.into()),
+            }
+        }
+
+        handshake.extend_from_slice(&raw[offset + 5..rec_end]);
+        offset = rec_end;
+        record_count += 1;
+
+        if handshake[0] != 1 {
+            return Ok(InitialRead {
+                raw,
+                client_hello: None,
+            });
+        }
+        if handshake.len() < 4 {
+            continue;
+        }
+        let hs_len = u32::from_be_bytes([0, handshake[1], handshake[2], handshake[3]]) as usize;
+        if hs_len == 0 || 4 + hs_len > 16384 {
+            return Ok(InitialRead {
+                raw,
+                client_hello: None,
+            });
+        }
+        if handshake.len() < 4 + hs_len {
+            continue;
+        }
+        if handshake.len() > 4 + hs_len {
+            return Ok(InitialRead {
+                raw,
+                client_hello: None,
+            });
+        }
+
+        let client_hello = if record_count == 1 {
+            raw.clone()
+        } else {
+            let mut canonical = Vec::with_capacity(5 + handshake.len());
+            canonical.extend_from_slice(&[22, first_version[0], first_version[1]]);
+            canonical.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+            canonical.extend_from_slice(&handshake);
+            canonical
+        };
+        return Ok(InitialRead {
+            raw,
+            client_hello: Some(client_hello),
+        });
     }
-    Ok((buf, true))
+}
+
+async fn read_initial(input: &mut TcpStream) -> Result<InitialRead> {
+    read_initial_from(input).await
 }
 
 impl Server {
@@ -1114,13 +1216,13 @@ impl Server {
         let local = client
             .local_addr()
             .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 443)));
-        let (bytes, is_tls_record) = read_initial(&mut client).await?;
-        if bytes.is_empty() {
+        let initial = read_initial(&mut client).await?;
+        if initial.raw.is_empty() {
             return Ok(());
         }
-        if is_tls_record {
+        if let Some(hello_bytes) = initial.client_hello.as_deref() {
             if self.decryption.is_none()
-                && let Ok(opened) = self.identity.open(&bytes, &self.private, &self.tags)
+                && let Ok(opened) = self.identity.open(hello_bytes, &self.private, &self.tags)
                 && self.remember(opened.ephemeral).is_ok()
             {
                 let (mut stream, close) = handler
@@ -1174,7 +1276,7 @@ impl Server {
                             guard::Kind::Retry | guard::Kind::Other => {
                                 let id = keys.vision;
                                 let conn = RealityServerConnection::in_place(
-                                    &bytes,
+                                    hello_bytes,
                                     opened.ephemeral,
                                     keys,
                                 )?;
@@ -1191,7 +1293,7 @@ impl Server {
                     .unwrap_or(Ok(()));
             }
 
-            match self.validate_reality(&bytes) {
+            match self.validate_reality(hello_bytes) {
                 Ok((conn, matched_sni)) => {
                     let stream = timeout(
                         HANDSHAKE,
@@ -1290,7 +1392,7 @@ impl Server {
             }
         }
 
-        let sni = hello::extract_sni(&bytes);
+        let sni = hello::extract_sni(initial.client_hello.as_deref().unwrap_or(&initial.raw));
         let (dest, xver) =
             fallback::select_tls_target(&self.fallbacks, sni.as_deref(), &self.target, self.xver);
         fallback::relay(
@@ -1299,7 +1401,7 @@ impl Server {
             xver,
             source,
             local,
-            &bytes,
+            &initial.raw,
             self.limit_fallback_upload,
             self.limit_fallback_download,
         )
@@ -1434,6 +1536,67 @@ mod tests {
         assert!(server_hello(&mut records.as_slice()).await.is_err());
         records.push(3);
         assert!(server_hello(&mut records.as_slice()).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn read_initial_reassembles_fragmented_client_hello() -> Result<()> {
+        let (mut client, _) = pair()?;
+        let mut original = Vec::new();
+        client.write_tls(&mut original)?;
+        let handshake = &original[5..];
+
+        // 1. Split the ClientHello into two TLS handshake records.
+        let split = handshake.len() / 2;
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&[22, 3, 1]);
+        wire.extend_from_slice(&(split as u16).to_be_bytes());
+        wire.extend_from_slice(&handshake[..split]);
+        wire.extend_from_slice(&[22, 3, 3]);
+        wire.extend_from_slice(&((handshake.len() - split) as u16).to_be_bytes());
+        wire.extend_from_slice(&handshake[split..]);
+
+        let parsed = read_initial_from(&mut wire.as_slice()).await?;
+        assert_eq!(parsed.raw, wire);
+        assert_eq!(parsed.client_hello.as_deref(), Some(original.as_slice()));
+
+        // 2. Split inside the 4-byte TLS handshake header (after byte 2).
+        let mut split_hdr = Vec::new();
+        split_hdr.extend_from_slice(&[22, 3, 1, 0, 2]);
+        split_hdr.extend_from_slice(&handshake[..2]);
+        split_hdr.extend_from_slice(&[22, 3, 3]);
+        split_hdr.extend_from_slice(&((handshake.len() - 2) as u16).to_be_bytes());
+        split_hdr.extend_from_slice(&handshake[2..]);
+
+        let parsed_hdr = read_initial_from(&mut split_hdr.as_slice()).await?;
+        assert_eq!(parsed_hdr.raw, split_hdr);
+        assert_eq!(
+            parsed_hdr.client_hello.as_deref(),
+            Some(original.as_slice())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn read_initial_preserves_raw_on_truncated_or_plaintext() -> Result<()> {
+        let (mut client, _) = pair()?;
+        let mut original = Vec::new();
+        client.write_tls(&mut original)?;
+        let handshake = &original[5..];
+        let first_len = handshake.len() / 2;
+        let mut truncated = Vec::new();
+        truncated.extend_from_slice(&[22, 3, 1]);
+        truncated.extend_from_slice(&(first_len as u16).to_be_bytes());
+        truncated.extend_from_slice(&handshake[..first_len]);
+
+        let parsed_truncated = read_initial_from(&mut truncated.as_slice()).await?;
+        assert_eq!(parsed_truncated.raw, truncated);
+        assert!(parsed_truncated.client_hello.is_none());
+
+        let http = b"GET / HTTP/1.1\r\n";
+        let parsed_http = read_initial_from(&mut http.as_slice()).await?;
+        assert_eq!(parsed_http.raw, &http[..5]);
+        assert!(parsed_http.client_hello.is_none());
         Ok(())
     }
 }
