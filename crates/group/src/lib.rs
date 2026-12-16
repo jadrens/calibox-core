@@ -110,6 +110,20 @@ impl Groups {
         Ok(self)
     }
 
+    /// Restore persisted group selections that still exist and are valid members.
+    pub fn restore(&mut self, saved: impl IntoIterator<Item = (String, String)>) {
+        let selected = self.selected.get_mut();
+        for (name, member) in saved {
+            if self
+                .choices
+                .get(&name)
+                .is_some_and(|items| items.iter().any(|v| v == &member))
+            {
+                selected.insert(name, member);
+            }
+        }
+    }
+
     pub fn has_member(&self, name: &str, member: &str) -> bool {
         self.choices
             .get(name)

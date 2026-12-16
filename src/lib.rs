@@ -6,6 +6,7 @@ mod fullcone;
 mod platform;
 mod reload;
 mod sniff;
+mod state;
 mod stats;
 mod upgrade;
 use anyhow::{Context, Result, ensure};

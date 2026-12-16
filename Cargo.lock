@@ -441,6 +441,7 @@ dependencies = [
  "parking_lot",
  "rcgen 0.13.2",
  "reqwest",
+ "rusqlite",
  "rustls",
  "serde_json",
  "sha2",

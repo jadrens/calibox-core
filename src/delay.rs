@@ -361,14 +361,30 @@ struct HistoryEntry {
     delay: u16,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct History {
     entries: RwLock<HashMap<String, VecDeque<HistoryEntry>>>,
+    store: Option<Arc<crate::state::HistoryStore>>,
 }
 
 impl History {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn with_store(store: Arc<crate::state::HistoryStore>) -> Result<Self> {
+        let mut entries = HashMap::new();
+        for (target, rows) in store.load(MAX_HISTORY_ENTRIES)? {
+            let queue = rows
+                .into_iter()
+                .map(|(time, delay)| HistoryEntry { time, delay })
+                .collect();
+            entries.insert(target, queue);
+        }
+        Ok(Self {
+            entries: RwLock::new(entries),
+            store: Some(store),
+        })
     }
 
     pub fn record(&self, name: &str, delay: u16) {
@@ -379,11 +395,18 @@ impl History {
         let mut map = self.entries.write().unwrap_or_else(|e| e.into_inner());
         let queue = map.entry(name.to_string()).or_default();
         queue.push_back(HistoryEntry {
-            time: timestamp,
+            time: timestamp.clone(),
             delay,
         });
         while queue.len() > MAX_HISTORY_ENTRIES {
             queue.pop_front();
+        }
+        drop(map);
+
+        if let Some(store) = &self.store
+            && let Err(err) = store.append(name, &timestamp, delay, MAX_HISTORY_ENTRIES)
+        {
+            tracing::warn!(%err, target = name, "failed to persist delay history");
         }
     }
 

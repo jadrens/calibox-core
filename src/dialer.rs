@@ -76,6 +76,7 @@ struct Graph {
 
 pub(crate) struct Dialers {
     resolver: Option<Arc<calibox_transport::net::HostResolver>>,
+    store: Option<Arc<crate::state::SelectStore>>,
     nodes: BTreeMap<String, Node>,
     groups: BTreeMap<String, Vec<String>>,
     graph: RwLock<Arc<Graph>>,
@@ -86,6 +87,7 @@ impl Dialers {
         cfg: &Config,
         selectors: &Groups,
         resolver: Option<Arc<calibox_transport::net::HostResolver>>,
+        store: Option<Arc<crate::state::SelectStore>>,
     ) -> Result<Arc<Self>> {
         let nodes: BTreeMap<_, _> = cfg
             .outbounds
@@ -132,12 +134,38 @@ impl Dialers {
         }
         let mut this = Self {
             resolver,
+            store,
             nodes,
             groups,
             graph: RwLock::default(),
         };
         this.check_defaults()?;
-        let graph = this.build(choices)?;
+        let mut graph = None;
+        if let Some(store) = &this.store {
+            let saved = store.load_dialer_overrides()?;
+            if !saved.is_empty() {
+                let mut with_overrides = choices.clone();
+                for (name, choice) in saved {
+                    if let Some(node) = this.nodes.get(&name)
+                        && this.is_allowed_override(node, &choice)
+                    {
+                        with_overrides.overrides.insert(name, choice);
+                    }
+                }
+                if !with_overrides.overrides.is_empty() {
+                    match this.build(with_overrides) {
+                        Ok(built) => graph = Some(built),
+                        Err(err) => {
+                            tracing::warn!(%err, "ignoring incompatible persisted dialer overrides");
+                        }
+                    }
+                }
+            }
+        }
+        let graph = match graph {
+            Some(built) => built,
+            None => this.build(choices)?,
+        };
         *this.graph.get_mut() = Arc::new(graph);
         Ok(Arc::new(this))
     }
@@ -237,6 +265,11 @@ impl Dialers {
         })
     }
 
+    fn is_allowed_override(&self, node: &Node, value: &str) -> bool {
+        self.allowed(node)
+            .any(|(group, list)| group == value || list.iter().any(|member| member == value))
+    }
+
     pub(crate) fn snapshot(&self, name: Option<&str>) -> Result<Value, ControlError> {
         let graph = self.graph.read().clone();
         let choices = &graph.choices;
@@ -270,10 +303,7 @@ impl Dialers {
         let node = self.nodes.get(name).ok_or(ControlError::NotFound)?;
         let mut choices = self.graph.read().choices.clone();
         if let Some(value) = choice {
-            if !self
-                .allowed(node)
-                .any(|(group, list)| group == value || list.iter().any(|member| member == value))
-            {
+            if !self.is_allowed_override(node, value) {
                 return Err(ControlError::Invalid);
             }
             choices.overrides.insert(name.into(), value.into());
@@ -283,6 +313,11 @@ impl Dialers {
         let graph = self
             .build(choices)
             .map_err(|_| ControlError::InvalidDialer)?;
+        if let Some(store) = &self.store {
+            store
+                .set_dialer_override(name, choice)
+                .map_err(|_| ControlError::Internal)?;
+        }
         *self.graph.write() = Arc::new(graph);
         Ok(())
     }
@@ -303,6 +338,11 @@ impl Dialers {
         } else {
             None
         };
+        if let Some(store) = &self.store {
+            store
+                .set_group_selection(group, member)
+                .map_err(|_| ControlError::Internal)?;
+        }
         selectors
             .select(group, member)
             .map_err(|_| ControlError::Internal)?;
@@ -384,7 +424,66 @@ route: [ 'MATCH,c' ]
             cfg.outbounds.iter().map(|n| n.name.clone()),
             selectors(&cfg)?,
         )?;
-        Dialers::new(&cfg, &groups, None)
+        Dialers::new(&cfg, &groups, None, None)
+    }
+
+    #[test]
+    fn dialer_store_persists_overrides_and_ignores_incompatible_on_reload() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(crate::state::SelectStore::open(dir.path())?);
+        let parse = |yaml: &str| {
+            Config::parse(std::path::Path::new("test.yaml"), yaml).map(|cfg| {
+                let groups = Groups::new(
+                    cfg.outbounds.iter().map(|n| n.name.clone()),
+                    selectors(&cfg).unwrap(),
+                )
+                .unwrap();
+                (cfg, groups)
+            })
+        };
+        let yaml_ok = r#"
+inbounds:
+  - {name: app, type: socks5, listen: '127.0.0.1:1080'}
+outbounds:
+  - {name: a, type: socks5, server: localhost, port: 1234}
+  - {name: b, type: socks5, server: localhost, port: 1235}
+  - {name: edge, type: socks5, server: localhost, port: 1236, dialer-proxy: pool}
+groups:
+  - {name: pool, type: dialer, proxies: [a, b]}
+route: ['MATCH,edge']
+"#;
+        let (cfg, groups) = parse(yaml_ok)?;
+        let dialers = Dialers::new(&cfg, &groups, None, Some(store.clone()))?;
+        dialers.change("edge", Some("b")).unwrap();
+
+        let reopened = Arc::new(crate::state::SelectStore::open(dir.path())?);
+        let (cfg2, groups2) = parse(yaml_ok)?;
+        let dialers2 = Dialers::new(&cfg2, &groups2, None, Some(reopened.clone()))?;
+        assert_eq!(dialers2.snapshot(Some("edge")).unwrap()["now"], "b");
+
+        // Deleting override restores configured default on reload.
+        dialers2.change("edge", None).unwrap();
+        let (cfg3, groups3) = parse(yaml_ok)?;
+        let dialers3 = Dialers::new(&cfg3, &groups3, None, Some(reopened.clone()))?;
+        assert_eq!(dialers3.snapshot(Some("edge")).unwrap()["now"], "a");
+        assert!(dialers3.snapshot(Some("edge")).unwrap()["override"].is_null());
+
+        // Incompatible persisted override creating a cycle is safely ignored.
+        dialers3.change("a", Some("b")).unwrap();
+        let yaml_cycle = r#"
+inbounds:
+  - {name: app, type: socks5, listen: '127.0.0.1:1080'}
+outbounds:
+  - {name: a, type: socks5, server: localhost, port: 1234}
+  - {name: b, type: socks5, server: localhost, port: 1235, dialer-proxy: a}
+groups:
+  - {name: pool, type: dialer, proxies: [b, DIRECT]}
+route: ['MATCH,a']
+"#;
+        let (cfg4, groups4) = parse(yaml_cycle)?;
+        let dialers4 = Dialers::new(&cfg4, &groups4, None, Some(reopened))?;
+        assert_eq!(dialers4.snapshot(Some("a")).unwrap()["now"], "DIRECT");
+        Ok(())
     }
 
     #[test]
@@ -472,7 +571,7 @@ route: [ 'MATCH,v' ]
             cfg.outbounds.iter().map(|n| n.name.clone()),
             selectors(&cfg)?,
         )?;
-        let dialers = Dialers::new(&cfg, &groups, None)?;
+        let dialers = Dialers::new(&cfg, &groups, None, None)?;
         let node = dialers.handler("v");
         let flow = || Flow {
             user: None,

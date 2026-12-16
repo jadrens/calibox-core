@@ -53,6 +53,7 @@ pub struct Engine {
     public_config: Value,
     public_nodes: Value,
     dialers: Arc<crate::dialer::Dialers>,
+    runtime_config_store: Option<Arc<crate::state::RuntimeConfigStore>>,
     history: crate::delay::History,
     probes: tokio::sync::Semaphore,
     routing: Arc<parking_lot::RwLock<Routing>>,
@@ -82,22 +83,16 @@ impl Engine {
                 proxies,
             });
         }
-        let groups = Groups::new(cfg.outbounds.iter().map(|n| n.name.clone()), selectors)?;
-        let groups = if check {
-            groups
+        let mut groups = Groups::new(cfg.outbounds.iter().map(|n| n.name.clone()), selectors)?;
+        let data_dir = cfg.config.data_dir.as_deref().context("missing data-dir")?;
+        let select_store = if check {
+            None
         } else {
-            groups.with_store(
-                cfg.config
-                    .data_dir
-                    .as_deref()
-                    .context("missing data-dir")?
-                    .join("selections.json"),
-            )?
+            let store = Arc::new(crate::state::SelectStore::open(data_dir)?);
+            groups.restore(store.load_group_selections()?);
+            Some(store)
         };
-        let router = Router::new(
-            &cfg.route,
-            cfg.config.data_dir.as_deref().context("missing data-dir")?,
-        )?;
+        let router = Router::new(&cfg.route, data_dir)?;
         for target in router.targets() {
             groups.resolve(&target)?;
         }
@@ -121,7 +116,7 @@ impl Engine {
                     .map_err(std::io::Error::other)
             })
         });
-        let dialers = crate::dialer::Dialers::new(cfg, &groups, Some(resolver))?;
+        let dialers = crate::dialer::Dialers::new(cfg, &groups, Some(resolver), select_store)?;
         let mut nodes: HashMap<String, Arc<dyn Handler>> = HashMap::new();
         nodes.insert(
             "DIRECT".into(),
@@ -211,6 +206,19 @@ impl Engine {
             })
             .collect();
         let sniffer = Arc::new(calibox_sniffer::Sniffer::new(cfg.sniffer.clone())?);
+        let (runtime_config_store, saved_runtime) = if !check && cfg.config.persist_runtime_config {
+            let store = Arc::new(crate::state::RuntimeConfigStore::open(data_dir)?);
+            let saved = store.load()?;
+            (Some(store), saved)
+        } else {
+            (None, crate::state::SavedRuntimeConfig::default())
+        };
+        let history = if !check && cfg.config.save_test_history {
+            let store = Arc::new(crate::state::HistoryStore::open(data_dir)?);
+            crate::delay::History::with_store(store)?
+        } else {
+            crate::delay::History::new()
+        };
         Ok(Self {
             runtime: None,
             udp_endpoints: Default::default(),
@@ -225,18 +233,23 @@ impl Engine {
             public_config,
             public_nodes,
             dialers,
-            history: crate::delay::History::new(),
+            runtime_config_store,
+            history,
             probes: tokio::sync::Semaphore::new(16),
             routing: Arc::new(parking_lot::RwLock::new(Routing {
-                mode: cfg.config.mode,
-                process: cfg.config.find_process_mode.unwrap_or(
-                    if cfg.config.external_controller.is_some() {
-                        ProcessMode::Always
-                    } else {
-                        ProcessMode::Strict
-                    },
-                ),
-                sniffing: sniffer.enabled_by_default(),
+                mode: saved_runtime.mode.unwrap_or(cfg.config.mode),
+                process: saved_runtime.find_process_mode.unwrap_or_else(|| {
+                    cfg.config.find_process_mode.unwrap_or(
+                        if cfg.config.external_controller.is_some() {
+                            ProcessMode::Always
+                        } else {
+                            ProcessMode::Strict
+                        },
+                    )
+                }),
+                sniffing: saved_runtime
+                    .sniffing
+                    .unwrap_or_else(|| sniffer.enabled_by_default()),
             })),
             sniffer,
         })
@@ -884,6 +897,7 @@ impl Control for Engine {
             .ok_or(ControlError::Invalid)?;
         let mut routing = self.routing.write();
         let mut next = *routing;
+        let mut saved = crate::state::SavedRuntimeConfig::default();
         for (key, value) in fields {
             match key.as_str() {
                 "mode" => {
@@ -891,22 +905,31 @@ impl Control for Engine {
                         .as_str()
                         .ok_or(ControlError::Invalid)?
                         .to_ascii_lowercase();
-                    next.mode = serde_json::from_value(Value::String(value))
-                        .map_err(|_| ControlError::Invalid)?
+                    let mode = serde_json::from_value(Value::String(value))
+                        .map_err(|_| ControlError::Invalid)?;
+                    next.mode = mode;
+                    saved.mode = Some(mode);
                 }
                 "find-process-mode" => {
                     let value = value
                         .as_str()
                         .ok_or(ControlError::Invalid)?
                         .to_ascii_lowercase();
-                    next.process = serde_json::from_value(Value::String(value))
-                        .map_err(|_| ControlError::Invalid)?
+                    let process = serde_json::from_value(Value::String(value))
+                        .map_err(|_| ControlError::Invalid)?;
+                    next.process = process;
+                    saved.find_process_mode = Some(process);
                 }
                 "sniffing" => {
-                    next.sniffing = value.as_bool().ok_or(ControlError::Invalid)?;
+                    let sniffing = value.as_bool().ok_or(ControlError::Invalid)?;
+                    next.sniffing = sniffing;
+                    saved.sniffing = Some(sniffing);
                 }
                 _ => return Err(ControlError::Invalid),
             }
+        }
+        if let Some(store) = &self.runtime_config_store {
+            store.save(&saved).map_err(|_| ControlError::Internal)?;
         }
         *routing = next;
         Ok(())

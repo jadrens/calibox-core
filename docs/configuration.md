@@ -55,7 +55,7 @@ route:
 - 拨号组默认隐藏，普通路由、策略组、`/proxies`、`/group` 和自动 `GLOBAL` 均排除隐藏组。设置 `hidden: false` 后该组同时作为普通选择组，沿用成员选择持久化规则。
 - `allowed-dialer-group` 限定 API 可切换的组及其成员，省略时授权所有拨号组，空数组禁止覆盖。配置默认值独立生效。只有授权组显式包含 `DIRECT` 时，API 才能直接选它。
 
-控制器沿用 REST 鉴权。查询 `GET /dialers/edge` 后，向 `PUT /dialers/edge` 发送 `{"name":"b"}` 将该出站固定到成员 b，发送 `{"name":"pool"}` 恢复跟随组。选择成员只覆盖该出站。可见组还可用 `PUT /proxies/{组名}` 改变所有跟随者的上游。`DELETE /dialers/edge` 恢复配置默认值。逐出站覆盖仅在当前运行实例有效，重载或重启后清除。[控制器字段](../crates/webapi/README.md#拨号选择)
+控制器沿用 REST 鉴权。查询 `GET /dialers/edge` 后，向 `PUT /dialers/edge` 发送 `{"name":"b"}` 将该出站固定到成员 b，发送 `{"name":"pool"}` 恢复跟随组。选择成员只覆盖该出站。可见组还可用 `PUT /proxies/{组名}` 改变所有跟随者的上游。`DELETE /dialers/edge` 恢复配置默认值。`PUT/DELETE /dialers/{name}` 覆盖默认实时持久化到 `data-dir/select.db`；启动或重载时按当前授权与无环规则校验，失效或产生环路时忽略并回退配置默认值。[控制器字段](../crates/webapi/README.md#拨号选择)
 
 切换时，依赖该节点的新连接和新 UDP 会话同时采用新链路。已有连接和 UDP 会话继续使用原链路。HTTP(S)、VLESS（含 XUDP）、SS 的 UoT 通过 TCP 拨号。SOCKS5 UDP 需要 TCP 控制通道及 UDP 数据通道，SS 和 SS2022 原生 UDP 也需要上游支持 UDP。HY2 的所有业务都通过 UDP 建立 QUIC。链式 HY2 不支持跳端口，链式 SS 不支持外部 SIP003 客户端。上游无法承载时，配置检查、切换或实际建连会返回错误。
 
@@ -250,12 +250,13 @@ sniffer:
 
 [Fake-IP 参数和生命周期](../crates/dns/README.md) 说明如何选择双栈、过期、滑动续期和持久化。顶层 `route` 是必填的非空规则列表。按顺序取首条命中，未命中则拒绝。还原为域名后，目标 `GEOIP`、`IP-CIDR` 缺少真实 IP 时跳过，域名匹配使用 `DOMAIN` 系列和 `GEOSITE`。`data-dir` 指向本地 DAT、MMDB 或规则集目录。进程查找失败时继续匹配后续规则。[规则类型与格式](../crates/route/README.md)
 
-`select` 默认选 `proxies` 中第一项，成员可引用其他组。缺失引用或环导致启动失败。控制器切换只影响新建的 TCP 连接与 UDP 会话，选择写入 `data-dir/selections.json`，写入失败保留旧选择。启动或重载时恢复仍在组内的成员，失效记录退回第一项。
+`select` 默认选 `proxies` 中第一项，成员可引用其他组。缺失引用或环导致启动失败。控制器切换只影响新建的 TCP 连接与 UDP 会话，选择实时写入 `data-dir/select.db`（WAL 模式，首次自动迁移旧 `data-dir/selections.json`），写入失败保留旧选择。启动或重载时恢复仍在组内的成员，失效记录退回第一项。
 
 ### LuaJIT 选路
 
 ```yaml
-data-dir: .
+config:
+  data-dir: .
 route:
   - DOMAIN,localhost,DIRECT
   - LUA,choose.lua,process,DIRECT
@@ -402,7 +403,9 @@ curl -fsS -X POST http://127.0.0.1:19090/cache/fakeip/flush
 
 `/version`、`/configs`、`/proxies`、`/rules`、`/connections` 和 `/traffic` 提供查询。`DELETE /connections/{id}` 取消单个 TCP 或 UDP 转发任务，未知 ID 返回 404。`DELETE /connections` 取消当前全部任务。任务退出时归并字节数。
 
-`PATCH /configs` 接收 `mode`、`find-process-mode` 和 `sniffing` 的任意非空组合。所有字段通过校验后一次生效，未知字段或非法值返回 400。只影响新建会话，重载后采用 YAML 值。
+`PATCH /configs` 接收 `mode`、`find-process-mode` 和 `sniffing` 的任意非空组合。所有字段通过校验后一次生效，未知字段或非法值返回 400。只影响新建会话；默认不持久化（重载或重启后恢复 YAML 配置），开启 `config.persist-runtime-config: true` 后持久化到 `data-dir/config.db`。
+
+- `GET /proxies/{name}/delay`、`GET /group/{name}/delay` 默认仅在内存中保留最近 10 次测速历史；开启 `config.save-test-history: true` 后持久化到 `data-dir/history.db`。
 
 - `GET /configs` 返回布尔值 `sniffing`，初始值取自 `sniffer.enable`。可用 `PATCH /configs` 传入 `{"sniffing":true}` 开启，传入 `{"sniffing":false}` 关闭。
 - `rule`（默认）按 `route` 首次命中选路。`direct` 选 DIRECT。`global` 选 GLOBAL。未声明同名组或节点时，自动按配置顺序加入可见组、全部节点、DIRECT 和 REJECT。
