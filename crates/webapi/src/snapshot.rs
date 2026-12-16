@@ -65,7 +65,7 @@ pub(super) fn configs(mut value: Value) -> Result<Value, ControlError> {
             };
             dns.retain(|key, value| match key.as_str() {
                 "enable" | "dns-hijack" | "ipv6" => value.is_boolean(),
-                "nameserver" | "default-nameserver" => {
+                "nameserver" | "default-nameserver" | "proxy-server-nameserver" => {
                     let Some(servers) = value.as_array_mut() else {
                         return false;
                     };

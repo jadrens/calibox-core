@@ -31,6 +31,7 @@ const NO_ERROR: u32 = 0x100;
 pub(crate) const PROTOCOL_ERROR: u32 = 0x101;
 
 pub struct Outbound {
+    resolver: Option<Arc<calibox_transport::net::HostResolver>>,
     dialer: Option<calibox_transport::Dialer>,
     server: String,
     port: u16,
@@ -160,7 +161,16 @@ impl Outbound {
             hop,
             session: Mutex::new(None),
             dialer: None,
+            resolver: None,
         })
+    }
+
+    pub fn with_resolver(
+        mut self,
+        resolver: Option<Arc<calibox_transport::net::HostResolver>>,
+    ) -> Self {
+        self.resolver = resolver;
+        self
     }
 
     pub fn with_dialer(mut self, dialer: Option<calibox_transport::Dialer>) -> Result<Self> {
@@ -187,7 +197,7 @@ impl Outbound {
                 Some(crate::tunnel::Tunnel::new(remote, association)),
             )]
         } else {
-            calibox_transport::net::resolve_host(&self.server, self.port)
+            calibox_transport::net::resolve_host(&self.server, self.port, self.resolver.as_deref())
                 .await?
                 .into_iter()
                 .map(|remote| (remote, None))

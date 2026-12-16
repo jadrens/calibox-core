@@ -232,6 +232,7 @@ dns:
   enable: {enable}
   mode: fake-ip
   dns-hijack: {hijack}
+  proxy-server-nameserver: ['https://127.0.0.1:8443/private/dns-query']
   listen: '{resolver}'
   cache: {{database: leases.db}}
 external-controller: '{controller}'
@@ -267,6 +268,7 @@ route:
         serde_json::json!({
             "enable":enable, "mode":"fake-ip", "prefer":"default", "dns-hijack":hijack,
             "nameserver":[], "default-nameserver":[], "ipv6":true,
+            "proxy-server-nameserver":["https://127.0.0.1:8443"],
             "hosts":{"enable":false,"use-system":false,"use-config":true},
             "cache":{"algorithm":"reject","capacity":65536,"sliding":true,"ttl":60,"retention":86400},
             "fake-ip": {"ipv4-range":["198.18.0.0/15"], "ipv6-range":["2001:2::/64"], "mode":"random"}

@@ -111,7 +111,16 @@ impl Engine {
             String::new()
         };
         let dns = Resolver::new(settings, &system_hosts)?;
-        let dialers = crate::dialer::Dialers::new(cfg, &groups)?;
+        let server_dns = dns.clone();
+        let resolver: Arc<calibox_transport::net::HostResolver> = Arc::new(move |host, port| {
+            let dns = server_dns.clone();
+            Box::pin(async move {
+                dns.proxy_server_addresses(&host, port)
+                    .await
+                    .map_err(std::io::Error::other)
+            })
+        });
+        let dialers = crate::dialer::Dialers::new(cfg, &groups, Some(resolver))?;
         let mut nodes: HashMap<String, Arc<dyn Handler>> = HashMap::new();
         nodes.insert(
             "DIRECT".into(),
@@ -151,6 +160,7 @@ impl Engine {
                 "dns-hijack": cfg.dns.dns_hijack,
                 "nameserver": cfg.dns.nameserver,
                 "default-nameserver": cfg.dns.default_nameserver,
+                "proxy-server-nameserver": cfg.dns.proxy_server_nameserver,
             },
             "tun": {"enable": cfg.proxy.tun.is_some()}
         });
