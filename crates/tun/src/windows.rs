@@ -1,7 +1,7 @@
 //! Windows Wintun device and route management via tun-rs and `netsh`.
-use std::{io, net::IpAddr, process::Command};
+use std::{collections::HashSet, io, net::IpAddr, process::Command};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use ipnet::IpNet;
 use tun_rs::{AsyncDevice, DeviceBuilder};
 
@@ -25,6 +25,10 @@ pub(crate) fn validate(config: &Config) -> Result<Vec<IpNet>> {
     ensure!(
         !config.auto_redirect,
         "auto-redirect is supported only on Linux"
+    );
+    ensure!(
+        !config.auto_route_lan,
+        "enable-auto-route-lan is supported only on Linux"
     );
     ensure!(
         config.exclude_interface.is_empty()
@@ -67,13 +71,14 @@ pub(crate) fn validate(config: &Config) -> Result<Vec<IpNet>> {
         "invalid TUN mtu {} (minimum is {min_mtu})",
         config.mtu
     );
+    let mut unique = HashSet::new();
     for entry in &config.route_exclude_address {
         let net: IpNet = entry
             .parse()
             .context("invalid route-exclude-address CIDR")?;
         ensure!(
-            net.prefix_len() > 0 && net == net.trunc(),
-            "expected non-default network CIDRs in route-exclude-address"
+            net.prefix_len() > 0 && net == net.trunc() && unique.insert(net),
+            "expected unique non-default network CIDRs in route-exclude-address"
         );
     }
     Ok(addresses)
@@ -106,7 +111,7 @@ pub(crate) async fn open(config: &Config) -> Result<AsyncDevice> {
     })
 }
 
-fn run_netsh(args: &[String]) -> Result<()> {
+fn run_netsh_output(args: &[String]) -> Result<Vec<u8>> {
     let output = Command::new("netsh")
         .args(args)
         .output()
@@ -117,12 +122,89 @@ fn run_netsh(args: &[String]) -> Result<()> {
         args.join(" "),
         String::from_utf8_lossy(&output.stderr).trim()
     );
+    Ok(output.stdout)
+}
+
+fn run_netsh(args: &[String]) -> Result<()> {
+    run_netsh_output(args)?;
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DefaultRoute {
+    if_index: u32,
+    gateway: Option<IpAddr>,
+    metric: u32,
+}
+
+fn parse_netsh_default_route(
+    output: &str,
+    ipv6: bool,
+    exclude_if_index: u32,
+) -> Option<DefaultRoute> {
+    let default_prefix = if ipv6 { "::/0" } else { "0.0.0.0/0" };
+    let mut best: Option<DefaultRoute> = None;
+    for line in output.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let Some(pos) = tokens.iter().position(|&t| t == default_prefix) else {
+            continue;
+        };
+        if pos == 0 || pos + 1 >= tokens.len() {
+            continue;
+        }
+        let Ok(metric) = tokens[pos - 1].parse::<u32>() else {
+            continue;
+        };
+        let Ok(if_index) = tokens[pos + 1].parse::<u32>() else {
+            continue;
+        };
+        if if_index == exclude_if_index {
+            continue;
+        }
+        let gateway = tokens.get(pos + 2).and_then(|raw| {
+            let trimmed = raw.split('%').next().unwrap_or(raw);
+            let ip: IpAddr = trimmed.parse().ok()?;
+            if ip.is_ipv6() == ipv6 && !ip.is_unspecified() {
+                Some(ip)
+            } else {
+                None
+            }
+        });
+        let candidate = DefaultRoute {
+            if_index,
+            gateway,
+            metric,
+        };
+        if best.as_ref().is_none_or(|b| candidate.metric < b.metric) {
+            best = Some(candidate);
+        }
+    }
+    best
+}
+
+fn default_route(ipv6: bool, exclude_if_index: u32) -> Result<Option<DefaultRoute>> {
+    let family = if ipv6 { "ipv6" } else { "ipv4" };
+    let args = vec![
+        "interface".into(),
+        family.into(),
+        "show".into(),
+        "route".into(),
+    ];
+    let output = Command::new("netsh")
+        .args(&args)
+        .output()
+        .context("failed to execute netsh")?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_netsh_default_route(&text, ipv6, exclude_if_index))
 }
 
 #[derive(Default)]
 pub(crate) struct Routes {
     undo: Vec<Vec<String>>,
+    bound_outbound: bool,
 }
 
 impl Routes {
@@ -132,64 +214,144 @@ impl Routes {
         Ok(())
     }
 
+    fn add_excluded(&mut self, family: &str, net: IpNet, gw: &DefaultRoute) -> Result<()> {
+        let cidr = net.to_string();
+        let iface = format!("interface={}", gw.if_index);
+        let mut add_args = vec![
+            "interface".into(),
+            family.into(),
+            "add".into(),
+            "route".into(),
+            cidr.clone(),
+            iface.clone(),
+        ];
+        let mut del_args = vec![
+            "interface".into(),
+            family.into(),
+            "delete".into(),
+            "route".into(),
+            cidr,
+            iface,
+        ];
+        if let Some(nexthop) = gw.gateway {
+            let nh = format!("nexthop={nexthop}");
+            add_args.push(nh.clone());
+            del_args.push(nh);
+        }
+        add_args.push("metric=1".into());
+        add_args.push("store=active".into());
+        del_args.push("store=active".into());
+        self.add(add_args, del_args)
+    }
+
+    fn add_split_routes(&mut self, family: &str, splits: [&str; 2], if_index: u32) -> Result<()> {
+        for split in splits {
+            self.add(
+                vec![
+                    "interface".into(),
+                    family.into(),
+                    "add".into(),
+                    "route".into(),
+                    split.into(),
+                    format!("interface={if_index}"),
+                    "metric=1".into(),
+                    "store=active".into(),
+                ],
+                vec![
+                    "interface".into(),
+                    family.into(),
+                    "delete".into(),
+                    "route".into(),
+                    split.into(),
+                    format!("interface={if_index}"),
+                    "store=active".into(),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn install(config: &Config, device: &AsyncDevice) -> Result<Self> {
         let mut routes = Self::default();
         if !config.auto_route {
             return Ok(routes);
         }
-        let if_index = device.if_index()?.to_string();
+        let if_index = device.if_index()?;
         let addresses = config.addresses()?;
         let has_v4 = addresses.iter().any(IpAddr::is_ipv4);
         let has_v6 = addresses.iter().any(IpAddr::is_ipv6);
+        let excluded: Vec<IpNet> = config
+            .route_exclude_address
+            .iter()
+            .map(|s| s.parse())
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let default_v4 = if has_v4 {
+            default_route(false, if_index)?
+        } else {
+            None
+        };
+        let default_v6 = if has_v6 {
+            default_route(true, if_index)?
+        } else {
+            None
+        };
+        calibox_transport::net::set_outbound_interface(
+            default_v4.as_ref().map(|r| r.if_index),
+            default_v6.as_ref().map(|r| r.if_index),
+        );
+        routes.bound_outbound = true;
 
         if has_v4 {
-            for split in ["0.0.0.0/1", "128.0.0.0/1"] {
-                routes.add(
-                    vec![
-                        "interface".into(),
-                        "ipv4".into(),
-                        "add".into(),
-                        "route".into(),
-                        split.into(),
-                        format!("interface={if_index}"),
-                        "metric=1".into(),
-                        "store=active".into(),
-                    ],
-                    vec![
-                        "interface".into(),
-                        "ipv4".into(),
-                        "delete".into(),
-                        "route".into(),
-                        split.into(),
-                        format!("interface={if_index}"),
-                        "store=active".into(),
-                    ],
-                )?;
+            let excluded_v4: Vec<IpNet> = excluded
+                .iter()
+                .copied()
+                .filter(|n| n.addr().is_ipv4())
+                .collect();
+            if !excluded_v4.is_empty() {
+                for net in excluded_v4 {
+                    let Some(gw) = default_v4.as_ref() else {
+                        bail!(
+                            "route-exclude-address {net} requires an existing IPv4 default gateway"
+                        );
+                    };
+                    routes.add_excluded("ipv4", net, gw)?;
+                }
             }
+            routes.add_split_routes("ipv4", ["0.0.0.0/1", "128.0.0.0/1"], if_index)?;
+        } else if config.strict_route {
+            // Route unconfigured IPv4 to Loopback Pseudo-Interface 1 so traffic cannot leak.
+            routes.add_split_routes("ipv4", ["0.0.0.0/1", "128.0.0.0/1"], 1)?;
         }
+
         if has_v6 {
-            for split in ["::/1", "8000::/1"] {
-                routes.add(
-                    vec![
-                        "interface".into(),
-                        "ipv6".into(),
-                        "add".into(),
-                        "route".into(),
-                        split.into(),
-                        format!("interface={if_index}"),
-                        "metric=1".into(),
-                        "store=active".into(),
-                    ],
-                    vec![
-                        "interface".into(),
-                        "ipv6".into(),
-                        "delete".into(),
-                        "route".into(),
-                        split.into(),
-                        format!("interface={if_index}"),
-                        "store=active".into(),
-                    ],
-                )?;
+            let excluded_v6: Vec<IpNet> = excluded
+                .iter()
+                .copied()
+                .filter(|n| n.addr().is_ipv6())
+                .collect();
+            if !excluded_v6.is_empty() {
+                for net in excluded_v6 {
+                    let Some(gw) = default_v6.as_ref() else {
+                        bail!(
+                            "route-exclude-address {net} requires an existing IPv6 default gateway"
+                        );
+                    };
+                    routes.add_excluded("ipv6", net, gw)?;
+                }
+            }
+            routes.add_split_routes("ipv6", ["::/1", "8000::/1"], if_index)?;
+        } else if config.strict_route {
+            // Route unconfigured IPv6 to Loopback Pseudo-Interface 1 so traffic cannot leak.
+            let undo_len = routes.undo.len();
+            if let Err(err) = routes.add_split_routes("ipv6", ["::/1", "8000::/1"], 1) {
+                for args in routes.undo.drain(undo_len..).rev() {
+                    let _ = run_netsh(&args);
+                }
+                tracing::warn!(
+                    %err,
+                    "skipping IPv6 strict-route block: IPv6 routing is unavailable on host"
+                );
             }
         }
         Ok(routes)
@@ -198,6 +360,9 @@ impl Routes {
 
 impl Drop for Routes {
     fn drop(&mut self) {
+        if self.bound_outbound {
+            calibox_transport::net::set_outbound_interface(None, None);
+        }
         for args in self.undo.iter().rev() {
             if let Err(error) = run_netsh(args) {
                 tracing::warn!(%error, "Windows Wintun route cleanup failed");

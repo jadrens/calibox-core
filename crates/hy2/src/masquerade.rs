@@ -23,7 +23,6 @@ use http_body::{Body, Frame};
 use http_body_util::BodyExt;
 use hyper_util::rt::TokioIo;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     sync::{Mutex, mpsc},
     time::timeout,
@@ -326,7 +325,7 @@ pub async fn serve_file(dir: Arc<StaticDir>, request: Request<()>, mut stream: S
     while let Some(chunk) = rx.recv().await {
         match chunk {
             Ok(data) => {
-                if stream.send_data(data).await.is_err() {
+                if !matches!(timeout(IDLE, stream.send_data(data)).await, Ok(Ok(()))) {
                     return;
                 }
             }
@@ -336,7 +335,7 @@ pub async fn serve_file(dir: Arc<StaticDir>, request: Request<()>, mut stream: S
             }
         }
     }
-    let _ = stream.finish().await;
+    let _ = timeout(IDLE, stream.finish()).await;
 }
 
 fn connector(insecure: bool) -> Result<tokio_rustls::TlsConnector> {
@@ -456,14 +455,6 @@ fn connection_close(headers: &HeaderMap) -> bool {
     })
 }
 
-fn is_websocket_upgrade(request: &Request<()>) -> bool {
-    request
-        .headers()
-        .get(header::UPGRADE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
-}
-
 impl Origin {
     async fn connect(&self) -> Result<Box<dyn Io>> {
         Ok(match &self.target {
@@ -527,13 +518,7 @@ impl Origin {
 
     /// The origin's view of `request`, as Go's `ReverseProxy` rewrites it:
     /// the client's forwarding headers are dropped, never trusted.
-    fn rewrite(
-        &self,
-        request: &Request<()>,
-        peer: IpAddr,
-        body: Outgoing,
-        websocket: bool,
-    ) -> Result<Request<Outgoing>> {
+    fn rewrite(&self, request: &Request<()>, peer: IpAddr, body: Outgoing) -> Result<Request<Outgoing>> {
         let uri = request.uri();
         let mut target = format!("{}{}", self.prefix, uri.path());
         if let Some(query) = uri.query() {
@@ -558,10 +543,6 @@ impl Origin {
             _ => self.host.clone(),
         };
         headers.insert(header::HOST, host);
-        if websocket {
-            headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
-            headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
-        }
         if self.x_forwarded {
             headers.insert("x-forwarded-for", HeaderValue::from_str(&peer.to_string())?);
             headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
@@ -573,21 +554,7 @@ impl Origin {
     }
 }
 
-fn response_head(
-    status: StatusCode,
-    headers: &HeaderMap,
-    allow_upgrade: bool,
-) -> Result<Response<()>> {
-    if allow_upgrade && status == StatusCode::SWITCHING_PROTOCOLS {
-        let mut response = Response::builder().status(status);
-        let out = response.headers_mut().context("invalid origin response")?;
-        for (name, value) in headers {
-            if !hop_by_hop(name) || name == header::UPGRADE {
-                out.append(name, value.clone());
-            }
-        }
-        return Ok(response.body(())?);
-    }
+fn response_head(status: StatusCode, headers: &HeaderMap) -> Result<Response<()>> {
     ensure!(!status.is_informational(), "origin switched protocols");
     let mut response = Response::builder().status(status);
     let out = response.headers_mut().context("invalid origin response")?;
@@ -604,72 +571,6 @@ async fn chunk(rx: &mut Receiver) -> Result<Option<Bytes>> {
     Ok(data.map(|mut data| data.copy_to_bytes(data.remaining())))
 }
 
-async fn forward_websocket(
-    origin: &Origin,
-    request: &Request<()>,
-    peer: IpAddr,
-    tx: &mut Sender,
-    rx: &mut Receiver,
-    started: &AtomicBool,
-) -> Result<()> {
-    let outgoing = origin.rewrite(
-        request,
-        peer,
-        Outgoing::Left(http_body_util::Empty::new()),
-        true,
-    )?;
-    let io = timeout(TIMEOUT, origin.connect())
-        .await
-        .context("masquerade origin connect timeout")??;
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(io)).await?;
-    tokio::spawn(async move {
-        let _ = connection.with_upgrades().await;
-    });
-    sender.ready().await?;
-    let response = timeout(IDLE, sender.send_request(outgoing)).await??;
-    if response.status() != StatusCode::SWITCHING_PROTOCOLS {
-        let (head, mut body) = response.into_parts();
-        let head = response_head(head.status, &head.headers, false)?;
-        started.store(true, Ordering::Relaxed);
-        tx.send_response(head).await?;
-        while let Some(frame) = timeout(IDLE, body.frame()).await? {
-            if let Ok(data) = frame?.into_data() {
-                tx.send_data(data).await?;
-            }
-        }
-        tx.finish().await?;
-        return Ok(());
-    }
-    let head = response_head(response.status(), response.headers(), true)?;
-    started.store(true, Ordering::Relaxed);
-    tx.send_response(head).await?;
-    let upgraded = timeout(TIMEOUT, hyper::upgrade::on(response)).await??;
-    let (mut up_read, mut up_write) = tokio::io::split(TokioIo::new(upgraded));
-
-    let client_to_origin = async {
-        while let Some(data) = chunk(rx).await? {
-            up_write.write_all(&data).await?;
-            up_write.flush().await?;
-        }
-        let _ = up_write.shutdown().await;
-        Ok::<_, anyhow::Error>(())
-    };
-    let origin_to_client = async {
-        let mut buf = [0u8; 16 * 1024];
-        loop {
-            let n = timeout(IDLE, up_read.read(&mut buf)).await??;
-            if n == 0 {
-                break;
-            }
-            tx.send_data(Bytes::copy_from_slice(&buf[..n])).await?;
-        }
-        tx.finish().await?;
-        Ok::<_, anyhow::Error>(())
-    };
-    tokio::try_join!(client_to_origin, origin_to_client)?;
-    Ok(())
-}
-
 async fn forward(
     origin: &Origin,
     request: &Request<()>,
@@ -678,9 +579,6 @@ async fn forward(
     rx: &mut Receiver,
     started: &AtomicBool,
 ) -> Result<()> {
-    if is_websocket_upgrade(request) {
-        return forward_websocket(origin, request, peer, tx, rx, started).await;
-    }
     // A request without a body ends here, so the origin gets none either.
     let first = chunk(rx).await?;
     let (feed, rest) = mpsc::channel(4);
@@ -692,7 +590,7 @@ async fn forward(
         None => Outgoing::Left(http_body_util::Empty::new()),
     };
     let has_body = matches!(body, Outgoing::Right(_));
-    let outgoing = origin.rewrite(request, peer, body, false)?;
+    let outgoing = origin.rewrite(request, peer, body)?;
     let (mut sender, reused) = origin.acquire().await?;
 
     let upload = async {
@@ -725,7 +623,6 @@ async fn forward(
                     request,
                     peer,
                     Outgoing::Left(http_body_util::Empty::new()),
-                    false,
                 )?;
                 timeout(IDLE, sender.send_request(retry)).await??
             }
@@ -733,16 +630,16 @@ async fn forward(
         };
         let (head, mut body) = response.into_parts();
         let should_close = connection_close(&head.headers);
-        let head = response_head(head.status, &head.headers, false)?;
+        let head = response_head(head.status, &head.headers)?;
         started.store(true, Ordering::Relaxed);
         tx.send_response(head).await?;
         while let Some(frame) = timeout(IDLE, body.frame()).await? {
             match frame?.into_data() {
-                Ok(data) => tx.send_data(data).await?,
+                Ok(data) => timeout(IDLE, tx.send_data(data)).await??,
                 Err(frame) => {
                     if let Ok(trailers) = frame.into_trailers() {
-                        tx.send_trailers(trailers).await?;
-                        let _ = tx.finish().await;
+                        timeout(IDLE, tx.send_trailers(trailers)).await??;
+                        let _ = timeout(IDLE, tx.finish()).await;
                         if !should_close {
                             origin.release(sender).await;
                         }
@@ -751,7 +648,7 @@ async fn forward(
                 }
             }
         }
-        tx.finish().await?;
+        timeout(IDLE, tx.finish()).await??;
         if !should_close {
             origin.release(sender).await;
         }
@@ -767,6 +664,11 @@ async fn forward(
 /// Answers one unauthenticated request from the origin, or with 502.
 pub async fn proxy(origin: Arc<Origin>, request: Request<()>, stream: Stream, peer: IpAddr) {
     let (mut tx, mut rx) = stream.split();
+    if request.headers().contains_key(header::UPGRADE) {
+        // RFC 9114 §4.2 forbids HTTP/1.1 connection-specific Upgrade signaling on HTTP/3.
+        tx.stop_stream(h3::error::Code::H3_MESSAGE_ERROR);
+        return;
+    }
     let started = AtomicBool::new(false);
     let Err(error) = forward(&origin, &request, peer, &mut tx, &mut rx, &started).await else {
         return;

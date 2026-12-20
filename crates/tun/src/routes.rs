@@ -1,46 +1,32 @@
-//! Optional Linux policy routing. A partial installation unwinds in reverse order.
-use crate::Config;
+//! Pure-kernel Linux/Android policy routing via `NETLINK_ROUTE` and native D-Bus `systemd-resolved` integration.
+//! A partial installation unwinds deterministically in reverse order.
+use crate::{
+    Config,
+    netlink::{
+        NetlinkRoute, RT_TABLE_MAIN, RouteKind, RouteSpec, RuleAction, RuleSpec, if_index,
+        resolve_table_id,
+    },
+};
 use anyhow::{Context, Result, bail, ensure};
 use ipnet::IpNet;
-use serde_json::Value;
-use std::{collections::BTreeSet, fs, net::IpAddr, process::Command};
+use std::{fs, io, net::IpAddr};
 
-const TABLE: &str = "2022";
-const EXCLUDE_IFACE_PRIORITY: u32 = 8996;
-const EXCLUDE_UID_PRIORITY: u32 = 8997;
-const RESOLVER_PRIORITY: u32 = 8999;
-const PRIORITY: u32 = 9000;
+const TABLE_ID: u32 = 2026;
+const EXCLUDE_ADDR_PRIORITY: u32 = 8795;
+const EXCLUDE_IFACE_PRIORITY: u32 = 8796;
+const EXCLUDE_UID_PRIORITY: u32 = 8797;
+const SUPPRESS_PREFIXLEN_PRIORITY: u32 = 8798;
+const PRIORITY: u32 = 8800;
+const ANDROID_BYPASS_PRIORITY: u32 = 8801;
 
-const RESERVED_PRIORITIES: [u32; 4] = [
+const RESERVED_PRIORITIES: [u32; 6] = [
+    EXCLUDE_ADDR_PRIORITY,
     EXCLUDE_IFACE_PRIORITY,
     EXCLUDE_UID_PRIORITY,
-    RESOLVER_PRIORITY,
+    SUPPRESS_PREFIXLEN_PRIORITY,
     PRIORITY,
+    ANDROID_BYPASS_PRIORITY,
 ];
-
-// libc and systemd-resolved create their own sockets outside the marked dialers.
-fn nameservers(text: &str) -> impl Iterator<Item = IpAddr> + '_ {
-    text.lines().filter_map(|line| {
-        let mut parts = line.split_ascii_whitespace();
-        if parts.next()? != "nameserver" {
-            return None;
-        }
-        let ip: IpAddr = parts.next()?.split('%').next()?.parse().ok()?;
-        (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
-    })
-}
-
-fn system_resolvers() -> Result<BTreeSet<IpAddr>> {
-    let mut servers = BTreeSet::new();
-    for path in ["/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"] {
-        match fs::read_to_string(path) {
-            Ok(text) => servers.extend(nameservers(&text)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("cannot read system resolver list"),
-        }
-    }
-    Ok(servers)
-}
 
 pub(crate) fn valid_interface_name(name: &str) -> bool {
     (1..=15).contains(&name.len())
@@ -83,6 +69,10 @@ pub(crate) fn validate(config: &Config, addresses: &[IpNet]) -> Result<()> {
         ensure!(!config.strict_route, "strict-route requires auto-route");
     }
     if !policy_enabled {
+        ensure!(
+            !config.auto_route_lan,
+            "enable-auto-route-lan requires auto-route or auto-redirect"
+        );
         ensure!(
             config.route_exclude_address.is_empty(),
             "route-exclude-address requires auto-route or auto-redirect"
@@ -137,59 +127,300 @@ pub(crate) fn validate(config: &Config, addresses: &[IpNet]) -> Result<()> {
     Ok(())
 }
 
-fn ip(args: &[String]) -> Result<Vec<u8>> {
-    let output = Command::new("ip")
-        .args(args)
-        .output()
-        .context("auto-route requires iproute2")?;
-    ensure!(
-        output.status.success(),
-        "ip {} failed: {}",
-        args.join(" "),
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    Ok(output.stdout)
+fn ipv6_disabled_on_host() -> bool {
+    match fs::read_to_string("/proc/sys/net/ipv6/conf/all/disable_ipv6") {
+        Ok(text) => text.trim() == "1",
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            fs::metadata("/proc/sys/net/ipv4").is_ok()
+        }
+        Err(_) => false,
+    }
 }
 
-fn check_free(family: &str) -> Result<()> {
-    for kind in ["rule", "route"] {
-        let mut args = vec![family, "-N", "-j", kind, "show"];
-        if kind == "route" {
-            args.extend(["table", "all"]);
+fn is_ipv6_unsupported_io_error(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EAFNOSUPPORT | libc::EOPNOTSUPP | libc::EPROTONOSUPPORT | libc::ENETUNREACH)
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PlannedOp {
+    Route(RouteSpec),
+    Rule(RuleSpec),
+    RuleWithFallback(RuleSpec, RuleSpec),
+}
+
+#[derive(Clone, Debug)]
+enum UndoOp {
+    Route(RouteSpec),
+    Rule(RuleSpec),
+}
+
+fn base_rule(family: u8, priority: u32, action: RuleAction) -> RuleSpec {
+    RuleSpec {
+        family,
+        priority,
+        invert: false,
+        dst: None,
+        iifname: None,
+        oifname: None,
+        uid_range: None,
+        fwmark: None,
+        ipproto: None,
+        dport_range: None,
+        suppress_prefixlen: None,
+        action,
+    }
+}
+
+fn plan_family_ops(
+    config: &Config,
+    v4: bool,
+    has_family: bool,
+    dev_ifindex: Option<u32>,
+    excluded: &[IpNet],
+    uid_ranges: &[(u32, u32)],
+) -> Result<Vec<PlannedOp>> {
+    let local_net_table = if cfg!(target_os = "android") {
+        Some(resolve_table_id("local_network")?)
+    } else {
+        None
+    };
+    Ok(plan_family_ops_for(
+        config,
+        v4,
+        has_family,
+        dev_ifindex,
+        excluded,
+        uid_ranges,
+        cfg!(target_os = "android"),
+        local_net_table,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_family_ops_for(
+    config: &Config,
+    v4: bool,
+    has_family: bool,
+    dev_ifindex: Option<u32>,
+    excluded: &[IpNet],
+    uid_ranges: &[(u32, u32)],
+    android: bool,
+    android_local_network_table: Option<u32>,
+) -> Vec<PlannedOp> {
+    let family = if v4 {
+        libc::AF_INET as u8
+    } else {
+        libc::AF_INET6 as u8
+    };
+    let mut ops = Vec::new();
+    if has_family {
+        if let Some(ifindex) = dev_ifindex {
+            ops.push(PlannedOp::Route(RouteSpec {
+                family,
+                table: TABLE_ID,
+                dst: None,
+                kind: RouteKind::UnicastDev(ifindex),
+            }));
         }
-        let entries: Vec<Value> = serde_json::from_slice(&ip(&args
-            .into_iter()
-            .map(String::from)
-            .collect::<Vec<_>>())?)?;
-        for entry in entries {
-            ensure!(
-                entry["table"] != TABLE && entry["table"] != 2022,
-                "auto-route table {TABLE} is in use"
-            );
-            if kind == "rule" {
-                let prio = entry["priority"].as_u64();
-                ensure!(
-                    prio.is_none_or(|p| !RESERVED_PRIORITIES.iter().any(|&r| u64::from(r) == p)),
-                    "auto-route rule priority is in use"
-                );
+        if !android {
+            for &net in excluded.iter().filter(|net| net.addr().is_ipv4() == v4) {
+                ops.push(PlannedOp::Route(RouteSpec {
+                    family,
+                    table: TABLE_ID,
+                    dst: Some(net),
+                    kind: RouteKind::Throw,
+                }));
+            }
+        }
+    } else {
+        // strict-route: block unconfigured address family so traffic cannot leak.
+        ops.push(PlannedOp::Route(RouteSpec {
+            family,
+            table: TABLE_ID,
+            dst: None,
+            kind: RouteKind::Unreachable,
+        }));
+    }
+
+    let exclude_action = if android {
+        RuleAction::Goto(ANDROID_BYPASS_PRIORITY)
+    } else {
+        RuleAction::Lookup(RT_TABLE_MAIN)
+    };
+
+    if android {
+        // Install the priority 8801 nop anchor before any `goto 8801` rules so the
+        // kernel validates the jump target, and drop unwinds `goto` rules first.
+        ops.push(PlannedOp::Rule(base_rule(
+            family,
+            ANDROID_BYPASS_PRIORITY,
+            RuleAction::Nop,
+        )));
+        if has_family {
+            for &net in excluded.iter().filter(|net| net.addr().is_ipv4() == v4) {
+                let mut r = base_rule(family, EXCLUDE_ADDR_PRIORITY, exclude_action);
+                r.dst = Some(net);
+                ops.push(PlannedOp::Rule(r));
             }
         }
     }
-    Ok(())
+
+    for iface in &config.exclude_interface {
+        let mut iif_rule = base_rule(family, EXCLUDE_IFACE_PRIORITY, exclude_action);
+        iif_rule.iifname = Some(iface.clone());
+        ops.push(PlannedOp::Rule(iif_rule));
+
+        let mut oif_rule = base_rule(family, EXCLUDE_IFACE_PRIORITY, exclude_action);
+        oif_rule.oifname = Some(iface.clone());
+        ops.push(PlannedOp::Rule(oif_rule));
+    }
+
+    for &(start, end) in uid_ranges {
+        let mut uid_rule = base_rule(family, EXCLUDE_UID_PRIORITY, exclude_action);
+        uid_rule.uid_range = Some((start, end));
+        ops.push(PlannedOp::Rule(uid_rule));
+    }
+
+    let fwmark = if android {
+        let (val, mask) = calibox_transport::net::android_fwmark(config.routing_mark);
+        (val, Some(mask))
+    } else {
+        (config.routing_mark, None)
+    };
+
+    // Honor specific (non-default) routes in `main` (LAN, Docker bridges, local SSH subnets)
+    // before the catch-all TUN rule while still routing `/0` traffic into the TUN table.
+    // When built-in DNS hijack is active on non-Android Linux, use `not dport 53` so
+    // unmarked LAN/ULA router `:53` queries skip `suppress_prefixlength 0` and enter `TABLE_ID`
+    // at priority 8800 (where explicit `route-exclude-address` `throw` routes and `fwmark`
+    // upstream DNS bypass are still honored).
+    // Omitted when `enable-auto-route-lan` is true so LAN traffic also enters TUN.
+    if !config.auto_route_lan {
+        let mut suppress_main = base_rule(
+            family,
+            SUPPRESS_PREFIXLEN_PRIORITY,
+            RuleAction::Lookup(RT_TABLE_MAIN),
+        );
+        suppress_main.suppress_prefixlen = Some(0);
+        if has_family && config.dns_hijack && !android {
+            let plain_suppress = suppress_main.clone();
+            suppress_main.invert = true;
+            suppress_main.dport_range = Some((53, 53));
+            ops.push(PlannedOp::RuleWithFallback(suppress_main, plain_suppress));
+        } else {
+            ops.push(PlannedOp::Rule(suppress_main));
+        }
+
+        if android && let Some(local_tbl) = android_local_network_table {
+            let mut suppress_local = base_rule(
+                family,
+                SUPPRESS_PREFIXLEN_PRIORITY,
+                RuleAction::Lookup(local_tbl),
+            );
+            suppress_local.suppress_prefixlen = Some(0);
+            ops.push(PlannedOp::Rule(suppress_local));
+        }
+    }
+
+    let mut catch_all = base_rule(family, PRIORITY, RuleAction::Lookup(TABLE_ID));
+    catch_all.invert = true;
+    catch_all.fwmark = Some(fwmark);
+    ops.push(PlannedOp::Rule(catch_all));
+
+    ops
 }
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) fn resolv_conf_uses_resolved_stub(text: &str) -> bool {
+    text.lines().any(|line| {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            return false;
+        }
+        let mut parts = trimmed.split_ascii_whitespace();
+        matches!(parts.next(), Some("nameserver"))
+            && matches!(parts.next(), Some("127.0.0.53" | "127.0.0.54"))
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+use crate::tun_dns_peers;
 
 #[derive(Default)]
 pub(crate) struct Routes {
-    undo: Vec<Vec<String>>,
+    #[cfg(target_os = "linux")]
+    resolved: Option<crate::resolved::ResolvedGuard>,
+    undo: Vec<UndoOp>,
 }
 
 impl Routes {
-    fn add(&mut self, family: &str, kind: &str, options: &[&str]) -> Result<()> {
-        let mut args = vec![family.to_owned(), kind.to_owned(), "add".into()];
-        args.extend(options.iter().map(|s| s.to_string()));
-        ip(&args)?;
-        args[2] = "del".into();
-        self.undo.push(args);
+    fn check_free(nl: &NetlinkRoute, family: u8) -> io::Result<()> {
+        let removed_rules = nl.purge_rules_by_priorities(family, &RESERVED_PRIORITIES)?;
+        if removed_rules > 0 {
+            tracing::warn!(
+                family,
+                removed_rules,
+                "removed stale auto-route FIB rules via netlink"
+            );
+        }
+        let flushed_routes = nl.flush_table(family, TABLE_ID)?;
+        if flushed_routes > 0 {
+            tracing::warn!(
+                family,
+                table = TABLE_ID,
+                flushed_routes,
+                "flushed stale auto-route table entries via netlink"
+            );
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn install_family(
+        &mut self,
+        nl: &NetlinkRoute,
+        config: &Config,
+        v4: bool,
+        has_family: bool,
+        dev_ifindex: Option<u32>,
+        excluded: &[IpNet],
+        uid_ranges: &[(u32, u32)],
+    ) -> io::Result<()> {
+        let family = if v4 {
+            libc::AF_INET as u8
+        } else {
+            libc::AF_INET6 as u8
+        };
+        Self::check_free(nl, family)?;
+        let ops = plan_family_ops(config, v4, has_family, dev_ifindex, excluded, uid_ranges)
+            .map_err(io::Error::other)?;
+        for op in ops {
+            match op {
+                PlannedOp::Route(spec) => {
+                    nl.add_route(&spec)?;
+                    self.undo.push(UndoOp::Route(spec));
+                }
+                PlannedOp::Rule(spec) => {
+                    nl.add_rule(&spec)?;
+                    self.undo.push(UndoOp::Rule(spec));
+                }
+                PlannedOp::RuleWithFallback(primary, fallback) => match nl.add_rule(&primary) {
+                    Ok(()) => self.undo.push(UndoOp::Rule(primary)),
+                    Err(err) => {
+                        tracing::warn!(
+                            %err,
+                            ?primary,
+                            "kernel rejected port-based DNS FIB rule; falling back to plain suppress_prefixlength"
+                        );
+                        nl.add_rule(&fallback)?;
+                        self.undo.push(UndoOp::Rule(fallback));
+                    }
+                },
+            }
+        }
         Ok(())
     }
 
@@ -198,116 +429,68 @@ impl Routes {
         if !config.auto_route {
             return Ok(routes);
         }
-        let addresses = config.addresses()?;
-        let resolvers = if config.strict_route {
-            BTreeSet::new()
-        } else {
-            system_resolvers()?
-        };
+        let address_nets = config.validated_nets()?;
+        let addresses: Vec<IpAddr> = address_nets.iter().map(|n| n.addr()).collect();
         let excluded = config
             .route_exclude_address
             .iter()
             .map(|s| s.parse::<IpNet>())
             .collect::<Result<Vec<_>, _>>()?;
         let uid_ranges = parse_uid_ranges(config)?;
+        let dev_ifindex = if_index(&config.device)
+            .with_context(|| format!("resolve TUN interface index for {}", config.device))?;
+        let nl = NetlinkRoute::open().context("open NETLINK_ROUTE socket for auto-route")?;
 
-        for family in ["-4", "-6"] {
-            let v4 = family == "-4";
+        for v4 in [true, false] {
             let has_family = addresses.iter().any(|ip| ip.is_ipv4() == v4);
             if !has_family && !config.strict_route {
                 continue;
             }
-            check_free(family)?;
-            if has_family {
-                routes.add(
-                    family,
-                    "route",
-                    &["table", TABLE, "default", "dev", &config.device],
-                )?;
-                for net in excluded.iter().filter(|net| net.addr().is_ipv4() == v4) {
-                    routes.add(
-                        family,
-                        "route",
-                        &["table", TABLE, "throw", &net.to_string()],
-                    )?;
+            if !has_family && !v4 && ipv6_disabled_on_host() {
+                tracing::debug!("skipping IPv6 strict-route block: IPv6 is disabled on host");
+                continue;
+            }
+            let undo_len = routes.undo.len();
+            if let Err(err) = routes.install_family(
+                &nl,
+                config,
+                v4,
+                has_family,
+                has_family.then_some(dev_ifindex),
+                &excluded,
+                &uid_ranges,
+            ) {
+                if !has_family && !v4 && is_ipv6_unsupported_io_error(&err) {
+                    for op in routes.undo.drain(undo_len..).rev() {
+                        match op {
+                            UndoOp::Route(r) => {
+                                let _ = nl.del_route(&r);
+                            }
+                            UndoOp::Rule(r) => {
+                                let _ = nl.del_rule(&r);
+                            }
+                        }
+                    }
+                    tracing::warn!(
+                        %err,
+                        "skipping IPv6 strict-route block: IPv6 routing is unavailable on host"
+                    );
+                    continue;
                 }
-            } else {
-                // strict-route: block unconfigured address family so traffic cannot leak.
-                routes.add(family, "route", &["table", TABLE, "unreachable", "default"])?;
+                return Err(err).context("install TUN policy routing via netlink");
             }
-
-            for iface in &config.exclude_interface {
-                routes.add(
-                    family,
-                    "rule",
-                    &[
-                        "priority",
-                        &EXCLUDE_IFACE_PRIORITY.to_string(),
-                        "iif",
-                        iface,
-                        "lookup",
-                        "main",
-                    ],
-                )?;
-                routes.add(
-                    family,
-                    "rule",
-                    &[
-                        "priority",
-                        &EXCLUDE_IFACE_PRIORITY.to_string(),
-                        "oif",
-                        iface,
-                        "lookup",
-                        "main",
-                    ],
-                )?;
-            }
-
-            for &(start, end) in &uid_ranges {
-                let range = format!("{start}-{end}");
-                routes.add(
-                    family,
-                    "rule",
-                    &[
-                        "priority",
-                        &EXCLUDE_UID_PRIORITY.to_string(),
-                        "uidrange",
-                        &range,
-                        "lookup",
-                        "main",
-                    ],
-                )?;
-            }
-
-            for server in resolvers.iter().filter(|ip| ip.is_ipv4() == v4) {
-                routes.add(
-                    family,
-                    "rule",
-                    &[
-                        "priority",
-                        &RESOLVER_PRIORITY.to_string(),
-                        "to",
-                        &server.to_string(),
-                        "dport",
-                        "53",
-                        "lookup",
-                        "main",
-                    ],
-                )?;
-            }
-            routes.add(
-                family,
-                "rule",
-                &[
-                    "priority",
-                    &PRIORITY.to_string(),
-                    "not",
-                    "fwmark",
-                    &config.routing_mark.to_string(),
-                    "lookup",
-                    TABLE,
-                ],
-            )?;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            routes.resolved = crate::resolved::ResolvedGuard::install(
+                &config.device,
+                config.auto_route,
+                config.dns_enabled || config.dns_hijack,
+                &address_nets,
+                &excluded,
+                tun_dns_peers,
+                resolv_conf_uses_resolved_stub,
+            );
         }
         Ok(routes)
     }
@@ -315,9 +498,31 @@ impl Routes {
 
 impl Drop for Routes {
     fn drop(&mut self) {
-        for args in self.undo.iter().rev() {
-            if let Err(error) = ip(args) {
-                tracing::warn!(%error, "TUN policy cleanup failed");
+        #[cfg(target_os = "linux")]
+        {
+            let _ = self.resolved.take();
+        }
+        if self.undo.is_empty() {
+            return;
+        }
+        match NetlinkRoute::open() {
+            Ok(nl) => {
+                for op in self.undo.iter().rev() {
+                    let res = match op {
+                        UndoOp::Route(spec) => nl.del_route(spec),
+                        UndoOp::Rule(spec) => match nl.del_rule(spec) {
+                            Ok(()) => Ok(()),
+                            Err(err) if err.raw_os_error() == Some(libc::ENOENT) => Ok(()),
+                            Err(err) => Err(err),
+                        },
+                    };
+                    if let Err(error) = res {
+                        tracing::warn!(%error, ?op, "TUN netlink policy cleanup failed");
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to open NETLINK_ROUTE socket for TUN cleanup");
             }
         }
     }
@@ -326,11 +531,92 @@ impl Drop for Routes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn resolver_routes_only_cover_explicit_upstreams() {
-        let text = "# nameserver 192.0.2.1\n nameserver 127.0.0.53\nnameserver 192.0.2.2 # dns\nnameserver fe80::1%eth0\nsearch example.org";
-        let addresses: Vec<_> = nameservers(text).map(|ip| ip.to_string()).collect();
-        assert_eq!(addresses, ["192.0.2.2", "fe80::1"]);
+    fn family_ops_install_suppress_prefixlen_before_tun_rule_without_dns_bypass() {
+        let cfg = Config {
+            auto_route: true,
+            strict_route: false,
+            routing_mark: 2026,
+            ..Config::default()
+        };
+        for v4 in [true, false] {
+            let ops = plan_family_ops_for(&cfg, v4, true, Some(7), &[], &[], false, None);
+            let rules: Vec<&RuleSpec> = ops
+                .iter()
+                .filter_map(|op| match op {
+                    PlannedOp::Rule(r) | PlannedOp::RuleWithFallback(r, _) => Some(r),
+                    PlannedOp::Route(_) => None,
+                })
+                .collect();
+            let suppress_idx = rules
+                .iter()
+                .position(|r| {
+                    r.priority == SUPPRESS_PREFIXLEN_PRIORITY
+                        && !r.invert
+                        && r.action == RuleAction::Lookup(RT_TABLE_MAIN)
+                        && r.suppress_prefixlen == Some(0)
+                })
+                .expect("missing lookup main suppress_prefixlength 0 rule");
+            let tun_idx = rules
+                .iter()
+                .position(|r| {
+                    r.priority == PRIORITY
+                        && r.invert
+                        && r.fwmark == Some((2026, None))
+                        && r.action == RuleAction::Lookup(TABLE_ID)
+                })
+                .expect("missing catch-all TUN rule");
+            assert!(suppress_idx < tun_idx);
+            const { assert!(SUPPRESS_PREFIXLEN_PRIORITY < PRIORITY) };
+            assert!(rules.iter().all(|r| r.dport_range.is_none()));
+        }
+
+        let hijack_cfg = Config {
+            dns_hijack: true,
+            ..cfg
+        };
+        let ops = plan_family_ops_for(&hijack_cfg, true, true, Some(7), &[], &[], false, None);
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            PlannedOp::RuleWithFallback(primary, fallback)
+                if primary.priority == SUPPRESS_PREFIXLEN_PRIORITY
+                    && primary.invert
+                    && primary.dport_range == Some((53, 53))
+                    && primary.suppress_prefixlen == Some(0)
+                    && primary.action == RuleAction::Lookup(RT_TABLE_MAIN)
+                    && !fallback.invert
+                    && fallback.dport_range.is_none()
+                    && fallback.suppress_prefixlen == Some(0)
+        )));
+    }
+
+    #[test]
+    fn strict_route_unconfigured_family_blocks_default_and_preserves_local_routes() {
+        let cfg = Config {
+            auto_route: true,
+            strict_route: true,
+            ..Config::default()
+        };
+        let ops = plan_family_ops_for(&cfg, false, false, None, &[], &[], false, None);
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            PlannedOp::Route(RouteSpec {
+                table: TABLE_ID,
+                dst: None,
+                kind: RouteKind::Unreachable,
+                ..
+            })
+        )));
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            PlannedOp::Rule(RuleSpec {
+                priority: SUPPRESS_PREFIXLEN_PRIORITY,
+                suppress_prefixlen: Some(0),
+                action: RuleAction::Lookup(RT_TABLE_MAIN),
+                ..
+            })
+        )));
     }
 
     #[test]
@@ -349,5 +635,227 @@ mod tests {
             ..Config::default()
         };
         assert!(parse_uid_ranges(&bad).is_err());
+    }
+
+    #[test]
+    fn android_root_tun_uses_nop_goto_local_network_and_masked_fwmark() {
+        let cfg = Config {
+            auto_route: true,
+            routing_mark: 2026,
+            exclude_interface: vec!["wlan0".into()],
+            route_exclude_address: vec!["10.0.0.0/8".into()],
+            ..Config::default()
+        };
+        let excluded: Vec<IpNet> = vec!["10.0.0.0/8".parse().unwrap()];
+        let ops = plan_family_ops_for(
+            &cfg,
+            true,
+            true,
+            Some(9),
+            &excluded,
+            &[(1000, 1000)],
+            true,
+            Some(97),
+        );
+        let rules: Vec<&RuleSpec> = ops
+            .iter()
+            .filter_map(|op| match op {
+                PlannedOp::Rule(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        let (val, mask) = calibox_transport::net::android_fwmark(cfg.routing_mark);
+        assert!(rules.iter().any(|r| {
+            r.priority == ANDROID_BYPASS_PRIORITY && r.action == RuleAction::Nop
+        }));
+        assert!(rules.iter().any(|r| {
+            r.priority == EXCLUDE_ADDR_PRIORITY
+                && r.dst == Some("10.0.0.0/8".parse().unwrap())
+                && r.action == RuleAction::Goto(ANDROID_BYPASS_PRIORITY)
+        }));
+        assert!(rules.iter().any(|r| {
+            r.priority == EXCLUDE_IFACE_PRIORITY
+                && r.iifname.as_deref() == Some("wlan0")
+                && r.action == RuleAction::Goto(ANDROID_BYPASS_PRIORITY)
+        }));
+        assert!(rules.iter().any(|r| {
+            r.priority == EXCLUDE_UID_PRIORITY
+                && r.uid_range == Some((1000, 1000))
+                && r.action == RuleAction::Goto(ANDROID_BYPASS_PRIORITY)
+        }));
+        assert!(rules.iter().any(|r| {
+            r.priority == SUPPRESS_PREFIXLEN_PRIORITY
+                && r.suppress_prefixlen == Some(0)
+                && r.action == RuleAction::Lookup(97)
+        }));
+        assert!(rules.iter().any(|r| {
+            r.priority == PRIORITY
+                && r.invert
+                && r.fwmark == Some((val, Some(mask)))
+                && r.action == RuleAction::Lookup(TABLE_ID)
+        }));
+    }
+
+    #[test]
+    fn tun_dns_peers_picks_non_excluded_peers_for_v4_and_v6() {
+        let desktop_addrs: Vec<IpNet> = vec![
+            "172.17.20.101/24".parse().unwrap(),
+            "fd7a:3c91:8b42:1:5e83:a1ff:fe2b:90c4/64".parse().unwrap(),
+        ];
+        let desktop_excl: Vec<IpNet> = vec![
+            "172.17.0.0/24".parse().unwrap(),
+            "fd7a:3c91:8b42:1::/64".parse().unwrap(),
+        ];
+        assert_eq!(
+            tun_dns_peers(&desktop_addrs, &desktop_excl),
+            vec!["172.17.20.102".parse::<IpAddr>().unwrap()]
+        );
+
+        let host_addrs: Vec<IpNet> = vec![
+            "172.19.0.1/32".parse().unwrap(),
+            "fd00:19::1/128".parse().unwrap(),
+        ];
+        assert_eq!(
+            tun_dns_peers(&host_addrs, &[]),
+            vec![
+                "172.19.0.2".parse::<IpAddr>().unwrap(),
+                "fd00:19::2".parse::<IpAddr>().unwrap(),
+            ]
+        );
+
+        let p2p_addrs: Vec<IpNet> = vec![
+            "172.19.0.1/30".parse().unwrap(),
+            "fdfe:dcba:9876::1/126".parse().unwrap(),
+        ];
+        assert_eq!(
+            tun_dns_peers(&p2p_addrs, &[]),
+            vec![
+                "172.19.0.2".parse::<IpAddr>().unwrap(),
+                "fdfe:dcba:9876::2".parse::<IpAddr>().unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn resolv_conf_stub_detection() {
+        assert!(resolv_conf_uses_resolved_stub(
+            "# Generated by NetworkManager\nnameserver 127.0.0.53\noptions edns0 trust-ad\n"
+        ));
+        assert!(resolv_conf_uses_resolved_stub("nameserver 127.0.0.54\n"));
+        assert!(!resolv_conf_uses_resolved_stub(
+            "# nameserver 127.0.0.53\nnameserver 1.1.1.1\n"
+        ));
+        assert!(!resolv_conf_uses_resolved_stub(""));
+    }
+
+    #[test]
+    fn family_ops_auto_route_lan_omits_suppress_prefixlen_rule() {
+        let cfg = Config {
+            auto_route: true,
+            auto_route_lan: true,
+            dns_hijack: true,
+            routing_mark: 2026,
+            exclude_interface: vec!["wlan0".into()],
+            exclude_uid: vec![1000],
+            route_exclude_address: vec!["172.31.0.1/32".into(), "fd25:a07c:6a30::1/128".into()],
+            ..Config::default()
+        };
+        let excluded: Vec<IpNet> = cfg
+            .route_exclude_address
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        for android in [false, true] {
+            for v4 in [true, false] {
+                let ops = plan_family_ops_for(
+                    &cfg,
+                    v4,
+                    true,
+                    Some(7),
+                    &excluded,
+                    &[(1000, 1000)],
+                    android,
+                    android.then_some(97),
+                );
+                let rules: Vec<&RuleSpec> = ops
+                    .iter()
+                    .filter_map(|op| match op {
+                        PlannedOp::Rule(r) => Some(r),
+                        PlannedOp::RuleWithFallback(r, _) => Some(r),
+                        PlannedOp::Route(_) => None,
+                    })
+                    .collect();
+                assert!(
+                    !rules.iter().any(|r| r.suppress_prefixlen.is_some()),
+                    "unexpected suppress_prefixlen rule (android={android}, v4={v4}): {rules:?}"
+                );
+                assert!(
+                    !rules
+                        .iter()
+                        .any(|r| r.priority == SUPPRESS_PREFIXLEN_PRIORITY),
+                    "unexpected priority 8798 rule (android={android}, v4={v4}): {rules:?}"
+                );
+                assert!(
+                    rules
+                        .iter()
+                        .any(|r| r.priority == PRIORITY && r.action == RuleAction::Lookup(TABLE_ID)),
+                    "missing catch-all TUN rule (android={android}, v4={v4}): {rules:?}"
+                );
+                assert!(
+                    rules
+                        .iter()
+                        .any(|r| r.iifname.as_deref() == Some("wlan0"))
+                );
+                assert!(rules.iter().any(|r| r.uid_range == Some((1000, 1000))));
+                let gw: IpNet = if v4 {
+                    "172.31.0.1/32".parse().unwrap()
+                } else {
+                    "fd25:a07c:6a30::1/128".parse().unwrap()
+                };
+                if android {
+                    assert!(rules.iter().any(|r| {
+                        r.priority == EXCLUDE_ADDR_PRIORITY
+                            && r.dst == Some(gw)
+                            && r.action == RuleAction::Goto(ANDROID_BYPASS_PRIORITY)
+                    }));
+                } else {
+                    assert!(ops.iter().any(|op| matches!(
+                        op,
+                        PlannedOp::Route(RouteSpec {
+                            table: TABLE_ID,
+                            dst: Some(d),
+                            kind: RouteKind::Throw,
+                            ..
+                        }) if *d == gw
+                    )));
+                }
+            }
+        }
+
+        let addrs: Vec<IpNet> = vec![
+            "172.19.0.1/24".parse().unwrap(),
+            "fd00:19::1/64".parse().unwrap(),
+        ];
+        let alone = Config {
+            auto_route_lan: true,
+            ..Config::default()
+        };
+        assert!(validate(&alone, &addrs).is_err());
+
+        let with_auto_route = Config {
+            auto_route: true,
+            auto_route_lan: true,
+            route_exclude_address: vec!["172.31.0.1/32".into(), "fd25:a07c:6a30::1/128".into()],
+            ..Config::default()
+        };
+        assert!(validate(&with_auto_route, &addrs).is_ok());
+
+        let with_auto_redirect = Config {
+            auto_redirect: true,
+            auto_route_lan: true,
+            route_exclude_address: vec!["172.31.0.1/32".into()],
+            ..Config::default()
+        };
+        assert!(validate(&with_auto_redirect, &addrs).is_ok());
     }
 }

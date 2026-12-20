@@ -1,13 +1,16 @@
-//! Linux auto-redirect: nftables (with iptables fallback) TCP transparent redirection.
+//! Pure-kernel Linux/Android `auto-redirect`: native `NETLINK_NETFILTER` (`nf_tables`)
+//! TCP transparent redirection + live `NETLINK_ROUTE` topology change monitoring.
+//! Zero reliance on `nft`, `iptables`, `ip6tables`, or `ip` CLI binaries.
+
 use std::{
-    io::{self, Write},
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     os::fd::AsRawFd,
-    process::{Command, Stdio},
     sync::Arc,
+    time::Duration,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use ipnet::IpNet;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::{
@@ -16,42 +19,28 @@ use tokio::{
 };
 use tracing::debug;
 
-use crate::{Config, routes::parse_uid_ranges, stack::Dispatcher};
+use crate::{
+    Config,
+    netlink::{NetlinkRoute, RT_TABLE_MAIN, open_route_monitor, resolve_table_id},
+    nft::NftSession,
+    routes::parse_uid_ranges,
+    stack::Dispatcher,
+};
 
 const NFT_TABLE: &str = "calibox_auto_redirect";
-const IPT_CHAIN_OUT: &str = "CALIBOX_REDIRECT_OUT";
-const IPT_CHAIN_PRE: &str = "CALIBOX_REDIRECT_PRE";
 // Linux netfilter SO_ORIGINAL_DST / IP6T_SO_ORIGINAL_DST are both 80.
 const SO_ORIGINAL_DST: libc::c_int = 80;
-
-enum FirewallGuard {
-    Nft,
-    Iptables { undo: Vec<(String, Vec<String>)> },
-}
-
-impl Drop for FirewallGuard {
-    fn drop(&mut self) {
-        match self {
-            Self::Nft => {
-                let _ = Command::new("nft")
-                    .args(["delete", "table", "inet", NFT_TABLE])
-                    .output();
-            }
-            Self::Iptables { undo } => {
-                for (bin, args) in undo.iter().rev() {
-                    if let Err(error) = run_cmd(bin, args) {
-                        tracing::warn!(%error, "auto-redirect iptables cleanup failed");
-                    }
-                }
-            }
-        }
-    }
-}
 
 pub(crate) struct Redirect {
     v4: Option<TcpListener>,
     v6: Option<TcpListener>,
-    _guard: FirewallGuard,
+    port_v4: Option<u16>,
+    port_v6: Option<u16>,
+    config: Config,
+    config_addrs: Vec<IpAddr>,
+    uid_ranges: Vec<(u32, u32)>,
+    current_exclusions: Vec<IpNet>,
+    nft: NftSession,
 }
 
 fn bind_listener(is_v6: bool) -> Result<TcpListener> {
@@ -70,270 +59,6 @@ fn bind_listener(is_v6: bool) -> Result<TcpListener> {
     socket.bind(&addr.into())?;
     socket.listen(1024)?;
     Ok(TcpListener::from_std(socket.into())?)
-}
-
-fn run_cmd(bin: &str, args: &[String]) -> Result<()> {
-    let output = Command::new(bin)
-        .args(args)
-        .output()
-        .with_context(|| format!("failed to execute {bin}"))?;
-    ensure!(
-        output.status.success(),
-        "{bin} {} failed: {}",
-        args.join(" "),
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    Ok(())
-}
-
-fn run_nft_script(script: &str) -> Result<()> {
-    let mut child = Command::new("nft")
-        .args(["-f", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("failed to execute nft")?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(script.as_bytes())?;
-    }
-    let output = child.wait_with_output()?;
-    ensure!(
-        output.status.success(),
-        "nft failed: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    Ok(())
-}
-
-fn build_nft_script(
-    config: &Config,
-    port_v4: Option<u16>,
-    port_v6: Option<u16>,
-    excluded: &[IpNet],
-    uid_ranges: &[(u32, u32)],
-) -> String {
-    let mut s = String::new();
-    s.push_str(&format!("table inet {NFT_TABLE} {{\n"));
-    for (chain, is_output) in [("output", true), ("prerouting", false)] {
-        s.push_str(&format!(
-            "    chain {chain} {{\n        type nat hook {chain} priority -100; policy accept;\n"
-        ));
-        s.push_str("        meta l4proto != tcp return\n");
-        s.push_str(&format!(
-            "        meta mark {} return\n",
-            config.routing_mark
-        ));
-        if is_output {
-            s.push_str("        oifname \"lo\" return\n");
-        } else {
-            s.push_str("        iifname \"lo\" return\n");
-        }
-        for iface in &config.exclude_interface {
-            if is_output {
-                s.push_str(&format!("        oifname \"{iface}\" return\n"));
-            } else {
-                s.push_str(&format!("        iifname \"{iface}\" return\n"));
-            }
-        }
-        if is_output {
-            for &(start, end) in uid_ranges {
-                if start == end {
-                    s.push_str(&format!("        meta skuid {start} return\n"));
-                } else {
-                    s.push_str(&format!("        meta skuid {start}-{end} return\n"));
-                }
-            }
-        }
-        s.push_str("        fib daddr type { local, broadcast, multicast } return\n");
-        if port_v4.is_some() {
-            s.push_str(
-                "        ip daddr { 127.0.0.0/8, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255/32 } return\n",
-            );
-            for net in excluded.iter().filter(|n| n.addr().is_ipv4()) {
-                s.push_str(&format!("        ip daddr {net} return\n"));
-            }
-        }
-        if port_v6.is_some() {
-            s.push_str("        ip6 daddr { ::1/128, fe80::/10, ff00::/8 } return\n");
-            for net in excluded.iter().filter(|n| n.addr().is_ipv6()) {
-                s.push_str(&format!("        ip6 daddr {net} return\n"));
-            }
-        }
-        if let Some(port) = port_v4 {
-            s.push_str(&format!("        ip protocol tcp redirect to :{port}\n"));
-        }
-        if let Some(port) = port_v6 {
-            s.push_str(&format!("        ip6 nexthdr tcp redirect to :{port}\n"));
-        }
-        s.push_str("    }\n");
-    }
-    s.push_str("}\n");
-    s
-}
-
-fn install_nft(
-    config: &Config,
-    port_v4: Option<u16>,
-    port_v6: Option<u16>,
-    excluded: &[IpNet],
-    uid_ranges: &[(u32, u32)],
-) -> Result<FirewallGuard> {
-    let check = Command::new("nft")
-        .args(["list", "table", "inet", NFT_TABLE])
-        .output()
-        .context("nft not available")?;
-    ensure!(
-        !check.status.success(),
-        "nftables table inet {NFT_TABLE} is already in use"
-    );
-    let script = build_nft_script(config, port_v4, port_v6, excluded, uid_ranges);
-    run_nft_script(&script)?;
-    Ok(FirewallGuard::Nft)
-}
-
-fn install_iptables(
-    config: &Config,
-    port_v4: Option<u16>,
-    port_v6: Option<u16>,
-    excluded: &[IpNet],
-    uid_ranges: &[(u32, u32)],
-) -> Result<FirewallGuard> {
-    let mut guard = FirewallGuard::Iptables { undo: Vec::new() };
-    let add = |guard: &mut FirewallGuard,
-               bin: &str,
-               args: Vec<String>,
-               undo_args: Vec<String>|
-     -> Result<()> {
-        run_cmd(bin, &args)?;
-        if let FirewallGuard::Iptables { undo } = guard {
-            undo.push((bin.to_owned(), undo_args));
-        }
-        Ok(())
-    };
-
-    for (bin, port, is_v4) in [("iptables", port_v4, true), ("ip6tables", port_v6, false)] {
-        let Some(port) = port else { continue };
-        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
-        let mark_str = config.routing_mark.to_string();
-        let port_str = port.to_string();
-        let reserved: &[&str] = if is_v4 {
-            &[
-                "127.0.0.0/8",
-                "169.254.0.0/16",
-                "224.0.0.0/4",
-                "255.255.255.255/32",
-            ]
-        } else {
-            &["::1/128", "fe80::/10", "ff00::/8"]
-        };
-
-        for (chain, hook, is_output) in [
-            (IPT_CHAIN_OUT, "OUTPUT", true),
-            (IPT_CHAIN_PRE, "PREROUTING", false),
-        ] {
-            add(
-                &mut guard,
-                bin,
-                s(&["-t", "nat", "-N", chain]),
-                s(&["-t", "nat", "-X", chain]),
-            )?;
-            if let FirewallGuard::Iptables { undo } = &mut guard {
-                undo.push((bin.to_owned(), s(&["-t", "nat", "-F", chain])));
-            }
-            run_cmd(
-                bin,
-                &s(&[
-                    "-t", "nat", "-A", chain, "-m", "mark", "--mark", &mark_str, "-j", "RETURN",
-                ]),
-            )?;
-            run_cmd(
-                bin,
-                &s(&[
-                    "-t",
-                    "nat",
-                    "-A",
-                    chain,
-                    "-m",
-                    "addrtype",
-                    "--dst-type",
-                    "LOCAL",
-                    "-j",
-                    "RETURN",
-                ]),
-            )?;
-            let dir_flag = if is_output { "-o" } else { "-i" };
-            run_cmd(
-                bin,
-                &s(&["-t", "nat", "-A", chain, dir_flag, "lo", "-j", "RETURN"]),
-            )?;
-            for iface in &config.exclude_interface {
-                run_cmd(
-                    bin,
-                    &s(&["-t", "nat", "-A", chain, dir_flag, iface, "-j", "RETURN"]),
-                )?;
-            }
-            if is_output {
-                for &(start, end) in uid_ranges {
-                    let owner = if start == end {
-                        start.to_string()
-                    } else {
-                        format!("{start}-{end}")
-                    };
-                    run_cmd(
-                        bin,
-                        &s(&[
-                            "-t",
-                            "nat",
-                            "-A",
-                            chain,
-                            "-m",
-                            "owner",
-                            "--uid-owner",
-                            &owner,
-                            "-j",
-                            "RETURN",
-                        ]),
-                    )?;
-                }
-            }
-            for cidr in reserved {
-                run_cmd(
-                    bin,
-                    &s(&["-t", "nat", "-A", chain, "-d", cidr, "-j", "RETURN"]),
-                )?;
-            }
-            for net in excluded.iter().filter(|n| n.addr().is_ipv4() == is_v4) {
-                let cidr = net.to_string();
-                run_cmd(
-                    bin,
-                    &s(&["-t", "nat", "-A", chain, "-d", &cidr, "-j", "RETURN"]),
-                )?;
-            }
-            run_cmd(
-                bin,
-                &s(&[
-                    "-t",
-                    "nat",
-                    "-A",
-                    chain,
-                    "-p",
-                    "tcp",
-                    "-j",
-                    "REDIRECT",
-                    "--to-ports",
-                    &port_str,
-                ]),
-            )?;
-            add(
-                &mut guard,
-                bin,
-                s(&["-t", "nat", "-A", hook, "-p", "tcp", "-j", chain]),
-                s(&["-t", "nat", "-D", hook, "-p", "tcp", "-j", chain]),
-            )?;
-        }
-    }
-    Ok(guard)
 }
 
 fn original_dst(stream: &TcpStream) -> io::Result<SocketAddr> {
@@ -385,6 +110,143 @@ fn original_dst(stream: &TcpStream) -> io::Result<SocketAddr> {
     }
 }
 
+fn is_covered_by_reserved(net: IpNet) -> bool {
+    let reserved: &[&str] = if net.addr().is_ipv6() {
+        &["::1/128", "fe80::/10", "ff00::/8"]
+    } else {
+        &[
+            "127.0.0.0/8",
+            "169.254.0.0/16",
+            "224.0.0.0/4",
+            "255.255.255.255/32",
+        ]
+    };
+    reserved
+        .iter()
+        .filter_map(|cidr| cidr.parse::<IpNet>().ok())
+        .any(|r| r.contains(&net))
+}
+
+fn push_if_not_covered(excluded: &mut Vec<IpNet>, net: IpNet) {
+    if is_covered_by_reserved(net) {
+        return;
+    }
+    if excluded
+        .iter()
+        .any(|existing| existing.addr().is_ipv6() == net.addr().is_ipv6() && existing.contains(&net))
+    {
+        return;
+    }
+    excluded.push(net);
+}
+
+fn route_tables_to_scan() -> Vec<u32> {
+    let mut tables = vec![RT_TABLE_MAIN];
+    if cfg!(target_os = "android")
+        && let Ok(id) = resolve_table_id("local_network")
+    {
+        tables.push(id);
+    }
+    tables
+}
+
+fn compute_exclusion_sets(
+    config: &Config,
+    config_addrs: &[IpAddr],
+    need_v4: bool,
+    need_v6: bool,
+) -> Result<(Vec<IpNet>, Vec<IpNet>)> {
+    let mut with_fib = config
+        .route_exclude_address
+        .iter()
+        .map(|s| s.parse::<IpNet>())
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if let Ok(nl) = NetlinkRoute::open() {
+        let tables = route_tables_to_scan();
+        if !config.auto_route_lan {
+            if need_v4 {
+                for net in
+                    nl.discover_local_routes(&config.device, false, &tables, &config.fake_ip_ranges)
+                {
+                    push_if_not_covered(&mut with_fib, net);
+                }
+            }
+            if need_v6 {
+                for net in
+                    nl.discover_local_routes(&config.device, true, &tables, &config.fake_ip_ranges)
+                {
+                    push_if_not_covered(&mut with_fib, net);
+                }
+            }
+        }
+
+        let mut without_fib = with_fib.clone();
+        if need_v4 {
+            for net in nl.discover_local_table_addresses(false) {
+                push_if_not_covered(&mut without_fib, net);
+            }
+        }
+        if need_v6 {
+            for net in nl.discover_local_table_addresses(true) {
+                push_if_not_covered(&mut without_fib, net);
+            }
+        }
+        for &ip in config_addrs {
+            if (ip.is_ipv4() && need_v4) || (ip.is_ipv6() && need_v6) {
+                push_if_not_covered(&mut without_fib, IpNet::from(ip));
+            }
+        }
+        Ok((with_fib, without_fib))
+    } else {
+        let mut without_fib = with_fib.clone();
+        for &ip in config_addrs {
+            if (ip.is_ipv4() && need_v4) || (ip.is_ipv6() && need_v6) {
+                push_if_not_covered(&mut without_fib, IpNet::from(ip));
+            }
+        }
+        Ok((with_fib, without_fib))
+    }
+}
+
+fn drain_netlink_events(fd: RawFd) -> bool {
+    let mut buf = [0u8; 8192];
+    let mut any = false;
+    loop {
+        // SAFETY: fd is non-blocking and buf is valid writable stack storage.
+        let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
+        if n > 0 {
+            any = true;
+        } else {
+            break;
+        }
+    }
+    any
+}
+
+use std::os::fd::RawFd;
+
+fn is_nft_kernel_unsupported(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+    ) {
+        return false;
+    }
+    matches!(
+        err.raw_os_error(),
+        Some(
+            libc::ENOENT
+                | libc::EOPNOTSUPP
+                | libc::EPROTONOSUPPORT
+                | libc::EAFNOSUPPORT
+                | libc::ENOSYS
+                | libc::ENODEV
+                | libc::EINVAL
+        )
+    )
+}
+
 impl Redirect {
     pub(crate) fn install(config: &Config) -> Result<Option<Self>> {
         if !config.auto_redirect {
@@ -413,36 +275,98 @@ impl Redirect {
             .map(|l| l.local_addr())
             .transpose()?
             .map(|a| a.port());
-        let excluded = config
-            .route_exclude_address
-            .iter()
-            .map(|s| s.parse::<IpNet>())
-            .collect::<Result<Vec<_>, _>>()?;
+
+        let (excluded_with_fib, excluded_without_fib) =
+            compute_exclusion_sets(config, &addresses, need_v4, need_v6)?;
         let uid_ranges = parse_uid_ranges(config)?;
 
-        let guard = match install_nft(config, port_v4, port_v6, &excluded, &uid_ranges) {
-            Ok(g) => g,
-            Err(nft_err) => {
-                debug!(%nft_err, "nftables auto-redirect unavailable, trying iptables fallback");
-                install_iptables(config, port_v4, port_v6, &excluded, &uid_ranges).map_err(
-                    |ipt_err| {
-                        anyhow::anyhow!(
-                            "auto-redirect failed (nft: {nft_err}; iptables: {ipt_err})"
-                        )
-                    },
-                )?
+        let nft = match NftSession::install(
+            NFT_TABLE,
+            config.routing_mark,
+            cfg!(target_os = "android"),
+            port_v4,
+            port_v6,
+            &config.exclude_interface,
+            &excluded_with_fib,
+            &excluded_without_fib,
+            &uid_ranges,
+        ) {
+            Ok(nft) => nft,
+            Err(err) if config.auto_route && is_nft_kernel_unsupported(&err) => {
+                tracing::warn!(
+                    %err,
+                    "kernel lacks nf_tables auto-redirect support; continuing with auto-route TUN stack"
+                );
+                return Ok(None);
+            }
+            Err(err) => {
+                return Err(err).context("install kernel nf_tables auto-redirect rules via netlink");
             }
         };
-        tracing::info!(?port_v4, ?port_v6, "TUN auto-redirect installed");
+
+        let current_exclusions = if nft.uses_fib() {
+            excluded_with_fib
+        } else {
+            excluded_without_fib
+        };
+
+        tracing::info!(?port_v4, ?port_v6, "TUN auto-redirect installed natively via netlink");
         Ok(Some(Self {
             v4,
             v6,
-            _guard: guard,
+            port_v4,
+            port_v6,
+            config: config.clone(),
+            config_addrs: addresses,
+            uid_ranges,
+            current_exclusions,
+            nft,
         }))
     }
 
-    pub(crate) async fn serve(self, dispatcher: Arc<Dispatcher>) -> Result<()> {
+    fn maybe_refresh_routes(&mut self) {
+        let need_v4 = self.port_v4.is_some();
+        let need_v6 = self.port_v6.is_some();
+        let Ok((with_fib, without_fib)) =
+            compute_exclusion_sets(&self.config, &self.config_addrs, need_v4, need_v6)
+        else {
+            return;
+        };
+        let next = if self.nft.uses_fib() {
+            with_fib
+        } else {
+            without_fib
+        };
+        if next == self.current_exclusions {
+            return;
+        }
+        match self.nft.refresh(
+            self.config.routing_mark,
+            cfg!(target_os = "android"),
+            self.port_v4,
+            self.port_v6,
+            &self.config.exclude_interface,
+            &next,
+            &self.uid_ranges,
+        ) {
+            Ok(()) => {
+                debug!(
+                    count = next.len(),
+                    "refreshed nf_tables auto-redirect local route exclusions after network change"
+                );
+                self.current_exclusions = next;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to refresh nf_tables auto-redirect exclusions");
+            }
+        }
+    }
+
+    pub(crate) async fn serve(mut self, dispatcher: Arc<Dispatcher>) -> Result<()> {
         let mut tasks = JoinSet::new();
+        let monitor = open_route_monitor().ok();
+        let mut refresh_deadline: Option<tokio::time::Instant> = None;
+
         loop {
             let (stream, source) = tokio::select! {
                 Some(res) = tasks.join_next() => {
@@ -451,18 +375,55 @@ impl Redirect {
                     }
                     continue;
                 }
+                _ = async {
+                    match refresh_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    refresh_deadline = None;
+                    self.maybe_refresh_routes();
+                    continue;
+                }
+                guard = async {
+                    match &monitor {
+                        Some(m) => m.readable().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Ok(mut ready) = guard {
+                        let changed = drain_netlink_events(ready.get_inner().as_raw_fd());
+                        ready.clear_ready();
+                        if changed && refresh_deadline.is_none() {
+                            refresh_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(200));
+                        }
+                    }
+                    continue;
+                }
                 res = async {
                     match &self.v4 {
                         Some(l) => calibox_transport::net::accept(l).await,
                         None => std::future::pending().await,
                     }
-                } => res?,
+                } => match res {
+                    Ok(conn) => conn,
+                    Err(error) => {
+                        debug!(%error, "auto-redirect IPv4 accept failed");
+                        continue;
+                    }
+                },
                 res = async {
                     match &self.v6 {
                         Some(l) => calibox_transport::net::accept(l).await,
                         None => std::future::pending().await,
                     }
-                } => res?,
+                } => match res {
+                    Ok(conn) => conn,
+                    Err(error) => {
+                        debug!(%error, "auto-redirect IPv6 accept failed");
+                        continue;
+                    }
+                },
             };
             let Some(slot) = dispatcher.reserve_tcp() else {
                 continue;
@@ -474,7 +435,14 @@ impl Redirect {
                     continue;
                 }
             };
-            if target == stream.local_addr()? {
+            let local = match stream.local_addr() {
+                Ok(addr) => addr,
+                Err(error) => {
+                    debug!(%source, %error, "failed to read redirected socket local_addr");
+                    continue;
+                }
+            };
+            if target == local {
                 // Direct connection to the redirect listener itself; avoid loop.
                 continue;
             }
@@ -487,31 +455,64 @@ impl Redirect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::netlink::nets_overlap;
 
     #[test]
-    fn generates_nft_script_with_exclusions() {
-        let cfg = Config {
-            auto_redirect: true,
-            routing_mark: 7001,
-            route_exclude_address: vec!["172.31.0.0/16".into()],
-            exclude_interface: vec!["ap0".into()],
-            exclude_uid: vec![1000],
-            exclude_uid_range: vec!["2000:2005".into()],
-            ..Config::default()
-        };
-        let excluded: Vec<IpNet> = cfg
-            .route_exclude_address
-            .iter()
-            .map(|s| s.parse().unwrap())
-            .collect();
-        let uids = parse_uid_ranges(&cfg).unwrap();
-        let script = build_nft_script(&cfg, Some(12345), None, &excluded, &uids);
-        assert!(script.contains("meta mark 7001 return"));
-        assert!(script.contains("oifname \"ap0\" return"));
-        assert!(script.contains("iifname \"ap0\" return"));
-        assert!(script.contains("meta skuid 1000 return"));
-        assert!(script.contains("meta skuid 2000-2005 return"));
-        assert!(script.contains("ip daddr 172.31.0.0/16 return"));
-        assert!(script.contains("ip protocol tcp redirect to :12345"));
+    fn push_if_not_covered_deduplicates_and_skips_reserved() {
+        let mut excl = Vec::new();
+        push_if_not_covered(&mut excl, "127.0.0.1/32".parse().unwrap());
+        push_if_not_covered(&mut excl, "fe80::1/128".parse().unwrap());
+        assert!(excl.is_empty());
+
+        push_if_not_covered(&mut excl, "172.17.0.0/16".parse().unwrap());
+        push_if_not_covered(&mut excl, "172.17.20.101/32".parse().unwrap());
+        assert_eq!(excl, vec!["172.17.0.0/16".parse::<IpNet>().unwrap()]);
+
+        push_if_not_covered(&mut excl, "fd7a:3c91:8b42:1::/64".parse().unwrap());
+        assert_eq!(excl.len(), 2);
+    }
+
+    #[test]
+    fn configured_fake_ip_ranges_overlap_check_matches_custom_28_slash_8() {
+        let custom_v4: IpNet = "28.0.0.0/8".parse().unwrap();
+        let custom_v6: IpNet = "3e00:7a3c:91d2::/48".parse().unwrap();
+        assert!(nets_overlap(custom_v4, "28.31.18.0/24".parse().unwrap()));
+        assert!(!nets_overlap(custom_v4, "192.168.1.0/24".parse().unwrap()));
+        assert!(nets_overlap(
+            custom_v6,
+            "3e00:7a3c:91d2:1::/64".parse().unwrap()
+        ));
+    }
+
+    #[test]
+    fn detects_unsupported_nft_kernel_errors() {
+        for code in [
+            libc::ENOENT,
+            libc::EOPNOTSUPP,
+            libc::EPROTONOSUPPORT,
+            libc::EAFNOSUPPORT,
+            libc::ENOSYS,
+            libc::ENODEV,
+            libc::EINVAL,
+        ] {
+            let err = io::Error::from_raw_os_error(code);
+            assert!(
+                is_nft_kernel_unsupported(&err),
+                "expected errno {code} to be treated as unsupported"
+            );
+        }
+
+        for err in [
+            io::Error::new(io::ErrorKind::AddrInUse, "already owned"),
+            io::Error::new(io::ErrorKind::PermissionDenied, "denied"),
+            io::Error::from_raw_os_error(libc::EPERM),
+            io::Error::from_raw_os_error(libc::EACCES),
+            io::Error::from_raw_os_error(libc::EBUSY),
+        ] {
+            assert!(
+                !is_nft_kernel_unsupported(&err),
+                "expected error {err:?} not to be treated as unsupported"
+            );
+        }
     }
 }

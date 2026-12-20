@@ -31,7 +31,7 @@ fn set_max_datagram_size_rescales_packet_sized_windows() {
 #[test]
 fn set_max_datagram_size_clamps_congestion_window() {
     const OLD: ByteCount = 1000;
-    let mut sender = BbrSender::new(START, OLD, BbrProfile::Standard);
+    let mut sender = BbrSender::new(START, OLD, BbrProfile::Standard, None);
     sender.congestion_window = sender.min_congestion_window + OLD;
     sender.recovery_window = sender.min_congestion_window + OLD;
 
@@ -102,7 +102,7 @@ fn new_bbr_sender_applies_profiles() {
         },
     ];
     for case in cases {
-        let sender = BbrSender::new(START, UDP_INITIAL_PACKET_SIZE, case.profile);
+        let sender = BbrSender::new(START, UDP_INITIAL_PACKET_SIZE, case.profile, None);
         let name = format!("{:?}", case.profile);
         assert_eq!(sender.profile, case.profile, "{name}");
         assert_eq!(sender.high_gain, case.high_gain, "{name}");
@@ -174,7 +174,7 @@ struct Path {
 impl Path {
     fn new(profile: BbrProfile, rtt: Nanos, bytes_per_second: i64) -> Self {
         let datagram = 1200;
-        let mut sender = BbrSender::new(START, datagram, profile);
+        let mut sender = BbrSender::new(START, datagram, profile, None);
         sender.set_gain_cycle_draw(GainCycleDraw::Scripted((0..64).collect()));
         Self {
             sender,
@@ -283,7 +283,7 @@ fn startup_ends_after_the_profiles_rounds_without_growth() {
 #[test]
 fn the_gain_cycle_never_starts_in_the_lowered_phase() {
     for draw in 0..PACKETS_PER_CONNECTION_ID {
-        let mut sender = BbrSender::new(START, 1200, BbrProfile::Standard);
+        let mut sender = BbrSender::new(START, 1200, BbrProfile::Standard, None);
         sender.set_gain_cycle_draw(GainCycleDraw::Scripted(VecDeque::from([draw])));
         sender.enter_probe_bandwidth_mode(START);
         assert_ne!(sender.cycle_current_offset, 1, "draw {draw}");
@@ -389,7 +389,7 @@ fn only_conservative_lowers_an_overshooting_startup_pacing_rate() {
         (BbrProfile::Standard, false),
         (BbrProfile::Aggressive, false),
     ] {
-        let mut sender = BbrSender::new(START, 1200, profile);
+        let mut sender = BbrSender::new(START, 1200, profile, None);
         sender.on_rtt_sample(SECOND);
         sender.max_bandwidth.update(1_000_000, 1);
         sender.pacing_rate = 10_000_000;
@@ -407,7 +407,7 @@ fn only_conservative_lowers_an_overshooting_startup_pacing_rate() {
 
 #[test]
 fn without_a_clean_sample_conservative_waits_for_lost_bytes_beyond_the_initial_window() {
-    let mut sender = BbrSender::new(START, 1200, BbrProfile::Conservative);
+    let mut sender = BbrSender::new(START, 1200, BbrProfile::Conservative, None);
     sender.on_rtt_sample(SECOND);
     sender.max_bandwidth.update(1_000_000, 1);
     sender.pacing_rate = 10_000_000;
@@ -424,7 +424,7 @@ fn aggressive_adds_the_latest_excess_to_its_startup_window() {
         (BbrProfile::Aggressive, true),
         (BbrProfile::Standard, false),
     ] {
-        let mut sender = BbrSender::new(START, 1200, profile);
+        let mut sender = BbrSender::new(START, 1200, profile, None);
         // Acknowledge more than the initial window: from then on the
         // STARTUP window only grows while below its target.
         sender.on_packet_sent(START, 40_000, 0, 40_000, true);
@@ -454,7 +454,7 @@ fn drain_to_target_holds_the_low_gain_until_the_flight_drains() {
         (BbrProfile::Conservative, true),
         (BbrProfile::Standard, false),
     ] {
-        let mut sender = BbrSender::new(START, 1200, profile);
+        let mut sender = BbrSender::new(START, 1200, profile, None);
         sender.on_rtt_sample(100 * MS);
         sender.max_bandwidth.update(8_000_000, 1);
         sender.mode = Mode::ProbeBw;
@@ -495,10 +495,27 @@ fn bandwidth_arithmetic_matches_go() {
         1_000_000
     );
     assert_eq!(bdp_from_rtt_and_bandwidth(100 * MS, 8_000_000), 100_000);
-    // Go's int64 products wrap instead of saturating.
+    // High-BDP arithmetic uses 128-bit intermediates without wrapping negative.
     assert_eq!(
         bdp_from_rtt_and_bandwidth(Nanos::MAX, 2),
-        Nanos::MAX.wrapping_mul(2) / 8 / SECOND
+        (i128::from(Nanos::MAX) * 2 / 8 / i128::from(SECOND)) as ByteCount
+    );
+}
+
+#[test]
+fn conservative_zero_min_rtt_does_not_panic_and_high_bdp_saturates() {
+    let mut sender = BbrSender::new(START, 1200, BbrProfile::Conservative, None);
+    sender.bytes_lost_while_detecting_overshooting = 2400;
+    sender.has_no_app_limited_sample = true;
+    sender.max_bandwidth.update(10_000_000, 1);
+    sender.pacing_rate = 100_000_000;
+    assert_eq!(sender.rtt_stats_min_rtt, 0);
+    sender.calculate_pacing_rate(1200);
+    assert!(sender.pacing_rate > 0);
+    assert_eq!(bdp_from_rtt_and_bandwidth(SECOND, 100_000_000_000), 12_500_000_000);
+    assert_eq!(
+        bdp_from_rtt_and_bandwidth(Nanos::MAX, Bandwidth::MAX),
+        ByteCount::MAX
     );
 }
 
@@ -525,7 +542,7 @@ fn expected_bytes_over_a_long_interval_do_not_wrap() {
 
 #[test]
 fn the_pacer_rate_has_a_floor_and_follows_the_initial_window_before_a_sample() {
-    let mut sender = BbrSender::new(START, 1200, BbrProfile::Aggressive);
+    let mut sender = BbrSender::new(START, 1200, BbrProfile::Aggressive, None);
     // No RTT at all: 100 ms, at the high gain.
     assert_eq!(
         sender.pacing_rate(),
@@ -538,4 +555,183 @@ fn the_pacer_rate_has_a_floor_and_follows_the_initial_window_before_a_sample() {
     );
     sender.pacing_rate = 1;
     assert_eq!(sender.bandwidth_for_pacer(), MIN_BPS);
+}
+
+#[test]
+fn custom_initial_cwnd_packets_overrides_default() {
+    let sender = BbrSender::new(START, 1200, BbrProfile::Aggressive, Some(64));
+    assert_eq!(sender.initial_congestion_window, 64 * 1200);
+    assert_eq!(sender.congestion_window(), 64 * 1200);
+}
+
+#[test]
+fn high_random_loss_does_not_collapse_probe_bw_throughput() {
+    // 2.5 MB/s (20 Mbps) bottleneck, 40 ms RTT, ~27% uniform pseudo-random packet loss.
+    // Without loss compensation, BBRv1 ProbeBw decays by 1.25 * 0.73 = 0.9125 per window
+    // and collapses to MIN_BPS (65 KB/s).
+    let mut path = Path::new(BbrProfile::Standard, 40 * MS, 2_500_000);
+    path.run(4000, |pn| ((pn * 37) % 100) < 27);
+    assert!(
+        matches!(path.sender.mode, Mode::ProbeBw | Mode::ProbeRtt),
+        "{:?}",
+        path.sender.mode
+    );
+    let estimate_bps = path.sender.bandwidth_estimate() / BYTES_PER_SECOND;
+    assert!(
+        estimate_bps >= 1_200_000,
+        "expected BBR to sustain >1.2 MB/s under 27% loss, got {estimate_bps} B/s"
+    );
+    assert!(
+        path.sender.bandwidth_for_pacer() > 1_200_000,
+        "pacer collapsed to {} B/s",
+        path.sender.bandwidth_for_pacer()
+    );
+}
+
+#[test]
+fn cold_start_under_30_percent_loss_reaches_50mbps_and_survives_recovery_after_idle() {
+    // 50 Mbps (6.25 MB/s) bottleneck, 100 ms RTT, ~30% steady pseudo-random loss.
+    let mut path = Path::new(BbrProfile::Standard, 100 * MS, 6_250_000);
+    let lose = |pn: PacketNumber| ((pn * 37 + 13) % 100) < 30;
+    path.run(15_000, lose);
+
+    assert!(path.sender.is_at_full_bandwidth, "expected Startup to complete");
+    let estimate_bps = path.sender.bandwidth_estimate() / BYTES_PER_SECOND;
+    assert!(
+        estimate_bps >= 3_200_000,
+        "expected BBR to reach >=3.2 MB/s goodput on 50 Mbps link under 30% loss, got {estimate_bps} B/s"
+    );
+    assert!(
+        path.sender.bandwidth_for_pacer() >= 4_000_000,
+        "expected compensated pacer >=4.0 MB/s, got {} B/s",
+        path.sender.bandwidth_for_pacer()
+    );
+
+    // Simulate an idle pause (e.g. DASH segment boundary or post-ProbeRtt) where
+    // bytes_in_flight drains to zero and recovery resets, then a new burst hits
+    // immediate 30% loss. Conservation must not clamp cwnd to a handful of packets.
+    path.drain();
+    path.now += 500 * MS;
+    path.bottleneck_free_at = path.now;
+    path.next_send_at = path.now;
+    path.sender.recovery_state = RecoveryState::NotInRecovery;
+
+    path.run(200, lose);
+    let min_expected_cwnd = path.sender.target_congestion_window(1.0);
+    assert!(
+        path.sender.congestion_window() >= min_expected_cwnd,
+        "recovery_window clamped cwnd to {} below 1 BDP ({})",
+        path.sender.congestion_window(),
+        min_expected_cwnd
+    );
+}
+
+#[test]
+fn interleaved_ack_only_packets_do_not_evict_in_flight_data_packets() {
+    let mut sender = BbrSender::new(START, 1200, BbrProfile::Standard, None);
+    sender.on_packet_sent(START, 1200, 1, 1200, true);
+    // Simulate 3 ACK-only packets advancing the synthetic packet number space.
+    sender.on_packet_sent(START + MS, 1200, 2, 50, false);
+    sender.on_packet_sent(START + 2 * MS, 1200, 3, 50, false);
+    sender.on_packet_sent(START + 3 * MS, 1200, 4, 50, false);
+    sender.on_packet_sent(START + 4 * MS, 2400, 5, 1200, true);
+
+    // Packet 5 is ACKed slightly before packet 1 (e.g. minor reordering).
+    sender.on_rtt_sample(40 * MS);
+    sender.on_congestion_event(
+        2400,
+        START + 44 * MS,
+        &[AckedPacket {
+            packet_number: 5,
+            bytes_acked: 1200,
+        }],
+        &[],
+    );
+    let acked_after_5 = sender.sampler.total_bytes_acked();
+    assert_eq!(acked_after_5, 1200);
+
+    // Packet 1 must still be present in the sampler when its ACK arrives.
+    sender.on_congestion_event(
+        1200,
+        START + 46 * MS,
+        &[AckedPacket {
+            packet_number: 1,
+            bytes_acked: 1200,
+        }],
+        &[],
+    );
+    assert_eq!(sender.sampler.total_bytes_acked(), 2400);
+}
+
+#[test]
+fn obsolete_packet_window_preserves_high_bdp_in_flight_packets() {
+    let mut sender = BbrSender::new(START, 1200, BbrProfile::Standard, None);
+    // Send 500 packets (> old 256 window, well within 4096).
+    for pn in 1..=500 {
+        sender.on_packet_sent(START + pn * MS, (pn - 1) * 1200, pn, 1200, true);
+    }
+    sender.on_rtt_sample(40 * MS);
+    sender.on_congestion_event(
+        500 * 1200,
+        START + 600 * MS,
+        &[AckedPacket {
+            packet_number: 500,
+            bytes_acked: 1200,
+        }],
+        &[],
+    );
+    // Packet 1 must not have been evicted by obsolete-packet cleanup.
+    sender.on_congestion_event(
+        499 * 1200,
+        START + 601 * MS,
+        &[AckedPacket {
+            packet_number: 1,
+            bytes_acked: 1200,
+        }],
+        &[],
+    );
+    assert_eq!(sender.sampler.total_bytes_acked(), 2400);
+}
+
+#[test]
+fn sustained_random_loss_does_not_abort_probe_bw_probe_up_early() {
+    let mut sender = BbrSender::new(START, 1200, BbrProfile::Standard, None);
+    sender.on_rtt_sample(40 * MS);
+    sender.min_rtt = 40 * MS;
+    sender.min_rtt_timestamp = START;
+    sender.max_bandwidth.update(20_000_000, 1); // 2.5 MB/s -> 100 KB BDP
+    sender.is_at_full_bandwidth = true;
+    sender.mode = Mode::ProbeBw;
+    sender.cycle_current_offset = 0;
+    sender.pacing_gain = PACING_GAIN[0]; // 1.25x probe-up
+    sender.last_cycle_start = START;
+    sender.loss_rate = 0.30; // sustained 30% random UDP loss
+
+    // After 1 min_rtt with losses and prior_in_flight below probe target,
+    // sustained random loss must NOT abort the 1.25x probe-up early.
+    let probe_target =
+        sender.target_congestion_window(sender.pacing_gain * sender.loss_compensation());
+    sender.update_gain_cycle_phase(START + 45 * MS, probe_target / 2, true);
+    assert_eq!(sender.cycle_current_offset, 0);
+    assert_eq!(sender.pacing_gain, 1.25);
+
+    // Once the bounded 2 * min_rtt cap passes, the cycle still advances cleanly.
+    sender.update_gain_cycle_phase(START + 85 * MS, probe_target / 2, true);
+    assert_eq!(sender.cycle_current_offset, 1);
+    assert_eq!(sender.pacing_gain, PACING_GAIN[1]);
+
+    // During ProbeBw probe-up in recovery under sustained random loss,
+    // recovery_window must allow at least 1.25 * loss_compensation() * BDP.
+    sender.cycle_current_offset = 0;
+    sender.pacing_gain = 1.25;
+    sender.recovery_state = RecoveryState::Conservation;
+    sender.recovery_window = 0;
+    sender.bytes_in_flight = 1200;
+    sender.calculate_recovery_window(1200, 1200);
+    assert!(
+        sender.recovery_window >= probe_target,
+        "recovery_window {} below probe_target {}",
+        sender.recovery_window,
+        probe_target
+    );
 }

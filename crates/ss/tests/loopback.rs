@@ -3,16 +3,15 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use anyhow::{Result, bail, ensure};
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use calibox_ss::{Inbound, PluginOpts, Proxy, UdpOverTcp, outbound, prepare, validate};
+use calibox_ss::{
+    Inbound, PluginOpts, Proxy, Sip003TransportConfig, SsTransport, UdpOverTcp, outbound, prepare,
+    validate,
+};
 use calibox_transport::{
     Flow, Handler, Stream,
     udp::{Association, Datagram},
 };
 use rand::Rng;
-use rustls::{
-    ServerConfig as TlsServerConfig,
-    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
-};
 use serde_json::json;
 use shadowsocks::{
     ProxyClientStream, ProxySocket, ServerConfig,
@@ -28,7 +27,6 @@ use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
     time::timeout,
 };
-use tokio_rustls::TlsAcceptor;
 
 const LOCAL: &str = "127.0.0.1:0";
 const CASES: [(&str, &str, usize); 6] = [
@@ -63,8 +61,7 @@ fn configs(cipher: &str, len: usize) -> (Inbound, Proxy) {
         password: password.clone(),
         udp: true,
         tfo: false,
-        plugin: None,
-        plugin_opts: None,
+        transport: SsTransport::default(),
     };
     let proxy = Proxy {
         server: "127.0.0.1".into(),
@@ -73,8 +70,7 @@ fn configs(cipher: &str, len: usize) -> (Inbound, Proxy) {
         password,
         udp: true,
         tfo: false,
-        plugin: None,
-        plugin_opts: None,
+        transport: SsTransport::default(),
         udp_over_tcp: UdpOverTcp::Disabled,
         udp_over_tcp_version: None,
     };
@@ -144,19 +140,37 @@ fn strict_config() -> Result<()> {
     config["method"] = json!("aes-128-gcm");
     assert!(serde_json::from_value::<Proxy>(config).is_err());
 
-    // Extended options: tfo, plugin, plugin-opts, udp-over-tcp
+    // Extended options: tfo, unified transport (tcp-plug-obfs), udp-over-tcp
     let ss2022_key = key(32);
     let valid_proxy = json!({
         "server": "127.0.0.1",
         "port": 9000,
         "cipher": "2022-blake3-aes-256-gcm",
         "password": ss2022_key,
-        "tfo": true,
-        "plugin": "obfs",
-        "plugin-opts": {"mode": "tls", "host": "example.com"},
+        "enable-tfo": true,
+        "transport": {
+            "type": "tcp-plug-obfs",
+            "config": {"mode": "tls", "host": "example.com"}
+        },
         "udp-over-tcp": {"enabled": true, "version": 2}
     });
     assert!(outbound("ss2022", serde_json::from_value(valid_proxy)?).is_ok());
+
+    let eih_proxy = json!({
+        "server": "127.0.0.1",
+        "port": 9000,
+        "cipher": "2022-blake3-aes-256-gcm",
+        "password": format!("{}:{}", key(32), key(32)),
+    });
+    assert!(outbound("ss2022", serde_json::from_value(eih_proxy)?).is_ok());
+
+    let bad_eih_proxy = json!({
+        "server": "127.0.0.1",
+        "port": 9000,
+        "cipher": "2022-blake3-aes-256-gcm",
+        "password": format!("{}:short", key(32)),
+    });
+    assert!(outbound("ss2022", serde_json::from_value(bad_eih_proxy)?).is_err());
 
     let bad_uot = json!({
         "server": "127.0.0.1",
@@ -167,12 +181,14 @@ fn strict_config() -> Result<()> {
     });
     assert!(outbound("ss2022", serde_json::from_value(bad_uot)?).is_err());
 
-    let opts_without_plugin = json!({
+    // Top-level plugin / plugin-opts are strictly rejected in favor of unified transport.
+    let legacy_plugin = json!({
         "cipher": "aes-128-gcm",
         "password": key(16),
+        "plugin": "obfs",
         "plugin-opts": "obfs=http"
     });
-    assert!(validate("ss", &serde_json::from_value(opts_without_plugin)?).is_err());
+    assert!(serde_json::from_value::<Inbound>(legacy_plugin).is_err());
 
     for (kind, cipher, len) in CASES {
         let (mut inbound, mut proxy) = configs(cipher, len);
@@ -184,11 +200,19 @@ fn strict_config() -> Result<()> {
         for alias in [
             "chacha20-poly1305",
             "AES-128-GCM",
-            "none",
+            "rc4-md5",
             "2022-aes-128-gcm",
         ] {
             inbound.cipher = alias.into();
             assert!(validate(kind, &inbound).is_err());
+        }
+        for raw_ss_only in ["none", "plain"] {
+            inbound.cipher = raw_ss_only.into();
+            if kind == "ss" {
+                validate(kind, &inbound)?;
+            } else {
+                assert!(validate(kind, &inbound).is_err());
+            }
         }
         inbound.cipher = cipher.into();
         inbound.password.clear();
@@ -457,10 +481,10 @@ async fn obfs_http_and_tls() -> Result<()> {
         } else {
             serde_json::from_value(json!({"mode": mode, "host": "example.com"}))?
         };
-        inbound.plugin = Some("obfs".into());
-        inbound.plugin_opts = Some(opts.clone());
-        proxy.plugin = Some("obfs".into());
-        proxy.plugin_opts = Some(opts);
+        inbound.transport = SsTransport::TcpPlugObfs {
+            config: Some(opts.clone()),
+        };
+        proxy.transport = SsTransport::TcpPlugObfs { config: Some(opts) };
         proxy.udp_over_tcp = UdpOverTcp::Bool(true);
         let (_, server) = bind_server("ss2022", inbound, &mut proxy).await?;
         let client = outbound("ss2022", proxy)?;
@@ -517,37 +541,39 @@ async fn v2ray_plugin_ws_and_wss() -> Result<()> {
     let (cert_pem, key_pem) = self_signed_pem("ws.example.test")?;
     for use_tls in [false, true] {
         let (mut inbound, mut proxy) = configs("2022-blake3-aes-256-gcm", 32);
-        inbound.plugin = Some("v2ray-plugin".into());
-        inbound.plugin_opts = Some(serde_json::from_value(if use_tls {
-            json!({
-                "mode": "websocket",
-                "tls": true,
-                "path": "/ss-ws",
-                "certificate": cert_pem,
-                "private-key": key_pem,
-            })
-        } else {
-            json!({
-                "mode": "websocket",
-                "path": "/ss-ws",
-            })
-        })?);
-        proxy.plugin = Some("v2ray-plugin".into());
-        proxy.plugin_opts = Some(serde_json::from_value(if use_tls {
-            json!({
-                "mode": "websocket",
-                "tls": true,
-                "host": "ws.example.test",
-                "path": "/ss-ws",
-                "skip-cert-verify": true,
-            })
-        } else {
-            json!({
-                "mode": "websocket",
-                "host": "ws.example.test",
-                "path": "/ss-ws",
-            })
-        })?);
+        inbound.transport = SsTransport::WsPlugV2ray {
+            config: Some(serde_json::from_value(if use_tls {
+                json!({
+                    "mode": "websocket",
+                    "tls": true,
+                    "path": "/ss-ws",
+                    "certificate": cert_pem,
+                    "private-key": key_pem,
+                })
+            } else {
+                json!({
+                    "mode": "websocket",
+                    "path": "/ss-ws",
+                })
+            })?),
+        };
+        proxy.transport = SsTransport::WsPlugV2ray {
+            config: Some(serde_json::from_value(if use_tls {
+                json!({
+                    "mode": "websocket",
+                    "tls": true,
+                    "host": "ws.example.test",
+                    "path": "/ss-ws",
+                    "skip-cert-verify": true,
+                })
+            } else {
+                json!({
+                    "mode": "websocket",
+                    "host": "ws.example.test",
+                    "path": "/ss-ws",
+                })
+            })?),
+        };
         proxy.udp_over_tcp = UdpOverTcp::Bool(true);
         let (_, server) = bind_server("ss2022", inbound, &mut proxy).await?;
         let client = outbound("ss2022", proxy)?;
@@ -570,68 +596,79 @@ async fn v2ray_plugin_ws_and_wss() -> Result<()> {
 }
 
 #[tokio::test]
-async fn shadow_tls_v2_and_v3() -> Result<()> {
-    let (cert_pem, key_pem) = self_signed_pem("tls.example.test")?;
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())?;
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let tls_cfg = TlsServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)?;
-    let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
-    let hs_listener = TcpListener::bind(LOCAL).await?;
-    let hs_addr = hs_listener.local_addr()?;
+async fn shadow_tls_plugin_is_rejected() -> Result<()> {
+    let (mut inbound, mut proxy) = configs("2022-blake3-aes-256-gcm", 32);
+    let opts: PluginOpts = serde_json::from_value(json!({
+        "version": 3,
+        "password": "stls-test-password",
+        "host": "tls.example.test",
+    }))?;
+    inbound.transport = SsTransport::TcpPlugSip003 {
+        config: Sip003TransportConfig {
+            plugin: "shadow-tls".into(),
+            opts: Some(opts.clone()),
+        },
+    };
+    proxy.transport = SsTransport::TcpPlugSip003 {
+        config: Sip003TransportConfig {
+            plugin: "shadow-tls".into(),
+            opts: Some(opts),
+        },
+    };
+    assert!(validate("ss2022", &inbound).is_err());
+    assert!(outbound("ss2022", proxy).is_err());
+    Ok(())
+}
 
-    let hs_task = tokio::spawn(async move {
-        while let Ok((stream, _)) = hs_listener.accept().await {
-            let acceptor = acceptor.clone();
-            tokio::spawn(async move {
-                let Ok(mut tls) = acceptor.accept(stream).await else {
-                    return;
-                };
-                let mut buf = [0u8; 1024];
-                let _ = tls.read(&mut buf).await;
-            });
-        }
-    });
+#[tokio::test]
+async fn ss2022_concurrent_targets_share_monotonic_server_packet_ids() -> Result<()> {
+    let (inbound, mut proxy) = configs("2022-blake3-aes-256-gcm", 32);
+    let (addr, server) = bind_server("ss2022", inbound.clone(), &mut proxy).await?;
+    let config = ServerConfig::new(addr, &inbound.password, "2022-blake3-aes-256-gcm".parse().unwrap())?;
+    let check = async {
+        let context = Context::new_shared(ServerType::Local);
+        let socket = UdpSocket::bind(LOCAL).await?;
+        socket.connect(addr).await?;
+        let udp = ProxySocket::from_socket(
+            UdpSocketType::Client,
+            context,
+            &config,
+            shadowsocks::net::UdpSocket::from(socket),
+        );
+        let client_session_id: u64 = rand::random();
+        let target_a = Address::SocketAddress("[::1]:9001".parse()?);
+        let target_b = Address::SocketAddress("[::1]:9002".parse()?);
 
-    for version in [2u8, 3u8] {
-        let (mut inbound, mut proxy) = configs("2022-blake3-aes-256-gcm", 32);
-        inbound.plugin = Some("shadow-tls".into());
-        inbound.plugin_opts = Some(serde_json::from_value(json!({
-            "version": version,
-            "password": "stls-test-password",
-            "host": "tls.example.test",
-            "handshake-server": hs_addr.to_string(),
-        }))?);
-        proxy.plugin = Some("shadow-tls".into());
-        proxy.plugin_opts = Some(serde_json::from_value(json!({
-            "version": version,
-            "password": "stls-test-password",
-            "host": "tls.example.test",
-            "skip-cert-verify": true,
-        }))?);
-        proxy.udp_over_tcp = UdpOverTcp::Bool(true);
-        let (_, server) = bind_server("ss2022", inbound, &mut proxy).await?;
-        let client = outbound("ss2022", proxy)?;
-        let check = async {
-            tcp_roundtrip(client.as_ref()).await?;
-            uot_roundtrip(client.as_ref()).await
-        };
-        tokio::select! {
-            biased;
-            result = server => {
-                result?;
-                bail!("unexpected server exit")
-            }
-            result = timeout(Duration::from_secs(5), check) => {
-                result??;
-            }
+        let mut ctrl = UdpSocketControlData::default();
+        ctrl.client_session_id = client_session_id;
+        ctrl.packet_id = 1;
+        udp.send_with_ctrl(&target_a, &ctrl, b"pkt-a").await?;
+        ctrl.packet_id = 2;
+        udp.send_with_ctrl(&target_b, &ctrl, b"pkt-b").await?;
+
+        let mut buf = vec![0; 65536];
+        let mut replies = Vec::new();
+        for _ in 0..2 {
+            let (n, from, _, reply) = udp.recv_with_ctrl(&mut buf).await?;
+            let reply = reply.expect("ss2022 reply control header");
+            assert_eq!(reply.client_session_id, client_session_id);
+            replies.push((from, buf[..n].to_vec(), reply.server_session_id, reply.packet_id));
         }
+
+        assert_eq!(replies[0].2, replies[1].2, "shared server_session_id expected");
+        let mut packet_ids = [replies[0].3, replies[1].3];
+        packet_ids.sort_unstable();
+        assert_eq!(packet_ids, [1, 2], "distinct monotonic server packet IDs expected");
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        result = server => {
+            result?;
+            bail!("unexpected server exit")
+        }
+        result = timeout(Duration::from_secs(5), check) => result??,
     }
-    hs_task.abort();
     Ok(())
 }
 
@@ -696,10 +733,18 @@ while True:
 
     let (mut inbound, mut proxy) = configs("2022-blake3-aes-256-gcm", 32);
     let prog = script_path.to_string_lossy().into_owned();
-    inbound.plugin = Some(prog.clone());
-    inbound.plugin_opts = Some(PluginOpts::String("server".into()));
-    proxy.plugin = Some(prog);
-    proxy.plugin_opts = Some(PluginOpts::String("client".into()));
+    inbound.transport = SsTransport::TcpPlugSip003 {
+        config: Sip003TransportConfig {
+            plugin: prog.clone(),
+            opts: Some(PluginOpts::String("server".into())),
+        },
+    };
+    proxy.transport = SsTransport::TcpPlugSip003 {
+        config: Sip003TransportConfig {
+            plugin: prog,
+            opts: Some(PluginOpts::String("client".into())),
+        },
+    };
 
     let (addr, server) = bind_server("ss2022", inbound, &mut proxy).await?;
     let client = outbound("ss2022", proxy)?;
@@ -854,4 +899,66 @@ async fn tcp_only_and_invalid_targets() -> Result<()> {
         result = server => result,
         result = timeout(Duration::from_secs(5), tcp_roundtrip(client.as_ref())) => result?,
     }
+}
+
+#[tokio::test]
+async fn plugin_opts_reject_unknown_keys_and_enforce_obfs_uri_and_v2ray_host() -> Result<()> {
+    let (mut bad_inbound, mut bad_proxy) = configs("2022-blake3-aes-256-gcm", 32);
+    bad_inbound.transport = SsTransport::TcpPlugObfs {
+        config: Some(serde_json::from_value(json!({"unknown-opt": 1}))?),
+    };
+    assert!(validate("ss2022", &bad_inbound).is_err());
+    bad_proxy.transport = SsTransport::WsPlugV2ray {
+        config: Some(serde_json::from_value(json!({"typo": true}))?),
+    };
+    assert!(outbound("ss2022", bad_proxy).is_err());
+
+    // obfs-uri works end-to-end.
+    let (mut obfs_in, mut obfs_out) = configs("2022-blake3-aes-256-gcm", 32);
+    obfs_in.transport = SsTransport::TcpPlugObfs {
+        config: Some(serde_json::from_value(
+            json!({"mode": "http", "host": "cdn.example", "obfs-uri": "/api/v1"}),
+        )?),
+    };
+    obfs_out.transport = SsTransport::TcpPlugObfs {
+        config: Some(serde_json::from_value(
+            json!({"mode": "http", "host": "cdn.example", "obfs-uri": "/api/v1"}),
+        )?),
+    };
+    let (_, server) = bind_server("ss2022", obfs_in, &mut obfs_out).await?;
+    let client = outbound("ss2022", obfs_out)?;
+    tokio::select! {
+        biased;
+        result = server => {
+            result?;
+            bail!("unexpected server exit");
+        }
+        result = timeout(Duration::from_secs(5), tcp_roundtrip(client.as_ref())) => result??,
+    }
+
+    // ws-plug-v2ray server validates Host header when configured.
+    let (mut v2_in, mut v2_out) = configs("2022-blake3-aes-256-gcm", 32);
+    v2_in.transport = SsTransport::WsPlugV2ray {
+        config: Some(serde_json::from_value(
+            json!({"mode": "websocket", "host": "expected.example", "path": "/ws"}),
+        )?),
+    };
+    v2_out.transport = SsTransport::WsPlugV2ray {
+        config: Some(serde_json::from_value(
+            json!({"mode": "websocket", "host": "wrong.example", "path": "/ws"}),
+        )?),
+    };
+    let (_, v2_server) = bind_server("ss2022", v2_in, &mut v2_out).await?;
+    let v2_client = outbound("ss2022", v2_out)?;
+    tokio::select! {
+        biased;
+        result = v2_server => {
+            result?;
+            bail!("unexpected server exit");
+        }
+        result = timeout(Duration::from_secs(5), tcp_roundtrip(v2_client.as_ref())) => {
+            assert!(result?.is_err());
+        }
+    }
+    Ok(())
 }

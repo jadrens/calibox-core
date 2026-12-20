@@ -19,20 +19,30 @@ pub struct Direct<'a> {
 pub struct Pipe {
     read: OwnedFd,
     write: OwnedFd,
+    chunk_size: usize,
 }
 
 impl Pipe {
     pub fn new() -> io::Result<Self> {
+        Self::with_capacity(65536)
+    }
+
+    pub fn with_capacity(capacity_bytes: usize) -> io::Result<Self> {
         let mut fds = [-1; 2];
         // SAFETY: pipe2 initializes two separate descriptors on success.
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } < 0 {
             return Err(io::Error::last_os_error());
         }
+        // Best-effort pipe buffer resize; ignore EPERM/EINVAL when exceeding pipe-max-size.
+        let cap = capacity_bytes.clamp(4096, i32::MAX as usize) as libc::c_int;
+        // SAFETY: fds[1] is a valid newly opened pipe descriptor.
+        let _ = unsafe { libc::fcntl(fds[1], libc::F_SETPIPE_SZ, cap) };
         // SAFETY: each newly created descriptor gets exactly one owner.
         Ok(unsafe {
             Self {
                 read: OwnedFd::from_raw_fd(fds[0]),
                 write: OwnedFd::from_raw_fd(fds[1]),
+                chunk_size: capacity_bytes.max(4096),
             }
         })
     }
@@ -46,10 +56,12 @@ impl Pipe {
     ) -> io::Result<()> {
         loop {
             let mut pending = from
-                .async_io(Interest::READABLE, || transfer(from, &self.write, 65536))
+                .async_io(Interest::READABLE, || {
+                    transfer(from, &self.write, self.chunk_size)
+                })
                 .await?;
             if pending == 0 {
-                return socket2::SockRef::from(to).shutdown(std::net::Shutdown::Write);
+                return shutdown_write(to);
             }
             while pending > 0 {
                 let n = to
@@ -68,7 +80,11 @@ impl Pipe {
 
 /// Half-close the write side of a TCP socket while sharing `&TcpStream`.
 pub fn shutdown_write(socket: &TcpStream) -> io::Result<()> {
-    socket2::SockRef::from(socket).shutdown(std::net::Shutdown::Write)
+    match socket2::SockRef::from(socket).shutdown(std::net::Shutdown::Write) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotConnected => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 fn transfer(from: &impl AsRawFd, to: &impl AsRawFd, len: usize) -> io::Result<usize> {

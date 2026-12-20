@@ -42,11 +42,53 @@ struct Mock {
 impl Control for Mock {
     fn configs(&self) -> Value {
         json!({"mode":"rule","mixed-port":7890,"secret":String::new(),
+               "persist-runtime-config":true,"persisted-overrides-count":2,
                "dns": {
-                   "nameserver":["https://dns.example.test/private?ca=local.pem", "system", "tls://[::1]:853?sni=dns.test", "invalid"],
-                   "default-nameserver":["127.0.0.1:5353", "::1", null]
+                   "ns":["https://dns.example.test/private?ca=local.pem", "system", "tls://[::1]:853?sni=dns.test", "invalid"],
+                   "core-ns":["127.0.0.1:5353", "::1", null],
+                   "proxy-ns":["https://dns.example.test/proxy?sni=dns.test", "1.1.1.1"],
+                   "update-ns":["tls://223.5.5.5:853", null]
                },
                "authentication":[],"tun":{"enable":true,"private-key":null}})
+    }
+
+    fn config_overrides(&self) -> Result<Value, ControlError> {
+        Ok(json!({
+            "persist_enabled": true,
+            "yaml_default": false,
+            "count": 2,
+            "items": [
+                {
+                    "key": "mode",
+                    "category": "general",
+                    "value": "global",
+                    "base_value": "rule",
+                    "active": true,
+                    "updated_at": 1700000000
+                },
+                {
+                    "key": "dns.ns",
+                    "category": "dns",
+                    "value": ["https://dns.example.test/secret-token?ca=local.pem", "1.1.1.1"],
+                    "base_value": ["https://base.example.test/private?foo=1"],
+                    "active": true,
+                    "updated_at": 1700000001
+                }
+            ]
+        }))
+    }
+
+    fn delete_config_override(&self, key: Option<&str>) -> Result<Value, ControlError> {
+        match key {
+            Some("unknown") => Err(ControlError::Invalid),
+            Some("missing") => Err(ControlError::NotFound),
+            _ => Ok(json!({
+                "persist_enabled": true,
+                "yaml_default": false,
+                "count": 0,
+                "items": []
+            })),
+        }
     }
 
     fn proxies(&self) -> Value {
@@ -219,13 +261,35 @@ async fn public_local_requests_and_browser_origin_guard() {
 #[tokio::test]
 async fn snapshots_follow_clash_envelopes_and_encoded_names() {
     let s = Server::start(true).await;
-    assert!(s.get("/version").await["version"].is_string());
+    let ver = s.get("/version").await;
+    assert!(ver["version"].is_string());
+    assert_eq!(ver["meta"], json!(true));
+
+    let preflight = s
+        .request(Method::OPTIONS, "/version")
+        .header("Origin", "https://board.example")
+        .header("Access-Control-Request-Method", "GET")
+        .header("Access-Control-Request-Private-Network", "true")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        preflight
+            .headers()
+            .get("access-control-allow-private-network")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
     assert_eq!(
         s.get("/configs").await,
         json!({"mode":"rule","mixed-port":7890,"tun":{"enable":true},
+            "persist-runtime-config": true,
+            "persisted-overrides-count": 2,
             "dns": {
-                "nameserver":["https://dns.example.test", "system", "tls://[::1]:853"],
-                "default-nameserver":["127.0.0.1:5353", "::1"]
+                "ns":["https://dns.example.test", "system", "tls://[::1]:853"],
+                "core-ns":["127.0.0.1:5353", "::1"],
+                "proxy-ns":["https://dns.example.test", "1.1.1.1"],
+                "update-ns":["tls://223.5.5.5:853"]
             }
         })
     );
@@ -509,4 +573,62 @@ async fn static_ui_routes_serve_dashboard_without_rest_token_and_block_escapes()
         .await
         .unwrap();
     assert_eq!(auth.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn config_overrides_endpoints_sanitize_nameservers_and_map_errors() {
+    let s = Server::start(true).await;
+
+    let cfgs = s.get("/configs").await;
+    assert_eq!(cfgs["persist-runtime-config"], json!(true));
+    assert_eq!(cfgs["persisted-overrides-count"], json!(2));
+
+    let overrides = s.get("/configs/overrides").await;
+    assert_eq!(overrides["persist_enabled"], json!(true));
+    assert_eq!(overrides["count"], json!(2));
+    let items = overrides["items"].as_array().unwrap();
+    assert_eq!(items[0]["key"], json!("mode"));
+    assert_eq!(items[1]["key"], json!("dns.ns"));
+    assert_eq!(
+        items[1]["value"],
+        json!(["https://dns.example.test", "1.1.1.1"])
+    );
+    assert_eq!(
+        items[1]["base_value"],
+        json!(["https://base.example.test"])
+    );
+
+    let bad = s
+        .request(Method::DELETE, "/configs/overrides/unknown")
+        .bearer_auth(&s.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    let missing = s
+        .request(Method::DELETE, "/configs/overrides/missing")
+        .bearer_auth(&s.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    let deleted = s
+        .request(Method::DELETE, "/configs/overrides/dns.ns")
+        .bearer_auth(&s.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), StatusCode::OK);
+    assert_eq!(deleted.json::<Value>().await.unwrap()["count"], json!(0));
+
+    let cleared = s
+        .request(Method::DELETE, "/configs/overrides")
+        .bearer_auth(&s.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cleared.status(), StatusCode::OK);
+    assert_eq!(cleared.json::<Value>().await.unwrap()["count"], json!(0));
 }

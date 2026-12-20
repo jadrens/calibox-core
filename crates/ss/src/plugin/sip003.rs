@@ -14,10 +14,18 @@ use tokio::{
 
 const STARTUP_WAIT: Duration = Duration::from_secs(3);
 
+struct RespawnConfig {
+    program: String,
+    remote_host: String,
+    remote_port: u16,
+    opts: Option<String>,
+}
+
 /// Running SIP003 external plugin process. Killed automatically on drop.
 pub(crate) struct Sip003Process {
     local_addr: SocketAddr,
     child: Mutex<Option<Child>>,
+    respawn: Option<RespawnConfig>,
 }
 
 impl Drop for Sip003Process {
@@ -43,6 +51,12 @@ impl Sip003Process {
         Ok(Self {
             local_addr,
             child: Mutex::new(Some(child)),
+            respawn: Some(RespawnConfig {
+                program: program.to_owned(),
+                remote_host: remote_host.to_owned(),
+                remote_port,
+                opts: opts.map(str::to_owned),
+            }),
         })
     }
 
@@ -63,16 +77,51 @@ impl Sip003Process {
         Ok(Self {
             local_addr,
             child: Mutex::new(Some(child)),
+            respawn: None,
         })
     }
 
+    fn respawn_if_exited(&self) -> Result<Option<std::process::ExitStatus>> {
+        let Ok(mut guard) = self.child.lock() else {
+            return Ok(None);
+        };
+        let exited = match guard.as_mut() {
+            Some(child) => child.try_wait().ok().flatten(),
+            None => None,
+        };
+        if let Some(status) = exited {
+            if let Some(cfg) = &self.respawn {
+                tracing::warn!(
+                    program = %cfg.program,
+                    %status,
+                    "SIP003 client plugin exited, respawning"
+                );
+                let fresh = spawn_process(
+                    &cfg.program,
+                    &cfg.remote_host,
+                    cfg.remote_port,
+                    self.local_addr,
+                    cfg.opts.as_deref(),
+                )?;
+                *guard = Some(fresh);
+                return Ok(Some(status));
+            }
+            return Err(anyhow!("SIP003 plugin exited prematurely with {status}"));
+        }
+        Ok(None)
+    }
+
     pub(crate) async fn connect_local(&self) -> Result<TcpStream> {
+        let mut respawned = self.respawn_if_exited()?.is_some();
         let deadline = Instant::now() + STARTUP_WAIT;
         loop {
             match TcpStream::connect(self.local_addr).await {
                 Ok(stream) => return Ok(stream),
                 Err(err) => {
-                    if let Ok(mut guard) = self.child.lock()
+                    if !respawned && self.respawn_if_exited()?.is_some() {
+                        respawned = true;
+                    } else if respawned
+                        && let Ok(mut guard) = self.child.lock()
                         && let Some(child) = guard.as_mut()
                         && let Ok(Some(status)) = child.try_wait()
                     {

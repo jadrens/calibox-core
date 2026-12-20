@@ -102,6 +102,7 @@ impl Connection {
             offset: 0,
             closed: false,
             raw,
+            read_scratch: vec![0u8; 16384],
             direct: false,
             switch: Arc::default(),
         })
@@ -117,13 +118,14 @@ pub struct Transport {
     // Undecrypted bytes. The codec only ever receives one complete record, so a
     // Vision direct switch can hand everything after that record to the reader.
     raw: BytesMut,
+    read_scratch: Vec<u8>,
     direct: bool,
     switch: Arc<Switch>,
 }
 
 impl Transport {
     /// Independent Tokio registration for the writer after Vision switches to raw TCP.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn duplicate_socket(&self) -> io::Result<TcpStream> {
         use std::os::fd::AsFd;
         let socket = (&*self.socket as &dyn std::any::Any)
@@ -137,13 +139,18 @@ impl Transport {
         self.switch.clone()
     }
     fn fill(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let mut data = [0; 8192];
-        let mut input = ReadBuf::new(&mut data);
-        ready!(Pin::new(&mut self.socket).poll_read(cx, &mut input))?;
+        let Self {
+            socket,
+            raw,
+            read_scratch,
+            ..
+        } = self;
+        let mut input = ReadBuf::new(read_scratch);
+        ready!(Pin::new(socket).poll_read(cx, &mut input))?;
         if input.filled().is_empty() {
             return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
         }
-        self.raw.extend_from_slice(input.filled());
+        raw.extend_from_slice(input.filled());
         Poll::Ready(Ok(()))
     }
     fn drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

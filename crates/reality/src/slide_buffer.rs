@@ -88,15 +88,36 @@ impl SlideBuffer {
     /// Extend the buffer with data from a slice.
     ///
     /// # Panics
-    /// Panics in debug mode if there isn't enough capacity.
+    /// Panics if there isn't enough capacity.
     #[inline]
     pub fn extend_from_slice(&mut self, data: &[u8]) {
-        debug_assert!(
+        assert!(
             self.remaining_capacity() >= data.len(),
             "SlideBuffer overflow: need {} bytes, have {}",
             data.len(),
             self.remaining_capacity()
         );
+        let end = self.end;
+        self.data[end..end + data.len()].copy_from_slice(data);
+        self.end += data.len();
+    }
+
+    /// Extend the buffer with data from a slice, compacting and growing storage if needed.
+    #[inline]
+    pub fn extend_from_slice_growing(&mut self, data: &[u8]) {
+        if self.remaining_capacity() < data.len() {
+            self.compact();
+        }
+        if self.remaining_capacity() < data.len() {
+            let current_len = self.len();
+            let needed = current_len.saturating_add(data.len());
+            let new_cap = self.data.len().saturating_mul(2).max(needed);
+            let mut new_data = allocate_vec(new_cap).into_boxed_slice();
+            new_data[..current_len].copy_from_slice(self.as_slice());
+            self.data = new_data;
+            self.start = 0;
+            self.end = current_len;
+        }
         let end = self.end;
         self.data[end..end + data.len()].copy_from_slice(data);
         self.end += data.len();

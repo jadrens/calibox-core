@@ -49,18 +49,19 @@ async fn run_controller(
 | 请求 | 响应 |
 | --- | --- |
 | `GET /`、`GET /version` | Clash 问候语、版本对象（使用本 crate 版本，premium 和 meta 均为 false） |
-| `GET /configs`、`PATCH /configs` | 读取配置、原子更新 `mode`、`find-process-mode` 和布尔值 `sniffing` 的任意非空组合。`dns.nameserver`、`dns.default-nameserver` 和 `dns.proxy-server-nameserver` 只显示地址，URL 省略路径、查询参数和片段 |
+| `GET /configs`、`PATCH /configs` | 读取配置（含 `persist-runtime-config` 与 `persisted-overrides-count`）、原子更新 `mode`、`log-level`、`find-process-mode`、`sniffing`、`unified-delay`、`persist-runtime-config`、`stats.*`、`tun.*` 和 `dns.*` 的任意非空组合。`dns.ns`、`dns.core-ns`、`dns.proxy-ns` 和 `dns.update-ns` 只显示地址，URL 省略路径、查询参数和片段 |
+| `GET /configs/overrides`、`DELETE /configs/overrides`、`DELETE /configs/overrides/{key}` | 查看 `data-dir/config.db` 中已持久化的运行时覆盖项（含 `key`、`category`、`value`、`base_value`、`updated_at`）、一键清空全部覆盖项或按点分键名（如 `mode`、`tun.mtu`、`dns.ipv6`）删除单项并热恢复到启动配置基线 |
 | `GET /proxies`、`GET /proxies/{name}` | `{"proxies":{...}}`、单个节点或组对象 |
 | `GET /group` | `{"proxies":[...]}`，只列可见策略组 |
 | `GET /dialers`、`GET /dialers/{name}` | `{"dialers":{"出站名":{...}}}` 或单个出站的拨号选择对象 |
 | `PUT /dialers/{name}`、`DELETE /dialers/{name}` | 发送 `{"name":"组名或授权成员"}` 覆盖上游，DELETE 恢复默认值 |
-| `PUT /proxies/{name}` | 用 `{"name":"DIRECT"}` 选择成员。路径段按 UTF-8 百分号编码，斜杠编码为 `%2F` |
+| `PUT /proxies/{name}` | 用 `{"name":"DIRECT"}` 选择成员（组不存在返回 404，成员无效返回 400）。路径段按 UTF-8 百分号编码，斜杠编码为 `%2F` |
 | `GET /users` | 全局用户公开统计、额度、活动会话数 |
-| `GET /proxies/{name}/delay`、`GET /group/{name}/delay` | `url` 必填，`timeout` 默认 5000 ms，范围 1–60000，`expected` 可指定状态码或区间。保留最近十次 history，失败记 0 |
-| `GET /logs`、`GET /memory` | HTTP 流或 WebSocket。日志支持 level 过滤，内存提供 inuse 和 oslimit |
+| `GET /proxies/{name}/delay`、`GET /group/{name}/delay` | `url` 必填，`timeout` 默认 5000 ms，范围 1–60000，`expected` 可指定状态码或区间。保留最近十次 history，失败记 0；测组时同步写入解析后的叶节点 |
+| `GET /logs`、`GET /memory` | HTTP 流或 WebSocket。日志支持 `level` 过滤（省略时默认取当前运行态 `log-level`），内存提供 `inuse` 和 `oslimit` |
 | `GET /dns/query?name=localhost&type=A`、`POST /cache/dns/flush` | 查询内置解析器、清普通解析和引导缓存，保留 Fake-IP 租约 |
-| `PUT /configs`、`POST /restart` | 加载配置、进程内重启 |
-| `POST /upgrade`、`POST /upgrade/geo`、`POST /upgrade/ui` | 从启动时指定的更新源下载并校验，缺少对应更新源时返回 501 |
+| `PUT /configs`、`POST /restart` | 加载配置、进程内重启（响应附带 `Connection: close`） |
+| `POST /upgrade`、`POST /upgrade/geo`、`POST /upgrade/ui` | 从启动时指定的更新源下载并校验，缺少对应更新源时返回 501（响应附带 `Connection: close`） |
 | `GET /rules` | `{"rules":[...]}` |
 | `GET /connections` | HTTP 返回一次快照，WebSocket 持续推送。`metadata.host` 为出站目标，`metadata.sniffHost` 为嗅探域名，未命中时为空字符串 |
 | `DELETE /connections`、`DELETE /connections/{id}` | 关闭全部或单条连接 |
@@ -91,7 +92,7 @@ async fn run_controller(
 ### 鉴权
 
 - 设置非空密钥时，HTTP 请求使用 `Authorization: Bearer <token>`。WebSocket 握手也支持 URL 编码的 `?token=`，同时提供时优先校验请求头。CORS 预检由中间件处理。反向代理应省略查询串日志。
-- `None` 或空串关闭密钥校验。此时带 Origin 的请求仅接受 localhost、127.0.0.1 和 [::1] 来源。无 Origin 的客户端可直接访问，建议使用回环监听地址。
+- `None` 或空串关闭密钥校验。此时带 `Origin` 的请求仅接受 `localhost`、`127.0.0.1` 和 `[::1]` 来源（允许回环跨端口的 `Sec-Fetch-Site: cross-site`）。无 `Origin` 的请求仅在省略 `Sec-Fetch-Site` 或其值为 `same-origin`、`none` 时放行，建议使用回环监听地址。
 - 本服务使用 HTTP/WS，启用 HTTPS/WSS 时由前置代理终止 TLS 并传递 Upgrade 头。
 
 ## 调试与范围

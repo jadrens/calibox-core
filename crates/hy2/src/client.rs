@@ -1,20 +1,23 @@
 use std::{
     net::SocketAddr,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering as AtomicOrdering},
+    },
     task::{Context as TaskContext, Poll},
     time::Duration,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use calibox_transport::{Flow, Handler, Stream};
 use http::HeaderValue;
 use quinn::{AsyncUdpSocket, Connection, Endpoint, Runtime};
 use tokio::{
     io::{AsyncRead, ReadBuf, join},
-    sync::{Mutex, watch},
-    task::JoinSet,
+    sync::watch,
+    task::{JoinHandle, JoinSet},
     time::{sleep, timeout},
 };
 
@@ -29,10 +32,32 @@ use crate::{
 /// HTTP/3 `H3_NO_ERROR` and `H3_GENERAL_PROTOCOL_ERROR`, as the reference closes.
 const NO_ERROR: u32 = 0x100;
 pub(crate) const PROTOCOL_ERROR: u32 = 0x101;
+/// Bounded timeout for the detached single-flight session dial + auth task.
+const CONNECT_TIMEOUT: Duration = TIMEOUT.saturating_mul(2);
+/// Consecutive stream-establishment failures before a Ready session is evicted as a zombie.
+const ZOMBIE_FAILURE_THRESHOLD: u32 = 2;
 
-pub struct Outbound {
+type DialResult = std::result::Result<Arc<Session>, Arc<str>>;
+
+enum SessionSlot {
+    Idle,
+    Connecting {
+        id: u64,
+        rx: watch::Receiver<Option<DialResult>>,
+        task: JoinHandle<()>,
+    },
+    Ready(Arc<Session>),
+}
+
+struct SlotState {
+    next_id: u64,
+    slot: SessionSlot,
+}
+
+struct DialConfig {
     resolver: Option<Arc<calibox_transport::net::HostResolver>>,
     dialer: Option<calibox_transport::Dialer>,
+    bind: calibox_transport::net::BindOptions,
     server: String,
     port: u16,
     sni: String,
@@ -45,12 +70,28 @@ pub struct Outbound {
     obfs: Option<Salamander>,
     hop: Option<(Ports, Duration)>,
     tls: quinn::ClientConfig,
-    session: Mutex<Option<Arc<Session>>>,
+}
+
+pub struct Outbound {
+    config: Arc<DialConfig>,
+    slot: Arc<std::sync::Mutex<SlotState>>,
+}
+
+impl Drop for Outbound {
+    fn drop(&mut self) {
+        let mut guard = self.slot.lock().unwrap();
+        if let SessionSlot::Connecting { task, .. } =
+            std::mem::replace(&mut guard.slot, SessionSlot::Idle)
+        {
+            task.abort();
+        }
+    }
 }
 
 pub(crate) struct Session {
     pub(crate) conn: Connection,
     pub(crate) state: watch::Receiver<State>,
+    consecutive_failures: AtomicU32,
 }
 
 #[derive(Clone)]
@@ -87,9 +128,39 @@ impl Session {
         }
     }
 
-    fn usable(&self) -> bool {
-        self.conn.close_reason().is_none() && !matches!(*self.state.borrow(), State::Failed(_))
+    fn record_success(&self) {
+        self.consecutive_failures.store(0, AtomicOrdering::Relaxed);
     }
+
+    fn record_failure(&self) -> u32 {
+        self.consecutive_failures
+            .fetch_add(1, AtomicOrdering::Relaxed)
+            .saturating_add(1)
+    }
+
+    fn usable(&self) -> bool {
+        self.conn.close_reason().is_none()
+            && !matches!(*self.state.borrow(), State::Failed(_))
+            && self.consecutive_failures.load(AtomicOrdering::Relaxed) < ZOMBIE_FAILURE_THRESHOLD
+    }
+}
+
+fn is_connection_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.is::<quinn::ConnectionError>()
+            || matches!(
+                cause.downcast_ref::<quinn::WriteError>(),
+                Some(quinn::WriteError::ConnectionLost(_))
+            )
+            || matches!(
+                cause.downcast_ref::<quinn::ReadError>(),
+                Some(quinn::ReadError::ConnectionLost(_))
+            )
+            || matches!(
+                cause.downcast_ref::<quinn::SendDatagramError>(),
+                Some(quinn::SendDatagramError::ConnectionLost(_))
+            )
+    })
 }
 
 impl Drop for Session {
@@ -104,7 +175,11 @@ impl Outbound {
             !config.server.is_empty() && config.port != 0,
             "invalid HY2 server address"
         );
-        ensure!(config.version.unwrap_or(2) == 2, "expected HY2 version 2");
+        let use_simd = config.salamander_simd.unwrap_or(true);
+        let obfs = config
+            .obfs()
+            .map(|o| o.salamander_with_simd(use_simd))
+            .transpose()?;
         let tls = tls::client(&config)?;
         let hop = match &config.ports {
             Some(spec) => {
@@ -124,10 +199,11 @@ impl Outbound {
             tracing::warn!(
                 server = %config.server,
                 pinned = config.pin_sha256.is_some(),
-                "HY2 skip-cert-verify: the server certificate chain and name are not verified"
+                "HY2 disable-cert-verify: the server certificate chain and name are not verified"
             );
         }
-        if config.quic.idle_timeout_overridden(config.enable_zero_rtt) {
+        let chrome_suppressed = config.chrome_suppressed();
+        if config.quic.idle_timeout_overridden(chrome_suppressed) {
             tracing::warn!(
                 server = %config.server,
                 "HY2 max-idle-timeout is replaced by Chrome Parrot's 30 seconds"
@@ -135,33 +211,36 @@ impl Outbound {
         }
         if config
             .quic
-            .keep_alive_exceeds_chrome_idle(config.enable_zero_rtt)
+            .keep_alive_exceeds_chrome_idle(chrome_suppressed)
         {
             tracing::warn!(
                 server = %config.server,
                 "HY2 keep-alive-period >= 30s will not prevent Chrome Parrot's 30s idle timeout"
             );
         }
+        let chrome = config.chrome_enabled();
         Ok(Self {
-            tls,
-            sni: config.sni.unwrap_or_else(|| config.server.clone()),
-            server: config.server,
-            port: config.port,
-            password: auth::credential(&config.password)?,
-            udp: config.udp,
-            early: config.enable_zero_rtt,
-            brutal: config.quic.brutal()?,
-            tuning: config.quic.tuning(true, config.enable_zero_rtt)?,
-            chrome: config.quic.chrome(config.enable_zero_rtt),
-            obfs: config
-                .obfs
-                .as_ref()
-                .map(obfs::Obfs::salamander)
-                .transpose()?,
-            hop,
-            session: Mutex::new(None),
-            dialer: None,
-            resolver: None,
+            config: Arc::new(DialConfig {
+                tls,
+                sni: config.sni.unwrap_or_else(|| config.server.clone()),
+                server: config.server,
+                port: config.port,
+                password: auth::credential(&config.password)?,
+                udp: config.udp,
+                early: config.enable_zero_rtt,
+                brutal: config.quic.brutal()?,
+                tuning: config.quic.tuning(true, chrome_suppressed)?,
+                chrome,
+                obfs,
+                hop,
+                dialer: None,
+                resolver: None,
+                bind: calibox_transport::net::BindOptions::default(),
+            }),
+            slot: Arc::new(std::sync::Mutex::new(SlotState {
+                next_id: 0,
+                slot: SessionSlot::Idle,
+            })),
         })
     }
 
@@ -169,19 +248,144 @@ impl Outbound {
         mut self,
         resolver: Option<Arc<calibox_transport::net::HostResolver>>,
     ) -> Self {
-        self.resolver = resolver;
+        Arc::get_mut(&mut self.config)
+            .expect("HY2 outbound config exclusively owned")
+            .resolver = resolver;
+        self
+    }
+
+    pub fn with_bind(mut self, bind: calibox_transport::net::BindOptions) -> Self {
+        Arc::get_mut(&mut self.config)
+            .expect("HY2 outbound config exclusively owned")
+            .bind = bind;
         self
     }
 
     pub fn with_dialer(mut self, dialer: Option<calibox_transport::Dialer>) -> Result<Self> {
         ensure!(
-            dialer.is_none() || self.hop.is_none(),
+            dialer.is_none() || self.config.hop.is_none(),
             "HY2 port hopping needs a direct UDP socket"
         );
-        self.dialer = dialer;
+        Arc::get_mut(&mut self.config)
+            .expect("HY2 outbound config exclusively owned")
+            .dialer = dialer;
         Ok(self)
     }
 
+    fn evict_session(&self, target: &Arc<Session>) {
+        // Detach from the slot so new requests dial a fresh session, while
+        // letting existing healthy streams and UDP associations finish
+        // naturally. `Session::drop` closes `conn` once the last holder drops.
+        let mut guard = self.slot.lock().unwrap();
+        if matches!(&guard.slot, SessionSlot::Ready(current) if Arc::ptr_eq(current, target)) {
+            guard.slot = SessionSlot::Idle;
+        }
+    }
+
+    /// Immediately evict and close any pooled or in-flight QUIC session when the physical
+    /// network changes or wakes from sleep so blocked streams fail fast and reconnect cleanly.
+    pub fn invalidate_session(&self) {
+        let displaced = {
+            let mut guard = self.slot.lock().unwrap();
+            std::mem::replace(&mut guard.slot, SessionSlot::Idle)
+        };
+        match displaced {
+            SessionSlot::Idle => {}
+            SessionSlot::Connecting { task, .. } => {
+                task.abort();
+            }
+            SessionSlot::Ready(session) => {
+                session.conn.close(NO_ERROR.into(), b"network changed");
+            }
+        }
+    }
+
+    fn handle_session_error(&self, session: &Arc<Session>, err: &anyhow::Error) {
+        if err.downcast_ref::<wire::RejectedError>().is_some() {
+            // A clean server refusal proves the QUIC session is alive.
+            session.record_success();
+            return;
+        }
+        let failures = session.record_failure();
+        if failures >= ZOMBIE_FAILURE_THRESHOLD
+            || is_connection_error(err)
+            || !session.usable()
+        {
+            tracing::debug!(failures, %err, "evicting unresponsive HY2 session");
+            self.evict_session(session);
+        }
+    }
+
+    fn handle_session_timeout(&self, session: &Arc<Session>) {
+        let failures = session.record_failure();
+        if failures >= ZOMBIE_FAILURE_THRESHOLD || !session.usable() {
+            tracing::debug!(failures, "evicting timed-out HY2 session");
+            self.evict_session(session);
+        }
+    }
+
+    async fn session(&self) -> Result<(Arc<Session>, bool)> {
+        let mut rx = {
+            let mut guard = self.slot.lock().unwrap();
+            match &guard.slot {
+                SessionSlot::Ready(session) if session.usable() => {
+                    return Ok((session.clone(), true));
+                }
+                SessionSlot::Connecting { rx, task, .. }
+                    if !task.is_finished() || rx.borrow().is_some() =>
+                {
+                    rx.clone()
+                }
+                _ => {
+                    guard.next_id = guard.next_id.wrapping_add(1);
+                    let attempt_id = guard.next_id;
+                    let (tx, rx) = watch::channel(None);
+                    let config = self.config.clone();
+                    let slot = self.slot.clone();
+                    let task = tokio::spawn(async move {
+                        let outcome: DialResult =
+                            match timeout(CONNECT_TIMEOUT, config.establish()).await {
+                                Ok(Ok(session)) => Ok(session),
+                                Ok(Err(err)) => Err(format!("{err:#}").into()),
+                                Err(_) => Err("HY2 connect timeout".into()),
+                            };
+                        {
+                            let mut guard = slot.lock().unwrap();
+                            if matches!(
+                                &guard.slot,
+                                SessionSlot::Connecting { id, .. } if *id == attempt_id
+                            ) {
+                                guard.slot = match &outcome {
+                                    Ok(session) => SessionSlot::Ready(session.clone()),
+                                    Err(_) => SessionSlot::Idle,
+                                };
+                            }
+                        }
+                        let _ = tx.send(Some(outcome));
+                    });
+                    guard.slot = SessionSlot::Connecting {
+                        id: attempt_id,
+                        rx: rx.clone(),
+                        task,
+                    };
+                    rx
+                }
+            }
+        };
+        let result = rx
+            .wait_for(|v| v.is_some())
+            .await
+            .map_err(|_| anyhow::anyhow!("HY2 session dial cancelled"))?
+            .clone()
+            .expect("waited for dial result");
+        match result {
+            Ok(session) => Ok((session, false)),
+            Err(error) => anyhow::bail!("{error}"),
+        }
+    }
+}
+
+impl DialConfig {
     async fn dial(&self) -> Result<(Connection, Option<quinn::ZeroRttAccepted>)> {
         // The abstract socket uses a stable peer label. The dialer receives the
         // original domain, so it can resolve it on the far side of the tunnel.
@@ -197,8 +401,14 @@ impl Outbound {
                 Some(crate::tunnel::Tunnel::new(remote, association)),
             )]
         } else {
-            calibox_transport::net::resolve_host(&self.server, self.port, self.resolver.as_deref())
-                .await?
+            let addresses = calibox_transport::net::resolve_host(
+                &self.server,
+                self.port,
+                self.resolver.as_deref(),
+            )
+            .await?;
+            self.bind
+                .filter_addresses(&addresses)?
                 .into_iter()
                 .map(|remote| (remote, None))
                 .collect()
@@ -211,25 +421,29 @@ impl Outbound {
             let sni = self.sni.clone();
             let obfs = self.obfs.clone();
             let hop = self.hop.clone();
+            let bind_opts = self.bind.clone();
             attempts.spawn(async move {
                 if i > 0 {
                     sleep(Duration::from_millis(250 * i as u64)).await;
                 }
-                let bind = if remote.is_ipv4() {
-                    SocketAddr::from(([0; 4], 0))
-                } else {
-                    SocketAddr::from(([0; 16], 0))
-                };
+                let is_v4 = remote.is_ipv4();
                 let runtime = Arc::new(quinn::TokioRuntime);
                 let mut socket: Arc<dyn AsyncUdpSocket> = match tunnel {
                     Some(tunnel) => Arc::new(tunnel),
-                    None => runtime.wrap_udp_socket(calibox_transport::net::udp_socket(bind)?)?,
+                    None => {
+                        let raw = calibox_transport::net::udp_socket_with_bind(is_v4, &bind_opts)?;
+                        calibox_transport::net::tune_udp_socket(&raw, 7 * 1024 * 1024);
+                        runtime.wrap_udp_socket(raw)?
+                    }
                 };
                 if let Some((ports, interval)) = hop {
                     let factory_runtime = runtime.clone();
+                    let hop_bind = bind_opts.clone();
                     let make_socket =
                         Arc::new(move || -> std::io::Result<Arc<dyn AsyncUdpSocket>> {
-                            let raw = calibox_transport::net::udp_socket(bind)?;
+                            let raw =
+                                calibox_transport::net::udp_socket_with_bind(is_v4, &hop_bind)?;
+                            calibox_transport::net::tune_udp_socket(&raw, 7 * 1024 * 1024);
                             factory_runtime.wrap_udp_socket(raw)
                         });
                     socket = Arc::new(hop::Client::new(
@@ -286,11 +500,7 @@ impl Outbound {
         }
     }
 
-    async fn session(&self) -> Result<Arc<Session>> {
-        let mut cached = self.session.lock().await;
-        if let Some(session) = cached.as_ref().filter(|s| s.usable()) {
-            return Ok(session.clone());
-        }
+    async fn establish(&self) -> Result<Arc<Session>> {
         let (conn, early) = self.dial().await?;
         let state = if let Some(accepted) = early {
             // The request is queued before any stream of user data, in the
@@ -312,9 +522,11 @@ impl Outbound {
             let live = self.live(&conn, sender, udp, false);
             watch::channel(State::Ready(Arc::new(live))).1
         };
-        let session = Arc::new(Session { conn, state });
-        *cached = Some(session.clone());
-        Ok(session)
+        Ok(Arc::new(Session {
+            conn,
+            state,
+            consecutive_failures: AtomicU32::new(0),
+        }))
     }
 }
 
@@ -381,45 +593,126 @@ impl AsyncRead for Reader {
 impl Handler for Outbound {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
         let address = wire::target(&flow)?;
-        timeout(TIMEOUT, async {
-            let mut session = self.session().await?;
-            if matches!(*session.state.borrow(), State::Early) {
-                match early::open(&session, &address).await? {
-                    early::Opened::Stream(stream) => return Ok(Box::new(stream) as Stream),
-                    early::Opened::Rejected => {}
-                    early::Opened::Displaced => session = self.session().await?,
+        for attempt in 0..2 {
+            let mut active: Option<(Arc<Session>, bool)> = None;
+            // Leave headroom above the server's dial TIMEOUT so a rejection frame arrives cleanly.
+            let result = timeout(TIMEOUT + Duration::from_secs(2), async {
+                let (mut session, reused) = self.session().await?;
+                active = Some((session.clone(), reused));
+                if matches!(*session.state.borrow(), State::Early) {
+                    match early::open(&session, &address).await? {
+                        early::Opened::Stream(stream) => {
+                            session.record_success();
+                            return Ok(Box::new(stream) as Stream);
+                        }
+                        early::Opened::Rejected => {}
+                        early::Opened::Displaced => {
+                            self.evict_session(&session);
+                            let (fresh, _) = self.session().await?;
+                            session = fresh;
+                            active = Some((session.clone(), false));
+                        }
+                    }
+                }
+                session.ready().await?;
+                let (send, recv) = session.conn.open_bi().await?;
+                let mut io = join(
+                    Reader {
+                        recv,
+                        _session: session.clone(),
+                    },
+                    send,
+                );
+                wire::request(&mut io, &address).await?;
+                session.record_success();
+                Ok(Box::new(io) as Stream)
+            })
+            .await;
+            match result {
+                Ok(Ok(stream)) => return Ok(stream),
+                Ok(Err(err)) => {
+                    let mut should_retry = false;
+                    if let Some((session, reused)) = &active {
+                        self.handle_session_error(session, &err);
+                        should_retry = attempt == 0 && *reused && is_connection_error(&err);
+                    }
+                    if should_retry {
+                        tracing::debug!(%err, "retrying HY2 TCP connect on fresh session");
+                        continue;
+                    }
+                    return Err(err);
+                }
+                Err(_) => {
+                    if let Some((session, _)) = &active {
+                        self.handle_session_timeout(session);
+                    }
+                    anyhow::bail!("HY2 TCP connect timeout")
                 }
             }
-            session.ready().await?;
-            let (send, recv) = session.conn.open_bi().await?;
-            let mut io = join(
-                Reader {
-                    recv,
-                    _session: session,
-                },
-                send,
-            );
-            wire::request(&mut io, &address).await?;
-            Ok(Box::new(io) as Stream)
-        })
-        .await
-        .context("HY2 TCP connect timeout")?
+        }
+        unreachable!("loop returns on final attempt")
     }
 
     async fn associate(&self, flow: Flow) -> Result<Option<calibox_transport::udp::Association>> {
-        ensure!(self.udp, "HY2 UDP disabled");
+        ensure!(self.config.udp, "HY2 UDP disabled");
         let address = wire::target(&flow)?;
         let source = (flow.inbound, flow.user, flow.source);
-        timeout(TIMEOUT, async {
-            let session = self.session().await?;
+        let mut active: Option<Arc<Session>> = None;
+        let result = timeout(TIMEOUT, async {
+            let (session, _) = self.session().await?;
+            active = Some(session.clone());
             let live = session.ready().await?;
-            let udp = live
-                .udp
-                .as_ref()
-                .context("HY2 server does not support UDP")?;
-            udp.associate(session, address, source).map(Some)
+            let Some(udp) = live.udp.as_ref() else {
+                session.record_success();
+                return Ok::<_, anyhow::Error>(None);
+            };
+            let assoc = udp.associate(session.clone(), address, source)?;
+            session.record_success();
+            Ok(Some(assoc))
         })
-        .await
-        .context("HY2 UDP association timeout")?
+        .await;
+        match result {
+            Ok(Ok(Some(assoc))) => Ok(Some(assoc)),
+            Ok(Ok(None)) => anyhow::bail!("HY2 server does not support UDP"),
+            Ok(Err(err)) => {
+                if let Some(session) = &active {
+                    self.handle_session_error(session, &err);
+                }
+                Err(err)
+            }
+            Err(_) => {
+                if let Some(session) = &active {
+                    self.handle_session_timeout(session);
+                }
+                anyhow::bail!("HY2 UDP association timeout")
+            }
+        }
+    }
+
+    fn on_network_changed(&self) {
+        self.invalidate_session();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_error_classifier_matches_quinn_and_ignores_refusals() {
+        let conn_err: anyhow::Error = quinn::ConnectionError::TimedOut.into();
+        assert!(is_connection_error(&conn_err));
+
+        let write_lost: anyhow::Error =
+            quinn::WriteError::ConnectionLost(quinn::ConnectionError::Reset).into();
+        assert!(is_connection_error(&write_lost));
+
+        let read_lost: anyhow::Error =
+            quinn::ReadError::ConnectionLost(quinn::ConnectionError::TimedOut).into();
+        assert!(is_connection_error(&read_lost));
+
+        let refusal: anyhow::Error = wire::RejectedError(1).into();
+        assert!(!is_connection_error(&refusal));
+        assert!(refusal.downcast_ref::<wire::RejectedError>().is_some());
     }
 }

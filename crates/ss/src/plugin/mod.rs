@@ -1,5 +1,4 @@
 pub(crate) mod obfs;
-pub(crate) mod shadow_tls;
 pub(crate) mod sip003;
 pub(crate) mod v2ray;
 
@@ -13,7 +12,6 @@ use tokio::net::TcpStream;
 
 use self::{
     obfs::{HttpObfsClient, HttpObfsServer, ObfsConfig, ObfsMode, TlsObfsClient, TlsObfsServer},
-    shadow_tls::ShadowTlsConfig,
     sip003::Sip003Process,
     v2ray::V2rayConfig,
 };
@@ -156,51 +154,6 @@ fn get_bool(map: &BTreeMap<String, Value>, keys: &[&str]) -> Result<Option<bool>
     Ok(None)
 }
 
-fn get_u8(map: &BTreeMap<String, Value>, keys: &[&str]) -> Result<Option<u8>> {
-    for k in keys {
-        if let Some(v) = map.get(*k) {
-            return match v {
-                Value::Number(n) => n
-                    .as_u64()
-                    .and_then(|v| u8::try_from(v).ok())
-                    .map(Some)
-                    .ok_or_else(|| anyhow!("invalid integer for plugin option '{k}'")),
-                Value::String(s) => s
-                    .parse::<u8>()
-                    .map(Some)
-                    .map_err(|_| anyhow!("invalid integer for plugin option '{k}'")),
-                _ => bail!("invalid integer for plugin option '{k}'"),
-            };
-        }
-    }
-    Ok(None)
-}
-
-fn get_string_list(map: &BTreeMap<String, Value>, keys: &[&str]) -> Result<Vec<String>> {
-    for k in keys {
-        if let Some(v) = map.get(*k) {
-            return match v {
-                Value::Array(arr) => arr
-                    .iter()
-                    .map(|item| {
-                        item.as_str()
-                            .map(str::to_owned)
-                            .ok_or_else(|| anyhow!("invalid string list for plugin option '{k}'"))
-                    })
-                    .collect(),
-                Value::String(s) => Ok(s
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect()),
-                _ => bail!("invalid list for plugin option '{k}'"),
-            };
-        }
-    }
-    Ok(Vec::new())
-}
-
 fn get_headers(map: &BTreeMap<String, Value>) -> Result<BTreeMap<String, String>> {
     let Some(v) = map.get("headers") else {
         return Ok(BTreeMap::new());
@@ -223,7 +176,6 @@ pub(crate) enum ClientPlugin {
     None,
     Obfs(ObfsConfig),
     V2ray(V2rayConfig),
-    ShadowTls(ShadowTlsConfig),
     External(Arc<Sip003Process>),
 }
 
@@ -232,14 +184,32 @@ pub(crate) enum ServerPlugin {
     None,
     Obfs(ObfsMode),
     V2ray(V2rayConfig),
-    ShadowTls(ShadowTlsConfig),
     External {
         program: String,
         opts: Option<String>,
     },
 }
 
+fn reject_unknown_keys(
+    map: &BTreeMap<String, Value>,
+    allowed: &[&str],
+    plugin: &str,
+) -> Result<()> {
+    for key in map.keys() {
+        ensure!(
+            allowed.contains(&key.as_str()),
+            "unsupported plugin option '{key}' for {plugin}"
+        );
+    }
+    Ok(())
+}
+
 fn parse_obfs(opts: &BTreeMap<String, Value>, default_host: &str, port: u16) -> Result<ObfsConfig> {
+    reject_unknown_keys(
+        opts,
+        &["mode", "obfs", "host", "obfs-host", "uri", "obfs-uri"],
+        "obfs",
+    )?;
     let mode_str = get_str(opts, &["mode", "obfs"]).unwrap_or_else(|| "http".to_owned());
     let mode = match mode_str.as_str() {
         "http" => ObfsMode::Http,
@@ -253,160 +223,178 @@ fn parse_obfs(opts: &BTreeMap<String, Value>, default_host: &str, port: u16) -> 
             default_host.to_owned()
         }
     });
-    Ok(ObfsConfig { mode, host, port })
+    let uri = get_str(opts, &["uri", "obfs-uri"]).unwrap_or_else(|| "/".to_owned());
+    ensure!(
+        uri.starts_with('/') && !uri.chars().any(char::is_whitespace),
+        "invalid simple-obfs URI"
+    );
+    Ok(ObfsConfig {
+        mode,
+        host,
+        uri,
+        port,
+    })
 }
 
-pub(crate) fn build_client(
-    plugin: Option<&str>,
+pub(crate) fn build_client_obfs(
+    plugin_opts: Option<&PluginOpts>,
+    server_host: &str,
+    server_port: u16,
+) -> Result<ClientPlugin> {
+    let map = plugin_opts.map(PluginOpts::as_map).unwrap_or_default();
+    Ok(ClientPlugin::Obfs(parse_obfs(
+        &map,
+        server_host,
+        server_port,
+    )?))
+}
+
+pub(crate) fn build_client_v2ray(
+    plugin_opts: Option<&PluginOpts>,
+    server_host: &str,
+) -> Result<ClientPlugin> {
+    let map = plugin_opts.map(PluginOpts::as_map).unwrap_or_default();
+    reject_unknown_keys(
+        &map,
+        &[
+            "mode",
+            "mux",
+            "host",
+            "path",
+            "tls",
+            "skip-cert-verify",
+            "skip_cert_verify",
+            "headers",
+        ],
+        "ws-plug-v2ray",
+    )?;
+    let mode = get_str(&map, &["mode"]).unwrap_or_else(|| "websocket".to_owned());
+    ensure!(
+        mode == "websocket",
+        "ws-plug-v2ray only supports mode=websocket"
+    );
+    ensure!(
+        !get_bool(&map, &["mux"])?.unwrap_or(false),
+        "ws-plug-v2ray mux is not supported in-process"
+    );
+    let headers = get_headers(&map)?;
+    let host = get_str(&map, &["host"])
+        .or_else(|| {
+            headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+                .map(|(_, v)| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        })
+        .unwrap_or_else(|| server_host.to_owned());
+    let path = get_str(&map, &["path"]).unwrap_or_else(|| "/".to_owned());
+    let tls = get_bool(&map, &["tls"])?.unwrap_or(false);
+    let skip_cert_verify =
+        get_bool(&map, &["skip-cert-verify", "skip_cert_verify"])?.unwrap_or(false);
+    Ok(ClientPlugin::V2ray(V2rayConfig::build_client(
+        host,
+        path,
+        tls,
+        skip_cert_verify,
+        headers,
+    )?))
+}
+
+pub(crate) fn build_client_sip003(
+    program: &str,
     plugin_opts: Option<&PluginOpts>,
     server_host: &str,
     server_port: u16,
     chained: bool,
 ) -> Result<ClientPlugin> {
-    let Some(name) = plugin else {
-        ensure!(
-            plugin_opts.is_none(),
-            "plugin-opts requires plugin to be specified"
-        );
-        return Ok(ClientPlugin::None);
-    };
-    ensure!(!name.is_empty(), "plugin name must not be empty");
-    let map = plugin_opts.map(PluginOpts::as_map).unwrap_or_default();
-    match name {
-        "obfs" | "simple-obfs" | "obfs-local" => Ok(ClientPlugin::Obfs(parse_obfs(
-            &map,
-            server_host,
-            server_port,
-        )?)),
-        "v2ray-plugin" => {
-            let mode = get_str(&map, &["mode"]).unwrap_or_else(|| "websocket".to_owned());
-            ensure!(
-                mode == "websocket",
-                "v2ray-plugin only supports mode=websocket"
-            );
-            ensure!(
-                !get_bool(&map, &["mux"])?.unwrap_or(false),
-                "v2ray-plugin mux is not supported in-process"
-            );
-            let host = get_str(&map, &["host"]).unwrap_or_else(|| server_host.to_owned());
-            let path = get_str(&map, &["path"]).unwrap_or_else(|| "/".to_owned());
-            let tls = get_bool(&map, &["tls"])?.unwrap_or(false);
-            let skip_cert_verify =
-                get_bool(&map, &["skip-cert-verify", "skip_cert_verify"])?.unwrap_or(false);
-            let headers = get_headers(&map)?;
-            Ok(ClientPlugin::V2ray(V2rayConfig::build_client(
-                host,
-                path,
-                tls,
-                skip_cert_verify,
-                headers,
-            )?))
-        }
-        "shadow-tls" => {
-            let version = get_u8(&map, &["version"])?.unwrap_or(2);
-            let password = get_str(&map, &["password"])
-                .ok_or_else(|| anyhow!("shadow-tls requires password"))?;
-            let host = get_str(&map, &["host"]).unwrap_or_else(|| server_host.to_owned());
-            let skip_cert_verify =
-                get_bool(&map, &["skip-cert-verify", "skip_cert_verify"])?.unwrap_or(false);
-            let strict_mode = get_bool(&map, &["strict-mode", "strict_mode"])?.unwrap_or(false);
-            let alpn = get_string_list(&map, &["alpn"])?;
-            Ok(ClientPlugin::ShadowTls(ShadowTlsConfig::build_client(
-                version,
-                password,
-                host,
-                skip_cert_verify,
-                strict_mode,
-                alpn,
-            )?))
-        }
-        program => {
-            ensure!(!chained, "external SIP003 cannot use dialer-proxy");
-            let opts_str = plugin_opts.map(PluginOpts::to_sip003_string);
-            let proc = Sip003Process::spawn_client(
-                program,
-                server_host,
-                server_port,
-                opts_str.as_deref(),
-            )?;
-            Ok(ClientPlugin::External(Arc::new(proc)))
-        }
-    }
+    let program = program.trim();
+    ensure!(!program.is_empty(), "SIP003 plugin executable must not be empty");
+    ensure!(program != "shadow-tls", "shadow-tls plugin is not supported");
+    ensure!(!chained, "external SIP003 cannot use dialer-proxy");
+    let opts_str = plugin_opts.map(PluginOpts::to_sip003_string);
+    let proc = Sip003Process::spawn_client(
+        program,
+        server_host,
+        server_port,
+        opts_str.as_deref(),
+    )?;
+    Ok(ClientPlugin::External(Arc::new(proc)))
 }
 
-pub(crate) fn build_server(
-    plugin: Option<&str>,
+pub(crate) fn build_server_obfs(plugin_opts: Option<&PluginOpts>) -> Result<ServerPlugin> {
+    let map = plugin_opts.map(PluginOpts::as_map).unwrap_or_default();
+    let cfg = parse_obfs(&map, "", 0)?;
+    Ok(ServerPlugin::Obfs(cfg.mode))
+}
+
+pub(crate) fn build_server_v2ray(plugin_opts: Option<&PluginOpts>) -> Result<ServerPlugin> {
+    let map = plugin_opts.map(PluginOpts::as_map).unwrap_or_default();
+    reject_unknown_keys(
+        &map,
+        &[
+            "mode",
+            "mux",
+            "host",
+            "path",
+            "tls",
+            "certificate",
+            "cert",
+            "private-key",
+            "key",
+            "server",
+        ],
+        "ws-plug-v2ray",
+    )?;
+    let mode = get_str(&map, &["mode"]).unwrap_or_else(|| "websocket".to_owned());
+    ensure!(
+        mode == "websocket",
+        "ws-plug-v2ray only supports mode=websocket"
+    );
+    ensure!(
+        !get_bool(&map, &["mux"])?.unwrap_or(false),
+        "ws-plug-v2ray mux is not supported in-process"
+    );
+    let host = get_str(&map, &["host"]).unwrap_or_default();
+    let path = get_str(&map, &["path"]).unwrap_or_else(|| "/".to_owned());
+    let tls = get_bool(&map, &["tls"])?.unwrap_or(false);
+    let cert = get_str(&map, &["certificate", "cert"]);
+    let key = get_str(&map, &["private-key", "key"]);
+    Ok(ServerPlugin::V2ray(V2rayConfig::build_server(
+        host,
+        path,
+        tls,
+        cert.as_deref(),
+        key.as_deref(),
+    )?))
+}
+
+pub(crate) fn build_server_sip003(
+    program: &str,
     plugin_opts: Option<&PluginOpts>,
 ) -> Result<ServerPlugin> {
-    let Some(name) = plugin else {
-        ensure!(
-            plugin_opts.is_none(),
-            "plugin-opts requires plugin to be specified"
-        );
-        return Ok(ServerPlugin::None);
-    };
-    ensure!(!name.is_empty(), "plugin name must not be empty");
-    let map = plugin_opts.map(PluginOpts::as_map).unwrap_or_default();
-    match name {
-        "obfs" | "simple-obfs" | "obfs-server" => {
-            let cfg = parse_obfs(&map, "", 0)?;
-            Ok(ServerPlugin::Obfs(cfg.mode))
-        }
-        "v2ray-plugin" => {
-            let mode = get_str(&map, &["mode"]).unwrap_or_else(|| "websocket".to_owned());
-            ensure!(
-                mode == "websocket",
-                "v2ray-plugin only supports mode=websocket"
-            );
-            ensure!(
-                !get_bool(&map, &["mux"])?.unwrap_or(false),
-                "v2ray-plugin mux is not supported in-process"
-            );
-            let host = get_str(&map, &["host"]).unwrap_or_default();
-            let path = get_str(&map, &["path"]).unwrap_or_else(|| "/".to_owned());
-            let tls = get_bool(&map, &["tls"])?.unwrap_or(false);
-            let cert = get_str(&map, &["certificate", "cert"]);
-            let key = get_str(&map, &["private-key", "key"]);
-            Ok(ServerPlugin::V2ray(V2rayConfig::build_server(
-                host,
-                path,
-                tls,
-                cert.as_deref(),
-                key.as_deref(),
-            )?))
-        }
-        "shadow-tls" => {
-            let version = get_u8(&map, &["version"])?.unwrap_or(2);
-            let password = get_str(&map, &["password"])
-                .ok_or_else(|| anyhow!("shadow-tls requires password"))?;
-            let host = get_str(&map, &["host"]).unwrap_or_default();
-            let handshake = get_str(&map, &["handshake-server", "handshake"]);
-            let strict_mode = get_bool(&map, &["strict-mode", "strict_mode"])?.unwrap_or(false);
-            Ok(ServerPlugin::ShadowTls(ShadowTlsConfig::build_server(
-                version,
-                password,
-                host,
-                handshake,
-                strict_mode,
-            )?))
-        }
-        program => {
-            let opts = plugin_opts.map(PluginOpts::to_sip003_string);
-            Ok(ServerPlugin::External {
-                program: program.to_owned(),
-                opts,
-            })
-        }
-    }
+    let program = program.trim();
+    ensure!(!program.is_empty(), "SIP003 plugin executable must not be empty");
+    ensure!(program != "shadow-tls", "shadow-tls plugin is not supported");
+    let opts = plugin_opts.map(PluginOpts::to_sip003_string);
+    Ok(ServerPlugin::External {
+        program: program.to_owned(),
+        opts,
+    })
 }
 
 impl ClientPlugin {
+    pub(crate) fn is_external(&self) -> bool {
+        matches!(self, Self::External(_))
+    }
+
     pub(crate) async fn dial(
         &self,
         host: &str,
         port: u16,
         tfo: bool,
         dialer: Option<&calibox_transport::Dialer>,
+        resolver: Option<&calibox_transport::net::HostResolver>,
+        bind: &calibox_transport::net::BindOptions,
     ) -> Result<Stream> {
         if let Self::External(proc) = self {
             let stream = proc.connect_local().await?;
@@ -414,7 +402,7 @@ impl ClientPlugin {
         }
         let tcp: Stream = match dialer {
             Some(d) => d.tcp(host, port).await?,
-            None => Box::new(crate::tfo::connect(host, port, tfo).await?),
+            None => Box::new(crate::tfo::connect(host, port, tfo, resolver, bind).await?),
         };
         match self {
             Self::None => Ok(tcp),
@@ -422,12 +410,12 @@ impl ClientPlugin {
                 ObfsMode::Http => Ok(Box::new(HttpObfsClient::new(
                     tcp,
                     cfg.host.clone(),
+                    cfg.uri.clone(),
                     cfg.port,
                 ))),
                 ObfsMode::Tls => Ok(Box::new(TlsObfsClient::new(tcp, cfg.host.clone()))),
             },
             Self::V2ray(cfg) => cfg.wrap_client(tcp).await,
-            Self::ShadowTls(cfg) => cfg.wrap_client(tcp).await,
             Self::External(_) => unreachable!(),
         }
     }
@@ -460,11 +448,6 @@ impl ServerPlugin {
             Self::Obfs(ObfsMode::Http) => Ok(Box::new(HttpObfsServer::new(tcp))),
             Self::Obfs(ObfsMode::Tls) => Ok(Box::new(TlsObfsServer::new(tcp))),
             Self::V2ray(cfg) => cfg.wrap_server(tcp).await,
-            Self::ShadowTls(cfg) => match cfg.version {
-                2 => cfg.server_v2_safe(tcp).await,
-                3 => cfg.wrap_server(tcp).await,
-                _ => bail!("unsupported shadow-tls version"),
-            },
         }
     }
 }

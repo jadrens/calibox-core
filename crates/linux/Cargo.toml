@@ -6,4 +6,5 @@ publish = false
 
 [dependencies]
 anyhow = "1"
-if-addrs = "0.13"
+calibox-transport = { path = "../core" }
+libc = "0.2"

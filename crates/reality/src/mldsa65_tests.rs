@@ -192,10 +192,10 @@ fn mldsa65_handshake_accepts_matching_and_rejects_mismatched() {
 #[test]
 fn client_version_bounds_accept_and_reject_as_configured() {
     for (min, max, expected_ok) in [
-        (Some([1, 8, 0]), Some([1, 8, 0]), true),
-        (Some([1, 0, 0]), Some([2, 0, 0]), true),
-        (Some([1, 8, 1]), None, false),
-        (None, Some([1, 7, 9]), false),
+        (Some([26, 3, 27]), Some([26, 3, 27]), true),
+        (Some([25, 0, 0]), Some([27, 0, 0]), true),
+        (Some([26, 3, 28]), None, false),
+        (None, Some([26, 3, 26]), false),
     ] {
         let (client_cfg, mut server_cfg) = configs();
         server_cfg.min_client_version = min;

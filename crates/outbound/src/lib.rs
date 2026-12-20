@@ -1,12 +1,90 @@
-use anyhow::{Result, bail};
-use calibox_transport::{Flow, Handler, Stream};
+use anyhow::{Result, bail, ensure};
+use calibox_transport::{Flow, Handler, Stream, net::HappyEyeballs};
 use serde::Deserialize;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use tokio::net::UdpSocket;
 
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DirectOptions {}
+fn enabled() -> bool {
+    true
+}
+
+fn default_try_delay_ms() -> u64 {
+    250
+}
+
+fn default_interleave() -> usize {
+    1
+}
+
+fn default_max_concurrent_try() -> usize {
+    4
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct HappyEyeballsOptions {
+    #[serde(default = "enabled")]
+    pub enable: bool,
+    #[serde(default = "default_try_delay_ms")]
+    pub try_delay_ms: u64,
+    #[serde(default)]
+    #[serde(rename = "enable-prioritize-ipv6")]
+    pub prioritize_ipv6: Option<bool>,
+    #[serde(default = "default_interleave")]
+    pub interleave: usize,
+    #[serde(default = "default_max_concurrent_try")]
+    pub max_concurrent_try: usize,
+}
+
+impl Default for HappyEyeballsOptions {
+    fn default() -> Self {
+        Self {
+            enable: true,
+            try_delay_ms: default_try_delay_ms(),
+            prioritize_ipv6: None,
+            interleave: default_interleave(),
+            max_concurrent_try: default_max_concurrent_try(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct DirectOptions {
+    #[serde(default, rename = "enable-tfo")]
+    pub tfo: bool,
+    #[serde(default)]
+    pub happy_eyeballs: HappyEyeballsOptions,
+}
+
+impl DirectOptions {
+    pub fn validate(&self) -> Result<()> {
+        if self.happy_eyeballs.enable {
+            ensure!(
+                (10..=5000).contains(&self.happy_eyeballs.try_delay_ms),
+                "happy-eyeballs.try-delay-ms must be between 10 and 5000"
+            );
+            ensure!(
+                (1..=8).contains(&self.happy_eyeballs.interleave),
+                "happy-eyeballs.interleave must be between 1 and 8"
+            );
+            ensure!(
+                (1..=16).contains(&self.happy_eyeballs.max_concurrent_try),
+                "happy-eyeballs.max-concurrent-try must be between 1 and 16"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn happy_eyeballs(&self) -> Option<HappyEyeballs> {
+        self.happy_eyeballs.enable.then(|| HappyEyeballs {
+            try_delay: Duration::from_millis(self.happy_eyeballs.try_delay_ms),
+            prioritize_ipv6: self.happy_eyeballs.prioritize_ipv6,
+            interleave: self.happy_eyeballs.interleave,
+            max_concurrent_try: self.happy_eyeballs.max_concurrent_try,
+        })
+    }
+}
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,29 +103,108 @@ impl Handler for Reject {
     }
 }
 
-pub struct Direct(pub calibox_dns::Resolver);
+pub fn node_bind_options(node: &calibox_config::Node) -> calibox_transport::net::BindOptions {
+    let (ipv4, ipv6) = node
+        .bind_address
+        .map(|b| (b.ipv4, b.ipv6))
+        .unwrap_or((None, None));
+    calibox_transport::net::BindOptions::default()
+        .with_interface(node.interface_name.as_deref())
+        .with_ips(ipv4, ipv6)
+        .with_routing_mark(node.routing_mark)
+}
+
+pub struct Direct {
+    resolver: calibox_dns::Resolver,
+    options: DirectOptions,
+    happy_eyeballs: Option<HappyEyeballs>,
+    bind: calibox_transport::net::BindOptions,
+}
+
+impl Direct {
+    pub fn new(resolver: calibox_dns::Resolver) -> Self {
+        Self::with_options(resolver, DirectOptions::default())
+    }
+
+    pub fn with_options(resolver: calibox_dns::Resolver, options: DirectOptions) -> Self {
+        Self::with_options_and_bind(
+            resolver,
+            options,
+            calibox_transport::net::BindOptions::default(),
+        )
+    }
+
+    pub fn with_options_and_bind(
+        resolver: calibox_dns::Resolver,
+        options: DirectOptions,
+        bind: calibox_transport::net::BindOptions,
+    ) -> Self {
+        let happy_eyeballs = options.happy_eyeballs();
+        Self {
+            resolver,
+            options,
+            happy_eyeballs,
+            bind,
+        }
+    }
+}
+
+fn order_udp_addresses(
+    addresses: &[std::net::SocketAddr],
+    happy_eyeballs: Option<&HappyEyeballs>,
+) -> Vec<std::net::SocketAddr> {
+    match happy_eyeballs {
+        Some(he) if addresses.len() > 1 => calibox_transport::net::interleave_addresses(
+            addresses,
+            he.prioritize_ipv6,
+            he.interleave,
+        ),
+        _ => addresses.to_vec(),
+    }
+}
+
 #[async_trait::async_trait]
 impl Handler for Direct {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
+        let addresses = self.resolver.direct_addresses(&flow.host, flow.port).await?;
         Ok(Box::new(
-            calibox_transport::net::connect(
-                self.0
-                    .direct_addresses(&flow.host, flow.port)
-                    .await?
-                    .as_slice(),
+            calibox_transport::net::connect_addresses_with_bind(
+                addresses.as_slice(),
+                self.options.tfo,
+                self.happy_eyeballs.as_ref(),
+                &self.bind,
             )
             .await?,
         ))
     }
     async fn associate(&self, flow: Flow) -> Result<Option<calibox_transport::udp::Association>> {
-        let addr = self.0.direct_addresses(&flow.host, flow.port).await?[0];
-        let socket = UdpSocket::from_std(calibox_transport::net::udp_socket(if addr.is_ipv4() {
-            "0.0.0.0:0"
-        } else {
-            "[::]:0"
-        })?)?;
-        socket.connect(addr).await?;
-        Ok(Some(Box::new(calibox_transport::udp::Connected(socket))))
+        let addresses = self.resolver.direct_addresses(&flow.host, flow.port).await?;
+        let addresses = self.bind.filter_addresses(addresses.as_slice())?;
+        let addresses = order_udp_addresses(addresses.as_slice(), self.happy_eyeballs.as_ref());
+        let mut last_error = None;
+        for addr in addresses {
+            let socket = match calibox_transport::net::udp_socket_with_bind(
+                addr.is_ipv4(),
+                &self.bind,
+            )
+            .and_then(UdpSocket::from_std)
+            {
+                Ok(socket) => socket,
+                Err(error) => {
+                    last_error = Some(error);
+                    continue;
+                }
+            };
+            if let Err(error) = socket.connect(addr).await {
+                last_error = Some(error);
+                continue;
+            }
+            return Ok(Some(Box::new(calibox_transport::udp::Connected(socket))));
+        }
+        match last_error {
+            Some(error) => Err(error.into()),
+            None => bail!("no resolved UDP address for {}", flow.host),
+        }
     }
 }
 
@@ -66,26 +223,159 @@ pub fn build_with_dialer(
     build_with_resolver(node, dialer, None)
 }
 
+fn map_adtp_perf(perf: calibox_config::ResolvedPerf) -> calibox_adtp::AdtpPerf {
+    let profile = match perf.profile {
+        calibox_config::PerfProfile::LowMemory => calibox_adtp::PerfProfile::LowMemory,
+        calibox_config::PerfProfile::Balanced => calibox_adtp::PerfProfile::Balanced,
+        calibox_config::PerfProfile::MaxThroughput => calibox_adtp::PerfProfile::MaxThroughput,
+    };
+    let mut adtp_perf = calibox_adtp::AdtpPerf::from_profile(profile);
+    adtp_perf.gf256_fec = match perf.gf256_fec {
+        calibox_config::ResolvedSimd::Scalar => calibox_adtp::SimdMode::Scalar,
+        calibox_config::ResolvedSimd::Simd => calibox_adtp::SimdMode::Simd,
+    };
+    adtp_perf.checksum = match perf.checksum {
+        calibox_config::ResolvedSimd::Scalar => calibox_adtp::SimdMode::Scalar,
+        calibox_config::ResolvedSimd::Simd => calibox_adtp::SimdMode::Simd,
+    };
+    adtp_perf
+}
+
 pub fn build_with_resolver(
     node: &calibox_config::Node,
     dialer: Option<calibox_transport::Dialer>,
     resolver: Option<Arc<calibox_transport::net::HostResolver>>,
 ) -> Result<Arc<dyn Handler>> {
+    build_with_perf(
+        node,
+        dialer,
+        resolver,
+        calibox_config::PerfConfig::default().resolve(),
+    )
+}
+
+pub fn build_with_perf(
+    node: &calibox_config::Node,
+    dialer: Option<calibox_transport::Dialer>,
+    resolver: Option<Arc<calibox_transport::net::HostResolver>>,
+    perf: calibox_config::ResolvedPerf,
+) -> Result<Arc<dyn Handler>> {
+    if node.uses_adtp_transport() {
+        ensure!(
+            dialer.is_none(),
+            "ADTP outbound {} does not support dialer-proxy",
+            node.name
+        );
+    }
+    let bind = node_bind_options(node);
+    if let Some(iface) = bind.interface.as_deref() {
+        calibox_transport::net::validate_interface_name(iface)?;
+    }
+    let salamander_simd = perf.salamander_xor == calibox_config::ResolvedSimd::Simd;
+    let adtp_perf = map_adtp_perf(perf);
     match node.kind.as_str() {
         "http" | "https" | "socks5" => Ok(Arc::new(
-            calibox_proxy::Outbound::new(node.decode()?)?.with_dialer(dialer),
-        )),
-        "ss" | "ss2022" => calibox_ss::outbound_with_dialer(&node.kind, node.decode()?, dialer),
-        "hy2" => Ok(Arc::new(
-            calibox_hy2::Outbound::new(node.decode()?)?
+            calibox_proxy::Outbound::new(node.decode()?)?
                 .with_resolver(resolver)
-                .with_dialer(dialer)?,
+                .with_bind(bind)
+                .with_dialer(dialer),
         )),
+        "ss" | "ss2022" => calibox_ss::outbound_with_options(
+            &node.kind,
+            node.decode()?,
+            dialer,
+            resolver,
+            Some(adtp_perf),
+            bind,
+        ),
+        "hy2" => {
+            let proxy: calibox_hy2::Proxy = node.decode()?;
+            Ok(Arc::new(
+                calibox_hy2::Outbound::new(proxy.with_salamander_simd(salamander_simd))?
+                    .with_resolver(resolver)
+                    .with_bind(bind)
+                    .with_dialer(dialer)?,
+            ))
+        }
         "vless" => Ok(Arc::new(
-            calibox_dirtls::Outbound::new(node.decode()?)?
+            calibox_dirtls::Outbound::new_with_perf(node.decode()?, Some(adtp_perf))?
                 .with_resolver(resolver)
+                .with_bind(bind)?
                 .with_dialer(dialer),
         )),
         other => bail!("unknown outbound type {other}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_options_defaults_and_validation() {
+        let def = DirectOptions::default();
+        assert!(!def.tfo);
+        assert!(def.happy_eyeballs.enable);
+        assert_eq!(def.happy_eyeballs.try_delay_ms, 250);
+        assert_eq!(def.happy_eyeballs.interleave, 1);
+        assert_eq!(def.happy_eyeballs.max_concurrent_try, 4);
+        assert!(def.validate().is_ok());
+
+        let custom = DirectOptions {
+            tfo: true,
+            happy_eyeballs: HappyEyeballsOptions {
+                enable: true,
+                try_delay_ms: 150,
+                prioritize_ipv6: Some(false),
+                interleave: 2,
+                max_concurrent_try: 6,
+            },
+        };
+        custom.validate().unwrap();
+        let he = custom.happy_eyeballs().unwrap();
+        assert_eq!(he.try_delay, Duration::from_millis(150));
+        assert_eq!(he.prioritize_ipv6, Some(false));
+        assert_eq!(he.interleave, 2);
+        assert_eq!(he.max_concurrent_try, 6);
+
+        let bad_delay = DirectOptions {
+            tfo: false,
+            happy_eyeballs: HappyEyeballsOptions {
+                try_delay_ms: 1,
+                ..Default::default()
+            },
+        };
+        assert!(bad_delay.validate().is_err());
+
+        let disabled = DirectOptions {
+            tfo: false,
+            happy_eyeballs: HappyEyeballsOptions {
+                enable: false,
+                try_delay_ms: 0,
+                ..Default::default()
+            },
+        };
+        assert!(disabled.validate().is_ok());
+        assert!(disabled.happy_eyeballs().is_none());
+    }
+
+    #[test]
+    fn udp_address_ordering_respects_happy_eyeballs_prioritize_ipv6() {
+        let v6: std::net::SocketAddr = "[2606:4700:4700::1111]:443".parse().unwrap();
+        let v4: std::net::SocketAddr = "1.1.1.1:443".parse().unwrap();
+
+        let prefer_v4 = HappyEyeballs {
+            prioritize_ipv6: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(order_udp_addresses(&[v6, v4], Some(&prefer_v4)), vec![v4, v6]);
+
+        let prefer_v6 = HappyEyeballs {
+            prioritize_ipv6: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(order_udp_addresses(&[v4, v6], Some(&prefer_v6)), vec![v6, v4]);
+
+        assert_eq!(order_udp_addresses(&[v6, v4], None), vec![v6, v4]);
     }
 }

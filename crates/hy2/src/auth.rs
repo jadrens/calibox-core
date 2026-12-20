@@ -190,13 +190,15 @@ pub async fn server(
     let mut early_tcp = Vec::new();
     let (authed_tx, authed_rx) = watch::channel(false);
     let mut accept_closed = false;
+    let hard_deadline = sleep(TIMEOUT.saturating_mul(3));
+    tokio::pin!(hard_deadline);
     loop {
         let resolver = tokio::select! {
-            accepted = conn.accept_bi(), if !accept_closed && peek_tasks.len() + early_tcp.len() < MAX_EARLY_PENDING => {
+            accepted = conn.accept_bi(), if !accept_closed && h3_bi_tx.capacity() > 0 && peek_tasks.len() < MAX_EARLY_PENDING => {
                 match accepted {
                     Ok((send, recv)) => {
                         if !config.enable_zero_rtt {
-                            let _ = h3_bi_tx.send(Ok(ServerBidi::new(send, recv, Bytes::new()))).await;
+                            let _ = h3_bi_tx.try_send(Ok(ServerBidi::new(send, recv, Bytes::new())));
                         } else {
                             let rx = authed_rx.clone();
                             peek_tasks.spawn(peek_stream(send, recv, rx));
@@ -204,30 +206,41 @@ pub async fn server(
                     }
                     Err(err) => {
                         accept_closed = true;
-                        let _ = h3_bi_tx.send(Err(convert_connection_error(err))).await;
+                        let _ = h3_bi_tx.try_send(Err(convert_connection_error(err)));
                     }
                 }
                 continue;
             }
-            Some(result) = peek_tasks.join_next(), if !peek_tasks.is_empty() => {
+            Some(result) = peek_tasks.join_next(), if !peek_tasks.is_empty() && h3_bi_tx.capacity() > 0 => {
                 if let Ok(outcome) = result {
                     match outcome {
-                        PeekOutcome::Early(stream) => {
+                        PeekOutcome::Early(mut stream) => {
                             if early_tcp.len() < MAX_EARLY_PENDING {
                                 early_tcp.push(stream);
+                            } else {
+                                let _ = stream.send.reset(crate::client::PROTOCOL_ERROR.into());
+                                let _ = stream.recv.stop(crate::client::PROTOCOL_ERROR.into());
                             }
                         }
                         PeekOutcome::Http(bidi) => {
-                            let _ = h3_bi_tx.send(Ok(*bidi)).await;
+                            let _ = h3_bi_tx.try_send(Ok(*bidi));
                         }
                     }
                 }
                 continue;
             }
             resolver = server.accept(), if requests.len() < MAX_SITE_REQUESTS => resolver?,
-            Some(_) = requests.join_next(), if !requests.is_empty() => continue,
+            Some(_) = requests.join_next(), if !requests.is_empty() => {
+                hard_deadline
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + TIMEOUT.saturating_mul(3));
+                continue;
+            }
             _ = sleep(TIMEOUT), if requests.is_empty() => {
                 anyhow::bail!("no HY2 authentication")
+            }
+            _ = &mut hard_deadline, if requests.is_empty() => {
+                anyhow::bail!("HY2 authentication deadline exceeded")
             }
         };
         let Some(resolver) = resolver else { break };
@@ -294,10 +307,13 @@ pub async fn server(
         stream.finish().await?;
         let _ = authed_tx.send(true);
         while let Some(res) = peek_tasks.join_next().await {
-            if let Ok(PeekOutcome::Early(early)) = res
-                && early_tcp.len() < MAX_EARLY_PENDING
-            {
-                early_tcp.push(early);
+            if let Ok(PeekOutcome::Early(mut early)) = res {
+                if early_tcp.len() < MAX_EARLY_PENDING {
+                    early_tcp.push(early);
+                } else {
+                    let _ = early.send.reset(crate::client::PROTOCOL_ERROR.into());
+                    let _ = early.recv.stop(crate::client::PROTOCOL_ERROR.into());
+                }
             }
         }
         return Ok((server, udp, user, early_tcp));

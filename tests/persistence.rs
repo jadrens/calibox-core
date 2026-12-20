@@ -78,7 +78,9 @@ async fn api_json(
     let url = format!("http://{addr}{path}");
     let mut req = client.request(method, url);
     if let Some(payload) = body {
-        req = req.json(&payload);
+        req = req
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&payload)?);
     }
     let resp = req.send().await?;
     let status = resp.status().as_u16();
@@ -187,10 +189,11 @@ async fn select_db_persists_group_and_dialer_and_respects_opt_in_dbs() -> Result
                 "data-dir": data_dir,
                 "mode": "rule",
                 "find-process-mode": "always",
-                "persist-runtime-config": false,
-                "save-test-history": false
+                "enable-persist-runtime-config": false,
+                "enable-save-test-history": false
             },
             "api": {
+                "enable": true,
                 "listen": controller_addr
             },
             "dns": { "enable": false },
@@ -347,10 +350,11 @@ async fn opt_in_config_db_and_history_db_persist_across_restart() -> Result<()> 
                 "data-dir": data_dir,
                 "mode": "rule",
                 "find-process-mode": "always",
-                "persist-runtime-config": true,
-                "save-test-history": true
+                "enable-persist-runtime-config": true,
+                "enable-save-test-history": true
             },
             "api": {
+                "enable": true,
                 "listen": controller_addr
             },
             "dns": { "enable": false },
@@ -372,10 +376,34 @@ async fn opt_in_config_db_and_history_db_persist_across_restart() -> Result<()> 
             controller_addr,
             Method::PATCH,
             "/configs",
-            Some(json!({ "mode": "global", "find-process-mode": "strict", "sniffing": false })),
+            Some(json!({
+                "mode": "global",
+                "find-process-mode": "strict",
+                "sniffing": false,
+                "dns": {
+                    "prefer": "ipv4",
+                    "ipv6": true,
+                    "cache": { "algorithm": "lfu" },
+                    "fake-ip": { "mode": "sequential" }
+                },
+                "tun": {
+                    "stack": "smoltcp",
+                    "mtu": 1400,
+                    "forward-icmp": "proxy"
+                }
+            })),
             204,
         )
         .await?;
+        let live_configs =
+            api_json(&client, controller_addr, Method::GET, "/configs", None, 200).await?;
+        assert_eq!(live_configs["dns"]["prefer"], "ipv4");
+        assert_eq!(live_configs["dns"]["ipv6"], true);
+        assert_eq!(live_configs["dns"]["cache"]["algorithm"], "lfu");
+        assert_eq!(live_configs["dns"]["fake-ip"]["mode"], "sequential");
+        assert_eq!(live_configs["tun"]["stack"], "smoltcp");
+        assert_eq!(live_configs["tun"]["mtu"], 1400);
+        assert_eq!(live_configs["tun"]["forward-icmp"], "proxy");
         let probe_url = format!(
             "/proxies/a/delay?url=http://{probe_origin}/generate_204&timeout=2000&expected=204"
         );
@@ -392,6 +420,13 @@ async fn opt_in_config_db_and_history_db_persist_across_restart() -> Result<()> 
         assert_eq!(configs["mode"], "global");
         assert_eq!(configs["find-process-mode"], "strict");
         assert_eq!(configs["sniffing"], false);
+        assert_eq!(configs["dns"]["prefer"], "ipv4");
+        assert_eq!(configs["dns"]["ipv6"], true);
+        assert_eq!(configs["dns"]["cache"]["algorithm"], "lfu");
+        assert_eq!(configs["dns"]["fake-ip"]["mode"], "sequential");
+        assert_eq!(configs["tun"]["stack"], "smoltcp");
+        assert_eq!(configs["tun"]["mtu"], 1400);
+        assert_eq!(configs["tun"]["forward-icmp"], "proxy");
 
         let a_proxy = api_json(
             &client,
@@ -433,6 +468,7 @@ async fn migrates_legacy_selections_json_into_select_db() -> Result<()> {
                 "data-dir": data_dir
             },
             "api": {
+                "enable": true,
                 "listen": controller_addr,
                 "secret": secret,
                 "ui": "./dashboard"
@@ -472,10 +508,379 @@ async fn migrates_legacy_selections_json_into_select_db() -> Result<()> {
             .send()
             .await?;
         assert_eq!(pick_resp.status().as_u16(), 200);
-        let pick: Value = pick_resp.json().await?;
+        let pick: Value = serde_json::from_str(&pick_resp.text().await?)?;
         assert_eq!(pick["now"], "b");
         assert!(data_dir.join("select.db").is_file());
         stop_core(child).await?;
+        Ok(())
+    })
+    .await?
+}
+
+async fn stop_core_graceful(mut guard: ChildGuard) -> Result<()> {
+    if let Some(mut child) = guard.0.take() {
+        if let Some(pid) = child.id() {
+            // SAFETY: sending SIGTERM to our live child PID triggers graceful shutdown.
+            unsafe {
+                libc::kill(pid as i32, libc::SIGTERM);
+            }
+        }
+        let _ = timeout(Duration::from_secs(5), child.wait()).await?;
+    }
+    Ok(())
+}
+
+async fn send_socks5_http_request(
+    socks_addr: SocketAddr,
+    auth: Option<(&str, &str)>,
+    host: &str,
+    port: u16,
+) -> Result<()> {
+    let mut sock = TcpStream::connect(socks_addr).await?;
+    if let Some((user, pass)) = auth {
+        sock.write_all(&[5, 1, 2]).await?;
+        let mut method = [0u8; 2];
+        sock.read_exact(&mut method).await?;
+        ensure!(method == [5, 2], "expected user/pass auth");
+        let mut frame = Vec::with_capacity(3 + user.len() + pass.len());
+        frame.push(1);
+        frame.push(user.len() as u8);
+        frame.extend_from_slice(user.as_bytes());
+        frame.push(pass.len() as u8);
+        frame.extend_from_slice(pass.as_bytes());
+        sock.write_all(&frame).await?;
+        let mut auth_res = [0u8; 2];
+        sock.read_exact(&mut auth_res).await?;
+        ensure!(auth_res == [1, 0], "socks5 auth failed");
+    } else {
+        sock.write_all(&[5, 1, 0]).await?;
+        let mut method = [0u8; 2];
+        sock.read_exact(&mut method).await?;
+        ensure!(method == [5, 0], "expected no-auth");
+    }
+
+    let host_bytes = host.as_bytes();
+    let mut req = Vec::with_capacity(7 + host_bytes.len());
+    req.extend_from_slice(&[5, 1, 0, 3, host_bytes.len() as u8]);
+    req.extend_from_slice(host_bytes);
+    req.extend_from_slice(&port.to_be_bytes());
+    sock.write_all(&req).await?;
+    let mut rep = [0u8; 10];
+    sock.read_exact(&mut rep).await?;
+    ensure!(rep[1] == 0, "socks5 connect failed: {}", rep[1]);
+
+    sock.write_all(b"GET /generate_204 HTTP/1.1\r\nHost: stat.example\r\nConnection: close\r\n\r\n")
+        .await?;
+    let mut resp = Vec::new();
+    sock.read_to_end(&mut resp).await?;
+    ensure!(!resp.is_empty(), "empty HTTP response");
+    Ok(())
+}
+
+#[tokio::test]
+async fn stat_db_persists_traffic_across_restart_and_honors_selective_switches() -> Result<()> {
+    timeout(Duration::from_secs(25), async {
+        let dir = tempfile::tempdir()?;
+        let data_dir = dir.path().join("state");
+        let origin = spawn_http_204_server().await?;
+        let upstream = spawn_socks5_forwarder(origin).await?;
+        let socks_addr = reserve_port().await?;
+        let controller_addr = reserve_port().await?;
+
+        let cfg_path = dir.path().join("config.yaml");
+        let cfg = json!({
+            "config": {
+                "data-dir": data_dir,
+                "mode": "rule",
+                "find-process-mode": "always",
+                "enable-persist-runtime-config": true
+            },
+            "api": {
+                "enable": true,
+                "listen": controller_addr
+            },
+            "stats": {
+                "persist": true,
+                "users": true,
+                "connections": true,
+                "apps": true
+            },
+            "users": [
+                { "name": "alice", "short-password": "secret" }
+            ],
+            "dns": { "enable": false },
+            "sniffer": { "enable": false },
+            "inbounds": [
+                {
+                    "name": "auth-socks",
+                    "type": "socks5",
+                    "listen": socks_addr,
+                    "users": [
+                        { "user": "alice" }
+                    ]
+                }
+            ],
+            "outbounds": [
+                { "name": "edge", "type": "socks5", "server": "127.0.0.1", "port": upstream.port() }
+            ],
+            "route": [ "MATCH,edge" ]
+        });
+        std::fs::write(&cfg_path, cfg.to_string())?;
+
+        let client = Client::builder().no_proxy().build()?;
+        let child1 = start_core(&cfg_path, socks_addr, controller_addr).await?;
+        send_socks5_http_request(
+            socks_addr,
+            Some(("alice", "secret")),
+            "stat.example",
+            origin.port(),
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let stats1 = api_json(&client, controller_addr, Method::GET, "/stats", None, 200).await?;
+        let up1 = stats1["uploadTotal"].as_u64().unwrap_or(0);
+        let down1 = stats1["downloadTotal"].as_u64().unwrap_or(0);
+        assert!(up1 > 0 && down1 > 0, "expected traffic in run 1: {stats1}");
+        assert_eq!(stats1["users"][0]["key"], "alice");
+        assert_eq!(stats1["domains"][0]["key"], "stat.example");
+        assert_eq!(stats1["outbounds"][0]["key"], "edge");
+
+        // Graceful SIGTERM flushes stat.db synchronously on retire.
+        stop_core_graceful(child1).await?;
+        assert!(data_dir.join("stat.db").is_file());
+
+        // Run 2: verify stat.db restored 100% of traffic & user stats, then disable all metering switches.
+        let child2 = start_core(&cfg_path, socks_addr, controller_addr).await?;
+        let stats2 = api_json(&client, controller_addr, Method::GET, "/stats", None, 200).await?;
+        assert_eq!(stats2["uploadTotal"].as_u64(), Some(up1));
+        assert_eq!(stats2["downloadTotal"].as_u64(), Some(down1));
+        assert_eq!(stats2["users"][0]["key"], "alice");
+        assert_eq!(stats2["users"][0]["upload"].as_u64(), Some(up1));
+        let users2 = api_json(&client, controller_addr, Method::GET, "/users", None, 200).await?;
+        assert_eq!(users2["users"]["alice"]["upload"].as_u64(), Some(up1));
+        assert_eq!(users2["users"]["alice"]["download"].as_u64(), Some(down1));
+
+        // Turn off connections, apps, and users via PATCH /configs (function-pointer hot swap).
+        api_json(
+            &client,
+            controller_addr,
+            Method::PATCH,
+            "/configs",
+            Some(json!({
+                "stats": {
+                    "connections": false,
+                    "apps": false,
+                    "users": false
+                }
+            })),
+            204,
+        )
+        .await?;
+        let configs2 =
+            api_json(&client, controller_addr, Method::GET, "/configs", None, 200).await?;
+        assert_eq!(
+            configs2["stats"],
+            json!({
+                "persist": true,
+                "users": false,
+                "connections": false,
+                "apps": false
+            })
+        );
+
+        // Send another request while all metering dimensions are disabled -> counters stay untouched!
+        send_socks5_http_request(
+            socks_addr,
+            Some(("alice", "secret")),
+            "untracked.example",
+            origin.port(),
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let stats_after_off =
+            api_json(&client, controller_addr, Method::GET, "/stats", None, 200).await?;
+        assert_eq!(stats_after_off["uploadTotal"].as_u64(), Some(up1));
+        assert_eq!(stats_after_off["downloadTotal"].as_u64(), Some(down1));
+        assert!(
+            !stats_after_off["domains"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["key"] == "untracked.example")
+        );
+
+        // DELETE /stats clears both memory and stat.db across restarts.
+        api_json(&client, controller_addr, Method::DELETE, "/stats", None, 204).await?;
+        stop_core_graceful(child2).await?;
+
+        let child3 = start_core(&cfg_path, socks_addr, controller_addr).await?;
+        let stats3 = api_json(&client, controller_addr, Method::GET, "/stats", None, 200).await?;
+        assert_eq!(stats3["uploadTotal"].as_u64(), Some(0));
+        assert_eq!(stats3["downloadTotal"].as_u64(), Some(0));
+        assert_eq!(stats3["config"]["connections"], false);
+        assert_eq!(stats3["config"]["apps"], false);
+        assert_eq!(stats3["config"]["users"], false);
+        stop_core_graceful(child3).await?;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn dynamic_persist_toggle_and_overrides_management_work_across_restarts() -> Result<()> {
+    timeout(Duration::from_secs(25), async {
+        let dir = tempfile::tempdir()?;
+        let data_dir = dir.path().join("state");
+        let probe_origin = spawn_http_204_server().await?;
+        let upstream_a = spawn_socks5_forwarder(probe_origin).await?;
+        let socks_addr = reserve_port().await?;
+        let controller_addr = reserve_port().await?;
+
+        let cfg_path = dir.path().join("config.yaml");
+        let cfg = json!({
+            "config": {
+                "data-dir": data_dir,
+                "mode": "rule",
+                "log-level": "info",
+                "find-process-mode": "always",
+                "enable-persist-runtime-config": false,
+                "enable-unified-delay": false
+            },
+            "api": {
+                "enable": true,
+                "listen": controller_addr
+            },
+            "dns": {
+                "enable": false,
+                "mode": "fake-ip",
+                "prefer": "default",
+                "enable-ipv6": false,
+                "ns": ["udp://1.1.1.1"]
+            },
+            "sniffer": { "enable": true },
+            "inbounds": [
+                { "name": "local", "type": "socks5", "listen": socks_addr }
+            ],
+            "outbounds": [
+                { "name": "a", "type": "socks5", "server": "127.0.0.1", "port": upstream_a.port() }
+            ],
+            "route": [ "MATCH,a" ]
+        });
+        std::fs::write(&cfg_path, cfg.to_string())?;
+
+        let client = Client::builder().no_proxy().build()?;
+        let child1 = start_core(&cfg_path, socks_addr, controller_addr).await?;
+
+        // Initially disabled; GET /configs/overrides must not create config.db on disk.
+        let initial_cfg =
+            api_json(&client, controller_addr, Method::GET, "/configs", None, 200).await?;
+        assert_eq!(initial_cfg["persist-runtime-config"], json!(false));
+        assert_eq!(initial_cfg["persisted-overrides-count"], json!(0));
+
+        let initial_ov = api_json(
+            &client,
+            controller_addr,
+            Method::GET,
+            "/configs/overrides",
+            None,
+            200,
+        )
+        .await?;
+        assert_eq!(initial_ov["persist_enabled"], json!(false));
+        assert_eq!(initial_ov["count"], json!(0));
+        assert!(!data_dir.join("config.db").exists());
+
+        // Mutate mode & dns.prefer in memory first, then enable persist-runtime-config dynamically!
+        api_json(
+            &client,
+            controller_addr,
+            Method::PATCH,
+            "/configs",
+            Some(json!({
+                "mode": "global",
+                "sniffing": false,
+                "dns": { "prefer": "ipv4", "ipv6": true }
+            })),
+            204,
+        )
+        .await?;
+        assert!(!data_dir.join("config.db").exists());
+
+        api_json(
+            &client,
+            controller_addr,
+            Method::PATCH,
+            "/configs",
+            Some(json!({ "persist-runtime-config": true })),
+            204,
+        )
+        .await?;
+        assert!(data_dir.join("config.db").is_file());
+
+        let ov = api_json(
+            &client,
+            controller_addr,
+            Method::GET,
+            "/configs/overrides",
+            None,
+            200,
+        )
+        .await?;
+        assert_eq!(ov["persist_enabled"], json!(true));
+        assert_eq!(ov["count"], json!(4));
+
+        stop_core(child1).await?;
+
+        // Restart even though YAML still says enable-persist-runtime-config: false!
+        let child2 = start_core(&cfg_path, socks_addr, controller_addr).await?;
+        let cfg2 = api_json(&client, controller_addr, Method::GET, "/configs", None, 200).await?;
+        assert_eq!(cfg2["persist-runtime-config"], json!(true));
+        assert_eq!(cfg2["persisted-overrides-count"], json!(4));
+        assert_eq!(cfg2["mode"], json!("global"));
+        assert_eq!(cfg2["sniffing"], json!(false));
+        assert_eq!(cfg2["dns"]["prefer"], json!("ipv4"));
+        assert_eq!(cfg2["dns"]["ipv6"], json!(true));
+
+        // Reset a single nested key (dns.prefer) live without touching dns.ipv6!
+        let after_del_one = api_json(
+            &client,
+            controller_addr,
+            Method::DELETE,
+            "/configs/overrides/dns.prefer",
+            None,
+            200,
+        )
+        .await?;
+        assert_eq!(after_del_one["count"], json!(3));
+
+        let cfg_after_one =
+            api_json(&client, controller_addr, Method::GET, "/configs", None, 200).await?;
+        assert_eq!(cfg_after_one["dns"]["prefer"], json!("default"));
+        assert_eq!(cfg_after_one["dns"]["ipv6"], json!(true));
+
+        // Clear all remaining overrides live; persistence toggle remains true, values revert to YAML.
+        let after_clear = api_json(
+            &client,
+            controller_addr,
+            Method::DELETE,
+            "/configs/overrides",
+            None,
+            200,
+        )
+        .await?;
+        assert_eq!(after_clear["persist_enabled"], json!(true));
+        assert_eq!(after_clear["count"], json!(0));
+
+        let cfg_after_clear =
+            api_json(&client, controller_addr, Method::GET, "/configs", None, 200).await?;
+        assert_eq!(cfg_after_clear["persist-runtime-config"], json!(true));
+        assert_eq!(cfg_after_clear["persisted-overrides-count"], json!(0));
+        assert_eq!(cfg_after_clear["mode"], json!("rule"));
+        assert_eq!(cfg_after_clear["sniffing"], json!(true));
+        assert_eq!(cfg_after_clear["dns"]["ipv6"], json!(false));
+
+        stop_core(child2).await?;
         Ok(())
     })
     .await?

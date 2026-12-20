@@ -1,58 +1,385 @@
+use crate::accounting::{Account, UnlimitedGuard};
+use crate::state::{PersistedBucketRow, PersistedStatsSnapshot};
+use calibox_config::{Mode, ProcessMode, ResolvedStatsConfig};
+use calibox_route::OwnerLookup;
+use calibox_transport::udp::{Association, Datagram};
 use calibox_transport::{CancellationToken, Flow, Stream};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicPtr, AtomicU64, Ordering::Relaxed},
     },
     task::{Context, Poll},
     time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+#[repr(align(64))]
 #[derive(Default)]
+struct PaddedAtomicU64(AtomicU64);
+
+pub struct MeterOps {
+    pub upload: fn(&MeterInner, usize),
+    pub download: fn(&MeterInner, usize),
+    pub on_drop: fn(&mut MeterInner),
+}
+
+#[allow(clippy::type_complexity)]
+pub struct StatsOps {
+    pub flags: ResolvedStatsConfig,
+    pub resolve_owner: fn(Mode, ProcessMode, OwnerLookup) -> OwnerLookup,
+    pub open: fn(
+        stats: &Arc<Stats>,
+        flow: Flow,
+        route: Decision,
+        network: &'static str,
+        account: Option<UnlimitedGuard>,
+        user_name: Option<Arc<str>>,
+        close: CancellationToken,
+    ) -> Meter,
+    pub wrap_tcp: fn(
+        stats: &Arc<Stats>,
+        stream: Stream,
+        flow: Flow,
+        route: Decision,
+        is_direct: bool,
+        account: Option<UnlimitedGuard>,
+        user_name: Option<Arc<str>>,
+        close: CancellationToken,
+    ) -> Stream,
+    pub wrap_udp: fn(
+        stats: &Arc<Stats>,
+        session: Association,
+        flow: Flow,
+        route: Decision,
+        account: Option<UnlimitedGuard>,
+        user_name: Option<Arc<str>>,
+        close: CancellationToken,
+    ) -> Association,
+    pub wrap_meter_tcp: fn(stream: Stream, meter: Meter) -> Stream,
+}
+
 pub struct Stats {
     pub retired: CancellationToken,
+    ops: AtomicPtr<StatsOps>,
+    dirty_seq: PaddedAtomicU64,
     registry: Mutex<Registry>,
-    up: AtomicU64,
-    down: AtomicU64,
+    up: PaddedAtomicU64,
+    down: PaddedAtomicU64,
     rate: Mutex<(u64, u64)>,
 }
+
+impl Default for Stats {
+    fn default() -> Self {
+        Self::with_config(ResolvedStatsConfig::default())
+    }
+}
+
 #[derive(Default)]
 struct Registry {
     active: BTreeMap<u64, Arc<Connection>>,
     closed: Totals,
+    reset_at: i64,
+}
+
+const MAX_TRACKED_BUCKETS: usize = 2048;
+
+#[derive(Default, Clone)]
+struct BucketStat {
+    upload: u64,
+    download: u64,
+    closed_connections: u64,
+    active_connections: u64,
+    uid: Option<u32>,
+    process: Option<String>,
 }
 
 // Fold finished sessions once on drop. Only snapshots need to group live counters.
 #[derive(Default, Clone)]
 struct Totals {
-    inbounds: BTreeMap<String, [u64; 2]>,
-    outbounds: BTreeMap<String, [u64; 2]>,
+    inbounds: BTreeMap<String, BucketStat>,
+    outbounds: BTreeMap<String, BucketStat>,
+    apps: BTreeMap<String, BucketStat>,
+    domains: BTreeMap<String, BucketStat>,
+    users: BTreeMap<String, BucketStat>,
+    closed_total: u64,
 }
 
 impl Totals {
-    fn record(&mut self, c: &Connection, upload: u64, download: u64) {
-        for (map, name) in [
-            (&mut self.inbounds, &c.flow.inbound),
-            (&mut self.outbounds, &c.route.chains[0]),
-        ] {
-            let entry = map.entry(name.clone()).or_default();
-            entry[0] += upload;
-            entry[1] += download;
+    #[allow(clippy::too_many_arguments)]
+    fn record_bucket(
+        map: &mut BTreeMap<String, BucketStat>,
+        raw_key: &str,
+        cap: Option<usize>,
+        upload: u64,
+        download: u64,
+        active: bool,
+        uid: Option<u32>,
+        process: Option<&str>,
+    ) {
+        let key = if let Some(limit) = cap
+            && map.len() >= limit
+            && !map.contains_key(raw_key)
+        {
+            "(other)"
+        } else {
+            raw_key
+        };
+        if let Some(entry) = map.get_mut(key) {
+            entry.upload = entry.upload.saturating_add(upload);
+            entry.download = entry.download.saturating_add(download);
+            if active {
+                entry.active_connections += 1;
+            } else {
+                entry.closed_connections += 1;
+            }
+            if entry.uid.is_none() && uid.is_some() && key != "(other)" {
+                entry.uid = uid;
+            }
+            if entry.process.is_none()
+                && let Some(p) = process.filter(|s| !s.is_empty())
+                && key != "(other)"
+            {
+                entry.process = Some(p.to_owned());
+            }
+        } else {
+            map.insert(
+                key.to_owned(),
+                BucketStat {
+                    upload,
+                    download,
+                    closed_connections: u64::from(!active),
+                    active_connections: u64::from(active),
+                    uid: (key != "(other)").then_some(uid).flatten(),
+                    process: (key != "(other)")
+                        .then(|| process.filter(|s| !s.is_empty()).map(str::to_owned))
+                        .flatten(),
+                },
+            );
+        }
+    }
+
+    fn record_selective<const CONN: bool, const APPS: bool, const USERS: bool>(
+        &mut self,
+        c: &Connection,
+        upload: u64,
+        download: u64,
+        active: bool,
+    ) {
+        if CONN {
+            if !active {
+                self.closed_total = self.closed_total.saturating_add(1);
+            }
+            Self::record_bucket(
+                &mut self.inbounds,
+                c.flow.inbound.as_str(),
+                None,
+                upload,
+                download,
+                active,
+                None,
+                None,
+            );
+            let outbound = c.route.chains.first().map_or("DIRECT", String::as_str);
+            Self::record_bucket(
+                &mut self.outbounds,
+                outbound,
+                None,
+                upload,
+                download,
+                active,
+                None,
+                None,
+            );
+
+            let raw_domain = c
+                .route
+                .sniff_host
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| (!c.flow.host.is_empty()).then_some(c.flow.host.as_str()))
+                .unwrap_or("unknown");
+            let domain_lower = raw_domain.trim().trim_end_matches('.').to_ascii_lowercase();
+            let domain_key = if domain_lower.is_empty() {
+                "unknown"
+            } else {
+                domain_lower.as_str()
+            };
+            Self::record_bucket(
+                &mut self.domains,
+                domain_key,
+                Some(MAX_TRACKED_BUCKETS),
+                upload,
+                download,
+                active,
+                None,
+                None,
+            );
+        }
+
+        if APPS {
+            let proc_name = c.route.process.as_deref().filter(|s| !s.is_empty());
+            let app_key_owned;
+            let app_key = if let Some(p) = proc_name {
+                p
+            } else if let Some(uid) = c.route.uid {
+                app_key_owned = format!("uid:{uid}");
+                app_key_owned.as_str()
+            } else {
+                "unknown"
+            };
+            Self::record_bucket(
+                &mut self.apps,
+                app_key,
+                Some(MAX_TRACKED_BUCKETS),
+                upload,
+                download,
+                active,
+                c.route.uid,
+                proc_name,
+            );
+        }
+
+        if USERS
+            && let Some(user) = c.user_name.as_deref().filter(|s| !s.is_empty())
+        {
+            Self::record_bucket(
+                &mut self.users,
+                user,
+                Some(MAX_TRACKED_BUCKETS),
+                upload,
+                download,
+                active,
+                None,
+                None,
+            );
+        }
+    }
+
+    fn record_runtime(
+        &mut self,
+        c: &Connection,
+        upload: u64,
+        download: u64,
+        active: bool,
+        flags: ResolvedStatsConfig,
+    ) {
+        match (flags.connections, flags.apps, flags.users) {
+            (true, true, true) => self.record_selective::<true, true, true>(c, upload, download, active),
+            (true, true, false) => self.record_selective::<true, true, false>(c, upload, download, active),
+            (true, false, true) => self.record_selective::<true, false, true>(c, upload, download, active),
+            (true, false, false) => self.record_selective::<true, false, false>(c, upload, download, active),
+            (false, true, true) => self.record_selective::<false, true, true>(c, upload, download, active),
+            (false, true, false) => self.record_selective::<false, true, false>(c, upload, download, active),
+            (false, false, true) => self.record_selective::<false, false, true>(c, upload, download, active),
+            (false, false, false) => {}
         }
     }
 }
 
-fn grouped(map: BTreeMap<String, [u64; 2]>) -> Value {
+fn bucket_map_to_rows(map: &BTreeMap<String, BucketStat>) -> Vec<PersistedBucketRow> {
+    map.iter()
+        .map(|(k, b)| PersistedBucketRow {
+            key: k.clone(),
+            upload: b.upload,
+            download: b.download,
+            connections: b.closed_connections.saturating_add(b.active_connections),
+            uid: b.uid,
+            process: b.process.clone(),
+        })
+        .collect()
+}
+
+fn merge_rows_into_bucket_map(
+    map: &mut BTreeMap<String, BucketStat>,
+    rows: &[PersistedBucketRow],
+    cap: Option<usize>,
+) {
+    for r in rows {
+        let key = if let Some(limit) = cap
+            && map.len() >= limit
+            && !map.contains_key(&r.key)
+        {
+            "(other)"
+        } else {
+            r.key.as_str()
+        };
+        if let Some(entry) = map.get_mut(key) {
+            entry.upload = entry.upload.saturating_add(r.upload);
+            entry.download = entry.download.saturating_add(r.download);
+            entry.closed_connections = entry.closed_connections.saturating_add(r.connections);
+            if entry.uid.is_none() && r.uid.is_some() && key != "(other)" {
+                entry.uid = r.uid;
+            }
+            if entry.process.is_none() && r.process.is_some() && key != "(other)" {
+                entry.process = r.process.clone();
+            }
+        } else {
+            map.insert(
+                key.to_owned(),
+                BucketStat {
+                    upload: r.upload,
+                    download: r.download,
+                    closed_connections: r.connections,
+                    active_connections: 0,
+                    uid: (key != "(other)").then_some(r.uid).flatten(),
+                    process: (key != "(other)").then(|| r.process.clone()).flatten(),
+                },
+            );
+        }
+    }
+}
+
+fn grouped(map: BTreeMap<String, BucketStat>) -> Value {
     Value::Object(
         map.into_iter()
-            .map(|(name, [upload, download])| (name, json!({"upload":upload,"download":download})))
+            .map(|(name, b)| (name, json!({"upload": b.upload, "download": b.download})))
             .collect(),
     )
+}
+
+fn sorted_bucket_list(map: BTreeMap<String, BucketStat>, include_app_meta: bool) -> Vec<Value> {
+    let mut entries: Vec<(String, BucketStat)> = map.into_iter().collect();
+    entries.sort_by(|(ka, a), (kb, b)| {
+        let ta = a.upload.saturating_add(a.download);
+        let tb = b.upload.saturating_add(b.download);
+        tb.cmp(&ta)
+            .then_with(|| {
+                let ca = a.active_connections.saturating_add(a.closed_connections);
+                let cb = b.active_connections.saturating_add(b.closed_connections);
+                cb.cmp(&ca)
+            })
+            .then_with(|| ka.cmp(kb))
+    });
+    entries
+        .into_iter()
+        .map(|(key, b)| {
+            let connections = b.active_connections.saturating_add(b.closed_connections);
+            if include_app_meta {
+                json!({
+                    "key": key,
+                    "upload": b.upload,
+                    "download": b.download,
+                    "connections": connections,
+                    "active": b.active_connections,
+                    "uid": b.uid,
+                    "process": b.process.unwrap_or_default(),
+                })
+            } else {
+                json!({
+                    "key": key,
+                    "upload": b.upload,
+                    "download": b.download,
+                    "connections": connections,
+                    "active": b.active_connections,
+                })
+            }
+        })
+        .collect()
 }
 
 pub struct Decision {
@@ -62,31 +389,42 @@ pub struct Decision {
     pub path: Option<std::path::PathBuf>,
     pub uid: Option<u32>,
     pub sniff_host: Option<String>,
+    pub user_name: Option<Arc<str>>,
 }
 
 struct Connection {
     close: CancellationToken,
     network: &'static str,
+    start: String,
     flow: Flow,
     route: Decision,
+    user_name: Option<Arc<str>>,
     upload: AtomicU64,
     download: AtomicU64,
 }
 
 impl Connection {
-    fn snapshot(&self, id: u64, totals: &mut Totals) -> Value {
+    fn snapshot(&self, id: u64, totals: &mut Totals, flags: ResolvedStatsConfig) -> Value {
         let upload = self.upload.load(Relaxed);
         let download = self.download.load(Relaxed);
-        totals.record(self, upload, download);
+        totals.record_runtime(self, upload, download, true, flags);
+        let destination_ip = self
+            .flow
+            .host
+            .parse::<std::net::IpAddr>()
+            .map_or_else(|_| String::new(), |ip| ip.to_string());
         json!({
             "id": id.to_string(),
+            "start": self.start,
             "metadata": {
                 "network": self.network,
+                "type": self.flow.inbound,
                 "process": self.route.process.as_deref().unwrap_or_default(),
                 "processPath": self.route.path.as_ref().and_then(|p| p.to_str()).unwrap_or_default(),
                 "uid": self.route.uid,
                 "inboundName": self.flow.inbound,
                 "host": self.flow.host,
+                "destinationIP": destination_ip,
                 "sniffHost": self.route.sniff_host.as_deref().unwrap_or_default(),
                 "sourceIP": self.flow.source.ip(),
                 "sourcePort": self.flow.source.port().to_string(),
@@ -101,37 +439,603 @@ impl Connection {
     }
 }
 
-impl Stats {
-    pub async fn sample(self: Arc<Self>) {
-        let mut previous = (0, 0);
-        loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            let current = (self.up.load(Relaxed), self.down.load(Relaxed));
-            *self.rate.lock() = (current.0 - previous.0, current.1 - previous.1);
-            previous = current;
+pub struct ConnSession {
+    id: u64,
+    connection: Arc<Connection>,
+    stats: Arc<Stats>,
+    account: Option<UnlimitedGuard>,
+}
+
+pub struct UserOnlySession {
+    stats: Arc<Stats>,
+    account: Option<UnlimitedGuard>,
+    user_name: Option<Arc<str>>,
+    outbound: String,
+    close: CancellationToken,
+    upload: AtomicU64,
+    download: AtomicU64,
+}
+
+pub enum MeterInner {
+    None,
+    UserOnly(Box<UserOnlySession>),
+    Conn(ConnSession),
+}
+
+fn meter_noop_io(_inner: &MeterInner, _n: usize) {}
+fn meter_noop_drop(_inner: &mut MeterInner) {}
+
+static METER_NOOP_OPS: MeterOps = MeterOps {
+    upload: meter_noop_io,
+    download: meter_noop_io,
+    on_drop: meter_noop_drop,
+};
+
+fn meter_user_upload<const PERSIST: bool>(inner: &MeterInner, n: usize) {
+    if let MeterInner::UserOnly(s) = inner {
+        s.stats.up.0.fetch_add(n as u64, Relaxed);
+        s.upload.fetch_add(n as u64, Relaxed);
+        if let Some(acc) = &s.account {
+            acc.upload(n);
+        }
+        if PERSIST {
+            s.stats.dirty_seq.0.fetch_add(1, Relaxed);
         }
     }
+}
+
+fn meter_user_download<const PERSIST: bool>(inner: &MeterInner, n: usize) {
+    if let MeterInner::UserOnly(s) = inner {
+        s.stats.down.0.fetch_add(n as u64, Relaxed);
+        s.download.fetch_add(n as u64, Relaxed);
+        if let Some(acc) = &s.account {
+            acc.download(n);
+        }
+        if PERSIST {
+            s.stats.dirty_seq.0.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+fn meter_user_drop<const PERSIST: bool>(inner: &mut MeterInner) {
+    if let MeterInner::UserOnly(s) = inner {
+        if let Some(user) = s.user_name.as_deref().filter(|u| !u.is_empty()) {
+            let up = s.upload.load(Relaxed);
+            let down = s.download.load(Relaxed);
+            let mut reg = s.stats.registry.lock();
+            Totals::record_bucket(
+                &mut reg.closed.users,
+                user,
+                Some(MAX_TRACKED_BUCKETS),
+                up,
+                down,
+                false,
+                None,
+                None,
+            );
+        }
+        if PERSIST {
+            s.stats.dirty_seq.0.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+fn meter_conn_upload<const USERS: bool, const PERSIST: bool>(inner: &MeterInner, n: usize) {
+    if let MeterInner::Conn(s) = inner {
+        s.stats.up.0.fetch_add(n as u64, Relaxed);
+        s.connection.upload.fetch_add(n as u64, Relaxed);
+        if USERS
+            && let Some(acc) = &s.account
+        {
+            acc.upload(n);
+        }
+        if PERSIST {
+            s.stats.dirty_seq.0.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+fn meter_conn_download<const USERS: bool, const PERSIST: bool>(inner: &MeterInner, n: usize) {
+    if let MeterInner::Conn(s) = inner {
+        s.stats.down.0.fetch_add(n as u64, Relaxed);
+        s.connection.download.fetch_add(n as u64, Relaxed);
+        if USERS
+            && let Some(acc) = &s.account
+        {
+            acc.download(n);
+        }
+        if PERSIST {
+            s.stats.dirty_seq.0.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+fn meter_conn_drop<const CONN: bool, const APPS: bool, const USERS: bool, const PERSIST: bool>(
+    inner: &mut MeterInner,
+) {
+    if let MeterInner::Conn(s) = inner {
+        let mut registry = s.stats.registry.lock();
+        registry.active.remove(&s.id);
+        let c = &s.connection;
+        registry.closed.record_selective::<CONN, APPS, USERS>(
+            c,
+            c.upload.load(Relaxed),
+            c.download.load(Relaxed),
+            false,
+        );
+        drop(registry);
+        if PERSIST {
+            s.stats.dirty_seq.0.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+struct UserOpsHolder<const PERSIST: bool>;
+impl<const PERSIST: bool> UserOpsHolder<PERSIST> {
+    const OPS: MeterOps = MeterOps {
+        upload: meter_user_upload::<PERSIST>,
+        download: meter_user_download::<PERSIST>,
+        on_drop: meter_user_drop::<PERSIST>,
+    };
+}
+
+struct ConnOpsHolder<const CONN: bool, const APPS: bool, const USERS: bool, const PERSIST: bool>;
+impl<const CONN: bool, const APPS: bool, const USERS: bool, const PERSIST: bool>
+    ConnOpsHolder<CONN, APPS, USERS, PERSIST>
+{
+    const OPS: MeterOps = MeterOps {
+        upload: meter_conn_upload::<USERS, PERSIST>,
+        download: meter_conn_download::<USERS, PERSIST>,
+        on_drop: meter_conn_drop::<CONN, APPS, USERS, PERSIST>,
+    };
+}
+
+fn resolve_owner_with_apps(
+    mode: Mode,
+    process: ProcessMode,
+    router_lookup: OwnerLookup,
+) -> OwnerLookup {
+    match (process, mode) {
+        (ProcessMode::Off, _) => OwnerLookup::None,
+        (ProcessMode::Always, _) => OwnerLookup::Process,
+        (ProcessMode::Strict, Mode::Rule) => router_lookup,
+        _ => OwnerLookup::None,
+    }
+}
+
+fn resolve_owner_without_apps(
+    mode: Mode,
+    process: ProcessMode,
+    router_lookup: OwnerLookup,
+) -> OwnerLookup {
+    match (process, mode) {
+        (ProcessMode::Off, _) => OwnerLookup::None,
+        (_, Mode::Rule) => router_lookup,
+        _ => OwnerLookup::None,
+    }
+}
+
+fn open_fn<const CONN: bool, const APPS: bool, const USERS: bool, const PERSIST: bool>(
+    stats: &Arc<Stats>,
+    flow: Flow,
+    route: Decision,
+    network: &'static str,
+    account: Option<UnlimitedGuard>,
+    user_name: Option<Arc<str>>,
+    close: CancellationToken,
+) -> Meter {
+    if !CONN && !APPS {
+        if USERS && (account.is_some() || user_name.is_some()) {
+            let outbound = route
+                .chains
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "DIRECT".to_owned());
+            return Meter {
+                ops: &UserOpsHolder::<PERSIST>::OPS,
+                inner: MeterInner::UserOnly(Box::new(UserOnlySession {
+                    stats: stats.clone(),
+                    account,
+                    user_name,
+                    outbound,
+                    close,
+                    upload: AtomicU64::new(0),
+                    download: AtomicU64::new(0),
+                })),
+            };
+        }
+        return Meter {
+            ops: &METER_NOOP_OPS,
+            inner: MeterInner::None,
+        };
+    }
+
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, Relaxed);
+    let start = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default();
+    let connection = Arc::new(Connection {
+        close,
+        flow,
+        network,
+        start,
+        route,
+        user_name: if USERS { user_name } else { None },
+        upload: AtomicU64::new(0),
+        download: AtomicU64::new(0),
+    });
+    if CONN {
+        stats.registry.lock().active.insert(id, connection.clone());
+    }
+    Meter {
+        ops: &ConnOpsHolder::<CONN, APPS, USERS, PERSIST>::OPS,
+        inner: MeterInner::Conn(ConnSession {
+            id,
+            connection,
+            stats: stats.clone(),
+            account: if USERS { account } else { None },
+        }),
+    }
+}
+
+fn wrap_meter_tcp_fn<const CONN: bool, const APPS: bool, const USERS: bool>(
+    stream: Stream,
+    meter: Meter,
+) -> Stream {
+    if (!CONN && !APPS && !USERS) || matches!(meter.inner, MeterInner::None) {
+        drop(meter);
+        return stream;
+    }
+    Box::new(Tracked { meter, stream })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wrap_tcp_fn<const CONN: bool, const APPS: bool, const USERS: bool, const PERSIST: bool>(
+    stats: &Arc<Stats>,
+    stream: Stream,
+    flow: Flow,
+    route: Decision,
+    is_direct: bool,
+    account: Option<UnlimitedGuard>,
+    user_name: Option<Arc<str>>,
+    close: CancellationToken,
+) -> Stream {
+    if !CONN && !APPS && (!USERS || (account.is_none() && user_name.is_none())) {
+        if is_direct && (stream.as_ref() as &dyn std::any::Any).is::<tokio::net::TcpStream>() {
+            if let Ok(raw) = (stream as Box<dyn std::any::Any + Send>).downcast::<tokio::net::TcpStream>() {
+                return Box::new(DirectPassthrough(*raw));
+            }
+            return Box::new(tokio::io::empty());
+        }
+        return stream;
+    }
+    let meter = open_fn::<CONN, APPS, USERS, PERSIST>(
+        stats, flow, route, "tcp", account, user_name, close,
+    );
+    wrap_meter_tcp_fn::<CONN, APPS, USERS>(stream, meter)
+}
+
+fn wrap_udp_fn<const CONN: bool, const APPS: bool, const USERS: bool, const PERSIST: bool>(
+    stats: &Arc<Stats>,
+    session: Association,
+    flow: Flow,
+    route: Decision,
+    account: Option<UnlimitedGuard>,
+    user_name: Option<Arc<str>>,
+    close: CancellationToken,
+) -> Association {
+    if !CONN && !APPS && (!USERS || (account.is_none() && user_name.is_none())) {
+        return session;
+    }
+    let meter = open_fn::<CONN, APPS, USERS, PERSIST>(
+        stats, flow, route, "udp", account, user_name, close,
+    );
+    if matches!(meter.inner, MeterInner::None) {
+        return session;
+    }
+    Box::new(MeteredUdp { session, meter })
+}
+
+const fn make_stats_ops<
+    const CONN: bool,
+    const APPS: bool,
+    const USERS: bool,
+    const PERSIST: bool,
+>() -> StatsOps {
+    StatsOps {
+        flags: ResolvedStatsConfig {
+            persist: PERSIST,
+            users: USERS,
+            connections: CONN,
+            apps: APPS,
+        },
+        resolve_owner: if APPS {
+            resolve_owner_with_apps
+        } else {
+            resolve_owner_without_apps
+        },
+        open: open_fn::<CONN, APPS, USERS, PERSIST>,
+        wrap_tcp: wrap_tcp_fn::<CONN, APPS, USERS, PERSIST>,
+        wrap_udp: wrap_udp_fn::<CONN, APPS, USERS, PERSIST>,
+        wrap_meter_tcp: wrap_meter_tcp_fn::<CONN, APPS, USERS>,
+    }
+}
+
+static STATS_OPS_TABLE: [StatsOps; 16] = [
+    make_stats_ops::<false, false, false, false>(), // 0
+    make_stats_ops::<true, false, false, false>(),  // 1
+    make_stats_ops::<false, true, false, false>(),  // 2
+    make_stats_ops::<true, true, false, false>(),   // 3
+    make_stats_ops::<false, false, true, false>(),  // 4
+    make_stats_ops::<true, false, true, false>(),   // 5
+    make_stats_ops::<false, true, true, false>(),   // 6
+    make_stats_ops::<true, true, true, false>(),    // 7
+    make_stats_ops::<false, false, false, true>(),  // 8
+    make_stats_ops::<true, false, false, true>(),   // 9
+    make_stats_ops::<false, true, false, true>(),   // 10
+    make_stats_ops::<true, true, false, true>(),    // 11
+    make_stats_ops::<false, false, true, true>(),   // 12
+    make_stats_ops::<true, false, true, true>(),    // 13
+    make_stats_ops::<false, true, true, true>(),    // 14
+    make_stats_ops::<true, true, true, true>(),     // 15
+];
+
+#[inline]
+const fn ops_index(flags: ResolvedStatsConfig) -> usize {
+    (flags.connections as usize)
+        | ((flags.apps as usize) << 1)
+        | ((flags.users as usize) << 2)
+        | ((flags.persist as usize) << 3)
+}
+
+#[inline]
+fn ops_ptr_for(flags: ResolvedStatsConfig) -> *mut StatsOps {
+    (&STATS_OPS_TABLE[ops_index(flags)] as *const StatsOps).cast_mut()
+}
+
+impl Stats {
+    pub fn with_config(flags: ResolvedStatsConfig) -> Self {
+        Self {
+            retired: CancellationToken::new(),
+            ops: AtomicPtr::new(ops_ptr_for(flags)),
+            dirty_seq: PaddedAtomicU64::default(),
+            registry: Mutex::new(Registry::default()),
+            up: PaddedAtomicU64::default(),
+            down: PaddedAtomicU64::default(),
+            rate: Mutex::new((0, 0)),
+        }
+    }
+
+    #[inline(always)]
+    pub fn ops(&self) -> &'static StatsOps {
+        // SAFETY: `self.ops` only ever points into `'static STATS_OPS_TABLE`.
+        unsafe { &*self.ops.load(Relaxed) }
+    }
+
+    #[inline]
+    pub fn flags(&self) -> ResolvedStatsConfig {
+        self.ops().flags
+    }
+
+    pub fn set_flags(&self, flags: ResolvedStatsConfig) {
+        self.ops.store(ops_ptr_for(flags), Relaxed);
+        if flags.persist {
+            self.dirty_seq.0.fetch_add(1, Relaxed);
+        }
+    }
+
+    pub fn dirty_seq(&self) -> u64 {
+        self.dirty_seq.0.load(Relaxed)
+    }
+
+    pub fn merge_persisted(&self, snap: &PersistedStatsSnapshot) {
+        self.up.0.fetch_add(snap.global_up, Relaxed);
+        self.down.0.fetch_add(snap.global_down, Relaxed);
+        let mut reg = self.registry.lock();
+        reg.closed.closed_total = reg.closed.closed_total.saturating_add(snap.closed_total);
+        if snap.reset_at > reg.reset_at {
+            reg.reset_at = snap.reset_at;
+        }
+        merge_rows_into_bucket_map(&mut reg.closed.inbounds, &snap.inbounds, None);
+        merge_rows_into_bucket_map(&mut reg.closed.outbounds, &snap.outbounds, None);
+        merge_rows_into_bucket_map(
+            &mut reg.closed.apps,
+            &snap.apps,
+            Some(MAX_TRACKED_BUCKETS),
+        );
+        merge_rows_into_bucket_map(
+            &mut reg.closed.domains,
+            &snap.domains,
+            Some(MAX_TRACKED_BUCKETS),
+        );
+        merge_rows_into_bucket_map(
+            &mut reg.closed.users,
+            &snap.users,
+            Some(MAX_TRACKED_BUCKETS),
+        );
+    }
+
+    pub fn persisted_snapshot(
+        &self,
+        accounts: &HashMap<String, Arc<Account>>,
+    ) -> PersistedStatsSnapshot {
+        let flags = self.flags();
+        let (active, mut totals, reset_at) = {
+            let registry = self.registry.lock();
+            (
+                registry.active.clone(),
+                registry.closed.clone(),
+                registry.reset_at,
+            )
+        };
+        let active_count = active.len() as u64;
+        for connection in active.values() {
+            let upload = connection.upload.load(Relaxed);
+            let download = connection.download.load(Relaxed);
+            totals.record_runtime(connection, upload, download, true, flags);
+        }
+        let mut account_rows = Vec::with_capacity(accounts.len());
+        for (name, acc) in accounts {
+            let (up, down) = acc.usage_pair();
+            if up > 0 || down > 0 {
+                account_rows.push((name.clone(), up, down));
+                if flags.users {
+                    let entry = totals.users.entry(name.clone()).or_default();
+                    if up > entry.upload {
+                        entry.upload = up;
+                    }
+                    if down > entry.download {
+                        entry.download = down;
+                    }
+                }
+            }
+        }
+        PersistedStatsSnapshot {
+            closed_total: totals.closed_total.saturating_add(active_count),
+            global_up: self.up.0.load(Relaxed),
+            global_down: self.down.0.load(Relaxed),
+            reset_at,
+            updated_at: 0,
+            inbounds: bucket_map_to_rows(&totals.inbounds),
+            outbounds: bucket_map_to_rows(&totals.outbounds),
+            apps: bucket_map_to_rows(&totals.apps),
+            domains: bucket_map_to_rows(&totals.domains),
+            users: bucket_map_to_rows(&totals.users),
+            accounts: account_rows,
+        }
+    }
+
+    pub fn tick_rate_step(&self, previous: &mut (u64, u64)) {
+        let current = (self.up.0.load(Relaxed), self.down.0.load(Relaxed));
+        *self.rate.lock() = (
+            current.0.saturating_sub(previous.0),
+            current.1.saturating_sub(previous.1),
+        );
+        *previous = current;
+    }
+
+    #[allow(dead_code)]
+    pub async fn sample(self: Arc<Self>) {
+        let mut previous = (self.up.0.load(Relaxed), self.down.0.load(Relaxed));
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            self.tick_rate_step(&mut previous);
+        }
+    }
+
     pub fn traffic(&self) -> Value {
         let (up, down) = *self.rate.lock();
-        json!({"up":up,"down":down})
+        json!({
+            "up": up,
+            "down": down,
+            "upTotal": self.up.0.load(Relaxed),
+            "downTotal": self.down.0.load(Relaxed),
+        })
     }
+
     pub fn connections(&self) -> Value {
+        let flags = self.flags();
         let (active, mut totals) = {
             let registry = self.registry.lock();
             (registry.active.clone(), registry.closed.clone())
         };
         let connections: Vec<_> = active
             .into_iter()
-            .map(|(id, connection)| connection.snapshot(id, &mut totals))
+            .map(|(id, connection)| connection.snapshot(id, &mut totals, flags))
             .collect();
         json!({
-            "uploadTotal": totals.inbounds.values().map(|v|v[0]).sum::<u64>(),
-            "downloadTotal": totals.inbounds.values().map(|v|v[1]).sum::<u64>(),
+            "uploadTotal": totals.inbounds.values().map(|v| v.upload).sum::<u64>(),
+            "downloadTotal": totals.inbounds.values().map(|v| v.download).sum::<u64>(),
             "inbounds": grouped(totals.inbounds),
             "outbounds": grouped(totals.outbounds),
             "connections": connections
         })
     }
+
+    #[cfg(test)]
+    pub fn detailed_stats(&self) -> Value {
+        self.detailed_stats_with_accounts(None)
+    }
+
+    pub fn detailed_stats_with_accounts(
+        &self,
+        accounts: Option<&HashMap<String, Arc<Account>>>,
+    ) -> Value {
+        let flags = self.flags();
+        let (active, mut totals) = {
+            let registry = self.registry.lock();
+            (registry.active.clone(), registry.closed.clone())
+        };
+        let active_count = active.len() as u64;
+        for connection in active.values() {
+            let upload = connection.upload.load(Relaxed);
+            let download = connection.download.load(Relaxed);
+            totals.record_runtime(connection, upload, download, true, flags);
+        }
+        if flags.users
+            && let Some(accs) = accounts
+        {
+            for (name, acc) in accs {
+                let (up, down) = acc.usage_pair();
+                let act = acc.active_sessions();
+                if up == 0 && down == 0 && act == 0 {
+                    continue;
+                }
+                let entry = totals.users.entry(name.clone()).or_default();
+                if up > entry.upload {
+                    entry.upload = up;
+                }
+                if down > entry.download {
+                    entry.download = down;
+                }
+                if act > entry.active_connections {
+                    entry.active_connections = act;
+                }
+            }
+        }
+        let mut upload_total: u64 = totals.inbounds.values().map(|v| v.upload).sum();
+        let mut download_total: u64 = totals.inbounds.values().map(|v| v.download).sum();
+        if upload_total == 0 && download_total == 0 {
+            upload_total = self.up.0.load(Relaxed);
+            download_total = self.down.0.load(Relaxed);
+        }
+        let (up_rate, down_rate) = *self.rate.lock();
+        json!({
+            "config": flags,
+            "uploadTotal": upload_total,
+            "downloadTotal": download_total,
+            "up": up_rate,
+            "down": down_rate,
+            "activeConnections": active_count,
+            "closedConnections": totals.closed_total,
+            "totalConnections": active_count.saturating_add(totals.closed_total),
+            "outbounds": sorted_bucket_list(totals.outbounds, false),
+            "inbounds": sorted_bucket_list(totals.inbounds, false),
+            "apps": sorted_bucket_list(totals.apps, true),
+            "users": sorted_bucket_list(totals.users, false),
+            "domains": sorted_bucket_list(totals.domains, false),
+        })
+    }
+
+    pub fn reset(&self) {
+        self.up.0.store(0, Relaxed);
+        self.down.0.store(0, Relaxed);
+        *self.rate.lock() = (0, 0);
+        let mut registry = self.registry.lock();
+        registry.closed = Totals::default();
+        registry.reset_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        for c in registry.active.values() {
+            self.up.0.fetch_add(c.upload.load(Relaxed), Relaxed);
+            self.down.0.fetch_add(c.download.load(Relaxed), Relaxed);
+        }
+        drop(registry);
+        self.dirty_seq.0.fetch_add(1, Relaxed);
+    }
+
     pub fn close(&self, id: Option<&str>) -> bool {
         let registry = self.registry.lock();
         if let Some(id) = id {
@@ -152,6 +1056,7 @@ impl Stats {
         }
         true
     }
+
     #[cfg(test)]
     pub fn track(
         self: &Arc<Self>,
@@ -160,100 +1065,178 @@ impl Stats {
         route: Decision,
     ) -> calibox_transport::TcpSession {
         let close = self.retired.child_token();
-        let stream = self.track_with_token(stream, flow, route, close.clone());
+        let is_direct = route.chains.first().is_some_and(|n| n == "DIRECT");
+        let stream = (self.ops().wrap_tcp)(
+            self,
+            stream,
+            flow,
+            route,
+            is_direct,
+            None,
+            None,
+            close.clone(),
+        );
         (stream, close)
     }
 
-    pub fn track_with_token(
-        self: &Arc<Self>,
-        stream: Stream,
-        flow: Flow,
-        route: Decision,
-        close: CancellationToken,
-    ) -> Stream {
-        let meter = self.open_with_token(flow, route, "tcp", close);
-        Box::new(Tracked { stream, meter })
-    }
-
+    #[cfg(test)]
     pub fn open(self: &Arc<Self>, flow: Flow, route: Decision, network: &'static str) -> Meter {
-        self.open_with_token(flow, route, network, self.retired.child_token())
+        let close = self.retired.child_token();
+        (self.ops().open)(self, flow, route, network, None, None, close)
     }
 
-    #[cfg(target_os = "linux")]
-    pub fn wrap_with_meter(stream: Stream, meter: Meter) -> Stream {
-        Box::new(Tracked { stream, meter })
-    }
-
-    pub fn open_with_token(
+    pub fn open_for_flow(
         self: &Arc<Self>,
         flow: Flow,
         route: Decision,
         network: &'static str,
+        account: Option<UnlimitedGuard>,
+        user_name: Option<Arc<str>>,
         close: CancellationToken,
     ) -> Meter {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT.fetch_add(1, Relaxed);
-        let connection = Arc::new(Connection {
-            close,
-            flow,
-            network,
-            route,
-            upload: AtomicU64::new(0),
-            download: AtomicU64::new(0),
-        });
-        self.registry.lock().active.insert(id, connection.clone());
-        Meter {
-            id,
-            connection,
-            stats: self.clone(),
-        }
+        (self.ops().open)(self, flow, route, network, account, user_name, close)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn wrap_tcp_for_flow(
+        self: &Arc<Self>,
+        stream: Stream,
+        flow: Flow,
+        route: Decision,
+        is_direct: bool,
+        account: Option<UnlimitedGuard>,
+        user_name: Option<Arc<str>>,
+        close: CancellationToken,
+    ) -> Stream {
+        (self.ops().wrap_tcp)(
+            self, stream, flow, route, is_direct, account, user_name, close,
+        )
+    }
+
+    pub fn wrap_udp_for_flow(
+        self: &Arc<Self>,
+        session: Association,
+        flow: Flow,
+        route: Decision,
+        account: Option<UnlimitedGuard>,
+        user_name: Option<Arc<str>>,
+        close: CancellationToken,
+    ) -> Association {
+        (self.ops().wrap_udp)(self, session, flow, route, account, user_name, close)
+    }
+
+    pub fn wrap_with_meter(&self, stream: Stream, meter: Meter) -> Stream {
+        (self.ops().wrap_meter_tcp)(stream, meter)
     }
 }
 
 pub struct Meter {
-    id: u64,
-    connection: Arc<Connection>,
-    stats: Arc<Stats>,
+    ops: &'static MeterOps,
+    inner: MeterInner,
 }
+
 impl Meter {
-    pub async fn cancelled(&self) {
-        self.connection.close.cancelled().await;
-    }
+    #[inline(always)]
     pub fn upload(&self, n: usize) {
-        self.stats.up.fetch_add(n as u64, Relaxed);
-        self.connection.upload.fetch_add(n as u64, Relaxed);
+        (self.ops.upload)(&self.inner, n);
     }
+
+    #[inline(always)]
     pub fn download(&self, n: usize) {
-        self.stats.down.fetch_add(n as u64, Relaxed);
-        self.connection.download.fetch_add(n as u64, Relaxed);
+        (self.ops.download)(&self.inner, n);
+    }
+
+    pub async fn cancelled(&self) {
+        match &self.inner {
+            MeterInner::Conn(s) => s.connection.close.cancelled().await,
+            MeterInner::UserOnly(s) => s.close.cancelled().await,
+            MeterInner::None => std::future::pending().await,
+        }
+    }
+
+    pub fn capture_metadata(&self) -> Value {
+        match &self.inner {
+            MeterInner::Conn(s) => {
+                let c = &s.connection;
+                let mut obj = serde_json::Map::with_capacity(8);
+                obj.insert("inbound".into(), json!(c.flow.inbound));
+                if let Some(leaf) = c.route.chains.first() {
+                    obj.insert("outbound".into(), json!(leaf));
+                }
+                if !c.route.chains.is_empty() {
+                    obj.insert("chains".into(), json!(c.route.chains));
+                }
+                if let Some(proc_name) = c.route.process.as_deref().filter(|p| !p.is_empty()) {
+                    obj.insert("process".into(), json!(proc_name));
+                }
+                if let Some(uid) = c.route.uid {
+                    obj.insert("uid".into(), json!(uid));
+                }
+                if let Some(rule) = &c.route.rule {
+                    if rule.payload.is_empty() {
+                        obj.insert("rule".into(), json!(rule.kind));
+                    } else {
+                        obj.insert("rule".into(), json!(format!("{}:{}", rule.kind, rule.payload)));
+                    }
+                }
+                obj.insert("source".into(), json!(c.flow.source.to_string()));
+                Value::Object(obj)
+            }
+            MeterInner::UserOnly(s) => json!({
+                "outbound": s.outbound,
+            }),
+            MeterInner::None => json!({}),
+        }
+    }
+
+    fn outbound_name(&self) -> Option<&str> {
+        match &self.inner {
+            MeterInner::Conn(s) => s.connection.route.chains.first().map(String::as_str),
+            MeterInner::UserOnly(s) => Some(s.outbound.as_str()),
+            MeterInner::None => None,
+        }
     }
 }
+
 impl Drop for Meter {
+    #[inline]
     fn drop(&mut self) {
-        let mut registry = self.stats.registry.lock();
-        registry.active.remove(&self.id);
-        let c = &self.connection;
-        registry
-            .closed
-            .record(c, c.upload.load(Relaxed), c.download.load(Relaxed));
+        (self.ops.on_drop)(&mut self.inner);
     }
 }
-#[cfg(target_os = "linux")]
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl calibox_transport::splice::Meter for Meter {
+    #[inline(always)]
     fn upload(&self, bytes: usize) {
         self.upload(bytes);
     }
+    #[inline(always)]
     fn download(&self, bytes: usize) {
         self.download(bytes);
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+struct NoopSpliceMeter;
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl calibox_transport::splice::Meter for NoopSpliceMeter {
+    #[inline(always)]
+    fn upload(&self, _bytes: usize) {}
+    #[inline(always)]
+    fn download(&self, _bytes: usize) {}
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+static NOOP_SPLICE_METER: NoopSpliceMeter = NoopSpliceMeter;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 fn direct_tcp(stream: &mut Stream) -> Option<calibox_transport::splice::Direct<'_>> {
     direct_tcp_if(stream, |name| name == "DIRECT")
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn direct_tcp_if<F>(
     stream: &mut Stream,
     is_direct: F,
@@ -262,8 +1245,15 @@ where
     F: FnOnce(&str) -> bool,
 {
     use std::any::Any;
+    if (stream.as_ref() as &dyn Any).is::<DirectPassthrough>() {
+        let passthrough = (stream.as_mut() as &mut dyn Any).downcast_mut::<DirectPassthrough>()?;
+        return Some(calibox_transport::splice::Direct {
+            socket: &mut passthrough.0,
+            meter: &NOOP_SPLICE_METER,
+        });
+    }
     let tracked = (stream.as_mut() as &mut dyn Any).downcast_mut::<Tracked>()?;
-    if !is_direct(tracked.meter.connection.route.chains.first()?.as_str()) {
+    if !is_direct(tracked.meter.outbound_name()?) {
         return None;
     }
     // An accounting wrapper must observe and limit every byte. Never unwrap it.
@@ -275,10 +1265,43 @@ where
     })
 }
 
+struct DirectPassthrough(tokio::net::TcpStream);
+
+impl AsyncRead for DirectPassthrough {
+    #[inline(always)]
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for DirectPassthrough {
+    #[inline(always)]
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+    #[inline(always)]
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+    #[inline(always)]
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
 struct Tracked {
     meter: Meter,
     stream: Stream,
 }
+
 impl AsyncRead for Tracked {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -294,6 +1317,7 @@ impl AsyncRead for Tracked {
         result
     }
 }
+
 impl AsyncWrite for Tracked {
     fn poll_write(
         mut self: Pin<&mut Self>,
@@ -314,6 +1338,37 @@ impl AsyncWrite for Tracked {
     }
 }
 
+struct MeteredUdp {
+    session: Association,
+    meter: Meter,
+}
+
+#[async_trait::async_trait]
+impl Datagram for MeteredUdp {
+    fn reply_peer(&self) -> Option<std::net::SocketAddr> {
+        self.session.reply_peer()
+    }
+    async fn send(&mut self, packet: Vec<u8>) -> Result<(), anyhow::Error> {
+        let len = packet.len();
+        tokio::select! {
+            biased;
+            _ = self.meter.cancelled() => anyhow::bail!("UDP session closed"),
+            result = self.session.send(packet) => result?,
+        }
+        self.meter.upload(len);
+        Ok(())
+    }
+    async fn recv(&mut self) -> Result<Vec<u8>, anyhow::Error> {
+        let packet = tokio::select! {
+            biased;
+            _ = self.meter.cancelled() => anyhow::bail!("UDP session closed"),
+            result = self.session.recv() => result?,
+        };
+        self.meter.download(packet.len());
+        Ok(packet)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,6 +1382,7 @@ mod tests {
             path: None,
             uid: None,
             sniff_host: None,
+            user_name: None,
         }
     }
     fn flow() -> Flow {
@@ -339,7 +1395,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
     async fn splice_counts_both_directions_and_cancels_after_half_close() -> std::io::Result<()> {
         use calibox_transport::splice::Pipe;
@@ -431,5 +1487,127 @@ mod tests {
         );
         assert_eq!(closed["inbounds"], active["inbounds"]);
         assert_eq!(closed["outbounds"], active["outbounds"]);
+    }
+
+    #[test]
+    fn detailed_stats_aggregates_apps_domains_and_resets_closed() {
+        let stats = Arc::new(Stats::default());
+        let mut f1 = flow();
+        f1.inbound = "tun".into();
+        f1.host = "198.18.0.5".into();
+        let d1 = Decision {
+            chains: vec!["hk-01".into(), "Proxy".into()],
+            rule: None,
+            process: Some("com.android.chrome".into()),
+            path: None,
+            uid: Some(10145),
+            sniff_host: Some("Api.GitHub.com.".into()),
+            user_name: Some(Arc::from("alice")),
+        };
+        let m1 = stats.open_for_flow(
+            f1,
+            d1,
+            "tcp",
+            None,
+            Some(Arc::from("alice")),
+            stats.retired.child_token(),
+        );
+        m1.upload(120);
+        m1.download(480);
+        let meta = m1.capture_metadata();
+        assert_eq!(meta["process"], "com.android.chrome");
+        assert_eq!(meta["uid"], 10145);
+        assert_eq!(meta["outbound"], "hk-01");
+        drop(m1);
+
+        let mut f2 = flow();
+        f2.inbound = "mixed".into();
+        f2.host = "example.org".into();
+        let d2 = Decision {
+            chains: vec!["DIRECT".into()],
+            rule: None,
+            process: None,
+            path: None,
+            uid: Some(10200),
+            sniff_host: None,
+            user_name: None,
+        };
+        let m2 = stats.open(f2, d2, "udp");
+        m2.upload(50);
+        m2.download(150);
+
+        let snap = stats.detailed_stats();
+        assert_eq!(snap["uploadTotal"], 170);
+        assert_eq!(snap["downloadTotal"], 630);
+        assert_eq!(snap["activeConnections"], 1);
+        assert_eq!(snap["closedConnections"], 1);
+        assert_eq!(snap["apps"][0]["key"], "com.android.chrome");
+        assert_eq!(snap["apps"][0]["uid"], 10145);
+        assert_eq!(snap["apps"][1]["key"], "uid:10200");
+        assert_eq!(snap["users"][0]["key"], "alice");
+        assert_eq!(snap["users"][0]["upload"], 120);
+        assert_eq!(snap["users"][0]["download"], 480);
+        assert_eq!(snap["domains"][0]["key"], "api.github.com");
+        assert_eq!(snap["domains"][1]["key"], "example.org");
+
+        stats.reset();
+        let after_reset = stats.detailed_stats();
+        assert_eq!(after_reset["uploadTotal"], 50);
+        assert_eq!(after_reset["downloadTotal"], 150);
+        assert_eq!(after_reset["closedConnections"], 0);
+        assert_eq!(after_reset["activeConnections"], 1);
+        drop(m2);
+    }
+
+    #[tokio::test]
+    async fn disabled_function_pointers_bypass_wrapping_and_user_only_mode_skips_registry() {
+        let stats = Arc::new(Stats::with_config(ResolvedStatsConfig {
+            persist: false,
+            users: false,
+            connections: false,
+            apps: false,
+        }));
+        let (duplex, _peer) = tokio::io::duplex(64);
+        let wrapped = stats.wrap_tcp_for_flow(
+            Box::new(duplex),
+            flow(),
+            decision("edge"),
+            false,
+            None,
+            Some(Arc::from("alice")),
+            stats.retired.child_token(),
+        );
+        // Must remain a raw DuplexStream without Tracked wrapper allocation!
+        assert!((wrapped.as_ref() as &dyn std::any::Any).is::<tokio::io::DuplexStream>());
+        assert_eq!(stats.dirty_seq(), 0);
+        assert_eq!(stats.connections()["connections"], json!([]));
+
+        // Switch dynamically via function-pointer table to user-only + persist
+        stats.set_flags(ResolvedStatsConfig {
+            persist: true,
+            users: true,
+            connections: false,
+            apps: false,
+        });
+        let m = stats.open_for_flow(
+            flow(),
+            decision("edge"),
+            "tcp",
+            None,
+            Some(Arc::from("bob")),
+            stats.retired.child_token(),
+        );
+        // Active connection registry remains empty in user-only mode!
+        assert_eq!(stats.connections()["connections"], json!([]));
+        m.upload(300);
+        m.download(700);
+        drop(m);
+        let snap = stats.detailed_stats();
+        assert_eq!(snap["users"][0]["key"], "bob");
+        assert_eq!(snap["users"][0]["upload"], 300);
+        assert_eq!(snap["users"][0]["download"], 700);
+        assert!(snap["apps"].as_array().unwrap().is_empty());
+        assert!(snap["outbounds"].as_array().unwrap().is_empty());
+        assert!(stats.dirty_seq() > 0);
     }
 }

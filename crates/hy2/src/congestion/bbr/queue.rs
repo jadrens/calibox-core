@@ -55,9 +55,21 @@ impl<T> PacketNumberIndexedQueue<T> {
     }
 
     /// `GetEntry`.
+    #[cfg(test)]
     pub(super) fn get(&self, packet_number: PacketNumber) -> Option<&T> {
         let index = self.index_of(packet_number)?;
         self.entries[index].as_ref()
+    }
+
+    /// Removes and returns a single entry, trimming any absent slots at the front.
+    pub(super) fn remove(&mut self, packet_number: PacketNumber) -> Option<T> {
+        let index = self.index_of(packet_number)?;
+        let removed = self.entries[index].take()?;
+        self.number_of_present_entries -= 1;
+        if index == 0 {
+            self.clear_up();
+        }
+        Some(removed)
     }
 
     /// `RemoveUpTo`: removes every entry below `packet_number`, then any
@@ -149,5 +161,23 @@ mod tests {
         assert_eq!(queue.first_packet, INVALID_PACKET_NUMBER);
         assert_eq!(queue.last_packet(), INVALID_PACKET_NUMBER);
         assert!(queue.emplace(3, 3), "an empty queue accepts any number");
+    }
+
+    #[test]
+    fn individual_remove_trims_front_and_preserves_later_entries() {
+        let mut queue = PacketNumberIndexedQueue::new();
+        for pn in [10, 11, 12] {
+            assert!(queue.emplace(pn, pn));
+        }
+        assert_eq!(queue.remove(11), Some(11));
+        assert_eq!(queue.remove(11), None);
+        assert_eq!(queue.first_packet, 10);
+        assert_eq!(queue.number_of_present_entries(), 2);
+        assert_eq!(queue.remove(10), Some(10));
+        // 11 was already removed, so front advances straight to 12.
+        assert_eq!(queue.first_packet, 12);
+        assert_eq!(queue.get(12), Some(&12));
+        assert_eq!(queue.remove(12), Some(12));
+        assert!(queue.is_empty());
     }
 }

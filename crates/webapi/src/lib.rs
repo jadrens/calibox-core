@@ -16,7 +16,7 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, patch, post},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -41,6 +41,14 @@ pub trait Control: Send + Sync {
     fn connections(&self) -> Value;
     /// 包含 up、down 的每秒字节数对象，多订阅者读取时不能清零计数器。
     fn traffic(&self) -> Value;
+    /// 多维累计流量统计（按出站、入站、应用/UID、域名聚合活跃与已关闭连接）。
+    fn stats(&self) -> Result<Value, ControlError> {
+        Err(ControlError::Unsupported)
+    }
+    /// 清零已关闭连接的历史流量累计（不影响活跃连接当前计数）。
+    fn reset_stats(&self) -> Result<(), ControlError> {
+        Err(ControlError::Unsupported)
+    }
 
     /// 原子校验策略组、成员并切换。
     fn select(&self, group: &str, name: &str) -> Result<(), ControlError>;
@@ -69,10 +77,211 @@ pub trait Control: Send + Sync {
         Err(ControlError::Unsupported)
     }
 
+    /// 列出运行时持久化开关状态与 `config.db` 中已保存的覆盖项列表。
+    fn config_overrides(&self) -> Result<Value, ControlError> {
+        Err(ControlError::Unsupported)
+    }
+
+    /// 删除单条（`Some(key)`）或清空全部（`None`）持久化覆盖项并热恢复启动配置基线，返回最新覆盖项视图。
+    fn delete_config_override(&self, _key: Option<&str>) -> Result<Value, ControlError> {
+        Err(ControlError::Unsupported)
+    }
+
     /// 可选。None 表示全部连接。
     fn close_connections(&self, _id: Option<&str>) -> Result<(), ControlError> {
         Err(ControlError::Unsupported)
     }
+
+    /// 返回本地 MITM Root CA 证书 PEM。
+    fn mitm_ca_pem(&self) -> Result<String, ControlError> {
+        Err(ControlError::Unsupported)
+    }
+
+    /// 返回本地 MITM Root CA 元信息。
+    fn mitm_ca_info(&self) -> Result<Value, ControlError> {
+        Err(ControlError::Unsupported)
+    }
+
+    /// 在 cert.db 中重新生成/轮换 MITM Root CA。
+    fn mitm_ca_regenerate(&self) -> Result<Value, ControlError> {
+        Err(ControlError::Unsupported)
+    }
+
+    /// 获取 MITM 域名配置（动态与静态合并视图）。
+    fn mitm_hosts(&self) -> Result<Value, ControlError> {
+        Err(ControlError::Unsupported)
+    }
+
+    /// 整体替换动态 MITM 域名列表并原子热更新。
+    fn put_mitm_hosts(&self, _body: Value) -> Result<Value, ControlError> {
+        Err(ControlError::Unsupported)
+    }
+
+    /// 列出所有动态 MITM 重写规则。
+    fn mitm_rules(&self) -> Result<Value, ControlError> {
+        Err(ControlError::Unsupported)
+    }
+
+    /// 新增一条动态 MITM 重写规则并原子热更新。
+    fn create_mitm_rule(&self, _body: Value) -> Result<Value, ControlError> {
+        Err(ControlError::Unsupported)
+    }
+
+    /// 修改一条动态 MITM 重写规则并原子热更新。
+    fn update_mitm_rule(&self, _id: i64, _body: Value) -> Result<Value, ControlError> {
+        Err(ControlError::Unsupported)
+    }
+
+    /// 删除一条动态 MITM 重写规则并原子热更新。
+    fn delete_mitm_rule(&self, _id: i64) -> Result<(), ControlError> {
+        Err(ControlError::Unsupported)
+    }
+
+    /// 列出可用的动态路由注入插桩槽位（`default`、YAML `SLOT,<name>`、`bottom`）。
+    fn route_slots(&self) -> Result<Value, ControlError> {
+        Err(ControlError::Unsupported)
+    }
+
+    /// 列出动态路由规则及可用插桩槽位。
+    fn route_rules(&self) -> Result<Value, ControlError> {
+        Err(ControlError::Unsupported)
+    }
+
+    /// 新增一条动态路由规则并原子热更新。
+    fn create_route_rule(&self, _body: Value) -> Result<Value, ControlError> {
+        Err(ControlError::Unsupported)
+    }
+
+    /// 修改一条动态路由规则并原子热更新。
+    fn update_route_rule(&self, _id: i64, _body: Value) -> Result<Value, ControlError> {
+        Err(ControlError::Unsupported)
+    }
+
+    /// 删除一条动态路由规则并原子热更新。
+    fn delete_route_rule(&self, _id: i64) -> Result<(), ControlError> {
+        Err(ControlError::Unsupported)
+    }
+
+    /// 返回抓包与 MITM 运行状态快照。
+    fn capture_status(&self) -> Result<Value, ControlError> {
+        Err(ControlError::Unsupported)
+    }
+
+    /// 动态开关抓包或 MITM，返回更新后的状态快照。
+    fn patch_capture_status(&self, _patch: Value) -> Result<Value, ControlError> {
+        Err(ControlError::Unsupported)
+    }
+
+    /// 查询抓包请求摘要列表。
+    fn capture_requests(&self, _query: CaptureRequestsQuery) -> Result<Value, ControlError> {
+        Err(ControlError::Unsupported)
+    }
+
+    /// 按 ID 获取单条完整抓包详情。
+    fn capture_request_detail(&self, _id: u64) -> Result<Value, ControlError> {
+        Err(ControlError::Unsupported)
+    }
+
+    /// 按 ID 分页获取单条会话的 Wireshark 风格帧列表。
+    fn capture_request_frames(
+        &self,
+        _id: u64,
+        _query: CaptureFramesQuery,
+    ) -> Result<Value, ControlError> {
+        Err(ControlError::Unsupported)
+    }
+
+    /// 清空抓包历史。
+    fn clear_capture_requests(&self) -> Result<(), ControlError> {
+        Err(ControlError::Unsupported)
+    }
+
+    /// 订阅实时抓包事件推送（每条消息为序列化后的 JSON 字符串）。
+    fn subscribe_capture(&self) -> Result<tokio::sync::broadcast::Receiver<String>, ControlError> {
+        Err(ControlError::Unsupported)
+    }
+}
+
+fn deserialize_optional_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    match opt.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some("true") => Ok(Some(true)),
+        Some("false") => Ok(Some(false)),
+        Some(other) => Err(serde::de::Error::custom(format!("invalid bool: {other}"))),
+    }
+}
+
+fn deserialize_optional_usize<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    match opt.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(s) => s
+            .parse::<usize>()
+            .map(Some)
+            .map_err(|_| serde::de::Error::custom(format!("invalid usize: {s}"))),
+    }
+}
+
+fn deserialize_optional_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    match opt.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(s) => s
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| serde::de::Error::custom(format!("invalid u64: {s}"))),
+    }
+}
+
+fn deserialize_optional_u16<'de, D>(deserializer: D) -> Result<Option<u16>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    match opt.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(s) => s
+            .parse::<u16>()
+            .map(Some)
+            .map_err(|_| serde::de::Error::custom(format!("invalid u16: {s}"))),
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct CaptureRequestsQuery {
+    pub q: Option<String>,
+    pub search: Option<String>,
+    pub protocol: Option<String>,
+    pub host: Option<String>,
+    pub method: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_u16")]
+    pub status: Option<u16>,
+    #[serde(default, deserialize_with = "deserialize_optional_bool")]
+    pub mitm: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_optional_bool")]
+    pub rewritten: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_optional_u64")]
+    pub before_id: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_optional_usize")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct CaptureFramesQuery {
+    #[serde(default, deserialize_with = "deserialize_optional_usize")]
+    pub offset: Option<usize>,
+    #[serde(default, deserialize_with = "deserialize_optional_usize")]
+    pub limit: Option<usize>,
 }
 
 /// 控制操作失败原因。HTTP 层只返回固定消息，避免泄漏运行时错误中的配置。
@@ -95,7 +304,7 @@ impl IntoResponse for ControlError {
                 "Invalid dialer chain or unsupported transport",
             ),
             Self::NotFound => (StatusCode::NOT_FOUND, "Not found"),
-            Self::Timeout => (StatusCode::GATEWAY_TIMEOUT, "Delay test failed"),
+            Self::Timeout => (StatusCode::GATEWAY_TIMEOUT, "Timeout"),
             Self::Unsupported => (StatusCode::NOT_IMPLEMENTED, "Not implemented"),
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "Internal error"),
         };
@@ -105,6 +314,20 @@ impl IntoResponse for ControlError {
 
 fn error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "message": message }))).into_response()
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    unbracketed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.to_canonical().is_loopback())
 }
 
 #[derive(Clone)]
@@ -117,34 +340,67 @@ struct App {
 impl App {
     fn authorize(&self, headers: &HeaderMap, ws_token: Option<&str>) -> Result<(), Response> {
         if self.lifetime.has_changed().is_err() {
-            return Err(ControlError::Invalid.into_response());
+            return Err((
+                [(header::CONNECTION, "close")],
+                ControlError::Invalid.into_response(),
+            )
+                .into_response());
         }
         let Some(secret) = &self.secret else {
             // 同时约束普通请求和不受 CORS 限制的浏览器 WebSocket。
+            if let Some(host) = headers.get(header::HOST) {
+                let allowed = host
+                    .to_str()
+                    .ok()
+                    .and_then(|s| s.parse::<axum::http::uri::Authority>().ok())
+                    .is_some_and(|auth| is_loopback_host(auth.host()));
+                if !allowed {
+                    return Err(error(
+                        StatusCode::FORBIDDEN,
+                        "Remote host requires a secret",
+                    ));
+                }
+            }
+            let mut verified_loopback_origin = false;
             if let Some(origin) = headers.get(header::ORIGIN) {
-                let uri = Uri::try_from(origin.as_bytes()).ok();
-                if !matches!(
-                    uri.as_ref().and_then(Uri::host),
-                    Some("localhost" | "127.0.0.1" | "[::1]")
-                ) {
+                let allowed = Uri::try_from(origin.as_bytes())
+                    .ok()
+                    .and_then(|uri| uri.host().map(is_loopback_host))
+                    .unwrap_or(false);
+                if !allowed {
                     return Err(error(
                         StatusCode::FORBIDDEN,
                         "Remote origin requires a secret",
+                    ));
+                }
+                verified_loopback_origin = true;
+            }
+            if let Some(site) = headers.get("sec-fetch-site") {
+                let allowed = site.to_str().ok().is_some_and(|s| {
+                    let s = s.trim();
+                    s.eq_ignore_ascii_case("same-origin")
+                        || s.eq_ignore_ascii_case("none")
+                        || (verified_loopback_origin
+                            && (s.eq_ignore_ascii_case("same-site")
+                                || s.eq_ignore_ascii_case("cross-site")))
+                });
+                if !allowed {
+                    return Err(error(
+                        StatusCode::FORBIDDEN,
+                        "Cross-site request requires a secret",
                     ));
                 }
             }
             return Ok(());
         };
 
-        let token = match headers.get(header::AUTHORIZATION) {
-            Some(value) => value
-                .to_str()
-                .ok()
-                .and_then(|value| value.split_once(' '))
-                .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
-                .map(|(_, token)| token),
-            None => ws_token,
-        };
+        let token = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split_once(' '))
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
+            .map(|(_, token)| token)
+            .or(ws_token);
         if token.is_some_and(|token| bool::from(secret.as_bytes().ct_eq(token.as_bytes()))) {
             return Ok(());
         }
@@ -232,7 +488,9 @@ async fn patch_configs(State(app): State<App>, body: Bytes) -> Result<StatusCode
     if !patch.is_object() {
         return Err(ControlError::Invalid);
     }
-    app.control.patch_configs(patch)?;
+    tokio::task::spawn_blocking(move || app.control.patch_configs(patch))
+        .await
+        .map_err(|_| ControlError::Internal)??;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -254,6 +512,8 @@ pub struct Delay {
     pub url: String,
     pub timeout: Option<u64>,
     pub expected: Option<String>,
+    #[serde(default)]
+    pub unified: Option<bool>,
 }
 async fn delay(
     State(app): State<App>,
@@ -285,7 +545,7 @@ async fn flush_dns(State(app): State<App>) -> Result<StatusCode, ControlError> {
     app.control.flush_dns()?;
     Ok(StatusCode::NO_CONTENT)
 }
-async fn manage(State(app): State<App>, uri: Uri, body: Bytes) -> Result<StatusCode, ControlError> {
+async fn manage(State(app): State<App>, uri: Uri, body: Bytes) -> Result<Response, ControlError> {
     let body = if body.is_empty() {
         json!({})
     } else {
@@ -295,7 +555,7 @@ async fn manage(State(app): State<App>, uri: Uri, body: Bytes) -> Result<StatusC
         return Err(ControlError::Invalid);
     }
     app.control.manage(uri.path(), body).await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(([(header::CONNECTION, "close")], StatusCode::NO_CONTENT).into_response())
 }
 async fn flush_fakeip(State(app): State<App>) -> Result<StatusCode, ControlError> {
     tokio::task::spawn_blocking(move || app.control.flush_fakeip())
@@ -308,12 +568,54 @@ async fn version() -> Json<Value> {
     Json(json!({
         "version": concat!("calibox-core ", env!("CARGO_PKG_VERSION")),
         "premium": false,
-        "meta": false,
+        "meta": true,
     }))
+}
+
+async fn private_network_cors(req: Request, next: Next) -> Response {
+    let pna_preflight = req
+        .headers()
+        .contains_key("access-control-request-private-network");
+    let mut resp = next.run(req).await;
+    if pna_preflight || resp.headers().contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN) {
+        resp.headers_mut().insert(
+            header::HeaderName::from_static("access-control-allow-private-network"),
+            header::HeaderValue::from_static("true"),
+        );
+    }
+    resp
 }
 
 async fn configs(State(app): State<App>) -> Result<Json<Value>, ControlError> {
     snapshot::configs(app.control.configs()).map(Json)
+}
+
+async fn config_overrides(State(app): State<App>) -> Result<Json<Value>, ControlError> {
+    let raw = tokio::task::spawn_blocking(move || app.control.config_overrides())
+        .await
+        .map_err(|_| ControlError::Internal)??;
+    snapshot::config_overrides(raw).map(Json)
+}
+
+async fn clear_config_overrides(State(app): State<App>) -> Result<Json<Value>, ControlError> {
+    let raw = tokio::task::spawn_blocking(move || app.control.delete_config_override(None))
+        .await
+        .map_err(|_| ControlError::Internal)??;
+    snapshot::config_overrides(raw).map(Json)
+}
+
+async fn delete_one_config_override(
+    State(app): State<App>,
+    Path(key): Path<String>,
+) -> Result<Json<Value>, ControlError> {
+    let key = key.trim().to_owned();
+    if key.is_empty() {
+        return Err(ControlError::Invalid);
+    }
+    let raw = tokio::task::spawn_blocking(move || app.control.delete_config_override(Some(&key)))
+        .await
+        .map_err(|_| ControlError::Internal)??;
+    snapshot::config_overrides(raw).map(Json)
 }
 
 async fn proxies(State(app): State<App>) -> Result<Json<Value>, ControlError> {
@@ -336,6 +638,227 @@ async fn rules(State(app): State<App>) -> Json<Value> {
     Json(json!({"rules": app.control.rules()}))
 }
 
+async fn mitm_ca_crt(State(app): State<App>) -> Result<Response, ControlError> {
+    let pem = tokio::task::spawn_blocking(move || app.control.mitm_ca_pem())
+        .await
+        .map_err(|_| ControlError::Internal)??;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/x-x509-ca-cert"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"calibox-mitm-ca.crt\"",
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        pem,
+    )
+        .into_response())
+}
+
+async fn capture_status(State(app): State<App>) -> Result<Json<Value>, ControlError> {
+    app.control.capture_status().map(Json)
+}
+
+async fn patch_capture_status(
+    State(app): State<App>,
+    body: Bytes,
+) -> Result<Json<Value>, ControlError> {
+    let patch: Value = serde_json::from_slice(&body).map_err(|_| ControlError::Invalid)?;
+    if !patch.is_object() {
+        return Err(ControlError::Invalid);
+    }
+    tokio::task::spawn_blocking(move || app.control.patch_capture_status(patch))
+        .await
+        .map_err(|_| ControlError::Internal)?
+        .map(Json)
+}
+
+async fn capture_requests(
+    State(app): State<App>,
+    query: Result<
+        axum::extract::Query<CaptureRequestsQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
+) -> Result<Json<Value>, ControlError> {
+    let axum::extract::Query(query) = query.map_err(|_| ControlError::Invalid)?;
+    app.control.capture_requests(query).map(Json)
+}
+
+async fn capture_request_detail(
+    State(app): State<App>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ControlError> {
+    let id: u64 = id.parse().map_err(|_| ControlError::Invalid)?;
+    app.control.capture_request_detail(id).map(Json)
+}
+
+async fn mitm_ca_info(State(app): State<App>) -> Result<Json<Value>, ControlError> {
+    tokio::task::spawn_blocking(move || app.control.mitm_ca_info())
+        .await
+        .map_err(|_| ControlError::Internal)?
+        .map(Json)
+}
+
+async fn mitm_ca_regenerate(State(app): State<App>) -> Result<Json<Value>, ControlError> {
+    tokio::task::spawn_blocking(move || app.control.mitm_ca_regenerate())
+        .await
+        .map_err(|_| ControlError::Internal)?
+        .map(Json)
+}
+
+async fn mitm_hosts(State(app): State<App>) -> Result<Json<Value>, ControlError> {
+    tokio::task::spawn_blocking(move || app.control.mitm_hosts())
+        .await
+        .map_err(|_| ControlError::Internal)?
+        .map(Json)
+}
+
+async fn put_mitm_hosts(
+    State(app): State<App>,
+    body: Bytes,
+) -> Result<Json<Value>, ControlError> {
+    let payload: Value = serde_json::from_slice(&body).map_err(|_| ControlError::Invalid)?;
+    if !payload.is_object() {
+        return Err(ControlError::Invalid);
+    }
+    tokio::task::spawn_blocking(move || app.control.put_mitm_hosts(payload))
+        .await
+        .map_err(|_| ControlError::Internal)?
+        .map(Json)
+}
+
+async fn mitm_rules(State(app): State<App>) -> Result<Json<Value>, ControlError> {
+    tokio::task::spawn_blocking(move || app.control.mitm_rules())
+        .await
+        .map_err(|_| ControlError::Internal)?
+        .map(Json)
+}
+
+async fn create_mitm_rule(
+    State(app): State<App>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<Value>), ControlError> {
+    let payload: Value = serde_json::from_slice(&body).map_err(|_| ControlError::Invalid)?;
+    if !payload.is_object() {
+        return Err(ControlError::Invalid);
+    }
+    let created = tokio::task::spawn_blocking(move || app.control.create_mitm_rule(payload))
+        .await
+        .map_err(|_| ControlError::Internal)??;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn update_mitm_rule(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Json<Value>, ControlError> {
+    let id: i64 = id.parse().map_err(|_| ControlError::Invalid)?;
+    let payload: Value = serde_json::from_slice(&body).map_err(|_| ControlError::Invalid)?;
+    if !payload.is_object() {
+        return Err(ControlError::Invalid);
+    }
+    tokio::task::spawn_blocking(move || app.control.update_mitm_rule(id, payload))
+        .await
+        .map_err(|_| ControlError::Internal)?
+        .map(Json)
+}
+
+async fn delete_mitm_rule(
+    State(app): State<App>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ControlError> {
+    let id: i64 = id.parse().map_err(|_| ControlError::Invalid)?;
+    tokio::task::spawn_blocking(move || app.control.delete_mitm_rule(id))
+        .await
+        .map_err(|_| ControlError::Internal)??;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn route_slots(State(app): State<App>) -> Result<Json<Value>, ControlError> {
+    app.control.route_slots().map(Json)
+}
+
+async fn route_rules(State(app): State<App>) -> Result<Json<Value>, ControlError> {
+    tokio::task::spawn_blocking(move || app.control.route_rules())
+        .await
+        .map_err(|_| ControlError::Internal)?
+        .map(Json)
+}
+
+async fn create_route_rule(
+    State(app): State<App>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<Value>), ControlError> {
+    let payload: Value = serde_json::from_slice(&body).map_err(|_| ControlError::Invalid)?;
+    if !payload.is_object() {
+        return Err(ControlError::Invalid);
+    }
+    let created = tokio::task::spawn_blocking(move || app.control.create_route_rule(payload))
+        .await
+        .map_err(|_| ControlError::Internal)??;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn update_route_rule(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Json<Value>, ControlError> {
+    let id: i64 = id.parse().map_err(|_| ControlError::Invalid)?;
+    let payload: Value = serde_json::from_slice(&body).map_err(|_| ControlError::Invalid)?;
+    if !payload.is_object() {
+        return Err(ControlError::Invalid);
+    }
+    tokio::task::spawn_blocking(move || app.control.update_route_rule(id, payload))
+        .await
+        .map_err(|_| ControlError::Internal)?
+        .map(Json)
+}
+
+async fn delete_route_rule(
+    State(app): State<App>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ControlError> {
+    let id: i64 = id.parse().map_err(|_| ControlError::Invalid)?;
+    tokio::task::spawn_blocking(move || app.control.delete_route_rule(id))
+        .await
+        .map_err(|_| ControlError::Internal)??;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn capture_request_frames(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    query: Result<
+        axum::extract::Query<CaptureFramesQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
+) -> Result<Json<Value>, ControlError> {
+    let id: u64 = id.parse().map_err(|_| ControlError::Invalid)?;
+    let axum::extract::Query(query) = query.map_err(|_| ControlError::Invalid)?;
+    tokio::task::spawn_blocking(move || app.control.capture_request_frames(id, query))
+        .await
+        .map_err(|_| ControlError::Internal)?
+        .map(Json)
+}
+
+async fn clear_capture_requests(State(app): State<App>) -> Result<StatusCode, ControlError> {
+    app.control.clear_capture_requests()?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn traffic_stats(State(app): State<App>) -> Result<Json<Value>, ControlError> {
+    app.control.stats().map(Json)
+}
+
+async fn reset_traffic_stats(State(app): State<App>) -> Result<StatusCode, ControlError> {
+    app.control.reset_stats()?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// 用现有监听器启动 HTTP 服务。None 或空串表示无密钥，仅供受信任的本机客户端。
 pub async fn serve(
     listener: TcpListener,
@@ -352,7 +875,8 @@ pub async fn serve_with_ui(
     ui_dir: Option<std::path::PathBuf>,
     control: Arc<dyn Control>,
 ) -> anyhow::Result<()> {
-    let (_life, lifetime) = tokio::sync::watch::channel(());
+    let (_life, mut shutdown_rx) = tokio::sync::watch::channel(());
+    let lifetime = shutdown_rx.clone();
     let app = App {
         lifetime,
         control,
@@ -362,6 +886,11 @@ pub async fn serve_with_ui(
         .route("/", get(|| async { Json(json!({"hello": "clash"})) }))
         .route("/version", get(version))
         .route("/configs", get(configs).patch(patch_configs).put(manage))
+        .route(
+            "/configs/overrides",
+            get(config_overrides).delete(clear_config_overrides),
+        )
+        .route("/configs/overrides/{key}", delete(delete_one_config_override))
         .route("/dialers", get(dialers))
         .route(
             "/dialers/{name}",
@@ -377,22 +906,53 @@ pub async fn serve_with_ui(
             get(|State(app): State<App>| async move { Json(json!({"users":app.control.users()})) }),
         )
         .route("/rules", get(rules))
+        .route("/stats", get(traffic_stats).delete(reset_traffic_stats))
         .route("/connections", delete(close_all))
         .route("/connections/{id}", delete(close_one))
         .route("/restart", post(manage))
+        .route("/network/changed", post(manage))
         .route("/upgrade", post(manage))
         .route("/upgrade/geo", post(manage))
         .route("/upgrade/ui", post(manage))
         .route("/dns/query", get(dns_query))
         .route("/cache/dns/flush", post(flush_dns))
         .route("/cache/fakeip/flush", post(flush_fakeip))
+        .route("/mitm/ca.crt", get(mitm_ca_crt))
+        .route("/mitm/ca", get(mitm_ca_info))
+        .route("/mitm/ca/regenerate", post(mitm_ca_regenerate))
+        .route("/mitm/hosts", get(mitm_hosts).put(put_mitm_hosts))
+        .route("/mitm/rules", get(mitm_rules).post(create_mitm_rule))
+        .route(
+            "/mitm/rules/{id}",
+            patch(update_mitm_rule).delete(delete_mitm_rule),
+        )
+        .route("/route/slots", get(route_slots))
+        .route("/route/rules", get(route_rules).post(create_route_rule))
+        .route(
+            "/route/rules/{id}",
+            patch(update_route_rule).delete(delete_route_rule),
+        )
+        .route(
+            "/capture/status",
+            get(capture_status).patch(patch_capture_status),
+        )
+        .route(
+            "/capture/requests",
+            get(capture_requests).delete(clear_capture_requests),
+        )
+        .route("/capture/requests/{id}", get(capture_request_detail))
+        .route(
+            "/capture/requests/{id}/frames",
+            get(capture_request_frames),
+        )
         .fallback(|| async { ControlError::NotFound })
         .layer(middleware::from_fn_with_state(app.clone(), authorize_rest))
-        // 两个流接口自行鉴权，仅在 WebSocket 升级成功解析后接受查询参数 token。
+        // 流接口自行鉴权，仅在 WebSocket 升级成功解析后接受查询参数 token。
         .route("/connections", get(stream::connections))
         .route("/logs", get(monitor::logs))
         .route("/memory", get(monitor::memory))
         .route("/traffic", get(stream::traffic))
+        .route("/capture/ws", get(stream::capture_ws))
         .method_not_allowed_fallback(|| async {
             error(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed")
         })
@@ -401,18 +961,339 @@ pub async fn serve_with_ui(
         Some(dir) => routes.merge(ui::router(dir)),
         None => routes,
     };
-    let routes = routes.layer(
-        CorsLayer::new()
-            .allow_origin(Any)
-            .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
-            .allow_methods([
-                Method::GET,
-                Method::POST,
-                Method::PUT,
-                Method::PATCH,
-                Method::DELETE,
-            ]),
-    );
-    axum::serve(listener, routes).await?;
+    let routes = routes
+        .layer(
+            CorsLayer::new()
+                .allow_origin(Any)
+                .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+                .allow_methods([
+                    Method::GET,
+                    Method::POST,
+                    Method::PUT,
+                    Method::PATCH,
+                    Method::DELETE,
+                ]),
+        )
+        .layer(middleware::from_fn(private_network_cors));
+    axum::serve(listener, routes)
+        .with_graceful_shutdown(async move {
+            let _ = shutdown_rx.changed().await;
+        })
+        .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummyControl;
+
+    #[async_trait::async_trait]
+    impl Control for DummyControl {
+        fn configs(&self) -> Value {
+            json!({})
+        }
+        fn proxies(&self) -> Value {
+            json!({})
+        }
+        fn rules(&self) -> Value {
+            json!([])
+        }
+        fn connections(&self) -> Value {
+            json!({})
+        }
+        fn traffic(&self) -> Value {
+            json!({})
+        }
+        fn select(&self, _group: &str, _name: &str) -> Result<(), ControlError> {
+            Ok(())
+        }
+        fn flush_fakeip(&self) -> Result<(), ControlError> {
+            Ok(())
+        }
+    }
+
+    fn test_app(secret: Option<&str>) -> (tokio::sync::watch::Sender<()>, App) {
+        let (tx, lifetime) = tokio::sync::watch::channel(());
+        let app = App {
+            lifetime,
+            control: Arc::new(DummyControl),
+            secret: secret.map(Arc::from),
+        };
+        (tx, app)
+    }
+
+    #[test]
+    fn loopback_authorize_allows_loopback_hosts_origins_and_blocks_cross_site() {
+        let (_tx, app) = test_app(None);
+
+        for host in ["localhost:9090", "LOCALHOST:9090", "127.0.0.1:9090", "127.0.0.2:9090", "[::1]:9090"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::HOST, host.parse().unwrap());
+            assert!(app.authorize(&headers, None).is_ok(), "host {host} should be allowed");
+        }
+
+        for origin in [
+            "http://localhost:3000",
+            "http://LOCALHOST:3000",
+            "http://127.0.0.2:3000",
+            "http://[::1]:3000",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::ORIGIN, origin.parse().unwrap());
+            assert!(app.authorize(&headers, None).is_ok(), "origin {origin} should be allowed");
+        }
+
+        let mut bad_host = HeaderMap::new();
+        bad_host.insert(header::HOST, "evil.example:9090".parse().unwrap());
+        assert_eq!(
+            app.authorize(&bad_host, None).unwrap_err().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let mut bad_origin = HeaderMap::new();
+        bad_origin.insert(header::ORIGIN, "https://evil.example".parse().unwrap());
+        assert_eq!(
+            app.authorize(&bad_origin, None).unwrap_err().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        for allowed_site in ["same-origin", "none"] {
+            let mut headers = HeaderMap::new();
+            headers.insert("sec-fetch-site", allowed_site.parse().unwrap());
+            assert!(
+                app.authorize(&headers, None).is_ok(),
+                "site {allowed_site} should be allowed"
+            );
+        }
+
+        for blocked_site in ["same-site", "cross-site"] {
+            let mut headers = HeaderMap::new();
+            headers.insert("sec-fetch-site", blocked_site.parse().unwrap());
+            assert_eq!(
+                app.authorize(&headers, None).unwrap_err().status(),
+                StatusCode::FORBIDDEN,
+                "site {blocked_site} without Origin should be blocked"
+            );
+        }
+
+        // Loopback Origin + cross-site (e.g. localhost:3000 -> 127.0.0.1:19090) is allowed.
+        for site in ["cross-site", "same-site"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::ORIGIN, "http://localhost:3000".parse().unwrap());
+            headers.insert("sec-fetch-site", site.parse().unwrap());
+            assert!(
+                app.authorize(&headers, None).is_ok(),
+                "loopback origin with {site} should be allowed"
+            );
+        }
+
+        // Authenticated requests with a valid secret may come from cross-site dashboards.
+        let (_tx2, auth_app) = test_app(Some("topsecret"));
+        let mut authed = HeaderMap::new();
+        authed.insert("sec-fetch-site", "cross-site".parse().unwrap());
+        authed.insert(header::AUTHORIZATION, "Bearer topsecret".parse().unwrap());
+        assert!(auth_app.authorize(&authed, None).is_ok());
+
+        // Non-Bearer Authorization header does not block a valid WS ?token=...
+        let mut basic_with_ws = HeaderMap::new();
+        basic_with_ws.insert(header::AUTHORIZATION, "Basic dXNlcjpwYXNz".parse().unwrap());
+        assert!(auth_app.authorize(&basic_with_ws, Some("topsecret")).is_ok());
+    }
+
+    struct CaptureMockControl;
+
+    #[async_trait::async_trait]
+    impl Control for CaptureMockControl {
+        fn configs(&self) -> Value {
+            json!({})
+        }
+        fn proxies(&self) -> Value {
+            json!({})
+        }
+        fn rules(&self) -> Value {
+            json!([])
+        }
+        fn connections(&self) -> Value {
+            json!({})
+        }
+        fn traffic(&self) -> Value {
+            json!({})
+        }
+        fn select(&self, _group: &str, _name: &str) -> Result<(), ControlError> {
+            Ok(())
+        }
+        fn flush_fakeip(&self) -> Result<(), ControlError> {
+            Ok(())
+        }
+        fn mitm_ca_pem(&self) -> Result<String, ControlError> {
+            Ok("-----BEGIN CERTIFICATE-----\nMOCK\n-----END CERTIFICATE-----\n".into())
+        }
+        fn capture_status(&self) -> Result<Value, ControlError> {
+            Ok(json!({"capture_enabled": true, "mitm_enabled": true}))
+        }
+        fn patch_capture_status(&self, patch: Value) -> Result<Value, ControlError> {
+            let obj = patch
+                .as_object()
+                .filter(|o| !o.is_empty())
+                .ok_or(ControlError::Invalid)?;
+            for (k, v) in obj {
+                if !matches!(k.as_str(), "capture_enabled" | "mitm_enabled") || !v.is_boolean() {
+                    return Err(ControlError::Invalid);
+                }
+            }
+            Ok(json!({"capture_enabled": true, "mitm_enabled": true}))
+        }
+        fn capture_requests(&self, query: CaptureRequestsQuery) -> Result<Value, ControlError> {
+            Ok(json!({
+                "requests": [],
+                "limit": query.limit,
+                "mitm": query.mitm,
+                "rewritten": query.rewritten,
+            }))
+        }
+        fn capture_request_detail(&self, id: u64) -> Result<Value, ControlError> {
+            if id == 1 {
+                Ok(json!({"id": 1}))
+            } else {
+                Err(ControlError::NotFound)
+            }
+        }
+        fn clear_capture_requests(&self) -> Result<(), ControlError> {
+            Ok(())
+        }
+        fn subscribe_capture(
+            &self,
+        ) -> Result<tokio::sync::broadcast::Receiver<String>, ControlError> {
+            let (_tx, rx) = tokio::sync::broadcast::channel(16);
+            Ok(rx)
+        }
+    }
+
+    async fn raw_http(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        auth: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, String, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let auth_hdr = auth
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+        let req = if let Some(b) = body {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                b.len()
+            )
+        } else {
+            format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_hdr}Connection: close\r\n\r\n")
+        };
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        let status: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, head.to_ascii_lowercase(), body.to_owned())
+    }
+
+    #[tokio::test]
+    async fn capture_and_mitm_endpoints_auth_headers_and_input_validation() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(
+            listener,
+            Some("topsecret".into()),
+            Arc::new(CaptureMockControl),
+        ));
+
+        // 1. All MITM/capture endpoints require auth when secret is configured.
+        for (method, path, body) in [
+            ("GET", "/mitm/ca.crt", None),
+            ("GET", "/capture/status", None),
+            ("PATCH", "/capture/status", Some(r#"{"capture_enabled":false}"#)),
+            ("GET", "/capture/requests", None),
+            ("DELETE", "/capture/requests", None),
+            ("GET", "/capture/requests/1", None),
+            ("GET", "/capture/ws", None),
+            ("GET", "/capture/ws?token=%ZZ", None),
+        ] {
+            let (status, _, _) = raw_http(addr, method, path, None, body).await;
+            assert_eq!(
+                status, 401,
+                "{method} {path} without secret must return 401"
+            );
+        }
+
+        // 2. GET /mitm/ca.crt includes security headers (nosniff + no-store + content-type).
+        let (status, head, body) = raw_http(addr, "GET", "/mitm/ca.crt", Some("topsecret"), None).await;
+        assert_eq!(status, 200);
+        assert!(head.contains("content-type: application/x-x509-ca-cert"));
+        assert!(head.contains("x-content-type-options: nosniff"));
+        assert!(head.contains("cache-control: no-store"));
+        assert!(body.contains("BEGIN CERTIFICATE"));
+
+        // 3. Invalid query params & path IDs return clean JSON 400 (no Axum/serde leakage).
+        for bad_path in [
+            "/capture/requests?limit=-1",
+            "/capture/requests?limit=abc",
+            "/capture/requests?mitm=maybe",
+            "/capture/requests/not-a-number",
+            "/capture/requests/-5",
+        ] {
+            let (status, head, body) = raw_http(addr, "GET", bad_path, Some("topsecret"), None).await;
+            assert_eq!(status, 400, "{bad_path} must return 400");
+            assert!(
+                head.contains("content-type: application/json"),
+                "{bad_path} must return JSON error"
+            );
+            let parsed: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(parsed["message"], "Bad request");
+        }
+
+        // 4. Empty query parameters are treated cleanly as None.
+        let (status, _, body) = raw_http(
+            addr,
+            "GET",
+            "/capture/requests?q=&host=&mitm=&rewritten=&limit=",
+            Some("topsecret"),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert!(parsed["limit"].is_null());
+        assert!(parsed["mitm"].is_null());
+
+        // 5. Missing ID returns 404 JSON; invalid PATCH bodies return 400 JSON.
+        let (status, _, body) = raw_http(addr, "GET", "/capture/requests/999", Some("topsecret"), None).await;
+        assert_eq!(status, 404);
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["message"], "Not found");
+
+        for bad_body in ["{}", r#"{"unknown":true}"#, r#"{"capture_enabled":"yes"}"#, "not-json"] {
+            let (status, _, body) = raw_http(
+                addr,
+                "PATCH",
+                "/capture/status",
+                Some("topsecret"),
+                Some(bad_body),
+            )
+            .await;
+            assert_eq!(status, 400, "PATCH {bad_body} must return 400");
+            assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["message"], "Bad request");
+        }
+
+        server.abort();
+    }
 }

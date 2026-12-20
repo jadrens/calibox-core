@@ -7,6 +7,7 @@ publish = false
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"
+base64 = "0.22"
 bytes = "1"
 calibox-transport = { path = "../core" }
 h3 = { package = "xray-h3", version = "=0.0.800" }
@@ -22,11 +23,13 @@ x25519-dalek = "2"
 quinn = { package = "xray-quinn", version = "=0.11.1200", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 rustls = { package = "shaped-rustls", version = "=0.23.4600", default-features = false, features = ["aws_lc_rs", "std", "brotli"] }
 serde = { version = "1", features = ["derive"] }
+socket2 = "0.6"
 subtle = "2.6"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tracing = "0.1"
 webpki-roots = "1"
+x509-parser = { version = "0.18", default-features = false }
 
 [dev-dependencies]
 hyper = { version = "1", default-features = false, features = ["server", "http1"] }

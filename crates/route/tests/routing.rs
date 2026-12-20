@@ -31,6 +31,8 @@ fn public_contract_v1() -> anyhow::Result<()> {
         source: "192.0.2.22:40001".parse::<std::net::SocketAddr>()?,
         port: 443_u16,
         inbound: String::from("mixed"),
+        user: None::<String>,
+        user_id: None::<String>,
         network: String::from("tcp"),
         process: None::<std::path::PathBuf>,
     };
@@ -59,6 +61,8 @@ fn context(host: &str) -> Context {
         source: "192.0.2.11:4567".parse().unwrap(),
         port: 443,
         inbound: "socks".into(),
+        user: None,
+        user_id: None,
         network: "tcp".into(),
         process: None,
     }
@@ -472,4 +476,105 @@ fn lua_load_failures_are_rejected() {
         let error = Router::new(&rule, dir.path()).err().unwrap();
         assert!(!format!("{error:#}").contains("private-marker"));
     }
+}
+
+#[test]
+fn inbound_user_and_user_id_rules_and_lua() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("users.yaml"),
+        "payload:\n  - 'IN-USER,carol'\n  - 'IN-USER-ID,99'\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("by_user.lua"),
+        r#"
+return function(f)
+    if f.user == 'lua-user' and f.user_id == '42' then return 'lua-both' end
+    if f.user == nil and f.user_id == nil then return nil end
+    if f.user == 'lua-only' then return true end
+    return nil
+end
+"#,
+    )
+    .unwrap();
+
+    for invalid in ["IN-USER,alice/,vip", "IN-USER,,vip", "IN-USER-ID,7/,vip", "IN-USER-ID,,vip"] {
+        assert!(Router::new(&[invalid.into()], dir.path()).is_err(), "{invalid}");
+    }
+
+    let r = router(
+        &[
+            "AND,((IN-USER,alice),(DOMAIN-SUFFIX,example.test)),combo",
+            "IN-USER,alice/bob,vip",
+            "IN-USER-ID,7/beta,id-match",
+            "RULE-SET,users.yaml,set-match",
+            "LUA,by_user.lua,lua-target",
+            "NOT,((IN-USER-ID,7)),not-seven",
+            "MATCH,fallback",
+        ],
+        dir.path(),
+    );
+
+    let with_user = |user: Option<&str>, user_id: Option<&str>, host: &str| Context {
+        user: user.map(str::to_owned),
+        user_id: user_id.map(str::to_owned),
+        ..context(host)
+    };
+
+    assert_eq!(
+        r.select(&with_user(Some("alice"), Some("7"), "sub.example.test"))
+            .as_deref(),
+        Some("combo")
+    );
+    assert_eq!(
+        r.select(&with_user(Some("alice"), Some("7"), "other.test"))
+            .as_deref(),
+        Some("vip")
+    );
+    assert_eq!(
+        r.select(&with_user(Some("bob"), None, "other.test"))
+            .as_deref(),
+        Some("vip")
+    );
+    // Case-sensitive exact match for IN-USER
+    assert_eq!(
+        r.select(&with_user(Some("ALICE"), None, "other.test"))
+            .as_deref(),
+        Some("not-seven")
+    );
+    assert_eq!(
+        r.select(&with_user(Some("dave"), Some("7"), "other.test"))
+            .as_deref(),
+        Some("id-match")
+    );
+    assert_eq!(
+        r.select(&with_user(Some("dave"), Some("beta"), "other.test"))
+            .as_deref(),
+        Some("id-match")
+    );
+    assert_eq!(
+        r.select(&with_user(Some("carol"), Some("1"), "other.test"))
+            .as_deref(),
+        Some("set-match")
+    );
+    assert_eq!(
+        r.select(&with_user(Some("other"), Some("99"), "other.test"))
+            .as_deref(),
+        Some("set-match")
+    );
+    assert_eq!(
+        r.select(&with_user(Some("lua-user"), Some("42"), "other.test"))
+            .as_deref(),
+        Some("lua-both")
+    );
+    assert_eq!(
+        r.select(&with_user(Some("lua-only"), None, "other.test"))
+            .as_deref(),
+        Some("lua-target")
+    );
+    assert_eq!(
+        r.select(&with_user(None, None, "other.test")).as_deref(),
+        Some("not-seven")
+    );
 }

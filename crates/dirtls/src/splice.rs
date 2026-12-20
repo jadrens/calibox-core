@@ -23,6 +23,36 @@ const HTTPS: u8 = 8;
 const TOKENS_USED: u8 = 16;
 const COMPACT: u8 = 32;
 
+pub(crate) fn normalize_cover(raw: &str) -> Result<String> {
+    validate(raw, 443)?;
+    let name = raw.trim_end_matches('.').to_ascii_lowercase();
+    ensure!(
+        !name.is_empty() && name.parse::<IpAddr>().is_err(),
+        "invalid cover server name"
+    );
+    Ok(name)
+}
+
+pub(crate) fn normalize_covers(covers: Vec<String>) -> Result<Vec<String>> {
+    ensure!(!covers.is_empty(), "expected nonempty server names");
+    let mut normalized = Vec::with_capacity(covers.len());
+    for raw in covers {
+        let name = normalize_cover(&raw)?;
+        if !normalized.contains(&name) {
+            normalized.push(name);
+        }
+    }
+    Ok(normalized)
+}
+
+pub(crate) fn matched_cover_in<'a>(covers: &'a [String], ext: &[u8]) -> Option<&'a str> {
+    let host = sni_host(ext)?.trim_end_matches('.');
+    covers
+        .iter()
+        .find(|cover| cover.eq_ignore_ascii_case(host))
+        .map(String::as_str)
+}
+
 pub struct Identity {
     pub cover: String,
     covers: Vec<String>,
@@ -38,18 +68,7 @@ impl Identity {
             !covers.is_empty() && secret.len() >= 8,
             "invalid dirtls identity"
         );
-        let mut normalized = Vec::with_capacity(covers.len());
-        for raw in covers {
-            validate(&raw, 443)?;
-            let name = raw.trim_end_matches('.').to_ascii_lowercase();
-            ensure!(
-                !name.is_empty() && name.parse::<IpAddr>().is_err(),
-                "invalid dirtls identity"
-            );
-            if !normalized.contains(&name) {
-                normalized.push(name);
-            }
-        }
+        let normalized = normalize_covers(covers)?;
         let mut uuid = crate::config::user_id(&id)?;
         uuid[6..8].fill(0);
         let hash = Sha256::new()
@@ -70,11 +89,7 @@ impl Identity {
     }
     /// Returns the configured cover matched by an SNI extension body.
     pub fn matched_cover(&self, ext: &[u8]) -> Option<&str> {
-        let host = sni_host(ext)?.trim_end_matches('.');
-        self.covers
-            .iter()
-            .find(|cover| cover.eq_ignore_ascii_case(host))
-            .map(String::as_str)
+        matched_cover_in(&self.covers, ext)
     }
     pub fn matches_sni(&self, ext: &[u8]) -> bool {
         self.matched_cover(ext).is_some()

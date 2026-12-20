@@ -94,7 +94,7 @@ impl V2rayConfig {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         if let Some(connector) = &self.tls_connector {
-            let server_name = ServerName::try_from(self.host.clone())
+            let server_name = ServerName::try_from(strip_host_port(&self.host).to_owned())
                 .map_err(|_| anyhow!("invalid v2ray-plugin TLS server name"))?;
             let tls_stream = connector.connect(server_name, stream).await?;
             let req = self.build_ws_request()?;
@@ -111,20 +111,22 @@ impl V2rayConfig {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        let expected_host = self.host.clone();
         let expected_path = self.path.clone();
         if let Some(acceptor) = &self.tls_acceptor {
             let tls_stream = acceptor.accept(stream).await?;
-            let ws = accept_ws_with_path(tls_stream, expected_path).await?;
+            let ws = accept_ws_with_path(tls_stream, expected_host, expected_path).await?;
             Ok(Box::new(WsStream::new(ws)))
         } else {
-            let ws = accept_ws_with_path(stream, expected_path).await?;
+            let ws = accept_ws_with_path(stream, expected_host, expected_path).await?;
             Ok(Box::new(WsStream::new(ws)))
         }
     }
 
     fn build_ws_request(&self) -> Result<Request<()>> {
         let scheme = if self.tls { "wss" } else { "ws" };
-        let uri = format!("{scheme}://{}{}", self.host, self.path);
+        let host = format_uri_host(&self.host);
+        let uri = format!("{scheme}://{host}{}", self.path);
         let mut req =
             tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(uri)?;
         let headers = req.headers_mut();
@@ -137,11 +139,50 @@ impl V2rayConfig {
     }
 }
 
-async fn accept_ws_with_path<S>(stream: S, expected_path: String) -> Result<WebSocketStream<S>>
+fn format_uri_host(host: &str) -> std::borrow::Cow<'_, str> {
+    let host = host.trim();
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        std::borrow::Cow::Owned(format!("[{host}]"))
+    } else {
+        std::borrow::Cow::Borrowed(host)
+    }
+}
+
+fn strip_host_port(host: &str) -> &str {
+    let host = host.trim();
+    if let Some(bracketed) = host.strip_prefix('[')
+        && let Some((addr, _)) = bracketed.split_once(']')
+    {
+        return addr;
+    }
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        return host;
+    }
+    host.split_once(':').map_or(host, |(name, _)| name)
+}
+
+async fn accept_ws_with_path<S>(
+    stream: S,
+    expected_host: String,
+    expected_path: String,
+) -> Result<WebSocketStream<S>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let ws = accept_hdr_async(stream, |req: &WsServerRequest, resp: WsServerResponse| {
+        if !expected_host.is_empty() {
+            let actual_host = req
+                .headers()
+                .get(http::header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .map(strip_host_port)
+                .unwrap_or("");
+            if !actual_host.eq_ignore_ascii_case(strip_host_port(&expected_host)) {
+                let mut err = http::Response::new(Some("not found".to_owned()));
+                *err.status_mut() = http::StatusCode::NOT_FOUND;
+                return Err(err);
+            }
+        }
         if expected_path != "/" && req.uri().path() != expected_path {
             let mut err = http::Response::new(Some("not found".to_owned()));
             *err.status_mut() = http::StatusCode::NOT_FOUND;
@@ -167,7 +208,7 @@ pub(crate) fn build_client_tls_config(skip_cert_verify: bool) -> Result<Arc<Clie
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder =
         ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?;
-    let config = if skip_cert_verify {
+    let mut config = if skip_cert_verify {
         builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoCertVerifier))
@@ -178,6 +219,7 @@ pub(crate) fn build_client_tls_config(skip_cert_verify: bool) -> Result<Arc<Clie
         };
         builder.with_root_certificates(roots).with_no_client_auth()
     };
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(config))
 }
 
@@ -225,20 +267,30 @@ impl ServerCertVerifier for NoCertVerifier {
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
+        )
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
+        )
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
@@ -341,9 +393,44 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        Pin::new(&mut this.ws)
-            .poll_close(cx)
-            .map_err(|e| io::Error::other(e.to_string()))
+        // WebSocket has no half-close frame; sending Close triggers bidirectional close
+        // and truncates in-flight downstream responses. Flush pending writes only.
+        self.poll_flush(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipv6_host_formatting_and_stripping() {
+        let cfg =
+            V2rayConfig::build_client("::1".into(), "/ws".into(), false, false, BTreeMap::new())
+                .unwrap();
+        let req = cfg.build_ws_request().unwrap();
+        assert_eq!(req.uri().to_string(), "ws://[::1]/ws");
+        assert_eq!(
+            req.headers()
+                .get(http::header::HOST)
+                .and_then(|v| v.to_str().ok()),
+            Some("[::1]")
+        );
+
+        let bracketed = V2rayConfig::build_client(
+            "[::1]:8388".into(),
+            "/".into(),
+            true,
+            true,
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let req = bracketed.build_ws_request().unwrap();
+        assert_eq!(req.uri().to_string(), "wss://[::1]:8388/");
+
+        assert_eq!(strip_host_port("::1"), "::1");
+        assert_eq!(strip_host_port("[::1]"), "::1");
+        assert_eq!(strip_host_port("[::1]:8388"), "::1");
+        assert_eq!(strip_host_port("example.com:8388"), "example.com");
     }
 }

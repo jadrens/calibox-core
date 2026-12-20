@@ -2,7 +2,7 @@ use crate::accounting::Account;
 use crate::engine::{Dispatcher, PreSniff};
 use crate::fullcone::PacketHandler;
 use anyhow::Result;
-use calibox_sniffer::{SniffResult, SniffStatus, TcpPlan, UdpPlan};
+use calibox_sniffer::{QuicSniffer, SniffResult, SniffStatus, TcpPlan, UdpPlan};
 use calibox_transport::udp::{Association, Datagram};
 use calibox_transport::{CancellationToken, Flow, Stream};
 use std::future::Future;
@@ -15,12 +15,12 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::{Instant, Sleep};
 
 const MAX_SNIFF_BUF: usize = 16384;
+const MAX_UDP_SNIFF_PACKETS: usize = 4;
 
-/// Read initial bytes directly from a raw TCP socket to run TCP sniffing
+/// Read initial bytes directly from a client stream to run TCP sniffing
 /// without wrapping the socket in a user-space buffering stream.
-#[cfg(target_os = "linux")]
-pub(crate) async fn sniff_tcp_prefix(
-    client: &mut tokio::net::TcpStream,
+pub(crate) async fn sniff_tcp_prefix<S: AsyncRead + Unpin>(
+    client: &mut S,
     sniffer: &calibox_sniffer::Sniffer,
     plan: &TcpPlan,
 ) -> Result<(Vec<u8>, Option<SniffResult>)> {
@@ -50,6 +50,7 @@ type ConnectFut = Pin<Box<dyn Future<Output = Result<Stream>> + Send>>;
 
 pub(crate) struct SniffingTcpStream {
     state: TcpState,
+    shutdown_done: bool,
 }
 
 struct TcpBuffering {
@@ -103,13 +104,14 @@ impl SniffingTcpStream {
                 timer,
                 read_waker: None,
             })),
+            shutdown_done: false,
         }
     }
 
     // Writes and flushes may be polled before the reader gets its timer wakeup.
-    fn check_deadline(&mut self) {
-        if let TcpState::Buffering(buffering) = &self.state
-            && Instant::now() >= buffering.timer.deadline()
+    fn poll_deadline(&mut self, cx: &mut Context<'_>) {
+        if let TcpState::Buffering(buffering) = &mut self.state
+            && buffering.timer.as_mut().poll(cx).is_ready()
         {
             self.start_connect(None, false);
         }
@@ -211,14 +213,16 @@ impl SniffingTcpStream {
                             Poll::Ready(Ok(n)) => *write_offset += n,
                         }
                     }
-                    if *shutdown_requested {
+                    if *shutdown_requested && !self.shutdown_done {
                         match Pin::new(&mut *stream).poll_shutdown(cx) {
                             Poll::Pending => return Poll::Pending,
                             Poll::Ready(Err(err)) => {
                                 self.state = TcpState::Failed;
                                 return Poll::Ready(Err(err));
                             }
-                            Poll::Ready(Ok(())) => {}
+                            Poll::Ready(Ok(())) => {
+                                self.shutdown_done = true;
+                            }
                         }
                     }
                     let prev = std::mem::replace(&mut self.state, TcpState::Failed);
@@ -260,7 +264,7 @@ impl AsyncWrite for SniffingTcpStream {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.check_deadline();
+        self.poll_deadline(cx);
         if let TcpState::Buffering(buffering) = &mut self.state {
             if data.is_empty() {
                 return Poll::Ready(Ok(0));
@@ -290,7 +294,7 @@ impl AsyncWrite for SniffingTcpStream {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.check_deadline();
+        self.poll_deadline(cx);
         if matches!(self.state, TcpState::Buffering(_)) {
             return Poll::Ready(Ok(()));
         }
@@ -302,6 +306,9 @@ impl AsyncWrite for SniffingTcpStream {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.shutdown_done {
+            return Poll::Ready(Ok(()));
+        }
         match &mut self.state {
             TcpState::Buffering(_) => {
                 self.start_connect(None, true);
@@ -317,10 +324,15 @@ impl AsyncWrite for SniffingTcpStream {
             TcpState::Connected(_) | TcpState::Failed => {}
         }
         ready!(self.drive_connect_and_flush(cx))?;
+        if self.shutdown_done {
+            return Poll::Ready(Ok(()));
+        }
         let TcpState::Connected(stream) = &mut self.state else {
             unreachable!();
         };
-        Pin::new(stream).poll_shutdown(cx)
+        ready!(Pin::new(stream).poll_shutdown(cx))?;
+        self.shutdown_done = true;
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -334,7 +346,9 @@ struct UdpPending {
     pre: PreSniff,
     account: Option<Arc<Account>>,
     mappings: Option<PacketHandler>,
-    plan: UdpPlan,
+    quic_sniffer: QuicSniffer,
+    buffered: Vec<Vec<u8>>,
+    deadline: Instant,
 }
 
 enum UdpState {
@@ -352,6 +366,7 @@ impl SniffingUdp {
         mappings: Option<PacketHandler>,
         plan: UdpPlan,
     ) -> Self {
+        let deadline = Instant::now() + dispatcher.sniffer.timeout();
         Self {
             state: UdpState::Pending(Box::new(UdpPending {
                 dispatcher,
@@ -359,9 +374,33 @@ impl SniffingUdp {
                 pre,
                 account,
                 mappings,
-                plan,
+                quic_sniffer: QuicSniffer::new(plan),
+                buffered: Vec::with_capacity(MAX_UDP_SNIFF_PACKETS),
+                deadline,
             })),
         }
+    }
+
+    async fn establish_and_flush(
+        pending: Box<UdpPending>,
+        sniffed: Option<SniffResult>,
+    ) -> Result<Association> {
+        let UdpPending {
+            dispatcher,
+            flow,
+            pre,
+            account,
+            mappings,
+            buffered,
+            ..
+        } = *pending;
+        let mut session = dispatcher
+            .establish_udp(flow, pre, account, mappings, sniffed)
+            .await?;
+        for packet in buffered {
+            session.send(packet).await?;
+        }
+        Ok(session)
     }
 }
 
@@ -378,23 +417,32 @@ impl Datagram for SniffingUdp {
         if let UdpState::Established(session) = &mut self.state {
             return session.send(packet).await;
         }
-        let prev = std::mem::replace(&mut self.state, UdpState::Failed);
-        let UdpState::Pending(pending) = prev else {
+        let UdpState::Pending(pending) = &mut self.state else {
             anyhow::bail!("UDP sniffed session failed");
         };
-        let UdpPending {
-            dispatcher,
-            flow,
-            pre,
-            account,
-            mappings,
-            plan,
-        } = *pending;
-        let sniffed = dispatcher.sniffer.sniff_udp(plan, &packet);
-        let mut session = dispatcher
-            .establish_udp(flow, pre, account, mappings, sniffed)
-            .await?;
-        session.send(packet).await?;
+        let status = pending
+            .quic_sniffer
+            .feed(&pending.dispatcher.sniffer, &packet);
+        pending.buffered.push(packet);
+        let done = match status {
+            SniffStatus::Matched(res) => Some(Some(res)),
+            SniffStatus::NotMatched => Some(None),
+            SniffStatus::NeedMore
+                if pending.buffered.len() >= MAX_UDP_SNIFF_PACKETS
+                    || Instant::now() >= pending.deadline =>
+            {
+                Some(None)
+            }
+            SniffStatus::NeedMore => None,
+        };
+        let Some(sniffed) = done else {
+            return Ok(());
+        };
+        let prev = std::mem::replace(&mut self.state, UdpState::Failed);
+        let UdpState::Pending(pending) = prev else {
+            unreachable!();
+        };
+        let session = Self::establish_and_flush(pending, sniffed).await?;
         self.state = UdpState::Established(session);
         Ok(())
     }
@@ -402,6 +450,19 @@ impl Datagram for SniffingUdp {
     async fn recv(&mut self) -> Result<Vec<u8>> {
         match &mut self.state {
             UdpState::Established(session) => session.recv().await,
+            UdpState::Pending(pending) if !pending.buffered.is_empty() => {
+                tokio::time::sleep_until(pending.deadline).await;
+                let prev = std::mem::replace(&mut self.state, UdpState::Failed);
+                let UdpState::Pending(pending) = prev else {
+                    unreachable!();
+                };
+                let session = Self::establish_and_flush(pending, None).await?;
+                self.state = UdpState::Established(session);
+                let UdpState::Established(session) = &mut self.state else {
+                    unreachable!();
+                };
+                session.recv().await
+            }
             UdpState::Pending(_) => std::future::pending().await,
             UdpState::Failed => anyhow::bail!("UDP sniffed session failed"),
         }

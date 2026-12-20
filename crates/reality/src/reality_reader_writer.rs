@@ -80,6 +80,9 @@ impl<'a> RealityWriter<'a> {
 impl<'a> Write for RealityWriter<'a> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let pending_bytes = self.pending_tls_bytes.saturating_add(self.buffer.len());
+        if pending_bytes >= OUTGOING_BUFFER_LIMIT && !buf.is_empty() {
+            return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+        }
         let accepted = buf
             .len()
             .min(OUTGOING_BUFFER_LIMIT.saturating_sub(pending_bytes));

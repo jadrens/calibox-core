@@ -23,6 +23,7 @@ pub(crate) enum ObfsMode {
 pub(crate) struct ObfsConfig {
     pub(crate) mode: ObfsMode,
     pub(crate) host: String,
+    pub(crate) uri: String,
     pub(crate) port: u16,
 }
 
@@ -30,9 +31,24 @@ pub(crate) struct ObfsConfig {
 // HTTP simple-obfs (client & server)
 // ============================================================================
 
+fn format_host_header(host: &str, port: u16) -> String {
+    let host = host.trim();
+    let authority = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    if port == 80 {
+        authority
+    } else {
+        format!("{authority}:{port}")
+    }
+}
+
 pub(crate) struct HttpObfsClient<S> {
     inner: S,
     host: String,
+    uri: String,
     port: u16,
     first_write: bool,
     write_buf: Vec<u8>,
@@ -43,10 +59,11 @@ pub(crate) struct HttpObfsClient<S> {
 }
 
 impl<S> HttpObfsClient<S> {
-    pub(crate) fn new(inner: S, host: String, port: u16) -> Self {
+    pub(crate) fn new(inner: S, host: String, uri: String, port: u16) -> Self {
         Self {
             inner,
             host,
+            uri,
             port,
             first_write: true,
             write_buf: Vec::new(),
@@ -132,13 +149,10 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for HttpObfsClient<S> {
             rng.fill(&mut key);
             let major = rng.random_range(0..54u8);
             let minor = rng.random_range(0..2u8);
-            let host_header = if this.port == 80 {
-                this.host.clone()
-            } else {
-                format!("{}:{}", this.host, this.port)
-            };
+            let host_header = format_host_header(&this.host, this.port);
             let header = format!(
-                "GET / HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: curl/7.{major}.{minor}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nContent-Length: {}\r\n\r\n",
+                "GET {} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: curl/7.{major}.{minor}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nContent-Length: {}\r\n\r\n",
+                this.uri,
                 URL_SAFE.encode(key),
                 buf.len(),
             );
@@ -264,9 +278,14 @@ impl<S: AsyncRead + Unpin> AsyncRead for HttpObfsServer<S> {
             if let Some(pos) = find_crlf2(&this.read_buf) {
                 let header = String::from_utf8_lossy(&this.read_buf[..pos]);
                 let valid = header.starts_with("GET ")
-                    && header
-                        .lines()
-                        .any(|line| line.eq_ignore_ascii_case("Connection: Upgrade"));
+                    && header.lines().skip(1).any(|line| {
+                        line.split_once(':').is_some_and(|(name, value)| {
+                            name.trim().eq_ignore_ascii_case("connection")
+                                && value
+                                    .split(',')
+                                    .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+                        })
+                    });
                 if !valid {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -385,11 +404,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for HttpObfsServer<S> {
 // ============================================================================
 
 enum TlsReadState {
-    /// Reading a fixed-size header / prefix into `buf` until `buf.len() == target`.
-    DiscardAndLen {
-        skip: usize,
-        buf: Vec<u8>,
-    },
     /// Server-only: reading the initial TLS ClientHello record (`5 + len`).
     ClientHelloHeader {
         buf: [u8; 5],
@@ -403,6 +417,20 @@ enum TlsReadState {
     Buffered {
         buf: Vec<u8>,
         pos: usize,
+    },
+    /// Reading a 5-byte TLS record header (`type`, `ver_hi`, `ver_lo`, `len_hi`, `len_lo`).
+    /// While `skip_handshake` is true, `0x16` (ServerHello / NewSessionTicket) and `0x14`
+    /// (ChangeCipherSpec) records are discarded; seeing `0x14` clears `skip_handshake` so the
+    /// following `0x16` or `0x17` record is delivered as payload.
+    RecordHeader {
+        buf: [u8; 5],
+        pos: usize,
+        skip_handshake: bool,
+    },
+    /// Discarding `remaining` bytes of a skipped handshake or CCS record.
+    SkipRecord {
+        remaining: usize,
+        skip_handshake: bool,
     },
     /// Reading `remaining` payload bytes directly from `inner`.
     Payload {
@@ -427,10 +455,10 @@ impl<S> TlsObfsClient<S> {
             first_write: true,
             write_buf: Vec::new(),
             write_pos: 0,
-            // ServerHello (96) + ChangeCipherSpec (6) + ApplicationData/Handshake header (3) = 105 bytes before u16 len.
-            read_state: TlsReadState::DiscardAndLen {
-                skip: 105,
-                buf: Vec::with_capacity(107),
+            read_state: TlsReadState::RecordHeader {
+                buf: [0; 5],
+                pos: 0,
+                skip_handshake: true,
             },
         }
     }
@@ -465,7 +493,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TlsObfsClient<S> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let take = buf.len().min(TLS_CHUNK_SIZE);
+        let take = if this.first_write {
+            // Keep the outer ClientHello TLS record length <= TLS_CHUNK_SIZE (16384).
+            let max_first = TLS_CHUNK_SIZE.saturating_sub(212 + this.host.len()).max(1);
+            buf.len().min(max_first)
+        } else {
+            buf.len().min(TLS_CHUNK_SIZE)
+        };
         if this.first_write {
             this.first_write = false;
             this.write_buf = make_client_hello(&buf[..take], &this.host);
@@ -689,9 +723,10 @@ fn poll_tls_read<S: AsyncRead + Unpin>(
                 let ticket = extract_session_ticket(buf)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
                 if ticket.is_empty() {
-                    *state = TlsReadState::DiscardAndLen {
-                        skip: 3,
-                        buf: Vec::with_capacity(5),
+                    *state = TlsReadState::RecordHeader {
+                        buf: [0; 5],
+                        pos: 0,
+                        skip_handshake: false,
                     };
                 } else {
                     *state = TlsReadState::Buffered {
@@ -706,23 +741,25 @@ fn poll_tls_read<S: AsyncRead + Unpin>(
                 out.put_slice(&avail[..take]);
                 *pos += take;
                 if *pos == buf.len() {
-                    *state = TlsReadState::DiscardAndLen {
-                        skip: 3,
-                        buf: Vec::with_capacity(5),
+                    *state = TlsReadState::RecordHeader {
+                        buf: [0; 5],
+                        pos: 0,
+                        skip_handshake: false,
                     };
                 }
                 return Poll::Ready(Ok(()));
             }
-            TlsReadState::DiscardAndLen { skip, buf } => {
-                let need = *skip + 2;
-                while buf.len() < need {
-                    let mut tmp = [0u8; 128];
-                    let max_read = (need - buf.len()).min(tmp.len());
-                    let mut rbuf = ReadBuf::new(&mut tmp[..max_read]);
+            TlsReadState::RecordHeader {
+                buf,
+                pos,
+                skip_handshake,
+            } => {
+                while *pos < 5 {
+                    let mut rbuf = ReadBuf::new(&mut buf[*pos..]);
                     ready!(Pin::new(&mut *inner).poll_read(cx, &mut rbuf))?;
                     let n = rbuf.filled().len();
                     if n == 0 {
-                        if buf.is_empty() {
+                        if *pos == 0 {
                             return Poll::Ready(Ok(()));
                         }
                         return Poll::Ready(Err(io::Error::new(
@@ -730,15 +767,75 @@ fn poll_tls_read<S: AsyncRead + Unpin>(
                             "truncated simple-obfs TLS record header",
                         )));
                     }
-                    buf.extend_from_slice(&tmp[..n]);
+                    *pos += n;
                 }
-                let len = usize::from(u16::from_be_bytes([buf[*skip], buf[*skip + 1]]));
-                if len == 0 {
-                    buf.clear();
-                    *skip = 3;
-                    continue;
+                let rec_type = buf[0];
+                let len = usize::from(u16::from_be_bytes([buf[3], buf[4]]));
+                let skip_hs = *skip_handshake;
+                match rec_type {
+                    0x14 => {
+                        // ChangeCipherSpec: skip its body and stop skipping 0x16 handshake records
+                        // because the next record carries the first obfuscated payload.
+                        if len == 0 {
+                            *pos = 0;
+                            *skip_handshake = false;
+                        } else {
+                            *state = TlsReadState::SkipRecord {
+                                remaining: len,
+                                skip_handshake: false,
+                            };
+                        }
+                    }
+                    0x16 if skip_hs => {
+                        // ServerHello / NewSessionTicket before ChangeCipherSpec.
+                        if len == 0 {
+                            *pos = 0;
+                        } else {
+                            *state = TlsReadState::SkipRecord {
+                                remaining: len,
+                                skip_handshake: true,
+                            };
+                        }
+                    }
+                    0x16 | 0x17 => {
+                        if len == 0 {
+                            *pos = 0;
+                            continue;
+                        }
+                        *state = TlsReadState::Payload { remaining: len };
+                    }
+                    _ => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid simple-obfs TLS record type",
+                        )));
+                    }
                 }
-                *state = TlsReadState::Payload { remaining: len };
+            }
+            TlsReadState::SkipRecord {
+                remaining,
+                skip_handshake,
+            } => {
+                let mut tmp = [0u8; 512];
+                while *remaining > 0 {
+                    let max_read = (*remaining).min(tmp.len());
+                    let mut rbuf = ReadBuf::new(&mut tmp[..max_read]);
+                    ready!(Pin::new(&mut *inner).poll_read(cx, &mut rbuf))?;
+                    let n = rbuf.filled().len();
+                    if n == 0 {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "truncated simple-obfs TLS handshake record",
+                        )));
+                    }
+                    *remaining -= n;
+                }
+                let next_skip = *skip_handshake;
+                *state = TlsReadState::RecordHeader {
+                    buf: [0; 5],
+                    pos: 0,
+                    skip_handshake: next_skip,
+                };
             }
             TlsReadState::Payload { remaining } => {
                 let to_read = (*remaining).min(out.remaining());
@@ -759,9 +856,10 @@ fn poll_tls_read<S: AsyncRead + Unpin>(
                 out.put_slice(rbuf.filled());
                 *remaining -= n;
                 if *remaining == 0 {
-                    *state = TlsReadState::DiscardAndLen {
-                        skip: 3,
-                        buf: Vec::with_capacity(5),
+                    *state = TlsReadState::RecordHeader {
+                        buf: [0; 5],
+                        pos: 0,
+                        skip_handshake: false,
                     };
                 }
                 return Poll::Ready(Ok(()));
@@ -933,4 +1031,19 @@ fn flush_write_buf<S: AsyncWrite + Unpin>(
     buf.clear();
     *pos = 0;
     Poll::Ready(Ok(()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_obfs_host_header_brackets_bare_ipv6() {
+        assert_eq!(format_host_header("::1", 80), "[::1]");
+        assert_eq!(format_host_header("::1", 8388), "[::1]:8388");
+        assert_eq!(format_host_header("[::1]", 80), "[::1]");
+        assert_eq!(format_host_header("[::1]", 8388), "[::1]:8388");
+        assert_eq!(format_host_header("example.com", 80), "example.com");
+        assert_eq!(format_host_header("example.com", 8388), "example.com:8388");
+    }
 }

@@ -9,6 +9,18 @@ pub const TCP_REQUEST: u16 = 0x401;
 const MAX_FIELD: usize = 2048;
 const MAX_PADDING: usize = 4096;
 
+/// Clean application-level TCP target refusal returned by the HY2 server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RejectedError(pub u8);
+
+impl std::fmt::Display for RejectedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HY2 TCP rejected (status {})", self.0)
+    }
+}
+
+impl std::error::Error for RejectedError {}
+
 pub fn target(flow: &Flow) -> Result<String> {
     let host = &flow.host;
     let port = flow.port;
@@ -77,9 +89,14 @@ pub async fn field(input: &mut (impl AsyncRead + Unpin)) -> Result<String> {
 }
 
 async fn skip_padding(input: &mut (impl AsyncRead + Unpin)) -> Result<()> {
-    let len = usize::try_from(varint(input).await?)?;
+    let mut len = usize::try_from(varint(input).await?)?;
     ensure!(len <= MAX_PADDING, "oversized HY2 padding");
-    input.read_exact(&mut vec![0; len]).await?;
+    let mut buf = [0u8; 512];
+    while len > 0 {
+        let step = len.min(buf.len());
+        input.read_exact(&mut buf[..step]).await?;
+        len -= step;
+    }
     Ok(())
 }
 
@@ -118,7 +135,9 @@ pub async fn request(io: &mut (impl AsyncRead + AsyncWrite + Unpin), addr: &str)
     let status = io.read_u8().await?;
     field(io).await?;
     skip_padding(io).await?;
-    ensure!(status == 0, "HY2 TCP rejected (status {status})");
+    if status != 0 {
+        return Err(RejectedError(status).into());
+    }
     Ok(())
 }
 
@@ -149,7 +168,9 @@ pub fn response(data: &[u8]) -> Result<Option<usize>> {
     if data.len() < at + padding {
         return Ok(None);
     }
-    ensure!(*status == 0, "HY2 TCP rejected (status {status})");
+    if *status != 0 {
+        return Err(RejectedError(*status).into());
+    }
     Ok(Some(at + padding))
 }
 

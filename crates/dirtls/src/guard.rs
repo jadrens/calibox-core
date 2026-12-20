@@ -180,6 +180,7 @@ pub struct Tracker {
     bytes: usize,
     app: usize,
     settled: bool,
+    failed: bool,
     since: Instant,
 }
 impl Tracker {
@@ -190,6 +191,7 @@ impl Tracker {
             bytes: 0,
             app: 0,
             settled: false,
+            failed: false,
             since: now,
         }
     }
@@ -198,11 +200,19 @@ impl Tracker {
             return Verdict::Open;
         }
         self.bytes += data.len();
-        let mut merged = std::mem::take(&mut self.pending);
-        merged.extend_from_slice(data);
-        let mut b = merged.as_slice();
+        let mut merged;
+        let mut b: &[u8] = if self.pending.is_empty() {
+            data
+        } else {
+            merged = std::mem::take(&mut self.pending);
+            merged.extend_from_slice(data);
+            merged.as_slice()
+        };
         let settle = |this: &mut Self, verdict| {
             this.settled = true;
+            if verdict == Verdict::Failed {
+                this.failed = true;
+            }
             verdict
         };
         while !b.is_empty() {
@@ -263,6 +273,27 @@ impl Tracker {
             && self.app <= 1
             && self.bytes < 40
             && now.duration_since(self.since) < Duration::from_secs(5)
+    }
+    /// True once the client's first records passed without fatal bad_record_mac.
+    pub fn is_healthy(&self) -> bool {
+        self.settled && !self.failed
+    }
+    /// True when the upstream connection was abruptly reset before a
+    /// post-handshake response completed (e.g., an on-path injected TCP RST
+    /// triggered by a burst upload right after a spliced ServerHello).
+    pub fn is_upstream_reset(
+        &self,
+        now: Instant,
+        uplink_bytes: usize,
+        downlink_after_uplink: usize,
+    ) -> bool {
+        if self.failed || uplink_bytes == 0 {
+            return false;
+        }
+        downlink_after_uplink == 0
+            || (now.duration_since(self.since) < Duration::from_secs(10)
+                && uplink_bytes >= 16384
+                && downlink_after_uplink < 4096)
     }
 }
 
@@ -420,6 +451,32 @@ mod tests {
         assert!(!tracker.early_close(t));
         assert_eq!(Tracker::new(t).feed(&[0; 200]), Verdict::Healthy);
         assert!(!Tracker::new(t).early_close(t));
+    }
+    #[test]
+    fn tracker_detects_upstream_reset_after_healthy_uplink() {
+        let t = Instant::now();
+        let mut tracker = Tracker::new(t);
+        let mut app_record = vec![23, 3, 3, 0, 200];
+        app_record.extend([0x55; 200]);
+        assert_eq!(tracker.feed(&app_record), Verdict::Healthy);
+        assert!(tracker.is_healthy());
+        // Mid-upload RST with zero post-uplink downlink bytes must trigger.
+        assert!(tracker.is_upstream_reset(t + Duration::from_millis(300), 65536, 0));
+        // Mid-upload burst RST even after a small NewSessionTicket (< 4 KiB) within 10s.
+        assert!(tracker.is_upstream_reset(t + Duration::from_millis(300), 65536, 256));
+        // Substantial post-uplink downlink (>= 4 KiB) is not treated as an early reset.
+        assert!(!tracker.is_upstream_reset(t + Duration::from_millis(300), 65536, 4096));
+        // Small upload after a non-empty downlink is not treated as a burst-upload reset.
+        assert!(!tracker.is_upstream_reset(t + Duration::from_millis(300), 512, 256));
+        // After 10s, a burst upload that already saw downlink bytes does not trigger.
+        assert!(!tracker.is_upstream_reset(t + Duration::from_secs(11), 65536, 256));
+        // Zero uplink bytes never triggers.
+        assert!(!tracker.is_upstream_reset(t + Duration::from_millis(300), 0, 0));
+        // Already failed with bad_record_mac does not double-count.
+        let mut failed = Tracker::new(t);
+        assert_eq!(failed.feed(&[21, 3, 3, 0, 2, 2, 20]), Verdict::Failed);
+        assert!(!failed.is_healthy());
+        assert!(!failed.is_upstream_reset(t + Duration::from_millis(100), 65536, 0));
     }
     #[test]
     fn classifies_first_origin_bytes() {

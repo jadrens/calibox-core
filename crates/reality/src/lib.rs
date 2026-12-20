@@ -35,7 +35,9 @@ pub use reality_certificate::{
     MLDSA65_PUBLIC_KEY_LEN, MLDSA65_SEED_LEN, MLDSA65_SIGNATURE_LEN, mldsa65_public_key,
     validate_mldsa65_verify,
 };
-pub use reality_client_connection::{RealityClientConfig, RealityClientConnection};
+pub use reality_client_connection::{
+    DEFAULT_CLIENT_VERSION, RealityClientConfig, RealityClientConnection,
+};
 pub use reality_server_connection::{RealityServerConfig, RealityServerConnection};
 pub use reality_tls13_messages::probe_client_hello;
 

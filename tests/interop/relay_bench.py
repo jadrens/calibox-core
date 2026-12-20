@@ -155,7 +155,7 @@ def node(binary, root, name, upstream, lua):
                            "port": upstream}] if upstream else [],
             "route": [f"MATCH,{outbound}"],
             "dns": {"enable": False},
-            "api": {"listen": f"{HOST}:{control}"},
+            "api": {"enable": True, "listen": f"{HOST}:{control}"},
         }
         if lua:
             (work / "select.lua").write_text('return function(f) return f.inbound == "local" end')

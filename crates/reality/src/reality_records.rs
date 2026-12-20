@@ -311,6 +311,16 @@ impl<'a> RecordDecryptor<'a> {
         let content_type = plaintext[valid_end - 1];
         valid_end -= 1;
 
+        if valid_end > MAX_TLS_PLAINTEXT_LEN {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "TLS record plaintext length {} exceeds maximum {} (record_overflow)",
+                    valid_end, MAX_TLS_PLAINTEXT_LEN
+                ),
+            ));
+        }
+
         if content_type != CONTENT_TYPE_HANDSHAKE
             && content_type != CONTENT_TYPE_APPLICATION_DATA
             && content_type != CONTENT_TYPE_ALERT

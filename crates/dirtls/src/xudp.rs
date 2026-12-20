@@ -5,16 +5,19 @@ use super::{
 };
 use anyhow::{Context, Result, ensure};
 use calibox_transport::{
-    Flow,
+    CancellationToken, Flow,
     udp::{Association, Datagram, same_reply_family},
 };
 use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use sha2::Sha256;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     net::SocketAddr,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::{
     sync::{OnceCell, mpsc, oneshot},
@@ -93,6 +96,27 @@ impl Pool {
         self.active_globals.lock().unwrap().remove(&id);
     }
 
+    pub(super) fn evict_all(&self) {
+        let old_tunnels: Vec<Weak<Tunnel>> = self
+            .tunnels
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, weak)| weak)
+            .collect();
+        for weak in old_tunnels {
+            if let Some(tunnel) = weak.upgrade() {
+                tunnel.close();
+            }
+        }
+        let old_multi: Vec<Weak<MultiTunnel>> = std::mem::take(&mut *self.multi.lock().unwrap());
+        for weak in old_multi {
+            if let Some(tunnel) = weak.upgrade() {
+                tunnel.close();
+            }
+        }
+    }
+
     pub(super) async fn associate(
         self: &Arc<Self>,
         node: &Outbound,
@@ -113,13 +137,17 @@ impl Pool {
         let global = self.global_id(flow);
         let mut tunnels = self.tunnels.lock().unwrap();
         let entry = tunnels.entry(key.clone()).or_default();
-        if let Some(tunnel) = entry.upgrade() {
+        if let Some(tunnel) = entry.upgrade()
+            && !tunnel.is_closed()
+        {
             return (tunnel, global);
         }
         let tunnel = Arc::new(Tunnel {
             owner: Some((Arc::downgrade(self), key)),
             tx: OnceCell::new(),
             peers: Peers::default(),
+            cancel: CancellationToken::new(),
+            closed: AtomicBool::new(false),
         });
         *entry = Arc::downgrade(&tunnel);
         (tunnel, global)
@@ -142,24 +170,33 @@ impl Pool {
         // with GlobalID. If the same source already has an active domain target on
         // the shared tunnel, open a private tunnel without GlobalID so replies never
         // collide and Xray's XUDPManager does not detach the shared tunnel.
-        let (shared, id) = self.tunnel(&flow);
-        let (tunnel, global) = {
+        let (tunnel, global) = loop {
+            let (shared, id) = self.tunnel(&flow);
             let mut peers = shared.peers.lock().unwrap();
-            let shared_closed = shared.tx.get().is_some_and(mpsc::Sender::is_closed);
+            if shared.is_closed() {
+                drop(peers);
+                continue;
+            }
+            let peers_ref = &mut *peers;
             if peer.is_some() {
-                ensure!(!shared_closed, "XUDP tunnel closed");
-                ensure!(
-                    !peers.queues.contains_key(&peer),
-                    "duplicate XUDP destination"
-                );
-                peers.queues.insert(peer, reply);
+                match peers_ref.queues.entry(peer) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(reply);
+                        drop(peers);
+                        break (shared, Some(id));
+                    }
+                    Entry::Occupied(_) => {
+                        drop(peers);
+                        let private = Arc::new(Tunnel::default());
+                        private.peers.lock().unwrap().queues.insert(peer, reply);
+                        break (private, None);
+                    }
+                }
+            } else if let Entry::Vacant(slot) = peers_ref.queues.entry(None) {
+                slot.insert(reply);
+                peers_ref.domain_port = flow.port;
                 drop(peers);
-                (shared, Some(id))
-            } else if !shared_closed && !peers.queues.contains_key(&None) {
-                peers.queues.insert(None, reply);
-                peers.domain_port = flow.port;
-                drop(peers);
-                (shared, Some(id))
+                break (shared, Some(id));
             } else {
                 drop(peers);
                 let private = Arc::new(Tunnel::default());
@@ -168,7 +205,7 @@ impl Pool {
                     peers.queues.insert(None, reply);
                     peers.domain_port = flow.port;
                 }
-                (private, None)
+                break (private, None);
             }
         };
         // The caller may cancel this future while the tunnel is still dialing. The
@@ -181,23 +218,23 @@ impl Pool {
             sender: None,
         };
         let tunnel = &session.tunnel;
+        let cancel = tunnel.cancel.clone();
 
         let init = tunnel
             .tx
             .get_or_try_init(|| async {
-                let stream = timeout(HANDSHAKE, node.fallback(node.dial().await?, None)).await??;
-                let transport = Xudp::new(stream, node.id, node.seed.clone(), true);
+                let transport = open_xudp(node).await?;
                 let (tx, rx) = mpsc::channel(64);
                 let peers = tunnel.peers.clone();
                 tokio::spawn(async move {
-                    let _ = pump(transport, global, rx, &peers).await;
+                    let _ = pump(transport, global, rx, &peers, cancel).await;
                     peers.lock().unwrap().queues.clear();
                 });
                 Ok::<_, anyhow::Error>(tx)
             })
             .await;
 
-        ensure!(!init?.is_closed(), "XUDP tunnel closed");
+        ensure!(!tunnel.is_closed() && !init?.is_closed(), "XUDP tunnel closed");
         Ok(Box::new(session))
     }
 
@@ -230,6 +267,7 @@ impl Pool {
         let tunnel = Arc::new(MultiTunnel {
             tx: OnceCell::new(),
             state: Arc::new(Mutex::new(state)),
+            cancel: CancellationToken::new(),
             max_sessions: self.max_sessions,
         });
         pool.push(Arc::downgrade(&tunnel));
@@ -253,22 +291,22 @@ impl Pool {
             target,
             peer,
             global: self.claim_global(&flow),
-            started: false,
+            started: Arc::new(AtomicBool::new(false)),
             opened: false,
             rx,
             sender: None,
         };
         let tunnel = &session.tunnel;
+        let cancel = tunnel.cancel.clone();
 
         let init = tunnel
             .tx
             .get_or_try_init(|| async {
-                let stream = timeout(HANDSHAKE, node.fallback(node.dial().await?, None)).await??;
-                let transport = Xudp::new(stream, node.id, node.seed.clone(), true);
+                let transport = open_xudp(node).await?;
                 let (tx, rx) = mpsc::channel(128);
                 let state = tunnel.state.clone();
                 tokio::spawn(async move {
-                    let _ = pump_multi(transport, rx, &state).await;
+                    let _ = pump_multi(transport, rx, &state, cancel).await;
                     let mut st = state.lock().unwrap();
                     st.closed = true;
                     st.sessions.clear();
@@ -277,9 +315,20 @@ impl Pool {
             })
             .await;
 
-        ensure!(!init?.is_closed(), "XUDP tunnel closed");
+        ensure!(
+            !tunnel.cancel.is_cancelled() && !init?.is_closed(),
+            "XUDP tunnel closed"
+        );
         Ok(Box::new(session))
     }
+}
+
+async fn open_xudp(node: &Outbound) -> Result<Xudp> {
+    let (stream, seed) = timeout(HANDSHAKE, node.open_mux()).await??;
+    Ok(match seed {
+        Some(seed) => Xudp::new(stream, node.id, seed, true),
+        None => Xudp::new_raw(stream, true),
+    })
 }
 
 struct SendPacket {
@@ -333,7 +382,21 @@ fn reply_queue(peers: &Replies, sender: Option<SocketAddr>) -> Option<&mpsc::Sen
 struct Tunnel {
     tx: OnceCell<mpsc::Sender<SendPacket>>,
     peers: Peers,
+    cancel: CancellationToken,
+    closed: AtomicBool,
     owner: Option<(Weak<Pool>, Key)>,
+}
+
+impl Tunnel {
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire) || self.tx.get().is_some_and(mpsc::Sender::is_closed)
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.cancel.cancel();
+        self.peers.lock().unwrap().queues.clear();
+    }
 }
 
 impl Drop for Tunnel {
@@ -357,9 +420,11 @@ async fn pump(
     global: Option<[u8; 8]>,
     mut rx: mpsc::Receiver<SendPacket>,
     peers: &Peers,
+    cancel: CancellationToken,
 ) -> Result<()> {
     loop {
         tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
             send = rx.recv() => {
                 let Some(packet) = send else { return Ok(()) };
                 if packet.sent.is_closed() { continue; }
@@ -442,6 +507,7 @@ enum MultiCmd {
         target: Vec<u8>,
         data: Vec<u8>,
         global: Option<[u8; 8]>,
+        started: Arc<AtomicBool>,
         sent: oneshot::Sender<()>,
     },
     Keep {
@@ -458,21 +524,36 @@ enum MultiCmd {
 struct MultiTunnel {
     tx: OnceCell<mpsc::Sender<MultiCmd>>,
     state: Arc<Mutex<MultiState>>,
+    cancel: CancellationToken,
     max_sessions: usize,
+}
+
+impl MultiTunnel {
+    fn close(&self) {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.closed = true;
+            st.sessions.clear();
+        }
+        self.cancel.cancel();
+    }
 }
 
 async fn pump_multi(
     mut transport: Xudp,
     mut rx: mpsc::Receiver<MultiCmd>,
     state: &Arc<Mutex<MultiState>>,
+    cancel: CancellationToken,
 ) -> Result<()> {
     loop {
         tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
             cmd = rx.recv() => {
                 let Some(cmd) = cmd else { return Ok(()) };
                 match cmd {
-                    MultiCmd::New { session, target, data, global, sent } => {
+                    MultiCmd::New { session, target, data, global, started, sent } => {
                         if sent.is_closed() { continue; }
+                        started.store(true, Ordering::Release);
                         timeout(HANDSHAKE, transport.send_session_new(session, &target, data, global)).await??;
                         let _ = sent.send(());
                     }
@@ -510,7 +591,7 @@ struct MultiSession {
     target: Vec<u8>,
     peer: Option<SocketAddr>,
     global: Option<[u8; 8]>,
-    started: bool,
+    started: Arc<AtomicBool>,
     /// A New frame may have reached the server even if its send was cancelled.
     opened: bool,
     rx: mpsc::Receiver<Packet>,
@@ -548,7 +629,7 @@ impl Datagram for MultiSession {
         ensure!(data.len() <= u16::MAX as usize, "XUDP datagram too large");
         let (sent, result) = oneshot::channel();
         let tx = self.tunnel.tx.get().context("missing XUDP tunnel")?;
-        let cmd = if self.started {
+        let cmd = if self.started.load(Ordering::Acquire) {
             MultiCmd::Keep {
                 session: self.sid,
                 target: self.target.clone(),
@@ -561,6 +642,7 @@ impl Datagram for MultiSession {
                 target: self.target.clone(),
                 data,
                 global: self.global,
+                started: Arc::clone(&self.started),
                 sent,
             }
         };
@@ -569,7 +651,6 @@ impl Datagram for MultiSession {
             .map_err(|_| anyhow::anyhow!("XUDP tunnel closed"))?;
         self.opened = true;
         result.await.context("XUDP send failed")?;
-        self.started = true;
         Ok(())
     }
     async fn recv(&mut self) -> Result<Vec<u8>> {
@@ -713,6 +794,32 @@ mod tests {
         drop((first, second));
         assert!(pool.tunnels.lock().unwrap().is_empty());
         assert_eq!(pool.tunnel(&flow).1, id);
+    }
+
+    #[test]
+    fn tunnel_replaces_closed_tunnel_without_evicting_replacement_on_old_drop() {
+        let pool = Arc::new(Pool::default());
+        let flow = flow("127.0.0.1:31000", "192.0.2.1", 443);
+
+        let (first, id) = pool.tunnel(&flow);
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        assert!(first.tx.set(tx).is_ok());
+        assert!(first.is_closed());
+
+        // While `first` is still alive, a new request must evict it and open a fresh tunnel.
+        let (second, same_id) = pool.tunnel(&flow);
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(!second.is_closed());
+        assert_eq!(same_id, id);
+
+        // Dropping the old closed tunnel must not remove the active replacement.
+        drop(first);
+        let (third, _) = pool.tunnel(&flow);
+        assert!(Arc::ptr_eq(&second, &third));
+
+        drop((second, third));
+        assert!(pool.tunnels.lock().unwrap().is_empty());
     }
 
     #[test]

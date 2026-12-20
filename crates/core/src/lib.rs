@@ -1,7 +1,8 @@
 mod dialer;
 pub use dialer::Dialer;
+pub mod icmp;
 pub mod net;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod splice;
 pub mod udp;
 use anyhow::Result;
@@ -62,23 +63,28 @@ pub trait Handler: Send + Sync {
             tokio::io::AsyncWriteExt::write_all(&mut client, reply.ok).await?;
         }
         close
-            .run_until_cancelled(tokio::io::copy_bidirectional(&mut client, &mut upstream))
+            .run_until_cancelled(tokio::io::copy_bidirectional_with_sizes(
+                &mut client,
+                &mut upstream,
+                65536,
+                65536,
+            ))
             .await
             .transpose()?;
         Ok(())
     }
     /// Opt in only for unbuffered TCP sockets with no remaining protocol or quota layer.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn direct_tcp<'a>(&self, _stream: &'a mut Stream) -> Option<splice::Direct<'a>> {
         None
     }
-    /// Linux-only direct TCP relay opt-in for outbounds (such as `dirtls`) that can
+    /// Linux/Android direct TCP relay opt-in for outbounds (such as `dirtls`) that can
     /// take ownership of a real inbound `TcpStream` without an intermediate `duplex`.
     ///
     /// Returns `Ok(None)` when the outbound took ownership and finished the relay
     /// (recording transferred bytes in `meter`), or `Ok(Some(client))` when it declines
     /// so the caller can fall back to `connect()`.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     async fn relay_direct_tcp(
         &self,
         client: tokio::net::TcpStream,
@@ -105,4 +111,10 @@ pub trait Handler: Send + Sync {
             .ok_or_else(|| anyhow::anyhow!("UDP unavailable"))?;
         udp::exchange(session, payload).await
     }
+    async fn ping_icmp(&self, _req: icmp::IcmpEchoRequest) -> Result<icmp::IcmpEchoReply> {
+        anyhow::bail!("ICMP forwarding unavailable")
+    }
+    /// Invoked when the host's physical network topology changes or wakes from sleep,
+    /// allowing pooled transports (QUIC, XUDP, FullCone, DNS) to evict stale sockets.
+    fn on_network_changed(&self) {}
 }

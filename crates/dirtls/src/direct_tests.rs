@@ -68,6 +68,7 @@ pub(crate) async fn tunnel() -> Result<(Transport, Transport, Tap, Tap)> {
         short_id,
         cipher_suites: vec![],
         mldsa65_verify: None,
+        client_version: calibox_reality::DEFAULT_CLIENT_VERSION,
     })?;
     let config = RealityServerConfig {
         private_key: private.to_bytes(),

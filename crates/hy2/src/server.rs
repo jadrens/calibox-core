@@ -13,14 +13,14 @@ use bytes::{Buf, Bytes};
 use calibox_transport::{Flow, Handler};
 use quinn::{AsyncUdpSocket, Endpoint, Runtime};
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf, copy_bidirectional, join},
+    io::{AsyncRead, AsyncWrite, ReadBuf, copy_bidirectional_with_sizes, join},
     sync::mpsc,
     task::JoinSet,
     time::timeout,
 };
 
 use crate::{
-    Inbound, TIMEOUT, auth, hop, masquerade::Site, obfs::Obfs, options::Tuning, tls, udp, wire,
+    Inbound, TIMEOUT, auth, hop, masquerade::Site, options::Tuning, tls, udp, wire,
 };
 
 // Keep room for new streams when UDP exchanges are waiting for replies.
@@ -42,20 +42,49 @@ pub fn prepare(
     config: Inbound,
     handler: Arc<dyn Handler>,
 ) -> Result<impl Future<Output = Result<()>> + Send> {
+    prepare_with_interface(listen, name, config, None, handler)
+}
+
+pub fn prepare_with_interface(
+    listen: SocketAddr,
+    name: String,
+    config: Inbound,
+    interface: Option<&str>,
+    handler: Arc<dyn Handler>,
+) -> Result<impl Future<Output = Result<()>> + Send + use<>> {
     config.validate()?;
-    let site = config.masquerade.site()?;
-    let endpoint = bind(listen, &config)?;
+    let site = match config.masquerade() {
+        Some(masquerade) => masquerade.site()?,
+        None => crate::options::Masquerade::NotFound.site()?,
+    };
+    let endpoint = bind(listen, interface, &config)?;
     Ok(run(endpoint, name, config, site, handler))
 }
 
-fn bind(listen: SocketAddr, config: &Inbound) -> Result<Endpoint> {
+fn bind_udp(addr: SocketAddr, interface: Option<&str>) -> io::Result<std::net::UdpSocket> {
+    calibox_transport::net::std_udp_listener_with_interface(addr, true, interface)
+}
+
+fn bind(listen: SocketAddr, interface: Option<&str>, config: &Inbound) -> Result<Endpoint> {
     let server = tls::server(config)?;
     let ports = config.hop_ports()?;
-    let obfs = config.obfs.as_ref().map(Obfs::salamander).transpose()?;
-    if ports.is_none() && obfs.is_none() {
-        return Ok(Endpoint::server(server, listen)?);
-    }
+    let use_simd = config.salamander_simd.unwrap_or(true);
+    let obfs = config
+        .obfs()
+        .map(|o| o.salamander_with_simd(use_simd))
+        .transpose()?;
     let runtime = Arc::new(quinn::TokioRuntime);
+    if ports.is_none() && obfs.is_none() {
+        let socket = bind_udp(listen, interface)
+            .with_context(|| format!("binding HY2 port {}", listen.port()))?;
+        calibox_transport::net::tune_udp_socket(&socket, 7 * 1024 * 1024);
+        return Ok(Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(server),
+            socket,
+            runtime,
+        )?);
+    }
     let mut addresses = vec![listen];
     for port in ports.iter().flat_map(|ports| ports.iter()) {
         if port != listen.port() {
@@ -64,8 +93,9 @@ fn bind(listen: SocketAddr, config: &Inbound) -> Result<Endpoint> {
     }
     let mut sockets = Vec::new();
     for address in addresses {
-        let socket = std::net::UdpSocket::bind(address)
+        let socket = bind_udp(address, interface)
             .with_context(|| format!("binding HY2 port {}", address.port()))?;
+        calibox_transport::net::tune_udp_socket(&socket, 7 * 1024 * 1024);
         sockets.push(runtime.wrap_udp_socket(socket)?);
     }
     let mut socket: Arc<dyn AsyncUdpSocket> = if sockets.len() == 1 {
@@ -87,6 +117,14 @@ fn bind(listen: SocketAddr, config: &Inbound) -> Result<Endpoint> {
     )?)
 }
 
+struct EndpointGuard(Endpoint);
+
+impl Drop for EndpointGuard {
+    fn drop(&mut self) {
+        self.0.close(0u32.into(), b"shutdown");
+    }
+}
+
 async fn run(
     endpoint: Endpoint,
     name: String,
@@ -94,6 +132,7 @@ async fn run(
     site: Site,
     handler: Arc<dyn Handler>,
 ) -> Result<()> {
+    let endpoint = EndpointGuard(endpoint);
     let mut clients = JoinSet::new();
     let tuning = config.quic.tuning(false, config.enable_zero_rtt)?;
     let shared = Arc::new((config, site, tuning));
@@ -104,7 +143,7 @@ async fn run(
                     tracing::warn!(%error, "HY2 connection task stopped");
                 }
             }
-            incoming = endpoint.accept() => {
+            incoming = endpoint.0.accept() => {
                 let Some(incoming) = incoming else { return Ok(()); };
                 let shared = shared.clone();
                 let name = name.clone();
@@ -202,17 +241,16 @@ async fn connection(
         udp_tasks.spawn(async move {
             let mut packet_id = 0u16;
             while let Some((session, address, payload)) = reply_rx.recv().await {
-                packet_id = packet_id.wrapping_add(1).max(1);
                 let packet = udp::Packet {
                     session,
                     address,
                     payload,
                 };
-                if !matches!(
-                    timeout(TIMEOUT, packet.send(&send_conn, packet_id)).await,
-                    Ok(Ok(()))
-                ) {
-                    tracing::debug!("HY2 UDP send failed");
+                if let Err(err) = packet.send_nowait(&send_conn, || {
+                    packet_id = packet_id.wrapping_add(1).max(1);
+                    packet_id
+                }) {
+                    tracing::debug!(%err, "HY2 UDP send failed");
                     if send_conn.close_reason().is_some() {
                         break;
                     }
@@ -280,7 +318,7 @@ async fn connection(
                     .clone()
                     .udp_endpoint(endpoint_id)
                     .unwrap_or_else(|| handler.clone());
-                let (tx, mut rx) = mpsc::channel::<(Flow, String, Vec<u8>)>(64);
+                let (tx, mut rx) = mpsc::channel::<(Flow, String, Vec<u8>)>(256);
                 let _ = tx.try_send(item);
                 udp_sessions.insert(packet.session, tx);
                 let reply_tx = reply_tx.clone();
@@ -336,7 +374,7 @@ async fn relay(
     wire::respond(&mut io, matches!(upstream, Ok(Ok(_)))).await?;
     let (mut upstream, close) = upstream??;
     close
-        .run_until_cancelled(copy_bidirectional(&mut io, &mut upstream))
+        .run_until_cancelled(copy_bidirectional_with_sizes(&mut io, &mut upstream, 131072, 131072))
         .await
         .transpose()?;
     Ok(())

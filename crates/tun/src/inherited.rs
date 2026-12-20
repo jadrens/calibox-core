@@ -1,5 +1,5 @@
 use crate::{
-    Config, Stack,
+    Config,
     stack::{self, PacketDevice},
 };
 use anyhow::{Result, ensure};
@@ -12,18 +12,55 @@ use std::{
 };
 use tokio::io::{Interest, unix::AsyncFd};
 
-struct Device(AsyncFd<File>);
+pub(crate) struct Device(AsyncFd<File>);
+
+impl Device {
+    pub(crate) fn from_owned_fd(fd: OwnedFd) -> io::Result<Self> {
+        // SAFETY: fd is live for the entire query. F_GETFL takes no third argument.
+        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (flags & libc::O_NONBLOCK) == 0 {
+            // SAFETY: fd is live and O_NONBLOCK is a valid file status flag.
+            if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        // SAFETY: File owns the descriptor and never replaces it during registration.
+        Ok(Self(unsafe { AsyncFd::register(File::from(fd)) }?))
+    }
+}
 
 impl PacketDevice for Device {
     async fn read_packet(&self, buf: &mut [u8]) -> io::Result<usize> {
         self.0
-            .async_io(Interest::READABLE, |mut file| file.read(buf))
+            .async_io(Interest::READABLE, |mut file| loop {
+                match file.read(buf) {
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    other => return other,
+                }
+            })
             .await
     }
     async fn write_packet(&self, packet: &[u8]) -> io::Result<usize> {
         self.0
-            .async_io(Interest::WRITABLE, |mut file| file.write(packet))
+            .async_io(Interest::WRITABLE, |mut file| loop {
+                match file.write(packet) {
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    other => return other,
+                }
+            })
             .await
+    }
+}
+
+impl PacketDevice for &Device {
+    async fn read_packet(&self, buf: &mut [u8]) -> io::Result<usize> {
+        (*self).read_packet(buf).await
+    }
+    async fn write_packet(&self, packet: &[u8]) -> io::Result<usize> {
+        (*self).write_packet(packet).await
     }
 }
 
@@ -44,27 +81,120 @@ pub fn prepare_fd(
     handler: Arc<dyn Handler>,
 ) -> Result<super::Service> {
     ensure!(
-        config.stack == Stack::Smoltcp
-            && !config.auto_route
+        !config.auto_route
             && !config.auto_redirect
             && !config.strict_route
+            && !config.auto_route_lan
             && config.route_exclude_address.is_empty()
             && config.exclude_interface.is_empty()
             && config.exclude_uid.is_empty()
             && config.exclude_uid_range.is_empty(),
-        "VpnService requires smoltcp and host-managed routing"
+        "VpnService requires host-managed routing"
     );
-    config.addresses()?;
-    // SAFETY: fd is live for the entire query. F_GETFL takes no third argument.
-    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error().into());
+    config.validated_nets()?;
+    tracing::info!(
+        mtu = config.mtu,
+        stack = ?config.stack,
+        endpoint_independent_nat = config.endpoint_independent_nat,
+        "inherited TUN started"
+    );
+    let device = Device::from_owned_fd(fd)?;
+    Ok(Box::pin(stack::run_inherited(
+        device, config, inbound, handler,
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Stack;
+    use tokio::net::UnixDatagram;
+
+    struct NoopHandler;
+
+    #[async_trait::async_trait]
+    impl Handler for NoopHandler {
+        async fn connect(&self, _flow: calibox_transport::Flow) -> Result<calibox_transport::Stream> {
+            anyhow::bail!("unused")
+        }
     }
-    ensure!(
-        flags & libc::O_NONBLOCK != 0,
-        "VpnService requires a nonblocking TUN"
-    );
-    // SAFETY: File owns the descriptor and never replaces it during registration.
-    let device = Device(unsafe { AsyncFd::register(File::from(fd)) }?);
-    Ok(Box::pin(stack::run(device, config, inbound, handler)))
+
+    fn dummy_fd() -> OwnedFd {
+        let (a, _b) = UnixDatagram::pair().unwrap();
+        a.into_std().unwrap().into()
+    }
+
+    #[tokio::test]
+    async fn prepare_fd_accepts_all_stacks_with_host_managed_routing() {
+        for stack in [Stack::Smoltcp, Stack::Mixed, Stack::System] {
+            let cfg = Config {
+                stack,
+                addresses: vec!["172.19.0.1/30".into(), "fdfe:dcba:9876::1/126".into()],
+                ..Config::default()
+            };
+            let service = prepare_fd(dummy_fd(), cfg, "vpn".into(), Arc::new(NoopHandler));
+            assert!(service.is_ok(), "expected {stack:?} to be accepted");
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_fd_rejects_invalid_addresses_and_routing_options() {
+        for stack in [Stack::Mixed, Stack::System] {
+            let empty = Config {
+                stack,
+                addresses: Vec::new(),
+                ..Config::default()
+            };
+            assert!(prepare_fd(dummy_fd(), empty, "vpn".into(), Arc::new(NoopHandler)).is_err());
+
+            let loopback = Config {
+                stack,
+                addresses: vec!["127.0.0.1/8".into()],
+                ..Config::default()
+            };
+            assert!(prepare_fd(dummy_fd(), loopback, "vpn".into(), Arc::new(NoopHandler)).is_err());
+        }
+
+        let bad_configs = [
+            Config {
+                auto_route: true,
+                ..Config::default()
+            },
+            Config {
+                auto_redirect: true,
+                ..Config::default()
+            },
+            Config {
+                strict_route: true,
+                ..Config::default()
+            },
+            Config {
+                auto_route_lan: true,
+                ..Config::default()
+            },
+            Config {
+                route_exclude_address: vec!["10.0.0.0/8".into()],
+                ..Config::default()
+            },
+            Config {
+                exclude_interface: vec!["ap0".into()],
+                ..Config::default()
+            },
+            Config {
+                exclude_uid: vec![1000],
+                ..Config::default()
+            },
+            Config {
+                exclude_uid_range: vec!["1000:1001".into()],
+                ..Config::default()
+            },
+        ];
+        for cfg in bad_configs {
+            let err = match prepare_fd(dummy_fd(), cfg, "vpn".into(), Arc::new(NoopHandler)) {
+                Ok(_) => panic!("expected routing option to be rejected"),
+                Err(err) => err,
+            };
+            assert!(err.to_string().contains("host-managed routing"), "{err}");
+        }
+    }
 }

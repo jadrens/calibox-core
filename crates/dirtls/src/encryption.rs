@@ -22,7 +22,7 @@ use chacha20poly1305::ChaCha20Poly1305;
 use ctr::cipher::{KeyIvInit, StreamCipher};
 use rand::{Rng, RngCore, rngs::OsRng};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     io,
     pin::Pin,
     sync::{Arc, Mutex, RwLock, atomic::Ordering},
@@ -895,10 +895,31 @@ enum ServerNfsKey {
     MlKem768(Box<[u8; 2400]>),
 }
 
+#[derive(Default)]
+struct ReplayWindow {
+    set: HashSet<[u8; 32]>,
+    order: VecDeque<[u8; 32]>,
+}
+
+impl ReplayWindow {
+    fn record(&mut self, key: [u8; 32]) -> bool {
+        if !self.set.insert(key) {
+            return false;
+        }
+        self.order.push_back(key);
+        while self.order.len() > 4096 {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            }
+        }
+        true
+    }
+}
+
 struct ServerSession {
     pfs_key: Vec<u8>,
     expire_at: Instant,
-    nfs_keys: Mutex<HashSet<[u8; 32]>>,
+    nfs_keys: Mutex<ReplayWindow>,
 }
 
 pub(crate) struct ServerInstance {
@@ -1126,7 +1147,7 @@ impl ServerInstance {
             };
             {
                 let mut seen = session.nfs_keys.lock().unwrap();
-                ensure!(seen.insert(nfs_key), "replay detected");
+                ensure!(seen.record(nfs_key), "replay detected");
             }
 
             let mut united_key = Vec::with_capacity(session.pfs_key.len() + 32);
@@ -1216,14 +1237,26 @@ impl ServerInstance {
             if guard.len() >= 1024 {
                 guard.retain(|_, s| now < s.expire_at);
             }
-            guard.insert(
-                ticket,
-                Arc::new(ServerSession {
-                    pfs_key,
-                    expire_at: now + Duration::from_secs(max_ttl),
-                    nfs_keys: Mutex::new(HashSet::new()),
-                }),
-            );
+            if guard.len() >= 4096
+                && let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, s)| s.expire_at)
+                    .map(|(&k, _)| k)
+            {
+                guard.remove(&oldest_key);
+            }
+            if guard.len() < 4096 {
+                guard.insert(
+                    ticket,
+                    Arc::new(ServerSession {
+                        pfs_key,
+                        expire_at: now + Duration::from_secs(max_ttl),
+                        nfs_keys: Mutex::new(ReplayWindow::default()),
+                    }),
+                );
+            } else {
+                ticket[..2].copy_from_slice(&encode_length(0));
+            }
         }
 
         let pfs_kex_len = MLKEM768_CT_LEN + X25519_KEY_LEN + 16;
@@ -1332,6 +1365,10 @@ pub(crate) struct EncryptedStream<S> {
 impl<S> EncryptedStream<S> {
     pub(crate) fn switch(&self) -> Arc<Switch> {
         self.switch.clone()
+    }
+
+    pub(crate) fn is_0rtt(&self) -> bool {
+        self.client_0rtt.is_some()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1625,6 +1662,12 @@ impl<S: AsyncRead + Unpin> AsyncRead for EncryptedStream<S> {
                             Poll::Pending => return Poll::Pending,
                             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                             Poll::Ready(Ok(0)) => {
+                                if let Some(client) = this.client_0rtt.take() {
+                                    client.invalidate_ticket(&this.united_key);
+                                    return Poll::Ready(Err(io::Error::other(
+                                        "new handshake needed",
+                                    )));
+                                }
                                 return Poll::Ready(Err(io::Error::new(
                                     io::ErrorKind::UnexpectedEof,
                                     "EOF reading 0-RTT server random",
@@ -1686,6 +1729,12 @@ impl<S: AsyncRead + Unpin> AsyncRead for EncryptedStream<S> {
                             Poll::Pending => return Poll::Pending,
                             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                             Poll::Ready(Ok(0)) => {
+                                if let Some(client) = this.client_0rtt.take() {
+                                    client.invalidate_ticket(&this.united_key);
+                                    return Poll::Ready(Err(io::Error::other(
+                                        "new handshake needed",
+                                    )));
+                                }
                                 if *filled == 0 {
                                     return Poll::Ready(Ok(()));
                                 }
@@ -1708,7 +1757,6 @@ impl<S: AsyncRead + Unpin> AsyncRead for EncryptedStream<S> {
                             return Poll::Ready(Err(io::Error::other(e)));
                         }
                     };
-                    this.client_0rtt = None;
                     this.read_state = ReadState::Payload {
                         header,
                         buf: vec![0u8; len],
@@ -1731,6 +1779,12 @@ impl<S: AsyncRead + Unpin> AsyncRead for EncryptedStream<S> {
                             Poll::Pending => return Poll::Pending,
                             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                             Poll::Ready(Ok(0)) => {
+                                if let Some(client) = this.client_0rtt.take() {
+                                    client.invalidate_ticket(&this.united_key);
+                                    return Poll::Ready(Err(io::Error::other(
+                                        "new handshake needed",
+                                    )));
+                                }
                                 return Poll::Ready(Err(io::Error::new(
                                     io::ErrorKind::UnexpectedEof,
                                     "EOF reading encrypted record payload",
@@ -1748,9 +1802,17 @@ impl<S: AsyncRead + Unpin> AsyncRead for EncryptedStream<S> {
                     } else {
                         None
                     };
-                    let plain = peer_aead
-                        .open(None, header, payload)
-                        .map_err(io::Error::other)?;
+                    let plain = match peer_aead.open(None, header, payload) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            if let Some(client) = this.client_0rtt.take() {
+                                client.invalidate_ticket(&this.united_key);
+                                return Poll::Ready(Err(io::Error::other("new handshake needed")));
+                            }
+                            return Poll::Ready(Err(io::Error::other(e)));
+                        }
+                    };
+                    this.client_0rtt = None;
                     if let Some(new_aead) = next_aead {
                         this.peer_aead = Some(new_aead);
                     }
@@ -1764,4 +1826,13 @@ impl<S: AsyncRead + Unpin> AsyncRead for EncryptedStream<S> {
             }
         }
     }
+}
+
+pub(crate) fn is_new_handshake_needed_io(err: &io::Error) -> bool {
+    err.to_string().contains("new handshake needed")
+}
+
+pub(crate) fn is_new_handshake_needed(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.to_string().contains("new handshake needed"))
 }

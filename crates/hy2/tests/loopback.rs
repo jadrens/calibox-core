@@ -85,7 +85,8 @@ fn pair(
     let password = dir.path().file_name().unwrap().to_string_lossy();
     let port = UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
     let inbound = serde_json::from_value(json!({
-        "cert": cert, "key": key, "password": password,
+        "tls": {"certs": [{"cert-file": cert, "key-file": key}]},
+        "users": [{"auth": password}],
         "quic": server_quic
     }))?;
     let proxy = serde_json::from_value(json!({
@@ -200,8 +201,8 @@ async fn bbr_bidirectional_and_fragmented_datagrams() -> Result<()> {
 
 #[tokio::test]
 async fn brutal_bidirectional_and_fragmented_datagrams() -> Result<()> {
-    let client = json!({"congestion":"brutal", "brutal-up":"100 Mbps", "brutal-down":"64 Mbps"});
-    let server = json!({"congestion":"brutal", "brutal-up":"80 Mbps", "brutal-down":"16 Mbps"});
+    let client = json!({"congestion":"brutal", "brutal":{"up":"100 Mbps", "down":"64 Mbps"}});
+    let server = json!({"congestion":"brutal", "brutal":{"up":"80 Mbps", "down":"16 Mbps"}});
     let (_dir, inbound, proxy) = pair(client, server, false)?;
     let start = std::time::Instant::now();
     transfer(inbound, proxy).await?;
@@ -241,13 +242,32 @@ async fn transfer(inbound: Inbound, proxy: Proxy) -> Result<()> {
 
 #[test]
 fn rejects_field_aliases() {
-    for key in ["auth", "clients", "certificate", "private-key"] {
+    for key in ["cert", "key", "version", "password", "auth", "clients", "certificate", "private-key"] {
         assert!(
-            serde_json::from_value::<Inbound>(json!({(key):null})).is_err(),
+            serde_json::from_value::<Inbound>(json!({
+                "users": [{"auth": "pw"}],
+                "tls": {"certs": []},
+                (key): null
+            }))
+            .is_err(),
             "{key}"
         );
     }
-    for key in ["auth", "server-name"] {
+    assert!(
+        serde_json::from_value::<Inbound>(json!({
+            "users": [{"auth": "pw"}],
+            "tls": {"certificates": []}
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<Inbound>(json!({
+            "users": [{"auth": "pw"}],
+            "tls": {"certs": [{"certificate-file": "c", "key-file": "k"}]}
+        }))
+        .is_err()
+    );
+    for key in ["version", "auth", "server-name"] {
         assert!(
             serde_json::from_value::<Proxy>(
                 json!({"server":"localhost","port":443,"password":"",(key):null})
@@ -256,19 +276,62 @@ fn rejects_field_aliases() {
             "{key}"
         );
     }
-    assert!(serde_json::from_value::<Inbound>(json!({"users":[{"password":""}]})).is_err());
+    assert!(serde_json::from_value::<Inbound>(json!({
+        "tls": {"certs": []},
+        "users": [{"password": ""}]
+    }))
+    .is_err());
+    let empty_users: Inbound = serde_json::from_value(json!({
+        "users": [],
+        "tls": {"certs": []}
+    }))
+    .unwrap();
+    assert!(empty_users.check().is_err());
+    let empty_certs: Inbound = serde_json::from_value(json!({
+        "users": [{"auth": "pw"}],
+        "tls": {"certs": []}
+    }))
+    .unwrap();
+    assert!(empty_certs.check().is_err());
 }
 
 #[test]
 fn rejects_inconsistent_brutal_options() -> Result<()> {
     for options in [
-        json!({"congestion":"brutal", "brutal-up":"0 Mbps"}),
-        json!({"congestion":"force-brutal", "brutal-down":"10 Mbps"}),
-        json!({"congestion":"brutal", "brutal-up":"10 Mbps", "bbr-profile":"standard"}),
-        json!({"congestion":"bbr", "brutal-up":"10 Mbps"}),
+        json!({"congestion":"brutal", "brutal":{"up":"0 Mbps"}}),
+        json!({"congestion":"force-brutal", "brutal":{"down":"10 Mbps"}}),
+        json!({"congestion":"brutal", "brutal":{}}),
+        json!({"congestion":"brutal", "brutal":{"up":"10 Mbps"}, "bbr-profile":"standard"}),
+        json!({"congestion":"bbr", "brutal":{"up":"10 Mbps"}}),
+        json!({"brutal":{"up":"10 Mbps"}}),
+        json!({"congestion":"cubic", "bbr-profile":"standard"}),
     ] {
         let (_dir, _, proxy) = configured(options, false)?;
         assert!(Outbound::new(proxy).is_err());
     }
+    for flat_key in ["brutal-up", "brutal-down", "brutal-disable-loss-compensation"] {
+        assert!(
+            serde_json::from_value::<Proxy>(json!({
+                "server": "localhost",
+                "port": 443,
+                "password": "pw",
+                "quic": {"congestion": "brutal", (flat_key): "10 Mbps"}
+            }))
+            .is_err(),
+            "{flat_key}"
+        );
+        assert!(
+            serde_json::from_value::<Inbound>(json!({
+                "users": [{"auth": "pw"}],
+                "tls": {"certs": []},
+                "quic": {"congestion": "brutal", (flat_key): "10 Mbps"}
+            }))
+            .is_err(),
+            "{flat_key}"
+        );
+    }
+    let (_dir, inbound, proxy) = configured(json!({"bbr-profile": "aggressive"}), false)?;
+    inbound.check()?;
+    assert!(Outbound::new(proxy).is_ok());
     Ok(())
 }

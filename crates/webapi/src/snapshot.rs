@@ -49,9 +49,15 @@ pub(super) fn configs(mut value: Value) -> Result<Value, ControlError> {
         | "mitm-port"
         | "routing-mark"
         | "keep-alive-interval"
-        | "keep-alive-idle" => value.is_number(),
-        "allow-lan" | "ipv6" | "sniffing" | "tcp-concurrent" | "unified-delay"
-        | "disable-keep-alive" => value.is_boolean(),
+        | "keep-alive-idle"
+        | "persisted-overrides-count" => value.is_number(),
+        "allow-lan"
+        | "ipv6"
+        | "sniffing"
+        | "tcp-concurrent"
+        | "unified-delay"
+        | "disable-keep-alive"
+        | "persist-runtime-config" => value.is_boolean(),
         "mode"
         | "log-level"
         | "interface-name"
@@ -65,7 +71,7 @@ pub(super) fn configs(mut value: Value) -> Result<Value, ControlError> {
             };
             dns.retain(|key, value| match key.as_str() {
                 "enable" | "dns-hijack" | "ipv6" => value.is_boolean(),
-                "nameserver" | "default-nameserver" | "proxy-server-nameserver" => {
+                "ns" | "core-ns" | "proxy-ns" | "update-ns" => {
                     let Some(servers) = value.as_array_mut() else {
                         return false;
                     };
@@ -122,10 +128,10 @@ pub(super) fn configs(mut value: Value) -> Result<Value, ControlError> {
                 | "auto-route"
                 | "auto-detect-interface"
                 | "strict-route"
+                | "auto-route-lan"
                 | "auto-redirect"
-                | "icmp"
                 | "endpoint-independent-nat" => value.is_boolean(),
-                "device" | "stack" => value.is_string(),
+                "device" | "stack" | "forward-icmp" => value.is_string(),
                 "dns-hijack"
                 | "addresses"
                 | "route-exclude-address"
@@ -136,6 +142,16 @@ pub(super) fn configs(mut value: Value) -> Result<Value, ControlError> {
                     .is_some_and(|ids| ids.iter().all(Value::is_u64)),
                 "mtu" | "routing-mark" | "max-tcp-sessions" | "max-udp-sessions" => value.is_u64(),
                 _ => false,
+            });
+            true
+        }
+        "stats" => {
+            let Some(stats) = value.as_object_mut() else {
+                return false;
+            };
+            stats.retain(|key, value| {
+                matches!(key.as_str(), "persist" | "users" | "connections" | "apps")
+                    && value.is_boolean()
             });
             true
         }
@@ -172,6 +188,37 @@ pub(super) fn proxies(mut value: Value) -> Result<Value, ControlError> {
             }
             _ => false,
         });
+    }
+    Ok(value)
+}
+
+fn sanitize_override_ns(key: &str, value: &mut Value) {
+    if matches!(
+        key,
+        "dns.ns" | "dns.core-ns" | "dns.proxy-ns" | "dns.update-ns"
+    ) && let Some(servers) = value.as_array_mut()
+    {
+        *servers = servers.iter().filter_map(public_nameserver).collect();
+    }
+}
+
+pub(super) fn config_overrides(mut value: Value) -> Result<Value, ControlError> {
+    let root = value.as_object_mut().ok_or(ControlError::Internal)?;
+    if let Some(items) = root.get_mut("items").and_then(Value::as_array_mut) {
+        for item in items {
+            let Some(obj) = item.as_object_mut() else {
+                continue;
+            };
+            let Some(key) = obj.get("key").and_then(Value::as_str).map(str::to_owned) else {
+                continue;
+            };
+            if let Some(v) = obj.get_mut("value") {
+                sanitize_override_ns(&key, v);
+            }
+            if let Some(bv) = obj.get_mut("base_value") {
+                sanitize_override_ns(&key, bv);
+            }
+        }
     }
     Ok(value)
 }

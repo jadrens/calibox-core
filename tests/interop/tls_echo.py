@@ -171,18 +171,30 @@ def check():
     public = encode(sk.public_key().public_bytes_raw())
     uid = str(uuid.uuid4())
     secret = secrets.token_hex(16)
-    identity = {
-        "uuid": uid,
-        "server-name": "cover.test",
-        "splice-secret": secret,
-        "type": "vless",
-        "security": {"type": "dirtls-reality-vision"},
-        "name": "dirtls",
+    seed = {
+        "packets": 2, "regular-min": 8, "regular-max": 16, "long-min": 16,
+        "long-max": 32, "delay-min-ms": 0, "delay-max-ms": 1, "interval-ms": 1,
+        "scheme": ["0=128-256", "stop=2"],
     }
     sc = {
         "dns": {"listen": f"{addr}:{port()}"},
         "inbounds": [
-            dict(identity, target=f"{addr}:{cover}", **{"private-key": private, "listen": f"{addr}:{relay}"})
+            {
+                "name": "dirtls",
+                "type": "vless",
+                "listen": f"{addr}:{relay}",
+                "users": [{"uuid": uid}],
+                "transport": {
+                    "type": "dirtls-reality-vision",
+                    "config": {
+                        "server-name": "cover.test",
+                        "splice-secret": secret,
+                        "target": f"{addr}:{cover}",
+                        "private-key": private,
+                        "vision-seed": seed,
+                    },
+                },
+            }
         ],
         "route": ["DOMAIN,localhost,DIRECT", "MATCH,REJECT"],
     }
@@ -192,18 +204,25 @@ def check():
             {"name": "app", "type": "socks5", "listen": f"{addr}:{entry}"}
         ],
         "outbounds": [
-            dict(identity, **{"public-key": public, "server": addr, "port": relay})
+            {
+                "name": "dirtls",
+                "type": "vless",
+                "server": addr,
+                "port": relay,
+                "uuid": uid,
+                "transport": {
+                    "type": "dirtls-reality-vision",
+                    "config": {
+                        "server-name": "cover.test",
+                        "splice-secret": secret,
+                        "public-key": public,
+                        "vision-seed": seed,
+                    },
+                },
+            }
         ],
         "route": ["LUA,route.lua,dirtls", "MATCH,REJECT"],
     }
-    seed = {
-        "packets": 2, "regular-min": 8, "regular-max": 16, "long-min": 16,
-        "long-max": 32, "delay-min-ms": 0, "delay-max-ms": 1, "interval-ms": 1,
-        "scheme": ["0=128-256", "stop=2"],
-    }
-    security = {"type": "dirtls-reality-vision", "config": {"vision-seed": seed}}
-    sc['inbounds'][0]['security'] = security
-    cc['outbounds'][0]['security'] = security
     with socket.socket() as s, launch(sc), launch(cc):
         s.bind((addr, 0))
         s.listen()

@@ -51,16 +51,25 @@ fn inbound_validates_mixed_and_tproxy_configs() {
         "name": "mix",
         "type": "mixed",
         "listen": "127.0.0.1:17891",
-        "auth": {"username": "u", "password": "p"}
+        "users": [{"username": "u", "password": "p"}]
     }))
     .unwrap();
     assert!(Listener::new(&valid_mixed).is_ok());
+
+    let single_auth_mixed: calibox_config::Inbound = serde_json::from_value(json!({
+        "name": "mix-legacy",
+        "type": "mixed",
+        "listen": "127.0.0.1:17891",
+        "auth": {"username": "u", "password": "p"}
+    }))
+    .unwrap();
+    assert!(Listener::new(&single_auth_mixed).is_err());
 
     let bad_mixed: calibox_config::Inbound = serde_json::from_value(json!({
         "name": "mix-bad",
         "type": "mixed",
         "listen": "127.0.0.1:17892",
-        "auth": {"username": "bad:user", "password": "p"}
+        "users": [{"username": "bad:user", "password": "p"}]
     }))
     .unwrap();
     assert!(Listener::new(&bad_mixed).is_err());
@@ -69,23 +78,23 @@ fn inbound_validates_mixed_and_tproxy_configs() {
         "name": "tp",
         "type": "tproxy",
         "listen": "127.0.0.1:17893",
-        "tcp": true,
-        "udp": true,
+        "enable-tcp": true,
+        "enable-udp": true,
         "max-udp-sessions": 512,
-        "endpoint-independent-nat": true
+        "enable-endpoint-independent-nat": true
     }))
     .unwrap();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     assert!(Listener::new(&valid_tproxy).is_ok());
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     assert!(Listener::new(&valid_tproxy).is_err());
 
     let bad_tproxy: calibox_config::Inbound = serde_json::from_value(json!({
         "name": "tp-bad",
         "type": "tproxy",
         "listen": "127.0.0.1:17894",
-        "tcp": false,
-        "udp": false
+        "enable-tcp": false,
+        "enable-udp": false
     }))
     .unwrap();
     assert!(Listener::new(&bad_tproxy).is_err());
@@ -101,7 +110,7 @@ async fn listener_serves_mixed_http_and_socks5() -> Result<()> {
         "name": "mix-in",
         "type": "mixed",
         "listen": addr.to_string(),
-        "auth": {"username": "dev", "password": "pw"}
+        "users": [{"username": "dev", "password": "pw"}]
     }))?;
     let handler = Arc::new(EchoHandler::default());
     let listener = Listener::new(&cfg)?;
@@ -156,7 +165,7 @@ async fn listener_serves_mixed_http_and_socks5() -> Result<()> {
 
 /// Exercises real Linux TPROXY TCP + UDP interception when running with CAP_NET_ADMIN
 /// (for example inside `unshare --user --map-root-user --net`).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 #[ignore = "run inside isolated netns with CAP_NET_ADMIN"]
 async fn tproxy_tcp_and_udp_in_isolated_netns() -> Result<()> {
@@ -165,8 +174,8 @@ async fn tproxy_tcp_and_udp_in_isolated_netns() -> Result<()> {
         "name": "tp-in",
         "type": "tproxy",
         "listen": tproxy_addr.to_string(),
-        "tcp": true,
-        "udp": true
+        "enable-tcp": true,
+        "enable-udp": true
     }))?;
     let handler = Arc::new(EchoHandler::default());
     let listener = Listener::new(&cfg)?;

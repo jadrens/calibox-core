@@ -139,10 +139,11 @@ impl Sniffer {
         host: &str,
         is_fake_ip: bool,
     ) -> bool {
-        if self.skip_src.iter().any(|net| net.contains(&source.ip())) {
+        let source_ip = source.ip().to_canonical();
+        if self.skip_src.iter().any(|net| net.contains(&source_ip)) {
             return false;
         }
-        if let Some(ip) = original_ip
+        if let Some(ip) = original_ip.map(|ip| ip.to_canonical())
             && self.skip_dst.iter().any(|net| net.contains(&ip))
         {
             return false;
@@ -155,10 +156,10 @@ impl Sniffer {
         if !is_pure_ip && self.force_domain.iter().any(|p| p.matches(host)) {
             return true;
         }
-        if is_pure_ip {
-            self.parse_pure_ip
-        } else if is_fake_ip {
+        if is_fake_ip {
             self.force_dns_mapping
+        } else if is_pure_ip {
+            self.parse_pure_ip
         } else {
             false
         }
@@ -286,6 +287,40 @@ pub struct TcpPlan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UdpPlan {
     override_destination: bool,
+}
+
+/// Stateful QUIC Initial sniffer that reassembles multi-packet ClientHello CRYPTO frames
+/// (for example, post-quantum hybrid key shares split across multiple Initial packets).
+pub struct QuicSniffer {
+    plan: UdpPlan,
+    reassembler: quic::QuicReassembler,
+}
+
+impl QuicSniffer {
+    pub fn new(plan: UdpPlan) -> Self {
+        Self {
+            plan,
+            reassembler: quic::QuicReassembler::new(),
+        }
+    }
+
+    pub fn feed(&mut self, sniffer: &Sniffer, packet: &[u8]) -> SniffStatus {
+        match self.reassembler.feed(packet) {
+            tls::TlsParse::Domain(domain) => {
+                if sniffer.is_skipped_domain(&domain) {
+                    SniffStatus::NotMatched
+                } else {
+                    SniffStatus::Matched(SniffResult {
+                        protocol: Protocol::Quic,
+                        domain,
+                        override_destination: self.plan.override_destination,
+                    })
+                }
+            }
+            tls::TlsParse::NeedMore => SniffStatus::NeedMore,
+            tls::TlsParse::NotMatched => SniffStatus::NotMatched,
+        }
+    }
 }
 
 /// Validate and normalize a sniffed hostname. Rejects IP literals, empty labels, and invalid ASCII.
@@ -661,7 +696,7 @@ mod tests {
         let ok_src: SocketAddr = "127.0.0.1:5000".parse().unwrap();
         let skipped_src: SocketAddr = "10.1.2.3:5000".parse().unwrap();
 
-        // Skipped source IP
+        // Skipped source IP (including IPv4-mapped IPv6 on dual-stack listeners)
         assert!(
             sniffer
                 .tcp_plan(
@@ -673,12 +708,34 @@ mod tests {
                 )
                 .is_none()
         );
-        // Skipped dst IP
+        assert!(
+            sniffer
+                .tcp_plan(
+                    "[::ffff:10.1.2.3]:5000".parse().unwrap(),
+                    Some("1.1.1.1".parse().unwrap()),
+                    "1.1.1.1",
+                    443,
+                    false
+                )
+                .is_none()
+        );
+        // Skipped dst IP (including IPv4-mapped IPv6)
         assert!(
             sniffer
                 .tcp_plan(
                     ok_src,
                     Some("192.168.1.10".parse().unwrap()),
+                    "192.168.1.10",
+                    443,
+                    false
+                )
+                .is_none()
+        );
+        assert!(
+            sniffer
+                .tcp_plan(
+                    ok_src,
+                    Some("::ffff:192.168.1.10".parse().unwrap()),
                     "192.168.1.10",
                     443,
                     false
@@ -750,6 +807,121 @@ mod tests {
                 protocol: Protocol::Http,
                 domain: "ok.example".into(),
                 override_destination: false,
+            })
+        );
+    }
+
+    #[test]
+    fn fake_ip_uses_force_dns_mapping_even_when_host_is_ip_literal() {
+        let src: SocketAddr = "127.0.0.1:6000".parse().unwrap();
+        let fake_ip: IpAddr = "198.18.0.5".parse().unwrap();
+
+        let sniffer_force = Sniffer::new(Config {
+            enable: true,
+            parse_pure_ip: false,
+            force_dns_mapping: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            sniffer_force
+                .tcp_plan(src, Some(fake_ip), "198.18.0.5", 443, true)
+                .is_some()
+        );
+        assert!(
+            sniffer_force
+                .tcp_plan(src, Some("1.1.1.1".parse().unwrap()), "1.1.1.1", 443, false)
+                .is_none()
+        );
+
+        let sniffer_no_force = Sniffer::new(Config {
+            enable: true,
+            parse_pure_ip: true,
+            force_dns_mapping: false,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            sniffer_no_force
+                .tcp_plan(src, Some(fake_ip), "198.18.0.5", 443, true)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn quic_sniffer_reassembles_two_packet_post_quantum_client_hello() {
+        let sniffer = Sniffer::new(Config {
+            enable: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let src: SocketAddr = "127.0.0.1:4444".parse().unwrap();
+        let plan = sniffer
+            .udp_plan(src, Some("1.1.1.1".parse().unwrap()), "1.1.1.1", 443, false)
+            .unwrap();
+
+        // Build a post-quantum-sized ClientHello where a large key_share (0x0033) precedes SNI.
+        let mut exts = Vec::new();
+        let key_share_payload = vec![0xab; 1200];
+        exts.extend_from_slice(&0x0033u16.to_be_bytes());
+        exts.extend_from_slice(&(key_share_payload.len() as u16).to_be_bytes());
+        exts.extend_from_slice(&key_share_payload);
+
+        let name = b"pq.example.org";
+        let list_len = (3 + name.len()) as u16;
+        let ext_len = 2 + list_len;
+        exts.extend_from_slice(&0x0000u16.to_be_bytes());
+        exts.extend_from_slice(&ext_len.to_be_bytes());
+        exts.extend_from_slice(&list_len.to_be_bytes());
+        exts.push(0x00);
+        exts.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        exts.extend_from_slice(name);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0x55; 32]);
+        body.push(0);
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&[0x13, 0x01]);
+        body.push(1);
+        body.push(0);
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+
+        let mut hs = Vec::with_capacity(4 + body.len());
+        hs.push(0x01);
+        let len = body.len();
+        hs.push(((len >> 16) & 0xff) as u8);
+        hs.push(((len >> 8) & 0xff) as u8);
+        hs.push((len & 0xff) as u8);
+        hs.extend_from_slice(&body);
+
+        let split = 1000;
+        let dcid = b"\x11\x22\x33\x44\x55\x66\x77\x88";
+        let pkt1 = build_quic_initial(0x0000_0001, dcid, 0, &[(0, &hs[..split])]);
+        let pkt2 = build_quic_initial(0x0000_0001, dcid, 1, &[(split as u64, &hs[split..])]);
+
+        // In-order delivery
+        let mut qs = QuicSniffer::new(plan);
+        assert_eq!(qs.feed(&sniffer, &pkt1), SniffStatus::NeedMore);
+        assert_eq!(
+            qs.feed(&sniffer, &pkt2),
+            SniffStatus::Matched(SniffResult {
+                protocol: Protocol::Quic,
+                domain: "pq.example.org".into(),
+                override_destination: true,
+            })
+        );
+
+        // Out-of-order delivery
+        let mut qs_ooo = QuicSniffer::new(plan);
+        assert_eq!(qs_ooo.feed(&sniffer, &pkt2), SniffStatus::NeedMore);
+        assert_eq!(
+            qs_ooo.feed(&sniffer, &pkt1),
+            SniffStatus::Matched(SniffResult {
+                protocol: Protocol::Quic,
+                domain: "pq.example.org".into(),
+                override_destination: true,
             })
         );
     }

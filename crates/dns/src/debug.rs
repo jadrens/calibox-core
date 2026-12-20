@@ -6,15 +6,19 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use hickory_proto::op::{Message, MessageType, OpCode, Query};
-use hickory_proto::rr::{Name, RData, Record, RecordType};
+use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
+use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType};
 use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
 use serde_json::{Map, Value, json};
+use tokio::sync::watch;
 
 use super::Resolver;
 
 const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(30);
 const DEFAULT_CACHE_CAPACITY: usize = 1024;
+const DEFAULT_MSG_CACHE_CAPACITY: usize = 2048;
+const MAX_MSG_CACHE_TTL: Duration = Duration::from_secs(3600);
+const MAX_NEGATIVE_MSG_CACHE_TTL: Duration = Duration::from_secs(60);
 
 impl Resolver {
     pub async fn query(&self, name: &str, kind: &str) -> Result<Value> {
@@ -195,6 +199,8 @@ fn format_rdata(rdata: &RData) -> String {
     }
 }
 
+type InFlightResult = Option<std::result::Result<Vec<IpAddr>, String>>;
+
 #[derive(Debug, Clone)]
 struct CacheEntry {
     addresses: Vec<IpAddr>,
@@ -207,11 +213,32 @@ struct CacheState {
     generation: u64,
     next_seq: u64,
     entries: HashMap<String, CacheEntry>,
+    in_flight: HashMap<String, (u64, watch::Receiver<InFlightResult>)>,
+}
+
+struct InFlightGuard<'a> {
+    cache: &'a AnswerCache,
+    key: String,
+    flight_id: u64,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.cache.lock_state();
+        if state
+            .in_flight
+            .get(&self.key)
+            .is_some_and(|(id, _)| *id == self.flight_id)
+        {
+            state.in_flight.remove(&self.key);
+        }
+    }
 }
 
 /// Shared, bounded positive cache for real addresses, separate from Fake-IP leases.
 ///
-/// Network I/O must never run while holding the cache lock. To prevent an
+/// Network I/O must never run while holding the cache lock. Concurrent misses for
+/// the same normalized name are deduplicated via singleflight. To prevent an
 /// in-flight resolution started before [`AnswerCache::flush`] from repopulating
 /// stale addresses after a flush, callers should use
 /// [`AnswerCache::lookup_or_resolve`], or capture [`AnswerCache::generation`]
@@ -238,6 +265,7 @@ impl AnswerCache {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn get(&self, name: &str) -> Option<Vec<IpAddr>> {
         let key = normalize_cache_key(name)?;
         let now = Instant::now();
@@ -267,13 +295,16 @@ impl AnswerCache {
     pub(crate) fn flush(&self) {
         let mut state = self.lock_state();
         state.entries.clear();
+        state.in_flight.clear();
         state.generation = state.generation.wrapping_add(1);
     }
 
+    #[cfg(test)]
     pub(crate) fn generation(&self) -> u64 {
         self.lock_state().generation
     }
 
+    #[cfg(test)]
     pub(crate) fn insert_for_generation(
         &self,
         name: &str,
@@ -302,31 +333,69 @@ impl AnswerCache {
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = std::result::Result<(Vec<IpAddr>, Duration), E>>,
+        E: std::fmt::Display + From<anyhow::Error>,
     {
         let Some(key) = normalize_cache_key(name) else {
             return resolve().await.map(|(addresses, _)| addresses);
         };
-        let generation = {
-            let now = Instant::now();
-            let mut state = self.lock_state();
-            if let Some(entry) = state.entries.get(&key) {
-                if entry.expires_at > now {
-                    return Ok(entry.addresses.clone());
+
+        let (generation, flight_id, tx) = loop {
+            let wait_rx = {
+                let now = Instant::now();
+                let mut state = self.lock_state();
+                if let Some(entry) = state.entries.get(&key) {
+                    if entry.expires_at > now {
+                        return Ok(entry.addresses.clone());
+                    }
+                    state.entries.remove(&key);
                 }
-                state.entries.remove(&key);
+                if let Some((_, rx)) = state.in_flight.get(&key) {
+                    Some(rx.clone())
+                } else {
+                    let flight_id = state.next_seq;
+                    state.next_seq = state.next_seq.wrapping_add(1);
+                    let (tx, rx) = watch::channel(None);
+                    state.in_flight.insert(key.clone(), (flight_id, rx));
+                    break (state.generation, flight_id, tx);
+                }
+            };
+
+            if let Some(mut rx) = wait_rx {
+                match rx.wait_for(|v| v.is_some()).await {
+                    Ok(guard) => match guard.as_ref() {
+                        Some(Ok(ips)) => return Ok(ips.clone()),
+                        Some(Err(msg)) => return Err(anyhow::anyhow!("{msg}").into()),
+                        None => continue,
+                    },
+                    // Leader dropped/cancelled before completing; retry loop.
+                    Err(_) => continue,
+                }
             }
-            state.generation
         };
 
-        let (addresses, answer_ttl) = resolve().await?;
-        let ttl = self.ttl.min(answer_ttl);
-        if !addresses.is_empty() && self.max_entries > 0 && !ttl.is_zero() {
-            let mut state = self.lock_state();
-            if state.generation == generation {
-                self.insert_locked(&mut state, key, addresses.clone(), ttl);
+        let _guard = InFlightGuard {
+            cache: self,
+            key: key.clone(),
+            flight_id,
+        };
+
+        match resolve().await {
+            Ok((addresses, answer_ttl)) => {
+                let ttl = self.ttl.min(answer_ttl);
+                if !addresses.is_empty() && self.max_entries > 0 && !ttl.is_zero() {
+                    let mut state = self.lock_state();
+                    if state.generation == generation {
+                        self.insert_locked(&mut state, key, addresses.clone(), ttl);
+                    }
+                }
+                let _ = tx.send(Some(Ok(addresses.clone())));
+                Ok(addresses)
+            }
+            Err(err) => {
+                let _ = tx.send(Some(Err(err.to_string())));
+                Err(err)
             }
         }
-        Ok(addresses)
     }
 
     fn lock_state(&self) -> MutexGuard<'_, CacheState> {
@@ -367,6 +436,289 @@ impl AnswerCache {
             },
         );
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct MessageCacheKey {
+    name: String,
+    query_type: RecordType,
+    query_class: DNSClass,
+    checking_disabled: bool,
+    dnssec_ok: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CachedMessage {
+    message: Message,
+    inserted_at: Instant,
+    expires_at: Instant,
+    seq: u64,
+}
+
+type MsgInFlightResult = Option<std::result::Result<(Message, Instant), String>>;
+
+#[derive(Debug, Default)]
+struct MessageCacheState {
+    generation: u64,
+    next_seq: u64,
+    entries: HashMap<MessageCacheKey, CachedMessage>,
+    in_flight: HashMap<MessageCacheKey, (u64, watch::Receiver<MsgInFlightResult>)>,
+}
+
+struct MsgInFlightGuard<'a> {
+    cache: &'a MessageCache,
+    key: MessageCacheKey,
+    flight_id: u64,
+}
+
+impl Drop for MsgInFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.cache.lock_state();
+        if state
+            .in_flight
+            .get(&self.key)
+            .is_some_and(|(id, _)| *id == self.flight_id)
+        {
+            state.in_flight.remove(&self.key);
+        }
+    }
+}
+
+/// Bounded DNS response message cache with TTL tracking, transaction ID rewriting,
+/// and singleflight deduplication for upstream raw-packet exchanges.
+#[derive(Debug)]
+pub(crate) struct MessageCache {
+    max_entries: usize,
+    state: Mutex<MessageCacheState>,
+}
+
+impl Default for MessageCache {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_MSG_CACHE_CAPACITY)
+    }
+}
+
+impl MessageCache {
+    pub(crate) fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            state: Mutex::new(MessageCacheState::default()),
+        }
+    }
+
+    pub(crate) fn flush(&self) {
+        let mut state = self.lock_state();
+        state.entries.clear();
+        state.in_flight.clear();
+        state.generation = state.generation.wrapping_add(1);
+    }
+
+    pub(crate) async fn lookup_or_exchange<F, Fut>(
+        &self,
+        request: &Message,
+        exchange: F,
+    ) -> Result<Message>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Message>>,
+    {
+        let Some(key) = message_cache_key(request) else {
+            return exchange().await;
+        };
+
+        let (generation, flight_id, tx) = loop {
+            let wait_rx = {
+                let now = Instant::now();
+                let mut state = self.lock_state();
+                if let Some(entry) = state.entries.get(&key) {
+                    if entry.expires_at > now {
+                        return Ok(prepare_cached_response(entry, request, now));
+                    }
+                    state.entries.remove(&key);
+                }
+                if let Some((_, rx)) = state.in_flight.get(&key) {
+                    Some(rx.clone())
+                } else {
+                    let flight_id = state.next_seq;
+                    state.next_seq = state.next_seq.wrapping_add(1);
+                    let (tx, rx) = watch::channel(None);
+                    state.in_flight.insert(key.clone(), (flight_id, rx));
+                    break (state.generation, flight_id, tx);
+                }
+            };
+
+            if let Some(mut rx) = wait_rx {
+                match rx.wait_for(|v| v.is_some()).await {
+                    Ok(guard) => match guard.as_ref() {
+                        Some(Ok((msg, inserted_at))) => {
+                            let entry = CachedMessage {
+                                message: msg.clone(),
+                                inserted_at: *inserted_at,
+                                expires_at: *inserted_at,
+                                seq: 0,
+                            };
+                            return Ok(prepare_cached_response(&entry, request, Instant::now()));
+                        }
+                        Some(Err(msg)) => bail!("{msg}"),
+                        None => continue,
+                    },
+                    Err(_) => continue,
+                }
+            }
+        };
+
+        let _guard = MsgInFlightGuard {
+            cache: self,
+            key: key.clone(),
+            flight_id,
+        };
+
+        match exchange().await {
+            Ok(resp) => {
+                let now = Instant::now();
+                if self.max_entries > 0
+                    && let Some(ttl) = response_cache_ttl(&resp)
+                {
+                    let mut state = self.lock_state();
+                    if state.generation == generation {
+                        self.insert_locked(&mut state, key, resp.clone(), now, ttl);
+                    }
+                }
+                let _ = tx.send(Some(Ok((resp.clone(), now))));
+                Ok(resp)
+            }
+            Err(err) => {
+                let _ = tx.send(Some(Err(err.to_string())));
+                Err(err)
+            }
+        }
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, MessageCacheState> {
+        self.state.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn insert_locked(
+        &self,
+        state: &mut MessageCacheState,
+        key: MessageCacheKey,
+        message: Message,
+        now: Instant,
+        ttl: Duration,
+    ) {
+        if !state.entries.contains_key(&key) && state.entries.len() >= self.max_entries {
+            state.entries.retain(|_, entry| entry.expires_at > now);
+            while state.entries.len() >= self.max_entries {
+                let Some(oldest_key) = state
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| (entry.expires_at, entry.seq))
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                state.entries.remove(&oldest_key);
+            }
+        }
+
+        let seq = state.next_seq;
+        state.next_seq = state.next_seq.wrapping_add(1);
+        state.entries.insert(
+            key,
+            CachedMessage {
+                message,
+                inserted_at: now,
+                expires_at: now + ttl,
+                seq,
+            },
+        );
+    }
+}
+
+fn message_cache_key(request: &Message) -> Option<MessageCacheKey> {
+    if request.message_type() != MessageType::Query
+        || request.op_code() != OpCode::Query
+        || request.queries().len() != 1
+    {
+        return None;
+    }
+    let query = &request.queries()[0];
+    let name = normalize_cache_key(&query.name().to_ascii())?;
+    Some(MessageCacheKey {
+        name,
+        query_type: query.query_type(),
+        query_class: query.query_class(),
+        checking_disabled: request.checking_disabled(),
+        dnssec_ok: request.extensions().as_ref().is_some_and(|e| e.dnssec_ok()),
+    })
+}
+
+fn response_cache_ttl(response: &Message) -> Option<Duration> {
+    if response.truncated() {
+        return None;
+    }
+    match response.response_code() {
+        ResponseCode::NoError => {
+            if !response.answers().is_empty() {
+                let min_ttl = response
+                    .answers()
+                    .iter()
+                    .map(|r| u64::from(r.ttl()))
+                    .min()?;
+                if min_ttl == 0 {
+                    return None;
+                }
+                return Some(Duration::from_secs(min_ttl).min(MAX_MSG_CACHE_TTL));
+            }
+            soa_negative_ttl(response)
+        }
+        ResponseCode::NXDomain => soa_negative_ttl(response),
+        _ => None,
+    }
+}
+
+fn soa_negative_ttl(response: &Message) -> Option<Duration> {
+    let min_ttl = response
+        .name_servers()
+        .iter()
+        .filter_map(|r| match r.data() {
+            Some(RData::SOA(soa)) => Some(u64::from(r.ttl().min(soa.minimum()))),
+            _ => None,
+        })
+        .min()?;
+    if min_ttl == 0 {
+        return None;
+    }
+    Some(Duration::from_secs(min_ttl).min(MAX_NEGATIVE_MSG_CACHE_TTL))
+}
+
+fn prepare_cached_response(entry: &CachedMessage, request: &Message, now: Instant) -> Message {
+    let elapsed = now
+        .saturating_duration_since(entry.inserted_at)
+        .as_secs()
+        .min(u64::from(u32::MAX)) as u32;
+    let mut msg = entry.message.clone();
+    msg.set_id(request.id());
+    msg.set_recursion_desired(request.recursion_desired());
+    if let Some(q) = request.queries().first() {
+        let queries = msg.queries_mut();
+        queries.clear();
+        queries.push(q.clone());
+    }
+    let adjust = |records: &mut [Record]| {
+        for r in records {
+            if r.record_type() != RecordType::OPT {
+                r.set_ttl(r.ttl().saturating_sub(elapsed).max(1));
+            }
+        }
+    };
+    adjust(msg.answers_mut());
+    adjust(msg.name_servers_mut());
+    adjust(msg.additionals_mut());
+    if request.extensions().is_none() {
+        *msg.extensions_mut() = None;
+    }
+    msg
 }
 
 fn normalize_cache_key(name: &str) -> Option<String> {
@@ -727,5 +1079,144 @@ mod tests {
             .unwrap();
         assert_eq!(cached, vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))]);
         assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn answer_cache_singleflight_deduplicates_concurrent_misses() {
+        let cache = Arc::new(AnswerCache::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        let mut handles = Vec::new();
+        for i in 0..16 {
+            let cache = Arc::clone(&cache);
+            let calls = Arc::clone(&calls);
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            handles.push(tokio::spawn(async move {
+                cache
+                    .lookup_or_resolve::<_, _, anyhow::Error>("SingleFlight.Example.", || async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        started.notify_one();
+                        release.notified().await;
+                        Ok((
+                            vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1))],
+                            Duration::from_secs(30),
+                        ))
+                    })
+                    .await
+                    .unwrap_or_else(|e| panic!("task {i} failed: {e}"))
+            }));
+        }
+
+        started.notified().await;
+        // Give follower tasks a moment to attach to the in-flight entry.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        release.notify_waiters();
+
+        for h in handles {
+            let ips = h.await.unwrap();
+            assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1))]);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn message_cache_caches_responses_rewrites_id_and_skips_errors() {
+        let cache = MessageCache::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let make_req = |id: u16, name: &str| {
+            let mut m = Message::new();
+            m.set_id(id)
+                .set_message_type(MessageType::Query)
+                .set_op_code(OpCode::Query)
+                .set_recursion_desired(true)
+                .add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
+            m
+        };
+
+        let req1 = make_req(1001, "cached.example.");
+        let calls_ref = Arc::clone(&calls);
+        let resp1 = cache
+            .lookup_or_exchange(&req1, || async move {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                let mut r = Message::new();
+                r.set_id(1001)
+                    .set_message_type(MessageType::Response)
+                    .set_response_code(ResponseCode::NoError)
+                    .add_query(Query::query(
+                        Name::from_ascii("cached.example.").unwrap(),
+                        RecordType::A,
+                    ))
+                    .add_answer(Record::from_rdata(
+                        Name::from_ascii("cached.example.").unwrap(),
+                        60,
+                        RData::A(A(Ipv4Addr::new(198, 51, 100, 7))),
+                    ));
+                Ok(r)
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp1.id(), 1001);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Second request with a different transaction ID hits cache and rewrites ID.
+        let req2 = make_req(2002, "CACHED.EXAMPLE.");
+        let calls_ref = Arc::clone(&calls);
+        let resp2 = cache
+            .lookup_or_exchange(&req2, || async move {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                bail!("should not hit upstream")
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp2.id(), 2002);
+        assert_eq!(resp2.answers().len(), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Flush invalidates cached entries.
+        cache.flush();
+        let req3 = make_req(3003, "cached.example.");
+        let calls_ref = Arc::clone(&calls);
+        let resp3 = cache
+            .lookup_or_exchange(&req3, || async move {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                let mut r = Message::new();
+                r.set_id(3003)
+                    .set_message_type(MessageType::Response)
+                    .set_response_code(ResponseCode::ServFail)
+                    .add_query(Query::query(
+                        Name::from_ascii("cached.example.").unwrap(),
+                        RecordType::A,
+                    ));
+                Ok(r)
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp3.response_code(), ResponseCode::ServFail);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // ServFail must not be cached.
+        let req4 = make_req(4004, "cached.example.");
+        let calls_ref = Arc::clone(&calls);
+        let resp4 = cache
+            .lookup_or_exchange(&req4, || async move {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                let mut r = Message::new();
+                r.set_id(4004)
+                    .set_message_type(MessageType::Response)
+                    .set_response_code(ResponseCode::NoError)
+                    .add_query(Query::query(
+                        Name::from_ascii("cached.example.").unwrap(),
+                        RecordType::A,
+                    ));
+                Ok(r)
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp4.id(), 4004);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 }

@@ -261,7 +261,7 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
             records: Records::default(),
         }
     }
-    #[cfg(any(test, target_os = "linux"))]
+    #[cfg(any(test, target_os = "linux", target_os = "android"))]
     pub fn direct(&self) -> bool {
         self.switch
             .as_ref()
@@ -421,7 +421,7 @@ impl<R: AsyncRead + Unpin> Reader<R> {
     // Preserve partial headers and payloads when a concurrent UDP send wins select!.
     async fn fill(&mut self, size: usize) -> Result<bool> {
         while self.buffer.len() < size {
-            self.buffer.reserve(4096);
+            self.buffer.reserve(32768);
             if self.socket.read_buf(&mut self.buffer).await? == 0 {
                 ensure!(self.buffer.is_empty(), "truncated Vision frame");
                 return Ok(false);

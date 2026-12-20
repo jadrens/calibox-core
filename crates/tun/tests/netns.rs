@@ -42,6 +42,11 @@ impl Handler for EchoHandler {
         let token = self.cancel_next.lock().unwrap().take().unwrap_or_default();
         Ok((stream, token))
     }
+
+    async fn exchange(&self, flow: Flow, payload: Vec<u8>) -> Result<Vec<u8>> {
+        self.flows.lock().unwrap().push(flow);
+        Ok(payload)
+    }
 }
 
 fn cmd_out(bin: &str, args: &[&str]) -> String {
@@ -59,6 +64,7 @@ fn cmd_out(bin: &str, args: &[&str]) -> String {
 #[ignore = "run inside isolated netns with CAP_NET_ADMIN"]
 async fn linux_tun_mtu_1420_strict_route_exclusions_and_auto_redirect() -> Result<()> {
     let _ = calibox_transport::net::set_routing_mark(7001);
+    cmd_out("ip", &["link", "set", "lo", "up"]);
 
     let rules_v4_before = cmd_out("ip", &["-4", "rule", "show"]);
     let rules_v6_before = cmd_out("ip", &["-6", "rule", "show"]);
@@ -79,9 +85,11 @@ async fn linux_tun_mtu_1420_strict_route_exclusions_and_auto_redirect() -> Resul
         exclude_uid_range: Vec::new(),
         routing_mark: 7001,
         endpoint_independent_nat: true,
-        icmp: true,
+        forward_icmp: calibox_tun::ForwardIcmp::Local,
         max_tcp_sessions: 4096,
         max_udp_sessions: 1024,
+        file_descriptor: None,
+        ..Config::default()
     };
 
     let service = prepare(config, "tun-in".into(), handler.clone()).await?;
@@ -96,12 +104,20 @@ async fn linux_tun_mtu_1420_strict_route_exclusions_and_auto_redirect() -> Resul
 
     // 2. Verify policy rules: exclude-interface, exclude-uid, strict-route IPv6 unreachable
     let rules_v4 = cmd_out("ip", &["-4", "rule", "show"]);
-    assert!(rules_v4.contains("iif dummy0 lookup main"), "{rules_v4}");
-    assert!(rules_v4.contains("oif dummy0 lookup main"), "{rules_v4}");
+    assert!(
+        rules_v4.contains("iif dummy0 lookup main")
+            || rules_v4.contains("iif dummy0 [detached] lookup main"),
+        "{rules_v4}"
+    );
+    assert!(
+        rules_v4.contains("oif dummy0 lookup main")
+            || rules_v4.contains("oif dummy0 [detached] lookup main"),
+        "{rules_v4}"
+    );
     assert!(rules_v4.contains("uidrange 0-0 lookup main"), "{rules_v4}");
-    assert!(rules_v4.contains("fwmark 0x1b59 lookup 2022"), "{rules_v4}");
+    assert!(rules_v4.contains("fwmark 0x1b59 lookup 2026"), "{rules_v4}");
 
-    let table6 = cmd_out("ip", &["-6", "route", "show", "table", "2022"]);
+    let table6 = cmd_out("ip", &["-6", "route", "show", "table", "2026"]);
     assert!(
         table6.contains("unreachable default"),
         "expected strict-route IPv6 unreachable default, got: {table6}"
@@ -141,12 +157,18 @@ async fn linux_tun_mtu_1420_strict_route_exclusions_and_auto_redirect() -> Resul
         exclude_uid_range: Vec::new(),
         routing_mark: 7001,
         endpoint_independent_nat: false,
-        icmp: true,
+        forward_icmp: calibox_tun::ForwardIcmp::Local,
         max_tcp_sessions: 0,
         max_udp_sessions: 0,
+        file_descriptor: None,
+        ..Config::default()
     };
     let svc2 = prepare(redirect_cfg, "redir-in".into(), redirect_handler.clone()).await?;
     let task2 = tokio::spawn(svc2);
+    cmd_out(
+        "ip",
+        &["-4", "route", "add", "198.51.100.88/32", "dev", "calibox1"],
+    );
 
     let mut tcp = timeout(
         Duration::from_secs(3),
@@ -176,6 +198,454 @@ async fn linux_tun_mtu_1420_strict_route_exclusions_and_auto_redirect() -> Resul
     let _ = task2.await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(cmd_out("nft", &["list", "tables"]), nft_before);
+
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn open_raw_tun_fd(name: &str) -> std::os::fd::OwnedFd {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    const TUNSETIFF: libc::Ioctl = 0x4004_54ca;
+    const IFF_TUN: libc::c_short = 0x0001;
+    const IFF_NO_PI: libc::c_short = 0x1000;
+
+    let path = CString::new("/dev/net/tun").unwrap();
+    // SAFETY: valid nul-terminated path; no extra varargs required.
+    let raw = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_RDWR | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    assert!(raw >= 0, "open /dev/net/tun failed: {}", std::io::Error::last_os_error());
+    // SAFETY: raw is a newly opened descriptor owned solely by fd.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+
+    // SAFETY: ifreq is plain C data safe to zero-initialize.
+    let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
+    let bytes = name.as_bytes();
+    assert!(bytes.len() < libc::IFNAMSIZ);
+    for (dst, &b) in ifr.ifr_name.iter_mut().zip(bytes) {
+        *dst = b as libc::c_char;
+    }
+    ifr.ifr_ifru.ifru_flags = IFF_TUN | IFF_NO_PI;
+    // SAFETY: fd is live and ifr contains valid device name + flags.
+    let rc = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF, &mut ifr) };
+    assert!(rc >= 0, "TUNSETIFF {name} failed: {}", std::io::Error::last_os_error());
+    fd
+}
+
+#[tokio::test]
+#[ignore = "run inside isolated netns with CAP_NET_ADMIN"]
+async fn inherited_fd_mixed_and_system_stacks_work_without_bind_device() -> Result<()> {
+    use tokio::net::UdpSocket;
+
+    cmd_out("ip", &["link", "set", "lo", "up"]);
+
+    for (idx, stack) in [Stack::Mixed, Stack::System].into_iter().enumerate() {
+        let dev = format!("vpntun{idx}");
+        let fd = open_raw_tun_fd(&dev);
+
+        cmd_out("ip", &["link", "set", &dev, "mtu", "1420", "up"]);
+        cmd_out("ip", &["-4", "addr", "add", "172.19.0.1/30", "dev", &dev]);
+        cmd_out(
+            "ip",
+            &[
+                "-6",
+                "addr",
+                "add",
+                "fdfe:dcba:9876::1/126",
+                "dev",
+                &dev,
+                "nodad",
+            ],
+        );
+        cmd_out("ip", &["-4", "route", "add", "198.51.100.7/32", "dev", &dev]);
+        cmd_out("ip", &["-6", "route", "add", "2001:db8::7/128", "dev", &dev]);
+
+        let handler = Arc::new(EchoHandler::default());
+        let config = Config {
+            // Deliberately bogus name to prove SO_BINDTODEVICE is skipped for inherited fds.
+            device: "nonexistent0".into(),
+            stack,
+            mtu: 1420,
+            addresses: vec!["172.19.0.1/30".into(), "fdfe:dcba:9876::1/126".into()],
+            auto_route: false,
+            auto_redirect: false,
+            strict_route: false,
+            route_exclude_address: Vec::new(),
+            exclude_interface: Vec::new(),
+            exclude_uid: Vec::new(),
+            exclude_uid_range: Vec::new(),
+            ..Config::default()
+        };
+
+        let service = calibox_tun::prepare_fd(fd, config, "vpn-in".into(), handler.clone())?;
+        let task = tokio::spawn(service);
+
+        // IPv4 TCP echo
+        let mut tcp4 = timeout(
+            Duration::from_secs(3),
+            TcpStream::connect("198.51.100.7:443"),
+        )
+        .await??;
+        let payload4 = format!("tcp4-{stack:?}");
+        tcp4.write_all(payload4.as_bytes()).await?;
+        let mut buf4 = vec![0u8; payload4.len()];
+        timeout(Duration::from_secs(3), tcp4.read_exact(&mut buf4)).await??;
+        assert_eq!(buf4, payload4.as_bytes());
+        drop(tcp4);
+
+        // IPv6 TCP echo
+        let mut tcp6 = timeout(
+            Duration::from_secs(3),
+            TcpStream::connect("[2001:db8::7]:443"),
+        )
+        .await??;
+        let payload6 = format!("tcp6-{stack:?}");
+        tcp6.write_all(payload6.as_bytes()).await?;
+        let mut buf6 = vec![0u8; payload6.len()];
+        timeout(Duration::from_secs(3), tcp6.read_exact(&mut buf6)).await??;
+        assert_eq!(buf6, payload6.as_bytes());
+        drop(tcp6);
+
+        // IPv4 UDP echo
+        let udp4 = UdpSocket::bind("0.0.0.0:0").await?;
+        let udp4_payload = format!("udp4-{stack:?}");
+        udp4.send_to(udp4_payload.as_bytes(), "198.51.100.7:53")
+            .await?;
+        let mut ubuf4 = [0u8; 256];
+        let (n, from) = timeout(Duration::from_secs(3), udp4.recv_from(&mut ubuf4)).await??;
+        assert_eq!(from, "198.51.100.7:53".parse()?);
+        assert_eq!(&ubuf4[..n], udp4_payload.as_bytes());
+
+        // IPv6 UDP echo
+        let udp6 = UdpSocket::bind("[::]:0").await?;
+        let udp6_payload = format!("udp6-{stack:?}");
+        udp6.send_to(udp6_payload.as_bytes(), "[2001:db8::7]:53")
+            .await?;
+        let mut ubuf6 = [0u8; 256];
+        let (n, from) = timeout(Duration::from_secs(3), udp6.recv_from(&mut ubuf6)).await??;
+        assert_eq!(from, "[2001:db8::7]:53".parse()?);
+        assert_eq!(&ubuf6[..n], udp6_payload.as_bytes());
+
+        {
+            let flows = handler.flows.lock().unwrap();
+            assert!(
+                flows
+                    .iter()
+                    .any(|f| f.inbound == "vpn-in" && f.host == "198.51.100.7" && f.port == 443),
+                "missing IPv4 TCP flow for {stack:?}: {flows:?}"
+            );
+            assert!(
+                flows
+                    .iter()
+                    .any(|f| f.inbound == "vpn-in" && f.host == "2001:db8::7" && f.port == 443),
+                "missing IPv6 TCP flow for {stack:?}: {flows:?}"
+            );
+            assert!(
+                flows
+                    .iter()
+                    .any(|f| f.inbound == "vpn-in" && f.host == "198.51.100.7" && f.port == 53),
+                "missing IPv4 UDP flow for {stack:?}: {flows:?}"
+            );
+            assert!(
+                flows
+                    .iter()
+                    .any(|f| f.inbound == "vpn-in" && f.host == "2001:db8::7" && f.port == 53),
+                "missing IPv6 UDP flow for {stack:?}: {flows:?}"
+            );
+        }
+
+        task.abort();
+        let _ = task.await;
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "run inside isolated netns with CAP_NET_ADMIN"]
+async fn linux_tun_dns_hijack_forces_lan_port_53_into_tun() -> Result<()> {
+    let _ = calibox_transport::net::set_routing_mark(7001);
+
+    cmd_out("ip", &["link", "set", "lo", "up"]);
+    cmd_out("ip", &["tuntap", "add", "dev", "lan_dns0", "mode", "tun"]);
+    cmd_out("ip", &["link", "set", "lan_dns0", "up"]);
+    cmd_out("ip", &["addr", "add", "172.31.1.2/16", "dev", "lan_dns0"]);
+    cmd_out(
+        "ip",
+        &[
+            "-6",
+            "addr",
+            "add",
+            "fd25:a07c:6a30::2/64",
+            "dev",
+            "lan_dns0",
+            "nodad",
+        ],
+    );
+    cmd_out(
+        "ip",
+        &["route", "add", "default", "via", "172.31.0.1", "dev", "lan_dns0"],
+    );
+    cmd_out(
+        "ip",
+        &[
+            "-6",
+            "route",
+            "add",
+            "default",
+            "via",
+            "fd25:a07c:6a30::1",
+            "dev",
+            "lan_dns0",
+        ],
+    );
+
+    let rules_v4_before = cmd_out("ip", &["-4", "rule", "show"]);
+    let rules_v6_before = cmd_out("ip", &["-6", "rule", "show"]);
+
+    let handler = Arc::new(EchoHandler::default());
+    let config = Config {
+        device: "calibox0".into(),
+        stack: Stack::Smoltcp,
+        mtu: 1420,
+        addresses: vec!["172.19.0.1/24".into(), "fd00:19::1/64".into()],
+        auto_route: true,
+        auto_redirect: false,
+        strict_route: false,
+        routing_mark: 7001,
+        dns_hijack: true,
+        ..Config::default()
+    };
+
+    let service = prepare(config, "tun-in".into(), handler).await?;
+    let task = tokio::spawn(service);
+
+    let rules_v4 = cmd_out("ip", &["-4", "rule", "show"]);
+    let rules_v6 = cmd_out("ip", &["-6", "rule", "show"]);
+    assert!(
+        rules_v4.contains("not from all dport 53 lookup main suppress_prefixlength 0"),
+        "expected IPv4 not dport 53 rule, got:\n{rules_v4}"
+    );
+    assert!(
+        rules_v6.contains("not from all dport 53 lookup main suppress_prefixlength 0"),
+        "expected IPv6 not dport 53 rule, got:\n{rules_v6}"
+    );
+
+    let v4_udp53 = cmd_out(
+        "ip",
+        &["route", "get", "172.31.0.1", "ipproto", "udp", "dport", "53"],
+    );
+    assert!(v4_udp53.contains("dev calibox0"), "got: {v4_udp53}");
+
+    let v4_tcp53 = cmd_out(
+        "ip",
+        &["route", "get", "172.31.0.1", "ipproto", "tcp", "dport", "53"],
+    );
+    assert!(v4_tcp53.contains("dev calibox0"), "got: {v4_tcp53}");
+
+    let v6_udp53 = cmd_out(
+        "ip",
+        &[
+            "-6",
+            "route",
+            "get",
+            "fd25:a07c:6a30::1",
+            "ipproto",
+            "udp",
+            "dport",
+            "53",
+        ],
+    );
+    assert!(v6_udp53.contains("dev calibox0"), "got: {v6_udp53}");
+
+    let v4_lan443 = cmd_out(
+        "ip",
+        &["route", "get", "172.31.0.1", "ipproto", "tcp", "dport", "443"],
+    );
+    assert!(v4_lan443.contains("dev lan_dns0"), "got: {v4_lan443}");
+
+    let v4_marked53 = cmd_out(
+        "ip",
+        &[
+            "route", "get", "172.31.0.1", "ipproto", "udp", "dport", "53", "mark", "7001",
+        ],
+    );
+    assert!(v4_marked53.contains("dev lan_dns0"), "got: {v4_marked53}");
+
+    let v4_lo53 = cmd_out(
+        "ip",
+        &["route", "get", "127.0.0.53", "ipproto", "udp", "dport", "53"],
+    );
+    assert!(v4_lo53.contains("dev lo"), "got: {v4_lo53}");
+
+    task.abort();
+    let _ = task.await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    assert_eq!(cmd_out("ip", &["-4", "rule", "show"]), rules_v4_before);
+    assert_eq!(cmd_out("ip", &["-6", "rule", "show"]), rules_v6_before);
+    cmd_out("ip", &["link", "del", "lan_dns0"]);
+
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "run inside isolated netns with CAP_NET_ADMIN"]
+async fn linux_tun_auto_route_lan_captures_lan_unless_gateway_excluded() -> Result<()> {
+    let _ = calibox_transport::net::set_routing_mark(7001);
+
+    cmd_out("ip", &["link", "set", "lo", "up"]);
+    cmd_out("ip", &["tuntap", "add", "dev", "lan_route0", "mode", "tun"]);
+    cmd_out("ip", &["link", "set", "lan_route0", "up"]);
+    cmd_out("ip", &["addr", "add", "172.31.1.2/16", "dev", "lan_route0"]);
+    cmd_out(
+        "ip",
+        &[
+            "-6",
+            "addr",
+            "add",
+            "fd25:a07c:6a30::2/64",
+            "dev",
+            "lan_route0",
+            "nodad",
+        ],
+    );
+    cmd_out(
+        "ip",
+        &[
+            "route",
+            "add",
+            "default",
+            "via",
+            "172.31.0.1",
+            "dev",
+            "lan_route0",
+        ],
+    );
+    cmd_out(
+        "ip",
+        &[
+            "-6",
+            "route",
+            "add",
+            "default",
+            "via",
+            "fd25:a07c:6a30::1",
+            "dev",
+            "lan_route0",
+        ],
+    );
+
+    let rules_v4_before = cmd_out("ip", &["-4", "rule", "show"]);
+    let rules_v6_before = cmd_out("ip", &["-6", "rule", "show"]);
+    let nft_before = cmd_out("nft", &["list", "tables"]);
+
+    let handler = Arc::new(EchoHandler::default());
+    let config = Config {
+        device: "calibox0".into(),
+        stack: Stack::Smoltcp,
+        mtu: 1420,
+        addresses: vec!["172.19.0.1/24".into(), "fd00:19::1/64".into()],
+        auto_route: true,
+        auto_redirect: true,
+        strict_route: false,
+        auto_route_lan: true,
+        route_exclude_address: vec!["172.31.0.1/32".into(), "fd25:a07c:6a30::1/128".into()],
+        routing_mark: 7001,
+        ..Config::default()
+    };
+
+    let service = prepare(config, "tun-in".into(), handler).await?;
+    let task = tokio::spawn(service);
+
+    let rules_v4 = cmd_out("ip", &["-4", "rule", "show"]);
+    let rules_v6 = cmd_out("ip", &["-6", "rule", "show"]);
+    assert!(
+        !rules_v4.contains("suppress_prefixlength"),
+        "unexpected suppress_prefixlength in IPv4 rules:\n{rules_v4}"
+    );
+    assert!(
+        !rules_v6.contains("suppress_prefixlength"),
+        "unexpected suppress_prefixlength in IPv6 rules:\n{rules_v6}"
+    );
+
+    let v4_lan_host = cmd_out(
+        "ip",
+        &[
+            "route", "get", "172.31.1.10", "ipproto", "tcp", "dport", "443",
+        ],
+    );
+    assert!(v4_lan_host.contains("dev calibox0"), "got: {v4_lan_host}");
+
+    let v6_lan_host = cmd_out(
+        "ip",
+        &[
+            "-6",
+            "route",
+            "get",
+            "fd25:a07c:6a30::10",
+            "ipproto",
+            "tcp",
+            "dport",
+            "443",
+        ],
+    );
+    assert!(v6_lan_host.contains("dev calibox0"), "got: {v6_lan_host}");
+
+    let v4_gw = cmd_out(
+        "ip",
+        &[
+            "route", "get", "172.31.0.1", "ipproto", "tcp", "dport", "443",
+        ],
+    );
+    assert!(v4_gw.contains("dev lan_route0"), "got: {v4_gw}");
+
+    let v6_gw = cmd_out(
+        "ip",
+        &[
+            "-6",
+            "route",
+            "get",
+            "fd25:a07c:6a30::1",
+            "ipproto",
+            "tcp",
+            "dport",
+            "443",
+        ],
+    );
+    assert!(v6_gw.contains("dev lan_route0"), "got: {v6_gw}");
+
+    let nft_rules = cmd_out("nft", &["list", "table", "inet", "calibox_auto_redirect"]);
+    assert!(
+        !nft_rules.contains("172.31.0.0/16"),
+        "unexpected LAN subnet auto-exclusion in nft:\n{nft_rules}"
+    );
+    assert!(
+        !nft_rules.contains("fd25:a07c:6a30::/64"),
+        "unexpected IPv6 LAN subnet auto-exclusion in nft:\n{nft_rules}"
+    );
+    assert!(
+        nft_rules.contains("172.31.0.1"),
+        "missing explicit IPv4 gateway exclusion in nft:\n{nft_rules}"
+    );
+    assert!(
+        nft_rules.contains("fd25:a07c:6a30::1"),
+        "missing explicit IPv6 gateway exclusion in nft:\n{nft_rules}"
+    );
+
+    task.abort();
+    let _ = task.await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    assert_eq!(cmd_out("ip", &["-4", "rule", "show"]), rules_v4_before);
+    assert_eq!(cmd_out("ip", &["-6", "rule", "show"]), rules_v6_before);
+    assert_eq!(cmd_out("nft", &["list", "tables"]), nft_before);
+    cmd_out("ip", &["link", "del", "lan_route0"]);
 
     Ok(())
 }

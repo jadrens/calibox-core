@@ -8,7 +8,7 @@ use std::{
     io,
     pin::Pin,
     sync::Arc,
-    task::{Context, Poll, ready},
+    task::{Context, Poll, Waker, ready},
 };
 
 use quinn::{ReadError, RecvStream, SendStream, WriteError};
@@ -45,6 +45,8 @@ pub struct Stream {
     /// The part of the TCP response read so far, until it is complete.
     head: Option<Vec<u8>>,
     recovery: Option<Recovery>,
+    read_waker: Option<Waker>,
+    write_waker: Option<Waker>,
 }
 
 fn rejected(error: &io::Error) -> bool {
@@ -86,6 +88,8 @@ pub async fn open(session: &Arc<Session>, address: &str) -> anyhow::Result<Opene
         finished: false,
         head: Some(Vec::new()),
         recovery: None,
+        read_waker: None,
+        write_waker: None,
     }))
 }
 
@@ -140,12 +144,33 @@ impl Stream {
         Ok(())
     }
 
-    fn poll_recovery(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_recovery(&mut self, cx: &mut Context<'_>, for_read: bool) -> Poll<io::Result<()>> {
         if let Some(recovery) = &mut self.recovery {
-            let result = ready!(recovery.as_mut().poll(cx));
-            self.recovery = None;
-            (self.send, self.recv) = result?;
-            self.head = Some(Vec::new());
+            match recovery.as_mut().poll(cx) {
+                Poll::Pending => {
+                    if for_read {
+                        self.read_waker = Some(cx.waker().clone());
+                    } else {
+                        self.write_waker = Some(cx.waker().clone());
+                    }
+                    return Poll::Pending;
+                }
+                Poll::Ready(result) => {
+                    self.recovery = None;
+                    let other = if for_read {
+                        self.read_waker = None;
+                        self.write_waker.take()
+                    } else {
+                        self.write_waker = None;
+                        self.read_waker.take()
+                    };
+                    if let Some(waker) = other {
+                        waker.wake();
+                    }
+                    (self.send, self.recv) = result?;
+                    self.head = Some(Vec::new());
+                }
+            }
         }
         Poll::Ready(Ok(()))
     }
@@ -158,7 +183,7 @@ impl AsyncWrite for Stream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         loop {
-            ready!(self.poll_recovery(cx))?;
+            ready!(self.poll_recovery(cx, false))?;
             self.settle();
             match ready!(AsyncWrite::poll_write(Pin::new(&mut self.send), cx, buf)) {
                 Ok(len) => {
@@ -171,13 +196,13 @@ impl AsyncWrite for Stream {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        ready!(self.poll_recovery(cx))?;
+        ready!(self.poll_recovery(cx, false))?;
         Pin::new(&mut self.send).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         loop {
-            ready!(self.poll_recovery(cx))?;
+            ready!(self.poll_recovery(cx, false))?;
             match ready!(Pin::new(&mut self.send).poll_shutdown(cx)) {
                 Ok(()) => {
                     self.finished = true;
@@ -199,7 +224,7 @@ impl AsyncRead for Stream {
             return Poll::Ready(Ok(()));
         }
         loop {
-            ready!(self.poll_recovery(cx))?;
+            ready!(self.poll_recovery(cx, true))?;
             let before = buf.filled().len();
             if let Err(error) = ready!(Pin::new(&mut self.recv).poll_read(cx, buf)) {
                 self.recover(error)?;

@@ -20,6 +20,79 @@ pub fn shutdown_signal() -> Result<impl std::future::Future<Output = ()>> {
     })
 }
 
+/// Pure-Rust systemd `sd_notify` client over `$NOTIFY_SOCKET` (supports filesystem & Linux abstract sockets).
+pub fn sd_notify(state: &str) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::net::UnixDatagram;
+        use std::sync::OnceLock;
+
+        static SOCKET_ADDR: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+        let Some(raw) = SOCKET_ADDR
+            .get_or_init(|| {
+                std::env::var_os("NOTIFY_SOCKET")
+                    .map(|v| v.as_bytes().to_vec())
+                    .filter(|b| !b.is_empty() && matches!(b[0], b'/' | b'@'))
+            })
+            .as_deref()
+        else {
+            return;
+        };
+        let Ok(sock) = UnixDatagram::unbound() else {
+            return;
+        };
+        if raw[0] == b'@' {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                #[cfg(target_os = "android")]
+                use std::os::android::net::SocketAddrExt;
+                #[cfg(target_os = "linux")]
+                use std::os::linux::net::SocketAddrExt;
+                if let Ok(addr) = std::os::unix::net::SocketAddr::from_abstract_name(&raw[1..]) {
+                    let _ = sock.send_to_addr(state.as_bytes(), &addr);
+                }
+            }
+        } else {
+            let path = std::ffi::OsStr::from_bytes(raw);
+            let _ = sock.send_to(state.as_bytes(), path);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = state;
+    }
+}
+
+pub fn notify_ready() {
+    sd_notify("READY=1\nSTATUS=Running\n");
+}
+
+pub fn notify_reloading() {
+    #[cfg(unix)]
+    {
+        // Include MONOTONIC_USEC for full systemd Type=notify / Type=notify-reload compatibility.
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: valid mutable timespec pointer for CLOCK_MONOTONIC.
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+            let usec = (ts.tv_sec as u128) * 1_000_000 + (ts.tv_nsec as u128) / 1_000;
+            sd_notify(&format!(
+                "RELOADING=1\nMONOTONIC_USEC={usec}\nSTATUS=Reloading configuration\n"
+            ));
+            return;
+        }
+    }
+    sd_notify("RELOADING=1\nSTATUS=Reloading configuration\n");
+}
+
+pub fn notify_stopping() {
+    sd_notify("STOPPING=1\nSTATUS=Shutting down\n");
+}
+
 pub trait Platform: Send + Sync {
     fn system_hosts(&self) -> Result<String>;
     fn owner(

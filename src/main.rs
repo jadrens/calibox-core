@@ -1,32 +1,129 @@
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 use tracing_subscriber::{EnvFilter, prelude::*};
-#[tokio::main]
-async fn main() -> Result<()> {
-    tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())),
-        )
-        .with(calibox_webapi::monitor::LogLayer::default())
-        .init();
-    let mut path = PathBuf::from("config.yaml");
+
+fn clean_deleted_exe_path(path: PathBuf) -> PathBuf {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        if let Some(s) = path.to_str()
+            && let Some(stripped) = s.strip_suffix(" (deleted)")
+            && !stripped.is_empty()
+        {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
+fn main() -> Result<()> {
+    if std::env::var_os("RUST_LOG").is_some() {
+        tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())),
+            )
+            .with(calibox_webapi::monitor::LogLayer::default())
+            .init();
+    } else {
+        tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::fmt::layer().with_filter(
+                    tracing_subscriber::filter::filter_fn(|meta| {
+                        calibox_webapi::monitor::allows_tracing_level(meta.level())
+                    }),
+                ),
+            )
+            .with(calibox_webapi::monitor::LogLayer::default())
+            .init();
+    }
+    if calibox::maybe_handle_env_commands()? {
+        return Ok(());
+    }
+    let mut path: Option<PathBuf> = None;
     let mut check = false;
+    let mut workdir: Option<PathBuf> = None;
+    let mut ext_ctl: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "-c" | "--config" => path = args.next().context("missing config path")?.into(),
+            "-c" | "-f" | "--config" => {
+                path = Some(args.next().context("missing config path")?.into());
+            }
             "-t" | "--check" => check = true,
+            "-d" => workdir = Some(args.next().context("missing workdir path")?.into()),
+            "-ext-ctl" => {
+                ext_ctl = Some(
+                    args.next()
+                        .context("missing external controller address")?,
+                )
+            }
             "-h" | "--help" => {
-                println!("{} [-c config.yaml] [--check]", env!("CARGO_PKG_NAME"));
+                println!(
+                    "{} [-c|-f config.yaml] [-d workdir] [-ext-ctl addr] [--check]",
+                    env!("CARGO_PKG_NAME")
+                );
                 return Ok(());
             }
-            "-V" | "--version" => {
+            "-v" | "-V" | "--version" => {
                 println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
             _ => anyhow::bail!("unknown option {arg}"),
         }
     }
-    calibox::run_cli(&path, check).await
+    let initial_cwd = std::env::current_dir()?;
+    let raw_exe = clean_deleted_exe_path(
+        std::env::current_exe().context("failed to resolve current executable")?,
+    );
+    let exe_path = if raw_exe.is_relative() {
+        initial_cwd.join(raw_exe)
+    } else {
+        raw_exe
+    };
+    let data_dir = if let Some(dir) = workdir {
+        if let Some(p) = &mut path
+            && p.is_relative()
+        {
+            *p = initial_cwd.join(&*p);
+        }
+        std::env::set_current_dir(&dir)
+            .with_context(|| format!("failed to chdir to {}", dir.display()))?;
+        Some(std::env::current_dir()?)
+    } else {
+        None
+    };
+    let current_cwd = std::env::current_dir()?;
+    let path = path.unwrap_or_else(|| PathBuf::from("config.yaml"));
+    let abs_config_path = if path.is_relative() {
+        current_cwd.join(&path)
+    } else {
+        path.clone()
+    };
+    let exec_ctx = (!check).then(|| calibox::ExecContext {
+        exe_path,
+        config_path: abs_config_path,
+        data_dir: data_dir.clone(),
+        ext_ctl: ext_ctl.clone(),
+    });
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(if cfg!(debug_assertions) {
+            8 * 1024 * 1024
+        } else {
+            4 * 1024 * 1024
+        })
+        .enable_all()
+        .build()
+        .context("failed to build Tokio runtime")?;
+    let restart = rt.block_on(calibox::run_cli_with_exec(
+        &path,
+        check,
+        data_dir.as_deref(),
+        ext_ctl.as_deref(),
+        exec_ctx,
+    ))?;
+    rt.shutdown_timeout(std::time::Duration::from_secs(2));
+    if let Some(ctx) = restart {
+        calibox::exec_replace(&ctx)?;
+    }
+    Ok(())
 }

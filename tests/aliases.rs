@@ -34,11 +34,19 @@ fn only_canonical_fields_and_protocols_are_accepted() {
         "updates",
         "persist-runtime-config",
         "save-test-history",
+        "enable-persist-runtime-config",
+        "enable-save-test-history",
     ] {
         let mut config = base.clone();
         config[key] = if key == "updates" {
             json!({})
-        } else if matches!(key, "persist-runtime-config" | "save-test-history") {
+        } else if matches!(
+            key,
+            "persist-runtime-config"
+                | "save-test-history"
+                | "enable-persist-runtime-config"
+                | "enable-save-test-history"
+        ) {
             json!(true)
         } else if matches!(
             key,
@@ -60,10 +68,11 @@ fn only_canonical_fields_and_protocols_are_accepted() {
     let mut valid_blocks = base.clone();
     valid_blocks["config"] = json!({
         "mode": "rule",
-        "persist-runtime-config": false,
-        "save-test-history": false
+        "enable-persist-runtime-config": false,
+        "enable-save-test-history": false
     });
     valid_blocks["api"] = json!({
+        "enable": true,
         "listen": "127.0.0.1:19090",
         "secret": "test-secret",
         "ui": "./ui"
@@ -81,4 +90,23 @@ fn only_canonical_fields_and_protocols_are_accepted() {
     assert!(!check(&config));
     config["outbounds"] = json!([{"name":"test","type":"hysteria2","server":"localhost","port":443,"password":dir.path().file_name().unwrap().to_string_lossy()}]);
     assert!(!check(&config));
+
+    // Multi-user-capable inbounds reject single-user fields and single `user:` references.
+    for inbound in [
+        json!({"name":"bad-http","type":"http","listen":"127.0.0.1:34568","auth":{"username":"u","password":"p"}}),
+        json!({"name":"bad-socks","type":"socks5","listen":"127.0.0.1:34568","auth":{"username":"u","password":"p"}}),
+        json!({"name":"bad-mixed","type":"mixed","listen":"127.0.0.1:34568","auth":{"username":"u","password":"p"}}),
+        json!({"name":"bad-http-ref","type":"http","listen":"127.0.0.1:34568","user":"alice"}),
+        json!({"name":"bad-hy2","type":"hy2","listen":"127.0.0.1:34568","password":"p","tls":{"certs":[{"cert-file":"c.pem","key-file":"k.pem"}]}}),
+        json!({"name":"bad-hy2-top-cert","type":"hy2","listen":"127.0.0.1:34568","users":[{"auth":"p"}],"cert":"c.pem","key":"k.pem"}),
+        json!({"name":"bad-hy2-legacy-certs","type":"hy2","listen":"127.0.0.1:34568","users":[{"auth":"p"}],"tls":{"certificates":[{"certificate-file":"c.pem","key-file":"k.pem"}]}}),
+        json!({"name":"bad-vless","type":"vless","listen":"127.0.0.1:34568","uuid":"11111111-1111-1111-1111-111111111111","transport":{"type":"dirtls-reality-vision","config":{"private-key":"k","server-name":"cover.example","splice-secret":"s","target":"127.0.0.1:443"}}}),
+    ] {
+        let cfg = json!({
+            "users":[{"name":"alice","password":"p"}],
+            "inbounds":[inbound],
+            "route":["MATCH,DIRECT"]
+        });
+        assert!(!check(&cfg), "single-user inbound must be rejected: {}", cfg["inbounds"][0]["type"]);
+    }
 }

@@ -5,7 +5,9 @@
 use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey};
 use std::io::{self, Error, ErrorKind};
 
-use super::common::strip_content_type_with_padding;
+use super::common::{
+    CONTENT_TYPE_ALERT, CONTENT_TYPE_HANDSHAKE, strip_content_type_with_padding,
+};
 use super::reality_cipher_suite::CipherSuite;
 
 /// AEAD key for TLS 1.3 encryption/decryption.
@@ -163,7 +165,23 @@ pub fn decrypt_handshake_message(
     let mut plaintext = aead_key.open(ciphertext, iv, seq, &aad)?;
 
     // Strip content type and optional padding (external implementations may pad)
-    let _ = strip_content_type_with_padding(&mut plaintext)?;
+    let content_type = strip_content_type_with_padding(&mut plaintext)?;
+    if content_type == CONTENT_TYPE_ALERT {
+        let desc = plaintext.get(1).copied().unwrap_or(0);
+        return Err(Error::new(
+            ErrorKind::ConnectionAborted,
+            format!("received TLS alert during handshake: {}", desc),
+        ));
+    }
+    if content_type != CONTENT_TYPE_HANDSHAKE {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "unexpected TLS content type during handshake: 0x{:02x}",
+                content_type
+            ),
+        ));
+    }
 
     Ok(plaintext)
 }

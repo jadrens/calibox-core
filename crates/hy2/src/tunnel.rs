@@ -14,6 +14,9 @@ use std::{
 };
 use tokio::{sync::mpsc, task::JoinHandle};
 
+const CHANNEL_CAPACITY: usize = 512;
+const MAX_RECEIVE_BATCH: usize = 32;
+
 #[derive(Debug)]
 pub(super) struct Tunnel {
     remote: SocketAddr,
@@ -24,22 +27,51 @@ pub(super) struct Tunnel {
 
 impl Tunnel {
     pub(super) fn new(remote: SocketAddr, mut association: Association) -> Self {
-        let (tx, mut outgoing) = mpsc::channel(128);
-        let (incoming, rx) = mpsc::channel(128);
-        let worker = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    data = outgoing.recv() => {
-                        let Some(data) = data else {break};
-                        if association.send(data).await.is_err() {break;}
+        let (tx, mut outgoing) = mpsc::channel(CHANNEL_CAPACITY);
+        let (incoming, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let worker = if let Some((mut tx_half, mut rx_half)) = association.try_split() {
+            tokio::spawn(async move {
+                let send_loop = async move {
+                    while let Some(data) = outgoing.recv().await {
+                        if tx_half.send(data).await.is_err() {
+                            break;
+                        }
                     }
-                    data = association.recv() => {
-                        let Ok(data) = data else {break};
-                        if incoming.send(data).await.is_err() {break;}
+                };
+                let recv_loop = async move {
+                    while let Ok(data) = rx_half.recv().await {
+                        match incoming.try_send(data) {
+                            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        }
+                    }
+                };
+                tokio::select! {
+                    _ = send_loop => {}
+                    _ = recv_loop => {}
+                }
+            })
+        } else {
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        data = outgoing.recv() => {
+                            let Some(data) = data else { break };
+                            if association.send(data).await.is_err() {
+                                break;
+                            }
+                        }
+                        data = association.recv() => {
+                            let Ok(data) = data else { break };
+                            match incoming.try_send(data) {
+                                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                                Err(mpsc::error::TrySendError::Closed(_)) => break,
+                            }
+                        }
                     }
                 }
-            }
-        });
+            })
+        };
         Self {
             remote,
             tx,
@@ -109,26 +141,42 @@ impl AsyncUdpSocket for Tunnel {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
+        let limit = bufs.len().min(meta.len());
+        if limit == 0 {
+            return Poll::Ready(Ok(0));
+        }
         let mut rx = self.rx.lock().unwrap();
+        let mut count = 0;
         loop {
-            let packet = ready!(rx.poll_recv(cx)).ok_or_else(closed)?;
+            let packet = if count == 0 {
+                ready!(rx.poll_recv(cx)).ok_or_else(closed)?
+            } else {
+                match rx.try_recv() {
+                    Ok(packet) => packet,
+                    Err(_) => break,
+                }
+            };
             let len = packet.len();
-            if len == 0 || len > bufs[0].len() {
+            if len == 0 || len > bufs[count].len() {
                 continue;
             }
-            bufs[0][..len].copy_from_slice(&packet);
-            meta[0] = RecvMeta {
+            bufs[count][..len].copy_from_slice(&packet);
+            meta[count] = RecvMeta {
                 addr: self.remote,
                 len,
                 stride: len,
                 ..Default::default()
             };
-            return Poll::Ready(Ok(1));
+            count += 1;
+            if count == limit {
+                break;
+            }
         }
+        Poll::Ready(Ok(count))
     }
 
     fn max_receive_batch(&self) -> usize {
-        1
+        MAX_RECEIVE_BATCH
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {

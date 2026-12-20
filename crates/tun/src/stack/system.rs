@@ -2,15 +2,17 @@
 //! original endpoints before passing a stream or datagram into the core.
 use std::{
     future::pending,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
+use ipnet::IpNet;
 use netstack_smoltcp::IpFilters;
 use tokio::{
     net::{TcpListener, TcpSocket, TcpStream, UdpSocket},
+    sync::mpsc,
     task::JoinSet,
     time::interval,
 };
@@ -26,6 +28,48 @@ struct Relay {
     tcp_addr: SocketAddr,
     udp: Option<UdpSocket>,
     udp_addr: Option<SocketAddr>,
+    peer_ip: Option<IpAddr>,
+}
+
+fn synthetic_peer_ip(net: IpNet) -> Option<IpAddr> {
+    match net {
+        IpNet::V4(v4) => match v4.prefix_len() {
+            32 => None,
+            31 => Some(IpAddr::V4(Ipv4Addr::from(u32::from(v4.addr()) ^ 1))),
+            _ => {
+                let network = u32::from(v4.network());
+                let first = network + 1;
+                let second = network + 2;
+                let local = u32::from(v4.addr());
+                Some(IpAddr::V4(Ipv4Addr::from(if local == first {
+                    second
+                } else {
+                    first
+                })))
+            }
+        },
+        IpNet::V6(v6) => match v6.prefix_len() {
+            128 => None,
+            127 => Some(IpAddr::V6(Ipv6Addr::from(u128::from(v6.addr()) ^ 1))),
+            _ => {
+                let network = u128::from(v6.network());
+                let first = network + 1;
+                let second = network + 2;
+                let local = u128::from(v6.addr());
+                Some(IpAddr::V6(Ipv6Addr::from(if local == first {
+                    second
+                } else {
+                    first
+                })))
+            }
+        },
+    }
+}
+
+#[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
+struct UdpKey {
+    endpoints: Endpoints,
+    rewritten_peer: bool,
 }
 
 enum Event {
@@ -35,32 +79,50 @@ enum Event {
 }
 
 impl Relay {
-    async fn bind(config: &Config, ip: IpAddr) -> Result<Self> {
+    async fn bind(config: &Config, net: IpNet, inherited_fd: bool) -> Result<Self> {
+        let ip = net.addr();
         let addr = SocketAddr::new(ip, 0);
-        let device = Some(config.device.as_bytes());
+        let device = (!inherited_fd).then_some(config.device.as_bytes());
         let socket = if ip.is_ipv4() {
             TcpSocket::new_v4()?
         } else {
             TcpSocket::new_v6()?
         };
-        socket.bind_device(device)?;
+        if let Some(dev) = device {
+            socket.bind_device(Some(dev))?;
+        }
         socket.bind(addr)?;
         let tcp = socket.listen(1024)?;
         let tcp_addr = tcp.local_addr()?;
         let udp = if config.stack == Stack::System {
             let socket = UdpSocket::bind(addr).await?;
-            socket.bind_device(device)?;
+            if let Some(dev) = device {
+                socket.bind_device(Some(dev))?;
+            }
             Some(socket)
         } else {
             None
         };
         let udp_addr = udp.as_ref().map(|socket| socket.local_addr()).transpose()?;
-        debug!(%tcp_addr, ?udp_addr, "TUN kernel relay bound");
+        let peer_ip = if inherited_fd {
+            let peer = synthetic_peer_ip(net);
+            if peer.is_none() {
+                tracing::warn!(
+                    %net,
+                    "inherited TUN uses host prefix; kernel relay replies require target routes into the TUN (use /30 or /126 for subnet peer)"
+                );
+            }
+            peer
+        } else {
+            None
+        };
+        debug!(%tcp_addr, ?udp_addr, ?peer_ip, inherited_fd, "TUN kernel relay bound");
         Ok(Self {
             tcp,
             tcp_addr,
             udp,
             udp_addr,
+            peer_ip,
         })
     }
 
@@ -85,6 +147,7 @@ impl Relay {
 fn translate(
     table: &mut Table,
     local: SocketAddr,
+    peer_ip: Option<IpAddr>,
     endpoints: Endpoints,
     create: bool,
 ) -> Option<Endpoints> {
@@ -95,7 +158,7 @@ fn translate(
             target: original.source,
         })
     } else {
-        let peer = table.peer(endpoints, create)?;
+        let peer = table.peer(endpoints, peer_ip, create)?;
         Some(Endpoints {
             source: peer,
             target: local,
@@ -107,14 +170,16 @@ pub(super) async fn run(
     device: impl PacketDevice,
     config: Config,
     dispatcher: Arc<Dispatcher>,
+    inherited_fd: bool,
 ) -> Result<()> {
     let mut v4 = None;
     let mut v6 = None;
-    for ip in config.addresses()? {
+    for net in config.validated_nets()? {
+        let ip = net.addr();
         let family = if ip.is_ipv4() { &mut v4 } else { &mut v6 };
         if family.is_none() {
             *family = Some(
-                Relay::bind(&config, ip)
+                Relay::bind(&config, net, inherited_fd)
                     .await
                     .with_context(|| format!("bind TUN relay on {ip}"))?,
             );
@@ -124,12 +189,18 @@ pub(super) async fn run(
     let mut tcp_map = Table::default();
     let mut udp_map = Table::default();
     let mut tcp = JoinSet::new();
-    // Mixed returns a packet for the TUN. System sends through the UDP socket.
-    let mut udp = calibox_transport::udp::Sessions::<Endpoints>::new(udp_session_limit(
+    let (closed_tx, mut closed_rx) = mpsc::unbounded_channel::<SocketAddr>();
+    let (icmp_tx, mut icmp_rx) = mpsc::channel::<Vec<u8>>(super::MAX_INFLIGHT_ICMP);
+    // Mixed returns a packet for the TUN. System sends through the UDP socket
+    // unless EIM rewrote the reply source to a third-party peer.
+    let mut udp = calibox_transport::udp::Sessions::<UdpKey>::new(udp_session_limit(
         config.max_udp_sessions,
     ));
     if config.endpoint_independent_nat {
-        udp.set_reply_peer(|key, peer| key.target = peer);
+        udp.set_reply_peer(|key, peer| {
+            key.endpoints.target = peer;
+            key.rewritten_peer = true;
+        });
     }
     let mut reassembler = Reassembler::default();
     let mut tick = interval(Duration::from_secs(10));
@@ -155,34 +226,62 @@ pub(super) async fn run(
                 continue;
             }
             result = device.read_packet(&mut buf) => Event::Packet(result.context("read TUN packet")?),
-            Some(result) = tcp.join_next() => {
-                let (peer, failed) = result?;
+            Some(peer) = closed_rx.recv() => {
                 tcp_map.close(peer);
-                if failed { debug!("TUN TCP connection failed"); }
                 continue;
             }
-            (pair, reply) = udp.recv() => {
-                if config.stack == Stack::Mixed || config.endpoint_independent_nat {
-                    if let Ok(packet) = udp_packet(pair.target, pair.source, &reply) {
-                        write_fragmented(&device, packet, mtu).await?;
+            Some(result) = tcp.join_next() => {
+                match result {
+                    Ok(failed) => {
+                        if failed { debug!("TUN TCP connection failed"); }
+                    }
+                    Err(err) => tracing::warn!(%err, "TUN TCP task panicked"),
+                }
+                continue;
+            }
+            (key, reply) = udp.recv() => {
+                let pair = key.endpoints;
+                if config.stack == Stack::Mixed || key.rewritten_peer {
+                    if let Ok(packet) = udp_packet(pair.target, pair.source, &reply)
+                        && let Err(error) = write_fragmented(&device, packet, mtu).await
+                    {
+                        debug!(%error, "TUN UDP reply write failed");
                     }
                 } else if let (Some(peer), Some(socket)) = (
-                    udp_map.peer(pair, false), relay(pair.target).and_then(|r| r.udp.as_ref())
+                    udp_map.peer(pair, None, false), relay(pair.target).and_then(|r| r.udp.as_ref())
                 ) && socket.send_to(&reply, peer).await.is_err() {
                     debug!("TUN UDP reply failed");
                 }
                 continue;
             }
-            result = Relay::receive(v4.as_ref(), &mut buf4) => result?,
-            result = Relay::receive(v6.as_ref(), &mut buf6) => result?,
+            Some(packet) = icmp_rx.recv() => {
+                if let Err(error) = write_fragmented(&device, packet, mtu).await {
+                    debug!(%error, "TUN ICMP reply write failed");
+                }
+                continue;
+            }
+            result = Relay::receive(v4.as_ref(), &mut buf4) => match result {
+                Ok(event) => event,
+                Err(error) => {
+                    debug!(%error, "TUN v4 kernel relay receive failed");
+                    continue;
+                }
+            },
+            result = Relay::receive(v6.as_ref(), &mut buf6) => match result {
+                Ok(event) => event,
+                Err(error) => {
+                    debug!(%error, "TUN v6 kernel relay receive failed");
+                    continue;
+                }
+            },
         };
         match event {
             Event::Packet(n) => {
                 ensure!(n > 0, "TUN device closed");
-                let Some(bytes) = defragment(&buf[..n], &mut reassembler, Instant::now()) else {
+                let Some(bytes) = defragment(&buf[..n], &mut reassembler) else {
                     continue;
                 };
-                let packet = match parse(&bytes, &filters, config.icmp) {
+                let packet = match parse(&bytes, &filters, &config.forward_icmp) {
                     Some(Incoming::Tcp {
                         source,
                         target,
@@ -191,11 +290,28 @@ pub(super) async fn run(
                         let Some(socket) = relay(target) else {
                             continue;
                         };
-                        let opening = segment.syn() && !segment.ack() && dispatcher.tcp_available();
+                        let endpoints = Endpoints { source, target };
+                        let opening = segment.syn() && !segment.ack();
+                        if opening {
+                            if !dispatcher.tcp_available() {
+                                continue;
+                            }
+                            if config.max_tcp_sessions > 0
+                                && !tcp_map.has_opening(endpoints)
+                                && tcp_map.len() >= config.max_tcp_sessions
+                            {
+                                tcp_map.expire(Instant::now());
+                                if tcp_map.len() >= config.max_tcp_sessions {
+                                    dispatcher.report_overflow();
+                                    continue;
+                                }
+                            }
+                        }
                         let Some(pair) = translate(
                             &mut tcp_map,
                             socket.tcp_addr,
-                            Endpoints { source, target },
+                            socket.peer_ip,
+                            endpoints,
                             opening,
                         ) else {
                             continue;
@@ -204,9 +320,18 @@ pub(super) async fn run(
                         header.source_port = pair.source.port();
                         header.destination_port = pair.target.port();
                         let mut packet = Vec::with_capacity(bytes.len());
-                        packet_builder(pair.source, pair.target)?
-                            .tcp_header(header)
-                            .write(&mut packet, segment.payload())?;
+                        match packet_builder(pair.source, pair.target) {
+                            Ok(builder) => {
+                                if let Err(error) = builder.tcp_header(header).write(&mut packet, segment.payload()) {
+                                    debug!(%error, "TUN TCP packet build failed");
+                                    continue;
+                                }
+                            }
+                            Err(error) => {
+                                debug!(%error, "TUN TCP packet endpoint mismatch");
+                                continue;
+                            }
+                        }
                         packet
                     }
                     Some(Incoming::Udp {
@@ -214,7 +339,16 @@ pub(super) async fn run(
                         target,
                         data,
                     }) if config.stack == Stack::Mixed => {
-                        dispatcher.udp(&mut udp, source, target, data.to_vec());
+                        dispatcher.udp_with_key(
+                            &mut udp,
+                            UdpKey {
+                                endpoints: Endpoints { source, target },
+                                rewritten_peer: false,
+                            },
+                            source,
+                            target,
+                            data.to_vec(),
+                        );
                         continue;
                     }
                     Some(Incoming::Udp {
@@ -222,20 +356,54 @@ pub(super) async fn run(
                         target,
                         data,
                     }) => {
-                        let Some(local) = relay(target).and_then(|r| r.udp_addr) else {
+                        let Some(relay_entry) = relay(target) else {
                             continue;
                         };
-                        let Some(pair) =
-                            translate(&mut udp_map, local, Endpoints { source, target }, true)
-                        else {
+                        let Some(local) = relay_entry.udp_addr else {
                             continue;
                         };
-                        udp_packet(pair.source, pair.target, data)?
+                        let Some(pair) = translate(
+                            &mut udp_map,
+                            local,
+                            relay_entry.peer_ip,
+                            Endpoints { source, target },
+                            true,
+                        ) else {
+                            continue;
+                        };
+                        match udp_packet(pair.source, pair.target, data) {
+                            Ok(pkt) => pkt,
+                            Err(error) => {
+                                debug!(%error, "TUN UDP packet build failed");
+                                continue;
+                            }
+                        }
                     }
-                    Some(Incoming::Icmp { reply }) => reply,
+                    Some(Incoming::IcmpLocal { reply }) => reply,
+                    Some(Incoming::IcmpForward {
+                        source,
+                        target,
+                        id,
+                        seq,
+                        data,
+                        mode,
+                    }) => {
+                        dispatcher.icmp_forward(
+                            &icmp_tx,
+                            source,
+                            target,
+                            id,
+                            seq,
+                            data.to_vec(),
+                            mode,
+                        );
+                        continue;
+                    }
                     None => continue,
                 };
-                write_fragmented(&device, packet, mtu).await?;
+                if let Err(error) = write_fragmented(&device, packet, mtu).await {
+                    debug!(%error, "TUN packet write failed");
+                }
             }
             Event::Accept(stream, peer) => {
                 let Some(slot) = dispatcher.reserve_tcp() else {
@@ -245,16 +413,162 @@ pub(super) async fn run(
                     continue;
                 };
                 let dispatcher = dispatcher.clone();
+                let guard = TcpSlotGuard {
+                    peer,
+                    closed_tx: closed_tx.clone(),
+                };
                 tcp.spawn(async move {
-                    let result = dispatcher.tcp(slot, stream, pair.source, pair.target).await;
-                    (peer, result.is_err())
+                    let _guard = guard;
+                    let result = dispatcher.tcp_direct(slot, stream, pair.source, pair.target).await;
+                    result.is_err()
                 });
             }
             Event::Datagram(peer, data) => {
                 if let Some(pair) = udp_map.original(peer) {
-                    dispatcher.udp(&mut udp, pair.source, pair.target, data);
+                    dispatcher.udp_with_key(
+                        &mut udp,
+                        UdpKey {
+                            endpoints: pair,
+                            rewritten_peer: false,
+                        },
+                        pair.source,
+                        pair.target,
+                        data,
+                    );
                 }
             }
         }
+    }
+}
+
+struct TcpSlotGuard {
+    peer: SocketAddr,
+    closed_tx: mpsc::UnboundedSender<SocketAddr>,
+}
+
+impl Drop for TcpSlotGuard {
+    fn drop(&mut self) {
+        let _ = self.closed_tx.send(self.peer);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn panicked_tcp_task_still_closes_nat_slot() {
+        let mut table = Table::default();
+        let endpoints = Endpoints {
+            source: "172.19.0.1:41000".parse().unwrap(),
+            target: "198.18.0.1:443".parse().unwrap(),
+        };
+        let local = "172.19.0.1:50000".parse().unwrap();
+        let mapped = translate(&mut table, local, None, endpoints, true).unwrap();
+        let peer = mapped.source;
+        assert!(table.accept(peer).is_some());
+
+        let (closed_tx, mut closed_rx) = mpsc::unbounded_channel();
+        let handle = tokio::spawn(async move {
+            let _guard = TcpSlotGuard { peer, closed_tx };
+            panic!("simulated tcp task panic");
+        });
+        assert!(handle.await.is_err());
+        let closed_peer = closed_rx.recv().await.unwrap();
+        assert_eq!(closed_peer, peer);
+        table.close(closed_peer);
+        // After closing, an immediate idle expiry removes the slot cleanly.
+        table.expire(Instant::now() + Duration::from_secs(120));
+        assert!(table.accept(peer).is_none());
+    }
+
+    #[test]
+    fn synthetic_peer_ip_selects_on_link_peer_for_subnets() {
+        let case = |cidr: &str| synthetic_peer_ip(cidr.parse().unwrap());
+        assert_eq!(case("172.19.0.1/30"), Some("172.19.0.2".parse().unwrap()));
+        assert_eq!(case("172.19.0.2/30"), Some("172.19.0.1".parse().unwrap()));
+        assert_eq!(case("172.19.0.0/31"), Some("172.19.0.1".parse().unwrap()));
+        assert_eq!(case("172.19.0.1/31"), Some("172.19.0.0".parse().unwrap()));
+        assert_eq!(case("172.19.0.10/24"), Some("172.19.0.1".parse().unwrap()));
+        assert_eq!(case("172.19.0.1/24"), Some("172.19.0.2".parse().unwrap()));
+        assert_eq!(case("172.19.0.1/32"), None);
+
+        assert_eq!(
+            case("fdfe:dcba:9876::1/126"),
+            Some("fdfe:dcba:9876::2".parse().unwrap())
+        );
+        assert_eq!(
+            case("fdfe:dcba:9876::2/126"),
+            Some("fdfe:dcba:9876::1".parse().unwrap())
+        );
+        assert_eq!(
+            case("fdfe:dcba:9876::0/127"),
+            Some("fdfe:dcba:9876::1".parse().unwrap())
+        );
+        assert_eq!(
+            case("fdfe:dcba:9876::1/127"),
+            Some("fdfe:dcba:9876::0".parse().unwrap())
+        );
+        assert_eq!(
+            case("fdfe:dcba:9876::10/64"),
+            Some("fdfe:dcba:9876::1".parse().unwrap())
+        );
+        assert_eq!(
+            case("fdfe:dcba:9876::1/64"),
+            Some("fdfe:dcba:9876::2".parse().unwrap())
+        );
+        assert_eq!(case("fdfe:dcba:9876::1/128"), None);
+    }
+
+    #[test]
+    fn translate_with_fixed_peer_ip_round_trips_including_peer_dns() {
+        let mut table = Table::default();
+        let local: SocketAddr = "172.19.0.1:50000".parse().unwrap();
+        let peer_ip: IpAddr = "172.19.0.2".parse().unwrap();
+
+        let dns_flow = Endpoints {
+            source: "172.19.0.1:41000".parse().unwrap(),
+            target: "172.19.0.2:53".parse().unwrap(),
+        };
+        let https_flow = Endpoints {
+            source: "172.19.0.1:41001".parse().unwrap(),
+            target: "1.1.1.1:443".parse().unwrap(),
+        };
+
+        let out_dns = translate(&mut table, local, Some(peer_ip), dns_flow, true).unwrap();
+        let out_https = translate(&mut table, local, Some(peer_ip), https_flow, true).unwrap();
+        assert_eq!(out_dns.source.ip(), peer_ip);
+        assert_eq!(out_dns.target, local);
+        assert_eq!(out_https.source.ip(), peer_ip);
+        assert_eq!(out_https.target, local);
+        assert_ne!(out_dns.source.port(), out_https.source.port());
+
+        let reply_dns = translate(
+            &mut table,
+            local,
+            Some(peer_ip),
+            Endpoints {
+                source: local,
+                target: out_dns.source,
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(reply_dns.source, dns_flow.target);
+        assert_eq!(reply_dns.target, dns_flow.source);
+
+        let reply_https = translate(
+            &mut table,
+            local,
+            Some(peer_ip),
+            Endpoints {
+                source: local,
+                target: out_https.source,
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(reply_https.source, https_flow.target);
+        assert_eq!(reply_https.target, https_flow.source);
     }
 }

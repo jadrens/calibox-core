@@ -27,10 +27,16 @@ impl Outbound {
 
 ```json
 {
-  "password": "<由调用方填入>",
-  "cert": "/etc/calibox-core/fullchain.pem",
-  "key": "/etc/calibox-core/key.pem",
-  "udp": true
+  "users": [{"auth": "<由调用方填入>"}],
+  "tls": {
+    "certs": [
+      {
+        "cert-file": "/etc/calibox-core/fullchain.pem",
+        "key-file": "/etc/calibox-core/key.pem"
+      }
+    ]
+  },
+  "enable-udp": true
 }
 ```
 
@@ -42,57 +48,62 @@ impl Outbound {
   "port": 443,
   "sni": "proxy.example.org",
   "password": "<由调用方填入>",
-  "udp": true
+  "enable-udp": true
 }
 ```
 
 | 字段 | 类型 | 含义 |
 | --- | --- | --- |
-| 两端 `password` | 字符串，单用户必填 | 单个认证值。长度 1–4096 字节，须可用作 HTTP 头且无首尾空白。占位符由调用方替换。 |
-| 两端 `udp` | 布尔，默认 true | 两端开启且 QUIC 支持 DATAGRAM 时可用 |
-| 入站 `cert` | 路径，文件模式必填 | PEM 证书链，叶证书在前 |
-| 入站 `key` | 路径，文件模式必填 | 对应的未加密 PEM 私钥 |
+| 入站 `users` | 非空对象数组，必填 | 每项为 `{"auth": "<由调用方填入>"}`，同一入站内的认证值不得重复 |
+| 出站 `password` | 字符串，必填 | 单个认证值。长度 1–4096 字节，须可用作 HTTP 头且无首尾空白。占位符由调用方替换。 |
+| 两端 `enable-udp` | 布尔，默认 true | 两端开启且 QUIC 支持 DATAGRAM 时可用 |
+| 入站 `tls.certs` | 非空对象数组，必填 | 每项支持 `cert-file`/`key-file` 或内联 `cert`/`key`，并可选 `server-names` 覆盖自动解析的证书 DNS SAN/CN；支持多证书按 SNI 选择 |
+| 入站 `tls.alpn` | 字符串数组，可选 | 自定义服务端 ALPN 协议列表，默认 `["h3"]`；设置时列表与各元素均不得为空 |
+| 入站 `tls.client-ca-file`、`tls.client-ca` | 路径 / PEM 字符串数组，可选 | 启用 mTLS 客户端证书校验的 CA 证书来源（PEM 文件或内联 PEM 行），两者互斥 |
 | 出站 `server` | 字符串，必填 | 代理域名或无方括号 IP |
 | 出站 `port` | u16，必填 | 代理 UDP 端口，1–65535 |
 | 出站 `sni` | 字符串，默认等于 server | TLS 校验名称 |
 | 出站 `ca` | 路径，可选 | PEM 信任证书集合，设置时替换内置 webpki-roots，适合私有 CA 或自签证书 |
-| 出站 `skip-cert-verify` | 布尔，默认 false | 为 true 时不校验证书链和域名，仍校验握手签名。不能与 `ca` 同时设置，构造时输出一条警告 |
-| 出站 `pin-sha256` | 字符串，可选 | 叶证书 DER 的 SHA-256，64 位十六进制，可带冒号。在原有校验之外附加，与 `skip-cert-verify` 同用时只认指纹 |
-| 两端 `obfs` | 对象，可选 | `{"type": "salamander", "password": "<由调用方填入>"}`，口令 4–4096 字节，两端必须一致 |
+| 出站 `alpn` | 字符串数组，可选 | 自定义客户端 ALPN 协议列表，默认 `["h3"]`；设置时列表与各元素均不得为空 |
+| 出站 `client-cert-file`、`client-key-file`、`client-cert`、`client-key` | 路径 / PEM 字符串数组，可选 | 出站 mTLS 客户端证书与私钥；不启用时四项均不填，启用时证书（file/内联二选一）与私钥（file/内联二选一）必须成对提供 |
+| 出站 `ech-config` | 字符串，可选 | Base64 编码的 TLS ECHConfigList（允许包含空白字符）；启用时自动关闭 Chrome Parrot 以避免 GREASE ECH 与真实 ECH 冲突 |
+| 出站 `disable-cert-verify` | 布尔，默认 false | 为 true 时不校验证书链和域名，仍校验握手签名。不能与 `ca` 同时设置，构造时输出一条警告 |
+| 出站 `pin-sha256` | 字符串，可选 | 叶证书 DER 的 SHA-256，64 位十六进制，可带冒号。在原有校验之外附加，与 `disable-cert-verify` 同用时只认指纹 |
+| 两端 `security` | 对象，可选（默认 `{"type": "none"}`） | 通过 `type` 从结构上统一混淆与伪装：`none`（无额外处理）、`obfs`（两端可用，`config` 为 `{"type": "salamander", "password": "<由调用方填入>", "max-packet-size": 1452}`，口令 4–4096 字节，`max-packet-size` 可选 1208–65507，限制加密后 UDP 负载并收敛 QUIC MTU 上限）或 `masque`（仅入站，`config` 省略时默认 `404`） |
 | 出站 `ports` | 字符串，可选 | 跳跃端口集合，如 `20000-20100,443`。设置后只向集合内端口发包，`port` 仍必填，作为 QUIC 逻辑对端端口 |
 | 出站 `hop-interval` | 秒，默认 30 | 换端口间隔，至少 5，要求同时设置 `ports` |
 | 入站 `hop-ports` | 字符串，可选 | 在 `listen` 的地址上额外监听这些 UDP 端口，最多 256 个 |
 
 ## 入站和 QUIC 参数
 
-`version` 省略或为 2。入站可用非空 `users` 数组代替 `password`，每项填写 `auth`，认证值必须唯一。`udp-idle-timeout` 控制入站 UDP 会话，0 或省略使用 60 秒，显式值为 2–600 秒。出站复用 QUIC 连接，UDP 支持 Fullcone：出站通过 `Datagram::reply_peer()` 保留服务端回包中的真实来源地址（按地址族校验，域名目标返回 `None` 以保留 Fake-IP 映射）；同一本地端点（入站名、账号、来源地址相同）发往数字 IP 目标的流共用一个 HY2 `session`，在服务端保持同一外部映射，第三方来包交给同族最小目标的流；域名目标，以及同一端点到同一目标的重复流，各用独立会话。入站按 HY2 `session` 复用 `Handler::udp_endpoint` 共享 Fullcone 套接字，支持同会话向多目标发包并回传第三方来包。直拨时通过 `calibox_transport::net::resolve_host` 使用当前引擎注入的独立解析器（优先 `dns.proxy-server-nameserver`，未设时回退 `dns.nameserver` / `dns.default-nameserver` / 系统解析器），避免 TUN 模式下 DNS 回环。
+入站仅支持非空 `users` 数组，每项填写 `auth`，认证值必须唯一。`udp-idle-timeout` 控制入站 UDP 会话，0 或省略使用 60 秒，显式值为 2–600 秒。出站复用 QUIC 连接，UDP 支持 Fullcone：出站通过 `Datagram::reply_peer()` 保留服务端回包中的真实来源地址（按地址族校验，域名目标返回 `None` 以保留 Fake-IP 映射）；同一本地端点（入站名、账号、来源地址相同）发往数字 IP 目标的流共用一个 HY2 `session`，在服务端保持同一外部映射，第三方来包交给同族最小目标的流；域名目标，以及同一端点到同一目标的重复流，各用独立会话。入站按 HY2 `session` 复用 `Handler::udp_endpoint` 共享 Fullcone 套接字，支持同会话向多目标发包并回传第三方来包。直拨时通过 `calibox_transport::net::resolve_host` 使用当前引擎注入的独立解析器（优先 `dns.proxy-ns`，未设时回退 `dns.ns` / `dns.core-ns` / 系统解析器），避免 TUN 模式下 DNS 回环。
 
-入站也可使用 `tls.certificates`，目前接受一组证书与私钥。`certificate-file` 和 `key-file` 指向 PEM 文件，`certificate` 和 `key` 各自接受 PEM 文本行数组。每项材料只选一种来源。
+入站必须通过 `tls.certs` 提供一组或多组证书与私钥（不支持顶层 `cert`、`key`）。`cert-file` 和 `key-file` 指向 PEM 文件，`cert` 和 `key` 各自接受 PEM 文本行数组，每项材料只选一种来源。配置多组证书时支持按客户端 SNI 自动选择证书：可显式填写 `server-names`（支持精确域名和单层通配符如 `*.example.org`），省略时自动从叶证书提取 DNS SAN（无 DNS SAN 时回退读取 Subject CN）；匹配优先级为精确域名 > 单层通配符 > 默认回落第一组证书，同一入站内各证书绑定的域名模式不能重复。
 
-## 伪装
+## 伪装（`security.type: masque`）
 
-未认证的 HTTP/3 请求默认返回 404。`masquerade.type` 可选 `404`、`string`、`file` 或 `proxy`。`string` 需要 `content`，可设置 `headers` 和 `status-code`（200–599，保留认证成功码 233）。
+入站通过 `security.type: masque` 应答未认证的 HTTP/3 请求（与 `security.type: obfs` 通过 `security.type` 互斥）；未设置 `security` 或设 `security.type: none` 时未认证请求默认返回 404。`security.config.type` 可选 `404`、`string`、`file` 或 `proxy`（省略 `config` 时默认 `404`）。`string` 需要 `content`，可设置 `headers` 和 `status-code`（200–599，保留认证成功码 233）。
 
 `file` 将静态目录提供给未认证请求（支持 `GET`/`HEAD`、目录默认 `index.html`、常见扩展名 `Content-Type`，并阻止 `..`、编码穿越及越界软链接）。
 
 ```json
-{"masquerade": {"type": "file", "dir": "/var/www/site"}}
+{"security": {"type": "masque", "config": {"type": "file", "dir": "/var/www/site"}}}
 ```
 
 `proxy` 把请求反向代理到 HTTP/1.1 源站，例如现网的 nginx。
 
 ```json
-{"masquerade": {"type": "proxy", "url": "http://127.0.0.1:1444"}}
+{"security": {"type": "masque", "config": {"type": "proxy", "url": "http://127.0.0.1:1444"}}}
 ```
 
 | `proxy` 子项 | 取值和作用 |
 | --- | --- |
 | `url` | 必填。`http://`、`https://`，或 Unix 套接字 `unix:/run/site.sock`（也可直接写绝对路径）。可带路径前缀，不接受查询串和用户信息 |
-| `rewrite-host` | 默认 false，源站收到客户端原始 Host。true 时改为 `url` 的主机 |
-| `x-forwarded` | 默认 false。true 时写入 `X-Forwarded-For`、`X-Forwarded-Proto: https` 和 `X-Forwarded-Host` |
-| `insecure` | 默认 false，仅 `https://` 可用，true 时不校验源站证书 |
+| `enable-rewrite-host` | 默认 false，源站收到客户端原始 Host。true 时改为 `url` 的主机 |
+| `enable-x-forwarded` | 默认 false。true 时写入 `X-Forwarded-For`、`X-Forwarded-Proto: https` 和 `X-Forwarded-Host` |
+| `disable-cert-verify` | 默认 false，仅 `https://` 可用，true 时不校验源站证书 |
 
-行为与 Go `httputil.ReverseProxy` 的 Rewrite 模式一致。客户端自带的 `Forwarded` 和 `X-Forwarded-*` 一律丢弃，逐跳头不转发，请求体和响应体流式转发。源站不可达返回 502。普通 HTTP/1.1 源站连接按池复用（空闲保留 30 秒，最多 16 条），支持 `Upgrade: websocket` 双向升级转发。同一 QUIC 连接最多并行 32 个伪装请求。未认证连接 10 秒内没有在途请求即关闭。响应头已发出后源站出错会重置该流。
+行为与 Go `httputil.ReverseProxy` 的 Rewrite 模式一致。客户端自带的 `Forwarded` 和 `X-Forwarded-*` 一律丢弃，逐跳头不转发（携带 `Upgrade` 头的请求按 RFC 9114 §4.2 以 `H3_MESSAGE_ERROR` 拒绝），请求体和响应体流式转发。源站不可达返回 502。普通 HTTP/1.1 源站连接按池复用（空闲保留 30 秒，最多 16 条）。同一 QUIC 连接最多并行 32 个伪装请求。未认证连接 10 秒内没有在途请求即关闭。响应头已发出后源站出错会重置该流。
 
 ## 0-RTT
 
@@ -104,16 +115,17 @@ impl Outbound {
 
 | `quic` 子项 | 取值和作用 |
 | --- | --- |
-| `congestion` | 默认 `cubic`，也可选 `reno`、`bbr`、`brutal` 和 `force-brutal` |
-| `brutal-up`、`brutal-down` | 仅两种 Brutal 模式接受，分别为发送速率和接收通告。每个配置值至少 65536 B/s。详见[带宽协商](../../docs/configuration.md#hy2-brutal) |
-| `brutal-disable-loss-compensation` | 仅两种 Brutal 模式接受，默认 false，设为 true 固定发包目标 |
-| `bbr-profile` | 要求 `congestion: bbr`，默认 `standard`，另可选 `aggressive` 和 `conservative` |
+| `congestion` | 默认 `bbr`，也可选 `cubic`、`reno`、`brutal` 和 `force-brutal` |
+| `brutal` | 仅两种 Brutal 模式接受；子字段 `up`、`down` 分别为发送速率和接收通告（每项至少 65536 B/s），`disable-loss-compensation` 默认 `false`，设为 `true` 固定发包目标。详见[带宽协商](../../docs/configuration.md#hy2-brutal) |
+| `bbr-profile` | 要求 `congestion: bbr`（含省略时默认），默认 `standard`，另可选 `aggressive` 和 `conservative` |
 | `init-stream-receive-window`、`max-stream-receive-window` | 单流接收窗口，非零值至少 16384 字节，初始值不得大于最大值。握手通告初始值，握手后改用最大值，只设一项时两者相同 |
 | `init-connection-receive-window`、`max-connection-receive-window` | 连接接收窗口，规则同上 |
 | `max-idle-timeout`、`keep-alive-period` | 非零时分别为 4–120 秒、2–60 秒，客户端保活默认 10 秒 |
 | `max-incoming-streams` | 非零时允许 8 至 2³⁰ 条双向流 |
+| `cwnd` | 非零时指定初始拥塞窗口（单位：包，范围 4–20000，按 `udp-mtu` 或 1200 字节折算），不可与 `brutal`/`force-brutal` 同时使用 |
+| `udp-mtu` | 非零时指定 QUIC 初始及路径探测上限 MTU（范围 1200–1452；启用 Salamander 时上限为 `min(security.config.max-packet-size, 1452) - 8`），优先级高于 Chrome Parrot 默认初始包长 |
 | `disable-path-mtu-discovery`、`disable-gso` | 分别关闭路径 MTU 探测和分段卸载 |
-| `disable-chrome-parrot` | 客户端默认 `false`，`true` 或开启 `enable-zero-rtt` 时使用普通 QUIC。入站不接受显式 `false` |
+| `disable-chrome-parrot` | 客户端默认 `false`，`true`、开启 `enable-zero-rtt` 或配置 `ech-config` 时使用普通 QUIC。入站不接受显式 `false` |
 
 本模块固定使用 Rust 的 xray-quinn、xray-h3 与 shaped-rustls 分支。[源码授权](THIRD-PARTY.md)覆盖本地适配的 BBR 和 ClientHello。Chrome Parrot 对 TLS 1.3 ClientHello、QUIC 参数、Initial 分片与填充生效。客户端启用时握手固定通告单流 6 MiB、连接 15 MiB、最大空闲 30 秒、双向流 100、单向流 103、Initial 1250 字节。配置的窗口和 `max-incoming-streams` 在握手完成后生效，可与 Chrome Parrot 并存。已通告的额度不能收回，所以小于 6 MiB 的单流窗口要等该流读完初始额度后才起作用。`max-idle-timeout` 属于握手指纹，启用 Chrome Parrot 时固定为 30 秒，配置了其他值或 `keep-alive-period >= 30` 会在构造时输出警告。TLS 扩展由 Rust 随机洗牌，未逐字节复现同一随机种子的 Go 输出。
 
@@ -130,6 +142,6 @@ Salamander 与官方实现一致，每个 UDP 包为 8 字节随机盐加上载�
 ## 尚未实现
 
 - 0-RTT 票据跨进程持久化，以及握手已确认连接上的 TCP fast open。
-- finalmask 的其他伪装和完整 TLS 选项（ECH、客户端证书 mTLS、自定义 ALPN）。
+- finalmask 的其他伪装。
 
 未知字段由 `--check` 拒绝。认证请求和应答带 `Hysteria-Padding`，TCP 请求和应答带随机填充，长度范围与 reference 相同。回环测试在 `tests/loopback.rs` 和 `tests/protocol.rs`，协议测试见[调试日志](../../docs/debug-log.md)。

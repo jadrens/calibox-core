@@ -1,7 +1,7 @@
 //! HY2 rate negotiation. Each Quinn connection owns its own negotiated rate.
 use anyhow::{Result, ensure};
 use http::HeaderMap;
-use quinn::congestion::{BbrConfig, Controller, ControllerFactory, ControllerMetrics};
+use quinn::congestion::{Controller, ControllerFactory, ControllerMetrics};
 use quinn_proto::RttEstimator;
 use std::{
     any::Any,
@@ -73,9 +73,14 @@ impl Policy {
 
 impl ControllerFactory for Policy {
     fn build(self: Arc<Self>, now: Instant, mtu: u16) -> Box<dyn Controller> {
+        let initial_rate = if self.force { self.up } else { 0 };
         Box::new(Brutal {
-            rate: Arc::new(AtomicU64::new(0)),
-            fallback: Arc::new(BbrConfig::default()).build(now, mtu),
+            rate: Arc::new(AtomicU64::new(initial_rate)),
+            fallback: Arc::new(crate::congestion::ProfileFactory(
+                crate::congestion::BbrProfile::Standard,
+                None,
+            ))
+            .build(now, mtu),
             mtu: mtu.into(),
             rtt: Duration::ZERO,
             samples: self.compensate.then(|| Samples::new(now)),
@@ -130,7 +135,8 @@ impl Samples {
         self.factor = if total < 50 {
             1.0
         } else {
-            (total as f64 / delivered as f64).min(1.25)
+            // Compensate up to 60% packet loss (1 / (1 - 0.60) = 2.5x).
+            (total as f64 / delivered as f64).min(2.5)
         };
     }
 }
@@ -165,6 +171,18 @@ impl Controller for Brutal {
         self.fallback
             .on_sent_with_in_flight(now, bytes, number, flight, limited)
     }
+    fn on_sent_not_ack_eliciting(
+        &mut self,
+        now: Instant,
+        bytes: u64,
+        packet_number: u64,
+        in_flight: u64,
+    ) {
+        if self.active_rate().is_none() {
+            self.fallback
+                .on_sent_not_ack_eliciting(now, bytes, packet_number, in_flight);
+        }
+    }
     fn on_rtt_sample(&mut self, now: Instant, rtt: Duration, limited: bool) {
         if self.active_rate().is_none() {
             self.fallback.on_rtt_sample(now, rtt, limited);
@@ -198,6 +216,20 @@ impl Controller for Brutal {
         } else if let Some(samples) = &mut self.samples {
             samples.record(now, 0, packets);
         }
+    }
+    fn on_packet_lost_with_token(&mut self, now: Instant, bytes: u64, token: u64) {
+        if self.active_rate().is_none() {
+            self.fallback.on_packet_lost_with_token(now, bytes, token);
+        }
+    }
+    fn on_mtu_probe_lost_with_token(&mut self, now: Instant, bytes: u64, token: u64) {
+        if self.active_rate().is_none() {
+            self.fallback
+                .on_mtu_probe_lost_with_token(now, bytes, token);
+        }
+    }
+    fn on_congestion_event_end(&mut self, now: Instant, prior_in_flight: u64) {
+        self.fallback.on_congestion_event_end(now, prior_in_flight);
     }
     fn on_congestion_event(&mut self, now: Instant, sent: Instant, persistent: bool, lost: u64) {
         if self.active_rate().is_none() {
@@ -298,6 +330,12 @@ mod tests {
             .rate(0),
             500000
         );
+        let forced = Arc::new(Policy {
+            force: true,
+            ..*policy
+        })
+        .build(now, 1200);
+        assert_eq!(forced.pacing_rate(), Some(500000));
     }
     #[test]
     fn compensation_is_bounded_and_expires() {
@@ -305,8 +343,12 @@ mod tests {
         let mut samples = Samples::new(start);
         samples.record(start, 20, 29);
         assert_eq!(samples.factor, 1.0);
+        // 60% loss (20 acked / 50 total) -> 2.5x compensation.
         samples.record(start, 0, 1);
-        assert_eq!(samples.factor, 1.25);
+        assert_eq!(samples.factor, 2.5);
+        // >60% loss remains capped at 2.5x.
+        samples.record(start, 0, 20);
+        assert_eq!(samples.factor, 2.5);
         samples.record(start + Duration::from_secs(5), 1, 0);
         assert_eq!(samples.factor, 1.0);
     }

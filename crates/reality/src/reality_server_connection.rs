@@ -13,8 +13,8 @@ use subtle::ConstantTimeEq;
 use super::common::{
     ALERT_DESC_CLOSE_NOTIFY, ALERT_LEVEL_WARNING, CIPHERTEXT_READ_BUF_CAPACITY, CONTENT_TYPE_ALERT,
     CONTENT_TYPE_APPLICATION_DATA, CONTENT_TYPE_CHANGE_CIPHER_SPEC, CONTENT_TYPE_HANDSHAKE,
-    HANDSHAKE_TYPE_FINISHED, PLAINTEXT_READ_BUF_CAPACITY, TLS_MAX_RECORD_SIZE,
-    TLS_RECORD_HEADER_SIZE,
+    HANDSHAKE_TYPE_FINISHED, MAX_TLS_CIPHERTEXT_LEN, PLAINTEXT_READ_BUF_CAPACITY,
+    TLS_MAX_RECORD_SIZE, TLS_RECORD_HEADER_SIZE,
 };
 use super::reality_aead::{AeadKey, decrypt_handshake_message};
 use super::reality_auth::{decrypt_session_id, derive_auth_key, perform_ecdh};
@@ -165,9 +165,17 @@ impl RealityServerConnection {
         if self.ciphertext_read_buf.remaining_capacity() < TLS_MAX_RECORD_SIZE {
             self.ciphertext_read_buf.compact();
         }
+        let avail = self.ciphertext_read_buf.remaining_capacity();
+        if avail == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "TLS ciphertext buffer full",
+            ));
+        }
 
         // Read into pre-allocated buffer
-        let n = rd.read(&mut self.tls_read_buffer[..])?;
+        let to_read = self.tls_read_buffer.len().min(avail);
+        let n = rd.read(&mut self.tls_read_buffer[..to_read])?;
         if n > 0 {
             self.ciphertext_read_buf
                 .extend_from_slice(&self.tls_read_buffer[..n]);
@@ -420,14 +428,13 @@ impl RealityServerConnection {
                 .as_secs();
 
             let time_diff_secs = now.abs_diff(client_timestamp);
-            let max_diff_secs = max_diff_ms / 1000;
 
-            if time_diff_secs > max_diff_secs {
+            if time_diff_secs.saturating_mul(1000) > max_diff_ms {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     format!(
-                        "Timestamp difference {} seconds exceeds maximum {} seconds",
-                        time_diff_secs, max_diff_secs
+                        "Timestamp difference {} seconds exceeds maximum {} ms",
+                        time_diff_secs, max_diff_ms
                     ),
                 ));
             }
@@ -741,6 +748,12 @@ impl RealityServerConnection {
                 .get_u16_be(3)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Buffer too short"))?
                 as usize;
+            if ccs_len > MAX_TLS_CIPHERTEXT_LEN {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("CCS record length {ccs_len} exceeds maximum (record_overflow)"),
+                ));
+            }
 
             // Need complete ChangeCipherSpec record
             if self.ciphertext_read_buf.len() < TLS_RECORD_HEADER_SIZE + ccs_len {
@@ -764,6 +777,12 @@ impl RealityServerConnection {
             .get_u16_be(3)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Buffer too short"))?
             as usize;
+        if record_len > MAX_TLS_CIPHERTEXT_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Client Finished record length {record_len} exceeds maximum (record_overflow)"),
+            ));
+        }
 
         // Check if we have the complete record
         let total_record_len = TLS_RECORD_HEADER_SIZE + record_len;
@@ -782,27 +801,32 @@ impl RealityServerConnection {
             ));
         }
 
-        // NOW we're committed to processing - take ownership of handshake state
-        // This avoids cloning Vec<u8> fields
-        let old_state = std::mem::replace(&mut self.handshake_state, HandshakeState::Complete);
-        let HandshakeState::ServerHelloSent {
+        // Verify Finished before committing handshake completion.
+        let (
             client_handshake_traffic_secret,
             master_secret,
             cipher_suite,
             handshake_hash_with_server_finished,
-        } = old_state
-        else {
-            unreachable!()
+        ) = match &self.handshake_state {
+            HandshakeState::ServerHelloSent {
+                client_handshake_traffic_secret,
+                master_secret,
+                cipher_suite,
+                handshake_hash_with_server_finished,
+            } => (
+                client_handshake_traffic_secret,
+                master_secret,
+                *cipher_suite,
+                handshake_hash_with_server_finished,
+            ),
+            _ => unreachable!(),
         };
 
-        // Extract the encrypted Finished record (copy to Vec for decryption)
-        let record: Vec<u8> = self.ciphertext_read_buf[..total_record_len].to_vec();
-        self.ciphertext_read_buf.consume(total_record_len);
-        let ciphertext = &record[TLS_RECORD_HEADER_SIZE..]; // Skip TLS record header
+        let ciphertext = &self.ciphertext_read_buf[TLS_RECORD_HEADER_SIZE..total_record_len];
 
         // Derive client handshake traffic keys for decryption
         let (client_hs_key, client_hs_iv) =
-            derive_traffic_keys(&client_handshake_traffic_secret, cipher_suite)?;
+            derive_traffic_keys(client_handshake_traffic_secret, cipher_suite)?;
 
         // Decrypt the Finished message (sequence number = 0 for client's first encrypted record)
         let plaintext = decrypt_handshake_message(
@@ -829,15 +853,24 @@ impl RealityServerConnection {
                 "Finished message too short",
             ));
         }
+        let msg_len = u32::from_be_bytes([0, plaintext[1], plaintext[2], plaintext[3]]) as usize;
         let client_verify_data = &plaintext[4..];
 
         // Compute expected client Finished verify_data
         // Use hash that includes server Finished (per TLS 1.3 RFC 8446)
         let expected_verify_data = compute_finished_verify_data(
             cipher_suite,
-            &client_handshake_traffic_secret,
-            &handshake_hash_with_server_finished,
+            client_handshake_traffic_secret,
+            handshake_hash_with_server_finished,
         )?;
+
+        if msg_len != expected_verify_data.len() || plaintext.len() != 4 + expected_verify_data.len()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Client Finished message length mismatch",
+            ));
+        }
 
         // Verify it matches using constant-time comparison to prevent timing attacks
         if client_verify_data
@@ -855,8 +888,8 @@ impl RealityServerConnection {
         // Use hash that includes server Finished (per TLS 1.3 RFC 8446)
         let (client_app_secret, server_app_secret) = derive_application_secrets(
             cipher_suite,
-            &master_secret,
-            &handshake_hash_with_server_finished,
+            master_secret,
+            handshake_hash_with_server_finished,
         )?;
 
         // Derive application traffic keys
@@ -869,7 +902,7 @@ impl RealityServerConnection {
         let client_app_key = AeadKey::new(cipher_suite, &client_app_key_bytes)?;
         let server_app_key = AeadKey::new(cipher_suite, &server_app_key_bytes)?;
 
-        // Store application traffic keys (as cached AeadKey)
+        self.ciphertext_read_buf.consume(total_record_len);
         self.app_read_key = Some(client_app_key);
         self.app_read_iv = Some(client_app_iv);
         self.app_write_key = Some(server_app_key);
@@ -877,8 +910,7 @@ impl RealityServerConnection {
         self.read_seq = 0;
         self.write_seq = 0;
         self.cipher_suite = Some(cipher_suite);
-
-        // Handshake state already set to Complete above
+        self.handshake_state = HandshakeState::Complete;
 
         Ok(true)
     }
@@ -895,17 +927,41 @@ impl RealityServerConnection {
 
         // Process all complete TLS records in the buffer
         while self.ciphertext_read_buf.len() >= 5 {
+            let outer_type = self.ciphertext_read_buf[0];
             // Parse TLS record header
             let record_len = self
                 .ciphertext_read_buf
                 .get_u16_be(3)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Buffer too short"))?
                 as usize;
+            if record_len > MAX_TLS_CIPHERTEXT_LEN {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("TLS record length {record_len} exceeds maximum (record_overflow)"),
+                ));
+            }
 
             // Check if we have the complete record
             let total_record_len = TLS_RECORD_HEADER_SIZE + record_len;
             if self.ciphertext_read_buf.len() < total_record_len {
                 break; // Need more data
+            }
+
+            if outer_type == CONTENT_TYPE_CHANGE_CIPHER_SPEC {
+                if record_len != 1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid post-handshake CCS record",
+                    ));
+                }
+                self.ciphertext_read_buf.consume(total_record_len);
+                continue;
+            }
+            if outer_type != CONTENT_TYPE_APPLICATION_DATA {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unexpected outer TLS record type: 0x{outer_type:02x}"),
+                ));
             }
 
             // Decrypt in-place: get mutable slice of ciphertext, decrypt, copy plaintext out
@@ -920,28 +976,30 @@ impl RealityServerConnection {
                 CONTENT_TYPE_APPLICATION_DATA => {
                     // Compact plaintext buffer if needed before extending
                     self.plaintext_read_buf.maybe_compact(4096);
-                    self.plaintext_read_buf.extend_from_slice(plaintext);
+                    self.plaintext_read_buf.extend_from_slice_growing(plaintext);
                 }
                 CONTENT_TYPE_ALERT => {
-                    // Parse alert: level (1 byte) + description (1 byte)
-                    if plaintext.len() >= 2 {
-                        let alert_level = plaintext[0];
-                        let alert_desc = plaintext[1];
+                    if plaintext.len() < 2 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "truncated TLS alert record",
+                        ));
+                    }
+                    let alert_level = plaintext[0];
+                    let alert_desc = plaintext[1];
 
-                        if alert_desc == ALERT_DESC_CLOSE_NOTIFY {
-                            self.received_close_notify = true;
-                            self.ciphertext_read_buf.consume(total_record_len);
-                            // Per RFC 8446: "Any data received after a closure alert
-                            // has been received MUST be ignored."
-                            return Ok(());
-                        } else if alert_level != ALERT_LEVEL_WARNING {
-                            // Fatal alert - connection must be terminated
-
-                            return Err(io::Error::new(
-                                io::ErrorKind::ConnectionAborted,
-                                format!("received fatal alert: {}", alert_desc),
-                            ));
-                        }
+                    if alert_desc == ALERT_DESC_CLOSE_NOTIFY {
+                        self.received_close_notify = true;
+                        self.ciphertext_read_buf.consume(total_record_len);
+                        // Per RFC 8446: "Any data received after a closure alert
+                        // has been received MUST be ignored."
+                        return Ok(());
+                    } else if alert_level != ALERT_LEVEL_WARNING {
+                        // Fatal alert - connection must be terminated
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            format!("received fatal alert: {}", alert_desc),
+                        ));
                     }
                 }
                 CONTENT_TYPE_HANDSHAKE => {
@@ -1025,7 +1083,8 @@ impl RealityServerConnection {
 
     /// Check if the connection wants to write data
     pub fn wants_write(&self) -> bool {
-        !self.ciphertext_write_buf.is_empty() || !self.plaintext_write_buf.is_empty()
+        !self.ciphertext_write_buf.is_empty()
+            || (!self.is_handshaking() && !self.plaintext_write_buf.is_empty())
     }
 
     /// Check if handshake is still in progress

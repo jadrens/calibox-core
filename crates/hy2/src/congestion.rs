@@ -24,14 +24,17 @@ const QUIC_GO_CLOCK_START: Time = 3_600 * 1_000_000_000;
 /// acknowledged and lost. quinn reports the same through
 /// `on_sent_with_in_flight` (before counting), `on_sent_not_ack_eliciting`,
 /// `on_ack_with_token` and `on_packet_lost_with_token`, closed by
-/// `on_congestion_event_end`. A sent packet's delivery token is its packet
-/// number, which the sender keys its samples by, as in quic-go.
+/// `on_congestion_event_end`. A sent packet's delivery token is a monotonic
+/// connection-wide packet number assigned across all QUIC packet number spaces,
+/// so the sender never sees space-local packet number resets or collisions.
 #[derive(Debug, Clone)]
 pub(crate) struct XrayBbr {
     sender: BbrSender,
     epoch: Instant,
     /// quinn's datagram size, which turns quic-go's window rule into quinn's.
     mtu: u64,
+    /// Monotonically increasing synthetic packet number across all QUIC spaces.
+    next_packet_number: u64,
     acked: Vec<AckedPacket>,
     lost: Vec<LostPacket>,
 }
@@ -39,15 +42,28 @@ pub(crate) struct XrayBbr {
 impl XrayBbr {
     /// A sender seeded like Xray's `UseBBR`: with the smaller of QUIC's
     /// initial datagram size and the 1,280 bytes it assumes for UDP.
-    pub(crate) fn new(profile: BbrProfile, now: Instant, initial_mtu: u16, mtu: u16) -> Self {
+    pub(crate) fn new(
+        profile: BbrProfile,
+        now: Instant,
+        initial_mtu: u16,
+        mtu: u16,
+        initial_cwnd_packets: Option<i64>,
+    ) -> Self {
         let seed = i64::from(initial_mtu).min(UDP_INITIAL_PACKET_SIZE);
         Self {
-            sender: BbrSender::new(QUIC_GO_CLOCK_START, seed, profile),
+            sender: BbrSender::new(QUIC_GO_CLOCK_START, seed, profile, initial_cwnd_packets),
             epoch: now,
             mtu: u64::from(mtu),
+            next_packet_number: 1,
             acked: Vec::new(),
             lost: Vec::new(),
         }
+    }
+
+    fn next_packet_number(&mut self) -> u64 {
+        let token = self.next_packet_number;
+        self.next_packet_number = self.next_packet_number.saturating_add(1);
+        token
     }
 
     fn time(&self, now: Instant) -> Time {
@@ -73,31 +89,33 @@ impl Controller for XrayBbr {
         &mut self,
         now: Instant,
         bytes: u64,
-        last_packet_number: u64,
+        _last_packet_number: u64,
         in_flight: u64,
         _app_limited: bool,
     ) -> u64 {
+        let token = self.next_packet_number();
         self.sender.on_packet_sent(
             self.time(now),
-            signed(in_flight.saturating_add(bytes)),
-            signed(last_packet_number),
+            signed(in_flight),
+            signed(token),
             signed(bytes),
             true,
         );
-        last_packet_number
+        token
     }
 
     fn on_sent_not_ack_eliciting(
         &mut self,
         now: Instant,
         bytes: u64,
-        packet_number: u64,
+        _packet_number: u64,
         in_flight: u64,
     ) {
+        let token = self.next_packet_number();
         self.sender.on_packet_sent(
             self.time(now),
             signed(in_flight),
-            signed(packet_number),
+            signed(token),
             signed(bytes),
             false,
         );
@@ -130,9 +148,11 @@ impl Controller for XrayBbr {
     /// A lost MTU probe is left out of the event. quic-go lists it for the
     /// sender, which then enters recovery as for any loss; a probe larger
     /// than the path carries is lost by design and says nothing of
-    /// congestion (RFC 9000, section 14.4). The sampler drops the probe's
-    /// record with the packets around it.
-    fn on_mtu_probe_lost_with_token(&mut self, _now: Instant, _bytes: u64, _token: u64) {}
+    /// congestion (RFC 9000, section 14.4). Remove the probe's record from
+    /// the sampler so it does not linger in the packet-number queue.
+    fn on_mtu_probe_lost_with_token(&mut self, _now: Instant, _bytes: u64, token: u64) {
+        self.sender.on_mtu_probe_lost(signed(token));
+    }
 
     fn on_congestion_event_end(&mut self, now: Instant, prior_in_flight: u64) {
         if self.acked.is_empty() && self.lost.is_empty() {
@@ -191,10 +211,35 @@ impl Controller for XrayBbr {
 }
 
 #[derive(Debug)]
-pub(crate) struct ProfileFactory(pub BbrProfile);
+pub(crate) struct ProfileFactory(pub BbrProfile, pub Option<i64>);
 
 impl ControllerFactory for ProfileFactory {
     fn build(self: Arc<Self>, now: Instant, mtu: u16) -> Box<dyn Controller> {
-        Box::new(XrayBbr::new(self.0, now, mtu, mtu))
+        Box::new(XrayBbr::new(self.0, now, mtu, mtu, self.1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn on_sent_with_in_flight_passes_pre_send_bytes_without_double_counting() {
+        let start = Instant::now();
+        let mut bbr = XrayBbr::new(BbrProfile::Standard, start, 1200, 1200, None);
+
+        // First packet sent with 0 pre-send in_flight must open the A0 anchor
+        // and mark exiting_quiescence, producing a valid bandwidth sample on its
+        // very first ACK.
+        let tok1 = bbr.on_sent_with_in_flight(start, 1200, 0, 0, false);
+        assert!(bbr.sender.is_exiting_quiescence());
+        let ack_time = start + Duration::from_millis(40);
+        bbr.on_rtt_sample(ack_time, Duration::from_millis(40), false);
+        bbr.record_ack(1200, tok1);
+        bbr.on_congestion_event_end(ack_time, 1200);
+        assert!(
+            bbr.sender.bandwidth_estimate_bps() > 0,
+            "first packet sent at in_flight=0 should open A0 anchor and yield a bandwidth sample"
+        );
     }
 }

@@ -4,7 +4,7 @@
 
 | 边界 | 输入与输出 | 约束 |
 |---|---|---|
-| 配置 → 适配器 | YAML → Serde 数据模型 → 类型化选项 | kebab-case；根层取走 name、listen、type，HTTP(S)/SOCKS5 共享适配器保留 type。server 为主机字符串，port 为 u16 |
+| 配置 → 适配器 | YAML → Serde 数据模型 → 类型化选项 | kebab-case；根层取走 name、listen、type、interface-name、bind-address（出站单栈或双栈单播 IP），HTTP(S)/SOCKS5 共享适配器保留 type。server 为主机字符串，port 为 u16 |
 | 入站 → Handler | open_tcp(Flow) → (Stream, CancellationToken)，associate(Flow) → Option<Association> | source 是客户端套接字地址；inbound 是逻辑入站名；host 是域名或去掉方括号的 IP；port 非零。返回 Some 时持续发包和收包，None 时调用 exchange 处理单次请求 |
 | TUN / 系统代理 | inbound 显式引用已声明入站 | `smoltcp`、`system`、`mixed` 均交付原始客户端和目标的 IP、端口及逻辑入站名。内核中继地址只在 TUN 内部使用。系统代理指向入站的监听地址。Windows Wintun 与 macOS utun 使用 smoltcp |
 | 入站 → DNS | 统一由根 Handler 判断 TCP/UDP 目标端口 | `dns.dns-hijack` 开启时，53 端口在选路前进入 Resolver。TUN 和普通代理入站遵循相同规则。`dns.enable` 开启时共用监听服务的 Fake-IP 池，关闭时按 `dns.nameserver` 解析，省略时使用系统解析器。UDP 入口使用 `Resolver::exchange_udp` 按请求限制应答长度，TCP 和面板使用 `Resolver::exchange` 获取完整结果 |
@@ -65,7 +65,7 @@ TUN、SOCKS5 和 HY2 入口使用 `udp::Sessions`。TUN 以端点对为键，SOC
 
 `udp::recv_packet` 先等可读，在同步 `try_recv` 内借用每线程 65535 字节暂存区。遇到 `WouldBlock` 回到可读等待。离开借用后仅持有实际报文长度的 `Vec`。SOCKS5 保留控制连接检测和非法帧过滤，在自有报文中去掉首部。`Datagram`、`Association` 与会话队列接口保持原有所有权模型。
 
-数据面 TCP 入口使用 `net::accept`，出站 TCP 走 `net::connect`，出站 UDP 走 `net::udp_socket`，SOCKS5 入站关联走 `net::bind_udp`。Unix 运行中遇到 EMFILE、ENFILE、ENOBUFS、ENOMEM 时共享 250 ms 截止时间。accept 在截止前等待，新的出站创建返回 `WouldBlock`。首次失败的创建操作返回原始错误，已建立的流继续服务。中断、连接中止重试，其他 accept 错误向调用者传递。启动时的监听绑定错误仍按启动失败处理。控制器由 axum 接受连接。
+数据面 TCP 入口使用 `net::accept` 与 `net::listen_tcp_with_interface`，出站 TCP 走 `net::connect_with_tfo_and_bind` / `net::connect_addresses_with_bind`，出站 UDP 走 `net::udp_socket_with_bind`，SOCKS5 入站关联与 UDP 监听走 `net::bind_udp_with_interface` / `net::std_udp_listener_with_interface`。`net::BindOptions` 统一封装 `interface-name`（Linux/Android `SO_BINDTODEVICE`、macOS `IP_BOUND_IF`/`IPV6_BOUND_IF`、Windows `IP_UNICAST_IF`/`IPV6_UNICAST_IF`）与单/双栈 `bind-address`（Linux/Android 出站绑定源 IP 的 TCP 套接字启用 `IP_BIND_ADDRESS_NO_PORT`）；单栈 `bind-address` 严格过滤远端候选地址族，无同族地址时返回 `AddrNotAvailable` 而不跨族回退；`enable-endpoint-independent-nat` 以 `(客户端源, 地址族, BindOptions)` 隔离共享 DIRECT UDP 映射。Unix 运行中遇到 EMFILE、ENFILE、ENOBUFS、ENOMEM 时共享 250 ms 截止时间。accept 在截止前等待，新的出站创建返回 `WouldBlock`。首次失败的创建操作返回原始错误，已建立的流继续服务。中断、连接中止重试，其他 accept 错误向调用者传递。启动时的监听绑定错误仍按启动失败处理。控制器由 axum 接受连接。
 
 ## VpnService ABI v1
 

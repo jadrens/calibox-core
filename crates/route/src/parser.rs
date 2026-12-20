@@ -8,21 +8,23 @@ use regex::RegexBuilder;
 
 use crate::geo::GeoData;
 use crate::ruleset::RuleSet;
-use crate::{OwnerLookup, Pattern, Predicate};
+use crate::{OwnerLookup, Pattern, Predicate, RoutePerf};
 
 pub(super) struct Parser<'a> {
     pub(super) lookup: OwnerLookup,
+    pub(super) perf: RoutePerf,
     data_dir: &'a Path,
     geo: GeoData,
     sets: HashMap<String, Arc<RuleSet>>,
 }
 
 impl<'a> Parser<'a> {
-    pub(super) fn new(data_dir: &'a Path) -> Self {
+    pub(super) fn new(data_dir: &'a Path, perf: RoutePerf) -> Self {
         Self {
             data_dir,
             lookup: OwnerLookup::None,
-            geo: GeoData::default(),
+            perf,
+            geo: GeoData::new(perf),
             sets: HashMap::new(),
         }
     }
@@ -49,7 +51,7 @@ impl<'a> Parser<'a> {
             .context("missing rule payload or target")?;
         let kind = kind.trim().to_ascii_uppercase();
         let kind = kind.as_str();
-        let (value, target, source) = fields(kind, rest.trim(), top)?;
+        let (value, target, source, no_resolve) = fields(kind, rest.trim(), top)?;
         let regex = || {
             RegexBuilder::new(value)
                 .case_insensitive(true)
@@ -58,24 +60,30 @@ impl<'a> Parser<'a> {
         };
         let rule = match kind {
             "MATCH" => Predicate::Match,
-            "DOMAIN" | "DOMAIN-SUFFIX" => {
+            "DOMAIN" => {
                 let name = value.trim_end_matches('.').to_ascii_lowercase();
                 ensure!(!name.is_empty(), "empty domain");
-                if kind == "DOMAIN" {
-                    Predicate::Domain(name)
-                } else {
-                    Predicate::Suffix(name)
-                }
+                Predicate::Domain(name)
+            }
+            "DOMAIN-SUFFIX" => {
+                let name = value
+                    .trim_start_matches('.')
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
+                ensure!(!name.is_empty(), "empty domain");
+                Predicate::Suffix(name)
             }
             "DOMAIN-KEYWORD" => Predicate::Keyword(value.to_ascii_lowercase()),
             "DOMAIN-REGEX" => Predicate::DomainRegex(regex()?),
             "IP-CIDR" | "IP-CIDR6" | "SRC-IP-CIDR" | "SRC-IP-CIDR6" => Predicate::Cidr {
-                net: value.parse()?,
+                net: crate::canonicalize_ipnet(value.parse()?),
                 source,
+                no_resolve,
             },
             "GEOIP" | "SRC-GEOIP" => Predicate::GeoIp {
                 matcher: self.geo.ip(self.data_dir, value)?,
                 source,
+                no_resolve,
             },
             "GEOSITE" => {
                 let (set, invert) = self.geo.site(self.data_dir, value)?;
@@ -87,13 +95,26 @@ impl<'a> Parser<'a> {
             },
             "NETWORK" => {
                 let network = value.to_ascii_lowercase();
-                ensure!(matches!(network.as_str(), "tcp" | "udp"), "invalid network");
+                ensure!(
+                    matches!(network.as_str(), "tcp" | "udp" | "icmp"),
+                    "invalid network"
+                );
                 Predicate::Network(network)
             }
             "IN-NAME" => {
                 let names: Vec<_> = value.split('/').map(|s| s.trim().to_owned()).collect();
                 ensure!(names.iter().all(|s| !s.is_empty()), "empty inbound name");
                 Predicate::Inbound(names)
+            }
+            "IN-USER" => {
+                let users: Vec<_> = value.split('/').map(|s| s.trim().to_owned()).collect();
+                ensure!(users.iter().all(|s| !s.is_empty()), "empty inbound user");
+                Predicate::InboundUser(users)
+            }
+            "IN-USER-ID" => {
+                let ids: Vec<_> = value.split('/').map(|s| s.trim().to_owned()).collect();
+                ensure!(ids.iter().all(|s| !s.is_empty()), "empty inbound user id");
+                Predicate::InboundUserId(ids)
             }
             "UID" => {
                 if self.lookup == OwnerLookup::None {
@@ -131,24 +152,30 @@ impl<'a> Parser<'a> {
                             .trim();
                     }
                 }
-                match kind {
+                let combined = match kind {
                     "AND" => Predicate::All(children),
                     "OR" => Predicate::Any(children),
                     _ => {
                         ensure!(children.len() == 1, "NOT expects one condition");
                         Predicate::Not(Box::new(children.remove(0)))
                     }
+                };
+                if no_resolve {
+                    Predicate::NoResolve(Box::new(combined))
+                } else {
+                    combined
                 }
             }
             "RULE-SET" => {
                 ensure!(!in_set, "nested RULE-SET references are unsupported");
-                if let Some(set) = self.sets.get(value) {
-                    Predicate::Set(Arc::clone(set))
+                let set = if let Some(set) = self.sets.get(value) {
+                    Arc::clone(set)
                 } else {
                     let set = Arc::new(RuleSet::load(self.data_dir, value, self)?);
                     self.sets.insert(value.to_owned(), Arc::clone(&set));
-                    Predicate::Set(set)
-                }
+                    set
+                };
+                Predicate::Set { set, no_resolve }
             }
             _ => bail!("unsupported rule type"),
         };
@@ -156,7 +183,11 @@ impl<'a> Parser<'a> {
     }
 }
 
-pub(super) fn fields<'a>(kind: &str, rest: &'a str, top: bool) -> Result<(&'a str, &'a str, bool)> {
+pub(super) fn fields<'a>(
+    kind: &str,
+    rest: &'a str,
+    top: bool,
+) -> Result<(&'a str, &'a str, bool, bool)> {
     let logic = matches!(kind, "AND" | "OR" | "NOT");
     let (value, tail) = match kind {
         "MATCH" => {
@@ -195,6 +226,7 @@ pub(super) fn fields<'a>(kind: &str, rest: &'a str, top: bool) -> Result<(&'a st
     ensure!(!top || !target.is_empty(), "missing rule target");
 
     let mut source = kind.starts_with("SRC-");
+    let mut no_resolve = false;
     let ip_rule = matches!(
         kind.trim_start_matches("SRC-"),
         "GEOIP" | "IP-CIDR" | "IP-CIDR6"
@@ -202,13 +234,13 @@ pub(super) fn fields<'a>(kind: &str, rest: &'a str, top: bool) -> Result<(&'a st
     if !tail.is_empty() {
         for option in fields {
             match option.to_ascii_lowercase().as_str() {
-                "no-resolve" if ip_rule || logic || kind == "RULE-SET" => {}
+                "no-resolve" if ip_rule || logic || kind == "RULE-SET" => no_resolve = true,
                 "src" if ip_rule => source = true,
                 _ => bail!("unexpected rule parameter"),
             }
         }
     }
-    Ok((value, target, source))
+    Ok((value, target, source, no_resolve))
 }
 
 fn ranges<T>(value: &str) -> Result<Vec<RangeInclusive<T>>>

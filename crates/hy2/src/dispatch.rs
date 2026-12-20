@@ -49,7 +49,7 @@ impl quic::RecvStream for ServerRecv {
     fn stop_sending(&mut self, error_code: u64) {
         self.prefix.clear();
         self.stream
-            .stop(VarInt::from_u64(error_code).expect("invalid error_code"))
+            .stop(VarInt::from_u64(error_code).unwrap_or(VarInt::MAX))
             .ok();
     }
 

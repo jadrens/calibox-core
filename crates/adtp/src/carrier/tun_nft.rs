@@ -1,0 +1,603 @@
+//! Pure-Rust `NETLINK_NETFILTER` (`NFNL_SUBSYS_NFTABLES`) NAT plumbing for `fake-tcp tun`.
+//!
+//! Zero external dependency on `nft` or `iptables` CLI binaries.
+//! Uses `NFT_TABLE_F_OWNER` (with automatic pre-5.18 fallback) so normal `Drop` and even
+//! `SIGKILL` (`kill -9`) automatically tear down the isolated kernel NAT table.
+
+#![cfg(target_os = "linux")]
+
+use std::io;
+use std::net::Ipv4Addr;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+const NLMSG_ERROR: u16 = 0x2;
+const NLMSG_DONE: u16 = 0x3;
+
+const NLM_F_REQUEST: u16 = 0x0001;
+const NLM_F_ACK: u16 = 0x0004;
+const NLM_F_CREATE: u16 = 0x0400;
+const NLM_F_APPEND: u16 = 0x0800;
+const NLA_F_NESTED: u16 = 0x8000;
+
+const NFNL_MSG_BATCH_BEGIN: u16 = 0x10;
+const NFNL_MSG_BATCH_END: u16 = 0x11;
+const NFNL_SUBSYS_NFTABLES: u16 = 10;
+
+const NFT_MSG_NEWTABLE: u16 = NFNL_SUBSYS_NFTABLES << 8;
+const NFT_MSG_DELTABLE: u16 = (NFNL_SUBSYS_NFTABLES << 8) | 2;
+const NFT_MSG_NEWCHAIN: u16 = (NFNL_SUBSYS_NFTABLES << 8) | 3;
+const NFT_MSG_NEWRULE: u16 = (NFNL_SUBSYS_NFTABLES << 8) | 6;
+
+const NFPROTO_IPV4: u8 = 2;
+
+const NF_INET_PRE_ROUTING: u32 = 0;
+const NF_INET_FORWARD: u32 = 2;
+const NF_INET_POST_ROUTING: u32 = 4;
+const NF_ACCEPT: u32 = 1;
+
+const NFT_TABLE_F_OWNER: u32 = 0x2;
+
+const NFTA_TABLE_NAME: u16 = 1;
+const NFTA_TABLE_FLAGS: u16 = 2;
+
+const NFTA_CHAIN_TABLE: u16 = 1;
+const NFTA_CHAIN_NAME: u16 = 3;
+const NFTA_CHAIN_HOOK: u16 = 4;
+const NFTA_CHAIN_POLICY: u16 = 5;
+const NFTA_CHAIN_TYPE: u16 = 7;
+
+const NFTA_HOOK_HOOKNUM: u16 = 1;
+const NFTA_HOOK_PRIORITY: u16 = 2;
+
+const NFTA_RULE_TABLE: u16 = 1;
+const NFTA_RULE_CHAIN: u16 = 2;
+const NFTA_RULE_EXPRESSIONS: u16 = 4;
+
+const NFTA_LIST_ELEM: u16 = 1;
+const NFTA_EXPR_NAME: u16 = 1;
+const NFTA_EXPR_DATA: u16 = 2;
+
+const NFTA_DATA_VALUE: u16 = 1;
+const NFTA_DATA_VERDICT: u16 = 2;
+const NFTA_VERDICT_CODE: u16 = 1;
+
+const NFTA_IMMEDIATE_DREG: u16 = 1;
+const NFTA_IMMEDIATE_DATA: u16 = 2;
+
+const NFTA_META_DREG: u16 = 1;
+const NFTA_META_KEY: u16 = 2;
+const NFTA_META_SREG: u16 = 3;
+
+const NFT_META_MARK: u32 = 3;
+const NFT_META_IIFNAME: u32 = 6;
+const NFT_META_OIFNAME: u32 = 7;
+const NFT_META_L4PROTO: u32 = 16;
+
+const NFTA_CMP_SREG: u16 = 1;
+const NFTA_CMP_OP: u16 = 2;
+const NFTA_CMP_DATA: u16 = 3;
+const NFT_CMP_EQ: u32 = 0;
+const NFT_CMP_NEQ: u32 = 1;
+
+const NFTA_PAYLOAD_DREG: u16 = 1;
+const NFTA_PAYLOAD_BASE: u16 = 2;
+const NFTA_PAYLOAD_OFFSET: u16 = 3;
+const NFTA_PAYLOAD_LEN: u16 = 4;
+const NFT_PAYLOAD_NETWORK_HEADER: u32 = 1;
+const NFT_PAYLOAD_TRANSPORT_HEADER: u32 = 2;
+
+const NFTA_NAT_TYPE: u16 = 1;
+const NFTA_NAT_FAMILY: u16 = 2;
+const NFTA_NAT_REG_ADDR_MIN: u16 = 3;
+const NFT_NAT_SNAT: u32 = 0;
+const NFT_NAT_DNAT: u32 = 1;
+
+const NFT_REG_VERDICT: u32 = 0;
+const NFT_REG_1: u32 = 1;
+
+static TUN_NFT_SEQ: AtomicU32 = AtomicU32::new(10_000);
+
+#[inline]
+const fn align4(len: usize) -> usize {
+    (len + 3) & !3
+}
+
+fn attr(buf: &mut Vec<u8>, kind: u16, payload: &[u8]) {
+    let len = (4 + payload.len()) as u16;
+    buf.extend_from_slice(&len.to_ne_bytes());
+    buf.extend_from_slice(&kind.to_ne_bytes());
+    buf.extend_from_slice(payload);
+    let pad = align4(payload.len()) - payload.len();
+    if pad > 0 {
+        buf.resize(buf.len() + pad, 0);
+    }
+}
+
+fn attr_str(buf: &mut Vec<u8>, kind: u16, s: &str) {
+    let mut b = Vec::with_capacity(s.len() + 1);
+    b.extend_from_slice(s.as_bytes());
+    b.push(0);
+    attr(buf, kind, &b);
+}
+
+fn attr_u32_be(buf: &mut Vec<u8>, kind: u16, val: u32) {
+    attr(buf, kind, &val.to_be_bytes());
+}
+
+fn attr_i32_be(buf: &mut Vec<u8>, kind: u16, val: i32) {
+    attr(buf, kind, &val.to_be_bytes());
+}
+
+fn nested<F: FnOnce(&mut Vec<u8>)>(buf: &mut Vec<u8>, kind: u16, f: F) {
+    let start = buf.len();
+    buf.extend_from_slice(&0u16.to_ne_bytes());
+    buf.extend_from_slice(&(kind | NLA_F_NESTED).to_ne_bytes());
+    f(buf);
+    let total = (buf.len() - start) as u16;
+    buf[start..start + 2].copy_from_slice(&total.to_ne_bytes());
+}
+
+fn push_nlmsg<F: FnOnce(&mut Vec<u8>)>(
+    batch: &mut Vec<u8>,
+    nl_type: u16,
+    flags: u16,
+    seq: u32,
+    family: u8,
+    res_id: u16,
+    f: F,
+) {
+    let start = batch.len();
+    batch.resize(start + 20, 0);
+    batch[start + 4..start + 6].copy_from_slice(&nl_type.to_ne_bytes());
+    batch[start + 6..start + 8].copy_from_slice(&flags.to_ne_bytes());
+    batch[start + 8..start + 12].copy_from_slice(&seq.to_ne_bytes());
+    batch[start + 16] = family;
+    batch[start + 17] = 0;
+    batch[start + 18..start + 20].copy_from_slice(&res_id.to_be_bytes());
+    f(batch);
+    let pad = align4(batch.len() - start) - (batch.len() - start);
+    if pad > 0 {
+        batch.resize(batch.len() + pad, 0);
+    }
+    let total = (batch.len() - start) as u32;
+    batch[start..start + 4].copy_from_slice(&total.to_ne_bytes());
+}
+
+fn expr<F: FnOnce(&mut Vec<u8>)>(exprs: &mut Vec<u8>, name: &str, f: F) {
+    nested(exprs, NFTA_LIST_ELEM, |elem| {
+        attr_str(elem, NFTA_EXPR_NAME, name);
+        nested(elem, NFTA_EXPR_DATA, f);
+    });
+}
+
+fn expr_meta_load(exprs: &mut Vec<u8>, key: u32, dreg: u32) {
+    expr(exprs, "meta", |d| {
+        attr_u32_be(d, NFTA_META_KEY, key);
+        attr_u32_be(d, NFTA_META_DREG, dreg);
+    });
+}
+
+fn expr_meta_set(exprs: &mut Vec<u8>, key: u32, sreg: u32) {
+    expr(exprs, "meta", |d| {
+        attr_u32_be(d, NFTA_META_KEY, key);
+        attr_u32_be(d, NFTA_META_SREG, sreg);
+    });
+}
+
+fn expr_cmp(exprs: &mut Vec<u8>, sreg: u32, op: u32, value: &[u8]) {
+    expr(exprs, "cmp", |d| {
+        attr_u32_be(d, NFTA_CMP_SREG, sreg);
+        attr_u32_be(d, NFTA_CMP_OP, op);
+        nested(d, NFTA_CMP_DATA, |data| {
+            attr(data, NFTA_DATA_VALUE, value);
+        });
+    });
+}
+
+fn expr_payload_load(exprs: &mut Vec<u8>, dreg: u32, base: u32, offset: u32, len: u32) {
+    expr(exprs, "payload", |d| {
+        attr_u32_be(d, NFTA_PAYLOAD_DREG, dreg);
+        attr_u32_be(d, NFTA_PAYLOAD_BASE, base);
+        attr_u32_be(d, NFTA_PAYLOAD_OFFSET, offset);
+        attr_u32_be(d, NFTA_PAYLOAD_LEN, len);
+    });
+}
+
+fn expr_immediate_bytes(exprs: &mut Vec<u8>, dreg: u32, val: &[u8]) {
+    expr(exprs, "immediate", |d| {
+        attr_u32_be(d, NFTA_IMMEDIATE_DREG, dreg);
+        nested(d, NFTA_IMMEDIATE_DATA, |data| {
+            attr(data, NFTA_DATA_VALUE, val);
+        });
+    });
+}
+
+fn expr_accept(exprs: &mut Vec<u8>) {
+    expr(exprs, "immediate", |d| {
+        attr_u32_be(d, NFTA_IMMEDIATE_DREG, NFT_REG_VERDICT);
+        nested(d, NFTA_IMMEDIATE_DATA, |data| {
+            nested(data, NFTA_DATA_VERDICT, |v| {
+                attr_i32_be(v, NFTA_VERDICT_CODE, NF_ACCEPT as i32);
+            });
+        });
+    });
+}
+
+fn ifname_padded(name: &str) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let n = name.len().min(15);
+    out[..n].copy_from_slice(&name.as_bytes()[..n]);
+    out
+}
+
+fn add_chain(
+    batch: &mut Vec<u8>,
+    table: &str,
+    chain: &str,
+    chain_type: &str,
+    hook: u32,
+    priority: i32,
+) {
+    push_nlmsg(
+        batch,
+        NFT_MSG_NEWCHAIN,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE,
+        TUN_NFT_SEQ.fetch_add(1, Ordering::Relaxed),
+        NFPROTO_IPV4,
+        0,
+        |b| {
+            attr_str(b, NFTA_CHAIN_TABLE, table);
+            attr_str(b, NFTA_CHAIN_NAME, chain);
+            nested(b, NFTA_CHAIN_HOOK, |h| {
+                attr_u32_be(h, NFTA_HOOK_HOOKNUM, hook);
+                attr_i32_be(h, NFTA_HOOK_PRIORITY, priority);
+            });
+            attr_u32_be(b, NFTA_CHAIN_POLICY, NF_ACCEPT);
+            attr_str(b, NFTA_CHAIN_TYPE, chain_type);
+        },
+    );
+}
+
+fn add_rule<F: FnOnce(&mut Vec<u8>)>(batch: &mut Vec<u8>, table: &str, chain: &str, f: F) {
+    push_nlmsg(
+        batch,
+        NFT_MSG_NEWRULE,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_APPEND,
+        TUN_NFT_SEQ.fetch_add(1, Ordering::Relaxed),
+        NFPROTO_IPV4,
+        0,
+        |b| {
+            attr_str(b, NFTA_RULE_TABLE, table);
+            attr_str(b, NFTA_RULE_CHAIN, chain);
+            nested(b, NFTA_RULE_EXPRESSIONS, f);
+        },
+    );
+}
+
+fn build_delete_batch(table_name: &str) -> Vec<u8> {
+    let mut batch = Vec::with_capacity(256);
+    push_nlmsg(
+        &mut batch,
+        NFNL_MSG_BATCH_BEGIN,
+        NLM_F_REQUEST,
+        TUN_NFT_SEQ.fetch_add(1, Ordering::Relaxed),
+        0,
+        NFNL_SUBSYS_NFTABLES,
+        |_| {},
+    );
+    push_nlmsg(
+        &mut batch,
+        NFT_MSG_DELTABLE,
+        NLM_F_REQUEST | NLM_F_ACK,
+        TUN_NFT_SEQ.fetch_add(1, Ordering::Relaxed),
+        NFPROTO_IPV4,
+        0,
+        |b| attr_str(b, NFTA_TABLE_NAME, table_name),
+    );
+    push_nlmsg(
+        &mut batch,
+        NFNL_MSG_BATCH_END,
+        NLM_F_REQUEST,
+        TUN_NFT_SEQ.fetch_add(1, Ordering::Relaxed),
+        0,
+        NFNL_SUBSYS_NFTABLES,
+        |_| {},
+    );
+    batch
+}
+
+pub enum TunNatMode {
+    ClientMasquerade {
+        peer_ip: Ipv4Addr,
+        routing_mark: Option<u32>,
+        snat_fallback_ip: Option<Ipv4Addr>,
+    },
+    ServerDnat {
+        peer_ip: Ipv4Addr,
+        listen_port: u16,
+    },
+}
+
+fn build_tun_nat_batch(
+    table_name: &str,
+    tun_ifname: &str,
+    mode: &TunNatMode,
+    owner_bound: bool,
+    prefer_masq: bool,
+) -> Vec<u8> {
+    let mut batch = Vec::with_capacity(4096);
+    let ifpad = ifname_padded(tun_ifname);
+
+    push_nlmsg(
+        &mut batch,
+        NFNL_MSG_BATCH_BEGIN,
+        NLM_F_REQUEST,
+        TUN_NFT_SEQ.fetch_add(1, Ordering::Relaxed),
+        0,
+        NFNL_SUBSYS_NFTABLES,
+        |_| {},
+    );
+
+    push_nlmsg(
+        &mut batch,
+        NFT_MSG_NEWTABLE,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE,
+        TUN_NFT_SEQ.fetch_add(1, Ordering::Relaxed),
+        NFPROTO_IPV4,
+        0,
+        |b| {
+            attr_str(b, NFTA_TABLE_NAME, table_name);
+            let flags = if owner_bound { NFT_TABLE_F_OWNER } else { 0 };
+            attr_u32_be(b, NFTA_TABLE_FLAGS, flags);
+        },
+    );
+
+    match *mode {
+        TunNatMode::ClientMasquerade {
+            peer_ip,
+            routing_mark,
+            snat_fallback_ip,
+        } => {
+            if let Some(mark) = routing_mark {
+                // Stamp Calibox bypass mark in PREROUTING (-150 mangle) so packets leaving the
+                // Fake-TCP TUN bypass any active global Calibox auto-route TUN rules.
+                add_chain(&mut batch, table_name, "prerouting", "filter", NF_INET_PRE_ROUTING, -150);
+                add_rule(&mut batch, table_name, "prerouting", |e| {
+                    expr_meta_load(e, NFT_META_IIFNAME, NFT_REG_1);
+                    expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &ifpad);
+                    expr_immediate_bytes(e, NFT_REG_1, &mark.to_ne_bytes());
+                    expr_meta_set(e, NFT_META_MARK, NFT_REG_1);
+                });
+            }
+
+            add_chain(&mut batch, table_name, "postrouting", "nat", NF_INET_POST_ROUTING, 100);
+            add_rule(&mut batch, table_name, "postrouting", |e| {
+                expr_payload_load(e, NFT_REG_1, NFT_PAYLOAD_NETWORK_HEADER, 12, 4);
+                expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &peer_ip.octets());
+                expr_meta_load(e, NFT_META_OIFNAME, NFT_REG_1);
+                expr_cmp(e, NFT_REG_1, NFT_CMP_NEQ, &ifpad);
+                if prefer_masq || snat_fallback_ip.is_none() {
+                    expr(e, "masq", |_| {});
+                } else if let Some(snat_ip) = snat_fallback_ip {
+                    expr_immediate_bytes(e, NFT_REG_1, &snat_ip.octets());
+                    expr(e, "nat", |d| {
+                        attr_u32_be(d, NFTA_NAT_TYPE, NFT_NAT_SNAT);
+                        attr_u32_be(d, NFTA_NAT_FAMILY, NFPROTO_IPV4 as u32);
+                        attr_u32_be(d, NFTA_NAT_REG_ADDR_MIN, NFT_REG_1);
+                    });
+                }
+            });
+        }
+        TunNatMode::ServerDnat {
+            peer_ip,
+            listen_port,
+        } => {
+            add_chain(&mut batch, table_name, "prerouting", "nat", NF_INET_PRE_ROUTING, -100);
+            add_rule(&mut batch, table_name, "prerouting", |e| {
+                expr_meta_load(e, NFT_META_IIFNAME, NFT_REG_1);
+                expr_cmp(e, NFT_REG_1, NFT_CMP_NEQ, &ifpad);
+                expr_meta_load(e, NFT_META_L4PROTO, NFT_REG_1);
+                expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &[libc::IPPROTO_TCP as u8]);
+                expr_payload_load(e, NFT_REG_1, NFT_PAYLOAD_TRANSPORT_HEADER, 2, 2);
+                expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &listen_port.to_be_bytes());
+                expr_immediate_bytes(e, NFT_REG_1, &peer_ip.octets());
+                expr(e, "nat", |d| {
+                    attr_u32_be(d, NFTA_NAT_TYPE, NFT_NAT_DNAT);
+                    attr_u32_be(d, NFTA_NAT_FAMILY, NFPROTO_IPV4 as u32);
+                    attr_u32_be(d, NFTA_NAT_REG_ADDR_MIN, NFT_REG_1);
+                });
+            });
+        }
+    }
+
+    // Explicitly permit forwarding across the dedicated Fake-TCP TUN device even when host
+    // Docker / UFW / firewalld sets default FORWARD policy to DROP.
+    add_chain(&mut batch, table_name, "forward", "filter", NF_INET_FORWARD, -10);
+    add_rule(&mut batch, table_name, "forward", |e| {
+        expr_meta_load(e, NFT_META_IIFNAME, NFT_REG_1);
+        expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &ifpad);
+        expr_accept(e);
+    });
+    add_rule(&mut batch, table_name, "forward", |e| {
+        expr_meta_load(e, NFT_META_OIFNAME, NFT_REG_1);
+        expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &ifpad);
+        expr_accept(e);
+    });
+
+    push_nlmsg(
+        &mut batch,
+        NFNL_MSG_BATCH_END,
+        NLM_F_REQUEST,
+        TUN_NFT_SEQ.fetch_add(1, Ordering::Relaxed),
+        0,
+        NFNL_SUBSYS_NFTABLES,
+        |_| {},
+    );
+    batch
+}
+
+pub struct TunNftGuard {
+    fd: OwnedFd,
+    table_name: String,
+}
+
+impl TunNftGuard {
+    fn open_socket() -> io::Result<OwnedFd> {
+        let raw = unsafe {
+            libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+                libc::NETLINK_NETFILTER,
+            )
+        };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let mut local: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        local.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+        let rc = unsafe {
+            libc::bind(
+                fd.as_raw_fd(),
+                (&local as *const libc::sockaddr_nl).cast(),
+                std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(fd)
+    }
+
+    fn count_expected_acks(batch: &[u8]) -> usize {
+        let mut off = 0usize;
+        let mut acks = 0usize;
+        while off + 16 <= batch.len() {
+            let len = u32::from_ne_bytes(batch[off..off + 4].try_into().unwrap()) as usize;
+            if len < 16 || off + len > batch.len() {
+                break;
+            }
+            let flags = u16::from_ne_bytes(batch[off + 6..off + 8].try_into().unwrap());
+            if (flags & NLM_F_ACK) != 0 {
+                acks += 1;
+            }
+            off += align4(len);
+        }
+        acks
+    }
+
+    fn send_batch(fd: &OwnedFd, batch: &[u8]) -> io::Result<()> {
+        let expected_acks = Self::count_expected_acks(batch);
+        let mut kernel: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        kernel.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+
+        let sent = unsafe {
+            libc::sendto(
+                fd.as_raw_fd(),
+                batch.as_ptr().cast(),
+                batch.len(),
+                0,
+                (&kernel as *const libc::sockaddr_nl).cast(),
+                std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+            )
+        };
+        if sent < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let mut seen_acks = 0usize;
+        let mut first_err: Option<io::Error> = None;
+        let mut rx = vec![0u8; 16_384];
+        while seen_acks < expected_acks {
+            let flags = if first_err.is_some() {
+                libc::MSG_DONTWAIT
+            } else {
+                0
+            };
+            let n = unsafe { libc::recv(fd.as_raw_fd(), rx.as_mut_ptr().cast(), rx.len(), flags) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if first_err.is_some() && err.kind() == io::ErrorKind::WouldBlock {
+                    break;
+                }
+                return Err(first_err.unwrap_or(err));
+            }
+            let n = n as usize;
+            if n == 0 {
+                break;
+            }
+            let mut off = 0usize;
+            while off + 16 <= n {
+                let len = u32::from_ne_bytes(rx[off..off + 4].try_into().unwrap()) as usize;
+                if len < 16 || off + len > n {
+                    break;
+                }
+                let nl_type = u16::from_ne_bytes(rx[off + 4..off + 6].try_into().unwrap());
+                if nl_type == NLMSG_ERROR && len >= 20 {
+                    let code = i32::from_ne_bytes(rx[off + 16..off + 20].try_into().unwrap());
+                    seen_acks += 1;
+                    if code != 0 && first_err.is_none() {
+                        first_err = Some(io::Error::from_raw_os_error(-code));
+                    }
+                } else if nl_type == NLMSG_DONE {
+                    seen_acks = expected_acks;
+                }
+                off += align4(len);
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn install(table_name: &str, tun_ifname: &str, mode: TunNatMode) -> io::Result<Self> {
+        // Best-effort load kernel nftables NAT expression modules on modular kernels (e.g. Rockchip ARM64).
+        let _ = std::process::Command::new("modprobe")
+            .args(["-a", "nf_tables", "nf_nat", "nft_chain_nat", "nft_masq", "nft_nat"])
+            .output();
+
+        let fd = Self::open_socket()?;
+
+        let mut last_err = None;
+        for prefer_masq in [true, false] {
+            for owner_bound in [true, false] {
+                let _ = Self::send_batch(&fd, &build_delete_batch(table_name));
+                let batch =
+                    build_tun_nat_batch(table_name, tun_ifname, &mode, owner_bound, prefer_masq);
+                match Self::send_batch(&fd, &batch) {
+                    Ok(()) => {
+                        return Ok(Self {
+                            fd,
+                            table_name: table_name.to_owned(),
+                        });
+                    }
+                    Err(err) => last_err = Some(err),
+                }
+            }
+            if !matches!(
+                mode,
+                TunNatMode::ClientMasquerade {
+                    snat_fallback_ip: Some(_),
+                    ..
+                }
+            ) {
+                break;
+            }
+        }
+        Err(last_err.unwrap_or_else(|| io::Error::other("nf_tables NAT install failed")))
+    }
+}
+
+impl Drop for TunNftGuard {
+    fn drop(&mut self) {
+        // Always delete synchronously over the owning Netlink socket so rapid same-port
+        // hot-reloads never race against the async NETLINK_URELEASE kernel workqueue,
+        // while NFT_TABLE_F_OWNER still guarantees automatic cleanup on SIGKILL.
+        let _ = Self::send_batch(&self.fd, &build_delete_batch(&self.table_name));
+    }
+}

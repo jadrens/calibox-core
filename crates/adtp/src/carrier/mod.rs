@@ -1,0 +1,83 @@
+//! Outer packet carriers (`adtp-udp`, `adtp-ftcp-mimic`, `adtp-ftcp-tun`) exposing a
+//! 100% uniform ADTP inner packet byte stream.
+
+pub mod mimic;
+pub mod tun;
+#[cfg(target_os = "linux")]
+pub mod tun_nft;
+pub mod udp;
+
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use crate::config::{CarrierKind, CarrierOptions};
+use crate::error::Result;
+
+/// Boxed future type for dyn-compatible `PacketCarrier`.
+pub type CarrierFuture<'a, T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'a>>;
+
+/// Unified outer packet carrier interface (ADTP v1 §3.4).
+pub trait PacketCarrier: Send + Sync {
+    /// Maximum ADTP inner packet payload size (bytes) for the given link MTU and IP family.
+    fn max_inner_payload(&self, link_mtu: usize, is_ipv6: bool) -> usize;
+
+    /// Local bound socket address (used for diagnostics and migration tests).
+    fn local_addr(&self) -> io::Result<SocketAddr>;
+
+    /// Send one complete ADTP inner packet (Long/Short header + ciphertext + 16B tag).
+    fn send_inner<'a>(&'a self, dst: SocketAddr, packet: &'a [u8]) -> CarrierFuture<'a, ()>;
+
+    /// Receive one complete ADTP inner packet and its source `SocketAddr`.
+    fn recv_inner<'a>(&'a self, buf: &'a mut [u8]) -> CarrierFuture<'a, (usize, SocketAddr)>;
+}
+
+/// Bind a carrier with explicit server/client role and optional target peer hint.
+pub async fn bind_carrier_with_context(
+    kind: CarrierKind,
+    bind_addr: SocketAddr,
+    is_server: bool,
+    peer_hint: Option<SocketAddr>,
+    opts: &CarrierOptions,
+) -> Result<Arc<dyn PacketCarrier>> {
+    match kind {
+        CarrierKind::Udp => Ok(Arc::new(udp::UdpCarrier::bind(bind_addr).await?)),
+        CarrierKind::FtcpTun => Ok(Arc::new(
+            tun::TunCarrier::bind_with_role(bind_addr, is_server, peer_hint, opts).await?,
+        )),
+        CarrierKind::FtcpMimic => Ok(Arc::new(
+            mimic::MimicCarrier::bind(bind_addr, peer_hint, opts).await?,
+        )),
+    }
+}
+
+/// Bind a server-side carrier (`is_server = true`).
+pub async fn bind_carrier_for_server(
+    kind: CarrierKind,
+    listen_addr: SocketAddr,
+    opts: &CarrierOptions,
+) -> Result<Arc<dyn PacketCarrier>> {
+    bind_carrier_with_context(kind, listen_addr, true, None, opts).await
+}
+
+/// Bind a client-side carrier (`is_server = false`, with `server_addr` routing hint).
+pub async fn bind_carrier_for_client(
+    kind: CarrierKind,
+    bind_addr: SocketAddr,
+    server_addr: SocketAddr,
+    opts: &CarrierOptions,
+) -> Result<Arc<dyn PacketCarrier>> {
+    bind_carrier_with_context(kind, bind_addr, false, Some(server_addr), opts).await
+}
+
+/// Carrier binder inferring server vs client from `bind_addr`.
+pub async fn bind_carrier(
+    kind: CarrierKind,
+    bind_addr: SocketAddr,
+    opts: &CarrierOptions,
+) -> Result<Arc<dyn PacketCarrier>> {
+    let is_server = bind_addr.port() != 0 && bind_addr.ip().is_unspecified();
+    bind_carrier_with_context(kind, bind_addr, is_server, None, opts).await
+}

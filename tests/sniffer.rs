@@ -295,19 +295,20 @@ async fn exercise() -> Result<()> {
         format!(
             r#"
 api:
+  enable: true
   listen: {controller}
 dns:
   enable: false
 sniffer:
   enable: true
   timeout: 80
-  override-destination: true
+  enable-override-destination: true
   sniff:
     tls:
       ports: [443]
     http:
       ports: [80]
-      override-destination: false
+      enable-override-destination: false
     quic:
       ports: [443]
 inbounds:

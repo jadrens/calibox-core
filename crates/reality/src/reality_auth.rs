@@ -301,52 +301,100 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_version_comparison() {
-        // Test version comparison logic (same as used in reality_server_handler.rs)
-        let v1_8_1 = [1u8, 8, 1];
-        let v1_8_0 = [1u8, 8, 0];
-        let v1_9_0 = [1u8, 9, 0];
-        let v2_0_0 = [2u8, 0, 0];
+    fn build_signed_hello_record(
+        server_private: &[u8; 32],
+        version: [u8; 3],
+        timestamp: u32,
+        short_id: [u8; 8],
+    ) -> Vec<u8> {
+        let server_priv =
+            agreement::PrivateKey::from_private_key(&agreement::X25519, server_private).unwrap();
+        let server_pub: [u8; 32] = server_priv.compute_public_key().unwrap().as_ref().try_into().unwrap();
+        let client_secret = [7u8; 32];
+        let client_priv =
+            agreement::PrivateKey::from_private_key(&agreement::X25519, &client_secret).unwrap();
+        let client_pub = client_priv.compute_public_key().unwrap();
+        let shared = perform_ecdh(&client_secret, &server_pub).unwrap();
+        let client_random = [0x42u8; 32];
+        let auth_key = derive_auth_key(&shared, &client_random[0..20], b"REALITY").unwrap();
 
-        assert!(v1_8_0 < v1_8_1);
-        assert!(v1_8_1 < v1_9_0);
-        assert!(v1_9_0 < v2_0_0);
-        assert!(v1_8_1 > v1_8_0);
+        let mut plaintext = [0u8; 16];
+        plaintext[0..3].copy_from_slice(&version);
+        plaintext[4..8].copy_from_slice(&timestamp.to_be_bytes());
+        plaintext[8..16].copy_from_slice(&short_id);
+
+        let placeholder_sid = [0u8; 32];
+        let mut client_hello = crate::fingerprint::client_hello(
+            crate::fingerprint::Fingerprint::default(),
+            &client_random,
+            &placeholder_sid,
+            client_pub.as_ref(),
+            "test.example",
+            None,
+        )
+        .unwrap();
+        client_hello[39..71].fill(0);
+        let encrypted_sid =
+            encrypt_session_id(&plaintext, &auth_key, &client_random[20..32], &client_hello)
+                .unwrap();
+        client_hello[39..71].copy_from_slice(&encrypted_sid);
+
+        let mut record = vec![
+            crate::common::CONTENT_TYPE_HANDSHAKE,
+            3,
+            1,
+        ];
+        record.extend_from_slice(&(client_hello.len() as u16).to_be_bytes());
+        record.extend_from_slice(&client_hello);
+        record
+    }
+
+    fn validate_hello(
+        min_ver: Option<[u8; 3]>,
+        max_ver: Option<[u8; 3]>,
+        max_time_diff_ms: Option<u64>,
+        client_ver: [u8; 3],
+        timestamp: u32,
+        short_id: [u8; 8],
+    ) -> std::io::Result<()> {
+        let server_private = [9u8; 32];
+        let server_short_id = [0x11u8; 8];
+        let record = build_signed_hello_record(&server_private, client_ver, timestamp, short_id);
+        let mut server = crate::RealityServerConnection::new(crate::RealityServerConfig {
+            private_key: server_private,
+            short_ids: vec![server_short_id],
+            dest: "test.example".into(),
+            max_time_diff: max_time_diff_ms,
+            min_client_version: min_ver,
+            max_client_version: max_ver,
+            cipher_suites: vec![],
+            mldsa65_seed: None,
+        })
+        .unwrap();
+        server.validate_client_hello(&record)
     }
 
     #[test]
-    fn test_timestamp_validation_logic() {
-        // Test the timestamp validation logic used in reality_server_handler.rs
+    fn test_version_bounds_via_real_server_validator() {
         let now = get_current_timestamp();
+        let sid = [0x11u8; 8];
+        assert!(validate_hello(Some([1, 8, 0]), Some([2, 0, 0]), Some(60_000), [1, 8, 1], now, sid).is_ok());
+        assert!(validate_hello(Some([1, 8, 0]), Some([2, 0, 0]), Some(60_000), [1, 8, 0], now, sid).is_ok());
+        assert!(validate_hello(Some([1, 8, 0]), Some([2, 0, 0]), Some(60_000), [2, 0, 0], now, sid).is_ok());
+        assert!(validate_hello(Some([1, 8, 0]), Some([2, 0, 0]), Some(60_000), [1, 7, 9], now, sid).is_err());
+        assert!(validate_hello(Some([1, 8, 0]), Some([2, 0, 0]), Some(60_000), [2, 0, 1], now, sid).is_err());
+    }
 
-        // Test within bounds (60 seconds = 60000 milliseconds)
-        let max_diff_ms = 60000u64;
-        let max_diff_secs = max_diff_ms / 1000;
-
-        // Current time - should pass
-        let diff = now.abs_diff(now);
-        assert!((diff as u64) <= max_diff_secs);
-
-        // 30 seconds ago - should pass
-        let past_timestamp = now - 30;
-        let diff = now.abs_diff(past_timestamp);
-        assert!((diff as u64) <= max_diff_secs);
-
-        // 30 seconds future - should pass
-        let future_timestamp = now + 30;
-        let diff = now.abs_diff(future_timestamp);
-        assert!((diff as u64) <= max_diff_secs);
-
-        // 2 minutes ago - should fail
-        let old_timestamp = now.saturating_sub(120);
-        let diff = now.abs_diff(old_timestamp);
-        assert!((diff as u64) > max_diff_secs);
-
-        // 2 minutes future - should fail
-        let future_timestamp = now + 120;
-        let diff = now.abs_diff(future_timestamp);
-        assert!((diff as u64) > max_diff_secs);
+    #[test]
+    fn test_timestamp_bounds_via_real_server_validator() {
+        let now = get_current_timestamp();
+        let sid = [0x11u8; 8];
+        let ver = [26, 3, 27];
+        assert!(validate_hello(None, None, Some(60_000), ver, now, sid).is_ok());
+        assert!(validate_hello(None, None, Some(60_000), ver, now.saturating_sub(30), sid).is_ok());
+        assert!(validate_hello(None, None, Some(60_000), ver, now + 30, sid).is_ok());
+        assert!(validate_hello(None, None, Some(60_000), ver, now.saturating_sub(120), sid).is_err());
+        assert!(validate_hello(None, None, Some(60_000), ver, now + 120, sid).is_err());
     }
 
     #[test]
@@ -478,76 +526,16 @@ mod tests {
     }
 
     #[test]
-    fn test_validation_scenarios() {
-        println!("\n=== REALITY Validation Test Scenarios ===\n");
-
-        // Scenario 1: Version validation
-        println!("Scenario 1: Version Validation");
-        println!("  Client version: [1, 8, 1]");
-        println!("  Min version: [1, 8, 0]");
-        println!("  Max version: [1, 9, 0]");
-        println!("  Expected: PASS ✓");
-
-        let client_version = [1u8, 8, 1];
-        let min_version = [1u8, 8, 0];
-        let max_version = [1u8, 9, 0];
-        assert!(client_version >= min_version);
-        assert!(client_version <= max_version);
-
-        // Scenario 2: Version below minimum
-        println!("\nScenario 2: Version Below Minimum");
-        println!("  Client version: [1, 7, 5]");
-        println!("  Min version: [1, 8, 0]");
-        println!("  Expected: FAIL ✗");
-
-        let old_client_version = [1u8, 7, 5];
-        assert!(old_client_version < min_version);
-
-        // Scenario 3: Version above maximum
-        println!("\nScenario 3: Version Above Maximum");
-        println!("  Client version: [2, 0, 0]");
-        println!("  Max version: [1, 9, 0]");
-        println!("  Expected: FAIL ✗");
-
-        let new_client_version = [2u8, 0, 0];
-        assert!(new_client_version > max_version);
-
-        // Scenario 4: Timestamp validation (within bounds)
-        println!("\nScenario 4: Timestamp Within Bounds");
+    fn test_combined_validation_scenarios_via_real_server_validator() {
         let now = get_current_timestamp();
-        let client_timestamp = now - 30; // 30 seconds ago
-        let max_diff_ms = 60000u64; // 60 seconds
+        let good_sid = [0x11u8; 8];
+        let bad_sid = [0x22u8; 8];
 
-        let diff = now.abs_diff(client_timestamp);
-        println!("  Server time: {}", now);
-        println!("  Client time: {} (30 seconds ago)", client_timestamp);
-        println!("  Max allowed: {} seconds", max_diff_ms / 1000);
-        println!("  Actual diff: {} seconds", diff);
-        println!("  Expected: PASS ✓");
-        assert!((diff as u64) <= (max_diff_ms / 1000));
-
-        // Scenario 5: Timestamp validation (out of bounds)
-        println!("\nScenario 5: Timestamp Out of Bounds");
-        let old_timestamp = now - 120; // 2 minutes ago
-        let diff = now.abs_diff(old_timestamp);
-        println!("  Server time: {}", now);
-        println!("  Client time: {} (2 minutes ago)", old_timestamp);
-        println!("  Max allowed: {} seconds", max_diff_ms / 1000);
-        println!("  Actual diff: {} seconds", diff);
-        println!("  Expected: FAIL ✗");
-        assert!((diff as u64) > (max_diff_ms / 1000));
-
-        // Scenario 6: Future timestamp validation
-        println!("\nScenario 6: Future Timestamp Validation");
-        let future_timestamp = now + 45; // 45 seconds in future
-        let diff = now.abs_diff(future_timestamp);
-        println!("  Server time: {}", now);
-        println!("  Client time: {} (45 seconds in future)", future_timestamp);
-        println!("  Max allowed: {} seconds", max_diff_ms / 1000);
-        println!("  Actual diff: {} seconds", diff);
-        println!("  Expected: PASS ✓");
-        assert!((diff as u64) <= (max_diff_ms / 1000));
-
-        println!("\n=== All Validation Scenarios Passed ===\n");
+        assert!(validate_hello(Some([1, 8, 0]), Some([1, 9, 0]), Some(60_000), [1, 8, 1], now, good_sid).is_ok());
+        assert!(validate_hello(Some([1, 8, 0]), Some([1, 9, 0]), Some(60_000), [1, 7, 5], now, good_sid).is_err());
+        assert!(validate_hello(Some([1, 8, 0]), Some([1, 9, 0]), Some(60_000), [2, 0, 0], now, good_sid).is_err());
+        assert!(validate_hello(Some([1, 8, 0]), Some([1, 9, 0]), Some(60_000), [1, 8, 1], now.saturating_sub(120), good_sid).is_err());
+        assert!(validate_hello(Some([1, 8, 0]), Some([1, 9, 0]), Some(60_000), [1, 8, 1], now + 45, good_sid).is_ok());
+        assert!(validate_hello(Some([1, 8, 0]), Some([1, 9, 0]), Some(60_000), [1, 8, 1], now, bad_sid).is_err());
     }
 }

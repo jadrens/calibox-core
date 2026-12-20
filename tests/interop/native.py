@@ -185,11 +185,12 @@ def tunneled_http3(entry):
     cert, key = certificate_pair()
     origin = int(os.environ.get("TEST_H3_PORT", 0)) or port()
     site = {'name': 'site', 'type': 'hy2', 'listen': f'{LOCAL}:{origin}',
-            'password': secrets.token_hex(18),
-            'tls': {'certificates': [{'certificate': cert.decode().splitlines(),
-                                      'key': key.decode().splitlines()}]},
-            'masquerade': {'type': 'string', 'content': 'test', 'headers': {'X-Test': 'ok'},
-                           'status-code': 200}}
+            'users': [{'auth': secrets.token_hex(18)}],
+            'tls': {'certs': [{'cert': cert.decode().splitlines(),
+                              'key': key.decode().splitlines()}]},
+            'security': {'type': 'masque',
+                         'config': {'type': 'string', 'content': 'test', 'headers': {'X-Test': 'ok'},
+                                    'status-code': 200}}}
     ready = {'type': 'socks5', 'name': 'ready', 'listen': f'{LOCAL}:{port()}'}
     config = {'inbounds': [ready, site], 'dns': {'enable': False}, 'route': ['MATCH,REJECT']}
     control, relay = socks(entry, 3, bytes([1]) + bytes(6))
@@ -237,7 +238,7 @@ def udp_stats():
         'inbounds': [dict(name='app', type='socks5', listen=f'{LOCAL}:{entry}')],
         'groups': [dict(name='selected', type='select', proxies=['DIRECT', 'REJECT'])],
         'route': ['LUA,select.lua,selected', 'MATCH,REJECT'],
-        'config': {}, 'api': {'listen': f'{LOCAL}:{api}'}, 'dns': {'enable': False},
+        'config': {}, 'api': {'enable': True, 'listen': f'{LOCAL}:{api}'}, 'dns': {'enable': False},
     }
     def request(method='GET', path='/connections', body=None):
         conn = http.client.HTTPConnection(LOCAL, api, timeout=2)
@@ -291,8 +292,8 @@ def verify_account(entry, config):
     account = {'name': 'relay-user', 'id': 42, 'traffic-limit': 4096}
     if outbound['type'] == 'vless':
         account['uuid'] = outbound.pop('uuid')
-        account['short-id'] = outbound.pop('short-id')
-        inbound.pop('short-ids')
+        account['short-id'] = outbound['transport']['config'].pop('short-id')
+        inbound['transport']['config'].pop('short-ids')
         inbound['users'][1].pop('uuid')
         inbound['users'][1]['user'] = 'relay-user'
     else:
@@ -305,7 +306,9 @@ def verify_account(entry, config):
     outbound['user'] = {'id': 42}
     cfg['users'] = [account]
     api = port()
-    cfg.setdefault('api', {})['listen'] = f'{LOCAL}:{api}'
+    api_cfg = cfg.setdefault('api', {})
+    api_cfg['enable'] = True
+    api_cfg['listen'] = f'{LOCAL}:{api}'
     with launch(cfg):
         verify_tcp(entry)
         verify_udp(entry)
@@ -356,38 +359,48 @@ def native_hy2():
     try:
         auth = secrets.token_hex(16)
         relay = port()
-        shared = {'type': 'hy2', 'version': 2, 'enable-zero-rtt': True,
+        shared = {'type': 'hy2', 'enable-zero-rtt': True,
                   'quic': {'congestion': 'bbr', 'max-idle-timeout': 30,
                            'keep-alive-period': 8, 'max-incoming-streams': 32,
                            'max-stream-receive-window': 1048576, 'disable-gso': True}}
         ca = f'/proc/{os.getpid()}/fd/{cert}'
-        inbound = dict(shared, name='relay', listen=f'{LOCAL}:{relay}', cert=ca,
-                       key=f'/proc/{os.getpid()}/fd/{key}')
+        inbound = dict(shared, name='relay', listen=f'{LOCAL}:{relay}',
+                       tls={'certs': [{'cert-file': ca,
+                                       'key-file': f'/proc/{os.getpid()}/fd/{key}'}]})
         inbound.update({'users': [{'auth': secrets.token_hex(16)}, {'auth': auth}],
                         'udp-idle-timeout': 30})
         outbound = dict(shared, name='relay-out', server=LOCAL, port=relay, ca=ca,
                         sni='localhost', password=auth)
         entry, config = pair(inbound, outbound)
         validate(config, True)
-        extended = {'obfs': {'type': 'salamander', 'password': secrets.token_hex(8)}}
-        listener = inbound | extended | {'hop-ports': '20000-20001', 'masquerade': {
-            'type': 'proxy', 'url': 'http://127.0.0.1:1444', 'rewrite-host': True}}
+        extended = {'security': {'type': 'obfs', 'config': {'type': 'salamander', 'password': secrets.token_hex(8)}}}
+        masq = {'type': 'proxy', 'url': 'http://127.0.0.1:1444', 'enable-rewrite-host': True}
+        listener_obfs = inbound | extended | {'hop-ports': '20000-20001'}
+        listener_masq = inbound | {'hop-ports': '20000-20001', 'security': {'type': 'masque', 'config': masq}}
         node = outbound | extended | {'ports': '20000-20001', 'hop-interval': 5,
                                      'pin-sha256': secrets.token_hex(32), 'enable-zero-rtt': False}
-        validate(dict(config, inbounds=[config['inbounds'][0], listener], outbounds=[node]), True)
-        for invalid in [{'skip-cert-verify': True}, {'hop-interval': 10}, {'pin-sha256': 'invalid'},
-                        {'version': 1}, {'quic': {'congestion': 'reno', 'bbr-profile': 'aggressive'}},
-                        {'quic': {'congestion': 'brutal'}}, {'quic': {'keep-alive-period': 61}}]:
+        validate(dict(config, inbounds=[config['inbounds'][0], listener_obfs], outbounds=[node]), True)
+        validate(dict(config, inbounds=[config['inbounds'][0], listener_masq], outbounds=[node]), True)
+        validate(dict(config, inbounds=[config['inbounds'][0], listener_obfs | {'masquerade': masq}], outbounds=[node]), False)
+        validate(dict(config, inbounds=[config['inbounds'][0], listener_masq | {'obfs': extended['security']['config']}], outbounds=[node]), False)
+        validate(dict(config, inbounds=[config['inbounds'][0], listener_obfs], outbounds=[node | {'security': {'type': 'masque'}}]), False)
+        for invalid in [{'disable-cert-verify': True}, {'hop-interval': 10}, {'pin-sha256': 'invalid'},
+                        {'version': 1}, {'version': 2}, {'quic': {'congestion': 'reno', 'bbr-profile': 'aggressive'}},
+                        {'quic': {'congestion': 'brutal'}}, {'quic': {'brutal': {'up': '10 Mbps'}}},
+                        {'quic': {'congestion': 'brutal', 'brutal-up': '10 Mbps'}},
+                        {'quic': {'keep-alive-period': 61}}]:
             validate(dict(config, outbounds=[outbound | invalid]), False)
         verify_account(entry, config)
         for profile in ('standard', 'aggressive', 'brutal', 'force-brutal'):
             inbound['enable-zero-rtt'] = outbound['enable-zero-rtt'] = profile == 'standard'
             if profile in ('brutal', 'force-brutal'):
                 shared['quic'].pop('bbr-profile', None)
-                shared['quic'].update({'congestion': profile, 'brutal-up': '96 Mbps',
-                                       'brutal-down': '64 Mbps',
-                                       'brutal-disable-loss-compensation': profile == 'force-brutal'})
+                shared['quic'].update({'congestion': profile,
+                                       'brutal': {'up': '96 Mbps', 'down': '64 Mbps',
+                                                  'disable-loss-compensation': profile == 'force-brutal'}})
             else:
+                shared['quic'].pop('brutal', None)
+                shared['quic']['congestion'] = 'bbr'
                 shared['quic']['bbr-profile'] = profile
             print('testing native HY2', profile, flush=True)
             with launch(config):
@@ -408,9 +421,10 @@ def many_nodes():
                           password=secrets.token_hex(16), quic={'congestion': 'bbr'}))
         key = x25519.X25519PrivateKey.generate().public_key()
         nodes.append({'type': 'vless', 'name': f'v{i}', 'server': LOCAL, 'port': port(),
-                      'public-key': encode(key.public_bytes_raw()), 'server-name': 'cover.test',
-                      'uuid': str(uuid.uuid4()), 'splice-secret': secrets.token_hex(16),
-                      'security': {'type': 'dirtls-reality-vision'}})
+                      'uuid': str(uuid.uuid4()),
+                      'transport': {'type': 'dirtls-reality-vision', 'config': {
+                          'public-key': encode(key.public_bytes_raw()), 'server-name': 'cover.test',
+                          'splice-secret': secrets.token_hex(16)}}})
     config = {'dns': {'enable': False}, 'outbounds': nodes, 'route': ['MATCH,REJECT'],
               'inbounds': [{'name': 'app', 'type': 'socks5', 'listen': f'{LOCAL}:{port()}'}]}
     validate(config, True)
@@ -504,27 +518,47 @@ def vision():
 
         relay = port()
         sk = x25519.X25519PrivateKey.generate()
-        def security(seed):
+        def user_transport(seed):
             return {'type': 'dirtls-reality-vision', 'config': {'vision-seed': seed}}
 
-        shared = {'type': 'vless', 'tfo': True, 'security': security({'packets': 2, 'regular-max': 48}),
-                  'server-name': 'cover.test', 'splice-secret': secrets.token_hex(18)}
+        splice_sec = secrets.token_hex(18)
         identity = str(uuid.uuid4())
         short_id = secrets.token_hex(6)
-        inbound = dict(shared, name='relay', listen=f'{LOCAL}:{relay}', target=f'{LOCAL}:{cover.getsockname()[1]}',
-                       users=[{'uuid': str(uuid.uuid4())}, {'uuid': identity, 'security': security({'scheme': ['0=128-256', 'stop=2']})}],
-                       **{'private-key': encode(sk.private_bytes_raw()), 'short-ids': [short_id]})
-        outbound = dict(shared, name='relay-out', server=LOCAL, port=relay, uuid=identity,
-                        **{'public-key': encode(sk.public_key().public_bytes_raw()), 'short-id': short_id})
+        inbound = {
+            'type': 'vless', 'name': 'relay', 'listen': f'{LOCAL}:{relay}', 'enable-tfo': True,
+            'users': [{'uuid': str(uuid.uuid4())}, {'uuid': identity, 'transconf-override': {'vision-seed': {'scheme': ['0=128-256', 'stop=2']}}}],
+            'transport': {
+                'type': 'dirtls-reality-vision',
+                'config': {
+                    'server-name': 'cover.test', 'splice-secret': splice_sec,
+                    'target': f'{LOCAL}:{cover.getsockname()[1]}',
+                    'private-key': encode(sk.private_bytes_raw()), 'short-ids': [short_id],
+                    'vision-seed': {'packets': 2, 'regular-max': 48},
+                },
+            },
+        }
+        outbound = {
+            'type': 'vless', 'name': 'relay-out', 'server': LOCAL, 'port': relay, 'enable-tfo': True, 'uuid': identity,
+            'transport': {
+                'type': 'dirtls-reality-vision',
+                'config': {
+                    'server-name': 'cover.test', 'splice-secret': splice_sec,
+                    'public-key': encode(sk.public_key().public_bytes_raw()), 'short-id': short_id,
+                    'vision-seed': {'packets': 2, 'regular-max': 48},
+                },
+            },
+        }
         entry, config = pair(inbound, outbound)
         validate(config, True)
         for invalid in [{'packets': 65}, {'packets': 2, 'long-max': 2049}, {'scheme': ['private-marker']},
                         {'packets': 1, 'delay-max-ms': 101}, {'regular-min': 1, 'regular-max': 0, 'packets': 1}]:
-            validate(dict(config, outbounds=[outbound | {'security': security(invalid)}]), False)
-        for invalid in [{'vision-seed': {'packets': 2}}, {'security': 'dirtls-reality-vision'},
-                        {'security': security({'packets': 2}) | {'type': 'unsupported'}}]:
+            bad_tr = {'type': 'dirtls-reality-vision', 'config': outbound['transport']['config'] | {'vision-seed': invalid}}
+            validate(dict(config, outbounds=[outbound | {'transport': bad_tr}]), False)
+        for invalid in [{'vision-seed': {'packets': 2}}, {'transport': 'dirtls-reality-vision'},
+                        {'transport': user_transport({'packets': 2}) | {'type': 'unsupported'}}]:
             validate(dict(config, outbounds=[outbound | invalid]), False)
-        validate(dict(config, outbounds=[outbound | {'security': {'type': 'dirtls-reality-vision'}}]), True)
+        no_seed_tr = {'type': 'dirtls-reality-vision', 'config': {k: v for k, v in outbound['transport']['config'].items() if k != 'vision-seed'}}
+        validate(dict(config, outbounds=[outbound | {'transport': no_seed_tr}]), True)
         for _ in range(24):
             threading.Thread(target=serve, daemon=True).start()
         invalid_user = dict(inbound['users'][0], **{'vision-seed': {'packets': 1}})

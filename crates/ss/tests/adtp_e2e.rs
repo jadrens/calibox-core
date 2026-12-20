@@ -1,0 +1,566 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Result;
+use async_trait::async_trait;
+use base64::Engine as _;
+use calibox_ss::{Inbound, Proxy, outbound_with_perf, prepare_with_perf, validate};
+use calibox_transport::{Flow, Handler, Stream};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::time::timeout;
+
+struct DirectLoopback;
+
+#[async_trait]
+impl Handler for DirectLoopback {
+    async fn connect(&self, flow: Flow) -> Result<Stream> {
+        let addr: SocketAddr = format!("{}:{}", flow.host, flow.port).parse()?;
+        Ok(Box::new(TcpStream::connect(addr).await?))
+    }
+
+    async fn associate(&self, flow: Flow) -> Result<Option<calibox_transport::udp::Association>> {
+        let addr: SocketAddr = format!("{}:{}", flow.host, flow.port).parse()?;
+        let socket = UdpSocket::bind("127.0.0.1:0").await?;
+        socket.connect(addr).await?;
+        Ok(Some(Box::new(calibox_transport::udp::Connected(socket))))
+    }
+}
+
+async fn spawn_half_close_echo_server() -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let handle = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut req = Vec::new();
+                if sock.read_to_end(&mut req).await.is_ok() {
+                    let mut resp = b"SS2022:".to_vec();
+                    resp.extend_from_slice(&req);
+                    let _ = sock.write_all(&resp).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+        }
+    });
+    Ok((addr, handle))
+}
+
+async fn spawn_udp_echo_server() -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    let socket = UdpSocket::bind("127.0.0.1:0").await?;
+    let addr = socket.local_addr()?;
+    let handle = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
+            let mut reply = b"UDP:".to_vec();
+            reply.extend_from_slice(&buf[..n]);
+            let _ = socket.send_to(&reply, peer).await;
+        }
+    });
+    Ok((addr, handle))
+}
+
+async fn pick_free_udp_addr() -> Result<SocketAddr> {
+    let sock = UdpSocket::bind("127.0.0.1:0").await?;
+    let addr = sock.local_addr()?;
+    drop(sock);
+    Ok(addr)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ss2022_over_adtp_forwarding_half_close_0rtt_concurrency_and_uot() -> Result<()> {
+    let (echo_addr, echo_task) = spawn_half_close_echo_server().await?;
+    let (udp_echo_addr, udp_echo_task) = spawn_udp_echo_server().await?;
+    let ss_key = base64::engine::general_purpose::STANDARD.encode([0x11u8; 16]);
+    let psk_hex = "77".repeat(32);
+    let listen_addr = pick_free_udp_addr().await?;
+
+    let inbound: Inbound = serde_json::from_value(serde_json::json!({
+        "cipher": "2022-blake3-aes-128-gcm",
+        "password": ss_key,
+        "enable-udp": true,
+        "transport": {
+            "type": "adtp-udp",
+            "config": {
+                "psks": [psk_hex],
+                "allow-zero-rtt": true
+            }
+        }
+    }))?;
+    validate("ss2022", &inbound)?;
+
+    let serve_fut = prepare_with_perf(
+        listen_addr,
+        "ss2022-adtp-in".into(),
+        "ss2022",
+        inbound,
+        Arc::new(DirectLoopback),
+        Some(calibox_adtp::AdtpPerf::default()),
+    )
+    .await?;
+    let serve_task = tokio::spawn(async move {
+        let _ = serve_fut.await;
+    });
+
+    // Outbound omits udp-over-tcp: should auto-default to UoT v2 over ADTP
+    let proxy: Proxy = serde_json::from_value(serde_json::json!({
+        "server": "127.0.0.1",
+        "port": listen_addr.port(),
+        "cipher": "2022-blake3-aes-128-gcm",
+        "password": ss_key,
+        "enable-udp": true,
+        "transport": {
+            "type": "adtp-udp",
+            "config": {
+                "psk": psk_hex,
+                "enable-zero-rtt": true
+            }
+        }
+    }))?;
+    let outbound = outbound_with_perf(
+        "ss2022",
+        proxy,
+        None,
+        None,
+        Some(calibox_adtp::AdtpPerf::default()),
+    )?;
+
+    // 1. Single-stream 0-RTT forwarding + half-close
+    let payload = vec![0x3Cu8; 20 * 1024];
+    let mut stream = timeout(
+        Duration::from_secs(5),
+        outbound.connect(Flow {
+            user: Some(0),
+            inbound: "test".into(),
+            host: echo_addr.ip().to_string(),
+            port: echo_addr.port(),
+            source: "127.0.0.1:20000".parse()?,
+        }),
+    )
+    .await??;
+    stream.write_all(&payload).await?;
+    stream.shutdown().await?;
+
+    let mut received = Vec::new();
+    timeout(Duration::from_secs(5), stream.read_to_end(&mut received)).await??;
+    let mut expected = b"SS2022:".to_vec();
+    expected.extend_from_slice(&payload);
+    assert_eq!(received, expected);
+
+    // 2. Multi-stream concurrency over pooled ADTP connection
+    let mut handles = Vec::new();
+    for idx in 0..8usize {
+        let out = outbound.clone();
+        handles.push(tokio::spawn(async move {
+            let msg = format!("ss2022-adtp-stream-{idx}-{}", "y".repeat(4096));
+            let mut s = timeout(
+                Duration::from_secs(5),
+                out.connect(Flow {
+                    user: Some(0),
+                    inbound: "test".into(),
+                    host: echo_addr.ip().to_string(),
+                    port: echo_addr.port(),
+                    source: "127.0.0.1:20001".parse().unwrap(),
+                }),
+            )
+            .await??;
+            s.write_all(msg.as_bytes()).await?;
+            s.shutdown().await?;
+            let mut buf = Vec::new();
+            timeout(Duration::from_secs(5), s.read_to_end(&mut buf)).await??;
+            let expected = format!("SS2022:{msg}");
+            assert_eq!(buf, expected.as_bytes());
+            Ok::<_, anyhow::Error>(())
+        }));
+    }
+    for h in handles {
+        h.await??;
+    }
+
+    // 3. Auto-defaulted UoT over ADTP
+    let reply = timeout(
+        Duration::from_secs(5),
+        outbound.exchange(
+            Flow {
+                user: Some(0),
+                inbound: "test".into(),
+                host: udp_echo_addr.ip().to_string(),
+                port: udp_echo_addr.port(),
+                source: "127.0.0.1:20002".parse()?,
+            },
+            b"ping-uot-adtp".to_vec(),
+        ),
+    )
+    .await??;
+    assert_eq!(reply, b"UDP:ping-uot-adtp");
+
+    serve_task.abort();
+    echo_task.abort();
+    udp_echo_task.abort();
+    Ok(())
+}
+
+#[test]
+fn ss_adtp_validation_rejects_legacy_plugin_and_explicit_uot_disable() {
+    let ss_key = base64::engine::general_purpose::STANDARD.encode([0x22u8; 16]);
+    let psk_hex = "55".repeat(32);
+
+    // Inbound: top-level plugin field is strictly rejected by deny_unknown_fields
+    assert!(serde_json::from_value::<Inbound>(serde_json::json!({
+        "cipher": "2022-blake3-aes-128-gcm",
+        "password": ss_key,
+        "plugin": "obfs-local",
+        "transport": {
+            "type": "adtp-udp",
+            "config": { "psks": [psk_hex] }
+        }
+    }))
+    .is_err());
+
+    // Outbound: top-level plugin field is strictly rejected by deny_unknown_fields
+    assert!(serde_json::from_value::<Proxy>(serde_json::json!({
+        "server": "127.0.0.1",
+        "port": 443,
+        "cipher": "2022-blake3-aes-128-gcm",
+        "password": ss_key,
+        "plugin": "obfs-local",
+        "transport": {
+            "type": "adtp-udp",
+            "config": { "psk": psk_hex }
+        }
+    }))
+    .is_err());
+
+    // Outbound: transport: adtp-udp + enable-udp: true + udp-over-tcp: false rejected
+    let bad_proxy_uot: Proxy = serde_json::from_value(serde_json::json!({
+        "server": "127.0.0.1",
+        "port": 443,
+        "cipher": "2022-blake3-aes-128-gcm",
+        "password": ss_key,
+        "enable-udp": true,
+        "udp-over-tcp": false,
+        "transport": {
+            "type": "adtp-udp",
+            "config": { "psk": psk_hex }
+        }
+    }))
+    .unwrap();
+    let err = outbound_with_perf("ss2022", bad_proxy_uot, None, None, None)
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("requires udp-over-tcp"));
+
+    // ADTP mode-scoped validation via SS/SS2022 config:
+    // 1. dial is FEC-only (rejected in retransmit mode)
+    let bad_dial_retx: Proxy = serde_json::from_value(serde_json::json!({
+        "server": "127.0.0.1",
+        "port": 443,
+        "cipher": "chacha8-ietf-poly1305",
+        "password": "secret",
+        "transport": {
+            "type": "adtp-udp",
+            "config": {
+                "mode": "retransmit",
+                "dial": 30
+            }
+        }
+    }))
+    .unwrap();
+    assert!(outbound_with_perf("ss", bad_dial_retx, None, None, None).is_err());
+
+    // 2. congestion is Retransmit-only (rejected in fec mode)
+    let bad_cc_fec: Proxy = serde_json::from_value(serde_json::json!({
+        "server": "127.0.0.1",
+        "port": 443,
+        "cipher": "2022-blake3-chacha8-poly1305",
+        "password": base64::engine::general_purpose::STANDARD.encode([0x33u8; 32]),
+        "transport": {
+            "type": "adtp-udp",
+            "config": {
+                "mode": "fec",
+                "congestion": { "algo": "bbr3" }
+            }
+        }
+    }))
+    .unwrap();
+    assert!(outbound_with_perf("ss2022", bad_cc_fec, None, None, None).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn software_fast_ciphers_tcp_udp_and_adtp_roundtrip() -> Result<()> {
+    let (echo_addr, echo_task) = spawn_half_close_echo_server().await?;
+    let (udp_echo_addr, udp_echo_task) = spawn_udp_echo_server().await?;
+    let key32 = base64::engine::general_purpose::STANDARD.encode([0x42u8; 32]);
+    let key16 = base64::engine::general_purpose::STANDARD.encode([0x24u8; 16]);
+
+    let cases: &[(&str, &str, &str)] = &[
+        ("ss", "none", ""),
+        ("ss", "plain", "optional-pw"),
+        ("ss", "chacha8-lite", "soft-fast-lite"),
+        ("ss", "chacha8-ietf-poly1305", "soft-fast-pw-8"),
+        ("ss", "chacha12-ietf-poly1305", "soft-fast-pw-12"),
+        ("ss2022", "2022-blake3-none", &key16),
+        ("ss2022", "2022-blake3-chacha8-lite", &key16),
+        ("ss2022", "2022-blake3-chacha8-poly1305", &key32),
+        ("ss2022", "2022-blake3-chacha12-poly1305", &key32),
+    ];
+
+    // 1. Plain TCP + UDP roundtrip for all unofficial software-fast ciphers
+    for &(kind, cipher, password) in cases {
+        let listen_sock = TcpListener::bind("127.0.0.1:0").await?;
+        let listen_addr = listen_sock.local_addr()?;
+        drop(listen_sock);
+
+        let inbound: Inbound = serde_json::from_value(serde_json::json!({
+            "cipher": cipher,
+            "password": password,
+            "enable-udp": true
+        }))?;
+        validate(kind, &inbound)?;
+
+        let serve_fut = prepare_with_perf(
+            listen_addr,
+            format!("{cipher}-in"),
+            kind,
+            inbound,
+            Arc::new(DirectLoopback),
+            None,
+        )
+        .await?;
+        let serve_task = tokio::spawn(async move {
+            let _ = serve_fut.await;
+        });
+
+        let proxy: Proxy = serde_json::from_value(serde_json::json!({
+            "server": "127.0.0.1",
+            "port": listen_addr.port(),
+            "cipher": cipher,
+            "password": password,
+            "enable-udp": true
+        }))?;
+        let outbound = outbound_with_perf(kind, proxy, None, None, None)?;
+
+        // TCP multi-chunk (> 16 KiB + 64 KiB) + half-close
+        let payload = vec![0x5Au8; 72 * 1024];
+        let mut s = timeout(
+            Duration::from_secs(5),
+            outbound.connect(Flow {
+                user: Some(0),
+                inbound: "test".into(),
+                host: echo_addr.ip().to_string(),
+                port: echo_addr.port(),
+                source: "127.0.0.1:21000".parse()?,
+            }),
+        )
+        .await??;
+        s.write_all(&payload).await?;
+        s.shutdown().await?;
+        let mut got = Vec::new();
+        timeout(Duration::from_secs(5), s.read_to_end(&mut got)).await??;
+        let mut expected = b"SS2022:".to_vec();
+        expected.extend_from_slice(&payload);
+        assert_eq!(got, expected, "TCP mismatch for {cipher}");
+
+        // Native UDP exchange
+        let udp_reply = timeout(
+            Duration::from_secs(5),
+            outbound.exchange(
+                Flow {
+                    user: Some(0),
+                    inbound: "test".into(),
+                    host: udp_echo_addr.ip().to_string(),
+                    port: udp_echo_addr.port(),
+                    source: "127.0.0.1:21001".parse()?,
+                },
+                format!("udp-{cipher}").into_bytes(),
+            ),
+        )
+        .await??;
+        assert_eq!(
+            udp_reply,
+            format!("UDP:udp-{cipher}").into_bytes(),
+            "UDP mismatch for {cipher}"
+        );
+
+        serve_task.abort();
+    }
+
+    // 2. Transit-style SS2022 (2022-blake3-none & 2022-blake3-chacha8-lite) and SS (none + ADTP chacha8-lite)
+    let psk_hex = "4242424242424242424242424242424242424242424242424242424242424242";
+    for (kind, ss_cipher, ss_pw, adtp_cipher) in [
+        ("ss2022", "2022-blake3-none", key16.as_str(), "none"),
+        ("ss2022", "2022-blake3-chacha8-lite", key32.as_str(), "none"),
+        ("ss", "none", "", "chacha8-lite"),
+        ("ss", "chacha8-ietf-poly1305", "adtp-soft-fast-pw", "none"),
+    ] {
+        let listen_addr = pick_free_udp_addr().await?;
+        let inbound: Inbound = serde_json::from_value(serde_json::json!({
+            "cipher": ss_cipher,
+            "password": ss_pw,
+            "enable-udp": true,
+            "transport": {
+                "type": "adtp-udp",
+                "config": {
+                    "cipher": adtp_cipher,
+                    "psks": [psk_hex],
+                    "mode": "fec",
+                    "dial": 50
+                }
+            }
+        }))?;
+        validate(kind, &inbound)?;
+        let serve_fut = prepare_with_perf(
+            listen_addr,
+            format!("{ss_cipher}-{adtp_cipher}-in"),
+            kind,
+            inbound,
+            Arc::new(DirectLoopback),
+            Some(calibox_adtp::AdtpPerf::default()),
+        )
+        .await?;
+        let serve_task = tokio::spawn(async move {
+            let _ = serve_fut.await;
+        });
+
+        let proxy: Proxy = serde_json::from_value(serde_json::json!({
+            "server": "127.0.0.1",
+            "port": listen_addr.port(),
+            "cipher": ss_cipher,
+            "password": ss_pw,
+            "enable-udp": true,
+            "transport": {
+                "type": "adtp-udp",
+                "config": {
+                    "cipher": adtp_cipher,
+                    "psk": psk_hex,
+                    "mode": "fec",
+                    "dial": 50,
+                    "max-streams": 128
+                }
+            }
+        }))?;
+        let outbound =
+            outbound_with_perf(kind, proxy, None, None, Some(calibox_adtp::AdtpPerf::default()))?;
+        let mut s = timeout(
+            Duration::from_secs(5),
+            outbound.connect(Flow {
+                user: Some(0),
+                inbound: "test".into(),
+                host: echo_addr.ip().to_string(),
+                port: echo_addr.port(),
+                source: "127.0.0.1:21002".parse()?,
+            }),
+        )
+        .await??;
+        let msg = vec![0x7Eu8; 40 * 1024];
+        s.write_all(&msg).await?;
+        s.shutdown().await?;
+        let mut got = Vec::new();
+        timeout(Duration::from_secs(5), s.read_to_end(&mut got)).await??;
+        let mut expected = b"SS2022:".to_vec();
+        expected.extend_from_slice(&msg);
+        assert_eq!(got, expected, "ADTP E2E mismatch for {ss_cipher}/{adtp_cipher}");
+
+        // Verify UoT v2 over ADTP works for every unofficial cipher too
+        let uot_reply = timeout(
+            Duration::from_secs(5),
+            outbound.exchange(
+                Flow {
+                    user: Some(0),
+                    inbound: "test".into(),
+                    host: udp_echo_addr.ip().to_string(),
+                    port: udp_echo_addr.port(),
+                    source: "127.0.0.1:21003".parse()?,
+                },
+                b"uot-fast-cipher".to_vec(),
+            ),
+        )
+        .await??;
+        assert_eq!(uot_reply, b"UDP:uot-fast-cipher");
+
+        serve_task.abort();
+    }
+    echo_task.abort();
+    udp_echo_task.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ss2022_over_adtp_resolves_hostname_server() -> Result<()> {
+    let (echo_addr, echo_task) = spawn_half_close_echo_server().await?;
+    let ss_key = base64::engine::general_purpose::STANDARD.encode([0x42u8; 16]);
+    let psk_hex = "9a".repeat(32);
+    let sock = UdpSocket::bind("[::]:0").await?;
+    let listen_addr = sock.local_addr()?;
+    drop(sock);
+
+    let inbound: Inbound = serde_json::from_value(serde_json::json!({
+        "cipher": "2022-blake3-chacha8-lite",
+        "password": ss_key,
+        "enable-udp": true,
+        "transport": {
+            "type": "adtp-udp",
+            "config": {
+                "cipher": "none",
+                "psks": [psk_hex],
+                "allow-zero-rtt": true,
+                "mode": "fec",
+                "dial": 0,
+                "max-streams": 32
+            }
+        }
+    }))?;
+    validate("ss2022", &inbound)?;
+    let serve_fut = prepare_with_perf(
+        listen_addr,
+        "ss2022-adtp-dns-in".into(),
+        "ss2022",
+        inbound,
+        Arc::new(DirectLoopback),
+        None,
+    )
+    .await?;
+    let serve_task = tokio::spawn(serve_fut);
+
+    let proxy: Proxy = serde_json::from_value(serde_json::json!({
+        "server": "localhost",
+        "port": listen_addr.port(),
+        "cipher": "2022-blake3-chacha8-lite",
+        "password": ss_key,
+        "enable-udp": true,
+        "transport": {
+            "type": "adtp-udp",
+            "config": {
+                "cipher": "none",
+                "psk": psk_hex,
+                "enable-zero-rtt": true,
+                "mode": "fec",
+                "dial": 0,
+                "max-streams": 32
+            }
+        }
+    }))?;
+    let outbound = outbound_with_perf("ss2022", proxy, None, None, None)?;
+
+    let mut s = timeout(
+        Duration::from_secs(5),
+        outbound.connect(Flow {
+            user: Some(0),
+            inbound: "test".into(),
+            host: echo_addr.ip().to_string(),
+            port: echo_addr.port(),
+            source: "127.0.0.1:21100".parse()?,
+        }),
+    )
+    .await??;
+    s.write_all(b"ddns-hostname-ok").await?;
+    s.shutdown().await?;
+    let mut got = Vec::new();
+    timeout(Duration::from_secs(5), s.read_to_end(&mut got)).await??;
+    assert_eq!(got, b"SS2022:ddns-hostname-ok");
+
+    serve_task.abort();
+    echo_task.abort();
+    Ok(())
+}

@@ -14,9 +14,11 @@ name = "calibox"
 calibox-route = { path = "crates/route" }
 calibox-transport = { path = "crates/core" }
 calibox-sniffer = { path = "crates/sniffer" }
+calibox-mitm = { path = "crates/mitm" }
 anyhow = "1"
 async-trait = "0.1"
 tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -37,7 +39,6 @@ futures-util = "0.3"
 parking_lot = "0.12"
 rusqlite = { version = "0.37", features = ["bundled"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
-sha2 = "0.10"
 tempfile = "3"
 zip = { version = "2.4", default-features = false, features = ["deflate"] }
 
@@ -48,6 +49,21 @@ libc = "0.2"
 [dev-dependencies]
 aes = "0.8"
 aes-gcm = "0.10"
+flate2 = "1"
 hkdf = "0.12"
 rcgen = "0.13"
+sha2 = "0.10"
 hickory-proto = "0.24.4"
+
+[profile.dev]
+debug = 0
+incremental = true
+
+[profile.test]
+debug = 0
+incremental = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

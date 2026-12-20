@@ -77,6 +77,16 @@ const STARTUP_GROWTH_TARGET: f64 = 1.25;
 const ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP: i64 = 3;
 const DEFAULT_STARTUP_FULL_LOSS_COUNT: u64 = 8;
 const QUIC_BBR2_DEFAULT_LOSS_THRESHOLD: f64 = 0.02;
+/// Smoothed loss rate above which packet loss is treated as sustained random
+/// UDP loss rather than an isolated congestion signal.
+const SUSTAINED_RANDOM_LOSS_THRESHOLD: f64 = 0.05;
+/// Maximum smoothed loss rate compensated by BBR's ProbeBw pacing/cwnd gain
+/// (60% loss -> 2.5x cap), preventing exponential bandwidth decay when random
+/// UDP loss exceeds 20% (where 1.25 * (1 - p) < 1.0).
+const MAX_LOSS_COMPENSATION_RATE: f64 = 0.60;
+/// Fallback eviction distance for obsolete sampler entries (e.g. discarded
+/// Initial/Handshake spaces); live packets are removed individually on ACK/loss.
+const OBSOLETE_PACKET_WINDOW: PacketNumber = 4096;
 
 /// One acknowledged packet of a congestion event, quic-go's
 /// `AckedPacketInfo`.
@@ -232,7 +242,10 @@ fn bytes_from_bandwidth_and_time_delta(bandwidth: Bandwidth, delta: Nanos) -> By
 
 /// `bdpFromRttAndBandwidth`.
 fn bdp_from_rtt_and_bandwidth(rtt: Nanos, bandwidth: Bandwidth) -> ByteCount {
-    rtt.wrapping_mul(bandwidth as ByteCount) / BYTES_PER_SECOND as ByteCount / SECOND
+    let bytes =
+        (i128::from(rtt) * i128::from(bandwidth) / i128::from(BYTES_PER_SECOND * SECOND as u64))
+            .clamp(0, i128::from(ByteCount::MAX));
+    bytes as ByteCount
 }
 
 fn min_congestion_window_for_max_datagram_size(max_datagram_size: ByteCount) -> ByteCount {
@@ -270,6 +283,9 @@ pub(crate) struct BbrSender {
     current_round_trip_end: PacketNumber,
     num_loss_events_in_round: u64,
     bytes_lost_in_round: ByteCount,
+    bytes_acked_in_round: ByteCount,
+    /// EWMA of per-round packet loss ratio (0.0..=0.75) for ProbeBw loss compensation.
+    loss_rate: f64,
     max_bandwidth: WindowedFilter<Bandwidth>,
     /// The windowed minimum RTT, expiring after ten seconds.
     min_rtt: Nanos,
@@ -313,16 +329,18 @@ pub(crate) struct BbrSender {
 }
 
 impl BbrSender {
-    /// `NewBbrSender`: a 32-datagram initial window, at most 20,000.
+    /// `NewBbrSender`: a 32-datagram initial window unless overridden, at most 20,000.
     pub(crate) fn new(
         now: Time,
         initial_max_datagram_size: ByteCount,
         profile: BbrProfile,
+        initial_cwnd_packets: Option<ByteCount>,
     ) -> Self {
+        let initial_packets = initial_cwnd_packets.unwrap_or(INITIAL_CONGESTION_WINDOW_PACKETS);
         Self::with_windows(
             now,
             initial_max_datagram_size,
-            INITIAL_CONGESTION_WINDOW_PACKETS.wrapping_mul(initial_max_datagram_size),
+            initial_packets.wrapping_mul(initial_max_datagram_size),
             MAX_CONGESTION_WINDOW_PACKETS.wrapping_mul(initial_max_datagram_size),
             profile,
         )
@@ -345,6 +363,8 @@ impl BbrSender {
             current_round_trip_end: INVALID_PACKET_NUMBER,
             num_loss_events_in_round: 0,
             bytes_lost_in_round: 0,
+            bytes_acked_in_round: 0,
+            loss_rate: 0.0,
             max_bandwidth: WindowedFilter::new(BANDWIDTH_WINDOW_SIZE, compare_bandwidth),
             min_rtt: 0,
             min_rtt_timestamp: 0,
@@ -445,8 +465,18 @@ impl BbrSender {
         );
     }
 
-    /// `OnPacketSent`. quic-go reports every packet, with the bytes in
-    /// flight after counting it when it is retransmittable.
+    #[cfg(test)]
+    pub(crate) fn is_exiting_quiescence(&self) -> bool {
+        self.exiting_quiescence
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bandwidth_estimate_bps(&self) -> Bandwidth {
+        self.bandwidth_estimate()
+    }
+
+    /// `OnPacketSent`. `bytes_in_flight` is the pre-send bytes in flight before
+    /// counting this packet (0 when exiting quiescence / opening a new A0 point).
     pub(crate) fn on_packet_sent(
         &mut self,
         sent_time: Time,
@@ -456,7 +486,11 @@ impl BbrSender {
         is_retransmittable: bool,
     ) {
         self.last_sent_packet = packet_number;
-        self.bytes_in_flight = bytes_in_flight;
+        self.bytes_in_flight = if is_retransmittable {
+            bytes_in_flight.wrapping_add(bytes)
+        } else {
+            bytes_in_flight
+        };
         if bytes_in_flight == 0 {
             self.exiting_quiescence = true;
         }
@@ -489,6 +523,17 @@ impl BbrSender {
         self.recovery_window = self
             .max_congestion_window
             .min(self.recovery_window.max(self.min_congestion_window));
+    }
+
+    pub(crate) fn on_mtu_probe_lost(&mut self, packet_number: PacketNumber) {
+        self.sampler.remove_packet(packet_number);
+    }
+
+    fn loss_compensation(&self) -> f64 {
+        if self.loss_rate <= 0.0 {
+            return 1.0;
+        }
+        1.0 / (1.0 - self.loss_rate.min(MAX_LOSS_COMPENSATION_RATE))
     }
 
     pub(crate) fn in_recovery(&self) -> bool {
@@ -601,25 +646,38 @@ impl BbrSender {
             .sampler
             .total_bytes_acked()
             .wrapping_sub(total_bytes_acked_before);
+        self.bytes_acked_in_round = self.bytes_acked_in_round.wrapping_add(bytes_acked);
 
         // With the model updated, recalculate the pacing rate and windows.
         self.calculate_pacing_rate(bytes_lost);
         self.calculate_congestion_window(bytes_acked, excess_acked);
         self.calculate_recovery_window(bytes_acked, bytes_lost);
 
-        // Forget packets that can no longer be acknowledged or lost. Xray
-        // estimates the first outstanding packet from this event: fast
-        // retransmission keeps it within two of the last acknowledgement.
-        let least_unacked = match (acked_packets.last(), lost_packets.last()) {
-            (Some(acked), _) => acked.packet_number.wrapping_sub(2),
-            (None, Some(lost)) => lost.packet_number.wrapping_add(1),
-            (None, None) => unreachable!("an empty event returned early"),
-        };
-        self.sampler.remove_obsolete_packets(least_unacked);
+        // Live packets are removed from the sampler individually on ACK/loss;
+        // keep a generous fallback horizon to reap packets from discarded spaces.
+        if let Some(acked) = acked_packets.last() {
+            let cutoff = acked.packet_number.saturating_sub(OBSOLETE_PACKET_WINDOW);
+            if cutoff > 0 {
+                self.sampler.remove_obsolete_packets(cutoff);
+            }
+        }
 
         if is_round_start {
+            let round_total = self
+                .bytes_acked_in_round
+                .saturating_add(self.bytes_lost_in_round);
+            if round_total > 0 {
+                let sample =
+                    (self.bytes_lost_in_round as f64 / round_total as f64).clamp(0.0, 0.75);
+                self.loss_rate = if self.loss_rate == 0.0 {
+                    sample
+                } else {
+                    0.75 * self.loss_rate + 0.25 * sample
+                };
+            }
             self.num_loss_events_in_round = 0;
             self.bytes_lost_in_round = 0;
+            self.bytes_acked_in_round = 0;
         }
     }
 
@@ -721,15 +779,27 @@ impl BbrSender {
         let mut should_advance_gain_cycling =
             now > self.last_cycle_start.wrapping_add(self.min_rtt_estimate());
         // While probing, stay until the flight reaches the gain's target,
-        // unless losses say the buffers cannot hold that much.
+        // unless congestion losses say the buffers cannot hold that much.
+        // Under sustained random UDP loss, every round sees losses, so do not
+        // abort the 1.25x probe-up phase solely due to random loss; still cap
+        // the probe duration at 2 * min_rtt so it cannot stall below target.
+        let sustained_random_loss = self.loss_rate > SUSTAINED_RANDOM_LOSS_THRESHOLD;
+        let probe_target = if sustained_random_loss {
+            self.target_congestion_window(self.pacing_gain * self.loss_compensation())
+        } else {
+            self.target_congestion_window(self.pacing_gain)
+        };
         if self.pacing_gain > 1.0
-            && !has_losses
-            && prior_in_flight < self.target_congestion_window(self.pacing_gain)
+            && (!has_losses || sustained_random_loss)
+            && prior_in_flight < probe_target
+            && (!sustained_random_loss
+                || now <= self.last_cycle_start.wrapping_add(self.min_rtt_estimate().wrapping_mul(2)))
         {
             should_advance_gain_cycling = false;
         }
-        // While draining, leave early once the flight is down to the BDP.
-        if self.pacing_gain < 1.0 && self.bytes_in_flight <= self.target_congestion_window(1.0) {
+        // While draining, leave early once the flight is down to the compensated BDP.
+        let drain_target = self.target_congestion_window(self.loss_compensation());
+        if self.pacing_gain < 1.0 && self.bytes_in_flight <= drain_target {
             should_advance_gain_cycling = true;
         }
 
@@ -740,7 +810,7 @@ impl BbrSender {
             if self.drain_to_target
                 && self.pacing_gain < 1.0
                 && PACING_GAIN[self.cycle_current_offset] == 1.0
-                && self.bytes_in_flight > self.target_congestion_window(1.0)
+                && self.bytes_in_flight > drain_target
             {
                 return;
             }
@@ -786,7 +856,9 @@ impl BbrSender {
             self.pacing_gain = self.drain_gain;
             self.congestion_window_gain = self.high_cwnd_gain;
         }
-        if self.mode == Mode::Drain && self.bytes_in_flight <= self.target_congestion_window(1.0) {
+        if self.mode == Mode::Drain
+            && self.bytes_in_flight <= self.target_congestion_window(self.loss_compensation())
+        {
             self.enter_probe_bandwidth_mode(now);
         }
     }
@@ -880,7 +952,12 @@ impl BbrSender {
             return;
         }
 
-        let target_rate = (self.pacing_gain * self.bandwidth_estimate() as f64) as Bandwidth;
+        let gain = if self.is_at_full_bandwidth {
+            self.pacing_gain * self.loss_compensation()
+        } else {
+            self.pacing_gain
+        };
+        let target_rate = (gain * self.bandwidth_estimate() as f64) as Bandwidth;
         if self.is_at_full_bandwidth {
             self.pacing_rate = target_rate;
             return;
@@ -909,6 +986,7 @@ impl BbrSender {
                     > self.initial_congestion_window;
             if self.pacing_rate > target_rate
                 && self.bytes_lost_while_detecting_overshooting > 0
+                && self.rtt_stats_min_rtt > 0
                 && (self.has_no_app_limited_sample || lost_enough)
             {
                 self.pacing_rate = target_rate.max(bandwidth_from_delta(
@@ -929,7 +1007,8 @@ impl BbrSender {
             return;
         }
 
-        let mut target_window = self.target_congestion_window(self.congestion_window_gain);
+        let cwnd_gain = self.congestion_window_gain * self.loss_compensation();
+        let mut target_window = self.target_congestion_window(cwnd_gain);
         if self.is_at_full_bandwidth {
             // Add the largest recent ack aggregation.
             target_window = target_window.wrapping_add(self.sampler.max_ack_height());
@@ -959,10 +1038,24 @@ impl BbrSender {
             return;
         }
 
+        // Under sustained random loss, allow ProbeBw's 1.25x probe-up phase to
+        // actually put 1.25 * loss_compensation() * BDP in flight while in recovery.
+        let sustained_loss_floor = if self.loss_rate > SUSTAINED_RANDOM_LOSS_THRESHOLD {
+            Some(self.target_congestion_window(self.pacing_gain.max(1.0) * self.loss_compensation()))
+        } else {
+            None
+        };
+
         // Set up the initial recovery window.
         if self.recovery_window == 0 {
             self.recovery_window = self.bytes_in_flight.wrapping_add(bytes_acked);
-            self.recovery_window = self.min_congestion_window.max(self.recovery_window);
+            if let Some(floor) = sustained_loss_floor {
+                self.recovery_window = self.recovery_window.max(floor);
+            }
+            self.recovery_window = self
+                .min_congestion_window
+                .max(self.recovery_window)
+                .min(self.max_congestion_window);
             return;
         }
 
@@ -983,12 +1076,19 @@ impl BbrSender {
         self.recovery_window = self
             .recovery_window
             .max(self.bytes_in_flight.wrapping_add(bytes_acked));
-        self.recovery_window = self.min_congestion_window.max(self.recovery_window);
+        if let Some(floor) = sustained_loss_floor {
+            self.recovery_window = self.recovery_window.max(floor);
+        }
+        self.recovery_window = self
+            .min_congestion_window
+            .max(self.recovery_window)
+            .min(self.max_congestion_window);
     }
 
     /// Whether STARTUP ends for excessive loss.
     fn should_exit_startup_due_to_loss(&self, last_packet_send_state: &SendTimeState) -> bool {
-        if self.num_loss_events_in_round < DEFAULT_STARTUP_FULL_LOSS_COUNT
+        if self.loss_rate > SUSTAINED_RANDOM_LOSS_THRESHOLD
+            || self.num_loss_events_in_round < DEFAULT_STARTUP_FULL_LOSS_COUNT
             || !last_packet_send_state.is_valid
         {
             return false;

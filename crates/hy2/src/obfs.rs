@@ -24,25 +24,271 @@ const MIN_PASSWORD: usize = 4;
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum Obfs {
     #[serde(rename = "salamander")]
-    Salamander { password: String },
+    Salamander {
+        password: String,
+        #[serde(default, rename = "max-packet-size")]
+        max_packet_size: Option<u16>,
+    },
 }
 
 impl Obfs {
+    pub fn max_packet_size(&self) -> Option<u16> {
+        match self {
+            Self::Salamander {
+                max_packet_size, ..
+            } => *max_packet_size,
+        }
+    }
+
     pub fn salamander(&self) -> Result<Salamander> {
-        let Self::Salamander { password } = self;
+        self.salamander_with_simd(true)
+    }
+
+    pub fn salamander_with_simd(&self, use_simd: bool) -> Result<Salamander> {
+        let Self::Salamander {
+            password,
+            max_packet_size,
+        } = self;
         ensure!(
             (MIN_PASSWORD..=4096).contains(&password.len()),
             "HY2 obfs password must be 4 to 4096 bytes"
         );
-        Ok(Salamander {
-            password: password.as_bytes().into(),
-        })
+        if let Some(limit) = *max_packet_size {
+            ensure!(
+                (1200 + SALT_LEN as u16..=65507).contains(&limit),
+                "HY2 obfs max-packet-size must be 1208 to 65507 bytes"
+            );
+        }
+        Ok(Salamander::new(
+            password.as_bytes(),
+            max_packet_size.map(usize::from),
+            use_simd,
+        ))
     }
+}
+
+pub type XorFn = fn(&mut [u8], &[u8; KEY_LEN]);
+
+#[derive(Clone)]
+struct Blake2bPrefix {
+    h: [u64; 8],
+    block: [u8; 128],
+    filled: usize,
+    total: u128,
+}
+
+impl Blake2bPrefix {
+    fn new(password: &[u8]) -> Self {
+        let mut h = IV;
+        h[0] ^= 0x0101_0000 ^ KEY_LEN as u64;
+        let mut block = [0u8; 128];
+        let (mut filled, mut total) = (0usize, 0u128);
+        let mut part = password;
+        while !part.is_empty() {
+            if filled == block.len() {
+                total += block.len() as u128;
+                compress(&mut h, &block, total, false);
+                filled = 0;
+            }
+            let take = part.len().min(block.len() - filled);
+            block[filled..filled + take].copy_from_slice(&part[..take]);
+            filled += take;
+            part = &part[take..];
+        }
+        Self {
+            h,
+            block,
+            filled,
+            total,
+        }
+    }
+
+    #[inline]
+    fn finalize_with_salt(&self, salt: &[u8]) -> [u8; KEY_LEN] {
+        let mut h = self.h;
+        let mut block = self.block;
+        let mut filled = self.filled;
+        let mut total = self.total;
+        let mut part = salt;
+        while !part.is_empty() {
+            if filled == block.len() {
+                total += block.len() as u128;
+                compress(&mut h, &block, total, false);
+                filled = 0;
+            }
+            let take = part.len().min(block.len() - filled);
+            block[filled..filled + take].copy_from_slice(&part[..take]);
+            filled += take;
+            part = &part[take..];
+        }
+        total += filled as u128;
+        block[filled..].fill(0);
+        compress(&mut h, &block, total, true);
+        let mut out = [0u8; KEY_LEN];
+        for (chunk, word) in out.as_chunks_mut::<8>().0.iter_mut().zip(h) {
+            chunk.copy_from_slice(&word.to_le_bytes());
+        }
+        out
+    }
+}
+
+/// Word-at-a-time (u64) unrolled safe Rust XOR with a repeating 32-byte key.
+pub(crate) fn xor_scalar(data: &mut [u8], key: &[u8; KEY_LEN]) {
+    let k0 = u64::from_ne_bytes(key[0..8].try_into().unwrap());
+    let k1 = u64::from_ne_bytes(key[8..16].try_into().unwrap());
+    let k2 = u64::from_ne_bytes(key[16..24].try_into().unwrap());
+    let k3 = u64::from_ne_bytes(key[24..32].try_into().unwrap());
+
+    let (blocks, tail) = data.as_chunks_mut::<32>();
+    for block in blocks {
+        let (lanes, _) = block.as_chunks_mut::<8>();
+        lanes[0] = (u64::from_ne_bytes(lanes[0]) ^ k0).to_ne_bytes();
+        lanes[1] = (u64::from_ne_bytes(lanes[1]) ^ k1).to_ne_bytes();
+        lanes[2] = (u64::from_ne_bytes(lanes[2]) ^ k2).to_ne_bytes();
+        lanes[3] = (u64::from_ne_bytes(lanes[3]) ^ k3).to_ne_bytes();
+    }
+    xor_tail_scalar(tail, key);
+}
+
+#[inline]
+fn xor_tail_scalar(tail: &mut [u8], key: &[u8; KEY_LEN]) {
+    let mut offset = 0usize;
+    while offset + 8 <= tail.len() {
+        let k = u64::from_ne_bytes(key[offset..offset + 8].try_into().unwrap());
+        let chunk: &mut [u8; 8] = (&mut tail[offset..offset + 8]).try_into().unwrap();
+        *chunk = (u64::from_ne_bytes(*chunk) ^ k).to_ne_bytes();
+        offset += 8;
+    }
+    for i in offset..tail.len() {
+        tail[i] ^= key[i];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+unsafe fn xor_avx2(data: &mut [u8], key: &[u8; KEY_LEN]) {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256, _mm256_xor_si256};
+
+    // SAFETY: `key` is a 32-byte array, valid for an unaligned 256-bit load.
+    let kvec = unsafe { _mm256_loadu_si256(key.as_ptr().cast::<__m256i>()) };
+    let (blocks, tail) = data.as_chunks_mut::<32>();
+    for block in blocks {
+        let ptr = block.as_mut_ptr().cast::<__m256i>();
+        // SAFETY: `block` is a 32-byte mutable slice, valid for unaligned 256-bit load/store.
+        unsafe {
+            let v = _mm256_loadu_si256(ptr);
+            _mm256_storeu_si256(ptr, _mm256_xor_si256(v, kvec));
+        }
+    }
+    xor_tail_scalar(tail, key);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+fn xor_avx2_entry(data: &mut [u8], key: &[u8; KEY_LEN]) {
+    // SAFETY: `xor_avx2_entry` is only selected after `is_x86_feature_detected!("avx2")` succeeds.
+    unsafe { xor_avx2(data, key) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "sse2")]
+unsafe fn xor_sse2(data: &mut [u8], key: &[u8; KEY_LEN]) {
+    use std::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_storeu_si128, _mm_xor_si128};
+
+    // SAFETY: `key` is 32 bytes, so both 16-byte halves are valid for unaligned 128-bit loads.
+    let (klo, khi) = unsafe {
+        (
+            _mm_loadu_si128(key.as_ptr().cast::<__m128i>()),
+            _mm_loadu_si128(key.as_ptr().add(16).cast::<__m128i>()),
+        )
+    };
+    let (blocks, tail) = data.as_chunks_mut::<32>();
+    for block in blocks {
+        let ptr = block.as_mut_ptr();
+        // SAFETY: `block` is 32 bytes, valid for two consecutive unaligned 128-bit load/stores.
+        unsafe {
+            let lo = _mm_loadu_si128(ptr.cast::<__m128i>());
+            let hi = _mm_loadu_si128(ptr.add(16).cast::<__m128i>());
+            _mm_storeu_si128(ptr.cast::<__m128i>(), _mm_xor_si128(lo, klo));
+            _mm_storeu_si128(ptr.add(16).cast::<__m128i>(), _mm_xor_si128(hi, khi));
+        }
+    }
+    xor_tail_scalar(tail, key);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+fn xor_sse2_entry(data: &mut [u8], key: &[u8; KEY_LEN]) {
+    // SAFETY: SSE2 is guaranteed baseline on x86_64.
+    unsafe { xor_sse2(data, key) }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "neon")]
+unsafe fn xor_neon(data: &mut [u8], key: &[u8; KEY_LEN]) {
+    use std::arch::aarch64::{veorq_u8, vld1q_u8, vst1q_u8};
+
+    // SAFETY: `key` is 32 bytes, valid for two 16-byte NEON loads.
+    let (klo, khi) = unsafe { (vld1q_u8(key.as_ptr()), vld1q_u8(key.as_ptr().add(16))) };
+    let (blocks, tail) = data.as_chunks_mut::<32>();
+    for block in blocks {
+        let ptr = block.as_mut_ptr();
+        // SAFETY: `block` is 32 bytes, valid for two 16-byte NEON load/stores.
+        unsafe {
+            let lo = vld1q_u8(ptr);
+            let hi = vld1q_u8(ptr.add(16));
+            vst1q_u8(ptr, veorq_u8(lo, klo));
+            vst1q_u8(ptr.add(16), veorq_u8(hi, khi));
+        }
+    }
+    xor_tail_scalar(tail, key);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+fn xor_neon_entry(data: &mut [u8], key: &[u8; KEY_LEN]) {
+    // SAFETY: `xor_neon_entry` is only selected after `is_aarch64_feature_detected!("neon")` succeeds.
+    unsafe { xor_neon(data, key) }
+}
+
+/// Resolve the best XOR implementation once at construction (zero per-packet branching).
+pub(crate) fn select_xor_fn(use_simd: bool) -> XorFn {
+    if !use_simd {
+        return xor_scalar;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return xor_avx2_entry;
+        }
+        xor_sse2_entry
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            return xor_neon_entry;
+        }
+        xor_scalar
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        xor_scalar
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn xor_simd(data: &mut [u8], key: &[u8; KEY_LEN]) {
+    select_xor_fn(true)(data, key);
 }
 
 #[derive(Clone)]
 pub struct Salamander {
-    password: Arc<[u8]>,
+    prefix: Arc<Blake2bPrefix>,
+    max_packet_size: Option<usize>,
+    xor_fn: XorFn,
 }
 
 impl fmt::Debug for Salamander {
@@ -52,8 +298,16 @@ impl fmt::Debug for Salamander {
 }
 
 impl Salamander {
+    pub fn new(password: &[u8], max_packet_size: Option<usize>, use_simd: bool) -> Self {
+        Self {
+            prefix: Arc::new(Blake2bPrefix::new(password)),
+            max_packet_size,
+            xor_fn: select_xor_fn(use_simd),
+        }
+    }
+
     fn key(&self, salt: &[u8]) -> [u8; KEY_LEN] {
-        blake2b_256(&[&self.password, salt])
+        self.prefix.finalize_with_salt(salt)
     }
 
     /// Replaces `out` with the obfuscated form of `payload`.
@@ -62,7 +316,8 @@ impl Salamander {
         out.clear();
         out.reserve(SALT_LEN + payload.len());
         out.extend_from_slice(&salt);
-        out.extend(payload.iter().zip(key.iter().cycle()).map(|(b, k)| b ^ k));
+        out.extend_from_slice(payload);
+        (self.xor_fn)(&mut out[SALT_LEN..], &key);
     }
 
     /// Decodes `packet[from..to]` to `packet[at..]` and returns the payload
@@ -70,9 +325,8 @@ impl Salamander {
     fn open(&self, packet: &mut [u8], from: usize, to: usize, at: usize) -> Option<usize> {
         let len = (to - from).checked_sub(SALT_LEN).filter(|n| *n > 0)?;
         let key = self.key(&packet[from..from + SALT_LEN]);
-        for i in 0..len {
-            packet[at + i] = packet[from + SALT_LEN + i] ^ key[i % KEY_LEN];
-        }
+        packet.copy_within(from + SALT_LEN..from + SALT_LEN + len, at);
+        (self.xor_fn)(&mut packet[at..at + len], &key);
         Some(len)
     }
 }
@@ -105,9 +359,17 @@ impl AsyncUdpSocket for Socket {
                 .segment_size
                 .is_none_or(|n| n >= transmit.contents.len())
         );
+        if let Some(max) = self.obfs.max_packet_size
+            && SALT_LEN.saturating_add(transmit.contents.len()) > max
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "obfs packet exceeds max-packet-size",
+            ));
+        }
         SCRATCH.with_borrow_mut(|buf| {
             let mut salt = [0; SALT_LEN];
-            rand::rngs::OsRng.fill_bytes(&mut salt);
+            rand::thread_rng().fill_bytes(&mut salt);
             self.obfs.seal(salt, transmit.contents, buf);
             self.inner.try_send(&Transmit {
                 destination: transmit.destination,
@@ -128,21 +390,41 @@ impl AsyncUdpSocket for Socket {
         let count = ready!(self.inner.poll_recv(cx, bufs, meta))?;
         for (meta, buf) in meta.iter_mut().zip(bufs.iter_mut()).take(count) {
             // A coalesced read holds equal segments, the last possibly shorter.
-            let stride = meta.stride.max(1);
+            let orig_len = meta.len;
+            if orig_len == 0 {
+                meta.stride = 1;
+                continue;
+            }
+            let stride = if meta.stride == 0 { orig_len } else { meta.stride };
+            if stride <= SALT_LEN {
+                meta.len = 0;
+                meta.stride = 1;
+                continue;
+            }
             let (mut from, mut at) = (0, 0);
-            while from < meta.len {
-                let to = (from + stride).min(meta.len);
+            while from < orig_len {
+                let to = (from + stride).min(orig_len);
                 at += self.obfs.open(buf, from, to, at).unwrap_or(0);
                 from = to;
             }
             meta.len = at;
-            meta.stride = stride.saturating_sub(SALT_LEN).max(1);
+            meta.stride = if at == 0 {
+                1
+            } else if orig_len <= stride {
+                at
+            } else {
+                stride - SALT_LEN
+            };
         }
         Poll::Ready(Ok(count))
     }
 
     fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
         self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        1
     }
 
     fn max_receive_segments(&self) -> usize {
@@ -222,6 +504,7 @@ fn compress(h: &mut [u64; 8], block: &[u8; 128], bytes: u128, last: bool) {
 }
 
 /// Unkeyed BLAKE2b with a 32-byte digest (RFC 7693) over the concatenated parts.
+#[cfg(test)]
 fn blake2b_256(parts: &[&[u8]]) -> [u8; KEY_LEN] {
     let mut h = IV;
     h[0] ^= 0x0101_0000 ^ KEY_LEN as u64;
@@ -282,6 +565,7 @@ mod tests {
     fn salamander_vector_and_round_trip() {
         let obfs = Obfs::Salamander {
             password: "average_password".into(),
+            max_packet_size: None,
         }
         .salamander()
         .unwrap();
@@ -301,11 +585,252 @@ mod tests {
         assert_eq!(obfs.open(&mut [0; SALT_LEN], 0, SALT_LEN, 0), None);
         assert!(
             Obfs::Salamander {
-                password: "abc".into()
+                password: "abc".into(),
+                max_packet_size: None,
             }
             .salamander()
             .is_err()
         );
+        assert!(
+            Obfs::Salamander {
+                password: "abcd".into(),
+                max_packet_size: Some(1207),
+            }
+            .salamander()
+            .is_err()
+        );
+        assert!(
+            Obfs::Salamander {
+                password: "abcd".into(),
+                max_packet_size: Some(65508),
+            }
+            .salamander()
+            .is_err()
+        );
+        let valid = Obfs::Salamander {
+            password: "abcd".into(),
+            max_packet_size: Some(1208),
+        };
+        assert_eq!(valid.max_packet_size(), Some(1208));
+        assert!(valid.salamander().is_ok());
+    }
+
+    #[test]
+    fn socket_rejects_packet_exceeding_max_packet_size() {
+        #[derive(Debug)]
+        struct NoopSocket;
+
+        #[derive(Debug)]
+        struct NoopPoller;
+
+        impl UdpPoller for NoopPoller {
+            fn poll_writable(self: Pin<&mut Self>, _cx: &mut Context) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncUdpSocket for NoopSocket {
+            fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+                Box::pin(NoopPoller)
+            }
+            fn try_send(&self, _transmit: &Transmit) -> io::Result<()> {
+                Ok(())
+            }
+            fn poll_recv(
+                &self,
+                _cx: &mut Context,
+                _bufs: &mut [IoSliceMut<'_>],
+                _meta: &mut [RecvMeta],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Pending
+            }
+            fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
+                Ok(([127, 0, 0, 1], 1).into())
+            }
+        }
+
+        let obfs = Obfs::Salamander {
+            password: "abcd".into(),
+            max_packet_size: Some(1208),
+        }
+        .salamander()
+        .unwrap();
+        let socket = Socket {
+            inner: Arc::new(NoopSocket),
+            obfs,
+        };
+        let dst = ([127, 0, 0, 1], 443).into();
+        let ok_payload = vec![0u8; 1200];
+        assert!(
+            socket
+                .try_send(&Transmit {
+                    destination: dst,
+                    ecn: None,
+                    contents: &ok_payload,
+                    segment_size: None,
+                    src_ip: None,
+                })
+                .is_ok()
+        );
+        let big_payload = vec![0u8; 1201];
+        let err = socket
+            .try_send(&Transmit {
+                destination: dst,
+                ecn: None,
+                contents: &big_payload,
+                segment_size: None,
+                src_ip: None,
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("max-packet-size"));
+        assert_eq!(socket.max_transmit_segments(), 1);
+    }
+
+    #[test]
+    fn socket_poll_recv_handles_gro_short_trailing_and_all_short_segments() {
+        #[derive(Debug)]
+        struct StubSocket(Vec<u8>, usize);
+
+        #[derive(Debug)]
+        struct StubPoller;
+
+        impl UdpPoller for StubPoller {
+            fn poll_writable(self: Pin<&mut Self>, _cx: &mut Context) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncUdpSocket for StubSocket {
+            fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+                Box::pin(StubPoller)
+            }
+            fn try_send(&self, _transmit: &Transmit) -> io::Result<()> {
+                Ok(())
+            }
+            fn poll_recv(
+                &self,
+                _cx: &mut Context,
+                bufs: &mut [IoSliceMut<'_>],
+                meta: &mut [RecvMeta],
+            ) -> Poll<io::Result<usize>> {
+                bufs[0][..self.0.len()].copy_from_slice(&self.0);
+                meta[0].len = self.0.len();
+                meta[0].stride = self.1;
+                Poll::Ready(Ok(1))
+            }
+            fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
+                Ok(([127, 0, 0, 1], 1).into())
+            }
+        }
+
+        let obfs = Obfs::Salamander {
+            password: "abcd".into(),
+            max_packet_size: None,
+        }
+        .salamander()
+        .unwrap();
+
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // 1. Two full 20-byte sealed segments (12-byte plaintext each) + trailing 5-byte short fragment.
+        let mut seg1 = Vec::new();
+        let mut seg2 = Vec::new();
+        obfs.seal(*b"salt0001", b"first_packet", &mut seg1);
+        obfs.seal(*b"salt0002", b"secondpacket", &mut seg2);
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&seg1);
+        wire.extend_from_slice(&seg2);
+        wire.extend_from_slice(&[0xff; 5]);
+
+        let sock = Socket {
+            inner: Arc::new(StubSocket(wire, seg1.len())),
+            obfs: obfs.clone(),
+        };
+        let mut buf = [0u8; 128];
+        let mut meta = [RecvMeta::default()];
+        let count = {
+            let mut slices = [IoSliceMut::new(&mut buf)];
+            match sock.poll_recv(&mut cx, &mut slices, &mut meta) {
+                Poll::Ready(Ok(n)) => n,
+                other => panic!("unexpected poll_recv result: {other:?}"),
+            }
+        };
+        assert_eq!(count, 1);
+        assert_eq!(meta[0].len, 24);
+        assert_eq!(meta[0].stride, 12);
+        let mut chunks = buf[..meta[0].len].chunks(meta[0].stride);
+        assert_eq!(chunks.next().unwrap(), b"first_packet");
+        assert_eq!(chunks.next().unwrap(), b"secondpacket");
+        assert!(chunks.next().is_none());
+
+        // 2. Single short datagram where stride > orig_len -> stride collapses to decoded payload length.
+        let mut single = Vec::new();
+        obfs.seal(*b"salt0003", b"tiny", &mut single);
+        let sock_single = Socket {
+            inner: Arc::new(StubSocket(single, 1200)),
+            obfs: obfs.clone(),
+        };
+        let mut meta = [RecvMeta::default()];
+        let _ = {
+            let mut slices = [IoSliceMut::new(&mut buf)];
+            sock_single.poll_recv(&mut cx, &mut slices, &mut meta)
+        };
+        assert_eq!(meta[0].len, 4);
+        assert_eq!(meta[0].stride, 4);
+        assert_eq!(&buf[..meta[0].len], b"tiny");
+
+        // 3. All-short GRO stride <= SALT_LEN discards safely with non-zero stride.
+        let sock_short = Socket {
+            inner: Arc::new(StubSocket(vec![0u8; 16], 8)),
+            obfs,
+        };
+        let mut meta = [RecvMeta::default()];
+        let _ = {
+            let mut slices = [IoSliceMut::new(&mut buf)];
+            sock_short.poll_recv(&mut cx, &mut slices, &mut meta)
+        };
+        assert_eq!(meta[0].len, 0);
+        assert_eq!(meta[0].stride, 1);
+    }
+
+    #[test]
+    fn xor_simd_matches_xor_scalar_across_lengths_0_to_257() {
+        let key: [u8; KEY_LEN] = std::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(11));
+        for len in 0..=257 {
+            let orig: Vec<u8> = (0..len)
+                .map(|i| ((i as u32).wrapping_mul(131).wrapping_add(len as u32) & 0xff) as u8)
+                .collect();
+            let mut scalar_buf = orig.clone();
+            let mut simd_buf = orig.clone();
+            xor_scalar(&mut scalar_buf, &key);
+            xor_simd(&mut simd_buf, &key);
+            assert_eq!(simd_buf, scalar_buf, "xor_simd != xor_scalar at len={len}");
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut sse2_buf = orig.clone();
+                xor_sse2_entry(&mut sse2_buf, &key);
+                assert_eq!(sse2_buf, scalar_buf, "xor_sse2 != xor_scalar at len={len}");
+            }
+            // Involution check: applying again restores original bytes.
+            xor_simd(&mut simd_buf, &key);
+            assert_eq!(simd_buf, orig, "double xor did not restore at len={len}");
+        }
+    }
+
+    #[test]
+    fn blake2b_prefix_matches_full_hash() {
+        let salt = *b"01234567";
+        for pw_len in [4, 16, 120, 127, 128, 129, 255, 256, 300] {
+            let pw: Vec<u8> = (0..pw_len).map(|i| (i % 251) as u8).collect();
+            let prefix = Blake2bPrefix::new(&pw);
+            assert_eq!(
+                prefix.finalize_with_salt(&salt),
+                blake2b_256(&[&pw, &salt]),
+                "prefix mismatch at pw_len={pw_len}"
+            );
+        }
     }
     const VECTOR_PACKET: &str = "73616c7473616c74629e00c8449fbb1bf03060e69c79fc17e98af82eed5b5cd18396dd983e38f21b7e930dca0bd0bd07a37737b99761a452bd89f424";
 }

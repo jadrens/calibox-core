@@ -2,6 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use std::io::Read;
 pub const ECH: u16 = 0xfe0d;
+pub const ALPN: u16 = 16;
 pub const SNI: u16 = 0;
 
 pub fn take<'a>(input: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
@@ -41,6 +42,9 @@ pub fn extract_sni(raw: &[u8]) -> Option<String> {
     }
     let rec_len = u16::from_be_bytes([raw[3], raw[4]]) as usize;
     let payload = raw.get(5..5 + rec_len)?;
+    if payload.len() < 4 || payload[0] != 1 {
+        return None;
+    }
     let hs_len = u32::from_be_bytes([0, payload[1], payload[2], payload[3]]) as usize;
     let body = payload.get(4..payload.len().min(4 + hs_len))?;
     if body.len() < 35 {
@@ -70,6 +74,64 @@ pub fn extract_sni(raw: &[u8]) -> Option<String> {
         }
     }
     None
+}
+
+/// Permissively extract offered ALPN protocol names from a TLS ClientHello record.
+pub fn extract_alpns(raw: &[u8]) -> Vec<String> {
+    let mut alpns = Vec::new();
+    if raw.len() < 45 || raw[0] != 22 || raw[1] != 3 || raw[5] != 1 {
+        return alpns;
+    }
+    let rec_len = u16::from_be_bytes([raw[3], raw[4]]) as usize;
+    let Some(payload) = raw.get(5..5 + rec_len) else {
+        return alpns;
+    };
+    if payload.len() < 4 || payload[0] != 1 {
+        return alpns;
+    }
+    let hs_len = u32::from_be_bytes([0, payload[1], payload[2], payload[3]]) as usize;
+    let Some(body) = payload.get(4..payload.len().min(4 + hs_len)) else {
+        return alpns;
+    };
+    if body.len() < 35 {
+        return alpns;
+    }
+    let mut input = &body[34..];
+    let Ok(sid) = byte(&mut input) else { return alpns };
+    if take(&mut input, sid as usize).is_err() || block(&mut input).is_err() {
+        return alpns;
+    }
+    let Ok(comp) = byte(&mut input) else { return alpns };
+    if take(&mut input, comp as usize).is_err() {
+        return alpns;
+    }
+    let Ok(mut exts) = block(&mut input) else {
+        return alpns;
+    };
+    while !exts.is_empty() {
+        let (Ok(ty), Ok(data)) = (number(&mut exts), block(&mut exts)) else {
+            break;
+        };
+        if ty == ALPN {
+            let mut list = data;
+            let Ok(mut protocols) = block(&mut list) else {
+                break;
+            };
+            while !protocols.is_empty() {
+                let Ok(len) = byte(&mut protocols) else {
+                    break;
+                };
+                let Ok(proto) = take(&mut protocols, usize::from(len)) else {
+                    break;
+                };
+                if let Ok(s) = std::str::from_utf8(proto) {
+                    alpns.push(s.to_owned());
+                }
+            }
+            break;
+        }
+    }
+    alpns
 }
 fn grease(t: u16) -> bool {
     t & 0x0f0f == 0x0a0a && t >> 8 == t & 255
@@ -191,5 +253,18 @@ impl Hello {
             out[index..index + 2].copy_from_slice(&(size as u16).to_be_bytes());
         }
         Ok((out, offset))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_sni;
+
+    #[test]
+    fn extract_sni_rejects_short_first_record_without_panicking() {
+        let mut crafted = vec![22, 3, 1, 0, 1, 1];
+        crafted.extend_from_slice(&[22, 3, 1, 0, 40]);
+        crafted.resize(51, 0);
+        assert_eq!(extract_sni(&crafted), None);
     }
 }

@@ -6,13 +6,21 @@ use hickory_proto::{
         rdata::{A, AAAA},
     },
 };
-use std::{net::ToSocketAddrs, sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, duplex},
     net::{TcpListener, UdpSocket},
     sync::{OwnedSemaphorePermit, Semaphore},
     time::timeout,
 };
+
+const MAX_CONCURRENT_QUERIES: usize = 1024;
+const MAX_TCP_CONNECTIONS: usize = 1024;
+const CONNECTION_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
+const TCP_FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const TCP_IDLE_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(3);
+const TCP_PRESSURE_IDLE_TIMEOUT: Duration = Duration::from_millis(500);
+const SYSTEM_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The same resolver handles explicit queries and intercepted TCP/UDP flows.
 #[derive(Clone)]
@@ -23,27 +31,58 @@ pub struct Resolver {
     hosts: Arc<hosts::HostTable>,
     filter: Arc<filter::FakeIpFilter>,
     answers: Arc<debug::AnswerCache>,
+    messages: Arc<debug::MessageCache>,
     upstream: upstream::UpstreamPool,
     proxy_server_answers: Arc<debug::AnswerCache>,
     proxy_server_upstream: upstream::UpstreamPool,
+    update_answers: Arc<debug::AnswerCache>,
+    update_upstream: upstream::UpstreamPool,
     hijack: bool,
     queries: Arc<Semaphore>,
     connections: Arc<Semaphore>,
 }
 
 impl Resolver {
-    pub fn new(mut config: Config, system_hosts: &str) -> Result<Self> {
+    pub fn new(config: Config, system_hosts: &str) -> Result<Self> {
+        Self::new_with_previous(config, system_hosts, None)
+    }
+
+    pub fn new_with_previous(
+        mut config: Config,
+        system_hosts: &str,
+        previous_pool: Option<&Arc<Pool>>,
+    ) -> Result<Self> {
         config.normalize();
         let filter = filter::FakeIpFilter::new(&std::mem::take(&mut config.fake_ip_filter))
             .map_err(anyhow::Error::msg)?;
-        let upstream = upstream::UpstreamPool::new(&config.nameserver, &config.default_nameserver)?;
-        let proxy_server_upstream = if !config.proxy_server_nameserver.is_empty() {
-            upstream::UpstreamPool::new(
-                &config.proxy_server_nameserver,
-                &config.default_nameserver,
+        if let Some(iface) = config.interface_name.as_deref() {
+            calibox_transport::net::validate_interface_name(iface)?;
+        }
+        let iface = config.interface_name.as_deref();
+        let upstream = upstream::UpstreamPool::new_with_interface(
+            &config.ns,
+            &config.core_ns,
+            iface,
+        )?;
+        let proxy_server_upstream = if !config.proxy_ns.is_empty() {
+            upstream::UpstreamPool::new_with_interface(
+                &config.proxy_ns,
+                &config.core_ns,
+                iface,
             )?
-        } else if !config.default_nameserver.is_empty() && config.nameserver.is_empty() {
-            upstream::UpstreamPool::new(&config.default_nameserver, &[])?
+        } else if !config.core_ns.is_empty() && config.ns.is_empty() {
+            upstream::UpstreamPool::new_with_interface(&config.core_ns, &[], iface)?
+        } else {
+            upstream::UpstreamPool::new(&[], &[])?
+        };
+        let update_upstream = if !config.update_ns.is_empty() {
+            upstream::UpstreamPool::new_with_interface(
+                &config.update_ns,
+                &config.core_ns,
+                iface,
+            )?
+        } else if !config.core_ns.is_empty() && config.ns.is_empty() {
+            upstream::UpstreamPool::new_with_interface(&config.core_ns, &[], iface)?
         } else {
             upstream::UpstreamPool::new(&[], &[])?
         };
@@ -57,12 +96,21 @@ impl Resolver {
         let hijack = config.dns_hijack;
         let pool = if config.enable {
             hosts.validate(&config.fake_ip)?;
-            Some(Arc::new(Pool::open(config)?))
+            if let Some(prev) = previous_pool.filter(|p| p.reusable_for(&config)) {
+                Some(Arc::clone(prev))
+            } else {
+                Some(Arc::new(Pool::open(config)?))
+            }
         } else {
             config.cache.validate()?;
             config.fake_ip.validate()?;
             None
         };
+        if hijack && (!upstream.is_configured() || upstream.uses_system()) {
+            tracing::warn!(
+                "dns-hijack is enabled while using unmarked system DNS (getaddrinfo); configure explicit IP/DoH/DoT/DoQ upstreams in dns.ns to avoid DNS recursion under TUN"
+            );
+        }
         Ok(Self {
             pool,
             ipv6,
@@ -70,20 +118,32 @@ impl Resolver {
             hosts: Arc::new(hosts),
             filter: Arc::new(filter),
             answers: Arc::default(),
+            messages: Arc::default(),
             upstream,
             proxy_server_answers: Arc::default(),
             proxy_server_upstream,
+            update_answers: Arc::default(),
+            update_upstream,
             hijack,
-            queries: Arc::new(Semaphore::new(256)),
-            connections: Arc::new(Semaphore::new(128)),
+            queries: Arc::new(Semaphore::new(MAX_CONCURRENT_QUERIES)),
+            connections: Arc::new(Semaphore::new(MAX_TCP_CONNECTIONS)),
         })
     }
 
     pub fn flush_dns(&self) {
         self.answers.flush();
+        self.messages.flush();
         self.upstream.flush();
         self.proxy_server_answers.flush();
         self.proxy_server_upstream.flush();
+        self.update_answers.flush();
+        self.update_upstream.flush();
+    }
+
+    /// Evict upstream DNS socket pools (DoQ QUIC, DoH HTTP, DoT/TCP) and cached A/AAAA answers
+    /// after a physical network switch or sleep-wake without discarding Fake-IP leases.
+    pub fn on_network_changed(&self) {
+        self.flush_dns();
     }
 
     fn usable(&self, ip: IpAddr) -> bool {
@@ -93,7 +153,9 @@ impl Resolver {
             .is_some_and(|pool| pool.contains(ip.to_canonical()))
     }
 
+    #[cfg(test)]
     fn system_answers(&self, name: &str) -> std::io::Result<Vec<IpAddr>> {
+        use std::net::ToSocketAddrs;
         if let Some(ips) = self.answers.get(name) {
             return Ok(ips);
         }
@@ -123,11 +185,28 @@ impl Resolver {
                                 .lookup_ips(host, self.ipv6, move |ip| resolver.usable(ip))
                                 .await
                         } else {
-                            let addresses = tokio::net::lookup_host((host, port)).await?;
-                            let ips = addresses
-                                .map(|addr| addr.ip())
-                                .filter(|ip| self.usable(*ip))
-                                .collect();
+                            let addresses = timeout(
+                                SYSTEM_LOOKUP_TIMEOUT,
+                                tokio::net::lookup_host((host, port)),
+                            )
+                            .await
+                            .context("system DNS lookup timed out")??;
+                            let mut raw_count = 0usize;
+                            let mut seen = HashSet::new();
+                            let mut ips = Vec::new();
+                            for addr in addresses {
+                                raw_count += 1;
+                                let ip = addr.ip();
+                                if self.usable(ip) && seen.insert(ip) {
+                                    ips.push(ip);
+                                }
+                            }
+                            if raw_count > 0 && ips.is_empty() {
+                                tracing::warn!(
+                                    host,
+                                    "system DNS returned only fake-IP addresses; possible getaddrinfo recursion"
+                                );
+                            }
                             Ok((ips, Duration::MAX))
                         }
                     })
@@ -148,22 +227,52 @@ impl Resolver {
         Ok(addresses)
     }
 
-    /// Resolves outbound proxy server hostnames using `proxy-server-nameserver`
-    /// when configured, falling back to `nameserver`, `default-nameserver`, or OS DNS.
+    /// Resolves outbound proxy server hostnames using `proxy-ns`
+    /// when configured, falling back to `ns`, `core-ns`, or OS DNS.
     pub async fn proxy_server_addresses(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+        self.resolve_specialized(
+            host,
+            port,
+            &self.proxy_server_upstream,
+            &self.proxy_server_answers,
+            "proxy server DNS found no usable address",
+        )
+        .await
+    }
+
+    /// Resolves update endpoint hostnames using `update-ns`
+    /// when configured, falling back to `ns`, `core-ns`, or OS DNS.
+    pub async fn update_addresses(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+        self.resolve_specialized(
+            host,
+            port,
+            &self.update_upstream,
+            &self.update_answers,
+            "update DNS found no usable address",
+        )
+        .await
+    }
+
+    async fn resolve_specialized(
+        &self,
+        host: &str,
+        port: u16,
+        upstream: &upstream::UpstreamPool,
+        cache: &debug::AnswerCache,
+        empty_err: &'static str,
+    ) -> Result<Vec<SocketAddr>> {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(vec![SocketAddr::new(ip, port)]);
         }
-        if !self.proxy_server_upstream.is_configured() {
+        if !upstream.is_configured() {
             return self.direct_addresses(host, port).await;
         }
         let mut answers: Vec<_> = match self.hosts.lookup(host) {
             Some(ips) => ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect(),
-            None => self
-                .proxy_server_answers
+            None => cache
                 .lookup_or_resolve(host, || async {
                     let resolver = self.clone();
-                    self.proxy_server_upstream
+                    upstream
                         .lookup_ips(host, self.ipv6, move |ip| resolver.usable(ip))
                         .await
                 })
@@ -178,10 +287,7 @@ impl Resolver {
             answers.retain(SocketAddr::is_ipv4);
         }
         answers.retain(|addr| self.usable(addr.ip()));
-        ensure!(
-            !answers.is_empty(),
-            "proxy server DNS found no usable address"
-        );
+        ensure!(!answers.is_empty(), "{empty_err}");
         Ok(answers)
     }
 
@@ -199,50 +305,67 @@ impl Resolver {
 
     async fn exchange_packet(&self, data: Vec<u8>, udp: bool) -> Result<Vec<u8>> {
         ensure!(data.len() <= 4096, "oversized DNS request");
-        let permit = self.queries.clone().try_acquire_owned()?;
+        let permit = timeout(Duration::from_secs(2), self.queries.clone().acquire_owned())
+            .await
+            .context("DNS query concurrency limit timed out")??;
         let resolver = self.clone();
         let fut = async move {
             let _permit = permit;
             let request = Message::from_vec(&data)?;
             let limit = udp.then(|| usize::from(request.max_payload()).min(65507));
-            if !resolver.upstream.is_configured() {
-                return tokio::task::spawn_blocking(move || {
-                    encode_response(answer(&resolver, &request)?, limit)
-                })
-                .await?;
-            }
-            let r = resolver.clone();
-            let req_for_local = request.clone();
-            if let Some(local) =
-                tokio::task::spawn_blocking(move || local_answer(&r, &req_for_local)).await??
-            {
+            if let Some(local) = local_answer_async(&resolver, &request).await? {
                 return encode_response(local, limit);
             }
-            let r = resolver.clone();
-            let response = match resolver
-                .upstream
-                .exchange(&request, resolver.ipv6, move |ip| r.usable(ip))
+            if !resolver.upstream.is_configured() {
+                let response = system_answer_async(&resolver, &request).await?;
+                return encode_response(response, limit);
+            }
+            let mut response = match resolver
+                .messages
+                .lookup_or_exchange(&request, || {
+                    let r = resolver.clone();
+                    let mut req = request.clone();
+                    let edns = req.extensions_mut().get_or_insert_default();
+                    if edns.max_payload() < 4096 {
+                        edns.set_max_payload(4096);
+                    }
+                    async move {
+                        let r_usable = r.clone();
+                        let mut resp = r
+                            .upstream
+                            .exchange(&req, r.ipv6, move |ip| r_usable.usable(ip))
+                            .await?;
+                        sanitize_upstream_response(&r, &mut resp);
+                        Ok(resp)
+                    }
+                })
                 .await
             {
-                Ok(mut resp) => {
-                    sanitize_upstream_response(&resolver, &mut resp);
-                    resp
-                }
+                Ok(resp) => resp,
                 Err(error) => {
                     tracing::warn!(%error, "DNS upstream exchange failed");
                     servfail(&request)
                 }
             };
+            if request.extensions().is_none() {
+                *response.extensions_mut() = None;
+            }
             encode_response(response, limit)
         };
         timeout(Duration::from_secs(10), fut).await?
     }
 
     pub fn connect(&self) -> Result<DuplexStream> {
-        let permit = self.connections.clone().try_acquire_owned()?;
         let (client, server) = duplex(8192);
         let resolver = self.clone();
-        tokio::spawn(async move { resolver.serve_stream(server, permit).await });
+        let sem = self.connections.clone();
+        tokio::spawn(async move {
+            let Some(permit) = acquire_connection_permit(sem).await else {
+                tracing::debug!("DNS hijack connection rejected after permit wait timeout");
+                return;
+            };
+            resolver.serve_stream(server, permit).await;
+        });
         Ok(client)
     }
 
@@ -251,16 +374,45 @@ impl Resolver {
         mut stream: impl AsyncRead + AsyncWrite + Unpin,
         _permit: OwnedSemaphorePermit,
     ) {
+        let mut first = true;
         loop {
-            let request = tcp_request(self, &mut stream);
-            if !matches!(timeout(Duration::from_secs(10), request).await, Ok(Ok(()))) {
+            let idle_timeout = if first {
+                TCP_FIRST_REQUEST_TIMEOUT
+            } else if self.connections.available_permits() < MAX_TCP_CONNECTIONS / 8 {
+                TCP_PRESSURE_IDLE_TIMEOUT
+            } else {
+                TCP_IDLE_KEEPALIVE_TIMEOUT
+            };
+            let size = match timeout(idle_timeout, stream.read_u16()).await {
+                Ok(Ok(size)) => size as usize,
+                _ => break,
+            };
+            first = false;
+            if !matches!(
+                timeout(
+                    TCP_FIRST_REQUEST_TIMEOUT,
+                    tcp_request_body(self, &mut stream, size),
+                )
+                .await,
+                Ok(Ok(()))
+            ) {
                 break;
             }
         }
     }
 }
 
-fn local_answer(resolver: &Resolver, request: &Message) -> Result<Option<Message>> {
+async fn acquire_connection_permit(sem: Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
+    match sem.clone().try_acquire_owned() {
+        Ok(permit) => Some(permit),
+        Err(_) => match timeout(CONNECTION_ACQUIRE_TIMEOUT, sem.acquire_owned()).await {
+            Ok(Ok(permit)) => Some(permit),
+            _ => None,
+        },
+    }
+}
+
+async fn local_answer_async(resolver: &Resolver, request: &Message) -> Result<Option<Message>> {
     let mut response = Message::new();
     response
         .set_id(request.id())
@@ -280,35 +432,37 @@ fn local_answer(resolver: &Resolver, request: &Message) -> Result<Option<Message
     if v6 && !resolver.ipv6 {
         return Ok(Some(response));
     }
-    if query.query_class() != DNSClass::IN || !(query.query_type() == RecordType::A || v6) {
-        return Ok(None);
-    }
     let Some(pool) = resolver.pool.as_deref() else {
         return Ok(None);
     };
     let name = query.name().to_ascii();
-    let mut add = |ip, ttl| {
-        let data = match ip {
-            IpAddr::V4(ip) if !v6 => RData::A(A(ip)),
-            IpAddr::V6(ip) if v6 => RData::AAAA(AAAA(ip)),
-            _ => return,
-        };
-        response.add_answer(Record::from_rdata(query.name().clone(), ttl, data));
-    };
+    if query.query_class() != DNSClass::IN || !(query.query_type() == RecordType::A || v6) {
+        if resolver.filter.matches(&name) {
+            return Ok(None);
+        }
+        return Ok(Some(response));
+    }
+    let trimmed = name.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        return Ok(Some(response));
+    }
+    if trimmed.parse::<IpAddr>().is_ok() {
+        response.set_response_code(ResponseCode::NXDomain);
+        return Ok(Some(response));
+    }
     if let Some(ips) = resolver.hosts.lookup(&name) {
         for &ip in ips {
-            add(ip, pool.cfg.cache.ttl);
+            add_record(&mut response, query.name(), v6, ip, pool.ttl());
         }
         return Ok(Some(response));
     }
     if !resolver.filter.matches(&name) {
-        let space = if v6 { &pool.v6 } else { &pool.v4 };
-        if space.size == 0 {
+        if !pool.has_space(v6) {
             return Ok(Some(response));
         }
-        match pool.lease(&name, now()?, v6) {
+        match pool.lease_async(&name, now()?, v6).await {
             Ok(ip) => {
-                add(ip, pool.cfg.cache.ttl);
+                add_record(&mut response, query.name(), v6, ip, pool.ttl());
                 tracing::debug!(%name,%ip,"fake-ip lease");
             }
             Err(error) => {
@@ -319,6 +473,81 @@ fn local_answer(resolver: &Resolver, request: &Message) -> Result<Option<Message
         return Ok(Some(response));
     }
     Ok(None)
+}
+
+fn add_record(
+    response: &mut Message,
+    name: &hickory_proto::rr::Name,
+    v6: bool,
+    ip: IpAddr,
+    ttl: u32,
+) {
+    let data = match ip {
+        IpAddr::V4(ip) if !v6 => RData::A(A(ip)),
+        IpAddr::V6(ip) if v6 => RData::AAAA(AAAA(ip)),
+        _ => return,
+    };
+    response.add_answer(Record::from_rdata(name.clone(), ttl, data));
+}
+
+async fn system_answer_async(resolver: &Resolver, request: &Message) -> Result<Message> {
+    let mut response = Message::new();
+    response
+        .set_id(request.id())
+        .set_message_type(MessageType::Response)
+        .set_recursion_desired(request.recursion_desired())
+        .set_recursion_available(true);
+    let query = &request.queries()[0];
+    response.add_query(query.clone());
+    let v6 = query.query_type() == RecordType::AAAA;
+    if query.query_class() != DNSClass::IN
+        || !(query.query_type() == RecordType::A || (v6 && resolver.ipv6))
+    {
+        return Ok(response);
+    }
+    let name = query.name().to_ascii();
+    let addresses = resolver
+        .answers
+        .lookup_or_resolve(&name, || async {
+            let host = name.trim_end_matches('.');
+            let addrs = timeout(SYSTEM_LOOKUP_TIMEOUT, tokio::net::lookup_host((host, 0)))
+                .await
+                .context("system DNS lookup timed out")??;
+            let mut raw_count = 0usize;
+            let mut seen = HashSet::new();
+            let mut ips = Vec::new();
+            for addr in addrs {
+                raw_count += 1;
+                let ip = addr.ip();
+                if resolver.usable(ip) && seen.insert(ip) {
+                    ips.push(ip);
+                }
+            }
+            if raw_count > 0 && ips.is_empty() {
+                tracing::warn!(
+                    host,
+                    "system DNS returned only fake-IP addresses; possible getaddrinfo recursion"
+                );
+            }
+            Ok::<_, anyhow::Error>((ips, Duration::MAX))
+        })
+        .await;
+    match addresses {
+        Ok(addresses) => {
+            for ip in addresses {
+                let data = match ip {
+                    IpAddr::V4(ip) if !v6 => RData::A(A(ip)),
+                    IpAddr::V6(ip) if v6 => RData::AAAA(AAAA(ip)),
+                    _ => continue,
+                };
+                response.add_answer(Record::from_rdata(query.name().clone(), 0, data));
+            }
+        }
+        Err(_) => {
+            response.set_response_code(ResponseCode::ServFail);
+        }
+    }
+    Ok(response)
 }
 
 fn encode_response(response: Message, limit: Option<usize>) -> Result<Vec<u8>> {
@@ -375,6 +604,7 @@ fn servfail(request: &Message) -> Message {
     response
 }
 
+#[cfg(test)]
 fn answer(resolver: &Resolver, request: &Message) -> Result<Message> {
     let mut response = Message::new();
     response
@@ -410,18 +640,17 @@ fn answer(resolver: &Resolver, request: &Message) -> Result<Message> {
     if let Some(pool) = pool {
         if let Some(ips) = resolver.hosts.lookup(&name) {
             for &ip in ips {
-                add(ip, pool.cfg.cache.ttl);
+                add(ip, pool.ttl());
             }
             return Ok(response);
         }
         if !resolver.filter.matches(&name) {
-            let space = if v6 { &pool.v6 } else { &pool.v4 };
-            if space.size == 0 {
+            if !pool.has_space(v6) {
                 return Ok(response);
             }
             match pool.lease(&name, now()?, v6) {
                 Ok(ip) => {
-                    add(ip, pool.cfg.cache.ttl);
+                    add(ip, pool.ttl());
                     tracing::debug!(%name,%ip,"fake-ip lease");
                 }
                 Err(error) => {
@@ -446,11 +675,11 @@ fn answer(resolver: &Resolver, request: &Message) -> Result<Message> {
     }
     Ok(response)
 }
-async fn tcp_request(
+async fn tcp_request_body(
     resolver: &Resolver,
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    size: usize,
 ) -> Result<()> {
-    let size = stream.read_u16().await? as usize;
     ensure!(size <= 4096, "oversized DNS request");
     let mut bytes = vec![0; size];
     stream.read_exact(&mut bytes).await?;
@@ -473,13 +702,53 @@ pub async fn prepare(
     Ok(run(resolver, udp, tcp))
 }
 
+fn is_transient_udp_error(error: &std::io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::InvalidData
+            | std::io::ErrorKind::OutOfMemory
+            | std::io::ErrorKind::HostUnreachable
+            | std::io::ErrorKind::NetworkUnreachable
+    ) {
+        return true;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if matches!(error.raw_os_error(), Some(90 | 105)) {
+        // EMSGSIZE | ENOBUFS
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    if matches!(error.raw_os_error(), Some(40 | 55)) {
+        // EMSGSIZE | ENOBUFS
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(10040 | 10055)) {
+        // WSAEMSGSIZE | WSAENOBUFS
+        return true;
+    }
+    false
+}
+
 async fn run(resolver: Resolver, udp: Arc<UdpSocket>, tcp: TcpListener) -> Result<()> {
     let mut buf = [0; 4096];
     loop {
         let resolver = resolver.clone();
         tokio::select! {
             result = udp.recv_from(&mut buf) => {
-                let (n, addr) = result?;
+                let (n, addr) = match result {
+                    Ok(packet) => packet,
+                    Err(error) if is_transient_udp_error(&error) => {
+                        tracing::debug!(%error, "ignoring transient DNS UDP recv error");
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
                 let bytes = buf[..n].to_vec();
                 let socket = udp.clone();
                 tokio::spawn(async move {
@@ -490,8 +759,11 @@ async fn run(resolver: Resolver, udp: Arc<UdpSocket>, tcp: TcpListener) -> Resul
             }
             result = calibox_transport::net::accept(&tcp) => {
                 let (stream, _) = result?;
-                let Ok(permit) = resolver.connections.clone().try_acquire_owned() else {continue};
+                let sem = resolver.connections.clone();
                 tokio::spawn(async move {
+                    let Some(permit) = acquire_connection_permit(sem).await else {
+                        return;
+                    };
                     resolver.serve_stream(stream, permit).await;
                 });
             }
@@ -553,7 +825,7 @@ mod tests {
             (true, true, true, "192.0.2.2"),
         ] {
             let cfg = serde_json::from_value(json!({
-                "hosts":{"enable":enabled,"use-system":system_on,"use-config":config_on,
+                "hosts":{"enable":enabled,"enable-system":system_on,"enable-config":config_on,
                          "entries":{"Name.TEST.":"192.0.2.2"}},
                 "fake-ip":{"mode":"sequential"},"cache":{"capacity":1}
             }))?;
@@ -582,7 +854,7 @@ mod tests {
     async fn ipv6_controls_dns_and_direct_domain_results_only() -> Result<()> {
         for ipv6 in [false, true] {
             let cfg = serde_json::from_value(json!({
-                "ipv6":ipv6,"prefer":"ipv6",
+                "enable-ipv6":ipv6,"prefer":"ipv6",
                 "hosts":{"enable":true,"entries":{"dual.test":["127.0.0.1","::1"]}},
                 "fake-ip":{"mode":"sequential"}
             }))?;
@@ -605,5 +877,67 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn connect_waits_for_connection_permit_instead_of_immediate_reject() -> Result<()> {
+        let cfg = serde_json::from_value(json!({
+            "hosts": { "enable": true, "entries": { "ok.test": "192.0.2.10" } },
+            "fake-ip": { "mode": "sequential" }
+        }))?;
+        let resolver = Resolver::new(cfg, "")?;
+        // Drain all connection permits temporarily.
+        let held = resolver
+            .connections
+            .clone()
+            .acquire_many_owned(MAX_TCP_CONNECTIONS as u32)
+            .await?;
+
+        // connect() must not fail immediately while permits are saturated.
+        let mut client = resolver.connect()?;
+        let mut req = Message::new();
+        req.set_id(0x1234)
+            .set_message_type(MessageType::Query)
+            .set_op_code(OpCode::Query)
+            .set_recursion_desired(true)
+            .add_query(Query::query(Name::from_ascii("ok.test.")?, RecordType::A));
+        let wire = req.to_vec()?;
+        client.write_u16(wire.len() as u16).await?;
+        client.write_all(&wire).await?;
+        client.flush().await?;
+
+        // Release permits shortly after; the waiting connect() task should proceed.
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(held);
+        });
+
+        let resp_len = timeout(Duration::from_secs(2), client.read_u16()).await?? as usize;
+        let mut resp_bytes = vec![0u8; resp_len];
+        client.read_exact(&mut resp_bytes).await?;
+        let resp = Message::from_vec(&resp_bytes)?;
+        assert_eq!(resp.id(), 0x1234);
+        assert_eq!(resp.response_code(), ResponseCode::NoError);
+        assert_eq!(resp.answers().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn dns_interface_name_validates() {
+        let ok = Config {
+            enable: false,
+            interface_name: Some("card4g".into()),
+            ..Config::default()
+        };
+        assert!(Resolver::new(ok, "").is_ok());
+
+        for bad in ["", "eth/0", "0123456789abcdef"] {
+            let cfg = Config {
+                enable: false,
+                interface_name: Some(bad.into()),
+                ..Config::default()
+            };
+            assert!(Resolver::new(cfg, "").is_err(), "expected error for {bad:?}");
+        }
     }
 }

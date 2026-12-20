@@ -3,7 +3,7 @@ use rusqlite::{Connection, Transaction, params};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Algorithm {
     #[default]
@@ -13,14 +13,21 @@ pub enum Algorithm {
     Lfu,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+fn default_restart_ttl() -> u32 {
+    60
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Cache {
     pub algorithm: Algorithm,
     pub ttl: u32,
     pub retention: u32,
     pub capacity: u32,
+    #[serde(rename(deserialize = "enable-sliding"))]
     pub sliding: bool,
+    #[serde(rename = "restart-ttl", default = "default_restart_ttl")]
+    pub restart_ttl: u32,
     #[serde(skip_serializing)]
     pub database: Option<PathBuf>,
 }
@@ -33,6 +40,7 @@ impl Default for Cache {
             retention: 86400,
             capacity: 65536,
             sliding: true,
+            restart_ttl: default_restart_ttl(),
             database: None,
         }
     }
@@ -64,10 +72,10 @@ impl Cache {
         Ok(())
     }
 
-    pub(super) fn make_room(&self, tx: &Transaction<'_>, active: i64) -> Result<()> {
+    pub(super) fn make_room(&self, tx: &Connection, active: i64) -> Result<Vec<i64>> {
         let remove = active + 1 - i64::from(self.capacity);
         if remove <= 0 {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let order = match self.algorithm {
             Algorithm::Reject => bail!("fake-ip capacity reached"),
@@ -75,16 +83,40 @@ impl Cache {
             Algorithm::Lru => "last_used, slot",
             Algorithm::Lfu => "hits, last_used, slot",
         };
-        // Keep the old IPs reserved until expiry, just like an explicit flush.
+        // Delete evicted leases so their fake IPs can be immediately reused by
+        // AddressSpace::allocate instead of remaining blocked until retention expiry.
         // Failure to allocate the replacement rolls back the eviction too.
-        tx.execute(
-            &format!(
-                "UPDATE leases SET domain=NULL WHERE slot IN (
-            SELECT slot FROM leases WHERE domain IS NOT NULL ORDER BY {order} LIMIT ?1)"
-            ),
-            [remove],
-        )?;
-        Ok(())
+        let mut stmt = tx.prepare(&format!(
+            "DELETE FROM leases WHERE slot IN (
+            SELECT slot FROM leases WHERE domain IS NOT NULL ORDER BY {order} LIMIT ?1) RETURNING slot"
+        ))?;
+        let evicted = stmt
+            .query_map([remove], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<i64>, _>>()?;
+        Ok(evicted)
+    }
+
+    pub(super) fn evict_for_family(
+        &self,
+        tx: &Connection,
+        ipv6: bool,
+        exclude_slot: i64,
+    ) -> Result<Vec<i64>> {
+        let order = match self.algorithm {
+            Algorithm::Reject => return Ok(Vec::new()),
+            Algorithm::Fifo => "slot",
+            Algorithm::Lru => "last_used, slot",
+            Algorithm::Lfu => "hits, last_used, slot",
+        };
+        let col = if ipv6 { "ipv6" } else { "ipv4" };
+        let mut stmt = tx.prepare(&format!(
+            "DELETE FROM leases WHERE slot IN (
+            SELECT slot FROM leases WHERE domain IS NOT NULL AND {col} IS NOT NULL AND slot != ?1 ORDER BY {order} LIMIT 1) RETURNING slot"
+        ))?;
+        let evicted = stmt
+            .query_map([exclude_slot], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<i64>, _>>()?;
+        Ok(evicted)
     }
 
     pub(super) fn touch(

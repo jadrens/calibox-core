@@ -7,6 +7,24 @@ use tokio::{sync::mpsc, task::JoinSet, time::timeout};
 
 const IDLE: Duration = Duration::from_secs(60);
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_STATELESS_IN_FLIGHT: usize = 16;
+
+/// The send half of a split connected UDP flow.
+#[async_trait]
+pub trait DatagramSend: Send {
+    async fn send(&mut self, packet: Vec<u8>) -> Result<()>;
+}
+
+/// The receive half of a split connected UDP flow. recv must be cancellation safe.
+#[async_trait]
+pub trait DatagramRecv: Send {
+    async fn recv(&mut self) -> Result<Vec<u8>>;
+    /// A full-cone socket may receive a reply from a different endpoint.
+    /// None preserves the original destination, including a Fake-IP mapping.
+    fn reply_peer(&self) -> Option<SocketAddr> {
+        None
+    }
+}
 
 /// A connected UDP flow. recv must be cancellation safe. Dropping closes the association.
 #[async_trait]
@@ -16,6 +34,12 @@ pub trait Datagram: Send {
     /// A full-cone socket may receive a reply from a different endpoint.
     /// None preserves the original destination, including a Fake-IP mapping.
     fn reply_peer(&self) -> Option<SocketAddr> {
+        None
+    }
+    /// Split into independent send and receive halves so uplink backpressure
+    /// cannot block downlink receives. Returns `None` if unsupported, leaving
+    /// `self` intact.
+    fn try_split(&mut self) -> Option<(Box<dyn DatagramSend>, Box<dyn DatagramRecv>)> {
         None
     }
 }
@@ -89,17 +113,24 @@ pub async fn exchange(mut session: Association, packet: Vec<u8>) -> Result<Vec<u
     .await?
 }
 
+struct SessionEntry {
+    tx: mpsc::Sender<Vec<u8>>,
+    abort: tokio::task::AbortHandle,
+    last_active: u64,
+}
+
 /// Each ingress owns its session table and supplies the original return address as K.
 /// Include the target and any transport-specific session ID in that key.
 pub struct Sessions<K> {
     limit: usize,
     last_overflow: Option<tokio::time::Instant>,
     idle: Duration,
-    inputs: HashMap<K, mpsc::Sender<Vec<u8>>>,
+    access_seq: u64,
+    inputs: HashMap<K, SessionEntry>,
     output: mpsc::Sender<Reply<K>>,
     replies: mpsc::Receiver<Reply<K>>,
     update_peer: Option<fn(&mut K, SocketAddr)>,
-    tasks: JoinSet<()>,
+    tasks: JoinSet<K>,
 }
 
 impl<K: Clone + Eq + Hash + Send + 'static> Sessions<K> {
@@ -109,6 +140,7 @@ impl<K: Clone + Eq + Hash + Send + 'static> Sessions<K> {
             limit,
             last_overflow: None,
             idle: IDLE,
+            access_seq: 0,
             inputs: HashMap::new(),
             output,
             replies,
@@ -127,45 +159,94 @@ impl<K: Clone + Eq + Hash + Send + 'static> Sessions<K> {
         self.idle = idle;
     }
 
+    fn next_seq(&mut self) -> u64 {
+        self.access_seq = self.access_seq.wrapping_add(1);
+        self.access_seq
+    }
+
     pub fn send(&mut self, key: K, handler: &Arc<dyn Handler>, flow: Flow, packet: Vec<u8>) {
-        while self.tasks.try_join_next().is_some() {}
-        let packet = match self.inputs.get(&key) {
-            Some(tx) => match tx.try_send(packet) {
-                Err(mpsc::error::TrySendError::Closed(packet)) => packet,
+        while let Some(res) = self.tasks.try_join_next() {
+            if let Ok(finished) = res
+                && let std::collections::hash_map::Entry::Occupied(entry) =
+                    self.inputs.entry(finished)
+                && entry.get().tx.is_closed()
+            {
+                entry.remove();
+            }
+        }
+        let packet = match self.inputs.get_mut(&key) {
+            Some(entry) => match entry.tx.try_send(packet) {
+                Err(mpsc::error::TrySendError::Closed(packet)) => {
+                    self.inputs.remove(&key);
+                    packet
+                }
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     tracing::debug!("UDP flow queue full, dropping datagram");
                     return;
                 }
-                Ok(()) => return,
+                Ok(()) => {
+                    entry.last_active = self.access_seq.wrapping_add(1);
+                    self.access_seq = entry.last_active;
+                    return;
+                }
             },
             None => packet,
         };
+        if self.limit == 0 {
+            return;
+        }
+        if self.inputs.len() > self.tasks.len().saturating_add(64) {
+            self.inputs.retain(|_, entry| !entry.tx.is_closed());
+        }
         if self.inputs.len() >= self.limit {
-            self.inputs.retain(|_, tx| !tx.is_closed());
-            if self.inputs.len() >= self.limit {
+            self.inputs.retain(|_, entry| !entry.tx.is_closed());
+            while self.inputs.len() >= self.limit {
+                let Some(lru_key) = self
+                    .inputs
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_active)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                if let Some(evicted) = self.inputs.remove(&lru_key) {
+                    evicted.abort.abort();
+                }
                 if self
                     .last_overflow
                     .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
                 {
-                    tracing::warn!(limit = self.limit, "UDP session limit reached");
+                    tracing::warn!(
+                        limit = self.limit,
+                        "UDP session limit reached, evicting LRU session"
+                    );
                     self.last_overflow = Some(tokio::time::Instant::now());
                 }
-                return;
             }
         }
         let (tx, rx) = mpsc::channel(32);
-        self.inputs.insert(key.clone(), tx);
         let output = self.output.clone();
         let handler = handler.clone();
         let idle = self.idle;
-        self.tasks.spawn(async move {
-            if relay(handler, flow, key, packet, rx, output, idle)
+        let task_key = key.clone();
+        let abort = self.tasks.spawn(async move {
+            if relay(handler, flow, task_key.clone(), packet, rx, output, idle)
                 .await
                 .is_err()
             {
                 tracing::debug!("UDP association ended");
             }
+            task_key
         });
+        let last_active = self.next_seq();
+        self.inputs.insert(
+            key,
+            SessionEntry {
+                tx,
+                abort,
+                last_active,
+            },
+        );
     }
 
     pub async fn recv(&mut self) -> (K, Vec<u8>) {
@@ -174,6 +255,10 @@ impl<K: Clone + Eq + Hash + Send + 'static> Sessions<K> {
             .recv()
             .await
             .expect("table owns the output sender");
+        if let Some(entry) = self.inputs.get_mut(&key) {
+            entry.last_active = self.access_seq.wrapping_add(1);
+            self.access_seq = entry.last_active;
+        }
         if let (Some(update), Some(peer)) = (self.update_peer, peer) {
             update(&mut key, peer);
         }
@@ -183,7 +268,7 @@ impl<K: Clone + Eq + Hash + Send + 'static> Sessions<K> {
 
 type Reply<K> = (K, Option<SocketAddr>, Vec<u8>);
 
-async fn relay<K: Clone>(
+async fn relay<K: Clone + Send + 'static>(
     handler: Arc<dyn Handler>,
     flow: Flow,
     key: K,
@@ -195,27 +280,79 @@ async fn relay<K: Clone>(
     let session = timeout(IO_TIMEOUT, handler.associate(flow.clone())).await??;
     let Some(mut session) = session else {
         // DNS and request/reply handlers process each request independently.
-        let mut packet = first;
-        loop {
-            let reply = timeout(IO_TIMEOUT, handler.exchange(flow.clone(), packet)).await??;
-            output
-                .send((key.clone(), None, reply))
-                .await
-                .map_err(|_| anyhow::anyhow!("UDP ingress closed"))?;
-            let Some(next) = timeout(idle, input.recv()).await? else {
-                return Ok(());
-            };
-            packet = next;
+        // Run exchanges concurrently (bounded) so one slow/failing query never
+        // head-of-line blocks or aborts the session for other queued packets.
+        let mut in_flight: JoinSet<Result<Vec<u8>>> = JoinSet::new();
+        let spawn_exchange = |set: &mut JoinSet<Result<Vec<u8>>>, pkt: Vec<u8>| {
+            let handler = handler.clone();
+            let flow = flow.clone();
+            set.spawn(async move {
+                match timeout(IO_TIMEOUT, handler.exchange(flow, pkt)).await {
+                    Ok(res) => res,
+                    Err(_) => Err(anyhow::anyhow!("UDP exchange timed out")),
+                }
+            });
+        };
+        spawn_exchange(&mut in_flight, first);
+        let deadline = tokio::time::sleep(idle);
+        tokio::pin!(deadline);
+        let mut input_closed = false;
+        while !input_closed || !in_flight.is_empty() {
+            tokio::select! {
+                _ = &mut deadline, if in_flight.is_empty() => return Ok(()),
+                Some(res) = in_flight.join_next(), if !in_flight.is_empty() => {
+                    deadline.as_mut().reset(tokio::time::Instant::now() + idle);
+                    match res {
+                        Ok(Ok(reply)) => {
+                            if output.send((key.clone(), None, reply)).await.is_err() {
+                                return Ok(());
+                            }
+                        }
+                        Ok(Err(error)) => {
+                            tracing::debug!(%error, "stateless UDP exchange failed");
+                        }
+                        Err(error) => {
+                            tracing::debug!(%error, "stateless UDP exchange task failed");
+                        }
+                    }
+                }
+                packet = input.recv(), if !input_closed && in_flight.len() < MAX_STATELESS_IN_FLIGHT => {
+                    match packet {
+                        Some(pkt) => {
+                            deadline.as_mut().reset(tokio::time::Instant::now() + idle);
+                            spawn_exchange(&mut in_flight, pkt);
+                        }
+                        None => {
+                            input_closed = true;
+                        }
+                    }
+                }
+            }
         }
+        return Ok(());
     };
     timeout(IO_TIMEOUT, session.send(first)).await??;
+    let throttle = (idle / 4).min(Duration::from_secs(1));
+    let mut last_reset = tokio::time::Instant::now();
+    let deadline = tokio::time::sleep_until(last_reset + idle);
+    tokio::pin!(deadline);
     loop {
         tokio::select! {
-            _ = tokio::time::sleep(idle) => return Ok(()),
+            _ = &mut deadline => return Ok(()),
             packet = input.recv() => {
+                let now = tokio::time::Instant::now();
+                if now.saturating_duration_since(last_reset) >= throttle {
+                    last_reset = now;
+                    deadline.as_mut().reset(now + idle);
+                }
                 timeout(IO_TIMEOUT, session.send(packet.context("UDP ingress closed")?)).await??;
             }
             reply = session.recv() => {
+                let now = tokio::time::Instant::now();
+                if now.saturating_duration_since(last_reset) >= throttle {
+                    last_reset = now;
+                    deadline.as_mut().reset(now + idle);
+                }
                 if output.send((key.clone(), session.reply_peer(), reply?)).await.is_err() { return Ok(()) }
             }
         }
@@ -252,14 +389,43 @@ mod tests {
         let mut sessions = Sessions::new(1);
         sessions.send(1, &handler, flow.clone(), vec![1]);
         assert_eq!(sessions.recv().await, (1, vec![1]));
-        sessions.send(2, &handler, flow.clone(), vec![2]);
-        assert!(!sessions.inputs.contains_key(&2));
         tokio::time::advance(IDLE).await;
         sessions.tasks.join_next().await.unwrap().unwrap();
         sessions.send(2, &handler, flow, vec![3]);
         assert_eq!(sessions.recv().await, (2, vec![3]));
-        let input = sessions.inputs[&2].clone();
+        let input = sessions.inputs[&2].tx.clone();
         drop(sessions);
         timeout(IO_TIMEOUT, input.closed()).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn evicts_lru_session_when_at_capacity() {
+        let handler: Arc<dyn Handler> = Arc::new(Echo);
+        let flow = Flow {
+            user: None,
+            inbound: "test".into(),
+            source: "127.0.0.1:32000".parse().unwrap(),
+            host: "localhost".into(),
+            port: 53,
+        };
+        let mut sessions = Sessions::new(2);
+        sessions.send(1, &handler, flow.clone(), vec![10]);
+        assert_eq!(sessions.recv().await, (1, vec![10]));
+        sessions.send(2, &handler, flow.clone(), vec![20]);
+        assert_eq!(sessions.recv().await, (2, vec![20]));
+
+        // Touch session 1 so session 2 becomes the least-recently-used entry.
+        sessions.send(1, &handler, flow.clone(), vec![11]);
+        assert_eq!(sessions.recv().await, (1, vec![11]));
+
+        let evicted_tx = sessions.inputs[&2].tx.clone();
+
+        // Admitting session 3 at capacity=2 evicts session 2 and serves session 3 immediately.
+        sessions.send(3, &handler, flow, vec![30]);
+        assert!(sessions.inputs.contains_key(&1));
+        assert!(!sessions.inputs.contains_key(&2));
+        assert!(sessions.inputs.contains_key(&3));
+        assert_eq!(sessions.recv().await, (3, vec![30]));
+        timeout(IO_TIMEOUT, evicted_tx.closed()).await.unwrap();
     }
 }

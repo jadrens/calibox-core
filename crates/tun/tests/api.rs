@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use calibox_transport::Handler;
-use calibox_tun::{Config, Stack, prepare, serve};
+use calibox_tun::{Config, ForwardIcmp, Stack, prepare, serve};
 use serde_json::json;
 
 #[test]
@@ -31,27 +31,43 @@ fn public_contract() {
         auto_route,
         auto_redirect,
         strict_route,
+        auto_route_lan,
         route_exclude_address,
         exclude_interface,
         exclude_uid,
         exclude_uid_range,
         routing_mark,
         endpoint_independent_nat,
-        icmp,
+        forward_icmp,
         max_tcp_sessions,
         max_udp_sessions,
+        file_descriptor,
+        tcp_buffer_size,
+        relay_buffer_size,
+        checksum_fn,
+        dns_enabled,
+        dns_hijack,
+        fake_ip_ranges,
     } = config;
+    assert_eq!(file_descriptor, None);
+    assert_eq!(tcp_buffer_size, None);
+    assert_eq!(relay_buffer_size, None);
+    assert!(checksum_fn.is_none());
+    assert!(!dns_enabled);
+    assert!(!dns_hijack);
+    assert!(fake_ip_ranges.is_empty());
     assert_eq!(mtu, 1420);
     assert!(!auto_route);
     assert!(!auto_redirect);
     assert!(!strict_route);
+    assert!(!auto_route_lan);
     assert!(route_exclude_address.is_empty());
     assert!(exclude_interface.is_empty());
     assert!(exclude_uid.is_empty());
     assert!(exclude_uid_range.is_empty());
-    assert_eq!(routing_mark, 2022);
+    assert_eq!(routing_mark, 2026);
     assert!(!endpoint_independent_nat);
-    assert!(icmp);
+    assert_eq!(forward_icmp, ForwardIcmp::Blackhole);
     assert_eq!(max_tcp_sessions, 8192);
     assert_eq!(max_udp_sessions, 2048);
     assert_eq!(stack, Stack::Smoltcp);
@@ -74,7 +90,7 @@ fn supported_stacks_and_validation() {
     for stack in ["smoltcp", "mixed", "system"] {
         let cfg: Config = serde_json::from_value(json!({
             "stack": stack,
-            "endpoint-independent-nat": true
+            "enable-endpoint-independent-nat": true
         }))
         .unwrap();
         assert!(cfg.addresses().is_ok());
@@ -103,10 +119,36 @@ fn supported_stacks_and_validation() {
 
     // strict-route requires auto-route
     let bad_strict: Config = serde_json::from_value(json!({
-        "strict-route": true
+        "enable-strict-route": true
     }))
     .unwrap();
     assert!(bad_strict.addresses().is_err());
+
+    // enable-auto-route-lan requires auto-route or auto-redirect
+    let bad_lan: Config = serde_json::from_value(json!({
+        "enable-auto-route-lan": true
+    }))
+    .unwrap();
+    assert!(bad_lan.addresses().is_err());
+
+    let ok_lan_route: Config = serde_json::from_value(json!({
+        "enable-auto-route": true,
+        "enable-auto-route-lan": true,
+        "addresses": ["172.19.0.1/24", "fd00:19::1/64"],
+        "route-exclude-address": ["172.31.0.1/32", "fd25:a07c:6a30::1/128"]
+    }))
+    .unwrap();
+    assert!(ok_lan_route.auto_route_lan);
+    assert!(ok_lan_route.addresses().is_ok());
+
+    let ok_lan_redirect: Config = serde_json::from_value(json!({
+        "enable-auto-redirect": true,
+        "enable-auto-route-lan": true,
+        "route-exclude-address": ["172.31.0.1/32"]
+    }))
+    .unwrap();
+    assert!(ok_lan_redirect.auto_route_lan);
+    assert!(ok_lan_redirect.addresses().is_ok());
 
     // exclude-interface and exclude-uid require auto-route or auto-redirect
     let bad_excl: Config = serde_json::from_value(json!({
@@ -116,13 +158,48 @@ fn supported_stacks_and_validation() {
     assert!(bad_excl.addresses().is_err());
 
     let ok_excl: Config = serde_json::from_value(json!({
-        "auto-route": true,
-        "auto-redirect": true,
-        "strict-route": true,
+        "enable-auto-route": true,
+        "enable-auto-redirect": true,
+        "enable-strict-route": true,
         "exclude-interface": ["ap0", "wlan0"],
         "exclude-uid": [1000],
         "exclude-uid-range": ["2000:2010"]
     }))
     .unwrap();
     assert!(ok_excl.addresses().is_ok());
+
+    for (raw, expected) in [
+        ("blackhole", ForwardIcmp::Blackhole),
+        ("none", ForwardIcmp::Blackhole),
+        ("NONE", ForwardIcmp::Blackhole),
+        ("local", ForwardIcmp::Local),
+        ("proxy", ForwardIcmp::Proxy),
+        ("direct", ForwardIcmp::Direct),
+        ("wlan0", ForwardIcmp::Device("wlan0".into())),
+        ("eth0.10", ForwardIcmp::Device("eth0.10".into())),
+    ] {
+        let cfg: Config = serde_json::from_value(json!({ "forward-icmp": raw })).unwrap();
+        assert_eq!(cfg.forward_icmp, expected);
+    }
+    let none_cfg: Config = serde_json::from_value(json!({ "forward-icmp": "none" })).unwrap();
+    assert_eq!(
+        serde_json::to_value(&none_cfg).unwrap()["forward-icmp"],
+        json!("blackhole")
+    );
+    for invalid in ["", "..", ".", "bad iface", "dev/0", "interface-name-way-too-long"] {
+        assert!(
+            serde_json::from_value::<Config>(json!({ "forward-icmp": invalid })).is_err(),
+            "expected invalid forward-icmp {invalid:?} to fail"
+        );
+    }
+
+    let peer_wrap_cfg: Config = serde_json::from_value(json!({
+        "addresses": ["172.19.0.2/30", "fdfe:dcba:9876::2/126"]
+    }))
+    .unwrap();
+    let dns_ips = peer_wrap_cfg.dns_intercept_ips();
+    assert!(dns_ips.contains(&"172.19.0.2".parse().unwrap()));
+    assert!(dns_ips.contains(&"172.19.0.1".parse().unwrap()));
+    assert!(dns_ips.contains(&"fdfe:dcba:9876::2".parse().unwrap()));
+    assert!(dns_ips.contains(&"fdfe:dcba:9876::1".parse().unwrap()));
 }

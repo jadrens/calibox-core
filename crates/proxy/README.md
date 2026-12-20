@@ -42,12 +42,13 @@ fn build(value: Value) -> Result<Arc<dyn Handler>> {
 {"type":"https","server":"127.0.0.1","port":8443,"tls":{"server-name":"proxy.example","ca-file":"certs/ca.pem"}}
 ```
 
-SOCKS5 入站和出站分别可用 `{"type":"socks5"}` 和 `{"type":"socks5","server":"127.0.0.1","port":1080}`。明文 HTTP 使用 `"type":"http"`。单端口混合入站使用 `"type":"mixed"`（按首字节 `0x05` 识别 SOCKS5，其余按明文 HTTP 处理，共用 `auth` / `users` 认证）。
+SOCKS5 入站和出站分别可用 `{"type":"socks5"}` 和 `{"type":"socks5","server":"127.0.0.1","port":1080}`。明文 HTTP 使用 `"type":"http"`。单端口混合入站使用 `"type":"mixed"`（按首字节 `0x05` 识别 SOCKS5，其余按明文 HTTP 处理，仅支持通过 `users` 配置认证，省略 `users` 表示免认证）。
 
 | 字段 | 适用范围 | 规则 |
 | --- | --- | --- |
 | `type` | 两端必填 | `http`、`https`、`socks5`、`mixed`（仅入站） |
-| `auth` | 两端可选 | 含非空字符串 `username`、`password` 的对象。省略表示免认证。HTTP Basic 用户名不能含冒号，SOCKS5 按 RFC 1929 限制每项为 1–255 字节；`mixed` 同时满足两项约束 |
+| 入站 `users` | 入站可选 | 含非空 `username`、`password` 的对象数组（不可为空数组，用户名不得重复）；省略表示免认证 |
+| 出站 `auth` | 出站可选 | 含非空字符串 `username`、`password` 的对象。省略表示免认证。HTTP Basic 用户名不能含冒号，SOCKS5 按 RFC 1929 限制每项为 1–255 字节；`mixed` 同时满足两项约束 |
 | `server`、`port` | 出站必填 | 代理主机名或无方括号 IP，端口为 1–65535 的整数 |
 | `tls.cert`、`tls.key` | HTTPS 入站必填 | PEM 证书链和 PEM 私钥路径 |
 | `tls.server-name` | HTTPS 出站可选 | 证书校验名称，域名用于 SNI，默认取 `server`。 |

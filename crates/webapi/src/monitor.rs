@@ -1,6 +1,7 @@
 use std::convert::Infallible;
 use std::fmt::{self, Write as _};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -8,7 +9,7 @@ use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use futures_util::stream;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -67,7 +68,9 @@ const ALLOWED_FIELDS: &[&str] = &[
 ];
 
 const SENSITIVE_KEYS: &[&str] = &[
+    "access-token",
     "access_token",
+    "api-key",
     "api_key",
     "apikey",
     "auth",
@@ -75,8 +78,11 @@ const SENSITIVE_KEYS: &[&str] = &[
     "cookie",
     "passwd",
     "password",
+    "private-key",
     "private_key",
     "secret",
+    "short-password",
+    "splice-secret",
     "token",
 ];
 
@@ -90,9 +96,20 @@ enum LogLevel {
 }
 
 impl LogLevel {
-    fn parse(raw: Option<&str>) -> Self {
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::Debug,
+            1 => Self::Info,
+            2 => Self::Warning,
+            3 => Self::Error,
+            4 => Self::Silent,
+            _ => Self::Info,
+        }
+    }
+
+    fn parse_with_default(raw: Option<&str>, default: Self) -> Self {
         match raw.map(str::trim).filter(|s| !s.is_empty()) {
-            None => Self::Info,
+            None => default,
             Some(s) if s.eq_ignore_ascii_case("debug") => Self::Debug,
             Some(s) if s.eq_ignore_ascii_case("info") => Self::Info,
             Some(s) if s.eq_ignore_ascii_case("warning") || s.eq_ignore_ascii_case("warn") => {
@@ -108,8 +125,13 @@ impl LogLevel {
             {
                 Self::Silent
             }
-            Some(_) => Self::Info,
+            Some(_) => default,
         }
+    }
+
+    #[cfg(test)]
+    fn parse(raw: Option<&str>) -> Self {
+        Self::parse_with_default(raw, Self::Info)
     }
 
     fn from_tracing(level: &Level) -> Option<Self> {
@@ -170,12 +192,24 @@ impl MemorySnapshot {
 
 struct LogHub {
     tx: broadcast::Sender<LogEntry>,
+    redact_logs: Arc<AtomicBool>,
 }
 
 impl LogHub {
     fn new(capacity: usize) -> Self {
         let (tx, _) = broadcast::channel(capacity.max(1));
-        Self { tx }
+        Self {
+            tx,
+            redact_logs: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    fn set_redact_logs(&self, enabled: bool) {
+        self.redact_logs.store(enabled, Ordering::Relaxed);
+    }
+
+    fn redact_logs(&self) -> bool {
+        self.redact_logs.load(Ordering::Relaxed)
     }
 
     fn subscribe(&self) -> broadcast::Receiver<LogEntry> {
@@ -186,6 +220,33 @@ impl LogHub {
     fn receiver_count(&self) -> usize {
         self.tx.receiver_count()
     }
+}
+
+static GLOBAL_LOG_LEVEL: AtomicU8 = AtomicU8::new(LogLevel::Info as u8);
+
+/// Configure whether `/logs` redacts sensitive tokens and credentials.
+pub fn set_redact_logs(enabled: bool) {
+    global_log_hub().set_redact_logs(enabled);
+}
+
+/// Set the global runtime log level (used as default for `/logs` and dynamic tracing filtering).
+pub fn set_log_level(level: &str) {
+    let parsed = LogLevel::parse_with_default(Some(level), LogLevel::Info);
+    GLOBAL_LOG_LEVEL.store(parsed as u8, Ordering::Relaxed);
+}
+
+/// Return the current global runtime log level name (`debug`, `info`, `warning`, `error`, `silent`).
+pub fn log_level() -> &'static str {
+    LogLevel::from_u8(GLOBAL_LOG_LEVEL.load(Ordering::Relaxed)).as_str()
+}
+
+/// Return whether a `tracing::Level` passes the current global runtime log level.
+pub fn allows_tracing_level(level: &Level) -> bool {
+    let min = LogLevel::from_u8(GLOBAL_LOG_LEVEL.load(Ordering::Relaxed));
+    if min == LogLevel::Silent {
+        return false;
+    }
+    LogLevel::from_tracing(level).is_some_and(|lvl| lvl >= min)
 }
 
 /// Emit an info-level routing decision even when the embedding host owns tracing.
@@ -199,7 +260,7 @@ pub fn route(network: &str, inbound: &str, outbound: &str) {
     let payload = format!("{network} inbound={inbound} outbound={outbound}");
     let _ = hub.tx.send(LogEntry {
         level: LogLevel::Info,
-        payload: sanitize_text(&payload, MAX_PAYLOAD_BYTES),
+        payload: sanitize_text_with_redaction(&payload, MAX_PAYLOAD_BYTES, hub.redact_logs()),
     });
 }
 
@@ -212,18 +273,24 @@ fn global_log_hub() -> &'static LogHub {
 #[derive(Clone)]
 pub struct LogLayer {
     tx: broadcast::Sender<LogEntry>,
+    redact_logs: Arc<AtomicBool>,
 }
 
 impl LogLayer {
     pub fn new() -> Self {
+        let hub = global_log_hub();
         Self {
-            tx: global_log_hub().tx.clone(),
+            tx: hub.tx.clone(),
+            redact_logs: Arc::clone(&hub.redact_logs),
         }
     }
 
     #[cfg(test)]
     fn with_hub(hub: &LogHub) -> Self {
-        Self { tx: hub.tx.clone() }
+        Self {
+            tx: hub.tx.clone(),
+            redact_logs: Arc::clone(&hub.redact_logs),
+        }
     }
 }
 
@@ -248,7 +315,7 @@ impl<S: Subscriber> Layer<S> for LogLayer {
             return;
         };
 
-        let mut visitor = SafeFieldVisitor::default();
+        let mut visitor = SafeFieldVisitor::new(self.redact_logs.load(Ordering::Relaxed));
         event.record(&mut visitor);
 
         let Some(payload) = visitor.finish() else {
@@ -267,21 +334,33 @@ fn is_allowed_field(name: &str) -> bool {
     ALLOWED_FIELDS.binary_search(&name).is_ok()
 }
 
-#[derive(Default)]
 struct SafeFieldVisitor {
+    redact: bool,
     message: Option<String>,
     fields: Vec<(&'static str, String)>,
 }
 
 impl SafeFieldVisitor {
+    fn new(redact: bool) -> Self {
+        Self {
+            redact,
+            message: None,
+            fields: Vec::new(),
+        }
+    }
+
     fn record_value(&mut self, field: &Field, raw: String) {
         let name = field.name();
         if name == "message" {
-            self.message = Some(sanitize_text(&raw, MAX_PAYLOAD_BYTES));
+            self.message = Some(sanitize_text_with_redaction(
+                &raw,
+                MAX_PAYLOAD_BYTES,
+                self.redact,
+            ));
             return;
         }
         if is_allowed_field(name) {
-            let clean = sanitize_text(&raw, MAX_FIELD_BYTES);
+            let clean = sanitize_text_with_redaction(&raw, MAX_FIELD_BYTES, self.redact);
             if !clean.is_empty() {
                 self.fields.push((name, clean));
             }
@@ -341,7 +420,12 @@ impl Visit for SafeFieldVisitor {
     }
 }
 
+#[cfg(test)]
 fn sanitize_text(input: &str, max_bytes: usize) -> String {
+    sanitize_text_with_redaction(input, max_bytes, true)
+}
+
+fn sanitize_text_with_redaction(input: &str, max_bytes: usize, redact: bool) -> String {
     let mut normalized = String::with_capacity(input.len().min(max_bytes));
     let mut prev_space = false;
     for ch in input.chars() {
@@ -359,8 +443,12 @@ fn sanitize_text(input: &str, max_bytes: usize) -> String {
     while normalized.ends_with(' ') {
         normalized.pop();
     }
-    let redacted = redact_sensitive(&normalized);
-    truncate_utf8(&redacted, max_bytes)
+    if redact {
+        let redacted = redact_sensitive(&normalized);
+        truncate_utf8(&redacted, max_bytes)
+    } else {
+        truncate_utf8(&normalized, max_bytes)
+    }
 }
 
 fn redact_sensitive(input: &str) -> String {
@@ -396,7 +484,7 @@ fn is_boundary_before(bytes: &[u8], idx: usize) -> bool {
     }
     matches!(
         bytes[idx - 1],
-        b' ' | b'?' | b'&' | b';' | b',' | b'(' | b'[' | b'{' | b'"' | b'\''
+        b' ' | b'?' | b'&' | b';' | b',' | b'(' | b'[' | b'{' | b'"' | b'\'' | b'-'
     )
 }
 
@@ -414,48 +502,91 @@ fn find_value_end(bytes: &[u8], start: usize) -> usize {
     end
 }
 
-fn match_auth_scheme(lower: &str, idx: usize) -> Option<(usize, usize)> {
-    let bytes = lower.as_bytes();
-    if !is_boundary_before(bytes, idx) {
+fn find_value_span(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
+    if pos >= bytes.len() {
         return None;
     }
+    if matches!(bytes[pos], b'"' | b'\'') {
+        let quote = bytes[pos];
+        let val_start = pos + 1;
+        let mut val_end = val_start;
+        while val_end < bytes.len() {
+            if bytes[val_end] == b'\\'
+                && val_end + 1 < bytes.len()
+                && (bytes[val_end + 1] == quote || bytes[val_end + 1] == b'\\')
+            {
+                val_end += 2;
+                continue;
+            }
+            if bytes[val_end] == quote {
+                break;
+            }
+            val_end += 1;
+        }
+        return (val_end > val_start).then_some((val_start, val_end));
+    }
+    let val_end = find_value_end(bytes, pos);
+    (val_end > pos).then_some((pos, val_end))
+}
+
+fn match_auth_scheme_at(lower: &str, bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
     for scheme in ["bearer ", "basic "] {
-        if lower[idx..].starts_with(scheme) {
-            let mut val_start = idx + scheme.len();
+        if lower[pos..].starts_with(scheme) {
+            let mut val_start = pos + scheme.len();
             while val_start < bytes.len() && bytes[val_start] == b' ' {
                 val_start += 1;
             }
-            let val_end = find_value_end(bytes, val_start);
-            if val_end > val_start {
-                return Some((val_start - idx, val_end));
+            if let Some((span_start, span_end)) = find_value_span(bytes, val_start) {
+                return Some((span_start, span_end));
             }
         }
     }
     None
 }
 
+fn match_auth_scheme(lower: &str, idx: usize) -> Option<(usize, usize)> {
+    let bytes = lower.as_bytes();
+    if !is_boundary_before(bytes, idx) {
+        return None;
+    }
+    match_auth_scheme_at(lower, bytes, idx).map(|(span_start, span_end)| (span_start - idx, span_end))
+}
+
 fn match_sensitive_kv(lower: &str, bytes: &[u8], idx: usize) -> Option<(usize, usize)> {
     if !is_boundary_before(bytes, idx) {
         return None;
     }
+    let leading_quote = (idx > 0 && matches!(bytes[idx - 1], b'"' | b'\''))
+        .then(|| bytes[idx - 1]);
     for key in SENSITIVE_KEYS {
         if !lower[idx..].starts_with(key) {
             continue;
         }
-        let after_key = idx + key.len();
-        if after_key >= bytes.len() {
+        let mut pos = idx + key.len();
+        if let Some(quote) = leading_quote
+            && pos < bytes.len()
+            && bytes[pos] == quote
+        {
+            pos += 1;
+        }
+        while pos < bytes.len() && bytes[pos] == b' ' {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
             continue;
         }
-        let sep = bytes[after_key];
+        let sep = bytes[pos];
         if sep != b'=' && sep != b':' {
             continue;
         }
-        let mut val_start = after_key + 1;
-        while val_start < bytes.len() && bytes[val_start] == b' ' {
-            val_start += 1;
+        pos += 1;
+        while pos < bytes.len() && bytes[pos] == b' ' {
+            pos += 1;
         }
-        let val_end = find_value_end(bytes, val_start);
-        if val_end > val_start {
+        if let Some((val_start, val_end)) = match_auth_scheme_at(lower, bytes, pos) {
+            return Some((val_start - idx, val_end));
+        }
+        if let Some((val_start, val_end)) = find_value_span(bytes, pos) {
             return Some((val_start - idx, val_end));
         }
     }
@@ -532,6 +663,21 @@ pub(super) async fn memory(
     handle_memory(&app, &headers, query, ws, MEMORY_INTERVAL)
 }
 
+pub(super) fn is_ws_upgrade_attempt(headers: &HeaderMap) -> bool {
+    if headers.contains_key(header::UPGRADE)
+        || headers.contains_key(header::SEC_WEBSOCKET_KEY)
+        || headers.contains_key(header::SEC_WEBSOCKET_VERSION)
+    {
+        return true;
+    }
+    headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+}
+
 fn handle_logs(
     app: &impl Authorizer,
     headers: &HeaderMap,
@@ -539,7 +685,8 @@ fn handle_logs(
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
     hub: &'static LogHub,
 ) -> Response {
-    let min_level = LogLevel::parse(query.level.as_deref());
+    let default_level = LogLevel::from_u8(GLOBAL_LOG_LEVEL.load(Ordering::Relaxed));
+    let min_level = LogLevel::parse_with_default(query.level.as_deref(), default_level);
     match ws {
         Ok(upgrade) => {
             let ws_token = query.token.as_deref().filter(|t| !t.is_empty());
@@ -551,9 +698,12 @@ fn handle_logs(
                 tokio::select! { _ = stop => (), _ = serve_logs_ws(socket, hub, min_level) => () }
             })
         }
-        Err(_) => {
+        Err(rejection) => {
             if let Err(resp) = app.authorize(headers, None) {
                 return resp;
+            }
+            if is_ws_upgrade_attempt(headers) {
+                return rejection.into_response();
             }
             serve_logs_http(hub, min_level, expired(app.lifetime()))
         }
@@ -578,9 +728,12 @@ fn handle_memory(
                 tokio::select! { _ = stop => (), _ = serve_memory_ws(socket, interval) => () }
             })
         }
-        Err(_) => {
+        Err(rejection) => {
             if let Err(resp) = app.authorize(headers, None) {
                 return resp;
+            }
+            if is_ws_upgrade_attempt(headers) {
+                return rejection.into_response();
             }
             serve_memory_http(interval, expired(app.lifetime()))
         }
@@ -704,7 +857,7 @@ async fn serve_memory_ws(mut socket: WebSocket, interval_duration: Duration) {
     loop {
         tokio::select! {
             _ = ticker.tick() => {
-                let payload = read_memory_snapshot().to_json();
+                let payload = read_memory_snapshot_async().await.to_json();
                 if !ws_send_text(&mut socket, payload).await {
                     break;
                 }
@@ -728,7 +881,7 @@ fn serve_memory_http(
 
     let line_stream = stream::unfold(ticker, |mut ticker| async move {
         ticker.tick().await;
-        let mut line = read_memory_snapshot().to_json();
+        let mut line = read_memory_snapshot_async().await.to_json();
         line.push('\n');
         Some((Ok::<String, Infallible>(line), ticker))
     });
@@ -737,6 +890,15 @@ fn serve_memory_http(
         line_stream,
         stop,
     )))
+}
+
+async fn read_memory_snapshot_async() -> MemorySnapshot {
+    tokio::task::spawn_blocking(read_memory_snapshot)
+        .await
+        .unwrap_or(MemorySnapshot {
+            inuse: 0,
+            oslimit: 0,
+        })
 }
 
 fn read_memory_snapshot() -> MemorySnapshot {
@@ -801,17 +963,71 @@ fn getrusage_rss_bytes() -> Option<u64> {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn read_os_memory_limit_bytes() -> u64 {
-    if let Ok(raw) = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
-        && let Some(limit) = parse_cgroup_memory_limit(&raw)
-    {
+    let (v2_rel, v1_rel) = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .map(|raw| parse_proc_cgroup_paths(&raw))
+        .unwrap_or((None, None));
+    if let Some(limit) = read_cgroup_hierarchy_limit(
+        std::path::Path::new("/sys/fs/cgroup"),
+        v2_rel.as_deref().unwrap_or(""),
+        "memory.max",
+    ) {
         return limit;
     }
-    if let Ok(raw) = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
-        && let Some(limit) = parse_cgroup_memory_limit(&raw)
-    {
+    if let Some(limit) = read_cgroup_hierarchy_limit(
+        std::path::Path::new("/sys/fs/cgroup/memory"),
+        v1_rel.as_deref().unwrap_or(""),
+        "memory.limit_in_bytes",
+    ) {
         return limit;
     }
     read_rlimit_as_bytes().unwrap_or(0)
+}
+
+#[cfg(any(test, target_os = "linux", target_os = "android"))]
+fn parse_proc_cgroup_paths(proc_cgroup: &str) -> (Option<String>, Option<String>) {
+    let mut v2 = None;
+    let mut v1_memory = None;
+    for line in proc_cgroup.lines() {
+        let mut parts = line.splitn(3, ':');
+        let (Some(id), Some(controllers), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let path = path.trim();
+        if id == "0" && controllers.is_empty() {
+            v2 = Some(path.to_owned());
+        } else if controllers.split(',').any(|c| c == "memory") {
+            v1_memory = Some(path.to_owned());
+        }
+    }
+    (v2, v1_memory)
+}
+
+#[cfg(any(test, target_os = "linux", target_os = "android"))]
+fn read_cgroup_hierarchy_limit(
+    base: &std::path::Path,
+    rel: &str,
+    file_name: &str,
+) -> Option<u64> {
+    let mut cur = base.to_path_buf();
+    for comp in std::path::Path::new(rel.trim_start_matches('/')).components() {
+        if let std::path::Component::Normal(part) = comp {
+            cur.push(part);
+        }
+    }
+    let mut min_limit: Option<u64> = None;
+    loop {
+        if let Ok(raw) = std::fs::read_to_string(cur.join(file_name))
+            && let Some(limit) = parse_cgroup_memory_limit(&raw)
+        {
+            min_limit = Some(min_limit.map_or(limit, |prev| prev.min(limit)));
+        }
+        if cur == base || !cur.pop() {
+            break;
+        }
+    }
+    min_limit
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
@@ -879,7 +1095,6 @@ fn parse_cgroup_memory_limit(raw: &str) -> Option<u64> {
 mod tests {
     use super::*;
     use axum::Router;
-    use axum::response::IntoResponse;
     use axum::routing::get;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpStream};
@@ -1287,6 +1502,106 @@ mod tests {
         assert!(out.ends_with("..."));
     }
 
+    #[test]
+    fn redacts_authorization_schemes_and_quoted_or_json_secrets() {
+        let bearer = sanitize_text("Authorization: Bearer secret123", MAX_PAYLOAD_BYTES);
+        assert_eq!(bearer, "Authorization: Bearer [REDACTED]");
+        assert!(!bearer.contains("secret123"));
+
+        let basic = sanitize_text("Authorization: Basic dXNlcjpwYXNz", MAX_PAYLOAD_BYTES);
+        assert_eq!(basic, "Authorization: Basic [REDACTED]");
+        assert!(!basic.contains("dXNlcjpwYXNz"));
+
+        let trailing = sanitize_text(
+            "Authorization: Bearer secret123 host=example.com",
+            MAX_PAYLOAD_BYTES,
+        );
+        assert_eq!(trailing, "Authorization: Bearer [REDACTED] host=example.com");
+
+        let quoted_auth = sanitize_text(r#"Authorization: "Bearer secret123""#, MAX_PAYLOAD_BYTES);
+        assert_eq!(quoted_auth, r#"Authorization: "[REDACTED]""#);
+        assert!(!quoted_auth.contains("secret123"));
+
+        let json_auth = sanitize_text(
+            r#"{"authorization": "Bearer secret123"}"#,
+            MAX_PAYLOAD_BYTES,
+        );
+        assert_eq!(json_auth, r#"{"authorization": "[REDACTED]"}"#);
+        assert!(!json_auth.contains("secret123"));
+
+        let quoted_pw = sanitize_text(r#"password="xxx""#, MAX_PAYLOAD_BYTES);
+        assert_eq!(quoted_pw, r#"password="[REDACTED]""#);
+        assert!(!quoted_pw.contains("xxx"));
+
+        let json_secret = sanitize_text(r#"{"secret":"xxx"}"#, MAX_PAYLOAD_BYTES);
+        assert_eq!(json_secret, r#"{"secret":"[REDACTED]"}"#);
+        assert!(!json_secret.contains("xxx"));
+
+        let standalone = sanitize_text("Bearer standalone_tok", MAX_PAYLOAD_BYTES);
+        assert_eq!(standalone, "Bearer [REDACTED]");
+        assert!(!standalone.contains("standalone_tok"));
+    }
+
+    #[test]
+    fn redact_logs_toggle_controls_secret_redaction() {
+        let hub = LogHub::new(16);
+        let layer = LogLayer::with_hub(&hub);
+        let subscriber = tracing_subscriber::registry().with(layer);
+
+        tracing::subscriber::with_default(subscriber, || {
+            let mut rx = hub.subscribe();
+
+            // Default (redact_logs = true) redacts secrets.
+            tracing::info!(
+                target: "calibox::proxy",
+                "Authorization: Bearer secret123 password=\"xxx\"\nnext"
+            );
+            let redacted = rx.try_recv().expect("redacted event");
+            assert!(redacted.payload.contains("Authorization: Bearer [REDACTED]"));
+            assert!(redacted.payload.contains("password=\"[REDACTED]\""));
+            assert!(!redacted.payload.contains("secret123"));
+            assert!(!redacted.payload.contains("xxx"));
+            assert!(!redacted.payload.contains('\n'));
+
+            // Disabling redaction preserves values while keeping control-char sanitization.
+            hub.set_redact_logs(false);
+            tracing::info!(
+                target: "calibox::proxy",
+                "Authorization: Bearer secret123 password=\"xxx\"\nnext"
+            );
+            let raw = rx.try_recv().expect("unredacted event");
+            assert_eq!(raw.payload, "Authorization: Bearer secret123 password=\"xxx\" next");
+
+            // Re-enabling redaction takes effect immediately.
+            hub.set_redact_logs(true);
+            tracing::info!(
+                target: "calibox::proxy",
+                "Authorization: Basic dXNlcjpwYXNz"
+            );
+            let re_redacted = rx.try_recv().expect("re-redacted event");
+            assert_eq!(re_redacted.payload, "Authorization: Basic [REDACTED]");
+        });
+    }
+
+    #[test]
+    fn redact_sensitive_handles_kebab_case_keys_and_hyphen_boundaries() {
+        let input = "access-token=tok1 api-key: k2 x-api-key=k3 private-key=\"pk4\" short-password=sp5 splice-secret=ss6 --password=pw7";
+        let redacted = redact_sensitive(input);
+        for secret in ["tok1", "k2", "k3", "pk4", "sp5", "ss6", "pw7"] {
+            assert!(
+                !redacted.contains(secret),
+                "expected {secret} to be redacted in: {redacted}"
+            );
+        }
+        assert!(redacted.contains("access-token=[REDACTED]"));
+        assert!(redacted.contains("api-key: [REDACTED]"));
+        assert!(redacted.contains("x-api-key=[REDACTED]"));
+        assert!(redacted.contains("private-key=\"[REDACTED]\""));
+        assert!(redacted.contains("short-password=[REDACTED]"));
+        assert!(redacted.contains("splice-secret=[REDACTED]"));
+        assert!(redacted.contains("--password=[REDACTED]"));
+    }
+
     #[tokio::test]
     async fn silent_level_does_not_subscribe_to_log_hub() {
         let hub: &'static LogHub = Box::leak(Box::new(LogHub::new(4)));
@@ -1302,6 +1617,29 @@ mod tests {
         assert!(status.contains("200"), "unexpected status: {status}");
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(hub.receiver_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn malformed_ws_upgrade_on_logs_and_memory_does_not_downgrade_to_http_stream() {
+        let hub: &'static LogHub = Box::leak(Box::new(LogHub::new(4)));
+        let addr =
+            spawn_test_server(TestApp { secret: None }, hub, Duration::from_millis(50)).await;
+
+        for req in [
+            "GET /logs HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            "GET /memory HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            "GET /logs HTTP/1.1\r\nHost: localhost\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            "GET /memory HTTP/1.1\r\nHost: localhost\r\nConnection: upgrade\r\n\r\n",
+        ] {
+            let mut s = TcpStream::connect(addr).await.expect("connect");
+            s.write_all(req.as_bytes()).await.expect("write");
+            let mut r = BufReader::new(s);
+            let (status, _) = read_http_head(&mut r).await;
+            assert!(
+                status.contains("400") || status.contains("426"),
+                "expected 400/426 for malformed WS upgrade, got: {status}"
+            );
+        }
     }
 
     #[tokio::test]

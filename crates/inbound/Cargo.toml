@@ -14,8 +14,9 @@ calibox-config = { path = "../config" }
 calibox-proxy = { path = "../proxy" }
 calibox-hy2 = { path = "../hy2" }
 calibox-dirtls = { path = "../dirtls" }
+calibox-adtp = { path = "../adtp" }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc = "0.2"
 socket2 = { version = "0.6", features = ["all"] }
 

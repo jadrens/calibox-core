@@ -186,8 +186,12 @@ async fn with_config(config: Config, test: impl AsyncFnOnce(UnixDatagram)) {
 }
 
 #[tokio::test]
-async fn icmpv4_and_icmpv6_echo_reply_and_disable_flag() {
-    with_config(Config::default(), async |host| {
+async fn icmpv4_and_icmpv6_echo_reply_and_forward_modes() {
+    let local_cfg = Config {
+        forward_icmp: crate::ForwardIcmp::Local,
+        ..Config::default()
+    };
+    with_config(local_cfg, async |host| {
         // ICMPv4 Echo Request
         let mut req4 = Vec::new();
         PacketBuilder::ipv4([192, 0, 2, 1], [198, 51, 100, 7], 64)
@@ -229,12 +233,8 @@ async fn icmpv4_and_icmpv6_echo_reply_and_disable_flag() {
     })
     .await;
 
-    // When icmp: false, Echo Request produces no reply
-    let disabled = Config {
-        icmp: false,
-        ..Config::default()
-    };
-    with_config(disabled, async |host| {
+    // Default (`forward-icmp: blackhole`) drops Echo Requests silently.
+    with_config(Config::default(), async |host| {
         let mut req4 = Vec::new();
         PacketBuilder::ipv4([192, 0, 2, 1], [198, 51, 100, 7], 64)
             .icmpv4_echo_request(1, 1)
@@ -303,4 +303,252 @@ fn tcp_limit_is_shared_and_released_on_drop() {
     assert!(stack.last_overflow.lock().unwrap().is_some());
     drop(slot);
     assert!(redirect.reserve_tcp().is_some());
+}
+
+struct RejectTcp;
+
+#[async_trait]
+impl Handler for RejectTcp {
+    async fn connect(&self, _flow: Flow) -> Result<Stream> {
+        anyhow::bail!("rejected by rule")
+    }
+}
+
+#[tokio::test]
+async fn rejected_tcp_sends_rst_to_client() {
+    let (host, device) = UnixDatagram::pair().unwrap();
+    let service = run(device, Config::default(), "vpn".into(), Arc::new(RejectTcp));
+    let test = async {
+        let mut syn = Vec::new();
+        PacketBuilder::ipv4([192, 0, 2, 1], [198, 51, 100, 7], 64)
+            .tcp(32001, 443, 500, 65535)
+            .syn()
+            .write(&mut syn, &[])
+            .unwrap();
+        host.send(&syn).await.unwrap();
+        let mut buf = [0u8; 1500];
+        loop {
+            let n = host.recv(&mut buf).await.unwrap();
+            let ip = IpSlice::from_slice(&buf[..n]).unwrap();
+            let tcp = TcpSlice::from_slice(ip.payload().payload).unwrap();
+            assert_eq!((tcp.source_port(), tcp.destination_port()), (443, 32001));
+            if tcp.rst() {
+                assert_eq!(tcp.acknowledgment_number(), 501);
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        result = service => panic!("stack stopped: {result:?}"),
+        result = timeout(Duration::from_secs(3), test) => result.unwrap(),
+    }
+}
+
+struct CountingHoldTcp {
+    connects: Arc<std::sync::atomic::AtomicUsize>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl Handler for CountingHoldTcp {
+    async fn connect(&self, _flow: Flow) -> Result<Stream> {
+        self.connects
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (client, _remote) = duplex(64);
+        self.release.notified().await;
+        Ok(Box::new(client))
+    }
+}
+
+#[tokio::test]
+async fn syn_retransmit_is_deduplicated_and_limit_is_enforced_synchronously() {
+    let connects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let handler = Arc::new(CountingHoldTcp {
+        connects: connects.clone(),
+        release: release.clone(),
+    });
+    let config = Config {
+        max_tcp_sessions: 1,
+        ..Config::default()
+    };
+    let (host, device) = UnixDatagram::pair().unwrap();
+    let service = run(device, config, "vpn".into(), handler);
+    let test = async {
+        let mut syn1 = Vec::new();
+        PacketBuilder::ipv4([192, 0, 2, 1], [198, 51, 100, 7], 64)
+            .tcp(32010, 443, 1000, 65535)
+            .syn()
+            .write(&mut syn1, &[])
+            .unwrap();
+        // Send initial SYN and an immediate retransmit of the exact same 4-tuple.
+        host.send(&syn1).await.unwrap();
+        host.send(&syn1).await.unwrap();
+
+        // Also send a second distinct 4-tuple SYN that must be dropped due to max_tcp_sessions=1.
+        let mut syn2 = Vec::new();
+        PacketBuilder::ipv4([192, 0, 2, 1], [198, 51, 100, 8], 64)
+            .tcp(32011, 443, 2000, 65535)
+            .syn()
+            .write(&mut syn2, &[])
+            .unwrap();
+        host.send(&syn2).await.unwrap();
+
+        // Wait for SYN-ACK of the first connection.
+        let mut buf = [0u8; 1500];
+        let n = host.recv(&mut buf).await.unwrap();
+        let ip = IpSlice::from_slice(&buf[..n]).unwrap();
+        let tcp = TcpSlice::from_slice(ip.payload().payload).unwrap();
+        assert!(tcp.syn() && tcp.ack());
+        assert_eq!(tcp.destination_port(), 32010);
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(connects.load(std::sync::atomic::Ordering::SeqCst), 1);
+        release.notify_waiters();
+    };
+    tokio::select! {
+        result = service => panic!("stack stopped: {result:?}"),
+        result = timeout(Duration::from_secs(3), test) => result.unwrap(),
+    }
+}
+
+struct FlakyWriteDevice {
+    inner: UnixDatagram,
+    fail_once: std::sync::atomic::AtomicBool,
+}
+
+impl PacketDevice for FlakyWriteDevice {
+    async fn read_packet(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.recv(buf).await
+    }
+
+    async fn write_packet(&self, packet: &[u8]) -> io::Result<usize> {
+        if self
+            .fail_once
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(io::Error::other("simulated transient TUN write error"));
+        }
+        self.inner.send(packet).await
+    }
+}
+
+#[tokio::test]
+async fn transient_write_error_does_not_terminate_smoltcp_loop() {
+    let (host, device) = UnixDatagram::pair().unwrap();
+    let flaky = FlakyWriteDevice {
+        inner: device,
+        fail_once: std::sync::atomic::AtomicBool::new(true),
+    };
+    let local_cfg = Config {
+        forward_icmp: crate::ForwardIcmp::Local,
+        ..Config::default()
+    };
+    let service = run(flaky, local_cfg, "vpn".into(), Arc::new(Mock));
+    let test = async {
+        // First ICMP echo reply hits the simulated write error and is dropped without exiting.
+        let mut req = Vec::new();
+        PacketBuilder::ipv4([192, 0, 2, 1], [198, 51, 100, 7], 64)
+            .icmpv4_echo_request(1, 1)
+            .write(&mut req, b"first")
+            .unwrap();
+        host.send(&req).await.unwrap();
+
+        // Second ICMP echo reply succeeds, proving the TUN loop is still alive.
+        req.clear();
+        PacketBuilder::ipv4([192, 0, 2, 1], [198, 51, 100, 7], 64)
+            .icmpv4_echo_request(1, 2)
+            .write(&mut req, b"second")
+            .unwrap();
+        host.send(&req).await.unwrap();
+
+        let mut buf = [0u8; 1500];
+        let n = host.recv(&mut buf).await.unwrap();
+        let ip = IpSlice::from_slice(&buf[..n]).unwrap();
+        let icmp4 = etherparse::Icmpv4Slice::from_slice(ip.payload().payload).unwrap();
+        assert_eq!(icmp4.payload(), b"second");
+    };
+    tokio::select! {
+        result = service => panic!("stack stopped on transient write error: {result:?}"),
+        result = timeout(Duration::from_secs(3), test) => result.unwrap(),
+    }
+}
+
+struct MockIcmpForwarder {
+    seen: std::sync::Mutex<Vec<calibox_transport::icmp::IcmpEchoRequest>>,
+}
+
+#[async_trait]
+impl Handler for MockIcmpForwarder {
+    async fn connect(&self, _flow: Flow) -> Result<Stream> {
+        anyhow::bail!("unexpected tcp")
+    }
+    async fn ping_icmp(
+        &self,
+        req: calibox_transport::icmp::IcmpEchoRequest,
+    ) -> Result<calibox_transport::icmp::IcmpEchoReply> {
+        self.seen.lock().unwrap().push(req.clone());
+        Ok(calibox_transport::icmp::IcmpEchoReply {
+            id: req.id,
+            seq: req.seq,
+            ttl: 47,
+            payload: req.payload,
+        })
+    }
+}
+
+#[tokio::test]
+async fn forward_icmp_proxy_direct_and_device_delegate_with_ttl() {
+    for (mode, expected_target_mode) in [
+        (
+            crate::ForwardIcmp::Proxy,
+            calibox_transport::icmp::IcmpTargetMode::Proxy,
+        ),
+        (
+            crate::ForwardIcmp::Direct,
+            calibox_transport::icmp::IcmpTargetMode::Direct { interface: None },
+        ),
+        (
+            crate::ForwardIcmp::Device("wlan0".into()),
+            calibox_transport::icmp::IcmpTargetMode::Direct {
+                interface: Some("wlan0".into()),
+            },
+        ),
+    ] {
+        let (host, device) = UnixDatagram::pair().unwrap();
+        let mock = Arc::new(MockIcmpForwarder {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let cfg = Config {
+            forward_icmp: mode,
+            ..Config::default()
+        };
+        let service = run(device, cfg, "utun-test".into(), mock.clone());
+        let check = async {
+            let mut req = Vec::new();
+            PacketBuilder::ipv4([172, 17, 20, 101], [8, 210, 189, 160], 64)
+                .icmpv4_echo_request(0x1357, 9)
+                .write(&mut req, b"real-rtt")
+                .unwrap();
+            host.send(&req).await.unwrap();
+            let mut buf = [0u8; 1500];
+            let n = host.recv(&mut buf).await.unwrap();
+            assert_eq!(buf[8], 47, "expected forwarded TTL=47 in IPv4 header");
+            let ip = IpSlice::from_slice(&buf[..n]).unwrap();
+            let icmp4 = etherparse::Icmpv4Slice::from_slice(ip.payload().payload).unwrap();
+            assert!(matches!(
+                icmp4.icmp_type(),
+                etherparse::Icmpv4Type::EchoReply(e) if e.id == 0x1357 && e.seq == 9
+            ));
+            assert_eq!(icmp4.payload(), b"real-rtt");
+        };
+        tokio::select! {
+            res = service => panic!("service exited: {res:?}"),
+            res = timeout(Duration::from_secs(3), check) => res.unwrap(),
+        }
+        let seen = mock.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].mode, expected_target_mode);
+        assert_eq!(seen[0].target.to_string(), "8.210.189.160");
+    }
 }

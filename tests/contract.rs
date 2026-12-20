@@ -128,6 +128,7 @@ async fn exercise() -> Result<()> {
   - {{name: app, type: socks5, listen: '{listener}'}}
 dns: {{listen: '{resolver}'}}
 api:
+  enable: true
   listen: '{controller}'
 outbounds:
   - {{name: a, type: socks5, server: 127.0.0.1, port: {}}}
@@ -232,11 +233,12 @@ async fn check_dns_switches(enable: bool, hijack: bool) -> Result<()> {
 dns:
   enable: {enable}
   mode: fake-ip
-  dns-hijack: {hijack}
-  proxy-server-nameserver: ['https://127.0.0.1:8443/private/dns-query']
+  enable-dns-hijack: {hijack}
+  proxy-ns: ['https://127.0.0.1:8443/private/dns-query']
   listen: '{resolver}'
   cache: {{database: leases.db}}
 api:
+  enable: true
   listen: '{controller}'
 route:
   - MATCH,REJECT
@@ -269,8 +271,8 @@ route:
         snapshot["dns"],
         serde_json::json!({
             "enable":enable, "mode":"fake-ip", "prefer":"default", "dns-hijack":hijack,
-            "nameserver":[], "default-nameserver":[], "ipv6":true,
-            "proxy-server-nameserver":["https://127.0.0.1:8443"],
+            "ns":[], "core-ns":[], "ipv6":true,
+            "proxy-ns":["https://127.0.0.1:8443"], "update-ns":[],
             "hosts":{"enable":false,"use-system":false,"use-config":true},
             "cache":{"algorithm":"reject","capacity":65536,"sliding":true,"ttl":60,"retention":86400},
             "fake-ip": {"ipv4-range":["198.18.0.0/15"], "ipv6-range":["2001:2::/64"], "mode":"random"}
@@ -336,19 +338,32 @@ async fn check_tun_stack_before_opening_device() -> Result<()> {
         (", stack: gvisor", false),
         (", stak: mixed", false),
         (", stack: system, addresses: []", false),
-        (", auto-route: true, addresses: []", false),
+        (", enable-auto-route: true, addresses: []", false),
         (", route-exclude-address: [172.31.0.0/16]", false),
         (
-            ", auto-route: true, addresses: [172.19.0.1/32], route-exclude-address: [0.0.0.0/0]",
+            ", enable-auto-route: true, addresses: [172.19.0.1/32], route-exclude-address: [0.0.0.0/0]",
             false,
         ),
         (
-            ", auto-route: true, addresses: [172.19.0.1/32], route-exclude-address: ['fd31::/64']",
+            ", enable-auto-route: true, addresses: [172.19.0.1/32], route-exclude-address: ['fd31::/64']",
             false,
         ),
         (
-            ", auto-route: true, addresses: [172.19.0.1/32], route-exclude-address: [172.31.0.0/16]",
+            ", enable-auto-route: true, addresses: [172.19.0.1/32], route-exclude-address: [172.31.0.0/16]",
             true,
+        ),
+        (
+            ", file-descriptor: 3, stack: mixed, addresses: [172.19.0.1/30]",
+            true,
+        ),
+        (
+            ", file-descriptor: 3, stack: system, addresses: [172.19.0.1/30]",
+            true,
+        ),
+        (", file-descriptor: 3, stack: mixed, addresses: []", false),
+        (
+            ", file-descriptor: 3, stack: mixed, enable-auto-route: true",
+            false,
         ),
     ] {
         let yaml = format!(
@@ -387,7 +402,7 @@ async fn builtin_direct_and_reject_always_exist_and_can_be_overridden() -> Resul
             std::fs::write(
                 &cfg1,
                 format!(
-                    "inbounds:\n  - {{name: app, type: socks5, listen: '{socks_addr}'}}\ndns:\n  enable: false\napi:\n  listen: '{api_addr}'\nroute:\n  - DOMAIN,drop.test,REJECT\n  - MATCH,DIRECT\n"
+                    "inbounds:\n  - {{name: app, type: socks5, listen: '{socks_addr}'}}\ndns:\n  enable: false\napi:\n  enable: true\n  listen: '{api_addr}'\nroute:\n  - DOMAIN,drop.test,REJECT\n  - MATCH,DIRECT\n"
                 ),
             )?;
             drop((socks, api_listener));
@@ -459,6 +474,7 @@ async fn builtin_direct_and_reject_always_exist_and_can_be_overridden() -> Resul
 dns:
   enable: false
 api:
+  enable: true
   listen: '{api2_addr}'
 outbounds:
   - {{name: DIRECT, type: socks5, server: 127.0.0.1, port: {}}}
@@ -546,6 +562,292 @@ route:
         drop(s_via_reject);
         let _ = target_task.await;
         child2.kill().await?;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn api_disabled_does_not_bind_even_with_listen_configured() -> Result<()> {
+    timeout(Duration::from_secs(10), async {
+        let dir = tempfile::tempdir()?;
+        let _startup = STARTUP.lock().await;
+        let (socks, api_listener) = (reserve().await?, reserve().await?);
+        let (socks_addr, api_addr) = (socks.local_addr()?, api_listener.local_addr()?);
+        let cfg = dir.path().join("no_api.yaml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "inbounds:\n  - {{name: app, type: socks5, listen: '{socks_addr}'}}\ndns:\n  enable: false\napi:\n  enable: false\n  listen: '{api_addr}'\nroute:\n  - MATCH,DIRECT\n"
+            ),
+        )?;
+        drop((socks, api_listener));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_calibox-core"))
+            .arg("-c")
+            .arg(&cfg)
+            .kill_on_drop(true)
+            .spawn()?;
+        loop {
+            ensure!(child.try_wait()?.is_none(), "startup failed");
+            if TcpStream::connect(socks_addr).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            TcpStream::connect(api_addr).await.is_err(),
+            "api.enable=false must not bind {api_addr}"
+        );
+        child.kill().await?;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn routes_by_inbound_user_and_user_id() -> Result<()> {
+    timeout(Duration::from_secs(15), async {
+        let dir = tempfile::tempdir()?;
+        let (socks_addr, mut child, upstream_a, upstream_b) = {
+            let _startup = STARTUP.lock().await;
+            let (socks, up_a, up_b) = (reserve().await?, reserve().await?, reserve().await?);
+            let (socks_addr, a_addr, b_addr) =
+                (socks.local_addr()?, up_a.local_addr()?, up_b.local_addr()?);
+            let cfg = dir.path().join("user_route.yaml");
+            std::fs::write(
+                &cfg,
+                format!(
+                    r#"dns:
+  enable: false
+users:
+  - name: alice
+    id: 7
+    short-password: p1
+inbounds:
+  - name: app
+    type: socks5
+    listen: '{socks_addr}'
+    users:
+      - user: alice
+      - username: bob
+        password: p2
+outbounds:
+  - {{name: a, type: socks5, server: 127.0.0.1, port: {}}}
+  - {{name: b, type: socks5, server: 127.0.0.1, port: {}}}
+route:
+  - IN-USER-ID,7,a
+  - IN-USER,bob,b
+  - MATCH,REJECT
+"#,
+                    a_addr.port(),
+                    b_addr.port()
+                ),
+            )?;
+            drop(socks);
+            let mut child = Command::new(env!("CARGO_BIN_EXE_calibox-core"))
+                .arg("-c")
+                .arg(&cfg)
+                .kill_on_drop(true)
+                .spawn()?;
+            loop {
+                ensure!(child.try_wait()?.is_none(), "startup failed");
+                if TcpStream::connect(socks_addr).await.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            (socks_addr, child, up_a, up_b)
+        };
+
+        let dial_auth = |username: &'static [u8], password: &'static [u8]| async move {
+            let mut conn = TcpStream::connect(socks_addr).await?;
+            conn.write_all(&[5, 1, 2]).await?;
+            let mut method = [0u8; 2];
+            conn.read_exact(&mut method).await?;
+            assert_eq!(method, [5, 2]);
+            let mut auth = Vec::with_capacity(3 + username.len() + password.len());
+            auth.push(1);
+            auth.push(username.len() as u8);
+            auth.extend_from_slice(username);
+            auth.push(password.len() as u8);
+            auth.extend_from_slice(password);
+            conn.write_all(&auth).await?;
+            let mut status = [0u8; 2];
+            conn.read_exact(&mut status).await?;
+            assert_eq!(status, [1, 0]);
+            let domain = b"one.example.test";
+            conn.write_all(&[5, 1, 0, 3, domain.len() as u8]).await?;
+            conn.write_all(domain).await?;
+            conn.write_u16(443).await?;
+            let mut rep = [0u8; 10];
+            conn.read_exact(&mut rep).await?;
+            assert_eq!(rep[1], 0);
+            Result::<TcpStream>::Ok(conn)
+        };
+
+        let (mut c_alice, mut s_a) = tokio::try_join!(dial_auth(b"alice", b"p1"), upstream(&upstream_a))?;
+        c_alice.write_all(b"from-alice").await?;
+        let mut buf_a = [0u8; 10];
+        s_a.read_exact(&mut buf_a).await?;
+        assert_eq!(&buf_a, b"from-alice");
+
+        let (mut c_bob, mut s_b) = tokio::try_join!(dial_auth(b"bob", b"p2"), upstream(&upstream_b))?;
+        c_bob.write_all(b"from-bob").await?;
+        let mut buf_b = [0u8; 8];
+        s_b.read_exact(&mut buf_b).await?;
+        assert_eq!(&buf_b, b"from-bob");
+
+        child.kill().await?;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn automatic_updates_run_on_interval_and_reload_schedule_with_fixed_sources() -> Result<()> {
+    use std::io::{Cursor, Write};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+    fn build_ui_zip(html: &[u8]) -> Vec<u8> {
+        let mut cur = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut cur);
+            zw.start_file(
+                "index.html",
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+            )
+            .unwrap();
+            zw.write_all(html).unwrap();
+            zw.finish().unwrap();
+        }
+        cur.into_inner()
+    }
+
+    timeout(Duration::from_secs(15), async {
+        let dir = tempfile::tempdir()?;
+        let payload = Arc::new(parking_lot::Mutex::new(build_ui_zip(b"<h1>auto-v1</h1>")));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let update_srv = TcpListener::bind("127.0.0.1:0").await?;
+        let update_addr = update_srv.local_addr()?;
+        let srv_payload = payload.clone();
+        let srv_hits = hits.clone();
+        let srv_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = update_srv.accept().await {
+                let body = srv_payload.lock().clone();
+                srv_hits.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut req = [0u8; 1024];
+                    let _ = sock.read(&mut req).await;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        let (socks_addr, api_addr, mut child) = {
+            let _startup = STARTUP.lock().await;
+            let (socks, api_listener) = (reserve().await?, reserve().await?);
+            let (socks_addr, api_addr) = (socks.local_addr()?, api_listener.local_addr()?);
+            let cfg_path = dir.path().join("auto_update.yaml");
+            std::fs::write(
+                &cfg_path,
+                format!(
+                    r#"config:
+  data-dir: ./state
+  updates:
+    enable-auto: true
+    interval: 1s
+    ui:
+      url: 'http://{update_addr}/ui.zip'
+api:
+  enable: true
+  listen: '{api_addr}'
+  ui: ./ui
+inbounds:
+  - {{name: app, type: socks5, listen: '{socks_addr}'}}
+dns:
+  enable: false
+route:
+  - MATCH,DIRECT
+"#
+                ),
+            )?;
+            drop((socks, api_listener));
+            let mut child = Command::new(env!("CARGO_BIN_EXE_calibox-core"))
+                .arg("-c")
+                .arg(&cfg_path)
+                .kill_on_drop(true)
+                .spawn()?;
+            loop {
+                ensure!(child.try_wait()?.is_none(), "startup failed");
+                if TcpStream::connect(socks_addr).await.is_ok()
+                    && TcpStream::connect(api_addr).await.is_ok()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            (socks_addr, api_addr, child)
+        };
+
+        let ui_index = dir.path().join("ui/index.html");
+        // 1. Initial auto-update populates missing ./ui directory right after startup.
+        loop {
+            if std::fs::read(&ui_index).ok().as_deref() == Some(b"<h1>auto-v1</h1>") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let ui_resp1 = api(api_addr, "GET", "/ui/", "").await?;
+        assert!(ui_resp1.contains("<h1>auto-v1</h1>"), "got: {ui_resp1}");
+
+        // 2. Periodic 1s interval automatically fetches updated UI v2 without manual POST /upgrade/ui.
+        *payload.lock() = build_ui_zip(b"<h1>auto-v2</h1>");
+        loop {
+            if std::fs::read(&ui_index).ok().as_deref() == Some(b"<h1>auto-v2</h1>") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let ui_resp2 = api(api_addr, "GET", "/ui/", "").await?;
+        assert!(ui_resp2.contains("<h1>auto-v2</h1>"), "got: {ui_resp2}");
+        assert!(hits.load(Ordering::SeqCst) >= 2);
+
+        // 3. Hot-reloading enable-auto / interval with identical update URLs succeeds,
+        //    whereas changing an update URL at runtime is still rejected.
+        let reload_ok_yaml = format!(
+            "config:\n  data-dir: ./state\n  updates:\n    enable-auto: false\n    interval: 2h\n    ui:\n      url: 'http://{update_addr}/ui.zip'\napi:\n  enable: true\n  listen: '{api_addr}'\n  ui: ./ui\ninbounds:\n  - {{name: app, type: socks5, listen: '{socks_addr}'}}\ndns:\n  enable: false\nroute:\n  - MATCH,DIRECT\n"
+        );
+        let ok_body = serde_json::json!({ "payload": reload_ok_yaml }).to_string();
+        api(api_addr, "PUT", "/configs", &ok_body).await?;
+
+        let reload_bad_url_yaml = format!(
+            "config:\n  data-dir: ./state\n  updates:\n    enable-auto: false\n    interval: 2h\n    ui:\n      url: 'http://{update_addr}/evil.zip'\napi:\n  enable: true\n  listen: '{api_addr}'\n  ui: ./ui\ninbounds:\n  - {{name: app, type: socks5, listen: '{socks_addr}'}}\ndns:\n  enable: false\nroute:\n  - MATCH,DIRECT\n"
+        );
+        let bad_body = serde_json::json!({ "payload": reload_bad_url_yaml }).to_string();
+        let mut conn = TcpStream::connect(api_addr).await?;
+        let req = format!(
+            "PUT /configs HTTP/1.1\r\nHost: {api_addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{bad_body}",
+            bad_body.len()
+        );
+        conn.write_all(req.as_bytes()).await?;
+        let mut bad_resp = String::new();
+        conn.read_to_string(&mut bad_resp).await?;
+        assert!(
+            bad_resp.starts_with("HTTP/1.1 400"),
+            "expected 400 on URL mutation, got: {bad_resp}"
+        );
+
+        child.kill().await?;
+        srv_task.abort();
         Ok(())
     })
     .await?

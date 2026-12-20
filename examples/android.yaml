@@ -1,71 +1,232 @@
-# Android ARM64 原生 CLI。客户端手动连接回环 SOCKS5，支持 TCP 和 UDP。
-# 默认直连。启用进程规则前，先确认运行 calibox-core 的用户能读取目标进程的 procfs 信息。
-# 根层仅允许：config、api、users、inbounds、outbounds、groups、dns、sniffer、proxy、route。
-config:
-  data-dir: .  # Geo、RULE-SET、Lua 脚本及运行态数据库（select.db / config.db / history.db）目录
-  mode: rule
-  find-process-mode: strict  # 面板需要每条连接的进程信息时选 always
-  persist-runtime-config: false  # 开启后 PATCH /configs 持久化到 config.db
-  save-test-history: false  # 开启后测速历史持久化到 history.db
-  # updates:
-  #   core: {url: 'https://updates.example.org/calibox-core', sha256: '<核心摘要>'}
-  #   geoip: {url: 'https://updates.example.org/GeoIP.dat', sha256: '<IP 数据摘要>'}
-  #   geosite: {url: 'https://updates.example.org/GeoSite.dat', sha256: '<域名数据摘要>'}
-  #   ui: {url: 'https://updates.example.org/ui.zip', sha256: '<面板摘要>'}
-# api:
-#   listen: '127.0.0.1:19090'
-#   secret: '<控制器认证值>'
-#   ui: ./ui  # 静态控制面板目录，挂载到 GET /ui/
-inbounds:
-  - name: local-socks
-    type: socks5
-    listen: '127.0.0.1:17891'
+# Calibox Android（ARM64 宿主 VpnService / Root 守护进程 caliboxd / 原生 CLI）配置示例
 
-dns:
-  enable: true
-  listen: '127.0.0.1:11053'
-  mode: fake-ip
-  # 命中时先查 hosts，再走系统解析。* 匹配一层，+. 包含自身和各级子域。
-  # fake-ip-filter: ['localhost', '*.home.arpa', '+.lan']
-  # dns-hijack: true  # VpnService 可在此截获进入核心的 TCP/UDP 53
-  hosts:
-    enable: true
-    use-system: true  # /system/etc/hosts
-    use-config: false
+# stats:                                        # [可选] 流量统计按需开关与持久化（关闭项零热路径开销）
+#   persist: false                              # 是否将累计流量持久化到 <data-dir>/stat.db（默认 false）
+#   users: false                                # 是否按入站用户统计流量（移动端客户端通常无需开启，默认跟随 api.enable && 存在认证用户）
+#   connections: true                           # 是否按连接、节点与域名统计流量（默认跟随 api.enable）
+#   apps: true                                  # 是否按 Android 应用包名与 UID 统计流量（关闭且无规则依赖时跳过连接归属查询，默认跟随 api.enable）
 
-route:
-  # 按需启用，替换为实际进程名或完整 UID。规则从上到下匹配。
-  # - 'PROCESS-NAME,org.example.app:worker,REJECT'
-  # - 'PROCESS-NAME-REGEX,^org\.example\.app(:.*)?$,DIRECT'
-  # - 'UID,10123/110000-119999,REJECT'
-  # - 'PROCESS-PATH,/system/bin/toybox,DIRECT'
-  - 'MATCH,DIRECT'
+# perf:                                         # [可选] 性能档位、匹配算法与 ARM NEON SIMD 配置
+#   profile: low-memory                         # 性能预设档位：low-memory（移动端省内存推荐）| balanced（默认）| max-throughput
+#   ip-matcher: auto                            # IP 规则匹配器：auto（默认）| binary-search | dir24-8
+#   domain-matcher: auto                        # 域名规则匹配器：auto（默认）| compact | fast
+#   checksum: auto                              # 校验和实现：auto（默认，ARM64 自动启用 NEON）| scalar | simd
+#   salamander-xor: auto                        # HY2 Salamander 混淆实现：auto（默认）| scalar | simd
+#   gf256-fec: auto                             # ADTP GF(256) FEC 编解码实现：auto（默认）| scalar | simd
+#   relay-buffer-kb: 16                         # 转发缓冲区大小（KiB，4..=1024；默认随 profile 取 16/64/128）
+#   splice-pipe-kb: 64                          # Linux/Android splice 管道大小（KiB，16..=1024；默认随 profile 取 64/64/256）
+#   tun-tcp-buffer-kb: 16                       # smoltcp 单 TCP 连接收发缓冲大小（KiB，8..=256；默认随 profile 取 16/64/128）
 
-# 仅在 VpnService 通过 calibox_run_v1 提供非阻塞 TUN 时展开。CLI 拒绝该段。
-# 宿主用 Builder 设置相同的 MTU（此处 1420）、地址、路由、排除项和 DNS。核心只接收原始 IP 包。
-# proxy:
-#   tun:
-#     inbound: local-socks
-#     mtu: 1420  # 默认 1500，IPv6 至少 1280
-#     icmp: true  # 本地响应 IPv4 和 IPv6 Echo
-#     max-tcp-sessions: 8192  # 设 0 取消 TCP 会话上限
-#     max-udp-sessions: 2048  # 设 0 取消 UDP 会话上限
-#     endpoint-independent-nat: false  # true 让 TUN 直连 IP 的 UDP 复用端口并接受第三方回包
-#     stack: smoltcp  # 与 Linux 的 mixed、system、auto-route 互斥
-#     addresses: [172.19.0.1/32]  # 与 Builder.addAddress 一致
-#
-# # 可选全局用户、出站节点、策略组与协议嗅探（DIRECT/REJECT 始终内置，可在 outbounds 中声明或覆盖，完整字段参考 examples/linux.yaml）：
-# users: []
-# outbounds:
-#   - { name: DIRECT, type: direct }
-#   - { name: REJECT, type: reject }
-# groups: []
-# sniffer:
-#   enable: false
-#   parse-pure-ip: true
-#   force-dns-mapping: true
-#   override-destination: true
-#   timeout: 100
-# 宿主下 PROCESS-NAME 取 resolve_package 的结果，UID 取 resolve_uid 的结果。
-# 协议与 route 参数详见 linux.yaml。VLESS 可选 tfo、support-x25519mlkem768、client-fingerprint、mldsa65-verify、encryption 与 xudp-reuse-mode。
-# 路由、热点和应用排除由宿主配置。Linux 专用的 tproxy、auto-redirect 和 exclude-uid 不适用于这里。
+config:                                         # 内核全局运行参数
+  data-dir: .                                   # Geo 数据、RULE-SET、Lua 脚本与运行态数据库（select.db/config.db/history.db/stat.db/route.db）目录（默认 .）
+  mode: rule                                    # 路由模式：rule（默认）| global（走 GLOBAL 选择组）| direct（全局直连）
+  log-level: info                               # 日志级别：debug | info（默认）| warning | error | silent（未设置 RUST_LOG 时生效）
+  find-process-mode: strict                     # 连接归属查询策略：strict（仅规则或 apps 统计需要时查）| always（每连接均查）| off（禁用） [VpnService 模式由宿主回调解析 TCP/UDP 无需 root；独立 CLI 跨应用读 /proc 需 root]
+  enable-persist-runtime-config: false          # 是否将 PATCH /configs 修改的运行态参数持久化到 config.db（默认 false）
+  enable-save-test-history: false               # 是否将测速历史持久化到 history.db（每目标最多 10 条，默认 false）
+  enable-unified-delay: false                   # 测速是否剔除建连与握手耗时、仅计单次 HTTP 往返 RTT（默认 false）
+  # updates:                                    # [可选] 在线更新源与后台自动更新配置（geoip 与 geosite 须成对配置）
+  #   enable-auto: true                         # 是否开启后台定时自动更新（默认 false；缺失目标文件或距上次修改超期时启动后立即更新）
+  #   interval: 24h                             # 全局默认自动更新间隔（正整数秒如 86400 或带 s/m/h/d/w 单位时长如 '30m'/'6h'/'24h'/'7d'，1s..=365d，默认 24h）
+  #   core:                                     # [可选] 内核二进制更新源（VpnService 宿主模式下自动跳过，仅独立 CLI/Root caliboxd 可替换自身二进制） [替换系统目录需对应写权限或 root]
+  #     url: 'https://updates.example.org/calibox-core' # 内核二进制下载 URL（仅允许 HTTPS 或回环 HTTP）
+  #     enable-auto: false                      # [可选] 单项覆盖顶层 enable-auto
+  #     interval: 7d                            # [可选] 单项覆盖顶层 interval
+  #   geoip:                                    # [可选] GeoIP 数据库更新源（须与 geosite 成对配置，更新后自动热重载路由表）
+  #     url: 'https://updates.example.org/GeoIP.dat' # GeoIP.dat 下载 URL
+  #     # enable-auto: true                     # [可选] 成对覆盖 Geo 自动更新开关（若 geoip 与 geosite 同时指定须一致）
+  #     # interval: 12h                         # [可选] 成对覆盖 Geo 自动更新间隔（若 geoip 与 geosite 同时指定须一致）
+  #   geosite:                                  # [可选] GeoSite 数据库更新源（须与 geoip 成对配置）
+  #     url: 'https://updates.example.org/GeoSite.dat' # GeoSite.dat 下载 URL
+  #   ui:                                       # [可选] Web 控制面板静态包更新源（解包替换 api.ui 或 <data-dir>/ui）
+  #     url: 'https://updates.example.org/ui.zip' # 面板 ZIP 下载 URL
+  #     # enable-auto: true                     # [可选] 单项覆盖 UI 自动更新开关
+  #     # interval: 24h                         # [可选] 单项覆盖 UI 自动更新间隔
+
+# api:                                          # [可选] 本地控制器 HTTP/WS API（Android App 面板通信通常启用 127.0.0.1:9090）
+#   enable: true                                # 是否启用 HTTP/WS 控制 API（默认 false）
+#   listen: '127.0.0.1:9090'                    # 监听地址（默认 127.0.0.1:19090；监听非回环地址时必须设置非空 secret） [端口 < 1024 需 root]
+#   secret: '<控制器认证密钥>'                  # Bearer 认证密钥（非回环监听必填）
+#   ui: ./ui                                    # 静态控制面板目录路径，挂载到 GET /ui/（可选）
+#   redact-logs: true                           # 是否在日志中自动屏蔽敏感凭据与私钥（默认 true）
+
+# users:                                        # [可选] 全局用户目录（供入站认证或出站凭据 user 引用，完整字段同 examples/linux.yaml）
+#   - name: mobile                              # 用户名标识
+#     password: '<口令>'                        # 通用认证口令（也可按协议填写 username/short-password/uuid/short-id/traffic-limit/id）
+
+inbounds:                                       # 入站监听器列表（至少配置一项；Android 不支持 proxy.system-proxy）
+  - name: local-socks                           # 入站唯一名称（亦供下方 proxy.tun.inbound 引用）
+    type: socks5                                # 入站协议类型：socks5（支持 TCP 与 UDP；其他协议如 http/https/mixed/ss/ss2022/hy2/vless 同 linux.yaml）
+    listen: '127.0.0.1:17891'                   # 监听 IP 与端口 [端口 < 1024 需 root]
+    # interface-name: wlan0                     # [可选] 绑定监听套接字到指定网卡（SO_BINDTODEVICE） [需 root / CAP_NET_RAW]
+    # users:                                    # [可选] 本地代理认证列表
+    #   - { username: '<用户名>', password: '<口令>' } # 内联用户名与口令
+
+  # - name: local-mixed                         # [可选] 单端口 HTTP + SOCKS5 混合入站
+  #   type: mixed                               # 入站协议类型：mixed
+  #   listen: '127.0.0.1:17890'                 # 监听 IP 与端口 [端口 < 1024 需 root]
+
+  # - name: local-tproxy                        # [可选] Android Root 透明代理入站（配合外部策略路由与 nftables/iptables tproxy 使用） [需 root / CAP_NET_ADMIN]
+  #   type: tproxy                              # 入站协议类型：tproxy [需 root / CAP_NET_ADMIN]
+  #   listen: '127.0.0.1:17899'                 # 监听地址与端口 [需 root / CAP_NET_ADMIN]
+  #   enable-tcp: true                          # 是否启用 TCP 透明拦截（默认 true）
+  #   enable-udp: true                          # 是否启用 UDP 透明拦截（默认 true）
+  #   max-udp-sessions: 2048                    # 最大并发 UDP 会话数（默认 2048）
+  #   enable-endpoint-independent-nat: false    # 是否对直连 IP UDP 会话启用 Fullcone NAT（默认 false）
+
+outbounds:                                      # 出站节点列表（DIRECT 与 REJECT 始终内置，各类代理协议完整字段同 examples/linux.yaml）
+  - name: DIRECT                                # 直连出站（VpnService 模式下套接字自动经宿主 CALIBOX_PROTECT_SOCKET 豁免防环）
+    type: direct                                # 出站类型：direct
+    # interface-name: wlan0                     # [可选] 强制绑定出口网卡（如固定走 Wi-Fi 或蜂窝网卡 rmnet_data0） [需 root / CAP_NET_RAW]
+    # bind-address: '192.168.1.10'              # [可选] 绑定出站单播源 IP（字符串或 [IPv4, IPv6] 数组）
+    # routing-mark: 2026                        # [可选] 单独覆盖该出站的 Android fwmark（SO_MARK，1..=2147483647） [需 root / CAP_NET_ADMIN 或 CAP_NET_RAW]
+    enable-tfo: false                           # 是否启用 TCP Fast Open（默认 false）
+    # happy-eyeballs:                           # [可选] 双栈并发拨号配置（默认启用）
+    #   enable: true                            # 是否开启 Happy Eyeballs（默认 true）
+    #   try-delay-ms: 250                       # 下一地址并发尝试延迟毫秒数（10..=5000，默认 250）
+    #   # enable-prioritize-ipv6: true          # [可选] 显式指定优先尝试 IPv6 或 IPv4
+    #   interleave: 1                           # 首轮交错同族地址个数（1..=8，默认 1）
+    #   max-concurrent-try: 4                   # 单连接最大并发拨号数（1..=16，默认 4）
+
+  - name: REJECT                                # 拒绝出站
+    type: reject                                # 出站类型：reject（直接阻断连接）
+
+  # - name: mobile-vless                        # [可选] 上游代理出站示例（亦支持 ss/ss2022/hy2/http/https/socks5 及 adtp-udp / adtp-ftcp-mimic / adtp-ftcp-tun，详见 linux.yaml；注意 adtp-ftcp-mimic / adtp-ftcp-tun 需 root）
+  #   type: vless                               # 出站类型：vless
+  #   server: vless.example.org                 # 上游服务器域名或 IP
+  #   port: 443                                 # 上游服务器端口
+  #   uuid: '<用户 UUID>'                       # VLESS 用户 UUID
+  #   enable-udp: true                          # 是否启用 XUDP 转发 UDP（默认 true）
+  #   enable-tfo: false                         # 是否启用 TCP Fast Open（默认 false）
+  #   # dialer-proxy: DIRECT                    # [可选] 前置拨号出站或 dialer 组名
+  #   # allowed-dialer-group: [pool]            # [可选] 允许 /dialers 动态切换的 dialer 组白名单
+  #   transport:                                # 传输层配置
+  #     type: dirtls-reality-vision             # 传输类型：dirtls-reality-vision | reality-vision | tls | ws | wss | tcp | adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun
+  #     config:                                 # REALITY + Vision 客户端参数
+  #       flow: xtls-rprx-vision-udp443         # 流控模式
+  #       server-name: cover.example.org        # 借用 SNI 域名
+  #       public-key: '<X25519 服务端公钥>'     # 服务端公钥
+  #       short-id: '<短标识>'                  # REALITY short-id
+  #       splice-secret: '<共享拼接密钥>'       # DirTLS 拼接密钥（标准 reality-vision 须删除）
+  #       enable-x25519mlkem768: true           # 是否启用混合后量子密钥交换
+
+dns:                                            # 内置 Fake-IP DNS 服务与上游解析器
+  enable: true                                  # 是否启用内置 DNS（默认 true）
+  listen: '127.0.0.1:11053'                     # 本地 DNS TCP/UDP 监听地址（默认 127.0.0.1:1053） [端口 < 1024 需 root]
+  enable-ipv6: true                             # 是否启用 IPv6 AAAA 响应与上游查询（默认 true）
+  mode: fake-ip                                 # DNS 模式：固定为 fake-ip
+  prefer: default                               # 直连解析地址族优先级：default（默认）| ipv4 | ipv6
+  enable-dns-hijack: false                      # 是否拦截进入核心的任意目标 TCP/UDP 53 DNS 请求（默认 false；开启 TUN 时建议设为 true 并配置显式 IP/加密上游 ns 避免系统解析递归）
+  # interface-name: wlan0                       # [可选] 绑定上游 DNS 查询套接字到指定网卡 [需 root / CAP_NET_RAW]
+  # fake-ip-filter: ['localhost', '*.home.arpa', '+.lan'] # [可选] 不分配 Fake-IP 而返回真实解析结果的域名模式列表
+  # core-ns: ['223.5.5.5']                      # [可选] 解析加密 DNS 域名的纯 IP 引导上游列表
+  # ns: [system]                                # [可选] 直连域名解析上游列表（支持 system、IP[:port]、udp/tcp/tls/https/http/quic URL）
+  # proxy-ns: ['tls://dns.alidns.com:853']      # [可选] 代理控制面与防污染解析上游列表
+  # update-ns: ['https://dns.alidns.com/dns-query'] # [可选] 在线更新专用 DNS 上游列表
+  fake-ip:                                      # Fake-IP 地址池参数
+    ipv4-range: [198.18.0.0/15]                 # IPv4 Fake-IP 网段列表（默认 [198.18.0.0/15]）
+    ipv6-range: ['2001:2::/64']                 # IPv6 Fake-IP 网段列表（默认 ['2001:2::/64']）
+    mode: random                                # 分配策略：random（默认）| sequential
+  cache:                                        # Fake-IP 租约缓存配置
+    algorithm: lru                              # 池满淘汰算法：reject（默认）| fifo | lru | lfu
+    ttl: 60                                     # DNS 应答 TTL 秒数（默认 60）
+    retention: 86400                            # 租约保留秒数（>= ttl，默认 86400）
+    enable-sliding: true                        # 连接命中时是否滑动续期（默认 true）
+    capacity: 65536                             # 最大域名租约容量（默认 65536）
+    # database: ./fake-ip.sqlite                # [可选] SQLite 租约持久化文件路径（省略使用内存）
+  hosts:                                        # Hosts 静态解析配置
+    enable: true                                # 是否启用 Hosts 查询（默认 false）
+    enable-system: true                         # 是否读取 Android 系统 /system/etc/hosts（默认 false）
+    enable-config: false                        # 是否启用下方自定义 entries（默认 true）
+    # entries:                                  # [可选] 自定义静态域名映射（启用时将上方 enable-config 设为 true）
+    #   router.lan: 192.168.1.1                 # 单域名映射示例
+
+# sniffer:                                      # [可选] 协议域名嗅探配置
+#   enable: false                               # 是否启用协议嗅探（默认 false）
+#   enable-parse-pure-ip: true                  # 是否嗅探纯 IP 目标连接（默认 true）
+#   enable-force-dns-mapping: true              # 是否嗅探 Fake-IP 映射连接（默认 true）
+#   enable-override-destination: true           # 嗅探成功后是否覆写连接目标域名（默认 true）
+#   timeout: 100                                # 嗅探首包等待超时毫秒数（1..=10000，默认 100）
+#   sniff:                                      # 按协议指定嗅探端口与目标覆写开关
+#     http: { ports: [80, '8080-8880'], enable-override-destination: false } # HTTP Host 嗅探
+#     tls: { ports: [443, 8443], enable-override-destination: true }         # TLS SNI 嗅探
+#     quic: { ports: [443, 8443], enable-override-destination: true }        # QUIC Initial SNI 嗅探
+#   # force-domain: ['+.v2ex.com']              # [可选] 强制重新嗅探的域名模式列表
+#   # skip-domain: ['*.push.apple.com']         # [可选] 跳过目标覆写的域名模式列表
+#   # skip-src-address: []                      # [可选] 跳过嗅探的源 CIDR 列表
+#   # skip-dst-address: []                      # [可选] 跳过嗅探的目标 CIDR 列表
+
+# mitm:                                         # [可选] 本地 HTTPS MITM 解密与重写（需要在 Android 系统或用户凭据安装生成的根证书）
+#   enable: false                               # 是否启用 MITM 解密与重写（默认 false）
+#   # ca-cert: ./mitm-ca.crt                    # [可选] 自定义根证书路径（与 ca-key 成对，省略自动生成）
+#   # ca-key: ./mitm-ca.key                     # [可选] 自定义根证书私钥路径
+#   # cert-db: ./mitm-certs.db                  # [可选] 签发叶证书缓存库路径
+#   hosts: ['api.example.com']                  # 需要 MITM 解密的主机匹配列表
+#   excluded-hosts: []                          # 豁免 MITM 的主机匹配列表
+#   skip-cert-verify: false                     # 连接上游时是否跳过证书校验（默认 false）
+#   max-body-size: 4194304                      # Body 改写缓冲上限字节数（1..=67108864，默认 4 MiB）
+#   # rewrites: []                              # [可选] 结构化重写规则列表（字段见 linux.yaml）
+#   rewrite-rules: []                           # 单行重写规则列表
+#   # module-files: []                          # [可选] 外部 .sgmodule / .conf 模块文件路径列表
+
+# capture:                                      # [可选] HTTP / MITM HTTPS 报文环形抓包配置
+#   enable: false                               # 是否开启抓包（默认 false，可经 PATCH /capture/status 动态开关）
+#   max-entries: 500                            # 最大保留记录条数（1..=10000，默认 500）
+#   max-body-size: 65536                        # 单条报文体抓取截断字节数（0..=4194304，默认 64 KiB）
+
+# groups:                                       # [可选] 策略组列表
+#   - name: Proxy                               # 选择组名称
+#     type: select                              # 策略组类型：select
+#     proxies: [DIRECT, REJECT]                 # 候选节点或子组列表
+#   # - name: pool                              # [可选] 前置拨号器组
+#   #   type: dialer                            # 策略组类型：dialer
+#   #   enable-hidden: true                     # 是否在常规策略组面板隐藏（默认 true）
+#   #   proxies: [DIRECT]                       # 候选前置出站列表
+
+route:                                          # 路由规则列表（按顺序首次匹配生效；VpnService 宿主下 PROCESS-NAME 匹配应用包名）
+  # - 'SLOT,default'                            # [可选] 动态路由规则（route.db）插入槽位标记
+  # - 'LUA,route.lua,process,DIRECT'            # [可选] Lua 脚本选路（可填无附加参数、uid 或 process） [独立 CLI 下查其他应用 process 需 root]
+  # - 'PROCESS-NAME,org.example.app,REJECT'     # [可选] 按包名（VpnService 宿主回调）或进程名精确匹配（仅 TCP/UDP 支持归属查询） [独立 CLI 跨应用需 root]
+  # - 'PROCESS-NAME-REGEX,^org\.example\.app(:.*)?$,DIRECT' # [可选] 按包名或子进程名正则匹配 [独立 CLI 跨应用需 root]
+  # - 'PROCESS-PATH,/system/bin/curl,DIRECT'    # [可选] 按可执行文件完整路径匹配 [跨 UID 读取 /proc/<pid>/exe 需 root]
+  # - 'PROCESS-PATH-REGEX,^/apex/.*/bin/.*$,DIRECT' # [可选] 按可执行文件路径正则匹配 [跨 UID 读取 /proc/<pid>/exe 需 root]
+  # - 'UID,10123/110000-119999,REJECT'          # [可选] 按 Android 应用 UID 或多用户区间匹配（仅 TCP/UDP 支持，原始 TUN ICMP 无法反查 UID） [独立 CLI 在高版本 procfs 受限时需 root]
+  # - 'NETWORK,ICMP,DIRECT'                     # [可选] 协议匹配：TCP | UDP | ICMP（配合 proxy.tun.forward-icmp: proxy 分流 ping）
+  # - 'GEOIP,LAN,DIRECT,no-resolve'             # [可选] 局域网与保留地址直连
+  # - 'GEOIP,CN,DIRECT,no-resolve'              # [可选] GeoIP 国家码匹配（需 GeoIP.dat 或 MMDB）
+  # - 'GEOSITE,cn,DIRECT'                       # [可选] GeoSite 域名集匹配（需 GeoSite.dat）
+  # - 'RULE-SET,lists/direct.yaml,DIRECT,no-resolve' # [可选] 外部规则集文件匹配（相对 data-dir）
+  - 'MATCH,DIRECT'                              # 兜底全匹配规则
+
+# proxy:                                        # [可选] Android TUN 透明流量接管（以下无 root VpnService 与 Root 自动路由两种变体二选一）
+#   tun:                                        # [变体一：无 root VpnService 模式] 由宿主 App 通过 VpnService.Builder 建立 VPN 并传入已打开的 TUN FD
+#     inbound: local-socks                      # 记账与 IN-NAME 规则归属的入站名
+#     file-descriptor: 3                        # 宿主预打开的非阻塞 TUN 文件描述符（也可通过环境变量 CALIBOX_TUN_FD 注入，无需 root）
+#     stack: smoltcp                            # 协议栈：smoltcp（默认）| mixed | system（mixed/system 须与 Builder 地址一致且在 VPN 路由内）
+#     mtu: 1500                                 # 与 VpnService.Builder.setMtu 一致的 MTU（默认 1500，含 IPv6 至少 1280）
+#     addresses: [172.19.0.1/30, 'fdfe:dcba:9876::1/126'] # 与 VpnService.Builder.addAddress 一致的 TUN 地址（mixed/system 必填非回环地址）
+#     forward-icmp: proxy                       # ICMP Echo 策略：blackhole（默认，none 等价）| local | proxy（走代理节点无需 root；若命中 DIRECT 在无 root VpnService 下受系统 netd SELinux 限制无法 protect ICMP 套接字）| direct [Android 直连 ICMP 需 root] | <网卡名如 wlan0> [需 root / CAP_NET_RAW]
+#     max-tcp-sessions: 8192                    # 最大并发 TCP 会话数（默认 8192，0 不限）
+#     max-udp-sessions: 2048                    # 最大并发 UDP 会话数（默认 2048，0 不限）
+#     enable-endpoint-independent-nat: false    # 是否为直连 IP UDP 会话启用 Fullcone NAT（默认 false）
+#     enable-auto-route: false                  # VpnService 已由宿主配置路由与分应用排除，此处须保持 false
+
+#   tun:                                        # [变体二：Root 守护进程模式] 由 calibox-core 直接创建 TUN 并通过 Netlink 接管 Android 策略路由 [整段需 root / CAP_NET_ADMIN]
+#     inbound: local-socks                      # 记账与 IN-NAME 规则归属的入站名
+#     device: calibox0                          # 直接创建的内核 TUN 网卡名 [需 root / CAP_NET_ADMIN]
+#     stack: mixed                              # 协议栈：mixed（Root 模式推荐）| smoltcp | system
+#     mtu: 1500                                 # TUN 接口 MTU（含 IPv6 至少 1280）
+#     addresses: [172.19.0.1/30, 'fdfe:dcba:9876::1/126'] # TUN 接口 CIDR 地址列表 [需 root / CAP_NET_ADMIN]
+#     forward-icmp: proxy                       # ICMP Echo 策略：blackhole | none | local | proxy | direct | <网卡名如 wlan0 / rmnet_data0>（Root 模式下全部策略均可用）
+#     max-tcp-sessions: 8192                    # 最大并发 TCP 会话数（0 不限）
+#     max-udp-sessions: 2048                    # 最大并发 UDP 会话数（0 不限）
+#     enable-endpoint-independent-nat: false    # 是否启用 Fullcone NAT（默认 false）
+#     enable-auto-route: true                   # 自动写入 Android 策略路由规则接管全局流量 [需 root / CAP_NET_ADMIN]
+#     enable-auto-redirect: false               # 是否通过内核 nf_tables 启用 TCP 透明重定向（需内核编译 nf_tables 支持，默认 false） [需 root / CAP_NET_ADMIN]
+#     enable-strict-route: false                # 是否阻断未配置地址族防泄漏（依赖 enable-auto-route，默认 false） [需 root / CAP_NET_ADMIN]
+#     enable-auto-route-lan: false              # 是否将局域网子网一并导入 TUN（开启前须排除网关，默认 false） [需 root / CAP_NET_ADMIN]
+#     routing-mark: 2026                        # 注入出站套接字的 Android fwmark 防回环标记（1..=2147483647） [需 root / CAP_NET_ADMIN 或 CAP_NET_RAW]
+#     route-exclude-address: []                 # 从自动路由中豁免的目标 CIDR 网段列表 [需 root / CAP_NET_ADMIN]
+#     exclude-interface: ['ap0', 'wlan1']       # 豁免热点/共享网络接口列表 [需 root / CAP_NET_ADMIN]
+#     exclude-uid: []                           # 豁免的单个应用 UID 列表 [需 root / CAP_NET_ADMIN]
+#     exclude-uid-range: []                     # 豁免的应用 UID 区间列表（如 ['110000-119999']） [需 root / CAP_NET_ADMIN]

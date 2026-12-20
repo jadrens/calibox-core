@@ -4,14 +4,17 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+aho-corasick = "1"
 mlua = { version = "0.11", features = ["luajit", "vendored", "send"] }
 anyhow = "1"
 ipnet = "2"
 maxminddb = "0.26"
 prost = "0.14"
 regex = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_yaml_ng = "0.10"
+tracing = "0.1"
 
 [dev-dependencies]
 maxminddb-writer = "0.1.4"

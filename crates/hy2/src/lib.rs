@@ -1,5 +1,5 @@
 //! Hysteria 2 transport for calibox-core.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod auth;
 mod brutal;
@@ -23,32 +23,29 @@ use std::{path::PathBuf, time::Duration};
 
 pub use client::Outbound;
 use serde::Deserialize;
-pub use server::{prepare, serve};
+pub use server::{prepare, prepare_with_interface, serve};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Inbound {
-    pub password: Option<String>,
-    users: Option<Vec<User>>,
-    tls: Option<ServerTls>,
+    pub users: Vec<User>,
+    pub tls: ServerTls,
     #[serde(default)]
-    masquerade: Masquerade,
+    security: options::InboundSecurity,
     #[serde(default)]
     udp_idle_timeout: u64,
-    pub cert: Option<PathBuf>,
-    pub key: Option<PathBuf>,
-    #[serde(default = "enabled")]
+    #[serde(default = "enabled", rename = "enable-udp")]
     pub udp: bool,
-    version: Option<u8>,
     #[serde(default)]
     quic: Quic,
     #[serde(default)]
     enable_zero_rtt: bool,
-    obfs: Option<obfs::Obfs>,
     /// Extra UDP ports on the listen address, for clients that hop.
     hop_ports: Option<String>,
+    #[serde(skip)]
+    pub(crate) salamander_simd: Option<bool>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -60,26 +57,87 @@ pub struct Proxy {
     pub sni: Option<String>,
     /// Optional PEM trust bundle, replacing the built-in public roots.
     pub ca: Option<PathBuf>,
-    #[serde(default = "enabled")]
+    #[serde(default = "enabled", rename = "enable-udp")]
     pub udp: bool,
-    version: Option<u8>,
     #[serde(default)]
     quic: Quic,
     #[serde(default)]
     enable_zero_rtt: bool,
     /// Accept any certificate chain and name. Off unless set.
-    #[serde(default)]
+    #[serde(default, rename = "disable-cert-verify")]
     skip_cert_verify: bool,
     /// SHA-256 of the server's leaf certificate, checked in addition.
     pin_sha256: Option<String>,
-    obfs: Option<obfs::Obfs>,
+    #[serde(default)]
+    security: options::OutboundSecurity,
     /// Ports to hop between, such as `20000-20100,443`.
     ports: Option<String>,
     /// Seconds between hops, 30 unless set.
     hop_interval: Option<u64>,
+    /// Custom TLS ALPN protocol list; defaults to `["h3"]`.
+    pub alpn: Option<Vec<String>>,
+    /// Client certificate PEM file for mTLS.
+    pub client_cert_file: Option<PathBuf>,
+    /// Client private key PEM file for mTLS.
+    pub client_key_file: Option<PathBuf>,
+    /// Inline PEM client certificate lines for mTLS.
+    pub client_cert: Option<Vec<String>>,
+    /// Inline PEM client private key lines for mTLS.
+    pub client_key: Option<Vec<String>>,
+    /// Base64-encoded TLS ECHConfigList for Encrypted Client Hello.
+    pub ech_config: Option<String>,
+    #[serde(skip)]
+    pub(crate) salamander_simd: Option<bool>,
+}
+
+impl Proxy {
+    pub fn with_salamander_simd(mut self, use_simd: bool) -> Self {
+        self.salamander_simd = Some(use_simd);
+        self
+    }
+    pub(crate) fn obfs(&self) -> Option<&obfs::Obfs> {
+        match &self.security {
+            options::OutboundSecurity::Obfs { config } => Some(config),
+            options::OutboundSecurity::None {
+                config: options::EmptySecurityConfig {},
+            } => None,
+        }
+    }
+
+    pub(crate) fn chrome_enabled(&self) -> bool {
+        self.quic.chrome(self.enable_zero_rtt) && self.ech_config.is_none()
+    }
+
+    pub(crate) fn chrome_suppressed(&self) -> bool {
+        self.enable_zero_rtt || self.ech_config.is_some()
+    }
 }
 
 impl Inbound {
+    pub fn with_salamander_simd(mut self, use_simd: bool) -> Self {
+        self.salamander_simd = Some(use_simd);
+        self
+    }
+    pub(crate) fn obfs(&self) -> Option<&obfs::Obfs> {
+        match &self.security {
+            options::InboundSecurity::Obfs { config } => Some(config),
+            options::InboundSecurity::None {
+                config: options::EmptySecurityConfig {},
+            }
+            | options::InboundSecurity::Masque { .. } => None,
+        }
+    }
+
+    pub(crate) fn masquerade(&self) -> Option<&Masquerade> {
+        match &self.security {
+            options::InboundSecurity::Masque { config } => Some(config),
+            options::InboundSecurity::None {
+                config: options::EmptySecurityConfig {},
+            }
+            | options::InboundSecurity::Obfs { .. } => None,
+        }
+    }
+
     fn hop_ports(&self) -> anyhow::Result<Option<hop::Ports>> {
         let Some(spec) = &self.hop_ports else {
             return Ok(None);
@@ -92,17 +150,9 @@ impl Inbound {
         Ok(Some(ports))
     }
     fn passwords(&self) -> impl Iterator<Item = &str> {
-        self.password
-            .iter()
-            .map(String::as_str)
-            .chain(self.users.iter().flatten().map(|u| u.auth.as_str()))
+        self.users.iter().map(|u| u.auth.as_str())
     }
     fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(self.version.unwrap_or(2) == 2, "expected HY2 version 2");
-        anyhow::ensure!(
-            self.password.is_some() ^ self.users.is_some(),
-            "expected HY2 password or users"
-        );
         let mut seen = std::collections::HashSet::new();
         for password in self.passwords() {
             auth::credential(password)?;
@@ -113,9 +163,11 @@ impl Inbound {
             self.udp_idle_timeout == 0 || (2..=600).contains(&self.udp_idle_timeout),
             "invalid HY2 UDP timeout"
         );
-        self.masquerade.site()?;
+        if let Some(masquerade) = self.masquerade() {
+            masquerade.site()?;
+        }
         self.hop_ports()?;
-        if let Some(obfs) = &self.obfs {
+        if let Some(obfs) = self.obfs() {
             obfs.salamander()?;
         }
         self.quic.tuning(false, self.enable_zero_rtt)?;

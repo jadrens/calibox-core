@@ -1,7 +1,7 @@
 //! Outbound and inbound over loopback, with origins that do and do not
 //! complete a TLS 1.3 splice.
 use crate::{
-    config::{SampleOptions, sample, sample_with},
+    config::{SampleOptions, VerLimit, sample, sample_with},
     direct_tests::server_hello,
 };
 use anyhow::{Result, ensure};
@@ -50,6 +50,7 @@ fn client_hello() -> Result<Vec<u8>> {
         server_name: "origin.example".into(),
         cipher_suites: vec![],
         mldsa65_verify: None,
+        client_version: calibox_reality::DEFAULT_CLIENT_VERSION,
     })?
     .write_tls(&mut hello)?;
     Ok(hello)
@@ -650,7 +651,7 @@ fn plain_reality_reports_the_matched_server_name() -> Result<()> {
         ("ALT.Example", Some("alt.example")),
         ("other.example", None),
     ] {
-        let mut config = outbound.reality.clone();
+        let mut config = outbound.reality().clone();
         config.server_name = sent.into();
         let mut hello = Vec::new();
         RealityClientConnection::new(config)?.write_tls(&mut hello)?;
@@ -732,15 +733,34 @@ async fn mldsa65_seed_and_verify_work_across_reality_and_in_place_upgrade() -> R
 #[tokio::test]
 async fn client_version_bounds_enforce_reality_handshakes() -> Result<()> {
     direct_reality_roundtrip(SampleOptions {
-        min_client_ver: Some("1.8.0".into()),
-        max_client_ver: Some("1.8.0".into()),
+        ver_limit: Some(VerLimit {
+            enabled: true,
+            min: Some("26.3.27".into()),
+            max: Some("26.3.27".into()),
+        }),
+        ..Default::default()
+    })
+    .await?;
+
+    // Explicit `client-ver` overrides the default version.
+    direct_reality_roundtrip(SampleOptions {
+        client_ver: Some("1.8.0".into()),
+        ver_limit: Some(VerLimit {
+            enabled: true,
+            min: Some("1.8.0".into()),
+            max: Some("1.8.0".into()),
+        }),
         ..Default::default()
     })
     .await?;
 
     assert!(
         direct_reality_roundtrip(SampleOptions {
-            min_client_ver: Some("1.8.1".into()),
+            ver_limit: Some(VerLimit {
+                enabled: true,
+                min: Some("26.3.28".into()),
+                max: None,
+            }),
             ..Default::default()
         })
         .await
@@ -749,12 +769,26 @@ async fn client_version_bounds_enforce_reality_handshakes() -> Result<()> {
 
     assert!(
         direct_reality_roundtrip(SampleOptions {
-            max_client_ver: Some("1.7.9".into()),
+            ver_limit: Some(VerLimit {
+                enabled: true,
+                min: None,
+                max: Some("26.3.26".into()),
+            }),
             ..Default::default()
         })
         .await
         .is_err()
     );
+
+    direct_reality_roundtrip(SampleOptions {
+        ver_limit: Some(VerLimit {
+            enabled: false,
+            min: Some("99.9.9".into()),
+            max: None,
+        }),
+        ..Default::default()
+    })
+    .await?;
     Ok(())
 }
 
@@ -1036,7 +1070,7 @@ mod client_splice_tests {
         timeout(Duration::from_secs(5), origin_task).await???;
         assert!(
             outbound
-                .guards
+                .guards()
                 .skip
                 .lookup("bad-mac.example", 443, std::time::Instant::now())
                 .is_some(),
@@ -1239,6 +1273,171 @@ mod client_splice_tests {
         );
         target_task.abort();
         server_task.abort();
+        Ok(())
+    }
+
+    /// Simulates a middlebox injecting a TCP RST on the client<->proxy link
+    /// during a burst upload after a spliced TLS 1.3 ServerHello, verifying
+    /// that `Outbound::spliced` (the Android/generic path) marks the host in
+    /// `skip` on the first RST and opens `breaker` on the second RST.
+    #[tokio::test]
+    async fn client_spliced_upstream_rst_marks_skip_and_trips_breaker() -> Result<()> {
+        let rst_proxy = TcpListener::bind("127.0.0.1:0").await?;
+        let rst_proxy_port = rst_proxy.local_addr()?.port();
+        let (outbound, _server) = sample(rst_proxy_port, "127.0.0.1:1", None)?;
+
+        let mut server_flight = server_hello(0x1301, true);
+        server_flight.extend([20, 3, 3, 0, 1, 1]);
+        let hello = client_hello()?;
+        let mut burst = vec![20, 3, 3, 0, 1, 1];
+        for _ in 0..4 {
+            burst.extend([23, 3, 3, 0x40, 0x00]);
+            burst.extend(vec![0x42u8; 16384]);
+        }
+
+        let server_flight_c = server_flight.clone();
+        let proxy_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut s, _) = rst_proxy.accept().await?;
+                let mut ch = vec![0u8; 4096];
+                let _ = s.read(&mut ch).await?;
+                s.write_all(&server_flight_c).await?;
+                s.flush().await?;
+                // Wait for the client to start bursting upload bytes, then inject RST.
+                let mut up = vec![0u8; 4096];
+                let _ = s.read(&mut up).await?;
+                s.set_zero_linger()?;
+                drop(s);
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+
+        for (idx, host) in ["rst-a.example", "rst-b.example"].into_iter().enumerate() {
+            let flow = Flow {
+                user: None,
+                inbound: "socks".into(),
+                source: "127.0.0.1:12345".parse().unwrap(),
+                host: host.into(),
+                port: 443,
+            };
+            let mut stream = outbound.connect(flow).await?;
+            stream.write_all(&hello).await?;
+            let mut got_sh = vec![0u8; server_flight.len()];
+            timeout(Duration::from_secs(5), stream.read_exact(&mut got_sh)).await??;
+            assert_eq!(got_sh, server_flight);
+            let _ = stream.write_all(&burst).await;
+            let mut eof = [0u8; 16];
+            let _ = timeout(Duration::from_secs(5), stream.read(&mut eof)).await;
+            drop(stream);
+
+            // Wait briefly for the spawned relay task to observe the RST and update guards.
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while outbound
+                .guards()
+                .skip
+                .lookup(host, 443, std::time::Instant::now())
+                .is_none()
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "host {host} was not marked in skip cache after upstream RST"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if idx == 1 {
+                assert!(
+                    outbound.guards().breaker.is_open(std::time::Instant::now()),
+                    "breaker must open after two upstream RSTs within window"
+                );
+            }
+        }
+
+        timeout(Duration::from_secs(5), proxy_task).await???;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn client_direct_tcp_splice_upstream_rst_marks_skip_and_trips_breaker() -> Result<()> {
+        let rst_proxy = TcpListener::bind("127.0.0.1:0").await?;
+        let rst_proxy_port = rst_proxy.local_addr()?.port();
+        let (outbound, _server) = sample(rst_proxy_port, "127.0.0.1:1", None)?;
+
+        let mut server_flight = server_hello(0x1301, true);
+        server_flight.extend([20, 3, 3, 0, 1, 1]);
+        let hello = client_hello()?;
+        let mut burst = vec![20, 3, 3, 0, 1, 1];
+        for _ in 0..4 {
+            burst.extend([23, 3, 3, 0x40, 0x00]);
+            burst.extend(vec![0x42u8; 16384]);
+        }
+
+        let server_flight_c = server_flight.clone();
+        let proxy_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut s, _) = rst_proxy.accept().await?;
+                let mut ch = vec![0u8; 4096];
+                let _ = s.read(&mut ch).await?;
+                s.write_all(&server_flight_c).await?;
+                s.flush().await?;
+                let mut up = vec![0u8; 4096];
+                let _ = s.read(&mut up).await?;
+                s.set_zero_linger()?;
+                drop(s);
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+
+        for (idx, host) in ["tcp-rst-a.example", "tcp-rst-b.example"]
+            .into_iter()
+            .enumerate()
+        {
+            let local = TcpListener::bind("127.0.0.1:0").await?;
+            let local_addr = local.local_addr()?;
+            let outbound_c = outbound.clone();
+            let host_owned = host.to_string();
+            let relay_task = tokio::spawn(async move {
+                let (client_sock, peer) = local.accept().await?;
+                let flow = Flow {
+                    user: None,
+                    inbound: "tproxy".into(),
+                    source: peer,
+                    host: host_owned,
+                    port: 443,
+                };
+                let _ = outbound_c
+                    .relay_direct_tcp(client_sock, flow, &[], TcpReply::default(), None)
+                    .await;
+                Ok::<_, anyhow::Error>(())
+            });
+
+            let mut app = TcpStream::connect(local_addr).await?;
+            app.write_all(&hello).await?;
+            let mut got_sh = vec![0u8; server_flight.len()];
+            timeout(Duration::from_secs(5), app.read_exact(&mut got_sh)).await??;
+            assert_eq!(got_sh, server_flight);
+            let _ = app.write_all(&burst).await;
+            let mut eof = [0u8; 16];
+            let _ = timeout(Duration::from_secs(5), app.read(&mut eof)).await;
+            drop(app);
+
+            timeout(Duration::from_secs(5), relay_task).await???;
+            assert!(
+                outbound
+                    .guards()
+                    .skip
+                    .lookup(host, 443, std::time::Instant::now())
+                    .is_some(),
+                "host {host} must be marked in skip cache after direct TCP upstream RST"
+            );
+            if idx == 1 {
+                assert!(
+                    outbound.guards().breaker.is_open(std::time::Instant::now()),
+                    "breaker must open after two direct TCP upstream RSTs within window"
+                );
+            }
+        }
+
+        timeout(Duration::from_secs(5), proxy_task).await???;
         Ok(())
     }
 }

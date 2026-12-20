@@ -45,23 +45,124 @@ pub(super) async fn traffic(State(app): State<App>, req: Request) -> Response {
     respond(app, req, Feed::Traffic).await
 }
 
+#[derive(Deserialize)]
+struct CaptureWsOptions {
+    token: Option<String>,
+    exchange_id: Option<u64>,
+}
+
+pub(super) async fn capture_ws(State(app): State<App>, req: Request) -> Response {
+    let (mut parts, _) = req.into_parts();
+    let ws = WebSocketUpgrade::from_request_parts(&mut parts, &()).await;
+    let Ok(Query(options)) = Query::<CaptureWsOptions>::try_from_uri(&parts.uri) else {
+        if let Err(response) = app.authorize(&parts.headers, None) {
+            return response;
+        }
+        return ControlError::Invalid.into_response();
+    };
+    let upgrade = match ws {
+        Ok(ws) => {
+            let token = options.token.as_deref().filter(|t| !t.is_empty());
+            if let Err(response) = app.authorize(&parts.headers, token) {
+                return response;
+            }
+            ws
+        }
+        Err(rejection) => {
+            if let Err(response) = app.authorize(&parts.headers, None) {
+                return response;
+            }
+            return rejection.into_response();
+        }
+    };
+    let rx = match app.control.subscribe_capture() {
+        Ok(rx) => rx,
+        Err(err) => return err.into_response(),
+    };
+    let filter_exchange_id = options.exchange_id;
+    let mut lifetime = app.lifetime;
+    upgrade
+        .max_message_size(64 * 1024)
+        .max_frame_size(64 * 1024)
+        .on_upgrade(move |socket| async move {
+            tokio::select! {
+                _ = lifetime.changed() => (),
+                _ = publish_capture(socket, rx, filter_exchange_id) => (),
+            }
+        })
+}
+
+fn matches_exchange_filter(payload: &str, filter_id: u64) -> bool {
+    let Ok(val) = serde_json::from_str::<Value>(payload) else {
+        return false;
+    };
+    if val.get("exchange_id").and_then(Value::as_u64) == Some(filter_id) {
+        return true;
+    }
+    if val.get("data").and_then(|d| d.get("id")).and_then(Value::as_u64) == Some(filter_id) {
+        return true;
+    }
+    val.get("id").and_then(Value::as_u64) == Some(filter_id)
+}
+
+async fn publish_capture(
+    mut socket: WebSocket,
+    mut rx: tokio::sync::broadcast::Receiver<String>,
+    filter_exchange_id: Option<u64>,
+) {
+    loop {
+        tokio::select! {
+            item = rx.recv() => {
+                match item {
+                    Ok(payload) => {
+                        if let Some(target_id) = filter_exchange_id
+                            && !matches_exchange_filter(&payload, target_id)
+                        {
+                            continue;
+                        }
+                        let message = Message::Text(payload.into());
+                        if !matches!(timeout(Duration::from_secs(10), socket.send(message)).await, Ok(Ok(()))) {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+        }
+    }
+}
+
 async fn respond(app: App, req: Request, feed: Feed) -> Response {
     let (mut parts, _) = req.into_parts();
-    let upgrade = if parts.headers.contains_key(header::UPGRADE) {
-        match WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
-            Ok(ws) => Some(ws),
-            Err(_) => return ControlError::Invalid.into_response(),
-        }
-    } else {
-        None
-    };
+    let ws = WebSocketUpgrade::from_request_parts(&mut parts, &()).await;
     let Ok(Query(options)) = Query::<Options>::try_from_uri(&parts.uri) else {
         return ControlError::Invalid.into_response();
     };
-    let token = upgrade.as_ref().and(options.token.as_deref());
-    if let Err(response) = app.authorize(&parts.headers, token) {
-        return response;
-    }
+    let upgrade = match ws {
+        Ok(ws) => {
+            let token = options.token.as_deref().filter(|t| !t.is_empty());
+            if let Err(response) = app.authorize(&parts.headers, token) {
+                return response;
+            }
+            Some(ws)
+        }
+        Err(rejection) => {
+            if let Err(response) = app.authorize(&parts.headers, None) {
+                return response;
+            }
+            if super::monitor::is_ws_upgrade_attempt(&parts.headers) {
+                return rejection.into_response();
+            }
+            None
+        }
+    };
 
     let millis = options.interval.unwrap_or(1000);
     if !(100..=60_000).contains(&millis) {

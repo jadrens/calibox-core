@@ -2,7 +2,7 @@ use crate::accounting::Account;
 use crate::stats::Decision;
 use crate::{platform::Platform, stats::Stats};
 use anyhow::{Context as _, Result, ensure};
-use calibox_config::{Config, Mode, ProcessMode};
+use calibox_config::{Config, LogLevel, Mode, ProcessMode};
 use calibox_dns::Resolver;
 use calibox_group::Groups;
 use calibox_route::{Context, OwnerLookup, Router};
@@ -11,7 +11,10 @@ use calibox_webapi::{Control, ControlError};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     time::Duration,
 };
 use tokio::time::timeout;
@@ -21,15 +24,107 @@ type Bindings = HashMap<String, Vec<Option<Arc<Account>>>>;
 #[derive(Clone, Copy)]
 struct Routing {
     mode: Mode,
+    log_level: LogLevel,
     process: ProcessMode,
     sniffing: bool,
+    unified_delay: bool,
+}
+
+impl Routing {
+    #[inline]
+    fn pack(self) -> u32 {
+        let mode = match self.mode {
+            Mode::Rule => 0u32,
+            Mode::Global => 1,
+            Mode::Direct => 2,
+        };
+        let log_level = match self.log_level {
+            LogLevel::Debug => 0u32,
+            LogLevel::Info => 1,
+            LogLevel::Warning => 2,
+            LogLevel::Error => 3,
+            LogLevel::Silent => 4,
+        };
+        let process = match self.process {
+            ProcessMode::Strict => 0u32,
+            ProcessMode::Always => 1,
+            ProcessMode::Off => 2,
+        };
+        mode | (log_level << 2)
+            | (process << 5)
+            | (u32::from(self.sniffing) << 7)
+            | (u32::from(self.unified_delay) << 8)
+    }
+
+    #[inline]
+    fn unpack(bits: u32) -> Self {
+        let mode = match bits & 0b11 {
+            1 => Mode::Global,
+            2 => Mode::Direct,
+            _ => Mode::Rule,
+        };
+        let log_level = match (bits >> 2) & 0b111 {
+            0 => LogLevel::Debug,
+            2 => LogLevel::Warning,
+            3 => LogLevel::Error,
+            4 => LogLevel::Silent,
+            _ => LogLevel::Info,
+        };
+        let process = match (bits >> 5) & 0b11 {
+            1 => ProcessMode::Always,
+            2 => ProcessMode::Off,
+            _ => ProcessMode::Strict,
+        };
+        Self {
+            mode,
+            log_level,
+            process,
+            sniffing: ((bits >> 7) & 1) != 0,
+            unified_delay: ((bits >> 8) & 1) != 0,
+        }
+    }
+}
+
+/// Lock-free atomic snapshot of runtime routing flags (`mode`, `log_level`, `process`,
+/// `sniffing`, `unified_delay`). Eliminates per-connection `RwLock` read contention on
+/// hot TCP/UDP paths when sniffing/capture/MITM are disabled.
+struct AtomicRouting(AtomicU32);
+
+impl AtomicRouting {
+    fn new(routing: Routing) -> Self {
+        Self(AtomicU32::new(routing.pack()))
+    }
+
+    #[inline]
+    fn load(&self) -> Routing {
+        Routing::unpack(self.0.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    fn store(&self, routing: Routing) {
+        self.0.store(routing.pack(), Ordering::Release);
+    }
 }
 
 pub(crate) struct PreSniff {
     pub(crate) original: Option<std::net::SocketAddr>,
     pub(crate) restored_host: String,
     pub(crate) is_fake_ip: bool,
+    pub(crate) unmapped_fake_ip: bool,
 }
+
+#[derive(Clone)]
+struct UserIdentity {
+    name: Arc<str>,
+    id: Option<Arc<str>>,
+}
+
+struct WarmIcmpTunnel {
+    stream: Stream,
+    last_used: std::time::Instant,
+}
+
+type IcmpTunnelPool = Arc<parking_lot::Mutex<HashMap<String, Vec<WarmIcmpTunnel>>>>;
 
 #[derive(Clone)]
 pub(crate) struct Dispatcher {
@@ -39,33 +134,57 @@ pub(crate) struct Dispatcher {
     groups: Arc<Groups>,
     nodes: Arc<HashMap<String, Arc<dyn Handler>>>,
     direct_nodes: Arc<HashSet<String>>,
+    direct_binds: Arc<HashMap<String, calibox_transport::net::BindOptions>>,
     reject_nodes: Arc<HashSet<String>>,
+    inbound_users: Arc<HashMap<String, Vec<Option<UserIdentity>>>>,
     stats: Arc<Stats>,
-    routing: Arc<parking_lot::RwLock<Routing>>,
+    routing: Arc<AtomicRouting>,
     pub(crate) sniffer: Arc<calibox_sniffer::Sniffer>,
+    relay_buffer_size: usize,
+    icmp_tunnels: IcmpTunnelPool,
 }
 
 pub struct Engine {
     pub runtime: Option<Arc<crate::Runtime>>,
     accounts: HashMap<String, Arc<Account>>,
     bindings: Bindings,
-    udp_endpoints: crate::fullcone::Mappings,
+    inbound_users: Arc<HashMap<String, Vec<Option<UserIdentity>>>>,
+    pub(crate) udp_endpoints: crate::fullcone::Mappings,
+    icmp_tunnels: IcmpTunnelPool,
     platform: Arc<dyn Platform>,
     pub dns: Resolver,
-    router: Arc<Router>,
+    dns_enabled: bool,
+    tun_dns_ips: HashSet<std::net::IpAddr>,
+    router: parking_lot::RwLock<Arc<Router>>,
+    route_rules: Vec<String>,
+    route_perf: calibox_route::RoutePerf,
+    route_store: Option<Arc<calibox_route::RouteStore>>,
+    data_dir: std::path::PathBuf,
+    relay_buffer_size: usize,
+    splice_pipe_size: usize,
     groups: Arc<Groups>,
     nodes: Arc<HashMap<String, Arc<dyn Handler>>>,
     direct_nodes: Arc<HashSet<String>>,
+    direct_binds: Arc<HashMap<String, calibox_transport::net::BindOptions>>,
     reject_nodes: Arc<HashSet<String>>,
     pub stats: Arc<Stats>,
     public_config: Value,
+    has_active_tun: bool,
+    tun_enable_override: std::sync::atomic::AtomicU8,
     public_nodes: Value,
     dialers: Arc<crate::dialer::Dialers>,
-    runtime_config_store: Option<Arc<crate::state::RuntimeConfigStore>>,
+    runtime_config_store: parking_lot::Mutex<Option<Arc<crate::state::RuntimeConfigStore>>>,
+    persist_runtime_enabled: std::sync::atomic::AtomicBool,
+    yaml_persist_runtime_default: bool,
+    session_overrides: parking_lot::Mutex<crate::state::SavedRuntimeConfig>,
+    stat_store: parking_lot::Mutex<Option<Arc<crate::state::StatStore>>>,
+    stat_loaded: std::sync::atomic::AtomicBool,
+    config_persist_lock: parking_lot::Mutex<()>,
     history: crate::delay::History,
     probes: tokio::sync::Semaphore,
-    routing: Arc<parking_lot::RwLock<Routing>>,
+    routing: Arc<AtomicRouting>,
     sniffer: Arc<calibox_sniffer::Sniffer>,
+    mitm: Option<Arc<calibox_mitm::MitmRuntime>>,
 }
 impl Engine {
     pub fn build(
@@ -104,13 +223,42 @@ impl Engine {
             groups.restore(store.load_group_selections()?);
             Some(store)
         };
-        let router = Router::new(&cfg.route, data_dir)?;
+        let route_store = if check {
+            None
+        } else {
+            Some(Arc::new(calibox_route::RouteStore::open(data_dir)?))
+        };
+        let merged_route_rules = if let Some(store) = &route_store {
+            let dynamic = store.list_rules()?;
+            calibox_route::merge_route_rules(&cfg.route, &dynamic)?
+        } else {
+            cfg.route.clone()
+        };
+        let perf = cfg.perf.resolve();
+        let route_perf = calibox_route::RoutePerf {
+            ip_matcher: match perf.ip_matcher {
+                calibox_config::ResolvedIpMatcher::BinarySearch => {
+                    calibox_route::IpMatcher::BinarySearch
+                }
+                calibox_config::ResolvedIpMatcher::Dir24_8 => calibox_route::IpMatcher::Dir24_8,
+            },
+            domain_matcher: match perf.domain_matcher {
+                calibox_config::ResolvedDomainMatcher::Compact => {
+                    calibox_route::DomainMatcher::Compact
+                }
+                calibox_config::ResolvedDomainMatcher::Fast => calibox_route::DomainMatcher::Fast,
+            },
+        };
+        let router = Router::new_with_perf(&merged_route_rules, data_dir, route_perf)?;
         for target in router.targets() {
             groups.resolve(&target)?;
         }
         let mut settings = cfg.dns.clone();
         if check {
             settings.cache.database = None;
+            settings.restart_snapshot = None;
+        } else if settings.cache.database.is_none() {
+            settings.restart_snapshot = Some(data_dir.join("fakeip.db"));
         }
         let system_hosts = if settings.enable && settings.hosts.enable && settings.hosts.use_system
         {
@@ -118,7 +266,12 @@ impl Engine {
         } else {
             String::new()
         };
-        let dns = Resolver::new(settings, &system_hosts)?;
+        let previous_pool = if check {
+            None
+        } else {
+            previous.and_then(|prev| prev.dns.pool.as_ref())
+        };
+        let dns = Resolver::new_with_previous(settings, &system_hosts, previous_pool)?;
         let server_dns = dns.clone();
         let resolver: Arc<calibox_transport::net::HostResolver> = Arc::new(move |host, port| {
             let dns = server_dns.clone();
@@ -129,9 +282,13 @@ impl Engine {
             })
         });
         let dialers = crate::dialer::Dialers::new(cfg, &groups, Some(resolver), select_store)?;
-        let direct_handler: Arc<dyn Handler> = Arc::new(calibox_outbound::Direct(dns.clone()));
+        let direct_handler: Arc<dyn Handler> = Arc::new(calibox_outbound::Direct::new(dns.clone()));
         let reject_handler: Arc<dyn Handler> = Arc::new(calibox_outbound::Reject);
         let mut direct_nodes = HashSet::from(["DIRECT".to_owned()]);
+        let mut direct_binds = HashMap::from([(
+            "DIRECT".to_owned(),
+            calibox_transport::net::BindOptions::default(),
+        )]);
         let mut reject_nodes = HashSet::from(["REJECT".to_owned()]);
         let mut nodes: HashMap<String, Arc<dyn Handler>> = HashMap::new();
         nodes.insert("DIRECT".into(), direct_handler.clone());
@@ -143,9 +300,23 @@ impl Engine {
         for node in &cfg.outbounds {
             match node.kind.as_str() {
                 "direct" => {
+                    let options: calibox_outbound::DirectOptions = node.decode()?;
+                    options.validate()?;
+                    let bind = calibox_outbound::node_bind_options(node);
+                    if let Some(iface) = bind.interface.as_deref() {
+                        calibox_transport::net::validate_interface_name(iface)?;
+                    }
                     direct_nodes.insert(node.name.clone());
+                    direct_binds.insert(node.name.clone(), bind.clone());
                     reject_nodes.remove(&node.name);
-                    nodes.insert(node.name.clone(), direct_handler.clone());
+                    nodes.insert(
+                        node.name.clone(),
+                        Arc::new(calibox_outbound::Direct::with_options_and_bind(
+                            dns.clone(),
+                            options,
+                            bind,
+                        )),
+                    );
                     public_nodes[&node.name] = json!({
                         "name": node.name,
                         "type": "Direct",
@@ -156,6 +327,7 @@ impl Engine {
                 "reject" => {
                     reject_nodes.insert(node.name.clone());
                     direct_nodes.remove(&node.name);
+                    direct_binds.remove(&node.name);
                     nodes.insert(node.name.clone(), reject_handler.clone());
                     public_nodes[&node.name] = json!({
                         "name": node.name,
@@ -165,6 +337,7 @@ impl Engine {
                 }
                 other => {
                     direct_nodes.remove(&node.name);
+                    direct_binds.remove(&node.name);
                     reject_nodes.remove(&node.name);
                     let outbound = dialers.handler(&node.name);
                     nodes.insert(node.name.clone(), outbound);
@@ -175,17 +348,27 @@ impl Engine {
                         "vless" => "VLESS",
                         k => k,
                     };
-                    public_nodes[&node.name] = json!({
+                    let mut entry = json!({
                         "name": node.name,
                         "type": kind,
                         "udp": node.udp_enabled(),
                         "history": []
                     });
+                    if let Some(dialer_proxy) = &node.dialer_proxy {
+                        entry["dialer-proxy"] = json!(dialer_proxy);
+                    }
+                    public_nodes[&node.name] = entry;
                 }
             }
         }
+        let allow_lan = cfg
+            .inbounds
+            .iter()
+            .any(|listener| !listener.listen.ip().is_loopback());
         let mut public_config = json!({
             "mode-list": ["rule", "global", "direct"],
+            "allow-lan": allow_lan,
+            "log-level": "info",
             "dns": {
                 "ipv6": cfg.dns.ipv6,
                 "cache": cfg.dns.cache,
@@ -195,9 +378,10 @@ impl Engine {
                 "prefer": cfg.dns.prefer,
                 "fake-ip": cfg.dns.fake_ip,
                 "dns-hijack": cfg.dns.dns_hijack,
-                "nameserver": cfg.dns.nameserver,
-                "default-nameserver": cfg.dns.default_nameserver,
-                "proxy-server-nameserver": cfg.dns.proxy_server_nameserver,
+                "ns": cfg.dns.ns,
+                "core-ns": cfg.dns.core_ns,
+                "proxy-ns": cfg.dns.proxy_ns,
+                "update-ns": cfg.dns.update_ns,
             },
             "tun": {"enable": cfg.proxy.tun.is_some()}
         });
@@ -205,34 +389,57 @@ impl Engine {
             public_config["tun"] = json!(tun.options);
             public_config["tun"]["enable"] = json!(true);
         }
+        let mut unauth_ports = HashSet::new();
         for listener in &cfg.inbounds {
-            match listener.node.kind.as_str() {
-                "mixed" => public_config["mixed-port"] = json!(listener.listen.port()),
-                "tproxy" => public_config["tproxy-port"] = json!(listener.listen.port()),
-                "http" => public_config["port"] = json!(listener.listen.port()),
-                "socks5" => public_config["socks-port"] = json!(listener.listen.port()),
-                _ => {}
+            let key = match listener.node.kind.as_str() {
+                "mixed" => "mixed-port",
+                "tproxy" => "tproxy-port",
+                "http" => "port",
+                "socks5" => "socks-port",
+                _ => continue,
+            };
+            let has_auth = listener
+                .node
+                .option("users")
+                .and_then(Value::as_array)
+                .is_some_and(|u| !u.is_empty());
+            if has_auth && unauth_ports.contains(key) {
+                continue;
+            }
+            public_config[key] = json!(listener.listen.port());
+            if !has_auth {
+                unauth_ports.insert(key);
             }
         }
+        let tun_dns_ips = cfg
+            .proxy
+            .tun
+            .as_ref()
+            .map(|tun| tun.options.dns_intercept_ips())
+            .unwrap_or_default();
+        let mut reused_accounts = HashSet::new();
         let accounts: HashMap<_, _> = cfg
             .users
             .iter()
             .map(|user| {
-                let account = previous
+                let account = if let Some(existing) = previous
                     .and_then(|engine| engine.accounts.get(&user.name))
                     .filter(|account| account.matches(user))
                     .cloned()
-                    .unwrap_or_else(|| {
-                        Arc::new(Account::new(
-                            user.name.clone(),
-                            user.id.clone(),
-                            user.traffic_limit,
-                        ))
-                    });
+                {
+                    reused_accounts.insert(user.name.clone());
+                    existing
+                } else {
+                    Arc::new(Account::new(
+                        user.name.clone(),
+                        user.id.clone(),
+                        user.traffic_limit,
+                    ))
+                };
                 (user.name.clone(), account)
             })
             .collect();
-        let bindings = cfg
+        let bindings: Bindings = cfg
             .inbounds
             .iter()
             .map(|i| &i.node)
@@ -246,13 +453,106 @@ impl Engine {
                 (node.name.clone(), list)
             })
             .collect();
+        let inbound_users: HashMap<_, _> = cfg
+            .inbounds
+            .iter()
+            .filter_map(|i| {
+                let node = &i.node;
+                let inline_users = matches!(node.kind.as_str(), "http" | "https" | "socks5" | "mixed")
+                    .then(|| node.option("users").and_then(Value::as_array))
+                    .flatten();
+                let len = node
+                    .accounts
+                    .len()
+                    .max(inline_users.map_or(0, Vec::len));
+                let list: Vec<_> = (0..len)
+                    .map(|index| {
+                        if let Some(acc_name) =
+                            node.accounts.get(index).and_then(|opt| opt.as_deref())
+                        {
+                            let acc = &accounts[acc_name];
+                            Some(UserIdentity {
+                                name: Arc::from(acc.name()),
+                                id: acc.id().map(Arc::from),
+                            })
+                        } else {
+                            inline_users
+                                .and_then(|list| list.get(index))
+                                .and_then(|entry| entry.get("username"))
+                                .and_then(Value::as_str)
+                                .map(|username| UserIdentity {
+                                    name: Arc::from(username),
+                                    id: None,
+                                })
+                        }
+                    })
+                    .collect();
+                list.iter()
+                    .any(Option::is_some)
+                    .then(|| (node.name.clone(), list))
+            })
+            .collect();
         let sniffer = Arc::new(calibox_sniffer::Sniffer::new(cfg.sniffer.clone())?);
-        let (runtime_config_store, saved_runtime) = if !check && cfg.config.persist_runtime_config {
+        let mitm = if cfg.mitm.enable || cfg.capture.enable || cfg.api.enable {
+            Some(Arc::new(calibox_mitm::MitmRuntime::new(
+                &cfg.mitm,
+                &cfg.capture,
+                data_dir,
+                check,
+            )?))
+        } else {
+            None
+        };
+        let effective_persist_runtime = if check {
+            cfg.config.persist_runtime_config
+        } else {
+            crate::state::RuntimeConfigStore::effective_persist_enabled(
+                Some(data_dir),
+                cfg.config.persist_runtime_config,
+            )?
+        };
+        let (runtime_config_store, saved_runtime) = if !check && effective_persist_runtime {
             let store = Arc::new(crate::state::RuntimeConfigStore::open(data_dir)?);
             let saved = store.load()?;
             (Some(store), saved)
         } else {
             (None, crate::state::SavedRuntimeConfig::default())
+        };
+        let has_any_users = !cfg.users.is_empty() || !inbound_users.is_empty();
+        let mut resolved_stats = cfg.stats.resolve(cfg.api.enable, has_any_users);
+        if let Some(p) = saved_runtime.stats_persist {
+            resolved_stats.persist = p;
+        }
+        if let Some(u) = saved_runtime.stats_users {
+            resolved_stats.users = u;
+        }
+        if let Some(c) = saved_runtime.stats_connections {
+            resolved_stats.connections = c;
+        }
+        if let Some(a) = saved_runtime.stats_apps {
+            resolved_stats.apps = a;
+        }
+        for acc in accounts.values() {
+            acc.set_unlimited_enabled(resolved_stats.users);
+        }
+        let stats = Arc::new(Stats::with_config(resolved_stats));
+        let (initial_stat_store, initial_stat_loaded) = if !check && resolved_stats.persist {
+            if let Some(prev) = previous {
+                prev.flush_stats_sync();
+            }
+            let store = Arc::new(crate::state::StatStore::open(data_dir)?);
+            let snap = store.load()?;
+            stats.merge_persisted(&snap);
+            for (name, up, down) in &snap.accounts {
+                if !reused_accounts.contains(name)
+                    && let Some(acc) = accounts.get(name)
+                {
+                    acc.restore_usage(*up, *down);
+                }
+            }
+            (Some(store), true)
+        } else {
+            (None, false)
         };
         let history = if !check && cfg.config.save_test_history {
             let store = Arc::new(crate::state::HistoryStore::open(data_dir)?);
@@ -263,28 +563,51 @@ impl Engine {
         Ok(Self {
             runtime: None,
             udp_endpoints: Default::default(),
+            icmp_tunnels: Default::default(),
             accounts,
             bindings,
+            inbound_users: Arc::new(inbound_users),
             platform,
             dns,
-            router: Arc::new(router),
+            dns_enabled: cfg.dns.enable,
+            tun_dns_ips,
+            router: parking_lot::RwLock::new(Arc::new(router)),
+            route_rules: cfg.route.clone(),
+            route_perf,
+            route_store,
+            data_dir: data_dir.to_path_buf(),
+            relay_buffer_size: perf.relay_buffer_bytes,
+            splice_pipe_size: perf.splice_pipe_bytes,
             groups: Arc::new(groups),
             nodes: Arc::new(nodes),
             direct_nodes: Arc::new(direct_nodes),
+            direct_binds: Arc::new(direct_binds),
             reject_nodes: Arc::new(reject_nodes),
-            stats: Arc::default(),
+            stats,
             public_config,
+            has_active_tun: cfg.proxy.tun.is_some(),
+            tun_enable_override: std::sync::atomic::AtomicU8::new(0),
             public_nodes,
             dialers,
-            runtime_config_store,
+            runtime_config_store: parking_lot::Mutex::new(runtime_config_store),
+            persist_runtime_enabled: std::sync::atomic::AtomicBool::new(effective_persist_runtime),
+            yaml_persist_runtime_default: cfg.config.persist_runtime_config,
+            session_overrides: parking_lot::Mutex::new(crate::state::SavedRuntimeConfig {
+                persist_enabled: None,
+                ..saved_runtime.clone()
+            }),
+            stat_store: parking_lot::Mutex::new(initial_stat_store),
+            stat_loaded: std::sync::atomic::AtomicBool::new(initial_stat_loaded),
+            config_persist_lock: parking_lot::Mutex::new(()),
             history,
             probes: tokio::sync::Semaphore::new(16),
-            routing: Arc::new(parking_lot::RwLock::new(Routing {
+            routing: Arc::new(AtomicRouting::new(Routing {
                 mode: saved_runtime.mode.unwrap_or(cfg.config.mode),
+                log_level: saved_runtime.log_level.unwrap_or(cfg.config.log_level),
                 process: saved_runtime.find_process_mode.unwrap_or_else(|| {
                     cfg.config
                         .find_process_mode
-                        .unwrap_or(if cfg.api.listen.is_some() {
+                        .unwrap_or(if cfg.api.enable {
                             ProcessMode::Always
                         } else {
                             ProcessMode::Strict
@@ -293,33 +616,331 @@ impl Engine {
                 sniffing: saved_runtime
                     .sniffing
                     .unwrap_or_else(|| sniffer.enabled_by_default()),
+                unified_delay: saved_runtime.unified_delay.unwrap_or(cfg.config.unified_delay),
             })),
             sniffer,
+            mitm,
         })
+    }
+    pub(crate) fn log_level(&self) -> LogLevel {
+        self.routing.load().log_level
+    }
+    pub(crate) fn has_active_tun(&self) -> bool {
+        self.has_active_tun
+    }
+    pub fn on_network_changed(&self) {
+        self.dns.on_network_changed();
+        self.udp_endpoints.clear();
+        self.icmp_tunnels.lock().clear();
+        self.dialers.on_network_changed();
+        for node in self.nodes.values() {
+            node.on_network_changed();
+        }
+    }
+    pub(crate) fn set_inactive_tun_template(&mut self, options: &calibox_tun::Config) {
+        self.public_config["tun"] = json!(options);
+        self.public_config["tun"]["enable"] = json!(false);
+    }
+    pub(crate) fn copy_routing_from(&self, previous: &Self) {
+        self.routing.store(previous.routing.load());
+        let prev_persist = previous.persist_runtime_enabled.load(Ordering::Acquire);
+        self.persist_runtime_enabled
+            .store(prev_persist, Ordering::Release);
+        if let Some(store) = previous.runtime_config_store.lock().clone() {
+            *self.runtime_config_store.lock() = Some(store);
+        }
+        *self.session_overrides.lock() = previous.session_overrides.lock().clone();
+        let prev_flags = previous.stats.flags();
+        self.stats.set_flags(prev_flags);
+        for acc in self.accounts.values() {
+            acc.set_unlimited_enabled(prev_flags.users);
+        }
+        if !prev_flags.persist {
+            let empty_accounts = HashMap::new();
+            self.stats
+                .merge_persisted(&previous.stats.persisted_snapshot(&empty_accounts));
+        }
+    }
+    pub(crate) fn flush_stats_sync(&self) {
+        if !self.stats.flags().persist {
+            return;
+        }
+        let store = self.stat_store.lock().clone();
+        if let Some(store) = store {
+            let snap = self.stats.persisted_snapshot(&self.accounts);
+            if let Err(error) = store.save(&snap) {
+                tracing::warn!(%error, "failed to flush traffic stats to stat.db");
+            }
+        }
+    }
+    pub(crate) fn save_fakeip_restart_snapshot(&self) {
+        if let Some(pool) = &self.dns.pool
+            && let Err(error) = pool.save_restart_snapshot()
+        {
+            tracing::warn!(%error, "failed to save Fake-IP restart snapshot to fakeip.db");
+        }
+    }
+    pub(crate) async fn run_stats_loop(self: Arc<Self>) {
+        let mut previous = {
+            let t = self.stats.traffic();
+            (
+                t["upTotal"].as_u64().unwrap_or(0),
+                t["downTotal"].as_u64().unwrap_or(0),
+            )
+        };
+        let mut last_flushed_seq = self.stats.dirty_seq();
+        let mut ticks: u64 = 0;
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.stats.retired.cancelled() => {
+                    self.flush_stats_sync();
+                    break;
+                }
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+            self.stats.tick_rate_step(&mut previous);
+            ticks = ticks.wrapping_add(1);
+            if ticks.is_multiple_of(15) && self.stats.flags().persist {
+                let seq = self.stats.dirty_seq();
+                if seq != last_flushed_seq {
+                    let engine = self.clone();
+                    let _ = tokio::task::spawn_blocking(move || engine.flush_stats_sync()).await;
+                    last_flushed_seq = seq;
+                }
+            }
+        }
+    }
+    pub(crate) fn persist_runtime_config(
+        &self,
+        saved: &crate::state::SavedRuntimeConfig,
+    ) -> Result<(), ControlError> {
+        let _persist = self.config_persist_lock.lock();
+        self.session_overrides.lock().merge_from(saved);
+        if self.persist_runtime_enabled.load(Ordering::Acquire)
+            && let Some(store) = self.runtime_config_store.lock().clone()
+        {
+            store.save(saved).map_err(|_| ControlError::Internal)?;
+        }
+        Ok(())
+    }
+
+    fn persisted_overrides_count(&self) -> usize {
+        if let Some(store) = self.runtime_config_store.lock().clone() {
+            return store.count_entries().unwrap_or(0);
+        }
+        crate::state::RuntimeConfigStore::open_if_exists(&self.data_dir)
+            .ok()
+            .flatten()
+            .and_then(|s| s.count_entries().ok())
+            .unwrap_or(0)
+    }
+
+    fn baseline_value_for_key(&self, cfg: &Config, key: &str) -> Option<Value> {
+        let has_any_users = !cfg.users.is_empty() || !self.inbound_users.is_empty();
+        let base_stats = cfg.stats.resolve(cfg.api.enable, has_any_users);
+        let base_tun = cfg
+            .proxy
+            .tun
+            .as_ref()
+            .map(|t| t.options.clone())
+            .or_else(|| {
+                self.runtime
+                    .as_ref()
+                    .and_then(|rt| rt.tun_template.read().as_ref().map(|t| t.options.clone()))
+            })
+            .unwrap_or_default();
+        match key {
+            "mode" => serde_json::to_value(cfg.config.mode).ok(),
+            "log-level" => Some(json!(cfg.config.log_level.as_str())),
+            "find-process-mode" => {
+                let pm = cfg.config.find_process_mode.unwrap_or(if cfg.api.enable {
+                    ProcessMode::Always
+                } else {
+                    ProcessMode::Strict
+                });
+                serde_json::to_value(pm).ok()
+            }
+            "sniffing" => Some(json!(cfg.sniffer.enable)),
+            "unified-delay" => Some(json!(cfg.config.unified_delay)),
+            "stats.persist" => Some(json!(base_stats.persist)),
+            "stats.users" => Some(json!(base_stats.users)),
+            "stats.connections" => Some(json!(base_stats.connections)),
+            "stats.apps" => Some(json!(base_stats.apps)),
+            "tun.enable" => Some(json!(cfg.proxy.tun.is_some())),
+            "tun.stack" => serde_json::to_value(base_tun.stack).ok(),
+            "tun.mtu" => Some(json!(base_tun.mtu)),
+            "tun.forward-icmp" => serde_json::to_value(base_tun.forward_icmp).ok(),
+            "tun.auto-route" => Some(json!(base_tun.auto_route)),
+            "tun.auto-redirect" => Some(json!(base_tun.auto_redirect)),
+            "tun.strict-route" => Some(json!(base_tun.strict_route)),
+            "tun.endpoint-independent-nat" => Some(json!(base_tun.endpoint_independent_nat)),
+            "dns.enable" => Some(json!(cfg.dns.enable)),
+            "dns.dns-hijack" => Some(json!(cfg.dns.dns_hijack)),
+            "dns.ipv6" => Some(json!(cfg.dns.ipv6)),
+            "dns.mode" => Some(json!(cfg.dns.mode)),
+            "dns.prefer" => serde_json::to_value(cfg.dns.prefer).ok(),
+            "dns.cache.algorithm" => serde_json::to_value(cfg.dns.cache.algorithm).ok(),
+            "dns.ns" => Some(json!(cfg.dns.ns)),
+            "dns.core-ns" => Some(json!(cfg.dns.core_ns)),
+            "dns.proxy-ns" => Some(json!(cfg.dns.proxy_ns)),
+            "dns.update-ns" => Some(json!(cfg.dns.update_ns)),
+            "dns.fake-ip.ipv4-range" => Some(
+                serde_json::to_value(&cfg.dns.fake_ip)
+                    .ok()
+                    .and_then(|v| v.get("ipv4-range").cloned())
+                    .unwrap_or_else(|| json!([])),
+            ),
+            "dns.fake-ip.ipv6-range" => Some(
+                serde_json::to_value(&cfg.dns.fake_ip)
+                    .ok()
+                    .and_then(|v| v.get("ipv6-range").cloned())
+                    .unwrap_or_else(|| json!([])),
+            ),
+            "dns.fake-ip.mode" => serde_json::to_value(cfg.dns.fake_ip.mode).ok(),
+            _ => None,
+        }
+    }
+
+    fn apply_reverted_in_memory_state(
+        &self,
+        base_cfg: &Config,
+        remaining: &crate::state::SavedRuntimeConfig,
+    ) -> Result<(), ControlError> {
+        let _persist = self.config_persist_lock.lock();
+        let has_any_users = !base_cfg.users.is_empty() || !self.inbound_users.is_empty();
+        let mut next_stats = base_cfg.stats.resolve(base_cfg.api.enable, has_any_users);
+        if let Some(p) = remaining.stats_persist {
+            next_stats.persist = p;
+        }
+        if let Some(u) = remaining.stats_users {
+            next_stats.users = u;
+        }
+        if let Some(c) = remaining.stats_connections {
+            next_stats.connections = c;
+        }
+        if let Some(a) = remaining.stats_apps {
+            next_stats.apps = a;
+        }
+        let prev_stats = self.stats.flags();
+        if next_stats != prev_stats {
+            if next_stats.persist && self.stat_store.lock().is_none() {
+                let store = Arc::new(
+                    crate::state::StatStore::open(&self.data_dir)
+                        .map_err(|_| ControlError::Internal)?,
+                );
+                if !self.stat_loaded.swap(true, Ordering::AcqRel) {
+                    let snap = store.load().map_err(|_| ControlError::Internal)?;
+                    self.stats.merge_persisted(&snap);
+                    for (name, up, down) in &snap.accounts {
+                        if let Some(acc) = self.accounts.get(name) {
+                            acc.restore_usage(*up, *down);
+                        }
+                    }
+                }
+                *self.stat_store.lock() = Some(store);
+            } else if prev_stats.persist && !next_stats.persist {
+                self.flush_stats_sync();
+            }
+            self.stats.set_flags(next_stats);
+            if next_stats.users != prev_stats.users {
+                for acc in self.accounts.values() {
+                    acc.set_unlimited_enabled(next_stats.users);
+                }
+            }
+            if next_stats.persist {
+                self.flush_stats_sync();
+            }
+        }
+
+        let base_process = base_cfg
+            .config
+            .find_process_mode
+            .unwrap_or(if base_cfg.api.enable {
+                ProcessMode::Always
+            } else {
+                ProcessMode::Strict
+            });
+        let next_routing = Routing {
+            mode: remaining.mode.unwrap_or(base_cfg.config.mode),
+            log_level: remaining.log_level.unwrap_or(base_cfg.config.log_level),
+            process: remaining.find_process_mode.unwrap_or(base_process),
+            sniffing: remaining.sniffing.unwrap_or(base_cfg.sniffer.enable),
+            unified_delay: remaining
+                .unified_delay
+                .unwrap_or(base_cfg.config.unified_delay),
+        };
+        let prev_level = self.routing.load().log_level;
+        self.routing.store(next_routing);
+        if next_routing.log_level != prev_level {
+            calibox_webapi::monitor::set_log_level(next_routing.log_level.as_str());
+        }
+        *self.session_overrides.lock() = remaining.clone();
+        Ok(())
+    }
+    fn intercepts_dns(&self, flow: &Flow) -> bool {
+        self.dns.intercepts(flow.port)
+            || (self.dns_enabled
+                && flow.port == 53
+                && flow
+                    .host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| self.tun_dns_ips.contains(&ip.to_canonical())))
+    }
+    pub(crate) fn reload_router(&self) -> Result<()> {
+        let merged_rules = if let Some(store) = &self.route_store {
+            let dynamic = store.list_rules()?;
+            calibox_route::merge_route_rules(&self.route_rules, &dynamic)?
+        } else {
+            self.route_rules.clone()
+        };
+        let router = Router::new_with_perf(&merged_rules, &self.data_dir, self.route_perf)?;
+        for target in router.targets() {
+            self.groups.resolve(&target)?;
+        }
+        *self.router.write() = Arc::new(router);
+        Ok(())
     }
     fn selection_guard(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, ControlError> {
         let runtime = self.runtime.as_ref().ok_or(ControlError::Internal)?;
         let guard = runtime.operation.blocking_lock();
-        if !std::ptr::eq(runtime.current.read().as_ptr(), self) {
+        if !std::ptr::eq(runtime.current.read().as_ptr(), self) || self.stats.retired.is_cancelled()
+        {
             return Err(ControlError::Invalid);
         }
         Ok(guard)
     }
     async fn measure(&self, name: &str, query: &calibox_webapi::Delay) -> u16 {
+        let resolved = self.groups.resolve(name).ok();
         let probe = async {
-            let node = self.groups.resolve(name)?;
-            let handler = self.nodes.get(&node).context("unavailable node")?;
+            let node = resolved.as_deref().context("unknown node")?;
+            let handler = self.nodes.get(node).context("unavailable node")?;
             let _slot = self.probes.acquire().await?;
+            let unified = query
+                .unified
+                .unwrap_or_else(|| self.routing.load().unified_delay);
             crate::delay::probe(
                 handler.as_ref(),
                 &query.url,
                 query.timeout.unwrap_or(5000),
                 query.expected.as_deref(),
+                unified,
             )
             .await
         };
         let delay = probe.await.unwrap_or(0);
-        self.history.record(name, delay);
+        if let Some(node) = resolved {
+            if self.groups.resolve(name).ok().as_deref() == Some(node.as_str()) {
+                self.history.record_async(name, delay).await;
+                if node != name {
+                    self.history.record_async(&node, delay).await;
+                }
+            } else if node != name {
+                self.history.record_async(&node, delay).await;
+            }
+        } else {
+            self.history.record_async(name, delay).await;
+        }
         delay
     }
     fn account(&self, flow: &Flow) -> Result<Option<&Arc<Account>>> {
@@ -340,14 +961,18 @@ impl Engine {
         Dispatcher {
             platform: self.platform.clone(),
             dns: self.dns.clone(),
-            router: self.router.clone(),
+            router: self.router.read().clone(),
             groups: self.groups.clone(),
             nodes: self.nodes.clone(),
             direct_nodes: self.direct_nodes.clone(),
+            direct_binds: self.direct_binds.clone(),
             reject_nodes: self.reject_nodes.clone(),
+            inbound_users: self.inbound_users.clone(),
             stats: self.stats.clone(),
             routing: self.routing.clone(),
             sniffer: self.sniffer.clone(),
+            relay_buffer_size: self.relay_buffer_size,
+            icmp_tunnels: self.icmp_tunnels.clone(),
         }
     }
 
@@ -357,12 +982,12 @@ impl Engine {
         mappings: Option<&crate::fullcone::PacketHandler>,
     ) -> Result<Option<calibox_transport::udp::Association>> {
         let account = self.account(&flow)?.cloned();
-        if self.dns.intercepts(flow.port) {
+        if self.intercepts_dns(&flow) {
             return Ok(None);
         }
         let dispatcher = self.dispatcher();
         let pre = dispatcher.prepare(&flow).await?;
-        if self.routing.read().sniffing
+        if self.routing.load().sniffing
             && let Some(plan) = self.sniffer.udp_plan(
                 flow.source,
                 pre.original.map(|s| s.ip()),
@@ -388,9 +1013,199 @@ impl Engine {
     }
 }
 
+const MITM_PEEK_FIRST_TIMEOUT: Duration = Duration::from_millis(200);
+const MITM_PEEK_MORE_TIMEOUT: Duration = Duration::from_millis(1000);
+const MITM_MAX_PEEK_BYTES: usize = 16 * 1024;
+
+/// Peek initial client bytes for MITM / HTTP capture protocol detection.
+/// Uses a short first-byte timeout (200 ms) so server-speaks-first protocols
+/// (SSH, SMTP, IMAP, MySQL) fall through quickly, while continuing to read
+/// fragmented TLS ClientHello or HTTP method prefixes up to 16 KiB.
+async fn peek_protocol_prefix<S: tokio::io::AsyncRead + Unpin>(
+    client: &mut S,
+    prefix: &mut Vec<u8>,
+) -> Result<()> {
+    use tokio::io::AsyncReadExt;
+
+    let more_deadline = tokio::time::Instant::now() + MITM_PEEK_MORE_TIMEOUT;
+    let mut chunk = [0u8; 4096];
+    while prefix.len() < MITM_MAX_PEEK_BYTES && calibox_mitm::needs_more_protocol_bytes(prefix) {
+        let cap = (MITM_MAX_PEEK_BYTES - prefix.len()).min(chunk.len());
+        let read_res = if prefix.is_empty() {
+            timeout(MITM_PEEK_FIRST_TIMEOUT, client.read(&mut chunk[..cap])).await
+        } else {
+            tokio::time::timeout_at(more_deadline, client.read(&mut chunk[..cap])).await
+        };
+        match read_res {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(n)) => prefix.extend_from_slice(&chunk[..n]),
+            Ok(Err(err)) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
+async fn relay_inspected_tcp(
+    mut client: tokio::io::DuplexStream,
+    dispatcher: Dispatcher,
+    mut flow: Flow,
+    pre: PreSniff,
+    account: Option<Arc<Account>>,
+    close: calibox_transport::CancellationToken,
+    mitm: Arc<calibox_mitm::MitmRuntime>,
+) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    let (mut prefix, sniffed) = if dispatcher.routing.load().sniffing
+        && let Some(plan) = dispatcher.sniffer.tcp_plan(
+            flow.source,
+            pre.original.map(|s| s.ip()),
+            &pre.restored_host,
+            flow.port,
+            pre.is_fake_ip,
+        ) {
+        crate::sniff::sniff_tcp_prefix(&mut client, &dispatcher.sniffer, &plan).await?
+    } else {
+        (Vec::new(), None)
+    };
+    let decision = dispatcher.dispatch(&mut flow, pre, "tcp", sniffed).await?;
+    let decision_sniff_host = decision.sniff_host.clone();
+    let user_name = decision.user_name.clone();
+    let node = dispatcher.nodes[&decision.chains[0]].clone();
+    let (unlimited, limited) = match account {
+        Some(a) if a.is_unlimited() => (a.enter_unlimited_opt(), None),
+        other => (None, other),
+    };
+    let stats_ref = dispatcher.stats.clone();
+    let meter = stats_ref.open_for_flow(
+        flow.clone(),
+        decision,
+        "tcp",
+        unlimited,
+        user_name,
+        close,
+    );
+
+    peek_protocol_prefix(&mut client, &mut prefix).await?;
+    let detected = calibox_mitm::detect_protocol(&prefix);
+    match &detected {
+        calibox_mitm::DetectedProtocol::Tls { sni, .. } => {
+            let target_host = sni
+                .clone()
+                .filter(|s| !s.is_empty())
+                .or_else(|| decision_sniff_host.clone())
+                .unwrap_or_else(|| flow.host.clone());
+            if mitm.should_intercept(&target_host) {
+                let conn_meta = meter.capture_metadata();
+                let port = flow.port;
+                let stats_wrap = stats_ref.clone();
+                let upstream_fn = move || async move {
+                    let mut stream =
+                        timeout(Duration::from_secs(15), node.connect(flow)).await??;
+                    if let Some(acc) = limited {
+                        stream = acc.stream(stream);
+                    }
+                    Ok(stats_wrap.wrap_with_meter(stream, meter))
+                };
+                return calibox_mitm::with_connection_metadata(
+                    conn_meta,
+                    calibox_mitm::handle_https_mitm(
+                        client,
+                        prefix,
+                        upstream_fn,
+                        target_host,
+                        port,
+                        mitm,
+                    ),
+                )
+                .await;
+            }
+        }
+        calibox_mitm::DetectedProtocol::Http if mitm.should_capture_http() => {
+            let conn_meta = meter.capture_metadata();
+            let target_host = decision_sniff_host.unwrap_or_else(|| flow.host.clone());
+            let port = flow.port;
+            let stats_wrap = stats_ref.clone();
+            let upstream_fn = move || async move {
+                let mut stream = timeout(Duration::from_secs(15), node.connect(flow)).await??;
+                if let Some(acc) = limited {
+                    stream = acc.stream(stream);
+                }
+                Ok(stats_wrap.wrap_with_meter(stream, meter))
+            };
+            return calibox_mitm::with_connection_metadata(
+                conn_meta,
+                calibox_mitm::handle_http_capture(
+                    client,
+                    prefix,
+                    upstream_fn,
+                    target_host,
+                    port,
+                    mitm,
+                ),
+            )
+            .await;
+        }
+        _ => {}
+    }
+
+    let target_host = decision_sniff_host.unwrap_or_else(|| flow.host.clone());
+    let port = flow.port;
+    let mut stream = timeout(Duration::from_secs(15), node.connect(flow)).await??;
+    if let Some(acc) = limited {
+        stream = acc.stream(stream);
+    }
+    let conn_meta = mitm.capture().is_enabled().then(|| meter.capture_metadata());
+    let mut upstream = stats_ref.wrap_with_meter(stream, meter);
+    if let Some(meta) = conn_meta {
+        return calibox_mitm::with_connection_metadata(
+            meta,
+            calibox_mitm::handle_passthrough_capture(
+                client,
+                prefix,
+                upstream,
+                detected,
+                target_host,
+                port,
+                mitm,
+            ),
+        )
+        .await;
+    }
+    if !prefix.is_empty() {
+        upstream.write_all(&prefix).await?;
+        upstream.flush().await?;
+    }
+    let buf = dispatcher.relay_buffer_size;
+    tokio::io::copy_bidirectional_with_sizes(&mut client, &mut upstream, buf, buf).await?;
+    Ok(())
+}
+
+async fn resolve_route_ip(
+    dns: &Resolver,
+    domain: &str,
+    port: u16,
+) -> Option<std::net::IpAddr> {
+    timeout(Duration::from_secs(5), dns.direct_addresses(domain, port))
+        .await
+        .ok()?
+        .ok()?
+        .first()
+        .map(|addr| addr.ip().to_canonical())
+}
+
 impl Dispatcher {
     pub(crate) async fn prepare(&self, flow: &Flow) -> Result<PreSniff> {
         ensure!(flow.port != 0 && !flow.host.is_empty(), "invalid target");
+        self.prepare_inner(flow).await
+    }
+
+    pub(crate) async fn prepare_icmp(&self, flow: &Flow) -> Result<PreSniff> {
+        ensure!(!flow.host.is_empty(), "invalid target");
+        self.prepare_inner(flow).await
+    }
+
+    async fn prepare_inner(&self, flow: &Flow) -> Result<PreSniff> {
         let host = flow.host.clone();
         let source = flow.source;
         let port = flow.port;
@@ -398,25 +1213,50 @@ impl Dispatcher {
             .parse()
             .ok()
             .map(|ip| std::net::SocketAddr::new(ip, port));
-        let Some(pool) = self.dns.pool.clone() else {
+        let Some(pool) = self.dns.pool.as_ref() else {
             return Ok(PreSniff {
                 original,
                 restored_host: host,
                 is_fake_ip: false,
+                unmapped_fake_ip: false,
             });
         };
-        tokio::task::spawn_blocking(move || -> Result<PreSniff> {
-            let restored = pool
-                .restore(&host)
-                .inspect_err(|e| tracing::warn!(%source, %e, "Fake-IP rejected"))?;
-            let is_fake_ip = original.is_some() && restored != host;
-            Ok(PreSniff {
+        let Some(addr) = original else {
+            return Ok(PreSniff {
+                original: None,
+                restored_host: host,
+                is_fake_ip: false,
+                unmapped_fake_ip: false,
+            });
+        };
+        if !pool.contains(addr.ip()) {
+            return Ok(PreSniff {
                 original,
-                restored_host: restored,
-                is_fake_ip,
-            })
-        })
-        .await?
+                restored_host: host,
+                is_fake_ip: false,
+                unmapped_fake_ip: false,
+            });
+        }
+        match pool.restore(&host) {
+            Ok(restored) => {
+                let is_fake_ip = restored != host;
+                Ok(PreSniff {
+                    original,
+                    restored_host: restored,
+                    is_fake_ip,
+                    unmapped_fake_ip: false,
+                })
+            }
+            Err(e) => {
+                tracing::debug!(%source, %e, "unmapped Fake-IP, deferring to sniffer");
+                Ok(PreSniff {
+                    original,
+                    restored_host: host,
+                    is_fake_ip: true,
+                    unmapped_fake_ip: true,
+                })
+            }
+        }
     }
 
     async fn dispatch(
@@ -427,24 +1267,42 @@ impl Dispatcher {
         sniffed: Option<calibox_sniffer::SniffResult>,
     ) -> Result<Decision> {
         let source = flow.source;
-        let routing = *self.routing.read();
-        let lookup = match (routing.process, routing.mode) {
-            (ProcessMode::Always, _) => OwnerLookup::Process,
-            (_, Mode::Rule) => self.router.owner_lookup(),
-            _ => OwnerLookup::None,
-        };
+        let routing = self.routing.load();
+        let lookup = (self.stats.ops().resolve_owner)(
+            routing.mode,
+            routing.process,
+            self.router.owner_lookup(),
+        );
         let platform = (lookup != OwnerLookup::None).then(|| self.platform.clone());
         let router = self.router.clone();
         let inbound = flow.inbound.clone();
+        let user_identity = flow
+            .user
+            .and_then(|index| self.inbound_users.get(&inbound)?.get(index)?.as_ref())
+            .cloned();
+        let user_name = user_identity.as_ref().map(|u| u.name.clone());
         let port = flow.port;
 
         let sniff_host = sniffed.as_ref().map(|s| s.domain.clone());
         let sniff_proto = sniffed.as_ref().map(|s| s.protocol.as_str());
         let override_dest = sniffed.as_ref().is_some_and(|s| s.override_destination);
+        if pre.unmapped_fake_ip {
+            if let Some(domain) = &sniff_host {
+                tracing::debug!(
+                    %source,
+                    host = %pre.restored_host,
+                    sniff_host = %domain,
+                    "recovered unmapped Fake-IP via sniffer"
+                );
+            } else {
+                tracing::warn!(%source, host = %pre.restored_host, "Fake-IP rejected: unmapped fake IP");
+                anyhow::bail!("unmapped fake IP: {}", pre.restored_host);
+            }
+        }
         let route_host = sniff_host
             .clone()
             .unwrap_or_else(|| pre.restored_host.clone());
-        let dial_host = if override_dest {
+        let dial_host = if override_dest || pre.unmapped_fake_ip {
             route_host.clone()
         } else {
             pre.restored_host
@@ -456,35 +1314,54 @@ impl Dispatcher {
         };
         let original = pre.original;
 
-        let (target, rule, process, path, uid) =
-            tokio::task::spawn_blocking(move || -> Result<_> {
-                let mut owner = platform.and_then(|os| {
-                    os.owner(source, original, network, lookup == OwnerLookup::Process)
-                });
-                let ctx = Context {
-                    ip: route_ip,
-                    host: route_host,
-                    source,
-                    port,
-                    inbound,
-                    network: network.into(),
-                    process: owner.as_mut().and_then(|o| o.path.take()),
+        let mut owner = if let Some(os) = platform {
+            let need_process = lookup == OwnerLookup::Process;
+            tokio::task::spawn_blocking(move || os.owner(source, original, network, need_process))
+                .await?
+        } else {
+            None
+        };
+        let ctx = Context {
+            ip: route_ip,
+            host: route_host,
+            source,
+            port,
+            inbound,
+            user: user_identity.as_ref().map(|u| u.name.to_string()),
+            user_id: user_identity.and_then(|u| u.id.map(|id| id.to_string())),
+            network: network.into(),
+            process: owner.as_mut().and_then(|o| o.path.take()),
+        };
+        let uid = owner.as_ref().map(|o| o.uid);
+        let process = owner.and_then(|o| o.name);
+        let path = ctx.process.clone();
+        let (target, rule) = match routing.mode {
+            Mode::Rule => {
+                let dns = self.dns.clone();
+                let matched = if router.has_lua() {
+                    let process_name = process.clone();
+                    let handle = tokio::runtime::Handle::current();
+                    tokio::task::spawn_blocking(move || {
+                        router.matched_with_resolver(&ctx, process_name.as_deref(), uid, |domain| {
+                            handle.block_on(resolve_route_ip(&dns, domain, port))
+                        })
+                    })
+                    .await??
+                } else {
+                    router
+                        .matched_async(&ctx, process.as_deref(), uid, |domain| {
+                            let dns = dns.clone();
+                            let domain = domain.to_owned();
+                            async move { resolve_route_ip(&dns, &domain, port).await }
+                        })
+                        .await?
                 };
-                let uid = owner.as_ref().map(|o| o.uid);
-                let process = owner.and_then(|o| o.name);
-                let (target, rule) = match routing.mode {
-                    Mode::Rule => {
-                        let (target, info) = router
-                            .matched(&ctx, process.as_deref(), uid)?
-                            .context("no route matched")?;
-                        (target, Some(info))
-                    }
-                    Mode::Global => ("GLOBAL".into(), None),
-                    Mode::Direct => ("DIRECT".into(), None),
-                };
-                Ok((target, rule, process, ctx.process, uid))
-            })
-            .await??;
+                let (target, info) = matched.context("no route matched")?;
+                (target, Some(info))
+            }
+            Mode::Global => ("GLOBAL".into(), None),
+            Mode::Direct => ("DIRECT".into(), None),
+        };
         flow.host = dial_host;
         let chains = self.groups.chains(&target)?;
         let name = &chains[0];
@@ -514,6 +1391,7 @@ impl Dispatcher {
             path,
             uid,
             sniff_host,
+            user_name,
         })
     }
 
@@ -526,16 +1404,38 @@ impl Dispatcher {
         sniffed: Option<calibox_sniffer::SniffResult>,
     ) -> Result<Stream> {
         let decision = self.dispatch(&mut flow, pre, "tcp", sniffed).await?;
-        let stream = timeout(
-            Duration::from_secs(15),
-            self.nodes[&decision.chains[0]].connect(flow.clone()),
-        )
-        .await??;
-        let stream = match account {
-            Some(a) => a.stream(stream),
-            None => stream,
+        let is_direct_node = self.direct_nodes.contains(&decision.chains[0]);
+        let user_name = decision.user_name.clone();
+        let stream = if is_direct_node
+            && flow
+                .host
+                .eq_ignore_ascii_case(calibox_transport::icmp::TUNNEL_HOST)
+        {
+            self.spawn_icmp_tunnel_exit(flow.clone())
+        } else {
+            timeout(
+                Duration::from_secs(15),
+                self.nodes[&decision.chains[0]].connect(flow.clone()),
+            )
+            .await??
         };
-        Ok(self.stats.track_with_token(stream, flow, decision, close))
+        let (stream, unlimited_guard, can_direct_splice) = match account {
+            Some(a) if a.is_unlimited() => {
+                let guard = a.enter_unlimited_opt();
+                (stream, guard, is_direct_node)
+            }
+            Some(a) => (a.stream(stream), None, false),
+            None => (stream, None, is_direct_node),
+        };
+        Ok(self.stats.wrap_tcp_for_flow(
+            stream,
+            flow,
+            decision,
+            can_direct_splice,
+            unlimited_guard,
+            user_name,
+            close,
+        ))
     }
 
     pub(crate) async fn establish_udp(
@@ -546,13 +1446,53 @@ impl Dispatcher {
         mappings: Option<crate::fullcone::PacketHandler>,
         sniffed: Option<calibox_sniffer::SniffResult>,
     ) -> Result<calibox_transport::udp::Association> {
+        let original_v4 = pre.original.map(|s| s.is_ipv4());
+        let is_fake_ip = pre.is_fake_ip;
         let decision = self.dispatch(&mut flow, pre, "udp", sniffed).await?;
+        let preserve_dest = is_fake_ip || flow.host.parse::<std::net::IpAddr>().is_err();
         let session = if let Some(mappings) = mappings
             && self.direct_nodes.contains(&decision.chains[0])
             && (account.is_none() || mappings.endpoint.is_some())
-            && let Ok(ip) = flow.host.parse::<std::net::IpAddr>()
         {
-            mappings.direct(&flow, std::net::SocketAddr::new(ip, flow.port))?
+            let direct_bind = self
+                .direct_binds
+                .get(&decision.chains[0])
+                .cloned()
+                .unwrap_or_default();
+            let targets = if let Ok(ip) = flow.host.parse::<std::net::IpAddr>() {
+                vec![std::net::SocketAddr::new(ip.to_canonical(), flow.port)]
+            } else {
+                timeout(
+                    Duration::from_secs(15),
+                    self.dns.direct_addresses(&flow.host, flow.port),
+                )
+                .await??
+                .into_iter()
+                .map(|addr| std::net::SocketAddr::new(addr.ip().to_canonical(), addr.port()))
+                .collect()
+            };
+            let mut targets = direct_bind.filter_addresses(&targets)?;
+            if let Some(prefer_v4) = original_v4 {
+                targets.sort_by_key(|addr| addr.is_ipv4() != prefer_v4);
+            }
+            let mut last_err = None;
+            let mut bound = None;
+            for target in targets {
+                match mappings.direct(&flow, target, preserve_dest, &direct_bind) {
+                    Ok(session) => {
+                        bound = Some(session);
+                        break;
+                    }
+                    Err(err) => last_err = Some(err),
+                }
+            }
+            match bound {
+                Some(session) => session,
+                None => {
+                    return Err(last_err
+                        .unwrap_or_else(|| anyhow::anyhow!("DIRECT found no usable address")));
+                }
+            }
         } else {
             timeout(
                 Duration::from_secs(15),
@@ -561,19 +1501,366 @@ impl Dispatcher {
             .await??
             .context("selected outbound does not support UDP")?
         };
-        let session = match account {
-            Some(a) => a.datagram(session),
-            None => session,
+        let user_name = decision.user_name.clone();
+        let (session, unlimited_guard) = match account {
+            Some(a) if a.is_unlimited() => {
+                let guard = a.enter_unlimited_opt();
+                (session, guard)
+            }
+            Some(a) => (a.datagram(session), None),
+            None => (session, None),
         };
-        Ok(Box::new(TrackedUdp {
+        let close = self.stats.retired.child_token();
+        Ok(self.stats.wrap_udp_for_flow(
             session,
-            meter: self.stats.open(flow, decision, "udp"),
-        }))
+            flow,
+            decision,
+            unlimited_guard,
+            user_name,
+            close,
+        ))
+    }
+
+    async fn ping_direct_host(
+        &self,
+        host: &str,
+        prefer_v6: bool,
+        id: u16,
+        seq: u16,
+        payload: &[u8],
+        bind: &calibox_transport::net::BindOptions,
+    ) -> Result<calibox_transport::icmp::IcmpEchoReply> {
+        let mut targets: Vec<std::net::IpAddr> = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            vec![ip.to_canonical()]
+        } else {
+            timeout(Duration::from_secs(5), self.dns.direct_addresses(host, 0))
+                .await??
+                .into_iter()
+                .map(|a| a.ip().to_canonical())
+                .collect()
+        };
+        targets.retain(|ip| {
+            if ip.is_ipv4() {
+                bind.allows_ipv4()
+            } else {
+                bind.allows_ipv6()
+            }
+        });
+        targets.sort_by_key(|ip| ip.is_ipv6() != prefer_v6);
+        ensure!(!targets.is_empty(), "DIRECT ICMP found no usable address for {host}");
+        let mut last_err = None;
+        for ip in targets {
+            match calibox_transport::icmp::send_icmp_echo(
+                ip,
+                id,
+                seq,
+                payload,
+                bind,
+                Duration::from_secs(4),
+            )
+            .await
+            {
+                Ok(rep) => return Ok(rep),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("DIRECT ICMP failed for {host}")))
+    }
+
+    fn take_warm_icmp_tunnel(&self, outbound_name: &str) -> Option<Stream> {
+        const IDLE_TTL: Duration = Duration::from_secs(30);
+        let now = std::time::Instant::now();
+        let mut guard = self.icmp_tunnels.lock();
+        let list = guard.get_mut(outbound_name)?;
+        while let Some(entry) = list.pop() {
+            if now.saturating_duration_since(entry.last_used) < IDLE_TTL {
+                return Some(entry.stream);
+            }
+        }
+        None
+    }
+
+    fn put_warm_icmp_tunnel(&self, outbound_name: &str, stream: Stream) {
+        const MAX_PER_OUTBOUND: usize = 8;
+        const IDLE_TTL: Duration = Duration::from_secs(30);
+        let now = std::time::Instant::now();
+        let mut guard = self.icmp_tunnels.lock();
+        let list = guard.entry(outbound_name.to_owned()).or_default();
+        list.retain(|entry| now.saturating_duration_since(entry.last_used) < IDLE_TTL);
+        if list.len() < MAX_PER_OUTBOUND {
+            list.push(WarmIcmpTunnel {
+                stream,
+                last_used: now,
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn ping_via_tunnel(
+        &self,
+        outbound_name: &str,
+        inbound: &str,
+        source: std::net::IpAddr,
+        target_host: &str,
+        prefer_v6: bool,
+        id: u16,
+        seq: u16,
+        payload: Vec<u8>,
+    ) -> Result<calibox_transport::icmp::IcmpEchoReply> {
+        use calibox_transport::icmp::{
+            TUNNEL_HOST, TUNNEL_PORT, TunnelEchoRequest, read_tunnel_response, write_tunnel_request,
+        };
+
+        let node = self
+            .nodes
+            .get(outbound_name)
+            .cloned()
+            .with_context(|| format!("unknown ICMP outbound {outbound_name}"))?;
+        let wire_req = TunnelEchoRequest {
+            host: target_host.to_owned(),
+            prefer_v6,
+            id,
+            seq,
+            payload,
+        };
+
+        for attempt in 0..2 {
+            let (mut stream, was_warm) = if attempt == 0
+                && let Some(warm) = self.take_warm_icmp_tunnel(outbound_name)
+            {
+                (warm, true)
+            } else {
+                let tunnel_flow = Flow {
+                    user: None,
+                    inbound: inbound.to_owned(),
+                    source: std::net::SocketAddr::new(source, 0),
+                    host: TUNNEL_HOST.to_owned(),
+                    port: TUNNEL_PORT,
+                };
+                let fresh = timeout(Duration::from_secs(6), node.connect(tunnel_flow)).await??;
+                (fresh, false)
+            };
+
+            let exchange = timeout(Duration::from_secs(5), async {
+                write_tunnel_request(&mut stream, &wire_req).await?;
+                read_tunnel_response(&mut stream).await
+            })
+            .await;
+
+            match exchange {
+                Ok(Ok(resp)) => {
+                    self.put_warm_icmp_tunnel(outbound_name, stream);
+                    ensure!(resp.ok, "remote ICMP echo failed for {target_host}");
+                    return Ok(calibox_transport::icmp::IcmpEchoReply {
+                        id: resp.id,
+                        seq: resp.seq,
+                        ttl: resp.ttl,
+                        payload: resp.payload,
+                    });
+                }
+                Ok(Err(_)) | Err(_) if was_warm => continue,
+                Ok(Err(err)) => return Err(err.into()),
+                Err(_) => anyhow::bail!("remote ICMP tunnel timed out for {target_host}"),
+            }
+        }
+        anyhow::bail!("remote ICMP tunnel unavailable for {target_host}")
+    }
+
+    pub(crate) fn spawn_icmp_tunnel_exit(&self, tunnel_flow: Flow) -> Stream {
+        use calibox_transport::icmp::{
+            TunnelEchoResponse, read_tunnel_request, write_tunnel_response,
+        };
+
+        let (client_end, bridge) = tokio::io::duplex(64 * 1024);
+        let dispatcher = self.clone();
+        let close = self.stats.retired.child_token();
+        tokio::spawn(async move {
+            let (mut reader, mut writer) = tokio::io::split(bridge);
+            let (resp_tx, mut resp_rx) = tokio::sync::mpsc::channel::<TunnelEchoResponse>(32);
+            let slots = Arc::new(tokio::sync::Semaphore::new(32));
+
+            let writer_task = async {
+                while let Some(resp) = resp_rx.recv().await {
+                    if write_tunnel_response(&mut writer, &resp).await.is_err() {
+                        break;
+                    }
+                }
+            };
+
+            let reader_task = async {
+                loop {
+                    let next =
+                        timeout(Duration::from_secs(60), read_tunnel_request(&mut reader)).await;
+                    let Some(req) = (match next {
+                        Ok(Ok(opt)) => opt,
+                        _ => None,
+                    }) else {
+                        break;
+                    };
+                    let Ok(permit) = slots.clone().acquire_owned().await else {
+                        break;
+                    };
+                    let d = dispatcher.clone();
+                    let tf = tunnel_flow.clone();
+                    let tx = resp_tx.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let res = d.handle_remote_icmp_request(&tf, &req).await;
+                        let resp = match res {
+                            Ok(rep) => TunnelEchoResponse {
+                                ok: true,
+                                ttl: rep.ttl,
+                                id: rep.id,
+                                seq: rep.seq,
+                                payload: rep.payload,
+                            },
+                            Err(error) => {
+                                tracing::debug!(%error, host = %req.host, "exit ICMP echo failed");
+                                TunnelEchoResponse {
+                                    ok: false,
+                                    ttl: 0,
+                                    id: req.id,
+                                    seq: req.seq,
+                                    payload: Vec::new(),
+                                }
+                            }
+                        };
+                        let _ = tx.send(resp).await;
+                    });
+                }
+                drop(resp_tx);
+            };
+
+            let _ = close
+                .run_until_cancelled(async {
+                    tokio::join!(reader_task, writer_task);
+                })
+                .await;
+        });
+        Box::new(client_end)
+    }
+
+    async fn handle_remote_icmp_request(
+        &self,
+        tunnel_flow: &Flow,
+        req: &calibox_transport::icmp::TunnelEchoRequest,
+    ) -> Result<calibox_transport::icmp::IcmpEchoReply> {
+        ensure!(
+            !req.host.eq_ignore_ascii_case(calibox_transport::icmp::TUNNEL_HOST),
+            "recursive ICMP tunnel target rejected"
+        );
+        let mut inner_flow = Flow {
+            user: tunnel_flow.user,
+            inbound: tunnel_flow.inbound.clone(),
+            source: tunnel_flow.source,
+            host: req.host.clone(),
+            port: 0,
+        };
+        let pre = self.prepare_icmp(&inner_flow).await?;
+        let decision = self.dispatch(&mut inner_flow, pre, "icmp", None).await?;
+        let node_name = &decision.chains[0];
+        if self.direct_nodes.contains(node_name) {
+            let bind = self
+                .direct_binds
+                .get(node_name)
+                .cloned()
+                .unwrap_or_default();
+            self.ping_direct_host(
+                &inner_flow.host,
+                req.prefer_v6,
+                req.id,
+                req.seq,
+                &req.payload,
+                &bind,
+            )
+            .await
+        } else {
+            self.ping_via_tunnel(
+                node_name,
+                &inner_flow.inbound,
+                inner_flow.source.ip(),
+                &inner_flow.host,
+                req.prefer_v6,
+                req.id,
+                req.seq,
+                req.payload.clone(),
+            )
+            .await
+        }
+    }
+
+    pub(crate) async fn execute_tun_icmp(
+        &self,
+        req: calibox_transport::icmp::IcmpEchoRequest,
+    ) -> Result<calibox_transport::icmp::IcmpEchoReply> {
+        use calibox_transport::icmp::IcmpTargetMode;
+
+        let mut flow = Flow {
+            user: None,
+            inbound: req.inbound.clone(),
+            source: std::net::SocketAddr::new(req.source, 0),
+            host: req.target.to_string(),
+            port: 0,
+        };
+        let pre = self.prepare_icmp(&flow).await?;
+        ensure!(
+            !pre.unmapped_fake_ip,
+            "unmapped fake IP: {}",
+            pre.restored_host
+        );
+        let prefer_v6 = req.target.is_ipv6();
+        match req.mode {
+            IcmpTargetMode::Direct { interface } => {
+                let bind = calibox_transport::net::BindOptions::default()
+                    .with_interface(interface.as_deref());
+                self.ping_direct_host(
+                    &pre.restored_host,
+                    prefer_v6,
+                    req.id,
+                    req.seq,
+                    &req.payload,
+                    &bind,
+                )
+                .await
+            }
+            IcmpTargetMode::Proxy => {
+                let decision = self.dispatch(&mut flow, pre, "icmp", None).await?;
+                let node_name = &decision.chains[0];
+                if self.direct_nodes.contains(node_name) {
+                    let bind = self
+                        .direct_binds
+                        .get(node_name)
+                        .cloned()
+                        .unwrap_or_default();
+                    self.ping_direct_host(
+                        &flow.host,
+                        prefer_v6,
+                        req.id,
+                        req.seq,
+                        &req.payload,
+                        &bind,
+                    )
+                    .await
+                } else {
+                    self.ping_via_tunnel(
+                        node_name,
+                        &req.inbound,
+                        req.source,
+                        &flow.host,
+                        prefer_v6,
+                        req.id,
+                        req.seq,
+                        req.payload,
+                    )
+                    .await
+                }
+            }
+        }
     }
 }
 #[async_trait::async_trait]
 impl Handler for Engine {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn direct_tcp<'a>(
         &self,
         stream: &'a mut Stream,
@@ -594,7 +1881,7 @@ impl Handler for Engine {
     }
     async fn open_tcp(&self, flow: Flow) -> Result<calibox_transport::TcpSession> {
         let account = self.account(&flow)?.cloned();
-        if self.dns.intercepts(flow.port) {
+        if self.intercepts_dns(&flow) {
             let stream: Stream = Box::new(self.dns.connect()?);
             return Ok((
                 match account {
@@ -607,7 +1894,36 @@ impl Handler for Engine {
         let dispatcher = self.dispatcher();
         let pre = dispatcher.prepare(&flow).await?;
         let close = self.stats.retired.child_token();
-        if self.routing.read().sniffing
+        // When MITM or HTTP capture is active, run inspection over an in-memory duplex
+        // so Smoltcp TUN (Android VpnService), HTTP/HTTPS proxy inbounds, quota-limited
+        // accounts, and non-Linux platforms all receive full MITM/capture support.
+        // Zero-overhead fast path: skipped completely when both MITM and capture are off.
+        if !flow
+            .host
+            .eq_ignore_ascii_case(calibox_transport::icmp::TUNNEL_HOST)
+            && let Some(mitm) = self.mitm.as_ref().filter(|m| m.is_active()).cloned()
+        {
+            let (client_end, bridge) = tokio::io::duplex(64 * 1024);
+            let task_close = close.clone();
+            tokio::spawn(async move {
+                let res = task_close
+                    .run_until_cancelled(relay_inspected_tcp(
+                        bridge,
+                        dispatcher,
+                        flow,
+                        pre,
+                        account,
+                        task_close.clone(),
+                        mitm,
+                    ))
+                    .await;
+                if let Some(Err(error)) = res {
+                    tracing::debug!(%error, "MITM/capture open_tcp relay ended");
+                }
+            });
+            return Ok((Box::new(client_end), close));
+        }
+        if self.routing.load().sniffing
             && let Some(plan) = self.sniffer.tcp_plan(
                 flow.source,
                 pre.original.map(|s| s.ip()),
@@ -633,7 +1949,7 @@ impl Handler for Engine {
             .await?;
         Ok((stream, close))
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     async fn relay_tcp(
         &self,
         mut client: tokio::net::TcpStream,
@@ -651,7 +1967,7 @@ impl Handler for Engine {
                 return Err(error);
             }
         };
-        if account.is_some() || self.dns.intercepts(flow.port) {
+        if account.as_ref().is_some_and(|a| !a.is_unlimited()) || self.intercepts_dns(&flow) {
             let (mut upstream, close) = match self.open_tcp(flow).await {
                 Ok(session) => session,
                 Err(error) => {
@@ -664,8 +1980,14 @@ impl Handler for Engine {
             if !reply.ok.is_empty() {
                 client.write_all(reply.ok).await?;
             }
+            let buf = self.relay_buffer_size;
             close
-                .run_until_cancelled(tokio::io::copy_bidirectional(&mut client, &mut upstream))
+                .run_until_cancelled(tokio::io::copy_bidirectional_with_sizes(
+                    &mut client,
+                    &mut upstream,
+                    buf,
+                    buf,
+                ))
                 .await
                 .transpose()?;
             return Ok(());
@@ -682,7 +2004,7 @@ impl Handler for Engine {
         };
         let close = self.stats.retired.child_token();
         let mut reply_sent = false;
-        let (prefix, sniffed) = if self.routing.read().sniffing
+        let (prefix, sniffed) = if self.routing.load().sniffing
             && let Some(plan) = self.sniffer.tcp_plan(
                 flow.source,
                 pre.original.map(|s| s.ip()),
@@ -707,16 +2029,160 @@ impl Handler for Engine {
                 return Err(error);
             }
         };
-        let pending_reply = if reply_sent {
+        let mut pending_reply = if reply_sent {
             calibox_transport::TcpReply::default()
         } else {
             reply
         };
         let is_direct = self.direct_nodes.contains(&decision.chains[0]);
+        let decision_sniff_host = decision.sniff_host.clone();
+        let user_name = decision.user_name.clone();
         let node = self.nodes[&decision.chains[0]].clone();
-        let meter = self
-            .stats
-            .open_with_token(flow.clone(), decision, "tcp", close.clone());
+        let unlimited = account.as_ref().and_then(|a| a.enter_unlimited_opt());
+        let meter = self.stats.open_for_flow(
+            flow.clone(),
+            decision,
+            "tcp",
+            unlimited,
+            user_name,
+            close.clone(),
+        );
+        let mut prefix = prefix;
+
+        if is_direct
+            && flow
+                .host
+                .eq_ignore_ascii_case(calibox_transport::icmp::TUNNEL_HOST)
+        {
+            let mut upstream = dispatcher.spawn_icmp_tunnel_exit(flow);
+            if !pending_reply.ok.is_empty() {
+                client.write_all(pending_reply.ok).await?;
+            }
+            if !prefix.is_empty() {
+                upstream.write_all(&prefix).await?;
+                upstream.flush().await?;
+                meter.upload(prefix.len());
+            }
+            let mut tracked = self.stats.wrap_with_meter(upstream, meter);
+            let buf = self.relay_buffer_size;
+            close
+                .run_until_cancelled(tokio::io::copy_bidirectional_with_sizes(
+                    &mut client,
+                    &mut tracked,
+                    buf,
+                    buf,
+                ))
+                .await
+                .transpose()?;
+            return Ok(());
+        }
+
+        // Fast path check: when both MITM and capture are disabled, skip inspection completely.
+        if !flow
+            .host
+            .eq_ignore_ascii_case(calibox_transport::icmp::TUNNEL_HOST)
+            && let Some(mitm) = self.mitm.as_ref().filter(|m| m.is_active())
+        {
+            if !pending_reply.ok.is_empty() {
+                client.write_all(pending_reply.ok).await?;
+                pending_reply = calibox_transport::TcpReply::default();
+            }
+            peek_protocol_prefix(&mut client, &mut prefix).await?;
+            let detected = calibox_mitm::detect_protocol(&prefix);
+            match &detected {
+                calibox_mitm::DetectedProtocol::Tls { sni, .. } => {
+                    let target_host = sni
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| decision_sniff_host.clone())
+                        .unwrap_or_else(|| flow.host.clone());
+                    if mitm.should_intercept(&target_host) {
+                        let mitm = mitm.clone();
+                        let conn_meta = meter.capture_metadata();
+                        let port = flow.port;
+                        let stats_wrap = self.stats.clone();
+                        let upstream_fn = move || async move {
+                            let stream =
+                                timeout(Duration::from_secs(15), node.connect(flow)).await??;
+                            Ok(stats_wrap.wrap_with_meter(stream, meter))
+                        };
+                        close
+                            .run_until_cancelled(calibox_mitm::with_connection_metadata(
+                                conn_meta,
+                                calibox_mitm::handle_https_mitm(
+                                    client,
+                                    prefix,
+                                    upstream_fn,
+                                    target_host,
+                                    port,
+                                    mitm,
+                                ),
+                            ))
+                            .await
+                            .transpose()?;
+                        return Ok(());
+                    }
+                }
+                calibox_mitm::DetectedProtocol::Http if mitm.should_capture_http() => {
+                    let mitm = mitm.clone();
+                    let conn_meta = meter.capture_metadata();
+                    let target_host = decision_sniff_host.unwrap_or_else(|| flow.host.clone());
+                    let port = flow.port;
+                    let stats_wrap = self.stats.clone();
+                    let upstream_fn = move || async move {
+                        let stream =
+                            timeout(Duration::from_secs(15), node.connect(flow)).await??;
+                        Ok(stats_wrap.wrap_with_meter(stream, meter))
+                    };
+                    close
+                        .run_until_cancelled(calibox_mitm::with_connection_metadata(
+                            conn_meta,
+                            calibox_mitm::handle_http_capture(
+                                client,
+                                prefix,
+                                upstream_fn,
+                                target_host,
+                                port,
+                                mitm,
+                            ),
+                        ))
+                        .await
+                        .transpose()?;
+                    return Ok(());
+                }
+                _ => {}
+            }
+            if mitm.capture().is_enabled() {
+                let mitm = mitm.clone();
+                let target_host = decision_sniff_host.unwrap_or_else(|| flow.host.clone());
+                let port = flow.port;
+                let Some(connect_res) = close
+                    .run_until_cancelled(timeout(Duration::from_secs(15), node.connect(flow)))
+                    .await
+                else {
+                    return Ok(());
+                };
+                let stream = connect_res??;
+                let conn_meta = meter.capture_metadata();
+                let upstream = self.stats.wrap_with_meter(stream, meter);
+                close
+                    .run_until_cancelled(calibox_mitm::with_connection_metadata(
+                        conn_meta,
+                        calibox_mitm::handle_passthrough_capture(
+                            client,
+                            prefix,
+                            upstream,
+                            detected,
+                            target_host,
+                            port,
+                            mitm,
+                        ),
+                    ))
+                    .await
+                    .transpose()?;
+                return Ok(());
+            }
+        }
 
         // Fast path 1: outbound directly takes ownership of the kernel TcpStream (e.g. dirtls).
         let maybe_client = close
@@ -736,7 +2202,13 @@ impl Handler for Engine {
         };
 
         // Fast path 2: DIRECT outbound — bidirectional Linux splice(2) between raw TcpStreams.
-        let mut upstream = match timeout(Duration::from_secs(15), node.connect(flow)).await {
+        let Some(connect_res) = close
+            .run_until_cancelled(timeout(Duration::from_secs(15), node.connect(flow)))
+            .await
+        else {
+            return Ok(());
+        };
+        let mut upstream = match connect_res {
             Ok(Ok(stream)) => stream,
             Ok(Err(error)) => {
                 if !pending_reply.err.is_empty() {
@@ -756,13 +2228,14 @@ impl Handler for Engine {
         }
         if !prefix.is_empty() {
             upstream.write_all(&prefix).await?;
+            upstream.flush().await?;
             meter.upload(prefix.len());
         }
         if is_direct
             && let Some(raw_up) = (upstream.as_mut() as &mut dyn std::any::Any)
                 .downcast_mut::<tokio::net::TcpStream>()
-            && let Ok(up) = calibox_transport::splice::Pipe::new()
-            && let Ok(down) = calibox_transport::splice::Pipe::new()
+            && let Ok(up) = calibox_transport::splice::Pipe::with_capacity(self.splice_pipe_size)
+            && let Ok(down) = calibox_transport::splice::Pipe::with_capacity(self.splice_pipe_size)
         {
             tracing::debug!("client DIRECT TCP splice");
             close
@@ -778,9 +2251,15 @@ impl Handler for Engine {
         }
 
         // Fallback: user-space copy_bidirectional with stats meter.
-        let mut tracked = crate::stats::Stats::wrap_with_meter(upstream, meter);
+        let mut tracked = self.stats.wrap_with_meter(upstream, meter);
+        let buf = self.relay_buffer_size;
         close
-            .run_until_cancelled(tokio::io::copy_bidirectional(&mut client, &mut tracked))
+            .run_until_cancelled(tokio::io::copy_bidirectional_with_sizes(
+                &mut client,
+                &mut tracked,
+                buf,
+                buf,
+            ))
             .await
             .transpose()?;
         Ok(())
@@ -803,6 +2282,16 @@ impl Handler for Engine {
             },
         }
     }
+    async fn ping_icmp(
+        &self,
+        req: calibox_transport::icmp::IcmpEchoRequest,
+    ) -> Result<calibox_transport::icmp::IcmpEchoReply> {
+        ensure!(!self.stats.retired.is_cancelled(), "retired generation");
+        self.dispatcher().execute_tun_icmp(req).await
+    }
+    fn on_network_changed(&self) {
+        Engine::on_network_changed(self);
+    }
 }
 
 struct DnsDatagram {
@@ -824,36 +2313,6 @@ impl calibox_transport::udp::Datagram for DnsDatagram {
     }
 }
 
-struct TrackedUdp {
-    session: calibox_transport::udp::Association,
-    meter: crate::stats::Meter,
-}
-
-#[async_trait::async_trait]
-impl calibox_transport::udp::Datagram for TrackedUdp {
-    fn reply_peer(&self) -> Option<std::net::SocketAddr> {
-        self.session.reply_peer()
-    }
-    async fn send(&mut self, packet: Vec<u8>) -> Result<()> {
-        let len = packet.len();
-        tokio::select! {
-            biased;
-            _ = self.meter.cancelled() => anyhow::bail!("UDP session closed"),
-            result = self.session.send(packet) => result?,
-        }
-        self.meter.upload(len);
-        Ok(())
-    }
-    async fn recv(&mut self) -> Result<Vec<u8>> {
-        let packet = tokio::select! {
-            biased;
-            _ = self.meter.cancelled() => anyhow::bail!("UDP session closed"),
-            result = self.session.recv() => result?,
-        };
-        self.meter.download(packet.len());
-        Ok(packet)
-    }
-}
 #[async_trait::async_trait]
 impl Control for Engine {
     fn close_connections(&self, id: Option<&str>) -> Result<(), ControlError> {
@@ -884,7 +2343,7 @@ impl Control for Engine {
             }
             return Ok(json!({"delay":delay}));
         }
-        let (_, members, selected) = self
+        let (_, members, _) = self
             .groups
             .snapshot()
             .into_iter()
@@ -899,7 +2358,15 @@ impl Control for Engine {
             .buffer_unordered(16)
             .collect()
             .await;
-        self.history.record(name, result[&selected]);
+        if let Some((_, _, current_selected)) = self
+            .groups
+            .snapshot()
+            .into_iter()
+            .find(|(key, _, _)| *key == name)
+            && let Some(&delay) = result.get(&current_selected)
+        {
+            self.history.record_async(name, delay).await;
+        }
         Ok(json!(result))
     }
     fn flush_dns(&self) -> Result<(), ControlError> {
@@ -928,55 +2395,363 @@ impl Control for Engine {
         )
     }
     fn configs(&self) -> Value {
-        let routing = *self.routing.read();
+        let routing = self.routing.load();
         let mut config = self.public_config.clone();
         config["mode"] = json!(routing.mode);
+        config["log-level"] = json!(routing.log_level);
         config["find-process-mode"] = json!(routing.process);
         config["sniffing"] = json!(routing.sniffing);
+        config["unified-delay"] = json!(routing.unified_delay);
+        config["stats"] = json!(self.stats.flags());
+        config["persist-runtime-config"] =
+            json!(self.persist_runtime_enabled.load(Ordering::Acquire));
+        config["persisted-overrides-count"] = json!(self.persisted_overrides_count());
+        match self.tun_enable_override.load(Ordering::Acquire) {
+            1 => config["tun"]["enable"] = json!(false),
+            2 => config["tun"]["enable"] = json!(true),
+            _ => {}
+        }
         config
     }
-    fn patch_configs(&self, patch: Value) -> Result<(), ControlError> {
-        let fields = patch
-            .as_object()
-            .filter(|o| !o.is_empty())
-            .ok_or(ControlError::Invalid)?;
-        let mut routing = self.routing.write();
-        let mut next = *routing;
-        let mut saved = crate::state::SavedRuntimeConfig::default();
-        for (key, value) in fields {
-            match key.as_str() {
-                "mode" => {
-                    let value = value
-                        .as_str()
-                        .ok_or(ControlError::Invalid)?
-                        .to_ascii_lowercase();
-                    let mode = serde_json::from_value(Value::String(value))
-                        .map_err(|_| ControlError::Invalid)?;
-                    next.mode = mode;
-                    saved.mode = Some(mode);
+    fn config_overrides(&self) -> Result<Value, ControlError> {
+        let _persist = self.config_persist_lock.lock();
+        let persist_enabled = self.persist_runtime_enabled.load(Ordering::Acquire);
+        let cached_store = self.runtime_config_store.lock().clone();
+        let store = match cached_store {
+            Some(s) => Some(s),
+            None => crate::state::RuntimeConfigStore::open_if_exists(&self.data_dir)
+                .map_err(|_| ControlError::Internal)?
+                .map(Arc::new),
+        };
+        let entries = match store {
+            Some(s) => s.list_entries().map_err(|_| ControlError::Internal)?,
+            None => Vec::new(),
+        };
+        let base_cfg = self
+            .runtime
+            .as_ref()
+            .and_then(|rt| rt.load_baseline_config().ok());
+        let items: Vec<Value> = entries
+            .into_iter()
+            .map(|entry| {
+                let mut obj = serde_json::Map::new();
+                let base_val = base_cfg
+                    .as_ref()
+                    .and_then(|cfg| self.baseline_value_for_key(cfg, &entry.key));
+                obj.insert("key".to_owned(), json!(entry.key));
+                obj.insert("category".to_owned(), json!(entry.category));
+                obj.insert("value".to_owned(), entry.value);
+                if let Some(bv) = base_val {
+                    obj.insert("base_value".to_owned(), bv);
                 }
-                "find-process-mode" => {
-                    let value = value
-                        .as_str()
-                        .ok_or(ControlError::Invalid)?
-                        .to_ascii_lowercase();
-                    let process = serde_json::from_value(Value::String(value))
-                        .map_err(|_| ControlError::Invalid)?;
-                    next.process = process;
-                    saved.find_process_mode = Some(process);
+                obj.insert("active".to_owned(), json!(persist_enabled));
+                obj.insert("updated_at".to_owned(), json!(entry.updated_at));
+                Value::Object(obj)
+            })
+            .collect();
+        Ok(json!({
+            "persist_enabled": persist_enabled,
+            "yaml_default": self.yaml_persist_runtime_default,
+            "count": items.len(),
+            "items": items,
+        }))
+    }
+    fn delete_config_override(&self, key: Option<&str>) -> Result<Value, ControlError> {
+        if let Some(k) = key
+            && !crate::state::is_valid_override_key(k)
+        {
+            return Err(ControlError::Invalid);
+        }
+        let guard = self.selection_guard()?;
+        let runtime = self.runtime.as_ref().ok_or(ControlError::Unsupported)?;
+
+        let mut remaining_session = self.session_overrides.lock().clone();
+        let cached_store = self.runtime_config_store.lock().clone();
+        let store_opt = match cached_store {
+            Some(s) => Some(s),
+            None => crate::state::RuntimeConfigStore::open_if_exists(&self.data_dir)
+                .map_err(|_| ControlError::Internal)?
+                .map(Arc::new),
+        };
+
+        let needs_gen_reload = match key {
+            Some(k) => {
+                let removed_db = match &store_opt {
+                    Some(s) => s
+                        .remove_key(k)
+                        .map_err(|_| ControlError::Internal)?
+                        .ok_or(ControlError::Invalid)?,
+                    None => false,
+                };
+                let removed_mem = remaining_session
+                    .remove_key(k)
+                    .ok_or(ControlError::Invalid)?;
+                if !removed_db && !removed_mem {
+                    return Err(ControlError::NotFound);
                 }
-                "sniffing" => {
-                    let sniffing = value.as_bool().ok_or(ControlError::Invalid)?;
-                    next.sniffing = sniffing;
-                    saved.sniffing = Some(sniffing);
+                crate::state::override_key_needs_generation_reload(k)
+            }
+            None => {
+                let had_gen_patch = !runtime.dns_patch.read().is_empty()
+                    || !runtime.tun_patch.read().is_empty()
+                    || runtime.tun_override.read().is_some();
+                if let Some(s) = &store_opt {
+                    s.clear_overrides().map_err(|_| ControlError::Internal)?;
                 }
-                _ => return Err(ControlError::Invalid),
+                remaining_session.clear_overrides();
+                had_gen_patch
+            }
+        };
+
+        if let Some(s) = &store_opt
+            && let Ok(db_state) = s.load()
+        {
+            if self.persist_runtime_enabled.load(Ordering::Acquire) {
+                remaining_session = crate::state::SavedRuntimeConfig {
+                    persist_enabled: None,
+                    ..db_state
+                };
             }
         }
-        if let Some(store) = &self.runtime_config_store {
-            store.save(&saved).map_err(|_| ControlError::Internal)?;
+
+        let base_cfg = runtime
+            .load_baseline_config()
+            .map_err(|_| ControlError::Invalid)?;
+
+        #[cfg(unix)]
+        let host_vpn = crate::android_bridge::has_host_vpn_control();
+        #[cfg(not(unix))]
+        let host_vpn = false;
+
+        let tun_key_touched =
+            key.is_none_or(|k| matches!(k, "tun" | "tun-enable" | "tun.enable"));
+        if host_vpn && tun_key_touched {
+            let wanted = remaining_session
+                .tun_enable
+                .unwrap_or_else(|| base_cfg.proxy.tun.is_some());
+            #[cfg(unix)]
+            {
+                let _ = crate::android_bridge::request_host_vpn_tun(wanted);
+            }
         }
-        *routing = next;
+
+        let active_engine = if needs_gen_reload {
+            let next_tun_override = if host_vpn {
+                None
+            } else {
+                remaining_session.tun_enable
+            };
+            let next_dns = remaining_session.dns_patch.clone().unwrap_or_default();
+            let next_tun = remaining_session.tun_patch.clone().unwrap_or_default();
+            let rebuilt = runtime.replace_runtime_patches_locked(
+                self,
+                next_tun_override,
+                next_dns,
+                next_tun,
+                &guard,
+            )?;
+            rebuilt.apply_reverted_in_memory_state(&base_cfg, &remaining_session)?;
+            if host_vpn && tun_key_touched {
+                rebuilt.tun_enable_override.store(0, Ordering::Release);
+            }
+            rebuilt
+        } else {
+            self.apply_reverted_in_memory_state(&base_cfg, &remaining_session)?;
+            if let Some(active) = runtime.current.read().upgrade() {
+                active
+            } else {
+                return self.config_overrides();
+            }
+        };
+
+        active_engine.config_overrides()
+    }
+    fn patch_configs(&self, patch: Value) -> Result<(), ControlError> {
+        // Pre-validate payload syntax before taking the runtime operation lock.
+        parse_config_patch(&patch, self.routing.load())?;
+        let guard = self.selection_guard()?;
+        let current = self.routing.load();
+        let (next, mut saved, tun_wanted) = parse_config_patch(&patch, current)?;
+
+        #[cfg(unix)]
+        let host_vpn = crate::android_bridge::has_host_vpn_control();
+        #[cfg(not(unix))]
+        let host_vpn = false;
+
+        if let Some(wanted) = tun_wanted {
+            if host_vpn {
+                #[cfg(unix)]
+                {
+                    crate::android_bridge::request_host_vpn_tun(wanted)?;
+                }
+            } else {
+                let runtime = self.runtime.as_ref().ok_or(ControlError::Unsupported)?;
+                if runtime.has_inherited_vpn() && !wanted {
+                    return Err(ControlError::Unsupported);
+                }
+            }
+        }
+
+        let needs_generation_reload = (!host_vpn && tun_wanted.is_some())
+            || saved.dns_patch.is_some()
+            || saved.tun_patch.is_some();
+
+        let apply_in_memory_switches =
+            |target: &Engine, saved: &crate::state::SavedRuntimeConfig| -> Result<(), ControlError> {
+                let _persist = target.config_persist_lock.lock();
+                if let Some(persist_flag) = saved.persist_enabled {
+                    target
+                        .persist_runtime_enabled
+                        .store(persist_flag, Ordering::Release);
+                    if persist_flag {
+                        let cached_store = target.runtime_config_store.lock().clone();
+                        let store = match cached_store {
+                            Some(s) => s,
+                            None => {
+                                let opened = Arc::new(
+                                    crate::state::RuntimeConfigStore::open(&target.data_dir)
+                                        .map_err(|_| ControlError::Internal)?,
+                                );
+                                *target.runtime_config_store.lock() = Some(opened.clone());
+                                opened
+                            }
+                        };
+                        store
+                            .set_persist_enabled(true)
+                            .map_err(|_| ControlError::Internal)?;
+                        let snapshot = target.session_overrides.lock().clone();
+                        if snapshot.has_overrides() {
+                            store.save(&snapshot).map_err(|_| ControlError::Internal)?;
+                        }
+                    } else {
+                        let cached_store = target.runtime_config_store.lock().clone();
+                        let store = match cached_store {
+                            Some(s) => Some(s),
+                            None if target.yaml_persist_runtime_default => Some(Arc::new(
+                                crate::state::RuntimeConfigStore::open(&target.data_dir)
+                                    .map_err(|_| ControlError::Internal)?,
+                            )),
+                            None => crate::state::RuntimeConfigStore::open_if_exists(
+                                &target.data_dir,
+                            )
+                            .map_err(|_| ControlError::Internal)?
+                            .map(Arc::new),
+                        };
+                        if let Some(s) = store {
+                            s.set_persist_enabled(false)
+                                .map_err(|_| ControlError::Internal)?;
+                            *target.runtime_config_store.lock() = Some(s);
+                        }
+                    }
+                }
+
+                let has_stats_patch = saved.stats_persist.is_some()
+                    || saved.stats_users.is_some()
+                    || saved.stats_connections.is_some()
+                    || saved.stats_apps.is_some();
+                if has_stats_patch {
+                    let prev_stats = target.stats.flags();
+                    let mut next_stats = prev_stats;
+                    if let Some(p) = saved.stats_persist {
+                        next_stats.persist = p;
+                    }
+                    if let Some(u) = saved.stats_users {
+                        next_stats.users = u;
+                    }
+                    if let Some(c) = saved.stats_connections {
+                        next_stats.connections = c;
+                    }
+                    if let Some(a) = saved.stats_apps {
+                        next_stats.apps = a;
+                    }
+                    if next_stats.persist && target.stat_store.lock().is_none() {
+                        let store = Arc::new(
+                            crate::state::StatStore::open(&target.data_dir)
+                                .map_err(|_| ControlError::Internal)?,
+                        );
+                        if !target.stat_loaded.swap(true, Ordering::AcqRel) {
+                            let snap = store.load().map_err(|_| ControlError::Internal)?;
+                            target.stats.merge_persisted(&snap);
+                            for (name, up, down) in &snap.accounts {
+                                if let Some(acc) = target.accounts.get(name) {
+                                    acc.restore_usage(*up, *down);
+                                }
+                            }
+                        }
+                        *target.stat_store.lock() = Some(store);
+                    } else if prev_stats.persist && !next_stats.persist {
+                        target.flush_stats_sync();
+                    }
+                    target.stats.set_flags(next_stats);
+                    if next_stats.users != prev_stats.users {
+                        for acc in target.accounts.values() {
+                            acc.set_unlimited_enabled(next_stats.users);
+                        }
+                    }
+                    if next_stats.persist {
+                        target.flush_stats_sync();
+                    }
+                }
+                target.routing.store(next);
+                if let Some(level) = saved.log_level {
+                    calibox_webapi::monitor::set_log_level(level.as_str());
+                }
+                let mut clean_saved = saved.clone();
+                clean_saved.persist_enabled = None;
+                if clean_saved.has_overrides() {
+                    target.session_overrides.lock().merge_from(&clean_saved);
+                    if target.persist_runtime_enabled.load(Ordering::Acquire) {
+                        let cached_store = target.runtime_config_store.lock().clone();
+                        let store = match cached_store {
+                            Some(s) => s,
+                            None => {
+                                let opened = Arc::new(
+                                    crate::state::RuntimeConfigStore::open(&target.data_dir)
+                                        .map_err(|_| ControlError::Internal)?,
+                                );
+                                *target.runtime_config_store.lock() = Some(opened.clone());
+                                opened
+                            }
+                        };
+                        store
+                            .save(&clean_saved)
+                            .map_err(|_| ControlError::Internal)?;
+                    }
+                }
+                Ok(())
+            };
+
+        if needs_generation_reload {
+            let runtime = self.runtime.as_ref().ok_or(ControlError::Unsupported)?;
+            if !host_vpn && let Some(wanted) = tun_wanted {
+                saved.tun_enable = Some(wanted);
+            }
+            let active = runtime.apply_runtime_patches_locked(
+                self,
+                if host_vpn { None } else { tun_wanted },
+                saved.dns_patch.as_ref(),
+                saved.tun_patch.as_ref(),
+                &guard,
+            )?;
+            apply_in_memory_switches(&active, &saved)?;
+            if host_vpn && let Some(wanted) = tun_wanted {
+                active
+                    .tun_enable_override
+                    .store(if wanted { 2 } else { 1 }, Ordering::Release);
+            }
+            return Ok(());
+        }
+
+        if saved != crate::state::SavedRuntimeConfig::default() {
+            apply_in_memory_switches(self, &saved)?;
+        }
+
+        if let Some(wanted) = tun_wanted
+            && host_vpn
+        {
+            self.tun_enable_override
+                .store(if wanted { 2 } else { 1 }, Ordering::Release);
+        }
         Ok(())
     }
     fn proxies(&self) -> Value {
@@ -994,8 +2769,9 @@ impl Control for Engine {
         result
     }
     fn rules(&self) -> Value {
+        let router = self.router.read().clone();
         Value::Array(
-            self.router
+            router
                 .rules()
                 .map(|rule| {
                     json!({
@@ -1011,6 +2787,27 @@ impl Control for Engine {
     fn traffic(&self) -> Value {
         self.stats.traffic()
     }
+    fn stats(&self) -> Result<Value, ControlError> {
+        Ok(self.stats.detailed_stats_with_accounts(Some(&self.accounts)))
+    }
+    fn reset_stats(&self) -> Result<(), ControlError> {
+        if self.stats.retired.is_cancelled() {
+            return Err(ControlError::Invalid);
+        }
+        self.stats.reset();
+        for acc in self.accounts.values() {
+            acc.reset_unlimited_usage();
+        }
+        let open_store = self.stat_store.lock().clone();
+        if let Some(store) = open_store {
+            store.clear().map_err(|_| ControlError::Internal)?;
+        } else if self.data_dir.join("stat.db").is_file() {
+            let store =
+                crate::state::StatStore::open(&self.data_dir).map_err(|_| ControlError::Internal)?;
+            store.clear().map_err(|_| ControlError::Internal)?;
+        }
+        Ok(())
+    }
     fn dialers(&self, name: Option<&str>) -> Result<Value, ControlError> {
         self.dialers.snapshot(name)
     }
@@ -1019,6 +2816,12 @@ impl Control for Engine {
         self.dialers.change(name, choice)
     }
     fn select(&self, group: &str, name: &str) -> Result<(), ControlError> {
+        if !self.groups.snapshot().iter().any(|(key, _, _)| *key == group) {
+            if self.nodes.contains_key(group) || self.dialers.has_group(group) {
+                return Err(ControlError::Invalid);
+            }
+            return Err(ControlError::NotFound);
+        }
         if !self.groups.has_member(group, name) {
             return Err(ControlError::Invalid);
         }
@@ -1032,5 +2835,936 @@ impl Control for Engine {
             .ok_or(ControlError::Unsupported)?
             .flush()
             .map_err(|_| ControlError::Internal)
+    }
+    fn mitm_ca_pem(&self) -> Result<String, ControlError> {
+        let mitm = self.mitm.as_ref().ok_or(ControlError::Unsupported)?;
+        let ca = mitm.ca().map_err(|_| ControlError::Internal)?;
+        Ok(ca.ca_cert_pem().to_owned())
+    }
+    fn mitm_ca_info(&self) -> Result<Value, ControlError> {
+        let mitm = self.mitm.as_ref().ok_or(ControlError::Unsupported)?;
+        serde_json::to_value(mitm.ca_info()).map_err(|_| ControlError::Internal)
+    }
+    fn mitm_ca_regenerate(&self) -> Result<Value, ControlError> {
+        let mitm = self.mitm.as_ref().ok_or(ControlError::Unsupported)?;
+        let _guard = if self.runtime.is_some() {
+            Some(self.selection_guard()?)
+        } else if self.stats.retired.is_cancelled() {
+            return Err(ControlError::Invalid);
+        } else {
+            None
+        };
+        let info = mitm.regenerate_ca().map_err(|_| ControlError::Invalid)?;
+        serde_json::to_value(info).map_err(|_| ControlError::Internal)
+    }
+    fn mitm_hosts(&self) -> Result<Value, ControlError> {
+        let mitm = self.mitm.as_ref().ok_or(ControlError::Unsupported)?;
+        let view = mitm.get_hosts().map_err(|_| ControlError::Internal)?;
+        serde_json::to_value(view).map_err(|_| ControlError::Internal)
+    }
+    fn put_mitm_hosts(&self, body: Value) -> Result<Value, ControlError> {
+        let mitm = self.mitm.as_ref().ok_or(ControlError::Unsupported)?;
+        let _guard = if self.runtime.is_some() {
+            Some(self.selection_guard()?)
+        } else if self.stats.retired.is_cancelled() {
+            return Err(ControlError::Invalid);
+        } else {
+            None
+        };
+        let hosts: calibox_mitm::DynamicMitmHosts =
+            serde_json::from_value(body).map_err(|_| ControlError::Invalid)?;
+        let view = mitm
+            .set_dynamic_hosts(hosts)
+            .map_err(|_| ControlError::Invalid)?;
+        serde_json::to_value(view).map_err(|_| ControlError::Internal)
+    }
+    fn mitm_rules(&self) -> Result<Value, ControlError> {
+        let mitm = self.mitm.as_ref().ok_or(ControlError::Unsupported)?;
+        let rules = mitm.list_rules().map_err(|_| ControlError::Internal)?;
+        Ok(json!({ "rules": rules }))
+    }
+    fn create_mitm_rule(&self, body: Value) -> Result<Value, ControlError> {
+        let mitm = self.mitm.as_ref().ok_or(ControlError::Unsupported)?;
+        let _guard = if self.runtime.is_some() {
+            Some(self.selection_guard()?)
+        } else if self.stats.retired.is_cancelled() {
+            return Err(ControlError::Invalid);
+        } else {
+            None
+        };
+        let req: calibox_mitm::CreateMitmRule =
+            serde_json::from_value(body).map_err(|_| ControlError::Invalid)?;
+        let created = mitm.create_rule(req).map_err(|_| ControlError::Invalid)?;
+        serde_json::to_value(created).map_err(|_| ControlError::Internal)
+    }
+    fn update_mitm_rule(&self, id: i64, body: Value) -> Result<Value, ControlError> {
+        let mitm = self.mitm.as_ref().ok_or(ControlError::Unsupported)?;
+        let _guard = if self.runtime.is_some() {
+            Some(self.selection_guard()?)
+        } else if self.stats.retired.is_cancelled() {
+            return Err(ControlError::Invalid);
+        } else {
+            None
+        };
+        let req: calibox_mitm::UpdateMitmRule =
+            serde_json::from_value(body).map_err(|_| ControlError::Invalid)?;
+        let updated = mitm
+            .update_rule(id, req)
+            .map_err(|_| ControlError::Invalid)?
+            .ok_or(ControlError::NotFound)?;
+        serde_json::to_value(updated).map_err(|_| ControlError::Internal)
+    }
+    fn delete_mitm_rule(&self, id: i64) -> Result<(), ControlError> {
+        let mitm = self.mitm.as_ref().ok_or(ControlError::Unsupported)?;
+        let _guard = if self.runtime.is_some() {
+            Some(self.selection_guard()?)
+        } else if self.stats.retired.is_cancelled() {
+            return Err(ControlError::Invalid);
+        } else {
+            None
+        };
+        let deleted = mitm.delete_rule(id).map_err(|_| ControlError::Internal)?;
+        if !deleted {
+            return Err(ControlError::NotFound);
+        }
+        Ok(())
+    }
+    fn route_slots(&self) -> Result<Value, ControlError> {
+        let slots =
+            calibox_route::extract_slots(&self.route_rules).map_err(|_| ControlError::Internal)?;
+        Ok(json!({ "slots": slots }))
+    }
+    fn route_rules(&self) -> Result<Value, ControlError> {
+        let slots =
+            calibox_route::extract_slots(&self.route_rules).map_err(|_| ControlError::Internal)?;
+        let rules = match &self.route_store {
+            Some(store) => store.list_rules().map_err(|_| ControlError::Internal)?,
+            None => Vec::new(),
+        };
+        let view = calibox_route::RouteRulesView { slots, rules };
+        serde_json::to_value(view).map_err(|_| ControlError::Internal)
+    }
+    fn create_route_rule(&self, body: Value) -> Result<Value, ControlError> {
+        let store = self.route_store.as_ref().ok_or(ControlError::Unsupported)?;
+        let _guard = if self.runtime.is_some() {
+            Some(self.selection_guard()?)
+        } else if self.stats.retired.is_cancelled() {
+            return Err(ControlError::Invalid);
+        } else {
+            None
+        };
+        let req: calibox_route::CreateRouteRule =
+            serde_json::from_value(body).map_err(|_| ControlError::Invalid)?;
+        let slots =
+            calibox_route::extract_slots(&self.route_rules).map_err(|_| ControlError::Internal)?;
+        let target_slot = req
+            .slot
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(calibox_route::DEFAULT_SLOT);
+        if !slots.iter().any(|s| s == target_slot) {
+            return Err(ControlError::Invalid);
+        }
+        // Validate rule syntax & target outbound/group before persisting.
+        let probe_router = Router::new(std::slice::from_ref(&req.rule), &self.data_dir)
+            .map_err(|_| ControlError::Invalid)?;
+        for target in probe_router.targets() {
+            self.groups
+                .resolve(&target)
+                .map_err(|_| ControlError::Invalid)?;
+        }
+        let created = store.create_rule(req).map_err(|_| ControlError::Invalid)?;
+        if self.reload_router().is_err() {
+            let _ = store.delete_rule(created.id);
+            return Err(ControlError::Invalid);
+        }
+        serde_json::to_value(created).map_err(|_| ControlError::Internal)
+    }
+    fn update_route_rule(&self, id: i64, body: Value) -> Result<Value, ControlError> {
+        let store = self.route_store.as_ref().ok_or(ControlError::Unsupported)?;
+        let _guard = if self.runtime.is_some() {
+            Some(self.selection_guard()?)
+        } else if self.stats.retired.is_cancelled() {
+            return Err(ControlError::Invalid);
+        } else {
+            None
+        };
+        let req: calibox_route::UpdateRouteRule =
+            serde_json::from_value(body).map_err(|_| ControlError::Invalid)?;
+        let existing = store
+            .get_rule(id)
+            .map_err(|_| ControlError::Internal)?
+            .ok_or(ControlError::NotFound)?;
+        let slots =
+            calibox_route::extract_slots(&self.route_rules).map_err(|_| ControlError::Internal)?;
+        if let Some(ref next_slot) = req.slot
+            && !slots.iter().any(|s| s == next_slot.trim())
+        {
+            return Err(ControlError::Invalid);
+        }
+        let candidate_rule = req.rule.as_deref().unwrap_or(&existing.rule).to_owned();
+        let probe_router = Router::new(std::slice::from_ref(&candidate_rule), &self.data_dir)
+            .map_err(|_| ControlError::Invalid)?;
+        for target in probe_router.targets() {
+            self.groups
+                .resolve(&target)
+                .map_err(|_| ControlError::Invalid)?;
+        }
+        let updated = store
+            .update_rule(id, req)
+            .map_err(|_| ControlError::Invalid)?
+            .ok_or(ControlError::NotFound)?;
+        self.reload_router().map_err(|_| ControlError::Internal)?;
+        serde_json::to_value(updated).map_err(|_| ControlError::Internal)
+    }
+    fn delete_route_rule(&self, id: i64) -> Result<(), ControlError> {
+        let store = self.route_store.as_ref().ok_or(ControlError::Unsupported)?;
+        let _guard = if self.runtime.is_some() {
+            Some(self.selection_guard()?)
+        } else if self.stats.retired.is_cancelled() {
+            return Err(ControlError::Invalid);
+        } else {
+            None
+        };
+        let deleted = store.delete_rule(id).map_err(|_| ControlError::Internal)?;
+        if !deleted {
+            return Err(ControlError::NotFound);
+        }
+        self.reload_router().map_err(|_| ControlError::Internal)?;
+        Ok(())
+    }
+    fn capture_status(&self) -> Result<Value, ControlError> {
+        let mitm = self.mitm.as_ref().ok_or(ControlError::Unsupported)?;
+        serde_json::to_value(mitm.status()).map_err(|_| ControlError::Internal)
+    }
+    fn patch_capture_status(&self, patch: Value) -> Result<Value, ControlError> {
+        let mitm = self.mitm.as_ref().ok_or(ControlError::Unsupported)?;
+        let _guard = if self.runtime.is_some() {
+            Some(self.selection_guard()?)
+        } else if self.stats.retired.is_cancelled() {
+            return Err(ControlError::Invalid);
+        } else {
+            None
+        };
+        let fields = patch
+            .as_object()
+            .filter(|o| !o.is_empty())
+            .ok_or(ControlError::Invalid)?;
+        let mut next_capture = None;
+        let mut next_mitm = None;
+        for (k, v) in fields {
+            match k.as_str() {
+                "capture_enabled" => {
+                    next_capture = Some(v.as_bool().ok_or(ControlError::Invalid)?);
+                }
+                "mitm_enabled" => {
+                    next_mitm = Some(v.as_bool().ok_or(ControlError::Invalid)?);
+                }
+                _ => return Err(ControlError::Invalid),
+            }
+        }
+        if let Some(enabled) = next_mitm {
+            mitm.set_mitm_enabled(enabled)
+                .map_err(|_| ControlError::Internal)?;
+        }
+        if let Some(enabled) = next_capture {
+            mitm.capture().set_enabled(enabled);
+        }
+        serde_json::to_value(mitm.status()).map_err(|_| ControlError::Internal)
+    }
+    fn capture_requests(
+        &self,
+        query: calibox_webapi::CaptureRequestsQuery,
+    ) -> Result<Value, ControlError> {
+        let mitm = self.mitm.as_ref().ok_or(ControlError::Unsupported)?;
+        let q = calibox_mitm::CaptureQuery {
+            q: query.q,
+            search: query.search,
+            protocol: query.protocol,
+            host: query.host,
+            method: query.method,
+            status: query.status,
+            mitm: query.mitm,
+            rewritten: query.rewritten,
+            before_id: query.before_id,
+            limit: query.limit,
+        };
+        let list = mitm.capture().list(&q);
+        Ok(json!({ "requests": list }))
+    }
+    fn capture_request_detail(&self, id: u64) -> Result<Value, ControlError> {
+        let mitm = self.mitm.as_ref().ok_or(ControlError::Unsupported)?;
+        let item = mitm.capture().get(id).ok_or(ControlError::NotFound)?;
+        serde_json::to_value(item).map_err(|_| ControlError::Internal)
+    }
+    fn capture_request_frames(
+        &self,
+        id: u64,
+        query: calibox_webapi::CaptureFramesQuery,
+    ) -> Result<Value, ControlError> {
+        let mitm = self.mitm.as_ref().ok_or(ControlError::Unsupported)?;
+        if mitm.capture().get(id).is_none() {
+            return Err(ControlError::NotFound);
+        }
+        let page = mitm
+            .capture()
+            .list_frames(id, query.offset.unwrap_or(0), query.limit.unwrap_or(200));
+        serde_json::to_value(page).map_err(|_| ControlError::Internal)
+    }
+    fn clear_capture_requests(&self) -> Result<(), ControlError> {
+        let mitm = self.mitm.as_ref().ok_or(ControlError::Unsupported)?;
+        if self.stats.retired.is_cancelled() {
+            return Err(ControlError::Invalid);
+        }
+        mitm.capture().clear();
+        Ok(())
+    }
+    fn subscribe_capture(&self) -> Result<tokio::sync::broadcast::Receiver<String>, ControlError> {
+        let mitm = self.mitm.as_ref().ok_or(ControlError::Unsupported)?;
+        Ok(mitm.capture().subscribe_json())
+    }
+}
+
+fn parse_string_list(value: &Value) -> Result<Vec<String>, ControlError> {
+    let arr = value.as_array().ok_or(ControlError::Invalid)?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item.as_str().ok_or(ControlError::Invalid)?.trim();
+        if s.is_empty() {
+            return Err(ControlError::Invalid);
+        }
+        out.push(s.to_owned());
+    }
+    Ok(out)
+}
+
+fn parse_config_patch(
+    patch: &Value,
+    current: Routing,
+) -> Result<(Routing, crate::state::SavedRuntimeConfig, Option<bool>), ControlError> {
+    let fields = patch
+        .as_object()
+        .filter(|o| !o.is_empty())
+        .ok_or(ControlError::Invalid)?;
+    let mut next = current;
+    let mut saved = crate::state::SavedRuntimeConfig::default();
+    let mut tun_wanted = None;
+    for (key, value) in fields {
+        match key.as_str() {
+            "mode" => {
+                let value = value
+                    .as_str()
+                    .ok_or(ControlError::Invalid)?
+                    .to_ascii_lowercase();
+                let mode = serde_json::from_value(Value::String(value))
+                    .map_err(|_| ControlError::Invalid)?;
+                next.mode = mode;
+                saved.mode = Some(mode);
+            }
+            "log-level" => {
+                let value = value
+                    .as_str()
+                    .ok_or(ControlError::Invalid)?
+                    .to_ascii_lowercase();
+                let level: LogLevel = serde_json::from_value(Value::String(value))
+                    .map_err(|_| ControlError::Invalid)?;
+                next.log_level = level;
+                saved.log_level = Some(level);
+            }
+            "find-process-mode" => {
+                let value = value
+                    .as_str()
+                    .ok_or(ControlError::Invalid)?
+                    .to_ascii_lowercase();
+                let process = serde_json::from_value(Value::String(value))
+                    .map_err(|_| ControlError::Invalid)?;
+                next.process = process;
+                saved.find_process_mode = Some(process);
+            }
+            "sniffing" => {
+                let sniffing = value.as_bool().ok_or(ControlError::Invalid)?;
+                next.sniffing = sniffing;
+                saved.sniffing = Some(sniffing);
+            }
+            "unified-delay" => {
+                let unified = value.as_bool().ok_or(ControlError::Invalid)?;
+                next.unified_delay = unified;
+                saved.unified_delay = Some(unified);
+            }
+            "persist-runtime-config" | "enable-persist-runtime-config" => {
+                let persist = value.as_bool().ok_or(ControlError::Invalid)?;
+                saved.persist_enabled = Some(persist);
+            }
+            "tun" => {
+                let tun_obj = value
+                    .as_object()
+                    .filter(|o| !o.is_empty())
+                    .ok_or(ControlError::Invalid)?;
+                let mut tun_patch = crate::state::TunRuntimePatch::default();
+                for (tk, tv) in tun_obj {
+                    match tk.as_str() {
+                        "enable" => {
+                            tun_wanted = Some(tv.as_bool().ok_or(ControlError::Invalid)?);
+                        }
+                        "stack" => {
+                            let s = tv
+                                .as_str()
+                                .ok_or(ControlError::Invalid)?
+                                .to_ascii_lowercase();
+                            tun_patch.stack = Some(
+                                serde_json::from_value(Value::String(s))
+                                    .map_err(|_| ControlError::Invalid)?,
+                            );
+                        }
+                        "mtu" => {
+                            let n = tv.as_u64().ok_or(ControlError::Invalid)?;
+                            let mtu = u16::try_from(n).map_err(|_| ControlError::Invalid)?;
+                            if mtu < 576 {
+                                return Err(ControlError::Invalid);
+                            }
+                            tun_patch.mtu = Some(mtu);
+                        }
+                        "auto-route" | "enable-auto-route" => {
+                            tun_patch.auto_route =
+                                Some(tv.as_bool().ok_or(ControlError::Invalid)?);
+                        }
+                        "auto-redirect" | "enable-auto-redirect" => {
+                            tun_patch.auto_redirect =
+                                Some(tv.as_bool().ok_or(ControlError::Invalid)?);
+                        }
+                        "strict-route" | "enable-strict-route" => {
+                            tun_patch.strict_route =
+                                Some(tv.as_bool().ok_or(ControlError::Invalid)?);
+                        }
+                        "endpoint-independent-nat" | "enable-endpoint-independent-nat" => {
+                            tun_patch.endpoint_independent_nat =
+                                Some(tv.as_bool().ok_or(ControlError::Invalid)?);
+                        }
+                        "forward-icmp" => {
+                            let raw = tv.as_str().ok_or(ControlError::Invalid)?.trim();
+                            tun_patch.forward_icmp = Some(
+                                calibox_tun::ForwardIcmp::parse_str(raw)
+                                    .map_err(|_| ControlError::Invalid)?,
+                            );
+                        }
+                        _ => return Err(ControlError::Invalid),
+                    }
+                }
+                if !tun_patch.is_empty() {
+                    saved.tun_patch = Some(tun_patch);
+                }
+            }
+            "dns" => {
+                let dns_obj = value
+                    .as_object()
+                    .filter(|o| !o.is_empty())
+                    .ok_or(ControlError::Invalid)?;
+                let mut dns_patch = crate::state::DnsRuntimePatch::default();
+                for (dk, dv) in dns_obj {
+                    match dk.as_str() {
+                        "enable" => {
+                            dns_patch.enable = Some(dv.as_bool().ok_or(ControlError::Invalid)?);
+                        }
+                        "ipv6" | "enable-ipv6" => {
+                            dns_patch.ipv6 = Some(dv.as_bool().ok_or(ControlError::Invalid)?);
+                        }
+                        "mode" => {
+                            let m = dv
+                                .as_str()
+                                .ok_or(ControlError::Invalid)?
+                                .trim()
+                                .to_ascii_lowercase();
+                            if !matches!(m.as_str(), "fake-ip" | "normal") {
+                                return Err(ControlError::Invalid);
+                            }
+                            dns_patch.mode = Some(m);
+                        }
+                        "prefer" => {
+                            let p = dv
+                                .as_str()
+                                .ok_or(ControlError::Invalid)?
+                                .trim()
+                                .to_ascii_lowercase();
+                            dns_patch.prefer = Some(
+                                serde_json::from_value(Value::String(p))
+                                    .map_err(|_| ControlError::Invalid)?,
+                            );
+                        }
+                        "dns-hijack" | "enable-dns-hijack" => {
+                            dns_patch.dns_hijack =
+                                Some(dv.as_bool().ok_or(ControlError::Invalid)?);
+                        }
+                        "ns" => dns_patch.ns = Some(parse_string_list(dv)?),
+                        "core-ns" => dns_patch.core_ns = Some(parse_string_list(dv)?),
+                        "proxy-ns" => dns_patch.proxy_ns = Some(parse_string_list(dv)?),
+                        "update-ns" => dns_patch.update_ns = Some(parse_string_list(dv)?),
+                        "cache" => {
+                            let cache_obj = dv
+                                .as_object()
+                                .filter(|o| !o.is_empty())
+                                .ok_or(ControlError::Invalid)?;
+                            for (ck, cv) in cache_obj {
+                                match ck.as_str() {
+                                    "algorithm" => {
+                                        let a = cv
+                                            .as_str()
+                                            .ok_or(ControlError::Invalid)?
+                                            .trim()
+                                            .to_ascii_lowercase();
+                                        dns_patch.cache_algorithm = Some(
+                                            serde_json::from_value(Value::String(a))
+                                                .map_err(|_| ControlError::Invalid)?,
+                                        );
+                                    }
+                                    _ => return Err(ControlError::Invalid),
+                                }
+                            }
+                        }
+                        "fake-ip" => {
+                            let fi_obj = dv
+                                .as_object()
+                                .filter(|o| !o.is_empty())
+                                .ok_or(ControlError::Invalid)?;
+                            for (fk, fv) in fi_obj {
+                                match fk.as_str() {
+                                    "ipv4-range" => {
+                                        let list = parse_string_list(fv)?;
+                                        let _: calibox_dns::FakeIp = serde_json::from_value(
+                                            json!({ "ipv4-range": list }),
+                                        )
+                                        .map_err(|_| ControlError::Invalid)?;
+                                        dns_patch.fake_ip_v4 = Some(list);
+                                    }
+                                    "ipv6-range" => {
+                                        let list = parse_string_list(fv)?;
+                                        let _: calibox_dns::FakeIp = serde_json::from_value(
+                                            json!({ "ipv6-range": list }),
+                                        )
+                                        .map_err(|_| ControlError::Invalid)?;
+                                        dns_patch.fake_ip_v6 = Some(list);
+                                    }
+                                    "mode" => {
+                                        let m = fv
+                                            .as_str()
+                                            .ok_or(ControlError::Invalid)?
+                                            .trim()
+                                            .to_ascii_lowercase();
+                                        dns_patch.fake_ip_mode = Some(
+                                            serde_json::from_value(Value::String(m))
+                                                .map_err(|_| ControlError::Invalid)?,
+                                        );
+                                    }
+                                    _ => return Err(ControlError::Invalid),
+                                }
+                            }
+                        }
+                        _ => return Err(ControlError::Invalid),
+                    }
+                }
+                if !dns_patch.is_empty() {
+                    saved.dns_patch = Some(dns_patch);
+                }
+            }
+            "stats" => {
+                let stats_obj = value
+                    .as_object()
+                    .filter(|o| !o.is_empty())
+                    .ok_or(ControlError::Invalid)?;
+                for (sk, sv) in stats_obj {
+                    let flag = sv.as_bool().ok_or(ControlError::Invalid)?;
+                    match sk.as_str() {
+                        "persist" => saved.stats_persist = Some(flag),
+                        "users" => saved.stats_users = Some(flag),
+                        "connections" => saved.stats_connections = Some(flag),
+                        "apps" => saved.stats_apps = Some(flag),
+                        _ => return Err(ControlError::Invalid),
+                    }
+                }
+            }
+            _ => return Err(ControlError::Invalid),
+        }
+    }
+    Ok((next, saved, tun_wanted))
+}
+
+#[cfg(test)]
+mod patch_tests {
+    use super::*;
+
+    fn default_routing() -> Routing {
+        Routing {
+            mode: calibox_config::Mode::Rule,
+            log_level: LogLevel::Info,
+            process: ProcessMode::Strict,
+            sniffing: true,
+            unified_delay: false,
+        }
+    }
+
+    #[test]
+    fn parse_config_patch_accepts_tun_dns_and_rejects_invalid_shapes() {
+        let base = default_routing();
+
+        let (_, saved, tun) =
+            parse_config_patch(&json!({"tun": {"enable": false}}), base).unwrap();
+        assert_eq!(tun, Some(false));
+        assert_eq!(saved, crate::state::SavedRuntimeConfig::default());
+
+        let (next, saved, tun) = parse_config_patch(
+            &json!({"mode": "global", "tun": {"enable": true, "stack": "mixed", "forward-icmp": "proxy", "mtu": 1400}}),
+            base,
+        )
+        .unwrap();
+        assert_eq!(next.mode, calibox_config::Mode::Global);
+        assert_eq!(saved.mode, Some(calibox_config::Mode::Global));
+        assert_eq!(tun, Some(true));
+        let tp = saved.tun_patch.unwrap();
+        assert_eq!(tp.stack, Some(calibox_tun::Stack::Mixed));
+        assert_eq!(tp.forward_icmp, Some(calibox_tun::ForwardIcmp::Proxy));
+        assert_eq!(tp.mtu, Some(1400));
+
+        let (_, saved, _) = parse_config_patch(
+            &json!({
+                "dns": {
+                    "mode": "normal",
+                    "prefer": "ipv4",
+                    "ipv6": false,
+                    "dns-hijack": true,
+                    "cache": { "algorithm": "lfu" },
+                    "ns": ["udp://223.5.5.5"],
+                    "fake-ip": { "ipv4-range": ["198.18.0.0/15"], "mode": "sequential" }
+                }
+            }),
+            base,
+        )
+        .unwrap();
+        let dp = saved.dns_patch.unwrap();
+        assert_eq!(dp.mode.as_deref(), Some("normal"));
+        assert_eq!(dp.prefer, Some(calibox_dns::Preference::Ipv4));
+        assert_eq!(dp.ipv6, Some(false));
+        assert_eq!(dp.dns_hijack, Some(true));
+        assert_eq!(dp.cache_algorithm, Some(calibox_dns::Algorithm::Lfu));
+        assert_eq!(dp.ns, Some(vec!["udp://223.5.5.5".to_owned()]));
+        assert_eq!(
+            dp.fake_ip_mode,
+            Some(calibox_dns::AllocationMode::Sequential)
+        );
+
+        let (_, saved, _) = parse_config_patch(
+            &json!({"stats": {"persist": true, "users": false, "connections": true, "apps": false}, "persist-runtime-config": true}),
+            base,
+        )
+        .unwrap();
+        assert_eq!(saved.persist_enabled, Some(true));
+        assert_eq!(saved.stats_persist, Some(true));
+        assert_eq!(saved.stats_users, Some(false));
+        assert_eq!(saved.stats_connections, Some(true));
+        assert_eq!(saved.stats_apps, Some(false));
+
+        for bad in [
+            json!({}),
+            json!({"persist-runtime-config": "true"}),
+            json!({"tun": true}),
+            json!({"tun": {}}),
+            json!({"tun": {"enable": "true"}}),
+            json!({"tun": {"stack": "bogus"}}),
+            json!({"tun": {"mtu": 100}}),
+            json!({"tun": {"unknown": true}}),
+            json!({"dns": true}),
+            json!({"dns": {}}),
+            json!({"dns": {"mode": "redir-host"}}),
+            json!({"dns": {"fake-ip": {"ipv4-range": ["not-a-cidr"]}}}),
+            json!({"dns": {"cache": {}}}),
+            json!({"dns": {"unknown": 1}}),
+            json!({"stats": true}),
+            json!({"stats": {}}),
+            json!({"stats": {"persist": "true"}}),
+            json!({"stats": {"unknown": true}}),
+            json!({"unknown": 1}),
+        ] {
+            assert!(
+                matches!(parse_config_patch(&bad, base), Err(ControlError::Invalid)),
+                "expected Invalid for {bad}"
+            );
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod icmp_e2e_tests {
+    use std::{
+        net::{IpAddr, Ipv4Addr, SocketAddr},
+        sync::Arc,
+        time::Duration,
+    };
+
+    use anyhow::Result;
+    use calibox_config::Config;
+    use calibox_inbound::Listener;
+    use calibox_transport::{
+        Handler,
+        icmp::{IcmpEchoRequest, IcmpTargetMode},
+    };
+    use hickory_proto::{
+        op::{Message, Query},
+        rr::{Name, RData, RecordType},
+    };
+    use tokio::{
+        net::{TcpListener, TcpStream, UdpSocket},
+        time::timeout,
+    };
+
+    use super::Engine;
+    use crate::platform::Platform;
+
+    struct TestPlatform;
+    impl Platform for TestPlatform {
+        fn system_hosts(&self) -> Result<String> {
+            Ok("127.0.0.1 remote.example.test local.example.test forbidden.example.test\n".into())
+        }
+        fn owner(
+            &self,
+            _: SocketAddr,
+            _: Option<SocketAddr>,
+            _: &str,
+            _: bool,
+        ) -> Option<calibox_linux::SocketOwner> {
+            None
+        }
+        fn system_proxy(&self, _: &str, _: SocketAddr) -> Result<Box<dyn Send>> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    async fn free_tcp_port() -> Result<u16> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        Ok(listener.local_addr()?.port())
+    }
+
+    async fn free_dns_addr() -> Result<SocketAddr> {
+        loop {
+            let tcp = TcpListener::bind("127.0.0.1:0").await?;
+            let addr = tcp.local_addr()?;
+            if let Ok(udp) = UdpSocket::bind(addr).await {
+                drop(udp);
+                drop(tcp);
+                return Ok(addr);
+            }
+        }
+    }
+
+    async fn resolve_fake_ip(dns_addr: SocketAddr, domain: &str) -> Result<Ipv4Addr> {
+        let mut query = Message::new();
+        query.set_id(77).add_query(Query::query(
+            Name::from_ascii(format!("{domain}."))?,
+            RecordType::A,
+        ));
+        let data = query.to_vec()?;
+        let socket = UdpSocket::bind("127.0.0.1:0").await?;
+        socket.send_to(&data, dns_addr).await?;
+        let mut buf = vec![0u8; 512];
+        let n = timeout(Duration::from_secs(3), socket.recv(&mut buf)).await??;
+        buf.truncate(n);
+        let msg = Message::from_vec(&buf)?;
+        let Some(RData::A(addr)) = msg.answers().first().and_then(|a| a.data()) else {
+            anyhow::bail!("expected Fake-IP A record for {domain}");
+        };
+        Ok(addr.0)
+    }
+
+    #[tokio::test]
+    async fn multihop_proxy_direct_fake_ip_and_reject_icmp_e2e() -> Result<()> {
+        let exit_dir = tempfile::tempdir()?;
+        let transit_dir = tempfile::tempdir()?;
+        let client_dir = tempfile::tempdir()?;
+
+        let exit_port = free_tcp_port().await?;
+        let exit_dns_addr = free_dns_addr().await?;
+        let transit_port = free_tcp_port().await?;
+        let client_in_port = free_tcp_port().await?;
+        let dns_addr = free_dns_addr().await?;
+
+        let exit_yaml = format!(
+            r#"config:
+  data-dir: '{}'
+inbounds:
+  - name: exit-in
+    type: socks5
+    listen: '127.0.0.1:{exit_port}'
+dns:
+  enable: true
+  listen: '{exit_dns_addr}'
+  hosts:
+    enable: true
+    enable-system: true
+  ns:
+    - '127.0.0.1:53'
+route:
+  - DOMAIN,forbidden.example.test,REJECT
+  - MATCH,DIRECT
+"#,
+            exit_dir.path().display()
+        );
+        let exit_cfg = Config::parse(&exit_dir.path().join("exit.yaml"), &exit_yaml)?;
+        let exit_engine = Arc::new(Engine::build(&exit_cfg, Arc::new(TestPlatform), false, None)?);
+        let exit_svc = Listener::new(&exit_cfg.inbounds[0])?
+            .start(exit_engine.clone())
+            .await?;
+        let _exit_task = tokio::spawn(exit_svc);
+
+        let transit_yaml = format!(
+            r#"config:
+  data-dir: '{}'
+inbounds:
+  - name: transit-in
+    type: socks5
+    listen: '127.0.0.1:{transit_port}'
+outbounds:
+  - name: exit-out
+    type: socks5
+    server: 127.0.0.1
+    port: {exit_port}
+route:
+  - MATCH,exit-out
+"#,
+            transit_dir.path().display()
+        );
+        let transit_cfg = Config::parse(&transit_dir.path().join("transit.yaml"), &transit_yaml)?;
+        let transit_engine =
+            Arc::new(Engine::build(&transit_cfg, Arc::new(TestPlatform), false, None)?);
+        let transit_svc = Listener::new(&transit_cfg.inbounds[0])?
+            .start(transit_engine.clone())
+            .await?;
+        let _transit_task = tokio::spawn(transit_svc);
+
+        let client_yaml = format!(
+            r#"config:
+  data-dir: '{}'
+inbounds:
+  - name: mixed-in
+    type: mixed
+    listen: '127.0.0.1:{client_in_port}'
+outbounds:
+  - name: transit-out
+    type: socks5
+    server: 127.0.0.1
+    port: {transit_port}
+dns:
+  enable: true
+  listen: '{dns_addr}'
+  mode: fake-ip
+  hosts:
+    enable: false
+  ns:
+    - '127.0.0.1:53'
+route:
+  - IP-CIDR,127.0.0.1/32,DIRECT
+  - DOMAIN,client-blocked.example.test,REJECT
+  - NETWORK,tcp,REJECT
+  - NETWORK,icmp,transit-out
+  - MATCH,REJECT
+"#,
+            client_dir.path().display()
+        );
+        let client_cfg = Config::parse(&client_dir.path().join("client.yaml"), &client_yaml)?;
+        let client_engine =
+            Arc::new(Engine::build(&client_cfg, Arc::new(TestPlatform), false, None)?);
+        let dns_svc =
+            calibox_dns::prepare(client_engine.dns.clone(), client_cfg.dns.listen).await?;
+        let _dns_task = tokio::spawn(dns_svc);
+
+        for port in [exit_port, transit_port] {
+            timeout(Duration::from_secs(3), async {
+                while TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)))
+                    .await
+                    .is_err()
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+        }
+
+        let fake_remote = resolve_fake_ip(dns_addr, "remote.example.test").await?;
+        assert_eq!(fake_remote.octets()[0], 198);
+        for seq in 1..=3u16 {
+            let payload = format!("multihop-seq-{seq}").into_bytes();
+            let rep = client_engine
+                .ping_icmp(IcmpEchoRequest {
+                    inbound: "mixed-in".into(),
+                    source: IpAddr::V4(Ipv4Addr::new(172, 17, 20, 101)),
+                    target: IpAddr::V4(fake_remote),
+                    id: 0x2233,
+                    seq,
+                    payload: payload.clone(),
+                    mode: IcmpTargetMode::Proxy,
+                })
+                .await?;
+            assert_eq!(rep.id, 0x2233);
+            assert_eq!(rep.seq, seq);
+            assert!(rep.ttl > 0);
+            assert_eq!(rep.payload, payload);
+        }
+
+        let rep_local = client_engine
+            .ping_icmp(IcmpEchoRequest {
+                inbound: "mixed-in".into(),
+                source: IpAddr::V4(Ipv4Addr::new(172, 17, 20, 101)),
+                target: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                id: 0x1111,
+                seq: 1,
+                payload: b"direct-route".to_vec(),
+                mode: IcmpTargetMode::Proxy,
+            })
+            .await?;
+        assert_eq!(rep_local.payload, b"direct-route");
+
+        let rep_direct_mode = client_engine
+            .ping_icmp(IcmpEchoRequest {
+                inbound: "mixed-in".into(),
+                source: IpAddr::V4(Ipv4Addr::new(172, 17, 20, 101)),
+                target: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                id: 0x9999,
+                seq: 2,
+                payload: b"forced-direct".to_vec(),
+                mode: IcmpTargetMode::Direct { interface: None },
+            })
+            .await?;
+        assert_eq!(rep_direct_mode.payload, b"forced-direct");
+
+        let fake_client_rej = resolve_fake_ip(dns_addr, "client-blocked.example.test").await?;
+        assert!(
+            client_engine
+                .ping_icmp(IcmpEchoRequest {
+                    inbound: "mixed-in".into(),
+                    source: IpAddr::V4(Ipv4Addr::new(172, 17, 20, 101)),
+                    target: IpAddr::V4(fake_client_rej),
+                    id: 1,
+                    seq: 1,
+                    payload: b"drop-client".to_vec(),
+                    mode: IcmpTargetMode::Proxy,
+                })
+                .await
+                .is_err()
+        );
+
+        let fake_srv_rej = resolve_fake_ip(dns_addr, "forbidden.example.test").await?;
+        assert!(
+            client_engine
+                .ping_icmp(IcmpEchoRequest {
+                    inbound: "mixed-in".into(),
+                    source: IpAddr::V4(Ipv4Addr::new(172, 17, 20, 101)),
+                    target: IpAddr::V4(fake_srv_rej),
+                    id: 2,
+                    seq: 1,
+                    payload: b"drop-exit".to_vec(),
+                    mode: IcmpTargetMode::Proxy,
+                })
+                .await
+                .is_err()
+        );
+
+        Ok(())
     }
 }

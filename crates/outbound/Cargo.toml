@@ -15,3 +15,4 @@ calibox-config = { path = "../config" }
 calibox-proxy = { path = "../proxy" }
 calibox-hy2 = { path = "../hy2" }
 calibox-dirtls = { path = "../dirtls" }
+calibox-adtp = { path = "../adtp" }

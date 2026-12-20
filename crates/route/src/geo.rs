@@ -8,19 +8,31 @@ use anyhow::{Context, Result, bail, ensure};
 use ipnet::IpNet;
 use maxminddb::{Reader, geoip2};
 use prost::{Message, bytes::Bytes};
-use regex::Regex;
 
-use crate::{DomainSet, IpSet};
+use crate::{DomainSet, DomainSetBuilder, IpSet, RoutePerf};
 
 type Database = Reader<Vec<u8>>;
 
-#[derive(Default)]
 pub(super) struct GeoData {
+    perf: RoutePerf,
     geoip: Option<Index>,
     geosite: Option<Index>,
     mmdb: Option<Arc<Database>>,
     countries: HashMap<String, (Arc<IpSet>, bool)>,
     sites: HashMap<String, Arc<DomainSet>>,
+}
+
+impl GeoData {
+    pub(super) fn new(perf: RoutePerf) -> Self {
+        Self {
+            perf,
+            geoip: None,
+            geosite: None,
+            mmdb: None,
+            countries: HashMap::new(),
+            sites: HashMap::new(),
+        }
+    }
 }
 
 pub(super) struct GeoIp {
@@ -36,8 +48,9 @@ enum Backend {
 
 impl GeoIp {
     pub(super) fn contains(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
         let matched = match &self.backend {
-            Backend::Lan => is_lan(ip.to_canonical()),
+            Backend::Lan => is_lan(ip),
             Backend::Dat(set) => set.contains(ip),
             Backend::Mmdb(db, code) => country_matches(db, ip, code),
         };
@@ -104,7 +117,10 @@ impl GeoData {
                         .collect::<Result<Vec<_>>>()?;
                     self.countries.insert(
                         code.clone(),
-                        (Arc::new(IpSet::new(nets)), group.reverse_match),
+                        (
+                            Arc::new(IpSet::new_with_mode(nets, self.perf.ip_matcher)),
+                            group.reverse_match,
+                        ),
                     );
                 }
                 let (set, reverse) = &self.countries[&code];
@@ -154,16 +170,13 @@ impl GeoData {
             .as_ref()
             .and_then(|index| index.0.get(name))
             .context("missing GEOSITE group")?;
-        let mut set = DomainSet::default();
+        let mut set = DomainSetBuilder::default();
         for domain in Site::decode(raw.clone())?.domains {
             if attrs.iter().all(|attr| domain.has_attr(attr)) {
                 ensure!(!domain.value.is_empty(), "empty GEOSITE domain");
                 match domain.kind {
                     0 => set.keywords.push(domain.value.to_ascii_lowercase()),
-                    1 => set.regexes.push(
-                        Regex::new(&domain.value)
-                            .map_err(|_| anyhow::anyhow!("invalid GEOSITE regex"))?,
-                    ),
+                    1 => set.regex_patterns.push(domain.value),
                     2 => {
                         set.suffix.insert(domain.value.to_ascii_lowercase());
                     }
@@ -174,7 +187,10 @@ impl GeoData {
                 }
             }
         }
-        let set = Arc::new(set);
+        let set = Arc::new(
+            set.build(self.perf.domain_matcher)
+                .map_err(|_| anyhow::anyhow!("invalid GEOSITE regex"))?,
+        );
         self.sites.insert(key, Arc::clone(&set));
         Ok((set, invert))
     }

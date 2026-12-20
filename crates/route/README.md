@@ -24,6 +24,8 @@ fn main() -> anyhow::Result<()> {
         source: "192.0.2.20:12345".parse()?,
         port: 443,
         inbound: "mixed".into(),
+        user: None,
+        user_id: None,
         network: "tcp".into(),
         process: None,
     };
@@ -50,7 +52,7 @@ fn main() -> anyhow::Result<()> {
 | 地址 | `IP-CIDR`、`IP-CIDR6`、`SRC-IP-CIDR`、`SRC-IP-CIDR6`，如 `IP-CIDR6,2001:db8::/32,lab,no-resolve` |
 | 套接字 UID | `UID,1000/2000-2005,web`。十进制 `u32`，闭区间，斜杠分隔。Android 使用包含用户编号的完整 UID |
 | 进程 | `PROCESS-NAME`、`PROCESS-PATH`、`PROCESS-NAME-REGEX`、`PROCESS-PATH-REGEX`，例如 `PROCESS-NAME,firefox,web` |
-| 入站与协议 | `IN-NAME,mixed/tun,local` 按名称精确匹配，`NETWORK,UDP,datagram` |
+| 入站与协议 | `IN-NAME,mixed/tun,local`、`IN-USER,alice/bob,vip`（匹配 `users[].name` 或 HTTP/HTTPS/SOCKS5/Mixed 内联 `username`）、`IN-USER-ID,7/beta,vip`（匹配 `users[].id`）均按精确匹配，斜杠分隔；`NETWORK,UDP,datagram` |
 | 端口 | `SRC-PORT,1000-2000,lab`、`DST-PORT,80/443/8000-8100,web`，范围包含两端 |
 | 地理数据 | `GEOIP,CN,local,no-resolve`、`SRC-GEOIP,LAN,local`、`GEOSITE,video@cn,web` |
 | 逻辑 | `AND,((NETWORK,TCP),(OR,((DST-PORT,443),(DST-PORT,80))),(NOT,((PROCESS-NAME,curl)))),web`。支持嵌套，NOT 只接受一个条件 |

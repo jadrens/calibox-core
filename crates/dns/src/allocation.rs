@@ -1,6 +1,6 @@
 use anyhow::{Result, bail, ensure};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
-use rusqlite::Transaction;
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -12,7 +12,7 @@ pub enum AllocationMode {
     Sequential,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct FakeIp {
     pub ipv4_range: Vec<Ipv4Net>,
@@ -36,6 +36,10 @@ impl FakeIp {
             IpAddr::V4(ip) => self.ipv4_range.iter().any(|net| net.contains(&ip)),
             IpAddr::V6(ip) => self.ipv6_range.iter().any(|net| net.contains(&ip)),
         }
+    }
+
+    pub fn all_ranges(&self) -> Vec<IpNet> {
+        self.ranges().collect()
     }
 
     pub(super) fn ranges(&self) -> impl Iterator<Item = IpNet> + '_ {
@@ -131,7 +135,7 @@ impl AddressSpace {
 
     pub(super) fn allocate(
         &self,
-        tx: &Transaction<'_>,
+        tx: &Connection,
         mode: AllocationMode,
         occupied: i64,
     ) -> Result<IpAddr> {

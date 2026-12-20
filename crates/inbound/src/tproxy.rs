@@ -1,6 +1,6 @@
-//! Linux TPROXY (IP_TRANSPARENT) TCP and UDP transparent proxy inbound.
+//! Linux/Android TPROXY (IP_TRANSPARENT) TCP and UDP transparent proxy inbound.
 use anyhow::Result;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use anyhow::ensure;
 use calibox_transport::Handler;
 use serde::Deserialize;
@@ -9,9 +9,12 @@ use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc};
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
+    #[serde(rename = "enable-tcp")]
     pub tcp: bool,
+    #[serde(rename = "enable-udp")]
     pub udp: bool,
     pub max_udp_sessions: usize,
+    #[serde(rename = "enable-endpoint-independent-nat")]
     pub endpoint_independent_nat: bool,
 }
 
@@ -28,9 +31,9 @@ impl Default for Config {
 
 impl Config {
     pub fn check(&self) -> Result<()> {
-        #[cfg(not(target_os = "linux"))]
-        anyhow::bail!("tproxy inbound is supported only on Linux");
-        #[cfg(target_os = "linux")]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        anyhow::bail!("tproxy inbound is supported only on Linux and Android");
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             ensure!(
                 self.tcp || self.udp,
@@ -51,19 +54,29 @@ pub fn prepare(
     config: Config,
     handler: Arc<dyn Handler>,
 ) -> Result<Pin<Box<dyn Future<Output = Result<()>> + Send>>> {
+    prepare_with_interface(addr, name, config, None, handler)
+}
+
+pub fn prepare_with_interface(
+    addr: SocketAddr,
+    name: String,
+    config: Config,
+    interface: Option<&str>,
+    handler: Arc<dyn Handler>,
+) -> Result<Pin<Box<dyn Future<Output = Result<()>> + Send>>> {
     config.check()?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        linux::prepare(addr, name, config, handler)
+        linux::prepare(addr, name, config, interface, handler)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
-        let _ = (addr, name, config, handler);
-        anyhow::bail!("tproxy inbound is supported only on Linux")
+        let _ = (addr, name, config, interface, handler);
+        anyhow::bail!("tproxy inbound is supported only on Linux and Android")
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux {
     use super::Config;
     use anyhow::{Context, Result};
@@ -144,7 +157,20 @@ mod linux {
         SocketAddr::new(addr.ip().to_canonical(), addr.port())
     }
 
-    fn bind_tcp(addr: SocketAddr) -> Result<TcpListener> {
+    fn is_self_loop(listen: SocketAddr, target: SocketAddr) -> bool {
+        let listen = canonical_addr(listen);
+        let target = canonical_addr(target);
+        if target.port() != listen.port() {
+            return false;
+        }
+        let dst_ip = target.ip();
+        dst_ip == listen.ip()
+            || dst_ip.is_loopback()
+            || dst_ip.is_unspecified()
+            || calibox_transport::net::is_local_ip(dst_ip)
+    }
+
+    fn bind_tcp(addr: SocketAddr, interface: Option<&str>) -> Result<TcpListener> {
         let domain = if addr.is_ipv4() {
             Domain::IPV4
         } else {
@@ -155,6 +181,9 @@ mod linux {
         socket.set_nonblocking(true)?;
         set_transparent(&socket, addr.is_ipv6())
             .context("set IP_TRANSPARENT on TPROXY TCP socket (requires CAP_NET_ADMIN)")?;
+        if let Some(iface) = interface {
+            calibox_transport::net::bind_interface(&socket, iface)?;
+        }
         socket
             .bind(&addr.into())
             .with_context(|| format!("bind TPROXY TCP listener on {addr}"))?;
@@ -162,7 +191,7 @@ mod linux {
         Ok(TcpListener::from_std(socket.into())?)
     }
 
-    fn bind_udp(addr: SocketAddr) -> Result<UdpSocket> {
+    fn bind_udp(addr: SocketAddr, interface: Option<&str>) -> Result<UdpSocket> {
         let domain = if addr.is_ipv4() {
             Domain::IPV4
         } else {
@@ -175,13 +204,17 @@ mod linux {
             .context("set IP_TRANSPARENT on TPROXY UDP socket (requires CAP_NET_ADMIN)")?;
         set_recv_orig_dst(&socket, addr.is_ipv6())
             .context("set IP_RECVORIGDSTADDR on TPROXY UDP socket")?;
+        if let Some(iface) = interface {
+            calibox_transport::net::bind_interface(&socket, iface)?;
+        }
         socket
             .bind(&addr.into())
             .with_context(|| format!("bind TPROXY UDP socket on {addr}"))?;
         Ok(UdpSocket::from_std(socket.into())?)
     }
 
-    fn bind_transparent_reply(orig_dst: SocketAddr) -> io::Result<UdpSocket> {
+    fn bind_transparent_reply(orig_dst: SocketAddr, interface: Option<&str>) -> io::Result<UdpSocket> {
+        let orig_dst = canonical_addr(orig_dst);
         let domain = if orig_dst.is_ipv4() {
             Domain::IPV4
         } else {
@@ -194,6 +227,9 @@ mod linux {
         set_transparent(&socket, orig_dst.is_ipv6())?;
         // Mark reply socket so policy routing does not loop it back into TPROXY/TUN if needed.
         let _ = calibox_transport::net::mark(&socket);
+        if let Some(iface) = interface {
+            calibox_transport::net::bind_interface(&socket, iface)?;
+        }
         socket.bind(&orig_dst.into())?;
         UdpSocket::from_std(socket.into())
     }
@@ -298,11 +334,16 @@ mod linux {
     async fn handle_tcp(
         stream: TcpStream,
         source: SocketAddr,
+        listen: SocketAddr,
         inbound: Arc<str>,
         handler: Arc<dyn Handler>,
     ) -> Result<()> {
         let target = canonical_addr(stream.local_addr()?);
         let source = canonical_addr(source);
+        if is_self_loop(listen, target) {
+            debug!(%source, %target, "rejecting TPROXY TCP self-loop");
+            return Ok(());
+        }
         let flow = Flow {
             user: None,
             inbound: inbound.to_string(),
@@ -320,12 +361,13 @@ mod linux {
         inbound: Arc<str>,
         handler: Arc<dyn Handler>,
     ) -> Result<()> {
+        let listen = canonical_addr(listener.local_addr()?);
         loop {
             let (stream, source) = calibox_transport::net::accept(&listener).await?;
             let inbound = inbound.clone();
             let handler = handler.clone();
             tokio::spawn(async move {
-                if let Err(error) = handle_tcp(stream, source, inbound, handler).await {
+                if let Err(error) = handle_tcp(stream, source, listen, inbound, handler).await {
                     debug!(%source, %error, "TPROXY TCP connection ended");
                 }
             });
@@ -335,43 +377,81 @@ mod linux {
     async fn serve_udp(
         socket: UdpSocket,
         inbound: Arc<str>,
+        interface: Option<Arc<str>>,
         config: Config,
         handler: Arc<dyn Handler>,
     ) -> Result<()> {
+        let listen = canonical_addr(socket.local_addr()?);
         let mut buf = vec![0u8; MAX_DATAGRAM];
         let mut sessions =
             calibox_transport::udp::Sessions::<Endpoints>::new(config.max_udp_sessions);
         if config.endpoint_independent_nat {
-            sessions.set_reply_peer(|key, peer| key.target = peer);
+            sessions.set_reply_peer(|key, peer| key.target = canonical_addr(peer));
         }
         let mut replies: HashMap<SocketAddr, UdpSocket> = HashMap::new();
+        let mut reply_order: std::collections::VecDeque<SocketAddr> =
+            std::collections::VecDeque::new();
         loop {
             tokio::select! {
                 (pair, reply) = sessions.recv() => {
-                    if replies.len() >= MAX_REPLY_SOCKETS && !replies.contains_key(&pair.target) {
-                        replies.clear();
+                    let source = canonical_addr(pair.source);
+                    let target = canonical_addr(pair.target);
+                    while replies.len() >= MAX_REPLY_SOCKETS && !replies.contains_key(&target) {
+                        if let Some(oldest) = reply_order.pop_front() {
+                            replies.remove(&oldest);
+                        } else {
+                            break;
+                        }
                     }
-                    let sock = match replies.entry(pair.target) {
+                    let sock = match replies.entry(target) {
                         std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                         std::collections::hash_map::Entry::Vacant(e) => {
-                            match bind_transparent_reply(pair.target) {
-                                Ok(s) => e.insert(s),
+                            match bind_transparent_reply(target, interface.as_deref()) {
+                                Ok(s) => {
+                                    reply_order.push_back(target);
+                                    e.insert(s)
+                                }
                                 Err(error) => {
-                                    debug!(%error, target = %pair.target, "TPROXY UDP reply bind failed");
+                                    debug!(%error, target = %target, "TPROXY UDP reply bind failed");
                                     continue;
                                 }
                             }
                         }
                     };
-                    if let Err(error) = sock.send_to(&reply, pair.source).await {
-                        debug!(%error, source = %pair.source, "TPROXY UDP reply send failed");
-                        replies.remove(&pair.target);
+                    if let Err(error) = sock.send_to(&reply, source).await {
+                        debug!(%error, source = %source, "TPROXY UDP reply send failed");
+                        replies.remove(&target);
+                        if let Some(pos) = reply_order.iter().position(|addr| *addr == target) {
+                            reply_order.remove(pos);
+                        }
                     }
                 }
                 result = socket.async_io(Interest::READABLE, || {
                     recv_with_orig_dst(socket.as_raw_fd(), &mut buf)
                 }) => {
-                    let (n, source, target) = result?;
+                    let (n, source, target) = match result {
+                        Ok(tuple) => tuple,
+                        Err(error) if matches!(
+                            error.kind(),
+                            io::ErrorKind::InvalidData
+                                | io::ErrorKind::WouldBlock
+                                | io::ErrorKind::Interrupted
+                                | io::ErrorKind::ConnectionReset
+                        ) || matches!(
+                            error.raw_os_error(),
+                            Some(libc::EMSGSIZE | libc::ECONNRESET | libc::ENOBUFS | libc::ENOMEM)
+                        ) => {
+                            debug!(%error, "ignoring invalid or transient TPROXY UDP datagram");
+                            continue;
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
+                    let source = canonical_addr(source);
+                    let target = canonical_addr(target);
+                    if is_self_loop(listen, target) {
+                        debug!(%source, %target, "dropping TPROXY UDP self-loop");
+                        continue;
+                    }
                     let flow = Flow {
                         user: None,
                         inbound: inbound.to_string(),
@@ -389,31 +469,62 @@ mod linux {
         addr: SocketAddr,
         name: String,
         config: Config,
+        interface: Option<&str>,
         handler: Arc<dyn Handler>,
     ) -> Result<Pin<Box<dyn Future<Output = Result<()>> + Send>>> {
         let tcp = if config.tcp {
-            Some(bind_tcp(addr)?)
+            Some(bind_tcp(addr, interface)?)
         } else {
             None
         };
         let udp = if config.udp {
-            Some(bind_udp(addr)?)
+            Some(bind_udp(addr, interface)?)
         } else {
             None
         };
         let inbound: Arc<str> = name.into();
+        let iface: Option<Arc<str>> = interface.map(Arc::from);
         Ok(Box::pin(async move {
             match (tcp, udp) {
                 (Some(tcp), Some(udp)) => {
                     tokio::select! {
                         r = serve_tcp(tcp, inbound.clone(), handler.clone()) => r,
-                        r = serve_udp(udp, inbound, config, handler) => r,
+                        r = serve_udp(udp, inbound, iface, config, handler) => r,
                     }
                 }
                 (Some(tcp), None) => serve_tcp(tcp, inbound, handler).await,
-                (None, Some(udp)) => serve_udp(udp, inbound, config, handler).await,
+                (None, Some(udp)) => serve_udp(udp, inbound, iface, config, handler).await,
                 (None, None) => Ok(()),
             }
         }))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn self_loop_detection_blocks_listener_and_local_targets() {
+            let listen_v4: SocketAddr = "0.0.0.0:7893".parse().unwrap();
+            let listen_v6: SocketAddr = "[::]:7893".parse().unwrap();
+            let listen_lo: SocketAddr = "127.0.0.1:7893".parse().unwrap();
+
+            assert!(is_self_loop(listen_v4, "127.0.0.1:7893".parse().unwrap()));
+            assert!(is_self_loop(listen_v4, "127.0.0.2:7893".parse().unwrap()));
+            assert!(is_self_loop(listen_v4, "0.0.0.0:7893".parse().unwrap()));
+            assert!(is_self_loop(listen_v6, "[::1]:7893".parse().unwrap()));
+            assert!(is_self_loop(
+                listen_v6,
+                "[::ffff:127.0.0.1]:7893".parse().unwrap()
+            ));
+            assert!(is_self_loop(listen_lo, "127.0.0.1:7893".parse().unwrap()));
+
+            assert!(!is_self_loop(listen_v4, "127.0.0.1:8080".parse().unwrap()));
+            assert!(!is_self_loop(listen_v4, "8.8.8.8:7893".parse().unwrap()));
+            assert!(!is_self_loop(
+                listen_v6,
+                "[2001:4860:4860::8888]:7893".parse().unwrap()
+            ));
+        }
     }
 }

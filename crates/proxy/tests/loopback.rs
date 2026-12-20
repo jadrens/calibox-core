@@ -87,7 +87,7 @@ async fn listen(config: Value, handler: Arc<dyn Handler>) -> Result<SocketAddr> 
 async fn tunnel_roundtrip(protocol: &str) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let auth = json!({"username":"unit","password":"test"});
-    let mut inbound = json!({"type":protocol,"auth":auth});
+    let mut inbound = json!({"type":protocol,"users":[auth]});
     let mut proxy = json!({"type":protocol,"auth":auth,"server":"127.0.0.1"});
     if protocol == "https" {
         let tls = rcgen::generate_simple_self_signed(vec!["proxy.invalid".into()])?;
@@ -408,14 +408,29 @@ async fn mixed_serves_http_and_socks5_with_shared_auth() -> Result<()> {
         // 5. Mixed validation enforces both HTTP Basic and SOCKS5 RFC 1929 constraints
         let colon: Inbound = from_value(json!({
             "type": "mixed",
-            "auth": {"username": "a:b", "password": "pw"}
+            "users": [{"username": "a:b", "password": "pw"}]
         }))?;
         assert!(colon.check().is_err());
         let too_long: Inbound = from_value(json!({
             "type": "mixed",
-            "auth": {"username": "a".repeat(256), "password": "pw"}
+            "users": [{"username": "a".repeat(256), "password": "pw"}]
         }))?;
         assert!(too_long.check().is_err());
+        let empty_users: Inbound = from_value(json!({
+            "type": "mixed",
+            "users": []
+        }))?;
+        assert!(empty_users.check().is_err());
+        for proto in ["http", "https", "socks5", "mixed"] {
+            assert!(
+                from_value::<Inbound>(json!({
+                    "type": proto,
+                    "auth": {"username": "a", "password": "b"}
+                }))
+                .is_err(),
+                "{proto} inbound must reject single-user auth"
+            );
+        }
         let with_tls: Inbound = from_value(json!({
             "type": "mixed",
             "tls": {"cert": "c.pem", "key": "k.pem"}

@@ -76,6 +76,8 @@ pub(crate) struct FallbackRule {
     pub(crate) path: Option<String>,
     pub(crate) dest: TargetAddr,
     pub(crate) xver: u8,
+    pub(crate) rxcap: Option<RateLimit>,
+    pub(crate) txcap: Option<RateLimit>,
 }
 
 pub(crate) enum TargetStream {
@@ -152,25 +154,33 @@ pub(crate) async fn connect_target(
 
 /// Select a TLS/REALITY-layer fallback target.
 ///
-/// If a fallback rule explicitly matches the client's SNI (with no ALPN/path
-/// restriction), that rule overrides the default REALITY `target` and `xver`.
-/// Otherwise, unauthorized traffic transparently falls back to `default_target`
-/// with `default_xver`.
+/// Only rules with an explicit `name` (with no ALPN/path restriction) override
+/// the default REALITY `target` and `xver` for unauthenticated TLS ClientHellos.
+/// For non-TLS plaintext probes (`!is_tls`), a wildcard rule (`name/alpn/path`
+/// all `None`) may still intercept traffic before `default_target`.
 pub(crate) fn select_tls_target<'a>(
     fallbacks: &'a [FallbackRule],
     sni: Option<&str>,
+    is_tls: bool,
     default_target: &'a TargetAddr,
     default_xver: u8,
-) -> (&'a TargetAddr, u8) {
+) -> (&'a TargetAddr, u8, Option<RateLimit>, Option<RateLimit>) {
     if let Some(sni) = sni {
         let sni = sni.to_ascii_lowercase();
         if let Some(rule) = fallbacks.iter().find(|r| {
             r.alpn.is_none() && r.path.is_none() && r.name.as_deref() == Some(sni.as_str())
         }) {
-            return (&rule.dest, rule.xver);
+            return (&rule.dest, rule.xver, rule.rxcap, rule.txcap);
         }
     }
-    (default_target, default_xver)
+    if !is_tls
+        && let Some(rule) = fallbacks
+            .iter()
+            .find(|r| r.name.is_none() && r.alpn.is_none() && r.path.is_none())
+    {
+        return (&rule.dest, rule.xver, rule.rxcap, rule.txcap);
+    }
+    (default_target, default_xver, None, None)
 }
 
 /// Extract HTTP/1.x request path from the first bytes of a plaintext stream.
@@ -196,9 +206,9 @@ pub(crate) fn extract_http_path(data: &[u8]) -> Option<&str> {
 pub(crate) fn select_vless_fallback<'a>(
     fallbacks: &'a [FallbackRule],
     sni: Option<&str>,
-    alpn: Option<&str>,
+    alpns: &[String],
     first_bytes: &[u8],
-) -> Option<(&'a TargetAddr, u8)> {
+) -> Option<&'a FallbackRule> {
     let sni_lower = sni.map(|s| s.to_ascii_lowercase());
     let path = extract_http_path(first_bytes);
     let mut best: Option<((u8, u8, usize), &'a FallbackRule)> = None;
@@ -209,9 +219,9 @@ pub(crate) fn select_vless_fallback<'a>(
             (None, _) => 0u8,
             _ => continue,
         };
-        let alpn_rank = match (&rule.alpn, alpn) {
-            (Some(want), Some(got)) if want == got => 1u8,
-            (None, _) => 0u8,
+        let alpn_rank = match &rule.alpn {
+            Some(want) if alpns.iter().any(|got| got == want) => 1u8,
+            None => 0u8,
             _ => continue,
         };
         let path_rank = match (&rule.path, path) {
@@ -225,7 +235,7 @@ pub(crate) fn select_vless_fallback<'a>(
         }
     }
 
-    best.map(|(_, rule)| (&rule.dest, rule.xver))
+    best.map(|(_, rule)| rule)
 }
 
 async fn copy_limited(
@@ -233,6 +243,7 @@ async fn copy_limited(
     writer: &mut (impl AsyncWrite + Unpin),
     limit: Option<RateLimit>,
     already_sent: u64,
+    activity: &crate::HalfCloseActivity,
 ) -> io::Result<u64> {
     let Some(limit) = limit.and_then(RateLimit::effective) else {
         let n = tokio::io::copy(reader, writer).await?;
@@ -256,6 +267,7 @@ async fn copy_limited(
             let _ = writer.shutdown().await;
             return Ok(copied);
         }
+        activity.touch();
 
         let prev_total = total;
         total = total.saturating_add(n as u64);
@@ -311,16 +323,86 @@ pub(crate) async fn relay(
         upstream.write_all(initial).await?;
         upstream.flush().await?;
     }
-    let (mut client_read, mut client_write) = tokio::io::split(client);
-    let (mut up_read, mut up_write) = tokio::io::split(upstream);
+    let activity = crate::HalfCloseActivity::new();
+    let (mut client_read, mut client_write) =
+        tokio::io::split(crate::ActivityIo::new(client, activity.clone()));
+    let (mut up_read, mut up_write) =
+        tokio::io::split(crate::ActivityIo::new(upstream, activity.clone()));
 
+    let up_activity = activity.clone();
+    let down_activity = activity.clone();
     let up = copy_limited(
         &mut client_read,
         &mut up_write,
         upload_limit,
         initial.len() as u64,
+        &up_activity,
     );
-    let down = copy_limited(&mut up_read, &mut client_write, download_limit, 0);
-    let _ = tokio::try_join!(up, down)?;
+    let down = copy_limited(
+        &mut up_read,
+        &mut client_write,
+        download_limit,
+        0,
+        &down_activity,
+    );
+    crate::join_half_close(up, down, activity).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(name: Option<&str>, alpn: Option<&str>, path: Option<&str>, dest: &str) -> FallbackRule {
+        FallbackRule {
+            name: name.map(str::to_owned),
+            alpn: alpn.map(str::to_owned),
+            path: path.map(str::to_owned),
+            dest: TargetAddr::Tcp(dest.to_owned()),
+            xver: 0,
+            rxcap: None,
+            txcap: None,
+        }
+    }
+
+    #[test]
+    fn wildcard_fallback_does_not_preempt_reality_default_target() {
+        let default = TargetAddr::Tcp("127.0.0.1:443".into());
+        let rules = vec![
+            rule(None, None, None, "127.0.0.1:8080"),
+            rule(Some("alt.example"), None, None, "127.0.0.1:8443"),
+        ];
+
+        let (unknown, _, _, _) =
+            select_tls_target(&rules, Some("probe.example"), true, &default, 2);
+        assert_eq!(unknown, &default);
+
+        let (matched, _, _, _) =
+            select_tls_target(&rules, Some("alt.example"), true, &default, 2);
+        assert_eq!(matched, &TargetAddr::Tcp("127.0.0.1:8443".into()));
+
+        let (plaintext, _, _, _) = select_tls_target(&rules, None, false, &default, 2);
+        assert_eq!(plaintext, &TargetAddr::Tcp("127.0.0.1:8080".into()));
+    }
+
+    #[test]
+    fn vless_fallback_matches_alpn_and_path_specificity() {
+        let rules = vec![
+            rule(None, None, None, "127.0.0.1:80"),
+            rule(None, Some("h2"), None, "127.0.0.1:8002"),
+            rule(Some("a.example"), Some("http/1.1"), Some("/ws"), "127.0.0.1:8003"),
+        ];
+        let matched = select_vless_fallback(
+            &rules,
+            Some("a.example"),
+            &["h2".into(), "http/1.1".into()],
+            b"GET /ws/chat HTTP/1.1\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(matched.dest, TargetAddr::Tcp("127.0.0.1:8003".into()));
+
+        let matched_h2 = select_vless_fallback(&rules, Some("other.example"), &["h2".into()], b"PRI * HTTP/2.0\r\n\r\n")
+            .unwrap();
+        assert_eq!(matched_h2.dest, TargetAddr::Tcp("127.0.0.1:8002".into()));
+    }
 }

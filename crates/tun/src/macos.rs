@@ -27,6 +27,10 @@ pub(crate) fn validate(config: &Config) -> Result<Vec<IpNet>> {
         "auto-redirect is supported only on Linux"
     );
     ensure!(
+        !config.auto_route_lan,
+        "enable-auto-route-lan is supported only on Linux"
+    );
+    ensure!(
         config.exclude_interface.is_empty()
             && config.exclude_uid.is_empty()
             && config.exclude_uid_range.is_empty(),
@@ -140,7 +144,16 @@ fn run_route(args: &[String]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-fn default_gateway(ipv6: bool) -> Result<Option<String>> {
+unsafe extern "C" {
+    fn if_nametoindex(ifname: *const std::ffi::c_char) -> u32;
+}
+
+struct DefaultRouteInfo {
+    gateway: Option<String>,
+    ifindex: Option<u32>,
+}
+
+fn default_route_info(ipv6: bool, exclude_ifname: &str) -> Result<DefaultRouteInfo> {
     let args: Vec<String> = if ipv6 {
         vec!["-n", "get", "-inet6", "default"]
     } else {
@@ -151,24 +164,47 @@ fn default_gateway(ipv6: bool) -> Result<Option<String>> {
     .collect();
     let output = Command::new("route").args(&args).output()?;
     if !output.status.success() {
-        return Ok(None);
+        return Ok(DefaultRouteInfo {
+            gateway: None,
+            ifindex: None,
+        });
     }
     let text = String::from_utf8_lossy(&output.stdout);
+    let mut gateway = None;
+    let mut ifindex = None;
     for line in text.lines() {
         let trimmed = line.trim();
-        if let Some(gw) = trimmed.strip_prefix("gateway:") {
+        if gateway.is_none()
+            && let Some(gw) = trimmed.strip_prefix("gateway:")
+        {
             let gw = gw.trim();
             if !gw.is_empty() {
-                return Ok(Some(gw.to_owned()));
+                gateway = Some(gw.to_owned());
+            }
+        }
+        if ifindex.is_none()
+            && let Some(iface) = trimmed.strip_prefix("interface:")
+        {
+            let iface = iface.trim();
+            if !iface.is_empty()
+                && iface != exclude_ifname
+                && let Ok(c_iface) = std::ffi::CString::new(iface)
+            {
+                // SAFETY: `c_iface` is a valid NUL-terminated C string.
+                let idx = unsafe { if_nametoindex(c_iface.as_ptr()) };
+                if idx != 0 {
+                    ifindex = Some(idx);
+                }
             }
         }
     }
-    Ok(None)
+    Ok(DefaultRouteInfo { gateway, ifindex })
 }
 
 #[derive(Default)]
 pub(crate) struct Routes {
     undo: Vec<Vec<String>>,
+    bound_outbound: bool,
 }
 
 impl Routes {
@@ -192,10 +228,26 @@ impl Routes {
             .map(|s| s.parse())
             .collect::<Result<Vec<_>, _>>()?;
 
+        let default_v4 = if has_v4 {
+            Some(default_route_info(false, ifname)?)
+        } else {
+            None
+        };
+        let default_v6 = if has_v6 {
+            Some(default_route_info(true, ifname)?)
+        } else {
+            None
+        };
+        calibox_transport::net::set_outbound_interface(
+            default_v4.as_ref().and_then(|d| d.ifindex),
+            default_v6.as_ref().and_then(|d| d.ifindex),
+        );
+        routes.bound_outbound = true;
+
         if has_v4 {
-            let gw = default_gateway(false)?;
+            let gw = default_v4.as_ref().and_then(|d| d.gateway.as_deref());
             for net in excluded.iter().filter(|n| n.addr().is_ipv4()) {
-                let Some(gw) = gw.as_deref() else {
+                let Some(gw) = gw else {
                     bail!("route-exclude-address {net} requires an existing IPv4 default gateway");
                 };
                 let cidr = net.to_string();
@@ -230,12 +282,26 @@ impl Routes {
                     ],
                 )?;
             }
+        } else if config.strict_route {
+            for split in ["0.0.0.0/1", "128.0.0.0/1"] {
+                routes.add(
+                    vec![
+                        "-n".into(),
+                        "add".into(),
+                        "-net".into(),
+                        split.into(),
+                        "127.0.0.1".into(),
+                        "-reject".into(),
+                    ],
+                    vec!["-n".into(), "delete".into(), "-net".into(), split.into()],
+                )?;
+            }
         }
 
         if has_v6 {
-            let gw = default_gateway(true)?;
+            let gw = default_v6.as_ref().and_then(|d| d.gateway.as_deref());
             for net in excluded.iter().filter(|n| n.addr().is_ipv6()) {
-                let Some(gw) = gw.as_deref() else {
+                let Some(gw) = gw else {
                     bail!("route-exclude-address {net} requires an existing IPv6 default gateway");
                 };
                 let cidr = net.to_string();
@@ -308,6 +374,9 @@ impl Routes {
 
 impl Drop for Routes {
     fn drop(&mut self) {
+        if self.bound_outbound {
+            calibox_transport::net::set_outbound_interface(None, None);
+        }
         for args in self.undo.iter().rev() {
             if let Err(error) = run_route(args) {
                 tracing::warn!(%error, "macOS TUN route cleanup failed");

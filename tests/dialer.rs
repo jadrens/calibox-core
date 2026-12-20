@@ -169,7 +169,7 @@ async fn exercise() -> Result<()> {
     )
     .await?;
     let hy = listen(
-        json!({"type":"hy2","name":"hy","cert":ca,"key":key,"password":secret}),
+        json!({"type":"hy2","name":"hy","tls":{"certs":[{"cert-file":ca,"key-file":key}]},"users":[{"auth":secret}]}),
         Arc::new(Echo),
     )
     .await?;
@@ -184,7 +184,7 @@ async fn exercise() -> Result<()> {
     let config = json!({
         "inbounds":[{"type":"socks5","name":"app","listen":addr}],
         "dns":{"enable":false},
-        "api":{"listen":api.addr,"secret":api.secret},
+        "api":{"enable":true,"listen":api.addr,"secret":api.secret},
         "outbounds":[
             {"name":"a","type":"socks5","server":"127.0.0.1","port":a},
             {"name":"b","type":"socks5","server":"127.0.0.1","port":b,"allowed-dialer-group":[]},
@@ -199,7 +199,7 @@ async fn exercise() -> Result<()> {
         "groups":[
             {"name":"pool","type":"dialer","proxies":["a","b"]},
             {"name":"others","type":"dialer","proxies":["edge","http"]},
-            {"name":"shown","type":"dialer","proxies":["a","b"],"hidden":false}
+            {"name":"shown","type":"dialer","proxies":["a","b"],"enable-hidden":false}
         ],
         "route":["DST-PORT,9001,edge","DST-PORT,9002,hy","DST-PORT,9003,ss","DST-PORT,9004,uot","DST-PORT,9005,local","DST-PORT,9006,https","MATCH,REJECT"]
     });

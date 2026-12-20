@@ -48,10 +48,112 @@ fn deserialize_id<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::
         .ok_or_else(|| de::Error::custom("expected a string or a non-negative integer id"))
 }
 
+fn parse_traffic_limit(input: &str) -> std::result::Result<u64, &'static str> {
+    let s = input.trim();
+    if s.is_empty() {
+        return Err("traffic-limit must not be empty");
+    }
+    if s.starts_with('-') {
+        return Err("traffic-limit must be positive");
+    }
+    let num_end = s
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(s.len());
+    let (num_part, unit_part) = s.split_at(num_end);
+    if num_part.is_empty() {
+        return Err("invalid traffic-limit number");
+    }
+    let (int_str, frac_str) = match num_part.split_once('.') {
+        Some((i, f)) => {
+            if i.is_empty() || f.is_empty() || f.contains('.') {
+                return Err("invalid traffic-limit decimal number");
+            }
+            (i, f.trim_end_matches('0'))
+        }
+        None => (num_part, ""),
+    };
+    let unit = unit_part.trim();
+    let mul: u128 = if unit.is_empty() || unit.eq_ignore_ascii_case("b") {
+        1
+    } else if unit.eq_ignore_ascii_case("kb") {
+        1_000
+    } else if unit.eq_ignore_ascii_case("mb") {
+        1_000_000
+    } else if unit.eq_ignore_ascii_case("gb") {
+        1_000_000_000
+    } else if unit.eq_ignore_ascii_case("tb") {
+        1_000_000_000_000
+    } else if unit.eq_ignore_ascii_case("pb") {
+        1_000_000_000_000_000
+    } else if unit.eq_ignore_ascii_case("k") || unit.eq_ignore_ascii_case("kib") {
+        1024
+    } else if unit.eq_ignore_ascii_case("m") || unit.eq_ignore_ascii_case("mib") {
+        1024u128.pow(2)
+    } else if unit.eq_ignore_ascii_case("g") || unit.eq_ignore_ascii_case("gib") {
+        1024u128.pow(3)
+    } else if unit.eq_ignore_ascii_case("t") || unit.eq_ignore_ascii_case("tib") {
+        1024u128.pow(4)
+    } else if unit.eq_ignore_ascii_case("p") || unit.eq_ignore_ascii_case("pib") {
+        1024u128.pow(5)
+    } else {
+        return Err("unknown traffic-limit unit");
+    };
+
+    let int_val: u128 = int_str
+        .parse()
+        .map_err(|_| "traffic-limit overflows u64")?;
+    let whole = int_val
+        .checked_mul(mul)
+        .ok_or("traffic-limit overflows u64")?;
+    let frac_bytes = if frac_str.is_empty() {
+        0u128
+    } else {
+        let truncated = &frac_str[..frac_str.len().min(18)];
+        let frac_val: u128 = truncated
+            .parse()
+            .map_err(|_| "invalid traffic-limit decimal number")?;
+        let scale = 10u128.pow(truncated.len() as u32);
+        (frac_val * mul + scale / 2) / scale
+    };
+    let total = whole
+        .checked_add(frac_bytes)
+        .ok_or("traffic-limit overflows u64")?;
+    if total == 0 {
+        return Err("traffic-limit must be positive");
+    }
+    u64::try_from(total).map_err(|_| "traffic-limit overflows u64")
+}
+
 fn deserialize_limit<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
-    let limit = std::num::NonZeroU64::deserialize(d)
-        .map_err(|_| de::Error::custom("traffic-limit must be a positive byte count"))?;
-    Ok(Some(limit.get()))
+    struct LimitVisitor;
+
+    impl<'de> de::Visitor<'de> for LimitVisitor {
+        type Value = u64;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a positive integer byte count or size string (e.g. 500MB, 1.5GiB)")
+        }
+
+        fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<u64, E> {
+            if v == 0 {
+                return Err(E::custom("traffic-limit must be positive"));
+            }
+            Ok(v)
+        }
+
+        fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<u64, E> {
+            if v <= 0 {
+                return Err(E::custom("traffic-limit must be positive"));
+            }
+            Ok(v as u64)
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<u64, E> {
+            parse_traffic_limit(v).map_err(E::custom)
+        }
+    }
+
+    d.deserialize_any(LimitVisitor).map(Some)
 }
 
 fn valid_label(s: &str) -> bool {
@@ -59,9 +161,10 @@ fn valid_label(s: &str) -> bool {
 }
 
 fn valid_short_id(s: &str) -> bool {
-    (2..=16).contains(&s.len())
-        && s.len().is_multiple_of(2)
-        && s.bytes().all(|b| b.is_ascii_hexdigit())
+    s.is_empty()
+        || ((2..=16).contains(&s.len())
+            && s.len().is_multiple_of(2)
+            && s.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 impl User {
@@ -172,7 +275,12 @@ impl<'a> Directory<'a> {
         let mut updates = Options::new();
         let mut names = Vec::new();
         let mut short_ids = Vec::new();
+        let mut has_missing_short_id = false;
         if let Some(reference) = single {
+            ensure!(
+                !inbound || protocol == Protocol::Shadowsocks,
+                "single-user reference on inbound is not supported; use users list"
+            );
             ensure!(
                 !options.contains_key("users"),
                 "user and users are mutually exclusive"
@@ -195,11 +303,11 @@ impl<'a> Directory<'a> {
                     .context("expected an object in users")?;
                 let Some(reference) = fields.remove("user") else {
                     names.push(None);
+                    has_missing_short_id = true;
                     continue;
                 };
                 ensure!(
-                    fields.keys().all(|key| protocol == Protocol::Vless
-                        && matches!(key.as_str(), "flow" | "security")),
+                    fields.keys().all(|key| protocol == Protocol::Vless && key == "transconf-override"),
                     "unexpected field or credential override at users[{index}]"
                 );
                 let user = self
@@ -209,13 +317,23 @@ impl<'a> Directory<'a> {
                     .write_auth(user, fields, true)
                     .with_context(|| format!("users[{index}]"))?;
                 names.push(Some(Arc::from(user.name.as_str())));
-                short_ids.extend(user.short_id.as_deref());
+                if let Some(id) = user.short_id.as_deref() {
+                    short_ids.push(id);
+                } else {
+                    has_missing_short_id = true;
+                }
             }
             protocol.check_identities(&expanded)?;
             updates.insert("users".into(), Value::Array(expanded));
         }
         if protocol == Protocol::Vless {
-            apply_short_ids(options, &mut updates, inbound, short_ids)?;
+            apply_short_ids(
+                options,
+                &mut updates,
+                inbound,
+                short_ids,
+                has_missing_short_id,
+            )?;
         }
         options.remove("user");
         options.extend(updates);
@@ -308,14 +426,44 @@ fn apply_short_ids(
     updates: &mut Options,
     inbound: bool,
     ids: Vec<&str>,
+    has_missing_short_id: bool,
 ) -> Result<()> {
+    ensure!(
+        !options.contains_key("short-id") && !options.contains_key("short-ids"),
+        "configure short-id/short-ids under transport.config"
+    );
+    let Some(raw_transport) = options.get("transport") else {
+        return Ok(());
+    };
+    let transport_type = raw_transport
+        .as_object()
+        .and_then(|t| t.get("type"))
+        .and_then(Value::as_str);
+    if matches!(
+        transport_type,
+        Some(kind) if !matches!(kind, "dirtls-reality-vision" | "reality-vision")
+    ) {
+        return Ok(());
+    }
+    let mut transport = raw_transport
+        .as_object()
+        .context("expected a transport object")?
+        .clone();
+    let mut trans_config = match transport.get("config") {
+        Some(value) => value
+            .as_object()
+            .context("expected a transport.config object")?
+            .clone(),
+        None => Options::new(),
+    };
+
     if !inbound {
         ensure!(
-            !options.contains_key("short-ids"),
-            "expected short-id on VLESS outbound"
+            !trans_config.contains_key("short-ids"),
+            "expected short-id under transport.config on VLESS outbound"
         );
         if let Some(id) = ids.first() {
-            if let Some(explicit) = options.get("short-id") {
+            if let Some(explicit) = trans_config.get("short-id") {
                 ensure!(
                     explicit
                         .as_str()
@@ -323,20 +471,30 @@ fn apply_short_ids(
                     "conflicting outbound short-id"
                 );
             } else {
-                updates.insert("short-id".into(), json!(id));
+                trans_config.insert("short-id".into(), json!(id));
+                transport.insert("config".into(), Value::Object(trans_config));
+                updates.insert("transport".into(), Value::Object(transport));
             }
         }
         return Ok(());
     }
     ensure!(
-        !options.contains_key("short-id"),
-        "expected short-ids on VLESS inbound"
+        !(trans_config.contains_key("short-id") && trans_config.contains_key("short-ids")),
+        "short-id and short-ids under transport.config are mutually exclusive"
     );
     if ids.is_empty() {
         return Ok(());
     }
     // Never extend an explicit allowlist, even an empty one.
-    if let Some(explicit) = options.get("short-ids") {
+    if let Some(explicit) = trans_config.get("short-id") {
+        let allowed = explicit.as_str().context("expected a short-id string")?;
+        for id in ids {
+            ensure!(
+                allowed.eq_ignore_ascii_case(id),
+                "user short-id outside node short-ids"
+            );
+        }
+    } else if let Some(explicit) = trans_config.get("short-ids") {
         let allowed = explicit.as_array().context("expected a short-ids array")?;
         for id in ids {
             ensure!(
@@ -348,11 +506,16 @@ fn apply_short_ids(
         }
     } else {
         let mut seen = HashSet::new();
-        let unique: Vec<_> = ids
+        let mut unique: Vec<_> = ids
             .into_iter()
             .filter(|id| seen.insert(id.to_ascii_lowercase()))
             .collect();
-        updates.insert("short-ids".into(), json!(unique));
+        if has_missing_short_id && seen.insert(String::new()) {
+            unique.push("");
+        }
+        trans_config.insert("short-ids".into(), json!(unique));
+        transport.insert("config".into(), Value::Object(trans_config));
+        updates.insert("transport".into(), Value::Object(transport));
     }
     Ok(())
 }
@@ -400,7 +563,9 @@ mod tests {
             json!({"id":true}),
             json!({"traffic-limit":0}),
             json!({"traffic-limit":-1}),
-            json!({"traffic-limit":"1"}),
+            json!({"traffic-limit":1.5}),
+            json!({"traffic-limit":""}),
+            json!({"traffic-limit":"1XB"}),
             json!({"unknown":"test-value"}),
             json!({"password":1234567}),
         ] {
@@ -429,10 +594,103 @@ mod tests {
             let error = Directory::new(&[record]).err().unwrap();
             assert!(!format!("{error:#}").contains("test-value"));
         }
-        for id in ["", "1", "gg", "000000000000000000"] {
+        for id in ["1", "gg", "000000000000000000"] {
             let record: User =
                 serde_json::from_value(json!({"name":"a","uuid":uuid(1),"short-id":id})).unwrap();
             assert!(Directory::new(&[record]).is_err());
+        }
+        let empty_short_id: User =
+            serde_json::from_value(json!({"name":"a","uuid":uuid(1),"short-id":""})).unwrap();
+        assert!(Directory::new(&[empty_short_id]).is_ok());
+    }
+
+    #[test]
+    fn traffic_limit_units() {
+        let parse = |val: Value| -> Result<Option<u64>, serde_json::Error> {
+            let user: User = serde_json::from_value(json!({
+                "name": "u",
+                "password": "p",
+                "traffic-limit": val,
+            }))?;
+            Ok(user.traffic_limit)
+        };
+
+        let valid: &[(Value, u64)] = &[
+            (json!(1), 1),
+            (json!(1073741824), 1_073_741_824),
+            (json!(u64::MAX), u64::MAX),
+            (json!("1"), 1),
+            (json!("1073741824"), 1_073_741_824),
+            (json!("  42  "), 42),
+            (json!("100B"), 100),
+            (json!("100 b"), 100),
+            (json!("1KB"), 1_000),
+            (json!("500 MB"), 500_000_000),
+            (json!("2gb"), 2_000_000_000),
+            (json!("3TB"), 3_000_000_000_000),
+            (json!("1PB"), 1_000_000_000_000_000),
+            (json!("1K"), 1024),
+            (json!("1KiB"), 1024),
+            (json!("10kib"), 10 * 1024),
+            (json!("2M"), 2 * 1024 * 1024),
+            (json!("2MiB"), 2 * 1024 * 1024),
+            (json!("1G"), 1024u64.pow(3)),
+            (json!("1GiB"), 1024u64.pow(3)),
+            (json!("1.5GiB"), 1_610_612_736),
+            (json!(" 1.5  gib "), 1_610_612_736),
+            (json!("1.5 GB"), 1_500_000_000),
+            (json!("0.5KB"), 500),
+            (json!("2T"), 2 * 1024u64.pow(4)),
+            (json!("2.5TiB"), 2_748_779_069_440),
+            (json!("1P"), 1024u64.pow(5)),
+            (json!("1PiB"), 1024u64.pow(5)),
+            (json!(u64::MAX.to_string()), u64::MAX),
+        ];
+        for (input, expected) in valid {
+            assert_eq!(
+                parse(input.clone()).unwrap_or_else(|e| panic!("failed for {input}: {e}")),
+                Some(*expected),
+                "input={input}"
+            );
+        }
+
+        // Omitted field yields None
+        let omitted: User = serde_json::from_value(json!({"name": "u", "password": "p"})).unwrap();
+        assert_eq!(omitted.traffic_limit, None);
+
+        let invalid = [
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!(true),
+            json!(null),
+            json!(""),
+            json!("   "),
+            json!("0"),
+            json!("0B"),
+            json!("0GB"),
+            json!("0.0GiB"),
+            json!("0.1B"),
+            json!("-1"),
+            json!("-5MB"),
+            json!("NaN"),
+            json!("inf"),
+            json!("Infinity"),
+            json!("1e5"),
+            json!(".5GB"),
+            json!("1.GB"),
+            json!("1.2.3GB"),
+            json!("10XB"),
+            json!("10 Ki B"),
+            json!("GB"),
+            json!("20000PiB"),
+            json!("18446744073709551616"),
+        ];
+        for input in invalid {
+            assert!(
+                parse(input.clone()).is_err(),
+                "expected error for invalid traffic-limit {input}"
+            );
         }
     }
 
@@ -453,34 +711,41 @@ mod tests {
     fn single_user_mappings_and_selectors() -> Result<()> {
         let records = users();
         let dir = Directory::new(&records)?;
-        for inbound in [true, false] {
-            for kind in ["http", "https", "socks5", "ss", "ss2022", "hy2", "vless"] {
-                for reference in [
-                    json!("a"),
-                    json!({"name":"a"}),
-                    json!({"id":7}),
-                    json!({"id":"7"}),
-                ] {
-                    let mut node = json!({"user":reference,"port":1000});
-                    let names = dir.expand(kind, node.as_object_mut().unwrap(), inbound)?;
-                    if inbound {
-                        assert_eq!(names, [Some(Arc::from("a"))]);
-                    } else {
-                        assert!(names.is_empty());
+        for kind in ["http", "https", "socks5", "ss", "ss2022", "hy2", "vless"] {
+            for reference in [
+                json!("a"),
+                json!({"name":"a"}),
+                json!({"id":7}),
+                json!({"id":"7"}),
+            ] {
+                let mut node = json!({"user":reference,"port":1000});
+                let names = dir.expand(kind, node.as_object_mut().unwrap(), false)?;
+                assert!(names.is_empty());
+                let expected = match kind {
+                    "http" | "https" | "socks5" => {
+                        json!({"auth":{"username":"login","password":"test-short"},"port":1000})
                     }
-                    let expected = match kind {
-                        "http" | "https" | "socks5" => {
-                            json!({"auth":{"username":"login","password":"test-short"},"port":1000})
-                        }
-                        "vless" if inbound => {
-                            json!({"uuid":uuid(10),"short-ids":["aB"],"port":1000})
-                        }
-                        "vless" => json!({"uuid":uuid(10),"short-id":"aB","port":1000}),
-                        _ => json!({"password":"test-long","port":1000}),
-                    };
-                    assert!(node == expected);
-                }
+                    "vless" => json!({"uuid":uuid(10),"port":1000}),
+                    _ => json!({"password":"test-long","port":1000}),
+                };
+                assert!(node == expected);
             }
+        }
+        for kind in ["ss", "ss2022"] {
+            for reference in [
+                json!("a"),
+                json!({"name":"a"}),
+                json!({"id":7}),
+                json!({"id":"7"}),
+            ] {
+                let mut node = json!({"user":reference,"port":1000});
+                let names = dir.expand(kind, node.as_object_mut().unwrap(), true)?;
+                assert_eq!(names, [Some(Arc::from("a"))]);
+                assert!(node == json!({"password":"test-long","port":1000}));
+            }
+        }
+        for kind in ["http", "https", "socks5", "mixed", "hy2", "vless"] {
+            rejected(&dir, kind, true, json!({"user":"a","port":1000}));
         }
         Ok(())
     }
@@ -489,7 +754,7 @@ mod tests {
     fn mixed_inbound_order_and_password_fallback() -> Result<()> {
         let records = users();
         let dir = Directory::new(&records)?;
-        for kind in ["http", "https", "socks5", "hy2"] {
+        for kind in ["http", "https", "socks5", "mixed", "hy2"] {
             let inline = if kind == "hy2" {
                 json!({"auth":"test-inline"})
             } else {
@@ -514,8 +779,10 @@ mod tests {
         let records = users();
         let dir = Directory::new(&records)?;
         let inline = json!({"uuid":uuid(14),"flow":"custom"});
-        let mut node = json!({"users":[inline,{"user":"b","security":"none"},{"user":"a","flow":"custom"},
-            {"user":"d"},{"user":"e"}],"transport":{"key":1}});
+        let mut node = json!({
+            "users":[inline,{"user":"b","transconf-override":{"flow":"xtls-rprx-vision","vision-seed":{"packets":1}}},{"user":"a","transconf-override":{"flow":"custom"}},{"user":"d"},{"user":"e"}],
+            "transport":{"type":"dirtls-reality-vision"}
+        });
         let names = dir.expand("vless", node.as_object_mut().unwrap(), true)?;
         assert_eq!(
             names,
@@ -528,12 +795,34 @@ mod tests {
             ]
         );
         assert!(
-            node == json!({"users":[inline,{"uuid":uuid(11),"security":"none"},{"uuid":uuid(10),"flow":"custom"},
-            {"uuid":uuid(12)},{"uuid":uuid(13)}],"short-ids":["01","aB"],"transport":{"key":1}})
+            node == json!({
+                "users":[inline,{"uuid":uuid(11),"transconf-override":{"flow":"xtls-rprx-vision","vision-seed":{"packets":1}}},{"uuid":uuid(10),"transconf-override":{"flow":"custom"}},{"uuid":uuid(12)},{"uuid":uuid(13)}],
+                "transport":{"type":"dirtls-reality-vision","config":{"short-ids":["01","aB",""]}}
+            })
         );
-        let mut no_id = json!({"user":"e"});
+        let mut all_explicit = json!({
+            "users":[{"user":"b"},{"user":"a"},{"user":"d"}],
+            "transport":{"type":"dirtls-reality-vision"}
+        });
+        dir.expand("vless", all_explicit.as_object_mut().unwrap(), true)?;
+        assert_eq!(
+            all_explicit["transport"]["config"]["short-ids"],
+            json!(["01", "aB"])
+        );
+        let mut singular_inbound = json!({
+            "users":[{"user":"a"}],
+            "transport":{"type":"dirtls-reality-vision","config":{"short-id":"AB"}}
+        });
+        dir.expand("vless", singular_inbound.as_object_mut().unwrap(), true)?;
+        assert_eq!(singular_inbound["transport"]["config"]["short-id"], json!("AB"));
+        let mut no_id = json!({"users":[{"user":"e"}]});
         dir.expand("vless", no_id.as_object_mut().unwrap(), true)?;
-        assert!(no_id == json!({"uuid":uuid(13)}));
+        assert!(no_id == json!({"users":[{"uuid":uuid(13)}]}));
+
+        let mut out_node = json!({"user":"a","transport":{"type":"dirtls-reality-vision","config":{"server-name":"cover.example"}}});
+        dir.expand("vless", out_node.as_object_mut().unwrap(), false)?;
+        assert_eq!(out_node["transport"]["config"]["short-id"], json!("aB"));
+        assert_eq!(out_node["transport"]["config"]["server-name"], json!("cover.example"));
         Ok(())
     }
 
@@ -541,25 +830,74 @@ mod tests {
     fn vless_preserves_node_policy() -> Result<()> {
         let records = users();
         let dir = Directory::new(&records)?;
-        let mut node = json!({"users":[{"user":"a"},{"user":"b"}],"short-ids":["01","AB","ff"]});
+        let mut node = json!({
+            "users":[{"user":"a"},{"user":"b"}],
+            "transport":{"type":"dirtls-reality-vision","config":{"short-ids":["01","AB","ff"]}}
+        });
         dir.expand("vless", node.as_object_mut().unwrap(), true)?;
-        assert!(node["short-ids"] == json!(["01", "AB", "ff"]));
+        assert!(node["transport"]["config"]["short-ids"] == json!(["01", "AB", "ff"]));
         for ids in [json!([]), json!(["ab"]), json!(null), json!("ab")] {
             rejected(
                 &dir,
                 "vless",
                 true,
-                json!({"users":[{"user":"a"},{"user":"b"}],"short-ids":ids}),
+                json!({"users":[{"user":"a"},{"user":"b"}],"transport":{"config":{"short-ids":ids}}}),
             );
         }
         rejected(&dir, "vless", false, json!({"user":"a","short-id":"ff"}));
+        rejected(&dir, "vless", false, json!({"user":"a","transport":{"config":{"short-id":"ff"}}}));
         rejected(&dir, "vless", true, json!({"user":"a","short-id":"ff"}));
+        rejected(
+            &dir,
+            "vless",
+            true,
+            json!({"users":[{"user":"a"}],"short-id":"ff"}),
+        );
+        rejected(
+            &dir,
+            "vless",
+            true,
+            json!({"users":[{"user":"a"}],"short-ids":["aB"]}),
+        );
+        rejected(
+            &dir,
+            "vless",
+            true,
+            json!({"users":[{"user":"a"}],"transport":{"config":{"short-id":"ff"}}}),
+        );
         rejected(
             &dir,
             "vless",
             true,
             json!({"users":[{"user":"a","short-id":"ff"}]}),
         );
+        rejected(
+            &dir,
+            "vless",
+            true,
+            json!({"users":[{"user":"a","security":{"type":"dirtls-reality-vision"}}]}),
+        );
+        rejected(
+            &dir,
+            "vless",
+            true,
+            json!({"users":[{"user":"a","security-override":{"vision-seed":{"packets":1}}}]}),
+        );
+        rejected(
+            &dir,
+            "vless",
+            true,
+            json!({"users":[{"user":"a","flow":"xtls-rprx-vision"}]}),
+        );
+        for kind in ["ws", "wss", "tls", "tcp"] {
+            let mut outbound = json!({"user": "a", "transport": {"type": kind}});
+            dir.expand("vless", outbound.as_object_mut().unwrap(), false)?;
+            assert!(outbound["transport"].get("config").is_none());
+
+            let mut inbound = json!({"users": [{"user": "a"}], "transport": {"type": kind}});
+            dir.expand("vless", inbound.as_object_mut().unwrap(), true)?;
+            assert!(inbound["transport"].get("config").is_none());
+        }
         Ok(())
     }
 
@@ -577,7 +915,8 @@ mod tests {
             json!({"name":"a","id":7}),
             json!({"name":"a","extra":true}),
         ] {
-            rejected(&dir, "http", true, json!({"user":reference}));
+            rejected(&dir, "http", false, json!({"user":reference}));
+            rejected(&dir, "http", true, json!({"users":[{"user":reference}]}));
         }
         for node in [
             json!({"user":"a","users":[]}),
@@ -599,10 +938,12 @@ mod tests {
             json!({"users":[{"user":"a"},{"uuid":uuid(10).to_uppercase()}]}),
         );
         rejected(&dir, "vless", false, json!({"user":"a","uuid":uuid(11)}));
-        rejected(&dir, "http", true, json!({"user":"a","auth":{}}));
-        rejected(&dir, "http", true, json!({"user":"d"}));
+        rejected(&dir, "http", false, json!({"user":"a","auth":{}}));
+        rejected(&dir, "http", true, json!({"users":[{"user":"a"}],"auth":{}}));
+        rejected(&dir, "http", false, json!({"user":"d"}));
+        rejected(&dir, "http", true, json!({"users":[{"user":"d"}]}));
         rejected(&dir, "vless", false, json!({"user":"c"}));
-        rejected(&dir, "other", true, json!({"user":"a"}));
+        rejected(&dir, "other", false, json!({"user":"a"}));
         rejected(&dir, "http", false, json!({"users":[{"user":"a"}]}));
         for kind in ["ss", "ss2022", "hy2"] {
             rejected(&dir, kind, false, json!({"user":"c"}));
@@ -620,7 +961,7 @@ mod tests {
             ("hy2", json!({"users":[{"auth":"test-inline"}]})),
             (
                 "http",
-                json!({"auth":{"username":"local","password":"test-inline"}}),
+                json!({"users":[{"username":"local","password":"test-inline"}]}),
             ),
             ("other", json!({"custom":true})),
         ] {
@@ -631,6 +972,37 @@ mod tests {
             );
             assert!(node == before);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn reality_vision_expands_user_short_ids() -> Result<()> {
+        let records = users();
+        let dir = Directory::new(&records)?;
+
+        let mut out = json!({
+            "user": "a",
+            "transport": {
+                "type": "reality-vision",
+                "config": { "public-key": "k", "server-name": "cover.example" }
+            }
+        });
+        dir.expand("vless", out.as_object_mut().unwrap(), false)?;
+        assert_eq!(out["uuid"], json!(uuid(10)));
+        assert_eq!(out["transport"]["config"]["short-id"], json!("aB"));
+
+        let mut inb = json!({
+            "users": [{"user": "a"}, {"user": "b"}, {"user": "e"}],
+            "transport": {
+                "type": "reality-vision",
+                "config": { "private-key": "k", "server-name": "cover.example", "target": "127.0.0.1:443" }
+            }
+        });
+        dir.expand("vless", inb.as_object_mut().unwrap(), true)?;
+        assert_eq!(
+            inb["transport"]["config"]["short-ids"],
+            json!(["aB", "01", ""])
+        );
         Ok(())
     }
 }

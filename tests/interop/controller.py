@@ -164,17 +164,17 @@ def check(origin, directory):
     config = {
         'config': {
             'data-dir': str(directory),
-            'updates': {path[1:]: {'url': base + path, 'sha256': hashlib.sha256(data).hexdigest()}
-                        for path, data in origin.files.items()},
+            'updates': {path[1:]: {'url': base + path}
+                        for path in origin.files},
         },
         'api': {
-            'listen': f'{LOCAL}:{controller}', 'secret': secret,
+            'enable': True, 'listen': f'{LOCAL}:{controller}', 'secret': secret,
         },
         'users': [{'name': 'alice', 'id': 7, 'short-password': password, 'traffic-limit': 12}],
         'inbounds': [
             {'name': 's', 'listen': f'{LOCAL}:{socks}', 'type': 'socks5',
              'users': [{'username': 'local', 'password': secrets.token_hex(8)}, {'user': {'id': 7}}]},
-            {'name': 'h', 'listen': f'{LOCAL}:{http_port}', 'type': 'http', 'user': 'alice'},
+            {'name': 'h', 'listen': f'{LOCAL}:{http_port}', 'type': 'http', 'users': [{'user': 'alice'}]},
             {'name': 'anonymous', 'listen': f'{LOCAL}:{entry}', 'type': 'http'},
         ],
         'dns': {'listen': f'{LOCAL}:{dns}', 'fake-ip-filter': ['+.lan', 'LOCALHOST.'],
@@ -261,10 +261,10 @@ def check(origin, directory):
         assert (directory / 'ui/index.html').read_text() == 'example'
         assert (directory / 'geoip.dat').read_bytes() == b'ip'
         assert (directory / 'geosite.dat').read_bytes() == b'site'
-        origin.files['/geosite'] = b'invalid'
+        origin.files['/geosite'] = b''
         api('/upgrade/geo', 'POST', status=500)
         assert (directory / 'geosite.dat').read_bytes() == b'site'
-        print('Verified UI and paired Geo updates, digest mismatch rollback OK')
+        print('Verified UI and paired Geo updates, download failure rollback OK')
 
     with launch(config):
         assert api('/proxies/GLOBAL')['now'] == 'outer'

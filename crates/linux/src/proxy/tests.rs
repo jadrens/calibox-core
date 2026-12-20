@@ -146,3 +146,42 @@ fn detects_silent_write_failure_and_rolls_back() {
     assert!(fake.apply("socks5", "[::1]:8000").is_err());
     assert_eq!(fake.snapshot(), original);
 }
+
+#[test]
+fn gvariant_and_keyfile_ini_roundtrip_without_external_commands() {
+    for raw in ["'none'", "'manual'", "'127.0.0.1'", "''", r#""old'host""#] {
+        let gv = encode_gvariant_v(ValueKind::Str, raw).unwrap();
+        assert_eq!(decode_gvariant_v(&gv).unwrap(), raw);
+    }
+    for raw in ["true", "false"] {
+        let gv = encode_gvariant_v(ValueKind::Bool, raw).unwrap();
+        assert_eq!(decode_gvariant_v(&gv).unwrap(), raw);
+    }
+    for raw in ["0", "1080", "8080"] {
+        let gv = encode_gvariant_v(ValueKind::Int32, raw).unwrap();
+        assert_eq!(decode_gvariant_v(&gv).unwrap(), raw);
+    }
+
+    let mode_spec = lookup_key_spec(ROOT, "mode").unwrap();
+    let host_spec = lookup_key_spec(HTTP, "host").unwrap();
+    let port_spec = lookup_key_spec(HTTP, "port").unwrap();
+
+    assert_eq!(keyfile_get_from_str("", &mode_spec), "'none'");
+    assert_eq!(keyfile_get_from_str("", &port_spec), "8080");
+
+    let mut ini = String::new();
+    ini = keyfile_update_str(&ini, &mode_spec, "'manual'");
+    ini = keyfile_update_str(&ini, &host_spec, "'127.0.0.1'");
+    ini = keyfile_update_str(&ini, &port_spec, "8000");
+    assert_eq!(keyfile_get_from_str(&ini, &mode_spec), "'manual'");
+    assert_eq!(keyfile_get_from_str(&ini, &host_spec), "'127.0.0.1'");
+    assert_eq!(keyfile_get_from_str(&ini, &port_spec), "8000");
+
+    ini = keyfile_update_str(&ini, &mode_spec, "'none'");
+    assert_eq!(keyfile_get_from_str(&ini, &mode_spec), "'none'");
+
+    // Verify GVDB DJB hash matches upstream dconf-service reference hashes.
+    assert_eq!(gvdb_djb_hash(b"/system/proxy/mode"), 0xefbc_315e);
+    assert_eq!(gvdb_djb_hash(b"/system/proxy/http/port"), 0x9101_0bed);
+    assert_eq!(gvdb_djb_hash(b"/system/proxy/http/host"), 0x90fc_a906);
+}

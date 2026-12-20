@@ -97,18 +97,8 @@ fn make_server_and_outbound(
     target: String,
     xver: u8,
     fallbacks: Vec<Fallback>,
-    limit_upload: Option<LimitFallback>,
-    limit_download: Option<LimitFallback>,
 ) -> Result<(Outbound, Server, [u8; 32])> {
-    sample_with_fallback(
-        port,
-        &target,
-        xver,
-        fallbacks,
-        limit_upload,
-        limit_download,
-        None,
-    )
+    sample_with_fallback(port, &target, xver, fallbacks, None)
 }
 
 #[tokio::test]
@@ -145,8 +135,6 @@ async fn unauthorized_tls_and_plaintext_fallback_with_xver_v1() -> Result<()> {
         target_addr.to_string(),
         1,
         Vec::new(),
-        None,
-        None,
     )?;
     let server_task =
         tokio::spawn(server.serve(server_listener, "vless-in".into(), Arc::new(EchoHandler)));
@@ -221,9 +209,9 @@ async fn wrong_short_id_falls_back_with_xver_v2_and_sni_fallback_override() -> R
             path: None,
             dest: special_addr.to_string(),
             xver: 0,
+            rxcap: None,
+            txcap: None,
         }],
-        None,
-        None,
     )?;
     let server_task =
         tokio::spawn(server.serve(server_listener, "vless-in".into(), Arc::new(EchoHandler)));
@@ -235,6 +223,7 @@ async fn wrong_short_id_falls_back_with_xver_v2_and_sni_fallback_override() -> R
         short_id: [0xde, 0xad, 0, 0, 0, 0, 0, 0],
         cipher_suites: vec![],
         mldsa65_verify: None,
+        client_version: calibox_reality::DEFAULT_CLIENT_VERSION,
     })?;
     let mut bad_hello = Vec::new();
     bad_client.write_tls(&mut bad_hello)?;
@@ -292,8 +281,6 @@ async fn authorized_reality_borrows_target_with_xver_v1() -> Result<()> {
         target_addr.to_string(),
         1,
         Vec::new(),
-        None,
-        None,
     )?;
     let server_task =
         tokio::spawn(server.serve(server_listener, "vless-in".into(), Arc::new(EchoHandler)));
@@ -341,13 +328,19 @@ async fn fallback_download_rate_limit_throttles_after_bytes() -> Result<()> {
         server_addr.port(),
         target_addr.to_string(),
         0,
-        Vec::new(),
-        None,
-        Some(LimitFallback {
-            after_bytes: 4096,
-            bytes_per_sec: 40_000,
-            burst_bytes_per_sec: 4096,
-        }),
+        vec![Fallback {
+            name: None,
+            alpn: None,
+            path: None,
+            dest: target_addr.to_string(),
+            xver: 0,
+            rxcap: None,
+            txcap: Some(LimitFallback {
+                after: 4096,
+                rate: 40_000,
+                burst_rate: 4096,
+            }),
+        }],
     )?;
     let server_task =
         tokio::spawn(server.serve(server_listener, "vless-in".into(), Arc::new(EchoHandler)));
@@ -399,8 +392,6 @@ async fn reality_caches_target_template_across_connections() -> Result<()> {
         target_addr.to_string(),
         0,
         Vec::new(),
-        None,
-        None,
     )?;
     let server_task =
         tokio::spawn(server.serve(server_listener, "vless-in".into(), Arc::new(EchoHandler)));
@@ -461,8 +452,6 @@ async fn reality_succeeds_when_target_returns_hrr_or_is_unreachable() -> Result<
         hrr_addr.to_string(),
         0,
         Vec::new(),
-        None,
-        None,
     )?;
     let server_task =
         tokio::spawn(server.serve(server_listener, "vless-in".into(), Arc::new(EchoHandler)));
@@ -496,8 +485,6 @@ async fn reality_succeeds_when_target_returns_hrr_or_is_unreachable() -> Result<
         closed_addr.to_string(),
         0,
         Vec::new(),
-        None,
-        None,
     )?;
     let server_task =
         tokio::spawn(server.serve(server_listener, "vless-in".into(), Arc::new(EchoHandler)));
@@ -559,14 +546,12 @@ async fn reality_target_probe_collects_multiple_separate_encrypted_records() -> 
         target_addr.to_string(),
         0,
         Vec::new(),
-        None,
-        None,
     )?;
 
     let local_addr: std::net::SocketAddr = "127.0.0.1:443".parse()?;
     let source_addr: std::net::SocketAddr = "127.0.0.1:50000".parse()?;
     let probed = server
-        .probe_target_template("cover.example", source_addr, local_addr)
+        .probe_target_template_for_test("cover.example", source_addr, local_addr)
         .await?;
     target_task.await??;
     assert_eq!(probed.len(), 6);
@@ -601,8 +586,6 @@ async fn reality_target_probe_collects_multiple_separate_encrypted_records() -> 
         target_addr2.to_string(),
         0,
         Vec::new(),
-        None,
-        None,
     )?;
     let server_task2 =
         tokio::spawn(server2.serve(server_listener2, "vless-in".into(), Arc::new(EchoHandler)));
@@ -680,8 +663,6 @@ async fn fragmented_reality_client_hello_authenticates() -> Result<()> {
         target_addr.to_string(),
         0,
         Vec::new(),
-        None,
-        None,
     )?;
     let server_task =
         tokio::spawn(server.serve(server_listener, "vless-in".into(), Arc::new(EchoHandler)));
@@ -759,9 +740,9 @@ async fn fragmented_unauthorized_client_hello_preserves_raw_and_matches_sni_fall
             path: None,
             dest: special_addr.to_string(),
             xver: 0,
+            rxcap: None,
+            txcap: None,
         }],
-        None,
-        None,
     )?;
     let server_task =
         tokio::spawn(server.serve(server_listener, "vless-in".into(), Arc::new(EchoHandler)));

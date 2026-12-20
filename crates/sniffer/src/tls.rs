@@ -101,6 +101,8 @@ pub fn parse_tls_record(buf: &[u8]) -> TlsParse {
 }
 
 /// Parse a raw TLS Handshake message (starting with 0x01 ClientHello + 3-byte length) for SNI.
+/// Supports partial ClientHello buffers by returning `TlsParse::Domain` as soon as the
+/// `server_name` extension is complete, or `TlsParse::NeedMore` when truncated before `extensions_end`.
 /// Used by both TLS-over-TCP and QUIC Initial CRYPTO frames.
 pub fn parse_client_hello_handshake(buf: &[u8]) -> TlsParse {
     if buf.is_empty() {
@@ -116,62 +118,81 @@ pub fn parse_client_hello_handshake(buf: &[u8]) -> TlsParse {
     if hs_len == 0 || hs_len > MAX_CLIENT_HELLO_LEN {
         return TlsParse::NotMatched;
     }
-    if buf.len() < 4 + hs_len {
-        return TlsParse::NeedMore;
-    }
-    let body = &buf[4..4 + hs_len];
-    match extract_sni(body) {
-        Some(domain) => TlsParse::Domain(domain),
-        None => TlsParse::NotMatched,
-    }
+    let complete = buf.len() >= 4 + hs_len;
+    let body = &buf[4..buf.len().min(4 + hs_len)];
+    extract_sni(body, hs_len, complete)
 }
 
-fn extract_sni(body: &[u8]) -> Option<String> {
+fn extract_sni(body: &[u8], expected_len: usize, complete: bool) -> TlsParse {
+    let missing = || {
+        if complete {
+            TlsParse::NotMatched
+        } else {
+            TlsParse::NeedMore
+        }
+    };
+
     // legacy_version (2) + random (32) = 34 bytes
     let mut pos = 34;
     if body.len() < pos + 1 {
-        return None;
+        return missing();
     }
     // legacy_session_id
     let session_id_len = body[pos] as usize;
     pos += 1 + session_id_len;
     if body.len() < pos + 2 {
-        return None;
+        return missing();
     }
     // cipher_suites
     let cipher_suites_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
     pos += 2 + cipher_suites_len;
     if body.len() < pos + 1 {
-        return None;
+        return missing();
     }
     // legacy_compression_methods
     let comp_len = body[pos] as usize;
     pos += 1 + comp_len;
     if body.len() < pos + 2 {
-        return None;
+        return missing();
     }
     // extensions
     let ext_total_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
     pos += 2;
-    let ext_end = pos.checked_add(ext_total_len)?;
-    if ext_end > body.len() {
-        return None;
+    let Some(ext_end) = pos.checked_add(ext_total_len) else {
+        return TlsParse::NotMatched;
+    };
+    if ext_end > expected_len {
+        return TlsParse::NotMatched;
     }
 
-    while pos + 4 <= ext_end {
+    while pos < ext_end {
+        if pos + 4 > ext_end {
+            return TlsParse::NotMatched;
+        }
+        if pos + 4 > body.len() {
+            return missing();
+        }
         let ext_type = u16::from_be_bytes([body[pos], body[pos + 1]]);
         let ext_len = u16::from_be_bytes([body[pos + 2], body[pos + 3]]) as usize;
         pos += 4;
-        let data_end = pos.checked_add(ext_len)?;
+        let Some(data_end) = pos.checked_add(ext_len) else {
+            return TlsParse::NotMatched;
+        };
         if data_end > ext_end {
-            return None;
+            return TlsParse::NotMatched;
+        }
+        if data_end > body.len() {
+            return missing();
         }
         if ext_type == EXT_SERVER_NAME {
-            return parse_sni_extension(&body[pos..data_end]);
+            return match parse_sni_extension(&body[pos..data_end]) {
+                Some(domain) => TlsParse::Domain(domain),
+                None => TlsParse::NotMatched,
+            };
         }
         pos = data_end;
     }
-    None
+    TlsParse::NotMatched
 }
 
 fn parse_sni_extension(data: &[u8]) -> Option<String> {

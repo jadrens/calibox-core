@@ -425,14 +425,27 @@ struct Pollers(Vec<Pin<Box<dyn UdpPoller>>>);
 
 impl UdpPoller for Pollers {
     fn poll_writable(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
-        let mut ready = Poll::Ready(Ok(()));
+        let mut any_ready = false;
+        let mut any_pending = false;
+        let mut first_err = None;
         for poller in &mut self.0 {
             match poller.as_mut().poll_writable(cx) {
-                Poll::Ready(Ok(())) => {}
-                other => ready = other,
+                Poll::Ready(Ok(())) => any_ready = true,
+                Poll::Pending => any_pending = true,
+                Poll::Ready(Err(err)) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
             }
         }
-        ready
+        if any_ready {
+            Poll::Ready(Ok(()))
+        } else if any_pending {
+            Poll::Pending
+        } else {
+            Poll::Ready(Err(first_err.unwrap_or_else(|| io::Error::other("no hop sockets"))))
+        }
     }
 }
 
@@ -463,11 +476,15 @@ impl AsyncUdpSocket for Listener {
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
         let start = self.next.load(Ordering::Relaxed);
+        let mut last_err = None;
+        let mut any_pending = false;
         // Every pending socket keeps the waker, so none is starved.
         for offset in 0..self.sockets.len() {
             let index = (start + offset) % self.sockets.len();
             match self.sockets[index].poll_recv(cx, bufs, meta) {
-                Poll::Pending => {}
+                Poll::Pending => {
+                    any_pending = true;
+                }
                 Poll::Ready(Ok(count)) => {
                     self.next.store(index + 1, Ordering::Relaxed);
                     let now = Instant::now();
@@ -477,8 +494,18 @@ impl AsyncUdpSocket for Listener {
                     }
                     return Poll::Ready(Ok(count));
                 }
-                error => return error,
+                Poll::Ready(Err(err)) => {
+                    self.next.store(index + 1, Ordering::Relaxed);
+                    if last_err.is_none() {
+                        last_err = Some(err);
+                    }
+                }
             }
+        }
+        if !any_pending
+            && let Some(err) = last_err
+        {
+            return Poll::Ready(Err(err));
         }
         Poll::Pending
     }
@@ -647,5 +674,84 @@ mod tests {
         table.record(peer(7), 7, t_exp);
         assert_eq!(table.entries.len(), 1);
         assert_eq!(table.get(&peer(7), t_exp), Some(7));
+    }
+
+    #[test]
+    fn listener_poll_recv_returns_error_when_all_sockets_fail_and_pending_when_any_waits() {
+        #[derive(Debug)]
+        struct ErrSocket;
+
+        #[derive(Debug)]
+        struct PendingSocket;
+
+        #[derive(Debug)]
+        struct StubPoller;
+
+        impl UdpPoller for StubPoller {
+            fn poll_writable(self: Pin<&mut Self>, _cx: &mut Context) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncUdpSocket for ErrSocket {
+            fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+                Box::pin(StubPoller)
+            }
+            fn try_send(&self, _transmit: &Transmit) -> io::Result<()> {
+                Ok(())
+            }
+            fn poll_recv(
+                &self,
+                _cx: &mut Context,
+                _bufs: &mut [IoSliceMut<'_>],
+                _meta: &mut [RecvMeta],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Err(io::Error::other("socket failed")))
+            }
+            fn local_addr(&self) -> io::Result<SocketAddr> {
+                Ok(([127, 0, 0, 1], 1).into())
+            }
+        }
+
+        impl AsyncUdpSocket for PendingSocket {
+            fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+                Box::pin(StubPoller)
+            }
+            fn try_send(&self, _transmit: &Transmit) -> io::Result<()> {
+                Ok(())
+            }
+            fn poll_recv(
+                &self,
+                _cx: &mut Context,
+                _bufs: &mut [IoSliceMut<'_>],
+                _meta: &mut [RecvMeta],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Pending
+            }
+            fn local_addr(&self) -> io::Result<SocketAddr> {
+                Ok(([127, 0, 0, 1], 2).into())
+            }
+        }
+
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut buf = [0u8; 64];
+        let mut meta = [RecvMeta::default()];
+
+        // Both sockets failing must return Ready(Err) rather than Pending without a waker.
+        let all_err = Listener::new(vec![Arc::new(ErrSocket), Arc::new(ErrSocket)]);
+        {
+            let mut slices = [IoSliceMut::new(&mut buf)];
+            let poll = all_err.poll_recv(&mut cx, &mut slices, &mut meta);
+            assert!(matches!(poll, Poll::Ready(Err(_))), "got {poll:?}");
+        }
+
+        // One failing + one pending must return Pending (with PendingSocket holding the waker).
+        let mixed = Listener::new(vec![Arc::new(ErrSocket), Arc::new(PendingSocket)]);
+        {
+            let mut slices = [IoSliceMut::new(&mut buf)];
+            let poll = mixed.poll_recv(&mut cx, &mut slices, &mut meta);
+            assert!(matches!(poll, Poll::Pending), "got {poll:?}");
+        }
     }
 }

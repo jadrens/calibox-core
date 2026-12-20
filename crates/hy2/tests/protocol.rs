@@ -110,8 +110,8 @@ impl Fixture {
 
     fn inbound(&self, extra: Value) -> Result<Inbound> {
         let mut config = json!({
-            "cert": self.cert(), "key": self.dir.path().join("key.pem"),
-            "password": self.password,
+            "tls": {"certs": [{"cert-file": self.cert(), "key-file": self.dir.path().join("key.pem")}]},
+            "users": [{"auth": self.password}],
         });
         merge(&mut config, extra);
         Ok(serde_json::from_value(config)?)
@@ -415,10 +415,10 @@ fn rejects_invalid_windows_and_options() -> Result<()> {
         assert!(fixture.inbound(json!({"quic": quic}))?.check().is_err());
     }
     for extra in [
-        json!({"skip-cert-verify": true}),
+        json!({"disable-cert-verify": true}),
         json!({"pin-sha256": "abcd"}),
         json!({"pin-sha256": "zz".repeat(32)}),
-        json!({"obfs": {"type": "salamander", "password": "abc"}}),
+        json!({"security": {"type": "obfs", "config": {"type": "salamander", "password": "abc"}}}),
         json!({"hop-interval": 30}),
         json!({"ports": "20000-20010", "hop-interval": 4}),
         json!({"ports": "20010-20000"}),
@@ -429,27 +429,49 @@ fn rejects_invalid_windows_and_options() -> Result<()> {
         );
     }
     for extra in [
-        json!({"obfs": {"type": "salamander", "password": "abc"}}),
+        json!({"users": []}),
+        json!({"security": {"type": "obfs", "config": {"type": "salamander", "password": "abc"}}}),
         json!({"hop-ports": "20000-20256"}),
         json!({"hop-ports": "0"}),
-        json!({"masquerade": {"type": "proxy", "url": "ftp://127.0.0.1"}}),
-        json!({"masquerade": {"type": "proxy", "url": "http://127.0.0.1:1/?a=b"}}),
-        json!({"masquerade": {"type": "proxy", "url": "http://127.0.0.1:1", "insecure": true}}),
-        json!({"masquerade": {"type": "proxy", "url": "relative/path"}}),
+        json!({"security": {"type": "masque", "config": {"type": "proxy", "url": "ftp://127.0.0.1"}}}),
+        json!({"security": {"type": "masque", "config": {"type": "proxy", "url": "http://127.0.0.1:1/?a=b"}}}),
+        json!({"security": {"type": "masque", "config": {"type": "proxy", "url": "http://127.0.0.1:1", "disable-cert-verify": true}}}),
+        json!({"security": {"type": "masque", "config": {"type": "proxy", "url": "relative/path"}}}),
     ] {
         assert!(fixture.inbound(extra.clone())?.check().is_err(), "{extra}");
     }
     for extra in [
-        json!({"obfs": {"type": "plain"}}),
-        json!({"obfs": {"type": "salamander", "password": "abcd", "salt": 1}}),
-        json!({"masquerade": {"type": "proxy"}}),
-        json!({"masquerade": {"type": "proxy", "url": "http://127.0.0.1:1", "content": ""}}),
-        json!({"skip-cert-verify": true}),
+        json!({"cert": "c.pem"}),
+        json!({"key": "k.pem"}),
+        json!({"password": "single"}),
+        json!({"obfs": {"type": "salamander", "password": "abcd"}}),
+        json!({"masquerade": {"type": "404"}}),
+        json!({"security": {"type": "none", "config": {"password": "abcd"}}}),
+        json!({"security": {"type": "obfs"}}),
+        json!({"security": {"type": "obfs", "config": {"type": "plain"}}}),
+        json!({"security": {"type": "obfs", "config": {"type": "salamander", "password": "abcd", "salt": 1}}}),
+        json!({"security": {"type": "masque", "config": {"type": "proxy"}}}),
+        json!({"security": {"type": "masque", "config": {"type": "proxy", "url": "http://127.0.0.1:1", "content": ""}}}),
+        json!({"disable-cert-verify": true}),
     ] {
         assert!(fixture.inbound(extra.clone()).is_err(), "{extra}");
     }
+    for bad_proxy in [
+        json!({"obfs": {"type": "salamander", "password": "abcd"}}),
+        json!({"masquerade": {"type": "404"}}),
+        json!({"security": {"type": "masque"}}),
+        json!({"security": {"type": "masque", "config": {"type": "404"}}}),
+        json!({"security": {"type": "none", "config": {"password": "abcd"}}}),
+        json!({"security": {"type": "obfs"}}),
+    ] {
+        assert!(fixture.proxy(bad_proxy.clone()).is_err(), "{bad_proxy}");
+    }
+    assert!(fixture.inbound(json!({"security": {"type": "none"}}))?.check().is_ok());
+    assert!(fixture.inbound(json!({"security": {"type": "masque"}}))?.check().is_ok());
+    assert!(Outbound::new(fixture.proxy(json!({"security": {"type": "none"}}))?).is_ok());
+    assert!(fixture.proxy(json!({"skip-cert-verify": true})).is_err());
     assert!(fixture.proxy(json!({"insecure": true})).is_err());
-    assert!(fixture.proxy(json!({"skip-cert-verify": "true"})).is_err());
+    assert!(fixture.proxy(json!({"disable-cert-verify": "true"})).is_err());
     Ok(())
 }
 
@@ -472,14 +494,14 @@ async fn certificate_is_verified_unless_told_otherwise() -> Result<()> {
     let cases = [
         // Verification is the default, and an explicit false is the same.
         (json!({"ca": null}), false),
-        (json!({"ca": null, "skip-cert-verify": false}), false),
+        (json!({"ca": null, "disable-cert-verify": false}), false),
         (
-            json!({"sni": "wrong.invalid", "skip-cert-verify": false}),
+            json!({"sni": "wrong.invalid", "disable-cert-verify": false}),
             false,
         ),
-        (json!({"ca": null, "skip-cert-verify": skip}), true),
+        (json!({"ca": null, "disable-cert-verify": skip}), true),
         (
-            json!({"ca": null, "sni": "wrong.invalid", "skip-cert-verify": skip}),
+            json!({"ca": null, "sni": "wrong.invalid", "disable-cert-verify": skip}),
             true,
         ),
         // A pin narrows either mode.
@@ -488,11 +510,11 @@ async fn certificate_is_verified_unless_told_otherwise() -> Result<()> {
         (json!({"pin-sha256": wrong}), false),
         (json!({"ca": null, "pin-sha256": pin}), false),
         (
-            json!({"ca": null, "skip-cert-verify": skip, "pin-sha256": pin}),
+            json!({"ca": null, "disable-cert-verify": skip, "pin-sha256": pin}),
             true,
         ),
         (
-            json!({"ca": null, "skip-cert-verify": skip, "pin-sha256": wrong}),
+            json!({"ca": null, "disable-cert-verify": skip, "pin-sha256": wrong}),
             false,
         ),
     ];
@@ -519,7 +541,7 @@ async fn first_packet(fixture: &Fixture, mut extra: Value) -> Result<Vec<u8>> {
 
 #[tokio::test]
 async fn salamander_hides_quic_and_requires_the_same_password() -> Result<()> {
-    let obfs = |password: &str| json!({"obfs": {"type": "salamander", "password": password}});
+    let obfs = |password: &str| json!({"security": {"type": "obfs", "config": {"type": "salamander", "password": password}}});
     let fixture = Fixture::new()?;
     // On the wire: 8 bytes of salt, and no QUIC version where one would be.
     let plain = json!({"quic": {"disable-chrome-parrot": true}});
@@ -627,12 +649,12 @@ async fn client_hops_between_the_configured_ports_only() -> Result<()> {
 async fn hopping_loopback_with_salamander() -> Result<()> {
     let fixture = Fixture::new()?;
     let ports: Vec<u16> = (0..5).map(|_| free_port()).collect();
-    let obfs = json!({"type": "salamander", "password": "hop and hide"});
+    let obfs = json!({"type": "obfs", "config": {"type": "salamander", "password": "hop and hide"}});
     let (seen, _server) = fixture
-        .serve(fixture.inbound(json!({"hop-ports": port_list(&ports), "obfs": obfs.clone()}))?);
+        .serve(fixture.inbound(json!({"hop-ports": port_list(&ports), "security": obfs.clone()}))?);
     // The listen port is not in the set: only the hop ports carry traffic.
     let outbound = Outbound::new(
-        fixture.proxy(json!({"ports": port_list(&ports), "hop-interval": 5, "obfs": obfs}))?,
+        fixture.proxy(json!({"ports": port_list(&ports), "hop-interval": 5, "security": obfs}))?,
     )?;
     let mut stream = outbound.connect(flow("echo.invalid")).await?;
     let mut udp = outbound.associate(flow("192.0.2.1")).await?.unwrap();
@@ -654,8 +676,9 @@ async fn hopping_loopback_with_salamander() -> Result<()> {
     }
     assert_eq!(seen.connects.load(Ordering::SeqCst), 1);
     // A client aimed at the listen port still works, hop ports or not.
-    let direct = Outbound::new(fixture.proxy(json!({"obfs": {
-        "type": "salamander", "password": "hop and hide",
+    let direct = Outbound::new(fixture.proxy(json!({"security": {
+        "type": "obfs",
+        "config": {"type": "salamander", "password": "hop and hide"},
     }}))?)?;
     echo(&direct, b"direct").await?;
     Ok(())
@@ -798,8 +821,8 @@ fn seen<'a>(response: &'a http::Response<()>, name: &str) -> &'a str {
 async fn masquerade_proxies_unauthenticated_requests() -> Result<()> {
     let origin = origin::tcp().await?;
     let fixture = Fixture::new()?;
-    let masquerade = json!({"type": "proxy", "url": format!("http://127.0.0.1:{origin}")});
-    let (target, _server) = fixture.serve(fixture.inbound(json!({"masquerade": masquerade}))?);
+    let masquerade = json!({"type": "masque", "config": {"type": "proxy", "url": format!("http://127.0.0.1:{origin}")}});
+    let (target, _server) = fixture.serve(fixture.inbound(json!({"security": masquerade}))?);
     let browser = Browser::open(&fixture).await?;
 
     let request = get("/a/b?x=1&y=2")
@@ -864,10 +887,13 @@ async fn masquerade_proxy_options_and_failures() -> Result<()> {
     let origin = origin::tcp().await?;
     let fixture = Fixture::new()?;
     let masquerade = json!({
-        "type": "proxy", "url": format!("http://127.0.0.1:{origin}/base/"),
-        "rewrite-host": true, "x-forwarded": true,
+        "type": "masque",
+        "config": {
+            "type": "proxy", "url": format!("http://127.0.0.1:{origin}/base/"),
+            "enable-rewrite-host": true, "enable-x-forwarded": true,
+        },
     });
-    let _server = fixture.serve(fixture.inbound(json!({"masquerade": masquerade}))?);
+    let _server = fixture.serve(fixture.inbound(json!({"security": masquerade}))?);
     let browser = Browser::open(&fixture).await?;
     let (response, _) = browser
         .fetch(get("/page").header("x-forwarded-for", "203.0.113.9"), b"")
@@ -887,8 +913,8 @@ async fn masquerade_proxy_options_and_failures() -> Result<()> {
         .await?
         .local_addr()?
         .port();
-    let masquerade = json!({"type": "proxy", "url": format!("http://127.0.0.1:{closed}")});
-    let _down = down.serve(down.inbound(json!({"masquerade": masquerade}))?);
+    let masquerade = json!({"type": "masque", "config": {"type": "proxy", "url": format!("http://127.0.0.1:{closed}")}});
+    let _down = down.serve(down.inbound(json!({"security": masquerade}))?);
     let browser = Browser::open(&down).await?;
     for _ in 0..2 {
         let (response, body) = browser.fetch(get("/"), b"").await?;
@@ -901,8 +927,8 @@ async fn masquerade_proxy_options_and_failures() -> Result<()> {
         let local = Fixture::new()?;
         let path = local.dir.path().join("origin.sock");
         origin::unix(&path)?;
-        let masquerade = json!({"type": "proxy", "url": format!("unix:{}", path.display())});
-        let _local = local.serve(local.inbound(json!({"masquerade": masquerade}))?);
+        let masquerade = json!({"type": "masque", "config": {"type": "proxy", "url": format!("unix:{}", path.display())}});
+        let _local = local.serve(local.inbound(json!({"security": masquerade}))?);
         let browser = Browser::open(&local).await?;
         let (response, body) = browser
             .fetch(http::Request::post("https://localhost/u"), b"ping")
@@ -917,10 +943,13 @@ async fn masquerade_proxy_options_and_failures() -> Result<()> {
 async fn fixed_masquerade_serves_several_requests() -> Result<()> {
     let fixture = Fixture::new()?;
     let masquerade = json!({
-        "type": "string", "content": "nothing here", "status-code": 403,
-        "headers": {"server": "nginx"},
+        "type": "masque",
+        "config": {
+            "type": "string", "content": "nothing here", "status-code": 403,
+            "headers": {"server": "nginx"},
+        },
     });
-    let _server = fixture.serve(fixture.inbound(json!({"masquerade": masquerade}))?);
+    let _server = fixture.serve(fixture.inbound(json!({"security": masquerade}))?);
     let browser = Browser::open(&fixture).await?;
     for path in ["/", "/again"] {
         let (response, body) = browser.fetch(get(path), b"").await?;
@@ -1146,14 +1175,14 @@ async fn masquerade_file_serves_static_and_blocks_traversal() -> Result<()> {
     assert!(
         fixture
             .inbound(
-                json!({"masquerade": {"type": "file", "dir": fixture.dir.path().join("missing")}})
+                json!({"security": {"type": "masque", "config": {"type": "file", "dir": fixture.dir.path().join("missing")}}})
             )?
             .check()
             .is_err()
     );
 
-    let masquerade = json!({"type": "file", "dir": site_root});
-    let _server = fixture.serve(fixture.inbound(json!({"masquerade": masquerade}))?);
+    let masquerade = json!({"type": "masque", "config": {"type": "file", "dir": site_root}});
+    let _server = fixture.serve(fixture.inbound(json!({"security": masquerade}))?);
     let browser = Browser::open(&fixture).await?;
 
     let (resp, body) = browser.fetch(get("/"), b"").await?;
@@ -1208,7 +1237,7 @@ async fn masquerade_file_serves_static_and_blocks_traversal() -> Result<()> {
 }
 
 #[tokio::test]
-async fn masquerade_proxy_reuses_connections_and_upgrades_websocket() -> Result<()> {
+async fn masquerade_proxy_reuses_connections_and_rejects_http1_upgrade() -> Result<()> {
     use http_body_util::Full;
     use hyper::{Request, Response, body::Incoming, service::service_fn};
     use hyper_util::rt::TokioIo;
@@ -1221,51 +1250,23 @@ async fn masquerade_proxy_reuses_connections_and_upgrades_websocket() -> Result<
         while let Ok((io, _)) = listener.accept().await {
             accepts_clone.fetch_add(1, Ordering::SeqCst);
             tokio::spawn(async move {
-                let svc = service_fn(|req: Request<Incoming>| async move {
-                    let is_ws = req
-                        .headers()
-                        .get(http::header::UPGRADE)
-                        .and_then(|v| v.to_str().ok())
-                        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
-                    if req.uri().path() == "/ws" && is_ws {
-                        tokio::spawn(async move {
-                            if let Ok(upgraded) = hyper::upgrade::on(req).await {
-                                let mut io = TokioIo::new(upgraded);
-                                let mut buf = [0u8; 1024];
-                                while let Ok(n) = io.read(&mut buf).await {
-                                    if n == 0 {
-                                        break;
-                                    }
-                                    if io.write_all(&buf[..n]).await.is_err() {
-                                        break;
-                                    }
-                                }
-                            }
-                        });
-                        return Ok::<_, anyhow::Error>(
-                            Response::builder()
-                                .status(http::StatusCode::SWITCHING_PROTOCOLS)
-                                .header(http::header::CONNECTION, "Upgrade")
-                                .header(http::header::UPGRADE, "websocket")
-                                .header("sec-websocket-accept", "test-accept")
-                                .body(Full::new(Bytes::new()))?,
-                        );
-                    }
-                    Ok(Response::builder()
-                        .status(200)
-                        .body(Full::new(Bytes::from_static(b"pong")))?)
+                let svc = service_fn(|_req: Request<Incoming>| async move {
+                    Ok::<_, anyhow::Error>(
+                        Response::builder()
+                            .status(200)
+                            .body(Full::new(Bytes::from_static(b"pong")))?,
+                    )
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(TokioIo::new(io), svc)
-                    .with_upgrades()
                     .await;
             });
         }
     });
 
     let fixture = Fixture::new()?;
-    let masquerade = json!({"type": "proxy", "url": format!("http://127.0.0.1:{origin_port}")});
-    let _server = fixture.serve(fixture.inbound(json!({"masquerade": masquerade}))?);
+    let masquerade = json!({"type": "masque", "config": {"type": "proxy", "url": format!("http://127.0.0.1:{origin_port}")}});
+    let _server = fixture.serve(fixture.inbound(json!({"security": masquerade}))?);
     let browser = Browser::open(&fixture).await?;
 
     // 4 sequential requests reuse the single pooled HTTP/1.1 origin connection.
@@ -1280,30 +1281,18 @@ async fn masquerade_proxy_reuses_connections_and_upgrades_websocket() -> Result<
         "expected HTTP/1.1 connection reuse"
     );
 
-    // WebSocket upgrade over masquerade proxy relays bidirectional frames.
+    // HTTP/1.1 Upgrade headers violate RFC 9114 §4.2 and must be rejected with H3_MESSAGE_ERROR.
     let ws_req = get("/ws")
         .header("upgrade", "websocket")
         .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
         .header("sec-websocket-version", "13")
         .body(())?;
     let mut stream = browser.sender.clone().send_request(ws_req).await?;
-    let resp = timeout(Duration::from_secs(3), stream.recv_response()).await??;
-    assert_eq!(resp.status(), http::StatusCode::SWITCHING_PROTOCOLS);
-    assert_eq!(seen(&resp, "upgrade"), "websocket");
-    assert_eq!(seen(&resp, "sec-websocket-accept"), "test-accept");
-
-    for msg in [&b"hello ws"[..], &b"second frame"[..]] {
-        stream.send_data(Bytes::copy_from_slice(msg)).await?;
-        let mut received = Vec::new();
-        while received.len() < msg.len() {
-            let mut chunk = timeout(Duration::from_secs(3), stream.recv_data())
-                .await??
-                .context("unexpected ws EOF")?;
-            received.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
-        }
-        assert_eq!(&received[..], msg);
-    }
-    stream.finish().await?;
+    let res = timeout(Duration::from_secs(3), stream.recv_response()).await?;
+    assert!(
+        res.is_err(),
+        "HTTP/3 masquerade proxy must reject Upgrade: websocket with stream error"
+    );
     Ok(())
 }
 
@@ -1415,5 +1404,434 @@ async fn zero_rtt_out_of_order_early_tcp_stream_before_auth_succeeds() -> Result
     sleep(Duration::from_millis(50)).await;
     assert_eq!(seen.connects.load(Ordering::SeqCst), 1);
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn selects_certificate_by_sni_exact_wildcard_and_default() -> Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir()?;
+    let make_cert = |name: &str, sans: &[&str]| -> Result<(std::path::PathBuf, std::path::PathBuf, String, String, String)> {
+        let cert = rcgen::generate_simple_self_signed(
+            sans.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+        )?;
+        let pem = cert.cert.pem();
+        let key_pem = cert.signing_key.serialize_pem();
+        let cert_path = dir.path().join(format!("{name}.crt"));
+        let key_path = dir.path().join(format!("{name}.key"));
+        fs::write(&cert_path, &pem)?;
+        fs::write(&key_path, &key_pem)?;
+        let pin = Sha256::digest(cert.cert.der())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        Ok((cert_path, key_path, pem, key_pem, pin))
+    };
+
+    let (ca_a, key_a, _, _, pin_a) = make_cert("a", &["alpha.example.test"])?;
+    let (ca_b, _, pem_b, key_pem_b, _pin_b) = make_cert("b", &["beta.example.test"])?;
+    let (ca_c, key_c, _, _, pin_c) = make_cert("c", &["*.wild.example.test"])?;
+    let (ca_d, key_d, _, _, pin_d) = make_cert("d", &["internal.local"])?;
+
+    let port = free_port();
+    let password = "sni-multi-cert-secret";
+    let inbound: Inbound = serde_json::from_value(json!({
+        "users": [{"auth": password}],
+        "tls": {
+            "certs": [
+                {"cert-file": &ca_a, "key-file": &key_a},
+                {
+                    "cert": pem_b.lines().map(str::to_owned).collect::<Vec<_>>(),
+                    "key": key_pem_b.lines().map(str::to_owned).collect::<Vec<_>>(),
+                },
+                {"cert-file": &ca_c, "key-file": &key_c},
+                {
+                    "cert-file": &ca_d,
+                    "key-file": &key_d,
+                    "server-names": ["override.example.test"]
+                }
+            ]
+        }
+    }))?;
+    inbound.check()?;
+    let seen = Arc::new(Seen::default());
+    let _server = tokio::spawn(serve(
+        SocketAddr::from(([127, 0, 0, 1], port)),
+        "test-in".into(),
+        inbound,
+        Arc::new(Target(seen)),
+    ));
+
+    let flow = Flow {
+        user: None,
+        inbound: "client".into(),
+        source: SocketAddr::from(([192, 0, 2, 10], 40000)),
+        host: "echo.invalid".into(),
+        port: 443,
+    };
+    let dial = |extra: Value| {
+        let flow = flow.clone();
+        async move {
+            let mut cfg = json!({
+                "server": "127.0.0.1",
+                "port": port,
+                "password": password,
+            });
+            merge(&mut cfg, extra);
+            let outbound = Outbound::new(serde_json::from_value(cfg)?)?;
+            let mut stream = outbound.connect(flow).await?;
+            stream.write_all(b"ok").await?;
+            stream.shutdown().await?;
+            let mut buf = Vec::new();
+            timeout(Duration::from_secs(3), stream.read_to_end(&mut buf)).await??;
+            ensure!(buf == b"ok");
+            Ok::<_, anyhow::Error>(())
+        }
+    };
+
+    // Exact match: alpha -> Cert A (passes with CA A, fails with CA B)
+    dial(json!({"sni": "alpha.example.test", "ca": &ca_a})).await?;
+    assert!(dial(json!({"sni": "alpha.example.test", "ca": &ca_b})).await.is_err());
+
+    // Case-insensitive exact match (inline PEM): BETA -> Cert B
+    dial(json!({"sni": "BETA.EXAMPLE.TEST", "ca": &ca_b})).await?;
+    assert!(dial(json!({"sni": "BETA.EXAMPLE.TEST", "ca": &ca_a})).await.is_err());
+
+    // Single-label wildcard match: sub.wild.example.test -> Cert C
+    dial(json!({"sni": "sub.wild.example.test", "ca": &ca_c})).await?;
+
+    // Explicit `server-names` override: override.example.test -> Cert D
+    dial(json!({
+        "sni": "override.example.test",
+        "disable-cert-verify": true,
+        "pin-sha256": pin_d,
+    }))
+    .await?;
+
+    // Multi-label domain must NOT match single-label wildcard -> falls back to default Cert A
+    // Unknown SNI also falls back to default Cert A.
+    for fallback_sni in ["deep.sub.wild.example.test", "unknown.example.test"] {
+        dial(json!({
+            "sni": fallback_sni,
+            "disable-cert-verify": true,
+            "pin-sha256": &pin_a,
+        }))
+        .await?;
+        assert!(
+            dial(json!({
+                "sni": fallback_sni,
+                "disable-cert-verify": true,
+                "pin-sha256": &pin_c,
+            }))
+            .await
+            .is_err(),
+            "{fallback_sni} must present default Cert A, not Cert C"
+        );
+    }
+
+    // Reject duplicate SNI across certificates, empty `server-names`, and empty `certs`.
+    for bad_tls in [
+        json!({"certs": []}),
+        json!({"certs": [
+            {"cert-file": &ca_a, "key-file": &key_a, "server-names": []}
+        ]}),
+        json!({"certs": [
+            {"cert-file": &ca_a, "key-file": &key_a, "server-names": ["dup.example.test"]},
+            {"cert-file": &ca_c, "key-file": &key_c, "server-names": ["DUP.EXAMPLE.TEST"]}
+        ]}),
+    ] {
+        let bad: Inbound = serde_json::from_value(json!({
+            "users": [{"auth": password}],
+            "tls": bad_tls
+        }))?;
+        assert!(bad.check().is_err());
+    }
+    let dup_san: Inbound = serde_json::from_value(json!({
+        "users": [{"auth": password}],
+        "tls": {"certs": [
+            {"cert-file": &ca_a, "key-file": &key_a},
+            {"cert-file": &ca_a, "key-file": &key_a}
+        ]}
+    }))?;
+    assert!(dup_san.check().is_err());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn cwnd_validation_and_congestion_controllers() -> Result<()> {
+    let fixture = Fixture::new()?;
+    for bad in [
+        json!({"cwnd": 3}),
+        json!({"cwnd": 20001}),
+        json!({"congestion": "brutal", "brutal": {"up": "10 Mbps"}, "cwnd": 32}),
+        json!({"congestion": "force-brutal", "brutal": {"up": "10 Mbps"}, "cwnd": 32}),
+    ] {
+        assert!(
+            Outbound::new(fixture.proxy(json!({"quic": bad.clone()}))?).is_err(),
+            "{bad}"
+        );
+        assert!(
+            fixture.inbound(json!({"quic": bad.clone()}))?.check().is_err(),
+            "{bad}"
+        );
+    }
+
+    for quic in [
+        json!({"bbr-profile": "aggressive", "cwnd": 48}),
+        json!({"congestion": "cubic", "cwnd": 4}),
+        json!({"congestion": "reno", "cwnd": 32}),
+        json!({"congestion": "bbr", "bbr-profile": "standard", "cwnd": 64}),
+        json!({"congestion": "bbr", "bbr-profile": "aggressive", "cwnd": 48}),
+        json!({"congestion": "bbr", "bbr-profile": "conservative", "cwnd": 16}),
+    ] {
+        let f = Fixture::new()?;
+        let inbound = f.inbound(json!({"quic": quic.clone()}))?;
+        inbound.check()?;
+        let _server = f.serve(inbound);
+        let outbound = Outbound::new(f.proxy(json!({"quic": quic}))?)?;
+        echo(&outbound, b"cwnd-ok").await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn udp_mtu_and_obfs_max_packet_size() -> Result<()> {
+    let fixture = Fixture::new()?;
+    for bad in [
+        json!({"quic": {"udp-mtu": 1199}}),
+        json!({"quic": {"udp-mtu": 1453}}),
+        json!({"security": {"type": "obfs", "config": {"type": "salamander", "password": "abcd", "max-packet-size": 1207}}}),
+        json!({"security": {"type": "obfs", "config": {"type": "salamander", "password": "abcd", "max-packet-size": 65508}}}),
+        json!({"security": {"type": "obfs", "config": {"type": "salamander", "password": "abcd"}}, "quic": {"udp-mtu": 1445}}),
+        json!({
+            "security": {"type": "obfs", "config": {"type": "salamander", "password": "abcd", "max-packet-size": 1300}},
+            "quic": {"udp-mtu": 1293}
+        }),
+    ] {
+        assert!(Outbound::new(fixture.proxy(bad.clone())?).is_err(), "{bad}");
+        assert!(fixture.inbound(bad.clone())?.check().is_err(), "{bad}");
+    }
+
+    // Chrome Parrot must not overwrite an explicit udp-mtu.
+    assert_eq!(
+        first_packet(&fixture, json!({"quic": {"udp-mtu": 1360}}))
+            .await?
+            .len(),
+        1360
+    );
+    assert_eq!(
+        first_packet(&fixture, json!({"quic": {"udp-mtu": 1200}}))
+            .await?
+            .len(),
+        1200
+    );
+    // And obfs max-packet-size below 1258 caps Chrome Parrot's Initial packet.
+    assert_eq!(
+        first_packet(
+            &fixture,
+            json!({"security": {"type": "obfs", "config": {"type": "salamander", "password": "abcd", "max-packet-size": 1220}}})
+        )
+        .await?
+        .len(),
+        1220
+    );
+
+    let security = json!({"type": "obfs", "config": {"type": "salamander", "password": "abcd", "max-packet-size": 1300}});
+    let quic = json!({"udp-mtu": 1292});
+    let inbound = fixture.inbound(json!({"security": security.clone(), "quic": quic.clone()}))?;
+    inbound.check()?;
+    let _server = fixture.serve(inbound);
+    let outbound = Outbound::new(fixture.proxy(json!({"security": security, "quic": quic}))?)?;
+    echo(&outbound, &vec![5u8; 64 * 1024]).await?;
+    assert_eq!(
+        outbound.exchange(flow("192.0.2.1"), vec![7; 3000]).await?,
+        vec![7; 3000]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn custom_alpn_negotiation_and_validation() -> Result<()> {
+    let fixture = Fixture::new()?;
+    for bad_alpn in [json!([]), json!([""])] {
+        let mut inbound = fixture.inbound(json!({}))?;
+        inbound.tls.alpn = serde_json::from_value(bad_alpn.clone())?;
+        assert!(inbound.check().is_err(), "{bad_alpn}");
+        assert!(
+            Outbound::new(fixture.proxy(json!({"alpn": bad_alpn}))?).is_err(),
+            "client alpn"
+        );
+    }
+
+    let mut inbound = fixture.inbound(json!({}))?;
+    inbound.tls.alpn = Some(vec!["hy2-custom".into()]);
+    inbound.check()?;
+    let _server = fixture.serve(inbound);
+
+    // Default ALPN ("h3") fails when server requires "hy2-custom".
+    let default_client = Outbound::new(fixture.proxy(json!({}))?)?;
+    assert!(default_client.connect(flow("echo.invalid")).await.is_err());
+
+    for alpn in [json!(["hy2-custom"]), json!(["other", "hy2-custom"])] {
+        let outbound = Outbound::new(fixture.proxy(json!({"alpn": alpn}))?)?;
+        echo(&outbound, b"alpn-ok").await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn mtls_client_authentication() -> Result<()> {
+    let make_client_cert = |cn: &str| -> Result<(String, String)> {
+        let mut params = rcgen::CertificateParams::new(vec![cn.to_owned()])?;
+        params
+            .extended_key_usages
+            .push(rcgen::ExtendedKeyUsagePurpose::ClientAuth);
+        let key = rcgen::KeyPair::generate()?;
+        let cert = params.self_signed(&key)?;
+        Ok((cert.pem(), key.serialize_pem()))
+    };
+
+    let (cert_a_pem, key_a_pem) = make_client_cert("client-a.local")?;
+    let (cert_b_pem, key_b_pem) = make_client_cert("client-b.local")?;
+    let fixture = Fixture::new()?;
+    let ca_path = fixture.dir.path().join("client-ca.pem");
+    let cert_a_path = fixture.dir.path().join("client-a.pem");
+    let key_a_path = fixture.dir.path().join("client-a.key");
+    let cert_b_path = fixture.dir.path().join("client-b.pem");
+    let key_b_path = fixture.dir.path().join("client-b.key");
+    fs::write(&ca_path, &cert_a_pem)?;
+    fs::write(&cert_a_path, &cert_a_pem)?;
+    fs::write(&key_a_path, &key_a_pem)?;
+    fs::write(&cert_b_path, &cert_b_pem)?;
+    fs::write(&key_b_path, &key_b_pem)?;
+
+    let cert_a_lines: Vec<String> = cert_a_pem.lines().map(str::to_owned).collect();
+    let key_a_lines: Vec<String> = key_a_pem.lines().map(str::to_owned).collect();
+
+    // Reject invalid mTLS configurations.
+    let mut both_ca = fixture.inbound(json!({}))?;
+    both_ca.tls.client_ca_file = Some(ca_path.clone());
+    both_ca.tls.client_ca = Some(cert_a_lines.clone());
+    assert!(both_ca.check().is_err());
+
+    let mut empty_ca = fixture.inbound(json!({}))?;
+    empty_ca.tls.client_ca = Some(Vec::new());
+    assert!(empty_ca.check().is_err());
+
+    for bad_client in [
+        json!({"client-cert-file": &cert_a_path}),
+        json!({"client-key-file": &key_a_path}),
+        json!({"client-cert": &cert_a_lines}),
+        json!({"client-key": &key_a_lines}),
+        json!({
+            "client-cert-file": &cert_a_path,
+            "client-cert": &cert_a_lines,
+            "client-key-file": &key_a_path,
+        }),
+        json!({
+            "client-cert-file": &cert_a_path,
+            "client-key-file": &key_a_path,
+            "client-key": &key_a_lines,
+        }),
+    ] {
+        assert!(
+            Outbound::new(fixture.proxy(bad_client.clone())?).is_err(),
+            "{bad_client}"
+        );
+    }
+
+    // File-based client CA on inbound.
+    let mut inbound = fixture.inbound(json!({}))?;
+    inbound.tls.client_ca_file = Some(ca_path);
+    inbound.check()?;
+    let _server = fixture.serve(inbound);
+
+    // Without client cert -> rejected.
+    assert!(
+        Outbound::new(fixture.proxy(json!({}))?)?
+            .connect(flow("echo.invalid"))
+            .await
+            .is_err()
+    );
+    // With wrong client cert -> rejected.
+    assert!(
+        Outbound::new(fixture.proxy(json!({
+            "client-cert-file": &cert_b_path,
+            "client-key-file": &key_b_path,
+        }))?)?
+        .connect(flow("echo.invalid"))
+        .await
+        .is_err()
+    );
+    // With matching file-based client cert -> accepted.
+    let file_client = Outbound::new(fixture.proxy(json!({
+        "client-cert-file": &cert_a_path,
+        "client-key-file": &key_a_path,
+    }))?)?;
+    echo(&file_client, b"mtls-file-ok").await?;
+
+    // Inline client CA on inbound + inline client cert/key on outbound.
+    let inline_fixture = Fixture::new()?;
+    let mut inline_inbound = inline_fixture.inbound(json!({}))?;
+    inline_inbound.tls.client_ca = Some(cert_a_lines.clone());
+    inline_inbound.check()?;
+    let _inline_server = inline_fixture.serve(inline_inbound);
+    let inline_client = Outbound::new(inline_fixture.proxy(json!({
+        "client-cert": cert_a_lines,
+        "client-key": key_a_lines,
+    }))?)?;
+    echo(&inline_client, b"mtls-inline-ok").await?;
+    Ok(())
+}
+
+#[test]
+fn ech_config_validation() -> Result<()> {
+    use base64::Engine as _;
+
+    let fixture = Fixture::new()?;
+    let bad_ech = base64::engine::general_purpose::STANDARD.encode(b"not an ech config list");
+    let empty_ech = base64::engine::general_purpose::STANDARD.encode([0u8, 0u8]);
+    for bad in [
+        "",
+        "   \n\t ",
+        "not-valid-base64!!!",
+        bad_ech.as_str(),
+        empty_ech.as_str(),
+    ] {
+        assert!(
+            Outbound::new(fixture.proxy(json!({"ech-config": bad}))?).is_err(),
+            "{bad:?}"
+        );
+    }
+
+    // Valid ECHConfigList (draft-18, DHKEM(X25519), HKDF-SHA256, AES-128-GCM).
+    let public_name = b"public.example";
+    let mut contents = Vec::new();
+    contents.push(1); // config_id
+    contents.extend_from_slice(&0x0020u16.to_be_bytes()); // DHKEM_X25519_HKDF_SHA256
+    contents.extend_from_slice(&32u16.to_be_bytes());
+    contents.extend_from_slice(&[0x11u8; 32]); // public_key
+    contents.extend_from_slice(&4u16.to_be_bytes()); // cipher_suites length
+    contents.extend_from_slice(&0x0001u16.to_be_bytes()); // HKDF_SHA256
+    contents.extend_from_slice(&0x0001u16.to_be_bytes()); // AES_128_GCM
+    contents.push(32); // maximum_name_length
+    contents.push(public_name.len() as u8);
+    contents.extend_from_slice(public_name);
+    contents.extend_from_slice(&0u16.to_be_bytes()); // extensions
+
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&0xfe0du16.to_be_bytes()); // EchVersion::V18
+    payload.extend_from_slice(&(contents.len() as u16).to_be_bytes());
+    payload.extend_from_slice(&contents);
+
+    let mut ech_list = Vec::new();
+    ech_list.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    ech_list.extend_from_slice(&payload);
+
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&ech_list);
+    let with_whitespace = format!("  {}\n{}  ", &encoded[..12], &encoded[12..]);
+    assert!(Outbound::new(fixture.proxy(json!({"ech-config": with_whitespace}))?).is_ok());
     Ok(())
 }

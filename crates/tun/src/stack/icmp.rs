@@ -3,34 +3,57 @@ use std::net::IpAddr;
 
 use etherparse::{Icmpv4Slice, Icmpv4Type, Icmpv6Slice, Icmpv6Type, PacketBuilder};
 
-/// Builds an ICMPv4/ICMPv6 Echo Reply packet for an Echo Request, or returns `None`
-/// for non-echo ICMP messages.
-pub(crate) fn echo_reply(source: IpAddr, target: IpAddr, payload: &[u8]) -> Option<Vec<u8>> {
+/// Parses an incoming ICMPv4/ICMPv6 Echo Request into `(id, seq, payload)`.
+pub(crate) fn parse_echo_request(is_v4: bool, payload: &[u8]) -> Option<(u16, u16, &[u8])> {
+    if is_v4 {
+        let icmp = Icmpv4Slice::from_slice(payload).ok()?;
+        let Icmpv4Type::EchoRequest(echo) = icmp.icmp_type() else {
+            return None;
+        };
+        Some((echo.id, echo.seq, icmp.payload()))
+    } else {
+        let icmp = Icmpv6Slice::from_slice(payload).ok()?;
+        let Icmpv6Type::EchoRequest(echo) = icmp.icmp_type() else {
+            return None;
+        };
+        Some((echo.id, echo.seq, icmp.payload()))
+    }
+}
+
+/// Builds an IPv4/IPv6 ICMP Echo Reply packet with an explicit TTL / Hop Limit.
+pub(crate) fn build_echo_reply(
+    source: IpAddr,
+    target: IpAddr,
+    id: u16,
+    seq: u16,
+    ttl: u8,
+    echo_payload: &[u8],
+) -> Option<Vec<u8>> {
+    let ttl = if ttl == 0 { 64 } else { ttl };
     match (source, target) {
         (IpAddr::V4(src), IpAddr::V4(dst)) => {
-            let icmp = Icmpv4Slice::from_slice(payload).ok()?;
-            let Icmpv4Type::EchoRequest(echo) = icmp.icmp_type() else {
-                return None;
-            };
-            let builder = PacketBuilder::ipv4(dst.octets(), src.octets(), 64)
-                .icmpv4_echo_reply(echo.id, echo.seq);
-            let mut reply = Vec::with_capacity(builder.size(icmp.payload().len()));
-            builder.write(&mut reply, icmp.payload()).ok()?;
+            let builder =
+                PacketBuilder::ipv4(dst.octets(), src.octets(), ttl).icmpv4_echo_reply(id, seq);
+            let mut reply = Vec::with_capacity(builder.size(echo_payload.len()));
+            builder.write(&mut reply, echo_payload).ok()?;
             Some(reply)
         }
         (IpAddr::V6(src), IpAddr::V6(dst)) => {
-            let icmp = Icmpv6Slice::from_slice(payload).ok()?;
-            let Icmpv6Type::EchoRequest(echo) = icmp.icmp_type() else {
-                return None;
-            };
-            let builder = PacketBuilder::ipv6(dst.octets(), src.octets(), 64)
-                .icmpv6_echo_reply(echo.id, echo.seq);
-            let mut reply = Vec::with_capacity(builder.size(icmp.payload().len()));
-            builder.write(&mut reply, icmp.payload()).ok()?;
+            let builder =
+                PacketBuilder::ipv6(dst.octets(), src.octets(), ttl).icmpv6_echo_reply(id, seq);
+            let mut reply = Vec::with_capacity(builder.size(echo_payload.len()));
+            builder.write(&mut reply, echo_payload).ok()?;
             Some(reply)
         }
         _ => None,
     }
+}
+
+/// Builds an ICMPv4/ICMPv6 Echo Reply packet for an Echo Request, or returns `None`
+/// for non-echo ICMP messages.
+pub(crate) fn echo_reply(source: IpAddr, target: IpAddr, payload: &[u8]) -> Option<Vec<u8>> {
+    let (id, seq, echo_payload) = parse_echo_request(source.is_ipv4(), payload)?;
+    build_echo_reply(source, target, id, seq, 64, echo_payload)
 }
 
 #[cfg(test)]

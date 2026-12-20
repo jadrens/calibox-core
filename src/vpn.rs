@@ -62,29 +62,45 @@ impl Platform for Host {
             "udp" => 17,
             _ => return None,
         };
-        let source = CString::new(source.to_string()).ok()?;
-        let target = CString::new(target?.to_string()).ok()?;
-        let lookup = self.0.resolve_uid?;
-        // SAFETY: both NUL-terminated endpoint strings live through this call.
-        let uid = unsafe { lookup(self.0.context, protocol, source.as_ptr(), target.as_ptr()) };
-        let uid = u32::try_from(uid).ok()?;
-        let name = self
-            .0
-            .resolve_package
-            .filter(|_| inspect_process)
-            .and_then(|lookup| {
-                let mut buffer = [0u8; 512];
-                // SAFETY: buffer is writable and the host respects the supplied capacity.
-                let len = unsafe { lookup(self.0.context, uid, buffer.as_mut_ptr(), buffer.len()) };
-                let name = std::str::from_utf8(buffer.get(..len)?).ok()?;
-                (!name.is_empty() && !name.contains('\0')).then(|| name.to_owned())
+        let host_uid = target.and_then(|dst| {
+            let source = CString::new(source.to_string()).ok()?;
+            let target = CString::new(dst.to_string()).ok()?;
+            let lookup = self.0.resolve_uid?;
+            // SAFETY: both NUL-terminated endpoint strings live through this call.
+            let uid = unsafe { lookup(self.0.context, protocol, source.as_ptr(), target.as_ptr()) };
+            u32::try_from(uid).ok()
+        });
+        if let Some(uid) = host_uid {
+            let name = inspect_process.then(|| {
+                resolve_package_cb(self.0.resolve_package, self.0.context, uid)
+                    .or_else(|| calibox_linux::android_package_for_uid(uid))
+            }).flatten();
+            return Some(SocketOwner {
+                uid,
+                name,
+                path: None,
             });
-        Some(SocketOwner {
-            uid,
-            name,
-            path: None,
-        })
+        }
+        let mut info = calibox_linux::socket_owner(source, network, inspect_process)?;
+        if inspect_process && info.name.is_none() {
+            info.name = resolve_package_cb(self.0.resolve_package, self.0.context, info.uid)
+                .or_else(|| calibox_linux::android_package_for_uid(info.uid));
+        }
+        Some(info)
     }
+}
+
+fn resolve_package_cb(
+    cb: Option<ResolvePackage>,
+    context: *mut c_void,
+    uid: u32,
+) -> Option<String> {
+    let lookup = cb?;
+    let mut buffer = [0u8; 512];
+    // SAFETY: buffer is writable and the host respects the supplied capacity.
+    let len = unsafe { lookup(context, uid, buffer.as_mut_ptr(), buffer.len()) };
+    let name = std::str::from_utf8(buffer.get(..len)?).ok()?;
+    (!name.is_empty() && !name.contains('\0')).then(|| name.to_owned())
 }
 
 fn duplicate(fd: i32) -> io::Result<OwnedFd> {

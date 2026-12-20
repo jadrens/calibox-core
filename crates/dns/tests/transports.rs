@@ -117,15 +117,15 @@ fn make_wire_query(name: &str, kind: RecordType, id: u16) -> Result<Vec<u8>> {
 }
 
 fn resolver_with(
-    nameserver: Vec<String>,
-    default_nameserver: Vec<String>,
+    ns: Vec<String>,
+    core_ns: Vec<String>,
     ipv6: bool,
 ) -> Result<Resolver> {
     let cfg: Config = serde_json::from_value(json!({
-        "ipv6": ipv6,
+        "enable-ipv6": ipv6,
         "fake-ip-filter": ["+.example.test"],
-        "nameserver": nameserver,
-        "default-nameserver": default_nameserver,
+        "ns": ns,
+        "core-ns": core_ns,
     }))?;
     Resolver::new(cfg, "")
 }
@@ -149,7 +149,7 @@ async fn mixed_system_txt_respects_client_udp_budget_and_filters_glue() -> Resul
         false,
     )?;
     let server = tokio::spawn(async move {
-        for _ in 0..3 {
+        loop {
             let (req, peer) = receive_query(&socket).await?;
             let mut resp = build_mock_response(&req, false, false);
             let name = req.queries()[0].name().clone();
@@ -175,6 +175,7 @@ async fn mixed_system_txt_respects_client_udp_budget_and_filters_glue() -> Resul
             ));
             socket.send_to(&resp.to_vec()?, peer).await?;
         }
+        #[allow(unreachable_code)]
         Ok::<_, anyhow::Error>(())
     });
     let query = make_wire_query("large.example.test.", RecordType::TXT, 42)?;
@@ -203,7 +204,7 @@ async fn mixed_system_txt_respects_client_udp_budget_and_filters_glue() -> Resul
             "192.0.2.1"
         );
     }
-    server.await??;
+    server.abort();
     Ok(())
 }
 
@@ -265,10 +266,10 @@ fn config_validation_rejects_invalid_upstreams() -> Result<()> {
     ] {
         assert!(
             resolver_with(vec![bad.into()], vec![], true).is_err(),
-            "expected failure for nameserver {bad:?}"
+            "expected failure for ns {bad:?}"
         );
     }
-    // default-nameserver rejects domain names to prevent bootstrap recursion.
+    // core-ns rejects domain names to prevent bootstrap recursion.
     for bad_bootstrap in [
         "udp://dns.example.test:53",
         "tls://dns.example.test:853",
@@ -277,7 +278,7 @@ fn config_validation_rejects_invalid_upstreams() -> Result<()> {
     ] {
         assert!(
             resolver_with(vec![], vec![bad_bootstrap.into()], true).is_err(),
-            "expected failure for default-nameserver {bad_bootstrap:?}"
+            "expected failure for core-ns {bad_bootstrap:?}"
         );
     }
     // Valid formats parse cleanly.
@@ -759,5 +760,122 @@ async fn bootstrap_default_nameserver_and_failover() -> Result<()> {
     bad_srv.abort();
     dot_srv.abort();
     let _ = std::fs::remove_file(&ca_path);
+    Ok(())
+}
+
+#[tokio::test]
+async fn fake_ip_suppresses_non_address_queries_without_upstream_leak() -> Result<()> {
+    let upstream = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+    let upstream_addr = upstream.local_addr()?;
+    let forwarded = Arc::new(std::sync::Mutex::new(Vec::<(String, RecordType)>::new()));
+    let srv = tokio::spawn({
+        let upstream = upstream.clone();
+        let forwarded = forwarded.clone();
+        async move {
+            let mut buf = [0u8; 4096];
+            while let Ok((n, peer)) = upstream.recv_from(&mut buf).await {
+                if let Ok(req) = Message::from_vec(&buf[..n])
+                    && let Some(q) = req.queries().first()
+                {
+                    forwarded
+                        .lock()
+                        .unwrap()
+                        .push((q.name().to_ascii(), q.query_type()));
+                    let resp = build_mock_response(&req, false, false);
+                    if let Ok(wire) = resp.to_vec() {
+                        let _ = upstream.send_to(&wire, peer).await;
+                    }
+                }
+            }
+        }
+    });
+
+    let resolver = resolver_with(vec![format!("udp://{upstream_addr}")], vec![], true)?;
+
+    for kind in [RecordType::HTTPS, RecordType::SVCB, RecordType::TXT] {
+        let raw = resolver
+            .exchange(make_wire_query("leak.blocked.test.", kind, 0x1001)?)
+            .await?;
+        let resp = Message::from_vec(&raw)?;
+        assert_eq!(resp.response_code(), ResponseCode::NoError);
+        assert!(resp.answers().is_empty());
+    }
+    assert!(
+        forwarded.lock().unwrap().is_empty(),
+        "Fake-IP non-address queries must never touch upstream ns"
+    );
+
+    let txt_raw = resolver
+        .exchange(make_wire_query("large.example.test.", RecordType::TXT, 0x1002)?)
+        .await?;
+    let txt_resp = Message::from_vec(&txt_raw)?;
+    assert_eq!(txt_resp.answers().len(), 1);
+    assert_eq!(forwarded.lock().unwrap().len(), 1);
+
+    srv.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn update_addresses_uses_update_ns_independently() -> Result<()> {
+    async fn spawn_fixed_udp(ip: Ipv4Addr) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+        let sock = UdpSocket::bind("127.0.0.1:0").await?;
+        let addr = sock.local_addr()?;
+        let handle = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+                if let Ok(req) = Message::from_vec(&buf[..n]) {
+                    let mut resp = Message::new();
+                    resp.set_id(req.id())
+                        .set_message_type(MessageType::Response)
+                        .set_recursion_desired(req.recursion_desired())
+                        .set_recursion_available(true);
+                    if let Some(q) = req.queries().first() {
+                        resp.add_query(q.clone());
+                        if q.query_type() == RecordType::A {
+                            resp.add_answer(Record::from_rdata(
+                                q.name().clone(),
+                                60,
+                                RData::A(A(ip)),
+                            ));
+                        }
+                    }
+                    if let Ok(wire) = resp.to_vec() {
+                        let _ = sock.send_to(&wire, peer).await;
+                    }
+                }
+            }
+        });
+        Ok((addr, handle))
+    }
+
+    let (ns_addr, ns_srv) = spawn_fixed_udp(Ipv4Addr::new(203, 0, 113, 1)).await?;
+    let (proxy_addr, proxy_srv) = spawn_fixed_udp(Ipv4Addr::new(203, 0, 113, 2)).await?;
+    let (update_addr, update_srv) = spawn_fixed_udp(Ipv4Addr::new(203, 0, 113, 3)).await?;
+
+    let cfg: Config = serde_json::from_value(json!({
+        "enable-ipv6": false,
+        "ns": [format!("udp://{ns_addr}")],
+        "proxy-ns": [format!("udp://{proxy_addr}")],
+        "update-ns": [format!("udp://{update_addr}")],
+    }))?;
+    let resolver = Resolver::new(cfg, "")?;
+
+    assert_eq!(
+        resolver.direct_addresses("check.example.test", 443).await?,
+        ["203.0.113.1:443".parse::<SocketAddr>()?]
+    );
+    assert_eq!(
+        resolver.proxy_server_addresses("check.example.test", 443).await?,
+        ["203.0.113.2:443".parse::<SocketAddr>()?]
+    );
+    assert_eq!(
+        resolver.update_addresses("check.example.test", 443).await?,
+        ["203.0.113.3:443".parse::<SocketAddr>()?]
+    );
+
+    ns_srv.abort();
+    proxy_srv.abort();
+    update_srv.abort();
     Ok(())
 }

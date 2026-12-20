@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use bytes::{Buf, BufMut, Bytes};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use quinn::Connection;
 use tokio::sync::mpsc;
 
@@ -18,6 +18,7 @@ use crate::{TIMEOUT, wire};
 const MAX_PAYLOAD: usize = 65_507;
 const MAX_PARTIAL: usize = 64;
 const MAX_ASSOCIATIONS: usize = 1024;
+const MAX_PMTUD_RETRIES: usize = 3;
 
 pub struct Packet {
     pub session: u32,
@@ -26,7 +27,7 @@ pub struct Packet {
 }
 
 impl Packet {
-    pub async fn send(self, conn: &Connection, packet_id: u16) -> Result<()> {
+    fn prepare_header(&self, packet_id: u16) -> Result<Vec<u8>> {
         ensure!(
             self.payload.len() <= MAX_PAYLOAD,
             "oversized HY2 UDP payload"
@@ -36,24 +37,133 @@ impl Packet {
         header.put_u16(packet_id);
         header.extend_from_slice(&[0, 1]);
         wire::put_field(&mut header, self.address.as_bytes());
+        Ok(header)
+    }
 
-        let mtu = conn
-            .max_datagram_size()
-            .context("QUIC DATAGRAM unavailable")?;
-        let chunk = mtu
-            .checked_sub(header.len())
-            .filter(|n| *n > 0)
-            .context("HY2 address exceeds datagram size")?;
-        let count = self.payload.len().div_ceil(chunk).max(1);
-        header[7] = u8::try_from(count).context("too many HY2 UDP fragments")?;
+    fn set_packet_id(header: &mut [u8], packet_id: u16) {
+        header[4..6].copy_from_slice(&packet_id.to_be_bytes());
+    }
+
+    /// Sends all fragments using a non-blocking datagram sender, retrying from
+    /// fragment 0 with a fresh `packet_id` on mid-flight PMTUD MTU shrink.
+    fn send_with_nowait(
+        self,
+        mut max_datagram_size: impl FnMut() -> Option<usize>,
+        mut next_id: impl FnMut() -> u16,
+        mut send_frame: impl FnMut(Bytes) -> std::result::Result<(), quinn::SendDatagramError>,
+    ) -> Result<()> {
+        let mut header = self.prepare_header(next_id())?;
         let header_len = header.len();
-        for index in 0..count {
-            header[6] = index as u8;
-            let end = ((index + 1) * chunk).min(self.payload.len());
-            header.extend_from_slice(&self.payload[index * chunk..end]);
-            conn.send_datagram_wait(Bytes::copy_from_slice(&header))
-                .await?;
-            header.truncate(header_len);
+
+        for attempt in 0..MAX_PMTUD_RETRIES {
+            let mtu = max_datagram_size().context("QUIC DATAGRAM unavailable")?;
+            let chunk = mtu
+                .checked_sub(header_len)
+                .filter(|n| *n > 0)
+                .context("HY2 address exceeds datagram size")?;
+            let count = self.payload.len().div_ceil(chunk).max(1);
+            header[7] = u8::try_from(count).context("too many HY2 UDP fragments")?;
+            let mut retry = false;
+            for index in 0..count {
+                header[6] = index as u8;
+                let start = index * chunk;
+                let end = ((index + 1) * chunk).min(self.payload.len());
+                let mut frame = BytesMut::with_capacity(header_len + (end - start));
+                frame.extend_from_slice(&header);
+                frame.extend_from_slice(&self.payload[start..end]);
+                let sent = send_frame(frame.freeze());
+                match sent {
+                    Ok(()) => {}
+                    Err(quinn::SendDatagramError::TooLarge)
+                        if attempt + 1 < MAX_PMTUD_RETRIES =>
+                    {
+                        if index > 0 {
+                            Self::set_packet_id(&mut header, next_id());
+                        }
+                        retry = true;
+                        break;
+                    }
+                    Err(quinn::SendDatagramError::TooLarge) => {
+                        tracing::debug!("HY2 UDP datagram dropped after PMTUD MTU shrink");
+                        return Ok(());
+                    }
+                    Err(
+                        quinn::SendDatagramError::Disabled
+                        | quinn::SendDatagramError::UnsupportedByPeer,
+                    ) => {
+                        tracing::debug!("HY2 UDP datagram skipped: peer datagrams disabled");
+                        return Ok(());
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            if !retry {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn send_nowait(
+        self,
+        conn: &Connection,
+        next_id: impl FnMut() -> u16,
+    ) -> Result<()> {
+        self.send_with_nowait(
+            || conn.max_datagram_size(),
+            next_id,
+            |frame| conn.send_datagram(frame),
+        )
+    }
+
+    pub async fn send(
+        self,
+        conn: &Connection,
+        mut next_id: impl FnMut() -> u16,
+    ) -> Result<()> {
+        let mut header = self.prepare_header(next_id())?;
+        let header_len = header.len();
+
+        for attempt in 0..MAX_PMTUD_RETRIES {
+            let mtu = conn
+                .max_datagram_size()
+                .context("QUIC DATAGRAM unavailable")?;
+            let chunk = mtu
+                .checked_sub(header_len)
+                .filter(|n| *n > 0)
+                .context("HY2 address exceeds datagram size")?;
+            let count = self.payload.len().div_ceil(chunk).max(1);
+            header[7] = u8::try_from(count).context("too many HY2 UDP fragments")?;
+            let mut retry = false;
+            for index in 0..count {
+                header[6] = index as u8;
+                let start = index * chunk;
+                let end = ((index + 1) * chunk).min(self.payload.len());
+                let mut frame = BytesMut::with_capacity(header_len + (end - start));
+                frame.extend_from_slice(&header);
+                frame.extend_from_slice(&self.payload[start..end]);
+                let sent = conn.send_datagram_wait(frame.freeze()).await;
+                match sent {
+                    Ok(()) => {}
+                    Err(quinn::SendDatagramError::TooLarge)
+                        if attempt + 1 < MAX_PMTUD_RETRIES =>
+                    {
+                        if index > 0 {
+                            Self::set_packet_id(&mut header, next_id());
+                        }
+                        retry = true;
+                        break;
+                    }
+                    Err(quinn::SendDatagramError::TooLarge) => {
+                        tracing::debug!("HY2 UDP datagram dropped after PMTUD MTU shrink");
+                        return Ok(());
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            if !retry {
+                return Ok(());
+            }
         }
         Ok(())
     }
@@ -302,36 +412,42 @@ impl Client {
         );
         let (session, shared, packet_ids) = table.attach(&self.next_session, target, source, tx)?;
         table.associations += 1;
-        Ok(Box::new(Association {
+        let guard = Arc::new(Guard {
             _owner: owner,
             pending: self.pending.clone(),
             session,
-            conn,
-            address,
             target,
             shared,
+        });
+        let send = SendHalf {
+            _guard: guard.clone(),
+            session,
+            conn,
+            address,
+            packet_ids,
+        };
+        let recv = RecvHalf {
+            _guard: guard,
+            target,
             reply_peer: None,
             rx,
-            packet_ids,
+        };
+        Ok(Box::new(Association {
+            parts: Some((send, recv)),
         }))
     }
 }
 
-struct Association {
+struct Guard {
     // A dialer switch may drop the old outbound before this UDP flow closes.
     _owner: Arc<crate::client::Session>,
     pending: Arc<Pending>,
     session: u32,
-    conn: Connection,
-    address: String,
     target: Option<SocketAddr>,
     shared: Option<Source>,
-    reply_peer: Option<SocketAddr>,
-    rx: mpsc::Receiver<Reply>,
-    packet_ids: Arc<AtomicU16>,
 }
 
-impl Drop for Association {
+impl Drop for Guard {
     fn drop(&mut self) {
         let mut table = self.pending.lock().unwrap();
         table.associations -= 1;
@@ -352,18 +468,36 @@ impl Drop for Association {
     }
 }
 
+struct SendHalf {
+    _guard: Arc<Guard>,
+    session: u32,
+    conn: Connection,
+    address: String,
+    packet_ids: Arc<AtomicU16>,
+}
+
 #[async_trait::async_trait]
-impl calibox_transport::udp::Datagram for Association {
+impl calibox_transport::udp::DatagramSend for SendHalf {
     async fn send(&mut self, payload: Vec<u8>) -> Result<()> {
         Packet {
             session: self.session,
             address: self.address.clone(),
             payload,
         }
-        .send(&self.conn, next_packet_id(&self.packet_ids))
+        .send(&self.conn, || next_packet_id(&self.packet_ids))
         .await
     }
+}
 
+struct RecvHalf {
+    _guard: Arc<Guard>,
+    target: Option<SocketAddr>,
+    reply_peer: Option<SocketAddr>,
+    rx: mpsc::Receiver<Reply>,
+}
+
+#[async_trait::async_trait]
+impl calibox_transport::udp::DatagramRecv for RecvHalf {
     async fn recv(&mut self) -> Result<Vec<u8>> {
         loop {
             let (address, payload) = self.rx.recv().await.context("HY2 UDP connection closed")?;
@@ -385,6 +519,52 @@ impl calibox_transport::udp::Datagram for Association {
 
     fn reply_peer(&self) -> Option<SocketAddr> {
         self.reply_peer
+    }
+}
+
+struct Association {
+    parts: Option<(SendHalf, RecvHalf)>,
+}
+
+#[async_trait::async_trait]
+impl calibox_transport::udp::Datagram for Association {
+    async fn send(&mut self, payload: Vec<u8>) -> Result<()> {
+        use calibox_transport::udp::DatagramSend;
+        self.parts
+            .as_mut()
+            .context("HY2 UDP association split")?
+            .0
+            .send(payload)
+            .await
+    }
+
+    async fn recv(&mut self) -> Result<Vec<u8>> {
+        use calibox_transport::udp::DatagramRecv;
+        self.parts
+            .as_mut()
+            .context("HY2 UDP association split")?
+            .1
+            .recv()
+            .await
+    }
+
+    fn reply_peer(&self) -> Option<SocketAddr> {
+        use calibox_transport::udp::DatagramRecv;
+        self.parts.as_ref().and_then(|(_, rx)| rx.reply_peer())
+    }
+
+    fn try_split(
+        &mut self,
+    ) -> Option<(
+        Box<dyn calibox_transport::udp::DatagramSend>,
+        Box<dyn calibox_transport::udp::DatagramRecv>,
+    )> {
+        self.parts.take().map(|(tx, rx)| {
+            (
+                Box::new(tx) as Box<dyn calibox_transport::udp::DatagramSend>,
+                Box::new(rx) as Box<dyn calibox_transport::udp::DatagramRecv>,
+            )
+        })
     }
 }
 
@@ -486,6 +666,68 @@ mod tests {
         let packet = rx.decode(&f1).await?.unwrap();
         assert_eq!(packet.payload, b"alphabeta");
         assert_eq!(rx.partial.len(), MAX_PARTIAL - 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pmtud_shrink_mid_packet_retries_with_fresh_packet_id() -> Result<()> {
+        // Header for "host.invalid:53" is 4 + 2 + 2 + 1 + 15 = 24 bytes.
+        // Initial MTU 44 -> chunk 20 -> 35-byte payload splits into 2 fragments (20 + 15).
+        // After fragment 0 succeeds, PMTUD shrinks MTU to 36 -> chunk 12 -> 3 fragments (12 + 12 + 11).
+        let payload: Vec<u8> = (0u8..35).collect();
+        let mtu = std::cell::Cell::new(44usize);
+        let mut next_pid = 0u16;
+        let mut sent_frames = Vec::new();
+        let mut shrank = false;
+
+        Packet {
+            session: 7,
+            address: "host.invalid:53".to_owned(),
+            payload: payload.clone(),
+        }
+        .send_with_nowait(
+            || Some(mtu.get()),
+            || {
+                next_pid = next_pid.wrapping_add(1).max(1);
+                next_pid
+            },
+            |frame| {
+                // Shrink MTU on fragment 1 of the first attempt.
+                if !shrank && frame[6] == 1 {
+                    shrank = true;
+                    mtu.set(36);
+                    return Err(quinn::SendDatagramError::TooLarge);
+                }
+                if frame.len() > mtu.get() {
+                    return Err(quinn::SendDatagramError::TooLarge);
+                }
+                sent_frames.push(frame);
+                Ok(())
+            },
+        )?;
+
+        // First attempt sent fragment 0 with pid=1 (count=2); retry allocated pid=2 (count=3).
+        assert_eq!(next_pid, 2);
+        assert_eq!(sent_frames.len(), 4);
+        assert_eq!(u16::from_be_bytes([sent_frames[0][4], sent_frames[0][5]]), 1);
+        assert_eq!(sent_frames[0][7], 2);
+        for (idx, frame) in sent_frames[1..].iter().enumerate() {
+            assert_eq!(u16::from_be_bytes([frame[4], frame[5]]), 2);
+            assert_eq!(frame[6], idx as u8);
+            assert_eq!(frame[7], 3);
+        }
+
+        // Receiver ignores the orphaned pid=1 fragment and reassembles pid=2 cleanly.
+        let mut rx = Receiver::default();
+        let mut reassembled = None;
+        for frame in &sent_frames {
+            if let Some(pkt) = rx.decode(frame).await? {
+                reassembled = Some(pkt);
+            }
+        }
+        let pkt = reassembled.expect("packet reassembled after mid-flight PMTUD shrink");
+        assert_eq!(pkt.session, 7);
+        assert_eq!(pkt.payload, payload);
         Ok(())
     }
 }

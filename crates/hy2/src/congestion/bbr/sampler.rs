@@ -467,12 +467,16 @@ impl BandwidthSampler {
     ) -> SendTimeState {
         self.total_bytes_lost = self.total_bytes_lost.wrapping_add(bytes_lost);
         self.connection_state_map
-            .get(packet_number)
+            .remove(packet_number)
             .map(|sent| SendTimeState {
                 is_valid: true,
                 ..sent.send_time_state
             })
             .unwrap_or_default()
+    }
+
+    pub(super) fn remove_packet(&mut self, packet_number: PacketNumber) {
+        self.connection_state_map.remove(packet_number);
     }
 
     pub(super) fn on_app_limited(&mut self) {
@@ -522,7 +526,7 @@ impl BandwidthSampler {
         packet_number: PacketNumber,
     ) -> BandwidthSample {
         let mut sample = BandwidthSample::new();
-        let Some(sent) = self.connection_state_map.get(packet_number).copied() else {
+        let Some(sent) = self.connection_state_map.remove(packet_number) else {
             return sample;
         };
 

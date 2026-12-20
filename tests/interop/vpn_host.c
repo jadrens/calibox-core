@@ -165,8 +165,8 @@ int main(void) {
     FILE *out = fopen(config, "wx");
     assert(out);
     fprintf(out, "inbounds:\n  - {name: vpn, type: socks5, listen: '127.0.0.1:%d'}\n"
-            "proxy:\n  tun: {inbound: vpn, stack: smoltcp, mtu: 1420, endpoint-independent-nat: true}\n"
-            "dns: {enable: true, mode: fake-ip, dns-hijack: true, listen: '127.0.0.1:%d'}\n"
+            "proxy:\n  tun: {inbound: vpn, stack: smoltcp, mtu: 1420, enable-endpoint-independent-nat: true}\n"
+            "dns: {enable: true, mode: fake-ip, enable-dns-hijack: true, listen: '127.0.0.1:%d'}\n"
             "route:\n  - 'AND,((UID,12345),(PROCESS-NAME,org.example.vpn)),DIRECT'\n  - MATCH,REJECT\n",
             ntohs(proxy.sin_port), ntohs(dns.sin_port));
     fclose(out);

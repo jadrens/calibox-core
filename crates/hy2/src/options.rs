@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 use quinn::{
     TransportConfig, VarInt,
-    congestion::{BbrConfig, NewRenoConfig},
+    congestion::{CubicConfig, NewRenoConfig},
 };
 use serde::Deserialize;
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
@@ -13,17 +13,21 @@ pub struct User {
 }
 
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct ServerTls {
-    pub certificates: Vec<Certificate>,
+    pub certs: Vec<Certificate>,
+    pub alpn: Option<Vec<String>>,
+    pub client_ca_file: Option<PathBuf>,
+    pub client_ca: Option<Vec<String>>,
 }
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Certificate {
-    pub certificate: Option<Vec<String>>,
+    pub cert: Option<Vec<String>>,
     pub key: Option<Vec<String>>,
-    pub certificate_file: Option<PathBuf>,
+    pub cert_file: Option<PathBuf>,
     pub key_file: Option<PathBuf>,
+    pub server_names: Option<Vec<String>>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -47,13 +51,61 @@ pub enum Masquerade {
     #[serde(rename = "proxy", rename_all = "kebab-case")]
     Proxy {
         url: String,
-        #[serde(default)]
+        #[serde(default, rename = "enable-rewrite-host")]
         rewrite_host: bool,
-        #[serde(default)]
+        #[serde(default, rename = "enable-x-forwarded")]
         x_forwarded: bool,
-        #[serde(default)]
+        #[serde(default, rename = "disable-cert-verify")]
         insecure: bool,
     },
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmptySecurityConfig {}
+
+#[derive(Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum InboundSecurity {
+    None {
+        #[serde(default)]
+        config: EmptySecurityConfig,
+    },
+    Obfs {
+        config: crate::obfs::Obfs,
+    },
+    Masque {
+        #[serde(default)]
+        config: Masquerade,
+    },
+}
+
+impl Default for InboundSecurity {
+    fn default() -> Self {
+        Self::None {
+            config: EmptySecurityConfig {},
+        }
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum OutboundSecurity {
+    None {
+        #[serde(default)]
+        config: EmptySecurityConfig,
+    },
+    Obfs {
+        config: crate::obfs::Obfs,
+    },
+}
+
+impl Default for OutboundSecurity {
+    fn default() -> Self {
+        Self::None {
+            config: EmptySecurityConfig {},
+        }
+    }
 }
 impl Masquerade {
     /// The fixed reply of the `404` and `string` modes.
@@ -97,12 +149,18 @@ impl Masquerade {
 
 #[derive(Clone, Deserialize, Default)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+struct Brutal {
+    up: Option<String>,
+    down: Option<String>,
+    disable_loss_compensation: Option<bool>,
+}
+
+#[derive(Clone, Deserialize, Default)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Quic {
     congestion: Option<String>,
     bbr_profile: Option<String>,
-    brutal_up: Option<String>,
-    brutal_down: Option<String>,
-    brutal_disable_loss_compensation: Option<bool>,
+    brutal: Option<Brutal>,
     max_idle_timeout: u64,
     keep_alive_period: u64,
     max_incoming_streams: u32,
@@ -113,6 +171,8 @@ pub struct Quic {
     disable_path_mtu_discovery: bool,
     disable_gso: bool,
     disable_chrome_parrot: Option<bool>,
+    cwnd: u64,
+    udp_mtu: u16,
 }
 /// A receive window as advertised in the handshake and as applied afterwards.
 /// quic-go grows a window from its initial to its maximum size. Quinn keeps
@@ -157,38 +217,37 @@ impl Tuning {
 impl Quic {
     pub fn brutal(&self) -> Result<Option<crate::brutal::Policy>> {
         use crate::brutal::{Policy, bandwidth};
-        let mode = self.congestion.as_deref();
-        if !matches!(mode, Some("brutal" | "force-brutal")) {
+        let mode = self.congestion.as_deref().unwrap_or("bbr");
+        if !matches!(mode, "brutal" | "force-brutal") {
             ensure!(
-                self.brutal_up.is_none()
-                    && self.brutal_down.is_none()
-                    && self.brutal_disable_loss_compensation.is_none(),
-                "Brutal settings require congestion: brutal or force-brutal"
+                self.brutal.is_none(),
+                "quic.brutal requires congestion: brutal or force-brutal"
             );
             return Ok(None);
         }
-        let up = self
-            .brutal_up
-            .as_deref()
+        let brutal = self.brutal.as_ref();
+        let up = brutal
+            .and_then(|b| b.up.as_deref())
             .map(bandwidth)
             .transpose()?
             .unwrap_or(0);
-        let down = self
-            .brutal_down
-            .as_deref()
+        let down = brutal
+            .and_then(|b| b.down.as_deref())
             .map(bandwidth)
             .transpose()?
             .unwrap_or(0);
-        let force = mode == Some("force-brutal");
+        let force = mode == "force-brutal";
         ensure!(
             up > 0 || (down > 0 && !force),
-            "force-brutal requires brutal-up, brutal requires at least one rate"
+            "force-brutal requires brutal.up, brutal requires at least one rate"
         );
         Ok(Some(Policy {
             up,
             down,
             force,
-            compensate: !self.brutal_disable_loss_compensation.unwrap_or(false),
+            compensate: !brutal
+                .and_then(|b| b.disable_loss_compensation)
+                .unwrap_or(false),
         }))
     }
 
@@ -246,49 +305,108 @@ impl Quic {
             && Duration::from_secs(self.keep_alive_period) >= crate::chrome::MAX_IDLE_TIMEOUT
     }
 
-    pub fn transport(&self, client: bool, early: bool, obfs: bool) -> Result<Arc<TransportConfig>> {
+    pub fn transport(
+        &self,
+        client: bool,
+        early: bool,
+        obfs: Option<Option<u16>>,
+    ) -> Result<Arc<TransportConfig>> {
         use crate::congestion::{BbrProfile, ProfileFactory};
         let mut t = TransportConfig::default();
+        let mode = self.congestion.as_deref().unwrap_or("bbr");
         ensure!(
             client || self.disable_chrome_parrot != Some(false),
             "Chrome Parrot is client only"
         );
         ensure!(
-            self.bbr_profile.is_none() || self.congestion.as_deref() == Some("bbr"),
+            self.bbr_profile.is_none() || mode == "bbr",
             "bbr-profile requires congestion: bbr"
         );
+        if self.cwnd != 0 {
+            ensure!((4..=20000).contains(&self.cwnd), "invalid QUIC cwnd");
+        }
+        let max_quic_mtu: u16 = match obfs {
+            Some(max_pkt) => max_pkt
+                .unwrap_or(1452)
+                .saturating_sub(crate::obfs::SALT_LEN as u16)
+                .min(1452 - crate::obfs::SALT_LEN as u16),
+            None => 1452,
+        };
+        if self.udp_mtu != 0 {
+            ensure!(
+                (1200..=max_quic_mtu).contains(&self.udp_mtu),
+                "invalid QUIC udp-mtu"
+            );
+        }
+        let initial_mtu = if self.udp_mtu != 0 {
+            u64::from(self.udp_mtu)
+        } else {
+            1200
+        };
+        let cwnd_bytes = self.cwnd * initial_mtu.min(1280);
+        let cwnd_packets = (self.cwnd != 0)
+            .then(|| i64::try_from(self.cwnd))
+            .transpose()?;
         if let Some(policy) = self.brutal()? {
+            ensure!(
+                self.cwnd == 0,
+                "cannot set cwnd with brutal congestion control"
+            );
             t.congestion_controller_factory(Arc::new(policy));
         } else {
-            match self.congestion.as_deref() {
-                Some("reno") => {
-                    t.congestion_controller_factory(Arc::new(NewRenoConfig::default()));
+            match mode {
+                "reno" => {
+                    let mut reno = NewRenoConfig::default();
+                    if self.cwnd != 0 {
+                        reno.initial_window(cwnd_bytes);
+                    }
+                    t.congestion_controller_factory(Arc::new(reno));
                 }
-                Some("bbr") => {
-                    match self.bbr_profile.as_deref().unwrap_or("standard") {
-                        "standard" => {
-                            t.congestion_controller_factory(Arc::new(BbrConfig::default()))
-                        }
-                        "aggressive" => t.congestion_controller_factory(Arc::new(ProfileFactory(
-                            BbrProfile::Aggressive,
-                        ))),
-                        "conservative" => t.congestion_controller_factory(Arc::new(
-                            ProfileFactory(BbrProfile::Conservative),
-                        )),
+                "bbr" => {
+                    let profile = match self.bbr_profile.as_deref().unwrap_or("standard") {
+                        "standard" => BbrProfile::Standard,
+                        "aggressive" => BbrProfile::Aggressive,
+                        "conservative" => BbrProfile::Conservative,
                         _ => anyhow::bail!("unsupported BBR profile"),
                     };
+                    t.congestion_controller_factory(Arc::new(ProfileFactory(
+                        profile,
+                        cwnd_packets,
+                    )));
                 }
-                None | Some("cubic") => {}
+                "cubic" => {
+                    let mut cubic = CubicConfig::default();
+                    if self.cwnd != 0 {
+                        cubic.initial_window(cwnd_bytes);
+                    }
+                    t.congestion_controller_factory(Arc::new(cubic));
+                }
                 _ => anyhow::bail!("unsupported QUIC congestion control"),
             }
         }
+        const DEFAULT_STREAM_RWND: u64 = 8 * 1024 * 1024;
+        const DEFAULT_CONN_RWND: u64 = 20 * 1024 * 1024;
         let [stream, connection] = self.windows()?;
+        let chrome = client && self.chrome(early);
         if let Some(size) = stream.0 {
             t.stream_receive_window(size);
+        } else if !chrome {
+            t.stream_receive_window(VarInt::from_u64(DEFAULT_STREAM_RWND).expect("valid stream window"));
         }
         if let Some(size) = connection.0 {
             t.receive_window(size);
+        } else if !chrome {
+            t.receive_window(VarInt::from_u64(DEFAULT_CONN_RWND).expect("valid conn window"));
         }
+        let target_send_window = connection
+            .1
+            .or(connection.0)
+            .map(u64::from)
+            .unwrap_or(DEFAULT_CONN_RWND)
+            .max(DEFAULT_CONN_RWND);
+        t.send_window(target_send_window);
+        t.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
+        t.datagram_send_buffer_size(4 * 1024 * 1024);
         if self.max_idle_timeout != 0 {
             ensure!(
                 (4..=120).contains(&self.max_idle_timeout),
@@ -302,8 +420,6 @@ impl Quic {
                 "invalid QUIC keepalive"
             );
             t.keep_alive_interval(Some(Duration::from_secs(self.keep_alive_period)));
-        } else if client {
-            t.keep_alive_interval(Some(Duration::from_secs(10)));
         }
         if self.max_incoming_streams != 0 {
             ensure!(
@@ -312,17 +428,34 @@ impl Quic {
             );
             t.max_concurrent_bidi_streams(self.max_incoming_streams.into());
         }
-        if self.disable_path_mtu_discovery {
-            t.mtu_discovery_config(None);
-        } else if obfs {
-            // Keep the obfuscated datagram within what the plain one may use.
-            let mut mtu = quinn::MtuDiscoveryConfig::default();
-            mtu.upper_bound(1452 - crate::obfs::SALT_LEN as u16);
-            t.mtu_discovery_config(Some(mtu));
-        }
-        t.enable_segmentation_offload(!self.disable_gso);
-        if client && self.chrome(early) {
+        t.enable_segmentation_offload(!self.disable_gso && obfs.is_none());
+        if chrome {
             crate::chrome::configure(&mut t)?;
+        }
+        if self.udp_mtu != 0 {
+            t.initial_mtu(self.udp_mtu);
+            if chrome {
+                t.min_mtu(self.udp_mtu.min(crate::chrome::INITIAL_PACKET_SIZE));
+            }
+            if self.disable_path_mtu_discovery {
+                t.mtu_discovery_config(None);
+            } else {
+                let mut mtu = quinn::MtuDiscoveryConfig::default();
+                mtu.upper_bound(self.udp_mtu);
+                t.mtu_discovery_config(Some(mtu));
+            }
+        } else {
+            if chrome && max_quic_mtu < crate::chrome::INITIAL_PACKET_SIZE {
+                t.initial_mtu(max_quic_mtu).min_mtu(max_quic_mtu);
+            }
+            if self.disable_path_mtu_discovery {
+                t.mtu_discovery_config(None);
+            } else if obfs.is_some() {
+                // Keep the obfuscated datagram within what the plain one may use.
+                let mut mtu = quinn::MtuDiscoveryConfig::default();
+                mtu.upper_bound(max_quic_mtu);
+                t.mtu_discovery_config(Some(mtu));
+            }
         }
         Ok(Arc::new(t))
     }

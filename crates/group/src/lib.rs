@@ -11,6 +11,7 @@ pub struct Group {
     #[serde(rename = "type")]
     pub kind: String,
     pub proxies: Vec<String>,
+    #[serde(rename = "enable-hidden")]
     pub hidden: Option<bool>,
 }
 

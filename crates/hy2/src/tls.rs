@@ -1,6 +1,11 @@
-use std::{path::Path, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, ensure};
+use base64::Engine as _;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rustls::{
     DigitallySignedStruct, RootCertStore, SignatureScheme,
@@ -10,10 +15,17 @@ use rustls::{
     },
     crypto::{CryptoProvider, aws_lc_rs, verify_tls12_signature, verify_tls13_signature},
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject},
+    server::{ClientHello, ResolvesServerCert},
+    sign::CertifiedKey,
     version::TLS13,
 };
+use x509_parser::{
+    certificate::X509Certificate,
+    extensions::GeneralName,
+    prelude::FromDer,
+};
 
-use crate::{Inbound, Proxy};
+use crate::{Inbound, Proxy, obfs::Obfs};
 
 fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
     let certs = CertificateDer::pem_file_iter(path)?.collect::<Result<Vec<_>, _>>()?;
@@ -21,32 +33,248 @@ fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
     Ok(certs)
 }
 
-pub fn server(config: &Inbound) -> Result<quinn::ServerConfig> {
-    let (certs, key) = match (&config.cert, &config.key, &config.tls) {
-        (Some(cert), Some(key), None) => (certificates(cert)?, PrivateKeyDer::from_pem_file(key)?),
-        (None, None, Some(tls)) if tls.certificates.len() == 1 => {
-            let pair = &tls.certificates[0];
-            let certs = match (&pair.certificate_file, &pair.certificate) {
-                (Some(path), None) => certificates(path)?,
-                (None, Some(lines)) => CertificateDer::pem_slice_iter(lines.join("\n").as_bytes())
-                    .collect::<Result<Vec<_>, _>>()?,
-                _ => anyhow::bail!("expected one HY2 certificate source"),
-            };
-            let key = match (&pair.key_file, &pair.key) {
-                (Some(path), None) => PrivateKeyDer::from_pem_file(path)?,
-                (None, Some(lines)) => PrivateKeyDer::from_pem_slice(lines.join("\n").as_bytes())?,
-                _ => anyhow::bail!("expected one HY2 key source"),
-            };
-            (certs, key)
-        }
-        _ => anyhow::bail!("expected one HY2 certificate pair"),
+fn inline_certificates(lines: &[String]) -> Result<Vec<CertificateDer<'static>>> {
+    let certs =
+        CertificateDer::pem_slice_iter(lines.join("\n").as_bytes()).collect::<Result<Vec<_>, _>>()?;
+    ensure!(!certs.is_empty(), "empty HY2 inline certificate");
+    Ok(certs)
+}
+
+fn load_optional_cert_source(
+    file: Option<&Path>,
+    inline: Option<&[String]>,
+    label: &str,
+) -> Result<Option<Vec<CertificateDer<'static>>>> {
+    match (file, inline) {
+        (None, None) => Ok(None),
+        (Some(path), None) => certificates(path).map(Some),
+        (None, Some(lines)) => inline_certificates(lines).map(Some),
+        (Some(_), Some(_)) => anyhow::bail!("HY2 {label}-file and {label} are mutually exclusive"),
+    }
+}
+
+fn load_cert_source(
+    file: Option<&Path>,
+    inline: Option<&[String]>,
+    label: &str,
+) -> Result<Vec<CertificateDer<'static>>> {
+    load_optional_cert_source(file, inline, label)?
+        .with_context(|| format!("expected one HY2 {label} source"))
+}
+
+fn load_key_source(
+    file: Option<&Path>,
+    inline: Option<&[String]>,
+    label: &str,
+) -> Result<PrivateKeyDer<'static>> {
+    match (file, inline) {
+        (Some(path), None) => Ok(PrivateKeyDer::from_pem_file(path)?),
+        (None, Some(lines)) => Ok(PrivateKeyDer::from_pem_slice(lines.join("\n").as_bytes())?),
+        _ => anyhow::bail!("expected one HY2 {label} source"),
+    }
+}
+
+fn resolve_alpn(alpn: Option<&[String]>) -> Result<Vec<Vec<u8>>> {
+    let Some(list) = alpn else {
+        return Ok(vec![b"h3".to_vec()]);
     };
-    let mut tls =
-        rustls::ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-            .with_protocol_versions(&[&TLS13])?
-            .with_no_client_auth()
-            .with_single_cert(certs, key)?;
-    tls.alpn_protocols = vec![b"h3".to_vec()];
+    ensure!(!list.is_empty(), "HY2 tls alpn cannot be empty");
+    let mut protocols = Vec::with_capacity(list.len());
+    for item in list {
+        ensure!(
+            !item.is_empty() && item.len() <= 255,
+            "invalid HY2 tls alpn entry"
+        );
+        protocols.push(item.as_bytes().to_vec());
+    }
+    Ok(protocols)
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum SniPattern {
+    Exact(String),
+    Wildcard(String),
+}
+
+fn parse_sni_pattern(raw: &str) -> Result<SniPattern> {
+    ensure!(
+        !raw.is_empty() && !raw.chars().any(|c| c.is_whitespace() || c.is_control()),
+        "invalid HY2 TLS server name"
+    );
+    let normalized = raw.trim_end_matches('.').to_ascii_lowercase();
+    if let Some(suffix) = normalized.strip_prefix("*.") {
+        ensure!(
+            !suffix.is_empty()
+                && !suffix.contains('*')
+                && !suffix.starts_with('.')
+                && !suffix.ends_with('.')
+                && !suffix.contains(".."),
+            "invalid HY2 TLS wildcard server name"
+        );
+        Ok(SniPattern::Wildcard(suffix.to_owned()))
+    } else {
+        ensure!(
+            !normalized.is_empty()
+                && !normalized.contains('*')
+                && !normalized.starts_with('.')
+                && !normalized.ends_with('.')
+                && !normalized.contains(".."),
+            "invalid HY2 TLS server name"
+        );
+        Ok(SniPattern::Exact(normalized))
+    }
+}
+
+fn extract_cert_sni_patterns(leaf_der: &[u8]) -> Result<Vec<SniPattern>> {
+    let (_, cert) =
+        X509Certificate::from_der(leaf_der).context("invalid HY2 leaf X.509 certificate")?;
+    let mut patterns = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(san) = cert
+        .subject_alternative_name()
+        .context("invalid HY2 certificate SAN extension")?
+    {
+        for name in &san.value.general_names {
+            if let GeneralName::DNSName(dns) = name
+                && let Ok(pattern) = parse_sni_pattern(dns)
+                && seen.insert(pattern.clone())
+            {
+                patterns.push(pattern);
+            }
+        }
+    }
+    if patterns.is_empty() {
+        for cn in cert.subject().iter_common_name() {
+            if let Ok(raw) = cn.as_str()
+                && let Ok(pattern) = parse_sni_pattern(raw)
+                && seen.insert(pattern.clone())
+            {
+                patterns.push(pattern);
+            }
+        }
+    }
+    Ok(patterns)
+}
+
+#[derive(Debug)]
+struct SniCertResolver {
+    default: Arc<CertifiedKey>,
+    exact: HashMap<String, Arc<CertifiedKey>>,
+    wildcards: HashMap<String, Arc<CertifiedKey>>,
+}
+
+impl ResolvesServerCert for SniCertResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        if let Some(sni) = client_hello.server_name() {
+            let normalized = sni.trim_end_matches('.').to_ascii_lowercase();
+            if let Some(cert) = self.exact.get(&normalized) {
+                return Some(cert.clone());
+            }
+            if let Some((_, suffix)) = normalized.split_once('.')
+                && let Some(cert) = self.wildcards.get(suffix)
+            {
+                return Some(cert.clone());
+            }
+        }
+        Some(self.default.clone())
+    }
+}
+
+pub fn server(config: &Inbound) -> Result<quinn::ServerConfig> {
+    ensure!(
+        !config.tls.certs.is_empty(),
+        "expected at least one HY2 certificate"
+    );
+    let provider = Arc::new(aws_lc_rs::default_provider());
+    let mut default = None;
+    let mut exact = HashMap::new();
+    let mut wildcards = HashMap::new();
+
+    for (index, pair) in config.tls.certs.iter().enumerate() {
+        let certs = load_cert_source(
+            pair.cert_file.as_deref(),
+            pair.cert.as_deref(),
+            "certificate",
+        )?;
+        let key = load_key_source(pair.key_file.as_deref(), pair.key.as_deref(), "key")?;
+        let certified = Arc::new(
+            CertifiedKey::from_der(certs, key, &provider)
+                .context("invalid HY2 certificate or private key")?,
+        );
+        let patterns = if let Some(explicit) = &pair.server_names {
+            ensure!(
+                !explicit.is_empty(),
+                "HY2 tls.certs[].server-names cannot be empty"
+            );
+            let mut parsed = Vec::with_capacity(explicit.len());
+            let mut seen_local = HashSet::new();
+            for name in explicit {
+                let pattern = parse_sni_pattern(name)?;
+                ensure!(
+                    seen_local.insert(pattern.clone()),
+                    "duplicate HY2 TLS server name"
+                );
+                parsed.push(pattern);
+            }
+            parsed
+        } else {
+            extract_cert_sni_patterns(certified.cert[0].as_ref())?
+        };
+        if config.tls.certs.len() > 1 && index > 0 {
+            ensure!(
+                !patterns.is_empty(),
+                "non-default HY2 certificate has no DNS SAN/CN or server-names"
+            );
+        }
+        for pattern in patterns {
+            match pattern {
+                SniPattern::Exact(name) => {
+                    ensure!(
+                        exact.insert(name, certified.clone()).is_none(),
+                        "duplicate HY2 TLS server name"
+                    );
+                }
+                SniPattern::Wildcard(suffix) => {
+                    ensure!(
+                        wildcards.insert(suffix, certified.clone()).is_none(),
+                        "duplicate HY2 TLS server name"
+                    );
+                }
+            }
+        }
+        if default.is_none() {
+            default = Some(certified);
+        }
+    }
+
+    let resolver = Arc::new(SniCertResolver {
+        default: default.context("expected at least one HY2 certificate")?,
+        exact,
+        wildcards,
+    });
+    let client_ca = load_optional_cert_source(
+        config.tls.client_ca_file.as_deref(),
+        config.tls.client_ca.as_deref(),
+        "client-ca",
+    )?;
+    let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&TLS13])?;
+    let builder = if let Some(ca_certs) = client_ca {
+        let mut roots = RootCertStore::empty();
+        for cert in ca_certs {
+            roots.add(cert)?;
+        }
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            provider,
+        )
+        .build()?;
+        builder.with_client_cert_verifier(verifier)
+    } else {
+        builder.with_no_client_auth()
+    };
+    let mut tls = builder.with_cert_resolver(resolver);
+    tls.alpn_protocols = resolve_alpn(config.tls.alpn.as_deref())?;
     if config.enable_zero_rtt {
         // Uses rustls's default stateless Ticketer without single-use anti-replay tracking,
         // matching Xray's 0-RTT baseline.
@@ -56,7 +284,7 @@ pub fn server(config: &Inbound) -> Result<quinn::ServerConfig> {
     server.transport_config(config.quic.transport(
         false,
         config.enable_zero_rtt,
-        config.obfs.is_some(),
+        config.obfs().map(Obfs::max_packet_size),
     )?);
     Ok(server)
 }
@@ -64,12 +292,35 @@ pub fn server(config: &Inbound) -> Result<quinn::ServerConfig> {
 pub fn client(config: &Proxy) -> Result<quinn::ClientConfig> {
     ServerName::try_from(config.sni.as_ref().unwrap_or(&config.server).as_str())
         .context("invalid HY2 TLS server name")?;
+    let has_client_cert = config.client_cert_file.is_some() || config.client_cert.is_some();
+    let has_client_key = config.client_key_file.is_some() || config.client_key.is_some();
+    let client_auth = if !has_client_cert && !has_client_key {
+        None
+    } else {
+        ensure!(
+            (config.client_cert_file.is_some() ^ config.client_cert.is_some())
+                && (config.client_key_file.is_some() ^ config.client_key.is_some()),
+            "HY2 client mTLS requires one certificate source and one key source"
+        );
+        Some((
+            load_cert_source(
+                config.client_cert_file.as_deref(),
+                config.client_cert.as_deref(),
+                "client certificate",
+            )?,
+            load_key_source(
+                config.client_key_file.as_deref(),
+                config.client_key.as_deref(),
+                "client key",
+            )?,
+        ))
+    };
     let provider = Arc::new(aws_lc_rs::default_provider());
     let pin = config.pin_sha256.as_deref().map(pin).transpose()?;
     let verifier: Arc<dyn ServerCertVerifier> = if config.skip_cert_verify {
         ensure!(
             config.ca.is_none(),
-            "HY2 ca has no effect with skip-cert-verify"
+            "HY2 ca has no effect with disable-cert-verify"
         );
         Arc::new(Unverified(provider.clone()))
     } else {
@@ -91,14 +342,33 @@ pub fn client(config: &Proxy) -> Result<quinn::ClientConfig> {
         }),
         None => verifier,
     };
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&TLS13])?
+    let builder = rustls::ClientConfig::builder_with_provider(provider);
+    let builder = if let Some(raw_ech) = &config.ech_config {
+        let cleaned: String = raw_ech
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        ensure!(!cleaned.is_empty(), "empty HY2 ech-config");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(cleaned)
+            .context("invalid HY2 ech-config base64")?;
+        let ech_bytes = rustls::pki_types::EchConfigListBytes::from(decoded);
+        let ech = rustls::client::EchConfig::new(ech_bytes, aws_lc_rs::hpke::ALL_SUPPORTED_SUITES)
+            .context("invalid HY2 ech-config")?;
+        builder.with_ech(rustls::client::EchMode::Enable(ech))?
+    } else {
+        builder.with_protocol_versions(&[&TLS13])?
+    };
+    let builder = builder
         .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
-    tls.alpn_protocols = vec![b"h3".to_vec()];
+        .with_custom_certificate_verifier(verifier);
+    let mut tls = match client_auth {
+        Some((certs, key)) => builder.with_client_auth_cert(certs, key)?,
+        None => builder.with_no_client_auth(),
+    };
+    tls.alpn_protocols = resolve_alpn(config.alpn.as_deref())?;
     tls.enable_early_data = config.enable_zero_rtt;
-    let chrome = config.quic.chrome(config.enable_zero_rtt);
+    let chrome = config.quic.chrome(config.enable_zero_rtt) && config.ech_config.is_none();
     if chrome {
         tls.resumption = rustls::client::Resumption::disabled();
         tls.cert_decompressors
@@ -115,8 +385,8 @@ pub fn client(config: &Proxy) -> Result<quinn::ClientConfig> {
     }
     client.transport_config(config.quic.transport(
         true,
-        config.enable_zero_rtt,
-        config.obfs.is_some(),
+        config.chrome_suppressed(),
+        config.obfs().map(Obfs::max_packet_size),
     )?);
     Ok(client)
 }

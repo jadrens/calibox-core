@@ -10,33 +10,51 @@ Rust 2024 进程内 Shadowsocks 入站和出站。协议加解密使用 shadowso
 
 外层传入 `kind`（即 `type`）以及监听地址、名称。下表列出全部合法组合，名称区分大小写，额外字段和别名均会报错。
 
-| kind | cipher | password |
-| --- | --- | --- |
-| ss | aes-128-gcm | 非空口令 |
-| ss | aes-256-gcm | 非空口令 |
-| ss | chacha20-ietf-poly1305 | 非空口令 |
-| ss2022 | 2022-blake3-aes-128-gcm | 16 字节随机密钥的标准 Base64 |
-| ss2022 | 2022-blake3-aes-256-gcm | 32 字节随机密钥的标准 Base64 |
-| ss2022 | 2022-blake3-chacha20-poly1305 | 32 字节随机密钥的标准 Base64 |
+| kind | cipher | password | 兼容性 |
+| --- | --- | --- | --- |
+| ss | aes-128-gcm | 非空口令 | 标准 SIP004 |
+| ss | aes-256-gcm | 非空口令 | 标准 SIP004 |
+| ss | chacha20-ietf-poly1305 | 非空口令 | 标准 SIP004 |
+| ss | none / plain | 任意或空字符串 | **零加密裸地址帧**（建议配合 `transport.type: adtp-*` 的 PSK 鉴权或传输层加密使用） |
+| ss | chacha8-lite | 非空口令 | **仅 Calibox 互通**（单连续 ChaCha8 密钥流 + 64-bit SipHash-1-3 帧 MAC，每块仅 10B 开销，零乘法、零 SIMD 依赖，专为无 AES-NI/AVX2 弱 CPU 设计） |
+| ss | chacha8-ietf-poly1305 | 非空口令 | **仅 Calibox 互通，不向后兼容标准 SS**（面向无 AES-NI / ARMv8-Crypto 硬件加速设备，内置 64-bit `u128` Poly1305 加速） |
+| ss | chacha12-ietf-poly1305 | 非空口令 | **仅 Calibox 互通，不向后兼容标准 SS**（面向无硬件加速设备，12 轮安全余量更高） |
+| ss2022 | 2022-blake3-aes-128-gcm | 16 字节随机密钥的标准 Base64 | 标准 SIP022 |
+| ss2022 | 2022-blake3-aes-256-gcm | 32 字节随机密钥的标准 Base64 | 标准 SIP022 |
+| ss2022 | 2022-blake3-chacha20-poly1305 | 32 字节随机密钥的标准 Base64 | 标准 SIP022 |
+| ss2022 | 2022-blake3-none | 16 或 32 字节随机密钥的标准 Base64 | **仅 Calibox 互通**（完整 SIP022 ChaCha8-Poly1305 头部加密、目标地址隐藏与 ±30s 防重放鉴权 + 数据面零加密直通，专为中转→落地设计） |
+| ss2022 | 2022-blake3-chacha8-lite | 16 或 32 字节随机密钥的标准 Base64 | **仅 Calibox 互通**（完整 SIP022 头部加密鉴权 + 单连续 ChaCha8 密钥流 + SipHash-1-3 MAC，弱 CPU 全载荷加密首选） |
+| ss2022 | 2022-blake3-chacha8-poly1305 | 16 或 32 字节随机密钥的标准 Base64 | **仅 Calibox 互通，不向后兼容标准 SS2022**（TCP 使用 ChaCha8-IETF-Poly1305，UDP 使用 XChaCha8-Poly1305） |
+| ss2022 | 2022-blake3-chacha12-poly1305 | 16 或 32 字节随机密钥的标准 Base64 | **仅 Calibox 互通，不向后兼容标准 SS2022**（TCP 使用 ChaCha12-IETF-Poly1305，UDP 使用 XChaCha12-Poly1305） |
 
-SS2022 使用单一预共享密钥，两端系统时钟需同步。下面的占位符由调用方替换。两种配置的 `udp` 均默认开启。关闭后，入站只绑定 TCP，出站对 UDP 请求返回错误。
+> **兼容性提示**：`chacha8-ietf-poly1305`、`chacha12-ietf-poly1305`、`2022-blake3-chacha8-poly1305` 与 `2022-blake3-chacha12-poly1305` 为 Calibox 专有软件高速加密扩展，针对无 AES 硬件指令集的路由器、低功耗 ARM/MIPS/RISC-V 或虚拟化环境优化，**不能与任何第三方标准 Shadowsocks / Shadowsocks-2022 客户端或服务端互通**（两端必须均为 Calibox）。
 
-### 可选传输与扩展字段
+SS2022 使用单一预共享密钥，两端系统时钟需同步。下面的占位符由调用方替换。两种配置的 `enable-udp` 均默认开启。关闭后，入站只绑定 TCP，出站对 UDP 请求返回错误。
 
-入站 `Inbound` 和出站 `Proxy` 均支持以下可选字段（kebab-case）：
+### 统一 `transport` 传输层与插件支持
 
-- `tfo`（布尔值，默认 `false`）：开启 TCP Fast Open。Linux/Android 上入站设置 `TCP_FASTOPEN`（队列 128），出站设置 `TCP_FASTOPEN_CONNECT`；不支持的内核或平台自动回退为普通 TCP。
-- `plugin`（字符串，可选）与 `plugin-opts`（SIP003 `k=v;flag` 字符串或 JSON 对象，可选）：
-  - `obfs` / `obfs-local` / `obfs-server` / `simple-obfs`（进程内）：`obfs`（`http` / `tls`，默认 `http`）、`obfs-host`（默认 `bing.com`）、`obfs-uri`（默认 `/`）。
-  - `v2ray-plugin`（进程内）：`mode`（`websocket`）、`tls`（布尔值）、`host`、`path`（默认 `/`）、`headers`（对象）、`skip-cert-verify`（布尔值）；服务端开启 `tls` 时需提供 `certificate` 与 `private-key`（PEM 文件路径或内联 PEM）。
-  - `shadow-tls`（进程内）：`version`（`2` 或 `3`，默认 `3`）、`password`（必填）、`host` / `sni`（默认 `gateway.icloud.com`）、`skip-cert-verify`（布尔值）、`handshake-server`（服务端伪装握手目标 `host:port`，默认 `<host>:443`）、`strict-mode`（布尔值）。
-  - 其他插件名：按标准 SIP003 外部子进程运行，传递 `SS_REMOTE_HOST`、`SS_REMOTE_PORT`、`SS_LOCAL_HOST`、`SS_LOCAL_PORT`、`SS_PLUGIN_OPTIONS`。
+`ss` 与 `ss2022` 入站 `Inbound` 和出站 `Proxy` 统一通过 `transport` 字段配置底层传输与插件封装（未知字段由 `deny_unknown_fields` 直接拒绝），省略 `transport` 时默认为 `type: tcp`：
+
+- `tcp`（默认）：原生 TCP（`enable-udp: true` 时入站同时监听同端口原生 UDP）。
+- `tcp-plug-obfs`：进程内 `simple-obfs` 混淆传输，`transport.config` 支持对象或 SIP003 字符串（`mode`/`obfs`: `http` | `tls`，默认 `http`；`host`/`obfs-host`；`uri`/`obfs-uri`，默认 `/`）。
+- `ws-plug-v2ray`：进程内 `v2ray-plugin` WebSocket / WSS 传输，`transport.config` 支持 `mode`（固定 `websocket`）、`tls`（布尔值）、`host`、`path`（默认 `/`）、`headers`（对象）、`skip-cert-verify`（布尔值）；服务端开启 `tls` 时提供 `certificate` 与 `private-key`（PEM 路径或内联 PEM）。
+- `tcp-plug-sip003`：通用外部独立进程 SIP003 插件，`transport.config` 为 `{ "plugin": "<可执行程序>", "opts": "<可选参数或对象>" }`，传递标准 `SS_REMOTE_HOST`、`SS_REMOTE_PORT`、`SS_LOCAL_HOST`、`SS_LOCAL_PORT`、`SS_PLUGIN_OPTIONS`（不支持 `interface-name`、`bind-address` 或 `dialer-proxy`）。
+- `adtp-udp` / `adtp-ftcp-mimic` / `adtp-ftcp-tun`：承载在 ADTP（Adaptive Datagram Transport Protocol）多流抗丢包传输层之上（出站不可与 `dialer-proxy` 同时使用）：
+  - **外层封装变体**：`adtp-udp`（标准 UDP 封装，跨平台免特权）、`adtp-ftcp-mimic`（Linux 内置 eBPF TCX/XDP 零拷贝 Fake-TCP，可选 `ebpf-iface` 与 `ebpf-object: built-in | <自定义.o路径>`）、`adtp-ftcp-tun`（Linux 内置点对点 TUN + Netlink `nf_tables` NAT Fake-TCP，可选 `tun-name` 与 `tun-ip: IP/prefix` CIDR）。
+  - **ADTP 加密（`cipher`）**：默认 `none`（避免与 SS/SS2022 双重加密，零 AEAD/16B Tag 开销）；可选标准 `auto` / `chacha20-poly1305` / `aes-128-gcm`，以及面向弱 CPU 的轻量套件 `auto-fast` / `chacha8-poly1305` / `chacha12-poly1305` / `chacha8-lite`（开启加密时必须配置 `psk`/`psks`）。
+  - **传输模式（`mode`）与旋钮（`dial`）**：`fec`（默认，纠错模式，`dial` 范围 `-100..=100` 默认 `0`，`fec.fixed-k` 默认 `10`、`fec.fixed-m` 默认 `3`）或 `retransmit`（纯重传模式，零 FEC 内存开销，可配置 `congestion.algo`: `auto` / `bbr3` / `copa` / `brutal` / `brutal-guarded`）。
+  - **多流、连接池与节点级 `perf`**：`max-streams`（默认 `256`）、`max-pool-connections`（出站默认 `1`）、`path-cache-capacity` / `path-cache-ttl-secs`，以及按字段继承覆盖全局 `perf` 的节点级 `transport.config.perf`。
+  - **UDP over ADTP**：出站开启 `enable-udp: true` 时默认自动启用 UoT v2 复用 ADTP 流转发 UDP。
+
+### 其他可选扩展字段
+
+- `enable-tfo`（布尔值，默认 `false`）：开启 TCP Fast Open。Linux/Android 上入站设置 `TCP_FASTOPEN`（队列 128），出站设置 `TCP_FASTOPEN_CONNECT`；不支持的内核或平台自动回退为普通 TCP。
 
 出站 `Proxy` 另支持 UDP-over-TCP（SagerNet UoT v1/v2）：
 
 - `udp-over-tcp`：默认关闭；支持 `true`/`false`、版本号 `1`/`2`，或对象 `{"enabled": true, "version": 2}`。
 - `udp-over-tcp-version`（可选 `1` 或 `2`，默认 `2`）：与布尔形式 `udp-over-tcp: true` 配合使用。
-- 入站启用 `udp: true` 时自动识别 UoT v1（`sp.udp-over-tcp.arpa:0`）和 v2（`sp.v2.udp-over-tcp.arpa:0`）魔术地址并按包转发，无需额外开关。
+- 入站启用 `enable-udp: true` 时自动识别 UoT v1（`sp.udp-over-tcp.arpa:0`）和 v2（`sp.v2.udp-over-tcp.arpa:0`）魔术地址并按包转发，无需额外开关。
 
 入站 `Inbound` 示例（外层类型 `ss`）
 
@@ -44,8 +62,8 @@ SS2022 使用单一预共享密钥，两端系统时钟需同步。下面的占�
 {
   "cipher": "chacha20-ietf-poly1305",
   "password": "<口令>",
-  "udp": true,
-  "tfo": true
+  "enable-udp": true,
+  "enable-tfo": true
 }
 ```
 
@@ -57,16 +75,10 @@ SS2022 使用单一预共享密钥，两端系统时钟需同步。下面的占�
   "port": 8388,
   "cipher": "2022-blake3-aes-256-gcm",
   "password": "<32 字节密钥的 Base64>",
-  "udp": true,
-  "tfo": true,
+  "enable-udp": true,
+  "enable-tfo": true,
   "udp-over-tcp": true,
-  "udp-over-tcp-version": 2,
-  "plugin": "shadow-tls",
-  "plugin-opts": {
-    "version": 3,
-    "host": "gateway.icloud.com",
-    "password": "<shadow-tls 口令>"
-  }
+  "udp-over-tcp-version": 2
 }
 ```
 
@@ -93,7 +105,6 @@ cargo test -p calibox-ss
 - `uot_v1_and_v2` 验证 UoT v1 与 v2 的长会话收发与 `exchange` 单次交换回退。
 - `obfs_http_and_tls` 验证内置 simple-obfs HTTP 与 TLS 混淆及叠加 UoT 的往返。
 - `v2ray_plugin_ws_and_wss` 验证内置 v2ray-plugin WebSocket 与 WSS（自签证书）及叠加 UoT 的往返。
-- `shadow_tls_v2_and_v3` 验证内置 shadow-tls v2 与 v3（配合本机真实 TLS 1.3 伪装握手服务端）及叠加 UoT 的往返。
 - `sip003_external_plugin`（Unix）验证通用外部 SIP003 子进程启动、环境变量传递与转发。
 - `shadowsocks_rust_client` 使用上游库的 TCP 和 UDP 客户端直接访问入站并检查 SS2022 会话字段。
 - `idle_association_releases_socket_and_restarts` 推进 Tokio 时钟，验证上游端口释放以及后续数据包重新建会话。

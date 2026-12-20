@@ -3,15 +3,15 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use ipnet::IpNet;
-use regex::Regex;
 use serde::Deserialize;
 
 use crate::parser::Parser;
-use crate::{DomainSet, Flow, IpSet, Predicate};
+use crate::{DomainSet, DomainSetBuilder, Flow, IpSet, MatchOutcome, Predicate};
 
 pub(super) struct RuleSet {
     domains: DomainSet,
     addresses: IpSet,
+    no_resolve_addresses: IpSet,
     classical: Vec<Predicate>,
 }
 
@@ -21,8 +21,9 @@ impl RuleSet {
         let text = fs::read_to_string(&path).context("cannot read RULE-SET")?;
         let entries =
             entries(&text, &path).map_err(|_| anyhow::anyhow!("invalid RULE-SET YAML"))?;
-        let mut domains = DomainSet::default();
+        let mut domains = DomainSetBuilder::default();
         let mut nets = Vec::new();
+        let mut no_resolve_nets = Vec::new();
         let mut classical = Vec::new();
         for (index, line) in entries.iter().enumerate() {
             let line = line.trim();
@@ -32,32 +33,69 @@ impl RuleSet {
             let location = || format!("RULE-SET entry {}", index + 1);
             if line.contains(',') {
                 match parser.set_entry(line).with_context(location)? {
-                    Predicate::Cidr { net, source: false } => nets.push(net),
+                    Predicate::Cidr {
+                        net,
+                        source: false,
+                        no_resolve: false,
+                    } => nets.push(net),
+                    Predicate::Cidr {
+                        net,
+                        source: false,
+                        no_resolve: true,
+                    } => no_resolve_nets.push(net),
                     Predicate::Domain(name) => {
                         domains.full.insert(name);
                     }
                     Predicate::Suffix(suffix) => {
                         domains.suffix.insert(suffix);
                     }
+                    Predicate::Keyword(keyword) => {
+                        domains.keywords.push(keyword);
+                    }
                     rule => classical.push(rule),
                 }
             } else if line.contains('/') {
-                nets.push(line.parse::<IpNet>().with_context(location)?);
+                nets.push(crate::canonicalize_ipnet(
+                    line.parse::<IpNet>().with_context(location)?,
+                ));
             } else {
                 add_domain(&mut domains, line).with_context(location)?;
             }
         }
+        let perf = parser.perf;
         Ok(Self {
-            domains,
-            addresses: IpSet::new(nets),
+            domains: domains.build(perf.domain_matcher)?,
+            addresses: IpSet::new_with_mode(nets, perf.ip_matcher),
+            no_resolve_addresses: IpSet::new_with_mode(no_resolve_nets, perf.ip_matcher),
             classical,
         })
     }
 
-    pub(super) fn matches(&self, flow: &Flow<'_>) -> bool {
-        flow.domain.is_some_and(|d| self.domains.contains(d))
-            || flow.ip.is_some_and(|ip| self.addresses.contains(ip))
-            || self.classical.iter().any(|rule| rule.matches(flow))
+    pub(super) fn eval(&self, flow: &Flow<'_>, allow_resolve: bool) -> MatchOutcome {
+        if flow.domain.is_some_and(|d| self.domains.contains(d)) {
+            return MatchOutcome::Matched;
+        }
+        let mut need_resolve = false;
+        if let Some(ip) = flow.ip {
+            let ip = ip.to_canonical();
+            if self.addresses.contains(ip) || self.no_resolve_addresses.contains(ip) {
+                return MatchOutcome::Matched;
+            }
+        } else if allow_resolve && flow.can_resolve() && !self.addresses.is_empty() {
+            need_resolve = true;
+        }
+        for rule in &self.classical {
+            match rule.eval(flow, allow_resolve) {
+                MatchOutcome::Matched => return MatchOutcome::Matched,
+                MatchOutcome::NotMatched => {}
+                MatchOutcome::NeedResolve => need_resolve = true,
+            }
+        }
+        if need_resolve {
+            MatchOutcome::NeedResolve
+        } else {
+            MatchOutcome::NotMatched
+        }
     }
 }
 
@@ -103,7 +141,7 @@ fn entries(text: &str, path: &Path) -> Result<Vec<String>> {
     }
 }
 
-fn add_domain(set: &mut DomainSet, line: &str) -> Result<()> {
+fn add_domain(set: &mut DomainSetBuilder, line: &str) -> Result<()> {
     let name = line.trim_end_matches('.').to_ascii_lowercase();
     ensure!(
         !name.is_empty() && !name.contains(char::is_whitespace),
@@ -112,25 +150,35 @@ fn add_domain(set: &mut DomainSet, line: &str) -> Result<()> {
     if let Some(suffix) = name.strip_prefix("+.") {
         ensure!(!suffix.is_empty(), "empty suffix");
         set.suffix.insert(suffix.to_owned());
-    } else if name.starts_with('.') {
-        set.regexes
-            .push(Regex::new(&format!(r".+{}$", regex::escape(&name)))?);
+    } else if let Some(rest) = name.strip_prefix('.') {
+        ensure!(!rest.is_empty(), "empty suffix");
+        if rest.contains('*') {
+            set.regex_patterns
+                .push(format!(r"^.+\.{}$", wildcard_pattern(rest)?));
+        } else {
+            // Exact strict-subdomain suffix (`.example.org` matches `a.example.org`, not `example.org`).
+            set.strict_suffix.insert(rest.to_owned());
+        }
     } else if name.contains('*') {
-        let labels = name
-            .split('.')
-            .map(|label| {
-                if label == "*" {
-                    Ok("[^.]+".to_string())
-                } else {
-                    ensure!(!label.contains('*'), "wildcard must be a whole label");
-                    Ok(regex::escape(label))
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
-        set.regexes
-            .push(Regex::new(&format!("^{}$", labels.join(r"\.")))?);
+        set.regex_patterns
+            .push(format!("^{}$", wildcard_pattern(&name)?));
     } else {
         set.full.insert(name);
     }
     Ok(())
+}
+
+fn wildcard_pattern(name: &str) -> Result<String> {
+    let labels = name
+        .split('.')
+        .map(|label| {
+            if label == "*" {
+                Ok("[^.]+".to_string())
+            } else {
+                ensure!(!label.contains('*'), "wildcard must be a whole label");
+                Ok(regex::escape(label))
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(labels.join(r"\."))
 }

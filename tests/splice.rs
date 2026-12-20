@@ -61,11 +61,12 @@ async fn socks5_connect_reaches_raw_vless_relay_and_api_close_cancels_it() -> Re
         format!(
             r#"
 api:
+  enable: true
   listen: {controller}
 dns:
   enable: false
-  ipv6: false
-  proxy-server-nameserver: ['udp://{dns_addr}']
+  enable-ipv6: false
+  proxy-ns: ['udp://{dns_addr}']
 inbounds:
   - name: local
     type: socks5
@@ -76,11 +77,12 @@ outbounds:
     server: edge.invalid
     port: {}
     uuid: 6ba7b810-9dad-11d1-80b4-00c04fd430c8
-    server-name: example.com
-    public-key: hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo
-    splice-secret: wiring-test
-    security:
+    transport:
       type: dirtls-reality-vision
+      config:
+        server-name: example.com
+        public-key: hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo
+        splice-secret: wiring-test
 route:
   - MATCH,v
 "#,

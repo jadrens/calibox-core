@@ -17,6 +17,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_rustls::TlsConnector;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_INTERIM_RESPONSES: usize = 8;
 const MAX_HISTORY_ENTRIES: usize = 10;
 const PROBE_INBOUND: &str = "delay";
 
@@ -177,7 +178,7 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-fn parse_response_headers(raw: &[u8]) -> Result<StatusCode> {
+fn parse_response_headers(raw: &[u8]) -> Result<(StatusCode, bool)> {
     let text = std::str::from_utf8(raw).context("HTTP response headers are not valid UTF-8")?;
     let mut lines = text.split("\r\n");
     let status_line = lines
@@ -188,7 +189,7 @@ fn parse_response_headers(raw: &[u8]) -> Result<StatusCode> {
         .split_once(' ')
         .ok_or_else(|| anyhow!("malformed HTTP status line: {status_line}"))?;
 
-    let _version = match version_str {
+    let version = match version_str {
         "HTTP/1.1" => Version::HTTP_11,
         "HTTP/1.0" => Version::HTTP_10,
         _ => bail!("unsupported HTTP response version: {version_str}"),
@@ -207,6 +208,7 @@ fn parse_response_headers(raw: &[u8]) -> Result<StatusCode> {
     let status = StatusCode::from_bytes(&rest.as_bytes()[..3])
         .with_context(|| format!("invalid HTTP status code in: {status_line}"))?;
 
+    let mut server_closed = version == Version::HTTP_10;
     for line in lines {
         let (name, value) = line
             .split_once(':')
@@ -219,21 +221,33 @@ fn parse_response_headers(raw: &[u8]) -> Result<StatusCode> {
         let trimmed_value = value.trim_matches(|c| c == ' ' || c == '\t');
         HeaderValue::from_bytes(trimmed_value.as_bytes())
             .with_context(|| format!("invalid HTTP header value for {name}"))?;
+        if name.eq_ignore_ascii_case("connection") {
+            for token in trimmed_value.split(',') {
+                let token = token.trim();
+                if token.eq_ignore_ascii_case("close") {
+                    server_closed = true;
+                } else if token.eq_ignore_ascii_case("keep-alive") && version == Version::HTTP_10 {
+                    server_closed = false;
+                }
+            }
+        }
     }
 
-    Ok(status)
+    Ok((status, server_closed))
 }
 
 async fn send_http_and_read_status<S>(
     stream: &mut S,
+    method: &str,
     target: &str,
     host_header: &str,
-) -> Result<StatusCode>
+    connection: &str,
+) -> Result<(StatusCode, bool)>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let request = format!(
-        "GET {target} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: calibox-core\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+        "{method} {target} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: calibox-core\r\nAccept: */*\r\nConnection: {connection}\r\n\r\n"
     );
     stream
         .write_all(request.as_bytes())
@@ -246,8 +260,25 @@ where
 
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
+    let mut interim_responses = 0usize;
 
     loop {
+        while let Some(end) = find_header_end(&buf) {
+            let (status, server_closed) = parse_response_headers(&buf[..end])?;
+            buf.drain(..end + 4);
+            if status.is_informational() && status != StatusCode::SWITCHING_PROTOCOLS {
+                interim_responses += 1;
+                if interim_responses > MAX_INTERIM_RESPONSES {
+                    bail!("too many HTTP 1xx interim responses");
+                }
+                continue;
+            }
+            return Ok((status, server_closed));
+        }
+        if buf.len() > MAX_HEADER_BYTES {
+            bail!("HTTP response headers exceed {MAX_HEADER_BYTES} bytes");
+        }
+
         let n = stream
             .read(&mut chunk)
             .await
@@ -256,14 +287,30 @@ where
             bail!("unexpected EOF before end of HTTP response headers");
         }
         buf.extend_from_slice(&chunk[..n]);
+    }
+}
 
-        if let Some(end) = find_header_end(&buf) {
-            return parse_response_headers(&buf[..end]);
-        }
-        if buf.len() > MAX_HEADER_BYTES {
-            bail!("HTTP response headers exceed {MAX_HEADER_BYTES} bytes");
+async fn run_unified_http<S>(
+    stream: &mut S,
+    target: &str,
+    host_header: &str,
+    fallback_start: Instant,
+) -> Result<(StatusCode, Duration)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (first_status, server_closed) =
+        send_http_and_read_status(stream, "HEAD", target, host_header, "keep-alive").await?;
+    let first_elapsed = fallback_start.elapsed();
+    if !server_closed {
+        let second_start = Instant::now();
+        if let Ok((second_status, _)) =
+            send_http_and_read_status(stream, "HEAD", target, host_header, "close").await
+        {
+            return Ok((second_status, second_start.elapsed()));
         }
     }
+    Ok((first_status, first_elapsed))
 }
 
 async fn probe_with_connector<F, Fut>(
@@ -272,6 +319,7 @@ async fn probe_with_connector<F, Fut>(
     timeout_ms: u64,
     expected_status: Option<&str>,
     tls_config: Option<Arc<ClientConfig>>,
+    unified: bool,
 ) -> Result<u16>
 where
     F: FnOnce(calibox_transport::Flow) -> Fut,
@@ -303,7 +351,7 @@ where
     let start = Instant::now();
     let duration = Duration::from_millis(timeout_ms);
 
-    let status = tokio::time::timeout(duration, async move {
+    let (status, elapsed) = tokio::time::timeout(duration, async move {
         let mut stream = connect(flow).await?;
         if let Some(cfg) = tls_cfg {
             let server_name = ServerName::try_from(parsed.host.clone())
@@ -313,9 +361,33 @@ where
                 .connect(server_name, stream)
                 .await
                 .context("TLS handshake failed")?;
-            send_http_and_read_status(&mut tls_stream, &parsed.target, &parsed.host_header).await
+            if unified {
+                let after_tls = Instant::now();
+                run_unified_http(&mut tls_stream, &parsed.target, &parsed.host_header, after_tls)
+                    .await
+            } else {
+                let (status, _) = send_http_and_read_status(
+                    &mut tls_stream,
+                    "GET",
+                    &parsed.target,
+                    &parsed.host_header,
+                    "close",
+                )
+                .await?;
+                Ok((status, start.elapsed()))
+            }
+        } else if unified {
+            run_unified_http(&mut stream, &parsed.target, &parsed.host_header, start).await
         } else {
-            send_http_and_read_status(&mut stream, &parsed.target, &parsed.host_header).await
+            let (status, _) = send_http_and_read_status(
+                &mut stream,
+                "GET",
+                &parsed.target,
+                &parsed.host_header,
+                "close",
+            )
+            .await?;
+            Ok((status, start.elapsed()))
         }
     })
     .await
@@ -329,7 +401,7 @@ where
         );
     }
 
-    let delay = start.elapsed().as_millis().clamp(1, u16::MAX as u128) as u16;
+    let delay = elapsed.as_millis().clamp(1, u16::MAX as u128) as u16;
     Ok(delay)
 }
 
@@ -344,6 +416,7 @@ pub async fn probe(
     url: &str,
     timeout_ms: u64,
     expected_status: Option<&str>,
+    unified: bool,
 ) -> Result<u16> {
     probe_with_connector(
         |flow| handler.connect(flow),
@@ -351,6 +424,7 @@ pub async fn probe(
         timeout_ms,
         expected_status,
         None,
+        unified,
     )
     .await
 }
@@ -387,11 +461,10 @@ impl History {
         })
     }
 
-    pub fn record(&self, name: &str, delay: u16) {
+    fn record_in_memory(&self, name: &str, delay: u16) -> String {
         let timestamp = OffsetDateTime::now_utc()
             .format(&Rfc3339)
             .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string());
-
         let mut map = self.entries.write().unwrap_or_else(|e| e.into_inner());
         let queue = map.entry(name.to_string()).or_default();
         queue.push_back(HistoryEntry {
@@ -401,12 +474,37 @@ impl History {
         while queue.len() > MAX_HISTORY_ENTRIES {
             queue.pop_front();
         }
-        drop(map);
+        timestamp
+    }
 
+    #[cfg(test)]
+    pub fn record(&self, name: &str, delay: u16) {
+        let timestamp = self.record_in_memory(name, delay);
         if let Some(store) = &self.store
             && let Err(err) = store.append(name, &timestamp, delay, MAX_HISTORY_ENTRIES)
         {
             tracing::warn!(%err, target = name, "failed to persist delay history");
+        }
+    }
+
+    pub async fn record_async(&self, name: &str, delay: u16) {
+        let timestamp = self.record_in_memory(name, delay);
+
+        if let Some(store) = self.store.clone() {
+            let target = name.to_owned();
+            let res = tokio::task::spawn_blocking(move || {
+                store.append(&target, &timestamp, delay, MAX_HISTORY_ENTRIES)
+            })
+            .await;
+            match res {
+                Ok(Err(err)) => {
+                    tracing::warn!(%err, target = name, "failed to persist delay history");
+                }
+                Err(err) => {
+                    tracing::warn!(%err, target = name, "delay history persistence task failed");
+                }
+                Ok(Ok(())) => {}
+            }
         }
     }
 
@@ -512,11 +610,19 @@ mod tests {
     fn response_header_validation() {
         assert_eq!(
             parse_response_headers(b"HTTP/1.1 204 No Content\r\nContent-Length: 0").unwrap(),
-            StatusCode::NO_CONTENT
+            (StatusCode::NO_CONTENT, false)
+        );
+        assert_eq!(
+            parse_response_headers(b"HTTP/1.1 204 No Content\r\nConnection: Upgrade, close").unwrap(),
+            (StatusCode::NO_CONTENT, true)
         );
         assert_eq!(
             parse_response_headers(b"HTTP/1.0 200 OK").unwrap(),
-            StatusCode::OK
+            (StatusCode::OK, true)
+        );
+        assert_eq!(
+            parse_response_headers(b"HTTP/1.0 200 OK\r\nConnection: keep-alive").unwrap(),
+            (StatusCode::OK, false)
         );
         assert!(parse_response_headers(b"NOTHTTP 200 OK").is_err());
         assert!(parse_response_headers(b"HTTP/1.1 200 OK\r\nBad Header Without Colon").is_err());
@@ -549,6 +655,7 @@ mod tests {
             2000,
             Some("204"),
             None,
+            false,
         )
         .await
         .unwrap();
@@ -583,6 +690,7 @@ mod tests {
             2000,
             Some("200-299"),
             None,
+            false,
         )
         .await
         .unwrap_err();
@@ -602,6 +710,7 @@ mod tests {
             2000,
             None,
             None,
+            false,
         )
         .await
         .unwrap_err();
@@ -620,6 +729,7 @@ mod tests {
             50,
             None,
             None,
+            false,
         )
         .await
         .unwrap_err();
@@ -655,6 +765,7 @@ mod tests {
             3000,
             Some("204"),
             Some(Arc::clone(&client_cfg)),
+            false,
         )
         .await
         .unwrap();
@@ -684,6 +795,7 @@ mod tests {
             3000,
             Some("200-299"),
             Some(Arc::clone(&client_cfg)),
+            false,
         )
         .await
         .unwrap();
@@ -703,6 +815,7 @@ mod tests {
             3000,
             None,
             Some(client_cfg),
+            false,
         )
         .await;
         assert!(mismatch_err.is_err());
@@ -721,6 +834,7 @@ mod tests {
             3000,
             None,
             None,
+            false,
         )
         .await;
         assert!(untrusted_err.is_err());
@@ -752,5 +866,116 @@ mod tests {
         let b = history.get("node-b");
         assert_eq!(b.as_array().unwrap().len(), 1);
         assert_eq!(b[0]["delay"], json!(42));
+    }
+
+    #[tokio::test]
+    async fn unified_delay_http_and_https_strip_connect_and_handshake_and_fallback_on_close() {
+        // 1. Plain HTTP: slow connect (120ms), two fast HEAD requests -> delay < 80ms.
+        let reqs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let reqs_clone = Arc::clone(&reqs);
+        let delay = probe_with_connector(
+            move |_flow| async move {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let (client, mut server) = duplex(8192);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 2048];
+                    for _ in 0..2 {
+                        let n = server.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        reqs_clone
+                            .lock()
+                            .unwrap()
+                            .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                        server
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                            .await
+                            .unwrap();
+                        server.flush().await.unwrap();
+                    }
+                });
+                Ok(Box::new(client) as calibox_transport::Stream)
+            },
+            "http://example.test/generate_204",
+            3000,
+            Some("204"),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(delay < 80, "expected unified delay < 80ms, got {delay}ms");
+        {
+            let recorded = reqs.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            assert!(recorded[0].starts_with("HEAD /generate_204 HTTP/1.1\r\n"));
+            assert!(recorded[0].contains("Connection: keep-alive\r\n"));
+            assert!(recorded[1].starts_with("HEAD /generate_204 HTTP/1.1\r\n"));
+            assert!(recorded[1].contains("Connection: close\r\n"));
+        }
+
+        // 2. HTTPS: slow connect + TLS handshake, keep-alive HEAD -> delay < 80ms.
+        let cert = rcgen::generate_simple_self_signed(vec!["example.test".into()]).unwrap();
+        let acceptor = TlsAcceptor::from(test_tls_server_config(&cert));
+        let client_cfg = test_tls_client_config(cert.cert.der().clone());
+        let acc = acceptor.clone();
+        let https_delay = probe_with_connector(
+            move |_flow| async move {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let (client, server) = duplex(16 * 1024);
+                tokio::spawn(async move {
+                    let mut tls = acc.accept(server).await.unwrap();
+                    let mut buf = [0u8; 2048];
+                    for _ in 0..2 {
+                        let n = tls.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        tls.write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                            .await
+                            .unwrap();
+                        tls.flush().await.unwrap();
+                    }
+                });
+                Ok(Box::new(client) as calibox_transport::Stream)
+            },
+            "https://example.test/generate_204",
+            3000,
+            Some("204"),
+            Some(Arc::clone(&client_cfg)),
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(https_delay < 80, "expected HTTPS unified delay < 80ms, got {https_delay}ms");
+
+        // 3. Fallback when server replies Connection: close on first HEAD:
+        //    connect sleeps 120ms, HTTPS measures from after_tls -> still < 80ms & succeeds.
+        let acc = acceptor;
+        let close_delay = probe_with_connector(
+            move |_flow| async move {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let (client, server) = duplex(16 * 1024);
+                tokio::spawn(async move {
+                    let mut tls = acc.accept(server).await.unwrap();
+                    let mut buf = [0u8; 2048];
+                    let _ = tls.read(&mut buf).await.unwrap();
+                    tls.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                        .await
+                        .unwrap();
+                    tls.flush().await.unwrap();
+                });
+                Ok(Box::new(client) as calibox_transport::Stream)
+            },
+            "https://example.test/generate_204",
+            3000,
+            Some("204"),
+            Some(client_cfg),
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(close_delay < 80, "expected HTTPS fallback delay < 80ms, got {close_delay}ms");
     }
 }

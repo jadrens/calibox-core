@@ -19,12 +19,131 @@ const V2_SALT: [u8; 20] = [
 
 const AEAD_TAG_LEN: usize = 16;
 const MAX_CRYPTO_BUF: usize = 16384;
+const MAX_REASSEMBLE_PACKETS: usize = 4;
+const MAX_REASSEMBLE_BYTES: usize = 8192;
+
+/// Reassembles out-of-order and multi-packet QUIC Initial `CRYPTO` frames across up to 4
+/// Initial packets / 8192 bytes of `CRYPTO` offset space.
+pub(crate) struct QuicReassembler {
+    packets: usize,
+    segments: Vec<(usize, Vec<u8>)>,
+    done: bool,
+}
+
+impl QuicReassembler {
+    pub(crate) fn new() -> Self {
+        Self {
+            packets: 0,
+            segments: Vec::new(),
+            done: false,
+        }
+    }
+
+    pub(crate) fn feed(&mut self, datagram: &[u8]) -> TlsParse {
+        if self.done || self.packets >= MAX_REASSEMBLE_PACKETS {
+            return TlsParse::NotMatched;
+        }
+        let Some(frames) = decrypt_initial_frames(datagram) else {
+            if self.packets == 0 {
+                self.done = true;
+                return TlsParse::NotMatched;
+            }
+            self.packets += 1;
+            if self.packets >= MAX_REASSEMBLE_PACKETS {
+                self.done = true;
+                return TlsParse::NotMatched;
+            }
+            return TlsParse::NeedMore;
+        };
+
+        self.packets += 1;
+        for (offset, data) in frames {
+            if offset < MAX_REASSEMBLE_BYTES && !data.is_empty() {
+                let keep = (MAX_REASSEMBLE_BYTES - offset).min(data.len());
+                self.segments.push((offset, data[..keep].to_vec()));
+            }
+        }
+
+        let stream = assemble_crypto_prefix(&self.segments);
+        if stream.is_empty() {
+            if self.packets >= MAX_REASSEMBLE_PACKETS {
+                self.done = true;
+                return TlsParse::NotMatched;
+            }
+            return TlsParse::NeedMore;
+        }
+
+        match parse_client_hello_handshake(&stream) {
+            TlsParse::Domain(domain) => {
+                self.done = true;
+                TlsParse::Domain(domain)
+            }
+            TlsParse::NotMatched => {
+                self.done = true;
+                TlsParse::NotMatched
+            }
+            TlsParse::NeedMore => {
+                if self.packets >= MAX_REASSEMBLE_PACKETS {
+                    self.done = true;
+                    TlsParse::NotMatched
+                } else {
+                    TlsParse::NeedMore
+                }
+            }
+        }
+    }
+}
 
 /// Parse a QUIC v1/v2 Initial packet, decrypt its CRYPTO frames, and extract the TLS ClientHello SNI.
 pub fn parse_quic_initial(packet: &[u8]) -> Option<String> {
-    // Minimum QUIC long header is 7 bytes; RFC 9000 requires client Initial datagrams >= 1200 bytes
-    // in practice, though tests or custom clients may send smaller packets.
-    if packet.len() < 32 {
+    let mut reassembler = QuicReassembler::new();
+    match reassembler.feed(packet) {
+        TlsParse::Domain(domain) => Some(domain),
+        _ => None,
+    }
+}
+
+enum LongPacket {
+    Initial {
+        plaintext: Vec<u8>,
+        packet_end: usize,
+    },
+    Other {
+        packet_end: usize,
+    },
+}
+
+fn decrypt_initial_frames(datagram: &[u8]) -> Option<Vec<(usize, Vec<u8>)>> {
+    let mut offset = 0;
+    let mut saw_initial = false;
+    let mut frames = Vec::new();
+    while offset < datagram.len() {
+        let slice = &datagram[offset..];
+        if slice.len() < 7 || (slice[0] & 0xc0) != 0xc0 {
+            break;
+        }
+        match parse_long_header_packet(slice) {
+            Some(LongPacket::Initial {
+                plaintext,
+                packet_end,
+            }) => {
+                saw_initial = true;
+                if let Some(segs) = extract_crypto_segments(&plaintext) {
+                    frames.extend(segs);
+                }
+                offset += packet_end;
+            }
+            Some(LongPacket::Other { packet_end }) => {
+                offset += packet_end;
+            }
+            None => break,
+        }
+    }
+    saw_initial.then_some(frames)
+}
+
+fn parse_long_header_packet(packet: &[u8]) -> Option<LongPacket> {
+    if packet.len() < 7 {
         return None;
     }
 
@@ -36,19 +155,20 @@ pub fn parse_quic_initial(packet: &[u8]) -> Option<String> {
 
     let version = u32::from_be_bytes([packet[1], packet[2], packet[3], packet[4]]);
     let pkt_type = (first & 0x30) >> 4;
-    let (salt, key_label, iv_label, hp_label) = match version {
-        QUIC_V1 if pkt_type == 0x00 => (
+    let initial_params = match version {
+        QUIC_V1 if pkt_type == 0x00 => Some((
             &V1_SALT,
             b"quic key" as &[u8],
             b"quic iv" as &[u8],
             b"quic hp" as &[u8],
-        ),
-        QUIC_V2 if pkt_type == 0x01 => (
+        )),
+        QUIC_V2 if pkt_type == 0x01 => Some((
             &V2_SALT,
             b"quicv2 key" as &[u8],
             b"quicv2 iv" as &[u8],
             b"quicv2 hp" as &[u8],
-        ),
+        )),
+        QUIC_V1 | QUIC_V2 => None,
         _ => return None,
     };
 
@@ -67,6 +187,24 @@ pub fn parse_quic_initial(packet: &[u8]) -> Option<String> {
         return None;
     }
     pos += scid_len;
+
+    let Some((salt, key_label, iv_label, hp_label)) = initial_params else {
+        // Non-Initial QUIC v1/v2 long-header packet (0-RTT or Handshake): skip past payload_len
+        // so any coalesced Initial packet after it can still be parsed.
+        let is_retry = (version == QUIC_V1 && pkt_type == 0x03)
+            || (version == QUIC_V2 && pkt_type == 0x00);
+        if is_retry {
+            return None;
+        }
+        let (payload_len, n) = read_varint(&packet[pos..])?;
+        pos += n;
+        let payload_len = usize::try_from(payload_len).ok()?;
+        let packet_end = pos.checked_add(payload_len)?;
+        if packet_end > packet.len() || packet_end == 0 {
+            return None;
+        }
+        return Some(LongPacket::Other { packet_end });
+    };
 
     // Token length + token
     let (token_len, n) = read_varint(&packet[pos..])?;
@@ -144,11 +282,10 @@ pub fn parse_quic_initial(packet: &[u8]) -> Option<String> {
     aead.decrypt_in_place_detached(Nonce::from_slice(&iv), &header, &mut plaintext, tag)
         .ok()?;
 
-    let crypto = extract_crypto_stream(&plaintext)?;
-    match parse_client_hello_handshake(&crypto) {
-        TlsParse::Domain(domain) => Some(domain),
-        _ => None,
-    }
+    Some(LongPacket::Initial {
+        plaintext,
+        packet_end,
+    })
 }
 
 fn hkdf_expand_label(hkdf: &Hkdf<Sha256>, label: &[u8], out: &mut [u8]) -> Option<()> {
@@ -179,8 +316,8 @@ fn read_varint(buf: &[u8]) -> Option<(u64, usize)> {
     Some((val, len))
 }
 
-fn extract_crypto_stream(payload: &[u8]) -> Option<Vec<u8>> {
-    let mut segments: Vec<(usize, &[u8])> = Vec::new();
+fn extract_crypto_segments(payload: &[u8]) -> Option<Vec<(usize, Vec<u8>)>> {
+    let mut segments: Vec<(usize, Vec<u8>)> = Vec::new();
     let mut pos = 0;
     while pos < payload.len() {
         let frame_type = payload[pos];
@@ -230,7 +367,7 @@ fn extract_crypto_stream(payload: &[u8]) -> Option<Vec<u8>> {
                 if end > payload.len() || offset.saturating_add(length) > MAX_CRYPTO_BUF {
                     return None;
                 }
-                segments.push((offset, &payload[pos..end]));
+                segments.push((offset, payload[pos..end].to_vec()));
                 pos = end;
             }
             _ => {
@@ -241,18 +378,22 @@ fn extract_crypto_stream(payload: &[u8]) -> Option<Vec<u8>> {
         }
     }
 
-    if segments.is_empty() {
-        return None;
-    }
-    if segments.len() == 1 && segments[0].0 == 0 {
-        return Some(segments[0].1.to_vec());
-    }
+    (!segments.is_empty()).then_some(segments)
+}
 
-    segments.sort_by_key(|(offset, _)| *offset);
+fn assemble_crypto_prefix(segments: &[(usize, Vec<u8>)]) -> Vec<u8> {
+    if segments.is_empty() {
+        return Vec::new();
+    }
+    let mut ordered: Vec<(usize, &[u8])> = segments
+        .iter()
+        .map(|(offset, data)| (*offset, data.as_slice()))
+        .collect();
+    ordered.sort_by_key(|(offset, _)| *offset);
     let mut stream = Vec::new();
-    for (offset, data) in segments {
+    for (offset, data) in ordered {
         if offset > stream.len() {
-            // Gap before this segment; cannot parse past the gap.
+            // Gap before this segment; cannot parse past the gap yet.
             break;
         }
         let end = offset + data.len();
@@ -261,5 +402,5 @@ fn extract_crypto_stream(payload: &[u8]) -> Option<Vec<u8>> {
             stream.extend_from_slice(&data[skip..]);
         }
     }
-    (!stream.is_empty()).then_some(stream)
+    stream
 }

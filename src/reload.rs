@@ -8,10 +8,96 @@ use tokio::task::JoinSet;
 
 const COMMAND_CHANNEL_CAPACITY: usize = 16;
 
+#[derive(Default)]
+pub(crate) struct GenerationTasks {
+    legacy_critical: JoinSet<Result<()>>,
+    critical: JoinSet<(&'static str, Result<()>)>,
+    auxiliary: JoinSet<(&'static str, Result<()>)>,
+}
+
+impl GenerationTasks {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn spawn_critical<F>(&mut self, name: &'static str, fut: F)
+    where
+        F: std::future::Future<Output = Result<()>> + Send + 'static,
+    {
+        self.critical.spawn(async move { (name, fut.await) });
+    }
+
+    pub(crate) fn spawn_auxiliary<F>(&mut self, name: &'static str, fut: F)
+    where
+        F: std::future::Future<Output = Result<()>> + Send + 'static,
+    {
+        self.auxiliary.spawn(async move { (name, fut.await) });
+    }
+
+    fn adopt_legacy_critical(&mut self, legacy: JoinSet<Result<()>>) {
+        self.legacy_critical = legacy;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.critical.is_empty() && self.legacy_critical.is_empty() && self.auxiliary.is_empty()
+    }
+
+    async fn join_next_event(
+        &mut self,
+    ) -> Option<(
+        bool,
+        &'static str,
+        std::result::Result<Result<()>, tokio::task::JoinError>,
+    )> {
+        let critical = &mut self.critical;
+        let legacy_critical = &mut self.legacy_critical;
+        let auxiliary = &mut self.auxiliary;
+        tokio::select! {
+            biased;
+            Some(res) = critical.join_next(), if !critical.is_empty() => {
+                match res {
+                    Ok((name, inner)) => Some((true, name, Ok(inner))),
+                    Err(join_err) => Some((true, "critical", Err(join_err))),
+                }
+            }
+            Some(res) = legacy_critical.join_next(), if !legacy_critical.is_empty() => {
+                Some((true, "critical", res))
+            }
+            Some(res) = auxiliary.join_next(), if !auxiliary.is_empty() => {
+                match res {
+                    Ok((name, inner)) => Some((false, name, Ok(inner))),
+                    Err(join_err) => Some((false, "auxiliary", Err(join_err))),
+                }
+            }
+            else => None,
+        }
+    }
+
+    pub(crate) async fn shutdown(&mut self) {
+        self.critical.abort_all();
+        self.legacy_critical.abort_all();
+        self.auxiliary.abort_all();
+        while self.critical.join_next().await.is_some() {}
+        while self.legacy_critical.join_next().await.is_some() {}
+        while self.auxiliary.join_next().await.is_some() {}
+    }
+}
+
 #[async_trait::async_trait]
 pub(crate) trait Generation: Send + Sync + 'static {
-    async fn start(&self, tasks: &mut JoinSet<Result<()>>) -> Result<()>;
+    async fn start(&self, tasks: &mut JoinSet<Result<()>>) -> Result<()> {
+        let _ = tasks;
+        Ok(())
+    }
+    async fn start_classified(&self, tasks: &mut GenerationTasks) -> Result<()> {
+        let mut legacy = JoinSet::new();
+        let res = self.start(&mut legacy).await;
+        tasks.adopt_legacy_critical(legacy);
+        res
+    }
     fn publish(&self);
+    fn prepare_shutdown(&self) {}
+    fn retire(&self) {}
 }
 
 struct ReplaceCommand {
@@ -40,6 +126,23 @@ impl Handle {
         rx.await
             .map_err(|_| anyhow!("reload supervisor stopped before completing replacement"))?
     }
+
+    pub(crate) fn replace_blocking(&self, next: Arc<dyn Generation>) -> Result<()> {
+        let run = || {
+            let (reply, rx) = oneshot::channel();
+            self.tx
+                .blocking_send(ReplaceCommand { next, reply })
+                .map_err(|_| anyhow!("reload supervisor is not running"))?;
+            rx.blocking_recv()
+                .map_err(|_| anyhow!("reload supervisor stopped before completing replacement"))?
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(run)
+            }
+            _ => run(),
+        }
+    }
 }
 
 pub(crate) struct Supervisor {
@@ -58,28 +161,60 @@ pub(crate) fn channel() -> (Handle, Supervisor) {
 }
 
 impl Supervisor {
-    pub(crate) async fn run(mut self, initial: Arc<dyn Generation>) -> Result<()> {
-        let mut tasks = JoinSet::new();
-        if let Err(err) = initial.start(&mut tasks).await {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn run(self, initial: Arc<dyn Generation>) -> Result<()> {
+        self.run_until(initial, pending()).await
+    }
+
+    pub(crate) async fn run_until(
+        mut self,
+        initial: Arc<dyn Generation>,
+        shutdown: impl std::future::Future<Output = Result<()>>,
+    ) -> Result<()> {
+        let mut tasks = GenerationTasks::new();
+        if let Err(err) = initial.start_classified(&mut tasks).await {
+            initial.prepare_shutdown();
             tasks.shutdown().await;
+            initial.retire();
             return Err(err);
         }
         initial.publish();
 
         let mut active = initial;
         let mut rx_closed = false;
+        tokio::pin!(shutdown);
 
         loop {
-            if rx_closed && tasks.is_empty() {
-                pending::<()>().await;
-            }
-
             tokio::select! {
                 biased;
 
-                Some(res) = tasks.join_next(), if !tasks.is_empty() => {
+                res = &mut shutdown => {
+                    active.prepare_shutdown();
                     tasks.shutdown().await;
-                    return Err(unexpected_task_exit(res));
+                    active.retire();
+                    return res;
+                }
+
+                Some((is_critical, name, res)) = tasks.join_next_event(), if !tasks.is_empty() => {
+                    if is_critical {
+                        let err = unexpected_task_exit(name, res);
+                        tracing::error!(task = name, %err, "critical generation task exited");
+                        active.prepare_shutdown();
+                        tasks.shutdown().await;
+                        active.retire();
+                        return Err(err);
+                    }
+                    match res {
+                        Ok(Ok(())) => {
+                            tracing::warn!(task = name, "auxiliary generation task exited early; keeping active listeners running");
+                        }
+                        Ok(Err(err)) => {
+                            tracing::error!(task = name, %err, "auxiliary generation task failed; keeping active listeners running");
+                        }
+                        Err(join_err) => {
+                            tracing::error!(task = name, error = %join_err, "auxiliary generation task panicked; keeping active listeners running");
+                        }
+                    }
                 }
 
                 cmd = self.rx.recv(), if !rx_closed => {
@@ -93,9 +228,10 @@ impl Supervisor {
                     }
 
                     tasks.shutdown().await;
+                    tokio::task::yield_now().await;
 
-                    let mut next_tasks = JoinSet::new();
-                    match cmd.next.start(&mut next_tasks).await {
+                    let mut next_tasks = GenerationTasks::new();
+                    match start_with_rebind_retry(&cmd.next, &mut next_tasks).await {
                         Ok(()) => {
                             cmd.next.publish();
                             active = cmd.next;
@@ -103,17 +239,22 @@ impl Supervisor {
                             let _ = cmd.reply.send(Ok(()));
                         }
                         Err(start_err) => {
+                            cmd.next.prepare_shutdown();
                             next_tasks.shutdown().await;
+                            cmd.next.retire();
+                            tokio::task::yield_now().await;
 
-                            let mut rollback_tasks = JoinSet::new();
-                            match active.start(&mut rollback_tasks).await {
+                            let mut rollback_tasks = GenerationTasks::new();
+                            match start_with_rebind_retry(&active, &mut rollback_tasks).await {
                                 Ok(()) => {
                                     active.publish();
                                     tasks = rollback_tasks;
                                     let _ = cmd.reply.send(Err(start_err));
                                 }
                                 Err(rollback_err) => {
+                                    active.prepare_shutdown();
                                     rollback_tasks.shutdown().await;
+                                    active.retire();
                                     let fatal_msg = format!(
                                         "generation replacement failed ({start_err:#}); rollback to previous generation also failed: {rollback_err:#}"
                                     );
@@ -131,14 +272,45 @@ impl Supervisor {
     }
 }
 
+fn is_addr_in_use(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::AddrInUse)
+    })
+}
+
+async fn start_with_rebind_retry(
+    generation: &Arc<dyn Generation>,
+    tasks: &mut GenerationTasks,
+) -> Result<()> {
+    let mut attempt = 0u32;
+    loop {
+        match generation.start_classified(tasks).await {
+            Ok(()) => return Ok(()),
+            Err(err) if is_addr_in_use(&err) && attempt < 10 => {
+                tasks.shutdown().await;
+                let delay_ms = (5 + u64::from(attempt) * 2).min(25);
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 fn unexpected_task_exit(
+    name: &'static str,
     res: std::result::Result<Result<()>, tokio::task::JoinError>,
 ) -> anyhow::Error {
     match res {
-        Ok(Err(err)) => err,
-        Ok(Ok(())) => anyhow!("active generation task exited unexpectedly"),
+        Ok(Err(err)) => {
+            let detail = format!("critical task '{name}' exited with error: {err}");
+            err.context(detail)
+        }
+        Ok(Ok(())) => anyhow!("active generation task exited unexpectedly ({name})"),
         Err(join_err) => Err::<(), _>(join_err)
-            .context("active generation task failed")
+            .context(format!("active generation task failed ({name})"))
             .unwrap_err(),
     }
 }
@@ -785,5 +957,109 @@ mod tests {
             .await
             .expect_err("replace must fail when supervisor is dropped");
         assert!(err.to_string().contains("not running"));
+    }
+
+    #[tokio::test]
+    async fn auxiliary_task_failure_does_not_tear_down_critical_service() {
+        struct MixedGen {
+            critical_alive: Arc<AtomicBool>,
+        }
+
+        #[async_trait::async_trait]
+        impl Generation for MixedGen {
+            async fn start_classified(&self, tasks: &mut GenerationTasks) -> Result<()> {
+                let alive = self.critical_alive.clone();
+                alive.store(true, Ordering::SeqCst);
+                struct ClearOnDrop(Arc<AtomicBool>);
+                impl Drop for ClearOnDrop {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::SeqCst);
+                    }
+                }
+                tasks.spawn_critical("inbound-listener", async move {
+                    let _guard = ClearOnDrop(alive);
+                    pending::<Result<()>>().await
+                });
+                tasks.spawn_auxiliary("stats-loop", async move {
+                    tokio::task::yield_now().await;
+                    Err(anyhow!("simulated auxiliary stats failure"))
+                });
+                Ok(())
+            }
+            fn publish(&self) {}
+        }
+
+        let critical_alive = Arc::new(AtomicBool::new(false));
+        let gen1 = Arc::new(MixedGen {
+            critical_alive: critical_alive.clone(),
+        });
+        let (_handle, supervisor) = channel();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let sup_task = tokio::spawn(supervisor.run_until(gen1, async move {
+            let _ = stop_rx.await;
+            Ok(())
+        }));
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            critical_alive.load(Ordering::SeqCst),
+            "critical task must remain alive after auxiliary task error"
+        );
+
+        let _ = stop_tx.send(());
+        sup_task.await.unwrap().unwrap();
+        assert!(!critical_alive.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn shutdown_drops_tasks_before_retire_runs() {
+        struct OrderGen {
+            events: Arc<parking_lot::Mutex<Vec<&'static str>>>,
+        }
+
+        struct RouteGuardDrop(Arc<parking_lot::Mutex<Vec<&'static str>>>);
+        impl Drop for RouteGuardDrop {
+            fn drop(&mut self) {
+                self.0.lock().push("routes-dropped");
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl Generation for OrderGen {
+            async fn start_classified(&self, tasks: &mut GenerationTasks) -> Result<()> {
+                let events = self.events.clone();
+                tasks.spawn_critical("tun", async move {
+                    let _routes = RouteGuardDrop(events);
+                    pending::<Result<()>>().await
+                });
+                Ok(())
+            }
+            fn publish(&self) {}
+            fn prepare_shutdown(&self) {
+                self.events.lock().push("prepare-shutdown");
+            }
+            fn retire(&self) {
+                self.events.lock().push("retire-flush-db");
+            }
+        }
+
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let gen1 = Arc::new(OrderGen {
+            events: events.clone(),
+        });
+        let (_handle, supervisor) = channel();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let sup_task = tokio::spawn(supervisor.run_until(gen1, async move {
+            let _ = stop_rx.await;
+            Ok(())
+        }));
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = stop_tx.send(());
+        sup_task.await.unwrap().unwrap();
+        assert_eq!(
+            *events.lock(),
+            vec!["prepare-shutdown", "routes-dropped", "retire-flush-db"]
+        );
     }
 }

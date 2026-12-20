@@ -70,7 +70,7 @@ with tempfile.TemporaryDirectory() as workspace:
 
     def policy_state():
         return [(routes(family, 'rule'), [route for route in routes(family, 'route', 'show', 'table', 'all')
-                 if str(route.get('table')) == '2022']) for family in ('-4', '-6')]
+                 if str(route.get('table')) == '2026']) for family in ('-4', '-6')]
 
     def check_fullcone():
         def external_endpoint(client, destination):
@@ -100,26 +100,28 @@ with tempfile.TemporaryDirectory() as workspace:
 
     def exercise(stack, enable, hijack, ipv6, auto=False):
         before = policy_state()
-        policy = """auto-route: true
+        policy = """enable-auto-route: true
     routing-mark: 7001
-    route-exclude-address: [172.31.0.0/16, 'fd31::/64']""" if auto else 'auto-route: false'
+    route-exclude-address: [172.31.0.0/16, 'fd31::/64']""" if auto else 'enable-auto-route: false'
         print(f"TUN stack={stack} enable={enable} dns-hijack={hijack} ipv6={ipv6}", flush=True)
         config.write_text(f"""inbounds:
   - {{ name: local, type: socks5, listen: '127.0.0.1:17890' }}
 api:
+  enable: true
   listen: 127.0.0.1:19090
 dns:
   enable: {str(enable).lower()}
   mode: fake-ip
-  ipv6: {str(ipv6).lower()}
+  enable-ipv6: {str(ipv6).lower()}
   prefer: ipv6
-  dns-hijack: {str(hijack).lower()}
+  enable-dns-hijack: {str(hijack).lower()}
 proxy:
   tun:
     inbound: local
     device: calibox0
     stack: {stack}
-    endpoint-independent-nat: {str(auto).lower()}
+    enable-endpoint-independent-nat: {str(auto).lower()}
+    forward-icmp: local
     mtu: 1420
     max-tcp-sessions: 3000
     max-udp-sessions: 700
@@ -157,7 +159,7 @@ route:
             tun = json.load(response)['tun']
             assert tun['stack'] == stack and tun['auto-route'] == auto
             assert tun['endpoint-independent-nat'] == auto
-            assert tun['mtu'] == 1420 and tun['icmp']
+            assert tun['mtu'] == 1420 and tun['forward-icmp'] == 'local'
             assert tun['max-tcp-sessions'] == 3000 and tun['max-udp-sessions'] == 700
             controller.close()
             if auto:
@@ -321,9 +323,9 @@ route:
     for stack in ('system', 'mixed', 'smoltcp'):
         exercise(stack, True, True, True, auto=True)
 
-    for conflict in [['-6', 'rule', 'add', 'priority', '8999', 'lookup', 'main'],
-                     ['-6', 'rule', 'add', 'priority', '9000', 'lookup', 'main'],
-                     ['-4', 'route', 'add', 'table', '2022', '192.0.2.0/24', 'dev', 'test0']]:
+    for conflict in [['-6', 'rule', 'add', 'priority', '8798', 'lookup', 'main'],
+                     ['-6', 'rule', 'add', 'priority', '8800', 'lookup', 'main'],
+                     ['-4', 'route', 'add', 'table', '2026', '192.0.2.0/24', 'dev', 'test0']]:
         sp.run(['ip', *conflict], check=True)
         before = policy_state()
         result = sp.run(['target/debug/calibox-core', '-c', str(config)], env=env, timeout=5, capture_output=True)

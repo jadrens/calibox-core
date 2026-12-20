@@ -14,7 +14,7 @@ target/debug/calibox-core --check -c examples/linux.yaml
 target/debug/calibox-core -c examples/linux.yaml
 ```
 
-示例默认启用 `dns.ipv6`，A 和 AAAA 各用独立的 Fake-IP 地址池。`dns.cache.algorithm` 选择满容量策略，`dns.hosts.enable` 控制静态解析。将 `dns-hijack` 设为 `true` 可统一接管进入核心的 TCP/UDP 53 请求，支持有 TUN 和无 TUN 两种接入方式。详见[开关组合](docs/configuration.md#dns)。
+示例默认启用 `dns.enable-ipv6`，A 和 AAAA 各用独立的 Fake-IP 地址池。`dns.cache.algorithm` 选择满容量策略，`dns.hosts.enable` 控制静态解析。将 `enable-dns-hijack` 设为 `true` 可统一接管进入核心的 TCP/UDP 53 请求，支持有 TUN 和无 TUN 两种接入方式。详见[开关组合](docs/configuration.md#dns)。
 
 在另一个终端查看 DNS 应答和控制器状态。
 
@@ -39,9 +39,9 @@ Android 可从[原生 CLI 示例](examples/android.yaml)开始。手动设置客
 | [Linux](crates/linux/README.md)、[TUN](crates/tun/README.md) | 进程查找、GNOME 系统代理和三层设备 |
 | [Web API](crates/webapi/README.md) | Clash 风格的控制和流量查询 |
 
-根程序在 `src/engine.rs` 统一执行域名还原和选路，按 TCP 连接或 UDP 会话固定出站。HY2 和 VLESS 的配置检查与转发都在 Rust 进程内完成。dirtls 使用 `type: vless` 和 `security.type: dirtls-reality-vision`，同一节点自动选择 TLS 1.3 直通或 REALITY/Vision 回落。双方支持 UpgradeTag 时，TLS 1.2 和 HelloRetryRequest 可在原连接上升级。XUDP 可在同一认证来源的多个 IP 目标间共享隧道。协议能力和限制见[配置说明](docs/configuration.md#协议后端)。
+根程序在 `src/engine.rs` 统一执行域名还原和选路，按 TCP 连接或 UDP 会话固定出站。HY2 和 VLESS 的配置检查与转发都在 Rust 进程内完成。dirtls 使用 `type: vless` 和 `transport.type: dirtls-reality-vision`，同一节点自动选择 TLS 1.3 直通或 REALITY/Vision 回落。双方支持 UpgradeTag 时，TLS 1.2 和 HelloRetryRequest 可在原连接上升级。XUDP 可在同一认证来源的多个 IP 目标间共享隧道。协议能力和限制见[配置说明](docs/configuration.md#协议后端)。
 
-`mixed` 入站在同一端口接收 HTTP 和 SOCKS5。Linux 另有 `tproxy` TCP/UDP 入站。Linux TUN 支持 `smoltcp`（默认）、`mixed` 和 `system`。`auto-route` 默认关闭，可启用双栈策略路由、TCP 透明重定向、接口与 UID 排除和 DIRECT UDP 端口复用。[协议栈和路由配置](docs/configuration.md#平台接入)
+`mixed` 入站在同一端口接收 HTTP 和 SOCKS5。Linux 另有 `tproxy` TCP/UDP 入站。Linux TUN 支持 `smoltcp`（默认）、`mixed` 和 `system`。`enable-auto-route` 默认关闭，可启用双栈策略路由、TCP 透明重定向、接口与 UID 排除和 DIRECT UDP 端口复用。[协议栈和路由配置](docs/configuration.md#平台接入)
 
 HY2 支持早期 TCP 数据、端口跳跃、Salamander 和 HTTP 反向代理。`quic.congestion` 可选 `brutal` 或 `force-brutal`。两端带宽单位和 BBR 回落见[带宽协商](docs/configuration.md#hy2-brutal)。DIRECT 与 SOCKS5 共用每线程 UDP 接收缓冲。Unix 数据入口耗尽文件描述符时暂缓接入，资源恢复后继续服务。
 

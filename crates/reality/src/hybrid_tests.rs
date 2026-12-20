@@ -20,6 +20,7 @@ pub(crate) fn configs() -> (RealityClientConfig, RealityServerConfig) {
             server_name: "test.example".into(),
             cipher_suites: vec![],
             mldsa65_verify: None,
+            client_version: crate::DEFAULT_CLIENT_VERSION,
         },
         RealityServerConfig {
             private_key,

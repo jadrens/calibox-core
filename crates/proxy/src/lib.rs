@@ -56,7 +56,6 @@ pub struct ClientTls {
 pub struct Inbound {
     #[serde(rename = "type")]
     pub protocol: Protocol,
-    pub auth: Option<Auth>,
     pub users: Option<Vec<Auth>>,
     pub tls: Option<ServerTls>,
 }
@@ -98,6 +97,7 @@ fn validate(protocol: Protocol, auth: Option<&Auth>, tls: bool) -> Result<()> {
 #[derive(Clone)]
 struct Session {
     name: Arc<str>,
+    interface: Option<Arc<str>>,
     peer: SocketAddr,
     auth: Arc<[Auth]>,
     user: Option<usize>,
@@ -134,12 +134,9 @@ impl Session {
 
 impl Inbound {
     fn validate_users(&self) -> Result<()> {
-        validate(self.protocol, self.auth.as_ref(), self.tls.is_some())?;
+        validate(self.protocol, None, self.tls.is_some())?;
         if let Some(users) = &self.users {
-            ensure!(
-                self.auth.is_none() && !users.is_empty(),
-                "expected auth or nonempty users"
-            );
+            ensure!(!users.is_empty(), "expected nonempty users");
             let mut names = std::collections::HashSet::new();
             for auth in users {
                 validate(self.protocol, Some(auth), self.tls.is_some())?;
@@ -167,6 +164,16 @@ pub async fn serve(
     config: Inbound,
     handler: Arc<dyn Handler>,
 ) -> Result<()> {
+    serve_with_interface(listener, name, config, None, handler).await
+}
+
+pub async fn serve_with_interface(
+    listener: TcpListener,
+    name: String,
+    config: Inbound,
+    interface: Option<Arc<str>>,
+    handler: Arc<dyn Handler>,
+) -> Result<()> {
     config.validate_users()?;
     let acceptor = if config.protocol == Protocol::Https {
         Some(tls::acceptor(
@@ -178,14 +185,12 @@ pub async fn serve(
         None
     };
     let name: Arc<str> = name.into();
-    let auth: Arc<[Auth]> = config
-        .users
-        .unwrap_or_else(|| config.auth.into_iter().collect())
-        .into();
+    let auth: Arc<[Auth]> = config.users.unwrap_or_default().into();
     loop {
         let (socket, peer) = calibox_transport::net::accept(&listener).await?;
         let session = Session {
             name: name.clone(),
+            interface: interface.clone(),
             peer,
             auth: auth.clone(),
             user: None,
@@ -220,6 +225,8 @@ pub struct Outbound {
     config: Proxy,
     tls: Option<tls::Client>,
     dialer: Option<calibox_transport::Dialer>,
+    resolver: Option<Arc<calibox_transport::net::HostResolver>>,
+    bind: calibox_transport::net::BindOptions,
 }
 
 impl Outbound {
@@ -242,6 +249,8 @@ impl Outbound {
             config,
             tls,
             dialer: None,
+            resolver: None,
+            bind: calibox_transport::net::BindOptions::default(),
         })
     }
 
@@ -250,8 +259,28 @@ impl Outbound {
         self
     }
 
+    pub fn with_resolver(
+        mut self,
+        resolver: Option<Arc<calibox_transport::net::HostResolver>>,
+    ) -> Self {
+        self.resolver = resolver;
+        self
+    }
+
+    pub fn with_bind(mut self, bind: calibox_transport::net::BindOptions) -> Self {
+        self.bind = bind;
+        self
+    }
+
     async fn dial_direct(&self) -> Result<TcpStream> {
-        calibox_transport::net::connect((self.config.server.as_str(), self.config.port))
+        let addresses = calibox_transport::net::resolve_host(
+            &self.config.server,
+            self.config.port,
+            self.resolver.as_deref(),
+        )
+        .await
+        .context("resolving upstream proxy")?;
+        calibox_transport::net::connect_addresses_with_bind(&addresses, false, None, &self.bind)
             .await
             .context("connecting to upstream proxy")
     }
