@@ -22,7 +22,7 @@ use chacha20poly1305::ChaCha20Poly1305;
 use ctr::cipher::{KeyIvInit, StreamCipher};
 use rand::{Rng, RngCore, rngs::OsRng};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     io,
     pin::Pin,
     sync::{Arc, Mutex, RwLock, atomic::Ordering},
@@ -895,24 +895,33 @@ enum ServerNfsKey {
     MlKem768(Box<[u8; 2400]>),
 }
 
+/// 0-RTT keys seen for one ticket. Entries are never evicted while the ticket
+/// lives, since a forgotten key could be replayed.
 #[derive(Default)]
 struct ReplayWindow {
     set: HashSet<[u8; 32]>,
-    order: VecDeque<[u8; 32]>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Replay {
+    Fresh,
+    Seen,
+    /// The window is full: the ticket takes no more 0-RTT.
+    Full,
 }
 
 impl ReplayWindow {
-    fn record(&mut self, key: [u8; 32]) -> bool {
-        if !self.set.insert(key) {
-            return false;
+    const CAPACITY: usize = 4096;
+
+    fn record(&mut self, key: [u8; 32]) -> Replay {
+        if self.set.contains(&key) {
+            return Replay::Seen;
         }
-        self.order.push_back(key);
-        while self.order.len() > 4096 {
-            if let Some(oldest) = self.order.pop_front() {
-                self.set.remove(&oldest);
-            }
+        if self.set.len() >= Self::CAPACITY {
+            return Replay::Full;
         }
-        true
+        self.set.insert(key);
+        Replay::Fresh
     }
 }
 
@@ -1131,6 +1140,16 @@ impl ServerInstance {
                     .filter(|s| Instant::now() < s.expire_at)
                     .cloned()
             };
+            // A ticket whose replay window is full is treated as expired, so
+            // the client falls back to 1-RTT and gets a new ticket.
+            let session = match session {
+                Some(session) => {
+                    let seen = session.nfs_keys.lock().unwrap().record(nfs_key);
+                    ensure!(seen != Replay::Seen, "replay detected");
+                    (seen == Replay::Fresh).then_some(session)
+                }
+                None => None,
+            };
             let Some(session) = session else {
                 // Send random noise with invalid header to trigger client 1-RTT retry.
                 let noise_len = rand_between(1279, 2279) as usize;
@@ -1145,11 +1164,6 @@ impl ServerInstance {
                 let _ = conn.flush().await;
                 bail!("expired ticket");
             };
-            {
-                let mut seen = session.nfs_keys.lock().unwrap();
-                ensure!(seen.record(nfs_key), "replay detected");
-            }
-
             let mut united_key = Vec::with_capacity(session.pfs_key.len() + 32);
             united_key.extend_from_slice(&session.pfs_key);
             united_key.extend_from_slice(&nfs_key);
@@ -1316,6 +1330,21 @@ impl ServerInstance {
     #[cfg(test)]
     pub(crate) fn clear_sessions(&self) {
         self.sessions.write().unwrap().clear();
+    }
+
+    /// Fills every ticket's replay window except for `spare` entries.
+    #[cfg(test)]
+    pub(crate) fn fill_replay_windows(&self, spare: usize) {
+        for session in self.sessions.read().unwrap().values() {
+            let mut seen = session.nfs_keys.lock().unwrap();
+            let mut n = 0u64;
+            while seen.set.len() + spare < ReplayWindow::CAPACITY {
+                let mut key = [0xA5u8; 32];
+                key[..8].copy_from_slice(&n.to_le_bytes());
+                seen.set.insert(key);
+                n += 1;
+            }
+        }
     }
 }
 

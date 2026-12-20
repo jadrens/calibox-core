@@ -943,22 +943,48 @@ impl Server {
             .endpoint
             .encode(Direction::Reply, source, control, data)?;
         let sent = match self.socket.try_send_to(&wire, peer) {
-            Ok(n) => n,
             Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                timeout(SETUP_TIMEOUT, self.socket.send_to(&wire, peer)).await??
+                timeout(SETUP_TIMEOUT, self.socket.send_to(&wire, peer)).await?
             }
-            Err(err) => return Err(err.into()),
+            sent => sent,
         };
-        if sent != wire.len() {
-            bail!("short Shadowsocks UDP reply");
+        reply_sent(sent, wire.len())
+    }
+}
+
+/// A queued ICMP error or a full socket buffer costs one reply datagram, not
+/// the whole association.
+fn reply_sent(sent: std::io::Result<usize>, len: usize) -> Result<()> {
+    match sent {
+        Ok(n) if n == len => Ok(()),
+        Ok(_) => bail!("short Shadowsocks UDP reply"),
+        Err(err) if is_transient_udp_io_error(&err) => {
+            tracing::debug!(error = %err, "Shadowsocks UDP reply dropped");
+            Ok(())
         }
-        Ok(())
+        Err(err) => Err(err.into()),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transient_reply_errors_keep_the_association() {
+        for kind in [
+            ErrorKind::ConnectionRefused,
+            ErrorKind::HostUnreachable,
+            ErrorKind::NetworkUnreachable,
+        ] {
+            assert!(reply_sent(Err(kind.into()), 10).is_ok(), "{kind}");
+        }
+        #[cfg(unix)]
+        assert!(reply_sent(Err(std::io::Error::from_raw_os_error(libc::ENOBUFS)), 10).is_ok());
+        assert!(reply_sent(Ok(10), 10).is_ok());
+        assert!(reply_sent(Ok(9), 10).is_err());
+        assert!(reply_sent(Err(ErrorKind::PermissionDenied.into()), 10).is_err());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn packet_windows_reorder_reject_duplicates_and_expire() {

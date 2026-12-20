@@ -219,6 +219,43 @@ async fn zero_rtt_ticket_reuse_and_expired_ticket_recovery() -> Result<()> {
     Ok(())
 }
 
+/// A full replay window must refuse further 0-RTT instead of forgetting old
+/// keys (which would make their first flights replayable).
+#[tokio::test]
+async fn zero_rtt_replay_window_never_forgets_keys() -> Result<()> {
+    let (m_sk, m_pk) = gen_mlkem_pair();
+    let enc = format!("mlkem768x25519plus.native.0rtt.100-35-50.{m_pk}");
+    let dec = format!("mlkem768x25519plus.native.600s.100-35-50.{m_sk}");
+    let client = ClientInstance::parse(&enc)?.unwrap();
+    let server = ServerInstance::parse(&dec)?.unwrap();
+    roundtrip_stream(client.clone(), server.clone(), b"first-1rtt-request").await?;
+
+    // One slot left: this 0-RTT connection is still accepted.
+    server.fill_replay_windows(1);
+    roundtrip_stream(client.clone(), server.clone(), b"last-0rtt-request").await?;
+
+    // Window full: the server answers like an expired ticket.
+    let (c_io, s_io) = duplex(65536);
+    let (c, s) = (client.clone(), server.clone());
+    let c_fut = async move {
+        let mut stream = c.handshake(c_io).await?;
+        stream.write_all(b"refused-0rtt").await?;
+        stream.flush().await?;
+        let mut buf = [0u8; 16];
+        Ok::<_, anyhow::Error>(stream.read(&mut buf).await?)
+    };
+    let (c_res, s_res) = tokio::join!(c_fut, async move { s.handshake(s_io, None).await });
+    assert!(c_res.is_err());
+    let refused = s_res.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(refused.contains("expired ticket"), "{refused}");
+    assert!(!client.has_valid_ticket());
+
+    // The client recovers through 1-RTT with a new ticket.
+    roundtrip_stream(client.clone(), server.clone(), b"recovered-1rtt").await?;
+    assert!(client.has_valid_ticket());
+    Ok(())
+}
+
 // --- End-to-end loopback test over REALITY + VLESS + Vision + mlkem768x25519plus ---
 
 struct EchoHandler;

@@ -486,6 +486,8 @@ enum WsState<S> {
     },
     Ready(WebSocketStream<S>),
     Closed,
+    /// The deferred handshake failed; both halves report it.
+    Failed(String),
 }
 
 struct WsStream<S> {
@@ -559,7 +561,7 @@ impl<S> WsStream<S> {
             }
             Poll::Ready(Err(err)) => {
                 if let WsState::Handshaking { wakers, .. } =
-                    std::mem::replace(&mut self.state, WsState::Closed)
+                    std::mem::replace(&mut self.state, WsState::Failed(err.to_string()))
                 {
                     if is_read {
                         wakers.wake_writer();
@@ -609,6 +611,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncRead for WsStream<
                 }
                 WsState::Ready(ws) => ws,
                 WsState::Closed => return Poll::Ready(Ok(())),
+                WsState::Failed(err) => return Poll::Ready(Err(io::Error::other(err.clone()))),
             };
             match ready!(Pin::new(ws).poll_next(cx)) {
                 Some(Ok(Message::Binary(data))) => {
@@ -704,7 +707,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for WsStream
                             return Poll::Ready(Ok(early_len));
                         }
                         Poll::Ready(Err(err)) => {
-                            this.state = WsState::Closed;
+                            this.state = WsState::Failed(err.to_string());
                             this.wake_reader();
                             return Poll::Ready(Err(io::Error::other(err.to_string())));
                         }
@@ -728,6 +731,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for WsStream
                     return Poll::Ready(Ok(buf.len()));
                 }
                 WsState::Closed => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+                WsState::Failed(err) => return Poll::Ready(Err(io::Error::other(err.clone()))),
             }
         }
     }
@@ -740,6 +744,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for WsStream
         loop {
             match &mut this.state {
                 WsState::Pending { .. } | WsState::Closed => return Poll::Ready(Ok(())),
+                WsState::Failed(err) => return Poll::Ready(Err(io::Error::other(err.clone()))),
                 WsState::Handshaking { .. } => {
                     ready!(this.poll_handshaking(false, cx))?;
                 }
@@ -783,11 +788,45 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for WsStream
                     this.write_closed = true;
                     return Poll::Ready(Ok(()));
                 }
-                WsState::Closed => {
+                WsState::Closed | WsState::Failed(_) => {
                     this.write_closed = true;
                     return Poll::Ready(Ok(()));
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A deferred (early-data) handshake that fails while the write half is
+    /// driving it must not look like a clean EOF to the read half.
+    #[tokio::test]
+    async fn failed_early_data_handshake_is_an_error_for_the_reader() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            let _ = server.read(&mut buf).await;
+            let _ = server
+                .write_all(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n")
+                .await;
+        });
+        let opts = WsOptions {
+            max_early_data: 2048,
+            ..WsConfig::default().validate(false).unwrap()
+        };
+        let stream = WsStream::pending(client, "example.com".to_owned(), 80, false, opts);
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let read = tokio::spawn(async move {
+            let mut buf = [0u8; 16];
+            reader.read(&mut buf).await
+        });
+        // The early data is accepted before the handshake result is known.
+        assert_eq!(writer.write(b"hello").await.unwrap(), 5);
+        assert!(writer.write(b"more").await.is_err());
+        assert!(read.await.unwrap().is_err());
     }
 }

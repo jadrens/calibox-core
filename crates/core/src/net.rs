@@ -695,21 +695,35 @@ pub async fn accept(
         match listener.accept().await {
             #[cfg(unix)]
             Err(ref e) if pressure::record(e) => continue,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted
-                ) =>
-            {
-                continue;
-            }
             Ok((stream, addr)) => {
                 let _ = stream.set_nodelay(true);
                 return Ok((stream, addr));
             }
-            Err(e) => return Err(e),
+            Err(e) if accept_error_is_fatal(&e) => return Err(e),
+            // accept(2) also reports errors of the connection being accepted
+            // (ECONNABORTED, EPROTO, ENETDOWN, EHOSTUNREACH, ETIMEDOUT, ...);
+            // the listener itself is still usable.
+            Err(e) => {
+                tracing::debug!(error = %e, "accept failed, retrying");
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
         }
     }
+}
+
+/// Errors that mean the listening socket itself is unusable.
+fn accept_error_is_fatal(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    if let Some(code) = error.raw_os_error() {
+        return matches!(
+            code,
+            libc::EBADF | libc::EINVAL | libc::ENOTSOCK | libc::EOPNOTSUPP | libc::EFAULT
+        );
+    }
+    matches!(
+        error.kind(),
+        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData | io::ErrorKind::Unsupported
+    )
 }
 
 pub fn check_capacity() -> io::Result<()> {
@@ -1869,6 +1883,26 @@ pub fn notify_network_changed() -> u64 {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn accept_retries_errors_of_the_pending_connection() {
+        for code in [
+            libc::ECONNABORTED,
+            libc::ECONNRESET,
+            libc::EPROTO,
+            libc::ENETDOWN,
+            libc::ENETUNREACH,
+            libc::EHOSTUNREACH,
+            libc::ETIMEDOUT,
+            libc::EINTR,
+        ] {
+            assert!(!accept_error_is_fatal(&io::Error::from_raw_os_error(code)), "{code}");
+        }
+        for code in [libc::EBADF, libc::EINVAL, libc::ENOTSOCK] {
+            assert!(accept_error_is_fatal(&io::Error::from_raw_os_error(code)), "{code}");
+        }
+    }
     static PRESSURE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
         std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 

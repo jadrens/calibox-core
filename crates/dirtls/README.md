@@ -53,11 +53,11 @@ transport:
 | `x-padding-bytes` | `100-1000` | 填充长度范围（整数或 `"a-b"`） |
 | `x-padding-obfs-mode`、`x-padding-key`、`x-padding-header`、`x-padding-placement`、`x-padding-method` | `false`、`x_padding`、`X-Padding`、`queryInHeader`、`repeat-x` | 填充位置（`queryInHeader` / `query` / `header` / `cookie`）与生成方式（`repeat-x` / `tokenish`），后四项仅在 obfs 模式生效 |
 | `uplink-http-method` | `POST` | 上行方法；`GET` 仅限 `packet-up` |
-| `session-id-placement` / `session-id-key`、`seq-placement` / `seq-key` | `path` | 会话 ID 与序号位置：`path` / `query` / `header` / `cookie` |
+| `session-id-placement` / `session-id-key`、`seq-placement` / `seq-key` | `path` | 会话 ID 与序号位置：`path` / `query` / `header` / `cookie`。放在 `cookie` 的键名（含 `uplink-data-key`、`x-padding-key`）必须是 HTTP token 且不含 `&` `%` `+` |
 | `session-id-table` / `session-id-length` | 空 | 自定义会话 ID 字符表与长度范围 |
 | `uplink-data-placement` / `uplink-data-key` / `uplink-chunk-size` | `auto`（body） | `packet-up` 上行数据位置：`auto` / `body` / `header` / `cookie` |
 | `no-grpc-header` / `no-sse-header` | `false` | 关闭 `Content-Type: application/grpc` / `text/event-stream` 伪装头 |
-| `sc-max-each-post-bytes` | `1000000` | `packet-up` 单次上行字节上限 |
+| `sc-max-each-post-bytes` | `1000000` | `packet-up` 单次上行字节上限。上行数据放在 `header` / `cookie` 时自动压到 `(server-max-header-bytes − 1024 − x-padding-bytes 上限) × 3/4`（默认 4626），保证请求头不超限 |
 | `sc-min-posts-interval-ms` | `30` | `packet-up` 上行最小间隔 |
 | `sc-max-buffered-posts` | `30` | 入站乱序包缓存上限 |
 | `sc-stream-up-server-secs` | `20-80` | 入站 `stream-up` 响应填充间隔 |

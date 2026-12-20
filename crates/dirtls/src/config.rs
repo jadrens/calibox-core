@@ -207,7 +207,9 @@ fn xhttp_target(
             let wrap: crate::xhttp::TlsWrap = Arc::new(move |stream| {
                 let connector = connector.clone();
                 Box::pin(async move {
-                    Ok(Box::new(connector.connect(stream).await?) as calibox_transport::Stream)
+                    let stream = connector.connect(stream).await?;
+                    http.check_alpn(stream.get_ref().1.alpn_protocol())?;
+                    Ok(Box::new(stream) as calibox_transport::Stream)
                 })
             });
             Some(wrap)

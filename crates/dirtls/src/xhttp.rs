@@ -13,7 +13,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rand::Rng as _;
 use serde::{Deserialize, Deserializer};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     convert::Infallible,
     future::{Future, poll_fn},
     io,
@@ -21,7 +21,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicI32, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering},
     },
     task::{Context, Poll, Waker},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -34,6 +34,15 @@ const SESSION_TTL: Duration = Duration::from_secs(30);
 /// Go's `net.ChromeH2KeepAlivePeriod` used by Xray when `hKeepAlivePeriod` is 0.
 const H2_KEEPALIVE: Duration = Duration::from_secs(45);
 const H2_UPLOAD_PARALLEL: usize = 8;
+/// Sessions that have no download request yet. Anyone who can reach the
+/// listener can create them, so they are capped.
+const MAX_WAITING_SESSIONS: usize = 512;
+/// Out-of-order packet-up payloads buffered across all sessions.
+const MAX_PENDING_BYTES: usize = 64 << 20;
+/// Ended session ids remembered so that a late upload cannot recreate them.
+const MAX_ENDED_SESSIONS: usize = 4096;
+/// Request-line and fixed-header allowance when upload data rides in headers.
+const HEADER_RESERVE: usize = 1024;
 
 // ---------------------------------------------------------------- config
 
@@ -365,6 +374,17 @@ fn header_name(name: &str) -> Result<HeaderName> {
         .map_err(|_| anyhow!("invalid xhttp header name: {name}"))
 }
 
+/// Cookie names and the padding key inside a header are written unescaped, so
+/// they must be HTTP tokens without query syntax. Keys placed in the URL
+/// query are percent-encoded and need no check.
+fn token_key(key: &str, what: &str) -> Result<()> {
+    ensure!(
+        HeaderName::from_bytes(key.as_bytes()).is_ok() && !key.contains(['&', '%', '+']),
+        "invalid xhttp {what}: {key}"
+    );
+    Ok(())
+}
+
 impl<T> XhttpConfig<T> {
     pub fn validate(self) -> Result<Validated<T>> {
         let (settings, tls, download) = self.build()?;
@@ -432,6 +452,9 @@ impl<T> XhttpConfig<T> {
             ],
             "x-padding-placement",
         )?;
+        if matches!(pad_place, Place::Cookie | Place::QueryInHeader) {
+            token_key(&pad_key, "x-padding-key")?;
+        }
         let tokenish = match c.x_padding_method.as_str() {
             "" | "repeat-x" => false,
             "tokenish" => true,
@@ -466,20 +489,29 @@ impl<T> XhttpConfig<T> {
             "session-id-placement",
         )?;
         let seq_place = place(&c.seq_placement, Place::Path, &meta, "seq-placement")?;
-        let meta_key = |key: String, at: Place, header: &str, other: &str| -> Result<String> {
-            let key = match at {
-                _ if !key.is_empty() => key,
-                Place::Header => header.to_owned(),
-                Place::Cookie | Place::Query => other.to_owned(),
-                _ => String::new(),
+        let meta_key =
+            |key: String, at: Place, header: &str, other: &str, what: &str| -> Result<String> {
+                let key = match at {
+                    _ if !key.is_empty() => key,
+                    Place::Header => header.to_owned(),
+                    Place::Cookie | Place::Query => other.to_owned(),
+                    _ => String::new(),
+                };
+                match at {
+                    Place::Header => drop(header_name(&key)?),
+                    Place::Cookie => token_key(&key, what)?,
+                    _ => {}
+                }
+                Ok(key)
             };
-            if at == Place::Header {
-                header_name(&key)?;
-            }
-            Ok(key)
-        };
-        let session_key = meta_key(c.session_id_key, session_place, "X-Session", "x_session")?;
-        let seq_key = meta_key(c.seq_key, seq_place, "X-Seq", "x_seq")?;
+        let session_key = meta_key(
+            c.session_id_key,
+            session_place,
+            "X-Session",
+            "x_session",
+            "session-id-key",
+        )?;
+        let seq_key = meta_key(c.seq_key, seq_place, "X-Seq", "x_seq", "seq-key")?;
         let mut session_table = c.session_id_table.into_bytes();
         if let Some((_, table)) = TABLES.iter().find(|(name, _)| name.as_bytes() == session_table)
         {
@@ -513,6 +545,9 @@ impl<T> XhttpConfig<T> {
         if matches!(data_place, Place::Auto | Place::Header) {
             header_name(&format!("{data_key}-0"))?;
         }
+        if matches!(data_place, Place::Auto | Place::Cookie) {
+            token_key(&data_key, "uplink-data-key")?;
+        }
         ensure!(
             c.server_max_header_bytes >= 0,
             "invalid negative xhttp server-max-header-bytes"
@@ -527,11 +562,31 @@ impl<T> XhttpConfig<T> {
             xmux.h_max_request_times = Range::new(600, 900);
             xmux.h_max_reusable_secs = Range::new(1800, 3000);
         }
-        let max_post = c.sc_max_each_post_bytes.or(Range::new(1_000_000, 1_000_000));
+        let mut max_post = c.sc_max_each_post_bytes.or(Range::new(1_000_000, 1_000_000));
         ensure!(
             max_post.from > 0,
             "xhttp sc-max-each-post-bytes should be bigger than 0"
         );
+        let padding = c.x_padding_bytes.or(Range::new(100, 1000));
+        let max_header = if c.server_max_header_bytes > 0 {
+            c.server_max_header_bytes as usize
+        } else {
+            8192
+        };
+        if matches!(data_place, Place::Header | Place::Cookie) {
+            // The whole post is base64 inside the request head, which the
+            // server caps at `server-max-header-bytes`.
+            let room = max_header
+                .saturating_sub(HEADER_RESERVE)
+                .saturating_sub(padding.to.max(0) as usize);
+            let fit = (room / 4 * 3).min(i32::MAX as usize) as i32;
+            ensure!(
+                fit >= 64,
+                "xhttp server-max-header-bytes is too small for uplink-data-placement {}",
+                c.uplink_data_placement
+            );
+            max_post = Range::new(max_post.from.min(fit), max_post.to.min(fit));
+        }
         let chunk = if c.uplink_chunk_size.to == 0 {
             match data_place {
                 Place::Cookie => Range::new(2 * 1024, 3 * 1024),
@@ -574,7 +629,7 @@ impl<T> XhttpConfig<T> {
                 query,
                 mode,
                 headers: map,
-                padding: c.x_padding_bytes.or(Range::new(100, 1000)),
+                padding,
                 obfs: c.x_padding_obfs_mode,
                 pad_key,
                 pad_header,
@@ -598,11 +653,7 @@ impl<T> XhttpConfig<T> {
                     c.sc_max_buffered_posts as usize
                 },
                 stream_up_secs: c.sc_stream_up_server_secs.or(Range::new(20, 80)),
-                max_header: if c.server_max_header_bytes > 0 {
-                    c.server_max_header_bytes as usize
-                } else {
-                    8192
-                },
+                max_header,
                 session_table,
                 session_len: c.session_id_length,
                 xmux,
@@ -983,6 +1034,8 @@ struct PipeInner {
     cap: usize,
     write_closed: bool,
     read_closed: bool,
+    /// Set when the writer was cut off: the reader gets this, not EOF.
+    error: Option<&'static str>,
     reader: Option<Waker>,
     writer: Option<Waker>,
 }
@@ -998,6 +1051,7 @@ impl Pipe {
             cap: cap.max(1),
             write_closed: false,
             read_closed: false,
+            error: None,
             reader: None,
             writer: None,
         })))
@@ -1025,7 +1079,8 @@ impl Pipe {
     }
 
     /// `None` is end of stream: the writer closed and everything was read.
-    fn poll_take(&self, cx: &mut Context<'_>, max: usize) -> Poll<Option<Bytes>> {
+    /// An error means the writer was cut off before its end of stream.
+    fn poll_take(&self, cx: &mut Context<'_>, max: usize) -> Poll<io::Result<Option<Bytes>>> {
         let mut p = self.lock();
         if !p.buf.is_empty() {
             let n = p.buf.len().min(max.max(1));
@@ -1033,10 +1088,13 @@ impl Pipe {
             if let Some(w) = p.writer.take() {
                 w.wake();
             }
-            return Poll::Ready(Some(out));
+            return Poll::Ready(Ok(Some(out)));
+        }
+        if let Some(error) = p.error {
+            return Poll::Ready(Err(io::Error::new(io::ErrorKind::UnexpectedEof, error)));
         }
         if p.write_closed || p.read_closed {
-            return Poll::Ready(None);
+            return Poll::Ready(Ok(None));
         }
         p.reader = Some(cx.waker().clone());
         Poll::Pending
@@ -1051,7 +1109,17 @@ impl Pipe {
     }
 
     async fn take(&self, max: usize) -> Option<Bytes> {
-        poll_fn(|cx| self.poll_take(cx, max)).await
+        poll_fn(|cx| self.poll_take(cx, max)).await.ok().flatten()
+    }
+
+    /// Ends the write side abnormally. A clean close that came first wins.
+    fn fail(&self, error: &'static str) {
+        let mut p = self.lock();
+        if !p.write_closed {
+            p.error = Some(error);
+        }
+        drop(p);
+        self.close(false);
     }
 
     fn close(&self, read: bool) {
@@ -1121,7 +1189,7 @@ impl Body for XBody {
             XBody::Pipe(body) => body
                 .pipe
                 .poll_take(cx, PIPE_CAP)
-                .map(|data| data.map(|d| Ok(Frame::data(d)))),
+                .map(|data| data.ok().flatten().map(|d| Ok(Frame::data(d)))),
         }
     }
 
@@ -1198,8 +1266,12 @@ impl Reader {
                     None => self.source = Source::Done,
                 },
                 Source::Pipe(pipe) => match std::task::ready!(pipe.poll_take(cx, usize::MAX)) {
-                    Some(data) => self.buf = data,
-                    None => self.source = Source::Done,
+                    Ok(Some(data)) => self.buf = data,
+                    Ok(None) => self.source = Source::Done,
+                    Err(error) => {
+                        self.source = Source::Done;
+                        return Poll::Ready(Err(error));
+                    }
                 },
                 Source::Done => return Poll::Ready(Ok(())),
             }
@@ -1286,6 +1358,26 @@ impl HttpVersion {
             Some([only]) if only == "h3" => bail!("xhttp over HTTP/3 is not supported yet"),
             _ => Ok(Self::H2),
         }
+    }
+}
+
+impl HttpVersion {
+    /// Fails when TLS negotiated an ALPN protocol that this version cannot
+    /// speak. No ALPN at all is left to the HTTP handshake.
+    pub fn check_alpn(self, negotiated: Option<&[u8]>) -> Result<()> {
+        let wanted: &[u8] = match self {
+            Self::H1 => b"http/1.1",
+            Self::H2 => b"h2",
+        };
+        if let Some(got) = negotiated {
+            ensure!(
+                got == wanted,
+                "xhttp server negotiated ALPN {} but {} is required; fix the outbound tls alpn",
+                String::from_utf8_lossy(got),
+                String::from_utf8_lossy(wanted)
+            );
+        }
+        Ok(())
     }
 }
 
@@ -1520,11 +1612,8 @@ impl HttpClient {
         let mut slot = self.h2.lock().await;
         match &*slot {
             Some(sender) if !sender.is_closed() => return Ok(sender.clone()),
-            Some(_) => {
-                self.closed.store(true, Ordering::Relaxed);
-                bail!("xhttp h2 connection closed");
-            }
-            None => {}
+            // The connection died while idle: reconnect within this call.
+            _ => *slot = None,
         }
         let connect = async {
             let stream = self.target.connect(&*self.dial).await?;
@@ -1923,16 +2012,76 @@ async fn upload_packets(
 
 // ------------------------------------------------------------------- server
 
+/// packet-up reassembly state of one session.
 struct Reorder {
     next: u64,
     pending: BTreeMap<u64, Bytes>,
+    /// Bytes in `pending`, also counted in `total`.
+    bytes: usize,
+    /// Pending bytes of every session of the server.
+    total: Arc<AtomicUsize>,
+    /// The session was torn down; later packets are refused.
+    dead: bool,
+}
+
+impl Reorder {
+    fn insert(&mut self, seq: u64, payload: Bytes) {
+        let added = payload.len();
+        let replaced = self.pending.insert(seq, payload).map_or(0, |old| old.len());
+        self.bytes = self.bytes + added - replaced;
+        self.total.fetch_add(added, Ordering::Relaxed);
+        self.total.fetch_sub(replaced, Ordering::Relaxed);
+    }
+
+    fn pop_next(&mut self) -> Option<Bytes> {
+        let data = self.pending.remove(&self.next)?;
+        self.next += 1;
+        self.bytes -= data.len();
+        self.total.fetch_sub(data.len(), Ordering::Relaxed);
+        Some(data)
+    }
+
+    fn kill(&mut self) {
+        self.dead = true;
+        self.pending.clear();
+        self.total.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.bytes = 0;
+    }
+}
+
+impl Drop for Reorder {
+    fn drop(&mut self) {
+        self.kill();
+    }
 }
 
 struct Session {
     upload: Pipe,
     order: tokio::sync::Mutex<Reorder>,
     has_stream: AtomicBool,
+    /// Only changed under the `Sessions` lock.
     connected: AtomicBool,
+}
+
+#[derive(Default)]
+struct Sessions {
+    live: HashMap<String, Arc<Session>>,
+    /// Live sessions without a download request.
+    waiting: usize,
+    ended: HashSet<String>,
+    ended_at: VecDeque<(Instant, String)>,
+}
+
+impl Sessions {
+    fn forget_old(&mut self, now: Instant) {
+        while let Some((at, _)) = self.ended_at.front()
+            && (self.ended_at.len() > MAX_ENDED_SESSIONS || now.duration_since(*at) > SESSION_TTL)
+        {
+            if let Some((_, id)) = self.ended_at.pop_front() {
+                self.ended.remove(&id);
+            }
+        }
+    }
 }
 
 /// Receives each accepted XHTTP connection as a byte stream.
@@ -1940,7 +2089,8 @@ pub type OnStream = Arc<dyn Fn(Stream, SocketAddr) + Send + Sync>;
 
 pub struct Server {
     settings: Settings,
-    sessions: Mutex<HashMap<String, Arc<Session>>>,
+    sessions: Mutex<Sessions>,
+    pending_bytes: Arc<AtomicUsize>,
 }
 
 fn respond(status: StatusCode, headers: HeaderMap, body: XBody) -> Response<XBody> {
@@ -1964,38 +2114,80 @@ impl Server {
     pub fn new(settings: Settings) -> Arc<Self> {
         Arc::new(Self {
             settings,
-            sessions: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(Sessions::default()),
+            pending_bytes: Arc::new(AtomicUsize::new(0)),
         })
     }
 
-    fn sessions(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Session>>> {
+    fn sessions(&self) -> std::sync::MutexGuard<'_, Sessions> {
         self.sessions.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn remove(&self, id: &str, session: &Arc<Session>) {
         let mut sessions = self.sessions();
-        if sessions.get(id).is_some_and(|s| Arc::ptr_eq(s, session)) {
-            sessions.remove(id);
+        if sessions.live.get(id).is_some_and(|s| Arc::ptr_eq(s, session)) {
+            sessions.live.remove(id);
+            if !session.connected.load(Ordering::Relaxed) {
+                sessions.waiting -= 1;
+            }
+            let now = Instant::now();
+            if sessions.ended.insert(id.to_owned()) {
+                sessions.ended_at.push_back((now, id.to_owned()));
+            }
+            sessions.forget_old(now);
         }
         drop(sessions);
         session.upload.close_write();
+        // A request holding the lock is blocked on the pipe that was just
+        // closed and drops the buffered packets itself.
+        if let Ok(mut order) = session.order.try_lock() {
+            order.kill();
+        }
     }
 
-    fn upsert(self: &Arc<Self>, id: &str) -> Arc<Session> {
+    /// Marks the download request of `session` as arrived; false if it
+    /// already had one or was reaped meanwhile.
+    fn connect(&self, id: &str, session: &Arc<Session>) -> bool {
         let mut sessions = self.sessions();
-        if let Some(session) = sessions.get(id) {
-            return session.clone();
+        if !sessions.live.get(id).is_some_and(|s| Arc::ptr_eq(s, session))
+            || session.connected.swap(true, Ordering::Relaxed)
+        {
+            return false;
+        }
+        sessions.waiting -= 1;
+        true
+    }
+
+    /// Looks up or creates the session. `GONE`: the session already ended
+    /// (a late upload). `TOO_MANY_REQUESTS`: too many sessions are waiting
+    /// for their download request.
+    fn upsert(self: &Arc<Self>, id: &str) -> Result<Arc<Session>, StatusCode> {
+        let mut sessions = self.sessions();
+        if let Some(session) = sessions.live.get(id) {
+            return Ok(session.clone());
+        }
+        sessions.forget_old(Instant::now());
+        if sessions.ended.contains(id) {
+            return Err(StatusCode::GONE);
+        }
+        if sessions.waiting >= MAX_WAITING_SESSIONS {
+            tracing::debug!("xhttp has too many sessions without a download request");
+            return Err(StatusCode::TOO_MANY_REQUESTS);
         }
         let session = Arc::new(Session {
             upload: Pipe::new(PIPE_CAP),
             order: tokio::sync::Mutex::new(Reorder {
                 next: 0,
                 pending: BTreeMap::new(),
+                bytes: 0,
+                total: self.pending_bytes.clone(),
+                dead: false,
             }),
             has_stream: AtomicBool::new(false),
             connected: AtomicBool::new(false),
         });
-        sessions.insert(id.to_owned(), session.clone());
+        sessions.live.insert(id.to_owned(), session.clone());
+        sessions.waiting += 1;
         drop(sessions);
         // Uploads without a download GET are reaped after the TTL.
         let (server, id, reaped) = (Arc::downgrade(self), id.to_owned(), session.clone());
@@ -2007,7 +2199,7 @@ impl Server {
                 server.remove(&id, &reaped);
             }
         });
-        session
+        Ok(session)
     }
 
     /// Serves HTTP/1.1 or cleartext/negotiated HTTP/2 on one accepted connection.
@@ -2170,7 +2362,14 @@ impl Server {
         if session_id.is_empty() && !allows(Mode::StreamOne) && s.mode != Mode::StreamUp {
             return respond(StatusCode::BAD_REQUEST, headers, XBody::Empty);
         }
-        let session = (!session_id.is_empty()).then(|| self.upsert(&session_id));
+        let session = if session_id.is_empty() {
+            None
+        } else {
+            match self.upsert(&session_id) {
+                Ok(session) => Some(session),
+                Err(status) => return respond(status, headers, XBody::Empty),
+            }
+        };
         let uplink = method != Method::GET || !seq.is_empty();
         let no_store = HeaderValue::from_static("no-store");
 
@@ -2206,7 +2405,12 @@ impl Server {
                     };
                     let upload = async {
                         let mut body = body;
-                        while let Some(Ok(frame)) = body.frame().await {
+                        while let Some(frame) = body.frame().await {
+                            let Ok(frame) = frame else {
+                                // Reset or truncated request, not an end of stream.
+                                session.upload.fail("xhttp upload stream aborted");
+                                break;
+                            };
                             if let Ok(data) = frame.into_data()
                                 && session.upload.write_all(&data).await.is_err()
                             {
@@ -2265,11 +2469,14 @@ impl Server {
             let mut body_len = 0;
             if matches!(s.data_place, Place::Auto | Place::Body) {
                 if body.size_hint().lower() > max as u64 {
+                    session.upload.fail("xhttp upload packet too large");
                     return respond(StatusCode::PAYLOAD_TOO_LARGE, headers, XBody::Empty);
                 }
                 let mut body = body;
                 while let Some(frame) = body.frame().await {
                     let Ok(frame) = frame else {
+                        // The packet is lost, which leaves a hole in the stream.
+                        session.upload.fail("xhttp upload packet aborted");
                         return respond(StatusCode::BAD_REQUEST, headers, XBody::Empty);
                     };
                     if let Ok(data) = frame.into_data() {
@@ -2286,6 +2493,7 @@ impl Server {
                     max,
                     "xhttp upload exceeds sc-max-each-post-bytes; raise it on the server"
                 );
+                session.upload.fail("xhttp upload packet too large");
                 return respond(StatusCode::PAYLOAD_TOO_LARGE, headers, XBody::Empty);
             }
             let Ok(seq) = seq.parse::<u64>() else {
@@ -2319,7 +2527,7 @@ impl Server {
         let (source_half, on_drop): (Source, Option<Box<dyn FnOnce() + Send + Sync>>) =
             match session {
                 Some(session) => {
-                    if session.connected.swap(true, Ordering::Relaxed) {
+                    if !self.connect(&session_id, &session) {
                         return respond(StatusCode::CONFLICT, headers, XBody::Empty);
                     }
                     let (server, id, closing) = (self.clone(), session_id, session.clone());
@@ -2351,22 +2559,25 @@ impl Server {
     /// Queues one packet-up payload; false tears the session down.
     async fn push(&self, session: &Session, seq: u64, payload: Bytes) -> bool {
         let mut order = session.order.lock().await;
-        if seq >= order.next {
-            order.pending.insert(seq, payload);
+        if order.dead {
+            return false;
         }
-        loop {
-            let next = order.next;
-            let Some(data) = order.pending.remove(&next) else {
-                break;
-            };
-            order.next += 1;
+        if seq >= order.next {
+            order.insert(seq, payload);
+        }
+        while let Some(data) = order.pop_next() {
             if session.upload.write_all(&data).await.is_err() {
+                order.kill();
                 return false;
             }
         }
-        if order.pending.len() > self.settings.max_buffered {
-            // The reassembly buffer is bounded; drop the connection instead.
-            session.upload.close_write();
+        if order.pending.len() > self.settings.max_buffered
+            || self.pending_bytes.load(Ordering::Relaxed) > MAX_PENDING_BYTES
+        {
+            // The reassembly buffer is bounded; the stream cannot continue
+            // past the missing packets, so the reader gets an error.
+            order.kill();
+            session.upload.fail("xhttp upload reassembly buffer overflow");
             return false;
         }
         true
@@ -2567,10 +2778,310 @@ mod tests {
             json!({ "session-id-table": "hex", "session-id-length": 4 }),
             json!({ "xmux": { "max-connections": 2, "max-concurrency": 2 } }),
             json!({ "unknown": 1 }),
+            json!({ "session-id-placement": "cookie", "session-id-key": "a b" }),
+            json!({ "seq-placement": "cookie", "seq-key": "a;b" }),
+            json!({ "mode": "packet-up", "uplink-data-placement": "cookie", "uplink-data-key": "a=b" }),
+            json!({ "x-padding-obfs-mode": true, "x-padding-placement": "cookie", "x-padding-key": "a,b" }),
+            json!({ "x-padding-obfs-mode": true, "x-padding-key": "a&b" }),
+            json!({
+                "mode": "packet-up", "uplink-data-placement": "header",
+                "server-max-header-bytes": 1500
+            }),
         ] {
             assert!(settings(bad.clone()).is_err(), "{bad}");
         }
         let pad = padding(true, 300);
         assert!((huffman_len(&pad) - 300).abs() <= TOKENISH_TOLERANCE);
+        // Query keys are percent-encoded, so any key is fine there.
+        settings(json!({ "session-id-placement": "query", "session-id-key": "a b&c" })).unwrap();
+    }
+
+    /// Posts carried in headers or cookies must fit the server's header limit.
+    #[tokio::test]
+    async fn header_placement_fits_the_header_limit() -> Result<()> {
+        use serde_json::json;
+        for (place, http) in [("header", HttpVersion::H1), ("cookie", HttpVersion::H2)] {
+            let config = json!({
+                "path": "/h", "mode": "packet-up", "uplink-data-placement": place,
+                "sc-min-posts-interval-ms": 0, "sc-max-each-post-bytes": 90000
+            });
+            let s = settings(json!({ "mode": "packet-up", "uplink-data-placement": place }))?;
+            // 8192 - 1024 reserve - 1000 padding, as raw bytes of base64.
+            assert_eq!(s.max_post, Range::new(4626, 4626));
+            let explicit = settings(json!({
+                "mode": "packet-up", "uplink-data-placement": place,
+                "sc-max-each-post-bytes": "100-90000"
+            }))?;
+            assert_eq!(explicit.max_post, Range::new(100, 4626));
+            // Without the limit a 90000-byte post would be one ~120 KiB request head.
+            roundtrip(config.clone(), config, http)
+                .await
+                .with_context(|| format!("{http:?} {place}"))?;
+        }
+        let body = settings(json!({ "mode": "packet-up" }))?;
+        assert_eq!(body.max_post, Range::new(1_000_000, 1_000_000));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pipe_reports_a_cut_off_writer() {
+        let pipe = Pipe::new(64);
+        pipe.write_all(b"abc").await.unwrap();
+        pipe.fail("cut off");
+        let mut reader = Reader::new(Source::Pipe(pipe.clone()));
+        let mut buf = [0u8; 8];
+        let mut out = ReadBuf::new(&mut buf);
+        poll_fn(|cx| reader.poll_read(cx, &mut out)).await.unwrap();
+        assert_eq!(out.filled(), b"abc");
+        let error = poll_fn(|cx| reader.poll_read(cx, &mut out)).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+
+        // A clean close is still an end of stream, also after a later failure.
+        let pipe = Pipe::new(64);
+        pipe.close_write();
+        pipe.fail("late");
+        let mut reader = Reader::new(Source::Pipe(pipe));
+        let mut out = ReadBuf::new(&mut buf);
+        poll_fn(|cx| reader.poll_read(cx, &mut out)).await.unwrap();
+        assert!(out.filled().is_empty());
+    }
+
+    #[tokio::test]
+    async fn waiting_sessions_are_capped() -> Result<()> {
+        let server = Server::new(settings(serde_json::json!({}))?);
+        let mut held = Vec::new();
+        for i in 0..MAX_WAITING_SESSIONS {
+            held.push(server.upsert(&format!("s{i}")).map_err(|s| anyhow!("{s}"))?);
+        }
+        assert_eq!(server.upsert("extra").err(), Some(StatusCode::TOO_MANY_REQUESTS));
+        // A session with a download request no longer counts.
+        assert!(server.connect("s0", &held[0]));
+        assert!(!server.connect("s0", &held[0]));
+        assert!(server.upsert("extra").is_ok());
+        // Neither does a reaped one.
+        assert_eq!(server.upsert("more").err(), Some(StatusCode::TOO_MANY_REQUESTS));
+        server.remove("s1", &held[1]);
+        assert!(server.upsert("more").is_ok());
+        assert_eq!(server.sessions().waiting, MAX_WAITING_SESSIONS);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ended_session_is_not_recreated() -> Result<()> {
+        let server = Server::new(settings(serde_json::json!({}))?);
+        let session = server.upsert("gone").map_err(|s| anyhow!("{s}"))?;
+        assert!(server.connect("gone", &session));
+        assert!(server.push(&session, 3, Bytes::from_static(b"late")).await);
+        assert_eq!(server.pending_bytes.load(Ordering::Relaxed), 4);
+        server.remove("gone", &session);
+        assert_eq!(server.pending_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(server.upsert("gone").err(), Some(StatusCode::GONE));
+        assert!(!server.push(&session, 4, Bytes::from_static(b"late")).await);
+        let state = server.sessions();
+        assert!(state.live.is_empty());
+        assert_eq!(state.waiting, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reassembly_overflow_is_an_error_for_the_reader() -> Result<()> {
+        let server = Server::new(settings(serde_json::json!({ "sc-max-buffered-posts": 2 }))?);
+        let session = server.upsert("a").map_err(|s| anyhow!("{s}"))?;
+        assert!(server.push(&session, 0, Bytes::from_static(b"ok")).await);
+        assert!(server.push(&session, 2, Bytes::from_static(b"x")).await);
+        assert!(server.push(&session, 3, Bytes::from_static(b"x")).await);
+        assert!(!server.push(&session, 4, Bytes::from_static(b"x")).await);
+        assert_eq!(server.pending_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(session.upload.take(16).await.as_deref(), Some(&b"ok"[..]));
+        assert!(poll_fn(|cx| session.upload.poll_take(cx, 16)).await.is_err());
+
+        // The byte budget is shared by all sessions.
+        let big = Bytes::from(vec![0u8; MAX_PENDING_BYTES / 2 + 1]);
+        let (b, c) = (
+            server.upsert("b").map_err(|s| anyhow!("{s}"))?,
+            server.upsert("c").map_err(|s| anyhow!("{s}"))?,
+        );
+        assert!(server.push(&b, 1, big.clone()).await);
+        assert!(!server.push(&c, 1, big).await);
+        assert_eq!(server.pending_bytes.load(Ordering::Relaxed), MAX_PENDING_BYTES / 2 + 1);
+        server.remove("b", &b);
+        assert_eq!(server.pending_bytes.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    /// Server whose streams are read to the end; the outcome of each is sent
+    /// to the returned channel.
+    async fn reading_server(
+        config: serde_json::Value,
+    ) -> Result<(u16, tokio::sync::mpsc::UnboundedReceiver<io::Result<Vec<u8>>>)> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = Server::new(settings(config)?);
+        let on_stream: OnStream = Arc::new(move |mut stream, _| {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let mut data = Vec::new();
+                let result = stream.read_to_end(&mut data).await;
+                let _ = tx.send(result.map(|_| data));
+            });
+        });
+        tokio::spawn(async move {
+            while let Ok((stream, source)) = listener.accept().await {
+                let (server, on_stream) = (server.clone(), on_stream.clone());
+                tokio::spawn(async move {
+                    let _ = server.serve(Box::new(stream), source, on_stream).await;
+                });
+            }
+        });
+        Ok((port, rx))
+    }
+
+    async fn raw_request(port: u16, head: String) -> Result<tokio::net::TcpStream> {
+        let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+        tcp.write_all(head.as_bytes()).await?;
+        Ok(tcp)
+    }
+
+    #[tokio::test]
+    async fn aborted_uploads_are_errors_for_the_reader() -> Result<()> {
+        use serde_json::json;
+        let pad = format!("x_padding={}", "X".repeat(200));
+        let (port, mut streams) =
+            reading_server(json!({ "path": "/xh", "sc-max-each-post-bytes": 100 })).await?;
+        async fn next(
+            streams: &mut tokio::sync::mpsc::UnboundedReceiver<io::Result<Vec<u8>>>,
+        ) -> Result<io::Result<Vec<u8>>> {
+            tokio::time::timeout(Duration::from_secs(10), streams.recv())
+                .await
+                .context("stream did not end")?
+                .context("server gone")
+        }
+
+        // stream-up: the request body is cut in the middle of a chunk.
+        let _down = raw_request(port, format!("GET /xh/up?{pad} HTTP/1.1\r\nHost: a\r\n\r\n")).await?;
+        let mut up = raw_request(
+            port,
+            format!(
+                "POST /xh/up?{pad} HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n\
+                 5\r\nhello\r\n10\r\ncut"
+            ),
+        )
+        .await?;
+        up.flush().await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(up);
+        let error = next(&mut streams).await?.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "{error}");
+
+        // stream-up that ends properly is still a clean end of stream.
+        let _down = raw_request(port, format!("GET /xh/ok?{pad} HTTP/1.1\r\nHost: a\r\n\r\n")).await?;
+        let _up = raw_request(
+            port,
+            format!(
+                "POST /xh/ok?{pad} HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n\
+                 5\r\nhello\r\n0\r\n\r\n"
+            ),
+        )
+        .await?;
+        assert_eq!(next(&mut streams).await??, b"hello");
+
+        // packet-up: an oversized packet leaves a hole in the stream.
+        let _down = raw_request(port, format!("GET /xh/big?{pad} HTTP/1.1\r\nHost: a\r\n\r\n")).await?;
+        let mut post = raw_request(
+            port,
+            format!(
+                "POST /xh/big/0?{pad} HTTP/1.1\r\nHost: a\r\nContent-Length: 101\r\n\
+                 Connection: close\r\n\r\n{}",
+                "y".repeat(101)
+            ),
+        )
+        .await?;
+        let mut reply = Vec::new();
+        post.read_to_end(&mut reply).await?;
+        ensure!(reply.starts_with(b"HTTP/1.1 413"), "{}", String::from_utf8_lossy(&reply));
+        assert!(next(&mut streams).await?.is_err());
+
+        // A late packet for the ended session must not bring it back.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut post = raw_request(
+            port,
+            format!(
+                "POST /xh/big/1?{pad} HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\
+                 Connection: close\r\n\r\ny"
+            ),
+        )
+        .await?;
+        let mut reply = Vec::new();
+        post.read_to_end(&mut reply).await?;
+        ensure!(reply.starts_with(b"HTTP/1.1 410"), "{}", String::from_utf8_lossy(&reply));
+        Ok(())
+    }
+
+    /// An HTTP/2 connection that died while idle is replaced by the next open.
+    #[tokio::test]
+    async fn dead_h2_connection_is_replaced_on_the_next_open() -> Result<()> {
+        use serde_json::json;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = Server::new(settings(json!({ "path": "/xh" }))?);
+        let on_stream: OnStream = Arc::new(|stream, _| {
+            tokio::spawn(async move {
+                let (mut r, mut w) = tokio::io::split(stream);
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        });
+        let connections = Arc::new(Mutex::new(Vec::new()));
+        let accepted = connections.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, source)) = listener.accept().await {
+                let (server, on_stream) = (server.clone(), on_stream.clone());
+                let task = tokio::spawn(async move {
+                    let _ = server.serve(Box::new(stream), source, on_stream).await;
+                });
+                accepted.lock().unwrap().push(task);
+            }
+        });
+        // One XMUX slot, so every open shares the same connection.
+        let config = json!({
+            "path": "/xh", "mode": "stream-one", "xmux": { "max-concurrency": 16 }
+        });
+        let client = Client::new(
+            ClientTarget {
+                server: "127.0.0.1".into(),
+                port,
+                settings: settings(config)?,
+                tls: None,
+                tls_server_name: None,
+                http: HttpVersion::H2,
+            },
+            None,
+        );
+        let dial: Arc<dyn Dial> = Arc::new(Tcp);
+        for round in 0..3 {
+            let mut stream = client.open(dial.clone()).await.context("open")?;
+            stream.write_all(b"ping").await?;
+            let mut got = [0u8; 4];
+            tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut got))
+                .await
+                .with_context(|| format!("round {round}"))??;
+            assert_eq!(&got, b"ping");
+            drop(stream);
+            assert_eq!(connections.lock().unwrap().len(), round + 1);
+            for task in connections.lock().unwrap().iter() {
+                task.abort();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn negotiated_alpn_must_match_the_http_version() {
+        assert!(HttpVersion::H2.check_alpn(Some(b"h2")).is_ok());
+        assert!(HttpVersion::H2.check_alpn(None).is_ok());
+        assert!(HttpVersion::H2.check_alpn(Some(b"http/1.1")).is_err());
+        assert!(HttpVersion::H1.check_alpn(Some(b"http/1.1")).is_ok());
+        assert!(HttpVersion::H1.check_alpn(Some(b"h2")).is_err());
     }
 }
