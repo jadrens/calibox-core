@@ -8,13 +8,19 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 
 const BROADCAST_CAPACITY: usize = 512;
 const WRITER_QUEUE_CAPACITY: usize = 4096;
 const MAX_INMEM_FRAMES_PER_EXCHANGE: usize = 2048;
+/// Frames persisted per exchange. Only this many are loaded back on startup,
+/// so storing more would just grow capture.db without bound.
+const MAX_PERSISTED_FRAMES_PER_EXCHANGE: u64 = MAX_INMEM_FRAMES_PER_EXCHANGE as u64;
+/// Queued writes committed in one SQLite transaction.
+const WRITER_BATCH: usize = 256;
+const PERSIST_WARN_INTERVAL: Duration = Duration::from_secs(30);
 
 pub fn now_epoch_ms() -> i64 {
     SystemTime::now()
@@ -201,8 +207,37 @@ enum WriteOp {
         error: Option<String>,
     },
     InsertFrame(CapturedFrame),
+    /// A frame beyond the persisted cap: only the counter is updated.
+    CountFrame(u64),
+    /// Wakes the writer so it notices a bumped clear generation.
     Clear,
     Flush(mpsc::SyncSender<()>),
+}
+
+struct QueuedOp {
+    /// Clear generation the op belongs to; older generations are discarded.
+    generation: u64,
+    op: WriteOp,
+}
+
+/// State shared between the store and its SQLite writer thread.
+#[derive(Default)]
+struct WriterShared {
+    /// Bumped by `clear()`. The writer wipes the database when it sees a new
+    /// value, so a clear is never lost even when the queue is full.
+    generation: AtomicU64,
+    dropped: AtomicU64,
+    failed: AtomicU64,
+    last_drop_warn_ms: AtomicU64,
+}
+
+/// Counters for captures that reached memory but not capture.db.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct CapturePersistStats {
+    /// Writes dropped because the writer queue was full or the writer is gone.
+    pub dropped_writes: u64,
+    /// SQLite statements that failed.
+    pub failed_writes: u64,
 }
 
 struct InMemoryState {
@@ -219,7 +254,8 @@ pub struct CaptureStore {
     state: RwLock<InMemoryState>,
     tx: broadcast::Sender<CaptureSummary>,
     json_tx: broadcast::Sender<String>,
-    writer: Option<mpsc::SyncSender<WriteOp>>,
+    writer: Option<mpsc::SyncSender<QueuedOp>>,
+    shared: Arc<WriterShared>,
 }
 
 impl CaptureStore {
@@ -241,6 +277,7 @@ impl CaptureStore {
             tx,
             json_tx,
             writer: None,
+            shared: Arc::default(),
         }
     }
 
@@ -256,11 +293,13 @@ impl CaptureStore {
 
         let (entries, frames, frame_seq, max_id) = load_initial_from_db(&conn, max_entries)?;
 
-        let (op_tx, op_rx) = mpsc::sync_channel::<WriteOp>(WRITER_QUEUE_CAPACITY);
+        let (op_tx, op_rx) = mpsc::sync_channel::<QueuedOp>(WRITER_QUEUE_CAPACITY);
         let retention = max_entries;
+        let shared = Arc::new(WriterShared::default());
+        let writer_shared = Arc::clone(&shared);
         std::thread::Builder::new()
             .name("calibox-capture-db".into())
-            .spawn(move || run_db_writer(conn, op_rx, retention))
+            .spawn(move || run_db_writer(conn, op_rx, retention, writer_shared))
             .context("failed to spawn capture.db writer thread")?;
 
         let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
@@ -279,6 +318,7 @@ impl CaptureStore {
             tx,
             json_tx,
             writer: Some(op_tx),
+            shared,
         })
     }
 
@@ -312,6 +352,40 @@ impl CaptureStore {
         self.state.read().entries.is_empty()
     }
 
+    /// Writes that did not make it into capture.db since startup.
+    pub fn persist_stats(&self) -> CapturePersistStats {
+        CapturePersistStats {
+            dropped_writes: self.shared.dropped.load(Ordering::Relaxed),
+            failed_writes: self.shared.failed.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Queues a write without blocking the proxy path. Drops are counted and
+    /// reported at most once per `PERSIST_WARN_INTERVAL`.
+    fn enqueue(&self, generation: u64, op: WriteOp) {
+        let Some(writer) = &self.writer else {
+            return;
+        };
+        if writer.try_send(QueuedOp { generation, op }).is_ok() {
+            return;
+        }
+        let dropped = self.shared.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+        let now = now_epoch_ms().max(0) as u64;
+        let last = self.shared.last_drop_warn_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= PERSIST_WARN_INTERVAL.as_millis() as u64
+            && self
+                .shared
+                .last_drop_warn_ms
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            tracing::warn!(
+                dropped,
+                "capture.db writer cannot keep up; persisted captures are incomplete"
+            );
+        }
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<CaptureSummary> {
         self.tx.subscribe()
     }
@@ -335,7 +409,7 @@ impl CaptureStore {
     pub fn record(&self, mut exchange: CapturedExchange) -> u64 {
         let started_at = now_epoch_ms();
         let mut summary = exchange.summary();
-        let (id, persisted_exchange) = {
+        let (id, persisted_exchange, generation) = {
             let mut state = self.state.write();
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             exchange.id = id;
@@ -348,13 +422,17 @@ impl CaptureStore {
             }
             let cloned = self.writer.is_some().then(|| Box::new(exchange.clone()));
             state.entries.push_back(exchange);
-            (id, cloned)
+            // Read under the state lock so it is consistent with `clear()`.
+            (id, cloned, self.shared.generation.load(Ordering::Acquire))
         };
-        if let (Some(writer), Some(ex)) = (&self.writer, persisted_exchange) {
-            let _ = writer.try_send(WriteOp::InsertExchange {
-                started_at,
-                exchange: ex,
-            });
+        if let Some(ex) = persisted_exchange {
+            self.enqueue(
+                generation,
+                WriteOp::InsertExchange {
+                    started_at,
+                    exchange: ex,
+                },
+            );
         }
         if self.json_tx.receiver_count() > 0 {
             let envelope = json!({
@@ -380,9 +458,10 @@ impl CaptureStore {
         metadata: Option<Value>,
         error: Option<String>,
     ) {
-        let updated_summary = {
+        let (updated_summary, generation) = {
             let mut state = self.state.write();
-            if let Ok(idx) = state.entries.binary_search_by_key(&id, |e| e.id) {
+            let generation = self.shared.generation.load(Ordering::Acquire);
+            let summary = if let Ok(idx) = state.entries.binary_search_by_key(&id, |e| e.id) {
                 let entry = &mut state.entries[idx];
                 entry.duration_ms = duration_ms;
                 entry.request_size = request_size;
@@ -400,18 +479,22 @@ impl CaptureStore {
                 Some(entry.summary())
             } else {
                 None
-            }
+            };
+            (summary, generation)
         };
-        if let Some(writer) = &self.writer {
-            let _ = writer.try_send(WriteOp::UpdateExchange {
-                id,
-                duration_ms,
-                request_size,
-                response_size,
-                protocol,
-                metadata,
-                error,
-            });
+        if updated_summary.is_some() {
+            self.enqueue(
+                generation,
+                WriteOp::UpdateExchange {
+                    id,
+                    duration_ms,
+                    request_size,
+                    response_size,
+                    protocol,
+                    metadata,
+                    error,
+                },
+            );
         }
         if let Some(summary) = updated_summary {
             if self.json_tx.receiver_count() > 0 {
@@ -427,25 +510,34 @@ impl CaptureStore {
         }
     }
 
+    /// Records a frame for a live exchange and returns its sequence number.
+    /// Returns 0 without recording anything once the exchange has been
+    /// evicted or cleared, so long-lived connections cannot leave orphans.
     pub fn record_frame(&self, exchange_id: u64, mut frame: CapturedFrame) -> u64 {
-        let seq = {
+        let (seq, generation) = {
             let mut state = self.state.write();
+            let Ok(idx) = state.entries.binary_search_by_key(&exchange_id, |e| e.id) else {
+                return 0;
+            };
+            state.entries[idx].frame_count = state.entries[idx].frame_count.saturating_add(1);
             let seq_entry = state.frame_seq.entry(exchange_id).or_insert(0);
             *seq_entry = seq_entry.saturating_add(1);
             let seq = *seq_entry;
             frame.exchange_id = exchange_id;
             frame.seq = seq;
-            if let Ok(idx) = state.entries.binary_search_by_key(&exchange_id, |e| e.id) {
-                state.entries[idx].frame_count = state.entries[idx].frame_count.saturating_add(1);
-            }
             let vec = state.frames.entry(exchange_id).or_default();
             if vec.len() < MAX_INMEM_FRAMES_PER_EXCHANGE {
                 vec.push(frame.clone());
             }
-            seq
+            (seq, self.shared.generation.load(Ordering::Acquire))
         };
-        if let Some(writer) = &self.writer {
-            let _ = writer.try_send(WriteOp::InsertFrame(frame.clone()));
+        if self.writer.is_some() {
+            let op = if seq <= MAX_PERSISTED_FRAMES_PER_EXCHANGE {
+                WriteOp::InsertFrame(frame.clone())
+            } else {
+                WriteOp::CountFrame(exchange_id)
+            };
+            self.enqueue(generation, op);
         }
         if self.json_tx.receiver_count() > 0 {
             let envelope = json!({
@@ -609,9 +701,17 @@ impl CaptureStore {
             state.entries.clear();
             state.frames.clear();
             state.frame_seq.clear();
+            // Under the state lock: everything queued so far belongs to the
+            // old generation and is discarded by the writer.
+            self.shared.generation.fetch_add(1, Ordering::AcqRel);
         }
         if let Some(writer) = &self.writer {
-            let _ = writer.try_send(WriteOp::Clear);
+            // Best-effort wake-up only: the generation bump above is what
+            // guarantees the wipe, even when the queue is full.
+            let _ = writer.try_send(QueuedOp {
+                generation: self.shared.generation.load(Ordering::Acquire),
+                op: WriteOp::Clear,
+            });
         }
     }
 
@@ -619,7 +719,11 @@ impl CaptureStore {
     pub fn flush(&self) {
         if let Some(writer) = &self.writer {
             let (tx, rx) = mpsc::sync_channel(1);
-            if writer.send(WriteOp::Flush(tx)).is_ok() {
+            let queued = QueuedOp {
+                generation: self.shared.generation.load(Ordering::Acquire),
+                op: WriteOp::Flush(tx),
+            };
+            if writer.send(queued).is_ok() {
                 let _ = rx.recv();
             }
         }
@@ -749,6 +853,13 @@ fn open_capture_db(db_path: &Path) -> Result<Connection> {
          CREATE INDEX IF NOT EXISTS idx_capture_frames_exchange_seq ON capture_frames(exchange_id, seq);",
     )
     .with_context(|| format!("failed to initialize {}", db_path.display()))?;
+    // Databases written before the per-exchange cap may hold unbounded frames.
+    if let Err(error) = conn.execute(
+        "DELETE FROM capture_frames WHERE seq > ?1",
+        params![MAX_PERSISTED_FRAMES_PER_EXCHANGE as i64],
+    ) {
+        tracing::warn!(%error, "failed to prune excess capture frames");
+    }
     Ok(conn)
 }
 
@@ -865,147 +976,221 @@ fn load_initial_from_db(
     Ok((entries, frames, frame_seq, max_id))
 }
 
-fn run_db_writer(conn: Connection, rx: mpsc::Receiver<WriteOp>, max_entries: usize) {
-    while let Ok(op) = rx.recv() {
-        match op {
-            WriteOp::InsertExchange {
-                started_at,
-                exchange,
-            } => {
-                let matched_json =
-                    serde_json::to_string(&exchange.matched_rules).unwrap_or_else(|_| "[]".into());
-                let req_hdr_json = serde_json::to_string(&exchange.request_headers)
-                    .unwrap_or_else(|_| "[]".into());
-                let resp_hdr_json = serde_json::to_string(&exchange.response_headers)
-                    .unwrap_or_else(|_| "[]".into());
-                let diff_json = exchange
-                    .rewrite_diff
-                    .as_ref()
-                    .and_then(|d| serde_json::to_string(d).ok());
-                let meta_json = exchange
-                    .metadata
-                    .as_ref()
-                    .and_then(|m| serde_json::to_string(m).ok());
-                let _ = conn.execute(
-                    "INSERT OR REPLACE INTO capture_exchanges (
-                        id, started_at, timestamp, protocol, method, scheme, host, url,
-                        status, duration_ms, mitm, rewritten, matched_rules_json,
-                        request_headers_json, response_headers_json,
-                        request_body, request_body_encoding, request_body_truncated,
-                        response_body, response_body_encoding, response_body_truncated,
-                        request_size, response_size, error, rewrite_diff_json, metadata_json,
-                        frame_count
-                    ) VALUES (
-                        ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                        ?9, ?10, ?11, ?12, ?13,
-                        ?14, ?15,
-                        ?16, ?17, ?18,
-                        ?19, ?20, ?21,
-                        ?22, ?23, ?24, ?25, ?26, ?27
-                    )",
-                    params![
-                        exchange.id as i64,
-                        started_at,
-                        exchange.timestamp,
-                        exchange.protocol,
-                        exchange.method,
-                        exchange.scheme,
-                        exchange.host,
-                        exchange.url,
-                        i64::from(exchange.status),
-                        exchange.duration_ms as i64,
-                        i64::from(exchange.mitm),
-                        i64::from(exchange.rewritten),
-                        matched_json,
-                        req_hdr_json,
-                        resp_hdr_json,
-                        exchange.request_body,
-                        exchange.request_body_encoding,
-                        i64::from(exchange.request_body_truncated),
-                        exchange.response_body,
-                        exchange.response_body_encoding,
-                        i64::from(exchange.response_body_truncated),
-                        exchange.request_size as i64,
-                        exchange.response_size as i64,
-                        exchange.error,
-                        diff_json,
-                        meta_json,
-                        exchange.frame_count as i64,
-                    ],
-                );
-                // Enforce bounded retention (cascades to capture_frames).
-                let _ = conn.execute(
-                    "DELETE FROM capture_exchanges
-                     WHERE id NOT IN (
-                         SELECT id FROM capture_exchanges ORDER BY id DESC LIMIT ?1
-                     )",
-                    params![max_entries as i64],
-                );
-            }
-            WriteOp::UpdateExchange {
-                id,
-                duration_ms,
-                request_size,
-                response_size,
-                protocol,
-                metadata,
-                error,
-            } => {
-                let meta_json = metadata.as_ref().and_then(|m| serde_json::to_string(m).ok());
-                let _ = conn.execute(
-                    "UPDATE capture_exchanges
-                     SET duration_ms = ?1,
-                         request_size = ?2,
-                         response_size = ?3,
-                         protocol = COALESCE(?4, protocol),
-                         scheme = COALESCE(?4, scheme),
-                         metadata_json = COALESCE(?5, metadata_json),
-                         error = COALESCE(?6, error)
-                     WHERE id = ?7",
-                    params![
-                        duration_ms as i64,
-                        request_size as i64,
-                        response_size as i64,
-                        protocol,
-                        meta_json,
-                        error,
-                        id as i64,
-                    ],
-                );
-            }
-            WriteOp::InsertFrame(frame) => {
-                let _ = conn.execute(
-                    "INSERT INTO capture_frames (
-                        exchange_id, seq, direction, timestamp_ms, protocol_tag,
-                        opcode, fin, summary, length, payload_base64, text_preview
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                    params![
-                        frame.exchange_id as i64,
-                        frame.seq as i64,
-                        frame.direction,
-                        frame.timestamp_ms,
-                        frame.protocol_tag,
-                        frame.opcode,
-                        frame.fin.map(i64::from),
-                        frame.summary,
-                        frame.length as i64,
-                        frame.payload_base64,
-                        frame.text_preview,
-                    ],
-                );
-                let _ = conn.execute(
-                    "UPDATE capture_exchanges SET frame_count = frame_count + 1 WHERE id = ?1",
-                    params![frame.exchange_id as i64],
-                );
-            }
-            WriteOp::Clear => {
-                let _ = conn.execute("DELETE FROM capture_frames", []);
-                let _ = conn.execute("DELETE FROM capture_exchanges", []);
-            }
-            WriteOp::Flush(ack) => {
-                let _ = ack.send(());
-            }
+/// Counts failed SQLite statements and reports them at a bounded rate.
+struct WriteFailures {
+    shared: Arc<WriterShared>,
+    last_warn: Option<Instant>,
+}
+
+impl WriteFailures {
+    fn check<T>(&mut self, result: rusqlite::Result<T>) -> bool {
+        let Err(error) = result else {
+            return true;
+        };
+        let failed = self.shared.failed.fetch_add(1, Ordering::Relaxed) + 1;
+        if self
+            .last_warn
+            .is_none_or(|at| at.elapsed() >= PERSIST_WARN_INTERVAL)
+        {
+            self.last_warn = Some(Instant::now());
+            tracing::warn!(%error, failed, "capture.db write failed; persisted captures are incomplete");
         }
+        false
+    }
+}
+
+fn run_db_writer(
+    conn: Connection,
+    rx: mpsc::Receiver<QueuedOp>,
+    max_entries: usize,
+    shared: Arc<WriterShared>,
+) {
+    let mut failures = WriteFailures {
+        shared: Arc::clone(&shared),
+        last_warn: None,
+    };
+    let mut seen_generation = 0u64;
+    while let Ok(first) = rx.recv() {
+        // One transaction per batch instead of one implicit transaction per op.
+        let in_tx = failures.check(conn.execute_batch("BEGIN"));
+        let generation_before_batch = seen_generation;
+        let mut acks = Vec::new();
+        let mut next = Some(first);
+        let mut handled = 0usize;
+        while let Some(queued) = next {
+            let generation = shared.generation.load(Ordering::Acquire);
+            if generation != seen_generation {
+                let frames = failures.check(conn.execute("DELETE FROM capture_frames", []));
+                let exchanges = failures.check(conn.execute("DELETE FROM capture_exchanges", []));
+                // Retry on the next op if the wipe did not go through.
+                if frames && exchanges {
+                    seen_generation = generation;
+                }
+            }
+            match queued.op {
+                WriteOp::Flush(ack) => acks.push(ack),
+                WriteOp::Clear => {}
+                // Queued before a clear: must not reappear in the database.
+                _ if queued.generation != generation => {}
+                op => apply_write(&conn, op, max_entries, &mut failures),
+            }
+            handled += 1;
+            next = if handled < WRITER_BATCH {
+                rx.try_recv().ok()
+            } else {
+                None
+            };
+        }
+        if in_tx && !failures.check(conn.execute_batch("COMMIT")) {
+            let _ = conn.execute_batch("ROLLBACK");
+            // A wipe in the rolled-back batch has to be redone.
+            seen_generation = generation_before_batch;
+        }
+        for ack in acks {
+            let _ = ack.send(());
+        }
+    }
+}
+
+fn apply_write(conn: &Connection, op: WriteOp, max_entries: usize, failures: &mut WriteFailures) {
+    match op {
+        WriteOp::InsertExchange {
+            started_at,
+            exchange,
+        } => {
+            let matched_json =
+                serde_json::to_string(&exchange.matched_rules).unwrap_or_else(|_| "[]".into());
+            let req_hdr_json = serde_json::to_string(&exchange.request_headers)
+                .unwrap_or_else(|_| "[]".into());
+            let resp_hdr_json = serde_json::to_string(&exchange.response_headers)
+                .unwrap_or_else(|_| "[]".into());
+            let diff_json = exchange
+                .rewrite_diff
+                .as_ref()
+                .and_then(|d| serde_json::to_string(d).ok());
+            let meta_json = exchange
+                .metadata
+                .as_ref()
+                .and_then(|m| serde_json::to_string(m).ok());
+            failures.check(conn.execute(
+                "INSERT OR REPLACE INTO capture_exchanges (
+                    id, started_at, timestamp, protocol, method, scheme, host, url,
+                    status, duration_ms, mitm, rewritten, matched_rules_json,
+                    request_headers_json, response_headers_json,
+                    request_body, request_body_encoding, request_body_truncated,
+                    response_body, response_body_encoding, response_body_truncated,
+                    request_size, response_size, error, rewrite_diff_json, metadata_json,
+                    frame_count
+                ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                    ?9, ?10, ?11, ?12, ?13,
+                    ?14, ?15,
+                    ?16, ?17, ?18,
+                    ?19, ?20, ?21,
+                    ?22, ?23, ?24, ?25, ?26, ?27
+                )",
+                params![
+                    exchange.id as i64,
+                    started_at,
+                    exchange.timestamp,
+                    exchange.protocol,
+                    exchange.method,
+                    exchange.scheme,
+                    exchange.host,
+                    exchange.url,
+                    i64::from(exchange.status),
+                    exchange.duration_ms as i64,
+                    i64::from(exchange.mitm),
+                    i64::from(exchange.rewritten),
+                    matched_json,
+                    req_hdr_json,
+                    resp_hdr_json,
+                    exchange.request_body,
+                    exchange.request_body_encoding,
+                    i64::from(exchange.request_body_truncated),
+                    exchange.response_body,
+                    exchange.response_body_encoding,
+                    i64::from(exchange.response_body_truncated),
+                    exchange.request_size as i64,
+                    exchange.response_size as i64,
+                    exchange.error,
+                    diff_json,
+                    meta_json,
+                    exchange.frame_count as i64,
+                ],
+            ));
+            // Enforce bounded retention (cascades to capture_frames).
+            failures.check(conn.execute(
+                "DELETE FROM capture_exchanges
+                 WHERE id NOT IN (
+                     SELECT id FROM capture_exchanges ORDER BY id DESC LIMIT ?1
+                 )",
+                params![max_entries as i64],
+            ));
+        }
+        WriteOp::UpdateExchange {
+            id,
+            duration_ms,
+            request_size,
+            response_size,
+            protocol,
+            metadata,
+            error,
+        } => {
+            let meta_json = metadata.as_ref().and_then(|m| serde_json::to_string(m).ok());
+            failures.check(conn.execute(
+                "UPDATE capture_exchanges
+                 SET duration_ms = ?1,
+                     request_size = ?2,
+                     response_size = ?3,
+                     protocol = COALESCE(?4, protocol),
+                     scheme = COALESCE(?4, scheme),
+                     metadata_json = COALESCE(?5, metadata_json),
+                     error = COALESCE(?6, error)
+                 WHERE id = ?7",
+                params![
+                    duration_ms as i64,
+                    request_size as i64,
+                    response_size as i64,
+                    protocol,
+                    meta_json,
+                    error,
+                    id as i64,
+                ],
+            ));
+        }
+        WriteOp::InsertFrame(frame) => {
+            failures.check(conn.execute(
+                "INSERT INTO capture_frames (
+                    exchange_id, seq, direction, timestamp_ms, protocol_tag,
+                    opcode, fin, summary, length, payload_base64, text_preview
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    frame.exchange_id as i64,
+                    frame.seq as i64,
+                    frame.direction,
+                    frame.timestamp_ms,
+                    frame.protocol_tag,
+                    frame.opcode,
+                    frame.fin.map(i64::from),
+                    frame.summary,
+                    frame.length as i64,
+                    frame.payload_base64,
+                    frame.text_preview,
+                ],
+            ));
+            failures.check(conn.execute(
+                "UPDATE capture_exchanges SET frame_count = frame_count + 1 WHERE id = ?1",
+                params![frame.exchange_id as i64],
+            ));
+        }
+        WriteOp::CountFrame(exchange_id) => {
+            failures.check(conn.execute(
+                "UPDATE capture_exchanges SET frame_count = frame_count + 1 WHERE id = ?1",
+                params![exchange_id as i64],
+            ));
+        }
+        WriteOp::Clear | WriteOp::Flush(_) => {}
     }
 }
 
@@ -1149,6 +1334,127 @@ mod tests {
         let next_id = store2.record(sample_exchange("next.test", "http://next.test/", false, false));
         assert_eq!(next_id, 2);
         store2.flush();
+    }
+
+    fn sample_frame(store: &CaptureStore) -> CapturedFrame {
+        let (b64, txt) = store.encode_frame_payload(b"x");
+        CapturedFrame {
+            exchange_id: 0,
+            seq: 0,
+            direction: "c2s".into(),
+            timestamp_ms: now_epoch_ms(),
+            protocol_tag: "ws.text".into(),
+            opcode: Some("text".into()),
+            fin: Some(true),
+            summary: "WS TEXT (1 B): x".into(),
+            length: 1,
+            payload_base64: b64,
+            text_preview: txt,
+        }
+    }
+
+    #[test]
+    fn frames_for_evicted_exchanges_are_not_kept() {
+        let store = CaptureStore::new(true, 1, 64);
+        let old = store.record(sample_exchange("a.test", "wss://a.test/", true, false));
+        assert_eq!(store.record_frame(old, sample_frame(&store)), 1);
+        let new = store.record(sample_exchange("b.test", "wss://b.test/", true, false));
+
+        // The first connection is still alive and keeps producing frames.
+        for _ in 0..10 {
+            assert_eq!(store.record_frame(old, sample_frame(&store)), 0);
+        }
+        assert_eq!(store.record_frame(new, sample_frame(&store)), 1);
+        let state = store.state.read();
+        assert_eq!(state.frames.keys().copied().collect::<Vec<_>>(), [new]);
+        assert_eq!(state.frame_seq.keys().copied().collect::<Vec<_>>(), [new]);
+    }
+
+    #[test]
+    fn persisted_frames_per_exchange_are_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("capture.db");
+        let store = CaptureStore::open(true, 10, 64, &db_path).unwrap();
+        let id = store.record(sample_exchange("ws.test", "wss://ws.test/", true, false));
+        let extra = 25;
+        for _ in 0..MAX_INMEM_FRAMES_PER_EXCHANGE + extra {
+            store.record_frame(id, sample_frame(&store));
+            // Stay below the queue capacity so nothing is dropped.
+            if store.state.read().frame_seq[&id].is_multiple_of(1024) {
+                store.flush();
+            }
+        }
+        store.flush();
+        assert_eq!(store.persist_stats(), CapturePersistStats::default());
+
+        let conn = Connection::open(&db_path).unwrap();
+        let (rows, max_seq): (i64, i64) = conn
+            .query_row("SELECT COUNT(*), MAX(seq) FROM capture_frames", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(rows as u64, MAX_PERSISTED_FRAMES_PER_EXCHANGE);
+        assert_eq!(max_seq as u64, MAX_PERSISTED_FRAMES_PER_EXCHANGE);
+        let frame_count: i64 = conn
+            .query_row("SELECT frame_count FROM capture_exchanges WHERE id = ?1", params![id as i64], |r| r.get(0))
+            .unwrap();
+        assert_eq!(frame_count as usize, MAX_INMEM_FRAMES_PER_EXCHANGE + extra);
+    }
+
+    #[test]
+    fn clear_survives_a_full_writer_queue_and_drops_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("capture.db");
+        {
+            let store = CaptureStore::open(true, 50, 64, &db_path).unwrap();
+            store.record(sample_exchange("secret.test", "https://secret.test/token", true, false));
+            store.flush();
+
+            // Stall the writer thread behind an exclusive lock, then overflow its queue.
+            let blocker = Connection::open(&db_path).unwrap();
+            blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+            for i in 0..WRITER_QUEUE_CAPACITY + WRITER_BATCH + 64 {
+                store.record(sample_exchange("busy.test", &format!("https://busy.test/{i}"), true, false));
+            }
+            assert!(store.persist_stats().dropped_writes > 0);
+
+            // The queue is still full here, so the wake-up op itself is dropped.
+            store.clear();
+            blocker.execute_batch("COMMIT").unwrap();
+            drop(blocker);
+            store.flush();
+            let kept = store.record(sample_exchange("after.test", "https://after.test/", true, false));
+            store.flush();
+            assert_eq!(store.list(&CaptureQuery::default()).len(), 1);
+            assert_eq!(store.get(kept).unwrap().host, "after.test");
+        }
+
+        // Cleared captures must not come back after a restart.
+        let reopened = CaptureStore::open(true, 50, 64, &db_path).unwrap();
+        let hosts: Vec<_> = reopened
+            .list(&CaptureQuery::default())
+            .into_iter()
+            .map(|s| s.host)
+            .collect();
+        assert_eq!(hosts, ["after.test"]);
+    }
+
+    #[test]
+    fn failed_database_writes_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("capture.db");
+        let store = CaptureStore::open(true, 10, 64, &db_path).unwrap();
+        let id = store.record(sample_exchange("ws.test", "wss://ws.test/", true, false));
+        store.flush();
+        assert_eq!(store.persist_stats().failed_writes, 0);
+
+        Connection::open(&db_path)
+            .unwrap()
+            .execute_batch("DROP TABLE capture_frames")
+            .unwrap();
+        store.record_frame(id, sample_frame(&store));
+        store.flush();
+        assert!(store.persist_stats().failed_writes > 0);
     }
 
     #[test]

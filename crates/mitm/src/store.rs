@@ -181,217 +181,295 @@ impl MitmStore {
     }
 
     pub fn load_hosts(&self) -> Result<DynamicMitmHosts> {
-        let conn = self.conn.lock();
-        let mut stmt =
-            conn.prepare("SELECT host, excluded FROM mitm_hosts ORDER BY rowid ASC")?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
-        })?;
-        let mut out = DynamicMitmHosts::default();
-        for row in rows {
-            let (host, excluded) = row?;
-            if excluded {
-                out.excluded_hosts.push(host);
-            } else {
-                out.hosts.push(host);
-            }
-        }
-        Ok(out)
+        load_hosts_in(&self.conn.lock())
     }
 
     pub fn replace_hosts(&self, hosts: &DynamicMitmHosts) -> Result<()> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        tx.execute("DELETE FROM mitm_hosts", [])?;
-        let now = now_epoch();
-        for h in &hosts.hosts {
-            let trimmed = h.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            tx.execute(
-                "INSERT OR REPLACE INTO mitm_hosts (host, excluded, created_at) VALUES (?1, 0, ?2)",
-                params![trimmed, now],
-            )?;
-        }
-        for h in &hosts.excluded_hosts {
-            let trimmed = h.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            tx.execute(
-                "INSERT OR REPLACE INTO mitm_hosts (host, excluded, created_at) VALUES (?1, 1, ?2)",
-                params![trimmed, now],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
+        self.replace_hosts_checked(hosts, |_, _| Ok(()))
     }
 
     pub fn list_rules(&self) -> Result<Vec<DynamicMitmRule>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT id, name, rule, kind, pattern, action, target, value, enabled, priority, note, created_at, updated_at
-             FROM mitm_rules
-             ORDER BY priority ASC, id ASC",
-        )?;
-        let rows = stmt.query_map([], row_to_rule)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
+        list_rules_in(&self.conn.lock())
     }
 
     pub fn get_rule(&self, id: i64) -> Result<Option<DynamicMitmRule>> {
-        let conn = self.conn.lock();
-        conn.query_row(
-            "SELECT id, name, rule, kind, pattern, action, target, value, enabled, priority, note, created_at, updated_at
-             FROM mitm_rules
-             WHERE id = ?1",
-            params![id],
-            row_to_rule,
-        )
-        .optional()
-        .map_err(Into::into)
+        get_rule_in(&self.conn.lock(), id)
     }
 
     pub fn create_rule(&self, req: &CreateMitmRule) -> Result<DynamicMitmRule> {
-        let now = now_epoch();
-        let rule_str = req.rule.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
-        let name = req
-            .name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("dynamic-rule-{now}"));
-        let candidate = DynamicMitmRule {
-            id: 0,
-            name,
-            rule: rule_str,
-            kind: req.kind.clone(),
-            pattern: req.pattern.clone(),
-            action: req.action.clone(),
-            target: req.target.clone(),
-            value: req.value.clone(),
-            enabled: req.enabled.unwrap_or(true),
-            priority: req.priority.unwrap_or(0),
-            note: req.note.clone(),
-            created_at: now,
-            updated_at: now,
-        };
-        candidate.validate()?;
-
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO mitm_rules (
-                name, rule, kind, pattern, action, target, value,
-                enabled, priority, note, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![
-                candidate.name,
-                candidate.rule,
-                candidate.kind.as_ref().map(kind_to_str),
-                candidate.pattern,
-                candidate.action,
-                candidate.target,
-                candidate.value,
-                i64::from(candidate.enabled),
-                candidate.priority,
-                candidate.note,
-                candidate.created_at,
-                candidate.updated_at,
-            ],
-        )?;
-        let id = conn.last_insert_rowid();
-        Ok(DynamicMitmRule { id, ..candidate })
+        Ok(self.create_rule_checked(req, |_, _| Ok(()))?.0)
     }
 
     pub fn update_rule(&self, id: i64, patch: &UpdateMitmRule) -> Result<Option<DynamicMitmRule>> {
-        let Some(mut existing) = self.get_rule(id)? else {
-            return Ok(None);
-        };
-        if let Some(name) = &patch.name {
-            existing.name = name.trim().to_owned();
-        }
-        if let Some(rule) = &patch.rule {
-            let trimmed = rule.trim();
-            existing.rule = if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_owned())
-            };
-        }
-        if let Some(kind) = &patch.kind {
-            existing.kind = Some(kind.clone());
-        }
-        if let Some(pattern) = &patch.pattern {
-            existing.pattern = Some(pattern.clone());
-        }
-        if let Some(action) = &patch.action {
-            existing.action = Some(action.clone());
-        }
-        if let Some(target) = &patch.target {
-            existing.target = Some(target.clone());
-        }
-        if let Some(value) = &patch.value {
-            existing.value = Some(value.clone());
-        }
-        if let Some(enabled) = patch.enabled {
-            existing.enabled = enabled;
-        }
-        if let Some(priority) = patch.priority {
-            existing.priority = priority;
-        }
-        if let Some(note) = &patch.note {
-            existing.note = Some(note.clone());
-        }
-        existing.updated_at = now_epoch();
-        existing.validate()?;
-
-        let conn = self.conn.lock();
-        conn.execute(
-            "UPDATE mitm_rules
-             SET name = ?1, rule = ?2, kind = ?3, pattern = ?4, action = ?5,
-                 target = ?6, value = ?7, enabled = ?8, priority = ?9, note = ?10, updated_at = ?11
-             WHERE id = ?12",
-            params![
-                existing.name,
-                existing.rule,
-                existing.kind.as_ref().map(kind_to_str),
-                existing.pattern,
-                existing.action,
-                existing.target,
-                existing.value,
-                i64::from(existing.enabled),
-                existing.priority,
-                existing.note,
-                existing.updated_at,
-                id,
-            ],
-        )?;
-        Ok(Some(existing))
+        Ok(self
+            .update_rule_checked(id, patch, |_, _| Ok(()))?
+            .map(|(rule, ())| rule))
     }
 
     pub fn delete_rule(&self, id: i64) -> Result<bool> {
-        let conn = self.conn.lock();
-        let affected = conn.execute("DELETE FROM mitm_rules WHERE id = ?1", params![id])?;
-        Ok(affected > 0)
+        Ok(self.delete_rule_checked(id, |_, _| Ok(()))?.is_some())
     }
+
+    /// Applies `op` inside a transaction, hands the resulting hosts and rules
+    /// to `check`, and commits only when `check` accepts them. Nothing is
+    /// persisted when `op` returns `None` or either step fails.
+    fn mutate<R, T>(
+        &self,
+        op: impl FnOnce(&Connection) -> Result<Option<R>>,
+        check: impl FnOnce(&DynamicMitmHosts, &[DynamicMitmRule]) -> Result<T>,
+    ) -> Result<Option<(R, T)>> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let Some(result) = op(&tx)? else {
+            return Ok(None);
+        };
+        let hosts = load_hosts_in(&tx)?;
+        let rules = list_rules_in(&tx)?;
+        let checked = check(&hosts, &rules)?;
+        tx.commit()?;
+        Ok(Some((result, checked)))
+    }
+
+    pub fn replace_hosts_checked<T>(
+        &self,
+        hosts: &DynamicMitmHosts,
+        check: impl FnOnce(&DynamicMitmHosts, &[DynamicMitmRule]) -> Result<T>,
+    ) -> Result<T> {
+        let done = self.mutate(|conn| replace_hosts_in(conn, hosts).map(Some), check)?;
+        Ok(done.expect("replace_hosts always yields a result").1)
+    }
+
+    pub fn create_rule_checked<T>(
+        &self,
+        req: &CreateMitmRule,
+        check: impl FnOnce(&DynamicMitmHosts, &[DynamicMitmRule]) -> Result<T>,
+    ) -> Result<(DynamicMitmRule, T)> {
+        let done = self.mutate(|conn| create_rule_in(conn, req).map(Some), check)?;
+        Ok(done.expect("create_rule always yields a result"))
+    }
+
+    pub fn update_rule_checked<T>(
+        &self,
+        id: i64,
+        patch: &UpdateMitmRule,
+        check: impl FnOnce(&DynamicMitmHosts, &[DynamicMitmRule]) -> Result<T>,
+    ) -> Result<Option<(DynamicMitmRule, T)>> {
+        self.mutate(|conn| update_rule_in(conn, id, patch), check)
+    }
+
+    pub fn delete_rule_checked<T>(
+        &self,
+        id: i64,
+        check: impl FnOnce(&DynamicMitmHosts, &[DynamicMitmRule]) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let done = self.mutate(
+            |conn| {
+                let affected = conn.execute("DELETE FROM mitm_rules WHERE id = ?1", params![id])?;
+                Ok((affected > 0).then_some(()))
+            },
+            check,
+        )?;
+        Ok(done.map(|((), checked)| checked))
+    }
+}
+
+fn load_hosts_in(conn: &Connection) -> Result<DynamicMitmHosts> {
+    let mut stmt =
+        conn.prepare("SELECT host, excluded FROM mitm_hosts ORDER BY rowid ASC")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
+    })?;
+    let mut out = DynamicMitmHosts::default();
+    for row in rows {
+        let (host, excluded) = row?;
+        if excluded {
+            out.excluded_hosts.push(host);
+        } else {
+            out.hosts.push(host);
+        }
+    }
+    Ok(out)
+}
+
+fn replace_hosts_in(tx: &Connection, hosts: &DynamicMitmHosts) -> Result<()> {
+    tx.execute("DELETE FROM mitm_hosts", [])?;
+    let now = now_epoch();
+    for h in &hosts.hosts {
+        let trimmed = h.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO mitm_hosts (host, excluded, created_at) VALUES (?1, 0, ?2)",
+            params![trimmed, now],
+        )?;
+    }
+    for h in &hosts.excluded_hosts {
+        let trimmed = h.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO mitm_hosts (host, excluded, created_at) VALUES (?1, 1, ?2)",
+            params![trimmed, now],
+        )?;
+    }
+    Ok(())
+}
+
+fn list_rules_in(conn: &Connection) -> Result<Vec<DynamicMitmRule>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, rule, kind, pattern, action, target, value, enabled, priority, note, created_at, updated_at
+         FROM mitm_rules
+         ORDER BY priority ASC, id ASC",
+    )?;
+    let rows = stmt.query_map([], row_to_rule)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+fn get_rule_in(conn: &Connection, id: i64) -> Result<Option<DynamicMitmRule>> {
+    conn.query_row(
+        "SELECT id, name, rule, kind, pattern, action, target, value, enabled, priority, note, created_at, updated_at
+         FROM mitm_rules
+         WHERE id = ?1",
+        params![id],
+        row_to_rule,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn create_rule_in(conn: &Connection, req: &CreateMitmRule) -> Result<DynamicMitmRule> {
+    let now = now_epoch();
+    let rule_str = req.rule.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("dynamic-rule-{now}"));
+    let candidate = DynamicMitmRule {
+        id: 0,
+        name,
+        rule: rule_str,
+        kind: req.kind.clone(),
+        pattern: req.pattern.clone(),
+        action: req.action.clone(),
+        target: req.target.clone(),
+        value: req.value.clone(),
+        enabled: req.enabled.unwrap_or(true),
+        priority: req.priority.unwrap_or(0),
+        note: req.note.clone(),
+        created_at: now,
+        updated_at: now,
+    };
+    candidate.validate()?;
+
+    conn.execute(
+        "INSERT INTO mitm_rules (
+            name, rule, kind, pattern, action, target, value,
+            enabled, priority, note, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            candidate.name,
+            candidate.rule,
+            candidate.kind.as_ref().map(kind_to_str),
+            candidate.pattern,
+            candidate.action,
+            candidate.target,
+            candidate.value,
+            i64::from(candidate.enabled),
+            candidate.priority,
+            candidate.note,
+            candidate.created_at,
+            candidate.updated_at,
+        ],
+    )?;
+    let id = conn.last_insert_rowid();
+    Ok(DynamicMitmRule { id, ..candidate })
+}
+
+fn update_rule_in(conn: &Connection, id: i64, patch: &UpdateMitmRule) -> Result<Option<DynamicMitmRule>> {
+    let Some(mut existing) = get_rule_in(conn, id)? else {
+        return Ok(None);
+    };
+    if let Some(name) = &patch.name {
+        existing.name = name.trim().to_owned();
+    }
+    if let Some(rule) = &patch.rule {
+        let trimmed = rule.trim();
+        existing.rule = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        };
+    }
+    if let Some(kind) = &patch.kind {
+        existing.kind = Some(kind.clone());
+    }
+    if let Some(pattern) = &patch.pattern {
+        existing.pattern = Some(pattern.clone());
+    }
+    if let Some(action) = &patch.action {
+        existing.action = Some(action.clone());
+    }
+    if let Some(target) = &patch.target {
+        existing.target = Some(target.clone());
+    }
+    if let Some(value) = &patch.value {
+        existing.value = Some(value.clone());
+    }
+    if let Some(enabled) = patch.enabled {
+        existing.enabled = enabled;
+    }
+    if let Some(priority) = patch.priority {
+        existing.priority = priority;
+    }
+    if let Some(note) = &patch.note {
+        existing.note = Some(note.clone());
+    }
+    existing.updated_at = now_epoch();
+    existing.validate()?;
+
+    conn.execute(
+        "UPDATE mitm_rules
+         SET name = ?1, rule = ?2, kind = ?3, pattern = ?4, action = ?5,
+             target = ?6, value = ?7, enabled = ?8, priority = ?9, note = ?10, updated_at = ?11
+         WHERE id = ?12",
+        params![
+            existing.name,
+            existing.rule,
+            existing.kind.as_ref().map(kind_to_str),
+            existing.pattern,
+            existing.action,
+            existing.target,
+            existing.value,
+            i64::from(existing.enabled),
+            existing.priority,
+            existing.note,
+            existing.updated_at,
+            id,
+        ],
+    )?;
+    Ok(Some(existing))
 }
 
 fn row_to_rule(row: &rusqlite::Row<'_>) -> rusqlite::Result<DynamicMitmRule> {
     let kind_str: Option<String> = row.get(3)?;
     let kind = match kind_str {
+        // An unreadable kind must not make the whole rule list unreadable:
+        // keep the row listable (and deletable) and let `apply_to` reject it.
         Some(s) => match str_to_kind(&s) {
             Ok(k) => Some(k),
-            Err(e) => {
-                return Err(rusqlite::Error::FromSqlConversionFailure(
-                    3,
-                    rusqlite::types::Type::Text,
-                    e.into(),
-                ));
+            Err(error) => {
+                let id: i64 = row.get(0)?;
+                tracing::warn!(id, %error, "MITM rule has an unknown kind; it stays disabled");
+                None
             }
         },
         None => None,

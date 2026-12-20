@@ -4,6 +4,8 @@ use regex::{Regex, RegexBuilder};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::{MitmConfig, RewriteKindConfig, RewriteRuleConfig};
 
@@ -829,7 +831,10 @@ fn apply_body(
             }
             (body.clone(), false)
         }
-        ContentEncodingKind::Unsupported => return (body, false),
+        ContentEncodingKind::Unsupported => {
+            warn_unsupported_encoding(url, headers);
+            return (body, false);
+        }
     };
 
     let Ok(mut text) = String::from_utf8(decoded) else {
@@ -860,6 +865,80 @@ fn apply_body(
     headers.retain(|(k, _)| !k.eq_ignore_ascii_case("transfer-encoding"));
     set_header(headers, "Content-Length", out.len().to_string());
     (out, true)
+}
+
+/// Body rules matched but the body cannot be decoded. Rate-limited so a busy
+/// host does not flood the log.
+fn warn_unsupported_encoding(url: &str, headers: &[(String, String)]) {
+    static LAST_WARN_SECS: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let last = LAST_WARN_SECS.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < 30 {
+        return;
+    }
+    LAST_WARN_SECS.store(now.max(1), Ordering::Relaxed);
+    let encoding = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+        .map(|(_, v)| v.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    tracing::warn!(
+        url,
+        encoding,
+        "body rewrite rules matched but were not applied: unsupported Content-Encoding"
+    );
+}
+
+/// Limits a request's `Accept-Encoding` to the codings body rewriting can
+/// decode (gzip, deflate, identity), so the server does not answer with
+/// `br`/`zstd` and silently defeat the response-body rules. Returns whether
+/// the headers changed.
+pub fn restrict_accept_encoding(headers: &mut Vec<(String, String)>) -> bool {
+    let mut present = false;
+    let mut dropped = false;
+    let mut kept: Vec<String> = Vec::new();
+    for (name, value) in headers.iter() {
+        if !name.eq_ignore_ascii_case("accept-encoding") {
+            continue;
+        }
+        present = true;
+        for token in value.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            let coding = token.split(';').next().unwrap_or("").trim();
+            if ["gzip", "x-gzip", "deflate", "identity"]
+                .iter()
+                .any(|c| coding.eq_ignore_ascii_case(c))
+            {
+                kept.push(token.to_owned());
+            } else {
+                dropped = true;
+            }
+        }
+    }
+    // No header means "anything goes" on paper, but servers then send identity.
+    if !present || !dropped {
+        return false;
+    }
+    let value = if kept.is_empty() {
+        "identity".to_owned()
+    } else {
+        kept.join(", ")
+    };
+    let mut first = true;
+    headers.retain_mut(|(name, v)| {
+        if !name.eq_ignore_ascii_case("accept-encoding") {
+            return true;
+        }
+        if first {
+            first = false;
+            *v = value.clone();
+            return true;
+        }
+        false
+    });
+    true
 }
 
 pub fn decompress_gzip(input: &[u8], max_size: usize) -> Result<Vec<u8>> {
@@ -1083,6 +1162,35 @@ http-response ^https?://api\.example\.com/ "vip":false "vip":true
             header_value(&resp_h, "content-length"),
             Some(new_body.len().to_string().as_str())
         );
+    }
+
+    #[test]
+    fn accept_encoding_is_limited_to_decodable_codings() {
+        let mut h: Vec<(String, String)> = vec![
+            ("Host".into(), "a.test".into()),
+            ("Accept-Encoding".into(), "gzip, deflate, br, zstd".into()),
+            ("accept-encoding".into(), "*;q=0.1".into()),
+        ];
+        assert!(restrict_accept_encoding(&mut h));
+        assert_eq!(
+            h,
+            [
+                ("Host".to_owned(), "a.test".to_owned()),
+                ("Accept-Encoding".to_owned(), "gzip, deflate".to_owned()),
+            ]
+        );
+
+        let mut only_br = vec![("Accept-Encoding".into(), "br;q=1.0".into())];
+        assert!(restrict_accept_encoding(&mut only_br));
+        assert_eq!(only_br[0].1, "identity");
+
+        let mut fine = vec![("Accept-Encoding".into(), "gzip;q=0.8, identity".into())];
+        assert!(!restrict_accept_encoding(&mut fine));
+        assert_eq!(fine[0].1, "gzip;q=0.8, identity");
+
+        let mut absent: Vec<(String, String)> = vec![("Host".into(), "a.test".into())];
+        assert!(!restrict_accept_encoding(&mut absent));
+        assert_eq!(absent.len(), 1);
     }
 
     #[test]

@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use ipnet::IpNet;
 use tun_rs::{AsyncDevice, DeviceBuilder};
 
-use crate::{Config, Stack, stack::PacketDevice};
+use crate::{Config, Stack, outbound::OutboundInterfaces, stack::PacketDevice};
 
 impl PacketDevice for &AsyncDevice {
     async fn read_packet(&self, buf: &mut [u8]) -> io::Result<usize> {
@@ -205,6 +205,23 @@ fn default_route_info(ipv6: bool, exclude_ifname: &str) -> Result<DefaultRouteIn
 pub(crate) struct Routes {
     undo: Vec<Vec<String>>,
     bound_outbound: bool,
+    /// Present with auto-route: what is needed to keep the binding current.
+    outbound: Option<OutboundState>,
+}
+
+struct OutboundState {
+    ifname: String,
+    need_v4: bool,
+    need_v6: bool,
+    initial: OutboundInterfaces,
+}
+
+fn resolve_outbound(ifname: &str, need_v4: bool, need_v6: bool) -> OutboundInterfaces {
+    let lookup = |ipv6| default_route_info(ipv6, ifname).ok().and_then(|d| d.ifindex);
+    OutboundInterfaces {
+        v4: need_v4.then(|| lookup(false)).flatten(),
+        v6: need_v6.then(|| lookup(true)).flatten(),
+    }
 }
 
 impl Routes {
@@ -238,11 +255,18 @@ impl Routes {
         } else {
             None
         };
-        calibox_transport::net::set_outbound_interface(
-            default_v4.as_ref().and_then(|d| d.ifindex),
-            default_v6.as_ref().and_then(|d| d.ifindex),
-        );
+        let initial = OutboundInterfaces {
+            v4: default_v4.as_ref().and_then(|d| d.ifindex),
+            v6: default_v6.as_ref().and_then(|d| d.ifindex),
+        };
+        calibox_transport::net::set_outbound_interface(initial.v4, initial.v6);
         routes.bound_outbound = true;
+        routes.outbound = Some(OutboundState {
+            ifname: ifname.to_owned(),
+            need_v4: has_v4,
+            need_v6: has_v6,
+            initial,
+        });
 
         if has_v4 {
             let gw = default_v4.as_ref().and_then(|d| d.gateway.as_deref());
@@ -369,6 +393,26 @@ impl Routes {
             }
         }
         Ok(routes)
+    }
+}
+
+impl Routes {
+    /// Keeps the outbound interface binding in step with the physical default
+    /// route for as long as the TUN runs. Never returns.
+    pub(crate) async fn follow_default_route(&self) {
+        let Some(state) = &self.outbound else {
+            return std::future::pending().await;
+        };
+        let (ifname, need_v4, need_v6) = (state.ifname.clone(), state.need_v4, state.need_v6);
+        crate::outbound::follow_default_route(
+            state.initial,
+            need_v4,
+            need_v6,
+            std::sync::Arc::new(move || resolve_outbound(&ifname, need_v4, need_v6)),
+            |next| calibox_transport::net::set_outbound_interface(next.v4, next.v6),
+            calibox_transport::net::subscribe_network_changes(),
+        )
+        .await
     }
 }
 

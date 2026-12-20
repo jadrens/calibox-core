@@ -20,6 +20,8 @@ const CONNECTION_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
 const TCP_FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const TCP_IDLE_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(3);
 const TCP_PRESSURE_IDLE_TIMEOUT: Duration = Duration::from_millis(500);
+const QUERY_PERMIT_TIMEOUT: Duration = Duration::from_secs(2);
+const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
 const SYSTEM_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The same resolver handles explicit queries and intercepted TCP/UDP flows.
@@ -303,15 +305,31 @@ impl Resolver {
         self.exchange_packet(data, true).await
     }
 
+    /// Failures after the request was accepted are answered with SERVFAIL
+    /// (FORMERR when the request cannot be parsed) so that clients do not
+    /// have to wait for their own timeout.
     async fn exchange_packet(&self, data: Vec<u8>, udp: bool) -> Result<Vec<u8>> {
         ensure!(data.len() <= 4096, "oversized DNS request");
-        let permit = timeout(Duration::from_secs(2), self.queries.clone().acquire_owned())
+        match self.exchange_inner(&data, udp).await {
+            Ok(response) => Ok(response),
+            Err(error) => match failure_response(&data) {
+                Some(response) => {
+                    tracing::debug!(%error, "DNS request failed; answering with an error response");
+                    Ok(response)
+                }
+                None => Err(error),
+            },
+        }
+    }
+
+    async fn exchange_inner(&self, data: &[u8], udp: bool) -> Result<Vec<u8>> {
+        let permit = timeout(QUERY_PERMIT_TIMEOUT, self.queries.clone().acquire_owned())
             .await
             .context("DNS query concurrency limit timed out")??;
         let resolver = self.clone();
         let fut = async move {
             let _permit = permit;
-            let request = Message::from_vec(&data)?;
+            let request = Message::from_vec(data)?;
             let limit = udp.then(|| usize::from(request.max_payload()).min(65507));
             if let Some(local) = local_answer_async(&resolver, &request).await? {
                 return encode_response(local, limit);
@@ -352,7 +370,9 @@ impl Resolver {
             }
             encode_response(response, limit)
         };
-        timeout(Duration::from_secs(10), fut).await?
+        timeout(EXCHANGE_TIMEOUT, fut)
+            .await
+            .context("DNS exchange timed out")?
     }
 
     pub fn connect(&self) -> Result<DuplexStream> {
@@ -590,6 +610,23 @@ fn sanitize_upstream_response(resolver: &Resolver, response: &mut Message) {
     }
 }
 
+/// Builds an error response for a request that could not be processed.
+/// Returns `None` when the datagram is not a DNS query at all.
+fn failure_response(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 12 || data[2] & 0x80 != 0 {
+        return None;
+    }
+    if let Ok(request) = Message::from_vec(data) {
+        return servfail(&request).to_vec().ok();
+    }
+    // Unparseable body: header-only FORMERR echoing ID, opcode and RD.
+    let mut response = vec![0u8; 12];
+    response[..2].copy_from_slice(&data[..2]);
+    response[2] = 0x80 | (data[2] & 0x79);
+    response[3] = 0x80 | 1;
+    Some(response)
+}
+
 fn servfail(request: &Message) -> Message {
     let mut response = Message::new();
     response
@@ -752,8 +789,13 @@ async fn run(resolver: Resolver, udp: Arc<UdpSocket>, tcp: TcpListener) -> Resul
                 let bytes = buf[..n].to_vec();
                 let socket = udp.clone();
                 tokio::spawn(async move {
-                    if let Ok(response) = resolver.exchange_udp(bytes).await {
-                        let _ = socket.send_to(&response, addr).await;
+                    match resolver.exchange_udp(bytes).await {
+                        Ok(response) => {
+                            let _ = socket.send_to(&response, addr).await;
+                        }
+                        Err(error) => {
+                            tracing::debug!(%error, %addr, "dropping DNS UDP request without a response");
+                        }
                     }
                 });
             }
@@ -919,6 +961,50 @@ mod tests {
         assert_eq!(resp.id(), 0x1234);
         assert_eq!(resp.response_code(), ResponseCode::NoError);
         assert_eq!(resp.answers().len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_requests_get_an_error_response_instead_of_silence() -> Result<()> {
+        let cfg = serde_json::from_value(json!({
+            "hosts": { "enable": true, "entries": { "ok.test": "192.0.2.10" } },
+            "fake-ip": { "mode": "sequential" }
+        }))?;
+        let resolver = Resolver::new(cfg, "")?;
+        let mut req = Message::new();
+        req.set_id(0x4242)
+            .set_message_type(MessageType::Query)
+            .set_op_code(OpCode::Query)
+            .set_recursion_desired(true)
+            .add_query(Query::query(Name::from_ascii("ok.test.")?, RecordType::A));
+        let wire = req.to_vec()?;
+
+        // Concurrency permits exhausted: SERVFAIL carrying the question.
+        let held = resolver
+            .queries
+            .clone()
+            .acquire_many_owned(MAX_CONCURRENT_QUERIES as u32)
+            .await?;
+        let resp = Message::from_vec(&resolver.exchange_udp(wire.clone()).await?)?;
+        assert_eq!(resp.id(), 0x4242);
+        assert_eq!(resp.message_type(), MessageType::Response);
+        assert_eq!(resp.response_code(), ResponseCode::ServFail);
+        assert_eq!(resp.queries(), req.queries());
+        drop(held);
+
+        // Valid header with a truncated question: header-only FORMERR.
+        let raw = resolver.exchange_udp(wire[..wire.len() - 3].to_vec()).await?;
+        assert_eq!(raw.len(), 12);
+        assert_eq!(&raw[..2], &[0x42, 0x42]);
+        assert_eq!(raw[2] & 0x80, 0x80);
+        assert_eq!(raw[3] & 0x0f, 1);
+
+        // Not a query at all: still no response.
+        assert!(resolver.exchange_udp(vec![0; 5]).await.is_err());
+        let mut response_bits = wire.clone();
+        response_bits[2] |= 0x80;
+        response_bits.truncate(wire.len() - 3);
+        assert!(resolver.exchange_udp(response_bits).await.is_err());
         Ok(())
     }
 

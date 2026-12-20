@@ -8,7 +8,7 @@ pub mod store;
 
 pub use ca::{CaInfo, CaSource, CertificateAuthority};
 pub use capture::{
-    CaptureFramesPage, CaptureQuery, CaptureStore, CaptureSummary, CapturedExchange, CapturedFrame,
+    CaptureFramesPage, CapturePersistStats, CaptureQuery, CaptureStore, CaptureSummary, CapturedExchange, CapturedFrame,
     RewriteDiff,
 };
 pub use config::{CaptureConfig, MitmConfig, RewriteKindConfig, RewriteRuleConfig};
@@ -23,7 +23,7 @@ pub use store::{
 };
 
 use anyhow::{Result, bail};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -40,6 +40,8 @@ pub struct CaptureStatus {
     pub rules_count: usize,
     pub captured_count: usize,
     pub max_entries: usize,
+    /// Captures that were recorded in memory but not written to capture.db.
+    pub persist: CapturePersistStats,
 }
 
 pub struct MitmRuntime {
@@ -51,6 +53,9 @@ pub struct MitmRuntime {
     data_dir: PathBuf,
     static_mitm_cfg: MitmConfig,
     mitm_store: Option<MitmStore>,
+    /// Serializes "persist + swap compiled rules" so that the in-memory
+    /// rule set always matches the last committed transaction.
+    reload_lock: Mutex<()>,
     matcher: RwLock<Arc<HostMatcher>>,
     rewrite: RwLock<Arc<RewriteEngine>>,
     capture: Arc<CaptureStore>,
@@ -68,10 +73,21 @@ impl MitmRuntime {
         let mitm_store = if check {
             None
         } else {
-            Some(MitmStore::open(data_dir)?)
+            // mitm.db only holds optional dynamic hosts/rules: a broken file
+            // must not keep the proxy from starting.
+            match MitmStore::open(data_dir) {
+                Ok(store) => Some(store),
+                Err(error) => {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "mitm.db is unavailable; dynamic MITM hosts and rules are disabled"
+                    );
+                    None
+                }
+            }
         };
 
-        let (matcher, rewrite) = build_compiled_mitm(mitm_cfg, mitm_store.as_ref())?;
+        let (matcher, rewrite) = Self::compile_from_store(mitm_cfg, mitm_store.as_ref())?;
 
         let capture = if check {
             Arc::new(CaptureStore::new(
@@ -80,12 +96,27 @@ impl MitmRuntime {
                 capture_cfg.max_body_size,
             ))
         } else {
-            Arc::new(CaptureStore::open(
+            let path = data_dir.join("capture.db");
+            match CaptureStore::open(
                 capture_cfg.enable,
                 capture_cfg.max_entries,
                 capture_cfg.max_body_size,
-                &data_dir.join("capture.db"),
-            )?)
+                &path,
+            ) {
+                Ok(store) => Arc::new(store),
+                Err(error) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %format!("{error:#}"),
+                        "capture.db is unavailable; captures are kept in memory only"
+                    );
+                    Arc::new(CaptureStore::new(
+                        capture_cfg.enable,
+                        capture_cfg.max_entries,
+                        capture_cfg.max_body_size,
+                    ))
+                }
+            }
         };
 
         let ca = if mitm_cfg.enable && !check {
@@ -108,6 +139,7 @@ impl MitmRuntime {
             data_dir: data_dir.to_path_buf(),
             static_mitm_cfg: mitm_cfg.clone(),
             mitm_store,
+            reload_lock: Mutex::new(()),
             matcher: RwLock::new(Arc::new(matcher)),
             rewrite: RwLock::new(Arc::new(rewrite)),
             capture,
@@ -116,12 +148,30 @@ impl MitmRuntime {
         })
     }
 
-    fn reload_dynamic(&self) -> Result<()> {
-        let (matcher, rewrite) =
-            build_compiled_mitm(&self.static_mitm_cfg, self.mitm_store.as_ref())?;
+    /// Startup path: unreadable dynamic data is skipped instead of failing.
+    fn compile_from_store(
+        mitm_cfg: &MitmConfig,
+        store: Option<&MitmStore>,
+    ) -> Result<(HostMatcher, RewriteEngine)> {
+        let (hosts, rules) = match store {
+            Some(store) => (
+                store.load_hosts().unwrap_or_else(|error| {
+                    tracing::warn!(error = %format!("{error:#}"), "failed to load dynamic MITM hosts; ignoring them");
+                    DynamicMitmHosts::default()
+                }),
+                store.list_rules().unwrap_or_else(|error| {
+                    tracing::warn!(error = %format!("{error:#}"), "failed to load dynamic MITM rules; ignoring them");
+                    Vec::new()
+                }),
+            ),
+            None => (DynamicMitmHosts::default(), Vec::new()),
+        };
+        build_compiled_mitm(mitm_cfg, &hosts, &rules, false)
+    }
+
+    fn install(&self, (matcher, rewrite): (HostMatcher, RewriteEngine)) {
         *self.matcher.write() = Arc::new(matcher);
         *self.rewrite.write() = Arc::new(rewrite);
-        Ok(())
     }
 
     /// Fast lock-free check: returns `false` when both MITM and capture are disabled,
@@ -252,7 +302,7 @@ impl MitmRuntime {
 
     pub fn set_dynamic_hosts(&self, hosts: DynamicMitmHosts) -> Result<MitmHostsView> {
         let Some(store) = &self.mitm_store else {
-            bail!("MITM store is unavailable in check mode");
+            bail!("MITM store is unavailable (check mode, or mitm.db could not be opened)");
         };
         // Validate merged matcher before persisting.
         let mut all_hosts = self.static_mitm_cfg.hosts.clone();
@@ -261,8 +311,13 @@ impl MitmRuntime {
         all_excluded.extend(hosts.excluded_hosts.iter().cloned());
         HostMatcher::new(&all_hosts, &all_excluded)?;
 
-        store.replace_hosts(&hosts)?;
-        self.reload_dynamic()?;
+        // Compile the merged result inside the transaction: a failure rolls
+        // the change back, so storage and runtime never disagree.
+        let _guard = self.reload_lock.lock();
+        let compiled = store.replace_hosts_checked(&hosts, |hosts, rules| {
+            build_compiled_mitm(&self.static_mitm_cfg, hosts, rules, true)
+        })?;
+        self.install(compiled);
         self.get_hosts()
     }
 
@@ -275,33 +330,44 @@ impl MitmRuntime {
 
     pub fn create_rule(&self, req: CreateMitmRule) -> Result<DynamicMitmRule> {
         let Some(store) = &self.mitm_store else {
-            bail!("MITM store is unavailable in check mode");
+            bail!("MITM store is unavailable (check mode, or mitm.db could not be opened)");
         };
-        let created = store.create_rule(&req)?;
-        self.reload_dynamic()?;
+        let _guard = self.reload_lock.lock();
+        let (created, compiled) = store.create_rule_checked(&req, |hosts, rules| {
+            build_compiled_mitm(&self.static_mitm_cfg, hosts, rules, false)
+        })?;
+        self.install(compiled);
         Ok(created)
     }
 
     pub fn update_rule(&self, id: i64, req: UpdateMitmRule) -> Result<Option<DynamicMitmRule>> {
         let Some(store) = &self.mitm_store else {
-            bail!("MITM store is unavailable in check mode");
+            bail!("MITM store is unavailable (check mode, or mitm.db could not be opened)");
         };
-        let updated = store.update_rule(id, &req)?;
-        if updated.is_some() {
-            self.reload_dynamic()?;
-        }
-        Ok(updated)
+        let _guard = self.reload_lock.lock();
+        let Some((updated, compiled)) = store.update_rule_checked(id, &req, |hosts, rules| {
+            build_compiled_mitm(&self.static_mitm_cfg, hosts, rules, false)
+        })?
+        else {
+            return Ok(None);
+        };
+        self.install(compiled);
+        Ok(Some(updated))
     }
 
     pub fn delete_rule(&self, id: i64) -> Result<bool> {
         let Some(store) = &self.mitm_store else {
-            bail!("MITM store is unavailable in check mode");
+            bail!("MITM store is unavailable (check mode, or mitm.db could not be opened)");
         };
-        let deleted = store.delete_rule(id)?;
-        if deleted {
-            self.reload_dynamic()?;
-        }
-        Ok(deleted)
+        let _guard = self.reload_lock.lock();
+        let Some(compiled) = store.delete_rule_checked(id, |hosts, rules| {
+            build_compiled_mitm(&self.static_mitm_cfg, hosts, rules, false)
+        })?
+        else {
+            return Ok(false);
+        };
+        self.install(compiled);
+        Ok(true)
     }
 
     pub fn status(&self) -> CaptureStatus {
@@ -316,33 +382,51 @@ impl MitmRuntime {
             rules_count: self.rewrite.read().rules_count(),
             captured_count: self.capture.len(),
             max_entries: self.capture.max_entries(),
+            persist: self.capture.persist_stats(),
         }
     }
 }
 
+/// Compiles static config plus dynamic hosts/rules. Dynamic rules that no
+/// longer parse are skipped with a warning so one bad row cannot disable the
+/// rest. `strict_hosts` rejects invalid dynamic hosts (host API writes); otherwise
+/// they are dropped and the static configuration is used alone (startup and rule edits).
 fn build_compiled_mitm(
     mitm_cfg: &MitmConfig,
-    store: Option<&MitmStore>,
+    dyn_hosts: &DynamicMitmHosts,
+    rules: &[DynamicMitmRule],
+    strict_hosts: bool,
 ) -> Result<(HostMatcher, RewriteEngine)> {
     let mut rewrite = RewriteEngine::from_config(mitm_cfg)?;
-    let mut all_hosts = mitm_cfg.hosts.clone();
-    let mut all_excluded = mitm_cfg.excluded_hosts.clone();
-
-    if let Some(store) = store {
-        let dyn_hosts = store.load_hosts()?;
-        all_hosts.extend(dyn_hosts.hosts);
-        all_excluded.extend(dyn_hosts.excluded_hosts);
-
-        for rule in store.list_rules()? {
-            if rule.enabled {
-                rule.apply_to(&mut rewrite)?;
-            }
+    for rule in rules.iter().filter(|rule| rule.enabled) {
+        // Apply to a scratch copy first so a failing rule leaves no partial state.
+        let mut candidate = rewrite.clone();
+        match rule.apply_to(&mut candidate) {
+            Ok(()) => rewrite = candidate,
+            Err(error) => tracing::warn!(
+                id = rule.id,
+                name = %rule.name,
+                error = %format!("{error:#}"),
+                "skipping invalid dynamic MITM rule"
+            ),
         }
     }
 
-    if !rewrite.mitm_hosts().is_empty() {
+    let with_static = |extra_hosts: &[String], extra_excluded: &[String]| {
+        let mut all_hosts = mitm_cfg.hosts.clone();
+        all_hosts.extend_from_slice(extra_hosts);
         all_hosts.extend_from_slice(rewrite.mitm_hosts());
-    }
-    let matcher = HostMatcher::new(&all_hosts, &all_excluded)?;
+        let mut all_excluded = mitm_cfg.excluded_hosts.clone();
+        all_excluded.extend_from_slice(extra_excluded);
+        HostMatcher::new(&all_hosts, &all_excluded)
+    };
+    let matcher = match with_static(&dyn_hosts.hosts, &dyn_hosts.excluded_hosts) {
+        Ok(matcher) => matcher,
+        Err(error) if strict_hosts => return Err(error),
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "ignoring invalid dynamic MITM hosts");
+            with_static(&[], &[])?
+        }
+    };
     Ok((matcher, rewrite))
 }

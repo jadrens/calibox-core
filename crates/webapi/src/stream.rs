@@ -105,6 +105,14 @@ fn matches_exchange_filter(payload: &str, filter_id: u64) -> bool {
     val.get("id").and_then(Value::as_u64) == Some(filter_id)
 }
 
+fn capture_lagged_message(skipped: u64) -> Message {
+    Message::Text(
+        serde_json::json!({ "type": "lagged", "skipped": skipped })
+            .to_string()
+            .into(),
+    )
+}
+
 async fn publish_capture(
     mut socket: WebSocket,
     mut rx: tokio::sync::broadcast::Receiver<String>,
@@ -125,7 +133,13 @@ async fn publish_capture(
                             break;
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        // Tell the client its view has gaps so it can reload the list.
+                        let notice = capture_lagged_message(skipped);
+                        if !matches!(timeout(Duration::from_secs(10), socket.send(notice)).await, Ok(Ok(()))) {
+                            break;
+                        }
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }

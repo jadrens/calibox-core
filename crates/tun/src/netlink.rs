@@ -735,15 +735,13 @@ impl NetlinkRoute {
         ipv6: bool,
         tables: &[u32],
         fake_ip_ranges: &[IpNet],
-    ) -> Vec<IpNet> {
+    ) -> io::Result<Vec<IpNet>> {
         let family = if ipv6 {
             libc::AF_INET6 as u8
         } else {
             libc::AF_INET as u8
         };
-        let Ok(dumped) = self.dump(RTM_GETROUTE, family, 12) else {
-            return Vec::new();
-        };
+        let dumped = self.dump(RTM_GETROUTE, family, 12)?;
         let tun_idx = if_index(tun_device).ok();
         let lo_idx = if_index("lo").ok();
         let default_fake = IpNet::V4(Ipv4Net::new(Ipv4Addr::new(198, 18, 0, 0), 15).unwrap());
@@ -818,18 +816,16 @@ impl NetlinkRoute {
                 out.push(net);
             }
         }
-        out
+        Ok(out)
     }
 
-    pub(crate) fn discover_local_table_addresses(&self, ipv6: bool) -> Vec<IpNet> {
+    pub(crate) fn discover_local_table_addresses(&self, ipv6: bool) -> io::Result<Vec<IpNet>> {
         let family = if ipv6 {
             libc::AF_INET6 as u8
         } else {
             libc::AF_INET as u8
         };
-        let Ok(dumped) = self.dump(RTM_GETROUTE, family, 12) else {
-            return Vec::new();
-        };
+        let dumped = self.dump(RTM_GETROUTE, family, 12)?;
         let mut out = Vec::new();
         for (msg_type, payload) in dumped {
             if msg_type != RTM_NEWROUTE || payload.len() < 12 || payload[0] != family {
@@ -883,7 +879,7 @@ impl NetlinkRoute {
                 out.push(net);
             }
         }
-        out
+        Ok(out)
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

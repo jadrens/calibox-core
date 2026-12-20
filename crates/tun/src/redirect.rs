@@ -150,11 +150,38 @@ fn route_tables_to_scan() -> Vec<u32> {
     tables
 }
 
+/// Whether a failed route lookup aborts the computation or only loses its
+/// contribution.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RouteLookup {
+    /// Startup: run with whatever could be discovered (and say so).
+    BestEffort,
+    /// Refresh: a failed lookup must not be mistaken for "no local routes",
+    /// which would drop exclusions that are still needed.
+    Required,
+}
+
+fn lookup_routes(
+    mode: RouteLookup,
+    what: &str,
+    lookup: impl FnOnce() -> io::Result<Vec<IpNet>>,
+) -> Result<Vec<IpNet>> {
+    match lookup() {
+        Ok(nets) => Ok(nets),
+        Err(error) if mode == RouteLookup::BestEffort => {
+            tracing::warn!(%error, what, "netlink route lookup failed; auto-redirect exclusions may be incomplete");
+            Ok(Vec::new())
+        }
+        Err(error) => Err(error).with_context(|| format!("netlink lookup of {what} failed")),
+    }
+}
+
 fn compute_exclusion_sets(
     config: &Config,
     config_addrs: &[IpAddr],
     need_v4: bool,
     need_v6: bool,
+    mode: RouteLookup,
 ) -> Result<(Vec<IpNet>, Vec<IpNet>)> {
     let mut with_fib = config
         .route_exclude_address
@@ -162,53 +189,56 @@ fn compute_exclusion_sets(
         .map(|s| s.parse::<IpNet>())
         .collect::<Result<Vec<_>, _>>()?;
 
-    if let Ok(nl) = NetlinkRoute::open() {
-        let tables = route_tables_to_scan();
-        if !config.auto_route_lan {
-            if need_v4 {
-                for net in
-                    nl.discover_local_routes(&config.device, false, &tables, &config.fake_ip_ranges)
-                {
-                    push_if_not_covered(&mut with_fib, net);
-                }
-            }
-            if need_v6 {
-                for net in
-                    nl.discover_local_routes(&config.device, true, &tables, &config.fake_ip_ranges)
-                {
-                    push_if_not_covered(&mut with_fib, net);
-                }
-            }
+    let nl = match NetlinkRoute::open() {
+        Ok(nl) => Some(nl),
+        Err(error) if mode == RouteLookup::BestEffort => {
+            tracing::warn!(%error, "cannot open netlink; auto-redirect exclusions limited to configured addresses");
+            None
         }
+        Err(error) => return Err(error).context("cannot open netlink for route lookup"),
+    };
 
-        let mut without_fib = with_fib.clone();
-        if need_v4 {
-            for net in nl.discover_local_table_addresses(false) {
-                push_if_not_covered(&mut without_fib, net);
+    if let Some(nl) = &nl
+        && !config.auto_route_lan
+    {
+        let tables = route_tables_to_scan();
+        for (needed, ipv6) in [(need_v4, false), (need_v6, true)] {
+            if !needed {
+                continue;
+            }
+            let nets = lookup_routes(mode, "local routes", || {
+                nl.discover_local_routes(&config.device, ipv6, &tables, &config.fake_ip_ranges)
+            })?;
+            for net in nets {
+                push_if_not_covered(&mut with_fib, net);
             }
         }
-        if need_v6 {
-            for net in nl.discover_local_table_addresses(true) {
-                push_if_not_covered(&mut without_fib, net);
-            }
-        }
-        for &ip in config_addrs {
-            if (ip.is_ipv4() && need_v4) || (ip.is_ipv6() && need_v6) {
-                push_if_not_covered(&mut without_fib, IpNet::from(ip));
-            }
-        }
-        Ok((with_fib, without_fib))
-    } else {
-        let mut without_fib = with_fib.clone();
-        for &ip in config_addrs {
-            if (ip.is_ipv4() && need_v4) || (ip.is_ipv6() && need_v6) {
-                push_if_not_covered(&mut without_fib, IpNet::from(ip));
-            }
-        }
-        Ok((with_fib, without_fib))
     }
+
+    let mut without_fib = with_fib.clone();
+    if let Some(nl) = &nl {
+        for (needed, ipv6) in [(need_v4, false), (need_v6, true)] {
+            if !needed {
+                continue;
+            }
+            let nets = lookup_routes(mode, "local table addresses", || {
+                nl.discover_local_table_addresses(ipv6)
+            })?;
+            for net in nets {
+                push_if_not_covered(&mut without_fib, net);
+            }
+        }
+    }
+    for &ip in config_addrs {
+        if (ip.is_ipv4() && need_v4) || (ip.is_ipv6() && need_v6) {
+            push_if_not_covered(&mut without_fib, IpNet::from(ip));
+        }
+    }
+    Ok((with_fib, without_fib))
 }
 
+/// Drains pending route events. Returns true when a refresh is due: either an
+/// event arrived or the kernel reports that it dropped some (`ENOBUFS`).
 fn drain_netlink_events(fd: RawFd) -> bool {
     let mut buf = [0u8; 8192];
     let mut any = false;
@@ -217,14 +247,28 @@ fn drain_netlink_events(fd: RawFd) -> bool {
         let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
         if n > 0 {
             any = true;
-        } else {
-            break;
+            continue;
         }
+        if n < 0 {
+            match io::Error::last_os_error().raw_os_error() {
+                Some(libc::EINTR) => continue,
+                // Receive buffer overflowed: events were lost, so assume a change.
+                Some(libc::ENOBUFS) => {
+                    any = true;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        break;
     }
     any
 }
 
 use std::os::fd::RawFd;
+
+const REFRESH_RETRY_MIN: Duration = Duration::from_secs(1);
+const REFRESH_RETRY_MAX: Duration = Duration::from_secs(30);
 
 fn is_nft_kernel_unsupported(err: &io::Error) -> bool {
     if matches!(
@@ -277,7 +321,7 @@ impl Redirect {
             .map(|a| a.port());
 
         let (excluded_with_fib, excluded_without_fib) =
-            compute_exclusion_sets(config, &addresses, need_v4, need_v6)?;
+            compute_exclusion_sets(config, &addresses, need_v4, need_v6, RouteLookup::BestEffort)?;
         let uid_ranges = parse_uid_ranges(config)?;
 
         let nft = match NftSession::install(
@@ -324,13 +368,23 @@ impl Redirect {
         }))
     }
 
-    fn maybe_refresh_routes(&mut self) {
+    /// Returns false when the refresh could not be done and should be retried.
+    /// The installed exclusions are left untouched in that case.
+    fn maybe_refresh_routes(&mut self) -> bool {
         let need_v4 = self.port_v4.is_some();
         let need_v6 = self.port_v6.is_some();
-        let Ok((with_fib, without_fib)) =
-            compute_exclusion_sets(&self.config, &self.config_addrs, need_v4, need_v6)
-        else {
-            return;
+        let (with_fib, without_fib) = match compute_exclusion_sets(
+            &self.config,
+            &self.config_addrs,
+            need_v4,
+            need_v6,
+            RouteLookup::Required,
+        ) {
+            Ok(sets) => sets,
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "cannot refresh auto-redirect exclusions; keeping the current set");
+                return false;
+            }
         };
         let next = if self.nft.uses_fib() {
             with_fib
@@ -338,7 +392,7 @@ impl Redirect {
             without_fib
         };
         if next == self.current_exclusions {
-            return;
+            return true;
         }
         match self.nft.refresh(
             self.config.routing_mark,
@@ -355,17 +409,26 @@ impl Redirect {
                     "refreshed nf_tables auto-redirect local route exclusions after network change"
                 );
                 self.current_exclusions = next;
+                true
             }
             Err(error) => {
                 tracing::warn!(%error, "failed to refresh nf_tables auto-redirect exclusions");
+                false
             }
         }
     }
 
     pub(crate) async fn serve(mut self, dispatcher: Arc<Dispatcher>) -> Result<()> {
         let mut tasks = JoinSet::new();
-        let monitor = open_route_monitor().ok();
+        let monitor = match open_route_monitor() {
+            Ok(monitor) => Some(monitor),
+            Err(error) => {
+                tracing::warn!(%error, "cannot watch route changes; auto-redirect exclusions will not follow network changes");
+                None
+            }
+        };
         let mut refresh_deadline: Option<tokio::time::Instant> = None;
+        let mut retry_delay = REFRESH_RETRY_MIN;
 
         loop {
             let (stream, source) = tokio::select! {
@@ -382,7 +445,12 @@ impl Redirect {
                     }
                 } => {
                     refresh_deadline = None;
-                    self.maybe_refresh_routes();
+                    if self.maybe_refresh_routes() {
+                        retry_delay = REFRESH_RETRY_MIN;
+                    } else {
+                        refresh_deadline = Some(tokio::time::Instant::now() + retry_delay);
+                        retry_delay = (retry_delay * 2).min(REFRESH_RETRY_MAX);
+                    }
                     continue;
                 }
                 guard = async {
@@ -456,6 +524,68 @@ impl Redirect {
 mod tests {
     use super::*;
     use crate::netlink::nets_overlap;
+
+    #[test]
+    fn failed_route_lookup_is_an_error_on_refresh_but_not_at_startup() {
+        let fail = || Err(io::Error::from_raw_os_error(libc::ENOBUFS));
+        assert!(lookup_routes(RouteLookup::Required, "local routes", fail).is_err());
+        assert!(
+            lookup_routes(RouteLookup::BestEffort, "local routes", fail)
+                .unwrap()
+                .is_empty()
+        );
+        let net: IpNet = "192.168.1.0/24".parse().unwrap();
+        assert_eq!(
+            lookup_routes(RouteLookup::Required, "local routes", || Ok(vec![net])).unwrap(),
+            [net]
+        );
+    }
+
+    #[test]
+    fn overflowed_route_monitor_counts_as_a_change() {
+        // SAFETY: plain socket creation; the fd is owned and closed below.
+        let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE) };
+        assert!(fd >= 0);
+        let fd = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+        let raw = std::os::fd::AsRawFd::as_raw_fd(&fd);
+        assert!(!drain_netlink_events(raw), "idle socket has no events");
+
+        // Shrink the receive buffer, then let dump replies overflow it unread.
+        let size: libc::c_int = 1;
+        // SAFETY: valid fd and option storage.
+        unsafe {
+            libc::setsockopt(raw, libc::SOL_SOCKET, libc::SO_RCVBUF, (&size as *const libc::c_int).cast(), 4);
+        }
+        let mut req = [0u8; 28];
+        req[0..4].copy_from_slice(&28u32.to_ne_bytes());
+        req[4..6].copy_from_slice(&26u16.to_ne_bytes()); // RTM_GETROUTE
+        req[6..8].copy_from_slice(&0x301u16.to_ne_bytes()); // NLM_F_REQUEST | NLM_F_DUMP
+        req[16] = libc::AF_INET as u8;
+        let mut overflowed = false;
+        for seq in 1u32..200 {
+            req[8..12].copy_from_slice(&seq.to_ne_bytes());
+            // SAFETY: valid fd and request buffer.
+            unsafe { libc::send(raw, req.as_ptr().cast(), req.len(), 0) };
+            let mut probe = [0u8; 1];
+            // SAFETY: valid fd and buffer; MSG_PEEK leaves the queue intact.
+            let n = unsafe { libc::recv(raw, probe.as_mut_ptr().cast(), 1, libc::MSG_DONTWAIT | libc::MSG_PEEK) };
+            if n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENOBUFS) {
+                overflowed = true;
+                break;
+            }
+        }
+        if !overflowed {
+            eprintln!("could not provoke ENOBUFS on this kernel; skipping");
+            return;
+        }
+        // Peeking consumed the pending error; provoke it again for the real call.
+        for seq in 200u32..400 {
+            req[8..12].copy_from_slice(&seq.to_ne_bytes());
+            // SAFETY: valid fd and request buffer.
+            unsafe { libc::send(raw, req.as_ptr().cast(), req.len(), 0) };
+        }
+        assert!(drain_netlink_events(raw));
+    }
 
     #[test]
     fn push_if_not_covered_deduplicates_and_skips_reserved() {

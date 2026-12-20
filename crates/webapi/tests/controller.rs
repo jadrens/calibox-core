@@ -37,9 +37,21 @@ struct Mock {
     selected: AtomicBool,
     flushed: AtomicBool,
     closed: Mutex<Vec<Option<String>>>,
+    capture: std::sync::OnceLock<tokio::sync::broadcast::Sender<String>>,
+}
+
+impl Mock {
+    fn capture_tx(&self) -> &tokio::sync::broadcast::Sender<String> {
+        self.capture
+            .get_or_init(|| tokio::sync::broadcast::channel(4).0)
+    }
 }
 
 impl Control for Mock {
+    fn subscribe_capture(&self) -> Result<tokio::sync::broadcast::Receiver<String>, ControlError> {
+        Ok(self.capture_tx().subscribe())
+    }
+
     fn configs(&self) -> Value {
         json!({"mode":"rule","mixed-port":7890,"secret":String::new(),
                "persist-runtime-config":true,"persisted-overrides-count":2,
@@ -631,4 +643,34 @@ async fn config_overrides_endpoints_sanitize_nameservers_and_map_errors() {
         .unwrap();
     assert_eq!(cleared.status(), StatusCode::OK);
     assert_eq!(cleared.json::<Value>().await.unwrap()["count"], json!(0));
+}
+
+#[tokio::test]
+async fn capture_websocket_reports_skipped_messages_when_it_lags() {
+    let s = Server::start(false).await;
+    let (mut ws, _) = timeout(LIMIT, connect_async(format!("ws://{}/capture/ws", s.addr)))
+        .await
+        .unwrap()
+        .unwrap();
+    let tx = s.control.capture_tx();
+    timeout(LIMIT, async {
+        while tx.receiver_count() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Overflow the 4-slot channel before the publisher gets to run.
+    for id in 0..20 {
+        tx.send(json!({ "type": "exchange", "id": id }).to_string()).unwrap();
+    }
+    let mut seen = Vec::new();
+    for _ in 0..5 {
+        let msg = timeout(LIMIT, ws.next()).await.unwrap().unwrap().unwrap();
+        seen.push(serde_json::from_str::<Value>(msg.to_text().unwrap()).unwrap());
+    }
+    assert_eq!(seen[0], json!({ "type": "lagged", "skipped": 16 }));
+    let ids: Vec<_> = seen[1..].iter().map(|v| v["id"].as_u64().unwrap()).collect();
+    assert_eq!(ids, [16, 17, 18, 19]);
 }

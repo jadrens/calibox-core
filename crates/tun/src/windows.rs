@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use ipnet::IpNet;
 use tun_rs::{AsyncDevice, DeviceBuilder};
 
-use crate::{Config, Stack, stack::PacketDevice};
+use crate::{Config, Stack, outbound::OutboundInterfaces, stack::PacketDevice};
 
 impl PacketDevice for &AsyncDevice {
     async fn read_packet(&self, buf: &mut [u8]) -> io::Result<usize> {
@@ -64,6 +64,12 @@ pub(crate) fn validate(config: &Config) -> Result<Vec<IpNet>> {
     if config.auto_route {
         ensure!(!addresses.is_empty(), "auto-route requires TUN addresses");
     }
+    // Wintun adapters are created with a single IPv4 address; a second one
+    // would be dropped silently and its traffic would go nowhere.
+    ensure!(
+        addresses.iter().filter(|a| a.addr().is_ipv4()).count() <= 1,
+        "Windows Wintun supports only one IPv4 TUN address"
+    );
     let has_v6 = addresses.iter().any(|a| a.addr().is_ipv6());
     let min_mtu = if has_v6 { 1280 } else { 576 };
     ensure!(
@@ -184,7 +190,7 @@ fn parse_netsh_default_route(
 
 fn default_route(ipv6: bool, exclude_if_index: u32) -> Result<Option<DefaultRoute>> {
     let family = if ipv6 { "ipv6" } else { "ipv4" };
-    let args = vec![
+    let args: Vec<String> = vec![
         "interface".into(),
         family.into(),
         "show".into(),
@@ -205,6 +211,28 @@ fn default_route(ipv6: bool, exclude_if_index: u32) -> Result<Option<DefaultRout
 pub(crate) struct Routes {
     undo: Vec<Vec<String>>,
     bound_outbound: bool,
+    /// Present with auto-route: what is needed to keep the binding current.
+    outbound: Option<OutboundState>,
+}
+
+struct OutboundState {
+    tun_if_index: u32,
+    need_v4: bool,
+    need_v6: bool,
+    initial: OutboundInterfaces,
+}
+
+fn resolve_outbound(tun_if_index: u32, need_v4: bool, need_v6: bool) -> OutboundInterfaces {
+    let lookup = |ipv6| {
+        default_route(ipv6, tun_if_index)
+            .ok()
+            .flatten()
+            .map(|r| r.if_index)
+    };
+    OutboundInterfaces {
+        v4: need_v4.then(|| lookup(false)).flatten(),
+        v6: need_v6.then(|| lookup(true)).flatten(),
+    }
 }
 
 impl Routes {
@@ -296,11 +324,18 @@ impl Routes {
         } else {
             None
         };
-        calibox_transport::net::set_outbound_interface(
-            default_v4.as_ref().map(|r| r.if_index),
-            default_v6.as_ref().map(|r| r.if_index),
-        );
+        let initial = OutboundInterfaces {
+            v4: default_v4.as_ref().map(|r| r.if_index),
+            v6: default_v6.as_ref().map(|r| r.if_index),
+        };
+        calibox_transport::net::set_outbound_interface(initial.v4, initial.v6);
         routes.bound_outbound = true;
+        routes.outbound = Some(OutboundState {
+            tun_if_index: if_index,
+            need_v4: has_v4,
+            need_v6: has_v6,
+            initial,
+        });
 
         if has_v4 {
             let excluded_v4: Vec<IpNet> = excluded
@@ -355,6 +390,26 @@ impl Routes {
             }
         }
         Ok(routes)
+    }
+}
+
+impl Routes {
+    /// Keeps the outbound interface binding in step with the physical default
+    /// route for as long as the TUN runs. Never returns.
+    pub(crate) async fn follow_default_route(&self) {
+        let Some(state) = &self.outbound else {
+            return std::future::pending().await;
+        };
+        let (tun_if_index, need_v4, need_v6) = (state.tun_if_index, state.need_v4, state.need_v6);
+        crate::outbound::follow_default_route(
+            state.initial,
+            need_v4,
+            need_v6,
+            std::sync::Arc::new(move || resolve_outbound(tun_if_index, need_v4, need_v6)),
+            |next| calibox_transport::net::set_outbound_interface(next.v4, next.v6),
+            calibox_transport::net::subscribe_network_changes(),
+        )
+        .await
     }
 }
 

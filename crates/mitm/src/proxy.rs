@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
@@ -22,6 +22,7 @@ use crate::capture::{
 use crate::matcher::normalize_host;
 use crate::rewrite::{
     ContentEncodingKind, decompress_deflate, decompress_gzip, header_value, is_valid_header_name,
+    restrict_accept_encoding,
     is_valid_header_value, parse_content_encoding,
 };
 
@@ -32,6 +33,43 @@ const MAX_INTERIM_RESPONSES: usize = 16;
 const MAX_PASSTHROUGH_FRAMES_PER_DIR: usize = 256;
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the upstream may take to start answering. Long polling and slow
+/// APIs legitimately stay silent far longer than an idle keep-alive client.
+const HTTP_RESPONSE_HEAD_TIMEOUT: Duration = Duration::from_secs(300);
+/// Idle limit while relaying a response body (SSE and other streams).
+const HTTP_RESPONSE_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// After one direction of an upgraded (101) connection ends, how long the
+/// other direction may keep going before both sockets are closed.
+const UPGRADED_HALF_CLOSE_GRACE: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy)]
+struct HttpTimeouts {
+    /// Client request reads, request forwarding and error replies.
+    io: Duration,
+    /// Waiting for the first byte of the upstream response.
+    response_head: Duration,
+    /// Idle time between reads/writes while relaying the response.
+    response_body: Duration,
+}
+
+impl HttpTimeouts {
+    const DEFAULT: Self = Self {
+        io: HTTP_IDLE_TIMEOUT,
+        response_head: HTTP_RESPONSE_HEAD_TIMEOUT,
+        response_body: HTTP_RESPONSE_BODY_IDLE_TIMEOUT,
+    };
+}
+
+impl From<Duration> for HttpTimeouts {
+    fn from(all: Duration) -> Self {
+        Self {
+            io: all,
+            response_head: all,
+            response_body: all,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DetectedProtocol {
@@ -578,7 +616,7 @@ where
         port,
         mitm,
         runtime,
-        HTTP_IDLE_TIMEOUT,
+        HttpTimeouts::DEFAULT,
     )
     .await
 }
@@ -592,7 +630,7 @@ async fn run_http_loop_with_timeout<C, F, Fut, U>(
     port: u16,
     mitm: bool,
     runtime: Arc<MitmRuntime>,
-    io_timeout: Duration,
+    timeouts: impl Into<HttpTimeouts>,
 ) -> Result<()>
 where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -604,6 +642,8 @@ where
     let mut connector = Some(upstream_connector);
     let mut upstream: Option<BufReader<U>> = None;
     let max_body_size = runtime.max_body_size();
+    let timeouts: HttpTimeouts = timeouts.into();
+    let io_timeout = timeouts.io;
 
     loop {
         let mut req = match read_request_head(&mut client, io_timeout).await? {
@@ -773,6 +813,10 @@ where
                     diff.rewritten_request_headers = Some(req.headers.clone());
                 }
             }
+            // The response body can only be rewritten when we can decode it.
+            if rw.has_response_body_rules_for(&url) {
+                restrict_accept_encoding(&mut req.headers);
+            }
             if let RequestBodyMode::Buffered(ref mut req_body) = req_body_mode
                 && rw.has_request_body_rules_for(&url)
             {
@@ -923,6 +967,31 @@ where
         // without advancing the keep-alive request loop.
         let mut interim_count = 0usize;
         let mut resp = loop {
+            match timeout(timeouts.response_head, up.fill_buf()).await {
+                Ok(first) => {
+                    first?;
+                }
+                Err(_) => {
+                    let body = b"Gateway Timeout: upstream did not respond in time";
+                    let headers = vec![
+                        ("Content-Type".into(), "text/plain".into()),
+                        ("Content-Length".into(), body.len().to_string()),
+                        ("Connection".into(), "close".into()),
+                    ];
+                    let wire_body: &[u8] = if is_head { &[] } else { body };
+                    let _ = write_response(
+                        client.get_mut(),
+                        "HTTP/1.1",
+                        504,
+                        "Gateway Timeout",
+                        &headers,
+                        wire_body,
+                        io_timeout,
+                    )
+                    .await;
+                    bail!("upstream response timeout for {url}");
+                }
+            }
             let Some(r) = read_response_head(up, io_timeout).await? else {
                 return Ok(());
             };
@@ -946,6 +1015,8 @@ where
             }
             break r;
         };
+        // From here on only the response is relayed: use its idle limit.
+        let io_timeout = timeouts.response_body;
 
         // Handle 101 Switching Protocols (WebSocket / h2c): forward response, capture WS frames if enabled, or splice raw streams.
         if resp.status == 101 {
@@ -1033,7 +1104,7 @@ where
                 write_all_timeout(&mut client_inner, &up_buf, io_timeout).await?;
                 flush_timeout(&mut client_inner, io_timeout).await?;
             }
-            let _ = tokio::io::copy_bidirectional(&mut client_inner, &mut up_inner).await;
+            relay_upgraded(client_inner, up_inner, |_| {}, |_| {}, UPGRADED_HALF_CLOSE_GRACE).await;
             return Ok(());
         }
 
@@ -1550,8 +1621,24 @@ fn payload_text_preview(bytes: &[u8], max_chars: usize) -> Option<String> {
     Some(trimmed)
 }
 
+/// Frame currently being consumed by [`WsFrameParser`].
+struct WsPendingFrame {
+    fin: bool,
+    opcode: u8,
+    mask: Option<[u8; 4]>,
+    payload_len: u64,
+    received: u64,
+    /// Leading payload bytes kept for the capture (at most `max_payload`).
+    stored: Vec<u8>,
+}
+
+/// Incremental WebSocket frame parser for capture. Memory use is bounded by
+/// `max_payload` per frame: larger payloads are counted and skipped byte for
+/// byte, so the parser stays aligned with the stream whatever the frame size.
 struct WsFrameParser {
-    buf: Vec<u8>,
+    /// Partial frame header (at most 14 bytes).
+    header: Vec<u8>,
+    pending: Option<WsPendingFrame>,
     direction: &'static str,
     exchange_id: u64,
     max_payload: usize,
@@ -1566,7 +1653,8 @@ impl WsFrameParser {
         seq: Arc<AtomicU64>,
     ) -> Self {
         Self {
-            buf: Vec::new(),
+            header: Vec::with_capacity(14),
+            pending: None,
             direction,
             exchange_id,
             max_payload: max_payload.max(256),
@@ -1574,129 +1662,187 @@ impl WsFrameParser {
         }
     }
 
-    fn feed(&mut self, data: &[u8], store: &CaptureStore) {
-        if data.is_empty() {
-            return;
-        }
-        // Cap internal parser buffer so malformed/huge frames can't OOM the proxy.
-        let cap = self.max_payload.saturating_add(64 * 1024);
-        if self.buf.len().saturating_add(data.len()) > cap {
-            self.buf.clear();
-            return;
-        }
-        self.buf.extend_from_slice(data);
+    /// Length of the frame header once its first two bytes are known.
+    fn header_len(b1: u8) -> usize {
+        let ext = match b1 & 0x7f {
+            126 => 2,
+            127 => 8,
+            _ => 0,
+        };
+        2 + ext + if b1 & 0x80 != 0 { 4 } else { 0 }
+    }
 
-        loop {
-            if self.buf.len() < 2 {
-                break;
+    fn feed(&mut self, mut data: &[u8], store: &CaptureStore) {
+        while !data.is_empty() || self.pending.as_ref().is_some_and(|f| f.payload_len == 0) {
+            if let Some(frame) = &mut self.pending {
+                let remaining = frame.payload_len - frame.received;
+                let take = usize::try_from(remaining).unwrap_or(usize::MAX).min(data.len());
+                let keep = self.max_payload.saturating_sub(frame.stored.len()).min(take);
+                frame.stored.extend_from_slice(&data[..keep]);
+                frame.received += take as u64;
+                data = &data[take..];
+                if frame.received == frame.payload_len {
+                    let frame = self.pending.take().expect("pending frame");
+                    self.emit(frame, store);
+                }
+                continue;
             }
-            let b0 = self.buf[0];
-            let b1 = self.buf[1];
-            let fin = (b0 & 0x80) != 0;
-            let opcode = b0 & 0x0f;
-            let masked = (b1 & 0x80) != 0;
+
+            // Accumulate the header: 2 bytes first, then whatever they announce.
+            let want = if self.header.len() < 2 {
+                2
+            } else {
+                Self::header_len(self.header[1])
+            };
+            let take = (want - self.header.len()).min(data.len());
+            self.header.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            if self.header.len() < 2 || self.header.len() < Self::header_len(self.header[1]) {
+                continue;
+            }
+
+            let b0 = self.header[0];
+            let b1 = self.header[1];
             let mut pos = 2usize;
-            let len7 = (b1 & 0x7f) as u64;
-            let payload_len: usize = if len7 <= 125 {
-                len7 as usize
-            } else if len7 == 126 {
-                if self.buf.len() < pos + 2 {
-                    break;
+            let payload_len = match b1 & 0x7f {
+                126 => {
+                    pos += 2;
+                    u64::from(u16::from_be_bytes([self.header[2], self.header[3]]))
                 }
-                let n = u16::from_be_bytes([self.buf[pos], self.buf[pos + 1]]) as usize;
-                pos += 2;
-                n
-            } else {
-                if self.buf.len() < pos + 8 {
-                    break;
+                127 => {
+                    pos += 8;
+                    let mut raw = [0u8; 8];
+                    raw.copy_from_slice(&self.header[2..10]);
+                    u64::from_be_bytes(raw)
                 }
-                let n = u64::from_be_bytes([
-                    self.buf[pos],
-                    self.buf[pos + 1],
-                    self.buf[pos + 2],
-                    self.buf[pos + 3],
-                    self.buf[pos + 4],
-                    self.buf[pos + 5],
-                    self.buf[pos + 6],
-                    self.buf[pos + 7],
-                ]);
-                pos += 8;
-                usize::try_from(n).unwrap_or(usize::MAX)
+                len7 => u64::from(len7),
             };
-
-            let mask_key = if masked {
-                if self.buf.len() < pos + 4 {
-                    break;
-                }
-                let k = [
-                    self.buf[pos],
-                    self.buf[pos + 1],
-                    self.buf[pos + 2],
-                    self.buf[pos + 3],
-                ];
-                pos += 4;
-                Some(k)
-            } else {
-                None
-            };
-
-            let Some(frame_end) = pos.checked_add(payload_len) else {
-                self.buf.clear();
-                break;
-            };
-            if payload_len > self.max_payload.saturating_add(32 * 1024) {
-                // Skip oversized frame rather than buffering unboundedly.
-                self.buf.clear();
-                break;
-            }
-            if self.buf.len() < frame_end {
-                break;
-            }
-
-            let raw_payload = &self.buf[pos..frame_end];
-            let stored_len = raw_payload.len().min(self.max_payload);
-            let mut unmasked = raw_payload[..stored_len].to_vec();
-            if let Some(mask) = mask_key {
-                for (i, byte) in unmasked.iter_mut().enumerate() {
-                    *byte ^= mask[i & 3];
-                }
-            }
-
-            let op_name = ws_opcode_name(opcode);
-            let text_preview = if matches!(opcode, 0x1 | 0x8) {
-                if opcode == 0x8 && unmasked.len() >= 2 {
-                    let code = u16::from_be_bytes([unmasked[0], unmasked[1]]);
-                    let reason = std::str::from_utf8(&unmasked[2..]).unwrap_or("");
-                    Some(if reason.is_empty() {
-                        format!("close({code})")
-                    } else {
-                        format!("close({code}): {reason}")
-                    })
-                } else {
-                    payload_text_preview(&unmasked, 256)
-                }
-            } else {
-                payload_text_preview(&unmasked, 128)
-            };
-
-            let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-            let frame = CapturedFrame {
-                exchange_id: self.exchange_id,
-                seq,
-                direction: self.direction.to_owned(),
-                timestamp_ms: now_epoch_ms(),
-                protocol_tag: "websocket".to_owned(),
-                opcode: Some(op_name.to_owned()),
-                fin: Some(fin),
-                summary: format!("WS {op_name} ({payload_len} B)"),
-                length: payload_len,
-                payload_base64: base64::engine::general_purpose::STANDARD.encode(&unmasked),
-                text_preview,
-            };
-            store.record_frame(self.exchange_id, frame);
-            self.buf.drain(..frame_end);
+            let mask = (b1 & 0x80 != 0).then(|| {
+                [
+                    self.header[pos],
+                    self.header[pos + 1],
+                    self.header[pos + 2],
+                    self.header[pos + 3],
+                ]
+            });
+            self.header.clear();
+            self.pending = Some(WsPendingFrame {
+                fin: b0 & 0x80 != 0,
+                opcode: b0 & 0x0f,
+                mask,
+                payload_len,
+                received: 0,
+                stored: Vec::new(),
+            });
         }
     }
+
+    fn emit(&self, frame: WsPendingFrame, store: &CaptureStore) {
+        if !store.is_enabled() {
+            return;
+        }
+        let WsPendingFrame {
+            fin,
+            opcode,
+            mask,
+            payload_len,
+            stored: mut unmasked,
+            ..
+        } = frame;
+        if let Some(mask) = mask {
+            for (i, byte) in unmasked.iter_mut().enumerate() {
+                *byte ^= mask[i & 3];
+            }
+        }
+
+        let op_name = ws_opcode_name(opcode);
+        let text_preview = if matches!(opcode, 0x1 | 0x8) {
+            if opcode == 0x8 && unmasked.len() >= 2 {
+                let code = u16::from_be_bytes([unmasked[0], unmasked[1]]);
+                let reason = std::str::from_utf8(&unmasked[2..]).unwrap_or("");
+                Some(if reason.is_empty() {
+                    format!("close({code})")
+                } else {
+                    format!("close({code}): {reason}")
+                })
+            } else {
+                payload_text_preview(&unmasked, 256)
+            }
+        } else {
+            payload_text_preview(&unmasked, 128)
+        };
+
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let frame = CapturedFrame {
+            exchange_id: self.exchange_id,
+            seq,
+            direction: self.direction.to_owned(),
+            timestamp_ms: now_epoch_ms(),
+            protocol_tag: "websocket".to_owned(),
+            opcode: Some(op_name.to_owned()),
+            fin: Some(fin),
+            summary: format!("WS {op_name} ({payload_len} B)"),
+            length: usize::try_from(payload_len).unwrap_or(usize::MAX),
+            payload_base64: base64::engine::general_purpose::STANDARD.encode(&unmasked),
+            text_preview,
+        };
+        store.record_frame(self.exchange_id, frame);
+    }
+}
+
+/// Relays both directions until each side has finished. Once one direction
+/// ends (EOF or error) the other gets `grace` to finish, so a peer that never
+/// answers a half-close cannot pin the task and both sockets forever. Idle
+/// connections are left alone: upgraded streams may be quiet for hours.
+/// Returns the bytes relayed as `(client -> upstream, upstream -> client)`.
+async fn relay_upgraded<C, U>(
+    client: C,
+    upstream: U,
+    mut on_c2s: impl FnMut(&[u8]),
+    mut on_s2c: impl FnMut(&[u8]),
+    grace: Duration,
+) -> (usize, usize)
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    async fn pump<R, W>(mut reader: R, mut writer: W, total: &AtomicUsize, on_data: &mut impl FnMut(&[u8]))
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let mut buf = [0u8; 16 * 1024];
+        while let Ok(n) = reader.read(&mut buf).await {
+            if n == 0 || writer.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+            total.fetch_add(n, Ordering::Relaxed);
+            on_data(&buf[..n]);
+        }
+        let _ = writer.shutdown().await;
+    }
+
+    let (cr, cw) = tokio::io::split(client);
+    let (ur, uw) = tokio::io::split(upstream);
+    let c2s_total = AtomicUsize::new(0);
+    let s2c_total = AtomicUsize::new(0);
+    {
+        let c2s = pump(cr, uw, &c2s_total, &mut on_c2s);
+        let s2c = pump(ur, cw, &s2c_total, &mut on_s2c);
+        tokio::pin!(c2s, s2c);
+        tokio::select! {
+            () = &mut c2s => {
+                let _ = timeout(grace, &mut s2c).await;
+            }
+            () = &mut s2c => {
+                let _ = timeout(grace, &mut c2s).await;
+            }
+        }
+    }
+    (
+        c2s_total.load(Ordering::Relaxed),
+        s2c_total.load(Ordering::Relaxed),
+    )
 }
 
 async fn relay_websocket_captured<C, U>(
@@ -1712,59 +1858,23 @@ where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     U: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (cr, mut cw) = tokio::io::split(client_inner);
-    let (ur, mut uw) = tokio::io::split(up_inner);
-    let mut cr = PrefixedStream::new(cr, client_buf);
-    let mut ur = PrefixedStream::new(ur, up_buf);
-
     let seq = Arc::new(AtomicU64::new(0));
     let max_payload = runtime.capture().max_capture_body();
+    let mut c2s_parser = WsFrameParser::new("c2s", exchange_id, max_payload, Arc::clone(&seq));
+    let mut s2c_parser = WsFrameParser::new("s2c", exchange_id, max_payload, seq);
+    let capture = runtime.capture();
 
-    let runtime_c2s = Arc::clone(&runtime);
-    let seq_c2s = Arc::clone(&seq);
-    let c2s = async move {
-        let mut parser = WsFrameParser::new("c2s", exchange_id, max_payload, seq_c2s);
-        let mut buf = [0u8; 16 * 1024];
-        let mut total = 0usize;
-        while let Ok(n) = cr.read(&mut buf).await {
-            if n == 0 {
-                break;
-            }
-            total = total.saturating_add(n);
-            if uw.write_all(&buf[..n]).await.is_err() {
-                break;
-            }
-            if runtime_c2s.capture().is_enabled() {
-                parser.feed(&buf[..n], runtime_c2s.capture());
-            }
-        }
-        let _ = uw.shutdown().await;
-        total
-    };
-
-    let runtime_s2c = Arc::clone(&runtime);
-    let seq_s2c = Arc::clone(&seq);
-    let s2c = async move {
-        let mut parser = WsFrameParser::new("s2c", exchange_id, max_payload, seq_s2c);
-        let mut buf = [0u8; 16 * 1024];
-        let mut total = 0usize;
-        while let Ok(n) = ur.read(&mut buf).await {
-            if n == 0 {
-                break;
-            }
-            total = total.saturating_add(n);
-            if cw.write_all(&buf[..n]).await.is_err() {
-                break;
-            }
-            if runtime_s2c.capture().is_enabled() {
-                parser.feed(&buf[..n], runtime_s2c.capture());
-            }
-        }
-        let _ = cw.shutdown().await;
-        total
-    };
-
-    let (c2s_bytes, s2c_bytes) = tokio::join!(c2s, s2c);
+    // Both parsers see every byte, including what was read ahead with the
+    // upgrade request/response, and keep parsing while capture is toggled off
+    // so they are still aligned when it is turned back on.
+    let (c2s_bytes, s2c_bytes) = relay_upgraded(
+        PrefixedStream::new(client_inner, client_buf),
+        PrefixedStream::new(up_inner, up_buf),
+        |data| c2s_parser.feed(data, capture),
+        |data| s2c_parser.feed(data, capture),
+        UPGRADED_HALF_CLOSE_GRACE,
+    )
+    .await;
     runtime.capture().update_exchange(
         exchange_id,
         started.elapsed().as_millis() as u64,
@@ -3537,6 +3647,246 @@ mod tests {
             .expect("stalled upstream must time out promptly")
             .unwrap();
         assert!(res.is_err(), "stalled upstream must return timeout error");
+    }
+
+    fn ws_frame(opcode: u8, payload: &[u8], masked: bool) -> Vec<u8> {
+        let mut out = vec![0x80 | opcode];
+        let mask_bit = if masked { 0x80 } else { 0 };
+        match payload.len() {
+            n if n <= 125 => out.push(mask_bit | n as u8),
+            n if n <= u16::MAX as usize => {
+                out.push(mask_bit | 126);
+                out.extend_from_slice(&(n as u16).to_be_bytes());
+            }
+            n => {
+                out.push(mask_bit | 127);
+                out.extend_from_slice(&(n as u64).to_be_bytes());
+            }
+        }
+        if masked {
+            let mask = [1u8, 2, 3, 4];
+            out.extend_from_slice(&mask);
+            out.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i & 3]));
+        } else {
+            out.extend_from_slice(payload);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn response_body_rules_keep_upstream_from_using_undecodable_encodings() {
+        let mitm_cfg = MitmConfig {
+            enable: true,
+            rewrite_rules: vec!["http-response ^http://api\\.test/ false true".into()],
+            ..Default::default()
+        };
+        let runtime = test_runtime(mitm_cfg);
+        let (mut client_io, proxy_client_io) = duplex(16 * 1024);
+        let (proxy_up_io, mut up_io) = duplex(16 * 1024);
+        let proxy_task = tokio::spawn(async move {
+            run_http_loop_with_timeout(
+                proxy_client_io,
+                || async move { Ok(proxy_up_io) },
+                "http",
+                "api.test",
+                80,
+                false,
+                runtime,
+                Duration::from_secs(2),
+            )
+            .await
+        });
+        client_io
+            .write_all(b"GET /me HTTP/1.1\r\nHost: api.test\r\nAccept-Encoding: gzip, deflate, br, zstd\r\n\r\n")
+            .await
+            .unwrap();
+
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !seen.ends_with(b"\r\n\r\n") {
+            let n = up_io.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            seen.extend_from_slice(&buf[..n]);
+        }
+        let head = String::from_utf8(seen).unwrap();
+        assert!(head.contains("Accept-Encoding: gzip, deflate\r\n"), "{head}");
+
+        up_io
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"vip\":false}")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        client_io.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8(resp).unwrap();
+        assert!(text.ends_with("{\"vip\":true}"), "{text}");
+        proxy_task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn ws_parser_stays_aligned_after_oversized_frames() {
+        let store = CaptureStore::new(true, 10, 1024);
+        let id = record_exchange(
+            &store,
+            now_rfc3339(),
+            "ws",
+            "GET",
+            "http",
+            "ws.test",
+            "http://ws.test/",
+            101,
+            0,
+            false,
+            false,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            &[],
+            0,
+            &[],
+            0,
+            None,
+            None,
+            None,
+        );
+        let big = vec![b'a'; 1024 * 1024];
+        let mut stream = ws_frame(0x1, b"before", true);
+        stream.extend(ws_frame(0x2, &big, true));
+        stream.extend(ws_frame(0x1, b"", false));
+        stream.extend(ws_frame(0x1, b"after", true));
+
+        // Odd-sized pieces so headers and payloads straddle reads.
+        let mut parser = WsFrameParser::new("c2s", id, store.max_capture_body(), Arc::new(AtomicU64::new(0)));
+        for piece in stream.chunks(7919) {
+            parser.feed(piece, &store);
+        }
+
+        let frames = store.list_frames(id, 0, 10).unwrap().frames;
+        let seen: Vec<_> = frames
+            .iter()
+            .map(|f| (f.opcode.clone().unwrap(), f.length))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("text".to_owned(), 6),
+                ("binary".to_owned(), big.len()),
+                ("text".to_owned(), 0),
+                ("text".to_owned(), 5),
+            ]
+        );
+        assert_eq!(frames[0].text_preview.as_deref(), Some("before"));
+        assert_eq!(frames[3].text_preview.as_deref(), Some("after"));
+        // The oversized frame is recorded truncated, not buffered whole.
+        let stored = base64::engine::general_purpose::STANDARD
+            .decode(&frames[1].payload_base64)
+            .unwrap();
+        assert_eq!(stored, vec![b'a'; store.max_capture_body()]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upgraded_relay_closes_after_half_close_grace() {
+        let (client_io, proxy_client_io) = duplex(1024);
+        // The upstream never reads, writes or closes.
+        let (proxy_up_io, _up_io_held_open) = duplex(1024);
+        let relay = tokio::spawn(relay_upgraded(
+            proxy_client_io,
+            proxy_up_io,
+            |_| {},
+            |_| {},
+            Duration::from_secs(30),
+        ));
+        let (mut client_read, mut client_write) = tokio::io::split(client_io);
+        client_write.write_all(b"bye").await.unwrap();
+        client_write.shutdown().await.unwrap();
+
+        let totals = timeout(Duration::from_secs(60), relay)
+            .await
+            .expect("relay must end once the grace period is over")
+            .unwrap();
+        assert_eq!(totals, (3, 0));
+        let mut rest = Vec::new();
+        client_read.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty());
+    }
+
+    /// Long polling: the upstream answers long after the client idle timeout.
+    #[tokio::test(start_paused = true)]
+    async fn slow_response_head_and_idle_stream_outlive_client_idle_timeout() {
+        let runtime = test_runtime(MitmConfig::default());
+        let (mut client_io, proxy_client_io) = duplex(64 * 1024);
+        let (proxy_up_io, mut up_io) = duplex(64 * 1024);
+        let proxy_task = tokio::spawn(async move {
+            run_http_loop_with_timeout(
+                proxy_client_io,
+                || async move { Ok(proxy_up_io) },
+                "http",
+                "slow.test",
+                80,
+                false,
+                runtime,
+                HttpTimeouts::DEFAULT,
+            )
+            .await
+        });
+        client_io
+            .write_all(b"GET /events HTTP/1.1\r\nHost: slow.test\r\n\r\n")
+            .await
+            .unwrap();
+        let upstream = tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            let _ = up_io.read(&mut buf).await.unwrap();
+            tokio::time::sleep(HTTP_IDLE_TIMEOUT * 2).await;
+            up_io
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nfirst\n\r\n")
+                .await
+                .unwrap();
+            // A quiet SSE stream between two events.
+            tokio::time::sleep(HTTP_IDLE_TIMEOUT * 3).await;
+            up_io.write_all(b"7\r\nsecond\n\r\n0\r\n\r\n").await.unwrap();
+            up_io
+        });
+        let mut got = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !got.ends_with(b"0\r\n\r\n") {
+            let n = client_io.read(&mut buf).await.unwrap();
+            assert!(n > 0, "proxy closed early: {}", String::from_utf8_lossy(&got));
+            got.extend_from_slice(&buf[..n]);
+        }
+        let text = String::from_utf8(got).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200 OK"), "{text}");
+        assert!(text.contains("first\n") && text.contains("second\n"), "{text}");
+        drop(client_io);
+        drop(upstream.await.unwrap());
+        proxy_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_upstream_gets_gateway_timeout() {
+        let runtime = test_runtime(MitmConfig::default());
+        let (mut client_io, proxy_client_io) = duplex(64 * 1024);
+        let (proxy_up_io, _up_io_held_open) = duplex(64 * 1024);
+        let proxy_task = tokio::spawn(async move {
+            run_http_loop_with_timeout(
+                proxy_client_io,
+                || async move { Ok(proxy_up_io) },
+                "http",
+                "slow.test",
+                80,
+                false,
+                runtime,
+                HttpTimeouts::DEFAULT,
+            )
+            .await
+        });
+        client_io
+            .write_all(b"GET / HTTP/1.1\r\nHost: slow.test\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        client_io.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8(resp).unwrap();
+        assert!(text.starts_with("HTTP/1.1 504 Gateway Timeout"), "{text}");
+        assert!(proxy_task.await.unwrap().is_err());
     }
 
     #[test]

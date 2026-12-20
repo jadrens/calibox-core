@@ -17,6 +17,8 @@ mod macos;
 mod netlink;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod nft;
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+mod outbound;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod redirect;
 #[cfg(target_os = "linux")]
@@ -532,8 +534,11 @@ pub async fn prepare(
             "macOS utun started"
         );
         Ok(Box::pin(async move {
-            let _routes_guard = routes;
-            stack::run(&device, config, inbound, handler).await
+            let routes = routes;
+            tokio::select! {
+                result = stack::run(&device, config, inbound, handler) => result,
+                () = routes.follow_default_route() => unreachable!("follows until cancelled"),
+            }
         }))
     }
     #[cfg(target_os = "windows")]
@@ -548,8 +553,11 @@ pub async fn prepare(
             "Windows Wintun started"
         );
         Ok(Box::pin(async move {
-            let _routes_guard = routes;
-            stack::run(&device, config, inbound, handler).await
+            let routes = routes;
+            tokio::select! {
+                result = stack::run(&device, config, inbound, handler) => result,
+                () = routes.follow_default_route() => unreachable!("follows until cancelled"),
+            }
         }))
     }
     #[cfg(not(any(
