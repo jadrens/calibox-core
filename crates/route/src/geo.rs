@@ -237,6 +237,45 @@ impl Index {
     }
 }
 
+/// Which v2ray-style `.dat` file a payload is expected to be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GeoFileKind {
+    Ip,
+    Site,
+}
+
+/// Fully decode a `geoip.dat` / `geosite.dat` candidate without installing it.
+/// Rejects anything the router could not load later: non-protobuf payloads,
+/// truncated bodies, empty lists, and malformed groups.
+pub fn validate_geo_file(path: &Path, kind: GeoFileKind) -> Result<()> {
+    let index = Index::load(path)?;
+    ensure!(!index.0.is_empty(), "no geo groups in {}", path.display());
+    for (code, raw) in index.0 {
+        match kind {
+            GeoFileKind::Ip => {
+                for cidr in Country::decode(raw)
+                    .with_context(|| format!("GEOIP group {code}"))?
+                    .cidrs
+                {
+                    cidr.net().with_context(|| format!("GEOIP group {code}"))?;
+                }
+            }
+            GeoFileKind::Site => {
+                for domain in Site::decode(raw)
+                    .with_context(|| format!("GEOSITE group {code}"))?
+                    .domains
+                {
+                    ensure!(
+                        !domain.value.is_empty() && (0..=3).contains(&domain.kind),
+                        "invalid domain in GEOSITE group {code}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Message)]
 struct List {
     #[prost(bytes = "bytes", repeated, tag = "1")]
@@ -303,4 +342,55 @@ impl Domain {
 struct Attribute {
     #[prost(string, tag = "1")]
     key: String,
+}
+
+#[cfg(test)]
+mod validate_tests {
+    use super::*;
+
+    fn field(tag: u8, payload: &[u8]) -> Vec<u8> {
+        assert!(payload.len() < 128);
+        let mut out = vec![(tag << 3) | 2, payload.len() as u8];
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn geoip() -> Vec<u8> {
+        let mut cidr = field(1, &[10, 0, 0, 0]);
+        cidr.extend_from_slice(&[0x10, 8]);
+        let mut country = field(1, b"CN");
+        country.extend(field(2, &cidr));
+        field(1, &country)
+    }
+
+    fn geosite() -> Vec<u8> {
+        let mut domain = vec![0x08, 2];
+        domain.extend(field(2, b"example.com"));
+        let mut site = field(1, b"CN");
+        site.extend(field(2, &domain));
+        field(1, &site)
+    }
+
+    #[test]
+    fn accepts_valid_and_rejects_garbage_truncated_or_empty_geo_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("candidate.dat");
+        let check = |data: &[u8], kind| {
+            fs::write(&path, data).unwrap();
+            validate_geo_file(&path, kind)
+        };
+        check(&geoip(), GeoFileKind::Ip).unwrap();
+        check(&geosite(), GeoFileKind::Site).unwrap();
+
+        let html = b"<!DOCTYPE html><html><body>502 Bad Gateway</body></html>";
+        assert!(check(html, GeoFileKind::Ip).is_err());
+        assert!(check(html, GeoFileKind::Site).is_err());
+        assert!(check(b"", GeoFileKind::Ip).is_err());
+        let full = geoip();
+        assert!(check(&full[..full.len() - 3], GeoFileKind::Ip).is_err());
+        let full = geosite();
+        assert!(check(&full[..full.len() - 3], GeoFileKind::Site).is_err());
+        // A geoip payload must not pass as geosite with bogus domains, and vice versa.
+        assert!(check(&geosite(), GeoFileKind::Ip).is_err());
+    }
 }

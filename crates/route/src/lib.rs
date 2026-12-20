@@ -6,9 +6,11 @@ mod parser;
 mod ruleset;
 pub mod store;
 
+pub use geo::{GeoFileKind, validate_geo_file};
 pub use store::{
-    BOTTOM_SLOT, CreateRouteRule, DEFAULT_SLOT, DynamicRouteRule, RouteRulesView, RouteStore,
-    UpdateRouteRule, extract_slots, is_valid_slot_name, merge_route_rules, parse_slot_directive,
+    BOTTOM_SLOT, CreateRouteRule, DEFAULT_SLOT, DynamicRouteRule, InactiveRouteRule,
+    RouteRulesView, RouteStore, UpdateRouteRule, extract_slots, is_valid_slot_name,
+    merge_route_rules, orphaned_slot_rules, parse_slot_directive,
 };
 
 use std::borrow::Cow;

@@ -816,6 +816,23 @@ impl RuntimeConfigStore {
         Self::open(data_dir).map(Some)
     }
 
+    /// Opens `config.db` for startup. When no file exists yet and one cannot be created
+    /// (read-only or full data-dir) there are no saved overrides to lose, so this warns and
+    /// returns `None`; an existing file that cannot be read stays an error.
+    pub(crate) fn open_for_startup(data_dir: &Path) -> Result<Option<Self>> {
+        match Self::open(data_dir) {
+            Ok(store) => Ok(Some(store)),
+            Err(error) if data_dir.join("config.db").exists() => Err(error),
+            Err(error) => {
+                tracing::warn!(
+                    error = %format!("{error:#}"),
+                    "config.db cannot be created; runtime config changes will not be persisted"
+                );
+                Ok(None)
+            }
+        }
+    }
+
     /// Resolves whether runtime persistence is active, honoring any persisted
     /// `persist-runtime-config` toggle stored in `config.db` over `yaml_default`.
     pub(crate) fn effective_persist_enabled(
@@ -829,19 +846,6 @@ impl RuntimeConfigStore {
             return Ok(yaml_default);
         };
         Ok(store.load()?.persist_enabled.unwrap_or(yaml_default))
-    }
-
-    pub(crate) fn set_persist_enabled(&self, enabled: bool) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT OR REPLACE INTO runtime_config (key, value, updated_at) VALUES (?1, ?2, ?3)",
-            params![
-                "persist-runtime-config",
-                if enabled { "true" } else { "false" },
-                now_epoch()
-            ],
-        )?;
-        Ok(())
     }
 
     pub(crate) fn load(&self) -> Result<SavedRuntimeConfig> {
@@ -1713,7 +1717,10 @@ mod tests {
         );
 
         // Verify list_entries, subkey removal, clear_overrides, and persist_enabled flag.
-        store.set_persist_enabled(true)?;
+        store.save(&SavedRuntimeConfig {
+            persist_enabled: Some(true),
+            ..Default::default()
+        })?;
         assert!(RuntimeConfigStore::effective_persist_enabled(
             Some(dir.path()),
             false

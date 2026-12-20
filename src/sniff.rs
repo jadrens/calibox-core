@@ -351,8 +351,14 @@ struct UdpPending {
     deadline: Instant,
 }
 
+type EstablishFut = Pin<Box<dyn Future<Output = Result<Association>> + Send>>;
+
 enum UdpState {
     Pending(Box<UdpPending>),
+    /// The outbound is being established. The future lives in the state so that a dropped
+    /// `recv` (it must be cancellation safe) neither loses the buffered packets nor the
+    /// connection attempt: the next `recv` or `send` keeps polling it.
+    Establishing(EstablishFut),
     Established(Association),
     Failed,
 }
@@ -402,6 +408,32 @@ impl SniffingUdp {
         }
         Ok(session)
     }
+
+    fn start_establish(&mut self, sniffed: Option<SniffResult>) {
+        let prev = std::mem::replace(&mut self.state, UdpState::Failed);
+        let UdpState::Pending(pending) = prev else {
+            self.state = prev;
+            return;
+        };
+        self.state = UdpState::Establishing(Box::pin(Self::establish_and_flush(pending, sniffed)));
+    }
+
+    /// Drive a started establishment to completion. Cancellation safe.
+    async fn finish_establish(&mut self) -> Result<()> {
+        let UdpState::Establishing(fut) = &mut self.state else {
+            return Ok(());
+        };
+        match fut.as_mut().await {
+            Ok(session) => {
+                self.state = UdpState::Established(session);
+                Ok(())
+            }
+            Err(error) => {
+                self.state = UdpState::Failed;
+                Err(error)
+            }
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -414,6 +446,7 @@ impl Datagram for SniffingUdp {
     }
 
     async fn send(&mut self, packet: Vec<u8>) -> Result<()> {
+        self.finish_establish().await?;
         if let UdpState::Established(session) = &mut self.state {
             return session.send(packet).await;
         }
@@ -438,33 +471,23 @@ impl Datagram for SniffingUdp {
         let Some(sniffed) = done else {
             return Ok(());
         };
-        let prev = std::mem::replace(&mut self.state, UdpState::Failed);
-        let UdpState::Pending(pending) = prev else {
-            unreachable!();
-        };
-        let session = Self::establish_and_flush(pending, sniffed).await?;
-        self.state = UdpState::Established(session);
-        Ok(())
+        self.start_establish(sniffed);
+        self.finish_establish().await
     }
 
     async fn recv(&mut self) -> Result<Vec<u8>> {
-        match &mut self.state {
-            UdpState::Established(session) => session.recv().await,
+        match &self.state {
             UdpState::Pending(pending) if !pending.buffered.is_empty() => {
                 tokio::time::sleep_until(pending.deadline).await;
-                let prev = std::mem::replace(&mut self.state, UdpState::Failed);
-                let UdpState::Pending(pending) = prev else {
-                    unreachable!();
-                };
-                let session = Self::establish_and_flush(pending, None).await?;
-                self.state = UdpState::Established(session);
-                let UdpState::Established(session) = &mut self.state else {
-                    unreachable!();
-                };
-                session.recv().await
+                self.start_establish(None);
             }
-            UdpState::Pending(_) => std::future::pending().await,
-            UdpState::Failed => anyhow::bail!("UDP sniffed session failed"),
+            UdpState::Pending(_) => return std::future::pending().await,
+            _ => {}
+        }
+        self.finish_establish().await?;
+        match &mut self.state {
+            UdpState::Established(session) => session.recv().await,
+            _ => anyhow::bail!("UDP sniffed session failed"),
         }
     }
 }
@@ -515,6 +538,95 @@ route:
         let mut response = [0; 2];
         timeout(Duration::from_secs(2), stream.read_exact(&mut response)).await??;
         assert_eq!(&response, b"ok");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn udp_recv_cancelled_while_establishing_keeps_session_and_buffered_packets() -> Result<()>
+    {
+        use hickory_proto::{
+            op::{Message, MessageType},
+            rr::{RData, Record, rdata::A},
+        };
+        use tokio::net::UdpSocket;
+
+        // DNS answers slowly so the outbound establishment started by recv stays pending.
+        let dns = UdpSocket::bind("127.0.0.1:0").await?;
+        let dns_addr = dns.local_addr()?;
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, peer)) = dns.recv_from(&mut buf).await {
+                let Ok(query) = Message::from_vec(&buf[..n]) else {
+                    continue;
+                };
+                sleep(Duration::from_millis(300)).await;
+                let mut reply = Message::new();
+                reply
+                    .set_id(query.id())
+                    .set_message_type(MessageType::Response)
+                    .set_recursion_available(true);
+                for q in query.queries() {
+                    reply.add_query(q.clone());
+                    if q.query_type() == hickory_proto::rr::RecordType::A {
+                        reply.add_answer(Record::from_rdata(
+                            q.name().clone(),
+                            60,
+                            RData::A(A::new(127, 0, 0, 1)),
+                        ));
+                    }
+                }
+                let _ = dns.send_to(&reply.to_vec().unwrap(), peer).await;
+            }
+        });
+        let echo = UdpSocket::bind("127.0.0.1:0").await?;
+        let port = echo.local_addr()?.port();
+        let yaml = format!(
+            "inbounds: [{{name: local, type: socks5, listen: '127.0.0.1:1080'}}]
+dns: {{enable: true, ns: ['udp://{dns_addr}']}}
+sniffer: {{enable: true, timeout: 20, force-domain: ['slow.test'], sniff: {{quic: {{ports: [{port}]}}}}}}
+route:
+  - MATCH,DIRECT"
+        );
+        let cfg = Config::parse("test.yaml".as_ref(), &yaml)?;
+        let engine = Engine::build(&cfg, Arc::new(Native), true, None)?;
+        let flow = Flow {
+            inbound: "local".into(),
+            user: None,
+            source: "127.0.0.1:12345".parse()?,
+            host: "slow.test".into(),
+            port,
+        };
+        let dispatcher = engine.dispatcher();
+        let pre = dispatcher.prepare(&flow).await?;
+        let plan = dispatcher
+            .sniffer
+            .udp_plan(flow.source, None, "slow.test", port, false)
+            .expect("QUIC sniffing applies to this flow");
+        let mut udp = SniffingUdp::new(dispatcher, flow, pre, None, None, plan);
+        // One packet is buffered and sniffing still wants more when the timeout fires.
+        let UdpState::Pending(pending) = &mut udp.state else {
+            unreachable!();
+        };
+        pending.buffered.push(b"one".to_vec());
+        pending.deadline = Instant::now();
+
+        // The relay loop drops recv() as soon as another select! branch is ready.
+        assert!(
+            timeout(Duration::from_millis(60), udp.recv())
+                .await
+                .is_err()
+        );
+        assert!(matches!(udp.state, UdpState::Establishing(_)));
+
+        timeout(Duration::from_secs(5), udp.send(b"two".to_vec())).await??;
+        let mut buf = [0u8; 16];
+        let (n, peer) = timeout(Duration::from_secs(2), echo.recv_from(&mut buf)).await??;
+        assert_eq!(&buf[..n], b"one");
+        let (n, _) = timeout(Duration::from_secs(2), echo.recv_from(&mut buf)).await??;
+        assert_eq!(&buf[..n], b"two");
+        echo.send_to(b"pong", peer).await?;
+        let reply = timeout(Duration::from_secs(2), udp.recv()).await??;
+        assert_eq!(reply, b"pong");
         Ok(())
     }
 }

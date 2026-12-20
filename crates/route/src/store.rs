@@ -155,6 +155,26 @@ pub fn merge_route_rules(
     Ok(merged)
 }
 
+/// Enabled dynamic rules whose slot is not available in the static rules. `merge_route_rules`
+/// leaves them out of the merged table, so callers should surface them.
+pub fn orphaned_slot_rules<'a>(
+    static_rules: &[String],
+    dynamic_rules: &'a [DynamicRouteRule],
+) -> Result<Vec<&'a DynamicRouteRule>> {
+    let slots = extract_slots(static_rules)?;
+    Ok(dynamic_rules
+        .iter()
+        .filter(|rule| rule.enabled && !slots.contains(&rule.slot))
+        .collect())
+}
+
+/// A stored, enabled rule that is currently left out of the routing table.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct InactiveRouteRule {
+    pub id: i64,
+    pub reason: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DynamicRouteRule {
     pub id: i64,
@@ -189,6 +209,8 @@ pub struct UpdateRouteRule {
 pub struct RouteRulesView {
     pub slots: Vec<String>,
     pub rules: Vec<DynamicRouteRule>,
+    /// Enabled rules skipped by the running router (missing target, file, or slot).
+    pub inactive: Vec<InactiveRouteRule>,
 }
 
 pub struct RouteStore {
@@ -356,6 +378,27 @@ impl RouteStore {
             ],
         )?;
         Ok(Some(cur))
+    }
+
+    /// Write a rule back exactly as it was (same id), undoing an update or delete.
+    pub fn restore_rule(&self, rule: &DynamicRouteRule) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT OR REPLACE INTO route_rules
+                 (id, rule, enabled, priority, slot, note, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                rule.id,
+                rule.rule,
+                if rule.enabled { 1i64 } else { 0i64 },
+                rule.priority,
+                rule.slot,
+                rule.note,
+                rule.created_at,
+                rule.updated_at
+            ],
+        )?;
+        Ok(())
     }
 
     pub fn delete_rule(&self, id: i64) -> Result<bool> {
@@ -534,5 +577,60 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn dynamic(id: i64, slot: &str, enabled: bool) -> DynamicRouteRule {
+        DynamicRouteRule {
+            id,
+            rule: format!("DOMAIN,r{id}.test,DIRECT"),
+            enabled,
+            priority: 100,
+            slot: slot.into(),
+            note: None,
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    #[test]
+    fn orphaned_slot_rules_reports_enabled_rules_in_removed_slots() {
+        let static_rules: Vec<String> = vec!["SLOT,mid".into(), "MATCH,DIRECT".into()];
+        let rules = vec![
+            dynamic(1, "mid", true),
+            dynamic(2, "gone", true),
+            dynamic(3, "gone", false),
+            dynamic(4, "default", true),
+            dynamic(5, "bottom", true),
+        ];
+        let orphaned = orphaned_slot_rules(&static_rules, &rules).unwrap();
+        assert_eq!(orphaned.iter().map(|r| r.id).collect::<Vec<_>>(), vec![2]);
+        let merged = merge_route_rules(&static_rules, &rules).unwrap();
+        assert!(!merged.iter().any(|line| line.contains("r2.test")));
+    }
+
+    #[test]
+    fn restore_rule_undoes_update_and_delete_with_same_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RouteStore::open(dir.path()).unwrap();
+        let created = store
+            .create_rule(CreateRouteRule {
+                rule: "DOMAIN,a.test,DIRECT".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .update_rule(
+                created.id,
+                UpdateRouteRule {
+                    rule: Some("DOMAIN,b.test,REJECT".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store.restore_rule(&created).unwrap();
+        assert_eq!(store.get_rule(created.id).unwrap(), Some(created.clone()));
+        assert!(store.delete_rule(created.id).unwrap());
+        store.restore_rule(&created).unwrap();
+        assert_eq!(store.list_rules().unwrap(), vec![created]);
     }
 }

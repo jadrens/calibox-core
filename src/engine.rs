@@ -156,6 +156,7 @@ pub struct Engine {
     dns_enabled: bool,
     tun_dns_ips: HashSet<std::net::IpAddr>,
     router: parking_lot::RwLock<Arc<Router>>,
+    inactive_route_rules: parking_lot::Mutex<Vec<calibox_route::InactiveRouteRule>>,
     route_rules: Vec<String>,
     route_perf: calibox_route::RoutePerf,
     route_store: Option<Arc<calibox_route::RouteStore>>,
@@ -219,20 +220,42 @@ impl Engine {
         let select_store = if check {
             None
         } else {
-            let store = Arc::new(crate::state::SelectStore::open(data_dir)?);
-            groups.restore(store.load_group_selections()?);
-            Some(store)
+            // select.db only remembers choices; without it groups start from their defaults.
+            match crate::state::SelectStore::open(data_dir)
+                .and_then(|store| Ok((store.load_group_selections()?, store)))
+            {
+                Ok((selections, store)) => {
+                    groups.restore(selections);
+                    Some(Arc::new(store))
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "select.db unavailable; group and dialer selections will not be restored or saved"
+                    );
+                    None
+                }
+            }
         };
         let route_store = if check {
             None
         } else {
-            Some(Arc::new(calibox_route::RouteStore::open(data_dir)?))
+            match calibox_route::RouteStore::open(data_dir) {
+                Ok(store) => Some(Arc::new(store)),
+                // Existing rules are routing policy: refuse to run without them.
+                Err(error) if data_dir.join("route.db").exists() => return Err(error),
+                Err(error) => {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "route.db cannot be created; dynamic route rules are disabled"
+                    );
+                    None
+                }
+            }
         };
-        let merged_route_rules = if let Some(store) = &route_store {
-            let dynamic = store.list_rules()?;
-            calibox_route::merge_route_rules(&cfg.route, &dynamic)?
-        } else {
-            cfg.route.clone()
+        let dynamic_route_rules = match &route_store {
+            Some(store) => store.list_rules()?,
+            None => Vec::new(),
         };
         let perf = cfg.perf.resolve();
         let route_perf = calibox_route::RoutePerf {
@@ -249,10 +272,13 @@ impl Engine {
                 calibox_config::ResolvedDomainMatcher::Fast => calibox_route::DomainMatcher::Fast,
             },
         };
-        let router = Router::new_with_perf(&merged_route_rules, data_dir, route_perf)?;
-        for target in router.targets() {
-            groups.resolve(&target)?;
-        }
+        let (router, inactive_route_rules) = build_route_table(
+            &cfg.route,
+            &dynamic_route_rules,
+            data_dir,
+            route_perf,
+            &groups,
+        )?;
         let mut settings = cfg.dns.clone();
         if check {
             settings.cache.database = None;
@@ -512,9 +538,13 @@ impl Engine {
             )?
         };
         let (runtime_config_store, saved_runtime) = if !check && effective_persist_runtime {
-            let store = Arc::new(crate::state::RuntimeConfigStore::open(data_dir)?);
-            let saved = store.load()?;
-            (Some(store), saved)
+            match crate::state::RuntimeConfigStore::open_for_startup(data_dir)? {
+                Some(store) => {
+                    let saved = store.load()?;
+                    (Some(Arc::new(store)), saved)
+                }
+                None => (None, crate::state::SavedRuntimeConfig::default()),
+            }
         } else {
             (None, crate::state::SavedRuntimeConfig::default())
         };
@@ -540,23 +570,44 @@ impl Engine {
             if let Some(prev) = previous {
                 prev.flush_stats_sync();
             }
-            let store = Arc::new(crate::state::StatStore::open(data_dir)?);
-            let snap = store.load()?;
-            stats.merge_persisted(&snap);
-            for (name, up, down) in &snap.accounts {
-                if !reused_accounts.contains(name)
-                    && let Some(acc) = accounts.get(name)
-                {
-                    acc.restore_usage(*up, *down);
+            match crate::state::StatStore::open(data_dir)
+                .and_then(|store| Ok((store.load()?, store)))
+            {
+                Ok((snap, store)) => {
+                    stats.merge_persisted(&snap);
+                    for (name, up, down) in &snap.accounts {
+                        if !reused_accounts.contains(name)
+                            && let Some(acc) = accounts.get(name)
+                        {
+                            acc.restore_usage(*up, *down);
+                        }
+                    }
+                    (Some(Arc::new(store)), true)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "stat.db unavailable; traffic statistics are kept in memory only"
+                    );
+                    (None, false)
                 }
             }
-            (Some(store), true)
         } else {
             (None, false)
         };
         let history = if !check && cfg.config.save_test_history {
-            let store = Arc::new(crate::state::HistoryStore::open(data_dir)?);
-            crate::delay::History::with_store(store)?
+            match crate::state::HistoryStore::open(data_dir)
+                .and_then(|store| crate::delay::History::with_store(Arc::new(store)))
+            {
+                Ok(history) => history,
+                Err(error) => {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "history.db unavailable; delay test history is kept in memory only"
+                    );
+                    crate::delay::History::new()
+                }
+            }
         } else {
             crate::delay::History::new()
         };
@@ -572,6 +623,7 @@ impl Engine {
             dns_enabled: cfg.dns.enable,
             tun_dns_ips,
             router: parking_lot::RwLock::new(Arc::new(router)),
+            inactive_route_rules: parking_lot::Mutex::new(inactive_route_rules),
             route_rules: cfg.route.clone(),
             route_perf,
             route_store,
@@ -662,16 +714,172 @@ impl Engine {
         }
     }
     pub(crate) fn flush_stats_sync(&self) {
+        let _ = self.try_flush_stats();
+    }
+    /// Like `flush_stats_sync`, but reports whether the snapshot reached stat.db.
+    fn try_flush_stats(&self) -> Result<()> {
         if !self.stats.flags().persist {
-            return;
+            return Ok(());
         }
         let store = self.stat_store.lock().clone();
         if let Some(store) = store {
             let snap = self.stats.persisted_snapshot(&self.accounts);
-            if let Err(error) = store.save(&snap) {
+            store.save(&snap).inspect_err(|error| {
                 tracing::warn!(%error, "failed to flush traffic stats to stat.db");
+            })?;
+        }
+        Ok(())
+    }
+    /// Periodic flush: `last_flushed_seq` only advances once the data is on disk, so a
+    /// failed save is retried on the next round even without new traffic.
+    fn flush_stats_if_dirty(&self, last_flushed_seq: &mut u64) {
+        let seq = self.stats.dirty_seq();
+        if seq != *last_flushed_seq && self.try_flush_stats().is_ok() {
+            *last_flushed_seq = seq;
+        }
+    }
+    /// Apply the in-memory part of `PATCH /configs` on this generation.
+    ///
+    /// Every fallible storage step runs first and nothing in memory changes until all of
+    /// them succeeded, so a failed request leaves no half-applied state. With
+    /// `strict == false` storage failures are logged and the affected persistence switch
+    /// keeps its old value while the rest is still applied.
+    fn apply_config_switches(
+        &self,
+        next: Routing,
+        saved: &crate::state::SavedRuntimeConfig,
+        strict: bool,
+    ) -> Result<(), ControlError> {
+        let _persist = self.config_persist_lock.lock();
+        let mut clean_saved = saved.clone();
+        clean_saved.persist_enabled = None;
+
+        // Phase 1: storage. No engine state is modified here.
+        let prev_persist = self.persist_runtime_enabled.load(Ordering::Acquire);
+        let mut next_persist = saved.persist_enabled.unwrap_or(prev_persist);
+        let mut config_store = self.runtime_config_store.lock().clone();
+        let config_result = (|| -> Result<()> {
+            let mut write = crate::state::SavedRuntimeConfig::default();
+            match saved.persist_enabled {
+                Some(true) => {
+                    write = self.session_overrides.lock().clone();
+                    write.merge_from(&clean_saved);
+                    write.persist_enabled = Some(true);
+                }
+                Some(false) => write.persist_enabled = Some(false),
+                None if prev_persist && clean_saved.has_overrides() => {
+                    write = clean_saved.clone();
+                }
+                None => return Ok(()),
+            }
+            if config_store.is_none() {
+                config_store = if saved.persist_enabled == Some(false)
+                    && !self.yaml_persist_runtime_default
+                {
+                    crate::state::RuntimeConfigStore::open_if_exists(&self.data_dir)?.map(Arc::new)
+                } else {
+                    Some(Arc::new(crate::state::RuntimeConfigStore::open(
+                        &self.data_dir,
+                    )?))
+                };
+            }
+            match &config_store {
+                Some(store) => store.save(&write),
+                None => Ok(()),
+            }
+        })();
+        if let Err(error) = config_result {
+            tracing::warn!(error = %format!("{error:#}"), "failed to persist runtime config to config.db");
+            if strict {
+                return Err(ControlError::Internal);
+            }
+            next_persist = prev_persist;
+        }
+
+        let has_stats_patch = saved.stats_persist.is_some()
+            || saved.stats_users.is_some()
+            || saved.stats_connections.is_some()
+            || saved.stats_apps.is_some();
+        let prev_stats = self.stats.flags();
+        let mut next_stats = prev_stats;
+        let mut opened_stats = None;
+        if has_stats_patch {
+            if let Some(p) = saved.stats_persist {
+                next_stats.persist = p;
+            }
+            if let Some(u) = saved.stats_users {
+                next_stats.users = u;
+            }
+            if let Some(c) = saved.stats_connections {
+                next_stats.connections = c;
+            }
+            if let Some(a) = saved.stats_apps {
+                next_stats.apps = a;
+            }
+            if next_stats.persist && self.stat_store.lock().is_none() {
+                let opened = crate::state::StatStore::open(&self.data_dir).and_then(|store| {
+                    let snap = if self.stat_loaded.load(Ordering::Acquire) {
+                        None
+                    } else {
+                        Some(store.load()?)
+                    };
+                    Ok((Arc::new(store), snap))
+                });
+                match opened {
+                    Ok(opened) => opened_stats = Some(opened),
+                    Err(error) => {
+                        tracing::warn!(error = %format!("{error:#}"), "failed to open stat.db");
+                        if strict {
+                            return Err(ControlError::Internal);
+                        }
+                        next_stats.persist = prev_stats.persist;
+                    }
+                }
             }
         }
+
+        // Phase 2: commit. Nothing below can fail.
+        if saved.persist_enabled.is_some() {
+            self.persist_runtime_enabled
+                .store(next_persist, Ordering::Release);
+        }
+        if let Some(store) = config_store {
+            *self.runtime_config_store.lock() = Some(store);
+        }
+        if has_stats_patch {
+            if let Some((store, snap)) = opened_stats {
+                if let Some(snap) = snap
+                    && !self.stat_loaded.swap(true, Ordering::AcqRel)
+                {
+                    self.stats.merge_persisted(&snap);
+                    for (name, up, down) in &snap.accounts {
+                        if let Some(acc) = self.accounts.get(name) {
+                            acc.restore_usage(*up, *down);
+                        }
+                    }
+                }
+                *self.stat_store.lock() = Some(store);
+            } else if prev_stats.persist && !next_stats.persist {
+                self.flush_stats_sync();
+            }
+            self.stats.set_flags(next_stats);
+            if next_stats.users != prev_stats.users {
+                for acc in self.accounts.values() {
+                    acc.set_unlimited_enabled(next_stats.users);
+                }
+            }
+            if next_stats.persist {
+                self.flush_stats_sync();
+            }
+        }
+        self.routing.store(next);
+        if let Some(level) = saved.log_level {
+            calibox_webapi::monitor::set_log_level(level.as_str());
+        }
+        if clean_saved.has_overrides() {
+            self.session_overrides.lock().merge_from(&clean_saved);
+        }
+        Ok(())
     }
     pub(crate) fn save_fakeip_restart_snapshot(&self) {
         if let Some(pool) = &self.dns.pool
@@ -702,10 +910,14 @@ impl Engine {
             self.stats.tick_rate_step(&mut previous);
             ticks = ticks.wrapping_add(1);
             if ticks.is_multiple_of(15) && self.stats.flags().persist {
-                let seq = self.stats.dirty_seq();
-                if seq != last_flushed_seq {
-                    let engine = self.clone();
-                    let _ = tokio::task::spawn_blocking(move || engine.flush_stats_sync()).await;
+                let engine = self.clone();
+                let mut seq = last_flushed_seq;
+                if let Ok(seq) = tokio::task::spawn_blocking(move || {
+                    engine.flush_stats_if_dirty(&mut seq);
+                    seq
+                })
+                .await
+                {
                     last_flushed_seq = seq;
                 }
             }
@@ -888,17 +1100,19 @@ impl Engine {
                     .is_ok_and(|ip| self.tun_dns_ips.contains(&ip.to_canonical())))
     }
     pub(crate) fn reload_router(&self) -> Result<()> {
-        let merged_rules = if let Some(store) = &self.route_store {
-            let dynamic = store.list_rules()?;
-            calibox_route::merge_route_rules(&self.route_rules, &dynamic)?
-        } else {
-            self.route_rules.clone()
+        let dynamic = match &self.route_store {
+            Some(store) => store.list_rules()?,
+            None => Vec::new(),
         };
-        let router = Router::new_with_perf(&merged_rules, &self.data_dir, self.route_perf)?;
-        for target in router.targets() {
-            self.groups.resolve(&target)?;
-        }
+        let (router, inactive) = build_route_table(
+            &self.route_rules,
+            &dynamic,
+            &self.data_dir,
+            self.route_perf,
+            &self.groups,
+        )?;
         *self.router.write() = Arc::new(router);
+        *self.inactive_route_rules.lock() = inactive;
         Ok(())
     }
     fn selection_guard(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, ControlError> {
@@ -957,7 +1171,7 @@ impl Engine {
         }
         Ok(account)
     }
-    fn dispatcher(&self) -> Dispatcher {
+    pub(crate) fn dispatcher(&self) -> Dispatcher {
         Dispatcher {
             platform: self.platform.clone(),
             dns: self.dns.clone(),
@@ -2596,131 +2810,6 @@ impl Control for Engine {
             || saved.dns_patch.is_some()
             || saved.tun_patch.is_some();
 
-        let apply_in_memory_switches =
-            |target: &Engine, saved: &crate::state::SavedRuntimeConfig| -> Result<(), ControlError> {
-                let _persist = target.config_persist_lock.lock();
-                if let Some(persist_flag) = saved.persist_enabled {
-                    target
-                        .persist_runtime_enabled
-                        .store(persist_flag, Ordering::Release);
-                    if persist_flag {
-                        let cached_store = target.runtime_config_store.lock().clone();
-                        let store = match cached_store {
-                            Some(s) => s,
-                            None => {
-                                let opened = Arc::new(
-                                    crate::state::RuntimeConfigStore::open(&target.data_dir)
-                                        .map_err(|_| ControlError::Internal)?,
-                                );
-                                *target.runtime_config_store.lock() = Some(opened.clone());
-                                opened
-                            }
-                        };
-                        store
-                            .set_persist_enabled(true)
-                            .map_err(|_| ControlError::Internal)?;
-                        let snapshot = target.session_overrides.lock().clone();
-                        if snapshot.has_overrides() {
-                            store.save(&snapshot).map_err(|_| ControlError::Internal)?;
-                        }
-                    } else {
-                        let cached_store = target.runtime_config_store.lock().clone();
-                        let store = match cached_store {
-                            Some(s) => Some(s),
-                            None if target.yaml_persist_runtime_default => Some(Arc::new(
-                                crate::state::RuntimeConfigStore::open(&target.data_dir)
-                                    .map_err(|_| ControlError::Internal)?,
-                            )),
-                            None => crate::state::RuntimeConfigStore::open_if_exists(
-                                &target.data_dir,
-                            )
-                            .map_err(|_| ControlError::Internal)?
-                            .map(Arc::new),
-                        };
-                        if let Some(s) = store {
-                            s.set_persist_enabled(false)
-                                .map_err(|_| ControlError::Internal)?;
-                            *target.runtime_config_store.lock() = Some(s);
-                        }
-                    }
-                }
-
-                let has_stats_patch = saved.stats_persist.is_some()
-                    || saved.stats_users.is_some()
-                    || saved.stats_connections.is_some()
-                    || saved.stats_apps.is_some();
-                if has_stats_patch {
-                    let prev_stats = target.stats.flags();
-                    let mut next_stats = prev_stats;
-                    if let Some(p) = saved.stats_persist {
-                        next_stats.persist = p;
-                    }
-                    if let Some(u) = saved.stats_users {
-                        next_stats.users = u;
-                    }
-                    if let Some(c) = saved.stats_connections {
-                        next_stats.connections = c;
-                    }
-                    if let Some(a) = saved.stats_apps {
-                        next_stats.apps = a;
-                    }
-                    if next_stats.persist && target.stat_store.lock().is_none() {
-                        let store = Arc::new(
-                            crate::state::StatStore::open(&target.data_dir)
-                                .map_err(|_| ControlError::Internal)?,
-                        );
-                        if !target.stat_loaded.swap(true, Ordering::AcqRel) {
-                            let snap = store.load().map_err(|_| ControlError::Internal)?;
-                            target.stats.merge_persisted(&snap);
-                            for (name, up, down) in &snap.accounts {
-                                if let Some(acc) = target.accounts.get(name) {
-                                    acc.restore_usage(*up, *down);
-                                }
-                            }
-                        }
-                        *target.stat_store.lock() = Some(store);
-                    } else if prev_stats.persist && !next_stats.persist {
-                        target.flush_stats_sync();
-                    }
-                    target.stats.set_flags(next_stats);
-                    if next_stats.users != prev_stats.users {
-                        for acc in target.accounts.values() {
-                            acc.set_unlimited_enabled(next_stats.users);
-                        }
-                    }
-                    if next_stats.persist {
-                        target.flush_stats_sync();
-                    }
-                }
-                target.routing.store(next);
-                if let Some(level) = saved.log_level {
-                    calibox_webapi::monitor::set_log_level(level.as_str());
-                }
-                let mut clean_saved = saved.clone();
-                clean_saved.persist_enabled = None;
-                if clean_saved.has_overrides() {
-                    target.session_overrides.lock().merge_from(&clean_saved);
-                    if target.persist_runtime_enabled.load(Ordering::Acquire) {
-                        let cached_store = target.runtime_config_store.lock().clone();
-                        let store = match cached_store {
-                            Some(s) => s,
-                            None => {
-                                let opened = Arc::new(
-                                    crate::state::RuntimeConfigStore::open(&target.data_dir)
-                                        .map_err(|_| ControlError::Internal)?,
-                                );
-                                *target.runtime_config_store.lock() = Some(opened.clone());
-                                opened
-                            }
-                        };
-                        store
-                            .save(&clean_saved)
-                            .map_err(|_| ControlError::Internal)?;
-                    }
-                }
-                Ok(())
-            };
-
         if needs_generation_reload {
             let runtime = self.runtime.as_ref().ok_or(ControlError::Unsupported)?;
             if !host_vpn && let Some(wanted) = tun_wanted {
@@ -2733,7 +2822,9 @@ impl Control for Engine {
                 saved.tun_patch.as_ref(),
                 &guard,
             )?;
-            apply_in_memory_switches(&active, &saved)?;
+            // The generation is already switched: a storage failure here must not turn the
+            // request into an error that hides the applied TUN/DNS change.
+            active.apply_config_switches(next, &saved, false)?;
             if host_vpn && let Some(wanted) = tun_wanted {
                 active
                     .tun_enable_override
@@ -2743,7 +2834,7 @@ impl Control for Engine {
         }
 
         if saved != crate::state::SavedRuntimeConfig::default() {
-            apply_in_memory_switches(self, &saved)?;
+            self.apply_config_switches(next, &saved, true)?;
         }
 
         if let Some(wanted) = tun_wanted
@@ -2941,7 +3032,12 @@ impl Control for Engine {
             Some(store) => store.list_rules().map_err(|_| ControlError::Internal)?,
             None => Vec::new(),
         };
-        let view = calibox_route::RouteRulesView { slots, rules };
+        let inactive = self.inactive_route_rules.lock().clone();
+        let view = calibox_route::RouteRulesView {
+            slots,
+            rules,
+            inactive,
+        };
         serde_json::to_value(view).map_err(|_| ControlError::Internal)
     }
     fn create_route_rule(&self, body: Value) -> Result<Value, ControlError> {
@@ -3015,7 +3111,13 @@ impl Control for Engine {
             .update_rule(id, req)
             .map_err(|_| ControlError::Invalid)?
             .ok_or(ControlError::NotFound)?;
-        self.reload_router().map_err(|_| ControlError::Internal)?;
+        if let Err(error) = self.reload_router() {
+            tracing::error!(%error, id, "route reload failed after rule update; restoring previous rule");
+            if let Err(error) = store.restore_rule(&existing) {
+                tracing::error!(%error, id, "failed to restore route rule after reload failure");
+            }
+            return Err(ControlError::Internal);
+        }
         serde_json::to_value(updated).map_err(|_| ControlError::Internal)
     }
     fn delete_route_rule(&self, id: i64) -> Result<(), ControlError> {
@@ -3027,11 +3129,21 @@ impl Control for Engine {
         } else {
             None
         };
+        let existing = store
+            .get_rule(id)
+            .map_err(|_| ControlError::Internal)?
+            .ok_or(ControlError::NotFound)?;
         let deleted = store.delete_rule(id).map_err(|_| ControlError::Internal)?;
         if !deleted {
             return Err(ControlError::NotFound);
         }
-        self.reload_router().map_err(|_| ControlError::Internal)?;
+        if let Err(error) = self.reload_router() {
+            tracing::error!(%error, id, "route reload failed after rule delete; restoring rule");
+            if let Err(error) = store.restore_rule(&existing) {
+                tracing::error!(%error, id, "failed to restore route rule after reload failure");
+            }
+            return Err(ControlError::Internal);
+        }
         Ok(())
     }
     fn capture_status(&self) -> Result<Value, ControlError> {
@@ -3386,6 +3498,277 @@ fn parse_config_patch(
         }
     }
     Ok((next, saved, tun_wanted))
+}
+
+/// Compile the static rules merged with the stored dynamic rules.
+///
+/// Dynamic rules live in `route.db` and outlive the YAML they were validated against, so a
+/// stale one (renamed target, removed RULE-SET or geo file, removed slot) is left out with a
+/// warning instead of failing the build. Errors in the static rules still fail.
+fn build_route_table(
+    static_rules: &[String],
+    dynamic: &[calibox_route::DynamicRouteRule],
+    data_dir: &std::path::Path,
+    perf: calibox_route::RoutePerf,
+    groups: &Groups,
+) -> Result<(Router, Vec<calibox_route::InactiveRouteRule>)> {
+    let compile = |rules: &[String]| -> Result<Router> {
+        let router = Router::new_with_perf(rules, data_dir, perf)?;
+        for target in router.targets() {
+            groups.resolve(&target)?;
+        }
+        Ok(router)
+    };
+    let mut inactive = Vec::new();
+    for rule in calibox_route::orphaned_slot_rules(static_rules, dynamic)? {
+        tracing::warn!(
+            id = rule.id,
+            slot = %rule.slot,
+            rule = %rule.rule,
+            "dynamic route rule skipped: its slot is not declared in the static rules"
+        );
+        inactive.push(calibox_route::InactiveRouteRule {
+            id: rule.id,
+            reason: format!("slot {:?} is not declared in the static rules", rule.slot),
+        });
+    }
+    let merged = calibox_route::merge_route_rules(static_rules, dynamic)?;
+    let merged_error = match compile(&merged) {
+        Ok(router) => return Ok((router, inactive)),
+        Err(error) => error,
+    };
+    if !dynamic.iter().any(|rule| rule.enabled) {
+        return Err(merged_error);
+    }
+    // Report static errors with their own rule numbers, not merged positions.
+    compile(static_rules)?;
+    let mut usable = Vec::with_capacity(dynamic.len());
+    for rule in dynamic.iter().filter(|rule| rule.enabled) {
+        match compile(std::slice::from_ref(&rule.rule)) {
+            Ok(_) => usable.push(rule.clone()),
+            Err(error) => {
+                tracing::warn!(
+                    id = rule.id,
+                    rule = %rule.rule,
+                    error = %format!("{error:#}"),
+                    "dynamic route rule skipped: no longer valid for the current config"
+                );
+                if !inactive.iter().any(|item| item.id == rule.id) {
+                    inactive.push(calibox_route::InactiveRouteRule {
+                        id: rule.id,
+                        reason: format!("{error:#}"),
+                    });
+                }
+            }
+        }
+    }
+    let merged = calibox_route::merge_route_rules(static_rules, &usable)?;
+    let router = compile(&merged)
+        .with_context(|| format!("route rules merged with route.db ({merged_error:#})"))?;
+    Ok((router, inactive))
+}
+
+#[cfg(test)]
+mod happy_path_tests {
+    use super::*;
+    use crate::platform::Native;
+    use std::path::Path;
+
+    fn build(dir: &Path, extra: &str, route: &[&str]) -> Result<Engine> {
+        let mut yaml = format!(
+            "config:\n  data-dir: '{}'\n{extra}\ninbounds: [{{name: local, type: socks5, listen: '127.0.0.1:1080'}}]\ndns: {{enable: false}}\nroute:\n",
+            dir.display()
+        );
+        for rule in route {
+            yaml.push_str(&format!("  - '{rule}'\n"));
+        }
+        let cfg = Config::parse(&dir.join("test.yaml"), &yaml)?;
+        Engine::build(&cfg, Arc::new(Native), false, None)
+    }
+
+    const EXIT: &str = "outbounds: [{name: exit, type: socks5, server: 127.0.0.1, port: 1081}]";
+
+    fn inactive_ids(engine: &Engine) -> Vec<i64> {
+        let view = Control::route_rules(engine).unwrap();
+        view["inactive"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_i64().unwrap())
+            .collect()
+    }
+
+    fn payloads(engine: &Engine) -> Vec<String> {
+        engine
+            .router
+            .read()
+            .rules()
+            .map(|rule| format!("{},{},{}", rule.kind, rule.payload, rule.target))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn stale_dynamic_rules_are_skipped_instead_of_failing_the_build() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let route = ["SLOT,mid", "MATCH,DIRECT"];
+        let engine = build(dir.path(), EXIT, &route)?;
+        let stale_target =
+            Control::create_route_rule(&engine, json!({"rule": "DOMAIN,a.test,exit"})).unwrap();
+        let stale_slot = Control::create_route_rule(
+            &engine,
+            json!({"rule": "DOMAIN,b.test,REJECT", "slot": "mid"}),
+        )
+        .unwrap();
+        Control::create_route_rule(&engine, json!({"rule": "DOMAIN,keep.test,REJECT"})).unwrap();
+        assert!(inactive_ids(&engine).is_empty());
+        drop(engine);
+
+        // The YAML no longer has the outbound nor the slot: start anyway, keep the valid rule.
+        let engine = build(dir.path(), "", &["MATCH,DIRECT"])?;
+        assert_eq!(
+            payloads(&engine),
+            ["DOMAIN,keep.test,REJECT", "MATCH,,DIRECT"]
+        );
+        let mut inactive = inactive_ids(&engine);
+        inactive.sort_unstable();
+        assert_eq!(
+            inactive,
+            [
+                stale_target["id"].as_i64().unwrap(),
+                stale_slot["id"].as_i64().unwrap()
+            ]
+        );
+        engine.reload_router()?;
+        assert_eq!(inactive_ids(&engine).len(), 2);
+
+        // Errors in the static rules still fail, reported with their own rule number.
+        let error = build(dir.path(), "", &["DOMAIN,x.test,DIRECT", "MATCH,missing"])
+            .err()
+            .expect("static rule with unknown target must fail");
+        assert!(format!("{error:#}").contains("unknown target missing"), "{error:#}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rule_update_and_delete_roll_back_when_reload_fails() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let set = dir.path().join("myset.list");
+        std::fs::write(&set, "DOMAIN,set.test\n")?;
+        let engine = build(dir.path(), "", &["RULE-SET,myset,REJECT", "MATCH,DIRECT"])?;
+        let created =
+            Control::create_route_rule(&engine, json!({"rule": "DOMAIN,a.test,REJECT"})).unwrap();
+        let id = created["id"].as_i64().unwrap();
+        let store = engine.route_store.clone().unwrap();
+        let before = store.list_rules()?;
+
+        // A file the static rules need disappears: every reload now fails.
+        std::fs::remove_file(&set)?;
+        assert!(matches!(
+            Control::update_route_rule(&engine, id, json!({"rule": "DOMAIN,b.test,REJECT"})),
+            Err(ControlError::Internal)
+        ));
+        assert_eq!(store.list_rules()?, before);
+        assert!(matches!(
+            Control::delete_route_rule(&engine, id),
+            Err(ControlError::Internal)
+        ));
+        assert_eq!(store.list_rules()?, before);
+        assert!(payloads(&engine).contains(&"DOMAIN,a.test,REJECT".to_owned()));
+
+        std::fs::write(&set, "DOMAIN,set.test\n")?;
+        Control::update_route_rule(&engine, id, json!({"rule": "DOMAIN,b.test,REJECT"})).unwrap();
+        assert!(payloads(&engine).contains(&"DOMAIN,b.test,REJECT".to_owned()));
+        Control::delete_route_rule(&engine, id).unwrap();
+        assert!(store.list_rules()?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unusable_auxiliary_stores_do_not_block_startup() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        // A directory in place of each database makes SQLite fail to open it.
+        for name in ["select.db", "stat.db", "history.db"] {
+            std::fs::create_dir(dir.path().join(name))?;
+        }
+        let extra = "  enable-save-test-history: true\nstats: {persist: true}";
+        let engine = build(dir.path(), extra, &["MATCH,DIRECT"])?;
+        assert!(engine.stat_store.lock().is_none());
+        engine.flush_stats_sync();
+
+        // Stored route rules are policy: an existing route.db that cannot be read is fatal.
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir(dir.path().join("route.db"))?;
+        assert!(build(dir.path(), "", &["MATCH,DIRECT"]).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_stats_flush_is_retried() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let engine = build(dir.path(), "stats: {persist: true}", &["MATCH,DIRECT"])?;
+        let seq = engine.stats.dirty_seq();
+        let stale = seq.wrapping_sub(1);
+
+        let mut last = stale;
+        engine.flush_stats_if_dirty(&mut last);
+        assert_eq!(last, seq);
+
+        let conn = rusqlite::Connection::open(dir.path().join("stat.db"))?;
+        let tables: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for table in tables {
+            conn.execute_batch(&format!("DROP TABLE \"{table}\""))?;
+        }
+        drop(conn);
+        assert!(engine.try_flush_stats().is_err());
+        let mut last = stale;
+        engine.flush_stats_if_dirty(&mut last);
+        assert_eq!(last, stale, "a failed flush must stay pending");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn config_patch_is_all_or_nothing_when_persistence_fails() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let engine = build(dir.path(), "", &["MATCH,DIRECT"])?;
+        std::fs::create_dir(dir.path().join("config.db"))?;
+        std::fs::create_dir(dir.path().join("stat.db"))?;
+        let patch = json!({
+            "mode": "global",
+            "persist-runtime-config": true,
+            "stats": {"persist": true}
+        });
+        let (next, saved, _) = parse_config_patch(&patch, engine.routing.load()).unwrap();
+
+        assert!(matches!(
+            engine.apply_config_switches(next, &saved, true),
+            Err(ControlError::Internal)
+        ));
+        assert!(!engine.persist_runtime_enabled.load(Ordering::Acquire));
+        assert!(engine.routing.load().mode == Mode::Rule);
+        assert!(!engine.stats.flags().persist);
+        assert!(!engine.session_overrides.lock().has_overrides());
+
+        // After a generation switch the same failure only costs persistence.
+        engine.apply_config_switches(next, &saved, false).unwrap();
+        assert!(engine.routing.load().mode == Mode::Global);
+        assert!(!engine.persist_runtime_enabled.load(Ordering::Acquire));
+        assert!(!engine.stats.flags().persist);
+        assert!(engine.session_overrides.lock().has_overrides());
+
+        // With working storage everything is applied and saved.
+        let dir = tempfile::tempdir()?;
+        let engine = build(dir.path(), "", &["MATCH,DIRECT"])?;
+        engine.apply_config_switches(next, &saved, true).unwrap();
+        assert!(engine.persist_runtime_enabled.load(Ordering::Acquire));
+        assert!(engine.stats.flags().persist);
+        let stored = crate::state::RuntimeConfigStore::open(dir.path())?.load()?;
+        assert_eq!(stored.persist_enabled, Some(true));
+        assert_eq!(stored.mode, Some(Mode::Global));
+        Ok(())
+    }
 }
 
 #[cfg(test)]

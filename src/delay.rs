@@ -179,7 +179,9 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 }
 
 fn parse_response_headers(raw: &[u8]) -> Result<(StatusCode, bool)> {
-    let text = std::str::from_utf8(raw).context("HTTP response headers are not valid UTF-8")?;
+    // Header values may legally carry non-UTF-8 bytes (obs-text, e.g. a Latin-1 `Server`).
+    // Everything the probe interprets is ASCII, so decode lossily instead of failing.
+    let text = String::from_utf8_lossy(raw);
     let mut lines = text.split("\r\n");
     let status_line = lines
         .next()
@@ -623,6 +625,14 @@ mod tests {
         assert_eq!(
             parse_response_headers(b"HTTP/1.0 200 OK\r\nConnection: keep-alive").unwrap(),
             (StatusCode::OK, false)
+        );
+        // Latin-1 / obs-text header values are legal and must not fail the probe.
+        assert_eq!(
+            parse_response_headers(
+                b"HTTP/1.1 204 No Content\r\nServer: caf\xe9\r\nConnection: close"
+            )
+            .unwrap(),
+            (StatusCode::NO_CONTENT, true)
         );
         assert!(parse_response_headers(b"NOTHTTP 200 OK").is_err());
         assert!(parse_response_headers(b"HTTP/1.1 200 OK\r\nBad Header Without Colon").is_err());

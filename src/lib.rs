@@ -883,6 +883,11 @@ impl Runtime {
     ) -> Result<bool> {
         let resolver = self.current.read().upgrade().map(|engine| engine.dns.clone());
         let paths = self.paths.read().clone();
+        let geo_snapshot = if kind == "geo" {
+            Some(crate::upgrade::GeoSnapshot::take(&paths.data_dir)?)
+        } else {
+            None
+        };
         let changed = self
             .updates
             .apply_checked(
@@ -899,12 +904,24 @@ impl Runtime {
             None
         };
         if let Some(engine) = engine {
-            tokio::task::spawn_blocking(move || engine.reload_router())
+            let reloaded = tokio::task::spawn_blocking(move || engine.reload_router())
                 .await
-                .context("geo router reload task failed")?
-                .inspect_err(|error| {
-                    tracing::error!(%error, "failed to reload router after geo update");
-                })?;
+                .context("geo router reload task failed")
+                .and_then(|result| result);
+            if let Err(error) = reloaded {
+                tracing::error!(error = %format!("{error:#}"), "failed to reload router after geo update");
+                // Keep the files the running router was built from: the new ones would also
+                // fail the next start, and an "already up to date" retry would hide that.
+                if changed && let Some(snapshot) = geo_snapshot {
+                    match snapshot.restore() {
+                        Ok(()) => tracing::warn!("restored previous geo files"),
+                        Err(error) => {
+                            tracing::error!(%error, "failed to restore previous geo files");
+                        }
+                    }
+                }
+                return Err(error);
+            }
         }
         if changed {
             tracing::info!(kind, "update installed");
@@ -1264,7 +1281,10 @@ async fn run_with_cli_overrides(
         && effective_persist_runtime
         && let Some(data_dir) = cfg.config.data_dir.as_deref()
     {
-        let saved = crate::state::RuntimeConfigStore::open(data_dir)?.load()?;
+        let saved = match crate::state::RuntimeConfigStore::open_for_startup(data_dir)? {
+            Some(store) => store.load()?,
+            None => Default::default(),
+        };
         let base_dir = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())

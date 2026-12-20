@@ -2205,6 +2205,37 @@ fn convert_clash(clash: &Map<String, Value>, opts: &PrepareOptions) -> Result<Ma
         route.push(Value::String(format!("MATCH,{default_target}")));
     }
     ensure!(!route.is_empty(), "route rules required");
+    // The engine fails every connection that matches no rule, while Clash sends it out
+    // directly. Surviving rules without any MATCH (never written, or pruned because its
+    // target was dropped during conversion) must not turn into "imported but nothing works".
+    let has_match = route
+        .iter()
+        .filter_map(Value::as_str)
+        .any(|rule| rule.starts_with("MATCH,"));
+    if !has_match {
+        let pruned_match = clash
+            .get("rules")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|rule| {
+                rule.split(',')
+                    .next()
+                    .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("MATCH"))
+            });
+        let fallback = if pruned_match {
+            default_target.as_str()
+        } else {
+            "DIRECT"
+        };
+        tracing::warn!(
+            target = fallback,
+            pruned_match,
+            "converted rules have no MATCH; appending a fallback"
+        );
+        route.push(Value::String(format!("MATCH,{fallback}")));
+    }
 
     // 8. optional sniffer & stats
     if let Some(sniffer) = convert_sniffer(clash.get("sniffer")) {
@@ -4428,22 +4459,36 @@ impl YamlParser {
 
     fn parse_flow_from_current_line(&mut self) -> Result<Value> {
         let start_line = self.current_line_number();
-        let mut buf = String::new();
-        while let Some(line) = self.lines.get(self.pos) {
-            if !buf.is_empty() {
-                buf.push('\n');
+        let remaining = self.lines.len() - self.pos;
+        // A flow collection may span many lines (a whole config written as multi-line JSON).
+        // Re-parsing after every appended line is quadratic, so the window doubles instead:
+        // the parser reports how many lines the collection really used, and the total work
+        // stays linear in its size.
+        let mut take = 1usize;
+        loop {
+            let take_now = take.min(remaining);
+            let mut buf = String::new();
+            for (i, line) in self.lines[self.pos..self.pos + take_now].iter().enumerate() {
+                if i > 0 {
+                    buf.push('\n');
+                }
+                buf.push_str(&line.text);
             }
-            buf.push_str(&line.text);
-            self.pos += 1;
             let mut cursor = FlowCursor::new(&buf, start_line, &mut self.anchors);
-            if let Ok(val) = cursor.parse_flow_complete() {
-                return Ok(val);
-            }
-            if !cursor.incomplete {
-                return cursor.parse_flow_complete();
+            match cursor.parse_flow_leading() {
+                Ok((val, used_lines)) => {
+                    self.pos += used_lines;
+                    return Ok(val);
+                }
+                Err(_) if cursor.incomplete && take_now < remaining => {
+                    take = take_now.saturating_mul(2);
+                }
+                Err(_) if cursor.incomplete => {
+                    bail!("line {start_line}: unclosed flow collection")
+                }
+                Err(err) => return Err(err),
             }
         }
-        bail!("line {start_line}: unclosed flow collection");
     }
 }
 
@@ -4752,8 +4797,14 @@ struct FlowCursor<'a> {
     pos: usize,
     line_no: usize,
     anchors: &'a mut HashMap<String, Value>,
+    /// Set when parsing stopped because the input ended, i.e. more lines may complete it.
     incomplete: bool,
+    depth: usize,
 }
+
+/// Nesting limit for flow collections. Profiles are untrusted input and the flow parser is
+/// recursive, so unbounded nesting would overflow the stack instead of returning an error.
+const MAX_FLOW_DEPTH: usize = 128;
 
 impl<'a> FlowCursor<'a> {
     fn new(src: &'a str, line_no: usize, anchors: &'a mut HashMap<String, Value>) -> Self {
@@ -4763,6 +4814,7 @@ impl<'a> FlowCursor<'a> {
             line_no,
             anchors,
             incomplete: false,
+            depth: 0,
         }
     }
 
@@ -4785,18 +4837,34 @@ impl<'a> FlowCursor<'a> {
         }
     }
 
-    fn parse_flow_complete(&mut self) -> Result<Value> {
+    /// Parse the flow value at the start of the input, which may be followed by further
+    /// lines that do not belong to it. Returns the value and the number of lines it spans.
+    fn parse_flow_leading(&mut self) -> Result<(Value, usize)> {
         let val = self.parse_value()?;
-        self.skip_ws_and_comments();
+        let line_rest = self.rest().split('\n').next().unwrap_or("");
+        let tail = line_rest.trim_start_matches([' ', '\t', '\r']);
         ensure!(
-            self.pos == self.src.len(),
+            tail.is_empty() || tail.starts_with('#'),
             "line {}: unexpected trailing characters in flow collection",
             self.line_no
         );
-        Ok(val)
+        let used_lines = self.src[..self.pos].matches('\n').count() + 1;
+        Ok((val, used_lines))
     }
 
     fn parse_value(&mut self) -> Result<Value> {
+        ensure!(
+            self.depth < MAX_FLOW_DEPTH,
+            "line {}: flow collection nested deeper than {MAX_FLOW_DEPTH} levels",
+            self.line_no
+        );
+        self.depth += 1;
+        let result = self.parse_value_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_value_inner(&mut self) -> Result<Value> {
         self.skip_ws_and_comments();
         let rest = self.rest();
         if rest.is_empty() {
@@ -6636,5 +6704,80 @@ rules:
             assert!(vpn_loaded.accounts.is_empty());
         }
         Ok(())
+    }
+
+    #[test]
+    fn clash_rules_always_end_with_a_match_fallback() {
+        let convert = |rules: &str| {
+            let clash = format!(
+                r#"
+proxies:
+  - {{ name: s5, type: socks5, server: 127.0.0.1, port: 1080 }}
+  - {{ name: tj, type: trojan, server: 127.0.0.1, port: 443, password: x }}
+proxy-groups:
+  - {{ name: Proxy, type: select, proxies: [s5] }}
+  - {{ name: Gone, type: select, proxies: [tj] }}
+rules:
+{rules}"#
+            );
+            let prepared =
+                prepare_profile(&clash, Path::new("cfg.yaml"), &PrepareOptions::default()).unwrap();
+            Config::parse(Path::new("cfg.yaml"), &prepared).unwrap().route
+        };
+        // MATCH pointing at a group pruned during conversion: fall back to the first group.
+        assert_eq!(
+            convert("  - DOMAIN,a.test,DIRECT\n  - MATCH,Gone\n"),
+            ["DOMAIN,a.test,DIRECT", "MATCH,Proxy"]
+        );
+        // No MATCH at all: Clash sends unmatched traffic out directly.
+        assert_eq!(
+            convert("  - DOMAIN,a.test,Proxy\n"),
+            ["DOMAIN,a.test,Proxy", "MATCH,DIRECT"]
+        );
+        // A surviving MATCH is left alone.
+        assert_eq!(
+            convert("  - DOMAIN,a.test,DIRECT\n  - MATCH,Proxy\n"),
+            ["DOMAIN,a.test,DIRECT", "MATCH,Proxy"]
+        );
+    }
+
+    #[test]
+    fn yaml_flow_nesting_is_bounded_instead_of_overflowing_the_stack() {
+        let ok = format!("a: {}1{}\n", "[".repeat(100), "]".repeat(100));
+        assert!(parse_yaml_document(&ok).is_ok());
+        for open in ["[", "{a: "] {
+            let deep = format!("a: {}\n", open.repeat(200_000));
+            let err = parse_yaml_document(&deep).unwrap_err().to_string();
+            assert!(err.contains("nested deeper"), "{err}");
+        }
+    }
+
+    #[test]
+    fn yaml_multiline_flow_collections_parse_in_linear_time() {
+        // Lines after a completed flow collection still belong to the block context.
+        let doc = "a: [1,\n  {x: 'q]', y: \"multi\n  line\"}, # note\n  3]   # done\nb: {k: v}\nc:\n  - [1, 2]\n  - z\n";
+        assert_eq!(
+            parse_yaml_document(doc).unwrap(),
+            json!({"a": [1, {"x": "q]", "y": "multi\nline"}, 3], "b": {"k": "v"}, "c": [[1, 2], "z"]})
+        );
+        assert!(parse_yaml_document("a: [1,\n  2\n").is_err());
+        assert!(parse_yaml_document("a: [1, 2] trailing\n").is_err());
+
+        // A whole profile as pretty-printed JSON is one flow map spanning every line.
+        let mut json_doc = String::from("{\n  \"proxies\": [\n");
+        let count = 20_000;
+        for i in 0..count {
+            json_doc.push_str(&format!(
+                "    {{\"name\": \"n{i}\", \"type\": \"socks5\", \"port\": {i}}}{}\n",
+                if i + 1 == count { "" } else { "," }
+            ));
+        }
+        json_doc.push_str("  ]\n}\n");
+        let started = std::time::Instant::now();
+        let parsed = parse_yaml_document(&json_doc).unwrap();
+        assert_eq!(parsed["proxies"].as_array().unwrap().len(), count);
+        assert_eq!(parsed["proxies"][count - 1]["name"], json!(format!("n{}", count - 1)));
+        // Quadratic re-parsing needs minutes here; linear parsing is far below a second.
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
     }
 }

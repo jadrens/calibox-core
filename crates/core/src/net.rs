@@ -329,8 +329,8 @@ pub fn mark_with_bind(socket: &impl std::os::fd::AsFd, bind: &BindOptions) -> io
     #[cfg(target_os = "macos")]
     {
         let sock = socket2::SockRef::from(socket);
-        if let Ok(domain) = sock.domain() {
-            if domain == socket2::Domain::IPV4 {
+        if let Ok(is_ipv4) = socket_is_ipv4(&sock) {
+            if is_ipv4 {
                 let idx = OUTBOUND_IFINDEX_V4.load(Ordering::Acquire);
                 if idx != 0 {
                     let rc = unsafe {
@@ -346,7 +346,7 @@ pub fn mark_with_bind(socket: &impl std::os::fd::AsFd, bind: &BindOptions) -> io
                         return Err(io::Error::last_os_error());
                     }
                 }
-            } else if domain == socket2::Domain::IPV6 {
+            } else if sock.local_addr().is_ok_and(|addr| addr.is_ipv6()) {
                 let idx = OUTBOUND_IFINDEX_V6.load(Ordering::Acquire);
                 if idx != 0 {
                     let rc = unsafe {
@@ -495,8 +495,7 @@ pub fn bind_interface(socket: &impl std::os::fd::AsFd, interface: &str) -> io::R
             ));
         }
         let sock = socket2::SockRef::from(socket);
-        let domain = sock.domain()?;
-        let (level, opt) = if domain == socket2::Domain::IPV4 {
+        let (level, opt) = if socket_is_ipv4(&sock)? {
             (libc::IPPROTO_IP, libc::IP_BOUND_IF)
         } else {
             (libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF)
@@ -958,9 +957,20 @@ async fn dial(target: impl ToSocketAddrs, tfo: bool, bind: &BindOptions) -> io::
     dial_sequential(&filtered, tfo, bind).await
 }
 
+/// socket2 has no `SockRef::domain` on macOS. getsockname reports the family even for an
+/// unbound socket.
+#[cfg(target_os = "macos")]
+fn socket_is_ipv4(sock: &socket2::SockRef<'_>) -> io::Result<bool> {
+    Ok(sock.local_addr()?.is_ipv4())
+}
+
 /// Best-effort SO_RCVBUF / SO_SNDBUF tuning for high-throughput UDP endpoints (e.g. QUIC/HY2).
+#[cfg(not(unix))]
+pub fn tune_udp_socket<S>(_socket: &S, _preferred: usize) {}
+
+/// Best-effort SO_RCVBUF / SO_SNDBUF tuning for high-throughput UDP endpoints (e.g. QUIC/HY2).
+#[cfg(unix)]
 pub fn tune_udp_socket(socket: &impl std::os::fd::AsFd, preferred: usize) {
-    #[cfg(unix)]
     {
         let sock = socket2::SockRef::from(socket);
         for &size in &[preferred, 4 * 1024 * 1024, 2 * 1024 * 1024] {
@@ -980,8 +990,6 @@ pub fn tune_udp_socket(socket: &impl std::os::fd::AsFd, preferred: usize) {
             }
         }
     }
-    #[cfg(not(unix))]
-    let _ = (socket, preferred);
 }
 
 /// Create and protect an egress socket before connect or the first send.

@@ -226,6 +226,18 @@ impl Upgrade for Updates {
             download(&client, geosite, MAX_GEO_BYTES, data_dir),
         )?;
 
+        // A 200 response is not proof of geo data (mirror error pages, truncated bodies).
+        // Decode both candidates before they can replace the installed files.
+        let (geoip_tmp, geosite_tmp) = tokio::task::spawn_blocking(move || {
+            calibox_route::validate_geo_file(geoip_tmp.path(), calibox_route::GeoFileKind::Ip)
+                .context("downloaded geoip.dat is not valid geo data")?;
+            calibox_route::validate_geo_file(geosite_tmp.path(), calibox_route::GeoFileKind::Site)
+                .context("downloaded geosite.dat is not valid geo data")?;
+            anyhow::Ok((geoip_tmp, geosite_tmp))
+        })
+        .await
+        .context("geo validation task failed")??;
+
         let geoip_dst = geo_destination(data_dir, "geoip.dat")?;
         let geosite_dst = geo_destination(data_dir, "geosite.dat")?;
         if files_identical(geoip_tmp.path(), &geoip_dst)
@@ -281,6 +293,64 @@ impl Upgrade for Updates {
         let staging_path = staging.keep();
         replace_dir_with_rollback(&parent, staging_path, &ui_dir)?;
         Ok(true)
+    }
+}
+
+/// The installed geo files as they were before an update, kept so the update can be undone
+/// when the router refuses to load the new data. Dropping removes the backups.
+pub(crate) struct GeoSnapshot {
+    // (installed path, backup of the previous content if there was one)
+    files: Vec<(PathBuf, Option<PathBuf>)>,
+}
+
+impl GeoSnapshot {
+    pub(crate) fn take(data_dir: &Path) -> Result<Self> {
+        fs::create_dir_all(data_dir)
+            .with_context(|| format!("create data_dir {}", data_dir.display()))?;
+        let mut snapshot = Self { files: Vec::new() };
+        for name in ["geoip.dat", "geosite.dat"] {
+            let dst = geo_destination(data_dir, name)?;
+            let backup = if dst.is_file() {
+                let bak = reserve_sibling_path(data_dir, ".geo-prev-")?;
+                // The update replaces by rename, so a hard link keeps the old content for free.
+                if fs::hard_link(&dst, &bak).is_err() {
+                    fs::copy(&dst, &bak).with_context(|| format!("backup {}", dst.display()))?;
+                }
+                Some(bak)
+            } else {
+                None
+            };
+            snapshot.files.push((dst, backup));
+        }
+        Ok(snapshot)
+    }
+
+    /// Put the previous files back, removing files that did not exist before.
+    pub(crate) fn restore(mut self) -> Result<()> {
+        let mut result = Ok(());
+        for (dst, backup) in self.files.drain(..) {
+            let step = match backup {
+                Some(bak) => fs::rename(&bak, &dst),
+                None => match fs::remove_file(&dst) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+                    _ => Ok(()),
+                },
+            };
+            if let Err(error) = step {
+                result = Err(anyhow!("restore {}: {error}", dst.display()));
+            }
+        }
+        result
+    }
+}
+
+impl Drop for GeoSnapshot {
+    fn drop(&mut self) {
+        for (_, backup) in &self.files {
+            if let Some(bak) = backup {
+                let _ = fs::remove_file(bak);
+            }
+        }
     }
 }
 
@@ -1161,10 +1231,131 @@ mod tests {
         assert!(!good_updates.apply_core_to(&target, None).await.unwrap());
     }
 
+    fn pb_field(tag: u8, payload: &[u8]) -> Vec<u8> {
+        assert!(payload.len() < 128);
+        let mut out = vec![(tag << 3) | 2, payload.len() as u8];
+        out.extend_from_slice(payload);
+        out
+    }
+
+    // GeoIPList { GeoIP { code: "CN", cidr: 10.0.0.0/8 } }
+    fn sample_geoip() -> Vec<u8> {
+        let mut cidr = pb_field(1, &[10, 0, 0, 0]);
+        cidr.extend_from_slice(&[0x10, 8]);
+        let mut country = pb_field(1, b"CN");
+        country.extend(pb_field(2, &cidr));
+        pb_field(1, &country)
+    }
+
+    // GeoSiteList { GeoSite { code: "CN", domain: suffix example.com } }
+    fn sample_geosite() -> Vec<u8> {
+        let mut domain = vec![0x08, 2];
+        domain.extend(pb_field(2, b"example.com"));
+        let mut site = pb_field(1, b"CN");
+        site.extend(pb_field(2, &domain));
+        pb_field(1, &site)
+    }
+
+    #[tokio::test]
+    async fn geo_upgrade_rejects_non_geo_payloads_and_keeps_installed_files() {
+        let mut routes = HashMap::new();
+        for (path, body) in [
+            ("/geoip.dat", sample_geoip()),
+            ("/geosite.dat", sample_geosite()),
+            (
+                "/error-page",
+                b"<!DOCTYPE html><html><body>mirror unavailable</body></html>".to_vec(),
+            ),
+            ("/truncated", {
+                let mut data = sample_geosite();
+                data.truncate(data.len() - 4);
+                data
+            }),
+        ] {
+            routes.insert(
+                path.into(),
+                MockResp {
+                    status: "200 OK",
+                    headers: vec![],
+                    body,
+                },
+            );
+        }
+        let base = spawn_server(routes).await;
+        let data_dir = tempfile::tempdir().unwrap();
+        fs::write(data_dir.path().join("geoip.dat"), b"old-ip").unwrap();
+        fs::write(data_dir.path().join("geosite.dat"), b"old-site").unwrap();
+
+        for (ip, site) in [
+            ("error-page", "geosite.dat"),
+            ("geoip.dat", "error-page"),
+            ("geoip.dat", "truncated"),
+        ] {
+            let updates = Updates {
+                geoip: Some(Artifact {
+                    url: format!("{base}/{ip}"),
+                    ..Default::default()
+                }),
+                geosite: Some(Artifact {
+                    url: format!("{base}/{site}"),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            // Every attempt must fail: a bad download may never turn into "up to date".
+            for _ in 0..2 {
+                assert!(
+                    updates
+                        .apply("geo", data_dir.path(), None, None)
+                        .await
+                        .is_err(),
+                    "{ip} + {site} must be rejected"
+                );
+            }
+            assert_eq!(
+                fs::read(data_dir.path().join("geoip.dat")).unwrap(),
+                b"old-ip"
+            );
+            assert_eq!(
+                fs::read(data_dir.path().join("geosite.dat")).unwrap(),
+                b"old-site"
+            );
+        }
+        // No temp or backup files are left behind.
+        assert_eq!(fs::read_dir(data_dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn geo_snapshot_restores_previous_files_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let ip = dir.path().join("GeoIP.dat");
+        let site = dir.path().join("geosite.dat");
+        fs::write(&ip, b"old-ip").unwrap();
+
+        // Restore: replaced file comes back, newly created file is removed.
+        let snapshot = GeoSnapshot::take(dir.path()).unwrap();
+        let staged = dir.path().join("staged");
+        fs::write(&staged, b"new-ip").unwrap();
+        fs::rename(&staged, &ip).unwrap();
+        fs::write(&site, b"new-site").unwrap();
+        snapshot.restore().unwrap();
+        assert_eq!(fs::read(&ip).unwrap(), b"old-ip");
+        assert!(!site.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        // Dropping without restore keeps the update and removes the backups.
+        let snapshot = GeoSnapshot::take(dir.path()).unwrap();
+        fs::write(&staged, b"new-ip").unwrap();
+        fs::rename(&staged, &ip).unwrap();
+        drop(snapshot);
+        assert_eq!(fs::read(&ip).unwrap(), b"new-ip");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
     #[tokio::test]
     async fn geo_upgrade_replaces_both_and_rolls_back_on_error() {
-        let ip_data = b"new-geoip-bytes".to_vec();
-        let site_data = b"new-geosite-bytes".to_vec();
+        let ip_data = sample_geoip();
+        let site_data = sample_geosite();
         let mut routes = HashMap::new();
         routes.insert(
             "/geoip.dat".into(),
