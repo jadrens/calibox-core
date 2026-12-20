@@ -220,6 +220,9 @@ pub struct AckOutcome {
     pub fec_recovered_bytes: u64,
     /// Packets physically received (count).
     pub physical_acked_packets: u64,
+    /// Largest wire size among the packets newly acknowledged as physically received
+    /// (PMTU blackhole detection: proof that packets of this size still get through).
+    pub max_acked_wire_bytes: usize,
     /// Packets recovered via FEC (count).
     pub fec_recovered_packets: u64,
     /// Packets newly declared lost (for ARQ retransmission & CC / optimizer loss signal).
@@ -478,6 +481,7 @@ impl ArqSender {
                         outcome.physical_acked_packets += 1;
                         self.total_phys_acked += 1;
                     }
+                    outcome.max_acked_wire_bytes = outcome.max_acked_wire_bytes.max(pkt.bytes);
 
                     // RFC 8985 RACK reordering detection: if a packet arrives physically
                     // out-of-order (`pn < prev_largest_phys`), learn its excess reordering

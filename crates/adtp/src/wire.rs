@@ -1196,6 +1196,12 @@ pub enum Frame {
         error_code: u64,
         reason: String,
     },
+    /// The sender no longer reads `stream_id`; the receiver must abort its send direction
+    /// and answer with `StreamReset` carrying the final size (`0x0D`).
+    StopSending {
+        stream_id: u64,
+        error_code: u64,
+    },
 
     // --- Retransmit Mode Exclusive (`cid & 1 == 1`) ---
     RetxAck {
@@ -1372,6 +1378,14 @@ impl Frame {
                 out.extend_from_slice(&seq.to_be_bytes());
                 out.push(*dial as u8);
             }
+            Frame::StopSending {
+                stream_id,
+                error_code,
+            } => {
+                out.push(0x0D);
+                encode_varint(*stream_id, out);
+                encode_varint(*error_code, out);
+            }
         }
     }
 
@@ -1514,6 +1528,14 @@ impl Frame {
                 let seq = read_u32(buf, pos)?;
                 let dial = read_u8(buf, pos)? as i8;
                 Ok(Frame::DialUpdate { seq, dial })
+            }
+            0x0D => {
+                let stream_id = read_varint_at(buf, pos)?;
+                let error_code = read_varint_at(buf, pos)?;
+                Ok(Frame::StopSending {
+                    stream_id,
+                    error_code,
+                })
             }
             other => Err(AdtpError::Wire(format!("unknown frame type 0x{other:02x}"))),
         }
@@ -1763,6 +1785,10 @@ mod tests {
                 payload: vec![9; 16],
             },
             Frame::DialUpdate { seq: 3, dial: -75 },
+            Frame::StopSending {
+                stream_id: 6,
+                error_code: 1,
+            },
         ];
         let mut buf = Vec::new();
         for f in &frames {

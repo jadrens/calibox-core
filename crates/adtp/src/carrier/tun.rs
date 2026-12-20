@@ -145,6 +145,50 @@ impl FakeTcpPeerState {
     }
 }
 
+/// Hard cap on tracked Fake-TCP peers per carrier.
+pub(crate) const MAX_FAKETCP_PEERS: usize = 1024;
+
+/// Decide whether a new Fake-TCP peer entry for `key` may be created, keeping the table at
+/// or below `max` entries. When full, entries idle past their timeout are pruned first; if
+/// that frees nothing, the stalest half-open (not `Established`) entry is evicted so a SYN
+/// flood cannot lock out new peers. Returns `false` when the table is full of live
+/// established peers, in which case the caller must drop the packet.
+pub(crate) fn admit_faketcp_peer<V>(
+    peers: &mut HashMap<SocketAddr, V>,
+    key: &SocketAddr,
+    max: usize,
+    now: Instant,
+    state_of: impl Fn(&V) -> &FakeTcpPeerState,
+) -> bool {
+    if peers.contains_key(key) || peers.len() < max {
+        return true;
+    }
+    peers.retain(|_, p| {
+        let st = state_of(p);
+        let max_idle = if st.phase == FakeTcpPhase::Established {
+            Duration::from_secs(600)
+        } else {
+            Duration::from_secs(30)
+        };
+        now.saturating_duration_since(st.last_activity) < max_idle
+    });
+    if peers.len() < max {
+        return true;
+    }
+    let stalest_half_open = peers
+        .iter()
+        .filter(|(_, p)| state_of(p).phase != FakeTcpPhase::Established)
+        .min_by_key(|(_, p)| state_of(p).last_activity)
+        .map(|(addr, _)| *addr);
+    match stalest_half_open {
+        Some(addr) => {
+            peers.remove(&addr);
+            true
+        }
+        None => false,
+    }
+}
+
 struct TunPeerEntry {
     state: FakeTcpPeerState,
     pending_tx: VecDeque<Bytes>,
@@ -375,9 +419,119 @@ fn allocate_point_to_point_v4_subnet(seed: u16) -> (Ipv4Addr, Ipv4Addr, u8) {
     )
 }
 
+/// Write a sysctl and verify it took effect. Returns `false` (after a warning) when it did
+/// not, e.g. without `CAP_NET_ADMIN` or on a read-only `/proc/sys`, so a carrier that will
+/// not pass traffic is visible in the logs instead of failing silently.
 #[cfg(target_os = "linux")]
-fn write_sysctl_best_effort(path: &str, value: &str) {
-    let _ = std::fs::write(path, value);
+fn write_sysctl_checked(path: &str, value: &str) -> bool {
+    if let Err(e) = std::fs::write(path, value) {
+        tracing::warn!(path, value = value.trim(), error = %e, "failed to write sysctl");
+        return false;
+    }
+    match std::fs::read_to_string(path) {
+        Ok(cur) if cur.trim() == value.trim() => true,
+        Ok(cur) => {
+            tracing::warn!(
+                path,
+                wanted = value.trim(),
+                actual = cur.trim(),
+                "sysctl write did not take effect"
+            );
+            false
+        }
+        Err(e) => {
+            tracing::warn!(path, error = %e, "failed to verify sysctl");
+            false
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct SysctlOverride {
+    original: String,
+    ours: String,
+    holders: usize,
+}
+
+/// Host-global sysctls changed by live TUN carriers in this process, reference counted so
+/// the original value is restored when the last carrier that needed the change goes away.
+#[cfg(target_os = "linux")]
+static GLOBAL_SYSCTL_OVERRIDES: Mutex<Option<HashMap<String, SysctlOverride>>> = Mutex::new(None);
+
+/// Holds this carrier's share of the host-global sysctl overrides; restores them on drop.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct GlobalSysctlGuard {
+    paths: Vec<String>,
+}
+
+#[cfg(target_os = "linux")]
+impl GlobalSysctlGuard {
+    /// Set a host-global sysctl to `value`, remembering the previous value for restore.
+    /// Values that already match and were not set by us are left alone (and never restored).
+    fn set(&mut self, path: &str, value: &str) -> bool {
+        let mut reg = GLOBAL_SYSCTL_OVERRIDES.lock().unwrap();
+        let reg = reg.get_or_insert_with(HashMap::new);
+        if let Some(ov) = reg.get_mut(path) {
+            ov.holders += 1;
+            self.paths.push(path.to_string());
+            return true;
+        }
+        let original = match std::fs::read_to_string(path) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(path, error = %e, "failed to read sysctl");
+                return false;
+            }
+        };
+        if original.trim() == value.trim() {
+            return true;
+        }
+        if !write_sysctl_checked(path, value) {
+            return false;
+        }
+        reg.insert(
+            path.to_string(),
+            SysctlOverride {
+                original,
+                ours: value.to_string(),
+                holders: 1,
+            },
+        );
+        self.paths.push(path.to_string());
+        true
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for GlobalSysctlGuard {
+    fn drop(&mut self) {
+        let Ok(mut reg) = GLOBAL_SYSCTL_OVERRIDES.lock() else {
+            return;
+        };
+        let Some(reg) = reg.as_mut() else {
+            return;
+        };
+        for path in self.paths.drain(..) {
+            let Some(ov) = reg.get_mut(&path) else {
+                continue;
+            };
+            ov.holders = ov.holders.saturating_sub(1);
+            if ov.holders > 0 {
+                continue;
+            }
+            let ov = reg.remove(&path).unwrap();
+            // Only undo our own value: if something else changed it since, leave it alone.
+            match std::fs::read_to_string(&path) {
+                Ok(cur) if cur.trim() == ov.ours.trim() => {
+                    if let Err(e) = std::fs::write(&path, &ov.original) {
+                        tracing::warn!(path, error = %e, "failed to restore sysctl");
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// TUN-based Fake-TCP `PacketCarrier`.
@@ -395,6 +549,8 @@ pub struct TunCarrier {
     dev: tun_rs::AsyncDevice,
     #[cfg(target_os = "linux")]
     _nft_guard: Option<TunNftGuard>,
+    #[cfg(target_os = "linux")]
+    _sysctl_guard: GlobalSysctlGuard,
 }
 
 impl TunCarrier {
@@ -478,19 +634,22 @@ impl TunCarrier {
 
             // Enable IPv4 forwarding, disable strict rp_filter on the dedicated TUN & all (loose mode 2),
             // and allow liberal conntrack window checks under heavy cross-border packet reordering.
-            write_sysctl_best_effort("/proc/sys/net/ipv4/ip_forward", "1\n");
-            write_sysctl_best_effort(
+            // Host-global values are restored when the last carrier needing them is dropped;
+            // per-TUN values disappear together with the device.
+            let mut sysctl_guard = GlobalSysctlGuard::default();
+            sysctl_guard.set("/proc/sys/net/ipv4/ip_forward", "1\n");
+            write_sysctl_checked(
                 &format!("/proc/sys/net/ipv4/conf/{tun_name}/forwarding"),
                 "1\n",
             );
-            write_sysctl_best_effort(
+            write_sysctl_checked(
                 &format!("/proc/sys/net/ipv4/conf/{tun_name}/rp_filter"),
                 "0\n",
             );
             if let Ok(cur_rp) = std::fs::read_to_string("/proc/sys/net/ipv4/conf/all/rp_filter")
                 && cur_rp.trim() == "1"
             {
-                write_sysctl_best_effort("/proc/sys/net/ipv4/conf/all/rp_filter", "2\n");
+                sysctl_guard.set("/proc/sys/net/ipv4/conf/all/rp_filter", "2\n");
             }
 
             let table_name = if is_server {
@@ -523,7 +682,7 @@ impl TunCarrier {
 
             // Once nf_nat/nf_conntrack is loaded by the NAT rule, enable liberal out-of-window acceptance
             // so cross-border paths with 180..300 packet reordering never suffer conntrack INVALID drops.
-            write_sysctl_best_effort("/proc/sys/net/netfilter/nf_conntrack_tcp_be_liberal", "1\n");
+            sysctl_guard.set("/proc/sys/net/netfilter/nf_conntrack_tcp_be_liberal", "1\n");
 
             let stack_addr = SocketAddr::new(IpAddr::V4(stack_peer_v4), effective_port);
             let reported_addr = SocketAddr::new(bind_addr.ip(), effective_port);
@@ -546,6 +705,7 @@ impl TunCarrier {
                 rx_scratch: tokio::sync::Mutex::new(vec![0u8; 65_536]),
                 dev,
                 _nft_guard: Some(nft_guard),
+                _sysctl_guard: sysctl_guard,
             })
         }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -747,16 +907,14 @@ impl PacketCarrier for TunCarrier {
                         // Server-side 3-way handshake response: SYN -> SYN+ACK.
                         let (s_isn, s_ack) = {
                             let mut peers = self.peers.lock().unwrap();
-                            if peers.len() >= 1024 {
-                                let now = Instant::now();
-                                peers.retain(|_, p| {
-                                    let max_idle = if p.state.phase == FakeTcpPhase::Established {
-                                        Duration::from_secs(600)
-                                    } else {
-                                        Duration::from_secs(30)
-                                    };
-                                    now.saturating_duration_since(p.state.last_activity) < max_idle
-                                });
+                            if !admit_faketcp_peer(
+                                &mut peers,
+                                &dec.src,
+                                MAX_FAKETCP_PEERS,
+                                Instant::now(),
+                                |p| &p.state,
+                            ) {
+                                continue;
                             }
                             let expected_ack = dec.seq.wrapping_add(1);
                             if let Some(existing) = peers.get_mut(&dec.src)
@@ -795,7 +953,11 @@ impl PacketCarrier for TunCarrier {
                         let mut to_flush: Vec<Vec<u8>> = Vec::new();
                         {
                             let mut peers = self.peers.lock().unwrap();
-                            let entry = peers.entry(dec.src).or_insert_with(TunPeerEntry::new_client);
+                            // Only a peer we sent a SYN to can answer with SYN+ACK; an
+                            // unsolicited one must not create state.
+                            let Some(entry) = peers.get_mut(&dec.src) else {
+                                continue;
+                            };
                             entry.state.observe_peer_segment(dec.seq, 1);
                             entry.state.phase = FakeTcpPhase::Established;
                             entry.unacked_rx_bytes = 0;
@@ -852,6 +1014,17 @@ impl PacketCarrier for TunCarrier {
 
                     let bare_ack = {
                         let mut peers = self.peers.lock().unwrap();
+                        // Mid-stream pickup (no SYN seen, e.g. after a NAT rebind) is kept,
+                        // but is subject to the same hard cap as SYN-created entries.
+                        if !admit_faketcp_peer(
+                            &mut peers,
+                            &dec.src,
+                            MAX_FAKETCP_PEERS,
+                            Instant::now(),
+                            |p| &p.state,
+                        ) {
+                            continue;
+                        }
                         let entry = peers
                             .entry(dec.src)
                             .or_insert_with(|| TunPeerEntry::new_server_from_syn(dec.seq));
@@ -914,6 +1087,89 @@ fn _unused_ip_headers(_: IpHeaders) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn peer_addr(i: u32) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::from(0x0A00_0000 + i)), 40_000)
+    }
+
+    #[test]
+    fn faketcp_peer_table_never_exceeds_hard_cap() {
+        let now = Instant::now();
+        let mut peers: HashMap<SocketAddr, TunPeerEntry> = HashMap::new();
+        // A SYN flood from fresh sources: every entry is recent, so idle pruning frees none.
+        for i in 0..5000u32 {
+            let src = peer_addr(i);
+            if admit_faketcp_peer(&mut peers, &src, MAX_FAKETCP_PEERS, now, |p| &p.state) {
+                peers.insert(src, TunPeerEntry::new_server_from_syn(i));
+            }
+            assert!(peers.len() <= MAX_FAKETCP_PEERS, "table grew to {}", peers.len());
+        }
+        assert_eq!(peers.len(), MAX_FAKETCP_PEERS);
+        // Half-open entries were recycled, so the newest peer still got in.
+        assert!(peers.contains_key(&peer_addr(4999)));
+    }
+
+    #[test]
+    fn faketcp_peer_table_full_of_live_established_peers_refuses_new_entries() {
+        let now = Instant::now();
+        let mut peers: HashMap<SocketAddr, TunPeerEntry> = HashMap::new();
+        for i in 0..8u32 {
+            let mut e = TunPeerEntry::new_server_from_syn(i);
+            e.state.phase = FakeTcpPhase::Established;
+            peers.insert(peer_addr(i), e);
+        }
+        assert!(!admit_faketcp_peer(&mut peers, &peer_addr(100), 8, now, |p| &p.state));
+        assert_eq!(peers.len(), 8);
+        // Known peers are always admitted.
+        assert!(admit_faketcp_peer(&mut peers, &peer_addr(3), 8, now, |p| &p.state));
+        // Once established peers idle out, room is made again.
+        let later = now + Duration::from_secs(601);
+        assert!(admit_faketcp_peer(&mut peers, &peer_addr(100), 8, later, |p| &p.state));
+        assert!(peers.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn global_sysctl_guard_restores_original_and_reports_failures() {
+        let dir = std::env::temp_dir().join(format!("calibox-sysctl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ip_forward");
+        let path_str = path.to_str().unwrap();
+        std::fs::write(&path, "0\n").unwrap();
+
+        let mut a = GlobalSysctlGuard::default();
+        let mut b = GlobalSysctlGuard::default();
+        assert!(a.set(path_str, "1\n"));
+        assert!(b.set(path_str, "1\n"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "1\n");
+        drop(a);
+        // Still needed by `b`.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "1\n");
+        drop(b);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "0\n");
+
+        // A value that was already as wanted is not ours to restore.
+        std::fs::write(&path, "1\n").unwrap();
+        let mut c = GlobalSysctlGuard::default();
+        assert!(c.set(path_str, "1\n"));
+        drop(c);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "1\n");
+
+        // A value changed by someone else in the meantime is left alone.
+        std::fs::write(&path, "0\n").unwrap();
+        let mut d = GlobalSysctlGuard::default();
+        assert!(d.set(path_str, "1\n"));
+        std::fs::write(&path, "2\n").unwrap();
+        drop(d);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "2\n");
+
+        // Failures are reported instead of being swallowed.
+        let missing = dir.join("no-such-dir").join("knob");
+        let mut e = GlobalSysctlGuard::default();
+        assert!(!e.set(missing.to_str().unwrap(), "1\n"));
+        assert!(!write_sysctl_checked(missing.to_str().unwrap(), "1\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn faketcp_v4_and_v6_data_headers_are_20b_without_timestamp() {

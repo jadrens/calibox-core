@@ -73,7 +73,7 @@ pub async fn open(session: &Arc<Session>, address: &str) -> anyhow::Result<Opene
             .close(crate::client::PROTOCOL_ERROR.into(), b"");
         return Ok(Opened::Displaced);
     }
-    let frame = wire::request_frame(address);
+    let frame = wire::request_frame(address)?;
     match send.write_all(&frame).await {
         Ok(()) => {}
         Err(WriteError::ZeroRttRejected) => return Ok(Opened::Rejected),

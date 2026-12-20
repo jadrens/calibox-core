@@ -28,7 +28,7 @@ use crate::crypto::{
 };
 use crate::error::{AdtpError, Result};
 use crate::fec::{FecDecoderManager, FecEncoder};
-use crate::mux::{AdtpStream, StreamMuxer};
+use crate::mux::{AdtpStream, CONN_ERR_STREAM_LIMIT, StreamMuxer};
 use crate::optimizer::{PathProfileCache, UtilityObservation, UtilityOptimizer};
 use crate::wire::{
     Capabilities, ClientHello, EXT_CLIENT_VERSION, EXT_NONCE, EXT_PSK_ID, FLAG_ACK_ELICITING,
@@ -117,6 +117,93 @@ impl Default for ConnectionStats {
     }
 }
 
+/// Received datagrams buffered per connection while the application is not reading them.
+/// Datagrams are unreliable, so anything beyond this is dropped instead of growing memory.
+const DATAGRAM_RX_QUEUE: usize = 1024;
+/// Consecutive losses of packets larger than the base MTU (with no such packet acknowledged
+/// in between) after which the path MTU is assumed to have shrunk.
+const MTU_BLACKHOLE_LOSSES: u32 = 6;
+/// Consecutive carrier receive errors after which a receive loop gives up.
+const MAX_CONSECUTIVE_RECV_ERRORS: u32 = 64;
+
+fn is_msg_too_big(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        e.raw_os_error() == Some(libc::EMSGSIZE)
+    }
+    #[cfg(windows)]
+    {
+        e.raw_os_error() == Some(10040)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = e;
+        false
+    }
+}
+
+/// What a carrier receive loop should do after `recv_inner` failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecvErrorAction {
+    /// Keep receiving, after sleeping for the given back-off.
+    Retry(Duration),
+    /// The carrier is unusable; stop the loop.
+    Fatal,
+}
+
+/// Classify a carrier receive error. A single failed `recv` (ICMP-induced `ECONNREFUSED`,
+/// `EINTR`, a transient TUN read error, ...) must not take down a listener or connection;
+/// only errors that mean the carrier itself is gone, or a long unbroken run of failures, do.
+fn classify_recv_error(e: &std::io::Error, consecutive: u32) -> RecvErrorAction {
+    use std::io::ErrorKind as K;
+    if matches!(
+        e.kind(),
+        K::UnexpectedEof | K::NotConnected | K::BrokenPipe | K::InvalidInput | K::Unsupported
+    ) || consecutive >= MAX_CONSECUTIVE_RECV_ERRORS
+    {
+        return RecvErrorAction::Fatal;
+    }
+    #[cfg(unix)]
+    if matches!(e.raw_os_error(), Some(libc::EBADF | libc::ENOTSOCK | libc::ENODEV)) {
+        return RecvErrorAction::Fatal;
+    }
+    let backoff = if consecutive <= 4 {
+        Duration::ZERO
+    } else {
+        Duration::from_millis(1u64 << (consecutive - 4).min(7))
+    };
+    RecvErrorAction::Retry(backoff)
+}
+
+/// Split a `STREAM` frame so the first part carries at most `max_data` bytes.
+fn split_stream_frame(frame: Frame, max_data: usize) -> (Frame, Option<Frame>) {
+    match frame {
+        Frame::Stream {
+            stream_id,
+            offset,
+            fin,
+            mut data,
+        } if max_data > 0 && data.len() > max_data => {
+            let tail = data.split_off(max_data);
+            (
+                Frame::Stream {
+                    stream_id,
+                    offset,
+                    fin: false,
+                    data,
+                },
+                Some(Frame::Stream {
+                    stream_id,
+                    offset: offset + max_data as u64,
+                    fin,
+                    data: tail,
+                }),
+            )
+        }
+        other => (other, None),
+    }
+}
+
 enum ConnCommand {
     OpenStream {
         reply: tokio::sync::oneshot::Sender<Result<AdtpStream>>,
@@ -137,9 +224,8 @@ pub struct AdtpConnection {
     mode: AdtpMode,
     cmd_tx: mpsc::UnboundedSender<ConnCommand>,
     accept_stream_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<AdtpStream>>>,
-    datagram_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Bytes>>>,
+    datagram_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<Bytes>>>,
     stats: Arc<RwLock<ConnectionStats>>,
-    closed_notify: Arc<Notify>,
 }
 
 impl AdtpConnection {
@@ -239,8 +325,10 @@ impl AdtpConnection {
         });
     }
 
+    /// Resolve once the connection driver has terminated. Unlike a bare `Notify`, this also
+    /// resolves when the connection was already closed before the call.
     pub async fn closed(&self) {
-        self.closed_notify.notified().await;
+        self.cmd_tx.closed().await;
     }
 }
 
@@ -390,8 +478,9 @@ struct ConnInitParams {
     initial_frames_in: Vec<Frame>,
     stats: Arc<RwLock<ConnectionStats>>,
     accept_stream_tx: mpsc::UnboundedSender<AdtpStream>,
-    datagram_tx: mpsc::UnboundedSender<Bytes>,
-    closed_notify: Arc<Notify>,
+    datagram_tx: mpsc::Sender<Bytes>,
+    /// `max_streams` this endpoint advertised in its own capabilities.
+    local_max_streams: u64,
     on_close: Option<Box<dyn FnOnce(u32) + Send>>,
     path_cache: Option<Arc<PathProfileCache>>,
 }
@@ -420,6 +509,9 @@ struct ConnDriver {
     idle_timeout: Duration,
     current_mtu: u16,
     max_mtu: u16,
+    /// Base MTU the connection started with; PMTUD falls back to it on a suspected blackhole.
+    initial_mtu: u16,
+    mtu_blackhole_losses: u32,
     last_pmtud_probe: Instant,
     pmtud_probe_pn: Option<(u64, u16)>,
     last_activity: Instant,
@@ -428,8 +520,7 @@ struct ConnDriver {
     spin_bit: bool,
     peer_spin: bool,
     closed: bool,
-    datagram_tx: mpsc::UnboundedSender<Bytes>,
-    closed_notify: Arc<Notify>,
+    datagram_tx: mpsc::Sender<Bytes>,
     on_close: Option<Box<dyn FnOnce(u32) + Send>>,
     path_cache: Option<Arc<PathProfileCache>>,
     path_cache_hit: bool,
@@ -516,7 +607,7 @@ impl ConnDriver {
             AdtpMode::Retransmit => Duration::ZERO,
         };
         let tx_notify = Arc::new(Notify::new());
-        let mux = StreamMuxer::new(
+        let mut mux = StreamMuxer::new(
             p.is_client,
             p.perf.conn_window as u64,
             p.peer_caps.max_data,
@@ -525,6 +616,7 @@ impl ConnDriver {
             Arc::clone(&tx_notify),
             p.accept_stream_tx,
         );
+        mux.set_stream_limits(p.local_max_streams, p.peer_caps.max_streams);
         let mut drv = Self {
             cid: p.cid,
             mode: p.mode,
@@ -549,6 +641,8 @@ impl ConnDriver {
             idle_timeout: p.idle_timeout,
             current_mtu: effective_initial_mtu,
             max_mtu: effective_max_mtu,
+            initial_mtu: effective_initial_mtu,
+            mtu_blackhole_losses: 0,
             last_pmtud_probe: now,
             pmtud_probe_pn: None,
             last_activity: now,
@@ -558,7 +652,6 @@ impl ConnDriver {
             peer_spin: false,
             closed: false,
             datagram_tx: p.datagram_tx,
-            closed_notify: p.closed_notify,
             on_close: p.on_close,
             path_cache: p.path_cache,
             path_cache_hit,
@@ -607,8 +700,65 @@ impl ConnDriver {
                 self.save_path_profile(old_ip);
             }
             self.peer_ip_migrated = true;
+            // The MTU discovered on the old path says nothing about the new one.
+            self.fallback_to_initial_mtu(Instant::now());
         }
         self.peer_addr = new_peer;
+    }
+
+    /// Drop back to the base MTU and restart discovery (path MTU shrank or path changed).
+    fn fallback_to_initial_mtu(&mut self, now: Instant) {
+        self.mtu_blackhole_losses = 0;
+        self.pmtud_probe_pn = None;
+        self.last_pmtud_probe = now;
+        if self.current_mtu > self.initial_mtu {
+            tracing::debug!(
+                cid = self.cid,
+                from = self.current_mtu,
+                to = self.initial_mtu,
+                "adtp path MTU fallback"
+            );
+            self.current_mtu = self.initial_mtu;
+        }
+    }
+
+    /// Track losses of packets larger than the base MTU. A run of them with no such packet
+    /// getting through means the larger MTU stopped working (PMTU blackhole).
+    fn note_large_packet_loss(&mut self, wire_bytes: usize, now: Instant) {
+        if self.current_mtu <= self.initial_mtu || wire_bytes <= usize::from(self.initial_mtu) {
+            return;
+        }
+        self.mtu_blackhole_losses += 1;
+        if self.mtu_blackhole_losses >= MTU_BLACKHOLE_LOSSES {
+            self.fallback_to_initial_mtu(now);
+        }
+    }
+
+    /// React to a failed carrier send. `EMSGSIZE` means the local path cannot carry the
+    /// current packet size at all, so shrink immediately instead of waiting for loss.
+    fn on_send_error(&mut self, e: &std::io::Error, now: Instant) {
+        if is_msg_too_big(e) {
+            self.fallback_to_initial_mtu(now);
+        }
+        tracing::debug!(cid = self.cid, error = %e, "adtp carrier send failed");
+    }
+
+    /// Put frames taken out of the queues / mux back after their packet could not be sealed
+    /// or handed to the carrier. Stream offsets already advanced, so reliable frames go to
+    /// the front of the retransmit queue (they carry explicit offsets); datagrams go back to
+    /// their queue; ACK / PING / PADDING are regenerated on demand and can be dropped.
+    fn requeue_unsent(&mut self, frames: Vec<Frame>) {
+        for f in frames.into_iter().rev() {
+            match f {
+                Frame::Datagram { data } => self.datagram_queue.push_front(data),
+                Frame::Padding
+                | Frame::Ping
+                | Frame::RetxAck { .. }
+                | Frame::FecAck { .. }
+                | Frame::FecRepair { .. } => {}
+                other => self.retransmit_queue.push_front(other),
+            }
+        }
     }
 
     /// Transmit any queued control frames (e.g. `Frame::Close`) immediately without
@@ -621,6 +771,7 @@ impl ConnDriver {
         while !self.ctrl_queue.is_empty() {
             self.tx_plain_buf.clear();
             let mut ack_eliciting = false;
+            let mut frames: Vec<Frame> = Vec::new();
             while let Some(f) = self.ctrl_queue.front() {
                 self.tx_tmp_buf.clear();
                 f.encode(&mut self.tx_tmp_buf);
@@ -632,6 +783,7 @@ impl ConnDriver {
                 let f = self.ctrl_queue.pop_front().unwrap();
                 ack_eliciting |= f.is_ack_eliciting();
                 self.tx_plain_buf.extend_from_slice(&self.tx_tmp_buf);
+                frames.push(f);
             }
             if self.tx_plain_buf.is_empty() {
                 break;
@@ -641,24 +793,27 @@ impl ConnDriver {
             if ack_eliciting {
                 flags |= FLAG_ACK_ELICITING;
             }
-            if seal_short_packet_into(
+            let sent = match seal_short_packet_into(
                 &self.tx_keys,
                 self.cid,
                 pn,
                 flags,
                 &self.tx_plain_buf,
                 &mut self.tx_wire_buf,
-            )
-            .is_err()
-            {
-                break;
-            }
-            if self
-                .carrier
-                .send_inner(self.peer_addr, &self.tx_wire_buf)
-                .await
-                .is_err()
-            {
+            ) {
+                Ok(_) => self
+                    .carrier
+                    .send_inner(self.peer_addr, &self.tx_wire_buf)
+                    .await
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            if let Err(e) = sent {
+                tracing::debug!(cid = self.cid, error = %e, "adtp control flush failed");
+                // Keep the frames queued instead of silently dropping them.
+                for f in frames.into_iter().rev() {
+                    self.ctrl_queue.push_front(f);
+                }
                 break;
             }
             self.packets_sent += 1;
@@ -725,7 +880,6 @@ impl ConnDriver {
 
         self.sync_stats();
         self.mux.close_all();
-        self.closed_notify.notify_waiters();
         if let Some(cb) = self.on_close.take() {
             cb(self.cid);
         }
@@ -734,6 +888,10 @@ impl ConnDriver {
     fn handle_command(&mut self, cmd: ConnCommand) {
         match cmd {
             ConnCommand::OpenStream { reply } => {
+                if self.mux.local_stream_limit_reached() {
+                    let _ = reply.send(Err(AdtpError::StreamLimit));
+                    return;
+                }
                 let s = self.mux.open_stream();
                 self.stats.write().unwrap().active_streams = self.mux.active_stream_count();
                 let _ = reply.send(Ok(s));
@@ -879,12 +1037,20 @@ impl ConnDriver {
             Frame::StreamReset {
                 stream_id,
                 error_code,
-                ..
+                final_size,
             } => {
-                self.mux.on_stream_reset(stream_id, error_code);
+                self.mux.on_stream_reset(stream_id, error_code, final_size);
+            }
+            Frame::StopSending {
+                stream_id,
+                error_code,
+            } => {
+                self.mux.on_stop_sending(stream_id, error_code);
             }
             Frame::Datagram { data } => {
-                let _ = self.datagram_tx.send(data);
+                // Bounded: a peer flooding datagrams the application never reads loses the
+                // excess instead of growing this queue without limit.
+                let _ = self.datagram_tx.try_send(data);
             }
             Frame::WindowUpdate {
                 stream_id,
@@ -963,6 +1129,13 @@ impl ConnDriver {
                 }
             }
         }
+        if self.mux.stream_limit_violated() && !self.closed {
+            self.ctrl_queue.push_back(Frame::Close {
+                error_code: CONN_ERR_STREAM_LIMIT,
+                reason: "max_streams exceeded".into(),
+            });
+            self.closed = true;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -998,10 +1171,17 @@ impl ConnDriver {
             }
         }
 
+        if outcome.max_acked_wire_bytes > usize::from(self.initial_mtu) {
+            self.mtu_blackhole_losses = 0;
+        }
+
         // Queue lost retransmittable frames (Stream/control only; DATAGRAM is never retransmitted)
         let mut lost_bytes = 0u64;
         let mut lost_pkts = 0u64;
         for lost in outcome.lost_packets {
+            if !lost.is_pmtud_probe {
+                self.note_large_packet_loss(lost.bytes, now);
+            }
             if lost.is_pmtud_probe {
                 if self.pmtud_probe_pn.is_some_and(|(pn, _)| pn == lost.pn) {
                     self.pmtud_probe_pn = None;
@@ -1308,6 +1488,9 @@ impl ConnDriver {
         // TLP / PTO tail-loss check
         if let Some(probes) = self.arq.check_tlp_timeout(now) {
             for pkt in probes {
+                if !pkt.is_pmtud_probe {
+                    self.note_large_packet_loss(pkt.bytes, now);
+                }
                 for f in pkt.frames {
                     if !matches!(
                         f,
@@ -1364,19 +1547,31 @@ impl ConnDriver {
             .is_ok()
             {
                 let wire_len = self.tx_wire_buf.len();
-                let _ = self.carrier.send_inner(self.peer_addr, &self.tx_wire_buf).await;
-                self.arq.on_packet_sent(SentPacket {
-                    pn,
-                    sent_at: now,
-                    bytes: wire_len,
-                    ack_eliciting: true,
-                    is_pmtud_probe: true,
-                    is_fec_repair: false,
-                    frames: vec![Frame::Ping],
-                });
-                self.pmtud_probe_pn = Some((pn, probe_mtu));
-                self.last_send = now;
-                self.packets_sent += 1;
+                match self.carrier.send_inner(self.peer_addr, &self.tx_wire_buf).await {
+                    Ok(()) => {
+                        self.arq.on_packet_sent(SentPacket {
+                            pn,
+                            sent_at: now,
+                            bytes: wire_len,
+                            ack_eliciting: true,
+                            is_pmtud_probe: true,
+                            is_fec_repair: false,
+                            frames: vec![Frame::Ping],
+                        });
+                        self.pmtud_probe_pn = Some((pn, probe_mtu));
+                        self.last_send = now;
+                        self.packets_sent += 1;
+                    }
+                    Err(e) => {
+                        // Nothing left the host: do not track the probe or refresh
+                        // `last_send`. `EMSGSIZE` is a definite local answer that this
+                        // size cannot be sent, so stop probing above the current MTU.
+                        if is_msg_too_big(&e) {
+                            self.max_mtu = self.current_mtu;
+                        }
+                        tracing::debug!(cid = self.cid, error = %e, "adtp PMTUD probe send failed");
+                    }
+                }
             }
         }
         self.mux.gc_closed_streams();
@@ -1497,6 +1692,23 @@ impl ConnDriver {
                         {
                             break;
                         }
+                        // A STREAM frame built for a larger MTU no longer fits one packet
+                        // after an MTU fallback: split it, or it could never get through.
+                        if self.tx_tmp_buf.len() > budget
+                            && let Frame::Stream { data, .. } = f
+                        {
+                            let overhead = self.tx_tmp_buf.len() - data.len();
+                            let max_data = budget.saturating_sub(overhead + 8);
+                            if max_data > 0 && max_data < data.len() {
+                                let whole = self.retransmit_queue.pop_front().unwrap();
+                                let (head, tail) = split_stream_frame(whole, max_data);
+                                if let Some(tail) = tail {
+                                    self.retransmit_queue.push_front(tail);
+                                }
+                                self.retransmit_queue.push_front(head);
+                                continue;
+                            }
+                        }
                         let f = self.retransmit_queue.pop_front().unwrap();
                         ack_eliciting |= f.is_ack_eliciting();
                         has_data_frame = true;
@@ -1545,26 +1757,29 @@ impl ConnDriver {
             if ack_eliciting {
                 flags |= FLAG_ACK_ELICITING;
             }
-            if seal_short_packet_into(
+            if let Err(e) = seal_short_packet_into(
                 &self.tx_keys,
                 self.cid,
                 pn,
                 flags,
                 &self.tx_plain_buf,
                 &mut self.tx_wire_buf,
-            )
-            .is_err()
-            {
+            ) {
+                tracing::debug!(cid = self.cid, error = %e, "adtp packet seal failed");
+                self.requeue_unsent(frames);
                 break;
             }
             let wire_len = self.tx_wire_buf.len();
 
-            if self
+            if let Err(e) = self
                 .carrier
                 .send_inner(self.peer_addr, &self.tx_wire_buf)
                 .await
-                .is_err()
             {
+                // The frames were already taken out of the queues and the stream offsets
+                // advanced; without this they would never be sent or retransmitted.
+                self.on_send_error(&e, Instant::now());
+                self.requeue_unsent(frames);
                 break;
             }
             let sent_at = Instant::now();
@@ -1730,14 +1945,19 @@ impl ConnDriver {
         .is_ok()
         {
             let r_len = self.tx_wire_buf.len();
-            // Charge FEC repair L2 wire bytes (UDP payload + 42B Eth/IP/UDP headers)
-            // consistently with `flush_tx()` so pacing matches actual wire-rate policers.
             let pacing_bps = self.ctrl.pacing_rate_bps();
             let now = Instant::now();
+            if let Err(e) = self.carrier.send_inner(self.peer_addr, &self.tx_wire_buf).await {
+                // The repair never left the host: registering it would inflate
+                // `bytes_in_flight` and report a loss that did not happen on the path.
+                self.on_send_error(&e, now);
+                return;
+            }
+            // Charge FEC repair L2 wire bytes (UDP payload + 42B Eth/IP/UDP headers)
+            // consistently with `flush_tx()` so pacing matches actual wire-rate policers.
             if pacing_bps < 500_000_000 {
                 self.pacer.charge(r_len as u64 + 42, pacing_bps, now);
             }
-            let _ = self.carrier.send_inner(self.peer_addr, &self.tx_wire_buf).await;
             self.packets_sent += 1;
             self.arq.on_packet_sent(SentPacket {
                 pn: r_pn,
@@ -2004,7 +2224,40 @@ async fn run_server_demux(
     let mut recent_server_hellos: HashMap<u32, ([u8; 16], Bytes, Instant)> = HashMap::new();
 
     let mut buf = vec![0u8; 65_535];
-    while let Ok((n, src)) = carrier.recv_inner(&mut buf).await {
+    let mut recv_errors = 0u32;
+    loop {
+        let (n, src) = match carrier.recv_inner(&mut buf).await {
+            Ok(v) => {
+                recv_errors = 0;
+                v
+            }
+            Err(e) => {
+                recv_errors += 1;
+                match classify_recv_error(&e, recv_errors) {
+                    RecvErrorAction::Retry(backoff) if !accept_tx.is_closed() => {
+                        if recv_errors.is_power_of_two() {
+                            tracing::warn!(
+                                error = %e,
+                                consecutive = recv_errors,
+                                "adtp server carrier recv failed; continuing"
+                            );
+                        }
+                        if !backoff.is_zero() {
+                            tokio::time::sleep(backoff).await;
+                        }
+                        continue;
+                    }
+                    _ => {
+                        tracing::error!(
+                            error = %e,
+                            consecutive = recv_errors,
+                            "adtp server carrier recv failed; listener stopped"
+                        );
+                        break;
+                    }
+                }
+            }
+        };
         let pkt = &buf[..n];
         // Ingress 2-bit chk2 validation: immediately drop malformed/garbage packets!
         let Ok(hdr) = PacketHeader::decode(pkt) else {
@@ -2192,8 +2445,7 @@ async fn run_server_demux(
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (accept_stream_tx, accept_stream_rx) = mpsc::unbounded_channel();
-        let (datagram_tx, datagram_rx) = mpsc::unbounded_channel();
-        let closed_notify = Arc::new(Notify::new());
+        let (datagram_tx, datagram_rx) = mpsc::channel(DATAGRAM_RX_QUEUE);
 
         let stats = Arc::new(RwLock::new(ConnectionStats {
             cid,
@@ -2235,7 +2487,7 @@ async fn run_server_demux(
             stats: Arc::clone(&stats),
             accept_stream_tx,
             datagram_tx,
-            closed_notify: Arc::clone(&closed_notify),
+            local_max_streams: config.max_streams,
             on_close: Some(Box::new(move |dead_cid| {
                 conns_cleanup.write().unwrap().remove(&dead_cid);
             })),
@@ -2250,7 +2502,6 @@ async fn run_server_demux(
             accept_stream_rx: Arc::new(tokio::sync::Mutex::new(accept_stream_rx)),
             datagram_rx: Arc::new(tokio::sync::Mutex::new(datagram_rx)),
             stats,
-            closed_notify,
         };
         if accept_tx.send(conn).is_err() {
             break;
@@ -2262,10 +2513,47 @@ async fn run_server_demux(
 // AdtpClientPool (Client)
 // ---------------------------------------------------------------------------
 
+type PooledConn = (AdtpConnection, Arc<std::sync::atomic::AtomicUsize>);
+
+#[derive(Default)]
+struct PoolState {
+    conns: Vec<PooledConn>,
+    /// Handshakes currently in flight; they count against `max_pool_connections`.
+    connecting: usize,
+    /// Bumped every time a pooled handshake fails, so callers that were waiting on it share
+    /// the failure instead of each running their own full handshake timeout in turn.
+    failed_connects: u64,
+    last_connect_error: Option<String>,
+}
+
+/// Releases a pool slot reserved for an in-flight handshake (also when the caller is
+/// cancelled) and wakes callers waiting for the pool to change.
+struct ConnectingGuard<'a> {
+    pool: &'a AdtpClientPool,
+}
+
+impl Drop for ConnectingGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.pool.pool.lock().unwrap();
+        st.connecting = st.connecting.saturating_sub(1);
+        drop(st);
+        self.pool.pool_changed.notify_waiters();
+    }
+}
+
+enum PoolPick {
+    Use(PooledConn),
+    Connect,
+    Wait(u64),
+}
+
 pub struct AdtpClientPool {
     config: ClientConfig,
     custom_carrier: Option<Arc<dyn PacketCarrier>>,
-    pool: tokio::sync::Mutex<Vec<(AdtpConnection, Arc<std::sync::atomic::AtomicUsize>)>>,
+    /// Never held across an `.await`: a handshake to an unreachable server must not block
+    /// other callers behind the lock.
+    pool: std::sync::Mutex<PoolState>,
+    pool_changed: Notify,
     next_rr: std::sync::atomic::AtomicUsize,
     path_cache: Arc<PathProfileCache>,
 }
@@ -2280,7 +2568,8 @@ impl AdtpClientPool {
         Ok(Self {
             config,
             custom_carrier: None,
-            pool: tokio::sync::Mutex::new(Vec::new()),
+            pool: std::sync::Mutex::new(PoolState::default()),
+            pool_changed: Notify::new(),
             next_rr: std::sync::atomic::AtomicUsize::new(0),
             path_cache,
         })
@@ -2295,7 +2584,8 @@ impl AdtpClientPool {
         Ok(Self {
             config,
             custom_carrier: Some(carrier),
-            pool: tokio::sync::Mutex::new(Vec::new()),
+            pool: std::sync::Mutex::new(PoolState::default()),
+            pool_changed: Notify::new(),
             next_rr: std::sync::atomic::AtomicUsize::new(0),
             path_cache,
         })
@@ -2320,61 +2610,107 @@ impl AdtpClientPool {
             self.config.max_pool_connections.max(1)
         };
 
-        let mut pool = self.pool.lock().await;
-        pool.retain(|(c, _)| !c.is_closed());
+        // A dead connection can be picked a few times in a row; bound the retries.
+        for _ in 0..8 {
+            let notified = self.pool_changed.notified();
+            tokio::pin!(notified);
+            let pick = {
+                let mut st = self.pool.lock().unwrap();
+                st.conns.retain(|(c, _)| !c.is_closed());
+                // 1) Reuse an idle live connection immediately (preserves 1-RTT warm TTFB
+                //    for sequential streams).
+                if let Some(idle) = st
+                    .conns
+                    .iter()
+                    .find(|(_, cnt)| cnt.load(std::sync::atomic::Ordering::Relaxed) == 0)
+                {
+                    PoolPick::Use(idle.clone())
+                } else if st.conns.len() + st.connecting < max_pool {
+                    // 2) All pooled connections are busy and the pool has capacity: expand
+                    //    so concurrent traffic scales across independent congestion windows.
+                    st.connecting += 1;
+                    PoolPick::Connect
+                } else if !st.conns.is_empty() {
+                    // 3) Pool is at capacity: least-loaded connection (tie-broken round-robin).
+                    let n = st.conns.len();
+                    let start = self
+                        .next_rr
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        % n;
+                    let mut best_idx = start;
+                    let mut best_load = usize::MAX;
+                    for step in 0..n {
+                        let idx = (start + step) % n;
+                        let load = st.conns[idx].1.load(std::sync::atomic::Ordering::Relaxed);
+                        if load < best_load {
+                            best_load = load;
+                            best_idx = idx;
+                        }
+                    }
+                    PoolPick::Use(st.conns[best_idx].clone())
+                } else {
+                    // 4) Every slot is taken by a handshake another caller is running.
+                    notified.as_mut().enable();
+                    PoolPick::Wait(st.failed_connects)
+                }
+            };
 
-        // 1) Reuse an idle live connection immediately (preserves 1-RTT warm TTFB for sequential streams).
-        if let Some(idle_idx) = pool
-            .iter()
-            .position(|(_, cnt)| cnt.load(std::sync::atomic::Ordering::Relaxed) == 0)
-            && let Ok(mut stream) = pool[idle_idx].0.open_stream().await
-        {
-            stream.attach_live_counter(Arc::clone(&pool[idle_idx].1));
-            return Ok(stream);
-        }
-
-        // 2) If all pooled connections are busy and pool has capacity, expand up to max_pool_connections
-        //    so concurrent multi-stream traffic scales across independent congestion windows.
-        if pool.len() < max_pool {
-            let conn = self.connect().await?;
-            let mut stream = conn.open_stream().await?;
-            let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            stream.attach_live_counter(Arc::clone(&counter));
-            pool.push((conn, counter));
-            return Ok(stream);
-        }
-
-        // 3) Pool is at capacity: dispatch to the least-loaded connection (tie-broken round-robin).
-        let n = pool.len();
-        let start = self
-            .next_rr
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            % n;
-        let mut best_idx = start;
-        let mut best_load = usize::MAX;
-        for step in 0..n {
-            let idx = (start + step) % n;
-            let load = pool[idx]
-                .1
-                .load(std::sync::atomic::Ordering::Relaxed);
-            if load < best_load {
-                best_load = load;
-                best_idx = idx;
+            match pick {
+                PoolPick::Use((conn, counter)) => match conn.open_stream().await {
+                    Ok(mut stream) => {
+                        stream.attach_live_counter(counter);
+                        return Ok(stream);
+                    }
+                    Err(e) => {
+                        if !conn.is_closed() {
+                            return Err(e);
+                        }
+                        // The connection died right before open_stream: drop it and retry.
+                        let mut st = self.pool.lock().unwrap();
+                        st.conns.retain(|(c, _)| c.cid() != conn.cid());
+                    }
+                },
+                PoolPick::Connect => {
+                    let guard = ConnectingGuard { pool: self };
+                    let conn = match self.connect().await {
+                        Ok(conn) => conn,
+                        Err(e) => {
+                            let mut st = self.pool.lock().unwrap();
+                            st.failed_connects += 1;
+                            st.last_connect_error = Some(e.to_string());
+                            drop(st);
+                            drop(guard);
+                            return Err(e);
+                        }
+                    };
+                    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    self.pool
+                        .lock()
+                        .unwrap()
+                        .conns
+                        .push((conn.clone(), Arc::clone(&counter)));
+                    drop(guard);
+                    let mut stream = conn.open_stream().await?;
+                    stream.attach_live_counter(counter);
+                    return Ok(stream);
+                }
+                PoolPick::Wait(seen_failures) => {
+                    notified.await;
+                    let st = self.pool.lock().unwrap();
+                    if st.failed_connects != seen_failures && st.conns.is_empty() {
+                        let reason = st.last_connect_error.clone().unwrap_or_default();
+                        return Err(AdtpError::Io(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionAborted,
+                            format!("adtp pooled connect failed: {reason}"),
+                        )));
+                    }
+                }
             }
         }
-        if let Ok(mut stream) = pool[best_idx].0.open_stream().await {
-            stream.attach_live_counter(Arc::clone(&pool[best_idx].1));
-            return Ok(stream);
-        }
-
-        // Selected connection died right before open_stream: replace it.
-        pool.remove(best_idx);
-        let conn = self.connect().await?;
-        let mut stream = conn.open_stream().await?;
-        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        stream.attach_live_counter(Arc::clone(&counter));
-        pool.push((conn, counter));
-        Ok(stream)
+        Err(AdtpError::Closed {
+            code: 0,
+            reason: "no usable pooled connection".into(),
+        })
     }
 
     async fn connect_with_early_frames(&self, early_frames: Vec<Frame>) -> Result<AdtpConnection> {
@@ -2559,8 +2895,7 @@ impl AdtpClientPool {
                         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
                         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
                         let (accept_stream_tx, accept_stream_rx) = mpsc::unbounded_channel();
-                        let (datagram_tx, datagram_rx) = mpsc::unbounded_channel();
-                        let closed_notify = Arc::new(Notify::new());
+                        let (datagram_tx, datagram_rx) = mpsc::channel(DATAGRAM_RX_QUEUE);
 
                         let stats = Arc::new(RwLock::new(ConnectionStats {
                             cid: final_cid,
@@ -2577,21 +2912,50 @@ impl AdtpClientPool {
 
                         // Spawn client RX reader loop
                         let rx_carrier = Arc::clone(&carrier);
-                        let rx_closed = Arc::clone(&closed_notify);
                         tokio::spawn(async move {
                             let mut rbuf = vec![0u8; 65_535];
+                            let mut recv_errors = 0u32;
                             loop {
                                 tokio::select! {
                                     biased;
-                                    _ = rx_closed.notified() => break,
+                                    // Resolves once the driver dropped `inbound_rx`, even if
+                                    // that happened while this task was not waiting.
+                                    _ = inbound_tx.closed() => break,
                                     res = rx_carrier.recv_inner(&mut rbuf) => {
                                         match res {
                                             Ok((rn, rsrc)) => {
+                                                recv_errors = 0;
                                                 if inbound_tx.send((rsrc, Bytes::copy_from_slice(&rbuf[..rn]))).is_err() {
                                                     break;
                                                 }
                                             }
-                                            Err(_) => break,
+                                            Err(e) => {
+                                                recv_errors += 1;
+                                                match classify_recv_error(&e, recv_errors) {
+                                                    RecvErrorAction::Retry(backoff) => {
+                                                        if recv_errors.is_power_of_two() {
+                                                            tracing::warn!(
+                                                                cid = final_cid,
+                                                                error = %e,
+                                                                consecutive = recv_errors,
+                                                                "adtp client carrier recv failed; continuing"
+                                                            );
+                                                        }
+                                                        if !backoff.is_zero() {
+                                                            tokio::time::sleep(backoff).await;
+                                                        }
+                                                    }
+                                                    RecvErrorAction::Fatal => {
+                                                        // Dropping `inbound_tx` closes the connection.
+                                                        tracing::error!(
+                                                            cid = final_cid,
+                                                            error = %e,
+                                                            "adtp client carrier recv failed; closing connection"
+                                                        );
+                                                        break;
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -2618,7 +2982,7 @@ impl AdtpClientPool {
                             stats: Arc::clone(&stats),
                             accept_stream_tx,
                             datagram_tx,
-                            closed_notify: Arc::clone(&closed_notify),
+                            local_max_streams: self.config.max_streams,
                             on_close: None,
                             path_cache: Some(Arc::clone(&self.path_cache)),
                         });
@@ -2631,7 +2995,6 @@ impl AdtpClientPool {
                             accept_stream_rx: Arc::new(tokio::sync::Mutex::new(accept_stream_rx)),
                             datagram_rx: Arc::new(tokio::sync::Mutex::new(datagram_rx)),
                             stats,
-                            closed_notify,
                         });
                     }
                     _ => {}

@@ -27,6 +27,9 @@ pub enum AdtpError {
     #[error("stream reset: stream_id={stream_id}, error_code={error_code}")]
     StreamReset { stream_id: u64, error_code: u64 },
 
+    #[error("peer max_streams limit reached")]
+    StreamLimit,
+
     #[error("handshake timed out")]
     HandshakeTimeout,
 

@@ -61,14 +61,17 @@ pub fn split_target(addr: &str) -> Result<(String, u16)> {
 }
 
 // All HY2 fields we emit fit in the one- or two-byte QUIC varint forms.
-pub fn put_field(out: &mut Vec<u8>, data: &[u8]) {
-    debug_assert!(data.len() <= MAX_FIELD);
+// An oversized field is refused instead of emitting a truncated length prefix (the two-byte
+// form only holds 14 bits) that would desynchronise the peer's parser.
+pub fn put_field(out: &mut Vec<u8>, data: &[u8]) -> Result<()> {
+    ensure!(data.len() <= MAX_FIELD, "oversized HY2 field");
     if data.len() < 64 {
         out.put_u8(data.len() as u8);
     } else {
         out.put_u16(0x4000 | data.len() as u16);
     }
     out.extend_from_slice(data);
+    Ok(())
 }
 
 async fn varint(input: &mut (impl AsyncRead + Unpin)) -> Result<u64> {
@@ -121,17 +124,17 @@ pub fn padding(min: usize, max: usize) -> String {
 }
 
 /// Frame type, address and padding of a TCP request.
-pub fn request_frame(addr: &str) -> Vec<u8> {
+pub fn request_frame(addr: &str) -> Result<Vec<u8>> {
     let padding = padding(64, 512);
     let mut buf = Vec::with_capacity(addr.len() + padding.len() + 6);
     buf.put_u16(0x4000 | TCP_REQUEST);
-    put_field(&mut buf, addr.as_bytes());
-    put_field(&mut buf, padding.as_bytes());
-    buf
+    put_field(&mut buf, addr.as_bytes())?;
+    put_field(&mut buf, padding.as_bytes())?;
+    Ok(buf)
 }
 
 pub async fn request(io: &mut (impl AsyncRead + AsyncWrite + Unpin), addr: &str) -> Result<()> {
-    io.write_all(&request_frame(addr)).await?;
+    io.write_all(&request_frame(addr)?).await?;
     let status = io.read_u8().await?;
     field(io).await?;
     skip_padding(io).await?;
@@ -176,8 +179,8 @@ pub fn response(data: &[u8]) -> Result<Option<usize>> {
 
 pub async fn respond(output: &mut (impl AsyncWrite + Unpin), ok: bool) -> Result<()> {
     let mut buf = vec![u8::from(!ok)];
-    put_field(&mut buf, if ok { b"" } else { b"connect failed" });
-    put_field(&mut buf, padding(128, 1024).as_bytes());
+    put_field(&mut buf, if ok { b"" } else { b"connect failed" })?;
+    put_field(&mut buf, padding(128, 1024).as_bytes())?;
     output.write_all(&buf).await?;
     Ok(())
 }
@@ -185,6 +188,23 @@ pub async fn respond(output: &mut (impl AsyncWrite + Unpin), ok: bool) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn put_field_rejects_oversized_fields_instead_of_corrupting_the_length() -> Result<()> {
+        let mut out = Vec::new();
+        put_field(&mut out, &[b'a'; MAX_FIELD])?;
+        assert_eq!(&out[..2], &(0x4000u16 | MAX_FIELD as u16).to_be_bytes());
+        assert_eq!(out.len(), 2 + MAX_FIELD);
+
+        // 0x4000 bytes used to be emitted as `0x4000 | 0x4000` = length 0; 70_000 wrapped.
+        for len in [MAX_FIELD + 1, 0x4000, 70_000] {
+            let mut out = vec![0xEE];
+            assert!(put_field(&mut out, &vec![b'a'; len]).is_err());
+            assert_eq!(out, [0xEE], "nothing may be written for a rejected field");
+        }
+        assert!(request_frame(&"a".repeat(MAX_FIELD + 1)).is_err());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn reads_nonminimal_varints_and_skips_padding() -> Result<()> {
@@ -198,7 +218,7 @@ mod tests {
 
     #[tokio::test]
     async fn padded_frames_round_trip_and_parse_incrementally() -> Result<()> {
-        let frame = request_frame("example.invalid:443");
+        let frame = request_frame("example.invalid:443")?;
         assert!((2 + 20 + 2 + 64..2 + 20 + 2 + 512).contains(&frame.len()));
         let mut input = &frame[..];
         assert_eq!(

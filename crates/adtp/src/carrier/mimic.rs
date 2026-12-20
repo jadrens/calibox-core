@@ -39,6 +39,8 @@ use crate::config::{CarrierOptions, EbpfObject};
 use crate::error::{AdtpError, Result};
 
 use super::tun::{DEFAULT_WSCALE_SHIFT, FakeTcpPeerState, FakeTcpPhase, build_handshake_tcp_options};
+#[cfg(target_os = "linux")]
+use super::tun::{MAX_FAKETCP_PEERS, admit_faketcp_peer};
 use super::{CarrierFuture, PacketCarrier};
 
 #[cfg(target_os = "linux")]
@@ -444,45 +446,67 @@ fn find_iface_by_ip(target: std::net::IpAddr) -> Option<String> {
 
 #[cfg(target_os = "linux")]
 fn extract_elf_section<'a>(elf: &'a [u8], target_sec: &str) -> Result<&'a [u8]> {
-    if elf.len() < 64 || &elf[0..4] != b"\x7fELF" || elf[4] != 2 || elf[5] != 1 {
-        return Err(AdtpError::Unsupported("invalid embedded 64-bit LE BPF ELF".into()));
+    // Every offset/size comes from the (possibly user-supplied) file: all arithmetic is
+    // checked and all slicing goes through `get`, so a crafted ELF yields an error, never a
+    // panic or a wrapped-around range.
+    fn bad(msg: &str) -> AdtpError {
+        AdtpError::Unsupported(msg.into())
     }
-    let e_shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+    fn field<const N: usize>(elf: &[u8], base: usize, off: usize) -> Option<[u8; N]> {
+        let start = base.checked_add(off)?;
+        elf.get(start..start.checked_add(N)?)?.try_into().ok()
+    }
+    fn u64_at(elf: &[u8], base: usize, off: usize) -> Option<usize> {
+        usize::try_from(u64::from_le_bytes(field(elf, base, off)?)).ok()
+    }
+
+    if elf.len() < 64 || &elf[0..4] != b"\x7fELF" || elf[4] != 2 || elf[5] != 1 {
+        return Err(bad("invalid embedded 64-bit LE BPF ELF"));
+    }
+    let e_shoff = u64_at(elf, 0, 40).ok_or_else(|| bad("ELF overflow"))?;
     let e_shentsize = u16::from_le_bytes(elf[58..60].try_into().unwrap()) as usize;
     let e_shnum = u16::from_le_bytes(elf[60..62].try_into().unwrap()) as usize;
     let e_shstrndx = u16::from_le_bytes(elf[62..64].try_into().unwrap()) as usize;
 
-    let shstr_hdr = e_shoff
-        .checked_add(e_shstrndx.checked_mul(e_shentsize).ok_or_else(|| AdtpError::Unsupported("ELF overflow".into()))?)
-        .ok_or_else(|| AdtpError::Unsupported("ELF overflow".into()))?;
-    if shstr_hdr + 40 > elf.len() {
-        return Err(AdtpError::Unsupported("truncated BPF ELF shstrtab".into()));
-    }
-    let str_off = u64::from_le_bytes(elf[shstr_hdr + 24..shstr_hdr + 32].try_into().unwrap()) as usize;
-    let str_sz = u64::from_le_bytes(elf[shstr_hdr + 32..shstr_hdr + 40].try_into().unwrap()) as usize;
-    if str_off + str_sz > elf.len() {
-        return Err(AdtpError::Unsupported("truncated BPF ELF string table".into()));
-    }
-    let str_tab = &elf[str_off..str_off + str_sz];
+    let shstr_hdr = e_shstrndx
+        .checked_mul(e_shentsize)
+        .and_then(|v| e_shoff.checked_add(v))
+        .ok_or_else(|| bad("ELF overflow"))?;
+    let str_off = u64_at(elf, shstr_hdr, 24).ok_or_else(|| bad("truncated BPF ELF shstrtab"))?;
+    let str_sz = u64_at(elf, shstr_hdr, 32).ok_or_else(|| bad("truncated BPF ELF shstrtab"))?;
+    let str_tab = str_off
+        .checked_add(str_sz)
+        .and_then(|end| elf.get(str_off..end))
+        .ok_or_else(|| bad("truncated BPF ELF string table"))?;
 
     for idx in 0..e_shnum {
-        let sh = e_shoff + idx * e_shentsize;
-        if sh + 40 > elf.len() {
+        let Some(sh) = idx
+            .checked_mul(e_shentsize)
+            .and_then(|v| e_shoff.checked_add(v))
+        else {
             break;
-        }
-        let name_off = u32::from_le_bytes(elf[sh..sh + 4].try_into().unwrap()) as usize;
-        if name_off >= str_tab.len() {
+        };
+        let Some(name) = field::<4>(elf, sh, 0) else {
+            break;
+        };
+        let name_off = u32::from_le_bytes(name) as usize;
+        let Some(rem) = str_tab.get(name_off..) else {
+            continue;
+        };
+        if rem.is_empty() {
             continue;
         }
-        let rem = &str_tab[name_off..];
         let nul = rem.iter().position(|&b| b == 0).unwrap_or(rem.len());
         if &rem[..nul] == target_sec.as_bytes() {
-            let off = u64::from_le_bytes(elf[sh + 24..sh + 32].try_into().unwrap()) as usize;
-            let sz = u64::from_le_bytes(elf[sh + 32..sh + 40].try_into().unwrap()) as usize;
-            if off + sz > elf.len() || sz == 0 || sz % 8 != 0 {
-                return Err(AdtpError::Unsupported("invalid BPF section bounds".into()));
+            let off = u64_at(elf, sh, 24).ok_or_else(|| bad("invalid BPF section bounds"))?;
+            let sz = u64_at(elf, sh, 32).ok_or_else(|| bad("invalid BPF section bounds"))?;
+            if sz == 0 || sz % 8 != 0 {
+                return Err(bad("invalid BPF section bounds"));
             }
-            return Ok(&elf[off..off + sz]);
+            return off
+                .checked_add(sz)
+                .and_then(|end| elf.get(off..end))
+                .ok_or_else(|| bad("invalid BPF section bounds"));
         }
     }
     Err(AdtpError::Unsupported(format!("BPF section {target_sec} not found")))
@@ -956,16 +980,14 @@ impl PacketCarrier for MimicCarrier {
                         // Server received client SYN -> reply SYN|ACK.
                         let (s_isn, s_ack) = {
                             let mut peers = self.peers.lock().unwrap();
-                            if peers.len() >= 1024 {
-                                let now = Instant::now();
-                                peers.retain(|_, p| {
-                                    let max_idle = if p.state.phase == FakeTcpPhase::Established {
-                                        Duration::from_secs(600)
-                                    } else {
-                                        Duration::from_secs(30)
-                                    };
-                                    now.saturating_duration_since(p.state.last_activity) < max_idle
-                                });
+                            if !admit_faketcp_peer(
+                                &mut peers,
+                                &src,
+                                MAX_FAKETCP_PEERS,
+                                Instant::now(),
+                                |p| &p.state,
+                            ) {
+                                continue;
                             }
                             let expected_ack = seq.wrapping_add(1);
                             if let Some(existing) = peers.get_mut(&src)
@@ -996,7 +1018,11 @@ impl PacketCarrier for MimicCarrier {
                         let mut to_flush: Vec<Vec<u8>> = Vec::new();
                         {
                             let mut peers = self.peers.lock().unwrap();
-                            let entry = peers.entry(src).or_insert_with(MimicPeerEntry::new_client);
+                            // Only a peer we sent a SYN to can answer with SYN+ACK; an
+                            // unsolicited one must not create state.
+                            let Some(entry) = peers.get_mut(&src) else {
+                                continue;
+                            };
                             entry.state.observe_peer_segment(seq, 1);
                             entry.state.phase = FakeTcpPhase::Established;
                             entry.unacked_rx_bytes = 0;
@@ -1033,6 +1059,17 @@ impl PacketCarrier for MimicCarrier {
 
                     let bare_ack_to_send = {
                         let mut peers = self.peers.lock().unwrap();
+                        // Mid-stream pickup (no SYN seen, e.g. after a NAT rebind) is kept,
+                        // but is subject to the same hard cap as SYN-created entries.
+                        if !admit_faketcp_peer(
+                            &mut peers,
+                            &src,
+                            MAX_FAKETCP_PEERS,
+                            Instant::now(),
+                            |p| &p.state,
+                        ) {
+                            continue;
+                        }
                         let entry = peers
                             .entry(src)
                             .or_insert_with(|| MimicPeerEntry::new_server_from_syn(seq));
@@ -1074,5 +1111,74 @@ impl PacketCarrier for MimicCarrier {
                 Err(io::Error::new(io::ErrorKind::Unsupported, "mimic unsupported"))
             }
         })
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// Minimal 64-bit LE ELF: header, `.shstrtab` data, 8 bytes of "code", 3 section headers.
+    fn tiny_elf() -> Vec<u8> {
+        let strtab = b"\0.shstrtab\0tc/egress\0";
+        let mut elf = vec![0u8; 64];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        let str_off = elf.len();
+        elf.extend_from_slice(strtab);
+        let code_off = elf.len();
+        elf.extend_from_slice(&[0xAA; 8]);
+        let shoff = elf.len();
+        let mut sh = |name: u32, off: usize, sz: usize| {
+            let mut h = [0u8; 64];
+            h[0..4].copy_from_slice(&name.to_le_bytes());
+            h[24..32].copy_from_slice(&(off as u64).to_le_bytes());
+            h[32..40].copy_from_slice(&(sz as u64).to_le_bytes());
+            elf.extend_from_slice(&h);
+        };
+        sh(0, 0, 0);
+        sh(1, str_off, strtab.len());
+        sh(11, code_off, 8);
+        elf[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+        elf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        elf[60..62].copy_from_slice(&3u16.to_le_bytes());
+        elf[62..64].copy_from_slice(&1u16.to_le_bytes());
+        elf
+    }
+
+    #[test]
+    fn elf_section_extraction_accepts_valid_object() {
+        let elf = tiny_elf();
+        assert_eq!(extract_elf_section(&elf, "tc/egress").unwrap(), &[0xAA; 8]);
+        assert!(extract_elf_section(&elf, "tc/ingress").is_err());
+    }
+
+    #[test]
+    fn elf_section_extraction_rejects_overflowing_offsets_without_panicking() {
+        let shoff = u64::from_le_bytes(tiny_elf()[40..48].try_into().unwrap()) as usize;
+        let huge = (u64::MAX - 7).to_le_bytes();
+
+        // Section header table offset near usize::MAX: `shstr_hdr + 40` used to wrap.
+        let mut elf = tiny_elf();
+        elf[40..48].copy_from_slice(&(u64::MAX - 64 - 30).to_le_bytes());
+        assert!(extract_elf_section(&elf, "tc/egress").is_err());
+
+        // String table offset/size whose sum wraps.
+        let mut elf = tiny_elf();
+        elf[shoff + 64 + 24..shoff + 64 + 32].copy_from_slice(&huge);
+        elf[shoff + 64 + 32..shoff + 64 + 40].copy_from_slice(&16u64.to_le_bytes());
+        assert!(extract_elf_section(&elf, "tc/egress").is_err());
+
+        // Target section offset/size whose sum wraps.
+        let mut elf = tiny_elf();
+        elf[shoff + 128 + 24..shoff + 128 + 32].copy_from_slice(&huge);
+        elf[shoff + 128 + 32..shoff + 128 + 40].copy_from_slice(&16u64.to_le_bytes());
+        assert!(extract_elf_section(&elf, "tc/egress").is_err());
+
+        // Target section pointing past the end of the file.
+        let mut elf = tiny_elf();
+        elf[shoff + 128 + 32..shoff + 128 + 40].copy_from_slice(&4096u64.to_le_bytes());
+        assert!(extract_elf_section(&elf, "tc/egress").is_err());
     }
 }

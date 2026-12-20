@@ -897,3 +897,449 @@ async fn e2e_unofficial_fast_ciphers_and_autofast_negotiation() {
         srv_task.await.unwrap();
     }
 }
+
+// ---------------------------------------------------------------------------
+// Error-path regressions (send/recv failures, limits, abnormal close, PMTU)
+// ---------------------------------------------------------------------------
+
+/// Wraps a carrier and injects faults on demand.
+struct FaultCarrier {
+    inner: Arc<SimEndpoint>,
+    /// Fail every `fail_every`-th short-header send (0 = off) while `fail_budget` lasts.
+    fail_every: AtomicU64,
+    fail_budget: AtomicU64,
+    short_sends: AtomicU64,
+    failed_sends: AtomicU64,
+    /// Pending injected receive errors.
+    recv_errors: AtomicU64,
+    /// Silently drop packets longer than this (0 = off).
+    blackhole_above: AtomicU64,
+}
+
+impl FaultCarrier {
+    fn new(inner: Arc<SimEndpoint>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            fail_every: AtomicU64::new(0),
+            fail_budget: AtomicU64::new(0),
+            short_sends: AtomicU64::new(0),
+            failed_sends: AtomicU64::new(0),
+            recv_errors: AtomicU64::new(0),
+            blackhole_above: AtomicU64::new(0),
+        })
+    }
+}
+
+impl PacketCarrier for FaultCarrier {
+    fn max_inner_payload(&self, link_mtu: usize, is_ipv6: bool) -> usize {
+        self.inner.max_inner_payload(link_mtu, is_ipv6)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn send_inner<'a>(&'a self, dst: SocketAddr, packet: &'a [u8]) -> CarrierFuture<'a, ()> {
+        Box::pin(async move {
+            let is_short = packet.first().is_some_and(|b| ((b >> 1) & 0x07) == 0);
+            if is_short {
+                let n = self.short_sends.fetch_add(1, Ordering::Relaxed) + 1;
+                let every = self.fail_every.load(Ordering::Relaxed);
+                if every > 0
+                    && n.is_multiple_of(every)
+                    && self
+                        .fail_budget
+                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| b.checked_sub(1))
+                        .is_ok()
+                {
+                    self.failed_sends.fetch_add(1, Ordering::Relaxed);
+                    return Err(io::Error::new(io::ErrorKind::WouldBlock, "injected send failure"));
+                }
+            }
+            let limit = self.blackhole_above.load(Ordering::Relaxed);
+            if limit > 0 && packet.len() as u64 > limit {
+                return Ok(());
+            }
+            self.inner.send_inner(dst, packet).await
+        })
+    }
+
+    fn recv_inner<'a>(&'a self, buf: &'a mut [u8]) -> CarrierFuture<'a, (usize, SocketAddr)> {
+        Box::pin(async move {
+            if self
+                .recv_errors
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "injected recv failure",
+                ));
+            }
+            self.inner.recv_inner(buf).await
+        })
+    }
+}
+
+fn fault_pair(port: u16) -> (Arc<FaultCarrier>, Arc<FaultCarrier>, SocketAddr) {
+    let client_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let server_addr: SocketAddr = format!("127.0.0.1:{}", port + 1).parse().unwrap();
+    let (c, s) = SimEndpoint::pair(client_addr, server_addr, 0.0, 0.0, 0, 0.0);
+    (FaultCarrier::new(c), FaultCarrier::new(s), server_addr)
+}
+
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i * 31 % 251) as u8).collect()
+}
+
+/// Echo server: every accepted stream is read to EOF and written back.
+fn spawn_echo_server(listener: AdtpListener) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Ok(conn) = listener.accept().await {
+            tokio::spawn(async move {
+                while let Ok(mut stream) = conn.accept_stream().await {
+                    tokio::spawn(async move {
+                        let mut data = Vec::new();
+                        if stream.read_to_end(&mut data).await.is_ok() {
+                            let _ = stream.write_all(&data).await;
+                            let _ = stream.shutdown().await;
+                        }
+                    });
+                }
+            });
+        }
+    })
+}
+
+async fn echo_roundtrip(conn: &calibox_adtp::AdtpConnection, len: usize) {
+    let payload = pattern(len);
+    let mut s = conn.open_stream().await.unwrap();
+    s.write_all(&payload).await.unwrap();
+    s.shutdown().await.unwrap();
+    let mut got = Vec::new();
+    s.read_to_end(&mut got).await.unwrap();
+    assert_eq!(got.len(), payload.len());
+    assert!(got == payload, "echoed payload differs");
+}
+
+/// H2 / L4: a carrier send failure must not lose the frames of that packet.
+#[tokio::test]
+async fn e2e_send_failures_do_not_lose_stream_data() {
+    for mode in [AdtpMode::Retransmit, AdtpMode::Fec] {
+        let port = if mode == AdtpMode::Retransmit { 42001 } else { 42011 };
+        let (client_carrier, server_carrier, server_addr) = fault_pair(port);
+        let mut srv_cfg = base_server_config(server_addr);
+        srv_cfg.mode = mode;
+        let mut cli_cfg = base_client_config(server_addr);
+        cli_cfg.mode = mode;
+
+        let listener = AdtpListener::with_carrier(srv_cfg, server_carrier.clone()).unwrap();
+        let srv = spawn_echo_server(listener);
+        let pool = AdtpClientPool::with_carrier(cli_cfg, client_carrier.clone()).unwrap();
+        let conn = pool.connect().await.unwrap();
+
+        // Both directions fail every 4th data packet for a while.
+        for c in [&client_carrier, &server_carrier] {
+            c.fail_budget.store(60, Ordering::Relaxed);
+            c.fail_every.store(4, Ordering::Relaxed);
+        }
+        tokio::time::timeout(Duration::from_secs(30), echo_roundtrip(&conn, 400_000))
+            .await
+            .unwrap_or_else(|_| panic!("{mode:?}: transfer stalled after carrier send failures"));
+        assert!(client_carrier.failed_sends.load(Ordering::Relaxed) > 0);
+        assert!(server_carrier.failed_sends.load(Ordering::Relaxed) > 0);
+
+        conn.close(0, "done");
+        srv.abort();
+    }
+}
+
+/// M1: transient receive errors must not kill the listener or an established connection.
+#[tokio::test]
+async fn e2e_transient_recv_errors_do_not_stop_listener_or_connection() {
+    let (client_carrier, server_carrier, server_addr) = fault_pair(42021);
+    // The very first server receive fails (before any handshake arrives).
+    server_carrier.recv_errors.store(3, Ordering::Relaxed);
+
+    let listener =
+        AdtpListener::with_carrier(base_server_config(server_addr), server_carrier.clone()).unwrap();
+    let srv = spawn_echo_server(listener);
+    let pool =
+        AdtpClientPool::with_carrier(base_client_config(server_addr), client_carrier.clone()).unwrap();
+    let conn = tokio::time::timeout(Duration::from_secs(5), pool.connect())
+        .await
+        .expect("listener must survive recv errors")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), echo_roundtrip(&conn, 20_000))
+        .await
+        .unwrap();
+
+    // Errors on an established connection, both sides.
+    client_carrier.recv_errors.store(5, Ordering::Relaxed);
+    server_carrier.recv_errors.store(5, Ordering::Relaxed);
+    tokio::time::timeout(Duration::from_secs(10), echo_roundtrip(&conn, 50_000))
+        .await
+        .expect("connection must survive recv errors");
+    assert!(!conn.is_closed());
+    assert_eq!(client_carrier.recv_errors.load(Ordering::Relaxed), 0);
+    assert_eq!(server_carrier.recv_errors.load(Ordering::Relaxed), 0);
+
+    conn.close(0, "done");
+    srv.abort();
+}
+
+/// M3 / L1: closing the connection before FIN surfaces as an error, and `closed()` resolves
+/// even when it is called after the connection is already gone.
+#[tokio::test]
+async fn e2e_abrupt_close_is_an_error_and_closed_is_not_missed() {
+    let listener = AdtpListener::bind(base_server_config("127.0.0.1:0".parse().unwrap()))
+        .await
+        .unwrap();
+    let srv_addr = listener.local_addr();
+
+    let srv_task = tokio::spawn(async move {
+        let conn = listener.accept().await.unwrap();
+        let mut s = conn.accept_stream().await.unwrap();
+        let mut data = Vec::new();
+        let res = s.read_to_end(&mut data).await;
+        (res.map_err(|e| e.kind()), data, conn)
+    });
+
+    let pool = AdtpClientPool::new(base_client_config(srv_addr)).unwrap();
+    let conn = pool.connect().await.unwrap();
+    let mut s = conn.open_stream().await.unwrap();
+    s.write_all(b"truncated-body").await.unwrap();
+    s.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // No FIN: the connection goes away mid-stream.
+    conn.close(7, "abort");
+
+    let (res, data, srv_conn) = tokio::time::timeout(Duration::from_secs(5), srv_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(data, b"truncated-body");
+    assert_eq!(res, Err(io::ErrorKind::ConnectionAborted), "truncation must not look like EOF");
+
+    // Both connections are long closed by now; `closed()` must still resolve.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(conn.is_closed() && srv_conn.is_closed());
+    tokio::time::timeout(Duration::from_secs(1), conn.closed())
+        .await
+        .expect("closed() after close must not hang");
+    tokio::time::timeout(Duration::from_secs(1), srv_conn.closed())
+        .await
+        .expect("closed() after close must not hang");
+
+    // The local stream reports the loss as well.
+    let mut buf = Vec::new();
+    assert!(s.read_to_end(&mut buf).await.is_err());
+}
+
+/// H1: dropping handles of streams the peer is still sending on must not eat the
+/// connection-level receive window.
+#[tokio::test]
+async fn e2e_dropped_streams_do_not_leak_connection_window() {
+    let mut srv_cfg = base_server_config("127.0.0.1:0".parse().unwrap());
+    srv_cfg.perf.conn_window = 256 * 1024;
+    srv_cfg.perf.stream_window = 64 * 1024;
+    let listener = AdtpListener::bind(srv_cfg).await.unwrap();
+    let srv_addr = listener.local_addr();
+
+    const DROPPED: usize = 24;
+    let srv_task = tokio::spawn(async move {
+        let conn = listener.accept().await.unwrap();
+        // Drop the first streams unread, as an application error path would.
+        for _ in 0..DROPPED {
+            let mut s = conn.accept_stream().await.unwrap();
+            let mut b = [0u8; 16];
+            s.read_exact(&mut b).await.unwrap();
+            drop(s);
+        }
+        // The last stream must still get the whole connection window to work with.
+        let mut s = conn.accept_stream().await.unwrap();
+        let mut data = Vec::new();
+        s.read_to_end(&mut data).await.unwrap();
+        s.write_all(&(data.len() as u64).to_be_bytes()).await.unwrap();
+        s.shutdown().await.unwrap();
+        conn.closed().await;
+    });
+
+    let pool = AdtpClientPool::new(base_client_config(srv_addr)).unwrap();
+    let conn = pool.connect().await.unwrap();
+    // 24 streams x 64 KiB stream window = 6x the 256 KiB connection window.
+    let mut writers = Vec::new();
+    for _ in 0..DROPPED {
+        let mut s = conn.open_stream().await.unwrap();
+        writers.push(tokio::spawn(async move {
+            // Ends with an error once the peer's STOP_SENDING arrives; never hangs.
+            let _ = s.write_all(&pattern(200_000)).await;
+            let _ = s.shutdown().await;
+        }));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for w in writers {
+        tokio::time::timeout(Duration::from_secs(20), w)
+            .await
+            .expect("writer on a stream the peer dropped must not hang")
+            .unwrap();
+    }
+
+    let mut s = conn.open_stream().await.unwrap();
+    let fut = async {
+        s.write_all(&pattern(1_000_000)).await.unwrap();
+        s.shutdown().await.unwrap();
+        let mut len = [0u8; 8];
+        s.read_exact(&mut len).await.unwrap();
+        u64::from_be_bytes(len)
+    };
+    let got = tokio::time::timeout(Duration::from_secs(30), fut)
+        .await
+        .expect("connection window leaked by dropped streams");
+    assert_eq!(got, 1_000_000);
+    conn.close(0, "done");
+    srv_task.await.unwrap();
+}
+
+/// M2: `max_streams` is enforced on the opener, and unread datagrams are bounded.
+#[tokio::test]
+async fn e2e_max_streams_and_datagram_queue_are_bounded() {
+    let mut srv_cfg = base_server_config("127.0.0.1:0".parse().unwrap());
+    srv_cfg.max_streams = 4;
+    let listener = AdtpListener::bind(srv_cfg).await.unwrap();
+    let srv_addr = listener.local_addr();
+    let srv_task = tokio::spawn(async move {
+        let conn = listener.accept().await.unwrap();
+        // Never reads datagrams until the flood is over.
+        let mut s = conn.accept_stream().await.unwrap();
+        let mut b = [0u8; 4];
+        s.read_exact(&mut b).await.unwrap();
+        let mut n = 0usize;
+        while let Ok(Ok(_)) =
+            tokio::time::timeout(Duration::from_millis(300), conn.recv_datagram()).await
+        {
+            n += 1;
+        }
+        n
+    });
+
+    let pool = AdtpClientPool::new(base_client_config(srv_addr)).unwrap();
+    let conn = pool.connect().await.unwrap();
+
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(conn.open_stream().await.unwrap());
+    }
+    assert!(
+        matches!(conn.open_stream().await, Err(calibox_adtp::AdtpError::StreamLimit)),
+        "5th concurrent stream must be refused locally"
+    );
+
+    for i in 0..5000u32 {
+        conn.send_datagram(Bytes::from(i.to_be_bytes().to_vec())).unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    held[0].write_all(b"done").await.unwrap();
+    held[0].flush().await.unwrap();
+
+    let buffered = tokio::time::timeout(Duration::from_secs(10), srv_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(buffered > 0);
+    assert!(buffered <= 1024, "unread datagrams must be bounded, got {buffered}");
+
+    // A finished stream frees its slot.
+    let mut first = held.remove(0);
+    first.shutdown().await.unwrap();
+    drop(first);
+    let reopened = async {
+        loop {
+            if let Ok(s) = conn.open_stream().await {
+                break s;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), reopened)
+        .await
+        .expect("stream slot must be released");
+    conn.close(0, "done");
+}
+
+/// M4: callers of a pool whose server is unreachable fail together, not one handshake
+/// timeout after another.
+#[tokio::test]
+async fn e2e_pool_does_not_serialize_callers_behind_a_failing_handshake() {
+    // Nobody reads the server end: every handshake times out.
+    let (client_carrier, _server_carrier, server_addr) = fault_pair(42031);
+    let mut cfg = base_client_config(server_addr);
+    cfg.handshake_timeout_ms = 1_000;
+    let pool = Arc::new(AdtpClientPool::with_carrier(cfg, client_carrier).unwrap());
+
+    let t0 = std::time::Instant::now();
+    assert!(pool.open_stream().await.is_err());
+    let single = t0.elapsed();
+
+    let t1 = std::time::Instant::now();
+    let mut tasks = Vec::new();
+    for _ in 0..4 {
+        let pool = Arc::clone(&pool);
+        tasks.push(tokio::spawn(async move { pool.open_stream().await.is_err() }));
+    }
+    for t in tasks {
+        assert!(t.await.unwrap());
+    }
+    let concurrent = t1.elapsed();
+    assert!(
+        concurrent < single * 2,
+        "4 concurrent callers took {concurrent:?}, one handshake failure takes {single:?}"
+    );
+}
+
+/// M5: when the path stops carrying the discovered MTU, the connection falls back to the
+/// base MTU instead of blackholing every full-size packet.
+#[tokio::test]
+async fn e2e_pmtu_blackhole_falls_back_to_initial_mtu() {
+    let (client_carrier, server_carrier, server_addr) = fault_pair(42041);
+    let mut srv_cfg = base_server_config(server_addr);
+    srv_cfg.mode = AdtpMode::Retransmit;
+    srv_cfg.mtu.initial = 1200;
+    srv_cfg.mtu.max = 1240;
+    let mut cli_cfg = base_client_config(server_addr);
+    cli_cfg.mode = AdtpMode::Retransmit;
+    cli_cfg.mtu.initial = 1200;
+    cli_cfg.mtu.max = 1240;
+
+    let listener = AdtpListener::with_carrier(srv_cfg, server_carrier.clone()).unwrap();
+    let srv = spawn_echo_server(listener);
+    let pool = AdtpClientPool::with_carrier(cli_cfg, client_carrier.clone()).unwrap();
+    let conn = pool.connect().await.unwrap();
+    echo_roundtrip(&conn, 10_000).await;
+
+    // Wait for PMTUD to raise the MTU (first probe fires 10 s after connect).
+    let raised = async {
+        loop {
+            if conn.stats().current_mtu > 1200 {
+                break;
+            }
+            // Keep the connection busy so probes get acknowledged.
+            echo_roundtrip(&conn, 2_000).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(25), raised)
+        .await
+        .expect("PMTUD should have raised the MTU");
+
+    // The path shrinks: anything above the base MTU now vanishes silently.
+    client_carrier.blackhole_above.store(1200, Ordering::Relaxed);
+    server_carrier.blackhole_above.store(1200, Ordering::Relaxed);
+    tokio::time::timeout(Duration::from_secs(30), echo_roundtrip(&conn, 300_000))
+        .await
+        .expect("transfer must recover from a PMTU blackhole");
+    assert_eq!(conn.stats().current_mtu, 1200);
+
+    conn.close(0, "done");
+    srv.abort();
+}

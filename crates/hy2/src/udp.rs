@@ -36,7 +36,7 @@ impl Packet {
         header.put_u32(self.session);
         header.put_u16(packet_id);
         header.extend_from_slice(&[0, 1]);
-        wire::put_field(&mut header, self.address.as_bytes());
+        wire::put_field(&mut header, self.address.as_bytes())?;
         Ok(header)
     }
 
@@ -614,7 +614,7 @@ mod tests {
     async fn reassembles_out_of_order_and_discards_duplicates() -> Result<()> {
         let mut rx = Receiver::default();
         let mut frame = vec![0, 0, 0, 9, 0, 1, 1, 2];
-        wire::put_field(&mut frame, b"host.invalid:53");
+        wire::put_field(&mut frame, b"host.invalid:53")?;
         frame.extend_from_slice(b"two");
         assert!(rx.decode(&frame).await?.is_none());
         assert!(rx.decode(&frame).await?.is_none());
@@ -638,7 +638,7 @@ mod tests {
             frame.extend_from_slice(&1u32.to_be_bytes());
             frame.extend_from_slice(&pid.to_be_bytes());
             frame.extend_from_slice(&[0, 2]);
-            wire::put_field(&mut frame, b"host.invalid:53");
+            wire::put_field(&mut frame, b"host.invalid:53")?;
             frame.extend_from_slice(b"part1");
             assert!(rx.decode(&frame).await?.is_none());
         }
@@ -650,7 +650,7 @@ mod tests {
         f0.extend_from_slice(&1u32.to_be_bytes());
         f0.extend_from_slice(&new_pid.to_be_bytes());
         f0.extend_from_slice(&[0, 2]);
-        wire::put_field(&mut f0, b"host.invalid:53");
+        wire::put_field(&mut f0, b"host.invalid:53")?;
         f0.extend_from_slice(b"alpha");
         assert!(rx.decode(&f0).await?.is_none());
         assert_eq!(rx.partial.len(), MAX_PARTIAL);
@@ -661,7 +661,7 @@ mod tests {
         f1.extend_from_slice(&1u32.to_be_bytes());
         f1.extend_from_slice(&new_pid.to_be_bytes());
         f1.extend_from_slice(&[1, 2]);
-        wire::put_field(&mut f1, b"host.invalid:53");
+        wire::put_field(&mut f1, b"host.invalid:53")?;
         f1.extend_from_slice(b"beta");
         let packet = rx.decode(&f1).await?.unwrap();
         assert_eq!(packet.payload, b"alphabeta");
