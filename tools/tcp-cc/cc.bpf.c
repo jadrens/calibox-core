@@ -1,0 +1,1087 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * calibox TCP congestion control as BPF struct_ops (Linux 6.10+).
+ *
+ *   cb_bbr{,_cons,_aggr,_insane}       BBRv3-based, per-path warm start
+ *   cb_brutal                           fixed rate with loss compensation,
+ *                                       algorithm of apernet/tcp-brutal (per socket)
+ *
+ * Model based on https://github.com/google/bbr/blob/v3/net/ipv4/tcp_bbr.c
+ * Stock Linux lacks Google's per-skb loss snapshots. Use packet-timed
+ * rounds and tcp_sock counters instead. All timestamps below are TCP time.
+ */
+#include "vmlinux.h"
+#include <bpf/bpf_helpers.h>
+#include <bpf/bpf_tracing.h>
+#include "cbcc.h"
+#include "tuning.bpf.h"
+
+#ifndef PEAK_CAPACITY
+#define PEAK_CAPACITY 128
+#endif
+#ifndef BRUTAL_NAME
+#define BRUTAL_NAME "cb_brutal"
+#endif
+
+#define AF_INET 2
+#define AF_INET6 10
+#define TCP_CONG_NON_RESTRICTED 0x1
+#define TCP_INFINITE_SSTHRESH 0x7fffffff
+#define TCP_INIT_CWND 10
+#define USEC_PER_SEC 1000000ULL
+#define USEC_PER_MSEC 1000ULL
+#define NSEC_PER_USEC 1000ULL
+#define GSO_LEGACY_MAX_SIZE 65536
+#define MAX_TCP_HEADER 320
+
+#define BW_SCALE 24
+#define BW_UNIT (1 << BW_SCALE)
+#define BBR_SCALE 8
+#define BBR_UNIT (1 << BBR_SCALE)
+enum { PROBE_UP, PROBE_DOWN, PROBE_CRUISE, PROBE_REFILL };
+#define MAX_RATE 125000000000ULL
+
+enum { BBR_STARTUP, BBR_DRAIN, BBR_PROBE_BW, BBR_PROBE_RTT };
+
+#define F_PACKET_CONSERVATION 0x01
+#define F_ROUND_START 0x02
+#define F_IDLE_RESTART 0x04
+#define F_PROBE_RTT_ROUND_DONE 0x08
+#define F_TUNED 0x10
+#define F_FULL_BW_REACHED 0x40
+#define F_HAS_SEEN_RTT 0x80
+
+/* Must fit the 104-byte icsk_ca_priv of mainline kernels. */
+struct cbbr {
+	u32 min_rtt_us;
+	u32 min_rtt_stamp; /* ms */
+	u32 probe_rtt_done_stamp; /* ms, 0 = unset */
+	u32 next_rtt_delivered;
+	u32 bw_prev, bw_cur, bw_lo;
+	u32 inflight_hi, inflight_lo;
+	u32 bw_latest, inflight_latest; /* delivery maxima in current round */
+	u32 round_lost, round_delivered;
+	u32 up_acks, probe_deadline;
+	u32 prior_cwnd;
+	u32 full_bw;
+	u16 pacing_gain;
+	u16 cwnd_gain;
+	u64 ack_epoch_mstamp;
+	u16 extra_acked[2];
+	u32 ack_epoch_acked;
+	u8 mode, prev_ca_state, cycle_idx, full_bw_cnt;
+	u8 rounds_since_probe, extra_acked_win_rtts, extra_acked_win_idx, flags;
+	u8 up_rounds, loss_events;
+	u32 probe_rtt_stamp;
+};
+_Static_assert(sizeof(struct cbbr) <= 104, "cbbr exceeds icsk_ca_priv");
+
+#define W_ACTIVE 0x1  /* history pacing floor in effect */
+#define W_KEY 0x2     /* path key valid, learning enabled */
+#define W_TARGET 0x4  /* warm start used send history, eligible for downgrade */
+
+struct {
+	__uint(type, BPF_MAP_TYPE_SK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, struct cbcc_sock);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} cbcc_sock SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, PEAK_CAPACITY);
+	__type(key, struct cbcc_path);
+	__type(value, struct cbcc_peak);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} cbcc_peak SEC(".maps");
+
+#define G(x) ((u32)(BBR_UNIT * (x) / 1000))
+/* Runtime tunable through the object's .data map (ctl.py). */
+struct cbcc_profile cbcc_profiles[CBCC_PROFILES] = {
+	[CBCC_PROFILE_STANDARD] = {
+		.startup_pacing_gain = G(2770) + 1, .startup_cwnd_gain = G(2000),
+		.drain_gain = BBR_UNIT * 1000 / 2885, .cwnd_gain = G(2000),
+		.probe_up_gain = G(1250), .probe_down_gain = G(910),
+		.full_bw_thresh = G(1250), .full_bw_cnt = 3, .startup_loss_pct = 2,
+		.min_rtt_win_ms = 10000, .probe_rtt_ms = 200, .extra_acked_gain = BBR_UNIT,
+		.loss_thresh_pct = 2, .cwnd_min_target = 4,
+		.warm_default = 1, .warm_cwnd_cap = 384, .warm_rx_cwnd_cap = 32,
+		.warm_pacing_pct = 100, .warm_bdp_pct = 100, .warm_rounds = 4, .downgrade_pct = 75,
+	},
+	[CBCC_PROFILE_CONSERVATIVE] = {
+		.startup_pacing_gain = G(2250), .startup_cwnd_gain = G(2000),
+		.drain_gain = BBR_UNIT * 1000 / 2250, .cwnd_gain = G(1750),
+		.probe_up_gain = G(1250), .probe_down_gain = G(910),
+		.full_bw_thresh = G(1250), .full_bw_cnt = 2, .startup_loss_pct = 2,
+		.min_rtt_win_ms = 10000, .probe_rtt_ms = 200, .extra_acked_gain = BBR_UNIT / 2,
+		.loss_thresh_pct = 2, .cwnd_min_target = 4,
+		.warm_default = 1, .warm_cwnd_cap = 96, .warm_rx_cwnd_cap = 16,
+		.warm_pacing_pct = 75, .warm_bdp_pct = 75, .warm_rounds = 3, .downgrade_pct = 75,
+	},
+	[CBCC_PROFILE_AGGRESSIVE] = {
+		.startup_pacing_gain = G(3500), .startup_cwnd_gain = G(2500),
+		.drain_gain = BBR_UNIT * 1000 / 3500, .cwnd_gain = G(2500),
+		.probe_up_gain = G(1250), .probe_down_gain = G(910),
+		.full_bw_thresh = G(1250), .full_bw_cnt = 4, .startup_loss_pct = 2,
+		.min_rtt_win_ms = 10000, .probe_rtt_ms = 200, .extra_acked_gain = BBR_UNIT,
+		.loss_thresh_pct = 2, .cwnd_min_target = 4,
+		.warm_default = 1, .warm_cwnd_cap = 1536, .warm_rx_cwnd_cap = 64,
+		.warm_pacing_pct = 100, .warm_bdp_pct = 100, .warm_rounds = 6, .downgrade_pct = 75,
+	},
+	[CBCC_PROFILE_INSANE] = {
+		.startup_pacing_gain = G(5000), .startup_cwnd_gain = G(3000),
+		.drain_gain = BBR_UNIT * 1000 / 5000, .cwnd_gain = G(3000),
+		.probe_up_gain = G(1500), .probe_down_gain = G(910),
+		.full_bw_thresh = G(1250), .full_bw_cnt = 5, .startup_loss_pct = 2,
+		.min_rtt_win_ms = 10000, .probe_rtt_ms = 200, .extra_acked_gain = BBR_UNIT,
+		.loss_thresh_pct = 2, .cwnd_min_target = 4,
+		.warm_default = 1, .warm_cwnd_cap = 0, .warm_rx_cwnd_cap = 96,
+		.warm_pacing_pct = 125, .warm_bdp_pct = 125, .warm_rounds = 8, .downgrade_pct = 75,
+	},
+};
+
+#define inline_fn static __always_inline
+
+inline_fn struct tcp_sock *tcp_sk(const struct sock *sk) { return (struct tcp_sock *)sk; }
+inline_fn struct inet_connection_sock *inet_csk(const struct sock *sk)
+{
+	return (struct inet_connection_sock *)sk;
+}
+inline_fn void *ca_priv(const struct sock *sk) { return (void *)inet_csk(sk)->icsk_ca_priv; }
+inline_fn bool before(u32 a, u32 b) { return (s32)(a - b) < 0; }
+inline_fn bool after(u32 a, u32 b) { return before(b, a); }
+inline_fn u32 min_u32(u32 a, u32 b) { return a < b ? a : b; }
+inline_fn u32 max_u32(u32 a, u32 b) { return a > b ? a : b; }
+inline_fn u64 min_u64(u64 a, u64 b) { return a < b ? a : b; }
+inline_fn u64 max_u64(u64 a, u64 b) { return a > b ? a : b; }
+inline_fn u32 now_ms(const struct tcp_sock *tp) { return (u32)(tp->tcp_mstamp / USEC_PER_MSEC); }
+inline_fn u32 in_flight(const struct tcp_sock *tp)
+{
+	return tp->packets_out - (tp->sacked_out + tp->lost_out) + tp->retrans_out;
+}
+inline_fn s64 us_delta(u64 t1, u64 t0) { return t1 > t0 ? (s64)(t1 - t0) : 0; }
+
+/* ---------------------------------------------------------------- BBR ---- */
+
+inline_fn bool full_bw_reached(const struct cbbr *b) { return b->flags & F_FULL_BW_REACHED; }
+inline_fn u32 max_bw(const struct cbbr *b) { return max_u32(b->bw_prev, b->bw_cur); }
+inline_fn u32 bbr_bw(const struct cbbr *b) { return min_u32(max_bw(b), b->bw_lo); }
+inline_fn u16 extra_acked(const struct cbbr *b)
+{
+	return b->extra_acked[0] > b->extra_acked[1] ? b->extra_acked[0] : b->extra_acked[1];
+}
+
+inline_fn u64 rate_bytes_per_sec(const struct sock *sk, u64 rate, u32 gain)
+{
+	rate *= tcp_sk(sk)->mss_cache;
+	rate *= gain;
+	rate >>= BBR_SCALE;
+	rate *= USEC_PER_SEC / 100 * 99; /* 1% pacing margin */
+	return rate >> BW_SCALE;
+}
+
+/* bw (packets/us << BW_SCALE) to bytes/s without gain or margin */
+inline_fn u64 bw_bytes(const struct sock *sk, u32 bw)
+{
+	return ((u64)bw * tcp_sk(sk)->mss_cache * USEC_PER_SEC) >> BW_SCALE;
+}
+
+inline_fn u64 bw_to_pacing_rate(struct sock *sk, u32 bw, u32 gain)
+{
+	return min_u64(rate_bytes_per_sec(sk, bw, gain), sk->sk_max_pacing_rate);
+}
+
+inline_fn void init_pacing_rate_from_rtt(struct sock *sk, struct cbbr *b,
+					 const struct cbcc_profile *p)
+{
+	struct tcp_sock *tp = tcp_sk(sk);
+	u32 rtt_us;
+
+	if (tp->srtt_us) {
+		rtt_us = max_u32(tp->srtt_us >> 3, 1);
+		b->flags |= F_HAS_SEEN_RTT;
+	} else {
+		rtt_us = USEC_PER_MSEC;
+	}
+	u64 bw = (u64)tp->snd_cwnd * BW_UNIT / rtt_us;
+	sk->sk_pacing_rate = bw_to_pacing_rate(sk, bw, p->startup_pacing_gain);
+}
+
+inline_fn void set_pacing_rate(struct sock *sk, struct cbbr *b, const struct cbcc_profile *p,
+			       u32 bw, u32 gain)
+{
+	u64 rate = bw_to_pacing_rate(sk, bw, gain);
+
+	if (!(b->flags & F_HAS_SEEN_RTT) && tcp_sk(sk)->srtt_us)
+		init_pacing_rate_from_rtt(sk, b, p);
+	if (rate && (full_bw_reached(b) || rate > sk->sk_pacing_rate))
+		sk->sk_pacing_rate = rate;
+}
+
+inline_fn u32 min_tso_segs(const struct sock *sk)
+{
+	return sk->sk_pacing_rate < (1200000 >> 3) ? 1 : 2;
+}
+
+inline_fn u32 tso_segs_goal(const struct sock *sk)
+{
+	u64 bytes = min_u64(sk->sk_pacing_rate >> sk->sk_pacing_shift,
+			    GSO_LEGACY_MAX_SIZE - 1 - MAX_TCP_HEADER);
+	u32 segs = max_u32(bytes / tcp_sk(sk)->mss_cache, min_tso_segs(sk));
+	return min_u32(segs, 0x7f);
+}
+
+inline_fn void save_cwnd(struct sock *sk, struct cbbr *b)
+{
+	u32 cwnd = tcp_sk(sk)->snd_cwnd;
+
+	if (b->prev_ca_state < TCP_CA_Recovery && b->mode != BBR_PROBE_RTT)
+		b->prior_cwnd = cwnd;
+	else
+		b->prior_cwnd = max_u32(b->prior_cwnd, cwnd);
+}
+
+inline_fn u32 bdp(const struct cbbr *b, u32 bw, u32 gain)
+{
+	if (b->min_rtt_us == ~0U)
+		return TCP_INIT_CWND;
+	u64 w = (u64)bw * b->min_rtt_us;
+	return (((w * gain) >> BBR_SCALE) + BW_UNIT - 1) / BW_UNIT;
+}
+
+inline_fn u32 quantization_budget(const struct sock *sk, const struct cbbr *b, u32 cwnd)
+{
+	cwnd += 3 * tso_segs_goal(sk);
+	cwnd = (cwnd + 1) & ~1U;
+	if (b->mode == BBR_PROBE_BW && b->cycle_idx == PROBE_UP)
+		cwnd += 2;
+	return cwnd;
+}
+
+inline_fn u32 inflight(const struct sock *sk, const struct cbbr *b, u32 bw, u32 gain)
+{
+	return quantization_budget(sk, b, bdp(b, bw, gain));
+}
+
+inline_fn u32 packets_in_net_at_edt(const struct sock *sk, const struct cbbr *b, u32 inflight_now)
+{
+	const struct tcp_sock *tp = tcp_sk(sk);
+	u64 now_ns = tp->tcp_clock_cache;
+	u64 edt_ns = max_u64(tp->tcp_wstamp_ns, now_ns);
+	u64 interval_us = (edt_ns - now_ns) / NSEC_PER_USEC;
+	u32 interval_delivered = ((u64)bbr_bw(b) * interval_us) >> BW_SCALE;
+	u32 inflight_at_edt = inflight_now;
+
+	if (b->pacing_gain > BBR_UNIT)
+		inflight_at_edt += tso_segs_goal(sk);
+	if (interval_delivered >= inflight_at_edt)
+		return 0;
+	return inflight_at_edt - interval_delivered;
+}
+
+inline_fn u32 ack_aggregation_cwnd(const struct cbbr *b, const struct cbcc_profile *p)
+{
+	if (!p->extra_acked_gain || !full_bw_reached(b))
+		return 0;
+	u32 max_aggr = ((u64)bbr_bw(b) * 100000) / BW_UNIT; /* 100 ms */
+	u32 aggr = (p->extra_acked_gain * extra_acked(b)) >> BBR_SCALE;
+	return min_u32(aggr, max_aggr);
+}
+
+inline_fn u32 probe_rtt_cwnd(const struct cbbr *b, const struct cbcc_profile *p)
+{
+	return max_u32(p->cwnd_min_target, bdp(b, bbr_bw(b), BBR_UNIT / 2));
+}
+
+inline_fn u32 headroom(const struct cbbr *b)
+{
+	return b->inflight_hi == ~0U ? ~0U : (u64)b->inflight_hi * 85 / 100;
+}
+
+inline_fn void set_cwnd(struct sock *sk, struct cbbr *b, const struct cbcc_profile *p,
+			const struct rate_sample *rs, u32 acked, u32 bw, u32 gain)
+{
+	struct tcp_sock *tp = tcp_sk(sk);
+	u32 cwnd = tp->snd_cwnd, target, cap;
+
+	if (!acked)
+		goto done;
+
+	/* bbr_set_cwnd_to_recover_or_restore */
+	u8 prev = b->prev_ca_state, state = inet_csk(sk)->icsk_ca_state;
+	if (rs->losses > 0)
+		cwnd = (s32)(cwnd - rs->losses) > 1 ? cwnd - rs->losses : 1;
+	if (state == TCP_CA_Recovery && prev != TCP_CA_Recovery) {
+		b->flags |= F_PACKET_CONSERVATION;
+		b->next_rtt_delivered = tp->delivered;
+		cwnd = in_flight(tp) + acked;
+	} else if (prev >= TCP_CA_Recovery && state < TCP_CA_Recovery) {
+		cwnd = max_u32(cwnd, b->prior_cwnd);
+		b->flags &= ~F_PACKET_CONSERVATION;
+	}
+	b->prev_ca_state = state;
+	if (b->flags & F_PACKET_CONSERVATION) {
+		cwnd = max_u32(cwnd, in_flight(tp) + acked);
+		goto done;
+	}
+
+	target = bdp(b, bw, gain);
+	target += ack_aggregation_cwnd(b, p);
+	target = quantization_budget(sk, b, target);
+	if (full_bw_reached(b))
+		cwnd = min_u32(cwnd + acked, target);
+	else if (cwnd < target || tp->delivered < TCP_INIT_CWND)
+		cwnd = cwnd + acked;
+	cwnd = max_u32(cwnd, p->cwnd_min_target);
+done:
+	cap = b->inflight_hi;
+	if (b->mode == BBR_PROBE_RTT) {
+		cwnd = min_u32(cwnd, probe_rtt_cwnd(b, p));
+		cap = headroom(b);
+	} else if (b->mode == BBR_PROBE_BW && b->cycle_idx == PROBE_CRUISE) {
+		cap = headroom(b);
+	}
+	cap = max_u32(p->cwnd_min_target, min_u32(cap, b->inflight_lo));
+	tp->snd_cwnd = min_u32(min_u32(cwnd, cap), tp->snd_cwnd_clamp);
+}
+
+inline_fn u32 cycle_gain(const struct cbcc_profile *p, u32 idx)
+{
+	return idx == PROBE_UP ? p->probe_up_gain :
+	       idx == PROBE_DOWN ? p->probe_down_gain : BBR_UNIT;
+}
+
+inline_fn void start_down(struct sock *sk, struct cbbr *b)
+{
+	u32 rnd = bpf_get_prandom_u32();
+	b->cycle_idx = PROBE_DOWN;
+	b->probe_deadline = now_ms(tcp_sk(sk)) + 2000 + rnd % 1000;
+	b->rounds_since_probe = rnd & 1;
+	b->up_acks = b->up_rounds = 0;
+	if (b->bw_cur) {
+		b->bw_prev = b->bw_cur;
+		b->bw_cur = 0;
+	}
+}
+
+inline_fn void reset_probe_bw_mode(struct sock *sk, struct cbbr *b)
+{
+	b->mode = BBR_PROBE_BW;
+	start_down(sk, b);
+}
+
+inline_fn void reset_mode(struct sock *sk, struct cbbr *b)
+{
+	b->bw_lo = b->inflight_lo = ~0U;
+	if (!full_bw_reached(b))
+		b->mode = BBR_STARTUP;
+	else
+		reset_probe_bw_mode(sk, b);
+}
+
+/* On stock kernels count loss-bearing ACKs and lost packets separately.
+ * Finish the old round before folding in the next delivery sample. */
+inline_fn void finish_round(struct sock *sk, struct cbbr *b, const struct cbcc_profile *p)
+{
+	struct tcp_sock *tp = tcp_sk(sk);
+	u32 lost = tp->lost - b->round_lost;
+	u32 delivered = tp->delivered - b->round_delivered;
+	u32 events = b->loss_events;
+	b->round_lost = tp->lost;
+	b->round_delivered = tp->delivered;
+	b->loss_events = 0;
+	u32 latest = b->bw_latest, flight = b->inflight_latest;
+	b->bw_latest = b->inflight_latest = 0;
+	if (!lost || !max_bw(b))
+		return;
+	bool startup = b->mode == BBR_STARTUP;
+	bool up = b->mode == BBR_PROBE_BW && b->cycle_idx == PROBE_UP;
+	u32 pct = startup ? p->startup_loss_pct : p->loss_thresh_pct;
+	if (startup || up) {
+		if ((startup && (!pct || events < 8)) ||
+		    (u64)lost * 100 <= ((u64)lost + delivered) * pct)
+			return;
+		u32 target = min_u32(tp->snd_cwnd, bdp(b, max_bw(b), BBR_UNIT));
+		b->inflight_hi = max_u32(flight, (u64)target * 7 / 10);
+		if (startup) {
+			b->flags |= F_FULL_BW_REACHED;
+			b->full_bw = max_bw(b);
+		} else {
+			start_down(sk, b);
+		}
+	} else if (b->mode == BBR_PROBE_BW && b->cycle_idx != PROBE_REFILL) {
+		/* Without per-packet loss snapshots, avoid repeatedly cutting
+		 * both bounds on sparse loss with no sustained RTT inflation. */
+		u32 srtt = tp->srtt_us >> 3;
+		if (srtt && b->min_rtt_us != ~0U &&
+		    srtt <= b->min_rtt_us + b->min_rtt_us / 8 &&
+		    (u64)lost * 100 <= ((u64)lost + delivered) * pct)
+			return;
+		u32 limit = b->inflight_lo == ~0U ? tp->snd_cwnd : b->inflight_lo;
+		b->bw_lo = max_u32(1, max_u32(latest, (u64)bbr_bw(b) * 7 / 10));
+		b->inflight_lo = max_u32(flight, (u64)limit * 7 / 10);
+	}
+}
+
+inline_fn void update_cycle_phase(struct sock *sk, struct cbbr *b, const struct rate_sample *rs,
+				  const struct cbcc_profile *p)
+{
+	if (b->mode != BBR_PROBE_BW)
+		return;
+	struct tcp_sock *tp = tcp_sk(sk);
+	bool round = b->flags & F_ROUND_START;
+	u32 target = bdp(b, max_bw(b), BBR_UNIT);
+	u32 net = packets_in_net_at_edt(sk, b, rs->prior_in_flight);
+	switch (b->cycle_idx) {
+	case PROBE_DOWN:
+	case PROBE_CRUISE:
+		if (round)
+			b->rounds_since_probe++;
+		if (after(now_ms(tp), b->probe_deadline) ||
+		    b->rounds_since_probe >= min_u32(63, max_u32(target, 2))) {
+			b->bw_lo = b->inflight_lo = ~0U;
+			b->cycle_idx = PROBE_REFILL;
+			b->next_rtt_delivered = tp->delivered;
+		} else if (net <= min_u32(headroom(b), quantization_budget(sk, b, target))) {
+			b->cycle_idx = PROBE_CRUISE;
+		}
+		break;
+	case PROBE_REFILL:
+		if (round) {
+			b->cycle_idx = PROBE_UP;
+			b->full_bw = b->bw_latest;
+			b->full_bw_cnt = 0;
+		}
+		break;
+	case PROBE_UP: {
+		/* Grow a binding upper bound by 1, 2, 4, ... packets per RTT. */
+		bool limited = b->inflight_hi != ~0U && tp->snd_cwnd >= b->inflight_hi &&
+			       tp->is_cwnd_limited && !rs->is_app_limited;
+		if (limited) {
+			u32 step = max_u32(1, tp->snd_cwnd >> (b->up_rounds & 31));
+			b->up_acks += rs->acked_sacked;
+			b->inflight_hi += b->up_acks / step;
+			b->up_acks %= step;
+		}
+		/* Stop when delivery plateaus, unless the bound is still opening. */
+		if (limited || b->bw_latest >= ((u64)b->full_bw * p->full_bw_thresh >> BBR_SCALE)) {
+			b->full_bw_cnt = 0;
+			b->full_bw = b->bw_latest;
+		} else if (round && !rs->is_app_limited) {
+			b->full_bw_cnt++;
+		}
+		if (round) {
+			b->up_rounds = min_u32(30, b->up_rounds + 1);
+			if (net >= inflight(sk, b, max_bw(b), b->pacing_gain) ||
+			    b->full_bw_cnt >= p->full_bw_cnt || rs->is_app_limited)
+				start_down(sk, b);
+		}
+		break;
+	}
+	}
+}
+
+inline_fn void update_bw(struct sock *sk, struct cbbr *b, const struct cbcc_profile *p,
+			 const struct rate_sample *rs)
+{
+	struct tcp_sock *tp = tcp_sk(sk);
+
+	b->flags &= ~F_ROUND_START;
+	if (rs->losses > 0 && b->loss_events < 255)
+		b->loss_events++;
+	if (rs->delivered < 0 || rs->interval_us <= 0)
+		return;
+	if (!before(rs->prior_delivered, b->next_rtt_delivered)) {
+		b->next_rtt_delivered = tp->delivered;
+		finish_round(sk, b, p);
+		b->flags |= F_ROUND_START;
+		b->flags &= ~F_PACKET_CONSERVATION;
+	}
+	u64 bw = (u64)rs->delivered * BW_UNIT / (u64)rs->interval_us;
+	if (!rs->is_app_limited || bw >= max_bw(b))
+		b->bw_cur = max_u32(b->bw_cur, bw);
+	b->bw_latest = max_u32(b->bw_latest, bw);
+	b->inflight_latest = max_u32(b->inflight_latest, rs->delivered);
+}
+
+inline_fn void update_ack_aggregation(struct sock *sk, struct cbbr *b,
+				      const struct cbcc_profile *p, const struct rate_sample *rs)
+{
+	struct tcp_sock *tp = tcp_sk(sk);
+
+	if (!p->extra_acked_gain || rs->acked_sacked <= 0 || rs->delivered < 0 ||
+	    rs->interval_us <= 0)
+		return;
+	if (b->flags & F_ROUND_START) {
+		b->extra_acked_win_rtts = min_u32(0x1f, b->extra_acked_win_rtts + 1);
+		if (b->extra_acked_win_rtts >= 5) {
+			b->extra_acked_win_rtts = 0;
+			b->extra_acked_win_idx = b->extra_acked_win_idx ? 0 : 1;
+			if (b->extra_acked_win_idx)
+				b->extra_acked[1] = 0;
+			else
+				b->extra_acked[0] = 0;
+		}
+	}
+	u32 epoch_us = us_delta(tp->delivered_mstamp, b->ack_epoch_mstamp);
+	u32 expected = ((u64)bbr_bw(b) * epoch_us) / BW_UNIT;
+	if (b->ack_epoch_acked <= expected || b->ack_epoch_acked + rs->acked_sacked >= (1U << 20)) {
+		b->ack_epoch_acked = 0;
+		b->ack_epoch_mstamp = tp->delivered_mstamp;
+		expected = 0;
+	}
+	b->ack_epoch_acked = min_u32(0xfffff, b->ack_epoch_acked + rs->acked_sacked);
+	u32 extra = b->ack_epoch_acked - expected;
+	extra = min_u32(extra, tp->snd_cwnd);
+	if (extra > 0xffff)
+		extra = 0xffff;
+	/* No variable offsets into icsk_ca_priv: the verifier rejects them. */
+	if (b->extra_acked_win_idx) {
+		if (extra > b->extra_acked[1])
+			b->extra_acked[1] = extra;
+	} else if (extra > b->extra_acked[0]) {
+		b->extra_acked[0] = extra;
+	}
+}
+
+inline_fn void check_drain(struct sock *sk, struct cbbr *b)
+{
+	if (b->mode == BBR_STARTUP && full_bw_reached(b)) {
+		b->mode = BBR_DRAIN;
+		tcp_sk(sk)->snd_ssthresh = inflight(sk, b, max_bw(b), BBR_UNIT);
+	}
+	if (b->mode == BBR_DRAIN &&
+	    packets_in_net_at_edt(sk, b, in_flight(tcp_sk(sk))) <= inflight(sk, b, max_bw(b), BBR_UNIT))
+		reset_probe_bw_mode(sk, b);
+}
+
+inline_fn void check_probe_rtt_done(struct sock *sk, struct cbbr *b)
+{
+	struct tcp_sock *tp = tcp_sk(sk);
+	u32 now = now_ms(tp);
+
+	if (!(b->probe_rtt_done_stamp && after(now, b->probe_rtt_done_stamp)))
+		return;
+	b->probe_rtt_stamp = now;
+	tp->snd_cwnd = max_u32(tp->snd_cwnd, b->prior_cwnd);
+	reset_mode(sk, b);
+}
+
+inline_fn void update_min_rtt(struct sock *sk, struct cbbr *b, const struct cbcc_profile *p,
+			      const struct rate_sample *rs)
+{
+	struct tcp_sock *tp = tcp_sk(sk);
+	u32 now = now_ms(tp);
+	bool expired = after(now, b->min_rtt_stamp + p->min_rtt_win_ms);
+
+	if (rs->rtt_us >= 0 &&
+	    ((u64)rs->rtt_us < b->min_rtt_us || (expired && !rs->is_ack_delayed))) {
+		b->min_rtt_us = rs->rtt_us;
+		b->min_rtt_stamp = now;
+		b->probe_rtt_stamp = now;
+	}
+	if (p->probe_rtt_ms && after(now, b->probe_rtt_stamp + p->min_rtt_win_ms / 2) &&
+	    !(b->flags & F_IDLE_RESTART) && b->mode != BBR_PROBE_RTT) {
+		b->mode = BBR_PROBE_RTT;
+		save_cwnd(sk, b);
+		b->probe_rtt_done_stamp = 0;
+	}
+	if (b->mode == BBR_PROBE_RTT) {
+		u32 limited = tp->delivered + in_flight(tp);
+		tp->app_limited = limited ? limited : 1;
+		if (!b->probe_rtt_done_stamp && in_flight(tp) <= probe_rtt_cwnd(b, p)) {
+			b->probe_rtt_done_stamp = (now + p->probe_rtt_ms) | 1;
+			b->flags &= ~F_PROBE_RTT_ROUND_DONE;
+			b->next_rtt_delivered = tp->delivered;
+		} else if (b->probe_rtt_done_stamp) {
+			if (b->flags & F_ROUND_START)
+				b->flags |= F_PROBE_RTT_ROUND_DONE;
+			if (b->flags & F_PROBE_RTT_ROUND_DONE)
+				check_probe_rtt_done(sk, b);
+		}
+	}
+	if (rs->delivered > 0)
+		b->flags &= ~F_IDLE_RESTART;
+}
+
+inline_fn void update_gains(struct cbbr *b, const struct cbcc_profile *p)
+{
+	switch (b->mode) {
+	case BBR_STARTUP:
+		b->pacing_gain = p->startup_pacing_gain;
+		b->cwnd_gain = p->startup_cwnd_gain;
+		break;
+	case BBR_DRAIN:
+		b->pacing_gain = p->drain_gain;
+		b->cwnd_gain = p->startup_cwnd_gain;
+		break;
+	case BBR_PROBE_BW:
+		b->pacing_gain = cycle_gain(p, b->cycle_idx);
+		b->cwnd_gain = p->cwnd_gain;
+		break;
+	default:
+		b->pacing_gain = BBR_UNIT;
+		b->cwnd_gain = BBR_UNIT;
+	}
+}
+
+/* ------------------------------------------------------- warm start ---- */
+
+inline_fn bool build_key(const struct sock *sk, struct cbcc_sock *s)
+{
+	u16 family = sk->__sk_common.skc_family;
+
+	s->key.scope = s->scope;
+	s->key.generation = s->generation;
+	s->key.family = family;
+	s->key.pad = 0;
+	if (family == AF_INET) {
+		s->key.addr[0] = sk->__sk_common.skc_daddr;
+		s->key.addr[1] = s->key.addr[2] = s->key.addr[3] = 0;
+	} else if (family == AF_INET6) {
+		s->key.addr[0] = sk->__sk_common.skc_v6_daddr.in6_u.u6_addr32[0];
+		s->key.addr[1] = sk->__sk_common.skc_v6_daddr.in6_u.u6_addr32[1];
+		s->key.addr[2] = sk->__sk_common.skc_v6_daddr.in6_u.u6_addr32[2];
+		s->key.addr[3] = sk->__sk_common.skc_v6_daddr.in6_u.u6_addr32[3];
+	} else {
+		return false;
+	}
+	return true;
+}
+
+inline_fn struct cbcc_peak *peak_entry(struct cbcc_sock *s)
+{
+	struct cbcc_peak *pk = bpf_map_lookup_elem(&cbcc_peak, &s->key);
+	if (pk)
+		return pk;
+	struct cbcc_peak empty = {};
+	bpf_map_update_elem(&cbcc_peak, &s->key, &empty, BPF_NOEXIST);
+	return bpf_map_lookup_elem(&cbcc_peak, &s->key);
+}
+
+inline_fn void raise_u64(u64 *dst, u64 v)
+{
+	u64 old = *dst;
+	if (v > old && v <= MAX_RATE)
+		__sync_val_compare_and_swap(dst, old, v);
+}
+
+inline_fn void warm_init(struct sock *sk, struct cbbr *b, const struct cbcc_profile *p)
+{
+	struct tcp_sock *tp = tcp_sk(sk);
+	struct cbcc_sock *s = bpf_sk_storage_get(&cbcc_sock, sk, 0, BPF_SK_STORAGE_GET_F_CREATE);
+
+	if (!s)
+		return;
+	s->wstate = 0;
+	s->warm_target = 0;
+	s->reported_tx = 0;
+	s->start_lost = tp->lost;
+	bool warm = (s->flags & CBCC_F_HAS_OPT) ? (s->flags & CBCC_F_WARM) : p->warm_default;
+	if (!warm || !build_key(sk, s))
+		return;
+	s->wstate = W_KEY;
+
+	struct cbcc_peak *pk = bpf_map_lookup_elem(&cbcc_peak, &s->key);
+	u32 rtt = tp->srtt_us >> 3, mss = tp->mss_cache;
+	if (!pk || !mss || rtt < 2000 || rtt > 500000)
+		return;
+	u64 tx = pk->tx, rate = tx ? tx : pk->rx / 4;
+	u32 cap = tx ? p->warm_cwnd_cap : p->warm_rx_cwnd_cap;
+	if (!rate || rate > MAX_RATE)
+		return;
+	/* One trial per path every two RTTs keeps parallel dials from bursting together. */
+	u64 now = tp->tcp_clock_cache, last = pk->last_trial;
+	if (now - last < (u64)rtt * 2000 ||
+	    __sync_val_compare_and_swap(&pk->last_trial, last, now) != last)
+		return;
+
+	/* Scale pacing and BDP independently. Respect a socket rate limit
+	 * before deriving the window, including for the uncapped profile. */
+	rate = min_u64(rate, sk->sk_max_pacing_rate);
+	u64 pacing = rate * min_u32(p->warm_pacing_pct, 1000) / 100;
+	u64 cwnd = rate * rtt / USEC_PER_SEC * min_u32(p->warm_bdp_pct, 1000) / 100 / mss;
+	if (cap || !tx)
+		cwnd = min_u64(cwnd, cap);
+	if (cwnd > tp->snd_cwnd)
+		tp->snd_cwnd = min_u64(cwnd, tp->snd_cwnd_clamp);
+	pacing = min_u64(pacing, sk->sk_max_pacing_rate);
+	if (pacing > sk->sk_pacing_rate)
+		sk->sk_pacing_rate = pacing;
+	s->wstate |= W_ACTIVE | (tx ? W_TARGET : 0);
+	s->warm_target = tx;
+	s->warm_rounds = p->warm_rounds;
+}
+
+/* Drop the history pacing floor, hand pacing back to the model. */
+inline_fn void warm_end(struct sock *sk, struct cbbr *b, struct cbcc_sock *s)
+{
+	s->wstate &= ~W_ACTIVE;
+	u32 bw = bbr_bw(b);
+	if (bw)
+		sk->sk_pacing_rate = bw_to_pacing_rate(sk, bw, b->pacing_gain);
+}
+
+/* Runs after the model update. Cheap unless a round starts. */
+inline_fn void warm_update(struct sock *sk, struct cbbr *b, const struct cbcc_profile *p,
+			   const struct rate_sample *rs, bool was_full)
+{
+	struct tcp_sock *tp = tcp_sk(sk);
+
+	if (!(b->flags & F_ROUND_START) && !(rs->losses > 0) && was_full == full_bw_reached(b))
+		return;
+	struct cbcc_sock *s = bpf_sk_storage_get(&cbcc_sock, sk, 0, 0);
+	if (!s || !(s->wstate & W_KEY))
+		return;
+
+	u32 srtt = tp->srtt_us >> 3;
+	bool queued = b->min_rtt_us != ~0U && srtt > b->min_rtt_us + b->min_rtt_us / 4 + 2000;
+	if (s->wstate & W_ACTIVE) {
+		if (queued || rs->losses > 0 || full_bw_reached(b) ||
+		    ((b->flags & F_ROUND_START) && (!s->warm_rounds || !--s->warm_rounds)))
+			warm_end(sk, b, s);
+	}
+
+	/* Learn: raise the peak to measured delivery, never lower it here. */
+	if ((b->flags & F_ROUND_START) && !rs->is_app_limited && tp->delivered >= 32) {
+		u64 rate = bw_bytes(sk, max_bw(b));
+		if (rate > s->reported_tx + (s->reported_tx >> 3)) {
+			struct cbcc_peak *pk = peak_entry(s);
+			if (pk) {
+				raise_u64(&pk->tx, rate);
+				s->reported_tx = rate;
+			}
+		}
+	}
+
+	/* Downgrade: Startup ended below the history target with losses, so the
+	 * target was actually tried and the path no longer carries it. */
+	if (!was_full && full_bw_reached(b) && (s->wstate & W_TARGET)) {
+		s->wstate &= ~W_TARGET;
+		u64 plateau = bw_bytes(sk, b->full_bw ? b->full_bw : max_bw(b));
+		u64 target = s->warm_target;
+		/* Congestion evidence: losses, or a standing queue at the plateau. */
+		bool congested = tp->lost != s->start_lost || queued;
+		if (plateau && congested && plateau * 100 < target * p->downgrade_pct) {
+			struct cbcc_peak *pk = bpf_map_lookup_elem(&cbcc_peak, &s->key);
+			if (pk)
+				__sync_val_compare_and_swap(&pk->tx, target, plateau);
+			s->reported_tx = plateau;
+		}
+	}
+}
+
+inline_fn void learn_rx(struct sock *sk)
+{
+	struct tcp_sock *tp = tcp_sk(sk);
+	struct cbcc_sock *s = bpf_sk_storage_get(&cbcc_sock, sk, 0, 0);
+
+	if (!s || !(s->wstate & W_KEY))
+		return;
+	u32 space = tp->rcvq_space.space, rtt8 = tp->rcv_rtt_est.rtt_us;
+	if (space < 64 * 1024 || !rtt8)
+		return;
+	u64 rx = (u64)space * 8 * USEC_PER_SEC / rtt8;
+	struct cbcc_peak *pk = peak_entry(s);
+	if (pk)
+		raise_u64(&pk->rx, rx);
+}
+
+/* -------------------------------------------------- BBR entry points ---- */
+
+inline_fn const struct cbcc_profile *active_profile(struct sock *sk, u32 idx)
+{
+	struct cbbr *b = ca_priv(sk);
+	if (b->flags & F_TUNED) {
+		struct cbcc_tuning *t = bpf_sk_storage_get(&cbcc_tune, sk, 0, 0);
+		if (t)
+			return &t->active;
+	}
+	return &cbcc_profiles[idx];
+}
+
+inline_fn void bbr_init(struct sock *sk, u32 idx)
+{
+	struct tcp_sock *tp = tcp_sk(sk);
+	struct cbbr *b = ca_priv(sk);
+
+	b->prior_cwnd = 0;
+	tp->snd_ssthresh = TCP_INFINITE_SSTHRESH;
+	b->round_lost = tp->lost;
+	b->round_delivered = tp->delivered;
+	b->bw_prev = b->bw_cur = b->bw_latest = b->inflight_latest = 0;
+	b->bw_lo = b->inflight_lo = b->inflight_hi = ~0U;
+	b->loss_events = 0;
+	b->next_rtt_delivered = tp->delivered;
+	b->prev_ca_state = TCP_CA_Open;
+	b->flags = 0;
+	const struct cbcc_profile *p = &cbcc_profiles[idx];
+	struct cbcc_tuning *t = bpf_sk_storage_get(&cbcc_tune, sk, 0, 0);
+	if (t && t->pending.mask && t->pending.profile == idx) {
+		resolve_profile(t, p);
+		p = &t->active;
+		b->flags |= F_TUNED;
+	}
+	b->probe_rtt_done_stamp = 0;
+	b->min_rtt_us = tp->rtt_min.s[0].v;
+	b->min_rtt_stamp = now_ms(tp);
+	b->probe_rtt_stamp = b->min_rtt_stamp;
+	init_pacing_rate_from_rtt(sk, b, p);
+	b->full_bw = 0;
+	b->full_bw_cnt = 0;
+	b->probe_deadline = 0;
+	b->cycle_idx = 0;
+	b->mode = BBR_STARTUP;
+	b->pacing_gain = p->startup_pacing_gain;
+	b->cwnd_gain = p->startup_cwnd_gain;
+	b->ack_epoch_mstamp = tp->tcp_mstamp;
+	b->ack_epoch_acked = 0;
+	b->extra_acked_win_rtts = 0;
+	b->extra_acked_win_idx = 0;
+	b->extra_acked[0] = 0;
+	b->extra_acked[1] = 0;
+	if (sk->sk_pacing_status == SK_PACING_NONE)
+		sk->sk_pacing_status = SK_PACING_NEEDED;
+	warm_init(sk, b, p);
+}
+
+inline_fn void bbr_main(struct sock *sk, const struct rate_sample *rs, const struct cbcc_profile *p)
+{
+	struct cbbr *b = ca_priv(sk);
+	bool was_full = full_bw_reached(b);
+
+	update_bw(sk, b, p, rs);
+	update_ack_aggregation(sk, b, p, rs);
+	update_cycle_phase(sk, b, rs, p);
+	/* bbr_check_full_bw_reached */
+	if (!full_bw_reached(b) && (b->flags & F_ROUND_START) && !rs->is_app_limited) {
+		u32 thresh = (u64)b->full_bw * p->full_bw_thresh >> BBR_SCALE;
+		if (max_bw(b) >= thresh) {
+			b->full_bw = max_bw(b);
+			b->full_bw_cnt = 0;
+		} else if (++b->full_bw_cnt >= p->full_bw_cnt) {
+			b->flags |= F_FULL_BW_REACHED;
+		}
+	}
+	warm_update(sk, b, p, rs, was_full);
+	check_drain(sk, b);
+	update_min_rtt(sk, b, p, rs);
+	update_gains(b, p);
+
+	u32 bw = bbr_bw(b);
+	set_pacing_rate(sk, b, p, bw, b->pacing_gain);
+	set_cwnd(sk, b, p, rs, rs->acked_sacked, bw, b->cwnd_gain);
+}
+
+inline_fn void bbr_tx_start(struct sock *sk, const struct cbcc_profile *p)
+{
+	struct tcp_sock *tp = tcp_sk(sk);
+	struct cbbr *b = ca_priv(sk);
+
+	if (!tp->app_limited)
+		return;
+	b->flags |= F_IDLE_RESTART;
+	b->ack_epoch_mstamp = tp->tcp_mstamp;
+	b->ack_epoch_acked = 0;
+	if (b->mode == BBR_PROBE_BW)
+		set_pacing_rate(sk, b, p, bbr_bw(b), BBR_UNIT);
+	else if (b->mode == BBR_PROBE_RTT)
+		check_probe_rtt_done(sk, b);
+}
+
+inline_fn void bbr_set_state(struct sock *sk, u8 new_state, const struct cbcc_profile *p)
+{
+	struct cbbr *b = ca_priv(sk);
+
+	if (new_state != TCP_CA_Loss)
+		return;
+	b->prev_ca_state = TCP_CA_Loss;
+	b->full_bw = 0;
+	b->flags |= F_ROUND_START;
+	/* A timeout ends historical pacing even without a valid rate sample. */
+	struct cbcc_sock *s = bpf_sk_storage_get(&cbcc_sock, sk, 0, 0);
+	if (s && (s->wstate & W_ACTIVE))
+		warm_end(sk, b, s);
+}
+
+#define P(i) active_profile(sk, i)
+
+#ifdef CBCC_TX_START_OP
+#define TX_START_PROGS(sfx, idx)                                                     \
+	SEC("struct_ops")                                                            \
+	void BPF_PROG(cbbr_tx_start_##sfx, struct sock *sk) { bbr_tx_start(sk, P(idx)); }
+#define TX_START_MEMBER(sfx) .cwnd_event_tx_start = (void *)cbbr_tx_start_##sfx,
+#else
+#define TX_START_PROGS(sfx, idx)                                                     \
+	SEC("struct_ops")                                                            \
+	void BPF_PROG(cbbr_event_##sfx, struct sock *sk, enum tcp_ca_event ev)       \
+	{                                                                            \
+		if (ev == CA_EVENT_TX_START)                                         \
+			bbr_tx_start(sk, P(idx));                                    \
+	}
+#define TX_START_MEMBER(sfx) .cwnd_event = (void *)cbbr_event_##sfx,
+#endif
+
+#define BBR_OPS(sfx, idx, cc_name)                                                   \
+	SEC("struct_ops")                                                            \
+	void BPF_PROG(cbbr_init_##sfx, struct sock *sk) { bbr_init(sk, idx); }    \
+	SEC("struct_ops")                                                            \
+	void BPF_PROG(cbbr_main_##sfx, struct sock *sk, u32 ack, int flag,           \
+		      const struct rate_sample *rs) { bbr_main(sk, rs, P(idx)); }    \
+	SEC("struct_ops")                                                            \
+	void BPF_PROG(cbbr_state_##sfx, struct sock *sk, u8 st) { bbr_set_state(sk, st, P(idx)); } \
+	TX_START_PROGS(sfx, idx)                                                     \
+	SEC(".struct_ops.link")                                                      \
+	struct tcp_congestion_ops cbcc_##sfx = {                                     \
+		.flags = TCP_CONG_NON_RESTRICTED,                                    \
+		.init = (void *)cbbr_init_##sfx,                                     \
+		.cong_control = (void *)cbbr_main_##sfx,                             \
+		.sndbuf_expand = (void *)cbbr_sndbuf_expand,                         \
+		.undo_cwnd = (void *)cbbr_undo_cwnd,                                 \
+		.ssthresh = (void *)cbbr_ssthresh,                                   \
+		.set_state = (void *)cbbr_state_##sfx,                               \
+		.release = (void *)cbbr_release,                                     \
+		TX_START_MEMBER(sfx)                                                 \
+		.name = cc_name,                                                     \
+	};
+
+SEC("struct_ops")
+u32 BPF_PROG(cbbr_sndbuf_expand, struct sock *sk) { return 3; }
+
+SEC("struct_ops")
+u32 BPF_PROG(cbbr_undo_cwnd, struct sock *sk)
+{
+	struct cbbr *b = ca_priv(sk);
+
+	b->full_bw = 0;
+	b->full_bw_cnt = 0;
+	b->bw_lo = b->inflight_lo = ~0U;
+	return tcp_sk(sk)->snd_cwnd;
+}
+
+SEC("struct_ops")
+u32 BPF_PROG(cbbr_ssthresh, struct sock *sk)
+{
+	save_cwnd(sk, ca_priv(sk));
+	return tcp_sk(sk)->snd_ssthresh;
+}
+
+SEC("struct_ops")
+void BPF_PROG(cbbr_release, struct sock *sk) { learn_rx(sk); }
+
+BBR_OPS(std, CBCC_PROFILE_STANDARD, "cb_bbr")
+BBR_OPS(cons, CBCC_PROFILE_CONSERVATIVE, "cb_bbr_cons")
+BBR_OPS(aggr, CBCC_PROFILE_AGGRESSIVE, "cb_bbr_aggr")
+BBR_OPS(insane, CBCC_PROFILE_INSANE, "cb_bbr_insane")
+
+/* ------------------------------------------------------------- Brutal ---- */
+
+#define BRUTAL_SLOTS 4
+#define BRUTAL_MIN_SAMPLES 50
+#define BRUTAL_MIN_ACK_RATE 80
+
+struct cbrutal {
+	u32 ack_rate; /* percent */
+	u32 pad;
+	struct {
+		u32 sec, acked, losses;
+	} slots[BRUTAL_SLOTS];
+};
+_Static_assert(sizeof(struct cbrutal) <= 104, "cbrutal exceeds icsk_ca_priv");
+
+inline_fn void brutal_update_rate(struct sock *sk)
+{
+	struct tcp_sock *tp = tcp_sk(sk);
+	struct cbrutal *br = ca_priv(sk);
+	struct cbcc_sock *s = bpf_sk_storage_get(&cbcc_sock, sk, 0, 0);
+	u64 rate = s && s->brutal_rate ? s->brutal_rate : BRUTAL_INIT_RATE;
+	u32 gain = s && s->brutal_gain ? s->brutal_gain : BRUTAL_INIT_GAIN;
+	u32 sec = tp->tcp_mstamp / USEC_PER_SEC, min_sec = sec - BRUTAL_SLOTS;
+	u32 acked = 0, losses = 0, ack_rate;
+
+#pragma unroll
+	for (int i = 0; i < BRUTAL_SLOTS; i++) {
+		if (br->slots[i].sec >= min_sec) {
+			acked += br->slots[i].acked;
+			losses += br->slots[i].losses;
+		}
+	}
+	if (acked + losses < BRUTAL_MIN_SAMPLES) {
+		ack_rate = 100;
+	} else {
+		ack_rate = (u64)acked * 100 / (acked + losses);
+		if (ack_rate < BRUTAL_MIN_ACK_RATE)
+			ack_rate = BRUTAL_MIN_ACK_RATE;
+	}
+	br->ack_rate = ack_rate;
+	rate = rate * 100 / ack_rate;
+	u64 rtt = max_u32(tp->srtt_us >> 3, USEC_PER_MSEC);
+	u64 bdp_bytes = rate * rtt / USEC_PER_SEC;
+	u64 cwnd = bdp_bytes * gain / (10 * (u64)max_u32(tp->mss_cache, 1));
+	cwnd = max_u64(cwnd, 4);
+	cwnd = min_u64(cwnd, min_u32(tp->snd_cwnd_clamp, 0x7fffffff));
+	tp->snd_cwnd = cwnd;
+	sk->sk_pacing_rate = min_u64(rate, sk->sk_max_pacing_rate);
+}
+
+SEC("struct_ops")
+void BPF_PROG(cbrutal_init, struct sock *sk)
+{
+	struct cbrutal *br = ca_priv(sk);
+
+	tcp_sk(sk)->snd_ssthresh = TCP_INFINITE_SSTHRESH;
+	br->ack_rate = 100;
+#pragma unroll
+	for (int i = 0; i < BRUTAL_SLOTS; i++) {
+		br->slots[i].sec = 0;
+		br->slots[i].acked = 0;
+		br->slots[i].losses = 0;
+	}
+	if (sk->sk_pacing_status == SK_PACING_NONE)
+		sk->sk_pacing_status = SK_PACING_NEEDED;
+	brutal_update_rate(sk);
+}
+
+SEC("struct_ops")
+void BPF_PROG(cbrutal_main, struct sock *sk, u32 ack, int flag, const struct rate_sample *rs)
+{
+	struct cbrutal *br = ca_priv(sk);
+
+	if (rs->delivered < 0 || rs->interval_us <= 0)
+		return;
+	u32 sec = tcp_sk(sk)->tcp_mstamp / USEC_PER_SEC, slot = sec % BRUTAL_SLOTS;
+	/* Constant indexes only, see update_ack_aggregation(). */
+#pragma unroll
+	for (int i = 0; i < BRUTAL_SLOTS; i++) {
+		if (i != slot)
+			continue;
+		if (br->slots[i].sec == sec) {
+			br->slots[i].acked += rs->acked_sacked;
+			br->slots[i].losses += rs->losses;
+		} else {
+			br->slots[i].sec = sec;
+			br->slots[i].acked = rs->acked_sacked;
+			br->slots[i].losses = rs->losses;
+		}
+	}
+	brutal_update_rate(sk);
+}
+
+SEC("struct_ops")
+u32 BPF_PROG(cbrutal_undo_cwnd, struct sock *sk) { return tcp_sk(sk)->snd_cwnd; }
+
+SEC("struct_ops")
+u32 BPF_PROG(cbrutal_ssthresh, struct sock *sk) { return tcp_sk(sk)->snd_ssthresh; }
+
+SEC(".struct_ops.link")
+struct tcp_congestion_ops cbcc_brutal = {
+	.flags = TCP_CONG_NON_RESTRICTED,
+	.init = (void *)cbrutal_init,
+	.cong_control = (void *)cbrutal_main,
+	.undo_cwnd = (void *)cbrutal_undo_cwnd,
+	.ssthresh = (void *)cbrutal_ssthresh,
+	.name = BRUTAL_NAME,
+};
+
+char LICENSE[] SEC("license") = "GPL";

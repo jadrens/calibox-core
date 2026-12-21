@@ -342,6 +342,34 @@ inbounds:                                       # 入站监听器列表（至少
   #         delay-max-ms: 1                     # 随机延迟上限毫秒（delay-min-ms..=100）
   #         interval-ms: 1                      # 分片发送间隔毫秒（0..=100）
   #         scheme: ['0=128-256', '1=256', 'stop=2'] # 按包序号精确指定帧尺寸区间与停止包数（0..=63，尺寸 <= 8192）
+  #       # tcp-congestion:                     # [可选] 逐连接 TCP 拥塞控制（两端各自独立；dirtls-reality-vision 省略时等同 algorithm: bbr）
+  #       #   algorithm: bbr                    # 拥塞算法：bbr（默认）| brutal | system
+  #       #   prefer: ebpf                      # 实现优先级：ebpf（默认）| kernel（失败时互为回退，均不可用保留系统默认）
+  #       #   bbr-profile: standard             # eBPF BBR 档位：conservative | standard（默认）| aggressive | insane
+  #       #   warm-start: true                  # 是否启用按路径发送/接收历史学习热启动（默认 true，仅 eBPF 生效）
+  #       #   # brutal-rate: 100 Mbps           # [仅 algorithm: brutal 必填] 目标发送速率（500 Kbps..=1 Tbps）
+  #       #   # brutal-cwnd-gain: 2.0           # [仅 algorithm: brutal 可选] 窗口增益（0.5..=8.0，默认 2.0）
+  #       #   # bbr-overrides:                  # [可选，仅 algorithm: bbr + eBPF] 逐连接覆盖单项参数，省略沿用所选档位，显式 0 生效；不改共享档位，也不受后续 ctl.py set 影响
+  #       #   #   startup-pacing-gain: 3.0      # 倍率（<= 16，按 1/256 舍入，结果须 > 0）
+  #       #   #   startup-cwnd-gain: 2.25       # 倍率（<= 16，按 1/256 舍入，结果须 > 0）
+  #       #   #   drain-gain: 0.35              # 倍率（<= 16，按 1/256 舍入，结果须 > 0）
+  #       #   #   cwnd-gain: 2.0                # 倍率（<= 16，按 1/256 舍入，结果须 > 0）
+  #       #   #   probe-up-gain: 1.25           # 倍率（<= 16，按 1/256 舍入，结果须 > 0）
+  #       #   #   probe-down-gain: 0.75         # 倍率（<= 16，按 1/256 舍入，结果须 > 0）
+  #       #   #   full-bw-thresh: 1.25          # 倍率（<= 16，按 1/256 舍入，结果须 > 0）
+  #       #   #   extra-acked-gain: 1.0         # 倍率（<= 16，按 1/256 舍入，允许舍入结果为 0）
+  #       #   #   full-bw-cnt: 3                # 连续无显著增长的轮数阈值（1..=255）
+  #       #   #   startup-loss-pct: 2           # Startup 提前退出的丢包百分比阈值（0..=100）
+  #       #   #   loss-thresh-pct: 2            # 稳态非探测期丢包触发门槛百分比（0..=100）
+  #       #   #   min-rtt-win-ms: 10000         # 最小 RTT 过滤窗口毫秒数（1..=3600000）
+  #       #   #   probe-rtt-ms: 200             # ProbeRTT 维持毫秒数（0..=60000）
+  #       #   #   cwnd-min-target: 4            # 最小拥塞窗口下限包数（1..=65535）
+  #       #   #   warm-cwnd-cap: 768            # 发送历史热启动窗口上限包数（0..=4294967295；0 取消档位上限）
+  #       #   #   warm-rx-cwnd-cap: 32          # 仅接收历史热启动窗口上限包数（0..=4294967295；0 禁止放大）
+  #       #   #   warm-pacing-pct: 100          # 热启动起始 pacing 百分比（0..=1000）
+  #       #   #   warm-bdp-pct: 100             # 热启动起始 BDP 窗口百分比（0..=1000）
+  #       #   #   warm-rounds: 1                # 热启动维持最大轮数（0..=255）
+  #       #   #   downgrade-pct: 75             # 触发历史峰值降档的达标百分比阈值（0..=100）
   #   # transport:                              # [变体] 裸 TCP 传输（非 REALITY 传输均须省略 users[].transconf-override）
   #   #   type: tcp                             # 裸 TCP（适合配合 VLESS 后量子 decryption 使用）
   #   # transport:                              # [变体] 明文 WebSocket 传输
@@ -614,6 +642,14 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #         delay-max-ms: 1                     # 随机延迟上限毫秒
   #         interval-ms: 1                      # 分片间隔毫秒
   #         scheme: ['0=128-256', 'stop=2']     # 帧尺寸与停止包方案
+  #       # tcp-congestion:                     # [可选] 出站 TCP 拥塞控制（完整 20 项 bbr-overrides 说明见入站 local-vless）
+  #       #   algorithm: bbr                    # bbr（默认）| brutal | system
+  #       #   prefer: ebpf                      # ebpf（默认）| kernel
+  #       #   bbr-profile: aggressive           # conservative | standard（默认）| aggressive | insane
+  #       #   warm-start: true                  # 是否启用历史学习热启动（默认 true，仅 eBPF 生效）
+  #       #   bbr-overrides:                    # 按连接覆盖单项参数（显式 0 生效，省略沿用所选档位）
+  #       #     warm-cwnd-cap: 768              # 0 取消发送历史窗口档位上限
+  #       #     warm-rounds: 1                  # 0..=255 轮
   #   # transport:                              # [变体] 裸 TCP 传输（省略 transport 时等同此项）
   #   #   type: tcp                             # 裸 TCP
   #   # transport:                              # [变体] 明文 WebSocket 传输

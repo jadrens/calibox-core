@@ -1,0 +1,100 @@
+# TCP 拥塞控制 eBPF 模块
+
+以 BPF struct_ops 注册的 TCP 拥塞控制，供 calibox 按条连接选用，也可由任何程序通过 `TCP_CONGESTION` 选择。只修改选中它的套接字，不改全局 sysctl。
+
+四档 BBR 基于 [Google BBRv3](https://github.com/google/bbr/blob/v3/net/ipv4/tcp_bbr.c) 适配。另有 `cb_brutal`，按丢包补偿固定速率，算法同 apernet/tcp-brutal（单连接，不支持速率组）。
+
+| bbr-profile | TCP 名称 | Startup pacing / cwnd 增益 | 增长不足的退出轮数 | 发送历史上限（包） | 仅接收历史上限（包） | 热启动 pacing / BDP 比例 | 最多维持轮数 |
+|---|---|---|---:|---:|---:|---|---:|
+| conservative | `cb_bbr_cons` | 2.25 / 2 | 2 | 96 | 16 | 75% / 75% | 3 |
+| standard（默认） | `cb_bbr` | 2.77 / 2 | 3 | 384 | 32 | 100% / 100% | 4 |
+| aggressive | `cb_bbr_aggr` | 3.5 / 2.5 | 4 | 1536 | 64 | 100% / 100% | 6 |
+| insane | `cb_bbr_insane` | 5 / 3 | 5 | 无档位上限 | 96 | 125% / 125% | 8 |
+
+冷启动沿用 TCP 初始窗口。pacing 增益作用于速率估计，cwnd 增益作用于 BDP 目标，每次 ACK 最多按新确认包数增加窗口。多连接共享瓶颈建议 conservative，高带宽长 RTT 且对端接收窗口充足时可试 aggressive。insane 有突发、丢包和排队风险。
+
+## BBRv3 适配范围
+
+- Startup 以 25% 带宽增长为门槛。单轮至少 8 次携带丢包的 ACK 且丢包占比超过 2% 也会退出，关闭历史学习仍然生效。
+- Drain 后进入 ProbeBW，按 DOWN、CRUISE、REFILL、UP 循环。两个探测周期的峰值估计带宽，每 2–3 秒或按 BDP 对应的轮数（最多 63 轮）发起探测。非探测期丢包时，若丢包率不超过阈值且 srtt 不高于最小 RTT 的 112.5%，跳过该轮短期降速；其余情况用本轮交付样本和原估计的 70% 中较大者限制带宽和在途量，REFILL 解除短期限制。UP 丢包超过 2% 时建立在途量上界，CRUISE 留出 15% 余量。受上界限制时按轮加速扩大探测。
+- 最小 RTT 窗口默认 10 秒，半个窗口无刷新时尝试 ProbeRTT，降至半个 BDP（至少 4 包），保持至少 200 ms 并经过一轮。
+- 通用内核缺少 Google 补丁的逐包丢包快照，使用 TCP 计数器与 ACK 交付样本按轮近似。未移植 ECN 反馈和逐包损失归因。控制状态放在 104 字节的 TCP 私有区内，跨连接只复用历史速率。
+
+## 要求
+
+- Linux 6.10 以上，带 `/sys/kernel/btf/vmlinux`，root。
+- `bpftool` 7.2 以上，`clang`。调参需要 `python3`。
+- 加载器按内核自动选 `cc.bpf.o`（有 `cwnd_event_tx_start` 的 7.x 内核）或 `cc-legacy.bpf.o`（6.10–7.2）。只在 7.3 内核实测过，legacy 版只验证了编译。
+- 未 root 的 Android 无法加载，calibox 会回退到内核实现或系统默认。
+
+## 构建与加载
+
+```sh
+make -C tools/tcp-cc                     # CAPACITY=256 调整历史条目数，默认 128
+sudo tools/tcp-cc/load.sh [CGROUP]       # 默认根 cgroup
+sudo tools/tcp-cc/unload.sh [CGROUP]     # 加 --purge 同时清空历史
+cat /proc/sys/net/ipv4/tcp_available_congestion_control
+```
+
+`load.sh` 把五个拥塞控制注册并固定在 `/sys/fs/bpf/calibox-tcp-cc/`，并把参数钩子挂到指定 cgroup。CGROUP 可以是服务的 cgroup（如 `/sys/fs/cgroup/system.slice/calibox.service`），也可以是根 cgroup，后者也让其他程序能设置 `cb_brutal` 的速率。卸载时传同一个 CGROUP。历史表和套接字表固定在 `/sys/fs/bpf/cbcc_peak` 和 `/sys/fs/bpf/cbcc_sock`，重新加载会沿用，重启后清空。
+
+## calibox 配置
+
+DirTLS 两端分别在 `transport.config.tcp-congestion` 中配置，互不依赖。
+
+```yaml
+tcp-congestion:
+  algorithm: bbr            # bbr（DirTLS 默认）| brutal | system
+  prefer: ebpf              # ebpf（默认）| kernel，失败换另一个
+  bbr-profile: standard     # standard | conservative | aggressive | insane
+  warm-start: true
+  # 可选：按连接覆盖单项参数，省略字段沿用所选档位默认值
+  bbr-overrides:
+    warm-cwnd-cap: 768
+    warm-rounds: 1
+# 或
+tcp-congestion:
+  algorithm: brutal
+  brutal-rate: 100 Mbps
+  brutal-cwnd-gain: 2.0
+  prefer: kernel            # 优先 tcp-brutal 内核模块
+```
+
+候选顺序：
+
+| algorithm | prefer: ebpf | prefer: kernel |
+|---|---|---|
+| bbr | `cb_bbr*` → `bbr` | `bbr` → `cb_bbr*` |
+| brutal | `cb_brutal` → `brutal` | `brutal` → `cb_brutal` |
+
+内核 `bbr` 不区分档位，也没有热启动。`bbr-overrides` 仅在 `algorithm: bbr` 的 eBPF 实现（`cb_bbr*`）上生效，只覆盖对应连接的快照，不修改共享档位；内核 BBR 或系统回退、以及旧版钩子拒绝扩展参数时会告警并回退。`cb_brutal` 需要钩子传入速率，钩子未挂载时跳过。都不可用时保持系统默认，每种结果只记一次 debug 日志。
+
+## 参数传递
+
+钩子 `hook.bpf.c` 处理两个 TCP 层 setsockopt。
+
+- `CBCC_OPT`（0x4342）：`struct cbcc_opt`（32 字节），含节点作用域、网络代次、Brutal 速率与增益、热启动开关，见 `cbcc.h`。calibox 在设置 `TCP_CONGESTION` 之前发出，init 即可读到。带 `bbr-overrides` 时发送 136 字节的 `struct cbcc_opt_v2`（`cbcc_opt` + `cbcc_override { profile, mask, values }`），按位掩码写入逐连接固定的 `BPF_MAP_TYPE_SK_STORAGE`（`cbcc_tune`，`unload.sh --purge` 会一并删除 `/sys/fs/bpf/cbcc_tune`），在 `TCP_CONGESTION` 初始化时与所选档位合并为该套接字快照，之后不受 `ctl.py set` 影响，也不改动共享档位表。重新发送 32 字节 `cbcc_opt` 会清除该套接字待生效的覆盖项。
+- `TCP_BRUTAL_PARAMS`（23301）：tcp-brutal 的 `{u64 rate; u32 cwnd_gain}`，也接受 v2 的 20 字节结构但要求 `group_id` 为 0。只在套接字正在使用 `cb_brutal` 时消费，否则透传，内核 tcp-brutal 模块照常工作。
+
+编译时 `make BRUTAL_NAME=brutal` 可让 `cb_brutal` 以 `brutal` 名义注册，sing-box、mihomo 的 TCP Brutal 不装内核模块也能用。此时不要同时加载 tcp-brutal 模块。
+
+## 热启动
+
+- 按（节点作用域、网络代次、对端 IP）记录峰值，默认最多 128 条，按 LRU 淘汰，不设过期。
+- srtt 在 2–500 ms 时，以发送峰值为 P。仅有接收历史时取接收峰值的 1/4。P 受套接字最大 pacing 限制。起始 pacing 和窗口分别按 P × `warm_pacing_pct` / 100 和 P × srtt × `warm_bdp_pct` / 100 / MSS 推算，只提高初值。两项百分比独立。发送上限 `warm_cwnd_cap=0` 仍遵守 TCP 的 cwnd clamp，接收历史单独限幅。同一路径每两个 RTT 只允许一条连接试发。
+- 丢包、超时、排队（srtt 超过最小 RTT 的 125% 加 2 ms）、Startup 结束或经过 `warm_rounds` 轮后，pacing 交回模型。
+- 每轮开始时用 BBR 最大带宽估计只升不降地更新发送峰值。连接关闭时用接收自动调优的估计更新接收峰值。
+- 降档：用历史目标试发后，Startup 在目标的 `downgrade_pct`（75%）以下结束，并伴随丢包或排队，才把峰值改为实测平台值。短连接、低需求不会降低峰值。
+
+## 运行时调参
+
+```sh
+sudo tools/tcp-cc/ctl.py show aggressive
+sudo tools/tcp-cc/ctl.py set aggressive startup_pacing_gain=3.2 warm_cwnd_cap=1024
+```
+
+增益类字段按倍数填写。热启动参数在连接初始化时读取，模型参数在后续计算时读取，卸载后恢复编译默认值；带 `bbr-overrides` 的连接在初始化时已固化快照，不受后续 `ctl.py set` 影响。字段含义见 `cbcc.h` 的 `struct cbcc_profile`。
+
+## 验证
+
+运行 `make -C tools/tcp-cc test` 编译两版对象并执行无需 root 的状态机与热启动测试。隔离 Linux VM 的 netem 结果见 [调试日志](../../docs/debug-log.md)。未在公网测试。升级时先用旧版 unload.sh 卸载并保留历史，再加载新版。调参表已扩至四档，`lt_bw` 替换为 `loss_thresh_pct`，需配套更新 ctl.py。

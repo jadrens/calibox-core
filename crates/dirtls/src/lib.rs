@@ -163,6 +163,8 @@ enum OutboundMode {
 
 #[derive(Clone)]
 struct RealityOutbound {
+    tcp_cc: Option<calibox_transport::net::TcpCongestion>,
+    cc_scope: u64,
     public: PublicKey,
     identity: Option<Arc<Identity>>,
     reality: RealityClientConfig,
@@ -1027,6 +1029,11 @@ impl Outbound {
         )
         .await?;
         socket.set_nodelay(true)?;
+        if let OutboundMode::Reality(r) = &self.mode
+            && let Some(cc) = &r.tcp_cc
+        {
+            calibox_transport::net::apply_tcp_congestion(&socket, cc, r.cc_scope);
+        }
         Ok(socket)
     }
 
@@ -1832,6 +1839,8 @@ enum ServerMode {
 }
 
 struct RealityServer {
+    tcp_cc: Option<calibox_transport::net::TcpCongestion>,
+    cc_scope: u64,
     covers: Vec<String>,
     identity: Option<Identity>,
     private: StaticSecret,
@@ -2639,6 +2648,11 @@ impl Server {
                     let permit = limit.clone().acquire_owned().await?;
                     let (client, source) = calibox_transport::net::accept(&listener).await?;
                     let _ = client.set_nodelay(true);
+                    if let ServerMode::Reality(r) = &server.mode
+                        && let Some(cc) = &r.tcp_cc
+                    {
+                        calibox_transport::net::apply_tcp_congestion(&client, cc, r.cc_scope);
+                    }
                     let server = server.clone();
                     let handler = handler.clone();
                     let name = name.clone();
