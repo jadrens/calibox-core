@@ -54,8 +54,8 @@ function DocArticleInner({ doc, groups, prev, next }: DocArticleClientProps) {
           py: { xs: 3.5, md: 5 },
           flex: 1,
           display: { xs: "block", lg: "grid" },
-          gridTemplateColumns: "240px minmax(0, 1fr) 240px",
-          gap: 4,
+          gridTemplateColumns: "248px minmax(0, 1fr) 240px",
+          gap: 3.5,
           alignItems: "start",
         }}
       >
@@ -70,7 +70,7 @@ function DocArticleInner({ doc, groups, prev, next }: DocArticleClientProps) {
             onClose={() => setSidebarOpen(false)}
           />
 
-          <Breadcrumbs aria-label="面包屑导航" sx={{ mb: 2.5, fontSize: "0.875rem" }}>
+          <Breadcrumbs aria-label="面包屑导航" sx={{ mb: 2, fontSize: "0.875rem" }}>
             <Link href="/docs/">文档</Link>
             <Typography variant="body2" color="text.secondary">
               {doc.categoryLabel}
@@ -92,7 +92,11 @@ function DocArticleInner({ doc, groups, prev, next }: DocArticleClientProps) {
               minWidth: 0,
             }}
           >
-            <Stack direction="row" spacing={1} sx={{ mb: 2, flexWrap: "wrap", gap: 0.75 }}>
+            <Stack
+              direction="row"
+              spacing={1}
+              sx={{ mb: 2, flexWrap: "wrap", gap: 0.75, alignItems: "center" }}
+            >
               <Chip size="small" label={doc.categoryLabel} variant="outlined" />
               <Chip size="small" label={doc.tag} color="primary" variant="outlined" />
             </Stack>
@@ -111,11 +115,19 @@ function DocArticleInner({ doc, groups, prev, next }: DocArticleClientProps) {
             >
               {prev ? (
                 <Card variant="outlined" sx={{ borderRadius: 3, bgcolor: "background.paper" }}>
-                  <CardActionArea component={Link} href={`/docs/${prev.slug}/`} sx={{ height: "100%" }}>
+                  <CardActionArea
+                    component={Link}
+                    href={`/docs/${prev.slug}/`}
+                    sx={{ height: "100%" }}
+                  >
                     <CardContent sx={{ p: 2.5 }}>
-                      <Stack direction="row" spacing={0.75} sx={{ alignItems: "center", mb: 0.5, color: "text.secondary" }}>
+                      <Stack
+                        direction="row"
+                        spacing={0.75}
+                        sx={{ alignItems: "center", mb: 0.5, color: "text.secondary" }}
+                      >
                         <ArrowBackIcon sx={{ fontSize: 15 }} />
-                        <Typography variant="caption">上一篇</Typography>
+                        <Typography variant="caption">上一篇 · {prev.categoryLabel}</Typography>
                       </Stack>
                       <Typography variant="subtitle2" sx={{ fontWeight: 650, color: "text.primary" }}>
                         {prev.title}
@@ -129,14 +141,23 @@ function DocArticleInner({ doc, groups, prev, next }: DocArticleClientProps) {
 
               {next ? (
                 <Card variant="outlined" sx={{ borderRadius: 3, bgcolor: "background.paper" }}>
-                  <CardActionArea component={Link} href={`/docs/${next.slug}/`} sx={{ height: "100%" }}>
+                  <CardActionArea
+                    component={Link}
+                    href={`/docs/${next.slug}/`}
+                    sx={{ height: "100%" }}
+                  >
                     <CardContent sx={{ p: 2.5, textAlign: "right" }}>
                       <Stack
                         direction="row"
                         spacing={0.75}
-                        sx={{ alignItems: "center", justifyContent: "flex-end", mb: 0.5, color: "text.secondary" }}
+                        sx={{
+                          alignItems: "center",
+                          justifyContent: "flex-end",
+                          mb: 0.5,
+                          color: "text.secondary",
+                        }}
                       >
-                        <Typography variant="caption">下一篇</Typography>
+                        <Typography variant="caption">下一篇 · {next.categoryLabel}</Typography>
                         <ArrowForwardIcon sx={{ fontSize: 15 }} />
                       </Stack>
                       <Typography variant="subtitle2" sx={{ fontWeight: 650, color: "text.primary" }}>

@@ -21,9 +21,10 @@ import {
 import MenuIcon from "@mui/icons-material/Menu";
 import CloseIcon from "@mui/icons-material/Close";
 import HomeIcon from "@mui/icons-material/Home";
-import MenuBookIcon from "@mui/icons-material/MenuBook";
+import RocketLaunchIcon from "@mui/icons-material/RocketLaunch";
 import TuneIcon from "@mui/icons-material/Tune";
 import HubIcon from "@mui/icons-material/Hub";
+import SpeedIcon from "@mui/icons-material/Speed";
 import GitHubIcon from "@mui/icons-material/GitHub";
 import OpenInNewIcon from "@mui/icons-material/OpenInNew";
 import ThemeToggle from "./ThemeToggle";
@@ -45,26 +46,29 @@ const NAV_ITEMS: NavItem[] = [
     match: (path) => path === "/",
   },
   {
-    label: "文档",
-    href: "/docs/",
-    icon: <MenuBookIcon />,
+    label: "快速上手",
+    href: "/docs/guide/overview/",
+    icon: <RocketLaunchIcon />,
     match: (path) =>
-      path === "/docs" ||
-      (path.startsWith("/docs/") &&
-        !path.startsWith("/docs/getting-started/configuration") &&
-        !path.startsWith("/docs/protocols/adtp")),
+      path === "/docs/guide/overview" || path === "/docs/guide/quickstart",
   },
   {
-    label: "配置指南",
-    href: "/docs/getting-started/configuration/",
+    label: "配置手册",
+    href: "/docs/config/general/",
     icon: <TuneIcon />,
-    match: (path) => path.startsWith("/docs/getting-started/configuration"),
+    match: (path) => path.startsWith("/docs/config/"),
   },
   {
-    label: "ADTP 协议",
+    label: "协议与传输",
     href: "/docs/protocols/adtp/",
     icon: <HubIcon />,
-    match: (path) => path === "/docs/protocols/adtp",
+    match: (path) => path.startsWith("/docs/protocols/"),
+  },
+  {
+    label: "性能基准",
+    href: "/docs/guide/benchmarks/",
+    icon: <SpeedIcon />,
+    match: (path) => path.startsWith("/docs/guide/benchmarks"),
   },
   {
     label: "GitHub",
@@ -156,7 +160,7 @@ export default function Navbar() {
             aria-label="主导航"
             sx={{
               display: { xs: "none", md: "flex" },
-              gap: 0.75,
+              gap: 0.5,
               alignItems: "center",
               ml: "auto",
               flexShrink: 0,
@@ -335,7 +339,10 @@ export default function Navbar() {
                       >
                         {React.cloneElement(item.icon, { sx: { fontSize: 20 } })}
                       </Box>
-                      <ListItemText primary={item.label} slotProps={{ primary: { sx: { fontWeight: 500 } } }} />
+                      <ListItemText
+                        primary={item.label}
+                        slotProps={{ primary: { sx: { fontWeight: 500 } } }}
+                      />
                     </Box>
                   </ListItemButton>
                 </ListItem>

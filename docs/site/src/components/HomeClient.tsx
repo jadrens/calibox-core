@@ -1,58 +1,29 @@
 "use client";
 
 import Link from "next/link";
-import { Box, Button, Card, CardActionArea, CardContent, Chip, Stack, Typography } from "@mui/material";
-import MenuBookIcon from "@mui/icons-material/MenuBook";
+import { Box, Button, Card, CardContent, Stack, Typography, alpha } from "@mui/material";
+import RocketLaunchIcon from "@mui/icons-material/RocketLaunch";
 import TuneIcon from "@mui/icons-material/Tune";
 import HubIcon from "@mui/icons-material/Hub";
-import GitHubIcon from "@mui/icons-material/GitHub";
-import SecurityIcon from "@mui/icons-material/Security";
-import DnsIcon from "@mui/icons-material/Dns";
-import ArchitectureIcon from "@mui/icons-material/Architecture";
+import SpeedIcon from "@mui/icons-material/Speed";
+import ChevronRightIcon from "@mui/icons-material/ChevronRight";
 import CodeBlock from "./content/CodeBlock";
 import Footer from "./Footer";
-import { DOCS_ICON_SRC, GITHUB_REPO, SITE_NAME } from "@lib/site";
+import type { DocGroup } from "./DocsSidebar";
+import { DOCS_ICON_SRC, SITE_NAME } from "@lib/site";
 
 const QUICKSTART_CLI = `cargo build --locked
 target/debug/calibox-core --check -c examples/linux.yaml
 target/debug/calibox-core -c examples/linux.yaml`;
 
-const PILLARS = [
-  {
-    title: "ADTP 自适应传输",
-    tag: "协议",
-    description:
-      "10 字节统一基础头与按需 TLV 扩展，支持 adtp-udp、eBPF Fake-TCP 与用户态 TUN 封装，默认零加密数据面并硬隔离 FEC / 重传模式。",
-    href: "/docs/protocols/adtp/",
-    icon: HubIcon,
-  },
-  {
-    title: "多协议后端与后量子传输",
-    tag: "传输",
-    description:
-      "统一覆盖 VLESS + DirTLS / REALITY / Vision / X25519MLKEM768、Hysteria 2（Brutal / 端口跳跃 / MASQUE）与 Shadowsocks / SS2022。",
-    href: "/docs/protocols/dirtls-reality/",
-    icon: SecurityIcon,
-  },
-  {
-    title: "Fake-IP DNS 与可编程路由",
-    tag: "核心模块",
-    description:
-      "SQLite 双栈 Fake-IP 地址池、UDP/TCP/DoT/DoH/DoQ 上游、TLS/HTTP/QUIC 首包嗅探、有序规则与内嵌 LuaJIT 脚本选路。",
-    href: "/docs/modules/dns/",
-    icon: DnsIcon,
-  },
-  {
-    title: "TUN、控制器与模块契约",
-    tag: "架构",
-    description:
-      "Linux / Android 跨平台三层 TUN（smoltcp / mixed / system）、axum Clash 兼容 WebAPI 控制器与 18-crate 模块契约 v2。",
-    href: "/docs/architecture/contracts/",
-    icon: ArchitectureIcon,
-  },
+const METRICS = [
+  { value: "18", label: "Workspace Crates" },
+  { value: "35.6 GB/s", label: "GF(2⁸) SIMD (adtp_bench)" },
+  { value: "1.1 µs", label: "ADTP DP 决策 (feat/adtp-recovery-v2)" },
+  { value: "307 Mbps", label: "SS2022-ADTP 回环" },
 ] as const;
 
-export default function HomeClient() {
+export default function HomeClient({ groups }: { groups: DocGroup[] }) {
   return (
     <div className="page-below-navbar flex flex-col">
       <Box
@@ -61,20 +32,20 @@ export default function HomeClient() {
         sx={{
           flex: 1,
           width: "100%",
-          maxWidth: 1000,
+          maxWidth: 1080,
           mx: "auto",
           px: { xs: 2.5, sm: 3 },
-          py: { xs: 6, sm: 8 },
+          py: { xs: 5, sm: 7 },
         }}
       >
-        {/* Centered Editorial Hero */}
+        {/* Crisp Engineering Header */}
         <Box
           sx={{
             display: "flex",
             flexDirection: "column",
             alignItems: "center",
             textAlign: "center",
-            mb: { xs: 6, sm: 8 },
+            mb: { xs: 4.5, sm: 5.5 },
           }}
         >
           <Box
@@ -82,16 +53,16 @@ export default function HomeClient() {
             src={DOCS_ICON_SRC}
             alt={SITE_NAME}
             sx={{
-              width: 112,
-              height: 112,
-              borderRadius: "24px",
+              width: { xs: 96, sm: 104 },
+              height: { xs: 96, sm: 104 },
+              borderRadius: "22px",
               display: "block",
-              mb: 3,
+              mb: 2.5,
               transition: "transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1), filter 220ms ease",
               willChange: "transform",
               "@media (hover: hover) and (pointer: fine)": {
                 "&:hover": {
-                  transform: "scale(1.08) rotate(-2deg)",
+                  transform: "scale(1.06)",
                   filter: "brightness(1.04)",
                 },
               },
@@ -101,7 +72,7 @@ export default function HomeClient() {
               },
               "html[data-theme='dark'] &": {
                 boxShadow:
-                  "0 0 30px 8px rgba(255,255,255,.08), 0 0 72px 24px rgba(255,190,100,.08), 0 0 140px 56px rgba(123,164,217,.10)",
+                  "0 0 28px 6px rgba(255,255,255,.07), 0 0 64px 20px rgba(255,190,100,.07), 0 0 120px 44px rgba(123,164,217,.10)",
               },
             }}
           />
@@ -112,8 +83,8 @@ export default function HomeClient() {
             sx={{
               fontWeight: 700,
               letterSpacing: "-0.03em",
-              fontSize: { xs: "2.25rem", sm: "2.9rem" },
-              mb: 1.5,
+              fontSize: { xs: "2.1rem", sm: "2.7rem" },
+              mb: 1.25,
               color: "text.primary",
             }}
           >
@@ -123,132 +94,270 @@ export default function HomeClient() {
           <Typography
             color="text.secondary"
             sx={{
-              maxWidth: 620,
-              lineHeight: 1.75,
-              fontSize: { xs: "0.98rem", sm: "1.06rem" },
-              mb: 3.5,
+              maxWidth: 640,
+              lineHeight: 1.65,
+              fontSize: { xs: "0.95rem", sm: "1.02rem" },
+              mb: 3,
             }}
           >
-            面向 Linux 与 Android 的高性能 Rust 2024 代理内核。进程内集成双栈 Fake-IP DNS、协议嗅探、LuaJIT 可编程路由、ADTP / DirTLS-REALITY / Hysteria 2 / Shadowsocks 与 WebAPI 控制器。
+            面向高级用户的 Rust 网络代理与流量管理内核 · Linux / Android ARM64
           </Typography>
 
           <Stack
             direction="row"
-            spacing={1.25}
-            sx={{ flexWrap: "wrap", justifyContent: "center", gap: 1.25 }}
+            spacing={1}
+            sx={{ flexWrap: "wrap", justifyContent: "center", gap: 1 }}
           >
             <Button
               component={Link}
-              href="/docs/"
+              href="/docs/guide/quickstart/"
               variant="contained"
-              startIcon={<MenuBookIcon />}
-              sx={{ borderRadius: 2.5, px: 2.5, boxShadow: "none" }}
+              startIcon={<RocketLaunchIcon />}
+              sx={{ borderRadius: 2.25, px: 2.25, boxShadow: "none" }}
             >
-              阅读文档
+              快速上手
             </Button>
             <Button
               component={Link}
-              href="/docs/getting-started/configuration/"
+              href="/docs/config/general/"
               variant="outlined"
               startIcon={<TuneIcon />}
-              sx={{ borderRadius: 2.5, px: 2.25 }}
+              sx={{ borderRadius: 2.25, px: 2 }}
             >
-              配置指南
+              配置手册
             </Button>
             <Button
               component={Link}
               href="/docs/protocols/adtp/"
               variant="outlined"
               startIcon={<HubIcon />}
-              sx={{ borderRadius: 2.5, px: 2.25 }}
+              sx={{ borderRadius: 2.25, px: 2 }}
             >
-              ADTP 协议
+              ADTP 参数
             </Button>
             <Button
-              component="a"
-              href={GITHUB_REPO}
-              target="_blank"
-              rel="noopener noreferrer"
-              variant="text"
-              startIcon={<GitHubIcon />}
-              sx={{ borderRadius: 2.5, px: 2, color: "text.primary" }}
+              component={Link}
+              href="/docs/guide/benchmarks/"
+              variant="outlined"
+              startIcon={<SpeedIcon />}
+              sx={{ borderRadius: 2.25, px: 2 }}
             >
-              GitHub
+              性能基准
             </Button>
           </Stack>
         </Box>
 
-        {/* Core Pillars Grid */}
+        {/* Compact Factual Metric Strip */}
         <Box
           sx={{
             display: "grid",
-            gridTemplateColumns: { xs: "1fr", md: "repeat(2, 1fr)" },
-            gap: 2,
-            mb: 6,
+            gridTemplateColumns: { xs: "repeat(2, 1fr)", md: "repeat(4, 1fr)" },
+            gap: 1.5,
+            mb: { xs: 4.5, sm: 5.5 },
           }}
         >
-          {PILLARS.map(({ title, tag, description, href, icon: IconComponent }) => (
-            <Card
-              key={href}
-              variant="outlined"
+          {METRICS.map((metric) => (
+            <Box
+              key={metric.label}
               sx={{
-                borderRadius: 3,
                 bgcolor: "background.paper",
-                transition: "border-color 180ms ease, transform 180ms ease",
-                "&:hover": {
-                  borderColor: "primary.main",
-                  transform: "translateY(-2px)",
-                },
+                border: 1,
+                borderColor: "divider",
+                borderRadius: 2.5,
+                px: 2.25,
+                py: 1.75,
+                textAlign: "center",
               }}
             >
-              <CardActionArea component={Link} href={href} sx={{ height: "100%", alignItems: "flex-start" }}>
-                <CardContent sx={{ p: 3, width: "100%" }}>
-                  <Stack direction="row" spacing={1.25} sx={{ alignItems: "center", mb: 1.75 }}>
-                    <Box
-                      sx={{
-                        width: 34,
-                        height: 34,
-                        borderRadius: 2,
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        bgcolor: "action.hover",
-                        color: "primary.main",
-                      }}
-                    >
-                      <IconComponent sx={{ fontSize: 19 }} />
-                    </Box>
-                    <Chip size="small" label={tag} variant="outlined" />
-                  </Stack>
-                  <Typography variant="h6" component="h2" sx={{ fontWeight: 700, mb: 1, color: "text.primary" }}>
-                    {title}
-                  </Typography>
-                  <Typography variant="body2" color="text.secondary" sx={{ lineHeight: 1.7 }}>
-                    {description}
-                  </Typography>
-                </CardContent>
-              </CardActionArea>
-            </Card>
+              <Typography
+                sx={{
+                  fontFamily: '"JetBrains Mono", Consolas, monospace',
+                  fontWeight: 700,
+                  fontSize: { xs: "1.15rem", sm: "1.3rem" },
+                  color: "text.primary",
+                  lineHeight: 1.3,
+                  mb: 0.35,
+                }}
+              >
+                {metric.value}
+              </Typography>
+              <Typography
+                variant="caption"
+                color="text.secondary"
+                sx={{ display: "block", lineHeight: 1.35 }}
+              >
+                {metric.label}
+              </Typography>
+            </Box>
           ))}
         </Box>
 
-        {/* Quick Start CLI */}
-        <Box>
+        {/* 4-Section Manual Directory Grid */}
+        <Box
+          component="section"
+          aria-label="手册目录"
+          sx={{ mb: { xs: 4.5, sm: 5.5 } }}
+        >
+          <Stack
+            direction="row"
+            sx={{
+              justifyContent: "space-between",
+              alignItems: "baseline",
+              mb: 1.75,
+              gap: 1,
+            }}
+          >
+            <Typography variant="h5" component="h2" sx={{ fontWeight: 700 }}>
+              手册目录
+            </Typography>
+            <Typography
+              component={Link}
+              href="/docs/"
+              variant="body2"
+              sx={{
+                color: "primary.main",
+                textDecoration: "none",
+                "&:hover": { textDecoration: "underline" },
+              }}
+            >
+              检索全部页面 →
+            </Typography>
+          </Stack>
+
+          <Box
+            sx={{
+              display: "grid",
+              gridTemplateColumns: { xs: "1fr", md: "repeat(2, 1fr)" },
+              gap: 2,
+            }}
+          >
+            {groups.map(({ category, docs }) => (
+              <Card
+                key={category.id}
+                variant="outlined"
+                sx={{
+                  borderRadius: 3,
+                  bgcolor: "background.paper",
+                  display: "flex",
+                  flexDirection: "column",
+                }}
+              >
+                <CardContent sx={{ p: 2.5, flex: 1 }}>
+                  <Stack
+                    direction="row"
+                    sx={{
+                      alignItems: "baseline",
+                      justifyContent: "space-between",
+                      mb: 0.75,
+                      gap: 1,
+                    }}
+                  >
+                    <Typography
+                      variant="subtitle1"
+                      component="h3"
+                      sx={{ fontWeight: 700, color: "text.primary" }}
+                    >
+                      {category.label}
+                    </Typography>
+                    <Typography
+                      variant="caption"
+                      color="text.secondary"
+                      sx={{ fontFamily: '"JetBrains Mono", Consolas, monospace' }}
+                    >
+                      {docs.length} pages
+                    </Typography>
+                  </Stack>
+
+                  <Typography
+                    variant="body2"
+                    color="text.secondary"
+                    sx={{ mb: 1.75, lineHeight: 1.55 }}
+                  >
+                    {category.description}
+                  </Typography>
+
+                  <Box
+                    component="ul"
+                    sx={{
+                      listStyle: "none",
+                      m: 0,
+                      p: 0,
+                      display: "grid",
+                      gridTemplateColumns: { xs: "1fr", sm: "repeat(2, 1fr)" },
+                      gap: 0.75,
+                    }}
+                  >
+                    {docs.map((doc) => (
+                      <Box component="li" key={doc.slug} sx={{ minWidth: 0 }}>
+                        <Box
+                          component={Link}
+                          href={`/docs/${doc.slug}/`}
+                          sx={(theme) => ({
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 0.5,
+                            px: 1.25,
+                            py: 0.7,
+                            borderRadius: 1.75,
+                            border: 1,
+                            borderColor: "divider",
+                            textDecoration: "none",
+                            color: "text.primary",
+                            fontSize: "0.84rem",
+                            lineHeight: 1.35,
+                            transition:
+                              "border-color 140ms ease, background-color 140ms ease, color 140ms ease",
+                            "&:hover": {
+                              borderColor: "primary.main",
+                              color: "primary.main",
+                              bgcolor: alpha(
+                                theme.palette.primary.main,
+                                theme.palette.mode === "dark" ? 0.1 : 0.06,
+                              ),
+                            },
+                          })}
+                        >
+                          <Box
+                            component="span"
+                            sx={{
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {doc.title}
+                          </Box>
+                          <ChevronRightIcon
+                            sx={{ fontSize: 15, opacity: 0.55, flexShrink: 0 }}
+                          />
+                        </Box>
+                      </Box>
+                    ))}
+                  </Box>
+                </CardContent>
+              </Card>
+            ))}
+          </Box>
+        </Box>
+
+        {/* Minimal Quick Start CLI */}
+        <Box component="section" aria-label="最小启动命令">
           <Stack
             direction={{ xs: "column", sm: "row" }}
             sx={{
               justifyContent: "space-between",
               alignItems: { xs: "flex-start", sm: "baseline" },
-              mb: 1.5,
+              mb: 1.25,
               gap: 0.75,
             }}
           >
             <Typography variant="h5" component="h2" sx={{ fontWeight: 700 }}>
-              快速开始
+              最小启动
             </Typography>
             <Typography variant="body2" color="text.secondary">
               Linux 回环校验与启动（详见{" "}
-              <Link href="/docs/intro/">项目总览与快速开始</Link>）
+              <Link href="/docs/guide/quickstart/">快速上手</Link>）
             </Typography>
           </Stack>
           <CodeBlock className="language-sh">

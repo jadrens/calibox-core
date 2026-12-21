@@ -3,8 +3,8 @@ import DocsIndexClient from "@components/DocsIndexClient";
 import { DOC_CATEGORIES, getAllDocs } from "@lib/docs";
 
 export const metadata: Metadata = {
-  title: "文档总览",
-  description: "浏览 calibox-core 的全部配置、协议、模块与架构文档。",
+  title: "文档目录",
+  description: "浏览 calibox-core 的概览、配置手册、协议传输与运维参考文档。",
 };
 
 export default function DocsIndexPage() {

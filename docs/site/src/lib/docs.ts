@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import matter from "gray-matter";
 
-export type DocCategory = "getting-started" | "protocols" | "modules" | "architecture";
+export type DocCategory = "guide" | "config" | "protocols" | "reference";
 
 export interface CategoryInfo {
   id: DocCategory;
@@ -28,27 +28,27 @@ export interface Doc extends DocMeta {
 
 export const DOC_CATEGORIES: readonly CategoryInfo[] = [
   {
-    id: "getting-started",
-    label: "快速上手",
-    description: "项目总览、运行模型与 Linux / Android 配置指南。",
+    id: "guide",
+    label: "概览与入门",
+    description: "内核定位、快速部署与真实回环/基准性能数据。",
     order: 1,
   },
   {
-    id: "protocols",
-    label: "传输与协议",
-    description: "ADTP、调度优化、DirTLS / REALITY、Hysteria 2 与 Shadowsocks。",
+    id: "config",
+    label: "配置手册",
+    description: "13 个顶层配置块参考：通用、DNS、嗅探、路由、TUN 与 MITM。",
     order: 2,
   },
   {
-    id: "modules",
-    label: "核心模块",
-    description: "DNS 地址池、规则路由与嗅探、TUN/本地入站及 WebAPI 控制器。",
+    id: "protocols",
+    label: "协议与传输",
+    description: "本地入站、ADTP、DirTLS / REALITY、Hysteria 2 与 Shadowsocks。",
     order: 3,
   },
   {
-    id: "architecture",
-    label: "架构与契约",
-    description: "共享 ABI、运行时装配与跨 crate 边界规范。",
+    id: "reference",
+    label: "运维与参考",
+    description: "WebAPI 控制器、SQLite 持久化、18-crate 架构与交叉编译。",
     order: 4,
   },
 ] as const;
@@ -59,97 +59,126 @@ const CATEGORY_MAP = new Map<DocCategory, CategoryInfo>(
 
 const DOC_OVERRIDES: Record<
   string,
-  { category: DocCategory; order: number; description: string; tag: string }
+  { category: DocCategory; order: number; title?: string; description: string; tag: string }
 > = {
-  intro: {
-    category: "getting-started",
+  "guide/overview": {
+    category: "guide",
     order: 1,
     description:
-      "支持 Linux、Android ARM64 原生 CLI 与 VpnService 宿主的 Rust 代理内核总览、数据流与快速启动。",
-    tag: "总览",
+      "calibox-core 设计目标、数据流路径、平台支持矩阵与核心能力总览。",
+    tag: "概览",
   },
-  "getting-started/configuration": {
-    category: "getting-started",
+  "guide/quickstart": {
+    category: "guide",
     order: 2,
     description:
-      "完整的 config.yaml 参数参考，覆盖性能调优、多协议出站、DNS、Sniffer、LuaJIT 选路、Android 与平台接入。",
-    tag: "配置",
+      "Linux 与 Android ARM64 的编译、配置校验（--check）、最小可运行示例与日常排障命令。",
+    tag: "快速上手",
+  },
+  "guide/benchmarks": {
+    category: "guide",
+    order: 3,
+    description:
+      "ADTP GF(2⁸) SIMD、DP 决策耗时、SS2022-ADTP 回环与内核对比基准测试方法及实测数据。",
+    tag: "性能基准",
+  },
+  "config/general": {
+    category: "config",
+    order: 1,
+    description:
+      "config、perf、api、users 与出站拨号链（dialer-proxy）、网卡/源 IP 绑定等基础配置项。",
+    tag: "通用配置",
+  },
+  "config/dns": {
+    category: "config",
+    order: 2,
+    description:
+      "双栈 Fake-IP 地址池、多协议上游（UDP/TCP/DoT/DoH/DoQ）、hosts 覆盖、fake-ip-filter 与租约缓存。",
+    tag: "DNS",
+  },
+  "config/sniffer": {
+    category: "config",
+    order: 3,
+    description:
+      "TLS SNI、HTTP/1.x Host 与 QUIC Initial SNI 首包嗅探、域名过滤及覆盖目标策略。",
+    tag: "嗅探",
+  },
+  "config/routing": {
+    category: "config",
+    order: 4,
+    description:
+      "有序规则类型、策略组（select/dialer）、规则集、UID/进程归属匹配与内嵌 LuaJIT 脚本选路。",
+    tag: "路由与组",
+  },
+  "config/tun": {
+    category: "config",
+    order: 5,
+    description:
+      "smoltcp / mixed / system 三层协议栈、Linux netlink 自动路由/重定向、FullCone 与 Android VpnService。",
+    tag: "TUN / 平台",
+  },
+  "config/mitm": {
+    category: "config",
+    order: 6,
+    description:
+      "本地 MITM Root CA、域名通配过滤、Surge/Loon/QX 重写规则、模块化文件与实时抓包。",
+    tag: "MITM / 抓包",
+  },
+  "protocols/local-inbounds": {
+    category: "protocols",
+    order: 1,
+    description:
+      "HTTP、HTTPS、SOCKS5（TCP/UDP）、Mixed 与 Linux TPROXY 本地入站协议与鉴权配置。",
+    tag: "本地入站",
   },
   "protocols/adtp": {
     category: "protocols",
-    order: 1,
-    description:
-      "ADTP v1（Adaptive Datagram Transport Protocol）自适应数据报传输协议规范、帧结构与部署手册。",
-    tag: "ADTP",
-  },
-  "protocols/adtp-optimizer": {
-    category: "protocols",
     order: 2,
     description:
-      "ADTP 数学调度优化模型、FEC/拥塞参数协同与轻量级机器学习辅助调度技术设计。",
-    tag: "调度优化",
+      "ADTP v1 协议规范、10B 统一头、FEC / 重传双模式、UtilityOptimizer 与 eBPF/TUN Fake-TCP 封装。",
+    tag: "ADTP",
   },
-  "protocols/dirtls-reality": {
+  "protocols/dirtls": {
     category: "protocols",
     order: 3,
     description:
-      "VLESS 多传输模式配置与实现，支持 dirtls-reality-vision、reality-vision、tls、ws、wss、xhttp 与 ADTP 封装。",
-    tag: "DirTLS / REALITY",
+      "VLESS 全传输模式：dirtls-reality-vision、X25519MLKEM768、PQ 加密、TLS/WS/WSS/XHTTP 与回落。",
+    tag: "DirTLS / VLESS",
   },
   "protocols/hysteria2": {
     category: "protocols",
     order: 4,
     description:
-      "基于 Quinn、rustls 与 h3 的 Rust 2024 Hysteria 2 入站与出站实现及 Brutal 参数说明。",
+      "Hysteria 2 QUIC 入/出站、Brutal 拥塞协商、Chrome Parrot、Salamander 混淆、端口跳跃与 MASQUE。",
     tag: "Hysteria 2",
   },
   "protocols/shadowsocks": {
     category: "protocols",
     order: 5,
     description:
-      "进程内 Shadowsocks 与 SS2022 入站/出站后端，基于 shadowsocks-rust 与 calibox-transport。",
+      "Shadowsocks 与 SS2022 加密套件（含私有弱 CPU 高速套件）、内置插件与 ADTP / UoT 承载。",
     tag: "Shadowsocks",
   },
-  "modules/dns": {
-    category: "modules",
+  "reference/webapi": {
+    category: "reference",
     order: 1,
     description:
-      "SQLite 双栈 Fake-IP 地址池、UDP/TCP DNS 服务、静态解析、租约缓存与多上游传输后端。",
-    tag: "DNS",
-  },
-  "modules/route-sniffer": {
-    category: "modules",
-    order: 2,
-    description:
-      "Clash/Mihomo 风格有序规则匹配、元数据判定与 TLS/HTTP/QUIC 协议嗅探器。",
-    tag: "路由与嗅探",
-  },
-  "modules/tun-linux-proxy": {
-    category: "modules",
-    order: 3,
-    description:
-      "跨平台三层 TUN 入站（Linux / macOS / Windows / Android serve_fd）、Linux 平台集成与本地入站代理。",
-    tag: "TUN / 入站",
-  },
-  "modules/webapi": {
-    category: "modules",
-    order: 4,
-    description:
-      "基于 axum 的 Clash 兼容 HTTP 与 WebSocket 控制器接口，暴露连接、策略组与流量状态。",
+      "Clash 兼容 REST 与 WebSocket 接口全表、鉴权模型、拨号链覆盖、/ui 静态服务与 SQLite 持久化。",
     tag: "WebAPI",
   },
-  "architecture/contracts": {
-    category: "architecture",
-    order: 1,
+  "reference/architecture": {
+    category: "reference",
+    order: 2,
     description:
-      "以 crates/core 的 Flow、Stream、Handler 为基准的模块契约 v2 与跨 crate 集成约定。",
-    tag: "契约 v2",
+      "18-crate 依赖分层、模块契约 v2、release 编译参数、静态 musl 与 Android ARM64 交叉构建。",
+    tag: "架构与构建",
   },
 };
 
 const CONTENT_ROOT = path.join(process.cwd(), "content");
 
 function collectMarkdownFiles(dir: string, baseDir = dir): string[] {
+  if (!fs.existsSync(dir)) return [];
   const entries = fs.readdirSync(dir, { withFileTypes: true });
   const results: string[] = [];
 
@@ -166,10 +195,10 @@ function collectMarkdownFiles(dir: string, baseDir = dir): string[] {
 }
 
 function inferCategory(slug: string): DocCategory {
+  if (slug.startsWith("config/")) return "config";
   if (slug.startsWith("protocols/")) return "protocols";
-  if (slug.startsWith("modules/")) return "modules";
-  if (slug.startsWith("architecture/")) return "architecture";
-  return "getting-started";
+  if (slug.startsWith("reference/")) return "reference";
+  return "guide";
 }
 
 function extractFallbackDescription(content: string): string {
@@ -186,7 +215,11 @@ function extractFallbackDescription(content: string): string {
         !line.startsWith(">"),
     );
   const first = lines[0] ?? "";
-  return first.replace(/`([^`]+)`/g, "$1").replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").slice(0, 140);
+  return first
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .slice(0, 140);
 }
 
 function readDocFile(relPath: string): Doc {
@@ -205,11 +238,12 @@ function readDocFile(relPath: string): Doc {
   const title =
     typeof data.title === "string" && data.title.trim()
       ? data.title.trim()
-      : headingMatch?.[1]?.trim() ?? slug;
+      : override?.title ?? headingMatch?.[1]?.trim() ?? slug;
 
   const order =
-    override?.order ??
-    (typeof data.sidebar_position === "number" ? data.sidebar_position : 99);
+    typeof data.sidebar_position === "number"
+      ? data.sidebar_position
+      : override?.order ?? 99;
 
   const description =
     typeof data.description === "string" && data.description.trim()
