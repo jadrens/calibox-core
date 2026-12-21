@@ -75,7 +75,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
-Android 宿主通过 [`include/calibox.h`](include/calibox.h) 传入 `tun_fd` 并注册 `protect` 与 UID/包名回调；独立 ARM64 CLI 配置见 [`examples/android.yaml`](examples/android.yaml)。
+Android 宿主通过 [`include/calibox.h`](include/calibox.h) 传入 `tun_fd` 并注册 `protect` 与 UID/包名回调。
 
 ## 18-Crate 工作区
 
