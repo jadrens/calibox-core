@@ -5,38 +5,94 @@ sidebar_position: 1
 
 # 配置概览
 
-配置文件仅接受 `.yaml` / `.yml` 后缀。根结构体（`crates/config/src/lib.rs`）启用 `#[serde(deny_unknown_fields, rename_all = "kebab-case")]`，未知字段会在解析阶段直接报错。
-
-```sh
-calibox-core -c config.yaml        # 启动
-calibox-core --check -c config.yaml # 仅校验（别名 -t）
-calibox-core -d /etc/calibox -c config.yaml # 指定工作目录
+```yaml
+config: {}
+perf: {}
+stats: {}
+api: {}
+users: []
+inbounds: []
+outbounds: []
+groups: []
+route: []
+dns: {}
+sniffer: {}
+mitm: {}
+capture: {}
+proxy: {}
 ```
 
-相对路径（`data-dir`、`api.ui`、证书、`dns.cache.database`、`mitm.*`、`ebpf-object`）均相对 YAML 文件所在目录解析。
+根结构体启用 `#[serde(deny_unknown_fields, rename_all = "kebab-case")]`，未知字段在解析阶段直接报错。仅接受 `.yaml` / `.yml` 后缀。相对路径均相对 YAML 文件所在目录解析。
 
-## 14 个顶级配置块
+**`config`**: `ConfigObject`
 
-| 顶级键 | 必填 | 默认 | 用途 | 文档 |
-| --- | :---: | --- | --- | --- |
-| `config` | 否 | `mode: rule`、`log-level: info` | 数据目录、日志、进程查询、持久化、自动更新 | [通用与性能](/docs/config/general/) |
-| `perf` | 否 | `profile: balanced` | 匹配器、SIMD 档位、缓冲区尺寸 | [通用与性能](/docs/config/general/) |
-| `stats` | 否 | 跟随 `api.enable` | 按需流量统计开关与 `stat.db` | [通用与性能](/docs/config/general/) |
-| `api` | 否 | `enable: false` | REST/WS 控制器、`secret`、`/ui` | [WebAPI](/docs/other/webapi/) |
-| `users` | 否 | `[]` | 全局用户目录与 `traffic-limit` 配额 | [通用与性能](/docs/config/general/) |
-| `inbounds` | 是 | ≥1 项 | 入站监听器（`http`/`https`/`socks5`/`mixed`/`tproxy`/`ss`/`ss2022`/`hy2`/`vless`） | [inbounds](/docs/config/inbounds/) |
-| `outbounds` | 否 | 内置 `DIRECT`/`REJECT` | 出站节点、绑定、拨号链、协议配置 | [outbounds](/docs/config/outbounds/) |
-| `groups` | 否 | `[]` | `select` 选择组与 `dialer` 前置拨号组 | [groups 与 route](/docs/config/routing/) |
-| `route` | 是 | ≥1 项 | 有序规则、`SLOT`、`LUA` | [groups 与 route](/docs/config/routing/) |
-| `dns` | 否 | `enable: true`、`127.0.0.1:1053` | Fake-IP 池、上游、Hosts、53 劫持 | [dns](/docs/config/dns/) |
-| `sniffer` | 否 | `enable: false` | HTTP/TLS/QUIC 域名嗅探 | [sniffer](/docs/config/sniffer/) |
-| `mitm` | 否 | `enable: false` | 本地 HTTPS 解密与 Rewrite | [mitm 与 capture](/docs/config/mitm/) |
-| `capture` | 否 | `enable: false` | HTTP/HTTPS 环形抓包 | [mitm 与 capture](/docs/config/mitm/) |
-| `proxy` | 否 | 未启用 | `proxy.tun` 与 `proxy.system-proxy` | [tun](/docs/config/tun/) |
+内核运行参数、数据目录、日志、进程查询、持久化与在线更新。见 [通用与性能](/docs/config/general/#config)。
 
-## 完整配置参考（全量选项 YAML）
+**`perf`**: `PerfObject`
 
-以下内容与 `examples/linux.yaml` 保持一致，覆盖全部 14 个顶级块及可选变体字段。注：`fec.recovery`、`fec.overhead-price-milli`、`fec.exogenous-delay-filter` 仅存在于 `feat/adtp-recovery-v2` 分支，见 [ADTP](/docs/protocols/adtp/)。
+性能预设档位、IP/域名匹配器、SIMD 加速分发与缓冲区尺寸。默认 `profile: balanced`。见 [通用与性能](/docs/config/general/#perf)。
+
+**`stats`**: `StatsObject`
+
+按需流量统计开关与 `stat.db` 持久化。默认跟随 `api.enable`。见 [通用与性能](/docs/config/general/#stats)。
+
+**`api`**: `ApiObject`
+
+REST/WebSocket 控制器与 `/ui` 静态面板。默认 `enable: false`。见 [WebAPI](/docs/other/webapi/)。
+
+**`users`**: `[UserObject]`
+
+全局用户目录与共享 `traffic-limit` 硬配额。默认空数组。见 [通用与性能](/docs/config/general/#users)。
+
+**`inbounds`**: `[InboundObject]`
+
+入站监听器列表。**必填**（至少 1 项）。见 [inbounds](/docs/config/inbounds/)。
+
+**`outbounds`**: `[OutboundObject]`
+
+出站节点列表。`DIRECT` 与 `REJECT` 始终内置，可同名覆盖。见 [outbounds](/docs/config/outbounds/)。
+
+**`groups`**: `[GroupObject]`
+
+`select` 选择组与 `dialer` 前置拨号器组。默认空数组。见 [groups 与 route](/docs/config/routing/#groups)。
+
+**`route`**: `[string]`
+
+有序路由规则、`SLOT` 动态规则锚点与 `LUA` 选路脚本。**必填**（至少 1 项）。见 [groups 与 route](/docs/config/routing/#route)。
+
+**`dns`**: `DnsObject`
+
+双栈 Fake-IP DNS 服务、上游解析器、静态 `hosts` 与 53 端口劫持。默认 `enable: true`、`127.0.0.1:1053`。见 [dns](/docs/config/dns/)。
+
+**`sniffer`**: `SnifferObject`
+
+HTTP `Host`、TLS SNI 与 QUIC Initial SNI 首包嗅探。默认 `enable: false`。见 [sniffer](/docs/config/sniffer/)。
+
+**`mitm`**: `MitmObject`
+
+本地 HTTPS 解密、根 CA 与 Rewrite 规则。默认 `enable: false`。见 [mitm 与 capture](/docs/config/mitm/#mitm)。
+
+**`capture`**: `CaptureObject`
+
+HTTP / MITM HTTPS 环形报文抓包。默认 `enable: false`。见 [mitm 与 capture](/docs/config/mitm/#capture)。
+
+**`proxy`**: `ProxyObject`
+
+平台 `tun` 透明接管与桌面 `system-proxy`。默认未启用。见 [tun](/docs/config/tun/)。
+
+## CLI 启动与校验
+
+```sh
+calibox-core -c config.yaml                  # 启动
+calibox-core --check -c config.yaml          # 仅校验（别名 -t）
+calibox-core -d /etc/calibox -c config.yaml  # 指定工作目录
+```
+
+## 完整配置（全量选项 YAML）
+
+以下内容与 `examples/linux.yaml` 保持一致，覆盖全部 14 个顶级块及可选变体字段。
+
+> 注意：`fec.recovery`、`fec.overhead-price-milli`、`fec.exogenous-delay-filter` 仅存在于 `feat/adtp-recovery-v2` 分支，`main` 会拒绝这些字段，见 [ADTP](/docs/protocols/adtp/)。
 
 ```yaml
 # Calibox Linux 配置示例（校验命令：cargo run --locked -- --check -c examples/linux.yaml）

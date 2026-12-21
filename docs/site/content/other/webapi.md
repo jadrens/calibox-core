@@ -5,15 +5,36 @@ sidebar_position: 2
 
 # WebAPI
 
-`calibox-webapi` 提供基于 `axum` 的 Clash 兼容 HTTP / WebSocket 控制器，默认监听 `127.0.0.1:19090`。
-
 ```yaml
 api:
   enable: true
   listen: '127.0.0.1:19090'
   secret: '<API 密钥>'   # 非回环监听时必填
   ui: ./ui               # 可选，挂载至 /ui/
+  redact-logs: true
 ```
+
+`calibox-webapi` 提供基于 `axum` 的 Clash 兼容 HTTP / WebSocket 控制器。
+
+**`enable`**: `bool`
+
+默认 `false`。启停 HTTP / WS 控制器。
+
+**`listen`**: `SocketAddr`
+
+默认 `127.0.0.1:19090`。监听非回环地址时 `secret` 必填。
+
+**`secret`**: `string`
+
+可选（非回环必填）。Bearer 令牌（WS 另支持 `?token=`）。
+
+**`ui`**: `string`
+
+可选。静态面板目录，挂载至 `/ui/`（免鉴权）。
+
+**`redact-logs`**: `bool`
+
+默认 `true`。日志脱敏口令、私钥等凭据。
 
 ## 鉴权与错误码
 
