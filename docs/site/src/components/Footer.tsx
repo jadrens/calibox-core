@@ -2,10 +2,9 @@
 
 import Link from "next/link";
 import { Box, Chip, Typography } from "@mui/material";
-import MenuBookIcon from "@mui/icons-material/MenuBook";
 import TuneIcon from "@mui/icons-material/Tune";
 import HubIcon from "@mui/icons-material/Hub";
-import SpeedIcon from "@mui/icons-material/Speed";
+import MoreHorizIcon from "@mui/icons-material/MoreHoriz";
 import GitHubIcon from "@mui/icons-material/GitHub";
 import { DOCS_ICON_SRC, GITHUB_REPO, SITE_NAME } from "@lib/site";
 
@@ -55,20 +54,10 @@ export default function Footer() {
         </Typography>
         <Box sx={{ display: "flex", gap: 1, flexWrap: "wrap", justifyContent: "center" }}>
           <Chip
-            icon={<MenuBookIcon sx={{ fontSize: 14 }} />}
-            label="概览"
-            component={Link}
-            href="/docs/guide/overview/"
-            clickable
-            size="small"
-            variant="outlined"
-            sx={{ px: 0.75, py: 1.5 }}
-          />
-          <Chip
             icon={<TuneIcon sx={{ fontSize: 14 }} />}
-            label="配置手册"
+            label="配置"
             component={Link}
-            href="/docs/config/general/"
+            href="/docs/config/overview/"
             clickable
             size="small"
             variant="outlined"
@@ -76,7 +65,7 @@ export default function Footer() {
           />
           <Chip
             icon={<HubIcon sx={{ fontSize: 14 }} />}
-            label="ADTP 协议"
+            label="协议"
             component={Link}
             href="/docs/protocols/adtp/"
             clickable
@@ -85,10 +74,10 @@ export default function Footer() {
             sx={{ px: 0.75, py: 1.5 }}
           />
           <Chip
-            icon={<SpeedIcon sx={{ fontSize: 14 }} />}
-            label="性能基准"
+            icon={<MoreHorizIcon sx={{ fontSize: 14 }} />}
+            label="其他"
             component={Link}
-            href="/docs/guide/benchmarks/"
+            href="/docs/other/benchmarks/"
             clickable
             size="small"
             variant="outlined"

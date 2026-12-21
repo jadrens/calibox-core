@@ -17,7 +17,10 @@ export default function FloatingTOCButton({ onClick }: { onClick: () => void }) 
         bottom: 76,
         right: 24,
         zIndex: 1300,
-        display: { xs: "flex", lg: "none" },
+        display: "flex",
+        "@media (min-width: 1360px)": {
+          display: "none",
+        },
         border: 1,
         borderColor: "divider",
       }}

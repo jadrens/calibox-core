@@ -65,7 +65,7 @@ export default function DocsIndexClient({ docs, categories }: DocsIndexClientPro
           文档目录
         </Typography>
         <Typography color="text.secondary" sx={{ mb: 3.5, maxWidth: 680, lineHeight: 1.65 }}>
-          按「概览与入门」「配置手册」「协议与传输」「运维与参考」索引全部 {docs.length} 篇技术参考页面。
+          按「配置」「协议」「其他」索引全部 {docs.length} 篇技术文档。
         </Typography>
 
         <Stack

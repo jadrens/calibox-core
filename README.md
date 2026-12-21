@@ -37,7 +37,7 @@
 - 高 RTT 干净链路存在起速/队列丢包权衡（`rtt300-clean-bulk`: `qdrop 0→203`，`x-rtt600-clean-long`: `qdrop 1863→3364`）。
 - 内核 `tc netem` 真实 UDP 交叉校验尚未执行（缺少 `CAP_NET_ADMIN` 测试环境）。
 
-完整 7 场景对照表、108 情景明细与复现命令见在线文档 `/docs/guide/benchmarks` 及 [docs/adtp.md §8.3](docs/adtp.md#83-离线-42-点网格仿真adtp_sim与-7-大现实场景实测基准adtp_bench)。
+完整 7 场景对照表、108 情景明细与复现命令见在线文档 `/docs/other/benchmarks/` 及 [docs/adtp.md §8.3](docs/adtp.md#83-离线-42-点网格仿真adtp_sim与-7-大现实场景实测基准adtp_bench)。
 
 ## 核心协议与可调参数概览
 
@@ -102,9 +102,8 @@ Android 宿主通过 [`include/calibox.h`](include/calibox.h) 传入 `tun_fd` �
 
 ## 在线文档手册
 
-完整参考手册托管于 [https://jadrens.github.io/calibox-core/](https://jadrens.github.io/calibox-core/)，分为四个分类（16 页）：
+完整参考手册托管于 [https://jadrens.github.io/calibox-core/](https://jadrens.github.io/calibox-core/)，分为三个分类（16 页）：
 
-- **Guide（入门与基准）**：总览（`guide/overview`）、快速上手（`guide/quickstart`）、实测基准（`guide/benchmarks`）
-- **Config（核心配置）**：通用与全局（`config/general`）、DNS 与 Fake-IP（`config/dns`）、嗅探（`config/sniffer`）、路由与策略组（`config/routing`）、TUN 与透明代理（`config/tun`）、MITM 与抓包（`config/mitm`）
-- **Protocols（协议参考）**：本地入站（`protocols/local-inbounds`）、ADTP（`protocols/adtp`）、DirTLS/VLESS（`protocols/dirtls`）、Hysteria 2（`protocols/hysteria2`）、Shadowsocks（`protocols/shadowsocks`）
-- **Reference（架构与接口）**：WebAPI（`reference/webapi`）、架构与契约（`reference/architecture`）
+- **配置（`config/`）**：配置概览与全量 YAML（`config/overview`）、`inbounds`（`config/inbounds`）、`outbounds`（`config/outbounds`）、`tun`（`config/tun`）、`dns`（`config/dns`）、`groups 与 route`（`config/routing`）、通用与性能（`config/general`）、`sniffer`（`config/sniffer`）、`mitm 与 capture`（`config/mitm`）
+- **协议（`protocols/`）**：ADTP（`protocols/adtp`）、VLESS / DirTLS（`protocols/dirtls`）、Hysteria 2（`protocols/hysteria2`）、Shadowsocks（`protocols/shadowsocks`）
+- **其他（`other/`）**：性能基准（`other/benchmarks`）、WebAPI（`other/webapi`）、架构与构建（`other/architecture`）

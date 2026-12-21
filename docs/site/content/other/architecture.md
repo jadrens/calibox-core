@@ -1,0 +1,109 @@
+---
+title: 架构与构建
+sidebar_position: 3
+---
+
+# 架构与构建
+
+`calibox-core` 使用 Rust 2024 Edition，由 **18 个独立 crate**（`crates/*`）与 **1 个根装配包**（`src/`）组成。共享 ABI 定义在 `crates/core/src/lib.rs`（`Flow`、`Stream`、`Handler`）。
+
+## 数据流
+
+```text
+Client / Kernel
+  ├─ TCP/UDP 53 (enable-dns-hijack) ─► calibox-dns (Fake-IP 198.18.0.0/15, 2001:2::/64)
+  └─ Inbounds / proxy.tun
+       ▼
+     Engine
+       1. Fake-IP restore
+       2. UID / process lookup (strict / always)
+       3. Sniffer (HTTP / TLS / QUIC)
+       4. MITM (matched hosts only)
+       5. Route / LuaJIT (first-match, offline)
+       6. Group resolve (select / dialer)
+       ▼
+     DIRECT (SO_MARK=2026) | REJECT | Proxy Outbounds (ss/ss2022/hy2/vless)
+```
+
+## 18-Crate 分层
+
+| 层级 | Crates | 说明 |
+| --- | --- | --- |
+| L0 契约与独立内核 | `calibox-transport` (`crates/core`), `calibox-reality`, `calibox-group`, `calibox-sniffer`, `calibox-route`, `calibox-mitm`, `calibox-webapi` | 共享 ABI、REALITY、策略组、嗅探、规则/LuaJIT、MITM、控制器 |
+| L1 平台与基础传输 | `calibox-linux`, `calibox-tun`, `calibox-proxy`, `calibox-dns`, `calibox-hy2`, `calibox-adtp` | Linux 能力、TUN/Netlink、本地代理、DNS、HY2、ADTP |
+| L2 配置与复合协议 | `calibox-config`, `calibox-dirtls`, `calibox-ss` | 14 块 YAML 模型、VLESS/DirTLS/XHTTP、SS/SS2022 |
+| L3 协议装配 | `calibox-inbound`, `calibox-outbound` | 入站监听工厂（含 `tproxy`）、出站构造与拨号链注入 |
+| L4 根运行时 | `calibox-core` (`src/`) | 引擎、热重载、拨号调度、计量、SQLite 状态、CLI、Android C ABI |
+
+关键不变量：
+
+- 代理拨号失败**绝不回退 `DIRECT`**。
+- `dialer-proxy` 链路最大长度 `16`，快照无锁转发；仅路径未变的节点在重载时复用。
+- Unix 下遇到 `EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM` 进入 **250 ms** 退避窗口，已有连接不受影响。
+- 裸 `DIRECT` TCP 与符合条件的 DirTLS 流在 Linux 下走 `splice(2)` 零拷贝。
+
+## Linux Capabilities 矩阵
+
+| 功能 | 权限 |
+| --- | --- |
+| 高位端口普通入站、`adtp-udp`、`proxy.tun.file-descriptor` | 无特权 |
+| 低位端口（`< 1024`） | `CAP_NET_BIND_SERVICE` |
+| `interface-name`（`SO_BINDTODEVICE`） | `CAP_NET_RAW` |
+| `routing-mark`（`SO_MARK`） | `CAP_NET_ADMIN` 或 `CAP_NET_RAW` |
+| `proxy.tun` 自建设备 / `auto-route` / `auto-redirect` / `tproxy` / `adtp-ftcp-tun` | `CAP_NET_ADMIN` |
+| `adtp-ftcp-mimic`（eBPF `TCX`/`XDP`） | `CAP_BPF` + `CAP_NET_ADMIN`（+ `CAP_NET_RAW`） |
+| `hidepid` 下跨 UID `find-process-mode` | `CAP_SYS_PTRACE` |
+
+## systemd 服务模板
+
+```ini
+[Unit]
+Description=calibox-core
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/bin/calibox-core --check -c /etc/calibox/config.yaml
+ExecStart=/usr/local/bin/calibox-core -c /etc/calibox/config.yaml
+Restart=on-failure
+RestartSec=3
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_BPF
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_BPF
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+```
+
+## 构建
+
+根 `Cargo.toml` release profile：`lto = "thin"`、`codegen-units = 1`、`strip = "symbols"`。
+
+```sh
+# 静态 Linux x86-64 musl（无 glibc 版本依赖）
+rustup target add x86_64-unknown-linux-musl
+systemd-run --user --scope -p CPUQuota=1280% -p MemoryHigh=75% -p MemoryMax=80% \
+  env REALGCC=/usr/bin/gcc CC_x86_64_unknown_linux_musl=musl-gcc \
+  TARGET_LD="/usr/bin/musl-gcc -static -Wl,--defsym=_dl_find_object=0" \
+  cargo build --release --locked --target x86_64-unknown-linux-musl --bin calibox-core -j 12
+```
+
+```sh
+# Android ARM64（API 29+）
+rustup target add aarch64-linux-android
+ndk="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+export CC_aarch64_linux_android="$ndk/aarch64-linux-android29-clang"
+export AR_aarch64_linux_android="$ndk/llvm-ar"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+mkdir -p target
+printf 'ifneq ($(findstring luajit-build/src,$(CURDIR)),)\n.DEFAULT_GOAL := libluajit.a\nendif\n' > target/luajit-library.mk
+export MAKEFILES="$PWD/target/luajit-library.mk"
+export TARGET_AR="$ndk/llvm-ar rcus"
+
+cargo rustc --locked --release --lib --crate-type cdylib --target aarch64-linux-android -- \
+  -C link-arg="$("$CC_aarch64_linux_android" --print-libgcc-file-name)"
+"$ndk/llvm-strip" -o target/libcalibox.so target/aarch64-linux-android/release/libcalibox.so
+```
+
+验证：`cargo test --workspace`、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`。

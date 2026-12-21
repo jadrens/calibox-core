@@ -2,7 +2,6 @@
 
 import Link from "next/link";
 import { Box, Button, Card, CardContent, Stack, Typography, alpha } from "@mui/material";
-import RocketLaunchIcon from "@mui/icons-material/RocketLaunch";
 import TuneIcon from "@mui/icons-material/Tune";
 import HubIcon from "@mui/icons-material/Hub";
 import SpeedIcon from "@mui/icons-material/Speed";
@@ -110,21 +109,12 @@ export default function HomeClient({ groups }: { groups: DocGroup[] }) {
           >
             <Button
               component={Link}
-              href="/docs/guide/quickstart/"
+              href="/docs/config/overview/"
               variant="contained"
-              startIcon={<RocketLaunchIcon />}
+              startIcon={<TuneIcon />}
               sx={{ borderRadius: 2.25, px: 2.25, boxShadow: "none" }}
             >
-              快速上手
-            </Button>
-            <Button
-              component={Link}
-              href="/docs/config/general/"
-              variant="outlined"
-              startIcon={<TuneIcon />}
-              sx={{ borderRadius: 2.25, px: 2 }}
-            >
-              配置手册
+              配置概览
             </Button>
             <Button
               component={Link}
@@ -133,11 +123,11 @@ export default function HomeClient({ groups }: { groups: DocGroup[] }) {
               startIcon={<HubIcon />}
               sx={{ borderRadius: 2.25, px: 2 }}
             >
-              ADTP 参数
+              协议参考
             </Button>
             <Button
               component={Link}
-              href="/docs/guide/benchmarks/"
+              href="/docs/other/benchmarks/"
               variant="outlined"
               startIcon={<SpeedIcon />}
               sx={{ borderRadius: 2.25, px: 2 }}
@@ -192,7 +182,7 @@ export default function HomeClient({ groups }: { groups: DocGroup[] }) {
           ))}
         </Box>
 
-        {/* 4-Section Manual Directory Grid */}
+        {/* 3-Section Manual Directory Grid */}
         <Box
           component="section"
           aria-label="手册目录"
@@ -227,7 +217,7 @@ export default function HomeClient({ groups }: { groups: DocGroup[] }) {
           <Box
             sx={{
               display: "grid",
-              gridTemplateColumns: { xs: "1fr", md: "repeat(2, 1fr)" },
+              gridTemplateColumns: { xs: "1fr", md: "repeat(3, 1fr)" },
               gap: 2,
             }}
           >
@@ -283,7 +273,7 @@ export default function HomeClient({ groups }: { groups: DocGroup[] }) {
                       m: 0,
                       p: 0,
                       display: "grid",
-                      gridTemplateColumns: { xs: "1fr", sm: "repeat(2, 1fr)" },
+                      gridTemplateColumns: "1fr",
                       gap: 0.75,
                     }}
                   >
@@ -356,8 +346,8 @@ export default function HomeClient({ groups }: { groups: DocGroup[] }) {
               最小启动
             </Typography>
             <Typography variant="body2" color="text.secondary">
-              Linux 回环校验与启动（详见{" "}
-              <Link href="/docs/guide/quickstart/">快速上手</Link>）
+              Linux 回环校验与启动（完整 YAML 见{" "}
+              <Link href="/docs/config/overview/">配置概览</Link>）
             </Typography>
           </Stack>
           <CodeBlock className="language-sh">

@@ -48,14 +48,18 @@ function DocArticleInner({ doc, groups, prev, next }: DocArticleClientProps) {
       <Box
         sx={{
           width: "100%",
-          maxWidth: 1440,
+          maxWidth: 1520,
+          boxSizing: "border-box",
           mx: "auto",
-          px: { xs: 2, sm: 3, md: 4 },
+          px: { xs: 2, sm: 3, md: 3.5 },
           py: { xs: 3.5, md: 5 },
           flex: 1,
           display: { xs: "block", lg: "grid" },
-          gridTemplateColumns: "248px minmax(0, 1fr) 240px",
-          gap: 3.5,
+          gridTemplateColumns: "224px minmax(0, 1fr)",
+          "@media (min-width: 1360px)": {
+            gridTemplateColumns: "224px minmax(0, 1fr) 216px",
+          },
+          gap: 3,
           alignItems: "start",
         }}
       >
@@ -87,9 +91,10 @@ function DocArticleInner({ doc, groups, prev, next }: DocArticleClientProps) {
               border: 1,
               borderColor: "divider",
               borderRadius: 4,
-              px: { xs: 2.5, sm: 4, md: 5 },
+              px: { xs: 2, sm: 3.5, md: 4.5 },
               py: { xs: 3, sm: 4 },
               minWidth: 0,
+              overflow: "visible",
             }}
           >
             <Stack

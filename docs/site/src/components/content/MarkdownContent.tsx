@@ -267,7 +267,6 @@ function MarkdownContent({ content, currentSlug }: MarkdownContentProps) {
         },
         "& table": {
           width: "100%",
-          minWidth: 520,
           borderCollapse: "collapse",
           fontSize: "0.92rem",
           lineHeight: 1.6,

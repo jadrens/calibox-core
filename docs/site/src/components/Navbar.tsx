@@ -7,6 +7,7 @@ import {
   AppBar,
   Box,
   Button,
+  Divider,
   Drawer,
   IconButton,
   List,
@@ -14,6 +15,7 @@ import {
   ListItemButton,
   ListItemText,
   Toolbar,
+  Tooltip,
   Typography,
   alpha,
   useTheme,
@@ -21,19 +23,16 @@ import {
 import MenuIcon from "@mui/icons-material/Menu";
 import CloseIcon from "@mui/icons-material/Close";
 import HomeIcon from "@mui/icons-material/Home";
-import RocketLaunchIcon from "@mui/icons-material/RocketLaunch";
-import TuneIcon from "@mui/icons-material/Tune";
 import HubIcon from "@mui/icons-material/Hub";
-import SpeedIcon from "@mui/icons-material/Speed";
+import TuneIcon from "@mui/icons-material/Tune";
+import MoreHorizIcon from "@mui/icons-material/MoreHoriz";
 import GitHubIcon from "@mui/icons-material/GitHub";
-import OpenInNewIcon from "@mui/icons-material/OpenInNew";
 import ThemeToggle from "./ThemeToggle";
 import { DOCS_ICON_SRC, GITHUB_REPO, normalizePathname, SITE_NAME } from "@lib/site";
 
 interface NavItem {
   label: string;
   href: string;
-  external?: boolean;
   icon: React.ReactElement<{ sx?: object }>;
   match: (path: string) => boolean;
 }
@@ -46,36 +45,22 @@ const NAV_ITEMS: NavItem[] = [
     match: (path) => path === "/",
   },
   {
-    label: "快速上手",
-    href: "/docs/guide/overview/",
-    icon: <RocketLaunchIcon />,
-    match: (path) =>
-      path === "/docs/guide/overview" || path === "/docs/guide/quickstart",
-  },
-  {
-    label: "配置手册",
-    href: "/docs/config/general/",
-    icon: <TuneIcon />,
-    match: (path) => path.startsWith("/docs/config/"),
-  },
-  {
-    label: "协议与传输",
+    label: "协议",
     href: "/docs/protocols/adtp/",
     icon: <HubIcon />,
     match: (path) => path.startsWith("/docs/protocols/"),
   },
   {
-    label: "性能基准",
-    href: "/docs/guide/benchmarks/",
-    icon: <SpeedIcon />,
-    match: (path) => path.startsWith("/docs/guide/benchmarks"),
+    label: "配置",
+    href: "/docs/config/overview/",
+    icon: <TuneIcon />,
+    match: (path) => path.startsWith("/docs/config/"),
   },
   {
-    label: "GitHub",
-    href: GITHUB_REPO,
-    external: true,
-    icon: <GitHubIcon />,
-    match: () => false,
+    label: "其他",
+    href: "/docs/other/benchmarks/",
+    icon: <MoreHorizIcon />,
+    match: (path) => path.startsWith("/docs/other/"),
   },
 ];
 
@@ -108,7 +93,7 @@ export default function Navbar() {
             flexDirection: "row",
             alignItems: "center",
             gap: 1,
-            maxWidth: 1440,
+            maxWidth: 1520,
             width: "100%",
             mx: "auto",
           }}
@@ -169,30 +154,7 @@ export default function Navbar() {
           >
             {NAV_ITEMS.map((item) => {
               const active = item.match(pathname);
-              return item.external ? (
-                <Button
-                  key={item.href}
-                  component="a"
-                  href={item.href}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  size="small"
-                  endIcon={<OpenInNewIcon sx={{ fontSize: "13px !important", opacity: 0.7 }} />}
-                  sx={{
-                    color: "text.primary",
-                    transition: "background-color 150ms ease, color 150ms ease",
-                    "&:hover, &:focus-visible": {
-                      color: theme.palette.mode === "dark" ? "primary.light" : "primary.dark",
-                      bgcolor: alpha(
-                        theme.palette.primary.main,
-                        theme.palette.mode === "dark" ? 0.2 : 0.16,
-                      ),
-                    },
-                  }}
-                >
-                  {item.label}
-                </Button>
-              ) : (
+              return (
                 <Button
                   key={item.href}
                   component={Link}
@@ -201,7 +163,8 @@ export default function Navbar() {
                   aria-current={active ? "page" : undefined}
                   variant={active ? "outlined" : "text"}
                   sx={{
-                    transition: "background-color 150ms ease, color 150ms ease, border-color 150ms ease",
+                    transition:
+                      "background-color 150ms ease, color 150ms ease, border-color 150ms ease",
                     "&:hover, &:focus-visible": {
                       color: theme.palette.mode === "dark" ? "primary.light" : "primary.dark",
                       bgcolor: alpha(
@@ -216,6 +179,23 @@ export default function Navbar() {
                 </Button>
               );
             })}
+            <Tooltip title="GitHub">
+              <IconButton
+                component="a"
+                href={GITHUB_REPO}
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label="GitHub"
+                size="small"
+                sx={{
+                  ml: 0.5,
+                  color: "text.primary",
+                  "&:hover": { color: "primary.main" },
+                }}
+              >
+                <GitHubIcon fontSize="small" />
+              </IconButton>
+            </Tooltip>
             <ThemeToggle />
           </Box>
 
@@ -286,7 +266,7 @@ export default function Navbar() {
                   {SITE_NAME}
                 </Typography>
                 <Typography variant="caption" color="text.secondary" noWrap sx={{ display: "block" }}>
-                  Rust 代理内核文档
+                  Rust 网络管理内核手册
                 </Typography>
               </Box>
             </Box>
@@ -301,17 +281,8 @@ export default function Navbar() {
               return (
                 <ListItem key={item.href} disablePadding sx={{ mb: 0.5 }}>
                   <ListItemButton
-                    {...(item.external
-                      ? {
-                          component: "a" as const,
-                          href: item.href,
-                          target: "_blank",
-                          rel: "noopener noreferrer",
-                        }
-                      : {
-                          component: Link,
-                          href: item.href,
-                        })}
+                    component={Link}
+                    href={item.href}
                     onClick={() => setDrawerOpen(false)}
                     selected={active}
                     aria-current={active ? "page" : undefined}
@@ -348,6 +319,25 @@ export default function Navbar() {
                 </ListItem>
               );
             })}
+          </List>
+
+          <Divider />
+          <List sx={{ px: 2, py: 1.25 }}>
+            <ListItem disablePadding>
+              <ListItemButton
+                component="a"
+                href={GITHUB_REPO}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={() => setDrawerOpen(false)}
+                sx={{ borderRadius: 2, py: 1 }}
+              >
+                <Box sx={{ display: "flex", alignItems: "center", gap: 2, width: "100%" }}>
+                  <GitHubIcon sx={{ color: "text.secondary" }} />
+                  <ListItemText primary="GitHub" slotProps={{ primary: { sx: { fontWeight: 500 } } }} />
+                </Box>
+              </ListItemButton>
+            </ListItem>
           </List>
         </Box>
       </Drawer>

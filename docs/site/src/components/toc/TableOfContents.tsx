@@ -17,7 +17,6 @@ import ExpandMoreIcon from "@mui/icons-material/ExpandMore";
 import ExpandLessIcon from "@mui/icons-material/ExpandLess";
 import { useReadingHeadings, type Heading } from "../reading/ReadingProgressContext";
 
-const TOC_DESKTOP_WIDTH = 240;
 const NAV_HEIGHT = 64;
 const ITEM_HEIGHT = 32;
 const INDENT_PER_LEVEL = 1.5;
@@ -49,7 +48,11 @@ function TocItem({ heading, expandedIds, onToggle }: TocItemProps) {
 
   return (
     <>
-      <ListItem disablePadding disableGutters>
+      <ListItem
+        disablePadding
+        disableGutters
+        sx={{ minWidth: 0, width: "100%", overflow: "hidden" }}
+      >
         <ListItemButton
           component="a"
           href={`#${encodeURIComponent(heading.id)}`}
@@ -60,13 +63,16 @@ function TocItem({ heading, expandedIds, onToggle }: TocItemProps) {
           }}
           aria-current={isActive ? "location" : undefined}
           sx={{
+            flex: "1 1 auto",
+            minWidth: 0,
+            overflow: "hidden",
             py: 0.5,
             pl: 0.5 + indent,
+            pr: 1,
             borderRadius: 1,
             bgcolor: isActive ? "action.selected" : "transparent",
             "&:hover": { bgcolor: isActive ? "action.selected" : "action.hover" },
             minHeight: ITEM_HEIGHT,
-            minWidth: 0,
           }}
         >
           <Tooltip title={heading.text} placement="top" arrow>
@@ -77,6 +83,10 @@ function TocItem({ heading, expandedIds, onToggle }: TocItemProps) {
                   variant={heading.level === 1 ? "body2" : "caption"}
                   noWrap
                   sx={{
+                    display: "block",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
                     fontWeight: heading.level === 1 ? 600 : 400,
                     color: isActive ? "primary.main" : "text.primary",
                   }}
@@ -213,7 +223,10 @@ export default function TableOfContents() {
         component="nav"
         aria-label="本页目录"
         sx={(theme) => ({
-          width: TOC_DESKTOP_WIDTH,
+          width: "100%",
+          minWidth: 0,
+          overflowX: "hidden",
+          boxSizing: "border-box",
           flexShrink: 0,
           position: "sticky",
           top: 80,
@@ -227,7 +240,10 @@ export default function TableOfContents() {
           border: 1,
           borderColor: "divider",
           boxShadow: theme.shadows[4],
-          display: { xs: "none", lg: "block" },
+          display: "none",
+          "@media (min-width: 1360px)": {
+            display: "block",
+          },
         })}
       >
         <Typography variant="overline" sx={{ px: 1, color: "text.secondary", fontWeight: 600 }}>
@@ -248,7 +264,10 @@ export default function TableOfContents() {
       component="nav"
       aria-label="本页目录"
       sx={(theme) => ({
-        width: TOC_DESKTOP_WIDTH,
+        width: "100%",
+        minWidth: 0,
+        overflowX: "hidden",
+        boxSizing: "border-box",
         flexShrink: 0,
         position: "sticky",
         top: navVisible ? 80 : 16,
@@ -265,7 +284,10 @@ export default function TableOfContents() {
         border: 1,
         borderColor: "divider",
         boxShadow: theme.shadows[4],
-        display: { xs: "none", lg: "block" },
+        display: "none",
+        "@media (min-width: 1360px)": {
+          display: "block",
+        },
         transform: loaded ? "translateX(0)" : "translateX(20px)",
         opacity: loaded ? 1 : 0,
         transition: "top 0.2s, transform 0.3s ease-out, opacity 0.3s ease-out",

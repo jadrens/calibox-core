@@ -1,0 +1,794 @@
+---
+title: 配置概览
+sidebar_position: 1
+---
+
+# 配置概览
+
+配置文件仅接受 `.yaml` / `.yml` 后缀。根结构体（`crates/config/src/lib.rs`）启用 `#[serde(deny_unknown_fields, rename_all = "kebab-case")]`，未知字段会在解析阶段直接报错。
+
+```sh
+calibox-core -c config.yaml        # 启动
+calibox-core --check -c config.yaml # 仅校验（别名 -t）
+calibox-core -d /etc/calibox -c config.yaml # 指定工作目录
+```
+
+相对路径（`data-dir`、`api.ui`、证书、`dns.cache.database`、`mitm.*`、`ebpf-object`）均相对 YAML 文件所在目录解析。
+
+## 14 个顶级配置块
+
+| 顶级键 | 必填 | 默认 | 用途 | 文档 |
+| --- | :---: | --- | --- | --- |
+| `config` | 否 | `mode: rule`、`log-level: info` | 数据目录、日志、进程查询、持久化、自动更新 | [通用与性能](/docs/config/general/) |
+| `perf` | 否 | `profile: balanced` | 匹配器、SIMD 档位、缓冲区尺寸 | [通用与性能](/docs/config/general/) |
+| `stats` | 否 | 跟随 `api.enable` | 按需流量统计开关与 `stat.db` | [通用与性能](/docs/config/general/) |
+| `api` | 否 | `enable: false` | REST/WS 控制器、`secret`、`/ui` | [WebAPI](/docs/other/webapi/) |
+| `users` | 否 | `[]` | 全局用户目录与 `traffic-limit` 配额 | [通用与性能](/docs/config/general/) |
+| `inbounds` | 是 | ≥1 项 | 入站监听器（`http`/`https`/`socks5`/`mixed`/`tproxy`/`ss`/`ss2022`/`hy2`/`vless`） | [inbounds](/docs/config/inbounds/) |
+| `outbounds` | 否 | 内置 `DIRECT`/`REJECT` | 出站节点、绑定、拨号链、协议配置 | [outbounds](/docs/config/outbounds/) |
+| `groups` | 否 | `[]` | `select` 选择组与 `dialer` 前置拨号组 | [groups 与 route](/docs/config/routing/) |
+| `route` | 是 | ≥1 项 | 有序规则、`SLOT`、`LUA` | [groups 与 route](/docs/config/routing/) |
+| `dns` | 否 | `enable: true`、`127.0.0.1:1053` | Fake-IP 池、上游、Hosts、53 劫持 | [dns](/docs/config/dns/) |
+| `sniffer` | 否 | `enable: false` | HTTP/TLS/QUIC 域名嗅探 | [sniffer](/docs/config/sniffer/) |
+| `mitm` | 否 | `enable: false` | 本地 HTTPS 解密与 Rewrite | [mitm 与 capture](/docs/config/mitm/) |
+| `capture` | 否 | `enable: false` | HTTP/HTTPS 环形抓包 | [mitm 与 capture](/docs/config/mitm/) |
+| `proxy` | 否 | 未启用 | `proxy.tun` 与 `proxy.system-proxy` | [tun](/docs/config/tun/) |
+
+## 完整配置参考（全量选项 YAML）
+
+以下内容与 `examples/linux.yaml` 保持一致，覆盖全部 14 个顶级块及可选变体字段。注：`fec.recovery`、`fec.overhead-price-milli`、`fec.exogenous-delay-filter` 仅存在于 `feat/adtp-recovery-v2` 分支，见 [ADTP](/docs/protocols/adtp/)。
+
+```yaml
+# Calibox Linux 配置示例（校验命令：cargo run --locked -- --check -c examples/linux.yaml）
+
+# stats:                                        # [可选] 流量统计按需开关与持久化（关闭项零热路径开销）
+#   persist: false                              # 是否将累计流量持久化到 <data-dir>/stat.db（默认 false）
+#   users: true                                 # 是否按用户统计流量（默认跟随 api.enable && 存在认证用户；traffic-limit 配额始终生效）
+#   connections: true                           # 是否按活跃连接、入站、出站与域名统计流量（默认跟随 api.enable）
+#   apps: true                                  # 是否按应用/UID/进程统计流量（默认跟随 api.enable）
+
+# perf:                                         # [可选] 性能档位、匹配算法与 SIMD 加速配置
+#   profile: balanced                           # 性能预设档位：low-memory | balanced（默认）| max-throughput
+#   ip-matcher: auto                            # IP 规则匹配器：auto（默认）| binary-search | dir24-8
+#   domain-matcher: auto                        # 域名规则匹配器：auto（默认）| compact | fast
+#   checksum: auto                              # 校验和实现：auto（默认）| scalar | simd
+#   salamander-xor: auto                        # HY2 Salamander 混淆实现：auto（默认）| scalar | simd
+#   gf256-fec: auto                             # ADTP GF(256) FEC 编解码实现：auto（默认）| scalar | simd
+#   relay-buffer-kb: 64                         # 转发缓冲区大小（KiB，4..=1024；默认随 profile 取 16/64/128）
+#   splice-pipe-kb: 64                          # Linux splice 管道大小（KiB，16..=1024；默认随 profile 取 64/64/256）
+#   tun-tcp-buffer-kb: 64                       # smoltcp 单 TCP 连接收发缓冲大小（KiB，8..=256；默认随 profile 取 16/64/128）
+
+config:                                         # 内核全局运行参数
+  data-dir: .                                   # Geo 数据、RULE-SET、Lua 脚本与运行态数据库（select.db/config.db/history.db/stat.db/route.db）目录（相对本配置文件解析，默认 .）
+  mode: rule                                    # 路由模式：rule（默认，按 route 规则）| global（走 GLOBAL 选择组）| direct（全局直连）
+  log-level: info                               # 日志级别：debug | info（默认）| warning | error | silent（未设置 RUST_LOG 时生效）
+  find-process-mode: always                     # 本地进程查询策略：always（每连接查询）| strict（仅规则需要时查询）| off（禁用） [hidepid 挂载下跨 UID 读取 /proc 需 root 或 CAP_SYS_PTRACE]
+  enable-persist-runtime-config: false          # 是否将 PATCH /configs 修改的运行态参数持久化到 config.db（默认 false）
+  enable-save-test-history: false               # 是否将节点与策略组测速记录持久化到 history.db（每目标最多 10 条，默认 false）
+  enable-unified-delay: false                   # 测速是否剔除建连与握手耗时、仅计单次 HTTP 往返 RTT（默认 false）
+  # updates:                                    # [可选] 在线更新源与后台自动更新配置（geoip 与 geosite 须成对配置）
+  #   enable-auto: true                         # 是否开启后台定时自动更新（默认 false；缺失目标文件或距上次修改超期时启动后立即更新）
+  #   interval: 24h                             # 全局默认自动更新间隔（正整数秒如 86400 或带 s/m/h/d/w 单位时长如 '30m'/'6h'/'24h'/'7d'，1s..=365d，默认 24h）
+  #   core:                                     # [可选] 内核二进制更新源 [替换 /usr/local/bin 等系统目录二进制需对应写权限或 root]
+  #     url: 'https://updates.example.org/calibox-core' # 内核二进制下载 URL（仅允许 HTTPS 或回环 HTTP）
+  #     enable-auto: false                      # [可选] 单项覆盖顶层 enable-auto（例如仅自动更新 Geo/UI、保留内核手动更新）
+  #     interval: 7d                            # [可选] 单项覆盖顶层 interval
+  #   geoip:                                    # [可选] GeoIP 数据库更新源（须与 geosite 成对配置，更新后自动热重载路由表）
+  #     url: 'https://updates.example.org/GeoIP.dat' # GeoIP.dat 下载 URL
+  #     # enable-auto: true                     # [可选] 成对覆盖 Geo 自动更新开关（若 geoip 与 geosite 同时指定须一致）
+  #     # interval: 12h                         # [可选] 成对覆盖 Geo 自动更新间隔（若 geoip 与 geosite 同时指定须一致）
+  #   geosite:                                  # [可选] GeoSite 数据库更新源（须与 geoip 成对配置）
+  #     url: 'https://updates.example.org/GeoSite.dat' # GeoSite.dat 下载 URL
+  #   ui:                                       # [可选] Web 控制面板静态包更新源（解包替换 api.ui 或 <data-dir>/ui）
+  #     url: 'https://updates.example.org/ui.zip' # 面板 ZIP 压缩包下载 URL
+  #     # enable-auto: true                     # [可选] 单项覆盖 UI 自动更新开关
+  #     # interval: 24h                         # [可选] 单项覆盖 UI 自动更新间隔
+
+api:                                            # REST/WebSocket 控制接口与静态面板服务
+  enable: true                                  # 是否启用 HTTP/WS 控制 API（默认 false）
+  listen: '127.0.0.1:19090'                     # 控制 API 监听地址（默认 127.0.0.1:19090；监听非回环地址必须配置非空 secret） [端口 < 1024 需 root / CAP_NET_BIND_SERVICE]
+  secret: 'passstr'                             # Bearer 认证密钥（监听非回环地址时必填）
+  ui: ./ui-web                                  # 静态面板目录路径，挂载于 GET /ui/（相对配置文件解析，可选）
+  redact-logs: true                             # 是否在日志流与输出中脱敏口令、私钥等凭据（默认 true）
+
+# users:                                        # [可选] 全局用户目录（供入站认证、流量配额与出站凭据复用）
+#   - name: alice                               # 唯一用户名标识（公开于 /users，供 IN-USER 规则与 user 引用）
+#     id: 7                                     # 可选唯一用户 ID（非负整数或字符串，供 IN-USER-ID 规则与 user: { id: 7 } 引用）
+#     traffic-limit: 10GiB                      # 可选收发合计流量硬配额（正整数字节或带 B/KB..PB/KiB..PiB 单位字符串，省略不限额）
+#     username: 'alice-basic'                   # 可选 HTTP(S)/SOCKS5/Mixed 用户名（省略时默认取 name）
+#     short-password: 'shortpasswd'             # 可选 HTTP(S)/SOCKS5/Mixed 优先使用的短口令（省略时回退使用 password）
+#     password: 'passwd'                        # 可选通用口令（用于 HY2、SS、SS2022 或 Basic/SOCKS5 回退；SS2022 填 Base64 密钥）
+#     uuid: '<VLESS UUID>'                      # 可选 VLESS 用户 UUID
+#     short-id: '<REALITY 短标识>'               # 可选 REALITY 专属 short-id（偶数位十六进制，0..=16 字符，须配合 uuid）
+
+inbounds:                                       # 入站监听器列表（至少配置一项）
+  - name: local-http                            # 入站唯一名称（供 IN-NAME、proxy.tun.inbound、proxy.system-proxy.inbound 引用）
+    type: http                                  # 入站协议类型：http（HTTP/1.1 与 CONNECT 代理）
+    listen: '127.0.0.1:17890'                   # 监听 IP 与端口 [端口 < 1024 需 root / CAP_NET_BIND_SERVICE]
+    # interface-name: eth0                      # [可选] 绑定监听套接字到指定网卡（SO_BINDTODEVICE，不同网卡可复用同端口） [需 root / CAP_NET_RAW]
+    # users:                                    # [可选] 入站客户端认证列表（省略则免认证）
+    #   - username: '<用户名>'                   # 内联认证用户名
+    #     password: '<口令>'                     # 内联认证口令
+    #   # - user: alice                         # [变体] 引用全局 users 用户名（或写 user: { id: 7 }）
+
+  - name: local-socks                           # 入站唯一名称
+    type: socks5                                # 入站协议类型：socks5（支持 TCP CONNECT 与 UDP ASSOCIATE）
+    listen: '127.0.0.1:17891'                   # 监听 IP 与端口（派生 UDP 套接字沿用同一监听 IP） [端口 < 1024 需 root / CAP_NET_BIND_SERVICE]
+    # interface-name: eth0                      # [可选] 绑定监听与派生 UDP 套接字到指定网卡 [需 root / CAP_NET_RAW]
+    # users:                                    # [可选] SOCKS5 认证用户列表（支持内联 username/password 或引用 user）
+    #   - { username: '<用户名>', password: '<口令>' } # 内联用户名与口令（各不超过 255 字节）
+
+  - name: local-mixed                           # 入站唯一名称
+    type: mixed                                 # 入站协议类型：mixed（单端口自动识别 HTTP、HTTP CONNECT 与 SOCKS5 TCP/UDP）
+    listen: '127.0.0.1:17897'                   # 监听 IP 与端口 [端口 < 1024 需 root / CAP_NET_BIND_SERVICE]
+    # interface-name: eth0                      # [可选] 绑定监听与派生 UDP 套接字到指定网卡 [需 root / CAP_NET_RAW]
+    # users:                                    # [可选] 认证用户列表
+    #   - { user: alice }                       # 引用全局 users 用户（也可填内联 username/password）
+
+  # - name: local-tproxy                        # [可选] Linux TPROXY 透明代理入站（需外部配合 ip rule/route 与 nftables tproxy 规则） [需 root / CAP_NET_ADMIN]
+  #   type: tproxy                              # 入站协议类型：tproxy（启用 IP_TRANSPARENT / IPV6_TRANSPARENT） [需 root / CAP_NET_ADMIN]
+  #   listen: '127.0.0.1:17899'                 # 透明拦截监听地址与端口 [需 root / CAP_NET_ADMIN]
+  #   # interface-name: eth0                    # [可选] 绑定 TPROXY 监听套接字到指定网卡 [需 root / CAP_NET_RAW]
+  #   enable-tcp: true                          # 是否启用 TCP 透明代理（默认 true，与 enable-udp 至少开启一项）
+  #   enable-udp: true                          # 是否启用 UDP 透明代理（默认 true）
+  #   max-udp-sessions: 2048                    # 最大并发 UDP 会话数（正整数，默认 2048）
+  #   enable-endpoint-independent-nat: false    # 是否为直连 IP 目标的 UDP 会话启用 Fullcone 端点无关 NAT（默认 false）
+
+  # - name: local-https                         # [可选] HTTPS 代理入站
+  #   type: https                               # 入站协议类型：https（TLS 封装的 HTTP/CONNECT 代理）
+  #   listen: '127.0.0.1:17892'                 # 监听 IP 与端口 [端口 < 1024 需 root / CAP_NET_BIND_SERVICE]
+  #   # interface-name: eth0                    # [可选] 绑定监听套接字到指定网卡 [需 root / CAP_NET_RAW]
+  #   # users:                                  # [可选] Basic 认证用户列表
+  #   #   - { username: '<用户名>', password: '<口令>' } # 内联用户名与口令
+  #   tls:                                      # HTTPS 服务端证书配置（必填）
+  #     cert: ./certs/fullchain.pem             # 服务端 PEM 证书链路径（相对配置文件解析）
+  #     key: ./certs/key.pem                    # 服务端 PEM 私钥路径（相对配置文件解析）
+
+  - name: local-ss                              # 入站唯一名称
+    type: ss                                    # 入站协议类型：ss（Shadowsocks AEAD 及 Calibox 弱 CPU 专有高速算法）
+    listen: '127.0.0.1:17895'                   # 监听 IP 与端口 [端口 < 1024 需 root / CAP_NET_BIND_SERVICE]
+    # interface-name: eth0                      # [可选] 绑定监听套接字到指定网卡 [需 root / CAP_NET_RAW]
+    cipher: aes-128-gcm                         # 加密算法：标准 aes-128-gcm | aes-256-gcm | chacha20-ietf-poly1305；Calibox 专有(不兼容标准客户端) none | plain | chacha8-lite | chacha8-ietf-poly1305 | chacha12-ietf-poly1305
+    password: 'passwd'                          # 预共享口令（none/plain 可留空；与 user 引用二选一）
+    # user: alice                               # [变体] 引用全局 users 中的用户口令（须删除上方 password）
+    enable-udp: true                            # 是否同时启用原生 UDP 监听与 UoT（UDP-over-TCP）支持（默认 true）
+    enable-tfo: false                           # 是否启用 TCP Fast Open（默认 false）
+    # transport:                                # [可选] 统一传输层与插件封装（省略时默认 type: tcp；彻底取代旧顶层 plugin / plugin-opts）
+    #   type: tcp                               # [变体 1] 原生 TCP（默认；enable-udp: true 时同时监听同端口原生 UDP）
+    # transport:                                # [变体 2] 内置 simple-obfs HTTP/TLS 流量混淆传输
+    #   type: tcp-plug-obfs                     # 传输类型：tcp-plug-obfs
+    #   config:                                 # simple-obfs 服务端参数（支持键值对象或 SIP003 分号字符串）
+    #     mode: http                            # 混淆模式：http（默认）| tls
+    #     host: cover.example.org               # 伪装 Host / SNI 域名（可选）
+    #     uri: /                                # HTTP 混淆请求路径（可选，默认 /）
+    # transport:                                # [变体 3] 内置 v2ray-plugin WebSocket / WSS 传输
+    #   type: ws-plug-v2ray                     # 传输类型：ws-plug-v2ray
+    #   config:                                 # v2ray-plugin 服务端参数（支持键值对象或 SIP003 分号字符串）
+    #     mode: websocket                       # 传输模式：固定为 websocket（默认 websocket）
+    #     host: ws.example.org                  # 校验的 Host 头域名（可选，空则不限）
+    #     path: /ws                             # WebSocket 路径（默认 /）
+    #     tls: true                             # 是否在传输层启用服务端 TLS（默认 false）
+    #     certificate: ./certs/site.pem         # tls: true 时的服务端 PEM 证书路径或内联 PEM
+    #     private-key: ./certs/site.key         # tls: true 时的服务端 PEM 私钥路径或内联 PEM
+    # transport:                                # [变体 4] 外部独立进程 SIP003 插件传输
+    #   type: tcp-plug-sip003                   # 传输类型：tcp-plug-sip003（不支持 interface-name）
+    #   config:                                 # 外部 SIP003 插件配置
+    #     plugin: /usr/local/bin/custom-sip003  # 外部 SIP003 可执行程序名或路径
+    #     opts: 'server;mode=custom'            # 传给 SS_PLUGIN_OPTIONS 的分号字符串或键值对象（可选）
+    # transport:                                # [变体 5/6/7] 承载于 ADTP（Adaptive Datagram Transport Protocol）抗丢包多流复用传输层
+    #   type: adtp-udp                          # 传输类型三选一：adtp-udp（标准 UDP 封装，仅占用 UDP 端口，无需特权）| adtp-ftcp-mimic（内置 eBPF TCX/XDP 零拷贝 Fake-TCP）[需 root / CAP_BPF + CAP_NET_ADMIN] | adtp-ftcp-tun（内置用户态点对点 TUN + Netlink nf_tables NAT Fake-TCP）[需 root / CAP_NET_ADMIN]
+    #   config:                                 # ADTP 服务端配置
+    #     cipher: none                          # 数据面加密：none（默认，避免双重加密）| auto | auto-fast | chacha20-poly1305 | aes-128-gcm | chacha8-poly1305 | chacha12-poly1305 | chacha8-lite
+    #     psks: []                              # 32 字节预共享密钥列表（64 位十六进制或 Base64；cipher != none 时至少填一项，cipher == none 时可选用于握手认证）
+    #     # ebpf-iface: eth0                    # [可选，仅 adtp-ftcp-mimic] eBPF TC/XDP 挂载的物理网卡名（省略时按路由表自动探测）[需 root / CAP_BPF + CAP_NET_ADMIN]
+    #     # ebpf-object: built-in               # [可选，仅 adtp-ftcp-mimic] eBPF 对象：built-in（默认，使用内置编译好的 adtp_mimic.o）或自定义 .o 文件路径 [需 root / CAP_BPF + CAP_NET_ADMIN]
+    #     # tun-name: adtp0                     # [可选，仅 adtp-ftcp-tun] ADTP 专用 TUN 虚拟网卡名（省略时自动生成如 adtps<port>）[需 root / CAP_NET_ADMIN]
+    #     # tun-ip: '100.127.250.1/30'          # [可选，仅 adtp-ftcp-tun] 专用 TUN 点对点网段 CIDR（形如 IP/xx，禁止填 0.0.0.0：/xx 为 IPv4 子网前缀长度 1..=30，斜杠前主机 IP 如 .1 赋给内核侧 TUN 网卡，同子网相邻主机 IP 如 .2 由 ADTP 用户态 Fake-TCP 栈使用；省略时自动分配无冲突的 100.127.x.1/30）[需 root / CAP_NET_ADMIN]
+    #     allow-zero-rtt: true                  # 是否允许客户端 0-RTT 携带首包数据（默认 true）
+    #     replay-window-ms: 30000               # 握手防重放时间窗口毫秒数（1..=300000，默认 30000）
+    #     replay-cache-capacity: 65536          # 防重放缓存容量条数（>= 16，默认 65536）
+    #     mode: fec                             # 默认传输模式：fec（默认，前向纠错）| retransmit（纯重传零 FEC 开销）
+    #     dial: 0                               # FEC 效用旋钮（-100..=100，默认 0；仅 mode: fec 允许非 0，<0 压低残余丢包，>0 偏向吞吐）
+    #     # fec:                                # [可选] FEC 细粒度参数（mode: fec 时生效）
+    #     #   codec: rlc-gf256                  # 纠错编码：rlc-gf256（默认）| rs-block | xor-tail | none
+    #     #   policy: auto                      # 冗余策略：auto（默认，自适应）| fixed | off
+    #     #   max-window: 32                    # 最大编码窗口包数（1..=64，默认 32）
+    #     #   fixed-redundancy-bps: 2000        # policy: fixed 时的固定冗余基点（0..=10000，默认 2000 = 20%）
+    #     #   fixed-k: 10                       # rs-block + fixed 模式下的数据分片数 K（K + M <= 64，默认 10）
+    #     #   fixed-m: 3                        # rs-block + fixed 模式下的校验分片数 M（默认 3）
+    #     # congestion:                         # [变体] 纯重传拥塞控制参数（仅 mode: retransmit 允许配置，fec 模式下配置非默认值会被拒绝）
+    #     #   algo: auto                        # 拥塞算法：auto（默认）| bbr3 | copa | brutal-guarded | brutal
+    #     #   up-bps: 13107200                  # brutal / brutal-guarded 目标发送速率（字节/秒，默认 13107200 约 100 Mbps）
+    #     #   down-bps: 26214400                # brutal / brutal-guarded 目标接收速率（字节/秒，默认 26214400 约 200 Mbps）
+    #     #   guard-delay-ms: 45                # brutal-guarded 排队时延护栏毫秒数（1..=5000，默认 45）
+    #     mtu:                                  # ADTP 报文 MTU 预算
+    #       initial: 1380                       # 初始探测 MTU（>= 1200，默认 1380）
+    #       max: 1460                           # 最大允许 MTU（initial..=9000，默认 1460）
+    #     # perf:                               # [可选] 单节点按字段覆盖全局 perf 派生的 ADTP 窗口与内存池参数
+    #     #   profile: balanced                 # 节点预设档位：low-memory | balanced（默认）| max-throughput
+    #     #   gf256-fec: auto                   # GF(256) SIMD 模式：auto（默认）| scalar | simd
+    #     #   checksum: auto                    # 校验和 SIMD 模式：auto（默认）| scalar | simd
+    #     #   conn-window: 4194304              # 连接级接收窗口字节数（>= 65536，balanced 默认 4194304）
+    #     #   stream-window: 1048576            # 单流接收窗口字节数（>= 16384 且 <= conn-window，balanced 默认 1048576）
+    #     #   fec-max-window: 32                # FEC 窗口上限（1..=64，balanced 默认 32）
+    #     #   replay-window-packets: 2048       # 数据包防重放滑动窗口包数（>= 64，balanced 默认 2048）
+    #     #   slab-pool-bytes: 2097152          # 数据包缓冲池字节上限（balanced 默认 2097152）
+    #     max-streams: 256                      # 单连接最大并发复用流数（>= 1，默认 256）
+    #     max-datagram-size: 1200               # 单报文最大有效载荷字节数（默认 1200）
+    #     keepalive-interval-sec: 15            # 保活探测间隔秒数（5..=120，默认 15）
+    #     idle-timeout-sec: 120                 # 空闲断连超时秒数（>= keepalive-interval-sec，默认 120）
+    #     algo-switch-caps: 7                   # 动态算法协商能力位掩码（默认 7）
+    #     path-cache-capacity: 256              # 按对端 IP 缓存路径历史画像的容量（0 禁用，默认 256）
+    #     path-cache-ttl-secs: 1800             # 路径历史画像缓存过期秒数（默认 1800）
+    #     supported-versions: [1]               # 允许协商的 ADTP 协议版本号列表（默认 [1]）
+
+  # - name: local-ss2022                        # [可选] Shadowsocks 2022 入站
+  #   type: ss2022                              # 入站协议类型：ss2022（SIP022 抗重放 AEAD 及 Calibox 专有高速变体）
+  #   listen: '127.0.0.1:17896'                 # 监听 IP 与端口 [端口 < 1024 需 root / CAP_NET_BIND_SERVICE]
+  #   # interface-name: eth0                    # [可选] 绑定监听套接字到指定网卡 [需 root / CAP_NET_RAW]
+  #   cipher: 2022-blake3-aes-128-gcm           # 算法：标准 2022-blake3-aes-128-gcm(16B) | 2022-blake3-aes-256-gcm(32B) | 2022-blake3-chacha20-poly1305(32B)；Calibox 专有(16B/32B 均可) 2022-blake3-none | 2022-blake3-chacha8-lite | 2022-blake3-chacha8-poly1305 | 2022-blake3-chacha12-poly1305
+  #   password: '<Base64 密钥>'                  # 单个 Base64 编码主密钥（也可改用 user: alice 引用全局用户）
+  #   enable-udp: true                          # 是否启用原生 UDP 与 UoT（默认 true）
+  #   enable-tfo: false                         # 是否启用 TCP Fast Open（默认 false）
+  #   # transport:                              # [可选] 统一传输层（tcp | tcp-plug-obfs | ws-plug-v2ray | tcp-plug-sip003 | adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun，字段同 local-ss）
+
+  # - name: local-hy2                           # [可选] Hysteria 2（QUIC/HTTP3）入站
+  #   type: hy2                                 # 入站协议类型：hy2
+  #   listen: '127.0.0.1:17893'                 # 主监听 UDP 地址与端口 [端口 < 1024 需 root / CAP_NET_BIND_SERVICE]
+  #   # interface-name: eth0                    # [可选] 绑定 UDP 监听套接字到指定网卡 [需 root / CAP_NET_RAW]
+  #   users:                                    # 客户端认证口令列表（至少一项）
+  #     - auth: 'user_1'                        # 内联客户端认证口令
+  #     # - user: alice                         # [变体] 引用全局 users 中的用户 password
+  #   enable-udp: true                          # 是否允许 QUIC Datagram 转发 UDP 流量（默认 true）
+  #   udp-idle-timeout: 60                      # 入站 UDP 会话空闲超时秒数（2..=600，0 取默认 60）
+  #   enable-zero-rtt: false                    # 是否允许 QUIC 0-RTT 握手（默认 false）
+  #   # hop-ports: '20000-20010'                # [可选] 端口跳跃附加监听 UDP 端口集合（最多展开 256 个套接字） [含 < 1024 端口时需 root / CAP_NET_BIND_SERVICE]
+  #   tls:                                      # 服务端 TLS 证书与可选双向认证配置
+  #     # alpn: [h3]                            # [可选] 自定义 ALPN 列表（默认 [h3]）
+  #     # client-ca-file: ./certs/client-ca.pem # [可选] 开启客户端证书校验（mTLS）的 CA 文件路径（与 client-ca 互斥）
+  #     # client-ca: ['<CA PEM 行>']            # [变体] 内联客户端 CA PEM 各行（与 client-ca-file 互斥）
+  #     certs:                                  # 服务端证书列表（支持按 SNI 精确/单层通配符匹配，未命中回退首项）
+  #       - cert-file: ./certs/fullchain.pem    # 证书链 PEM 文件路径（与内联 cert 互斥）
+  #         key-file: ./certs/key.pem           # 私钥 PEM 文件路径（与内联 key 互斥）
+  #         # server-names: [a.example.org, '*.a.example.org'] # [可选] 显式指定匹配的 SNI 域名（省略时自动提取证书 SAN/CN）
+  #         # cert: ['<证书 PEM 行>']           # [变体] 内联证书链 PEM 各行（须删除 cert-file）
+  #         # key: ['<私钥 PEM 行>']            # [变体] 内联私钥 PEM 各行（须删除 key-file）
+  #   security:                                 # 传输伪装与混淆配置（none | obfs | masque 三选一，默认 none）
+  #     type: masque                            # 伪装模式：masque（未认证 HTTP/3 请求返回伪装站点响应）
+  #     config:                                 # masque 伪装内容配置
+  #       type: string                          # 伪装子类型：string（固定文本响应）
+  #       status-code: 200                      # HTTP 状态码（200..=599 且不为 233，默认 200）
+  #       headers:                              # 自定义响应头映射
+  #         content-type: 'text/plain; charset=utf-8' # 响应 Content-Type 头
+  #       content: 'Hello from calibox-core'    # 固定响应正文
+  #   # security:                               # [变体] 不启用混淆且默认返回 404
+  #   #   type: none                            # 无附加混淆
+  #   # security:                               # [变体] Salamander UDP 报文混淆（客户端须一致配置）
+  #   #   type: obfs                            # 开启 UDP 载荷混淆
+  #   #   config:                               # Salamander 参数
+  #   #     type: salamander                    # 混淆算法：固定为 salamander
+  #   #     password: '<混淆口令>'              # 4..=4096 字节共享混淆口令
+  #   #     max-packet-size: 1350               # 可选外层最大 UDP 包长（1208..=65507）
+  #   # security:                               # [变体] masque 404 空响应或静态目录 / 反向代理伪装
+  #   #   type: masque                          # 开启 HTTP/3 伪装
+  #   #   config:                               # 伪装源配置（以下 404 / file / proxy 三选一）
+  #   #     type: '404'                         # 固定返回 HTTP 404
+  #   #   # config: { type: file, dir: ./www }  # [变体] 托管本地静态网页目录（自动识别 index.html）
+  #   #   # config:                             # [变体] 反向代理至上游 HTTP/1.1 站点
+  #   #   #   type: proxy                       # 反向代理伪装
+  #   #   #   url: 'http://127.0.0.1:1444'      # 上游源站地址（支持 http://、https://、unix:/path.sock）
+  #   #   #   enable-rewrite-host: false        # 是否将 Host 头改写为上游源站主机名（默认 false）
+  #   #   #   enable-x-forwarded: false         # 是否注入 X-Forwarded-For / Proto 头（默认 false）
+  #   #   #   disable-cert-verify: false        # HTTPS 上游源站是否跳过证书校验（默认 false）
+  #   quic:                                     # QUIC 传输与拥塞控制参数
+  #     congestion: bbr                         # 拥塞算法：bbr（默认）| cubic | reno | brutal | force-brutal
+  #     bbr-profile: standard                   # BBR 调优档位（仅 congestion: bbr 有效）：standard（默认）| aggressive | conservative
+  #     # congestion: brutal                    # [变体] 恒定速率 Brutal（或 force-brutal 忽略对端下行上限；须删除上方 congestion/bbr-profile，且不可配 cwnd）
+  #     # brutal:                               # Brutal 速率参数（仅 congestion: brutal / force-brutal 有效）
+  #     #   up: 64 Mbps                         # 本端发送目标带宽（force-brutal 必填；brutal 模式下 up/down 至少填一项）
+  #     #   down: 32 Mbps                       # 通告给对端的本端接收带宽上限
+  #     #   disable-loss-compensation: false    # 是否关闭丢包速率补偿（默认 false，补偿上限 25%）
+  #     init-stream-receive-window: 1048576     # 单流初始接收窗口字节数（0 用默认，非零 >= 16384 且 <= max）
+  #     max-stream-receive-window: 1048576      # 单流最大接收窗口字节数（0 用默认，非零 >= 16384）
+  #     init-connection-receive-window: 8388608 # 连接初始接收窗口字节数（0 用默认，非零 >= 16384 且 <= max）
+  #     max-connection-receive-window: 8388608  # 连接最大接收窗口字节数（0 用默认，非零 >= 16384）
+  #     max-idle-timeout: 30                    # 空闲超时秒数（4..=120，0 取默认 30）
+  #     keep-alive-period: 10                   # 心跳帧间隔秒数（2..=60，0 关闭）
+  #     max-incoming-streams: 128               # 单连接允许对端并发打开的双向流上限（8..=1073741824）
+  #     # cwnd: 32                              # [可选] 初始拥塞窗口包数（4..=20000，0 用默认；不可与 brutal/force-brutal 同用）
+  #     # udp-mtu: 1350                         # [可选] QUIC UDP 载荷 MTU 上限（1200..=1452，启用 obfs 时上限减 8 字节）
+  #     disable-path-mtu-discovery: false       # 是否禁用路径 MTU 探测（默认 false）
+  #     disable-gso: false                      # 是否禁用 UDP GSO 批量发包卸载（默认 false）
+  #     disable-chrome-parrot: true             # Chrome QUIC 指纹模拟开关（仅客户端支持开启，服务端须保持 true 或省略）
+
+  # - name: local-vless                         # [可选] VLESS 入站（支持 DirTLS REALITY、标准 REALITY、TLS、WS、WSS、TCP、ADTP）
+  #   type: vless                               # 入站协议类型：vless
+  #   listen: '127.0.0.1:17894'                 # 监听地址与端口（adtp-udp 为 UDP，adtp-ftcp-mimic / adtp-ftcp-tun 为 Fake-TCP，其余为 TCP） [端口 < 1024 需 root / CAP_NET_BIND_SERVICE]
+  #   # interface-name: eth0                    # [可选] 绑定监听套接字到指定网卡 [需 root / CAP_NET_RAW]
+  #   enable-tfo: false                         # 是否启用 TCP Fast Open（默认 false）
+  #   decryption: none                          # VLESS 内层解密：none（默认）或 mlkem768x25519plus.native.600s.<服务端私钥...> 后量子加密
+  #   enable-udp: true                          # 是否允许 XUDP / VLESS Mux 转发 UDP（默认 true）
+  #   users:                                    # 授权用户列表（至少一项）
+  #     - uuid: '<用户一 UUID>'                 # 用户 VLESS UUID（也可写 user: alice 引用全局用户）
+  #     - uuid: '<用户二 UUID>'                 # 第二个用户 VLESS UUID
+  #       transconf-override:                   # [可选] 单用户 Vision 参数覆盖（仅 dirtls-reality-vision / reality-vision 支持）
+  #         flow: xtls-rprx-vision              # 覆盖流控模式（固定 xtls-rprx-vision）
+  #         vision-seed:                        # 覆盖该用户的 Vision 填充种子
+  #           packets: 1                        # 填充阶段处理包数（1..=64）
+  #   transport:                                # 传输层配置（省略时默认裸 tcp）
+  #     type: dirtls-reality-vision             # 传输类型：dirtls-reality-vision（含零拷贝 splice-secret；若用标准 Xray REALITY 则改为 reality-vision 并删去 splice-secret）
+  #     config:                                 # REALITY + Vision 服务端参数
+  #       flow: xtls-rprx-vision                # 流控模式：xtls-rprx-vision（可选，省略或填该值）
+  #       server-name: cover.example.org        # 允许的单个借用 SNI 域名（与 server-names 二选一）
+  #       # server-names: [cover.example.org, alt.example.org] # [变体] 允许的多个借用 SNI 域名列表（须删除 server-name）
+  #       target: 'cover.example.org:443'       # 握手回落与证书模板借用的真实目标地址
+  #       private-key: '<X25519 服务端私钥>'    # REALITY X25519 服务端私钥（Base64URL）
+  #       # mldsa65-seed: '<ML-DSA-65 种子>'    # [可选] 后量子证书验签 32 字节 Base64URL 种子（不可与 private-key 相同）
+  #       splice-secret: '<共享拼接密钥>'       # DirTLS 零拷贝拼接共享密钥（仅 dirtls-reality-vision 必填，reality-vision 须删除）
+  #       short-ids: ['<短标识一>', '']         # 允许的 short-id 列表（偶数位十六进制，0..=16 字符，最多 16 项；与 short-id 二选一）
+  #       # short-id: '<单个短标识>'            # [变体] 单个允许的 short-id（须删除 short-ids）
+  #       max-time-diff: 60000                  # 客户端时间戳最大允许偏差毫秒数（可选）
+  #       ver-limit:                            # [可选] 客户端版本号准入限制（不满足时透明回落 target）
+  #         enable: true                        # 是否启用版本检查（默认 true）
+  #         min: '1.8.0'                        # 最低允许客户端版本（1..=3 段 0..=255 十进制）
+  #         max: '26.3.27'                      # 最高允许客户端版本
+  #       xver: 0                               # 回落 target 时的 PROXY protocol 版本：0 关闭（默认）| 1 | 2
+  #       fallbacks:                            # [可选] 按 SNI / ALPN / 首包路径分流的自定义回落目标列表
+  #         - name: cover.example.org           # 可选匹配 SNI 域名（省略则不限 SNI）
+  #           # alpn: h2                        # [可选] 匹配 TLS ALPN 协议名
+  #           # path: /                         # [可选] 匹配明文首包路径前缀（须以 / 开头）
+  #           dest: '127.0.0.1:8443'            # 回落转发目标地址（host:port 或 unix 路径）
+  #           xver: 1                           # 该回落项的 PROXY protocol 版本：0（默认）| 1 | 2
+  #           rxcap:                            # [可选] 回落连接客户端上行限速
+  #             after: 64 KiB                   # 免限速初始字节阈值
+  #             rate: 1 MiB/s                   # 持续限速速率（支持 B..TiB/s 或 bps..Tbps）
+  #             burst-rate: 2 MiB/s             # 突发令牌桶速率
+  #           txcap:                            # [可选] 回落连接服务端下行限速
+  #             after: 64 KiB                   # 免限速初始字节阈值
+  #             rate: 16 Mbps                   # 持续限速速率
+  #             burst-rate: 32 Mbps             # 突发令牌桶速率
+  #       vision-seed:                          # [可选] XTLS Vision 握手期长度与时序填充参数
+  #         packets: 2                          # 填充处理的初始数据包数（0..=64）
+  #         regular-min: 8                      # 常规包最小随机填充字节数（0..=2048）
+  #         regular-max: 16                     # 常规包最大随机填充字节数（regular-min..=2048，默认 256）
+  #         long-min: 16                        # 长包最小随机填充字节数（0..=2048）
+  #         long-max: 32                        # 长包最大随机填充字节数（long-min..=2048，默认 512）
+  #         delay-min-ms: 0                     # 随机延迟下限毫秒（0..=100）
+  #         delay-max-ms: 1                     # 随机延迟上限毫秒（delay-min-ms..=100）
+  #         interval-ms: 1                      # 分片发送间隔毫秒（0..=100）
+  #         scheme: ['0=128-256', '1=256', 'stop=2'] # 按包序号精确指定帧尺寸区间与停止包数（0..=63，尺寸 <= 8192）
+  #   # transport:                              # [变体] 裸 TCP 传输（非 REALITY 传输均须省略 users[].transconf-override）
+  #   #   type: tcp                             # 裸 TCP（适合配合 VLESS 后量子 decryption 使用）
+  #   # transport:                              # [变体] 明文 WebSocket 传输
+  #   #   type: ws                              # WebSocket 传输
+  #   #   config:                               # WS 参数
+  #   #     path: /ws                           # WebSocket 路径（须以 / 开头，默认 /）
+  #   #     headers: { Host: ws.example.org }   # 校验/附加的 HTTP 头
+  #   #     max-early-data: 2048                # 可选 0-RTT Early Data 字节上限（1..=65536）
+  #   #     early-data-header-name: Sec-WebSocket-Protocol # 承载 Early Data 的请求头名（默认 Sec-WebSocket-Protocol）
+  #   # transport:                              # [变体] 标准服务端 TLS 传输
+  #   #   type: tls                             # 标准 TLS 传输
+  #   #   config:                               # 服务端 TLS 参数（字段结构同 HY2 tls）
+  #   #     alpn: [h2, http/1.1]                # 可选 ALPN 协议列表
+  #   #     # client-ca-file: ./certs/client-ca.pem # [可选] mTLS 客户端根证书文件（或用内联 client-ca）
+  #   #     certs:                              # 服务端证书列表
+  #   #       - cert-file: ./certs/fullchain.pem # 证书 PEM 路径（或内联 cert）
+  #   #         key-file: ./certs/key.pem       # 私钥 PEM 路径（或内联 key）
+  #   #         # server-names: [vless.example.org] # [可选] 指定匹配的 SNI
+  #   # transport:                              # [变体] WebSocket over TLS（WSS）传输
+  #   #   type: wss                             # WSS 传输
+  #   #   config:                               # WSS 参数
+  #   #     path: /wss                          # WebSocket 路径（默认 /）
+  #   #     headers: { Host: wss.example.org }  # HTTP 头映射
+  #   #     # max-early-data: 2048              # [可选] Early Data 字节上限（1..=65536）
+  #   #     # early-data-header-name: Sec-WebSocket-Protocol # [可选] Early Data 头名
+  #   #     tls:                                # 服务端 TLS 配置（必填）
+  #   #       alpn: [http/1.1]                  # ALPN 列表
+  #   #       certs:                            # 服务端证书列表
+  #   #         - { cert-file: ./certs/fullchain.pem, key-file: ./certs/key.pem } # 证书与私钥路径
+  #   # transport:                              # [变体] XHTTP 传输（与 Xray xhttpSettings 字段对齐，kebab-case）
+  #   #   type: xhttp                           # XHTTP 传输
+  #   #   config:                               # XHTTP 服务端参数（详见 /docs/protocols/dirtls）
+  #   #     host: xhttp.example.org             # [可选] 校验请求 Host
+  #   #     path: /xhttp                        # 路径前缀（默认 /）
+  #   #     mode: auto                          # auto（默认，接受全部模式）| packet-up | stream-up | stream-one
+  #   #     tls:                                # [可选] 服务端 TLS（省略为明文 HTTP/1.1 + h2c，可置于反代之后）
+  #   #       alpn: [h2, http/1.1]              # ALPN 列表
+  #   #       certs:                            # 服务端证书列表
+  #   #         - { cert-file: ./certs/fullchain.pem, key-file: ./certs/key.pem } # 证书与私钥路径
+  #   # transport:                              # [变体] VLESS over ADTP 多流抗丢包传输
+  #   #   type: adtp-udp                        # 传输类型：adtp-udp | adtp-ftcp-mimic [需 root] | adtp-ftcp-tun [需 root]
+  #   #   config:                               # ADTP 服务端配置（完整字段同上方 local-ss 的 ADTP transport.config）
+  #   #     cipher: none                        # 数据面加密算法（默认 none）
+  #   #     mode: fec                           # 传输模式：fec（默认）| retransmit
+
+outbounds:                                      # 出站节点列表（DIRECT 与 REJECT 始终内置，可在此显式声明或覆盖参数）
+  - name: DIRECT                                # 出站名称（覆盖内置 DIRECT 默认行为，也可新建多个不同网卡的 direct 节点）
+    type: direct                                # 出站类型：direct（本地直接拨号）
+    # interface-name: eth0                      # [可选] 绑定直连出站网卡（SO_BINDTODEVICE，除 reject 外所有出站均支持） [需 root / CAP_NET_RAW]
+    # bind-address: '198.51.100.2'              # [可选] 绑定出站单播源 IP（单字符串或 ['198.51.100.2', '2001:db8::2'] 双栈数组，除 reject 外均支持）
+    # routing-mark: 2026                        # [可选] 覆盖该出站套接字的防火墙标记 SO_MARK（1..=2147483647，除 reject 外均支持） [需 root / CAP_NET_ADMIN 或 CAP_NET_RAW]
+    enable-tfo: false                           # 是否对直连 TCP 启用 TCP Fast Open（默认 false）
+    # happy-eyeballs:                           # [可选] 双栈并发拨号参数（默认启用）
+    #   enable: true                            # 是否开启 Happy Eyeballs（默认 true，false 则串行拨号）
+    #   try-delay-ms: 250                       # 下一候选地址并发尝试延迟毫秒数（10..=5000，默认 250）
+    #   # enable-prioritize-ipv6: true          # [可选] 显式指定优先 IPv6（true）或 IPv4（false），省略跟随 dns.prefer
+    #   interleave: 1                           # 首轮连续交错的同地址族地址个数（1..=8，默认 1）
+    #   max-concurrent-try: 4                   # 单次建连最大并发尝试连接数（1..=16，默认 4）
+
+  - name: REJECT                                # 出站名称
+    type: reject                                # 出站类型：reject（直接拒绝并丢弃连接，不可配置绑定或拨号参数）
+
+  # - name: upstream-http                       # [可选] HTTP 代理出站（支持下挂通用绑定与链式拨号字段）
+  #   type: http                                # 出站类型：http
+  #   server: http.example.org                  # 上游服务器域名或 IP
+  #   port: 8080                                # 上游服务器端口（1..=65535）
+  #   # interface-name: eth0                    # [可选] 直拨该上游时绑定网卡 [需 root / CAP_NET_RAW]
+  #   # bind-address: ['198.51.100.2', '2001:db8::2'] # [可选] 直拨该上游时绑定源 IP
+  #   # routing-mark: 2026                      # [可选] 直拨该上游时覆盖 SO_MARK [需 root / CAP_NET_ADMIN 或 CAP_NET_RAW]
+  #   # dialer-proxy: DIRECT                    # [可选] 链式前置拨号节点名或 dialer 组名（省略则本机直拨上游）
+  #   # allowed-dialer-group: [pool]            # [可选] 限定 REST API /dialers 允许动态切换到的 dialer 组名白名单（[] 禁止动态覆盖）
+  #   auth:                                     # [可选] Basic 认证凭据（与 user 引用互斥）
+  #     username: '<用户名>'                     # Basic 用户名
+  #     password: '<口令>'                       # Basic 口令
+  #   # user: alice                             # [变体] 引用全局 users 用户凭据（须删除 auth）
+
+  # - name: upstream-https                      # [可选] HTTPS 代理出站
+  #   type: https                               # 出站类型：https
+  #   server: https.example.org                 # 上游服务器域名或 IP
+  #   port: 443                                 # 上游服务器端口
+  #   # auth: { username: '<用户名>', password: '<口令>' } # [可选] Basic 认证凭据（或改用 user: alice）
+  #   tls:                                      # [可选] 客户端 TLS 参数
+  #     server-name: https.example.org          # TLS SNI 校验主机名（省略时默认取 server）
+  #     ca-file: ./certs/ca.pem                 # 自定义根证书 PEM 路径（省略时使用内置公共根证书）
+
+  # - name: upstream-socks                      # [可选] SOCKS5 代理出站（支持 TCP 与 UDP）
+  #   type: socks5                              # 出站类型：socks5
+  #   server: socks.example.org                 # 上游服务器域名或 IP
+  #   port: 1080                                # 上游服务器端口
+  #   # auth: { username: '<用户名>', password: '<口令>' } # [可选] SOCKS5 用户名与口令（或改用 user: alice）
+
+  # - name: upstream-ss                         # [可选] Shadowsocks 出站
+  #   type: ss                                  # 出站类型：ss
+  #   server: ss.example.org                    # 上游服务器域名或 IP
+  #   port: 8388                                # 上游服务器端口
+  #   cipher: chacha20-ietf-poly1305            # 算法：标准 aes-128-gcm | aes-256-gcm | chacha20-ietf-poly1305；Calibox 专有 none | plain | chacha8-lite | chacha8-ietf-poly1305 | chacha12-ietf-poly1305
+  #   password: '<口令>'                        # 共享口令（none/plain 可留空；或改用 user: alice）
+  #   enable-udp: true                          # 是否启用 UDP 转发（默认 true）
+  #   enable-tfo: false                         # 是否启用 TCP Fast Open（默认 false）
+  #   udp-over-tcp: false                       # 是否走 UoT 封装 UDP：false（默认）| true | 1 | 2 | { enabled: true, version: 2 }（启用 adtp-* 传输时自动走 UoT v2）
+  #   # udp-over-tcp-version: 2                 # [可选] 配合 udp-over-tcp: true 指定协议版本：1 | 2（默认 2）
+  #   # transport:                              # [可选] 统一客户端传输层（省略时默认 type: tcp；彻底取代旧顶层 plugin / plugin-opts）
+  #   #   type: tcp-plug-obfs                   # [变体] 内置 simple-obfs 客户端混淆传输
+  #   #   config: { mode: http, host: cover.example.org, uri: / } # simple-obfs 客户端参数（mode 可选 http | tls）
+  #   # transport:                              # [变体] 内置 v2ray-plugin WebSocket / WSS 客户端传输
+  #   #   type: ws-plug-v2ray                   # 传输类型：ws-plug-v2ray
+  #   #   config:                               # v2ray-plugin 客户端参数
+  #   #     mode: websocket                     # 传输模式：固定 websocket（默认 websocket）
+  #   #     host: ws.example.org                # HTTP Host 与默认 TLS SNI
+  #   #     path: /ws                           # WebSocket 路径（默认 /）
+  #   #     tls: true                           # 是否启用 WSS（默认 false）
+  #   #     headers: {}                         # 自定义附加 HTTP 请求头映射
+  #   #     skip-cert-verify: false             # 是否跳过服务端证书校验（默认 false）
+  #   #     mux: false                          # 是否启用插件 mux（内置实现仅支持并默认 false）
+  #   # transport:                              # [变体] 外部独立进程 SIP003 客户端插件传输（与 dialer-proxy、bind-address/interface-name 互斥）
+  #   #   type: tcp-plug-sip003                 # 传输类型：tcp-plug-sip003
+  #   #   config: { plugin: /usr/local/bin/custom-sip003, opts: 'client;mode=custom' }
+  #   # transport:                              # [变体] 承载于 ADTP 客户端传输层（与 dialer-proxy 互斥）
+  #   #   type: adtp-udp                        # 传输类型三选一：adtp-udp（标准 UDP）| adtp-ftcp-mimic（内置 eBPF Fake-TCP）[需 root / CAP_BPF + CAP_NET_ADMIN] | adtp-ftcp-tun（内置点对点 TUN + nf_tables NAT Fake-TCP）[需 root / CAP_NET_ADMIN]
+  #   #   config:                               # ADTP 客户端配置
+  #   #     cipher: none                        # 数据面加密：none（默认）| auto | auto-fast | chacha20-poly1305 | aes-128-gcm | chacha8-poly1305 | chacha12-poly1305 | chacha8-lite
+  #   #     # psk: '<64位hex或Base64>'          # [可选] 32 字节预共享密钥（cipher != none 时必填）
+  #   #     # bind-addr: '0.0.0.0:0'            # [可选] 本地绑定地址与源端口
+  #   #     # ebpf-iface: eth0                  # [可选，仅 adtp-ftcp-mimic] eBPF 挂载的物理网卡名（省略时按路由自动探测）[需 root]
+  #   #     # ebpf-object: built-in             # [可选，仅 adtp-ftcp-mimic] eBPF 对象：built-in（默认，内置 adtp_mimic.o）或自定义 .o 路径 [需 root]
+  #   #     # tun-name: adtp0                   # [可选，仅 adtp-ftcp-tun] ADTP 专用 TUN 网卡名（省略时自动生成）[需 root]
+  #   #     # tun-ip: '100.127.250.1/30'        # [可选，仅 adtp-ftcp-tun] 专用 TUN 点对点 CIDR（IP/xx，禁止 0.0.0.0：斜杠前赋给内核 TUN，相邻主机 IP 供用户态 Fake-TCP 栈使用；省略自动分配）[需 root]
+  #   #     enable-zero-rtt: true               # 是否启用客户端 0-RTT 首包发送（默认 true）
+  #   #     mode: fec                           # 传输模式：fec（默认）| retransmit
+  #   #     dial: 0                             # FEC 效用旋钮（-100..=100，默认 0；仅 mode: fec 允许非 0）
+  #   #     # fec:                              # [可选] FEC 细粒度配置
+  #   #     #   codec: rlc-gf256                # 纠错编码：rlc-gf256（默认）| rs-block | xor-tail | none
+  #   #     #   policy: auto                    # 冗余策略：auto（默认）| fixed | off
+  #   #     #   max-window: 32                  # 最大编码窗口包数（1..=64，默认 32）
+  #   #     #   fixed-redundancy-bps: 2000      # 固定冗余基点（0..=10000，默认 2000 = 20%）
+  #   #     #   fixed-k: 10                     # rs-block + fixed 模式下的数据分片数 K（K + M <= 64，默认 10）
+  #   #     #   fixed-m: 3                      # rs-block + fixed 模式下的校验分片数 M（默认 3）
+  #   #     # congestion:                       # [变体] 纯重传拥塞控制配置（仅 mode: retransmit 允许配置）
+  #   #     #   algo: bbr3                      # 拥塞算法：auto（默认）| bbr3 | copa | brutal-guarded | brutal
+  #   #     #   up-bps: 13107200                # brutal / brutal-guarded 发送速率（B/s，默认 13107200）
+  #   #     #   down-bps: 26214400              # brutal / brutal-guarded 接收速率（B/s，默认 26214400）
+  #   #     #   guard-delay-ms: 45              # brutal-guarded 时延护栏毫秒数（1..=5000，默认 45）
+  #   #     mtu: { initial: 1380, max: 1460 }   # 初始（默认 1380）与最大 MTU（默认 1460，范围 1200..=9000）
+  #   #     # perf: { profile: balanced, gf256-fec: auto, checksum: auto, conn-window: 4194304, stream-window: 1048576, fec-max-window: 32, replay-window-packets: 2048, slab-pool-bytes: 2097152 } # [可选] 单节点按字段覆盖全局 perf
+  #   #     max-streams: 256                    # 单 ADTP 连接并发流上限（>= 1，默认 256）
+  #   #     max-pool-connections: 1             # 客户端底层 ADTP 连接池并发连接数（>= 1，默认 1）
+  #   #     max-datagram-size: 1200             # 单数据报最大有效载荷字节数（默认 1200）
+  #   #     keepalive-interval-sec: 15          # 保活间隔秒数（5..=120，默认 15）
+  #   #     idle-timeout-sec: 120               # 空闲断连超时秒数（>= keepalive-interval-sec，默认 120）
+  #   #     handshake-timeout-ms: 5000          # 握手超时毫秒数（>= 100，默认 5000）
+  #   #     algo-switch-caps: 7                 # 动态算法协商能力位掩码（默认 7）
+  #   #     path-cache-capacity: 256            # 按服务端 IP 缓存路径参数容量（0 禁用，默认 256）
+  #   #     path-cache-ttl-secs: 1800           # 路径缓存过期秒数（默认 1800）
+  #   #     protocol-version: 1                 # 客户端提议的 ADTP 协议版本（默认 1）
+  #   #     supported-versions: [1]             # 客户端支持的 ADTP 协议版本列表（默认 [1]）
+
+  # - name: upstream-ss2022                     # [可选] Shadowsocks 2022 出站
+  #   type: ss2022                              # 出站类型：ss2022
+  #   server: ss2022.example.org                # 上游服务器域名或 IP
+  #   port: 8389                                # 上游服务器端口
+  #   cipher: 2022-blake3-aes-256-gcm           # 算法：标准 2022-blake3-aes-128-gcm | 2022-blake3-aes-256-gcm | 2022-blake3-chacha20-poly1305；Calibox 专有 2022-blake3-none | 2022-blake3-chacha8-lite | 2022-blake3-chacha8-poly1305 | 2022-blake3-chacha12-poly1305
+  #   password: '<Base64 密钥>'                  # 单个 Base64 主密钥（或改用 user: alice）
+  #   enable-udp: true                          # 是否启用 UDP 转发（默认 true）
+  #   enable-tfo: false                         # 是否启用 TCP Fast Open（默认 false）
+  #   # udp-over-tcp / transport:               # [可选] UoT 与统一传输层（tcp | tcp-plug-obfs | ws-plug-v2ray | tcp-plug-sip003 | adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun，字段同 upstream-ss）
+
+  # - name: upstream-hy2                        # [可选] Hysteria 2 出站
+  #   type: hy2                                 # 出站类型：hy2
+  #   server: hy2.example.org                   # 上游服务器域名或 IP
+  #   port: 443                                 # 上游主 UDP 端口
+  #   password: '<认证口令>'                    # 认证口令（或改用 user: alice 引用全局用户）
+  #   sni: hy2.example.org                      # TLS SNI 主机名（可选，省略时取 server）
+  #   # ca: ./certs/ca.pem                      # [可选] 自定义服务端根证书 PEM 路径（与 disable-cert-verify: true 互斥）
+  #   # alpn: [h3]                              # [可选] 自定义 TLS ALPN 列表（默认 [h3]）
+  #   # client-cert-file: ./certs/client.pem    # [可选] mTLS 客户端证书文件路径（须与 client-key-file 成对，或用内联 client-cert / client-key）
+  #   # client-key-file: ./certs/client.key     # [可选] mTLS 客户端私钥文件路径
+  #   # client-cert: ['<客户端证书 PEM 行>']    # [变体] 内联 mTLS 客户端证书 PEM 各行（与 client-cert-file 互斥）
+  #   # client-key: ['<客户端私钥 PEM 行>']     # [变体] 内联 mTLS 客户端私钥 PEM 各行（与 client-key-file 互斥）
+  #   # ech-config: '<Base64 ECHConfigList>'    # [可选] TLS Encrypted Client Hello 配置（启用后自动停用 Chrome Parrot）
+  #   # disable-cert-verify: false              # [可选] 是否跳过服务端证书校验（默认 false，true 与 ca 互斥）
+  #   # pin-sha256: '<叶证书 SHA-256 摘要>'     # [可选] 附加校验服务端叶证书 DER 的 SHA-256 十六进制指纹
+  #   # security:                               # [可选] UDP 混淆配置（默认 { type: none }）
+  #   #   type: obfs                            # 启用 Salamander 混淆
+  #   #   config:                               # Salamander 参数
+  #   #     type: salamander                    # 混淆算法：固定 salamander
+  #   #     password: '<混淆口令>'              # 4..=4096 字节共享混淆口令
+  #   #     max-packet-size: 1350               # 可选外层最大 UDP 包长（1208..=65507）
+  #   # ports: '443,20000-20010'                # [可选] 客户端端口跳跃目标端口集合
+  #   # hop-interval: 30                        # [可选] 端口跳跃切换间隔秒数（>= 5，默认 30，须配合 ports）
+  #   enable-udp: true                          # 是否启用 QUIC Datagram 转发 UDP（默认 true）
+  #   enable-zero-rtt: false                    # 是否启用 QUIC 0-RTT（默认 false；开启后自动关闭 Chrome Parrot）
+  #   quic:                                     # QUIC 拥塞与窗口调优（完整字段与范围同入站 local-hy2.quic）
+  #     congestion: bbr                         # 拥塞算法：bbr（默认）| cubic | reno | brutal | force-brutal
+  #     bbr-profile: aggressive                 # BBR 档位：standard（默认）| aggressive | conservative
+  #     init-stream-receive-window: 1048576     # 单流初始接收窗口字节数
+  #     max-stream-receive-window: 1048576      # 单流最大接收窗口字节数
+  #     init-connection-receive-window: 8388608 # 连接初始接收窗口字节数
+  #     max-connection-receive-window: 8388608  # 连接最大接收窗口字节数
+  #     max-idle-timeout: 30                    # 空闲超时秒数（启用 Chrome Parrot 时握手期通告 30s）
+  #     keep-alive-period: 10                   # 心跳间隔秒数
+  #     max-incoming-streams: 128               # 最大并发入向双向流数
+  #     disable-path-mtu-discovery: false       # 是否禁用 PMTU 探测（默认 false）
+  #     disable-gso: false                      # 是否禁用 UDP GSO（默认 false）
+  #     disable-chrome-parrot: false            # 是否禁用 Chrome QUIC 握手参数模拟（客户端默认 false 即开启模拟）
+
+  # - name: upstream-vless                      # [可选] VLESS 出站
+  #   type: vless                               # 出站类型：vless
+  #   server: vless.example.org                 # 上游服务器域名或 IP
+  #   port: 443                                 # 上游服务器端口
+  #   uuid: '<用户 UUID>'                       # VLESS 用户 UUID（或改用 user: alice 引用全局用户）
+  #   enable-tfo: false                         # 是否启用 TCP Fast Open（默认 false）
+  #   encryption: none                          # VLESS 内层加密：none（默认）或 mlkem768x25519plus.native.0rtt.<服务端公钥...> 后量子加密
+  #   xudp-reuse-mode: source                   # XUDP 隧道复用策略：source（默认，按源复用）| multi-session（多会话 Mux 池化）
+  #   # xudp-max-sessions: 16                   # [可选] multi-session 模式单连接最大并发 UDP 会话数（1..=65535，默认 16）
+  #   enable-udp: true                          # 是否启用 XUDP 转发 UDP（默认 true）
+  #   transport:                                # 传输层配置（省略时默认裸 tcp）
+  #     type: dirtls-reality-vision             # 传输类型：dirtls-reality-vision（标准 Xray 服务端请改用 reality-vision 并删去 splice-secret）
+  #     config:                                 # REALITY + Vision 客户端参数
+  #       flow: xtls-rprx-vision-udp443         # 流控模式：xtls-rprx-vision-udp443（默认，放行 UDP/443）| xtls-rprx-vision（拦截 UDP/443）
+  #       server-name: cover.example.org        # 伪装借用的目标 SNI 域名
+  #       public-key: '<X25519 服务端公钥>'     # REALITY 服务端 X25519 公钥（Base64URL）
+  #       # mldsa65-verify: '<ML-DSA-65 公钥>'  # [可选] 1952 字节 Base64URL 后量子服务端证书验签公钥
+  #       short-id: '<短标识>'                  # REALITY short-id（偶数位十六进制，0..=16 字符）
+  #       splice-secret: '<共享拼接密钥>'       # DirTLS 零拷贝拼接密钥（仅 dirtls-reality-vision 必填，reality-vision 须删除）
+  #       enable-x25519mlkem768: true           # 是否在 ClientHello 优先提供 X25519MLKEM768 混合后量子密钥交换（默认 false）
+  #       # client-fingerprint: chrome          # [可选] TLS 指纹模拟浏览器（目前仅支持并默认 chrome）
+  #       # client-ver: '26.3.27'               # [可选] 写入 REALITY SessionId 供服务端 ver-limit 校验的客户端版本号
+  #       vision-seed:                          # [可选] 客户端侧 Vision 填充种子（字段与范围同入站 vision-seed）
+  #         packets: 2                          # 填充初始数据包数
+  #         regular-min: 8                      # 常规包最小填充字节
+  #         regular-max: 16                     # 常规包最大填充字节
+  #         long-min: 16                        # 长包最小填充字节
+  #         long-max: 32                        # 长包最大填充字节
+  #         delay-min-ms: 0                     # 随机延迟下限毫秒
+  #         delay-max-ms: 1                     # 随机延迟上限毫秒
+  #         interval-ms: 1                      # 分片间隔毫秒
+  #         scheme: ['0=128-256', 'stop=2']     # 帧尺寸与停止包方案
+  #   # transport:                              # [变体] 裸 TCP 传输（省略 transport 时等同此项）
+  #   #   type: tcp                             # 裸 TCP
+  #   # transport:                              # [变体] 明文 WebSocket 传输
+  #   #   type: ws                              # WebSocket 传输
+  #   #   config:                               # WS 客户端参数
+  #   #     path: /ws                           # 请求路径（默认 /）
+  #   #     headers: { Host: ws.example.org }   # 自定义握手请求头
+  #   #     max-early-data: 2048                # 可选 0-RTT Early Data 字节上限（1..=65536）
+  #   #     early-data-header-name: Sec-WebSocket-Protocol # Early Data 请求头名
+  #   # transport:                              # [变体] 标准客户端 TLS 传输
+  #   #   type: tls                             # 标准 TLS 传输
+  #   #   config:                               # 客户端 TLS 参数
+  #   #     server-name: vless.example.org      # SNI 主机名（省略取 server）
+  #   #     ca-file: ./certs/ca.pem             # 可选自定义 CA 文件路径（或用内联 ca 数组；与 disable-cert-verify 互斥）
+  #   #     # ca: ['<CA PEM 行>']               # [变体] 内联根证书 PEM 各行
+  #   #     alpn: [h2, http/1.1]                # 可选 ALPN 列表
+  #   #     # ech-config: '<Base64 ECH>'        # [可选] 标准 TLS ECHConfigList
+  #   #     # client-cert-file: ./certs/client.pem # [可选] mTLS 客户端证书文件（或内联 client-cert）
+  #   #     # client-key-file: ./certs/client.key  # [可选] mTLS 客户端私钥文件（或内联 client-key）
+  #   #     # disable-cert-verify: false        # [可选] 是否跳过证书校验（默认 false）
+  #   # transport:                              # [变体] WebSocket over TLS（WSS）传输
+  #   #   type: wss                             # WSS 传输
+  #   #   config:                               # WSS 客户端参数
+  #   #     path: /wss                          # WebSocket 路径
+  #   #     headers: { Host: wss.example.org }  # 自定义请求头
+  #   #     max-early-data: 2048                # 可选 Early Data 字节上限（1..=65536）
+  #   #     early-data-header-name: Sec-WebSocket-Protocol # Early Data 请求头名
+  #   #     tls:                                # 客户端 TLS 参数（支持上方 transport.type: tls 的全部字段）
+  #   #       server-name: wss.example.org      # SNI 主机名
+  #   #       ca-file: ./certs/ca.pem           # 可选自定义 CA 文件路径
+  #   # transport:                              # [变体] XHTTP 传输（与 Xray xhttpSettings 字段对齐，kebab-case）
+  #   #   type: xhttp                           # XHTTP 传输
+  #   #   config:                               # XHTTP 客户端参数（详见 /docs/protocols/dirtls）
+  #   #     host: xhttp.example.org             # 请求 Host（省略时取 tls.server-name 或 server）
+  #   #     path: /xhttp                        # 路径前缀（默认 /）
+  #   #     mode: auto                          # auto（默认，等同 packet-up）| packet-up | stream-up | stream-one
+  #   #     # x-padding-bytes: '100-1000'       # [可选] 填充长度范围
+  #   #     # xmux: { max-concurrency: '16-32', h-max-request-times: '600-900' } # [可选] 连接复用策略
+  #   #     # download-settings: { server: down.example.org, port: 443, config: { path: /xhttp, tls: { server-name: down.example.org } } } # [可选] 上下行分离
+  #   #     tls:                                # [可选] 客户端 TLS（省略为明文 HTTP/1.1；alpn 仅 http/1.1 时用 HTTP/1.1，否则 HTTP/2）
+  #   #       server-name: xhttp.example.org    # SNI 主机名
+  #   # transport:                              # [变体] VLESS over ADTP 客户端传输层（与 dialer-proxy 互斥）
+  #   #   type: adtp-udp                        # 传输类型：adtp-udp | adtp-ftcp-mimic [需 root] | adtp-ftcp-tun [需 root]
+  #   #   config:                               # ADTP 客户端参数（完整字段同上方 upstream-ss 的 ADTP transport.config）
+  #   #     cipher: none                        # 数据面加密算法（默认 none）
+  #   #     mode: fec                           # 传输模式：fec（默认）| retransmit
+
+dns:                                            # 内置 Fake-IP DNS 服务与上游解析器
+  listen: '127.0.0.1:11053'                     # DNS TCP/UDP 监听地址（默认 127.0.0.1:1053） [端口 < 1024 需 root / CAP_NET_BIND_SERVICE]
+  enable: true                                  # 是否启动内置 DNS 监听与 Fake-IP 分配（默认 true；false 时不监听端口且走系统解析）
+  enable-ipv6: true                             # 是否响应 AAAA 查询并解析 IPv6 上游（默认 true；false 时忽略 ipv6-range 与 prefer）
+  mode: fake-ip                                 # DNS 工作模式：固定为 fake-ip
+  prefer: default                               # 直连域名解析地址排序偏好：default（默认）| ipv4 | ipv6
+  enable-dns-hijack: false                      # 是否在入站转发路径上透明劫持任意目标 IP 的 TCP/UDP 53 流量交由内置 DNS 处理（默认 false）
+  # interface-name: eth0                        # [可选] 绑定所有上游 DNS 查询套接字到指定物理网卡 [需 root / CAP_NET_RAW]
+  # fake-ip-filter: ['localhost', '*.home.arpa', '+.lan'] # [可选] 免除 Fake-IP 分配并返回真实 IP 的域名模式（* 匹配单级，+. 匹配根域及所有子域）
+  # core-ns:                                    # [可选] 用于解析域名格式上游 DNS 服务器的引导 DNS（仅允许纯 IP[:port] 或 system）
+  #   - '223.5.5.5'                             # UDP 引导 DNS IP（默认端口 53）
+  # ns:                                         # [可选] 直连与 fake-ip-filter 域名使用的上游 DNS（支持 system、IP[:port]、udp://、tcp://、tls://、https://、http://、quic://；TLS 类支持 ?sni=&ca=&skip-cert-verify=）
+  #   - system                                  # 调用系统解析器（仅支持 A/AAAA）
+  # proxy-ns:                                   # [可选] 代理控制面或规则需要远程/防污染解析时的上游 DNS 列表
+  #   - 'tls://dns.alidns.com:853'              # DoT 上游示例（若用域名建议同时配置 core-ns）
+  # update-ns:                                  # [可选] 在线更新（config.updates）专用上游 DNS 列表
+  #   - 'https://dns.alidns.com/dns-query'      # DoH 上游示例
+  fake-ip:                                      # Fake-IP 地址池配置
+    ipv4-range: [198.18.0.0/15]                 # IPv4 Fake-IP 网段列表（默认 [198.18.0.0/15]，不可重叠）
+    ipv6-range: ['2001:2::/64']                 # IPv6 Fake-IP 网段列表（默认 ['2001:2::/64']，禁止 IPv4-mapped 网段）
+    mode: random                                # 地址分配顺序：random（默认，随机抽样）| sequential（顺序递增）
+  cache:                                        # Fake-IP 租约缓存与持久化配置
+    algorithm: reject                           # 池满淘汰策略：reject（默认，拒绝新分配）| fifo | lru | lfu
+    ttl: 60                                     # 返回给客户端的 DNS 应答 TTL 秒数（> 0，默认 60）
+    retention: 86400                            # 域名与 Fake-IP 映射保留秒数（>= ttl，默认 86400）
+    enable-sliding: true                        # 命中连接反查时是否自动滑动续期 retention（默认 true）
+    capacity: 65536                             # 最大活跃域名租约条数（> 0，默认 65536）
+    # database: ./fake-ip.sqlite                # [可选] Fake-IP 租约 SQLite 持久化文件路径（相对配置文件解析，省略则使用纯内存库）
+  hosts:                                        # 静态 Hosts 映射表配置
+    enable: false                               # 是否启用 Hosts 解析（默认 false；开启后优先查 entries 再查系统 hosts）
+    enable-system: false                        # 是否加载系统 /etc/hosts（默认 false）
+    enable-config: true                         # 是否启用下方 entries 自定义静态条目（默认 true）
+    entries:                                    # 自定义域名到单 IP 或多 IP 列表映射（不可落入活跃 fake-ip 网段）
+      demo.test: [127.0.0.1, '::1']             # 单域名映射双栈 IP 列表示例
+      single.test: 127.0.0.1                    # 单域名映射单个 IP 示例
+
+# sniffer:                                      # [可选] 流量协议嗅探与域名还原配置
+#   enable: false                               # 是否启用流量嗅探（默认 false）
+#   enable-parse-pure-ip: true                  # 是否对无域名元数据的纯 IP 连接执行嗅探（默认 true）
+#   enable-force-dns-mapping: true              # 是否对 Fake-IP 映射连接执行嗅探校准（默认 true）
+#   enable-override-destination: true           # 嗅探出域名后是否默认覆盖连接目标主机名（默认 true）
+#   timeout: 100                                # 首包嗅探等待超时毫秒数（1..=10000，默认 100）
+#   sniff:                                      # 启用的协议与端口范围（省略且 enable: true 时默认启用以下三类常用端口）
+#     http:                                     # HTTP 明文 Host 嗅探配置
+#       ports: [80, '8080-8880']                # 嗅探的端口与闭区间列表
+#       enable-override-destination: false      # 可选单独覆盖该协议的目标覆写开关
+#     tls:                                      # TLS ClientHello SNI 嗅探配置
+#       ports: [443, 8443]                      # 嗅探的端口列表
+#       enable-override-destination: true       # 是否用 SNI 覆写连接目标
+#     quic:                                     # QUIC Initial 包 SNI 嗅探配置
+#       ports: [443, 8443]                      # 嗅探的 UDP 端口列表
+#       enable-override-destination: true       # 是否用 QUIC SNI 覆写连接目标
+#   force-domain: ['+.v2ex.com']                # 即使已有域名也强制重新嗅探的域名模式列表
+#   skip-domain: ['*.push.apple.com']           # 命中后跳过目标覆写的域名模式列表
+#   skip-src-address: [192.168.0.3/32]          # 跳过嗅探的客户端源 IP/CIDR 列表
+#   skip-dst-address: [192.168.0.4/32]          # 跳过嗅探的目标 IP/CIDR 列表
+
+# mitm:                                         # [可选] 本地 HTTPS MITM 解密与 HTTP(S) 重写引擎（默认关闭，零开销）
+#   enable: false                               # 是否启用 MITM 解密与重写（默认 false）
+#   # ca-cert: ./mitm-ca.crt                    # [可选] 自定义根证书路径（须与 ca-key 成对；省略时自动在 data-dir 生成 mitm-ca.crt/key）
+#   # ca-key: ./mitm-ca.key                     # [可选] 自定义根证书私钥路径
+#   # cert-db: ./mitm-certs.db                  # [可选] 签发叶证书持久化缓存数据库路径
+#   hosts: ['api.example.com', '*.debug.example.org'] # 需要执行 TLS MITM 解密的主机名列表（支持精确名、*.子域、*后缀、*、IP）
+#   excluded-hosts: ['pin.debug.example.org']   # 豁免 MITM 解密的主机列表（优先级高于 hosts）
+#   skip-cert-verify: false                     # MITM 连接上游源站时是否跳过证书校验（默认 false）
+#   max-body-size: 4194304                      # 单次请求/响应体改写最大缓冲字节数（1..=67108864，默认 4 MiB，超出流式透传）
+#   # rewrites:                                 # [可选] 结构化重写规则列表（可与 rewrite-rules 同时使用）
+#   #   - name: add-debug-header                # 可选规则名称
+#   #     kind: request-header                  # 重写类别：url | request-header | response-header | request-body | response-body
+#   #     pattern: '^https?://api\.example\.com/' # 匹配 URL 的正则表达式
+#   #     action: replace                       # 动作：url 支持 302/307/reject/reject-200/reject-img/reject-dict/reject-array；header 支持 add/replace/del；body 支持 replace
+#   #     target: 'X-Debug'                     # 目标请求/响应头名、重定向目标 URL 或 Body 搜索正则（视 kind/action 可选）
+#   #     value: 'Calibox'                      # 写入的新字段值或替换文本（视 kind/action 可选）
+#   rewrite-rules:                              # Surge / Loon / Quantumult X 兼容单行重写规则列表
+#     - '^https?://ads\.example\.com/.* - reject-dict' # URL 拦截返回空 JSON 示例
+#     - '^https?://old\.example\.com/(.*) https://new.example.com/$1 302' # URL 302 重定向示例
+#     - 'http-request ^https?://api\.example\.com/ header-add X-Debug Calibox' # 请求头注入示例
+#     - 'http-response ^https?://api\.example\.com/ "vip":false "vip":true' # 响应体替换示例
+#   # module-files: ['./modules/adblock.sgmodule'] # [可选] 加载外部 .sgmodule / .conf 模块文件路径列表
+
+# capture:                                      # [可选] HTTP / MITM HTTPS 报文环形抓包配置（也可经 PATCH /capture/status 热开关）
+#   enable: false                               # 是否默认开启报文抓包（默认 false）
+#   max-entries: 500                            # 内存/抓包库最多保留的会话条数（1..=10000，默认 500）
+#   max-body-size: 65536                        # 单条请求或响应体记录截断字节上限（0..=4194304，默认 64 KiB）
+
+groups:                                         # 策略组列表（默认选首项，支持嵌套引用，禁止循环依赖）
+  - name: default                               # 策略组名称（供 route 规则或其他策略组引用）
+    type: select                                # 策略组类型：select（手动/API 切换选择组，持久态存入 select.db）
+    proxies: [DIRECT, REJECT]                   # 候选出站或子策略组列表（非空）
+  # - name: pool                                # [可选] 前置拨号器组（供出站 dialer-proxy 与 /dialers 接口切换链路）
+  #   type: dialer                              # 策略组类型：dialer（名称禁止为 GLOBAL）
+  #   enable-hidden: true                       # 是否在常规 /proxies 面板隐藏（仅 dialer 组支持，默认 true；false 则公开并参与 select.db 持久化）
+  #   proxies: [upstream-socks, DIRECT]         # 候选前置出站节点列表
+
+route:                                          # 路由规则列表（从上到下首次命中生效，至少一项）
+  # - 'SLOT,default'                            # [可选] 动态路由规则（route.db）显式插入锚点（默认槽位 default 位于最前，bottom 位于最后一条 MATCH 前，可自定义 ^[A-Za-z0-9_.-]{1,64}$）
+  # - 'LUA,route.lua,default'                   # [可选] 调用 <data-dir>/route.lua 脚本选路（脚本返回形如 function(f) return f.network == 'tcp' end 的函数，无需进程信息）
+  # - 'LUA,route.lua,uid,default'               # [变体] Lua 脚本选路并注入本地连接 f.uid
+  # - 'LUA,route.lua,process,default'           # [变体] Lua 脚本选路并注入 f.uid、f.process_name 与 f.process_path [hidepid 下跨 UID 需 root]
+  - 'AND,((DOMAIN,localhost),(NETWORK,TCP)),default' # 复合逻辑与规则示例：匹配 localhost 的 TCP 流量走 default 组
+  - 'IP-CIDR,127.0.0.0/8,DIRECT,no-resolve'     # 回环 IPv4 网段直连（no-resolve 跳过对域名目标主动触发 DNS 解析）
+  # - 'DOMAIN,api.example.org,default'          # [可选] 精确域名匹配
+  # - 'DOMAIN-SUFFIX,example.org,default'       # [可选] 域名后缀匹配（同时覆盖根域与各级子域）
+  # - 'DOMAIN-KEYWORD,tracker,REJECT'           # [可选] 域名关键字子串匹配
+  # - 'DOMAIN-REGEX,^cdn[0-9]+\.example\.net$,default' # [可选] 域名大小写不敏感正则匹配（建议单引号包裹保留反斜杠）
+  # - 'IP-CIDR6,2001:db8::/32,default,no-resolve' # [可选] 目标 IPv6 CIDR 匹配
+  # - 'SRC-IP-CIDR,192.0.2.0/24,default'        # [可选] 客户端源 IPv4 CIDR 匹配（也可在 IP-CIDR 末尾追加 ,src）
+  # - 'SRC-IP-CIDR6,fd00::/8,default'           # [可选] 客户端源 IPv6 CIDR 匹配
+  # - 'UID,1000/2000-2005,default'              # [可选] 本地套接字所属 UID 匹配（支持单值、闭区间与 / 分隔列表；原始 TUN ICMP 无法反查 UID）
+  # - 'PROCESS-NAME,curl,default'               # [可选] 本地进程名精确匹配 [hidepid 下跨 UID 需 root]
+  # - 'PROCESS-PATH,/usr/bin/firefox,default'   # [可选] 本地进程可执行文件绝对路径匹配 [hidepid 下跨 UID 需 root]
+  # - 'PROCESS-NAME-REGEX,^(firefox|chromium)$,default' # [可选] 本地进程名正则匹配 [hidepid 下跨 UID 需 root]
+  # - 'PROCESS-PATH-REGEX,^/opt/tools/.*$,default' # [可选] 本地进程路径正则匹配 [hidepid 下跨 UID 需 root]
+  # - 'IN-NAME,local-http/local-socks,default'  # [可选] 入站名称匹配（/ 分隔多个入站名）
+  # - 'IN-USER,alice/bob,default'               # [可选] 入站认证用户名匹配（全局 users[].name 或内联 username）
+  # - 'IN-USER-ID,7/beta,default'               # [可选] 入站全局用户 users[].id 匹配
+  # - 'NETWORK,UDP,default'                     # [可选] 传输层协议匹配：TCP | UDP | ICMP（ICMP 需配合 proxy.tun.forward-icmp: proxy）
+  # - 'SRC-PORT,50000-51000,default'            # [可选] 客户端源端口匹配（支持单值、闭区间与 / 列表）
+  # - 'DST-PORT,80/443/8000-8100,default'       # [可选] 目标端口匹配
+  # - 'OR,((DOMAIN,one.test),(DOMAIN,two.test)),default' # [可选] 复合逻辑或规则（任意子条件成立即命中）
+  # - 'NOT,((NETWORK,TCP)),default'             # [可选] 逻辑非规则（仅允许单个子条件）
+  # - 'GEOIP,LAN,DIRECT,no-resolve'             # [可选] 目标 IP 地理/内网分组匹配（LAN 内置，国家码需 GeoIP.dat 或 MMDB，前缀 ! 取反）
+  # - 'SRC-GEOIP,LAN,default'                   # [可选] 客户端源 IP 地理/内网分组匹配
+  # - 'GEOSITE,video@cn@!ads,default'           # [可选] GeoSite 域名集匹配（需 GeoSite.dat，支持 @属性 与 @!排除属性，前缀 ! 整体取反）
+  # - 'RULE-SET,lists/media.yaml,default,no-resolve' # [可选] 外部规则集文件匹配（相对 data-dir，文件支持 payload: [...]、YAML 数组或纯文本行，禁止嵌套 RULE-SET）
+  - 'MATCH,default'                             # 兜底全匹配规则（置于末尾；省略且未命中任何规则时连接将被拒绝）
+
+# proxy:                                        # [可选] 平台透明接管与桌面系统代理集成
+#   tun:                                        # [可选] 虚拟网卡 TUN 透明接管配置
+#     inbound: local-socks                      # 记账与规则 IN-NAME 归属的入站名（须引用 inbounds 中已存在的入站）
+#     device: calibox0                          # 创建或复用的 Linux TUN 网卡名（1..=15 字符） [创建/配置网卡需 root / CAP_NET_ADMIN；若改用 file-descriptor 则无需 root]
+#     # file-descriptor: 3                      # [变体] 继承外部预先打开的非阻塞 TUN 文件描述符（无需 root，不可同时开启 enable-auto-route / enable-auto-redirect）
+#     stack: mixed                              # 用户态/内核态协议栈：smoltcp（默认）| mixed（内核 TCP + 用户态 UDP）| system（全内核 TCP 栈）
+#     mtu: 1420                                 # TUN 接口 MTU（默认 1500；仅 IPv4 最小 576，含 IPv6 最小 1280）
+#     addresses: [172.19.0.1/30, 'fdfe:dcba:9876::1/126'] # TUN 接口 CIDR 地址列表（mixed/system 或 enable-auto-route 开启时必填非回环地址） [无 file-descriptor 时写入网卡地址需 root / CAP_NET_ADMIN]
+#     forward-icmp: blackhole                   # TUN 入站 ICMP Echo 处理策略：blackhole（默认，none 等价丢弃）| local（栈内直接回包）| proxy（按 route 规则走代理或直连）| direct（本机直发，未放开 ping_group_range 回退 SOCK_RAW 时需 root / CAP_NET_RAW）| <网卡名如 eth0>（绑定指定网卡直发） [指定 <网卡名> 需 root / CAP_NET_RAW]
+#     max-tcp-sessions: 8192                    # 最大并发 TUN TCP 会话数（默认 8192，0 表示不限）
+#     max-udp-sessions: 2048                    # 最大并发 TUN UDP 会话数（默认 2048，0 表示不限）
+#     enable-endpoint-independent-nat: false    # 是否为 TUN 直连 IP 目标的 UDP 会话启用 Fullcone 端点无关 NAT（默认 false）
+#     enable-auto-route: true                   # 是否通过 Netlink 自动接管策略路由与 systemd-resolved DNS（默认 false） [需 root / CAP_NET_ADMIN]
+#     enable-auto-redirect: false               # 是否通过 Netlink nf_tables 启用内核级 TCP 透明重定向加速（默认 false） [需 root / CAP_NET_ADMIN]
+#     enable-strict-route: false                # 是否启用严格防泄漏路由（阻断未配置地址族流量，依赖 enable-auto-route，默认 false） [需 root / CAP_NET_ADMIN]
+#     enable-auto-route-lan: false              # 是否将本机局域网子网也导入 TUN（默认 false；开启前必须在 route-exclude-address 或 exclude-interface 排除物理网关，依赖 auto-route/auto-redirect） [需 root / CAP_NET_ADMIN]
+#     routing-mark: 2026                        # 自动路由开启时注入所有出站套接字的防回环标记 SO_MARK（1..=2147483647） [需 root / CAP_NET_ADMIN 或 CAP_NET_RAW]
+#     route-exclude-address: [172.31.0.0/16, 'fd31::/64'] # 从自动路由/重定向中豁免的目标 CIDR 网段列表（依赖 auto-route 或 auto-redirect） [需 root / CAP_NET_ADMIN]
+#     exclude-interface: []                     # 从策略路由与重定向中豁免的入站网卡列表（如 ['ap0', 'docker0']，依赖 auto-route/auto-redirect） [需 root / CAP_NET_ADMIN]
+#     exclude-uid: []                           # 从策略路由与重定向中豁免的本机 UID 列表（如 [1000]，依赖 auto-route/auto-redirect） [需 root / CAP_NET_ADMIN]
+#     exclude-uid-range: []                     # 从策略路由与重定向中豁免的 UID 闭区间列表（格式 '1000-1010' 或 '1000:1010'，依赖 auto-route/auto-redirect） [需 root / CAP_NET_ADMIN]
+#   system-proxy:                               # [可选] 桌面环境（GNOME gsettings）系统代理自动设置
+#     inbound: local-mixed                      # 引用的本地代理入站名（仅支持 http、socks5 或 mixed 类型入站）
+```

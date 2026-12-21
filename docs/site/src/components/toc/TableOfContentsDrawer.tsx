@@ -54,7 +54,11 @@ function TocItem({ heading, onSelect }: { heading: Heading; onSelect: () => void
 
   return (
     <>
-      <ListItem disablePadding disableGutters>
+      <ListItem
+        disablePadding
+        disableGutters
+        sx={{ minWidth: 0, width: "100%", overflow: "hidden" }}
+      >
         <ListItemButton
           component="a"
           href={`#${encodeURIComponent(heading.id)}`}
@@ -64,9 +68,12 @@ function TocItem({ heading, onSelect }: { heading: Heading; onSelect: () => void
           }}
           aria-current={isActive ? "location" : undefined}
           sx={{
-            py: 0.75,
+            flex: "1 1 auto",
             minWidth: 0,
+            overflow: "hidden",
+            py: 0.75,
             pl: 1 + indent,
+            pr: 1,
             borderRadius: 1,
             bgcolor: isActive ? "action.selected" : "transparent",
             "&:hover": { bgcolor: isActive ? "action.selected" : "action.hover" },
@@ -80,6 +87,10 @@ function TocItem({ heading, onSelect }: { heading: Heading; onSelect: () => void
                   variant={heading.level === 1 ? "body2" : "caption"}
                   noWrap
                   sx={{
+                    display: "block",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
                     fontWeight: heading.level === 1 ? 600 : 400,
                     color: isActive ? "primary.main" : "text.primary",
                   }}
@@ -125,11 +136,14 @@ export default function TableOfContentsDrawer({
 
   return (
     <Drawer
-      anchor="left"
+      anchor="right"
       open={open}
       onClose={onClose}
       sx={{
-        display: { xs: "block", lg: "none" },
+        display: "block",
+        "@media (min-width: 1360px)": {
+          display: "none",
+        },
         "& .MuiDrawer-paper": {
           width: `min(${TOC_MOBILE_WIDTH}px, 90vw)`,
           maxWidth: "100vw",

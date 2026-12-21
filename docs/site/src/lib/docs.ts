@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import matter from "gray-matter";
 
-export type DocCategory = "guide" | "config" | "protocols" | "reference";
+export type DocCategory = "config" | "protocols" | "other";
 
 export interface CategoryInfo {
   id: DocCategory;
@@ -28,28 +28,22 @@ export interface Doc extends DocMeta {
 
 export const DOC_CATEGORIES: readonly CategoryInfo[] = [
   {
-    id: "guide",
-    label: "概览与入门",
-    description: "内核定位、快速部署与真实回环/基准性能数据。",
+    id: "config",
+    label: "配置",
+    description: "完整配置概览及 inbounds、outbounds、tun、dns、路由、嗅探与 MITM 参数。",
     order: 1,
   },
   {
-    id: "config",
-    label: "配置手册",
-    description: "13 个顶层配置块参考：通用、DNS、嗅探、路由、TUN 与 MITM。",
+    id: "protocols",
+    label: "协议",
+    description: "ADTP、VLESS / DirTLS、Hysteria 2 与 Shadowsocks 传输与参数参考。",
     order: 2,
   },
   {
-    id: "protocols",
-    label: "协议与传输",
-    description: "本地入站、ADTP、DirTLS / REALITY、Hysteria 2 与 Shadowsocks。",
+    id: "other",
+    label: "其他",
+    description: "性能基准、WebAPI 控制接口、架构分层与构建方式。",
     order: 3,
-  },
-  {
-    id: "reference",
-    label: "运维与参考",
-    description: "WebAPI 控制器、SQLite 持久化、18-crate 架构与交叉编译。",
-    order: 4,
   },
 ] as const;
 
@@ -61,117 +55,117 @@ const DOC_OVERRIDES: Record<
   string,
   { category: DocCategory; order: number; title?: string; description: string; tag: string }
 > = {
-  "guide/overview": {
-    category: "guide",
+  "config/overview": {
+    category: "config",
     order: 1,
-    description:
-      "calibox-core 设计目标、数据流路径、平台支持矩阵与核心能力总览。",
+    title: "配置概览",
+    description: "14 个顶级配置块索引与全量选项注释 YAML。",
     tag: "概览",
   },
-  "guide/quickstart": {
-    category: "guide",
-    order: 2,
-    description:
-      "Linux 与 Android ARM64 的编译、配置校验（--check）、最小可运行示例与日常排障命令。",
-    tag: "快速上手",
-  },
-  "guide/benchmarks": {
-    category: "guide",
-    order: 3,
-    description:
-      "ADTP GF(2⁸) SIMD、DP 决策耗时、SS2022-ADTP 回环与内核对比基准测试方法及实测数据。",
-    tag: "性能基准",
-  },
-  "config/general": {
-    category: "config",
-    order: 1,
-    description:
-      "config、perf、api、users 与出站拨号链（dialer-proxy）、网卡/源 IP 绑定等基础配置项。",
-    tag: "通用配置",
-  },
-  "config/dns": {
+  "config/inbounds": {
     category: "config",
     order: 2,
-    description:
-      "双栈 Fake-IP 地址池、多协议上游（UDP/TCP/DoT/DoH/DoQ）、hosts 覆盖、fake-ip-filter 与租约缓存。",
-    tag: "DNS",
+    title: "inbounds",
+    description: "入站公共字段与 http、https、socks5、mixed、tproxy 参数。",
+    tag: "inbounds",
   },
-  "config/sniffer": {
+  "config/outbounds": {
     category: "config",
     order: 3,
-    description:
-      "TLS SNI、HTTP/1.x Host 与 QUIC Initial SNI 首包嗅探、域名过滤及覆盖目标策略。",
-    tag: "嗅探",
-  },
-  "config/routing": {
-    category: "config",
-    order: 4,
-    description:
-      "有序规则类型、策略组（select/dialer）、规则集、UID/进程归属匹配与内嵌 LuaJIT 脚本选路。",
-    tag: "路由与组",
+    title: "outbounds",
+    description: "出站公共字段、direct/reject、http/https/socks5 与 Happy Eyeballs。",
+    tag: "outbounds",
   },
   "config/tun": {
     category: "config",
+    order: 4,
+    title: "tun",
+    description: "proxy.tun 协议栈、Netlink 路由表 2026、nf_tables 重定向与 Android ABI。",
+    tag: "tun",
+  },
+  "config/dns": {
+    category: "config",
     order: 5,
-    description:
-      "smoltcp / mixed / system 三层协议栈、Linux netlink 自动路由/重定向、FullCone 与 Android VpnService。",
-    tag: "TUN / 平台",
+    title: "dns",
+    description: "Fake-IP 双栈地址池、上游 DNS、fake-ip-filter、cache、hosts 与 53 劫持。",
+    tag: "dns",
+  },
+  "config/routing": {
+    category: "config",
+    order: 6,
+    title: "groups 与 route",
+    description: "规则语法全表、select/dialer 策略组、SLOT 与 LuaJIT 沙盒选路。",
+    tag: "route",
+  },
+  "config/general": {
+    category: "config",
+    order: 7,
+    title: "通用与性能",
+    description: "config、perf、stats、users、api 顶层块参数参考。",
+    tag: "general",
+  },
+  "config/sniffer": {
+    category: "config",
+    order: 8,
+    title: "sniffer",
+    description: "HTTP Host、TLS SNI 与 QUIC Initial SNI 首包嗅探参数。",
+    tag: "sniffer",
   },
   "config/mitm": {
     category: "config",
-    order: 6,
-    description:
-      "本地 MITM Root CA、域名通配过滤、Surge/Loon/QX 重写规则、模块化文件与实时抓包。",
-    tag: "MITM / 抓包",
-  },
-  "protocols/local-inbounds": {
-    category: "protocols",
-    order: 1,
-    description:
-      "HTTP、HTTPS、SOCKS5（TCP/UDP）、Mixed 与 Linux TPROXY 本地入站协议与鉴权配置。",
-    tag: "本地入站",
+    order: 9,
+    title: "mitm 与 capture",
+    description: "MITM CA、主机名单、Rewrite 规则与环形报文抓包配置。",
+    tag: "mitm",
   },
   "protocols/adtp": {
     category: "protocols",
-    order: 2,
-    description:
-      "ADTP v1 协议规范、10B 统一头、FEC / 重传双模式、UtilityOptimizer 与 eBPF/TUN Fake-TCP 封装。",
+    order: 1,
+    title: "ADTP",
+    description: "adtp-udp、adtp-ftcp-mimic、adtp-ftcp-tun 参数与 v2 差异。",
     tag: "ADTP",
   },
   "protocols/dirtls": {
     category: "protocols",
-    order: 3,
-    description:
-      "VLESS 全传输模式：dirtls-reality-vision、X25519MLKEM768、PQ 加密、TLS/WS/WSS/XHTTP 与回落。",
-    tag: "DirTLS / VLESS",
+    order: 2,
+    title: "VLESS / DirTLS",
+    description: "dirtls-reality-vision、reality-vision、TLS/WS/WSS/XHTTP 与后量子参数。",
+    tag: "VLESS",
   },
   "protocols/hysteria2": {
     category: "protocols",
-    order: 4,
-    description:
-      "Hysteria 2 QUIC 入/出站、Brutal 拥塞协商、Chrome Parrot、Salamander 混淆、端口跳跃与 MASQUE。",
-    tag: "Hysteria 2",
+    order: 3,
+    title: "Hysteria 2",
+    description: "QUIC/HTTP3、BBR/Brutal、Salamander、端口跳跃、MASQUE 与 Chrome Parrot。",
+    tag: "HY2",
   },
   "protocols/shadowsocks": {
     category: "protocols",
-    order: 5,
-    description:
-      "Shadowsocks 与 SS2022 加密套件（含私有弱 CPU 高速套件）、内置插件与 ADTP / UoT 承载。",
-    tag: "Shadowsocks",
+    order: 4,
+    title: "Shadowsocks",
+    description: "SS/SS2022 套件、transport 插件与 UoT v1/v2 配置。",
+    tag: "SS",
   },
-  "reference/webapi": {
-    category: "reference",
+  "other/benchmarks": {
+    category: "other",
     order: 1,
-    description:
-      "Clash 兼容 REST 与 WebSocket 接口全表、鉴权模型、拨号链覆盖、/ui 静态服务与 SQLite 持久化。",
-    tag: "WebAPI",
+    title: "性能基准",
+    description: "adtp_bench、recovery_bench、adtp_lab 数据口径与复现命令。",
+    tag: "Benchmark",
   },
-  "reference/architecture": {
-    category: "reference",
+  "other/webapi": {
+    category: "other",
     order: 2,
-    description:
-      "18-crate 依赖分层、模块契约 v2、release 编译参数、静态 musl 与 Android ARM64 交叉构建。",
-    tag: "架构与构建",
+    title: "WebAPI",
+    description: "REST 与 WebSocket 控制接口、/dialers、/version 与 SQLite 表。",
+    tag: "API",
+  },
+  "other/architecture": {
+    category: "other",
+    order: 3,
+    title: "架构与构建",
+    description: "18-crate 分层、数据流、musl/Android 构建、Capabilities 与 systemd 模板。",
+    tag: "构建",
   },
 };
 
@@ -195,10 +189,9 @@ function collectMarkdownFiles(dir: string, baseDir = dir): string[] {
 }
 
 function inferCategory(slug: string): DocCategory {
-  if (slug.startsWith("config/")) return "config";
   if (slug.startsWith("protocols/")) return "protocols";
-  if (slug.startsWith("reference/")) return "reference";
-  return "guide";
+  if (slug.startsWith("other/")) return "other";
+  return "config";
 }
 
 function extractFallbackDescription(content: string): string {
