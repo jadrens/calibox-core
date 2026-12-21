@@ -15,7 +15,6 @@ pub enum PerfProfile {
     ServerLite,
     Server,
     ServerHeavy,
-    #[serde(alias = "max-throughout")]
     MaxThroughput,
     Dynamic,
 }
@@ -1485,7 +1484,6 @@ mod tests {
         for (alias, expected) in [
             ("low-memory", PerfProfile::LowMem),
             ("balanced", PerfProfile::Client),
-            ("max-throughout", PerfProfile::MaxThroughput),
         ] {
             let cfg = parse_with_perf(&format!("perf:\n  profile: {alias}\n")).unwrap();
             assert_eq!(cfg.perf.profile, expected, "alias {alias}");
@@ -1754,6 +1752,7 @@ perf:
             "perf:\n  adtp-slab-pool-kb: 65537",
             "perf:\n  unknown-field: true",
             "perf:\n  profile: turbo",
+            "perf:\n  profile: max-throughout",
         ] {
             assert!(
                 parse_with_perf(bad).is_err(),
