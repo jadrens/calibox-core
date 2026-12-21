@@ -176,6 +176,9 @@ pub struct Config {
     /// Startup-resolved relay copy buffer size in bytes (from `perf.relay-buffer-kb`).
     #[serde(skip)]
     pub relay_buffer_size: Option<usize>,
+    /// Startup-resolved in-flight TUN ICMP Echo concurrency limit (from `perf.tun-icmp-concurrency`).
+    #[serde(skip)]
+    pub icmp_concurrency: Option<usize>,
     /// Startup-resolved RFC 1071 checksum function pointer (from `perf.checksum`).
     #[serde(skip)]
     pub checksum_fn: Option<checksum::ChecksumFn>,
@@ -200,6 +203,11 @@ impl Config {
         self.tcp_buffer_size = Some(tcp_buffer_size);
         self.relay_buffer_size = Some(relay_buffer_size);
         self.checksum_fn = Some(checksum_fn);
+        self
+    }
+
+    pub fn with_icmp_concurrency(mut self, limit: usize) -> Self {
+        self.icmp_concurrency = Some(limit);
         self
     }
 
@@ -415,6 +423,7 @@ impl Default for Config {
             max_udp_sessions: stack::DEFAULT_MAX_UDP,
             tcp_buffer_size: None,
             relay_buffer_size: None,
+            icmp_concurrency: None,
             checksum_fn: None,
             dns_enabled: false,
             dns_hijack: false,
@@ -460,7 +469,8 @@ pub async fn prepare_cached(
         );
         let dispatcher = Arc::new(
             stack::Dispatcher::new(inbound, handler, config.max_tcp_sessions)
-                .with_relay_buffer_size(config.relay_buffer_size),
+                .with_relay_buffer_size(config.relay_buffer_size)
+                .with_icmp_concurrency(config.icmp_concurrency),
         );
         return Ok(Box::pin(async move {
             let _routes_guard = routes;
@@ -508,7 +518,8 @@ pub async fn prepare(
         );
         let dispatcher = Arc::new(
             stack::Dispatcher::new(inbound, handler, config.max_tcp_sessions)
-                .with_relay_buffer_size(config.relay_buffer_size),
+                .with_relay_buffer_size(config.relay_buffer_size)
+                .with_icmp_concurrency(config.icmp_concurrency),
         );
         Ok(Box::pin(async move {
             let _routes_guard = routes;

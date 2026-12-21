@@ -31,6 +31,32 @@
 #   dynamic-scaling: false                      # 是否启用路由与 DNS 缓存动态缩扩容（默认仅 dynamic 档位为 true）
 #   dynamic-shrink-idle-secs: 120               # 动态缩容触发空闲阈值（秒，15..=3600，默认 120）
 #   dynamic-tick-secs: 30                       # 动态缩容巡检间隔（秒，5..=600，默认 30）
+#   worker-threads: 0                           # Tokio 工作线程数（0..=256，0 按 CPU 核数自动；仅启动期生效，默认随 profile）
+#   max-blocking-threads: 32                    # Tokio 阻塞线程池上限（1..=512；仅启动期生效，默认随 profile）
+#   thread-stack-kb: 4096                       # Tokio 工作线程栈大小（KiB，256..=16384；仅启动期生效，默认随 profile）
+#   tokio-event-interval: 61                    # Tokio 轮询 I/O/定时器间隔 tick（1..=1024；仅启动期生效，默认随 profile）
+#   tokio-global-queue-interval: 31             # Tokio 检查全局队列间隔 tick（1..=1024；仅启动期生效，默认随 profile）
+#   tcp-splice: true                            # 是否启用 Linux TCP-to-TCP splice(2) 零拷贝（false 走用户态拷贝，默认 true）
+#   tcp-nodelay: true                           # 是否启用 TCP_NODELAY（默认 true）
+#   tcp-listen-backlog: 1024                    # TCP 监听 backlog 队列长度（16..=65535；默认随 profile）
+#   tcp-keepalive-secs: 0                       # TCP keepalive 空闲探测阈值（秒，0..=7200，0 关闭；默认随 profile）
+#   tcp-recv-buffer-kb: 0                       # TCP SO_RCVBUF 大小（KiB，0 或 4..=16384，0 内核自动调优）
+#   tcp-send-buffer-kb: 0                       # TCP SO_SNDBUF 大小（KiB，0 或 4..=16384，0 内核自动调优）
+#   udp-recv-buffer-kb: 512                     # UDP SO_RCVBUF 大小（KiB，0 或 16..=32768，0 内核默认；默认随 profile）
+#   udp-send-buffer-kb: 512                     # UDP SO_SNDBUF 大小（KiB，0 或 16..=32768，0 内核默认；默认随 profile）
+#   udp-session-idle-secs: 60                   # UDP 会话空闲超时回收（秒，5..=3600；默认随 profile）
+#   udp-channel-capacity: 64                    # 单 UDP 会话数据包通道容量（8..=4096；默认随 profile）
+#   fullcone-max-bindings: 2048                 # FullCone NAT 端口绑定缓存上限（0..=65536，0 不缓存；默认随 profile）
+#   dns-max-concurrent: 1024                    # 并发 DNS 查询上限（16..=65536；默认随 profile）
+#   probe-concurrency: 16                       # 出站健康检查/测速并发上限（1..=256；默认随 profile）
+#   tun-icmp-concurrency: 256                   # TUN ICMP echo 并发上限（4..=4096；默认随 profile）
+#   icmp-mux-pool-size: 8                       # 每出站预热 ICMP 复用隧道缓存上限（0..=128，0 禁用；默认随 profile）
+#   icmp-mux-idle-secs: 30                      # 预热 ICMP 复用隧道空闲 TTL（秒，5..=600；默认随 profile）
+#   adtp-conn-window-kb: 4096                   # ADTP 默认连接级接收窗口（KiB，64..=65536；节点可覆盖，默认随 profile）
+#   adtp-stream-window-kb: 1024                 # ADTP 默认单流接收窗口（KiB，16..=65536 且 <= conn-window；默认随 profile）
+#   adtp-fec-max-window: 32                     # ADTP 默认 FEC 分片窗口上限（1..=64；默认随 profile）
+#   adtp-replay-window: 2048                    # ADTP 默认抗重放滑动窗口（包，64..=65536；默认随 profile）
+#   adtp-slab-pool-kb: 2048                     # ADTP 默认 slab 缓冲池预算（KiB，0..=65536，0 禁用；默认随 profile）
 
 config:                                         # 内核全局运行参数
   data-dir: .                                   # Geo 数据、RULE-SET、Lua 脚本与运行态数据库（select.db/config.db/history.db/stat.db/route.db）目录（相对本配置文件解析，默认 .）

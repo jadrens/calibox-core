@@ -29,17 +29,45 @@ mod vpn;
 
 pub use mem::configure_allocator;
 
-/// Best-effort read of `perf` from `path` to configure glibc allocator arenas and trim
-/// thresholds before Tokio spawns worker threads. Falls back to default tuning on error.
-pub fn configure_allocator_for_config(path: &std::path::Path) {
+/// Apply resolved `perf` parameters to process-wide runtime subsystems (allocator, kernel
+/// socket buffers/backlog/keepalive/nodelay, and UDP session idle/queue defaults).
+pub fn apply_runtime_perf(perf: &calibox_config::ResolvedPerf) {
+    mem::configure_allocator_with(perf.allocator_arenas, perf.allocator_trim);
+    calibox_transport::net::configure_socket_tuning(calibox_transport::net::SocketTuning {
+        tcp_nodelay: perf.tcp_nodelay,
+        tcp_listen_backlog: perf.tcp_listen_backlog,
+        tcp_keepalive_secs: perf.tcp_keepalive_secs,
+        tcp_recv_buffer_bytes: perf.tcp_recv_buffer_bytes,
+        tcp_send_buffer_bytes: perf.tcp_send_buffer_bytes,
+        udp_recv_buffer_bytes: perf.udp_recv_buffer_bytes,
+        udp_send_buffer_bytes: perf.udp_send_buffer_bytes,
+    });
+    calibox_transport::udp::configure_udp_session_defaults(
+        std::time::Duration::from_secs(perf.udp_session_idle_secs),
+        perf.udp_channel_capacity,
+    );
+}
+
+/// Best-effort read of `perf` from `path` before Tokio spawns worker threads, configuring
+/// process-wide runtime tuning and returning the resolved `ResolvedPerf` for the Tokio builder.
+pub fn startup_perf_for_config(path: &std::path::Path) -> calibox_config::ResolvedPerf {
     if let Ok(cfg) = Config::load_unvalidated(path)
         && cfg.perf.validate().is_ok()
     {
         let perf = cfg.perf.resolve();
-        mem::configure_allocator_with(perf.allocator_arenas, perf.allocator_trim);
+        apply_runtime_perf(&perf);
+        perf
     } else {
-        mem::configure_allocator();
+        let perf = calibox_config::PerfConfig::default().resolve();
+        apply_runtime_perf(&perf);
+        perf
     }
+}
+
+/// Best-effort read of `perf` from `path` to configure glibc allocator arenas and trim
+/// thresholds before Tokio spawns worker threads. Falls back to default tuning on error.
+pub fn configure_allocator_for_config(path: &std::path::Path) {
+    let _ = startup_perf_for_config(path);
 }
 
 pub fn maybe_handle_env_commands() -> Result<bool> {
@@ -1156,6 +1184,7 @@ impl reload::Generation for Services {
                         perf.checksum == calibox_config::ResolvedSimd::Simd,
                     ),
                 )
+                .with_icmp_concurrency(perf.tun_icmp_concurrency)
                 .with_dns_enabled(cfg.dns.enable)
                 .with_dns_hijack(cfg.dns.enable && cfg.dns.dns_hijack)
                 .with_fake_ip_ranges(cfg.dns.fake_ip.all_ranges());

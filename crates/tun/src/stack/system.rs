@@ -190,7 +190,7 @@ pub(super) async fn run(
     let mut udp_map = Table::default();
     let mut tcp = JoinSet::new();
     let (closed_tx, mut closed_rx) = mpsc::unbounded_channel::<SocketAddr>();
-    let (icmp_tx, mut icmp_rx) = mpsc::channel::<Vec<u8>>(super::MAX_INFLIGHT_ICMP);
+    let (icmp_tx, mut icmp_rx) = mpsc::channel::<Vec<u8>>(dispatcher.icmp_concurrency());
     // Mixed returns a packet for the TUN. System sends through the UDP socket
     // unless EIM rewrote the reply source to a third-party peer.
     let mut udp = calibox_transport::udp::Sessions::<UdpKey>::new(udp_session_limit(

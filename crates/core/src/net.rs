@@ -6,7 +6,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -576,6 +576,94 @@ static MARK: AtomicU32 = AtomicU32::new(0);
 static OUTBOUND_IFINDEX_V4: AtomicU32 = AtomicU32::new(0);
 static OUTBOUND_IFINDEX_V6: AtomicU32 = AtomicU32::new(0);
 
+static TCP_NODELAY: AtomicBool = AtomicBool::new(true);
+static TCP_LISTEN_BACKLOG: AtomicU32 = AtomicU32::new(1024);
+static TCP_KEEPALIVE_SECS: AtomicU32 = AtomicU32::new(0);
+static TCP_RECV_BUFFER_BYTES: AtomicUsize = AtomicUsize::new(0);
+static TCP_SEND_BUFFER_BYTES: AtomicUsize = AtomicUsize::new(0);
+static UDP_RECV_BUFFER_BYTES: AtomicUsize = AtomicUsize::new(0);
+static UDP_SEND_BUFFER_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Process-wide kernel socket tuning parameters derived from top-level `perf`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SocketTuning {
+    pub tcp_nodelay: bool,
+    pub tcp_listen_backlog: u32,
+    pub tcp_keepalive_secs: u32,
+    pub tcp_recv_buffer_bytes: usize,
+    pub tcp_send_buffer_bytes: usize,
+    pub udp_recv_buffer_bytes: usize,
+    pub udp_send_buffer_bytes: usize,
+}
+
+impl Default for SocketTuning {
+    fn default() -> Self {
+        Self {
+            tcp_nodelay: true,
+            tcp_listen_backlog: 1024,
+            tcp_keepalive_secs: 0,
+            tcp_recv_buffer_bytes: 0,
+            tcp_send_buffer_bytes: 0,
+            udp_recv_buffer_bytes: 0,
+            udp_send_buffer_bytes: 0,
+        }
+    }
+}
+
+/// Atomically install process-wide kernel socket tuning parameters.
+pub fn configure_socket_tuning(tuning: SocketTuning) {
+    TCP_NODELAY.store(tuning.tcp_nodelay, Ordering::Relaxed);
+    TCP_LISTEN_BACKLOG.store(tuning.tcp_listen_backlog.clamp(16, 65535), Ordering::Relaxed);
+    TCP_KEEPALIVE_SECS.store(tuning.tcp_keepalive_secs.min(7200), Ordering::Relaxed);
+    TCP_RECV_BUFFER_BYTES.store(tuning.tcp_recv_buffer_bytes, Ordering::Relaxed);
+    TCP_SEND_BUFFER_BYTES.store(tuning.tcp_send_buffer_bytes, Ordering::Relaxed);
+    UDP_RECV_BUFFER_BYTES.store(tuning.udp_recv_buffer_bytes, Ordering::Relaxed);
+    UDP_SEND_BUFFER_BYTES.store(tuning.udp_send_buffer_bytes, Ordering::Relaxed);
+}
+
+/// Snapshot currently configured kernel socket tuning parameters.
+pub fn socket_tuning() -> SocketTuning {
+    SocketTuning {
+        tcp_nodelay: TCP_NODELAY.load(Ordering::Relaxed),
+        tcp_listen_backlog: TCP_LISTEN_BACKLOG.load(Ordering::Relaxed),
+        tcp_keepalive_secs: TCP_KEEPALIVE_SECS.load(Ordering::Relaxed),
+        tcp_recv_buffer_bytes: TCP_RECV_BUFFER_BYTES.load(Ordering::Relaxed),
+        tcp_send_buffer_bytes: TCP_SEND_BUFFER_BYTES.load(Ordering::Relaxed),
+        udp_recv_buffer_bytes: UDP_RECV_BUFFER_BYTES.load(Ordering::Relaxed),
+        udp_send_buffer_bytes: UDP_SEND_BUFFER_BYTES.load(Ordering::Relaxed),
+    }
+}
+
+fn apply_tcp_socket_buffers(socket: &TcpSocket) {
+    let rcv = TCP_RECV_BUFFER_BYTES.load(Ordering::Relaxed);
+    if rcv > 0 {
+        let _ = socket.set_recv_buffer_size(rcv.min(u32::MAX as usize) as u32);
+    }
+    let snd = TCP_SEND_BUFFER_BYTES.load(Ordering::Relaxed);
+    if snd > 0 {
+        let _ = socket.set_send_buffer_size(snd.min(u32::MAX as usize) as u32);
+    }
+}
+
+fn apply_tcp_stream_options(stream: &TcpStream) {
+    let _ = stream.set_nodelay(TCP_NODELAY.load(Ordering::Relaxed));
+    let keepalive_secs = TCP_KEEPALIVE_SECS.load(Ordering::Relaxed);
+    if keepalive_secs > 0 {
+        let ka = socket2::TcpKeepalive::new()
+            .with_time(Duration::from_secs(u64::from(keepalive_secs)));
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            windows
+        ))]
+        let ka = ka.with_interval(Duration::from_secs(u64::from(
+            (keepalive_secs / 3).clamp(5, 60),
+        )));
+        let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&ka);
+    }
+}
+
 /// Reserved bits left untouched by Android `netd` and OEM/MIUI iptables `mangle OUTPUT` rules:
 /// - `0x001f_ffff` (bits 0..20): AOSP `netd` (`netId`, flags, permission, uidBillingDone)
 /// - `0x0ce0_0000` (bits 21..23, 26..27): OEM policy routing (`0x4000000/0xce00000`, `0x8000000/0xce00000`)
@@ -1043,7 +1131,7 @@ pub async fn accept(
             #[cfg(unix)]
             Err(ref e) if pressure::record(e) => continue,
             Ok((stream, addr)) => {
-                let _ = stream.set_nodelay(true);
+                apply_tcp_stream_options(&stream);
                 return Ok((stream, addr));
             }
             Err(e) if accept_error_is_fatal(&e) => return Err(e),
@@ -1104,10 +1192,10 @@ pub async fn connect_with_tfo_and_bind(
 /// Fast open defers the SYN until the first write when a cookie is cached.
 /// Use it only on client-first protocols.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn fast_open(socket: &TcpSocket, listener: bool) -> io::Result<()> {
+fn fast_open(socket: &TcpSocket, listener: bool, backlog: u32) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     let (option, value): (_, libc::c_int) = if listener {
-        (libc::TCP_FASTOPEN, 1024)
+        (libc::TCP_FASTOPEN, backlog.clamp(16, 65535) as libc::c_int)
     } else {
         (libc::TCP_FASTOPEN_CONNECT, 1)
     };
@@ -1128,7 +1216,7 @@ fn fast_open(socket: &TcpSocket, listener: bool) -> io::Result<()> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn fast_open(_: &TcpSocket, _: bool) -> io::Result<()> {
+fn fast_open(_: &TcpSocket, _: bool, _: u32) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "TCP Fast Open requires Linux or Android",
@@ -1150,14 +1238,16 @@ pub fn listen_tcp_with_interface(
         TcpSocket::new_v6()?
     };
     socket.set_reuseaddr(true)?;
+    apply_tcp_socket_buffers(&socket);
     if let Some(iface) = interface {
         bind_interface(&socket, iface)?;
     }
     socket.bind(addr)?;
+    let backlog = TCP_LISTEN_BACKLOG.load(Ordering::Relaxed).clamp(16, 65535);
     if tfo {
-        fast_open(&socket, true)?;
+        fast_open(&socket, true, backlog)?;
     }
-    socket.listen(1024)
+    socket.listen(backlog)
 }
 
 fn record_result<T>(result: io::Result<T>) -> io::Result<T> {
@@ -1197,6 +1287,7 @@ async fn dial_one(address: SocketAddr, tfo: bool, bind: &BindOptions) -> io::Res
     } else {
         TcpSocket::new_v6()?
     };
+    apply_tcp_socket_buffers(&socket);
     mark_with_bind(&socket, bind)?;
     if let Some(iface) = bind.interface.as_deref() {
         bind_interface(&socket, iface)?;
@@ -1212,7 +1303,7 @@ async fn dial_one(address: SocketAddr, tfo: bool, bind: &BindOptions) -> io::Res
         }
         socket.bind(SocketAddr::new(ip, 0))?;
     }
-    if tfo && let Err(err) = fast_open(&socket, false) {
+    if tfo && let Err(err) = fast_open(&socket, false, 0) {
         #[cfg(unix)]
         let unsupported = matches!(
             err.raw_os_error(),
@@ -1227,7 +1318,7 @@ async fn dial_one(address: SocketAddr, tfo: bool, bind: &BindOptions) -> io::Res
         }
     }
     let stream = socket.connect(address).await?;
-    let _ = stream.set_nodelay(true);
+    apply_tcp_stream_options(&stream);
     Ok(stream)
 }
 
@@ -1329,21 +1420,36 @@ fn socket_is_ipv4(sock: &socket2::SockRef<'_>) -> io::Result<bool> {
 #[cfg(not(unix))]
 pub fn tune_udp_socket<S>(_socket: &S, _preferred: usize) {}
 
-/// Best-effort SO_RCVBUF / SO_SNDBUF tuning for high-throughput UDP endpoints (e.g. QUIC/HY2).
 #[cfg(unix)]
-pub fn tune_udp_socket(socket: &impl std::os::fd::AsFd, preferred: usize) {
-    {
-        let sock = socket2::SockRef::from(socket);
-        for &size in &[preferred, 4 * 1024 * 1024, 2 * 1024 * 1024] {
-            if size > preferred && size != preferred {
+fn tune_udp_buffer_pair(socket: &impl std::os::fd::AsFd, recv_bytes: usize, send_bytes: usize) {
+    let sock = socket2::SockRef::from(socket);
+    if recv_bytes > 0 {
+        for &size in &[
+            recv_bytes,
+            4 * 1024 * 1024,
+            2 * 1024 * 1024,
+            1024 * 1024,
+            512 * 1024,
+            256 * 1024,
+        ] {
+            if size > recv_bytes {
                 continue;
             }
             if sock.set_recv_buffer_size(size).is_ok() {
                 break;
             }
         }
-        for &size in &[preferred, 4 * 1024 * 1024, 2 * 1024 * 1024] {
-            if size > preferred && size != preferred {
+    }
+    if send_bytes > 0 {
+        for &size in &[
+            send_bytes,
+            4 * 1024 * 1024,
+            2 * 1024 * 1024,
+            1024 * 1024,
+            512 * 1024,
+            256 * 1024,
+        ] {
+            if size > send_bytes {
                 continue;
             }
             if sock.set_send_buffer_size(size).is_ok() {
@@ -1353,11 +1459,32 @@ pub fn tune_udp_socket(socket: &impl std::os::fd::AsFd, preferred: usize) {
     }
 }
 
+#[cfg(unix)]
+fn apply_default_udp_buffers(socket: &impl std::os::fd::AsFd) {
+    let rcv = UDP_RECV_BUFFER_BYTES.load(Ordering::Relaxed);
+    let snd = UDP_SEND_BUFFER_BYTES.load(Ordering::Relaxed);
+    if rcv > 0 || snd > 0 {
+        tune_udp_buffer_pair(socket, rcv, snd);
+    }
+}
+
+#[cfg(not(unix))]
+fn apply_default_udp_buffers<S>(_socket: &S) {}
+
+/// Best-effort SO_RCVBUF / SO_SNDBUF tuning for high-throughput UDP endpoints (e.g. QUIC/HY2).
+#[cfg(unix)]
+pub fn tune_udp_socket(socket: &impl std::os::fd::AsFd, preferred: usize) {
+    let rcv = preferred.max(UDP_RECV_BUFFER_BYTES.load(Ordering::Relaxed));
+    let snd = preferred.max(UDP_SEND_BUFFER_BYTES.load(Ordering::Relaxed));
+    tune_udp_buffer_pair(socket, rcv, snd);
+}
+
 /// Create and protect an egress socket before connect or the first send.
 pub fn udp_socket(bind: impl std::net::ToSocketAddrs) -> io::Result<std::net::UdpSocket> {
     check_capacity()?;
     let socket = record_result(std::net::UdpSocket::bind(bind))?;
     mark(&socket)?;
+    apply_default_udp_buffers(&socket);
     socket.set_nonblocking(true)?;
     Ok(socket)
 }
@@ -1379,6 +1506,7 @@ pub fn udp_socket_with_bind(is_ipv4: bool, bind: &BindOptions) -> io::Result<std
             Some(socket2::Protocol::UDP),
         ))?;
         mark_with_bind(&socket, bind)?;
+        apply_default_udp_buffers(&socket);
         if let Some(iface) = bind.interface.as_deref() {
             record_result(bind_interface(&socket, iface))?;
         }
@@ -1390,6 +1518,7 @@ pub fn udp_socket_with_bind(is_ipv4: bool, bind: &BindOptions) -> io::Result<std
     {
         let socket = record_result(std::net::UdpSocket::bind(local_addr))?;
         mark_with_bind(&socket, bind)?;
+        apply_default_udp_buffers(&socket);
         if let Some(iface) = bind.interface.as_deref() {
             record_result(bind_interface(&socket, iface))?;
         }
@@ -1416,6 +1545,7 @@ pub fn std_udp_listener_with_interface(
         if reuse_addr || interface.is_some() {
             socket.set_reuse_address(true)?;
         }
+        apply_default_udp_buffers(&socket);
         if let Some(iface) = interface {
             record_result(bind_interface(&socket, iface))?;
         }
@@ -1427,6 +1557,7 @@ pub fn std_udp_listener_with_interface(
     {
         let _ = reuse_addr;
         let socket = record_result(std::net::UdpSocket::bind(address))?;
+        apply_default_udp_buffers(&socket);
         if let Some(iface) = interface {
             record_result(bind_interface(&socket, iface))?;
         }
@@ -1437,7 +1568,9 @@ pub fn std_udp_listener_with_interface(
 
 pub async fn bind_udp(address: impl ToSocketAddrs) -> io::Result<tokio::net::UdpSocket> {
     check_capacity()?;
-    record_result(tokio::net::UdpSocket::bind(address).await)
+    let sock = record_result(tokio::net::UdpSocket::bind(address).await)?;
+    apply_default_udp_buffers(&sock);
+    Ok(sock)
 }
 
 pub fn bind_udp_with_interface(
@@ -2445,6 +2578,46 @@ mod tests {
             assert_eq!(val & 0x0ce0_0000, 0, "overlaps OEM policy routing bits");
             assert_eq!(val & 0x6000_0000, 0, "overlaps MIUI tc_wmm bits");
             assert_eq!(val & 0x8000_0000, 0, "overlaps AOSP wakeupctrl bit");
+        }
+    }
+
+    #[tokio::test]
+    async fn socket_tuning_applies_nodelay_keepalive_and_buffers() {
+        let _guard = PRESSURE_LOCK.lock().await;
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                configure_socket_tuning(SocketTuning::default());
+            }
+        }
+        let _reset = ResetGuard;
+
+        let custom = SocketTuning {
+            tcp_nodelay: false,
+            tcp_listen_backlog: 256,
+            tcp_keepalive_secs: 45,
+            tcp_recv_buffer_bytes: 128 * 1024,
+            tcp_send_buffer_bytes: 128 * 1024,
+            udp_recv_buffer_bytes: 256 * 1024,
+            udp_send_buffer_bytes: 256 * 1024,
+        };
+        configure_socket_tuning(custom);
+        assert_eq!(socket_tuning(), custom);
+
+        let listener = listen_tcp_with_interface("127.0.0.1:0".parse().unwrap(), false, None)
+            .expect("listen_tcp_with_interface");
+        let addr = listener.local_addr().unwrap();
+        let (dialed, accepted) = tokio::join!(connect(addr), accept(&listener));
+        let client = dialed.expect("dial");
+        let (server_stream, _) = accepted.expect("accept");
+        assert!(!client.nodelay().unwrap());
+        assert!(!server_stream.nodelay().unwrap());
+        #[cfg(unix)]
+        {
+            assert!(socket2::SockRef::from(&client).keepalive().unwrap());
+            assert!(socket2::SockRef::from(&server_stream).keepalive().unwrap());
+            let udp = udp_socket_with_bind(true, &BindOptions::default()).unwrap();
+            assert!(socket2::SockRef::from(&udp).recv_buffer_size().unwrap() >= 64 * 1024);
         }
     }
 }

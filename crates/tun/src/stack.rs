@@ -62,6 +62,7 @@ pub(crate) struct Dispatcher {
     handler: Arc<dyn Handler>,
     tcp_slots: Arc<Semaphore>,
     icmp_slots: Arc<Semaphore>,
+    icmp_limit: usize,
     tcp_limit: usize,
     relay_buffer_size: usize,
     last_overflow: std::sync::Mutex<Option<Instant>>,
@@ -223,6 +224,7 @@ impl Dispatcher {
             inbound,
             handler,
             tcp_limit,
+            icmp_limit: MAX_INFLIGHT_ICMP,
             relay_buffer_size: DEFAULT_RELAY_BUFFER_SIZE,
             tcp_slots: Arc::new(Semaphore::new(slots)),
             icmp_slots: Arc::new(Semaphore::new(MAX_INFLIGHT_ICMP)),
@@ -235,6 +237,19 @@ impl Dispatcher {
             self.relay_buffer_size = size;
         }
         self
+    }
+
+    pub(crate) fn with_icmp_concurrency(mut self, limit: Option<usize>) -> Self {
+        if let Some(limit) = limit {
+            let clamped = limit.clamp(4, 4096);
+            self.icmp_limit = clamped;
+            self.icmp_slots = Arc::new(Semaphore::new(clamped));
+        }
+        self
+    }
+
+    pub(super) fn icmp_concurrency(&self) -> usize {
+        self.icmp_limit
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -478,7 +493,8 @@ pub(crate) async fn run(
 ) -> Result<()> {
     let dispatcher = Arc::new(
         Dispatcher::new(inbound, handler, config.max_tcp_sessions)
-            .with_relay_buffer_size(config.relay_buffer_size),
+            .with_relay_buffer_size(config.relay_buffer_size)
+            .with_icmp_concurrency(config.icmp_concurrency),
     );
     run_with_dispatcher(device, config, dispatcher).await
 }
@@ -500,7 +516,8 @@ pub(crate) async fn run_inherited(
 ) -> Result<()> {
     let dispatcher = Arc::new(
         Dispatcher::new(inbound, handler, config.max_tcp_sessions)
-            .with_relay_buffer_size(config.relay_buffer_size),
+            .with_relay_buffer_size(config.relay_buffer_size)
+            .with_icmp_concurrency(config.icmp_concurrency),
     );
     run_with_mode(device, config, dispatcher, true).await
 }
@@ -535,7 +552,7 @@ async fn run_with_mode(
     let mut tcp = JoinSet::new();
     let mut active_tcp: HashMap<Endpoints, TcpConnState> = HashMap::new();
     let (closed_tx, mut closed_rx) = mpsc::unbounded_channel::<(Endpoints, bool)>();
-    let (icmp_tx, mut icmp_rx) = mpsc::channel::<Vec<u8>>(MAX_INFLIGHT_ICMP);
+    let (icmp_tx, mut icmp_rx) = mpsc::channel::<Vec<u8>>(dispatcher.icmp_concurrency());
     let mut udp = calibox_transport::udp::Sessions::<Endpoints>::new(udp_session_limit(
         config.max_udp_sessions,
     ));

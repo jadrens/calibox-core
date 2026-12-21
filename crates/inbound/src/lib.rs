@@ -3,7 +3,6 @@ pub mod tproxy;
 use anyhow::{Result, bail};
 use calibox_transport::Handler;
 use std::{net::SocketAddr, sync::Arc};
-use tokio::net::TcpListener;
 
 fn map_adtp_perf(perf: calibox_config::ResolvedPerf) -> calibox_adtp::AdtpPerf {
     let profile = match perf.profile {
@@ -27,6 +26,11 @@ fn map_adtp_perf(perf: calibox_config::ResolvedPerf) -> calibox_adtp::AdtpPerf {
         calibox_config::ResolvedSimd::Scalar => calibox_adtp::SimdMode::Scalar,
         calibox_config::ResolvedSimd::Simd => calibox_adtp::SimdMode::Simd,
     };
+    adtp_perf.conn_window = perf.adtp_conn_window_bytes;
+    adtp_perf.stream_window = perf.adtp_stream_window_bytes;
+    adtp_perf.fec_max_window = perf.adtp_fec_max_window;
+    adtp_perf.replay_window_packets = perf.adtp_replay_window;
+    adtp_perf.slab_pool_bytes = perf.adtp_slab_pool_bytes;
     adtp_perf
 }
 
@@ -100,14 +104,11 @@ impl Listener {
         let serve: std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send>> = match self.protocol
         {
             Protocol::Proxy(config) => {
-                let listener = match self.interface.as_deref() {
-                    Some(iface) => calibox_transport::net::listen_tcp_with_interface(
-                        self.addr,
-                        false,
-                        Some(iface),
-                    )?,
-                    None => TcpListener::bind(self.addr).await?,
-                };
+                let listener = calibox_transport::net::listen_tcp_with_interface(
+                    self.addr,
+                    false,
+                    self.interface.as_deref(),
+                )?;
                 Box::pin(calibox_proxy::serve_with_interface(
                     listener,
                     self.name,

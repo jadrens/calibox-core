@@ -14,7 +14,9 @@ use tokio::{
     time::timeout,
 };
 
+#[cfg(test)]
 const MAX_CONCURRENT_QUERIES: usize = 1024;
+#[cfg(test)]
 const MAX_TCP_CONNECTIONS: usize = 1024;
 const CONNECTION_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
 const TCP_FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -40,6 +42,7 @@ pub struct Resolver {
     update_answers: Arc<debug::AnswerCache>,
     update_upstream: upstream::UpstreamPool,
     hijack: bool,
+    max_concurrent: usize,
     queries: Arc<Semaphore>,
     connections: Arc<Semaphore>,
 }
@@ -122,6 +125,7 @@ impl Resolver {
                 "dns-hijack is enabled while using unmarked system DNS (getaddrinfo); configure explicit IP/DoH/DoT/DoQ upstreams in dns.ns to avoid DNS recursion under TUN"
             );
         }
+        let max_concurrent = perf.max_concurrent.clamp(16, 65536);
         Ok(Self {
             pool,
             ipv6,
@@ -155,8 +159,9 @@ impl Resolver {
             )),
             update_upstream,
             hijack,
-            queries: Arc::new(Semaphore::new(MAX_CONCURRENT_QUERIES)),
-            connections: Arc::new(Semaphore::new(MAX_TCP_CONNECTIONS)),
+            max_concurrent,
+            queries: Arc::new(Semaphore::new(max_concurrent)),
+            connections: Arc::new(Semaphore::new(max_concurrent)),
         })
     }
 
@@ -435,7 +440,7 @@ impl Resolver {
         loop {
             let idle_timeout = if first {
                 TCP_FIRST_REQUEST_TIMEOUT
-            } else if self.connections.available_permits() < MAX_TCP_CONNECTIONS / 8 {
+            } else if self.connections.available_permits() < (self.max_concurrent / 8).max(1) {
                 TCP_PRESSURE_IDLE_TIMEOUT
             } else {
                 TCP_IDLE_KEEPALIVE_TIMEOUT
