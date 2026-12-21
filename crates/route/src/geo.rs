@@ -118,7 +118,7 @@ impl GeoData {
                     self.countries.insert(
                         code.clone(),
                         (
-                            Arc::new(IpSet::new_with_mode(nets, self.perf.ip_matcher)),
+                            Arc::new(IpSet::new_with_perf(nets, &self.perf)),
                             group.reverse_match,
                         ),
                     );
@@ -223,16 +223,96 @@ fn find_file(dir: &Path, names: &[&str]) -> Result<Option<PathBuf>> {
 #[derive(Default)]
 struct Index(HashMap<String, Bytes>);
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+struct MappedFile {
+    ptr: std::ptr::NonNull<u8>,
+    len: usize,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+// SAFETY: Read-only private file mapping is immutable and owned via `Bytes`.
+unsafe impl Send for MappedFile {}
+#[cfg(any(target_os = "linux", target_os = "android"))]
+// SAFETY: Concurrent reads of an immutable `PROT_READ` mapping are safe across threads.
+unsafe impl Sync for MappedFile {}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl AsRef<[u8]> for MappedFile {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: `self.ptr` points to a valid read-only mapping of `self.len` bytes.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl Drop for MappedFile {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` / `self.len` match the exact `mmap` allocation.
+        unsafe {
+            let _ = libc::madvise(
+                self.ptr.as_ptr().cast::<libc::c_void>(),
+                self.len,
+                libc::MADV_DONTNEED,
+            );
+            libc::munmap(self.ptr.as_ptr().cast::<libc::c_void>(), self.len);
+        }
+    }
+}
+
+fn read_geo_bytes(path: &Path) -> Result<Bytes> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+
+        let file = fs::File::open(path).with_context(|| path.display().to_string())?;
+        let raw_len = file
+            .metadata()
+            .with_context(|| path.display().to_string())?
+            .len();
+        let len = usize::try_from(raw_len).with_context(|| path.display().to_string())?;
+        if len == 0 {
+            return Ok(Bytes::new());
+        }
+        // SAFETY: `file` is open for reading and `len > 0` matches its metadata length.
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if raw != libc::MAP_FAILED {
+            if let Some(ptr) = std::ptr::NonNull::new(raw.cast::<u8>()) {
+                // SAFETY: `raw` / `len` is the live mapping we just created.
+                let _ = unsafe { libc::madvise(raw, len, libc::MADV_SEQUENTIAL) };
+                return Ok(Bytes::from_owner(MappedFile { ptr, len }));
+            }
+            // SAFETY: Unreachable on Linux/Android; release mapping if somehow null.
+            unsafe {
+                libc::munmap(raw, len);
+            }
+        }
+    }
+    Ok(Bytes::from(
+        fs::read(path).with_context(|| path.display().to_string())?,
+    ))
+}
+
 impl Index {
     fn load(path: &Path) -> Result<Self> {
-        let data = Bytes::from(fs::read(path).with_context(|| path.display().to_string())?);
+        let data = read_geo_bytes(path)?;
         let list = List::decode(data).with_context(|| path.display().to_string())?;
-        let mut index = HashMap::new();
+        let mut index = HashMap::with_capacity(list.entries.len());
         for entry in list.entries {
-            let code = Header::decode(entry.clone())?.code.to_ascii_lowercase();
+            let code = Header::decode(entry.as_ref())?.code.to_ascii_lowercase();
             ensure!(!code.is_empty(), "missing group code in {}", path.display());
             index.insert(code, entry);
         }
+        index.shrink_to_fit();
         Ok(Self(index))
     }
 }

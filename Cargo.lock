@@ -724,6 +724,7 @@ dependencies = [
  "aho-corasick",
  "anyhow",
  "ipnet",
+ "libc",
  "maxminddb",
  "maxminddb-writer",
  "mlua",

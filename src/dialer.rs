@@ -1,14 +1,17 @@
 //! A switch publishes one immutable handler graph. No forwarding lock spans an await.
 use anyhow::{Context, Result, ensure};
 use calibox_config::{Config, Node};
-use calibox_group::{Group, Groups};
+use calibox_group::{Group, Groups, SwitchBehavior};
 use calibox_transport::{Flow, Handler, Stream, udp::Association};
 use calibox_webapi::ControlError;
 use parking_lot::RwLock;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 const DIRECT: &str = "DIRECT";
@@ -42,7 +45,10 @@ pub(crate) fn selectors(cfg: &Config) -> Result<Vec<Group>> {
     Ok(selectors)
 }
 
+static NEXT_ENTRY_ID: AtomicU64 = AtomicU64::new(1);
+
 struct Entry {
+    id: u64,
     handler: Arc<dyn Handler>,
     via: Option<String>,
     depth: usize,
@@ -160,6 +166,7 @@ pub(crate) struct Dialers {
     direct_handlers: BTreeMap<String, Arc<DirectDialer>>,
     nodes: BTreeMap<String, Node>,
     groups: BTreeMap<String, Vec<String>>,
+    group_behaviors: BTreeMap<String, SwitchBehavior>,
     graph: RwLock<Arc<Graph>>,
 }
 
@@ -212,6 +219,7 @@ impl Dialers {
         }
         let is_node = |name: &str| direct_names.contains(name) || nodes.contains_key(name);
         let mut groups = BTreeMap::new();
+        let mut group_behaviors = BTreeMap::new();
         let mut non_hidden_groups = Vec::new();
         let mut choices = Choices::default();
         for group in cfg.groups.iter().filter(|g| g.kind == "dialer") {
@@ -230,6 +238,7 @@ impl Dialers {
                 selectors.resolve(&group.name)?
             };
             choices.members.insert(group.name.clone(), member);
+            group_behaviors.insert(group.name.clone(), group.switch_behavior);
             groups.insert(group.name.clone(), group.proxies.clone());
         }
         for node in nodes.values() {
@@ -266,6 +275,7 @@ impl Dialers {
             direct_handlers,
             nodes,
             groups,
+            group_behaviors,
             graph: RwLock::default(),
         };
         this.check_defaults()?;
@@ -485,6 +495,7 @@ impl Dialers {
                 entries.insert(
                     current.into(),
                     Arc::new(Entry {
+                        id: NEXT_ENTRY_ID.fetch_add(1, Ordering::Relaxed),
                         handler,
                         via: effective_via.map(Into::into),
                         depth,
@@ -674,6 +685,15 @@ impl Dialers {
 
     pub(crate) fn has_group(&self, name: &str) -> bool {
         self.groups.contains_key(name)
+    }
+
+    pub(crate) fn entry_id(&self, name: &str) -> Option<u64> {
+        self.graph.read().entries.get(name).map(|entry| entry.id)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn group_behavior(&self, name: &str) -> Option<SwitchBehavior> {
+        self.group_behaviors.get(name).copied()
     }
 
     pub(crate) fn handler(self: &Arc<Self>, name: &str) -> Arc<dyn Handler> {

@@ -155,6 +155,13 @@ pub(super) fn configs(mut value: Value) -> Result<Value, ControlError> {
             });
             true
         }
+        "perf" => {
+            let Some(perf) = value.as_object_mut() else {
+                return false;
+            };
+            perf.retain(|_, value| value.is_string() || value.is_boolean() || value.is_number());
+            true
+        }
         _ => false,
     });
     Ok(value)
@@ -167,6 +174,10 @@ pub(super) fn proxies(mut value: Value) -> Result<Value, ControlError> {
         fields.retain(|key, value| match key.as_str() {
             "name" | "type" | "now" | "fixed" | "icon" | "providerName" | "dialer-proxy"
             | "expectedStatus" => value.is_string(),
+            "switch-behavior" => matches!(
+                value.as_str(),
+                Some("reset-conn" | "keep-conn" | "trans-conn")
+            ),
             "udp" | "xudp" | "tfo" | "alive" | "hidden" | "mptcp" | "smux" => value.is_boolean(),
             "all" => strings(value),
             "history" => {
@@ -221,4 +232,56 @@ pub(super) fn config_overrides(mut value: Value) -> Result<Value, ControlError> 
         }
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn proxies_whitelist_preserves_valid_switch_behavior() {
+        let input = json!({
+            "Proxy": {
+                "name": "Proxy",
+                "type": "Selector",
+                "now": "Node-1",
+                "all": ["Node-1", "Node-2"],
+                "switch-behavior": "trans-conn",
+                "secret": "stripped"
+            },
+            "Invalid": {
+                "name": "Invalid",
+                "type": "Selector",
+                "switch-behavior": "bogus"
+            }
+        });
+        let out = proxies(input).unwrap();
+        assert_eq!(out["Proxy"]["switch-behavior"], "trans-conn");
+        assert!(out["Proxy"].get("secret").is_none());
+        assert!(out["Invalid"].get("switch-behavior").is_none());
+    }
+
+    #[test]
+    fn configs_whitelist_keeps_only_primitive_perf_fields() {
+        let input = json!({
+            "perf": {
+                "profile": "client",
+                "huge-pages": true,
+                "route-cache-max": 512,
+                "nested": { "secret": "strip-me" },
+                "list": ["a", "b"],
+                "empty": null
+            },
+            "secret": "stripped"
+        });
+        let out = configs(input).unwrap();
+        assert_eq!(out["perf"]["profile"], "client");
+        assert_eq!(out["perf"]["huge-pages"], true);
+        assert_eq!(out["perf"]["route-cache-max"], 512);
+        assert!(out["perf"].get("nested").is_none());
+        assert!(out["perf"].get("list").is_none());
+        assert!(out["perf"].get("empty").is_none());
+        assert!(out.get("secret").is_none());
+    }
 }

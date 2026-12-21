@@ -138,7 +138,10 @@ pub(crate) struct Dispatcher {
     reject_nodes: Arc<HashSet<String>>,
     inbound_users: Arc<HashMap<String, Vec<Option<UserIdentity>>>>,
     stats: Arc<Stats>,
+    dialers: Arc<crate::dialer::Dialers>,
+    switches: crate::switch::SwitchRegistry,
     routing: Arc<AtomicRouting>,
+    pipeline: Arc<crate::pipeline::CompiledPipeline>,
     pub(crate) sniffer: Arc<calibox_sniffer::Sniffer>,
     relay_buffer_size: usize,
     icmp_tunnels: IcmpTunnelPool,
@@ -161,6 +164,7 @@ pub struct Engine {
     route_perf: calibox_route::RoutePerf,
     route_store: Option<Arc<calibox_route::RouteStore>>,
     data_dir: std::path::PathBuf,
+    perf: calibox_config::ResolvedPerf,
     relay_buffer_size: usize,
     splice_pipe_size: usize,
     groups: Arc<Groups>,
@@ -174,6 +178,7 @@ pub struct Engine {
     tun_enable_override: std::sync::atomic::AtomicU8,
     public_nodes: Value,
     dialers: Arc<crate::dialer::Dialers>,
+    switches: crate::switch::SwitchRegistry,
     runtime_config_store: parking_lot::Mutex<Option<Arc<crate::state::RuntimeConfigStore>>>,
     persist_runtime_enabled: std::sync::atomic::AtomicBool,
     yaml_persist_runtime_default: bool,
@@ -184,6 +189,7 @@ pub struct Engine {
     history: crate::delay::History,
     probes: tokio::sync::Semaphore,
     routing: Arc<AtomicRouting>,
+    pipeline: Arc<crate::pipeline::CompiledPipeline>,
     sniffer: Arc<calibox_sniffer::Sniffer>,
     mitm: Option<Arc<calibox_mitm::MitmRuntime>>,
 }
@@ -212,11 +218,14 @@ impl Engine {
                 name: "GLOBAL".into(),
                 kind: "select".into(),
                 hidden: None,
+                switch_behavior: calibox_group::SwitchBehavior::ResetConn,
                 proxies,
             });
         }
         let mut groups = Groups::new(cfg.outbounds.iter().map(|n| n.name.clone()), selectors)?;
         let data_dir = cfg.config.data_dir.as_deref().context("missing data-dir")?;
+        let perf = cfg.perf.resolve();
+        crate::state::set_sqlite_cache_kb(perf.sqlite_cache_kb);
         let select_store = if check {
             None
         } else {
@@ -257,7 +266,6 @@ impl Engine {
             Some(store) => store.list_rules()?,
             None => Vec::new(),
         };
-        let perf = cfg.perf.resolve();
         let route_perf = calibox_route::RoutePerf {
             ip_matcher: match perf.ip_matcher {
                 calibox_config::ResolvedIpMatcher::BinarySearch => {
@@ -271,6 +279,12 @@ impl Engine {
                 }
                 calibox_config::ResolvedDomainMatcher::Fast => calibox_route::DomainMatcher::Fast,
             },
+            dir24_8_min_ranges: perf.dir24_8_min_ranges,
+            huge_pages: perf.huge_pages,
+            route_cache_min: perf.route_cache_min,
+            route_cache_max: perf.route_cache_max,
+            route_cache_ttl: Duration::from_secs(perf.route_cache_ttl_secs),
+            dynamic_scaling: perf.dynamic_scaling,
         };
         let (router, inactive_route_rules) = build_route_table(
             &cfg.route,
@@ -297,7 +311,14 @@ impl Engine {
         } else {
             previous.and_then(|prev| prev.dns.pool.as_ref())
         };
-        let dns = Resolver::new_with_previous(settings, &system_hosts, previous_pool)?;
+        let dns_perf = calibox_dns::DnsPerf {
+            answer_cache_min: perf.dns_answer_cache_min,
+            answer_cache_max: perf.dns_answer_cache_max,
+            message_cache_min: perf.dns_message_cache_min,
+            message_cache_max: perf.dns_message_cache_max,
+            dynamic_scaling: perf.dynamic_scaling,
+        };
+        let dns = Resolver::new_with_perf(settings, &system_hosts, previous_pool, dns_perf)?;
         let server_dns = dns.clone();
         let resolver: Arc<calibox_transport::net::HostResolver> = Arc::new(move |host, port| {
             let dns = server_dns.clone();
@@ -395,6 +416,7 @@ impl Engine {
             "mode-list": ["rule", "global", "direct"],
             "allow-lan": allow_lan,
             "log-level": "info",
+            "perf": perf,
             "dns": {
                 "ipv6": cfg.dns.ipv6,
                 "cache": cfg.dns.cache,
@@ -565,7 +587,14 @@ impl Engine {
         for acc in accounts.values() {
             acc.set_unlimited_enabled(resolved_stats.users);
         }
-        let stats = Arc::new(Stats::with_config(resolved_stats));
+        let stats_tuning = crate::stats::StatsTuning {
+            tcp_flush_bytes: (perf.stats_batch_kb as u64) * 1024,
+            tcp_flush_ops: perf.stats_batch_ops,
+            udp_flush_bytes: ((perf.stats_batch_kb as u64) * 1024 / 2).max(4096),
+            udp_flush_ops: (perf.stats_batch_ops / 2).max(1),
+            max_buckets: perf.stats_max_buckets,
+        };
+        let stats = Arc::new(Stats::with_config_and_tuning(resolved_stats, stats_tuning));
         let (initial_stat_store, initial_stat_loaded) = if !check && resolved_stats.persist {
             if let Some(prev) = previous {
                 prev.flush_stats_sync();
@@ -611,7 +640,20 @@ impl Engine {
         } else {
             crate::delay::History::new()
         };
-        Ok(Self {
+        let initial_sniffing = saved_runtime
+            .sniffing
+            .unwrap_or_else(|| sniffer.enabled_by_default());
+        let initial_stats_active =
+            resolved_stats.connections || resolved_stats.apps || resolved_stats.users;
+        let initial_mitm_active = mitm.as_ref().is_some_and(|m| m.is_active());
+        let pipeline = Arc::new(crate::pipeline::CompiledPipeline::new(
+            crate::pipeline::PipelineFlags {
+                sniffing: initial_sniffing,
+                mitm_active: initial_mitm_active,
+                stats_active: initial_stats_active,
+            },
+        ));
+        let engine = Self {
             runtime: None,
             udp_endpoints: Default::default(),
             icmp_tunnels: Default::default(),
@@ -628,6 +670,7 @@ impl Engine {
             route_perf,
             route_store,
             data_dir: data_dir.to_path_buf(),
+            perf,
             relay_buffer_size: perf.relay_buffer_bytes,
             splice_pipe_size: perf.splice_pipe_bytes,
             groups: Arc::new(groups),
@@ -641,6 +684,7 @@ impl Engine {
             tun_enable_override: std::sync::atomic::AtomicU8::new(0),
             public_nodes,
             dialers,
+            switches: crate::switch::SwitchRegistry::new(),
             runtime_config_store: parking_lot::Mutex::new(runtime_config_store),
             persist_runtime_enabled: std::sync::atomic::AtomicBool::new(effective_persist_runtime),
             yaml_persist_runtime_default: cfg.config.persist_runtime_config,
@@ -665,14 +709,17 @@ impl Engine {
                             ProcessMode::Strict
                         })
                 }),
-                sniffing: saved_runtime
-                    .sniffing
-                    .unwrap_or_else(|| sniffer.enabled_by_default()),
+                sniffing: initial_sniffing,
                 unified_delay: saved_runtime.unified_delay.unwrap_or(cfg.config.unified_delay),
             })),
+            pipeline,
             sniffer,
             mitm,
-        })
+        };
+        if engine.perf.allocator_trim {
+            crate::mem::trim_heap();
+        }
+        Ok(engine)
     }
     pub(crate) fn log_level(&self) -> LogLevel {
         self.routing.load().log_level
@@ -689,12 +736,22 @@ impl Engine {
             node.on_network_changed();
         }
     }
+    fn evict_icmp_tunnels(&self, names: &HashSet<String>) {
+        if names.is_empty() {
+            return;
+        }
+        let mut pool = self.icmp_tunnels.lock();
+        for name in names {
+            pool.remove(name);
+        }
+    }
     pub(crate) fn set_inactive_tun_template(&mut self, options: &calibox_tun::Config) {
         self.public_config["tun"] = json!(options);
         self.public_config["tun"]["enable"] = json!(false);
     }
     pub(crate) fn copy_routing_from(&self, previous: &Self) {
-        self.routing.store(previous.routing.load());
+        let prev_routing = previous.routing.load();
+        self.routing.store(prev_routing);
         let prev_persist = previous.persist_runtime_enabled.load(Ordering::Acquire);
         self.persist_runtime_enabled
             .store(prev_persist, Ordering::Release);
@@ -703,14 +760,46 @@ impl Engine {
         }
         *self.session_overrides.lock() = previous.session_overrides.lock().clone();
         let prev_flags = previous.stats.flags();
-        self.stats.set_flags(prev_flags);
-        for acc in self.accounts.values() {
-            acc.set_unlimited_enabled(prev_flags.users);
+        let prev_stat_store = previous.stat_store.lock().clone();
+        let prev_stat_loaded = previous.stat_loaded.load(Ordering::Acquire);
+        if let Some(store) = prev_stat_store {
+            let mut self_store = self.stat_store.lock();
+            if self_store.is_none() {
+                *self_store = Some(store);
+            }
         }
-        if !prev_flags.persist {
+        let self_stat_loaded = self.stat_loaded.load(Ordering::Acquire);
+        if !self_stat_loaded {
             let empty_accounts = HashMap::new();
             self.stats
                 .merge_persisted(&previous.stats.persisted_snapshot(&empty_accounts));
+            if prev_stat_loaded {
+                self.stat_loaded.store(true, Ordering::Release);
+            }
+        } else if !prev_flags.persist {
+            let empty_accounts = HashMap::new();
+            self.stats
+                .replace_with_snapshot(&previous.stats.persisted_snapshot(&empty_accounts));
+            self.stat_loaded.store(prev_stat_loaded, Ordering::Release);
+        }
+        if prev_flags.users {
+            for acc in self.accounts.values() {
+                acc.set_unlimited_enabled(true);
+            }
+        }
+        self.stats.set_flags(prev_flags);
+        self.pipeline.reconfigure(crate::pipeline::PipelineFlags {
+            sniffing: prev_routing.sniffing,
+            mitm_active: self.mitm.as_ref().is_some_and(|m| m.is_active()),
+            stats_active: prev_flags.connections || prev_flags.apps || prev_flags.users,
+        });
+        if !prev_flags.users {
+            for acc in self.accounts.values() {
+                acc.set_unlimited_enabled(false);
+            }
+        }
+        if self.perf.allocator_trim {
+            crate::mem::trim_heap();
         }
     }
     pub(crate) fn flush_stats_sync(&self) {
@@ -734,8 +823,12 @@ impl Engine {
     /// failed save is retried on the next round even without new traffic.
     fn flush_stats_if_dirty(&self, last_flushed_seq: &mut u64) {
         let seq = self.stats.dirty_seq();
-        if seq != *last_flushed_seq && self.try_flush_stats().is_ok() {
-            *last_flushed_seq = seq;
+        if seq != *last_flushed_seq {
+            // Clear before flushing so concurrent writes during I/O re-arm dirty_seq.
+            self.stats.clear_dirty_flag();
+            if self.try_flush_stats().is_ok() {
+                *last_flushed_seq = seq;
+            }
         }
     }
     /// Apply the in-memory part of `PATCH /configs` on this generation.
@@ -862,10 +955,17 @@ impl Engine {
             } else if prev_stats.persist && !next_stats.persist {
                 self.flush_stats_sync();
             }
-            self.stats.set_flags(next_stats);
-            if next_stats.users != prev_stats.users {
+            if next_stats.users && !prev_stats.users {
                 for acc in self.accounts.values() {
-                    acc.set_unlimited_enabled(next_stats.users);
+                    acc.set_unlimited_enabled(true);
+                }
+            }
+            self.stats.set_flags(next_stats);
+            self.pipeline
+                .set_stats_active(next_stats.connections || next_stats.apps || next_stats.users);
+            if !next_stats.users && prev_stats.users {
+                for acc in self.accounts.values() {
+                    acc.set_unlimited_enabled(false);
                 }
             }
             if next_stats.persist {
@@ -873,6 +973,7 @@ impl Engine {
             }
         }
         self.routing.store(next);
+        self.pipeline.set_sniffing(next.sniffing);
         if let Some(level) = saved.log_level {
             calibox_webapi::monitor::set_log_level(level.as_str());
         }
@@ -909,6 +1010,14 @@ impl Engine {
             }
             self.stats.tick_rate_step(&mut previous);
             ticks = ticks.wrapping_add(1);
+            if ticks.is_multiple_of(self.perf.dynamic_tick_secs.max(1)) {
+                let idle = Duration::from_secs(self.perf.dynamic_shrink_idle_secs);
+                let router_shrank = self.router.read().maintain_cache(idle);
+                let dns_shrank = self.dns.maintain_caches(idle);
+                if (router_shrank || dns_shrank) && self.perf.allocator_trim {
+                    crate::mem::trim_heap();
+                }
+            }
             if ticks.is_multiple_of(15) && self.stats.flags().persist {
                 let engine = self.clone();
                 let mut seq = last_flushed_seq;
@@ -1054,10 +1163,17 @@ impl Engine {
             } else if prev_stats.persist && !next_stats.persist {
                 self.flush_stats_sync();
             }
-            self.stats.set_flags(next_stats);
-            if next_stats.users != prev_stats.users {
+            if next_stats.users && !prev_stats.users {
                 for acc in self.accounts.values() {
-                    acc.set_unlimited_enabled(next_stats.users);
+                    acc.set_unlimited_enabled(true);
+                }
+            }
+            self.stats.set_flags(next_stats);
+            self.pipeline
+                .set_stats_active(next_stats.connections || next_stats.apps || next_stats.users);
+            if !next_stats.users && prev_stats.users {
+                for acc in self.accounts.values() {
+                    acc.set_unlimited_enabled(false);
                 }
             }
             if next_stats.persist {
@@ -1084,6 +1200,7 @@ impl Engine {
         };
         let prev_level = self.routing.load().log_level;
         self.routing.store(next_routing);
+        self.pipeline.set_sniffing(next_routing.sniffing);
         if next_routing.log_level != prev_level {
             calibox_webapi::monitor::set_log_level(next_routing.log_level.as_str());
         }
@@ -1183,7 +1300,10 @@ impl Engine {
             reject_nodes: self.reject_nodes.clone(),
             inbound_users: self.inbound_users.clone(),
             stats: self.stats.clone(),
+            dialers: self.dialers.clone(),
+            switches: self.switches.clone(),
             routing: self.routing.clone(),
+            pipeline: self.pipeline.clone(),
             sniffer: self.sniffer.clone(),
             relay_buffer_size: self.relay_buffer_size,
             icmp_tunnels: self.icmp_tunnels.clone(),
@@ -1283,9 +1403,10 @@ async fn relay_inspected_tcp(
         (Vec::new(), None)
     };
     let decision = dispatcher.dispatch(&mut flow, pre, "tcp", sniffed).await?;
+    let chains = decision.chains.clone();
     let decision_sniff_host = decision.sniff_host.clone();
     let user_name = decision.user_name.clone();
-    let node = dispatcher.nodes[&decision.chains[0]].clone();
+    let node = dispatcher.nodes[&chains[0]].clone();
     let (unlimited, limited) = match account {
         Some(a) if a.is_unlimited() => (a.enter_unlimited_opt(), None),
         other => (None, other),
@@ -1297,7 +1418,13 @@ async fn relay_inspected_tcp(
         "tcp",
         unlimited,
         user_name,
+        close.clone(),
+    );
+    let _switch_guard = dispatcher.switches.register_tcp(
+        &chains,
+        dispatcher.dialers.entry_id(&chains[0]),
         close,
+        meter.chains_handle(),
     );
 
     peek_protocol_prefix(&mut client, &mut prefix).await?;
@@ -1609,6 +1736,10 @@ impl Dispatcher {
         })
     }
 
+    pub(crate) fn is_reject_node(&self, name: &str) -> bool {
+        self.reject_nodes.contains(name)
+    }
+
     pub(crate) async fn connect_tcp(
         &self,
         mut flow: Flow,
@@ -1618,6 +1749,12 @@ impl Dispatcher {
         sniffed: Option<calibox_sniffer::SniffResult>,
     ) -> Result<Stream> {
         let decision = self.dispatch(&mut flow, pre, "tcp", sniffed).await?;
+        let guard = self.switches.register_tcp(
+            &decision.chains,
+            self.dialers.entry_id(&decision.chains[0]),
+            close.clone(),
+            crate::stats::ConnChainsHandle::default(),
+        );
         let is_direct_node = self.direct_nodes.contains(&decision.chains[0]);
         let user_name = decision.user_name.clone();
         let stream = if is_direct_node
@@ -1627,11 +1764,13 @@ impl Dispatcher {
         {
             self.spawn_icmp_tunnel_exit(flow.clone())
         } else {
-            timeout(
-                Duration::from_secs(15),
-                self.nodes[&decision.chains[0]].connect(flow.clone()),
-            )
-            .await??
+            close
+                .run_until_cancelled(timeout(
+                    Duration::from_secs(15),
+                    self.nodes[&decision.chains[0]].connect(flow.clone()),
+                ))
+                .await
+                .context("TCP connection cancelled")???
         };
         let (stream, unlimited_guard, can_direct_splice) = match account {
             Some(a) if a.is_unlimited() => {
@@ -1641,7 +1780,7 @@ impl Dispatcher {
             Some(a) => (a.stream(stream), None, false),
             None => (stream, None, is_direct_node),
         };
-        Ok(self.stats.wrap_tcp_for_flow(
+        let wrapped = self.stats.wrap_tcp_for_flow(
             stream,
             flow,
             decision,
@@ -1649,28 +1788,35 @@ impl Dispatcher {
             unlimited_guard,
             user_name,
             close,
-        ))
+        );
+        let wrapped = match guard {
+            Some(g) => {
+                let (wrapped, handle) = crate::stats::attach_tcp_guard(wrapped, None);
+                g.set_chains_handle(handle);
+                crate::stats::attach_tcp_guard(wrapped, Some(Box::new(g))).0
+            }
+            None => wrapped,
+        };
+        Ok(wrapped)
     }
 
-    pub(crate) async fn establish_udp(
+    pub(crate) async fn open_raw_udp_outbound(
         &self,
-        mut flow: Flow,
-        pre: PreSniff,
-        account: Option<Arc<Account>>,
-        mappings: Option<crate::fullcone::PacketHandler>,
-        sniffed: Option<calibox_sniffer::SniffResult>,
+        leaf: &str,
+        flow: &Flow,
+        original_v4: Option<bool>,
+        preserve_dest: bool,
+        has_account: bool,
+        mappings: Option<&crate::fullcone::PacketHandler>,
     ) -> Result<calibox_transport::udp::Association> {
-        let original_v4 = pre.original.map(|s| s.is_ipv4());
-        let is_fake_ip = pre.is_fake_ip;
-        let decision = self.dispatch(&mut flow, pre, "udp", sniffed).await?;
-        let preserve_dest = is_fake_ip || flow.host.parse::<std::net::IpAddr>().is_err();
-        let session = if let Some(mappings) = mappings
-            && self.direct_nodes.contains(&decision.chains[0])
-            && (account.is_none() || mappings.endpoint.is_some())
+        ensure!(!self.reject_nodes.contains(leaf), "route rejected");
+        if let Some(mappings) = mappings
+            && self.direct_nodes.contains(leaf)
+            && (!has_account || mappings.endpoint.is_some())
         {
             let direct_bind = self
                 .direct_binds
-                .get(&decision.chains[0])
+                .get(leaf)
                 .cloned()
                 .unwrap_or_default();
             let targets = if let Ok(ip) = flow.host.parse::<std::net::IpAddr>() {
@@ -1692,7 +1838,7 @@ impl Dispatcher {
             let mut last_err = None;
             let mut bound = None;
             for target in targets {
-                match mappings.direct(&flow, target, preserve_dest, &direct_bind) {
+                match mappings.direct(flow, target, preserve_dest, &direct_bind) {
                     Ok(session) => {
                         bound = Some(session);
                         break;
@@ -1701,38 +1847,122 @@ impl Dispatcher {
                 }
             }
             match bound {
-                Some(session) => session,
-                None => {
-                    return Err(last_err
-                        .unwrap_or_else(|| anyhow::anyhow!("DIRECT found no usable address")));
-                }
+                Some(session) => Ok(session),
+                None => Err(
+                    last_err.unwrap_or_else(|| anyhow::anyhow!("DIRECT found no usable address"))
+                ),
             }
         } else {
-            timeout(
-                Duration::from_secs(15),
-                self.nodes[&decision.chains[0]].associate(flow.clone()),
-            )
-            .await??
-            .context("selected outbound does not support UDP")?
-        };
-        let user_name = decision.user_name.clone();
-        let (session, unlimited_guard) = match account {
-            Some(a) if a.is_unlimited() => {
-                let guard = a.enter_unlimited_opt();
-                (session, guard)
-            }
-            Some(a) => (a.datagram(session), None),
-            None => (session, None),
-        };
+            let node = self
+                .nodes
+                .get(leaf)
+                .with_context(|| format!("unknown outbound {leaf}"))?;
+            timeout(Duration::from_secs(15), node.associate(flow.clone()))
+                .await??
+                .context("selected outbound does not support UDP")
+        }
+    }
+
+    pub(crate) async fn establish_udp(
+        &self,
+        mut flow: Flow,
+        pre: PreSniff,
+        account: Option<Arc<Account>>,
+        mappings: Option<crate::fullcone::PacketHandler>,
+        sniffed: Option<calibox_sniffer::SniffResult>,
+    ) -> Result<calibox_transport::udp::Association> {
+        let pipe = self.pipeline.load();
+        let original_v4 = pre.original.map(|s| s.is_ipv4());
+        let is_fake_ip = pre.is_fake_ip;
+        let decision = self.dispatch(&mut flow, pre, "udp", sniffed).await?;
+        let preserve_dest = is_fake_ip || flow.host.parse::<std::net::IpAddr>().is_err();
         let close = self.stats.retired.child_token();
-        Ok(self.stats.wrap_udp_for_flow(
-            session,
-            flow,
-            decision,
-            unlimited_guard,
-            user_name,
-            close,
-        ))
+        let mut reg = self.switches.register_udp(
+            &decision.chains,
+            self.dialers.entry_id(&decision.chains[0]),
+            close.clone(),
+        );
+        let has_account = account.is_some();
+        let mut session: calibox_transport::udp::Association = close
+            .run_until_cancelled(self.open_raw_udp_outbound(
+                &decision.chains[0],
+                &flow,
+                original_v4,
+                preserve_dest,
+                has_account,
+                mappings.as_ref(),
+            ))
+            .await
+            .context("UDP session cancelled")??;
+        let (mut unlimited_guard, mut limited_account) = match account {
+            Some(a) if a.is_unlimited() => (a.enter_unlimited_opt(), None),
+            other => (None, other),
+        };
+        let mut decision = Some(decision);
+        let mut mappings = mappings;
+        let mut meter: Option<crate::stats::Meter> = None;
+        for stage in pipe.udp_session_layers {
+            match stage {
+                crate::pipeline::UdpLayerStage::SwitchUdp => {
+                    if let Some((guard, migrate_rx)) = reg.take() {
+                        let ctx = Arc::new(crate::switch::UdpReconnectCtx {
+                            dispatcher: self.clone(),
+                            flow: flow.clone(),
+                            original_v4,
+                            preserve_dest,
+                            has_account,
+                            mappings: mappings.take(),
+                        });
+                        let mut switch_udp = crate::switch::SwitchUdp::new(
+                            guard,
+                            close.clone(),
+                            migrate_rx,
+                            ctx,
+                            session,
+                        );
+                        if pipe.flags.stats_active {
+                            let d = decision.take().expect("decision available for stats meter");
+                            let user_name = d.user_name.clone();
+                            let m = self.stats.open_for_flow(
+                                flow.clone(),
+                                d,
+                                "udp",
+                                unlimited_guard.take(),
+                                user_name,
+                                close.clone(),
+                            );
+                            switch_udp.set_chains_handle(m.chains_handle());
+                            meter = Some(m);
+                        }
+                        session = Box::new(switch_udp);
+                    }
+                }
+                crate::pipeline::UdpLayerStage::AccountLimit => {
+                    if let Some(a) = limited_account.take() {
+                        session = a.datagram(session);
+                    }
+                }
+                crate::pipeline::UdpLayerStage::StatsMeter => {
+                    let m = match meter.take() {
+                        Some(m) => m,
+                        None => {
+                            let d = decision.take().expect("decision available for stats meter");
+                            let user_name = d.user_name.clone();
+                            self.stats.open_for_flow(
+                                flow.clone(),
+                                d,
+                                "udp",
+                                unlimited_guard.take(),
+                                user_name,
+                                close.clone(),
+                            )
+                        }
+                    };
+                    session = self.stats.wrap_udp_with_meter(session, m);
+                }
+            }
+        }
+        Ok(session)
     }
 
     async fn ping_direct_host(
@@ -2091,7 +2321,10 @@ impl Handler for Engine {
     }
 
     async fn connect(&self, flow: Flow) -> Result<Stream> {
-        Ok(self.open_tcp(flow).await?.0)
+        let (stream, close) = self.open_tcp(flow).await?;
+        Ok(Box::new(crate::switch::CancelAwareStream::new(
+            stream, close,
+        )))
     }
     async fn open_tcp(&self, flow: Flow) -> Result<calibox_transport::TcpSession> {
         let account = self.account(&flow)?.cloned();
@@ -2170,6 +2403,9 @@ impl Handler for Engine {
         mut flow: Flow,
         reply: calibox_transport::TcpReply<'_>,
     ) -> Result<()> {
+        use crate::pipeline::{
+            StageOutcome, TcpInterceptStage, TcpPreStage, TcpTransportStage,
+        };
         use tokio::io::AsyncWriteExt;
 
         let account = match self.account(&flow) {
@@ -2206,6 +2442,7 @@ impl Handler for Engine {
                 .transpose()?;
             return Ok(());
         }
+        let pipe = self.pipeline.load();
         let dispatcher = self.dispatcher();
         let pre = match dispatcher.prepare(&flow).await {
             Ok(pre) => pre,
@@ -2218,22 +2455,31 @@ impl Handler for Engine {
         };
         let close = self.stats.retired.child_token();
         let mut reply_sent = false;
-        let (prefix, sniffed) = if self.routing.load().sniffing
-            && let Some(plan) = self.sniffer.tcp_plan(
-                flow.source,
-                pre.original.map(|s| s.ip()),
-                &pre.restored_host,
-                flow.port,
-                pre.is_fake_ip,
-            ) {
-            if !reply.ok.is_empty() {
-                client.write_all(reply.ok).await?;
-                reply_sent = true;
+        let mut prefix = Vec::new();
+        let mut sniffed = None;
+        for stage in pipe.tcp_pre_dispatch {
+            match stage {
+                TcpPreStage::Sniff => {
+                    if let Some(plan) = self.sniffer.tcp_plan(
+                        flow.source,
+                        pre.original.map(|s| s.ip()),
+                        &pre.restored_host,
+                        flow.port,
+                        pre.is_fake_ip,
+                    ) {
+                        if !reply.ok.is_empty() {
+                            client.write_all(reply.ok).await?;
+                            reply_sent = true;
+                        }
+                        let (buf, res) =
+                            crate::sniff::sniff_tcp_prefix(&mut client, &self.sniffer, &plan)
+                                .await?;
+                        prefix = buf;
+                        sniffed = res;
+                    }
+                }
             }
-            crate::sniff::sniff_tcp_prefix(&mut client, &self.sniffer, &plan).await?
-        } else {
-            (Vec::new(), None)
-        };
+        }
         let decision = match dispatcher.dispatch(&mut flow, pre, "tcp", sniffed).await {
             Ok(decision) => decision,
             Err(error) => {
@@ -2248,234 +2494,414 @@ impl Handler for Engine {
         } else {
             reply
         };
-        let is_direct = self.direct_nodes.contains(&decision.chains[0]);
-        let decision_sniff_host = decision.sniff_host.clone();
+        let chains = decision.chains.clone();
+        let is_direct = self.direct_nodes.contains(&chains[0]);
+        let mut decision_sniff_host = decision.sniff_host.clone();
         let user_name = decision.user_name.clone();
-        let node = self.nodes[&decision.chains[0]].clone();
-        let unlimited = account.as_ref().and_then(|a| a.enter_unlimited_opt());
-        let meter = self.stats.open_for_flow(
-            flow.clone(),
-            decision,
-            "tcp",
-            unlimited,
-            user_name,
+        let node = self.nodes[&chains[0]].clone();
+        let mut meter = if pipe.flags.stats_active {
+            let unlimited = account.as_ref().and_then(|a| a.enter_unlimited_opt());
+            Some(self.stats.open_for_flow(
+                flow.clone(),
+                decision,
+                "tcp",
+                unlimited,
+                user_name,
+                close.clone(),
+            ))
+        } else {
+            drop(decision);
+            None
+        };
+        let _switch_guard = self.switches.register_tcp(
+            &chains,
+            self.dialers.entry_id(&chains[0]),
             close.clone(),
+            meter.as_ref().map(|m| m.chains_handle()).unwrap_or_default(),
         );
-        let mut prefix = prefix;
 
-        if is_direct
-            && flow
-                .host
-                .eq_ignore_ascii_case(calibox_transport::icmp::TUNNEL_HOST)
-        {
-            let mut upstream = dispatcher.spawn_icmp_tunnel_exit(flow);
-            if !pending_reply.ok.is_empty() {
-                client.write_all(pending_reply.ok).await?;
-            }
-            if !prefix.is_empty() {
-                upstream.write_all(&prefix).await?;
-                upstream.flush().await?;
-                meter.upload(prefix.len());
-            }
-            let mut tracked = self.stats.wrap_with_meter(upstream, meter);
-            let buf = self.relay_buffer_size;
-            close
-                .run_until_cancelled(tokio::io::copy_bidirectional_with_sizes(
-                    &mut client,
-                    &mut tracked,
-                    buf,
-                    buf,
-                ))
-                .await
-                .transpose()?;
-            return Ok(());
-        }
+        let mut client = Some(client);
+        let mut flow = Some(flow);
+        let mut node = Some(node);
 
-        // Fast path check: when both MITM and capture are disabled, skip inspection completely.
-        if !flow
-            .host
-            .eq_ignore_ascii_case(calibox_transport::icmp::TUNNEL_HOST)
-            && let Some(mitm) = self.mitm.as_ref().filter(|m| m.is_active())
-        {
-            if !pending_reply.ok.is_empty() {
-                client.write_all(pending_reply.ok).await?;
-                pending_reply = calibox_transport::TcpReply::default();
-            }
-            peek_protocol_prefix(&mut client, &mut prefix).await?;
-            let detected = calibox_mitm::detect_protocol(&prefix);
-            match &detected {
-                calibox_mitm::DetectedProtocol::Tls { sni, .. } => {
-                    let target_host = sni
-                        .clone()
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| decision_sniff_host.clone())
-                        .unwrap_or_else(|| flow.host.clone());
-                    if mitm.should_intercept(&target_host) {
-                        let mitm = mitm.clone();
-                        let conn_meta = meter.capture_metadata();
-                        let port = flow.port;
-                        let stats_wrap = self.stats.clone();
-                        let upstream_fn = move || async move {
-                            let stream =
-                                timeout(Duration::from_secs(15), node.connect(flow)).await??;
-                            Ok(stats_wrap.wrap_with_meter(stream, meter))
+        for stage in pipe.tcp_intercept {
+            let outcome = match stage {
+                TcpInterceptStage::IcmpTunnel => {
+                    let is_tunnel = flow.as_ref().is_some_and(|f| {
+                        f.host
+                            .eq_ignore_ascii_case(calibox_transport::icmp::TUNNEL_HOST)
+                    });
+                    if is_direct && is_tunnel {
+                        let mut c = client.take().expect("client available");
+                        let f = flow.take().expect("flow available");
+                        let mut upstream = dispatcher.spawn_icmp_tunnel_exit(f);
+                        if !pending_reply.ok.is_empty() {
+                            c.write_all(pending_reply.ok).await?;
+                        }
+                        if !prefix.is_empty() {
+                            upstream.write_all(&prefix).await?;
+                            upstream.flush().await?;
+                            if let Some(m) = meter.as_ref() {
+                                m.upload(prefix.len());
+                            }
+                        }
+                        let mut tracked = match meter.take() {
+                            Some(m) => self.stats.wrap_with_meter(upstream, m),
+                            None => upstream,
                         };
+                        let buf = self.relay_buffer_size;
                         close
-                            .run_until_cancelled(calibox_mitm::with_connection_metadata(
-                                conn_meta,
-                                calibox_mitm::handle_https_mitm(
-                                    client,
-                                    prefix,
-                                    upstream_fn,
-                                    target_host,
-                                    port,
-                                    mitm,
-                                ),
+                            .run_until_cancelled(tokio::io::copy_bidirectional_with_sizes(
+                                &mut c,
+                                &mut tracked,
+                                buf,
+                                buf,
                             ))
                             .await
                             .transpose()?;
-                        return Ok(());
+                        StageOutcome::Handled
+                    } else {
+                        StageOutcome::Continue
                     }
                 }
-                calibox_mitm::DetectedProtocol::Http if mitm.should_capture_http() => {
-                    let mitm = mitm.clone();
-                    let conn_meta = meter.capture_metadata();
-                    let target_host = decision_sniff_host.unwrap_or_else(|| flow.host.clone());
-                    let port = flow.port;
-                    let stats_wrap = self.stats.clone();
-                    let upstream_fn = move || async move {
-                        let stream =
-                            timeout(Duration::from_secs(15), node.connect(flow)).await??;
-                        Ok(stats_wrap.wrap_with_meter(stream, meter))
-                    };
-                    close
-                        .run_until_cancelled(calibox_mitm::with_connection_metadata(
-                            conn_meta,
-                            calibox_mitm::handle_http_capture(
-                                client,
-                                prefix,
-                                upstream_fn,
-                                target_host,
-                                port,
-                                mitm,
-                            ),
-                        ))
-                        .await
-                        .transpose()?;
-                    return Ok(());
+                TcpInterceptStage::MitmCapture => {
+                    let is_tunnel = flow.as_ref().is_some_and(|f| {
+                        f.host
+                            .eq_ignore_ascii_case(calibox_transport::icmp::TUNNEL_HOST)
+                    });
+                    if !is_tunnel
+                        && let Some(mitm) = self.mitm.as_ref().filter(|m| m.is_active())
+                    {
+                        let c = client.as_mut().expect("client available");
+                        if !pending_reply.ok.is_empty() {
+                            c.write_all(pending_reply.ok).await?;
+                            pending_reply = calibox_transport::TcpReply::default();
+                        }
+                        peek_protocol_prefix(c, &mut prefix).await?;
+                        let detected = calibox_mitm::detect_protocol(&prefix);
+                        let mut handled = false;
+                        match &detected {
+                            calibox_mitm::DetectedProtocol::Tls { sni, .. } => {
+                                let target_host = sni
+                                    .clone()
+                                    .filter(|s| !s.is_empty())
+                                    .or_else(|| decision_sniff_host.clone())
+                                    .unwrap_or_else(|| {
+                                        flow.as_ref().expect("flow available").host.clone()
+                                    });
+                                if mitm.should_intercept(&target_host) {
+                                    let c = client.take().expect("client available");
+                                    let f = flow.take().expect("flow available");
+                                    let n = node.take().expect("node available");
+                                    let m = meter.take();
+                                    let mitm = mitm.clone();
+                                    let conn_meta = m
+                                        .as_ref()
+                                        .map(|m| m.capture_metadata())
+                                        .unwrap_or_else(|| json!({}));
+                                    let port = f.port;
+                                    let stats_wrap = self.stats.clone();
+                                    let upstream_fn = move || async move {
+                                        let stream =
+                                            timeout(Duration::from_secs(15), n.connect(f)).await??;
+                                        Ok(match m {
+                                            Some(m) => stats_wrap.wrap_with_meter(stream, m),
+                                            None => stream,
+                                        })
+                                    };
+                                    close
+                                        .run_until_cancelled(
+                                            calibox_mitm::with_connection_metadata(
+                                                conn_meta,
+                                                calibox_mitm::handle_https_mitm(
+                                                    c,
+                                                    std::mem::take(&mut prefix),
+                                                    upstream_fn,
+                                                    target_host,
+                                                    port,
+                                                    mitm,
+                                                ),
+                                            ),
+                                        )
+                                        .await
+                                        .transpose()?;
+                                    handled = true;
+                                }
+                            }
+                            calibox_mitm::DetectedProtocol::Http if mitm.should_capture_http() => {
+                                let c = client.take().expect("client available");
+                                let f = flow.take().expect("flow available");
+                                let n = node.take().expect("node available");
+                                let m = meter.take();
+                                let mitm = mitm.clone();
+                                let conn_meta = m
+                                    .as_ref()
+                                    .map(|m| m.capture_metadata())
+                                    .unwrap_or_else(|| json!({}));
+                                let target_host = decision_sniff_host
+                                    .take()
+                                    .unwrap_or_else(|| f.host.clone());
+                                let port = f.port;
+                                let stats_wrap = self.stats.clone();
+                                let upstream_fn = move || async move {
+                                    let stream =
+                                        timeout(Duration::from_secs(15), n.connect(f)).await??;
+                                    Ok(match m {
+                                        Some(m) => stats_wrap.wrap_with_meter(stream, m),
+                                        None => stream,
+                                    })
+                                };
+                                close
+                                    .run_until_cancelled(calibox_mitm::with_connection_metadata(
+                                        conn_meta,
+                                        calibox_mitm::handle_http_capture(
+                                            c,
+                                            std::mem::take(&mut prefix),
+                                            upstream_fn,
+                                            target_host,
+                                            port,
+                                            mitm,
+                                        ),
+                                    ))
+                                    .await
+                                    .transpose()?;
+                                handled = true;
+                            }
+                            _ => {}
+                        }
+                        if handled {
+                            StageOutcome::Handled
+                        } else if mitm.capture().is_enabled() {
+                            let c = client.take().expect("client available");
+                            let f = flow.take().expect("flow available");
+                            let n = node.take().expect("node available");
+                            let m = meter.take();
+                            let mitm = mitm.clone();
+                            let target_host = decision_sniff_host
+                                .take()
+                                .unwrap_or_else(|| f.host.clone());
+                            let port = f.port;
+                            let Some(connect_res) = close
+                                .run_until_cancelled(timeout(Duration::from_secs(15), n.connect(f)))
+                                .await
+                            else {
+                                return Ok(());
+                            };
+                            let stream = connect_res??;
+                            let conn_meta = m
+                                .as_ref()
+                                .map(|m| m.capture_metadata())
+                                .unwrap_or_else(|| json!({}));
+                            let upstream = match m {
+                                Some(m) => self.stats.wrap_with_meter(stream, m),
+                                None => stream,
+                            };
+                            close
+                                .run_until_cancelled(calibox_mitm::with_connection_metadata(
+                                    conn_meta,
+                                    calibox_mitm::handle_passthrough_capture(
+                                        c,
+                                        std::mem::take(&mut prefix),
+                                        upstream,
+                                        detected,
+                                        target_host,
+                                        port,
+                                        mitm,
+                                    ),
+                                ))
+                                .await
+                                .transpose()?;
+                            StageOutcome::Handled
+                        } else {
+                            StageOutcome::Continue
+                        }
+                    } else {
+                        StageOutcome::Continue
+                    }
                 }
-                _ => {}
-            }
-            if mitm.capture().is_enabled() {
-                let mitm = mitm.clone();
-                let target_host = decision_sniff_host.unwrap_or_else(|| flow.host.clone());
-                let port = flow.port;
-                let Some(connect_res) = close
-                    .run_until_cancelled(timeout(Duration::from_secs(15), node.connect(flow)))
-                    .await
-                else {
-                    return Ok(());
-                };
-                let stream = connect_res??;
-                let conn_meta = meter.capture_metadata();
-                let upstream = self.stats.wrap_with_meter(stream, meter);
-                close
-                    .run_until_cancelled(calibox_mitm::with_connection_metadata(
-                        conn_meta,
-                        calibox_mitm::handle_passthrough_capture(
-                            client,
-                            prefix,
-                            upstream,
-                            detected,
-                            target_host,
-                            port,
-                            mitm,
-                        ),
-                    ))
-                    .await
-                    .transpose()?;
+            };
+            if outcome == StageOutcome::Handled {
                 return Ok(());
             }
         }
 
-        // Fast path 1: outbound directly takes ownership of the kernel TcpStream (e.g. dirtls).
-        let maybe_client = close
-            .run_until_cancelled(node.relay_direct_tcp(
-                client,
-                flow.clone(),
-                &prefix,
-                pending_reply,
-                Some(&meter),
-            ))
-            .await;
-        let Some(res) = maybe_client else {
-            return Ok(());
-        };
-        let Some(mut client) = res? else {
-            return Ok(());
-        };
-
-        // Fast path 2: DIRECT outbound — bidirectional Linux splice(2) between raw TcpStreams.
-        let Some(connect_res) = close
-            .run_until_cancelled(timeout(Duration::from_secs(15), node.connect(flow)))
-            .await
-        else {
-            return Ok(());
-        };
-        let mut upstream = match connect_res {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(error)) => {
-                if !pending_reply.err.is_empty() {
-                    let _ = client.write_all(pending_reply.err).await;
+        let mut upstream: Option<Stream> = None;
+        for stage in pipe.tcp_transport {
+            let outcome = match stage {
+                TcpTransportStage::DirectRelay => {
+                    // Fast path 1: outbound directly takes ownership of the kernel TcpStream (e.g. dirtls).
+                    let c = client.take().expect("client available");
+                    let f = flow.as_ref().expect("flow available").clone();
+                    let n = node.as_ref().expect("node available");
+                    let splice_meter = meter
+                        .as_ref()
+                        .map(|m| m as &dyn calibox_transport::splice::Meter);
+                    let maybe_client = close
+                        .run_until_cancelled(n.relay_direct_tcp(
+                            c,
+                            f,
+                            &prefix,
+                            pending_reply,
+                            splice_meter,
+                        ))
+                        .await;
+                    let Some(res) = maybe_client else {
+                        return Ok(());
+                    };
+                    match res? {
+                        Some(c) => {
+                            client = Some(c);
+                            StageOutcome::Continue
+                        }
+                        None => StageOutcome::Handled,
+                    }
                 }
-                return Err(error);
-            }
-            Err(error) => {
-                if !pending_reply.err.is_empty() {
-                    let _ = client.write_all(pending_reply.err).await;
+                TcpTransportStage::DirectSplice => {
+                    // Fast path 2: DIRECT outbound — bidirectional Linux splice(2) between raw TcpStreams.
+                    let c = client.as_mut().expect("client available");
+                    let up = if let Some(up) = upstream.as_mut() {
+                        up
+                    } else {
+                        let f = flow.take().expect("flow available");
+                        let n = node.take().expect("node available");
+                        let Some(connect_res) = close
+                            .run_until_cancelled(timeout(Duration::from_secs(15), n.connect(f)))
+                            .await
+                        else {
+                            return Ok(());
+                        };
+                        let mut connected = match connect_res {
+                            Ok(Ok(stream)) => stream,
+                            Ok(Err(error)) => {
+                                if !pending_reply.err.is_empty() {
+                                    let _ = c.write_all(pending_reply.err).await;
+                                }
+                                return Err(error);
+                            }
+                            Err(error) => {
+                                if !pending_reply.err.is_empty() {
+                                    let _ = c.write_all(pending_reply.err).await;
+                                }
+                                return Err(error.into());
+                            }
+                        };
+                        if !pending_reply.ok.is_empty() {
+                            c.write_all(pending_reply.ok).await?;
+                            pending_reply = calibox_transport::TcpReply::default();
+                        }
+                        if !prefix.is_empty() {
+                            connected.write_all(&prefix).await?;
+                            connected.flush().await?;
+                            if let Some(m) = meter.as_ref() {
+                                m.upload(prefix.len());
+                            }
+                            prefix.clear();
+                        }
+                        upstream.insert(connected)
+                    };
+                    if is_direct
+                        && let Some(raw_up) = ((*up).as_mut() as &mut dyn std::any::Any)
+                            .downcast_mut::<tokio::net::TcpStream>()
+                        && let Ok(up_pipe) =
+                            calibox_transport::splice::Pipe::with_capacity(self.splice_pipe_size)
+                        && let Ok(down_pipe) =
+                            calibox_transport::splice::Pipe::with_capacity(self.splice_pipe_size)
+                    {
+                        tracing::debug!("client DIRECT TCP splice");
+                        let c_ref: &tokio::net::TcpStream = &*c;
+                        let up_ref: &tokio::net::TcpStream = &*raw_up;
+                        match meter.as_ref() {
+                            Some(m) => {
+                                close
+                                    .run_until_cancelled(async {
+                                        tokio::try_join!(
+                                            up_pipe.copy(c_ref, up_ref, |n| m.upload(n)),
+                                            down_pipe.copy(up_ref, c_ref, |n| m.download(n))
+                                        )
+                                    })
+                                    .await
+                                    .transpose()?;
+                            }
+                            None => {
+                                close
+                                    .run_until_cancelled(async {
+                                        tokio::try_join!(
+                                            up_pipe.copy(c_ref, up_ref, |_| {}),
+                                            down_pipe.copy(up_ref, c_ref, |_| {})
+                                        )
+                                    })
+                                    .await
+                                    .transpose()?;
+                            }
+                        }
+                        StageOutcome::Handled
+                    } else {
+                        StageOutcome::Continue
+                    }
                 }
-                return Err(error.into());
+                TcpTransportStage::CopyBidirectional => {
+                    // Fallback: user-space copy_bidirectional with stats meter.
+                    let mut c = client.take().expect("client available");
+                    let up = match upstream.take() {
+                        Some(up) => up,
+                        None => {
+                            let f = flow.take().expect("flow available");
+                            let n = node.take().expect("node available");
+                            let Some(connect_res) = close
+                                .run_until_cancelled(timeout(Duration::from_secs(15), n.connect(f)))
+                                .await
+                            else {
+                                return Ok(());
+                            };
+                            let mut connected = match connect_res {
+                                Ok(Ok(stream)) => stream,
+                                Ok(Err(error)) => {
+                                    if !pending_reply.err.is_empty() {
+                                        let _ = c.write_all(pending_reply.err).await;
+                                    }
+                                    return Err(error);
+                                }
+                                Err(error) => {
+                                    if !pending_reply.err.is_empty() {
+                                        let _ = c.write_all(pending_reply.err).await;
+                                    }
+                                    return Err(error.into());
+                                }
+                            };
+                            if !pending_reply.ok.is_empty() {
+                                c.write_all(pending_reply.ok).await?;
+                            }
+                            if !prefix.is_empty() {
+                                connected.write_all(&prefix).await?;
+                                connected.flush().await?;
+                                if let Some(m) = meter.as_ref() {
+                                    m.upload(prefix.len());
+                                }
+                            }
+                            connected
+                        }
+                    };
+                    let mut tracked = match meter.take() {
+                        Some(m) => self.stats.wrap_with_meter(up, m),
+                        None => up,
+                    };
+                    let buf = self.relay_buffer_size;
+                    close
+                        .run_until_cancelled(tokio::io::copy_bidirectional_with_sizes(
+                            &mut c,
+                            &mut tracked,
+                            buf,
+                            buf,
+                        ))
+                        .await
+                        .transpose()?;
+                    StageOutcome::Handled
+                }
+            };
+            if outcome == StageOutcome::Handled {
+                return Ok(());
             }
-        };
-        if !pending_reply.ok.is_empty() {
-            client.write_all(pending_reply.ok).await?;
         }
-        if !prefix.is_empty() {
-            upstream.write_all(&prefix).await?;
-            upstream.flush().await?;
-            meter.upload(prefix.len());
-        }
-        if is_direct
-            && let Some(raw_up) = (upstream.as_mut() as &mut dyn std::any::Any)
-                .downcast_mut::<tokio::net::TcpStream>()
-            && let Ok(up) = calibox_transport::splice::Pipe::with_capacity(self.splice_pipe_size)
-            && let Ok(down) = calibox_transport::splice::Pipe::with_capacity(self.splice_pipe_size)
-        {
-            tracing::debug!("client DIRECT TCP splice");
-            close
-                .run_until_cancelled(async {
-                    tokio::try_join!(
-                        up.copy(&client, raw_up, |n| meter.upload(n)),
-                        down.copy(raw_up, &client, |n| meter.download(n))
-                    )
-                })
-                .await
-                .transpose()?;
-            return Ok(());
-        }
-
-        // Fallback: user-space copy_bidirectional with stats meter.
-        let mut tracked = self.stats.wrap_with_meter(upstream, meter);
-        let buf = self.relay_buffer_size;
-        close
-            .run_until_cancelled(tokio::io::copy_bidirectional_with_sizes(
-                &mut client,
-                &mut tracked,
-                buf,
-                buf,
-            ))
-            .await
-            .transpose()?;
         Ok(())
     }
     async fn associate(&self, flow: Flow) -> Result<Option<calibox_transport::udp::Association>> {
@@ -2848,7 +3274,15 @@ impl Control for Engine {
     fn proxies(&self) -> Value {
         let mut result = self.public_nodes.clone();
         for (name, all, now) in self.groups.snapshot() {
-            result[name] = json!({"name":name,"type":"Selector","all":all,"now":now,"history":[]});
+            let behavior = self.groups.switch_behavior(name).unwrap_or_default().as_str();
+            result[name] = json!({
+                "name": name,
+                "type": "Selector",
+                "all": all,
+                "now": now,
+                "switch-behavior": behavior,
+                "history": []
+            });
         }
         for (name, proxy) in result.as_object_mut().unwrap() {
             let history = self.history.get(name);
@@ -2903,8 +3337,26 @@ impl Control for Engine {
         self.dialers.snapshot(name)
     }
     fn set_dialer(&self, name: &str, choice: Option<&str>) -> Result<(), ControlError> {
-        let _guard = self.selection_guard()?;
-        self.dialers.change(name, choice)
+        let _guard = if self.runtime.is_some() {
+            Some(self.selection_guard()?)
+        } else if self.stats.retired.is_cancelled() {
+            return Err(ControlError::Invalid);
+        } else {
+            None
+        };
+        let prev_entry_id = self.dialers.entry_id(name);
+        self.dialers.change(name, choice)?;
+        let mut evicted = self.switches.on_switch(
+            None,
+            calibox_group::SwitchBehavior::ResetConn,
+            &self.groups,
+            &self.dialers,
+        );
+        if self.dialers.entry_id(name) != prev_entry_id {
+            evicted.insert(name.to_owned());
+        }
+        self.evict_icmp_tunnels(&evicted);
+        Ok(())
     }
     fn select(&self, group: &str, name: &str) -> Result<(), ControlError> {
         if !self.groups.snapshot().iter().any(|(key, _, _)| *key == group) {
@@ -2916,8 +3368,28 @@ impl Control for Engine {
         if !self.groups.has_member(group, name) {
             return Err(ControlError::Invalid);
         }
-        let _guard = self.selection_guard()?;
-        self.dialers.select(&self.groups, group, name)
+        let _guard = if self.runtime.is_some() {
+            Some(self.selection_guard()?)
+        } else if self.stats.retired.is_cancelled() {
+            return Err(ControlError::Invalid);
+        } else {
+            None
+        };
+        let prev_leaf = self.groups.resolve(group).ok();
+        self.dialers.select(&self.groups, group, name)?;
+        let behavior = self.groups.switch_behavior(group).unwrap_or_default();
+        if behavior != calibox_group::SwitchBehavior::KeepConn {
+            let mut evicted =
+                self.switches
+                    .on_switch(Some(group), behavior, &self.groups, &self.dialers);
+            if let Some(prev) = prev_leaf
+                && self.groups.resolve(group).ok().as_deref() != Some(prev.as_str())
+            {
+                evicted.insert(prev);
+            }
+            self.evict_icmp_tunnels(&evicted);
+        }
+        Ok(())
     }
     fn flush_fakeip(&self) -> Result<(), ControlError> {
         self.dns
@@ -3183,6 +3655,7 @@ impl Control for Engine {
         if let Some(enabled) = next_capture {
             mitm.capture().set_enabled(enabled);
         }
+        self.pipeline.set_mitm_active(mitm.is_active());
         serde_json::to_value(mitm.status()).map_err(|_| ControlError::Internal)
     }
     fn capture_requests(
@@ -4151,3 +4624,621 @@ route:
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod switch_behavior_tests {
+    use super::*;
+    use crate::platform::Native;
+    use calibox_inbound::Listener;
+    use std::net::SocketAddr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream, UdpSocket};
+
+    async fn free_port() -> Result<u16> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        Ok(listener.local_addr()?.port())
+    }
+
+    async fn wait_tcp_ready(port: u16) -> Result<()> {
+        timeout(Duration::from_secs(3), async {
+            while TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)))
+                .await
+                .is_err()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn spawn_socks5_node(
+        dir: &std::path::Path,
+        upstream: Option<(&str, u16)>,
+    ) -> Result<(u16, Arc<Engine>, tokio::task::JoinHandle<Result<()>>)> {
+        let port = free_port().await?;
+        let (outbounds_yaml, match_target) = match upstream {
+            Some((host, up_port)) => (
+                format!(
+                    "outbounds:\n  - name: up\n    type: socks5\n    server: {host}\n    port: {up_port}\n"
+                ),
+                "up",
+            ),
+            None => (String::new(), "DIRECT"),
+        };
+        let yaml = format!(
+            r#"config:
+  data-dir: '{}'
+stats:
+  connections: true
+inbounds:
+  - name: s5-in
+    type: socks5
+    listen: '127.0.0.1:{port}'
+{outbounds_yaml}dns:
+  enable: false
+route:
+  - MATCH,{match_target}
+"#,
+            dir.display()
+        );
+        let cfg = Config::parse(&dir.join(format!("node-{port}.yaml")), &yaml)?;
+        let engine = Arc::new(Engine::build(&cfg, Arc::new(Native), false, None)?);
+        let svc = Listener::new(&cfg.inbounds[0])?.start(engine.clone()).await?;
+        let task = tokio::spawn(svc);
+        wait_tcp_ready(port).await?;
+        Ok((port, engine, task))
+    }
+
+    fn test_flow(host: &str, port: u16) -> Flow {
+        Flow {
+            user: None,
+            inbound: "client-in".into(),
+            source: "127.0.0.1:40000".parse().unwrap(),
+            host: host.into(),
+            port,
+        }
+    }
+
+    #[tokio::test]
+    async fn proxies_snapshot_exposes_switch_behavior_and_defaults_to_reset_conn() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let yaml = format!(
+            r#"config:
+  data-dir: '{}'
+inbounds:
+  - name: client-in
+    type: socks5
+    listen: '127.0.0.1:1080'
+outbounds:
+  - name: node-a
+    type: socks5
+    server: 127.0.0.1
+    port: 11080
+  - name: node-b
+    type: socks5
+    server: 127.0.0.1
+    port: 11081
+groups:
+  - name: default-group
+    type: select
+    proxies: [node-a, node-b]
+  - name: keep-group
+    type: select
+    switch-behavior: keep-conn
+    proxies: [node-a, node-b]
+  - name: trans-group
+    type: select
+    switch-behaviour: trans-conn
+    proxies: [node-a, node-b]
+  - name: transit-dialers
+    type: dialer
+    enable-hidden: false
+    switch-behavior: trans-conn
+    proxies: [DIRECT, node-a]
+dns:
+  enable: false
+route:
+  - MATCH,default-group
+"#,
+            dir.path().display()
+        );
+        let cfg = Config::parse(&dir.path().join("cfg.yaml"), &yaml)?;
+        let engine = Engine::build(&cfg, Arc::new(Native), false, None)?;
+        let raw = Control::proxies(&engine);
+        assert_eq!(raw["default-group"]["switch-behavior"], "reset-conn");
+        assert_eq!(raw["keep-group"]["switch-behavior"], "keep-conn");
+        assert_eq!(raw["trans-group"]["switch-behavior"], "trans-conn");
+        assert_eq!(raw["transit-dialers"]["switch-behavior"], "trans-conn");
+        assert_eq!(raw["GLOBAL"]["switch-behavior"], "reset-conn");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reset_conn_cancels_active_and_inflight_tcp_and_udp_even_without_connection_stats()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dir_a = tempfile::tempdir()?;
+        let dir_b = tempfile::tempdir()?;
+        let (port_a, _eng_a, _task_a) = spawn_socks5_node(dir_a.path(), None).await?;
+        let (port_b, _eng_b, _task_b) = spawn_socks5_node(dir_b.path(), None).await?;
+
+        // Slow blackhole listener that accepts TCP but never responds to SOCKS5 greeting.
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let slow_port = slow_listener.local_addr()?.port();
+        let _slow_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = slow_listener.accept().await {
+                held.push(sock);
+            }
+        });
+
+        // TCP echo + hold server.
+        let tcp_srv = TcpListener::bind("127.0.0.1:0").await?;
+        let tcp_port = tcp_srv.local_addr()?.port();
+        let _tcp_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = tcp_srv.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 || sock.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        // UDP echo server.
+        let udp_srv = UdpSocket::bind("127.0.0.1:0").await?;
+        let udp_port = udp_srv.local_addr()?.port();
+        let _udp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            while let Ok((n, peer)) = udp_srv.recv_from(&mut buf).await {
+                let _ = udp_srv.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        let client_port = free_port().await?;
+        let yaml = format!(
+            r#"config:
+  data-dir: '{}'
+stats:
+  persist: false
+  users: false
+  connections: false
+  apps: false
+inbounds:
+  - name: client-in
+    type: socks5
+    listen: '127.0.0.1:{client_port}'
+outbounds:
+  - name: node-a
+    type: socks5
+    server: 127.0.0.1
+    port: {port_a}
+  - name: node-b
+    type: socks5
+    server: 127.0.0.1
+    port: {port_b}
+  - name: node-slow
+    type: socks5
+    server: 127.0.0.1
+    port: {slow_port}
+groups:
+  - name: sub-1
+    type: select
+    proxies: [node-a, node-b]
+  - name: sub-2
+    type: select
+    proxies: [node-a, node-b]
+  - name: reset-group
+    type: select
+    proxies: [sub-1, sub-2, node-b, node-slow]
+dns:
+  enable: false
+route:
+  - MATCH,reset-group
+"#,
+            dir.path().display()
+        );
+        let cfg = Config::parse(&dir.path().join("client.yaml"), &yaml)?;
+        let engine = Arc::new(Engine::build(&cfg, Arc::new(Native), false, None)?);
+
+        // 1. Open active TCP (both Handler::connect and Handler::open_tcp) and active UDP.
+        let mut conn_stream = Handler::connect(&*engine, test_flow("127.0.0.1", tcp_port)).await?;
+        conn_stream.write_all(b"ping").await?;
+        let mut pong = [0u8; 4];
+        conn_stream.read_exact(&mut pong).await?;
+        assert_eq!(&pong, b"ping");
+
+        let (mut open_stream, open_close) =
+            Handler::open_tcp(&*engine, test_flow("127.0.0.1", tcp_port)).await?;
+        open_stream.write_all(b"hello").await?;
+        let mut echo5 = [0u8; 5];
+        open_stream.read_exact(&mut echo5).await?;
+        assert_eq!(&echo5, b"hello");
+
+        let mut udp_assoc = Handler::associate(&*engine, test_flow("127.0.0.1", udp_port))
+            .await?
+            .expect("UDP association");
+        udp_assoc.send(b"u1".to_vec()).await?;
+        assert_eq!(udp_assoc.recv().await?, b"u1");
+
+        // 2. Switching reset-group from sub-1 -> sub-2 leaves effective leaf (`node-a`) unchanged:
+        //    existing TCP and UDP flows must NOT be killed!
+        Control::select(&*engine, "reset-group", "sub-2").unwrap();
+        assert!(!open_close.is_cancelled());
+        conn_stream.write_all(b"ok!!").await?;
+        conn_stream.read_exact(&mut pong).await?;
+        assert_eq!(&pong, b"ok!!");
+        udp_assoc.send(b"u2".to_vec()).await?;
+        assert_eq!(udp_assoc.recv().await?, b"u2");
+
+        // 3. Switching reset-group to node-b changes effective leaf -> immediately cancels all three!
+        let blocked_read = tokio::spawn(async move {
+            let mut buf = [0u8; 16];
+            conn_stream.read(&mut buf).await
+        });
+        let blocked_udp = tokio::spawn(async move { udp_assoc.recv().await });
+        tokio::task::yield_now().await;
+
+        Control::select(&*engine, "reset-group", "node-b").unwrap();
+        assert!(open_close.is_cancelled());
+        let tcp_res = timeout(Duration::from_secs(1), blocked_read).await??;
+        assert!(tcp_res.is_err(), "Handler::connect stream must abort on reset-conn");
+        let udp_res = timeout(Duration::from_secs(1), blocked_udp).await??;
+        assert!(udp_res.is_err(), "UDP association must abort on reset-conn");
+
+        // 4. In-flight slow handshake is also cancelled immediately on switch.
+        Control::select(&*engine, "reset-group", "node-slow").unwrap();
+        let eng_clone = engine.clone();
+        let inflight = tokio::spawn(async move {
+            Handler::open_tcp(&*eng_clone, test_flow("127.0.0.1", tcp_port)).await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        Control::select(&*engine, "reset-group", "node-b").unwrap();
+        let inflight_res = timeout(Duration::from_millis(500), inflight).await??;
+        assert!(inflight_res.is_err(), "in-flight slow handshake must abort immediately");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn keep_conn_preserves_existing_tcp_and_udp_while_routing_new_flows_to_new_node()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dir_a = tempfile::tempdir()?;
+        let dir_b = tempfile::tempdir()?;
+        let (port_a, eng_a, _task_a) = spawn_socks5_node(dir_a.path(), None).await?;
+        let (port_b, eng_b, _task_b) = spawn_socks5_node(dir_b.path(), None).await?;
+
+        let tcp_srv = TcpListener::bind("127.0.0.1:0").await?;
+        let tcp_port = tcp_srv.local_addr()?.port();
+        let _tcp_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = tcp_srv.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 || sock.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let udp_srv = UdpSocket::bind("127.0.0.1:0").await?;
+        let udp_port = udp_srv.local_addr()?.port();
+        let _udp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            while let Ok((n, peer)) = udp_srv.recv_from(&mut buf).await {
+                let _ = udp_srv.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        let client_port = free_port().await?;
+        let yaml = format!(
+            r#"config:
+  data-dir: '{}'
+inbounds:
+  - name: client-in
+    type: socks5
+    listen: '127.0.0.1:{client_port}'
+outbounds:
+  - name: node-a
+    type: socks5
+    server: 127.0.0.1
+    port: {port_a}
+  - name: node-b
+    type: socks5
+    server: 127.0.0.1
+    port: {port_b}
+groups:
+  - name: keep-group
+    type: select
+    switch-behavior: keep-conn
+    proxies: [node-a, node-b]
+dns:
+  enable: false
+route:
+  - MATCH,keep-group
+"#,
+            dir.path().display()
+        );
+        let cfg = Config::parse(&dir.path().join("client.yaml"), &yaml)?;
+        let engine = Arc::new(Engine::build(&cfg, Arc::new(Native), false, None)?);
+
+        let (mut tcp_old, tcp_close) =
+            Handler::open_tcp(&*engine, test_flow("127.0.0.1", tcp_port)).await?;
+        let mut udp_old = Handler::associate(&*engine, test_flow("127.0.0.1", udp_port))
+            .await?
+            .unwrap();
+        tcp_old.write_all(b"first").await?;
+        let mut buf5 = [0u8; 5];
+        tcp_old.read_exact(&mut buf5).await?;
+        assert_eq!(&buf5, b"first");
+        udp_old.send(b"udp-1".to_vec()).await?;
+        assert_eq!(udp_old.recv().await?, b"udp-1");
+
+        let b_conns_before = Control::connections(&*eng_b)["connections"]
+            .as_array()
+            .unwrap()
+            .len();
+        assert_eq!(b_conns_before, 0);
+
+        // Switch keep-group to node-b: old TCP and old UDP stay alive on node-a!
+        Control::select(&*engine, "keep-group", "node-b").unwrap();
+        assert!(!tcp_close.is_cancelled());
+        tcp_old.write_all(b"still").await?;
+        tcp_old.read_exact(&mut buf5).await?;
+        assert_eq!(&buf5, b"still");
+        udp_old.send(b"udp-2".to_vec()).await?;
+        assert_eq!(udp_old.recv().await?, b"udp-2");
+        assert!(
+            !Control::connections(&*eng_a)["connections"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            Control::connections(&*eng_b)["connections"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // New flow after switch uses node-b!
+        let mut tcp_new = Handler::connect(&*engine, test_flow("127.0.0.1", tcp_port)).await?;
+        tcp_new.write_all(b"fresh").await?;
+        tcp_new.read_exact(&mut buf5).await?;
+        assert_eq!(&buf5, b"fresh");
+        assert_eq!(
+            Control::connections(&*eng_b)["connections"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn trans_conn_resets_tcp_and_hot_migrates_udp_with_drain_and_dialer_hop_switch()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dir_a = tempfile::tempdir()?;
+        let dir_b = tempfile::tempdir()?;
+        let dir_c = tempfile::tempdir()?;
+        let dir_hop1 = tempfile::tempdir()?;
+        let dir_hop2 = tempfile::tempdir()?;
+
+        let (port_a, _eng_a, _task_a) = spawn_socks5_node(dir_a.path(), None).await?;
+        let (port_b, _eng_b, _task_b) = spawn_socks5_node(dir_b.path(), None).await?;
+        let (port_c, _eng_c, _task_c) = spawn_socks5_node(dir_c.path(), None).await?;
+        let (port_hop1, eng_hop1, _task_hop1) =
+            spawn_socks5_node(dir_hop1.path(), Some(("127.0.0.1", port_c))).await?;
+        let (port_hop2, eng_hop2, _task_hop2) =
+            spawn_socks5_node(dir_hop2.path(), Some(("127.0.0.1", port_c))).await?;
+
+        let tcp_srv = TcpListener::bind("127.0.0.1:0").await?;
+        let tcp_port = tcp_srv.local_addr()?.port();
+        let _tcp_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = tcp_srv.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 || sock.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        // Controlled UDP server so we can inspect exit NAT source ports and inject a late packet
+        // on the old exit socket during the 1.5s drain window!
+        let udp_srv = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+        let udp_port = udp_srv.local_addr()?.port();
+
+        let client_port = free_port().await?;
+        let yaml = format!(
+            r#"config:
+  data-dir: '{}'
+stats:
+  connections: true
+inbounds:
+  - name: client-in
+    type: socks5
+    listen: '127.0.0.1:{client_port}'
+outbounds:
+  - name: node-a
+    type: socks5
+    server: 127.0.0.1
+    port: {port_a}
+  - name: node-b
+    type: socks5
+    server: 127.0.0.1
+    port: {port_b}
+  - name: hop-1
+    type: socks5
+    server: 127.0.0.1
+    port: {port_hop1}
+  - name: hop-2
+    type: socks5
+    server: 127.0.0.1
+    port: {port_hop2}
+  - name: exit-via-dialer
+    type: socks5
+    server: 127.0.0.1
+    port: {port_c}
+    dialer-proxy: transit-dialers
+groups:
+  - name: transit-dialers
+    type: dialer
+    enable-hidden: false
+    switch-behavior: trans-conn
+    proxies: [hop-1, hop-2]
+  - name: trans-group
+    type: select
+    switch-behavior: trans-conn
+    proxies: [node-a, node-b]
+  - name: dialer-route
+    type: select
+    switch-behavior: trans-conn
+    proxies: [exit-via-dialer, node-b]
+dns:
+  enable: false
+route:
+  - DOMAIN-KEYWORD,dialer,dialer-route
+  - MATCH,trans-group
+"#,
+            dir.path().display()
+        );
+        let cfg = Config::parse(&dir.path().join("client.yaml"), &yaml)?;
+        let engine = Arc::new(Engine::build(&cfg, Arc::new(Native), false, None)?);
+
+        // 1. Open active TCP + active UDP on `trans-group` (initially `node-a`).
+        let (_tcp_stream, tcp_close) =
+            Handler::open_tcp(&*engine, test_flow("127.0.0.1", tcp_port)).await?;
+        let mut udp_assoc = Handler::associate(&*engine, test_flow("127.0.0.1", udp_port))
+            .await?
+            .unwrap();
+
+        udp_assoc.send(b"before-switch".to_vec()).await?;
+        let mut srv_buf = [0u8; 256];
+        let (n1, peer_a) = timeout(Duration::from_secs(2), udp_srv.recv_from(&mut srv_buf)).await??;
+        assert_eq!(&srv_buf[..n1], b"before-switch");
+        udp_srv.send_to(b"reply-from-a", peer_a).await?;
+        assert_eq!(
+            timeout(Duration::from_secs(2), udp_assoc.recv()).await??,
+            b"reply-from-a"
+        );
+
+        // Verify live `/connections` shows `chains == ["node-a", "trans-group"]` for the UDP flow.
+        let conns_before = Control::connections(&*engine);
+        let udp_conn_before = conns_before["connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["metadata"]["network"] == "udp")
+            .expect("tracked UDP connection");
+        let udp_conn_id = udp_conn_before["id"].as_str().unwrap().to_owned();
+        assert_eq!(udp_conn_before["chains"], json!(["node-a", "trans-group"]));
+
+        // 2. Switch `trans-group` -> `node-b`:
+        //    - TCP must be cancelled immediately (fallback to reset-conn).
+        //    - UDP must seamlessly hot-migrate to `node-b`, update `chains` in-place, AND still
+        //      drain any in-flight late packet arriving on `peer_a` during the 1.5s drain window!
+        Control::select(&*engine, "trans-group", "node-b").unwrap();
+        assert!(tcp_close.is_cancelled(), "trans-conn must reset TCP immediately");
+
+        udp_assoc.send(b"after-switch".to_vec()).await?;
+        let (n2, peer_b) = timeout(Duration::from_secs(2), udp_srv.recv_from(&mut srv_buf)).await??;
+        assert_eq!(&srv_buf[..n2], b"after-switch");
+        assert_ne!(peer_a, peer_b, "post-switch UDP datagram must exit via node-b");
+
+        // Inject a late packet back to `peer_a` (old exit-a NAT binding) AND a normal reply to `peer_b`!
+        udp_srv.send_to(b"late-drain-a", peer_a).await?;
+        udp_srv.send_to(b"reply-from-b", peer_b).await?;
+
+        let r1 = timeout(Duration::from_secs(2), udp_assoc.recv()).await??;
+        let r2 = timeout(Duration::from_secs(2), udp_assoc.recv()).await??;
+        let mut received = vec![String::from_utf8(r1)?, String::from_utf8(r2)?];
+        received.sort();
+        assert_eq!(received, vec!["late-drain-a", "reply-from-b"]);
+
+        // Verify the exact same UDP connection ID now reports `chains == ["node-b", "trans-group"]`!
+        let conns_after = Control::connections(&*engine);
+        let udp_conn_after = conns_after["connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"].as_str() == Some(udp_conn_id.as_str()))
+            .expect("same UDP connection still active after hot migration");
+        assert_eq!(udp_conn_after["chains"], json!(["node-b", "trans-group"]));
+        drop(udp_assoc);
+
+        // 3. Test `type: dialer` (`enable-hidden: false`, `switch-behavior: trans-conn`) hop switch!
+        let udp_echo = UdpSocket::bind("127.0.0.1:0").await?;
+        let udp_echo_port = udp_echo.local_addr()?.port();
+        let _echo_task = tokio::spawn(async move {
+            let mut b = [0u8; 256];
+            while let Ok((n, p)) = udp_echo.recv_from(&mut b).await {
+                let _ = udp_echo.send_to(&b[..n], p).await;
+            }
+        });
+
+        // Route via `dialer-route` (`exit-via-dialer` with `dialer-proxy: transit-dialers`).
+        // Note: `127.0.0.1` doesn't match `DOMAIN-KEYWORD,dialer`, so select `exit-via-dialer` via
+        // switching `GLOBAL` / routing `127.0.0.1` or opening flow after adding a rule / using `dialer-route`.
+        Control::create_route_rule(
+            &*engine,
+            json!({"rule": format!("DST-PORT,{udp_echo_port},dialer-route")}),
+        )
+        .unwrap();
+
+        let mut dialer_udp = Handler::associate(&*engine, test_flow("127.0.0.1", udp_echo_port))
+            .await?
+            .unwrap();
+        dialer_udp.send(b"via-hop-1".to_vec()).await?;
+        assert_eq!(
+            timeout(Duration::from_secs(2), dialer_udp.recv()).await??,
+            b"via-hop-1"
+        );
+        assert!(
+            !Control::connections(&*eng_hop1)["connections"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "initial dialer hop-1 should carry the tunnel"
+        );
+        assert!(
+            Control::connections(&*eng_hop2)["connections"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Switch `transit-dialers` from `hop-1` to `hop-2`!
+        Control::select(&*engine, "transit-dialers", "hop-2").unwrap();
+
+        dialer_udp.send(b"via-hop-2".to_vec()).await?;
+        assert_eq!(
+            timeout(Duration::from_secs(2), dialer_udp.recv()).await??,
+            b"via-hop-2"
+        );
+        assert!(
+            !Control::connections(&*eng_hop2)["connections"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "switched dialer hop-2 must carry the reconnected UDP tunnel"
+        );
+
+        Ok(())
+    }
+}
+

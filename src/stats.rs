@@ -4,23 +4,59 @@ use calibox_config::{Mode, ProcessMode, ResolvedStatsConfig};
 use calibox_route::OwnerLookup;
 use calibox_transport::udp::{Association, Datagram};
 use calibox_transport::{CancellationToken, Flow, Stream};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicPtr, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering, Ordering::Relaxed},
     },
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 #[repr(align(64))]
 #[derive(Default)]
 struct PaddedAtomicU64(AtomicU64);
+
+#[repr(align(64))]
+#[derive(Default)]
+struct TrafficShard {
+    up: AtomicU64,
+    down: AtomicU64,
+}
+
+const NUM_SHARDS: usize = 16;
+const SHARD_MASK: usize = NUM_SHARDS - 1;
+const TCP_FLUSH_BYTES: u64 = 64 * 1024;
+const TCP_FLUSH_OPS: u16 = 32;
+const UDP_FLUSH_BYTES: u64 = 32 * 1024;
+const UDP_FLUSH_OPS: u16 = 16;
+const UDP_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatsTuning {
+    pub tcp_flush_bytes: u64,
+    pub tcp_flush_ops: u16,
+    pub udp_flush_bytes: u64,
+    pub udp_flush_ops: u16,
+    pub max_buckets: usize,
+}
+
+impl Default for StatsTuning {
+    fn default() -> Self {
+        Self {
+            tcp_flush_bytes: TCP_FLUSH_BYTES,
+            tcp_flush_ops: TCP_FLUSH_OPS,
+            udp_flush_bytes: UDP_FLUSH_BYTES,
+            udp_flush_ops: UDP_FLUSH_OPS,
+            max_buckets: MAX_TRACKED_BUCKETS,
+        }
+    }
+}
 
 pub struct MeterOps {
     pub upload: fn(&MeterInner, usize),
@@ -51,6 +87,7 @@ pub struct StatsOps {
         user_name: Option<Arc<str>>,
         close: CancellationToken,
     ) -> Stream,
+    #[allow(dead_code)]
     pub wrap_udp: fn(
         stats: &Arc<Stats>,
         session: Association,
@@ -66,10 +103,15 @@ pub struct StatsOps {
 pub struct Stats {
     pub retired: CancellationToken,
     ops: AtomicPtr<StatsOps>,
+    tuning: StatsTuning,
     dirty_seq: PaddedAtomicU64,
+    dirty: AtomicBool,
+    shard_cursor: AtomicU64,
+    up_base: AtomicU64,
+    down_base: AtomicU64,
+    reset_epoch: AtomicU64,
     registry: Mutex<Registry>,
-    up: PaddedAtomicU64,
-    down: PaddedAtomicU64,
+    shards: [TrafficShard; NUM_SHARDS],
     rate: Mutex<(u64, u64)>,
 }
 
@@ -101,18 +143,18 @@ struct BucketStat {
 // Fold finished sessions once on drop. Only snapshots need to group live counters.
 #[derive(Default, Clone)]
 struct Totals {
-    inbounds: BTreeMap<String, BucketStat>,
-    outbounds: BTreeMap<String, BucketStat>,
-    apps: BTreeMap<String, BucketStat>,
-    domains: BTreeMap<String, BucketStat>,
-    users: BTreeMap<String, BucketStat>,
+    inbounds: BTreeMap<Arc<str>, BucketStat>,
+    outbounds: BTreeMap<Arc<str>, BucketStat>,
+    apps: BTreeMap<Arc<str>, BucketStat>,
+    domains: BTreeMap<Arc<str>, BucketStat>,
+    users: BTreeMap<Arc<str>, BucketStat>,
     closed_total: u64,
 }
 
 impl Totals {
     #[allow(clippy::too_many_arguments)]
     fn record_bucket(
-        map: &mut BTreeMap<String, BucketStat>,
+        map: &mut BTreeMap<Arc<str>, BucketStat>,
         raw_key: &str,
         cap: Option<usize>,
         upload: u64,
@@ -148,7 +190,7 @@ impl Totals {
             }
         } else {
             map.insert(
-                key.to_owned(),
+                Arc::from(key),
                 BucketStat {
                     upload,
                     download,
@@ -169,6 +211,7 @@ impl Totals {
         upload: u64,
         download: u64,
         active: bool,
+        max_buckets: usize,
     ) {
         if CONN {
             if !active {
@@ -184,7 +227,8 @@ impl Totals {
                 None,
                 None,
             );
-            let outbound = c.route.chains.first().map_or("DIRECT", String::as_str);
+            let chains = c.chains.read();
+            let outbound = chains.first().map_or("DIRECT", String::as_str);
             Self::record_bucket(
                 &mut self.outbounds,
                 outbound,
@@ -195,6 +239,7 @@ impl Totals {
                 None,
                 None,
             );
+            drop(chains);
 
             let raw_domain = c
                 .route
@@ -212,7 +257,7 @@ impl Totals {
             Self::record_bucket(
                 &mut self.domains,
                 domain_key,
-                Some(MAX_TRACKED_BUCKETS),
+                Some(max_buckets),
                 upload,
                 download,
                 active,
@@ -235,7 +280,7 @@ impl Totals {
             Self::record_bucket(
                 &mut self.apps,
                 app_key,
-                Some(MAX_TRACKED_BUCKETS),
+                Some(max_buckets),
                 upload,
                 download,
                 active,
@@ -250,7 +295,7 @@ impl Totals {
             Self::record_bucket(
                 &mut self.users,
                 user,
-                Some(MAX_TRACKED_BUCKETS),
+                Some(max_buckets),
                 upload,
                 download,
                 active,
@@ -267,24 +312,51 @@ impl Totals {
         download: u64,
         active: bool,
         flags: ResolvedStatsConfig,
+        max_buckets: usize,
     ) {
         match (flags.connections, flags.apps, flags.users) {
-            (true, true, true) => self.record_selective::<true, true, true>(c, upload, download, active),
-            (true, true, false) => self.record_selective::<true, true, false>(c, upload, download, active),
-            (true, false, true) => self.record_selective::<true, false, true>(c, upload, download, active),
-            (true, false, false) => self.record_selective::<true, false, false>(c, upload, download, active),
-            (false, true, true) => self.record_selective::<false, true, true>(c, upload, download, active),
-            (false, true, false) => self.record_selective::<false, true, false>(c, upload, download, active),
-            (false, false, true) => self.record_selective::<false, false, true>(c, upload, download, active),
+            (true, true, true) => {
+                self.record_selective::<true, true, true>(c, upload, download, active, max_buckets)
+            }
+            (true, true, false) => {
+                self.record_selective::<true, true, false>(c, upload, download, active, max_buckets)
+            }
+            (true, false, true) => {
+                self.record_selective::<true, false, true>(c, upload, download, active, max_buckets)
+            }
+            (true, false, false) => self.record_selective::<true, false, false>(
+                c,
+                upload,
+                download,
+                active,
+                max_buckets,
+            ),
+            (false, true, true) => {
+                self.record_selective::<false, true, true>(c, upload, download, active, max_buckets)
+            }
+            (false, true, false) => self.record_selective::<false, true, false>(
+                c,
+                upload,
+                download,
+                active,
+                max_buckets,
+            ),
+            (false, false, true) => self.record_selective::<false, false, true>(
+                c,
+                upload,
+                download,
+                active,
+                max_buckets,
+            ),
             (false, false, false) => {}
         }
     }
 }
 
-fn bucket_map_to_rows(map: &BTreeMap<String, BucketStat>) -> Vec<PersistedBucketRow> {
+fn bucket_map_to_rows(map: &BTreeMap<Arc<str>, BucketStat>) -> Vec<PersistedBucketRow> {
     map.iter()
         .map(|(k, b)| PersistedBucketRow {
-            key: k.clone(),
+            key: k.as_ref().to_owned(),
             upload: b.upload,
             download: b.download,
             connections: b.closed_connections.saturating_add(b.active_connections),
@@ -295,14 +367,14 @@ fn bucket_map_to_rows(map: &BTreeMap<String, BucketStat>) -> Vec<PersistedBucket
 }
 
 fn merge_rows_into_bucket_map(
-    map: &mut BTreeMap<String, BucketStat>,
+    map: &mut BTreeMap<Arc<str>, BucketStat>,
     rows: &[PersistedBucketRow],
     cap: Option<usize>,
 ) {
     for r in rows {
         let key = if let Some(limit) = cap
             && map.len() >= limit
-            && !map.contains_key(&r.key)
+            && !map.contains_key(r.key.as_str())
         {
             "(other)"
         } else {
@@ -320,7 +392,7 @@ fn merge_rows_into_bucket_map(
             }
         } else {
             map.insert(
-                key.to_owned(),
+                Arc::from(key),
                 BucketStat {
                     upload: r.upload,
                     download: r.download,
@@ -334,16 +406,21 @@ fn merge_rows_into_bucket_map(
     }
 }
 
-fn grouped(map: BTreeMap<String, BucketStat>) -> Value {
+fn grouped(map: BTreeMap<Arc<str>, BucketStat>) -> Value {
     Value::Object(
         map.into_iter()
-            .map(|(name, b)| (name, json!({"upload": b.upload, "download": b.download})))
+            .map(|(name, b)| {
+                (
+                    name.as_ref().to_owned(),
+                    json!({"upload": b.upload, "download": b.download}),
+                )
+            })
             .collect(),
     )
 }
 
-fn sorted_bucket_list(map: BTreeMap<String, BucketStat>, include_app_meta: bool) -> Vec<Value> {
-    let mut entries: Vec<(String, BucketStat)> = map.into_iter().collect();
+fn sorted_bucket_list(map: BTreeMap<Arc<str>, BucketStat>, include_app_meta: bool) -> Vec<Value> {
+    let mut entries: Vec<(Arc<str>, BucketStat)> = map.into_iter().collect();
     entries.sort_by(|(ka, a), (kb, b)| {
         let ta = a.upload.saturating_add(a.download);
         let tb = b.upload.saturating_add(b.download);
@@ -361,7 +438,7 @@ fn sorted_bucket_list(map: BTreeMap<String, BucketStat>, include_app_meta: bool)
             let connections = b.active_connections.saturating_add(b.closed_connections);
             if include_app_meta {
                 json!({
-                    "key": key,
+                    "key": key.as_ref(),
                     "upload": b.upload,
                     "download": b.download,
                     "connections": connections,
@@ -371,7 +448,7 @@ fn sorted_bucket_list(map: BTreeMap<String, BucketStat>, include_app_meta: bool)
                 })
             } else {
                 json!({
-                    "key": key,
+                    "key": key.as_ref(),
                     "upload": b.upload,
                     "download": b.download,
                     "connections": connections,
@@ -392,11 +469,31 @@ pub struct Decision {
     pub user_name: Option<Arc<str>>,
 }
 
+#[derive(Clone, Default)]
+pub struct ConnChainsHandle {
+    chains: Option<Arc<RwLock<Vec<String>>>>,
+    user_outbound: Option<Arc<RwLock<String>>>,
+}
+
+impl ConnChainsHandle {
+    pub fn set(&self, next: Vec<String>) {
+        if let Some(user_out) = &self.user_outbound
+            && let Some(first) = next.first()
+        {
+            *user_out.write() = first.clone();
+        }
+        if let Some(chains) = &self.chains {
+            *chains.write() = next;
+        }
+    }
+}
+
 struct Connection {
     close: CancellationToken,
     network: &'static str,
     start: String,
     flow: Flow,
+    chains: Arc<RwLock<Vec<String>>>,
     route: Decision,
     user_name: Option<Arc<str>>,
     upload: AtomicU64,
@@ -404,10 +501,17 @@ struct Connection {
 }
 
 impl Connection {
-    fn snapshot(&self, id: u64, totals: &mut Totals, flags: ResolvedStatsConfig) -> Value {
+    fn snapshot(
+        &self,
+        id: u64,
+        totals: &mut Totals,
+        flags: ResolvedStatsConfig,
+        max_buckets: usize,
+    ) -> Value {
         let upload = self.upload.load(Relaxed);
         let download = self.download.load(Relaxed);
-        totals.record_runtime(self, upload, download, true, flags);
+        totals.record_runtime(self, upload, download, true, flags, max_buckets);
+        let chains = self.chains.read().clone();
         let destination_ip = self
             .flow
             .host
@@ -430,7 +534,7 @@ impl Connection {
                 "sourcePort": self.flow.source.port().to_string(),
                 "destinationPort": self.flow.port.to_string()
             },
-            "chains": self.route.chains,
+            "chains": chains,
             "rule": self.route.rule.as_ref().map_or("", |rule| rule.kind.as_str()),
             "rulePayload": self.route.rule.as_ref().map_or("", |rule| rule.payload.as_str()),
             "upload": upload,
@@ -441,17 +545,21 @@ impl Connection {
 
 pub struct ConnSession {
     id: u64,
+    shard_idx: usize,
     connection: Arc<Connection>,
     stats: Arc<Stats>,
     account: Option<UnlimitedGuard>,
 }
 
 pub struct UserOnlySession {
+    shard_idx: usize,
     stats: Arc<Stats>,
     account: Option<UnlimitedGuard>,
     user_name: Option<Arc<str>>,
-    outbound: String,
+    outbound: Arc<RwLock<String>>,
     close: CancellationToken,
+    up_epoch: AtomicU64,
+    down_epoch: AtomicU64,
     upload: AtomicU64,
     download: AtomicU64,
 }
@@ -473,26 +581,42 @@ static METER_NOOP_OPS: MeterOps = MeterOps {
 
 fn meter_user_upload<const PERSIST: bool>(inner: &MeterInner, n: usize) {
     if let MeterInner::UserOnly(s) = inner {
-        s.stats.up.0.fetch_add(n as u64, Relaxed);
-        s.upload.fetch_add(n as u64, Relaxed);
+        s.stats.shards[s.shard_idx & SHARD_MASK]
+            .up
+            .fetch_add(n as u64, Relaxed);
+        let cur = s.stats.reset_epoch.load(Relaxed);
+        if cur != s.up_epoch.load(Relaxed) {
+            s.up_epoch.store(cur, Relaxed);
+            s.upload.store(n as u64, Relaxed);
+        } else {
+            s.upload.fetch_add(n as u64, Relaxed);
+        }
         if let Some(acc) = &s.account {
             acc.upload(n);
         }
         if PERSIST {
-            s.stats.dirty_seq.0.fetch_add(1, Relaxed);
+            s.stats.mark_dirty();
         }
     }
 }
 
 fn meter_user_download<const PERSIST: bool>(inner: &MeterInner, n: usize) {
     if let MeterInner::UserOnly(s) = inner {
-        s.stats.down.0.fetch_add(n as u64, Relaxed);
-        s.download.fetch_add(n as u64, Relaxed);
+        s.stats.shards[s.shard_idx & SHARD_MASK]
+            .down
+            .fetch_add(n as u64, Relaxed);
+        let cur = s.stats.reset_epoch.load(Relaxed);
+        if cur != s.down_epoch.load(Relaxed) {
+            s.down_epoch.store(cur, Relaxed);
+            s.download.store(n as u64, Relaxed);
+        } else {
+            s.download.fetch_add(n as u64, Relaxed);
+        }
         if let Some(acc) = &s.account {
             acc.download(n);
         }
         if PERSIST {
-            s.stats.dirty_seq.0.fetch_add(1, Relaxed);
+            s.stats.mark_dirty();
         }
     }
 }
@@ -500,52 +624,65 @@ fn meter_user_download<const PERSIST: bool>(inner: &MeterInner, n: usize) {
 fn meter_user_drop<const PERSIST: bool>(inner: &mut MeterInner) {
     if let MeterInner::UserOnly(s) = inner {
         if let Some(user) = s.user_name.as_deref().filter(|u| !u.is_empty()) {
-            let up = s.upload.load(Relaxed);
-            let down = s.download.load(Relaxed);
             let mut reg = s.stats.registry.lock();
-            Totals::record_bucket(
-                &mut reg.closed.users,
-                user,
-                Some(MAX_TRACKED_BUCKETS),
-                up,
-                down,
-                false,
-                None,
-                None,
-            );
+            let cur = s.stats.reset_epoch.load(Ordering::Acquire);
+            let up_cur = s.up_epoch.load(Relaxed) == cur;
+            let down_cur = s.down_epoch.load(Relaxed) == cur;
+            if up_cur || down_cur {
+                let up = if up_cur { s.upload.load(Relaxed) } else { 0 };
+                let down = if down_cur {
+                    s.download.load(Relaxed)
+                } else {
+                    0
+                };
+                Totals::record_bucket(
+                    &mut reg.closed.users,
+                    user,
+                    Some(s.stats.tuning.max_buckets),
+                    up,
+                    down,
+                    false,
+                    None,
+                    None,
+                );
+            }
         }
         if PERSIST {
-            s.stats.dirty_seq.0.fetch_add(1, Relaxed);
+            s.stats.mark_dirty();
         }
     }
 }
 
 fn meter_conn_upload<const USERS: bool, const PERSIST: bool>(inner: &MeterInner, n: usize) {
     if let MeterInner::Conn(s) = inner {
-        s.stats.up.0.fetch_add(n as u64, Relaxed);
-        s.connection.upload.fetch_add(n as u64, Relaxed);
+        s.stats.shards[s.shard_idx & SHARD_MASK]
+            .up
+            .fetch_add(n as u64, Relaxed);
+        s.connection.upload.fetch_add(n as u64, Ordering::Release);
         if USERS
             && let Some(acc) = &s.account
         {
             acc.upload(n);
         }
         if PERSIST {
-            s.stats.dirty_seq.0.fetch_add(1, Relaxed);
+            s.stats.mark_dirty();
         }
     }
 }
 
 fn meter_conn_download<const USERS: bool, const PERSIST: bool>(inner: &MeterInner, n: usize) {
     if let MeterInner::Conn(s) = inner {
-        s.stats.down.0.fetch_add(n as u64, Relaxed);
-        s.connection.download.fetch_add(n as u64, Relaxed);
+        s.stats.shards[s.shard_idx & SHARD_MASK]
+            .down
+            .fetch_add(n as u64, Relaxed);
+        s.connection.download.fetch_add(n as u64, Ordering::Release);
         if USERS
             && let Some(acc) = &s.account
         {
             acc.download(n);
         }
         if PERSIST {
-            s.stats.dirty_seq.0.fetch_add(1, Relaxed);
+            s.stats.mark_dirty();
         }
     }
 }
@@ -562,10 +699,11 @@ fn meter_conn_drop<const CONN: bool, const APPS: bool, const USERS: bool, const 
             c.upload.load(Relaxed),
             c.download.load(Relaxed),
             false,
+            s.stats.tuning.max_buckets,
         );
         drop(registry);
         if PERSIST {
-            s.stats.dirty_seq.0.fetch_add(1, Relaxed);
+            s.stats.mark_dirty();
         }
     }
 }
@@ -631,14 +769,18 @@ fn open_fn<const CONN: bool, const APPS: bool, const USERS: bool, const PERSIST:
                 .first()
                 .cloned()
                 .unwrap_or_else(|| "DIRECT".to_owned());
+            let epoch = stats.reset_epoch.load(Ordering::Acquire);
             return Meter {
                 ops: &UserOpsHolder::<PERSIST>::OPS,
                 inner: MeterInner::UserOnly(Box::new(UserOnlySession {
+                    shard_idx: (stats.shard_cursor.fetch_add(1, Relaxed) as usize) & SHARD_MASK,
                     stats: stats.clone(),
                     account,
                     user_name,
-                    outbound,
+                    outbound: Arc::new(RwLock::new(outbound)),
                     close,
+                    up_epoch: AtomicU64::new(epoch),
+                    down_epoch: AtomicU64::new(epoch),
                     upload: AtomicU64::new(0),
                     download: AtomicU64::new(0),
                 })),
@@ -655,11 +797,13 @@ fn open_fn<const CONN: bool, const APPS: bool, const USERS: bool, const PERSIST:
     let start = time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_default();
+    let chains = Arc::new(RwLock::new(route.chains.clone()));
     let connection = Arc::new(Connection {
         close,
         flow,
         network,
         start,
+        chains,
         route,
         user_name: if USERS { user_name } else { None },
         upload: AtomicU64::new(0),
@@ -672,6 +816,7 @@ fn open_fn<const CONN: bool, const APPS: bool, const USERS: bool, const PERSIST:
         ops: &ConnOpsHolder::<CONN, APPS, USERS, PERSIST>::OPS,
         inner: MeterInner::Conn(ConnSession {
             id,
+            shard_idx: (id as usize) & SHARD_MASK,
             connection,
             stats: stats.clone(),
             account: if USERS { account } else { None },
@@ -687,7 +832,18 @@ fn wrap_meter_tcp_fn<const CONN: bool, const APPS: bool, const USERS: bool>(
         drop(meter);
         return stream;
     }
-    Box::new(Tracked { meter, stream })
+    let tuning = meter.tuning();
+    Box::new(Tracked {
+        meter,
+        stream,
+        guard: None,
+        flush_bytes: tuning.tcp_flush_bytes,
+        flush_ops: tuning.tcp_flush_ops,
+        pending_up: 0,
+        pending_down: 0,
+        pending_up_ops: 0,
+        pending_down_ops: 0,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -704,7 +860,7 @@ fn wrap_tcp_fn<const CONN: bool, const APPS: bool, const USERS: bool, const PERS
     if !CONN && !APPS && (!USERS || (account.is_none() && user_name.is_none())) {
         if is_direct && (stream.as_ref() as &dyn std::any::Any).is::<tokio::net::TcpStream>() {
             if let Ok(raw) = (stream as Box<dyn std::any::Any + Send>).downcast::<tokio::net::TcpStream>() {
-                return Box::new(DirectPassthrough(*raw));
+                return Box::new(DirectPassthrough(*raw, None));
             }
             return Box::new(tokio::io::empty());
         }
@@ -734,7 +890,7 @@ fn wrap_udp_fn<const CONN: bool, const APPS: bool, const USERS: bool, const PERS
     if matches!(meter.inner, MeterInner::None) {
         return session;
     }
-    Box::new(MeteredUdp { session, meter })
+    Box::new(MeteredUdp::new(session, meter))
 }
 
 const fn make_stats_ops<
@@ -796,15 +952,70 @@ fn ops_ptr_for(flags: ResolvedStatsConfig) -> *mut StatsOps {
 
 impl Stats {
     pub fn with_config(flags: ResolvedStatsConfig) -> Self {
+        Self::with_config_and_tuning(flags, StatsTuning::default())
+    }
+
+    pub fn with_config_and_tuning(flags: ResolvedStatsConfig, tuning: StatsTuning) -> Self {
         Self {
             retired: CancellationToken::new(),
             ops: AtomicPtr::new(ops_ptr_for(flags)),
+            tuning,
             dirty_seq: PaddedAtomicU64::default(),
+            dirty: AtomicBool::new(false),
+            shard_cursor: AtomicU64::new(0),
+            up_base: AtomicU64::new(0),
+            down_base: AtomicU64::new(0),
+            reset_epoch: AtomicU64::new(0),
             registry: Mutex::new(Registry::default()),
-            up: PaddedAtomicU64::default(),
-            down: PaddedAtomicU64::default(),
+            shards: Default::default(),
             rate: Mutex::new((0, 0)),
         }
+    }
+
+    #[inline]
+    pub fn tuning(&self) -> StatsTuning {
+        self.tuning
+    }
+
+    #[inline]
+    fn mark_dirty(&self) {
+        // Ensure prior counter increments are globally visible before checking `dirty`
+        // (pairs with `SeqCst` store+fence in `clear_dirty_flag` to prevent StoreLoad lost wakeups).
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if !self.dirty.load(Relaxed) && !self.dirty.swap(true, Ordering::AcqRel) {
+            self.dirty_seq.0.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub fn clear_dirty_flag(&self) {
+        self.dirty.store(false, Ordering::SeqCst);
+        std::sync::atomic::fence(Ordering::SeqCst);
+    }
+
+    #[inline]
+    fn raw_total_up(&self) -> u64 {
+        self.shards
+            .iter()
+            .fold(0u64, |acc, s| acc.saturating_add(s.up.load(Relaxed)))
+    }
+
+    #[inline]
+    fn raw_total_down(&self) -> u64 {
+        self.shards
+            .iter()
+            .fold(0u64, |acc, s| acc.saturating_add(s.down.load(Relaxed)))
+    }
+
+    #[inline]
+    fn total_up(&self) -> u64 {
+        let base = self.up_base.load(Ordering::Acquire);
+        self.raw_total_up().saturating_sub(base)
+    }
+
+    #[inline]
+    fn total_down(&self) -> u64 {
+        let base = self.down_base.load(Ordering::Acquire);
+        self.raw_total_down().saturating_sub(base)
     }
 
     #[inline(always)]
@@ -821,17 +1032,48 @@ impl Stats {
     pub fn set_flags(&self, flags: ResolvedStatsConfig) {
         self.ops.store(ops_ptr_for(flags), Relaxed);
         if flags.persist {
-            self.dirty_seq.0.fetch_add(1, Relaxed);
+            self.dirty.store(true, Ordering::Release);
+            self.dirty_seq.0.fetch_add(1, Ordering::Release);
         }
     }
 
     pub fn dirty_seq(&self) -> u64 {
-        self.dirty_seq.0.load(Relaxed)
+        self.dirty_seq.0.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn replace_with_snapshot(&self, snap: &PersistedStatsSnapshot) {
+        let mut reg = self.registry.lock();
+        let raw_up = self.raw_total_up();
+        let raw_down = self.raw_total_down();
+        self.up_base.store(raw_up, Ordering::Release);
+        self.down_base.store(raw_down, Ordering::Release);
+        self.shards[0].up.fetch_add(snap.global_up, Relaxed);
+        self.shards[0].down.fetch_add(snap.global_down, Relaxed);
+        reg.closed = Totals::default();
+        reg.closed.closed_total = snap.closed_total;
+        reg.reset_at = snap.reset_at;
+        merge_rows_into_bucket_map(&mut reg.closed.inbounds, &snap.inbounds, None);
+        merge_rows_into_bucket_map(&mut reg.closed.outbounds, &snap.outbounds, None);
+        merge_rows_into_bucket_map(
+            &mut reg.closed.apps,
+            &snap.apps,
+            Some(self.tuning.max_buckets),
+        );
+        merge_rows_into_bucket_map(
+            &mut reg.closed.domains,
+            &snap.domains,
+            Some(self.tuning.max_buckets),
+        );
+        merge_rows_into_bucket_map(
+            &mut reg.closed.users,
+            &snap.users,
+            Some(self.tuning.max_buckets),
+        );
     }
 
     pub fn merge_persisted(&self, snap: &PersistedStatsSnapshot) {
-        self.up.0.fetch_add(snap.global_up, Relaxed);
-        self.down.0.fetch_add(snap.global_down, Relaxed);
+        self.shards[0].up.fetch_add(snap.global_up, Relaxed);
+        self.shards[0].down.fetch_add(snap.global_down, Relaxed);
         let mut reg = self.registry.lock();
         reg.closed.closed_total = reg.closed.closed_total.saturating_add(snap.closed_total);
         if snap.reset_at > reg.reset_at {
@@ -842,17 +1084,17 @@ impl Stats {
         merge_rows_into_bucket_map(
             &mut reg.closed.apps,
             &snap.apps,
-            Some(MAX_TRACKED_BUCKETS),
+            Some(self.tuning.max_buckets),
         );
         merge_rows_into_bucket_map(
             &mut reg.closed.domains,
             &snap.domains,
-            Some(MAX_TRACKED_BUCKETS),
+            Some(self.tuning.max_buckets),
         );
         merge_rows_into_bucket_map(
             &mut reg.closed.users,
             &snap.users,
-            Some(MAX_TRACKED_BUCKETS),
+            Some(self.tuning.max_buckets),
         );
     }
 
@@ -873,7 +1115,14 @@ impl Stats {
         for connection in active.values() {
             let upload = connection.upload.load(Relaxed);
             let download = connection.download.load(Relaxed);
-            totals.record_runtime(connection, upload, download, true, flags);
+            totals.record_runtime(
+                connection,
+                upload,
+                download,
+                true,
+                flags,
+                self.tuning.max_buckets,
+            );
         }
         let mut account_rows = Vec::with_capacity(accounts.len());
         for (name, acc) in accounts {
@@ -881,20 +1130,30 @@ impl Stats {
             if up > 0 || down > 0 {
                 account_rows.push((name.clone(), up, down));
                 if flags.users {
-                    let entry = totals.users.entry(name.clone()).or_default();
-                    if up > entry.upload {
-                        entry.upload = up;
-                    }
-                    if down > entry.download {
-                        entry.download = down;
+                    if let Some(entry) = totals.users.get_mut(name.as_str()) {
+                        if up > entry.upload {
+                            entry.upload = up;
+                        }
+                        if down > entry.download {
+                            entry.download = down;
+                        }
+                    } else {
+                        totals.users.insert(
+                            Arc::from(name.as_str()),
+                            BucketStat {
+                                upload: up,
+                                download: down,
+                                ..BucketStat::default()
+                            },
+                        );
                     }
                 }
             }
         }
         PersistedStatsSnapshot {
             closed_total: totals.closed_total.saturating_add(active_count),
-            global_up: self.up.0.load(Relaxed),
-            global_down: self.down.0.load(Relaxed),
+            global_up: self.total_up(),
+            global_down: self.total_down(),
             reset_at,
             updated_at: 0,
             inbounds: bucket_map_to_rows(&totals.inbounds),
@@ -907,7 +1166,7 @@ impl Stats {
     }
 
     pub fn tick_rate_step(&self, previous: &mut (u64, u64)) {
-        let current = (self.up.0.load(Relaxed), self.down.0.load(Relaxed));
+        let current = (self.total_up(), self.total_down());
         *self.rate.lock() = (
             current.0.saturating_sub(previous.0),
             current.1.saturating_sub(previous.1),
@@ -917,7 +1176,7 @@ impl Stats {
 
     #[allow(dead_code)]
     pub async fn sample(self: Arc<Self>) {
-        let mut previous = (self.up.0.load(Relaxed), self.down.0.load(Relaxed));
+        let mut previous = (self.total_up(), self.total_down());
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
             self.tick_rate_step(&mut previous);
@@ -929,8 +1188,8 @@ impl Stats {
         json!({
             "up": up,
             "down": down,
-            "upTotal": self.up.0.load(Relaxed),
-            "downTotal": self.down.0.load(Relaxed),
+            "upTotal": self.total_up(),
+            "downTotal": self.total_down(),
         })
     }
 
@@ -942,11 +1201,21 @@ impl Stats {
         };
         let connections: Vec<_> = active
             .into_iter()
-            .map(|(id, connection)| connection.snapshot(id, &mut totals, flags))
+            .map(|(id, connection)| {
+                connection.snapshot(id, &mut totals, flags, self.tuning.max_buckets)
+            })
             .collect();
+        let (upload_total, download_total) = if flags.connections {
+            (
+                totals.inbounds.values().map(|v| v.upload).sum::<u64>(),
+                totals.inbounds.values().map(|v| v.download).sum::<u64>(),
+            )
+        } else {
+            (self.total_up(), self.total_down())
+        };
         json!({
-            "uploadTotal": totals.inbounds.values().map(|v| v.upload).sum::<u64>(),
-            "downloadTotal": totals.inbounds.values().map(|v| v.download).sum::<u64>(),
+            "uploadTotal": upload_total,
+            "downloadTotal": download_total,
             "inbounds": grouped(totals.inbounds),
             "outbounds": grouped(totals.outbounds),
             "connections": connections
@@ -971,7 +1240,14 @@ impl Stats {
         for connection in active.values() {
             let upload = connection.upload.load(Relaxed);
             let download = connection.download.load(Relaxed);
-            totals.record_runtime(connection, upload, download, true, flags);
+            totals.record_runtime(
+                connection,
+                upload,
+                download,
+                true,
+                flags,
+                self.tuning.max_buckets,
+            );
         }
         if flags.users
             && let Some(accs) = accounts
@@ -982,24 +1258,40 @@ impl Stats {
                 if up == 0 && down == 0 && act == 0 {
                     continue;
                 }
-                let entry = totals.users.entry(name.clone()).or_default();
-                if up > entry.upload {
-                    entry.upload = up;
-                }
-                if down > entry.download {
-                    entry.download = down;
-                }
-                if act > entry.active_connections {
-                    entry.active_connections = act;
+                if let Some(entry) = totals.users.get_mut(name.as_str()) {
+                    if up > entry.upload {
+                        entry.upload = up;
+                    }
+                    if down > entry.download {
+                        entry.download = down;
+                    }
+                    if act > entry.active_connections {
+                        entry.active_connections = act;
+                    }
+                } else {
+                    totals.users.insert(
+                        Arc::from(name.as_str()),
+                        BucketStat {
+                            upload: up,
+                            download: down,
+                            active_connections: act,
+                            ..BucketStat::default()
+                        },
+                    );
                 }
             }
         }
-        let mut upload_total: u64 = totals.inbounds.values().map(|v| v.upload).sum();
-        let mut download_total: u64 = totals.inbounds.values().map(|v| v.download).sum();
-        if upload_total == 0 && download_total == 0 {
-            upload_total = self.up.0.load(Relaxed);
-            download_total = self.down.0.load(Relaxed);
-        }
+        let (upload_total, download_total) = if flags.connections {
+            let up: u64 = totals.inbounds.values().map(|v| v.upload).sum();
+            let down: u64 = totals.inbounds.values().map(|v| v.download).sum();
+            if up == 0 && down == 0 {
+                (self.total_up(), self.total_down())
+            } else {
+                (up, down)
+            }
+        } else {
+            (self.total_up(), self.total_down())
+        };
         let (up_rate, down_rate) = *self.rate.lock();
         json!({
             "config": flags,
@@ -1019,21 +1311,29 @@ impl Stats {
     }
 
     pub fn reset(&self) {
-        self.up.0.store(0, Relaxed);
-        self.down.0.store(0, Relaxed);
-        *self.rate.lock() = (0, 0);
         let mut registry = self.registry.lock();
+        let mut active_up = 0u64;
+        let mut active_down = 0u64;
+        for c in registry.active.values() {
+            active_up = active_up.saturating_add(c.upload.load(Ordering::Acquire));
+            active_down = active_down.saturating_add(c.download.load(Ordering::Acquire));
+        }
+        let raw_up = self.raw_total_up();
+        let raw_down = self.raw_total_down();
+        self.up_base
+            .store(raw_up.saturating_sub(active_up), Ordering::Release);
+        self.down_base
+            .store(raw_down.saturating_sub(active_down), Ordering::Release);
         registry.closed = Totals::default();
         registry.reset_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
-        for c in registry.active.values() {
-            self.up.0.fetch_add(c.upload.load(Relaxed), Relaxed);
-            self.down.0.fetch_add(c.download.load(Relaxed), Relaxed);
-        }
+        self.reset_epoch.fetch_add(1, Ordering::Release);
         drop(registry);
-        self.dirty_seq.0.fetch_add(1, Relaxed);
+        *self.rate.lock() = (0, 0);
+        self.dirty.store(true, Ordering::Release);
+        self.dirty_seq.0.fetch_add(1, Ordering::Release);
     }
 
     pub fn close(&self, id: Option<&str>) -> bool {
@@ -1113,6 +1413,7 @@ impl Stats {
         )
     }
 
+    #[allow(dead_code)]
     pub fn wrap_udp_for_flow(
         self: &Arc<Self>,
         session: Association,
@@ -1128,6 +1429,45 @@ impl Stats {
     pub fn wrap_with_meter(&self, stream: Stream, meter: Meter) -> Stream {
         (self.ops().wrap_meter_tcp)(stream, meter)
     }
+
+    pub fn wrap_udp_with_meter(&self, session: Association, meter: Meter) -> Association {
+        let flags = self.flags();
+        if (!flags.connections && !flags.apps && !flags.users)
+            || matches!(meter.inner, MeterInner::None)
+        {
+            drop(meter);
+            return session;
+        }
+        Box::new(MeteredUdp::new(session, meter))
+    }
+}
+
+pub fn attach_tcp_guard(
+    mut stream: Stream,
+    guard: Option<Box<dyn Send + Sync>>,
+) -> (Stream, ConnChainsHandle) {
+    use std::any::Any;
+    if let Some(tracked) = (stream.as_mut() as &mut dyn Any).downcast_mut::<Tracked>() {
+        let handle = tracked.meter.chains_handle();
+        tracked.guard = guard;
+        return (stream, handle);
+    }
+    if let Some(passthrough) =
+        (stream.as_mut() as &mut dyn Any).downcast_mut::<DirectPassthrough>()
+    {
+        passthrough.1 = guard;
+        return (stream, ConnChainsHandle::default());
+    }
+    match guard {
+        Some(guard) => (
+            Box::new(GuardedStream {
+                _guard: guard,
+                stream,
+            }),
+            ConnChainsHandle::default(),
+        ),
+        None => (stream, ConnChainsHandle::default()),
+    }
 }
 
 pub struct Meter {
@@ -1136,6 +1476,15 @@ pub struct Meter {
 }
 
 impl Meter {
+    #[inline]
+    pub fn tuning(&self) -> StatsTuning {
+        match &self.inner {
+            MeterInner::Conn(s) => s.stats.tuning(),
+            MeterInner::UserOnly(s) => s.stats.tuning(),
+            MeterInner::None => StatsTuning::default(),
+        }
+    }
+
     #[inline(always)]
     pub fn upload(&self, n: usize) {
         (self.ops.upload)(&self.inner, n);
@@ -1154,18 +1503,34 @@ impl Meter {
         }
     }
 
+    pub fn chains_handle(&self) -> ConnChainsHandle {
+        match &self.inner {
+            MeterInner::Conn(s) => ConnChainsHandle {
+                chains: Some(s.connection.chains.clone()),
+                user_outbound: None,
+            },
+            MeterInner::UserOnly(s) => ConnChainsHandle {
+                chains: None,
+                user_outbound: Some(s.outbound.clone()),
+            },
+            MeterInner::None => ConnChainsHandle::default(),
+        }
+    }
+
     pub fn capture_metadata(&self) -> Value {
         match &self.inner {
             MeterInner::Conn(s) => {
                 let c = &s.connection;
+                let chains = c.chains.read();
                 let mut obj = serde_json::Map::with_capacity(8);
                 obj.insert("inbound".into(), json!(c.flow.inbound));
-                if let Some(leaf) = c.route.chains.first() {
+                if let Some(leaf) = chains.first() {
                     obj.insert("outbound".into(), json!(leaf));
                 }
-                if !c.route.chains.is_empty() {
-                    obj.insert("chains".into(), json!(c.route.chains));
+                if !chains.is_empty() {
+                    obj.insert("chains".into(), json!(&*chains));
                 }
+                drop(chains);
                 if let Some(proc_name) = c.route.process.as_deref().filter(|p| !p.is_empty()) {
                     obj.insert("process".into(), json!(proc_name));
                 }
@@ -1183,17 +1548,21 @@ impl Meter {
                 Value::Object(obj)
             }
             MeterInner::UserOnly(s) => json!({
-                "outbound": s.outbound,
+                "outbound": *s.outbound.read(),
             }),
             MeterInner::None => json!({}),
         }
     }
 
-    fn outbound_name(&self) -> Option<&str> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn matches_outbound<F>(&self, check: F) -> bool
+    where
+        F: FnOnce(&str) -> bool,
+    {
         match &self.inner {
-            MeterInner::Conn(s) => s.connection.route.chains.first().map(String::as_str),
-            MeterInner::UserOnly(s) => Some(s.outbound.as_str()),
-            MeterInner::None => None,
+            MeterInner::Conn(s) => s.connection.chains.read().first().is_some_and(|n| check(n)),
+            MeterInner::UserOnly(s) => check(&s.outbound.read()),
+            MeterInner::None => false,
         }
     }
 }
@@ -1253,9 +1622,11 @@ where
         });
     }
     let tracked = (stream.as_mut() as &mut dyn Any).downcast_mut::<Tracked>()?;
-    if !is_direct(tracked.meter.outbound_name()?) {
+    if !tracked.meter.matches_outbound(is_direct) {
         return None;
     }
+    tracked.flush_up();
+    tracked.flush_down();
     // An accounting wrapper must observe and limit every byte. Never unwrap it.
     let socket =
         (tracked.stream.as_mut() as &mut dyn Any).downcast_mut::<tokio::net::TcpStream>()?;
@@ -1265,7 +1636,7 @@ where
     })
 }
 
-struct DirectPassthrough(tokio::net::TcpStream);
+struct DirectPassthrough(tokio::net::TcpStream, Option<Box<dyn Send + Sync>>);
 
 impl AsyncRead for DirectPassthrough {
     #[inline(always)]
@@ -1297,9 +1668,88 @@ impl AsyncWrite for DirectPassthrough {
     }
 }
 
+struct GuardedStream {
+    _guard: Box<dyn Send + Sync>,
+    stream: Stream,
+}
+
+impl AsyncRead for GuardedStream {
+    #[inline(always)]
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for GuardedStream {
+    #[inline(always)]
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+    #[inline(always)]
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+    #[inline(always)]
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
 struct Tracked {
     meter: Meter,
     stream: Stream,
+    guard: Option<Box<dyn Send + Sync>>,
+    flush_bytes: u64,
+    flush_ops: u16,
+    pending_up: u64,
+    pending_down: u64,
+    pending_up_ops: u16,
+    pending_down_ops: u16,
+}
+
+impl Tracked {
+    #[inline]
+    fn flush_up(&mut self) {
+        if self.pending_up > 0 {
+            let mut rem = self.pending_up;
+            while rem > 0 {
+                let chunk = rem.min(usize::MAX as u64) as usize;
+                self.meter.upload(chunk);
+                rem -= chunk as u64;
+            }
+            self.pending_up = 0;
+        }
+        self.pending_up_ops = 0;
+    }
+
+    #[inline]
+    fn flush_down(&mut self) {
+        if self.pending_down > 0 {
+            let mut rem = self.pending_down;
+            while rem > 0 {
+                let chunk = rem.min(usize::MAX as u64) as usize;
+                self.meter.download(chunk);
+                rem -= chunk as u64;
+            }
+            self.pending_down = 0;
+        }
+        self.pending_down_ops = 0;
+    }
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        self.flush_up();
+        self.flush_down();
+    }
 }
 
 impl AsyncRead for Tracked {
@@ -1310,9 +1760,24 @@ impl AsyncRead for Tracked {
     ) -> Poll<std::io::Result<()>> {
         let old = buf.filled().len();
         let result = Pin::new(&mut self.stream).poll_read(cx, buf);
-        let added = buf.filled().len() - old;
-        if added > 0 {
-            self.meter.download(added);
+        match &result {
+            Poll::Ready(Ok(())) => {
+                let added = buf.filled().len() - old;
+                if added > 0 {
+                    self.pending_down = self.pending_down.saturating_add(added as u64);
+                    self.pending_down_ops = self.pending_down_ops.saturating_add(1);
+                    if self.pending_down >= self.flush_bytes
+                        || self.pending_down_ops >= self.flush_ops
+                    {
+                        self.flush_down();
+                    }
+                } else {
+                    self.flush_down();
+                }
+            }
+            Poll::Pending | Poll::Ready(Err(_)) => {
+                self.flush_down();
+            }
         }
         result
     }
@@ -1325,15 +1790,32 @@ impl AsyncWrite for Tracked {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let result = Pin::new(&mut self.stream).poll_write(cx, buf);
-        if let Poll::Ready(Ok(n)) = result {
-            self.meter.upload(n);
+        match &result {
+            Poll::Ready(Ok(n)) => {
+                if *n > 0 {
+                    self.pending_up = self.pending_up.saturating_add(*n as u64);
+                    self.pending_up_ops = self.pending_up_ops.saturating_add(1);
+                    if self.pending_up >= self.flush_bytes || self.pending_up_ops >= self.flush_ops {
+                        self.flush_up();
+                    }
+                }
+            }
+            Poll::Pending => {
+                self.flush_up();
+            }
+            Poll::Ready(Err(_)) => {
+                self.flush_up();
+                self.flush_down();
+            }
         }
         result
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.flush_up();
         Pin::new(&mut self.stream).poll_flush(cx)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.flush_up();
         Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
@@ -1341,6 +1823,72 @@ impl AsyncWrite for Tracked {
 struct MeteredUdp {
     session: Association,
     meter: Meter,
+    flush_bytes: u64,
+    flush_ops: u16,
+    pending_up: u64,
+    pending_down: u64,
+    pending_ops: u16,
+    last_flush: Instant,
+}
+
+impl MeteredUdp {
+    fn new(session: Association, meter: Meter) -> Self {
+        let tuning = meter.tuning();
+        Self {
+            session,
+            meter,
+            flush_bytes: tuning.udp_flush_bytes,
+            flush_ops: tuning.udp_flush_ops,
+            pending_up: 0,
+            pending_down: 0,
+            pending_ops: 0,
+            last_flush: Instant::now(),
+        }
+    }
+
+    #[inline]
+    fn flush_pending(&mut self) {
+        if self.pending_up == 0 && self.pending_down == 0 && self.pending_ops == 0 {
+            return;
+        }
+        if self.pending_up > 0 {
+            let mut rem = self.pending_up;
+            while rem > 0 {
+                let chunk = rem.min(usize::MAX as u64) as usize;
+                self.meter.upload(chunk);
+                rem -= chunk as u64;
+            }
+            self.pending_up = 0;
+        }
+        if self.pending_down > 0 {
+            let mut rem = self.pending_down;
+            while rem > 0 {
+                let chunk = rem.min(usize::MAX as u64) as usize;
+                self.meter.download(chunk);
+                rem -= chunk as u64;
+            }
+            self.pending_down = 0;
+        }
+        self.pending_ops = 0;
+        self.last_flush = Instant::now();
+    }
+
+    #[inline]
+    fn maybe_flush(&mut self) {
+        if self.pending_up >= self.flush_bytes
+            || self.pending_down >= self.flush_bytes
+            || self.pending_ops >= self.flush_ops
+            || (self.pending_ops > 0 && self.last_flush.elapsed() >= UDP_FLUSH_INTERVAL)
+        {
+            self.flush_pending();
+        }
+    }
+}
+
+impl Drop for MeteredUdp {
+    fn drop(&mut self) {
+        self.flush_pending();
+    }
 }
 
 #[async_trait::async_trait]
@@ -1350,21 +1898,36 @@ impl Datagram for MeteredUdp {
     }
     async fn send(&mut self, packet: Vec<u8>) -> Result<(), anyhow::Error> {
         let len = packet.len();
-        tokio::select! {
+        let result = tokio::select! {
             biased;
-            _ = self.meter.cancelled() => anyhow::bail!("UDP session closed"),
-            result = self.session.send(packet) => result?,
+            _ = self.meter.cancelled() => Err(anyhow::anyhow!("UDP session closed")),
+            result = self.session.send(packet) => result,
+        };
+        if let Err(err) = result {
+            self.flush_pending();
+            return Err(err);
         }
-        self.meter.upload(len);
+        self.pending_up = self.pending_up.saturating_add(len as u64);
+        self.pending_ops = self.pending_ops.saturating_add(1);
+        self.maybe_flush();
         Ok(())
     }
     async fn recv(&mut self) -> Result<Vec<u8>, anyhow::Error> {
-        let packet = tokio::select! {
+        let result = tokio::select! {
             biased;
-            _ = self.meter.cancelled() => anyhow::bail!("UDP session closed"),
-            result = self.session.recv() => result?,
+            _ = self.meter.cancelled() => Err(anyhow::anyhow!("UDP session closed")),
+            result = self.session.recv() => result,
         };
-        self.meter.download(packet.len());
+        let packet = match result {
+            Ok(packet) => packet,
+            Err(err) => {
+                self.flush_pending();
+                return Err(err);
+            }
+        };
+        self.pending_down = self.pending_down.saturating_add(packet.len() as u64);
+        self.pending_ops = self.pending_ops.saturating_add(1);
+        self.maybe_flush();
         Ok(packet)
     }
 }
@@ -1609,5 +2172,291 @@ mod tests {
         assert!(snap["apps"].as_array().unwrap().is_empty());
         assert!(snap["outbounds"].as_array().unwrap().is_empty());
         assert!(stats.dirty_seq() > 0);
+    }
+
+    #[test]
+    fn sharded_counters_accumulate_exact_totals() {
+        let stats = Arc::new(Stats::default());
+        let mut expected_up = 0u64;
+        let mut expected_down = 0u64;
+        let mut meters = Vec::new();
+        for i in 1u64..=32 {
+            let m = stats.open(flow(), decision("edge"), "tcp");
+            let up = i * 17;
+            let down = i * 31;
+            m.upload(up as usize);
+            m.download(down as usize);
+            expected_up += up;
+            expected_down += down;
+            meters.push(m);
+        }
+        let traffic = stats.traffic();
+        assert_eq!(traffic["upTotal"], expected_up);
+        assert_eq!(traffic["downTotal"], expected_down);
+        let detailed = stats.detailed_stats();
+        assert_eq!(detailed["uploadTotal"], expected_up);
+        assert_eq!(detailed["downloadTotal"], expected_down);
+
+        // Verify reset redistributes active connections back across shards accurately.
+        stats.reset();
+        let after_reset = stats.traffic();
+        assert_eq!(after_reset["upTotal"], expected_up);
+        assert_eq!(after_reset["downTotal"], expected_down);
+
+        drop(meters);
+        let closed = stats.traffic();
+        assert_eq!(closed["upTotal"], expected_up);
+        assert_eq!(closed["downTotal"], expected_down);
+    }
+
+    #[tokio::test]
+    async fn tracked_batches_and_flushes_on_threshold_pending_flush_and_drop() {
+        let stats = Arc::new(Stats::default());
+        let (stream, mut peer) = tokio::io::duplex(256 * 1024);
+        let (mut tracked, _) = stats.track(Box::new(stream), flow(), decision("edge"));
+
+        // 1. Small write stays batched until poll_flush.
+        tracked.write_all(&[1u8; 1024]).await.unwrap();
+        assert_eq!(stats.traffic()["upTotal"], 0);
+        tracked.flush().await.unwrap();
+        let mut expected_up = 1024u64;
+        assert_eq!(stats.traffic()["upTotal"], expected_up);
+
+        // 2. Write reaching TCP_FLUSH_BYTES flushes immediately.
+        let big = vec![2u8; TCP_FLUSH_BYTES as usize];
+        tracked.write_all(&big).await.unwrap();
+        expected_up += TCP_FLUSH_BYTES;
+        assert_eq!(stats.traffic()["upTotal"], expected_up);
+
+        // 3. Repeated small writes flush on TCP_FLUSH_OPS.
+        for _ in 0..(TCP_FLUSH_OPS - 1) {
+            assert_eq!(tracked.write(&[3u8; 1]).await.unwrap(), 1);
+            assert_eq!(stats.traffic()["upTotal"], expected_up);
+        }
+        assert_eq!(tracked.write(&[3u8; 1]).await.unwrap(), 1);
+        expected_up += TCP_FLUSH_OPS as u64;
+        assert_eq!(stats.traffic()["upTotal"], expected_up);
+
+        // 4. Small read stays batched until Poll::Pending.
+        peer.write_all(&[4u8; 512]).await.unwrap();
+        tracked.read_exact(&mut [0u8; 512]).await.unwrap();
+        assert_eq!(stats.traffic()["downTotal"], 0);
+        std::future::poll_fn(|cx| {
+            let mut b = [0u8; 16];
+            let mut rb = ReadBuf::new(&mut b);
+            assert!(Pin::new(&mut tracked).poll_read(cx, &mut rb).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let mut expected_down = 512u64;
+        assert_eq!(stats.traffic()["downTotal"], expected_down);
+
+        // 5. Pending upload and download flush on Drop.
+        tracked.write_all(&[5u8; 100]).await.unwrap();
+        peer.write_all(&[6u8; 200]).await.unwrap();
+        tracked.read_exact(&mut [0u8; 200]).await.unwrap();
+        assert_eq!(stats.traffic()["upTotal"], expected_up);
+        assert_eq!(stats.traffic()["downTotal"], expected_down);
+        drop(tracked);
+        expected_up += 100;
+        expected_down += 200;
+        assert_eq!(stats.traffic()["upTotal"], expected_up);
+        assert_eq!(stats.traffic()["downTotal"], expected_down);
+        let closed = stats.connections();
+        assert_eq!(closed["uploadTotal"], expected_up);
+        assert_eq!(closed["downloadTotal"], expected_down);
+    }
+
+    #[test]
+    fn dirty_seq_coalesces_until_cleared() {
+        let stats = Arc::new(Stats::with_config(ResolvedStatsConfig {
+            persist: true,
+            users: true,
+            connections: true,
+            apps: false,
+        }));
+        assert_eq!(stats.dirty_seq(), 0);
+
+        let m1 = stats.open_for_flow(
+            flow(),
+            decision("edge"),
+            "tcp",
+            None,
+            Some(Arc::from("alice")),
+            stats.retired.child_token(),
+        );
+        m1.upload(100);
+        assert_eq!(stats.dirty_seq(), 1);
+        m1.download(200);
+        m1.upload(50);
+        assert_eq!(stats.dirty_seq(), 1);
+
+        stats.clear_dirty_flag();
+        assert_eq!(stats.dirty_seq(), 1);
+
+        m1.upload(25);
+        assert_eq!(stats.dirty_seq(), 2);
+        m1.download(25);
+        drop(m1);
+        assert_eq!(stats.dirty_seq(), 2);
+
+        stats.clear_dirty_flag();
+        let m2 = stats.open_for_flow(
+            flow(),
+            decision("edge"),
+            "udp",
+            None,
+            Some(Arc::from("bob")),
+            stats.retired.child_token(),
+        );
+        drop(m2);
+        assert_eq!(stats.dirty_seq(), 3);
+
+        // reset() and set_flags() always advance dirty_seq even when already dirty.
+        stats.reset();
+        assert_eq!(stats.dirty_seq(), 4);
+        stats.set_flags(ResolvedStatsConfig {
+            persist: true,
+            users: true,
+            connections: true,
+            apps: false,
+        });
+        assert_eq!(stats.dirty_seq(), 5);
+    }
+
+    #[test]
+    fn reset_drops_prereset_user_only_session_bytes() {
+        let stats = Arc::new(Stats::with_config(ResolvedStatsConfig {
+            persist: false,
+            users: true,
+            connections: false,
+            apps: false,
+        }));
+        let m = stats.open_for_flow(
+            flow(),
+            decision("edge"),
+            "tcp",
+            None,
+            Some(Arc::from("alice")),
+            stats.retired.child_token(),
+        );
+        m.upload(10_000);
+        m.download(20_000);
+
+        stats.reset();
+        assert_eq!(stats.traffic()["upTotal"], 0);
+        assert_eq!(stats.traffic()["downTotal"], 0);
+
+        // Only upload after reset; pre-reset upload and untouched download must not resurrect.
+        m.upload(123);
+        drop(m);
+
+        let snap = stats.detailed_stats();
+        assert_eq!(snap["uploadTotal"], 123);
+        assert_eq!(snap["downloadTotal"], 0);
+        assert_eq!(snap["users"][0]["key"], "alice");
+        assert_eq!(snap["users"][0]["upload"], 123);
+        assert_eq!(snap["users"][0]["download"], 0);
+
+        // A session with zero post-reset traffic must not resurrect a user bucket on drop.
+        let m2 = stats.open_for_flow(
+            flow(),
+            decision("edge"),
+            "udp",
+            None,
+            Some(Arc::from("bob")),
+            stats.retired.child_token(),
+        );
+        m2.upload(5_000);
+        m2.download(8_000);
+        stats.reset();
+        drop(m2);
+
+        let after_second_reset = stats.detailed_stats();
+        assert_eq!(after_second_reset["uploadTotal"], 0);
+        assert_eq!(after_second_reset["downloadTotal"], 0);
+        assert!(after_second_reset["users"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn totals_remain_accurate_when_connections_disabled_after_traffic() {
+        let stats = Arc::new(Stats::with_config(ResolvedStatsConfig {
+            persist: false,
+            users: false,
+            connections: true,
+            apps: true,
+        }));
+        let m1 = stats.open(flow(), decision("edge"), "tcp");
+        m1.upload(100);
+        m1.download(200);
+        drop(m1);
+
+        let before = stats.detailed_stats();
+        assert_eq!(before["uploadTotal"], 100);
+        assert_eq!(before["downloadTotal"], 200);
+
+        stats.set_flags(ResolvedStatsConfig {
+            persist: false,
+            users: false,
+            connections: false,
+            apps: true,
+        });
+        let m2 = stats.open(flow(), decision("edge"), "tcp");
+        m2.upload(50);
+        m2.download(75);
+        drop(m2);
+
+        let detailed = stats.detailed_stats_with_accounts(None);
+        assert_eq!(detailed["uploadTotal"], 150);
+        assert_eq!(detailed["downloadTotal"], 275);
+
+        let conns = stats.connections();
+        assert_eq!(conns["uploadTotal"], 150);
+        assert_eq!(conns["downloadTotal"], 275);
+    }
+
+    #[tokio::test]
+    async fn custom_stats_tuning_overrides_batch_thresholds_and_bucket_cap() {
+        let tuning = StatsTuning {
+            tcp_flush_bytes: 16,
+            tcp_flush_ops: 2,
+            udp_flush_bytes: 12,
+            udp_flush_ops: 3,
+            max_buckets: 2,
+        };
+        let stats = Arc::new(Stats::with_config_and_tuning(
+            ResolvedStatsConfig::default(),
+            tuning,
+        ));
+        assert_eq!(stats.tuning(), tuning);
+
+        // Verify custom TCP op threshold (2 writes) and byte threshold (16 bytes).
+        let (stream, _peer) = tokio::io::duplex(4096);
+        let (mut tracked, _) = stats.track(Box::new(stream), flow(), decision("edge"));
+        assert_eq!(tracked.write(&[1u8; 8]).await.unwrap(), 8);
+        assert_eq!(stats.traffic()["upTotal"], 0);
+        assert_eq!(tracked.write(&[1u8; 1]).await.unwrap(), 1);
+        assert_eq!(stats.traffic()["upTotal"], 9);
+        assert_eq!(tracked.write(&[2u8; 16]).await.unwrap(), 16);
+        assert_eq!(stats.traffic()["upTotal"], 25);
+        drop(tracked);
+
+        // Verify custom max_buckets == 2 keeps echo.test + a.test and collapses b/c/d into "(other)".
+        for host in ["a.test", "b.test", "c.test", "d.test"] {
+            let mut f = flow();
+            f.host = host.into();
+            let m = stats.open(f, decision("edge"), "tcp");
+            m.upload(10);
+            drop(m);
+        }
+        let detailed = stats.detailed_stats();
+        let domains = detailed["domains"].as_array().unwrap();
+        assert_eq!(domains.len(), 3);
+        let other = domains
+            .iter()
+            .find(|entry| entry["key"] == "(other)")
+            .expect("excess domains should collapse into (other)");
+        assert_eq!(other["upload"], 30);
+        assert_eq!(other["connections"], 3);
     }
 }

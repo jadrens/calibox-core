@@ -4,10 +4,20 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PerfProfile {
-    LowMemory,
+    #[serde(alias = "low-memory")]
+    LowMem,
+    LowCompute,
+    ClientLite,
     #[default]
-    Balanced,
+    #[serde(alias = "balanced")]
+    Client,
+    ClientHeavy,
+    ServerLite,
+    Server,
+    ServerHeavy,
+    #[serde(alias = "max-throughout")]
     MaxThroughput,
+    Dynamic,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -38,19 +48,23 @@ pub enum SimdMode {
     Simd,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum ResolvedIpMatcher {
     BinarySearch,
+    #[serde(rename = "dir24-8")]
     Dir24_8,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum ResolvedDomainMatcher {
     Compact,
     Fast,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum ResolvedSimd {
     Scalar,
     Simd,
@@ -68,9 +82,25 @@ pub struct PerfConfig {
     pub relay_buffer_kb: Option<usize>,
     pub splice_pipe_kb: Option<usize>,
     pub tun_tcp_buffer_kb: Option<usize>,
+    pub dir24_8_min_ranges: Option<usize>,
+    pub huge_pages: Option<bool>,
+    pub route_cache_size: Option<usize>,
+    pub route_cache_ttl_secs: Option<u64>,
+    pub dns_answer_cache_size: Option<usize>,
+    pub dns_message_cache_size: Option<usize>,
+    pub stats_batch_kb: Option<usize>,
+    pub stats_batch_ops: Option<u16>,
+    pub stats_max_buckets: Option<usize>,
+    pub allocator_arenas: Option<usize>,
+    pub allocator_trim: Option<bool>,
+    pub sqlite_cache_kb: Option<usize>,
+    pub dynamic_scaling: Option<bool>,
+    pub dynamic_shrink_idle_secs: Option<u64>,
+    pub dynamic_tick_secs: Option<u64>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub struct ResolvedPerf {
     pub profile: PerfProfile,
     pub ip_matcher: ResolvedIpMatcher,
@@ -81,6 +111,282 @@ pub struct ResolvedPerf {
     pub relay_buffer_bytes: usize,
     pub splice_pipe_bytes: usize,
     pub tun_tcp_buffer_bytes: u32,
+    pub dir24_8_min_ranges: usize,
+    pub huge_pages: bool,
+    pub route_cache_min: usize,
+    pub route_cache_max: usize,
+    pub route_cache_ttl_secs: u64,
+    pub dns_answer_cache_min: usize,
+    pub dns_answer_cache_max: usize,
+    pub dns_message_cache_min: usize,
+    pub dns_message_cache_max: usize,
+    pub stats_batch_kb: usize,
+    pub stats_batch_ops: u16,
+    pub stats_max_buckets: usize,
+    pub allocator_arenas: usize,
+    pub allocator_trim: bool,
+    pub sqlite_cache_kb: usize,
+    pub dynamic_scaling: bool,
+    pub dynamic_shrink_idle_secs: u64,
+    pub dynamic_tick_secs: u64,
+}
+
+struct ProfileDefaults {
+    ip_matcher: ResolvedIpMatcher,
+    domain_matcher: ResolvedDomainMatcher,
+    huge_pages: bool,
+    route_cache_min: usize,
+    route_cache_max: usize,
+    dns_answer_cache_min: usize,
+    dns_answer_cache_max: usize,
+    dns_message_cache_min: usize,
+    dns_message_cache_max: usize,
+    relay_buffer_kb: usize,
+    splice_pipe_kb: usize,
+    tun_tcp_buffer_kb: usize,
+    stats_batch_kb: usize,
+    stats_batch_ops: u16,
+    stats_max_buckets: usize,
+    allocator_arenas: usize,
+    allocator_trim: bool,
+    sqlite_cache_kb: usize,
+    dynamic_scaling: bool,
+}
+
+impl ProfileDefaults {
+    fn for_profile(profile: PerfProfile) -> Self {
+        match profile {
+            PerfProfile::LowMem => Self {
+                ip_matcher: ResolvedIpMatcher::BinarySearch,
+                domain_matcher: ResolvedDomainMatcher::Compact,
+                huge_pages: false,
+                route_cache_min: 128,
+                route_cache_max: 128,
+                dns_answer_cache_min: 256,
+                dns_answer_cache_max: 256,
+                dns_message_cache_min: 512,
+                dns_message_cache_max: 512,
+                relay_buffer_kb: 16,
+                splice_pipe_kb: 64,
+                tun_tcp_buffer_kb: 16,
+                stats_batch_kb: 32,
+                stats_batch_ops: 16,
+                stats_max_buckets: 256,
+                allocator_arenas: 2,
+                allocator_trim: true,
+                sqlite_cache_kb: 128,
+                dynamic_scaling: false,
+            },
+            PerfProfile::LowCompute => Self {
+                ip_matcher: ResolvedIpMatcher::BinarySearch,
+                domain_matcher: ResolvedDomainMatcher::Compact,
+                huge_pages: false,
+                route_cache_min: 1024,
+                route_cache_max: 1024,
+                dns_answer_cache_min: 1024,
+                dns_answer_cache_max: 1024,
+                dns_message_cache_min: 2048,
+                dns_message_cache_max: 2048,
+                relay_buffer_kb: 32,
+                splice_pipe_kb: 128,
+                tun_tcp_buffer_kb: 32,
+                stats_batch_kb: 128,
+                stats_batch_ops: 64,
+                stats_max_buckets: 512,
+                allocator_arenas: 2,
+                allocator_trim: true,
+                sqlite_cache_kb: 256,
+                dynamic_scaling: false,
+            },
+            PerfProfile::ClientLite => Self {
+                ip_matcher: ResolvedIpMatcher::BinarySearch,
+                domain_matcher: ResolvedDomainMatcher::Compact,
+                huge_pages: false,
+                route_cache_min: 256,
+                route_cache_max: 256,
+                dns_answer_cache_min: 512,
+                dns_answer_cache_max: 512,
+                dns_message_cache_min: 1024,
+                dns_message_cache_max: 1024,
+                relay_buffer_kb: 32,
+                splice_pipe_kb: 128,
+                tun_tcp_buffer_kb: 32,
+                stats_batch_kb: 64,
+                stats_batch_ops: 32,
+                stats_max_buckets: 512,
+                allocator_arenas: 2,
+                allocator_trim: true,
+                sqlite_cache_kb: 256,
+                dynamic_scaling: false,
+            },
+            PerfProfile::Client => Self {
+                ip_matcher: ResolvedIpMatcher::BinarySearch,
+                domain_matcher: ResolvedDomainMatcher::Compact,
+                huge_pages: false,
+                route_cache_min: 512,
+                route_cache_max: 512,
+                dns_answer_cache_min: 1024,
+                dns_answer_cache_max: 1024,
+                dns_message_cache_min: 2048,
+                dns_message_cache_max: 2048,
+                relay_buffer_kb: 64,
+                splice_pipe_kb: 256,
+                tun_tcp_buffer_kb: 64,
+                stats_batch_kb: 64,
+                stats_batch_ops: 32,
+                stats_max_buckets: 1024,
+                allocator_arenas: 4,
+                allocator_trim: true,
+                sqlite_cache_kb: 256,
+                dynamic_scaling: false,
+            },
+            PerfProfile::ClientHeavy => Self {
+                ip_matcher: ResolvedIpMatcher::Dir24_8,
+                domain_matcher: ResolvedDomainMatcher::Fast,
+                huge_pages: true,
+                route_cache_min: 2048,
+                route_cache_max: 2048,
+                dns_answer_cache_min: 2048,
+                dns_answer_cache_max: 2048,
+                dns_message_cache_min: 4096,
+                dns_message_cache_max: 4096,
+                relay_buffer_kb: 128,
+                splice_pipe_kb: 256,
+                tun_tcp_buffer_kb: 128,
+                stats_batch_kb: 128,
+                stats_batch_ops: 48,
+                stats_max_buckets: 2048,
+                allocator_arenas: 4,
+                allocator_trim: true,
+                sqlite_cache_kb: 512,
+                dynamic_scaling: false,
+            },
+            PerfProfile::ServerLite => Self {
+                ip_matcher: ResolvedIpMatcher::BinarySearch,
+                domain_matcher: ResolvedDomainMatcher::Compact,
+                huge_pages: false,
+                route_cache_min: 0,
+                route_cache_max: 0,
+                dns_answer_cache_min: 512,
+                dns_answer_cache_max: 512,
+                dns_message_cache_min: 1024,
+                dns_message_cache_max: 1024,
+                relay_buffer_kb: 32,
+                splice_pipe_kb: 128,
+                tun_tcp_buffer_kb: 32,
+                stats_batch_kb: 128,
+                stats_batch_ops: 48,
+                stats_max_buckets: 512,
+                allocator_arenas: 4,
+                allocator_trim: true,
+                sqlite_cache_kb: 256,
+                dynamic_scaling: false,
+            },
+            PerfProfile::Server => Self {
+                ip_matcher: ResolvedIpMatcher::Dir24_8,
+                domain_matcher: ResolvedDomainMatcher::Fast,
+                huge_pages: true,
+                route_cache_min: 0,
+                route_cache_max: 0,
+                dns_answer_cache_min: 4096,
+                dns_answer_cache_max: 4096,
+                dns_message_cache_min: 8192,
+                dns_message_cache_max: 8192,
+                relay_buffer_kb: 64,
+                splice_pipe_kb: 128,
+                tun_tcp_buffer_kb: 64,
+                stats_batch_kb: 256,
+                stats_batch_ops: 64,
+                stats_max_buckets: 2048,
+                allocator_arenas: 8,
+                allocator_trim: false,
+                sqlite_cache_kb: 512,
+                dynamic_scaling: false,
+            },
+            PerfProfile::ServerHeavy => Self {
+                ip_matcher: ResolvedIpMatcher::Dir24_8,
+                domain_matcher: ResolvedDomainMatcher::Fast,
+                huge_pages: true,
+                route_cache_min: 0,
+                route_cache_max: 0,
+                dns_answer_cache_min: 16384,
+                dns_answer_cache_max: 16384,
+                dns_message_cache_min: 32768,
+                dns_message_cache_max: 32768,
+                relay_buffer_kb: 32,
+                splice_pipe_kb: 128,
+                tun_tcp_buffer_kb: 64,
+                stats_batch_kb: 512,
+                stats_batch_ops: 128,
+                stats_max_buckets: 4096,
+                allocator_arenas: 0,
+                allocator_trim: false,
+                sqlite_cache_kb: 1024,
+                dynamic_scaling: false,
+            },
+            PerfProfile::MaxThroughput => Self {
+                ip_matcher: ResolvedIpMatcher::Dir24_8,
+                domain_matcher: ResolvedDomainMatcher::Fast,
+                huge_pages: true,
+                route_cache_min: 1024,
+                route_cache_max: 1024,
+                dns_answer_cache_min: 4096,
+                dns_answer_cache_max: 4096,
+                dns_message_cache_min: 8192,
+                dns_message_cache_max: 8192,
+                relay_buffer_kb: 128,
+                splice_pipe_kb: 256,
+                tun_tcp_buffer_kb: 128,
+                stats_batch_kb: 256,
+                stats_batch_ops: 64,
+                stats_max_buckets: 2048,
+                allocator_arenas: 8,
+                allocator_trim: false,
+                sqlite_cache_kb: 1024,
+                dynamic_scaling: false,
+            },
+            PerfProfile::Dynamic => Self {
+                ip_matcher: ResolvedIpMatcher::BinarySearch,
+                domain_matcher: ResolvedDomainMatcher::Compact,
+                huge_pages: false,
+                route_cache_min: 64,
+                route_cache_max: 4096,
+                dns_answer_cache_min: 256,
+                dns_answer_cache_max: 8192,
+                dns_message_cache_min: 512,
+                dns_message_cache_max: 16384,
+                relay_buffer_kb: 64,
+                splice_pipe_kb: 256,
+                tun_tcp_buffer_kb: 64,
+                stats_batch_kb: 64,
+                stats_batch_ops: 32,
+                stats_max_buckets: 2048,
+                allocator_arenas: 4,
+                allocator_trim: true,
+                sqlite_cache_kb: 256,
+                dynamic_scaling: true,
+            },
+        }
+    }
+}
+
+fn cache_bounds(
+    override_max: Option<usize>,
+    default_min: usize,
+    default_max: usize,
+    dynamic: bool,
+) -> (usize, usize) {
+    let max = override_max.unwrap_or(default_max);
+    if max == 0 {
+        return (0, 0);
+    }
+    if !dynamic {
+        return (max, max);
+    }
+    if override_max.is_some() {
+        return ((max / 16).clamp(16.min(max), max), max);
+    }
+    (default_min.min(max), max)
 }
 
 /// Runtime CPU SIMD capability check (AVX2/SSE2 on x86_64, NEON on aarch64).
@@ -119,6 +425,78 @@ impl PerfConfig {
                 "perf.tun-tcp-buffer-kb must be between 8 and 256"
             );
         }
+        if let Some(ranges) = self.dir24_8_min_ranges {
+            ensure!(
+                (1..=65536).contains(&ranges),
+                "perf.dir24-8-min-ranges must be between 1 and 65536"
+            );
+        }
+        if let Some(size) = self.route_cache_size {
+            ensure!(
+                size <= 65536,
+                "perf.route-cache-size must be between 0 and 65536"
+            );
+        }
+        if let Some(secs) = self.route_cache_ttl_secs {
+            ensure!(
+                (5..=3600).contains(&secs),
+                "perf.route-cache-ttl-secs must be between 5 and 3600"
+            );
+        }
+        if let Some(size) = self.dns_answer_cache_size {
+            ensure!(
+                size <= 65536,
+                "perf.dns-answer-cache-size must be between 0 and 65536"
+            );
+        }
+        if let Some(size) = self.dns_message_cache_size {
+            ensure!(
+                size <= 65536,
+                "perf.dns-message-cache-size must be between 0 and 65536"
+            );
+        }
+        if let Some(kb) = self.stats_batch_kb {
+            ensure!(
+                (4..=1024).contains(&kb),
+                "perf.stats-batch-kb must be between 4 and 1024"
+            );
+        }
+        if let Some(ops) = self.stats_batch_ops {
+            ensure!(
+                (1..=512).contains(&ops),
+                "perf.stats-batch-ops must be between 1 and 512"
+            );
+        }
+        if let Some(buckets) = self.stats_max_buckets {
+            ensure!(
+                (64..=65536).contains(&buckets),
+                "perf.stats-max-buckets must be between 64 and 65536"
+            );
+        }
+        if let Some(arenas) = self.allocator_arenas {
+            ensure!(
+                arenas <= 128,
+                "perf.allocator-arenas must be between 0 and 128"
+            );
+        }
+        if let Some(kb) = self.sqlite_cache_kb {
+            ensure!(
+                (64..=16384).contains(&kb),
+                "perf.sqlite-cache-kb must be between 64 and 16384"
+            );
+        }
+        if let Some(secs) = self.dynamic_shrink_idle_secs {
+            ensure!(
+                (15..=3600).contains(&secs),
+                "perf.dynamic-shrink-idle-secs must be between 15 and 3600"
+            );
+        }
+        if let Some(secs) = self.dynamic_tick_secs {
+            ensure!(
+                (5..=600).contains(&secs),
+                "perf.dynamic-tick-secs must be between 5 and 600"
+            );
+        }
         Ok(())
     }
 
@@ -127,24 +505,19 @@ impl PerfConfig {
     }
 
     pub fn resolve_with_simd(&self, simd_supported: bool) -> ResolvedPerf {
+        let d = ProfileDefaults::for_profile(self.profile);
         let auto_simd = if simd_supported {
             ResolvedSimd::Simd
         } else {
             ResolvedSimd::Scalar
         };
         let ip_matcher = match self.ip_matcher {
-            IpMatcherMode::Auto => match self.profile {
-                PerfProfile::LowMemory | PerfProfile::Balanced => ResolvedIpMatcher::BinarySearch,
-                PerfProfile::MaxThroughput => ResolvedIpMatcher::Dir24_8,
-            },
+            IpMatcherMode::Auto => d.ip_matcher,
             IpMatcherMode::BinarySearch => ResolvedIpMatcher::BinarySearch,
             IpMatcherMode::Dir24_8 => ResolvedIpMatcher::Dir24_8,
         };
         let domain_matcher = match self.domain_matcher {
-            DomainMatcherMode::Auto => match self.profile {
-                PerfProfile::LowMemory => ResolvedDomainMatcher::Compact,
-                PerfProfile::Balanced | PerfProfile::MaxThroughput => ResolvedDomainMatcher::Fast,
-            },
+            DomainMatcherMode::Auto => d.domain_matcher,
             DomainMatcherMode::Compact => ResolvedDomainMatcher::Compact,
             DomainMatcherMode::Fast => ResolvedDomainMatcher::Fast,
         };
@@ -163,21 +536,28 @@ impl PerfConfig {
             SimdMode::Scalar => ResolvedSimd::Scalar,
             SimdMode::Simd => ResolvedSimd::Simd,
         };
-        let relay_buffer_kb = self.relay_buffer_kb.unwrap_or(match self.profile {
-            PerfProfile::LowMemory => 16,
-            PerfProfile::Balanced => 64,
-            PerfProfile::MaxThroughput => 128,
-        });
-        let splice_pipe_kb = self.splice_pipe_kb.unwrap_or(match self.profile {
-            PerfProfile::LowMemory => 64,
-            PerfProfile::Balanced => 64,
-            PerfProfile::MaxThroughput => 256,
-        });
-        let tun_tcp_buffer_kb = self.tun_tcp_buffer_kb.unwrap_or(match self.profile {
-            PerfProfile::LowMemory => 16,
-            PerfProfile::Balanced => 64,
-            PerfProfile::MaxThroughput => 128,
-        });
+        let dynamic_scaling = self.dynamic_scaling.unwrap_or(d.dynamic_scaling);
+        let (route_cache_min, route_cache_max) = cache_bounds(
+            self.route_cache_size,
+            d.route_cache_min,
+            d.route_cache_max,
+            dynamic_scaling,
+        );
+        let (dns_answer_cache_min, dns_answer_cache_max) = cache_bounds(
+            self.dns_answer_cache_size,
+            d.dns_answer_cache_min,
+            d.dns_answer_cache_max,
+            dynamic_scaling,
+        );
+        let (dns_message_cache_min, dns_message_cache_max) = cache_bounds(
+            self.dns_message_cache_size,
+            d.dns_message_cache_min,
+            d.dns_message_cache_max,
+            dynamic_scaling,
+        );
+        let relay_buffer_kb = self.relay_buffer_kb.unwrap_or(d.relay_buffer_kb);
+        let splice_pipe_kb = self.splice_pipe_kb.unwrap_or(d.splice_pipe_kb);
+        let tun_tcp_buffer_kb = self.tun_tcp_buffer_kb.unwrap_or(d.tun_tcp_buffer_kb);
         ResolvedPerf {
             profile: self.profile,
             ip_matcher,
@@ -188,6 +568,24 @@ impl PerfConfig {
             relay_buffer_bytes: relay_buffer_kb * 1024,
             splice_pipe_bytes: splice_pipe_kb * 1024,
             tun_tcp_buffer_bytes: (tun_tcp_buffer_kb * 1024) as u32,
+            dir24_8_min_ranges: self.dir24_8_min_ranges.unwrap_or(64),
+            huge_pages: self.huge_pages.unwrap_or(d.huge_pages),
+            route_cache_min,
+            route_cache_max,
+            route_cache_ttl_secs: self.route_cache_ttl_secs.unwrap_or(300),
+            dns_answer_cache_min,
+            dns_answer_cache_max,
+            dns_message_cache_min,
+            dns_message_cache_max,
+            stats_batch_kb: self.stats_batch_kb.unwrap_or(d.stats_batch_kb),
+            stats_batch_ops: self.stats_batch_ops.unwrap_or(d.stats_batch_ops),
+            stats_max_buckets: self.stats_max_buckets.unwrap_or(d.stats_max_buckets),
+            allocator_arenas: self.allocator_arenas.unwrap_or(d.allocator_arenas),
+            allocator_trim: self.allocator_trim.unwrap_or(d.allocator_trim),
+            sqlite_cache_kb: self.sqlite_cache_kb.unwrap_or(d.sqlite_cache_kb),
+            dynamic_scaling,
+            dynamic_shrink_idle_secs: self.dynamic_shrink_idle_secs.unwrap_or(120),
+            dynamic_tick_secs: self.dynamic_tick_secs.unwrap_or(30),
         }
     }
 }
@@ -210,18 +608,29 @@ mod tests {
         let def = parse_with_perf("").unwrap();
         assert_eq!(def.perf, PerfConfig::default());
         let r = def.perf.resolve_with_simd(true);
-        assert_eq!(r.profile, PerfProfile::Balanced);
+        assert_eq!(r.profile, PerfProfile::Client);
         assert_eq!(r.ip_matcher, ResolvedIpMatcher::BinarySearch);
-        assert_eq!(r.domain_matcher, ResolvedDomainMatcher::Fast);
+        assert_eq!(r.domain_matcher, ResolvedDomainMatcher::Compact);
         assert_eq!(r.checksum, ResolvedSimd::Simd);
         assert_eq!(r.salamander_xor, ResolvedSimd::Simd);
         assert_eq!(r.gf256_fec, ResolvedSimd::Simd);
         assert_eq!(r.relay_buffer_bytes, 64 * 1024);
-        assert_eq!(r.splice_pipe_bytes, 64 * 1024);
+        assert_eq!(r.splice_pipe_bytes, 256 * 1024);
         assert_eq!(r.tun_tcp_buffer_bytes, 64 * 1024);
+        assert_eq!(r.dir24_8_min_ranges, 64);
+        assert!(!r.huge_pages);
+        assert_eq!((r.route_cache_min, r.route_cache_max), (512, 512));
+        assert_eq!(r.route_cache_ttl_secs, 300);
+        assert_eq!((r.dns_answer_cache_min, r.dns_answer_cache_max), (1024, 1024));
+        assert_eq!((r.dns_message_cache_min, r.dns_message_cache_max), (2048, 2048));
+        assert_eq!((r.stats_batch_kb, r.stats_batch_ops, r.stats_max_buckets), (64, 32, 1024));
+        assert_eq!((r.allocator_arenas, r.allocator_trim, r.sqlite_cache_kb), (4, true, 256));
+        assert!(!r.dynamic_scaling);
+        assert_eq!((r.dynamic_shrink_idle_secs, r.dynamic_tick_secs), (120, 30));
 
-        let low = parse_with_perf("perf:\n  profile: low-memory\n").unwrap();
+        let low = parse_with_perf("perf:\n  profile: low-mem\n").unwrap();
         let rl = low.perf.resolve_with_simd(false);
+        assert_eq!(rl.profile, PerfProfile::LowMem);
         assert_eq!(rl.ip_matcher, ResolvedIpMatcher::BinarySearch);
         assert_eq!(rl.domain_matcher, ResolvedDomainMatcher::Compact);
         assert_eq!(rl.checksum, ResolvedSimd::Scalar);
@@ -230,9 +639,17 @@ mod tests {
         assert_eq!(rl.relay_buffer_bytes, 16 * 1024);
         assert_eq!(rl.splice_pipe_bytes, 64 * 1024);
         assert_eq!(rl.tun_tcp_buffer_bytes, 16 * 1024);
+        assert!(!rl.huge_pages);
+        assert_eq!((rl.route_cache_min, rl.route_cache_max), (128, 128));
+        assert_eq!((rl.dns_answer_cache_min, rl.dns_answer_cache_max), (256, 256));
+        assert_eq!((rl.dns_message_cache_min, rl.dns_message_cache_max), (512, 512));
+        assert_eq!((rl.stats_batch_kb, rl.stats_batch_ops, rl.stats_max_buckets), (32, 16, 256));
+        assert_eq!((rl.allocator_arenas, rl.allocator_trim, rl.sqlite_cache_kb), (2, true, 128));
+        assert!(!rl.dynamic_scaling);
 
         let max = parse_with_perf("perf:\n  profile: max-throughput\n").unwrap();
         let rm = max.perf.resolve_with_simd(true);
+        assert_eq!(rm.profile, PerfProfile::MaxThroughput);
         assert_eq!(rm.ip_matcher, ResolvedIpMatcher::Dir24_8);
         assert_eq!(rm.domain_matcher, ResolvedDomainMatcher::Fast);
         assert_eq!(rm.checksum, ResolvedSimd::Simd);
@@ -241,6 +658,266 @@ mod tests {
         assert_eq!(rm.relay_buffer_bytes, 128 * 1024);
         assert_eq!(rm.splice_pipe_bytes, 256 * 1024);
         assert_eq!(rm.tun_tcp_buffer_bytes, 128 * 1024);
+        assert!(rm.huge_pages);
+        assert_eq!((rm.route_cache_min, rm.route_cache_max), (1024, 1024));
+        assert_eq!((rm.dns_answer_cache_min, rm.dns_answer_cache_max), (4096, 4096));
+        assert_eq!((rm.dns_message_cache_min, rm.dns_message_cache_max), (8192, 8192));
+        assert_eq!((rm.stats_batch_kb, rm.stats_batch_ops, rm.stats_max_buckets), (256, 64, 2048));
+        assert_eq!((rm.allocator_arenas, rm.allocator_trim, rm.sqlite_cache_kb), (8, false, 1024));
+        assert!(!rm.dynamic_scaling);
+    }
+
+    #[test]
+    fn perf_all_ten_profiles_and_aliases() {
+        let cases = [
+            (
+                "low-mem",
+                PerfProfile::LowMem,
+                ResolvedIpMatcher::BinarySearch,
+                ResolvedDomainMatcher::Compact,
+                false,
+                (128, 128),
+                (256, 256),
+                (512, 512),
+                (16, 64, 16),
+                (32, 16, 256),
+                (2, true, 128),
+                false,
+            ),
+            (
+                "low-compute",
+                PerfProfile::LowCompute,
+                ResolvedIpMatcher::BinarySearch,
+                ResolvedDomainMatcher::Compact,
+                false,
+                (1024, 1024),
+                (1024, 1024),
+                (2048, 2048),
+                (32, 128, 32),
+                (128, 64, 512),
+                (2, true, 256),
+                false,
+            ),
+            (
+                "client-lite",
+                PerfProfile::ClientLite,
+                ResolvedIpMatcher::BinarySearch,
+                ResolvedDomainMatcher::Compact,
+                false,
+                (256, 256),
+                (512, 512),
+                (1024, 1024),
+                (32, 128, 32),
+                (64, 32, 512),
+                (2, true, 256),
+                false,
+            ),
+            (
+                "client",
+                PerfProfile::Client,
+                ResolvedIpMatcher::BinarySearch,
+                ResolvedDomainMatcher::Compact,
+                false,
+                (512, 512),
+                (1024, 1024),
+                (2048, 2048),
+                (64, 256, 64),
+                (64, 32, 1024),
+                (4, true, 256),
+                false,
+            ),
+            (
+                "client-heavy",
+                PerfProfile::ClientHeavy,
+                ResolvedIpMatcher::Dir24_8,
+                ResolvedDomainMatcher::Fast,
+                true,
+                (2048, 2048),
+                (2048, 2048),
+                (4096, 4096),
+                (128, 256, 128),
+                (128, 48, 2048),
+                (4, true, 512),
+                false,
+            ),
+            (
+                "server-lite",
+                PerfProfile::ServerLite,
+                ResolvedIpMatcher::BinarySearch,
+                ResolvedDomainMatcher::Compact,
+                false,
+                (0, 0),
+                (512, 512),
+                (1024, 1024),
+                (32, 128, 32),
+                (128, 48, 512),
+                (4, true, 256),
+                false,
+            ),
+            (
+                "server",
+                PerfProfile::Server,
+                ResolvedIpMatcher::Dir24_8,
+                ResolvedDomainMatcher::Fast,
+                true,
+                (0, 0),
+                (4096, 4096),
+                (8192, 8192),
+                (64, 128, 64),
+                (256, 64, 2048),
+                (8, false, 512),
+                false,
+            ),
+            (
+                "server-heavy",
+                PerfProfile::ServerHeavy,
+                ResolvedIpMatcher::Dir24_8,
+                ResolvedDomainMatcher::Fast,
+                true,
+                (0, 0),
+                (16384, 16384),
+                (32768, 32768),
+                (32, 128, 64),
+                (512, 128, 4096),
+                (0, false, 1024),
+                false,
+            ),
+            (
+                "max-throughput",
+                PerfProfile::MaxThroughput,
+                ResolvedIpMatcher::Dir24_8,
+                ResolvedDomainMatcher::Fast,
+                true,
+                (1024, 1024),
+                (4096, 4096),
+                (8192, 8192),
+                (128, 256, 128),
+                (256, 64, 2048),
+                (8, false, 1024),
+                false,
+            ),
+            (
+                "dynamic",
+                PerfProfile::Dynamic,
+                ResolvedIpMatcher::BinarySearch,
+                ResolvedDomainMatcher::Compact,
+                false,
+                (64, 4096),
+                (256, 8192),
+                (512, 16384),
+                (64, 256, 64),
+                (64, 32, 2048),
+                (4, true, 256),
+                true,
+            ),
+        ];
+
+        for (
+            name,
+            expected,
+            ip,
+            domain,
+            huge,
+            route,
+            dns_ans,
+            dns_msg,
+            bufs,
+            stats,
+            alloc,
+            dynamic,
+        ) in cases
+        {
+            let cfg = parse_with_perf(&format!("perf:\n  profile: {name}\n")).unwrap();
+            let r = cfg.perf.resolve_with_simd(true);
+            assert_eq!(r.profile, expected, "profile {name}");
+            assert_eq!(r.ip_matcher, ip, "ip_matcher {name}");
+            assert_eq!(r.domain_matcher, domain, "domain_matcher {name}");
+            assert_eq!(r.huge_pages, huge, "huge_pages {name}");
+            assert_eq!((r.route_cache_min, r.route_cache_max), route, "route {name}");
+            assert_eq!(
+                (r.dns_answer_cache_min, r.dns_answer_cache_max),
+                dns_ans,
+                "dns_ans {name}"
+            );
+            assert_eq!(
+                (r.dns_message_cache_min, r.dns_message_cache_max),
+                dns_msg,
+                "dns_msg {name}"
+            );
+            assert_eq!(
+                (
+                    r.relay_buffer_bytes / 1024,
+                    r.splice_pipe_bytes / 1024,
+                    (r.tun_tcp_buffer_bytes / 1024) as usize
+                ),
+                bufs,
+                "bufs {name}"
+            );
+            assert_eq!(
+                (r.stats_batch_kb, r.stats_batch_ops, r.stats_max_buckets),
+                stats,
+                "stats {name}"
+            );
+            assert_eq!(
+                (r.allocator_arenas, r.allocator_trim, r.sqlite_cache_kb),
+                alloc,
+                "alloc {name}"
+            );
+            assert_eq!(r.dynamic_scaling, dynamic, "dynamic {name}");
+        }
+
+        for (alias, expected) in [
+            ("low-memory", PerfProfile::LowMem),
+            ("balanced", PerfProfile::Client),
+            ("max-throughout", PerfProfile::MaxThroughput),
+        ] {
+            let cfg = parse_with_perf(&format!("perf:\n  profile: {alias}\n")).unwrap();
+            assert_eq!(cfg.perf.profile, expected, "alias {alias}");
+        }
+    }
+
+    #[test]
+    fn perf_dynamic_scaling_and_cache_bounds() {
+        let cfg = parse_with_perf(
+            r#"
+perf:
+  profile: client
+  dynamic-scaling: true
+  route-cache-size: 2048
+  dns-answer-cache-size: 0
+  dns-message-cache-size: 8
+  dynamic-shrink-idle-secs: 45
+  dynamic-tick-secs: 10
+"#,
+        )
+        .unwrap();
+        let r = cfg.perf.resolve_with_simd(true);
+        assert!(r.dynamic_scaling);
+        assert_eq!((r.route_cache_min, r.route_cache_max), (128, 2048));
+        assert_eq!((r.dns_answer_cache_min, r.dns_answer_cache_max), (0, 0));
+        assert_eq!((r.dns_message_cache_min, r.dns_message_cache_max), (8, 8));
+        assert_eq!(r.dynamic_shrink_idle_secs, 45);
+        assert_eq!(r.dynamic_tick_secs, 10);
+
+        let disabled = parse_with_perf(
+            r#"
+perf:
+  profile: dynamic
+  dynamic-scaling: false
+"#,
+        )
+        .unwrap();
+        let rd = disabled.perf.resolve_with_simd(true);
+        assert!(!rd.dynamic_scaling);
+        assert_eq!((rd.route_cache_min, rd.route_cache_max), (4096, 4096));
+        assert_eq!(
+            (rd.dns_answer_cache_min, rd.dns_answer_cache_max),
+            (8192, 8192)
+        );
+        assert_eq!(
+            (rd.dns_message_cache_min, rd.dns_message_cache_max),
+            (16384, 16384)
+        );
     }
 
     #[test]
@@ -248,7 +925,7 @@ mod tests {
         let custom = parse_with_perf(
             r#"
 perf:
-  profile: low-memory
+  profile: low-mem
   ip-matcher: dir24-8
   domain-matcher: fast
   checksum: scalar
@@ -257,6 +934,21 @@ perf:
   relay-buffer-kb: 4
   splice-pipe-kb: 1024
   tun-tcp-buffer-kb: 256
+  dir24-8-min-ranges: 128
+  huge-pages: true
+  route-cache-size: 2048
+  route-cache-ttl-secs: 600
+  dns-answer-cache-size: 4096
+  dns-message-cache-size: 8192
+  stats-batch-kb: 512
+  stats-batch-ops: 256
+  stats-max-buckets: 4096
+  allocator-arenas: 0
+  allocator-trim: false
+  sqlite-cache-kb: 2048
+  dynamic-scaling: false
+  dynamic-shrink-idle-secs: 60
+  dynamic-tick-secs: 15
 "#,
         )
         .unwrap();
@@ -269,6 +961,28 @@ perf:
         assert_eq!(rc.relay_buffer_bytes, 4 * 1024);
         assert_eq!(rc.splice_pipe_bytes, 1024 * 1024);
         assert_eq!(rc.tun_tcp_buffer_bytes, 256 * 1024);
+        assert_eq!(rc.dir24_8_min_ranges, 128);
+        assert!(rc.huge_pages);
+        assert_eq!((rc.route_cache_min, rc.route_cache_max), (2048, 2048));
+        assert_eq!(rc.route_cache_ttl_secs, 600);
+        assert_eq!(
+            (rc.dns_answer_cache_min, rc.dns_answer_cache_max),
+            (4096, 4096)
+        );
+        assert_eq!(
+            (rc.dns_message_cache_min, rc.dns_message_cache_max),
+            (8192, 8192)
+        );
+        assert_eq!(
+            (rc.stats_batch_kb, rc.stats_batch_ops, rc.stats_max_buckets),
+            (512, 256, 4096)
+        );
+        assert_eq!(
+            (rc.allocator_arenas, rc.allocator_trim, rc.sqlite_cache_kb),
+            (0, false, 2048)
+        );
+        assert!(!rc.dynamic_scaling);
+        assert_eq!((rc.dynamic_shrink_idle_secs, rc.dynamic_tick_secs), (60, 15));
 
         for bad in [
             "perf:\n  relay-buffer-kb: 3",
@@ -277,6 +991,26 @@ perf:
             "perf:\n  splice-pipe-kb: 1025",
             "perf:\n  tun-tcp-buffer-kb: 7",
             "perf:\n  tun-tcp-buffer-kb: 257",
+            "perf:\n  dir24-8-min-ranges: 0",
+            "perf:\n  dir24-8-min-ranges: 65537",
+            "perf:\n  route-cache-size: 65537",
+            "perf:\n  route-cache-ttl-secs: 4",
+            "perf:\n  route-cache-ttl-secs: 3601",
+            "perf:\n  dns-answer-cache-size: 65537",
+            "perf:\n  dns-message-cache-size: 65537",
+            "perf:\n  stats-batch-kb: 3",
+            "perf:\n  stats-batch-kb: 1025",
+            "perf:\n  stats-batch-ops: 0",
+            "perf:\n  stats-batch-ops: 513",
+            "perf:\n  stats-max-buckets: 63",
+            "perf:\n  stats-max-buckets: 65537",
+            "perf:\n  allocator-arenas: 129",
+            "perf:\n  sqlite-cache-kb: 63",
+            "perf:\n  sqlite-cache-kb: 16385",
+            "perf:\n  dynamic-shrink-idle-secs: 14",
+            "perf:\n  dynamic-shrink-idle-secs: 3601",
+            "perf:\n  dynamic-tick-secs: 4",
+            "perf:\n  dynamic-tick-secs: 601",
             "perf:\n  unknown-field: true",
             "perf:\n  profile: turbo",
         ] {

@@ -99,6 +99,7 @@ fn main() -> Result<()> {
     } else {
         path.clone()
     };
+    calibox::configure_allocator_for_config(&abs_config_path);
     let exec_ctx = (!check).then(|| calibox::ExecContext {
         exe_path,
         config_path: abs_config_path,

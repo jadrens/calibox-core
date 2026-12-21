@@ -50,9 +50,18 @@ impl Resolver {
     }
 
     pub fn new_with_previous(
+        config: Config,
+        system_hosts: &str,
+        previous_pool: Option<&Arc<Pool>>,
+    ) -> Result<Self> {
+        Self::new_with_perf(config, system_hosts, previous_pool, DnsPerf::default())
+    }
+
+    pub fn new_with_perf(
         mut config: Config,
         system_hosts: &str,
         previous_pool: Option<&Arc<Pool>>,
+        perf: DnsPerf,
     ) -> Result<Self> {
         config.normalize();
         let filter = filter::FakeIpFilter::new(&std::mem::take(&mut config.fake_ip_filter))
@@ -119,12 +128,31 @@ impl Resolver {
             prefer,
             hosts: Arc::new(hosts),
             filter: Arc::new(filter),
-            answers: Arc::default(),
-            messages: Arc::default(),
+            answers: Arc::new(debug::AnswerCache::with_perf(
+                debug::DEFAULT_CACHE_TTL,
+                perf.answer_cache_min,
+                perf.answer_cache_max,
+                perf.dynamic_scaling,
+            )),
+            messages: Arc::new(debug::MessageCache::with_perf(
+                perf.message_cache_min,
+                perf.message_cache_max,
+                perf.dynamic_scaling,
+            )),
             upstream,
-            proxy_server_answers: Arc::default(),
+            proxy_server_answers: Arc::new(debug::AnswerCache::with_perf(
+                debug::DEFAULT_CACHE_TTL,
+                perf.answer_cache_min,
+                perf.answer_cache_max,
+                perf.dynamic_scaling,
+            )),
             proxy_server_upstream,
-            update_answers: Arc::default(),
+            update_answers: Arc::new(debug::AnswerCache::with_perf(
+                debug::DEFAULT_CACHE_TTL,
+                perf.answer_cache_min,
+                perf.answer_cache_max,
+                perf.dynamic_scaling,
+            )),
             update_upstream,
             hijack,
             queries: Arc::new(Semaphore::new(MAX_CONCURRENT_QUERIES)),
@@ -140,6 +168,15 @@ impl Resolver {
         self.proxy_server_upstream.flush();
         self.update_answers.flush();
         self.update_upstream.flush();
+    }
+
+    pub fn maintain_caches(&self, idle_timeout: Duration) -> bool {
+        let mut changed = false;
+        changed |= self.answers.maintain(idle_timeout);
+        changed |= self.messages.maintain(idle_timeout);
+        changed |= self.proxy_server_answers.maintain(idle_timeout);
+        changed |= self.update_answers.maintain(idle_timeout);
+        changed
     }
 
     /// Evict upstream DNS socket pools (DoQ QUIC, DoH HTTP, DoT/TCP) and cached A/AAAA answers

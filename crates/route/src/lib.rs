@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 
+mod cache;
 mod geo;
 mod lua;
 mod parser;
@@ -19,6 +20,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use aho_corasick::{AhoCorasick, MatchKind};
 use anyhow::{Context as _, Result};
@@ -45,10 +47,31 @@ pub enum DomainMatcher {
 }
 
 /// Startup-resolved routing performance options.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RoutePerf {
     pub ip_matcher: IpMatcher,
     pub domain_matcher: DomainMatcher,
+    pub dir24_8_min_ranges: usize,
+    pub huge_pages: bool,
+    pub route_cache_min: usize,
+    pub route_cache_max: usize,
+    pub route_cache_ttl: Duration,
+    pub dynamic_scaling: bool,
+}
+
+impl Default for RoutePerf {
+    fn default() -> Self {
+        Self {
+            ip_matcher: IpMatcher::default(),
+            domain_matcher: DomainMatcher::default(),
+            dir24_8_min_ranges: DIR24_8_MIN_RANGES,
+            huge_pages: false,
+            route_cache_min: 0,
+            route_cache_max: 0,
+            route_cache_ttl: Duration::from_secs(300),
+            dynamic_scaling: false,
+        }
+    }
 }
 
 /// Metadata supplied by the caller. The router performs no DNS or process lookup.
@@ -89,6 +112,7 @@ pub struct Router {
     lookup: OwnerLookup,
     rules: Vec<(Rule, Arc<RuleInfo>)>,
     scripts: Option<lua::Scripts>,
+    cache: Option<cache::AdaptiveRouteCache>,
 }
 
 impl Router {
@@ -151,10 +175,28 @@ impl Router {
                 }),
             ));
         }
+        let mut has_lua = false;
+        let mut mask = cache::CacheKeyMask::default();
+        for (rule, _) in &compiled {
+            match rule {
+                Rule::Static(predicate) => mask.include_predicate(predicate),
+                Rule::Script(_) => has_lua = true,
+            }
+        }
+        let cache = (!has_lua && !mask.src_port && perf.route_cache_max > 0).then(|| {
+            cache::AdaptiveRouteCache::new(
+                perf.route_cache_min,
+                perf.route_cache_max,
+                perf.route_cache_ttl,
+                perf.dynamic_scaling,
+                mask,
+            )
+        });
         Ok(Self {
             scripts,
             rules: compiled,
             lookup: parser.lookup,
+            cache,
         })
     }
 
@@ -211,6 +253,20 @@ impl Router {
         self.matched_with_resolver(ctx, name, uid, |_| None)
     }
 
+    /// Run cache expiration, idle eviction, and dynamic capacity shrinking.
+    pub fn maintain_cache(&self, idle_timeout: Duration) -> bool {
+        self.cache
+            .as_ref()
+            .is_some_and(|cache| cache.maintain(Instant::now(), idle_timeout))
+    }
+
+    /// Return `(entries, current_cap, hits, misses)` for the route decision cache.
+    pub fn cache_metrics(&self) -> (usize, usize, u64, u64) {
+        self.cache
+            .as_ref()
+            .map_or((0, 0, 0, 0), cache::AdaptiveRouteCache::metrics)
+    }
+
     /// Evaluate routing rules, invoking `resolve` on-demand (at most once per flow)
     /// when a destination IP-based rule without `no-resolve` is reached.
     pub fn matched_with_resolver<F>(
@@ -224,6 +280,16 @@ impl Router {
         F: FnMut(&str) -> Option<IpAddr>,
     {
         let (domain, ip) = prepare_flow(ctx);
+        let cache_key = self
+            .cache
+            .as_ref()
+            .map(|cache| cache.build_key(ctx, domain.as_deref(), ip, name, uid));
+        let now = cache_key.as_ref().map(|_| Instant::now());
+        if let (Some(cache), Some(key), Some(now)) = (&self.cache, &cache_key, now)
+            && let Some(hit) = cache.get(key, now)
+        {
+            return Ok(Some(hit));
+        }
         let mut flow = Flow {
             ctx,
             name,
@@ -235,7 +301,15 @@ impl Router {
         for (rule, info) in &self.rules {
             match rule {
                 Rule::Static(predicate) => match predicate.eval(&flow, true) {
-                    MatchOutcome::Matched => return Ok(Some((info.target.clone(), info.clone()))),
+                    MatchOutcome::Matched => {
+                        if !flow.resolved
+                            && let (Some(cache), Some(key), Some(now)) =
+                                (&self.cache, cache_key, now)
+                        {
+                            cache.insert(key, &info.target, Arc::clone(info), now);
+                        }
+                        return Ok(Some((info.target.clone(), info.clone())));
+                    }
                     MatchOutcome::NotMatched => {}
                     MatchOutcome::NeedResolve => {
                         flow.resolved = true;
@@ -271,6 +345,16 @@ impl Router {
         Fut: std::future::Future<Output = Option<IpAddr>>,
     {
         let (domain, ip) = prepare_flow(ctx);
+        let cache_key = self
+            .cache
+            .as_ref()
+            .map(|cache| cache.build_key(ctx, domain.as_deref(), ip, name, uid));
+        let now = cache_key.as_ref().map(|_| Instant::now());
+        if let (Some(cache), Some(key), Some(now)) = (&self.cache, &cache_key, now)
+            && let Some(hit) = cache.get(key, now)
+        {
+            return Ok(Some(hit));
+        }
         let mut flow = Flow {
             ctx,
             name,
@@ -282,7 +366,15 @@ impl Router {
         for (rule, info) in &self.rules {
             match rule {
                 Rule::Static(predicate) => match predicate.eval(&flow, true) {
-                    MatchOutcome::Matched => return Ok(Some((info.target.clone(), info.clone()))),
+                    MatchOutcome::Matched => {
+                        if !flow.resolved
+                            && let (Some(cache), Some(key), Some(now)) =
+                                (&self.cache, cache_key, now)
+                        {
+                            cache.insert(key, &info.target, Arc::clone(info), now);
+                        }
+                        return Ok(Some((info.target.clone(), info.clone())));
+                    }
                     MatchOutcome::NotMatched => {}
                     MatchOutcome::NeedResolve => {
                         flow.resolved = true;
@@ -538,20 +630,32 @@ pub(crate) struct DomainSetBuilder {
     pub(crate) regex_patterns: Vec<String>,
 }
 
+fn shrink_str_set(set: HashSet<String>) -> HashSet<Box<str>> {
+    let mut out: HashSet<Box<str>> = set.into_iter().map(String::into_boxed_str).collect();
+    out.shrink_to_fit();
+    out
+}
+
 impl DomainSetBuilder {
     pub(crate) fn build(self, mode: DomainMatcher) -> Result<DomainSet> {
         match mode {
             DomainMatcher::Compact => {
-                let regexes = self
+                let mut regexes = self
                     .regex_patterns
                     .iter()
                     .map(|p| Regex::new(p))
                     .collect::<std::result::Result<Vec<_>, _>>()?;
+                regexes.shrink_to_fit();
+                let keywords: Box<[Box<str>]> = self
+                    .keywords
+                    .into_iter()
+                    .map(String::into_boxed_str)
+                    .collect();
                 Ok(DomainSet {
-                    full: self.full,
-                    suffix: self.suffix,
-                    strict_suffix: self.strict_suffix,
-                    keywords: self.keywords,
+                    full: shrink_str_set(self.full),
+                    suffix: shrink_str_set(self.suffix),
+                    strict_suffix: shrink_str_set(self.strict_suffix),
+                    keywords,
                     regexes,
                     ac: None,
                     regex_set: None,
@@ -568,7 +672,7 @@ impl DomainSetBuilder {
                             .build(&self.keywords)?,
                     )
                 };
-                let (regex_set, regexes, domain_lookup) = if self.regex_patterns.is_empty() {
+                let (regex_set, mut regexes, domain_lookup) = if self.regex_patterns.is_empty() {
                     (None, Vec::new(), lookup_domain_fast as DomainLookupFn)
                 } else {
                     match RegexSet::new(&self.regex_patterns) {
@@ -588,11 +692,12 @@ impl DomainSetBuilder {
                         Err(err) => return Err(err.into()),
                     }
                 };
+                regexes.shrink_to_fit();
                 Ok(DomainSet {
-                    full: self.full,
-                    suffix: self.suffix,
-                    strict_suffix: self.strict_suffix,
-                    keywords: Vec::new(),
+                    full: shrink_str_set(self.full),
+                    suffix: shrink_str_set(self.suffix),
+                    strict_suffix: shrink_str_set(self.strict_suffix),
+                    keywords: Box::default(),
                     regexes,
                     ac,
                     regex_set,
@@ -606,10 +711,10 @@ impl DomainSetBuilder {
 type DomainLookupFn = fn(&DomainSet, &str) -> bool;
 
 struct DomainSet {
-    full: HashSet<String>,
-    suffix: HashSet<String>,
-    strict_suffix: HashSet<String>,
-    keywords: Vec<String>,
+    full: HashSet<Box<str>>,
+    suffix: HashSet<Box<str>>,
+    strict_suffix: HashSet<Box<str>>,
+    keywords: Box<[Box<str>]>,
     regexes: Vec<Regex>,
     ac: Option<AhoCorasick>,
     regex_set: Option<RegexSet>,
@@ -640,7 +745,7 @@ impl DomainSet {
 
 fn lookup_domain_compact(set: &DomainSet, domain: &str) -> bool {
     set.matches_exact_or_suffix(domain)
-        || set.keywords.iter().any(|k| domain.contains(k))
+        || set.keywords.iter().any(|k| domain.contains(&**k))
         || set.regexes.iter().any(|r| r.is_match(domain))
 }
 
@@ -670,12 +775,138 @@ pub(crate) fn canonicalize_ipnet(net: IpNet) -> IpNet {
     }
 }
 
+const HUGE_PAGE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Zero-initialized 2 MiB bitset backing `Dir24_8::full`.
+/// On Linux/Android it tries a 2 MiB-aligned anonymous `mmap` with `MADV_HUGEPAGE`,
+/// falling back to a boxed heap slice if mapping fails.
+enum HugeBitset {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    Mmap(std::ptr::NonNull<u64>),
+    Heap(Box<[u64]>),
+}
+
+// SAFETY: `HugeBitset` exclusively owns its mapped or boxed 2 MiB region,
+// and exposes it only through standard `&[u64]` / `&mut [u64]` borrows.
+unsafe impl Send for HugeBitset {}
+// SAFETY: Shared references only allow immutable reads from the owned region.
+unsafe impl Sync for HugeBitset {}
+
+impl HugeBitset {
+    const WORDS: usize = HUGE_PAGE_BYTES / std::mem::size_of::<u64>();
+
+    #[cfg(test)]
+    fn new_zeroed() -> Self {
+        Self::new(true)
+    }
+
+    fn new(use_huge_pages: bool) -> Self {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if use_huge_pages {
+            const RESERVE_BYTES: usize = 2 * HUGE_PAGE_BYTES;
+            // SAFETY: Anonymous private mapping of 4 MiB with no file descriptor.
+            let raw = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    RESERVE_BYTES,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if raw != libc::MAP_FAILED {
+                let raw_addr = raw as usize;
+                let aligned = (raw_addr + HUGE_PAGE_BYTES - 1) & !(HUGE_PAGE_BYTES - 1);
+                let head = aligned - raw_addr;
+                if head > 0 {
+                    // SAFETY: `raw_addr..aligned` is an unused leading prefix of our mapping.
+                    unsafe {
+                        libc::munmap(raw, head);
+                    }
+                }
+                let tail_start = aligned + HUGE_PAGE_BYTES;
+                let tail = (raw_addr + RESERVE_BYTES) - tail_start;
+                if tail > 0 {
+                    // SAFETY: `tail_start..raw_addr + RESERVE_BYTES` is an unused trailing suffix.
+                    unsafe {
+                        libc::munmap(tail_start as *mut libc::c_void, tail);
+                    }
+                }
+                if let Some(ptr) = std::ptr::NonNull::new(aligned as *mut u64) {
+                    // SAFETY: `aligned..aligned + HUGE_PAGE_BYTES` is mapped, page-aligned, and writable.
+                    // Hinting THP is best-effort; ignore return code.
+                    let _ = unsafe {
+                        libc::madvise(
+                            aligned as *mut libc::c_void,
+                            HUGE_PAGE_BYTES,
+                            libc::MADV_HUGEPAGE,
+                        )
+                    };
+                    return Self::Mmap(ptr);
+                }
+                // SAFETY: Unreachable on Linux/Android, unmap if address 0 were ever returned.
+                unsafe {
+                    libc::munmap(aligned as *mut libc::c_void, HUGE_PAGE_BYTES);
+                }
+            }
+        }
+        let _ = use_huge_pages;
+        Self::Heap(vec![0u64; Self::WORDS].into_boxed_slice())
+    }
+}
+
+impl std::ops::Deref for HugeBitset {
+    type Target = [u64];
+
+    #[inline]
+    fn deref(&self) -> &[u64] {
+        match self {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Self::Mmap(ptr) => {
+                // SAFETY: `ptr` points to a valid, exclusively owned, zero-initialized,
+                // 2 MiB-aligned region of `Self::WORDS` `u64` elements.
+                unsafe { std::slice::from_raw_parts(ptr.as_ptr(), Self::WORDS) }
+            }
+            Self::Heap(buf) => buf,
+        }
+    }
+}
+
+impl std::ops::DerefMut for HugeBitset {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u64] {
+        match self {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Self::Mmap(ptr) => {
+                // SAFETY: `&mut self` grants exclusive access to `Self::WORDS` initialized `u64`s.
+                unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), Self::WORDS) }
+            }
+            Self::Heap(buf) => buf,
+        }
+    }
+}
+
+impl Drop for HugeBitset {
+    fn drop(&mut self) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Self::Mmap(ptr) = self {
+            // SAFETY: `ptr` is the retained 2 MiB-aligned mapping of length `HUGE_PAGE_BYTES`.
+            unsafe {
+                libc::munmap(ptr.as_ptr().cast::<libc::c_void>(), HUGE_PAGE_BYTES);
+            }
+        }
+    }
+}
+
+const _: () = assert!(Dir24_8::FULL_WORDS * std::mem::size_of::<u64>() == HUGE_PAGE_BYTES);
+
 /// Compact 2-level DIR-24-8 table for IPv4 O(1) lookup:
 /// - `full`: 2^24-bit (2 MiB) bitset marking fully covered `/24` prefixes.
 /// - `partial_l16`: 2^16-bit (8 KiB) L1-cached summary marking `/16` blocks with `/25..=/32` entries.
 /// - `partial`: sorted `(prefix24, [u64; 4])` bitmasks for partially covered `/24` prefixes.
 struct Dir24_8 {
-    full: Box<[u64]>,
+    full: HugeBitset,
     partial_l16: Box<[u64; 1024]>,
     partial: Vec<(u32, [u64; 4])>,
 }
@@ -683,8 +914,8 @@ struct Dir24_8 {
 impl Dir24_8 {
     const FULL_WORDS: usize = 1 << 18; // 2^24 / 64 = 262,144 u64s = 2 MiB
 
-    fn build(v4: &[(u32, u32)]) -> Self {
-        let mut full = vec![0u64; Self::FULL_WORDS].into_boxed_slice();
+    fn build(v4: &[(u32, u32)], use_huge_pages: bool) -> Self {
+        let mut full = HugeBitset::new(use_huge_pages);
         let mut partial_map: HashMap<u32, [u64; 4]> = HashMap::new();
 
         #[inline]
@@ -761,6 +992,7 @@ impl Dir24_8 {
             }
         }
         partial.sort_unstable_by_key(|&(p24, _)| p24);
+        partial.shrink_to_fit();
 
         Self {
             full,
@@ -800,6 +1032,8 @@ fn lookup_v4_dir24_8(set: &IpSet, ip: u32) -> bool {
         .is_some_and(|table| table.contains(ip))
 }
 
+const DIR24_8_MIN_RANGES: usize = 64;
+
 struct IpSet {
     v4: Vec<(u32, u32)>,
     v6: Vec<(u128, u128)>,
@@ -814,6 +1048,25 @@ impl IpSet {
     }
 
     fn new_with_mode(nets: Vec<IpNet>, mode: IpMatcher) -> Self {
+        Self::new_with_opts(nets, mode, DIR24_8_MIN_RANGES, true)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn new_with_perf(nets: Vec<IpNet>, perf: &RoutePerf) -> Self {
+        Self::new_with_opts(
+            nets,
+            perf.ip_matcher,
+            perf.dir24_8_min_ranges,
+            perf.huge_pages,
+        )
+    }
+
+    fn new_with_opts(
+        nets: Vec<IpNet>,
+        mode: IpMatcher,
+        dir24_8_min_ranges: usize,
+        huge_pages: bool,
+    ) -> Self {
         let nets: Vec<IpNet> = nets.into_iter().map(canonicalize_ipnet).collect();
         // Aggregation removes overlaps and sorts canonical prefixes.
         let aggregated = IpNet::aggregate(&nets);
@@ -845,12 +1098,14 @@ impl IpSet {
                 }
             }
         }
-        let (dir24_8, v4_lookup) = if mode == IpMatcher::Dir24_8 && !v4.is_empty() {
-            (
-                Some(Box::new(Dir24_8::build(&v4))),
-                lookup_v4_dir24_8 as fn(&IpSet, u32) -> bool,
-            )
+        v6.shrink_to_fit();
+        let (dir24_8, v4_lookup) = if mode == IpMatcher::Dir24_8 && v4.len() >= dir24_8_min_ranges
+        {
+            let table = Box::new(Dir24_8::build(&v4, huge_pages));
+            v4 = Vec::new();
+            (Some(table), lookup_v4_dir24_8 as fn(&IpSet, u32) -> bool)
         } else {
+            v4.shrink_to_fit();
             (None, lookup_v4_binary_search as fn(&IpSet, u32) -> bool)
         };
         Self {
@@ -862,7 +1117,7 @@ impl IpSet {
     }
 
     fn is_empty(&self) -> bool {
-        self.v4.is_empty() && self.v6.is_empty()
+        self.v4.is_empty() && self.dir24_8.is_none() && self.v6.is_empty()
     }
 
     fn contains(&self, ip: IpAddr) -> bool {
@@ -1179,9 +1434,20 @@ mod tests {
         .collect();
 
         let bs = IpSet::new_with_mode(nets.clone(), IpMatcher::BinarySearch);
-        let dir = IpSet::new_with_mode(nets, IpMatcher::Dir24_8);
+        let dir_small = IpSet::new_with_mode(nets.clone(), IpMatcher::Dir24_8);
         assert!(bs.dir24_8.is_none());
-        assert!(dir.dir24_8.is_some());
+        assert!(dir_small.dir24_8.is_none());
+
+        let mut large_nets = nets;
+        for i in 0..DIR24_8_MIN_RANGES {
+            large_nets.push(format!("198.18.{}.0/24", i * 2).parse().unwrap());
+        }
+        let bs_large = IpSet::new_with_mode(large_nets.clone(), IpMatcher::BinarySearch);
+        let dir_large = IpSet::new_with_mode(large_nets, IpMatcher::Dir24_8);
+        assert!(bs_large.dir24_8.is_none());
+        assert!(dir_large.dir24_8.is_some());
+        assert!(dir_large.v4.is_empty());
+        assert!(!dir_large.is_empty());
 
         let probes = [
             "0.0.0.0",
@@ -1227,19 +1493,30 @@ mod tests {
         for raw in probes {
             let ip: IpAddr = raw.parse().unwrap();
             assert_eq!(
-                dir.contains(ip),
+                dir_small.contains(ip),
                 bs.contains(ip),
+                "mismatch for {raw}: dir24_8 fallback vs binary_search"
+            );
+            assert_eq!(
+                dir_large.contains(ip),
+                bs_large.contains(ip),
                 "mismatch for {raw}: dir24_8 vs binary_search"
             );
         }
+        assert!(dir_large.contains("198.18.0.1".parse().unwrap()));
+        assert!(!dir_large.contains("198.18.1.1".parse().unwrap()));
 
-        // Verify /0 full-space edge case.
+        // Verify /0 full-space edge case (small set falls back; also test Dir24_8 directly).
         let all_bs = IpSet::new_with_mode(vec!["0.0.0.0/0".parse().unwrap()], IpMatcher::BinarySearch);
         let all_dir = IpSet::new_with_mode(vec!["0.0.0.0/0".parse().unwrap()], IpMatcher::Dir24_8);
+        let full_table = Dir24_8::build(&[(0, u32::MAX)], false);
         for raw in ["0.0.0.0", "1.2.3.4", "127.0.0.1", "255.255.255.255"] {
             let ip: IpAddr = raw.parse().unwrap();
             assert!(all_bs.contains(ip));
             assert!(all_dir.contains(ip));
+            if let IpAddr::V4(v4) = ip {
+                assert!(full_table.contains(u32::from(v4)));
+            }
         }
 
         // Verify empty IPv4 set skips 2 MiB table allocation.
@@ -1247,6 +1524,24 @@ mod tests {
         assert!(v6_only.dir24_8.is_none());
         assert!(v6_only.contains("2001:db8::abcd".parse().unwrap()));
         assert!(!v6_only.contains("1.1.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn huge_bitset_is_zeroed_aligned_and_writable() {
+        let mut bits = HugeBitset::new_zeroed();
+        assert_eq!(bits.len(), Dir24_8::FULL_WORDS);
+        assert_eq!(bits.len() * std::mem::size_of::<u64>(), HUGE_PAGE_BYTES);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let HugeBitset::Mmap(ptr) = &bits {
+            assert_eq!(ptr.as_ptr() as usize % HUGE_PAGE_BYTES, 0);
+        }
+        assert!(bits.iter().all(|&w| w == 0));
+        let last = bits.len() - 1;
+        bits[0] = 0xdead_beef_cafe_babe;
+        bits[last] = 0x0123_4567_89ab_cdef;
+        assert_eq!(bits[0], 0xdead_beef_cafe_babe);
+        assert_eq!(bits[last], 0x0123_4567_89ab_cdef);
+        drop(bits);
     }
 
     #[test]
@@ -1310,6 +1605,7 @@ DOMAIN-KEYWORD,tracker
                 RoutePerf {
                     ip_matcher: IpMatcher::BinarySearch,
                     domain_matcher: mode,
+                    ..RoutePerf::default()
                 },
             )
             .unwrap();
@@ -1326,5 +1622,123 @@ DOMAIN-KEYWORD,tracker
                 Some("HIT".into())
             );
         }
+    }
+
+    #[test]
+    fn route_cache_hits_and_misses_and_dns_not_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let perf = RoutePerf {
+            route_cache_min: 4,
+            route_cache_max: 64,
+            route_cache_ttl: Duration::from_secs(60),
+            dynamic_scaling: true,
+            ..RoutePerf::default()
+        };
+        let router = Router::new_with_perf(
+            &[
+                "DOMAIN-SUFFIX,static.test,STATIC_HIT".into(),
+                "GEOIP,LAN,LAN_RESOLVED".into(),
+                "MATCH,FALLBACK".into(),
+            ],
+            dir.path(),
+            perf,
+        )
+        .unwrap();
+
+        // Static domain match is populated on miss and served from cache on hit.
+        let ctx_static = ctx_with("a.static.test", None, "127.0.0.1:1000");
+        assert_eq!(
+            router
+                .matched(&ctx_static, None, None)
+                .unwrap()
+                .map(|(t, _)| t),
+            Some("STATIC_HIT".into())
+        );
+        assert_eq!(router.cache_metrics(), (1, 4, 0, 1));
+        assert_eq!(
+            router
+                .matched(&ctx_static, None, None)
+                .unwrap()
+                .map(|(t, _)| t),
+            Some("STATIC_HIT".into())
+        );
+        assert_eq!(router.cache_metrics(), (1, 4, 1, 1));
+
+        // On-demand DNS resolution must NOT be cached so resolver stays invoked each time.
+        let ctx_dns = ctx_with("dynamic.test", None, "127.0.0.1:1000");
+        for expected_ip in ["192.168.1.10", "8.8.8.8"] {
+            let mut calls = 0;
+            let hit = router
+                .matched_with_resolver(&ctx_dns, None, None, |_| {
+                    calls += 1;
+                    Some(expected_ip.parse().unwrap())
+                })
+                .unwrap()
+                .map(|(t, _)| t);
+            assert_eq!(calls, 1);
+            let expected_target = if expected_ip == "192.168.1.10" {
+                "LAN_RESOLVED"
+            } else {
+                "FALLBACK"
+            };
+            assert_eq!(hit.as_deref(), Some(expected_target));
+        }
+        assert_eq!(router.cache_metrics().0, 1);
+        assert!(router.maintain_cache(Duration::from_secs(0)));
+        assert_eq!(router.cache_metrics().0, 0);
+    }
+
+    #[test]
+    fn route_cache_disabled_for_lua_and_src_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let perf = RoutePerf {
+            route_cache_min: 4,
+            route_cache_max: 64,
+            route_cache_ttl: Duration::from_secs(60),
+            dynamic_scaling: true,
+            ..RoutePerf::default()
+        };
+
+        let src_port_router = Router::new_with_perf(
+            &["SRC-PORT,12345,SRC".into(), "MATCH,DIRECT".into()],
+            dir.path(),
+            perf,
+        )
+        .unwrap();
+        assert!(src_port_router.cache.is_none());
+        assert_eq!(
+            src_port_router.select(&ctx_with("example.com", None, "127.0.0.1:12345")),
+            Some("SRC".into())
+        );
+        assert_eq!(
+            src_port_router.select(&ctx_with("example.com", None, "127.0.0.1:54321")),
+            Some("DIRECT".into())
+        );
+        assert_eq!(src_port_router.cache_metrics(), (0, 0, 0, 0));
+
+        let script = dir.path().join("route.lua");
+        std::fs::write(&script, "return function(_) return true end").unwrap();
+        let lua_router = Router::new_with_perf(
+            &["LUA,route.lua,LUA_TARGET".into(), "MATCH,DIRECT".into()],
+            dir.path(),
+            perf,
+        )
+        .unwrap();
+        assert!(lua_router.cache.is_none());
+        assert_eq!(
+            lua_router.select(&ctx_with("example.com", None, "127.0.0.1:1000")),
+            Some("LUA_TARGET".into())
+        );
+        assert_eq!(lua_router.cache_metrics(), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn huge_bitset_disabled_uses_heap() {
+        let mut bits = HugeBitset::new(false);
+        assert!(matches!(bits, HugeBitset::Heap(_)));
+        assert_eq!(bits.len(), Dir24_8::FULL_WORDS);
+        assert!(bits.iter().all(|&w| w == 0));
+        bits[0] = 42;
+        assert_eq!(bits[0], 42);
     }
 }

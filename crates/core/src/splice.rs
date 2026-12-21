@@ -97,7 +97,7 @@ fn transfer(from: &impl AsRawFd, to: &impl AsRawFd, len: usize) -> io::Result<us
                 to.as_raw_fd(),
                 ptr::null_mut(),
                 len,
-                libc::SPLICE_F_NONBLOCK,
+                libc::SPLICE_F_NONBLOCK | libc::SPLICE_F_MOVE,
             )
         };
         if n >= 0 {

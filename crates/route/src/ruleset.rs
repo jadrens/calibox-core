@@ -65,10 +65,14 @@ impl RuleSet {
         let perf = parser.perf;
         Ok(Self {
             domains: domains.build(perf.domain_matcher)?,
-            addresses: IpSet::new_with_mode(nets, perf.ip_matcher),
-            no_resolve_addresses: IpSet::new_with_mode(no_resolve_nets, perf.ip_matcher),
+            addresses: IpSet::new_with_perf(nets, &perf),
+            no_resolve_addresses: IpSet::new_with_perf(no_resolve_nets, &perf),
             classical,
         })
+    }
+
+    pub(super) fn classical(&self) -> &[Predicate] {
+        &self.classical
     }
 
     pub(super) fn eval(&self, flow: &Flow<'_>, allow_resolve: bool) -> MatchOutcome {

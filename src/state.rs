@@ -43,14 +43,23 @@ fn remove_corrupt_db_files(path: &Path) {
     }
 }
 
+static SQLITE_CACHE_KB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(256);
+
+pub(crate) fn set_sqlite_cache_kb(kb: usize) {
+    SQLITE_CACHE_KB.store(kb.clamp(64, 16384), std::sync::atomic::Ordering::Relaxed);
+}
+
 fn try_open_and_init_db(
     path: &Path,
     sync_mode: &str,
     schema_sql: &str,
 ) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
+    let cache_kb = SQLITE_CACHE_KB
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .clamp(64, 16384);
     conn.execute_batch(&format!(
-        "PRAGMA journal_mode = WAL;\nPRAGMA busy_timeout = 5000;\nPRAGMA synchronous = {sync_mode};"
+        "PRAGMA journal_mode = WAL;\nPRAGMA busy_timeout = 5000;\nPRAGMA synchronous = {sync_mode};\nPRAGMA cache_size = -{cache_kb};\nPRAGMA journal_size_limit = 1048576;"
     ))?;
     let check: String = conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
     if check != "ok" {

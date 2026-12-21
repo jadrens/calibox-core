@@ -1,8 +1,29 @@
 use anyhow::{Context, Result, ensure};
 use parking_lot::{Mutex, RwLock};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::{fs::File, io::ErrorKind, path::PathBuf};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SwitchBehavior {
+    #[default]
+    #[serde(rename = "reset-conn")]
+    ResetConn,
+    #[serde(rename = "keep-conn")]
+    KeepConn,
+    #[serde(rename = "trans-conn")]
+    TransConn,
+}
+
+impl SwitchBehavior {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ResetConn => "reset-conn",
+            Self::KeepConn => "keep-conn",
+            Self::TransConn => "trans-conn",
+        }
+    }
+}
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -13,11 +34,14 @@ pub struct Group {
     pub proxies: Vec<String>,
     #[serde(rename = "enable-hidden")]
     pub hidden: Option<bool>,
+    #[serde(default, rename = "switch-behavior", alias = "switch-behaviour")]
+    pub switch_behavior: SwitchBehavior,
 }
 
 pub struct Groups {
     nodes: HashSet<String>,
     choices: BTreeMap<String, Vec<String>>,
+    behaviors: BTreeMap<String, SwitchBehavior>,
     store: Option<PathBuf>,
     writer: Mutex<()>,
     selected: RwLock<BTreeMap<String, String>>,
@@ -35,6 +59,7 @@ impl Groups {
         all.insert("DIRECT".to_owned());
         all.insert("REJECT".to_owned());
         let mut choices = BTreeMap::new();
+        let mut behaviors = BTreeMap::new();
         let mut selected = BTreeMap::new();
         for group in groups {
             let name = group.name;
@@ -49,6 +74,7 @@ impl Groups {
                 name.clone(),
                 group.proxies.first().context("empty group")?.clone(),
             );
+            behaviors.insert(name.clone(), group.switch_behavior);
             choices.insert(name, group.proxies);
         }
         // Remove all groups whose dependencies are already known, including unselected edges.
@@ -74,6 +100,7 @@ impl Groups {
             store: None,
             writer: Mutex::new(()),
             choices,
+            behaviors,
             selected: RwLock::new(selected),
         })
     }
@@ -151,6 +178,9 @@ impl Groups {
         *self.selected.write() = next;
         Ok(())
     }
+    pub fn switch_behavior(&self, name: &str) -> Option<SwitchBehavior> {
+        self.behaviors.get(name).copied()
+    }
     pub fn snapshot(&self) -> Vec<(&str, &[String], String)> {
         let current = self.selected.read();
         self.choices
@@ -165,6 +195,7 @@ fn reject_unselected_loop_and_reselect() {
         name: name.into(),
         kind: "select".into(),
         hidden: None,
+        switch_behavior: SwitchBehavior::default(),
         proxies: vec!["DIRECT".into(), second.into()],
     };
     assert!(Groups::new([], vec![group("a", "b"), group("b", "a")]).is_err());
@@ -186,6 +217,7 @@ fn restore_valid_members_and_reject_failed_writes() {
                 name: "pool".into(),
                 kind: "select".into(),
                 hidden: None,
+                switch_behavior: SwitchBehavior::default(),
                 proxies: vec!["DIRECT".into(), second.into()],
             }],
         )
@@ -211,6 +243,7 @@ fn builtin_direct_and_reject_can_be_overridden_without_duplicates() {
             name: "pick".into(),
             kind: "select".into(),
             hidden: None,
+            switch_behavior: SwitchBehavior::default(),
             proxies: vec!["edge".into(), "DIRECT".into(), "REJECT".into()],
         }],
     )
@@ -230,10 +263,51 @@ fn builtin_direct_and_reject_can_be_overridden_without_duplicates() {
                     name: reserved.into(),
                     kind: "select".into(),
                     hidden: None,
+                    switch_behavior: SwitchBehavior::default(),
                     proxies: vec!["DIRECT".into()],
                 }],
             )
             .is_err()
         );
     }
+}
+
+#[test]
+fn switch_behavior_defaults_to_reset_and_supports_aliases() {
+    let def: Group = serde_json::from_value(serde_json::json!({
+        "name": "g1",
+        "type": "select",
+        "proxies": ["DIRECT"]
+    }))
+    .unwrap();
+    assert_eq!(def.switch_behavior, SwitchBehavior::ResetConn);
+    assert_eq!(def.switch_behavior.as_str(), "reset-conn");
+
+    let keep: Group = serde_json::from_value(serde_json::json!({
+        "name": "g2",
+        "type": "select",
+        "switch-behavior": "keep-conn",
+        "proxies": ["DIRECT"]
+    }))
+    .unwrap();
+    assert_eq!(keep.switch_behavior, SwitchBehavior::KeepConn);
+
+    let trans: Group = serde_json::from_value(serde_json::json!({
+        "name": "g3",
+        "type": "select",
+        "switch-behaviour": "trans-conn",
+        "proxies": ["DIRECT"]
+    }))
+    .unwrap();
+    assert_eq!(trans.switch_behavior, SwitchBehavior::TransConn);
+
+    assert!(
+        serde_json::from_value::<Group>(serde_json::json!({
+            "name": "bad",
+            "type": "select",
+            "switch-behavior": "invalid",
+            "proxies": ["DIRECT"]
+        }))
+        .is_err()
+    );
 }

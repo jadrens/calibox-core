@@ -119,6 +119,7 @@ impl Config {
     }
 }
 
+pub use debug::DnsPerf;
 pub use server::{Resolver, prepare, serve};
 
 pub fn is_valid_fake_ip_filter_entry(pattern: &str) -> bool {

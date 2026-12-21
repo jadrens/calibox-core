@@ -14,11 +14,53 @@ use tokio::sync::watch;
 
 use super::Resolver;
 
-const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(30);
-const DEFAULT_CACHE_CAPACITY: usize = 1024;
-const DEFAULT_MSG_CACHE_CAPACITY: usize = 2048;
+pub(crate) const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(30);
+pub(crate) const DEFAULT_CACHE_CAPACITY: usize = 1024;
+pub(crate) const DEFAULT_MSG_CACHE_CAPACITY: usize = 2048;
 const MAX_MSG_CACHE_TTL: Duration = Duration::from_secs(3600);
 const MAX_NEGATIVE_MSG_CACHE_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DnsPerf {
+    pub answer_cache_min: usize,
+    pub answer_cache_max: usize,
+    pub message_cache_min: usize,
+    pub message_cache_max: usize,
+    pub dynamic_scaling: bool,
+}
+
+impl Default for DnsPerf {
+    fn default() -> Self {
+        Self {
+            answer_cache_min: DEFAULT_CACHE_CAPACITY,
+            answer_cache_max: DEFAULT_CACHE_CAPACITY,
+            message_cache_min: DEFAULT_MSG_CACHE_CAPACITY,
+            message_cache_max: DEFAULT_MSG_CACHE_CAPACITY,
+            dynamic_scaling: false,
+        }
+    }
+}
+
+fn initial_cache_cap(min_entries: usize, max_entries: usize, dynamic_scaling: bool) -> usize {
+    if max_entries == 0 {
+        0
+    } else if dynamic_scaling {
+        min_entries.min(max_entries).max(1)
+    } else {
+        max_entries
+    }
+}
+
+fn is_miss_flood(hits: u64, misses: u64) -> bool {
+    misses >= 64 && hits.saturating_mul(10) < misses
+}
+
+fn should_grow(hits: u64, misses: u64) -> bool {
+    if is_miss_flood(hits, misses) {
+        return false;
+    }
+    misses < 32 || (hits > 0 && hits.saturating_mul(5) >= misses)
+}
 
 impl Resolver {
     pub async fn query(&self, name: &str, kind: &str) -> Result<Value> {
@@ -205,15 +247,33 @@ type InFlightResult = Option<std::result::Result<Vec<IpAddr>, String>>;
 struct CacheEntry {
     addresses: Vec<IpAddr>,
     expires_at: Instant,
+    last_hit: Instant,
     seq: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct CacheState {
     generation: u64,
     next_seq: u64,
+    current_cap: usize,
+    hits: u64,
+    misses: u64,
     entries: HashMap<String, CacheEntry>,
     in_flight: HashMap<String, (u64, watch::Receiver<InFlightResult>)>,
+}
+
+impl CacheState {
+    fn new(current_cap: usize) -> Self {
+        Self {
+            generation: 0,
+            next_seq: 0,
+            current_cap,
+            hits: 0,
+            misses: 0,
+            entries: HashMap::new(),
+            in_flight: HashMap::new(),
+        }
+    }
 }
 
 struct InFlightGuard<'a> {
@@ -246,7 +306,9 @@ impl Drop for InFlightGuard<'_> {
 #[derive(Debug)]
 pub(crate) struct AnswerCache {
     ttl: Duration,
+    min_entries: usize,
     max_entries: usize,
+    dynamic_scaling: bool,
     state: Mutex<CacheState>,
 }
 
@@ -258,26 +320,51 @@ impl Default for AnswerCache {
 
 impl AnswerCache {
     pub(crate) fn with_config(ttl: Duration, max_entries: usize) -> Self {
+        Self::with_perf(ttl, max_entries, max_entries, false)
+    }
+
+    pub(crate) fn with_perf(
+        ttl: Duration,
+        min_entries: usize,
+        max_entries: usize,
+        dynamic_scaling: bool,
+    ) -> Self {
+        let min_entries = min_entries.min(max_entries);
+        let current_cap = initial_cache_cap(min_entries, max_entries, dynamic_scaling);
         Self {
             ttl,
+            min_entries,
             max_entries,
-            state: Mutex::new(CacheState::default()),
+            dynamic_scaling,
+            state: Mutex::new(CacheState::new(current_cap)),
         }
     }
 
     #[cfg(test)]
+    pub(crate) fn stats(&self) -> (usize, usize, u64, u64) {
+        let state = self.lock_state();
+        (state.entries.len(), state.current_cap, state.hits, state.misses)
+    }
+
+    #[cfg(test)]
     pub(crate) fn get(&self, name: &str) -> Option<Vec<IpAddr>> {
+        if self.max_entries == 0 {
+            return None;
+        }
         let key = normalize_cache_key(name)?;
         let now = Instant::now();
         let mut state = self.lock_state();
-        match state.entries.get(&key) {
-            Some(entry) if entry.expires_at > now => Some(entry.addresses.clone()),
-            Some(_) => {
-                state.entries.remove(&key);
-                None
+        if let Some(entry) = state.entries.get_mut(&key) {
+            if entry.expires_at > now {
+                entry.last_hit = now;
+                let addresses = entry.addresses.clone();
+                state.hits = state.hits.saturating_add(1);
+                return Some(addresses);
             }
-            None => None,
+            state.entries.remove(&key);
         }
+        state.misses = state.misses.saturating_add(1);
+        None
     }
 
     #[cfg(test)]
@@ -295,8 +382,64 @@ impl AnswerCache {
     pub(crate) fn flush(&self) {
         let mut state = self.lock_state();
         state.entries.clear();
+        state.entries.shrink_to_fit();
         state.in_flight.clear();
+        state.hits = 0;
+        state.misses = 0;
+        if self.dynamic_scaling {
+            state.current_cap = initial_cache_cap(self.min_entries, self.max_entries, true);
+        }
         state.generation = state.generation.wrapping_add(1);
+    }
+
+    pub(crate) fn maintain(&self, idle_timeout: Duration) -> bool {
+        if self.max_entries == 0 {
+            return false;
+        }
+        let now = Instant::now();
+        let mut state = self.lock_state();
+        let before_len = state.entries.len();
+        let dynamic = self.dynamic_scaling;
+        state.entries.retain(|_, entry| {
+            if entry.expires_at <= now {
+                return false;
+            }
+            if dynamic && now.saturating_duration_since(entry.last_hit) >= idle_timeout {
+                return false;
+            }
+            true
+        });
+        let mut evicted = state.entries.len() < before_len;
+        let mut shrank = false;
+
+        if self.dynamic_scaling {
+            let floor = self.min_entries.max(1);
+            let under_utilized = state.entries.len() < state.current_cap / 4;
+            let flood = is_miss_flood(state.hits, state.misses);
+            if (under_utilized || flood) && state.current_cap > floor {
+                state.current_cap = (state.current_cap / 2).max(floor);
+                shrank = true;
+            }
+            while state.entries.len() > state.current_cap {
+                let Some(oldest_key) = state
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| (entry.expires_at, entry.seq))
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                state.entries.remove(&oldest_key);
+                evicted = true;
+            }
+        }
+
+        if (evicted || shrank)
+            && state.entries.capacity() > state.entries.len().saturating_mul(2) + 8
+        {
+            state.entries.shrink_to_fit();
+        }
+        evicted || shrank
     }
 
     #[cfg(test)]
@@ -343,11 +486,17 @@ impl AnswerCache {
             let wait_rx = {
                 let now = Instant::now();
                 let mut state = self.lock_state();
-                if let Some(entry) = state.entries.get(&key) {
-                    if entry.expires_at > now {
-                        return Ok(entry.addresses.clone());
+                if self.max_entries > 0 {
+                    if let Some(entry) = state.entries.get_mut(&key) {
+                        if entry.expires_at > now {
+                            entry.last_hit = now;
+                            let addresses = entry.addresses.clone();
+                            state.hits = state.hits.saturating_add(1);
+                            return Ok(addresses);
+                        }
+                        state.entries.remove(&key);
                     }
-                    state.entries.remove(&key);
+                    state.misses = state.misses.saturating_add(1);
                 }
                 if let Some((_, rx)) = state.in_flight.get(&key) {
                     Some(rx.clone())
@@ -410,9 +559,16 @@ impl AnswerCache {
         ttl: Duration,
     ) {
         let now = Instant::now();
-        if !state.entries.contains_key(&key) && state.entries.len() >= self.max_entries {
+        if !state.entries.contains_key(&key) && state.entries.len() >= state.current_cap {
             state.entries.retain(|_, entry| entry.expires_at > now);
-            while state.entries.len() >= self.max_entries {
+            if state.entries.len() >= state.current_cap
+                && self.dynamic_scaling
+                && state.current_cap < self.max_entries
+                && should_grow(state.hits, state.misses)
+            {
+                state.current_cap = state.current_cap.saturating_mul(2).min(self.max_entries);
+            }
+            while state.entries.len() >= state.current_cap {
                 let Some(oldest_key) = state
                     .entries
                     .iter()
@@ -432,6 +588,7 @@ impl AnswerCache {
             CacheEntry {
                 addresses,
                 expires_at: now + ttl,
+                last_hit: now,
                 seq,
             },
         );
@@ -452,17 +609,35 @@ struct CachedMessage {
     message: Message,
     inserted_at: Instant,
     expires_at: Instant,
+    last_hit: Instant,
     seq: u64,
 }
 
 type MsgInFlightResult = Option<std::result::Result<(Message, Instant), String>>;
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct MessageCacheState {
     generation: u64,
     next_seq: u64,
+    current_cap: usize,
+    hits: u64,
+    misses: u64,
     entries: HashMap<MessageCacheKey, CachedMessage>,
     in_flight: HashMap<MessageCacheKey, (u64, watch::Receiver<MsgInFlightResult>)>,
+}
+
+impl MessageCacheState {
+    fn new(current_cap: usize) -> Self {
+        Self {
+            generation: 0,
+            next_seq: 0,
+            current_cap,
+            hits: 0,
+            misses: 0,
+            entries: HashMap::new(),
+            in_flight: HashMap::new(),
+        }
+    }
 }
 
 struct MsgInFlightGuard<'a> {
@@ -488,7 +663,9 @@ impl Drop for MsgInFlightGuard<'_> {
 /// and singleflight deduplication for upstream raw-packet exchanges.
 #[derive(Debug)]
 pub(crate) struct MessageCache {
+    min_entries: usize,
     max_entries: usize,
+    dynamic_scaling: bool,
     state: Mutex<MessageCacheState>,
 }
 
@@ -500,17 +677,91 @@ impl Default for MessageCache {
 
 impl MessageCache {
     pub(crate) fn with_capacity(max_entries: usize) -> Self {
+        Self::with_perf(max_entries, max_entries, false)
+    }
+
+    pub(crate) fn with_perf(
+        min_entries: usize,
+        max_entries: usize,
+        dynamic_scaling: bool,
+    ) -> Self {
+        let min_entries = min_entries.min(max_entries);
+        let current_cap = initial_cache_cap(min_entries, max_entries, dynamic_scaling);
         Self {
+            min_entries,
             max_entries,
-            state: Mutex::new(MessageCacheState::default()),
+            dynamic_scaling,
+            state: Mutex::new(MessageCacheState::new(current_cap)),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> (usize, usize, u64, u64) {
+        let state = self.lock_state();
+        (state.entries.len(), state.current_cap, state.hits, state.misses)
     }
 
     pub(crate) fn flush(&self) {
         let mut state = self.lock_state();
         state.entries.clear();
+        state.entries.shrink_to_fit();
         state.in_flight.clear();
+        state.hits = 0;
+        state.misses = 0;
+        if self.dynamic_scaling {
+            state.current_cap = initial_cache_cap(self.min_entries, self.max_entries, true);
+        }
         state.generation = state.generation.wrapping_add(1);
+    }
+
+    pub(crate) fn maintain(&self, idle_timeout: Duration) -> bool {
+        if self.max_entries == 0 {
+            return false;
+        }
+        let now = Instant::now();
+        let mut state = self.lock_state();
+        let before_len = state.entries.len();
+        let dynamic = self.dynamic_scaling;
+        state.entries.retain(|_, entry| {
+            if entry.expires_at <= now {
+                return false;
+            }
+            if dynamic && now.saturating_duration_since(entry.last_hit) >= idle_timeout {
+                return false;
+            }
+            true
+        });
+        let mut evicted = state.entries.len() < before_len;
+        let mut shrank = false;
+
+        if self.dynamic_scaling {
+            let floor = self.min_entries.max(1);
+            let under_utilized = state.entries.len() < state.current_cap / 4;
+            let flood = is_miss_flood(state.hits, state.misses);
+            if (under_utilized || flood) && state.current_cap > floor {
+                state.current_cap = (state.current_cap / 2).max(floor);
+                shrank = true;
+            }
+            while state.entries.len() > state.current_cap {
+                let Some(oldest_key) = state
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| (entry.expires_at, entry.seq))
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                state.entries.remove(&oldest_key);
+                evicted = true;
+            }
+        }
+
+        if (evicted || shrank)
+            && state.entries.capacity() > state.entries.len().saturating_mul(2) + 8
+        {
+            state.entries.shrink_to_fit();
+        }
+        evicted || shrank
     }
 
     pub(crate) async fn lookup_or_exchange<F, Fut>(
@@ -530,11 +781,17 @@ impl MessageCache {
             let wait_rx = {
                 let now = Instant::now();
                 let mut state = self.lock_state();
-                if let Some(entry) = state.entries.get(&key) {
-                    if entry.expires_at > now {
-                        return Ok(prepare_cached_response(entry, request, now));
+                if self.max_entries > 0 {
+                    if let Some(entry) = state.entries.get_mut(&key) {
+                        if entry.expires_at > now {
+                            entry.last_hit = now;
+                            let resp = prepare_cached_response(entry, request, now);
+                            state.hits = state.hits.saturating_add(1);
+                            return Ok(resp);
+                        }
+                        state.entries.remove(&key);
                     }
-                    state.entries.remove(&key);
+                    state.misses = state.misses.saturating_add(1);
                 }
                 if let Some((_, rx)) = state.in_flight.get(&key) {
                     Some(rx.clone())
@@ -555,6 +812,7 @@ impl MessageCache {
                                 message: msg.clone(),
                                 inserted_at: *inserted_at,
                                 expires_at: *inserted_at,
+                                last_hit: *inserted_at,
                                 seq: 0,
                             };
                             return Ok(prepare_cached_response(&entry, request, Instant::now()));
@@ -606,9 +864,16 @@ impl MessageCache {
         now: Instant,
         ttl: Duration,
     ) {
-        if !state.entries.contains_key(&key) && state.entries.len() >= self.max_entries {
+        if !state.entries.contains_key(&key) && state.entries.len() >= state.current_cap {
             state.entries.retain(|_, entry| entry.expires_at > now);
-            while state.entries.len() >= self.max_entries {
+            if state.entries.len() >= state.current_cap
+                && self.dynamic_scaling
+                && state.current_cap < self.max_entries
+                && should_grow(state.hits, state.misses)
+            {
+                state.current_cap = state.current_cap.saturating_mul(2).min(self.max_entries);
+            }
+            while state.entries.len() >= state.current_cap {
                 let Some(oldest_key) = state
                     .entries
                     .iter()
@@ -629,6 +894,7 @@ impl MessageCache {
                 message,
                 inserted_at: now,
                 expires_at: now + ttl,
+                last_hit: now,
                 seq,
             },
         );
@@ -1218,5 +1484,292 @@ mod tests {
             .unwrap();
         assert_eq!(resp4.id(), 4004);
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn answer_cache_dynamic_grow_shrink_and_zero_cap() {
+        // Zero capacity skips caching while preserving singleflight deduplication.
+        let zero = Arc::new(AnswerCache::with_perf(Duration::from_secs(30), 0, 0, true));
+        assert_eq!(zero.stats(), (0, 0, 0, 0));
+        zero.insert("zero.example", vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]);
+        assert!(zero.get("zero.example").is_none());
+        assert!(!zero.maintain(Duration::from_secs(1)));
+
+        let seq_calls = Arc::new(AtomicUsize::new(0));
+        for _ in 0..2 {
+            let calls = Arc::clone(&seq_calls);
+            zero.lookup_or_resolve::<_, _, anyhow::Error>("zero.example", || async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok((
+                    vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))],
+                    Duration::from_secs(30),
+                ))
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(seq_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(zero.stats().0, 0);
+
+        let sf_calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let cache = Arc::clone(&zero);
+            let calls = Arc::clone(&sf_calls);
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            handles.push(tokio::spawn(async move {
+                cache
+                    .lookup_or_resolve::<_, _, anyhow::Error>("zero-sf.example", || async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        started.notify_one();
+                        release.notified().await;
+                        Ok((
+                            vec![IpAddr::V4(Ipv4Addr::new(1, 0, 0, 1))],
+                            Duration::from_secs(30),
+                        ))
+                    })
+                    .await
+                    .unwrap()
+            }));
+        }
+        started.notified().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        release.notify_waiters();
+        for h in handles {
+            assert_eq!(h.await.unwrap(), vec![IpAddr::V4(Ipv4Addr::new(1, 0, 0, 1))]);
+        }
+        assert_eq!(sf_calls.load(Ordering::SeqCst), 1);
+
+        // Dynamic scaling grows on healthy reuse and shrinks on idle/flood/flush.
+        let dyn_cache = AnswerCache::with_perf(Duration::from_secs(30), 2, 8, true);
+        assert_eq!(dyn_cache.stats(), (0, 2, 0, 0));
+        for i in 0..2u8 {
+            let name = format!("hot-{i}.example");
+            dyn_cache
+                .lookup_or_resolve::<_, _, anyhow::Error>(&name, || async move {
+                    Ok((
+                        vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, i + 1))],
+                        Duration::from_secs(30),
+                    ))
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(dyn_cache.stats().0, 2);
+        assert_eq!(dyn_cache.stats().1, 2);
+        // Generate healthy hits before pushing past current_cap.
+        assert!(dyn_cache.get("hot-0.example").is_some());
+        assert!(dyn_cache.get("hot-1.example").is_some());
+        dyn_cache
+            .lookup_or_resolve::<_, _, anyhow::Error>("hot-2.example", || async {
+                Ok((
+                    vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3))],
+                    Duration::from_secs(30),
+                ))
+            })
+            .await
+            .unwrap();
+        let (len, cap, hits, _) = dyn_cache.stats();
+        assert_eq!(len, 3);
+        assert_eq!(cap, 4);
+        assert_eq!(hits, 2);
+
+        // Flush resets capacity back to min_entries.
+        dyn_cache.flush();
+        assert_eq!(dyn_cache.stats(), (0, 2, 0, 0));
+
+        // Random one-shot miss flood must not grow to max and maintain shrinks back to floor.
+        let flood_cache = AnswerCache::with_perf(Duration::from_secs(30), 2, 64, true);
+        for i in 0..70u32 {
+            let name = format!("miss-{i}.example");
+            flood_cache
+                .lookup_or_resolve::<_, _, anyhow::Error>(&name, || async move {
+                    Ok((
+                        vec![IpAddr::V4(Ipv4Addr::new(10, 1, (i / 256) as u8, (i % 256) as u8))],
+                        Duration::from_secs(30),
+                    ))
+                })
+                .await
+                .unwrap();
+        }
+        let (_, cap_before_maintain, hits, misses) = flood_cache.stats();
+        assert_eq!(hits, 0);
+        assert_eq!(misses, 70);
+        assert!(cap_before_maintain < 64, "cap must not grow to max under miss flood: {cap_before_maintain}");
+        assert!(flood_cache.maintain(Duration::from_secs(60)));
+        let (len_after, cap_after, _, _) = flood_cache.stats();
+        assert!(cap_after < cap_before_maintain);
+        assert!(len_after <= cap_after);
+
+        // Idle timeout evicts entries and halves capacity down toward min_entries.
+        let idle_cache = AnswerCache::with_perf(Duration::from_secs(30), 2, 8, true);
+        for i in 0..4u8 {
+            idle_cache.insert(
+                &format!("idle-{i}.example"),
+                vec![IpAddr::V4(Ipv4Addr::new(10, 2, 0, i + 1))],
+            );
+        }
+        assert_eq!(idle_cache.stats().1, 4);
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(idle_cache.maintain(Duration::from_millis(10)));
+        assert_eq!(idle_cache.stats().0, 0);
+        assert_eq!(idle_cache.stats().1, 2);
+    }
+
+    #[tokio::test]
+    async fn message_cache_dynamic_grow_shrink_and_zero_cap() {
+        let make_req = |id: u16, name: &str| {
+            let mut m = Message::new();
+            m.set_id(id)
+                .set_message_type(MessageType::Query)
+                .set_op_code(OpCode::Query)
+                .set_recursion_desired(true)
+                .add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
+            m
+        };
+        let make_resp = |id: u16, name: &str, ip: Ipv4Addr| {
+            let mut r = Message::new();
+            r.set_id(id)
+                .set_message_type(MessageType::Response)
+                .set_response_code(ResponseCode::NoError)
+                .add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A))
+                .add_answer(Record::from_rdata(
+                    Name::from_ascii(name).unwrap(),
+                    60,
+                    RData::A(A(ip)),
+                ));
+            r
+        };
+
+        // Zero capacity skips caching while preserving singleflight deduplication.
+        let zero = Arc::new(MessageCache::with_perf(0, 0, true));
+        assert_eq!(zero.stats(), (0, 0, 0, 0));
+        assert!(!zero.maintain(Duration::from_secs(1)));
+        let seq_calls = Arc::new(AtomicUsize::new(0));
+        for id in [1u16, 2u16] {
+            let req = make_req(id, "zero.example.");
+            let calls = Arc::clone(&seq_calls);
+            let resp = zero
+                .lookup_or_exchange(&req, || async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(make_resp(id, "zero.example.", Ipv4Addr::new(1, 1, 1, 1)))
+                })
+                .await
+                .unwrap();
+            assert_eq!(resp.id(), id);
+        }
+        assert_eq!(seq_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(zero.stats().0, 0);
+
+        let sf_calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut handles = Vec::new();
+        for id in 10u16..18u16 {
+            let cache = Arc::clone(&zero);
+            let calls = Arc::clone(&sf_calls);
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            let req = make_req(id, "zero-sf.example.");
+            handles.push(tokio::spawn(async move {
+                cache
+                    .lookup_or_exchange(&req, || async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        started.notify_one();
+                        release.notified().await;
+                        Ok(make_resp(id, "zero-sf.example.", Ipv4Addr::new(1, 0, 0, 1)))
+                    })
+                    .await
+                    .unwrap()
+            }));
+        }
+        started.notified().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        release.notify_waiters();
+        for h in handles {
+            assert_eq!(h.await.unwrap().answers().len(), 1);
+        }
+        assert_eq!(sf_calls.load(Ordering::SeqCst), 1);
+
+        // Dynamic scaling grows on healthy reuse and shrinks on idle/flood/flush.
+        let dyn_cache = MessageCache::with_perf(2, 8, true);
+        assert_eq!(dyn_cache.stats(), (0, 2, 0, 0));
+        for i in 0..2u8 {
+            let name = format!("hot-{i}.example.");
+            let req = make_req(u16::from(i) + 1, &name);
+            let name_owned = name.clone();
+            dyn_cache
+                .lookup_or_exchange(&req, || async move {
+                    Ok(make_resp(
+                        u16::from(i) + 1,
+                        &name_owned,
+                        Ipv4Addr::new(198, 51, 100, i + 1),
+                    ))
+                })
+                .await
+                .unwrap();
+        }
+        for i in 0..2u8 {
+            let name = format!("hot-{i}.example.");
+            let req = make_req(u16::from(i) + 100, &name);
+            let resp = dyn_cache
+                .lookup_or_exchange(&req, || async { bail!("expected cache hit") })
+                .await
+                .unwrap();
+            assert_eq!(resp.id(), u16::from(i) + 100);
+        }
+        let req3 = make_req(3, "hot-2.example.");
+        dyn_cache
+            .lookup_or_exchange(&req3, || async {
+                Ok(make_resp(3, "hot-2.example.", Ipv4Addr::new(198, 51, 100, 3)))
+            })
+            .await
+            .unwrap();
+        let (len, cap, hits, _) = dyn_cache.stats();
+        assert_eq!(len, 3);
+        assert_eq!(cap, 4);
+        assert_eq!(hits, 2);
+
+        // Idle timeout evicts entries and halves capacity back to min_entries.
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(dyn_cache.maintain(Duration::from_millis(10)));
+        assert_eq!(dyn_cache.stats().0, 0);
+        assert_eq!(dyn_cache.stats().1, 2);
+
+        // Random one-shot miss flood must not grow to max and maintain shrinks back to floor.
+        let flood_cache = MessageCache::with_perf(2, 64, true);
+        for i in 0..70u32 {
+            let name = format!("miss-{i}.example.");
+            let req = make_req((i + 1) as u16, &name);
+            let name_owned = name.clone();
+            flood_cache
+                .lookup_or_exchange(&req, || async move {
+                    Ok(make_resp(
+                        (i + 1) as u16,
+                        &name_owned,
+                        Ipv4Addr::new(203, 0, (i / 256) as u8, (i % 256) as u8),
+                    ))
+                })
+                .await
+                .unwrap();
+        }
+        let (_, cap_before_maintain, hits, misses) = flood_cache.stats();
+        assert_eq!(hits, 0);
+        assert_eq!(misses, 70);
+        assert!(
+            cap_before_maintain < 64,
+            "cap must not grow to max under miss flood: {cap_before_maintain}"
+        );
+        assert!(flood_cache.maintain(Duration::from_secs(60)));
+        let (len_after, cap_after, _, _) = flood_cache.stats();
+        assert!(cap_after < cap_before_maintain);
+        assert!(len_after <= cap_after);
+
+        // Flush clears entries and resets capacity to min_entries.
+        flood_cache.flush();
+        assert_eq!(flood_cache.stats(), (0, 2, 0, 0));
     }
 }

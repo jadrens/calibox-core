@@ -7,9 +7,16 @@ use tokio::net::TcpListener;
 
 fn map_adtp_perf(perf: calibox_config::ResolvedPerf) -> calibox_adtp::AdtpPerf {
     let profile = match perf.profile {
-        calibox_config::PerfProfile::LowMemory => calibox_adtp::PerfProfile::LowMemory,
-        calibox_config::PerfProfile::Balanced => calibox_adtp::PerfProfile::Balanced,
-        calibox_config::PerfProfile::MaxThroughput => calibox_adtp::PerfProfile::MaxThroughput,
+        calibox_config::PerfProfile::LowMem
+        | calibox_config::PerfProfile::LowCompute
+        | calibox_config::PerfProfile::ClientLite
+        | calibox_config::PerfProfile::ServerLite => calibox_adtp::PerfProfile::LowMemory,
+        calibox_config::PerfProfile::Client
+        | calibox_config::PerfProfile::Server
+        | calibox_config::PerfProfile::Dynamic => calibox_adtp::PerfProfile::Balanced,
+        calibox_config::PerfProfile::ClientHeavy
+        | calibox_config::PerfProfile::ServerHeavy
+        | calibox_config::PerfProfile::MaxThroughput => calibox_adtp::PerfProfile::MaxThroughput,
     };
     let mut adtp_perf = calibox_adtp::AdtpPerf::from_profile(profile);
     adtp_perf.gf256_fec = match perf.gf256_fec {

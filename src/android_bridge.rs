@@ -3098,6 +3098,7 @@ struct ConvertedGroup {
     name: String,
     kind: String,
     hidden: Option<bool>,
+    switch_behavior: Option<String>,
     proxies: Vec<String>,
 }
 
@@ -3138,10 +3139,17 @@ fn convert_groups(
             }
         };
         let hidden = if kind == "dialer" {
-            yaml_bool(group.get("hidden"))
+            yaml_bool(group.get("hidden")).or_else(|| yaml_bool(group.get("enable-hidden")))
         } else {
             None
         };
+        let switch_behavior = group
+            .get("switch-behavior")
+            .or_else(|| group.get("switch-behaviour"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| matches!(*s, "reset-conn" | "keep-conn" | "trans-conn"))
+            .map(str::to_owned);
         let mut members = Vec::new();
         let mut seen_members = HashSet::new();
         if let Some(list) = group.get("proxies").and_then(Value::as_array) {
@@ -3160,6 +3168,7 @@ fn convert_groups(
             name: name.to_owned(),
             kind,
             hidden,
+            switch_behavior,
             proxies: members,
         });
     }
@@ -3197,6 +3206,9 @@ fn convert_groups(
             obj.insert("proxies".to_owned(), json!(g.proxies));
             if let Some(hidden) = g.hidden {
                 obj.insert("enable-hidden".to_owned(), json!(hidden));
+            }
+            if let Some(sb) = g.switch_behavior {
+                obj.insert("switch-behavior".to_owned(), json!(sb));
             }
             Value::Object(obj)
         })

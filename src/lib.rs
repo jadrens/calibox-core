@@ -7,11 +7,14 @@ mod delay;
 mod dialer;
 mod engine;
 mod fullcone;
+mod mem;
+mod pipeline;
 mod platform;
 mod reload;
 mod sniff;
 mod state;
 mod stats;
+mod switch;
 mod upgrade;
 use anyhow::{Context, Result, ensure};
 use calibox_config::Config;
@@ -22,6 +25,21 @@ use tokio::{net::TcpListener, task::JoinSet};
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod vpn;
+
+pub use mem::configure_allocator;
+
+/// Best-effort read of `perf` from `path` to configure glibc allocator arenas and trim
+/// thresholds before Tokio spawns worker threads. Falls back to default tuning on error.
+pub fn configure_allocator_for_config(path: &std::path::Path) {
+    if let Ok(cfg) = Config::load_unvalidated(path)
+        && cfg.perf.validate().is_ok()
+    {
+        let perf = cfg.perf.resolve();
+        mem::configure_allocator_with(perf.allocator_arenas, perf.allocator_trim);
+    } else {
+        mem::configure_allocator();
+    }
+}
 
 pub fn maybe_handle_env_commands() -> Result<bool> {
     #[cfg(unix)]
