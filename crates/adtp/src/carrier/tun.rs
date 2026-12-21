@@ -381,7 +381,8 @@ fn unpack_length_framed_packets(
 fn allocate_point_to_point_v4_subnet(seed: u16) -> (Ipv4Addr, Ipv4Addr, u8) {
     // Pick a /30 inside 100.127.0.0/16 (RFC 6598 CGNAT upper block, disjoint from Fake-IP
     // 198.18.0.0/15 & 28.0.0.0/8 and LAN 10/8, 172.16/12, 192.168/16) that does not overlap
-    // any active route in `/proc/net/route`.
+    // any active route in `/proc/net/route` or any assigned IPv4 interface prefix (including
+    // `IFA_F_NOPREFIXROUTE` interfaces such as the primary TUN device).
     let routes = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
     let mut used_prefixes: Vec<(u32, u32)> = Vec::new();
     for line in routes.lines().skip(1) {
@@ -398,6 +399,33 @@ fn allocate_point_to_point_v4_subnet(seed: u16) -> (Ipv4Addr, Ipv4Addr, u8) {
         }
     }
 
+    // SAFETY: getifaddrs allocates a linked list freed by freeifaddrs before returning.
+    unsafe {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifap) == 0 {
+            let mut cur = ifap;
+            while !cur.is_null() {
+                let ifa = &*cur;
+                if !ifa.ifa_addr.is_null()
+                    && !ifa.ifa_netmask.is_null()
+                    && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET
+                    && (*ifa.ifa_netmask).sa_family as i32 == libc::AF_INET
+                {
+                    let sin_addr = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                    let sin_mask = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
+                    let addr = u32::from_be(sin_addr.sin_addr.s_addr);
+                    let mask = u32::from_be(sin_mask.sin_addr.s_addr);
+                    if mask != 0 {
+                        used_prefixes.push((addr & mask, mask));
+                    }
+                }
+                cur = ifa.ifa_next;
+            }
+            libc::freeifaddrs(ifap);
+        }
+    }
+
+    let cand_mask: u32 = !3u32;
     for step in 0..1024u16 {
         let idx = seed.wrapping_add(step);
         let third = 40u8.wrapping_add((idx >> 6) as u8 % 200);
@@ -405,9 +433,10 @@ fn allocate_point_to_point_v4_subnet(seed: u16) -> (Ipv4Addr, Ipv4Addr, u8) {
         let tun_host = Ipv4Addr::new(100, 127, third, fourth_base + 1);
         let fake_peer = Ipv4Addr::new(100, 127, third, fourth_base + 2);
         let cand_u32 = u32::from(tun_host);
+        let cand_net = cand_u32 & cand_mask;
         let conflict = used_prefixes
             .iter()
-            .any(|&(net, mask)| mask != 0 && (cand_u32 & mask) == net);
+            .any(|&(net, mask)| mask != 0 && ((cand_u32 & mask) == net || (net & cand_mask) == cand_net));
         if !conflict {
             return (tun_host, fake_peer, 30);
         }
@@ -586,6 +615,7 @@ impl TunCarrier {
                 };
                 std::net::UdpSocket::bind("0.0.0.0:0")
                     .and_then(|s| {
+                        let _ = calibox_transport::net::mark(&s);
                         s.connect(probe_dst)?;
                         s.local_addr()
                     })
@@ -663,16 +693,18 @@ impl TunCarrier {
                 )
             };
 
+            let mark = calibox_transport::net::routing_mark();
+            let routing_mark = (mark != 0).then_some(mark);
             let nat_mode = if is_server {
                 TunNatMode::ServerDnat {
                     peer_ip: stack_peer_v4,
                     listen_port: effective_port,
+                    routing_mark,
                 }
             } else {
-                let mark = calibox_transport::net::routing_mark();
                 TunNatMode::ClientMasquerade {
                     peer_ip: stack_peer_v4,
-                    routing_mark: (mark != 0).then_some(mark),
+                    routing_mark,
                     snat_fallback_ip,
                 }
             };

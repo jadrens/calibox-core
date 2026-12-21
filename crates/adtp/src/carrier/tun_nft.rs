@@ -316,6 +316,7 @@ pub enum TunNatMode {
     ServerDnat {
         peer_ip: Ipv4Addr,
         listen_port: u16,
+        routing_mark: Option<u32>,
     },
 }
 
@@ -353,24 +354,63 @@ fn build_tun_nat_batch(
         },
     );
 
-    match *mode {
+    let (peer_ip, routing_mark) = match *mode {
         TunNatMode::ClientMasquerade {
             peer_ip,
             routing_mark,
-            snat_fallback_ip,
-        } => {
-            if let Some(mark) = routing_mark {
-                // Stamp Calibox bypass mark in PREROUTING (-150 mangle) so packets leaving the
-                // Fake-TCP TUN bypass any active global Calibox auto-route TUN rules.
-                add_chain(&mut batch, table_name, "prerouting", "filter", NF_INET_PRE_ROUTING, -150);
-                add_rule(&mut batch, table_name, "prerouting", |e| {
-                    expr_meta_load(e, NFT_META_IIFNAME, NFT_REG_1);
-                    expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &ifpad);
-                    expr_immediate_bytes(e, NFT_REG_1, &mark.to_ne_bytes());
-                    expr_meta_set(e, NFT_META_MARK, NFT_REG_1);
-                });
-            }
+            ..
+        }
+        | TunNatMode::ServerDnat {
+            peer_ip,
+            routing_mark,
+            ..
+        } => (peer_ip, routing_mark),
+    };
+    if let Some(mark) = routing_mark {
+        // Stamp Calibox bypass mark in PREROUTING (-150 mangle) so packets leaving the
+        // Fake-TCP TUN bypass any active global Calibox auto-route / auto-redirect rules
+        // for both client outbound and server reply traffic.
+        add_chain(
+            &mut batch,
+            table_name,
+            "prerouting_mark",
+            "filter",
+            NF_INET_PRE_ROUTING,
+            -150,
+        );
+        add_rule(&mut batch, table_name, "prerouting_mark", |e| {
+            expr_meta_load(e, NFT_META_IIFNAME, NFT_REG_1);
+            expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &ifpad);
+            expr_immediate_bytes(e, NFT_REG_1, &mark.to_ne_bytes());
+            expr_meta_set(e, NFT_META_MARK, NFT_REG_1);
+        });
 
+        // Stamp bypass mark after PREROUTING NAT_DST (-100) and before route lookup so
+        // reverse-NAT return packets (client) and DNATed inbound packets (server) destined
+        // to `peer_ip` always look up `main` instead of being hijacked into the primary TUN
+        // when `enable-auto-route-lan` or DNS port-53 hijack is enabled.
+        add_chain(
+            &mut batch,
+            table_name,
+            "prerouting_dst",
+            "filter",
+            NF_INET_PRE_ROUTING,
+            -50,
+        );
+        add_rule(&mut batch, table_name, "prerouting_dst", |e| {
+            expr_payload_load(e, NFT_REG_1, NFT_PAYLOAD_NETWORK_HEADER, 16, 4);
+            expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &peer_ip.octets());
+            expr_immediate_bytes(e, NFT_REG_1, &mark.to_ne_bytes());
+            expr_meta_set(e, NFT_META_MARK, NFT_REG_1);
+        });
+    }
+
+    match *mode {
+        TunNatMode::ClientMasquerade {
+            peer_ip,
+            snat_fallback_ip,
+            ..
+        } => {
             add_chain(&mut batch, table_name, "postrouting", "nat", NF_INET_POST_ROUTING, 100);
             add_rule(&mut batch, table_name, "postrouting", |e| {
                 expr_payload_load(e, NFT_REG_1, NFT_PAYLOAD_NETWORK_HEADER, 12, 4);
@@ -392,6 +432,7 @@ fn build_tun_nat_batch(
         TunNatMode::ServerDnat {
             peer_ip,
             listen_port,
+            ..
         } => {
             add_chain(&mut batch, table_name, "prerouting", "nat", NF_INET_PRE_ROUTING, -100);
             add_rule(&mut batch, table_name, "prerouting", |e| {
@@ -599,5 +640,151 @@ impl Drop for TunNftGuard {
         // hot-reloads never race against the async NETLINK_URELEASE kernel workqueue,
         // while NFT_TABLE_F_OWNER still guarantees automatic cleanup on SIGKILL.
         let _ = Self::send_batch(&self.fd, &build_delete_batch(&self.table_name));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn extract_chain_specs(batch: &[u8]) -> Vec<(String, String, u32, i32)> {
+        let mut chains = Vec::new();
+        let mut off = 0usize;
+        while off + 20 <= batch.len() {
+            let msg_len = u32::from_ne_bytes(batch[off..off + 4].try_into().unwrap()) as usize;
+            let nl_type = u16::from_ne_bytes(batch[off + 4..off + 6].try_into().unwrap());
+            if msg_len < 20 || off + msg_len > batch.len() {
+                break;
+            }
+            if nl_type == NFT_MSG_NEWCHAIN {
+                let mut name = String::new();
+                let mut chain_type = String::new();
+                let mut hook = 0u32;
+                let mut priority = 0i32;
+                let mut aoff = off + 20;
+                let end = off + msg_len;
+                while aoff + 4 <= end {
+                    let nla_len =
+                        u16::from_ne_bytes(batch[aoff..aoff + 2].try_into().unwrap()) as usize;
+                    let nla_type =
+                        u16::from_ne_bytes(batch[aoff + 2..aoff + 4].try_into().unwrap())
+                            & !NLA_F_NESTED;
+                    if nla_len < 4 || aoff + nla_len > end {
+                        break;
+                    }
+                    let val = &batch[aoff + 4..aoff + nla_len];
+                    match nla_type {
+                        NFTA_CHAIN_NAME => {
+                            let s = val.split(|&b| b == 0).next().unwrap_or(&[]);
+                            name = String::from_utf8_lossy(s).into_owned();
+                        }
+                        NFTA_CHAIN_TYPE => {
+                            let s = val.split(|&b| b == 0).next().unwrap_or(&[]);
+                            chain_type = String::from_utf8_lossy(s).into_owned();
+                        }
+                        NFTA_CHAIN_HOOK => {
+                            let mut hoff = 0usize;
+                            while hoff + 4 <= val.len() {
+                                let hlen = u16::from_ne_bytes(val[hoff..hoff + 2].try_into().unwrap())
+                                    as usize;
+                                let htype =
+                                    u16::from_ne_bytes(val[hoff + 2..hoff + 4].try_into().unwrap());
+                                if hlen < 4 || hoff + hlen > val.len() {
+                                    break;
+                                }
+                                let hval = &val[hoff + 4..hoff + hlen];
+                                if htype == NFTA_HOOK_HOOKNUM && hval.len() == 4 {
+                                    hook = u32::from_be_bytes(hval.try_into().unwrap());
+                                } else if htype == NFTA_HOOK_PRIORITY && hval.len() == 4 {
+                                    priority = i32::from_be_bytes(hval.try_into().unwrap());
+                                }
+                                hoff += align4(hlen);
+                            }
+                        }
+                        _ => {}
+                    }
+                    aoff += align4(nla_len);
+                }
+                chains.push((name, chain_type, hook, priority));
+            }
+            off += align4(msg_len);
+        }
+        chains
+    }
+
+    #[test]
+    fn client_masquerade_installs_bypass_mark_chains_only_when_marked() {
+        let peer_ip = Ipv4Addr::new(100, 127, 40, 2);
+        let marked = build_tun_nat_batch(
+            "calibox_adtp_tun_c_test",
+            "adtpc1_1",
+            &TunNatMode::ClientMasquerade {
+                peer_ip,
+                routing_mark: Some(2026),
+                snat_fallback_ip: None,
+            },
+            true,
+            true,
+        );
+        let chains = extract_chain_specs(&marked);
+        assert!(chains.contains(&("prerouting_mark".into(), "filter".into(), NF_INET_PRE_ROUTING, -150)));
+        assert!(chains.contains(&("prerouting_dst".into(), "filter".into(), NF_INET_PRE_ROUTING, -50)));
+        assert!(chains.contains(&("postrouting".into(), "nat".into(), NF_INET_POST_ROUTING, 100)));
+        assert!(chains.contains(&("forward".into(), "filter".into(), NF_INET_FORWARD, -10)));
+
+        let unmarked = build_tun_nat_batch(
+            "calibox_adtp_tun_c_test",
+            "adtpc1_1",
+            &TunNatMode::ClientMasquerade {
+                peer_ip,
+                routing_mark: None,
+                snat_fallback_ip: None,
+            },
+            true,
+            true,
+        );
+        let chains = extract_chain_specs(&unmarked);
+        assert!(!chains.iter().any(|c| c.0 == "prerouting_mark"));
+        assert!(!chains.iter().any(|c| c.0 == "prerouting_dst"));
+        assert!(chains.contains(&("postrouting".into(), "nat".into(), NF_INET_POST_ROUTING, 100)));
+        assert!(chains.contains(&("forward".into(), "filter".into(), NF_INET_FORWARD, -10)));
+    }
+
+    #[test]
+    fn server_dnat_installs_bypass_mark_chains_only_when_marked() {
+        let peer_ip = Ipv4Addr::new(100, 127, 50, 2);
+        let marked = build_tun_nat_batch(
+            "calibox_adtp_tun_s_test",
+            "adtps443",
+            &TunNatMode::ServerDnat {
+                peer_ip,
+                listen_port: 443,
+                routing_mark: Some(2026),
+            },
+            true,
+            true,
+        );
+        let chains = extract_chain_specs(&marked);
+        assert!(chains.contains(&("prerouting_mark".into(), "filter".into(), NF_INET_PRE_ROUTING, -150)));
+        assert!(chains.contains(&("prerouting_dst".into(), "filter".into(), NF_INET_PRE_ROUTING, -50)));
+        assert!(chains.contains(&("prerouting".into(), "nat".into(), NF_INET_PRE_ROUTING, -100)));
+        assert!(chains.contains(&("forward".into(), "filter".into(), NF_INET_FORWARD, -10)));
+
+        let unmarked = build_tun_nat_batch(
+            "calibox_adtp_tun_s_test",
+            "adtps443",
+            &TunNatMode::ServerDnat {
+                peer_ip,
+                listen_port: 443,
+                routing_mark: None,
+            },
+            true,
+            true,
+        );
+        let chains = extract_chain_specs(&unmarked);
+        assert!(!chains.iter().any(|c| c.0 == "prerouting_mark"));
+        assert!(!chains.iter().any(|c| c.0 == "prerouting_dst"));
+        assert!(chains.contains(&("prerouting".into(), "nat".into(), NF_INET_PRE_ROUTING, -100)));
+        assert!(chains.contains(&("forward".into(), "filter".into(), NF_INET_FORWARD, -10)));
     }
 }

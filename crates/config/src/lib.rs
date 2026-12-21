@@ -1171,6 +1171,7 @@ impl Config {
         }
         if let Some(tun) = &self.proxy.tun {
             self.inbound(&tun.inbound)?;
+            validate_adtp_ftcp_tun_conflicts(tun, &self.inbounds, &self.outbounds)?;
         }
         if let Some(system) = &self.proxy.system_proxy {
             let listener = self.inbound(&system.inbound)?;
@@ -1181,6 +1182,90 @@ impl Config {
         }
         Ok(())
     }
+}
+
+fn parse_cidr(raw: &str) -> Option<(std::net::IpAddr, u8)> {
+    let (addr_str, prefix_str) = raw.trim().split_once('/')?;
+    let addr: std::net::IpAddr = addr_str.parse().ok()?;
+    let prefix: u8 = prefix_str.parse().ok()?;
+    let max = if addr.is_ipv4() { 32 } else { 128 };
+    (prefix <= max).then_some((addr, prefix))
+}
+
+fn cidrs_overlap(a: (std::net::IpAddr, u8), b: (std::net::IpAddr, u8)) -> bool {
+    match (a.0, b.0) {
+        (std::net::IpAddr::V4(ip_a), std::net::IpAddr::V4(ip_b)) => {
+            let prefix = a.1.min(b.1);
+            if prefix == 0 {
+                return true;
+            }
+            let mask = u32::MAX << (32 - prefix);
+            (u32::from(ip_a) & mask) == (u32::from(ip_b) & mask)
+        }
+        (std::net::IpAddr::V6(ip_a), std::net::IpAddr::V6(ip_b)) => {
+            let prefix = a.1.min(b.1);
+            if prefix == 0 {
+                return true;
+            }
+            let mask = u128::MAX << (128 - prefix);
+            (u128::from(ip_a) & mask) == (u128::from(ip_b) & mask)
+        }
+        _ => false,
+    }
+}
+
+fn validate_adtp_ftcp_tun_conflicts(
+    tun: &Tun,
+    inbounds: &[Inbound],
+    outbounds: &[Node],
+) -> Result<()> {
+    let tun_cidrs: Vec<(&str, (std::net::IpAddr, u8))> = tun
+        .options
+        .addresses
+        .iter()
+        .filter_map(|s| Some((s.as_str(), parse_cidr(s)?)))
+        .collect();
+    let adtp_nodes = inbounds
+        .iter()
+        .map(|i| ("inbound", &i.node))
+        .chain(outbounds.iter().map(|o| ("outbound", o)));
+    for (role, node) in adtp_nodes {
+        if node.adtp_transport_type() != Some("adtp-ftcp-tun") {
+            continue;
+        }
+        let Some(tcfg) = node
+            .option("transport")
+            .and_then(Value::as_object)
+            .and_then(|t| t.get("config"))
+            .and_then(Value::as_object)
+        else {
+            continue;
+        };
+        if let Some(tun_name) = tcfg
+            .get("tun-name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            ensure!(
+                tun_name != tun.options.device,
+                "{role} {}: adtp-ftcp-tun tun-name {tun_name:?} conflicts with proxy.tun device {:?}",
+                node.name,
+                tun.options.device
+            );
+        }
+        if let Some(tun_ip_raw) = tcfg.get("tun-ip").and_then(Value::as_str)
+            && let Some(adtp_cidr) = parse_cidr(tun_ip_raw)
+        {
+            for &(tun_addr_raw, tun_cidr) in &tun_cidrs {
+                ensure!(
+                    !cidrs_overlap(adtp_cidr, tun_cidr),
+                    "{role} {}: adtp-ftcp-tun tun-ip {tun_ip_raw:?} overlaps proxy.tun address {tun_addr_raw:?}",
+                    node.name
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn ips_collide(a: std::net::IpAddr, b: std::net::IpAddr) -> bool {
@@ -2033,6 +2118,131 @@ route: ['MATCH,DIRECT']
 "#
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn adtp_ftcp_tun_conflicts_with_proxy_tun_are_rejected() {
+        let parse = |yaml: &str| Config::parse(Path::new("/etc/calibox/cfg.yaml"), yaml);
+        let base_tun = |tun_addrs: &str, inbounds_extra: &str, outbounds_extra: &str| {
+            format!(
+                r#"
+proxy:
+  tun:
+    inbound: local
+    device: calibox0
+    addresses: [{tun_addrs}]
+inbounds:
+  - {{ name: local, type: socks5, listen: '127.0.0.1:17890' }}
+{inbounds_extra}
+outbounds:
+{outbounds_extra}
+route: ['MATCH,DIRECT']
+"#
+            )
+        };
+
+        // Inbound tun-name matches proxy.tun.device.
+        let err = parse(&base_tun(
+            "'172.19.0.1/32'",
+            r#"
+  - name: adtp-in
+    type: vless
+    listen: '0.0.0.0:8443'
+    transport:
+      type: adtp-ftcp-tun
+      config:
+        tun-name: calibox0
+"#,
+            "",
+        ))
+        .err()
+        .expect("expected inbound tun-name conflict");
+        assert!(format!("{err:#}").contains("tun-name"));
+
+        // Outbound tun-name matches proxy.tun.device.
+        let err = parse(&base_tun(
+            "'172.19.0.1/32'",
+            "",
+            r#"
+  - name: adtp-out
+    type: vless
+    server: 198.51.100.1
+    port: 443
+    transport:
+      type: adtp-ftcp-tun
+      config:
+        tun-name: calibox0
+"#,
+        ))
+        .err()
+        .expect("expected outbound tun-name conflict");
+        assert!(format!("{err:#}").contains("tun-name"));
+
+        // Inbound tun-ip overlaps proxy.tun address (172.19.0.1/30 vs 172.19.0.1/32).
+        let err = parse(&base_tun(
+            "'172.19.0.1/32'",
+            r#"
+  - name: adtp-in
+    type: ss2022
+    listen: '0.0.0.0:8444'
+    transport:
+      type: adtp-ftcp-tun
+      config:
+        tun-ip: '172.19.0.1/30'
+"#,
+            "",
+        ))
+        .err()
+        .expect("expected inbound tun-ip overlap");
+        assert!(format!("{err:#}").contains("tun-ip"));
+
+        // Outbound tun-ip overlaps proxy.tun address (100.127.40.1/30 vs 100.127.40.2/30).
+        let err = parse(&base_tun(
+            "'100.127.40.2/30'",
+            "",
+            r#"
+  - name: adtp-out
+    type: ss2022
+    server: 198.51.100.2
+    port: 443
+    transport:
+      type: adtp-ftcp-tun
+      config:
+        tun-ip: '100.127.40.1/30'
+"#,
+        ))
+        .err()
+        .expect("expected outbound tun-ip overlap");
+        assert!(format!("{err:#}").contains("tun-ip"));
+
+        // Non-conflicting names and CIDRs pass validation.
+        assert!(
+            parse(&base_tun(
+                "'172.19.0.1/32'",
+                r#"
+  - name: adtp-in
+    type: vless
+    listen: '0.0.0.0:8443'
+    transport:
+      type: adtp-ftcp-tun
+      config:
+        tun-name: adtps8443
+        tun-ip: '100.127.50.1/30'
+"#,
+                r#"
+  - name: adtp-out
+    type: vless
+    server: 198.51.100.1
+    port: 443
+    transport:
+      type: adtp-ftcp-tun
+      config:
+        tun-name: adtpc1
+        tun-ip: '100.127.51.1/30'
+"#,
+            ))
+            .is_ok()
         );
     }
 }
