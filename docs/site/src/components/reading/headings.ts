@@ -49,7 +49,7 @@ function extractFieldSignatureLabel(node: MarkdownNode): string | null {
   if (second.type !== "text" || !/^\s*[:：]/.test(second.value ?? "")) return null;
 
   const fullText = toString(node, { includeHtml: false });
-  if (fullText.includes("。")) return null;
+  if (fullText.includes("。") || /\.\s/.test(fullText)) return null;
 
   const label = toString(first, { includeHtml: false }).trim();
   return label || null;

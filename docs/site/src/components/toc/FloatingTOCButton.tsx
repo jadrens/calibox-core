@@ -1,13 +1,16 @@
 "use client";
 
+import { usePathname } from "next/navigation";
 import { Fab } from "@mui/material";
 import FormatListBulletedIcon from "@mui/icons-material/FormatListBulleted";
+import { getLocaleFromPathname, UI_STRINGS } from "@lib/i18n";
 
 export default function FloatingTOCButton({ onClick }: { onClick: () => void }) {
+  const s = UI_STRINGS[getLocaleFromPathname(usePathname() ?? "/")].toc;
   return (
     <Fab
       onClick={onClick}
-      aria-label="打开本页目录"
+      aria-label={s.openAria}
       aria-haspopup="dialog"
       color="default"
       sx={{

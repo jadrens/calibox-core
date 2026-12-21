@@ -18,15 +18,23 @@ import SearchIcon from "@mui/icons-material/Search";
 import CloseIcon from "@mui/icons-material/Close";
 import Footer from "./Footer";
 import type { CategoryInfo, DocMeta } from "@lib/docs";
+import { UI_STRINGS, withLocalePath, type Locale } from "@lib/i18n";
 
 interface DocsIndexClientProps {
   docs: DocMeta[];
   categories: CategoryInfo[];
+  locale?: Locale;
 }
 
-export default function DocsIndexClient({ docs, categories }: DocsIndexClientProps) {
+export default function DocsIndexClient({
+  docs,
+  categories,
+  locale = "zh",
+}: DocsIndexClientProps) {
   const [selectedCategory, setSelectedCategory] = useState<string>("all");
   const [query, setQuery] = useState("");
+  const s = UI_STRINGS[locale].docsIndex;
+  const href = (p: string) => withLocalePath(p, locale);
 
   const filteredDocs = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -62,10 +70,10 @@ export default function DocsIndexClient({ docs, categories }: DocsIndexClientPro
           variant="h3"
           sx={{ fontWeight: 700, mb: 1.25, letterSpacing: "-0.02em" }}
         >
-          文档目录
+          {s.title}
         </Typography>
         <Typography color="text.secondary" sx={{ mb: 3.5, maxWidth: 680, lineHeight: 1.65 }}>
-          按「配置」「协议」「其他」索引全部 {docs.length} 篇技术文档。
+          {s.subtitle(docs.length)}
         </Typography>
 
         <Stack
@@ -79,7 +87,7 @@ export default function DocsIndexClient({ docs, categories }: DocsIndexClientPro
         >
           <Box sx={{ display: "flex", gap: 1, flexWrap: "wrap" }}>
             <Chip
-              label={`全部 (${docs.length})`}
+              label={s.all(docs.length)}
               clickable
               color={selectedCategory === "all" ? "primary" : "default"}
               variant={selectedCategory === "all" ? "filled" : "outlined"}
@@ -105,8 +113,8 @@ export default function DocsIndexClient({ docs, categories }: DocsIndexClientPro
             size="small"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索标题、路径或关键词..."
-            aria-label="搜索文档"
+            placeholder={s.searchPlaceholder}
+            aria-label={s.searchAria}
             sx={{ minWidth: { xs: "100%", md: 260 } }}
             slotProps={{
               input: {
@@ -119,7 +127,7 @@ export default function DocsIndexClient({ docs, categories }: DocsIndexClientPro
                   <InputAdornment position="end">
                     <IconButton
                       size="small"
-                      aria-label="清空搜索"
+                      aria-label={s.clearAria}
                       onClick={() => setQuery("")}
                       edge="end"
                     >
@@ -135,9 +143,7 @@ export default function DocsIndexClient({ docs, categories }: DocsIndexClientPro
         {filteredDocs.length === 0 ? (
           <Card variant="outlined" sx={{ borderRadius: 3, bgcolor: "background.paper" }}>
             <CardContent sx={{ p: 4, textAlign: "center" }}>
-              <Typography color="text.secondary">
-                没有找到与「{query}」匹配的文档。
-              </Typography>
+              <Typography color="text.secondary">{s.empty(query)}</Typography>
             </CardContent>
           </Card>
         ) : (
@@ -164,14 +170,14 @@ export default function DocsIndexClient({ docs, categories }: DocsIndexClientPro
               >
                 <CardActionArea
                   component={Link}
-                  href={`/docs/${entry.slug}/`}
+                  href={href(`/docs/${entry.slug}/`)}
                   sx={{ height: "100%", alignItems: "flex-start" }}
                 >
-                  <CardContent sx={{ p: 2.75, width: "100%" }}>
+                  <CardContent sx={{ p: 2.5, width: "100%" }}>
                     <Stack
                       direction="row"
                       spacing={1}
-                      sx={{ mb: 1.25, flexWrap: "wrap", gap: 0.75, alignItems: "center" }}
+                      sx={{ mb: 1, flexWrap: "wrap", gap: 0.75, alignItems: "center" }}
                     >
                       <Chip size="small" label={entry.categoryLabel} variant="outlined" />
                       <Chip size="small" label={entry.tag} color="primary" variant="outlined" />
@@ -179,11 +185,11 @@ export default function DocsIndexClient({ docs, categories }: DocsIndexClientPro
                     <Typography
                       variant="h6"
                       component="h2"
-                      sx={{ fontWeight: 700, mb: 0.75, color: "text.primary", fontSize: "1.08rem" }}
+                      sx={{ fontWeight: 700, mb: 0.5, color: "text.primary", fontSize: "1.05rem" }}
                     >
                       {entry.title}
                     </Typography>
-                    <Typography variant="body2" color="text.secondary" sx={{ lineHeight: 1.65 }}>
+                    <Typography variant="body2" color="text.secondary" sx={{ lineHeight: 1.6 }}>
                       {entry.description}
                     </Typography>
                   </CardContent>
@@ -193,7 +199,7 @@ export default function DocsIndexClient({ docs, categories }: DocsIndexClientPro
           </Box>
         )}
       </Box>
-      <Footer />
+      <Footer locale={locale} />
     </div>
   );
 }

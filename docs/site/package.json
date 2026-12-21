@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "bun --bun next dev",
     "build": "bun --bun next build",
-    "typecheck": "bunx tsc --noEmit"
+    "typecheck": "bunx tsc --noEmit",
+    "diagrams": "bun scripts/diagrams/build.ts"
   },
   "dependencies": {
     "@emotion/cache": "^11.14.0",

@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 444" width="760" height="444" role="img" aria-label="ADTP v1 线缆格式与三种传输载体">
+<text x="0" y="32" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="650" text-anchor="start" fill="#e8e4df">外层封装</text>
+<text x="0" y="49" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#a9adb5">adtp-ftcp-*</text>
+<path d="M122 8 H266.3  V60  H122 Q116 60 116 54 V14 Q116 8 122 8 Z" fill="#2c2d30" stroke="none" stroke-width="1"/>
+<path d="M266.3 8 H445.2  V60  H266.3  V8  Z" fill="#352d22" stroke="none" stroke-width="1"/>
+<path d="M445.2 8 H516.7  V60  H445.2  V8  Z" fill="#2e2a3a" stroke="none" stroke-width="1"/>
+<path d="M516.7 8 H754 Q760 8 760 14 V54 Q760 60 754 60 H516.7  V8  Z" fill="#22322b" stroke="none" stroke-width="1"/>
+<rect x="116" y="8" width="644" height="52" rx="6" fill="none" stroke="#55585f" stroke-width="1"/>
+<line x1="266.3" y1="8" x2="266.3" y2="60" stroke="#55585f" stroke-width="1"/>
+<line x1="445.2" y1="8" x2="445.2" y2="60" stroke="#55585f" stroke-width="1"/>
+<line x1="516.7" y1="8" x2="516.7" y2="60" stroke="#55585f" stroke-width="1"/>
+<text x="191.1" y="32" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600" text-anchor="middle" fill="#e8e4df">IPv4 / IPv6</text>
+<text x="191.1" y="49" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#a9adb5">20B / 40B</text>
+<text x="355.7" y="32" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600" text-anchor="middle" fill="#dcbb8f">Fake-TCP</text>
+<text x="355.7" y="49" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#a9adb5">20B · 无 TS 选项</text>
+<text x="480.9" y="32" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600" text-anchor="middle" fill="#c3b2ea">len</text>
+<text x="480.9" y="49" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#a9adb5">2B BE</text>
+<text x="638.4" y="32" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600" text-anchor="middle" fill="#86d0ad">ADTP packet</text>
+<text x="638.4" y="49" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#a9adb5">N 字节</text>
+<path d="M516.7 60 L116 106 M760 60 L760 106" fill="none" stroke="#7d828c" stroke-width="1" stroke-dasharray="4 3"/>
+<text x="0" y="130" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="650" text-anchor="start" fill="#e8e4df">ADTP 包</text>
+<text x="0" y="147" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#a9adb5">AEAD 可选</text>
+<path d="M122 106 H221.1  V158  H122 Q116 158 116 152 V112 Q116 106 122 106 Z" fill="#26303d" stroke="none" stroke-width="1"/>
+<path d="M221.1 106 H392  V158  H221.1  V106  Z" fill="#2e2a3a" stroke="none" stroke-width="1"/>
+<rect x="224.1" y="109" width="164.9" height="46" rx="4" fill="none" stroke="#9581c2" stroke-width="1" stroke-dasharray="4 3"/>
+<path d="M392 106 H674.6  V158  H392  V106  Z" fill="#22322b" stroke="none" stroke-width="1"/>
+<path d="M674.6 106 H754 Q760 106 760 112 V152 Q760 158 754 158 H674.6  V106  Z" fill="#352d22" stroke="none" stroke-width="1"/>
+<rect x="116" y="106" width="644" height="52" rx="6" fill="none" stroke="#55585f" stroke-width="1"/>
+<line x1="221.1" y1="106" x2="221.1" y2="158" stroke="#55585f" stroke-width="1"/>
+<line x1="392" y1="106" x2="392" y2="158" stroke="#55585f" stroke-width="1"/>
+<line x1="674.6" y1="106" x2="674.6" y2="158" stroke="#55585f" stroke-width="1"/>
+<text x="168.6" y="130" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13.5" font-weight="600" text-anchor="middle" fill="#a9c3e6">基础头</text>
+<text x="168.6" y="147" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#a9adb5">10B</text>
+<text x="306.6" y="130" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600" text-anchor="middle" fill="#c3b2ea">ext</text>
+<text x="306.6" y="147" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#a9adb5">ext_len 2B + TLV[]</text>
+<text x="533.3" y="130" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600" text-anchor="middle" fill="#86d0ad">Frames</text>
+<text x="533.3" y="147" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#a9adb5">STREAM · DATAGRAM · FEC_ACK · RETX_ACK</text>
+<text x="717.3" y="130" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600" text-anchor="middle" fill="#dcbb8f">Tag</text>
+<text x="717.3" y="147" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#a9adb5">0B / 16B</text>
+<path d="M116 158 L116 198 M221.1 158 L760 198" fill="none" stroke="#7d828c" stroke-width="1" stroke-dasharray="4 3"/>
+<text x="0" y="240" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="650" text-anchor="start" fill="#e8e4df">基础头</text>
+<text x="0" y="257" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#a9adb5">10 字节 · 大端</text>
+<path d="M122 216 H166.5  V268  H122 Q116 268 116 262 V222 Q116 216 122 216 Z" fill="#26303d" stroke="none" stroke-width="1"/>
+<path d="M166.5 216 H217  V268  H166.5  V216  Z" fill="#26303d" stroke="none" stroke-width="1"/>
+<path d="M217 216 H267.5  V268  H217  V216  Z" fill="#2e2a3a" stroke="none" stroke-width="1"/>
+<path d="M267.5 216 H318  V268  H267.5  V216  Z" fill="#26303d" stroke="none" stroke-width="1"/>
+<path d="M318 216 H368.5  V268  H318  V216  Z" fill="#352d22" stroke="none" stroke-width="1"/>
+<path d="M368.5 216 H564.3  V268  H368.5  V216  Z" fill="#22322b" stroke="none" stroke-width="1"/>
+<path d="M564.3 216 H754 Q760 216 760 222 V262 Q760 268 754 268 H564.3  V216  Z" fill="#26303d" stroke="none" stroke-width="1"/>
+<rect x="116" y="216" width="644" height="52" rx="6" fill="none" stroke="#55585f" stroke-width="1"/>
+<line x1="166.5" y1="216" x2="166.5" y2="268" stroke="#55585f" stroke-width="1"/>
+<line x1="217" y1="216" x2="217" y2="268" stroke="#55585f" stroke-width="1"/>
+<line x1="267.5" y1="216" x2="267.5" y2="268" stroke="#55585f" stroke-width="1"/>
+<line x1="318" y1="216" x2="318" y2="268" stroke="#55585f" stroke-width="1"/>
+<line x1="368.5" y1="216" x2="368.5" y2="268" stroke="#55585f" stroke-width="1"/>
+<line x1="564.3" y1="216" x2="564.3" y2="268" stroke="#55585f" stroke-width="1"/>
+<text x="141.3" y="240" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600" text-anchor="middle" fill="#a9c3e6">ver</text>
+<text x="141.3" y="257" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#a9adb5">4b</text>
+<text x="191.8" y="240" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600" text-anchor="middle" fill="#a9c3e6">type</text>
+<text x="191.8" y="257" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#a9adb5">3b</text>
+<text x="242.3" y="240" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600" text-anchor="middle" fill="#c3b2ea">ext</text>
+<text x="242.3" y="257" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#a9adb5">1b</text>
+<text x="292.8" y="240" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600" text-anchor="middle" fill="#a9c3e6">flags</text>
+<text x="292.8" y="257" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#a9adb5">6b</text>
+<text x="343.3" y="240" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600" text-anchor="middle" fill="#dcbb8f">chk2</text>
+<text x="343.3" y="257" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#a9adb5">2b</text>
+<text x="466.4" y="240" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600" text-anchor="middle" fill="#86d0ad">conn_id</text>
+<text x="466.4" y="257" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#a9adb5">32b · 最低位 = 模式</text>
+<text x="662.1" y="240" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600" text-anchor="middle" fill="#a9c3e6">packet_number</text>
+<text x="662.1" y="257" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#a9adb5">32b · 单调递增</text>
+<line x1="116" y1="211" x2="116" y2="216" stroke="#7d828c" stroke-width="1"/>
+<text x="116" y="207" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" text-anchor="start" fill="#7d828c">0</text>
+<line x1="166.5" y1="211" x2="166.5" y2="216" stroke="#7d828c" stroke-width="1"/>
+<text x="166.5" y="207" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" text-anchor="middle" fill="#7d828c">4</text>
+<line x1="217" y1="211" x2="217" y2="216" stroke="#7d828c" stroke-width="1"/>
+<text x="217" y="207" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" text-anchor="middle" fill="#7d828c">7</text>
+<line x1="267.5" y1="211" x2="267.5" y2="216" stroke="#7d828c" stroke-width="1"/>
+<text x="267.5" y="207" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" text-anchor="middle" fill="#7d828c">8</text>
+<line x1="318" y1="211" x2="318" y2="216" stroke="#7d828c" stroke-width="1"/>
+<text x="318" y="207" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" text-anchor="middle" fill="#7d828c">14</text>
+<line x1="368.5" y1="211" x2="368.5" y2="216" stroke="#7d828c" stroke-width="1"/>
+<text x="368.5" y="207" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" text-anchor="middle" fill="#7d828c">16</text>
+<line x1="564.3" y1="211" x2="564.3" y2="216" stroke="#7d828c" stroke-width="1"/>
+<text x="564.3" y="207" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" text-anchor="middle" fill="#7d828c">48</text>
+<line x1="760" y1="211" x2="760" y2="216" stroke="#7d828c" stroke-width="1"/>
+<text x="760" y="207" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" text-anchor="end" fill="#7d828c">80</text>
+<text x="116" y="292" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#a9adb5">ext = 1 时追加扩展区（握手 / 协商 / 重试）；数据面 ext = 0，零额外开销。</text>
+<text x="116" y="310" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#a9adb5">conn_id 最低位决定整条连接的模式：0 = fec，1 = retransmit，不可混用。</text>
+<text x="0" y="356" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="650" text-anchor="start" fill="#e8e4df">三种载体</text>
+<text x="0" y="373" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#a9adb5">上层完全一致</text>
+<rect x="116" y="338" width="644" height="102" rx="8" fill="#232323" stroke="#45474d" stroke-width="1"/>
+<rect x="128" y="349" width="4" height="12" rx="2" fill="#7d9cc6" stroke="none" stroke-width="1"/>
+<text x="142" y="360" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="650" text-anchor="start" fill="#a9c3e6">adtp-udp</text>
+<text x="288" y="360" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#e8e4df">IP + UDP，外层 28B / 48B</text>
+<text x="746" y="360" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="end" fill="#a9adb5">跨平台 · 无需特权</text>
+<line x1="116" y1="372" x2="760" y2="372" stroke="#45474d" stroke-width="1"/>
+<rect x="128" y="383" width="4" height="12" rx="2" fill="#4f9e7d" stroke="none" stroke-width="1"/>
+<text x="142" y="394" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="650" text-anchor="start" fill="#86d0ad">adtp-ftcp-mimic</text>
+<text x="288" y="394" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#e8e4df">eBPF TCX/XDP 原地改写头部</text>
+<text x="746" y="394" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="end" fill="#a9adb5">双栈 · CAP_BPF + NET_ADMIN</text>
+<line x1="116" y1="406" x2="760" y2="406" stroke="#45474d" stroke-width="1"/>
+<rect x="128" y="417" width="4" height="12" rx="2" fill="#b89466" stroke="none" stroke-width="1"/>
+<text x="142" y="428" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="650" text-anchor="start" fill="#dcbb8f">adtp-ftcp-tun</text>
+<text x="288" y="428" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#e8e4df">专用 /30 TUN + nftables NAT</text>
+<text x="746" y="428" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="end" fill="#a9adb5">仅 IPv4 · CAP_NET_ADMIN</text>
+</svg>

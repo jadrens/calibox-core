@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 252" width="760" height="252" role="img" aria-label="Hysteria 2 封装结构与混淆层">
+<text x="0" y="28" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="650" text-anchor="start" fill="#2f3644">封装</text>
+<text x="0" y="45" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">每个 UDP 包</text>
+<path d="M122 4 H224.7  V56  H122 Q116 56 116 50 V10 Q116 4 122 4 Z" fill="#f4f6fa" stroke="none" stroke-width="1"/>
+<path d="M224.7 4 H325.1  V56  H224.7  V4  Z" fill="#f4f6fa" stroke="none" stroke-width="1"/>
+<path d="M325.1 4 H458.9  V56  H325.1  V4  Z" fill="#fbf3ea" stroke="none" stroke-width="1"/>
+<rect x="328.1" y="7" width="127.8" height="46" rx="4" fill="none" stroke="#d4a87a" stroke-width="1" stroke-dasharray="4 3"/>
+<path d="M458.9 4 H626.2  V56  H458.9  V4  Z" fill="#edf3fb" stroke="none" stroke-width="1"/>
+<path d="M626.2 4 H754 Q760 4 760 10 V50 Q760 56 754 56 H626.2  V4  Z" fill="#eaf6f0" stroke="none" stroke-width="1"/>
+<rect x="116" y="4" width="644" height="52" rx="6" fill="none" stroke="#c3ccda" stroke-width="1"/>
+<line x1="224.7" y1="4" x2="224.7" y2="56" stroke="#c3ccda" stroke-width="1"/>
+<line x1="325.1" y1="4" x2="325.1" y2="56" stroke="#c3ccda" stroke-width="1"/>
+<line x1="458.9" y1="4" x2="458.9" y2="56" stroke="#c3ccda" stroke-width="1"/>
+<line x1="626.2" y1="4" x2="626.2" y2="56" stroke="#c3ccda" stroke-width="1"/>
+<text x="170.4" y="35" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600" text-anchor="middle" fill="#3a4150">IPv4 / IPv6</text>
+<text x="274.9" y="28" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600" text-anchor="middle" fill="#3a4150">UDP</text>
+<text x="274.9" y="45" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#6d778a">端口跳跃</text>
+<text x="392" y="28" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600" text-anchor="middle" fill="#99683a">Salamander</text>
+<text x="392" y="45" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#6d778a">8B salt + BLAKE2b</text>
+<text x="542.5" y="28" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600" text-anchor="middle" fill="#3f6ea8">QUIC / TLS 1.3</text>
+<text x="542.5" y="45" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#6d778a">ALPN h3 · Parrot / ECH</text>
+<text x="693.1" y="28" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600" text-anchor="middle" fill="#2c7f5c">HTTP/3</text>
+<text x="693.1" y="45" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#6d778a">POST /auth</text>
+<path d="M626.2 56 L116 100 M760 56 L760 100" fill="none" stroke="#9aa3b2" stroke-width="1" stroke-dasharray="4 3"/>
+<text x="0" y="149" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="650" text-anchor="start" fill="#2f3644">认证之后</text>
+<text x="0" y="166" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">按结果分流</text>
+<rect x="116" y="100" width="644" height="102" rx="8" fill="#f7f9fc" stroke="#d5dce8" stroke-width="1"/>
+<rect x="128" y="111" width="4" height="12" rx="2" fill="#5fb894" stroke="none" stroke-width="1"/>
+<text x="142" y="122" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="650" text-anchor="start" fill="#2c7f5c">TCP</text>
+<text x="236" y="122" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#2f3644">HTTP 233 · QUIC 双向流，首帧 0x401</text>
+<text x="746" y="122" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="end" fill="#6d778a">0-RTT ≤ 64 KiB</text>
+<line x1="116" y1="134" x2="760" y2="134" stroke="#d5dce8" stroke-width="1"/>
+<rect x="128" y="145" width="4" height="12" rx="2" fill="#7ba4d9" stroke="none" stroke-width="1"/>
+<text x="142" y="156" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="650" text-anchor="start" fill="#3f6ea8">UDP</text>
+<text x="236" y="156" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#2f3644">HTTP 233 · QUIC DATAGRAM，无队头阻塞</text>
+<text x="746" y="156" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="end" fill="#6d778a">分片重组 · Fullcone</text>
+<line x1="116" y1="168" x2="760" y2="168" stroke="#d5dce8" stroke-width="1"/>
+<rect x="128" y="179" width="4" height="12" rx="2" fill="#e08a8a" stroke="none" stroke-width="1"/>
+<text x="142" y="190" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="650" text-anchor="start" fill="#b04545">未认证</text>
+<text x="236" y="190" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#2f3644">masquerade 伪装响应</text>
+<text x="746" y="190" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="end" fill="#6d778a">404 · string · file · proxy</text>
+<text x="116" y="228" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">Salamander：每包 +8B 随机盐 → QUIC udp-mtu 上限减 8B，并强制关闭 UDP GSO。</text>
+<text x="116" y="246" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">端口跳跃：客户端按 hop-interval（≥ 5s）切换端口；服务端最多展开 256 个套接字。</text>
+</svg>

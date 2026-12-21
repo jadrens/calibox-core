@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { usePathname } from "next/navigation";
 import {
   Box,
   Collapse,
@@ -16,6 +17,7 @@ import {
 import ExpandMoreIcon from "@mui/icons-material/ExpandMore";
 import ExpandLessIcon from "@mui/icons-material/ExpandLess";
 import { useReadingHeadings, type Heading } from "../reading/ReadingProgressContext";
+import { getLocaleFromPathname, UI_STRINGS } from "@lib/i18n";
 
 const NAV_HEIGHT = 64;
 const ITEM_HEIGHT = 30;
@@ -27,7 +29,12 @@ interface TocItemProps {
   onToggle: (id: string) => void;
 }
 
-function TocItem({ heading, expandedIds, onToggle }: TocItemProps) {
+function TocItem({
+  heading,
+  expandedIds,
+  onToggle,
+  expandAria,
+}: TocItemProps & { expandAria: (text: string) => string }) {
   const { activeHeadingId } = useReadingHeadings();
   const hasChildren = heading.children.length > 0;
   const isActive = activeHeadingId === heading.id;
@@ -105,7 +112,7 @@ function TocItem({ heading, expandedIds, onToggle }: TocItemProps) {
           <IconButton
             size="small"
             onClick={() => onToggle(heading.id)}
-            aria-label={`展开或折叠章节: ${heading.text}`}
+            aria-label={expandAria(heading.text)}
             aria-expanded={isExpanded}
           >
             {isExpanded ? <ExpandLessIcon sx={{ fontSize: 18 }} /> : <ExpandMoreIcon sx={{ fontSize: 18 }} />}
@@ -116,7 +123,13 @@ function TocItem({ heading, expandedIds, onToggle }: TocItemProps) {
         <Collapse in={isExpanded} timeout="auto" unmountOnExit>
           <List disablePadding>
             {heading.children.map((child) => (
-              <TocItem key={child.id} heading={child} expandedIds={expandedIds} onToggle={onToggle} />
+              <TocItem
+                key={child.id}
+                heading={child}
+                expandedIds={expandedIds}
+                onToggle={onToggle}
+                expandAria={expandAria}
+              />
             ))}
           </List>
         </Collapse>
@@ -127,6 +140,7 @@ function TocItem({ heading, expandedIds, onToggle }: TocItemProps) {
 
 export default function TableOfContents() {
   const { headings, activeHeadingId } = useReadingHeadings();
+  const s = UI_STRINGS[getLocaleFromPathname(usePathname() ?? "/")].toc;
   const [navVisible, setNavVisible] = useState(true);
   const [loaded, setLoaded] = useState(false);
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
@@ -224,7 +238,7 @@ export default function TableOfContents() {
     return (
       <Box
         component="nav"
-        aria-label="本页目录"
+        aria-label={s.title}
         sx={(theme) => ({
           width: "100%",
           minWidth: 0,
@@ -239,10 +253,10 @@ export default function TableOfContents() {
           bgcolor: alpha(theme.palette.background.paper, 0.75),
           backdropFilter: "blur(16px)",
           WebkitBackdropFilter: "blur(16px)",
-          borderRadius: 5,
+          borderRadius: 3,
           border: 1,
           borderColor: "divider",
-          boxShadow: theme.shadows[4],
+          boxShadow: "none",
           display: "none",
           "@media (min-width: 1360px)": {
             display: "block",
@@ -250,11 +264,11 @@ export default function TableOfContents() {
         })}
       >
         <Typography variant="overline" sx={{ px: 1, color: "text.secondary", fontWeight: 600 }}>
-          本页目录
+          {s.title}
         </Typography>
         <Box sx={{ px: 1, py: 2 }}>
           <Typography variant="body2" color="text.secondary">
-            暂无标题
+            {s.empty}
           </Typography>
         </Box>
       </Box>
@@ -283,10 +297,10 @@ export default function TableOfContents() {
         bgcolor: alpha(theme.palette.background.paper, 0.75),
         backdropFilter: "blur(16px)",
         WebkitBackdropFilter: "blur(16px)",
-        borderRadius: 5,
+        borderRadius: 3,
         border: 1,
         borderColor: "divider",
-        boxShadow: theme.shadows[4],
+        boxShadow: "none",
         display: "none",
         "@media (min-width: 1360px)": {
           display: "block",
@@ -297,11 +311,17 @@ export default function TableOfContents() {
       })}
     >
       <Typography variant="overline" sx={{ px: 1, color: "text.secondary", fontWeight: 600 }}>
-        本页目录
+        {s.title}
       </Typography>
       <List disablePadding>
         {headings.map((heading) => (
-          <TocItem key={heading.id} heading={heading} expandedIds={expandedIds} onToggle={handleToggle} />
+          <TocItem
+            key={heading.id}
+            heading={heading}
+            expandedIds={expandedIds}
+            onToggle={handleToggle}
+            expandAria={s.expandAria}
+          />
         ))}
       </List>
     </Box>

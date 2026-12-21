@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { usePathname } from "next/navigation";
 import {
   AppBar,
   Box,
@@ -19,11 +20,20 @@ import CloseIcon from "@mui/icons-material/Close";
 import ExpandMoreIcon from "@mui/icons-material/ExpandMore";
 import ExpandLessIcon from "@mui/icons-material/ExpandLess";
 import { useReadingHeadings, type Heading } from "../reading/ReadingProgressContext";
+import { getLocaleFromPathname, UI_STRINGS } from "@lib/i18n";
 
 const TOC_MOBILE_WIDTH = 300;
 const INDENT_PER_LEVEL = 1.15;
 
-function TocItem({ heading, onSelect }: { heading: Heading; onSelect: () => void }) {
+function TocItem({
+  heading,
+  onSelect,
+  expandAria,
+}: {
+  heading: Heading;
+  onSelect: () => void;
+  expandAria: (text: string) => string;
+}) {
   const { activeHeadingId } = useReadingHeadings();
   const hasChildren = heading.children.length > 0;
   const isActive = activeHeadingId === heading.id;
@@ -109,7 +119,7 @@ function TocItem({ heading, onSelect }: { heading: Heading; onSelect: () => void
           <IconButton
             size="small"
             onClick={() => setExpanded(!open)}
-            aria-label={`展开或折叠章节: ${heading.text}`}
+            aria-label={expandAria(heading.text)}
             aria-expanded={open}
           >
             {open ? <ExpandLessIcon /> : <ExpandMoreIcon />}
@@ -120,7 +130,7 @@ function TocItem({ heading, onSelect }: { heading: Heading; onSelect: () => void
         <Collapse in={open} timeout="auto" unmountOnExit>
           <List disablePadding>
             {heading.children.map((child) => (
-              <TocItem key={child.id} heading={child} onSelect={onSelect} />
+              <TocItem key={child.id} heading={child} onSelect={onSelect} expandAria={expandAria} />
             ))}
           </List>
         </Collapse>
@@ -137,6 +147,7 @@ export default function TableOfContentsDrawer({
   onClose: () => void;
 }) {
   const { headings } = useReadingHeadings();
+  const s = UI_STRINGS[getLocaleFromPathname(usePathname() ?? "/")].toc;
 
   return (
     <Drawer
@@ -159,9 +170,9 @@ export default function TableOfContentsDrawer({
       <AppBar position="static" color="default" elevation={0} sx={{ borderBottom: 1, borderColor: "divider" }}>
         <Toolbar>
           <Typography variant="h6" sx={{ flexGrow: 1, fontWeight: 600 }}>
-            本页目录
+            {s.title}
           </Typography>
-          <IconButton onClick={onClose} aria-label="关闭目录">
+          <IconButton onClick={onClose} aria-label={s.closeAria}>
             <CloseIcon />
           </IconButton>
         </Toolbar>
@@ -170,13 +181,13 @@ export default function TableOfContentsDrawer({
         {headings.length === 0 ? (
           <Box sx={{ p: 2 }}>
             <Typography variant="body2" color="text.secondary">
-              暂无标题
+              {s.empty}
             </Typography>
           </Box>
         ) : (
           <List disablePadding sx={{ pt: 1 }}>
             {headings.map((heading) => (
-              <TocItem key={heading.id} heading={heading} onSelect={onClose} />
+              <TocItem key={heading.id} heading={heading} onSelect={onClose} expandAria={s.expandAria} />
             ))}
           </List>
         )}

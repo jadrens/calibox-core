@@ -1,10 +1,14 @@
+import { withLocalePath, type Locale } from "./i18n";
+
 /**
  * Resolve relative markdown links (e.g. `./foo.md`, `../config/dns.md#section`)
- * or `/docs/...` paths into Next.js `<Link>` routes compatible with `trailingSlash: true`.
+ * or `/docs/...` paths into Next.js `<Link>` routes compatible with `trailingSlash: true`
+ * and optional locale prefix (`/en`).
  */
 export function resolveDocHref(
   href: string,
   currentSlug?: string,
+  locale: Locale = "zh",
 ): { href: string; external: boolean } {
   if (!href) return { href: "#", external: false };
 
@@ -29,13 +33,16 @@ export function resolveDocHref(
     return { href: suffix || "#", external: false };
   }
 
-  // Already a docs route: normalize optional `.md` extension and trailing slash.
+  if (rawPath === "/en/docs" || rawPath.startsWith("/en/docs/")) {
+    const clean = rawPath.replace(/\.md$/i, "").replace(/\/+$/, "");
+    return { href: `${clean}/${suffix}`, external: false };
+  }
+
+  // Already a docs route: normalize optional `.md` extension, trailing slash, and locale prefix.
   if (rawPath === "/docs" || rawPath.startsWith("/docs/")) {
     const clean = rawPath.replace(/\.md$/i, "").replace(/\/+$/, "");
-    if (!clean || clean === "/docs") {
-      return { href: `/docs/${suffix}`, external: false };
-    }
-    return { href: `${clean}/${suffix}`, external: false };
+    const base = !clean || clean === "/docs" ? "/docs/" : `${clean}/`;
+    return { href: `${withLocalePath(base, locale)}${suffix}`, external: false };
   }
 
   // Root-relative non-docs path
@@ -58,10 +65,8 @@ export function resolveDocHref(
       }
     }
 
-    if (resolved.length === 0) {
-      return { href: `/docs/${suffix}`, external: false };
-    }
-    return { href: `/docs/${resolved.join("/")}/${suffix}`, external: false };
+    const base = resolved.length === 0 ? "/docs/" : `/docs/${resolved.join("/")}/`;
+    return { href: `${withLocalePath(base, locale)}${suffix}`, external: false };
   }
 
   return { href, external: false };

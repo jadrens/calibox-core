@@ -7,14 +7,18 @@ import HubIcon from "@mui/icons-material/Hub";
 import MoreHorizIcon from "@mui/icons-material/MoreHoriz";
 import GitHubIcon from "@mui/icons-material/GitHub";
 import { DOCS_ICON_SRC, GITHUB_REPO, SITE_NAME } from "@lib/site";
+import { UI_STRINGS, withLocalePath, type Locale } from "@lib/i18n";
 
-export default function Footer() {
+export default function Footer({ locale = "zh" }: { locale?: Locale }) {
+  const s = UI_STRINGS[locale].footer;
+  const href = (p: string) => withLocalePath(p, locale);
+
   return (
     <Box
       component="footer"
       sx={{
         mt: "auto",
-        py: 3.5,
+        py: 3,
         px: { xs: 3, sm: 3 },
         borderTop: 1,
         borderColor: "divider",
@@ -26,38 +30,36 @@ export default function Footer() {
           display: "flex",
           flexDirection: "column",
           alignItems: "center",
-          gap: 1.5,
+          gap: 1.25,
         }}
       >
         <Box
           component={Link}
-          href="/"
+          href={href("/")}
           aria-label={SITE_NAME}
-          sx={{ display: "inline-flex", borderRadius: "12px" }}
+          sx={{ display: "inline-flex", borderRadius: "10px" }}
         >
           <Box
             component="img"
             src={DOCS_ICON_SRC}
             alt="calibox-core"
             sx={{
-              width: 48,
-              height: 48,
-              borderRadius: "12px",
+              width: 36,
+              height: 36,
+              borderRadius: "10px",
               display: "block",
-              transition: "transform 0.2s ease",
-              "&:hover": { transform: "scale(1.12)" },
             }}
           />
         </Box>
         <Typography variant="body2" color="text.secondary">
-          {SITE_NAME} · Rust 代理内核技术手册
+          {SITE_NAME} · {s.subtitle}
         </Typography>
         <Box sx={{ display: "flex", gap: 1, flexWrap: "wrap", justifyContent: "center" }}>
           <Chip
             icon={<TuneIcon sx={{ fontSize: 14 }} />}
-            label="配置"
+            label={s.config}
             component={Link}
-            href="/docs/config/overview/"
+            href={href("/docs/config/overview/")}
             clickable
             size="small"
             variant="outlined"
@@ -65,9 +67,9 @@ export default function Footer() {
           />
           <Chip
             icon={<HubIcon sx={{ fontSize: 14 }} />}
-            label="协议"
+            label={s.protocols}
             component={Link}
-            href="/docs/protocols/adtp/"
+            href={href("/docs/protocols/adtp/")}
             clickable
             size="small"
             variant="outlined"
@@ -75,9 +77,9 @@ export default function Footer() {
           />
           <Chip
             icon={<MoreHorizIcon sx={{ fontSize: 14 }} />}
-            label="其他"
+            label={s.other}
             component={Link}
-            href="/docs/other/benchmarks/"
+            href={href("/docs/other/benchmarks/")}
             clickable
             size="small"
             variant="outlined"

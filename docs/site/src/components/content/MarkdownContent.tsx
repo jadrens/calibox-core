@@ -16,6 +16,7 @@ import { parseHeadings, slugify } from "../reading/headings";
 import { findActiveHeading } from "../reading/active-heading";
 import { resolveDocHref } from "@lib/doc-links";
 import { BASE_PATH } from "@lib/site";
+import type { Locale } from "@lib/i18n";
 
 interface HastNode {
   type?: string;
@@ -122,7 +123,7 @@ function isFieldSignatureParagraph(node: HastNode | undefined): boolean {
   if (second.type !== "text" || !/^\s*[:：]/.test(second.value ?? "")) return false;
 
   const fullText = getHastText(node);
-  if (fullText.includes("。")) return false;
+  if (fullText.includes("。") || /\.\s/.test(fullText)) return false;
   return true;
 }
 
@@ -136,6 +137,7 @@ function getBlockquoteKind(node: HastNode | undefined): "tip" | "warning" | "not
 interface MarkdownContentProps {
   content: string;
   currentSlug?: string;
+  locale?: Locale;
 }
 
 function textContent(children: React.ReactNode): string {
@@ -257,7 +259,7 @@ function HeadingWithAnchor({
   );
 }
 
-function MarkdownContent({ content, currentSlug }: MarkdownContentProps) {
+function MarkdownContent({ content, currentSlug, locale = "zh" }: MarkdownContentProps) {
   const { setHeadings, setActiveHeadingId } = useReadingProgressActions();
   const { headings, idsByLine } = useMemo(() => parseHeadings(content), [content]);
   const rehypePlugins = useMemo<NonNullable<ReactMarkdownOptions["rehypePlugins"]>>(
@@ -395,20 +397,25 @@ function MarkdownContent({ content, currentSlug }: MarkdownContentProps) {
           },
         },
         "& .doc-field-card": {
-          my: 2,
+          my: 1.5,
           px: 2.25,
           py: 1.5,
           borderRadius: "8px",
-          border: 1,
-          borderColor: "divider",
-          borderLeft: "4px solid #2fa876",
-          bgcolor: "rgba(47, 168, 118, 0.05)",
+          border: "1px solid",
+          borderColor: "rgba(58, 65, 80, 0.12)",
+          borderLeft: "3px solid",
+          borderLeftColor: "primary.main",
+          bgcolor: "rgba(123, 164, 217, 0.045)",
           scrollMarginTop: "80px",
           "html[data-theme='dark'] &": {
-            bgcolor: "rgba(255, 255, 255, 0.038)",
-            borderColor: "rgba(255, 255, 255, 0.08)",
-            borderLeftColor: "#3fb984",
+            borderColor: "rgba(255, 255, 255, 0.1)",
+            borderLeftColor: "primary.main",
+            bgcolor: "rgba(255, 255, 255, 0.035)",
           },
+          "&:target": {
+            borderColor: "primary.main",
+          },
+          "& + :not(.doc-field-card)": { mt: 3 },
           "& .doc-field-sig-head": {
             display: "flex",
             flexWrap: "wrap",
@@ -455,21 +462,20 @@ function MarkdownContent({ content, currentSlug }: MarkdownContentProps) {
           "& .doc-field-sig-body": {
             mt: 1,
             pt: 1,
-            borderTop: 1,
+            borderTop: "1px solid",
             borderColor: "divider",
             mb: 0,
-            lineHeight: 1.7,
-            fontSize: "0.92rem",
+            lineHeight: 1.75,
+            fontSize: "0.94rem",
             color: "text.secondary",
           },
         },
         "& :not(pre) > code": {
-          bgcolor: "action.hover",
-          border: 1,
-          borderColor: "divider",
-          px: 0.6,
-          py: 0.15,
-          borderRadius: 0.75,
+          bgcolor: "rgba(110, 125, 150, 0.1)",
+          px: 0.55,
+          py: 0.1,
+          borderRadius: "4px",
+          "html[data-theme='dark'] &": { bgcolor: "rgba(255, 255, 255, 0.07)" },
           fontFamily: '"JetBrains Mono", Consolas, monospace',
           fontSize: "0.86em",
           color: "text.primary",
@@ -497,6 +503,9 @@ function MarkdownContent({ content, currentSlug }: MarkdownContentProps) {
         },
         "& td": {
           color: "text.secondary",
+        },
+        "& td:first-of-type code": {
+          whiteSpace: "nowrap",
         },
         "& img": {
           maxWidth: "100%",
@@ -532,29 +541,63 @@ function MarkdownContent({ content, currentSlug }: MarkdownContentProps) {
               !rawSrc.startsWith(`${BASE_PATH}/`)
                 ? `${BASE_PATH}${rawSrc}`
                 : rawSrc;
+            // Generated diagrams ship as a light/dark pair: /diagrams/x.svg → x.light.svg + x.dark.svg
+            const themed = /\/diagrams\/.+\.svg$/.test(resolvedSrc);
+            const imgSx = {
+              display: "block",
+              mx: "auto",
+              maxWidth: "100%",
+              height: "auto",
+            } as const;
             return (
-              <Box component="figure" sx={{ my: 3, mx: 0, textAlign: "center" }}>
-                <Box
-                  component="img"
-                  src={resolvedSrc}
-                  alt={alt}
-                  loading="lazy"
-                  sx={{
-                    display: "block",
-                    mx: "auto",
-                    maxWidth: "100%",
-                    height: "auto",
-                    borderRadius: 2,
+              <Box
+                component="figure"
+                sx={{
+                  my: 3.5,
+                  mx: 0,
+                  textAlign: "center",
+                  ...(themed && {
+                    p: { xs: 1.5, sm: 2.5 },
                     border: 1,
                     borderColor: "divider",
-                  }}
-                />
+                    borderRadius: 3,
+                    overflowX: "auto",
+                  }),
+                }}
+              >
+                {themed ? (
+                  <>
+                    <Box
+                      component="img"
+                      src={resolvedSrc.replace(/\.svg$/, ".light.svg")}
+                      alt={alt}
+                      loading="lazy"
+                      sx={{ ...imgSx, "html[data-theme='dark'] &": { display: "none" } }}
+                    />
+                    <Box
+                      component="img"
+                      src={resolvedSrc.replace(/\.svg$/, ".dark.svg")}
+                      alt=""
+                      aria-hidden
+                      loading="lazy"
+                      sx={{ ...imgSx, display: "none", "html[data-theme='dark'] &": { display: "block" } }}
+                    />
+                  </>
+                ) : (
+                  <Box
+                    component="img"
+                    src={resolvedSrc}
+                    alt={alt}
+                    loading="lazy"
+                    sx={{ ...imgSx, borderRadius: 2, border: 1, borderColor: "divider" }}
+                  />
+                )}
                 {alt ? (
                   <Typography
                     component="figcaption"
                     variant="caption"
                     color="text.secondary"
-                    sx={{ display: "block", mt: 1 }}
+                    sx={{ display: "block", mt: 1.5 }}
                   >
                     {alt}
                   </Typography>
@@ -584,7 +627,7 @@ function MarkdownContent({ content, currentSlug }: MarkdownContentProps) {
             </Box>
           ),
           a: ({ href = "", children }) => {
-            const resolved = resolveDocHref(href, currentSlug);
+            const resolved = resolveDocHref(href, currentSlug, locale);
             if (resolved.external) {
               return (
                 <a href={resolved.href} target="_blank" rel="noopener noreferrer">

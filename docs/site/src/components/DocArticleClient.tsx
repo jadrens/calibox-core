@@ -25,17 +25,21 @@ import { DocsSidebar, DocsSidebarMobileBar, type DocGroup } from "./DocsSidebar"
 import Footer from "./Footer";
 import { useScrollProgress } from "@hooks/useScrollProgress";
 import type { Doc, DocMeta } from "@lib/docs";
+import { UI_STRINGS, withLocalePath, type Locale } from "@lib/i18n";
 
 interface DocArticleClientProps {
   doc: Doc;
   groups: DocGroup[];
   prev: DocMeta | null;
   next: DocMeta | null;
+  locale?: Locale;
 }
 
-function DocArticleInner({ doc, groups, prev, next }: DocArticleClientProps) {
+function DocArticleInner({ doc, groups, prev, next, locale = "zh" }: DocArticleClientProps) {
   const [tocOpen, setTocOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const s = UI_STRINGS[locale].article;
+  const href = (p: string) => withLocalePath(p, locale);
   useScrollProgress();
 
   return (
@@ -55,27 +59,28 @@ function DocArticleInner({ doc, groups, prev, next }: DocArticleClientProps) {
           py: { xs: 3.5, md: 5 },
           flex: 1,
           display: { xs: "block", lg: "grid" },
-          gridTemplateColumns: "224px minmax(0, 1fr)",
+          gridTemplateColumns: "240px minmax(0, 1fr)",
           "@media (min-width: 1360px)": {
-            gridTemplateColumns: "224px minmax(0, 1fr) 216px",
+            gridTemplateColumns: "240px minmax(0, 1fr) 216px",
           },
           gap: 3,
           alignItems: "start",
         }}
       >
-        <DocsSidebar groups={groups} activeSlug={doc.slug} />
+        <DocsSidebar groups={groups} activeSlug={doc.slug} locale={locale} />
 
         <Box component="main" id="main-content" sx={{ minWidth: 0 }}>
           <DocsSidebarMobileBar
             groups={groups}
             activeSlug={doc.slug}
+            locale={locale}
             open={sidebarOpen}
             onOpen={() => setSidebarOpen(true)}
             onClose={() => setSidebarOpen(false)}
           />
 
-          <Breadcrumbs aria-label="面包屑导航" sx={{ mb: 2, fontSize: "0.875rem" }}>
-            <Link href="/docs/">文档</Link>
+          <Breadcrumbs aria-label="Breadcrumb" sx={{ mb: 2, fontSize: "0.875rem" }}>
+            <Link href={href("/docs/")}>{s.docsBreadcrumb}</Link>
             <Typography variant="body2" color="text.secondary">
               {doc.categoryLabel}
             </Typography>
@@ -106,7 +111,7 @@ function DocArticleInner({ doc, groups, prev, next }: DocArticleClientProps) {
               <Chip size="small" label={doc.tag} color="primary" variant="outlined" />
             </Stack>
 
-            <MarkdownContent content={doc.content} currentSlug={doc.slug} />
+            <MarkdownContent content={doc.content} currentSlug={doc.slug} locale={locale} />
           </Box>
 
           {(prev || next) && (
@@ -122,7 +127,7 @@ function DocArticleInner({ doc, groups, prev, next }: DocArticleClientProps) {
                 <Card variant="outlined" sx={{ borderRadius: 3, bgcolor: "background.paper" }}>
                   <CardActionArea
                     component={Link}
-                    href={`/docs/${prev.slug}/`}
+                    href={href(`/docs/${prev.slug}/`)}
                     sx={{ height: "100%" }}
                   >
                     <CardContent sx={{ p: 2.5 }}>
@@ -132,7 +137,9 @@ function DocArticleInner({ doc, groups, prev, next }: DocArticleClientProps) {
                         sx={{ alignItems: "center", mb: 0.5, color: "text.secondary" }}
                       >
                         <ArrowBackIcon sx={{ fontSize: 15 }} />
-                        <Typography variant="caption">上一篇 · {prev.categoryLabel}</Typography>
+                        <Typography variant="caption">
+                          {s.prev} · {prev.categoryLabel}
+                        </Typography>
                       </Stack>
                       <Typography variant="subtitle2" sx={{ fontWeight: 650, color: "text.primary" }}>
                         {prev.title}
@@ -148,7 +155,7 @@ function DocArticleInner({ doc, groups, prev, next }: DocArticleClientProps) {
                 <Card variant="outlined" sx={{ borderRadius: 3, bgcolor: "background.paper" }}>
                   <CardActionArea
                     component={Link}
-                    href={`/docs/${next.slug}/`}
+                    href={href(`/docs/${next.slug}/`)}
                     sx={{ height: "100%" }}
                   >
                     <CardContent sx={{ p: 2.5, textAlign: "right" }}>
@@ -162,7 +169,9 @@ function DocArticleInner({ doc, groups, prev, next }: DocArticleClientProps) {
                           color: "text.secondary",
                         }}
                       >
-                        <Typography variant="caption">下一篇 · {next.categoryLabel}</Typography>
+                        <Typography variant="caption">
+                          {s.next} · {next.categoryLabel}
+                        </Typography>
                         <ArrowForwardIcon sx={{ fontSize: 15 }} />
                       </Stack>
                       <Typography variant="subtitle2" sx={{ fontWeight: 650, color: "text.primary" }}>
@@ -181,7 +190,7 @@ function DocArticleInner({ doc, groups, prev, next }: DocArticleClientProps) {
         <TableOfContents />
       </Box>
 
-      <Footer />
+      <Footer locale={locale} />
     </div>
   );
 }

@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 422" width="760" height="422" role="img" aria-label="Hysteria 2 lifecycle and Brutal negotiation">
+<defs><marker id="a0" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 1 L10 5 L0 9 z" fill="#6d778a"/></marker><marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 1 L10 5 L0 9 z" fill="#7ba4d9"/></marker><marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 1 L10 5 L0 9 z" fill="#5fb894"/></marker><marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 1 L10 5 L0 9 z" fill="#e08a8a"/></marker></defs>
+<rect x="118" y="0" width="148" height="46" rx="8" fill="#edf3fb" stroke="#7ba4d9" stroke-width="1"/>
+<text x="192" y="20" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13.5" font-weight="650" text-anchor="middle" fill="#3f6ea8">Client</text>
+<text x="192" y="37" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#6d778a">Chrome Parrot on</text>
+<rect x="610" y="0" width="148" height="46" rx="8" fill="#eaf6f0" stroke="#5fb894" stroke-width="1"/>
+<text x="684" y="20" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13.5" font-weight="650" text-anchor="middle" fill="#2c7f5c">Server</text>
+<text x="684" y="37" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#6d778a">stateless ticketer</text>
+<line x1="196" y1="82" x2="680" y2="82" stroke="#6d778a" stroke-width="1.4" marker-end="url(#a0)"/>
+<text x="438" y="75" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" font-weight="550" text-anchor="middle" fill="#2f3644">QUIC ClientHello</text>
+<text x="438" y="98" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#6d778a">optional 0-RTT early 0x401 streams · ≤ 64 KiB</text>
+<rect x="102" y="60" width="3" height="44" rx="1.5" fill="#c3ccda" stroke="none" stroke-width="1"/>
+<text x="0" y="80" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="650" text-anchor="start" fill="#3a4150">QUIC</text>
+<text x="0" y="97" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">TLS 1.3 · h3</text>
+<line x1="196" y1="132" x2="680" y2="132" stroke="#7ba4d9" stroke-width="1.4" marker-end="url(#a1)"/>
+<text x="438" y="125" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" font-weight="550" text-anchor="middle" fill="#3f6ea8">POST /auth</text>
+<text x="438" y="148" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#6d778a">Hysteria-Auth · Hysteria-CC-RX: down</text>
+<line x1="680" y1="182" x2="196" y2="182" stroke="#5fb894" stroke-width="1.4" marker-end="url(#a2)"/>
+<text x="438" y="175" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" font-weight="550" text-anchor="middle" fill="#2c7f5c">HTTP 233 HyOK</text>
+<text x="438" y="198" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#6d778a">Hysteria-CC-RX: server_down · Hysteria-UDP: true</text>
+<rect x="102" y="110" width="3" height="94" rx="1.5" fill="#7ba4d9" stroke="none" stroke-width="1"/>
+<text x="0" y="155" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="650" text-anchor="start" fill="#3f6ea8">Auth</text>
+<text x="0" y="172" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">HTTP/3</text>
+<line x1="196" y1="232" x2="680" y2="232" stroke="#e08a8a" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#a3)"/>
+<text x="438" y="225" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" font-weight="550" text-anchor="middle" fill="#b04545">0-RTT rejected → re-auth</text>
+<text x="438" y="248" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="middle" fill="#6d778a">after full handshake, resend early data once (≤ 64 KiB)</text>
+<rect x="102" y="210" width="3" height="54" rx="1.5" fill="#e08a8a" stroke="none" stroke-width="1"/>
+<text x="0" y="241" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="650" text-anchor="start" fill="#b04545">Fallback</text>
+<line x1="192" y1="46" x2="192" y2="264" stroke="#d5dce8" stroke-width="1" stroke-dasharray="4 3"/>
+<line x1="684" y1="46" x2="684" y2="264" stroke="#d5dce8" stroke-width="1" stroke-dasharray="4 3"/>
+<text x="0" y="300" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="650" text-anchor="start" fill="#6d778a">Congestion control and Parrot</text>
+<line x1="223.1" y1="295.5" x2="760" y2="295.5" stroke="#d5dce8" stroke-width="1"/>
+<rect x="0" y="316" width="373" height="104" rx="8" fill="#f7f9fc" stroke="#d5dce8" stroke-width="1"/>
+<rect x="0" y="326" width="3" height="84" rx="1.5" fill="#d4a87a" stroke="none" stroke-width="1"/>
+<text x="16" y="341" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="650" text-anchor="start" fill="#99683a">Brutal (1024-base rates)</text>
+<rect x="17" y="359" width="4" height="4" rx="2" fill="#9aa3b2" stroke="none" stroke-width="1"/>
+<text x="28" y="364" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#2f3644">brutal: min(local up, peer down)</text>
+<rect x="17" y="379" width="4" height="4" rx="2" fill="#9aa3b2" stroke="none" stroke-width="1"/>
+<text x="28" y="384" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#2f3644">missing / auto / 0 → falls back to BBR</text>
+<rect x="17" y="399" width="4" height="4" rx="2" fill="#9aa3b2" stroke="none" stroke-width="1"/>
+<text x="28" y="404" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#2f3644">force-brutal: ignores peer, always up</text>
+<rect x="387" y="316" width="373" height="104" rx="8" fill="#f7f9fc" stroke="#d5dce8" stroke-width="1"/>
+<rect x="387" y="326" width="3" height="84" rx="1.5" fill="#a993d8" stroke="none" stroke-width="1"/>
+<text x="403" y="341" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="650" text-anchor="start" fill="#6b52a8">Loss comp · Parrot</text>
+<rect x="404" y="359" width="4" height="4" rx="2" fill="#9aa3b2" stroke="none" stroke-width="1"/>
+<text x="415" y="364" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#2f3644">5×1s buckets, ≥ 50 samples, ≤ +25%</text>
+<rect x="404" y="379" width="4" height="4" rx="2" fill="#9aa3b2" stroke="none" stroke-width="1"/>
+<text x="415" y="384" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#2f3644">enable-zero-rtt → Parrot off</text>
+<rect x="404" y="399" width="4" height="4" rx="2" fill="#9aa3b2" stroke="none" stroke-width="1"/>
+<text x="415" y="404" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#2f3644">ech-config → Parrot off</text>
+</svg>

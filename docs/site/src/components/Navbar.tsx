@@ -2,7 +2,7 @@
 
 import React, { useState } from "react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import {
   AppBar,
   Box,
@@ -27,48 +27,68 @@ import HubIcon from "@mui/icons-material/Hub";
 import TuneIcon from "@mui/icons-material/Tune";
 import MoreHorizIcon from "@mui/icons-material/MoreHoriz";
 import GitHubIcon from "@mui/icons-material/GitHub";
+import TranslateIcon from "@mui/icons-material/Translate";
 import ThemeToggle from "./ThemeToggle";
 import { DOCS_ICON_SRC, GITHUB_REPO, normalizePathname, SITE_NAME } from "@lib/site";
+import {
+  getLocaleFromPathname,
+  stripLocalePrefix,
+  switchLocalePath,
+  UI_STRINGS,
+  withLocalePath,
+} from "@lib/i18n";
 
 interface NavItem {
   label: string;
   href: string;
   icon: React.ReactElement<{ sx?: object }>;
-  match: (path: string) => boolean;
+  match: (logicalPath: string) => boolean;
 }
-
-const NAV_ITEMS: NavItem[] = [
-  {
-    label: "首页",
-    href: "/",
-    icon: <HomeIcon />,
-    match: (path) => path === "/",
-  },
-  {
-    label: "协议",
-    href: "/docs/protocols/adtp/",
-    icon: <HubIcon />,
-    match: (path) => path.startsWith("/docs/protocols/"),
-  },
-  {
-    label: "配置",
-    href: "/docs/config/overview/",
-    icon: <TuneIcon />,
-    match: (path) => path.startsWith("/docs/config/"),
-  },
-  {
-    label: "其他",
-    href: "/docs/other/benchmarks/",
-    icon: <MoreHorizIcon />,
-    match: (path) => path.startsWith("/docs/other/"),
-  },
-];
 
 export default function Navbar() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const rawPathname = usePathname();
+  const router = useRouter();
   const pathname = normalizePathname(rawPathname ?? "/");
+  const locale = getLocaleFromPathname(pathname);
+  const logicalPath = stripLocalePrefix(pathname);
+  const otherLocale = locale === "zh" ? "en" : "zh";
+  const s = UI_STRINGS[locale].nav;
   const theme = useTheme();
+
+  const navItems: NavItem[] = [
+    {
+      label: s.home,
+      href: withLocalePath("/", locale),
+      icon: <HomeIcon />,
+      match: (p) => p === "/",
+    },
+    {
+      label: s.protocols,
+      href: withLocalePath("/docs/protocols/adtp/", locale),
+      icon: <HubIcon />,
+      match: (p) => p.startsWith("/docs/protocols/"),
+    },
+    {
+      label: s.config,
+      href: withLocalePath("/docs/config/overview/", locale),
+      icon: <TuneIcon />,
+      match: (p) => p.startsWith("/docs/config/"),
+    },
+    {
+      label: s.other,
+      href: withLocalePath("/docs/other/benchmarks/", locale),
+      icon: <MoreHorizIcon />,
+      match: (p) => p.startsWith("/docs/other/"),
+    },
+  ];
+
+  const handleLocaleSwitch = () => {
+    const hash = typeof window !== "undefined" ? window.location.hash : "";
+    const target = switchLocalePath(pathname, otherLocale) + hash;
+    setDrawerOpen(false);
+    router.push(target);
+  };
 
   return (
     <>
@@ -100,7 +120,7 @@ export default function Navbar() {
         >
           <Box
             component={Link}
-            href="/"
+            href={withLocalePath("/", locale)}
             sx={{
               display: "inline-flex",
               alignItems: "center",
@@ -119,9 +139,9 @@ export default function Navbar() {
               src={DOCS_ICON_SRC}
               alt="calibox-core"
               sx={{
-                width: 30,
-                height: 30,
-                borderRadius: "8px",
+                width: 28,
+                height: 28,
+                borderRadius: "7px",
                 display: "block",
                 flexShrink: 0,
               }}
@@ -142,7 +162,7 @@ export default function Navbar() {
           {/* Desktop nav */}
           <Box
             component="nav"
-            aria-label="主导航"
+            aria-label={s.mainNavAria}
             sx={{
               display: { xs: "none", md: "flex" },
               gap: 0.5,
@@ -152,8 +172,8 @@ export default function Navbar() {
               whiteSpace: "nowrap",
             }}
           >
-            {NAV_ITEMS.map((item) => {
-              const active = item.match(pathname);
+            {navItems.map((item) => {
+              const active = item.match(logicalPath);
               return (
                 <Button
                   key={item.href}
@@ -179,6 +199,25 @@ export default function Navbar() {
                 </Button>
               );
             })}
+            <Tooltip title={s.switchAria}>
+              <Button
+                onClick={handleLocaleSwitch}
+                size="small"
+                aria-label={s.switchAria}
+                startIcon={<TranslateIcon sx={{ fontSize: 15 }} />}
+                sx={{
+                  ml: 0.5,
+                  minWidth: 0,
+                  px: 1,
+                  color: "text.secondary",
+                  textTransform: "none",
+                  fontSize: "0.8rem",
+                  "&:hover": { color: "primary.main" },
+                }}
+              >
+                {s.switchLabel}
+              </Button>
+            </Tooltip>
             <Tooltip title="GitHub">
               <IconButton
                 component="a"
@@ -188,7 +227,6 @@ export default function Navbar() {
                 aria-label="GitHub"
                 size="small"
                 sx={{
-                  ml: 0.5,
                   color: "text.primary",
                   "&:hover": { color: "primary.main" },
                 }}
@@ -209,10 +247,18 @@ export default function Navbar() {
               gap: 0.5,
             }}
           >
+            <Button
+              onClick={handleLocaleSwitch}
+              size="small"
+              aria-label={s.switchAria}
+              sx={{ minWidth: 0, px: 1, color: "text.secondary", textTransform: "none" }}
+            >
+              {s.switchLabel}
+            </Button>
             <ThemeToggle />
             <IconButton
               onClick={() => setDrawerOpen(true)}
-              aria-label="打开导航菜单"
+              aria-label={s.menuAria}
               aria-expanded={drawerOpen}
               aria-controls={drawerOpen ? "mobile-navigation" : undefined}
             >
@@ -259,25 +305,25 @@ export default function Navbar() {
                 component="img"
                 src={DOCS_ICON_SRC}
                 alt="calibox-core"
-                sx={{ width: 40, height: 40, borderRadius: "10px", display: "block" }}
+                sx={{ width: 38, height: 38, borderRadius: "10px", display: "block" }}
               />
               <Box sx={{ minWidth: 0 }}>
                 <Typography variant="subtitle1" noWrap sx={{ fontWeight: 700, lineHeight: 1.2 }}>
                   {SITE_NAME}
                 </Typography>
                 <Typography variant="caption" color="text.secondary" noWrap sx={{ display: "block" }}>
-                  Rust 网络管理内核手册
+                  {s.drawerSubtitle}
                 </Typography>
               </Box>
             </Box>
-            <IconButton onClick={() => setDrawerOpen(false)} aria-label="关闭菜单" size="small">
+            <IconButton onClick={() => setDrawerOpen(false)} aria-label={s.closeAria} size="small">
               <CloseIcon />
             </IconButton>
           </Box>
 
-          <List aria-label="移动端导航" sx={{ px: 2, pt: 1.5, flex: 1 }}>
-            {NAV_ITEMS.map((item) => {
-              const active = item.match(pathname);
+          <List sx={{ px: 2, pt: 1.5, flex: 1 }}>
+            {navItems.map((item) => {
+              const active = item.match(logicalPath);
               return (
                 <ListItem key={item.href} disablePadding sx={{ mb: 0.5 }}>
                   <ListItemButton
@@ -297,8 +343,8 @@ export default function Navbar() {
                     <Box sx={{ display: "flex", alignItems: "center", gap: 2, width: "100%" }}>
                       <Box
                         sx={{
-                          width: 38,
-                          height: 38,
+                          width: 36,
+                          height: 36,
                           display: "flex",
                           alignItems: "center",
                           justifyContent: "center",
@@ -308,7 +354,7 @@ export default function Navbar() {
                           flexShrink: 0,
                         }}
                       >
-                        {React.cloneElement(item.icon, { sx: { fontSize: 20 } })}
+                        {React.cloneElement(item.icon, { sx: { fontSize: 19 } })}
                       </Box>
                       <ListItemText
                         primary={item.label}

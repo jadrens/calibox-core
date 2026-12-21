@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import matter from "gray-matter";
+import type { Locale } from "./i18n";
 
 export type DocCategory = "config" | "protocols" | "other";
 
@@ -26,35 +27,63 @@ export interface Doc extends DocMeta {
   content: string;
 }
 
-export const DOC_CATEGORIES: readonly CategoryInfo[] = [
+const DOC_CATEGORIES_ZH: readonly CategoryInfo[] = [
   {
     id: "config",
     label: "配置",
-    description: "完整配置概览及 inbounds、outbounds、tun、dns、路由、嗅探与 MITM 参数。",
+    description: "完整 YAML 概览及 14 个顶级配置块参考。",
     order: 1,
   },
   {
     id: "protocols",
     label: "协议",
-    description: "ADTP、VLESS / DirTLS、Hysteria 2 与 Shadowsocks 传输与参数参考。",
+    description: "ADTP、VLESS / DirTLS、Hysteria 2 与 Shadowsocks 规范。",
     order: 2,
   },
   {
     id: "other",
     label: "其他",
-    description: "性能基准、WebAPI 控制接口、架构分层与构建方式。",
+    description: "性能基准、WebAPI 控制接口、架构与构建。",
     order: 3,
   },
 ] as const;
 
-const CATEGORY_MAP = new Map<DocCategory, CategoryInfo>(
-  DOC_CATEGORIES.map((c) => [c.id, c]),
-);
+const DOC_CATEGORIES_EN: readonly CategoryInfo[] = [
+  {
+    id: "config",
+    label: "Config",
+    description: "Full YAML overview and all 14 top-level config blocks.",
+    order: 1,
+  },
+  {
+    id: "protocols",
+    label: "Protocols",
+    description: "ADTP, VLESS / DirTLS, Hysteria 2, and Shadowsocks specs.",
+    order: 2,
+  },
+  {
+    id: "other",
+    label: "Other",
+    description: "Benchmarks, WebAPI control plane, architecture & builds.",
+    order: 3,
+  },
+] as const;
 
-const DOC_OVERRIDES: Record<
-  string,
-  { category: DocCategory; order: number; title?: string; description: string; tag: string }
-> = {
+export const DOC_CATEGORIES: readonly CategoryInfo[] = DOC_CATEGORIES_ZH;
+
+export function getDocCategories(locale: Locale = "zh"): readonly CategoryInfo[] {
+  return locale === "en" ? DOC_CATEGORIES_EN : DOC_CATEGORIES_ZH;
+}
+
+type OverrideEntry = {
+  category: DocCategory;
+  order: number;
+  title?: string;
+  description: string;
+  tag: string;
+};
+
+const DOC_OVERRIDES_ZH: Record<string, OverrideEntry> = {
   "config/overview": {
     category: "config",
     order: 1,
@@ -211,7 +240,166 @@ const DOC_OVERRIDES: Record<
   },
 };
 
-const CONTENT_ROOT = path.join(process.cwd(), "content");
+const DOC_OVERRIDES_EN: Record<string, OverrideEntry> = {
+  "config/overview": {
+    category: "config",
+    order: 1,
+    title: "Overview",
+    description: "Index of all 14 top-level YAML blocks and complete reference config.",
+    tag: "overview",
+  },
+  "config/config": {
+    category: "config",
+    order: 2,
+    title: "Config",
+    description: "data-dir, mode, log-level, find-process-mode, persistence, and updates.",
+    tag: "config",
+  },
+  "config/perf": {
+    category: "config",
+    order: 3,
+    title: "Perf",
+    description: "Performance profiles, IP/domain matchers, SIMD dispatch, and buffer sizes.",
+    tag: "perf",
+  },
+  "config/stats": {
+    category: "config",
+    order: 4,
+    title: "Stats",
+    description: "On-demand traffic accounting switches and stat.db persistence.",
+    tag: "stats",
+  },
+  "config/users": {
+    category: "config",
+    order: 5,
+    title: "Users",
+    description: "Global user directory, credential reuse, and shared traffic-limit quotas.",
+    tag: "users",
+  },
+  "config/api": {
+    category: "config",
+    order: 6,
+    title: "API",
+    description: "REST/WebSocket controller settings: enable, listen, secret, ui, redact-logs.",
+    tag: "api",
+  },
+  "config/dns": {
+    category: "config",
+    order: 7,
+    title: "DNS",
+    description: "Dual-stack Fake-IP pools, upstreams, fake-ip-filter, cache, hosts, hijack.",
+    tag: "dns",
+  },
+  "config/tun": {
+    category: "config",
+    order: 8,
+    title: "TUN",
+    description: "proxy.tun stacks, Netlink table 2026, nf_tables redirect, Android ABI.",
+    tag: "tun",
+  },
+  "config/route": {
+    category: "config",
+    order: 9,
+    title: "Route",
+    description: "Ordered rule syntax, SLOT anchors, RULE-SET, and LuaJIT sandbox.",
+    tag: "route",
+  },
+  "config/group": {
+    category: "config",
+    order: 10,
+    title: "Groups",
+    description: "select/dialer groups, dialer-proxy chaining, and allowed-dialer-group.",
+    tag: "groups",
+  },
+  "config/sniffer": {
+    category: "config",
+    order: 11,
+    title: "Sniffer",
+    description: "First-packet HTTP Host, TLS SNI, and QUIC Initial SNI sniffing.",
+    tag: "sniffer",
+  },
+  "config/mitm": {
+    category: "config",
+    order: 12,
+    title: "MITM",
+    description: "Local MITM CA, host matching, RewriteObject, and encoding/timeout limits.",
+    tag: "mitm",
+  },
+  "config/capture": {
+    category: "config",
+    order: 13,
+    title: "Capture",
+    description: "Ring-buffer HTTP/HTTPS capture limits and async SQLite writer.",
+    tag: "capture",
+  },
+  "config/inbounds": {
+    category: "config",
+    order: 14,
+    title: "Inbounds",
+    description: "Common inbound fields and http, https, socks5, mixed, tproxy.",
+    tag: "inbounds",
+  },
+  "config/outbounds": {
+    category: "config",
+    order: 15,
+    title: "Outbounds",
+    description: "Common outbound fields, direct/reject, http/https/socks5, Happy Eyeballs.",
+    tag: "outbounds",
+  },
+  "protocols/adtp": {
+    category: "protocols",
+    order: 1,
+    title: "ADTP",
+    description: "ADTP definition, wire format diagrams, handshake, and dual-mode isolation.",
+    tag: "ADTP",
+  },
+  "protocols/dirtls": {
+    category: "protocols",
+    order: 2,
+    title: "VLESS / DirTLS",
+    description: "VLESS/DirTLS layers, 3-path handshake, UpgradeTag, and Linux splice.",
+    tag: "VLESS",
+  },
+  "protocols/hysteria2": {
+    category: "protocols",
+    order: 3,
+    title: "Hysteria 2",
+    description: "QUIC/HTTP3 encapsulation, Brutal negotiation, 0-RTT, and Chrome Parrot.",
+    tag: "HY2",
+  },
+  "protocols/shadowsocks": {
+    category: "protocols",
+    order: 4,
+    title: "Shadowsocks",
+    description: "SIP004/SIP022/chacha8-lite framing, unified transport, and UoT v1/v2.",
+    tag: "SS",
+  },
+  "other/benchmarks": {
+    category: "other",
+    order: 1,
+    title: "Benchmarks",
+    description: "adtp_bench, recovery_bench, and adtp_lab methodology and results.",
+    tag: "Benchmark",
+  },
+  "other/webapi": {
+    category: "other",
+    order: 2,
+    title: "WebAPI",
+    description: "REST and WebSocket control endpoints, /dialers, /version, SQLite files.",
+    tag: "API",
+  },
+  "other/architecture": {
+    category: "other",
+    order: 3,
+    title: "Architecture & Build",
+    description: "18-crate layering, data flow, musl/Android builds, capabilities, systemd.",
+    tag: "Build",
+  },
+};
+
+function getContentRoot(locale: Locale): string {
+  return path.join(process.cwd(), locale === "en" ? "content-en" : "content");
+}
 
 function collectMarkdownFiles(dir: string, baseDir = dir): string[] {
   if (!fs.existsSync(dir)) return [];
@@ -257,17 +445,22 @@ function extractFallbackDescription(content: string): string {
     .slice(0, 140);
 }
 
-function readDocFile(relPath: string): Doc {
-  const fullPath = path.join(CONTENT_ROOT, relPath);
+function readDocFile(relPath: string, locale: Locale): Doc {
+  const contentRoot = getContentRoot(locale);
+  const fullPath = path.join(contentRoot, relPath);
   const raw = fs.readFileSync(fullPath, "utf8");
   const { data, content } = matter(raw);
 
   const normalizedRel = relPath.split(path.sep).join("/");
   const slug = normalizedRel.replace(/\.md$/i, "");
   const slugParts = slug.split("/");
-  const override = DOC_OVERRIDES[slug];
+  const overrides = locale === "en" ? DOC_OVERRIDES_EN : DOC_OVERRIDES_ZH;
+  const categories = getDocCategories(locale);
+  const categoryMap = new Map<DocCategory, CategoryInfo>(categories.map((c) => [c.id, c]));
+
+  const override = overrides[slug];
   const category = override?.category ?? inferCategory(slug);
-  const categoryInfo = CATEGORY_MAP.get(category) ?? DOC_CATEGORIES[0];
+  const categoryInfo = categoryMap.get(category) ?? categories[0];
 
   const headingMatch = content.match(/^#\s+(.+)$/m);
   const title =
@@ -303,26 +496,31 @@ function readDocFile(relPath: string): Doc {
   };
 }
 
-let cachedDocs: Doc[] | null = null;
+const cachedDocsByLocale: Partial<Record<Locale, Doc[]>> = {};
 
-function loadDocs(): Doc[] {
-  if (cachedDocs && process.env.NODE_ENV === "production") {
-    return cachedDocs;
+function loadDocs(locale: Locale = "zh"): Doc[] {
+  const existing = cachedDocsByLocale[locale];
+  if (existing && process.env.NODE_ENV === "production") {
+    return existing;
   }
-  const files = collectMarkdownFiles(CONTENT_ROOT);
-  const docs = files.map(readDocFile).sort((a, b) => {
-    const catOrderA = CATEGORY_MAP.get(a.category)?.order ?? 99;
-    const catOrderB = CATEGORY_MAP.get(b.category)?.order ?? 99;
-    if (catOrderA !== catOrderB) return catOrderA - catOrderB;
-    if (a.order !== b.order) return a.order - b.order;
-    return a.slug.localeCompare(b.slug);
-  });
-  cachedDocs = docs;
+  const categories = getDocCategories(locale);
+  const categoryMap = new Map<DocCategory, CategoryInfo>(categories.map((c) => [c.id, c]));
+  const files = collectMarkdownFiles(getContentRoot(locale));
+  const docs = files
+    .map((f) => readDocFile(f, locale))
+    .sort((a, b) => {
+      const catOrderA = categoryMap.get(a.category)?.order ?? 99;
+      const catOrderB = categoryMap.get(b.category)?.order ?? 99;
+      if (catOrderA !== catOrderB) return catOrderA - catOrderB;
+      if (a.order !== b.order) return a.order - b.order;
+      return a.slug.localeCompare(b.slug);
+    });
+  cachedDocsByLocale[locale] = docs;
   return docs;
 }
 
-export function getAllDocs(): DocMeta[] {
-  return loadDocs().map((doc) => ({
+export function getAllDocs(locale: Locale = "zh"): DocMeta[] {
+  return loadDocs(locale).map((doc) => ({
     slug: doc.slug,
     slugParts: doc.slugParts,
     category: doc.category,
@@ -334,21 +532,28 @@ export function getAllDocs(): DocMeta[] {
   }));
 }
 
-export function getDocsByCategory(): Array<{ category: CategoryInfo; docs: DocMeta[] }> {
-  const all = getAllDocs();
-  return DOC_CATEGORIES.map((category) => ({
-    category,
-    docs: all.filter((doc) => doc.category === category.id),
-  })).filter((group) => group.docs.length > 0);
+export function getDocsByCategory(
+  locale: Locale = "zh",
+): Array<{ category: CategoryInfo; docs: DocMeta[] }> {
+  const all = getAllDocs(locale);
+  return getDocCategories(locale)
+    .map((category) => ({
+      category,
+      docs: all.filter((doc) => doc.category === category.id),
+    }))
+    .filter((group) => group.docs.length > 0);
 }
 
-export function getDocBySlug(slugParts: string[]): Doc | null {
+export function getDocBySlug(slugParts: string[], locale: Locale = "zh"): Doc | null {
   const target = slugParts.join("/").replace(/\/+$/, "");
-  return loadDocs().find((doc) => doc.slug === target) ?? null;
+  return loadDocs(locale).find((doc) => doc.slug === target) ?? null;
 }
 
-export function getPrevNextDocs(slug: string): { prev: DocMeta | null; next: DocMeta | null } {
-  const all = getAllDocs();
+export function getPrevNextDocs(
+  slug: string,
+  locale: Locale = "zh",
+): { prev: DocMeta | null; next: DocMeta | null } {
+  const all = getAllDocs(locale);
   const index = all.findIndex((doc) => doc.slug === slug);
   if (index === -1) return { prev: null, next: null };
   return {
