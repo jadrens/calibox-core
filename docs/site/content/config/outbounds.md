@@ -1,9 +1,9 @@
 ---
-title: outbounds
-sidebar_position: 3
+title: outbounds / 出站
+sidebar_position: 15
 ---
 
-# outbounds
+# outbounds / 出站
 
 ```yaml
 outbounds:
@@ -60,7 +60,7 @@ outbounds:
 
 **`dialer-proxy`**: `string`
 
-可选。前置出站名或 `dialer` 组名；省略则本机直拨。禁填 `null`；`direct`、`reject` 与 `adtp-*` 出站禁设。详见 [groups 与 route](/docs/config/routing/#dialer-proxy-与-allowed-dialer-group)。
+可选。前置出站名或 `dialer` 组名；省略则本机直拨。禁填 `null`；`direct`、`reject` 与 `adtp-*` 出站禁设。详见 [groups / 组](/docs/config/group/#dialer-proxy-与-allowed-dialer-group)。
 
 **`allowed-dialer-group`**: `[string]`
 

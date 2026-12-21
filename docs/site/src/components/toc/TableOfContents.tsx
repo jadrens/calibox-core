@@ -18,8 +18,8 @@ import ExpandLessIcon from "@mui/icons-material/ExpandLess";
 import { useReadingHeadings, type Heading } from "../reading/ReadingProgressContext";
 
 const NAV_HEIGHT = 64;
-const ITEM_HEIGHT = 32;
-const INDENT_PER_LEVEL = 1.5;
+const ITEM_HEIGHT = 30;
+const INDENT_PER_LEVEL = 1.15;
 
 interface TocItemProps {
   heading: Heading;
@@ -87,8 +87,12 @@ function TocItem({ heading, expandedIds, onToggle }: TocItemProps) {
                     overflow: "hidden",
                     textOverflow: "ellipsis",
                     whiteSpace: "nowrap",
-                    fontWeight: heading.level === 1 ? 600 : 400,
-                    color: isActive ? "primary.main" : "text.primary",
+                    fontFamily: heading.isField
+                      ? '"JetBrains Mono", Consolas, monospace'
+                      : undefined,
+                    fontSize: heading.isField ? "0.76rem" : undefined,
+                    fontWeight: heading.level === 1 ? 600 : heading.isField ? 400 : 500,
+                    color: isActive ? "primary.main" : heading.isField ? "text.secondary" : "text.primary",
                   }}
                 >
                   {heading.text}
@@ -160,22 +164,21 @@ export default function TableOfContents() {
   useEffect(() => {
     if (headings.length === 0) return;
 
-    const maxHeight = window.innerHeight * 0.55 - 60;
-    const availableItems = Math.floor(maxHeight / ITEM_HEIGHT);
-
     const tryExpanded = new Set<string>();
     let itemCount = 0;
+    const MAX_DEFAULT_EXPANDED = 60;
 
-    for (const h of headings) {
-      if (itemCount >= availableItems) break;
-      tryExpanded.add(h.id);
-      itemCount++;
-      for (const c of h.children) {
-        if (itemCount >= availableItems) break;
-        tryExpanded.add(c.id);
+    const walk = (items: Heading[]) => {
+      for (const h of items) {
+        if (itemCount >= MAX_DEFAULT_EXPANDED) return;
         itemCount++;
+        if (h.children.length > 0) {
+          tryExpanded.add(h.id);
+          walk(h.children);
+        }
       }
-    }
+    };
+    walk(headings);
 
     setExpandedIds(tryExpanded);
   }, [headings]);
@@ -271,7 +274,7 @@ export default function TableOfContents() {
         flexShrink: 0,
         position: "sticky",
         top: navVisible ? 80 : 16,
-        maxHeight: "65vh",
+        maxHeight: "calc(100dvh - 112px)",
         overflowY: "auto",
         px: 2,
         pt: 1.5,

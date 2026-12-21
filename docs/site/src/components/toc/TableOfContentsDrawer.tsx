@@ -21,7 +21,7 @@ import ExpandLessIcon from "@mui/icons-material/ExpandLess";
 import { useReadingHeadings, type Heading } from "../reading/ReadingProgressContext";
 
 const TOC_MOBILE_WIDTH = 300;
-const INDENT_PER_LEVEL = 1.5;
+const INDENT_PER_LEVEL = 1.15;
 
 function TocItem({ heading, onSelect }: { heading: Heading; onSelect: () => void }) {
   const { activeHeadingId } = useReadingHeadings();
@@ -91,8 +91,12 @@ function TocItem({ heading, onSelect }: { heading: Heading; onSelect: () => void
                     overflow: "hidden",
                     textOverflow: "ellipsis",
                     whiteSpace: "nowrap",
-                    fontWeight: heading.level === 1 ? 600 : 400,
-                    color: isActive ? "primary.main" : "text.primary",
+                    fontFamily: heading.isField
+                      ? '"JetBrains Mono", Consolas, monospace'
+                      : undefined,
+                    fontSize: heading.isField ? "0.76rem" : undefined,
+                    fontWeight: heading.level === 1 ? 600 : heading.isField ? 400 : 500,
+                    color: isActive ? "primary.main" : heading.isField ? "text.secondary" : "text.primary",
                   }}
                 >
                   {heading.text}

@@ -1,9 +1,9 @@
 ---
-title: dns
-sidebar_position: 5
+title: dns / 域名解析
+sidebar_position: 7
 ---
 
-# dns
+# dns / 域名解析
 
 ```yaml
 dns:

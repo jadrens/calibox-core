@@ -24,23 +24,23 @@ proxy: {}
 
 根结构体启用 `#[serde(deny_unknown_fields, rename_all = "kebab-case")]`，未知字段在解析阶段直接报错。仅接受 `.yaml` / `.yml` 后缀。相对路径均相对 YAML 文件所在目录解析。
 
-**`config`**: [ConfigObject](/docs/config/general/#config)
+**`config`**: [ConfigObject](/docs/config/config/)
 
 内核运行参数、数据目录、日志、进程查询、持久化与在线更新。
 
-**`perf`**: [PerfObject](/docs/config/general/#perf)
+**`perf`**: [PerfObject](/docs/config/perf/)
 
 性能预设档位、IP/域名匹配器、SIMD 加速分发与缓冲区尺寸。默认 `profile: balanced`。
 
-**`stats`**: [StatsObject](/docs/config/general/#stats)
+**`stats`**: [StatsObject](/docs/config/stats/)
 
 按需流量统计开关与 `stat.db` 持久化。默认跟随 `api.enable`。
 
-**`api`**: [ApiObject](/docs/other/webapi/)
+**`api`**: [ApiObject](/docs/config/api/)
 
-REST/WebSocket 控制器与 `/ui` 静态面板。默认 `enable: false`。
+REST/WebSocket 控制器与 `/ui` 静态面板。默认 `enable: false`。接口全表见 [WebAPI](/docs/other/webapi/)。
 
-**`users`**: \[[UserObject](/docs/config/general/#users)\]
+**`users`**: \[[UserObject](/docs/config/users/)\]
 
 全局用户目录与共享 `traffic-limit` 硬配额。默认空数组。
 
@@ -52,13 +52,13 @@ REST/WebSocket 控制器与 `/ui` 静态面板。默认 `enable: false`。
 
 出站节点列表。`DIRECT` 与 `REJECT` 始终内置，可同名覆盖。
 
-**`groups`**: \[[GroupObject](/docs/config/routing/#groups)\]
+**`groups`**: \[[GroupObject](/docs/config/group/)\]
 
 `select` 选择组与 `dialer` 前置拨号器组。默认空数组。
 
 **`route`**: `[string]`
 
-有序路由规则、`SLOT` 动态规则锚点与 `LUA` 选路脚本。**必填**（至少 1 项）。见 [groups 与 route](/docs/config/routing/#route)。
+有序路由规则、`SLOT` 动态规则锚点与 `LUA` 选路脚本。**必填**（至少 1 项）。见 [route / 路由](/docs/config/route/)。
 
 **`dns`**: [DnsObject](/docs/config/dns/)
 
@@ -68,11 +68,11 @@ REST/WebSocket 控制器与 `/ui` 静态面板。默认 `enable: false`。
 
 HTTP `Host`、TLS SNI 与 QUIC Initial SNI 首包嗅探。默认 `enable: false`。
 
-**`mitm`**: [MitmObject](/docs/config/mitm/#mitm)
+**`mitm`**: [MitmObject](/docs/config/mitm/)
 
 本地 HTTPS 解密、根 CA 与 Rewrite 规则。默认 `enable: false`。
 
-**`capture`**: [CaptureObject](/docs/config/mitm/#capture)
+**`capture`**: [CaptureObject](/docs/config/capture/)
 
 HTTP / MITM HTTPS 环形报文抓包。默认 `enable: false`。
 

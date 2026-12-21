@@ -102,8 +102,8 @@ Android 宿主通过 [`include/calibox.h`](include/calibox.h) 传入 `tun_fd` �
 
 ## 在线文档手册
 
-完整参考手册托管于 [https://jadrens.github.io/calibox-core/](https://jadrens.github.io/calibox-core/)，分为三个分类（16 页）：
+完整参考手册托管于 [https://jadrens.github.io/calibox-core/](https://jadrens.github.io/calibox-core/)，分为三个分类（22 页）：
 
-- **配置（`config/`）**：配置概览与全量 YAML（`config/overview`）、`inbounds`（`config/inbounds`）、`outbounds`（`config/outbounds`）、`tun`（`config/tun`）、`dns`（`config/dns`）、`groups 与 route`（`config/routing`）、通用与性能（`config/general`）、`sniffer`（`config/sniffer`）、`mitm 与 capture`（`config/mitm`）
-- **协议（`protocols/`）**：ADTP（`protocols/adtp`）、VLESS / DirTLS（`protocols/dirtls`）、Hysteria 2（`protocols/hysteria2`）、Shadowsocks（`protocols/shadowsocks`）
-- **其他（`other/`）**：性能基准（`other/benchmarks`）、WebAPI（`other/webapi`）、架构与构建（`other/architecture`）
+- **配置（`config/`，15 页）**：配置概览与全量 YAML（`config/overview`）、`config / 内核配置`（`config/config`）、`perf / 性能`（`config/perf`）、`stats / 流量统计`（`config/stats`）、`users / 用户`（`config/users`）、`api / 控制接口`（`config/api`）、`dns / 域名解析`（`config/dns`）、`tun / 虚拟网卡`（`config/tun`）、`route / 路由`（`config/route`）、`groups / 组`（`config/group`）、`sniffer / 嗅探`（`config/sniffer`）、`mitm / 重写`（`config/mitm`）、`capture / 抓包`（`config/capture`）、`inbounds / 入站`（`config/inbounds`）、`outbounds / 出站`（`config/outbounds`）
+- **协议（`protocols/`，4 页）**：ADTP（`protocols/adtp`）、VLESS / DirTLS（`protocols/dirtls`）、Hysteria 2（`protocols/hysteria2`）、Shadowsocks（`protocols/shadowsocks`）
+- **其他（`other/`，3 页）**：性能基准（`other/benchmarks`）、WebAPI（`other/webapi`）、架构与构建（`other/architecture`）

@@ -1,9 +1,9 @@
 ---
-title: inbounds
-sidebar_position: 2
+title: inbounds / 入站
+sidebar_position: 14
 ---
 
-# inbounds
+# inbounds / 入站
 
 ```yaml
 inbounds:

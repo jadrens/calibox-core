@@ -1,23 +1,15 @@
 ---
-title: groups 与 route
-sidebar_position: 6
+title: route / 路由
+sidebar_position: 9
 ---
 
-# groups 与 route
+# route / 路由
 
 ```yaml
-groups:
-  - name: default
-    type: select
-    proxies: [edge, DIRECT, REJECT]
-  - name: pool
-    type: dialer
-    enable-hidden: true
-    proxies: [hop-a, DIRECT]
-
 route:
   - 'SLOT,default'
   - 'LUA,choose.lua,process,DIRECT'
+  - 'AND,((DOMAIN,localhost),(NETWORK,TCP)),default'
   - 'IP-CIDR,127.0.0.0/8,DIRECT,no-resolve'
   - 'GEOIP,LAN,DIRECT,no-resolve'
   - 'GEOSITE,cn,DIRECT'
@@ -25,49 +17,11 @@ route:
   - 'MATCH,default'
 ```
 
-## groups
+`route` 为必填非空数组，按声明顺序自上而下取首条命中；全部未命中则拒绝连接。规则编译时加载本地 Geo 与 `RULE-SET`，热路径匹配零 I/O。
 
-### GroupObject
+## 规则语法
 
-```yaml
-groups:
-  - name: pool
-    type: dialer
-    enable-hidden: true
-    proxies: [hop-a, DIRECT]
-```
-
-**`name`**: `string`
-
-必填。全局唯一名称；`dialer` 组禁名为 `GLOBAL`。
-
-**`type`**: `string`
-
-必填。`select`（选择组，默认选首项，支持嵌套并校验无环，切换写入 `<data-dir>/select.db`）或 `dialer`（前置拨号组，禁嵌套其他组）。
-
-**`proxies`**: `[string]`
-
-必填非空。候选出站或子组列表。
-
-**`enable-hidden`**: `bool`
-
-仅 `dialer` 组支持，默认 `true`。设为 `false` 时在 `/proxies` 公开并写入 `select.db`。
-
-`mode: global` 使用 `GLOBAL` 组。
-
-## route
-
-```yaml
-route:
-  - 'SLOT,default'
-  - 'AND,((DOMAIN,localhost),(NETWORK,TCP)),default'
-  - 'IP-CIDR,127.0.0.0/8,DIRECT,no-resolve'
-  - 'MATCH,default'
-```
-
-必填非空数组，按顺序首条命中生效；全部未命中则拒绝。编译时加载 Geo 与 `RULE-SET`，热路径匹配零 I/O。
-
-格式：`TYPE,PAYLOAD,TARGET[,options]`（`MATCH` 无 payload；逻辑子条件与 `RULE-SET` 内部省略 `TARGET`）。
+常规格式：`TYPE,PAYLOAD,TARGET[,options]`（`MATCH` 无 payload；逻辑子条件与 `RULE-SET` 文件内部省略 `TARGET`）。
 
 | 类型 | 示例 | 说明 |
 | --- | --- | --- |
@@ -95,29 +49,6 @@ route:
 | `MATCH` | `MATCH,DIRECT` | 顶层兜底规则 |
 
 Fake-IP 还原后若无真实 IP，`GEOIP` / `IP-CIDR` 不会命中且不触发额外 DNS 解析。`GEOIP` 查找顺序：`geoip.dat` → `Country.mmdb` → `GeoLite2-Country.mmdb` → `GeoIP2-Country.mmdb` → `geoip.mmdb`。
-
-## `dialer-proxy` 与 `allowed-dialer-group`
-
-```yaml
-outbounds:
-  - name: edge
-    type: socks5
-    server: edge.example.org
-    port: 1080
-    dialer-proxy: pool
-    allowed-dialer-group: [pool]
-```
-
-**`dialer-proxy`**: `string`
-
-可选。前置出站名、`dialer` 组名或 `DIRECT`；禁 `null`。展开全部成员校验无环，最大链路长度 `16`。
-
-**`allowed-dialer-group`**: `[string]`
-
-可选。`PUT /dialers/{name}` 授权白名单；`[]` 禁覆盖；省略允许全部 `dialer` 组；禁 `null`。
-
-- `direct`、`reject` 与 `adtp-*` 出站本身禁设 `dialer-proxy`（可作为前置跳被指向）。
-- `http`/`https` 仅支持 TCP；`socks5` UDP 与原生 `ss`/`ss2022` UDP 要求前置跳支持 UDP；`hy2` 链式下不支持 `ports` 跳端口；`tcp-plug-sip003` 不支持链式。
 
 ## LUA 选路脚本
 

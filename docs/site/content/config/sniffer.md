@@ -1,9 +1,9 @@
 ---
-title: sniffer
-sidebar_position: 8
+title: sniffer / 嗅探
+sidebar_position: 11
 ---
 
-# sniffer
+# sniffer / 嗅探
 
 ```yaml
 sniffer:

@@ -42,12 +42,18 @@ interface SidebarLeaf {
 
 const CONFIG_TOP_ITEMS: readonly SidebarLeaf[] = [
   { label: "配置概览", href: "/docs/config/overview/", slug: "config/overview" },
-  { label: "通用与性能", href: "/docs/config/general/", slug: "config/general" },
-  { label: "DNS", href: "/docs/config/dns/", slug: "config/dns" },
-  { label: "路由与策略组", href: "/docs/config/routing/", slug: "config/routing" },
-  { label: "TUN", href: "/docs/config/tun/", slug: "config/tun" },
-  { label: "Sniffer", href: "/docs/config/sniffer/", slug: "config/sniffer" },
-  { label: "MITM 与抓包", href: "/docs/config/mitm/", slug: "config/mitm" },
+  { label: "config / 内核配置", href: "/docs/config/config/", slug: "config/config" },
+  { label: "perf / 性能", href: "/docs/config/perf/", slug: "config/perf" },
+  { label: "stats / 流量统计", href: "/docs/config/stats/", slug: "config/stats" },
+  { label: "users / 用户", href: "/docs/config/users/", slug: "config/users" },
+  { label: "api / 控制接口", href: "/docs/config/api/", slug: "config/api" },
+  { label: "dns / 域名解析", href: "/docs/config/dns/", slug: "config/dns" },
+  { label: "tun / 虚拟网卡", href: "/docs/config/tun/", slug: "config/tun" },
+  { label: "route / 路由", href: "/docs/config/route/", slug: "config/route" },
+  { label: "groups / 组", href: "/docs/config/group/", slug: "config/group" },
+  { label: "sniffer / 嗅探", href: "/docs/config/sniffer/", slug: "config/sniffer" },
+  { label: "mitm / 重写", href: "/docs/config/mitm/", slug: "config/mitm" },
+  { label: "capture / 抓包", href: "/docs/config/capture/", slug: "config/capture" },
 ];
 
 const INBOUNDS_ITEMS: readonly SidebarLeaf[] = [
@@ -418,7 +424,7 @@ function SidebarContent({
           </List>
 
           <CollapsibleProtocolGroup
-            title="inbounds"
+            title="inbounds / 入站"
             items={INBOUNDS_ITEMS}
             expanded={inboundsOpen}
             onToggle={() => setInboundsOpen((prev) => !prev)}
@@ -429,7 +435,7 @@ function SidebarContent({
           />
 
           <CollapsibleProtocolGroup
-            title="outbounds"
+            title="outbounds / 出站"
             items={OUTBOUNDS_ITEMS}
             expanded={outboundsOpen}
             onToggle={() => setOutboundsOpen((prev) => !prev)}

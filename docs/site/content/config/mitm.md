@@ -1,13 +1,16 @@
 ---
-title: mitm 与 capture
-sidebar_position: 9
+title: mitm / 重写
+sidebar_position: 12
 ---
 
-# mitm 与 capture
+# mitm / 重写
 
 ```yaml
 mitm:
   enable: false
+  ca-cert: ./mitm-ca.crt
+  ca-key: ./mitm-ca.key
+  cert-db: ./mitm-certs.db
   hosts: ['api.example.com', '*.debug.example.org']
   excluded-hosts: ['pin.debug.example.org']
   skip-cert-verify: false
@@ -22,31 +25,10 @@ mitm:
   rewrite-rules:
     - '^https?://ads\.example\.com/.* - reject-dict'
     - 'http-response ^https?://api\.example\.com/ "flag":false "flag":true'
-
-capture:
-  enable: false
-  max-entries: 500
-  max-body-size: 65536
-```
-
-`mitm` 与 `capture` 默认关闭；两者同时关闭时 TCP 保持零拷贝直通。
-
-## mitm
-
-```yaml
-mitm:
-  enable: false
-  ca-cert: ./mitm-ca.crt
-  ca-key: ./mitm-ca.key
-  cert-db: ./mitm-certs.db
-  hosts: ['api.example.com', '*.debug.example.org']
-  excluded-hosts: ['pin.debug.example.org']
-  skip-cert-verify: false
-  max-body-size: 4194304
-  rewrites: []
-  rewrite-rules: []
   module-files: []
 ```
+
+本地 HTTPS MITM 解密与 HTTP(S) 重写引擎。与 [capture / 抓包](/docs/config/capture/) 同时关闭时 TCP 保持零拷贝直通。
 
 **`enable`**: `bool`
 
@@ -88,7 +70,7 @@ mitm:
 
 默认 `[]`。外部 `.sgmodule` / `.conf` 模块文件路径。
 
-### RewriteObject
+## RewriteObject
 
 ```yaml
 mitm:
@@ -125,30 +107,7 @@ mitm:
 
 可选。写入值或替换文本。
 
-编码与超时：
+## 编码与超时
 
 - 命中 `response-body` 规则时，自动收缩 `Accept-Encoding` 为 `gzip, x-gzip, deflate, identity`（剔除 `br`/`zstd`）。不支持的响应编码原样透传并每 30s 限流告警一次。
 - 内置超时（不可配置）：TLS 握手 `10s`、请求空闲 `60s`、等响应头 `300s`、响应体空闲 `600s`、升级半关闭 `30s`、头部上限 `64 KiB`。
-
-## capture
-
-```yaml
-capture:
-  enable: false
-  max-entries: 500
-  max-body-size: 65536
-```
-
-**`enable`**: `bool`
-
-默认 `false`。总开关，支持 `PATCH /capture/status`。
-
-**`max-entries`**: `usize`
-
-默认 `500`。范围 `1..=10000`，环形缓存与持久化条数上限。
-
-**`max-body-size`**: `usize`
-
-默认 `65536`（64 KiB）。范围 `0..=4 MiB`，`0` 不存正文。
-
-异步 SQLite 写队列容量 `4096`、批大小 `256`；单 WebSocket 会话最多保留 `2048` 帧。相关接口见 [WebAPI](/docs/other/webapi/)。

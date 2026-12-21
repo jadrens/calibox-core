@@ -2,7 +2,7 @@
 
 import React, { memo, useEffect, useMemo, useRef } from "react";
 import Link from "next/link";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { type Options as ReactMarkdownOptions } from "react-markdown";
 import remarkMath from "remark-math";
 import remarkGfm from "remark-gfm";
 import rehypeKatex from "rehype-katex";
@@ -21,7 +21,77 @@ interface HastNode {
   type?: string;
   tagName?: string;
   value?: string;
+  properties?: Record<string, unknown>;
+  position?: { start: { line: number } };
   children?: HastNode[];
+}
+
+function createRehypeGroupFieldCards(idsByLine: Map<number, string>) {
+  return function rehypeGroupFieldCards() {
+    return (tree: HastNode) => {
+      const children = tree.children;
+      if (!children) return;
+      const out: HastNode[] = [];
+      let i = 0;
+      while (i < children.length) {
+        const node = children[i];
+        if (node.type === "element" && node.tagName === "p" && isFieldSignatureParagraph(node)) {
+          const fieldId =
+            idsByLine.get(node.position?.start.line ?? -1) ??
+            (slugify(getHastText(node.children?.[0])) || "field");
+          const cardChildren: HastNode[] = [
+            {
+              type: "element",
+              tagName: "div",
+              properties: { className: ["doc-field-sig-head"] },
+              children: node.children ?? [],
+            },
+          ];
+
+          let look = i + 1;
+          while (
+            look < children.length &&
+            children[look].type === "text" &&
+            /^\s*$/.test(children[look].value ?? "")
+          ) {
+            look++;
+          }
+
+          if (
+            look < children.length &&
+            children[look].type === "element" &&
+            children[look].tagName === "p" &&
+            !isFieldSignatureParagraph(children[look])
+          ) {
+            cardChildren.push({
+              type: "element",
+              tagName: "p",
+              properties: { className: ["doc-field-sig-body"] },
+              children: children[look].children ?? [],
+            });
+            i = look + 1;
+          } else {
+            i++;
+          }
+
+          out.push({
+            type: "element",
+            tagName: "div",
+            properties: {
+              className: ["doc-field-card"],
+              id: fieldId,
+              "data-heading-id": fieldId,
+            },
+            children: cardChildren,
+          });
+          continue;
+        }
+        out.push(node);
+        i++;
+      }
+      tree.children = out;
+    };
+  };
 }
 
 function getHastText(node: HastNode | undefined): string {
@@ -190,6 +260,14 @@ function HeadingWithAnchor({
 function MarkdownContent({ content, currentSlug }: MarkdownContentProps) {
   const { setHeadings, setActiveHeadingId } = useReadingProgressActions();
   const { headings, idsByLine } = useMemo(() => parseHeadings(content), [content]);
+  const rehypePlugins = useMemo<NonNullable<ReactMarkdownOptions["rehypePlugins"]>>(
+    () => [
+      rehypeKatex,
+      [rehypeHighlight, { ignoreMissing: true }],
+      createRehypeGroupFieldCards(idsByLine),
+    ],
+    [idsByLine],
+  );
   const headingId = (
     node: { position?: { start: { line: number } } } | undefined,
     children: React.ReactNode,
@@ -197,7 +275,7 @@ function MarkdownContent({ content, currentSlug }: MarkdownContentProps) {
   const contentRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    const headingEls = Array.from(contentRef.current?.querySelectorAll("h1, h2, h3") ?? []);
+    const headingEls = Array.from(contentRef.current?.querySelectorAll("[data-heading-id]") ?? []);
     let frame: number | null = null;
     const updateActiveHeading = () => {
       frame = null;
@@ -316,61 +394,73 @@ function MarkdownContent({ content, currentSlug }: MarkdownContentProps) {
             bgcolor: "rgba(226, 178, 100, 0.12)",
           },
         },
-        "& .doc-field-sig": {
-          mt: 3,
-          mb: 1.25,
-          px: 2,
-          py: 1.1,
+        "& .doc-field-card": {
+          my: 2,
+          px: 2.25,
+          py: 1.5,
           borderRadius: "8px",
           border: 1,
           borderColor: "divider",
           borderLeft: "4px solid #2fa876",
-          bgcolor: "rgba(47, 168, 118, 0.06)",
-          display: "flex",
-          flexWrap: "wrap",
-          alignItems: "center",
-          gap: 0.5,
-          lineHeight: 1.5,
-          color: "text.secondary",
-          fontSize: "0.9rem",
+          bgcolor: "rgba(47, 168, 118, 0.05)",
+          scrollMarginTop: "80px",
           "html[data-theme='dark'] &": {
-            bgcolor: "rgba(255, 255, 255, 0.04)",
+            bgcolor: "rgba(255, 255, 255, 0.038)",
             borderColor: "rgba(255, 255, 255, 0.08)",
             borderLeftColor: "#3fb984",
           },
-          "& strong": {
-            display: "inline-flex",
+          "& .doc-field-sig-head": {
+            display: "flex",
+            flexWrap: "wrap",
             alignItems: "center",
             gap: 0.5,
-            fontWeight: 600,
-          },
-          "& strong > code": {
-            fontWeight: 700,
-            fontSize: "0.88rem",
-            color: "#25589b",
-            bgcolor: "rgba(123, 164, 217, 0.16)",
-            border: "none",
-            px: 0.9,
-            py: 0.25,
-            borderRadius: "5px",
-            "html[data-theme='dark'] &": {
-              color: "#b8d0f2",
-              bgcolor: "rgba(157, 180, 212, 0.16)",
+            lineHeight: 1.5,
+            color: "text.secondary",
+            fontSize: "0.9rem",
+            "& strong": {
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 0.5,
+              fontWeight: 600,
+            },
+            "& strong > code": {
+              fontWeight: 700,
+              fontSize: "0.88rem",
+              color: "#25589b",
+              bgcolor: "rgba(123, 164, 217, 0.16)",
+              border: "none",
+              px: 0.9,
+              py: 0.25,
+              borderRadius: "5px",
+              "html[data-theme='dark'] &": {
+                color: "#b8d0f2",
+                bgcolor: "rgba(157, 180, 212, 0.16)",
+              },
+            },
+            "& > code": {
+              bgcolor: "transparent",
+              border: "none",
+              px: 0.25,
+              py: 0,
+              color: "text.secondary",
+              fontSize: "0.88rem",
+            },
+            "& a": {
+              fontFamily: '"JetBrains Mono", Consolas, monospace',
+              fontWeight: 600,
+              textDecoration: "underline",
+              textUnderlineOffset: "3px",
             },
           },
-          "& > code": {
-            bgcolor: "transparent",
-            border: "none",
-            px: 0.25,
-            py: 0,
+          "& .doc-field-sig-body": {
+            mt: 1,
+            pt: 1,
+            borderTop: 1,
+            borderColor: "divider",
+            mb: 0,
+            lineHeight: 1.7,
+            fontSize: "0.92rem",
             color: "text.secondary",
-            fontSize: "0.88rem",
-          },
-          "& a": {
-            fontFamily: '"JetBrains Mono", Consolas, monospace',
-            fontWeight: 600,
-            textDecoration: "underline",
-            textUnderlineOffset: "3px",
           },
         },
         "& :not(pre) > code": {
@@ -423,14 +513,8 @@ function MarkdownContent({ content, currentSlug }: MarkdownContentProps) {
       {/* Intentionally omit rehypeRaw so angle-bracket placeholders like <端口> / <节点> render verbatim. */}
       <ReactMarkdown
         remarkPlugins={[remarkMath, remarkGfm]}
-        rehypePlugins={[rehypeKatex, [rehypeHighlight, { ignoreMissing: true }]]}
+        rehypePlugins={rehypePlugins}
         components={{
-          p: ({ node, children }) => {
-            if (isFieldSignatureParagraph(node as HastNode | undefined)) {
-              return <Box className="doc-field-sig">{children}</Box>;
-            }
-            return <p>{children}</p>;
-          },
           blockquote: ({ node, children }) => {
             const kind = getBlockquoteKind(node as HastNode | undefined);
             return (
