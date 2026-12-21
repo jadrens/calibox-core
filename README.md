@@ -2,7 +2,6 @@
   <img src="docs/assets/calibox-icon.svg" width="96" height="96" alt="calibox-core">
 </p>
 <h1 align="center">calibox-core</h1>
-<p align="center">用 Rust 写的代理内核，跑在 Linux 和 Android arm64 上</p>
 <p align="center">
   <a href="https://jadrens.github.io/calibox-core/"><img src="https://img.shields.io/badge/Docs-Online-0A66C2" alt="Online Docs"></a>
   <a href="https://github.com/jadrens/calibox-core/actions/workflows/deploy-docs.yml"><img src="https://github.com/jadrens/calibox-core/actions/workflows/deploy-docs.yml/badge.svg?branch=main" alt="Deploy Docs"></a>
@@ -10,83 +9,83 @@
   <img src="https://img.shields.io/badge/Platforms-Linux%20%7C%20Android%20arm64-3DDC84" alt="Linux | Android arm64">
 </p>
 
-calibox-core 是 [Calibox](https://github.com/jadrens/calibox) 的内核，用 Rust 从头实现，不调用 Xray 或 Mihomo。
+calibox-core 是一个用 Rust 编写、面向高级用户的网络代理内核。
 
-它主要解决两件事：
+它的基础目的是探究前沿协议，并在性能和优化上尽力而为。
 
-1. **在差网络下跑得动**：高丢包、抖动大、UDP 被限速、长距离高延迟的线路。为此做了自己的传输协议 ADTP。
-2. **少做无用功**：减少重复加密、多余的握手往返和用户态拷贝，同时保持和 Xray 等现有实现互通。
+文档：<https://jadrens.github.io/calibox-core/>
 
-只支持 Linux 和 Android arm64，所以可以直接用 eBPF、Netlink、nftables、`splice(2)` 这些内核能力，不考虑跨平台的折中。
+## 特色
 
-文档：<https://jadrens.github.io/calibox-core/>（仓库内：[中文](docs/zh/config/overview.md) / [English](docs/en/config/overview.md)）
+### 1. DirTLS
 
-## 主要特点
+基于 VLESS + REALITY 的传输协议（`dirtls-reality-vision`），同时兼容 Xray 的 REALITY / Vision / XHTTP。
 
-### ADTP：针对弱网的传输层
+- 目标站是 TLS 1.3 时直接复用原连接转发，避免 TLS 套 TLS 和多余的往返
+- 目标站是 TLS 1.2 时在原连接上原地升级为 REALITY
+- 非法探测原样回落到伪装站点
+- Linux 下符合条件的连接走 `splice(2)` 零拷贝
 
-ADTP 是 calibox-core 自己设计的 UDP 传输协议，可以放在 VLESS、SS2022 等协议下面使用。
+Benchmark：待补充。
 
-- 两种模式：**FEC 模式**用前向纠错补丢包，不等重传，适合实时性要求高或丢包重的线路；**重传模式**不做纠错，配 BBRv3 / Copa / Brutal 等拥塞控制。两种模式完全分开实现，互不影响。
-- FEC 冗余量根据实际丢包自动调整，链路干净时冗余会降到接近 0。`dial` 参数（-100 到 100）用来在"省流量"和"低延迟"之间取舍。
-- 上层协议已经加密时，ADTP 默认不再加一层加密，省掉重复的开销。
-- 三种载体：普通 UDP；伪装成 TCP 的 `adtp-ftcp-mimic`（用 eBPF 在网卡上直接把 UDP 改写成 TCP，绕开 UDP 限速）；以及不需要 eBPF 的 `adtp-ftcp-tun`。
-- 纠错编码用了 SIMD（AVX2 / SSE2 / NEON）加速。
+详见 [VLESS / DirTLS](docs/zh/protocols/dirtls.md)。
 
-详细设计见 [ADTP](docs/zh/protocols/adtp.md)，测试数据见 [性能基准](docs/zh/other/benchmarks.md)。
+### 2. ADTP
 
-### DirTLS：更省的 VLESS + REALITY
+自研的传输协议，主要用来解决中转线路的问题。可以基于 Fake-TCP 运行，把流量伪装成 TCP 以绕开运营商对 UDP 的限速和 QoS。
 
-在兼容 Xray 的 REALITY / Vision / XHTTP / 后量子加密的基础上，新增了 `dirtls-reality-vision` 传输：
+- `adtp-ftcp-mimic`：用 eBPF 在网卡上把 UDP 原地改写成 TCP（需要 `CAP_BPF` + `CAP_NET_ADMIN`）
+- `adtp-ftcp-tun`：通过 TUN 实现 Fake-TCP，不需要 eBPF（需要 `CAP_NET_ADMIN`）
+- `adtp-udp`：普通 UDP，无需特权
+- FEC（前向纠错）和重传两种模式，FEC 冗余量随丢包自动调整
+- 上层已经加密时默认不再重复加密
 
-- 目标网站本身是 TLS 1.3 时，直接复用已有连接转发，避免 TLS 套 TLS 和额外的往返。
-- 目标只支持 TLS 1.2 时，在原连接上原地升级成 REALITY，不需要重新建连。
-- 非法探测会原样回落到伪装站点。
-- Linux 下符合条件的连接会切到 `splice(2)` 零拷贝转发。
+详见 [ADTP](docs/zh/protocols/adtp.md)，测试数据见 [性能基准](docs/zh/other/benchmarks.md)。
 
-见 [VLESS / DirTLS](docs/zh/protocols/dirtls.md)。
+### 3. 灵活的路由
 
-### 其他协议上的改动
+支持域名、IP、GeoIP / GeoSite、端口、入站、用户、UID、进程名等规则，可以用 `AND` / `OR` / `NOT` 组合，也可以写 Lua 脚本选路：
 
-- **Hysteria 2**：多种拥塞控制（BBR 多档、Brutal 等）、端口跳跃、Salamander 混淆、MASQUE 伪装。
-- **Shadowsocks / SS2022**：除了标准加密套件，还加了一些更轻量的 ChaCha8/12 套件（只能 Calibox 两端互通），支持 UoT 和插件。
-
-### 一个进程里的完整功能
-
-- 入站：HTTP、SOCKS5、mixed、透明代理（tproxy）、TUN
-- DNS：Fake-IP（IPv4/IPv6），上游支持 UDP / TCP / DoT / DoH / DoQ
-- 路由：按顺序匹配规则，也可以用 LuaJIT 脚本选路；首包嗅探 HTTP / TLS / QUIC 域名
-- TUN：`smoltcp` / `mixed` / `system` 三种栈，Linux 下自动配好策略路由和 nftables，退出时自动清理
-- MITM：本地 CA、HTTPS 解密、抓包和重写
-- 控制 API：兼容 Clash，可以接 Yacd 之类的面板
-- Android：编译成动态库，由 App 通过 C 接口传入 TUN fd
-
-## 配置
-
-配置文件是 YAML，顶层一共 14 个字段，写错字段名会直接报错：
-
-```
-config  perf  stats  api  users  inbounds  outbounds
-groups  dns  sniffer  mitm  capture  proxy  route
+```yaml
+route:
+  - 'LUA,choose.lua,process,DIRECT'
+  - 'GEOSITE,cn,DIRECT'
+  - 'MATCH,proxy'
 ```
 
-其中 `inbounds` 和 `route` 必填。每个字段的说明见 [配置概览](docs/zh/config/overview.md)。
+```lua
+-- data/choose.lua
+return function(f)
+  if f.host == 'api.example.org' then return 'DIRECT' end
+  if f.process_name == 'curl' and f.network == 'tcp' then return true end
+  return nil
+end
+```
 
-## 构建和运行
+脚本运行在沙箱里，有指令数和内存上限。详见 [route / 路由](docs/zh/config/route.md)。
 
-需要 Rust 2024 工具链。构建会编译 AWS-LC、SQLite 和 LuaJIT，比较吃 CPU 和内存。
+### 4. 抓包
+
+可以抓取 HTTP 和经 MITM 解密的 HTTPS 报文，支持通过 API 动态开关和实时订阅。关闭抓包和 MITM 时 TCP 仍保持零拷贝直通。
+
+详见 [capture / 抓包](docs/zh/config/capture.md) 和 [mitm / 重写](docs/zh/config/mitm.md)。
+
+### 5. 协议魔改
+
+- **Hysteria 2 0-RTT**：客户端持有会话票据时，认证请求和首包数据随 `ClientHello` 一起发出；早期数据被拒绝时自动在完整握手后重发。开启方式：`enable-zero-rtt: true`。
+- **REALITY Vision Seed**：可以自定义 Vision 握手阶段的填充长度、时序和包数（`vision-seed`），支持按用户覆盖。
+
+## 使用
 
 ```sh
-cargo build --locked
-
-# 只检查配置
-target/debug/calibox-core --check -c examples/linux.yaml
+# 检查配置
+calibox-core --check -c config.yaml
 
 # 运行
-target/debug/calibox-core -c examples/linux.yaml
+calibox-core -c config.yaml
 ```
 
-[`examples/linux.yaml`](examples/linux.yaml) 只监听本机，默认全部直连：
+仓库里的 [`examples/linux.yaml`](examples/linux.yaml) 是一个只监听本机、默认直连的示例：
 
 | 服务 | 地址 |
 | :--- | :--- |
@@ -94,14 +93,23 @@ target/debug/calibox-core -c examples/linux.yaml
 | SOCKS5 | `127.0.0.1:17891` |
 | Mixed | `127.0.0.1:17897` |
 | DNS | `127.0.0.1:11053` |
-| Web API | `127.0.0.1:19090` |
+| Web API（兼容 Clash） | `127.0.0.1:19090` |
 
-跑起来以后可以这样试一下：
+配置项说明见 [配置概览](docs/zh/config/overview.md)。
+
+Android 上由宿主 App 通过 [`include/calibox.h`](include/calibox.h) 传入 `tun_fd`，并注册 `protect` 和 UID/包名查询回调。
+
+## 构建
+
+需要 Rust 2024 工具链。构建时会编译 AWS-LC、SQLite 和 LuaJIT，比较吃 CPU 和内存。
 
 ```sh
-dig @127.0.0.1 -p 11053 example.org A +short
-curl -fsS http://127.0.0.1:19090/proxies/default
+cargo build --release --locked
 ```
+
+产物在 `target/release/calibox-core`。
+
+静态 musl 和 Android arm64 的交叉编译方法见 [架构与构建](docs/zh/other/architecture.md)。
 
 测试和检查：
 
@@ -110,32 +118,3 @@ cargo test --workspace --locked
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
-
-Android 上由宿主 App 通过 [`include/calibox.h`](include/calibox.h) 传入 `tun_fd`，并注册 `protect` 和 UID/包名查询回调。
-
-## 目录结构
-
-| 目录 | 内容 |
-| :--- | :--- |
-| `crates/core` | 基础类型、拨号器、流处理 |
-| `crates/config` | 配置解析和校验 |
-| `crates/inbound` / `crates/outbound` | 入站、出站注册和生命周期 |
-| `crates/group` | 策略组 |
-| `crates/adtp` | ADTP 协议 |
-| `crates/dirtls` / `crates/reality` | VLESS、REALITY、各种传输层 |
-| `crates/hy2` | Hysteria 2 |
-| `crates/ss` | Shadowsocks / SS2022 |
-| `crates/proxy` | HTTP / SOCKS5 / mixed |
-| `crates/dns` | DNS 和 Fake-IP |
-| `crates/route` | 规则路由和 Lua 脚本 |
-| `crates/sniffer` | 域名嗅探 |
-| `crates/mitm` | MITM 和抓包 |
-| `crates/tun` | TUN 和 Linux 路由配置 |
-| `crates/linux` | Linux 下的进程识别、系统代理 |
-| `crates/webapi` | 控制 API |
-
-部分 crate 目录下有单独的 README。整体架构见 [架构与构建](docs/zh/other/architecture.md)。
-
-## 性能
-
-ADTP 和各协议的测试数据、测试方法和已知不足都放在 [性能基准](docs/zh/other/benchmarks.md) 里。
