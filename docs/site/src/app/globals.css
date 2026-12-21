@@ -1,0 +1,138 @@
+@import "tailwindcss";
+@plugin "@tailwindcss/typography";
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+:root {
+  --font-inter: "Inter";
+  --font-jetbrains-mono: "JetBrains Mono";
+  --background: #f7f9fc;
+  --foreground: #3a4150;
+  --primary: #7ba4d9;
+  --secondary: #d4a87a;
+  --paper: #ffffff;
+  --divider: #e6ecf5;
+  --hover: #eff4fb;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-primary: var(--primary);
+  --color-secondary: var(--secondary);
+  --color-paper: var(--paper);
+  --color-divider: var(--divider);
+  --color-hover: var(--hover);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #1e1e1e;
+    --foreground: #e8e4df;
+    --primary: #9db4d4;
+    --secondary: #c9a87c;
+    --paper: #2a2a2a;
+    --divider: #3a3a3a;
+    --hover: #2f2f2f;
+  }
+}
+
+[data-theme="light"] {
+  --background: #f7f9fc;
+  --foreground: #3a4150;
+  --primary: #7ba4d9;
+  --secondary: #d4a87a;
+  --paper: #ffffff;
+  --divider: #e6ecf5;
+  --hover: #eff4fb;
+}
+
+[data-theme="dark"] {
+  --background: #1e1e1e;
+  --foreground: #e8e4df;
+  --primary: #9db4d4;
+  --secondary: #c9a87c;
+  --paper: #2a2a2a;
+  --divider: #3a3a3a;
+  --hover: #2f2f2f;
+}
+
+@layer base {
+  html {
+    transition: background-color 0.3s ease, color 0.3s ease;
+  }
+
+  body {
+    background: var(--background);
+    color: var(--foreground);
+    font-family: "Inter", "PingFang SC", "Noto Sans SC", system-ui, -apple-system, sans-serif;
+    transition: background-color 0.3s ease, color 0.3s ease;
+  }
+
+  a {
+    color: var(--primary);
+    text-decoration: none;
+    transition: color 0.2s ease;
+  }
+
+  a:hover {
+    color: var(--secondary);
+  }
+
+  :is(a, button, input, textarea, select, [tabindex]):focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+  }
+
+  code,
+  pre {
+    font-family: "JetBrains Mono", Consolas, monospace;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html,
+  body,
+  a {
+    transition: none !important;
+  }
+}
+
+/* Day/night switch: circular View Transitions reveal driven from JS. */
+html.theme-transition::view-transition-old(root),
+html.theme-transition::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+html.theme-transition::view-transition-old(root) { z-index: 1; }
+html.theme-transition::view-transition-new(root) { z-index: 2; }
+
+html.theme-transition::view-transition { pointer-events: none; }
+
+html.theme-transition,
+html.theme-transition * {
+  transition: none !important;
+}
+
+.page-below-navbar { min-height: calc(100dvh - 64px); }
+
+@media (max-width: 599.95px) {
+  .page-below-navbar { min-height: calc(100dvh - 56px); }
+}
+
+::selection {
+  background: #c9a87c;
+  color: #fdfcfb;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track { background: transparent; }
+
+::-webkit-scrollbar-thumb {
+  background: #c9a87c;
+  border-radius: 3px;
+}

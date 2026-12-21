@@ -1,16 +1,41 @@
-# calibox-core 文档站（React + Docusaurus v3）
+# calibox-core Docs Site
 
-基于 **React 18 + TypeScript + Docusaurus v3** 的开源文档站点，统一收录 `calibox-core` 的快速开始、配置规范、ADTP / DirTLS / HY2 / SS 协议说明与核心模块架构文档。
+Static-export **Next.js 16 + React 19 + Bun + MUI v9 + Tailwind CSS v4** documentation site for `calibox-core`.
 
-## 本地开发与构建
+## Commands
 
 ```sh
 cd docs/site
-npm install
-npm run start     # 本地开发预览（热更新）
-npm run typecheck # TypeScript 类型检查
-npm run build     # 生产静态构建（输出至 docs/site/build/）
-npm run serve     # 预览生产构建产物
+bun install
+bun run dev
 ```
 
-构建时请遵守宿主机的资源限制；`node_modules/`、`build/` 与 `.docusaurus/` 均已写入仓库根目录 `.gitignore`。
+Build static output (`./out`):
+
+```sh
+cd docs/site
+bun run build
+```
+
+Override the default `/calibox-core` base path when previewing locally at root:
+
+```sh
+NEXT_PUBLIC_BASE_PATH="" bun run dev
+NEXT_PUBLIC_BASE_PATH="" bun run build
+```
+
+Type-check:
+
+```sh
+cd docs/site
+bunx tsc --noEmit
+```
+
+## Structure
+
+- `content/` — Markdown documentation source files (12 docs across 4 categories)
+- `public/calibox-icon.svg` — Official Calibox SVG icon (served under `basePath`)
+- `src/app/` — App Router pages (`/` landing, `/docs/` index, `/docs/[...slug]/` static article pages)
+- `src/components/` — Navigation, footer, sidebar, Markdown renderer, code blocks, reading progress, TOC
+- `src/lib/` — Content loader (`fs` + `gray-matter`), route helpers, site constants
+- `src/theme/` — Light/dark theme provider (circular View Transitions) and MUI v9 registry

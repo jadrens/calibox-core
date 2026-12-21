@@ -17,8 +17,11 @@
 /docs/development-log.md
 /docs/deferred.md
 /docs/site/node_modules
+/docs/site/.next
+/docs/site/out
 /docs/site/build
 /docs/site/.docusaurus
+/docs/site/tsconfig.tsbuildinfo
 __pycache__/
 *.db
 *.db-shm
