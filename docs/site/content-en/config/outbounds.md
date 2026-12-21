@@ -23,10 +23,10 @@ Outbound node list. `DIRECT` and `REJECT` are always built-in and may be overrid
 | `type` | Reference |
 | --- | --- |
 | `direct` / `reject` / `http` / `https` / `socks5` | Sections below |
-| `ss` / `ss2022` | [Shadowsocks](/docs/protocols/shadowsocks/) |
-| `hy2` | [Hysteria 2](/docs/protocols/hysteria2/) |
-| `vless` | [VLESS / DirTLS](/docs/protocols/dirtls/) |
-| `adtp-*` | [ADTP](/docs/protocols/adtp/) |
+| `ss` / `ss2022` | [Shadowsocks](#shadowsocks) |
+| `hy2` | [Hysteria 2](#hysteria-2) |
+| `vless` | [VLESS](#vless) |
+| `adtp-*` | [ADTP](#adtp) |
 
 ## Common Fields
 
@@ -239,3 +239,314 @@ Optional RFC 1929 credentials.
 **`user`**: `string` | `object`
 
 Optional reference to top-level `users`.
+
+## Shadowsocks
+
+```yaml
+outbounds:
+  - name: upstream-ss
+    type: ss
+    server: ss.example.org
+    port: 8388
+    cipher: chacha20-ietf-poly1305
+    password: '<password>'
+    enable-udp: true
+    udp-over-tcp: false
+
+  - name: upstream-ss2022
+    type: ss2022
+    server: ss2022.example.org
+    port: 8389
+    cipher: 2022-blake3-aes-256-gcm
+    password: '<Base64 key>'
+```
+
+`ss` is SIP004 AEAD and `ss2022` is SIP022; fields are shared. Protocol details: [Shadowsocks](/docs/protocols/shadowsocks/).
+
+**`cipher`**: `string`
+
+Required. Same values as the inbound:
+
+- `ss`: standard `aes-128-gcm` | `aes-256-gcm` | `chacha20-ietf-poly1305`; Calibox-only `none` | `plain` | `chacha8-lite` | `chacha8-ietf-poly1305` | `chacha12-ietf-poly1305`.
+- `ss2022`: standard `2022-blake3-aes-128-gcm` | `2022-blake3-aes-256-gcm` | `2022-blake3-chacha20-poly1305`; Calibox-only `2022-blake3-none` | `2022-blake3-chacha8-lite` | `2022-blake3-chacha8-poly1305` | `2022-blake3-chacha12-poly1305`.
+
+> Note: Calibox-only suites only work between two Calibox endpoints; `ss2022` requires synchronized clocks.
+
+**`password`**: `string`
+
+Shared password for `ss`; Base64 master key for `ss2022`. Mutually exclusive with `user`.
+
+**`user`**: `string` | `object`
+
+Optional. References top-level `users`. Mutually exclusive with `password`.
+
+**`enable-udp`**: `bool`
+
+Default `true`.
+
+**`enable-tfo`**: `bool`
+
+Default `false`.
+
+**`udp-over-tcp`**: `bool` | `u8` | `object`
+
+Default `false`. `true` | `1` | `2` | `{ enabled: true, version: 2 }`. `adtp-*` transports always use UoT v2.
+
+**`udp-over-tcp-version`**: `u8`
+
+Optional. With `udp-over-tcp: true`: `1` | `2` (default `2`).
+
+**`transport`**: [SsClientTransportObject](#ssclienttransportobject)
+
+Optional. Defaults to `tcp`.
+
+### SsClientTransportObject
+
+```yaml
+transport:
+  type: ws-plug-v2ray
+  config:
+    host: ws.example.org
+    path: /ws
+    tls: true
+```
+
+**`type`**: `string`
+
+- `tcp`: default.
+- `tcp-plug-obfs`: simple-obfs. `config`: `mode` (`http` | `tls`), `host`, `uri`.
+- `ws-plug-v2ray`: v2ray-plugin. `config`: `host`, `path`, `tls`, `headers`, `skip-cert-verify`, `mux` (`false` only).
+- `tcp-plug-sip003`: external plugin. `config`: `plugin`, `opts`. Does not support `interface-name`, `bind-address`, or `dialer-proxy`.
+- `adtp-udp` | `adtp-ftcp-mimic` | `adtp-ftcp-tun`: see [ADTP](#adtp); no `dialer-proxy`.
+
+## Hysteria 2
+
+```yaml
+outbounds:
+  - name: upstream-hy2
+    type: hy2
+    server: hy2.example.org
+    port: 443
+    password: '<auth password>'
+    sni: hy2.example.org
+    ports: '443,20000-20010'
+    hop-interval: 30
+    enable-zero-rtt: false
+    quic:
+      congestion: bbr
+      bbr-profile: aggressive
+```
+
+Hysteria 2 outbound. Protocol details: [Hysteria 2](/docs/protocols/hysteria2/).
+
+**`password`**: `string`
+
+Required (or use `user`). Auth password.
+
+**`sni`**: `string`
+
+Optional. TLS SNI; defaults to `server`.
+
+**`alpn`**: `[string]`
+
+Default `[h3]`.
+
+**`ca`**: `string`
+
+Optional. Custom root CA PEM path; mutually exclusive with `disable-cert-verify: true`.
+
+**`disable-cert-verify`**: `bool`
+
+Default `false`.
+
+**`pin-sha256`**: `string`
+
+Optional. Extra check against the server leaf certificate SHA-256 fingerprint (hex).
+
+**`client-cert-file` / `client-key-file`**: `string`
+
+Optional, as a pair. mTLS client certificate; inline `client-cert` / `client-key` also work.
+
+**`ech-config`**: `string`
+
+Optional. Base64 ECHConfigList; disables Chrome Parrot.
+
+**`security`**: `object`
+
+Default `{ type: none }`. Or `{ type: obfs, config: { type: salamander, password, max-packet-size } }`, matching the server.
+
+**`ports`**: `string`
+
+Optional. Port hopping targets, e.g. `'443,20000-20010'`.
+
+**`hop-interval`**: `u64`
+
+Default `30`. Hop interval in seconds (`>= 5`); requires `ports`.
+
+**`enable-udp`**: `bool`
+
+Default `true`.
+
+**`enable-zero-rtt`**: `bool`
+
+Default `false`. With a session ticket, the auth request and first-packet data are sent with the `ClientHello`; if early data is rejected, it is resent once (up to `64 KiB`) after the full handshake. Disables Chrome Parrot.
+
+**`quic`**: `object`
+
+Optional. Same fields as the inbound [QuicObject](/docs/config/inbounds/#quicobject). On the client, `disable-chrome-parrot` defaults to `false` (Chrome QUIC fingerprinting on).
+
+## VLESS
+
+```yaml
+outbounds:
+  - name: upstream-vless
+    type: vless
+    server: vless.example.org
+    port: 443
+    uuid: '<UUID>'
+    transport:
+      type: dirtls-reality-vision
+      config:
+        server-name: cover.example.org
+        public-key: '<X25519 public key>'
+        short-id: '<short id>'
+        splice-secret: '<shared splice secret>'
+```
+
+VLESS outbound. Protocol details: [VLESS / DirTLS](/docs/protocols/dirtls/).
+
+**`uuid`**: `string`
+
+Required (or use `user`).
+
+**`encryption`**: `string`
+
+Default `none`. Or `mlkem768x25519plus.<native|xorpub|random>....` post-quantum inner encryption.
+
+**`xudp-reuse-mode`**: `string`
+
+Default `source`. `source` (reuse by source) | `multi-session` (pooled sessions).
+
+**`xudp-max-sessions`**: `u16`
+
+Default `16`. `multi-session` only, `1..=65535`.
+
+**`enable-udp`**: `bool`
+
+Default `true`.
+
+**`enable-tfo`**: `bool`
+
+Default `false`.
+
+**`transport`**: `object`
+
+Optional; defaults to raw `tcp`. `type` values match the inbound: `dirtls-reality-vision` | `reality-vision` | `tls` | `ws` | `wss` | `xhttp` | `tcp` | `adtp-*`.
+
+- `dirtls-reality-vision` / `reality-vision`: see [RealityClientObject](#realityclientobject).
+- `tls`: `server-name`, `ca-file` / `ca`, `alpn`, `ech-config`, `client-cert-file`, `client-key-file`, `disable-cert-verify`.
+- `ws` / `wss`: `path`, `headers`, `max-early-data`, `early-data-header-name`; `wss` adds `tls` (same fields as above).
+- `xhttp`: `host`, `path`, `mode`, `x-padding-bytes`, `xmux`, `download-settings` (split up/down), `tls`.
+- `adtp-*`: see [ADTP](#adtp).
+
+### RealityClientObject
+
+```yaml
+config:
+  flow: xtls-rprx-vision-udp443
+  server-name: cover.example.org
+  public-key: '<X25519 public key>'
+  short-id: '<short id>'
+  splice-secret: '<shared splice secret>'
+  enable-x25519mlkem768: true
+  vision-seed:
+    packets: 2
+    scheme: ['0=128-256', 'stop=2']
+```
+
+`transport.config` for `dirtls-reality-vision` / `reality-vision`.
+
+**`server-name`**: `string`
+
+Required. Borrowed target SNI.
+
+**`public-key`**: `string`
+
+Required. Server X25519 public key (Base64URL).
+
+**`short-id`**: `string`
+
+Even-length hex, `0..=16` chars.
+
+**`splice-secret`**: `string`
+
+Required for `dirtls-reality-vision`; must be omitted for `reality-vision`.
+
+**`flow`**: `string`
+
+Default `xtls-rprx-vision-udp443` (allows UDP/443) | `xtls-rprx-vision` (blocks UDP/443).
+
+**`enable-x25519mlkem768`**: `bool`
+
+Default `false`. Offers X25519MLKEM768 hybrid key exchange first in the ClientHello.
+
+**`mldsa65-verify`**: `string`
+
+Optional. ML-DSA-65 public key (Base64URL) for verifying the server's post-quantum signature.
+
+**`client-fingerprint`**: `string`
+
+Default `chrome` (only `chrome` is supported).
+
+**`client-ver`**: `string`
+
+Optional. Written into the SessionId for the server's `ver-limit` check.
+
+**`vision-seed`**: `object`
+
+Optional. Same fields as the inbound [VisionSeedObject](/docs/config/inbounds/#visionseedobject).
+
+## ADTP
+
+```yaml
+outbounds:
+  - name: vless-adtp
+    type: vless
+    server: relay.example.org
+    port: 8443
+    uuid: '<UUID>'
+    transport:
+      type: adtp-ftcp-mimic
+      config:
+        cipher: none
+        mode: fec
+        dial: 0
+```
+
+ADTP is a `transport` for `ss` / `ss2022` / `vless` outbounds and does not support `dialer-proxy`. This section covers the client-side `transport.config`. Fields shared with the server (`cipher`, `mode`, `dial`, `fec`, `congestion`, `mtu`, `ebpf-*`, `tun-*`, `max-streams`, `keepalive-interval-sec`, `idle-timeout-sec`, `perf`, etc.) are described in the inbound [ADTP](/docs/config/inbounds/#adtp) section. Protocol details: [ADTP](/docs/protocols/adtp/).
+
+**`psk`**: `string`
+
+Optional. 32-byte pre-shared key; required when `cipher` is not `none`.
+
+**`bind-addr`**: `string`
+
+Optional. Local bind address and source port.
+
+**`enable-zero-rtt`**: `bool`
+
+Default `true`. Sends 0-RTT first packets.
+
+**`max-pool-connections`**: `u32`
+
+Default `1`. Number of underlying ADTP connections in the pool.
+
+**`handshake-timeout-ms`**: `u64`
+
+Default `5000` (`>= 100`).
+
+**`protocol-version`**: `u8`
+
+Default `1`.
+
+> Tip: without privileges, [`config.on-unprivileged`](/docs/config/config/#onunprivilegedobject) chooses between failing, falling back to `adtp-udp`, falling back to TCP, or disabling the node.

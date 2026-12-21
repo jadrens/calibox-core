@@ -179,14 +179,14 @@ const DOC_OVERRIDES_ZH: Record<string, OverrideEntry> = {
     category: "config",
     order: 14,
     title: "inbounds / 入站",
-    description: "入站公共字段与 http、https、socks5、mixed、tproxy 参数。",
+    description: "入站公共字段与 http、https、socks5、mixed、tproxy、ss/ss2022、hy2、vless、adtp 配置。",
     tag: "inbounds",
   },
   "config/outbounds": {
     category: "config",
     order: 15,
     title: "outbounds / 出站",
-    description: "出站公共字段、direct/reject、http/https/socks5 与 Happy Eyeballs。",
+    description: "出站公共字段、direct/reject、http/https/socks5、ss/ss2022、hy2、vless、adtp 与 Happy Eyeballs。",
     tag: "outbounds",
   },
   "protocols/adtp": {
@@ -336,14 +336,14 @@ const DOC_OVERRIDES_EN: Record<string, OverrideEntry> = {
     category: "config",
     order: 14,
     title: "Inbounds",
-    description: "Common inbound fields and http, https, socks5, mixed, tproxy.",
+    description: "Common inbound fields and http, https, socks5, mixed, tproxy, ss/ss2022, hy2, vless, adtp.",
     tag: "inbounds",
   },
   "config/outbounds": {
     category: "config",
     order: 15,
     title: "Outbounds",
-    description: "Common outbound fields, direct/reject, http/https/socks5, Happy Eyeballs.",
+    description: "Common outbound fields, direct/reject, http/https/socks5, ss/ss2022, hy2, vless, adtp, and Happy Eyeballs.",
     tag: "outbounds",
   },
   "protocols/adtp": {

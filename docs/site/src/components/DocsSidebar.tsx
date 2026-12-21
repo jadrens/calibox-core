@@ -101,10 +101,10 @@ function getInboundsItems(locale: Locale): readonly SidebarLeaf[] {
     { label: "SOCKS5", href: p("/docs/config/inbounds/#socks5"), slug: "config/inbounds", hash: "socks5" },
     { label: "Mixed", href: p("/docs/config/inbounds/#mixed"), slug: "config/inbounds", hash: "mixed" },
     { label: "TPROXY", href: p("/docs/config/inbounds/#tproxy"), slug: "config/inbounds", hash: "tproxy" },
-    { label: "Shadowsocks", href: p("/docs/protocols/shadowsocks/"), slug: "protocols/shadowsocks" },
-    { label: "Hysteria 2", href: p("/docs/protocols/hysteria2/"), slug: "protocols/hysteria2" },
-    { label: "VLESS / DirTLS", href: p("/docs/protocols/dirtls/"), slug: "protocols/dirtls" },
-    { label: "ADTP", href: p("/docs/protocols/adtp/"), slug: "protocols/adtp" },
+    { label: "Shadowsocks", href: p("/docs/config/inbounds/#shadowsocks"), slug: "config/inbounds", hash: "shadowsocks" },
+    { label: "Hysteria 2", href: p("/docs/config/inbounds/#hysteria-2"), slug: "config/inbounds", hash: "hysteria-2" },
+    { label: "VLESS", href: p("/docs/config/inbounds/#vless"), slug: "config/inbounds", hash: "vless" },
+    { label: "ADTP", href: p("/docs/config/inbounds/#adtp"), slug: "config/inbounds", hash: "adtp" },
   ];
 }
 
@@ -118,10 +118,10 @@ function getOutboundsItems(locale: Locale): readonly SidebarLeaf[] {
     { label: "HTTP", href: p("/docs/config/outbounds/#http"), slug: "config/outbounds", hash: "http" },
     { label: "HTTPS", href: p("/docs/config/outbounds/#https"), slug: "config/outbounds", hash: "https" },
     { label: "SOCKS5", href: p("/docs/config/outbounds/#socks5"), slug: "config/outbounds", hash: "socks5" },
-    { label: "Shadowsocks", href: p("/docs/protocols/shadowsocks/"), slug: "protocols/shadowsocks" },
-    { label: "Hysteria 2", href: p("/docs/protocols/hysteria2/"), slug: "protocols/hysteria2" },
-    { label: "VLESS / DirTLS", href: p("/docs/protocols/dirtls/"), slug: "protocols/dirtls" },
-    { label: "ADTP", href: p("/docs/protocols/adtp/"), slug: "protocols/adtp" },
+    { label: "Shadowsocks", href: p("/docs/config/outbounds/#shadowsocks"), slug: "config/outbounds", hash: "shadowsocks" },
+    { label: "Hysteria 2", href: p("/docs/config/outbounds/#hysteria-2"), slug: "config/outbounds", hash: "hysteria-2" },
+    { label: "VLESS", href: p("/docs/config/outbounds/#vless"), slug: "config/outbounds", hash: "vless" },
+    { label: "ADTP", href: p("/docs/config/outbounds/#adtp"), slug: "config/outbounds", hash: "adtp" },
   ];
 }
 
