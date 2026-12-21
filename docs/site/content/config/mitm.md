@@ -76,7 +76,7 @@ mitm:
 
 默认 `4194304`（4 MiB）。范围 `1..=64 MiB`，超出流式透传不改写。
 
-**`rewrites`**: `[RewriteObject]`
+**`rewrites`**: \[[RewriteObject](#rewriteobject)\]
 
 默认 `[]`。结构化重写规则列表。
 

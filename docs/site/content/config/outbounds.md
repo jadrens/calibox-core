@@ -89,7 +89,7 @@ outbounds:
 
 默认 `false`。Linux / Android 启用 `TCP_FASTOPEN_CONNECT`。
 
-**`happy-eyeballs`**: `HappyEyeballsObject`
+**`happy-eyeballs`**: [HappyEyeballsObject](#happyeyeballsobject)
 
 可选。RFC 8305 双栈并发拨号参数，默认启用。
 
@@ -149,7 +149,7 @@ outbounds:
 
 上游 HTTP/1.1 `CONNECT` 代理出站，不支持 UDP。
 
-**`auth`**: `AuthObject`
+**`auth`**: [AuthObject](#authobject)
 
 可选。Basic 认证凭据，与 `user` 互斥。
 
@@ -191,7 +191,7 @@ outbounds:
 
 TLS 封装的上游 HTTP/1.1 `CONNECT` 代理出站，不支持 UDP。
 
-**`auth`**: `AuthObject`
+**`auth`**: [AuthObject](#authobject)
 
 可选。Basic 认证凭据，与 `user` 互斥。
 
@@ -199,7 +199,7 @@ TLS 封装的上游 HTTP/1.1 `CONNECT` 代理出站，不支持 UDP。
 
 可选。引用顶层 `users`，与 `auth` 互斥。
 
-**`tls`**: `TlsObject`
+**`tls`**: [TlsObject](#tlsobject)
 
 可选。客户端 TLS 参数。
 
@@ -234,7 +234,7 @@ outbounds:
 
 上游 SOCKS5 代理出站，支持 TCP `CONNECT` 与 `UDP ASSOCIATE`。经 `dialer-proxy` 使用 UDP 时，前置节点须支持 UDP。
 
-**`auth`**: `AuthObject`
+**`auth`**: [AuthObject](#authobject)
 
 可选。RFC 1929 认证凭据，与 `user` 互斥。
 

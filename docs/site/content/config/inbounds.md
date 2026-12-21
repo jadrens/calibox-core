@@ -44,7 +44,7 @@ inbounds:
 
 可选。`1..=15` 字节网卡名，调用 `SO_BINDTODEVICE`（需 `CAP_NET_RAW`）；不同网卡可复用同端口。
 
-**`users`**: `[UserObject]`
+**`users`**: \[[UserObject](#userobject)\]
 
 可选。入站认证列表；省略则免认证。
 
@@ -87,7 +87,7 @@ inbounds:
 
 HTTP/1.1 与 `CONNECT` 代理，不支持 UDP。普通请求逐请求独立选路；认证失败返回 `407`，拨号失败返回 `502`（不回退直连）。
 
-**`users`**: `[UserObject]`
+**`users`**: \[[UserObject](#userobject)\]
 
 可选。Basic 认证用户列表。内联 `username` 禁含 `:`，`password` 非空。
 
@@ -108,11 +108,11 @@ inbounds:
 
 TLS 封装的 HTTP/1.1 与 `CONNECT` 代理，不支持 UDP。仅 `type: https` 允许 `tls` 字段。
 
-**`tls`**: `TlsObject`
+**`tls`**: [TlsObject](#tlsobject)
 
 必填。服务端证书与私钥配置。
 
-**`users`**: `[UserObject]`
+**`users`**: \[[UserObject](#userobject)\]
 
 可选。Basic 认证用户列表。内联 `username` 禁含 `:`，`password` 非空。
 
@@ -146,7 +146,7 @@ inbounds:
 
 支持 TCP `CONNECT` 与 `UDP ASSOCIATE`。握手超时 `30s`；单控制连接最多 `64` 个 UDP 目标会话，空闲 `60s` 回收。
 
-**`users`**: `[UserObject]`
+**`users`**: \[[UserObject](#userobject)\]
 
 可选。RFC 1929 认证用户列表。内联 `username` 与 `password` 均限 `1..=255` 字节。
 

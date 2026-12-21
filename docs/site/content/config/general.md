@@ -75,7 +75,7 @@ config:
 
 默认 `false`。测速仅计单次 HTTP 往返 RTT。
 
-**`updates`**: `UpdatesObject`
+**`updates`**: [UpdatesObject](#updatesobject)
 
 可选。在线更新与后台定时更新配置。
 

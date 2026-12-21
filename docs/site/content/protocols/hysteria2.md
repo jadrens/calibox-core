@@ -5,240 +5,54 @@ sidebar_position: 3
 
 # Hysteria 2
 
-```yaml
-# 服务端
-inbounds:
-  - name: hy2-in
-    type: hy2
-    listen: '0.0.0.0:443'
-    users: [{ auth: '<password>' }]
-    enable-udp: true
-    udp-idle-timeout: 60
-    enable-zero-rtt: false
-    hop-ports: '20000-20010'
-    tls:
-      alpn: [h3]
-      certs:
-        - { cert-file: ./certs/fullchain.pem, key-file: ./certs/key.pem }
-    security:
-      type: obfs
-      config: { type: salamander, password: '<obfs-password>', max-packet-size: 1350 }
-    quic:
-      congestion: brutal
-      brutal: { up: 100 Mbps, down: 50 Mbps }
+## 协议定义
 
-# 客户端
-outbounds:
-  - name: edge-hy2
-    type: hy2
-    server: edge.example.org
-    port: 443
-    password: '<password>'
-    sni: edge.example.org
-    enable-udp: true
-    enable-zero-rtt: false
-    ports: '443,20000-20010'
-    hop-interval: 30
-    security:
-      type: obfs
-      config: { type: salamander, password: '<obfs-password>', max-packet-size: 1350 }
-    quic:
-      congestion: brutal
-      brutal: { up: 50 Mbps, down: 100 Mbps, disable-loss-compensation: false }
-```
-
-Hysteria 2（`calibox-hy2`）基于 QUIC / HTTP/3（`xray-quinn`、`xray-h3`、`shaped-rustls`），全业务经 UDP 承载。
-
-**`users`**: `[object]`
-
-入站必填。每项 `{ auth: '<口令>' }` 或引用全局 `user`。
-
-**`server` / `port` / `password`**: `string` / `u16` / `string`
-
-出站必填。直拨域名经 `dns.proxy-ns` 解析；`password` 可由全局 `user` 替代。
+Hysteria 2（`calibox-hy2`）是基于 QUIC / HTTP/3（`xray-quinn`、`xray-h3`、`shaped-rustls`）的代理协议。全部业务流量通过 UDP 承载，控制与认证通过标准 HTTP/3 `POST /auth` 完成，未认证请求直接由 `masque` 伪装处理器应答，在外观上表现为普通 HTTP/3 站点。
 
-**`enable-udp`**: `bool`
+## 报文与封装结构
 
-默认 `true`。允许 QUIC Datagram 转发 UDP。
+![Hysteria 2 封装结构与混淆层](/diagrams/hy2-wire.svg)
 
-**`udp-idle-timeout`**: `u64`
+协议封装自外向内为：
 
-入站，默认 `60`。`0`（取 60）或 `2..=600` 秒。
+- **外层 UDP 与端口跳跃**：单端口或端口集合（客户端按 `hop-interval` 切换目标端口，服务端 `hop-ports` 最多展开 `256` 个套接字）。
+- **Salamander 混淆层（可选）**：每个 UDP 包格式为 `8B 随机盐 + (载荷 XOR BLAKE2b-256(password || salt))`。启用后端口不再符合 HTTP/3 特征，QUIC `udp-mtu` 上限减 8B 且强制关闭 UDP GSO。
+- **QUIC v1 / TLS 1.3（ALPN `h3`）**：客户端默认启用 Chrome Parrot 传输参数模拟；支持 mTLS、自定义 CA、叶证书 SHA-256 钉扎与标准 `ECHConfigList`。
+- **HTTP/3 业务复用**：
+  - **TCP**：认证通过后在 QUIC 双向流上发送首帧类型 `0x401` + VarInt 地址/端口/Padding。
+  - **UDP**：通过无队头阻塞的 QUIC `DATAGRAM` 帧携带 `SessionID + PacketID` 分片与重组，支持 Fullcone 回包真实来源透传。
+  - **未认证请求**：交由 `masque` 伪装（`404` / `string` / `file` / `proxy` 反向代理至 HTTP/1.1 或 Unix 套接字源站）。
 
-**`enable-zero-rtt`**: `bool`
+## 握手与连接生命周期
 
-默认 `false`。单早期流上限 `64 KiB`；开启时出站自动关闭 Chrome Parrot。
+![Hysteria 2 生命周期与 Brutal 协商](/diagrams/hy2-cc-lifecycle.svg)
 
-**`ports` / `hop-interval`**: `string` / `u64`
+1. **建连与认证前**：连接使用标准 BBR 发送控制器完成 QUIC / TLS 1.3 握手。
+2. **认证与带宽交换**：客户端发送 `POST /auth`（携带 `Hysteria-Auth` 与接收上限 `Hysteria-CC-RX`）；服务端验证通过后返回状态码 **`233`**、`Hysteria-CC-RX` 与 `Hysteria-UDP`。
+3. **0-RTT 早期数据（可选）**：客户端持有会话票据时，认证请求、`0x401` TCP 请求帧与首包业务数据随 `ClientHello` 发出；服务端暂存早于流 `0` 到达的 `0x401` 流（每连接最多 `64` 条）。若早期数据被拒，客户端在完整握手后重认证并**单次重发**不超过 `64 KiB` 的流数据。
+4. **未认证清理**：未认证连接 `10s` 内无在途请求即关闭；同一 QUIC 连接最多并行 `32` 个伪装请求。
 
-出站可选。端口跳跃目标集合与切换间隔（`>= 5` 秒，默认 `30`）；链式拨号下不支持。
+## 核心机制
 
-**`hop-ports`**: `string`
+### Brutal 拥塞控制与丢包补偿
 
-入站可选。附加监听跳跃 UDP 端口（最多展开 `256` 个套接字）。
+速率单位沿用 Xray **1024 进制**（`1 Mbps = 131072 B/s`，下限 `0.5 Mbps`）：
 
-## TLS 配置
+- **`brutal`**：发送速率取 `min(本端 up, 对端通告 down)`；任一缺失或对端通告 `auto`/`0` 时该方向回落标准 BBR。
+- **`force-brutal`**：忽略对端下行通告，恒定按本端 `up` 发送。
+- **丢包补偿**：默认开启最近 5 个 1 秒桶丢包统计（`>= 50` 样本），最高补偿 **`+25%`** 目标发送速率。
+- **发送窗口**：取 `max(2 × BDP, 4 ms 发包量, 4 × MTU)`。
 
-> 注意：入站 TLS 字段位于 `tls:` 子块下；出站 TLS 字段直接位于节点顶层。
+### Chrome Parrot 模拟
 
-```yaml
-# 入站
-inbounds:
-  - # ...
-    tls:
-      alpn: [h3]
-      client-ca-file: ./certs/client-ca.pem
-      certs:
-        - cert-file: ./certs/fullchain.pem
-          key-file: ./certs/key.pem
-          server-names: [a.example.org, '*.a.example.org']
+客户端默认通告 Chrome QUIC 传输参数（单流 `6 MiB`、连接 `15 MiB`、空闲 `30s`、双向流 `100`、单向流 `103`、Initial `1250B`、初始 CID `8B`）。满足以下任一条件时**自动关闭**：
 
-# 出站
-outbounds:
-  - # ...
-    sni: hy2.example.org
-    ca: ./certs/ca.pem
-    alpn: [h3]
-    client-cert-file: ./certs/client.pem
-    client-key-file: ./certs/client.key
-    ech-config: '<base64-ech-config-list>'
-    disable-cert-verify: false
-    pin-sha256: '<leaf-cert-sha256-hex>'
-```
+- 开启 `enable-zero-rtt: true`
+- 配置了 `ech-config`
+- 显式设置 `disable-chrome-parrot: true`
 
-**入站 `tls.certs`**: 必填非空，`cert-file`/`key-file` 或内联 `cert`/`key` 互斥，可选 `server-names`。
+### Fullcone UDP 与票据语义
 
-**入站 `tls.alpn`**: 默认 `['h3']`。
+出站通过 `Datagram::reply_peer()` 保留真实来源地址；同一本地端点发往数字 IP 的流共享同一个 HY2 `session`，域名目标各自独立会话。服务端 TLS 使用无状态内存 `Ticketer`，不持久化跨进程会话票据。
 
-**入站 `tls.client-ca-file` / `client-ca`**: 可选，开启 mTLS（二者互斥）。
-
-**出站 `sni`**: 可选，省略取 `server`。
-
-**出站 `ca`**: 可选，自定义根证书 PEM（与 `disable-cert-verify: true` 互斥）。
-
-**出站 `alpn`**: 默认 `['h3']`。
-
-**出站 `client-cert(-file)` / `client-key(-file)`**: 可选，mTLS 客户端证书与私钥，须成对。
-
-**出站 `ech-config`**: 可选，启用后自动关闭 Chrome Parrot。
-
-**出站 `disable-cert-verify`**: 默认 `false`。
-
-**出站 `pin-sha256`**: 可选，叶证书 DER SHA-256 指纹。
-
-## QuicObject
-
-```yaml
-quic:
-  congestion: bbr
-  bbr-profile: standard
-  init-stream-receive-window: 1048576
-  max-stream-receive-window: 1048576
-  init-connection-receive-window: 8388608
-  max-connection-receive-window: 8388608
-  max-idle-timeout: 30
-  keep-alive-period: 10
-  max-incoming-streams: 128
-  cwnd: 32
-  udp-mtu: 1350
-  disable-path-mtu-discovery: false
-  disable-gso: false
-  disable-chrome-parrot: false
-```
-
-**`congestion`**: `string`
-
-默认 `bbr`。可选：`bbr` | `cubic` | `reno` | `brutal` | `force-brutal`。
-
-**`bbr-profile`**: `string`
-
-默认 `standard`（仅 `bbr`）。可选：`standard` | `aggressive` | `conservative`。
-
-**`brutal`**: `BrutalObject`
-
-仅 `brutal` / `force-brutal` 有效，不可与 `cwnd` 同用。
-
-**`init-stream-receive-window` / `max-stream-receive-window`**: `u64`
-
-默认 `8 MiB`（`0` 或 `>= 16384`）。
-
-**`init-connection-receive-window` / `max-connection-receive-window`**: `u64`
-
-默认 `20 MiB`（`0` 或 `>= 16384`）。
-
-**`max-idle-timeout`**: `u64`
-
-默认 `30`（`4..=120` 秒）。
-
-**`keep-alive-period`**: `u64`
-
-默认 `10`（`0` 关闭或 `2..=60` 秒）。
-
-**`max-incoming-streams`**: `u32`
-
-`0` 或 `8..=1073741824`。
-
-**`cwnd`**: `u64`
-
-默认 `0`（`4..=20000` 包，禁与 `brutal`/`force-brutal` 同用）。
-
-**`udp-mtu`**: `u16`
-
-默认 `0`（`1200..=1452`；开 `obfs` 上限为 `min(max-packet-size, 1452) - 8`）。
-
-**`disable-path-mtu-discovery` / `disable-gso`**: `bool`
-
-默认 `false`。开 `obfs` 时强制关闭 GSO。
-
-**`disable-chrome-parrot`**: `bool`
-
-出站默认 `false`（启用模拟）；入站禁设 `false`。开 0-RTT 或 `ech-config` 时自动关闭。
-
-### BrutalObject
-
-```yaml
-quic:
-  congestion: brutal
-  brutal:
-    up: 100 Mbps
-    down: 50 Mbps
-    disable-loss-compensation: false
-```
-
-**`up` / `down`**: `string`
-
-1024 进制，`>= 0.5 Mbps`。`brutal` 取 `min(本端 up, 对端 down)`；`force-brutal` 忽略对端。
-
-**`disable-loss-compensation`**: `bool`
-
-默认 `false`（开启丢包补偿，上限 `+25%`）。
-
-## SecurityObject
-
-```yaml
-# 变体 1：Salamander 混淆（双端）
-security:
-  type: obfs
-  config:
-    type: salamander
-    password: '<obfs-password>'
-    max-packet-size: 1350
-
-# 变体 2：HTTP/3 伪装（仅入站）
-security:
-  type: masque
-  config:
-    type: proxy   # 可选：'404' | string | file | proxy
-    url: 'http://127.0.0.1:1444'
-    enable-rewrite-host: false
-    enable-x-forwarded: false
-    disable-cert-verify: false
-```
-
-**`type`**: `string`
-
-默认 `none`。可选：`none` | `obfs` | `masque`（仅入站）。
-
-**`config`（`obfs`）**: `type: salamander`、`password`（`4..=4096B`）、`max-packet-size`（可选 `1208..=65507`）。
-
-**`config`（`masque`）**: `type: '404'`、`string`（`content`、`status-code`、`headers`）、`file`（`dir`）、`proxy`（`url`、`enable-rewrite-host`、`enable-x-forwarded`、`disable-cert-verify`）。
+完整 YAML 配置参数见 [配置概览](/docs/config/overview/) 与 [inbounds](/docs/config/inbounds/) / [outbounds](/docs/config/outbounds/)。

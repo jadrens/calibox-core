@@ -5,127 +5,67 @@ sidebar_position: 4
 
 # Shadowsocks
 
-```yaml
-# 服务端
-inbounds:
-  - name: ss2022-in
-    type: ss2022
-    listen: '0.0.0.0:8388'
-    cipher: 2022-blake3-aes-128-gcm
-    password: '<16-byte-base64-key>'
-    enable-udp: true
-    enable-tfo: true
-    transport:
-      type: tcp
+## 协议定义
 
-# 客户端
-outbounds:
-  - name: edge-ss2022
-    type: ss2022
-    server: edge.example.org
-    port: 8388
-    cipher: 2022-blake3-aes-128-gcm
-    password: '<16-byte-base64-key>'
-    enable-udp: true
-    enable-tfo: true
-    udp-over-tcp: 2
-    transport:
-      type: tcp
-```
+`calibox-ss` 实现进程内 Shadowsocks（`ss`，SIP004）与 Shadowsocks-2022（`ss2022`，SIP022）代理协议，提供标准 AEAD 互通套件、面向无硬件 AES 加速设备的低 CPU 扩展套件，以及统一的 `transport` 插件与 ADTP 多流传输抽象。
 
-`calibox-ss` 实现 Shadowsocks（`ss`，SIP004）与 Shadowsocks-2022（`ss2022`，SIP022），统一通过 `transport` 块配置插件与 ADTP 传输（移除旧顶层 `plugin`/`plugin-opts`）。
+## 报文与封装结构
 
-**`server` / `port`**: `string` / `u16`
+![Shadowsocks SS2022 chacha8-lite 帧格式](/diagrams/ss-wire.svg)
 
-出站必填。代理服务器地址与端口。
+### 标准 SIP004（`ss`）
 
-**`cipher`**: `string`
+每条 TCP 连接以随机 `Salt` 起始，后续每个分块由 `AEAD(Len 2B) + Tag(16B) + AEAD(Payload <= 16383B) + Tag(16B)` 组成；首个分块携带 `ATYP + Addr + Port`。
 
-必填，区分大小写。见下方加密套件表。
+### 标准 SIP022（`ss2022`）
 
-**`password`**: `string`
+- **TCP**：`Salt(16/32B)` → `FixedHeader`（`Type 1B | Timestamp 8B | VarHdrLen 2B` + 16B Tag）→ `VarHeader`（`ATYP + Addr + Port + 随机填充` + 16B Tag）→ `AEAD Chunks`（单块上限 `65535B`）。
+- **UDP**：每包携带 `SessionID(8B) + PacketID(8B)` + AEAD 密文（含 `Type`、`Timestamp`、`Padding`、目标地址与载荷）。
+- 密钥由主密钥经 BLAKE3 派生，要求双端 UTC 时钟偏差 `< 30s`。
 
-必填（或改用全局 `user`）。SS2022 为 Base64 密钥，服务端禁含 `:`。
+### 低 CPU 扩展套件（仅 Calibox 互通）
 
-**`enable-udp`**: `bool`
+面向无 AES-NI / ARMv8-Crypto / AVX2 的单核云主机与软路由，**不兼容任何第三方客户端/服务端**：
 
-默认 `true`。UDP 与 UoT 开关。
+| 套件 | 帧与密码学机制 |
+| --- | --- |
+| `none` / `plain`（`ss`） | 零加密裸地址帧直通（配合 `adtp-*` PSK 或传输层加密） |
+| `chacha8-lite`（`ss`） | 单连续 ChaCha8 密钥流 + 8B SipHash-1-3 MAC，每块总开销仅 `10B`（上限 `16383B`） |
+| `chacha8-ietf-poly1305` / `chacha12-ietf-poly1305` | SIP004 分帧 + 8/12 轮 ChaCha + Poly1305 |
+| `2022-blake3-none` | 完整 SIP022 加密防重放头 + 数据面零加密直通（`65535B` 分块） |
+| `2022-blake3-chacha8-lite` | 完整 SIP022 加密防重放头 + 连续 ChaCha8 密钥流 + SipHash-1-3 MAC |
+| `2022-blake3-chacha{8,12}-poly1305` | SIP022 分帧：TCP 用 ChaCha{8,12}-IETF-Poly1305，UDP 用 XChaCha{8,12}-Poly1305 |
 
-**`enable-tfo`**: `bool`
+## 握手与连接生命周期
 
-默认 `false`。Linux / Android TCP Fast Open。
+![Shadowsocks 统一 transport 与 UoT](/diagrams/ss-transport-uot.svg)
 
-**`udp-over-tcp`**: `bool` | `u8` | `object`
+1. **传输层建立**：按 `transport.type` 建立原生 TCP、内置 `simple-obfs`（HTTP/TLS）、内置 `v2ray-plugin`（WS/WSS）、外部 `SIP003` 子进程，或 `adtp-*` 多路复用流。
+2. **TCP 转发**：支持服务端先发数据与半关闭；启用 `enable-tfo` 时在 Linux/Android 设置 `TCP_FASTOPEN` / `TCP_FASTOPEN_CONNECT`。
+3. **UDP 与 UoT v1/v2**：
+   - `transport.type: tcp` 且未启用 UoT 时使用原生 UDP 套接字。
+   - UoT v1（魔术地址 `sp.udp-over-tcp.arpa:0`）与 v2（`sp.v2.udp-over-tcp.arpa:0`，含 `is_connect` 标志与长度前缀数据报）将 UDP 复用在 TCP / 插件通道内。
+   - 使用 `adtp-*` 传输且 `enable-udp: true` 时自动启用 **UoT v2**。
 
-出站可选，默认关闭。支持 `true`/`false`、`1`/`2` 或 `{ enabled, version }`。`adtp-*` 且 `enable-udp: true` 时强制启用 v2（显式 `false` 报错）。
+## 核心机制
 
-**`udp-over-tcp-version`**: `u8`
+### 防重放窗口
 
-出站可选，默认 `2`（`1` | `2`）。
+SS2022 校验握手时间戳（`±30s`），并对每个发送端会话维护 **`128` 包号滑动窗口**，允许乱序到达并丢弃重复包。
 
-**`transport`**: `TransportObject`
+### 运行期资源边界
 
-可选，省略等同 `{ type: tcp }`。
+| 限制项 | 默认值 |
+| --- | --- |
+| 入站最大并发 TCP 连接 | `1024` |
+| 入站最大并发 UDP 会话 | `512`（每会话排队 `8` 包，满时丢新包） |
+| 密文 UDP 数据报上限 | `65507B` |
+| 握手 / 建连 / UDP 发送 / 单次交换超时 | `10s` |
+| 空闲回收 | TCP `600s` / UDP `120s` |
 
-## TransportObject
+### 互通边界
 
-```yaml
-# 变体 1：simple-obfs
-transport:
-  type: tcp-plug-obfs
-  config:
-    mode: http
-    host: cover.example.org
-    uri: /
+- 标准套件（`aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305`、`2022-blake3-{aes-128-gcm,aes-256-gcm,chacha20-poly1305}`）已通过 `shadowsocks-rust` 1.24.0 互通验证。
+- 外部 `tcp-plug-sip003` 不支持 `interface-name`、`bind-address` 与 `dialer-proxy`。
 
-# 变体 2：v2ray-plugin WebSocket / WSS
-transport:
-  type: ws-plug-v2ray
-  config:
-    mode: websocket
-    host: ws.example.org
-    path: /ws
-    tls: true
-    certificate: ./certs/site.pem   # 入站 tls: true
-    private-key: ./certs/site.key   # 入站 tls: true
-
-# 变体 3：外部 SIP003 插件
-transport:
-  type: tcp-plug-sip003
-  config:
-    plugin: /usr/local/bin/custom-sip003
-    opts: 'server;mode=custom'
-
-# 变体 4：ADTP（详见 /docs/protocols/adtp/）
-transport:
-  type: adtp-ftcp-mimic
-  config:
-    cipher: none
-    mode: fec
-```
-
-**`type`**: `string`
-
-默认 `tcp`。可选：`tcp` | `tcp-plug-obfs` | `ws-plug-v2ray` | `tcp-plug-sip003` | `adtp-udp` | `adtp-ftcp-mimic` | `adtp-ftcp-tun`。
-
-- `tcp-plug-sip003` 禁配 `interface-name`、`bind-address` 与 `dialer-proxy`。
-- `adtp-*` 禁配 `dialer-proxy`，参数见 [ADTP](/docs/protocols/adtp/)。
-
-## 加密套件
-
-| `type` | `cipher` | 密钥 | 互通性 |
-| --- | --- | --- | --- |
-| `ss` | `aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305` | 口令 | 标准 SIP004 |
-| `ss2022` | `2022-blake3-aes-128-gcm` | 16B Base64 | 标准 SIP022 |
-| `ss2022` | `2022-blake3-aes-256-gcm` / `2022-blake3-chacha20-poly1305` | 32B Base64 | 标准 SIP022 |
-| `ss` | `none` / `plain` / `chacha8-lite` / `chacha8-ietf-poly1305` / `chacha12-ietf-poly1305` | 口令（`none`/`plain` 可空） | 仅 Calibox |
-| `ss2022` | `2022-blake3-none` / `2022-blake3-chacha8-lite` / `2022-blake3-chacha8-poly1305` / `2022-blake3-chacha12-poly1305` | 16B/32B Base64 | 仅 Calibox |
-
-```sh
-openssl rand -base64 16
-openssl rand -base64 32
-```
-
-弱 CPU（无 AES-NI / ARMv8-Crypto）推荐 `2022-blake3-chacha8-lite`。SS2022 要求双端 UTC 时钟偏差 `< 30s`。
-
-默认运行限制：入站最大并发 TCP `1024`、UDP 会话 `512`（每会话排队 `8` 包）、单包上限 `65507B`、建连/握手超时 `10s`、空闲回收 TCP `600s` / UDP `120s`。
+完整 YAML 配置参数见 [配置概览](/docs/config/overview/) 与 [inbounds](/docs/config/inbounds/) / [outbounds](/docs/config/outbounds/)。

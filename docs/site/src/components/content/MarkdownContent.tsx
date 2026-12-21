@@ -8,13 +8,60 @@ import remarkGfm from "remark-gfm";
 import rehypeKatex from "rehype-katex";
 import "katex/dist/katex.min.css";
 import rehypeHighlight from "rehype-highlight";
-import { Box, Paper } from "@mui/material";
+import { Box, Paper, Typography } from "@mui/material";
 import TagIcon from "@mui/icons-material/Tag";
 import CodeBlock from "./CodeBlock";
 import { useReadingProgressActions } from "../reading/ReadingProgressContext";
 import { parseHeadings, slugify } from "../reading/headings";
 import { findActiveHeading } from "../reading/active-heading";
 import { resolveDocHref } from "@lib/doc-links";
+import { BASE_PATH } from "@lib/site";
+
+interface HastNode {
+  type?: string;
+  tagName?: string;
+  value?: string;
+  children?: HastNode[];
+}
+
+function getHastText(node: HastNode | undefined): string {
+  if (!node) return "";
+  if (node.type === "text") return node.value ?? "";
+  return (node.children ?? []).map(getHastText).join("");
+}
+
+function isFieldSignatureParagraph(node: HastNode | undefined): boolean {
+  const children = node?.children;
+  if (!children || children.length < 2) return false;
+
+  const first = children[0];
+  if (first.type !== "element" || first.tagName !== "strong") return false;
+  const strongChildren = first.children ?? [];
+  if (strongChildren.length === 0) return false;
+
+  const hasCode = strongChildren.some((c) => c.type === "element" && c.tagName === "code");
+  if (!hasCode) return false;
+
+  for (const child of strongChildren) {
+    if (child.type === "element" && child.tagName === "code") continue;
+    if (child.type === "text" && /^\s*\/\s*$/.test(child.value ?? "")) continue;
+    return false;
+  }
+
+  const second = children[1];
+  if (second.type !== "text" || !/^\s*[:：]/.test(second.value ?? "")) return false;
+
+  const fullText = getHastText(node);
+  if (fullText.includes("。")) return false;
+  return true;
+}
+
+function getBlockquoteKind(node: HastNode | undefined): "tip" | "warning" | "note" {
+  const text = getHastText(node).trimStart();
+  if (/^(?:注意|警告|WARNING)/i.test(text)) return "warning";
+  if (/^(?:提示|TIP)/i.test(text)) return "tip";
+  return "note";
+}
 
 interface MarkdownContentProps {
   content: string;
@@ -253,6 +300,79 @@ function MarkdownContent({ content, currentSlug }: MarkdownContentProps) {
           "& p": { mb: 0.75, color: "text.primary" },
           "& p:last-child": { mb: 0 },
         },
+        "& blockquote[data-callout='tip']": {
+          borderColor: "#2fa876",
+          bgcolor: "rgba(47, 168, 118, 0.08)",
+          "html[data-theme='dark'] &": {
+            borderColor: "#3fb984",
+            bgcolor: "rgba(63, 185, 132, 0.12)",
+          },
+        },
+        "& blockquote[data-callout='warning']": {
+          borderColor: "#d49b4b",
+          bgcolor: "rgba(212, 155, 75, 0.1)",
+          "html[data-theme='dark'] &": {
+            borderColor: "#e2b264",
+            bgcolor: "rgba(226, 178, 100, 0.12)",
+          },
+        },
+        "& .doc-field-sig": {
+          mt: 3,
+          mb: 1.25,
+          px: 2,
+          py: 1.1,
+          borderRadius: "8px",
+          border: 1,
+          borderColor: "divider",
+          borderLeft: "4px solid #2fa876",
+          bgcolor: "rgba(47, 168, 118, 0.06)",
+          display: "flex",
+          flexWrap: "wrap",
+          alignItems: "center",
+          gap: 0.5,
+          lineHeight: 1.5,
+          color: "text.secondary",
+          fontSize: "0.9rem",
+          "html[data-theme='dark'] &": {
+            bgcolor: "rgba(255, 255, 255, 0.04)",
+            borderColor: "rgba(255, 255, 255, 0.08)",
+            borderLeftColor: "#3fb984",
+          },
+          "& strong": {
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 0.5,
+            fontWeight: 600,
+          },
+          "& strong > code": {
+            fontWeight: 700,
+            fontSize: "0.88rem",
+            color: "#25589b",
+            bgcolor: "rgba(123, 164, 217, 0.16)",
+            border: "none",
+            px: 0.9,
+            py: 0.25,
+            borderRadius: "5px",
+            "html[data-theme='dark'] &": {
+              color: "#b8d0f2",
+              bgcolor: "rgba(157, 180, 212, 0.16)",
+            },
+          },
+          "& > code": {
+            bgcolor: "transparent",
+            border: "none",
+            px: 0.25,
+            py: 0,
+            color: "text.secondary",
+            fontSize: "0.88rem",
+          },
+          "& a": {
+            fontFamily: '"JetBrains Mono", Consolas, monospace',
+            fontWeight: 600,
+            textDecoration: "underline",
+            textUnderlineOffset: "3px",
+          },
+        },
         "& :not(pre) > code": {
           bgcolor: "action.hover",
           border: 1,
@@ -305,6 +425,59 @@ function MarkdownContent({ content, currentSlug }: MarkdownContentProps) {
         remarkPlugins={[remarkMath, remarkGfm]}
         rehypePlugins={[rehypeKatex, [rehypeHighlight, { ignoreMissing: true }]]}
         components={{
+          p: ({ node, children }) => {
+            if (isFieldSignatureParagraph(node as HastNode | undefined)) {
+              return <Box className="doc-field-sig">{children}</Box>;
+            }
+            return <p>{children}</p>;
+          },
+          blockquote: ({ node, children }) => {
+            const kind = getBlockquoteKind(node as HastNode | undefined);
+            return (
+              <Box component="blockquote" data-callout={kind}>
+                {children}
+              </Box>
+            );
+          },
+          img: ({ src = "", alt = "" }) => {
+            const rawSrc = typeof src === "string" ? src : "";
+            const resolvedSrc =
+              rawSrc.startsWith("/") &&
+              !rawSrc.startsWith("//") &&
+              BASE_PATH &&
+              !rawSrc.startsWith(`${BASE_PATH}/`)
+                ? `${BASE_PATH}${rawSrc}`
+                : rawSrc;
+            return (
+              <Box component="figure" sx={{ my: 3, mx: 0, textAlign: "center" }}>
+                <Box
+                  component="img"
+                  src={resolvedSrc}
+                  alt={alt}
+                  loading="lazy"
+                  sx={{
+                    display: "block",
+                    mx: "auto",
+                    maxWidth: "100%",
+                    height: "auto",
+                    borderRadius: 2,
+                    border: 1,
+                    borderColor: "divider",
+                  }}
+                />
+                {alt ? (
+                  <Typography
+                    component="figcaption"
+                    variant="caption"
+                    color="text.secondary"
+                    sx={{ display: "block", mt: 1 }}
+                  >
+                    {alt}
+                  </Typography>
+                ) : null}
+              </Box>
+            );
+          },
           pre: ({ children }) => {
             let className = "";
             React.Children.forEach(children, (child) => {

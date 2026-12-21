@@ -89,15 +89,15 @@ dns:
 
 默认 `[]`。`config.updates` 上游；空按 `ns` → `core-ns` → 系统回退。
 
-**`fake-ip`**: `FakeIpObject`
+**`fake-ip`**: [FakeIpObject](#fakeipobject)
 
 Fake-IP 地址池配置。
 
-**`cache`**: `CacheObject`
+**`cache`**: [CacheObject](#cacheobject)
 
 Fake-IP 租约缓存与持久化配置。
 
-**`hosts`**: `HostsObject`
+**`hosts`**: [HostsObject](#hostsobject)
 
 静态 Hosts 映射表配置。
 

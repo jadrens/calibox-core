@@ -24,61 +24,61 @@ proxy: {}
 
 根结构体启用 `#[serde(deny_unknown_fields, rename_all = "kebab-case")]`，未知字段在解析阶段直接报错。仅接受 `.yaml` / `.yml` 后缀。相对路径均相对 YAML 文件所在目录解析。
 
-**`config`**: `ConfigObject`
+**`config`**: [ConfigObject](/docs/config/general/#config)
 
-内核运行参数、数据目录、日志、进程查询、持久化与在线更新。见 [通用与性能](/docs/config/general/#config)。
+内核运行参数、数据目录、日志、进程查询、持久化与在线更新。
 
-**`perf`**: `PerfObject`
+**`perf`**: [PerfObject](/docs/config/general/#perf)
 
-性能预设档位、IP/域名匹配器、SIMD 加速分发与缓冲区尺寸。默认 `profile: balanced`。见 [通用与性能](/docs/config/general/#perf)。
+性能预设档位、IP/域名匹配器、SIMD 加速分发与缓冲区尺寸。默认 `profile: balanced`。
 
-**`stats`**: `StatsObject`
+**`stats`**: [StatsObject](/docs/config/general/#stats)
 
-按需流量统计开关与 `stat.db` 持久化。默认跟随 `api.enable`。见 [通用与性能](/docs/config/general/#stats)。
+按需流量统计开关与 `stat.db` 持久化。默认跟随 `api.enable`。
 
-**`api`**: `ApiObject`
+**`api`**: [ApiObject](/docs/other/webapi/)
 
-REST/WebSocket 控制器与 `/ui` 静态面板。默认 `enable: false`。见 [WebAPI](/docs/other/webapi/)。
+REST/WebSocket 控制器与 `/ui` 静态面板。默认 `enable: false`。
 
-**`users`**: `[UserObject]`
+**`users`**: \[[UserObject](/docs/config/general/#users)\]
 
-全局用户目录与共享 `traffic-limit` 硬配额。默认空数组。见 [通用与性能](/docs/config/general/#users)。
+全局用户目录与共享 `traffic-limit` 硬配额。默认空数组。
 
-**`inbounds`**: `[InboundObject]`
+**`inbounds`**: \[[InboundObject](/docs/config/inbounds/)\]
 
-入站监听器列表。**必填**（至少 1 项）。见 [inbounds](/docs/config/inbounds/)。
+入站监听器列表。**必填**（至少 1 项）。
 
-**`outbounds`**: `[OutboundObject]`
+**`outbounds`**: \[[OutboundObject](/docs/config/outbounds/)\]
 
-出站节点列表。`DIRECT` 与 `REJECT` 始终内置，可同名覆盖。见 [outbounds](/docs/config/outbounds/)。
+出站节点列表。`DIRECT` 与 `REJECT` 始终内置，可同名覆盖。
 
-**`groups`**: `[GroupObject]`
+**`groups`**: \[[GroupObject](/docs/config/routing/#groups)\]
 
-`select` 选择组与 `dialer` 前置拨号器组。默认空数组。见 [groups 与 route](/docs/config/routing/#groups)。
+`select` 选择组与 `dialer` 前置拨号器组。默认空数组。
 
 **`route`**: `[string]`
 
 有序路由规则、`SLOT` 动态规则锚点与 `LUA` 选路脚本。**必填**（至少 1 项）。见 [groups 与 route](/docs/config/routing/#route)。
 
-**`dns`**: `DnsObject`
+**`dns`**: [DnsObject](/docs/config/dns/)
 
-双栈 Fake-IP DNS 服务、上游解析器、静态 `hosts` 与 53 端口劫持。默认 `enable: true`、`127.0.0.1:1053`。见 [dns](/docs/config/dns/)。
+双栈 Fake-IP DNS 服务、上游解析器、静态 `hosts` 与 53 端口劫持。默认 `enable: true`、`127.0.0.1:1053`。
 
-**`sniffer`**: `SnifferObject`
+**`sniffer`**: [SnifferObject](/docs/config/sniffer/)
 
-HTTP `Host`、TLS SNI 与 QUIC Initial SNI 首包嗅探。默认 `enable: false`。见 [sniffer](/docs/config/sniffer/)。
+HTTP `Host`、TLS SNI 与 QUIC Initial SNI 首包嗅探。默认 `enable: false`。
 
-**`mitm`**: `MitmObject`
+**`mitm`**: [MitmObject](/docs/config/mitm/#mitm)
 
-本地 HTTPS 解密、根 CA 与 Rewrite 规则。默认 `enable: false`。见 [mitm 与 capture](/docs/config/mitm/#mitm)。
+本地 HTTPS 解密、根 CA 与 Rewrite 规则。默认 `enable: false`。
 
-**`capture`**: `CaptureObject`
+**`capture`**: [CaptureObject](/docs/config/mitm/#capture)
 
-HTTP / MITM HTTPS 环形报文抓包。默认 `enable: false`。见 [mitm 与 capture](/docs/config/mitm/#capture)。
+HTTP / MITM HTTPS 环形报文抓包。默认 `enable: false`。
 
-**`proxy`**: `ProxyObject`
+**`proxy`**: [ProxyObject](/docs/config/tun/)
 
-平台 `tun` 透明接管与桌面 `system-proxy`。默认未启用。见 [tun](/docs/config/tun/)。
+平台 `tun` 透明接管与桌面 `system-proxy`。默认未启用。
 
 ## CLI 启动与校验
 
