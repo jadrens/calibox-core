@@ -2,12 +2,32 @@ use crate::{Flow, Handler};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::{collections::HashMap, hash::Hash, sync::Arc, time::Duration};
 use tokio::{sync::mpsc, task::JoinSet, time::timeout};
 
+#[cfg(test)]
 const IDLE: Duration = Duration::from_secs(60);
+const DEFAULT_CHANNEL_CAP: usize = 32;
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_STATELESS_IN_FLIGHT: usize = 16;
+
+static DEFAULT_IDLE_SECS: AtomicU64 = AtomicU64::new(60);
+static DEFAULT_CHANNEL_CAPACITY: AtomicUsize = AtomicUsize::new(DEFAULT_CHANNEL_CAP);
+
+/// Configure process-wide default UDP session idle timeout and per-flow queue capacity (`perf`).
+pub fn configure_udp_session_defaults(idle: Duration, channel_capacity: usize) {
+    DEFAULT_IDLE_SECS.store(idle.as_secs().clamp(5, 3600), Ordering::Relaxed);
+    DEFAULT_CHANNEL_CAPACITY.store(channel_capacity.clamp(8, 4096), Ordering::Relaxed);
+}
+
+/// Read the active default `(idle_timeout, per_flow_channel_capacity)` for new UDP session tables.
+pub fn udp_session_defaults() -> (Duration, usize) {
+    (
+        Duration::from_secs(DEFAULT_IDLE_SECS.load(Ordering::Relaxed)),
+        DEFAULT_CHANNEL_CAPACITY.load(Ordering::Relaxed),
+    )
+}
 
 /// The send half of a split connected UDP flow.
 #[async_trait]
@@ -123,6 +143,7 @@ struct SessionEntry {
 /// Include the target and any transport-specific session ID in that key.
 pub struct Sessions<K> {
     limit: usize,
+    channel_capacity: usize,
     last_overflow: Option<tokio::time::Instant>,
     idle: Duration,
     access_seq: u64,
@@ -135,11 +156,19 @@ pub struct Sessions<K> {
 
 impl<K: Clone + Eq + Hash + Send + 'static> Sessions<K> {
     pub fn new(limit: usize) -> Self {
-        let (output, replies) = mpsc::channel(256);
+        let (idle, cap) = udp_session_defaults();
+        Self::with_tuning(limit, idle, cap)
+    }
+
+    pub fn with_tuning(limit: usize, idle: Duration, channel_capacity: usize) -> Self {
+        let cap = channel_capacity.clamp(8, 4096);
+        let reply_cap = cap.saturating_mul(8).clamp(64, 16384);
+        let (output, replies) = mpsc::channel(reply_cap);
         Self {
             limit,
+            channel_capacity: cap,
             last_overflow: None,
-            idle: IDLE,
+            idle,
             access_seq: 0,
             inputs: HashMap::new(),
             output,
@@ -147,6 +176,14 @@ impl<K: Clone + Eq + Hash + Send + 'static> Sessions<K> {
             update_peer: None,
             tasks: JoinSet::new(),
         }
+    }
+
+    pub fn idle(&self) -> Duration {
+        self.idle
+    }
+
+    pub fn channel_capacity(&self) -> usize {
+        self.channel_capacity
     }
 
     /// Only packet-based inbounds that can return the actual source opt in.
@@ -224,7 +261,7 @@ impl<K: Clone + Eq + Hash + Send + 'static> Sessions<K> {
                 }
             }
         }
-        let (tx, rx) = mpsc::channel(32);
+        let (tx, rx) = mpsc::channel(self.channel_capacity);
         let output = self.output.clone();
         let handler = handler.clone();
         let idle = self.idle;
@@ -427,5 +464,38 @@ mod tests {
         assert!(sessions.inputs.contains_key(&3));
         assert_eq!(sessions.recv().await, (3, vec![30]));
         timeout(IO_TIMEOUT, evicted_tx.closed()).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn custom_tuning_controls_idle_timeout_and_burst_queue_depth() {
+        let handler: Arc<dyn Handler> = Arc::new(Echo);
+        let flow = Flow {
+            user: None,
+            inbound: "test".into(),
+            source: "127.0.0.1:32001".parse().unwrap(),
+            host: "localhost".into(),
+            port: 53,
+        };
+        let custom_idle = Duration::from_secs(12);
+        let mut sessions = Sessions::with_tuning(4, custom_idle, 128);
+        assert_eq!(sessions.idle(), custom_idle);
+        assert_eq!(sessions.channel_capacity(), 128);
+
+        // Queue 80 packets back-to-back (> legacy 32 cap) without dropping any datagram.
+        for i in 0u8..80 {
+            sessions.send(7, &handler, flow.clone(), vec![i]);
+        }
+        let mut received = Vec::with_capacity(80);
+        for _ in 0..80 {
+            let (k, pkt) = sessions.recv().await;
+            assert_eq!(k, 7);
+            received.push(pkt[0]);
+        }
+        received.sort_unstable();
+        assert_eq!(received, (0u8..80).collect::<Vec<_>>());
+
+        // Advancing by 12s expires the session cleanly.
+        tokio::time::advance(custom_idle).await;
+        assert_eq!(sessions.tasks.join_next().await.unwrap().unwrap(), 7);
     }
 }

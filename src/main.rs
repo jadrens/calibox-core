@@ -99,19 +99,27 @@ fn main() -> Result<()> {
     } else {
         path.clone()
     };
-    calibox::configure_allocator_for_config(&abs_config_path);
+    let startup_perf = calibox::startup_perf_for_config(&abs_config_path);
     let exec_ctx = (!check).then(|| calibox::ExecContext {
         exe_path,
         config_path: abs_config_path,
         data_dir: data_dir.clone(),
         ext_ctl: ext_ctl.clone(),
     });
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .thread_stack_size(if cfg!(debug_assertions) {
-            8 * 1024 * 1024
-        } else {
-            4 * 1024 * 1024
-        })
+    let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
+    if startup_perf.worker_threads > 0 {
+        rt_builder.worker_threads(startup_perf.worker_threads);
+    }
+    let stack_size = if cfg!(debug_assertions) {
+        startup_perf.thread_stack_bytes.max(8 * 1024 * 1024)
+    } else {
+        startup_perf.thread_stack_bytes
+    };
+    let rt = rt_builder
+        .max_blocking_threads(startup_perf.max_blocking_threads)
+        .thread_stack_size(stack_size)
+        .event_interval(startup_perf.tokio_event_interval)
+        .global_queue_interval(startup_perf.tokio_global_queue_interval)
         .enable_all()
         .build()
         .context("failed to build Tokio runtime")?;

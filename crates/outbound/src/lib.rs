@@ -245,6 +245,11 @@ fn map_adtp_perf(perf: calibox_config::ResolvedPerf) -> calibox_adtp::AdtpPerf {
         calibox_config::ResolvedSimd::Scalar => calibox_adtp::SimdMode::Scalar,
         calibox_config::ResolvedSimd::Simd => calibox_adtp::SimdMode::Simd,
     };
+    adtp_perf.conn_window = perf.adtp_conn_window_bytes;
+    adtp_perf.stream_window = perf.adtp_stream_window_bytes;
+    adtp_perf.fec_max_window = perf.adtp_fec_max_window;
+    adtp_perf.replay_window_packets = perf.adtp_replay_window;
+    adtp_perf.slab_pool_bytes = perf.adtp_slab_pool_bytes;
     adtp_perf
 }
 
@@ -384,5 +389,51 @@ mod tests {
         assert_eq!(order_udp_addresses(&[v4, v6], Some(&prefer_v6)), vec![v6, v4]);
 
         assert_eq!(order_udp_addresses(&[v6, v4], None), vec![v6, v4]);
+    }
+
+    #[test]
+    fn map_adtp_perf_propagates_global_tuning_and_preserves_node_overrides() {
+        let cfg = calibox_config::PerfConfig {
+            profile: calibox_config::PerfProfile::Client,
+            adtp_conn_window_kb: Some(8192),
+            adtp_stream_window_kb: Some(2048),
+            adtp_fec_max_window: Some(48),
+            adtp_replay_window: Some(4096),
+            adtp_slab_pool_kb: Some(1024),
+            ..Default::default()
+        };
+        let resolved = cfg.resolve();
+        let global_adtp = map_adtp_perf(resolved);
+        assert_eq!(global_adtp.conn_window, 8192 * 1024);
+        assert_eq!(global_adtp.stream_window, 2048 * 1024);
+        assert_eq!(global_adtp.fec_max_window, 48);
+        assert_eq!(global_adtp.replay_window_packets, 4096);
+        assert_eq!(global_adtp.slab_pool_bytes, 1024 * 1024);
+
+        // Node omitting perf inherits all global ADTP tuning parameters.
+        let mut inherited = calibox_adtp::AdtpPerf::default();
+        inherited.inherit_defaults_from(global_adtp);
+        assert_eq!(inherited, global_adtp);
+
+        // Node explicitly overriding stream-window keeps its override while inheriting global conn-window.
+        let parsed = calibox_config::Config::parse(
+            std::path::Path::new("test.yaml"),
+            r#"
+inbounds:
+  - { name: in, type: socks5, listen: '127.0.0.1:1080' }
+outbounds:
+  - name: custom
+    type: vless
+    stream-window: 524288
+route:
+  - MATCH,DIRECT
+"#,
+        )
+        .unwrap();
+        let mut partial: calibox_adtp::AdtpPerf = parsed.outbounds[0].decode().unwrap();
+        partial.inherit_defaults_from(global_adtp);
+        assert_eq!(partial.conn_window, 8192 * 1024);
+        assert_eq!(partial.stream_window, 524288);
+        assert_eq!(partial.fec_max_window, 48);
     }
 }

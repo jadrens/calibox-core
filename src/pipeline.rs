@@ -1,7 +1,7 @@
 //! Pre-compiled datapath stage table (`DatapathPipeline`).
 //!
-//! Runtime feature flags (`sniffing`, `mitm_active`, `stats_active`) pack into a 3-bit
-//! mask that indexes a `const` table of 8 static stage pipelines. Hot TCP/UDP paths load
+//! Runtime feature flags (`sniffing`, `mitm_active`, `stats_active`, `tcp_splice`) pack into a
+//! 4-bit mask that indexes a `const` table of 16 static stage pipelines. Hot TCP/UDP paths load
 //! a `&'static DatapathPipeline` via a single relaxed `AtomicU8::load` — zero locks, zero
 //! `Arc` refcount traffic, and zero allocations. Disabled stages are physically absent
 //! from the active slices so they are never entered on the datapath.
@@ -10,23 +10,37 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Runtime feature flags controlling which optional stages are compiled into the active
 /// datapath pipeline.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PipelineFlags {
     pub sniffing: bool,
     pub mitm_active: bool,
     pub stats_active: bool,
+    pub tcp_splice: bool,
+}
+
+impl Default for PipelineFlags {
+    fn default() -> Self {
+        Self {
+            sniffing: false,
+            mitm_active: false,
+            stats_active: false,
+            tcp_splice: true,
+        }
+    }
 }
 
 impl PipelineFlags {
     pub const BIT_SNIFFING: u8 = 1 << 0;
     pub const BIT_MITM_ACTIVE: u8 = 1 << 1;
     pub const BIT_STATS_ACTIVE: u8 = 1 << 2;
+    pub const BIT_TCP_SPLICE: u8 = 1 << 3;
 
     #[inline(always)]
     pub const fn index(self) -> u8 {
         (self.sniffing as u8)
             | ((self.mitm_active as u8) << 1)
             | ((self.stats_active as u8) << 2)
+            | ((self.tcp_splice as u8) << 3)
     }
 
     #[inline(always)]
@@ -35,6 +49,7 @@ impl PipelineFlags {
             sniffing: (index & Self::BIT_SNIFFING) != 0,
             mitm_active: (index & Self::BIT_MITM_ACTIVE) != 0,
             stats_active: (index & Self::BIT_STATS_ACTIVE) != 0,
+            tcp_splice: (index & Self::BIT_TCP_SPLICE) != 0,
         }
     }
 }
@@ -115,10 +130,17 @@ impl DatapathPipeline {
             &["icmp_tunnel"]
         };
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        let tcp_transport: &'static [&'static str] =
-            &["direct_relay", "direct_splice", "copy_bidirectional"];
+        let tcp_transport: &'static [&'static str] = if self.flags.tcp_splice {
+            &["direct_relay", "direct_splice", "copy_bidirectional"]
+        } else {
+            &["copy_bidirectional"]
+        };
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let tcp_transport: &'static [&'static str] = &["direct_relay", "copy_bidirectional"];
+        let tcp_transport: &'static [&'static str] = if self.flags.tcp_splice {
+            &["direct_relay", "copy_bidirectional"]
+        } else {
+            &["copy_bidirectional"]
+        };
         let udp_session_layers: &'static [&'static str] = if self.flags.stats_active {
             &["switch_udp", "account_limit", "stats_meter"]
         } else {
@@ -150,16 +172,24 @@ const fn build_pipeline(index: u8) -> DatapathPipeline {
         &[TcpInterceptStage::IcmpTunnel]
     };
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    let tcp_transport: &'static [TcpTransportStage] = &[
-        TcpTransportStage::DirectRelay,
-        TcpTransportStage::DirectSplice,
-        TcpTransportStage::CopyBidirectional,
-    ];
+    let tcp_transport: &'static [TcpTransportStage] = if flags.tcp_splice {
+        &[
+            TcpTransportStage::DirectRelay,
+            TcpTransportStage::DirectSplice,
+            TcpTransportStage::CopyBidirectional,
+        ]
+    } else {
+        &[TcpTransportStage::CopyBidirectional]
+    };
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    let tcp_transport: &'static [TcpTransportStage] = &[
-        TcpTransportStage::DirectRelay,
-        TcpTransportStage::CopyBidirectional,
-    ];
+    let tcp_transport: &'static [TcpTransportStage] = if flags.tcp_splice {
+        &[
+            TcpTransportStage::DirectRelay,
+            TcpTransportStage::CopyBidirectional,
+        ]
+    } else {
+        &[TcpTransportStage::CopyBidirectional]
+    };
     let udp_session_layers: &'static [UdpLayerStage] = if flags.stats_active {
         &[
             UdpLayerStage::SwitchUdp,
@@ -179,8 +209,8 @@ const fn build_pipeline(index: u8) -> DatapathPipeline {
     }
 }
 
-/// Pre-compiled table indexed by `PipelineFlags::index()` (`0..8`).
-const PIPELINE_TABLE: [DatapathPipeline; 8] = [
+/// Pre-compiled table indexed by `PipelineFlags::index()` (`0..16`).
+const PIPELINE_TABLE: [DatapathPipeline; 16] = [
     build_pipeline(0),
     build_pipeline(1),
     build_pipeline(2),
@@ -189,6 +219,14 @@ const PIPELINE_TABLE: [DatapathPipeline; 8] = [
     build_pipeline(5),
     build_pipeline(6),
     build_pipeline(7),
+    build_pipeline(8),
+    build_pipeline(9),
+    build_pipeline(10),
+    build_pipeline(11),
+    build_pipeline(12),
+    build_pipeline(13),
+    build_pipeline(14),
+    build_pipeline(15),
 ];
 
 /// Lock-free atomic handle selecting the active [`DatapathPipeline`] from [`PIPELINE_TABLE`].
@@ -209,7 +247,7 @@ impl CompiledPipeline {
     /// Loads the currently active static pipeline with a single relaxed atomic load.
     #[inline(always)]
     pub fn load(&self) -> &'static DatapathPipeline {
-        let idx = (self.0.load(Ordering::Relaxed) & 0b111) as usize;
+        let idx = (self.0.load(Ordering::Relaxed) & 0b1111) as usize;
         &PIPELINE_TABLE[idx]
     }
 
@@ -252,6 +290,13 @@ impl CompiledPipeline {
     pub fn set_stats_active(&self, enabled: bool) {
         self.set_bit(PipelineFlags::BIT_STATS_ACTIVE, enabled);
     }
+
+    /// Atomically enables or disables the `tcp_splice` bit without clobbering other flags.
+    #[inline]
+    #[allow(dead_code)]
+    pub fn set_tcp_splice(&self, enabled: bool) {
+        self.set_bit(PipelineFlags::BIT_TCP_SPLICE, enabled);
+    }
 }
 
 #[cfg(test)]
@@ -259,8 +304,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_eight_flag_combinations_map_cleanly() {
-        for mask in 0u8..8 {
+    fn all_sixteen_flag_combinations_map_cleanly() {
+        for mask in 0u8..16 {
             let flags = PipelineFlags::from_index(mask);
             assert_eq!(flags.index(), mask);
 
@@ -301,35 +346,40 @@ mod tests {
                 assert_eq!(pipe.stage_names().tcp_intercept, &["icmp_tunnel"]);
             }
 
-            // Transport list is always present in priority order.
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            {
-                assert_eq!(
-                    pipe.tcp_transport,
-                    &[
-                        TcpTransportStage::DirectRelay,
-                        TcpTransportStage::DirectSplice,
-                        TcpTransportStage::CopyBidirectional,
-                    ]
-                );
-                assert_eq!(
-                    pipe.stage_names().tcp_transport,
-                    &["direct_relay", "direct_splice", "copy_bidirectional"]
-                );
-            }
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
-            {
-                assert_eq!(
-                    pipe.tcp_transport,
-                    &[
-                        TcpTransportStage::DirectRelay,
-                        TcpTransportStage::CopyBidirectional,
-                    ]
-                );
-                assert_eq!(
-                    pipe.stage_names().tcp_transport,
-                    &["direct_relay", "copy_bidirectional"]
-                );
+            // Transport list respects tcp_splice flag.
+            if flags.tcp_splice {
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                {
+                    assert_eq!(
+                        pipe.tcp_transport,
+                        &[
+                            TcpTransportStage::DirectRelay,
+                            TcpTransportStage::DirectSplice,
+                            TcpTransportStage::CopyBidirectional,
+                        ]
+                    );
+                    assert_eq!(
+                        pipe.stage_names().tcp_transport,
+                        &["direct_relay", "direct_splice", "copy_bidirectional"]
+                    );
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                {
+                    assert_eq!(
+                        pipe.tcp_transport,
+                        &[
+                            TcpTransportStage::DirectRelay,
+                            TcpTransportStage::CopyBidirectional,
+                        ]
+                    );
+                    assert_eq!(
+                        pipe.stage_names().tcp_transport,
+                        &["direct_relay", "copy_bidirectional"]
+                    );
+                }
+            } else {
+                assert_eq!(pipe.tcp_transport, &[TcpTransportStage::CopyBidirectional]);
+                assert_eq!(pipe.stage_names().tcp_transport, &["copy_bidirectional"]);
             }
 
             // StatsMeter omitted completely when disabled.
@@ -373,6 +423,7 @@ mod tests {
                 sniffing: false,
                 mitm_active: false,
                 stats_active: false,
+                tcp_splice: true,
             }
         );
         assert!(pipe.tcp_pre_dispatch.is_empty());
@@ -391,19 +442,26 @@ mod tests {
                 sniffing: true,
                 mitm_active: false,
                 stats_active: false,
+                tcp_splice: true,
             }
         );
 
-        compiled.set_stats_active(true);
+        compiled.set_tcp_splice(false);
         assert_eq!(
             compiled.flags(),
             PipelineFlags {
                 sniffing: true,
                 mitm_active: false,
-                stats_active: true,
+                stats_active: false,
+                tcp_splice: false,
             }
         );
+        assert_eq!(
+            compiled.load().tcp_transport,
+            &[TcpTransportStage::CopyBidirectional]
+        );
 
+        compiled.set_stats_active(true);
         compiled.set_mitm_active(true);
         assert_eq!(
             compiled.flags(),
@@ -411,26 +469,20 @@ mod tests {
                 sniffing: true,
                 mitm_active: true,
                 stats_active: true,
+                tcp_splice: false,
             }
         );
 
         compiled.set_sniffing(false);
-        assert_eq!(
-            compiled.flags(),
-            PipelineFlags {
-                sniffing: false,
-                mitm_active: true,
-                stats_active: true,
-            }
-        );
-
         compiled.set_mitm_active(false);
+        compiled.set_tcp_splice(true);
         assert_eq!(
             compiled.flags(),
             PipelineFlags {
                 sniffing: false,
                 mitm_active: false,
                 stats_active: true,
+                tcp_splice: true,
             }
         );
 
@@ -438,11 +490,13 @@ mod tests {
             sniffing: true,
             mitm_active: true,
             stats_active: false,
+            tcp_splice: false,
         });
         let pipe = compiled.load();
         assert_eq!(pipe.tcp_pre_dispatch, &[TcpPreStage::Sniff]);
         assert!(pipe.tcp_intercept.contains(&TcpInterceptStage::MitmCapture));
         assert!(!pipe.udp_session_layers.contains(&UdpLayerStage::StatsMeter));
+        assert_eq!(pipe.tcp_transport, &[TcpTransportStage::CopyBidirectional]);
     }
 
     #[test]
@@ -454,6 +508,7 @@ mod tests {
         let c1 = Arc::clone(&compiled);
         let c2 = Arc::clone(&compiled);
         let c3 = Arc::clone(&compiled);
+        let c4 = Arc::clone(&compiled);
 
         let t1 = thread::spawn(move || {
             for _ in 0..10_000 {
@@ -476,10 +531,18 @@ mod tests {
             }
             c3.set_stats_active(true);
         });
+        let t4 = thread::spawn(move || {
+            for _ in 0..10_000 {
+                c4.set_tcp_splice(false);
+                c4.set_tcp_splice(true);
+            }
+            c4.set_tcp_splice(false);
+        });
 
         t1.join().unwrap();
         t2.join().unwrap();
         t3.join().unwrap();
+        t4.join().unwrap();
 
         assert_eq!(
             compiled.flags(),
@@ -487,6 +550,7 @@ mod tests {
                 sniffing: true,
                 mitm_active: false,
                 stats_active: true,
+                tcp_splice: false,
             }
         );
     }

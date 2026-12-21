@@ -145,6 +145,8 @@ pub(crate) struct Dispatcher {
     pub(crate) sniffer: Arc<calibox_sniffer::Sniffer>,
     relay_buffer_size: usize,
     icmp_tunnels: IcmpTunnelPool,
+    icmp_mux_pool_size: usize,
+    icmp_mux_idle: Duration,
 }
 
 pub struct Engine {
@@ -228,6 +230,9 @@ impl Engine {
         let mut groups = Groups::new(cfg.outbounds.iter().map(|n| n.name.clone()), selectors)?;
         let data_dir = cfg.config.data_dir.as_deref().context("missing data-dir")?;
         let perf = cfg.perf.resolve();
+        if !check {
+            crate::apply_runtime_perf(&perf);
+        }
         crate::state::set_sqlite_cache_kb(perf.sqlite_cache_kb);
         let select_store = if check {
             None
@@ -319,6 +324,7 @@ impl Engine {
             answer_cache_max: perf.dns_answer_cache_max,
             message_cache_min: perf.dns_message_cache_min,
             message_cache_max: perf.dns_message_cache_max,
+            max_concurrent: perf.dns_max_concurrent,
             dynamic_scaling: perf.dynamic_scaling,
         };
         let dns = Resolver::new_with_perf(settings, &system_hosts, previous_pool, dns_perf)?;
@@ -658,11 +664,16 @@ impl Engine {
                 sniffing: initial_sniffing,
                 mitm_active: initial_mitm_active,
                 stats_active: initial_stats_active,
+                tcp_splice: perf.tcp_splice,
             },
         ));
         let engine = Self {
             runtime: None,
-            udp_endpoints: Default::default(),
+            udp_endpoints: crate::fullcone::Mappings::with_tuning(
+                perf.udp_channel_capacity,
+                perf.fullcone_max_bindings,
+                Duration::from_secs(perf.udp_session_idle_secs),
+            ),
             icmp_tunnels: Default::default(),
             accounts,
             bindings,
@@ -703,7 +714,7 @@ impl Engine {
             stat_loaded: std::sync::atomic::AtomicBool::new(initial_stat_loaded),
             config_persist_lock: parking_lot::Mutex::new(()),
             history,
-            probes: tokio::sync::Semaphore::new(16),
+            probes: tokio::sync::Semaphore::new(perf.probe_concurrency.max(1)),
             routing: Arc::new(AtomicRouting::new(Routing {
                 mode: saved_runtime.mode.unwrap_or(cfg.config.mode),
                 log_level: saved_runtime.log_level.unwrap_or(cfg.config.log_level),
@@ -815,6 +826,7 @@ impl Engine {
             sniffing: prev_routing.sniffing,
             mitm_active: self.mitm.as_ref().is_some_and(|m| m.is_active()),
             stats_active: prev_flags.connections || prev_flags.apps || prev_flags.users,
+            tcp_splice: self.perf.tcp_splice,
         });
         if !prev_flags.users {
             for acc in self.accounts.values() {
@@ -1330,6 +1342,8 @@ impl Engine {
             sniffer: self.sniffer.clone(),
             relay_buffer_size: self.relay_buffer_size,
             icmp_tunnels: self.icmp_tunnels.clone(),
+            icmp_mux_pool_size: self.perf.icmp_mux_pool_size,
+            icmp_mux_idle: Duration::from_secs(self.perf.icmp_mux_idle_secs),
         }
     }
 
@@ -2035,12 +2049,15 @@ impl Dispatcher {
     }
 
     fn take_warm_icmp_tunnel(&self, outbound_name: &str) -> Option<Stream> {
-        const IDLE_TTL: Duration = Duration::from_secs(30);
+        if self.icmp_mux_pool_size == 0 {
+            return None;
+        }
+        let idle_ttl = self.icmp_mux_idle;
         let now = std::time::Instant::now();
         let mut guard = self.icmp_tunnels.lock();
         let list = guard.get_mut(outbound_name)?;
         while let Some(entry) = list.pop() {
-            if now.saturating_duration_since(entry.last_used) < IDLE_TTL {
+            if now.saturating_duration_since(entry.last_used) < idle_ttl {
                 return Some(entry.stream);
             }
         }
@@ -2048,13 +2065,15 @@ impl Dispatcher {
     }
 
     fn put_warm_icmp_tunnel(&self, outbound_name: &str, stream: Stream) {
-        const MAX_PER_OUTBOUND: usize = 8;
-        const IDLE_TTL: Duration = Duration::from_secs(30);
+        if self.icmp_mux_pool_size == 0 {
+            return;
+        }
+        let idle_ttl = self.icmp_mux_idle;
         let now = std::time::Instant::now();
         let mut guard = self.icmp_tunnels.lock();
         let list = guard.entry(outbound_name.to_owned()).or_default();
-        list.retain(|entry| now.saturating_duration_since(entry.last_used) < IDLE_TTL);
-        if list.len() < MAX_PER_OUTBOUND {
+        list.retain(|entry| now.saturating_duration_since(entry.last_used) < idle_ttl);
+        if list.len() < self.icmp_mux_pool_size {
             list.push(WarmIcmpTunnel {
                 stream,
                 last_used: now,
@@ -2332,6 +2351,9 @@ impl Handler for Engine {
         &self,
         stream: &'a mut Stream,
     ) -> Option<calibox_transport::splice::Direct<'a>> {
+        if !self.perf.tcp_splice {
+            return None;
+        }
         crate::stats::direct_tcp_if(stream, |name| self.direct_nodes.contains(name))
     }
 

@@ -17,6 +17,7 @@ use super::Resolver;
 pub(crate) const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(30);
 pub(crate) const DEFAULT_CACHE_CAPACITY: usize = 1024;
 pub(crate) const DEFAULT_MSG_CACHE_CAPACITY: usize = 2048;
+pub(crate) const DEFAULT_MAX_CONCURRENT: usize = 1024;
 const MAX_MSG_CACHE_TTL: Duration = Duration::from_secs(3600);
 const MAX_NEGATIVE_MSG_CACHE_TTL: Duration = Duration::from_secs(60);
 
@@ -26,6 +27,7 @@ pub struct DnsPerf {
     pub answer_cache_max: usize,
     pub message_cache_min: usize,
     pub message_cache_max: usize,
+    pub max_concurrent: usize,
     pub dynamic_scaling: bool,
 }
 
@@ -36,6 +38,7 @@ impl Default for DnsPerf {
             answer_cache_max: DEFAULT_CACHE_CAPACITY,
             message_cache_min: DEFAULT_MSG_CACHE_CAPACITY,
             message_cache_max: DEFAULT_MSG_CACHE_CAPACITY,
+            max_concurrent: DEFAULT_MAX_CONCURRENT,
             dynamic_scaling: false,
         }
     }

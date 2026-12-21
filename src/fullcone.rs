@@ -83,8 +83,19 @@ type Key = (Source, bool, calibox_transport::net::BindOptions);
 type Packet = (SocketAddr, Vec<u8>);
 type Peers = Arc<Mutex<HashMap<SocketAddr, mpsc::Sender<Packet>>>>;
 
-#[derive(Default, Clone)]
-pub struct Mappings(Arc<Mutex<HashMap<Key, Binding>>>);
+#[derive(Clone)]
+pub struct Mappings {
+    table: Arc<Mutex<HashMap<Key, Binding>>>,
+    channel_capacity: usize,
+    max_bindings: usize,
+    idle_ttl: std::time::Duration,
+}
+
+impl Default for Mappings {
+    fn default() -> Self {
+        Self::with_tuning(32, 2048, std::time::Duration::from_secs(60))
+    }
+}
 
 struct Binding {
     socket: Arc<UdpSocket>,
@@ -175,8 +186,21 @@ impl PacketHandler {
 }
 
 impl Mappings {
+    pub fn with_tuning(
+        channel_capacity: usize,
+        max_bindings: usize,
+        idle_ttl: std::time::Duration,
+    ) -> Self {
+        Self {
+            table: Arc::default(),
+            channel_capacity: channel_capacity.clamp(8, 4096),
+            max_bindings,
+            idle_ttl,
+        }
+    }
+
     pub fn clear(&self) {
-        let mut table = self.0.lock();
+        let mut table = self.table.lock();
         for (_, binding) in table.drain() {
             binding.peers.lock().clear();
         }
@@ -190,7 +214,7 @@ impl Mappings {
         bind: &calibox_transport::net::BindOptions,
     ) -> Result<Association> {
         let key = (source, target.is_ipv4(), bind.clone());
-        let mut table = self.0.lock();
+        let mut table = self.table.lock();
         if let Some(existing) = table.get(&key)
             && existing.pump.is_finished()
         {
@@ -202,7 +226,7 @@ impl Mappings {
                 entry.insert(Binding::new(key.1, bind)?)
             }
         };
-        let (tx, rx) = mpsc::channel(32);
+        let (tx, rx) = mpsc::channel(self.channel_capacity);
         let mut peers = binding.peers.lock();
         ensure!(!binding.pump.is_finished(), "UDP receive loop stopped");
         if peers.contains_key(&target) {
@@ -274,7 +298,7 @@ struct Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let mut table = self.mappings.0.lock();
+        let mut table = self.mappings.table.lock();
         if let Some(binding) = table.get(&self.key)
             && Arc::ptr_eq(&binding.socket, &self.socket)
         {
@@ -282,16 +306,19 @@ impl Drop for Session {
             peers.remove(&self.target);
             if peers.is_empty() {
                 drop(peers);
-                if matches!(self.key.0, Source::Tunnel(..)) && table.len() <= 2048
+                if matches!(self.key.0, Source::Tunnel(..))
+                    && self.mappings.max_bindings > 0
+                    && table.len() <= self.mappings.max_bindings
                     && let Ok(handle) = tokio::runtime::Handle::try_current()
                 {
                     // Keep the protected port briefly for an authenticated reconnect.
                     let key = self.key.clone();
-                    let mappings = Arc::downgrade(&self.mappings.0);
+                    let mappings = Arc::downgrade(&self.mappings.table);
                     let socket = Arc::downgrade(&self.socket);
+                    let idle_ttl = self.mappings.idle_ttl;
                     let binding = table.get_mut(&key).unwrap();
                     binding.expiry = Some(handle.spawn(async move {
-                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                        tokio::time::sleep(idle_ttl).await;
                         if let Some(mappings) = mappings.upgrade() {
                             let mut table = mappings.lock();
                             if let Some(binding) = table.get(&key)
@@ -410,7 +437,7 @@ mod tests {
             assert_eq!(first.recv().await?, [4]);
             assert_eq!(first.reply_peer(), Some(c.local_addr()?));
             drop(first);
-            assert!(mappings.0.lock().is_empty());
+            assert!(mappings.table.lock().is_empty());
             Ok(())
         })
         .await?
@@ -507,6 +534,23 @@ mod tests {
         let (_, peer2) = timeout(Duration::from_secs(2), target_b.recv_from(&mut buf)).await??;
         assert_eq!(peer1.ip(), std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1)));
         assert_eq!(peer2.ip(), std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn zero_max_bindings_releases_tunnel_port_immediately_on_drop() -> Result<()> {
+        let mappings = Mappings::with_tuning(64, 0, Duration::from_secs(30));
+        let default_bind = calibox_transport::net::BindOptions::default();
+        let target = UdpSocket::bind("127.0.0.1:0").await?;
+        let session = mappings.associate(
+            Source::Tunnel("in".into(), 0, [9; 8]),
+            target.local_addr()?,
+            false,
+            &default_bind,
+        )?;
+        assert_eq!(mappings.table.lock().len(), 1);
+        drop(session);
+        assert!(mappings.table.lock().is_empty());
         Ok(())
     }
 }
