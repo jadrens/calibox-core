@@ -9,10 +9,12 @@ sidebar_position: 10
 groups:
   - name: default
     type: select
+    switch-behavior: reset-conn
     proxies: [edge, DIRECT, REJECT]
   - name: pool
     type: dialer
     enable-hidden: true
+    switch-behavior: reset-conn
     proxies: [hop-a, DIRECT]
 ```
 
@@ -35,6 +37,13 @@ Required non-empty list of outbound or child group names.
 **`enable-hidden`**: `bool`
 
 `dialer` only, default `true`. Set `false` to expose in `/proxies` and persist in `select.db`.
+
+**`switch-behavior`**: `string`
+
+Default `reset-conn` (alias `switch-behaviour`). Controls how active connections routed through this group are handled when the selected outbound changes:
+- `reset-conn` (default): immediately resets active connections depending on this group so clients reconnect over the new outbound.
+- `keep-conn`: keeps existing connections on the previous outbound; only new connections use the new selection.
+- `trans-conn`: attempts seamless migration onto the new outbound for eligible connections, falling back to resetting non-migratable ones.
 
 ## `dialer-proxy` & `allowed-dialer-group`
 

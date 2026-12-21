@@ -6,16 +6,31 @@
 #   connections: true                           # 是否按活跃连接、入站、出站与域名统计流量（默认跟随 api.enable）
 #   apps: true                                  # 是否按应用/UID/进程统计流量（默认跟随 api.enable）
 
-# perf:                                         # [可选] 性能档位、匹配算法与 SIMD 加速配置
-#   profile: balanced                           # 性能预设档位：low-memory | balanced（默认）| max-throughput
+# perf:                                         # [可选] 性能档位、匹配算法、缓存与 SIMD 加速配置（省略字段均随 profile 取默认值）
+#   profile: client                             # 性能预设档位：low-mem（别名 low-memory）| low-compute | client-lite | client（默认，别名 balanced）| client-heavy | server-lite | server | server-heavy | max-throughput（别名 max-throughout）| dynamic
 #   ip-matcher: auto                            # IP 规则匹配器：auto（默认）| binary-search | dir24-8
 #   domain-matcher: auto                        # 域名规则匹配器：auto（默认）| compact | fast
 #   checksum: auto                              # 校验和实现：auto（默认）| scalar | simd
 #   salamander-xor: auto                        # HY2 Salamander 混淆实现：auto（默认）| scalar | simd
 #   gf256-fec: auto                             # ADTP GF(256) FEC 编解码实现：auto（默认）| scalar | simd
-#   relay-buffer-kb: 64                         # 转发缓冲区大小（KiB，4..=1024；默认随 profile 取 16/64/128）
-#   splice-pipe-kb: 64                          # Linux splice 管道大小（KiB，16..=1024；默认随 profile 取 64/64/256）
-#   tun-tcp-buffer-kb: 64                       # smoltcp 单 TCP 连接收发缓冲大小（KiB，8..=256；默认随 profile 取 16/64/128）
+#   relay-buffer-kb: 64                         # 转发缓冲区大小（KiB，4..=1024；默认随 profile 取 16/32/64/128）
+#   splice-pipe-kb: 256                         # Linux splice 管道大小（KiB，16..=1024；默认随 profile 取 64/128/256）
+#   tun-tcp-buffer-kb: 64                       # smoltcp 单 TCP 连接收发缓冲大小（KiB，8..=256；默认随 profile 取 16/32/64/128）
+#   dir24-8-min-ranges: 64                      # 构建 dir24-8 查表的最小 IPv4 CIDR 区间数（1..=65536，默认 64）
+#   huge-pages: false                           # 是否对大块查找表启用 Linux MADV_HUGEPAGE 提示（默认随 profile）
+#   route-cache-size: 512                       # 路由决策缓存上限（0..=65536，0 关闭；服务端档位默认 0，其余随 profile）
+#   route-cache-ttl-secs: 300                   # 路由决策缓存条目 TTL（秒，5..=3600，默认 300）
+#   dns-answer-cache-size: 1024                 # 上游 DNS 解析结果缓存上限（0..=65536，0 关闭；默认随 profile）
+#   dns-message-cache-size: 2048                # DNS 完整响应报文缓存上限（0..=65536，0 关闭；默认随 profile）
+#   stats-batch-kb: 64                          # 每连接本地统计刷新字节阈值（KiB，4..=1024；默认随 profile）
+#   stats-batch-ops: 32                         # 每连接本地统计刷新操作次数阈值（1..=512；默认随 profile）
+#   stats-max-buckets: 1024                     # 流量统计维度桶上限（64..=65536；默认随 profile）
+#   allocator-arenas: 4                         # 内存分配器 arena 数提示（0..=128，0 表示使用分配器默认；默认随 profile）
+#   allocator-trim: true                        # 是否周期性回收闲置堆内存以压低 RSS（默认随 profile）
+#   sqlite-cache-kb: 256                        # 运行态 SQLite 页缓存上限（KiB，64..=16384；默认随 profile）
+#   dynamic-scaling: false                      # 是否启用路由与 DNS 缓存动态缩扩容（默认仅 dynamic 档位为 true）
+#   dynamic-shrink-idle-secs: 120               # 动态缩容触发空闲阈值（秒，15..=3600，默认 120）
+#   dynamic-tick-secs: 30                       # 动态缩容巡检间隔（秒，5..=600，默认 30）
 
 config:                                         # 内核全局运行参数
   data-dir: .                                   # Geo 数据、RULE-SET、Lua 脚本与运行态数据库（select.db/config.db/history.db/stat.db/route.db）目录（相对本配置文件解析，默认 .）
@@ -347,10 +362,45 @@ inbounds:                                       # 入站监听器列表（至少
   #   #         - { cert-file: ./certs/fullchain.pem, key-file: ./certs/key.pem } # 证书与私钥路径
   #   # transport:                              # [变体] XHTTP 传输（与 Xray xhttpSettings 字段对齐，kebab-case）
   #   #   type: xhttp                           # XHTTP 传输
-  #   #   config:                               # XHTTP 服务端参数（完整字段见 crates/dirtls/README.md）
+  #   #   config:                               # XHTTP 服务端参数（与 Xray splithttp 字段一一对应）
   #   #     host: xhttp.example.org             # [可选] 校验请求 Host
   #   #     path: /xhttp                        # 路径前缀（默认 /）
   #   #     mode: auto                          # auto（默认，接受全部模式）| packet-up | stream-up | stream-one
+  #   #     # headers: { X-Custom: value }      # [可选] 自定义响应头
+  #   #     # x-padding-bytes: '100-1000'       # [可选] 填充长度范围（整数、'from-to' 或 { from, to }）
+  #   #     # x-padding-obfs-mode: false        # [可选] 是否启用增强填充混淆模式
+  #   #     # x-padding-key: x_padding          # [可选] 填充字段键名
+  #   #     # x-padding-header: Referer         # [可选] 填充所在 HTTP 头名
+  #   #     # x-padding-placement: queryInHeader # [可选] 填充位置（queryInHeader | query | header | cookie）
+  #   #     # x-padding-method: repeat-x        # [可选] 填充生成方式
+  #   #     # uplink-http-method: POST          # [可选] 上行 HTTP 方法
+  #   #     # session-id-placement: path        # [可选] Session ID 携带位置（path | query | header | cookie）
+  #   #     # session-id-key: ''                # [可选] Session ID 键名
+  #   #     # session-id-table: ''              # [可选] Session ID 字符表
+  #   #     # session-id-length: '16-32'        # [可选] Session ID 长度范围
+  #   #     # seq-placement: path               # [可选] 序号携带位置（path | query | header | cookie）
+  #   #     # seq-key: ''                       # [可选] 序号键名
+  #   #     # uplink-data-placement: body       # [可选] 上行数据携带位置（body | header | cookie）
+  #   #     # uplink-data-key: ''               # [可选] 上行数据键名
+  #   #     # uplink-chunk-size: 0              # [可选] 上行分块大小范围
+  #   #     # no-grpc-header: false             # [可选] 是否省略 gRPC 风格响应头
+  #   #     # no-sse-header: false              # [可选] 是否省略 SSE 响应头
+  #   #     # sc-max-each-post-bytes: 1000000   # [可选] 单次 POST 最大字节数范围
+  #   #     # sc-min-posts-interval-ms: 30      # [可选] 连续 POST 最小间隔范围（ms）
+  #   #     # sc-max-buffered-posts: 30         # [可选] 服务端乱序缓冲最大 POST 数
+  #   #     # sc-stream-up-server-secs: '20-80' # [可选] stream-up 服务端单流时长范围（秒）
+  #   #     # server-max-header-bytes: 0        # [可选] 服务端单请求最大头部字节数
+  #   #     # h2-params:                        # [可选] HTTP/2 服务端调优参数（时长单位为秒）
+  #   #     #   max-concurrent-streams: 250     # 最大并发流数
+  #   #     #   max-decoder-header-table-size: 4096 # HPACK 解码动态表大小
+  #   #     #   max-encoder-header-table-size: 4096 # HPACK 编码动态表大小
+  #   #     #   max-read-frame-size: 16384      # 单帧最大读取字节数
+  #   #     #   max-receive-buffer-per-connection: 1048576 # 连接级接收窗口
+  #   #     #   max-receive-buffer-per-stream: 262144 # 流级接收窗口
+  #   #     #   send-ping-timeout: 15           # 发送 PING 超时（秒）
+  #   #     #   ping-timeout: 15                # 等待 PING ACK 超时（秒）
+  #   #     #   write-byte-timeout: 0           # 兼容字段（保留解析）
+  #   #     #   permit-prohibited-cipher-suites: false # 兼容字段（保留解析）
   #   #     tls:                                # [可选] 服务端 TLS（省略为明文 HTTP/1.1 + h2c，可置于反代之后）
   #   #       alpn: [h2, http/1.1]              # ALPN 列表
   #   #       certs:                            # 服务端证书列表
@@ -585,12 +635,18 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #       ca-file: ./certs/ca.pem           # 可选自定义 CA 文件路径
   #   # transport:                              # [变体] XHTTP 传输（与 Xray xhttpSettings 字段对齐，kebab-case）
   #   #   type: xhttp                           # XHTTP 传输
-  #   #   config:                               # XHTTP 客户端参数（完整字段见 crates/dirtls/README.md）
+  #   #   config:                               # XHTTP 客户端参数（支持上方服务端同名的 headers/x-padding-*/session-id-*/seq-*/uplink-*/sc-* 字段）
   #   #     host: xhttp.example.org             # 请求 Host（省略时取 tls.server-name 或 server）
   #   #     path: /xhttp                        # 路径前缀（默认 /）
   #   #     mode: auto                          # auto（默认，等同 packet-up）| packet-up | stream-up | stream-one
   #   #     # x-padding-bytes: '100-1000'       # [可选] 填充长度范围
-  #   #     # xmux: { max-concurrency: '16-32', h-max-request-times: '600-900' } # [可选] 连接复用策略
+  #   #     # xmux:                             # [可选] 连接复用策略（所有范围字段支持整数、'from-to' 或 { from, to }）
+  #   #     #   max-concurrency: '16-32'        # 单连接最大并发请求数
+  #   #     #   max-connections: 0              # 最大底层连接数（0 表示按 max-concurrency 决定）
+  #   #     #   c-max-reuse-times: 0            # 单连接最大复用次数
+  #   #     #   h-max-request-times: '600-900'  # 单 HTTP/2 连接最大请求次数
+  #   #     #   h-max-reusable-secs: '1800-3000' # 单 HTTP/2 连接最大复用时长（秒）
+  #   #     #   h-keep-alive-period: 0          # H2 PING 保活周期（秒；0 用 Chrome 默认 45s，负数禁用）
   #   #     # download-settings: { server: down.example.org, port: 443, config: { path: /xhttp, tls: { server-name: down.example.org } } } # [可选] 上下行分离
   #   #     tls:                                # [可选] 客户端 TLS（省略为明文 HTTP/1.1；alpn 仅 http/1.1 时用 HTTP/1.1，否则 HTTP/2）
   #   #       server-name: xhttp.example.org    # SNI 主机名
@@ -688,10 +744,12 @@ dns:                                            # 内置 Fake-IP DNS 服务与�
 groups:                                         # 策略组列表（默认选首项，支持嵌套引用，禁止循环依赖）
   - name: default                               # 策略组名称（供 route 规则或其他策略组引用）
     type: select                                # 策略组类型：select（手动/API 切换选择组，持久态存入 select.db）
+    switch-behavior: reset-conn                 # 切换节点时的连接处理策略（别名 switch-behaviour）：reset-conn（默认，断开旧连接）| keep-conn（保留旧连接）| trans-conn（尝试平滑迁移）
     proxies: [DIRECT, REJECT]                   # 候选出站或子策略组列表（非空）
   # - name: pool                                # [可选] 前置拨号器组（供出站 dialer-proxy 与 /dialers 接口切换链路）
   #   type: dialer                              # 策略组类型：dialer（名称禁止为 GLOBAL）
   #   enable-hidden: true                       # 是否在常规 /proxies 面板隐藏（仅 dialer 组支持，默认 true；false 则公开并参与 select.db 持久化）
+  #   switch-behavior: reset-conn               # 切换前置拨号节点时的连接处理策略：reset-conn（默认）| keep-conn | trans-conn
   #   proxies: [upstream-socks, DIRECT]         # 候选前置出站节点列表
 
 route:                                          # 路由规则列表（从上到下首次命中生效，至少一项）

@@ -30,7 +30,7 @@ Core runtime settings, data directory, logging, process lookup, persistence, and
 
 **`perf`**: [PerfObject](/docs/config/perf/)
 
-Performance profile, IP/domain matchers, SIMD dispatch, and buffer sizes. Default `profile: balanced`.
+Performance profile, IP/domain matchers, cache sizes, allocator tuning, and SIMD dispatch. Default `profile: client` (alias `balanced`).
 
 **`stats`**: [StatsObject](/docs/config/stats/)
 
@@ -103,16 +103,31 @@ Mirrors `examples/linux.yaml` and includes all 14 top-level blocks and optional 
 #   connections: true                           # Per-active-connection, inbound, outbound and domain traffic stats (default follows api.enable)
 #   apps: true                                  # Per-app/UID/process traffic stats (default follows api.enable)
 
-# perf:                                         # [optional] Performance profile, matcher algorithms and SIMD acceleration
-#   profile: balanced                           # Performance preset: low-memory | balanced (default) | max-throughput
+# perf:                                         # [optional] Performance profile, matchers, caches, allocator and SIMD acceleration (omitted fields follow profile defaults)
+#   profile: client                             # Performance preset: low-mem (alias low-memory) | low-compute | client-lite | client (default, alias balanced) | client-heavy | server-lite | server | server-heavy | max-throughput (alias max-throughout) | dynamic
 #   ip-matcher: auto                            # IP rule matcher: auto (default) | binary-search | dir24-8
 #   domain-matcher: auto                        # Domain rule matcher: auto (default) | compact | fast
 #   checksum: auto                              # Checksum implementation: auto (default) | scalar | simd
 #   salamander-xor: auto                        # HY2 Salamander obfuscation implementation: auto (default) | scalar | simd
 #   gf256-fec: auto                             # ADTP GF(256) FEC codec implementation: auto (default) | scalar | simd
-#   relay-buffer-kb: 64                         # Relay buffer size (KiB, 4..=1024; default 16/64/128 by profile)
-#   splice-pipe-kb: 64                          # Linux splice pipe size (KiB, 16..=1024; default 64/64/256 by profile)
-#   tun-tcp-buffer-kb: 64                       # smoltcp per-TCP-connection buffer size (KiB, 8..=256; default 16/64/128 by profile)
+#   relay-buffer-kb: 64                         # Relay buffer size (KiB, 4..=1024; default 16/32/64/128 by profile)
+#   splice-pipe-kb: 256                         # Linux splice pipe size (KiB, 16..=1024; default 64/128/256 by profile)
+#   tun-tcp-buffer-kb: 64                       # smoltcp per-TCP-connection buffer size (KiB, 8..=256; default 16/32/64/128 by profile)
+#   dir24-8-min-ranges: 64                      # Minimum IPv4 CIDR ranges to build a dir24-8 table (1..=65536, default 64)
+#   huge-pages: false                           # Enable Linux MADV_HUGEPAGE hints for large lookup tables (default follows profile)
+#   route-cache-size: 512                       # Route decision cache cap (0..=65536, 0 disables; 0 on server profiles, otherwise follows profile)
+#   route-cache-ttl-secs: 300                   # Route decision cache entry TTL in seconds (5..=3600, default 300)
+#   dns-answer-cache-size: 1024                 # Upstream DNS answer cache cap (0..=65536, 0 disables; follows profile)
+#   dns-message-cache-size: 2048                # Full DNS response message cache cap (0..=65536, 0 disables; follows profile)
+#   stats-batch-kb: 64                          # Per-connection local stats flush byte threshold (KiB, 4..=1024; follows profile)
+#   stats-batch-ops: 32                         # Per-connection local stats flush operation count threshold (1..=512; follows profile)
+#   stats-max-buckets: 1024                     # Max traffic stats dimension buckets (64..=65536; follows profile)
+#   allocator-arenas: 4                         # Allocator arena count hint (0..=128, 0 uses allocator default; follows profile)
+#   allocator-trim: true                        # Periodically trim idle heap memory to reduce RSS (follows profile)
+#   sqlite-cache-kb: 256                        # Runtime SQLite page cache cap (KiB, 64..=16384; follows profile)
+#   dynamic-scaling: false                      # Enable dynamic cache scaling for route and DNS caches (default true only for dynamic profile)
+#   dynamic-shrink-idle-secs: 120               # Idle threshold in seconds before dynamic shrink (15..=3600, default 120)
+#   dynamic-tick-secs: 30                       # Dynamic shrink check interval in seconds (5..=600, default 30)
 
 config:                                         # Global core runtime parameters
   data-dir: .                                   # Directory for Geo data, RULE-SET, Lua scripts and runtime databases (select.db/config.db/history.db/stat.db/route.db); resolved relative to this file (default .)
@@ -444,10 +459,45 @@ inbounds:                                       # Inbound listener list (at leas
   #   #         - { cert-file: ./certs/fullchain.pem, key-file: ./certs/key.pem } # Certificate and private key paths
   #   # transport:                              # [variant] XHTTP transport (fields aligned with Xray xhttpSettings, kebab-case)
   #   #   type: xhttp                           # XHTTP transport
-  #   #   config:                               # XHTTP server parameters (See /en/docs/protocols/dirtls)
+  #   #   config:                               # XHTTP server parameters (1-to-1 with Xray splithttp, see /en/docs/protocols/dirtls)
   #   #     host: xhttp.example.org             # [optional] Request Host to validate
   #   #     path: /xhttp                        # Path prefix (default /)
   #   #     mode: auto                          # auto (default, accepts all modes) | packet-up | stream-up | stream-one
+  #   #     # headers: { X-Custom: value }      # [optional] Custom response headers
+  #   #     # x-padding-bytes: '100-1000'       # [optional] Padding length range (int, 'from-to', or { from, to })
+  #   #     # x-padding-obfs-mode: false        # [optional] Enable enhanced padding obfuscation mode
+  #   #     # x-padding-key: x_padding          # [optional] Padding parameter key name
+  #   #     # x-padding-header: Referer         # [optional] HTTP header carrying padding
+  #   #     # x-padding-placement: queryInHeader # [optional] Padding placement (queryInHeader | query | header | cookie)
+  #   #     # x-padding-method: repeat-x        # [optional] Padding generation method
+  #   #     # uplink-http-method: POST          # [optional] Uplink HTTP method
+  #   #     # session-id-placement: path        # [optional] Session ID placement (path | query | header | cookie)
+  #   #     # session-id-key: ''                # [optional] Session ID key name
+  #   #     # session-id-table: ''              # [optional] Session ID character table
+  #   #     # session-id-length: '16-32'        # [optional] Session ID length range
+  #   #     # seq-placement: path               # [optional] Sequence number placement (path | query | header | cookie)
+  #   #     # seq-key: ''                       # [optional] Sequence number key name
+  #   #     # uplink-data-placement: body       # [optional] Uplink data placement (body | header | cookie)
+  #   #     # uplink-data-key: ''               # [optional] Uplink data key name
+  #   #     # uplink-chunk-size: 0              # [optional] Uplink chunk size range
+  #   #     # no-grpc-header: false             # [optional] Omit gRPC-style response headers
+  #   #     # no-sse-header: false              # [optional] Omit SSE response headers
+  #   #     # sc-max-each-post-bytes: 1000000   # [optional] Max bytes per POST range
+  #   #     # sc-min-posts-interval-ms: 30      # [optional] Min interval between POSTs range (ms)
+  #   #     # sc-max-buffered-posts: 30         # [optional] Server max out-of-order buffered POSTs
+  #   #     # sc-stream-up-server-secs: '20-80' # [optional] Server stream-up single-stream duration range (secs)
+  #   #     # server-max-header-bytes: 0        # [optional] Server max request header bytes
+  #   #     # h2-params:                        # [optional] HTTP/2 server tuning (durations in seconds)
+  #   #     #   max-concurrent-streams: 250     # Max concurrent streams
+  #   #     #   max-decoder-header-table-size: 4096 # HPACK decoder dynamic table size
+  #   #     #   max-encoder-header-table-size: 4096 # HPACK encoder dynamic table size
+  #   #     #   max-read-frame-size: 16384      # Max read frame size in bytes
+  #   #     #   max-receive-buffer-per-connection: 1048576 # Connection-level receive window
+  #   #     #   max-receive-buffer-per-stream: 262144 # Stream-level receive window
+  #   #     #   send-ping-timeout: 15           # Send PING timeout (secs)
+  #   #     #   ping-timeout: 15                # PING ACK wait timeout (secs)
+  #   #     #   write-byte-timeout: 0           # Compatibility field (parsed)
+  #   #     #   permit-prohibited-cipher-suites: false # Compatibility field (parsed)
   #   #     tls:                                # [optional] Server TLS (plaintext HTTP/1.1 + h2c when omitted; may sit behind a reverse proxy)
   #   #       alpn: [h2, http/1.1]              # ALPN list
   #   #       certs:                            # Server certificate list
@@ -682,12 +732,18 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #       ca-file: ./certs/ca.pem           # Optional custom CA file path
   #   # transport:                              # [variant] XHTTP transport (fields aligned with Xray xhttpSettings, kebab-case)
   #   #   type: xhttp                           # XHTTP transport
-  #   #   config:                               # XHTTP client parameters (See /en/docs/protocols/dirtls)
+  #   #   config:                               # XHTTP client parameters (also supports server headers/x-padding-*/session-id-*/seq-*/uplink-*/sc-* fields, see /en/docs/protocols/dirtls)
   #   #     host: xhttp.example.org             # Request Host (defaults to tls.server-name or server if omitted)
   #   #     path: /xhttp                        # Path prefix (default /)
   #   #     mode: auto                          # auto (default, same as packet-up) | packet-up | stream-up | stream-one
   #   #     # x-padding-bytes: '100-1000'       # [optional] Padding length range
-  #   #     # xmux: { max-concurrency: '16-32', h-max-request-times: '600-900' } # [optional] Connection multiplexing policy
+  #   #     # xmux:                             # [optional] Connection multiplexing policy (range fields accept int, 'from-to', or { from, to })
+  #   #     #   max-concurrency: '16-32'        # Max concurrent requests per connection
+  #   #     #   max-connections: 0              # Max underlying connections (0 derives from max-concurrency)
+  #   #     #   c-max-reuse-times: 0            # Max reuse count per connection
+  #   #     #   h-max-request-times: '600-900'  # Max requests per HTTP/2 connection
+  #   #     #   h-max-reusable-secs: '1800-3000' # Max reusable duration per HTTP/2 connection (secs)
+  #   #     #   h-keep-alive-period: 0          # H2 PING keepalive interval (secs; 0 uses Chrome default 45s, negative disables)
   #   #     # download-settings: { server: down.example.org, port: 443, config: { path: /xhttp, tls: { server-name: down.example.org } } } # [optional] Split upload/download paths
   #   #     tls:                                # [optional] Client TLS (plaintext HTTP/1.1 if omitted; HTTP/1.1 only when alpn is just http/1.1, otherwise HTTP/2)
   #   #       server-name: xhttp.example.org    # SNI hostname
@@ -785,10 +841,12 @@ dns:                                            # Built-in Fake-IP DNS service a
 groups:                                         # Policy group list (first entry is the default; nested references allowed; circular dependencies forbidden)
   - name: default                               # Group name (referenced by route rules or other groups)
     type: select                                # Group type: select (manual/API-switched group; persisted state stored in select.db)
+    switch-behavior: reset-conn                 # Existing connection handling on switch (alias switch-behaviour): reset-conn (default, close old) | keep-conn (keep old) | trans-conn (attempt smooth transfer)
     proxies: [DIRECT, REJECT]                   # Candidate outbounds or sub-groups (non-empty)
   # - name: pool                                # [optional] Pre-dial dialer group (for outbound dialer-proxy and switching chains via the /dialers API)
   #   type: dialer                              # Group type: dialer (name must not be GLOBAL)
   #   enable-hidden: true                       # Hide from the regular /proxies panel (dialer groups only, default true; false makes it public and persisted in select.db)
+  #   switch-behavior: reset-conn               # Existing connection handling on dialer switch: reset-conn (default) | keep-conn | trans-conn
   #   proxies: [upstream-socks, DIRECT]         # Candidate pre-dial outbound nodes
 
 route:                                          # Route rule list (first match from top to bottom wins; at least one entry)
