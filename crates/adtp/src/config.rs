@@ -870,6 +870,8 @@ pub struct CarrierOptions {
     pub tun_name: Option<String>,
     /// Dedicated TUN CIDR (`IP/prefix`, e.g. `100.127.250.1/30`) for `adtp-ftcp-tun` (auto-allocated if `None`).
     pub tun_ip: Option<TunIpCidr>,
+    /// Allow a server-side `adtp-ftcp-mimic` listener to also accept plain `adtp-udp` packets on the same port.
+    pub allow_udp_fallback: bool,
 }
 
 impl CarrierOptions {
@@ -883,6 +885,11 @@ impl CarrierOptions {
             if !self.ebpf_object.is_built_in() {
                 return Err(AdtpError::InvalidConfig(
                     "ebpf-object is only valid on adtp-ftcp-mimic transport".into(),
+                ));
+            }
+            if self.allow_udp_fallback {
+                return Err(AdtpError::InvalidConfig(
+                    "allow-udp-fallback is only valid on adtp-ftcp-mimic transport".into(),
                 ));
             }
         } else if let Some(ref iface) = self.ebpf_iface
@@ -998,6 +1005,7 @@ impl ClientConfig {
             ebpf_object: self.ebpf_object.clone(),
             tun_name: self.tun_name.clone(),
             tun_ip: self.tun_ip,
+            allow_udp_fallback: false,
         }
     }
 
@@ -1092,6 +1100,8 @@ pub struct ServerConfig {
     pub ebpf_object: EbpfObject,
     pub tun_name: Option<String>,
     pub tun_ip: Option<TunIpCidr>,
+    /// Accept plain `adtp-udp` packets alongside `adtp-ftcp-mimic` on the same UDP port.
+    pub allow_udp_fallback: bool,
     pub allow_zero_rtt: bool,
     pub replay_window_ms: u64,
     pub replay_cache_capacity: usize,
@@ -1126,6 +1136,7 @@ impl Default for ServerConfig {
             ebpf_object: EbpfObject::BuiltIn,
             tun_name: None,
             tun_ip: None,
+            allow_udp_fallback: false,
             allow_zero_rtt: true,
             replay_window_ms: 30_000,
             replay_cache_capacity: 65_536,
@@ -1155,6 +1166,7 @@ impl ServerConfig {
             ebpf_object: self.ebpf_object.clone(),
             tun_name: self.tun_name.clone(),
             tun_ip: self.tun_ip,
+            allow_udp_fallback: self.allow_udp_fallback,
         }
     }
 
@@ -1387,6 +1399,17 @@ mod tests {
         assert!(wrong_scope.validate().is_err());
         wrong_scope.carrier = CarrierKind::FtcpTun;
         assert!(wrong_scope.validate().is_ok());
+
+        let mut bad_fallback = ServerConfig {
+            carrier: CarrierKind::Udp,
+            allow_udp_fallback: true,
+            ..Default::default()
+        };
+        assert!(bad_fallback.validate().is_err());
+        bad_fallback.carrier = CarrierKind::FtcpTun;
+        assert!(bad_fallback.validate().is_err());
+        bad_fallback.carrier = CarrierKind::FtcpMimic;
+        assert!(bad_fallback.validate().is_ok());
     }
 
     #[test]

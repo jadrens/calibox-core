@@ -51,7 +51,8 @@ api:
 | --- | --- | --- |
 | `GET` | `/` | `{"hello":"clash"}` |
 | `GET` | `/version` | `{"version":"calibox-core <pkg>","premium":false,"meta":true}` |
-| `GET` / `PATCH` / `PUT` | `/configs` | 读取脱敏配置 / 原子热改运行时项 / 重载 YAML |
+| `GET` | `/warnings` | 权限降级结构化告警列表（`warnings`）与探测能力（`capabilities`） |
+| `GET` / `PATCH` / `PUT` | `/configs` | 读取脱敏配置（含 `on-unprivileged`、`warnings-count`）/ 原子热改运行时项 / 重载 YAML |
 | `GET` / `DELETE` | `/configs/overrides` | 查看或清空 `config.db` 覆盖项（单项：`DELETE /configs/overrides/{key}`） |
 
 ### 策略组、节点与拨号链

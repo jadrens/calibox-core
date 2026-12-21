@@ -793,6 +793,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "libc",
+ "serde",
  "socket2",
  "tokio",
  "tokio-util",

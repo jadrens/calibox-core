@@ -48,7 +48,7 @@ pub async fn bind_carrier_with_context(
             tun::TunCarrier::bind_with_role(bind_addr, is_server, peer_hint, opts).await?,
         )),
         CarrierKind::FtcpMimic => Ok(Arc::new(
-            mimic::MimicCarrier::bind(bind_addr, peer_hint, opts).await?,
+            mimic::MimicCarrier::bind_with_role(bind_addr, is_server, peer_hint, opts).await?,
         )),
     }
 }

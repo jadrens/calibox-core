@@ -16,7 +16,7 @@
 //!   and prefixes inner ADTP packets with `[u16 be_len]` to survive GRO segment coalescing without
 //!   head-of-line blocking.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 #[cfg(target_os = "linux")]
@@ -159,6 +159,10 @@ pub struct MimicCarrier {
     #[cfg(target_os = "linux")]
     peers: Mutex<HashMap<SocketAddr, MimicPeerEntry>>,
     #[cfg(target_os = "linux")]
+    allow_udp_fallback: bool,
+    #[cfg(target_os = "linux")]
+    raw_udp_peers: Mutex<HashSet<SocketAddr>>,
+    #[cfg(target_os = "linux")]
     ready_rx: Mutex<VecDeque<(Bytes, SocketAddr)>>,
     #[cfg(target_os = "linux")]
     rx_scratch: tokio::sync::Mutex<Vec<u8>>,
@@ -190,6 +194,15 @@ impl MimicCarrier {
 
     pub async fn bind(
         bind_addr: SocketAddr,
+        peer_hint: Option<SocketAddr>,
+        opts: &CarrierOptions,
+    ) -> Result<Self> {
+        Self::bind_with_role(bind_addr, false, peer_hint, opts).await
+    }
+
+    pub async fn bind_with_role(
+        bind_addr: SocketAddr,
+        is_server: bool,
         peer_hint: Option<SocketAddr>,
         opts: &CarrierOptions,
     ) -> Result<Self> {
@@ -245,6 +258,8 @@ impl MimicCarrier {
                 iface,
                 iface_mtu,
                 peers: Mutex::new(HashMap::new()),
+                allow_udp_fallback: is_server && opts.allow_udp_fallback,
+                raw_udp_peers: Mutex::new(HashSet::new()),
                 ready_rx: Mutex::new(VecDeque::with_capacity(64)),
                 rx_scratch: tokio::sync::Mutex::new(vec![0u8; 65_536]),
                 _attachment: attachment,
@@ -252,7 +267,7 @@ impl MimicCarrier {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (bind_addr, peer_hint, opts);
+            let _ = (bind_addr, is_server, peer_hint, opts);
             Err(AdtpError::Unsupported(
                 "mimic eBPF backend is only supported on Linux".into(),
             ))
@@ -865,6 +880,10 @@ impl PacketCarrier for MimicCarrier {
                         "invalid mimic inner packet length",
                     ));
                 }
+                if self.allow_udp_fallback && self.raw_udp_peers.lock().unwrap().contains(&dst) {
+                    self.socket.send_to(packet, dst).await?;
+                    return Ok(());
+                }
                 let action: io::Result<Option<Vec<u8>>> = {
                     let mut peers = self.peers.lock().unwrap();
                     let entry = peers.entry(dst).or_insert_with(MimicPeerEntry::new_client);
@@ -956,6 +975,20 @@ impl PacketCarrier for MimicCarrier {
 
                     let (n, src) = self.socket.recv_from(&mut rx_guard).await?;
                     if n < 12 || &rx_guard[0..2] != b"MM" {
+                        if self.allow_udp_fallback && n > 0 {
+                            {
+                                let mut raw = self.raw_udp_peers.lock().unwrap();
+                                if raw.len() >= MAX_FAKETCP_PEERS && !raw.contains(&src) {
+                                    if let Some(evict) = raw.iter().next().copied() {
+                                        raw.remove(&evict);
+                                    }
+                                }
+                                raw.insert(src);
+                            }
+                            let copy_len = n.min(buf.len());
+                            buf[..copy_len].copy_from_slice(&rx_guard[..copy_len]);
+                            return Ok((copy_len, src));
+                        }
                         continue;
                     }
                     let doff_bytes = (rx_guard[2] as usize).max(20);
@@ -997,6 +1030,9 @@ impl PacketCarrier for MimicCarrier {
                                 existing.state.last_activity = Instant::now();
                                 (existing.state.syn_isn, existing.state.peer_max_seq_end)
                             } else {
+                                if self.allow_udp_fallback {
+                                    self.raw_udp_peers.lock().unwrap().remove(&src);
+                                }
                                 let entry = MimicPeerEntry::new_server_from_syn(seq);
                                 let pair = (entry.state.syn_isn, entry.state.peer_max_seq_end);
                                 peers.insert(src, entry);

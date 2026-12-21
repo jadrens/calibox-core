@@ -1,4 +1,5 @@
 mod perf;
+mod privilege;
 mod users;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -11,6 +12,11 @@ use std::{
 pub use perf::{
     DomainMatcherMode, IpMatcherMode, PerfConfig, PerfProfile, ResolvedDomainMatcher,
     ResolvedIpMatcher, ResolvedPerf, ResolvedSimd, SimdMode, cpu_supports_simd,
+};
+pub use privilege::{
+    AdtpFtcpAction, AdtpFtcpPolicy, IcmpPrivilegePolicy, OnUnprivilegedConfig, PortConflictPolicy,
+    PortFormula, PrivilegedPortPolicy, ResolvedOnUnprivileged, SocketBindPrivilegePolicy,
+    TcpCcPrivilegePolicy, TproxyPrivilegePolicy, TunPrivilegePolicy, UnprivilegedDefault,
 };
 pub use users::User;
 
@@ -347,6 +353,8 @@ fn validate_interface_name(name: &str) -> Result<()> {
 pub struct Node {
     #[serde(skip)]
     pub accounts: Vec<Option<std::sync::Arc<str>>>,
+    #[serde(skip)]
+    pub disabled_reason: Option<String>,
     pub name: String,
     #[serde(rename = "type")]
     pub kind: String,
@@ -412,6 +420,83 @@ impl Node {
     pub fn uses_external_sip003_transport(&self) -> bool {
         matches!(self.kind.as_str(), "ss" | "ss2022")
             && self.transport_type() == Some("tcp-plug-sip003")
+    }
+
+    pub fn set_transport_adtp_udp(&mut self) -> bool {
+        let Some(Value::Object(transport)) = self.options.get_mut("transport") else {
+            return false;
+        };
+        transport.insert("type".into(), Value::String("adtp-udp".into()));
+        if let Some(Value::Object(cfg)) = transport.get_mut("config") {
+            for key in [
+                "ebpf-iface",
+                "ebpf-object",
+                "tun-name",
+                "tun-ip",
+                "allow-udp-fallback",
+            ] {
+                cfg.remove(key);
+            }
+        }
+        true
+    }
+
+    pub fn set_transport_tcp(&mut self) -> bool {
+        if self.adtp_transport_type().is_none() {
+            return false;
+        }
+        self.options
+            .insert("transport".into(), serde_json::json!({ "type": "tcp" }));
+        true
+    }
+
+    pub fn server_port(&self) -> Option<u16> {
+        self.options
+            .get("port")
+            .and_then(Value::as_u64)
+            .and_then(|p| u16::try_from(p).ok())
+    }
+
+    pub fn set_server_port(&mut self, port: u16) -> bool {
+        if !self.options.contains_key("port") {
+            return false;
+        }
+        self.options.insert("port".into(), Value::from(port));
+        true
+    }
+
+    pub fn adtp_server_addr(&self) -> Option<SocketAddr> {
+        self.options
+            .get("transport")
+            .and_then(Value::as_object)
+            .and_then(|t| t.get("config"))
+            .and_then(Value::as_object)
+            .and_then(|c| c.get("server-addr"))
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<SocketAddr>().ok())
+    }
+
+    pub fn set_adtp_server_addr_port(&mut self, port: u16) -> Option<(SocketAddr, SocketAddr)> {
+        let cfg = self
+            .options
+            .get_mut("transport")
+            .and_then(Value::as_object_mut)
+            .and_then(|t| t.get_mut("config"))
+            .and_then(Value::as_object_mut)?;
+        let raw = cfg.get("server-addr")?.as_str()?;
+        let old = raw.parse::<SocketAddr>().ok()?;
+        let mut new = old;
+        new.set_port(port);
+        cfg.insert("server-addr".into(), Value::String(new.to_string()));
+        Some((old, new))
+    }
+
+    pub fn mark_disabled(&mut self, reason: String) {
+        self.disabled_reason = Some(reason);
+    }
+
+    pub fn disabled_reason(&self) -> Option<&str> {
+        self.disabled_reason.as_deref()
     }
 
     pub fn decode<T: DeserializeOwned>(&self) -> Result<T> {
@@ -501,6 +586,8 @@ pub struct CoreConfig {
     pub save_test_history: bool,
     #[serde(rename = "enable-unified-delay")]
     pub unified_delay: bool,
+    #[serde(default)]
+    pub on_unprivileged: OnUnprivilegedConfig,
     pub updates: Updates,
 }
 

@@ -50,7 +50,8 @@ pub(super) fn configs(mut value: Value) -> Result<Value, ControlError> {
         | "routing-mark"
         | "keep-alive-interval"
         | "keep-alive-idle"
-        | "persisted-overrides-count" => value.is_number(),
+        | "persisted-overrides-count"
+        | "warnings-count" => value.is_number(),
         "allow-lan"
         | "ipv6"
         | "sniffing"
@@ -162,6 +163,7 @@ pub(super) fn configs(mut value: Value) -> Result<Value, ControlError> {
             perf.retain(|_, value| value.is_string() || value.is_boolean() || value.is_number());
             true
         }
+        "on-unprivileged" => value.is_object(),
         _ => false,
     });
     Ok(value)

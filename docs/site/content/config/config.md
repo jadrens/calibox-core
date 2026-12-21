@@ -14,6 +14,18 @@ config:
   enable-persist-runtime-config: false
   enable-save-test-history: false
   enable-unified-delay: false
+  on-unprivileged:
+    default: error
+    privileged-port: "x + 10000"
+    adtp-ftcp-mimic:
+      action: fallback-udp
+      port: "x + 1000"
+    adtp-ftcp-tun: fallback-tcp
+    tun: disable
+    tproxy: skip
+    socket-bind: ignore
+    icmp: local
+    tcp-cc: kernel-default
   updates:
     enable-auto: true
     interval: 24h
@@ -58,9 +70,69 @@ config:
 
 默认 `false`。测速是否剔除建连与握手耗时、仅计单次 HTTP 往返 RTT。
 
+**`on-unprivileged`**: `string` | [OnUnprivilegedObject](#onunprivilegedobject)
+
+默认 `error`。无对应 Linux Capabilities 或 `/dev/net/tun` 权限（如 Android 非 root 或普通用户）时的统一回落策略；支持简写 `error`（直接报错拒绝启动）| `degrade`（启用内置安全降级并输出结构化告警）或完整对象块。
+
 **`updates`**: [UpdatesObject](#updatesobject)
 
 可选。内核、Geo 数据库与 Web 面板在线更新配置。
+
+## OnUnprivilegedObject
+
+```yaml
+config:
+  on-unprivileged:
+    default: error
+    privileged-port:
+      overrides: { 53: 1053, 80: 8080, 443: 8443 }
+      formula: "x < 100 ? x + 10000 : x + 1000"
+      on-conflict: error
+    adtp-ftcp: fallback-udp
+    adtp-ftcp-mimic:
+      action: fallback-udp
+      port: "x + 1000"
+    adtp-ftcp-tun: fallback-tcp
+    tun: disable
+    tproxy: skip
+    socket-bind: ignore
+    icmp: local
+    tcp-cc: kernel-default
+```
+
+**`default`**: `string`
+
+默认 `error`。子项未显式配置时的默认行为：`error` | `degrade`。
+
+**`privileged-port`**: `string` | `object`
+
+控制监听端口 `< 1024`（`api`、`dns`、`inbounds`）缺少 `CAP_NET_BIND_SERVICE` 时的行为。可选 `error` | `skip` | 公式字符串（如 `"x + 10000"`）| `{ overrides, formula, on-conflict }`。公式为零依赖整数表达式，支持变量 `x`（别名 `port`）、`+ - * / %`、括号及三元比较（`< <= > >= == != ? :`）；映射结果必须落在 `1024..=65535`。`on-conflict` 可选 `error`（默认）| `skip`。
+
+**`adtp-ftcp` / `adtp-ftcp-mimic` / `adtp-ftcp-tun`**: `string` | `object`
+
+控制 ADTP Fake-TCP 缺少 `CAP_BPF` / `CAP_NET_ADMIN` / `/dev/net/tun`（或非 Linux 平台）时的行为。`adtp-ftcp` 作为二者共同默认值。支持 `error` | `fallback-udp`（别名 `adtp-udp` / `udp`）| `fallback-tcp`（别名 `tcp`）| `disable`，或 `{ action, port }`（`port` 为可选回落端口公式，结果需在 `1..=65535`）。
+
+**`tun`**: `string`
+
+可选 `error` | `strip-route`（继承 `VpnService` `tun_fd` 时剥离内核自动路由项）| `disable`（无 `tun_fd` 时关闭 TUN 启动）。
+
+**`tproxy`**: `string`
+
+可选 `error` | `skip`（跳过需要 `CAP_NET_ADMIN` 的 `tproxy` 入站）。
+
+**`socket-bind`**: `string`
+
+可选 `error` | `ignore`（忽略缺少 `CAP_NET_RAW`/`CAP_NET_ADMIN` 时的 `interface-name` 与 `routing-mark`）。
+
+**`icmp`**: `string`
+
+可选 `error` | `local`（栈内模拟 Echo 回包）| `blackhole`。
+
+**`tcp-cc`**: `string`
+
+可选 `error` | `kernel-default`（预留给 eBPF TCP 拥塞控制）。
+
+> 提示：每次触发降级都会生成结构化 `RuntimeWarning`，启动/`--check` 时打印至 stderr、写入 `tracing::warn!`（`/logs` 可见），并可通过 `GET /warnings` 查询（`GET /configs` 同步透出 `on-unprivileged` 与 `warnings-count`）。
 
 ## UpdatesObject
 

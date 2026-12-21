@@ -192,6 +192,9 @@ pub struct Engine {
     pipeline: Arc<crate::pipeline::CompiledPipeline>,
     sniffer: Arc<calibox_sniffer::Sniffer>,
     mitm: Option<Arc<calibox_mitm::MitmRuntime>>,
+    disabled_nodes: HashSet<String>,
+    capabilities: calibox_transport::privilege::Capabilities,
+    warnings: Vec<calibox_transport::privilege::RuntimeWarning>,
 }
 impl Engine {
     pub fn build(
@@ -404,6 +407,9 @@ impl Engine {
                     if let Some(dialer_proxy) = &node.dialer_proxy {
                         entry["dialer-proxy"] = json!(dialer_proxy);
                     }
+                    if node.disabled_reason().is_some() {
+                        entry["alive"] = json!(false);
+                    }
                     public_nodes[&node.name] = entry;
                 }
             }
@@ -431,6 +437,7 @@ impl Engine {
                 "proxy-ns": cfg.dns.proxy_ns,
                 "update-ns": cfg.dns.update_ns,
             },
+            "on-unprivileged": cfg.config.on_unprivileged.resolve(),
             "tun": {"enable": cfg.proxy.tun.is_some()}
         });
         if let Some(tun) = &cfg.proxy.tun {
@@ -715,11 +722,27 @@ impl Engine {
             pipeline,
             sniffer,
             mitm,
+            disabled_nodes: cfg
+                .outbounds
+                .iter()
+                .filter(|n| n.disabled_reason().is_some())
+                .map(|n| n.name.clone())
+                .collect(),
+            capabilities: calibox_transport::privilege::Capabilities::all(),
+            warnings: Vec::new(),
         };
         if engine.perf.allocator_trim {
             crate::mem::trim_heap();
         }
         Ok(engine)
+    }
+    pub(crate) fn set_privilege_report(
+        &mut self,
+        capabilities: calibox_transport::privilege::Capabilities,
+        warnings: Vec<calibox_transport::privilege::RuntimeWarning>,
+    ) {
+        self.capabilities = capabilities;
+        self.warnings = warnings;
     }
     pub(crate) fn log_level(&self) -> LogLevel {
         self.routing.load().log_level
@@ -3046,12 +3069,19 @@ impl Control for Engine {
         config["persist-runtime-config"] =
             json!(self.persist_runtime_enabled.load(Ordering::Acquire));
         config["persisted-overrides-count"] = json!(self.persisted_overrides_count());
+        config["warnings-count"] = json!(self.warnings.len());
         match self.tun_enable_override.load(Ordering::Acquire) {
             1 => config["tun"]["enable"] = json!(false),
             2 => config["tun"]["enable"] = json!(true),
             _ => {}
         }
         config
+    }
+    fn warnings(&self) -> Value {
+        json!({
+            "warnings": self.warnings,
+            "capabilities": self.capabilities,
+        })
     }
     fn config_overrides(&self) -> Result<Value, ControlError> {
         let _persist = self.config_persist_lock.lock();
@@ -3286,7 +3316,9 @@ impl Control for Engine {
         }
         for (name, proxy) in result.as_object_mut().unwrap() {
             let history = self.history.get(name);
-            if let Some(last) = history.as_array().and_then(|list| list.last()) {
+            if self.disabled_nodes.contains(name) {
+                proxy["alive"] = json!(false);
+            } else if let Some(last) = history.as_array().and_then(|list| list.last()) {
                 proxy["alive"] = json!(last["delay"] != 0);
             }
             proxy["history"] = history;

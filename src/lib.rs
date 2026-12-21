@@ -10,6 +10,7 @@ mod fullcone;
 mod mem;
 mod pipeline;
 mod platform;
+mod privilege;
 mod reload;
 mod sniff;
 mod state;
@@ -171,6 +172,7 @@ pub async fn run_cli_with_exec(
     } else {
         if let Some(tun) = &cfg.proxy.tun
             && (tun.options.auto_route || tun.options.auto_redirect)
+            && calibox_transport::privilege::Capabilities::detect(false).net_admin
         {
             calibox_transport::net::set_routing_mark(tun.options.routing_mark)?;
         }
@@ -386,7 +388,7 @@ struct Services {
 }
 
 impl Runtime {
-    fn prepare(self: &Arc<Self>, cfg: Config, check: bool) -> Result<Services> {
+    fn prepare(self: &Arc<Self>, mut cfg: Config, check: bool) -> Result<Services> {
         ensure!(
             cfg.config.updates.same_sources(&self.updates),
             "update sources are fixed at startup"
@@ -403,6 +405,24 @@ impl Runtime {
                 .tun
                 .as_ref()
                 .is_some_and(|t| t.options.file_descriptor.is_some());
+        let caps = calibox_transport::privilege::Capabilities::detect(inherited_tun_mode);
+        let warnings = privilege::apply_unprivileged_policy(&mut cfg, &caps)?;
+        for w in &warnings {
+            tracing::warn!(
+                code = %w.code,
+                feature = %w.feature,
+                target = %w.target,
+                action = %w.action,
+                "{}",
+                w.message
+            );
+        }
+        if check && !warnings.is_empty() {
+            eprintln!("Warnings ({} privilege degradation(s)):", warnings.len());
+            for w in &warnings {
+                eprintln!("  [WARN {}] {}: {}", w.code, w.target, w.message);
+            }
+        }
         if inherited_tun_mode {
             let tun = cfg
                 .proxy
@@ -436,6 +456,7 @@ impl Runtime {
         resolve_runtime_paths(&cfg)?;
         let previous = self.current.read().upgrade();
         let mut engine = Engine::build(&cfg, self.os.clone(), check, previous.as_deref())?;
+        engine.set_privilege_report(caps, warnings);
         if cfg.proxy.tun.is_none() {
             let tmpl_guard = self.tun_template.read();
             let patch_guard = self.tun_patch.read();

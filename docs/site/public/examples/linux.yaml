@@ -40,6 +40,17 @@ config:                                         # 内核全局运行参数
   enable-persist-runtime-config: false          # 是否将 PATCH /configs 修改的运行态参数持久化到 config.db（默认 false）
   enable-save-test-history: false               # 是否将节点与策略组测速记录持久化到 history.db（每目标最多 10 条，默认 false）
   enable-unified-delay: false                   # 测速是否剔除建连与握手耗时、仅计单次 HTTP 往返 RTT（默认 false）
+  # on-unprivileged: error                      # [可选] 无特权时的统一回落策略：error（默认直接报错）| degrade | 对象块
+  # on-unprivileged:
+  #   default: error                            # 未指定子项时的默认行为（error | degrade）
+  #   privileged-port: "x + 10000"              # 特权端口（< 1024）：error | skip | 公式（支持 x/port、四则运算与三元）| { overrides, formula, on-conflict }
+  #   adtp-ftcp-mimic: { action: fallback-udp, port: "x + 1000" } # error | fallback-udp | fallback-tcp | disable（可选 port 公式）
+  #   adtp-ftcp-tun: fallback-tcp               # error | fallback-udp | fallback-tcp | disable
+  #   tun: disable                              # error | strip-route | disable
+  #   tproxy: skip                              # error | skip
+  #   socket-bind: ignore                       # error | ignore
+  #   icmp: local                               # error | local | blackhole
+  #   tcp-cc: kernel-default                    # error | kernel-default
   # updates:                                    # [可选] 在线更新源与后台自动更新配置（geoip 与 geosite 须成对配置）
   #   enable-auto: true                         # 是否开启后台定时自动更新（默认 false；缺失目标文件或距上次修改超期时启动后立即更新）
   #   interval: 24h                             # 全局默认自动更新间隔（正整数秒如 86400 或带 s/m/h/d/w 单位时长如 '30m'/'6h'/'24h'/'7d'，1s..=365d，默认 24h）

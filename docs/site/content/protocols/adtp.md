@@ -68,6 +68,8 @@ ADTP（Adaptive Datagram Transport Protocol，`calibox-adtp`）是一种面向�
 
 用户态 UDP 套接字开启 `SO_NO_CHECK`（IPv6 为 `UDP_NO_CHECK6_TX`/`RX`），在载荷前写入 12B 控制头（`"MMC"` + `flags` + `seq` + `ack_seq`）。因 `8B udphdr + 12B mimic_hdr == 20B tcphdr`，`tc/egress` 与 `xdp`/`tc/ingress` 无需调用 `bpf_skb_adjust_room` 即可原地完成 UDP ↔ Fake-TCP 转换。Linux 下强制 `IP_PMTUDISC_PROBE`（`DF=1`）防止 IP 分片绕过 XDP。
 
+服务端可选配置 `transport.config.allow-udp-fallback: true`（默认 `false`），允许同一 UDP 端口兼收并直回原生 `adtp-udp` 报文；客户端无特权时可通过 [`config.on-unprivileged`](/docs/config/config/#onunprivilegedobject) 选择 `error`、`fallback-udp`、`fallback-tcp` 或 `disable`（均支持可选回落端口公式）。
+
 ### `adtp-ftcp-tun` 隔离 NAT
 
 通过 `tun-rs` 创建专属 `/30` 点对点网卡（默认 `100.127.x.1/30`），主机 `.1` 绑给内核 TUN，相邻 `.2` 专供用户态 Fake-TCP 栈。纯 Rust `NETLINK_NETFILTER` 下发服务端 `DNAT` 或客户端 `MASQUERADE`（缺失模块自动回退 `SNAT`），并开启 `nf_conntrack_tcp_be_liberal = 1` 防止高乱序包被判 `INVALID`。

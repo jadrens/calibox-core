@@ -30,6 +30,10 @@ use tower_http::cors::{Any, CorsLayer};
 pub trait Control: Send + Sync {
     /// 可公开的配置对象，排除密钥、认证信息等敏感字段。
     fn configs(&self) -> Value;
+    /// 运行时权限降级与结构化告警快照。
+    fn warnings(&self) -> Value {
+        json!({ "warnings": [] })
+    }
     fn users(&self) -> Value {
         json!({})
     }
@@ -590,6 +594,10 @@ async fn configs(State(app): State<App>) -> Result<Json<Value>, ControlError> {
     snapshot::configs(app.control.configs()).map(Json)
 }
 
+async fn warnings(State(app): State<App>) -> Json<Value> {
+    Json(app.control.warnings())
+}
+
 async fn config_overrides(State(app): State<App>) -> Result<Json<Value>, ControlError> {
     let raw = tokio::task::spawn_blocking(move || app.control.config_overrides())
         .await
@@ -885,6 +893,7 @@ pub async fn serve_with_ui(
     let routes = Router::new()
         .route("/", get(|| async { Json(json!({"hello": "clash"})) }))
         .route("/version", get(version))
+        .route("/warnings", get(warnings))
         .route("/configs", get(configs).patch(patch_configs).put(manage))
         .route(
             "/configs/overrides",

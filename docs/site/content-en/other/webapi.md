@@ -49,7 +49,8 @@ Default `true`. Redacts credentials and private keys from log streams.
 | --- | --- | --- |
 | `GET` | `/` | `{"hello":"clash"}` |
 | `GET` | `/version` | `{"version":"calibox-core <pkg>","premium":false,"meta":true}` |
-| `GET` / `PATCH` / `PUT` | `/configs` | Read redacted config / patch runtime keys / reload YAML |
+| `GET` | `/warnings` | Structured privilege-degradation `warnings` and detected `capabilities` |
+| `GET` / `PATCH` / `PUT` | `/configs` | Read redacted config (incl. `on-unprivileged`, `warnings-count`) / patch runtime keys / reload YAML |
 | `GET` / `DELETE` | `/configs/overrides` | List or clear `config.db` overrides (`DELETE /configs/overrides/{key}`) |
 | `GET` / `PUT` | `/proxies`, `/proxies/{name}` | Inspect nodes/groups or switch `select` member |
 | `GET` | `/proxies/{name}/delay`, `/group/{name}/delay` | Latency test (`url` required, `timeout` default `5000`) |

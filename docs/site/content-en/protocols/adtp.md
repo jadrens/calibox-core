@@ -52,6 +52,7 @@ Fake-TCP data packets lock `Data Offset = 5` (20B, **no TCP Timestamp**) and pre
 - **FEC mode (`cid & 1 == 0`)**: driven by `UtilityOptimizer(x, y, dial)` with GF(2⁸) RLC/RS/XOR coding, `FEC_ACK` (separating physical vs FEC-recovered ranges), low-rate ARQ for streams, and no retransmission for `DATAGRAM`. Converges to `~0%` redundancy on sustained clean links even at `dial: -100`.
 - **Retransmit mode (`cid & 1 == 1`)**: zero FEC allocation, `RETX_ACK` + RACK-TLP, with `bbr3`, `copa`, `brutal-guarded`, or `brutal`.
 - **In-place eBPF rewrite (`adtp-ftcp-mimic`)**: `8B udphdr + 12B mimic_hdr == 20B tcphdr` avoids `bpf_skb_adjust_room`. Forces `SO_NO_CHECK` and `IP_PMTUDISC_PROBE` (`DF=1`).
+- **Unprivileged fallback**: servers may set `transport.config.allow-udp-fallback: true` (default `false`) to also accept and reply to raw `adtp-udp` packets on the same port; unprivileged clients configure `error`, `fallback-udp`, `fallback-tcp`, or `disable` (with optional port formula) via [`config.on-unprivileged`](/docs/config/config/#onunprivilegedobject).
 - **Isolated TUN NAT (`adtp-ftcp-tun`)**: creates `/30` TUN (`100.127.x.1/30`; `.1` kernel, `.2` userspace Fake-TCP) and applies Netlink `DNAT`/`MASQUERADE` with `nf_conntrack_tcp_be_liberal = 1`.
 
 > Tip: `fec.recovery`, `fec.overhead-price-milli`, and `fec.exogenous-delay-filter` exist only on branch `feat/adtp-recovery-v2` and are rejected by `main`.

@@ -47,6 +47,22 @@ pub(crate) fn selectors(cfg: &Config) -> Result<Vec<Group>> {
 
 static NEXT_ENTRY_ID: AtomicU64 = AtomicU64::new(1);
 
+struct DisabledHandler {
+    name: String,
+    reason: String,
+}
+
+#[async_trait::async_trait]
+impl Handler for DisabledHandler {
+    async fn connect(&self, _flow: Flow) -> Result<Stream> {
+        anyhow::bail!("outbound '{}' disabled (unprivileged): {}", self.name, self.reason)
+    }
+
+    async fn associate(&self, _flow: Flow) -> Result<Option<Association>> {
+        anyhow::bail!("outbound '{}' disabled (unprivileged): {}", self.name, self.reason)
+    }
+}
+
 struct Entry {
     id: u64,
     handler: Arc<dyn Handler>,
@@ -485,13 +501,20 @@ impl Dialers {
                             calibox_transport::Dialer::new(self.direct_handlers[name].clone())
                         })
                     });
-                let handler = calibox_outbound::build_with_perf(
-                    node,
-                    dialer,
-                    self.resolver.clone(),
-                    self.perf,
-                )
-                .with_context(|| format!("building outbound {current}"))?;
+                let handler: Arc<dyn Handler> = if let Some(reason) = node.disabled_reason() {
+                    Arc::new(DisabledHandler {
+                        name: current.to_owned(),
+                        reason: reason.to_owned(),
+                    })
+                } else {
+                    calibox_outbound::build_with_perf(
+                        node,
+                        dialer,
+                        self.resolver.clone(),
+                        self.perf,
+                    )
+                    .with_context(|| format!("building outbound {current}"))?
+                };
                 entries.insert(
                     current.into(),
                     Arc::new(Entry {

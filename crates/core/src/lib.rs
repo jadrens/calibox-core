@@ -2,6 +2,7 @@ mod dialer;
 pub use dialer::Dialer;
 pub mod icmp;
 pub mod net;
+pub mod privilege;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod splice;
 pub mod udp;

@@ -1919,6 +1919,9 @@ fn adapt_native(root: &Map<String, Value>, opts: &PrepareOptions) -> Result<Map<
     if opts.defaults {
         insert_missing(config, "data-dir", json!("."));
         insert_missing(config, "mode", json!("rule"));
+        if opts.vpn {
+            insert_missing(config, "on-unprivileged", json!("degrade"));
+        }
     }
 
     if opts.defaults {
