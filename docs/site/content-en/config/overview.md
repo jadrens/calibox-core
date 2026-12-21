@@ -128,6 +128,32 @@ Mirrors `examples/linux.yaml` and includes all 14 top-level blocks and optional 
 #   dynamic-scaling: false                      # Enable dynamic cache scaling for route and DNS caches (default true only for dynamic profile)
 #   dynamic-shrink-idle-secs: 120               # Idle threshold in seconds before dynamic shrink (15..=3600, default 120)
 #   dynamic-tick-secs: 30                       # Dynamic shrink check interval in seconds (5..=600, default 30)
+#   worker-threads: 0                           # Tokio worker thread count (0..=256, 0 = auto by CPU cores; startup only, follows profile)
+#   max-blocking-threads: 32                    # Tokio blocking pool thread cap (1..=512; startup only, follows profile)
+#   thread-stack-kb: 4096                       # Tokio worker thread stack size (KiB, 256..=16384; startup only, follows profile)
+#   tokio-event-interval: 61                    # Tokio I/O & timer driver poll interval ticks (1..=1024; startup only, follows profile)
+#   tokio-global-queue-interval: 31             # Tokio global queue poll interval ticks (1..=1024; startup only, follows profile)
+#   tcp-splice: true                            # Enable Linux TCP-to-TCP splice(2) zero-copy (false forces userspace relay, default true)
+#   tcp-nodelay: true                           # Set TCP_NODELAY on TCP sockets (default true)
+#   tcp-listen-backlog: 1024                    # TCP listener listen(2) backlog (16..=65535; follows profile)
+#   tcp-keepalive-secs: 0                       # TCP keepalive idle probe interval (seconds, 0..=7200, 0 disables; follows profile)
+#   tcp-recv-buffer-kb: 0                       # TCP SO_RCVBUF override (KiB, 0 or 4..=16384, 0 = kernel autotune)
+#   tcp-send-buffer-kb: 0                       # TCP SO_SNDBUF override (KiB, 0 or 4..=16384, 0 = kernel autotune)
+#   udp-recv-buffer-kb: 512                     # UDP SO_RCVBUF override (KiB, 0 or 16..=32768, 0 = kernel default; follows profile)
+#   udp-send-buffer-kb: 512                     # UDP SO_SNDBUF override (KiB, 0 or 16..=32768, 0 = kernel default; follows profile)
+#   udp-session-idle-secs: 60                   # UDP session idle timeout (seconds, 5..=3600; follows profile)
+#   udp-channel-capacity: 64                    # Per-UDP-session packet channel capacity (8..=4096; follows profile)
+#   fullcone-max-bindings: 2048                 # FullCone NAT cached port binding cap (0..=65536, 0 disables caching; follows profile)
+#   dns-max-concurrent: 1024                    # Max concurrent DNS queries (16..=65536; follows profile)
+#   probe-concurrency: 16                       # Max concurrent outbound health/latency probes (1..=256; follows profile)
+#   tun-icmp-concurrency: 256                   # Max concurrent TUN ICMP echo tasks (4..=4096; follows profile)
+#   icmp-mux-pool-size: 8                       # Warm ICMP mux tunnel cache cap per outbound (0..=128, 0 disables; follows profile)
+#   icmp-mux-idle-secs: 30                      # Warm ICMP mux tunnel idle TTL (seconds, 5..=600; follows profile)
+#   adtp-conn-window-kb: 4096                   # Default ADTP connection-level receive window (KiB, 64..=65536; overridable per node, follows profile)
+#   adtp-stream-window-kb: 1024                 # Default ADTP per-stream receive window (KiB, 16..=65536, <= conn-window; follows profile)
+#   adtp-fec-max-window: 32                     # Default ADTP FEC data shard window cap (1..=64; follows profile)
+#   adtp-replay-window: 2048                    # Default ADTP anti-replay sliding window (packets, 64..=65536; follows profile)
+#   adtp-slab-pool-kb: 2048                     # Default ADTP slab buffer pool budget (KiB, 0..=65536, 0 disables; follows profile)
 
 config:                                         # Global core runtime parameters
   data-dir: .                                   # Directory for Geo data, RULE-SET, Lua scripts and runtime databases (select.db/config.db/history.db/stat.db/route.db); resolved relative to this file (default .)
@@ -137,6 +163,17 @@ config:                                         # Global core runtime parameters
   enable-persist-runtime-config: false          # Persist runtime parameters changed via PATCH /configs to config.db (default false)
   enable-save-test-history: false               # Persist node and group latency test history to history.db (max 10 entries per target, default false)
   enable-unified-delay: false                   # Exclude connect and handshake time from latency tests, measure a single HTTP round-trip RTT only (default false)
+  # on-unprivileged: error                      # [optional] Fallback policy when unprivileged: error (default) | degrade | object block
+  # on-unprivileged:
+  #   default: error                            # Default action for unspecified items (error | degrade)
+  #   privileged-port: "x + 10000"              # Ports < 1024: error | skip | formula (supports x/port, arithmetic, ternary) | { overrides, formula, on-conflict }
+  #   adtp-ftcp-mimic: { action: fallback-udp, port: "x + 1000" } # error | fallback-udp | fallback-tcp | disable (optional port formula)
+  #   adtp-ftcp-tun: fallback-tcp               # error | fallback-udp | fallback-tcp | disable
+  #   tun: disable                              # error | strip-route | disable
+  #   tproxy: skip                              # error | skip
+  #   socket-bind: ignore                       # error | ignore
+  #   icmp: local                               # error | local | blackhole
+  #   tcp-cc: kernel-default                    # error | kernel-default
   # updates:                                    # [optional] Online update sources and background auto-update (geoip and geosite must be configured as a pair)
   #   enable-auto: true                         # Enable periodic background auto-update (default false; updates right after startup if the target file is missing or older than the interval)
   #   interval: 24h                             # Default global update interval (positive integer seconds such as 86400, or duration with s/m/h/d/w unit such as '30m'/'6h'/'24h'/'7d'; 1s..=365d, default 24h)
@@ -253,6 +290,7 @@ inbounds:                                       # Inbound listener list (at leas
     #     psks: []                              # List of 32-byte pre-shared keys (64 hex chars or Base64; at least one when cipher != none, optional for handshake auth when cipher == none)
     #     # ebpf-iface: eth0                    # [optional, adtp-ftcp-mimic only] Physical NIC for eBPF TC/XDP attach (auto-detected from the routing table when omitted) [requires root / CAP_BPF + CAP_NET_ADMIN]
     #     # ebpf-object: built-in               # [optional, adtp-ftcp-mimic only] eBPF object: built-in (default, bundled precompiled adtp_mimic.o) or path to a custom .o file [requires root / CAP_BPF + CAP_NET_ADMIN]
+    #     # allow-udp-fallback: false           # [optional, adtp-ftcp-mimic only] Accept and reply to native adtp-udp packets on the same UDP port (default false)
     #     # tun-name: adtp0                     # [optional, adtp-ftcp-tun only] Dedicated ADTP TUN device name (auto-generated such as adtps<port> when omitted) [requires root / CAP_NET_ADMIN]
     #     # tun-ip: '100.127.250.1/30'          # [optional, adtp-ftcp-tun only] Dedicated point-to-point TUN subnet CIDR (IP/xx form, 0.0.0.0 forbidden: /xx is the IPv4 prefix length 1..=30; the host IP before the slash, e.g. .1, is assigned to the kernel-side TUN device, and the adjacent host IP in the same subnet, e.g. .2, is used by the ADTP userspace Fake-TCP stack; auto-allocates a non-conflicting 100.127.x.1/30 when omitted) [requires root / CAP_NET_ADMIN]
     #     allow-zero-rtt: true                  # Allow client 0-RTT with first-packet data (default true)
@@ -260,6 +298,33 @@ inbounds:                                       # Inbound listener list (at leas
     #     replay-cache-capacity: 65536          # Anti-replay cache capacity in entries (>= 16, default 65536)
     #     mode: fec                             # Default transport mode: fec (default, forward error correction) | retransmit (retransmission only, zero FEC overhead)
     #     dial: 0                               # FEC utility dial (-100..=100, default 0; non-zero only with mode: fec; <0 lowers residual loss, >0 favors throughput)
+    #     startup: normal                       # Per-sender startup preset: conservative | normal (default) | aggressive | insane (client controls upload, server controls download)
+    #     # startup-overrides:                  # [optional] Per-sender startup overrides (requires auto/bbr3 and ml-startup: false; omitted fields keep startup preset, unknown keys error)
+    #     #   # --- Common (5 fields, FEC & Retransmit) ---
+    #     #   initial-cwnd-kib: 32              # Initial congestion window KiB (6..=1024)
+    #     #   initial-pacing-mib-s: 80          # Initial pacing rate MiB/s (1..=1024)
+    #     #   ack-growth-percent: 150           # Window growth per byte ACKed in percent (1..=800, 100 = 1.0x)
+    #     #   warm-cap-kib: 1024                # Send-history warm-start window cap KiB (6..=32768, must be >= final initial cwnd)
+    #     #   probe-limit-percent: 110          # Cold-start ACK-spacing rate cap percent (0..=400; 0 disables)
+    #     #   # --- mode: fec only (8 fields) ---
+    #     #   fec-warm-percent: 90              # Historical bandwidth initial validation ratio (1..=100; capped at 80% under shallow limiter; skips normal fec-full when set)
+    #     #   fec-reopen-percent: 120           # Delivery-rate ratio threshold to reopen fast ACK growth (100..=400)
+    #     #   fec-slow-percent: 65              # Slow-delivery threshold for early brake (1..=100)
+    #     #   fec-slow-delay-us: 3000           # Queueing-delay delta threshold for early brake in us (1..=15000)
+    #     #   fec-max-rounds: 12                # Max cold-start rounds (1..=64)
+    #     #   fec-validation-rounds: 3          # Warm-start validation rounds (1..=8)
+    #     #   fec-validation-growth-percent: 20 # Per-byte window growth during warm validation (0..=100)
+    #     #   fec-validation-cap-percent: 120   # BDP window cap during warm validation (100..=200)
+    #     #   # --- mode: retransmit only (9 fields) ---
+    #     #   # retx-warm-percent: 80           # Local send-history rate scaling percent (1..=100)
+    #     #   # retx-warm-bdp-percent: 90       # Local send-history BDP window percent (1..=200)
+    #     #   # retx-warm-cap-mb-s: 100         # Local send-history rate cap MB/s (1..=1024)
+    #     #   # retx-pacing-gain-percent: 250   # BBR3 STARTUP pacing gain percent (100..=800)
+    #     #   # retx-cwnd-gain-percent: 220     # BBR3 STARTUP cwnd gain percent (100..=800)
+    #     #   # retx-progress-percent: 115      # STARTUP bandwidth growth threshold percent (101..=200)
+    #     #   # retx-stall-rounds: 4            # STARTUP low-growth exit rounds (1..=32)
+    #     #   # retx-flight-limit-percent: 150  # STARTUP in-flight cap percent (0..=800; 0 adds no cap)
+    #     #   # retx-early-brake: true          # Early queueing brake toggle (bool)
     #     # fec:                                # [optional] Fine-grained FEC parameters (effective when mode: fec)
     #     #   codec: rlc-gf256                  # Erasure codec: rlc-gf256 (default) | rs-block | xor-tail | none
     #     #   policy: auto                      # Redundancy policy: auto (default, adaptive) | fixed | off
@@ -269,6 +334,9 @@ inbounds:                                       # Inbound listener list (at leas
     #     #   fixed-m: 3                        # Parity shard count M for rs-block + fixed (default 3)
     #     # congestion:                         # [variant] Retransmit-only congestion control (allowed only with mode: retransmit; non-default values are rejected in fec mode)
     #     #   algo: auto                        # Congestion algorithm: auto (default) | bbr3 | copa | brutal-guarded | brutal
+    #     #   warm-start: true                  # Enable local send-history warm start (default true)
+    #     #   rx-warm-start: true               # Enable reverse receive-history warm-start hint (default true)
+    #     #   ml-startup: false                 # Enable ML dynamic startup tier selection (default false; disables startup-overrides)
     #     #   up-bps: 13107200                  # brutal / brutal-guarded target send rate (bytes/s, default 13107200, about 100 Mbps)
     #     #   down-bps: 26214400                # brutal / brutal-guarded target receive rate (bytes/s, default 26214400, about 200 Mbps)
     #     #   guard-delay-ms: 45                # brutal-guarded queuing-delay guard in ms (1..=5000, default 45)
@@ -428,6 +496,34 @@ inbounds:                                       # Inbound listener list (at leas
   #         delay-max-ms: 1                     # Random delay upper bound in ms (delay-min-ms..=100)
   #         interval-ms: 1                      # Fragment send interval in ms (0..=100)
   #         scheme: ['0=128-256', '1=256', 'stop=2'] # Exact per-packet frame size ranges and stop count by packet index (0..=63, size <= 8192)
+  #       # tcp-congestion:                     # [optional] Per-connection TCP congestion control (dirtls-reality-vision & reality-vision, independent per side; omitted = bbr on dirtls, system default on plain reality)
+  #       #   algorithm: bbr                    # Algorithm: bbr (default) | brutal | system
+  #       #   prefer: ebpf                      # Backend preference: ebpf (default) | kernel (mutual fallback; keeps OS default if neither works)
+  #       #   bbr-profile: standard             # eBPF BBR profile: conservative | standard (default) | aggressive | insane
+  #       #   warm-start: true                  # Enable per-path send/receive history warm start (default true, eBPF only)
+  #       #   # brutal-rate: 100 Mbps           # [required for algorithm: brutal] Target pacing rate (500 Kbps..=1 Tbps)
+  #       #   # brutal-cwnd-gain: 2.0           # [optional for algorithm: brutal] cwnd gain (0.5..=8.0, default 2.0)
+  #       #   # bbr-overrides:                  # [optional, algorithm: bbr + eBPF only] Per-connection overrides; omitted keeps profile default, explicit 0 applies; never mutates shared profile or follows later ctl.py set
+  #       #   #   startup-pacing-gain: 3.0      # Multiplier (<= 16, rounded to 1/256, result must be > 0)
+  #       #   #   startup-cwnd-gain: 2.25       # Multiplier (<= 16, rounded to 1/256, result must be > 0)
+  #       #   #   drain-gain: 0.35              # Multiplier (<= 16, rounded to 1/256, result must be > 0)
+  #       #   #   cwnd-gain: 2.0                # Multiplier (<= 16, rounded to 1/256, result must be > 0)
+  #       #   #   probe-up-gain: 1.25           # Multiplier (<= 16, rounded to 1/256, result must be > 0)
+  #       #   #   probe-down-gain: 0.75         # Multiplier (<= 16, rounded to 1/256, result must be > 0)
+  #       #   #   full-bw-thresh: 1.25          # Multiplier (<= 16, rounded to 1/256, result must be > 0)
+  #       #   #   extra-acked-gain: 1.0         # Multiplier (<= 16, rounded to 1/256, rounded 0 allowed)
+  #       #   #   full-bw-cnt: 3                # Consecutive rounds without significant growth (1..=255)
+  #       #   #   startup-loss-pct: 2           # Startup early-exit loss threshold percent (0..=100)
+  #       #   #   loss-thresh-pct: 2            # Steady-state non-probe loss trigger percent (0..=100)
+  #       #   #   min-rtt-win-ms: 10000         # Min-RTT filter window ms (1..=3600000)
+  #       #   #   probe-rtt-ms: 200             # ProbeRTT duration ms (0..=60000)
+  #       #   #   cwnd-min-target: 4            # Min congestion window packets (1..=65535)
+  #       #   #   warm-cwnd-cap: 768            # Send-history warm-start cwnd cap packets (0..=4294967295; 0 removes profile cap)
+  #       #   #   warm-rx-cwnd-cap: 32          # Receive-only warm-start cwnd cap packets (0..=4294967295; 0 disables expansion)
+  #       #   #   warm-pacing-pct: 100          # Warm-start initial pacing percent (0..=1000)
+  #       #   #   warm-bdp-pct: 100             # Warm-start initial BDP window percent (0..=1000)
+  #       #   #   warm-rounds: 1                # Max warm-start rounds (0..=255)
+  #       #   #   downgrade-pct: 75             # Delivery ratio percent triggering peak downgrade (0..=100)
   #   # transport:                              # [variant] Plain TCP transport (all non-REALITY transports must omit users[].transconf-override)
   #   #   type: tcp                             # Plain TCP (suited to VLESS post-quantum decryption)
   #   # transport:                              # [variant] Plaintext WebSocket transport
@@ -504,9 +600,16 @@ inbounds:                                       # Inbound listener list (at leas
   #   #         - { cert-file: ./certs/fullchain.pem, key-file: ./certs/key.pem } # Certificate and private key paths
   #   # transport:                              # [variant] VLESS over ADTP multiplexed loss-resilient transport
   #   #   type: adtp-udp                        # Transport type: adtp-udp | adtp-ftcp-mimic [requires root] | adtp-ftcp-tun [requires root]
-  #   #   config:                               # ADTP server config (full fields as in the ADTP transport.config of local-ss above)
+  #   #   config:                               # ADTP server config (full fields as in local-ss ADTP transport.config, incl. allow-udp-fallback/congestion/path-cache-*/algo-switch-caps/supported-versions)
   #   #     cipher: none                        # Data-plane cipher (default none)
   #   #     mode: fec                           # Transport mode: fec (default) | retransmit
+  #   #     startup: normal                     # Per-sender startup preset: conservative | normal (default) | aggressive | insane
+  #   #     # startup-overrides: {}             # [optional] Per-sender startup overrides (all 22 fields documented on inbound local-ss)
+  #   #     # congestion:                       # [variant, mode: retransmit only] Congestion & warm-start parameters (same as inbound local-ss)
+  #   #     #   algo: auto                      # auto (default) | bbr3 | copa | brutal-guarded | brutal
+  #   #     #   warm-start: true                # Local send-history warm start (default true)
+  #   #     #   rx-warm-start: true             # Reverse receive-history warm-start hint (default true)
+  #   #     #   ml-startup: false               # ML dynamic startup tier selection (default false; disables startup-overrides)
 
 outbounds:                                      # Outbound node list (DIRECT and REJECT are always built in; declare here to override their parameters)
   - name: DIRECT                                # Outbound name (overrides built-in DIRECT behavior; multiple direct nodes bound to different NICs may also be created)
@@ -593,6 +696,33 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #     enable-zero-rtt: true               # Enable client 0-RTT first-packet send (default true)
   #   #     mode: fec                           # Transport mode: fec (default) | retransmit
   #   #     dial: 0                             # FEC utility dial (-100..=100, default 0; non-zero only allowed with mode: fec)
+  #   #     startup: normal                     # Per-sender startup preset: conservative | normal (default) | aggressive | insane
+  #   #     # startup-overrides:                # [optional] Per-sender startup overrides (requires auto/bbr3 and ml-startup: false; omitted fields keep startup preset, unknown keys error)
+  #   #     #   # --- Common (5 fields, FEC & Retransmit) ---
+  #   #     #   initial-cwnd-kib: 32            # Initial congestion window KiB (6..=1024)
+  #   #     #   initial-pacing-mib-s: 80        # Initial pacing rate MiB/s (1..=1024)
+  #   #     #   ack-growth-percent: 150         # Window growth per byte ACKed in percent (1..=800, 100 = 1.0x)
+  #   #     #   warm-cap-kib: 1024              # Send-history warm-start window cap KiB (6..=32768, must be >= final initial cwnd)
+  #   #     #   probe-limit-percent: 110        # Cold-start ACK-spacing rate cap percent (0..=400; 0 disables)
+  #   #     #   # --- mode: fec only (8 fields) ---
+  #   #     #   fec-warm-percent: 90            # Historical bandwidth initial validation ratio (1..=100; capped at 80% under shallow limiter; skips normal fec-full when set)
+  #   #     #   fec-reopen-percent: 120         # Delivery-rate ratio threshold to reopen fast ACK growth (100..=400)
+  #   #     #   fec-slow-percent: 65            # Slow-delivery threshold for early brake (1..=100)
+  #   #     #   fec-slow-delay-us: 3000         # Queueing-delay delta threshold for early brake in us (1..=15000)
+  #   #     #   fec-max-rounds: 12              # Max cold-start rounds (1..=64)
+  #   #     #   fec-validation-rounds: 3        # Warm-start validation rounds (1..=8)
+  #   #     #   fec-validation-growth-percent: 20 # Per-byte window growth during warm validation (0..=100)
+  #   #     #   fec-validation-cap-percent: 120 # BDP window cap during warm validation (100..=200)
+  #   #     #   # --- mode: retransmit only (9 fields) ---
+  #   #     #   # retx-warm-percent: 80         # Local send-history rate scaling percent (1..=100)
+  #   #     #   # retx-warm-bdp-percent: 90     # Local send-history BDP window percent (1..=200)
+  #   #     #   # retx-warm-cap-mb-s: 100       # Local send-history rate cap MB/s (1..=1024)
+  #   #     #   # retx-pacing-gain-percent: 250 # BBR3 STARTUP pacing gain percent (100..=800)
+  #   #     #   # retx-cwnd-gain-percent: 220   # BBR3 STARTUP cwnd gain percent (100..=800)
+  #   #     #   # retx-progress-percent: 115    # STARTUP bandwidth growth threshold percent (101..=200)
+  #   #     #   # retx-stall-rounds: 4          # STARTUP low-growth exit rounds (1..=32)
+  #   #     #   # retx-flight-limit-percent: 150 # STARTUP in-flight cap percent (0..=800; 0 adds no cap)
+  #   #     #   # retx-early-brake: true        # Early queueing brake toggle (bool)
   #   #     # fec:                              # [optional] Fine-grained FEC configuration
   #   #     #   codec: rlc-gf256                # Error-correction codec: rlc-gf256 (default) | rs-block | xor-tail | none
   #   #     #   policy: auto                    # Redundancy policy: auto (default) | fixed | off
@@ -602,6 +732,9 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #     #   fixed-m: 3                      # Parity shards M for rs-block + fixed (default 3)
   #   #     # congestion:                       # [variant] Pure-retransmit congestion control configuration (only allowed with mode: retransmit)
   #   #     #   algo: bbr3                      # Congestion algorithm: auto (default) | bbr3 | copa | brutal-guarded | brutal
+  #   #     #   warm-start: true                # Enable local send-history warm start (default true)
+  #   #     #   rx-warm-start: true             # Enable reverse receive-history warm-start hint (default true)
+  #   #     #   ml-startup: false               # Enable ML dynamic startup tier selection (default false; disables startup-overrides)
   #   #     #   up-bps: 13107200                # brutal / brutal-guarded send rate (B/s, default 13107200)
   #   #     #   down-bps: 26214400              # brutal / brutal-guarded receive rate (B/s, default 26214400)
   #   #     #   guard-delay-ms: 45              # brutal-guarded latency guard in ms (1..=5000, default 45)
@@ -700,6 +833,34 @@ outbounds:                                      # Outbound node list (DIRECT and
   #         delay-max-ms: 1                     # Random delay upper bound in ms
   #         interval-ms: 1                      # Fragment interval in ms
   #         scheme: ['0=128-256', 'stop=2']     # Frame size and stop-packet scheme
+  #       # tcp-congestion:                     # [optional] Outbound per-connection TCP congestion control (dirtls-reality-vision & reality-vision, independent per side; omitted = bbr on dirtls, system default on plain reality)
+  #       #   algorithm: bbr                    # Algorithm: bbr (default) | brutal | system
+  #       #   prefer: ebpf                      # Backend preference: ebpf (default) | kernel (mutual fallback; keeps OS default if neither works)
+  #       #   bbr-profile: standard             # eBPF BBR profile: conservative | standard (default) | aggressive | insane
+  #       #   warm-start: true                  # Enable per-path send/receive history warm start (default true, eBPF only)
+  #       #   # brutal-rate: 100 Mbps           # [required for algorithm: brutal] Target pacing rate (500 Kbps..=1 Tbps)
+  #       #   # brutal-cwnd-gain: 2.0           # [optional for algorithm: brutal] cwnd gain (0.5..=8.0, default 2.0)
+  #       #   # bbr-overrides:                  # [optional, algorithm: bbr + eBPF only] Per-connection overrides; omitted keeps profile default, explicit 0 applies; never mutates shared profile or follows later ctl.py set
+  #       #   #   startup-pacing-gain: 3.0      # Multiplier (<= 16, rounded to 1/256, result must be > 0)
+  #       #   #   startup-cwnd-gain: 2.25       # Multiplier (<= 16, rounded to 1/256, result must be > 0)
+  #       #   #   drain-gain: 0.35              # Multiplier (<= 16, rounded to 1/256, result must be > 0)
+  #       #   #   cwnd-gain: 2.0                # Multiplier (<= 16, rounded to 1/256, result must be > 0)
+  #       #   #   probe-up-gain: 1.25           # Multiplier (<= 16, rounded to 1/256, result must be > 0)
+  #       #   #   probe-down-gain: 0.75         # Multiplier (<= 16, rounded to 1/256, result must be > 0)
+  #       #   #   full-bw-thresh: 1.25          # Multiplier (<= 16, rounded to 1/256, result must be > 0)
+  #       #   #   extra-acked-gain: 1.0         # Multiplier (<= 16, rounded to 1/256, rounded 0 allowed)
+  #       #   #   full-bw-cnt: 3                # Consecutive rounds without significant growth (1..=255)
+  #       #   #   startup-loss-pct: 2           # Startup early-exit loss threshold percent (0..=100)
+  #       #   #   loss-thresh-pct: 2            # Steady-state non-probe loss trigger percent (0..=100)
+  #       #   #   min-rtt-win-ms: 10000         # Min-RTT filter window ms (1..=3600000)
+  #       #   #   probe-rtt-ms: 200             # ProbeRTT duration ms (0..=60000)
+  #       #   #   cwnd-min-target: 4            # Min congestion window packets (1..=65535)
+  #       #   #   warm-cwnd-cap: 768            # Send-history warm-start cwnd cap packets (0..=4294967295; 0 removes profile cap)
+  #       #   #   warm-rx-cwnd-cap: 32          # Receive-only warm-start cwnd cap packets (0..=4294967295; 0 disables expansion)
+  #       #   #   warm-pacing-pct: 100          # Warm-start initial pacing percent (0..=1000)
+  #       #   #   warm-bdp-pct: 100             # Warm-start initial BDP window percent (0..=1000)
+  #       #   #   warm-rounds: 1                # Max warm-start rounds (0..=255)
+  #       #   #   downgrade-pct: 75             # Delivery ratio percent triggering peak downgrade (0..=100)
   #   # transport:                              # [variant] Bare TCP transport (same as omitting transport)
   #   #   type: tcp                             # Bare TCP
   #   # transport:                              # [variant] Plaintext WebSocket transport
@@ -749,9 +910,16 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #       server-name: xhttp.example.org    # SNI hostname
   #   # transport:                              # [variant] VLESS over ADTP client transport (mutually exclusive with dialer-proxy)
   #   #   type: adtp-udp                        # Transport type: adtp-udp | adtp-ftcp-mimic [requires root] | adtp-ftcp-tun [requires root]
-  #   #   config:                               # ADTP client parameters (full fields as for ADTP transport.config in upstream-ss above)
+  #   #   config:                               # ADTP client parameters (full fields as for upstream-ss ADTP transport.config, incl. startup/startup-overrides/congestion)
   #   #     cipher: none                        # Data-plane cipher (default none)
   #   #     mode: fec                           # Transport mode: fec (default) | retransmit
+  #   #     startup: normal                     # Per-sender startup preset: conservative | normal (default) | aggressive | insane
+  #   #     # startup-overrides: {}             # [optional] Per-sender startup overrides (all 22 fields documented on upstream-ss)
+  #   #     # congestion:                       # [variant, mode: retransmit only] Congestion & warm-start parameters (same as upstream-ss)
+  #   #     #   algo: auto                      # auto (default) | bbr3 | copa | brutal-guarded | brutal
+  #   #     #   warm-start: true                # Local send-history warm start (default true)
+  #   #     #   rx-warm-start: true             # Reverse receive-history warm-start hint (default true)
+  #   #     #   ml-startup: false               # ML dynamic startup tier selection (default false; disables startup-overrides)
 
 dns:                                            # Built-in Fake-IP DNS service and upstream resolvers
   listen: '127.0.0.1:11053'                     # DNS TCP/UDP listen address (default 127.0.0.1:1053) [ports < 1024 require root / CAP_NET_BIND_SERVICE]

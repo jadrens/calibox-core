@@ -55,6 +55,16 @@ Fake-TCP data packets lock `Data Offset = 5` (20B, **no TCP Timestamp**) and pre
 - **Unprivileged fallback**: servers may set `transport.config.allow-udp-fallback: true` (default `false`) to also accept and reply to raw `adtp-udp` packets on the same port; unprivileged clients configure `error`, `fallback-udp`, `fallback-tcp`, or `disable` (with optional port formula) via [`config.on-unprivileged`](/docs/config/config/#onunprivilegedobject).
 - **Isolated TUN NAT (`adtp-ftcp-tun`)**: creates `/30` TUN (`100.127.x.1/30`; `.1` kernel, `.2` userspace Fake-TCP) and applies Netlink `DNAT`/`MASQUERADE` with `nf_conntrack_tcp_be_liberal = 1`.
 
+### Startup Presets, Warm Start & Per-Sender Overrides
+
+Sender startup policy is strictly local with no wire negotiation (client controls upload, server controls download):
+
+- **Four `startup` presets**: `conservative`, `normal` (default), `aggressive`, and `insane` control initial `cwnd`, initial `pacing`, ACK growth rate, and send warm-start cap.
+- **Warm start & `ml-startup`**: local send-history warm start (`congestion.warm-start: true`) and reverse receive-history hint (`congestion.rx-warm-start: true`) are enabled by default; `congestion.ml-startup` defaults to `false` (`auto`/`bbr3` only).
+- **Per-sender `startup-overrides` (22 keys)**: 5 common, 8 FEC-only, and 9 retransmit-only keys; omitted keys keep the selected `startup` preset (requires `auto`/`bbr3` and `ml-startup: false`).
+
+See [inbounds / ADTP](/docs/config/inbounds/#adtp) for all keys and bounds.
+
 > Tip: `fec.recovery`, `fec.overhead-price-milli`, and `fec.exogenous-delay-filter` exist only on branch `feat/adtp-recovery-v2` and are rejected by `main`.
 
 See [Overview](/docs/config/overview/) for full YAML configuration.

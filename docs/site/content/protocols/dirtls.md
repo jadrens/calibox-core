@@ -52,4 +52,14 @@ VLESS 是无状态代理帧协议；DirTLS（`calibox-dirtls`、`calibox-reality
 
 客户端按主机和端口缓存非 TLS 1.3 目标 `10` 分钟，无响应目标从 `30s` 起倍增退避至 `10` 分钟；`30s` 内两次失败触发熔断（首次 `30s`，最长 `5` 分钟），每类状态上限 `4096` 项。
 
+### 逐连接 eBPF TCP 拥塞控制
+
+`dirtls-reality-vision`（省略时默认 `algorithm: bbr`）与 `reality-vision`（省略时保留系统默认）支持在 `transport.config.tcp-congestion` 中按单连接选择拥塞控制，不修改全局 `sysctl`：
+
+- **BBRv3 四档（`cb_bbr*`）**：`conservative` / `standard` / `aggressive` / `insane`，按 `(scope, net_gen, peer IP)` 维护发送与接收历史峰值热启动；`prefer` 可在 `ebpf` 与内核 `bbr` 间互为回退。
+- **固定速率 Brutal（`cb_brutal`）**：支持丢包补偿，可与内核 `tcp-brutal` 互为回退。
+- **逐连接 `bbr-overrides`**：经 `CBCC_OPT` 扩展结构写入逐套接字 `BPF_MAP_TYPE_SK_STORAGE`（`cbcc_tune`）并在初始化时固化为快照，不修改共享档位表，也不受后续 `ctl.py set` 影响。
+
+完整字段与 20 项覆盖参数见 [TcpCongestionObject](/docs/config/inbounds/#tcpcongestionobject) 与 `tools/tcp-cc/README.md`。
+
 完整 YAML 配置参数见 [配置概览](/docs/config/overview/) 与 [inbounds](/docs/config/inbounds/) / [outbounds](/docs/config/outbounds/)。

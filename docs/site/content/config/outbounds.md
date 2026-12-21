@@ -464,6 +464,11 @@ config:
   vision-seed:
     packets: 2
     scheme: ['0=128-256', 'stop=2']
+  tcp-congestion:
+    algorithm: bbr
+    prefer: ebpf
+    bbr-profile: standard
+    warm-start: true
 ```
 
 `dirtls-reality-vision` / `reality-vision` 的 `transport.config`。
@@ -508,6 +513,10 @@ config:
 
 可选。字段同入站 [VisionSeedObject](/docs/config/inbounds/#visionseedobject)。
 
+**`tcp-congestion`**: [TcpCongestionObject](/docs/config/inbounds/#tcpcongestionobject)
+
+可选。出站逐连接 TCP 拥塞控制（支持 `dirtls-reality-vision` 与 `reality-vision`，字段与 20 项 `bbr-overrides` 同入站）：`dirtls-reality-vision` 省略时等同 `algorithm: bbr`，`reality-vision` 省略时保持系统默认。
+
 ## ADTP
 
 ```yaml
@@ -523,9 +532,10 @@ outbounds:
         cipher: none
         mode: fec
         dial: 0
+        startup: normal
 ```
 
-ADTP 是 `ss` / `ss2022` / `vless` 出站的 `transport`，不支持 `dialer-proxy`。本节为客户端 `transport.config`，与服务端相同的字段（`cipher`、`mode`、`dial`、`fec`、`congestion`、`mtu`、`ebpf-*`、`tun-*`、`max-streams`、`keepalive-interval-sec`、`idle-timeout-sec`、`perf` 等）见入站 [ADTP](/docs/config/inbounds/#adtp)。协议细节见 [ADTP](/docs/protocols/adtp/)。
+ADTP 是 `ss` / `ss2022` / `vless` 出站的 `transport`，不支持 `dialer-proxy`。本节为客户端 `transport.config`，与服务端相同的字段（`cipher`、`mode`、`dial`、`startup`、`startup-overrides`、`fec`、`congestion`（含 `warm-start`、`rx-warm-start`、`ml-startup`）、`mtu`、`ebpf-*`、`tun-*`、`max-streams`、`keepalive-interval-sec`、`idle-timeout-sec`、`path-cache-capacity`、`path-cache-ttl-secs`、`algo-switch-caps`、`supported-versions`、`perf` 等）见入站 [ADTP](/docs/config/inbounds/#adtp)。协议细节见 [ADTP](/docs/protocols/adtp/)。
 
 **`psk`**: `string`
 
