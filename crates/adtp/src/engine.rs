@@ -77,6 +77,12 @@ pub struct ConnectionStats {
     pub fec_frames_rejected: u64,
     pub zero_rtt_accepted: bool,
     pub path_cache_hit: bool,
+    /// Measured peak or reverse estimate before scaling, in bytes/sec (0 if absent).
+    pub warm_start_peak_bps: u64,
+    /// The trial was based on reverse traffic, not a measured send peak.
+    pub rx_warm_started: bool,
+    /// Selected BBR startup profile, or fec-full after validated FEC peak reuse.
+    pub startup_profile: &'static str,
     pub active_streams: usize,
     pub peer_addr: SocketAddr,
 }
@@ -111,6 +117,9 @@ impl Default for ConnectionStats {
             fec_frames_rejected: 0,
             zero_rtt_accepted: false,
             path_cache_hit: false,
+            warm_start_peak_bps: 0,
+            rx_warm_started: false,
+            startup_profile: "base",
             active_streams: 0,
             peer_addr: "0.0.0.0:0".parse().unwrap(),
         }
@@ -425,13 +434,15 @@ impl ModeController {
         cc_algo: CcAlgo,
         up_bps: u64,
         guard_delay_ms: u16,
+        ml_startup: bool,
     ) -> Self {
         let resolved = match cc_algo {
             CcAlgo::Auto => CcAlgo::Bbr3,
             other => other,
         };
         let snap = CcStateSnapshot::default();
-        let cc = build_cc(resolved, &snap, up_bps, guard_delay_ms);
+        let mut cc = build_cc(resolved, &snap, up_bps, guard_delay_ms);
+        cc.set_ml_startup(ml_startup);
         Self::Retransmit {
             cc,
             cc_algo: resolved,
@@ -469,6 +480,8 @@ struct ConnInitParams {
     tx_keys: DirectionKeys,
     rx_keys: DirectionKeys,
     fec_cfg: crate::config::FecConfig,
+    startup: crate::config::Startup,
+    startup_overrides: crate::config::StartupOverrides,
     cc_cfg: crate::config::CongestionConfig,
     mtu_cfg: crate::config::MtuConfig,
     perf: crate::config::AdtpPerf,
@@ -483,6 +496,58 @@ struct ConnInitParams {
     local_max_streams: u64,
     on_close: Option<Box<dyn FnOnce(u32) + Send>>,
     path_cache: Option<Arc<PathProfileCache>>,
+}
+
+/// Two consecutive active windows guard against receive batching and idle gaps.
+#[derive(Default)]
+struct RxSampler {
+    start: Option<Instant>,
+    bytes: u64,
+    previous: Option<u64>,
+    peak: Option<(u64, Instant)>,
+    ping_sent: bool,
+    tx_started: bool,
+}
+
+impl RxSampler {
+    fn record(&mut self, bytes: usize, now: Instant) -> bool {
+        if bytes == 0 {
+            return false;
+        }
+        let elapsed = now.saturating_duration_since(*self.start.get_or_insert(now));
+        self.bytes += bytes as u64;
+        let probe = !self.ping_sent && self.bytes >= 16 * 1024;
+        self.ping_sent |= probe;
+        if elapsed >= Duration::from_millis(20) {
+            if elapsed <= Duration::from_millis(80) && self.bytes >= 32 * 1024 {
+                let rate = self.bytes * 1_000_000 / elapsed.as_micros() as u64;
+                if let Some(prev) = self.previous.replace(rate) {
+                    let sustained = prev.min(rate);
+                    if self.peak.is_none_or(|(old, _)| sustained > old) {
+                        self.peak = Some((sustained, now));
+                    }
+                }
+            } else {
+                self.previous = None;
+            }
+            self.bytes = 0;
+            self.start = Some(now);
+        }
+        probe
+    }
+
+    fn hint(&self, rtt: &crate::arq::RttEstimator) -> Option<crate::cc::RetxPath> {
+        let (rate, observed) = self.peak?;
+        if !rtt.has_sample() || !(2_000..=500_000).contains(&rtt.min_rtt_us) {
+            return None;
+        }
+        Some(crate::cc::RetxPath {
+            reverse: true,
+            rate,
+            observed,
+            rtt_us: rtt.min_rtt_us,
+        })
+    }
 }
 
 struct ConnDriver {
@@ -524,6 +589,9 @@ struct ConnDriver {
     on_close: Option<Box<dyn FnOnce(u32) + Send>>,
     path_cache: Option<Arc<PathProfileCache>>,
     path_cache_hit: bool,
+    retx_generation: Option<u64>,
+    rx_sampler: Option<RxSampler>,
+    retx_peak: Option<Arc<crate::cc::RetxPath>>,
     peer_ip_migrated: bool,
     last_cache_save_rtt: u64,
     // Local telemetry counters flushed in batches inside `sync_stats()` to avoid
@@ -539,6 +607,9 @@ struct ConnDriver {
     tx_plain_buf: Vec<u8>,
     tx_wire_buf: Vec<u8>,
     tx_tmp_buf: Vec<u8>,
+    batch: Vec<SentPacket>,
+    batch_wire: Vec<u8>,
+    batch_enabled: bool,
 }
 
 impl ConnDriver {
@@ -575,10 +646,40 @@ impl ConnDriver {
                 p.cc_cfg.algo,
                 p.cc_cfg.up_bps,
                 p.cc_cfg.guard_delay_ms,
+                p.cc_cfg.ml_startup,
             ),
         };
-        // Warm-start FEC UtilityOptimizer from bounded per-IP PathProfileCache (Careful Resume).
+        // Set the local policy before either controller consumes path history.
+        match &mut ctrl {
+            ModeController::Fec { optimizer, .. } => {
+                optimizer.configure_startup(p.startup, p.startup_overrides);
+            }
+            ModeController::Retransmit { cc, .. } => {
+                cc.configure_startup(p.startup, p.startup_overrides);
+            }
+        }
+        // Each mode uses its own history within the shared cache capacity.
         let mut path_cache_hit = false;
+        let mut retx_generation = None;
+        let mut retx_peak = None;
+        if let ModeController::Retransmit {
+            cc,
+            cc_algo: CcAlgo::Bbr3,
+        } = &mut ctrl
+            && p.cc_cfg.warm_start
+            && let Some(cache) = &p.path_cache
+            && cache.capacity() > 0
+        {
+            let generation = calibox_transport::net::network_generation();
+            retx_generation = Some(generation);
+            if let Some(path) = cache.borrow_retx(p.peer_addr.ip(), generation)
+                && (!path.reverse || p.cc_cfg.rx_warm_start)
+                && cc.resume(*path)
+            {
+                path_cache_hit = true;
+                retx_peak = Some(path);
+            }
+        }
         if let ModeController::Fec {
             ref mut optimizer,
             ref mut fec_enc,
@@ -589,8 +690,7 @@ impl ConnDriver {
             ..
         } = ctrl
             && let Some(ref cache) = p.path_cache
-            && let Some(profile) = cache.get(p.peer_addr.ip())
-            && optimizer.seed_from_profile(&profile)
+            && cache.resume_fec(p.peer_addr.ip(), optimizer)
         {
             path_cache_hit = true;
             if fec_policy == FecPolicy::Auto && optimizer.y() > 0.0 {
@@ -621,6 +721,7 @@ impl ConnDriver {
             cid: p.cid,
             mode: p.mode,
             peer_addr: p.peer_addr,
+            batch_enabled: p.carrier.supports_segments(),
             carrier: p.carrier,
             tx_keys: p.tx_keys,
             rx_keys: p.rx_keys,
@@ -655,6 +756,10 @@ impl ConnDriver {
             on_close: p.on_close,
             path_cache: p.path_cache,
             path_cache_hit,
+            retx_generation,
+            rx_sampler: (retx_generation.is_some() && p.cc_cfg.rx_warm_start)
+                .then(RxSampler::default),
+            retx_peak,
             peer_ip_migrated: false,
             last_cache_save_rtt: 0,
             packets_sent: 0,
@@ -667,6 +772,8 @@ impl ConnDriver {
             tx_plain_buf: Vec::with_capacity(usize::from(p.mtu_cfg.max).max(1500)),
             tx_wire_buf: Vec::with_capacity(usize::from(p.mtu_cfg.max).max(1500) + 32),
             tx_tmp_buf: Vec::with_capacity(256),
+            batch: Vec::new(),
+            batch_wire: Vec::new(),
         };
         for f in p.initial_frames_in {
             drv.handle_frame(f, now);
@@ -685,9 +792,22 @@ impl ConnDriver {
     fn save_path_profile(&self, ip: std::net::IpAddr) {
         if let ModeController::Fec { ref optimizer, .. } = self.ctrl
             && let Some(ref cache) = self.path_cache
-            && let Some(profile) = optimizer.export_path_profile()
         {
-            cache.put(ip, profile);
+            cache.save_fec(ip, optimizer);
+        } else if let ModeController::Retransmit { cc, .. } = &self.ctrl
+            && let Some(generation) = self.retx_generation
+            && let Some(cache) = &self.path_cache
+            && let Some(path) = cc
+                .learned_path()
+                .or_else(|| self.rx_sampler.as_ref()?.hint(&self.arq.rtt))
+            && generation == calibox_transport::net::network_generation()
+        {
+            let confirmed = if cc.confirmed_decline() {
+                self.retx_peak.as_ref()
+            } else {
+                None
+            };
+            cache.put_retx(ip, generation, path, confirmed);
         }
     }
 
@@ -700,6 +820,12 @@ impl ConnDriver {
                 self.save_path_profile(old_ip);
             }
             self.peer_ip_migrated = true;
+            self.retx_peak = None;
+            self.rx_sampler = None;
+            if let ModeController::Retransmit { cc, .. } = &mut self.ctrl {
+                cc.cancel_resume();
+                cc.set_ml_startup(false);
+            }
             // The MTU discovered on the old path says nothing about the new one.
             self.fallback_to_initial_mtu(Instant::now());
         }
@@ -1017,6 +1143,17 @@ impl ConnDriver {
         }
     }
 
+    fn observe_rx(&mut self, bytes: usize, now: Instant) {
+        if let Some(rx) = &mut self.rx_sampler
+            && rx.record(bytes, now)
+            && !rx.tx_started
+            && !self.arq.rtt.has_sample()
+        {
+            // ACK-only packets elicit no RTT feedback. One PING is sufficient.
+            self.ctrl_queue.push_back(Frame::Ping);
+        }
+    }
+
     fn handle_frame(&mut self, frame: Frame, now: Instant) {
         // Strict mode enforcement: Retransmit mode rejects all FEC-only frames!
         if self.mode.is_retransmit() && frame.is_fec_only() {
@@ -1032,7 +1169,8 @@ impl ConnDriver {
                 fin,
                 data,
             } => {
-                self.mux.on_stream_frame(stream_id, offset, fin, data);
+                let added = self.mux.accept_stream_bytes(stream_id, offset, fin, data);
+                self.observe_rx(added, now);
             }
             Frame::StreamReset {
                 stream_id,
@@ -1050,7 +1188,10 @@ impl ConnDriver {
             Frame::Datagram { data } => {
                 // Bounded: a peer flooding datagrams the application never reads loses the
                 // excess instead of growing this queue without limit.
-                let _ = self.datagram_tx.try_send(data);
+                let bytes = data.len();
+                if self.datagram_tx.try_send(data).is_ok() {
+                    self.observe_rx(bytes, now);
+                }
             }
             Frame::WindowUpdate {
                 stream_id,
@@ -1217,6 +1358,10 @@ impl ConnDriver {
 
         match &mut self.ctrl {
             ModeController::Retransmit { cc, .. } => {
+                // Before data starts only ARQ needs the control packet RTT.
+                if self.rx_sampler.as_ref().is_some_and(|rx| !rx.tx_started) {
+                    return;
+                }
                 cc.on_rate_sample(outcome.rate_sample);
                 cc.on_ack(
                     outcome.physical_acked_bytes,
@@ -1285,6 +1430,12 @@ impl ConnDriver {
 
                 // ACK-clocked HyStart++ exponential cwnd growth during ColdStart
                 let acked_useful = outcome.physical_acked_bytes + outcome.fec_recovered_bytes;
+                optimizer.on_startup_ack(
+                    outcome.physical_acked_bytes,
+                    lost_pkts > 0 || outcome.fec_recovered_packets > 0,
+                    rtt_us,
+                    now,
+                );
                 optimizer.on_ack_progress(acked_useful);
 
                 // Accumulate per-RTT observables for UtilityOptimizer:
@@ -1394,9 +1545,8 @@ impl ConnDriver {
                     if !self.peer_ip_migrated
                         && opt_rtts >= self.last_cache_save_rtt + 16
                         && let Some(ref cache) = self.path_cache
-                        && let Some(profile) = optimizer.export_path_profile()
                     {
-                        cache.put(self.peer_addr.ip(), profile);
+                        cache.save_fec(self.peer_addr.ip(), optimizer);
                         self.last_cache_save_rtt = opt_rtts;
                     }
                 } else if (ack_phys_lost > 0 || rank_deficit > 0)
@@ -1487,6 +1637,9 @@ impl ConnDriver {
         }
         // TLP / PTO tail-loss check
         if let Some(probes) = self.arq.check_tlp_timeout(now) {
+            if let ModeController::Retransmit { cc, .. } = &mut self.ctrl {
+                cc.cancel_resume();
+            }
             for pkt in probes {
                 if !pkt.is_pmtud_probe {
                     self.note_large_packet_loss(pkt.bytes, now);
@@ -1607,6 +1760,154 @@ impl ConnDriver {
         }
     }
 
+    fn record_sent(&mut self, mut packet: SentPacket, has_data_frame: bool, pacing_bps: u64) {
+        let wire_len = packet.bytes;
+        let ack_eliciting = packet.ack_eliciting;
+        let sent_at = Instant::now();
+        self.last_send = sent_at;
+
+        // Charge data/retransmit L2 wire bytes (UDP payload + 42B Eth/IP/UDP headers)
+        // to the non-blocking EDT pacer so pacing matches actual wire-rate policers.
+        if has_data_frame && pacing_bps < 500_000_000 {
+            self.pacer.charge(wire_len as u64 + 42, pacing_bps, sent_at);
+        }
+
+        match &mut self.ctrl {
+            ModeController::Retransmit { cc, .. } => {
+                if has_data_frame {
+                    if let Some(rx) = &mut self.rx_sampler
+                        && !rx.tx_started
+                    {
+                        rx.tx_started = true;
+                        if self.retx_peak.is_none()
+                            && let Some(hint) = rx.hint(&self.arq.rtt)
+                            && let Some(generation) = self.retx_generation
+                            && generation == calibox_transport::net::network_generation()
+                            && let Some(cache) = &self.path_cache
+                        {
+                            let ip = self.peer_addr.ip();
+                            cache.put_retx(ip, generation, hint, None);
+                            if let Some(path) = cache.borrow_retx(ip, generation)
+                                && cc.resume(*path)
+                            {
+                                self.retx_peak = Some(path);
+                            }
+                        }
+                    }
+                    cc.on_packet_sent(wire_len as u64, sent_at);
+                }
+            }
+            ModeController::Fec {
+                rtt_window_active,
+                rtt_window_start,
+                optimizer,
+                ..
+            } => {
+                if has_data_frame {
+                    optimizer.on_resume_sent(wire_len as u64);
+                }
+                if !*rtt_window_active && ack_eliciting {
+                    *rtt_window_active = true;
+                    *rtt_window_start = sent_at;
+                }
+            }
+        }
+
+        packet.sent_at = sent_at;
+        self.arq.on_packet_sent(packet);
+    }
+
+    async fn send_stream_batch(
+        &mut self,
+        first: SentPacket,
+        cwnd: u64,
+        limit: usize,
+        pacing_bps: u64,
+    ) -> (usize, bool) {
+        let segment = first.bytes;
+        let budget = self.max_frame_budget();
+        self.batch_wire.clear();
+        self.batch_wire.extend_from_slice(&self.tx_wire_buf);
+        self.batch.push(first);
+        while self.batch.len() < limit.min(16)
+            && self.arq.bytes_in_flight + (self.batch_wire.len() as u64) < cwnd
+            && self.batch_wire.len() + usize::from(self.current_mtu) <= 65507
+        {
+            let Some(frame) = self.mux.pop_next_stream_frame(budget - 16) else {
+                break;
+            };
+            let pn = self.arq.alloc_pn();
+            self.tx_plain_buf.clear();
+            frame.encode(&mut self.tx_plain_buf);
+            let flags = FLAG_ACK_ELICITING | if self.spin_bit { FLAG_SPIN } else { 0 };
+            if let Err(e) = seal_short_packet_into(
+                &self.tx_keys,
+                self.cid,
+                pn,
+                flags,
+                &self.tx_plain_buf,
+                &mut self.tx_wire_buf,
+            ) {
+                tracing::debug!(cid = self.cid, error = %e, "adtp batch seal failed");
+                self.requeue_unsent(vec![frame]);
+                break;
+            }
+            let bytes = self.tx_wire_buf.len();
+            self.batch_wire.extend_from_slice(&self.tx_wire_buf);
+            self.batch.push(SentPacket {
+                pn,
+                sent_at: self.batch[0].sent_at,
+                bytes,
+                ack_eliciting: true,
+                is_pmtud_probe: false,
+                is_fec_repair: false,
+                frames: vec![frame],
+            });
+            if bytes != segment {
+                break;
+            }
+        }
+        let mut packets = std::mem::take(&mut self.batch);
+        let count = packets.len();
+        let mut segmented = false;
+        if count > 1 && packets[count - 1].bytes <= segment {
+            match self
+                .carrier
+                .try_send_segments(self.peer_addr, &self.batch_wire, segment as u16)
+            {
+                Ok(()) => segmented = true,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => self.batch_enabled = false,
+            }
+        }
+        let mut sent = 0;
+        let mut offset = 0;
+        {
+            let mut remaining = packets.drain(..);
+            while let Some(packet) = remaining.next() {
+                let end = offset + packet.bytes;
+                if !segmented
+                    && let Err(e) = self
+                        .carrier
+                        .send_inner(self.peer_addr, &self.batch_wire[offset..end])
+                        .await
+                {
+                    self.on_send_error(&e, Instant::now());
+                    for unsent in remaining.rev() {
+                        self.requeue_unsent(unsent.frames);
+                    }
+                    self.requeue_unsent(packet.frames);
+                    break;
+                }
+                self.record_sent(packet, true, pacing_bps);
+                offset = end;
+                sent += 1;
+            }
+        }
+        self.batch = packets;
+        (sent, sent != count)
+    }
+
     async fn flush_tx(&mut self) {
         let now = Instant::now();
 
@@ -1616,7 +1917,10 @@ impl ConnDriver {
         for wu in self.mux.take_window_updates() {
             self.ctrl_queue.push_back(wu);
         }
-        if self.ack_rx.should_send_ack_now()
+        // During the initial flight, delayed ACKs would bias the
+        // sender's ACK-spacing sample. Still coalesce each receive batch.
+        let early_ack = self.packets_recv <= 16 && self.ack_rx.has_pending_ack();
+        if (early_ack || self.ack_rx.should_send_ack_now())
             && let Some(ack) = self.build_ack_frame(now)
         {
             self.ctrl_queue.push_front(ack);
@@ -1771,6 +2075,36 @@ impl ConnDriver {
             }
             let wire_len = self.tx_wire_buf.len();
 
+            let packet = SentPacket {
+                pn,
+                sent_at: pacer_now,
+                bytes: wire_len,
+                ack_eliciting,
+                is_pmtud_probe: false,
+                is_fec_repair: false,
+                frames,
+            };
+            // Only aggregate unpaced STREAM packets. Active repair generation needs
+            // the original plaintext and can interleave its own packet numbers.
+            if self.batch_enabled
+                && pacing_bps >= 500_000_000
+                && burst_sent < 63
+                && matches!(packet.frames.as_slice(), [Frame::Stream { .. }])
+                && self.retransmit_queue.is_empty()
+                && self.ctrl_queue.is_empty()
+                && self.datagram_queue.is_empty()
+                && !matches!(&self.ctrl, ModeController::Fec { fec_enc, .. } if fec_enc.active())
+                && self.mux.has_sendable_data()
+            {
+                let (sent, failed) = self
+                    .send_stream_batch(packet, cwnd, 64 - burst_sent, pacing_bps)
+                    .await;
+                burst_sent += sent;
+                if failed {
+                    break;
+                }
+                continue;
+            }
             if let Err(e) = self
                 .carrier
                 .send_inner(self.peer_addr, &self.tx_wire_buf)
@@ -1779,43 +2113,10 @@ impl ConnDriver {
                 // The frames were already taken out of the queues and the stream offsets
                 // advanced; without this they would never be sent or retransmitted.
                 self.on_send_error(&e, Instant::now());
-                self.requeue_unsent(frames);
+                self.requeue_unsent(packet.frames);
                 break;
             }
-            let sent_at = Instant::now();
-            self.last_send = sent_at;
-
-            // Charge data/retransmit L2 wire bytes (UDP payload + 42B Eth/IP/UDP headers)
-            // to the non-blocking EDT pacer so pacing matches actual wire-rate policers.
-            if has_data_frame && pacing_bps < 500_000_000 {
-                self.pacer.charge(wire_len as u64 + 42, pacing_bps, sent_at);
-            }
-
-            match &mut self.ctrl {
-                ModeController::Retransmit { cc, .. } => {
-                    cc.on_packet_sent(wire_len as u64, sent_at);
-                }
-                ModeController::Fec {
-                    rtt_window_active,
-                    rtt_window_start,
-                    ..
-                } => {
-                    if !*rtt_window_active && ack_eliciting {
-                        *rtt_window_active = true;
-                        *rtt_window_start = sent_at;
-                    }
-                }
-            }
-
-            self.arq.on_packet_sent(SentPacket {
-                pn,
-                sent_at,
-                bytes: wire_len,
-                ack_eliciting,
-                is_pmtud_probe: false,
-                is_fec_repair: false,
-                frames,
-            });
+            self.record_sent(packet, has_data_frame, pacing_bps);
 
             // In FEC Mode only: feed active data packets (and interleaved control packets while
             // an RLC block window is open so source PNs remain contiguous without generating
@@ -1999,6 +2300,10 @@ impl ConnDriver {
         st.retransmissions = self.retransmissions;
         st.fec_frames_rejected = self.fec_frames_rejected;
         st.path_cache_hit = self.path_cache_hit;
+        if let Some(path) = &self.retx_peak {
+            st.warm_start_peak_bps = path.rate;
+            st.rx_warm_started = path.reverse;
+        }
         st.active_streams = self.mux.active_stream_count();
         st.peer_addr = self.peer_addr;
         match &self.ctrl {
@@ -2013,12 +2318,16 @@ impl ConnDriver {
                 st.fec_allocated = true;
                 st.fec_codec = *fec_codec;
                 st.fec_redundancy_bps = *last_redundancy_bps;
+                if optimizer.resumed_full_rate {
+                    st.startup_profile = "fec-full";
+                }
                 st.optimizer_x = d.x;
                 st.optimizer_y = d.y;
                 st.optimizer_utility = d.utility;
                 st.cc_algo = None;
             }
-            ModeController::Retransmit { cc_algo, .. } => {
+            ModeController::Retransmit { cc_algo, cc } => {
+                st.startup_profile = cc.startup_profile();
                 st.fec_allocated = false;
                 st.fec_codec = FecCodec::None;
                 st.fec_redundancy_bps = 0;
@@ -2473,6 +2782,8 @@ async fn run_server_demux(
             tx_keys,
             rx_keys,
             fec_cfg: config.fec,
+            startup: config.startup,
+            startup_overrides: config.startup_overrides,
             cc_cfg: config.congestion,
             mtu_cfg: config.mtu,
             perf: config.perf,
@@ -2972,6 +3283,8 @@ impl AdtpClientPool {
                             tx_keys,
                             rx_keys,
                             fec_cfg: self.config.fec,
+                            startup: self.config.startup,
+                            startup_overrides: self.config.startup_overrides,
                             cc_cfg: self.config.congestion,
                             mtu_cfg: self.config.mtu,
                             perf: self.config.perf,
@@ -3006,5 +3319,31 @@ impl AdtpClientPool {
         }
 
         Err(AdtpError::HandshakeTimeout)
+    }
+}
+
+#[cfg(test)]
+mod rx_sampler_tests {
+    use super::*;
+
+    #[test]
+    fn requires_real_rtt_and_two_consecutive_windows() {
+        let mut rx = RxSampler::default();
+        let mut rtt = crate::arq::RttEstimator::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert!(rx.record(64 * 1024, start));
+        assert!(!rx.record(32 * 1024, at(20)));
+        assert!(rx.peak.is_none());
+        rx.record(200_000, at(150));
+        rx.record(100_000, at(170));
+        assert!(rx.peak.is_none());
+        rx.record(80_000, at(190));
+        assert!(rx.hint(&rtt).is_none());
+        rtt.update(40_000, 0);
+        let hint = rx.hint(&rtt).unwrap();
+        assert_eq!(hint.rate, 4_000_000);
+        assert_eq!(hint.rtt_us, 40_000);
+        assert!(hint.reverse);
     }
 }

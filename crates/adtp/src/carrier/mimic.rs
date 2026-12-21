@@ -823,6 +823,12 @@ fn build_mimic_data_packet(flags: u8, seq: u32, ack: u32, inner_pkt: &[u8]) -> V
 }
 
 #[cfg(target_os = "linux")]
+fn single_frame(payload: &[u8]) -> Option<&[u8]> {
+    let (prefix, inner) = payload.split_first_chunk::<2>()?;
+    (!inner.is_empty() && usize::from(u16::from_be_bytes(*prefix)) == inner.len()).then_some(inner)
+}
+
+#[cfg(target_os = "linux")]
 fn unpack_length_framed_packets(
     tcp_payload: &[u8],
     src: SocketAddr,
@@ -1129,6 +1135,14 @@ impl PacketCarrier for MimicCarrier {
                         let _ = self.socket.send_to(&ack_pkt, src).await;
                     }
 
+                    // The common case is one complete frame. Avoid allocating a
+                    // Bytes and pushing it through ready_rx just to copy it back.
+                    if let Some(inner) = single_frame(tcp_payload) {
+                        let n = inner.len().min(buf.len());
+                        buf[..n].copy_from_slice(&inner[..n]);
+                        return Ok((n, src));
+                    }
+
                     let first = {
                         let mut q = self.ready_rx.lock().unwrap();
                         unpack_length_framed_packets(tcp_payload, src, &mut q);
@@ -1216,5 +1230,14 @@ mod tests {
         let mut elf = tiny_elf();
         elf[shoff + 128 + 32..shoff + 128 + 40].copy_from_slice(&4096u64.to_le_bytes());
         assert!(extract_elf_section(&elf, "tc/egress").is_err());
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn single_frame_requires_exact_nonempty_length() {
+    assert_eq!(single_frame(&[0, 1, 42]), Some(&[42][..]));
+    for data in [&[0][..], &[0, 0], &[0, 2, 1], &[0, 1, 42, 0, 1, 43]] {
+        assert_eq!(single_frame(data), None);
     }
 }

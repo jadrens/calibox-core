@@ -4,7 +4,8 @@
 use std::time::{Duration, Instant};
 
 use crate::arq::{DeliveryRateSample, MIN_RTT_FILTER_WINDOW};
-use crate::config::CcAlgo;
+use crate::config::{CcAlgo, Startup, StartupOverrides};
+use crate::retx_ml::{Advisor, Profile};
 
 /// Default initial congestion window (24 KiB ≈ 17 MSS: 1.6x Linux TCP IW10 for fast WAN
 /// ramp-up while fitting cleanly inside 32 KiB shallow ISP token-bucket policers on RTT 1).
@@ -40,9 +41,116 @@ impl Default for CcStateSnapshot {
     }
 }
 
+/// Peak physical delivery measured over a full bulk RTT.
+#[derive(Clone, Copy, Debug)]
+pub struct RetxPath {
+    pub(crate) reverse: bool,
+    pub(crate) rate: u64,
+    pub(crate) rtt_us: u64,
+    pub(crate) observed: Instant,
+}
+
+struct Resume {
+    path: RetxPath,
+    flight: u64,
+    pace: u64,
+    sent: u64,
+    first_ack: Option<Instant>,
+    delivered: u64,
+}
+
+// Only probe with real queued data. A low delivery sample without an actual
+// attempt at the old peak says nothing about the new path capacity.
+struct PeakProbe {
+    target: u64,
+    train: Option<Instant>,
+    bytes: u64,
+    attempted: Option<Instant>,
+    low: Option<RetxPath>,
+    queued_bytes: u64,
+    confirmed: bool,
+}
+
+impl PeakProbe {
+    fn sent(&mut self, bytes: u64, now: Instant) {
+        if self.attempted.is_some() || self.confirmed {
+            return;
+        }
+        let Some(start) = self.train else {
+            self.train = Some(now);
+            return;
+        };
+        self.bytes += bytes;
+        let us = now.saturating_duration_since(start).as_micros();
+        if self.bytes >= INITIAL_CWND_BYTES && us >= 2_000 {
+            if self.bytes as u128 * 1_000_000 >= self.target as u128 * us {
+                self.attempted = Some(now);
+            }
+            self.train = Some(now);
+            self.bytes = 0;
+        }
+    }
+
+    fn observe(&mut self, sample: RetxPath, bulk: bool, pressured: bool) -> Option<RetxPath> {
+        // The first partial ACK can close a window before feedback for
+        // the train arrives. Allow a bounded wait for its queue to appear.
+        let horizon = Duration::from_micros(sample.rtt_us * 4);
+        if self
+            .attempted
+            .is_some_and(|sent| sample.observed.saturating_duration_since(sent) > horizon)
+        {
+            self.attempted = None;
+        }
+        self.train = None;
+        self.bytes = 0;
+        if sample.rate >= self.target * 3 / 4 {
+            self.confirmed = false;
+            self.attempted = None;
+        }
+        if !bulk || sample.rate >= self.target * 3 / 4 {
+            self.low = None;
+            return None;
+        }
+        if let Some(prev) = self.low.take()
+            && sample.observed.saturating_duration_since(prev.observed) <= horizon
+            // A large drop can empty the queue during backoff. Confirm with
+            // another busy RTT below half the peak even if delay recovered.
+            && (pressured || prev.rate.max(sample.rate) < self.target / 2)
+        {
+            self.confirmed = true;
+            return Some(RetxPath {
+                rate: prev.rate.max(sample.rate),
+                ..sample
+            });
+        }
+        if pressured && self.attempted.take().is_some() {
+            self.low = Some(sample);
+        }
+        None
+    }
+}
+
 /// Pluggable congestion control trait.
 pub trait CongestionController: Send + Sync {
     fn algo(&self) -> CcAlgo;
+    fn resume(&mut self, _path: RetxPath) -> bool {
+        false
+    }
+    fn cancel_resume(&mut self) {}
+    fn confirmed_decline(&self) -> bool {
+        false
+    }
+    fn learned_path(&self) -> Option<RetxPath> {
+        None
+    }
+    fn set_startup(&mut self, startup: Startup) {
+        self.configure_startup(startup, StartupOverrides::default());
+    }
+    fn configure_startup(&mut self, _startup: Startup, _overrides: StartupOverrides) {}
+    fn set_ml_startup(&mut self, _enabled: bool) {}
+    fn startup_profile(&self) -> &'static str {
+        "base"
+    }
     fn cwnd_bytes(&self) -> u64;
     fn pacing_rate_bps(&self) -> u64;
     fn on_packet_sent(&mut self, bytes: u64, now: Instant);
@@ -81,6 +189,36 @@ fn apply_clamp(rate: u64, clamp: Option<(u64, Instant)>, now: Instant) -> u64 {
     rate.max(16_384)
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct InitialTrain {
+    first_ack: Option<Instant>,
+    bytes: u64,
+    pub(crate) limit: Option<u64>,
+}
+
+impl InitialTrain {
+    // ACK dispersion inside the initial burst gives an early pacing ceiling.
+    // Ignore compressed ACKs, sparse transfers and later flights. This hint
+    // never raises the pacing rate or enters the bandwidth max filter.
+    pub(crate) fn observe(&mut self, acked: u64, now: Instant, min_rtt_us: u64, initial: u64) {
+        if acked == 0 || self.bytes >= initial / 2 {
+            return;
+        }
+        let Some(start) = self.first_ack else {
+            self.first_ack = Some(now);
+            return;
+        };
+        let elapsed = now.saturating_duration_since(start).as_micros();
+        if elapsed >= u128::from(min_rtt_us / 2) {
+            return;
+        }
+        self.bytes = self.bytes.saturating_add(acked);
+        if elapsed >= 400 && ((initial / 2).min(8_000)..=initial).contains(&self.bytes) {
+            self.limit = Some(self.bytes * 1_035_000 / elapsed as u64);
+        }
+    }
+}
+
 /// BBRv3 congestion controller (Startup + ProbeBW + lightweight ProbeRTT + 12-RTT max-bw filter).
 pub struct Bbr3 {
     cwnd: u64,
@@ -92,12 +230,20 @@ pub struct Bbr3 {
     min_rtt_stamp: Instant,
     srtt_us: u64,
     in_startup: bool,
+    startup: Startup,
+    overrides: StartupOverrides,
     in_probe_rtt: bool,
     probe_rtt_done_at: Option<Instant>,
     has_bw_sample: bool,
     has_rtt_sample: bool,
     window_active: bool,
     startup_stall_rounds: u8,
+    train: InitialTrain,
+    advisor: Option<Advisor>,
+    resume: Option<Resume>,
+    peak_probe: Option<PeakProbe>,
+    previous: Option<RetxPath>,
+    learned: Option<RetxPath>,
     prev_round_bw: u64,
     probe_phase: u8,
     probe_up_rounds: u8,
@@ -131,12 +277,20 @@ impl Bbr3 {
             min_rtt_stamp: now,
             srtt_us: snap.srtt_us.max(1_000),
             in_startup: true,
+            startup: Startup::Normal,
+            overrides: StartupOverrides::default(),
             in_probe_rtt: false,
             probe_rtt_done_at: None,
             has_bw_sample: hot_switched,
             has_rtt_sample: hot_switched,
             window_active: hot_switched,
             startup_stall_rounds: 0,
+            train: InitialTrain::default(),
+            advisor: None,
+            resume: None,
+            peak_probe: None,
+            previous: None,
+            learned: None,
             prev_round_bw: if hot_switched { init_bw } else { 0 },
             probe_phase: 0,
             probe_up_rounds: 0,
@@ -181,19 +335,119 @@ impl Bbr3 {
 }
 
 impl CongestionController for Bbr3 {
+    fn learned_path(&self) -> Option<RetxPath> {
+        self.learned
+    }
+
+    fn confirmed_decline(&self) -> bool {
+        self.peak_probe
+            .as_ref()
+            .is_some_and(|probe| probe.confirmed)
+    }
+
+    fn resume(&mut self, path: RetxPath) -> bool {
+        // Reverse traffic proves neither symmetry nor forward capacity.
+        let (rate, flight) = if path.reverse {
+            let rate = (path.rate / 2).min(8_000_000);
+            (rate, (rate * path.rtt_us / 2_000_000).min(64 * 1024))
+        } else {
+            // Scale the history overlay independently of ACK-driven growth.
+            let (percent, cap, thirds) = match self.startup {
+                Startup::Conservative => (50, 32, 2),
+                Startup::Normal => (100, 64, 2),
+                Startup::Aggressive => (100, 128, 3),
+                Startup::Insane => (100, 256, 4),
+            };
+            let percent = self.overrides.retx_warm_percent.unwrap_or(percent);
+            let cap = self.overrides.retx_warm_cap_mb_s.unwrap_or(cap);
+            let rate = (path.rate.saturating_mul(u64::from(percent)) / 100).min(u64::from(cap) * 1_000_000);
+            let bdp = rate * path.rtt_us / 1_000_000;
+            let flight = match self.overrides.retx_warm_bdp_percent {
+                Some(p) => bdp * u64::from(p) / 100,
+                None => bdp * thirds / 3,
+            };
+            (rate, flight.min(self.overrides.warm_cap(self.startup)))
+        };
+        if flight <= self.overrides.initial_cwnd(self.startup) || self.has_rtt_sample {
+            return false;
+        }
+        // History is an overlay. Keep normal ACK growth, ML and the bandwidth
+        // filter independent so removing the hint reveals the live controller.
+        self.peak_probe = (!path.reverse).then_some(PeakProbe {
+            target: path.rate,
+            train: None,
+            bytes: 0,
+            attempted: None,
+            low: None,
+            queued_bytes: 0,
+            confirmed: false,
+        });
+        self.resume = Some(Resume {
+            path,
+            flight,
+            pace: rate,
+            sent: 0,
+            first_ack: None,
+            delivered: 0,
+        });
+        true
+    }
+
+    fn cancel_resume(&mut self) {
+        self.resume = None;
+    }
+
+    fn configure_startup(&mut self, startup: Startup, overrides: StartupOverrides) {
+        if !self.window_active && !self.has_rtt_sample && self.resume.is_none() {
+            self.startup = startup;
+            self.overrides = overrides;
+            self.cwnd = overrides.initial_cwnd(startup);
+            self.pacing_rate = overrides.initial_pacing(startup);
+        }
+    }
+
+    fn set_ml_startup(&mut self, enabled: bool) {
+        self.advisor = (enabled && !self.has_rtt_sample).then(Advisor::default);
+    }
+
+    fn startup_profile(&self) -> &'static str {
+        self.advisor.as_ref().map_or("base", |a| a.profile.name())
+    }
+
     fn algo(&self) -> CcAlgo {
         CcAlgo::Bbr3
     }
 
     fn cwnd_bytes(&self) -> u64 {
-        self.cwnd
+        self.resume
+            .as_ref()
+            .map_or(self.cwnd, |t| self.cwnd.max(t.flight))
     }
 
     fn pacing_rate_bps(&self) -> u64 {
-        self.pacing_rate
+        match &self.resume {
+            // Preserve the normal initial burst. Before feedback, only bytes
+            // beyond the cold initial window need the historical pacer.
+            Some(t) if !self.has_rtt_sample && t.sent >= self.overrides.initial_cwnd(self.startup) => t.pace,
+            Some(t) if self.has_rtt_sample => self.pacing_rate.max(t.pace),
+            _ => self.pacing_rate,
+        }
     }
 
     fn on_packet_sent(&mut self, bytes: u64, now: Instant) {
+        if let Some(probe) = &mut self.peak_probe
+            && !self.in_probe_rtt
+            && (self.in_startup || self.probe_phase == 0)
+            && self
+                .resume
+                .as_ref()
+                .is_none_or(|t| t.sent >= self.overrides.initial_cwnd(self.startup))
+        {
+            probe.sent(bytes, now);
+        }
+        if let Some(t) = &mut self.resume {
+            t.sent += bytes;
+        }
         if !self.window_active && bytes > 0 {
             self.window_active = true;
             self.window_start = now;
@@ -201,6 +455,11 @@ impl CongestionController for Bbr3 {
     }
 
     fn on_rate_sample(&mut self, sample: DeliveryRateSample) {
+        if sample.is_app_limited
+            && let Some(advisor) = &mut self.advisor
+        {
+            advisor.inactive = true;
+        }
         if sample.delivery_rate_bps == 0 {
             return;
         }
@@ -230,6 +489,22 @@ impl CongestionController for Bbr3 {
         queueing_delay_us: u64,
         now: Instant,
     ) {
+        if let Some(trial) = &mut self.resume {
+            let base = trial.path.rtt_us;
+            let elapsed = now.saturating_duration_since(*trial.first_ack.get_or_insert(now));
+            trial.delivered += phys_acked_bytes;
+            let slow =
+                elapsed >= Duration::from_micros(base / 2) && trial.delivered < trial.flight / 4;
+            if lost_bytes > 0
+                || slow
+                || min_rtt_us.abs_diff(base) > (base / 4).max(2_000)
+                || queueing_delay_us > (base / 8).clamp(4_000, 15_000)
+            {
+                self.cancel_resume();
+            } else if trial.delivered >= trial.flight * 3 / 4 {
+                self.resume = None;
+            }
+        }
         self.srtt_us = srtt_us.max(1_000);
         let incoming_min_rtt = min_rtt_us.max(1_000);
         let mut route_min_rtt_jumped = false;
@@ -308,6 +583,9 @@ impl CongestionController for Bbr3 {
         // first partial ACK arriving after an idle/handshake gap does not poison btl_bw or
         // trigger premature STARTUP exit.
         let congested_now = queueing_delay_us > (self.min_rtt_us / 4).max(15_000);
+        if congested_now && let Some(probe) = &mut self.peak_probe {
+            probe.queued_bytes += phys_acked_bytes;
+        }
         if elapsed >= win_dur && (self.delivered_in_window + self.lost_in_window) >= min_sample_bytes
         {
             let raw_bw = ((self.delivered_in_window as f64) / elapsed.as_secs_f64().max(0.001)) as u64;
@@ -317,6 +595,40 @@ impl CongestionController for Bbr3 {
             } else {
                 0
             };
+            let bulk = !self.in_probe_rtt
+                && self.window_has_non_app_limited
+                && (2_000..=500_000).contains(&self.min_rtt_us)
+                && self.delivered_in_window >= INITIAL_CWND_BYTES;
+            let sample = RetxPath {
+                reverse: false,
+                rate: raw_bw,
+                rtt_us: self.min_rtt_us,
+                observed: now,
+            };
+            let pressured = congested_now || loss_bps > 200;
+            if let Some(probe) = &mut self.peak_probe {
+                let queued = std::mem::take(&mut probe.queued_bytes);
+                let pressure = loss_bps > 200 || queued >= self.delivered_in_window / 4;
+                if let Some(lower) = probe.observe(sample, bulk, pressure) {
+                    self.learned = Some(lower);
+                }
+            }
+            if bulk && !pressured {
+                if let Some(prev) = self.previous.replace(sample)
+                    && now.duration_since(prev.observed) <= win_dur * 3
+                    && prev.rtt_us.abs_diff(sample.rtt_us) <= sample.rtt_us / 4
+                {
+                    let peak = prev.rate.max(raw_bw);
+                    if self.learned.is_none_or(|old| peak > old.rate) {
+                        self.learned = Some(RetxPath {
+                            rate: peak,
+                            ..sample
+                        });
+                    }
+                }
+            } else {
+                self.previous = None;
+            }
             let window_app_limited = self.window_has_sampler && !self.window_has_non_app_limited;
             // Use full-RTT window average on steady bulk traffic (immune to sub-RTT burst spikes),
             // and use the packet-level DeliveryRateSample when the window is app-limited
@@ -385,14 +697,17 @@ impl CongestionController for Bbr3 {
                         // rounds with < 25% bandwidth growth (1.25x threshold). Under non-congestive
                         // random loss (>1.5%), require 4 rounds so a single retransmission gap does
                         // not exit STARTUP prematurely.
-                        let stall_limit = if !congested_now && loss_bps > 150 { 4 } else { 3 };
-                        if self.prev_round_bw == 0 || self.btl_bw >= (self.prev_round_bw * 125) / 100
-                        {
+                        let stall_limit = self.overrides.retx_stall_rounds
+                            .unwrap_or(if !congested_now && loss_bps > 150 { 4 } else { 3 });
+                        // A 25% flight cap cannot reliably clear a 25% growth test.
+                        let progress = u64::from(self.overrides.retx_progress_percent
+                            .unwrap_or(if self.startup == Startup::Conservative { 110 } else { 125 }));
+                        if self.prev_round_bw == 0 || self.btl_bw >= self.prev_round_bw * progress / 100 {
                             self.prev_round_bw = self.btl_bw;
                             self.startup_stall_rounds = 0;
                         } else {
                             self.startup_stall_rounds = self.startup_stall_rounds.saturating_add(1);
-                            if self.startup_stall_rounds >= stall_limit {
+                            if u16::from(self.startup_stall_rounds) >= stall_limit {
                                 self.in_startup = false;
                             }
                         }
@@ -453,7 +768,8 @@ impl CongestionController for Bbr3 {
             self.window_start = now;
         }
 
-        let rtt_for_bdp = self.srtt_us.max(self.min_rtt_us).max(2_000);
+        // Queuing increases the smoothed RTT, not the path capacity.
+        let rtt_for_bdp = self.min_rtt_us.max(2_000);
         let bdp = (self.btl_bw as u128 * rtt_for_bdp as u128 / 1_000_000) as u64;
         if is_ultra_low_rtt {
             let target_cwnd = ((bdp as u128 * 225) / 100) as u64;
@@ -473,11 +789,20 @@ impl CongestionController for Bbr3 {
             return;
         }
 
-        // BBRv3 STARTUP (2.77x pacing gain, 2.89x cwnd gain) vs 6-RTT ProbeBW cycle:
+        // Normal STARTUP retains 2.77x pacing and 2.89x cwnd gain. Other tiers
+        // use the nominal ACK growth factor for both. All share the 6-RTT ProbeBW cycle:
         // 0=UP(1.15x initial probe -> 1.35x -> 1.75x only when bw genuinely grows, held 1.5*SRTT),
         // 1=DOWN(0.85x), 2..=5=CRUISE(1.0x, 2.25x cwnd)
         let (gain_num, gain_den, cwnd_num, cwnd_den) = if self.in_startup {
-            (277u64, 100u64, 289u64, 100u64)
+            let (pace, window) = if self.startup == Startup::Normal {
+                (277, 289)
+            } else {
+                let gain = 100 + 25 * self.startup.growth_quarters() as u16;
+                (gain, gain)
+            };
+            let pace = self.overrides.retx_pacing_gain_percent.unwrap_or(pace);
+            let window = self.overrides.retx_cwnd_gain_percent.unwrap_or(window);
+            (u64::from(pace), 100, u64::from(window), 100)
         } else {
             let phase_dur = if self.probe_phase == 0 {
                 Duration::from_micros((self.srtt_us.saturating_mul(3)) / 2)
@@ -506,31 +831,82 @@ impl CongestionController for Bbr3 {
         };
 
         let target_cwnd = ((bdp as u128 * cwnd_num as u128) / cwnd_den as u128) as u64;
-        if self.in_startup {
-            // During STARTUP, allow immediate ACK-clocked exponential cwnd growth
-            // (2x per RTT) whenever the path is not congested so random loss batches
-            // do not stall the first 1-4 RTTs.
-            let ack_grown = if !congested_now {
-                self.cwnd.saturating_add(phys_acked_bytes)
-            } else {
-                self.cwnd
-            };
-            self.cwnd = target_cwnd
-                .max(ack_grown)
-                .clamp(INITIAL_CWND_BYTES, MAX_CWND_BYTES);
-        } else {
-            self.cwnd = target_cwnd.clamp(INITIAL_CWND_BYTES, MAX_CWND_BYTES);
-        }
-
         let raw_rate = if self.in_startup {
-            let bbr_rate = ((self.btl_bw as u128 * gain_num as u128) / gain_den as u128) as u64;
-            let cwnd_rate = ((self.cwnd as u128 * 1_000_000) / rtt_for_bdp as u128) as u64;
-            if !self.has_bw_sample {
-                self.pacing_rate.max(cwnd_rate.saturating_mul(2))
+            self.train.observe(phys_acked_bytes, now, self.min_rtt_us, self.overrides.initial_cwnd(self.startup));
+            let profile = if let Some(advisor) = &mut self.advisor
+                && !advisor.inactive
+            {
+                advisor.observe(
+                    self.min_rtt_us,
+                    self.train.bytes,
+                    self.train.limit,
+                    phys_acked_bytes,
+                    lost_bytes,
+                    queueing_delay_us,
+                );
+                advisor.profile
             } else {
-                bbr_rate.max(cwnd_rate)
+                Profile::Base
+            };
+            // A partial first ACK must not turn the default bandwidth into a
+            // multi-megabyte flight before the first measured window.
+            // Profiles can adjust ACK growth and lower the pacing ceiling. Queue and window
+            // guards still apply independently of the selected profile.
+            let growth = if congested_now {
+                0
+            } else if self.advisor.is_some() {
+                phys_acked_bytes.saturating_mul(profile.growth_quarters()) / 4
+            } else {
+                phys_acked_bytes.saturating_mul(self.overrides.growth_percent(self.startup)) / 100
+            };
+            let grown = self.cwnd.saturating_add(growth);
+            let target = if self.has_bw_sample { target_cwnd } else { 0 };
+            let initial = self.overrides.initial_cwnd(self.startup);
+            // Several new connections can share the same queue. Bound the
+            // conservative flight after measuring capacity, leaving room for
+            // the first small windows to grow despite partial delivery samples.
+            let conservative = self.startup == Startup::Conservative;
+            let flight_limit = self.overrides.retx_flight_limit_percent.unwrap_or(if conservative { 125 } else { 0 });
+            let max_flight = if flight_limit > 0 && self.has_bw_sample {
+                (bdp.saturating_mul(u64::from(flight_limit)) / 100).clamp(initial * 4, MAX_CWND_BYTES)
+            } else {
+                MAX_CWND_BYTES
+            };
+            self.cwnd = grown.max(target).clamp(initial, max_flight);
+            let cwnd_rate = self.cwnd * 1_000_000 / rtt_for_bdp;
+            let measured = if self.has_bw_sample { self.btl_bw } else { 0 };
+            let estimate = measured.max(self.max_sampler_bw_in_window);
+            let startup_rate = (estimate.saturating_mul(gain_num) / gain_den).max(cwnd_rate);
+            // Keep probing above verified delivery even if the first ACKs
+            // underestimated the link. Discard the ceiling after STARTUP.
+            let startup_rate = if let Some(limit) = self.train.limit {
+                let ceiling = if self.advisor.is_some() {
+                    profile.ceiling(limit)
+                } else {
+                    match self.overrides.probe_percent(self.startup) {
+                        0 => startup_rate,
+                        percent => limit * percent / 100,
+                    }
+                };
+                startup_rate.min(
+                    ceiling
+                        .max(estimate.saturating_mul(105) / 100)
+                        .max(initial * 1_000_000 / rtt_for_bdp),
+                )
+            } else {
+                startup_rate
+            };
+            if self.overrides.retx_early_brake.unwrap_or(conservative) && self.has_bw_sample
+                && queueing_delay_us > (self.min_rtt_us / 32).clamp(2_000, 5_000)
+            {
+                startup_rate.min(measured)
+            } else if queueing_delay_us > (self.min_rtt_us / 16).clamp(4_000, 10_000) && self.has_bw_sample {
+                estimate
+            } else {
+                startup_rate
             }
         } else {
+            self.cwnd = target_cwnd.clamp(INITIAL_CWND_BYTES, MAX_CWND_BYTES);
             ((self.btl_bw as u128 * gain_num as u128) / gain_den as u128) as u64
         };
         self.pacing_rate = apply_clamp(raw_rate, self.clamp, now);
@@ -880,6 +1256,275 @@ pub fn hot_switch_cc(
 mod tests {
     use super::*;
 
+    fn trial_path(now: Instant) -> RetxPath {
+        RetxPath {
+            reverse: false,
+            rate: 12_000_000,
+            rtt_us: 100_000,
+            observed: now,
+        }
+    }
+
+    #[test]
+    fn startup_tiers_control_first_flight_growth_and_history() {
+        let now = Instant::now();
+        for (tier, initial_kib, quarters, expected_flight) in [
+            (Startup::Conservative, 12, 2, 128 * 1024),
+            (Startup::Normal, 24, 7, 512 * 1024),
+            (Startup::Aggressive, 48, 10, 2 * 1024 * 1024),
+            (Startup::Insane, 96, 16, 3_200_000),
+        ] {
+            let mut cc = Bbr3::from_snapshot(&Default::default());
+            cc.set_startup(tier);
+            let initial = initial_kib * 1024;
+            assert_eq!(cc.cwnd_bytes(), initial);
+            assert_eq!(cc.pacing_rate_bps(), tier.initial_pacing());
+            cc.on_packet_sent(initial, now);
+            cc.on_ack(1200, 0, 0, 100_000, 100_000, 0, now);
+            assert_eq!(cc.cwnd_bytes(), initial + 300 * quarters);
+
+            let mut warm = Bbr3::from_snapshot(&Default::default());
+            warm.set_startup(tier);
+            assert!(warm.resume(RetxPath {
+                rate: 24_000_000,
+                ..trial_path(now)
+            }));
+            assert_eq!(warm.cwnd_bytes(), expected_flight);
+            warm.on_packet_sent(initial, now);
+            let rate = if tier == Startup::Conservative { 12_000_000 } else { 24_000_000 };
+            assert_eq!(warm.pacing_rate_bps(), rate);
+            warm.on_ack(1200, 0, 0, 100_000, 100_000, 25_000, now);
+            assert!(warm.resume.is_none());
+        }
+    }
+
+    #[test]
+    fn insane_history_respects_transport_window_bound() {
+        let mut cc = Bbr3::from_snapshot(&Default::default());
+        cc.set_startup(Startup::Insane);
+        assert!(cc.resume(RetxPath {
+            rate: 200_000_000,
+            rtt_us: 500_000,
+            ..trial_path(Instant::now())
+        }));
+        assert_eq!(cc.cwnd_bytes(), MAX_CWND_BYTES);
+    }
+
+    #[test]
+    fn reverse_hint_is_bounded_and_never_confirms_a_send_peak() {
+        let now = Instant::now();
+        let mut cc = Bbr3::from_snapshot(&Default::default());
+        assert!(cc.resume(RetxPath {
+            reverse: true,
+            ..trial_path(now)
+        }));
+        assert_eq!(cc.cwnd_bytes(), 64 * 1024);
+        cc.on_packet_sent(INITIAL_CWND_BYTES, now);
+        assert_eq!(cc.pacing_rate_bps(), 6_000_000);
+        assert!(cc.peak_probe.is_none() && cc.learned_path().is_none());
+        cc.on_ack(1200, 0, 0, 100_000, 100_000, 25_000, now);
+        assert!(cc.resume.is_none() && !cc.confirmed_decline());
+    }
+
+    #[test]
+    fn resume_is_bounded_and_waits_for_delivery() {
+        let now = Instant::now();
+        let mut cc = Bbr3::from_snapshot(&Default::default());
+        assert!(!cc.resume(RetxPath {
+            rate: 100_000,
+            ..trial_path(now)
+        }));
+        assert!(cc.resume(trial_path(now)));
+        assert_eq!(cc.cwnd_bytes(), 512 * 1024);
+        assert_eq!(
+            cc.pacing_rate_bps(),
+            CcStateSnapshot::default().pacing_rate_bps
+        );
+        cc.on_packet_sent(INITIAL_CWND_BYTES, now);
+        assert_eq!(cc.pacing_rate_bps(), 12_000_000);
+        cc.on_ack(1200, 0, 0, 100_000, 100_000, 0, now);
+        assert_eq!(cc.cwnd_bytes(), 512 * 1024);
+        assert!(!cc.has_bw_sample);
+        cc.on_ack(
+            400_000,
+            0,
+            0,
+            100_000,
+            100_000,
+            0,
+            now + Duration::from_millis(45),
+        );
+        assert!(cc.resume.is_none());
+        assert!(cc.learned_path().is_none());
+        assert_eq!(cc.pacing_rate_bps(), cc.pacing_rate);
+    }
+
+    #[test]
+    fn history_never_caps_a_faster_live_controller() {
+        let now = Instant::now();
+        let mut warm = Bbr3::from_snapshot(&Default::default());
+        let mut cold = Bbr3::from_snapshot(&Default::default());
+        assert!(warm.resume(RetxPath {
+            rate: 3_000_000,
+            ..trial_path(now)
+        }));
+        for cc in [&mut warm, &mut cold] {
+            cc.set_ml_startup(true);
+            cc.on_packet_sent(INITIAL_CWND_BYTES, now);
+        }
+        for ms in 1..=20 {
+            let t = now + Duration::from_millis(ms);
+            for cc in [&mut warm, &mut cold] {
+                cc.on_rate_sample(DeliveryRateSample {
+                    delivery_rate_bps: 12_000_000,
+                    is_app_limited: false,
+                    delivered: 10_000,
+                    interval_us: 833,
+                });
+                cc.on_ack(10_000, 0, 0, 100_000, 100_000, 0, t);
+            }
+            assert!(warm.cwnd_bytes() >= cold.cwnd_bytes());
+            assert!(warm.pacing_rate_bps() >= cold.pacing_rate_bps());
+            assert_eq!(warm.startup_profile(), cold.startup_profile());
+            assert_eq!(warm.bw_window, cold.bw_window);
+        }
+        assert!(warm.resume.is_none());
+        assert_eq!(warm.cwnd_bytes(), cold.cwnd_bytes());
+        assert_eq!(warm.pacing_rate_bps(), cold.pacing_rate_bps());
+    }
+
+    #[test]
+    fn resume_falls_back_on_loss_delay_route_shift_and_slow_delivery() {
+        let now = Instant::now();
+        for (lost, queue, rtt, ms) in [
+            (1200, 0, 100_000, 1),
+            (0, 20_000, 100_000, 5),
+            (0, 0, 60_000, 1),
+            (0, 0, 100_000, 55),
+        ] {
+            let mut cc = Bbr3::from_snapshot(&Default::default());
+            assert!(cc.resume(trial_path(now)));
+            cc.on_ack(1200, 0, 0, 100_000, 100_000, 0, now);
+            cc.on_ack(
+                1200,
+                0,
+                lost,
+                rtt,
+                rtt,
+                queue,
+                now + Duration::from_millis(ms),
+            );
+            assert_eq!(cc.cwnd_bytes(), cc.cwnd);
+            assert!(cc.cwnd < 40_000);
+            assert!(cc.resume.is_none() && !cc.has_bw_sample);
+        }
+    }
+
+    #[test]
+    fn history_requires_consecutive_bulk_windows() {
+        let mut now = Instant::now();
+        let mut cc = Bbr3::from_snapshot(&Default::default());
+        cc.on_packet_sent(1200, now);
+        for (i, delivered) in [400_000, 500_000, 600_000, 450_000].into_iter().enumerate() {
+            now += Duration::from_millis(100);
+            cc.on_rate_sample(DeliveryRateSample {
+                delivery_rate_bps: 8_000_000,
+                is_app_limited: i < 2,
+                delivered,
+                interval_us: 100_000,
+            });
+            cc.on_ack(delivered, 0, 0, 100_000, 100_000, 0, now);
+            assert_eq!(cc.learned_path().is_some(), i == 3);
+        }
+        assert_eq!(cc.learned_path().unwrap().rate, 6_000_000);
+    }
+
+    #[test]
+    fn partial_ack_does_not_consume_probe_but_stale_attempts_expire() {
+        let start = Instant::now();
+        for (delay, expected) in [(200, true), (600, false)] {
+            let mut cc = Bbr3::from_snapshot(&Default::default());
+            assert!(cc.resume(trial_path(start)));
+            let probe = cc.peak_probe.as_mut().unwrap();
+            probe.sent(1200, start);
+            probe.sent(36_000, start + Duration::from_millis(3));
+            let sample = |ms| RetxPath {
+                reverse: false,
+                rate: 2_000_000,
+                rtt_us: 100_000,
+                observed: start + Duration::from_millis(ms),
+            };
+            assert!(probe.observe(sample(100), false, false).is_none());
+            assert!(probe.observe(sample(delay), true, true).is_none());
+            assert_eq!(
+                probe.observe(sample(delay + 100), true, true).is_some(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn queue_drain_needs_stronger_delivery_evidence() {
+        let now = Instant::now();
+        for (rate, lower) in [(4_000_000, true), (7_000_000, false)] {
+            let mut cc = Bbr3::from_snapshot(&Default::default());
+            assert!(cc.resume(trial_path(now)));
+            let probe = cc.peak_probe.as_mut().unwrap();
+            probe.sent(1200, now);
+            probe.sent(48_000, now + Duration::from_millis(4));
+            let sample = |ms| RetxPath {
+                reverse: false,
+                rate,
+                rtt_us: 100_000,
+                observed: now + Duration::from_millis(ms),
+            };
+            assert!(probe.observe(sample(100), true, true).is_none());
+            assert_eq!(probe.observe(sample(200), true, false).is_some(), lower);
+        }
+    }
+
+    #[test]
+    fn downgrade_needs_a_real_peak_attempt_pressure_and_two_bulk_windows() {
+        for (offered, limited, queue, expect_lower) in [
+            (6_000_000, false, 35_000, false),
+            (12_000_000, true, 35_000, false),
+            (12_000_000, false, 0, false),
+            (12_000_000, false, 35_000, true),
+        ] {
+            let start = Instant::now();
+            let mut cc = Bbr3::from_snapshot(&Default::default());
+            assert!(cc.resume(trial_path(start)));
+            cc.on_packet_sent(INITIAL_CWND_BYTES, start);
+            for ms in 1..=10 {
+                cc.on_packet_sent(offered / 1000, start + Duration::from_millis(ms));
+            }
+            for round in 1..=2 {
+                let now = start + Duration::from_millis(100 * round);
+                cc.on_rate_sample(DeliveryRateSample {
+                    delivery_rate_bps: 4_000_000,
+                    is_app_limited: limited,
+                    delivered: 400_000,
+                    interval_us: 100_000,
+                });
+                cc.on_ack(400_000, 0, 0, 100_000, 100_000, queue, now);
+                assert_eq!(cc.confirmed_decline(), expect_lower && round == 2);
+            }
+            if expect_lower {
+                assert_eq!(cc.learned_path().unwrap().rate, 4_000_000);
+                cc.on_ack(
+                    1_200_000,
+                    0,
+                    0,
+                    100_000,
+                    100_000,
+                    0,
+                    start + Duration::from_millis(300),
+                );
+                assert!(!cc.confirmed_decline());
+            }
+        }
+    }
+
     #[test]
     fn hot_switch_preserves_state_and_clamps_first_rtt() {
         let now = Instant::now();
@@ -899,6 +1544,59 @@ mod tests {
         brutal.on_ack(4000, 0, 0, 40_000, 30_000, 5_000, now + Duration::from_millis(5));
         assert!(brutal.pacing_rate_bps() <= 5_000_000);
         assert!(brutal.pacing_rate_bps() >= 3_000_000);
+    }
+
+    #[test]
+    fn ml_does_not_override_application_limits_or_hot_switches() {
+        let mut bbr = Bbr3::from_snapshot(&CcStateSnapshot::default());
+        assert!(bbr.advisor.is_none());
+        bbr.set_ml_startup(true);
+        bbr.on_rate_sample(DeliveryRateSample {
+            is_app_limited: true,
+            ..Default::default()
+        });
+        assert!(bbr.advisor.as_ref().unwrap().inactive);
+        bbr.set_ml_startup(false);
+        assert!(bbr.advisor.is_none());
+        let mut switched = Bbr3::from_snapshot(&CcStateSnapshot {
+            bytes_in_flight: 4096,
+            ..Default::default()
+        });
+        switched.set_ml_startup(true);
+        assert!(switched.advisor.is_none());
+    }
+
+    #[test]
+    fn partial_first_ack_does_not_expand_to_unmeasured_bdp() {
+        let mut bbr = Bbr3::from_snapshot(&CcStateSnapshot::default());
+        let now = Instant::now();
+        bbr.on_packet_sent(INITIAL_CWND_BYTES, now);
+        bbr.on_ack(
+            1400,
+            0,
+            0,
+            150_000,
+            150_000,
+            0,
+            now + Duration::from_millis(150),
+        );
+        assert!(!bbr.has_bw_sample);
+        assert!((INITIAL_CWND_BYTES..=INITIAL_CWND_BYTES + 2800).contains(&bbr.cwnd_bytes()));
+        assert!(bbr.pacing_rate_bps() < 1_000_000);
+    }
+
+    #[test]
+    fn initial_ack_spacing_only_limits_startup() {
+        let mut bbr = Bbr3::from_snapshot(&CcStateSnapshot::default());
+        let now = Instant::now();
+        bbr.train.observe(1400, now, bbr.min_rtt_us, bbr.startup.initial_cwnd());
+        bbr.train.observe(8400, now + Duration::from_micros(100), bbr.min_rtt_us, bbr.startup.initial_cwnd());
+        assert_eq!(bbr.train.limit, None, "ignore compressed ACKs");
+        bbr.train.observe(5600, now + Duration::from_micros(1400), bbr.min_rtt_us, bbr.startup.initial_cwnd());
+        assert_eq!(bbr.train.limit, Some(10_350_000));
+        bbr.train.observe(1400, now + Duration::from_millis(100), bbr.min_rtt_us, bbr.startup.initial_cwnd());
+        assert_eq!(bbr.train.limit, Some(10_350_000));
+        assert!(!bbr.has_bw_sample);
     }
 
     #[test]
@@ -1023,5 +1721,90 @@ mod tests {
             bbr.snapshot(0, t0).est_btl_bw_bps >= 15_000_000,
             "higher app-limited sample should raise btl_bw"
         );
+    }
+
+    #[test]
+    fn bbr3_startup_overrides_apply_per_connection_without_changing_defaults() {
+        let t0 = Instant::now();
+        let snap = CcStateSnapshot::default();
+        let mut bbr = Bbr3::from_snapshot(&snap);
+        let default_bbr = Bbr3::from_snapshot(&snap);
+        let overrides = StartupOverrides {
+            initial_cwnd_kib: Some(48),
+            initial_pacing_mib_s: Some(96),
+            ack_growth_percent: Some(50),
+            warm_cap_kib: Some(256),
+            retx_warm_percent: Some(60),
+            retx_warm_bdp_percent: Some(100),
+            retx_warm_cap_mb_s: Some(50),
+            retx_pacing_gain_percent: Some(320),
+            retx_cwnd_gain_percent: Some(300),
+            retx_progress_percent: Some(150),
+            retx_stall_rounds: Some(2),
+            retx_flight_limit_percent: Some(150),
+            retx_early_brake: Some(true),
+            ..StartupOverrides::default()
+        };
+        bbr.configure_startup(Startup::Normal, overrides);
+
+        // Initial cwnd/pacing overrides do not affect a separate default controller.
+        assert_eq!(bbr.cwnd_bytes(), 48 * 1024);
+        assert_eq!(bbr.pacing_rate_bps(), 96 * 1024 * 1024);
+        assert_eq!(default_bbr.cwnd_bytes(), 24 * 1024);
+        assert_eq!(default_bbr.pacing_rate_bps(), 64 * 1024 * 1024);
+
+        // ACK growth uses ack_growth_percent (50%).
+        bbr.on_ack(48 * 1024, 0, 0, 40_000, 40_000, 0, t0);
+        assert_eq!(bbr.cwnd_bytes(), 72 * 1024);
+
+        // Pacing gain, cwnd gain, and flight limit apply on measured bandwidth.
+        // Deliver enough bytes in the 45ms window so the bulk window average reaches ~10 MB/s.
+        bbr.on_rate_sample(DeliveryRateSample {
+            delivery_rate_bps: 10_000_000,
+            is_app_limited: false,
+            delivered: 400_000,
+            interval_us: 40_000,
+        });
+        bbr.on_ack(400_000, 0, 0, 40_000, 40_000, 0, t0 + Duration::from_millis(45));
+        assert!(bbr.has_bw_sample);
+        let measured = bbr.btl_bw;
+        let bdp = measured * 40_000 / 1_000_000;
+        assert_eq!(bbr.cwnd_bytes(), bdp * 150 / 100); // 150% flight limit (below 300% cwnd gain)
+        assert_eq!(bbr.pacing_rate_bps(), measured * 320 / 100); // 320% pacing gain
+
+        // Early brake engages between 2 ms and 4 ms queuing delay when retx_early_brake = true.
+        bbr.on_ack(10_000, 0, 0, 43_000, 43_000, 3_000, t0 + Duration::from_millis(50));
+        assert_eq!(bbr.pacing_rate_bps(), measured);
+
+        // Custom progress_percent (150%) and stall_rounds (2) exit STARTUP when growth is only +30%/round.
+        let mut stall = Bbr3::from_snapshot(&snap);
+        stall.configure_startup(Startup::Normal, overrides);
+        let mut bytes = 40_000u64;
+        for round in 0..4u64 {
+            let t = t0 + Duration::from_millis(round * 50);
+            stall.on_rate_sample(DeliveryRateSample {
+                delivery_rate_bps: bytes * 20,
+                is_app_limited: false,
+                delivered: bytes,
+                interval_us: 50_000,
+            });
+            stall.on_ack(bytes, 0, 0, 40_000, 40_000, 0, t);
+            bytes = bytes * 130 / 100;
+        }
+        assert!(!stall.in_startup, "expected custom stall_rounds/progress_percent to exit STARTUP");
+
+        // Warm-start overrides cap pacing rate and flight window independently.
+        let mut warm = Bbr3::from_snapshot(&snap);
+        warm.configure_startup(Startup::Normal, overrides);
+        let path = RetxPath {
+            reverse: false,
+            rate: 100_000_000,
+            rtt_us: 40_000,
+            observed: t0,
+        };
+        assert!(warm.resume(path));
+        let r = warm.resume.as_ref().unwrap();
+        assert_eq!(r.pace, 50_000_000);
+        assert_eq!(r.flight, 256 * 1024);
     }
 }

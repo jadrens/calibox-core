@@ -343,6 +343,10 @@ impl FecEncoder {
         }
     }
 
+    pub(crate) fn active(&self) -> bool {
+        self.codec != FecCodec::None && self.redundancy_bps != 0
+    }
+
     /// Record a transmitted source packet and emit any scheduled repair packets.
     pub fn on_source_packet(&mut self, pn: u64, plain: &[u8]) -> Vec<FecRepairOutput> {
         if self.codec == FecCodec::None || self.redundancy_bps == 0 {

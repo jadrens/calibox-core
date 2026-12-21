@@ -550,12 +550,22 @@ async fn run_tcp_client(
 // ADTP Server & Client (Real UDP over netkit L2 bridge)
 // ---------------------------------------------------------------------------
 
+fn startup_from_args() -> Result<calibox_adtp::Startup> {
+    let mut args = std::env::args();
+    if !args.any(|a| a == "--startup") {
+        return Ok(Default::default());
+    }
+    let value = args.next().context("missing --startup value")?;
+    serde_json::from_value(serde_json::Value::String(value)).context("invalid --startup")
+}
+
 async fn run_adtp_server(listen: &str, adtp_mode: AdtpMode, dial: i8) -> Result<()> {
     let mut cfg = ServerConfig {
         listen_addr: listen.parse()?,
         psks: vec![TEST_PSK],
         carrier: CarrierKind::Udp,
         mode: adtp_mode,
+        startup: startup_from_args()?,
         dial,
         cipher: CipherSuite::None,
         ..Default::default()
@@ -620,6 +630,7 @@ async fn run_adtp_client(
         psk: Some(TEST_PSK),
         carrier: CarrierKind::Udp,
         mode: adtp_mode,
+        startup: startup_from_args()?,
         dial,
         cipher: CipherSuite::None,
         handshake_timeout_ms: 10_000,
@@ -634,6 +645,8 @@ async fn run_adtp_client(
     }
     cfg.perf.gf256_fec = SimdMode::Simd;
 
+    cfg.congestion.warm_start = !std::env::args().any(|a| a == "--no-warm-start");
+    cfg.congestion.ml_startup = std::env::args().any(|a| a == "--ml-startup");
     let pool = AdtpClientPool::new(cfg)?;
     let payload = Arc::new(vec![0xABu8; 32768]);
     let rounds = repeat.max(1);
@@ -714,12 +727,14 @@ async fn run_adtp_client(
             );
         } else {
             println!(
-                "RESULT proto={label} round={round} cache_hit={} mbps={mbps:.2} elapsed_ms={:.1} red_pct={:.1} fec_rec={} retx={}",
+                "RESULT proto={label} round={round} cache_hit={} mbps={mbps:.2} elapsed_ms={:.1} red_pct={:.1} fec_rec={} retx={} profile={} peak_mbps={:.2}",
                 st.path_cache_hit,
                 elapsed.as_secs_f64() * 1000.0,
                 f64::from(st.fec_redundancy_bps) / 100.0,
                 st.fec_recovered + st.fec_recovered_peer,
-                st.retransmissions
+                st.retransmissions,
+                st.startup_profile,
+                st.warm_start_peak_bps as f64 * 8.0 / 1e6
             );
         }
         conn.close(0, "round-done");

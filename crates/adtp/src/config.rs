@@ -296,6 +296,189 @@ impl Default for AdtpPerf {
     }
 }
 
+/// Local sender policy for FEC and retransmit BBR3. No wire negotiation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Startup {
+    Conservative,
+    #[default]
+    Normal,
+    Aggressive,
+    Insane,
+}
+
+impl Startup {
+    pub(crate) const fn initial_cwnd(self) -> u64 {
+        match self {
+            Self::Conservative => 12 * 1024,
+            Self::Normal => 24 * 1024,
+            Self::Aggressive => 48 * 1024,
+            Self::Insane => 96 * 1024,
+        }
+    }
+
+    pub(crate) const fn initial_pacing(self) -> u64 {
+        let mib_per_sec = match self {
+            Self::Conservative => 32,
+            Self::Normal => 64,
+            Self::Aggressive => 128,
+            Self::Insane => 256,
+        };
+        mib_per_sec * 1024 * 1024
+    }
+
+    /// Extra window per four bytes acknowledged on a clean path.
+    pub(crate) const fn growth_quarters(self) -> u64 {
+        match self {
+            Self::Conservative => 2,
+            Self::Normal => 7,
+            Self::Aggressive => 10,
+            Self::Insane => 16,
+        }
+    }
+
+    pub(crate) const fn warm_cap(self) -> u64 {
+        match self {
+            Self::Conservative => 128 * 1024,
+            Self::Normal => 512 * 1024,
+            Self::Aggressive => 2 * 1024 * 1024,
+            // No separate trial cap. Keep the transport-wide cwnd bound.
+            Self::Insane => crate::cc::MAX_CWND_BYTES,
+        }
+    }
+
+    fn validate(self, cc: CongestionConfig) -> Result<()> {
+        if self != Self::Normal && (cc.ml_startup || !matches!(cc.algo, CcAlgo::Auto | CcAlgo::Bbr3)) {
+            return Err(AdtpError::InvalidConfig(
+                "non-default startup requires FEC or retransmit auto/bbr3 with ml-startup disabled".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Optional per-sender overrides. Integer percentages use 100 for 1.0.
+/// Omitted values keep the selected preset, including its dynamic guards.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct StartupOverrides {
+    pub initial_cwnd_kib: Option<u16>,
+    pub initial_pacing_mib_s: Option<u16>,
+    pub ack_growth_percent: Option<u16>,
+    pub warm_cap_kib: Option<u16>,
+    pub probe_limit_percent: Option<u16>,
+    pub fec_warm_percent: Option<u16>,
+    pub fec_reopen_percent: Option<u16>,
+    pub fec_slow_percent: Option<u16>,
+    pub fec_slow_delay_us: Option<u16>,
+    pub fec_max_rounds: Option<u16>,
+    pub fec_validation_rounds: Option<u16>,
+    pub fec_validation_growth_percent: Option<u16>,
+    pub fec_validation_cap_percent: Option<u16>,
+    pub retx_warm_percent: Option<u16>,
+    pub retx_warm_bdp_percent: Option<u16>,
+    pub retx_warm_cap_mb_s: Option<u16>,
+    pub retx_pacing_gain_percent: Option<u16>,
+    pub retx_cwnd_gain_percent: Option<u16>,
+    pub retx_progress_percent: Option<u16>,
+    pub retx_stall_rounds: Option<u16>,
+    pub retx_flight_limit_percent: Option<u16>,
+    pub retx_early_brake: Option<bool>,
+}
+
+impl StartupOverrides {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub(crate) fn initial_cwnd(&self, tier: Startup) -> u64 {
+        self.initial_cwnd_kib.map_or_else(|| tier.initial_cwnd(), |n| u64::from(n) * 1024)
+    }
+
+    pub(crate) fn initial_pacing(&self, tier: Startup) -> u64 {
+        self.initial_pacing_mib_s.map_or_else(|| tier.initial_pacing(), |n| u64::from(n) * 1024 * 1024)
+    }
+
+    pub(crate) fn warm_cap(&self, tier: Startup) -> u64 {
+        self.warm_cap_kib.map_or_else(|| tier.warm_cap(), |n| u64::from(n) * 1024)
+    }
+
+    pub(crate) fn growth_percent(&self, tier: Startup) -> u64 {
+        self.ack_growth_percent.map_or_else(|| tier.growth_quarters() * 25, u64::from)
+    }
+
+    pub(crate) fn probe_percent(&self, tier: Startup) -> u64 {
+        self.probe_limit_percent.map_or_else(|| match tier {
+            Startup::Conservative => 90,
+            Startup::Normal => 100,
+            Startup::Aggressive => 125,
+            Startup::Insane => 0,
+        }, u64::from)
+    }
+
+    fn validate(&self, tier: Startup, mode: AdtpMode, cc: CongestionConfig) -> Result<()> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        if cc.ml_startup || !matches!(cc.algo, CcAlgo::Auto | CcAlgo::Bbr3) {
+            return Err(AdtpError::InvalidConfig(
+                "startup-overrides requires FEC or retransmit auto/bbr3 with ml-startup disabled".into(),
+            ));
+        }
+        macro_rules! check {
+            ($field:ident, $range:expr $(, $mode:ident)?) => {
+                if let Some(value) = self.$field {
+                    let key = stringify!($field).replace('_', "-");
+                    $(
+                        if mode != AdtpMode::$mode {
+                            return Err(AdtpError::InvalidConfig(
+                                format!("startup-overrides.{key} requires {} mode", stringify!($mode)),
+                            ));
+                        }
+                    )?
+                    if !($range).contains(&value) {
+                        return Err(AdtpError::InvalidConfig(
+                            format!("startup-overrides.{key} must be in {:?}", $range),
+                        ));
+                    }
+                }
+            };
+        }
+        check!(initial_cwnd_kib, 6..=1024);
+        check!(initial_pacing_mib_s, 1..=1024);
+        check!(ack_growth_percent, 1..=800);
+        check!(warm_cap_kib, 6..=32768);
+        check!(probe_limit_percent, 0..=400);
+        check!(fec_warm_percent, 1..=100, Fec);
+        check!(fec_reopen_percent, 100..=400, Fec);
+        check!(fec_slow_percent, 1..=100, Fec);
+        check!(fec_slow_delay_us, 1..=15000, Fec);
+        check!(fec_max_rounds, 1..=64, Fec);
+        check!(fec_validation_rounds, 1..=8, Fec);
+        check!(fec_validation_growth_percent, 0..=100, Fec);
+        check!(fec_validation_cap_percent, 100..=200, Fec);
+        check!(retx_warm_percent, 1..=100, Retransmit);
+        check!(retx_warm_bdp_percent, 1..=200, Retransmit);
+        check!(retx_warm_cap_mb_s, 1..=1024, Retransmit);
+        check!(retx_pacing_gain_percent, 100..=800, Retransmit);
+        check!(retx_cwnd_gain_percent, 100..=800, Retransmit);
+        check!(retx_progress_percent, 101..=200, Retransmit);
+        check!(retx_stall_rounds, 1..=32, Retransmit);
+        check!(retx_flight_limit_percent, 0..=800, Retransmit);
+        if mode != AdtpMode::Retransmit && self.retx_early_brake.is_some() {
+            return Err(AdtpError::InvalidConfig(
+                "startup-overrides.retx-early-brake requires retransmit mode".into(),
+            ));
+        }
+        if self.warm_cap(tier) < self.initial_cwnd(tier) {
+            return Err(AdtpError::InvalidConfig(
+                "startup-overrides.warm-cap-kib must cover the initial congestion window".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// ADTP transport mode selected by `cid & 1` and handshake extension.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -788,6 +971,12 @@ impl FecConfig {
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 pub struct CongestionConfig {
     pub algo: CcAlgo,
+    /// Local, opt-in BBR3 startup advice. No wire negotiation.
+    pub ml_startup: bool,
+    /// Reuse a cached BBR3 delivery peak for one new connection.
+    pub warm_start: bool,
+    /// Allow a conservative reverse-direction hint when no send history exists.
+    pub rx_warm_start: bool,
     /// Target uplink rate in bytes/sec (B/s) for `brutal` / `brutal-guarded`.
     pub up_bps: u64,
     /// Target downlink rate in bytes/sec (B/s) for `brutal` / `brutal-guarded`.
@@ -800,6 +989,9 @@ impl Default for CongestionConfig {
     fn default() -> Self {
         Self {
             algo: CcAlgo::Auto,
+            ml_startup: false,
+            warm_start: true,
+            rx_warm_start: true,
             up_bps: 100 * 131_072,   // 100 Mbps (1024-based)
             down_bps: 200 * 131_072, // 200 Mbps
             guard_delay_ms: 45,
@@ -809,6 +1001,11 @@ impl Default for CongestionConfig {
 
 impl CongestionConfig {
     pub fn validate(&self) -> Result<()> {
+        if self.ml_startup && !matches!(self.algo, CcAlgo::Auto | CcAlgo::Bbr3) {
+            return Err(AdtpError::InvalidConfig(
+                "ml-startup requires auto or bbr3".into(),
+            ));
+        }
         if matches!(self.algo, CcAlgo::Brutal | CcAlgo::BrutalGuarded)
             && (self.up_bps == 0 || self.down_bps == 0)
         {
@@ -943,6 +1140,10 @@ pub struct ClientConfig {
     /// - `dial > 0`: shift toward higher goodput with congestion guardrail
     /// - `dial < 0`: exponential reduction of recovery failure rate δ(s) = 10^(-2 + s/25)
     pub dial: i8,
+    /// Local startup policy for new connections.
+    pub startup: Startup,
+    #[serde(skip_serializing_if = "StartupOverrides::is_empty")]
+    pub startup_overrides: StartupOverrides,
     pub fec: FecConfig,
     pub congestion: CongestionConfig,
     pub mtu: MtuConfig,
@@ -956,7 +1157,7 @@ pub struct ClientConfig {
     pub max_pool_connections: usize,
     /// Maximum number of per-IP historical path profiles cached in memory (`0` disables).
     pub path_cache_capacity: usize,
-    /// TTL in seconds for cached per-IP path profiles.
+    /// FEC profile TTL in seconds. Retransmit peaks only expire by capacity.
     pub path_cache_ttl_secs: u64,
     /// Protocol version to propose in `CLIENT_HELLO` (defaults to `0x0001`).
     pub protocol_version: u16,
@@ -979,6 +1180,8 @@ impl Default for ClientConfig {
             cipher: CipherSuite::None,
             mode: AdtpMode::Fec,
             dial: 0,
+            startup: Startup::Normal,
+            startup_overrides: StartupOverrides::default(),
             fec: FecConfig::default(),
             congestion: CongestionConfig::default(),
             mtu: MtuConfig::default(),
@@ -1049,6 +1252,8 @@ impl ClientConfig {
         }
         self.fec.validate()?;
         self.congestion.validate()?;
+        self.startup.validate(self.congestion)?;
+        self.startup_overrides.validate(self.startup, self.mode, self.congestion)?;
         self.mtu.validate()?;
         self.perf.validate()?;
         if self.max_streams == 0 {
@@ -1110,6 +1315,10 @@ pub struct ServerConfig {
     pub mode: AdtpMode,
     /// Default FEC utility dial in `[-100, 100]` (default `0`).
     pub dial: i8,
+    /// Local startup policy for new connections.
+    pub startup: Startup,
+    #[serde(skip_serializing_if = "StartupOverrides::is_empty")]
+    pub startup_overrides: StartupOverrides,
     pub fec: FecConfig,
     pub congestion: CongestionConfig,
     pub mtu: MtuConfig,
@@ -1121,7 +1330,7 @@ pub struct ServerConfig {
     pub algo_switch_caps: u8,
     /// Maximum number of per-IP historical path profiles cached in memory (`0` disables).
     pub path_cache_capacity: usize,
-    /// TTL in seconds for cached per-IP path profiles.
+    /// FEC profile TTL in seconds. Retransmit peaks only expire by capacity.
     pub path_cache_ttl_secs: u64,
     pub supported_versions: Vec<u16>,
 }
@@ -1143,6 +1352,8 @@ impl Default for ServerConfig {
             cipher: CipherSuite::None,
             mode: AdtpMode::Fec,
             dial: 0,
+            startup: Startup::Normal,
+            startup_overrides: StartupOverrides::default(),
             fec: FecConfig::default(),
             congestion: CongestionConfig::default(),
             mtu: MtuConfig::default(),
@@ -1217,6 +1428,8 @@ impl ServerConfig {
         }
         self.fec.validate()?;
         self.congestion.validate()?;
+        self.startup.validate(self.congestion)?;
+        self.startup_overrides.validate(self.startup, self.mode, self.congestion)?;
         self.mtu.validate()?;
         self.perf.validate()?;
         if self.max_streams == 0 {
@@ -1246,6 +1459,79 @@ impl ServerConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_capacity_defaults_to_128_and_is_configurable() {
+        assert_eq!(ClientConfig::default().path_cache_capacity, 128);
+        assert_eq!(ServerConfig::default().path_cache_capacity, 128);
+        let client: ClientConfig = serde_json::from_str(r#"{"path-cache-capacity":7}"#).unwrap();
+        let server: ServerConfig = serde_json::from_str(r#"{"path-cache-capacity":0}"#).unwrap();
+        assert_eq!(client.path_cache_capacity, 7);
+        assert_eq!(server.path_cache_capacity, 0);
+    }
+
+    #[test]
+    fn warm_start_defaults_on() {
+        assert!(ClientConfig::default().congestion.rx_warm_start);
+        assert!(ServerConfig::default().congestion.rx_warm_start);
+        let rx_off: CongestionConfig = serde_json::from_str(r#"{"rx-warm-start":false}"#).unwrap();
+        assert!(!rx_off.rx_warm_start && rx_off.warm_start);
+        assert!(ClientConfig::default().congestion.warm_start);
+        assert!(ServerConfig::default().congestion.warm_start);
+        let cfg: CongestionConfig = serde_json::from_str(r#"{"warm-start":false}"#).unwrap();
+        assert!(!cfg.warm_start);
+        assert!(!cfg.ml_startup);
+    }
+
+    #[test]
+    fn startup_is_local_and_validated_on_both_endpoints() {
+        assert_eq!(ClientConfig::default().startup, Startup::Normal);
+        assert_eq!(ServerConfig::default().startup, Startup::Normal);
+        for (name, policy) in [
+            ("conservative", Startup::Conservative),
+            ("normal", Startup::Normal),
+            ("aggressive", Startup::Aggressive),
+            ("insane", Startup::Insane),
+        ] {
+            for mode in ["fec", "retransmit"] {
+                let json = serde_json::json!({"startup": name, "mode": mode});
+                let client: ClientConfig = serde_json::from_value(json.clone()).unwrap();
+                let server: ServerConfig = serde_json::from_value(json).unwrap();
+                assert_eq!(client.startup, policy);
+                assert_eq!(server.startup, policy);
+                client.validate().unwrap();
+                server.validate().unwrap();
+            }
+        }
+        assert!(serde_json::from_str::<ClientConfig>(r#"{"startup":"unknown"}"#).is_err());
+        let mut client = ClientConfig {
+            mode: AdtpMode::Retransmit,
+            startup: Startup::Aggressive,
+            ..Default::default()
+        };
+        client.congestion.ml_startup = true;
+        assert!(client.validate().is_err());
+        client.congestion.ml_startup = false;
+        client.congestion.algo = CcAlgo::Copa;
+        assert!(client.validate().is_err());
+    }
+
+    #[test]
+    fn ml_startup_is_opt_in_and_retransmit_only() {
+        let mut cfg: CongestionConfig = serde_json::from_str(r#"{"ml-startup":true}"#).unwrap();
+        assert!(cfg.ml_startup && cfg.validate().is_ok());
+        assert!(!CongestionConfig::default().ml_startup);
+        cfg.algo = CcAlgo::Bbr3;
+        let mut client = ClientConfig {
+            congestion: cfg,
+            ..Default::default()
+        };
+        assert!(client.validate().is_err());
+        client.mode = AdtpMode::Retransmit;
+        assert!(client.validate().is_ok());
+        cfg.algo = CcAlgo::Copa;
+        assert!(cfg.validate().is_err());
+    }
 
     #[test]
     fn client_and_server_config_validation() {
@@ -1439,5 +1725,93 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(s.psks, vec![key, key, key]);
+    }
+
+    #[test]
+    fn startup_overrides_validation_and_serde() {
+        // Default/empty overrides are omitted from JSON and valid even with Copa / ml-startup.
+        let default_client = ClientConfig::default();
+        let serialized = serde_json::to_value(&default_client).unwrap();
+        assert!(serialized.get("startup-overrides").is_none());
+
+        for algo in [CcAlgo::Copa, CcAlgo::Bbr3] {
+            let mut c = ClientConfig {
+                mode: AdtpMode::Retransmit,
+                ..Default::default()
+            };
+            c.congestion.algo = algo;
+            c.congestion.ml_startup = algo == CcAlgo::Bbr3;
+            c.validate().unwrap();
+        }
+
+        // Round-trip valid kebab-case FEC overrides.
+        let fec_json = serde_json::json!({
+            "mode": "fec",
+            "startup": "normal",
+            "startup-overrides": {
+                "initial-cwnd-kib": 32,
+                "initial-pacing-mib-s": 80,
+                "ack-growth-percent": 150,
+                "warm-cap-kib": 1024,
+                "probe-limit-percent": 110,
+                "fec-warm-percent": 90,
+                "fec-reopen-percent": 120,
+                "fec-slow-percent": 65,
+                "fec-slow-delay-us": 3000,
+                "fec-max-rounds": 12,
+                "fec-validation-rounds": 3,
+                "fec-validation-growth-percent": 20,
+                "fec-validation-cap-percent": 120
+            }
+        });
+        let fec_cfg: ClientConfig = serde_json::from_value(fec_json).unwrap();
+        fec_cfg.validate().unwrap();
+        let fec_rt: ClientConfig =
+            serde_json::from_value(serde_json::to_value(&fec_cfg).unwrap()).unwrap();
+        assert_eq!(fec_rt.startup_overrides, fec_cfg.startup_overrides);
+
+        // Round-trip valid kebab-case Retransmit overrides.
+        let retx_json = serde_json::json!({
+            "mode": "retransmit",
+            "startup": "aggressive",
+            "startup-overrides": {
+                "retx-warm-percent": 80,
+                "retx-warm-bdp-percent": 90,
+                "retx-warm-cap-mb-s": 100,
+                "retx-pacing-gain-percent": 250,
+                "retx-cwnd-gain-percent": 220,
+                "retx-progress-percent": 115,
+                "retx-stall-rounds": 4,
+                "retx-flight-limit-percent": 150,
+                "retx-early-brake": true
+            }
+        });
+        let retx_cfg: ServerConfig = serde_json::from_value(retx_json).unwrap();
+        retx_cfg.validate().unwrap();
+        assert_eq!(retx_cfg.startup_overrides.retx_early_brake, Some(true));
+
+        // Unknown field rejected.
+        assert!(serde_json::from_str::<ClientConfig>(
+            r#"{"startup-overrides":{"unknown-knob":1}}"#
+        )
+        .is_err());
+
+        // Cross-mode fields rejected.
+        for bad in [
+            r#"{"mode":"retransmit","startup-overrides":{"fec-warm-percent":80}}"#,
+            r#"{"mode":"fec","startup-overrides":{"retx-warm-percent":80}}"#,
+            r#"{"mode":"fec","startup-overrides":{"retx-early-brake":true}}"#,
+            r#"{"mode":"retransmit","congestion":{"ml-startup":true},"startup-overrides":{"initial-cwnd-kib":32}}"#,
+            r#"{"mode":"retransmit","congestion":{"algo":"copa"},"startup-overrides":{"initial-cwnd-kib":32}}"#,
+            r#"{"mode":"fec","startup-overrides":{"initial-cwnd-kib":5}}"#,
+            r#"{"mode":"fec","startup-overrides":{"ack-growth-percent":0}}"#,
+            r#"{"mode":"retransmit","startup-overrides":{"retx-progress-percent":100}}"#,
+            r#"{"mode":"fec","startup-overrides":{"fec-validation-rounds":9}}"#,
+            r#"{"mode":"fec","startup-overrides":{"initial-cwnd-kib":64,"warm-cap-kib":32}}"#,
+            r#"{"mode":"fec","startup":"aggressive","startup-overrides":{"warm-cap-kib":32}}"#,
+        ] {
+            let cfg: ClientConfig = serde_json::from_str(bad).unwrap();
+            assert!(cfg.validate().is_err(), "expected validation failure for {bad}");
+        }
     }
 }
