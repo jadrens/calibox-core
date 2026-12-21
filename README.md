@@ -15,7 +15,7 @@
 配置由 **14 个**严格校验的顶级 YAML 字段组成（`crates/config/src/lib.rs` 根 `Config` 启用 `#[serde(deny_unknown_fields, rename_all = "kebab-case")]`）：`config`、`perf`、`stats`、`api`、`users`、`inbounds`（必填）、`outbounds`、`groups`、`dns`、`sniffer`、`mitm`、`capture`、`proxy`、`route`（必填）。
 
 - 在线手册：[https://jadrens.github.io/calibox-core/](https://jadrens.github.io/calibox-core/)
-- 仓库内参考：[docs/adtp.md](docs/adtp.md) · [docs/configuration.md](docs/configuration.md) · [docs/contracts.md](docs/contracts.md)
+- 仓库内文档：[中文手册](docs/zh/config/overview.md) · [English Manual](docs/en/config/overview.md)
 
 ## 实测 Benchmark 摘要
 
@@ -23,7 +23,7 @@
 
 | 测试项 | 关键数据 | 口径与来源分支 |
 | :--- | :--- | :--- |
-| GF(2⁸) SIMD `mul_add` | `36.3 GB/s`（`14.51x` vs 标量）/ `35,662.7 MB/s`（`39.3 ns`/包，`14.05x`） | 微基准；`main`（`docs/adtp.md` §8.3）/ `feat/adtp-recovery-v2` |
+| GF(2⁸) SIMD `mul_add` | `36.3 GB/s`（`14.51x` vs 标量）/ `35,662.7 MB/s`（`39.3 ns`/包，`14.05x`） | 微基准；`main` / `feat/adtp-recovery-v2` |
 | 代理回环 32 MiB（默认 `fec(dial=0)`） | `main`: VLESS `1417.35` / SS2022 `1376.95 Mbps`；`v2`: VLESS `258.95` / SS2022 `307.37 Mbps` | 真实回环 UDP（`adtp_bench`），不同运行批次与环境 |
 | Wi-Fi 抖动（40 ms + 15–25 ms, 0.5% 丢包） | `main`: `fec(0)` `51.42` vs `retx(bbr3)` `33.57 Mbps`（107 vs 761 retx）；`v2`: `27.39` vs `25.36 Mbps`（5 vs 17 retx） | 真实回环 UDP（`adtp_bench`） |
 | 动态突变（0% → 8% GE → 0%） | `main`: `63–64 ms`（~1.6 RTT）升至 ≥10%，`1043–1146 ms` 归零；`v2`: `7.0 RTT` 升至 `34.3%`，`27 ms` 归零 | 真实回环 UDP（`adtp_bench`） |
@@ -37,7 +37,7 @@
 - 高 RTT 干净链路存在起速/队列丢包权衡（`rtt300-clean-bulk`: `qdrop 0→203`，`x-rtt600-clean-long`: `qdrop 1863→3364`）。
 - 内核 `tc netem` 真实 UDP 交叉校验尚未执行（缺少 `CAP_NET_ADMIN` 测试环境）。
 
-完整 7 场景对照表、108 情景明细与复现命令见在线文档 `/docs/other/benchmarks/` 及 [docs/adtp.md §8.3](docs/adtp.md#83-离线-42-点网格仿真adtp_sim与-7-大现实场景实测基准adtp_bench)。
+完整 7 场景对照表、108 情景明细与复现命令见 [性能基准](docs/zh/other/benchmarks.md)（在线：`/docs/other/benchmarks/`）。
 
 ## 核心协议与可调参数概览
 
@@ -86,7 +86,7 @@ Android 宿主通过 [`include/calibox.h`](include/calibox.h) 传入 `tun_fd` �
 | `crates/inbound` | `calibox-inbound` | 入站注册表、监听生命周期与 Linux `tproxy` | — |
 | `crates/outbound` | `calibox-outbound` | 出站注册表与内置 `DIRECT` / `REJECT` | — |
 | `crates/group` | `calibox-group` | `select` / `dialer` 策略组与 SQLite 持久化 | — |
-| `crates/adtp` | `calibox-adtp` | ADTP v1：10B 头、`UtilityOptimizer`、GF(2⁸) SIMD FEC、eBPF/TUN/UDP 载体 | [adtp.md](docs/adtp.md) |
+| `crates/adtp` | `calibox-adtp` | ADTP v1：10B 头、`UtilityOptimizer`、GF(2⁸) SIMD FEC、eBPF/TUN/UDP 载体 | [ADTP](docs/zh/protocols/adtp.md) |
 | `crates/dirtls` | `calibox-dirtls` | VLESS 与统一 `transport`（DirTLS、REALITY/Vision、TLS、WS/WSS、XHTTP、ADTP） | [README](crates/dirtls/README.md) |
 | `crates/reality` | `calibox-reality` | REALITY TLS 1.3、X25519MLKEM768、ML-DSA-65、Chrome 指纹与原地升级 | [README](crates/reality/README.md) |
 | `crates/hy2` | `calibox-hy2` | Hysteria 2 入/出站、BBR/Brutal、端口跳跃、Salamander 与 MASQUE | [README](crates/hy2/README.md) |
