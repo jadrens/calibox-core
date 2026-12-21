@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
@@ -330,10 +330,36 @@ impl StreamState {
     }
 }
 
+/// Producers hold the stream lock while publishing an empty -> ready transition.
+/// The engine never holds the staging lock while taking a stream lock.
+#[derive(Default)]
+struct ReadyStreams {
+    staged: Mutex<VecDeque<u64>>,
+    has_staged: AtomicBool,
+    control_dirty: AtomicBool,
+}
+
+impl ReadyStreams {
+    fn stage(&self, id: u64) {
+        let mut staged = self.staged.lock().unwrap();
+        staged.push_back(id);
+        self.has_staged.store(true, Ordering::Release);
+    }
+
+    fn drain_into(&self, queue: &mut VecDeque<u64>) {
+        if self.has_staged.load(Ordering::Acquire) {
+            let mut staged = self.staged.lock().unwrap();
+            queue.append(&mut staged);
+            self.has_staged.store(false, Ordering::Release);
+        }
+    }
+}
+
 /// Public multiplexed bidirectional ADTP stream (`AsyncRead + AsyncWrite + Send + Unpin`).
 pub struct AdtpStream {
     stream_id: u64,
     state: Arc<Mutex<StreamState>>,
+    ready: Arc<ReadyStreams>,
     tx_notify: Arc<Notify>,
     conn_recv_consumed: Arc<AtomicU64>,
     conn_recv_update_threshold: Arc<AtomicU64>,
@@ -341,8 +367,9 @@ pub struct AdtpStream {
 }
 
 impl AdtpStream {
-    pub(crate) fn new(
+    fn new(
         stream_id: u64,
+        ready: Arc<ReadyStreams>,
         state: Arc<Mutex<StreamState>>,
         tx_notify: Arc<Notify>,
         conn_recv_consumed: Arc<AtomicU64>,
@@ -350,6 +377,7 @@ impl AdtpStream {
     ) -> Self {
         Self {
             stream_id,
+            ready,
             state,
             tx_notify,
             conn_recv_consumed,
@@ -401,6 +429,9 @@ impl Drop for AdtpStream {
                 }
             }
             if !st.conn_closed && st.reset_error.is_none() && !st.send_fin_requested {
+                if st.send_buf.is_empty() {
+                    self.ready.stage(self.stream_id);
+                }
                 st.send_fin_requested = true;
                 st.flush_requested = true;
                 should_notify = true;
@@ -410,6 +441,7 @@ impl Drop for AdtpStream {
             let fin_reached = st.recv_fin_offset.is_some_and(|fin| max_seen >= fin);
             if !st.conn_closed && st.reset_error.is_none() && !st.recv_reset && !fin_reached {
                 st.pending_stop_sending = Some(STREAM_ERR_CANCELLED);
+                self.ready.control_dirty.store(true, Ordering::Release);
                 should_notify = true;
             }
         }
@@ -455,6 +487,7 @@ impl AsyncRead for AdtpStream {
                 if new_max > st.recv_max_offset {
                     st.recv_max_offset = new_max;
                     st.pending_window_update = Some(new_max);
+                    self.ready.control_dirty.store(true, Ordering::Release);
                     should_notify = true;
                 }
             }
@@ -529,6 +562,9 @@ impl AsyncWrite for AdtpStream {
             return Poll::Pending;
         }
         let n = buf.len().min(avail);
+        if st.send_buf.is_empty() {
+            self.ready.stage(self.stream_id);
+        }
         st.send_buf.extend(&buf[..n]);
         drop(st);
         self.tx_notify.notify_one();
@@ -553,6 +589,9 @@ impl AsyncWrite for AdtpStream {
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut st = self.state.lock().unwrap();
         if !st.send_fin_requested {
+            if st.send_buf.is_empty() {
+                self.ready.stage(self.stream_id);
+            }
             st.send_fin_requested = true;
             st.flush_requested = true;
         }
@@ -589,6 +628,7 @@ pub struct StreamMuxer {
     streams: BTreeMap<u64, Arc<Mutex<StreamState>>>,
     closed_peer_streams: HashSet<u64>,
     closed_peer_watermark: u64,
+    ready: Arc<ReadyStreams>,
     drr_queue: VecDeque<u64>,
     tx_notify: Arc<Notify>,
     accept_tx: mpsc::UnboundedSender<AdtpStream>,
@@ -631,6 +671,7 @@ impl StreamMuxer {
             streams: BTreeMap::new(),
             closed_peer_streams: HashSet::new(),
             closed_peer_watermark: 0,
+            ready: Arc::default(),
             drr_queue: VecDeque::new(),
             tx_notify,
             accept_tx,
@@ -664,7 +705,6 @@ impl StreamMuxer {
                 self.local_stream_count += 1;
             }
         }
-        self.drr_queue.push_back(stream_id);
     }
 
     /// Look up a stream, creating it when `stream_id` is a new peer-initiated stream.
@@ -701,11 +741,13 @@ impl StreamMuxer {
             st.send_fin_sent = true;
             st.pending_stop_sending = Some(STREAM_ERR_REFUSED);
             st.pending_reset = Some((STREAM_ERR_REFUSED, 0));
+            self.ready.control_dirty.store(true, Ordering::Release);
             drop(st);
             self.tx_notify.notify_one();
         } else {
             let handle = AdtpStream::new(
                 stream_id,
+                self.ready.clone(),
                 s.clone(),
                 self.tx_notify.clone(),
                 self.conn_recv_consumed.clone(),
@@ -785,6 +827,7 @@ impl StreamMuxer {
                 self.local_stream_count = self.local_stream_count.saturating_sub(1);
             }
         }
+        self.ready.drain_into(&mut self.drr_queue);
         self.drr_queue.retain(|id| !removed_set.contains(id));
         to_remove.len()
     }
@@ -815,6 +858,7 @@ impl StreamMuxer {
         self.insert_stream(id, state.clone());
         AdtpStream::new(
             id,
+            self.ready.clone(),
             state,
             self.tx_notify.clone(),
             self.conn_recv_consumed.clone(),
@@ -838,6 +882,7 @@ impl StreamMuxer {
         self.insert_stream(id, state.clone());
         let stream = AdtpStream::new(
             id,
+            self.ready.clone(),
             state,
             self.tx_notify.clone(),
             self.conn_recv_consumed.clone(),
@@ -854,17 +899,29 @@ impl StreamMuxer {
 
     /// Handle an incoming `STREAM` frame, auto-creating peer-initiated streams.
     pub fn on_stream_frame(&mut self, stream_id: u64, offset: u64, fin: bool, data: Bytes) {
+        self.accept_stream_bytes(stream_id, offset, fin, data);
+    }
+
+    pub(crate) fn accept_stream_bytes(
+        &mut self,
+        stream_id: u64,
+        offset: u64,
+        fin: bool,
+        data: Bytes,
+    ) -> usize {
         let Some(state) = self.get_or_create_stream(stream_id) else {
-            return;
+            return 0;
         };
         // Connection-level receive window: the peer may not push the sum of all stream
         // high-water marks past what `WINDOW_UPDATE(stream 0)` advertised.
         let conn_budget = self.conn_recv_max_offset.saturating_sub(self.conn_recv_total);
         let mut st = state.lock().unwrap();
-        let (_added, discarded, growth) = st.on_incoming_data_limited(offset, fin, data, conn_budget);
+        let (added, discarded, growth) =
+            st.on_incoming_data_limited(offset, fin, data, conn_budget);
         drop(st);
         self.conn_recv_total += growth;
         self.credit_conn_window(discarded);
+        added
     }
 
     /// Handle an incoming `STREAM_RESET`: the peer's send direction ends at `final_size`.
@@ -887,6 +944,7 @@ impl StreamMuxer {
         };
         let queued = state.lock().unwrap().on_peer_stop_sending(error_code);
         if queued {
+            self.ready.control_dirty.store(true, Ordering::Release);
             self.tx_notify.notify_one();
         }
     }
@@ -941,6 +999,11 @@ impl StreamMuxer {
                 });
             }
         }
+        // Clear before scanning so concurrent producers can request another pass.
+        if !self.ready.control_dirty.load(Ordering::Acquire) {
+            return updates;
+        }
+        self.ready.control_dirty.swap(false, Ordering::AcqRel);
         for s in self.streams.values() {
             let mut st = s.lock().unwrap();
             if let Some(max_off) = st.pending_window_update.take() {
@@ -969,6 +1032,7 @@ impl StreamMuxer {
     /// Deficit Round-Robin (DRR) scheduler: pop the next `STREAM` frame up to `max_data_len`.
     /// Streams blocked on their own per-stream window are skipped without stalling other streams.
     pub fn pop_next_stream_frame(&mut self, max_data_len: usize) -> Option<Frame> {
+        self.ready.drain_into(&mut self.drr_queue);
         if max_data_len == 0 || self.drr_queue.is_empty() {
             return None;
         }
@@ -979,7 +1043,7 @@ impl StreamMuxer {
 
         for _ in 0..count {
             let id = self.drr_queue.pop_front()?;
-            let Some(st_arc) = self.streams.get(&id).cloned() else {
+            let Some(st_arc) = self.streams.get(&id) else {
                 continue;
             };
             let mut st = st_arc.lock().unwrap();
@@ -1012,7 +1076,7 @@ impl StreamMuxer {
                 if let Some(w) = st.write_waker.take() {
                     w.wake();
                 }
-                let keep = !st.is_fully_closed();
+                let keep = !st.send_buf.is_empty();
                 drop(st);
                 if keep {
                     self.drr_queue.push_back(id);
@@ -1027,11 +1091,6 @@ impl StreamMuxer {
                 let offset = st.send_next_offset;
                 st.send_fin_sent = true;
                 st.flush_requested = false;
-                let keep = !st.is_fully_closed();
-                drop(st);
-                if keep {
-                    self.drr_queue.push_back(id);
-                }
                 return Some(Frame::Stream {
                     stream_id: id,
                     offset,
@@ -1039,7 +1098,7 @@ impl StreamMuxer {
                     data: Bytes::new(),
                 });
             } else {
-                let keep = !st.is_fully_closed();
+                let keep = !st.send_buf.is_empty();
                 drop(st);
                 if keep {
                     self.drr_queue.push_back(id);
@@ -1049,22 +1108,27 @@ impl StreamMuxer {
         None
     }
 
-    /// True if any active stream in `drr_queue` has sendable bytes or a pending FIN.
+    /// True if any active or staged stream has sendable bytes or a pending FIN.
     pub fn has_sendable_data(&self) -> bool {
-        if self.drr_queue.is_empty() {
-            return false;
-        }
         let conn_avail = self
             .conn_send_max_offset
             .saturating_sub(self.conn_send_offset);
-        self.drr_queue.iter().any(|id| {
+        let sendable = |id: &u64| {
             self.streams.get(id).is_some_and(|s| {
                 let st = s.lock().unwrap();
                 !st.conn_closed
                     && st.reset_error.is_none()
                     && ((conn_avail > 0 && st.sendable_bytes() > 0) || st.has_pending_fin())
             })
-        })
+        };
+        if self.drr_queue.iter().any(sendable) {
+            return true;
+        }
+        if !self.ready.has_staged.load(Ordering::Acquire) {
+            return false;
+        }
+        let staged = self.ready.staged.lock().unwrap().clone();
+        staged.iter().any(sendable)
     }
 
     /// Mark all streams as closed and wake all pending readers/writers.
@@ -1085,7 +1149,7 @@ impl StreamMuxer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn out_of_order_fin_does_not_truncate_tail_and_ignores_spurious_fin() {
@@ -1192,12 +1256,40 @@ mod tests {
         assert_eq!(mux.active_stream_count(), 0);
     }
 
-    #[test]
-    fn stop_sending_aborts_send_side_with_reset_carrying_final_size() {
+    #[tokio::test]
+    async fn scheduler_parks_idle_streams_and_reactivates_data_and_fin_once() {
+        let (mut mux, _rx) = test_mux(64 * 1024, 32 * 1024);
+        let _idle: Vec<_> = (0..128).map(|_| mux.open_stream()).collect();
+        let mut a = mux.open_stream();
+        let mut b = mux.open_stream();
+        assert!(mux.drr_queue.is_empty());
+        a.write_all(b"a").await.unwrap();
+        a.write_all(b"b").await.unwrap();
+        b.write_all(b"x").await.unwrap();
+        assert!(mux.has_sendable_data());
+        for id in [a.stream_id(), b.stream_id(), a.stream_id()] {
+            assert!(matches!(mux.pop_next_stream_frame(1),
+                Some(Frame::Stream { stream_id, .. }) if stream_id == id));
+        }
+        assert!(mux.drr_queue.is_empty());
+        assert!(!mux.has_sendable_data());
+        a.write_all(b"c").await.unwrap();
+        a.shutdown().await.unwrap();
+        b.shutdown().await.unwrap();
+        assert!(matches!(mux.pop_next_stream_frame(1),
+            Some(Frame::Stream { offset: 2, fin: true, .. })));
+        assert!(matches!(mux.pop_next_stream_frame(1),
+            Some(Frame::Stream { offset: 1, fin: true, .. })));
+        assert!(mux.drr_queue.is_empty());
+        assert!(!mux.has_sendable_data());
+    }
+
+    #[tokio::test]
+    async fn stop_sending_aborts_send_side_with_reset_carrying_final_size() {
         let (mut mux, _accept_rx) = test_mux(64 * 1024, 32 * 1024);
-        let s = mux.open_stream();
+        let mut s = mux.open_stream();
         let id = s.stream_id();
-        s.state.lock().unwrap().send_buf.extend(vec![1u8; 3000]);
+        s.write_all(&[1u8; 3000]).await.unwrap();
         assert!(matches!(
             mux.pop_next_stream_frame(1000),
             Some(Frame::Stream { fin: false, .. })

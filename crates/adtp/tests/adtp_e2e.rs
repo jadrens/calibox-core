@@ -46,6 +46,67 @@ fn base_client_config(server_addr: SocketAddr) -> ClientConfig {
     }
 }
 
+#[tokio::test]
+async fn startup_is_sender_local_in_both_modes() {
+    use calibox_adtp::Startup;
+    for mode in [AdtpMode::Fec, AdtpMode::Retransmit] {
+        let mut server = base_server_config("127.0.0.1:0".parse().unwrap());
+        server.mode = mode;
+        server.startup = Startup::Conservative;
+        let listener = AdtpListener::bind(server).await.unwrap();
+        let mut client = base_client_config(listener.local_addr());
+        client.mode = mode;
+        client.startup = Startup::Insane;
+        let pool = AdtpClientPool::new(client).unwrap();
+        let local = pool.connect().await.unwrap();
+        let remote = listener.accept().await.unwrap();
+        assert_eq!(local.stats().cwnd_bytes, 96 * 1024);
+        assert_eq!(remote.stats().cwnd_bytes, 12 * 1024);
+        local.close(0, "done");
+    }
+}
+
+#[tokio::test]
+async fn startup_overrides_are_sender_local_in_both_modes() {
+    use calibox_adtp::{Startup, StartupOverrides};
+    for mode in [AdtpMode::Fec, AdtpMode::Retransmit] {
+        let mut server = base_server_config("127.0.0.1:0".parse().unwrap());
+        server.mode = mode;
+        server.startup = Startup::Conservative;
+        server.startup_overrides = StartupOverrides {
+            initial_cwnd_kib: Some(20),
+            initial_pacing_mib_s: Some(40),
+            ..StartupOverrides::default()
+        };
+        let listener = AdtpListener::bind(server).await.unwrap();
+        let mut client = base_client_config(listener.local_addr());
+        client.mode = mode;
+        client.startup = Startup::Normal;
+        client.startup_overrides = StartupOverrides {
+            initial_cwnd_kib: Some(64),
+            initial_pacing_mib_s: Some(128),
+            ..StartupOverrides::default()
+        };
+        let pool = AdtpClientPool::new(client).unwrap();
+        let local = pool.connect().await.unwrap();
+        let remote = listener.accept().await.unwrap();
+        assert_eq!(local.stats().cwnd_bytes, 64 * 1024);
+        assert_eq!(remote.stats().cwnd_bytes, 20 * 1024);
+
+        let mut send = local.open_stream().await.unwrap();
+        let recv_task = tokio::spawn(async move {
+            let mut recv = remote.accept_stream().await.unwrap();
+            let mut buf = Vec::new();
+            recv.read_to_end(&mut buf).await.unwrap();
+            buf
+        });
+        send.write_all(b"override-check").await.unwrap();
+        send.shutdown().await.unwrap();
+        assert_eq!(recv_task.await.unwrap(), b"override-check");
+        local.close(0, "done");
+    }
+}
+
 /// Deterministic XorShift64 PRNG for reproducible loss/burst/reordering tests.
 struct FastRng(u64);
 
@@ -904,6 +965,7 @@ async fn e2e_unofficial_fast_ciphers_and_autofast_negotiation() {
 
 /// Wraps a carrier and injects faults on demand.
 struct FaultCarrier {
+    batch_attempts: AtomicU64,
     inner: Arc<SimEndpoint>,
     /// Fail every `fail_every`-th short-header send (0 = off) while `fail_budget` lasts.
     fail_every: AtomicU64,
@@ -920,6 +982,7 @@ impl FaultCarrier {
     fn new(inner: Arc<SimEndpoint>) -> Arc<Self> {
         Arc::new(Self {
             inner,
+            batch_attempts: AtomicU64::new(0),
             fail_every: AtomicU64::new(0),
             fail_budget: AtomicU64::new(0),
             short_sends: AtomicU64::new(0),
@@ -931,6 +994,15 @@ impl FaultCarrier {
 }
 
 impl PacketCarrier for FaultCarrier {
+    fn supports_segments(&self) -> bool {
+        self.fail_every.load(Ordering::Relaxed) != 0
+    }
+
+    fn try_send_segments(&self, _: SocketAddr, _: &[u8], _: u16) -> io::Result<()> {
+        self.batch_attempts.fetch_add(1, Ordering::Relaxed);
+        Err(io::ErrorKind::WouldBlock.into())
+    }
+
     fn max_inner_payload(&self, link_mtu: usize, is_ipv6: bool) -> usize {
         self.inner.max_inner_payload(link_mtu, is_ipv6)
     }
@@ -1342,4 +1414,122 @@ async fn e2e_pmtu_blackhole_falls_back_to_initial_mtu() {
 
     conn.close(0, "done");
     srv.abort();
+}
+
+#[tokio::test]
+async fn encrypted_parallel_streams_preserve_short_tails() {
+    let listener = AdtpListener::bind(base_server_config("127.0.0.1:0".parse().unwrap()))
+        .await
+        .unwrap();
+    let pool = AdtpClientPool::new(base_client_config(listener.local_addr())).unwrap();
+    let srv = spawn_echo_server(listener);
+    let conn = pool.connect().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(
+            echo_roundtrip(&conn, 512 * 1024 + 7),
+            echo_roundtrip(&conn, 193_031),
+            echo_roundtrip(&conn, 413),
+        );
+    })
+    .await
+    .unwrap();
+    conn.close(0, "done");
+    srv.abort();
+}
+
+#[tokio::test]
+async fn segmented_fallback_requeues_partial_send() {
+    let (client, server, addr) = fault_pair(42201);
+    client.fail_every.store(4, Ordering::Relaxed);
+    let listener = AdtpListener::with_carrier(base_server_config(addr), server).unwrap();
+    let srv = spawn_echo_server(listener);
+    let pool = AdtpClientPool::with_carrier(base_client_config(addr), client.clone()).unwrap();
+    let conn = pool.connect().await.unwrap();
+    client.fail_budget.store(8, Ordering::Relaxed);
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        echo_roundtrip(&conn, 512 * 1024 + 3),
+    )
+    .await
+    .unwrap();
+    assert!(client.batch_attempts.load(Ordering::Relaxed) > 0);
+    assert!(client.failed_sends.load(Ordering::Relaxed) > 0);
+    conn.close(0, "done");
+    srv.abort();
+}
+
+/// Delay server feedback without serializing the forward data path.
+#[tokio::test]
+async fn e2e_retransmit_rx_hint_on_reply_and_reconnect() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut server = base_server_config("127.0.0.1:0".parse().unwrap());
+        server.mode = AdtpMode::Retransmit;
+        let listener = AdtpListener::bind(server).await.unwrap();
+        let addr = listener.local_addr();
+        let relay = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let mut client = base_client_config(relay.local_addr().unwrap());
+        client.mode = AdtpMode::Retransmit;
+        client.congestion.rx_warm_start = false;
+        let pool = AdtpClientPool::new(client).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>, SocketAddr)>();
+        let send = relay.clone();
+        let delayed = tokio::spawn(async move {
+            while let Some((deadline, pkt, peer)) = rx.recv().await {
+                tokio::time::sleep_until(deadline).await;
+                send.send_to(&pkt[..], peer).await.unwrap();
+            }
+        });
+        let forward = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let mut peer = None;
+            loop {
+                let (n, src) = relay.recv_from(&mut buf).await.unwrap();
+                if src == addr {
+                    let deadline = tokio::time::Instant::now() + Duration::from_millis(40);
+                    tx.send((deadline, buf[..n].to_vec(), peer.unwrap()))
+                        .unwrap();
+                } else {
+                    peer = Some(src);
+                    relay.send_to(&buf[..n], addr).await.unwrap();
+                }
+            }
+        });
+        let conn = pool.connect().await.unwrap();
+        let remote = listener.accept().await.unwrap();
+        assert!(!remote.stats().rx_warm_started);
+        let mut request = conn.open_stream().await.unwrap();
+        let response = tokio::spawn(async move {
+            let mut stream = remote.accept_stream().await.unwrap();
+            let mut data = Vec::new();
+            stream.read_to_end(&mut data).await.unwrap();
+            assert_eq!(data.len(), 2 * 1024 * 1024);
+            stream.write_all(b"OK").await.unwrap();
+            stream.shutdown().await.unwrap();
+            remote
+        });
+        request
+            .write_all(&vec![0x42; 2 * 1024 * 1024])
+            .await
+            .unwrap();
+        request.shutdown().await.unwrap();
+        let mut reply = Vec::new();
+        request.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(reply, b"OK");
+        let remote = response.await.unwrap();
+        assert!(remote.stats().rx_warm_started, "{:?}", remote.stats());
+        assert!(!remote.stats().path_cache_hit);
+        assert!(!conn.stats().rx_warm_started);
+        remote.close(0, "done");
+        remote.closed().await;
+        conn.closed().await;
+        let again = pool.connect().await.unwrap();
+        let remote = listener.accept().await.unwrap();
+        assert!(remote.stats().path_cache_hit && remote.stats().rx_warm_started);
+        assert!(!again.stats().rx_warm_started);
+        again.close(0, "done");
+        forward.abort();
+        delayed.abort();
+    })
+    .await
+    .unwrap();
 }

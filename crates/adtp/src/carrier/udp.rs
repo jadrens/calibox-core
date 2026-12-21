@@ -59,6 +59,16 @@ impl PacketCarrier for UdpCarrier {
         self.socket.local_addr()
     }
 
+    #[cfg(target_os = "linux")]
+    fn supports_segments(&self) -> bool {
+        true
+    }
+
+    #[cfg(target_os = "linux")]
+    fn try_send_segments(&self, dst: SocketAddr, data: &[u8], segment: u16) -> io::Result<()> {
+        send_segments(&self.socket, dst, data, segment)
+    }
+
     fn send_inner<'a>(&'a self, dst: SocketAddr, packet: &'a [u8]) -> CarrierFuture<'a, ()> {
         Box::pin(async move {
             self.socket.send_to(packet, dst).await?;
@@ -68,5 +78,60 @@ impl PacketCarrier for UdpCarrier {
 
     fn recv_inner<'a>(&'a self, buf: &'a mut [u8]) -> CarrierFuture<'a, (usize, SocketAddr)> {
         Box::pin(async move { self.socket.recv_from(buf).await })
+    }
+}
+
+/// UDP_SEGMENT is atomic. A rejected super-packet can be retried individually.
+#[cfg(target_os = "linux")]
+fn send_segments(socket: &UdpSocket, dst: SocketAddr, data: &[u8], segment: u16) -> io::Result<()> {
+    use socket2::{MsgHdr, SockAddr, SockRef};
+    use std::mem::{offset_of, size_of};
+    // Linux cmsghdr has native size_t length followed by two native ints.
+    // Build the control bytes without casting potentially unaligned pointers.
+    let header = size_of::<libc::cmsghdr>();
+    let mut control = [0u8; size_of::<libc::cmsghdr>() + size_of::<usize>()];
+    control[..size_of::<usize>()].copy_from_slice(&(header + 2).to_ne_bytes());
+    let level = offset_of!(libc::cmsghdr, cmsg_level);
+    let kind = offset_of!(libc::cmsghdr, cmsg_type);
+    control[level..level + 4].copy_from_slice(&libc::IPPROTO_UDP.to_ne_bytes());
+    control[kind..kind + 4].copy_from_slice(&libc::UDP_SEGMENT.to_ne_bytes());
+    control[header..header + 2].copy_from_slice(&segment.to_ne_bytes());
+    let dst = SockAddr::from(dst);
+    let bufs = [io::IoSlice::new(data)];
+    let msg = MsgHdr::new()
+        .with_addr(&dst)
+        .with_buffers(&bufs)
+        .with_control(&control);
+    socket.try_io(tokio::io::Interest::WRITABLE, || {
+        SockRef::from(socket).sendmsg(&msg, 0).map(|_| ())
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn segmented_send_preserves_packet_boundaries_and_short_tail() {
+    let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let rx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    tx.writable().await.unwrap();
+    let data = [1u8, 2, 3, 4, 5, 6, 7];
+    match send_segments(&tx, rx.local_addr().unwrap(), &data, 3) {
+        Ok(()) => {}
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::ENOPROTOOPT | libc::EINVAL | libc::EIO | libc::EOPNOTSUPP)
+            ) =>
+        {
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    }
+    let mut buf = [0; 16];
+    for expected in data.chunks(3) {
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], expected);
     }
 }

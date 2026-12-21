@@ -30,13 +30,15 @@
 //! 3. **Slow loop (every 10–16 RTTs)**: 2-point SPSA joint micro-tuning of `(x, y)` with
 //!    EMA-smoothed gradients, alternating probe order, and clipped step sizes.
 
+use crate::cc::InitialTrain;
+use crate::config::{Startup, StartupOverrides};
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Default maximum number of peer IPs retained in `PathProfileCache`.
-pub const DEFAULT_PATH_CACHE_CAPACITY: usize = 1024;
+pub const DEFAULT_PATH_CACHE_CAPACITY: usize = 128;
 /// Default TTL for cached per-IP path profiles (10 minutes).
 pub const DEFAULT_PATH_CACHE_TTL_SECS: u64 = 600;
 
@@ -66,16 +68,24 @@ pub struct PathProfile {
 
 #[derive(Clone, Debug)]
 struct PathCacheEntry {
+    // Only one normal-mode dial may take the full-rate trial per fresh snapshot.
+    full_trial: bool,
     profile: PathProfile,
+    last_access: u64,
+}
+
+struct RetxEntry {
+    peak: Arc<crate::cc::RetxPath>,
     last_access: u64,
 }
 
 struct PathCacheInner {
     entries: HashMap<IpAddr, PathCacheEntry>,
+    retx: HashMap<(IpAddr, u64), RetxEntry>,
     tick: u64,
 }
 
-/// Thread-safe, bounded LRU + TTL in-memory cache of per-IP historical path profiles.
+/// Thread-safe, bounded LRU (TTL only for FEC) in-memory cache of per-IP historical path profiles.
 ///
 /// Keyed by peer `IpAddr` (ignoring ephemeral UDP ports) so consecutive or parallel
 /// connections to the same host can skip cold-start guesswork while capping memory strictly
@@ -113,6 +123,7 @@ impl PathProfileCache {
             ttl,
             inner: Mutex::new(PathCacheInner {
                 entries: HashMap::with_capacity(capacity.min(256)),
+                retx: HashMap::new(),
                 tick: 0,
             }),
         }
@@ -129,7 +140,8 @@ impl PathProfileCache {
     }
 
     pub fn len(&self) -> usize {
-        self.inner.lock().unwrap().entries.len()
+        let inner = self.inner.lock().unwrap();
+        inner.entries.len() + inner.retx.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -137,12 +149,82 @@ impl PathProfileCache {
     }
 
     pub fn clear(&self) {
-        self.inner.lock().unwrap().entries.clear();
+        let mut inner = self.inner.lock().unwrap();
+        inner.entries.clear();
+        inner.retx.clear();
     }
 
     /// Remove any cached profile for `ip` (e.g. after severe path change).
     pub fn invalidate(&self, ip: IpAddr) {
-        self.inner.lock().unwrap().entries.remove(&ip);
+        let mut inner = self.inner.lock().unwrap();
+        inner.entries.remove(&ip);
+        inner.retx.retain(|(peer, _), _| *peer != ip);
+    }
+
+    // Keep the record across dials. Only one driver may use the same peak
+    // concurrently. Dropping its Arc releases the lease even on cancellation.
+    pub(crate) fn borrow_retx(
+        &self,
+        ip: IpAddr,
+        generation: u64,
+    ) -> Option<Arc<crate::cc::RetxPath>> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.tick = inner.tick.wrapping_add(1);
+        let tick = inner.tick;
+        let entry = inner.retx.get_mut(&(ip, generation))?;
+        entry.last_access = tick;
+        (Arc::strong_count(&entry.peak) == 1).then(|| Arc::clone(&entry.peak))
+    }
+
+    pub(crate) fn put_retx(
+        &self,
+        ip: IpAddr,
+        generation: u64,
+        path: crate::cc::RetxPath,
+        confirmed_against: Option<&Arc<crate::cc::RetxPath>>,
+    ) {
+        if self.capacity == 0 {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        inner.tick = inner.tick.wrapping_add(1);
+        let tick = inner.tick;
+        let key = (ip, generation);
+        if let Some(entry) = inner.retx.get_mut(&key) {
+            entry.last_access = tick;
+            // An older probe cannot lower a newer concurrent measurement.
+            // Any qualified local send estimate supersedes a reverse hint.
+            // Never replace a measured send peak with incoming traffic.
+            if entry.peak.reverse && !path.reverse {
+                entry.peak = Arc::new(path);
+            } else if path.reverse == entry.peak.reverse
+                && (!path.reverse || Arc::strong_count(&entry.peak) == 1)
+                && path.observed >= entry.peak.observed
+                && (path.rate > entry.peak.rate
+                    || confirmed_against.is_some_and(|old| Arc::ptr_eq(old, &entry.peak)))
+            {
+                entry.peak = Arc::new(path);
+            }
+            return;
+        }
+        if inner.entries.len() + inner.retx.len() >= self.capacity {
+            let Some(&old) = inner
+                .retx
+                .iter()
+                .min_by_key(|(_, e)| e.last_access)
+                .map(|(k, _)| k)
+            else {
+                return;
+            };
+            inner.retx.remove(&old);
+        }
+        inner.retx.insert(
+            key,
+            RetxEntry {
+                peak: Arc::new(path),
+                last_access: tick,
+            },
+        );
     }
 
     /// Look up a fresh cached profile for `ip`, updating its LRU recency.
@@ -151,6 +233,16 @@ impl PathProfileCache {
     }
 
     pub(crate) fn get_at(&self, ip: IpAddr, now: Instant) -> Option<PathProfile> {
+        self.lookup(ip, now, false).map(|(profile, _)| profile)
+    }
+
+    pub(crate) fn resume_fec(&self, ip: IpAddr, optimizer: &mut UtilityOptimizer) -> bool {
+        let normal = optimizer.startup == Startup::Normal;
+        self.lookup(ip, Instant::now(), normal)
+            .is_some_and(|(profile, full)| optimizer.seed_trial(&profile, full))
+    }
+
+    fn lookup(&self, ip: IpAddr, now: Instant, normal: bool) -> Option<(PathProfile, bool)> {
         if self.capacity == 0 {
             return None;
         }
@@ -167,7 +259,13 @@ impl PathProfileCache {
         let tick = inner.tick;
         let entry = inner.entries.get_mut(&ip)?;
         entry.last_access = tick;
-        Some(entry.profile.clone())
+        let full = normal
+            && entry.full_trial
+            && now.saturating_duration_since(entry.profile.updated_at) <= Duration::from_secs(60);
+        if full {
+            entry.full_trial = false;
+        }
+        Some((entry.profile.clone(), full))
     }
 
     /// Insert or EWMA-merge a peer IP's learned path profile, enforcing the LRU capacity cap.
@@ -175,7 +273,17 @@ impl PathProfileCache {
         self.put_at(ip, profile, Instant::now());
     }
 
-    pub(crate) fn put_at(&self, ip: IpAddr, mut profile: PathProfile, now: Instant) {
+    pub(crate) fn put_at(&self, ip: IpAddr, profile: PathProfile, now: Instant) {
+        self.store(ip, profile, now, false);
+    }
+
+    pub(crate) fn save_fec(&self, ip: IpAddr, optimizer: &UtilityOptimizer) {
+        if let Some(profile) = optimizer.export_path_profile() {
+            self.store(ip, profile, Instant::now(), optimizer.stable_rtts >= 3);
+        }
+    }
+
+    fn store(&self, ip: IpAddr, mut profile: PathProfile, now: Instant, mut full_trial: bool) {
         if self.capacity == 0 {
             return;
         }
@@ -196,6 +304,9 @@ impl PathProfileCache {
             if now.saturating_duration_since(existing.profile.updated_at) <= self.ttl {
                 // Smooth EWMA merge (70% latest session, 30% prior fresh record)
                 let old = &existing.profile;
+                // Never boost a stale EWMA when the latest session lost capacity.
+                full_trial &= profile.bw_est_bps >= old.bw_est_bps * 0.90
+                    && (profile.d0_us - old.d0_us).abs() <= old.d0_us * 0.15;
                 profile.d0_us = (0.30 * old.d0_us + 0.70 * profile.d0_us).min(profile.d0_us * 1.15);
                 profile.bw_est_bps = 0.30 * old.bw_est_bps + 0.70 * profile.bw_est_bps;
                 profile.p_base = 0.30 * old.p_base + 0.70 * profile.p_base;
@@ -216,6 +327,7 @@ impl PathProfileCache {
                 };
                 profile.samples_rtts = old.samples_rtts.saturating_add(profile.samples_rtts);
             }
+            existing.full_trial = full_trial;
             existing.profile = profile;
             existing.last_access = tick;
             return;
@@ -228,6 +340,11 @@ impl PathProfileCache {
                 .entries
                 .retain(|_, e| now.saturating_duration_since(e.profile.updated_at) <= ttl);
         }
+        if inner.entries.len() + inner.retx.len() >= self.capacity
+            && let Some(&key) = inner.retx.keys().next()
+        {
+            inner.retx.remove(&key);
+        }
         while inner.entries.len() >= self.capacity {
             if let Some((&lru_ip, _)) = inner.entries.iter().min_by_key(|(_, e)| e.last_access) {
                 inner.entries.remove(&lru_ip);
@@ -238,6 +355,7 @@ impl PathProfileCache {
         inner.entries.insert(
             ip,
             PathCacheEntry {
+                full_trial,
                 profile,
                 last_access: tick,
             },
@@ -245,17 +363,11 @@ impl PathProfileCache {
     }
 }
 
-/// Initial congestion window during cold start before first RTT closes (24 KiB ≈ 17 MSS:
-/// paired with self-learning 2.5x..2.85x/RTT exponential startup on clean links while staying safe
-/// on 32 KiB shallow policers and lossy GE links).
-const INITIAL_CWND_BYTES: f64 = (24 * 1024) as f64;
 /// Minimum cwnd floor on ultra-low-latency / local loopback links (`D0 < 2 ms`):
 /// large enough for multi-Gbps loopback throughput while staying safely below the 2 MiB UDP SO_RCVBUF.
 const LOOPBACK_MIN_CWND_BYTES: f64 = (1536 * 1024) as f64;
 /// Hard upper bound on cwnd (32 MiB).
-const MAX_CWND_BYTES: f64 = (32 * 1024 * 1024) as f64;
-/// Initial pacing rate before first bandwidth sample (64 MB/s = 512 Mbps, matching BBRv3).
-const INITIAL_PACING_BPS: f64 = 64.0 * 1024.0 * 1024.0;
+const MAX_CWND_BYTES: f64 = crate::cc::MAX_CWND_BYTES as f64;
 /// Pacing floor on ultra-low-latency / loopback links (2 GB/s = 16 Gbps).
 const LOOPBACK_PACING_BPS: f64 = 2_000_000_000.0;
 /// Ultra-low-latency / loopback threshold (`D0 < 2.0 ms`).
@@ -558,6 +670,19 @@ enum SpsaState {
     ProbeSecond { remaining_rtts: u8 },
 }
 
+// Bound the faster initial train independently of the historical BDP.
+const RESUME_TRAIN_BYTES: u64 = 64 * 1024;
+
+#[derive(Clone, Debug)]
+struct ResumeTrain {
+    full_trial: bool,
+    cached_rate: f64,
+    sent: u64,
+    first_ack: Option<Instant>,
+    delivered: u64,
+    acknowledgements: u32,
+}
+
 /// 2D Joint Utility Optimizer driving ADTP FEC Mode (`cid & 1 == 0`).
 #[derive(Clone, Debug)]
 pub struct UtilityOptimizer {
@@ -593,11 +718,17 @@ pub struct UtilityOptimizer {
     overload_slope: f64,
     l_burst: f64,
     clean_rtts: u32,
+    stable_rtts: u8,
+    pub(crate) resumed_full_rate: bool,
 
     // Phase & timescales
     phase: OptPhase,
     rtt_count: u64,
     cold_start_plateau: u8,
+    startup: Startup,
+    overrides: StartupOverrides,
+    initial_train: InitialTrain,
+    startup_queued: bool,
     startup_cwnd_bytes: f64,
     /// Self-learned ACK-clocked exponential growth factor during ColdStart (`+1.75` -> `2.75x/RTT`).
     startup_growth_gain: f64,
@@ -619,6 +750,8 @@ pub struct UtilityOptimizer {
 
     // Careful-Resume state (when warm-started from PathProfileCache)
     resuming_from_cache: bool,
+    resume_train: Option<ResumeTrain>,
+    resume_pacing_limit: Option<f64>,
     resume_cached_d0_us: f64,
     resume_validate_rtts: u8,
 
@@ -683,11 +816,17 @@ impl UtilityOptimizer {
             overload_slope: 0.0,
             l_burst: 1.0,
             clean_rtts: 0,
+            stable_rtts: 0,
+            resumed_full_rate: false,
             phase: OptPhase::ColdStart,
             rtt_count: 0,
             cold_start_plateau: 0,
+            startup: Startup::Normal,
+            overrides: StartupOverrides::default(),
+            initial_train: InitialTrain::default(),
+            startup_queued: false,
             startup_cwnd_bytes: 0.0,
-            startup_growth_gain: 1.05,
+            startup_growth_gain: Startup::Normal.growth_quarters() as f64 / 4.0,
             sustained_q_rtts: 0,
             last_goodput_bps: 0.0,
             last_utility: 0.0,
@@ -701,6 +840,8 @@ impl UtilityOptimizer {
             policer_bw_cap_bps: None,
             policer_cap_rtts: 0,
             resuming_from_cache: false,
+            resume_train: None,
+            resume_pacing_limit: None,
             resume_cached_d0_us: 0.0,
             resume_validate_rtts: 0,
             d0_win_curr_min: f64::INFINITY,
@@ -728,6 +869,21 @@ impl UtilityOptimizer {
             spsa_grad_y_ema: 0.0,
             spsa_rng: 0x9E37_79B9_7F4A_7C15,
         }
+    }
+
+    #[cfg(test)]
+    fn set_startup(&mut self, startup: Startup) {
+        self.configure_startup(startup, StartupOverrides::default());
+    }
+
+    pub(crate) fn configure_startup(&mut self, startup: Startup, overrides: StartupOverrides) {
+        self.overrides = overrides;
+        self.startup = startup;
+        self.startup_growth_gain = overrides.growth_percent(startup) as f64 / 100.0;
+    }
+
+    fn initial_window(&self) -> f64 {
+        self.overrides.initial_cwnd(self.startup) as f64
     }
 
     /// Update the user dial at runtime (`DIAL_UPDATE` or local API).
@@ -793,10 +949,13 @@ impl UtilityOptimizer {
 
     /// Warm-start this optimizer from a cached per-IP `PathProfile` (Careful-Resume style).
     ///
-    /// Seeds `cwnd` and pacing conservatively at `0.85 * cached_BDP` (`0.80` if a shallow
-    /// policer `W_max` was previously observed) and enters a 2-RTT validation phase: if the
-    /// live RTT diverges sharply or heavy loss appears, it immediately retreats to safe probing.
+    /// Bare profiles lack recent delivery evidence. A bounded initial
+    /// train can reopen ACK-clocked growth before the two-window validation ends.
     pub fn seed_from_profile(&mut self, profile: &PathProfile) -> bool {
+        self.seed_trial(profile, false)
+    }
+
+    fn seed_trial(&mut self, profile: &PathProfile, full_trial: bool) -> bool {
         if !profile.d0_us.is_finite()
             || !profile.bw_est_bps.is_finite()
             || profile.d0_us < 200.0
@@ -811,6 +970,9 @@ impl UtilityOptimizer {
         self.has_min_rtt = true;
         self.has_bw_sample = true;
 
+        self.resume_train = None;
+        self.resumed_full_rate = false;
+        self.resume_pacing_limit = None;
         if d0 < ULTRA_LOW_RTT_US {
             self.bw_est_bps = profile.bw_est_bps;
             self.g_max_bps = profile.bw_est_bps;
@@ -822,8 +984,14 @@ impl UtilityOptimizer {
             return true;
         }
 
-        // Careful-Resume safe fraction: 80% on known shallow policers, 85% on normal paths.
-        let resume_frac = if profile.w_max_ratio.is_some() { 0.80 } else { 0.85 };
+        // Keep the historical estimate separate from the size of the trial.
+        let warm = self.overrides.fec_warm_percent.unwrap_or(match self.startup {
+            Startup::Conservative => 50,
+            Startup::Normal => 85,
+            Startup::Aggressive | Startup::Insane => 100,
+        });
+        // Never lift the shallow-policer guard with a preset override.
+        let resume_frac = f64::from(if profile.w_max_ratio.is_some() { warm.min(80) } else { warm }) / 100.0;
         let seeded_bw = (profile.bw_est_bps * resume_frac).max(16_000.0);
         self.bw_est_bps = seeded_bw;
         self.g_max_bps = profile.bw_est_bps;
@@ -847,12 +1015,27 @@ impl UtilityOptimizer {
         }
 
         let seeded_bdp = seeded_bw * (d0 / 1_000_000.0);
-        self.startup_cwnd_bytes = seeded_bdp.clamp(INITIAL_CWND_BYTES, MAX_CWND_BYTES);
+        self.startup_cwnd_bytes = seeded_bdp.clamp(self.initial_window(), MAX_CWND_BYTES);
         self.x = 1.0;
         self.phase = OptPhase::ColdStart;
         self.resuming_from_cache = true;
         self.resume_cached_d0_us = d0;
-        self.resume_validate_rtts = 2;
+        self.resume_validate_rtts = self.overrides.fec_validation_rounds.unwrap_or(2) as u8;
+        self.resume_train = Some(ResumeTrain {
+            full_trial: full_trial
+                && self.startup == Startup::Normal
+                && self.overrides.fec_warm_percent.is_none()
+                && profile.w_max_ratio.is_none()
+                && profile.samples_rtts >= 6
+                && profile.p_base < 0.001
+                && profile.l_burst <= 1.25
+                && profile.overload_slope == 0.0,
+            cached_rate: profile.bw_est_bps,
+            sent: 0,
+            first_ack: None,
+            delivered: 0,
+            acknowledgements: 0,
+        });
         true
     }
 
@@ -1013,6 +1196,89 @@ impl UtilityOptimizer {
         }
     }
 
+    pub(crate) fn on_resume_sent(&mut self, bytes: u64) {
+        if let Some(train) = &mut self.resume_train {
+            train.sent = train.sent.saturating_add(bytes);
+        }
+    }
+
+    // Use physical ACK spacing to bound startup. It may cut a stale ceiling,
+    // but never raises the bandwidth filter or credits decoder recovery.
+    pub(crate) fn on_startup_ack(&mut self, bytes: u64, loss: bool, rtt_us: u64, now: Instant) {
+        if self.phase != OptPhase::ColdStart {
+            return;
+        }
+        // Apply the same sub-RTT pressure signal as BBR3. A full window can
+        // arrive too late to prevent the next burst from overflowing a FIFO.
+        self.startup_queued = rtt_us as f64 - self.d0_us > (self.d0_us / 16.0).clamp(4_000.0, 10_000.0);
+        let Some(train) = &mut self.resume_train else {
+            if self.resume_cached_d0_us == 0.0 && !loss {
+                self.initial_train.observe(bytes, now, self.d0_us as u64, self.overrides.initial_cwnd(self.startup));
+            }
+            return;
+        };
+        let base = self.resume_cached_d0_us;
+        let drift = rtt_us as f64 - base;
+        if loss || drift.abs() > (base * 0.25).max(4_000.0) {
+            self.resume_train = None;
+            return;
+        }
+        if bytes == 0 || train.sent == 0 {
+            return;
+        }
+        let Some(first) = train.first_ack else {
+            train.first_ack = Some(now);
+            return;
+        };
+        train.delivered = train.delivered.saturating_add(bytes);
+        train.acknowledgements += 1;
+        let elapsed = now.saturating_duration_since(first).as_secs_f64();
+        if elapsed > base / 1e6 || train.delivered > RESUME_TRAIN_BYTES {
+            self.resume_train = None;
+            return;
+        }
+        // Require multiple intervals. A single cumulative ACK or a compressed
+        // burst cannot establish a higher delivery rate.
+        if elapsed < 0.001 || train.acknowledgements < 2 {
+            return;
+        }
+        let delivered = train.delivered as f64 / elapsed;
+        // Allow the same bounded queue delay as BBR3 while the train drains.
+        let queue_budget = (base / 8.0).clamp(4_000.0, 15_000.0);
+        let reopen = self.overrides.fec_reopen_percent.unwrap_or(match self.startup {
+            Startup::Conservative => 150,
+            Startup::Normal => 115,
+            Startup::Aggressive => 108,
+            Startup::Insane => 100,
+        });
+        let normal = self.startup == Startup::Normal;
+        let cut = self.overrides.fec_slow_percent.unwrap_or(if normal { 70 } else { 50 });
+        let delay = self.overrides.fec_slow_delay_us.unwrap_or(if normal { 2_500 } else { 4_000 });
+        if train.delivered >= 12 * 1024 && delivered < train.cached_rate * (f64::from(cut) / 100.0)
+            && drift > f64::from(delay)
+         {
+            // Slow delivery and increasing queue delay justify an early cut.
+            self.clamp_bw_window(delivered);
+            self.g_max_bps = self.bw_est_bps;
+            self.startup_cwnd_bytes = (self.bw_est_bps * base / 1e6).max(self.initial_window());
+        } else if train.delivered < 40 * 1024 {
+            return;
+        } else if delivered > train.cached_rate * (f64::from(reopen) / 100.0) && drift <= queue_budget {
+            self.resume_pacing_limit = Some(delivered.min(self.overrides.initial_pacing(self.startup) as f64));
+            self.resuming_from_cache = false;
+            self.resume_validate_rtts = 0;
+        } else if train.full_trial && delivered >= train.cached_rate * 0.95 && drift <= queue_budget {
+            // A fresh clean session and a matching physical ACK train allow
+            // restoring the measured peak one RTT earlier. Never seed from
+            // the train itself: ACK compression can overstate capacity.
+            let peak = train.cached_rate;
+            self.push_bw_sample(peak);
+            self.startup_cwnd_bytes = (peak * base / 1e6).clamp(self.initial_window(), MAX_CWND_BYTES);
+            self.resumed_full_rate = true;
+        }
+        self.resume_train = None;
+    }
+
     /// ACK-clocked exponential startup growth (HyStart++ style) for the live engine.
     ///
     /// Called on every ACK with newly acknowledged bytes (`physical + fec_recovered`) so
@@ -1020,30 +1286,33 @@ impl UtilityOptimizer {
     /// Offline discrete-RTT simulators that never call this method remain purely `x * BDP` driven.
     pub fn on_ack_progress(&mut self, acked_bytes: u64) {
         if self.phase == OptPhase::ColdStart && acked_bytes > 0 {
-            let base = self.startup_cwnd_bytes.max(INITIAL_CWND_BYTES);
-            // During Careful-Resume validation, hold cwnd near seeded BDP (allow at most 1.15x)
+            if self.startup_queued && self.has_bw_sample && !self.resuming_from_cache {
+                return;
+            }
+            let base = self.startup_cwnd_bytes.max(self.initial_window());
+            // During Careful-Resume validation, hold cwnd near seeded BDP
             // so we never blast an unvalidated narrower path before RTT/loss check completes.
             if self.resuming_from_cache && self.has_bw_sample {
                 let bdp_bytes = self.bw_est_bps * (self.d0_us / 1_000_000.0);
-                let cap = (bdp_bytes * 1.15).clamp(INITIAL_CWND_BYTES, MAX_CWND_BYTES);
-                self.startup_cwnd_bytes = (base + (acked_bytes as f64) * 0.25).min(cap);
+                let cap_pct = self.overrides.fec_validation_cap_percent.unwrap_or(115);
+                let gain_pct = self.overrides.fec_validation_growth_percent.unwrap_or(25);
+                let cap = (bdp_bytes * (f64::from(cap_pct) / 100.0)).clamp(self.initial_window(), MAX_CWND_BYTES);
+                self.startup_cwnd_bytes = (base + acked_bytes as f64 * (f64::from(gain_pct) / 100.0)).min(cap);
                 return;
             }
-            // Bold self-learning BBRv3-style exponential startup (2.5x -> up to 2.85x/RTT on
-            // clean growing links); under non-congestive random loss keep steady 1.8x/RTT
-            // growth so ColdStart never stalls at INITIAL_CWND_BYTES on lossy WAN links.
+            // Bound growth on lossy paths even when a fast preset was selected.
             let loss_active = self.p_fast >= 0.02 || self.p_base >= 0.02;
             let dial_pos = (f64::from(self.dial.max(0)) / 100.0).clamp(0.0, 1.0);
             let gain = if loss_active {
-                1.00 + 0.15 * dial_pos
+                self.startup_growth_gain.min(1.00 + 0.15 * dial_pos)
             } else {
                 self.startup_growth_gain
             };
             let growth = (acked_bytes as f64) * gain;
             let cap = if self.has_bw_sample {
                 let bdp_bytes = self.bw_est_bps * (self.d0_us / 1_000_000.0);
-                (bdp_bytes * (2.65 + 0.25 * dial_pos))
-                    .clamp(INITIAL_CWND_BYTES * 4.0, MAX_CWND_BYTES)
+                (bdp_bytes * (1.0 + self.startup_growth_gain + 0.25 * dial_pos))
+                    .clamp(self.initial_window() * 4.0, MAX_CWND_BYTES)
             } else {
                 MAX_CWND_BYTES
             };
@@ -1062,6 +1331,7 @@ impl UtilityOptimizer {
         if !instant_loss.is_finite() || (instant_loss <= 0.0 && rank_deficit == 0) {
             return self.decision();
         }
+        self.stable_rtts = 0;
         if self.dial >= 100 {
             self.y = 0.0;
             return self.decision();
@@ -1152,13 +1422,12 @@ impl UtilityOptimizer {
                 .clamp(LOOPBACK_PACING_BPS, 10_000_000_000.0);
             (cwnd, pacing)
         } else if !self.has_bw_sample {
-            // Before first RTT bandwidth sample: start with BBRv3-equivalent 256 KiB cwnd
-            // and 128 MB/s pacing so we never self-strangle on cold start.
+            // Use the same initial flight and pacer as retransmit BBR3.
             let cwnd = self
                 .startup_cwnd_bytes
-                .max(INITIAL_CWND_BYTES)
+                .max(self.initial_window())
                 .clamp(min_cwnd, MAX_CWND_BYTES) as usize;
-            (cwnd, INITIAL_PACING_BPS)
+            (cwnd, self.overrides.initial_pacing(self.startup) as f64)
         } else {
             let bdp_bytes = self.bw_est_bps * (self.d0_us / 1_000_000.0);
             if self.phase == OptPhase::ColdStart {
@@ -1182,7 +1451,21 @@ impl UtilityOptimizer {
                 let pacing = (self.x * self.bw_est_bps * 1.035)
                     .max(cwnd_rate * cwnd_pace_mult)
                     .clamp((self.mss * 10) as f64, 10_000_000_000.0);
-                (cwnd_f as usize, pacing)
+                if let Some(t) = &self.resume_train {
+                    let pace = if t.sent < RESUME_TRAIN_BYTES {
+                        pacing.max(self.overrides.initial_pacing(self.startup) as f64)
+                    } else {
+                        pacing
+                    };
+                    (cwnd_f.min(self.overrides.warm_cap(self.startup) as f64) as usize, pace)
+                } else if let Some(limit) = self.resume_pacing_limit {
+                    // Bound exponential growth by the train until full windows take over.
+                    let rate = limit.max(self.bw_est_bps) * 1.05;
+                    let flight = (rate * rtt_s * 1.15).max(min_cwnd);
+                    (cwnd_f.min(flight) as usize, pacing.min(rate))
+                } else {
+                    (cwnd_f as usize, pacing)
+                }
             } else {
                 // Pacer enforces the exact L2-compensated wire rate `x * bw_est_bps`; give `cwnd`
                 // a BBRv3-style 2.25x BDP cushion (2.5x on high-jitter Wi-Fi/cellular links).
@@ -1208,6 +1491,27 @@ impl UtilityOptimizer {
                 (cwnd_f as usize, pacing)
             }
         };
+
+        // A cold flight can overshoot a shallow queue well before the first
+        // full RTT closes. As in BBR3, leave room to beat a low initial sample.
+        let mut pacing_rate_bps = pacing_rate_bps;
+        if self.phase == OptPhase::ColdStart && !self.is_ultra_low_rtt()
+            && let Some(limit) = self.initial_train.limit
+        {
+            let ceiling = match self.overrides.probe_percent(self.startup) {
+                0 => pacing_rate_bps,
+                percent => limit as f64 * (percent as f64 / 100.0),
+            };
+            let measured = if self.has_bw_sample { self.bw_est_bps } else { 0.0 };
+            let floor = self.initial_window() * 1e6 / self.d0_us.max(2_000.0);
+            pacing_rate_bps = pacing_rate_bps.min(ceiling.max(measured * 1.05).max(floor));
+        }
+
+        if self.phase == OptPhase::ColdStart && self.startup_queued && self.has_bw_sample
+            && !self.resuming_from_cache && !self.is_ultra_low_rtt()
+        {
+            pacing_rate_bps = pacing_rate_bps.min(self.bw_est_bps * 1.035);
+        }
 
         OptimizerDecision {
             x: self.x,
@@ -1423,6 +1727,26 @@ impl UtilityOptimizer {
         } else {
             raw_rate_sample
         };
+        // Require sustained physical delivery near the measured peak. Short
+        // application-limited or ACK-compressed samples cannot qualify alone.
+        // A fixed-rate link may carry a small standing queue from pacing.
+        // Bound both the recent median and the current RTT against the base.
+        let queue_limit = (self.d0_us * 0.25).clamp(2_000.0, 10_000.0);
+        if !is_high_jitter
+            && !self.resuming_from_cache
+            && self.policer_cooldown == 0
+            && obs.phys_lost == 0
+            && obs.rank_deficit == 0
+            && obs.phys_received >= 16
+            && obs.goodput_bps >= prev_bw * 0.80
+            && raw_rate_sample <= prev_bw * 1.15
+            && recent_shift_us <= queue_limit
+            && obs.rtt_us <= self.d0_us + queue_limit * 1.5
+        {
+            self.stable_rtts = self.stable_rtts.saturating_add(1);
+        } else {
+            self.stable_rtts = 0;
+        }
         let rate_growing = !self.has_bw_sample || rate_sample > prev_bw * 1.05;
         if rate_sample > 1000.0 {
             if !self.has_bw_sample {
@@ -1616,6 +1940,7 @@ impl UtilityOptimizer {
                 // Safe Retreat: discard stale path assumptions and adapt from live measurements.
                 self.resuming_from_cache = false;
                 self.resume_validate_rtts = 0;
+                self.resume_train = None;
                 self.w_max_ratio = None;
                 self.overload_slope = 0.0;
                 self.policer_bw_cap_bps = None;
@@ -1630,7 +1955,7 @@ impl UtilityOptimizer {
                 self.g_max_bps = safe_bw;
                 self.x = 0.92;
                 let safe_bdp = safe_bw * (self.d0_us / 1_000_000.0);
-                self.startup_cwnd_bytes = safe_bdp.clamp(INITIAL_CWND_BYTES, MAX_CWND_BYTES);
+                self.startup_cwnd_bytes = safe_bdp.clamp(self.initial_window(), MAX_CWND_BYTES);
                 self.phase = OptPhase::Steady;
                 self.probe_bw_cooldown = 4;
                 return self.decision();
@@ -1648,13 +1973,14 @@ impl UtilityOptimizer {
                 // Validation passed: promote cleanly to Steady near full cached capacity!
                 self.resuming_from_cache = false;
                 self.resume_validate_rtts = 0;
+                self.resume_train = None;
                 self.phase = OptPhase::Steady;
                 if rate_sample > self.bw_est_bps {
                     let updated_bw = 0.25 * self.bw_est_bps + 0.75 * rate_sample;
                     self.push_bw_sample(updated_bw);
                     self.g_max_bps = self.g_max_bps.max(self.bw_est_bps);
                 } else if self.g_max_bps > self.bw_est_bps && unqueued {
-                    // Restore from 0.85x resume fraction toward full cached BtlBw
+                    // Restore from a discounted resume fraction toward full cached BtlBw
                     let updated_bw = 0.50 * self.bw_est_bps + 0.50 * self.g_max_bps;
                     self.push_bw_sample(updated_bw);
                 }
@@ -1752,11 +2078,12 @@ impl UtilityOptimizer {
 
             // Self-learning ColdStart: reward clean exponential growth when bandwidth expands
             // without queuing or loss; self-dampen on physical loss; brake immediately on ceiling.
+            let preset_gain = self.overrides.growth_percent(self.startup) as f64 / 100.0;
             if rate_grew && eff_q_us < 4_000.0 && instant_loss < 0.02 {
-                self.startup_growth_gain = (self.startup_growth_gain + 0.08).min(1.30);
+                self.startup_growth_gain = (self.startup_growth_gain + 0.08).min(preset_gain);
                 self.probe_aggressiveness = (self.probe_aggressiveness * 1.06).min(1.40);
             } else if instant_loss >= 0.03 {
-                self.startup_growth_gain = (self.startup_growth_gain * 0.75).max(0.85);
+                self.startup_growth_gain = (self.startup_growth_gain * 0.75).max(0.85_f64.min(preset_gain));
             }
             let loss_exit = cold_start_ceiling_hit
                 || (!is_ultra_low_rtt
@@ -1766,10 +2093,16 @@ impl UtilityOptimizer {
                     && !rate_grew
                     && instant_loss > 0.15);
 
-            if queue_exit
+            let resume_plateau = self.resume_pacing_limit.is_some()
+                && (instant_loss > 0.0 || !unqueued || (self.rtt_count >= 3 && !rate_growing));
+            // Smaller ACK increments need more rounds to reach a large BDP.
+            let max_rounds = self.overrides.fec_max_rounds
+                .unwrap_or(if self.startup == Startup::Conservative { 18 } else { 10 });
+            if resume_plateau
+                || queue_exit
                 || loss_exit
                 || self.cold_start_plateau >= plateau_limit
-                || self.rtt_count >= 10
+                || self.rtt_count >= u64::from(max_rounds)
             {
                 if loss_exit && rate_sample > 1000.0 {
                     self.clamp_bw_window(rate_sample.max(prev_bw * 0.94));
@@ -1803,12 +2136,12 @@ impl UtilityOptimizer {
                 self.x = (self.x * x_step).min(x_loss_cap);
                 let bdp_bytes = self.bw_est_bps * (self.d0_us / 1_000_000.0);
                 let cwnd_cap =
-                    (self.x * bdp_bytes * (1.55 + 0.45 * dial_pos)).max(INITIAL_CWND_BYTES * 2.0);
+                    (self.x * bdp_bytes * (1.55 + 0.45 * dial_pos)).max(self.initial_window() * 2.0);
                 self.startup_cwnd_bytes = self.startup_cwnd_bytes.min(cwnd_cap);
             } else {
-                // Bold self-learning exponential multiplicative ramp-up (1.75x..2.20x per RTT, capped at 2.35x)
-                let x_mult = (1.35 + 0.45 * self.startup_growth_gain).clamp(1.75, 2.20);
-                self.x = (self.x * x_mult).min(2.35);
+                // Do not let the per-window target override a conservative ACK clock.
+                let gain = 1.0 + self.startup_growth_gain;
+                self.x = (self.x * gain).min(gain);
             }
             return self.decision();
         }
@@ -2637,8 +2970,7 @@ mod tests {
         let mut opt = UtilityOptimizer::new(0, 1300, 16);
         let init_aggr = opt.probe_aggressiveness();
 
-        // ColdStart: exponential ACK-clocked cwnd growth (>= 2.0x/RTT initially,
-        // self-learning higher up to 2.35x/RTT once clean growth is confirmed).
+        // ColdStart grows the initial window on newly acknowledged bytes.
         let d0 = opt.decision();
         opt.on_ack_progress(d0.cwnd_bytes as u64);
         let d1 = opt.decision();
@@ -2721,6 +3053,83 @@ mod tests {
     }
 
     #[test]
+    fn send_history_always_wins_over_reverse_estimates() {
+        let cache = PathProfileCache::default();
+        let ip = IpAddr::from([192, 0, 2, 1]);
+        let rx = crate::cc::RetxPath {
+            reverse: true,
+            rate: 16_000_000,
+            rtt_us: 40_000,
+            observed: Instant::now(),
+        };
+        cache.put_retx(ip, 1, rx, None);
+        let reverse = cache.borrow_retx(ip, 1).unwrap();
+        assert!(reverse.reverse);
+        let tx = crate::cc::RetxPath {
+            reverse: false,
+            rate: 1_000_000,
+            ..rx
+        };
+        cache.put_retx(ip, 1, tx, None);
+        cache.put_retx(ip, 1, rx, None);
+        let direct = cache.borrow_retx(ip, 1).unwrap();
+        assert!(!direct.reverse);
+        assert_eq!(direct.rate, tx.rate);
+    }
+
+    #[test]
+    fn retx_history_persists_until_lru_eviction() {
+        let path = crate::cc::RetxPath {
+            reverse: false,
+            rate: 5_000_000,
+            rtt_us: 40_000,
+            observed: Instant::now(),
+        };
+        let a = IpAddr::from([192, 0, 2, 1]);
+        let b = IpAddr::from([192, 0, 2, 2]);
+        let c = IpAddr::from([192, 0, 2, 3]);
+        let cache = PathProfileCache::new(2, Duration::ZERO);
+        cache.put_retx(a, 1, path, None);
+        cache.put_retx(b, 1, path, None);
+        assert!(cache.borrow_retx(a, 2).is_none());
+        let lease = cache.borrow_retx(a, 1).unwrap();
+        assert!(cache.borrow_retx(a, 1).is_none());
+        drop(lease);
+        cache.put_retx(c, 1, path, None);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.borrow_retx(b, 1).is_none());
+        assert!(cache.borrow_retx(a, 1).is_some());
+        assert!(cache.borrow_retx(a, 1).is_some());
+        cache.invalidate(a);
+        assert!(cache.borrow_retx(a, 1).is_none());
+        cache.clear();
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn retx_only_confirmed_probes_can_lower_their_own_peak() {
+        let ip = IpAddr::from([192, 0, 2, 1]);
+        let cache = PathProfileCache::default();
+        assert_eq!(cache.capacity(), 128);
+        let path = |rate| crate::cc::RetxPath {
+            reverse: false,
+            rate,
+            rtt_us: 40_000,
+            observed: Instant::now(),
+        };
+        cache.put_retx(ip, 1, path(5_000_000), None);
+        cache.put_retx(ip, 1, path(1_000_000), None);
+        let first = cache.borrow_retx(ip, 1).unwrap();
+        assert_eq!(first.rate, 5_000_000);
+        cache.put_retx(ip, 1, path(8_000_000), None);
+        cache.put_retx(ip, 1, path(2_000_000), Some(&first));
+        let latest = cache.borrow_retx(ip, 1).unwrap();
+        assert_eq!(latest.rate, 8_000_000);
+        cache.put_retx(ip, 1, path(3_000_000), Some(&latest));
+        assert_eq!(cache.borrow_retx(ip, 1).unwrap().rate, 3_000_000);
+    }
+
+    #[test]
     fn path_profile_cache_enforces_lru_capacity_and_ttl() {
         let base = Instant::now();
         let cache = PathProfileCache::new(3, Duration::from_secs(60));
@@ -2773,6 +3182,230 @@ mod tests {
     }
 
     #[test]
+    fn fec_queued_startup_holds_growth_until_delay_recovers() {
+        let mut opt = UtilityOptimizer::new(0, 1200, 16);
+        opt.has_bw_sample = true;
+        opt.bw_est_bps = 2_500_000.0;
+        opt.d0_us = 40_000.0;
+        opt.startup_cwnd_bytes = 200_000.0;
+        let before = opt.decision();
+        let now = Instant::now();
+        opt.on_startup_ack(1200, false, 46_000, now);
+        opt.on_ack_progress(1200);
+        assert_eq!(before.cwnd_bytes, opt.decision().cwnd_bytes);
+        assert!(opt.decision().pacing_rate_bps < before.pacing_rate_bps);
+        opt.on_startup_ack(1200, false, 40_000, now + Duration::from_millis(10));
+        opt.on_ack_progress(1200);
+        assert!(opt.decision().cwnd_bytes > before.cwnd_bytes);
+    }
+
+    #[test]
+    fn fec_startup_controls_initial_window_growth_and_warm_cap() {
+        for (tier, initial_kib, quarters, expected_flight) in [
+            (Startup::Conservative, 12, 2, 128 * 1024),
+            (Startup::Normal, 24, 7, 512 * 1024),
+            (Startup::Aggressive, 48, 10, 2 * 1024 * 1024),
+            (Startup::Insane, 96, 16, 4_000_000),
+        ] {
+            let mut opt = UtilityOptimizer::new(0, 1200, 16);
+            opt.set_startup(tier);
+            let initial = initial_kib * 1024;
+            assert_eq!(opt.decision().cwnd_bytes, initial);
+            assert_eq!(opt.decision().pacing_rate_bps, tier.initial_pacing() as f64);
+            opt.on_ack_progress(initial as u64);
+            assert_eq!(opt.decision().cwnd_bytes, initial + initial * quarters / 4);
+            let mut warm = UtilityOptimizer::new(0, 1200, 16);
+            warm.set_startup(tier);
+            assert!(warm.seed_from_profile(&warm_profile(100_000_000.0)));
+            assert_eq!(warm.decision().cwnd_bytes, expected_flight);
+            assert_eq!(warm.y(), 0.0);
+        }
+    }
+
+    #[test]
+    fn fec_resume_reopens_on_moderate_growth_only_for_faster_tiers() {
+        for tier in [Startup::Conservative, Startup::Normal, Startup::Aggressive, Startup::Insane] {
+            let mut opt = UtilityOptimizer::new(0, 1200, 16);
+            opt.set_startup(tier);
+            assert!(opt.seed_from_profile(&warm_profile(2_500_000.0)));
+            opt.on_resume_sent(RESUME_TRAIN_BYTES);
+            let start = Instant::now();
+            for n in 0..=10 {
+                opt.on_startup_ack(4096, false, 40_000, start + Duration::from_micros(1250 * n));
+            }
+            assert_eq!(opt.is_resuming_from_cache(), tier == Startup::Conservative);
+        }
+    }
+
+    fn warm_profile(bw_est_bps: f64) -> PathProfile {
+        PathProfile {
+            d0_us: 40_000.0,
+            bw_est_bps,
+            w_max_ratio: None,
+            overload_slope: 0.0,
+            p_base: 0.0,
+            l_burst: 1.0,
+            probe_aggressiveness: 1.0,
+            samples_rtts: 10,
+            updated_at: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn fec_full_trial_requires_recent_stable_delivery_and_is_single_use() {
+        let ip = "192.0.2.1".parse().unwrap();
+        let cache = PathProfileCache::new(2, Duration::from_secs(600));
+        let mut sender = UtilityOptimizer::new(0, 1200, 16);
+        let obs = UtilityObservation {
+            rtt_us: 40_000.0,
+            d_avg_us: 40_000.0,
+            d_p95_us: 41_000.0,
+            goodput_bps: 2_500_000.0,
+            delivery_rate_bps: 2_500_000.0,
+            phys_lost: 0,
+            phys_received: 80,
+            burst_len: 1.0,
+            rank_deficit: 0,
+        };
+        for _ in 0..8 {
+            sender.on_observation(obs);
+        }
+        cache.save_fec(ip, &sender);
+        let trial = |startup| {
+            let mut opt = UtilityOptimizer::new(0, 1200, 16);
+            opt.set_startup(startup);
+            assert!(cache.resume_fec(ip, &mut opt));
+            opt.resume_train.unwrap().full_trial
+        };
+        assert!(!trial(Startup::Conservative));
+        assert!(trial(Startup::Normal));
+        assert!(!trial(Startup::Normal));
+        assert!(!trial(Startup::Aggressive));
+        cache.save_fec(ip, &sender);
+        let later = Instant::now() + Duration::from_secs(61);
+        assert!(!cache.lookup(ip, later, true).unwrap().1);
+        sender.on_observation(UtilityObservation { rtt_us: 60_000.0, ..obs });
+        cache.save_fec(ip, &sender);
+        assert!(!trial(Startup::Normal));
+    }
+
+    #[test]
+    fn fec_full_trial_rejects_weak_or_changed_history() {
+        let mut opt = UtilityOptimizer::new(0, 1200, 16);
+        let p = warm_profile(2_500_000.0);
+        for profile in [
+            PathProfile { samples_rtts: 5, ..p.clone() },
+            PathProfile { p_base: 0.001, ..p.clone() },
+            PathProfile { l_burst: 2.0, ..p.clone() },
+            PathProfile { overload_slope: 0.5, ..p.clone() },
+        ] {
+            assert!(opt.seed_trial(&profile, true));
+            assert!(!opt.resume_train.as_ref().unwrap().full_trial);
+        }
+        assert!(opt.seed_trial(&PathProfile { w_max_ratio: Some(1.2), ..p.clone() }, true));
+        assert_eq!(opt.bw_est_bps, 2_000_000.0);
+        let cache = PathProfileCache::new(1, Duration::from_secs(600));
+        let ip = "192.0.2.1".parse().unwrap();
+        cache.put(ip, p);
+        cache.store(ip, warm_profile(1_250_000.0), Instant::now(), true);
+        assert!(!cache.lookup(ip, Instant::now(), true).unwrap().1);
+    }
+
+    #[test]
+    fn fec_peak_reuse_requires_matching_live_acks() {
+        for (eligible, step_us, loss, rtt, restored) in [
+            (true, 1600, false, 40_000, true),
+            (false, 1600, false, 40_000, false),
+            (true, 2600, false, 40_000, false),
+            (true, 1600, true, 40_000, false),
+            (true, 1600, false, 46_000, false),
+        ] {
+            let mut opt = UtilityOptimizer::new(0, 1200, 16);
+            assert!(opt.seed_trial(&warm_profile(2_500_000.0), eligible));
+            assert_eq!(opt.bw_est_bps, 2_125_000.0);
+            opt.on_resume_sent(RESUME_TRAIN_BYTES);
+            let start = Instant::now();
+            for n in 0..=10 {
+                opt.on_startup_ack(4096, loss, rtt, start + Duration::from_micros(n * step_us));
+            }
+            assert_eq!(opt.resumed_full_rate, restored);
+            assert_eq!(opt.bw_est_bps, if restored { 2_500_000.0 } else { 2_125_000.0 });
+        }
+    }
+
+    #[test]
+    fn fec_normal_reduces_stale_peak_before_queue_overflows() {
+        let mut opt = warm_optimizer();
+        let start = Instant::now();
+        for n in 0..=3 {
+            opt.on_startup_ack(4096, false, 43_000, start + Duration::from_micros(n * 2700));
+        }
+        assert!(opt.bw_est_bps < 1_600_000.0);
+        assert_eq!(opt.g_max_bps, opt.bw_est_bps);
+        assert!(!opt.resumed_full_rate);
+    }
+
+    fn warm_optimizer() -> UtilityOptimizer {
+        let mut opt = UtilityOptimizer::new(0, 1200, 16);
+        assert!(opt.seed_from_profile(&warm_profile(2_500_000.0)));
+        opt.on_resume_sent(RESUME_TRAIN_BYTES);
+        opt
+    }
+
+    #[test]
+    fn resume_fast_delivery_reopens_startup_without_inflating_bandwidth() {
+        let mut opt = warm_optimizer();
+        let start = Instant::now();
+        let seeded = opt.bw_est_bps;
+        let before = opt.decision();
+        opt.on_startup_ack(4096, false, 40_000, start);
+        for n in 1..=10 {
+            opt.on_startup_ack(4096, false, 44_500, start + Duration::from_millis(n));
+            opt.on_ack_progress(4096);
+        }
+        assert!(!opt.is_resuming_from_cache());
+        assert_eq!(opt.bw_est_bps, seeded);
+        // A fast train reopens growth, but the pacing brake waits for the queue to drain.
+        assert!(opt.decision().pacing_rate_bps <= before.pacing_rate_bps);
+        opt.on_startup_ack(4096, false, 40_000, start + Duration::from_millis(11));
+        opt.on_ack_progress(4096);
+        assert!(opt.decision().pacing_rate_bps > before.pacing_rate_bps);
+        assert_eq!(opt.phase, OptPhase::ColdStart);
+    }
+
+    #[test]
+    fn resume_rejects_compressed_sparse_lossy_and_queued_trains() {
+        let start = Instant::now();
+        for (micros, loss, rtt) in [
+            (200, false, 40_000),
+            (80_000, false, 40_000),
+            (8_000, true, 40_000),
+            (8_000, false, 46_000),
+            (8_000, false, 15_000),
+            (17_000, false, 40_000),
+        ] {
+            let mut opt = warm_optimizer();
+            opt.on_startup_ack(4096, false, 40_000, start);
+            opt.on_startup_ack(20 * 1024, false, 40_000, start + Duration::from_micros(micros / 2));
+            opt.on_startup_ack(20 * 1024, loss, rtt, start + Duration::from_micros(micros));
+            assert!(opt.is_resuming_from_cache());
+        }
+    }
+
+    #[test]
+    fn resume_slow_queued_delivery_cuts_stale_window() {
+        let mut opt = warm_optimizer();
+        let start = Instant::now();
+        let before = opt.decision();
+        for n in 0..=2 {
+            opt.on_startup_ack(8192, false, 46_000, start + Duration::from_millis(10 * n));
+        }
+        assert!(opt.is_resuming_from_cache());
+        assert!(opt.decision().cwnd_bytes < before.cwnd_bytes / 2);
+        assert!(opt.decision().pacing_rate_bps < before.pacing_rate_bps / 2.0);
+    }
+
+    #[test]
     fn careful_resume_warm_starts_and_retreats_on_rtt_mismatch() {
         // Conn 1 learns a 25 MB/s (200 Mbps), 60 ms RTT clean link
         let mut opt1 = UtilityOptimizer::new(0, 1200, 16);
@@ -2791,19 +3424,15 @@ mod tests {
         }
         let profile = opt1.export_path_profile().expect("learned profile must export");
 
-        // Conn 2 warm-starts from cached profile: immediate ~85% BDP cwnd (~1.275 MiB vs 24 KiB cold!)
+        // Conn 2 uses a bounded initial flight until physical ACKs validate the path.
         let mut opt2 = UtilityOptimizer::new(0, 1200, 16);
         assert!(opt2.seed_from_profile(&profile));
         assert!(opt2.is_resuming_from_cache());
         let init_dec = opt2.decision();
-        assert!(
-            init_dec.cwnd_bytes > 1_000_000,
-            "warm-start cwnd must jump near 85% cached BDP, got {}",
-            init_dec.cwnd_bytes
-        );
+        assert_eq!(init_dec.cwnd_bytes, 512 * 1024);
         assert!(
             init_dec.pacing_rate_bps > 18_000_000.0,
-            "warm-start pacing must jump near 85% cached BW, got {}",
+            "warm-start pacing must allow the initial train, got {}",
             init_dec.pacing_rate_bps
         );
 
@@ -2896,5 +3525,106 @@ mod tests {
                 dec.pacing_rate_bps
             );
         }
+    }
+
+    #[test]
+    fn fec_startup_overrides_apply_per_connection_without_changing_defaults() {
+        let mut opt = UtilityOptimizer::new(0, 1200, 16);
+        let overrides = StartupOverrides {
+            initial_cwnd_kib: Some(40),
+            initial_pacing_mib_s: Some(80),
+            ack_growth_percent: Some(50),
+            warm_cap_kib: Some(256),
+            fec_warm_percent: Some(95),
+            fec_validation_rounds: Some(4),
+            fec_validation_growth_percent: Some(10),
+            fec_validation_cap_percent: Some(105),
+            fec_reopen_percent: Some(140),
+            fec_slow_percent: Some(80),
+            fec_slow_delay_us: Some(1_000),
+            fec_max_rounds: Some(3),
+            ..StartupOverrides::default()
+        };
+        opt.configure_startup(Startup::Normal, overrides);
+        let base = UtilityOptimizer::new(0, 1200, 16);
+
+        // Initial window, pacing, and ACK growth are isolated to the overridden instance.
+        assert_eq!(opt.decision().cwnd_bytes, 40 * 1024);
+        assert_eq!(opt.decision().pacing_rate_bps, 80.0 * 1024.0 * 1024.0);
+        assert_eq!(base.decision().cwnd_bytes, 24 * 1024);
+        assert_eq!(base.decision().pacing_rate_bps, 64.0 * 1024.0 * 1024.0);
+
+        opt.on_ack_progress(40 * 1024);
+        assert_eq!(opt.decision().cwnd_bytes, 60 * 1024);
+
+        // Warm-start respects fec_warm_percent, warm_cap_kib, validation rounds/cap/growth,
+        // and disables full_trial when fec_warm_percent is explicitly overridden.
+        let mut warm = UtilityOptimizer::new(0, 1200, 16);
+        warm.configure_startup(Startup::Normal, overrides);
+        assert!(warm.seed_trial(&warm_profile(100_000_000.0), true));
+        assert!(!warm.resume_train.as_ref().unwrap().full_trial);
+        assert_eq!(warm.resume_validate_rtts, 4);
+        assert_eq!(warm.bw_est_bps, 95_000_000.0);
+        assert_eq!(warm.decision().cwnd_bytes, 256 * 1024);
+
+        // Shallow-policer guard still caps fec_warm_percent at 80%.
+        let mut policed = UtilityOptimizer::new(0, 1200, 16);
+        policed.configure_startup(Startup::Normal, overrides);
+        let mut p = warm_profile(100_000_000.0);
+        p.w_max_ratio = Some(1.2);
+        assert!(policed.seed_trial(&p, true));
+        assert_eq!(policed.bw_est_bps, 80_000_000.0);
+
+        // Validation growth & cap overrides apply while resuming from cache.
+        let mut val = UtilityOptimizer::new(0, 1200, 16);
+        val.configure_startup(Startup::Normal, overrides);
+        assert!(val.seed_from_profile(&warm_profile(2_500_000.0)));
+        let seeded_cwnd = val.startup_cwnd_bytes;
+        let bdp = val.bw_est_bps * (val.d0_us / 1_000_000.0);
+        val.on_ack_progress(10_000);
+        assert_eq!(val.startup_cwnd_bytes, (seeded_cwnd + 1_000.0).min(bdp * 1.05));
+
+        // fec_slow_percent and fec_slow_delay_us trigger an early cut.
+        let mut slow = UtilityOptimizer::new(0, 1200, 16);
+        slow.configure_startup(Startup::Normal, overrides);
+        assert!(slow.seed_from_profile(&warm_profile(2_500_000.0)));
+        slow.on_resume_sent(RESUME_TRAIN_BYTES);
+        let start = Instant::now();
+        slow.on_startup_ack(1024, false, 41_500, start);
+        slow.on_startup_ack(8 * 1024, false, 41_500, start + Duration::from_millis(5));
+        slow.on_startup_ack(8 * 1024, false, 41_500, start + Duration::from_millis(10));
+        assert!(slow.bw_est_bps < 2_500_000.0 * 0.95);
+
+        // fec_reopen_percent holds resume closed below 140% even when Normal (115%) would reopen.
+        let mut reopen = UtilityOptimizer::new(0, 1200, 16);
+        reopen.configure_startup(Startup::Normal, overrides);
+        assert!(reopen.seed_from_profile(&warm_profile(2_500_000.0)));
+        reopen.on_resume_sent(RESUME_TRAIN_BYTES);
+        for n in 0..=10 {
+            reopen.on_startup_ack(4096, false, 40_000, start + Duration::from_micros(1250 * n));
+        }
+        assert!(reopen.is_resuming_from_cache());
+
+        // fec_max_rounds exits ColdStart after 3 rounds.
+        let mut rounds = UtilityOptimizer::new(0, 1200, 16);
+        rounds.configure_startup(Startup::Normal, overrides);
+        let obs = UtilityObservation {
+            rtt_us: 40_000.0,
+            d_avg_us: 40_000.0,
+            d_p95_us: 41_000.0,
+            goodput_bps: 1_000_000.0,
+            delivery_rate_bps: 1_000_000.0,
+            phys_lost: 0,
+            phys_received: 50,
+            burst_len: 1.0,
+            rank_deficit: 0,
+        };
+        for i in 0..3 {
+            let mut o = obs;
+            o.delivery_rate_bps = 1_000_000.0 * (1.0 + i as f64);
+            o.goodput_bps = o.delivery_rate_bps;
+            rounds.on_observation(o);
+        }
+        assert_ne!(rounds.phase, OptPhase::ColdStart);
     }
 }

@@ -27,6 +27,16 @@ pub trait PacketCarrier: Send + Sync {
     /// Local bound socket address (used for diagnostics and migration tests).
     fn local_addr(&self) -> io::Result<SocketAddr>;
 
+    /// Opt in to atomic sends of equal-sized packets with an optional short tail.
+    fn supports_segments(&self) -> bool {
+        false
+    }
+
+    /// Errors must mean no segment was sent. The engine retries via send_inner.
+    fn try_send_segments(&self, _dst: SocketAddr, _data: &[u8], _segment: u16) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     /// Send one complete ADTP inner packet (Long/Short header + ciphertext + 16B tag).
     fn send_inner<'a>(&'a self, dst: SocketAddr, packet: &'a [u8]) -> CarrierFuture<'a, ()>;
 
