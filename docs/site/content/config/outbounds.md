@@ -23,10 +23,10 @@ outbounds:
 | `type` | 文档 |
 | --- | --- |
 | `direct` / `reject` / `http` / `https` / `socks5` | 本页下方各节 |
-| `ss` / `ss2022` | [Shadowsocks](/docs/protocols/shadowsocks/) |
-| `hy2` | [Hysteria 2](/docs/protocols/hysteria2/) |
-| `vless` | [VLESS / DirTLS](/docs/protocols/dirtls/) |
-| `adtp-*` | [ADTP](/docs/protocols/adtp/) |
+| `ss` / `ss2022` | [Shadowsocks](#shadowsocks) |
+| `hy2` | [Hysteria 2](#hysteria-2) |
+| `vless` | [VLESS](#vless) |
+| `adtp-*` | [ADTP](#adtp) |
 
 ## 公共字段
 
@@ -241,3 +241,314 @@ outbounds:
 **`user`**: `string` | `object`
 
 可选。引用顶层 `users`，与 `auth` 互斥。
+
+## Shadowsocks
+
+```yaml
+outbounds:
+  - name: upstream-ss
+    type: ss
+    server: ss.example.org
+    port: 8388
+    cipher: chacha20-ietf-poly1305
+    password: '<口令>'
+    enable-udp: true
+    udp-over-tcp: false
+
+  - name: upstream-ss2022
+    type: ss2022
+    server: ss2022.example.org
+    port: 8389
+    cipher: 2022-blake3-aes-256-gcm
+    password: '<Base64 密钥>'
+```
+
+`ss` 为 SIP004 AEAD，`ss2022` 为 SIP022，字段相同。协议细节见 [Shadowsocks](/docs/protocols/shadowsocks/)。
+
+**`cipher`**: `string`
+
+必填。取值同入站：
+
+- `ss`：标准 `aes-128-gcm` | `aes-256-gcm` | `chacha20-ietf-poly1305`；Calibox 专有 `none` | `plain` | `chacha8-lite` | `chacha8-ietf-poly1305` | `chacha12-ietf-poly1305`。
+- `ss2022`：标准 `2022-blake3-aes-128-gcm` | `2022-blake3-aes-256-gcm` | `2022-blake3-chacha20-poly1305`；Calibox 专有 `2022-blake3-none` | `2022-blake3-chacha8-lite` | `2022-blake3-chacha8-poly1305` | `2022-blake3-chacha12-poly1305`。
+
+> 注意：Calibox 专有套件仅限 Calibox 两端互通；`ss2022` 需两端时钟同步。
+
+**`password`**: `string`
+
+`ss` 为共享口令；`ss2022` 为 Base64 主密钥。与 `user` 互斥。
+
+**`user`**: `string` | `object`
+
+可选。引用顶层 `users`，与 `password` 互斥。
+
+**`enable-udp`**: `bool`
+
+默认 `true`。
+
+**`enable-tfo`**: `bool`
+
+默认 `false`。
+
+**`udp-over-tcp`**: `bool` | `u8` | `object`
+
+默认 `false`。`true` | `1` | `2` | `{ enabled: true, version: 2 }`。使用 `adtp-*` 传输时自动走 UoT v2。
+
+**`udp-over-tcp-version`**: `u8`
+
+可选。配合 `udp-over-tcp: true`，`1` | `2`（默认 `2`）。
+
+**`transport`**: [SsClientTransportObject](#ssclienttransportobject)
+
+可选。省略时为 `tcp`。
+
+### SsClientTransportObject
+
+```yaml
+transport:
+  type: ws-plug-v2ray
+  config:
+    host: ws.example.org
+    path: /ws
+    tls: true
+```
+
+**`type`**: `string`
+
+- `tcp`：默认。
+- `tcp-plug-obfs`：simple-obfs，`config`：`mode`（`http` | `tls`）、`host`、`uri`。
+- `ws-plug-v2ray`：v2ray-plugin，`config`：`host`、`path`、`tls`、`headers`、`skip-cert-verify`、`mux`（仅 `false`）。
+- `tcp-plug-sip003`：外部插件，`config`：`plugin`、`opts`。不支持 `interface-name`、`bind-address`、`dialer-proxy`。
+- `adtp-udp` | `adtp-ftcp-mimic` | `adtp-ftcp-tun`：见 [ADTP](#adtp)，不支持 `dialer-proxy`。
+
+## Hysteria 2
+
+```yaml
+outbounds:
+  - name: upstream-hy2
+    type: hy2
+    server: hy2.example.org
+    port: 443
+    password: '<认证口令>'
+    sni: hy2.example.org
+    ports: '443,20000-20010'
+    hop-interval: 30
+    enable-zero-rtt: false
+    quic:
+      congestion: bbr
+      bbr-profile: aggressive
+```
+
+Hysteria 2 出站。协议细节见 [Hysteria 2](/docs/protocols/hysteria2/)。
+
+**`password`**: `string`
+
+必填（或用 `user`）。认证口令。
+
+**`sni`**: `string`
+
+可选。TLS SNI，省略取 `server`。
+
+**`alpn`**: `[string]`
+
+默认 `[h3]`。
+
+**`ca`**: `string`
+
+可选。自定义根证书 PEM 路径，与 `disable-cert-verify: true` 互斥。
+
+**`disable-cert-verify`**: `bool`
+
+默认 `false`。
+
+**`pin-sha256`**: `string`
+
+可选。附加校验服务端叶证书 SHA-256 指纹（十六进制）。
+
+**`client-cert-file` / `client-key-file`**: `string`
+
+可选，成对出现。mTLS 客户端证书；也可用内联 `client-cert` / `client-key`。
+
+**`ech-config`**: `string`
+
+可选。Base64 ECHConfigList，启用后停用 Chrome Parrot。
+
+**`security`**: `object`
+
+默认 `{ type: none }`。或 `{ type: obfs, config: { type: salamander, password, max-packet-size } }`，须与服务端一致。
+
+**`ports`**: `string`
+
+可选。端口跳跃目标端口集合，如 `'443,20000-20010'`。
+
+**`hop-interval`**: `u64`
+
+默认 `30`。跳跃间隔秒数（`>= 5`），须配合 `ports`。
+
+**`enable-udp`**: `bool`
+
+默认 `true`。
+
+**`enable-zero-rtt`**: `bool`
+
+默认 `false`。持有会话票据时，认证请求与首包数据随 `ClientHello` 发出；早期数据被拒时在完整握手后自动重发（单次，上限 `64 KiB`）。开启后自动停用 Chrome Parrot。
+
+**`quic`**: `object`
+
+可选。字段同入站 [QuicObject](/docs/config/inbounds/#quicobject)。客户端 `disable-chrome-parrot` 默认 `false`（即开启 Chrome QUIC 指纹模拟）。
+
+## VLESS
+
+```yaml
+outbounds:
+  - name: upstream-vless
+    type: vless
+    server: vless.example.org
+    port: 443
+    uuid: '<UUID>'
+    transport:
+      type: dirtls-reality-vision
+      config:
+        server-name: cover.example.org
+        public-key: '<X25519 公钥>'
+        short-id: '<短标识>'
+        splice-secret: '<共享拼接密钥>'
+```
+
+VLESS 出站。协议细节见 [VLESS / DirTLS](/docs/protocols/dirtls/)。
+
+**`uuid`**: `string`
+
+必填（或用 `user`）。
+
+**`encryption`**: `string`
+
+默认 `none`。或 `mlkem768x25519plus.<native|xorpub|random>....` 后量子内层加密。
+
+**`xudp-reuse-mode`**: `string`
+
+默认 `source`。`source`（按源复用）| `multi-session`（多会话池化）。
+
+**`xudp-max-sessions`**: `u16`
+
+默认 `16`。仅 `multi-session`，`1..=65535`。
+
+**`enable-udp`**: `bool`
+
+默认 `true`。
+
+**`enable-tfo`**: `bool`
+
+默认 `false`。
+
+**`transport`**: `object`
+
+可选，省略时为裸 `tcp`。`type` 取值同入站：`dirtls-reality-vision` | `reality-vision` | `tls` | `ws` | `wss` | `xhttp` | `tcp` | `adtp-*`。
+
+- `dirtls-reality-vision` / `reality-vision`：见 [RealityClientObject](#realityclientobject)。
+- `tls`：`server-name`、`ca-file` / `ca`、`alpn`、`ech-config`、`client-cert-file`、`client-key-file`、`disable-cert-verify`。
+- `ws` / `wss`：`path`、`headers`、`max-early-data`、`early-data-header-name`；`wss` 另有 `tls`（字段同上）。
+- `xhttp`：`host`、`path`、`mode`、`x-padding-bytes`、`xmux`、`download-settings`（上下行分离）、`tls`。
+- `adtp-*`：见 [ADTP](#adtp)。
+
+### RealityClientObject
+
+```yaml
+config:
+  flow: xtls-rprx-vision-udp443
+  server-name: cover.example.org
+  public-key: '<X25519 公钥>'
+  short-id: '<短标识>'
+  splice-secret: '<共享拼接密钥>'
+  enable-x25519mlkem768: true
+  vision-seed:
+    packets: 2
+    scheme: ['0=128-256', 'stop=2']
+```
+
+`dirtls-reality-vision` / `reality-vision` 的 `transport.config`。
+
+**`server-name`**: `string`
+
+必填。借用的目标 SNI。
+
+**`public-key`**: `string`
+
+必填。服务端 X25519 公钥（Base64URL）。
+
+**`short-id`**: `string`
+
+偶数位十六进制，`0..=16` 字符。
+
+**`splice-secret`**: `string`
+
+`dirtls-reality-vision` 必填；`reality-vision` 须省略。
+
+**`flow`**: `string`
+
+默认 `xtls-rprx-vision-udp443`（放行 UDP/443）| `xtls-rprx-vision`（拦截 UDP/443）。
+
+**`enable-x25519mlkem768`**: `bool`
+
+默认 `false`。ClientHello 优先提供 X25519MLKEM768 混合密钥交换。
+
+**`mldsa65-verify`**: `string`
+
+可选。ML-DSA-65 公钥（Base64URL），校验服务端后量子签名。
+
+**`client-fingerprint`**: `string`
+
+默认 `chrome`（目前仅支持 `chrome`）。
+
+**`client-ver`**: `string`
+
+可选。写入 SessionId 供服务端 `ver-limit` 校验。
+
+**`vision-seed`**: `object`
+
+可选。字段同入站 [VisionSeedObject](/docs/config/inbounds/#visionseedobject)。
+
+## ADTP
+
+```yaml
+outbounds:
+  - name: vless-adtp
+    type: vless
+    server: relay.example.org
+    port: 8443
+    uuid: '<UUID>'
+    transport:
+      type: adtp-ftcp-mimic
+      config:
+        cipher: none
+        mode: fec
+        dial: 0
+```
+
+ADTP 是 `ss` / `ss2022` / `vless` 出站的 `transport`，不支持 `dialer-proxy`。本节为客户端 `transport.config`，与服务端相同的字段（`cipher`、`mode`、`dial`、`fec`、`congestion`、`mtu`、`ebpf-*`、`tun-*`、`max-streams`、`keepalive-interval-sec`、`idle-timeout-sec`、`perf` 等）见入站 [ADTP](/docs/config/inbounds/#adtp)。协议细节见 [ADTP](/docs/protocols/adtp/)。
+
+**`psk`**: `string`
+
+可选。32 字节预共享密钥；`cipher` 非 `none` 时必填。
+
+**`bind-addr`**: `string`
+
+可选。本地绑定地址与源端口。
+
+**`enable-zero-rtt`**: `bool`
+
+默认 `true`。客户端 0-RTT 首包发送。
+
+**`max-pool-connections`**: `u32`
+
+默认 `1`。底层 ADTP 连接池并发连接数。
+
+**`handshake-timeout-ms`**: `u64`
+
+默认 `5000`（`>= 100`）。
+
+**`protocol-version`**: `u8`
+
+默认 `1`。
+
+> 提示：客户端无特权时，可通过 [`config.on-unprivileged`](/docs/config/config/#onunprivilegedobject) 选择报错、回落 `adtp-udp`、回落 TCP 或禁用该节点。

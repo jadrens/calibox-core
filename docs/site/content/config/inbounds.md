@@ -21,10 +21,10 @@ inbounds:
 | `type` | 文档 |
 | --- | --- |
 | `http` / `https` / `socks5` / `mixed` / `tproxy` | 本页下方各节 |
-| `ss` / `ss2022` | [Shadowsocks](/docs/protocols/shadowsocks/) |
-| `hy2` | [Hysteria 2](/docs/protocols/hysteria2/) |
-| `vless` | [VLESS / DirTLS](/docs/protocols/dirtls/) |
-| `adtp-*` | [ADTP](/docs/protocols/adtp/) |
+| `ss` / `ss2022` | [Shadowsocks](#shadowsocks) |
+| `hy2` | [Hysteria 2](#hysteria-2) |
+| `vless` | [VLESS](#vless) |
+| `adtp-*` | [ADTP](#adtp) |
 
 ## 公共字段
 
@@ -202,3 +202,497 @@ inbounds:
 默认 `false`。直连 IP 目标的 UDP 会话是否启用 Fullcone NAT。
 
 目标端口等于监听端口且 IP 为监听/回环/未指定/本机地址时判为自环拒绝。命中无配额、无 `dialer-proxy` 的 `DIRECT` 或 `dirtls-reality-vision` 时走 Linux `splice(2)` 零拷贝。
+
+## Shadowsocks
+
+```yaml
+inbounds:
+  - name: local-ss
+    type: ss
+    listen: '127.0.0.1:17895'
+    cipher: aes-128-gcm
+    password: 'passwd'
+    enable-udp: true
+    enable-tfo: false
+
+  - name: local-ss2022
+    type: ss2022
+    listen: '127.0.0.1:17896'
+    cipher: 2022-blake3-aes-128-gcm
+    password: '<Base64 密钥>'
+```
+
+`ss` 为 SIP004 AEAD，`ss2022` 为 SIP022。两者字段相同，仅 `cipher` 取值与 `password` 格式不同。协议细节见 [Shadowsocks](/docs/protocols/shadowsocks/)。
+
+**`cipher`**: `string`
+
+必填。
+
+- `ss`：标准 `aes-128-gcm` | `aes-256-gcm` | `chacha20-ietf-poly1305`；Calibox 专有 `none` | `plain` | `chacha8-lite` | `chacha8-ietf-poly1305` | `chacha12-ietf-poly1305`。
+- `ss2022`：标准 `2022-blake3-aes-128-gcm`（16B 密钥）| `2022-blake3-aes-256-gcm`（32B）| `2022-blake3-chacha20-poly1305`（32B）；Calibox 专有 `2022-blake3-none` | `2022-blake3-chacha8-lite` | `2022-blake3-chacha8-poly1305` | `2022-blake3-chacha12-poly1305`（16B / 32B 均可）。
+
+> 注意：Calibox 专有套件不兼容标准客户端，仅限 Calibox 两端互通。
+
+**`password`**: `string`
+
+`ss` 为预共享口令（`none` / `plain` 可留空）；`ss2022` 为 Base64 编码主密钥，长度须与 `cipher` 匹配。与 `user` 互斥。
+
+**`user`**: `string` | `object`
+
+可选。引用顶层 `users` 中的用户口令，与 `password` 互斥。
+
+**`enable-udp`**: `bool`
+
+默认 `true`。同时监听同端口原生 UDP，并接受 UoT（UDP-over-TCP）。
+
+**`enable-tfo`**: `bool`
+
+默认 `false`。启用 TCP Fast Open。
+
+**`transport`**: [SsTransportObject](#sstransportobject)
+
+可选。传输层与插件封装，省略时为 `tcp`。
+
+### SsTransportObject
+
+```yaml
+transport:
+  type: tcp-plug-obfs
+  config:
+    mode: http
+    host: cover.example.org
+    uri: /
+```
+
+**`type`**: `string`
+
+默认 `tcp`。可选值：
+
+- `tcp`：原生 TCP。
+- `tcp-plug-obfs`：内置 simple-obfs。`config`：`mode`（`http` 默认 | `tls`）、`host`、`uri`（默认 `/`）。
+- `ws-plug-v2ray`：内置 v2ray-plugin。`config`：`mode`（固定 `websocket`）、`host`、`path`（默认 `/`）、`tls`（默认 `false`）、`certificate`、`private-key`（`tls: true` 时必填）。
+- `tcp-plug-sip003`：外部 SIP003 插件进程。`config`：`plugin`（可执行文件）、`opts`（传给 `SS_PLUGIN_OPTIONS`）。不支持 `interface-name`。
+- `adtp-udp` | `adtp-ftcp-mimic` | `adtp-ftcp-tun`：承载于 ADTP，`config` 见 [ADTP](#adtp)。
+
+**`config`**: `object` | `string`
+
+随 `type` 变化；插件类传输也接受 SIP003 分号字符串。`tcp` 时须省略。
+
+## Hysteria 2
+
+```yaml
+inbounds:
+  - name: local-hy2
+    type: hy2
+    listen: '0.0.0.0:443'
+    users:
+      - auth: 'user_1'
+    enable-udp: true
+    enable-zero-rtt: false
+    hop-ports: '20000-20010'
+    tls:
+      certs:
+        - cert-file: ./certs/fullchain.pem
+          key-file: ./certs/key.pem
+    security:
+      type: masque
+      config:
+        type: '404'
+    quic:
+      congestion: bbr
+      bbr-profile: standard
+```
+
+Hysteria 2（QUIC / HTTP3）入站，监听 UDP。协议细节见 [Hysteria 2](/docs/protocols/hysteria2/)。
+
+**`users`**: `[object]`
+
+必填非空。每项为内联 `auth: string` 或 `user` 引用顶层 `users`。
+
+**`enable-udp`**: `bool`
+
+默认 `true`。允许通过 QUIC Datagram 转发 UDP。
+
+**`udp-idle-timeout`**: `u64`
+
+默认 `60`。UDP 会话空闲超时秒数（`2..=600`，`0` 取默认）。
+
+**`enable-zero-rtt`**: `bool`
+
+默认 `false`。允许客户端 0-RTT：持有会话票据的客户端可随 `ClientHello` 发送认证与首包数据。
+
+**`hop-ports`**: `string`
+
+可选。端口跳跃附加监听端口，如 `'20000-20010'`，最多展开 `256` 个套接字。
+
+**`tls`**: [Hy2TlsObject](#hy2tlsobject)
+
+必填。服务端证书。
+
+**`security`**: [Hy2SecurityObject](#hy2securityobject)
+
+默认 `{ type: none }`。混淆或伪装。
+
+**`quic`**: [QuicObject](#quicobject)
+
+可选。QUIC 拥塞控制与窗口参数。
+
+### Hy2TlsObject
+
+```yaml
+tls:
+  alpn: [h3]
+  client-ca-file: ./certs/client-ca.pem
+  certs:
+    - cert-file: ./certs/fullchain.pem
+      key-file: ./certs/key.pem
+      server-names: [a.example.org, '*.a.example.org']
+```
+
+**`certs`**: `[object]`
+
+必填非空。每项提供 `cert-file` / `cert`（内联 PEM 行）与 `key-file` / `key`，可选 `server-names`（省略时取证书 SAN / CN）。按精确域名 > 单级通配符 > 首项匹配。
+
+**`alpn`**: `[string]`
+
+默认 `[h3]`。
+
+**`client-ca-file` / `client-ca`**: `string` / `[string]`
+
+可选，二选一。启用 mTLS 客户端证书校验。
+
+### Hy2SecurityObject
+
+```yaml
+security:
+  type: obfs
+  config:
+    type: salamander
+    password: '<混淆口令>'
+```
+
+**`type`**: `string`
+
+`none`（默认）| `obfs` | `masque`。
+
+- `obfs`：`config.type` 固定 `salamander`，`config.password` 为 `4..=4096` 字节口令，可选 `max-packet-size`（`1208..=65507`）。客户端须一致配置。
+- `masque`：未认证的 HTTP/3 请求返回伪装响应。`config.type` 可选：
+  - `'404'`：固定返回 404。
+  - `string`：固定文本，字段 `status-code`（默认 `200`）、`headers`、`content`。
+  - `file`：托管静态目录，字段 `dir`。
+  - `proxy`：反向代理到上游，字段 `url`（`http://` / `https://` / `unix:`）、`enable-rewrite-host`、`enable-x-forwarded`、`disable-cert-verify`。
+
+### QuicObject
+
+```yaml
+quic:
+  congestion: bbr
+  bbr-profile: standard
+  max-idle-timeout: 30
+  keep-alive-period: 10
+```
+
+**`congestion`**: `string`
+
+默认 `bbr`。`bbr` | `cubic` | `reno` | `brutal` | `force-brutal`。
+
+**`bbr-profile`**: `string`
+
+默认 `standard`。仅 `bbr` 有效：`standard` | `aggressive` | `conservative`。
+
+**`brutal`**: `object`
+
+仅 `brutal` / `force-brutal` 有效。`up`、`down`（如 `64 Mbps`）、`disable-loss-compensation`（默认 `false`）。`force-brutal` 必填 `up`。
+
+**`cwnd`**: `u32`
+
+可选。初始拥塞窗口包数（`4..=20000`），不可与 `brutal` / `force-brutal` 同用。
+
+**`udp-mtu`**: `u16`
+
+可选。`1200..=1452`；启用 Salamander 时上限减 8。
+
+**`init-stream-receive-window` / `max-stream-receive-window` / `init-connection-receive-window` / `max-connection-receive-window`**: `u64`
+
+可选。流级与连接级接收窗口字节数（`0` 取默认，非零 `>= 16384`）。
+
+**`max-idle-timeout`**: `u64`
+
+默认 `30`。空闲超时秒数（`4..=120`）。
+
+**`keep-alive-period`**: `u64`
+
+默认 `10`。心跳间隔秒数（`2..=60`，`0` 关闭）。
+
+**`max-incoming-streams`**: `u64`
+
+默认 `128`。对端可并发打开的双向流上限。
+
+**`disable-path-mtu-discovery` / `disable-gso`**: `bool`
+
+默认 `false`。
+
+**`disable-chrome-parrot`**: `bool`
+
+服务端须为 `true` 或省略；Chrome 指纹模拟仅客户端可用。
+
+## VLESS
+
+```yaml
+inbounds:
+  - name: local-vless
+    type: vless
+    listen: '0.0.0.0:443'
+    users:
+      - uuid: '<UUID>'
+    transport:
+      type: dirtls-reality-vision
+      config:
+        server-name: cover.example.org
+        target: 'cover.example.org:443'
+        private-key: '<X25519 私钥>'
+        splice-secret: '<共享拼接密钥>'
+        short-ids: ['<短标识>', '']
+```
+
+VLESS 入站，支持 DirTLS、标准 REALITY、TLS、WS、WSS、XHTTP、裸 TCP 与 ADTP 传输。协议细节见 [VLESS / DirTLS](/docs/protocols/dirtls/)。
+
+**`users`**: `[object]`
+
+必填非空。每项为 `uuid` 或 `user` 引用；可选 `transconf-override` 按用户覆盖 `flow` 与 `vision-seed`（仅 REALITY 类传输）。
+
+**`decryption`**: `string`
+
+默认 `none`。或 `mlkem768x25519plus.<native|xorpub|random>....` 后量子内层加密，启用后绕过 DirTLS 拼接与 `splice(2)`。
+
+**`enable-udp`**: `bool`
+
+默认 `true`。允许 XUDP 转发 UDP。
+
+**`enable-tfo`**: `bool`
+
+默认 `false`。
+
+**`transport`**: [VlessServerTransportObject](#vlessservertransportobject)
+
+可选。省略时为裸 `tcp`。
+
+### VlessServerTransportObject
+
+**`type`**: `string`
+
+- `dirtls-reality-vision`：REALITY + DirTLS 拼接 + Vision，需 `splice-secret`。
+- `reality-vision`：标准 Xray REALITY + Vision，须删除 `splice-secret`。
+- `tls` / `ws` / `wss` / `xhttp` / `tcp`：标准传输。
+- `adtp-udp` / `adtp-ftcp-mimic` / `adtp-ftcp-tun`：见 [ADTP](#adtp)。
+
+**`config`**: [RealityServerObject](#realityserverobject) | `object`
+
+随 `type` 变化：
+
+- `tls`：同 [Hy2TlsObject](#hy2tlsobject)。
+- `ws`：`path`（默认 `/`）、`headers`、`max-early-data`（`1..=65536`）、`early-data-header-name`。
+- `wss`：`ws` 字段 + 必填 `tls`。
+- `xhttp`：`host`、`path`、`mode`（`auto` | `packet-up` | `stream-up` | `stream-one`）、`x-padding-*`、`session-id-*`、`sc-*`、`h2-params`、可选 `tls`（省略为明文 h2c，可置于反代之后），字段与 Xray `xhttpSettings` 对齐。
+
+### RealityServerObject
+
+```yaml
+config:
+  flow: xtls-rprx-vision
+  server-names: [cover.example.org]
+  target: 'cover.example.org:443'
+  private-key: '<X25519 私钥>'
+  splice-secret: '<共享拼接密钥>'
+  short-ids: ['<短标识>', '']
+  max-time-diff: 60000
+  xver: 0
+  fallbacks:
+    - name: cover.example.org
+      dest: '127.0.0.1:8443'
+  vision-seed:
+    packets: 2
+    scheme: ['0=128-256', 'stop=2']
+```
+
+**`server-name` / `server-names`**: `string` / `[string]`
+
+必填，二选一。允许的借用 SNI。
+
+**`target`**: `string`
+
+必填。回落与证书模板目标（`host:port`、本地端口或 Unix 套接字）。
+
+**`private-key`**: `string`
+
+必填。X25519 私钥（Base64URL）。
+
+**`splice-secret`**: `string`
+
+`dirtls-reality-vision` 必填；`reality-vision` 须省略。
+
+**`short-id` / `short-ids`**: `string` / `[string]`
+
+二选一。偶数位十六进制，`0..=16` 字符，最多 `16` 项。
+
+**`flow`**: `string`
+
+可选，仅 `xtls-rprx-vision`。
+
+**`mldsa65-seed`**: `string`
+
+可选。32 字节 ML-DSA-65 种子（Base64URL），不得与 `private-key` 相同。
+
+**`max-time-diff`**: `u64`
+
+可选。客户端时间戳最大偏差（ms）。
+
+**`ver-limit`**: `{ enable, min, max }`
+
+可选。客户端版本准入，不满足时回落 `target`。
+
+**`xver`**: `u8`
+
+默认 `0`。回落 `target` 时的 PROXY protocol 版本：`0` | `1` | `2`。
+
+**`fallbacks`**: `[object]`
+
+可选。按 `name`（SNI）/ `alpn` / `path` 匹配的回落目标，字段 `dest`、`xver`，可选 `rxcap` / `txcap` 限速（`after`、`rate`、`burst-rate`）。
+
+**`vision-seed`**: [VisionSeedObject](#visionseedobject)
+
+可选。仅 `dirtls-reality-vision`。
+
+### VisionSeedObject
+
+```yaml
+vision-seed:
+  packets: 2
+  regular-min: 8
+  regular-max: 16
+  long-min: 16
+  long-max: 32
+  delay-min-ms: 0
+  delay-max-ms: 1
+  interval-ms: 1
+  scheme: ['0=128-256', '1=256', 'stop=2']
+```
+
+自定义 Vision 握手阶段的填充长度与时序。须放在 `transport.config` 或 `users[].transconf-override` 下。
+
+**`packets`**: `u8`
+
+填充阶段处理的包数（上限 `64`）。
+
+**`regular-min` / `regular-max`**: `u16`
+
+常规包随机填充字节范围（上限 `2048`，`regular-max` 默认 `256`）。
+
+**`long-min` / `long-max`**: `u16`
+
+长包随机填充字节范围（上限 `2048`，`long-max` 默认 `512`）。
+
+**`delay-min-ms` / `delay-max-ms`**: `u16`
+
+随机延迟范围（上限 `100` ms）。
+
+**`interval-ms`**: `u16`
+
+分片发送间隔（上限 `100` ms）。
+
+**`scheme`**: `[string]`
+
+按包序号指定帧尺寸：`'<索引>=<长度>'`、`'<索引>=<最小>-<最大>'`，`'stop=<N>'` 指定停止包数。
+
+## ADTP
+
+```yaml
+inbounds:
+  - name: vless-adtp
+    type: vless
+    listen: '0.0.0.0:8443'
+    users:
+      - uuid: '<UUID>'
+    transport:
+      type: adtp-ftcp-mimic
+      config:
+        cipher: none
+        mode: fec
+        dial: 0
+```
+
+ADTP 不是独立入站类型，而是 `ss` / `ss2022` / `vless` 的 `transport`。本节为服务端 `transport.config`。协议细节见 [ADTP](/docs/protocols/adtp/)。
+
+**`transport.type`**: `string`
+
+- `adtp-udp`：标准 UDP，无需特权。
+- `adtp-ftcp-mimic`：eBPF TCX/XDP Fake-TCP，需 `CAP_BPF` + `CAP_NET_ADMIN`，Linux 5.10+。
+- `adtp-ftcp-tun`：用户态 TUN + `nf_tables` NAT Fake-TCP，需 `CAP_NET_ADMIN`。
+
+**`cipher`**: `string`
+
+默认 `none`（上层已加密时避免双重加密）。`auto` | `auto-fast` | `chacha20-poly1305` | `aes-128-gcm` | `chacha8-poly1305` | `chacha12-poly1305` | `chacha8-lite`。
+
+**`psks`**: `[string]`
+
+32 字节预共享密钥列表（64 位十六进制或 Base64）。`cipher` 非 `none` 时至少一项；`none` 时可选，用于握手认证。
+
+**`mode`**: `string`
+
+默认 `fec`。`fec`（前向纠错）| `retransmit`（纯重传）。
+
+**`dial`**: `i8`
+
+默认 `0`。`-100..=100`，仅 `fec` 允许非 `0`：`< 0` 压低残余丢包，`> 0` 偏向吞吐。
+
+**`fec`**: `object`
+
+可选，仅 `fec` 模式。`codec`（`rlc-gf256` 默认 | `rs-block` | `xor-tail` | `none`）、`policy`（`auto` 默认 | `fixed` | `off`）、`max-window`（`1..=64`，默认 `32`）、`fixed-redundancy-bps`（默认 `2000`）、`fixed-k` / `fixed-m`（`rs-block` + `fixed`）。
+
+**`congestion`**: `object`
+
+可选，仅 `retransmit` 模式。`algo`（`auto` | `bbr3` | `copa` | `brutal-guarded` | `brutal`）、`up-bps`、`down-bps`、`guard-delay-ms`。
+
+**`mtu`**: `{ initial, max }`
+
+默认 `{ initial: 1380, max: 1460 }`。
+
+**`allow-zero-rtt`**: `bool`
+
+默认 `true`。允许客户端 0-RTT 首包。
+
+**`replay-window-ms` / `replay-cache-capacity`**: `u64`
+
+默认 `30000` / `65536`。握手防重放窗口与缓存容量。
+
+**`allow-udp-fallback`**: `bool`
+
+默认 `false`。仅 `adtp-ftcp-*`：同端口兼收原生 `adtp-udp` 报文。
+
+**`ebpf-iface` / `ebpf-object`**: `string`
+
+可选，仅 `adtp-ftcp-mimic`。挂载网卡（省略按路由探测）与 eBPF 对象（默认 `built-in`）。
+
+**`tun-name` / `tun-ip`**: `string`
+
+可选，仅 `adtp-ftcp-tun`。专用 TUN 网卡名与点对点 CIDR（省略自动分配 `100.127.x.1/30`）。
+
+**`max-streams`**: `u32`
+
+默认 `256`。单连接最大并发流。
+
+**`max-datagram-size`**: `u16`
+
+默认 `1200`。
+
+**`keepalive-interval-sec` / `idle-timeout-sec`**: `u64`
+
+默认 `15` / `120`。
+
+**`path-cache-capacity` / `path-cache-ttl-secs`**: `u64`
+
+默认 `256` / `1800`。按对端 IP 缓存路径画像。
+
+**`perf`**: `object`
+
+可选。按节点覆盖全局 `perf` 派生的窗口与内存池参数。
