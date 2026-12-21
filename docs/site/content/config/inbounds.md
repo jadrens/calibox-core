@@ -513,6 +513,11 @@ config:
   vision-seed:
     packets: 2
     scheme: ['0=128-256', 'stop=2']
+  tcp-congestion:
+    algorithm: bbr
+    prefer: ebpf
+    bbr-profile: standard
+    warm-start: true
 ```
 
 **`server-name` / `server-names`**: `string` / `[string]`
@@ -563,6 +568,10 @@ config:
 
 可选。仅 `dirtls-reality-vision`。
 
+**`tcp-congestion`**: [TcpCongestionObject](#tcpcongestionobject)
+
+可选。逐连接 TCP 拥塞控制（支持 `dirtls-reality-vision` 与 `reality-vision`）：`dirtls-reality-vision` 省略时等同 `algorithm: bbr`，`reality-vision` 省略时保持系统默认。
+
 ### VisionSeedObject
 
 ```yaml
@@ -604,6 +613,83 @@ vision-seed:
 
 按包序号指定帧尺寸：`'<索引>=<长度>'`、`'<索引>=<最小>-<最大>'`，`'stop=<N>'` 指定停止包数。
 
+### TcpCongestionObject
+
+```yaml
+tcp-congestion:
+  algorithm: bbr
+  prefer: ebpf
+  bbr-profile: standard
+  warm-start: true
+  bbr-overrides:
+    warm-cwnd-cap: 768
+    warm-rounds: 1
+
+# 或 fixed-rate Brutal
+tcp-congestion:
+  algorithm: brutal
+  prefer: ebpf
+  brutal-rate: 100 Mbps
+  brutal-cwnd-gain: 2.0
+```
+
+仅作用于当前 TCP 连接套接字（不修改全局 `sysctl`），两端各自独立。eBPF 模块构建与运行调参详见 `tools/tcp-cc/README.md`。
+
+**`algorithm`**: `string`
+
+`bbr`（`dirtls-reality-vision` 默认）| `brutal` | `system`（禁用覆写，不接受其他字段）。
+
+**`prefer`**: `string`
+
+默认 `ebpf`（eBPF 优先，失败回退内核）| `kernel`（内核优先，失败回退 eBPF）。均不可用时保留系统默认：
+
+| `algorithm` | `prefer: ebpf` | `prefer: kernel` |
+| --- | :---: | :---: |
+| `bbr` | `cb_bbr*` → `bbr` | `bbr` → `cb_bbr*` |
+| `brutal` | `cb_brutal` → `brutal` | `brutal` → `cb_brutal` |
+
+**`bbr-profile`**: `string`
+
+默认 `standard`，仅 `algorithm: bbr` 有效：`conservative` | `standard` | `aggressive` | `insane`（内核 `bbr` 不区分档位）。
+
+| 档位 | TCP 名称 | Startup pacing / cwnd | 退出轮数 | 发送历史上限（包） | 仅接收历史上限（包） | 热启动 pacing / BDP | 最多维持轮数 |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `conservative` | `cb_bbr_cons` | `2.25 / 2` | `2` | `96` | `16` | `75% / 75%` | `3` |
+| `standard` | `cb_bbr` | `2.77 / 2` | `3` | `384` | `32` | `100% / 100%` | `4` |
+| `aggressive` | `cb_bbr_aggr` | `3.5 / 2.5` | `4` | `1536` | `64` | `100% / 100%` | `6` |
+| `insane` | `cb_bbr_insane` | `5 / 3` | `5` | 无档位上限 | `96` | `125% / 125%` | `8` |
+
+**`warm-start`**: `bool`
+
+默认 `true`，仅 `algorithm: bbr` + eBPF 生效。启用按（节点作用域、网络代次、对端 IP）学习的历史峰值热启动。
+
+**`brutal-rate`**: `string` | `u64`
+
+仅 `algorithm: brutal` 必填。目标发送速率，范围 `500 Kbps..=1 Tbps`。
+
+**`brutal-cwnd-gain`**: `f64`
+
+默认 `2.0`，仅 `algorithm: brutal` 可选。窗口增益，范围 `0.5..=8.0`。
+
+**`bbr-overrides`**: `object`
+
+可选，仅 `algorithm: bbr` + eBPF 生效。按套接字固化快照覆盖单项参数：省略字段沿用所选 `bbr-profile`，显式 `0` 生效；不修改共享档位表，也不受后续 `ctl.py set` 影响（未知或重复字段报错）。倍率字段上限 `16`、按 `1/256` 舍入，除 `extra-acked-gain` 外舍入结果须 `> 0`。
+
+| 分类 | 字段 | 约束 / 说明 |
+| --- | --- | --- |
+| 增益倍率（8 项） | `startup-pacing-gain`, `startup-cwnd-gain`, `drain-gain`, `cwnd-gain`, `probe-up-gain`, `probe-down-gain`, `full-bw-thresh` | `0 < gain <= 16`（1/256 舍入后 `> 0`） |
+| 增益倍率 | `extra-acked-gain` | `0 <= gain <= 16`（允许舍入为 `0`） |
+| 模型阈值（6 项） | `full-bw-cnt` | `1..=255`（连续无显著增长轮数） |
+| | `startup-loss-pct`, `loss-thresh-pct` | `0..=100`（丢包百分比阈值） |
+| | `min-rtt-win-ms` | `1..=3600000`（最小 RTT 过滤窗口 ms） |
+| | `probe-rtt-ms` | `0..=60000`（ProbeRTT 维持时长 ms） |
+| | `cwnd-min-target` | `1..=65535`（最小拥塞窗口包数） |
+| 热启动（6 项） | `warm-cwnd-cap` | `0..=4294967295`（发送历史上限包数，`0` 取消档位上限） |
+| | `warm-rx-cwnd-cap` | `0..=4294967295`（仅接收历史上限包数，`0` 禁止放大） |
+| | `warm-pacing-pct`, `warm-bdp-pct` | `0..=1000`（热启动 pacing / BDP 百分比） |
+| | `warm-rounds` | `0..=255`（热启动最大维持轮数） |
+| | `downgrade-pct` | `0..=100`（历史峰值降档百分比阈值） |
+
 ## ADTP
 
 ```yaml
@@ -619,6 +705,7 @@ inbounds:
         cipher: none
         mode: fec
         dial: 0
+        startup: normal
 ```
 
 ADTP 不是独立入站类型，而是 `ss` / `ss2022` / `vless` 的 `transport`。本节为服务端 `transport.config`。协议细节见 [ADTP](/docs/protocols/adtp/)。
@@ -645,13 +732,32 @@ ADTP 不是独立入站类型，而是 `ss` / `ss2022` / `vless` 的 `transport`
 
 默认 `0`。`-100..=100`，仅 `fec` 允许非 `0`：`< 0` 压低残余丢包，`> 0` 偏向吞吐。
 
+**`startup`**: `string`
+
+默认 `normal`。发送端本地启动档位（无协议协商：客户端控上传、服务端控下载）：`conservative` | `normal` | `aggressive` | `insane`。非 `normal` 档位要求处于 `fec` 或 `retransmit` 的 `auto`/`bbr3` 且 `ml-startup: false`。
+
+| 档位 | 初始 `cwnd` | 初始 `pacing` | 每 4B 确认增长（%） | 发送热启动上限 |
+| --- | :---: | :---: | :---: | :---: |
+| `conservative` | `12 KiB` | `32 MiB/s` | `50%` | `128 KiB` |
+| `normal` | `24 KiB` | `64 MiB/s` | `175%` | `512 KiB` |
+| `aggressive` | `48 KiB` | `128 MiB/s` | `250%` | `2 MiB` |
+| `insane` | `96 KiB` | `256 MiB/s` | `400%` | 传输上限 |
+
+**`startup-overrides`**: `object`
+
+可选，共 **22** 项。按发送端覆盖单项启动参数（要求 `auto`/`bbr3` 且 `ml-startup: false`；省略沿用 `startup` 档位，未知字段报错，`warm-cap-kib` 须覆盖最终初始窗口）：
+
+- **通用（5 项，FEC / Retransmit 均可用）**：`initial-cwnd-kib`（`6..=1024`）、`initial-pacing-mib-s`（`1..=1024`）、`ack-growth-percent`（`1..=800`）、`warm-cap-kib`（`6..=32768`）、`probe-limit-percent`（`0..=400`，`0` 关闭限速）。
+- **仅 `mode: fec`（8 项）**：`fec-warm-percent`（`1..=100`）、`fec-reopen-percent`（`100..=400`）、`fec-slow-percent`（`1..=100`）、`fec-slow-delay-us`（`1..=15000`）、`fec-max-rounds`（`1..=64`）、`fec-validation-rounds`（`1..=8`）、`fec-validation-growth-percent`（`0..=100`）、`fec-validation-cap-percent`（`100..=200`）。
+- **仅 `mode: retransmit`（9 项）**：`retx-warm-percent`（`1..=100`）、`retx-warm-bdp-percent`（`1..=200`）、`retx-warm-cap-mb-s`（`1..=1024`）、`retx-pacing-gain-percent`（`100..=800`）、`retx-cwnd-gain-percent`（`100..=800`）、`retx-progress-percent`（`101..=200`）、`retx-stall-rounds`（`1..=32`）、`retx-flight-limit-percent`（`0..=800`，`0` 不额外限制）、`retx-early-brake`（`bool`）。
+
 **`fec`**: `object`
 
 可选，仅 `fec` 模式。`codec`（`rlc-gf256` 默认 | `rs-block` | `xor-tail` | `none`）、`policy`（`auto` 默认 | `fixed` | `off`）、`max-window`（`1..=64`，默认 `32`）、`fixed-redundancy-bps`（默认 `2000`）、`fixed-k` / `fixed-m`（`rs-block` + `fixed`）。
 
 **`congestion`**: `object`
 
-可选，仅 `retransmit` 模式。`algo`（`auto` | `bbr3` | `copa` | `brutal-guarded` | `brutal`）、`up-bps`、`down-bps`、`guard-delay-ms`。
+可选，仅 `retransmit` 模式。`algo`（`auto` 默认 | `bbr3` | `copa` | `brutal-guarded` | `brutal`）、`warm-start`（默认 `true`，本端发送历史热启动）、`rx-warm-start`（默认 `true`，反向接收历史热启动提示）、`ml-startup`（默认 `false`，ML 动态启动选档，仅 `auto`/`bbr3`，开启时禁用 `startup-overrides`）、`up-bps`、`down-bps`、`guard-delay-ms`（`1..=5000`，默认 `45`）。
 
 **`mtu`**: `{ initial, max }`
 
@@ -691,7 +797,15 @@ ADTP 不是独立入站类型，而是 `ss` / `ss2022` / `vless` 的 `transport`
 
 **`path-cache-capacity` / `path-cache-ttl-secs`**: `u64`
 
-默认 `256` / `1800`。按对端 IP 缓存路径画像。
+默认 `256` / `1800`。按对端 IP 缓存路径画像（FEC 路径缓存按 TTL 过期）。
+
+**`algo-switch-caps`**: `u8`
+
+默认 `7`。动态算法协商能力位掩码。
+
+**`supported-versions`**: `[u16]`
+
+默认 `[1]`。允许协商的 ADTP 协议版本号列表。
 
 **`perf`**: `object`
 

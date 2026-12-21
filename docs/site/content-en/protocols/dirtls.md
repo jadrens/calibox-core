@@ -35,4 +35,14 @@ Plaintext ports (21/22/23/25/80/110/143/587/3306/5432/6379/11211/27017) and know
 - **REALITY scope**: `mldsa65-*`, `ver-limit`, `client-ver` (default `26.3.27`), Chrome 155 fingerprint, and `X25519MLKEM768` (`0x11ec`) apply only to ordinary REALITY handshakes (Path C and PQ mode), not `splice-secret` splicing/upgrades.
 - **Circuit breaker**: caches non-TLS-1.3 origins for 10 min, backs off unresponsive origins from `30s` to 10 min, and trips for `30s`–5 min after 2 failures within `30s` (cap `4096` entries per table).
 
+### Per-Connection eBPF TCP Congestion Control
+
+Both `dirtls-reality-vision` (omitted = `algorithm: bbr`) and `reality-vision` (omitted = OS default) support per-socket congestion control under `transport.config.tcp-congestion` without modifying global `sysctl`:
+
+- **Four BBRv3 profiles (`cb_bbr*`)**: `conservative`, `standard`, `aggressive`, and `insane`, with per-path send/receive peak warm start keyed by `(scope, net_gen, peer IP)`; `prefer` toggles fallback order between `ebpf` and kernel `bbr`.
+- **Fixed-rate Brutal (`cb_brutal`)**: loss-compensated pacing with mutual fallback to kernel `tcp-brutal`.
+- **Socket-local `bbr-overrides`**: written via extended `CBCC_OPT` into `BPF_MAP_TYPE_SK_STORAGE` (`cbcc_tune`) and snapshotted at init, leaving shared profile tables untouched and unaffected by later `ctl.py set` calls.
+
+See [TcpCongestionObject](/docs/config/inbounds/#tcpcongestionobject) and `tools/tcp-cc/README.md` for all fields and the 20 override keys.
+
 See [Overview](/docs/config/overview/), [inbounds](/docs/config/inbounds/), and [outbounds](/docs/config/outbounds/) for YAML syntax.

@@ -128,6 +128,32 @@ calibox-core -d /etc/calibox -c config.yaml  # 指定工作目录
 #   dynamic-scaling: false                      # 是否启用路由与 DNS 缓存动态缩扩容（默认仅 dynamic 档位为 true）
 #   dynamic-shrink-idle-secs: 120               # 动态缩容触发空闲阈值（秒，15..=3600，默认 120）
 #   dynamic-tick-secs: 30                       # 动态缩容巡检间隔（秒，5..=600，默认 30）
+#   worker-threads: 0                           # Tokio 工作线程数（0..=256，0 按 CPU 核数自动；仅启动期生效，默认随 profile）
+#   max-blocking-threads: 32                    # Tokio 阻塞线程池上限（1..=512；仅启动期生效，默认随 profile）
+#   thread-stack-kb: 4096                       # Tokio 工作线程栈大小（KiB，256..=16384；仅启动期生效，默认随 profile）
+#   tokio-event-interval: 61                    # Tokio 轮询 I/O/定时器间隔 tick（1..=1024；仅启动期生效，默认随 profile）
+#   tokio-global-queue-interval: 31             # Tokio 检查全局队列间隔 tick（1..=1024；仅启动期生效，默认随 profile）
+#   tcp-splice: true                            # 是否启用 Linux TCP-to-TCP splice(2) 零拷贝（false 走用户态拷贝，默认 true）
+#   tcp-nodelay: true                           # 是否启用 TCP_NODELAY（默认 true）
+#   tcp-listen-backlog: 1024                    # TCP 监听 backlog 队列长度（16..=65535；默认随 profile）
+#   tcp-keepalive-secs: 0                       # TCP keepalive 空闲探测阈值（秒，0..=7200，0 关闭；默认随 profile）
+#   tcp-recv-buffer-kb: 0                       # TCP SO_RCVBUF 大小（KiB，0 或 4..=16384，0 内核自动调优）
+#   tcp-send-buffer-kb: 0                       # TCP SO_SNDBUF 大小（KiB，0 或 4..=16384，0 内核自动调优）
+#   udp-recv-buffer-kb: 512                     # UDP SO_RCVBUF 大小（KiB，0 或 16..=32768，0 内核默认；默认随 profile）
+#   udp-send-buffer-kb: 512                     # UDP SO_SNDBUF 大小（KiB，0 或 16..=32768，0 内核默认；默认随 profile）
+#   udp-session-idle-secs: 60                   # UDP 会话空闲超时回收（秒，5..=3600；默认随 profile）
+#   udp-channel-capacity: 64                    # 单 UDP 会话数据包通道容量（8..=4096；默认随 profile）
+#   fullcone-max-bindings: 2048                 # FullCone NAT 端口绑定缓存上限（0..=65536，0 不缓存；默认随 profile）
+#   dns-max-concurrent: 1024                    # 并发 DNS 查询上限（16..=65536；默认随 profile）
+#   probe-concurrency: 16                       # 出站健康检查/测速并发上限（1..=256；默认随 profile）
+#   tun-icmp-concurrency: 256                   # TUN ICMP echo 并发上限（4..=4096；默认随 profile）
+#   icmp-mux-pool-size: 8                       # 每出站预热 ICMP 复用隧道缓存上限（0..=128，0 禁用；默认随 profile）
+#   icmp-mux-idle-secs: 30                      # 预热 ICMP 复用隧道空闲 TTL（秒，5..=600；默认随 profile）
+#   adtp-conn-window-kb: 4096                   # ADTP 默认连接级接收窗口（KiB，64..=65536；节点可覆盖，默认随 profile）
+#   adtp-stream-window-kb: 1024                 # ADTP 默认单流接收窗口（KiB，16..=65536 且 <= conn-window；默认随 profile）
+#   adtp-fec-max-window: 32                     # ADTP 默认 FEC 分片窗口上限（1..=64；默认随 profile）
+#   adtp-replay-window: 2048                    # ADTP 默认抗重放滑动窗口（包，64..=65536；默认随 profile）
+#   adtp-slab-pool-kb: 2048                     # ADTP 默认 slab 缓冲池预算（KiB，0..=65536，0 禁用；默认随 profile）
 
 config:                                         # 内核全局运行参数
   data-dir: .                                   # Geo 数据、RULE-SET、Lua 脚本与运行态数据库（select.db/config.db/history.db/stat.db/route.db）目录（相对本配置文件解析，默认 .）
@@ -137,6 +163,17 @@ config:                                         # 内核全局运行参数
   enable-persist-runtime-config: false          # 是否将 PATCH /configs 修改的运行态参数持久化到 config.db（默认 false）
   enable-save-test-history: false               # 是否将节点与策略组测速记录持久化到 history.db（每目标最多 10 条，默认 false）
   enable-unified-delay: false                   # 测速是否剔除建连与握手耗时、仅计单次 HTTP 往返 RTT（默认 false）
+  # on-unprivileged: error                      # [可选] 无特权时的统一回落策略：error（默认直接报错）| degrade | 对象块
+  # on-unprivileged:
+  #   default: error                            # 未指定子项时的默认行为（error | degrade）
+  #   privileged-port: "x + 10000"              # 特权端口（< 1024）：error | skip | 公式（支持 x/port、四则运算与三元）| { overrides, formula, on-conflict }
+  #   adtp-ftcp-mimic: { action: fallback-udp, port: "x + 1000" } # error | fallback-udp | fallback-tcp | disable（可选 port 公式）
+  #   adtp-ftcp-tun: fallback-tcp               # error | fallback-udp | fallback-tcp | disable
+  #   tun: disable                              # error | strip-route | disable
+  #   tproxy: skip                              # error | skip
+  #   socket-bind: ignore                       # error | ignore
+  #   icmp: local                               # error | local | blackhole
+  #   tcp-cc: kernel-default                    # error | kernel-default
   # updates:                                    # [可选] 在线更新源与后台自动更新配置（geoip 与 geosite 须成对配置）
   #   enable-auto: true                         # 是否开启后台定时自动更新（默认 false；缺失目标文件或距上次修改超期时启动后立即更新）
   #   interval: 24h                             # 全局默认自动更新间隔（正整数秒如 86400 或带 s/m/h/d/w 单位时长如 '30m'/'6h'/'24h'/'7d'，1s..=365d，默认 24h）
@@ -253,6 +290,7 @@ inbounds:                                       # 入站监听器列表（至少
     #     psks: []                              # 32 字节预共享密钥列表（64 位十六进制或 Base64；cipher != none 时至少填一项，cipher == none 时可选用于握手认证）
     #     # ebpf-iface: eth0                    # [可选，仅 adtp-ftcp-mimic] eBPF TC/XDP 挂载的物理网卡名（省略时按路由表自动探测）[需 root / CAP_BPF + CAP_NET_ADMIN]
     #     # ebpf-object: built-in               # [可选，仅 adtp-ftcp-mimic] eBPF 对象：built-in（默认，使用内置编译好的 adtp_mimic.o）或自定义 .o 文件路径 [需 root / CAP_BPF + CAP_NET_ADMIN]
+    #     # allow-udp-fallback: false           # [可选，仅 adtp-ftcp-mimic] 允许同一 UDP 端口兼收并直回原生 adtp-udp 报文（默认 false）
     #     # tun-name: adtp0                     # [可选，仅 adtp-ftcp-tun] ADTP 专用 TUN 虚拟网卡名（省略时自动生成如 adtps<port>）[需 root / CAP_NET_ADMIN]
     #     # tun-ip: '100.127.250.1/30'          # [可选，仅 adtp-ftcp-tun] 专用 TUN 点对点网段 CIDR（形如 IP/xx，禁止填 0.0.0.0：/xx 为 IPv4 子网前缀长度 1..=30，斜杠前主机 IP 如 .1 赋给内核侧 TUN 网卡，同子网相邻主机 IP 如 .2 由 ADTP 用户态 Fake-TCP 栈使用；省略时自动分配无冲突的 100.127.x.1/30）[需 root / CAP_NET_ADMIN]
     #     allow-zero-rtt: true                  # 是否允许客户端 0-RTT 携带首包数据（默认 true）
@@ -260,6 +298,33 @@ inbounds:                                       # 入站监听器列表（至少
     #     replay-cache-capacity: 65536          # 防重放缓存容量条数（>= 16，默认 65536）
     #     mode: fec                             # 默认传输模式：fec（默认，前向纠错）| retransmit（纯重传零 FEC 开销）
     #     dial: 0                               # FEC 效用旋钮（-100..=100，默认 0；仅 mode: fec 允许非 0，<0 压低残余丢包，>0 偏向吞吐）
+    #     startup: normal                       # 发送端启动档位：conservative | normal（默认）| aggressive | insane（客户端控上传、服务端控下载）
+    #     # startup-overrides:                  # [可选] 按发送端覆盖单项启动参数（要求 auto/bbr3 且 ml-startup: false；省略沿用 startup 档位，未知字段报错）
+    #     #   # --- 通用（5 项，FEC / Retransmit 均可用）---
+    #     #   initial-cwnd-kib: 32              # 首批拥塞窗口 KiB（6..=1024）
+    #     #   initial-pacing-mib-s: 80          # 初始发送速率 MiB/s（1..=1024）
+    #     #   ack-growth-percent: 150           # 每确认 1 字节的窗口增量百分比（1..=800，100 = 1.0x）
+    #     #   warm-cap-kib: 1024                # 发送历史热启动窗口上限 KiB（6..=32768，须 >= 最终初始窗口）
+    #     #   probe-limit-percent: 110          # 冷启动 ACK 间距限速系数百分比（0..=400；0 关闭限速）
+    #     #   # --- 仅 mode: fec（8 项）---
+    #     #   fec-warm-percent: 90              # 历史带宽初始验证比例（1..=100；浅限速器下仍封顶 80%，显式指定时跳过 normal 的 fec-full）
+    #     #   fec-reopen-percent: 120           # 恢复 ACK 快速增长的交付率门槛百分比（100..=400）
+    #     #   fec-slow-percent: 65              # 提前降速保护的慢交付比例阈值（1..=100）
+    #     #   fec-slow-delay-us: 3000           # 提前降速保护的排队增量阈值 μs（1..=15000）
+    #     #   fec-max-rounds: 12                # 冷启动最大轮数（1..=64）
+    #     #   fec-validation-rounds: 3          # 热启动验证轮数（1..=8）
+    #     #   fec-validation-growth-percent: 20 # 热启动验证期每字节窗口增量百分比（0..=100）
+    #     #   fec-validation-cap-percent: 120   # 热启动验证期 BDP 窗口上限百分比（100..=200）
+    #     #   # --- 仅 mode: retransmit（9 项）---
+    #     #   # retx-warm-percent: 80           # 本端发送历史速率缩放百分比（1..=100）
+    #     #   # retx-warm-bdp-percent: 90       # 本端发送历史 BDP 窗口百分比（1..=200）
+    #     #   # retx-warm-cap-mb-s: 100         # 本端发送历史速率上限 MB/s（1..=1024）
+    #     #   # retx-pacing-gain-percent: 250   # BBR3 STARTUP pacing 增益百分比（100..=800）
+    #     #   # retx-cwnd-gain-percent: 220     # BBR3 STARTUP cwnd 增益百分比（100..=800）
+    #     #   # retx-progress-percent: 115      # STARTUP 带宽增长判定门槛百分比（101..=200）
+    #     #   # retx-stall-rounds: 4            # STARTUP 增长不足退出轮数（1..=32）
+    #     #   # retx-flight-limit-percent: 150  # STARTUP 在途量上限百分比（0..=800；0 不额外限制）
+    #     #   # retx-early-brake: true          # 提前排队刹车开关（bool）
     #     # fec:                                # [可选] FEC 细粒度参数（mode: fec 时生效）
     #     #   codec: rlc-gf256                  # 纠错编码：rlc-gf256（默认）| rs-block | xor-tail | none
     #     #   policy: auto                      # 冗余策略：auto（默认，自适应）| fixed | off
@@ -269,6 +334,9 @@ inbounds:                                       # 入站监听器列表（至少
     #     #   fixed-m: 3                        # rs-block + fixed 模式下的校验分片数 M（默认 3）
     #     # congestion:                         # [变体] 纯重传拥塞控制参数（仅 mode: retransmit 允许配置，fec 模式下配置非默认值会被拒绝）
     #     #   algo: auto                        # 拥塞算法：auto（默认）| bbr3 | copa | brutal-guarded | brutal
+    #     #   warm-start: true                  # 是否启用本端发送历史热启动（默认 true）
+    #     #   rx-warm-start: true               # 是否启用反向接收历史热启动提示（默认 true）
+    #     #   ml-startup: false                 # 是否启用 ML 动态启动选档（默认 false；开启时禁用 startup-overrides）
     #     #   up-bps: 13107200                  # brutal / brutal-guarded 目标发送速率（字节/秒，默认 13107200 约 100 Mbps）
     #     #   down-bps: 26214400                # brutal / brutal-guarded 目标接收速率（字节/秒，默认 26214400 约 200 Mbps）
     #     #   guard-delay-ms: 45                # brutal-guarded 排队时延护栏毫秒数（1..=5000，默认 45）
@@ -428,6 +496,34 @@ inbounds:                                       # 入站监听器列表（至少
   #         delay-max-ms: 1                     # 随机延迟上限毫秒（delay-min-ms..=100）
   #         interval-ms: 1                      # 分片发送间隔毫秒（0..=100）
   #         scheme: ['0=128-256', '1=256', 'stop=2'] # 按包序号精确指定帧尺寸区间与停止包数（0..=63，尺寸 <= 8192）
+  #       # tcp-congestion:                     # [可选] 逐连接 TCP 拥塞控制（支持 dirtls-reality-vision 与 reality-vision，两端各自独立；前者省略时等同 algorithm: bbr，后者保留系统默认）
+  #       #   algorithm: bbr                    # 拥塞算法：bbr（默认）| brutal | system
+  #       #   prefer: ebpf                      # 实现优先级：ebpf（默认）| kernel（失败时互为回退，均不可用保留系统默认）
+  #       #   bbr-profile: standard             # eBPF BBR 档位：conservative | standard（默认）| aggressive | insane
+  #       #   warm-start: true                  # 是否启用按路径发送/接收历史学习热启动（默认 true，仅 eBPF 生效）
+  #       #   # brutal-rate: 100 Mbps           # [仅 algorithm: brutal 必填] 目标发送速率（500 Kbps..=1 Tbps）
+  #       #   # brutal-cwnd-gain: 2.0           # [仅 algorithm: brutal 可选] 窗口增益（0.5..=8.0，默认 2.0）
+  #       #   # bbr-overrides:                  # [可选，仅 algorithm: bbr + eBPF] 逐连接覆盖单项参数，省略沿用所选档位，显式 0 生效；不改共享档位，也不受后续 ctl.py set 影响
+  #       #   #   startup-pacing-gain: 3.0      # 倍率（<= 16，按 1/256 舍入，结果须 > 0）
+  #       #   #   startup-cwnd-gain: 2.25       # 倍率（<= 16，按 1/256 舍入，结果须 > 0）
+  #       #   #   drain-gain: 0.35              # 倍率（<= 16，按 1/256 舍入，结果须 > 0）
+  #       #   #   cwnd-gain: 2.0                # 倍率（<= 16，按 1/256 舍入，结果须 > 0）
+  #       #   #   probe-up-gain: 1.25           # 倍率（<= 16，按 1/256 舍入，结果须 > 0）
+  #       #   #   probe-down-gain: 0.75         # 倍率（<= 16，按 1/256 舍入，结果须 > 0）
+  #       #   #   full-bw-thresh: 1.25          # 倍率（<= 16，按 1/256 舍入，结果须 > 0）
+  #       #   #   extra-acked-gain: 1.0         # 倍率（<= 16，按 1/256 舍入，允许舍入结果为 0）
+  #       #   #   full-bw-cnt: 3                # 连续无显著增长的轮数阈值（1..=255）
+  #       #   #   startup-loss-pct: 2           # Startup 提前退出的丢包百分比阈值（0..=100）
+  #       #   #   loss-thresh-pct: 2            # 稳态非探测期丢包触发门槛百分比（0..=100）
+  #       #   #   min-rtt-win-ms: 10000         # 最小 RTT 过滤窗口毫秒数（1..=3600000）
+  #       #   #   probe-rtt-ms: 200             # ProbeRTT 维持毫秒数（0..=60000）
+  #       #   #   cwnd-min-target: 4            # 最小拥塞窗口下限包数（1..=65535）
+  #       #   #   warm-cwnd-cap: 768            # 发送历史热启动窗口上限包数（0..=4294967295；0 取消档位上限）
+  #       #   #   warm-rx-cwnd-cap: 32          # 仅接收历史热启动窗口上限包数（0..=4294967295；0 禁止放大）
+  #       #   #   warm-pacing-pct: 100          # 热启动起始 pacing 百分比（0..=1000）
+  #       #   #   warm-bdp-pct: 100             # 热启动起始 BDP 窗口百分比（0..=1000）
+  #       #   #   warm-rounds: 1                # 热启动维持最大轮数（0..=255）
+  #       #   #   downgrade-pct: 75             # 触发历史峰值降档的达标百分比阈值（0..=100）
   #   # transport:                              # [变体] 裸 TCP 传输（非 REALITY 传输均须省略 users[].transconf-override）
   #   #   type: tcp                             # 裸 TCP（适合配合 VLESS 后量子 decryption 使用）
   #   # transport:                              # [变体] 明文 WebSocket 传输
@@ -459,7 +555,7 @@ inbounds:                                       # 入站监听器列表（至少
   #   #         - { cert-file: ./certs/fullchain.pem, key-file: ./certs/key.pem } # 证书与私钥路径
   #   # transport:                              # [变体] XHTTP 传输（与 Xray xhttpSettings 字段对齐，kebab-case）
   #   #   type: xhttp                           # XHTTP 传输
-  #   #   config:                               # XHTTP 服务端参数（与 Xray splithttp 字段一一对应，详见 /docs/protocols/dirtls）
+  #   #   config:                               # XHTTP 服务端参数（与 Xray splithttp 字段一一对应）
   #   #     host: xhttp.example.org             # [可选] 校验请求 Host
   #   #     path: /xhttp                        # 路径前缀（默认 /）
   #   #     mode: auto                          # auto（默认，接受全部模式）| packet-up | stream-up | stream-one
@@ -504,9 +600,16 @@ inbounds:                                       # 入站监听器列表（至少
   #   #         - { cert-file: ./certs/fullchain.pem, key-file: ./certs/key.pem } # 证书与私钥路径
   #   # transport:                              # [变体] VLESS over ADTP 多流抗丢包传输
   #   #   type: adtp-udp                        # 传输类型：adtp-udp | adtp-ftcp-mimic [需 root] | adtp-ftcp-tun [需 root]
-  #   #   config:                               # ADTP 服务端配置（完整字段同上方 local-ss 的 ADTP transport.config）
+  #   #   config:                               # ADTP 服务端配置（完整字段同上方 local-ss 的 ADTP transport.config，含 allow-udp-fallback/congestion/path-cache-*/algo-switch-caps/supported-versions）
   #   #     cipher: none                        # 数据面加密算法（默认 none）
   #   #     mode: fec                           # 传输模式：fec（默认）| retransmit
+  #   #     startup: normal                     # 发送端启动档位：conservative | normal（默认）| aggressive | insane
+  #   #     # startup-overrides: {}             # [可选] 按发送端覆盖单项启动参数（完整 22 项见入站 local-ss）
+  #   #     # congestion:                       # [变体，仅 mode: retransmit] 拥塞与热启动参数（同入站 local-ss）
+  #   #     #   algo: auto                      # auto（默认）| bbr3 | copa | brutal-guarded | brutal
+  #   #     #   warm-start: true                # 本端发送历史热启动（默认 true）
+  #   #     #   rx-warm-start: true             # 反向接收历史热启动提示（默认 true）
+  #   #     #   ml-startup: false               # ML 动态启动选档（默认 false；开启时禁用 startup-overrides）
 
 outbounds:                                      # 出站节点列表（DIRECT 与 REJECT 始终内置，可在此显式声明或覆盖参数）
   - name: DIRECT                                # 出站名称（覆盖内置 DIRECT 默认行为，也可新建多个不同网卡的 direct 节点）
@@ -593,6 +696,33 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #     enable-zero-rtt: true               # 是否启用客户端 0-RTT 首包发送（默认 true）
   #   #     mode: fec                           # 传输模式：fec（默认）| retransmit
   #   #     dial: 0                             # FEC 效用旋钮（-100..=100，默认 0；仅 mode: fec 允许非 0）
+  #   #     startup: normal                     # 发送端启动档位：conservative | normal（默认）| aggressive | insane
+  #   #     # startup-overrides:                # [可选] 按发送端覆盖单项启动参数（要求 auto/bbr3 且 ml-startup: false；省略沿用 startup 档位，未知字段报错）
+  #   #     #   # --- 通用（5 项，FEC / Retransmit 均可用）---
+  #   #     #   initial-cwnd-kib: 32            # 首批拥塞窗口 KiB（6..=1024）
+  #   #     #   initial-pacing-mib-s: 80        # 初始发送速率 MiB/s（1..=1024）
+  #   #     #   ack-growth-percent: 150         # 每确认 1 字节的窗口增量百分比（1..=800，100 = 1.0x）
+  #   #     #   warm-cap-kib: 1024              # 发送历史热启动窗口上限 KiB（6..=32768，须 >= 最终初始窗口）
+  #   #     #   probe-limit-percent: 110        # 冷启动 ACK 间距限速系数百分比（0..=400；0 关闭限速）
+  #   #     #   # --- 仅 mode: fec（8 项）---
+  #   #     #   fec-warm-percent: 90            # 历史带宽初始验证比例（1..=100；浅限速器下仍封顶 80%，显式指定时跳过 normal 的 fec-full）
+  #   #     #   fec-reopen-percent: 120         # 恢复 ACK 快速增长的交付率门槛百分比（100..=400）
+  #   #     #   fec-slow-percent: 65            # 提前降速保护的慢交付比例阈值（1..=100）
+  #   #     #   fec-slow-delay-us: 3000         # 提前降速保护的排队增量阈值 μs（1..=15000）
+  #   #     #   fec-max-rounds: 12              # 冷启动最大轮数（1..=64）
+  #   #     #   fec-validation-rounds: 3        # 热启动验证轮数（1..=8）
+  #   #     #   fec-validation-growth-percent: 20 # 热启动验证期每字节窗口增量百分比（0..=100）
+  #   #     #   fec-validation-cap-percent: 120 # 热启动验证期 BDP 窗口上限百分比（100..=200）
+  #   #     #   # --- 仅 mode: retransmit（9 项）---
+  #   #     #   # retx-warm-percent: 80         # 本端发送历史速率缩放百分比（1..=100）
+  #   #     #   # retx-warm-bdp-percent: 90     # 本端发送历史 BDP 窗口百分比（1..=200）
+  #   #     #   # retx-warm-cap-mb-s: 100       # 本端发送历史速率上限 MB/s（1..=1024）
+  #   #     #   # retx-pacing-gain-percent: 250 # BBR3 STARTUP pacing 增益百分比（100..=800）
+  #   #     #   # retx-cwnd-gain-percent: 220   # BBR3 STARTUP cwnd 增益百分比（100..=800）
+  #   #     #   # retx-progress-percent: 115    # STARTUP 带宽增长判定门槛百分比（101..=200）
+  #   #     #   # retx-stall-rounds: 4          # STARTUP 增长不足退出轮数（1..=32）
+  #   #     #   # retx-flight-limit-percent: 150 # STARTUP 在途量上限百分比（0..=800；0 不额外限制）
+  #   #     #   # retx-early-brake: true        # 提前排队刹车开关（bool）
   #   #     # fec:                              # [可选] FEC 细粒度配置
   #   #     #   codec: rlc-gf256                # 纠错编码：rlc-gf256（默认）| rs-block | xor-tail | none
   #   #     #   policy: auto                    # 冗余策略：auto（默认）| fixed | off
@@ -602,6 +732,9 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #     #   fixed-m: 3                      # rs-block + fixed 模式下的校验分片数 M（默认 3）
   #   #     # congestion:                       # [变体] 纯重传拥塞控制配置（仅 mode: retransmit 允许配置）
   #   #     #   algo: bbr3                      # 拥塞算法：auto（默认）| bbr3 | copa | brutal-guarded | brutal
+  #   #     #   warm-start: true                # 是否启用本端发送历史热启动（默认 true）
+  #   #     #   rx-warm-start: true             # 是否启用反向接收历史热启动提示（默认 true）
+  #   #     #   ml-startup: false               # 是否启用 ML 动态启动选档（默认 false；开启时禁用 startup-overrides）
   #   #     #   up-bps: 13107200                # brutal / brutal-guarded 发送速率（B/s，默认 13107200）
   #   #     #   down-bps: 26214400              # brutal / brutal-guarded 接收速率（B/s，默认 26214400）
   #   #     #   guard-delay-ms: 45              # brutal-guarded 时延护栏毫秒数（1..=5000，默认 45）
@@ -700,6 +833,34 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #         delay-max-ms: 1                     # 随机延迟上限毫秒
   #         interval-ms: 1                      # 分片间隔毫秒
   #         scheme: ['0=128-256', 'stop=2']     # 帧尺寸与停止包方案
+  #       # tcp-congestion:                     # [可选] 出站逐连接 TCP 拥塞控制（支持 dirtls-reality-vision 与 reality-vision，两端各自独立；前者省略时等同 algorithm: bbr，后者保留系统默认）
+  #       #   algorithm: bbr                    # 拥塞算法：bbr（默认）| brutal | system
+  #       #   prefer: ebpf                      # 实现优先级：ebpf（默认）| kernel（失败时互为回退，均不可用保留系统默认）
+  #       #   bbr-profile: standard             # eBPF BBR 档位：conservative | standard（默认）| aggressive | insane
+  #       #   warm-start: true                  # 是否启用按路径发送/接收历史学习热启动（默认 true，仅 eBPF 生效）
+  #       #   # brutal-rate: 100 Mbps           # [仅 algorithm: brutal 必填] 目标发送速率（500 Kbps..=1 Tbps）
+  #       #   # brutal-cwnd-gain: 2.0           # [仅 algorithm: brutal 可选] 窗口增益（0.5..=8.0，默认 2.0）
+  #       #   # bbr-overrides:                  # [可选，仅 algorithm: bbr + eBPF] 逐连接覆盖单项参数，省略沿用所选档位，显式 0 生效；不改共享档位，也不受后续 ctl.py set 影响
+  #       #   #   startup-pacing-gain: 3.0      # 倍率（<= 16，按 1/256 舍入，结果须 > 0）
+  #       #   #   startup-cwnd-gain: 2.25       # 倍率（<= 16，按 1/256 舍入，结果须 > 0）
+  #       #   #   drain-gain: 0.35              # 倍率（<= 16，按 1/256 舍入，结果须 > 0）
+  #       #   #   cwnd-gain: 2.0                # 倍率（<= 16，按 1/256 舍入，结果须 > 0）
+  #       #   #   probe-up-gain: 1.25           # 倍率（<= 16，按 1/256 舍入，结果须 > 0）
+  #       #   #   probe-down-gain: 0.75         # 倍率（<= 16，按 1/256 舍入，结果须 > 0）
+  #       #   #   full-bw-thresh: 1.25          # 倍率（<= 16，按 1/256 舍入，结果须 > 0）
+  #       #   #   extra-acked-gain: 1.0         # 倍率（<= 16，按 1/256 舍入，允许舍入结果为 0）
+  #       #   #   full-bw-cnt: 3                # 连续无显著增长的轮数阈值（1..=255）
+  #       #   #   startup-loss-pct: 2           # Startup 提前退出的丢包百分比阈值（0..=100）
+  #       #   #   loss-thresh-pct: 2            # 稳态非探测期丢包触发门槛百分比（0..=100）
+  #       #   #   min-rtt-win-ms: 10000         # 最小 RTT 过滤窗口毫秒数（1..=3600000）
+  #       #   #   probe-rtt-ms: 200             # ProbeRTT 维持毫秒数（0..=60000）
+  #       #   #   cwnd-min-target: 4            # 最小拥塞窗口下限包数（1..=65535）
+  #       #   #   warm-cwnd-cap: 768            # 发送历史热启动窗口上限包数（0..=4294967295；0 取消档位上限）
+  #       #   #   warm-rx-cwnd-cap: 32          # 仅接收历史热启动窗口上限包数（0..=4294967295；0 禁止放大）
+  #       #   #   warm-pacing-pct: 100          # 热启动起始 pacing 百分比（0..=1000）
+  #       #   #   warm-bdp-pct: 100             # 热启动起始 BDP 窗口百分比（0..=1000）
+  #       #   #   warm-rounds: 1                # 热启动维持最大轮数（0..=255）
+  #       #   #   downgrade-pct: 75             # 触发历史峰值降档的达标百分比阈值（0..=100）
   #   # transport:                              # [变体] 裸 TCP 传输（省略 transport 时等同此项）
   #   #   type: tcp                             # 裸 TCP
   #   # transport:                              # [变体] 明文 WebSocket 传输
@@ -732,7 +893,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #       ca-file: ./certs/ca.pem           # 可选自定义 CA 文件路径
   #   # transport:                              # [变体] XHTTP 传输（与 Xray xhttpSettings 字段对齐，kebab-case）
   #   #   type: xhttp                           # XHTTP 传输
-  #   #   config:                               # XHTTP 客户端参数（支持上方服务端同名的 headers/x-padding-*/session-id-*/seq-*/uplink-*/sc-* 字段，详见 /docs/protocols/dirtls）
+  #   #   config:                               # XHTTP 客户端参数（支持上方服务端同名的 headers/x-padding-*/session-id-*/seq-*/uplink-*/sc-* 字段）
   #   #     host: xhttp.example.org             # 请求 Host（省略时取 tls.server-name 或 server）
   #   #     path: /xhttp                        # 路径前缀（默认 /）
   #   #     mode: auto                          # auto（默认，等同 packet-up）| packet-up | stream-up | stream-one
@@ -749,9 +910,16 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #       server-name: xhttp.example.org    # SNI 主机名
   #   # transport:                              # [变体] VLESS over ADTP 客户端传输层（与 dialer-proxy 互斥）
   #   #   type: adtp-udp                        # 传输类型：adtp-udp | adtp-ftcp-mimic [需 root] | adtp-ftcp-tun [需 root]
-  #   #   config:                               # ADTP 客户端参数（完整字段同上方 upstream-ss 的 ADTP transport.config）
+  #   #   config:                               # ADTP 客户端参数（完整字段同上方 upstream-ss 的 ADTP transport.config，含 startup/startup-overrides/congestion）
   #   #     cipher: none                        # 数据面加密算法（默认 none）
   #   #     mode: fec                           # 传输模式：fec（默认）| retransmit
+  #   #     startup: normal                     # 发送端启动档位：conservative | normal（默认）| aggressive | insane
+  #   #     # startup-overrides: {}             # [可选] 按发送端覆盖单项启动参数（完整 22 项见上方 upstream-ss）
+  #   #     # congestion:                       # [变体，仅 mode: retransmit] 拥塞与热启动参数（同上方 upstream-ss）
+  #   #     #   algo: auto                      # auto（默认）| bbr3 | copa | brutal-guarded | brutal
+  #   #     #   warm-start: true                # 本端发送历史热启动（默认 true）
+  #   #     #   rx-warm-start: true             # 反向接收历史热启动提示（默认 true）
+  #   #     #   ml-startup: false               # ML 动态启动选档（默认 false；开启时禁用 startup-overrides）
 
 dns:                                            # 内置 Fake-IP DNS 服务与上游解析器
   listen: '127.0.0.1:11053'                     # DNS TCP/UDP 监听地址（默认 127.0.0.1:1053） [端口 < 1024 需 root / CAP_NET_BIND_SERVICE]

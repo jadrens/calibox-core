@@ -462,6 +462,11 @@ config:
   vision-seed:
     packets: 2
     scheme: ['0=128-256', 'stop=2']
+  tcp-congestion:
+    algorithm: bbr
+    prefer: ebpf
+    bbr-profile: standard
+    warm-start: true
 ```
 
 `transport.config` for `dirtls-reality-vision` / `reality-vision`.
@@ -506,6 +511,10 @@ Optional. Written into the SessionId for the server's `ver-limit` check.
 
 Optional. Same fields as the inbound [VisionSeedObject](/docs/config/inbounds/#visionseedobject).
 
+**`tcp-congestion`**: [TcpCongestionObject](/docs/config/inbounds/#tcpcongestionobject)
+
+Optional. Outbound per-connection TCP congestion control (supported on both `dirtls-reality-vision` and `reality-vision`; same fields and 20 `bbr-overrides` as inbound): omitted defaults to `algorithm: bbr` on `dirtls-reality-vision` and keeps the OS default on `reality-vision`.
+
 ## ADTP
 
 ```yaml
@@ -521,9 +530,10 @@ outbounds:
         cipher: none
         mode: fec
         dial: 0
+        startup: normal
 ```
 
-ADTP is a `transport` for `ss` / `ss2022` / `vless` outbounds and does not support `dialer-proxy`. This section covers the client-side `transport.config`. Fields shared with the server (`cipher`, `mode`, `dial`, `fec`, `congestion`, `mtu`, `ebpf-*`, `tun-*`, `max-streams`, `keepalive-interval-sec`, `idle-timeout-sec`, `perf`, etc.) are described in the inbound [ADTP](/docs/config/inbounds/#adtp) section. Protocol details: [ADTP](/docs/protocols/adtp/).
+ADTP is a `transport` for `ss` / `ss2022` / `vless` outbounds and does not support `dialer-proxy`. This section covers the client-side `transport.config`. Fields shared with the server (`cipher`, `mode`, `dial`, `startup`, `startup-overrides`, `fec`, `congestion` including `warm-start`/`rx-warm-start`/`ml-startup`, `mtu`, `ebpf-*`, `tun-*`, `max-streams`, `keepalive-interval-sec`, `idle-timeout-sec`, `path-cache-capacity`, `path-cache-ttl-secs`, `algo-switch-caps`, `supported-versions`, `perf`, etc.) are described in the inbound [ADTP](/docs/config/inbounds/#adtp) section. Protocol details: [ADTP](/docs/protocols/adtp/).
 
 **`psk`**: `string`
 

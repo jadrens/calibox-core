@@ -74,6 +74,16 @@ ADTP（Adaptive Datagram Transport Protocol，`calibox-adtp`）是一种面向�
 
 通过 `tun-rs` 创建专属 `/30` 点对点网卡（默认 `100.127.x.1/30`），主机 `.1` 绑给内核 TUN，相邻 `.2` 专供用户态 Fake-TCP 栈。纯 Rust `NETLINK_NETFILTER` 下发服务端 `DNAT` 或客户端 `MASQUERADE`（缺失模块自动回退 `SNAT`），并开启 `nf_conntrack_tcp_be_liberal = 1` 防止高乱序包被判 `INVALID`。
 
+### 启动档位、热启动与单端覆盖
+
+发送端启动策略完全本地生效、不做协议协商（客户端控上传、服务端控下载）：
+
+- **四档 `startup`**：`conservative` / `normal`（默认）/ `aggressive` / `insane`，控制初始 `cwnd`、初始 `pacing`、ACK 增长斜率与发送热启动上限。
+- **热启动与 `ml-startup`**：默认开启本端发送历史热启动（`congestion.warm-start: true`）与反向接收历史保守提示（`congestion.rx-warm-start: true`）；`congestion.ml-startup` 默认 `false`（仅 `auto`/`bbr3`）。
+- **单端 `startup-overrides`（22 项）**：含通用 5 项、FEC 专用 8 项与纯重传专用 9 项，省略沿用所选 `startup` 档位（要求 `auto`/`bbr3` 且 `ml-startup: false`）。
+
+完整参数与校验约束见 [inbounds / ADTP](/docs/config/inbounds/#adtp)。
+
 > 提示：仅 `feat/adtp-recovery-v2` 分支新增 `fec.recovery`（`legacy` / `analytic` / `delay-model` / `online` / `neural`）、`fec.overhead-price-milli` 与 `fec.exogenous-delay-filter`，`main` 分支会因 `deny_unknown_fields` 拒绝。
 
 完整 YAML 配置参数与双端示例见 [配置概览](/docs/config/overview/) 与 [ADTP 参数说明](/docs/config/overview/#完整配置全量选项-yaml)。

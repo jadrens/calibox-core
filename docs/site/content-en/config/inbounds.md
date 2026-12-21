@@ -510,6 +510,11 @@ config:
   vision-seed:
     packets: 2
     scheme: ['0=128-256', 'stop=2']
+  tcp-congestion:
+    algorithm: bbr
+    prefer: ebpf
+    bbr-profile: standard
+    warm-start: true
 ```
 
 **`server-name` / `server-names`**: `string` / `[string]`
@@ -560,6 +565,10 @@ Optional. Fallback targets matched by `name` (SNI) / `alpn` / `path`, with `dest
 
 Optional. `dirtls-reality-vision` only.
 
+**`tcp-congestion`**: [TcpCongestionObject](#tcpcongestionobject)
+
+Optional. Per-connection TCP congestion control (supported on both `dirtls-reality-vision` and `reality-vision`): omitted defaults to `algorithm: bbr` on `dirtls-reality-vision` and keeps the OS default on `reality-vision`.
+
 ### VisionSeedObject
 
 ```yaml
@@ -601,6 +610,83 @@ Interval between fragments (max `100` ms).
 
 Per-packet frame sizes: `'<index>=<len>'`, `'<index>=<min>-<max>'`; `'stop=<N>'` sets the stop packet count.
 
+### TcpCongestionObject
+
+```yaml
+tcp-congestion:
+  algorithm: bbr
+  prefer: ebpf
+  bbr-profile: standard
+  warm-start: true
+  bbr-overrides:
+    warm-cwnd-cap: 768
+    warm-rounds: 1
+
+# Or fixed-rate Brutal
+tcp-congestion:
+  algorithm: brutal
+  prefer: ebpf
+  brutal-rate: 100 Mbps
+  brutal-cwnd-gain: 2.0
+```
+
+Applies only to the current TCP socket (never mutates global `sysctl`) and is independent on each side. See `tools/tcp-cc/README.md` for building, loading, and runtime tuning.
+
+**`algorithm`**: `string`
+
+`bbr` (default on `dirtls-reality-vision`) | `brutal` | `system` (disables overrides; accepts no other fields).
+
+**`prefer`**: `string`
+
+Default `ebpf` (eBPF first, fall back to kernel) | `kernel` (kernel first, fall back to eBPF). Keeps OS default when neither is available:
+
+| `algorithm` | `prefer: ebpf` | `prefer: kernel` |
+| --- | :---: | :---: |
+| `bbr` | `cb_bbr*` → `bbr` | `bbr` → `cb_bbr*` |
+| `brutal` | `cb_brutal` → `brutal` | `brutal` → `cb_brutal` |
+
+**`bbr-profile`**: `string`
+
+Default `standard`, `algorithm: bbr` only: `conservative` | `standard` | `aggressive` | `insane` (kernel `bbr` ignores profiles).
+
+| Profile | TCP name | Startup pacing / cwnd | Stall rounds | Send warm cap (pkts) | RX-only warm cap (pkts) | Warm pacing / BDP | Max warm rounds |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `conservative` | `cb_bbr_cons` | `2.25 / 2` | `2` | `96` | `16` | `75% / 75%` | `3` |
+| `standard` | `cb_bbr` | `2.77 / 2` | `3` | `384` | `32` | `100% / 100%` | `4` |
+| `aggressive` | `cb_bbr_aggr` | `3.5 / 2.5` | `4` | `1536` | `64` | `100% / 100%` | `6` |
+| `insane` | `cb_bbr_insane` | `5 / 3` | `5` | No profile cap | `96` | `125% / 125%` | `8` |
+
+**`warm-start`**: `bool`
+
+Default `true`, `algorithm: bbr` + eBPF only. Enables learned peak warm start keyed by `(scope, net_gen, peer IP)`.
+
+**`brutal-rate`**: `string` | `u64`
+
+Required for `algorithm: brutal`. Target sending rate in `500 Kbps..=1 Tbps`.
+
+**`brutal-cwnd-gain`**: `f64`
+
+Default `2.0`, optional for `algorithm: brutal`. Window gain in `0.5..=8.0`.
+
+**`bbr-overrides`**: `object`
+
+Optional, `algorithm: bbr` + eBPF only. Per-socket snapshot overrides: omitted keys keep the selected `bbr-profile` default, explicit `0` applies; never mutates the shared profile table and is unaffected by later `ctl.py set` calls (unknown or duplicate keys error). Gain multipliers cap at `16`, round to `1/256`, and must remain `> 0` except `extra-acked-gain`.
+
+| Group | Keys | Bounds / Notes |
+| --- | --- | --- |
+| Gains (8) | `startup-pacing-gain`, `startup-cwnd-gain`, `drain-gain`, `cwnd-gain`, `probe-up-gain`, `probe-down-gain`, `full-bw-thresh` | `0 < gain <= 16` (rounded `> 0`) |
+| Gain | `extra-acked-gain` | `0 <= gain <= 16` (rounded `0` allowed) |
+| Model thresholds (6) | `full-bw-cnt` | `1..=255` (consecutive non-growing rounds) |
+| | `startup-loss-pct`, `loss-thresh-pct` | `0..=100` (loss trigger percent) |
+| | `min-rtt-win-ms` | `1..=3600000` (min-RTT filter window ms) |
+| | `probe-rtt-ms` | `0..=60000` (ProbeRTT duration ms) |
+| | `cwnd-min-target` | `1..=65535` (minimum cwnd packets) |
+| Warm start (6) | `warm-cwnd-cap` | `0..=4294967295` (send-history cap pkts; `0` removes profile cap) |
+| | `warm-rx-cwnd-cap` | `0..=4294967295` (RX-only cap pkts; `0` disables expansion) |
+| | `warm-pacing-pct`, `warm-bdp-pct` | `0..=1000` (warm-start pacing / BDP percent) |
+| | `warm-rounds` | `0..=255` (max warm-start rounds) |
+| | `downgrade-pct` | `0..=100` (peak downgrade delivery ratio percent) |
+
 ## ADTP
 
 ```yaml
@@ -616,6 +702,7 @@ inbounds:
         cipher: none
         mode: fec
         dial: 0
+        startup: normal
 ```
 
 ADTP is not a standalone inbound type; it is a `transport` for `ss` / `ss2022` / `vless`. This section covers the server-side `transport.config`. Protocol details: [ADTP](/docs/protocols/adtp/).
@@ -642,13 +729,32 @@ Default `fec`. `fec` (forward error correction) | `retransmit` (retransmission o
 
 Default `0`. `-100..=100`, non-zero only in `fec` mode: `< 0` lowers residual loss, `> 0` favors throughput.
 
+**`startup`**: `string`
+
+Default `normal`. Per-sender local startup preset (no wire negotiation: client controls upload, server controls download): `conservative` | `normal` | `aggressive` | `insane`. Non-default presets require `fec` or `retransmit` with `auto`/`bbr3` and `ml-startup: false`.
+
+| Preset | Initial `cwnd` | Initial `pacing` | Growth per 4B ACKed | Send warm cap |
+| --- | :---: | :---: | :---: | :---: |
+| `conservative` | `12 KiB` | `32 MiB/s` | `50%` | `128 KiB` |
+| `normal` | `24 KiB` | `64 MiB/s` | `175%` | `512 KiB` |
+| `aggressive` | `48 KiB` | `128 MiB/s` | `250%` | `2 MiB` |
+| `insane` | `96 KiB` | `256 MiB/s` | `400%` | Transport cap |
+
+**`startup-overrides`**: `object`
+
+Optional, **22** fields total. Per-sender startup parameter overrides (requires `auto`/`bbr3` and `ml-startup: false`; omitted fields keep the `startup` preset, unknown keys error, `warm-cap-kib` must cover the final initial cwnd):
+
+- **Common (5, FEC & Retransmit)**: `initial-cwnd-kib` (`6..=1024`), `initial-pacing-mib-s` (`1..=1024`), `ack-growth-percent` (`1..=800`), `warm-cap-kib` (`6..=32768`), `probe-limit-percent` (`0..=400`, `0` disables).
+- **`mode: fec` only (8)**: `fec-warm-percent` (`1..=100`), `fec-reopen-percent` (`100..=400`), `fec-slow-percent` (`1..=100`), `fec-slow-delay-us` (`1..=15000`), `fec-max-rounds` (`1..=64`), `fec-validation-rounds` (`1..=8`), `fec-validation-growth-percent` (`0..=100`), `fec-validation-cap-percent` (`100..=200`).
+- **`mode: retransmit` only (9)**: `retx-warm-percent` (`1..=100`), `retx-warm-bdp-percent` (`1..=200`), `retx-warm-cap-mb-s` (`1..=1024`), `retx-pacing-gain-percent` (`100..=800`), `retx-cwnd-gain-percent` (`100..=800`), `retx-progress-percent` (`101..=200`), `retx-stall-rounds` (`1..=32`), `retx-flight-limit-percent` (`0..=800`, `0` adds no cap), `retx-early-brake` (`bool`).
+
 **`fec`**: `object`
 
 Optional, `fec` mode only. `codec` (`rlc-gf256` default | `rs-block` | `xor-tail` | `none`), `policy` (`auto` default | `fixed` | `off`), `max-window` (`1..=64`, default `32`), `fixed-redundancy-bps` (default `2000`), `fixed-k` / `fixed-m` (`rs-block` + `fixed`).
 
 **`congestion`**: `object`
 
-Optional, `retransmit` mode only. `algo` (`auto` | `bbr3` | `copa` | `brutal-guarded` | `brutal`), `up-bps`, `down-bps`, `guard-delay-ms`.
+Optional, `retransmit` mode only. `algo` (`auto` default | `bbr3` | `copa` | `brutal-guarded` | `brutal`), `warm-start` (default `true`, local send-history warm start), `rx-warm-start` (default `true`, reverse receive-history warm-start hint), `ml-startup` (default `false`, ML dynamic startup tier selection, `auto`/`bbr3` only; disables `startup-overrides`), `up-bps`, `down-bps`, `guard-delay-ms` (`1..=5000`, default `45`).
 
 **`mtu`**: `{ initial, max }`
 
@@ -688,7 +794,15 @@ Default `15` / `120`.
 
 **`path-cache-capacity` / `path-cache-ttl-secs`**: `u64`
 
-Default `256` / `1800`. Per-peer-IP path profile cache.
+Default `256` / `1800`. Per-peer-IP path profile cache (FEC profiles expire by TTL).
+
+**`algo-switch-caps`**: `u8`
+
+Default `7`. Dynamic algorithm negotiation capability bitmask.
+
+**`supported-versions`**: `[u16]`
+
+Default `[1]`. Allowed ADTP protocol versions for negotiation.
 
 **`perf`**: `object`
 
