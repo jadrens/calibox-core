@@ -10,22 +10,56 @@
   <img src="https://img.shields.io/badge/Platforms-Linux%20%7C%20Android%20arm64-3DDC84" alt="Linux | Android arm64">
 </p>
 
-calibox-core 是 [Calibox](https://github.com/jadrens/calibox) 用的内核。入站、出站、DNS、路由、TUN、MITM 和控制 API 都在同一个进程里，不依赖 Xray 或 Mihomo。
+calibox-core 是 [Calibox](https://github.com/jadrens/calibox) 的内核，用 Rust 从头实现，不调用 Xray 或 Mihomo。
+
+它主要解决两件事：
+
+1. **在差网络下跑得动**：高丢包、抖动大、UDP 被限速、长距离高延迟的线路。为此做了自己的传输协议 ADTP。
+2. **少做无用功**：减少重复加密、多余的握手往返和用户态拷贝，同时保持和 Xray 等现有实现互通。
+
+只支持 Linux 和 Android arm64，所以可以直接用 eBPF、Netlink、nftables、`splice(2)` 这些内核能力，不考虑跨平台的折中。
 
 文档：<https://jadrens.github.io/calibox-core/>（仓库内：[中文](docs/zh/config/overview.md) / [English](docs/en/config/overview.md)）
 
-## 功能
+## 主要特点
 
-- 协议：VLESS（REALITY / Vision / TLS / WS / XHTTP）、Hysteria 2、Shadowsocks / SS2022、HTTP、SOCKS5、mixed
-- ADTP：自己设计的 UDP 传输协议，支持 FEC 和重传两种模式，说明见 [ADTP](docs/zh/protocols/adtp.md)
+### ADTP：针对弱网的传输层
+
+ADTP 是 calibox-core 自己设计的 UDP 传输协议，可以放在 VLESS、SS2022 等协议下面使用。
+
+- 两种模式：**FEC 模式**用前向纠错补丢包，不等重传，适合实时性要求高或丢包重的线路；**重传模式**不做纠错，配 BBRv3 / Copa / Brutal 等拥塞控制。两种模式完全分开实现，互不影响。
+- FEC 冗余量根据实际丢包自动调整，链路干净时冗余会降到接近 0。`dial` 参数（-100 到 100）用来在"省流量"和"低延迟"之间取舍。
+- 上层协议已经加密时，ADTP 默认不再加一层加密，省掉重复的开销。
+- 三种载体：普通 UDP；伪装成 TCP 的 `adtp-ftcp-mimic`（用 eBPF 在网卡上直接把 UDP 改写成 TCP，绕开 UDP 限速）；以及不需要 eBPF 的 `adtp-ftcp-tun`。
+- 纠错编码用了 SIMD（AVX2 / SSE2 / NEON）加速。
+
+详细设计见 [ADTP](docs/zh/protocols/adtp.md)，测试数据见 [性能基准](docs/zh/other/benchmarks.md)。
+
+### DirTLS：更省的 VLESS + REALITY
+
+在兼容 Xray 的 REALITY / Vision / XHTTP / 后量子加密的基础上，新增了 `dirtls-reality-vision` 传输：
+
+- 目标网站本身是 TLS 1.3 时，直接复用已有连接转发，避免 TLS 套 TLS 和额外的往返。
+- 目标只支持 TLS 1.2 时，在原连接上原地升级成 REALITY，不需要重新建连。
+- 非法探测会原样回落到伪装站点。
+- Linux 下符合条件的连接会切到 `splice(2)` 零拷贝转发。
+
+见 [VLESS / DirTLS](docs/zh/protocols/dirtls.md)。
+
+### 其他协议上的改动
+
+- **Hysteria 2**：多种拥塞控制（BBR 多档、Brutal 等）、端口跳跃、Salamander 混淆、MASQUE 伪装。
+- **Shadowsocks / SS2022**：除了标准加密套件，还加了一些更轻量的 ChaCha8/12 套件（只能 Calibox 两端互通），支持 UoT 和插件。
+
+### 一个进程里的完整功能
+
+- 入站：HTTP、SOCKS5、mixed、透明代理（tproxy）、TUN
 - DNS：Fake-IP（IPv4/IPv6），上游支持 UDP / TCP / DoT / DoH / DoQ
-- 路由：按顺序匹配规则，也可以用 LuaJIT 脚本选路
-- 嗅探：从首包识别 HTTP / TLS / QUIC 的域名
-- TUN：`smoltcp` / `mixed` / `system` 三种栈，Linux 下自动配置策略路由和 nftables
+- 路由：按顺序匹配规则，也可以用 LuaJIT 脚本选路；首包嗅探 HTTP / TLS / QUIC 域名
+- TUN：`smoltcp` / `mixed` / `system` 三种栈，Linux 下自动配好策略路由和 nftables，退出时自动清理
 - MITM：本地 CA、HTTPS 解密、抓包和重写
-- 控制 API：兼容 Clash 的 HTTP / WebSocket 接口，可以直接用 Yacd 之类的面板
-
-各协议的配置项和限制写在文档的「协议」部分，这里不重复了。
+- 控制 API：兼容 Clash，可以接 Yacd 之类的面板
+- Android：编译成动态库，由 App 通过 C 接口传入 TUN fd
 
 ## 配置
 
