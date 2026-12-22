@@ -33,7 +33,6 @@ const UDP_DRAIN_WINDOW: Duration = Duration::from_millis(1500);
 pub(crate) struct UdpMigrateCmd {
     pub(crate) seq: u64,
     pub(crate) new_chains: Vec<String>,
-    pub(crate) same_exit: bool,
 }
 
 struct FlowRouteState {
@@ -173,12 +172,30 @@ impl SwitchRegistry {
     pub(crate) fn on_switch(
         &self,
         switched_group: Option<&str>,
+        affected_dialer_outbounds: Option<&HashSet<String>>,
         behavior: SwitchBehavior,
         groups: &Groups,
         dialers: &Dialers,
     ) -> HashSet<String> {
         let mut evicted_outbounds = HashSet::new();
         if behavior == SwitchBehavior::KeepConn {
+            // Keep existing flows pinned, but refresh `dialer_entry_id` for any retained flow
+            // whose leaf was affected by this dialer switch so subsequent switches never
+            // falsely re-trigger on the stale entry_id.
+            if let Some(affected) = affected_dialer_outbounds
+                && !affected.is_empty()
+            {
+                for shard_mutex in &self.0.shards {
+                    let flows: Vec<Arc<RegisteredFlow>> =
+                        shard_mutex.lock().values().cloned().collect();
+                    for flow in flows {
+                        let mut st = flow.state.lock();
+                        if affected.contains(&st.leaf) {
+                            st.dialer_entry_id = dialers.entry_id(&st.leaf);
+                        }
+                    }
+                }
+            }
             return evicted_outbounds;
         }
 
@@ -203,15 +220,19 @@ impl SwitchRegistry {
                     }
                     let new_leaf = new_chains[0].clone();
                     let new_entry_id = dialers.entry_id(&new_leaf);
-                    if new_leaf == st.leaf && new_entry_id == st.dialer_entry_id {
+                    let dialer_affected =
+                        affected_dialer_outbounds.is_some_and(|set| set.contains(&new_leaf));
+                    if new_leaf == st.leaf
+                        && (!dialer_affected || new_entry_id == st.dialer_entry_id)
+                    {
                         st.chains = new_chains.clone();
+                        st.dialer_entry_id = new_entry_id;
                         let handle = st.chains_handle.clone();
                         drop(st);
                         handle.set(new_chains);
                         continue;
                     }
                     evicted_outbounds.insert(st.leaf.clone());
-                    let same_exit = new_leaf == st.leaf;
                     match &flow.action {
                         FlowAction::Tcp { close } => {
                             drop(st);
@@ -227,40 +248,37 @@ impl SwitchRegistry {
                                 st.leaf = new_leaf;
                                 st.dialer_entry_id = new_entry_id;
                                 drop(st);
-                                migrate_tx.send_replace(Some(UdpMigrateCmd {
-                                    seq,
-                                    new_chains,
-                                    same_exit,
-                                }));
+                                migrate_tx.send_replace(Some(UdpMigrateCmd { seq, new_chains }));
                             }
                         }
                     }
                     continue;
                 }
 
-                // Check if the flow's leaf outbound had its upstream dialer chain replaced.
-                let current_entry_id = dialers.entry_id(&st.leaf);
-                if current_entry_id != st.dialer_entry_id {
-                    evicted_outbounds.insert(st.leaf.clone());
-                    match &flow.action {
-                        FlowAction::Tcp { close } => {
-                            drop(st);
-                            close.cancel();
-                        }
-                        FlowAction::Udp { close, migrate_tx } => {
-                            if behavior == SwitchBehavior::ResetConn {
+                // Only check dialer entry replacement when this switch actually touched
+                // `st.leaf`'s dialer graph (never on unrelated non-dialer `select` groups).
+                if affected_dialer_outbounds.is_some_and(|set| set.contains(&st.leaf)) {
+                    let current_entry_id = dialers.entry_id(&st.leaf);
+                    if current_entry_id != st.dialer_entry_id {
+                        evicted_outbounds.insert(st.leaf.clone());
+                        match &flow.action {
+                            FlowAction::Tcp { close } => {
                                 drop(st);
                                 close.cancel();
-                            } else {
-                                let seq = self.0.next_cmd_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                                let new_chains = st.chains.clone();
-                                st.dialer_entry_id = current_entry_id;
-                                drop(st);
-                                migrate_tx.send_replace(Some(UdpMigrateCmd {
-                                    seq,
-                                    new_chains,
-                                    same_exit: true,
-                                }));
+                            }
+                            FlowAction::Udp { close, migrate_tx } => {
+                                if behavior == SwitchBehavior::ResetConn {
+                                    drop(st);
+                                    close.cancel();
+                                } else {
+                                    let seq =
+                                        self.0.next_cmd_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                                    let new_chains = st.chains.clone();
+                                    st.dialer_entry_id = current_entry_id;
+                                    drop(st);
+                                    migrate_tx
+                                        .send_replace(Some(UdpMigrateCmd { seq, new_chains }));
+                                }
                             }
                         }
                     }
@@ -275,18 +293,35 @@ impl SwitchRegistry {
 /// waking blocked reads/writes immediately when the connection's `CancellationToken` fires.
 pub(crate) struct CancelAwareStream {
     close: CancellationToken,
-    wait: Pin<Box<dyn Future<Output = ()> + Send>>,
+    read_wait: Pin<Box<dyn Future<Output = ()> + Send>>,
+    write_wait: Pin<Box<dyn Future<Output = ()> + Send>>,
     inner: Stream,
 }
 
 impl CancelAwareStream {
     pub(crate) fn new(inner: Stream, close: CancellationToken) -> Self {
-        let wait = Box::pin(close.clone().cancelled_owned());
-        Self { close, wait, inner }
+        let read_wait = Box::pin(close.clone().cancelled_owned());
+        let write_wait = Box::pin(close.clone().cancelled_owned());
+        Self {
+            close,
+            read_wait,
+            write_wait,
+            inner,
+        }
     }
 
-    fn check_cancelled(&mut self, cx: &mut TaskContext<'_>) -> std::io::Result<()> {
-        if self.close.is_cancelled() || self.wait.as_mut().poll(cx).is_ready() {
+    fn check_read_cancelled(&mut self, cx: &mut TaskContext<'_>) -> std::io::Result<()> {
+        if self.close.is_cancelled() || self.read_wait.as_mut().poll(cx).is_ready() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "connection closed",
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_write_cancelled(&mut self, cx: &mut TaskContext<'_>) -> std::io::Result<()> {
+        if self.close.is_cancelled() || self.write_wait.as_mut().poll(cx).is_ready() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::ConnectionReset,
                 "connection closed",
@@ -302,7 +337,7 @@ impl AsyncRead for CancelAwareStream {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        self.check_cancelled(cx)?;
+        self.check_read_cancelled(cx)?;
         Pin::new(&mut self.inner).poll_read(cx, buf)
     }
 }
@@ -313,12 +348,12 @@ impl AsyncWrite for CancelAwareStream {
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        self.check_cancelled(cx)?;
+        self.check_write_cancelled(cx)?;
         Pin::new(&mut self.inner).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
-        self.check_cancelled(cx)?;
+        self.check_write_cancelled(cx)?;
         Pin::new(&mut self.inner).poll_flush(cx)
     }
 
@@ -326,7 +361,7 @@ impl AsyncWrite for CancelAwareStream {
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
     ) -> Poll<std::io::Result<()>> {
-        if self.close.is_cancelled() {
+        if self.close.is_cancelled() || self.write_wait.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Ok(()));
         }
         Pin::new(&mut self.inner).poll_shutdown(cx)
@@ -342,18 +377,82 @@ pub(crate) struct UdpReconnectCtx {
     pub(crate) mappings: Option<PacketHandler>,
 }
 
-type UdpConnectFut = Pin<Box<dyn Future<Output = Result<Association>> + Send>>;
+#[cfg(test)]
+type CustomUdpConnectFn =
+    Arc<dyn Fn(&str) -> Pin<Box<dyn Future<Output = Result<Association>> + Send>> + Send + Sync>;
+
+enum UdpConnector {
+    Dispatcher(Arc<UdpReconnectCtx>),
+    #[cfg(test)]
+    Custom {
+        connect: CustomUdpConnectFn,
+        reject_nodes: HashSet<String>,
+    },
+}
+
+impl UdpConnector {
+    fn is_reject_node(&self, leaf: &str) -> bool {
+        match self {
+            Self::Dispatcher(ctx) => ctx.dispatcher.is_reject_node(leaf),
+            #[cfg(test)]
+            Self::Custom { reject_nodes, .. } => reject_nodes.contains(leaf),
+        }
+    }
+
+    fn spawn_connect(&self, leaf: String) -> tokio::task::JoinHandle<Result<Association>> {
+        match self {
+            Self::Dispatcher(ctx) => {
+                let ctx = ctx.clone();
+                tokio::spawn(async move {
+                    ctx.dispatcher
+                        .open_raw_udp_outbound(
+                            &leaf,
+                            &ctx.flow,
+                            ctx.original_v4,
+                            ctx.preserve_dest,
+                            ctx.has_account,
+                            ctx.mappings.as_ref(),
+                        )
+                        .await
+                })
+            }
+            #[cfg(test)]
+            Self::Custom { connect, .. } => {
+                let fut = connect(&leaf);
+                tokio::spawn(fut)
+            }
+        }
+    }
+}
+
+struct PendingUdpConnect {
+    new_chains: Vec<String>,
+    handle: tokio::task::JoinHandle<Result<Association>>,
+}
+
+impl PendingUdpConnect {
+    fn take_chains(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.new_chains)
+    }
+}
+
+impl Drop for PendingUdpConnect {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
 
 pub(crate) struct SwitchUdp {
     guard: SwitchGuard,
     close: CancellationToken,
     migrate_rx: tokio::sync::watch::Receiver<Option<UdpMigrateCmd>>,
     last_seq: u64,
-    ctx: Arc<UdpReconnectCtx>,
+    current_leaf: String,
+    connector: UdpConnector,
     chains_handle: ConnChainsHandle,
     current: Option<Association>,
     draining: Option<(Association, tokio::time::Instant)>,
-    connecting: Option<(Vec<String>, UdpConnectFut)>,
+    connecting: Option<PendingUdpConnect>,
     last_reply_peer: Option<SocketAddr>,
 }
 
@@ -363,6 +462,7 @@ impl SwitchUdp {
         close: CancellationToken,
         migrate_rx: tokio::sync::watch::Receiver<Option<UdpMigrateCmd>>,
         ctx: Arc<UdpReconnectCtx>,
+        initial_leaf: String,
         initial: Association,
     ) -> Self {
         let last_reply_peer = initial.reply_peer();
@@ -371,7 +471,8 @@ impl SwitchUdp {
             close,
             migrate_rx,
             last_seq: 0,
-            ctx,
+            current_leaf: initial_leaf,
+            connector: UdpConnector::Dispatcher(ctx),
             chains_handle: ConnChainsHandle::default(),
             current: Some(initial),
             draining: None,
@@ -394,43 +495,58 @@ impl SwitchUdp {
             return Ok(());
         }
         self.last_seq = cmd.seq;
-        let new_leaf = cmd.new_chains[0].clone();
-        if self.ctx.dispatcher.is_reject_node(&new_leaf) {
+        let Some(new_leaf) = cmd.new_chains.first().cloned() else {
+            tracing::warn!(seq = cmd.seq, "ignoring UDP migrate command with empty chains");
+            return Ok(());
+        };
+        if self.connector.is_reject_node(&new_leaf) {
             self.current = None;
             self.draining = None;
             self.connecting = None;
             self.close.cancel();
             anyhow::bail!("route rejected");
         }
-        if cmd.same_exit {
+        // Compute `same_exit` against `SwitchUdp`'s own active `current_leaf` so coalesced
+        // `watch::send_replace` transitions (e.g. A -> B -> B-dialer or A -> B -> A) always
+        // pick the correct make-before-break vs release-then-reconnect strategy.
+        let same_exit = new_leaf == self.current_leaf;
+        if same_exit {
             // Release the old XUDP tunnel stream first so a remote calibox-core FullCone binding
             // drops `peers[target]` into its 60s GlobalID port-preservation window before the
             // reconnected stream arrives.
             self.current = None;
             self.draining = None;
         }
-        let ctx = self.ctx.clone();
-        let fut: UdpConnectFut = Box::pin(async move {
-            ctx.dispatcher
-                .open_raw_udp_outbound(
-                    &new_leaf,
-                    &ctx.flow,
-                    ctx.original_v4,
-                    ctx.preserve_dest,
-                    ctx.has_account,
-                    ctx.mappings.as_ref(),
-                )
-                .await
+        let handle = self.connector.spawn_connect(new_leaf);
+        self.connecting = Some(PendingUdpConnect {
+            new_chains: cmd.new_chains,
+            handle,
         });
-        self.connecting = Some((cmd.new_chains, fut));
         Ok(())
     }
 
     fn install_connected(&mut self, new_chains: Vec<String>, new_assoc: Association) {
+        if let Some(leaf) = new_chains.first() {
+            self.current_leaf = leaf.clone();
+        }
         self.chains_handle.set(new_chains);
         if let Some(old) = self.current.replace(new_assoc) {
             self.draining = Some((old, tokio::time::Instant::now() + UDP_DRAIN_WINDOW));
         }
+    }
+
+    fn handle_connect_error(&mut self, err: anyhow::Error) -> Result<()> {
+        if self.current.is_some() || self.migrate_rx.has_changed().unwrap_or(false) {
+            tracing::warn!(
+                %err,
+                has_current = self.current.is_some(),
+                "UDP migration candidate dial failed; keeping session alive"
+            );
+            return Ok(());
+        }
+        self.draining = None;
+        self.close.cancel();
+        Err(err)
     }
 }
 
@@ -441,38 +557,100 @@ impl Datagram for SwitchUdp {
     }
 
     async fn send(&mut self, packet: Vec<u8>) -> Result<()> {
-        if self.close.is_cancelled() {
-            anyhow::bail!("UDP session closed");
-        }
-        self.check_migrate_cmd()?;
+        let mut packet = Some(packet);
+        loop {
+            if self.close.is_cancelled() {
+                anyhow::bail!("UDP session closed");
+            }
+            self.check_migrate_cmd()?;
 
-        // If a migration is in progress (either same-exit hop switch where `current` was
-        // released up front, or make-before-break exit switch not yet finished by `recv`),
-        // complete establishing the new outbound before transmitting so every post-switch
-        // datagram leaves via the newly selected route while keeping the old socket draining.
-        if let Some((_, fut)) = &mut self.connecting {
-            let res = tokio::select! {
+            // Make-before-break: when `current` is still alive and a candidate dial is in
+            // flight, poll `connecting` once non-blockingly so ready candidates promote
+            // immediately while slow/stalled dials never block duplex send/recv.
+            if self.current.is_some()
+                && let Some(pending) = &mut self.connecting
+                && let Some(joined) = futures_util::FutureExt::now_or_never(&mut pending.handle)
+            {
+                let mut pending = self.connecting.take().unwrap();
+                let res = joined
+                    .map_err(|e| anyhow::anyhow!("UDP migration task failed: {e}"))
+                    .and_then(|r| r);
+                match res {
+                    Ok(new_assoc) => self.install_connected(pending.take_chains(), new_assoc),
+                    Err(err) => self.handle_connect_error(err)?,
+                }
+            }
+
+            if self.current.is_none() {
+                let Some(pending) = &mut self.connecting else {
+                    anyhow::bail!("UDP session closed");
+                };
+                enum ConnectWait {
+                    Closed,
+                    MigrateChanged,
+                    Done(Result<Association>),
+                }
+                let wait = tokio::select! {
+                    biased;
+                    _ = self.close.cancelled() => ConnectWait::Closed,
+                    Ok(()) = self.migrate_rx.changed() => ConnectWait::MigrateChanged,
+                    joined = &mut pending.handle => ConnectWait::Done(
+                        joined
+                            .map_err(|e| anyhow::anyhow!("UDP migration task failed: {e}"))
+                            .and_then(|r| r)
+                    ),
+                };
+                match wait {
+                    ConnectWait::Closed => anyhow::bail!("UDP session closed"),
+                    ConnectWait::MigrateChanged => continue,
+                    ConnectWait::Done(res) => {
+                        let mut pending = self.connecting.take().unwrap();
+                        match res {
+                            Ok(new_assoc) => {
+                                self.install_connected(pending.take_chains(), new_assoc)
+                            }
+                            Err(err) => {
+                                self.handle_connect_error(err)?;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let pkt = packet.take().context("UDP packet already consumed")?;
+            let cur = self.current.as_mut().context("UDP session closed")?;
+            enum SendWait {
+                Closed,
+                MigrateChanged,
+                Sent(Result<()>),
+            }
+            let wait = tokio::select! {
                 biased;
-                _ = self.close.cancelled() => anyhow::bail!("UDP session closed"),
-                res = fut.as_mut() => res,
+                _ = self.close.cancelled() => SendWait::Closed,
+                Ok(()) = self.migrate_rx.changed() => SendWait::MigrateChanged,
+                res = cur.send(pkt) => SendWait::Sent(res),
             };
-            let (new_chains, _) = self.connecting.take().unwrap();
-            match res {
-                Ok(new_assoc) => self.install_connected(new_chains, new_assoc),
-                Err(err) => {
-                    self.current = None;
-                    self.draining = None;
-                    self.close.cancel();
+            match wait {
+                SendWait::Closed => anyhow::bail!("UDP session closed"),
+                SendWait::MigrateChanged => {
+                    self.check_migrate_cmd()?;
+                    return Ok(());
+                }
+                SendWait::Sent(Ok(())) => return Ok(()),
+                SendWait::Sent(Err(err)) => {
+                    if self.connecting.is_some() || self.migrate_rx.has_changed().unwrap_or(false) {
+                        tracing::debug!(
+                            %err,
+                            "dropping failed current UDP association during send while migration is active"
+                        );
+                        self.current = None;
+                        self.check_migrate_cmd()?;
+                        return Ok(());
+                    }
                     return Err(err);
                 }
             }
-        }
-
-        let cur = self.current.as_mut().context("UDP session closed")?;
-        tokio::select! {
-            biased;
-            _ = self.close.cancelled() => anyhow::bail!("UDP session closed"),
-            res = cur.send(packet) => res,
         }
     }
 
@@ -499,7 +677,7 @@ impl Datagram for SwitchUdp {
 
             let close = &self.close;
             let migrate_rx = &mut self.migrate_rx;
-            let connecting = self.connecting.as_mut().map(|(_, fut)| fut);
+            let connecting = self.connecting.as_mut().map(|p| &mut p.handle);
             let current = self.current.as_mut();
             let draining = self.draining.as_mut();
 
@@ -510,7 +688,11 @@ impl Datagram for SwitchUdp {
                         biased;
                         _ = close.cancelled() => Event::Closed,
                         Ok(()) = migrate_rx.changed() => Event::MigrateChanged,
-                        res = fut.as_mut() => Event::Connected(res),
+                        joined = fut => Event::Connected(
+                            joined
+                                .map_err(|e| anyhow::anyhow!("UDP migration task failed: {e}"))
+                                .and_then(|r| r)
+                        ),
                         _ = tokio::time::sleep_until(deadline) => Event::DrainExpired,
                         pkt = cur.recv() => Event::CurrentPacket(pkt),
                         pkt = drain.recv() => Event::DrainPacket(pkt),
@@ -521,7 +703,11 @@ impl Datagram for SwitchUdp {
                         biased;
                         _ = close.cancelled() => Event::Closed,
                         Ok(()) = migrate_rx.changed() => Event::MigrateChanged,
-                        res = fut.as_mut() => Event::Connected(res),
+                        joined = fut => Event::Connected(
+                            joined
+                                .map_err(|e| anyhow::anyhow!("UDP migration task failed: {e}"))
+                                .and_then(|r| r)
+                        ),
                         pkt = cur.recv() => Event::CurrentPacket(pkt),
                     }
                 }
@@ -530,7 +716,11 @@ impl Datagram for SwitchUdp {
                         biased;
                         _ = close.cancelled() => Event::Closed,
                         Ok(()) = migrate_rx.changed() => Event::MigrateChanged,
-                        res = fut.as_mut() => Event::Connected(res),
+                        joined = fut => Event::Connected(
+                            joined
+                                .map_err(|e| anyhow::anyhow!("UDP migration task failed: {e}"))
+                                .and_then(|r| r)
+                        ),
                     }
                 }
                 (None, Some(cur), Some((drain, deadline))) => {
@@ -562,26 +752,37 @@ impl Datagram for SwitchUdp {
                     self.draining = None;
                 }
                 Event::Connected(res) => {
-                    let (new_chains, _) = self.connecting.take().unwrap();
+                    let mut pending = self.connecting.take().unwrap();
                     match res {
-                        Ok(new_assoc) => self.install_connected(new_chains, new_assoc),
-                        Err(err) => {
-                            self.current = None;
-                            self.draining = None;
-                            self.close.cancel();
-                            return Err(err);
-                        }
+                        Ok(new_assoc) => self.install_connected(pending.take_chains(), new_assoc),
+                        Err(err) => self.handle_connect_error(err)?,
                     }
                 }
-                Event::CurrentPacket(res) => {
-                    let pkt = res?;
-                    self.last_reply_peer = self.current.as_ref().and_then(|c| c.reply_peer());
-                    return Ok(pkt);
-                }
+                Event::CurrentPacket(res) => match res {
+                    Ok(pkt) => {
+                        self.last_reply_peer = self.current.as_ref().and_then(|c| c.reply_peer());
+                        return Ok(pkt);
+                    }
+                    Err(err) => {
+                        if self.connecting.is_some()
+                            || self.migrate_rx.has_changed().unwrap_or(false)
+                        {
+                            tracing::debug!(
+                                %err,
+                                "dropping failed current UDP association while migration is in flight"
+                            );
+                            self.current = None;
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                },
                 Event::DrainPacket(res) => match res {
                     Ok(pkt) => {
-                        self.last_reply_peer =
-                            self.draining.as_ref().and_then(|(d, _)| d.reply_peer());
+                        if self.current.is_none() {
+                            self.last_reply_peer =
+                                self.draining.as_ref().and_then(|(d, _)| d.reply_peer());
+                        }
                         return Ok(pkt);
                     }
                     Err(_) => {
@@ -590,5 +791,378 @@ impl Datagram for SwitchUdp {
                 },
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::mpsc;
+    use tokio::time::timeout;
+
+    struct MockAssoc {
+        peer: Option<SocketAddr>,
+        sent_tx: mpsc::UnboundedSender<Vec<u8>>,
+        recv_rx: mpsc::UnboundedReceiver<Result<Vec<u8>>>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for MockAssoc {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Datagram for MockAssoc {
+        fn reply_peer(&self) -> Option<SocketAddr> {
+            self.peer
+        }
+        async fn send(&mut self, packet: Vec<u8>) -> Result<()> {
+            self.sent_tx
+                .send(packet)
+                .map_err(|_| anyhow::anyhow!("mock send closed"))
+        }
+        async fn recv(&mut self) -> Result<Vec<u8>> {
+            self.recv_rx
+                .recv()
+                .await
+                .unwrap_or_else(|| Err(anyhow::anyhow!("mock recv closed")))
+        }
+    }
+
+    fn make_mock_assoc(
+        peer: Option<SocketAddr>,
+    ) -> (
+        Association,
+        mpsc::UnboundedReceiver<Vec<u8>>,
+        mpsc::UnboundedSender<Result<Vec<u8>>>,
+        Arc<AtomicBool>,
+    ) {
+        let (sent_tx, sent_rx) = mpsc::unbounded_channel();
+        let (recv_tx, recv_rx) = mpsc::unbounded_channel();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let assoc: Association = Box::new(MockAssoc {
+            peer,
+            sent_tx,
+            recv_rx,
+            dropped: dropped.clone(),
+        });
+        (assoc, sent_rx, recv_tx, dropped)
+    }
+
+    fn make_test_switch_udp(
+        initial_leaf: &str,
+        initial: Association,
+        connect: CustomUdpConnectFn,
+    ) -> (
+        SwitchUdp,
+        tokio::sync::watch::Sender<Option<UdpMigrateCmd>>,
+        CancellationToken,
+    ) {
+        let registry = SwitchRegistry::new();
+        let close = CancellationToken::new();
+        let (migrate_tx, migrate_rx) = tokio::sync::watch::channel(None);
+        let id = registry.0.next_id.fetch_add(1, Ordering::Relaxed);
+        let flow = Arc::new(RegisteredFlow {
+            state: Mutex::new(FlowRouteState {
+                chains: vec![initial_leaf.to_owned(), "G".to_owned()],
+                leaf: initial_leaf.to_owned(),
+                dialer_entry_id: None,
+                chains_handle: ConnChainsHandle::default(),
+            }),
+            action: FlowAction::Udp {
+                close: close.clone(),
+                migrate_tx: migrate_tx.clone(),
+            },
+        });
+        let guard = SwitchGuard {
+            registry,
+            id,
+            flow,
+        };
+        let last_reply_peer = initial.reply_peer();
+        let udp = SwitchUdp {
+            guard,
+            close: close.clone(),
+            migrate_rx,
+            last_seq: 0,
+            current_leaf: initial_leaf.to_owned(),
+            connector: UdpConnector::Custom {
+                connect,
+                reject_nodes: HashSet::from(["REJECT".to_owned()]),
+            },
+            chains_handle: ConnChainsHandle::default(),
+            current: Some(initial),
+            draining: None,
+            connecting: None,
+            last_reply_peer,
+        };
+        (udp, migrate_tx, close)
+    }
+
+    #[tokio::test]
+    async fn h5_coalesced_a_to_b_to_b_dialer_and_a_to_b_to_a_use_actual_current_leaf() {
+        // 1. A -> B -> B-dialer coalesced before poll: current_leaf is A, new_leaf is B -> same_exit=false (A stays alive!)
+        let (assoc_a, mut sent_a, _recv_a, dropped_a) = make_mock_assoc(None);
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let gate_c = gate.clone();
+        let connect: CustomUdpConnectFn = Arc::new(move |_leaf| {
+            let gate = gate_c.clone();
+            Box::pin(async move {
+                gate.notified().await;
+                let (a, _, _, _) = make_mock_assoc(None);
+                Ok(a)
+            })
+        });
+        let (mut udp, tx, _close) = make_test_switch_udp("A", assoc_a, connect);
+        // Simulate coalesced watch updates: A -> B, then B-dialer (chains still start with B).
+        tx.send_replace(Some(UdpMigrateCmd {
+            seq: 1,
+            new_chains: vec!["B".into(), "G".into()],
+        }));
+        tx.send_replace(Some(UdpMigrateCmd {
+            seq: 2,
+            new_chains: vec!["B".into(), "G".into()],
+        }));
+        udp.send(b"still-on-a".to_vec()).await.unwrap();
+        assert!(!dropped_a.load(Ordering::Acquire), "A must remain alive during A->B->B-dialer");
+        assert_eq!(sent_a.recv().await.unwrap(), b"still-on-a");
+        gate.notify_waiters();
+
+        // 2. A -> B -> A coalesced before poll: current_leaf is A, new_leaf is A -> same_exit=true (A dropped before reconnect!)
+        let (assoc_a2, _sent_a2, _recv_a2, dropped_a2) = make_mock_assoc(None);
+        let dropped_a2_check = dropped_a2.clone();
+        let saw_dropped = Arc::new(AtomicBool::new(false));
+        let saw_dropped_c = saw_dropped.clone();
+        let (sent_new_tx, mut sent_new_rx) = mpsc::unbounded_channel();
+        let connect2: CustomUdpConnectFn = Arc::new(move |_leaf| {
+            let saw = saw_dropped_c.clone();
+            let dropped_ref = dropped_a2_check.clone();
+            let sent_tx = sent_new_tx.clone();
+            Box::pin(async move {
+                saw.store(dropped_ref.load(Ordering::Acquire), Ordering::Release);
+                let (_r_tx, r_rx) = mpsc::unbounded_channel();
+                Ok(Box::new(MockAssoc {
+                    peer: None,
+                    sent_tx,
+                    recv_rx: r_rx,
+                    dropped: Arc::new(AtomicBool::new(false)),
+                }) as Association)
+            })
+        });
+        let (mut udp2, tx2, _close2) = make_test_switch_udp("A", assoc_a2, connect2);
+        tx2.send_replace(Some(UdpMigrateCmd {
+            seq: 1,
+            new_chains: vec!["B".into(), "G".into()],
+        }));
+        tx2.send_replace(Some(UdpMigrateCmd {
+            seq: 2,
+            new_chains: vec!["A".into(), "G".into()],
+        }));
+        udp2.send(b"reconnected-a".to_vec()).await.unwrap();
+        assert!(dropped_a2.load(Ordering::Acquire));
+        assert!(saw_dropped.load(Ordering::Acquire), "old A must be released before reconnecting A");
+        assert_eq!(sent_new_rx.recv().await.unwrap(), b"reconnected-a");
+    }
+
+    #[tokio::test]
+    async fn h6_make_before_break_send_nonblocking_candidate_error_and_supersede_stalled_dial() {
+        // 1. Slow make-before-break candidate must NOT block send(); packets immediately use current A.
+        let (assoc_a, mut sent_a, _recv_a, _dropped_a) = make_mock_assoc(None);
+        let connect_slow: CustomUdpConnectFn = Arc::new(move |_| {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                anyhow::bail!("slow dial timed out")
+            })
+        });
+        let (mut udp, tx, close) = make_test_switch_udp("A", assoc_a, connect_slow);
+        tx.send_replace(Some(UdpMigrateCmd {
+            seq: 1,
+            new_chains: vec!["B".into(), "G".into()],
+        }));
+        timeout(Duration::from_millis(200), udp.send(b"fast-on-a".to_vec()))
+            .await
+            .expect("send() must not block on slow candidate dial")
+            .unwrap();
+        assert_eq!(sent_a.recv().await.unwrap(), b"fast-on-a");
+        assert!(!close.is_cancelled());
+
+        // 2. Candidate dial returning Err preserves current A and does NOT cancel session.
+        let (assoc_a2, mut sent_a2, _recv_a2, dropped_a2) = make_mock_assoc(None);
+        let connect_fail: CustomUdpConnectFn =
+            Arc::new(move |_| Box::pin(async move { anyhow::bail!("candidate failed") }));
+        let (mut udp2, tx2, close2) = make_test_switch_udp("A", assoc_a2, connect_fail);
+        tx2.send_replace(Some(UdpMigrateCmd {
+            seq: 1,
+            new_chains: vec!["B".into(), "G".into()],
+        }));
+        // Trigger check_migrate_cmd and let background task finish with Err.
+        udp2.send(b"first".to_vec()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        udp2.send(b"still-alive".to_vec()).await.unwrap();
+        assert!(!close2.is_cancelled(), "candidate error must not cancel session while current exists");
+        assert!(!dropped_a2.load(Ordering::Acquire));
+        assert_eq!(sent_a2.recv().await.unwrap(), b"first");
+        assert_eq!(sent_a2.recv().await.unwrap(), b"still-alive");
+
+        // 3. Same-exit switch (`current` released) awaiting stalled dial is immediately superseded by newer migrate_rx!
+        let (assoc_a3, _sent_a3, _recv_a3, _dropped_a3) = make_mock_assoc(None);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = calls.clone();
+        let (sent_c_tx, mut sent_c_rx) = mpsc::unbounded_channel();
+        let connect_supersede: CustomUdpConnectFn = Arc::new(move |leaf| {
+            let n = calls_c.fetch_add(1, Ordering::Relaxed);
+            let leaf = leaf.to_owned();
+            let sent_tx = sent_c_tx.clone();
+            Box::pin(async move {
+                if n == 0 {
+                    // Permanently stalled dial!
+                    std::future::pending::<Result<Association>>().await
+                } else {
+                    assert_eq!(leaf, "C");
+                    let (_r_tx, r_rx) = mpsc::unbounded_channel();
+                    Ok(Box::new(MockAssoc {
+                        peer: None,
+                        sent_tx,
+                        recv_rx: r_rx,
+                        dropped: Arc::new(AtomicBool::new(false)),
+                    }) as Association)
+                }
+            })
+        });
+        let (mut udp3, tx3, close3) = make_test_switch_udp("A", assoc_a3, connect_supersede);
+        // Same-exit switch to A releases current immediately and stalls on call 0.
+        tx3.send_replace(Some(UdpMigrateCmd {
+            seq: 1,
+            new_chains: vec!["A".into(), "G".into()],
+        }));
+        let tx3_clone = tx3.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            tx3_clone.send_replace(Some(UdpMigrateCmd {
+                seq: 2,
+                new_chains: vec!["C".into(), "G".into()],
+            }));
+        });
+        timeout(Duration::from_secs(1), udp3.send(b"via-c".to_vec()))
+            .await
+            .expect("newer migrate_rx must supersede stalled dial")
+            .unwrap();
+        assert!(!close3.is_cancelled());
+        assert_eq!(sent_c_rx.recv().await.unwrap(), b"via-c");
+    }
+
+    #[tokio::test]
+    async fn h6_and_l4a_recv_survives_current_error_and_drain_preserves_reply_peer_and_empty_chains()
+    {
+        // 1. Current recv() returning Err while connecting is in-flight survives and switches to B.
+        let peer_a: SocketAddr = "198.51.100.1:5000".parse().unwrap();
+        let peer_b: SocketAddr = "198.51.100.2:6000".parse().unwrap();
+        let (assoc_a, _sent_a, recv_a_tx, _dropped_a) = make_mock_assoc(Some(peer_a));
+        let (assoc_b, _sent_b, recv_b_tx, _dropped_b) = make_mock_assoc(Some(peer_b));
+        let assoc_b_slot = Arc::new(Mutex::new(Some(assoc_b)));
+        let slot_c = assoc_b_slot.clone();
+        let connect_b: CustomUdpConnectFn = Arc::new(move |_| {
+            let slot = slot_c.clone();
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                Ok(slot.lock().take().unwrap())
+            })
+        });
+        let (mut udp, tx, close) = make_test_switch_udp("A", assoc_a, connect_b);
+        tx.send_replace(Some(UdpMigrateCmd {
+            seq: 1,
+            new_chains: vec!["B".into(), "G".into()],
+        }));
+        recv_a_tx.send(Err(anyhow::anyhow!("current dead"))).unwrap();
+        recv_b_tx.send(Ok(b"from-b".to_vec())).unwrap();
+        let pkt = timeout(Duration::from_secs(1), udp.recv()).await.unwrap().unwrap();
+        assert_eq!(pkt, b"from-b");
+        assert_eq!(udp.reply_peer(), Some(peer_b));
+        assert!(!close.is_cancelled());
+
+        // 2. L4a: DrainPacket from old draining association must NOT overwrite last_reply_peer while current is Some!
+        let (assoc_old, _s1, recv_old_tx, _) = make_mock_assoc(Some(peer_a));
+        let (assoc_new, _s2, recv_new_tx, _) = make_mock_assoc(Some(peer_b));
+        let slot2 = Arc::new(Mutex::new(Some(assoc_new)));
+        let slot2_c = slot2.clone();
+        let connect_fast: CustomUdpConnectFn = Arc::new(move |_| {
+            let slot = slot2_c.clone();
+            Box::pin(async move { Ok(slot.lock().take().unwrap()) })
+        });
+        let (mut udp2, tx2, _close2) = make_test_switch_udp("A", assoc_old, connect_fast);
+        tx2.send_replace(Some(UdpMigrateCmd {
+            seq: 1,
+            new_chains: vec!["B".into(), "G".into()],
+        }));
+        recv_new_tx.send(Ok(b"new-pkt".to_vec())).unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(1), udp2.recv()).await.unwrap().unwrap(),
+            b"new-pkt"
+        );
+        assert_eq!(udp2.reply_peer(), Some(peer_b));
+        // Now deliver a late DrainPacket from old association (peer_a): reply_peer must stay peer_b!
+        recv_old_tx.send(Ok(b"drain-pkt".to_vec())).unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(1), udp2.recv()).await.unwrap().unwrap(),
+            b"drain-pkt"
+        );
+        assert_eq!(
+            udp2.reply_peer(),
+            Some(peer_b),
+            "DrainPacket must not clobber last_reply_peer while current is active"
+        );
+
+        // 3. L4a: Empty new_chains command is safely ignored without panicking.
+        tx2.send_replace(Some(UdpMigrateCmd {
+            seq: 2,
+            new_chains: vec![],
+        }));
+        recv_new_tx.send(Ok(b"after-empty".to_vec())).unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(1), udp2.recv()).await.unwrap().unwrap(),
+            b"after-empty"
+        );
+    }
+
+    #[tokio::test]
+    async fn h7_cancel_aware_stream_split_wakes_both_reader_and_writer() {
+        // Small duplex buffer filled completely so write_all() blocks AND read() blocks simultaneously.
+        let (client, _server) = tokio::io::duplex(8);
+        let close = CancellationToken::new();
+        let mut wrapped = CancelAwareStream::new(Box::new(client), close.clone());
+        // Fill the 8-byte duplex buffer so the next write blocks in Poll::Pending.
+        wrapped.write_all(&[0xaa; 8]).await.unwrap();
+
+        let (mut reader, mut writer) = tokio::io::split(wrapped);
+        let read_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4];
+            reader.read(&mut buf).await
+        });
+        let write_task = tokio::spawn(async move { writer.write_all(&[0xbb; 8]).await });
+
+        // Give both tasks a moment to register their separate wakers and park in Pending.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!read_task.is_finished());
+        assert!(!write_task.is_finished());
+
+        close.cancel();
+
+        let (r_res, w_res) = timeout(Duration::from_secs(1), async {
+            tokio::join!(read_task, write_task)
+        })
+        .await
+        .expect("both split reader and writer must wake promptly on close.cancel()");
+        assert_eq!(
+            r_res.unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionReset
+        );
+        assert_eq!(
+            w_res.unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionReset
+        );
     }
 }

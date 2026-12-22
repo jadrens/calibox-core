@@ -2,12 +2,149 @@
 
 use anyhow::{Result, bail};
 use calibox_config::{
-    AdtpFtcpAction, AdtpFtcpPolicy, Config, IcmpPrivilegePolicy, PortConflictPolicy,
-    PrivilegedPortPolicy, SocketBindPrivilegePolicy, TproxyPrivilegePolicy, TunPrivilegePolicy,
+    AdtpFtcpAction, AdtpFtcpPolicy, Config, IcmpPrivilegePolicy, Inbound, PortConflictPolicy,
+    PrivilegedPortPolicy, SocketBindPrivilegePolicy, TcpCcPrivilegePolicy, TproxyPrivilegePolicy,
+    TunPrivilegePolicy,
 };
 use calibox_transport::privilege::{Capabilities, RuntimeWarning};
 use calibox_tun::ForwardIcmp;
+use serde_json::Value;
 use std::collections::HashSet;
+use std::net::IpAddr;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Proto {
+    Tcp,
+    Udp,
+}
+
+#[derive(Default)]
+struct PortTracker {
+    entries: Vec<(IpAddr, Proto, u16, u16)>,
+}
+
+fn ips_collide(a: IpAddr, b: IpAddr) -> bool {
+    let a = a.to_canonical();
+    let b = b.to_canonical();
+    if a == b {
+        return true;
+    }
+    match (a, b) {
+        (IpAddr::V4(x), IpAddr::V4(y)) => x.is_unspecified() || y.is_unspecified(),
+        (IpAddr::V6(x), IpAddr::V6(y)) => x.is_unspecified() || y.is_unspecified(),
+        (IpAddr::V6(v6), IpAddr::V4(_)) | (IpAddr::V4(_), IpAddr::V6(v6)) => v6.is_unspecified(),
+    }
+}
+
+fn inbound_transports(inbound: &Inbound) -> (bool, bool) {
+    match inbound.node.adtp_transport_type() {
+        Some("adtp-udp") => return (false, true),
+        Some("adtp-ftcp-mimic") => return (true, true),
+        Some("adtp-ftcp-tun") => return (true, false),
+        _ => {}
+    }
+    match inbound.node.kind.as_str() {
+        "hy2" => (false, true),
+        "ss" | "ss2022" => (
+            true,
+            inbound
+                .node
+                .option("enable-udp")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+        ),
+        "tproxy" => (
+            inbound
+                .node
+                .option("enable-tcp")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            inbound
+                .node
+                .option("enable-udp")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+        ),
+        _ => (true, false),
+    }
+}
+
+fn parse_hy2_hop_ranges(inbound: &Inbound) -> Vec<(u16, u16)> {
+    if inbound.node.kind != "hy2" {
+        return Vec::new();
+    }
+    let Some(spec) = inbound.node.option("hop-ports").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    let mut ranges = Vec::new();
+    for item in spec.split(',') {
+        let (first, last) = item.split_once('-').unwrap_or((item, item));
+        let Ok(first) = first.trim().parse::<u16>() else {
+            continue;
+        };
+        let Ok(last) = last.trim().parse::<u16>() else {
+            continue;
+        };
+        if first != 0 && first <= last {
+            ranges.push((first, last));
+        }
+    }
+    ranges
+}
+
+impl PortTracker {
+    fn conflicts(&self, ip: IpAddr, proto: Proto, first: u16, last: u16) -> bool {
+        self.entries
+            .iter()
+            .any(|&(other_ip, other_proto, other_first, other_last)| {
+                other_proto == proto
+                    && first <= other_last
+                    && other_first <= last
+                    && ips_collide(ip, other_ip)
+            })
+    }
+
+    fn insert_range(&mut self, ip: IpAddr, proto: Proto, first: u16, last: u16) {
+        self.entries.push((ip, proto, first, last));
+    }
+
+    fn try_reserve_single(&mut self, ip: IpAddr, uses_tcp: bool, uses_udp: bool, port: u16) -> bool {
+        if uses_tcp && self.conflicts(ip, Proto::Tcp, port, port) {
+            return false;
+        }
+        if uses_udp && self.conflicts(ip, Proto::Udp, port, port) {
+            return false;
+        }
+        if uses_tcp {
+            self.insert_range(ip, Proto::Tcp, port, port);
+        }
+        if uses_udp {
+            self.insert_range(ip, Proto::Udp, port, port);
+        }
+        true
+    }
+
+    fn reserve_inbound(&mut self, ib: &Inbound) {
+        let (uses_tcp, uses_udp) = inbound_transports(ib);
+        let ip = ib.listen.ip();
+        let port = ib.listen.port();
+        if uses_tcp {
+            self.insert_range(ip, Proto::Tcp, port, port);
+        }
+        if uses_udp {
+            self.insert_range(ip, Proto::Udp, port, port);
+        }
+        for (first, last) in parse_hy2_hop_ranges(ib) {
+            self.insert_range(ip, Proto::Udp, first, last);
+        }
+    }
+}
+
+fn inbound_needs_adtp_degrade(ib: &Inbound, caps: &Capabilities) -> bool {
+    ib.node
+        .adtp_transport_type()
+        .is_some_and(|t| !can_run_adtp_transport(t, caps))
+}
 
 fn remap_privileged_port(
     orig: u16,
@@ -128,6 +265,44 @@ pub(crate) fn apply_unprivileged_policy(
         cfg.inbounds = kept;
     }
 
+    let on_conflict = match &policy.privileged_port {
+        PrivilegedPortPolicy::Remap { on_conflict, .. } => *on_conflict,
+        _ => PortConflictPolicy::Error,
+    };
+
+    // Pre-seed protocol- and IP-aware occupied port tracker with listeners that will not
+    // be relocated in Steps 2 or 3 (including HY2 `hop-ports` ranges).
+    let mut occupied_ports = PortTracker::default();
+    if cfg.api.enable && (caps.net_bind_service || cfg.api.listen.port() >= 1024) {
+        occupied_ports.insert_range(
+            cfg.api.listen.ip(),
+            Proto::Tcp,
+            cfg.api.listen.port(),
+            cfg.api.listen.port(),
+        );
+    }
+    if cfg.dns.enable && (caps.net_bind_service || cfg.dns.listen.port() >= 1024) {
+        occupied_ports.insert_range(
+            cfg.dns.listen.ip(),
+            Proto::Tcp,
+            cfg.dns.listen.port(),
+            cfg.dns.listen.port(),
+        );
+        occupied_ports.insert_range(
+            cfg.dns.listen.ip(),
+            Proto::Udp,
+            cfg.dns.listen.port(),
+            cfg.dns.listen.port(),
+        );
+    }
+    for ib in &cfg.inbounds {
+        if !inbound_needs_adtp_degrade(ib, caps)
+            && (caps.net_bind_service || ib.listen.port() >= 1024)
+        {
+            occupied_ports.reserve_inbound(ib);
+        }
+    }
+
     // 2. ADTP Fake-TCP carriers (`adtp-ftcp-mimic` / `adtp-ftcp-tun`) on outbounds and inbounds.
     for node in &mut cfg.outbounds {
         let Some(transport) = node.adtp_transport_type().map(str::to_owned) else {
@@ -173,10 +348,11 @@ pub(crate) fn apply_unprivileged_policy(
                         let new_port = formula
                             .eval_port(old_port)
                             .map_err(|e| anyhow::anyhow!("outbound '{}' {e}", node.name))?;
-                        node.set_server_port(new_port);
-                        from_desc = format!("{transport} (port {old_port})");
-                        to_desc = format!("adtp-udp (port {new_port})");
-                        port_note = format!(" and remapped port {old_port} -> {new_port}");
+                        if node.set_server_port(new_port) {
+                            from_desc = format!("{transport} (port {old_port})");
+                            to_desc = format!("adtp-udp (port {new_port})");
+                            port_note = format!(" and remapped port {old_port} -> {new_port}");
+                        }
                     }
                 }
                 node.set_transport_adtp_udp();
@@ -196,22 +372,47 @@ pub(crate) fn apply_unprivileged_policy(
             }
             AdtpFtcpAction::FallbackTcp => {
                 mutated = true;
+                if !node.has_transport_or_protocol_encryption() {
+                    let reason = format!(
+                        "'{transport}' fallback-tcp blocked to prevent plaintext downgrade (no outer TLS/Reality or protocol encryption)"
+                    );
+                    node.mark_disabled(reason.clone());
+                    warnings.push(RuntimeWarning::privilege(
+                        "priv.adtp_ftcp.fallback_tcp_blocked",
+                        transport.clone(),
+                        format!("outbound:{}", node.name),
+                        req_caps.iter().copied(),
+                        "disable",
+                        Some(transport),
+                        Some("disabled".to_owned()),
+                        format!("outbound '{}' disabled: {reason}", node.name),
+                    ));
+                    continue;
+                }
                 let mut port_note = String::new();
                 let mut from_desc = transport.clone();
                 let mut to_desc = "tcp".to_owned();
+                let adtp_addr = node.adtp_server_addr();
+                let base_port = adtp_addr.map(|a| a.port()).or_else(|| node.server_port());
+                if let Some(addr) = adtp_addr {
+                    node.set_server_host_if_missing(&addr.ip().to_string());
+                }
                 if let Some(formula) = &adtp_policy.port {
-                    let base_port = node
-                        .server_port()
-                        .or_else(|| node.adtp_server_addr().map(|a| a.port()));
                     if let Some(old_port) = base_port {
                         let new_port = formula
                             .eval_port(old_port)
                             .map_err(|e| anyhow::anyhow!("outbound '{}' {e}", node.name))?;
-                        node.set_server_port(new_port);
-                        from_desc = format!("{transport} (port {old_port})");
-                        to_desc = format!("tcp (port {new_port})");
-                        port_note = format!(" and remapped port {old_port} -> {new_port}");
+                        if node.set_server_port(new_port) {
+                            from_desc = format!("{transport} (port {old_port})");
+                            to_desc = format!("tcp (port {new_port})");
+                            port_note = format!(" and remapped port {old_port} -> {new_port}");
+                        }
                     }
+                } else if let Some(addr) = adtp_addr
+                    && node.set_server_port(addr.port())
+                {
+                    from_desc = format!("{transport} ({addr})");
+                    to_desc = format!("tcp (port {})", addr.port());
                 }
                 node.set_transport_tcp();
                 warnings.push(RuntimeWarning::privilege(
@@ -276,51 +477,115 @@ pub(crate) fn apply_unprivileged_policy(
                     transport
                 );
             }
-            AdtpFtcpAction::FallbackUdp => {
+            AdtpFtcpAction::FallbackUdp | AdtpFtcpAction::FallbackTcp => {
                 mutated = true;
-                let old_addr = inbound.listen;
-                if let Some(formula) = &adtp_policy.port {
-                    let new_port = formula
-                        .eval_port(inbound.listen.port())
-                        .map_err(|e| anyhow::anyhow!("inbound '{}' {e}", inbound.node.name))?;
-                    inbound.listen.set_port(new_port);
+                let is_tcp = matches!(adtp_policy.action, AdtpFtcpAction::FallbackTcp);
+                if is_tcp && !inbound.node.has_transport_or_protocol_encryption() {
+                    let name = inbound.node.name.clone();
+                    warnings.push(RuntimeWarning::privilege(
+                        "priv.adtp_ftcp.fallback_tcp_blocked",
+                        transport.clone(),
+                        format!("inbound:{name}"),
+                        req_caps.iter().copied(),
+                        "skip",
+                        Some(format!("{transport} ({})", inbound.listen)),
+                        Some("skipped".to_owned()),
+                        format!(
+                            "inbound '{name}' ({transport}) skipped: fallback-tcp blocked to prevent plaintext downgrade (no outer TLS/Reality or protocol encryption)"
+                        ),
+                    ));
+                    continue;
                 }
-                inbound.node.set_transport_adtp_udp();
+                let old_addr = inbound.listen;
+                let mut target_port = old_addr.port();
+                if let Some(formula) = &adtp_policy.port {
+                    target_port = formula
+                        .eval_port(old_addr.port())
+                        .map_err(|e| anyhow::anyhow!("inbound '{}' {e}", inbound.node.name))?;
+                }
+                if !caps.net_bind_service && target_port < 1024 {
+                    let name = inbound.node.name.clone();
+                    match &policy.privileged_port {
+                        PrivilegedPortPolicy::Error => {
+                            bail!(
+                                "inbound '{name}' ({old_addr} -> port {target_port}) uses a privileged port (< 1024) which requires CAP_NET_BIND_SERVICE; set config.on-unprivileged.privileged-port (e.g. 'x + 10000' or 'skip')"
+                            );
+                        }
+                        PrivilegedPortPolicy::Skip => {
+                            warnings.push(RuntimeWarning::privilege(
+                                "priv.port.skip",
+                                "privileged-port",
+                                format!("inbound:{name}"),
+                                ["CAP_NET_BIND_SERVICE"],
+                                "skip",
+                                Some(old_addr.to_string()),
+                                None,
+                                format!(
+                                    "inbound '{name}' on privileged port {old_addr} skipped after {transport} fallback"
+                                ),
+                            ));
+                            continue;
+                        }
+                        PrivilegedPortPolicy::Remap { .. } => {
+                            target_port = remap_privileged_port(target_port, &policy.privileged_port)?
+                                .expect("remap returns Some");
+                        }
+                    }
+                }
+                inbound.listen.set_port(target_port);
+                if is_tcp {
+                    inbound.node.set_transport_tcp();
+                } else {
+                    inbound.node.set_transport_adtp_udp();
+                }
+                let (uses_tcp, uses_udp) = inbound_transports(&inbound);
+                if !occupied_ports.try_reserve_single(
+                    inbound.listen.ip(),
+                    uses_tcp,
+                    uses_udp,
+                    target_port,
+                ) {
+                    let name = inbound.node.name.clone();
+                    match on_conflict {
+                        PortConflictPolicy::Error => {
+                            bail!(
+                                "degraded inbound '{name}' listen {} (from {old_addr}) conflicts with another listener",
+                                inbound.listen
+                            );
+                        }
+                        PortConflictPolicy::Skip => {
+                            warnings.push(RuntimeWarning::privilege(
+                                "priv.port.conflict_skip",
+                                "privileged-port",
+                                format!("inbound:{name}"),
+                                req_caps.iter().copied(),
+                                "skip",
+                                Some(old_addr.to_string()),
+                                None,
+                                format!(
+                                    "inbound '{name}' on {old_addr} skipped because fallback listen {} conflicts with another listener",
+                                    inbound.listen
+                                ),
+                            ));
+                            continue;
+                        }
+                    }
+                }
+                let (code, action, proto_label) = if is_tcp {
+                    ("priv.adtp_ftcp.fallback_tcp", "fallback-tcp", "tcp")
+                } else {
+                    ("priv.adtp_ftcp.fallback_udp", "fallback-udp", "adtp-udp")
+                };
                 warnings.push(RuntimeWarning::privilege(
-                    "priv.adtp_ftcp.fallback_udp",
+                    code,
                     transport.clone(),
                     format!("inbound:{}", inbound.node.name),
                     req_caps.iter().copied(),
-                    "fallback-udp",
+                    action,
                     Some(format!("{transport} ({old_addr})")),
-                    Some(format!("adtp-udp ({})", inbound.listen)),
+                    Some(format!("{proto_label} ({})", inbound.listen)),
                     format!(
-                        "inbound '{}' degraded from '{transport}' on {old_addr} to 'adtp-udp' on {}",
-                        inbound.node.name, inbound.listen
-                    ),
-                ));
-                kept_inbounds.push(inbound);
-            }
-            AdtpFtcpAction::FallbackTcp => {
-                mutated = true;
-                let old_addr = inbound.listen;
-                if let Some(formula) = &adtp_policy.port {
-                    let new_port = formula
-                        .eval_port(inbound.listen.port())
-                        .map_err(|e| anyhow::anyhow!("inbound '{}' {e}", inbound.node.name))?;
-                    inbound.listen.set_port(new_port);
-                }
-                inbound.node.set_transport_tcp();
-                warnings.push(RuntimeWarning::privilege(
-                    "priv.adtp_ftcp.fallback_tcp",
-                    transport.clone(),
-                    format!("inbound:{}", inbound.node.name),
-                    req_caps.iter().copied(),
-                    "fallback-tcp",
-                    Some(format!("{transport} ({old_addr})")),
-                    Some(format!("tcp ({})", inbound.listen)),
-                    format!(
-                        "inbound '{}' degraded from '{transport}' on {old_addr} to plain 'tcp' on {}",
+                        "inbound '{}' degraded from '{transport}' on {old_addr} to '{proto_label}' on {}",
                         inbound.node.name, inbound.listen
                     ),
                 ));
@@ -346,23 +611,6 @@ pub(crate) fn apply_unprivileged_policy(
 
     // 3. Privileged listen ports (< 1024) require CAP_NET_BIND_SERVICE.
     if !caps.net_bind_service {
-        let on_conflict = match &policy.privileged_port {
-            PrivilegedPortPolicy::Remap { on_conflict, .. } => *on_conflict,
-            _ => PortConflictPolicy::Error,
-        };
-        let mut occupied_ports: HashSet<u16> = HashSet::new();
-        if cfg.api.enable && cfg.api.listen.port() >= 1024 {
-            occupied_ports.insert(cfg.api.listen.port());
-        }
-        if cfg.dns.enable && cfg.dns.listen.port() >= 1024 {
-            occupied_ports.insert(cfg.dns.listen.port());
-        }
-        for ib in &cfg.inbounds {
-            if ib.listen.port() >= 1024 {
-                occupied_ports.insert(ib.listen.port());
-            }
-        }
-
         if cfg.api.enable && cfg.api.listen.port() < 1024 {
             let old = cfg.api.listen;
             match &policy.privileged_port {
@@ -388,7 +636,7 @@ pub(crate) fn apply_unprivileged_policy(
                 PrivilegedPortPolicy::Remap { .. } => {
                     let mapped = remap_privileged_port(old.port(), &policy.privileged_port)?
                         .expect("remap returns Some");
-                    if !occupied_ports.insert(mapped) {
+                    if !occupied_ports.try_reserve_single(old.ip(), true, false, mapped) {
                         match on_conflict {
                             PortConflictPolicy::Error => {
                                 bail!(
@@ -458,7 +706,7 @@ pub(crate) fn apply_unprivileged_policy(
                 PrivilegedPortPolicy::Remap { .. } => {
                     let mapped = remap_privileged_port(old.port(), &policy.privileged_port)?
                         .expect("remap returns Some");
-                    if !occupied_ports.insert(mapped) {
+                    if !occupied_ports.try_reserve_single(old.ip(), true, true, mapped) {
                         match on_conflict {
                             PortConflictPolicy::Error => {
                                 bail!(
@@ -533,7 +781,14 @@ pub(crate) fn apply_unprivileged_policy(
                 PrivilegedPortPolicy::Remap { .. } => {
                     let mapped = remap_privileged_port(old.port(), &policy.privileged_port)?
                         .expect("remap returns Some");
-                    if !occupied_ports.insert(mapped) {
+                    let (uses_tcp, uses_udp) = inbound_transports(&ib);
+                    let hop_ranges = parse_hy2_hop_ranges(&ib);
+                    let hop_conflict = hop_ranges.iter().any(|&(first, last)| {
+                        occupied_ports.conflicts(old.ip(), Proto::Udp, first, last)
+                    });
+                    if hop_conflict
+                        || !occupied_ports.try_reserve_single(old.ip(), uses_tcp, uses_udp, mapped)
+                    {
                         match on_conflict {
                             PortConflictPolicy::Error => {
                                 bail!(
@@ -557,6 +812,9 @@ pub(crate) fn apply_unprivileged_policy(
                             }
                         }
                     } else {
+                        for (first, last) in hop_ranges {
+                            occupied_ports.insert_range(old.ip(), Proto::Udp, first, last);
+                        }
                         mutated = true;
                         ib.listen.set_port(mapped);
                         warnings.push(RuntimeWarning::privilege(
@@ -578,6 +836,51 @@ pub(crate) fn apply_unprivileged_policy(
             }
         }
         cfg.inbounds = kept;
+    }
+
+    // Reconcile proxy.tun / proxy.system-proxy references to any inbound removed in Steps 1–3
+    // so `cfg.validate()` does not fail with `"unknown inbound"`.
+    {
+        let remaining_inbounds: HashSet<&str> =
+            cfg.inbounds.iter().map(|i| i.node.name.as_str()).collect();
+        if let Some(tun) = &cfg.proxy.tun
+            && !remaining_inbounds.contains(tun.inbound.as_str())
+        {
+            let missing = tun.inbound.clone();
+            cfg.proxy.tun = None;
+            mutated = true;
+            warnings.push(RuntimeWarning::privilege(
+                "priv.tun.inbound_removed",
+                "tun",
+                "proxy.tun",
+                ["CAP_NET_ADMIN", "CAP_NET_BIND_SERVICE"],
+                "disable",
+                Some(format!("inbound:{missing}")),
+                Some("disabled".to_owned()),
+                format!(
+                    "proxy.tun disabled because its referenced inbound '{missing}' was skipped by privilege degradation"
+                ),
+            ));
+        }
+        if let Some(sp) = &cfg.proxy.system_proxy
+            && !remaining_inbounds.contains(sp.inbound.as_str())
+        {
+            let missing = sp.inbound.clone();
+            cfg.proxy.system_proxy = None;
+            mutated = true;
+            warnings.push(RuntimeWarning::privilege(
+                "priv.system_proxy.inbound_removed",
+                "system-proxy",
+                "proxy.system-proxy",
+                ["CAP_NET_ADMIN", "CAP_NET_BIND_SERVICE"],
+                "disable",
+                Some(format!("inbound:{missing}")),
+                Some("disabled".to_owned()),
+                format!(
+                    "proxy.system-proxy disabled because its referenced inbound '{missing}' was skipped by privilege degradation"
+                ),
+            ));
+        }
     }
 
     // 4. TUN & kernel auto-routing.
@@ -698,9 +1001,35 @@ pub(crate) fn apply_unprivileged_policy(
             }
         }
     }
+    if let Some(iface) = cfg.dns.interface_name.clone()
+        && !caps.net_raw
+    {
+        match policy.socket_bind {
+            SocketBindPrivilegePolicy::Error => {
+                bail!(
+                    "dns.interface-name '{iface}' (SO_BINDTODEVICE) requires CAP_NET_RAW; set config.on-unprivileged.socket-bind: ignore"
+                );
+            }
+            SocketBindPrivilegePolicy::Ignore => {
+                mutated = true;
+                cfg.dns.interface_name = None;
+                warnings.push(RuntimeWarning::privilege(
+                    "priv.socket_bind.ignore_interface",
+                    "socket-bind",
+                    "dns",
+                    ["CAP_NET_RAW"],
+                    "ignore",
+                    Some(format!("interface-name={iface}")),
+                    None,
+                    format!(
+                        "dns ignored interface-name '{iface}' because CAP_NET_RAW is unavailable"
+                    ),
+                ));
+            }
+        }
+    }
     if let Some(tun) = &mut cfg.proxy.tun
         && tun.options.routing_mark != 0
-        && (tun.options.auto_route || tun.options.auto_redirect)
         && !caps.net_admin
     {
         match policy.socket_bind {
@@ -780,6 +1109,46 @@ pub(crate) fn apply_unprivileged_policy(
                             "proxy.tun.forward-icmp degraded from '{orig_mode}' to 'blackhole'"
                         ),
                     ));
+                }
+            }
+        }
+    }
+
+    // 7. eBPF TCP congestion control (`tcp-congestion`) requires Linux kernel eBPF support.
+    if !caps.linux_kernel_ebpf {
+        for (scope, node) in cfg
+            .inbounds
+            .iter_mut()
+            .map(|i| ("inbound", &mut i.node))
+            .chain(cfg.outbounds.iter_mut().map(|o| ("outbound", o)))
+        {
+            if !node.tcp_congestion_requires_ebpf() {
+                continue;
+            }
+            match policy.tcp_cc {
+                TcpCcPrivilegePolicy::Error => {
+                    bail!(
+                        "{scope} '{}' configures eBPF TCP congestion control which requires Linux kernel eBPF support; set config.on-unprivileged.tcp-cc: kernel-default",
+                        node.name
+                    );
+                }
+                TcpCcPrivilegePolicy::KernelDefault => {
+                    if node.clear_tcp_congestion() {
+                        mutated = true;
+                        warnings.push(RuntimeWarning::privilege(
+                            "priv.tcp_cc.kernel_default",
+                            "tcp-cc",
+                            format!("{scope}:{}", node.name),
+                            ["linux_kernel_ebpf"],
+                            "kernel-default",
+                            Some("tcp-congestion (eBPF)".to_owned()),
+                            Some("kernel-default".to_owned()),
+                            format!(
+                                "{scope} '{}' cleared eBPF tcp-congestion and fell back to kernel default because Linux kernel eBPF is unavailable",
+                                node.name
+                            ),
+                        ));
+                    }
                 }
             }
         }
@@ -994,5 +1363,300 @@ route: ['MATCH,DIRECT']
         assert_eq!(tun.options.forward_icmp, ForwardIcmp::Local);
         assert!(vpn_warns.iter().any(|w| w.code == "priv.tun.strip_route"));
         assert!(vpn_warns.iter().any(|w| w.code == "priv.icmp.local"));
+    }
+
+    #[test]
+    fn h1_fallback_tcp_blocks_plaintext_and_backfills_adtp_server_addr() {
+        // 1. Plaintext VLESS outbound & inbound without outer TLS/Reality must refuse fallback-tcp.
+        let mut cfg_plain = parse_cfg(
+            r#"
+config:
+  on-unprivileged:
+    adtp-ftcp-mimic:
+      action: fallback-tcp
+      port: "x + 1000"
+inbounds:
+  - { name: mixed-in, type: mixed, listen: 127.0.0.1:7890 }
+  - name: plain-vless-in
+    type: vless
+    listen: 127.0.0.1:8443
+    users:
+      - { name: u1, uuid: 11111111-1111-1111-1111-111111111111 }
+    transport:
+      type: adtp-ftcp-mimic
+outbounds:
+  - name: plain-vless-out
+    type: vless
+    server: 1.2.3.4
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    transport:
+      type: adtp-ftcp-mimic
+route: ['MATCH,plain-vless-out']
+"#,
+        );
+        let warns =
+            apply_unprivileged_policy(&mut cfg_plain, &Capabilities::unprivileged(false)).unwrap();
+        assert!(
+            cfg_plain.outbounds[0].disabled_reason().is_some(),
+            "plaintext outbound must be disabled instead of downgraded to plain TCP"
+        );
+        assert_eq!(
+            cfg_plain.inbounds.len(),
+            1,
+            "plaintext inbound must be skipped instead of downgraded to plain TCP"
+        );
+        assert_eq!(cfg_plain.inbounds[0].node.name, "mixed-in");
+        assert!(warns.iter().any(|w| {
+            w.code == "priv.adtp_ftcp.fallback_tcp_blocked"
+                && w.target == "outbound:plain-vless-out"
+                && w.action == "disable"
+        }));
+        assert!(warns.iter().any(|w| {
+            w.code == "priv.adtp_ftcp.fallback_tcp_blocked"
+                && w.target == "inbound:plain-vless-in"
+                && w.action == "skip"
+        }));
+
+        // 2. Encrypted outbound with ADTP server-addr backfills server host & uses adtp_server_addr port priority.
+        let mut cfg_enc = parse_cfg(
+            r#"
+config:
+  on-unprivileged:
+    adtp-ftcp-mimic:
+      action: fallback-tcp
+      port: "x + 1000"
+inbounds:
+  - { name: mixed-in, type: mixed, listen: 127.0.0.1:7890 }
+outbounds:
+  - name: ss-adtp
+    type: ss
+    cipher: aes-128-gcm
+    password: secret
+    transport:
+      type: adtp-ftcp-mimic
+      config:
+        server-addr: "198.51.100.7:8443"
+route: ['MATCH,ss-adtp']
+"#,
+        );
+        let warns_enc =
+            apply_unprivileged_policy(&mut cfg_enc, &Capabilities::unprivileged(false)).unwrap();
+        assert_eq!(warns_enc.len(), 1);
+        assert_eq!(warns_enc[0].action, "fallback-tcp");
+        assert_eq!(cfg_enc.outbounds[0].transport_type(), Some("tcp"));
+        assert_eq!(
+            cfg_enc.outbounds[0].option("server").and_then(Value::as_str),
+            Some("198.51.100.7")
+        );
+        assert_eq!(cfg_enc.outbounds[0].server_port(), Some(9443));
+    }
+
+    #[test]
+    fn h1_inbound_fallback_no_double_remap_and_conflict_handling() {
+        // Privileged ADTP inbound with formula `x + 1000` (443 -> 1443) must NOT be double-remapped by Step 3.
+        let mut cfg = parse_cfg(
+            r#"
+config:
+  on-unprivileged:
+    default: degrade
+    privileged-port: "x + 10000"
+    adtp-ftcp-mimic:
+      action: fallback-udp
+      port: "x + 1000"
+inbounds:
+  - { name: mixed-in, type: mixed, listen: 127.0.0.1:7890 }
+  - name: adtp-in
+    type: ss
+    listen: 127.0.0.1:443
+    cipher: aes-128-gcm
+    password: secret
+    transport:
+      type: adtp-ftcp-mimic
+route: ['MATCH,DIRECT']
+"#,
+        );
+        let warns = apply_unprivileged_policy(&mut cfg, &Capabilities::unprivileged(false)).unwrap();
+        let adtp_in = cfg.inbounds.iter().find(|i| i.node.name == "adtp-in").unwrap();
+        assert_eq!(adtp_in.listen.port(), 1443);
+        assert_eq!(adtp_in.node.adtp_transport_type(), Some("adtp-udp"));
+        assert_eq!(
+            warns.iter().filter(|w| w.target == "inbound:adtp-in").count(),
+            1
+        );
+
+        // Inbound ADTP fallback colliding with an existing UDP listener is skipped under on-conflict: skip.
+        let mut cfg_conflict = parse_cfg(
+            r#"
+config:
+  on-unprivileged:
+    privileged-port:
+      formula: "x + 10000"
+      on-conflict: skip
+    adtp-ftcp-mimic:
+      action: fallback-udp
+      port: "x + 7447"
+inbounds:
+  - { name: ss-udp, type: ss, listen: 0.0.0.0:7890, cipher: aes-128-gcm, password: secret }
+  - name: adtp-in
+    type: ss
+    listen: 127.0.0.1:443
+    cipher: aes-128-gcm
+    password: secret
+    transport:
+      type: adtp-ftcp-mimic
+route: ['MATCH,DIRECT']
+"#,
+        );
+        let warns_c =
+            apply_unprivileged_policy(&mut cfg_conflict, &Capabilities::unprivileged(false))
+                .unwrap();
+        assert_eq!(cfg_conflict.inbounds.len(), 1);
+        assert_eq!(cfg_conflict.inbounds[0].node.name, "ss-udp");
+        assert!(warns_c
+            .iter()
+            .any(|w| w.code == "priv.port.conflict_skip" && w.target == "inbound:adtp-in"));
+    }
+
+    #[test]
+    fn m6_and_l4b_tcp_cc_dns_iface_tun_mark_dangling_refs_and_hy2_hop_ports() {
+        // 1. policy.tcp_cc: Error bails, KernelDefault clears eBPF tcp-congestion.
+        let yaml_cc = r#"
+config:
+  on-unprivileged:
+    tcp-cc: error
+inbounds:
+  - name: vless-in
+    type: vless
+    listen: 127.0.0.1:8443
+    tcp-congestion: bbr
+    users:
+      - { name: u1, uuid: 11111111-1111-1111-1111-111111111111 }
+outbounds:
+  - name: vless-out
+    type: vless
+    server: 1.2.3.4
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    tcp-congestion: bbr
+route: ['MATCH,vless-out']
+"#;
+        let mut no_ebpf = Capabilities::all();
+        no_ebpf.linux_kernel_ebpf = false;
+        let mut cfg_cc_err = parse_cfg(yaml_cc);
+        assert!(apply_unprivileged_policy(&mut cfg_cc_err, &no_ebpf).is_err());
+
+        let mut cfg_cc_ok = parse_cfg(&yaml_cc.replace("tcp-cc: error", "tcp-cc: kernel-default"));
+        let cc_warns = apply_unprivileged_policy(&mut cfg_cc_ok, &no_ebpf).unwrap();
+        assert!(!cfg_cc_ok.inbounds[0].node.has_tcp_congestion());
+        assert!(!cfg_cc_ok.outbounds[0].has_tcp_congestion());
+        assert_eq!(
+            cc_warns
+                .iter()
+                .filter(|w| w.code == "priv.tcp_cc.kernel_default")
+                .count(),
+            2
+        );
+
+        // 2. dns.interface-name + L4b tun.routing_mark (with auto-route: false!) under !caps.net_admin.
+        let mut cfg_l4b = parse_cfg(
+            r#"
+config:
+  on-unprivileged:
+    default: degrade
+    tun: strip-route
+    socket-bind: ignore
+dns:
+  enable: true
+  listen: 127.0.0.1:1053
+  interface-name: eth0
+inbounds:
+  - { name: mixed-in, type: mixed, listen: 127.0.0.1:7890 }
+proxy:
+  tun:
+    inbound: mixed-in
+    enable-auto-route: false
+    enable-auto-redirect: false
+    routing-mark: 1234
+route: ['MATCH,DIRECT']
+"#,
+        );
+        let l4b_warns =
+            apply_unprivileged_policy(&mut cfg_l4b, &Capabilities::unprivileged(true)).unwrap();
+        assert!(cfg_l4b.dns.interface_name.is_none());
+        assert_eq!(cfg_l4b.proxy.tun.as_ref().unwrap().options.routing_mark, 0);
+        assert!(l4b_warns
+            .iter()
+            .any(|w| w.code == "priv.socket_bind.ignore_interface" && w.target == "dns"));
+        assert!(l4b_warns
+            .iter()
+            .any(|w| w.code == "priv.socket_bind.ignore_mark" && w.target == "proxy.tun"));
+
+        // 3. Removed inbound referenced by proxy.tun and proxy.system-proxy disables both cleanly.
+        let mut cfg_dangling = parse_cfg(
+            r#"
+config:
+  on-unprivileged:
+    default: degrade
+    privileged-port: skip
+inbounds:
+  - { name: priv-mixed, type: mixed, listen: 127.0.0.1:80 }
+  - { name: keep-mixed, type: mixed, listen: 127.0.0.1:7890 }
+proxy:
+  tun:
+    inbound: priv-mixed
+  system-proxy:
+    inbound: priv-mixed
+route: ['MATCH,DIRECT']
+"#,
+        );
+        let mut caps_only_no_bind = Capabilities::all();
+        caps_only_no_bind.net_bind_service = false;
+        let d_warns = apply_unprivileged_policy(&mut cfg_dangling, &caps_only_no_bind).unwrap();
+        assert!(cfg_dangling.proxy.tun.is_none());
+        assert!(cfg_dangling.proxy.system_proxy.is_none());
+        assert!(d_warns.iter().any(|w| w.code == "priv.tun.inbound_removed"));
+        assert!(d_warns
+            .iter()
+            .any(|w| w.code == "priv.system_proxy.inbound_removed"));
+
+        // 4. Protocol/IP-aware port tracker + HY2 hop-ports conflict detection.
+        let mut cfg_hy2 = parse_cfg(
+            r#"
+config:
+  on-unprivileged:
+    privileged-port:
+      formula: "x + 10000"
+      on-conflict: skip
+api:
+  enable: true
+  listen: 127.0.0.1:55
+dns:
+  enable: true
+  listen: 127.0.0.1:53
+inbounds:
+  - { name: mixed-in, type: mixed, listen: 127.0.0.2:10055 }
+  - name: hy2-in
+    type: hy2
+    listen: 0.0.0.0:1443
+    hop-ports: "10050-10060"
+    users:
+      - { name: u1, password: secret }
+    tls:
+      cert: /tmp/cert.pem
+      key: /tmp/key.pem
+route: ['MATCH,DIRECT']
+"#,
+        );
+        let h_warns = apply_unprivileged_policy(&mut cfg_hy2, &caps_only_no_bind).unwrap();
+        // API (TCP-only on 127.0.0.1:55 -> 10055) does NOT collide with UDP hop-ports 10050-10060
+        // nor with TCP on distinct IP 127.0.0.2:10055!
+        assert!(cfg_hy2.api.enable);
+        assert_eq!(cfg_hy2.api.listen.port(), 10055);
+        // DNS (TCP+UDP on 127.0.0.1:53 -> 10053) DOES collide with wildcard 0.0.0.0 UDP hop-ports 10050-10060!
+        assert!(!cfg_hy2.dns.enable);
+        assert!(h_warns
+            .iter()
+            .any(|w| w.code == "priv.port.conflict_skip" && w.target == "dns"));
     }
 }
