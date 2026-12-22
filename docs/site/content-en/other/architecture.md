@@ -5,7 +5,7 @@ sidebar_position: 4
 
 # Architecture & Build
 
-`calibox-core` is written in Rust 2024 Edition. It consists of 18 workspace crates (`crates/*`) and 1 root runtime crate (`src/`). The shared ABI (`Flow`, `Stream`, `Handler`) is defined in `crates/core/src/lib.rs`.
+`calibox-core` is written in Rust 2024 Edition. It consists of 19 workspace crates (`crates/*`) and 1 root runtime crate (`src/`). The shared ABI (`Flow`, `Stream`, `Handler`) is defined in `crates/core/src/lib.rs`.
 
 ## Data Flow
 
@@ -25,13 +25,13 @@ Client / Kernel
      DIRECT (SO_MARK=2026) | REJECT | Proxy Outbounds (ss/ss2022/hy2/vless)
 ```
 
-## 18-Crate Layering
+## Crate Layering
 
 | Layer | Crates | Role |
 | --- | --- | --- |
 | L0 Contracts & Engines | `calibox-transport` (`crates/core`), `calibox-reality`, `calibox-group`, `calibox-sniffer`, `calibox-route`, `calibox-qos`, `calibox-mitm`, `calibox-webapi` | ABI, REALITY, groups, sniffing, rules/LuaJIT, MITM, controller |
 | L1 Platform & Transport | `calibox-linux`, `calibox-tun`, `calibox-proxy`, `calibox-dns`, `calibox-hy2`, `calibox-adtp` | Linux capabilities, TUN/Netlink, local proxy, DNS, HY2, ADTP |
-| L2 Config & Protocols | `calibox-config`, `calibox-dirtls`, `calibox-ss` | 14-block YAML schema, VLESS/DirTLS/XHTTP, SS/SS2022 |
+| L2 Config & Protocols | `calibox-config`, `calibox-dirtls`, `calibox-ss` | 15-block YAML schema, VLESS/DirTLS/XHTTP, SS/SS2022 |
 | L3 Assembly | `calibox-inbound`, `calibox-outbound` | Inbound listener factory (`tproxy`), outbound builder & chaining |
 | L4 Runtime | `calibox-core` (`src/`) | Engine, reload, dialer graph, metering, SQLite, CLI, Android ABI |
 

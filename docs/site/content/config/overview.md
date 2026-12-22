@@ -99,9 +99,7 @@ calibox-core -d /etc/calibox -c config.yaml  # 指定工作目录
 
 ## 完整配置（全量选项 YAML）
 
-以下内容与 `examples/linux.yaml` 一致，包含全部 14 个顶级块和可选的变体字段．
-
-> 注意：`fec.recovery`、`fec.overhead-price-milli` 和 `fec.exogenous-delay-filter` 只存在于 `feat/adtp-recovery-v2` 分支．`main` 会拒绝这些字段，见 [ADTP](/docs/protocols/adtp/)．
+以下内容与 `examples/linux.yaml` 一致，包含全部 15 个顶级块和可选的变体字段．
 
 ```yaml
 # Calibox Linux 配置示例（校验命令：cargo run --locked -- --check -c examples/linux.yaml）

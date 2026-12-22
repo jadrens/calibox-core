@@ -31,7 +31,7 @@ const DOC_CATEGORIES_ZH: readonly CategoryInfo[] = [
   {
     id: "config",
     label: "配置",
-    description: "配置文件的 14 个顶级块．",
+    description: "配置文件的 15 个顶级块．",
     order: 1,
   },
   {
@@ -52,7 +52,7 @@ const DOC_CATEGORIES_EN: readonly CategoryInfo[] = [
   {
     id: "config",
     label: "Config",
-    description: "The 14 top-level blocks of the config file.",
+    description: "The 15 top-level blocks of the config file.",
     order: 1,
   },
   {

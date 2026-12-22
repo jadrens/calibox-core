@@ -5,21 +5,21 @@ sidebar_position: 2
 
 # 性能基准
 
-以下数据来自两个分支，按测试方法分为 SIMD 微基准、真实回环、CPU 决策耗时和虚拟时钟仿真．不同来源、不同方法的结果不能直接比较．
+以下数据来自两个版本．恢复 v2 指提交 `3ba8cdb` 引入的 FEC 与重传逻辑，已合入 `main`．数据按测试方法分为 SIMD 微基准、真实回环、CPU 决策耗时和虚拟时钟仿真．不同来源、不同方法的结果不能直接比较．
 
-- `main` 分支的数据来自仓库 `docs/adtp.md` §8.3．
-- `feat/adtp-recovery-v2` 分支的数据来自研究报告 `docs/adtp_research_v2_report.md`，含 `adtp_lab` v2 与 `recovery_bench` 的结果．
+- **v2 之前**：在该提交之前测得．
+- **恢复 v2**：来自研究报告 `docs/adtp_research_v2_report.md`，含 `adtp_lab` v2 与 `recovery_bench` 的结果．
 
 ## 1. GF(2⁸) SIMD（`mul_add_slice`）
 
-| 分支 | SIMD 吞吐 | 单包耗时 | 相对标量加速 |
+| 版本 | SIMD 吞吐 | 单包耗时 | 相对标量加速 |
 | --- | :---: | :---: | :---: |
-| `main` | `36.3 GB/s` | — | `14.51x` |
-| `feat/adtp-recovery-v2` | `35,662.7 MB/s` | `39.3 ns` | `14.05x` |
+| v2 之前 | `36.3 GB/s` | — | `14.51x` |
+| 恢复 v2 | `35,662.7 MB/s` | `39.3 ns` | `14.05x` |
 
 ## 2. 真实回环 UDP（`adtp_bench`）
 
-### 2.1 `main` 分支
+### 2.1 v2 之前
 
 | 场景 | 链路条件 | 模式 / 挡位 | 吞吐 | 耗时 | 备注 |
 | --- | --- | --- | :---: | :---: | --- |
@@ -32,14 +32,14 @@ sidebar_position: 2
 | S6 Wi-Fi 高抖动 | 40 ms + 15–25 ms, 0.5%, 2 MiB | `retx(bbr3)` vs `fec(0/+100)` | `33.57` vs `51.42/54.35 Mbps` | `499.7` vs `326.3/308.7 ms` | retx `761` vs `107/23` |
 | S7 动态突变 | 40 ms, 0%→8% GE→0% | `fec(-100/0)` | — | `63–64 ms` 内拉升冗余，约 `1s` 归零 | 最终 `0.00%` |
 
-### 2.2 `feat/adtp-recovery-v2` 分支
+### 2.2 恢复 v2
 
 - 代理回环（32 MiB，默认 FEC）：`VLESS-over-ADTP` 为 `258.95 Mbps`，`SS2022-over-ADTP` 为 `307.37 Mbps`．
 - Wi-Fi 高抖动：`fec(dial=0)` 为 `27.39 Mbps`（`5` 次重传），`retx(bbr3)` 为 `25.36 Mbps`（`17` 次重传）．
 - 动态突变：冗余在 `7.0 RTT` 内拉升至 `34.3%`，链路恢复后 `27 ms` 归零．
 - 短流和中等长度的流落后于 `retx(bbr3)`．Clean 16 MiB 为 `199.05` 对 `288.77 Mbps`，3% 随机丢包 2 MiB 为 `12.78` 对 `21.40 Mbps`，GE 8% 1 MiB 为 `6.56` 对 `9.78 Mbps`．
 
-## 3. CPU 决策耗时（`recovery_bench`，`feat/adtp-recovery-v2`）
+## 3. CPU 决策耗时（`recovery_bench`）
 
 | 步骤 | 朴素 DP | 单次前向 DP | 摊销每包 @ 20 Mbps / 40 ms |
 | --- | :---: | :---: | :---: |
@@ -59,11 +59,11 @@ sidebar_position: 2
 | 共享瓶颈均值 `qdrop` | `141` | `1970` | `280` | **`314`** | `1128` |
 | 共享瓶颈均值 Jain | `0.949` | `0.964` | `0.972` | **`0.969`** | `0.969` |
 
-`main` 分支的 `adtp_sim` 在 42 点网格（`C = 50 Mbps, D_0 = 40 ms, K = 16`）上的平均效率为 `94.85%`，最低为 `87.72%`．
+v2 之前的 `adtp_sim` 在 42 点网格（`C = 50 Mbps, D_0 = 40 ms, K = 16`）上的平均效率为 `94.85%`，最低为 `87.72%`．
 
 ## 5. 已知短板与未测项
 
-- 在 `feat/adtp-recovery-v2` 分支上，`fec(dial=0)` 传输短、中突发数据时，起速仍慢于 `retx(bbr3)`．
+- `fec(dial=0)` 传输短、中突发数据时，起速慢于 `retx(bbr3)`．该结果早于提交 `c8a8253`（修复 FEC 起速慢的问题），之后尚未重测．
 - `delay-model` 的开销增加 `+0.088`，暂未设为默认．
 - 高 RTT（300–600 ms）下 `qdrop` 的权衡仍待优化．短流 `x-flows-20k-rtt300-rand3` 的 p99 为 `877 ms`，oracle 为 `163 ms`．
 - 尚未在真实内核的 `tc netem` 环境中交叉验证．
@@ -71,12 +71,11 @@ sidebar_position: 2
 ## 6. 复现命令
 
 ```sh
-# main
+# 测试 v2 之前的版本时，先运行 git checkout 3ba8cdb^
 cargo run --release -p calibox-adtp --example adtp_sim --offline
 cargo run --release -p calibox-adtp --example adtp_bench --offline
 
-# feat/adtp-recovery-v2
-git checkout feat/adtp-recovery-v2
+# 恢复 v2
 systemd-run --user --scope -p CPUQuota=1280% -p MemoryHigh=75% -p MemoryMax=80% \
   cargo build --release -p calibox-adtp --example adtp_lab --example recovery_bench --example adtp_bench -j 12
 ./target/release/examples/recovery_bench

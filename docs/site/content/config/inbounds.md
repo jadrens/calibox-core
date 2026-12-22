@@ -24,7 +24,6 @@ inbounds:
 | `ss` / `ss2022` | [Shadowsocks](#shadowsocks) |
 | `hy2` | [Hysteria 2](#hysteria-2) |
 | `vless` | [VLESS](#vless) |
-| `adtp-*` | [ADTP](#adtp) |
 
 ## 公共字段
 
@@ -592,7 +591,7 @@ VLESS 流控方式．可选，只能为 `xtls-rprx-vision`．
 
 **`vision-seed`**: [VisionSeedObject](#visionseedobject)
 
-Vision 填充参数．可选．仅 `dirtls-reality-vision` 支持．
+Vision 填充参数．可选．支持 `dirtls-reality-vision` 与 `reality-vision`．
 
 **`tcp-congestion`**: [TcpCongestionObject](#tcpcongestionobject)
 
@@ -827,6 +826,14 @@ FEC 参数．可选．仅用于 `fec` 模式．
 - `max-window`：窗口上限．默认为 `32`，取值范围为 `1..=64`．
 - `fixed-redundancy-bps`：默认为 `2000`．
 - `fixed-k` 和 `fixed-m`：与 `rs-block` 和 `fixed` 搭配使用．
+- `recovery`：`policy` 为 `auto` 时的冗余决策方式．默认为 `analytic`．可选值：
+  - `analytic`：发送端有积压时只用重传，其他情况下沿用 `legacy` 的规则．
+  - `legacy`：根据 `dial` 和实测丢包率计算冗余．
+  - `delay-model`：发送端有积压时只用重传，其他情况下按时延与开销的代价模型计算冗余．
+  - `online`：在 `delay-model` 的基础上，运行时自动调整冗余的价格．
+  - `neural`：在 `delay-model` 的基础上，用内置的神经网络修正冗余．
+- `overhead-price-milli`：代价模型中冗余的价格，单位为千分之一．值越大，冗余越少．默认为 `250`．用于 `delay-model`、`online` 和 `neural`．
+- `exogenous-delay-filter`：估计排队时延时，是否排除不随发送速率变化的时延，例如 Wi-Fi 抖动．默认为 `true`．
 
 **`congestion`**: `object`
 

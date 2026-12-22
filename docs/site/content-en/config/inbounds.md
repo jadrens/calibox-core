@@ -24,7 +24,6 @@ A list of inbound listeners. Required. Must not be empty. Inbounds use `deny_unk
 | `ss` / `ss2022` | [Shadowsocks](#shadowsocks) |
 | `hy2` | [Hysteria 2](#hysteria-2) |
 | `vless` | [VLESS](#vless) |
-| `adtp-*` | [ADTP](#adtp) |
 
 ## Common Fields
 
@@ -580,7 +579,7 @@ Fallback targets selected by `name` (SNI), `alpn` and `path`. Optional. Each ite
 
 **`vision-seed`**: [VisionSeedObject](#visionseedobject)
 
-The Vision padding settings. Optional. This option is only valid for `dirtls-reality-vision`.
+The Vision padding settings. Optional. Both transports support this option.
 
 **`tcp-congestion`**: [TcpCongestionObject](#tcpcongestionobject)
 
@@ -791,6 +790,14 @@ The FEC settings. Optional. This option is only valid in `fec` mode. Fields:
 - `max-window`: the valid range is `1..=64`. Default value is `32`.
 - `fixed-redundancy-bps`: default value is `2000`.
 - `fixed-k` / `fixed-m`: only valid when `codec` is `rs-block` and `policy` is `fixed`.
+- `recovery`: how redundancy is decided when `policy` is `auto`. Default value is `analytic`. Available values:
+  - `analytic`: retransmission only while the sender is backlogged, and the `legacy` rule otherwise.
+  - `legacy`: redundancy based on `dial` and the measured loss.
+  - `delay-model`: retransmission only while backlogged, and a delay and overhead cost model otherwise.
+  - `online`: `delay-model` with the redundancy price tuned at runtime.
+  - `neural`: `delay-model` adjusted by a built-in neural network.
+- `overhead-price-milli`: the price of redundancy in the cost model, in thousandths. Higher values send less redundancy. Default value is `250`. Used by `delay-model`, `online` and `neural`.
+- `exogenous-delay-filter`: whether to exclude delay that does not respond to rate changes, such as Wi-Fi jitter, from the queue estimate. Default value is `true`.
 
 **`congestion`**: `object`
 

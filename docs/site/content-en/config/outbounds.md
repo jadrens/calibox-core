@@ -26,7 +26,6 @@ A list of outbound nodes. `DIRECT` and `REJECT` are always built in and can be o
 | `ss` / `ss2022` | [Shadowsocks](#shadowsocks) |
 | `hy2` | [Hysteria 2](#hysteria-2) |
 | `vless` | [VLESS](#vless) |
-| `adtp-*` | [ADTP](#adtp) |
 
 ## Common Fields
 
@@ -62,7 +61,7 @@ The `SO_MARK` of this outbound, which overrides the process-level mark. Optional
 
 **`dialer-proxy`**: `string`
 
-The upstream outbound or `dialer` group used to reach this outbound. Optional. `null` is not allowed. Not available for `direct`, `reject` and `adtp-*`. See [groups](/docs/config/group/#dialer-proxy--allowed-dialer-group).
+The upstream outbound or `dialer` group used to reach this outbound. Optional. `null` is not allowed. Not available for `direct`, `reject` and `adtp-*`. See [groups](/docs/config/group/#dialer-proxy-&-allowed-dialer-group).
 
 **`allowed-dialer-group`**: `[string]`
 

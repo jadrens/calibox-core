@@ -97,9 +97,7 @@ See [Command Line](/docs/other/cli/) for all options.
 
 ## Complete Reference YAML
 
-The example mirrors `examples/linux.yaml`. It includes all 14 top-level blocks and their optional variants.
-
-> Warning: `fec.recovery`, `fec.overhead-price-milli` and `fec.exogenous-delay-filter` exist only on the branch `feat/adtp-recovery-v2`. `main` rejects them. See [ADTP](/docs/protocols/adtp/).
+The example mirrors `examples/linux.yaml`. It includes all 15 top-level blocks and their optional variants.
 
 ```yaml
 # Calibox Linux config example (validate: cargo run --locked -- --check -c examples/linux.yaml)
