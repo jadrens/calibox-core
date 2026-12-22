@@ -38,6 +38,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check all targets
         run: cargo check --workspace --all-targets --locked
+      # The ICMP tests open unprivileged ping sockets, which the runner image disables.
+      - name: Allow unprivileged ICMP sockets
+        run: sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
       - name: Test (all crates except ADTP)
         run: |
           skip=(); for t in $KNOWN_FAILURES; do skip+=(--skip "$t"); done
