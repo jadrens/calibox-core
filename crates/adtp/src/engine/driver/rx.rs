@@ -7,7 +7,7 @@ use bytes::Bytes;
 
 use crate::config::FecPolicy;
 use crate::mux::CONN_ERR_STREAM_LIMIT;
-use crate::optimizer::UtilityObservation;
+use crate::optimizer::{OBS_WINDOW_MAX_US, UtilityObservation};
 use crate::wire::{
     FLAG_ACK_ELICITING, FLAG_FEC_REPAIR, FLAG_SPIN, Frame, decode_frames, decode_frames_bytes,
     open_short_packet_bytes,
@@ -460,7 +460,8 @@ impl ConnDriver {
                     }
                 }
 
-                let rtt_period = Duration::from_micros(srtt_us.clamp(4_000, 120_000));
+                let rtt_period =
+                    Duration::from_micros(srtt_us.clamp(4_000, OBS_WINDOW_MAX_US as u64));
                 let elapsed = now.saturating_duration_since(*rtt_window_start);
                 let min_sample_bytes = 12 * 1024u64;
                 let window_ready = elapsed >= rtt_period
