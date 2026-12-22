@@ -1,8 +1,31 @@
-# Android BBR 内核模块
+# Android 拥塞控制内核模块
 
-为没有编译 BBR 的 Android GKI 内核构建 `tcp_bbr.ko`。算法直接取自对应内核源码的 `net/ipv4/tcp_bbr.c`，不做修改。这是内核自带的 BBR，不含 [tcp-cc](../tcp-cc/README.md) 的档位、热启动和参数覆盖。
+arm64 在 6.0 之前没有 BPF 跳板，无法加载 [tcp-cc](../tcp-cc/README.md) 的任何对象，包括 `cc-v515.bpf.o`。这里为 5.15 GKI 手机提供两个内核模块：
 
-arm64 在 6.0 之前没有 BPF 跳板，无法加载 tcp-cc 的任何对象，包括 `cc-v515.bpf.o`，因此 5.15 手机只能走内核模块。
+| 模块 | 提供的算法 | 说明 |
+|---|---|---|
+| `tcp_cbcc.ko`（默认） | `cb_bbr`、`cb_bbr_cons`、`cb_bbr_aggr`、`cb_bbr_insane`、`cb_brutal` | 直接编译 `../tcp-cc/cc.bpf.c`，不改源码 |
+| `tcp_bbr.ko` | `bbr` | 内核源码自带的 BBR，不修改 |
+
+`tcp_cbcc.ko` 使用 6.0–6.9 的两参数 `cong_control` 路径，由模型直接设置 pacing，没有 tcp-cc 中 5.15 对象的限制。`shim/` 把 BPF 头文件换成内核头文件，`cbcc_module.c` 代替 BPF 映射和钩子：
+
+| eBPF 版 | 模块版 |
+|---|---|
+| BBRv3 模型、四个档位、ECN、热启动、Brutal | 相同源码 |
+| `CBCC_OPT`，`IPPROTO_TCP` 级 | 相同结构，改在 `IPPROTO_IP` 级（IPv6 套接字也是），由 `nf_register_sockopt` 接收。格式错误返回 `EINVAL` |
+| 设置后切换算法仍保留 | 保留到下次初始化使用一次，再次切换前需重新设置，calibox 每次都会设置 |
+| `ctl.py` | `/proc/calibox_cc`，仅 root |
+| 其他程序的 `TCP_BRUTAL_PARAMS` | 不支持，Brutal 速率只能由 `CBCC_OPT` 设置 |
+| 固定的历史表 | 卸载模块即清空 |
+
+```sh
+cat /proc/calibox_cc                                     # 各档位参数和历史峰值，不含地址
+echo "aggressive warm_cwnd_cap 1024" > /proc/calibox_cc   # 原始值，增益以 1/256 为单位
+echo reset > /proc/calibox_cc                            # 恢复默认参数
+echo forget > /proc/calibox_cc                           # 清空历史
+```
+
+calibox 需包含 `IPPROTO_IP` 回退（`feat/android-cbbr-options`）才能传递档位以外的设置。
 
 ## 适用内核
 
@@ -14,36 +37,44 @@ arm64 在 6.0 之前没有 BPF 跳板，无法加载 tcp-cc 的任何对象，�
 
 ```sh
 KSRC=<kernel/common 检出> CLANG=<clang-r450784e 目录> KCONFIG=<手机的 /proc/config.gz 解压> \
-REF_KO=<手机上任一 .ko> BTF=<手机的 /sys/kernel/btf/vmlinux> ./build.sh        # 产物 build/tcp_bbr.ko
+REF_KO=<手机上任一 .ko> BTF=<手机的 /sys/kernel/btf/vmlinux> ./build.sh        # 产物 build/tcp_cbcc.ko 和 build/tcp_bbr.ko
 ```
 
 - 源码须检出 `uname -r` 中 `g` 后的提交。
 - 编译器须与内核的 `CONFIG_CC_VERSION_TEXT` 完全一致。内核强制 CFI，不匹配的编译器可能产生能加载但会崩溃的模块。
 - `olddefconfig` 后的配置须与手机一致，否则停止。
 - 符号 CRC 取自源码中的 `android/abi_gki_aarch64.xml`。
-- `minmax_running_max` 未被 GKI 导出，模块内带一份私有实现。
+- `tcp_bbr.ko` 用到的 `minmax_running_max` 未被 GKI 导出，模块内带一份私有实现。
 - `check.py` 静态检查导入符号、CRC、CFI，以及与参考模块的 `struct module` 大小和 vermagic。通过不代表运行时没有问题。
 
 - `layout.py` 逐字段比较模块与手机内核 BTF 的结构体布局，需要 `bpftool`。
 
 ## 模拟器测试
 
-`test/run.sh` 用 QEMU 启动与手机相同构建的 GKI `Image`，以非特权用户通过回环 TCP 传输，并检查使用中拒绝卸载和反复加载。加载到手机前应先通过。2026-12-23 在上述内核的官方构建上通过：10 轮加载和卸载、40 次 16 MiB 传输（一半在传输中途切换到 BBR），无 CFI 失败、Oops 或 WARNING。回环没有丢包和真实延迟，不能说明实际网络下的效果，也不覆盖手机厂商模块。
+`test/run.sh` 用 QEMU 启动与手机相同构建的 GKI `Image`。加载到手机前应先通过。
 
 ```sh
-IMAGE=<Image> CC=<NDK 的 aarch64-linux-android33-clang> ./test/run.sh
+export IMAGE=<Image> CC=<NDK 的 aarch64-linux-android33-clang>
+./test/run.sh          # tcp_bbr.ko
+./test/run.sh cbcc     # tcp_cbcc.ko，functional、network、stress 三台虚拟机并行，约 35 秒
 ```
+
+2026-12-23 全部通过，无 CFI 失败、Oops、KFENCE 或 WARNING。`cbcc` 的覆盖范围和结果：
+
+- functional：四个档位的 IPv4/IPv6 传输、参数覆盖、重启模型、清除设置、错误输入、非特权使用、在线调参。
+- network：netem 100 Mbit/s、20 ms。无丢包 11.2 MB/s；1% 丢包 `cb_bbr` 10.0、`cubic` 2.8 MB/s；`cb_brutal` 目标 5 MB/s 实际 4.82；热启动首窗 181 包；2% 随机 ECN 标记时 1.2 MB/s，关闭响应后 11.9 MB/s。随机标记不反映真实队列，只用来确认响应生效。
+- stress：24 个进程反复建连、切换算法、重置和断开，同时调参，共 6 轮加载和卸载。
 
 ## 真机测试
 
-2026-12-23 在 Redmi K60 Pro 上加载一次，以 shell 用户完成一次 16 MiB 回环传输后卸载，手机未重启，默认算法保持 `cubic`。未测真实网络和长时间运行。测试程序为 `test/transfer.c`。
+2026-12-23 在 Redmi K60 Pro 上，两个模块均完成加载、16 MiB 回环传输和卸载，`tcp_cbcc.ko` 覆盖四个 BBR 档位，手机未重启，默认算法保持 `cubic`。测试程序为 `test/transfer.c`。未测长时间运行。
 
 ## 加载
 
 需要 root，不需要解锁 Bootloader。模块只进入内存，不写任何分区，重启即消失。
 
 ```sh
-adb push build/tcp_bbr.ko load.sh unload.sh /data/local/tmp/
+adb push build/tcp_cbcc.ko load.sh unload.sh /data/local/tmp/
 # 在手机的 root shell 中
 sh /data/local/tmp/load.sh
 sh /data/local/tmp/unload.sh
@@ -51,5 +82,4 @@ sh /data/local/tmp/unload.sh
 
 - 该内核 `panic_on_oops=1`，模块出错会直接重启手机。临时获取的 root 在重启后需要重新获取。
 - 不要刷写分区。稳定之前不要放进 `/data/adb/service.d` 自动加载。
-- 不要把 `bbr` 设为系统默认，由程序按连接选择。
-- calibox 目前只在 `target_os = "linux"` 下设置拥塞控制，Android 版还不会使用本模块。
+- 不要把 `bbr` 或 `cb_*` 设为系统默认，由程序按连接选择。

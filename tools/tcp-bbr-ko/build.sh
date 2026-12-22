@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build tcp_bbr.ko for one exact Android GKI kernel. Runs on the PC only.
+# Build tcp_bbr.ko and tcp_cbcc.ko for one exact Android GKI kernel. Runs on the PC only.
 #   KSRC    kernel/common checkout at the commit shown by `uname -r` (g<commit>)
 #   CLANG   directory of the clang that built that kernel (contains bin/)
 #   KCONFIG uncompressed /proc/config.gz from the phone
@@ -64,10 +64,14 @@ if ! diff <(opts "$KCONFIG") <(opts "$OUT/.config") > "$BUILD/config.diff"; then
 	exit 1
 fi
 mk -j"${JOBS:-6}" modules_prepare
-cp "$HERE/Kbuild" "$HERE/calibox_bbr.c" "$MOD/"
+cp -r "$HERE/Kbuild" "$HERE"/*.c "$HERE"/*.h "$HERE/shim" "$MOD/"
+cp "$HERE/../tcp-cc/"{cc.bpf.c,cbcc.h,tuning.bpf.h} "$MOD/"
 mk M="$MOD" modules
-"$CLANG/bin/llvm-strip" --strip-debug -o "$BUILD/tcp_bbr.ko" "$MOD/tcp_bbr.ko"
-python3 -I "$HERE/check.py" "$BUILD/tcp_bbr.ko" "$OUT/Module.symvers" ${REF_KO:+"$REF_KO"}
-if [ -n "${BTF:-}" ]; then
-	python3 -I "$HERE/layout.py" "$MOD/tcp_bbr.ko" "$BTF" "$CLANG/bin/llvm-dwarfdump"
-fi
+for m in tcp_bbr tcp_cbcc; do
+	echo "== $m"
+	"$CLANG/bin/llvm-strip" --strip-debug -o "$BUILD/$m.ko" "$MOD/$m.ko"
+	python3 -I "$HERE/check.py" "$BUILD/$m.ko" "$OUT/Module.symvers" ${REF_KO:+"$REF_KO"}
+	if [ -n "${BTF:-}" ]; then
+		python3 -I "$HERE/layout.py" "$MOD/$m.ko" "$BTF" "$CLANG/bin/llvm-dwarfdump"
+	fi
+done
