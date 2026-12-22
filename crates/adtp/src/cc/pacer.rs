@@ -1,4 +1,6 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::clock::Instant;
 
 /// Userspace timer-wheel coalescing horizon (1 ms, matching Tokio's timer tick).
 /// Packets whose virtual departure time is within 1 ms of `now` depart immediately while

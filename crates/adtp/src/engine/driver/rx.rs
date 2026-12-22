@@ -1,5 +1,7 @@
 use std::net::SocketAddr;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::clock::Instant;
 
 use bytes::Bytes;
 
@@ -363,6 +365,8 @@ impl ConnDriver {
                 interval_burst_sum,
                 interval_burst_cnt,
                 interval_rank_deficit,
+                tx_src_pkts,
+                tx_src_bytes,
                 ..
             } => {
                 let stale_idle_dur =
@@ -395,6 +399,26 @@ impl ConnDriver {
                         *interval_has_non_app_limited = true;
                     }
                 }
+
+                let plan_changed = if optimizer.is_legacy() {
+                    optimizer.on_traffic_sample(
+                        now,
+                        outcome.physical_acked_packets + outcome.fec_recovered_packets + lost_pkts,
+                        outcome.physical_acked_bytes + outcome.fec_recovered_bytes,
+                        outcome.rate_sample.delivery_rate_bps > 0
+                            && !outcome.rate_sample.is_app_limited,
+                    )
+                } else {
+                    let sp = std::mem::take(tx_src_pkts);
+                    let sb = std::mem::take(tx_src_bytes);
+                    optimizer.on_traffic_sample(
+                        now,
+                        sp,
+                        sb,
+                        outcome.rate_sample.delivery_rate_bps > 0
+                            && !outcome.rate_sample.is_app_limited,
+                    )
+                };
 
                 let acked_useful = outcome.physical_acked_bytes + outcome.fec_recovered_bytes;
                 optimizer.on_startup_ack(
@@ -471,6 +495,7 @@ impl ConnDriver {
                         f64::from(sender_p95)
                     };
 
+                    optimizer.set_interval_app_limited(!*interval_has_non_app_limited);
                     let decision = optimizer.on_observation(UtilityObservation {
                         rtt_us: rtt_us as f64,
                         d_avg_us: d_avg,
@@ -531,8 +556,13 @@ impl ConnDriver {
                     ));
                 }
 
+                if apply_decision.is_none() && plan_changed {
+                    apply_decision = Some(optimizer.decision());
+                }
                 if let Some(decision) = apply_decision {
-                    let target_k = if decision.l_burst >= 2.8 && decision.p_hat >= 0.08 {
+                    let target_k = if decision.fec_block > 0 {
+                        decision.fec_block.min(*fec_max_window)
+                    } else if decision.l_burst >= 2.8 && decision.p_hat >= 0.08 {
                         (*fec_max_window).clamp(16, 32)
                     } else {
                         (*fec_max_window).clamp(8, 16)

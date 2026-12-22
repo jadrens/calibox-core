@@ -1,7 +1,10 @@
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::clock::Instant;
 
 use crate::arq::SentPacket;
+use crate::config::FecPolicy;
 use crate::wire::{
     FLAG_ACK_ELICITING, FLAG_FEC_REPAIR, FLAG_SPIN, Frame, seal_short_packet_into,
 };
@@ -74,6 +77,7 @@ impl ConnDriver {
         &mut self,
         mut packet: SentPacket,
         has_data_frame: bool,
+        has_new_data: bool,
         pacing_bps: u64,
     ) {
         let wire_len = packet.bytes;
@@ -120,6 +124,9 @@ impl ConnDriver {
                 rtt_window_active,
                 rtt_window_start,
                 optimizer,
+                tx_src_pkts,
+                tx_src_bytes,
+                selective_fec_budget_bytes,
                 ..
             } => {
                 if has_data_frame {
@@ -128,6 +135,13 @@ impl ConnDriver {
                 if !*rtt_window_active && ack_eliciting {
                     *rtt_window_active = true;
                     *rtt_window_start = sent_at;
+                }
+                if has_new_data {
+                    *tx_src_pkts = tx_src_pkts.saturating_add(1);
+                    *tx_src_bytes = tx_src_bytes.saturating_add(wire_len as u64);
+                    *selective_fec_budget_bytes = (*selective_fec_budget_bytes
+                        + (wire_len as i64 * 3) / 100)
+                        .min(6_000);
                 }
             }
         }
@@ -225,7 +239,7 @@ impl ConnDriver {
                     self.requeue_unsent(packet.frames);
                     break;
                 }
-                self.record_sent(packet, true, pacing_bps);
+                self.record_sent(packet, true, true, pacing_bps);
                 offset = end;
                 sent += 1;
             }
@@ -279,6 +293,7 @@ impl ConnDriver {
             self.tx_plain_buf.clear();
             let mut ack_eliciting = false;
             let mut has_data_frame = false;
+            let mut has_new_data = false;
 
             // 1) Control frames (always allowed immediately regardless of cwnd or pacer)
             while let Some(f) = self.ctrl_queue.front() {
@@ -353,6 +368,7 @@ impl ConnDriver {
                         let dg = self.datagram_queue.pop_front().unwrap();
                         ack_eliciting = true;
                         has_data_frame = true;
+                        has_new_data = true;
                         let df = Frame::Datagram { data: dg };
                         df.encode(&mut self.tx_plain_buf);
                         frames.push(df);
@@ -365,8 +381,14 @@ impl ConnDriver {
                     {
                         ack_eliciting = true;
                         has_data_frame = true;
+                        has_new_data = true;
                         sf.encode(&mut self.tx_plain_buf);
                         frames.push(sf);
+                        if self.tx_plain_buf.len() * 2 < budget
+                            && let ModeController::Fec { optimizer, .. } = &mut self.ctrl
+                        {
+                            optimizer.on_short_data_packet();
+                        }
                     }
                 }
             } else if (allow_retx && !self.retransmit_queue.is_empty())
@@ -436,15 +458,43 @@ impl ConnDriver {
                 self.requeue_unsent(packet.frames);
                 break;
             }
-            self.record_sent(packet, has_data_frame, pacing_bps);
+            self.record_sent(packet, has_data_frame, has_new_data, pacing_bps);
 
-            let repairs = if let ModeController::Fec { fec_enc, .. } = &mut self.ctrl
+            let mut repairs = if let ModeController::Fec { fec_enc, .. } = &mut self.ctrl
                 && (ack_eliciting || fec_enc.window_len() > 0)
             {
                 fec_enc.on_source_packet(pn, &self.tx_plain_buf)
             } else {
                 Vec::new()
             };
+            // Selective single-packet FEC for short/interactive new data packets when bulk
+            // traffic on the same connection is running ARQ-only.
+            if has_new_data
+                && self.tx_plain_buf.len() * 2 < budget
+                && let ModeController::Fec {
+                    fec_enc,
+                    fec_policy,
+                    last_redundancy_bps,
+                    optimizer,
+                    selective_fec_budget_bytes,
+                    ..
+                } = &mut self.ctrl
+                && *fec_policy == FecPolicy::Auto
+                && *last_redundancy_bps == 0
+            {
+                let n_sel = optimizer.selective_short_fec_repairs();
+                for _ in 0..n_sel {
+                    if *selective_fec_budget_bytes >= wire_len as i64
+                        && let Some(rep) =
+                            fec_enc.emit_single_packet_repair(pn, &self.tx_plain_buf)
+                    {
+                        *selective_fec_budget_bytes -= wire_len as i64;
+                        repairs.push(rep);
+                    } else {
+                        break;
+                    }
+                }
+            }
 
             for rep in repairs {
                 let r_pacing = self.ctrl.pacing_rate_bps();

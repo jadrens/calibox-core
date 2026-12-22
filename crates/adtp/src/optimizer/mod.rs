@@ -12,7 +12,10 @@
 //!   `dial = -100`, redundancy converges to `0%` and ramps up immediately upon real loss or burst.
 
 mod cache;
+#[doc(hidden)]
+pub mod lab_oracle;
 mod model;
+mod recovery;
 mod spsa;
 mod startup;
 #[cfg(test)]
@@ -21,7 +24,9 @@ mod tests;
 use std::collections::VecDeque;
 
 use crate::cc::InitialTrain;
-use crate::config::{Startup, StartupOverrides};
+use crate::clock::Instant;
+use crate::config::{RecoveryPolicy, Startup, StartupOverrides};
+use crate::recovery_model::{PriceBandit, RecoveryPlan};
 
 pub use cache::{
     DEFAULT_PATH_CACHE_CAPACITY, DEFAULT_PATH_CACHE_TTL_SECS, PathProfile, PathProfileCache,
@@ -45,6 +50,8 @@ pub(super) enum OptPhase {
 /// 2D Joint Utility Optimizer driving ADTP FEC Mode (`cid & 1 == 0`).
 #[derive(Clone, Debug)]
 pub struct UtilityOptimizer {
+    #[doc(hidden)]
+    pub lab_is_client: bool,
     pub(super) dial: i8,
     pub(super) mss: usize,
     pub(super) window_k: u8,
@@ -92,6 +99,33 @@ pub struct UtilityOptimizer {
     /// Self-learned ACK-clocked exponential growth factor during ColdStart (`+1.75` -> `2.75x/RTT`).
     pub(super) startup_growth_gain: f64,
     pub(super) sustained_q_rtts: u8,
+    /// Standing delay above `d0` that did not respond to a full drain episode (path jitter /
+    /// cross-traffic offset, not our own queue). Subtracted from the queue estimate.
+    pub(super) exo_delay_us: f64,
+    pub(super) drain_rtts: u8,
+    pub(super) drain_budget_us: f64,
+    pub(super) drain_sent_bps: f64,
+    pub(super) drain_rate_bps: f64,
+    pub(super) drain_min_excess_us: f64,
+    /// Redundancy decision rule and its inputs (see `recovery_model`).
+    pub(super) recovery: RecoveryPolicy,
+    pub(super) overhead_price: f64,
+    pub(super) exo_filter: bool,
+    pub(super) app_limited_ema: f64,
+    pub(super) traffic_start: Option<Instant>,
+    pub(super) traffic_pkts: u64,
+    pub(super) short_pkts: u32,
+    pub(super) thin_ema: f64,
+    /// Seconds the sender has been continuously backlogged.
+    pub(super) busy_secs: f64,
+    pub(super) traffic_bytes: u64,
+    pub(super) src_byte_rate: f64,
+    pub(super) traffic_path_limited: bool,
+    pub(super) src_pkt_rate: f64,
+    pub(super) last_unqueued: bool,
+    pub(super) last_feats: Option<[f32; 12]>,
+    pub(super) plan: RecoveryPlan,
+    pub(super) bandit: PriceBandit,
     last_goodput_bps: f64,
     pub(super) last_utility: f64,
     pub(super) last_high_jitter: bool,
@@ -144,12 +178,15 @@ pub struct UtilityOptimizer {
     pub(super) spsa_grad_x_ema: f64,
     pub(super) spsa_grad_y_ema: f64,
     pub(super) spsa_rng: u64,
+    pub(super) interval_app_limited: bool,
+    pub(super) clean_pkts: u64,
 }
 
 impl UtilityOptimizer {
     pub fn new(dial: i8, mss: usize, window_k: u8) -> Self {
         let dial = dial.clamp(-100, 100);
         Self {
+            lab_is_client: false,
             dial,
             mss: mss.max(512),
             window_k: window_k.clamp(4, 64),
@@ -187,6 +224,29 @@ impl UtilityOptimizer {
             startup_cwnd_bytes: 0.0,
             startup_growth_gain: Startup::Normal.growth_quarters() as f64 / 4.0,
             sustained_q_rtts: 0,
+            exo_delay_us: 0.0,
+            drain_rtts: 0,
+            drain_budget_us: 0.0,
+            drain_sent_bps: 0.0,
+            drain_rate_bps: 0.0,
+            drain_min_excess_us: f64::MAX,
+            recovery: RecoveryPolicy::default(),
+            overhead_price: 0.25,
+            exo_filter: true,
+            app_limited_ema: 1.0,
+            traffic_start: None,
+            traffic_pkts: 0,
+            short_pkts: 0,
+            thin_ema: 0.0,
+            busy_secs: 0.0,
+            traffic_bytes: 0,
+            src_byte_rate: 0.0,
+            traffic_path_limited: false,
+            src_pkt_rate: 0.0,
+            last_unqueued: true,
+            last_feats: None,
+            plan: RecoveryPlan::ARQ_ONLY,
+            bandit: PriceBandit::new(),
             last_goodput_bps: 0.0,
             last_utility: 0.0,
             last_high_jitter: false,
@@ -227,6 +287,8 @@ impl UtilityOptimizer {
             spsa_grad_x_ema: 0.0,
             spsa_grad_y_ema: 0.0,
             spsa_rng: 0x9E37_79B9_7F4A_7C15,
+            interval_app_limited: false,
+            clean_pkts: 0,
         }
     }
 
@@ -375,8 +437,17 @@ impl UtilityOptimizer {
 
     /// Feed a new RTT / `FEC_ACK` observation and run the 3-timescale update.
     pub fn on_observation(&mut self, obs: UtilityObservation) -> OptimizerDecision {
+        self.last_feats = None;
+        let _ = self.observe(obs);
+        self.refresh_plan();
+        self.decision()
+    }
+
+    fn observe(&mut self, obs: UtilityObservation) -> OptimizerDecision {
+        let v2 = self.recovery != RecoveryPolicy::Legacy;
+        let raw_app_lim = v2 && self.interval_app_limited;
+        self.interval_app_limited = false;
         self.record_rtt_sample(obs.rtt_us);
-        self.rtt_count = self.rtt_count.saturating_add(1);
 
         // Update delay observables (prefer receiver-measured d_avg/d_p95 when non-zero)
         let (win_avg, win_p50, win_p95) = self.window_delay_stats();
@@ -410,7 +481,9 @@ impl UtilityOptimizer {
         // standing-RTT shift (distinguishes zero-mean Wi-Fi jitter / isolated spikes from a
         // 2-RTT step increase in standing bufferbloat).
         let standing_rtt_us = self.recent_median_rtt_us();
-        let recent_shift_us = (standing_rtt_us - self.d0_us).max(win_p50 - self.d0_us);
+        let recent_shift_us =
+            (standing_rtt_us - self.d0_us).max(win_p50 - self.d0_us)
+                - if self.exo_filter { self.exo_delay_us } else { 0.0 };
         let jitter_thresh = (5_000.0_f64).max(0.15 * self.d0_us);
         let is_high_jitter = !is_ultra_low_rtt
             && self.jitter_spread_ema_us > jitter_thresh
@@ -426,15 +499,26 @@ impl UtilityOptimizer {
         // Outlier-resistant standing queuing delay: use 3-point recent median (`med3`) and
         // sliding-window `p50` instead of raw single-sample `obs.rtt_us` so an isolated 400ms
         // Wi-Fi/cellular spike never triggers false congestion backoff or bandwidth collapse.
-        let standing_q_us = (standing_rtt_us - self.d0_us - adaptive_deadband_us).max(0.0);
-        let p50_q_us = (win_p50 - self.d0_us - adaptive_deadband_us).max(0.0);
+        let raw_excess_us = (standing_rtt_us - self.d0_us).max(0.0);
+        if v2 && self.exo_filter {
+            self.exo_delay_us = (self.exo_delay_us * 0.96).min(self.jitter_spread_ema_us * 0.75);
+        }
+        if raw_excess_us < self.exo_delay_us {
+            // The exogenous offset can only shrink as fast as the path shows it did.
+            self.exo_delay_us = 0.95 * self.exo_delay_us + 0.05 * raw_excess_us;
+        }
+        let exo_us = if self.exo_filter { self.exo_delay_us } else { 0.0 };
+        let standing_q_us =
+            (standing_rtt_us - self.d0_us - exo_us - adaptive_deadband_us).max(0.0);
+        let p50_q_us = (win_p50 - self.d0_us - exo_us - adaptive_deadband_us).max(0.0);
         let eff_q_us = standing_q_us.max(p50_q_us);
         // Sub-queue tolerance (4 ms or 8% of D0): absorbs userspace pacing / delayed-ACK jitter
         // so clean, unqueued links still run ProbeBW and never decay bw_est_bps while self-limited.
         let unqueued = eff_q_us < (4_000.0_f64).max(0.08 * self.d0_us);
+        self.last_unqueued = unqueued;
 
         // Update bottleneck capacity (`bw_est_bps`) & `G_max` estimators using a BBRv3-grade
-        // 12-RTT sliding max-filter + non-congestive random loss compensation (<= 11%).
+        // 12-RTT sliding max-filter + safe non-congestive random loss compensation.
         let prev_bw = self.bw_est_bps;
         let total_pkts_pre = obs.phys_received + obs.phys_lost;
         let loss_pre = if total_pkts_pre > 0 {
@@ -443,10 +527,33 @@ impl UtilityOptimizer {
             0.0
         };
         let raw_rate_sample = obs.delivery_rate_bps.max(obs.goodput_bps);
-        // Compensate non-congestive random WAN loss (full compensation <= 10%, smooth linear
-        // taper across 10%..18%) when queueing delay is low so random drops do not underestimate
-        // bottleneck capacity or suffer an abrupt discontinuity cliff at 12%.
-        let rate_sample = if unqueued && loss_pre > 0.0 && loss_pre < 0.18 {
+        let is_app_lim = raw_app_lim && eff_q_us < 4_000.0 && loss_pre < 0.08;
+        if !v2
+            || self.is_ultra_low_rtt()
+            || self.phase != OptPhase::ColdStart
+            || !is_app_lim
+            || self.rtt_count == 0
+        {
+            self.rtt_count = self.rtt_count.saturating_add(1);
+        }
+        let raw_standing_q_us = raw_excess_us;
+        let truly_unqueued_for_comp = raw_standing_q_us < 4_000.0
+            && !is_high_jitter
+            && self.p_slow.max(self.p_base) >= 0.04;
+        // Compensate non-congestive random WAN loss when queueing delay is genuinely absent.
+        // High-loss compensation (> 18%) is gated on raw (unfiltered) standing queue, no policer
+        // history, and smoothed baseline loss so drop-tail congestion bursts can never amplify bw_est.
+        let rate_sample = if v2
+            && truly_unqueued_for_comp
+            && self.policer_cooldown == 0
+            && self.w_max_ratio.is_none()
+            && loss_pre > 0.0
+            && loss_pre < 0.60
+        {
+            let max_comp = (self.p_slow.max(self.p_base) * 1.35 + 0.06).min(0.50);
+            let comp = loss_pre.min(max_comp);
+            raw_rate_sample / (1.0 - comp)
+        } else if unqueued && loss_pre > 0.0 && loss_pre < 0.18 {
             let comp = if loss_pre <= 0.10 {
                 loss_pre
             } else {
@@ -478,7 +585,18 @@ impl UtilityOptimizer {
         }
         let rate_growing = !self.has_bw_sample || rate_sample > prev_bw * 1.05;
         if rate_sample > 1000.0 {
-            if !self.has_bw_sample {
+            if is_app_lim && !is_ultra_low_rtt {
+                // App-limited WAN burst: never shrink or lock `bw_est_bps` below true capacity.
+                if self.has_bw_sample {
+                    if rate_sample > self.bw_est_bps {
+                        self.push_bw_sample(rate_sample);
+                        self.g_max_bps = self.g_max_bps.max(rate_sample);
+                    }
+                } else if rate_sample > self.bw_est_bps {
+                    self.bw_est_bps = rate_sample;
+                    self.g_max_bps = self.g_max_bps.max(rate_sample);
+                }
+            } else if !self.has_bw_sample {
                 self.bw_window = [0.0; 12];
                 self.push_bw_sample(rate_sample);
                 self.g_max_bps = rate_sample;
@@ -492,23 +610,42 @@ impl UtilityOptimizer {
                     && !self.probing_bw
                     && (self.x >= 0.90 || !unqueued)
                 {
-                    // Rapid downward adaptation on sustained bottleneck collapse (e.g. 50M -> 10M
-                    // handover where delivered rate stays far below estimated BW for >= 3 RTTs).
-                    // Single/double-RTT Wi-Fi stalls do NOT collapse bw_est_bps.
-                    if raw_rate_sample < self.bw_est_bps * 0.65
-                        && (loss_pre > 0.08 || eff_q_us > 5_000.0)
-                    {
+                    let drop_cond = if v2 {
+                        !is_high_jitter
+                            && raw_rate_sample < self.bw_est_bps * 0.65
+                            && (loss_pre > 0.08 || eff_q_us > 10_000.0)
+                    } else {
+                        raw_rate_sample < self.bw_est_bps * 0.65
+                            && (loss_pre > 0.08 || eff_q_us > 5_000.0)
+                    };
+                    if drop_cond {
                         self.low_bw_rtts = self.low_bw_rtts.saturating_add(1);
-                        if self.low_bw_rtts >= 3 {
+                        let trigger = if v2 {
+                            self.low_bw_rtts >= 2
+                                || (self.low_bw_rtts >= 1
+                                    && eff_q_us > 25_000.0
+                                    && raw_rate_sample < self.bw_est_bps * 0.50)
+                        } else {
+                            self.low_bw_rtts >= 3
+                        };
+                        if trigger {
                             let bw_floor = (self.g_max_bps * 0.18).max(128.0 * 1024.0);
-                            let lowered =
-                                (0.70 * self.bw_est_bps + 0.30 * raw_rate_sample).max(bw_floor);
+                            let w = if v2 { 0.60 } else { 0.30 };
+                            let lowered = ((1.0 - w) * self.bw_est_bps + w * raw_rate_sample)
+                                .max(bw_floor);
                             self.clamp_bw_window(lowered);
                         }
                     } else {
                         self.low_bw_rtts = 0;
-                        if self.x >= 0.98 || !unqueued {
-                            // Push into 12-RTT sliding max-filter (no per-RTT 0.96x erosion!)
+                        let in_deep_backoff = (self.exo_filter || v2) && self.x < 0.92;
+                        if self.x >= 0.98
+                            || (!unqueued
+                                && (!in_deep_backoff
+                                    || raw_rate_sample < 0.94 * self.x * self.bw_est_bps))
+                        {
+                            // Push into 12-RTT sliding max-filter (no per-RTT 0.96x erosion!).
+                            // Below x = 0.98 a sample only counts when the path delivered less
+                            // than we paced; otherwise it measures our own pacing, not capacity.
                             self.push_bw_sample(rate_sample);
                         }
                     }
@@ -580,17 +717,35 @@ impl UtilityOptimizer {
 
         if obs.phys_lost == 0 && obs.rank_deficit == 0 {
             self.clean_rtts = self.clean_rtts.saturating_add(1);
-            self.p_fast *= 0.40;
-            self.p_slow *= if self.clean_rtts >= 2 { 0.62 } else { 0.78 };
-            self.p_base *= if self.clean_rtts >= 2 { 0.55 } else { 0.75 };
-            if self.clean_rtts >= 2 && self.p_fast < 0.0005 && self.p_slow < 0.001 {
-                self.p_fast = 0.0;
-                self.p_slow = 0.0;
-                self.p_base = 0.0;
-                self.l_burst = 1.0;
+            if v2 {
+                self.clean_pkts = self.clean_pkts.saturating_add(total_pkts);
+                let w = (total_pkts as f64 / (total_pkts as f64 + 40.0)).clamp(0.05, 0.85);
+                self.p_fast *= 1.0 - 0.60 * w;
+                self.p_slow *= 1.0 - (if self.clean_rtts >= 2 { 0.38 } else { 0.22 }) * w;
+                self.p_base *= 1.0 - (if self.clean_rtts >= 2 { 0.45 } else { 0.25 }) * w;
+                if ((self.clean_rtts >= 2 && self.clean_pkts >= 150) || self.clean_rtts >= 6)
+                    && self.p_fast < 0.0005
+                    && self.p_slow < 0.001
+                {
+                    self.p_fast = 0.0;
+                    self.p_slow = 0.0;
+                    self.p_base = 0.0;
+                    self.l_burst = 1.0;
+                }
+            } else {
+                self.p_fast *= 0.40;
+                self.p_slow *= if self.clean_rtts >= 2 { 0.62 } else { 0.78 };
+                self.p_base *= if self.clean_rtts >= 2 { 0.55 } else { 0.75 };
+                if self.clean_rtts >= 2 && self.p_fast < 0.0005 && self.p_slow < 0.001 {
+                    self.p_fast = 0.0;
+                    self.p_slow = 0.0;
+                    self.p_base = 0.0;
+                    self.l_burst = 1.0;
+                }
             }
         } else {
             self.clean_rtts = 0;
+            self.clean_pkts = 0;
             // Skip updating wireless loss estimators during the first 2 RTTs of RACK drain
             // immediately following a shallow-policer cliff (`policer_cooldown >= 5`).
             if !policer_cliff && self.policer_cooldown < 5 {
@@ -780,9 +935,9 @@ impl UtilityOptimizer {
         // 1) COLD START + FAST LOOP (every RTT)
         if self.phase == OptPhase::ColdStart {
             let rate_grew = rate_sample > self.last_goodput_bps * 1.08;
-            if !rate_grew && self.rtt_count >= 3 {
+            if !is_app_lim && !rate_grew && self.rtt_count >= 3 {
                 self.cold_start_plateau = self.cold_start_plateau.saturating_add(1);
-            } else {
+            } else if rate_grew {
                 self.cold_start_plateau = 0;
             }
             self.last_goodput_bps = self.last_goodput_bps.max(rate_sample);
@@ -816,7 +971,7 @@ impl UtilityOptimizer {
 
             let resume_plateau = self.resume_pacing_limit.is_some()
                 && (instant_loss > 0.0 || !unqueued || (self.rtt_count >= 3 && !rate_growing));
-            let max_rounds = self
+            let base_rounds = self
                 .overrides
                 .fec_max_rounds
                 .unwrap_or(if self.startup == Startup::Conservative {
@@ -824,11 +979,21 @@ impl UtilityOptimizer {
                 } else {
                     10
                 });
+            let cs_rtt_cap = if self.overrides.fec_max_rounds.is_none()
+                && v2
+                && rate_grew
+                && standing_q_us < 2_000.0
+                && instant_loss < 0.05
+            {
+                (f64::from(base_rounds) * (self.d0_us / 120_000.0).ceil().clamp(1.0, 3.0)) as u64
+            } else {
+                u64::from(base_rounds)
+            };
             if resume_plateau
                 || queue_exit
                 || loss_exit
-                || self.cold_start_plateau >= plateau_limit
-                || self.rtt_count >= u64::from(max_rounds)
+                || (!is_app_lim
+                    && (self.cold_start_plateau >= plateau_limit || self.rtt_count >= cs_rtt_cap))
             {
                 if loss_exit && rate_sample > 1000.0 {
                     self.clamp_bw_window(rate_sample.max(prev_bw * 0.94));
@@ -902,6 +1067,37 @@ impl UtilityOptimizer {
             self.sustained_q_rtts >= 1
         };
         let guardrail_triggered = delay_backoff || sudden_severe_queue || congestive_loss_surge;
+
+        // Drain test (controllability of the standing delay): a queue we built must shrink by
+        // `(1 - x) * d0` per RTT while we send below the bottleneck rate and the path delivers
+        // what we send. If a whole drain budget was spent and the excess is still there, the
+        // excess is exogenous (jitter floor / cross traffic) and backing off cannot remove it.
+        if self.exo_filter
+            && (!v2 || self.jitter_spread_ema_us > 8_000.0)
+            && delay_backoff
+            && !congestive_loss_surge
+            && cur_x < 0.95
+        {
+            self.drain_rtts = self.drain_rtts.saturating_add(1);
+            self.drain_budget_us += (1.0 - cur_x) * self.d0_us;
+            self.drain_sent_bps += cur_x * prev_bw;
+            self.drain_rate_bps += raw_rate_sample;
+            self.drain_min_excess_us = self.drain_min_excess_us.min(raw_excess_us);
+            let delivered_ok = self.drain_rate_bps >= 0.90 * self.drain_sent_bps;
+            if self.drain_rtts >= 3
+                && delivered_ok
+                && self.drain_budget_us >= 1.5 * raw_excess_us.max(self.drain_min_excess_us)
+            {
+                self.exo_delay_us = self.exo_delay_us.max(self.drain_min_excess_us);
+                self.reset_drain_test();
+                self.sustained_q_rtts = 0;
+                self.x = self.x.max(1.0);
+                self.probe_bw_cooldown = 0;
+                return self.decision();
+            }
+        } else if !guardrail_triggered {
+            self.reset_drain_test();
+        }
 
         if guardrail_triggered {
             let backoff = if standing_q_us > q_thresh_us * 1.8 {
