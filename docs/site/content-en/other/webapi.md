@@ -70,6 +70,12 @@ Errors map to the following HTTP status codes:
 | `GET`/`POST`/`PATCH`/`DELETE` | `/route/slots`, `/route/rules`, `/route/rules/{id}` | Dynamic rules (`route.db`) |
 | `GET` / `POST` / `PUT` / `PATCH` / `DELETE` | `/mitm/*`, `/capture/*`, `/ui/*` | MITM CA/hosts/rules, capture stream/history, static UI |
 
+## Allow LAN
+
+`allow-lan` (`bool`) in `PATCH /configs` moves `http`, `https`, `socks5` and `mixed` inbounds between loopback and all interfaces, keeping the port. Turning it on leaves an inbound already bound to a specific LAN address alone. `tproxy` and server inbounds such as VLESS are not affected. The change rebuilds the listeners and drops existing connections. `GET /configs` omits `allow-lan` when there is no such inbound.
+
+Once it is on, any device that can reach the port can use the proxy. On a public host, set `users` on the inbound or restrict sources with a firewall first.
+
 ## SQLite Files (`data-dir`)
 
 | File | Purpose |

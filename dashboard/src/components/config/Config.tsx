@@ -6,6 +6,7 @@ import {
   MdCheck,
   MdContentCopy,
   MdDashboard,
+  MdLan,
   MdOutlineDns,
   MdOutlineLanguage,
   MdOutlineMemory,
@@ -467,7 +468,7 @@ export default function Config({ dispatch, configs, apiConfig, theme, accent, la
 
   const showGeneral = cardVisible(
     'core',
-    `general mode rule global direct find-process-mode log-level tun sniffing sniffer unified-delay stats stat.db 常规 路由模式 进程 日志 嗅探 统一延迟 流量统计 ${t('general')}`,
+    `general mode rule global direct find-process-mode log-level tun allow-lan lan 局域网 sniffing sniffer unified-delay stats stat.db 常规 路由模式 进程 日志 嗅探 统一延迟 流量统计 ${t('general')}`,
   );
   const showPersistence = cardVisible(
     'core',
@@ -766,6 +767,18 @@ export default function Config({ dispatch, configs, apiConfig, theme, accent, la
                 onResetOverride={(k) => void handleResetOverride(k)}
                 onChange={handleToggleTun}
               />
+              {configState['allow-lan'] !== undefined ? (
+                <ToggleItem
+                  icon={<MdLan size={18} aria-hidden />}
+                  label={t('allow_lan')}
+                  name="allow-lan"
+                  checked={configState['allow-lan']}
+                  overrideKey="allow-lan"
+                  overriddenMap={overriddenMap}
+                  onResetOverride={(k) => void handleResetOverride(k)}
+                  onChange={(value) => handlePatchConfig({ name: 'allow-lan', value })}
+                />
+              ) : null}
               <ToggleItem
                 icon={<MdTravelExplore size={18} aria-hidden />}
                 label={t('tls_sniffing')}
@@ -1061,7 +1074,6 @@ export default function Config({ dispatch, configs, apiConfig, theme, accent, la
               {activePorts.map((f) => (
                 <InfoItem key={f.key} label={f.label} value={configState[f.key]} />
               ))}
-              <InfoItem label={t('allow_lan')} value={configState['allow-lan']} />
               <InfoItem label={t('bind_address')} value={configState['bind-address']} />
               <InfoItem label={t('interface_name')} value={configState['interface-name']} />
               {tun ? (

@@ -1464,3 +1464,49 @@ route: ['MATCH,DIRECT']
         );
     }
 }
+
+#[test]
+fn allow_lan_moves_only_local_proxy_inbounds() {
+    let mut cfg = Config::parse_unvalidated(
+        std::path::Path::new("config.yaml"),
+        r#"
+inbounds:
+  - { name: v4, type: mixed, listen: "127.0.0.1:1001" }
+  - { name: v6, type: socks5, listen: "[::1]:1002" }
+  - { name: lan, type: http, listen: "192.0.2.1:1003" }
+  - { name: redirect, type: tproxy, listen: "127.0.0.1:1004" }
+  - { name: server, type: vless, listen: "0.0.0.0:1005" }
+route: ['MATCH,DIRECT']
+"#,
+    )
+    .unwrap();
+    let listens = |cfg: &Config| -> Vec<String> {
+        cfg.inbounds.iter().map(|i| i.listen.to_string()).collect()
+    };
+    assert_eq!(cfg.allow_lan(), Some(true));
+    cfg.set_allow_lan(true);
+    assert_eq!(
+        listens(&cfg),
+        [
+            "0.0.0.0:1001",
+            "[::]:1002",
+            "192.0.2.1:1003",
+            "127.0.0.1:1004",
+            "0.0.0.0:1005"
+        ]
+    );
+    cfg.set_allow_lan(false);
+    assert_eq!(cfg.allow_lan(), Some(false));
+    assert_eq!(
+        listens(&cfg),
+        [
+            "127.0.0.1:1001",
+            "[::1]:1002",
+            "127.0.0.1:1003",
+            "127.0.0.1:1004",
+            "0.0.0.0:1005"
+        ]
+    );
+    cfg.inbounds.retain(|i| i.node.name == "server");
+    assert_eq!(cfg.allow_lan(), None);
+}

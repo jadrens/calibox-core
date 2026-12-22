@@ -142,6 +142,7 @@ const OVERRIDE_KEY_I18N: Record<string, string> = {
   'find-process-mode': 'find_process_mode',
   sniffing: 'tls_sniffing',
   'unified-delay': 'unified_delay',
+  'allow-lan': 'allow_lan',
   'stats.persist': 'stats_persist',
   'stats.connections': 'stats_connections',
   'stats.apps': 'stats_apps',

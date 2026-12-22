@@ -168,6 +168,7 @@ export function useConfigPage({
         case 'find-process-mode':
         case 'sniffing':
         case 'unified-delay':
+        case 'allow-lan':
           setConfigState(name, value);
           void Promise.resolve(dispatch(updateConfigs(apiConfig, { [name]: value }))).then(() =>
             refreshOverrides(),

@@ -648,7 +648,7 @@ pub(crate) fn is_valid_override_key(key: &str) -> bool {
 }
 
 pub(crate) fn override_key_needs_generation_reload(key: &str) -> bool {
-    matches!(key, "tun-enable" | "tun.enable" | "tun" | "tun-patch" | "dns" | "dns-patch")
+    matches!(key, "allow-lan" | "tun-enable" | "tun.enable" | "tun" | "tun-patch" | "dns" | "dns-patch")
         || key.starts_with("tun.")
         || key.starts_with("dns.")
 }
@@ -661,6 +661,7 @@ pub(crate) struct SavedRuntimeConfig {
     pub(crate) find_process_mode: Option<ProcessMode>,
     pub(crate) sniffing: Option<bool>,
     pub(crate) unified_delay: Option<bool>,
+    pub(crate) allow_lan: Option<bool>,
     pub(crate) tun_enable: Option<bool>,
     pub(crate) stats_persist: Option<bool>,
     pub(crate) stats_users: Option<bool>,
@@ -677,6 +678,7 @@ impl SavedRuntimeConfig {
             || self.find_process_mode.is_some()
             || self.sniffing.is_some()
             || self.unified_delay.is_some()
+            || self.allow_lan.is_some()
             || self.tun_enable.is_some()
             || self.stats_persist.is_some()
             || self.stats_users.is_some()
@@ -704,6 +706,9 @@ impl SavedRuntimeConfig {
         }
         if let Some(v) = newer.unified_delay {
             self.unified_delay = Some(v);
+        }
+        if let Some(v) = newer.allow_lan {
+            self.allow_lan = Some(v);
         }
         if let Some(v) = newer.tun_enable {
             self.tun_enable = Some(v);
@@ -753,6 +758,7 @@ impl SavedRuntimeConfig {
             "find-process-mode" => self.find_process_mode.take().is_some(),
             "sniffing" => self.sniffing.take().is_some(),
             "unified-delay" => self.unified_delay.take().is_some(),
+            "allow-lan" => self.allow_lan.take().is_some(),
             "tun-enable" | "tun.enable" => self.tun_enable.take().is_some(),
             "stats-persist" | "stats.persist" => self.stats_persist.take().is_some(),
             "stats-users" | "stats.users" => self.stats_users.take().is_some(),
@@ -907,6 +913,11 @@ impl RuntimeConfigStore {
                     "false" => out.unified_delay = Some(false),
                     _ => tracing::warn!(value, "ignoring invalid persisted unified-delay"),
                 },
+                "allow-lan" => match value.as_str() {
+                    "true" => out.allow_lan = Some(true),
+                    "false" => out.allow_lan = Some(false),
+                    _ => tracing::warn!(value, "ignoring invalid persisted allow-lan"),
+                },
                 "tun-enable" => match value.as_str() {
                     "true" => out.tun_enable = Some(true),
                     "false" => out.tun_enable = Some(false),
@@ -992,6 +1003,12 @@ impl RuntimeConfigStore {
             tx.execute(
                 "INSERT OR REPLACE INTO runtime_config (key, value, updated_at) VALUES (?1, ?2, ?3)",
                 params!["unified-delay", if unified { "true" } else { "false" }, ts],
+            )?;
+        }
+        if let Some(allow_lan) = updates.allow_lan {
+            tx.execute(
+                "INSERT OR REPLACE INTO runtime_config (key, value, updated_at) VALUES (?1, ?2, ?3)",
+                params!["allow-lan", if allow_lan { "true" } else { "false" }, ts],
             )?;
         }
         if let Some(tun_enable) = updates.tun_enable {
@@ -1115,6 +1132,16 @@ impl RuntimeConfigStore {
                         ));
                     }
                 }
+                "allow-lan" => {
+                    if matches!(value.as_str(), "true" | "false") {
+                        out.push(RuntimeOverrideEntry::new(
+                            "allow-lan",
+                            "general",
+                            serde_json::json!(value == "true"),
+                            updated_at,
+                        ));
+                    }
+                }
                 "tun-enable" => {
                     if matches!(value.as_str(), "true" | "false") {
                         out.push(RuntimeOverrideEntry::new(
@@ -1200,6 +1227,7 @@ impl RuntimeConfigStore {
             "find-process-mode" => Some("find-process-mode"),
             "sniffing" => Some("sniffing"),
             "unified-delay" => Some("unified-delay"),
+            "allow-lan" => Some("allow-lan"),
             "tun-enable" | "tun.enable" => Some("tun-enable"),
             "stats-persist" | "stats.persist" => Some("stats-persist"),
             "stats-users" | "stats.users" => Some("stats-users"),
@@ -1676,6 +1704,7 @@ mod tests {
             find_process_mode: Some(ProcessMode::Always),
             sniffing: Some(false),
             unified_delay: Some(true),
+            allow_lan: Some(true),
             tun_enable: Some(false),
             stats_persist: Some(true),
             stats_users: Some(false),
@@ -1693,6 +1722,7 @@ mod tests {
                 find_process_mode: Some(ProcessMode::Always),
                 sniffing: Some(false),
                 unified_delay: Some(true),
+                allow_lan: Some(true),
                 tun_enable: Some(false),
                 stats_persist: Some(true),
                 stats_users: Some(false),
@@ -1720,6 +1750,7 @@ mod tests {
                 find_process_mode: Some(ProcessMode::Always),
                 sniffing: Some(false),
                 unified_delay: Some(true),
+                allow_lan: Some(true),
                 tun_enable: Some(false),
                 stats_persist: Some(true),
                 stats_users: Some(false),
