@@ -109,6 +109,14 @@ cargo build --release --locked
 
 产物在 `target/release/calibox-core`。
 
+本地反复调试优化版时用 `release-fast`，它关闭 LTO 并启用增量编译，改动后重编快得多。二进制略大，性能未做对比，发布和跑基准仍用 `--release`。
+
+```sh
+cargo build --profile release-fast --locked
+```
+
+产物在 `target/release-fast/calibox-core`。
+
 静态 musl 和 Android arm64 的交叉编译方法见 [架构与构建](docs/zh/other/architecture.md)。
 
 测试和检查：
