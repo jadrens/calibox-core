@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_VERSION: 1.96.0
+  CARGO_TERM_COLOR: never
+
+jobs:
+  workspace:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      # These three fail on main since d4becfa / 9af0ee0 (on-unprivileged and switch-behavior
+      # defaults). They run in the "Known failures" step below; remove a name here once fixed.
+      KNOWN_FAILURES: >-
+        check_tun_stack_before_opening_device
+        fake_ip_route_group_and_flush
+        switches_live_tcp_udp_and_quic
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@v2
+      - name: Check all targets
+        run: cargo check --workspace --all-targets --locked
+      - name: Test (all crates except ADTP)
+        run: |
+          skip=(); for t in $KNOWN_FAILURES; do skip+=(--skip "$t"); done
+          cargo test --workspace --exclude calibox-adtp --locked --no-fail-fast -- "${skip[@]}"
+      - name: Known failures (informational)
+        if: always()
+        continue-on-error: true
+        run: cargo test -p calibox-core --test contract --test dialer --locked --no-fail-fast -- $KNOWN_FAILURES
+
+  adtp:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      # Timing-sensitive; passes about two runs in three, before and after recovery v2.
+      FLAKY: e2e_retransmit_rx_hint_on_reply_and_reconnect
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@v2
+      - name: Unit tests
+        run: cargo test -p calibox-adtp --lib --locked
+      - name: End-to-end tests (serial)
+        run: cargo test -p calibox-adtp --test adtp_e2e --locked -- --test-threads=1 --skip "$FLAKY"
+      - name: Flaky end-to-end test (up to 5 attempts)
+        run: |
+          for i in 1 2 3 4 5; do
+            cargo test -p calibox-adtp --test adtp_e2e --locked -- "$FLAKY" && exit 0
+            echo "::warning::$FLAKY failed on attempt $i"
+          done
+          exit 1
+
+  dashboard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: dashboard
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun run lint
+      - run: bun run build

@@ -16,7 +16,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BASE_REF: 9beb6a7
+  BASE_REF: origin/before-adtp-recovery-v2
   SEEDS: 30
   CARGO_TERM_COLOR: never
 
