@@ -19,8 +19,12 @@ document.fonts?.load('1em "_Twemoji Mozilla"', '\u{1F1ED}\u{1F1F0}').catch(() =>
 
 const root = createRoot(rootEl);
 
-root.render(<App />);
-
-swRegistration.register();
+if (import.meta.env.MODE === 'demo') {
+  // 演示构建：先装好浏览器内的示例后端再渲染，见 src/demo
+  void import('./demo').then(() => root.render(<App />));
+} else {
+  root.render(<App />);
+  swRegistration.register();
+}
 
 registerAppBootstrap(rootEl);

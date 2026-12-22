@@ -62,6 +62,7 @@ export interface UiStrings {
     subtitle: string;
     start: string;
     browseAll: string;
+    dashboardDemo: string;
   };
   docsIndex: {
     title: string;
@@ -137,6 +138,7 @@ export const UI_STRINGS: Record<Locale, UiStrings> = {
       subtitle: "用 Rust 编写的网络代理内核，运行于 Linux 和 Android（arm64）．",
       start: "配置概览",
       browseAll: "全部文档",
+      dashboardDemo: "面板演示",
     },
     docsIndex: {
       title: "文档目录",
@@ -210,6 +212,7 @@ export const UI_STRINGS: Record<Locale, UiStrings> = {
       subtitle: "A network proxy core written in Rust. Runs on Linux and Android (arm64).",
       start: "Configuration overview",
       browseAll: "All pages",
+      dashboardDemo: "Dashboard demo",
     },
     docsIndex: {
       title: "Documentation",
