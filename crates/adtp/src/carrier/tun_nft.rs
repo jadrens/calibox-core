@@ -93,6 +93,13 @@ const NFTA_NAT_REG_ADDR_MIN: u16 = 3;
 const NFT_NAT_SNAT: u32 = 0;
 const NFT_NAT_DNAT: u32 = 1;
 
+// Verified against /usr/include/linux/netfilter/nf_tables.h
+const NFTA_FIB_DREG: u16 = 1;
+const NFTA_FIB_RESULT: u16 = 2;
+const NFTA_FIB_FLAGS: u16 = 3;
+const NFT_FIB_RESULT_ADDRTYPE: u32 = 3;
+const NFT_FIB_F_DADDR: u32 = 1 << 1;
+
 const NFT_REG_VERDICT: u32 = 0;
 const NFT_REG_1: u32 = 1;
 
@@ -201,6 +208,14 @@ fn expr_payload_load(exprs: &mut Vec<u8>, dreg: u32, base: u32, offset: u32, len
         attr_u32_be(d, NFTA_PAYLOAD_BASE, base);
         attr_u32_be(d, NFTA_PAYLOAD_OFFSET, offset);
         attr_u32_be(d, NFTA_PAYLOAD_LEN, len);
+    });
+}
+
+fn expr_fib_daddr_type(exprs: &mut Vec<u8>, dreg: u32) {
+    expr(exprs, "fib", |d| {
+        attr_u32_be(d, NFTA_FIB_DREG, dreg);
+        attr_u32_be(d, NFTA_FIB_RESULT, NFT_FIB_RESULT_ADDRTYPE);
+        attr_u32_be(d, NFTA_FIB_FLAGS, NFT_FIB_F_DADDR);
     });
 }
 
@@ -315,6 +330,7 @@ pub enum TunNatMode {
     },
     ServerDnat {
         peer_ip: Ipv4Addr,
+        listen_ip: Option<Ipv4Addr>,
         listen_port: u16,
         routing_mark: Option<u32>,
     },
@@ -431,6 +447,7 @@ fn build_tun_nat_batch(
         }
         TunNatMode::ServerDnat {
             peer_ip,
+            listen_ip,
             listen_port,
             ..
         } => {
@@ -438,6 +455,18 @@ fn build_tun_nat_batch(
             add_rule(&mut batch, table_name, "prerouting", |e| {
                 expr_meta_load(e, NFT_META_IIFNAME, NFT_REG_1);
                 expr_cmp(e, NFT_REG_1, NFT_CMP_NEQ, &ifpad);
+                if let Some(ip) = listen_ip {
+                    expr_payload_load(e, NFT_REG_1, NFT_PAYLOAD_NETWORK_HEADER, 16, 4);
+                    expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &ip.octets());
+                } else {
+                    expr_fib_daddr_type(e, NFT_REG_1);
+                    expr_cmp(
+                        e,
+                        NFT_REG_1,
+                        NFT_CMP_EQ,
+                        &(libc::RTN_LOCAL as u32).to_ne_bytes(),
+                    );
+                }
                 expr_meta_load(e, NFT_META_L4PROTO, NFT_REG_1);
                 expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &[libc::IPPROTO_TCP as u8]);
                 expr_payload_load(e, NFT_REG_1, NFT_PAYLOAD_TRANSPORT_HEADER, 2, 2);
@@ -599,7 +628,15 @@ impl TunNftGuard {
     pub fn install(table_name: &str, tun_ifname: &str, mode: TunNatMode) -> io::Result<Self> {
         // Best-effort load kernel nftables NAT expression modules on modular kernels (e.g. Rockchip ARM64).
         let _ = std::process::Command::new("modprobe")
-            .args(["-a", "nf_tables", "nf_nat", "nft_chain_nat", "nft_masq", "nft_nat"])
+            .args([
+                "-a",
+                "nf_tables",
+                "nf_nat",
+                "nft_chain_nat",
+                "nft_masq",
+                "nft_nat",
+                "nft_fib_ipv4",
+            ])
             .output();
 
         let fd = Self::open_socket()?;
@@ -758,6 +795,7 @@ mod tests {
             "adtps443",
             &TunNatMode::ServerDnat {
                 peer_ip,
+                listen_ip: None,
                 listen_port: 443,
                 routing_mark: Some(2026),
             },
@@ -775,6 +813,7 @@ mod tests {
             "adtps443",
             &TunNatMode::ServerDnat {
                 peer_ip,
+                listen_ip: None,
                 listen_port: 443,
                 routing_mark: None,
             },
@@ -786,5 +825,176 @@ mod tests {
         assert!(!chains.iter().any(|c| c.0 == "prerouting_dst"));
         assert!(chains.contains(&("prerouting".into(), "nat".into(), NF_INET_PRE_ROUTING, -100)));
         assert!(chains.contains(&("forward".into(), "filter".into(), NF_INET_FORWARD, -10)));
+    }
+
+    /// Parse all `(expr_name, raw_expr_data)` pairs for rules in `target_chain`.
+    fn extract_rule_exprs(batch: &[u8], target_chain: &str) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut off = 0usize;
+        while off + 20 <= batch.len() {
+            let msg_len = u32::from_ne_bytes(batch[off..off + 4].try_into().unwrap()) as usize;
+            let nl_type = u16::from_ne_bytes(batch[off + 4..off + 6].try_into().unwrap());
+            if msg_len < 20 || off + msg_len > batch.len() {
+                break;
+            }
+            if nl_type == NFT_MSG_NEWRULE {
+                let mut chain = String::new();
+                let mut expr_blob: Option<&[u8]> = None;
+                let mut aoff = off + 20;
+                let end = off + msg_len;
+                while aoff + 4 <= end {
+                    let nla_len =
+                        u16::from_ne_bytes(batch[aoff..aoff + 2].try_into().unwrap()) as usize;
+                    let nla_type =
+                        u16::from_ne_bytes(batch[aoff + 2..aoff + 4].try_into().unwrap())
+                            & !NLA_F_NESTED;
+                    if nla_len < 4 || aoff + nla_len > end {
+                        break;
+                    }
+                    let val = &batch[aoff + 4..aoff + nla_len];
+                    if nla_type == NFTA_RULE_CHAIN {
+                        let s = val.split(|&b| b == 0).next().unwrap_or(&[]);
+                        chain = String::from_utf8_lossy(s).into_owned();
+                    } else if nla_type == NFTA_RULE_EXPRESSIONS {
+                        expr_blob = Some(val);
+                    }
+                    aoff += align4(nla_len);
+                }
+                if chain == target_chain
+                    && let Some(blob) = expr_blob
+                {
+                    let mut eoff = 0usize;
+                    while eoff + 4 <= blob.len() {
+                        let elen = u16::from_ne_bytes(blob[eoff..eoff + 2].try_into().unwrap())
+                            as usize;
+                        if elen < 4 || eoff + elen > blob.len() {
+                            break;
+                        }
+                        let elem = &blob[eoff + 4..eoff + elen];
+                        let mut name = String::new();
+                        let mut data = Vec::new();
+                        let mut ioff = 0usize;
+                        while ioff + 4 <= elem.len() {
+                            let ilen =
+                                u16::from_ne_bytes(elem[ioff..ioff + 2].try_into().unwrap())
+                                    as usize;
+                            let itype =
+                                u16::from_ne_bytes(elem[ioff + 2..ioff + 4].try_into().unwrap())
+                                    & !NLA_F_NESTED;
+                            if ilen < 4 || ioff + ilen > elem.len() {
+                                break;
+                            }
+                            let ival = &elem[ioff + 4..ioff + ilen];
+                            if itype == NFTA_EXPR_NAME {
+                                let s = ival.split(|&b| b == 0).next().unwrap_or(&[]);
+                                name = String::from_utf8_lossy(s).into_owned();
+                            } else if itype == NFTA_EXPR_DATA {
+                                data = ival.to_vec();
+                            }
+                            ioff += align4(ilen);
+                        }
+                        out.push((name, data));
+                        eoff += align4(elen);
+                    }
+                }
+            }
+            off += align4(msg_len);
+        }
+        out
+    }
+
+    fn parse_nlas(blob: &[u8]) -> Vec<(u16, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut off = 0usize;
+        while off + 4 <= blob.len() {
+            let len = u16::from_ne_bytes(blob[off..off + 2].try_into().unwrap()) as usize;
+            let ty = u16::from_ne_bytes(blob[off + 2..off + 4].try_into().unwrap()) & !NLA_F_NESTED;
+            if len < 4 || off + len > blob.len() {
+                break;
+            }
+            out.push((ty, blob[off + 4..off + len].to_vec()));
+            off += align4(len);
+        }
+        out
+    }
+
+    #[test]
+    fn server_dnat_emits_ip_daddr_or_fib_local_match() {
+        let peer_ip = Ipv4Addr::new(100, 127, 50, 2);
+
+        // 1) Specific bind IP -> emits IPv4 daddr payload load (offset=16, len=4) + cmp == ip.
+        let bind_ip = Ipv4Addr::new(203, 0, 113, 7);
+        let specific = build_tun_nat_batch(
+            "calibox_adtp_tun_s_specific",
+            "adtps1_1",
+            &TunNatMode::ServerDnat {
+                peer_ip,
+                listen_ip: Some(bind_ip),
+                listen_port: 443,
+                routing_mark: None,
+            },
+            true,
+            true,
+        );
+        let exprs = extract_rule_exprs(&specific, "prerouting");
+        assert!(!exprs.iter().any(|(name, _)| name == "fib"));
+        let daddr_idx = exprs
+            .iter()
+            .position(|(name, data)| {
+                if name != "payload" {
+                    return false;
+                }
+                let attrs = parse_nlas(data);
+                attrs.contains(&(NFTA_PAYLOAD_BASE, NFT_PAYLOAD_NETWORK_HEADER.to_be_bytes().to_vec()))
+                    && attrs.contains(&(NFTA_PAYLOAD_OFFSET, 16u32.to_be_bytes().to_vec()))
+                    && attrs.contains(&(NFTA_PAYLOAD_LEN, 4u32.to_be_bytes().to_vec()))
+            })
+            .expect("ServerDnat with listen_ip must emit IPv4 daddr payload load");
+        assert_eq!(exprs[daddr_idx + 1].0, "cmp");
+        let cmp_attrs = parse_nlas(&exprs[daddr_idx + 1].1);
+        let cmp_data = cmp_attrs
+            .iter()
+            .find(|(ty, _)| *ty == NFTA_CMP_DATA)
+            .map(|(_, d)| parse_nlas(d))
+            .unwrap();
+        assert!(cmp_data.contains(&(NFTA_DATA_VALUE, bind_ip.octets().to_vec())));
+
+        // 2) Unspecified bind IP -> emits fib (daddr -> addrtype) + cmp == RTN_LOCAL.
+        let any = build_tun_nat_batch(
+            "calibox_adtp_tun_s_any",
+            "adtps1_2",
+            &TunNatMode::ServerDnat {
+                peer_ip,
+                listen_ip: None,
+                listen_port: 443,
+                routing_mark: None,
+            },
+            true,
+            true,
+        );
+        let exprs = extract_rule_exprs(&any, "prerouting");
+        let fib_idx = exprs
+            .iter()
+            .position(|(name, data)| {
+                if name != "fib" {
+                    return false;
+                }
+                let attrs = parse_nlas(data);
+                attrs.contains(&(NFTA_FIB_DREG, NFT_REG_1.to_be_bytes().to_vec()))
+                    && attrs.contains(&(NFTA_FIB_RESULT, NFT_FIB_RESULT_ADDRTYPE.to_be_bytes().to_vec()))
+                    && attrs.contains(&(NFTA_FIB_FLAGS, NFT_FIB_F_DADDR.to_be_bytes().to_vec()))
+            })
+            .expect("ServerDnat with listen_ip=None must emit fib daddr addrtype");
+        assert_eq!(exprs[fib_idx + 1].0, "cmp");
+        let cmp_attrs = parse_nlas(&exprs[fib_idx + 1].1);
+        let cmp_data = cmp_attrs
+            .iter()
+            .find(|(ty, _)| *ty == NFTA_CMP_DATA)
+            .map(|(_, d)| parse_nlas(d))
+            .unwrap();
+        assert!(cmp_data.contains(&(
+            NFTA_DATA_VALUE,
+            (libc::RTN_LOCAL as u32).to_ne_bytes().to_vec()
+        )));
     }
 }

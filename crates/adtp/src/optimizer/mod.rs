@@ -1,0 +1,1063 @@
+//! 2D Joint Utility Optimizer (`UtilityOptimizer`) for ADTP default FEC Mode (`cid & 1 == 0`).
+//!
+//! Replaces BBR in FEC mode by jointly optimizing:
+//! - `x`: normalized total in-flight budget (including FEC repair packets) relative to estimated BDP
+//! - `y`: FEC redundancy ratio (`repair / data`, in `[0.0, 0.65]`)
+//!
+//! Controlled by a single continuous user knob `dial: i8 ∈ [-100, 100]` (default `0`):
+//! - `dial == 0`: delay knee (maximize goodput `G(x,y)` near minimum delay `D0`)
+//! - `dial > 0`: shift toward maximizing goodput `G(x,y)` with congestion safety guardrail
+//! - `dial < 0`: exponential target recovery failure rate `δ(s) = 10^(-2 + s/25)` + jitter/tail minimization
+//! - **Mandatory zero-loss suppression**: on a sustained 0%-loss clean link (`p_hat ≈ 0`), even at
+//!   `dial = -100`, redundancy converges to `0%` and ramps up immediately upon real loss or burst.
+
+mod cache;
+mod model;
+mod spsa;
+mod startup;
+#[cfg(test)]
+mod tests;
+
+use std::collections::VecDeque;
+
+use crate::cc::InitialTrain;
+use crate::config::{Startup, StartupOverrides};
+
+pub use cache::{
+    DEFAULT_PATH_CACHE_CAPACITY, DEFAULT_PATH_CACHE_TTL_SECS, PathProfile, PathProfileCache,
+};
+pub use model::{
+    OptimizerDecision, UtilityObservation, UtilityWeights, analytic_redundancy, delay_deadband_us,
+    evaluate_utility, fec_block_fail_prob, simulate_delivery_delay_us, tail_deadband_us,
+    target_failure_prob,
+};
+
+use model::{MAX_CWND_BYTES, ULTRA_LOW_RTT_US, dial_redundancy_cap};
+use spsa::SpsaState;
+use startup::ResumeTrain;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OptPhase {
+    ColdStart,
+    Steady,
+}
+
+/// 2D Joint Utility Optimizer driving ADTP FEC Mode (`cid & 1 == 0`).
+#[derive(Clone, Debug)]
+pub struct UtilityOptimizer {
+    pub(super) dial: i8,
+    pub(super) mss: usize,
+    pub(super) window_k: u8,
+
+    // Control variables
+    pub(super) x: f64,
+    pub(super) y: f64,
+
+    // Channel & baseline estimators
+    pub(super) d0_us: f64,
+    pub(super) d_avg_us: f64,
+    pub(super) d_p95_us: f64,
+    pub(super) rtt_window: VecDeque<f64>,
+    pub(super) recent_rtts: VecDeque<f64>,
+    jitter_spread_ema_us: f64,
+    pub(super) has_min_rtt: bool,
+    pub(super) has_bw_sample: bool,
+    pub(super) g_max_bps: f64,
+    pub(super) bw_est_bps: f64,
+    pub(super) bw_window: [f64; 12],
+    pub(super) bw_window_idx: usize,
+    low_bw_rtts: u8,
+    pub(super) p_fast: f64,
+    pub(super) p_slow: f64,
+    /// Baseline random/wireless loss rate `p_0` observed below `W_max` (independent of overload).
+    pub(super) p_base: f64,
+    /// Estimated normalized maximum inflight `W_max / BDP` before policer/buffer overload cliff.
+    pub(super) w_max_ratio: Option<f64>,
+    /// Empirical overload loss slope above `w_max_ratio`: `p(w) = p_base + slope * max(0, w - w_max)`.
+    pub(super) overload_slope: f64,
+    pub(super) l_burst: f64,
+    pub(super) clean_rtts: u32,
+    pub(super) stable_rtts: u8,
+    pub(crate) resumed_full_rate: bool,
+
+    // Phase & timescales
+    pub(super) phase: OptPhase,
+    pub(super) rtt_count: u64,
+    cold_start_plateau: u8,
+    pub(super) startup: Startup,
+    pub(super) overrides: StartupOverrides,
+    pub(super) initial_train: InitialTrain,
+    pub(super) startup_queued: bool,
+    pub(super) startup_cwnd_bytes: f64,
+    /// Self-learned ACK-clocked exponential growth factor during ColdStart (`+1.75` -> `2.75x/RTT`).
+    pub(super) startup_growth_gain: f64,
+    pub(super) sustained_q_rtts: u8,
+    last_goodput_bps: f64,
+    pub(super) last_utility: f64,
+    pub(super) last_high_jitter: bool,
+    probe_bw_cooldown: u8,
+    pub(super) probing_bw: bool,
+    /// Consecutive successful upward bandwidth probes (drives exponential probe gain `2^streak`).
+    probe_streak: u8,
+    /// Consecutive ceiling-hit probes (drives self-learned exponential cooldown backoff).
+    probe_fail_streak: u8,
+    /// Self-learned probe aggressiveness multiplier in `[0.45, 2.50]`.
+    pub(super) probe_aggressiveness: f64,
+    pub(super) policer_cooldown: u8,
+    pub(super) policer_bw_cap_bps: Option<f64>,
+    pub(super) policer_cap_rtts: u16,
+
+    // Careful-Resume state (when warm-started from PathProfileCache)
+    pub(super) resuming_from_cache: bool,
+    resume_train: Option<ResumeTrain>,
+    pub(super) resume_pacing_limit: Option<f64>,
+    pub(super) resume_cached_d0_us: f64,
+    pub(super) resume_validate_rtts: u8,
+
+    // Windowed base-RTT upward route-shift tracker (2 x 40 RTTs = 80..120 RTTs ~ 10s)
+    pub(super) d0_win_curr_min: f64,
+    pub(super) d0_win_prev_min: f64,
+    pub(super) d0_win_rtts: u16,
+
+    // 1-RTT RACK loss causality memory (`loss_delay = 9/8 * RTT` reports RTT k's overshoot
+    // tail-drops during RTT k+1 after `x` has already snapped back to ~1.0x)
+    pub(super) prev_rtt_x: f64,
+    pub(super) prev_rtt_wire_load: f64,
+    pub(super) prev_rtt_was_cold_start: bool,
+
+    // SPSA slow-loop state
+    spsa_state: SpsaState,
+    pub(super) spsa_cooldown: u8,
+    pub(super) spsa_iter: u64,
+    pub(super) spsa_base_x: f64,
+    pub(super) spsa_base_y: f64,
+    pub(super) spsa_x_first: f64,
+    pub(super) spsa_x_second: f64,
+    pub(super) spsa_y_first: f64,
+    pub(super) spsa_y_second: f64,
+    pub(super) spsa_delta_x: f64,
+    pub(super) spsa_delta_y: f64,
+    pub(super) spsa_sign_first: f64,
+    pub(super) spsa_u_accum: f64,
+    pub(super) spsa_u_count: u8,
+    pub(super) spsa_u_first: f64,
+    pub(super) spsa_grad_x_ema: f64,
+    pub(super) spsa_grad_y_ema: f64,
+    pub(super) spsa_rng: u64,
+}
+
+impl UtilityOptimizer {
+    pub fn new(dial: i8, mss: usize, window_k: u8) -> Self {
+        let dial = dial.clamp(-100, 100);
+        Self {
+            dial,
+            mss: mss.max(512),
+            window_k: window_k.clamp(4, 64),
+            x: 1.0,
+            y: 0.0, // Always start clean; ramp immediately if loss is observed
+            d0_us: 20_000.0,
+            d_avg_us: 20_000.0,
+            d_p95_us: 20_000.0,
+            rtt_window: VecDeque::with_capacity(64),
+            recent_rtts: VecDeque::with_capacity(4),
+            jitter_spread_ema_us: 0.0,
+            has_min_rtt: false,
+            has_bw_sample: false,
+            g_max_bps: 16.0 * 1024.0 * 1024.0,
+            bw_est_bps: 16.0 * 1024.0 * 1024.0,
+            bw_window: [0.0; 12],
+            bw_window_idx: 0,
+            low_bw_rtts: 0,
+            p_fast: 0.0,
+            p_slow: 0.0,
+            p_base: 0.0,
+            w_max_ratio: None,
+            overload_slope: 0.0,
+            l_burst: 1.0,
+            clean_rtts: 0,
+            stable_rtts: 0,
+            resumed_full_rate: false,
+            phase: OptPhase::ColdStart,
+            rtt_count: 0,
+            cold_start_plateau: 0,
+            startup: Startup::Normal,
+            overrides: StartupOverrides::default(),
+            initial_train: InitialTrain::default(),
+            startup_queued: false,
+            startup_cwnd_bytes: 0.0,
+            startup_growth_gain: Startup::Normal.growth_quarters() as f64 / 4.0,
+            sustained_q_rtts: 0,
+            last_goodput_bps: 0.0,
+            last_utility: 0.0,
+            last_high_jitter: false,
+            probe_bw_cooldown: 3,
+            probing_bw: false,
+            probe_streak: 0,
+            probe_fail_streak: 0,
+            probe_aggressiveness: 1.10,
+            policer_cooldown: 0,
+            policer_bw_cap_bps: None,
+            policer_cap_rtts: 0,
+            resuming_from_cache: false,
+            resume_train: None,
+            resume_pacing_limit: None,
+            resume_cached_d0_us: 0.0,
+            resume_validate_rtts: 0,
+            d0_win_curr_min: f64::INFINITY,
+            d0_win_prev_min: f64::INFINITY,
+            d0_win_rtts: 0,
+            prev_rtt_x: 1.0,
+            prev_rtt_wire_load: 1.0,
+            prev_rtt_was_cold_start: false,
+            spsa_state: SpsaState::Idle,
+            spsa_cooldown: 6,
+            spsa_iter: 0,
+            spsa_base_x: 1.0,
+            spsa_base_y: 0.0,
+            spsa_x_first: 1.0,
+            spsa_x_second: 1.0,
+            spsa_y_first: 0.0,
+            spsa_y_second: 0.0,
+            spsa_delta_x: 1.0,
+            spsa_delta_y: 1.0,
+            spsa_sign_first: 1.0,
+            spsa_u_accum: 0.0,
+            spsa_u_count: 0,
+            spsa_u_first: 0.0,
+            spsa_grad_x_ema: 0.0,
+            spsa_grad_y_ema: 0.0,
+            spsa_rng: 0x9E37_79B9_7F4A_7C15,
+        }
+    }
+
+    /// Update the user dial at runtime (`DIAL_UPDATE` or local API).
+    pub fn set_dial(&mut self, dial: i8) {
+        let clamped = dial.clamp(-100, 100);
+        if self.dial != clamped {
+            self.dial = clamped;
+            // Re-evaluate analytic y immediately (respecting zero-loss suppression)
+            let p_eff = self.effective_loss();
+            self.y = analytic_redundancy(p_eff, self.l_burst, self.window_k, self.dial);
+            // Reset SPSA probe so it adapts cleanly to the new dial objective
+            self.spsa_state = SpsaState::Idle;
+            self.spsa_cooldown = 2;
+            self.spsa_grad_x_ema = 0.0;
+            self.spsa_grad_y_ema = 0.0;
+        }
+    }
+
+    #[inline]
+    pub fn dial(&self) -> i8 {
+        self.dial
+    }
+
+    #[inline]
+    pub fn x(&self) -> f64 {
+        self.x
+    }
+
+    #[inline]
+    pub fn y(&self) -> f64 {
+        self.y
+    }
+
+    #[inline]
+    pub fn d0_us(&self) -> f64 {
+        self.d0_us
+    }
+
+    #[inline]
+    pub fn is_ultra_low_rtt(&self) -> bool {
+        (self.rtt_count > 0 || self.has_min_rtt) && self.d0_us < ULTRA_LOW_RTT_US
+    }
+
+    #[inline]
+    pub fn is_high_jitter(&self) -> bool {
+        self.last_high_jitter
+    }
+
+    #[inline]
+    pub fn probe_aggressiveness(&self) -> f64 {
+        self.probe_aggressiveness
+    }
+
+    #[inline]
+    pub fn rtt_count(&self) -> u64 {
+        self.rtt_count
+    }
+
+    #[inline]
+    pub fn is_resuming_from_cache(&self) -> bool {
+        self.resuming_from_cache
+    }
+
+    #[inline]
+    pub fn set_window_k(&mut self, k: u8) {
+        self.window_k = k.clamp(4, 64);
+    }
+
+    /// Update the baseline minimum RTT (`D0`) directly from per-ACK `min_rtt_us` measurements
+    /// (`RttEstimator::min_rtt_us`, which is a 10-second windowed minimum). Adopts both lower
+    /// minimums immediately and genuine 10-second upward route-shift expirations without waiting
+    /// >1,000 RTTs for the `0.999` EWMA drift.
+    pub fn observe_min_rtt(&mut self, min_rtt_us: f64) {
+        if !min_rtt_us.is_finite() || min_rtt_us <= 0.0 {
+            return;
+        }
+        let rtt = min_rtt_us.max(200.0);
+        if !self.has_min_rtt || rtt < self.d0_us || rtt > self.d0_us * 1.05 + 1_000.0 {
+            self.d0_us = rtt;
+            self.has_min_rtt = true;
+            self.d0_win_curr_min = rtt;
+            self.d0_win_prev_min = rtt;
+            self.d0_win_rtts = 0;
+        }
+    }
+
+    #[inline]
+    pub fn on_spurious_losses(&mut self, count: u64) {
+        if count == 0 {
+            return;
+        }
+        // Confirmed late physical arrivals prove prior "loss" was pure reordering:
+        // decay `p_fast`/`p_slow`/`p_base` immediately so pure-reorder links don't hold stale FEC.
+        let steps = count.min(6) as i32;
+        self.p_fast *= 0.60_f64.powi(steps);
+        self.p_slow *= 0.72_f64.powi(steps);
+        self.p_base *= 0.70_f64.powi(steps);
+        if self.p_fast < 0.001 && self.p_slow < 0.002 {
+            self.p_fast = 0.0;
+            self.p_slow = 0.0;
+            self.p_base = 0.0;
+            self.l_burst = 1.0;
+            self.y = 0.0;
+        }
+    }
+
+    #[inline]
+    pub fn effective_loss(&self) -> f64 {
+        if self.clean_rtts >= 2 && self.p_fast < 0.0005 && self.p_slow < 0.001 {
+            0.0
+        } else if self.w_max_ratio.is_some() && self.p_base < 0.015 {
+            // Confirmed shallow policer / overload cliff with clean baseline: do not feed
+            // overload tail-drops into baseline FEC redundancy.
+            self.p_base
+        } else {
+            self.p_fast.max(self.p_slow)
+        }
+    }
+
+    #[inline]
+    pub(super) fn push_bw_sample(&mut self, bw: f64) {
+        if bw <= 0.0 {
+            return;
+        }
+        self.bw_window[self.bw_window_idx] = bw;
+        self.bw_window_idx = (self.bw_window_idx + 1) % self.bw_window.len();
+        let max_win = self
+            .bw_window
+            .iter()
+            .copied()
+            .fold(0.0_f64, f64::max)
+            .max(bw);
+        self.bw_est_bps = max_win;
+    }
+
+    #[inline]
+    pub(super) fn clamp_bw_window(&mut self, ceiling: f64) {
+        self.bw_est_bps = self.bw_est_bps.min(ceiling);
+        for slot in &mut self.bw_window {
+            if *slot > ceiling {
+                *slot = ceiling;
+            }
+        }
+    }
+
+    /// Feed a new RTT / `FEC_ACK` observation and run the 3-timescale update.
+    pub fn on_observation(&mut self, obs: UtilityObservation) -> OptimizerDecision {
+        self.record_rtt_sample(obs.rtt_us);
+        self.rtt_count = self.rtt_count.saturating_add(1);
+
+        // Update delay observables (prefer receiver-measured d_avg/d_p95 when non-zero)
+        let (win_avg, win_p50, win_p95) = self.window_delay_stats();
+        let cur_avg = if obs.d_avg_us > 100.0 {
+            obs.d_avg_us
+        } else {
+            win_avg
+        };
+        let cur_p95 = if obs.d_p95_us > 100.0 {
+            obs.d_p95_us.max(cur_avg)
+        } else {
+            win_p95.max(cur_avg)
+        };
+        self.d_avg_us = 0.7 * self.d_avg_us + 0.3 * cur_avg;
+        self.d_p95_us = 0.65 * self.d_p95_us + 0.35 * cur_p95;
+
+        // Track wireless/Wi-Fi jitter spread `(D95 - D50)` for adaptive deadband elevation
+        let spread_sample = (win_p95 - win_p50)
+            .max(cur_p95 - cur_avg)
+            .max(0.0);
+        if self.rtt_count <= 2 {
+            self.jitter_spread_ema_us = spread_sample;
+        } else {
+            self.jitter_spread_ema_us = 0.80 * self.jitter_spread_ema_us + 0.20 * spread_sample;
+        }
+
+        let is_ultra_low_rtt = self.is_ultra_low_rtt();
+        let base_deadband_us = delay_deadband_us(self.d0_us);
+
+        // Detect high-jitter wireless/Wi-Fi link: large `(D95 - D50)` spread without monotonic
+        // standing-RTT shift (distinguishes zero-mean Wi-Fi jitter / isolated spikes from a
+        // 2-RTT step increase in standing bufferbloat).
+        let standing_rtt_us = self.recent_median_rtt_us();
+        let recent_shift_us = (standing_rtt_us - self.d0_us).max(win_p50 - self.d0_us);
+        let jitter_thresh = (5_000.0_f64).max(0.15 * self.d0_us);
+        let is_high_jitter = !is_ultra_low_rtt
+            && self.jitter_spread_ema_us > jitter_thresh
+            && recent_shift_us < self.jitter_spread_ema_us * 1.2;
+        self.last_high_jitter = is_high_jitter;
+        let adaptive_deadband_us = if is_high_jitter {
+            let cap = (120_000.0_f64).max(2.0 * self.d0_us);
+            base_deadband_us.max((self.jitter_spread_ema_us * 0.85).min(cap))
+        } else {
+            base_deadband_us
+        };
+
+        // Outlier-resistant standing queuing delay: use 3-point recent median (`med3`) and
+        // sliding-window `p50` instead of raw single-sample `obs.rtt_us` so an isolated 400ms
+        // Wi-Fi/cellular spike never triggers false congestion backoff or bandwidth collapse.
+        let standing_q_us = (standing_rtt_us - self.d0_us - adaptive_deadband_us).max(0.0);
+        let p50_q_us = (win_p50 - self.d0_us - adaptive_deadband_us).max(0.0);
+        let eff_q_us = standing_q_us.max(p50_q_us);
+        // Sub-queue tolerance (4 ms or 8% of D0): absorbs userspace pacing / delayed-ACK jitter
+        // so clean, unqueued links still run ProbeBW and never decay bw_est_bps while self-limited.
+        let unqueued = eff_q_us < (4_000.0_f64).max(0.08 * self.d0_us);
+
+        // Update bottleneck capacity (`bw_est_bps`) & `G_max` estimators using a BBRv3-grade
+        // 12-RTT sliding max-filter + non-congestive random loss compensation (<= 11%).
+        let prev_bw = self.bw_est_bps;
+        let total_pkts_pre = obs.phys_received + obs.phys_lost;
+        let loss_pre = if total_pkts_pre > 0 {
+            obs.phys_lost as f64 / total_pkts_pre as f64
+        } else {
+            0.0
+        };
+        let raw_rate_sample = obs.delivery_rate_bps.max(obs.goodput_bps);
+        // Compensate non-congestive random WAN loss (full compensation <= 10%, smooth linear
+        // taper across 10%..18%) when queueing delay is low so random drops do not underestimate
+        // bottleneck capacity or suffer an abrupt discontinuity cliff at 12%.
+        let rate_sample = if unqueued && loss_pre > 0.0 && loss_pre < 0.18 {
+            let comp = if loss_pre <= 0.10 {
+                loss_pre
+            } else {
+                0.10 * ((0.18 - loss_pre) / 0.08)
+            };
+            raw_rate_sample / (1.0 - comp)
+        } else {
+            raw_rate_sample
+        };
+        // Require sustained physical delivery near the measured peak. Short
+        // application-limited or ACK-compressed samples cannot qualify alone.
+        // A fixed-rate link may carry a small standing queue from pacing.
+        // Bound both the recent median and the current RTT against the base.
+        let queue_limit = (self.d0_us * 0.25).clamp(2_000.0, 10_000.0);
+        if !is_high_jitter
+            && !self.resuming_from_cache
+            && self.policer_cooldown == 0
+            && obs.phys_lost == 0
+            && obs.rank_deficit == 0
+            && obs.phys_received >= 16
+            && obs.goodput_bps >= prev_bw * 0.80
+            && raw_rate_sample <= prev_bw * 1.15
+            && recent_shift_us <= queue_limit
+            && obs.rtt_us <= self.d0_us + queue_limit * 1.5
+        {
+            self.stable_rtts = self.stable_rtts.saturating_add(1);
+        } else {
+            self.stable_rtts = 0;
+        }
+        let rate_growing = !self.has_bw_sample || rate_sample > prev_bw * 1.05;
+        if rate_sample > 1000.0 {
+            if !self.has_bw_sample {
+                self.bw_window = [0.0; 12];
+                self.push_bw_sample(rate_sample);
+                self.g_max_bps = rate_sample;
+                self.has_bw_sample = true;
+                self.low_bw_rtts = 0;
+            } else {
+                if rate_sample >= self.bw_est_bps {
+                    self.low_bw_rtts = 0;
+                    self.push_bw_sample(rate_sample);
+                } else if !is_ultra_low_rtt
+                    && !self.probing_bw
+                    && (self.x >= 0.90 || !unqueued)
+                {
+                    // Rapid downward adaptation on sustained bottleneck collapse (e.g. 50M -> 10M
+                    // handover where delivered rate stays far below estimated BW for >= 3 RTTs).
+                    // Single/double-RTT Wi-Fi stalls do NOT collapse bw_est_bps.
+                    if raw_rate_sample < self.bw_est_bps * 0.65
+                        && (loss_pre > 0.08 || eff_q_us > 5_000.0)
+                    {
+                        self.low_bw_rtts = self.low_bw_rtts.saturating_add(1);
+                        if self.low_bw_rtts >= 3 {
+                            let bw_floor = (self.g_max_bps * 0.18).max(128.0 * 1024.0);
+                            let lowered =
+                                (0.70 * self.bw_est_bps + 0.30 * raw_rate_sample).max(bw_floor);
+                            self.clamp_bw_window(lowered);
+                        }
+                    } else {
+                        self.low_bw_rtts = 0;
+                        if self.x >= 0.98 || !unqueued {
+                            // Push into 12-RTT sliding max-filter (no per-RTT 0.96x erosion!)
+                            self.push_bw_sample(rate_sample);
+                        }
+                    }
+                } else {
+                    self.low_bw_rtts = 0;
+                }
+                if rate_sample > self.g_max_bps {
+                    self.g_max_bps = rate_sample;
+                } else if !is_ultra_low_rtt && (self.x >= 1.02 || !unqueued) {
+                    self.g_max_bps = self.g_max_bps * 0.997 + rate_sample * 0.003;
+                }
+            }
+        }
+
+        // Update physical loss (RFC 9265) & Gilbert-Elliott burst length
+        let total_pkts = obs.phys_received + obs.phys_lost;
+        let instant_loss = if total_pkts > 0 {
+            obs.phys_lost as f64 / total_pkts as f64
+        } else {
+            0.0
+        };
+        let cur_x = self.x;
+        let wire_load = cur_x * (1.0 + self.y);
+        let prev_overpushed = self.prev_rtt_x > 1.12;
+        let eff_wire_load = if prev_overpushed {
+            wire_load.max(self.prev_rtt_wire_load)
+        } else {
+            wire_load
+        };
+        let was_cold_start_prev = self.prev_rtt_was_cold_start;
+        self.prev_rtt_x = cur_x;
+        self.prev_rtt_wire_load = wire_load;
+        self.prev_rtt_was_cold_start = self.phase == OptPhase::ColdStart;
+
+        // Check if this RTT hit a shallow policer / overload cliff BEFORE polluting `p_base`:
+        // clean baseline (`p_base < 0.03`) + unqueued (`eff_q < 8ms`) + sudden loss when
+        // pushing above BDP or 1 RTT after ColdStart/ProbeBW burst overshoot (RACK 9/8*RTT lag).
+        let bw_collapsed = rate_sample > 1000.0 && rate_sample < prev_bw * 0.65;
+        let clean_history = self.clean_rtts >= 2 && self.p_base < 0.010;
+        let policer_cliff = !is_ultra_low_rtt
+            && self.has_bw_sample
+            && self.rtt_count >= 3
+            && prev_bw >= 1_200_000.0
+            && eff_q_us < 8_000.0
+            && ((clean_history
+                && (((!rate_growing || prev_overpushed)
+                    && eff_wire_load > 1.10
+                    && instant_loss > 0.06)
+                    || ((self.phase == OptPhase::ColdStart || was_cold_start_prev)
+                        && eff_wire_load > 1.30
+                        && instant_loss > 0.045)))
+                || (self.phase == OptPhase::Steady
+                    && self.p_base < 0.012
+                    && (((!rate_growing || prev_overpushed)
+                        && eff_wire_load > 1.10
+                        && instant_loss > 0.06)
+                        || (bw_collapsed && instant_loss > 0.10)
+                        || (self.w_max_ratio.is_some()
+                            && eff_wire_load > 1.02
+                            && instant_loss > 0.04))));
+
+        let cold_start_ceiling_hit = !is_ultra_low_rtt
+            && (self.phase == OptPhase::ColdStart || was_cold_start_prev)
+            && self.rtt_count >= 3
+            && total_pkts >= 48
+            && prev_bw >= 1_200_000.0
+            && eff_wire_load > 1.25
+            && instant_loss > (self.p_base * 2.5 + 0.08).max(0.12);
+
+        if obs.phys_lost == 0 && obs.rank_deficit == 0 {
+            self.clean_rtts = self.clean_rtts.saturating_add(1);
+            self.p_fast *= 0.40;
+            self.p_slow *= if self.clean_rtts >= 2 { 0.62 } else { 0.78 };
+            self.p_base *= if self.clean_rtts >= 2 { 0.55 } else { 0.75 };
+            if self.clean_rtts >= 2 && self.p_fast < 0.0005 && self.p_slow < 0.001 {
+                self.p_fast = 0.0;
+                self.p_slow = 0.0;
+                self.p_base = 0.0;
+                self.l_burst = 1.0;
+            }
+        } else {
+            self.clean_rtts = 0;
+            // Skip updating wireless loss estimators during the first 2 RTTs of RACK drain
+            // immediately following a shallow-policer cliff (`policer_cooldown >= 5`).
+            if !policer_cliff && self.policer_cooldown < 5 {
+                let loss_for_fec = if cold_start_ceiling_hit {
+                    self.p_base.max(0.01)
+                } else if !is_ultra_low_rtt
+                    && eff_q_us < 8_000.0
+                    && (!rate_growing || prev_overpushed)
+                    && eff_wire_load > 1.12
+                    && prev_bw >= 1_200_000.0
+                {
+                    let overshoot = ((eff_wire_load - 1.05) / eff_wire_load).max(0.0);
+                    (instant_loss - overshoot).max(self.p_base)
+                } else {
+                    instant_loss
+                };
+                if loss_for_fec > self.p_fast * 2.0 + 0.02 {
+                    self.p_fast =
+                        (0.45 * self.p_fast + 0.55 * loss_for_fec).max(loss_for_fec * 0.85);
+                } else {
+                    self.p_fast = 0.65 * self.p_fast + 0.35 * loss_for_fec;
+                }
+                self.p_slow = 0.85 * self.p_slow + 0.15 * loss_for_fec;
+                if (eff_wire_load <= 1.08
+                    || (self.phase == OptPhase::ColdStart
+                        && !cold_start_ceiling_hit
+                        && prev_bw < 1_500_000.0))
+                    && self.policer_cooldown <= 4
+                {
+                    self.p_base = 0.65 * self.p_base + 0.35 * loss_for_fec;
+                    if self.p_base >= 0.020 && self.w_max_ratio.is_some() {
+                        self.w_max_ratio = None;
+                        self.overload_slope = 0.0;
+                        self.policer_bw_cap_bps = None;
+                        self.policer_cap_rtts = 0;
+                        self.policer_cooldown = 0;
+                    }
+                } else if self.policer_cooldown == 0 {
+                    self.p_base = 0.88 * self.p_base + 0.12 * loss_for_fec;
+                }
+                let b = obs.burst_len.clamp(1.0, 8.0);
+                self.l_burst = 0.75 * self.l_burst + 0.25 * b;
+            }
+        }
+
+        // Evaluate utility using LOSS-SIMULATED delivery delay `(d_avg_sim, d_p95_sim)` rather
+        // than raw link-layer RTT P95, so uncontrollable Wi-Fi jitter never distorts `U(x, y)`.
+        let p_cur_fail = fec_block_fail_prob(
+            self.effective_loss(),
+            self.l_burst,
+            self.window_k,
+            self.y,
+        );
+        let q_model_now_us = if is_high_jitter && self.dial >= 0 {
+            self.d0_us * (wire_load - 1.0).max(0.0)
+        } else {
+            eff_q_us
+        };
+        let (d_avg_sim, d_p95_sim) =
+            simulate_delivery_delay_us(self.d0_us, q_model_now_us, p_cur_fail);
+        let u_now = evaluate_utility(
+            obs.goodput_bps,
+            self.g_max_bps.max(obs.goodput_bps),
+            self.d0_us,
+            d_avg_sim,
+            d_p95_sim,
+            self.dial,
+        );
+        self.last_utility = u_now;
+
+        // Careful-Resume validation guard
+        if self.resuming_from_cache {
+            let cached_d0 = self.resume_cached_d0_us.max(200.0);
+            let rtt_diverged =
+                obs.rtt_us > cached_d0 * 2.0 + 15_000.0 || obs.rtt_us < cached_d0 * 0.45;
+            let severe_loss = instant_loss > (self.p_base * 2.5).max(0.08);
+            if rtt_diverged || severe_loss {
+                self.resuming_from_cache = false;
+                self.resume_validate_rtts = 0;
+                self.resume_train = None;
+                self.w_max_ratio = None;
+                self.overload_slope = 0.0;
+                self.policer_bw_cap_bps = None;
+                self.policer_cap_rtts = 0;
+                let safe_bw = if rate_sample > 16_000.0 {
+                    rate_sample.min(self.bw_est_bps * 0.70)
+                } else {
+                    (self.bw_est_bps * 0.50).max(64_000.0)
+                };
+                self.bw_window = [0.0; 12];
+                self.push_bw_sample(safe_bw);
+                self.g_max_bps = safe_bw;
+                self.x = 0.92;
+                let safe_bdp = safe_bw * (self.d0_us / 1_000_000.0);
+                self.startup_cwnd_bytes = safe_bdp.clamp(self.initial_window(), MAX_CWND_BYTES);
+                self.phase = OptPhase::Steady;
+                self.probe_bw_cooldown = 4;
+                return self.decision();
+            }
+            if self.resume_validate_rtts > 1 {
+                self.resume_validate_rtts -= 1;
+                if rate_sample > self.bw_est_bps {
+                    let updated_bw = 0.30 * self.bw_est_bps + 0.70 * rate_sample;
+                    self.push_bw_sample(updated_bw);
+                    self.g_max_bps = self.g_max_bps.max(self.bw_est_bps);
+                }
+                return self.decision();
+            } else {
+                self.resuming_from_cache = false;
+                self.resume_validate_rtts = 0;
+                self.resume_train = None;
+                self.phase = OptPhase::Steady;
+                if rate_sample > self.bw_est_bps {
+                    let updated_bw = 0.25 * self.bw_est_bps + 0.75 * rate_sample;
+                    self.push_bw_sample(updated_bw);
+                    self.g_max_bps = self.g_max_bps.max(self.bw_est_bps);
+                } else if self.g_max_bps > self.bw_est_bps && unqueued {
+                    let updated_bw = 0.50 * self.bw_est_bps + 0.50 * self.g_max_bps;
+                    self.push_bw_sample(updated_bw);
+                }
+                self.x = if self.w_max_ratio.is_some() { 0.98 } else { 1.05 };
+                self.probe_bw_cooldown = 2;
+                return self.decision();
+            }
+        }
+
+        if policer_cliff {
+            self.phase = OptPhase::Steady;
+            if rate_sample > 1000.0 {
+                let cap = (rate_sample * 0.99).max(prev_bw * 0.94);
+                self.clamp_bw_window(cap);
+                self.policer_bw_cap_bps = Some(cap);
+                self.policer_cap_rtts = 16;
+            }
+            let learned_wmax = (wire_load * 0.94).clamp(0.98, 1.25);
+            self.w_max_ratio = Some(
+                self.w_max_ratio
+                    .map_or(learned_wmax, |cur| 0.5 * cur + 0.5 * learned_wmax),
+            );
+            self.overload_slope = self
+                .overload_slope
+                .max((instant_loss / 0.15).clamp(1.0, 4.0));
+            self.x = if self.dial >= 0 { 1.00 } else { 0.96 };
+            self.y = if self.p_base < 0.015 {
+                0.0
+            } else {
+                (self.y * 0.40).min(0.10)
+            };
+            self.policer_cooldown = 6;
+            self.probing_bw = false;
+            self.probe_streak = 0;
+            self.probe_fail_streak = self.probe_fail_streak.saturating_add(1).min(5);
+            self.probe_aggressiveness = (self.probe_aggressiveness * 0.72).max(0.45);
+            self.probe_bw_cooldown = (3u16 << self.probe_fail_streak.min(3)).min(24) as u8;
+            self.spsa_state = SpsaState::Idle;
+            self.spsa_cooldown = 4;
+            return self.decision();
+        }
+        if self.policer_cooldown > 0 {
+            self.policer_cooldown -= 1;
+        }
+        if self.policer_cap_rtts > 0 {
+            self.policer_cap_rtts -= 1;
+            if let Some(cap) = self.policer_bw_cap_bps
+                && self.clean_rtts >= 2
+                && unqueued
+            {
+                if rate_sample > cap * 1.06 {
+                    self.policer_bw_cap_bps = None;
+                    self.policer_cap_rtts = 0;
+                } else if cap < self.g_max_bps * 0.75 {
+                    let lifted = (cap * 1.35).min(self.g_max_bps);
+                    self.policer_bw_cap_bps = Some(lifted);
+                    self.bw_est_bps = self.bw_est_bps.max(lifted);
+                } else if self.clean_rtts.is_multiple_of(3) {
+                    let nudged = cap * 1.03;
+                    self.policer_bw_cap_bps = Some(nudged);
+                    self.bw_est_bps = self.bw_est_bps.max(nudged);
+                    self.prev_rtt_wire_load = self.prev_rtt_wire_load.max(1.04);
+                }
+            }
+            if self.policer_cap_rtts == 0 {
+                self.policer_bw_cap_bps = None;
+            }
+        }
+
+        // 1) COLD START + FAST LOOP (every RTT)
+        if self.phase == OptPhase::ColdStart {
+            let rate_grew = rate_sample > self.last_goodput_bps * 1.08;
+            if !rate_grew && self.rtt_count >= 3 {
+                self.cold_start_plateau = self.cold_start_plateau.saturating_add(1);
+            } else {
+                self.cold_start_plateau = 0;
+            }
+            self.last_goodput_bps = self.last_goodput_bps.max(rate_sample);
+
+            let p_eff = self.effective_loss();
+            self.y = analytic_redundancy(p_eff, self.l_burst, self.window_k, self.dial);
+
+            let q_exit_us = (4_000.0_f64).max(0.10 * self.d0_us);
+            let queue_exit = !is_ultra_low_rtt && !is_high_jitter && standing_q_us > q_exit_us;
+            let plateau_limit = if p_eff >= 0.015 && eff_q_us < 8_000.0 {
+                4
+            } else {
+                3
+            };
+
+            let preset_gain = self.overrides.growth_percent(self.startup) as f64 / 100.0;
+            if rate_grew && eff_q_us < 4_000.0 && instant_loss < 0.02 {
+                self.startup_growth_gain = (self.startup_growth_gain + 0.08).min(preset_gain);
+                self.probe_aggressiveness = (self.probe_aggressiveness * 1.06).min(1.40);
+            } else if instant_loss >= 0.03 {
+                self.startup_growth_gain =
+                    (self.startup_growth_gain * 0.75).max(0.85_f64.min(preset_gain));
+            }
+            let loss_exit = cold_start_ceiling_hit
+                || (!is_ultra_low_rtt
+                    && self.rtt_count >= 3
+                    && total_pkts >= 64
+                    && prev_bw >= 1_200_000.0
+                    && !rate_grew
+                    && instant_loss > 0.15);
+
+            let resume_plateau = self.resume_pacing_limit.is_some()
+                && (instant_loss > 0.0 || !unqueued || (self.rtt_count >= 3 && !rate_growing));
+            let max_rounds = self
+                .overrides
+                .fec_max_rounds
+                .unwrap_or(if self.startup == Startup::Conservative {
+                    18
+                } else {
+                    10
+                });
+            if resume_plateau
+                || queue_exit
+                || loss_exit
+                || self.cold_start_plateau >= plateau_limit
+                || self.rtt_count >= u64::from(max_rounds)
+            {
+                if loss_exit && rate_sample > 1000.0 {
+                    self.clamp_bw_window(rate_sample.max(prev_bw * 0.94));
+                }
+                self.phase = OptPhase::Steady;
+                let clean_link = p_eff < 0.001 && eff_q_us < 4_000.0;
+                self.x = if self.dial < 0 {
+                    0.98
+                } else if clean_link {
+                    1.03 + 0.03 * (f64::from(self.dial) / 100.0)
+                } else if self.dial > 0 {
+                    1.02 + 0.06 * (f64::from(self.dial) / 100.0)
+                } else {
+                    1.00
+                };
+                self.probe_aggressiveness = self.probe_aggressiveness.min(1.15);
+                self.probe_bw_cooldown = 3;
+                self.spsa_cooldown = 4;
+                self.sustained_q_rtts = 0;
+            } else if instant_loss >= 0.03 || self.p_base >= 0.02 {
+                let dial_pos = (f64::from(self.dial.max(0)) / 100.0).clamp(0.0, 1.0);
+                let wire_push = 2.15 + 0.50 * dial_pos;
+                let x_loss_cap = (wire_push / (1.0 + self.y)).clamp(1.35, 2.45);
+                let x_step = 1.35 + 0.35 * dial_pos;
+                self.x = (self.x * x_step).min(x_loss_cap);
+                let bdp_bytes = self.bw_est_bps * (self.d0_us / 1_000_000.0);
+                let cwnd_cap = (self.x * bdp_bytes * (1.55 + 0.45 * dial_pos))
+                    .max(self.initial_window() * 2.0);
+                self.startup_cwnd_bytes = self.startup_cwnd_bytes.min(cwnd_cap);
+            } else {
+                let gain = 1.0 + self.startup_growth_gain;
+                self.x = (self.x * gain).min(gain);
+            }
+            return self.decision();
+        }
+
+        // Steady-state Fast Congestion Guardrail
+        let dial_u = f64::from(self.dial) / 100.0;
+        let q_frac = if dial_u <= 0.0 {
+            0.25 + 0.10 * dial_u
+        } else {
+            0.25 + 0.25 * dial_u
+        };
+        let q_thresh_us = if dial_u < 0.0 {
+            (7_500.0_f64).max(q_frac * self.d0_us)
+        } else {
+            (10_000.0_f64).max(q_frac * self.d0_us)
+        };
+
+        let queue_inflated = if is_ultra_low_rtt {
+            eff_q_us > 15_000.0 && !rate_growing
+        } else {
+            standing_q_us > q_thresh_us && !rate_growing
+        };
+
+        if queue_inflated {
+            self.sustained_q_rtts = self.sustained_q_rtts.saturating_add(1);
+        } else {
+            self.sustained_q_rtts = 0;
+        }
+
+        let sudden_severe_queue =
+            !is_ultra_low_rtt && !is_high_jitter && standing_q_us > q_thresh_us * 2.0 && !rate_growing;
+        let congestive_loss_surge =
+            !is_ultra_low_rtt && instant_loss > 0.15 && eff_q_us > q_thresh_us;
+        let delay_backoff = if is_high_jitter && self.dial >= 0 {
+            false
+        } else if is_high_jitter {
+            self.sustained_q_rtts >= 2
+        } else {
+            self.sustained_q_rtts >= 1
+        };
+        let guardrail_triggered = delay_backoff || sudden_severe_queue || congestive_loss_surge;
+
+        if guardrail_triggered {
+            let backoff = if standing_q_us > q_thresh_us * 1.8 {
+                0.80
+            } else {
+                0.90
+            };
+            self.x = (self.x * backoff).clamp(0.65, 2.00);
+            self.spsa_state = SpsaState::Idle;
+            self.spsa_cooldown = 4;
+        }
+
+        // 2) MEDIUM LOOP: Dial-anchored analytic `y*(p_hat, dial)` + model solver
+        let p_eff = self.effective_loss();
+        let y_cap =
+            if self.policer_cooldown > 0 || (self.w_max_ratio.is_some() && self.p_base < 0.015) {
+                0.0
+            } else {
+                dial_redundancy_cap(self.dial)
+            };
+        let y_analytic =
+            analytic_redundancy(p_eff, self.l_burst, self.window_k, self.dial).min(y_cap);
+        let (_x_model, y_model, _u_model) = self.solve_model_xy(y_cap);
+        let y_target = if self.w_max_ratio.is_some() {
+            y_model.min(y_cap)
+        } else if self.dial < 0 {
+            y_analytic.max(y_model).min(y_cap)
+        } else {
+            let model_clamped = y_model.clamp(y_analytic * 0.90, y_analytic * 1.10);
+            (0.85 * y_analytic + 0.15 * model_clamped).min(y_cap)
+        };
+
+        if p_eff == 0.0 || y_cap == 0.0 {
+            self.y = 0.0;
+        } else if obs.rank_deficit > 0 || y_target > self.y + 0.015 {
+            self.y = (0.25 * self.y + 0.75 * y_target).clamp(0.0, y_cap);
+        } else if (self.y - y_target).abs() > 0.005 || matches!(self.spsa_state, SpsaState::Idle) {
+            self.y = (0.45 * self.y + 0.55 * y_target).clamp(0.0, y_cap);
+        } else if self.y > y_cap {
+            self.y = y_cap;
+        }
+
+        if guardrail_triggered {
+            self.probing_bw = false;
+            self.probe_streak = 0;
+            self.probe_fail_streak = self.probe_fail_streak.saturating_add(1).min(5);
+            self.probe_aggressiveness = (self.probe_aggressiveness * 0.78).max(0.45);
+            self.probe_bw_cooldown = if self.p_base >= 0.015 || self.bw_est_bps < 1_200_000.0 {
+                5
+            } else {
+                (3u16 << self.probe_fail_streak.min(3)).min(24) as u8
+            };
+            return self.decision();
+        }
+
+        // Steady-state self-learning exponential bandwidth probe on unqueued links
+        let near_policer_cap = self.policer_bw_cap_bps.is_some()
+            && self.policer_cap_rtts > 0
+            && self.bw_est_bps >= self.g_max_bps * 0.70;
+        if !is_ultra_low_rtt
+            && self.policer_cooldown == 0
+            && unqueued
+            && !near_policer_cap
+            && self.dial >= 0
+        {
+            let depressed_bw = self.bw_est_bps < self.g_max_bps * 0.70;
+            if depressed_bw && !matches!(self.spsa_state, SpsaState::Idle) {
+                self.spsa_state = SpsaState::Idle;
+                self.spsa_cooldown = 4;
+            }
+            if self.probing_bw {
+                let probe_loss_ok = obs.phys_lost == 0
+                    || (self.p_base >= 0.015 && instant_loss <= self.p_base * 1.8 + 0.05);
+                if rate_sample > prev_bw * 1.08 && probe_loss_ok {
+                    self.probe_streak = self.probe_streak.saturating_add(1).min(5);
+                    self.probe_fail_streak = 0;
+                    self.probe_aggressiveness = (self.probe_aggressiveness * 1.35).min(2.50);
+                    self.bw_est_bps = self.bw_est_bps.max(rate_sample);
+                    self.g_max_bps = self.g_max_bps.max(self.bw_est_bps);
+                    let exp_step = 0.20
+                        * self.probe_aggressiveness
+                        * 2.0_f64.powi(i32::from(self.probe_streak.min(3)));
+                    let x_hi = if self.p_base >= 0.02 {
+                        (1.60 / (1.0 + self.y)).clamp(1.18, 1.45)
+                    } else {
+                        2.10
+                    };
+                    self.x = (1.0 + exp_step).clamp(1.18, x_hi);
+                    return self.decision();
+                }
+                self.probing_bw = false;
+                self.probe_streak = 0;
+                self.probe_fail_streak = self.probe_fail_streak.saturating_add(1).min(5);
+                self.probe_aggressiveness = (self.probe_aggressiveness * 0.78).max(0.45);
+                self.probe_bw_cooldown = if depressed_bw {
+                    0
+                } else if self.p_base >= 0.015 || self.bw_est_bps < 1_200_000.0 {
+                    4
+                } else {
+                    (3u16 << self.probe_fail_streak.min(3)).min(20) as u8
+                };
+                let nominal = if self.w_max_ratio.is_some() {
+                    1.00
+                } else {
+                    1.01 + 0.03 * (f64::from(self.dial.max(0)) / 100.0)
+                };
+                self.x = self.x.min(nominal);
+            } else if matches!(self.spsa_state, SpsaState::Idle) {
+                if self.clean_rtts >= 6 {
+                    self.probe_aggressiveness = 0.92 * self.probe_aggressiveness + 0.08 * 1.15;
+                }
+                if self.probe_bw_cooldown > 0 {
+                    self.probe_bw_cooldown -= 1;
+                } else {
+                    self.probing_bw = true;
+                    if depressed_bw {
+                        self.bw_est_bps = (self.bw_est_bps * 1.65).min(self.g_max_bps);
+                        self.x = (1.0 + 0.35 * self.probe_aggressiveness).clamp(1.25, 2.40);
+                    } else if self.w_max_ratio.is_some() {
+                        let base_step = 0.06;
+                        self.x = (1.0 + base_step * self.probe_aggressiveness.min(1.20))
+                            .clamp(1.05, 1.12);
+                    } else {
+                        let base_step = if self.dial > 0 { 0.18 } else { 0.15 };
+                        self.x = (1.0 + base_step * self.probe_aggressiveness.min(1.20))
+                            .clamp(1.15, 1.30);
+                    }
+                    return self.decision();
+                }
+            }
+        } else if self.probing_bw {
+            self.probing_bw = false;
+            self.probe_streak = 0;
+            self.probe_fail_streak = self.probe_fail_streak.saturating_add(1).min(5);
+            self.probe_aggressiveness = (self.probe_aggressiveness * 0.78).max(0.45);
+            self.probe_bw_cooldown = if self.p_base >= 0.015 || self.bw_est_bps < 1_200_000.0 {
+                4
+            } else {
+                (3u16 << self.probe_fail_streak.min(3)).min(20) as u8
+            };
+            self.x = self.x.min(1.05);
+        }
+
+        // 3) SLOW LOOP (Live Residual ML v3 Micro-Compensation + SPSA 2D tuning)
+        self.run_slow_loop(
+            &obs,
+            is_ultra_low_rtt,
+            unqueued,
+            p_eff,
+            y_cap,
+            y_analytic,
+            cur_avg,
+            cur_p95,
+            u_now,
+        );
+
+        self.decision()
+    }
+}

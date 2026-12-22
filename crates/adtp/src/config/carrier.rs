@@ -1,0 +1,227 @@
+use std::path::PathBuf;
+
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
+
+use crate::error::{AdtpError, Result};
+
+/// Outer transport carrier variant determined directly by `transport.type`
+/// (`adtp-udp`, `adtp-ftcp-mimic`, or `adtp-ftcp-tun`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CarrierKind {
+    #[default]
+    Udp,
+    FtcpMimic,
+    FtcpTun,
+}
+
+/// eBPF object source for `adtp-ftcp-mimic`: `"built-in"` (default) or a custom `.o` file path.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum EbpfObject {
+    #[default]
+    BuiltIn,
+    Path(PathBuf),
+}
+
+impl EbpfObject {
+    pub fn is_built_in(&self) -> bool {
+        matches!(self, Self::BuiltIn)
+    }
+
+    pub fn as_path(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::BuiltIn => None,
+            Self::Path(p) => Some(p.as_path()),
+        }
+    }
+}
+
+impl Serialize for EbpfObject {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::BuiltIn => serializer.serialize_str("built-in"),
+            Self::Path(p) => serializer.serialize_str(&p.to_string_lossy()),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for EbpfObject {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(D::Error::custom(
+                "ebpf-object cannot be empty; use 'built-in' or a file path",
+            ));
+        }
+        if trimmed == "built-in" {
+            Ok(Self::BuiltIn)
+        } else {
+            Ok(Self::Path(PathBuf::from(trimmed)))
+        }
+    }
+}
+
+/// Dedicated TUN interface IP + prefix length in CIDR notation (`IP/prefix`, e.g. `100.127.250.1/30`).
+///
+/// On Linux `adtp-ftcp-tun`, `addr` is assigned to the kernel-side TUN device (e.g. `.1`), while
+/// the adjacent host IP in the subnet (e.g. `.2`) is used by the user-space ADTP Fake-TCP stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TunIpCidr {
+    pub addr: std::net::IpAddr,
+    pub prefix_len: u8,
+}
+
+impl TunIpCidr {
+    pub fn parse_str(raw: &str) -> std::result::Result<Self, String> {
+        let s = raw.trim();
+        let Some((ip_part, prefix_part)) = s.split_once('/') else {
+            return Err(format!(
+                "tun-ip '{raw}' must be in CIDR format 'IP/prefix' (e.g. '100.127.250.1/30')"
+            ));
+        };
+        let addr: std::net::IpAddr = ip_part
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid IP address in tun-ip '{raw}'"))?;
+        let prefix_len: u8 = prefix_part
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid prefix length in tun-ip '{raw}'"))?;
+        match addr {
+            std::net::IpAddr::V4(v4) => {
+                if v4.is_unspecified() {
+                    return Err(format!(
+                        "tun-ip '{raw}' cannot use unspecified 0.0.0.0; specify a concrete TUN host CIDR like '100.127.250.1/30' or omit tun-ip for auto-allocation"
+                    ));
+                }
+                if !(1..=30).contains(&prefix_len) {
+                    return Err(format!(
+                        "IPv4 tun-ip '{raw}' prefix length must be in 1..=30 (needs both kernel TUN IP and virtual Fake-TCP peer IP)"
+                    ));
+                }
+                let u = u32::from(v4);
+                let host_mask = (1u32 << (32 - prefix_len)) - 1;
+                let host_part = u & host_mask;
+                if host_part == 0 || host_part == host_mask {
+                    return Err(format!(
+                        "IPv4 tun-ip '{raw}' must be a usable host address inside the subnet, not network/broadcast"
+                    ));
+                }
+            }
+            std::net::IpAddr::V6(v6) => {
+                if v6.is_unspecified() {
+                    return Err(format!("tun-ip '{raw}' cannot use unspecified ::"));
+                }
+                if !(1..=126).contains(&prefix_len) {
+                    return Err(format!("IPv6 tun-ip '{raw}' prefix length must be in 1..=126"));
+                }
+            }
+        }
+        Ok(Self { addr, prefix_len })
+    }
+
+    /// Returns `(kernel_tun_host_ipv4, virtual_stack_peer_ipv4, prefix_len)` for IPv4 CIDR.
+    pub fn ipv4_pair(self) -> Option<(std::net::Ipv4Addr, std::net::Ipv4Addr, u8)> {
+        let std::net::IpAddr::V4(host) = self.addr else {
+            return None;
+        };
+        let u = u32::from(host);
+        let host_mask = (1u32 << (32 - self.prefix_len)) - 1;
+        let net = u & !host_mask;
+        let host_part = u & host_mask;
+        let peer_part = if host_part + 1 < host_mask {
+            host_part + 1
+        } else {
+            host_part - 1
+        };
+        Some((
+            host,
+            std::net::Ipv4Addr::from(net | peer_part),
+            self.prefix_len,
+        ))
+    }
+}
+
+impl std::fmt::Display for TunIpCidr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.addr, self.prefix_len)
+    }
+}
+
+impl Serialize for TunIpCidr {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for TunIpCidr {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse_str(&raw).map_err(D::Error::custom)
+    }
+}
+
+/// Carrier-specific options for `adtp-ftcp-mimic` and `adtp-ftcp-tun`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct CarrierOptions {
+    /// Physical NIC name for `adtp-ftcp-mimic` eBPF TC/XDP attachment (auto-detected if `None`).
+    pub ebpf_iface: Option<String>,
+    /// eBPF object for `adtp-ftcp-mimic`: `"built-in"` (default) or a custom `.o` file path.
+    pub ebpf_object: EbpfObject,
+    /// Dedicated TUN device name for `adtp-ftcp-tun` (optional, auto-assigned if `None`).
+    pub tun_name: Option<String>,
+    /// Dedicated TUN CIDR (`IP/prefix`, e.g. `100.127.250.1/30`) for `adtp-ftcp-tun` (auto-allocated if `None`).
+    pub tun_ip: Option<TunIpCidr>,
+    /// Allow a server-side `adtp-ftcp-mimic` listener to also accept plain `adtp-udp` packets on the same port.
+    pub allow_udp_fallback: bool,
+    /// Optional socket/egress binding (interface, source IP, routing mark).
+    #[serde(skip)]
+    pub bind: calibox_transport::net::BindOptions,
+}
+
+impl CarrierOptions {
+    pub fn validate_for_carrier(&self, carrier: CarrierKind) -> Result<()> {
+        if carrier != CarrierKind::FtcpMimic {
+            if self.ebpf_iface.is_some() {
+                return Err(AdtpError::InvalidConfig(
+                    "ebpf-iface is only valid on adtp-ftcp-mimic transport".into(),
+                ));
+            }
+            if !self.ebpf_object.is_built_in() {
+                return Err(AdtpError::InvalidConfig(
+                    "ebpf-object is only valid on adtp-ftcp-mimic transport".into(),
+                ));
+            }
+            if self.allow_udp_fallback {
+                return Err(AdtpError::InvalidConfig(
+                    "allow-udp-fallback is only valid on adtp-ftcp-mimic transport".into(),
+                ));
+            }
+        } else if let Some(ref iface) = self.ebpf_iface
+            && iface.trim().is_empty()
+        {
+            return Err(AdtpError::InvalidConfig(
+                "ebpf-iface cannot be empty".into(),
+            ));
+        }
+
+        if carrier != CarrierKind::FtcpTun {
+            if self.tun_name.is_some() {
+                return Err(AdtpError::InvalidConfig(
+                    "tun-name is only valid on adtp-ftcp-tun transport".into(),
+                ));
+            }
+            if self.tun_ip.is_some() {
+                return Err(AdtpError::InvalidConfig(
+                    "tun-ip is only valid on adtp-ftcp-tun transport".into(),
+                ));
+            }
+        } else if let Some(ref name) = self.tun_name
+            && name.trim().is_empty()
+        {
+            return Err(AdtpError::InvalidConfig("tun-name cannot be empty".into()));
+        }
+        Ok(())
+    }
+}

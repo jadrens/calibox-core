@@ -1,0 +1,434 @@
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use rand::RngCore;
+use tokio::sync::mpsc;
+
+use crate::carrier::{PacketCarrier, bind_carrier_for_server};
+use crate::config::ServerConfig;
+use crate::crypto::{
+    BASE_HDR_LEN, DirectionKeys, EarlyKeys, EarlyReplayGuard, SessionKeys, compute_transcript_hash,
+    derive_handshake_mac_keys, derive_psk_id, generate_x25519_keypair,
+};
+use crate::error::{AdtpError, Result};
+use crate::optimizer::PathProfileCache;
+use crate::wire::{
+    EXT_CLIENT_VERSION, EXT_NONCE, EXT_PSK_ID, PacketHeader, PacketType, RetryPacket, ServerHello,
+    VersionNegotiation, find_ext, open_client_hello, parse_client_hello_header, seal_retry_packet,
+    seal_server_hello, seal_version_negotiation,
+};
+
+use super::connection::AdtpConnection;
+use super::driver::{ConnDriver, ConnInitParams};
+use super::types::{
+    ConnectionStats, DATAGRAM_RX_QUEUE, RecvErrorAction, classify_recv_error, negotiate_cipher,
+    now_ms, server_capabilities,
+};
+
+pub struct AdtpListener {
+    local_addr: SocketAddr,
+    accept_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<AdtpConnection>>,
+    path_cache: Arc<PathProfileCache>,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+impl AdtpListener {
+    pub async fn bind(config: ServerConfig) -> Result<Self> {
+        config.validate()?;
+        let opts = config.carrier_options();
+        let carrier = bind_carrier_for_server(config.carrier, config.listen_addr, &opts).await?;
+        Self::with_carrier(config, carrier)
+    }
+
+    pub fn with_carrier(config: ServerConfig, carrier: Arc<dyn PacketCarrier>) -> Result<Self> {
+        config.validate()?;
+        let local_addr = carrier.local_addr()?;
+        let (accept_tx, accept_rx) = mpsc::unbounded_channel();
+        let path_cache = Arc::new(PathProfileCache::new(
+            config.path_cache_capacity,
+            Duration::from_secs(config.path_cache_ttl_secs),
+        ));
+        let demux_cache = Arc::clone(&path_cache);
+
+        let task = tokio::spawn(async move {
+            run_server_demux(config, carrier, accept_tx, demux_cache).await;
+        });
+
+        Ok(Self {
+            local_addr,
+            accept_rx: tokio::sync::Mutex::new(accept_rx),
+            path_cache,
+            _task: task,
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn path_cache(&self) -> Arc<PathProfileCache> {
+        Arc::clone(&self.path_cache)
+    }
+
+    pub async fn accept(&self) -> Result<AdtpConnection> {
+        let mut rx = self.accept_rx.lock().await;
+        rx.recv().await.ok_or_else(|| AdtpError::Closed {
+            code: 0,
+            reason: "listener closed".into(),
+        })
+    }
+}
+
+fn compute_retry_token(secret: &[u8; 32], client_ip: std::net::IpAddr, ts_ms: u64) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(25);
+    msg.extend_from_slice(&ts_ms.to_be_bytes());
+    match client_ip {
+        std::net::IpAddr::V4(v4) => {
+            msg.push(4);
+            msg.extend_from_slice(&v4.octets());
+        }
+        std::net::IpAddr::V6(v6) => {
+            msg.push(6);
+            msg.extend_from_slice(&v6.octets());
+        }
+    }
+    let tag = blake3::keyed_hash(secret, &msg);
+    let mut out = Vec::with_capacity(24);
+    out.extend_from_slice(&ts_ms.to_be_bytes());
+    out.extend_from_slice(&tag.as_bytes()[..16]);
+    out
+}
+
+fn verify_retry_token(
+    secret: &[u8; 32],
+    client_ip: std::net::IpAddr,
+    now_epoch_ms: u64,
+    token: &[u8],
+) -> Option<u64> {
+    if token.len() != 24 {
+        return None;
+    }
+    let ts_ms = u64::from_be_bytes(token[..8].try_into().unwrap());
+    if now_epoch_ms.abs_diff(ts_ms) > 30_000 {
+        return None;
+    }
+    let expected = compute_retry_token(secret, client_ip, ts_ms);
+    let mut diff = 0u8;
+    for (a, b) in token[8..24].iter().zip(&expected[8..24]) {
+        diff |= a ^ b;
+    }
+    if diff == 0 { Some(ts_ms) } else { None }
+}
+
+async fn run_server_demux(
+    config: ServerConfig,
+    carrier: Arc<dyn PacketCarrier>,
+    accept_tx: mpsc::UnboundedSender<AdtpConnection>,
+    path_cache: Arc<PathProfileCache>,
+) {
+    let psk_map: HashMap<u32, [u8; 32]> = config
+        .psks
+        .iter()
+        .map(|&psk| (derive_psk_id(&psk), psk))
+        .collect();
+    let mut replay_guard =
+        EarlyReplayGuard::new(config.replay_window_ms, config.replay_cache_capacity);
+    let mut retry_secret = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut retry_secret);
+    type ConnMap = Arc<RwLock<HashMap<u32, mpsc::UnboundedSender<(SocketAddr, Bytes)>>>>;
+    let conns: ConnMap = Arc::new(RwLock::new(HashMap::new()));
+    // Cache recent ServerHello packets keyed by CID so a lost ServerHello can be
+    // retransmitted immediately when the client resends its authenticated ClientHello.
+    let mut recent_server_hellos: HashMap<u32, ([u8; 16], Bytes, Instant)> = HashMap::new();
+
+    let mut buf = vec![0u8; 65_535];
+    let mut recv_errors = 0u32;
+    loop {
+        let (n, src) = match carrier.recv_inner(&mut buf).await {
+            Ok(v) => {
+                recv_errors = 0;
+                v
+            }
+            Err(e) => {
+                recv_errors += 1;
+                match classify_recv_error(&e, recv_errors) {
+                    RecvErrorAction::Retry(backoff) if !accept_tx.is_closed() => {
+                        if recv_errors.is_power_of_two() {
+                            tracing::warn!(
+                                error = %e,
+                                consecutive = recv_errors,
+                                "adtp server carrier recv failed; continuing"
+                            );
+                        }
+                        if !backoff.is_zero() {
+                            tokio::time::sleep(backoff).await;
+                        }
+                        continue;
+                    }
+                    _ => {
+                        tracing::error!(
+                            error = %e,
+                            consecutive = recv_errors,
+                            "adtp server carrier recv failed; listener stopped"
+                        );
+                        break;
+                    }
+                }
+            }
+        };
+        let pkt = &buf[..n];
+        // Ingress 2-bit chk2 validation: immediately drop malformed/garbage packets!
+        let Ok(hdr) = PacketHeader::decode(pkt) else {
+            continue;
+        };
+
+        if hdr.pkt_type == PacketType::Short {
+            let tx_opt = conns.read().unwrap().get(&hdr.cid).cloned();
+            if let Some(tx) = tx_opt {
+                let _ = tx.send((src, Bytes::copy_from_slice(pkt)));
+            }
+            continue;
+        }
+
+        if !hdr.is_client_hello() {
+            continue;
+        }
+
+        let Ok((_, tlvs, _)) = parse_client_hello_header(pkt) else {
+            continue;
+        };
+        let proposed_ver = find_ext(&tlvs, EXT_CLIENT_VERSION)
+            .and_then(|b| b.try_into().ok().map(u16::from_be_bytes))
+            .unwrap_or(u16::from(hdr.ver));
+
+        // 1) Version check
+        if !config.supported_versions.contains(&proposed_ver) {
+            let vn = VersionNegotiation {
+                echoed_version: proposed_ver,
+                supported_versions: config.supported_versions.clone(),
+            };
+            if let Ok(vn_pkt) = seal_version_negotiation(hdr.cid, &vn) {
+                let _ = carrier.send_inner(src, &vn_pkt).await;
+            }
+            continue;
+        }
+
+        // 2) Resolve PSK (required for encrypted cipher or when server has configured PSKs)
+        let psk_id = find_ext(&tlvs, EXT_PSK_ID)
+            .and_then(|b| b.try_into().ok().map(u32::from_be_bytes))
+            .unwrap_or(0);
+        let nonce_opt: Option<[u8; 16]> = find_ext(&tlvs, EXT_NONCE).and_then(|b| b.try_into().ok());
+        let Some(client_nonce) = nonce_opt else {
+            continue;
+        };
+
+        let psk_opt = if psk_id != 0 {
+            psk_map.get(&psk_id).copied()
+        } else {
+            None
+        };
+        if (!config.cipher.is_none() || !config.psks.is_empty()) && psk_opt.is_none() {
+            continue;
+        }
+
+        let early_keys = psk_opt.map(|p| EarlyKeys::derive(&p, &client_nonce, proposed_ver));
+        let mac_keys = psk_opt.map(|p| derive_handshake_mac_keys(&p, &client_nonce, proposed_ver));
+
+        let Ok((ch_hdr, ch)) = open_client_hello(
+            pkt,
+            early_keys.as_ref().map(|e| &e.c2s_early),
+            mac_keys.as_ref().map(|(c2s, _)| c2s),
+        ) else {
+            continue;
+        };
+
+        // Promote authenticated fallback peer immediately after ClientHello verification
+        // (before sending RetryPacket or ServerHello).
+        carrier.confirm_authenticated_peer(src);
+
+        // 3) Anti-replay check
+        let now_epoch = now_ms();
+        let verified_retry_ts = if !ch.retry_token.is_empty() {
+            let Some(ts) = verify_retry_token(&retry_secret, src.ip(), now_epoch, &ch.retry_token)
+            else {
+                continue;
+            };
+            Some(ts)
+        } else {
+            None
+        };
+        let eff_ts = if verified_retry_ts.is_some()
+            && now_epoch.abs_diff(ch.timestamp_ms) > config.replay_window_ms
+            && now_epoch.abs_diff(ch.timestamp_ms) <= 30_000
+        {
+            now_epoch
+        } else {
+            ch.timestamp_ms
+        };
+        if replay_guard
+            .check_and_record(eff_ts, ch.client_nonce, now_epoch)
+            .is_err()
+        {
+            if ch.retry_token.is_empty() {
+                let retry = RetryPacket {
+                    server_timestamp_ms: now_epoch,
+                    retry_token: compute_retry_token(&retry_secret, src.ip(), now_epoch),
+                };
+                if let Ok(rpkt) = seal_retry_packet(ch_hdr.cid, &retry) {
+                    let _ = carrier.send_inner(src, &rpkt).await;
+                }
+            }
+            continue;
+        }
+
+        // 4) Negotiate cipher, mode (`cid & 1`), and dial
+        let Some(selected_cipher) = negotiate_cipher(config.cipher, &ch.capabilities.cipher_suites)
+        else {
+            continue;
+        };
+        let selected_mode = ch.mode;
+        let selected_dial = ch.capabilities.dial.clamp(-100, 100);
+        let cid = selected_mode.apply_to_cid(ch_hdr.cid);
+
+        if conns.read().unwrap().contains_key(&cid) {
+            if let Some((cached_nonce, cached_sh, cached_at)) = recent_server_hellos.get(&cid)
+                && *cached_nonce == ch.client_nonce
+                && cached_at.elapsed() <= Duration::from_secs(30)
+            {
+                let _ = carrier.send_inner(src, cached_sh).await;
+            }
+            continue;
+        }
+
+        let (s_sk, s_pk) = generate_x25519_keypair();
+        let sh = ServerHello {
+            psk_id: ch.psk_id,
+            server_ephemeral_pk: s_pk,
+            selected_version: proposed_ver,
+            selected_cipher,
+            selected_mode,
+            selected_dial,
+            zero_rtt_accepted: config.allow_zero_rtt && !ch.early_frames.is_empty(),
+            capabilities: server_capabilities(&config, selected_mode, selected_dial),
+            initial_frames: Vec::new(),
+        };
+
+        let Ok(sh_pkt) = seal_server_hello(
+            cid,
+            &sh,
+            if selected_cipher.is_none() {
+                None
+            } else {
+                early_keys.as_ref().map(|e| &e.s2c_hs)
+            },
+            if selected_cipher.is_none() {
+                mac_keys.as_ref().map(|(_, s2c)| s2c)
+            } else {
+                None
+            },
+        ) else {
+            continue;
+        };
+
+        let _ = carrier.send_inner(src, &sh_pkt).await;
+        if recent_server_hellos.len() >= 256 {
+            let now_inst = Instant::now();
+            recent_server_hellos
+                .retain(|_, (_, _, ts)| now_inst.duration_since(*ts) <= Duration::from_secs(30));
+        }
+        recent_server_hellos.insert(
+            cid,
+            (ch.client_nonce, Bytes::copy_from_slice(&sh_pkt), Instant::now()),
+        );
+
+        let (tx_keys, rx_keys) = if selected_cipher.is_none() {
+            (DirectionKeys::none(), DirectionKeys::none())
+        } else {
+            let psk = psk_opt.unwrap();
+            let transcript = compute_transcript_hash(
+                &pkt[..BASE_HDR_LEN],
+                &pkt[BASE_HDR_LEN..],
+                &sh_pkt[..BASE_HDR_LEN],
+                &sh_pkt[BASE_HDR_LEN..],
+            );
+            let sess = SessionKeys::derive(
+                &psk,
+                &s_sk,
+                &ch.client_ephemeral_pk,
+                &transcript,
+                selected_cipher,
+            );
+            (sess.s2c_app, sess.c2s_app)
+        };
+
+        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (accept_stream_tx, accept_stream_rx) = mpsc::unbounded_channel();
+        let (datagram_tx, datagram_rx) = mpsc::channel(DATAGRAM_RX_QUEUE);
+
+        let stats = Arc::new(RwLock::new(ConnectionStats {
+            cid,
+            mode: selected_mode,
+            dial: selected_dial,
+            negotiated_version: proposed_ver,
+            cipher_suite: selected_cipher,
+            fec_allocated: selected_mode.is_fec(),
+            zero_rtt_accepted: sh.zero_rtt_accepted,
+            peer_addr: src,
+            current_mtu: config.mtu.initial,
+            ..ConnectionStats::default()
+        }));
+
+        conns.write().unwrap().insert(cid, inbound_tx);
+        let conns_cleanup = Arc::clone(&conns);
+
+        let driver = ConnDriver::new(ConnInitParams {
+            cid,
+            is_client: false,
+            mode: selected_mode,
+            dial: selected_dial,
+            peer_addr: src,
+            carrier: Arc::clone(&carrier),
+            tx_keys,
+            rx_keys,
+            fec_cfg: config.fec,
+            startup: config.startup,
+            startup_overrides: config.startup_overrides,
+            cc_cfg: config.congestion,
+            mtu_cfg: config.mtu,
+            perf: config.perf,
+            peer_caps: ch.capabilities,
+            keepalive: config.keepalive_interval(),
+            idle_timeout: config.idle_timeout(),
+            initial_frames_in: if sh.zero_rtt_accepted {
+                ch.early_frames
+            } else {
+                Vec::new()
+            },
+            stats: Arc::clone(&stats),
+            accept_stream_tx,
+            datagram_tx,
+            local_max_streams: config.max_streams,
+            on_close: Some(Box::new(move |dead_cid| {
+                conns_cleanup.write().unwrap().remove(&dead_cid);
+            })),
+            path_cache: Some(Arc::clone(&path_cache)),
+        });
+        tokio::spawn(driver.run(inbound_rx, cmd_rx));
+
+        let conn = AdtpConnection {
+            cid,
+            mode: selected_mode,
+            cmd_tx,
+            accept_stream_rx: Arc::new(tokio::sync::Mutex::new(accept_stream_rx)),
+            datagram_rx: Arc::new(tokio::sync::Mutex::new(datagram_rx)),
+            stats,
+        };
+        if accept_tx.send(conn).is_err() {
+            break;
+        }
+    }
+}
