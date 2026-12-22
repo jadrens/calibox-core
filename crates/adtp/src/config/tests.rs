@@ -1,0 +1,391 @@
+use std::path::PathBuf;
+
+use super::*;
+
+#[test]
+fn path_capacity_defaults_to_128_and_is_configurable() {
+    assert_eq!(ClientConfig::default().path_cache_capacity, 128);
+    assert_eq!(ServerConfig::default().path_cache_capacity, 128);
+    let client: ClientConfig = serde_json::from_str(r#"{"path-cache-capacity":7}"#).unwrap();
+    let server: ServerConfig = serde_json::from_str(r#"{"path-cache-capacity":0}"#).unwrap();
+    assert_eq!(client.path_cache_capacity, 7);
+    assert_eq!(server.path_cache_capacity, 0);
+}
+
+#[test]
+fn warm_start_defaults_on() {
+    assert!(ClientConfig::default().congestion.rx_warm_start);
+    assert!(ServerConfig::default().congestion.rx_warm_start);
+    let rx_off: CongestionConfig = serde_json::from_str(r#"{"rx-warm-start":false}"#).unwrap();
+    assert!(!rx_off.rx_warm_start && rx_off.warm_start);
+    assert!(ClientConfig::default().congestion.warm_start);
+    assert!(ServerConfig::default().congestion.warm_start);
+    let cfg: CongestionConfig = serde_json::from_str(r#"{"warm-start":false}"#).unwrap();
+    assert!(!cfg.warm_start);
+    assert!(!cfg.ml_startup);
+}
+
+#[test]
+fn startup_is_local_and_validated_on_both_endpoints() {
+    assert_eq!(ClientConfig::default().startup, Startup::Normal);
+    assert_eq!(ServerConfig::default().startup, Startup::Normal);
+    for (name, policy) in [
+        ("conservative", Startup::Conservative),
+        ("normal", Startup::Normal),
+        ("aggressive", Startup::Aggressive),
+        ("insane", Startup::Insane),
+    ] {
+        for mode in ["fec", "retransmit"] {
+            let json = serde_json::json!({"startup": name, "mode": mode});
+            let client: ClientConfig = serde_json::from_value(json.clone()).unwrap();
+            let server: ServerConfig = serde_json::from_value(json).unwrap();
+            assert_eq!(client.startup, policy);
+            assert_eq!(server.startup, policy);
+            client.validate().unwrap();
+            server.validate().unwrap();
+        }
+    }
+    assert!(serde_json::from_str::<ClientConfig>(r#"{"startup":"unknown"}"#).is_err());
+    let mut client = ClientConfig {
+        mode: AdtpMode::Retransmit,
+        startup: Startup::Aggressive,
+        ..Default::default()
+    };
+    client.congestion.ml_startup = true;
+    assert!(client.validate().is_err());
+    client.congestion.ml_startup = false;
+    client.congestion.algo = CcAlgo::Copa;
+    assert!(client.validate().is_err());
+}
+
+#[test]
+fn ml_startup_is_opt_in_and_retransmit_only() {
+    let mut cfg: CongestionConfig = serde_json::from_str(r#"{"ml-startup":true}"#).unwrap();
+    assert!(cfg.ml_startup && cfg.validate().is_ok());
+    assert!(!CongestionConfig::default().ml_startup);
+    cfg.algo = CcAlgo::Bbr3;
+    let mut client = ClientConfig {
+        congestion: cfg,
+        ..Default::default()
+    };
+    assert!(client.validate().is_err());
+    client.mode = AdtpMode::Retransmit;
+    assert!(client.validate().is_ok());
+    cfg.algo = CcAlgo::Copa;
+    assert!(cfg.validate().is_err());
+}
+
+#[test]
+fn client_and_server_config_validation() {
+    // Default cipher is None: psk/psks are optional.
+    let mut client = ClientConfig::default();
+    assert_eq!(client.cipher, CipherSuite::None);
+    assert!(client.psk.is_none());
+    assert!(client.validate().is_ok());
+
+    // All-zero explicit PSK is rejected even with cipher=none.
+    client.psk = Some([0u8; 32]);
+    assert!(client.validate().is_err());
+
+    // Encrypted cipher requires non-empty PSK.
+    client.cipher = CipherSuite::ChaCha20Poly1305;
+    client.psk = None;
+    assert!(client.validate().is_err());
+    client.psk = Some([7u8; 32]);
+    assert!(client.validate().is_ok());
+
+    client.mtu.initial = 1000;
+    assert!(client.validate().is_err());
+    client.mtu = MtuConfig::default();
+
+    client.fec.policy = FecPolicy::Fixed;
+    client.fec.codec = FecCodec::RsBlock;
+    client.fec.fixed_k = 50;
+    client.fec.fixed_m = 20;
+    assert!(client.validate().is_err());
+
+    let mut server = ServerConfig::default();
+    assert_eq!(server.cipher, CipherSuite::None);
+    assert!(server.validate().is_ok());
+    server.cipher = CipherSuite::Aes128Gcm;
+    assert!(server.validate().is_err());
+    server.psks.push([9u8; 32]);
+    assert!(server.validate().is_ok());
+
+    // Mode-scoped validation: dial is FEC-only; congestion is Retransmit-only.
+    let mut retx_client = ClientConfig {
+        mode: AdtpMode::Retransmit,
+        ..Default::default()
+    };
+    assert!(retx_client.validate().is_ok());
+    retx_client.congestion.algo = CcAlgo::Bbr3;
+    assert!(retx_client.validate().is_ok());
+    retx_client.dial = 15;
+    assert!(retx_client.validate().is_err());
+
+    let mut fec_client = ClientConfig {
+        mode: AdtpMode::Fec,
+        dial: -25,
+        ..Default::default()
+    };
+    assert!(fec_client.validate().is_ok());
+    fec_client.congestion.algo = CcAlgo::Copa;
+    assert!(fec_client.validate().is_err());
+
+    let mut retx_server = ServerConfig {
+        mode: AdtpMode::Retransmit,
+        dial: 10,
+        ..Default::default()
+    };
+    assert!(retx_server.validate().is_err());
+    retx_server.dial = 0;
+    retx_server.congestion.algo = CcAlgo::Bbr3;
+    assert!(retx_server.validate().is_ok());
+
+    let fec_server = ServerConfig {
+        mode: AdtpMode::Fec,
+        congestion: CongestionConfig {
+            algo: CcAlgo::Bbr3,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(fec_server.validate().is_err());
+}
+
+#[test]
+fn perf_profiles_match_spec() {
+    let low = AdtpPerf::from_profile(PerfProfile::LowMemory);
+    assert_eq!(low.conn_window, 1024 * 1024);
+    assert_eq!(low.stream_window, 256 * 1024);
+    assert_eq!(low.fec_max_window, 16);
+
+    let bal = AdtpPerf::from_profile(PerfProfile::Balanced);
+    assert_eq!(bal.conn_window, 4 * 1024 * 1024);
+    assert_eq!(bal.stream_window, 1024 * 1024);
+    assert_eq!(bal.fec_max_window, 32);
+
+    let max = AdtpPerf::from_profile(PerfProfile::MaxThroughput);
+    assert_eq!(max.conn_window, 16 * 1024 * 1024);
+    assert_eq!(max.stream_window, 4 * 1024 * 1024);
+    assert_eq!(max.fec_max_window, 64);
+
+    let parsed_max: AdtpPerf =
+        serde_json::from_value(serde_json::json!({ "profile": "max-throughput" })).unwrap();
+    assert_eq!(parsed_max.conn_window, 16 * 1024 * 1024);
+    assert_eq!(parsed_max.stream_window, 4 * 1024 * 1024);
+    assert_eq!(parsed_max.fec_max_window, 64);
+
+    let parsed_override: AdtpPerf = serde_json::from_value(serde_json::json!({
+        "profile": "max-throughput",
+        "stream-window": 8 * 1024 * 1024
+    }))
+    .unwrap();
+    assert_eq!(parsed_override.conn_window, 16 * 1024 * 1024);
+    assert_eq!(parsed_override.stream_window, 8 * 1024 * 1024);
+
+    let mut node_perf: AdtpPerf = serde_json::from_value(serde_json::json!({
+        "conn-window": 8 * 1024 * 1024
+    }))
+    .unwrap();
+    node_perf.inherit_defaults_from(max);
+    assert_eq!(node_perf.conn_window, 8 * 1024 * 1024);
+    assert_eq!(node_perf.stream_window, 4 * 1024 * 1024);
+    assert_eq!(node_perf.fec_max_window, 64);
+
+    let obj_builtin: EbpfObject =
+        serde_json::from_value(serde_json::json!("built-in")).unwrap();
+    assert_eq!(obj_builtin, EbpfObject::BuiltIn);
+    let obj_path: EbpfObject =
+        serde_json::from_value(serde_json::json!("./adtp_mimic.o")).unwrap();
+    assert_eq!(obj_path, EbpfObject::Path(PathBuf::from("./adtp_mimic.o")));
+
+    let cidr: TunIpCidr =
+        serde_json::from_value(serde_json::json!("100.127.250.1/30")).unwrap();
+    assert_eq!(
+        cidr.ipv4_pair(),
+        Some((
+            std::net::Ipv4Addr::new(100, 127, 250, 1),
+            std::net::Ipv4Addr::new(100, 127, 250, 2),
+            30
+        ))
+    );
+    assert!(serde_json::from_value::<TunIpCidr>(serde_json::json!("0.0.0.0/24")).is_err());
+    assert!(serde_json::from_value::<TunIpCidr>(serde_json::json!("10.200.0.1")).is_err());
+    assert!(serde_json::from_value::<TunIpCidr>(serde_json::json!("10.200.0.0/24")).is_err());
+
+    // Legacy backend/backend-opts fields must be rejected, and carrier-scoped options enforced.
+    assert!(
+        serde_json::from_value::<ClientConfig>(serde_json::json!({ "backend": "udp" }))
+            .is_err()
+    );
+    let mut wrong_scope = ClientConfig {
+        carrier: CarrierKind::Udp,
+        tun_name: Some("adtp0".into()),
+        ..Default::default()
+    };
+    assert!(wrong_scope.validate().is_err());
+    wrong_scope.carrier = CarrierKind::FtcpTun;
+    assert!(wrong_scope.validate().is_ok());
+
+    let mut bad_fallback = ServerConfig {
+        carrier: CarrierKind::Udp,
+        allow_udp_fallback: true,
+        ..Default::default()
+    };
+    assert!(bad_fallback.validate().is_err());
+    bad_fallback.carrier = CarrierKind::FtcpTun;
+    assert!(bad_fallback.validate().is_err());
+    bad_fallback.carrier = CarrierKind::FtcpMimic;
+    assert!(bad_fallback.validate().is_ok());
+}
+
+#[test]
+fn perf_rejects_zero_slab_pool_bytes() {
+    let mut perf = AdtpPerf::default();
+    perf.slab_pool_bytes = 0;
+    assert!(perf.validate().is_err());
+
+    let mut client = ClientConfig::default();
+    client.perf.slab_pool_bytes = 0;
+    assert!(client.validate().is_err());
+
+    let mut server = ServerConfig::default();
+    server.perf.slab_pool_bytes = 0;
+    assert!(server.validate().is_err());
+}
+
+#[test]
+fn client_and_server_forward_bind_options_into_carrier_options() {
+    let bind = calibox_transport::net::BindOptions::default()
+        .with_interface(Some("eth0"))
+        .with_routing_mark(Some(0x1234));
+    let client = ClientConfig {
+        bind: bind.clone(),
+        ..Default::default()
+    };
+    assert_eq!(client.carrier_options().bind, bind);
+
+    let server = ServerConfig {
+        bind: bind.clone(),
+        ..Default::default()
+    };
+    assert_eq!(server.carrier_options().bind, bind);
+}
+
+#[test]
+fn psk_deserializes_from_hex_base64_and_bytes() {
+    let key = [0xABu8; 32];
+    let hex_key = "ab".repeat(32);
+    let b64_key = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, key);
+
+    let c_empty: ClientConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+    assert_eq!(c_empty.cipher, CipherSuite::None);
+    assert_eq!(c_empty.psk, None);
+
+    let c_hex: ClientConfig =
+        serde_json::from_value(serde_json::json!({ "psk": hex_key })).unwrap();
+    assert_eq!(c_hex.psk, Some(key));
+
+    let c_b64: ClientConfig =
+        serde_json::from_value(serde_json::json!({ "psk": b64_key })).unwrap();
+    assert_eq!(c_b64.psk, Some(key));
+
+    let c_arr: ClientConfig =
+        serde_json::from_value(serde_json::json!({ "psk": key.to_vec() })).unwrap();
+    assert_eq!(c_arr.psk, Some(key));
+
+    let s: ServerConfig = serde_json::from_value(serde_json::json!({
+        "psks": [hex_key, b64_key, key.to_vec()]
+    }))
+    .unwrap();
+    assert_eq!(s.psks, vec![key, key, key]);
+}
+
+#[test]
+fn startup_overrides_validation_and_serde() {
+    // Default/empty overrides are omitted from JSON and valid even with Copa / ml-startup.
+    let default_client = ClientConfig::default();
+    let serialized = serde_json::to_value(&default_client).unwrap();
+    assert!(serialized.get("startup-overrides").is_none());
+
+    for algo in [CcAlgo::Copa, CcAlgo::Bbr3] {
+        let mut c = ClientConfig {
+            mode: AdtpMode::Retransmit,
+            ..Default::default()
+        };
+        c.congestion.algo = algo;
+        c.congestion.ml_startup = algo == CcAlgo::Bbr3;
+        c.validate().unwrap();
+    }
+
+    // Round-trip valid kebab-case FEC overrides.
+    let fec_json = serde_json::json!({
+        "mode": "fec",
+        "startup": "normal",
+        "startup-overrides": {
+            "initial-cwnd-kib": 32,
+            "initial-pacing-mib-s": 80,
+            "ack-growth-percent": 150,
+            "warm-cap-kib": 1024,
+            "probe-limit-percent": 110,
+            "fec-warm-percent": 90,
+            "fec-reopen-percent": 120,
+            "fec-slow-percent": 65,
+            "fec-slow-delay-us": 3000,
+            "fec-max-rounds": 12,
+            "fec-validation-rounds": 3,
+            "fec-validation-growth-percent": 20,
+            "fec-validation-cap-percent": 120
+        }
+    });
+    let fec_cfg: ClientConfig = serde_json::from_value(fec_json).unwrap();
+    fec_cfg.validate().unwrap();
+    let fec_rt: ClientConfig =
+        serde_json::from_value(serde_json::to_value(&fec_cfg).unwrap()).unwrap();
+    assert_eq!(fec_rt.startup_overrides, fec_cfg.startup_overrides);
+
+    // Round-trip valid kebab-case Retransmit overrides.
+    let retx_json = serde_json::json!({
+        "mode": "retransmit",
+        "startup": "aggressive",
+        "startup-overrides": {
+            "retx-warm-percent": 80,
+            "retx-warm-bdp-percent": 90,
+            "retx-warm-cap-mb-s": 100,
+            "retx-pacing-gain-percent": 250,
+            "retx-cwnd-gain-percent": 220,
+            "retx-progress-percent": 115,
+            "retx-stall-rounds": 4,
+            "retx-flight-limit-percent": 150,
+            "retx-early-brake": true
+        }
+    });
+    let retx_cfg: ServerConfig = serde_json::from_value(retx_json).unwrap();
+    retx_cfg.validate().unwrap();
+    assert_eq!(retx_cfg.startup_overrides.retx_early_brake, Some(true));
+
+    // Unknown field rejected.
+    assert!(serde_json::from_str::<ClientConfig>(
+        r#"{"startup-overrides":{"unknown-knob":1}}"#
+    )
+    .is_err());
+
+    // Cross-mode fields rejected.
+    for bad in [
+        r#"{"mode":"retransmit","startup-overrides":{"fec-warm-percent":80}}"#,
+        r#"{"mode":"fec","startup-overrides":{"retx-warm-percent":80}}"#,
+        r#"{"mode":"fec","startup-overrides":{"retx-early-brake":true}}"#,
+        r#"{"mode":"retransmit","congestion":{"ml-startup":true},"startup-overrides":{"initial-cwnd-kib":32}}"#,
+        r#"{"mode":"retransmit","congestion":{"algo":"copa"},"startup-overrides":{"initial-cwnd-kib":32}}"#,
+        r#"{"mode":"fec","startup-overrides":{"initial-cwnd-kib":5}}"#,
+        r#"{"mode":"fec","startup-overrides":{"ack-growth-percent":0}}"#,
+        r#"{"mode":"retransmit","startup-overrides":{"retx-progress-percent":100}}"#,
+        r#"{"mode":"fec","startup-overrides":{"fec-validation-rounds":9}}"#,
+        r#"{"mode":"fec","startup-overrides":{"initial-cwnd-kib":64,"warm-cap-kib":32}}"#,
+        r#"{"mode":"fec","startup":"aggressive","startup-overrides":{"warm-cap-kib":32}}"#,
+    ] {
+        let cfg: ClientConfig = serde_json::from_str(bad).unwrap();
+        assert!(cfg.validate().is_err(), "expected validation failure for {bad}");
+    }
+}

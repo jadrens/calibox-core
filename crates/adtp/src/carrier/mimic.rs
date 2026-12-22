@@ -16,7 +16,7 @@
 //!   and prefixes inner ADTP packets with `[u16 be_len]` to survive GRO segment coalescing without
 //!   head-of-line blocking.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 #[cfg(target_os = "linux")]
@@ -146,6 +146,88 @@ impl Drop for BpfAttachment {
     }
 }
 
+#[cfg(target_os = "linux")]
+struct RawUdpFallbackPeers {
+    authenticated: HashMap<SocketAddr, u64>,
+    pending: HashMap<SocketAddr, u64>,
+    tick: u64,
+    cap: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl RawUdpFallbackPeers {
+    fn new(cap: usize) -> Self {
+        Self {
+            authenticated: HashMap::new(),
+            pending: HashMap::new(),
+            tick: 0,
+            cap,
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn contains(&self, addr: &SocketAddr) -> bool {
+        self.authenticated.contains_key(addr) || self.pending.contains_key(addr)
+    }
+
+    fn record_pending(&mut self, addr: SocketAddr) {
+        let t = self.next_tick();
+        if let Some(slot) = self.authenticated.get_mut(&addr) {
+            *slot = t;
+            return;
+        }
+        if let Some(slot) = self.pending.get_mut(&addr) {
+            *slot = t;
+            return;
+        }
+        if self.cap == 0 {
+            return;
+        }
+        if self.pending.len() >= self.cap
+            && let Some(&oldest) = self
+                .pending
+                .iter()
+                .min_by_key(|(_, ts)| **ts)
+                .map(|(k, _)| k)
+        {
+            self.pending.remove(&oldest);
+        }
+        self.pending.insert(addr, t);
+    }
+
+    fn confirm(&mut self, addr: SocketAddr) -> bool {
+        let t = self.next_tick();
+        if let Some(slot) = self.authenticated.get_mut(&addr) {
+            *slot = t;
+            self.pending.remove(&addr);
+            return true;
+        }
+        if self.pending.remove(&addr).is_none() || self.cap == 0 {
+            return false;
+        }
+        if self.authenticated.len() >= self.cap
+            && let Some(&oldest) = self
+                .authenticated
+                .iter()
+                .min_by_key(|(_, ts)| **ts)
+                .map(|(k, _)| k)
+        {
+            self.authenticated.remove(&oldest);
+        }
+        self.authenticated.insert(addr, t);
+        true
+    }
+
+    fn remove(&mut self, addr: &SocketAddr) {
+        self.authenticated.remove(addr);
+        self.pending.remove(addr);
+    }
+}
+
 /// Native in-kernel eBPF Mimic Fake-TCP `PacketCarrier`.
 pub struct MimicCarrier {
     #[cfg(target_os = "linux")]
@@ -161,7 +243,7 @@ pub struct MimicCarrier {
     #[cfg(target_os = "linux")]
     allow_udp_fallback: bool,
     #[cfg(target_os = "linux")]
-    raw_udp_peers: Mutex<HashSet<SocketAddr>>,
+    raw_udp_peers: Mutex<RawUdpFallbackPeers>,
     #[cfg(target_os = "linux")]
     ready_rx: Mutex<VecDeque<(Bytes, SocketAddr)>>,
     #[cfg(target_os = "linux")]
@@ -221,7 +303,11 @@ impl MimicCarrier {
             if bind_addr.is_ipv6() {
                 let _ = sock.set_only_v6(false);
             }
-            let mark = calibox_transport::net::routing_mark();
+            let mark = opts
+                .bind
+                .routing_mark
+                .filter(|&m| m != 0)
+                .unwrap_or_else(calibox_transport::net::routing_mark);
             if mark != 0 {
                 let _ = sock.set_mark(mark);
             }
@@ -259,7 +345,7 @@ impl MimicCarrier {
                 iface_mtu,
                 peers: Mutex::new(HashMap::new()),
                 allow_udp_fallback: is_server && opts.allow_udp_fallback,
-                raw_udp_peers: Mutex::new(HashSet::new()),
+                raw_udp_peers: Mutex::new(RawUdpFallbackPeers::new(MAX_FAKETCP_PEERS)),
                 ready_rx: Mutex::new(VecDeque::with_capacity(64)),
                 rx_scratch: tokio::sync::Mutex::new(vec![0u8; 65_536]),
                 _attachment: attachment,
@@ -876,6 +962,24 @@ impl PacketCarrier for MimicCarrier {
         }
     }
 
+    fn confirm_authenticated_peer(&self, peer: SocketAddr) {
+        #[cfg(target_os = "linux")]
+        {
+            if !self.allow_udp_fallback {
+                return;
+            }
+            let peers = self.peers.lock().unwrap();
+            if peers.contains_key(&peer) {
+                return;
+            }
+            self.raw_udp_peers.lock().unwrap().confirm(peer);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = peer;
+        }
+    }
+
     fn send_inner<'a>(&'a self, dst: SocketAddr, packet: &'a [u8]) -> CarrierFuture<'a, ()> {
         Box::pin(async move {
             #[cfg(target_os = "linux")]
@@ -886,7 +990,11 @@ impl PacketCarrier for MimicCarrier {
                         "invalid mimic inner packet length",
                     ));
                 }
-                if self.allow_udp_fallback && self.raw_udp_peers.lock().unwrap().contains(&dst) {
+                let use_raw_udp = self.allow_udp_fallback && {
+                    let peers = self.peers.lock().unwrap();
+                    !peers.contains_key(&dst) && self.raw_udp_peers.lock().unwrap().contains(&dst)
+                };
+                if use_raw_udp {
                     self.socket.send_to(packet, dst).await?;
                     return Ok(());
                 }
@@ -982,14 +1090,17 @@ impl PacketCarrier for MimicCarrier {
                     let (n, src) = self.socket.recv_from(&mut rx_guard).await?;
                     if n < 12 || &rx_guard[0..2] != b"MM" {
                         if self.allow_udp_fallback && n > 0 {
-                            {
-                                let mut raw = self.raw_udp_peers.lock().unwrap();
-                                if raw.len() >= MAX_FAKETCP_PEERS && !raw.contains(&src) {
-                                    if let Some(evict) = raw.iter().next().copied() {
-                                        raw.remove(&evict);
-                                    }
+                            let is_active_mimic = {
+                                let peers = self.peers.lock().unwrap();
+                                if peers.contains_key(&src) {
+                                    true
+                                } else {
+                                    self.raw_udp_peers.lock().unwrap().record_pending(src);
+                                    false
                                 }
-                                raw.insert(src);
+                            };
+                            if is_active_mimic {
+                                continue;
                             }
                             let copy_len = n.min(buf.len());
                             buf[..copy_len].copy_from_slice(&rx_guard[..copy_len]);
@@ -1029,6 +1140,9 @@ impl PacketCarrier for MimicCarrier {
                                 continue;
                             }
                             let expected_ack = seq.wrapping_add(1);
+                            if self.allow_udp_fallback {
+                                self.raw_udp_peers.lock().unwrap().remove(&src);
+                            }
                             if let Some(existing) = peers.get_mut(&src)
                                 && existing.state.phase == FakeTcpPhase::SynReceived
                                 && existing.state.peer_max_seq_end == expected_ack
@@ -1036,9 +1150,6 @@ impl PacketCarrier for MimicCarrier {
                                 existing.state.last_activity = Instant::now();
                                 (existing.state.syn_isn, existing.state.peer_max_seq_end)
                             } else {
-                                if self.allow_udp_fallback {
-                                    self.raw_udp_peers.lock().unwrap().remove(&src);
-                                }
                                 let entry = MimicPeerEntry::new_server_from_syn(seq);
                                 let pair = (entry.state.syn_isn, entry.state.peer_max_seq_end);
                                 peers.insert(src, entry);
@@ -1115,6 +1226,9 @@ impl PacketCarrier for MimicCarrier {
                         let entry = peers
                             .entry(src)
                             .or_insert_with(|| MimicPeerEntry::new_server_from_syn(seq));
+                        if self.allow_udp_fallback {
+                            self.raw_udp_peers.lock().unwrap().remove(&src);
+                        }
                         entry.state.observe_peer_segment(seq, tcp_payload.len());
                         entry.state.phase = FakeTcpPhase::Established;
                         entry.unacked_rx_bytes =
@@ -1230,6 +1344,153 @@ mod tests {
         let mut elf = tiny_elf();
         elf[shoff + 128 + 32..shoff + 128 + 40].copy_from_slice(&4096u64.to_le_bytes());
         assert!(extract_elf_section(&elf, "tc/egress").is_err());
+    }
+
+    fn make_test_mimic_carrier(socket: UdpSocket, allow_udp_fallback: bool) -> MimicCarrier {
+        let local_addr = socket.local_addr().unwrap();
+        MimicCarrier {
+            socket,
+            local_addr,
+            iface: "lo".into(),
+            iface_mtu: 65535,
+            peers: Mutex::new(HashMap::new()),
+            allow_udp_fallback,
+            raw_udp_peers: Mutex::new(RawUdpFallbackPeers::new(MAX_FAKETCP_PEERS)),
+            ready_rx: Mutex::new(VecDeque::with_capacity(16)),
+            rx_scratch: tokio::sync::Mutex::new(vec![0u8; 65_536]),
+            _attachment: BpfAttachment::TcxLinks { _fds: Vec::new() },
+        }
+    }
+
+    #[test]
+    fn fallback_peers_dual_lru_isolates_authenticated_from_unauth_flood() {
+        let mut table = RawUdpFallbackPeers::new(4);
+        let auth_peer: SocketAddr = "198.51.100.1:40000".parse().unwrap();
+        table.record_pending(auth_peer);
+        assert!(table.pending.contains_key(&auth_peer));
+        assert!(!table.authenticated.contains_key(&auth_peer));
+
+        assert!(table.confirm(auth_peer));
+        assert!(table.authenticated.contains_key(&auth_peer));
+        assert!(!table.pending.contains_key(&auth_peer));
+
+        // Flood pending with 100 unauthenticated peers -> authenticated peer is NEVER evicted.
+        for i in 10..110u16 {
+            let p: SocketAddr = format!("203.0.113.1:{i}").parse().unwrap();
+            table.record_pending(p);
+        }
+        assert_eq!(table.pending.len(), 4);
+        assert!(table.authenticated.contains_key(&auth_peer));
+        assert!(table.contains(&auth_peer));
+
+        // Authenticated table itself enforces LRU when > cap authenticated peers arrive.
+        for i in 2..=6u8 {
+            let p: SocketAddr = format!("198.51.100.{i}:40000").parse().unwrap();
+            table.record_pending(p);
+            assert!(table.confirm(p));
+        }
+        assert_eq!(table.authenticated.len(), 4);
+        assert!(!table.authenticated.contains_key(&auth_peer));
+    }
+
+    #[tokio::test]
+    async fn forged_non_mm_packet_cannot_hijack_established_mimic_peer() {
+        let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server_sock.local_addr().unwrap();
+        let carrier = make_test_mimic_carrier(server_sock, true);
+
+        let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_sock.local_addr().unwrap();
+
+        // 1) Client establishes a valid Mimic Fake-TCP session via SYN + DATA.
+        //    (eBPF ingress writes TCP header data-offset in bytes at offset 2: 32B for SYN, 20B for DATA.)
+        let mut syn = build_mimic_syn_packet(TCP_FLAG_SYN, 100, 0, false);
+        syn[2] = 32;
+        client_sock.send_to(&syn, server_addr).await.unwrap();
+        let mut data = build_mimic_data_packet(TCP_FLAG_PSH | TCP_FLAG_ACK, 101, 0, b"mimic-hello");
+        data[2] = 20;
+        client_sock.send_to(&data, server_addr).await.unwrap();
+
+        let mut buf = [0u8; 256];
+        let (n, src) = tokio::time::timeout(Duration::from_secs(2), carrier.recv_inner(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(src, client_addr);
+        assert_eq!(&buf[..n], b"mimic-hello");
+        assert!(carrier.peers.lock().unwrap().contains_key(&client_addr));
+
+        // Drain the SYN+ACK sent back to client_sock.
+        let mut tmp = [0u8; 256];
+        let _ = tokio::time::timeout(Duration::from_millis(200), client_sock.recv_from(&mut tmp)).await;
+
+        // 2) Forged non-"MM" packet from client_addr arrives, followed by a valid Mimic DATA packet.
+        //    recv_inner MUST drop the stray non-"MM" packet and deliver only the valid Mimic packet.
+        client_sock.send_to(b"FORGED_RAW_UDP", server_addr).await.unwrap();
+        let mut data2 =
+            build_mimic_data_packet(TCP_FLAG_PSH | TCP_FLAG_ACK, 114, 0, b"mimic-second");
+        data2[2] = 20;
+        client_sock.send_to(&data2, server_addr).await.unwrap();
+
+        let (n2, src2) = tokio::time::timeout(Duration::from_secs(2), carrier.recv_inner(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(src2, client_addr);
+        assert_eq!(&buf[..n2], b"mimic-second");
+        assert!(!carrier.raw_udp_peers.lock().unwrap().contains(&client_addr));
+
+        // Even calling confirm_authenticated_peer for an active Mimic peer is a no-op.
+        carrier.confirm_authenticated_peer(client_addr);
+        assert!(!carrier.raw_udp_peers.lock().unwrap().contains(&client_addr));
+
+        // 3) Replies to client_addr still use Mimic framing ("MMC"), NOT raw UDP.
+        carrier.send_inner(client_addr, b"reply").await.unwrap();
+        let (rn, _) = client_sock.recv_from(&mut tmp).await.unwrap();
+        assert!(rn >= 12 && &tmp[0..3] == b"MMC");
+    }
+
+    #[tokio::test]
+    async fn confirm_authenticated_peer_promotes_pending_to_authenticated_and_mimic_clears_it() {
+        let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server_sock.local_addr().unwrap();
+        let carrier = make_test_mimic_carrier(server_sock, true);
+
+        let raw_client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let raw_addr = raw_client.local_addr().unwrap();
+
+        raw_client.send_to(b"raw-client-hello", server_addr).await.unwrap();
+        let mut buf = [0u8; 256];
+        let (n, src) = carrier.recv_inner(&mut buf).await.unwrap();
+        assert_eq!(src, raw_addr);
+        assert_eq!(&buf[..n], b"raw-client-hello");
+        {
+            let guard = carrier.raw_udp_peers.lock().unwrap();
+            assert!(guard.pending.contains_key(&raw_addr));
+            assert!(!guard.authenticated.contains_key(&raw_addr));
+        }
+
+        carrier.confirm_authenticated_peer(raw_addr);
+        {
+            let guard = carrier.raw_udp_peers.lock().unwrap();
+            assert!(!guard.pending.contains_key(&raw_addr));
+            assert!(guard.authenticated.contains_key(&raw_addr));
+        }
+
+        // Valid Mimic SYN from raw_addr transitions it back to Mimic and clears fallback tables.
+        let mut syn = build_mimic_syn_packet(TCP_FLAG_SYN, 500, 0, false);
+        syn[2] = 32;
+        raw_client.send_to(&syn, server_addr).await.unwrap();
+        let mut data = build_mimic_data_packet(TCP_FLAG_PSH | TCP_FLAG_ACK, 501, 0, b"upgraded");
+        data[2] = 20;
+        raw_client.send_to(&data, server_addr).await.unwrap();
+        let (n2, src2) = tokio::time::timeout(Duration::from_secs(2), carrier.recv_inner(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(src2, raw_addr);
+        assert_eq!(&buf[..n2], b"upgraded");
+        assert!(!carrier.raw_udp_peers.lock().unwrap().contains(&raw_addr));
     }
 }
 
