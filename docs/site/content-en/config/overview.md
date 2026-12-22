@@ -22,63 +22,63 @@ capture: {}
 proxy: {}
 ```
 
-The root struct uses `#[serde(deny_unknown_fields, rename_all = "kebab-case")]`. Unknown fields fail validation immediately. Only `.yaml` / `.yml` files are accepted, and relative paths resolve against the config file directory.
+The configuration file must have the extension `.yaml` or `.yml`. Relative paths are resolved from the directory of the configuration file. The root struct uses `#[serde(deny_unknown_fields, rename_all = "kebab-case")]`, so a file with unknown fields fails validation.
 
 **`config`**: [ConfigObject](/docs/config/config/)
 
-Core runtime settings, data directory, logging, process lookup, persistence, and updates.
+Data directory, logging, process lookup, persistence and updates.
 
 **`perf`**: [PerfObject](/docs/config/perf/)
 
-Performance profile, IP/domain matchers, cache sizes, allocator tuning, and SIMD dispatch. Default `profile: client` (alias `balanced`).
+Performance profile, IP and domain matchers, cache sizes, allocator settings and SIMD selection. The default is `profile: client` (alias `balanced`).
 
 **`stats`**: [StatsObject](/docs/config/stats/)
 
-On-demand traffic accounting switches and `stat.db` persistence. Follows `api.enable` by default.
+Switches for traffic accounting and its persistence in `stat.db`. By default they follow `api.enable`.
 
 **`api`**: [ApiObject](/docs/config/api/)
 
-REST/WebSocket controller and `/ui` static assets. Default `enable: false`. See [WebAPI](/docs/other/webapi/).
+The REST and WebSocket controller, and the static files served at `/ui`. The default is `enable: false`. See [WebAPI](/docs/other/webapi/).
 
 **`users`**: \[[UserObject](/docs/config/users/)\]
 
-Global user directory and shared `traffic-limit` hard quotas. Default empty array.
+Global users and their shared `traffic-limit` quotas. The default is an empty array.
 
 **`inbounds`**: \[[InboundObject](/docs/config/inbounds/)\]
 
-Inbound listeners. **Required** (at least 1 item).
+Inbound listeners. Required. Must contain at least 1 item.
 
 **`outbounds`**: \[[OutboundObject](/docs/config/outbounds/)\]
 
-Outbound nodes. `DIRECT` and `REJECT` are built-in and may be overridden by name.
+Outbound nodes. `DIRECT` and `REJECT` are built in and can be overridden by name.
 
 **`groups`**: \[[GroupObject](/docs/config/group/)\]
 
-`select` policy groups and `dialer` chaining groups. Default empty array.
+`select` groups for choosing outbounds and `dialer` groups for proxy chains. The default is an empty array.
 
 **`route`**: `[string]`
 
-Ordered routing rules, `SLOT` anchors, and `LUA` scripts. **Required** (at least 1 item). See [route](/docs/config/route/).
+Routing rules, `SLOT` anchors and `LUA` scripts, in order. Required. Must contain at least 1 item. See [route](/docs/config/route/).
 
 **`dns`**: [DnsObject](/docs/config/dns/)
 
-Dual-stack Fake-IP DNS server, upstreams, static `hosts`, and port-53 hijack. Default `enable: true`, `127.0.0.1:1053`.
+The dual-stack Fake-IP DNS server, its upstreams, static `hosts` and port 53 hijacking. The default is `enable: true` on `127.0.0.1:1053`.
 
 **`sniffer`**: [SnifferObject](/docs/config/sniffer/)
 
-First-packet HTTP `Host`, TLS SNI, and QUIC Initial SNI sniffing. Default `enable: false`.
+Reads the domain from the HTTP `Host` header, the TLS SNI or the QUIC Initial SNI. The default is `enable: false`.
 
 **`mitm`**: [MitmObject](/docs/config/mitm/)
 
-Local HTTPS interception, root CA, and rewrite rules. Default `enable: false`.
+Local HTTPS decryption, the root CA and rewrite rules. The default is `enable: false`.
 
 **`capture`**: [CaptureObject](/docs/config/capture/)
 
-Ring-buffer HTTP / MITM HTTPS traffic capture. Default `enable: false`.
+Records HTTP traffic, and HTTPS traffic decrypted by MITM, in a ring buffer. The default is `enable: false`.
 
 **`proxy`**: [ProxyObject](/docs/config/tun/)
 
-Platform `tun` capture and GNOME `system-proxy`. Disabled by default.
+TUN capture (`tun`) and the GNOME system proxy (`system-proxy`). Disabled by default.
 
 ## CLI
 
@@ -88,11 +88,13 @@ calibox-core --check -c config.yaml          # Validate only (alias -t)
 calibox-core -d /etc/calibox -c config.yaml  # Set working directory
 ```
 
+See [Command Line](/docs/other/cli/) for all options.
+
 ## Complete Reference YAML
 
-Mirrors `examples/linux.yaml` and includes all 14 top-level blocks and optional variants.
+The example mirrors `examples/linux.yaml`. It includes all 14 top-level blocks and their optional variants.
 
-> Note: `fec.recovery`, `fec.overhead-price-milli`, and `fec.exogenous-delay-filter` exist only on branch `feat/adtp-recovery-v2` and are rejected by `main`. See [ADTP](/docs/protocols/adtp/).
+> Warning: `fec.recovery`, `fec.overhead-price-milli` and `fec.exogenous-delay-filter` exist only on the branch `feat/adtp-recovery-v2`. `main` rejects them. See [ADTP](/docs/protocols/adtp/).
 
 ```yaml
 # Calibox Linux config example (validate: cargo run --locked -- --check -c examples/linux.yaml)

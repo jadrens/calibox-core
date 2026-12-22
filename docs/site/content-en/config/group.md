@@ -18,32 +18,36 @@ groups:
     proxies: [hop-a, DIRECT]
 ```
 
-Policy selection groups and outbound chaining dialer groups. `mode: global` routes through the `GLOBAL` group.
+Groups of outbounds. A `select` group chooses the outbound for matched traffic, and a `dialer` group chooses the upstream hop of a proxy chain. With `mode: global`, all traffic goes through the `GLOBAL` group.
 
 ## GroupObject
 
 **`name`**: `string`
 
-Required. Globally unique; `dialer` groups cannot be named `GLOBAL`.
+The name of the group. Required. It must be globally unique, and a `dialer` group cannot be named `GLOBAL`.
 
 **`type`**: `string`
 
-Required. `select` (defaults to first entry, supports nested acyclic groups, persisted in `<data-dir>/select.db`) or `dialer` (no nesting).
+The type of the group. Required. Available values:
+
+- `select`: uses the first entry by default. Groups can be nested without cycles. The selection is saved in `<data-dir>/select.db`.
+- `dialer`: cannot be nested.
 
 **`proxies`**: `[string]`
 
-Required non-empty list of outbound or child group names.
+The outbounds or child groups in this group. Required. Must not be empty.
 
 **`enable-hidden`**: `bool`
 
-`dialer` only, default `true`. Set `false` to expose in `/proxies` and persist in `select.db`.
+Whether to hide the group. This option is only valid for `dialer` groups. Default value is `true`. When set to `false`, the group is listed in `/proxies` and its selection is saved in `select.db`.
 
 **`switch-behavior`**: `string`
 
-Default `reset-conn` (alias `switch-behaviour`). Controls how active connections routed through this group are handled when the selected outbound changes:
-- `reset-conn` (default): immediately resets active connections depending on this group so clients reconnect over the new outbound.
-- `keep-conn`: keeps existing connections on the previous outbound; only new connections use the new selection.
-- `trans-conn`: attempts seamless migration onto the new outbound for eligible connections, falling back to resetting non-migratable ones.
+How active connections through this group are handled when the selected outbound changes. Default value is `reset-conn`. The alias `switch-behaviour` is also accepted. Available values:
+
+- `reset-conn`: resets the active connections that depend on this group, so clients reconnect through the new outbound.
+- `keep-conn`: keeps existing connections on the previous outbound. Only new connections use the new selection.
+- `trans-conn`: tries to migrate eligible connections to the new outbound, and resets those that cannot be migrated.
 
 ## `dialer-proxy` & `allowed-dialer-group`
 
@@ -59,11 +63,14 @@ outbounds:
 
 **`dialer-proxy`**: `string`
 
-Optional upstream outbound or `dialer` group name (`null` forbidden). Acyclic validation across all members, max chain length `16`.
+The upstream outbound or `dialer` group used to reach this outbound. Optional. `null` is not allowed. Cycles are checked across all members, and a chain can have at most `16` hops.
 
 **`allowed-dialer-group`**: `[string]`
 
-Optional whitelist for `PUT /dialers/{name}`; `[]` forbids runtime overrides; omitted allows all `dialer` groups (`null` forbidden).
+The `dialer` groups that `PUT /dialers/{name}` may select for this outbound. Optional. If not specified, all `dialer` groups are allowed. `[]` forbids runtime overrides, and `null` is not allowed.
 
-- `direct`, `reject`, and `adtp-*` outbounds cannot set `dialer-proxy` themselves (they may be targeted as upstream hops).
-- `http`/`https` are TCP-only; `socks5` and native `ss`/`ss2022` UDP require UDP-capable upstream hops; `hy2` disables `ports` hopping when chained; `tcp-plug-sip003` cannot be chained.
+- `direct`, `reject` and `adtp-*` outbounds cannot set `dialer-proxy`. They can still be used as an upstream hop.
+- `http`/`https` outbounds carry TCP only.
+- UDP over `socks5` and native UDP over `ss`/`ss2022` require upstream hops that support UDP.
+- `hy2` does not use `ports` hopping when chained.
+- `tcp-plug-sip003` cannot be chained.

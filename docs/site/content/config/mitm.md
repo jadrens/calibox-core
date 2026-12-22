@@ -28,47 +28,47 @@ mitm:
   module-files: []
 ```
 
-本地 HTTPS MITM 解密与 HTTP(S) 重写引擎。与 [capture / 抓包](/docs/config/capture/) 同时关闭时 TCP 保持零拷贝直通。
+在本地解密 HTTPS，并重写 HTTP(S) 报文．MITM 与 [capture / 抓包](/docs/config/capture/) 都关闭时，TCP 仍走零拷贝直通．
 
 **`enable`**: `bool`
 
-默认 `false`。总开关，支持 `PATCH /capture/status`。
+是否启用 MITM．默认为 `false`．运行时可以通过 `PATCH /capture/status` 开关．
 
 **`ca-cert` / `ca-key`**: `string`
 
-可选，须成对配置。省略时自动在 `data-dir` 生成 10 年 ECDSA P-256 CA（权限 `0600`）。
+CA 证书和私钥的路径．可选，两者必须同时配置．省略时在 `data-dir` 下自动生成有效期为 10 年的 ECDSA P-256 CA，文件权限为 `0600`．
 
 **`cert-db`**: `string`
 
-可选。CA 与叶证书缓存 SQLite（叶证书 365 天，LRU `512`）。
+缓存 CA 和叶证书的 SQLite 文件路径．可选．叶证书有效期为 365 天，按 LRU 最多缓存 `512` 张．
 
 **`hosts`**: `[string]`
 
-默认 `[]`。精确、`*.`、`*suffix`、`*`、IP（禁中间通配如 `a*.example.com`）。
+需要解密的主机列表．默认为 `[]`．支持精确域名、`*.`、`*suffix`、`*` 和 IP．通配符不能出现在中间，例如 `a*.example.com`．
 
 **`excluded-hosts`**: `[string]`
 
-默认 `[]`。豁免列表，优先级高于 `hosts`。
+不解密的主机列表．默认为 `[]`．优先级高于 `hosts`．
 
 **`skip-cert-verify`**: `bool`
 
-默认 `false`。连接上游源站时是否跳过 TLS 校验。
+连接上游源站时是否跳过 TLS 证书校验．默认为 `false`．
 
 **`max-body-size`**: `usize`
 
-默认 `4194304`（4 MiB）。范围 `1..=64 MiB`，超出流式透传不改写。
+可改写的正文大小上限．默认为 `4194304`（4 MiB），取值范围为 `1..=64 MiB`．超出上限的正文直接流式转发，不改写．
 
 **`rewrites`**: \[[RewriteObject](#rewriteobject)\]
 
-默认 `[]`。结构化重写规则列表。
+结构化重写规则列表．默认为 `[]`．
 
 **`rewrite-rules`**: `[string]`
 
-默认 `[]`。Surge / Loon / QX 单行重写规则语法。
+单行重写规则列表，使用 Surge、Loon 或 QX 语法．默认为 `[]`．
 
 **`module-files`**: `[string]`
 
-默认 `[]`。外部 `.sgmodule` / `.conf` 模块文件路径。
+外部模块文件的路径列表，支持 `.sgmodule` 和 `.conf`．默认为 `[]`．
 
 ## RewriteObject
 
@@ -85,29 +85,34 @@ mitm:
 
 **`name`**: `string`
 
-可选。规则名称。
+规则名称．可选．
 
 **`kind`**: `string`
 
-必填。`url` | `request-header` | `response-header` | `request-body` | `response-body`。
+规则的作用对象．必填．可选值为 `url`、`request-header`、`response-header`、`request-body` 和 `response-body`．
 
 **`pattern`**: `string`
 
-必填。匹配 URL 的正则表达式。
+匹配 URL 的正则表达式．必填．
 
 **`action`**: `string`
 
-必填。`url`：`302` / `307` / `reject` / `reject-200` / `reject-img` / `reject-dict` / `reject-array`；`*-header`：`add` / `replace` / `del`；`*-body`：`replace`。
+命中后执行的动作．必填．可选值取决于 `kind`：
+
+- `url`：`302`、`307`、`reject`、`reject-200`、`reject-img`、`reject-dict` 和 `reject-array`．
+- `*-header`：`add`、`replace` 和 `del`．
+- `*-body`：`replace`．
 
 **`target`**: `string`
 
-可选。目标头名、重定向 URL 或 Body 搜索正则。
+目标头名、重定向 URL 或正文搜索正则．可选．
 
 **`value`**: `string`
 
-可选。写入值或替换文本。
+写入的值或替换文本．可选．
 
 ## 编码与超时
 
-- 命中 `response-body` 规则时，自动收缩 `Accept-Encoding` 为 `gzip, x-gzip, deflate, identity`（剔除 `br`/`zstd`）。不支持的响应编码原样透传并每 30s 限流告警一次。
-- 内置超时（不可配置）：TLS 握手 `10s`、请求空闲 `60s`、等响应头 `300s`、响应体空闲 `600s`、升级半关闭 `30s`、头部上限 `64 KiB`。
+- 命中 `response-body` 规则时，`Accept-Encoding` 会缩减为 `gzip, x-gzip, deflate, identity`，去掉 `br` 和 `zstd`．
+- 响应使用了不支持的编码时，内容原样转发，并输出告警，每 30s 最多一次．
+- 以下限制不可配置：TLS 握手超时 `10s`，请求空闲超时 `60s`，等待响应头超时 `300s`，响应体空闲超时 `600s`，升级后半关闭超时 `30s`，头部大小上限 `64 KiB`．

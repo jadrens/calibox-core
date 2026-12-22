@@ -16,7 +16,7 @@ inbounds:
         password: my-password
 ```
 
-`inbounds` 为必填非空数组，定义所有入站监听器。所有入站均启用 `deny_unknown_fields` 且禁止 `bind-address`。
+`inbounds` 是必填的非空数组，定义所有入站监听器．所有入站都启用了 `deny_unknown_fields`，并且不接受 `bind-address`．
 
 | `type` | 文档 |
 | --- | --- |
@@ -30,23 +30,23 @@ inbounds:
 
 **`name`**: `string`
 
-必填。唯一入站名称，供 `IN-NAME`、`proxy.tun.inbound`、`proxy.system-proxy.inbound` 引用。
+入站名称．必填，不能重复．供 `IN-NAME`、`proxy.tun.inbound` 和 `proxy.system-proxy.inbound` 引用．
 
 **`type`**: `string`
 
-必填。协议类型：`http` | `https` | `socks5` | `mixed` | `tproxy` | `ss` | `ss2022` | `hy2` | `vless`。
+入站协议类型．必填．可选值为 `http`、`https`、`socks5`、`mixed`、`tproxy`、`ss`、`ss2022`、`hy2` 和 `vless`．
 
 **`listen`**: `string`
 
-必填。监听 `IP:port`。端口 `< 1024` 需 `CAP_NET_BIND_SERVICE`。
+监听地址，格式为 `IP:port`．必填．端口 `< 1024` 时需要 `CAP_NET_BIND_SERVICE`．
 
 **`interface-name`**: `string`
 
-可选。`1..=15` 字节网卡名，调用 `SO_BINDTODEVICE`（需 `CAP_NET_RAW`）；不同网卡可复用同端口。
+监听套接字绑定的网卡名，长度为 `1..=15` 字节．可选．通过 `SO_BINDTODEVICE` 绑定，需要 `CAP_NET_RAW`．绑定不同网卡的入站可以使用相同端口．
 
 **`users`**: \[[UserObject](#userobject)\]
 
-可选。入站认证列表；省略则免认证。
+入站认证用户列表．可选，省略时不认证．
 
 ### UserObject
 
@@ -63,15 +63,15 @@ inbounds:
 
 **`username`**: `string`
 
-内联认证用户名（与 `user` 互斥）。
+内联认证的用户名．不能与 `user` 同时使用．
 
 **`password`**: `string`
 
-内联认证口令（与 `user` 互斥）。
+内联认证的口令．不能与 `user` 同时使用．
 
 **`user`**: `string` | `{ name: string }` | `{ id: string | uint64 }`
 
-引用顶层 `users` 中已定义的用户。
+引用顶层 `users` 中已定义的用户．
 
 ## HTTP
 
@@ -85,11 +85,11 @@ inbounds:
         password: my-password
 ```
 
-HTTP/1.1 与 `CONNECT` 代理，不支持 UDP。普通请求逐请求独立选路；认证失败返回 `407`，拨号失败返回 `502`（不回退直连）。
+HTTP/1.1 与 `CONNECT` 代理，不支持 UDP．普通 HTTP 请求逐个选路．认证失败时返回 `407`．拨号失败时返回 `502`，不会改为直连．
 
 **`users`**: \[[UserObject](#userobject)\]
 
-可选。Basic 认证用户列表。内联 `username` 禁含 `:`，`password` 非空。
+Basic 认证用户列表．可选．内联的 `username` 不能包含 `:`，`password` 不能为空．
 
 ## HTTPS
 
@@ -106,15 +106,15 @@ inbounds:
         password: my-password
 ```
 
-TLS 封装的 HTTP/1.1 与 `CONNECT` 代理，不支持 UDP。仅 `type: https` 允许 `tls` 字段。
+经 TLS 加密的 HTTP/1.1 与 `CONNECT` 代理，不支持 UDP．在 HTTP、SOCKS5 和 Mixed 等本地代理入站中，只有 `type: https` 可以使用 `tls` 字段．
 
 **`tls`**: [TlsObject](#tlsobject)
 
-必填。服务端证书与私钥配置。
+服务端证书与私钥配置．必填．
 
 **`users`**: \[[UserObject](#userobject)\]
 
-可选。Basic 认证用户列表。内联 `username` 禁含 `:`，`password` 非空。
+Basic 认证用户列表．可选．内联的 `username` 不能包含 `:`，`password` 不能为空．
 
 ### TlsObject
 
@@ -126,11 +126,11 @@ tls:
 
 **`cert`**: `string`
 
-必填。服务端证书链 PEM 文件路径，相对 YAML 目录解析。
+服务端证书链的 PEM 文件路径．必填．相对路径以 YAML 文件所在目录为基准．
 
 **`key`**: `string`
 
-必填。服务端私钥 PEM 文件路径，相对 YAML 目录解析。
+服务端私钥的 PEM 文件路径．必填．相对路径以 YAML 文件所在目录为基准．
 
 ## SOCKS5
 
@@ -144,11 +144,11 @@ inbounds:
         password: my-password
 ```
 
-支持 TCP `CONNECT` 与 `UDP ASSOCIATE`。握手超时 `30s`；单控制连接最多 `64` 个 UDP 目标会话，空闲 `60s` 回收。
+SOCKS5 代理，支持 TCP `CONNECT` 与 `UDP ASSOCIATE`．握手超时为 `30s`．每个控制连接最多有 `64` 个 UDP 目标会话，会话空闲 `60s` 后回收．
 
 **`users`**: \[[UserObject](#userobject)\]
 
-可选。RFC 1929 认证用户列表。内联 `username` 与 `password` 均限 `1..=255` 字节。
+RFC 1929 认证用户列表．可选．内联的 `username` 与 `password` 长度均为 `1..=255` 字节．
 
 ## Mixed
 
@@ -162,11 +162,11 @@ inbounds:
         password: my-password
 ```
 
-单端口按首字节 `0x05` 识别 SOCKS5（含 `UDP ASSOCIATE`），其余按 HTTP/1.1 处理。
+在同一端口上同时提供 SOCKS5 和 HTTP 代理．首字节为 `0x05` 时按 SOCKS5 处理，支持 `UDP ASSOCIATE`．其余连接按 HTTP/1.1 处理．
 
 **`users`**: `[UserObject]`
 
-可选。内联 `username` 禁含 `:` 且限 `1..=255` 字节，`password` 限 `1..=255` 字节。
+认证用户列表．可选．内联的 `username` 不能包含 `:`．`username` 与 `password` 的长度均为 `1..=255` 字节．
 
 ## TPROXY
 
@@ -181,27 +181,31 @@ inbounds:
     enable-endpoint-independent-nat: false
 ```
 
-仅 Linux / Android 支持，启用 `IP_TRANSPARENT` / `IPV6_TRANSPARENT` 与 `IP_RECVORIGDSTADDR` / `IPV6_RECVORIGDSTADDR`。需 `CAP_NET_ADMIN`，其他平台 `--check` 直接报错。
+TCP 和 UDP 透明代理，仅支持 Linux 和 Android，需要 `CAP_NET_ADMIN`．在其他平台上，`--check` 会直接报错．
 
-> 注意：配合 `nftables` 需自行维护 `ip rule`、`ip route local 0.0.0.0/0 dev lo` 与 `tproxy` 规则，并放行匹配 `routing-mark` 的出站流量。
+该入站会启用套接字选项 `IP_TRANSPARENT`、`IPV6_TRANSPARENT`、`IP_RECVORIGDSTADDR` 和 `IPV6_RECVORIGDSTADDR`．
+
+> 注意：配合 `nftables` 使用时，需要自行维护 `ip rule`、`ip route local 0.0.0.0/0 dev lo` 和 `tproxy` 规则，并放行匹配 `routing-mark` 的出站流量．
 
 **`enable-tcp`**: `bool`
 
-默认 `true`。TCP 透明代理开关，与 `enable-udp` 至少开启一项。
+是否启用 TCP 透明代理．默认为 `true`．`enable-tcp` 与 `enable-udp` 至少要开启一项．
 
 **`enable-udp`**: `bool`
 
-默认 `true`。UDP 透明代理开关。回包套接字自动设置 `SO_MARK`（套接字池上限 `256`）。
+是否启用 UDP 透明代理．默认为 `true`．回包套接字会自动设置 `SO_MARK`，套接字池上限为 `256`．
 
 **`max-udp-sessions`**: `usize`
 
-默认 `2048`。最大并发 UDP 会话数（`>= 1`）。
+并发 UDP 会话数上限．默认为 `2048`，必须 `>= 1`．
 
 **`enable-endpoint-independent-nat`**: `bool`
 
-默认 `false`。直连 IP 目标的 UDP 会话是否启用 Fullcone NAT。
+是否为直连 IP 目标的 UDP 会话启用 Fullcone NAT．默认为 `false`．
 
-目标端口等于监听端口且 IP 为监听/回环/未指定/本机地址时判为自环拒绝。命中无配额、无 `dialer-proxy` 的 `DIRECT` 或 `dirtls-reality-vision` 时走 Linux `splice(2)` 零拷贝。
+目标端口等于监听端口，且目标 IP 为监听地址、回环地址、未指定地址或本机地址时，连接会被判为自环并拒绝．
+
+命中 `DIRECT` 或 `dirtls-reality-vision`，且没有配额和 `dialer-proxy` 时，使用 Linux `splice(2)` 零拷贝转发．
 
 ## Shadowsocks
 
@@ -222,36 +226,41 @@ inbounds:
     password: '<Base64 密钥>'
 ```
 
-`ss` 为 SIP004 AEAD，`ss2022` 为 SIP022。两者字段相同，仅 `cipher` 取值与 `password` 格式不同。协议细节见 [Shadowsocks](/docs/protocols/shadowsocks/)。
+`ss` 对应 SIP004 AEAD，`ss2022` 对应 SIP022．两者字段相同，只有 `cipher` 的取值和 `password` 的格式不同．协议细节见 [Shadowsocks](/docs/protocols/shadowsocks/)．
 
 **`cipher`**: `string`
 
-必填。
+加密套件．必填．可选值取决于入站类型．
 
-- `ss`：标准 `aes-128-gcm` | `aes-256-gcm` | `chacha20-ietf-poly1305`；Calibox 专有 `none` | `plain` | `chacha8-lite` | `chacha8-ietf-poly1305` | `chacha12-ietf-poly1305`。
-- `ss2022`：标准 `2022-blake3-aes-128-gcm`（16B 密钥）| `2022-blake3-aes-256-gcm`（32B）| `2022-blake3-chacha20-poly1305`（32B）；Calibox 专有 `2022-blake3-none` | `2022-blake3-chacha8-lite` | `2022-blake3-chacha8-poly1305` | `2022-blake3-chacha12-poly1305`（16B / 32B 均可）。
+- `ss` 的标准套件为 `aes-128-gcm`、`aes-256-gcm` 和 `chacha20-ietf-poly1305`．
+- `ss` 的 Calibox 专有套件为 `none`、`plain`、`chacha8-lite`、`chacha8-ietf-poly1305` 和 `chacha12-ietf-poly1305`．
+- `ss2022` 的标准套件为 `2022-blake3-aes-128-gcm`（16B 密钥）、`2022-blake3-aes-256-gcm`（32B 密钥）和 `2022-blake3-chacha20-poly1305`（32B 密钥）．
+- `ss2022` 的 Calibox 专有套件为 `2022-blake3-none`、`2022-blake3-chacha8-lite`、`2022-blake3-chacha8-poly1305` 和 `2022-blake3-chacha12-poly1305`，密钥可以为 16B 或 32B．
 
-> 注意：Calibox 专有套件不兼容标准客户端，仅限 Calibox 两端互通。
+> 注意：Calibox 专有套件不兼容标准客户端，只能在两端都是 Calibox 时使用．
 
 **`password`**: `string`
 
-`ss` 为预共享口令（`none` / `plain` 可留空）；`ss2022` 为 Base64 编码主密钥，长度须与 `cipher` 匹配。与 `user` 互斥。
+共享口令或主密钥．不能与 `user` 同时使用．
+
+- `ss` 使用预共享口令．套件为 `none` 或 `plain` 时可以留空．
+- `ss2022` 使用 Base64 编码的主密钥，长度必须与 `cipher` 匹配．
 
 **`user`**: `string` | `object`
 
-可选。引用顶层 `users` 中的用户口令，与 `password` 互斥。
+引用顶层 `users` 中的用户口令．可选．不能与 `password` 同时使用．
 
 **`enable-udp`**: `bool`
 
-默认 `true`。同时监听同端口原生 UDP，并接受 UoT（UDP-over-TCP）。
+是否在同一端口监听原生 UDP，并接受 UoT（UDP-over-TCP）．默认为 `true`．
 
 **`enable-tfo`**: `bool`
 
-默认 `false`。启用 TCP Fast Open。
+是否启用 TCP Fast Open．默认为 `false`．
 
 **`transport`**: [SsTransportObject](#sstransportobject)
 
-可选。传输层与插件封装，省略时为 `tcp`。
+传输层与插件配置．可选，省略时为 `tcp`．
 
 ### SsTransportObject
 
@@ -266,17 +275,17 @@ transport:
 
 **`type`**: `string`
 
-默认 `tcp`。可选值：
+传输类型．默认为 `tcp`．
 
-- `tcp`：原生 TCP。
-- `tcp-plug-obfs`：内置 simple-obfs。`config`：`mode`（`http` 默认 | `tls`）、`host`、`uri`（默认 `/`）。
-- `ws-plug-v2ray`：内置 v2ray-plugin。`config`：`mode`（固定 `websocket`）、`host`、`path`（默认 `/`）、`tls`（默认 `false`）、`certificate`、`private-key`（`tls: true` 时必填）。
-- `tcp-plug-sip003`：外部 SIP003 插件进程。`config`：`plugin`（可执行文件）、`opts`（传给 `SS_PLUGIN_OPTIONS`）。不支持 `interface-name`。
-- `adtp-udp` | `adtp-ftcp-mimic` | `adtp-ftcp-tun`：承载于 ADTP，`config` 见 [ADTP](#adtp)。
+- `tcp`：原生 TCP．
+- `tcp-plug-obfs`：内置的 simple-obfs．`config` 的字段为 `mode`（可选值为 `http` 和 `tls`，默认为 `http`）、`host` 和 `uri`（默认为 `/`）．
+- `ws-plug-v2ray`：内置的 v2ray-plugin．`config` 的字段为 `mode`（固定为 `websocket`）、`host`、`path`（默认为 `/`）、`tls`（默认为 `false`）、`certificate` 和 `private-key`．`tls: true` 时必须填写证书和私钥．
+- `tcp-plug-sip003`：外部 SIP003 插件进程．`config` 的字段为 `plugin`（可执行文件）和 `opts`（传给 `SS_PLUGIN_OPTIONS`）．不支持 `interface-name`．
+- `adtp-udp`、`adtp-ftcp-mimic` 和 `adtp-ftcp-tun`：由 ADTP 承载，`config` 见 [ADTP](#adtp)．
 
 **`config`**: `object` | `string`
 
-随 `type` 变化；插件类传输也接受 SIP003 分号字符串。`tcp` 时须省略。
+传输配置，内容取决于 `type`．插件类传输也接受以分号分隔的 SIP003 字符串．`type` 为 `tcp` 时必须省略．
 
 ## Hysteria 2
 
@@ -303,39 +312,39 @@ inbounds:
       bbr-profile: standard
 ```
 
-Hysteria 2（QUIC / HTTP3）入站，监听 UDP。协议细节见 [Hysteria 2](/docs/protocols/hysteria2/)。
+Hysteria 2 入站，基于 QUIC / HTTP3，监听 UDP 端口．协议细节见 [Hysteria 2](/docs/protocols/hysteria2/)．
 
 **`users`**: `[object]`
 
-必填非空。每项为内联 `auth: string` 或 `user` 引用顶层 `users`。
+认证用户列表．必填，不能为空．每一项填写内联的 `auth: string`，或者用 `user` 引用顶层 `users`．
 
 **`enable-udp`**: `bool`
 
-默认 `true`。允许通过 QUIC Datagram 转发 UDP。
+是否允许通过 QUIC Datagram 转发 UDP．默认为 `true`．
 
 **`udp-idle-timeout`**: `u64`
 
-默认 `60`。UDP 会话空闲超时秒数（`2..=600`，`0` 取默认）。
+UDP 会话的空闲超时，单位为秒．默认为 `60`，取值范围为 `2..=600`．设为 `0` 时使用默认值．
 
 **`enable-zero-rtt`**: `bool`
 
-默认 `false`。允许客户端 0-RTT：持有会话票据的客户端可随 `ClientHello` 发送认证与首包数据。
+是否允许客户端使用 0-RTT．默认为 `false`．开启后，持有会话票据的客户端可以随 `ClientHello` 发送认证请求和首包数据．
 
 **`hop-ports`**: `string`
 
-可选。端口跳跃附加监听端口，如 `'20000-20010'`，最多展开 `256` 个套接字。
+端口跳跃使用的附加监听端口，如 `'20000-20010'`．可选．最多展开为 `256` 个套接字．
 
 **`tls`**: [Hy2TlsObject](#hy2tlsobject)
 
-必填。服务端证书。
+服务端证书配置．必填．
 
 **`security`**: [Hy2SecurityObject](#hy2securityobject)
 
-默认 `{ type: none }`。混淆或伪装。
+混淆或伪装配置．默认为 `{ type: none }`．
 
 **`quic`**: [QuicObject](#quicobject)
 
-可选。QUIC 拥塞控制与窗口参数。
+QUIC 拥塞控制与窗口参数．可选．
 
 ### Hy2TlsObject
 
@@ -351,15 +360,21 @@ tls:
 
 **`certs`**: `[object]`
 
-必填非空。每项提供 `cert-file` / `cert`（内联 PEM 行）与 `key-file` / `key`，可选 `server-names`（省略时取证书 SAN / CN）。按精确域名 > 单级通配符 > 首项匹配。
+证书列表．必填，不能为空．
+
+- 证书用 `cert-file` 指定文件，或用 `cert` 填写内联 PEM 行．
+- 私钥用 `key-file` 或 `key` 指定．
+- `server-names` 可选，省略时取证书中的 SAN / CN．
+
+选择证书时，精确域名优先，其次是单级通配符，都不匹配时使用第一项．
 
 **`alpn`**: `[string]`
 
-默认 `[h3]`。
+TLS ALPN 列表．默认为 `[h3]`．
 
 **`client-ca-file` / `client-ca`**: `string` / `[string]`
 
-可选，二选一。启用 mTLS 客户端证书校验。
+用于校验客户端证书的 CA．可选，两者只能选择一项．设置后启用 mTLS．
 
 ### Hy2SecurityObject
 
@@ -373,14 +388,14 @@ security:
 
 **`type`**: `string`
 
-`none`（默认）| `obfs` | `masque`。
+混淆或伪装类型．可选值为 `none`、`obfs` 和 `masque`．默认为 `none`．
 
-- `obfs`：`config.type` 固定 `salamander`，`config.password` 为 `4..=4096` 字节口令，可选 `max-packet-size`（`1208..=65507`）。客户端须一致配置。
-- `masque`：未认证的 HTTP/3 请求返回伪装响应。`config.type` 可选：
-  - `'404'`：固定返回 404。
-  - `string`：固定文本，字段 `status-code`（默认 `200`）、`headers`、`content`。
-  - `file`：托管静态目录，字段 `dir`。
-  - `proxy`：反向代理到上游，字段 `url`（`http://` / `https://` / `unix:`）、`enable-rewrite-host`、`enable-x-forwarded`、`disable-cert-verify`。
+- `obfs`：混淆数据包，客户端必须使用相同的配置．`config.type` 固定为 `salamander`．`config.password` 为 `4..=4096` 字节的口令．`max-packet-size` 可选，取值范围为 `1208..=65507`．
+- `masque`：对未认证的 HTTP/3 请求返回伪装响应．`config.type` 的可选值如下：
+  - `'404'`：固定返回 404．
+  - `string`：返回固定文本．字段为 `status-code`（默认为 `200`）、`headers` 和 `content`．
+  - `file`：托管静态目录．字段为 `dir`．
+  - `proxy`：反向代理到上游．字段为 `url`、`enable-rewrite-host`、`enable-x-forwarded` 和 `disable-cert-verify`．`url` 支持 `http://`、`https://` 和 `unix:`．
 
 ### QuicObject
 
@@ -394,47 +409,50 @@ quic:
 
 **`congestion`**: `string`
 
-默认 `bbr`。`bbr` | `cubic` | `reno` | `brutal` | `force-brutal`。
+拥塞控制算法．可选值为 `bbr`、`cubic`、`reno`、`brutal` 和 `force-brutal`．默认为 `bbr`．
 
 **`bbr-profile`**: `string`
 
-默认 `standard`。仅 `bbr` 有效：`standard` | `aggressive` | `conservative`。
+BBR 档位．可选值为 `standard`、`aggressive` 和 `conservative`．默认为 `standard`．仅当拥塞控制算法为 `bbr` 时有效．
 
 **`brutal`**: `object`
 
-仅 `brutal` / `force-brutal` 有效。`up`、`down`（如 `64 Mbps`）、`disable-loss-compensation`（默认 `false`）。`force-brutal` 必填 `up`。
+Brutal 参数．仅当拥塞控制算法为 `brutal` 或 `force-brutal` 时有效．
+
+- `up` 和 `down`：上下行速率，如 `64 Mbps`．使用 `force-brutal` 时必须填写 `up`．
+- `disable-loss-compensation`：是否关闭丢包补偿．默认为 `false`．
 
 **`cwnd`**: `u32`
 
-可选。初始拥塞窗口包数（`4..=20000`），不可与 `brutal` / `force-brutal` 同用。
+初始拥塞窗口的包数．可选，取值范围为 `4..=20000`．不能与 `brutal` 或 `force-brutal` 同时使用．
 
 **`udp-mtu`**: `u16`
 
-可选。`1200..=1452`；启用 Salamander 时上限减 8。
+UDP MTU．可选，取值范围为 `1200..=1452`．启用 Salamander 时上限减少 8．
 
 **`init-stream-receive-window` / `max-stream-receive-window` / `init-connection-receive-window` / `max-connection-receive-window`**: `u64`
 
-可选。流级与连接级接收窗口字节数（`0` 取默认，非零 `>= 16384`）。
+流级与连接级接收窗口的字节数．可选．设为 `0` 时使用默认值，非零时必须 `>= 16384`．
 
 **`max-idle-timeout`**: `u64`
 
-默认 `30`。空闲超时秒数（`4..=120`）。
+连接空闲超时，单位为秒．默认为 `30`，取值范围为 `4..=120`．
 
 **`keep-alive-period`**: `u64`
 
-默认 `10`。心跳间隔秒数（`2..=60`，`0` 关闭）。
+心跳间隔，单位为秒．默认为 `10`，取值范围为 `2..=60`，`0` 表示关闭．
 
 **`max-incoming-streams`**: `u64`
 
-默认 `128`。对端可并发打开的双向流上限。
+对端可以同时打开的双向流上限．默认为 `128`．
 
 **`disable-path-mtu-discovery` / `disable-gso`**: `bool`
 
-默认 `false`。
+是否关闭路径 MTU 发现和 GSO．两项默认均为 `false`．
 
 **`disable-chrome-parrot`**: `bool`
 
-服务端须为 `true` 或省略；Chrome 指纹模拟仅客户端可用。
+是否关闭 Chrome 指纹模拟．该功能只能在客户端使用，因此服务端必须设为 `true` 或省略．
 
 ## VLESS
 
@@ -455,45 +473,51 @@ inbounds:
         short-ids: ['<短标识>', '']
 ```
 
-VLESS 入站，支持 DirTLS、标准 REALITY、TLS、WS、WSS、XHTTP、裸 TCP 与 ADTP 传输。协议细节见 [VLESS / DirTLS](/docs/protocols/dirtls/)。
+VLESS 入站，支持 DirTLS、标准 REALITY、TLS、WS、WSS、XHTTP、裸 TCP 与 ADTP 传输．协议细节见 [VLESS / DirTLS](/docs/protocols/dirtls/)．
 
 **`users`**: `[object]`
 
-必填非空。每项为 `uuid` 或 `user` 引用；可选 `transconf-override` 按用户覆盖 `flow` 与 `vision-seed`（仅 REALITY 类传输）。
+用户列表．必填，不能为空．每一项填写 `uuid`，或者用 `user` 引用顶层用户．
+
+`transconf-override` 可选，用于按用户覆盖 `flow` 与 `vision-seed`，仅对 REALITY 类传输有效．
 
 **`decryption`**: `string`
 
-默认 `none`。或 `mlkem768x25519plus.<native|xorpub|random>....` 后量子内层加密，启用后绕过 DirTLS 拼接与 `splice(2)`。
+VLESS 内层加密方式．默认为 `none`．
+
+使用后量子内层加密时，格式为 `mlkem768x25519plus.<native|xorpub|random>....`．启用后不再使用 DirTLS 拼接与 `splice(2)`．
 
 **`enable-udp`**: `bool`
 
-默认 `true`。允许 XUDP 转发 UDP。
+是否允许通过 XUDP 转发 UDP．默认为 `true`．
 
 **`enable-tfo`**: `bool`
 
-默认 `false`。
+是否启用 TCP Fast Open．默认为 `false`．
 
 **`transport`**: [VlessServerTransportObject](#vlessservertransportobject)
 
-可选。省略时为裸 `tcp`。
+传输层配置．可选，省略时为裸 `tcp`．
 
 ### VlessServerTransportObject
 
 **`type`**: `string`
 
-- `dirtls-reality-vision`：REALITY + DirTLS 拼接 + Vision，需 `splice-secret`。
-- `reality-vision`：标准 Xray REALITY + Vision，须删除 `splice-secret`。
-- `tls` / `ws` / `wss` / `xhttp` / `tcp`：标准传输。
-- `adtp-udp` / `adtp-ftcp-mimic` / `adtp-ftcp-tun`：见 [ADTP](#adtp)。
+传输类型．
+
+- `dirtls-reality-vision`：REALITY、DirTLS 拼接与 Vision，必须填写 `splice-secret`．
+- `reality-vision`：标准 Xray REALITY 与 Vision，必须删除 `splice-secret`．
+- `tls`、`ws`、`wss`、`xhttp` 和 `tcp`：标准传输．
+- `adtp-udp`、`adtp-ftcp-mimic` 和 `adtp-ftcp-tun`：见 [ADTP](#adtp)．
 
 **`config`**: [RealityServerObject](#realityserverobject) | `object`
 
-随 `type` 变化：
+传输配置，内容取决于 `type`．REALITY 类传输的字段见 [RealityServerObject](#realityserverobject)．
 
-- `tls`：同 [Hy2TlsObject](#hy2tlsobject)。
-- `ws`：`path`（默认 `/`）、`headers`、`max-early-data`（`1..=65536`）、`early-data-header-name`。
-- `wss`：`ws` 字段 + 必填 `tls`。
-- `xhttp`：`host`、`path`、`mode`（`auto` | `packet-up` | `stream-up` | `stream-one`）、`x-padding-*`、`session-id-*`、`sc-*`、`h2-params`、可选 `tls`（省略为明文 h2c，可置于反代之后），字段与 Xray `xhttpSettings` 对齐。
+- `tls`：与 [Hy2TlsObject](#hy2tlsobject) 相同．
+- `ws`：字段为 `path`（默认为 `/`）、`headers`、`max-early-data`（取值范围为 `1..=65536`）和 `early-data-header-name`．
+- `wss`：包含 `ws` 的全部字段，并且必须填写 `tls`．
+- `xhttp`：字段与 Xray 的 `xhttpSettings` 对齐，包括 `host`、`path`、`mode`、`x-padding-*`、`session-id-*`、`sc-*`、`h2-params` 和 `tls`．`mode` 的可选值为 `auto`、`packet-up`、`stream-up` 和 `stream-one`．`tls` 可选，省略时为明文 h2c，可以放在反向代理之后．
 
 ### RealityServerObject
 
@@ -522,55 +546,59 @@ config:
 
 **`server-name` / `server-names`**: `string` / `[string]`
 
-必填，二选一。允许的借用 SNI。
+允许客户端使用的借用 SNI．必填，两者只能选择一项．
 
 **`target`**: `string`
 
-必填。回落与证书模板目标（`host:port`、本地端口或 Unix 套接字）。
+回落目标，同时用作证书模板的来源．必填．可以填写 `host:port`、本地端口或 Unix 套接字．
 
 **`private-key`**: `string`
 
-必填。X25519 私钥（Base64URL）。
+X25519 私钥，使用 Base64URL 编码．必填．
 
 **`splice-secret`**: `string`
 
-`dirtls-reality-vision` 必填；`reality-vision` 须省略。
+DirTLS 的共享拼接密钥．使用 `dirtls-reality-vision` 时必填，使用 `reality-vision` 时必须省略．
 
 **`short-id` / `short-ids`**: `string` / `[string]`
 
-二选一。偶数位十六进制，`0..=16` 字符，最多 `16` 项。
+允许的短标识，两者只能选择一项．由偶数位十六进制字符组成，长度为 `0..=16` 字符，最多 `16` 项．
 
 **`flow`**: `string`
 
-可选，仅 `xtls-rprx-vision`。
+VLESS 流控方式．可选，只能为 `xtls-rprx-vision`．
 
 **`mldsa65-seed`**: `string`
 
-可选。32 字节 ML-DSA-65 种子（Base64URL），不得与 `private-key` 相同。
+32 字节的 ML-DSA-65 种子，使用 Base64URL 编码．可选．不能与 `private-key` 相同．
 
 **`max-time-diff`**: `u64`
 
-可选。客户端时间戳最大偏差（ms）。
+允许的客户端时间戳最大偏差，单位为 ms．可选．
 
 **`ver-limit`**: `{ enable, min, max }`
 
-可选。客户端版本准入，不满足时回落 `target`。
+允许接入的客户端版本范围．可选．不满足要求的连接回落到 `target`．
 
 **`xver`**: `u8`
 
-默认 `0`。回落 `target` 时的 PROXY protocol 版本：`0` | `1` | `2`。
+回落到 `target` 时使用的 PROXY protocol 版本．可选值为 `0`、`1` 和 `2`．默认为 `0`．
 
 **`fallbacks`**: `[object]`
 
-可选。按 `name`（SNI）/ `alpn` / `path` 匹配的回落目标，字段 `dest`、`xver`，可选 `rxcap` / `txcap` 限速（`after`、`rate`、`burst-rate`）。
+按条件选择的回落目标列表．可选．匹配条件为 `name`（SNI）、`alpn` 和 `path`，目标由 `dest` 和 `xver` 指定．
+
+`rxcap` 和 `txcap` 可选，用于限速，字段为 `after`、`rate` 和 `burst-rate`．
 
 **`vision-seed`**: [VisionSeedObject](#visionseedobject)
 
-可选。仅 `dirtls-reality-vision`。
+Vision 填充参数．可选．仅 `dirtls-reality-vision` 支持．
 
 **`tcp-congestion`**: [TcpCongestionObject](#tcpcongestionobject)
 
-可选。逐连接 TCP 拥塞控制（支持 `dirtls-reality-vision` 与 `reality-vision`）：`dirtls-reality-vision` 省略时等同 `algorithm: bbr`，`reality-vision` 省略时保持系统默认。
+逐连接的 TCP 拥塞控制．可选．支持 `dirtls-reality-vision` 与 `reality-vision`．
+
+省略时，`dirtls-reality-vision` 等同于 `algorithm: bbr`，`reality-vision` 保持系统默认．
 
 ### VisionSeedObject
 
@@ -587,31 +615,31 @@ vision-seed:
   scheme: ['0=128-256', '1=256', 'stop=2']
 ```
 
-自定义 Vision 握手阶段的填充长度与时序。须放在 `transport.config` 或 `users[].transconf-override` 下。
+设置 Vision 握手阶段的填充长度与发送时序．该对象必须放在 `transport.config` 或 `users[].transconf-override` 下．
 
 **`packets`**: `u8`
 
-填充阶段处理的包数（上限 `64`）。
+填充阶段处理的包数，上限为 `64`．
 
 **`regular-min` / `regular-max`**: `u16`
 
-常规包随机填充字节范围（上限 `2048`，`regular-max` 默认 `256`）。
+常规包随机填充的字节范围，上限为 `2048`．`regular-max` 默认为 `256`．
 
 **`long-min` / `long-max`**: `u16`
 
-长包随机填充字节范围（上限 `2048`，`long-max` 默认 `512`）。
+长包随机填充的字节范围，上限为 `2048`．`long-max` 默认为 `512`．
 
 **`delay-min-ms` / `delay-max-ms`**: `u16`
 
-随机延迟范围（上限 `100` ms）。
+随机延迟的范围，上限为 `100` ms．
 
 **`interval-ms`**: `u16`
 
-分片发送间隔（上限 `100` ms）。
+分片的发送间隔，上限为 `100` ms．
 
 **`scheme`**: `[string]`
 
-按包序号指定帧尺寸：`'<索引>=<长度>'`、`'<索引>=<最小>-<最大>'`，`'stop=<N>'` 指定停止包数。
+按包序号指定帧长度．格式为 `'<索引>=<长度>'` 或 `'<索引>=<最小>-<最大>'`．`'stop=<N>'` 指定在第几个包停止．
 
 ### TcpCongestionObject
 
@@ -633,15 +661,15 @@ tcp-congestion:
   brutal-cwnd-gain: 2.0
 ```
 
-仅作用于当前 TCP 连接套接字（不修改全局 `sysctl`），两端各自独立。eBPF 模块构建与运行调参详见 `tools/tcp-cc/README.md`。
+只对当前 TCP 连接的套接字生效，不修改全局 `sysctl`．两端各自独立配置．eBPF 模块的构建和运行参数见 `tools/tcp-cc/README.md`．
 
 **`algorithm`**: `string`
 
-`bbr`（`dirtls-reality-vision` 默认）| `brutal` | `system`（禁用覆写，不接受其他字段）。
+拥塞控制算法．可选值为 `bbr`、`brutal` 和 `system`．使用 `dirtls-reality-vision` 时默认为 `bbr`．`system` 表示不覆盖系统设置，此时不接受其他字段．
 
 **`prefer`**: `string`
 
-默认 `ebpf`（eBPF 优先，失败回退内核）| `kernel`（内核优先，失败回退 eBPF）。均不可用时保留系统默认：
+优先使用的实现．可选值为 `ebpf` 和 `kernel`．默认为 `ebpf`．首选实现不可用时尝试另一种，两者都不可用时保留系统默认．
 
 | `algorithm` | `prefer: ebpf` | `prefer: kernel` |
 | --- | :---: | :---: |
@@ -650,7 +678,7 @@ tcp-congestion:
 
 **`bbr-profile`**: `string`
 
-默认 `standard`，仅 `algorithm: bbr` 有效：`conservative` | `standard` | `aggressive` | `insane`（内核 `bbr` 不区分档位）。
+BBR 档位．可选值为 `conservative`、`standard`、`aggressive` 和 `insane`．默认为 `standard`．仅当 `algorithm: bbr` 时有效．内核自带的 `bbr` 不区分档位．
 
 | 档位 | TCP 名称 | Startup pacing / cwnd | 退出轮数 | 发送历史上限（包） | 仅接收历史上限（包） | 热启动 pacing / BDP | 最多维持轮数 |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -661,19 +689,23 @@ tcp-congestion:
 
 **`warm-start`**: `bool`
 
-默认 `true`，仅 `algorithm: bbr` + eBPF 生效。启用按（节点作用域、网络代次、对端 IP）学习的历史峰值热启动。
+是否根据学习到的历史峰值热启动．默认为 `true`．仅当使用 `algorithm: bbr` 和 eBPF 实现时有效．历史峰值按节点作用域、网络代次和对端 IP 分别记录．
 
 **`brutal-rate`**: `string` | `u64`
 
-仅 `algorithm: brutal` 必填。目标发送速率，范围 `500 Kbps..=1 Tbps`。
+目标发送速率．使用 `algorithm: brutal` 时必填，其他算法不可用．取值范围为 `500 Kbps..=1 Tbps`．
 
 **`brutal-cwnd-gain`**: `f64`
 
-默认 `2.0`，仅 `algorithm: brutal` 可选。窗口增益，范围 `0.5..=8.0`。
+Brutal 的窗口增益．默认为 `2.0`，取值范围为 `0.5..=8.0`．仅当 `algorithm: brutal` 时可用．
 
 **`bbr-overrides`**: `object`
 
-可选，仅 `algorithm: bbr` + eBPF 生效。按套接字固化快照覆盖单项参数：省略字段沿用所选 `bbr-profile`，显式 `0` 生效；不修改共享档位表，也不受后续 `ctl.py set` 影响（未知或重复字段报错）。倍率字段上限 `16`、按 `1/256` 舍入，除 `extra-acked-gain` 外舍入结果须 `> 0`。
+逐项覆盖 BBR 档位中的参数．可选．仅当使用 `algorithm: bbr` 和 eBPF 实现时有效．
+
+- 省略的字段沿用所选的 `bbr-profile`，显式填写的 `0` 会生效．出现未知或重复字段时报错．
+- 参数以快照形式保存在每个套接字上．它不修改共享的档位表，也不受之后的 `ctl.py set` 影响．
+- 倍率字段的上限为 `16`，按 `1/256` 舍入．除 `extra-acked-gain` 外，舍入结果必须 `> 0`．
 
 | 分类 | 字段 | 约束 / 说明 |
 | --- | --- | --- |
@@ -708,33 +740,39 @@ inbounds:
         startup: normal
 ```
 
-ADTP 不是独立入站类型，而是 `ss` / `ss2022` / `vless` 的 `transport`。本节为服务端 `transport.config`。协议细节见 [ADTP](/docs/protocols/adtp/)。
+ADTP 不是独立的入站类型，而是 `ss`、`ss2022` 和 `vless` 的一种 `transport`．本节介绍服务端的 `transport.config`．协议细节见 [ADTP](/docs/protocols/adtp/)．
 
 **`transport.type`**: `string`
 
-- `adtp-udp`：标准 UDP，无需特权。
-- `adtp-ftcp-mimic`：eBPF TCX/XDP Fake-TCP，需 `CAP_BPF` + `CAP_NET_ADMIN`，Linux 5.10+。
-- `adtp-ftcp-tun`：用户态 TUN + `nf_tables` NAT Fake-TCP，需 `CAP_NET_ADMIN`。
+ADTP 的承载方式．
+
+- `adtp-udp`：标准 UDP，不需要特权．
+- `adtp-ftcp-mimic`：用 eBPF TCX/XDP 构造 Fake-TCP．需要 `CAP_BPF` 和 `CAP_NET_ADMIN`，以及 Linux 5.10+．
+- `adtp-ftcp-tun`：用用户态 TUN 和 `nf_tables` NAT 构造 Fake-TCP．需要 `CAP_NET_ADMIN`．
 
 **`cipher`**: `string`
 
-默认 `none`（上层已加密时避免双重加密）。`auto` | `auto-fast` | `chacha20-poly1305` | `aes-128-gcm` | `chacha8-poly1305` | `chacha12-poly1305` | `chacha8-lite`。
+ADTP 层的加密套件．默认为 `none`，以免与上层协议重复加密．
+
+可选值为 `none`、`auto`、`auto-fast`、`chacha20-poly1305`、`aes-128-gcm`、`chacha8-poly1305`、`chacha12-poly1305` 和 `chacha8-lite`．
 
 **`psks`**: `[string]`
 
-32 字节预共享密钥列表（64 位十六进制或 Base64）。`cipher` 非 `none` 时至少一项；`none` 时可选，用于握手认证。
+32 字节预共享密钥的列表，使用 64 位十六进制或 Base64 编码．`cipher` 不为 `none` 时至少填写一项．`cipher` 为 `none` 时可选，用于握手认证．
 
 **`mode`**: `string`
 
-默认 `fec`。`fec`（前向纠错）| `retransmit`（纯重传）。
+丢包恢复方式．可选值为 `fec`（前向纠错）和 `retransmit`（纯重传）．默认为 `fec`．
 
 **`dial`**: `i8`
 
-默认 `0`。`-100..=100`，仅 `fec` 允许非 `0`：`< 0` 压低残余丢包，`> 0` 偏向吞吐。
+在残余丢包与吞吐之间调节．默认为 `0`，取值范围为 `-100..=100`．`< 0` 时降低残余丢包，`> 0` 时偏向吞吐．只有 `fec` 模式可以使用非 `0` 值．
 
 **`startup`**: `string`
 
-默认 `normal`。发送端本地启动档位（无协议协商：客户端控上传、服务端控下载）：`conservative` | `normal` | `aggressive` | `insane`。非 `normal` 档位要求处于 `fec` 或 `retransmit` 的 `auto`/`bbr3` 且 `ml-startup: false`。
+发送端的启动档位．可选值为 `conservative`、`normal`、`aggressive` 和 `insane`．默认为 `normal`．
+
+该设置只在本地生效，不与对端协商．客户端的设置控制上传，服务端的设置控制下载．使用非 `normal` 档位时，`congestion.algo` 必须为 `auto` 或 `bbr3`，并且 `ml-startup: false`．该限制在 `fec` 和 `retransmit` 模式下都有效．
 
 | 档位 | 初始 `cwnd` | 初始 `pacing` | 每 4B 确认增长（%） | 发送热启动上限 |
 | --- | :---: | :---: | :---: | :---: |
@@ -745,68 +783,110 @@ ADTP 不是独立入站类型，而是 `ss` / `ss2022` / `vless` 的 `transport`
 
 **`startup-overrides`**: `object`
 
-可选，共 **22** 项。按发送端覆盖单项启动参数（要求 `auto`/`bbr3` 且 `ml-startup: false`；省略沿用 `startup` 档位，未知字段报错，`warm-cap-kib` 须覆盖最终初始窗口）：
+逐项覆盖发送端的启动参数，共 22 项．可选．`congestion.algo` 必须为 `auto` 或 `bbr3`，并且 `ml-startup: false`．
 
-- **通用（5 项，FEC / Retransmit 均可用）**：`initial-cwnd-kib`（`6..=1024`）、`initial-pacing-mib-s`（`1..=1024`）、`ack-growth-percent`（`1..=800`）、`warm-cap-kib`（`6..=32768`）、`probe-limit-percent`（`0..=400`，`0` 关闭限速）。
-- **仅 `mode: fec`（8 项）**：`fec-warm-percent`（`1..=100`）、`fec-reopen-percent`（`100..=400`）、`fec-slow-percent`（`1..=100`）、`fec-slow-delay-us`（`1..=15000`）、`fec-max-rounds`（`1..=64`）、`fec-validation-rounds`（`1..=8`）、`fec-validation-growth-percent`（`0..=100`）、`fec-validation-cap-percent`（`100..=200`）。
-- **仅 `mode: retransmit`（9 项）**：`retx-warm-percent`（`1..=100`）、`retx-warm-bdp-percent`（`1..=200`）、`retx-warm-cap-mb-s`（`1..=1024`）、`retx-pacing-gain-percent`（`100..=800`）、`retx-cwnd-gain-percent`（`100..=800`）、`retx-progress-percent`（`101..=200`）、`retx-stall-rounds`（`1..=32`）、`retx-flight-limit-percent`（`0..=800`，`0` 不额外限制）、`retx-early-brake`（`bool`）。
+省略的字段沿用 `startup` 档位，未知字段会报错．`warm-cap-kib` 不能小于最终的初始窗口．
+
+以下 5 项在 FEC 和 Retransmit 模式下都可以使用：
+
+- `initial-cwnd-kib`：`6..=1024`．
+- `initial-pacing-mib-s`：`1..=1024`．
+- `ack-growth-percent`：`1..=800`．
+- `warm-cap-kib`：`6..=32768`．
+- `probe-limit-percent`：`0..=400`，`0` 表示关闭限速．
+
+以下 8 项仅用于 `mode: fec`：
+
+- `fec-warm-percent`：`1..=100`．
+- `fec-reopen-percent`：`100..=400`．
+- `fec-slow-percent`：`1..=100`．
+- `fec-slow-delay-us`：`1..=15000`．
+- `fec-max-rounds`：`1..=64`．
+- `fec-validation-rounds`：`1..=8`．
+- `fec-validation-growth-percent`：`0..=100`．
+- `fec-validation-cap-percent`：`100..=200`．
+
+以下 9 项仅用于 `mode: retransmit`：
+
+- `retx-warm-percent`：`1..=100`．
+- `retx-warm-bdp-percent`：`1..=200`．
+- `retx-warm-cap-mb-s`：`1..=1024`．
+- `retx-pacing-gain-percent`：`100..=800`．
+- `retx-cwnd-gain-percent`：`100..=800`．
+- `retx-progress-percent`：`101..=200`．
+- `retx-stall-rounds`：`1..=32`．
+- `retx-flight-limit-percent`：`0..=800`，`0` 表示不额外限制．
+- `retx-early-brake`：类型为 `bool`．
 
 **`fec`**: `object`
 
-可选，仅 `fec` 模式。`codec`（`rlc-gf256` 默认 | `rs-block` | `xor-tail` | `none`）、`policy`（`auto` 默认 | `fixed` | `off`）、`max-window`（`1..=64`，默认 `32`）、`fixed-redundancy-bps`（默认 `2000`）、`fixed-k` / `fixed-m`（`rs-block` + `fixed`）。
+FEC 参数．可选．仅用于 `fec` 模式．
+
+- `codec`：编码方式．可选值为 `rlc-gf256`、`rs-block`、`xor-tail` 和 `none`．默认为 `rlc-gf256`．
+- `policy`：冗余策略．可选值为 `auto`、`fixed` 和 `off`．默认为 `auto`．
+- `max-window`：窗口上限．默认为 `32`，取值范围为 `1..=64`．
+- `fixed-redundancy-bps`：默认为 `2000`．
+- `fixed-k` 和 `fixed-m`：与 `rs-block` 和 `fixed` 搭配使用．
 
 **`congestion`**: `object`
 
-可选，仅 `retransmit` 模式。`algo`（`auto` 默认 | `bbr3` | `copa` | `brutal-guarded` | `brutal`）、`warm-start`（默认 `true`，本端发送历史热启动）、`rx-warm-start`（默认 `true`，反向接收历史热启动提示）、`ml-startup`（默认 `false`，ML 动态启动选档，仅 `auto`/`bbr3`，开启时禁用 `startup-overrides`）、`up-bps`、`down-bps`、`guard-delay-ms`（`1..=5000`，默认 `45`）。
+拥塞控制参数．可选．仅用于 `retransmit` 模式．
+
+- `algo`：拥塞控制算法．可选值为 `auto`、`bbr3`、`copa`、`brutal-guarded` 和 `brutal`．默认为 `auto`．
+- `warm-start`：是否用本端的发送历史热启动．默认为 `true`．
+- `rx-warm-start`：是否用反向的接收历史提示热启动．默认为 `true`．
+- `ml-startup`：是否用 ML 动态选择启动档位．默认为 `false`．仅支持 `auto`/`bbr3`，开启时不能使用 `startup-overrides`．
+- `up-bps` 和 `down-bps`：上下行速率．
+- `guard-delay-ms`：默认为 `45`，取值范围为 `1..=5000`．
 
 **`mtu`**: `{ initial, max }`
 
-默认 `{ initial: 1380, max: 1460 }`。
+ADTP 的初始 MTU 与最大 MTU．默认为 `{ initial: 1380, max: 1460 }`．
 
 **`allow-zero-rtt`**: `bool`
 
-默认 `true`。允许客户端 0-RTT 首包。
+是否允许客户端发送 0-RTT 首包．默认为 `true`．
 
 **`replay-window-ms` / `replay-cache-capacity`**: `u64`
 
-默认 `30000` / `65536`。握手防重放窗口与缓存容量。
+握手防重放的时间窗口与缓存容量．默认分别为 `30000` 和 `65536`．
 
 **`allow-udp-fallback`**: `bool`
 
-默认 `false`。仅 `adtp-ftcp-*`：同端口兼收原生 `adtp-udp` 报文。
+是否在同一端口上兼收原生 `adtp-udp` 报文．默认为 `false`．仅用于 `adtp-ftcp-*`．
 
 **`ebpf-iface` / `ebpf-object`**: `string`
 
-可选，仅 `adtp-ftcp-mimic`。挂载网卡（省略按路由探测）与 eBPF 对象（默认 `built-in`）。
+eBPF 挂载的网卡与 eBPF 对象．可选．仅用于 `adtp-ftcp-mimic`．省略网卡时按路由探测，eBPF 对象默认为 `built-in`．
 
 **`tun-name` / `tun-ip`**: `string`
 
-可选，仅 `adtp-ftcp-tun`。专用 TUN 网卡名与点对点 CIDR（省略自动分配 `100.127.x.1/30`）。
+专用 TUN 的网卡名与点对点 CIDR．可选．仅用于 `adtp-ftcp-tun`．省略时自动分配 `100.127.x.1/30`．
 
 **`max-streams`**: `u32`
 
-默认 `256`。单连接最大并发流。
+单个连接的并发流上限．默认为 `256`．
 
 **`max-datagram-size`**: `u16`
 
-默认 `1200`。
+数据报的大小上限．默认为 `1200`．
 
 **`keepalive-interval-sec` / `idle-timeout-sec`**: `u64`
 
-默认 `15` / `120`。
+保活间隔与空闲超时，单位为秒．默认分别为 `15` 和 `120`．
 
 **`path-cache-capacity` / `path-cache-ttl-secs`**: `u64`
 
-默认 `256` / `1800`。按对端 IP 缓存路径画像（FEC 路径缓存按 TTL 过期）。
+路径画像缓存的容量与 TTL．默认分别为 `256` 和 `1800`，TTL 的单位为秒．路径画像按对端 IP 缓存，其中 FEC 路径缓存按 TTL 过期．
 
 **`algo-switch-caps`**: `u8`
 
-默认 `7`。动态算法协商能力位掩码。
+动态算法协商的能力位掩码．默认为 `7`．
 
 **`supported-versions`**: `[u16]`
 
-默认 `[1]`。允许协商的 ADTP 协议版本号列表。
+允许协商的 ADTP 协议版本号列表．默认为 `[1]`．
 
 **`perf`**: `object`
 
-可选。按节点覆盖全局 `perf` 派生的窗口与内存池参数。
+为单个节点覆盖由全局 `perf` 得出的窗口与内存池参数．可选．

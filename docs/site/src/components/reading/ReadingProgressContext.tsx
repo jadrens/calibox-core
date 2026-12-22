@@ -24,6 +24,8 @@ interface ReadingProgressActions {
   setReadingProgress: (progress: number) => void;
 }
 
+const URL_UPDATE_DELAY_MS = 200;
+
 const ReadingHeadingsContext = createContext<ReadingHeadingsState | undefined>(undefined);
 const ReadingProgressValueContext = createContext<number | undefined>(undefined);
 const ReadingProgressActionsContext = createContext<ReadingProgressActions | undefined>(undefined);
@@ -32,19 +34,34 @@ export function ReadingProgressProvider({ children }: { children: ReactNode }) {
   const [headings, setHeadings] = useState<Heading[]>([]);
   const [activeHeadingId, setActiveHeadingId] = useState<string | null>(null);
   const [readingProgress, setReadingProgress] = useState(0);
+  // The page title is the page itself, so it gets no hash in the address bar.
+  const hashId = activeHeadingId === headings[0]?.id ? null : activeHeadingId;
   const prevActiveHeadingIdRef = useRef<string | null>(null);
 
+  // Rewriting the URL during a smooth scroll cancels the scroll, so wait until it has stopped.
   useEffect(() => {
-    const prev = prevActiveHeadingIdRef.current;
-    prevActiveHeadingIdRef.current = activeHeadingId;
-    if (activeHeadingId) {
-      const newUrl = `${window.location.pathname}${window.location.search}#${encodeURIComponent(activeHeadingId)}`;
-      window.history.replaceState(window.history.state, "", newUrl);
-    } else if (prev !== null && window.location.hash) {
-      const newUrl = `${window.location.pathname}${window.location.search}`;
-      window.history.replaceState(window.history.state, "", newUrl);
-    }
-  }, [activeHeadingId]);
+    const updateUrl = () => {
+      const prev = prevActiveHeadingIdRef.current;
+      prevActiveHeadingIdRef.current = hashId;
+      const hash = hashId ? `#${encodeURIComponent(hashId)}` : "";
+      if (hash === window.location.hash || (!hashId && prev === null)) return;
+      window.history.replaceState(
+        window.history.state,
+        "",
+        `${window.location.pathname}${window.location.search}${hash}`,
+      );
+    };
+    let timer = setTimeout(updateUrl, URL_UPDATE_DELAY_MS);
+    const onScroll = () => {
+      clearTimeout(timer);
+      timer = setTimeout(updateUrl, URL_UPDATE_DELAY_MS);
+    };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      window.removeEventListener("scroll", onScroll);
+      clearTimeout(timer);
+    };
+  }, [hashId]);
 
   const headingState = useMemo(() => ({ headings, activeHeadingId }), [headings, activeHeadingId]);
   const actions = useMemo(() => ({ setHeadings, setActiveHeadingId, setReadingProgress }), []);

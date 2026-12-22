@@ -12,22 +12,22 @@ capture:
   max-body-size: 65536
 ```
 
-Ring-buffer HTTP / MITM HTTPS traffic capture settings. Zero overhead when disabled together with `mitm`.
+Records HTTP traffic, and HTTPS traffic decrypted by MITM, in a ring buffer. It adds no overhead when both capture and `mitm` are disabled.
 
 **`enable`**: `bool`
 
-Default `false`. Toggleable at runtime via `PATCH /capture/status`.
+Whether to enable traffic capture. Default value is `false`. It can be changed at runtime with `PATCH /capture/status`.
 
 **`max-entries`**: `usize`
 
-Default `500` (range `1..=10000`). Max retained exchanges in memory and SQLite.
+The maximum number of exchanges kept in memory and in SQLite. Default value is `500`. The valid range is `1..=10000`.
 
 **`max-body-size`**: `usize`
 
-Default `65536` (64 KiB, range `0..=4 MiB`; `0` omits bodies).
+The maximum body size to record, in bytes. Default value is `65536` (64 KiB). The valid range is `0..=4 MiB`. When set to `0`, bodies are not recorded.
 
 ## Storage & Streaming
 
-- Async SQLite writer queue capacity `4096`, batch size `256`.
-- Max `2048` frames retained per WebSocket/stream exchange.
-- Endpoints (`/capture/status`, `/capture/requests`, `/capture/ws`) are documented in [WebAPI](/docs/other/webapi/).
+- SQLite writes are asynchronous. The queue holds `4096` items and each batch writes up to `256`.
+- Each WebSocket or stream exchange keeps at most `2048` frames.
+- The endpoints `/capture/status`, `/capture/requests` and `/capture/ws` are described in [WebAPI](/docs/other/webapi/).

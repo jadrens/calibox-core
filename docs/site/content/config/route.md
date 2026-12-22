@@ -17,19 +17,19 @@ route:
   - 'MATCH,default'
 ```
 
-`route` 为必填非空数组，按声明顺序自上而下取首条命中；全部未命中则拒绝连接。规则编译时加载本地 Geo 与 `RULE-SET`，热路径匹配零 I/O。
+`route` 是必填的非空数组．规则按声明顺序匹配，采用首条命中的规则．全部未命中时拒绝连接．本地 Geo 数据与 `RULE-SET` 在编译规则时载入，匹配过程不读取磁盘．
 
 ## 规则语法
 
-常规格式：`TYPE,PAYLOAD,TARGET[,options]`（`MATCH` 无 payload；逻辑子条件与 `RULE-SET` 文件内部省略 `TARGET`）。
+规则的一般格式为 `TYPE,PAYLOAD,TARGET[,options]`．`MATCH` 没有 payload．逻辑规则的子条件和 `RULE-SET` 文件中的规则不写 `TARGET`．
 
 | 类型 | 示例 | 说明 |
 | --- | --- | --- |
 | `DOMAIN` | `DOMAIN,api.example.org,proxy` | 精确匹配（忽略大小写与末尾根点） |
 | `DOMAIN-SUFFIX` | `DOMAIN-SUFFIX,example.org,proxy` | 根域与各级子域 |
 | `DOMAIN-KEYWORD` | `DOMAIN-KEYWORD,tracker,REJECT` | 子串匹配 |
-| `DOMAIN-REGEX` | `DOMAIN-REGEX,^cdn[0-9]+\.example\.org$,proxy` | Rust `regex`（忽略大小写，无环视/反向引用） |
-| `IP-CIDR` / `IP-CIDR6` | `IP-CIDR,198.51.100.0/24,DIRECT,no-resolve` | 目标 CIDR；可选 `,src`、`,no-resolve` |
+| `DOMAIN-REGEX` | `DOMAIN-REGEX,^cdn[0-9]+\.example\.org$,proxy` | Rust `regex`（忽略大小写，不支持环视和反向引用） |
+| `IP-CIDR` / `IP-CIDR6` | `IP-CIDR,198.51.100.0/24,DIRECT,no-resolve` | 目标 CIDR；可选 `,src` 和 `,no-resolve` |
 | `SRC-IP-CIDR` / `SRC-IP-CIDR6` | `SRC-IP-CIDR,203.0.113.0/24,DIRECT` | 源 IP CIDR |
 | `GEOIP` | `GEOIP,CN,DIRECT,no-resolve` | 内置 `LAN`；其余查 `geoip.dat` / MMDB；`!` 取反 |
 | `SRC-GEOIP` | `SRC-GEOIP,LAN,DIRECT` | 源 IP 分组 |
@@ -38,17 +38,19 @@ route:
 | `NETWORK` | `NETWORK,UDP,proxy` | `TCP` / `UDP` / `ICMP` |
 | `IN-NAME` | `IN-NAME,local-http/local-socks,proxy` | 入站名，`/` 分隔 |
 | `IN-USER` / `IN-USER-ID` | `IN-USER,alice/bob,vip` | 认证用户名 / 全局 `users[].id` |
-| `UID` | `UID,1000/2000-2005,proxy` | 套接字 UID（TUN 原始 ICMP 无 UID） |
+| `UID` | `UID,1000/2000-2005,proxy` | 套接字 UID（TUN 原始 ICMP 没有 UID） |
 | `PROCESS-NAME` / `PROCESS-PATH` | `PROCESS-NAME,curl,proxy` | 进程名（Android 为包名）/ 绝对路径 |
-| `PROCESS-NAME-REGEX` / `PROCESS-PATH-REGEX` | `PROCESS-NAME-REGEX,^(curl\|wget)$,proxy` | 忽略大小写正则 |
+| `PROCESS-NAME-REGEX` / `PROCESS-PATH-REGEX` | `PROCESS-NAME-REGEX,^(curl\|wget)$,proxy` | 正则匹配，忽略大小写 |
 | `AND` / `OR` | `AND,((NETWORK,TCP),(DST-PORT,443)),proxy` | 可嵌套，最大深度 `63` |
-| `NOT` | `NOT,((NETWORK,TCP)),proxy` | 仅限 `1` 个子条件 |
-| `RULE-SET` | `RULE-SET,lists/media.yaml,proxy,no-resolve` | 相对 `data-dir`；禁嵌套 `RULE-SET` |
+| `NOT` | `NOT,((NETWORK,TCP)),proxy` | 只能有 `1` 个子条件 |
+| `RULE-SET` | `RULE-SET,lists/media.yaml,proxy,no-resolve` | 相对 `data-dir`；不能嵌套 `RULE-SET` |
 | `LUA` | `LUA,choose.lua[,uid\|process],TARGET` | 本地 LuaJIT 脚本选路 |
 | `SLOT` | `SLOT,default` | `route.db` 动态规则插入锚点（`^[A-Za-z0-9_.-]{1,64}$`） |
 | `MATCH` | `MATCH,DIRECT` | 顶层兜底规则 |
 
-Fake-IP 还原后若无真实 IP，`GEOIP` / `IP-CIDR` 不会命中且不触发额外 DNS 解析。`GEOIP` 查找顺序：`geoip.dat` → `Country.mmdb` → `GeoLite2-Country.mmdb` → `GeoIP2-Country.mmdb` → `geoip.mmdb`。
+还原 Fake-IP 后如果没有真实 IP，`GEOIP` 和 `IP-CIDR` 不会命中，也不会触发额外的 DNS 解析．
+
+`GEOIP` 依次查找 `geoip.dat`、`Country.mmdb`、`GeoLite2-Country.mmdb`、`GeoIP2-Country.mmdb` 和 `geoip.mmdb`．
 
 ## LUA 选路脚本
 
@@ -66,8 +68,9 @@ return function(f)
 end
 ```
 
-规则格式：`LUA,script.lua,TARGET` | `LUA,script.lua,uid,TARGET` | `LUA,script.lua,process,TARGET`。路径相对 `data-dir`，规范化后禁止越出 `data-dir`。
+规则有三种写法：`LUA,script.lua,TARGET`、`LUA,script.lua,uid,TARGET` 和 `LUA,script.lua,process,TARGET`．脚本路径相对于 `data-dir`，规范化后不能超出 `data-dir`．
 
-- 输入表 `f`：`host`、`ip`、`port`、`source_ip`、`source_port`、`inbound`、`user`、`user_id`、`network`，按需含 `uid`、`process_name`、`process_path`。
-- 返回值：`true` 命中本行 `TARGET`；非空 `string` 按出站/组名解析；`false` / `nil` 跳过。
-- 沙箱（`crates/route/src/lua.rs`）：移除 `io`/`os`/`require`，强制 `jit.off()`，单次预算 **200,000 条指令**（每 1000 条检查钩子），内存上限 **8 MiB**。
+- 输入表 `f` 包含 `host`、`ip`、`port`、`source_ip`、`source_port`、`inbound`、`user`、`user_id` 和 `network`，并按需包含 `uid`、`process_name` 和 `process_path`．
+- 返回 `true` 时命中本行的 `TARGET`．返回非空 `string` 时，按出站名或组名解析．返回 `false` 或 `nil` 时跳过本行．
+- 脚本在沙箱中运行，实现见 `crates/route/src/lua.rs`．沙箱移除了 `io`、`os` 和 `require`，并强制执行 `jit.off()`．
+- 单次执行最多 200,000 条指令，每 1000 条检查一次．内存上限为 8 MiB．

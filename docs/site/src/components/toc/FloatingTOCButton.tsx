@@ -24,6 +24,9 @@ export default function FloatingTOCButton({ onClick }: { onClick: () => void }) 
         "@media (min-width: 1360px)": {
           display: "none",
         },
+        bgcolor: "background.paper",
+        color: "text.primary",
+        boxShadow: 2,
         border: 1,
         borderColor: "divider",
       }}

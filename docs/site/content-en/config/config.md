@@ -40,43 +40,56 @@ config:
       url: 'https://updates.example.org/ui.zip'
 ```
 
-Global runtime parameters, data directory, logging, process lookup, persistence, and online updates.
+Global settings for the data directory, logging, process lookup, persistence and online updates.
 
 **`data-dir`**: `string`
 
-Default `.`. Directory for Geo data, `RULE-SET`, Lua scripts, and SQLite state (`select.db`, `config.db`, `history.db`, `stat.db`, `route.db`), resolved relative to the YAML file.
+The directory for Geo data, `RULE-SET` files, Lua scripts and SQLite databases. Default value is `.`. Relative paths are resolved from the directory of the YAML file.
+
+The databases are `select.db`, `config.db`, `history.db`, `stat.db` and `route.db`.
 
 **`mode`**: `string`
 
-Default `rule`. Values: `rule` | `global` (`GLOBAL` group) | `direct`.
+The routing mode. Default value is `rule`. Available values:
+
+- `rule`: follows the routing rules.
+- `global`: sends all traffic to the `GLOBAL` group.
+- `direct`: connects directly.
 
 **`log-level`**: `string`
 
-Default `info`. Values: `debug` | `info` | `warning` (`warn`) | `error` | `silent`. Overridden by `RUST_LOG`.
+The log level. Default value is `info`. Available values: `debug`, `info`, `warning` (alias `warn`), `error`, `silent`. The `RUST_LOG` environment variable overrides this option.
 
 **`find-process-mode`**: `string`
 
-Defaults to `always` when API is enabled, otherwise `strict`; optional `off`. Reading `/proc` across UIDs under `hidepid` requires `CAP_SYS_PTRACE`.
+Controls process lookup. Available values: `always`, `strict`, `off`. The default is `always` when the API is enabled, and `strict` otherwise.
+
+Under `hidepid`, reading `/proc` entries of other UIDs requires `CAP_SYS_PTRACE`.
 
 **`enable-persist-runtime-config`**: `bool`
 
-Default `false`. Persist `PATCH /configs` overrides in `<data-dir>/config.db`.
+Whether to save changes made through `PATCH /configs` to `<data-dir>/config.db`. Default value is `false`.
 
 **`enable-save-test-history`**: `bool`
 
-Default `false`. Persist delay test history (up to 10 entries per target) in `<data-dir>/history.db`.
+Whether to save delay test results to `<data-dir>/history.db`. Up to 10 entries are kept per target. Default value is `false`.
 
 **`enable-unified-delay`**: `bool`
 
-Default `false`. Exclude TCP/TLS handshake time and measure only HTTP round-trip RTT.
+Whether delay tests exclude the TCP and TLS handshakes and count only the HTTP round trip. Default value is `false`.
 
 **`on-unprivileged`**: `string` | [OnUnprivilegedObject](#onunprivilegedobject)
 
-Default `error`. Unified fallback policy when required Linux capabilities or `/dev/net/tun` are unavailable (e.g., non-root Android or unprivileged desktop users). Accepts shorthand `error` (fail startup) | `degrade` (apply safe fallbacks with structured warnings) or an object block.
+What to do when a required Linux capability or `/dev/net/tun` is not available, for example on non-root Android or for an unprivileged desktop user. Default value is `error`.
+
+The value is either an object or one of these strings:
+
+- `error`: startup fails.
+- `degrade`: safe fallbacks are applied and structured warnings are reported.
 
 **`updates`**: [UpdatesObject](#updatesobject)
 
-Optional online update configuration for core, Geo data, and Web UI.
+Online updates for the core, Geo data and the web UI. Optional.
 
 ## OnUnprivilegedObject
 
@@ -102,37 +115,46 @@ config:
 
 **`default`**: `string`
 
-Default `error`. Fallback behavior for unset fields: `error` | `degrade`.
+The behavior of fields that are not set. Available values: `error`, `degrade`. Default value is `error`.
 
 **`privileged-port`**: `string` | `object`
 
-Policy for listen ports `< 1024` (`api`, `dns`, `inbounds`) without `CAP_NET_BIND_SERVICE`. Accepts `error` | `skip` | formula string (e.g. `"x + 10000"`) | `{ overrides, formula, on-conflict }`. Formulas use a zero-dependency integer evaluator supporting `x` (`port`), `+ - * / %`, parentheses, and ternary comparisons (`< <= > >= == != ? :`); results must be in `1024..=65535`. `on-conflict` accepts `error` (default) | `skip`.
+How to handle listen ports `< 1024` in `api`, `dns` and `inbounds` without `CAP_NET_BIND_SERVICE`. Accepts `error`, `skip`, a formula string such as `"x + 10000"`, or an object `{ overrides, formula, on-conflict }`.
+
+Formulas are evaluated on integers. They support `x` (alias `port`), `+ - * / %`, parentheses and ternary comparisons (`< <= > >= == != ? :`). The result must be in `1024..=65535`. `on-conflict` accepts `error` (default) or `skip`.
 
 **`adtp-ftcp` / `adtp-ftcp-mimic` / `adtp-ftcp-tun`**: `string` | `object`
 
-Policy for ADTP Fake-TCP when `CAP_BPF` / `CAP_NET_ADMIN` / `/dev/net/tun` (or Linux support) is missing. `adtp-ftcp` sets the shared default for both carriers. Accepts `error` | `fallback-udp` (`adtp-udp` / `udp`) | `fallback-tcp` (`tcp`) | `disable`, or `{ action, port }` (optional fallback port formula returning `1..=65535`).
+How to handle ADTP Fake-TCP when `CAP_BPF`, `CAP_NET_ADMIN`, `/dev/net/tun` or Linux support is missing. `adtp-ftcp` sets the default for both carriers. Available values:
+
+- `error`
+- `fallback-udp`, with the aliases `adtp-udp` and `udp`
+- `fallback-tcp`, with the alias `tcp`
+- `disable`
+
+The object form is `{ action, port }`. `port` is an optional formula for the fallback port, and its result must be in `1..=65535`.
 
 **`tun`**: `string`
 
-Values: `error` | `strip-route` (strip host-managed routing under an inherited `VpnService` `tun_fd`) | `disable`.
+How to handle TUN when privileges are missing. Available values: `error`, `strip-route`, `disable`. `strip-route` removes the routing options that the host manages when `tun_fd` is inherited from a `VpnService`.
 
 **`tproxy`**: `string`
 
-Values: `error` | `skip`.
+How to handle TPROXY inbounds when privileges are missing. Available values: `error`, `skip`.
 
 **`socket-bind`**: `string`
 
-Values: `error` | `ignore` (drop `interface-name` / `routing-mark` when `CAP_NET_RAW`/`CAP_NET_ADMIN` is missing).
+How to handle socket binding options when `CAP_NET_RAW`/`CAP_NET_ADMIN` is missing. Available values: `error`, `ignore`. `ignore` drops `interface-name` and `routing-mark`.
 
 **`icmp`**: `string`
 
-Values: `error` | `local` | `blackhole`.
+How to handle ICMP when privileges are missing. Available values: `error`, `local`, `blackhole`.
 
 **`tcp-cc`**: `string`
 
-Values: `error` | `kernel-default` (reserved for eBPF TCP congestion control).
+Reserved for eBPF TCP congestion control. Available values: `error`, `kernel-default`.
 
-> Note: Every degradation emits a structured `RuntimeWarning` printed on stderr during startup/`--check`, logged via `tracing::warn!` (`/logs`), and exposed at `GET /warnings` (plus `on-unprivileged` and `warnings-count` in `GET /configs`).
+> Note: Each fallback produces a structured `RuntimeWarning`. It is printed to stderr during startup and `--check`, logged through `tracing::warn!` (visible in `/logs`), and listed by `GET /warnings`. `GET /configs` also returns `on-unprivileged` and `warnings-count`.
 
 ## UpdatesObject
 
@@ -155,14 +177,14 @@ config:
 
 **`enable-auto`**: `bool`
 
-Default `false`. Enables background scheduled updates.
+Whether to run scheduled updates in the background. Default value is `false`.
 
 **`interval`**: `int` | `string`
 
-Default `24h`. Range `1s..=365d` using `s`/`m`/`h`/`d`/`w` or integer seconds.
+The update interval. Default value is `24h`. Accepts integer seconds or a string with the unit `s`, `m`, `h`, `d` or `w`. The valid range is `1s..=365d`.
 
 **`core` / `geoip` / `geosite` / `ui`**: `{ url, enable-auto?, interval? }`
 
-`url` allows HTTPS or loopback HTTP only (max 10 redirects). `geoip` and `geosite` must be configured as a pair.
+The update source of each component. `url` must use HTTPS, or HTTP on a loopback address. At most 10 redirects are followed. `geoip` and `geosite` must be configured together.
 
-> Note: Hot reload (`PUT /configs`, `POST /restart`, `SIGHUP`) may update `enable-auto` and `interval` but forbids changing the `url` of active entries.
+> Warning: A hot reload (`PUT /configs`, `POST /restart` or `SIGHUP`) can change `enable-auto` and `interval`. It cannot change the `url` of an active entry.

@@ -6,9 +6,9 @@
   --font-inter: "Inter";
   --font-jetbrains-mono: "JetBrains Mono";
   --background: #f7f9fc;
-  --foreground: #3a4150;
-  --primary: #7ba4d9;
-  --secondary: #d4a87a;
+  --foreground: #2c3340;
+  --primary: #2f6cb3;
+  --secondary: #96612a;
   --paper: #ffffff;
   --divider: #e6ecf5;
   --hover: #eff4fb;
@@ -38,9 +38,9 @@
 
 [data-theme="light"] {
   --background: #f7f9fc;
-  --foreground: #3a4150;
-  --primary: #7ba4d9;
-  --secondary: #d4a87a;
+  --foreground: #2c3340;
+  --primary: #2f6cb3;
+  --secondary: #96612a;
   --paper: #ffffff;
   --divider: #e6ecf5;
   --hover: #eff4fb;
@@ -126,13 +126,13 @@ html.theme-transition * {
 }
 
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 8px;
+  height: 8px;
 }
 
 ::-webkit-scrollbar-track { background: transparent; }
 
 ::-webkit-scrollbar-thumb {
-  background: #c9a87c;
-  border-radius: 3px;
+  background: color-mix(in srgb, var(--foreground) 25%, transparent);
+  border-radius: 4px;
 }

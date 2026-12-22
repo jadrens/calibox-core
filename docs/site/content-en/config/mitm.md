@@ -28,47 +28,47 @@ mitm:
   module-files: []
 ```
 
-Local HTTPS interception and HTTP(S) rewrite engine. Zero overhead when both `mitm` and [capture](/docs/config/capture/) are disabled.
+Decrypts HTTPS locally and rewrites HTTP and HTTPS requests and responses. It adds no overhead when both `mitm` and [capture](/docs/config/capture/) are disabled.
 
 **`enable`**: `bool`
 
-Default `false`. Toggleable at runtime via `PATCH /capture/status`.
+Whether to enable MITM. Default value is `false`. It can be changed at runtime with `PATCH /capture/status`.
 
 **`ca-cert` / `ca-key`**: `string`
 
-Optional pair. When omitted, auto-generates a 10-year ECDSA P-256 CA under `data-dir` (mode `0600`).
+The paths of the CA certificate and private key. They must be set together. If not specified, a 10-year ECDSA P-256 CA is generated under `data-dir` with file mode `0600`.
 
 **`cert-db`**: `string`
 
-Optional SQLite cache path for CA and issued leaf certs (365-day validity, LRU `512`).
+The path of the SQLite cache for the CA and issued leaf certificates. Optional. Leaf certificates are valid for 365 days. The LRU cache holds `512` entries.
 
 **`hosts`**: `[string]`
 
-Default `[]`. Exact, `*.`, `*suffix`, `*`, or IP (mid-label wildcards rejected).
+The hosts to decrypt. Default value is `[]`. Supports exact names, `*.`, `*suffix`, `*` and IP addresses. Wildcards in the middle of a label are rejected.
 
 **`excluded-hosts`**: `[string]`
 
-Default `[]`. Exclusion list; always takes precedence over `hosts`.
+The hosts that are never decrypted. Default value is `[]`. This list takes precedence over `hosts`.
 
 **`skip-cert-verify`**: `bool`
 
-Default `false`. Skip upstream origin TLS verification.
+Whether to skip TLS certificate verification of the origin server. Default value is `false`.
 
 **`max-body-size`**: `usize`
 
-Default `4194304` (4 MiB, range `1..=64 MiB`). Larger bodies stream through unmodified.
+The maximum body size that can be rewritten, in bytes. Default value is `4194304` (4 MiB). The valid range is `1..=64 MiB`. Larger bodies are streamed through unmodified.
 
 **`rewrites`**: \[[RewriteObject](#rewriteobject)\]
 
-Default `[]`. Structured rewrite rules.
+Rewrite rules in structured form. Default value is `[]`.
 
 **`rewrite-rules`**: `[string]`
 
-Default `[]`. Surge / Loon / QX single-line rewrite rules.
+Single-line rewrite rules in Surge, Loon or QX syntax. Default value is `[]`.
 
 **`module-files`**: `[string]`
 
-Default `[]`. External `.sgmodule` / `.conf` files.
+External `.sgmodule` or `.conf` files to load. Default value is `[]`.
 
 ## RewriteObject
 
@@ -85,29 +85,34 @@ mitm:
 
 **`name`**: `string`
 
-Optional rule name.
+The name of the rule. Optional.
 
 **`kind`**: `string`
 
-Required: `url` | `request-header` | `response-header` | `request-body` | `response-body`.
+What the rule rewrites. Required. Available values: `url`, `request-header`, `response-header`, `request-body`, `response-body`.
 
 **`pattern`**: `string`
 
-Required URL regex.
+The regular expression matched against the URL. Required.
 
 **`action`**: `string`
 
-Required: `url` (`302`/`307`/`reject`/`reject-200`/`reject-img`/`reject-dict`/`reject-array`), `*-header` (`add`/`replace`/`del`), `*-body` (`replace`).
+The action to perform. Required. The available values depend on `kind`:
+
+- `url`: `302`, `307`, `reject`, `reject-200`, `reject-img`, `reject-dict`, `reject-array`.
+- `*-header`: `add`, `replace`, `del`.
+- `*-body`: `replace`.
 
 **`target`**: `string`
 
-Optional header name, redirect URL, or body regex.
+The header name, redirect URL or body regular expression, depending on the rule. Optional.
 
 **`value`**: `string`
 
-Optional replacement value.
+The replacement value. Optional.
 
 ## Encoding & Timeouts
 
-- Matching `response-body` rules narrow `Accept-Encoding` to `gzip, x-gzip, deflate, identity`. Unsupported encodings pass through with a 30s rate-limited warning.
-- Built-in timeouts: TLS handshake `10s`, request idle `60s`, response header wait `300s`, response body idle `600s`, upgrade half-close `30s`, max header `64 KiB`.
+- When a `response-body` rule matches, `Accept-Encoding` is narrowed to `gzip, x-gzip, deflate, identity`. Bodies in other encodings pass through unmodified. The warning for this is limited to one every 30s.
+- The timeouts are fixed: `10s` for the TLS handshake, `60s` for an idle request, `300s` for the response headers, `600s` for an idle response body, and `30s` for a half-closed upgraded connection.
+- Headers are limited to `64 KiB`.

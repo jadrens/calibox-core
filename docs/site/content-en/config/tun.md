@@ -30,87 +30,87 @@ proxy:
     inbound: local-mixed
 ```
 
-`proxy.tun` captures Layer-3 traffic on Linux, macOS (`utun`), Windows (`Wintun`), and Android (`VpnService`).
+`proxy.tun` captures layer 3 traffic. It is available on Linux, macOS (`utun`), Windows (`Wintun`) and Android (`VpnService`).
 
 ## `proxy.tun` Fields
 
 **`inbound`**: `string`
 
-Required. Name of a declared inbound assigned to `Flow.inbound`.
+The name of an existing inbound. TUN traffic is assigned to it through `Flow.inbound`. Required.
 
 **`device`**: `string`
 
-Default `calibox0`. Interface name (`1..=15` bytes). Requires `CAP_NET_ADMIN`.
+The name of the TUN interface, `1..=15` bytes long. Default value is `calibox0`. Requires `CAP_NET_ADMIN`.
 
 **`file-descriptor`**: `int32`
 
-Optional. Inherit a pre-opened non-blocking raw IP TUN fd (unprivileged). Mutually exclusive with `enable-auto-route` and `enable-auto-redirect`.
+A non-blocking raw IP TUN file descriptor that is already open. Optional. It needs no privileges. It cannot be used with `enable-auto-route` or `enable-auto-redirect`.
 
 **`stack`**: `string`
 
-Default `smoltcp`. Values: `smoltcp` | `mixed` | `system` (`gvisor` is unsupported).
+The network stack. Available values: `smoltcp`, `mixed`, `system`. Default value is `smoltcp`. `gvisor` is not supported.
 
 **`mtu`**: `uint16`
 
-Default `1500`. Minimum `576` (IPv4 only) or `1280` (with IPv6).
+The MTU of the interface. Default value is `1500`. The minimum is `576` with IPv4 only and `1280` with IPv6.
 
 **`addresses`**: `[string]`
 
-Default `['172.19.0.1/32']`. Unicast CIDRs outside Fake-IP pools; non-loopback required for `mixed`, `system`, or `enable-auto-route`.
+The addresses of the interface, as unicast CIDRs outside the Fake-IP pools. Default value is `['172.19.0.1/32']`. A non-loopback address is required for `mixed`, `system` and `enable-auto-route`.
 
 **`enable-auto-route`**: `bool`
 
-Default `false`. Install policy routing via `NETLINK_ROUTE` (`CAP_NET_ADMIN`).
+Whether to install policy routing through `NETLINK_ROUTE`. Default value is `false`. Requires `CAP_NET_ADMIN`.
 
 **`enable-auto-redirect`**: `bool`
 
-Default `false`. Linux/Android `nf_tables` TCP transparent redirect (`CAP_NET_ADMIN`).
+Whether to redirect TCP transparently with `nf_tables`. Default value is `false`. Linux and Android only. Requires `CAP_NET_ADMIN`.
 
 **`enable-strict-route`**: `bool`
 
-Default `false`. Install `unreachable default` for unconfigured families; requires `enable-auto-route`.
+Whether to install `unreachable default` for address families that are not configured. Default value is `false`. Requires `enable-auto-route`.
 
 **`enable-auto-route-lan`**: `bool`
 
-Default `false`. Linux only; disables default LAN subnet bypass.
+Whether to capture LAN subnets, which are bypassed by default. Default value is `false`. Linux only.
 
-> Warning: Before setting `enable-auto-route-lan: true`, exclude your gateway and management subnets in `route-exclude-address` to avoid losing connectivity.
+> Warning: Before setting `enable-auto-route-lan: true`, add the gateway and management subnets to `route-exclude-address`. Otherwise the host may lose connectivity.
 
 **`route-exclude-address`**: `[string]`
 
-Default `[]`. Unique, non-`/0`, host-zero CIDRs excluded from auto-route/redirect.
+CIDRs excluded from auto-route and auto-redirect. Default value is `[]`. Each CIDR must be unique, must not be `/0`, and must have its host bits set to zero.
 
 **`exclude-interface`**: `[string]`
 
-Default `[]`. Bypassed inbound interfaces (e.g. `docker0`, `ap0`).
+Inbound interfaces that bypass TUN, such as `docker0` or `ap0`. Default value is `[]`.
 
 **`exclude-uid`**: `[uint32]`
 
-Default `[]`. Individual bypassed UIDs.
+UIDs that bypass TUN. Default value is `[]`.
 
 **`exclude-uid-range`**: `[string]`
 
-Default `[]`. Closed UID ranges formatted as `'start:end'` or `'start-end'`.
+UID ranges that bypass TUN, written as `'start:end'` or `'start-end'`. Both ends are included. Default value is `[]`.
 
 **`routing-mark`**: `uint32`
 
-Default `2026`. Range `1..=2147483647`. Loop-prevention `SO_MARK` applied to outbound and DNS sockets; restart required to change.
+The `SO_MARK` set on outbound and DNS sockets to prevent routing loops. Default value is `2026`. The valid range is `1..=2147483647`. Changing it requires a restart.
 
 **`enable-endpoint-independent-nat`**: `bool`
 
-Default `false`. Fullcone NAT for UDP flows hitting `DIRECT`.
+Whether to use Fullcone NAT for UDP flows routed to `DIRECT`. Default value is `false`.
 
 **`forward-icmp`**: `string`
 
-Default `blackhole`. Values: `blackhole` (`none`) | `local` (`ttl=64`) | `proxy` | `direct` | `<iface>` (`CAP_NET_RAW`).
+How ICMP is handled. Available values: `blackhole` (alias `none`), `local` (`ttl=64`), `proxy`, `direct`, `<iface>` (requires `CAP_NET_RAW`). Default value is `blackhole`.
 
 **`max-tcp-sessions`**: `usize`
 
-Default `8192` (`0` = unlimited, shared with `auto-redirect`).
+The maximum number of TCP sessions, shared with `auto-redirect`. Default value is `8192`. `0` means unlimited.
 
 **`max-udp-sessions`**: `usize`
 
-Default `2048` (`0` = unlimited).
+The maximum number of UDP sessions. Default value is `2048`. `0` means unlimited.
 
 ### SystemProxyObject
 
@@ -120,11 +120,11 @@ proxy:
     inbound: local-mixed
 ```
 
-Linux GNOME only (`gsettings`), restored on clean exit.
+Sets the GNOME system proxy through `gsettings`. Linux only. The previous settings are restored on a clean exit.
 
 **`inbound`**: `string`
 
-Required. Must reference an `http`, `socks5`, or `mixed` inbound.
+The name of the inbound to use as the system proxy. Required. It must be an `http`, `socks5` or `mixed` inbound.
 
 ## Stacks & Table 2026
 
@@ -143,12 +143,12 @@ Required. Must reference an `http`, `socks5`, or `mixed` inbound.
 | `8800` | `not fwmark <routing-mark>` → `lookup 2026` | `not fwmark <android_fwmark>` → `lookup 2026` |
 | `8801` | Reserved | `nop` |
 
-- `enable-auto-redirect: true` creates `inet calibox_auto_redirect` with `NFT_TABLE_F_OWNER` (auto-deleted on crash) and never excludes `dns.fake-ip` ranges.
-- `TunCache` reuses the existing fd and link index on reload when `device`, `mtu`, and `addresses` are unchanged.
+- `enable-auto-redirect: true` creates the table `inet calibox_auto_redirect` with `NFT_TABLE_F_OWNER`, so the kernel deletes it if the core crashes. The `dns.fake-ip` ranges are never excluded.
+- On reload, `TunCache` reuses the existing file descriptor and link index if `device`, `mtu` and `addresses` have not changed.
 
 ## Android VpnService C ABI v1
 
-Header: `include/calibox.h`; library: `libcalibox.so`. One running instance per library copy.
+The header is `include/calibox.h` and the library is `libcalibox.so`. Each loaded copy of the library can run one instance.
 
 ```c
 typedef struct {
@@ -162,4 +162,12 @@ typedef struct {
 int32_t calibox_run_v1(const char *path, int32_t tun, int32_t stop, const CaliboxHostV1 *host);
 ```
 
-Return codes: `0` clean stop, `-1` invalid arg, `-2` conflict, `-3` config/runtime error, `-4` panic. Keep `enable-auto-route: false`, `enable-auto-redirect: false`, `route-exclude-address: []`, omit `proxy.system-proxy`, and pass the fd via `file-descriptor` or `CALIBOX_TUN_FD`.
+Return codes:
+
+- `0`: clean stop.
+- `-1`: invalid argument.
+- `-2`: conflict.
+- `-3`: configuration or runtime error.
+- `-4`: panic.
+
+On Android, keep `enable-auto-route: false`, `enable-auto-redirect: false` and `route-exclude-address: []`, and omit `proxy.system-proxy`. Pass the file descriptor through `file-descriptor` or `CALIBOX_TUN_FD`.
