@@ -527,6 +527,10 @@ outbounds:                                      # 出站节点列表（DIRECT �
     #   # enable-prioritize-ipv6: true          # [可选] 显式指定优先 IPv6（true）或 IPv4（false），省略跟随 dns.prefer
     #   interleave: 1                           # 首轮连续交错的同地址族地址个数（1..=8，默认 1）
     #   max-concurrent-try: 4                   # 单次建连最大并发尝试连接数（1..=16，默认 4）
+    # tcp-congestion:                           # [可选] 直连 TCP 拥塞控制，只影响本机 → 目标（上传），省略保留系统默认；字段同 VLESS 的 tcp-congestion
+    #   algorithm: bbr                          # 拥塞算法：bbr（默认）| brutal | system
+    #   bbr-profile: aggressive                 # eBPF BBR 档位：conservative | standard（默认）| aggressive | insane
+    #   warm-start: false                       # 直连目标多，关闭可避免挤占共用的热启动历史表（默认 true）
 
   - name: REJECT                                # 出站名称
     type: reject                                # 出站类型：reject（直接拒绝并丢弃连接，不可配置绑定或拨号参数）

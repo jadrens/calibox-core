@@ -21,6 +21,10 @@ outbounds:
       enable-prioritize-ipv6: true
       interleave: 1
       max-concurrent-try: 4
+    # tcp-congestion:           # congestion control of direct TCP
+    #   algorithm: bbr
+    #   bbr-profile: aggressive
+    #   warm-start: false
 ```
 
 Connects to the target directly through physical sockets. Domains are looked up in `dns.hosts` first, then resolved with `dns.ns` or the system resolver. Addresses in the Fake-IP ranges are filtered out.
@@ -55,6 +59,10 @@ Whether to enable `TCP_FASTOPEN_CONNECT`. Default value is `false`. Linux and An
 
 Dual-stack connection racing as described in RFC 8305. Optional.
 
+**`tcp-congestion`**: [`object`](#tcp-congestion)
+
+Congestion control for direct TCP connections. Optional. If not specified, the OS default is kept. It only affects the local host → target direction, which is uploads.
+
 ## `happy-eyeballs`
 
 ```yaml
@@ -85,3 +93,11 @@ The number of addresses of the preferred family tried before each address of the
 **`max-concurrent-try`**: `integer`
 
 The maximum number of concurrent connection attempts. Default value is `4`. The valid range is `1–16`.
+
+## `tcp-congestion`
+
+On a `direct` outbound, this field is set on the node itself, without `transport`.
+
+All nodes share one warm start history table, which holds `128` entries by default. Direct connections reach many target IPs, so `warm-start` here can evict the history of VLESS connections. When both are in use, set `warm-start: false` here, or build the eBPF module with a larger `CAPACITY`.
+
+<!-- quote: tcp-congestion -->

@@ -1539,6 +1539,9 @@ outbounds:
     port: 443
     uuid: 11111111-1111-1111-1111-111111111111
     tcp-congestion: bbr
+  - name: DIRECT
+    type: direct
+    tcp-congestion: { bbr-profile: aggressive }
 route: ['MATCH,vless-out']
 "#;
         let mut no_ebpf = Capabilities::all();
@@ -1550,12 +1553,13 @@ route: ['MATCH,vless-out']
         let cc_warns = apply_unprivileged_policy(&mut cfg_cc_ok, &no_ebpf).unwrap();
         assert!(!cfg_cc_ok.inbounds[0].node.has_tcp_congestion());
         assert!(!cfg_cc_ok.outbounds[0].has_tcp_congestion());
+        assert!(!cfg_cc_ok.outbounds[1].has_tcp_congestion());
         assert_eq!(
             cc_warns
                 .iter()
                 .filter(|w| w.code == "priv.tcp_cc.kernel_default")
                 .count(),
-            2
+            3
         );
 
         // 2. dns.interface-name + L4b tun.routing_mark (with auto-route: false!) under !caps.net_admin.
