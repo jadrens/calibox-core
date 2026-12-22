@@ -1,0 +1,527 @@
+use std::{
+    io,
+    sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+    time::Duration,
+};
+use tokio::net::{TcpSocket, TcpStream};
+
+use super::bind::{BindOptions, validate_interface_name};
+
+static MARK: AtomicU32 = AtomicU32::new(0);
+static OUTBOUND_IFINDEX_V4: AtomicU32 = AtomicU32::new(0);
+static OUTBOUND_IFINDEX_V6: AtomicU32 = AtomicU32::new(0);
+
+static TCP_NODELAY: AtomicBool = AtomicBool::new(true);
+static TCP_LISTEN_BACKLOG: AtomicU32 = AtomicU32::new(1024);
+static TCP_KEEPALIVE_SECS: AtomicU32 = AtomicU32::new(0);
+static TCP_RECV_BUFFER_BYTES: AtomicUsize = AtomicUsize::new(0);
+static TCP_SEND_BUFFER_BYTES: AtomicUsize = AtomicUsize::new(0);
+static UDP_RECV_BUFFER_BYTES: AtomicUsize = AtomicUsize::new(0);
+static UDP_SEND_BUFFER_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Process-wide kernel socket tuning parameters derived from top-level `perf`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SocketTuning {
+    pub tcp_nodelay: bool,
+    pub tcp_listen_backlog: u32,
+    pub tcp_keepalive_secs: u32,
+    pub tcp_recv_buffer_bytes: usize,
+    pub tcp_send_buffer_bytes: usize,
+    pub udp_recv_buffer_bytes: usize,
+    pub udp_send_buffer_bytes: usize,
+}
+
+impl Default for SocketTuning {
+    fn default() -> Self {
+        Self {
+            tcp_nodelay: true,
+            tcp_listen_backlog: 1024,
+            tcp_keepalive_secs: 0,
+            tcp_recv_buffer_bytes: 0,
+            tcp_send_buffer_bytes: 0,
+            udp_recv_buffer_bytes: 0,
+            udp_send_buffer_bytes: 0,
+        }
+    }
+}
+
+/// Atomically install process-wide kernel socket tuning parameters.
+pub fn configure_socket_tuning(tuning: SocketTuning) {
+    TCP_NODELAY.store(tuning.tcp_nodelay, Ordering::Relaxed);
+    TCP_LISTEN_BACKLOG.store(tuning.tcp_listen_backlog.clamp(16, 65535), Ordering::Relaxed);
+    TCP_KEEPALIVE_SECS.store(tuning.tcp_keepalive_secs.min(7200), Ordering::Relaxed);
+    TCP_RECV_BUFFER_BYTES.store(tuning.tcp_recv_buffer_bytes, Ordering::Relaxed);
+    TCP_SEND_BUFFER_BYTES.store(tuning.tcp_send_buffer_bytes, Ordering::Relaxed);
+    UDP_RECV_BUFFER_BYTES.store(tuning.udp_recv_buffer_bytes, Ordering::Relaxed);
+    UDP_SEND_BUFFER_BYTES.store(tuning.udp_send_buffer_bytes, Ordering::Relaxed);
+}
+
+/// Snapshot currently configured kernel socket tuning parameters.
+pub fn socket_tuning() -> SocketTuning {
+    SocketTuning {
+        tcp_nodelay: TCP_NODELAY.load(Ordering::Relaxed),
+        tcp_listen_backlog: TCP_LISTEN_BACKLOG.load(Ordering::Relaxed),
+        tcp_keepalive_secs: TCP_KEEPALIVE_SECS.load(Ordering::Relaxed),
+        tcp_recv_buffer_bytes: TCP_RECV_BUFFER_BYTES.load(Ordering::Relaxed),
+        tcp_send_buffer_bytes: TCP_SEND_BUFFER_BYTES.load(Ordering::Relaxed),
+        udp_recv_buffer_bytes: UDP_RECV_BUFFER_BYTES.load(Ordering::Relaxed),
+        udp_send_buffer_bytes: UDP_SEND_BUFFER_BYTES.load(Ordering::Relaxed),
+    }
+}
+
+pub(super) fn tcp_listen_backlog() -> u32 {
+    TCP_LISTEN_BACKLOG.load(Ordering::Relaxed).clamp(16, 65535)
+}
+
+#[cfg(unix)]
+pub(super) fn udp_recv_buffer_bytes() -> usize {
+    UDP_RECV_BUFFER_BYTES.load(Ordering::Relaxed)
+}
+
+#[cfg(unix)]
+pub(super) fn udp_send_buffer_bytes() -> usize {
+    UDP_SEND_BUFFER_BYTES.load(Ordering::Relaxed)
+}
+
+pub(super) fn apply_tcp_socket_buffers(socket: &TcpSocket) {
+    let rcv = TCP_RECV_BUFFER_BYTES.load(Ordering::Relaxed);
+    if rcv > 0 {
+        let _ = socket.set_recv_buffer_size(rcv.min(u32::MAX as usize) as u32);
+    }
+    let snd = TCP_SEND_BUFFER_BYTES.load(Ordering::Relaxed);
+    if snd > 0 {
+        let _ = socket.set_send_buffer_size(snd.min(u32::MAX as usize) as u32);
+    }
+}
+
+pub fn apply_tcp_stream_options(stream: &TcpStream) {
+    let _ = stream.set_nodelay(TCP_NODELAY.load(Ordering::Relaxed));
+    let keepalive_secs = TCP_KEEPALIVE_SECS.load(Ordering::Relaxed);
+    if keepalive_secs > 0 {
+        #[cfg(unix)]
+        {
+            let ka = socket2::TcpKeepalive::new()
+                .with_time(Duration::from_secs(u64::from(keepalive_secs)));
+            #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+            let ka = ka.with_interval(Duration::from_secs(u64::from(
+                (keepalive_secs / 3).clamp(5, 60),
+            )));
+            let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&ka);
+        }
+        #[cfg(not(unix))]
+        let _ = Duration::from_secs(u64::from(keepalive_secs));
+    }
+}
+
+/// Reserved bits left untouched by Android `netd` and OEM/MIUI iptables `mangle OUTPUT` rules:
+/// - `0x001f_ffff` (bits 0..20): AOSP `netd` (`netId`, flags, permission, uidBillingDone)
+/// - `0x0ce0_0000` (bits 21..23, 26..27): OEM policy routing (`0x4000000/0xce00000`, `0x8000000/0xce00000`)
+/// - `0x6000_0000` (bits 29..30): MIUI/HyperOS `tc_wmm` (`MARK --set-xmark 0x0/0x60000000`)
+/// - `0x8000_0000` (bit 31): AOSP `wakeupctrl` / signed-i32 sign bit
+pub const ANDROID_FWMARK_MASK: u32 = 0x1300_0000;
+
+/// Map a configured routing mark into Android's unused bits (`0x1300_0000`: bits 24, 25, 28),
+/// avoiding AOSP `netd`, OEM policy routing, MIUI/HyperOS `tc_wmm`, and `wakeupctrl` bits so
+/// `mangle OUTPUT` never clears the mark and re-routes outbound sockets back into the TUN.
+pub fn android_fwmark(mark: u32) -> (u32, u32) {
+    let val = if (mark & ANDROID_FWMARK_MASK) != 0 {
+        mark & ANDROID_FWMARK_MASK
+    } else {
+        let slot = ((mark ^ (mark >> 3) ^ (mark >> 6)) % 7) + 1;
+        ((slot & 0x3) << 24) | (((slot >> 2) & 0x1) << 28)
+    };
+    (val, ANDROID_FWMARK_MASK)
+}
+
+/// Bind outbound sockets on macOS (`IP_BOUND_IF` / `IPV6_BOUND_IF`) and Windows
+/// (`IP_UNICAST_IF` / `IPV6_UNICAST_IF`) to the active physical interface index.
+/// Passing `None` clears the binding for that address family.
+pub fn set_outbound_interface(ifindex_v4: Option<u32>, ifindex_v6: Option<u32>) {
+    OUTBOUND_IFINDEX_V4.store(ifindex_v4.unwrap_or(0), Ordering::Release);
+    OUTBOUND_IFINDEX_V6.store(ifindex_v6.unwrap_or(0), Ordering::Release);
+}
+
+pub fn set_routing_mark(mark: u32) -> io::Result<()> {
+    MARK.store(mark, Ordering::Release);
+    Ok(())
+}
+
+pub fn routing_mark() -> u32 {
+    MARK.load(Ordering::Acquire)
+}
+
+#[cfg(unix)]
+mod vpn {
+    use std::{
+        io,
+        os::fd::RawFd,
+        sync::{Arc, RwLock},
+    };
+    type Protect = dyn Fn(RawFd) -> io::Result<()> + Send + Sync;
+    static PROTECT: RwLock<Option<Arc<Protect>>> = RwLock::new(None);
+
+    pub struct Protection {
+        _private: (),
+    }
+    impl Drop for Protection {
+        fn drop(&mut self) {
+            let old = PROTECT.write().unwrap().take();
+            drop(old);
+        }
+    }
+    pub fn install_protection(callback: Arc<Protect>) -> io::Result<Protection> {
+        let mut current = PROTECT.write().unwrap();
+        if current.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "VPN already running",
+            ));
+        }
+        *current = Some(callback);
+        Ok(Protection { _private: () })
+    }
+    pub(super) fn protect(fd: RawFd) -> io::Result<()> {
+        let callback = PROTECT.read().unwrap().clone();
+        if let Some(callback) = callback {
+            callback(fd)?;
+        }
+        Ok(())
+    }
+}
+#[cfg(unix)]
+pub use vpn::install_protection;
+
+/// socket2 has no `SockRef::domain` on macOS. getsockname reports the family even for an
+/// unbound socket.
+#[cfg(target_os = "macos")]
+fn socket_is_ipv4(sock: &socket2::SockRef<'_>) -> io::Result<bool> {
+    Ok(sock.local_addr()?.is_ipv4())
+}
+
+#[cfg(unix)]
+pub fn mark(socket: &impl std::os::fd::AsFd) -> io::Result<()> {
+    mark_with_bind(socket, &BindOptions::default())
+}
+
+#[cfg(unix)]
+pub fn mark_with_bind(socket: &impl std::os::fd::AsFd, bind: &BindOptions) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    vpn::protect(socket.as_fd().as_raw_fd())?;
+    let effective = bind.routing_mark.unwrap_or_else(routing_mark);
+    #[cfg(target_os = "linux")]
+    if effective != 0 {
+        socket2::SockRef::from(socket).set_mark(effective)?;
+    }
+    #[cfg(target_os = "android")]
+    if effective != 0 {
+        let (val, _) = android_fwmark(effective);
+        socket2::SockRef::from(socket).set_mark(val)?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let sock = socket2::SockRef::from(socket);
+        if let Ok(is_ipv4) = socket_is_ipv4(&sock) {
+            if is_ipv4 {
+                let idx = OUTBOUND_IFINDEX_V4.load(Ordering::Acquire);
+                if idx != 0 {
+                    let rc = unsafe {
+                        libc::setsockopt(
+                            socket.as_fd().as_raw_fd(),
+                            libc::IPPROTO_IP,
+                            libc::IP_BOUND_IF,
+                            std::ptr::from_ref(&idx).cast(),
+                            size_of::<u32>() as libc::socklen_t,
+                        )
+                    };
+                    if rc < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+            } else if sock.local_addr().is_ok_and(|addr| addr.is_ipv6()) {
+                let idx = OUTBOUND_IFINDEX_V6.load(Ordering::Acquire);
+                if idx != 0 {
+                    let rc = unsafe {
+                        libc::setsockopt(
+                            socket.as_fd().as_raw_fd(),
+                            libc::IPPROTO_IPV6,
+                            libc::IPV6_BOUND_IF,
+                            std::ptr::from_ref(&idx).cast(),
+                            size_of::<u32>() as libc::socklen_t,
+                        )
+                    };
+                    if rc < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn mark(socket: &impl std::os::windows::io::AsRawSocket) -> io::Result<()> {
+    const IPPROTO_IP: i32 = 0;
+    const IP_UNICAST_IF: i32 = 31;
+    const IPPROTO_IPV6: i32 = 41;
+    const IPV6_UNICAST_IF: i32 = 31;
+    const WSAEINVAL: i32 = 10022;
+    const WSAENOPROTOOPT: i32 = 10042;
+    const WSAEAFNOSUPPORT: i32 = 10047;
+
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn setsockopt(
+            s: usize,
+            level: i32,
+            optname: i32,
+            optval: *const u8,
+            optlen: i32,
+        ) -> i32;
+        fn WSAGetLastError() -> i32;
+    }
+
+    let raw = socket.as_raw_socket() as usize;
+    let idx_v4 = OUTBOUND_IFINDEX_V4.load(Ordering::Acquire);
+    if idx_v4 != 0 {
+        let val = idx_v4.to_be();
+        // SAFETY: raw is a live Winsock handle and val is a 4-byte integer.
+        let rc = unsafe {
+            setsockopt(
+                raw,
+                IPPROTO_IP,
+                IP_UNICAST_IF,
+                std::ptr::from_ref(&val).cast(),
+                size_of::<u32>() as i32,
+            )
+        };
+        if rc != 0 {
+            let err = unsafe { WSAGetLastError() };
+            if !matches!(err, WSAEINVAL | WSAENOPROTOOPT | WSAEAFNOSUPPORT) {
+                return Err(io::Error::from_raw_os_error(err));
+            }
+        }
+    }
+    let idx_v6 = OUTBOUND_IFINDEX_V6.load(Ordering::Acquire);
+    if idx_v6 != 0 {
+        let val = idx_v6;
+        // SAFETY: raw is a live Winsock handle and val is a 4-byte integer.
+        let rc = unsafe {
+            setsockopt(
+                raw,
+                IPPROTO_IPV6,
+                IPV6_UNICAST_IF,
+                std::ptr::from_ref(&val).cast(),
+                size_of::<u32>() as i32,
+            )
+        };
+        if rc != 0 {
+            let err = unsafe { WSAGetLastError() };
+            if !matches!(err, WSAEINVAL | WSAENOPROTOOPT | WSAEAFNOSUPPORT) {
+                return Err(io::Error::from_raw_os_error(err));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn mark_with_bind(
+    socket: &impl std::os::windows::io::AsRawSocket,
+    _bind: &BindOptions,
+) -> io::Result<()> {
+    mark(socket)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn mark<T>(_: &T) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn mark_with_bind<T>(_: &T, _bind: &BindOptions) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn bind_interface(socket: &impl std::os::fd::AsFd, interface: &str) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    validate_interface_name(interface)?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let mut buf = [0u8; libc::IFNAMSIZ];
+        buf[..interface.len()].copy_from_slice(interface.as_bytes());
+        // SAFETY: socket is a live FD and buf is a NUL-terminated IFNAMSIZ buffer.
+        let rc = unsafe {
+            libc::setsockopt(
+                socket.as_fd().as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_BINDTODEVICE,
+                buf.as_ptr().cast(),
+                (interface.len() + 1) as libc::socklen_t,
+            )
+        };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            return Err(io::Error::new(
+                err.kind(),
+                format!("bind socket to interface '{interface}': {err}"),
+            ));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let c_name = std::ffi::CString::new(interface).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid interface name '{interface}'"),
+            )
+        })?;
+        // SAFETY: c_name is a valid NUL-terminated C string.
+        let idx = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+        if idx == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("unknown network interface '{interface}'"),
+            ));
+        }
+        let sock = socket2::SockRef::from(socket);
+        let (level, opt) = if socket_is_ipv4(&sock)? {
+            (libc::IPPROTO_IP, libc::IP_BOUND_IF)
+        } else {
+            (libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF)
+        };
+        let rc = unsafe {
+            libc::setsockopt(
+                socket.as_fd().as_raw_fd(),
+                level,
+                opt,
+                std::ptr::from_ref(&idx).cast(),
+                size_of::<u32>() as libc::socklen_t,
+            )
+        };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            return Err(io::Error::new(
+                err.kind(),
+                format!("bind socket to interface '{interface}': {err}"),
+            ));
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    {
+        let _ = socket;
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("interface-name '{interface}' is unsupported on this platform"),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn bind_interface(
+    socket: &impl std::os::windows::io::AsRawSocket,
+    interface: &str,
+) -> io::Result<()> {
+    const IPPROTO_IP: i32 = 0;
+    const IP_UNICAST_IF: i32 = 31;
+    const IPPROTO_IPV6: i32 = 41;
+    const IPV6_UNICAST_IF: i32 = 31;
+    const WSAEINVAL: i32 = 10022;
+    const WSAENOPROTOOPT: i32 = 10042;
+    const WSAEAFNOSUPPORT: i32 = 10047;
+
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn if_nametoindex(name: *const u8) -> u32;
+    }
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
+        fn WSAGetLastError() -> i32;
+    }
+
+    validate_interface_name(interface)?;
+    let c_name = std::ffi::CString::new(interface).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid interface name '{interface}'"),
+        )
+    })?;
+    // SAFETY: c_name is a valid NUL-terminated C string.
+    let idx = unsafe { if_nametoindex(c_name.as_ptr().cast()) };
+    if idx == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("unknown network interface '{interface}'"),
+        ));
+    }
+    let raw = socket.as_raw_socket() as usize;
+    let v4_val = idx.to_be();
+    let mut applied = false;
+    let rc4 = unsafe {
+        setsockopt(
+            raw,
+            IPPROTO_IP,
+            IP_UNICAST_IF,
+            std::ptr::from_ref(&v4_val).cast(),
+            size_of::<u32>() as i32,
+        )
+    };
+    if rc4 == 0 {
+        applied = true;
+    } else {
+        let err = unsafe { WSAGetLastError() };
+        if !matches!(err, WSAEINVAL | WSAENOPROTOOPT | WSAEAFNOSUPPORT) {
+            return Err(io::Error::from_raw_os_error(err));
+        }
+    }
+    let rc6 = unsafe {
+        setsockopt(
+            raw,
+            IPPROTO_IPV6,
+            IPV6_UNICAST_IF,
+            std::ptr::from_ref(&idx).cast(),
+            size_of::<u32>() as i32,
+        )
+    };
+    if rc6 == 0 {
+        applied = true;
+    } else {
+        let err = unsafe { WSAGetLastError() };
+        if !applied || !matches!(err, WSAEINVAL | WSAENOPROTOOPT | WSAEAFNOSUPPORT) {
+            return Err(io::Error::from_raw_os_error(err));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn bind_interface<T>(_: &T, interface: &str) -> io::Result<()> {
+    validate_interface_name(interface)?;
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "interface binding is unsupported on this platform",
+    ))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) fn set_bind_address_no_port(socket: &TcpSocket) {
+    use std::os::fd::AsRawFd;
+    const IP_BIND_ADDRESS_NO_PORT: libc::c_int = 24;
+    let val: libc::c_int = 1;
+    // SAFETY: socket is a live FD and val is a valid c_int; best-effort optimization.
+    unsafe {
+        let _ = libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_IP,
+            IP_BIND_ADDRESS_NO_PORT,
+            std::ptr::from_ref(&val).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub(super) fn set_bind_address_no_port(_: &TcpSocket) {}

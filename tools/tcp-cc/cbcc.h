@@ -1,10 +1,12 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* ABI shared by cc.bpf.c, hook.bpf.c, ctl.py and calibox (crates/core/src/net.rs). */
+/* ABI shared by cc.bpf.c, hook.bpf.c, ctl.py and calibox (crates/core/src/net/tcp_cc.rs). */
 #ifndef CBCC_H
 #define CBCC_H
 
-/* Private TCP-level setsockopt consumed by hook.bpf.c. Value: struct cbcc_opt.
- * Set it before TCP_CONGESTION so the congestion control sees it in init. */
+/* Private TCP-level setsockopt consumed by hook.bpf.c. Value: struct cbcc_opt
+ * (an all-zero legacy struct deletes cbcc_sock and cbcc_tune sk_storage) or
+ * struct cbcc_opt_v2. Set it before TCP_CONGESTION so the congestion control
+ * sees it in init. */
 #define CBCC_OPT 0x4342
 /* tcp-brutal compatible params: struct { u64 rate; u32 cwnd_gain; [u64 group_id] }. */
 #define TCP_BRUTAL_PARAMS 23301

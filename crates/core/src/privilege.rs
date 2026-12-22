@@ -74,6 +74,54 @@ impl Capabilities {
         }
     }
 
+    /// Construct capabilities from a non-Linux/Android Unix effective UID and ICMP dgram probe.
+    pub const fn from_unix_euid(euid: u32, icmp_dgram: bool, inherited_tun_fd: bool) -> Self {
+        let is_root = euid == 0;
+        Self {
+            net_bind_service: is_root,
+            net_admin: is_root,
+            net_raw: is_root,
+            bpf: false,
+            tun_device: is_root || inherited_tun_fd,
+            linux_kernel_ebpf: false,
+            linux_ftcp_tun: false,
+            icmp_dgram,
+            inherited_tun_fd,
+        }
+    }
+
+    /// Construct capabilities from Windows process token elevation status.
+    /// Windows does not restrict TCP/UDP ports `< 1024` to administrators, while
+    /// TUN/Wintun, routing, and raw sockets require an elevated token.
+    pub const fn from_windows_elevation(is_elevated: bool, inherited_tun_fd: bool) -> Self {
+        Self {
+            net_bind_service: true,
+            net_admin: is_elevated,
+            net_raw: is_elevated,
+            bpf: false,
+            tun_device: is_elevated || inherited_tun_fd,
+            linux_kernel_ebpf: false,
+            linux_ftcp_tun: false,
+            icmp_dgram: false,
+            inherited_tun_fd,
+        }
+    }
+
+    /// Conservative capability set for unsupported/unknown platforms.
+    pub const fn conservative(inherited_tun_fd: bool) -> Self {
+        Self {
+            net_bind_service: false,
+            net_admin: false,
+            net_raw: false,
+            bpf: false,
+            tun_device: inherited_tun_fd,
+            linux_kernel_ebpf: false,
+            linux_ftcp_tun: false,
+            icmp_dgram: false,
+            inherited_tun_fd,
+        }
+    }
+
     /// Probe effective privileges of the current process.
     pub fn detect(inherited_tun_fd: bool) -> Self {
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -103,19 +151,20 @@ impl Capabilities {
             .is_ok();
             Self::from_cap_mask(mask, tun_device, icmp_dgram, inherited_tun_fd)
         }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
         {
-            Self {
-                net_bind_service: true,
-                net_admin: true,
-                net_raw: true,
-                bpf: false,
-                tun_device: true,
-                linux_kernel_ebpf: false,
-                linux_ftcp_tun: false,
-                icmp_dgram: true,
-                inherited_tun_fd,
-            }
+            // SAFETY: geteuid is thread-safe and infallible.
+            let euid = unsafe { libc::geteuid() } as u32;
+            let icmp_dgram = probe_unix_icmp_dgram();
+            Self::from_unix_euid(euid, icmp_dgram, inherited_tun_fd)
+        }
+        #[cfg(windows)]
+        {
+            Self::from_windows_elevation(windows_is_elevated(), inherited_tun_fd)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Self::conservative(inherited_tun_fd)
         }
     }
 
@@ -134,6 +183,82 @@ impl Capabilities {
     pub const fn can_icmp_direct(&self) -> bool {
         self.icmp_dgram || self.net_raw
     }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+fn probe_unix_icmp_dgram() -> bool {
+    // SAFETY: standard POSIX socket/close probe with no pointers.
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_ICMP) };
+    if fd >= 0 {
+        // SAFETY: fd was just returned by socket().
+        unsafe {
+            libc::close(fd);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(windows)]
+fn windows_is_elevated() -> bool {
+    use std::ffi::c_void;
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ELEVATION_CLASS: u32 = 20;
+
+    #[repr(C)]
+    struct TokenElevation {
+        token_is_elevated: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    let mut token: *mut c_void = std::ptr::null_mut();
+    // SAFETY: GetCurrentProcess returns a valid pseudo-handle; OpenProcessToken writes `token`.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0
+        || token.is_null()
+    {
+        return false;
+    }
+    let mut elevation = TokenElevation {
+        token_is_elevated: 0,
+    };
+    let mut ret_len: u32 = 0;
+    // SAFETY: `token` is an open handle with TOKEN_QUERY and `elevation` is properly sized.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TOKEN_ELEVATION_CLASS,
+            std::ptr::from_mut(&mut elevation).cast(),
+            std::mem::size_of::<TokenElevation>() as u32,
+            &mut ret_len,
+        )
+    };
+    // SAFETY: `token` was opened by OpenProcessToken.
+    unsafe {
+        CloseHandle(token);
+    }
+    ok != 0 && elevation.token_is_elevated != 0
 }
 
 /// Parse the hexadecimal `CapEff:` field from Linux `/proc/self/status`.
@@ -236,5 +361,78 @@ mod tests {
         assert!(all.can_adtp_ftcp_tun());
         assert!(all.can_open_tun());
         assert!(all.can_icmp_direct());
+    }
+
+    #[test]
+    fn unix_euid_helper_reflects_root_and_icmp_probe() {
+        let non_root = Capabilities::from_unix_euid(1000, false, false);
+        assert!(!non_root.net_bind_service);
+        assert!(!non_root.net_admin);
+        assert!(!non_root.net_raw);
+        assert!(!non_root.bpf);
+        assert!(!non_root.tun_device);
+        assert!(!non_root.linux_kernel_ebpf);
+        assert!(!non_root.linux_ftcp_tun);
+        assert!(!non_root.icmp_dgram);
+        assert!(!non_root.can_open_tun());
+        assert!(!non_root.can_icmp_direct());
+
+        let non_root_with_icmp_and_fd = Capabilities::from_unix_euid(1000, true, true);
+        assert!(!non_root_with_icmp_and_fd.net_admin);
+        assert!(non_root_with_icmp_and_fd.tun_device);
+        assert!(non_root_with_icmp_and_fd.can_open_tun());
+        assert!(non_root_with_icmp_and_fd.can_icmp_direct());
+
+        let root = Capabilities::from_unix_euid(0, false, false);
+        assert!(root.net_bind_service);
+        assert!(root.net_admin);
+        assert!(root.net_raw);
+        assert!(root.tun_device);
+        assert!(!root.bpf);
+        assert!(!root.linux_kernel_ebpf);
+        assert!(!root.linux_ftcp_tun);
+        assert!(root.can_open_tun());
+        assert!(root.can_icmp_direct());
+        assert!(!root.can_adtp_ftcp_mimic());
+        assert!(!root.can_adtp_ftcp_tun());
+    }
+
+    #[test]
+    fn windows_elevation_and_conservative_helpers() {
+        let standard = Capabilities::from_windows_elevation(false, false);
+        assert!(standard.net_bind_service);
+        assert!(!standard.net_admin);
+        assert!(!standard.net_raw);
+        assert!(!standard.bpf);
+        assert!(!standard.tun_device);
+        assert!(!standard.linux_kernel_ebpf);
+        assert!(!standard.linux_ftcp_tun);
+        assert!(!standard.icmp_dgram);
+        assert!(!standard.can_open_tun());
+        assert!(!standard.can_icmp_direct());
+
+        let elevated = Capabilities::from_windows_elevation(true, false);
+        assert!(elevated.net_bind_service);
+        assert!(elevated.net_admin);
+        assert!(elevated.net_raw);
+        assert!(elevated.tun_device);
+        assert!(!elevated.bpf);
+        assert!(!elevated.linux_kernel_ebpf);
+        assert!(!elevated.linux_ftcp_tun);
+        assert!(elevated.can_open_tun());
+        assert!(elevated.can_icmp_direct());
+
+        let other_no_fd = Capabilities::conservative(false);
+        assert!(!other_no_fd.net_bind_service);
+        assert!(!other_no_fd.net_admin);
+        assert!(!other_no_fd.net_raw);
+        assert!(!other_no_fd.tun_device);
+        assert!(!other_no_fd.can_open_tun());
+        assert!(!other_no_fd.can_icmp_direct());
+
+        let other_with_fd = Capabilities::conservative(true);
+        assert!(other_with_fd.tun_device);
+        assert!(other_with_fd.inherited_tun_fd);
+        assert!(other_with_fd.can_open_tun());
     }
 }
