@@ -15,7 +15,7 @@ calibox-core 是用 Rust 编写的网络代理内核，运行在 Linux 和 Andro
 
 它和 [Xray](https://github.com/XTLS/Xray-core)、[mihomo](https://github.com/MetaCubeX/mihomo)、[sing-box](https://github.com/SagerNet/sing-box) 属于同一类软件，支持常见的代理协议，并在此之外实现了两个自研传输：减少握手往返的 **DirTLS**，以及面向高丢包、UDP 限速线路的 **ADTP**。
 
-[文档](https://jadrens.github.io/calibox-core/) · [面板演示](https://jadrens.github.io/calibox-core/dashboard/) · [配置参考](https://jadrens.github.io/calibox-core/docs/config/overview/) · [English docs](https://jadrens.github.io/calibox-core/en/)
+[文档](https://jadrens.github.io/calibox-core/) · [面板演示](https://jadrens.github.io/calibox-core/dashboard/) · [在线面板](https://cbox.calico.moe) · [配置参考](https://jadrens.github.io/calibox-core/docs/config/overview/) · [English docs](https://jadrens.github.io/calibox-core/en/)
 
 [![Calibox 控制面板](docs/assets/dashboard.png)](https://jadrens.github.io/calibox-core/dashboard/)
 
@@ -184,7 +184,11 @@ route:
 
 ### 4. 控制面板
 
-[在线演示](https://jadrens.github.io/calibox-core/dashboard/)使用浏览器内的示例数据，不需要运行内核。要管理自己的内核，先构建面板：
+[在线演示](https://jadrens.github.io/calibox-core/dashboard/)使用浏览器内的示例数据，不需要运行内核。
+
+要管理本机运行的内核，可以直接打开在线面板 <https://cbox.calico.moe>，填入 API 地址（例如 `http://127.0.0.1:19090`）和密钥。内核只在设置了 `api.secret` 时接受来自其他网站的面板。
+
+也可以自己构建面板，由内核提供：
 
 ```sh
 cd dashboard && bun install --frozen-lockfile && bun run build
