@@ -27,7 +27,6 @@ import {
 } from "@mdi/js";
 import { Icon } from "@mdi/react";
 import ShellHighlighter from "./ShellHighlighter";
-import { useTheme } from "@theme/ThemeProvider";
 import { UI_STRINGS, type Locale } from "@lib/i18n";
 
 /** Longer blocks start collapsed so the text after them stays reachable. */
@@ -159,13 +158,8 @@ export default function CodeBlock({ children, className, locale = "zh" }: CodeBl
   const [copied, setCopied] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const s = UI_STRINGS[locale].code;
-  const { theme } = useTheme();
-  const isDark = theme === "dark";
   const rawLang = className?.match(/(?:^|\s)language-([\w-]+)/)?.[1] || "";
   const language = rawLang.toLowerCase();
-  const iconColor =
-    (isDark ? languageColorsDark[language] : languageColorsLight[language]) ||
-    (isDark ? "#808080" : "#6d6d6d");
 
   const codeText = useMemo(() => extractText(children), [children]);
 
@@ -178,12 +172,12 @@ export default function CodeBlock({ children, className, locale = "zh" }: CodeBl
     return React.Children.map(children, (child) => {
       if (React.isValidElement<{ children?: React.ReactNode }>(child) && child.type === "code") {
         return React.cloneElement(child, {
-          children: <ShellHighlighter code={codeText} isDark={isDark} />,
+          children: <ShellHighlighter code={codeText} />,
         });
       }
       return child;
     });
-  }, [children, language, codeText, isDark]);
+  }, [children, language, codeText]);
 
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
@@ -220,6 +214,9 @@ export default function CodeBlock({ children, className, locale = "zh" }: CodeBl
   return (
     <Box
       sx={{
+        "--code-icon": languageColorsLight[language] ?? "#6d6d6d",
+        "--code-hover-text": "#000",
+        "--code-hover-bg": "rgba(0,0,0,0.05)",
         "--code-bg": "#ffffff",
         "--code-header-bg": "#ebebeb",
         "--code-border": "#e0e0e0",
@@ -236,6 +233,9 @@ export default function CodeBlock({ children, className, locale = "zh" }: CodeBl
         "--code-property": "#005cc5",
         "--code-builtin": "#22863a",
         "html[data-theme='dark'] &": {
+          "--code-icon": languageColorsDark[language] ?? "#808080",
+          "--code-hover-text": "#fff",
+          "--code-hover-bg": "rgba(255,255,255,0.1)",
           "--code-bg": "#1e1e1e",
           "--code-header-bg": "#252526",
           "--code-border": "#3c3c3c",
@@ -291,7 +291,7 @@ export default function CodeBlock({ children, className, locale = "zh" }: CodeBl
         }}
       >
         <Box sx={{ display: "flex", alignItems: "center", gap: 0.75 }}>
-          <Icon path={languageIcons[language] || mdiCodeTags} size={0.6} color={iconColor} />
+          <Icon path={languageIcons[language] || mdiCodeTags} size={0.6} color="var(--code-icon)" />
           <Typography
             variant="caption"
             sx={{
@@ -315,8 +315,8 @@ export default function CodeBlock({ children, className, locale = "zh" }: CodeBl
               color: "var(--code-muted)",
               p: 0.5,
               "&:hover": {
-                color: isDark ? "#fff" : "#000",
-                bgcolor: isDark ? "rgba(255,255,255,0.1)" : "rgba(0,0,0,0.05)",
+                color: "var(--code-hover-text)",
+                bgcolor: "var(--code-hover-bg)",
               },
             }}
           >
