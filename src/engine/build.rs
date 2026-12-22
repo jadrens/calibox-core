@@ -243,13 +243,8 @@ impl Engine {
                 }
             }
         }
-        let allow_lan = cfg
-            .inbounds
-            .iter()
-            .any(|listener| !listener.listen.ip().is_loopback());
         let mut public_config = json!({
             "mode-list": ["rule", "global", "direct"],
-            "allow-lan": allow_lan,
             "log-level": "info",
             "perf": perf,
             "qos": cfg.qos,
@@ -270,6 +265,9 @@ impl Engine {
             "on-unprivileged": cfg.config.on_unprivileged.resolve(),
             "tun": {"enable": cfg.proxy.tun.is_some()}
         });
+        if let Some(allow_lan) = cfg.allow_lan() {
+            public_config["allow-lan"] = json!(allow_lan);
+        }
         if let Some(tun) = &cfg.proxy.tun {
             public_config["tun"] = json!(tun.options);
             public_config["tun"]["enable"] = json!(true);
