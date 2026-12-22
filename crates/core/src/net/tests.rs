@@ -1,0 +1,397 @@
+use super::*;
+use std::{
+    io as stdio,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    time::Duration,
+};
+
+#[cfg(unix)]
+mod unix_tests {
+    use super::*;
+    use crate::net::io::{accept_error_is_fatal, pressure, record_result, resolve_udp_buffer_size};
+
+    #[test]
+    fn accept_retries_errors_of_the_pending_connection() {
+        for code in [
+            libc::ECONNABORTED,
+            libc::ECONNRESET,
+            libc::EPROTO,
+            libc::ENETDOWN,
+            libc::ENETUNREACH,
+            libc::EHOSTUNREACH,
+            libc::ETIMEDOUT,
+            libc::EINTR,
+        ] {
+            assert!(
+                !accept_error_is_fatal(&stdio::Error::from_raw_os_error(code)),
+                "{code}"
+            );
+        }
+        for code in [libc::EBADF, libc::EINVAL, libc::ENOTSOCK] {
+            assert!(
+                accept_error_is_fatal(&stdio::Error::from_raw_os_error(code)),
+                "{code}"
+            );
+        }
+    }
+
+    static PRESSURE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+        std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+    #[test]
+    fn backoff_recovers_and_preserves_other_errors() {
+        let _guard = PRESSURE_LOCK.blocking_lock();
+        let normal = stdio::Error::from_raw_os_error(libc::ECONNREFUSED);
+        assert!(!pressure::record(&normal));
+        assert_eq!(
+            record_result::<()>(Err(normal)).unwrap_err().raw_os_error(),
+            Some(libc::ECONNREFUSED)
+        );
+        for code in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+            assert!(pressure::record(&stdio::Error::from_raw_os_error(code)));
+            assert_eq!(
+                check_capacity().unwrap_err().kind(),
+                stdio::ErrorKind::WouldBlock
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(270));
+        check_capacity().unwrap();
+    }
+
+    #[tokio::test]
+    async fn resolve_host_uses_outbound_resolver_and_falls_back() {
+        // IP literals bypass the custom resolver.
+        let resolver: &HostResolver = &|host, port| {
+            Box::pin(async move {
+                if host == "custom.invalid" {
+                    Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))])
+                } else {
+                    Ok(Vec::new())
+                }
+            })
+        };
+        assert_eq!(
+            resolve_host("192.0.2.1", 443, Some(resolver))
+                .await
+                .unwrap(),
+            vec![SocketAddr::from(([192, 0, 2, 1], 443))]
+        );
+        assert_eq!(
+            resolve_host("custom.invalid", 8443, Some(resolver))
+                .await
+                .unwrap(),
+            vec![SocketAddr::from(([127, 0, 0, 1], 8443))]
+        );
+        assert_eq!(
+            resolve_host("empty.invalid", 443, Some(resolver))
+                .await
+                .unwrap_err()
+                .kind(),
+            stdio::ErrorKind::NotFound
+        );
+        let loopback = resolve_host("localhost", 80, None).await.unwrap();
+        assert!(loopback.iter().any(|addr| addr.ip().is_loopback()));
+    }
+
+    #[test]
+    fn happy_eyeballs_interleaves_address_families() {
+        let v4a: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let v4b: SocketAddr = "192.0.2.2:443".parse().unwrap();
+        let v6a: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let v6b: SocketAddr = "[2001:db8::2]:443".parse().unwrap();
+        let list = [v4a, v4b, v6a, v6b, v4a];
+
+        // Default inherits first family (IPv4) with interleave=1
+        assert_eq!(
+            interleave_addresses(&list, None, 1),
+            vec![v4a, v6a, v4b, v6b]
+        );
+        // Prefer IPv6 first
+        assert_eq!(
+            interleave_addresses(&list, Some(true), 1),
+            vec![v6a, v4a, v6b, v4b]
+        );
+        // interleave = 2
+        assert_eq!(
+            interleave_addresses(&[v4a, v4b, v6a, v6b], Some(true), 2),
+            vec![v6a, v6b, v4a, v4b]
+        );
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_falls_back_immediately_and_supports_tfo() {
+        let _guard = PRESSURE_LOCK.lock().await;
+        let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live.local_addr().unwrap();
+        // Reserve an unused port to reliably trigger immediate ECONNREFUSED.
+        let dead_probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_probe.local_addr().unwrap();
+        drop(dead_probe);
+
+        let he = HappyEyeballs {
+            try_delay: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let stream = connect_addresses(&[dead_addr, live_addr], true, Some(&he))
+            .await
+            .unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), live_addr);
+        // ECONNREFUSED launches next attempt immediately without waiting 5s try_delay.
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn bind_options_filters_address_families_and_validates_interface_names() {
+        let v4: SocketAddr = "192.0.2.10:443".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::10]:443".parse().unwrap();
+
+        let only_v4 = BindOptions::default().with_ips(Some(Ipv4Addr::new(127, 0, 0, 2)), None);
+        assert_eq!(only_v4.filter_addresses(&[v6, v4]).unwrap(), vec![v4]);
+        assert_eq!(
+            only_v4.filter_addresses(&[v6]).unwrap_err().kind(),
+            stdio::ErrorKind::AddrNotAvailable
+        );
+        assert!(only_v4.local_udp_addr(true).is_ok());
+        assert!(only_v4.local_udp_addr(false).is_err());
+
+        let only_v6 = BindOptions::default().with_ips(None, Some(Ipv6Addr::LOCALHOST));
+        assert_eq!(only_v6.filter_addresses(&[v4, v6]).unwrap(), vec![v6]);
+        assert_eq!(
+            only_v6.filter_addresses(&[v4]).unwrap_err().kind(),
+            stdio::ErrorKind::AddrNotAvailable
+        );
+        assert!(only_v6.local_udp_addr(false).is_ok());
+        assert!(only_v6.local_udp_addr(true).is_err());
+
+        let dual = BindOptions::default()
+            .with_ips(Some(Ipv4Addr::LOCALHOST), Some(Ipv6Addr::LOCALHOST));
+        assert_eq!(dual.filter_addresses(&[v4, v6]).unwrap(), vec![v4, v6]);
+
+        assert!(validate_interface_name("eth0").is_ok());
+        assert!(validate_interface_name("wg-wan0").is_ok());
+        assert!(validate_interface_name("").is_err());
+        assert!(validate_interface_name(" eth0").is_err());
+        assert!(validate_interface_name("eth/0").is_err());
+        assert!(validate_interface_name("0123456789abcdef").is_err());
+
+        let empty = BindOptions::default();
+        assert!(empty.is_empty());
+        let marked = BindOptions::default().with_routing_mark(Some(17217));
+        assert!(!marked.is_empty());
+        assert_ne!(marked, empty);
+        assert_eq!(
+            marked,
+            BindOptions::default().with_routing_mark(Some(17217))
+        );
+        let mut set = std::collections::HashSet::new();
+        set.insert(empty);
+        assert!(!set.contains(&marked));
+        set.insert(marked);
+        assert_eq!(set.len(), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn tcp_and_udp_outbound_bind_specific_loopback_source_ip() {
+        let _guard = PRESSURE_LOCK.lock().await;
+        let bind_v4 = BindOptions::default().with_ips(Some(Ipv4Addr::new(127, 0, 0, 2)), None);
+
+        // TCP outbound bound to 127.0.0.2 connects to listener on 127.0.0.1
+        let tcp_srv = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = tcp_srv.local_addr().unwrap();
+        let v6_unreachable: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let candidates = [v6_unreachable, srv_addr];
+        let (client, accepted) = tokio::join!(
+            connect_addresses_with_bind(&candidates, false, None, &bind_v4),
+            tcp_srv.accept()
+        );
+        let client = client.unwrap();
+        let (_srv_stream, peer_addr) = accepted.unwrap();
+        assert_eq!(
+            client.local_addr().unwrap().ip(),
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))
+        );
+        assert_eq!(peer_addr.ip(), IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)));
+
+        // UDP outbound bound to 127.0.0.2 sends datagram to server on 127.0.0.1
+        let udp_srv = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let std_udp = udp_socket_with_bind(true, &bind_v4).unwrap();
+        let udp_cli = tokio::net::UdpSocket::from_std(std_udp).unwrap();
+        udp_cli
+            .send_to(b"ping", udp_srv.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut buf = [0u8; 8];
+        let (n, udp_peer) = udp_srv.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"ping");
+        assert_eq!(udp_peer.ip(), IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)));
+    }
+
+    #[test]
+    fn android_fwmark_stays_in_unclaimed_bits() {
+        for mark in [0, 1, 2026, 6666, 0x1000_0000, u32::MAX] {
+            let (val, mask) = android_fwmark(mark);
+            assert_eq!(mask, 0x1300_0000);
+            assert_ne!(val, 0, "mark={mark:#x} mapped to zero");
+            assert_eq!(val & !mask, 0, "mark={mark:#x} val={val:#x} outside mask");
+            assert_eq!(val & 0x001f_ffff, 0, "overlaps AOSP netd bits");
+            assert_eq!(val & 0x0ce0_0000, 0, "overlaps OEM policy routing bits");
+            assert_eq!(val & 0x6000_0000, 0, "overlaps MIUI tc_wmm bits");
+            assert_eq!(val & 0x8000_0000, 0, "overlaps AOSP wakeupctrl bit");
+        }
+    }
+
+    #[tokio::test]
+    async fn socket_tuning_applies_nodelay_keepalive_and_buffers() {
+        let _guard = PRESSURE_LOCK.lock().await;
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                configure_socket_tuning(SocketTuning::default());
+            }
+        }
+        let _reset = ResetGuard;
+
+        let custom = SocketTuning {
+            tcp_nodelay: false,
+            tcp_listen_backlog: 256,
+            tcp_keepalive_secs: 45,
+            tcp_recv_buffer_bytes: 128 * 1024,
+            tcp_send_buffer_bytes: 128 * 1024,
+            udp_recv_buffer_bytes: 256 * 1024,
+            udp_send_buffer_bytes: 256 * 1024,
+        };
+        configure_socket_tuning(custom);
+        assert_eq!(socket_tuning(), custom);
+
+        let listener = listen_tcp_with_interface("127.0.0.1:0".parse().unwrap(), false, None)
+            .expect("listen_tcp_with_interface");
+        let addr = listener.local_addr().unwrap();
+        let (dialed, accepted) = tokio::join!(connect(addr), accept(&listener));
+        let client = dialed.expect("dial");
+        let (server_stream, _) = accepted.expect("accept");
+        assert!(!client.nodelay().unwrap());
+        assert!(!server_stream.nodelay().unwrap());
+        #[cfg(unix)]
+        {
+            assert!(socket2::SockRef::from(&client).keepalive().unwrap());
+            assert!(socket2::SockRef::from(&server_stream).keepalive().unwrap());
+            let udp = udp_socket_with_bind(true, &BindOptions::default()).unwrap();
+            assert!(socket2::SockRef::from(&udp).recv_buffer_size().unwrap() >= 64 * 1024);
+        }
+    }
+
+    #[test]
+    fn resolve_udp_buffer_size_prefers_explicit_configured_value() {
+        // Explicit smaller configured buffer overrides larger preferred value.
+        assert_eq!(resolve_udp_buffer_size(64 * 1024, 4 * 1024 * 1024), 64 * 1024);
+        // Explicit larger configured buffer overrides smaller preferred value.
+        assert_eq!(resolve_udp_buffer_size(8 * 1024 * 1024, 1024 * 1024), 8 * 1024 * 1024);
+        // Zero configured value falls back to preferred.
+        assert_eq!(resolve_udp_buffer_size(0, 4 * 1024 * 1024), 4 * 1024 * 1024);
+        assert_eq!(resolve_udp_buffer_size(0, 0), 0);
+    }
+
+    #[tokio::test]
+    async fn apply_tcp_stream_options_is_public_and_applies_settings() {
+        let _guard = PRESSURE_LOCK.lock().await;
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                configure_socket_tuning(SocketTuning::default());
+            }
+        }
+        let _reset = ResetGuard;
+
+        configure_socket_tuning(SocketTuning {
+            tcp_nodelay: false,
+            tcp_keepalive_secs: 30,
+            ..Default::default()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, accepted) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let client = client.unwrap();
+        let _server = accepted.unwrap();
+        apply_tcp_stream_options(&client);
+        assert!(!client.nodelay().unwrap());
+        assert!(socket2::SockRef::from(&client).keepalive().unwrap());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn tcp_congestion_falls_back_and_stays_socket_local() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    let available = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_available_congestion_control")
+        .unwrap_or_default();
+    let has = |n: &str| available.split_whitespace().any(|a| a == n);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (mut server, _) = listener.accept().await.unwrap();
+    let name = |s: &TcpStream| {
+        let n = socket2::SockRef::from(s).tcp_congestion().unwrap();
+        String::from_utf8_lossy(n.split(|b| *b == 0).next().unwrap()).into_owned()
+    };
+    let peer = name(&server);
+    let _ = socket2::SockRef::from(&client).set_tcp_congestion(b"reno");
+    let before = name(&client);
+
+    for (profile, ebpf_name) in [
+        (BbrProfile::Standard, "cb_bbr"),
+        (BbrProfile::Conservative, "cb_bbr_cons"),
+        (BbrProfile::Aggressive, "cb_bbr_aggr"),
+        (BbrProfile::Insane, "cb_bbr_insane"),
+    ] {
+        for prefer in [CcImpl::Ebpf, CcImpl::Kernel] {
+            let bbr = TcpCongestion::Bbr {
+                profile,
+                overrides: BbrOverrides::default(),
+                warm_start: true,
+                prefer,
+            };
+            let got = apply_tcp_congestion(&client, &bbr, 7);
+            let expect = match prefer {
+                CcImpl::Ebpf if has(ebpf_name) => Some(ebpf_name),
+                _ if has("bbr") => Some("bbr"),
+                CcImpl::Kernel if has(ebpf_name) => Some(ebpf_name),
+                _ => None,
+            };
+            assert_eq!(got, expect, "{profile:?} prefer {prefer:?}");
+            assert_eq!(name(&client), got.unwrap_or(&before));
+            let _ = socket2::SockRef::from(&client).set_tcp_congestion(b"reno");
+        }
+    }
+
+    // Brutal needs either the tcp-brutal module or cb_brutal with its hook.
+    // CALIBOX_TCPCC_HOOK=1 (set in the tools/tcp-cc VM run) asserts the hook is attached.
+    let hook = std::env::var_os("CALIBOX_TCPCC_HOOK").is_some();
+    for prefer in [CcImpl::Ebpf, CcImpl::Kernel] {
+        let brutal = TcpCongestion::Brutal {
+            rate: 1_250_000,
+            cwnd_gain: 20,
+            prefer,
+        };
+        let got = apply_tcp_congestion(&client, &brutal, 7);
+        let ebpf = (has("cb_brutal") && hook).then_some("cb_brutal");
+        let kernel = has("brutal").then_some("brutal");
+        let expect = match prefer {
+            CcImpl::Ebpf => ebpf.or(kernel),
+            CcImpl::Kernel => kernel.or(ebpf),
+        };
+        if hook || (!has("brutal") && !has("cb_brutal")) {
+            assert_eq!(got, expect, "brutal prefer {prefer:?}");
+        }
+        assert_eq!(name(&client), got.unwrap_or(&before));
+        let _ = socket2::SockRef::from(&client).set_tcp_congestion(b"reno");
+    }
+    assert_eq!(name(&server), peer);
+    client.write_all(b"ok").await.unwrap();
+    let mut received = [0; 2];
+    server.read_exact(&mut received).await.unwrap();
+    assert_eq!(&received, b"ok");
+}
