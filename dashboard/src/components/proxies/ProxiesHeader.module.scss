@@ -1,0 +1,219 @@
+.actions {
+  @media (max-width: 1024px) {
+    order: 1;
+  }
+}
+
+.search {
+  @media (max-width: 1024px) {
+    order: 2;
+  }
+}
+
+.dialerChipBtn {
+  height: 34px;
+  padding: 0 10px;
+  border-radius: var(--md-sys-shape-sm);
+  border: 1px solid var(--color-card-border);
+  background: var(--color-card-nested);
+  color: var(--color-text);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.78rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    border-color 0.15s ease,
+    background-color 0.15s ease,
+    color 0.15s ease;
+
+  &:hover {
+    border-color: var(--color-focus-blue);
+    color: var(--color-focus-blue);
+  }
+}
+
+.dialerChipActive {
+  border-color: color-mix(in srgb, var(--color-focus-blue) 55%, transparent);
+  background: color-mix(in srgb, var(--color-focus-blue) 12%, transparent);
+  color: var(--color-focus-blue);
+}
+
+.dialerChipLabel {
+  @media (max-width: 640px) {
+    display: none;
+  }
+}
+
+.dialerChipCount {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--color-focus-blue);
+  color: var(--color-on-primary, #fff);
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.dialerPopover {
+  width: min(340px, calc(100vw - 32px));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 4px;
+}
+
+.popoverHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.popoverTitle {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--color-text-highlight);
+}
+
+.resetAllBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: var(--md-sys-shape-sm);
+  border: 1px solid var(--color-card-border);
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: 0.72rem;
+  font-weight: 500;
+  cursor: pointer;
+
+  &:hover:not(:disabled) {
+    border-color: var(--color-focus-blue);
+    color: var(--color-focus-blue);
+  }
+
+  &:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+}
+
+.popoverSearchWrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.popoverSearchIcon {
+  position: absolute;
+  left: 9px;
+  color: var(--color-text-secondary);
+  pointer-events: none;
+}
+
+.popoverSearchInput {
+  width: 100%;
+  height: 30px;
+  padding: 0 26px 0 28px;
+  border-radius: var(--md-sys-shape-sm);
+  border: 1px solid var(--color-card-nested-border);
+  background: var(--color-card-nested);
+  color: var(--color-text-highlight);
+  font-size: 0.78rem;
+  outline: none;
+
+  &:focus {
+    border-color: var(--color-focus-blue);
+  }
+}
+
+.popoverSearchClear {
+  position: absolute;
+  right: 5px;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--color-text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.dialerList {
+  max-height: 260px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.dialerRow {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: var(--md-sys-shape-sm);
+  border: 1px solid var(--color-card-nested-border);
+  background: var(--color-card-nested);
+  color: var(--color-text);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.14s ease;
+
+  &:hover {
+    border-color: var(--color-focus-blue);
+  }
+}
+
+.dialerRowName {
+  font-size: 0.78rem;
+  font-weight: 500;
+  color: var(--color-text-highlight);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.dialerRowRight {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.dialerRowHop {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: var(--color-focus-blue);
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dialerRowOver {
+  padding: 1px 5px;
+  border-radius: 999px;
+  font-size: 0.62rem;
+  font-weight: 600;
+  background: color-mix(in srgb, #e6a23c 18%, transparent);
+  color: #d48806;
+}
+
+.popoverHint {
+  margin: 0;
+  font-size: 0.74rem;
+  line-height: 1.45;
+  color: var(--color-text-secondary);
+}

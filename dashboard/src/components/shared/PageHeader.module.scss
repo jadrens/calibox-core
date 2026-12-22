@@ -1,0 +1,426 @@
+/**
+ * 页面顶栏的统一样式，代理 / 连接 / 规则 / 日志四个页面共用（见 PageHeader.tsx）。
+ *
+ * 断点约定：
+ *   >1024  一行排下：标题 · 分段标签 · 搜索 · 操作钮
+ *   ≤1024  搜索换到第二行，操作钮靠 margin 顶到第一行右端
+ *   ≤768   顶栏拉平到页面底色（窄屏顶部已经有一条不透明的导航条，
+ *          顶栏再铺一层外壳色会夹出第三条色带），
+ *          凹陷的控件（分段标签轨道、输入框）翻成浮起
+ */
+
+.header {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 16px 32px 12px;
+  // M3 top app bar：和页面同一块不透明底色。不用毛玻璃——上万张节点卡片从
+  // backdrop-filter 底下滚过时每帧都要重新模糊，滚动掉帧
+  background: var(--color-chrome);
+
+  @media (max-width: 1024px) {
+    flex-wrap: wrap;
+    padding: 16px 16px 12px;
+  }
+
+  @media (max-width: 768px) {
+    gap: 8px;
+    padding: 10px 12px;
+  }
+}
+
+.title {
+  margin: 0;
+  // M3 headline-small
+  font-size: 1.5rem;
+  font-weight: 400;
+  line-height: 2rem;
+  color: var(--color-text-highlight);
+  white-space: nowrap;
+
+  @media (max-width: 1024px) {
+    font-size: 1.375rem;
+    line-height: 1.75rem;
+  }
+
+  @media (max-width: 768px) {
+    font-size: 1.125rem;
+    line-height: 1.5rem;
+  }
+}
+
+/** 窄屏下强制换行的占位，让它后面的东西独占下一行 */
+.rowBreak {
+  display: none;
+
+  @media (max-width: 768px) {
+    display: block;
+    flex-basis: 100%;
+    height: 0;
+  }
+}
+
+/* ---------- 分段标签 ---------- */
+
+.tabs {
+  display: flex;
+  align-items: center;
+  // M3 filter chips
+  gap: 8px;
+  flex-shrink: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+
+  &::-webkit-scrollbar {
+    display: none;
+  }
+
+  @media (max-width: 768px) {
+    gap: 6px;
+  }
+}
+
+.tabIcon {
+  display: inline-flex;
+  margin-left: -4px;
+}
+
+.tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  appearance: none;
+  height: 32px;
+  border: 1px solid var(--md-sys-color-outline);
+  background: transparent;
+  font-family: inherit;
+  font-size: 0.875rem;
+  font-weight: 500;
+  letter-spacing: 0.1px;
+  color: var(--md-sys-color-on-surface-variant);
+  padding: 0 16px;
+  border-radius: var(--md-sys-shape-sm);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.2s var(--md-motion-standard);
+
+  &:hover:not(.tabActive) {
+    background: var(--color-hover-soft);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--md-sys-color-primary);
+    outline-offset: 2px;
+  }
+
+  @media (max-width: 768px) {
+    gap: 6px;
+    height: 30px;
+    padding: 0 12px;
+    font-size: 0.8rem;
+  }
+}
+
+.tabActive {
+  background: var(--md-sys-color-secondary-container);
+  border-color: transparent;
+  color: var(--md-sys-color-on-secondary-container);
+
+  &:hover {
+    background: color-mix(
+      in srgb,
+      var(--md-sys-color-on-secondary-container) 8%,
+      var(--md-sys-color-secondary-container)
+    );
+  }
+}
+
+.tabCount {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 500;
+  opacity: 0.8;
+
+  // 小屏上标题 + 标签 + 几个操作钮刚好挤满一行，计数是这里最先能舍的东西
+  @media (max-width: 400px) {
+    display: none;
+  }
+}
+
+/* ---------- 搜索 ---------- */
+
+.search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 240px;
+  min-width: 160px;
+  max-width: 360px;
+  margin-left: auto;
+
+  // 同时覆盖裸 <input> 和 TextFilter 自带的样式，两种用法长得一样
+  input {
+    width: 100%;
+    // M3 search bar
+    height: 44px;
+    padding: 0 38px 0 48px;
+    border-radius: var(--md-sys-shape-full);
+    border: 1px solid transparent;
+    background: var(--md-sys-color-surface-container-high);
+    box-shadow: none;
+    color: var(--color-text);
+    font: inherit;
+    font-size: 0.9375rem;
+    outline: none;
+    appearance: none;
+
+    &::placeholder {
+      color: var(--color-text-secondary);
+      opacity: 0.75;
+    }
+
+    &:hover {
+      background: color-mix(
+        in srgb,
+        var(--md-sys-color-on-surface) 8%,
+        var(--md-sys-color-surface-container-high)
+      );
+    }
+
+    &:focus {
+      border-color: var(--md-sys-color-primary);
+    }
+  }
+
+  @media (max-width: 1024px) {
+    flex-basis: 100%;
+    min-width: 0;
+    max-width: none;
+    margin-left: 0;
+  }
+
+  @media (max-width: 768px) {
+    input {
+      height: 40px;
+      padding-left: 44px;
+      font-size: 0.875rem;
+    }
+  }
+}
+
+/**
+ * 搜索旁边还要并排放别的控件（下拉筛选）时叠这个类：
+ * 窄屏下别独占整行，把剩下的宽度让出来
+ */
+.searchInline {
+  @media (max-width: 768px) {
+    flex: 1 1 auto;
+    flex-basis: auto;
+    min-width: 0;
+  }
+}
+
+.searchIcon {
+  position: absolute;
+  left: 16px;
+  z-index: 1;
+  width: 20px;
+  height: 20px;
+  color: var(--color-text-secondary);
+  pointer-events: none;
+
+  @media (max-width: 768px) {
+    left: 14px;
+  }
+}
+
+.searchClear {
+  position: absolute;
+  right: 10px;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease;
+
+  &:hover {
+    background: var(--color-hover-soft);
+    color: var(--color-text-highlight);
+  }
+}
+
+/* ---------- 下拉筛选 ---------- */
+
+// 叠在 Select 组件自带样式之上，把它拉齐到顶栏这套尺寸。
+// 类名写两遍是为了翻倍特异性——Select 自己的 .select 也是单类，
+// 靠打包顺序决定胜负太脆
+.select.select {
+  height: 40px;
+  width: auto;
+  flex-shrink: 0;
+  border-radius: var(--md-sys-shape-sm);
+  font-size: 0.875rem;
+
+  @media (max-width: 768px) {
+    height: 36px;
+    font-size: 0.8rem;
+  }
+}
+
+/* ---------- 操作按钮 ---------- */
+
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+
+  // 搜索换到第二行后，靠 margin 把操作钮顶到第一行右端
+  @media (max-width: 1024px) {
+    margin-left: auto;
+  }
+
+  @media (max-width: 768px) {
+    gap: 6px;
+  }
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  appearance: none;
+  // M3 icon button
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border-radius: var(--md-sys-shape-full);
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition:
+    background-color 0.2s var(--md-motion-standard),
+    border-color 0.2s var(--md-motion-standard),
+    opacity 0.2s var(--md-motion-standard);
+
+  svg {
+    width: 20px;
+    height: 20px;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--md-sys-color-primary);
+    outline-offset: 2px;
+  }
+
+  @media (max-width: 768px) {
+    width: 36px;
+    height: 36px;
+  }
+}
+
+// outlined icon button
+.btnGhost {
+  background: transparent;
+  border-color: var(--md-sys-color-outline-variant);
+  color: var(--md-sys-color-on-surface-variant);
+
+  &:hover {
+    background: var(--color-hover-soft);
+  }
+}
+
+// filled icon button
+.btnPrimary {
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+
+  &:hover:not(:disabled) {
+    box-shadow: var(--md-sys-elevation-1);
+  }
+
+  &:disabled {
+    cursor: default;
+  }
+}
+
+.btnDanger {
+  background: var(--md-sys-color-error);
+  color: var(--md-sys-color-on-error);
+
+  &:hover {
+    box-shadow: var(--md-sys-elevation-1);
+  }
+}
+
+.btnPaused {
+  background: var(--color-warn-soft-bg);
+  color: var(--color-warn);
+  border-color: transparent;
+}
+
+.btnBusy {
+  opacity: 0.75;
+}
+
+.iconBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  appearance: none;
+  width: 40px;
+  height: 40px;
+  border-radius: var(--md-sys-shape-full);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: transparent;
+  color: var(--md-sys-color-on-surface-variant);
+  cursor: pointer;
+  transition: background-color 0.2s var(--md-motion-standard);
+
+  svg {
+    width: 20px;
+    height: 20px;
+  }
+
+  &:hover {
+    background: var(--color-hover-soft);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--md-sys-color-primary);
+    outline-offset: 2px;
+  }
+
+  @media (max-width: 768px) {
+    width: 36px;
+    height: 36px;
+  }
+}
+
+// 选中的 toggle icon button：tonal 填充
+.iconBtnActive {
+  background: var(--md-sys-color-secondary-container);
+  border-color: transparent;
+  color: var(--md-sys-color-on-secondary-container);
+
+  &:hover {
+    background: color-mix(
+      in srgb,
+      var(--md-sys-color-on-secondary-container) 8%,
+      var(--md-sys-color-secondary-container)
+    );
+  }
+}

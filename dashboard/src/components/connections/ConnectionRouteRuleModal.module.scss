@@ -1,0 +1,232 @@
+.overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.42);
+}
+
+.panel {
+  position: relative;
+  z-index: 1;
+  width: min(560px, 100%);
+  max-height: calc(100vh - 32px);
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--md-sys-shape-xl);
+  background: var(--bg-modal);
+  border: 1px solid var(--color-card-border);
+  box-shadow: var(--shadow-popover);
+  overflow: hidden;
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--color-separator);
+}
+
+.headerTitle {
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--color-text-highlight);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.headerSub {
+  font-size: 0.78rem;
+  font-family: var(--font-mono);
+  color: var(--color-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.headerClose {
+  margin-left: auto;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: 50%;
+  background: var(--color-badge-bg);
+  color: var(--color-text-secondary);
+  cursor: pointer;
+
+  &:hover {
+    background: var(--color-hover-soft);
+    color: var(--color-text-highlight);
+  }
+}
+
+.body {
+  padding: 18px 20px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.label {
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: var(--color-text-secondary);
+}
+
+.pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pill {
+  border: 1px solid var(--color-card-border);
+  background: var(--color-card);
+  color: var(--color-text);
+  border-radius: var(--md-sys-shape-full);
+  padding: 4px 11px;
+  font-size: 0.78rem;
+  font-family: var(--font-mono);
+  cursor: pointer;
+
+  &:hover:not(:disabled) {
+    background: var(--color-hover-soft);
+  }
+
+  &:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+}
+
+.pillActive {
+  border-color: var(--md-sys-color-primary);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+  font-weight: 600;
+}
+
+.input,
+.select {
+  width: 100%;
+  border: 1px solid var(--color-card-border);
+  border-radius: 9px;
+  padding: 8px 11px;
+  font-size: 0.86rem;
+  background: var(--color-card);
+  color: var(--color-text-highlight);
+  outline: none;
+
+  &:focus {
+    border-color: var(--md-sys-color-primary);
+  }
+}
+
+.monoInput {
+  font-family: var(--font-mono);
+}
+
+.row2 {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+  gap: 12px;
+
+  @media (max-width: 480px) {
+    grid-template-columns: 1fr;
+  }
+}
+
+.quickTargets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.quickChip {
+  border: 1px solid var(--color-card-border);
+  background: var(--md-sys-color-surface-container-low);
+  color: var(--color-text-secondary);
+  border-radius: 7px;
+  padding: 3px 9px;
+  font-size: 0.76rem;
+  cursor: pointer;
+
+  &:hover {
+    color: var(--color-text-highlight);
+    border-color: var(--md-sys-color-primary);
+  }
+}
+
+.quickChipActive {
+  border-color: var(--md-sys-color-primary);
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+  font-weight: 600;
+}
+
+.previewBox {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--md-sys-color-surface-container-low);
+  border: 1px dashed var(--color-card-border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.previewCode {
+  font-family: var(--font-mono);
+  font-size: 0.84rem;
+  color: var(--color-text-highlight);
+  word-break: break-all;
+}
+
+.checkboxRow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.84rem;
+  color: var(--color-text);
+  cursor: pointer;
+}
+
+.errorBox {
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: var(--md-sys-color-error-container, rgba(220, 38, 38, 0.12));
+  color: var(--color-danger);
+  font-size: 0.83rem;
+}
+
+.footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 14px 20px;
+  border-top: 1px solid var(--color-separator);
+}

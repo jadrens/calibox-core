@@ -1,0 +1,405 @@
+.card {
+  padding: 12px 14px;
+  background-color: var(--color-card);
+  border: 1px solid var(--color-card-border);
+  border-radius: var(--md-sys-shape-md);
+  box-shadow: var(--shadow-card);
+  transition:
+    border-color 0.2s ease,
+    box-shadow 0.2s ease;
+}
+
+/* ---------- 头部 ---------- */
+
+.cardHeader {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  cursor: pointer;
+  user-select: none;
+
+  &:focus-visible {
+    outline: 2px solid var(--color-focus-blue);
+    outline-offset: 4px;
+    border-radius: 6px;
+  }
+
+  // 未 hover 时测速按钮隐形但占位，避免布局跳动
+  &:hover .iconAction,
+  &:focus-within .iconAction {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  @media (max-width: 768px) {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+}
+
+.headerIcon {
+  display: inline-flex;
+  flex-shrink: 0;
+  color: var(--color-text-secondary);
+}
+
+.name {
+  font-size: 0.98rem;
+  font-weight: 600;
+  color: var(--color-text-highlight);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+
+  @media (max-width: 768px) {
+    flex: 1 1 auto;
+    min-width: 60px;
+  }
+}
+
+.typeBadge {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 0.68rem;
+  font-weight: 500;
+  line-height: 1;
+  padding: 4px 7px;
+  border-radius: 6px;
+  background: var(--color-badge-bg);
+  color: var(--color-badge-fg);
+}
+
+.fixedBadge {
+  flex-shrink: 0;
+  font-size: 0.68rem;
+  font-weight: 500;
+  line-height: 1;
+  padding: 4px 7px;
+  border-radius: 6px;
+  background: var(--color-accent-soft-bg);
+  color: var(--color-accent-soft-fg);
+  cursor: help;
+}
+
+.switchBadge {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 0.65rem;
+  font-weight: 500;
+  line-height: 1;
+  padding: 4px 6px;
+  border-radius: 6px;
+  cursor: help;
+  white-space: nowrap;
+}
+
+.switchBadgeTrans {
+  background: var(--color-success-soft-bg);
+  color: var(--color-success);
+}
+
+.switchBadgeKeep {
+  background: var(--color-accent-soft-bg);
+  color: var(--color-accent-soft-fg);
+}
+
+.switchBadgeReset {
+  background: var(--color-badge-bg);
+  color: var(--color-text-secondary);
+}
+
+.headerSpacer {
+  flex: 1;
+  min-width: 8px;
+}
+
+.headerActions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.iconAction {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  appearance: none;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  // 隐藏时同时关掉命中区域，避免误点到看不见的按钮
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    opacity 0.15s ease,
+    background-color 0.15s ease,
+    color 0.15s ease;
+
+  &:hover {
+    background: var(--color-hover-soft);
+    color: var(--color-focus-blue);
+  }
+
+  &:focus-visible {
+    opacity: 1;
+    pointer-events: auto;
+    outline: 2px solid var(--color-focus-blue);
+    outline-offset: 1px;
+  }
+
+  // 触屏设备没有 hover，常驻显示
+  @media (hover: none) {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+.iconActionBusy {
+  opacity: 1;
+  pointer-events: auto;
+  color: var(--color-focus-blue);
+  animation: zapPulse 1s ease-in-out infinite;
+}
+
+@keyframes zapPulse {
+  0%,
+  100% {
+    opacity: 0.5;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.headerLatency {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  font-weight: 500;
+}
+
+.chevron {
+  display: inline-flex;
+  flex-shrink: 0;
+  color: var(--color-text-secondary);
+  transform: rotate(0deg);
+  transition: transform 0.3s ease;
+}
+
+.chevronOpen {
+  transform: rotate(180deg);
+}
+
+/* ---------- 状态行（当前节点） ---------- */
+
+.statusRow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 8px;
+}
+
+.nowName {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+  font-size: 0.8rem;
+  color: var(--color-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nowDot {
+  flex-shrink: 0;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+}
+
+/* ---------- 组抽屉 ---------- */
+
+.drawerSummary {
+  min-width: 0;
+  font-size: 0.8rem;
+  color: var(--color-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.drawerBody {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+
+  // 抽屉里的组卡片压平一档，和外层抽屉区分开
+  > .card {
+    padding: 10px 12px;
+    border-radius: 11px;
+    box-shadow: none;
+  }
+}
+
+/* ---------- 组内搜索 ---------- */
+
+.groupSearch {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 12px;
+  // focus 时浏览器把输入框滚进视野，别让它停在 sticky 顶栏底下
+  scroll-margin-top: 140px;
+}
+
+.groupSearchIcon {
+  position: absolute;
+  left: 11px;
+  color: var(--color-text-secondary);
+  pointer-events: none;
+}
+
+.groupSearchInput {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px 0 32px;
+  border: 1px solid var(--color-card-border);
+  border-radius: 9px;
+  background: var(--color-input-bg);
+  color: var(--color-text);
+  font-size: 0.82rem;
+  outline: none;
+  scroll-margin-top: 140px;
+
+  &::placeholder {
+    color: var(--color-text-secondary);
+    opacity: 0.7;
+  }
+
+  &:focus {
+    border-color: var(--color-focus-blue);
+    box-shadow: 0 0 0 3px var(--color-focus-ring);
+  }
+}
+
+.groupSearchCount {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--color-text-secondary);
+}
+
+.groupSearchClose {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+
+  &:hover {
+    background: var(--color-hover-soft);
+    color: var(--color-text);
+  }
+}
+
+.groupSearchEmpty {
+  margin: 14px 0 4px;
+  text-align: center;
+  font-size: 0.8rem;
+  color: var(--color-text-secondary);
+}
+
+/* ---------- 标题滚出屏幕后的快捷条 ---------- */
+
+.floatAnchor {
+  position: sticky;
+  bottom: 14px;
+  height: 0;
+  z-index: 5;
+  transition: height 0.18s ease;
+}
+
+/* 快捷条出现时在卡片底部垫出一条空位：滚到组末尾时快捷条落在这里，不压住最后一排节点 */
+.floatAnchorReserve {
+  height: 52px;
+}
+
+.floatBar {
+  position: absolute;
+  left: -4px;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  max-width: min(320px, calc(100% + 8px));
+  padding: 4px 4px 4px 12px;
+  border: 1px solid var(--color-card-border);
+  border-radius: 12px;
+  background: var(--color-card);
+  box-shadow: var(--shadow-popover);
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(8px);
+  transition:
+    opacity 0.18s ease,
+    transform 0.18s ease;
+}
+
+.floatBarShown {
+  opacity: 1;
+  pointer-events: auto;
+  transform: none;
+}
+
+.floatName {
+  min-width: 0;
+  margin-right: 6px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--color-text-highlight);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.floatBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--color-text);
+  cursor: pointer;
+
+  &:hover {
+    background: var(--color-hover-soft);
+    color: var(--color-focus-blue);
+  }
+}

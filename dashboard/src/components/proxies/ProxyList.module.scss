@@ -1,0 +1,52 @@
+.list {
+  display: grid;
+  gap: 8px;
+}
+
+.detail {
+  // 节点 hover 的紫圈画在卡片外 3px，外层折叠容器是 overflow: hidden，
+  // 贴边的卡片外圈会被切。四周留 3px 内边距给它；不能再用负 margin 抵回去，
+  // 那样网格又伸出折叠容器，照样被切
+  padding: 3px;
+  margin-top: 9px;
+  // 最小宽度可在设置里调（--proxy-card-min-w，见 Proxies.tsx）；没设就是自动：桌面 180、窄屏 140。
+  // min(…, 100%) 兜住设得比容器还宽的情况，否则卡片会撑出网格
+  grid-template-columns: repeat(auto-fill, minmax(min(var(--proxy-card-min-w, 180px), 100%), 1fr));
+
+  @media (max-width: 480px) {
+    grid-template-columns: repeat(
+      auto-fill,
+      minmax(min(var(--proxy-card-min-w, 140px), 100%), 1fr)
+    );
+  }
+}
+
+.summary {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 5px;
+  align-items: center;
+}
+
+.providerGroup {
+  margin-top: 12px;
+}
+
+.providerLabel {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--color-text-secondary);
+}
+
+.providerQty {
+  font-family: var(--font-mono);
+  font-weight: 400;
+}
+
+.providerGroup .detail {
+  margin-top: 3px;
+}

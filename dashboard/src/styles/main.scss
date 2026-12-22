@@ -1,0 +1,474 @@
+@use 'sass:map';
+
+@import '@fontsource/roboto/latin-400.css';
+@import '@fontsource/roboto/latin-500.css';
+@import '@fontsource/roboto/latin-700.css';
+@import '@fontsource/roboto-mono/latin-400.css';
+@import 'modern-normalize/modern-normalize.css';
+
+// 只为 Windows 补国旗：别的系统自带国旗 emoji。原版 Twemoji 1.4MB，这里是只含国旗的子集
+// （pyftsubset 裁出区域指示符 + 旗帜 tag 序列，约 80KB）。unicode-range 限定它只接管国旗，
+// 页面里没有国旗字符时根本不会下载
+@font-face {
+  font-family: '_Twemoji Mozilla';
+  src: url('../assets/TwemojiFlags.woff2') format('woff2');
+  font-display: swap;
+  unicode-range:
+    U+1F1E6-1F1FF, U+1F3F4, U+E0020-E007F, U+1F3F3, U+1F3C1, U+1F6A9, U+1F38C, U+200D, U+FE0F,
+    U+2620, U+26A7;
+}
+
+.relative {
+  position: relative;
+}
+
+.border-left,
+.border-top,
+.border-bottom {
+  position: relative;
+}
+
+%border {
+  position: absolute;
+  content: '';
+  height: 1px;
+  width: 100%;
+  transform: scaleY(0.5) translateZ(0);
+  left: 0;
+  right: 0;
+  background: #555;
+}
+
+%border1 {
+  position: absolute;
+  content: '';
+  height: 100%;
+  width: 1px;
+  transform: scaleX(0.5) translateZ(0);
+  top: 0;
+  bottom: 0;
+  background: #555;
+}
+
+.border-top::before {
+  @extend %border;
+  top: 0;
+}
+
+.border-bottom::after {
+  @extend %border;
+  bottom: 0;
+}
+
+.border-left::before {
+  @extend %border1;
+  left: 0;
+}
+
+*,
+*:before,
+*:after {
+  box-sizing: border-box;
+}
+
+:root {
+  --font-mono: 'Roboto Mono', Menlo, monospace;
+  // prettier-ignore
+  --font-normal: Roboto, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif, "Apple Color Emoji",  "Source Han Sans", "PingFang SC", "Microsoft YaHei" , "微软雅黑", Arial,"Twemoji Mozilla", "_Twemoji Mozilla","Segoe UI Emoji", "Segoe UI Symbol";
+}
+
+body {
+  font-family: var(--font-normal);
+  -webkit-tap-highlight-color: rgba(0, 0, 0, 0);
+  -webkit-text-size-adjust: 100%;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+
+  ::-webkit-scrollbar {
+    z-index: 11;
+    background: transparent;
+
+    &-thumb {
+      border-radius: 10px;
+      background: var(--md-sys-color-outline-variant);
+    }
+  }
+
+  ::-webkit-scrollbar:vertical {
+    width: 8px;
+  }
+
+  ::-webkit-scrollbar:horizontal {
+    height: 8px;
+  }
+
+  margin: 0;
+  padding: 0;
+}
+
+// Material 3 color roles (Google Material 3 blue scheme). Everything below them is the
+// legacy token set the components were written against, now derived from the M3 roles
+@mixin dark {
+  --md-sys-color-primary: #a8c7fa;
+  --md-sys-color-on-primary: #062e6f;
+  --md-sys-color-primary-container: #0842a0;
+  --md-sys-color-on-primary-container: #d3e3fd;
+  --md-sys-color-secondary-container: #004a77;
+  --md-sys-color-on-secondary-container: #c2e7ff;
+  --md-sys-color-error: #f2b8b5;
+  --md-sys-color-on-error: #601410;
+  --md-sys-color-error-container: #8c1d18;
+  --md-sys-color-surface: #131314;
+  --md-sys-color-surface-container-lowest: #0e0e0e;
+  --md-sys-color-surface-container-low: #1b1b1b;
+  --md-sys-color-surface-container: #1e1f20;
+  --md-sys-color-surface-container-high: #282a2c;
+  --md-sys-color-surface-container-highest: #333537;
+  --md-sys-color-on-surface: #e3e3e3;
+  --md-sys-color-on-surface-variant: #c4c7c5;
+  --md-sys-color-outline: #8e918f;
+  --md-sys-color-outline-variant: #444746;
+  --md-sys-color-inverse-surface: #e3e3e3;
+  --md-sys-color-inverse-on-surface: #303030;
+  --md-sys-color-scrim: #000;
+  --md-sys-color-shadow: 0, 0, 0;
+
+  --color-card: var(--md-sys-color-surface-container-high);
+  --color-card-border: #4a4e51;
+  --color-node-active-bg: color-mix(in srgb, var(--md-sys-color-primary) 14%, transparent);
+  --color-success: #6dd58c;
+  --color-success-soft-bg: rgba(109, 213, 140, 0.16);
+  --color-danger: var(--md-sys-color-error);
+  --color-danger-soft-bg: rgba(242, 184, 181, 0.16);
+  --color-warn: #ffb86c;
+  --color-warn-soft-bg: rgba(255, 184, 108, 0.16);
+  --color-udp-bg: rgba(214, 186, 255, 0.16);
+  --color-udp-fg: #d6baff;
+
+  @include roles;
+
+  // 深色下靠明度分层：页面比卡片暗一级，卡片里的节点卡再亮一级，否则三层同色、只剩一圈细边
+  --color-background: #0f0f10;
+  --color-bg-sidebar: var(--color-background);
+  // 卡片里的输入框 / 轨道要比卡片再亮一级
+  --color-input-bg: var(--md-sys-color-surface-container-highest);
+  --color-track: var(--md-sys-color-surface-container-highest);
+  --color-card-nested: var(--md-sys-color-surface-container-highest);
+  --color-card-nested-border: #50545a;
+  // 节点卡上的 UDP / 类型角标要比节点卡再亮一级
+  --color-badge-bg: #3f4245;
+}
+
+@mixin light {
+  --md-sys-color-primary: #0b57d0;
+  --md-sys-color-on-primary: #fff;
+  --md-sys-color-primary-container: #d3e3fd;
+  --md-sys-color-on-primary-container: #041e49;
+  --md-sys-color-secondary-container: #c2e7ff;
+  --md-sys-color-on-secondary-container: #001d35;
+  --md-sys-color-error: #b3261e;
+  --md-sys-color-on-error: #fff;
+  --md-sys-color-error-container: #f9dedc;
+  --md-sys-color-surface: #f8fafd;
+  --md-sys-color-surface-container-lowest: #fff;
+  --md-sys-color-surface-container-low: #f8fafd;
+  --md-sys-color-surface-container: #f0f4f9;
+  --md-sys-color-surface-container-high: #e9eef6;
+  --md-sys-color-surface-container-highest: #dde3ea;
+  --md-sys-color-on-surface: #1f1f1f;
+  --md-sys-color-on-surface-variant: #444746;
+  --md-sys-color-outline: #747775;
+  --md-sys-color-outline-variant: #c4c7c5;
+  --md-sys-color-inverse-surface: #303030;
+  --md-sys-color-inverse-on-surface: #f2f2f2;
+  --md-sys-color-scrim: #000;
+  --md-sys-color-shadow: 0, 0, 0;
+
+  // 浅色下页面是 surface-container，卡片用最亮的 lowest 才浮得起来
+  --color-card: var(--md-sys-color-surface-container-lowest);
+  --color-card-border: #e1e3e1;
+  --color-track: var(--md-sys-color-surface-container);
+  --color-node-active-bg: var(--md-sys-color-primary-container);
+  --color-success: #146c2e;
+  --color-success-soft-bg: #c4eed0;
+  --color-danger: var(--md-sys-color-error);
+  --color-danger-soft-bg: var(--md-sys-color-error-container);
+  --color-warn: #8a5100;
+  --color-warn-soft-bg: #ffdcbe;
+  --color-udp-bg: #eaddff;
+  --color-udp-fg: #4f378a;
+
+  @include roles;
+}
+
+@mixin roles {
+  --md-sys-shape-xs: 4px;
+  --md-sys-shape-sm: 8px;
+  --md-sys-shape-md: 12px;
+  --md-sys-shape-lg: 16px;
+  --md-sys-shape-xl: 28px;
+  --md-sys-shape-full: 9999px;
+  --md-sys-elevation-1:
+    0 1px 2px rgba(var(--md-sys-color-shadow), 0.3),
+    0 1px 3px 1px rgba(var(--md-sys-color-shadow), 0.15);
+  --md-sys-elevation-2:
+    0 1px 2px rgba(var(--md-sys-color-shadow), 0.3),
+    0 2px 6px 2px rgba(var(--md-sys-color-shadow), 0.15);
+  --md-sys-elevation-3:
+    0 1px 3px rgba(var(--md-sys-color-shadow), 0.3),
+    0 4px 8px 3px rgba(var(--md-sys-color-shadow), 0.15);
+  --md-motion-standard: cubic-bezier(0.2, 0, 0, 1);
+  --md-motion-emphasized-decelerate: cubic-bezier(0.05, 0.7, 0.1, 1);
+  --md-motion-emphasized-accelerate: cubic-bezier(0.3, 0, 0.8, 0.15);
+
+  --color-background: var(--md-sys-color-surface-container);
+  --color-focus-blue: var(--md-sys-color-primary);
+  --color-on-primary: var(--md-sys-color-on-primary);
+  --btn-bg: var(--md-sys-color-primary);
+  --color-text: var(--md-sys-color-on-surface);
+  --color-text-secondary: var(--md-sys-color-on-surface-variant);
+  --color-text-highlight: var(--md-sys-color-on-surface);
+  --color-bg-sidebar: var(--md-sys-color-surface-container);
+  --color-input-bg: var(--md-sys-color-surface-container-high);
+  --color-input-border: var(--md-sys-color-outline);
+  --color-toggle-bg: var(--md-sys-color-surface-container-highest);
+  --color-toggle-selected: var(--md-sys-color-secondary-container);
+  --color-icon: var(--md-sys-color-on-surface-variant);
+  --color-separator: var(--md-sys-color-outline-variant);
+  --bg-modal: var(--md-sys-color-surface-container-high);
+  --bg-tooltip: var(--md-sys-color-inverse-surface);
+  --bc-tooltip: transparent;
+  --shadow-card: none;
+  --shadow-popover: var(--md-sys-elevation-2);
+  --shadow-segment: none;
+  --border-radius: var(--md-sys-shape-xl);
+
+  --color-card-nested: var(--color-card);
+  --color-card-nested-border: var(--color-card-border);
+  --color-badge-bg: var(--md-sys-color-surface-container-high);
+  --color-badge-fg: var(--md-sys-color-on-surface-variant);
+  --color-accent-soft-bg: var(--md-sys-color-secondary-container);
+  --color-accent-soft-fg: var(--md-sys-color-on-secondary-container);
+  // 节点 hover 外圈：中性的 outline，和选中的 primary 区分开
+  --color-node-hover: var(--md-sys-color-outline);
+  // M3 state layer：on-surface 8%
+  --color-hover-soft: color-mix(in srgb, var(--md-sys-color-on-surface) 8%, transparent);
+  --color-focus-ring: color-mix(in srgb, var(--md-sys-color-primary) 30%, transparent);
+
+  // 侧栏 / 顶栏等外壳直接是页面底色：M3 用色调区分层级，不靠毛玻璃
+  --color-chrome: var(--color-background);
+  --color-chrome-border: transparent;
+}
+
+:root[data-theme='auto'] {
+  @media (prefers-color-scheme: dark) {
+    @include dark;
+    color-scheme: dark;
+  }
+
+  @media (prefers-color-scheme: light) {
+    @include light;
+    color-scheme: light;
+  }
+}
+
+:root[data-theme='dark'] {
+  @include dark;
+  color-scheme: dark;
+}
+
+:root[data-theme='light'] {
+  @include light;
+  color-scheme: light;
+}
+
+// AMOLED：深色配色，表面全部压到纯黑
+@mixin black {
+  --md-sys-color-surface: #000;
+  --md-sys-color-surface-container-lowest: #000;
+  --md-sys-color-surface-container-low: #000;
+  --md-sys-color-surface-container: #000;
+  --md-sys-color-surface-container-high: #141414;
+  --md-sys-color-surface-container-highest: #1f1f1f;
+  --color-background: #000;
+  --color-card: #121212;
+  --color-card-border: #333;
+  --color-card-nested: #1c1c1c;
+  --color-card-nested-border: #3a3a3a;
+  --color-badge-bg: #2c2c2c;
+}
+
+:root[data-theme='black'] {
+  @include dark;
+  @include black;
+  color-scheme: dark;
+}
+
+// 强调色：只替换 primary / secondary 这几个色调角色，默认蓝色就是上面 light / dark 里的值
+$accents: (
+  purple: (
+    light: (
+      primary: #6750a4,
+      on-primary: #fff,
+      primary-container: #eaddff,
+      on-primary-container: #21005d,
+      secondary-container: #e8def8,
+      on-secondary-container: #1d192b,
+    ),
+    dark: (
+      primary: #d0bcff,
+      on-primary: #381e72,
+      primary-container: #4f378b,
+      on-primary-container: #eaddff,
+      secondary-container: #4a4458,
+      on-secondary-container: #e8def8,
+    ),
+  ),
+  green: (
+    light: (
+      primary: #146c2e,
+      on-primary: #fff,
+      primary-container: #b7f1b9,
+      on-primary-container: #002107,
+      secondary-container: #cfe9d0,
+      on-secondary-container: #0b1f0f,
+    ),
+    dark: (
+      primary: #80da88,
+      on-primary: #00390f,
+      primary-container: #00531a,
+      on-primary-container: #9cf6a1,
+      secondary-container: #364b38,
+      on-secondary-container: #d2e8d2,
+    ),
+  ),
+  teal: (
+    light: (
+      primary: #006a6a,
+      on-primary: #fff,
+      primary-container: #6ff7f6,
+      on-primary-container: #002020,
+      secondary-container: #cce8e7,
+      on-secondary-container: #051f1f,
+    ),
+    dark: (
+      primary: #4cdada,
+      on-primary: #003737,
+      primary-container: #004f4f,
+      on-primary-container: #6ff7f6,
+      secondary-container: #324b4b,
+      on-secondary-container: #cce8e7,
+    ),
+  ),
+  orange: (
+    light: (
+      primary: #8b5000,
+      on-primary: #fff,
+      primary-container: #ffdcbe,
+      on-primary-container: #2c1600,
+      secondary-container: #f2dfd1,
+      on-secondary-container: #261a10,
+    ),
+    dark: (
+      primary: #ffb870,
+      on-primary: #4a2800,
+      primary-container: #693c00,
+      on-primary-container: #ffdcbe,
+      secondary-container: #563e2b,
+      on-secondary-container: #f8dec9,
+    ),
+  ),
+  pink: (
+    light: (
+      primary: #984061,
+      on-primary: #fff,
+      primary-container: #ffd9e2,
+      on-primary-container: #3e001d,
+      secondary-container: #f2dde2,
+      on-secondary-container: #25181d,
+    ),
+    dark: (
+      primary: #ffb0c8,
+      on-primary: #5e1133,
+      primary-container: #7b2949,
+      on-primary-container: #ffd9e2,
+      secondary-container: #5a3f47,
+      on-secondary-container: #ffd9e2,
+    ),
+  ),
+);
+
+@mixin accent($roles) {
+  @each $role, $value in $roles {
+    --md-sys-color-#{$role}: #{$value};
+  }
+}
+
+@each $name, $modes in $accents {
+  :root[data-accent='#{$name}'][data-theme='light'] {
+    @include accent(map.get($modes, light));
+  }
+
+  :root[data-accent='#{$name}'][data-theme='dark'],
+  :root[data-accent='#{$name}'][data-theme='black'] {
+    @include accent(map.get($modes, dark));
+  }
+
+  @media (prefers-color-scheme: light) {
+    :root[data-accent='#{$name}'][data-theme='auto'] {
+      @include accent(map.get($modes, light));
+    }
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root[data-accent='#{$name}'][data-theme='auto'] {
+      @include accent(map.get($modes, dark));
+    }
+  }
+}
+
+// 换主题 / 强调色时整页交叉淡化（见 store/app.ts 的 withViewTransition）
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 0.3s;
+  animation-timing-function: var(--md-motion-standard);
+}
+
+.flexCenter {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.fabgrp {
+  position: fixed;
+  z-index: 3;
+  right: 20px;
+  bottom: 20px;
+}
+
+.visually-hidden {
+  position: absolute;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  border: 0;
+  padding: 0;
+}
+
+/**** Radix Tooltip content ****/
+.tooltip-content {
+  z-index: 1;
+  pointer-events: none;
+  // M3 plain tooltip
+  min-height: 24px;
+  padding: 4px 8px;
+  white-space: nowrap;
+  font-size: 12px;
+  line-height: 16px;
+  background: var(--md-sys-color-inverse-surface);
+  color: var(--md-sys-color-inverse-on-surface);
+  border-radius: var(--md-sys-shape-xs);
+}

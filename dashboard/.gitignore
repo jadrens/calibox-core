@@ -1,0 +1,5 @@
+node_modules/
+public/
+pkg/
+# 构建压缩包
+/public.zip

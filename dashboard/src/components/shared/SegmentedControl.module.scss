@@ -1,0 +1,47 @@
+// M3 segmented button：描边胶囊，选中段填 secondary-container
+.track {
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+  border-radius: var(--md-sys-shape-full);
+  border: 1px solid var(--md-sys-color-outline);
+  overflow: hidden;
+}
+
+.segment {
+  flex: 1;
+  min-width: 0;
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--md-sys-color-on-surface);
+  font-family: inherit;
+  font-size: 0.8rem;
+  font-weight: 500;
+  line-height: 1;
+  padding: 9px 10px;
+  cursor: pointer;
+  // 档位多时宁可截断文字，也不要把弹层顶出横向滚动条
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background-color 0.2s var(--md-motion-standard);
+
+  & + & {
+    border-left: 1px solid var(--md-sys-color-outline);
+  }
+
+  &:hover:not(.selected) {
+    background: var(--color-hover-soft);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--md-sys-color-primary);
+    outline-offset: -2px;
+  }
+}
+
+.selected {
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+}
