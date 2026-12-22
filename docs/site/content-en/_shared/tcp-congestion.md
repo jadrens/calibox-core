@@ -4,6 +4,7 @@ tcp-congestion:
   prefer: ebpf
   bbr-profile: standard
   warm-start: true
+  ecn: auto
   bbr-overrides:
     warm-cwnd-cap: 768
     warm-rounds: 1
@@ -29,7 +30,7 @@ Congestion control only affects data that the local host sends. Each leg is conf
 
 The target website → proxy server direction is decided by the website and cannot be controlled locally.
 
-See `tools/tcp-cc/README.md` for building, loading and runtime tuning.
+The eBPF module supports Linux 5.15 and later (6.0 and later on arm64). See `tools/tcp-cc/README.md` for building, loading and runtime tuning. When a connection has negotiated ECN, `cb_bbr*` responds to congestion marks. Linux does not request ECN on outgoing connections by default. Set `net.ipv4.tcp_ecn=1` to enable it.
 
 **`algorithm`**: `string`
 
@@ -65,6 +66,19 @@ The BBR profile. This option is only valid with `algorithm: bbr`. Available valu
 
 Whether to start from the peak rate learned from earlier connections. Default value is `true`. This option is only valid with `algorithm: bbr` on eBPF. Learned peaks are keyed by `(scope, net_gen, peer IP)`.
 
+**`ecn`**: `string`
+
+How eBPF BBR responds to ECN congestion marks. This option is only valid with `algorithm: bbr`. Available values: `auto`, `off`. Default value is `auto`, which responds as the selected profile defines. `off` ignores the marks and cannot be combined with `ecn-*` keys in `bbr-overrides`.
+
+This option does not control ECN negotiation. To disable ECN, set `net.ipv4.tcp_ecn=0`. With only `ecn: off`, routers still mark packets instead of dropping them, and queues can build up.
+
+| Profile | `ecn-classic-cut-pct` | `ecn-factor-pct` | `ecn-thresh-pct` |
+| --- | :---: | :---: | :---: |
+| `conservative` | `20` | `40` | `40` |
+| `standard` | `15` | `33` | `50` |
+| `aggressive` | `10` | `25` | `60` |
+| `insane` | `7` | `20` | `75` |
+
 **`brutal-rate`**: `string` | `integer`
 
 The target sending rate. Required for `algorithm: brutal`. The valid range is `500 Kbps to 1 Tbps`.
@@ -93,3 +107,6 @@ The values are captured per socket. They do not change the shared profile table,
 | | `warm-pacing-pct`, `warm-bdp-pct` | `0–1000` (pacing / BDP percentage during warm start) |
 | | `warm-rounds` | `0–255` (maximum warm start rounds) |
 | | `downgrade-pct` | `0–100` (delivery ratio percentage for downgrading the peak) |
+| ECN (3) | `ecn-classic-cut-pct` | `0–90` (inflight cut per congestion event with classic ECN; `0` disables) |
+| | `ecn-factor-pct` | `0–100` (inflight cut factor with AccECN and min RTT up to 5 ms; `0` disables) |
+| | `ecn-thresh-pct` | `0–100` (share of AccECN marks that ends a probe; `0` disables) |

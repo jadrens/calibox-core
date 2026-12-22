@@ -23,7 +23,8 @@ pub enum BbrProfile {
 }
 
 /// Sparse cbcc_profile words in ABI order. A set mask bit overrides even with
-/// a zero value. Leave warm_default (14) and reserved words (21..24) clear.
+/// a zero value. Leave warm_default (14) clear. Hooks built before
+/// the ECN words (21..24) existed reject their bits.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BbrOverrides {

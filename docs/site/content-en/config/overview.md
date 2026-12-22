@@ -506,6 +506,7 @@ inbounds:                                       # Inbound listener list (at leas
   #       #   prefer: ebpf                      # Backend preference: ebpf (default) | kernel (mutual fallback; keeps OS default if neither works)
   #       #   bbr-profile: standard             # eBPF BBR profile: conservative | standard (default) | aggressive | insane
   #       #   warm-start: true                  # Enable per-path send/receive history warm start (default true, eBPF only)
+  #       #   ecn: auto                         # eBPF BBR response to ECN marks: auto (default, per profile) | off (ignore marks)
   #       #   # brutal-rate: 100 Mbps           # [required for algorithm: brutal] Target pacing rate (500 Kbps..=1 Tbps)
   #       #   # brutal-cwnd-gain: 2.0           # [optional for algorithm: brutal] cwnd gain (0.5..=8.0, default 2.0)
   #       #   # bbr-overrides:                  # [optional, algorithm: bbr + eBPF only] Per-connection overrides; omitted keeps profile default, explicit 0 applies; never mutates shared profile or follows later ctl.py set
@@ -529,6 +530,9 @@ inbounds:                                       # Inbound listener list (at leas
   #       #   #   warm-bdp-pct: 100             # Warm-start initial BDP window percent (0..=1000)
   #       #   #   warm-rounds: 1                # Max warm-start rounds (0..=255)
   #       #   #   downgrade-pct: 75             # Delivery ratio percent triggering peak downgrade (0..=100)
+  #       #   #   ecn-classic-cut-pct: 15       # Inflight cut per classic ECN event (0..=90; 0 disables)
+  #       #   #   ecn-factor-pct: 33            # AccECN inflight cut factor (0..=100; 0 disables)
+  #       #   #   ecn-thresh-pct: 50            # AccECN mark share that ends a probe (0..=100; 0 disables)
   #   # transport:                              # [variant] Plain TCP transport (all non-REALITY transports must omit users[].transconf-override)
   #   #   type: tcp                             # Plain TCP (suited to VLESS post-quantum decryption)
   #   # transport:                              # [variant] Plaintext WebSocket transport
@@ -847,6 +851,7 @@ outbounds:                                      # Outbound node list (DIRECT and
   #       #   prefer: ebpf                      # Backend preference: ebpf (default) | kernel (mutual fallback; keeps OS default if neither works)
   #       #   bbr-profile: standard             # eBPF BBR profile: conservative | standard (default) | aggressive | insane
   #       #   warm-start: true                  # Enable per-path send/receive history warm start (default true, eBPF only)
+  #       #   ecn: auto                         # eBPF BBR response to ECN marks: auto (default, per profile) | off (ignore marks)
   #       #   # brutal-rate: 100 Mbps           # [required for algorithm: brutal] Target pacing rate (500 Kbps..=1 Tbps)
   #       #   # brutal-cwnd-gain: 2.0           # [optional for algorithm: brutal] cwnd gain (0.5..=8.0, default 2.0)
   #       #   # bbr-overrides:                  # [optional, algorithm: bbr + eBPF only] Per-connection overrides; omitted keeps profile default, explicit 0 applies; never mutates shared profile or follows later ctl.py set
@@ -870,6 +875,9 @@ outbounds:                                      # Outbound node list (DIRECT and
   #       #   #   warm-bdp-pct: 100             # Warm-start initial BDP window percent (0..=1000)
   #       #   #   warm-rounds: 1                # Max warm-start rounds (0..=255)
   #       #   #   downgrade-pct: 75             # Delivery ratio percent triggering peak downgrade (0..=100)
+  #       #   #   ecn-classic-cut-pct: 15       # Inflight cut per classic ECN event (0..=90; 0 disables)
+  #       #   #   ecn-factor-pct: 33            # AccECN inflight cut factor (0..=100; 0 disables)
+  #       #   #   ecn-thresh-pct: 50            # AccECN mark share that ends a probe (0..=100; 0 disables)
   #   # transport:                              # [variant] Bare TCP transport (same as omitting transport)
   #   #   type: tcp                             # Bare TCP
   #   # transport:                              # [variant] Plaintext WebSocket transport

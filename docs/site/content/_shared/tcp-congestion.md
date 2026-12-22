@@ -4,6 +4,7 @@ tcp-congestion:
   prefer: ebpf
   bbr-profile: standard
   warm-start: true
+  ecn: auto
   bbr-overrides:
     warm-cwnd-cap: 768
     warm-rounds: 1
@@ -29,7 +30,7 @@ tcp-congestion:
 
 目标网站 → 代理服务器方向由目标网站决定，本机无法控制．
 
-eBPF 模块的构建和运行参数见 `tools/tcp-cc/README.md`．
+eBPF 模块支持 Linux 5.15 及以上（arm64 需 6.0 及以上），构建和运行参数见 `tools/tcp-cc/README.md`．连接协商了 ECN 时，`cb_bbr*` 会响应拥塞标记．Linux 默认不为主动连接请求 ECN，需要时设置 `net.ipv4.tcp_ecn=1`．
 
 **`algorithm`**: `string`
 
@@ -58,6 +59,19 @@ BBR 档位．可选值为 `conservative`、`standard`、`aggressive` 和 `insane
 **`warm-start`**: `boolean`
 
 是否根据学习到的历史峰值热启动．默认为 `true`．仅当使用 `algorithm: bbr` 和 eBPF 实现时有效．历史峰值按节点作用域、网络代次和对端 IP 分别记录．
+
+**`ecn`**: `string`
+
+eBPF BBR 如何响应 ECN 拥塞标记．可选值为 `auto` 和 `off`．默认为 `auto`，按所选档位响应．`off` 忽略标记，不能与 `bbr-overrides` 中的 `ecn-*` 同时使用．仅当 `algorithm: bbr` 时可用．
+
+此选项不控制 ECN 协商．要停用 ECN，应设置 `net.ipv4.tcp_ecn=0`．只设 `ecn: off` 时，路由器仍以标记代替丢包，容易造成排队．
+
+| 档位 | `ecn-classic-cut-pct` | `ecn-factor-pct` | `ecn-thresh-pct` |
+| --- | :---: | :---: | :---: |
+| `conservative` | `20` | `40` | `40` |
+| `standard` | `15` | `33` | `50` |
+| `aggressive` | `10` | `25` | `60` |
+| `insane` | `7` | `20` | `75` |
 
 **`brutal-rate`**: `string` | `integer`
 
@@ -89,3 +103,6 @@ Brutal 的窗口增益．默认为 `2.0`，取值范围为 `0.5–8.0`．仅当 
 | | `warm-pacing-pct`, `warm-bdp-pct` | `0–1000`（热启动 pacing / BDP 百分比） |
 | | `warm-rounds` | `0–255`（热启动最大维持轮数） |
 | | `downgrade-pct` | `0–100`（历史峰值降档百分比阈值） |
+| ECN（3 项） | `ecn-classic-cut-pct` | `0–90`（经典 ECN 每次拥塞事件的在途量降幅，`0` 关闭） |
+| | `ecn-factor-pct` | `0–100`（AccECN 且最小 RTT ≤ 5 ms 时的降幅系数，`0` 关闭） |
+| | `ecn-thresh-pct` | `0–100`（AccECN 标记占比达到该值时结束探测，`0` 关闭） |

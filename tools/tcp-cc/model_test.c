@@ -7,12 +7,24 @@
 static struct cbcc_sock storage;
 static struct cbcc_peak peak;
 static struct cbcc_tuning tuning;
+static char ext_mem[256] __attribute__((aligned(8)));
 #define bpf_sk_storage_get(map, sk, val, flags) \
-	((void *)(map) == (void *)&cbcc_tune ? (void *)&tuning : (void *)&storage)
+	((void *)(map) == (void *)&cbcc_tune ? (void *)&tuning :               \
+	 (void *)(map) == (void *)&cbcc_ext ? (void *)ext_mem : (void *)&storage)
 #define bpf_map_lookup_elem(map, key) (&peak)
 #define bpf_get_prandom_u32() 0U
+/* SO_MAX_PACING_RATE as in the 5.15 kernel. */
+#define bpf_setsockopt(sk, level, name, val, len) fake_setsockopt(sk, *(const u32 *)(val))
+static __attribute__((unused)) int fake_setsockopt(struct sock *sk, u32 val)
+{
+	sk->sk_max_pacing_rate = val == ~0U ? ~0UL : val;
+	if (sk->sk_pacing_rate > sk->sk_max_pacing_rate)
+		sk->sk_pacing_rate = sk->sk_max_pacing_rate;
+	return 0;
+}
 #include "cc.bpf.c"
 #include <assert.h>
+#include "sim.h"
 
 static void check_overrides(void)
 {
@@ -27,7 +39,7 @@ static void check_overrides(void)
 	assert(!valid_overrides(o));
 	o->mask = CBCC_BIT(warm_default);
 	assert(!valid_overrides(o));
-	o->mask = CBCC_BIT(reserved);
+	o->mask = 1U << (sizeof(struct cbcc_profile) / 4);
 	assert(!valid_overrides(o));
 	o->mask = CBCC_MASK;
 	o->values = *base;
@@ -71,9 +83,94 @@ static void check_overrides(void)
 	assert(active_profile(sk, CBCC_PROFILE_STANDARD) == base);
 }
 
+static void check_ecn(void)
+{
+	struct tcp_sock tp = {};
+	struct sock *sk = (struct sock *)&tp;
+	struct cbcc_ext *e = (void *)ext_mem;
+	const struct cbcc_profile *p = &cbcc_profiles[CBCC_PROFILE_STANDARD];
+	struct cbbr b = {
+		.mode = BBR_PROBE_BW, .cycle_idx = PROBE_CRUISE, .flags = F_ECN | F_FULL_BW_REACHED,
+		.bw_cur = BW_UNIT / 1024, .min_rtt_us = 102400, /* BDP 100 */
+		.bw_lo = ~0U, .inflight_lo = ~0U, .inflight_hi = ~0U,
+	};
+	tp.mss_cache = 1448;
+	tp.snd_cwnd = 200;
+	tp.ecn_flags = TCP_ECN_OK;
+	memset(ext_mem, 0, sizeof(ext_mem));
+#define ROUND(marks) (tp.delivered += 100, tp.delivered_ce += (marks), finish_round(sk, &b, p))
+
+	/* Classic ECN: one 15% cut per event, the echo round is not a second one. */
+	ROUND(0);
+	assert(b.inflight_lo == ~0U);
+	ROUND(60);
+	assert(b.inflight_lo == 200 * 218 >> 8 && b.bw_lo == ~0U);
+	ROUND(40);
+	assert(b.inflight_lo == 170);
+	ROUND(1);
+	assert(b.inflight_lo == 170 * 218 >> 8);
+	/* A mark while probing caps inflight and ends the probe. */
+	ROUND(0);
+	b.cycle_idx = PROBE_UP;
+	b.inflight_latest = 120;
+	ROUND(1);
+	assert(b.cycle_idx == PROBE_DOWN && b.inflight_hi == 120);
+	/* Startup ends at the first mark, once the probe's echo is over. */
+	ROUND(1);
+	assert(b.inflight_lo == 170 * 218 >> 8);
+	ROUND(0);
+	b.mode = BBR_STARTUP;
+	b.flags = F_ECN;
+	b.bw_cur = BW_UNIT / 1024;
+	ROUND(1);
+	assert(full_bw_reached(&b));
+
+	/* AccECN on a short path: BBRv3 alpha, 50% threshold, two Startup rounds. */
+	tp.ecn_flags = TCP_ECN_OK | TCP_ECN_ACCECN;
+	b.min_rtt_us = 1000;
+	b.mode = BBR_STARTUP;
+	b.flags = F_ECN;
+	b.inflight_hi = b.inflight_lo = ~0U;
+	e->ecn_alpha = BBR_UNIT;
+	e->ecn_rounds = 0;
+	ROUND(60);
+	assert(!full_bw_reached(&b));
+	ROUND(60);
+	assert(full_bw_reached(&b));
+	b.mode = BBR_PROBE_BW;
+	b.cycle_idx = PROBE_UP;
+	ROUND(40); /* below the threshold, keep probing */
+	assert(b.cycle_idx == PROBE_UP);
+	b.cycle_idx = PROBE_CRUISE;
+	e->ecn_alpha = 0;
+	tp.snd_cwnd = 200;
+	ROUND(100); /* alpha 16/256, cut 5/256 */
+	assert(e->ecn_alpha == 16 && b.inflight_lo == 200 * 251 >> 8);
+
+	/* Without negotiation, or with the knob at 0, marks change nothing. */
+	b.inflight_lo = ~0U;
+	b.flags = F_FULL_BW_REACHED;
+	ROUND(100);
+	assert(b.inflight_lo == ~0U);
+	struct cbcc_profile off = *p;
+	off.ecn_classic_cut_pct = 0;
+	p = &off;
+	b.flags |= F_ECN;
+	tp.ecn_flags = TCP_ECN_OK;
+	e->ecn_hold = 0;
+	ROUND(100);
+	assert(b.inflight_lo == ~0U);
+#undef ROUND
+}
+
 int main(void)
 {
 	check_overrides();
+	check_ecn();
+	memset(ext_mem, 0, sizeof(ext_mem));
+#ifdef CBCC_NO_CC
+	((struct cbcc_ext *)ext_mem)->user_max = ~0ULL;
+#endif
 	struct tcp_sock tp = {};
 	struct sock *sk = (struct sock *)&tp;
 	struct cbbr b = {
@@ -218,5 +315,6 @@ int main(void)
 	btp.srtt_us = 500000000U << 3;
 	brutal_update_rate(bsk);
 	assert(btp.snd_cwnd == 65535);
+	run_sims();
 	return 0;
 }
