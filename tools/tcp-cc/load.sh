@@ -78,12 +78,18 @@ fi
 rm -f "$LOG"
 
 # Pin the profile table (.data) so ctl.py can tune it at runtime.
-# Map names are truncated object names (cc_bpf.data, cc_v515_.data), newest last.
+# The map is named after the object (cc.data, cc_legac.data, ...) and holds four
+# 96-byte profiles. The newest one is ours.
 DATA_ID=$("$BPFTOOL" map show | awk '
-	/^[0-9]+:[[:space:]]+array[[:space:]]+name[[:space:]]+cc_[a-z0-9_]*\.data[[:space:]]/ {
-		matched = $1
-		sub(/:$/, "", matched)
+	/^[0-9]+:/ {
+		id = ""
+		if ($2 == "array" && $3 == "name" && $4 ~ /^cc(_[a-z0-9_]*)?\.data$/) {
+			id = $1
+			sub(/:$/, "", id)
+		}
+		next
 	}
+	id != "" && /value 384B/ { matched = id }
 	END { print matched }
 ')
 if [ -n "$DATA_ID" ]; then

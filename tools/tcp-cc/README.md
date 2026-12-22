@@ -156,4 +156,4 @@ x86-64 隔离 VM（主线 5.15、5.19、6.1、6.6、6.12，100 Mbit/s、20 ms �
 
 上表在按档位区分 ECN 参数之前测得，standard 的参数未变。之后修复了 5.15 版冷启动时多计一轮的问题（conservative 会提前退出 Startup，只有约 30–36 Mbit/s），清空历史后四次冷启动均为 90–92 Mbit/s，与 6.12 一致。`ecn: off` 时 `fq_codel` 下 RTT 由约 23 ms 升至 41–44 ms，吞吐没有提高。
 
-7.x 的 `cc.bpf.o` 本次只通过 7.3 校验器，新的 ECN 代码未在 7.x 上跑流量。AccECN 只经过仿真，arm64 未测。未在公网测试。升级时先用旧版 unload.sh 卸载并保留历史，再加载新版。调参表已扩至四档，`lt_bw` 替换为 `loss_thresh_pct`，需配套更新 ctl.py。
+7.3 用 CachyOS 7.3.9 和主线 7.3.10 在 VM 中实测：无丢包 95.5 Mbit/s，1% 丢包 55–87 Mbit/s（`cubic` 8–9），经典 ECN 下 standard 88–89 Mbit/s 且无重传，限速和 Brutal 与上表一致。1 ms 路径上 AccECN 协商成功，四档均约 95 Mbit/s 且无重传。`ctl.py` 在 5.15、6.1、6.12 和两个 7.3 内核上验证过修改会影响流量。此前 7.x 上加载器找不到参数表（映射名为 `cc.data`），`ctl.py` 不可用，现已修复。arm64 未测。未在公网测试。升级时先用旧版 unload.sh 卸载并保留历史，再加载新版。调参表已扩至四档，`lt_bw` 替换为 `loss_thresh_pct`，需配套更新 ctl.py。
