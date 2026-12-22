@@ -38,5 +38,5 @@ bunx tsc --noEmit
 - `public/calibox-icon.svg` — Official Calibox SVG icon (served under `basePath`)
 - `src/app/` — App Router pages (`/` landing, `/docs/` index, `/docs/[...slug]/` articles, the same under `/en/`) and the search index route (`/search/<locale>.json`)
 - `src/components/` — Navigation, search dialog, footer, sidebar, Markdown renderer, code blocks, reading progress, TOC
-- `src/lib/` — Content loader (`fs` + `gray-matter`), route helpers, site constants
+- `src/lib/` — Content loader (`fs` + `gray-matter`), search index and matching (MiniSearch), route helpers, site constants
 - `src/theme/` — Light/dark theme provider (circular View Transitions) and MUI v9 registry
