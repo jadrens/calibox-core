@@ -1273,3 +1273,87 @@ fn fec_startup_overrides_apply_per_connection_without_changing_defaults() {
     }
     assert_ne!(rounds.phase, OptPhase::ColdStart);
 }
+
+fn window(rtt_ms: f64, rate: f64, lost: u64, received: u64) -> UtilityObservation {
+    UtilityObservation {
+        rtt_us: rtt_ms * 1_000.0,
+        d_avg_us: rtt_ms * 1_000.0,
+        d_p95_us: rtt_ms * 1_000.0,
+        goodput_bps: rate,
+        delivery_rate_bps: rate,
+        phys_lost: lost,
+        phys_received: received,
+        burst_len: if lost > 0 { 3.0 } else { 1.0 },
+        rank_deficit: 0,
+    }
+}
+
+/// Loss on a paced (application-limited) flow is not the overshoot of a push it never made.
+#[test]
+fn app_limited_loss_onset_ramps_fec_without_policer_lockout() {
+    for dial in [-100, 0] {
+        let mut opt = UtilityOptimizer::new(dial, 1300, 16);
+        for _ in 0..12 {
+            opt.set_interval_app_limited(true);
+            opt.on_observation(window(40.0, 5_000_000.0, 0, 90));
+        }
+        assert_eq!(opt.y(), 0.0, "dial={dial}: no redundancy on a clean link");
+        let onset = opt.on_loss_onset(0.08, 3.0, 0);
+        assert!(onset.y >= 0.10, "dial={dial}: sub-RTT onset must protect, y={}", onset.y);
+        opt.set_interval_app_limited(true);
+        let closed = opt.on_observation(window(40.0, 2_500_000.0, 20, 90));
+        assert!(closed.y >= 0.10, "dial={dial}: RTT close must keep protection, y={}", closed.y);
+        assert_eq!(opt.policer_cooldown, 0, "dial={dial}");
+        assert!(opt.w_max_ratio.is_none(), "dial={dial}");
+    }
+
+    // A backlogged sender in the same state really did push: the guard must still hold.
+    let mut bulk = UtilityOptimizer::new(0, 1300, 16);
+    for i in 0..3 {
+        bulk.on_observation(window(40.0, 2_000_000.0 * f64::from(i + 1), 0, 90));
+    }
+    assert_eq!(bulk.on_loss_onset(0.08, 3.0, 0).y, 0.0);
+}
+
+/// Overflow loss of a backlogged sender is forgotten quickly, sparse traffic forgets slowly.
+#[test]
+fn clean_windows_clear_loss_faster_for_backlogged_senders() {
+    let after_clean = |app_limited: bool| {
+        let mut opt = UtilityOptimizer::new(0, 1300, 16);
+        opt.phase = OptPhase::Steady;
+        opt.p_fast = 0.10;
+        opt.p_slow = 0.10;
+        opt.p_base = 0.10;
+        for _ in 0..4 {
+            opt.set_interval_app_limited(app_limited);
+            opt.on_observation(window(40.0, 250_000.0, 0, 12));
+        }
+        opt.p_slow
+    };
+    let (backlogged, sparse) = (after_clean(false), after_clean(true));
+    assert!(backlogged < 0.03, "backlogged p_slow={backlogged}");
+    assert!(sparse > 0.06, "sparse p_slow={sparse}");
+}
+
+/// Three 120 ms windows are barely one round trip at 300 ms: too early to call the standing
+/// delay exogenous. The same three windows are three round trips at 50 ms.
+#[test]
+fn drain_test_counts_round_trips_not_observation_windows() {
+    let learned_after = |d0_ms: f64| {
+        let mut opt = UtilityOptimizer::new(0, 1300, 16);
+        for _ in 0..20 {
+            opt.on_observation(window(d0_ms, 2_500_000.0, 0, 200));
+        }
+        opt.phase = OptPhase::Steady;
+        (1..=60).find(|_| {
+            // Keep the preconditions of the drain test fixed; only its clock is under test.
+            opt.jitter_spread_ema_us = 20_000.0;
+            opt.x = 0.70;
+            let rate = 0.70 * opt.bw_est_bps;
+            opt.on_observation(window(d0_ms + 100.0, rate, 0, 200));
+            opt.exo_delay_us > 0.0
+        })
+    };
+    let long = learned_after(300.0).unwrap_or(usize::MAX);
+    assert!(long >= 10, "300 ms path decided after {long} windows");
+}
