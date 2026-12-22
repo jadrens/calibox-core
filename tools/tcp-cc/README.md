@@ -18,19 +18,59 @@
 - Startup 以 25% 带宽增长为门槛。单轮至少 8 次携带丢包的 ACK 且丢包占比超过 2% 也会退出，关闭历史学习仍然生效。
 - Drain 后进入 ProbeBW，按 DOWN、CRUISE、REFILL、UP 循环。两个探测周期的峰值估计带宽，每 2–3 秒或按 BDP 对应的轮数（最多 63 轮）发起探测。非探测期丢包时，若丢包率不超过阈值且 srtt 不高于最小 RTT 的 112.5%，跳过该轮短期降速；其余情况用本轮交付样本和原估计的 70% 中较大者限制带宽和在途量，REFILL 解除短期限制。UP 丢包超过 2% 时建立在途量上界，CRUISE 留出 15% 余量。受上界限制时按轮加速扩大探测。
 - 最小 RTT 窗口默认 10 秒，半个窗口无刷新时尝试 ProbeRTT，降至半个 BDP（至少 4 包），保持至少 200 ms 并经过一轮。
-- 通用内核缺少 Google 补丁的逐包丢包快照，使用 TCP 计数器与 ACK 交付样本按轮近似。未移植 ECN 反馈和逐包损失归因。控制状态放在 104 字节的 TCP 私有区内，跨连接只复用历史速率。
+- ECN 反馈按轮处理，见下节。
+- 通用内核缺少 Google 补丁的逐包丢包快照，使用 TCP 计数器与 ACK 交付样本按轮近似。未移植逐包损失归因。控制状态放在 104 字节的 TCP 私有区内，跨连接只复用历史速率。
+
+## ECN
+
+连接协商了 ECN 时自动启用，否则不受影响。模块只响应标记，不负责协商：Linux 默认 `net.ipv4.tcp_ecn=2` 只接受对端请求，主动连接要用 ECN 需设 `tcp_ecn=1`，或对路由加 `features ecn`。瓶颈队列也要支持标记，如 `fq_codel`、`cake`。
+
+| 反馈类型 | 条件 | Startup | UP 探测 | DOWN / CRUISE |
+|---|---|---|---|---|
+| AccECN | 6.18+ 且两端协商成功，最小 RTT ≤ 5 ms | 连续 2 轮 CE 占比 ≥ 50% 退出 | CE 占比 ≥ 50% 建立在途量上界并结束 | 在途量按 `33% × alpha` 降低，alpha 为 CE 占比的 1/16 EWMA |
+| 经典 ECN（RFC 3168） | 其余已协商的连接 | 首个标记轮退出 | 首个标记轮建立上界并结束 | 每次事件在途量降 15% |
+
+AccECN 一行沿用 BBRv3 的公式和常量。经典接收端会重复 ECE 直到收到 CWR，CE 占比没有意义，因此按每轮一次事件处理，并忽略随后的回显轮（探测结束后忽略两轮）。标记也算作热启动降档的拥塞证据。
+
+与 Google BBRv3 的差异：Google 只在路由标为 `ecn_low` 时启用 ECN，该特性不在主线内核中。未移植 DCTCP 式接收端逐包回显（需要 `TCP_CONG_NEEDS_ECN`）、`ecn_reprobe_gain` 和 PLB。
+
+各档位的默认值不同，上表为 standard。越激进的档位对标记让步越少：
+
+| bbr-profile | `ecn_classic_cut_pct` | `ecn_factor_pct` | `ecn_thresh_pct` |
+|---|---:|---:|---:|
+| conservative | 20 | 40 | 40 |
+| standard | 15 | 33 | 50 |
+| aggressive | 10 | 25 | 60 |
+| insane | 7 | 20 | 75 |
+
+可用 `ctl.py` 按档位调整，或在 `bbr-overrides` 中按连接覆盖。calibox 的 `ecn: off` 把三项都设为 0，只是不再响应标记，不会取消协商。队列仍会标记而不丢包，容易积压，要停用 ECN 应设 `tcp_ecn=0`。
 
 ## 要求
 
-- Linux 6.10 以上，带 `/sys/kernel/btf/vmlinux`，root。
-- `bpftool` 7.2 以上，`clang`。调参需要 `python3`。
-- 加载器按内核自动选 `cc.bpf.o`（有 `cwnd_event_tx_start` 的 7.x 内核）或 `cc-legacy.bpf.o`（6.10–7.2）。只在 7.3 内核实测过，legacy 版只验证了编译。
+- Linux 5.15 以上（arm64 需 6.0 以上，更早的内核没有 arm64 struct_ops 支持），带 `/sys/kernel/btf/vmlinux`，root。
+- `bpftool` 7.4 以上（libbpf 1.4），`clang`。旧发行版自带的版本不够，可换用新版静态构建。调参需要 `python3`。
+- 加载器按内核 BTF 自动选择对象，任一内核的 `vmlinux.h` 都能构建全部对象。
+
+| 对象 | 内核 | 接口 |
+|---|---|---|
+| `cc.bpf.o` | 有 `cwnd_event_tx_start` 的 7.x | 四参数 `cong_control` |
+| `cc-legacy.bpf.o` | 6.10–7.2 | 四参数 `cong_control`，`cwnd_event` |
+| `cc-v60.bpf.o` | 6.0–6.9 | 两参数 `cong_control`，不写 `app_limited` |
+| `cc-v515.bpf.o` | 5.15–5.19 | `cong_avoid` + `in_ack_event`，见下 |
+
+### 5.15–5.19 的限制
+
+这些内核不允许 BPF 写 `sk_pacing_rate`。模块不注册 `cong_control`，由内核按 cwnd 计算 pacing，再用 `SO_MAX_PACING_RATE` 压到模型速率。交付样本取自 `tcp_sock`，每轮以轮初在途包全部交付或丢失为界。
+
+- pacing 上限为 `1.2`–`2 × cwnd / srtt`，且单连接不超过约 34 Gbps。
+- `getsockopt(SO_MAX_PACING_RATE)` 会读到模型速率。应用自己设置的上限仍然遵守，但设为与模型当前值恰好相同的数会被忽略。
+- 连接中途切换到其他拥塞控制后，最后一次的限速会留在套接字上，需要应用重设 `SO_MAX_PACING_RATE`。
 - 未 root 的 Android 无法加载，calibox 会回退到内核实现或系统默认。
 
 ## 构建与加载
 
 ```sh
-make -C tools/tcp-cc                     # CAPACITY=256 调整历史条目数，默认 128
+make -C tools/tcp-cc                     # CAPACITY=256 调整历史条目数，默认 128，须与已固定的 cbcc_peak 一致
 sudo tools/tcp-cc/load.sh [CGROUP]       # 默认根 cgroup
 sudo tools/tcp-cc/unload.sh [CGROUP]     # 加 --purge 同时清空历史
 cat /proc/sys/net/ipv4/tcp_available_congestion_control
@@ -48,10 +88,14 @@ tcp-congestion:
   prefer: ebpf              # ebpf（默认）| kernel，失败换另一个
   bbr-profile: standard     # standard | conservative | aggressive | insane
   warm-start: true
+  ecn: auto                 # auto（默认，按档位响应标记）| off（忽略标记）
   # 可选：按连接覆盖单项参数，省略字段沿用所选档位默认值
   bbr-overrides:
     warm-cwnd-cap: 768
     warm-rounds: 1
+    ecn-classic-cut-pct: 15
+    ecn-factor-pct: 33
+    ecn-thresh-pct: 50
 # 或
 tcp-congestion:
   algorithm: brutal
@@ -97,4 +141,19 @@ sudo tools/tcp-cc/ctl.py set aggressive startup_pacing_gain=3.2 warm_cwnd_cap=10
 
 ## 验证
 
-运行 `make -C tools/tcp-cc test` 编译两版对象并执行无需 root 的状态机与热启动测试。隔离 Linux VM 的 netem 结果见 [调试日志](../../docs/debug-log.md)。未在公网测试。升级时先用旧版 unload.sh 卸载并保留历史，再加载新版。调参表已扩至四档，`lt_bw` 替换为 `loss_thresh_pct`，需配套更新 ctl.py。
+运行 `make -C tools/tcp-cc test` 编译四个对象，并执行无需 root 的状态机、热启动、ECN 测试和单瓶颈闭环仿真。仿真分别走 `cong_control` 和 5.15 两条入口。隔离 Linux VM 的 netem 结果见 [调试日志](../../docs/debug-log.md)。
+
+x86-64 隔离 VM（主线 5.15、5.19、6.1、6.6、6.12，100 Mbit/s、20 ms 瓶颈，每项单次 3–6 秒）中，`load.sh` 均选中对应对象，加载、传输和卸载正常：
+
+| 场景 | 五个内核的结果 |
+|---|---|
+| 无丢包 `cb_bbr` | 95.6–95.7 Mbit/s |
+| 1% 随机丢包 `cb_bbr`（对照 `cubic` 8–12） | 63–90 Mbit/s，单次波动大 |
+| `SO_MAX_PACING_RATE` 20 Mbit/s | 19.8–20.0 Mbit/s |
+| `cb_brutal` 40 Mbit/s，无丢包 / 1% 丢包 | 40.0 / 40.0–40.4 Mbit/s |
+| `fq_codel`，不协商 ECN | 84–87 Mbit/s，重传 124–191 |
+| `fq_codel`，经典 ECN | 89–91 Mbit/s，重传 0 |
+
+上表在按档位区分 ECN 参数之前测得，standard 的参数未变。之后修复了 5.15 版冷启动时多计一轮的问题（conservative 会提前退出 Startup，只有约 30–36 Mbit/s），清空历史后四次冷启动均为 90–92 Mbit/s，与 6.12 一致。`ecn: off` 时 `fq_codel` 下 RTT 由约 23 ms 升至 41–44 ms，吞吐没有提高。
+
+7.x 的 `cc.bpf.o` 本次只通过 7.3 校验器，新的 ECN 代码未在 7.x 上跑流量。AccECN 只经过仿真，arm64 未测。未在公网测试。升级时先用旧版 unload.sh 卸载并保留历史，再加载新版。调参表已扩至四档，`lt_bw` 替换为 `loss_thresh_pct`，需配套更新 ctl.py。

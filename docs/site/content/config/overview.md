@@ -508,6 +508,7 @@ inbounds:                                       # 入站监听器列表（至少
   #       #   prefer: ebpf                      # 实现优先级：ebpf（默认）| kernel（失败时互为回退，均不可用保留系统默认）
   #       #   bbr-profile: standard             # eBPF BBR 档位：conservative | standard（默认）| aggressive | insane
   #       #   warm-start: true                  # 是否启用按路径发送/接收历史学习热启动（默认 true，仅 eBPF 生效）
+  #       #   ecn: auto                         # eBPF BBR 对 ECN 标记的响应：auto（默认，按档位）| off（忽略标记）
   #       #   # brutal-rate: 100 Mbps           # [仅 algorithm: brutal 必填] 目标发送速率（500 Kbps..=1 Tbps）
   #       #   # brutal-cwnd-gain: 2.0           # [仅 algorithm: brutal 可选] 窗口增益（0.5..=8.0，默认 2.0）
   #       #   # bbr-overrides:                  # [可选，仅 algorithm: bbr + eBPF] 逐连接覆盖单项参数，省略沿用所选档位，显式 0 生效；不改共享档位，也不受后续 ctl.py set 影响
@@ -531,6 +532,9 @@ inbounds:                                       # 入站监听器列表（至少
   #       #   #   warm-bdp-pct: 100             # 热启动起始 BDP 窗口百分比（0..=1000）
   #       #   #   warm-rounds: 1                # 热启动维持最大轮数（0..=255）
   #       #   #   downgrade-pct: 75             # 触发历史峰值降档的达标百分比阈值（0..=100）
+  #       #   #   ecn-classic-cut-pct: 15       # 经典 ECN 每次拥塞事件的在途量降幅（0..=90，0 关闭）
+  #       #   #   ecn-factor-pct: 33            # AccECN 降幅系数（0..=100，0 关闭）
+  #       #   #   ecn-thresh-pct: 50            # AccECN 结束探测的标记占比（0..=100，0 关闭）
   #   # transport:                              # [变体] 裸 TCP 传输（非 REALITY 传输均须省略 users[].transconf-override）
   #   #   type: tcp                             # 裸 TCP（适合配合 VLESS 后量子 decryption 使用）
   #   # transport:                              # [变体] 明文 WebSocket 传输
@@ -849,6 +853,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #       #   prefer: ebpf                      # 实现优先级：ebpf（默认）| kernel（失败时互为回退，均不可用保留系统默认）
   #       #   bbr-profile: standard             # eBPF BBR 档位：conservative | standard（默认）| aggressive | insane
   #       #   warm-start: true                  # 是否启用按路径发送/接收历史学习热启动（默认 true，仅 eBPF 生效）
+  #       #   ecn: auto                         # eBPF BBR 对 ECN 标记的响应：auto（默认，按档位）| off（忽略标记）
   #       #   # brutal-rate: 100 Mbps           # [仅 algorithm: brutal 必填] 目标发送速率（500 Kbps..=1 Tbps）
   #       #   # brutal-cwnd-gain: 2.0           # [仅 algorithm: brutal 可选] 窗口增益（0.5..=8.0，默认 2.0）
   #       #   # bbr-overrides:                  # [可选，仅 algorithm: bbr + eBPF] 逐连接覆盖单项参数，省略沿用所选档位，显式 0 生效；不改共享档位，也不受后续 ctl.py set 影响
@@ -872,6 +877,9 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #       #   #   warm-bdp-pct: 100             # 热启动起始 BDP 窗口百分比（0..=1000）
   #       #   #   warm-rounds: 1                # 热启动维持最大轮数（0..=255）
   #       #   #   downgrade-pct: 75             # 触发历史峰值降档的达标百分比阈值（0..=100）
+  #       #   #   ecn-classic-cut-pct: 15       # 经典 ECN 每次拥塞事件的在途量降幅（0..=90，0 关闭）
+  #       #   #   ecn-factor-pct: 33            # AccECN 降幅系数（0..=100，0 关闭）
+  #       #   #   ecn-thresh-pct: 50            # AccECN 结束探测的标记占比（0..=100，0 关闭）
   #   # transport:                              # [变体] 裸 TCP 传输（省略 transport 时等同此项）
   #   #   type: tcp                             # 裸 TCP
   #   # transport:                              # [变体] 明文 WebSocket 传输

@@ -19,17 +19,17 @@ import sys
 PIN = os.environ.get("PIN", "/sys/fs/bpf/calibox-tcp-cc") + "/profiles"
 BPFTOOL = os.environ.get("BPFTOOL", "bpftool")
 NAMES = ["standard", "conservative", "aggressive", "insane"]
-# Order of struct cbcc_profile in cbcc.h, followed by 3 reserved u32.
+# Order of struct cbcc_profile in cbcc.h.
 FIELDS = [
     "startup_pacing_gain", "startup_cwnd_gain", "drain_gain", "cwnd_gain",
     "probe_up_gain", "probe_down_gain", "full_bw_thresh", "full_bw_cnt",
     "startup_loss_pct", "min_rtt_win_ms", "probe_rtt_ms", "extra_acked_gain",
     "loss_thresh_pct", "cwnd_min_target", "warm_default", "warm_cwnd_cap",
     "warm_rx_cwnd_cap", "warm_pacing_pct", "warm_bdp_pct", "warm_rounds",
-    "downgrade_pct",
+    "downgrade_pct", "ecn_factor_pct", "ecn_thresh_pct", "ecn_classic_cut_pct",
 ]
 RATIO = {f for f in FIELDS if f.endswith("_gain") or f == "full_bw_thresh"}
-SIZE = (len(FIELDS) + 3) * 4
+SIZE = len(FIELDS) * 4
 
 # Bounds matching CBCC_FIELDS / valid_overrides() in tuning.bpf.h, plus warm_default.
 U32_MAX = (1 << 32) - 1
@@ -55,26 +55,14 @@ BOUNDS = {
     "warm_bdp_pct": (0, 1000),
     "warm_rounds": (0, 255),
     "downgrade_pct": (0, 100),
+    "ecn_factor_pct": (0, 100),
+    "ecn_thresh_pct": (0, 100),
+    "ecn_classic_cut_pct": (0, 90),
 }
 
 
 def _is_u32(val):
     return isinstance(val, int) and not isinstance(val, bool) and 0 <= val <= U32_MAX
-
-
-def _decode_raw_bytes(raw_list):
-    out = bytearray()
-    for item in raw_list:
-        if isinstance(item, int) and not isinstance(item, bool) and 0 <= item <= 255:
-            out.append(item)
-        elif isinstance(item, str):
-            byte = int(item, 16)
-            if not (0 <= byte <= 255):
-                raise ValueError("byte out of range")
-            out.append(byte)
-        else:
-            raise ValueError("invalid raw byte")
-    return bytes(out)
 
 
 def load(dump=None):
@@ -118,7 +106,6 @@ def load(dump=None):
     if not isinstance(profiles, list) or len(profiles) != len(NAMES):
         sys.exit("malformed bpftool JSON: unexpected cbcc_profiles length")
 
-    raw_bytes = None
     normalized = []
     for idx, p in enumerate(profiles):
         if not isinstance(p, dict):
@@ -128,19 +115,6 @@ def load(dump=None):
             if f not in p or not _is_u32(p[f]):
                 sys.exit(f"malformed bpftool JSON: invalid or missing field {f} in {NAMES[idx]}")
             out[f] = p[f]
-        if "reserved" in p:
-            res = p["reserved"]
-            if not isinstance(res, list) or len(res) != 3 or not all(_is_u32(x) for x in res):
-                sys.exit(f"malformed bpftool JSON: invalid reserved field in {NAMES[idx]}")
-            out["reserved"] = list(res)
-        else:
-            if raw_bytes is None:
-                try:
-                    raw_bytes = _decode_raw_bytes(raw_value)
-                except ValueError as exc:
-                    sys.exit(f"malformed bpftool JSON: invalid raw value bytes: {exc}")
-            off = idx * SIZE + len(FIELDS) * 4
-            out["reserved"] = list(struct.unpack_from("<3I", raw_bytes, off))
         normalized.append(out)
     return normalized
 
@@ -195,11 +169,7 @@ def main(argv):
         k, _, v = kv.partition("=")
         profiles[idx][k] = parse(k, v)
     raw = b"".join(
-        struct.pack(
-            f"<{len(FIELDS) + 3}I",
-            *[p[f] for f in FIELDS],
-            *p["reserved"],
-        )
+        struct.pack(f"<{len(FIELDS)}I", *[p[f] for f in FIELDS])
         for p in profiles
     )
     cmd = [BPFTOOL, "map", "update", "pinned", PIN, "key", "hex", "00", "00", "00", "00",

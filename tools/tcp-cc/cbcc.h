@@ -59,7 +59,9 @@ struct cbcc_profile {
 	__u32 warm_bdp_pct;     /* initial cwnd as percent of peak x srtt */
 	__u32 warm_rounds;      /* rounds the history pacing floor may last */
 	__u32 downgrade_pct;    /* plateau below this percent of the peak may lower it */
-	__u32 reserved[3];
+	__u32 ecn_factor_pct;   /* AccECN: cut inflight by this share of the CE ratio, 0 = off */
+	__u32 ecn_thresh_pct;   /* AccECN: CE ratio that ends Startup or a probe, 0 = off */
+	__u32 ecn_classic_cut_pct; /* RFC 3168: inflight cut per marked round, 0 = off */
 };
 
 /* Optional CBCC_OPT extension. A bit selects the u32 at that position
@@ -76,7 +78,7 @@ struct cbcc_opt_v2 {
 };
 
 #define CBCC_BIT(field) (1U << (__builtin_offsetof(struct cbcc_profile, field) / 4))
-#define CBCC_MASK ((CBCC_BIT(reserved) - 1) & ~CBCC_BIT(warm_default))
+#define CBCC_MASK (((1U << (sizeof(struct cbcc_profile) / 4)) - 1) & ~CBCC_BIT(warm_default))
 _Static_assert(sizeof(struct cbcc_opt_v2) == 136, "CBCC_OPT ABI changed");
 
 struct cbcc_path {

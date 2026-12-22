@@ -424,6 +424,20 @@ fn bbr_overrides_use_cbcc_profile_order_and_preserve_explicit_zeros() {
     let sparse = parse(r#"{"bbr-overrides":{"warm-cwnd-cap":0,"drain-gain":0.9}}"#).unwrap();
     assert_eq!(sparse.mask, (1 << 15) | (1 << 2));
     assert_eq!(sparse.values[2], 230);
+    assert_eq!(parse(r#"{"ecn":"auto"}"#).unwrap(), BbrOverrides::default());
+    let off = parse(r#"{"ecn":"off","bbr-overrides":{"warm-rounds":1}}"#).unwrap();
+    assert_eq!(off.mask, (0b111 << 21) | (1 << 19));
+    assert_eq!(off.values[21..], [0; 3]);
+    let auto = parse(r#"{"ecn":"auto","bbr-overrides":{"ecn-classic-cut-pct":0}}"#).unwrap();
+    assert_eq!((auto.mask, auto.values[23]), (1 << 23, 0));
+    for bad in [
+        r#"{"ecn":"on"}"#,
+        r#"{"ecn":"off","bbr-overrides":{"ecn-factor-pct":10}}"#,
+        r#"{"algorithm":"brutal","brutal-rate":"10 Mbps","ecn":"auto"}"#,
+        r#"{"algorithm":"system","ecn":"off"}"#,
+    ] {
+        assert!(parse(bad).is_err(), "{bad}");
+    }
     let all = parse(
         r#"{"bbr-overrides":{
         "startup-pacing-gain":1,"startup-cwnd-gain":2,"drain-gain":0.5,
@@ -432,11 +446,12 @@ fn bbr_overrides_use_cbcc_profile_order_and_preserve_explicit_zeros() {
         "min-rtt-win-ms":3600000,"probe-rtt-ms":60000,"extra-acked-gain":0,
         "loss-thresh-pct":3,"cwnd-min-target":65535,"warm-cwnd-cap":4294967295,
         "warm-rx-cwnd-cap":100,"warm-pacing-pct":1000,"warm-bdp-pct":120,
-        "warm-rounds":255,"downgrade-pct":55
+        "warm-rounds":255,"downgrade-pct":55,
+        "ecn-factor-pct":33,"ecn-thresh-pct":50,"ecn-classic-cut-pct":15
     }}"#,
     )
     .unwrap();
-    assert_eq!(all.mask, 0x1f_bfff);
+    assert_eq!(all.mask, 0xff_bfff);
     assert_eq!(
         all.values,
         [
@@ -461,9 +476,9 @@ fn bbr_overrides_use_cbcc_profile_order_and_preserve_explicit_zeros() {
             120,
             255,
             55,
-            0,
-            0,
-            0
+            33,
+            50,
+            15
         ]
     );
     for bad in [
@@ -482,6 +497,9 @@ fn bbr_overrides_use_cbcc_profile_order_and_preserve_explicit_zeros() {
         r#""warm-cwnd-cap":1.2"#,
         r#""warm-rx-cwnd-cap":4294967296"#,
         r#""warm-cwnd-cap":0,"warm-cwnd-cap":1"#,
+        r#""ecn-factor-pct":101"#,
+        r#""ecn-thresh-pct":101"#,
+        r#""ecn-classic-cut-pct":91"#,
     ] {
         assert!(
             parse(&format!(r#"{{"bbr-overrides":{{{bad}}}}}"#)).is_err(),
