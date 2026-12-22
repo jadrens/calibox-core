@@ -72,6 +72,8 @@ export interface UiStrings {
     docsBreadcrumb: string;
     prev: string;
     next: string;
+    required: string;
+    default: string;
   };
   sidebar: {
     navAria: string;
@@ -79,7 +81,6 @@ export interface UiStrings {
     mobileTitle: string;
     mobileCloseAria: string;
     overview: string;
-    commonFields: string;
     inboundsGroup: string;
     outboundsGroup: string;
     inboundsHint: string;
@@ -148,6 +149,8 @@ export const UI_STRINGS: Record<Locale, UiStrings> = {
       docsBreadcrumb: "文档",
       prev: "上一篇",
       next: "下一篇",
+      required: "必填",
+      default: "默认",
     },
     sidebar: {
       navAria: "文档导航",
@@ -155,7 +158,6 @@ export const UI_STRINGS: Record<Locale, UiStrings> = {
       mobileTitle: "文档目录",
       mobileCloseAria: "关闭文档导航",
       overview: "配置概览",
-      commonFields: "公共字段",
       inboundsGroup: "inbounds",
       outboundsGroup: "outbounds",
       inboundsHint: "入站",
@@ -222,6 +224,8 @@ export const UI_STRINGS: Record<Locale, UiStrings> = {
       docsBreadcrumb: "Docs",
       prev: "Previous",
       next: "Next",
+      required: "required",
+      default: "default",
     },
     sidebar: {
       navAria: "Documentation navigation",
@@ -229,7 +233,6 @@ export const UI_STRINGS: Record<Locale, UiStrings> = {
       mobileTitle: "Contents",
       mobileCloseAria: "Close navigation",
       overview: "Overview",
-      commonFields: "Common fields",
       inboundsGroup: "inbounds",
       outboundsGroup: "outbounds",
       inboundsHint: "",

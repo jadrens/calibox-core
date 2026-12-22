@@ -40,9 +40,9 @@ The name of an existing inbound. TUN traffic is assigned to it through `Flow.inb
 
 **`device`**: `string`
 
-The name of the TUN interface, `1..=15` bytes long. Default value is `calibox0`. Requires `CAP_NET_ADMIN`.
+The name of the TUN interface, `1–15` bytes long. Default value is `calibox0`. Requires `CAP_NET_ADMIN`.
 
-**`file-descriptor`**: `int32`
+**`file-descriptor`**: `integer`
 
 A non-blocking raw IP TUN file descriptor that is already open. Optional. It needs no privileges. It cannot be used with `enable-auto-route` or `enable-auto-redirect`.
 
@@ -50,53 +50,53 @@ A non-blocking raw IP TUN file descriptor that is already open. Optional. It nee
 
 The network stack. Available values: `smoltcp`, `mixed`, `system`. Default value is `smoltcp`. `gvisor` is not supported.
 
-**`mtu`**: `uint16`
+**`mtu`**: `integer`
 
 The MTU of the interface. Default value is `1500`. The minimum is `576` with IPv4 only and `1280` with IPv6.
 
-**`addresses`**: `[string]`
+**`addresses`**: `list of strings`
 
 The addresses of the interface, as unicast CIDRs outside the Fake-IP pools. Default value is `['172.19.0.1/32']`. A non-loopback address is required for `mixed`, `system` and `enable-auto-route`.
 
-**`enable-auto-route`**: `bool`
+**`enable-auto-route`**: `boolean`
 
 Whether to install policy routing through `NETLINK_ROUTE`. Default value is `false`. Requires `CAP_NET_ADMIN`.
 
-**`enable-auto-redirect`**: `bool`
+**`enable-auto-redirect`**: `boolean`
 
 Whether to redirect TCP transparently with `nf_tables`. Default value is `false`. Linux and Android only. Requires `CAP_NET_ADMIN`.
 
-**`enable-strict-route`**: `bool`
+**`enable-strict-route`**: `boolean`
 
 Whether to install `unreachable default` for address families that are not configured. Default value is `false`. Requires `enable-auto-route`.
 
-**`enable-auto-route-lan`**: `bool`
+**`enable-auto-route-lan`**: `boolean`
 
 Whether to capture LAN subnets, which are bypassed by default. Default value is `false`. Linux only.
 
 > Warning: Before setting `enable-auto-route-lan: true`, add the gateway and management subnets to `route-exclude-address`. Otherwise the host may lose connectivity.
 
-**`route-exclude-address`**: `[string]`
+**`route-exclude-address`**: `list of strings`
 
 CIDRs excluded from auto-route and auto-redirect. Default value is `[]`. Each CIDR must be unique, must not be `/0`, and must have its host bits set to zero.
 
-**`exclude-interface`**: `[string]`
+**`exclude-interface`**: `list of strings`
 
 Inbound interfaces that bypass TUN, such as `docker0` or `ap0`. Default value is `[]`.
 
-**`exclude-uid`**: `[uint32]`
+**`exclude-uid`**: `list of integers`
 
 UIDs that bypass TUN. Default value is `[]`.
 
-**`exclude-uid-range`**: `[string]`
+**`exclude-uid-range`**: `list of strings`
 
 UID ranges that bypass TUN, written as `'start:end'` or `'start-end'`. Both ends are included. Default value is `[]`.
 
-**`routing-mark`**: `uint32`
+**`routing-mark`**: `integer`
 
-The `SO_MARK` set on outbound and DNS sockets to prevent routing loops. Default value is `2026`. The valid range is `1..=2147483647`. Changing it requires a restart.
+The `SO_MARK` set on outbound and DNS sockets to prevent routing loops. Default value is `2026`. The valid range is `1–2147483647`. Changing it requires a restart.
 
-**`enable-endpoint-independent-nat`**: `bool`
+**`enable-endpoint-independent-nat`**: `boolean`
 
 Whether to use Fullcone NAT for UDP flows routed to `DIRECT`. Default value is `false`.
 
@@ -104,15 +104,15 @@ Whether to use Fullcone NAT for UDP flows routed to `DIRECT`. Default value is `
 
 How ICMP is handled. Available values: `blackhole` (alias `none`), `local` (`ttl=64`), `proxy`, `direct`, `<iface>` (requires `CAP_NET_RAW`). Default value is `blackhole`.
 
-**`max-tcp-sessions`**: `usize`
+**`max-tcp-sessions`**: `integer`
 
 The maximum number of TCP sessions, shared with `auto-redirect`. Default value is `8192`. `0` means unlimited.
 
-**`max-udp-sessions`**: `usize`
+**`max-udp-sessions`**: `integer`
 
 The maximum number of UDP sessions. Default value is `2048`. `0` means unlimited.
 
-### SystemProxyObject
+### `proxy.system-proxy`
 
 ```yaml
 proxy:

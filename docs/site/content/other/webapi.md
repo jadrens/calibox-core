@@ -16,11 +16,11 @@ api:
 
 `calibox-webapi` 是兼容 Clash 的 HTTP / WebSocket 控制器，使用 `axum` 编写．
 
-**`enable`**: `bool`
+**`enable`**: `boolean`
 
 是否启用 HTTP / WS 控制器．默认为 `false`．
 
-**`listen`**: `SocketAddr`
+**`listen`**: `IP:port`
 
 控制器的监听地址．默认为 `127.0.0.1:19090`．监听非回环地址时必须设置 `secret`．
 
@@ -32,7 +32,7 @@ api:
 
 静态面板所在的目录，挂载至 `/ui/`，访问时无需鉴权．可选．
 
-**`redact-logs`**: `bool`
+**`redact-logs`**: `boolean`
 
 是否在日志中隐去口令、私钥等凭据．默认为 `true`．
 

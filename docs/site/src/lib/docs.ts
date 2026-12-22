@@ -429,6 +429,23 @@ function getContentRoot(locale: Locale): string {
   return path.join(process.cwd(), locale === "en" ? "content-en" : "content");
 }
 
+/** Sections used by several pages. They are not pages themselves. */
+const SHARED_DIR = "_shared";
+
+/**
+ * Replaces each `<!-- quote: name -->` line with `_shared/name.md`, so every page shows its fields in full.
+ * Inside a YAML example, the indentation and `#` before the quote are repeated on every line.
+ */
+function expandQuotes(content: string, contentRoot: string): string {
+  return content.replace(/^([ #]*)<!-- quote: ([\w-]+) -->$/gm, (_, prefix: string, name: string) => {
+    const shared = fs.readFileSync(path.join(contentRoot, SHARED_DIR, `${name}.md`), "utf8").trim();
+    return expandQuotes(shared, contentRoot)
+      .split("\n")
+      .map((line) => (prefix + line).trimEnd())
+      .join("\n");
+  });
+}
+
 function collectMarkdownFiles(dir: string, baseDir = dir): string[] {
   if (!fs.existsSync(dir)) return [];
   const entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -437,6 +454,7 @@ function collectMarkdownFiles(dir: string, baseDir = dir): string[] {
   for (const entry of entries) {
     const fullPath = path.join(dir, entry.name);
     if (entry.isDirectory()) {
+      if (entry.name === SHARED_DIR) continue;
       results.push(...collectMarkdownFiles(fullPath, baseDir));
     } else if (entry.isFile() && entry.name.endsWith(".md")) {
       results.push(path.relative(baseDir, fullPath));
@@ -477,7 +495,8 @@ function readDocFile(relPath: string, locale: Locale): Doc {
   const contentRoot = getContentRoot(locale);
   const fullPath = path.join(contentRoot, relPath);
   const raw = fs.readFileSync(fullPath, "utf8");
-  const { data, content } = matter(raw);
+  const { data, content: source } = matter(raw);
+  const content = expandQuotes(source, contentRoot);
 
   const normalizedRel = relPath.split(path.sep).join("/");
   const slug = normalizedRel.replace(/\.md$/i, "");

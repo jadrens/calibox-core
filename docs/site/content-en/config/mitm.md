@@ -30,7 +30,7 @@ mitm:
 
 Decrypts HTTPS locally and rewrites HTTP and HTTPS requests and responses. It adds no overhead when both `mitm` and [capture](/docs/config/capture/) are disabled.
 
-**`enable`**: `bool`
+**`enable`**: `boolean`
 
 Whether to enable MITM. Default value is `false`. It can be changed at runtime with `PATCH /capture/status`.
 
@@ -42,35 +42,35 @@ The paths of the CA certificate and private key. They must be set together. If n
 
 The path of the SQLite cache for the CA and issued leaf certificates. Optional. Leaf certificates are valid for 365 days. The LRU cache holds `512` entries.
 
-**`hosts`**: `[string]`
+**`hosts`**: `list of strings`
 
 The hosts to decrypt. Default value is `[]`. Supports exact names, `*.`, `*suffix`, `*` and IP addresses. Wildcards in the middle of a label are rejected.
 
-**`excluded-hosts`**: `[string]`
+**`excluded-hosts`**: `list of strings`
 
 The hosts that are never decrypted. Default value is `[]`. This list takes precedence over `hosts`.
 
-**`skip-cert-verify`**: `bool`
+**`skip-cert-verify`**: `boolean`
 
 Whether to skip TLS certificate verification of the origin server. Default value is `false`.
 
-**`max-body-size`**: `usize`
+**`max-body-size`**: `integer`
 
-The maximum body size that can be rewritten, in bytes. Default value is `4194304` (4 MiB). The valid range is `1..=64 MiB`. Larger bodies are streamed through unmodified.
+The maximum body size that can be rewritten, in bytes. Default value is `4194304` (4 MiB). The valid range is `1 to 64 MiB`. Larger bodies are streamed through unmodified.
 
-**`rewrites`**: \[[RewriteObject](#rewriteobject)\]
+**`rewrites`**: [`list of objects`](#mitm-rewrites)
 
 Rewrite rules in structured form. Default value is `[]`.
 
-**`rewrite-rules`**: `[string]`
+**`rewrite-rules`**: `list of strings`
 
 Single-line rewrite rules in Surge, Loon or QX syntax. Default value is `[]`.
 
-**`module-files`**: `[string]`
+**`module-files`**: `list of strings`
 
 External `.sgmodule` or `.conf` files to load. Default value is `[]`.
 
-## RewriteObject
+## `mitm.rewrites`
 
 ```yaml
 mitm:

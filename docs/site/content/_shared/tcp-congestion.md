@@ -1,0 +1,80 @@
+## `transport.config.tcp-congestion`
+
+```yaml
+tcp-congestion:
+  algorithm: bbr
+  prefer: ebpf
+  bbr-profile: standard
+  warm-start: true
+  bbr-overrides:
+    warm-cwnd-cap: 768
+    warm-rounds: 1
+
+# 或 fixed-rate Brutal
+tcp-congestion:
+  algorithm: brutal
+  prefer: ebpf
+  brutal-rate: 100 Mbps
+  brutal-cwnd-gain: 2.0
+```
+
+只对当前 TCP 连接的套接字生效，不修改全局 `sysctl`．两端各自独立配置．eBPF 模块的构建和运行参数见 `tools/tcp-cc/README.md`．
+
+**`algorithm`**: `string`
+
+拥塞控制算法．可选值为 `bbr`、`brutal` 和 `system`．使用 `dirtls-reality-vision` 时默认为 `bbr`．`system` 表示不覆盖系统设置，此时不接受其他字段．
+
+**`prefer`**: `string`
+
+优先使用的实现．可选值为 `ebpf` 和 `kernel`．默认为 `ebpf`．首选实现不可用时尝试另一种，两者都不可用时保留系统默认．
+
+| `algorithm` | `prefer: ebpf` | `prefer: kernel` |
+| --- | :---: | :---: |
+| `bbr` | `cb_bbr*` → `bbr` | `bbr` → `cb_bbr*` |
+| `brutal` | `cb_brutal` → `brutal` | `brutal` → `cb_brutal` |
+
+**`bbr-profile`**: `string`
+
+BBR 档位．可选值为 `conservative`、`standard`、`aggressive` 和 `insane`．默认为 `standard`．仅当 `algorithm: bbr` 时有效．内核自带的 `bbr` 不区分档位．
+
+| 档位 | TCP 名称 | Startup pacing / cwnd | 退出轮数 | 发送历史上限（包） | 仅接收历史上限（包） | 热启动 pacing / BDP | 最多维持轮数 |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `conservative` | `cb_bbr_cons` | `2.25 / 2` | `2` | `96` | `16` | `75% / 75%` | `3` |
+| `standard` | `cb_bbr` | `2.77 / 2` | `3` | `384` | `32` | `100% / 100%` | `4` |
+| `aggressive` | `cb_bbr_aggr` | `3.5 / 2.5` | `4` | `1536` | `64` | `100% / 100%` | `6` |
+| `insane` | `cb_bbr_insane` | `5 / 3` | `5` | 无档位上限 | `96` | `125% / 125%` | `8` |
+
+**`warm-start`**: `boolean`
+
+是否根据学习到的历史峰值热启动．默认为 `true`．仅当使用 `algorithm: bbr` 和 eBPF 实现时有效．历史峰值按节点作用域、网络代次和对端 IP 分别记录．
+
+**`brutal-rate`**: `string` | `integer`
+
+目标发送速率．使用 `algorithm: brutal` 时必填，其他算法不可用．取值范围为 `500 Kbps ~ 1 Tbps`．
+
+**`brutal-cwnd-gain`**: `number`
+
+Brutal 的窗口增益．默认为 `2.0`，取值范围为 `0.5–8.0`．仅当 `algorithm: brutal` 时可用．
+
+**`bbr-overrides`**: `object`
+
+逐项覆盖 BBR 档位中的参数．可选．仅当使用 `algorithm: bbr` 和 eBPF 实现时有效．
+
+- 省略的字段沿用所选的 `bbr-profile`，显式填写的 `0` 会生效．出现未知或重复字段时报错．
+- 参数以快照形式保存在每个套接字上．它不修改共享的档位表，也不受之后的 `ctl.py set` 影响．
+- 倍率字段的上限为 `16`，按 `1/256` 舍入．除 `extra-acked-gain` 外，舍入结果必须 `> 0`．
+
+| 分类 | 字段 | 约束 / 说明 |
+| --- | --- | --- |
+| 增益倍率（8 项） | `startup-pacing-gain`, `startup-cwnd-gain`, `drain-gain`, `cwnd-gain`, `probe-up-gain`, `probe-down-gain`, `full-bw-thresh` | `0 < gain <= 16`（1/256 舍入后 `> 0`） |
+| 增益倍率 | `extra-acked-gain` | `0 <= gain <= 16`（允许舍入为 `0`） |
+| 模型阈值（6 项） | `full-bw-cnt` | `1–255`（连续无显著增长轮数） |
+| | `startup-loss-pct`, `loss-thresh-pct` | `0–100`（丢包百分比阈值） |
+| | `min-rtt-win-ms` | `1–3600000`（最小 RTT 过滤窗口 ms） |
+| | `probe-rtt-ms` | `0–60000`（ProbeRTT 维持时长 ms） |
+| | `cwnd-min-target` | `1–65535`（最小拥塞窗口包数） |
+| 热启动（6 项） | `warm-cwnd-cap` | `0–4294967295`（发送历史上限包数，`0` 取消档位上限） |
+| | `warm-rx-cwnd-cap` | `0–4294967295`（仅接收历史上限包数，`0` 禁止放大） |
+| | `warm-pacing-pct`, `warm-bdp-pct` | `0–1000`（热启动 pacing / BDP 百分比） |
+| | `warm-rounds` | `0–255`（热启动最大维持轮数） |
+| | `downgrade-pct` | `0–100`（历史峰值降档百分比阈值） |
