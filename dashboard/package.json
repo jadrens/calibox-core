@@ -16,6 +16,7 @@
     "dev": "vite",
     "start": "vite",
     "build": "vite build",
+    "build:demo": "vite build --mode demo --outDir dist-demo",
     "serve": "vite preview",
     "lint": "oxlint src",
     "lint:fix": "oxlint src --fix",
