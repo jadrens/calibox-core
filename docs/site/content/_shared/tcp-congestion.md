@@ -32,6 +32,8 @@ tcp-congestion:
 
 eBPF 模块支持 Linux 5.15 及以上（arm64 需 6.0 及以上），构建和运行参数见 `tools/tcp-cc/README.md`．连接协商了 ECN 时，`cb_bbr*` 会响应拥塞标记．Linux 默认不为主动连接请求 ECN，需要时设置 `net.ipv4.tcp_ecn=1`．
 
+Android 上只选用内核已注册的算法．GKI 内核通常不带 `bbr`，需要 root 后自行加载内核模块．未加载时保留系统默认，加载后新建的连接即可使用，无需重启 calibox．
+
 **`algorithm`**: `string`
 
 拥塞控制算法．可选值为 `bbr`、`brutal` 和 `system`．使用 `dirtls-reality-vision` 时默认为 `bbr`．`system` 表示不覆盖系统设置，此时不接受其他字段．
