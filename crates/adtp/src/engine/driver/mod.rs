@@ -1,0 +1,944 @@
+mod rx;
+mod tx;
+
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::sync::{Arc, RwLock, Weak};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use rand::RngCore;
+use tokio::sync::{Notify, mpsc};
+
+use crate::arq::{AckReceiver, ArqSender, SentPacket};
+use crate::carrier::PacketCarrier;
+use crate::cc::EdtPacer;
+use crate::config::{AdtpMode, CcAlgo, FecCodec, FecPolicy};
+use crate::crypto::{BASE_HDR_LEN, DirectionKeys, PacketReplayWindow};
+use crate::error::AdtpError;
+use crate::mux::{AdtpStream, StreamMuxer};
+use crate::optimizer::PathProfileCache;
+use crate::wire::{
+    Capabilities, FLAG_ACK_ELICITING, FLAG_SPIN, Frame, encode_pmtud_ping_padding,
+    seal_short_packet_into,
+};
+
+use super::controller::{ModeController, RxSampler};
+use super::types::{ConnCommand, ConnectionStats, MTU_BLACKHOLE_LOSSES, is_msg_too_big};
+
+pub(super) struct ConnInitParams {
+    pub(super) cid: u32,
+    pub(super) is_client: bool,
+    pub(super) mode: AdtpMode,
+    pub(super) dial: i8,
+    pub(super) peer_addr: SocketAddr,
+    pub(super) carrier: Arc<dyn PacketCarrier>,
+    pub(super) tx_keys: DirectionKeys,
+    pub(super) rx_keys: DirectionKeys,
+    pub(super) fec_cfg: crate::config::FecConfig,
+    pub(super) startup: crate::config::Startup,
+    pub(super) startup_overrides: crate::config::StartupOverrides,
+    pub(super) cc_cfg: crate::config::CongestionConfig,
+    pub(super) mtu_cfg: crate::config::MtuConfig,
+    pub(super) perf: crate::config::AdtpPerf,
+    pub(super) peer_caps: Capabilities,
+    pub(super) keepalive: Duration,
+    pub(super) idle_timeout: Duration,
+    pub(super) initial_frames_in: Vec<Frame>,
+    pub(super) stats: Arc<RwLock<ConnectionStats>>,
+    pub(super) accept_stream_tx: mpsc::UnboundedSender<AdtpStream>,
+    pub(super) datagram_tx: mpsc::Sender<Bytes>,
+    /// `max_streams` this endpoint advertised in its own capabilities.
+    pub(super) local_max_streams: u64,
+    pub(super) on_close: Option<Box<dyn FnOnce(u32) + Send>>,
+    pub(super) path_cache: Option<Arc<PathProfileCache>>,
+}
+
+pub(super) struct ConnDriver {
+    pub(super) cid: u32,
+    pub(super) mode: AdtpMode,
+    pub(super) peer_addr: SocketAddr,
+    pub(super) carrier: Arc<dyn PacketCarrier>,
+    pub(super) tx_keys: DirectionKeys,
+    pub(super) rx_keys: DirectionKeys,
+    pub(super) mux: StreamMuxer,
+    pub(super) tx_notify: Arc<Notify>,
+    pub(super) arq: ArqSender,
+    pub(super) ack_rx: AckReceiver,
+    pub(super) replay_win: PacketReplayWindow,
+    pub(super) pacer: EdtPacer,
+    pub(super) pacer_deadline: Option<Instant>,
+    pub(super) ctrl: ModeController,
+    pub(super) ctrl_queue: VecDeque<Frame>,
+    pub(super) retransmit_queue: VecDeque<Frame>,
+    pub(super) pending_repairs: VecDeque<crate::fec::FecRepairOutput>,
+    pub(super) datagram_queue: VecDeque<Bytes>,
+    pub(super) stats: Arc<RwLock<ConnectionStats>>,
+    pub(super) keepalive: Duration,
+    pub(super) idle_timeout: Duration,
+    pub(super) current_mtu: u16,
+    pub(super) max_mtu: u16,
+    /// Base MTU the connection started with; PMTUD falls back to it on a suspected blackhole.
+    pub(super) initial_mtu: u16,
+    pub(super) mtu_blackhole_losses: u32,
+    pub(super) last_pmtud_probe: Instant,
+    pub(super) pmtud_probe_pn: Option<(u64, u16)>,
+    pub(super) last_activity: Instant,
+    pub(super) last_send: Instant,
+    pub(super) largest_rx_pn: u64,
+    pub(super) spin_bit: bool,
+    pub(super) peer_spin: bool,
+    pub(super) closed: bool,
+    pub(super) datagram_tx: mpsc::Sender<Bytes>,
+    pub(super) on_close: Option<Box<dyn FnOnce(u32) + Send>>,
+    pub(super) path_cache: Option<Arc<PathProfileCache>>,
+    pub(super) path_cache_hit: bool,
+    pub(super) retx_generation: Option<u64>,
+    pub(super) rx_sampler: Option<RxSampler>,
+    /// Active Warm-Start Resume lease (`Arc::strong_count == 2` while resuming); released
+    /// immediately once `!cc.is_resuming()` so concurrent pool connections can Warm-Start.
+    pub(super) retx_peak: Option<Arc<crate::cc::RetxPath>>,
+    /// ABA-safe identity token for the resumed peak (does NOT bump `strong_count`); kept
+    /// alive after `retx_peak` release so `PeakProbe` decline confirmation 2+ RTTs later
+    /// can still downgrade the stale peak in `PathProfileCache`.
+    pub(super) retx_peak_weak: Option<Weak<crate::cc::RetxPath>>,
+    pub(super) retx_resumed_rate: u64,
+    pub(super) retx_resumed_reverse: bool,
+    pub(super) retx_rtt_window_start: Instant,
+    pub(super) retx_rtt_count: u64,
+    pub(super) last_retx_save_rtt: u64,
+    pub(super) peer_ip_migrated: bool,
+    pub(super) last_cache_save_rtt: u64,
+    pub(super) last_saved_samples_rtts: u64,
+    // Local telemetry counters flushed in batches inside `sync_stats()` to avoid
+    // per-packet `RwLock::write()` contention on the TX/RX hot path.
+    pub(super) packets_sent: u64,
+    pub(super) packets_recv: u64,
+    pub(super) fec_recovered: u64,
+    pub(super) retransmissions: u64,
+    pub(super) fec_frames_rejected: u64,
+    pub(super) last_stats_sync: Instant,
+    pub(super) stats_dirty: bool,
+    // Reusable scratch buffers eliminating per-packet heap allocations on TX.
+    pub(super) tx_plain_buf: Vec<u8>,
+    pub(super) tx_wire_buf: Vec<u8>,
+    pub(super) tx_tmp_buf: Vec<u8>,
+    pub(super) batch: Vec<SentPacket>,
+    pub(super) batch_wire: Vec<u8>,
+    pub(super) batch_enabled: bool,
+}
+
+impl ConnDriver {
+    pub(super) fn new(p: ConnInitParams) -> Self {
+        let now = Instant::now();
+        let assumed_link_mtu = if p.mtu_cfg.max <= 1500 {
+            1500
+        } else {
+            usize::from(p.mtu_cfg.max) + 64
+        };
+        let carrier_max_mtu = (p
+            .carrier
+            .max_inner_payload(assumed_link_mtu, p.peer_addr.is_ipv6())
+            .clamp(1200, u16::MAX as usize)) as u16;
+        let effective_max_mtu = p.mtu_cfg.max.min(carrier_max_mtu);
+        let effective_initial_mtu = p.mtu_cfg.initial.min(effective_max_mtu);
+        let max_payload = usize::from(effective_initial_mtu)
+            .saturating_sub(BASE_HDR_LEN + p.tx_keys.suite.tag_len());
+        let mut ctrl = match p.mode {
+            AdtpMode::Fec => ModeController::new_fec(
+                p.dial,
+                max_payload,
+                p.fec_cfg.codec,
+                p.fec_cfg.policy,
+                p.fec_cfg.max_window.min(p.perf.fec_max_window),
+                p.fec_cfg.fixed_redundancy_bps,
+                p.fec_cfg.fixed_k,
+                p.fec_cfg.fixed_m,
+                p.perf.gf256_fec,
+                p.perf.replay_window_packets,
+                now,
+            ),
+            AdtpMode::Retransmit => ModeController::new_retransmit(
+                p.cc_cfg.algo,
+                p.cc_cfg.up_bps,
+                p.cc_cfg.guard_delay_ms,
+                p.cc_cfg.ml_startup,
+            ),
+        };
+        // Set the local policy before either controller consumes path history.
+        match &mut ctrl {
+            ModeController::Fec { optimizer, .. } => {
+                optimizer.configure_startup(p.startup, p.startup_overrides);
+            }
+            ModeController::Retransmit { cc, .. } => {
+                cc.configure_startup(p.startup, p.startup_overrides);
+            }
+        }
+        // Each mode uses its own history within the shared cache capacity.
+        let mut path_cache_hit = false;
+        let mut retx_generation = None;
+        let mut retx_peak = None;
+        let mut retx_peak_weak = None;
+        let mut retx_resumed_rate = 0u64;
+        let mut retx_resumed_reverse = false;
+        if let ModeController::Retransmit {
+            cc,
+            cc_algo: CcAlgo::Bbr3,
+        } = &mut ctrl
+            && p.cc_cfg.warm_start
+            && let Some(cache) = &p.path_cache
+            && cache.capacity() > 0
+        {
+            let generation = calibox_transport::net::network_generation();
+            retx_generation = Some(generation);
+            if let Some(path) = cache.borrow_retx(p.peer_addr.ip(), generation)
+                && (!path.reverse || p.cc_cfg.rx_warm_start)
+                && cc.resume(*path)
+            {
+                path_cache_hit = true;
+                retx_peak_weak = Some(Arc::downgrade(&path));
+                retx_resumed_rate = path.rate;
+                retx_resumed_reverse = path.reverse;
+                retx_peak = Some(path);
+            }
+        }
+        if let ModeController::Fec {
+            ref mut optimizer,
+            ref mut fec_enc,
+            fec_codec,
+            fec_policy,
+            fec_max_window,
+            ref mut last_redundancy_bps,
+            ..
+        } = ctrl
+            && let Some(ref cache) = p.path_cache
+            && cache.resume_fec(p.peer_addr.ip(), optimizer)
+        {
+            path_cache_hit = true;
+            if fec_policy == FecPolicy::Auto && optimizer.y() > 0.0 {
+                let target_bps = (optimizer.y() * 10_000.0).round().clamp(0.0, 6500.0) as u16;
+                if target_bps > 0 {
+                    *last_redundancy_bps = target_bps;
+                    let epoch = fec_enc.epoch();
+                    fec_enc.reconfigure(epoch, fec_codec, fec_max_window, target_bps);
+                }
+            }
+        }
+        let fec_grace = match p.mode {
+            AdtpMode::Fec => Duration::ZERO, // Starts 0 on clean link; raised dynamically when y > 0
+            AdtpMode::Retransmit => Duration::ZERO,
+        };
+        let tx_notify = Arc::new(Notify::new());
+        let mut mux = StreamMuxer::new(
+            p.is_client,
+            p.perf.conn_window as u64,
+            p.peer_caps.max_data,
+            p.perf.stream_window as u64,
+            p.peer_caps.max_stream_data,
+            Arc::clone(&tx_notify),
+            p.accept_stream_tx,
+        );
+        mux.set_stream_limits(p.local_max_streams, p.peer_caps.max_streams);
+        let mut drv = Self {
+            cid: p.cid,
+            mode: p.mode,
+            peer_addr: p.peer_addr,
+            batch_enabled: p.carrier.supports_segments(),
+            carrier: p.carrier,
+            tx_keys: p.tx_keys,
+            rx_keys: p.rx_keys,
+            mux,
+            tx_notify,
+            arq: ArqSender::new(fec_grace),
+            ack_rx: AckReceiver::new(p.perf.replay_window_packets),
+            replay_win: PacketReplayWindow::new(p.perf.replay_window_packets),
+            pacer: EdtPacer::new(24 * 1024),
+            pacer_deadline: None,
+            ctrl,
+            ctrl_queue: VecDeque::new(),
+            retransmit_queue: VecDeque::new(),
+            pending_repairs: VecDeque::new(),
+            datagram_queue: VecDeque::new(),
+            stats: p.stats,
+            keepalive: p.keepalive,
+            idle_timeout: p.idle_timeout,
+            current_mtu: effective_initial_mtu,
+            max_mtu: effective_max_mtu,
+            initial_mtu: effective_initial_mtu,
+            mtu_blackhole_losses: 0,
+            last_pmtud_probe: now,
+            pmtud_probe_pn: None,
+            last_activity: now,
+            last_send: now,
+            largest_rx_pn: 0,
+            spin_bit: false,
+            peer_spin: false,
+            closed: false,
+            datagram_tx: p.datagram_tx,
+            on_close: p.on_close,
+            path_cache: p.path_cache,
+            path_cache_hit,
+            retx_generation,
+            rx_sampler: (retx_generation.is_some() && p.cc_cfg.rx_warm_start)
+                .then(RxSampler::default),
+            retx_peak,
+            retx_peak_weak,
+            retx_resumed_rate,
+            retx_resumed_reverse,
+            retx_rtt_window_start: now,
+            retx_rtt_count: 0,
+            last_retx_save_rtt: 0,
+            peer_ip_migrated: false,
+            last_cache_save_rtt: 0,
+            last_saved_samples_rtts: 0,
+            packets_sent: 0,
+            packets_recv: 0,
+            fec_recovered: 0,
+            retransmissions: 0,
+            fec_frames_rejected: 0,
+            last_stats_sync: now,
+            stats_dirty: false,
+            tx_plain_buf: Vec::with_capacity(usize::from(p.mtu_cfg.max).max(1500)),
+            tx_wire_buf: Vec::with_capacity(usize::from(p.mtu_cfg.max).max(1500) + 32),
+            tx_tmp_buf: Vec::with_capacity(256),
+            batch: Vec::new(),
+            batch_wire: Vec::new(),
+        };
+        for f in p.initial_frames_in {
+            drv.handle_frame(f, now);
+        }
+        drv.sync_stats();
+        drv
+    }
+
+    pub(super) fn max_frame_budget(&self) -> usize {
+        usize::from(self.current_mtu)
+            .saturating_sub(BASE_HDR_LEN + self.tx_keys.suite.tag_len())
+            .max(256)
+    }
+
+    /// Persist the current learned path profile to `path_cache` for `ip` if valid.
+    pub(super) fn save_path_profile(&mut self, ip: std::net::IpAddr) {
+        if let ModeController::Fec { ref optimizer, .. } = self.ctrl
+            && let Some(ref cache) = self.path_cache
+        {
+            cache.save_fec_with_delta(ip, optimizer, &mut self.last_saved_samples_rtts);
+        } else if let ModeController::Retransmit { cc, .. } = &self.ctrl
+            && let Some(generation) = self.retx_generation
+            && let Some(cache) = &self.path_cache
+            && let Some(path) = cc
+                .learned_path()
+                .or_else(|| self.rx_sampler.as_ref()?.hint(&self.arq.rtt))
+            && generation == calibox_transport::net::network_generation()
+        {
+            let confirmed = if cc.confirmed_decline() {
+                self.retx_peak_weak.as_ref()
+            } else {
+                None
+            };
+            cache.put_retx(ip, generation, path, confirmed);
+        }
+    }
+
+    /// Update `peer_addr` on active/passive migration, guarding `PathProfileCache` against
+    /// poisoning the new IP with metrics learned on the old IP.
+    pub(super) fn update_peer_addr(&mut self, new_peer: SocketAddr) {
+        let old_ip = self.peer_addr.ip();
+        if new_peer.ip() != old_ip {
+            if !self.peer_ip_migrated {
+                self.save_path_profile(old_ip);
+            }
+            self.peer_ip_migrated = true;
+            self.retx_peak = None;
+            self.retx_peak_weak = None;
+            self.rx_sampler = None;
+            if let ModeController::Retransmit { cc, .. } = &mut self.ctrl {
+                cc.cancel_resume();
+                cc.set_ml_startup(false);
+            }
+            // The MTU discovered on the old path says nothing about the new one.
+            self.fallback_to_initial_mtu(Instant::now());
+        }
+        self.peer_addr = new_peer;
+    }
+
+    /// Drop back to the base MTU and restart discovery (path MTU shrank or path changed).
+    pub(super) fn fallback_to_initial_mtu(&mut self, now: Instant) {
+        self.mtu_blackhole_losses = 0;
+        self.pmtud_probe_pn = None;
+        self.last_pmtud_probe = now;
+        if self.current_mtu > self.initial_mtu {
+            tracing::debug!(
+                cid = self.cid,
+                from = self.current_mtu,
+                to = self.initial_mtu,
+                "adtp path MTU fallback"
+            );
+            self.current_mtu = self.initial_mtu;
+        }
+    }
+
+    /// Track losses of packets larger than the base MTU. A run of them with no such packet
+    /// getting through means the larger MTU stopped working (PMTU blackhole).
+    pub(super) fn note_large_packet_loss(&mut self, wire_bytes: usize, now: Instant) {
+        if self.current_mtu <= self.initial_mtu || wire_bytes <= usize::from(self.initial_mtu) {
+            return;
+        }
+        self.mtu_blackhole_losses += 1;
+        if self.mtu_blackhole_losses >= MTU_BLACKHOLE_LOSSES {
+            self.fallback_to_initial_mtu(now);
+        }
+    }
+
+    /// React to a failed carrier send. `EMSGSIZE` means the local path cannot carry the
+    /// current packet size at all, so shrink immediately instead of waiting for loss.
+    pub(super) fn on_send_error(&mut self, e: &std::io::Error, now: Instant) {
+        if is_msg_too_big(e) {
+            self.fallback_to_initial_mtu(now);
+        }
+        tracing::debug!(cid = self.cid, error = %e, "adtp carrier send failed");
+    }
+
+    /// Put frames taken out of the queues / mux back after their packet could not be sealed
+    /// or handed to the carrier. Stream offsets already advanced, so reliable frames go to
+    /// the front of the retransmit queue (they carry explicit offsets); datagrams go back to
+    /// their queue; ACK / PING / PADDING are regenerated on demand and can be dropped.
+    pub(super) fn requeue_unsent(&mut self, frames: Vec<Frame>) {
+        for f in frames.into_iter().rev() {
+            match f {
+                Frame::Datagram { data } => self.datagram_queue.push_front(data),
+                Frame::Padding
+                | Frame::Ping
+                | Frame::RetxAck { .. }
+                | Frame::FecAck { .. }
+                | Frame::FecRepair { .. } => {}
+                other => self.retransmit_queue.push_front(other),
+            }
+        }
+    }
+
+    pub(super) async fn run(
+        mut self,
+        mut inbound_rx: mpsc::UnboundedReceiver<(SocketAddr, Bytes)>,
+        mut cmd_rx: mpsc::UnboundedReceiver<ConnCommand>,
+    ) {
+        let mut tick = tokio::time::interval(Duration::from_millis(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut cmd_closed = false;
+
+        loop {
+            if self.closed {
+                self.flush_ctrl_only().await;
+                break;
+            }
+            // Flush outbound packets whenever possible
+            self.flush_tx().await;
+
+            tokio::select! {
+                biased;
+                maybe_pkt = inbound_rx.recv() => {
+                    match maybe_pkt {
+                        Some((src, pkt)) => {
+                            self.on_raw_packet(src, &pkt).await;
+                            while let Ok((src2, pkt2)) = inbound_rx.try_recv() {
+                                self.on_raw_packet(src2, &pkt2).await;
+                                if self.closed { break; }
+                            }
+                            self.sync_stats_throttled(Instant::now());
+                        }
+                        None => break,
+                    }
+                }
+                maybe_cmd = cmd_rx.recv(), if !cmd_closed => {
+                    match maybe_cmd {
+                        Some(cmd) => self.handle_command(cmd),
+                        None => cmd_closed = true,
+                    }
+                }
+                _ = self.tx_notify.notified() => {}
+                _ = async {
+                    if let Some(dl) = self.pacer_deadline {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await;
+                    }
+                }, if self.pacer_deadline.is_some() => {
+                    self.pacer_deadline = None;
+                }
+                _ = tick.tick() => {
+                    self.on_timer().await;
+                }
+            }
+        }
+
+        // Persist learned per-IP path profile on connection close for future warm-starts,
+        // unless the peer IP migrated mid-connection (avoiding cross-IP cache poisoning).
+        if !self.peer_ip_migrated {
+            self.save_path_profile(self.peer_addr.ip());
+        }
+
+        self.sync_stats();
+        self.mux.close_all();
+        if let Some(cb) = self.on_close.take() {
+            cb(self.cid);
+        }
+    }
+
+    fn handle_command(&mut self, cmd: ConnCommand) {
+        match cmd {
+            ConnCommand::OpenStream { reply } => {
+                if self.mux.local_stream_limit_reached() {
+                    let _ = reply.send(Err(AdtpError::StreamLimit));
+                    return;
+                }
+                let s = self.mux.open_stream();
+                self.stats.write().unwrap().active_streams = self.mux.active_stream_count();
+                let _ = reply.send(Ok(s));
+            }
+            ConnCommand::SendDatagram(data) => {
+                self.datagram_queue.push_back(data);
+            }
+            ConnCommand::SetDial(dial) => {
+                if let ModeController::Fec {
+                    optimizer,
+                    dial_seq,
+                    ..
+                } = &mut self.ctrl
+                {
+                    optimizer.set_dial(dial);
+                    *dial_seq = dial_seq.wrapping_add(1).max(1);
+                    self.ctrl_queue.push_back(Frame::DialUpdate {
+                        seq: *dial_seq,
+                        dial,
+                    });
+                    self.sync_stats();
+                }
+            }
+            ConnCommand::MigratePeer(new_peer) => {
+                self.update_peer_addr(new_peer);
+                let mut token = [0u8; 8];
+                rand::thread_rng().fill_bytes(&mut token);
+                self.ctrl_queue.push_back(Frame::PathChallenge { data: token });
+                self.sync_stats();
+            }
+            ConnCommand::Close { code, reason } => {
+                self.ctrl_queue.push_back(Frame::Close {
+                    error_code: code,
+                    reason,
+                });
+                self.closed = true;
+            }
+        }
+    }
+
+    async fn on_timer(&mut self) {
+        let now = Instant::now();
+        if now.saturating_duration_since(self.last_activity) >= self.idle_timeout {
+            self.closed = true;
+            return;
+        }
+        // TLP / PTO tail-loss check
+        if let Some(probes) = self.arq.check_tlp_timeout(now) {
+            if let ModeController::Retransmit { cc, .. } = &mut self.ctrl {
+                cc.cancel_resume();
+                self.retx_peak = None;
+            }
+            for pkt in probes {
+                if !pkt.is_pmtud_probe {
+                    self.note_large_packet_loss(pkt.bytes, now);
+                }
+                for f in pkt.frames {
+                    if !matches!(
+                        f,
+                        Frame::Datagram { .. }
+                            | Frame::Padding
+                            | Frame::Ping
+                            | Frame::RetxAck { .. }
+                            | Frame::FecAck { .. }
+                            | Frame::FecRepair { .. }
+                    ) {
+                        self.retransmit_queue.push_back(f);
+                        self.retransmissions += 1;
+                    }
+                }
+            }
+        }
+        // Delayed ACK flush
+        if self.ack_rx.has_pending_ack()
+            && let Some(ack) = self.build_ack_frame(now)
+        {
+            self.ctrl_queue.push_back(ack);
+        }
+        // Keepalive PING
+        if now.saturating_duration_since(self.last_send) >= self.keepalive {
+            self.ctrl_queue.push_back(Frame::Ping);
+        }
+        // DPLPMTUD via PING + PADDING (every 10s if current_mtu < max_mtu).
+        // Expire unacknowledged tail PMTUD probes after 5s so lost tail probes reaped by TLP
+        // never block future MTU discovery.
+        if self.pmtud_probe_pn.is_some()
+            && now.saturating_duration_since(self.last_pmtud_probe) >= Duration::from_secs(5)
+        {
+            self.pmtud_probe_pn = None;
+        }
+        if self.current_mtu < self.max_mtu
+            && self.pmtud_probe_pn.is_none()
+            && now.saturating_duration_since(self.last_pmtud_probe) >= Duration::from_secs(10)
+        {
+            self.last_pmtud_probe = now;
+            let probe_mtu = (self.current_mtu + 40).min(self.max_mtu);
+            let target_payload =
+                usize::from(probe_mtu).saturating_sub(BASE_HDR_LEN + self.tx_keys.suite.tag_len());
+            let probe_plain = encode_pmtud_ping_padding(target_payload);
+            let pn = self.arq.alloc_pn();
+            let flags = FLAG_ACK_ELICITING | if self.spin_bit { FLAG_SPIN } else { 0 };
+            if seal_short_packet_into(
+                &self.tx_keys,
+                self.cid,
+                pn,
+                flags,
+                &probe_plain,
+                &mut self.tx_wire_buf,
+            )
+            .is_ok()
+            {
+                let wire_len = self.tx_wire_buf.len();
+                match self.carrier.send_inner(self.peer_addr, &self.tx_wire_buf).await {
+                    Ok(()) => {
+                        self.arq.on_packet_sent(SentPacket {
+                            pn,
+                            sent_at: now,
+                            bytes: wire_len,
+                            ack_eliciting: true,
+                            is_pmtud_probe: true,
+                            is_fec_repair: false,
+                            frames: vec![Frame::Ping],
+                        });
+                        self.pmtud_probe_pn = Some((pn, probe_mtu));
+                        self.last_send = now;
+                        self.packets_sent += 1;
+                    }
+                    Err(e) => {
+                        // Nothing left the host: do not track the probe or refresh
+                        // `last_send`. `EMSGSIZE` is a definite local answer that this
+                        // size cannot be sent, so stop probing above the current MTU.
+                        if is_msg_too_big(&e) {
+                            self.max_mtu = self.current_mtu;
+                        }
+                        tracing::debug!(cid = self.cid, error = %e, "adtp PMTUD probe send failed");
+                    }
+                }
+            }
+        }
+        self.mux.gc_closed_streams();
+        let budget = self.max_frame_budget();
+        let cwnd = self.ctrl.cwnd_bytes().max((budget * 4) as u64);
+        if self.arq.bytes_in_flight < cwnd / 2
+            && self.pending_repairs.is_empty()
+            && self.retransmit_queue.is_empty()
+            && self.datagram_queue.is_empty()
+            && !self.mux.has_sendable_data()
+            && self.pacer_deadline.is_none()
+            && now.saturating_duration_since(self.last_send) >= Duration::from_millis(2)
+        {
+            self.arq.mark_app_limited();
+        }
+        self.sync_stats();
+    }
+
+    pub(super) fn build_ack_frame(&mut self, now: Instant) -> Option<Frame> {
+        match &mut self.ctrl {
+            ModeController::Retransmit { .. } => self.ack_rx.build_retx_ack(now),
+            ModeController::Fec {
+                fec_dec,
+                last_unrec_count,
+                ..
+            } => {
+                let (d_avg, d_p95) = self.arq.rtt.measured_avg_p95_us();
+                let (_, _, unrec) = fec_dec.stats();
+                let deficit = unrec.saturating_sub(*last_unrec_count).min(u16::MAX as u64) as u16;
+                *last_unrec_count = unrec;
+                self.ack_rx.build_fec_ack(d_avg, d_p95, deficit, now)
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn sync_stats_throttled(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.last_stats_sync) >= Duration::from_millis(2) {
+            self.sync_stats();
+        } else {
+            self.stats_dirty = true;
+        }
+    }
+
+    pub(super) fn sync_stats(&mut self) {
+        self.last_stats_sync = Instant::now();
+        self.stats_dirty = false;
+        let mut st = self.stats.write().unwrap();
+        st.srtt_us = self.arq.rtt.srtt_us;
+        st.min_rtt_us = self.arq.rtt.min_rtt_us;
+        let (d_avg, d_p95) = self.arq.rtt.window_avg_p95_us();
+        st.d_avg_us = d_avg;
+        st.d_p95_us = d_p95;
+        st.current_mtu = self.current_mtu;
+        st.cwnd_bytes = self.ctrl.cwnd_bytes();
+        st.pacing_rate_bps = self.ctrl.pacing_rate_bps();
+        st.packets_sent = self.packets_sent;
+        st.packets_recv = self.packets_recv;
+        st.fec_recovered = self.fec_recovered;
+        st.fec_recovered_peer = self.arq.total_fec_recovered;
+        st.retransmissions = self.retransmissions;
+        st.fec_frames_rejected = self.fec_frames_rejected;
+        st.path_cache_hit = self.path_cache_hit;
+        if self.retx_resumed_rate > 0 {
+            st.warm_start_peak_bps = self.retx_resumed_rate;
+            st.rx_warm_started = self.retx_resumed_reverse;
+        }
+        st.active_streams = self.mux.active_stream_count();
+        st.peer_addr = self.peer_addr;
+        match &self.ctrl {
+            ModeController::Fec {
+                optimizer,
+                fec_codec,
+                last_redundancy_bps,
+                ..
+            } => {
+                let d = optimizer.decision();
+                st.dial = optimizer.dial();
+                st.fec_allocated = true;
+                st.fec_codec = *fec_codec;
+                st.fec_redundancy_bps = *last_redundancy_bps;
+                if optimizer.resumed_full_rate {
+                    st.startup_profile = "fec-full";
+                }
+                st.optimizer_x = d.x;
+                st.optimizer_y = d.y;
+                st.optimizer_utility = d.utility;
+                st.cc_algo = None;
+            }
+            ModeController::Retransmit { cc_algo, cc } => {
+                st.startup_profile = cc.startup_profile();
+                st.fec_allocated = false;
+                st.fec_codec = FecCodec::None;
+                st.fec_redundancy_bps = 0;
+                st.optimizer_x = 0.0;
+                st.optimizer_y = 0.0;
+                st.optimizer_utility = 0.0;
+                st.cc_algo = Some(*cc_algo);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::carrier::CarrierFuture;
+    use crate::cc::{INITIAL_CWND_BYTES, RetxPath};
+    use crate::config::{AdtpPerf, CongestionConfig, FecConfig, MtuConfig, Startup, StartupOverrides};
+    use crate::engine::types::client_capabilities;
+    use crate::config::ClientConfig;
+
+    struct DummyCarrier;
+
+    impl PacketCarrier for DummyCarrier {
+        fn max_inner_payload(&self, link_mtu: usize, _is_ipv6: bool) -> usize {
+            link_mtu.saturating_sub(28)
+        }
+        fn local_addr(&self) -> std::io::Result<SocketAddr> {
+            Ok("127.0.0.1:40000".parse().unwrap())
+        }
+        fn send_inner<'a>(&'a self, _dst: SocketAddr, _packet: &'a [u8]) -> CarrierFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn recv_inner<'a>(&'a self, _buf: &'a mut [u8]) -> CarrierFuture<'a, (usize, SocketAddr)> {
+            Box::pin(async {
+                std::future::pending::<std::io::Result<(usize, SocketAddr)>>().await
+            })
+        }
+    }
+
+    fn make_retx_driver(
+        peer: SocketAddr,
+        cache: Arc<PathProfileCache>,
+    ) -> (
+        ConnDriver,
+        mpsc::UnboundedReceiver<AdtpStream>,
+        mpsc::Receiver<Bytes>,
+    ) {
+        let (accept_stream_tx, accept_stream_rx) = mpsc::unbounded_channel();
+        let (datagram_tx, datagram_rx) = mpsc::channel(16);
+        let stats = Arc::new(RwLock::new(ConnectionStats::default()));
+        let mut cfg = ClientConfig::default();
+        cfg.mode = AdtpMode::Retransmit;
+        let drv = ConnDriver::new(ConnInitParams {
+            cid: 3,
+            is_client: true,
+            mode: AdtpMode::Retransmit,
+            dial: 0,
+            peer_addr: peer,
+            carrier: Arc::new(DummyCarrier),
+            tx_keys: DirectionKeys::none(),
+            rx_keys: DirectionKeys::none(),
+            fec_cfg: FecConfig::default(),
+            startup: Startup::Normal,
+            startup_overrides: StartupOverrides::default(),
+            cc_cfg: CongestionConfig::default(),
+            mtu_cfg: MtuConfig::default(),
+            perf: AdtpPerf::default(),
+            peer_caps: client_capabilities(&cfg),
+            keepalive: Duration::from_secs(15),
+            idle_timeout: Duration::from_secs(120),
+            initial_frames_in: Vec::new(),
+            stats,
+            accept_stream_tx,
+            datagram_tx,
+            local_max_streams: 64,
+            on_close: None,
+            path_cache: Some(cache),
+        });
+        (drv, accept_stream_rx, datagram_rx)
+    }
+
+    #[test]
+    fn retx_lease_releases_after_resume_while_peak_probe_still_downgrades_via_weak() {
+        let peer: SocketAddr = "198.51.100.20:443".parse().unwrap();
+        let ip = peer.ip();
+        let generation = calibox_transport::net::network_generation();
+        let cache = Arc::new(PathProfileCache::default());
+        let start = Instant::now();
+        cache.put_retx(
+            ip,
+            generation,
+            RetxPath {
+                reverse: false,
+                rate: 12_000_000,
+                rtt_us: 100_000,
+                observed: start,
+            },
+            None,
+        );
+
+        let (mut drv, _s_rx, _d_rx) = make_retx_driver(peer, Arc::clone(&cache));
+        assert!(drv.retx_peak.is_some());
+        assert!(drv.retx_peak_weak.is_some());
+        // While resuming, concurrent borrow is blocked.
+        assert!(cache.borrow_retx(ip, generation).is_none());
+
+        // Mark tx_started on rx_sampler and send enough bytes at peak rate so PeakProbe marks attempted.
+        if let Some(rx) = &mut drv.rx_sampler {
+            rx.tx_started = true;
+        }
+        let ModeController::Retransmit { cc, .. } = &mut drv.ctrl else {
+            panic!("expected retransmit controller");
+        };
+        cc.on_packet_sent(INITIAL_CWND_BYTES, start);
+        for ms in 1..=10 {
+            cc.on_packet_sent(12_000, start + Duration::from_millis(ms));
+        }
+
+        // Send a packet and ACK it with 125ms RTT (high queueing delay = 25ms) so Resume cancels immediately!
+        // First register a baseline RTT packet in ARQ so min_rtt = 100ms, then a queued packet with RTT = 135ms.
+        let p0 = drv.arq.alloc_pn();
+        drv.arq.on_packet_sent(SentPacket {
+            pn: p0,
+            sent_at: start,
+            bytes: 400_000,
+            ack_eliciting: true,
+            is_pmtud_probe: false,
+            is_fec_repair: false,
+            frames: Vec::new(),
+        });
+        // Establish 100ms min_rtt and trigger Resume revert via loss (or delay).
+        // Deliver RTT 1 at t = start + 100ms with 100ms min_rtt, then RTT 2 at start + 235ms (35ms queue).
+        drv.arq.rtt.update(100_000, 0);
+        // Packet 1 sent at start + 5ms, ACKed at start + 140ms -> RTT = 135ms, min_rtt = 100ms, queue = 35ms!
+        let p1 = drv.arq.alloc_pn();
+        drv.arq.on_packet_sent(SentPacket {
+            pn: p1,
+            sent_at: start + Duration::from_millis(5),
+            bytes: 400_000,
+            ack_eliciting: true,
+            is_pmtud_probe: false,
+            is_fec_repair: false,
+            frames: Vec::new(),
+        });
+        drv.on_ack(p1, 0, &[(p1, 1)], &[], 0, 0, 0, start + Duration::from_millis(140));
+
+        // 1) Resume finished (reverted by 35ms queue): retx_peak Arc lease MUST be released NOW!
+        assert!(drv.retx_peak.is_none(), "retx_peak lease must be released when Resume ends");
+        assert!(drv.retx_peak_weak.is_some(), "retx_peak_weak identity token must stay alive");
+        // Concurrent pool connection can IMMEDIATELY borrow_retx!
+        let concurrent_lease = cache
+            .borrow_retx(ip, generation)
+            .expect("concurrent borrow_retx must succeed once Resume completes");
+        assert_eq!(concurrent_lease.rate, 12_000_000);
+        drop(concurrent_lease);
+
+        // sync_stats still reports the warm-start peak after lease release.
+        drv.sync_stats();
+        assert_eq!(drv.stats.read().unwrap().warm_start_peak_bps, 12_000_000);
+
+        // 2) 2+ RTTs AFTER lease release: second bulk pressured window confirms decline via PeakProbe
+        //    and downgrades the cached peak using `retx_peak_weak`!
+        let p2 = drv.arq.alloc_pn();
+        drv.arq.on_packet_sent(SentPacket {
+            pn: p2,
+            sent_at: start + Duration::from_millis(140),
+            bytes: 400_000,
+            ack_eliciting: true,
+            is_pmtud_probe: false,
+            is_fec_repair: false,
+            frames: Vec::new(),
+        });
+        drv.on_ack(p2, 0, &[(p2, 1)], &[], 0, 0, 0, start + Duration::from_millis(275));
+
+        let downgraded = cache.borrow_retx(ip, generation).unwrap();
+        assert!(
+            downgraded.rate < 6_000_000,
+            "PeakProbe decline confirmation after lease release must downgrade cache via retx_peak_weak, got {}",
+            downgraded.rate
+        );
+    }
+
+    #[test]
+    fn retx_16_rtt_periodic_save_publishes_learned_path_before_close() {
+        let peer: SocketAddr = "198.51.100.30:443".parse().unwrap();
+        let ip = peer.ip();
+        let generation = calibox_transport::net::network_generation();
+        let cache = Arc::new(PathProfileCache::default());
+        let (mut drv, _s_rx, _d_rx) = make_retx_driver(peer, Arc::clone(&cache));
+        if let Some(rx) = &mut drv.rx_sampler {
+            rx.tx_started = true;
+        }
+
+        let start = Instant::now();
+        drv.retx_rtt_window_start = start;
+        if let ModeController::Retransmit { cc, .. } = &mut drv.ctrl {
+            cc.on_packet_sent(INITIAL_CWND_BYTES, start);
+        }
+
+        // Simulate 17 clean 50ms bulk RTTs without closing the connection.
+        for round in 1..=17u64 {
+            let sent_at = start + Duration::from_millis((round - 1) * 50);
+            let ack_at = start + Duration::from_millis(round * 50);
+            let pn = drv.arq.alloc_pn();
+            drv.arq.on_packet_sent(SentPacket {
+                pn,
+                sent_at,
+                bytes: 250_000,
+                ack_eliciting: true,
+                is_pmtud_probe: false,
+                is_fec_repair: false,
+                frames: Vec::new(),
+            });
+            drv.on_ack(pn, 0, &[(pn, 1)], &[], 0, 0, 0, ack_at);
+        }
+
+        // Even before connection close, 16-RTT periodic save must have published the learned path!
+        let published = cache
+            .borrow_retx(ip, generation)
+            .expect("16-RTT periodic retx save must publish learned path before close");
+        assert!(!published.reverse);
+        assert!(published.rate >= 4_000_000, "got rate={}", published.rate);
+    }
+}

@@ -16,6 +16,13 @@ pub struct UdpCarrier {
 
 impl UdpCarrier {
     pub async fn bind(addr: SocketAddr) -> io::Result<Self> {
+        Self::bind_with_options(addr, &calibox_transport::net::BindOptions::default()).await
+    }
+
+    pub async fn bind_with_options(
+        addr: SocketAddr,
+        bind: &calibox_transport::net::BindOptions,
+    ) -> io::Result<Self> {
         let domain = if addr.is_ipv6() {
             Domain::IPV6
         } else {
@@ -31,7 +38,10 @@ impl UdpCarrier {
         let _ = sock.set_recv_buffer_size(2 * 1024 * 1024);
 
         #[cfg(unix)]
-        calibox_transport::net::mark(&sock)?;
+        calibox_transport::net::mark_with_bind(&sock, bind)?;
+        if let Some(ref iface) = bind.interface {
+            calibox_transport::net::bind_interface(&sock, iface)?;
+        }
 
         sock.bind(&addr.into())?;
         let std_udp: std::net::UdpSocket = sock.into();
