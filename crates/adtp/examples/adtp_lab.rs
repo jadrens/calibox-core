@@ -84,6 +84,14 @@ struct Link {
     /// Probability that a packet is held back by `reorder_ms` (overtaken by later packets).
     reorder: f64,
     reorder_ms: f64,
+    /// Non-order-preserving clustered jitter: with probability `burst_jitter_prob`, add
+    /// `U[0, burst_jitter_ms]` without clamping to `last_deliver` (naturally reorders).
+    burst_jitter_prob: f64,
+    burst_jitter_ms: f64,
+    /// Token-bucket policer burst size in bytes (`0.0` = disabled). Excess packets drop immediately.
+    policer_burst_bytes: f64,
+    /// When `true`, long handshake packets experience stochastic wire loss too.
+    lossy_handshake: bool,
     /// Total blackout.
     outage: bool,
 }
@@ -100,6 +108,10 @@ impl Link {
             ge_r: 0.0,
             reorder: 0.0,
             reorder_ms: 0.0,
+            burst_jitter_prob: 0.0,
+            burst_jitter_ms: 0.0,
+            policer_burst_bytes: 0.0,
+            lossy_handshake: false,
             outage: false,
         }
     }
@@ -119,6 +131,19 @@ impl Link {
     const fn reorder(mut self, prob: f64, ms: f64) -> Self {
         self.reorder = prob;
         self.reorder_ms = ms;
+        self
+    }
+    const fn burst_jitter(mut self, prob: f64, ms: f64) -> Self {
+        self.burst_jitter_prob = prob;
+        self.burst_jitter_ms = ms;
+        self
+    }
+    const fn policer(mut self, burst_bytes: f64) -> Self {
+        self.policer_burst_bytes = burst_bytes;
+        self
+    }
+    const fn lossy_hs(mut self) -> Self {
+        self.lossy_handshake = true;
         self
     }
     const fn queue(mut self, ms: f64) -> Self {
@@ -215,10 +240,31 @@ struct Counters {
     queue_drops: AtomicU64,
 }
 
+struct SharedQueue {
+    busy_until: Instant,
+    tokens: f64,
+    last_token_at: Instant,
+    tokens_init: bool,
+    bg_drops: u64,
+}
+
+impl SharedQueue {
+    fn new(epoch: Instant) -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self {
+            busy_until: epoch,
+            tokens: 0.0,
+            last_token_at: epoch,
+            tokens_init: false,
+            bg_drops: 0,
+        }))
+    }
+}
+
+type SharedQ = Arc<Mutex<SharedQueue>>;
+
 struct DirState {
     rng: Rng,
     bad: bool,
-    busy_until: Instant,
     last_deliver: Instant,
     seq: u64,
 }
@@ -230,11 +276,13 @@ struct LabCarrier {
     pipe: Arc<Pipe>,
     rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<(Vec<u8>, SocketAddr)>>,
     st: Mutex<DirState>,
+    q: SharedQ,
     cnt: Arc<Counters>,
 }
 
 impl LabCarrier {
     /// Returns `(client, server, uplink counters, downlink counters)`.
+    #[allow(clippy::too_many_arguments)]
     fn pair(
         ca: SocketAddr,
         sa: SocketAddr,
@@ -242,10 +290,12 @@ impl LabCarrier {
         down: Schedule,
         seed: u64,
         epoch: Instant,
+        up_q: SharedQ,
+        down_q: SharedQ,
     ) -> (Arc<Self>, Arc<Self>, Arc<Counters>, Arc<Counters>) {
         let (c2s_tx, c2s_rx) = mpsc::unbounded_channel();
         let (s2c_tx, s2c_rx) = mpsc::unbounded_channel();
-        let mk = |local, sched, tx, rx, seed: u64| {
+        let mk = |local, sched, tx, rx, seed: u64, q: SharedQ| {
             let cnt = Arc::new(Counters::default());
             let c = Arc::new(Self {
                 local,
@@ -256,16 +306,16 @@ impl LabCarrier {
                 st: Mutex::new(DirState {
                     rng: Rng::new(seed),
                     bad: false,
-                    busy_until: epoch,
                     last_deliver: epoch,
                     seq: 0,
                 }),
+                q,
                 cnt: cnt.clone(),
             });
             (c, cnt)
         };
-        let (c, up_cnt) = mk(ca, up, c2s_tx, s2c_rx, seed.wrapping_mul(0x1000_0001).wrapping_add(1));
-        let (s, down_cnt) = mk(sa, down, s2c_tx, c2s_rx, seed.wrapping_mul(0x1000_0001).wrapping_add(2));
+        let (c, up_cnt) = mk(ca, up, c2s_tx, s2c_rx, seed.wrapping_mul(0x1000_0001).wrapping_add(1), up_q);
+        let (s, down_cnt) = mk(sa, down, s2c_tx, c2s_rx, seed.wrapping_mul(0x1000_0001).wrapping_add(2), down_q);
         (c, s, up_cnt, down_cnt)
     }
 }
@@ -294,17 +344,38 @@ impl PacketCarrier for LabCarrier {
             self.cnt.lost.fetch_add(1, Ordering::Relaxed);
             return Box::pin(async { Ok(()) });
         }
-        // Bottleneck: FIFO drop-tail queue drained at `rate_bps`.
+        // Bottleneck: optional token-bucket policer + FIFO drop-tail queue drained at `rate_bps`.
         let byte_rate = l.rate_bps / 8.0;
-        let backlog_s = st.busy_until.saturating_duration_since(now).as_secs_f64();
+        let mut q = self.q.lock().unwrap();
+        if l.policer_burst_bytes > 0.0 {
+            if !q.tokens_init {
+                q.tokens = l.policer_burst_bytes;
+                q.last_token_at = now;
+                q.tokens_init = true;
+            } else {
+                let dt = now.saturating_duration_since(q.last_token_at).as_secs_f64();
+                q.tokens = (q.tokens + dt * byte_rate).min(l.policer_burst_bytes);
+                q.last_token_at = now;
+            }
+            if q.tokens < len as f64 {
+                drop(q);
+                self.cnt.queue_drops.fetch_add(1, Ordering::Relaxed);
+                return Box::pin(async { Ok(()) });
+            }
+            q.tokens -= len as f64;
+        }
+        let backlog_s = q.busy_until.saturating_duration_since(now).as_secs_f64();
         if backlog_s * 1e3 > l.queue_ms {
+            drop(q);
             self.cnt.queue_drops.fetch_add(1, Ordering::Relaxed);
             return Box::pin(async { Ok(()) });
         }
-        let depart = now.max(st.busy_until) + Duration::from_secs_f64(len as f64 / byte_rate);
-        st.busy_until = depart;
+        let depart = now.max(q.busy_until) + Duration::from_secs_f64(len as f64 / byte_rate);
+        q.busy_until = depart;
+        drop(q);
         // Wire loss happens after the bottleneck (a lost packet still consumed link time).
-        if !is_long {
+        let apply_loss = !is_long || l.lossy_handshake;
+        if apply_loss {
             let mut lost = false;
             if l.ge_p > 0.0 {
                 let u = st.rng.next_f64();
@@ -333,6 +404,10 @@ impl PacketCarrier for LabCarrier {
             at = at.max(st.last_deliver); // jitter alone never reorders
         }
         st.last_deliver = st.last_deliver.max(at);
+        if !is_long && l.burst_jitter_prob > 0.0 && st.rng.next_f64() < l.burst_jitter_prob {
+            // Non-order-preserving clustered jitter (naturally causes reordering).
+            at += Duration::from_secs_f64(st.rng.next_f64() * l.burst_jitter_ms / 1e3);
+        }
         if !is_long && l.reorder > 0.0 && st.rng.next_f64() < l.reorder {
             at += Duration::from_secs_f64(l.reorder_ms / 1e3);
         }
@@ -489,14 +564,26 @@ struct Scenario {
     /// End of an outage (s): recovery time is measured from here.
     recover_from: Option<f64>,
     limit_s: f64,
+    /// Number of concurrent ADTP connections sharing the bottleneck queue.
+    conns: usize,
+    /// Start offset between consecutive connections (s).
+    stagger_s: f64,
+    /// Unresponsive uplink CBR cross-traffic rate (Mbit/s, `0.0` = disabled).
+    bg_up_mbps: f64,
 }
 
 const MB: usize = 1_000_000;
 
+fn envf(k: &str, d: f64) -> f64 {
+    std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
+}
+
 fn bulk(bytes: usize) -> Workload {
+    let bytes = (bytes as f64 * envf("ADTP_LAB_BULK_SCALE", 1.0)) as usize;
     Workload { kind: Kind::Bulk { bytes, msg: 1200 }, down: false }
 }
 fn bulk_down(bytes: usize) -> Workload {
+    let bytes = (bytes as f64 * envf("ADTP_LAB_BULK_SCALE", 1.0)) as usize;
     Workload { kind: Kind::Bulk { bytes, msg: 1200 }, down: true }
 }
 fn interactive(secs: f64) -> Workload {
@@ -507,6 +594,7 @@ fn flows(count: usize, bytes: usize) -> Workload {
 }
 
 fn scenarios() -> Vec<Scenario> {
+    let lim = 180.0 * envf("ADTP_LAB_BULK_SCALE", 1.0).max(1.0);
     let sym = |name, group, l: Link, w: Vec<Workload>| Scenario {
         name,
         group,
@@ -514,7 +602,10 @@ fn scenarios() -> Vec<Scenario> {
         down: vec![(0.0, l)],
         workloads: w,
         recover_from: None,
-        limit_s: 180.0,
+        limit_s: lim,
+        conns: 1,
+        stagger_s: 0.0,
+        bg_up_mbps: 0.0,
     };
     let base = Link::new(20.0, 20.0);
     let mut v = vec![
@@ -568,7 +659,10 @@ fn scenarios() -> Vec<Scenario> {
         down: vec![(0.0, a), (4.0, b), (10.0, c)],
         workloads: w,
         recover_from: None,
-        limit_s: 180.0,
+        limit_s: lim,
+        conns: 1,
+        stagger_s: 0.0,
+        bg_up_mbps: 0.0,
     };
     v.push(step("bw-drop-20-2-20-bulk", base, Link::new(2.0, 20.0), base, vec![bulk(12 * MB)]));
     v.push(step("bw-rise-2-20-bulk", Link::new(2.0, 20.0), base, base, vec![bulk(12 * MB)]));
@@ -587,7 +681,10 @@ fn scenarios() -> Vec<Scenario> {
         down: vec![(0.0, base), (3.0, base.ge(0.02, 0.25)), (8.0, base)],
         workloads: vec![bulk(16 * MB)],
         recover_from: None,
-        limit_s: 180.0,
+        limit_s: lim,
+        conns: 1,
+        stagger_s: 0.0,
+        bg_up_mbps: 0.0,
     });
     v.push(Scenario {
         name: "loss-onset-clean-rand10-interactive",
@@ -596,7 +693,10 @@ fn scenarios() -> Vec<Scenario> {
         down: vec![(0.0, base), (5.0, base.loss(0.10)), (20.0, base)],
         workloads: vec![interactive(30.0)],
         recover_from: None,
-        limit_s: 180.0,
+        limit_s: lim,
+        conns: 1,
+        stagger_s: 0.0,
+        bg_up_mbps: 0.0,
     });
     // --- outage and recovery ---
     let outage = |name, l: Link, dur: f64, w| Scenario {
@@ -606,7 +706,10 @@ fn scenarios() -> Vec<Scenario> {
         down: vec![(0.0, l), (3.0, l.down()), (3.0 + dur, l)],
         workloads: w,
         recover_from: Some(3.0 + dur),
-        limit_s: 180.0,
+        limit_s: lim,
+        conns: 1,
+        stagger_s: 0.0,
+        bg_up_mbps: 0.0,
     };
     v.push(outage("outage-0.5s-bulk", base, 0.5, vec![bulk(12 * MB)]));
     v.push(outage("outage-3s-bulk", base, 3.0, vec![bulk(12 * MB)]));
@@ -620,7 +723,10 @@ fn scenarios() -> Vec<Scenario> {
         down: vec![(0.0, down)],
         workloads: w,
         recover_from: None,
-        limit_s: 180.0,
+        limit_s: lim,
+        conns: 1,
+        stagger_s: 0.0,
+        bg_up_mbps: 0.0,
     };
     v.push(asym("asym-down50-up1-download", Link::new(1.0, 20.0), Link::new(50.0, 20.0), vec![bulk_down(16 * MB)]));
     v.push(asym(
@@ -636,6 +742,116 @@ fn scenarios() -> Vec<Scenario> {
         Link::new(20.0, 30.0).ge(0.01, 0.3),
         vec![interactive(20.0), bulk_down(8 * MB)],
     ));
+
+    // ======================= Extended scenarios (name prefix "x-") =======================
+    let xs = |name, group, up: Schedule, down: Schedule, w: Vec<Workload>| Scenario {
+        name,
+        group,
+        up,
+        down,
+        workloads: w,
+        recover_from: None,
+        limit_s: 400.0 * envf("ADTP_LAB_BULK_SCALE", 1.0).max(1.0),
+        conns: 1,
+        stagger_s: 0.0,
+        bg_up_mbps: 0.0,
+    };
+    let video = |mbps: f64, secs: f64| Workload { kind: Kind::Interactive { msg: (mbps * 1e6 / 8.0 * 0.01) as usize, interval_ms: 10.0, secs }, down: false };
+    let thin = |msg: usize, interval_ms: f64, secs: f64| Workload { kind: Kind::Interactive { msg, interval_ms, secs }, down: false };
+    let fl = |count: usize, bytes: usize, gap_ms: f64| Workload { kind: Kind::Flows { count, bytes, gap_ms }, down: false };
+    let h300 = Link::new(20.0, 150.0);
+    let h600 = Link::new(10.0, 300.0);
+    let mut x: Vec<Scenario> = Vec::new();
+    let mut add = |name, group, l: Link, w: Vec<Workload>| x.push(xs(name, group, vec![(0.0, l)], vec![(0.0, l)], w));
+    add("x-clean-long", "x-long", base, vec![bulk(60 * MB)]);
+    add("x-rand5-long", "x-long", base.loss(0.05), vec![bulk(60 * MB)]);
+    add("x-rand30-long", "x-long", base.loss(0.30), vec![bulk(40 * MB)]);
+    add("x-ge-heavy-long", "x-long", base.ge(0.03, 0.2), vec![bulk(50 * MB)]);
+    add("x-rtt300-clean-long", "x-long", h300, vec![bulk(60 * MB)]);
+    add("x-rtt300-rand3-long", "x-long", h300.loss(0.03), vec![bulk(60 * MB)]);
+    add("x-rtt600-rand2-long", "x-long", h600.loss(0.02), vec![bulk(40 * MB)]);
+    add("x-rtt600-clean-long", "x-long", h600, vec![bulk(40 * MB)]);
+    add("x-rtt300-ge-long", "x-long", h300.ge(0.01, 0.3), vec![bulk(60 * MB)]);
+    add("x-jitter30-long", "x-long", base.jitter(30.0), vec![bulk(60 * MB)]);
+    add("x-jitter30-rand2-long", "x-long", base.jitter(30.0).loss(0.02), vec![bulk(60 * MB)]);
+    add("x-shallowq-rand2-long", "x-long", base.queue(10.0).loss(0.02), vec![bulk(60 * MB)]);
+    add("x-bw100-rtt100-rand1-long", "x-long", Link::new(100.0, 50.0).loss(0.01), vec![bulk(200 * MB)]);
+    add("x-rand5-interactive", "x-inter", base.loss(0.05), vec![interactive(60.0)]);
+    add("x-rtt300-rand3-interactive", "x-inter", h300.loss(0.03), vec![interactive(60.0)]);
+    add("x-rtt300-ge-interactive", "x-inter", h300.ge(0.01, 0.3), vec![interactive(60.0)]);
+    add("x-ge-heavy-interactive", "x-inter", base.ge(0.03, 0.2), vec![interactive(60.0)]);
+    add("x-sparse-200ms-rand5", "x-inter", base.loss(0.05), vec![thin(200, 200.0, 120.0)]);
+    add("x-keystroke-1s-rand10", "x-inter", base.loss(0.10), vec![thin(100, 1000.0, 300.0)]);
+    add("x-video2m-rand3", "x-applim", base.loss(0.03), vec![video(2.0, 30.0)]);
+    add("x-video8m-rand3", "x-applim", base.loss(0.03), vec![video(8.0, 30.0)]);
+    add("x-video16m-rand3", "x-applim", base.loss(0.03), vec![video(16.0, 30.0)]);
+    add("x-video18m-rand5", "x-applim", base.loss(0.05), vec![video(18.0, 30.0)]);
+    add("x-video8m-ge", "x-applim", base.ge(0.01, 0.3), vec![video(8.0, 30.0)]);
+    add("x-video4m-rtt300-rand3", "x-applim", h300.loss(0.03), vec![video(4.0, 30.0)]);
+    add("x-video1.8m-bw2-rand3", "x-applim", Link::new(2.0, 20.0).loss(0.03), vec![video(1.8, 30.0)]);
+    add("x-flows-200k-rand5", "x-flows", base.loss(0.05), vec![fl(40, 200_000, 300.0)]);
+    add("x-flows-1m-rand5", "x-flows", base.loss(0.05), vec![fl(20, 1_000_000, 1500.0)]);
+    add("x-flows-100k-rtt300-rand3", "x-flows", h300.loss(0.03), vec![fl(40, 100_000, 1500.0)]);
+    add("x-flows-20k-rtt300-rand3", "x-flows", h300.loss(0.03), vec![fl(60, 20_000, 500.0)]);
+    add("x-flows-1m-rtt300-clean", "x-flows", h300, vec![fl(15, 1_000_000, 3000.0)]);
+    add("x-mix-inter+bulk-rtt300-rand3", "x-mix", h300.loss(0.03), vec![interactive(40.0), bulk(40 * MB)]);
+    add("x-mix-inter+bulk-rand3-long", "x-mix", base.loss(0.03), vec![interactive(40.0), bulk(60 * MB)]);
+    add("x-mix-video4m+bulk-rand3", "x-mix", base.loss(0.03), vec![video(4.0, 30.0), bulk(40 * MB)]);
+    let b5 = Link::new(5.0, 20.0);
+    let s1 = vec![(0.0, base), (10.0, b5), (20.0, base)];
+    x.push(xs("x-bw-drop-20-5-20-long", "x-bw", s1.clone(), s1, vec![bulk(60 * MB)]));
+    let s2 = vec![(0.0, base.loss(0.02)), (10.0, b5.loss(0.02)), (20.0, base.loss(0.02))];
+    x.push(xs("x-bw-drop-20-5-20-rand2-long", "x-bw", s2.clone(), s2.clone(), vec![bulk(60 * MB)]));
+    x.push(xs("x-bw-drop-20-5-20-rand2-mix-long", "x-bw", s2.clone(), s2, vec![interactive(40.0), bulk(60 * MB)]));
+    let s3 = vec![(0.0, b5), (10.0, base)];
+    x.push(xs("x-bw-rise-5-20-long", "x-bw", s3.clone(), s3, vec![bulk(60 * MB)]));
+    let s3l = vec![(0.0, b5.loss(0.02)), (10.0, base.loss(0.02))];
+    x.push(xs("x-bw-rise-5-20-rand2-long", "x-bw", s3l.clone(), s3l, vec![bulk(60 * MB)]));
+    let s3h = vec![(0.0, Link::new(5.0, 150.0)), (10.0, h300)];
+    x.push(xs("x-bw-rise-5-20-rtt300-long", "x-bw", s3h.clone(), s3h, vec![bulk(60 * MB)]));
+    let osc: Schedule = (0..40).map(|i| (f64::from(i) * 3.0, if i % 2 == 0 { base } else { Link::new(8.0, 20.0) })).collect();
+    x.push(xs("x-bw-osc-20-8-3s-long", "x-bw", osc.clone(), osc.clone(), vec![bulk(60 * MB)]));
+    let oscl: Schedule = osc.iter().map(|(t, l)| (*t, l.loss(0.02))).collect();
+    x.push(xs("x-bw-osc-20-8-3s-rand2-long", "x-bw", oscl.clone(), oscl, vec![bulk(60 * MB)]));
+    let s4 = vec![(0.0, base), (5.0, base.loss(0.10)), (15.0, base), (20.0, base.ge(0.03, 0.2)), (30.0, base)];
+    x.push(xs("x-loss-phases-long", "x-loss", s4.clone(), s4.clone(), vec![bulk(80 * MB)]));
+    x.push(xs("x-loss-phases-interactive", "x-loss", s4.clone(), s4, vec![interactive(40.0)]));
+    let s5 = vec![(0.0, base.ge(0.01, 0.3)), (6.0, base.down()), (7.0, base.ge(0.01, 0.3))];
+    x.push(xs("x-outage-1s-ge-long", "x-loss", s5.clone(), s5, vec![bulk(40 * MB)]));
+    x.push(xs("x-asym-ackloss20-rtt300-download", "x-asym", vec![(0.0, Link::new(1.0, 150.0).loss(0.20))], vec![(0.0, Link::new(20.0, 150.0).loss(0.01))], vec![bulk_down(60 * MB)]));
+    x.push(xs("x-duplex-bulk-both-rand3", "x-asym", vec![(0.0, base.loss(0.03))], vec![(0.0, base.loss(0.03))], vec![bulk(40 * MB), bulk_down(40 * MB)]));
+    v.extend(x);
+
+    // ======================= v2 scenarios: shared bottleneck + missing link effects =======================
+    let shared = |name, l: Link, conns: usize, stagger_s: f64, bg_up_mbps: f64, w: Vec<Workload>| Scenario {
+        name,
+        group: "v2-shared",
+        up: vec![(0.0, l)],
+        down: vec![(0.0, l)],
+        workloads: w,
+        recover_from: None,
+        limit_s: 400.0 * envf("ADTP_LAB_BULK_SCALE", 1.0).max(1.0),
+        conns,
+        stagger_s,
+        bg_up_mbps,
+    };
+    v.push(shared("v2-shared2-bw2-bulk", Link::new(2.0, 20.0), 2, 0.0, 0.0, vec![bulk(6 * MB)]));
+    v.push(shared("v2-shared4-bw5-bulk", Link::new(5.0, 20.0), 4, 0.0, 0.0, vec![bulk(6 * MB)]));
+    v.push(shared("v2-shared2-rtt300-clean-bulk", Link::new(20.0, 150.0), 2, 0.0, 0.0, vec![bulk(12 * MB)]));
+    v.push(shared("v2-shared2-rand5-bulk", base.loss(0.05), 2, 0.0, 0.0, vec![bulk(12 * MB)]));
+    v.push(shared("v2-shared2-stagger-bw5-bulk", Link::new(5.0, 20.0), 2, 3.0, 0.0, vec![bulk(6 * MB)]));
+    v.push(shared("v2-shared-cbr-bg-bw5-bulk", Link::new(5.0, 20.0), 1, 0.0, 2.0, vec![bulk(6 * MB)]));
+
+    let sdrop = vec![(0.0, base.loss(0.02)), (4.0, Link::new(2.0, 20.0).loss(0.02)), (10.0, base.loss(0.02))];
+    v.push(xs("v2-bw-drop-20-2-20-rand2-mix-30m", "v2-link", sdrop.clone(), sdrop, vec![interactive(20.0), bulk(30 * MB)]));
+    v.push(sym("v2-policer-20m-64k-bulk", "v2-link", base.policer(65_536.0), vec![bulk(16 * MB)]));
+    v.push(sym("v2-policer-10m-32k-rand2-bulk", "v2-link", Link::new(10.0, 20.0).policer(32_768.0).loss(0.02), vec![bulk(10 * MB)]));
+    v.push(sym("v2-burst-jitter-reorder-bulk", "v2-link", base.burst_jitter(0.25, 35.0).loss(0.02), vec![bulk(12 * MB)]));
+    v.push(sym("v2-burst-jitter-reorder-interactive", "v2-link", base.burst_jitter(0.25, 35.0).loss(0.02), vec![interactive(30.0)]));
+    v.push(sym("v2-handshake-loss15-short", "v2-link", base.loss(0.15).lossy_hs(), vec![bulk(200_000)]));
+    v.push(sym("v2-short-bulk-200k-rand3", "v2-link", base.loss(0.03), vec![bulk(200_000)]));
+    v.push(sym("v2-short-bulk-1m-rand3", "v2-link", base.loss(0.03), vec![bulk(MB)]));
+    v.push(sym("v2-short-bulk-500k-rtt300-rand3", "v2-link", h300.loss(0.03), vec![bulk(500_000)]));
     v
 }
 
@@ -661,6 +877,45 @@ fn apply_variant(name: &str, c: &mut ClientConfig, s: &mut ServerConfig) -> Resu
             c.fec.fixed_redundancy_bps = 2000;
             s.fec.fixed_redundancy_bps = 2000;
         }
+        "legacy" | "legacy+exo" | "analytic" | "analytic-noexo" | "delay-model" | "online" | "neural" => {
+            use calibox_adtp::config::RecoveryPolicy as R;
+            let (r, exo) = match name {
+                "legacy" => (R::Legacy, false),
+                "legacy+exo" => (R::Legacy, true),
+                "analytic" => (R::Analytic, true),
+                "analytic-noexo" => (R::Analytic, false),
+                "delay-model" => (R::DelayModel, true),
+                "online" => (R::Online, true),
+                _ => (R::Neural, true),
+            };
+            for f in [&mut c.fec, &mut s.fec] {
+                f.recovery = r;
+                f.exogenous_delay_filter = exo;
+                if let Some(k) = std::env::var("ADTP_LAB_PRICE_MILLI").ok().and_then(|v| v.parse().ok()) {
+                    f.overhead_price_milli = k;
+                }
+            }
+        }
+        v if v.starts_with("oracle:") || v.starts_with("oracle-ss:") => {
+            // oracle[-ss]:<pacing gain>:<fixed redundancy bps, 0 = FEC off>[:<block k>]
+            let parts: Vec<&str> = v.split(':').collect();
+            let y: u16 = parts[2].parse()?;
+            for f in [&mut c.fec, &mut s.fec] {
+                if y == 0 {
+                    f.policy = FecPolicy::Off;
+                } else {
+                    f.policy = FecPolicy::Fixed;
+                    f.fixed_redundancy_bps = y;
+                }
+                if let Some(k) = parts.get(3) {
+                    f.max_window = k.parse()?;
+                }
+            }
+        }
+        "fec-off" => {
+            c.fec.policy = FecPolicy::Off;
+            s.fec.policy = FecPolicy::Off;
+        }
         "retx-bbr3" => {
             set(AdtpMode::Retransmit, 0);
             c.congestion.algo = CcAlgo::Bbr3;
@@ -672,7 +927,7 @@ fn apply_variant(name: &str, c: &mut ClientConfig, s: &mut ServerConfig) -> Resu
     Ok(())
 }
 
-const VARIANTS: &[&str] = &["default", "fec-dial-50", "fec-dial+50", "fec-fixed20", "retx-bbr3", "retx-auto"];
+const VARIANTS: &[&str] = &["default", "fec-dial-50", "fec-dial+50", "fec-fixed20", "fec-off", "legacy", "legacy+exo", "analytic", "analytic-noexo", "delay-model", "online", "neural", "retx-bbr3", "retx-auto"];
 
 // ------------------------------------------------------------------------------------------
 // Theoretical bounds (fluid erasure channel)
@@ -697,6 +952,7 @@ fn fluid_bound(sched: &Schedule, wl: &[(usize, Workload)], seed: u64) -> Bound {
         return Bound::default();
     }
     let starts: Vec<Vec<f64>> = wl.iter().map(|(i, w)| arrivals(w, *i, seed)).collect();
+    let t0 = starts.iter().flatten().copied().fold(f64::INFINITY, f64::min).min(0.0);
     let dt = 1e-3;
     let arrive = |t: f64| -> f64 {
         wl.iter()
@@ -711,7 +967,7 @@ fn fluid_bound(sched: &Schedule, wl: &[(usize, Workload)], seed: u64) -> Bound {
             })
             .sum()
     };
-    let (mut served, mut wire, mut t) = (0.0f64, 0.0f64, 0.0f64);
+    let (mut served, mut wire, mut t) = (0.0f64, 0.0f64, t0);
     while served < total - 0.5 && t < 3600.0 {
         let l = phase_at(sched, t);
         let p = l.loss_stationary();
@@ -724,12 +980,21 @@ fn fluid_bound(sched: &Schedule, wl: &[(usize, Workload)], seed: u64) -> Bound {
         t += dt;
     }
     let d = sched.iter().map(|(_, l)| l.delay_ms).fold(f64::INFINITY, f64::min);
-    Bound { goodput_mbps: total * 8.0 / (t + d / 1e3) / 1e6, overhead: wire / total, delay_ms: d }
+    let span = (t - t0).max(dt) + d / 1e3;
+    Bound { goodput_mbps: total * 8.0 / span / 1e6, overhead: wire / total, delay_ms: d }
 }
 
 /// Index of the workload with the most offered bytes.
 fn dominant(wl: &[Workload]) -> usize {
     (0..wl.len()).max_by_key(|i| (wl[*i].total_bytes(), usize::MAX - *i)).unwrap()
+}
+
+/// Per-seed bound for the dominant workload (matches `run_once` window).
+fn seed_bound_goodput(sc: &Scenario, seed: u64) -> f64 {
+    let dom = dominant(&sc.workloads);
+    let dw = sc.workloads[dom];
+    let sched = if dw.down { &sc.down } else { &sc.up };
+    fluid_bound(sched, &[(dom, dw)], seed).goodput_mbps
 }
 
 /// Scenario bound, averaged over seeds (only flow arrival times depend on the seed).
@@ -784,6 +1049,12 @@ struct RunResult {
     retransmissions: u64,
     fec_recovered: u64,
     final_redundancy_bps: u16,
+    q_mean_ms: f64,
+    q_p95_ms: f64,
+    bound_goodput_mbps: f64,
+    jain: Option<f64>,
+    min_max_ratio: Option<f64>,
+    per_conn_goodput_mbps: Vec<f64>,
 }
 
 fn pct(sorted: &[f64], q: f64) -> f64 {
@@ -797,9 +1068,142 @@ fn pct(sorted: &[f64], q: f64) -> f64 {
 
 async fn run_once(sc: &Scenario, variant: &str, seed: u64) -> Result<RunResult> {
     let epoch = Instant::now();
-    let ca: SocketAddr = "127.0.0.1:42001".parse().unwrap();
-    let sa: SocketAddr = "127.0.0.1:42002".parse().unwrap();
-    let (cc, scar, up_cnt, down_cnt) = LabCarrier::pair(ca, sa, sc.up.clone(), sc.down.clone(), seed, epoch);
+    let n_conns = envf("ADTP_LAB_SHARED", sc.conns as f64).max(1.0) as usize;
+    let stagger_s = envf("ADTP_LAB_STAGGER", sc.stagger_s);
+    let up_q = SharedQueue::new(epoch);
+    let down_q = SharedQueue::new(epoch);
+
+    // Optional CBR cross-traffic injecting unresponsive 1200 B packets into the uplink queue.
+    let bg_task = if sc.bg_up_mbps > 0.0 {
+        let up_sched = sc.up.clone();
+        let q = up_q.clone();
+        let bg_bps = sc.bg_up_mbps * 1e6;
+        let gap = Duration::from_secs_f64(1200.0 * 8.0 / bg_bps);
+        Some(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(gap).await;
+                let now = Instant::now();
+                let t = now.duration_since(epoch).as_secs_f64();
+                let l = *phase_at(&up_sched, t);
+                if l.outage {
+                    continue;
+                }
+                let mut q = q.lock().unwrap();
+                let backlog_s = q.busy_until.saturating_duration_since(now).as_secs_f64();
+                if backlog_s * 1e3 > l.queue_ms {
+                    q.bg_drops += 1;
+                    continue;
+                }
+                let depart = now.max(q.busy_until) + Duration::from_secs_f64(1200.0 / (l.rate_bps / 8.0));
+                q.busy_until = depart;
+            }
+        }))
+    } else {
+        None
+    };
+
+    // Sample uplink queue occupancy every 5 ms.
+    let qs: Arc<Mutex<Vec<f64>>> = Arc::default();
+    let (up_q_s, qs_s) = (up_q.clone(), qs.clone());
+    let sampler = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let b = up_q_s.lock().unwrap().busy_until.saturating_duration_since(Instant::now()).as_secs_f64() * 1e3;
+            qs_s.lock().unwrap().push(b);
+        }
+    });
+
+    // Run `n_conns` connections concurrently on the same single-threaded virtual clock.
+    let mut futs: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = Result<RunResult>> + '_>>> = Vec::new();
+    for idx in 0..n_conns {
+        futs.push(Box::pin(run_conn(
+            sc,
+            variant,
+            seed,
+            idx,
+            idx as f64 * stagger_s,
+            epoch,
+            up_q.clone(),
+            down_q.clone(),
+        )));
+    }
+    let mut outs: Vec<Option<Result<RunResult>>> = (0..n_conns).map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut pending = false;
+        for (f, o) in futs.iter_mut().zip(outs.iter_mut()) {
+            if o.is_none() {
+                match f.as_mut().poll(cx) {
+                    std::task::Poll::Ready(r) => *o = Some(r),
+                    std::task::Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending { std::task::Poll::Pending } else { std::task::Poll::Ready(()) }
+    })
+    .await;
+
+    sampler.abort();
+    if let Some(bg) = bg_task {
+        bg.abort();
+    }
+    let mut q_samples = qs.lock().unwrap().clone();
+    q_samples.sort_by(f64::total_cmp);
+    let q_mean_ms = if q_samples.is_empty() { 0.0 } else { q_samples.iter().sum::<f64>() / q_samples.len() as f64 };
+    let q_p95_ms = if q_samples.is_empty() { 0.0 } else { pct(&q_samples, 0.95) };
+    let bg_drops = up_q.lock().unwrap().bg_drops + down_q.lock().unwrap().bg_drops;
+
+    let mut per: Vec<RunResult> = Vec::with_capacity(n_conns);
+    for o in outs {
+        per.push(o.unwrap()?);
+    }
+    let b_good = seed_bound_goodput(sc, seed);
+    let mut res = per[0].clone();
+    res.q_mean_ms = q_mean_ms;
+    res.q_p95_ms = q_p95_ms;
+    res.bound_goodput_mbps = b_good;
+    res.per_conn_goodput_mbps = per.iter().map(|r| r.goodput_mbps).collect();
+    if n_conns > 1 {
+        res.complete = per.iter().all(|r| r.complete);
+        let gs: Vec<f64> = per.iter().map(|r| r.goodput_mbps).collect();
+        let sum: f64 = gs.iter().sum();
+        let sum2: f64 = gs.iter().map(|g| g * g).sum();
+        res.goodput_mbps = sum;
+        res.jain = Some(if sum2 > 0.0 { sum * sum / (n_conns as f64 * sum2) } else { 0.0 });
+        let mn = gs.iter().copied().fold(f64::INFINITY, f64::min);
+        let mx = gs.iter().copied().fold(0.0_f64, f64::max);
+        res.min_max_ratio = Some(if mx > 0.0 { mn / mx } else { 0.0 });
+        res.queue_drops = per.iter().map(|r| r.queue_drops).sum::<u64>() + bg_drops;
+        res.wire_pkts = per.iter().map(|r| r.wire_pkts).sum();
+        res.wire_lost = per.iter().map(|r| r.wire_lost).sum();
+        res.retransmissions = per.iter().map(|r| r.retransmissions).sum();
+        res.fec_recovered = per.iter().map(|r| r.fec_recovered).sum();
+        res.stall_ms = per.iter().map(|r| r.stall_ms).fold(0.0_f64, f64::max);
+        res.overhead = per.iter().map(|r| r.overhead).sum::<f64>() / n_conns as f64;
+    } else {
+        res.queue_drops += bg_drops;
+    }
+    Ok(res)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_conn(
+    sc: &Scenario,
+    variant: &str,
+    seed: u64,
+    idx: usize,
+    start_s: f64,
+    epoch: Instant,
+    up_q: SharedQ,
+    down_q: SharedQ,
+) -> Result<RunResult> {
+    let ca: SocketAddr = format!("127.0.0.1:{}", 42001 + 2 * idx).parse().unwrap();
+    let sa: SocketAddr = format!("127.0.0.1:{}", 42002 + 2 * idx).parse().unwrap();
+    let conn_seed = seed.wrapping_add(7919 * idx as u64);
+    let (cc, scar, up_cnt, down_cnt) =
+        LabCarrier::pair(ca, sa, sc.up.clone(), sc.down.clone(), conn_seed, epoch, up_q, down_q);
+    if start_s > 0.0 {
+        tokio::time::sleep(Duration::from_secs_f64(start_s)).await;
+    }
 
     let mut srv_cfg = ServerConfig {
         listen_addr: sa,
@@ -817,6 +1221,30 @@ async fn run_once(sc: &Scenario, variant: &str, seed: u64) -> Result<RunResult> 
         ..Default::default()
     };
     apply_variant(variant, &mut cli_cfg, &mut srv_cfg)?;
+    {
+        use calibox_adtp::optimizer::lab_oracle as lo;
+        let conv = |s: &Schedule, rev: &Schedule| -> Vec<(f64, f64, f64)> {
+            s.iter().map(|(t, l)| (*t, l.rate_bps / 8.0, (l.delay_ms + phase_at(rev, *t).delay_ms) / 1e3)).collect()
+        };
+        let o = if let Some(v) = variant.strip_prefix("oracle-ss:") {
+            Some(lo::Oracle {
+                epoch,
+                up: conv(&sc.up, &sc.down),
+                down: conv(&sc.down, &sc.up),
+                gain: v.split(':').next().unwrap().parse().expect("oracle gain"),
+                slow_start: true,
+            })
+        } else {
+            variant.strip_prefix("oracle:").map(|v| lo::Oracle {
+                epoch,
+                up: conv(&sc.up, &sc.down),
+                down: conv(&sc.down, &sc.up),
+                gain: v.split(':').next().unwrap().parse().expect("oracle gain"),
+                slow_start: false,
+            })
+        };
+        lo::ORACLE.with(|c| *c.borrow_mut() = o);
+    }
 
     let samples: Vec<Samples> = sc.workloads.iter().map(|_| Samples::default()).collect();
     let listener = AdtpListener::with_carrier(srv_cfg, scar)?;
@@ -827,25 +1255,31 @@ async fn run_once(sc: &Scenario, variant: &str, seed: u64) -> Result<RunResult> 
     let wls = sc.workloads.clone();
     let srv_samples = samples.clone();
     let srv = tokio::spawn(async move {
-        let conn = listener.accept().await?;
-        let mut tasks = Vec::new();
-        while let Ok(mut s) = conn.accept_stream().await {
+        let mut last_conn = None;
+        while let Ok(conn) = listener.accept().await {
+            last_conn = Some(conn.clone());
             let wls = wls.clone();
             let srv_samples = srv_samples.clone();
-            tasks.push(tokio::spawn(async move {
-                let mut idx = [0u8; 1];
-                if s.read_exact(&mut idx).await.is_err() {
-                    return;
+            tokio::spawn(async move {
+                while let Ok(mut s) = conn.accept_stream().await {
+                    let wls = wls.clone();
+                    let srv_samples = srv_samples.clone();
+                    tokio::spawn(async move {
+                        let mut idx = [0u8; 1];
+                        if s.read_exact(&mut idx).await.is_err() {
+                            return;
+                        }
+                        let i = idx[0] as usize;
+                        if wls[i].down {
+                            send_stream(s, epoch, wls[i].kind).await;
+                        } else {
+                            recv_all(s, epoch, srv_samples[i].clone()).await;
+                        }
+                    });
                 }
-                let i = idx[0] as usize;
-                if wls[i].down {
-                    send_stream(s, epoch, wls[i].kind).await;
-                } else {
-                    recv_all(s, epoch, srv_samples[i].clone()).await;
-                }
-            }));
+            });
         }
-        anyhow::Ok(conn.stats())
+        last_conn.map(|c| c.stats()).ok_or_else(|| anyhow::anyhow!("no connection accepted"))
     });
 
     let conn = pool.connect().await?;
@@ -873,6 +1307,8 @@ async fn run_once(sc: &Scenario, variant: &str, seed: u64) -> Result<RunResult> 
     // Wait (in virtual time) until every offered byte was delivered or the limit expires.
     let offered: Vec<usize> = sc.workloads.iter().map(Workload::total_bytes).collect();
     let deadline = epoch + Duration::from_secs_f64(sc.limit_s);
+    let trace = std::env::var_os("ADTP_LAB_TRACE").is_some();
+    let mut ticks = 0u64;
     let complete = loop {
         let done = samples
             .iter()
@@ -885,6 +1321,20 @@ async fn run_once(sc: &Scenario, variant: &str, seed: u64) -> Result<RunResult> 
             break false;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
+        if trace {
+            ticks += 1;
+            if ticks.is_multiple_of(25) {
+                let st = conn.stats();
+                let got: usize = samples.iter().map(|s| s.lock().unwrap().iter().map(|x| x.2).sum::<usize>()).sum();
+                eprintln!(
+                    "t={:6.2}s x={:.2} y={:.3} pacing={:7.2}Mbps cwnd={:7}B srtt={:5.1}ms minrtt={:5.1}ms d_avg={:5.1} d_p95={:5.1} retx={} sent={} delivered={:.2}MB up_lost={} up_qdrop={}",
+                    Instant::now().duration_since(epoch).as_secs_f64(), st.optimizer_x, st.optimizer_y,
+                    st.pacing_rate_bps as f64 * 8.0 / 1e6, st.cwnd_bytes, st.srtt_us as f64 / 1e3, st.min_rtt_us as f64 / 1e3,
+                    st.d_avg_us as f64 / 1e3, st.d_p95_us as f64 / 1e3, st.retransmissions, st.packets_sent,
+                    got as f64 / 1e6, up_cnt.lost.load(Ordering::Relaxed), up_cnt.queue_drops.load(Ordering::Relaxed),
+                );
+            }
+        }
     };
     let cli_stats = conn.stats();
     for t in &tasks {
@@ -980,6 +1430,12 @@ async fn run_once(sc: &Scenario, variant: &str, seed: u64) -> Result<RunResult> 
         retransmissions: snd.retransmissions,
         fec_recovered: rcv.fec_recovered,
         final_redundancy_bps: snd.fec_redundancy_bps,
+        q_mean_ms: 0.0,
+        q_p95_ms: 0.0,
+        bound_goodput_mbps: 0.0,
+        jain: None,
+        min_max_ratio: None,
+        per_conn_goodput_mbps: Vec::new(),
     })
 }
 
@@ -1018,13 +1474,14 @@ fn main() -> Result<()> {
     let jobs: Vec<(usize, u64)> = (0..selected.len()).flat_map(|i| (1..=seeds).map(move |s| (i, s))).collect();
     let next = AtomicU64::new(0);
     let results: Mutex<Vec<Option<RunResult>>> = Mutex::new(vec![None; jobs.len()]);
+    let seed_base = envf("ADTP_LAB_SEED_BASE", 0.0) as u64;
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     std::thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| loop {
                 let j = next.fetch_add(1, Ordering::Relaxed) as usize;
                 let Some(&(i, seed)) = jobs.get(j) else { break };
-                let r = run_blocking(selected[i], &variant, seed).unwrap_or_else(|e| {
+                let r = run_blocking(selected[i], &variant, seed + seed_base).unwrap_or_else(|e| {
                     eprintln!("{} seed {seed}: {e:#}", selected[i].name);
                     RunResult::default()
                 });
@@ -1044,6 +1501,8 @@ fn main() -> Result<()> {
         let rs: Vec<&RunResult> = jobs.iter().zip(&results).filter(|(j, _)| j.0 == i).map(|(_, r)| r).collect();
         let b = scenario_bound(sc, seeds);
         let (b_good, b_over, b_delay) = (b.goodput_mbps, b.overhead, b.delay_ms);
+        let dom = dominant(&sc.workloads);
+        let is_bulk_dom = matches!(sc.workloads[dom].kind, Kind::Bulk { .. });
         let done = rs.iter().filter(|r| r.complete).count();
         let good = mean(rs.iter().map(|r| r.goodput_mbps));
         let p50 = mean(rs.iter().map(|r| r.wl[0].p50_ms));
@@ -1075,17 +1534,21 @@ fn main() -> Result<()> {
                         )
                     })
                     .collect();
+                let pcg: Vec<String> = r.per_conn_goodput_mbps.iter().map(|g| json_f(*g)).collect();
                 format!(
-                    "{{\"complete\":{},\"goodput_mbps\":{},\"overhead\":{},\"stall_ms\":{},\"recovery_ms\":{},\"wire_pkts\":{},\"wire_lost\":{},\"queue_drops\":{},\"retx\":{},\"fec_recovered\":{},\"y_bps\":{},\"workloads\":[{}]}}",
-                    r.complete, json_f(r.goodput_mbps), json_f(r.overhead), json_f(r.stall_ms),
+                    "{{\"complete\":{},\"goodput_mbps\":{},\"bound_goodput_mbps\":{},\"overhead\":{},\"stall_ms\":{},\"recovery_ms\":{},\"wire_pkts\":{},\"wire_lost\":{},\"queue_drops\":{},\"q_mean_ms\":{},\"q_p95_ms\":{},\"jain\":{},\"min_max_ratio\":{},\"per_conn_goodput_mbps\":[{}],\"retx\":{},\"fec_recovered\":{},\"y_bps\":{},\"workloads\":[{}]}}",
+                    r.complete, json_f(r.goodput_mbps), json_f(r.bound_goodput_mbps), json_f(r.overhead), json_f(r.stall_ms),
                     r.recovery_ms.map_or("null".into(), json_f), r.wire_pkts, r.wire_lost, r.queue_drops,
+                    json_f(r.q_mean_ms), json_f(r.q_p95_ms),
+                    r.jain.map_or("null".into(), json_f), r.min_max_ratio.map_or("null".into(), json_f),
+                    pcg.join(","),
                     r.retransmissions, r.fec_recovered, r.final_redundancy_bps, wl.join(",")
                 )
             })
             .collect();
         json.push_str(&format!(
-            "  {{\"scenario\":\"{}\",\"group\":\"{}\",\"variant\":\"{variant}\",\"bound_goodput_mbps\":{},\"bound_overhead\":{},\"bound_delay_ms\":{},\"seeds\":[{}]}}{}\n",
-            sc.name, sc.group, json_f(b_good), json_f(b_over), json_f(b_delay), per_seed.join(","),
+            "  {{\"scenario\":\"{}\",\"group\":\"{}\",\"variant\":\"{variant}\",\"conns\":{},\"is_bulk_dominant\":{},\"bound_goodput_mbps\":{},\"bound_overhead\":{},\"bound_delay_ms\":{},\"seeds\":[{}]}}{}\n",
+            sc.name, sc.group, sc.conns, is_bulk_dom, json_f(b_good), json_f(b_over), json_f(b_delay), per_seed.join(","),
             if i + 1 < selected.len() { "," } else { "" }
         ));
     }

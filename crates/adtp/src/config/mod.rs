@@ -17,6 +17,7 @@ pub use carrier::{CarrierKind, CarrierOptions, EbpfObject, TunIpCidr};
 pub use perf::{AdtpPerf, PerfProfile, SimdMode};
 pub use protocol::{
     AdtpMode, CcAlgo, CipherSuite, CongestionConfig, FecCodec, FecConfig, FecPolicy, MtuConfig,
+    RecoveryPolicy,
 };
 pub use startup::{Startup, StartupOverrides};
 

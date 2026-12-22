@@ -276,6 +276,24 @@ fn cpu_has_aes_hw() -> bool {
     }
 }
 
+/// How the sender decides forward redundancy in `FecPolicy::Auto` (see `recovery_model`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RecoveryPolicy {
+    /// Pre-existing dial-anchored heuristic (`analytic_redundancy` + SPSA + residual MLP).
+    Legacy,
+    /// ARQ only while the sender is backlogged (capacity-optimal with feedback); the
+    /// `Legacy` rule while it is application-limited.
+    #[default]
+    Analytic,
+    /// ARQ only while backlogged; closed-form delay/overhead plan `(s, r)` otherwise.
+    DelayModel,
+    /// `DelayModel` with the overhead price tuned online by a discounted-UCB bandit.
+    Online,
+    /// `DelayModel` with the redundancy adjusted by the embedded residual MLP.
+    Neural,
+}
+
 /// FEC configuration block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
@@ -289,6 +307,15 @@ pub struct FecConfig {
     pub fixed_k: u8,
     /// Fixed RS/block parity shards M.
     pub fixed_m: u8,
+    /// Redundancy decision rule under `policy = auto`.
+    pub recovery: RecoveryPolicy,
+    /// Price of redundancy in the recovery cost model, in thousandths: sending `y` extra
+    /// wire bytes per source byte costs as much as `y * price / 1000` ARQ recovery times
+    /// of delay on every packet.
+    pub overhead_price_milli: u16,
+    /// Learn the part of the standing delay that does not respond to rate backoff and
+    /// exclude it from the queue estimate (ablation switch).
+    pub exogenous_delay_filter: bool,
 }
 
 impl Default for FecConfig {
@@ -300,6 +327,9 @@ impl Default for FecConfig {
             fixed_redundancy_bps: 2000,
             fixed_k: 10,
             fixed_m: 3,
+            recovery: RecoveryPolicy::default(),
+            overhead_price_milli: 250,
+            exogenous_delay_filter: true,
         }
     }
 }

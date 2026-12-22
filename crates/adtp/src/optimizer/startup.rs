@@ -7,7 +7,7 @@ use super::model::{
     LOOPBACK_MIN_CWND_BYTES, LOOPBACK_PACING_BPS, MAX_CWND_BYTES, OptimizerDecision,
     ULTRA_LOW_RTT_US, analytic_redundancy, dial_redundancy_cap,
 };
-use super::{OptPhase, UtilityOptimizer};
+use super::{OptPhase, UtilityOptimizer, lab_oracle};
 
 // Bound the faster initial train independently of the historical BDP.
 pub(super) const RESUME_TRAIN_BYTES: u64 = 64 * 1024;
@@ -315,6 +315,17 @@ impl UtilityOptimizer {
         burst_len: f64,
         rank_deficit: u16,
     ) -> OptimizerDecision {
+        let _ = self.loss_onset(instant_loss, burst_len, rank_deficit);
+        self.refresh_plan();
+        self.decision()
+    }
+
+    fn loss_onset(
+        &mut self,
+        instant_loss: f64,
+        burst_len: f64,
+        rank_deficit: u16,
+    ) -> OptimizerDecision {
         if !instant_loss.is_finite() || (instant_loss <= 0.0 && rank_deficit == 0) {
             return self.decision();
         }
@@ -511,15 +522,26 @@ impl UtilityOptimizer {
             pacing_rate_bps = pacing_rate_bps.min(self.bw_est_bps * 1.035);
         }
 
+        let (cwnd_bytes, pacing_rate_bps) =
+            match lab_oracle::rate(self.lab_is_client, Instant::now()) {
+                Some((r, rtt)) => (((r * (rtt + 0.2) * 3.0).max(65_536.0)) as usize, r),
+                None => (cwnd_bytes, pacing_rate_bps),
+            };
+
         OptimizerDecision {
             x: self.x,
-            y: self.y,
+            y: self.output_y(),
             cwnd_bytes,
             pacing_rate_bps,
             d0_us: self.d0_us,
             p_hat: self.effective_loss(),
             l_burst: self.l_burst,
             utility: self.last_utility,
+            fec_block: if self.model_active() {
+                self.plan.block
+            } else {
+                0
+            },
         }
     }
 }

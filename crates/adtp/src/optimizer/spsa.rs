@@ -243,6 +243,7 @@ impl UtilityOptimizer {
                 ((self.x - 1.0) / 0.8).clamp(-1.0, 1.0) as f32,
                 (y_analytic / 0.60).clamp(0.0, 1.0) as f32,
             ];
+            self.last_feats = Some(feats);
             let (x_ml, y_ml) =
                 crate::ml_residual::apply_residual(self.x, y_analytic, &feats, self.dial, p_eff);
             let x_ml_eff = if turbo_unqueued {
