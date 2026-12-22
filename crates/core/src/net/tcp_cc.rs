@@ -184,7 +184,7 @@ mod tcp_cc {
     }
 
     fn reset_cbcc_opt(socket: &TcpStream) {
-        let _ = setopt(socket, CBCC_OPT, &zero_cbcc_opt());
+        let _ = set_cbcc_opt(socket, &zero_cbcc_opt());
     }
 
     /// tcp-brutal v1 parameters, accepted by every module version and by cb_brutal.
@@ -195,12 +195,33 @@ mod tcp_cc {
     }
 
     fn setopt<T>(socket: &TcpStream, name: libc::c_int, value: &T) -> std::io::Result<()> {
+        setopt_at(socket, libc::IPPROTO_TCP, name, value)
+    }
+
+    /// The BPF hook takes CBCC_OPT at the TCP level. The kernel module for older
+    /// arm64 kernels (`tools/tcp-bbr-ko`) can only register it at the IP level,
+    /// for IPv6 sockets too.
+    fn set_cbcc_opt<T>(socket: &TcpStream, value: &T) -> std::io::Result<()> {
+        match setopt(socket, CBCC_OPT, value) {
+            Err(error) if error.raw_os_error() == Some(libc::ENOPROTOOPT) => {
+                setopt_at(socket, libc::IPPROTO_IP, CBCC_OPT, value)
+            }
+            result => result,
+        }
+    }
+
+    fn setopt_at<T>(
+        socket: &TcpStream,
+        level: libc::c_int,
+        name: libc::c_int,
+        value: &T,
+    ) -> std::io::Result<()> {
         // SAFETY: `value` is a live, initialized plain-data struct and the
         // kernel copies exactly size_of::<T>() bytes from it.
         let r = unsafe {
             libc::setsockopt(
                 socket.as_raw_fd(),
-                libc::IPPROTO_TCP,
+                level,
                 name,
                 (value as *const T).cast(),
                 std::mem::size_of::<T>() as libc::socklen_t,
@@ -343,13 +364,16 @@ mod tcp_cc {
                     let hook = apply_options(
                         opt,
                         cc,
-                        |value| setopt(socket, CBCC_OPT, value),
-                        |value| setopt(socket, CBCC_OPT, value),
+                        |value| set_cbcc_opt(socket, value),
+                        |value| set_cbcc_opt(socket, value),
                     );
                     if let Err(error) = &hook {
                         if brutal.is_some() {
                             // Without the hook cb_brutal would run at its 1 Mbps default.
-                            note("cb_brutal skipped, tools/tcp-cc hook not attached", error);
+                            note(
+                                "cb_brutal skipped, neither tools/tcp-cc hook nor kernel module takes options",
+                                error,
+                            );
                             continue;
                         }
                         note(

@@ -32,7 +32,7 @@ The target website → proxy server direction is decided by the website and cann
 
 The eBPF module supports Linux 5.15 and later (6.0 and later on arm64). See `tools/tcp-cc/README.md` for building, loading and runtime tuning. When a connection has negotiated ECN, `cb_bbr*` responds to congestion marks. Linux does not request ECN on outgoing connections by default. Set `net.ipv4.tcp_ecn=1` to enable it.
 
-On Android, only algorithms already registered in the kernel are selected. GKI kernels usually ship without `bbr`, so it has to be loaded as a kernel module with root. Until then the OS default is kept. New connections use it once it is loaded, without restarting calibox.
+On Android, only algorithms already registered in the kernel are selected. GKI kernels usually ship without BBR, so it has to be loaded as a kernel module with root. For arm64 kernels before 6.0, `tools/tcp-bbr-ko` provides `cb_bbr*` and `cb_brutal` with every option on this page. Until then the OS default is kept. New connections use it once it is loaded, without restarting calibox.
 
 **`algorithm`**: `string`
 
