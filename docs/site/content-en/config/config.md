@@ -152,7 +152,7 @@ How to handle ICMP when privileges are missing. Available values: `error`, `loca
 
 **`tcp-cc`**: `string`
 
-Reserved for eBPF TCP congestion control. Available values: `error`, `kernel-default`.
+How to handle `tcp-congestion` on platforms without per-connection TCP congestion control. Available values: `error`, `kernel-default`. Linux and Android support it and fall back when a connection is set up if the algorithm is missing, so this option does not affect them.
 
 > Note: Each fallback produces a structured `RuntimeWarning`. It is printed to stderr during startup and `--check`, logged through `tracing::warn!` (visible in `/logs`), and listed by `GET /warnings`. `GET /configs` also returns `on-unprivileged` and `warnings-count`.
 
