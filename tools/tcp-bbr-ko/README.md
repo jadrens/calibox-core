@@ -82,4 +82,4 @@ sh /data/local/tmp/unload.sh
 
 - 该内核 `panic_on_oops=1`，模块出错会直接重启手机。临时获取的 root 在重启后需要重新获取。
 - 不要刷写分区。稳定之前不要放进 `/data/adb/service.d` 自动加载。
-- 不要把 `bbr` 或 `cb_*` 设为系统默认，由程序按连接选择。
+- `setcc.sh` 是设置系统默认算法的交互菜单，也可直接运行 `setcc.sh cb_bbr` 或 `setcc.sh status`。设为默认后影响所有应用的新连接，模块出错时波及面更大，重启后恢复。calibox 按连接选择，不需要改默认。
