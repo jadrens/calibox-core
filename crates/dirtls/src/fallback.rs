@@ -139,7 +139,7 @@ pub(crate) async fn connect_target(
     let mut stream = match target {
         TargetAddr::Tcp(addr) => {
             let tcp = calibox_transport::net::connect(addr.as_str()).await?;
-            let _ = tcp.set_nodelay(true);
+            calibox_transport::net::apply_tcp_stream_options(&tcp);
             TargetStream::Tcp(tcp)
         }
         #[cfg(unix)]
