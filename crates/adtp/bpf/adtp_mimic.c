@@ -108,57 +108,57 @@ int adtp_mimic_egress(struct __sk_buff *skb)
     __u16 port_be = target_port_be();
     __u32 pkt_len = skb->len;
     if (pkt_len < 54 || pkt_len > MAX_MIMIC_PKT_LEN)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
 
     if (bpf_skb_pull_data(skb, 54) < 0)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
 
     void *data = (void *)(long)skb->data;
     void *data_end = (void *)(long)skb->data_end;
 
     struct ethhdr *eth = data;
     if ((void *)(eth + 1) > data_end)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
 
     __be16 proto = eth->h_proto;
     if (proto == bpf_htons(ETH_P_IP)) {
         struct iphdr *iph = (void *)(eth + 1);
         if ((void *)(iph + 1) > data_end)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         if (iph->ihl != 5 || iph->protocol != IPPROTO_UDP)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         if (iph->frag_off & bpf_htons(IP_MF_OFFSET_MASK))
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         struct udphdr *udph = (void *)(iph + 1);
         if ((void *)(udph + 1) > data_end)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         if (udph->source != port_be)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
 
         if (bpf_skb_pull_data(skb, pkt_len) < 0)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         data = (void *)(long)skb->data;
         data_end = (void *)(long)skb->data_end;
         iph = (void *)((char *)data + sizeof(struct ethhdr));
         if ((void *)(iph + 1) > data_end)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         __u8 *l4 = (__u8 *)(iph + 1);
         if ((void *)(l4 + 20) > data_end)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         if (l4[8] != 'M' || l4[9] != 'M' || l4[10] != 'C')
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
 
         __u8 tcp_flags = l4[11];
         __u8 doff = 5;
         if (tcp_flags & 0x02) {
             if ((void *)(l4 + 32) > data_end)
-                return TC_ACT_OK;
+                return TC_ACT_UNSPEC;
             doff = 8;
         }
 
         __u16 tot_len = bpf_ntohs(iph->tot_len);
         if (tot_len < 40 || tot_len > pkt_len)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         __u16 l4_len = tot_len - 20;
 
         __be16 sport = ((struct udphdr *)l4)->source;
@@ -198,46 +198,46 @@ int adtp_mimic_egress(struct __sk_buff *skb)
         return TC_ACT_OK;
     } else if (proto == bpf_htons(ETH_P_IPV6)) {
         if (pkt_len < 74)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         if (bpf_skb_pull_data(skb, 74) < 0)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         data = (void *)(long)skb->data;
         data_end = (void *)(long)skb->data_end;
         struct ipv6hdr *ip6h = (void *)((char *)data + sizeof(struct ethhdr));
         if ((void *)(ip6h + 1) > data_end)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         if (ip6h->nexthdr != IPPROTO_UDP)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         struct udphdr *udph = (void *)(ip6h + 1);
         if ((void *)(udph + 1) > data_end)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         if (udph->source != port_be)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
 
         if (bpf_skb_pull_data(skb, pkt_len) < 0)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         data = (void *)(long)skb->data;
         data_end = (void *)(long)skb->data_end;
         ip6h = (void *)((char *)data + sizeof(struct ethhdr));
         if ((void *)(ip6h + 1) > data_end)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         __u8 *l4 = (__u8 *)(ip6h + 1);
         if ((void *)(l4 + 20) > data_end)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         if (l4[8] != 'M' || l4[9] != 'M' || l4[10] != 'C')
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
 
         __u8 tcp_flags = l4[11];
         __u8 doff = 5;
         if (tcp_flags & 0x02) {
             if ((void *)(l4 + 32) > data_end)
-                return TC_ACT_OK;
+                return TC_ACT_UNSPEC;
             doff = 8;
         }
 
         __u16 l4_len = bpf_ntohs(ip6h->payload_len);
         if (l4_len < 20 || (__u32)l4_len + 54 > pkt_len)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
 
         __be16 sport = ((struct udphdr *)l4)->source;
         __be16 dport = ((struct udphdr *)l4)->dest;
@@ -277,33 +277,33 @@ int adtp_mimic_egress(struct __sk_buff *skb)
         return TC_ACT_OK;
     }
 
-    return TC_ACT_OK;
+    return TC_ACT_UNSPEC;
 }
 
-static __always_inline void rewrite_rx_tcp_to_udp(void *data, void *data_end, __u16 port_be)
+static __always_inline int rewrite_rx_tcp_to_udp(void *data, void *data_end, __u16 port_be)
 {
     struct ethhdr *eth = data;
     if ((void *)(eth + 1) > data_end)
-        return;
+        return 0;
 
     __be16 proto = eth->h_proto;
     if (proto == bpf_htons(ETH_P_IP)) {
         struct iphdr *iph = (void *)(eth + 1);
         if ((void *)(iph + 1) > data_end)
-            return;
+            return 0;
         if (iph->ihl != 5 || iph->protocol != IPPROTO_TCP)
-            return;
+            return 0;
         if (iph->frag_off & bpf_htons(IP_MF_OFFSET_MASK))
-            return;
+            return 0;
         struct tcphdr *tcph = (void *)(iph + 1);
         if ((void *)(tcph + 1) > data_end)
-            return;
+            return 0;
         if (tcph->dest != port_be || tcph->doff < 5)
-            return;
+            return 0;
 
         __u16 tot_len = bpf_ntohs(iph->tot_len);
         if (tot_len < 40)
-            return;
+            return 0;
         __u16 l4_len = tot_len - 20;
 
         __be16 sport = tcph->source;
@@ -330,21 +330,22 @@ static __always_inline void rewrite_rx_tcp_to_udp(void *data, void *data_end, __
         l4[11] = flags;
         __builtin_memcpy(l4 + 12, &seq_be, 4);
         __builtin_memcpy(l4 + 16, &ack_be, 4);
+        return 1;
     } else if (proto == bpf_htons(ETH_P_IPV6)) {
         struct ipv6hdr *ip6h = (void *)(eth + 1);
         if ((void *)(ip6h + 1) > data_end)
-            return;
+            return 0;
         if (ip6h->nexthdr != IPPROTO_TCP)
-            return;
+            return 0;
         struct tcphdr *tcph = (void *)(ip6h + 1);
         if ((void *)(tcph + 1) > data_end)
-            return;
+            return 0;
         if (tcph->dest != port_be || tcph->doff < 5)
-            return;
+            return 0;
 
         __u16 l4_len = bpf_ntohs(ip6h->payload_len);
         if (l4_len < 20)
-            return;
+            return 0;
 
         __be16 sport = tcph->source;
         __be16 dport = tcph->dest;
@@ -368,7 +369,9 @@ static __always_inline void rewrite_rx_tcp_to_udp(void *data, void *data_end, __
         l4[11] = flags;
         __builtin_memcpy(l4 + 12, &seq_be, 4);
         __builtin_memcpy(l4 + 16, &ack_be, 4);
+        return 1;
     }
+    return 0;
 }
 
 SEC("xdp")
@@ -377,7 +380,7 @@ int adtp_mimic_xdp(struct xdp_md *ctx)
     __u16 port_be = target_port_be();
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
-    rewrite_rx_tcp_to_udp(data, data_end, port_be);
+    (void)rewrite_rx_tcp_to_udp(data, data_end, port_be);
     return XDP_PASS;
 }
 
@@ -387,14 +390,13 @@ int adtp_mimic_ingress(struct __sk_buff *skb)
     __u16 port_be = target_port_be();
     __u32 pull_len = skb->len < 74 ? skb->len : 74;
     if (pull_len < 54)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
     if (bpf_skb_pull_data(skb, pull_len) < 0)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
 
     void *data = (void *)(long)skb->data;
     void *data_end = (void *)(long)skb->data_end;
-    rewrite_rx_tcp_to_udp(data, data_end, port_be);
-    return TC_ACT_OK;
+    return rewrite_rx_tcp_to_udp(data, data_end, port_be) ? TC_ACT_OK : TC_ACT_UNSPEC;
 }
 
 char _license[] SEC("license") = "Dual MIT/GPL";
