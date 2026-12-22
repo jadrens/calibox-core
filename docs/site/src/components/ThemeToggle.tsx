@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { usePathname } from "next/navigation";
-import { IconButton } from "@mui/material";
+import { Box, IconButton } from "@mui/material";
 import { useTheme, type Theme } from "@theme/ThemeProvider";
 import { getLocaleFromPathname, UI_STRINGS } from "@lib/i18n";
 import SunMoonIcon, { sunMoonColor } from "./SunMoonIcon";
@@ -14,6 +14,8 @@ export default function ThemeToggle() {
   const { theme, toggleTheme, getRequestedTheme } = useTheme();
   const s = UI_STRINGS[getLocaleFromPathname(usePathname() ?? "/")].nav;
   const [progress, setProgress] = useState(() => targetFor(theme));
+  // Until React knows the theme, CSS picks the icon.
+  const [ready, setReady] = useState(false);
   const progressRef = useRef(progress);
   const targetRef = useRef(progress);
   const frameRef = useRef(0);
@@ -49,6 +51,7 @@ export default function ThemeToggle() {
       mountedRef.current = true;
       progressRef.current = targetRef.current = targetFor(theme);
       setProgress(progressRef.current);
+      setReady(true);
       return;
     }
     animateTo(targetFor(getRequestedTheme()));
@@ -92,7 +95,18 @@ export default function ThemeToggle() {
       aria-label={s.toggleTheme}
       title={theme === "dark" ? s.toLight : s.toDark}
     >
-      <SunMoonIcon progress={progress} glow={false} />
+      {ready ? (
+        <SunMoonIcon progress={progress} glow={false} />
+      ) : (
+        <>
+          <Box component="span" sx={{ display: "flex", "html[data-theme='dark'] &": { display: "none" } }}>
+            <SunMoonIcon progress={targetFor("light")} glow={false} />
+          </Box>
+          <Box component="span" sx={{ display: "none", "html[data-theme='dark'] &": { display: "flex" } }}>
+            <SunMoonIcon progress={targetFor("dark")} glow={false} />
+          </Box>
+        </>
+      )}
     </IconButton>
   );
 }

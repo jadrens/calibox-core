@@ -12,7 +12,6 @@ import {
   ListItemText,
   Tooltip,
   Typography,
-  alpha,
 } from "@mui/material";
 import ExpandMoreIcon from "@mui/icons-material/ExpandMore";
 import ExpandLessIcon from "@mui/icons-material/ExpandLess";
@@ -272,7 +271,7 @@ export default function TableOfContents() {
       ref={listRef}
       component="nav"
       aria-label={s.title}
-      sx={(theme) => ({
+      sx={{
         width: "100%",
         minWidth: 0,
         overflowX: "hidden",
@@ -287,7 +286,7 @@ export default function TableOfContents() {
         pb: 2,
         zIndex: 1,
         scrollbarWidth: "thin",
-        scrollbarColor: `${alpha(theme.palette.text.primary, 0.18)} transparent`,
+        scrollbarColor: "color-mix(in srgb, var(--foreground) 18%, transparent) transparent",
         display: "none",
         "@media (min-width: 1360px)": {
           display: "block",
@@ -295,7 +294,7 @@ export default function TableOfContents() {
         transform: loaded ? "translateX(0)" : "translateX(20px)",
         opacity: loaded ? 1 : 0,
         transition: "transform 0.3s ease-out, opacity 0.3s ease-out",
-      })}
+      }}
     >
       <Typography variant="overline" sx={{ px: 1, color: "text.secondary", fontWeight: 600 }}>
         {s.title}
