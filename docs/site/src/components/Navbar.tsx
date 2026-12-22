@@ -2,7 +2,7 @@
 
 import React, { useState } from "react";
 import Link from "next/link";
-import { usePathname, useRouter } from "next/navigation";
+import { usePathname } from "next/navigation";
 import {
   AppBar,
   Box,
@@ -27,13 +27,13 @@ import HubIcon from "@mui/icons-material/Hub";
 import TuneIcon from "@mui/icons-material/Tune";
 import MoreHorizIcon from "@mui/icons-material/MoreHoriz";
 import GitHubIcon from "@mui/icons-material/GitHub";
-import TranslateIcon from "@mui/icons-material/Translate";
+import LocaleSwitcher from "./LocaleSwitcher";
+import SearchDialog from "./SearchDialog";
 import ThemeToggle from "./ThemeToggle";
 import { DOCS_ICON_SRC, GITHUB_REPO, normalizePathname, SITE_NAME } from "@lib/site";
 import {
   getLocaleFromPathname,
   stripLocalePrefix,
-  switchLocalePath,
   UI_STRINGS,
   withLocalePath,
 } from "@lib/i18n";
@@ -48,11 +48,9 @@ interface NavItem {
 export default function Navbar() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const rawPathname = usePathname();
-  const router = useRouter();
   const pathname = normalizePathname(rawPathname ?? "/");
   const locale = getLocaleFromPathname(pathname);
   const logicalPath = stripLocalePrefix(pathname);
-  const otherLocale = locale === "zh" ? "en" : "zh";
   const s = UI_STRINGS[locale].nav;
   const theme = useTheme();
 
@@ -64,16 +62,16 @@ export default function Navbar() {
       match: (p) => p === "/",
     },
     {
-      label: s.protocols,
-      href: withLocalePath("/docs/protocols/adtp/", locale),
-      icon: <HubIcon />,
-      match: (p) => p.startsWith("/docs/protocols/"),
-    },
-    {
       label: s.config,
       href: withLocalePath("/docs/config/overview/", locale),
       icon: <TuneIcon />,
       match: (p) => p.startsWith("/docs/config/"),
+    },
+    {
+      label: s.protocols,
+      href: withLocalePath("/docs/protocols/adtp/", locale),
+      icon: <HubIcon />,
+      match: (p) => p.startsWith("/docs/protocols/"),
     },
     {
       label: s.other,
@@ -82,13 +80,6 @@ export default function Navbar() {
       match: (p) => p.startsWith("/docs/other/"),
     },
   ];
-
-  const handleLocaleSwitch = () => {
-    const hash = typeof window !== "undefined" ? window.location.hash : "";
-    const target = switchLocalePath(pathname, otherLocale) + hash;
-    setDrawerOpen(false);
-    router.push(target);
-  };
 
   return (
     <>
@@ -159,6 +150,10 @@ export default function Navbar() {
             </Typography>
           </Box>
 
+          <Box sx={{ ml: "auto", flexShrink: 0 }}>
+            <SearchDialog locale={locale} />
+          </Box>
+
           {/* Desktop nav */}
           <Box
             component="nav"
@@ -167,7 +162,7 @@ export default function Navbar() {
               display: { xs: "none", md: "flex" },
               gap: 0.5,
               alignItems: "center",
-              ml: "auto",
+              ml: 1,
               flexShrink: 0,
               whiteSpace: "nowrap",
             }}
@@ -181,8 +176,11 @@ export default function Navbar() {
                   href={item.href}
                   size="small"
                   aria-current={active ? "page" : undefined}
-                  variant={active ? "outlined" : "text"}
+                  variant="text"
                   sx={{
+                    color: active ? "primary.main" : "text.primary",
+                    fontWeight: active ? 600 : 400,
+                    bgcolor: active ? "action.selected" : undefined,
                     transition:
                       "background-color 150ms ease, color 150ms ease, border-color 150ms ease",
                     "&:hover, &:focus-visible": {
@@ -199,25 +197,7 @@ export default function Navbar() {
                 </Button>
               );
             })}
-            <Tooltip title={s.switchAria}>
-              <Button
-                onClick={handleLocaleSwitch}
-                size="small"
-                aria-label={s.switchAria}
-                startIcon={<TranslateIcon sx={{ fontSize: 15 }} />}
-                sx={{
-                  ml: 0.5,
-                  minWidth: 0,
-                  px: 1,
-                  color: "text.secondary",
-                  textTransform: "none",
-                  fontSize: "0.8rem",
-                  "&:hover": { color: "primary.main" },
-                }}
-              >
-                {s.switchLabel}
-              </Button>
-            </Tooltip>
+            <LocaleSwitcher />
             <Tooltip title="GitHub">
               <IconButton
                 component="a"
@@ -242,19 +222,10 @@ export default function Navbar() {
             sx={{
               display: { xs: "flex", md: "none" },
               alignItems: "center",
-              justifyContent: "flex-end",
-              flexGrow: 1,
               gap: 0.5,
             }}
           >
-            <Button
-              onClick={handleLocaleSwitch}
-              size="small"
-              aria-label={s.switchAria}
-              sx={{ minWidth: 0, px: 1, color: "text.secondary", textTransform: "none" }}
-            >
-              {s.switchLabel}
-            </Button>
+            <LocaleSwitcher />
             <ThemeToggle />
             <IconButton
               onClick={() => setDrawerOpen(true)}
@@ -311,7 +282,7 @@ export default function Navbar() {
                 <Typography variant="subtitle1" noWrap sx={{ fontWeight: 700, lineHeight: 1.2 }}>
                   {SITE_NAME}
                 </Typography>
-                <Typography variant="caption" color="text.secondary" noWrap sx={{ display: "block" }}>
+                <Typography variant="caption" color="textSecondary" noWrap sx={{ display: "block" }}>
                   {s.drawerSubtitle}
                 </Typography>
               </Box>

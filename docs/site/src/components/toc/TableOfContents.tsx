@@ -19,8 +19,7 @@ import ExpandLessIcon from "@mui/icons-material/ExpandLess";
 import { useReadingHeadings, type Heading } from "../reading/ReadingProgressContext";
 import { getLocaleFromPathname, UI_STRINGS } from "@lib/i18n";
 
-const NAV_HEIGHT = 64;
-const ITEM_HEIGHT = 30;
+const ITEM_HEIGHT = 26;
 const INDENT_PER_LEVEL = 1.15;
 
 interface TocItemProps {
@@ -73,12 +72,11 @@ function TocItem({
             flex: "1 1 auto",
             minWidth: 0,
             overflow: "hidden",
-            py: 0.5,
-            pl: 0.5 + indent,
+            py: 0.125,
+            pl: 0.75 + indent,
             pr: 1,
             borderRadius: 1,
-            bgcolor: isActive ? "action.selected" : "transparent",
-            "&:hover": { bgcolor: isActive ? "action.selected" : "action.hover" },
+            "&:hover": { bgcolor: isActive ? "transparent" : "action.hover" },
             minHeight: ITEM_HEIGHT,
           }}
         >
@@ -99,6 +97,7 @@ function TocItem({
                       : undefined,
                     fontSize: heading.isField ? "0.76rem" : undefined,
                     fontWeight: heading.level === 1 ? 600 : heading.isField ? 400 : 500,
+                    transition: "color 200ms ease",
                     color: isActive ? "primary.main" : heading.isField ? "text.secondary" : "text.primary",
                   }}
                 >
@@ -141,10 +140,11 @@ function TocItem({
 export default function TableOfContents() {
   const { headings, activeHeadingId } = useReadingHeadings();
   const s = UI_STRINGS[getLocaleFromPathname(usePathname() ?? "/")].toc;
-  const [navVisible, setNavVisible] = useState(true);
   const [loaded, setLoaded] = useState(false);
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
   const listRef = useRef<HTMLDivElement>(null);
+  const trackRef = useRef<HTMLDivElement>(null);
+  const markerRef = useRef<HTMLDivElement>(null);
 
   const activeAncestorIds = useMemo(() => {
     const result = new Set<string>();
@@ -164,15 +164,6 @@ export default function TableOfContents() {
   useEffect(() => {
     const timer = setTimeout(() => setLoaded(true), 50);
     return () => clearTimeout(timer);
-  }, []);
-
-  useEffect(() => {
-    const handleScroll = () => {
-      setNavVisible(window.scrollY <= NAV_HEIGHT);
-    };
-    window.addEventListener("scroll", handleScroll, { passive: true });
-    handleScroll();
-    return () => window.removeEventListener("scroll", handleScroll);
   }, []);
 
   useEffect(() => {
@@ -207,23 +198,58 @@ export default function TableOfContents() {
 
   useEffect(() => {
     if (!activeHeadingId || !listRef.current) return;
-    const raf = requestAnimationFrame(() => {
-      const activeEl = listRef.current?.querySelector(
+    const reveal = () => {
+      const container = listRef.current;
+      const activeEl = container?.querySelector(
         `[data-heading-id="${CSS.escape(activeHeadingId)}"]`,
       );
-      const container = listRef.current;
-      if (activeEl && container) {
-        const activeRect = activeEl.getBoundingClientRect();
-        const containerRect = container.getBoundingClientRect();
-        if (activeRect.top < containerRect.top) {
-          container.scrollTop -= containerRect.top - activeRect.top;
-        } else if (activeRect.bottom > containerRect.bottom) {
-          container.scrollTop += activeRect.bottom - containerRect.bottom;
-        }
-      }
-    });
-    return () => cancelAnimationFrame(raf);
+      if (!activeEl || !container) return;
+      const active = activeEl.getBoundingClientRect();
+      const box = container.getBoundingClientRect();
+      const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const behavior = reduceMotion ? "instant" : "smooth";
+      if (active.top < box.top) container.scrollBy({ top: active.top - box.top, behavior });
+      else if (active.bottom > box.bottom) container.scrollBy({ top: active.bottom - box.bottom, behavior });
+    };
+    const raf = requestAnimationFrame(reveal);
+    // Run again once the expand animation has finished and the list has its full height.
+    const timer = setTimeout(reveal, 400);
+    return () => {
+      cancelAnimationFrame(raf);
+      clearTimeout(timer);
+    };
   }, [activeHeadingId, expandedIds]);
+
+  // One marker slides to the active row. It is re-measured while sections expand or collapse.
+  useEffect(() => {
+    const track = trackRef.current;
+    const marker = markerRef.current;
+    if (!track || !marker) return;
+    const place = () => {
+      const row = activeHeadingId
+        ? track.querySelector(`[data-heading-id="${CSS.escape(activeHeadingId)}"]`)
+        : null;
+      if (!row) {
+        marker.style.opacity = "0";
+        return;
+      }
+      const wasHidden = marker.style.opacity !== "1";
+      const rect = row.getBoundingClientRect();
+      // Appear in place instead of flying in from the top of the list.
+      if (wasHidden) marker.style.transition = "none";
+      marker.style.transform = `translateY(${rect.top - track.getBoundingClientRect().top}px)`;
+      marker.style.height = `${rect.height}px`;
+      marker.style.opacity = "1";
+      if (wasHidden) {
+        void marker.offsetHeight;
+        marker.style.transition = "";
+      }
+    };
+    place();
+    const observer = new ResizeObserver(place);
+    observer.observe(track);
+    return () => observer.disconnect();
+  }, [activeHeadingId, headings, expandedIds]);
 
   const handleToggle = useCallback((id: string) => {
     setExpandedIds((prev) => {
@@ -239,7 +265,7 @@ export default function TableOfContents() {
       <Box
         component="nav"
         aria-label={s.title}
-        sx={(theme) => ({
+        sx={{
           width: "100%",
           minWidth: 0,
           overflowX: "hidden",
@@ -250,24 +276,17 @@ export default function TableOfContents() {
           px: 2,
           pt: 1.5,
           pb: 2,
-          bgcolor: alpha(theme.palette.background.paper, 0.75),
-          backdropFilter: "blur(16px)",
-          WebkitBackdropFilter: "blur(16px)",
-          borderRadius: 3,
-          border: 1,
-          borderColor: "divider",
-          boxShadow: "none",
           display: "none",
           "@media (min-width: 1360px)": {
             display: "block",
           },
-        })}
+        }}
       >
         <Typography variant="overline" sx={{ px: 1, color: "text.secondary", fontWeight: 600 }}>
           {s.title}
         </Typography>
         <Box sx={{ px: 1, py: 2 }}>
-          <Typography variant="body2" color="text.secondary">
+          <Typography variant="body2" color="textSecondary">
             {s.empty}
           </Typography>
         </Box>
@@ -279,7 +298,7 @@ export default function TableOfContents() {
     <Box
       ref={listRef}
       component="nav"
-      aria-label="本页目录"
+      aria-label={s.title}
       sx={(theme) => ({
         width: "100%",
         minWidth: 0,
@@ -287,43 +306,57 @@ export default function TableOfContents() {
         boxSizing: "border-box",
         flexShrink: 0,
         position: "sticky",
-        top: navVisible ? 80 : 16,
+        top: 80,
         maxHeight: "calc(100dvh - 112px)",
         overflowY: "auto",
         px: 2,
         pt: 1.5,
         pb: 2,
         zIndex: 1,
-        bgcolor: alpha(theme.palette.background.paper, 0.75),
-        backdropFilter: "blur(16px)",
-        WebkitBackdropFilter: "blur(16px)",
-        borderRadius: 3,
-        border: 1,
-        borderColor: "divider",
-        boxShadow: "none",
+        scrollbarWidth: "thin",
+        scrollbarColor: `${alpha(theme.palette.text.primary, 0.18)} transparent`,
         display: "none",
         "@media (min-width: 1360px)": {
           display: "block",
         },
         transform: loaded ? "translateX(0)" : "translateX(20px)",
         opacity: loaded ? 1 : 0,
-        transition: "top 0.2s, transform 0.3s ease-out, opacity 0.3s ease-out",
+        transition: "transform 0.3s ease-out, opacity 0.3s ease-out",
       })}
     >
       <Typography variant="overline" sx={{ px: 1, color: "text.secondary", fontWeight: 600 }}>
         {s.title}
       </Typography>
-      <List disablePadding>
-        {headings.map((heading) => (
-          <TocItem
-            key={heading.id}
-            heading={heading}
-            expandedIds={expandedIds}
-            onToggle={handleToggle}
-            expandAria={s.expandAria}
-          />
-        ))}
-      </List>
+      <Box ref={trackRef} sx={{ position: "relative" }}>
+        <Box
+          ref={markerRef}
+          aria-hidden
+          sx={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            borderRadius: 1,
+            bgcolor: "action.selected",
+            opacity: 0,
+            pointerEvents: "none",
+            transition:
+              "transform 260ms cubic-bezier(0.2, 0, 0, 1), height 260ms cubic-bezier(0.2, 0, 0, 1), opacity 150ms ease",
+            "@media (prefers-reduced-motion: reduce)": { transition: "none" },
+          }}
+        />
+        <List disablePadding>
+          {headings.map((heading) => (
+            <TocItem
+              key={heading.id}
+              heading={heading}
+              expandedIds={expandedIds}
+              onToggle={handleToggle}
+              expandAria={s.expandAria}
+            />
+          ))}
+        </List>
+      </Box>
     </Box>
   );
 }

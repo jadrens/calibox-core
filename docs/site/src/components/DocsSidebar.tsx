@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
@@ -11,19 +11,15 @@ import {
   Divider,
   Drawer,
   IconButton,
-  InputAdornment,
   List,
   ListItem,
   ListItemButton,
-  ListItemText,
-  TextField,
   Toolbar,
   Typography,
   alpha,
 } from "@mui/material";
 import CloseIcon from "@mui/icons-material/Close";
 import MenuBookIcon from "@mui/icons-material/MenuBook";
-import SearchIcon from "@mui/icons-material/Search";
 import ChevronRightIcon from "@mui/icons-material/ChevronRight";
 import DashboardIcon from "@mui/icons-material/DashboardOutlined";
 import TuneIcon from "@mui/icons-material/TuneOutlined";
@@ -42,6 +38,7 @@ import NetworkCheckIcon from "@mui/icons-material/NetworkCheck";
 import LoginIcon from "@mui/icons-material/LoginOutlined";
 import LogoutIcon from "@mui/icons-material/LogoutOutlined";
 import type { SvgIconComponent } from "@mui/icons-material";
+import { useReadingHeadings, type Heading } from "./reading/ReadingProgressContext";
 import { normalizePathname } from "@lib/site";
 import type { CategoryInfo, DocCategory, DocMeta } from "@lib/docs";
 import { stripLocalePrefix, UI_STRINGS, withLocalePath, type Locale } from "@lib/i18n";
@@ -151,7 +148,7 @@ function SidebarLinkRow({
   mono,
   icon: Icon,
   onNavigate,
-  onHashClick,
+  inPage,
 }: {
   label: string;
   href: string;
@@ -161,14 +158,13 @@ function SidebarLinkRow({
   mono?: boolean;
   icon?: SvgIconComponent;
   onNavigate?: () => void;
-  onHashClick?: (hash: string) => void;
+  inPage?: boolean;
 }) {
   const handleClick = (e: React.MouseEvent<HTMLAnchorElement>) => {
-    if (onHashClick) {
+    if (inPage) {
       const idx = href.indexOf("#");
       const hash = idx >= 0 ? href.slice(idx + 1) : "";
       const targetId = decodeURIComponent(hash);
-      onHashClick(targetId);
       const behavior: ScrollBehavior = window.matchMedia("(prefers-reduced-motion: reduce)").matches
         ? "instant"
         : "smooth";
@@ -256,7 +252,7 @@ function SidebarLinkRow({
           {subtitle ? (
             <Box
               component="span"
-              sx={{ display: "block", fontSize: "0.7rem", color: "text.disabled", lineHeight: 1.3 }}
+              sx={{ display: "block", fontSize: "0.7rem", color: "text.secondary", lineHeight: 1.3 }}
             >
               {subtitle}
             </Box>
@@ -268,7 +264,7 @@ function SidebarLinkRow({
             sx={{
               flexShrink: 0,
               fontSize: "0.75rem",
-              color: active ? "primary.main" : "text.disabled",
+              color: active ? "primary.main" : "text.secondary",
               opacity: active ? 0.8 : 1,
               whiteSpace: "nowrap",
             }}
@@ -290,7 +286,6 @@ function CollapsibleProtocolGroup({
   onToggle,
   currentSlug,
   currentHash,
-  onHashChange,
   onNavigate,
 }: {
   title: string;
@@ -301,7 +296,6 @@ function CollapsibleProtocolGroup({
   onToggle: () => void;
   currentSlug: string;
   currentHash: string;
-  onHashChange: (hash: string) => void;
   onNavigate?: () => void;
 }) {
   const hasActive = items.some((item) => currentSlug === item.slug && item.hash !== undefined);
@@ -323,7 +317,7 @@ function CollapsibleProtocolGroup({
           minHeight: 32,
           borderRadius: 1.5,
           textTransform: "none",
-          color: hasActive ? "text.secondary" : "text.disabled",
+          color: hasActive ? "text.secondary" : "text.secondary",
           "&:hover": { bgcolor: "action.hover", color: "text.primary" },
         }}
       >
@@ -350,7 +344,7 @@ function CollapsibleProtocolGroup({
           {title}
         </Box>
         {hint ? (
-          <Box component="span" sx={{ fontSize: "0.75rem", color: "text.disabled", fontWeight: 400 }}>
+          <Box component="span" sx={{ fontSize: "0.75rem", color: "text.secondary", fontWeight: 400 }}>
             {hint}
           </Box>
         ) : null}
@@ -377,7 +371,7 @@ function CollapsibleProtocolGroup({
               href={item.href}
               active={isLeafActive(item, currentSlug, currentHash)}
               onNavigate={onNavigate}
-              onHashClick={currentSlug === item.slug ? onHashChange : undefined}
+              inPage={currentSlug === item.slug}
             />
           ))}
         </List>
@@ -397,7 +391,7 @@ function SectionLabel({ children }: { children: React.ReactNode }) {
         fontWeight: 600,
         letterSpacing: "0.08em",
         textTransform: "uppercase",
-        color: "text.disabled",
+        color: "text.secondary",
       }}
     >
       {children}
@@ -418,8 +412,7 @@ function SidebarContent({
 }) {
   const s = UI_STRINGS[locale].sidebar;
   const activeCategory = inferActiveCategory(currentSlug);
-  const [filter, setFilter] = useState("");
-  const [currentHash, setCurrentHash] = useState("");
+  const { headings, activeHeadingId } = useReadingHeadings();
   const [inboundsOpen, setInboundsOpen] = useState(true);
   const [outboundsOpen, setOutboundsOpen] = useState(true);
 
@@ -427,40 +420,20 @@ function SidebarContent({
   const inboundsItems = useMemo(() => getInboundsItems(locale), [locale]);
   const outboundsItems = useMemo(() => getOutboundsItems(locale), [locale]);
 
-  useEffect(() => {
-    const syncHash = () => {
-      const raw = window.location.hash.replace(/^#/, "");
-      try {
-        setCurrentHash(decodeURIComponent(raw));
-      } catch {
-        setCurrentHash(raw);
+  // The deepest sidebar entry whose section contains the heading being read.
+  const currentHash = useMemo(() => {
+    const items = [...inboundsItems, ...outboundsItems].filter((i) => i.slug === currentSlug && i.hash);
+    const find = (hs: Heading[], section: string): string | null => {
+      for (const h of hs) {
+        const own = items.some((i) => i.hash === h.id) ? h.id : section;
+        if (h.id === activeHeadingId) return own;
+        const nested = find(h.children, own);
+        if (nested !== null) return nested;
       }
+      return null;
     };
-    syncHash();
-    window.addEventListener("hashchange", syncHash);
-    return () => window.removeEventListener("hashchange", syncHash);
-  }, [currentSlug]);
-
-  const normalizedFilter = filter.trim().toLowerCase();
-
-  const searchResults = useMemo(() => {
-    if (!normalizedFilter) return [];
-    const matches: DocMeta[] = [];
-    for (const group of groups) {
-      for (const doc of group.docs) {
-        if (
-          doc.title.toLowerCase().includes(normalizedFilter) ||
-          doc.slug.toLowerCase().includes(normalizedFilter) ||
-          doc.tag.toLowerCase().includes(normalizedFilter) ||
-          doc.description.toLowerCase().includes(normalizedFilter) ||
-          doc.categoryLabel.toLowerCase().includes(normalizedFilter)
-        ) {
-          matches.push(doc);
-        }
-      }
-    }
-    return matches;
-  }, [groups, normalizedFilter]);
+    return find(headings, "") ?? "";
+  }, [headings, activeHeadingId, inboundsItems, outboundsItems, currentSlug]);
 
   const activeDocs = useMemo(() => {
     return groups.find((g) => g.category.id === activeCategory)?.docs ?? [];
@@ -472,73 +445,7 @@ function SidebarContent({
       aria-label={s.navAria}
       sx={{ display: "flex", flexDirection: "column", gap: 1.5 }}
     >
-      <TextField
-        size="small"
-        fullWidth
-        value={filter}
-        onChange={(e) => setFilter(e.target.value)}
-        placeholder={s.filterPlaceholder}
-        aria-label={s.filterAria}
-        sx={{
-          "& .MuiOutlinedInput-root": {
-            borderRadius: 2,
-            fontSize: "0.84rem",
-            bgcolor: "action.hover",
-            "& fieldset": { borderColor: "transparent" },
-            "&:hover fieldset": { borderColor: "divider" },
-          },
-          "& .MuiOutlinedInput-input": {
-            py: 0.75,
-          },
-        }}
-        slotProps={{
-          input: {
-            startAdornment: (
-              <InputAdornment position="start" sx={{ mr: 0.5 }}>
-                <SearchIcon sx={{ fontSize: 16, color: "text.secondary" }} />
-              </InputAdornment>
-            ),
-            endAdornment: filter ? (
-              <InputAdornment position="end" sx={{ ml: 0.25 }}>
-                <IconButton
-                  size="small"
-                  aria-label={s.clearAria}
-                  onClick={() => setFilter("")}
-                  edge="end"
-                  sx={{ p: 0.25 }}
-                >
-                  <CloseIcon sx={{ fontSize: 14 }} />
-                </IconButton>
-              </InputAdornment>
-            ) : undefined,
-          },
-        }}
-      />
-
-      {normalizedFilter ? (
-        searchResults.length === 0 ? (
-          <Typography
-            variant="caption"
-            color="text.secondary"
-            sx={{ px: 1.25, py: 1, display: "block" }}
-          >
-            {s.noMatches}
-          </Typography>
-        ) : (
-          <List disablePadding sx={{ display: "flex", flexDirection: "column", gap: 0.35 }}>
-            {searchResults.map((doc) => (
-              <SidebarLinkRow
-                key={doc.slug}
-                label={doc.title}
-                subtitle={doc.categoryLabel}
-                href={withLocalePath(`/docs/${doc.slug}/`, locale)}
-                active={currentSlug === doc.slug}
-                onNavigate={onNavigate}
-              />
-            ))}
-          </List>
-        )
-      ) : activeCategory === "config" ? (
+      {activeCategory === "config" ? (
         <Box sx={{ display: "flex", flexDirection: "column", gap: 0.75 }}>
           <SectionLabel>{s.configSection}</SectionLabel>
           <List disablePadding sx={{ display: "flex", flexDirection: "column", gap: 0.125 }}>
@@ -567,7 +474,6 @@ function SidebarContent({
             onToggle={() => setInboundsOpen((prev) => !prev)}
             currentSlug={currentSlug}
             currentHash={currentHash}
-            onHashChange={setCurrentHash}
             onNavigate={onNavigate}
           />
 
@@ -582,7 +488,6 @@ function SidebarContent({
             onToggle={() => setOutboundsOpen((prev) => !prev)}
             currentSlug={currentSlug}
             currentHash={currentHash}
-            onHashChange={setCurrentHash}
             onNavigate={onNavigate}
           />
         </Box>

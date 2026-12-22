@@ -1,6 +1,6 @@
 ---
 title: WebAPI
-sidebar_position: 2
+sidebar_position: 3
 ---
 
 # WebAPI
@@ -14,34 +14,34 @@ api:
   redact-logs: true
 ```
 
-`calibox-webapi` 提供基于 `axum` 的 Clash 兼容 HTTP / WebSocket 控制器。
+`calibox-webapi` 是兼容 Clash 的 HTTP / WebSocket 控制器，使用 `axum` 编写．
 
 **`enable`**: `bool`
 
-默认 `false`。启停 HTTP / WS 控制器。
+是否启用 HTTP / WS 控制器．默认为 `false`．
 
 **`listen`**: `SocketAddr`
 
-默认 `127.0.0.1:19090`。监听非回环地址时 `secret` 必填。
+控制器的监听地址．默认为 `127.0.0.1:19090`．监听非回环地址时必须设置 `secret`．
 
 **`secret`**: `string`
 
-可选（非回环必填）。Bearer 令牌（WS 另支持 `?token=`）。
+访问控制器所需的 Bearer 令牌．WS 连接也可以通过 `?token=` 传递．监听回环地址时可选，监听非回环地址时必填．
 
 **`ui`**: `string`
 
-可选。静态面板目录，挂载至 `/ui/`（免鉴权）。
+静态面板所在的目录，挂载至 `/ui/`，访问时无需鉴权．可选．
 
 **`redact-logs`**: `bool`
 
-默认 `true`。日志脱敏口令、私钥等凭据。
+是否在日志中隐去口令、私钥等凭据．默认为 `true`．
 
 ## 鉴权与错误码
 
-- 配置非空 `secret`：REST 校验 `Authorization: Bearer <token>`（常数时间比较）；WS 同时支持 `?token=<token>`。`/ui/*` 静态资源免鉴权。
-- 空 `secret`：仅限回环使用，检查 `Host`、`Origin` 与 `Sec-Fetch-Site`。
-- 响应脱敏：上游 DNS URL 仅保留协议、主机与显式端口；日志过滤口令与私钥字段。
-- 错误返回 `{"message":"..."}`：`Invalid` / `InvalidDialer` → `400`，`NotFound` → `404`，`Timeout` → `504`，`Unsupported` → `501`，`Internal` → `500`。
+- `secret` 非空时，REST 请求校验 `Authorization: Bearer <token>`，比较耗时为常数．WS 还支持 `?token=<token>`．`/ui/*` 静态资源无需鉴权．
+- `secret` 为空时，控制器仅限回环地址使用，并检查 `Host`、`Origin` 与 `Sec-Fetch-Site`．
+- 响应中的上游 DNS URL 仅保留协议、主机与显式端口．日志会过滤口令与私钥字段．
+- 出错时返回 `{"message":"..."}`．`Invalid` 与 `InvalidDialer` 对应 `400`，`NotFound` 对应 `404`，`Timeout` 对应 `504`，`Unsupported` 对应 `501`，`Internal` 对应 `500`．
 
 ## 接口表
 
@@ -51,8 +51,8 @@ api:
 | --- | --- | --- |
 | `GET` | `/` | `{"hello":"clash"}` |
 | `GET` | `/version` | `{"version":"calibox-core <pkg>","premium":false,"meta":true}` |
-| `GET` | `/warnings` | 权限降级结构化告警列表（`warnings`）与探测能力（`capabilities`） |
-| `GET` / `PATCH` / `PUT` | `/configs` | 读取脱敏配置（含 `on-unprivileged`、`warnings-count`）/ 原子热改运行时项 / 重载 YAML |
+| `GET` | `/warnings` | 权限降级告警列表（`warnings`）与探测到的能力（`capabilities`） |
+| `GET` / `PATCH` / `PUT` | `/configs` | 读取脱敏配置（含 `on-unprivileged`、`warnings-count`）/ 原子修改运行时项 / 重载 YAML |
 | `GET` / `DELETE` | `/configs/overrides` | 查看或清空 `config.db` 覆盖项（单项：`DELETE /configs/overrides/{key}`） |
 
 ### 策略组、节点与拨号链
@@ -61,7 +61,7 @@ api:
 | --- | --- | --- |
 | `GET` | `/proxies`、`/proxies/{name}` | 可见策略组与节点状态 |
 | `PUT` | `/proxies/{name}` | `{"name":"<成员>"}` 切换选择组（返回 `204`） |
-| `GET` | `/proxies/{name}/delay` | 测速（`url` 必填，`timeout` 默认 `5000`，`expected`，`unified`） |
+| `GET` | `/proxies/{name}/delay` | 测速（`url` 必填，`timeout` 默认为 `5000`，另有 `expected`、`unified`） |
 | `GET` | `/group`、`/group/{name}/delay` | 策略组列表与测速 |
 | `GET` | `/dialers`、`/dialers/{name}` | 拨号覆盖快照（`default`、`override`、`selected`、`now`、`groups`） |
 | `PUT` / `DELETE` | `/dialers/{name}` | 覆盖或清除前置拨号节点（受 `allowed-dialer-group` 限制） |
@@ -72,7 +72,7 @@ api:
 | --- | --- | --- |
 | `GET` | `/rules` | 有序路由规则快照 |
 | `GET` | `/users` | 全局用户统计与剩余配额 |
-| `GET` / `DELETE` | `/stats` | 多维累计流量统计 / 清零历史 |
+| `GET` / `DELETE` | `/stats` | 多维累计流量统计 / 清空历史 |
 | `GET` / `DELETE` | `/connections`、`DELETE /connections/{id}` | REST 快照或 WS 推送 / 关闭连接 |
 | `GET` | `/traffic`、`/logs`、`/memory` | NDJSON 或 WS 实时流（`interval` `100–60000 ms`） |
 
@@ -81,9 +81,9 @@ api:
 | Method | Path | 说明 |
 | --- | --- | --- |
 | `GET` | `/dns/query` | 查询内置 DNS（`name`、`type`） |
-| `POST` | `/cache/dns/flush` / `/cache/fakeip/flush` | 清普通缓存 / 清 Fake-IP 租约（旧 IP 隔离至到期） |
+| `POST` | `/cache/dns/flush` / `/cache/fakeip/flush` | 清空普通缓存 / 清空 Fake-IP 租约（旧 IP 隔离至到期） |
 | `POST` | `/restart` / `/network/changed` | 进程内重启 / 通知网络变更 |
-| `POST` | `/upgrade`、`/upgrade/geo`、`/upgrade/ui` | 在线更新（未配置源返回 `501`） |
+| `POST` | `/upgrade`、`/upgrade/geo`、`/upgrade/ui` | 在线更新（未配置更新源时返回 `501`） |
 | `GET` | `/route/slots` | 动态规则槽位 |
 | `GET`/`POST`/`PATCH`/`DELETE` | `/route/rules`、`/{id}` | 动态路由规则（`route.db`） |
 | `GET` / `POST` | `/mitm/ca.crt`、`/mitm/ca`、`/mitm/ca/regenerate` | MITM 根证书下载、信息与轮换 |
@@ -92,7 +92,7 @@ api:
 | `GET` / `PATCH` | `/capture/status` | 抓包与 MITM 动态开关 |
 | `GET`/`DELETE` | `/capture/requests`、`/{id}`、`/{id}/frames` | 抓包记录检索与清空 |
 | `GET` | `/capture/ws` | WS 实时抓包推送（可选 `?exchange_id=`） |
-| `GET` | `/ui`、`/ui/`、`/ui/{*path}` | 免鉴权静态控制面板（SPA 回退，单文件上限 `32 MiB`） |
+| `GET` | `/ui`、`/ui/`、`/ui/{*path}` | 静态控制面板，无需鉴权（SPA 回退，单文件上限 `32 MiB`） |
 
 ## SQLite 持久化文件（`data-dir`）
 

@@ -28,43 +28,43 @@ sniffer:
   skip-dst-address: ['192.168.0.4/32']
 ```
 
-Extracts domain names from the first packet of TCP/UDP flows (HTTP `Host`, TLS SNI, QUIC Initial SNI) for routing and optional destination override.
+Reads the domain name from the first packets of a TCP or UDP flow. The sources are the HTTP `Host` header, the TLS SNI and the QUIC Initial SNI. The domain is used for routing and can also replace the destination.
 
 **`enable`**: `bool`
 
-Default `false`. Hot-updatable via `PATCH /configs` (`sniffing`).
+Whether to enable sniffing. Default value is `false`. It can be changed at runtime with `PATCH /configs` (`sniffing`).
 
 **`enable-parse-pure-ip`**: `bool`
 
-Default `true`. Sniff raw IP destinations.
+Whether to sniff connections whose destination is an IP address. Default value is `true`.
 
 **`enable-force-dns-mapping`**: `bool`
 
-Default `true`. Continue sniffing connections restored from Fake-IP.
+Whether to sniff connections whose domain was already restored from a Fake-IP. Default value is `true`.
 
 **`enable-override-destination`**: `bool`
 
-Default `true`. Override outbound destination with the sniffed domain.
+Whether to replace the outbound destination with the sniffed domain. Default value is `true`.
 
 **`timeout`**: `u64`
 
-Default `100` ms (range `1..=10000`). Total deadline for initial packet sniffing.
+The total time allowed for sniffing the initial packets, in milliseconds. Default value is `100`. The valid range is `1..=10000`.
 
 **`sniff`**: `{ http?, tls?, quic? }`
 
-Optional. Uses defaults below when omitted; when set, **only declared protocols with non-empty `ports` run**.
+The protocols to sniff. Optional. If not specified, the defaults below are used. If specified, only the listed protocols with non-empty `ports` are sniffed.
 
 **`force-domain`**: `[string]`
 
-Default `[]`. Exact, `*.`, or `+.` patterns forced through sniffing.
+Domains that are always sniffed. Default value is `[]`. Supports exact names, `*.` and `+.` patterns.
 
 **`skip-domain`**: `[string]`
 
-Default `[]`. Patterns excluded from sniffing and override.
+Domains excluded from sniffing and destination override. Default value is `[]`.
 
 **`skip-src-address` / `skip-dst-address`**: `[string]`
 
-Default `[]`. Source or destination IP/CIDR exclusions.
+Source or destination IPs and CIDRs excluded from sniffing. Default value is `[]`.
 
 ### SniffProtocolObject
 
@@ -78,18 +78,18 @@ sniffer:
 
 **`ports`**: `[u16 | string]`
 
-Single port integers or `'start-end'` ranges (`1..=65535`).
+The ports to sniff. Each item is an integer or a range written as `'start-end'`. Ports must be in `1..=65535`.
 
 **`enable-override-destination`**: `bool`
 
-Optional per-protocol override of the top-level setting.
+Overrides the top-level setting for this protocol. Optional.
 
 ## Defaults & Order
 
 | Protocol | Default Ports | Buffer Limit | Notes |
 | --- | --- | --- | --- |
-| `http` | `[80, '8080-8880']` | 8 KiB (16 KiB total) | HTTP/1.x `Host`, ignores IP literals |
-| `tls` | `[443, 8443]` | 16 KiB | Single/multi-record `ClientHello` SNI |
-| `quic` | `[443, 8443]` | 4 datagrams | QUIC v1/v2 Initial decrypted `CRYPTO` SNI |
+| `http` | `[80, '8080-8880']` | 8 KiB (16 KiB total) | HTTP/1.x `Host`; IP literals are ignored |
+| `tls` | `[443, 8443]` | 16 KiB | SNI of a `ClientHello` in one or more records |
+| `quic` | `[443, 8443]` | 4 datagrams | SNI from the decrypted `CRYPTO` frames of a QUIC v1/v2 Initial |
 
-Order: DNS hijack → Fake-IP restore → `skip-*` filters → sniff → `route`.
+Each connection goes through DNS hijack, Fake-IP restore, the `skip-*` filters, sniffing and `route`, in this order.

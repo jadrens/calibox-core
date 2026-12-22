@@ -23,43 +23,45 @@ capture: {}
 proxy: {}
 ```
 
-根结构体启用 `#[serde(deny_unknown_fields, rename_all = "kebab-case")]`，未知字段在解析阶段直接报错。仅接受 `.yaml` / `.yml` 后缀。相对路径均相对 YAML 文件所在目录解析。
+配置文件只接受 `.yaml` 和 `.yml` 后缀．相对路径以 YAML 文件所在目录为基准．
+
+根结构体启用了 `#[serde(deny_unknown_fields, rename_all = "kebab-case")]`，遇到未知字段时解析报错．
 
 **`config`**: [ConfigObject](/docs/config/config/)
 
-内核运行参数、数据目录、日志、进程查询、持久化与在线更新。
+内核运行参数，包括数据目录、日志、进程查询、持久化和在线更新．
 
 **`perf`**: [PerfObject](/docs/config/perf/)
 
-性能预设档位、IP/域名匹配器、缓存尺寸、分配器调优与 SIMD 加速分发。默认 `profile: client`（兼容别名 `balanced`）。
+性能参数，包括预设档位、IP 和域名匹配器、缓存大小、内存分配器与 SIMD．默认为 `profile: client`（兼容别名 `balanced`）．
 
 **`stats`**: [StatsObject](/docs/config/stats/)
 
-按需流量统计开关与 `stat.db` 持久化。默认跟随 `api.enable`。
+流量统计开关，以及 `stat.db` 持久化设置．默认跟随 `api.enable`．
 
 **`api`**: [ApiObject](/docs/config/api/)
 
-REST/WebSocket 控制器与 `/ui` 静态面板。默认 `enable: false`。接口全表见 [WebAPI](/docs/other/webapi/)。
+REST/WebSocket 控制器与 `/ui` 静态面板．默认为 `enable: false`．接口列表见 [WebAPI](/docs/other/webapi/)．
 
 **`users`**: \[[UserObject](/docs/config/users/)\]
 
-全局用户目录与共享 `traffic-limit` 硬配额。默认空数组。
+全局用户列表，可以用 `traffic-limit` 设置跨入站共享的流量配额．默认为空数组．
 
 **`inbounds`**: \[[InboundObject](/docs/config/inbounds/)\]
 
-入站监听器列表。**必填**（至少 1 项）。
+入站监听器列表．必填，至少包含 1 项．
 
 **`outbounds`**: \[[OutboundObject](/docs/config/outbounds/)\]
 
-出站节点列表。`DIRECT` 与 `REJECT` 始终内置，可同名覆盖。
+出站节点列表．`DIRECT` 与 `REJECT` 始终内置，可以用同名节点覆盖．
 
 **`groups`**: \[[GroupObject](/docs/config/group/)\]
 
-`select` 选择组与 `dialer` 前置拨号器组。默认空数组。
+策略组列表，包括 `select` 选择组与 `dialer` 前置拨号组．默认为空数组．
 
 **`route`**: `[string]`
 
-有序路由规则、`SLOT` 动态规则锚点与 `LUA` 选路脚本。**必填**（至少 1 项）。见 [route / 路由](/docs/config/route/)。
+路由规则列表，按顺序匹配．必填，至少包含 1 项．`SLOT` 用于标记动态规则的插入位置，`LUA` 用于调用选路脚本．详见 [route / 路由](/docs/config/route/)．
 
 **`qos`**: [QosObject](/docs/config/qos/)
 
@@ -67,23 +69,23 @@ REST/WebSocket 控制器与 `/ui` 静态面板。默认 `enable: false`。接口
 
 **`dns`**: [DnsObject](/docs/config/dns/)
 
-双栈 Fake-IP DNS 服务、上游解析器、静态 `hosts` 与 53 端口劫持。默认 `enable: true`、`127.0.0.1:1053`。
+Fake-IP DNS 服务，支持 IPv4 和 IPv6，并可设置上游解析器、静态 `hosts` 与 53 端口劫持．默认为 `enable: true`，监听 `127.0.0.1:1053`．
 
 **`sniffer`**: [SnifferObject](/docs/config/sniffer/)
 
-HTTP `Host`、TLS SNI 与 QUIC Initial SNI 首包嗅探。默认 `enable: false`。
+从首包中嗅探 HTTP `Host`、TLS SNI 与 QUIC Initial SNI．默认为 `enable: false`．
 
 **`mitm`**: [MitmObject](/docs/config/mitm/)
 
-本地 HTTPS 解密、根 CA 与 Rewrite 规则。默认 `enable: false`。
+本地 HTTPS 解密，包括根 CA 与 Rewrite 规则．默认为 `enable: false`．
 
 **`capture`**: [CaptureObject](/docs/config/capture/)
 
-HTTP / MITM HTTPS 环形报文抓包。默认 `enable: false`。
+抓取 HTTP 和 MITM HTTPS 报文，存入环形缓冲．默认为 `enable: false`．
 
 **`proxy`**: [ProxyObject](/docs/config/tun/)
 
-平台 `tun` 透明接管与桌面 `system-proxy`。默认未启用。
+透明代理 `tun` 与桌面系统代理 `system-proxy`．默认不启用．
 
 ## CLI 启动与校验
 
@@ -93,11 +95,13 @@ calibox-core --check -c config.yaml          # 仅校验（别名 -t）
 calibox-core -d /etc/calibox -c config.yaml  # 指定工作目录
 ```
 
+全部选项见 [命令行](/docs/other/cli/)．
+
 ## 完整配置（全量选项 YAML）
 
-以下内容与 `examples/linux.yaml` 保持一致，覆盖全部 14 个顶级块及可选变体字段。
+以下内容与 `examples/linux.yaml` 一致，包含全部 14 个顶级块和可选的变体字段．
 
-> 注意：`fec.recovery`、`fec.overhead-price-milli`、`fec.exogenous-delay-filter` 仅存在于 `feat/adtp-recovery-v2` 分支，`main` 会拒绝这些字段，见 [ADTP](/docs/protocols/adtp/)。
+> 注意：`fec.recovery`、`fec.overhead-price-milli` 和 `fec.exogenous-delay-filter` 只存在于 `feat/adtp-recovery-v2` 分支．`main` 会拒绝这些字段，见 [ADTP](/docs/protocols/adtp/)．
 
 ```yaml
 # Calibox Linux 配置示例（校验命令：cargo run --locked -- --check -c examples/linux.yaml）

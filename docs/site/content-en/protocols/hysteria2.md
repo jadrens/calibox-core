@@ -7,30 +7,38 @@ sidebar_position: 3
 
 ## Definition
 
-Hysteria 2 (`calibox-hy2`) is a QUIC / HTTP/3 proxy protocol (`xray-quinn`, `xray-h3`, `shaped-rustls`). All traffic runs over UDP, authentication uses HTTP/3 `POST /auth`, and unauthenticated requests are answered by the configured `masque` disguise handler.
+Hysteria 2 (`calibox-hy2`) is a proxy protocol over QUIC / HTTP/3, built on `xray-quinn`, `xray-h3`, and `shaped-rustls`. All traffic runs over UDP. Clients authenticate with an HTTP/3 `POST /auth` request. Unauthenticated requests are answered by the configured `masque` handler.
 
 ## Wire Format & Encapsulation
 
 ![Hysteria 2 wire encapsulation and obfuscation](/diagrams/en/hy2-wire.svg)
 
-- **Outer UDP & port hopping**: single port or hopping range (`hop-interval >= 5s`; server `hop-ports` up to `256` sockets).
-- **Salamander (optional)**: `8B random salt + (payload XOR BLAKE2b-256(password || salt))`; reduces max QUIC `udp-mtu` by 8B and disables UDP GSO.
-- **QUIC v1 / TLS 1.3 (`h3`)**: client Chrome Parrot enabled by default; supports mTLS, custom CA, SHA-256 leaf pinning, and `ECHConfigList`.
-- **HTTP/3 multiplexing**: TCP streams open with frame type `0x401`; UDP uses QUIC `DATAGRAM` with `SessionID + PacketID` fragmentation/reassembly; unauthenticated requests hit `masque` (`404`, `string`, `file`, or `proxy`).
+- **UDP port**: a single port or a hopping range. The client requires `hop-interval >= 5s`. The server opens up to `256` sockets for `hop-ports`.
+- **Salamander** (optional): packets are sent as `8B random salt + (payload XOR BLAKE2b-256(password || salt))`. This lowers the maximum QUIC `udp-mtu` by 8B and disables UDP GSO.
+- **QUIC v1 / TLS 1.3 (`h3`)**: Chrome Parrot is enabled by default on the client. mTLS, custom CA, SHA-256 leaf pinning, and `ECHConfigList` are supported.
+- **HTTP/3 multiplexing**: TCP streams open with frame type `0x401`. UDP uses QUIC `DATAGRAM`, with fragmentation and reassembly by `SessionID + PacketID`. Unauthenticated requests go to `masque` (`404`, `string`, `file`, or `proxy`).
 
 ## Handshake & Lifecycle
 
 ![Hysteria 2 lifecycle and Brutal negotiation](/diagrams/en/hy2-cc-lifecycle.svg)
 
-1. Pre-auth handshake runs under standard BBR.
-2. Client sends `POST /auth` with `Hysteria-Auth` and `Hysteria-CC-RX`; server replies HTTP **`233`** with `Hysteria-CC-RX` and `Hysteria-UDP`.
-3. Optional 0-RTT buffers up to `64` early `0x401` streams per connection; rejected early data resends once up to `64 KiB` per stream.
-4. Unauthenticated connections close after `10s` idle; max `32` concurrent disguise requests per connection.
+1. The handshake runs under standard BBR until authentication completes.
+2. The client sends `POST /auth` with `Hysteria-Auth` and `Hysteria-CC-RX`. The server replies with HTTP `233`, `Hysteria-CC-RX`, and `Hysteria-UDP`.
+3. With 0-RTT (optional), up to `64` early `0x401` streams are buffered per connection. Rejected early data is resent once, up to `64 KiB` per stream.
+4. Unauthenticated connections are closed after `10s` idle. Each connection can have at most `32` concurrent disguise requests.
 
 ## Core Mechanisms
 
-- **Brutal congestion control** (1024-base rates, min `0.5 Mbps`): `brutal` paces at `min(local up, peer down)` (falls back to BBR if missing/auto/0); `force-brutal` ignores peer `down`. Loss compensation uses 5×1s buckets (`>= 50` samples, capped at `+25%`).
-- **Chrome Parrot**: advertises Chrome transport parameters (`6 MiB` stream, `15 MiB` conn, `30s` idle, `100` bidi / `103` uni streams, `1250B` Initial, `8B` CID). Automatically disabled when `enable-zero-rtt: true`, `ech-config` is set, or `disable-chrome-parrot: true`.
-- **Fullcone UDP & tickets**: `Datagram::reply_peer()` preserves real sender IPs for numeric IP flows sharing a `session`. Server TLS uses a stateless in-memory `Ticketer`.
+**Brutal congestion control** uses 1024-base rates with a minimum of `0.5 Mbps`.
+
+- `brutal` paces at `min(local up, peer down)`. If a rate is missing, auto, or 0, it falls back to BBR.
+- `force-brutal` ignores the peer `down`.
+- Loss compensation uses 5×1s buckets. It needs `>= 50` samples and is capped at `+25%`.
+
+**Chrome Parrot** advertises the transport parameters of Chrome: `6 MiB` stream window, `15 MiB` connection window, `30s` idle timeout, `100` bidi / `103` uni streams, `1250B` Initial, and `8B` CID. It is disabled automatically when `enable-zero-rtt: true`, `ech-config`, or `disable-chrome-parrot: true` is set.
+
+**Fullcone UDP** keeps the real sender IP. `Datagram::reply_peer()` returns it for numeric IP flows that share a `session`.
+
+**Session tickets** on the server are handled by a stateless in-memory `Ticketer`.
 
 See [Overview](/docs/config/overview/), [inbounds](/docs/config/inbounds/), and [outbounds](/docs/config/outbounds/) for YAML syntax.

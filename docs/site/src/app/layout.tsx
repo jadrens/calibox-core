@@ -9,8 +9,9 @@ import "./globals.css";
 import { ThemeProvider } from "@theme/ThemeProvider";
 import { THEME_INIT_SCRIPT } from "@theme/bootstrap";
 import ThemeRegistry from "@theme/ThemeRegistry";
+import LocaleShell from "@components/LocaleShell";
 import Navbar from "@components/Navbar";
-import { SITE_DESCRIPTION, SITE_NAME, SITE_TITLE } from "@lib/site";
+import { DOCS_ICON_SRC, SITE_DESCRIPTION, SITE_NAME, SITE_TITLE } from "@lib/site";
 
 export const metadata: Metadata = {
   title: {
@@ -18,6 +19,7 @@ export const metadata: Metadata = {
     template: `%s | ${SITE_NAME}`,
   },
   description: SITE_DESCRIPTION,
+  icons: { icon: DOCS_ICON_SRC },
 };
 
 export const viewport: Viewport = {
@@ -44,12 +46,7 @@ export default function RootLayout({
         <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
       </head>
       <body className="min-h-screen antialiased" suppressHydrationWarning>
-        <a
-          href="#main-content"
-          className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-[11000] focus:px-4 focus:py-2 focus:rounded-lg focus:bg-[var(--paper)] focus:text-[var(--foreground)] focus:shadow-lg"
-        >
-          跳至正文
-        </a>
+        <LocaleShell />
         <AppRouterCacheProvider>
           <ThemeProvider>
             <ThemeRegistry>

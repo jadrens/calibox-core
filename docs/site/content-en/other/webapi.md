@@ -1,6 +1,6 @@
 ---
 title: WebAPI
-sidebar_position: 2
+sidebar_position: 3
 ---
 
 # WebAPI
@@ -14,34 +14,41 @@ api:
   redact-logs: true
 ```
 
-Clash-compatible HTTP / WebSocket control plane powered by `axum` (`calibox-webapi`).
+WebAPI is a Clash-compatible controller over HTTP and WebSocket. It is implemented in `calibox-webapi` with `axum`.
 
 **`enable`**: `bool`
 
-Default `false`. Enables the HTTP/WS controller.
+Whether to enable the HTTP/WS controller. Default value is `false`.
 
 **`listen`**: `SocketAddr`
 
-Default `127.0.0.1:19090`. Non-loopback binding requires a non-empty `secret`.
+The address the controller listens on. Default value is `127.0.0.1:19090`. A non-loopback address requires a non-empty `secret`.
 
 **`secret`**: `string`
 
-Optional (required on non-loopback). Bearer token (WS also accepts `?token=`).
+The Bearer token for the controller. WS also accepts it as `?token=`. Required when `listen` is a non-loopback address, optional otherwise.
 
 **`ui`**: `string`
 
-Optional static dashboard directory mounted at `/ui/` (unauthenticated).
+The directory of a static dashboard, served at `/ui/` without authentication. Optional.
 
 **`redact-logs`**: `bool`
 
-Default `true`. Redacts credentials and private keys from log streams.
+Whether to redact credentials and private keys from log streams. Default value is `true`.
 
 ## Auth & Errors
 
-- Non-empty `secret`: REST checks `Authorization: Bearer <token>` in constant time; WS also accepts `?token=`. `/ui/*` static assets bypass auth.
-- Empty `secret`: loopback-only checks on `Host`, `Origin`, and `Sec-Fetch-Site`.
-- Responses redact upstream DNS URLs to scheme, host, and explicit port.
-- Error codes: `Invalid`/`InvalidDialer` → `400`, `NotFound` → `404`, `Timeout` → `504`, `Unsupported` → `501`, `Internal` → `500`.
+- When `secret` is set, REST requests must carry `Authorization: Bearer <token>`. The token is compared in constant time. WS also accepts `?token=`. Static assets under `/ui/*` do not require authentication.
+- When `secret` is empty, only loopback access is allowed. `Host`, `Origin`, and `Sec-Fetch-Site` are checked.
+- Upstream DNS URLs in responses are reduced to the scheme, host, and explicit port.
+
+Errors map to the following HTTP status codes:
+
+- `Invalid`/`InvalidDialer`: `400`
+- `NotFound`: `404`
+- `Timeout`: `504`
+- `Unsupported`: `501`
+- `Internal`: `500`
 
 ## Endpoints
 

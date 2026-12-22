@@ -32,28 +32,40 @@ export interface UiStrings {
     protocols: string;
     config: string;
     other: string;
-    switchLabel: string;
     switchAria: string;
     drawerSubtitle: string;
     menuAria: string;
     closeAria: string;
     mainNavAria: string;
+    skip: string;
+    backToTop: string;
+    toggleTheme: string;
+    toLight: string;
+    toDark: string;
+  };
+  search: {
+    button: string;
+    open: string;
+    close: string;
+    placeholder: string;
+    results: string;
+    empty: (query: string) => string;
+    failed: string;
+  };
+  code: {
+    copy: string;
+    copied: string;
+    expand: (lines: number) => string;
+    collapse: string;
   };
   home: {
     subtitle: string;
-    configBtn: string;
-    protocolsBtn: string;
-    otherBtn: string;
+    start: string;
     browseAll: string;
   };
   docsIndex: {
     title: string;
     subtitle: (count: number) => string;
-    all: (count: number) => string;
-    searchPlaceholder: string;
-    searchAria: string;
-    clearAria: string;
-    empty: (query: string) => string;
   };
   article: {
     docsBreadcrumb: string;
@@ -61,10 +73,6 @@ export interface UiStrings {
     next: string;
   };
   sidebar: {
-    filterPlaceholder: string;
-    filterAria: string;
-    clearAria: string;
-    noMatches: string;
     navAria: string;
     mobileButton: string;
     mobileTitle: string;
@@ -99,28 +107,40 @@ export const UI_STRINGS: Record<Locale, UiStrings> = {
       protocols: "协议",
       config: "配置",
       other: "其他",
-      switchLabel: "EN",
-      switchAria: "Switch to English",
-      drawerSubtitle: "Rust 网络管理内核手册",
+      switchAria: "切换语言",
+      drawerSubtitle: "Rust 网络代理内核文档",
       menuAria: "打开导航菜单",
       closeAria: "关闭菜单",
       mainNavAria: "主导航",
+      skip: "跳至正文",
+      backToTop: "回到顶部",
+      toggleTheme: "切换主题",
+      toLight: "切换到浅色模式",
+      toDark: "切换到深色模式",
+    },
+    search: {
+      button: "搜索",
+      open: "搜索文档",
+      close: "关闭搜索",
+      placeholder: "搜索页面、章节或字段名",
+      results: "搜索结果",
+      empty: (query) => `没有找到与「${query}」匹配的内容．`,
+      failed: "搜索索引加载失败，请刷新页面后重试．",
+    },
+    code: {
+      copy: "复制代码",
+      copied: "已复制",
+      expand: (lines) => `展开全部 ${lines} 行`,
+      collapse: "收起",
     },
     home: {
-      subtitle: "Rust 网络代理与流量管理内核 · Linux / Android ARM64",
-      configBtn: "配置",
-      protocolsBtn: "协议",
-      otherBtn: "其他",
-      browseAll: "浏览全部文档 →",
+      subtitle: "用 Rust 编写的网络代理内核，运行于 Linux 和 Android（arm64）．",
+      start: "配置概览",
+      browseAll: "全部文档",
     },
     docsIndex: {
       title: "文档目录",
-      subtitle: (count) => `按「配置」「协议」「其他」索引全部 ${count} 篇技术文档。`,
-      all: (count) => `全部 (${count})`,
-      searchPlaceholder: "搜索标题、路径或关键词...",
-      searchAria: "搜索文档",
-      clearAria: "清空搜索",
-      empty: (query) => `没有找到与「${query}」匹配的文档。`,
+      subtitle: (count) => `共 ${count} 篇，分为配置、协议和其他三类．`,
     },
     article: {
       docsBreadcrumb: "文档",
@@ -128,10 +148,6 @@ export const UI_STRINGS: Record<Locale, UiStrings> = {
       next: "下一篇",
     },
     sidebar: {
-      filterPlaceholder: "筛选文档...",
-      filterAria: "筛选侧边栏文档",
-      clearAria: "清除筛选",
-      noMatches: "无匹配页面",
       navAria: "文档导航",
       mobileButton: "文档目录",
       mobileTitle: "文档目录",
@@ -149,7 +165,7 @@ export const UI_STRINGS: Record<Locale, UiStrings> = {
       empty: "暂无标题",
       openAria: "打开本页目录",
       closeAria: "关闭目录",
-      expandAria: (text) => `展开或折叠章节: ${text}`,
+      expandAria: (text) => `展开或折叠章节：${text}`,
     },
     footer: {
       subtitle: "Rust 网络代理内核文档",
@@ -164,28 +180,40 @@ export const UI_STRINGS: Record<Locale, UiStrings> = {
       protocols: "Protocols",
       config: "Config",
       other: "Other",
-      switchLabel: "中文",
-      switchAria: "切换到中文",
-      drawerSubtitle: "Rust Network Core Manual",
+      switchAria: "Switch language",
+      drawerSubtitle: "Rust network proxy core",
       menuAria: "Open navigation menu",
       closeAria: "Close menu",
       mainNavAria: "Main navigation",
+      skip: "Skip to content",
+      backToTop: "Back to top",
+      toggleTheme: "Toggle theme",
+      toLight: "Switch to light mode",
+      toDark: "Switch to dark mode",
+    },
+    search: {
+      button: "Search",
+      open: "Search the docs",
+      close: "Close search",
+      placeholder: "Search pages, sections or field names",
+      results: "Search results",
+      empty: (query) => `No results for "${query}".`,
+      failed: "The search index failed to load. Reload the page to try again.",
+    },
+    code: {
+      copy: "Copy code",
+      copied: "Copied",
+      expand: (lines) => `Show all ${lines} lines`,
+      collapse: "Show less",
     },
     home: {
-      subtitle: "Rust network proxy & traffic core · Linux / Android ARM64",
-      configBtn: "Config",
-      protocolsBtn: "Protocols",
-      otherBtn: "Other",
-      browseAll: "Browse all docs →",
+      subtitle: "A network proxy core written in Rust. Runs on Linux and Android (arm64).",
+      start: "Configuration overview",
+      browseAll: "All pages",
     },
     docsIndex: {
       title: "Documentation",
-      subtitle: (count) => `Browse all ${count} pages across Config, Protocols, and Other.`,
-      all: (count) => `All (${count})`,
-      searchPlaceholder: "Search title, path, or keyword...",
-      searchAria: "Search docs",
-      clearAria: "Clear search",
-      empty: (query) => `No documents matching "${query}".`,
+      subtitle: (count) => `${count} pages in three sections: Config, Protocols and Other.`,
     },
     article: {
       docsBreadcrumb: "Docs",
@@ -193,16 +221,12 @@ export const UI_STRINGS: Record<Locale, UiStrings> = {
       next: "Next",
     },
     sidebar: {
-      filterPlaceholder: "Filter docs...",
-      filterAria: "Filter sidebar docs",
-      clearAria: "Clear filter",
-      noMatches: "No matches",
       navAria: "Documentation navigation",
       mobileButton: "Contents",
       mobileTitle: "Contents",
       mobileCloseAria: "Close navigation",
       overview: "Overview",
-      commonFields: "Common Fields",
+      commonFields: "Common fields",
       inboundsGroup: "inbounds",
       outboundsGroup: "outbounds",
       inboundsHint: "",
@@ -217,7 +241,7 @@ export const UI_STRINGS: Record<Locale, UiStrings> = {
       expandAria: (text) => `Toggle section: ${text}`,
     },
     footer: {
-      subtitle: "Rust network core manual",
+      subtitle: "Rust network proxy core",
       config: "Config",
       protocols: "Protocols",
       other: "Other",

@@ -16,7 +16,7 @@ inbounds:
         password: my-password
 ```
 
-Required non-empty list of inbound listeners. All inbounds enforce `deny_unknown_fields` and forbid `bind-address`.
+A list of inbound listeners. Required. Must not be empty. Inbounds use `deny_unknown_fields`, so unknown fields are rejected. `bind-address` is not allowed.
 
 | `type` | Reference |
 | --- | --- |
@@ -30,23 +30,23 @@ Required non-empty list of inbound listeners. All inbounds enforce `deny_unknown
 
 **`name`**: `string`
 
-Required unique identifier referenced by `IN-NAME`, `proxy.tun.inbound`, and `proxy.system-proxy.inbound`.
+The name of the inbound. Required. It must be unique. It is referenced by `IN-NAME`, `proxy.tun.inbound` and `proxy.system-proxy.inbound`.
 
 **`type`**: `string`
 
-Required protocol: `http` | `https` | `socks5` | `mixed` | `tproxy` | `ss` | `ss2022` | `hy2` | `vless`.
+The protocol of the inbound. Required. Available values: `http`, `https`, `socks5`, `mixed`, `tproxy`, `ss`, `ss2022`, `hy2`, `vless`.
 
 **`listen`**: `string`
 
-Required `IP:port`. Ports `< 1024` require `CAP_NET_BIND_SERVICE`.
+The address to listen on, written as `IP:port`. Required. Ports `< 1024` require `CAP_NET_BIND_SERVICE`.
 
 **`interface-name`**: `string`
 
-Optional `1..=15` byte interface name for `SO_BINDTODEVICE` (`CAP_NET_RAW`). Distinct interfaces may share the same port.
+The interface to bind to with `SO_BINDTODEVICE`. The name must be `1..=15` bytes long. Optional. Requires `CAP_NET_RAW`. Inbounds on different interfaces can use the same port.
 
 **`users`**: \[[UserObject](#userobject)\]
 
-Optional authentication list; unauthenticated when omitted.
+The users allowed to connect. Optional. If not specified, authentication is disabled.
 
 ### UserObject
 
@@ -62,15 +62,15 @@ inbounds:
 
 **`username`**: `string`
 
-Inline username (mutually exclusive with `user`).
+The username, written inline. Cannot be used with `user`.
 
 **`password`**: `string`
 
-Inline password (mutually exclusive with `user`).
+The password, written inline. Cannot be used with `user`.
 
 **`user`**: `string` | `{ name: string }` | `{ id: string | uint64 }`
 
-Reference to a top-level `users` entry.
+A reference to an entry in the top-level `users`.
 
 ## HTTP
 
@@ -84,11 +84,11 @@ inbounds:
         password: my-password
 ```
 
-HTTP/1.1 and `CONNECT` proxy (TCP only). Returns `407` on auth failure and `502` on dial failure (never falls back to direct).
+An HTTP/1.1 and `CONNECT` proxy. TCP only. It returns `407` when authentication fails and `502` when dialing fails. It never falls back to a direct connection.
 
 **`users`**: \[[UserObject](#userobject)\]
 
-Optional Basic auth list (`username` cannot contain `:`).
+The users for Basic authentication. Optional. `username` cannot contain `:`.
 
 ## HTTPS
 
@@ -105,15 +105,15 @@ inbounds:
         password: my-password
 ```
 
-TLS-wrapped HTTP/1.1 and `CONNECT` proxy (TCP only). Only `type: https` accepts `tls`.
+An HTTP/1.1 and `CONNECT` proxy over TLS. TCP only. Of the HTTP, SOCKS5 and Mixed inbounds, only `type: https` accepts `tls`.
 
 **`tls`**: [TlsObject](#tlsobject)
 
-Required server certificate and private key.
+The certificate and private key of the server. Required.
 
 **`users`**: \[[UserObject](#userobject)\]
 
-Optional Basic auth list.
+The users for Basic authentication. Optional.
 
 ### TlsObject
 
@@ -125,11 +125,11 @@ tls:
 
 **`cert`**: `string`
 
-Required PEM certificate chain path (relative to YAML directory).
+The path of the PEM certificate chain. Required. Relative paths are resolved from the directory of the YAML file.
 
 **`key`**: `string`
 
-Required PEM private key path (relative to YAML directory).
+The path of the PEM private key. Required. Relative paths are resolved from the directory of the YAML file.
 
 ## SOCKS5
 
@@ -143,11 +143,11 @@ inbounds:
         password: my-password
 ```
 
-Supports TCP `CONNECT` and `UDP ASSOCIATE`. Handshake timeout `30s`; max `64` UDP target sessions per control connection; `60s` idle timeout.
+A SOCKS5 proxy that supports TCP `CONNECT` and `UDP ASSOCIATE`. The handshake timeout is `30s`. Each control connection can have at most `64` UDP target sessions, and the idle timeout is `60s`.
 
 **`users`**: \[[UserObject](#userobject)\]
 
-Optional RFC 1929 auth list (`username` and `password` must be `1..=255` bytes).
+The users for RFC 1929 authentication. Optional. `username` and `password` must be `1..=255` bytes long.
 
 ## Mixed
 
@@ -161,11 +161,11 @@ inbounds:
         password: my-password
 ```
 
-Detects SOCKS5 on first byte `0x05`; otherwise handles HTTP/1.1.
+Accepts SOCKS5 and HTTP/1.1 on the same port. A connection whose first byte is `0x05` is handled as SOCKS5, and any other connection as HTTP/1.1.
 
 **`users`**: \[[UserObject](#userobject)\]
 
-Optional auth list (`username` excludes `:` and is `1..=255` bytes).
+The users allowed to connect. Optional. `username` must be `1..=255` bytes long and cannot contain `:`.
 
 ## TPROXY
 
@@ -180,25 +180,25 @@ inbounds:
     enable-endpoint-independent-nat: false
 ```
 
-Linux / Android only (`IP_TRANSPARENT` / `IPV6_TRANSPARENT` and `IP_RECVORIGDSTADDR`). Requires `CAP_NET_ADMIN`.
+A transparent proxy that uses `IP_TRANSPARENT` / `IPV6_TRANSPARENT` and `IP_RECVORIGDSTADDR`. Linux and Android only. Requires `CAP_NET_ADMIN`.
 
-> Note: Maintain matching `ip rule`, `ip route local 0.0.0.0/0 dev lo`, and `nftables` `tproxy` rules externally while bypassing `routing-mark`.
+> Note: The core does not create the matching `ip rule`, `ip route local 0.0.0.0/0 dev lo` and `nftables` `tproxy` rules. They must be maintained externally and must bypass `routing-mark`.
 
 **`enable-tcp`**: `bool`
 
-Default `true`. At least one of `enable-tcp` or `enable-udp` must be enabled.
+Whether to accept TCP. Default value is `true`. At least one of `enable-tcp` and `enable-udp` must be enabled.
 
 **`enable-udp`**: `bool`
 
-Default `true`. Reply sockets automatically apply `SO_MARK` (pool limit `256`).
+Whether to accept UDP. Default value is `true`. `SO_MARK` is set on reply sockets automatically. The pool holds at most `256` reply sockets.
 
 **`max-udp-sessions`**: `usize`
 
-Default `2048` (`>= 1`).
+The maximum number of UDP sessions. Default value is `2048`. Must be `>= 1`.
 
 **`enable-endpoint-independent-nat`**: `bool`
 
-Default `false`. Enables Fullcone NAT for direct-IP UDP sessions.
+Whether to use Fullcone NAT for UDP sessions whose target is an IP address and which connect directly. Default value is `false`.
 
 ## Shadowsocks
 
@@ -219,36 +219,40 @@ inbounds:
     password: '<Base64 key>'
 ```
 
-`ss` is SIP004 AEAD and `ss2022` is SIP022. Both share the same fields; only `cipher` values and the `password` format differ. Protocol details: [Shadowsocks](/docs/protocols/shadowsocks/).
+`ss` is SIP004 AEAD and `ss2022` is SIP022. Both use the same fields. They differ only in the values of `cipher` and the format of `password`. See [Shadowsocks](/docs/protocols/shadowsocks/) for protocol details.
 
 **`cipher`**: `string`
 
-Required.
+The encryption method. Required. The available values depend on `type`:
 
-- `ss`: standard `aes-128-gcm` | `aes-256-gcm` | `chacha20-ietf-poly1305`; Calibox-only `none` | `plain` | `chacha8-lite` | `chacha8-ietf-poly1305` | `chacha12-ietf-poly1305`.
-- `ss2022`: standard `2022-blake3-aes-128-gcm` (16B key) | `2022-blake3-aes-256-gcm` (32B) | `2022-blake3-chacha20-poly1305` (32B); Calibox-only `2022-blake3-none` | `2022-blake3-chacha8-lite` | `2022-blake3-chacha8-poly1305` | `2022-blake3-chacha12-poly1305` (16B or 32B).
+- `ss` standard ciphers: `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`.
+- `ss` ciphers specific to Calibox: `none`, `plain`, `chacha8-lite`, `chacha8-ietf-poly1305`, `chacha12-ietf-poly1305`.
+- `ss2022` standard ciphers: `2022-blake3-aes-128-gcm` (16B key), `2022-blake3-aes-256-gcm` (32B key), `2022-blake3-chacha20-poly1305` (32B key).
+- `ss2022` ciphers specific to Calibox, with a 16B or 32B key: `2022-blake3-none`, `2022-blake3-chacha8-lite`, `2022-blake3-chacha8-poly1305`, `2022-blake3-chacha12-poly1305`.
 
-> Note: Calibox-only suites are not compatible with standard clients and only work between two Calibox endpoints.
+> Note: Ciphers specific to Calibox are not compatible with standard clients. They only work between two Calibox endpoints.
 
 **`password`**: `string`
 
-Pre-shared password for `ss` (may be empty for `none` / `plain`); Base64 master key for `ss2022`, length must match `cipher`. Mutually exclusive with `user`.
+The shared password for `ss`, or the Base64 master key for `ss2022`. Cannot be used with `user`.
+
+For `ss`, the password can be empty when `cipher` is `none` or `plain`. For `ss2022`, the key length must match `cipher`.
 
 **`user`**: `string` | `object`
 
-Optional. References a top-level `users` entry. Mutually exclusive with `password`.
+A reference to an entry in the top-level `users`. Optional. Cannot be used with `password`.
 
 **`enable-udp`**: `bool`
 
-Default `true`. Also listens on native UDP on the same port and accepts UoT (UDP-over-TCP).
+Whether to enable UDP. Default value is `true`. When enabled, the inbound listens for native UDP on the same port and accepts UoT (UDP-over-TCP).
 
 **`enable-tfo`**: `bool`
 
-Default `false`. Enables TCP Fast Open.
+Whether to enable TCP Fast Open. Default value is `false`.
 
 **`transport`**: [SsTransportObject](#sstransportobject)
 
-Optional. Defaults to `tcp`.
+The transport of the connection. If not specified, the default is `tcp`.
 
 ### SsTransportObject
 
@@ -263,17 +267,17 @@ transport:
 
 **`type`**: `string`
 
-Default `tcp`. Values:
+The type of the transport. Default value is `tcp`. Available values:
 
 - `tcp`: native TCP.
-- `tcp-plug-obfs`: built-in simple-obfs. `config`: `mode` (`http` default | `tls`), `host`, `uri` (default `/`).
-- `ws-plug-v2ray`: built-in v2ray-plugin. `config`: `mode` (always `websocket`), `host`, `path` (default `/`), `tls` (default `false`), `certificate`, `private-key` (required when `tls: true`).
-- `tcp-plug-sip003`: external SIP003 plugin process. `config`: `plugin` (executable), `opts` (passed via `SS_PLUGIN_OPTIONS`). Does not support `interface-name`.
-- `adtp-udp` | `adtp-ftcp-mimic` | `adtp-ftcp-tun`: carried over ADTP; see [ADTP](#adtp) for `config`.
+- `tcp-plug-obfs`: the built-in simple-obfs. `config` accepts `mode` (`http` or `tls`, default `http`), `host` and `uri` (default `/`).
+- `ws-plug-v2ray`: the built-in v2ray-plugin. `config` accepts `mode` (always `websocket`), `host`, `path` (default `/`), `tls` (default `false`), `certificate` and `private-key`. The last two are required when `tls: true`.
+- `tcp-plug-sip003`: an external SIP003 plugin process. `config` accepts `plugin`, the executable, and `opts`, which is passed through `SS_PLUGIN_OPTIONS`. It does not support `interface-name`.
+- `adtp-udp`, `adtp-ftcp-mimic`, `adtp-ftcp-tun`: carried over ADTP. See [ADTP](#adtp) for `config`.
 
 **`config`**: `object` | `string`
 
-Depends on `type`; plugin transports also accept a SIP003 semicolon string. Must be omitted for `tcp`.
+The settings of the transport, which depend on `type`. Plugin transports also accept a SIP003 string separated by semicolons. It must be omitted for `tcp`.
 
 ## Hysteria 2
 
@@ -300,39 +304,39 @@ inbounds:
       bbr-profile: standard
 ```
 
-Hysteria 2 (QUIC / HTTP3) inbound, listening on UDP. Protocol details: [Hysteria 2](/docs/protocols/hysteria2/).
+A Hysteria 2 inbound, based on QUIC and HTTP3. It listens on UDP. See [Hysteria 2](/docs/protocols/hysteria2/) for protocol details.
 
 **`users`**: `[object]`
 
-Required, non-empty. Each item is an inline `auth: string` or a `user` reference to top-level `users`.
+The users allowed to connect. Required. Must not be empty. Each item is either an inline `auth: string` or a `user` reference to the top-level `users`.
 
 **`enable-udp`**: `bool`
 
-Default `true`. Allows UDP relay over QUIC Datagrams.
+Whether to relay UDP over QUIC Datagrams. Default value is `true`.
 
 **`udp-idle-timeout`**: `u64`
 
-Default `60`. UDP session idle timeout in seconds (`2..=600`, `0` uses the default).
+The idle timeout of UDP sessions, in seconds. Default value is `60`. The valid range is `2..=600`. `0` uses the default.
 
 **`enable-zero-rtt`**: `bool`
 
-Default `false`. Allows client 0-RTT: clients holding a session ticket may send auth and first-packet data with the `ClientHello`.
+Whether to accept 0-RTT from clients. Default value is `false`. When enabled, a client that holds a session ticket can send authentication and its first data together with the `ClientHello`.
 
 **`hop-ports`**: `string`
 
-Optional. Extra listening ports for port hopping, e.g. `'20000-20010'`, up to `256` sockets.
+Additional ports to listen on for port hopping, such as `'20000-20010'`. Optional. At most `256` sockets are allowed.
 
 **`tls`**: [Hy2TlsObject](#hy2tlsobject)
 
-Required. Server certificates.
+The server certificates. Required.
 
 **`security`**: [Hy2SecurityObject](#hy2securityobject)
 
-Default `{ type: none }`. Obfuscation or masquerade.
+The obfuscation or masquerade settings. Default value is `{ type: none }`.
 
 **`quic`**: [QuicObject](#quicobject)
 
-Optional. QUIC congestion control and window settings.
+The QUIC congestion control and window settings. Optional.
 
 ### Hy2TlsObject
 
@@ -348,15 +352,21 @@ tls:
 
 **`certs`**: `[object]`
 
-Required, non-empty. Each item provides `cert-file` / `cert` (inline PEM lines) and `key-file` / `key`, plus optional `server-names` (defaults to the certificate SAN / CN). Matching order: exact name > single-level wildcard > first item.
+The certificates of the server. Required. Must not be empty. Each item accepts these fields:
+
+- `cert-file`, or `cert` with inline PEM lines.
+- `key-file`, or `key` with inline PEM lines.
+- `server-names`, which is optional. If not specified, the SAN or CN of the certificate is used.
+
+An exact name is matched first, then a single-level wildcard. If neither matches, the first item is used.
 
 **`alpn`**: `[string]`
 
-Default `[h3]`.
+The TLS ALPN list. Default value is `[h3]`.
 
 **`client-ca-file` / `client-ca`**: `string` / `[string]`
 
-Optional, pick one. Enables mTLS client certificate verification.
+The CA used to verify client certificates. Setting it enables mTLS. Optional. Only one of the two fields can be set.
 
 ### Hy2SecurityObject
 
@@ -370,14 +380,17 @@ security:
 
 **`type`**: `string`
 
-`none` (default) | `obfs` | `masque`.
+The type of the security layer. Available values: `none`, `obfs`, `masque`. Default value is `none`.
 
-- `obfs`: `config.type` is always `salamander`; `config.password` is `4..=4096` bytes; optional `max-packet-size` (`1208..=65507`). The client must match.
-- `masque`: unauthenticated HTTP/3 requests get a decoy response. `config.type`:
-  - `'404'`: always 404.
-  - `string`: fixed text, with `status-code` (default `200`), `headers`, `content`.
-  - `file`: serve a static directory, with `dir`.
-  - `proxy`: reverse proxy to an upstream, with `url` (`http://` / `https://` / `unix:`), `enable-rewrite-host`, `enable-x-forwarded`, `disable-cert-verify`.
+- `obfs`: obfuscates packets. The client must use the same settings.
+  - `config.type`: always `salamander`.
+  - `config.password`: `4..=4096` bytes long.
+  - `max-packet-size`: optional, in the range `1208..=65507`.
+- `masque`: answers unauthenticated HTTP/3 requests with a decoy response. The values of `config.type` are:
+  - `'404'`: always returns 404.
+  - `string`: returns fixed text. Accepts `status-code` (default `200`), `headers` and `content`.
+  - `file`: serves the static directory `dir`.
+  - `proxy`: forwards requests to the upstream `url` (`http://`, `https://` or `unix:`). Also accepts `enable-rewrite-host`, `enable-x-forwarded` and `disable-cert-verify`.
 
 ### QuicObject
 
@@ -391,47 +404,47 @@ quic:
 
 **`congestion`**: `string`
 
-Default `bbr`. `bbr` | `cubic` | `reno` | `brutal` | `force-brutal`.
+The congestion control algorithm. Available values: `bbr`, `cubic`, `reno`, `brutal`, `force-brutal`. Default value is `bbr`.
 
 **`bbr-profile`**: `string`
 
-Default `standard`. Only for `bbr`: `standard` | `aggressive` | `conservative`.
+The BBR profile. This option is only valid when `congestion` is set to `bbr`. Available values: `standard`, `aggressive`, `conservative`. Default value is `standard`.
 
 **`brutal`**: `object`
 
-Only for `brutal` / `force-brutal`. `up`, `down` (e.g. `64 Mbps`), `disable-loss-compensation` (default `false`). `force-brutal` requires `up`.
+The Brutal settings. This option is only valid when `congestion` is set to `brutal` or `force-brutal`. Accepts `up`, `down` (such as `64 Mbps`) and `disable-loss-compensation` (default `false`). `force-brutal` requires `up`.
 
 **`cwnd`**: `u32`
 
-Optional. Initial congestion window in packets (`4..=20000`); cannot be combined with `brutal` / `force-brutal`.
+The initial congestion window, in packets. Optional. The valid range is `4..=20000`. Cannot be used with `brutal` or `force-brutal`.
 
 **`udp-mtu`**: `u16`
 
-Optional. `1200..=1452`; the upper bound drops by 8 with Salamander.
+The UDP MTU. Optional. The valid range is `1200..=1452`. With Salamander, the upper bound is 8 lower.
 
 **`init-stream-receive-window` / `max-stream-receive-window` / `init-connection-receive-window` / `max-connection-receive-window`**: `u64`
 
-Optional. Stream and connection receive windows in bytes (`0` uses the default, non-zero `>= 16384`).
+The initial and maximum receive windows of streams and connections, in bytes. Optional. `0` uses the default. Any other value must be `>= 16384`.
 
 **`max-idle-timeout`**: `u64`
 
-Default `30`. Idle timeout in seconds (`4..=120`).
+The idle timeout of the connection, in seconds. Default value is `30`. The valid range is `4..=120`.
 
 **`keep-alive-period`**: `u64`
 
-Default `10`. Keep-alive interval in seconds (`2..=60`, `0` disables).
+The keep-alive interval, in seconds. Default value is `10`. The valid range is `2..=60`. `0` disables keep-alive.
 
 **`max-incoming-streams`**: `u64`
 
-Default `128`. Max concurrent bidirectional streams opened by the peer.
+The maximum number of concurrent bidirectional streams the peer can open. Default value is `128`.
 
 **`disable-path-mtu-discovery` / `disable-gso`**: `bool`
 
-Default `false`.
+Whether to disable path MTU discovery or GSO. Default value is `false` for both.
 
 **`disable-chrome-parrot`**: `bool`
 
-Must be `true` or omitted on the server; Chrome fingerprinting is client-only.
+Whether to disable the Chrome fingerprint. On the server it must be `true` or omitted, because the fingerprint only applies to clients.
 
 ## VLESS
 
@@ -452,45 +465,49 @@ inbounds:
         short-ids: ['<short id>', '']
 ```
 
-VLESS inbound with DirTLS, standard REALITY, TLS, WS, WSS, XHTTP, raw TCP, and ADTP transports. Protocol details: [VLESS / DirTLS](/docs/protocols/dirtls/).
+A VLESS inbound. It supports the DirTLS, standard REALITY, TLS, WS, WSS, XHTTP, raw TCP and ADTP transports. See [VLESS / DirTLS](/docs/protocols/dirtls/) for protocol details.
 
 **`users`**: `[object]`
 
-Required, non-empty. Each item is a `uuid` or a `user` reference; optional `transconf-override` overrides `flow` and `vision-seed` per user (REALITY transports only).
+The users allowed to connect. Required. Must not be empty. Each item is either a `uuid` or a `user` reference.
+
+With REALITY transports, an item can also set `transconf-override` to override `flow` and `vision-seed` for that user.
 
 **`decryption`**: `string`
 
-Default `none`. Or `mlkem768x25519plus.<native|xorpub|random>....` post-quantum inner encryption, which bypasses DirTLS splicing and `splice(2)`.
+The inner encryption. Default value is `none`. Set it to `mlkem768x25519plus.<native|xorpub|random>....` for post-quantum encryption. In that case DirTLS splicing and `splice(2)` are not used.
 
 **`enable-udp`**: `bool`
 
-Default `true`. Allows UDP over XUDP.
+Whether to accept UDP over XUDP. Default value is `true`.
 
 **`enable-tfo`**: `bool`
 
-Default `false`.
+Whether to enable TCP Fast Open. Default value is `false`.
 
 **`transport`**: [VlessServerTransportObject](#vlessservertransportobject)
 
-Optional. Defaults to raw `tcp`.
+The transport of the connection. If not specified, the default is raw `tcp`.
 
 ### VlessServerTransportObject
 
 **`type`**: `string`
 
-- `dirtls-reality-vision`: REALITY + DirTLS splicing + Vision; requires `splice-secret`.
-- `reality-vision`: standard Xray REALITY + Vision; `splice-secret` must be removed.
-- `tls` / `ws` / `wss` / `xhttp` / `tcp`: standard transports.
-- `adtp-udp` / `adtp-ftcp-mimic` / `adtp-ftcp-tun`: see [ADTP](#adtp).
+The type of the transport. Available values:
+
+- `dirtls-reality-vision`: REALITY with DirTLS splicing and Vision. Requires `splice-secret`.
+- `reality-vision`: standard Xray REALITY with Vision. `splice-secret` must be omitted.
+- `tls`, `ws`, `wss`, `xhttp`, `tcp`: standard transports.
+- `adtp-udp`, `adtp-ftcp-mimic`, `adtp-ftcp-tun`: see [ADTP](#adtp).
 
 **`config`**: [RealityServerObject](#realityserverobject) | `object`
 
-Depends on `type`:
+The settings of the transport. The fields depend on `type`:
 
-- `tls`: same as [Hy2TlsObject](#hy2tlsobject).
+- `tls`: the same as [Hy2TlsObject](#hy2tlsobject).
 - `ws`: `path` (default `/`), `headers`, `max-early-data` (`1..=65536`), `early-data-header-name`.
-- `wss`: `ws` fields plus required `tls`.
-- `xhttp`: `host`, `path`, `mode` (`auto` | `packet-up` | `stream-up` | `stream-one`), `x-padding-*`, `session-id-*`, `sc-*`, `h2-params`, optional `tls` (plain h2c when omitted, suitable behind a reverse proxy). Fields align with Xray `xhttpSettings`.
+- `wss`: the fields of `ws`, plus `tls`, which is required.
+- `xhttp`: `host`, `path`, `mode` (`auto`, `packet-up`, `stream-up` or `stream-one`), `x-padding-*`, `session-id-*`, `sc-*`, `h2-params`, `tls`. The fields follow `xhttpSettings` in Xray. `tls` is optional. Without it the inbound uses plain h2c, which is suitable behind a reverse proxy.
 
 ### RealityServerObject
 
@@ -519,55 +536,55 @@ config:
 
 **`server-name` / `server-names`**: `string` / `[string]`
 
-Required, pick one. Allowed borrowed SNIs.
+The SNIs borrowed from the target site that clients may use. Required. Only one of the two fields can be set.
 
 **`target`**: `string`
 
-Required. Fallback and certificate template target (`host:port`, local port, or Unix socket).
+The fallback target, which also serves as the certificate template. Required. Accepts `host:port`, a local port or a Unix socket.
 
 **`private-key`**: `string`
 
-Required. X25519 private key (Base64URL).
+The X25519 private key, in Base64URL. Required.
 
 **`splice-secret`**: `string`
 
-Required for `dirtls-reality-vision`; must be omitted for `reality-vision`.
+The shared splice secret. Required for `dirtls-reality-vision`. It must be omitted for `reality-vision`.
 
 **`short-id` / `short-ids`**: `string` / `[string]`
 
-Pick one. Even-length hex, `0..=16` chars, up to `16` items.
+The short IDs that clients may use. Only one of the two fields can be set. Each is a hex string of even length with `0..=16` characters. At most `16` items are allowed.
 
 **`flow`**: `string`
 
-Optional, only `xtls-rprx-vision`.
+The flow control mode. Optional. The only available value is `xtls-rprx-vision`.
 
 **`mldsa65-seed`**: `string`
 
-Optional. 32-byte ML-DSA-65 seed (Base64URL), must differ from `private-key`.
+The 32-byte ML-DSA-65 seed, in Base64URL. Optional. It must differ from `private-key`.
 
 **`max-time-diff`**: `u64`
 
-Optional. Max client timestamp skew (ms).
+The maximum difference between the client timestamp and the server time, in milliseconds. Optional.
 
 **`ver-limit`**: `{ enable, min, max }`
 
-Optional. Client version gate; failing clients fall back to `target`.
+The range of client versions to accept. Optional. Clients outside the range fall back to `target`.
 
 **`xver`**: `u8`
 
-Default `0`. PROXY protocol version when falling back to `target`: `0` | `1` | `2`.
+The PROXY protocol version used when falling back to `target`. Available values: `0`, `1`, `2`. Default value is `0`.
 
 **`fallbacks`**: `[object]`
 
-Optional. Fallback targets matched by `name` (SNI) / `alpn` / `path`, with `dest`, `xver`, and optional `rxcap` / `txcap` rate limits (`after`, `rate`, `burst-rate`).
+Fallback targets selected by `name` (SNI), `alpn` and `path`. Optional. Each item also accepts `dest`, `xver`, and the rate limits `rxcap` and `txcap`. A rate limit contains `after`, `rate` and `burst-rate`.
 
 **`vision-seed`**: [VisionSeedObject](#visionseedobject)
 
-Optional. `dirtls-reality-vision` only.
+The Vision padding settings. Optional. This option is only valid for `dirtls-reality-vision`.
 
 **`tcp-congestion`**: [TcpCongestionObject](#tcpcongestionobject)
 
-Optional. Per-connection TCP congestion control (supported on both `dirtls-reality-vision` and `reality-vision`): omitted defaults to `algorithm: bbr` on `dirtls-reality-vision` and keeps the OS default on `reality-vision`.
+TCP congestion control for each connection. Optional. If not specified, `dirtls-reality-vision` uses `algorithm: bbr` and `reality-vision` keeps the OS default. Both transports support this option.
 
 ### VisionSeedObject
 
@@ -584,31 +601,31 @@ vision-seed:
   scheme: ['0=128-256', '1=256', 'stop=2']
 ```
 
-Customizes padding length and timing during the Vision handshake phase. Must be placed under `transport.config` or `users[].transconf-override`.
+Sets the padding length and timing of the Vision handshake phase. It must be placed in `transport.config` or `users[].transconf-override`.
 
 **`packets`**: `u8`
 
-Number of packets in the padding phase (max `64`).
+The number of packets in the padding phase. The maximum is `64`.
 
 **`regular-min` / `regular-max`**: `u16`
 
-Random padding range for regular packets (max `2048`; `regular-max` defaults to `256`).
+The range of random padding for regular packets. The maximum is `2048`. `regular-max` defaults to `256`.
 
 **`long-min` / `long-max`**: `u16`
 
-Random padding range for long packets (max `2048`; `long-max` defaults to `512`).
+The range of random padding for long packets. The maximum is `2048`. `long-max` defaults to `512`.
 
 **`delay-min-ms` / `delay-max-ms`**: `u16`
 
-Random delay range (max `100` ms).
+The range of the random delay, in milliseconds. The maximum is `100`.
 
 **`interval-ms`**: `u16`
 
-Interval between fragments (max `100` ms).
+The interval between fragments, in milliseconds. The maximum is `100`.
 
 **`scheme`**: `[string]`
 
-Per-packet frame sizes: `'<index>=<len>'`, `'<index>=<min>-<max>'`; `'stop=<N>'` sets the stop packet count.
+The frame sizes of each packet, written as `'<index>=<len>'` or `'<index>=<min>-<max>'`. `'stop=<N>'` sets the number of packets after which padding stops.
 
 ### TcpCongestionObject
 
@@ -630,24 +647,30 @@ tcp-congestion:
   brutal-cwnd-gain: 2.0
 ```
 
-Applies only to the current TCP socket (never mutates global `sysctl`) and is independent on each side. See `tools/tcp-cc/README.md` for building, loading, and runtime tuning.
+Applies to the current TCP socket and never changes the global `sysctl`. Each side is configured independently. See `tools/tcp-cc/README.md` for building, loading and runtime tuning.
 
 **`algorithm`**: `string`
 
-`bbr` (default on `dirtls-reality-vision`) | `brutal` | `system` (disables overrides; accepts no other fields).
+The congestion control algorithm. Available values:
+
+- `bbr`: the default on `dirtls-reality-vision`.
+- `brutal`: sends at a fixed rate.
+- `system`: does not override the OS setting. No other field is accepted.
 
 **`prefer`**: `string`
 
-Default `ebpf` (eBPF first, fall back to kernel) | `kernel` (kernel first, fall back to eBPF). Keeps OS default when neither is available:
+Which implementation is tried first. Available values: `ebpf`, `kernel`. Default value is `ebpf`. The other implementation is used as the fallback. If neither is available, the OS default is kept.
+
+The table lists the names in the order they are tried:
 
 | `algorithm` | `prefer: ebpf` | `prefer: kernel` |
 | --- | :---: | :---: |
-| `bbr` | `cb_bbr*` → `bbr` | `bbr` → `cb_bbr*` |
-| `brutal` | `cb_brutal` → `brutal` | `brutal` → `cb_brutal` |
+| `bbr` | `cb_bbr*`, then `bbr` | `bbr`, then `cb_bbr*` |
+| `brutal` | `cb_brutal`, then `brutal` | `brutal`, then `cb_brutal` |
 
 **`bbr-profile`**: `string`
 
-Default `standard`, `algorithm: bbr` only: `conservative` | `standard` | `aggressive` | `insane` (kernel `bbr` ignores profiles).
+The BBR profile. This option is only valid with `algorithm: bbr`. Available values: `conservative`, `standard`, `aggressive`, `insane`. Default value is `standard`. The kernel `bbr` ignores it.
 
 | Profile | TCP name | Startup pacing / cwnd | Stall rounds | Send warm cap (pkts) | RX-only warm cap (pkts) | Warm pacing / BDP | Max warm rounds |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -658,34 +681,36 @@ Default `standard`, `algorithm: bbr` only: `conservative` | `standard` | `aggres
 
 **`warm-start`**: `bool`
 
-Default `true`, `algorithm: bbr` + eBPF only. Enables learned peak warm start keyed by `(scope, net_gen, peer IP)`.
+Whether to start from the peak rate learned from earlier connections. Default value is `true`. This option is only valid with `algorithm: bbr` on eBPF. Learned peaks are keyed by `(scope, net_gen, peer IP)`.
 
 **`brutal-rate`**: `string` | `u64`
 
-Required for `algorithm: brutal`. Target sending rate in `500 Kbps..=1 Tbps`.
+The target sending rate. Required for `algorithm: brutal`. The valid range is `500 Kbps..=1 Tbps`.
 
 **`brutal-cwnd-gain`**: `f64`
 
-Default `2.0`, optional for `algorithm: brutal`. Window gain in `0.5..=8.0`.
+The window gain for `algorithm: brutal`. Optional. Default value is `2.0`. The valid range is `0.5..=8.0`.
 
 **`bbr-overrides`**: `object`
 
-Optional, `algorithm: bbr` + eBPF only. Per-socket snapshot overrides: omitted keys keep the selected `bbr-profile` default, explicit `0` applies; never mutates the shared profile table and is unaffected by later `ctl.py set` calls (unknown or duplicate keys error). Gain multipliers cap at `16`, round to `1/256`, and must remain `> 0` except `extra-acked-gain`.
+Overrides individual BBR parameters for each socket. Optional. This option is only valid with `algorithm: bbr` on eBPF. Omitted keys keep the value of the selected `bbr-profile`. An explicit `0` is applied as is. Unknown or duplicate keys cause an error.
+
+The values are captured per socket. They do not change the shared profile table, and later `ctl.py set` calls do not affect them. Gain multipliers are limited to `16` and rounded to `1/256`. After rounding they must be `> 0`, except for `extra-acked-gain`.
 
 | Group | Keys | Bounds / Notes |
 | --- | --- | --- |
-| Gains (8) | `startup-pacing-gain`, `startup-cwnd-gain`, `drain-gain`, `cwnd-gain`, `probe-up-gain`, `probe-down-gain`, `full-bw-thresh` | `0 < gain <= 16` (rounded `> 0`) |
-| Gain | `extra-acked-gain` | `0 <= gain <= 16` (rounded `0` allowed) |
-| Model thresholds (6) | `full-bw-cnt` | `1..=255` (consecutive non-growing rounds) |
-| | `startup-loss-pct`, `loss-thresh-pct` | `0..=100` (loss trigger percent) |
-| | `min-rtt-win-ms` | `1..=3600000` (min-RTT filter window ms) |
-| | `probe-rtt-ms` | `0..=60000` (ProbeRTT duration ms) |
-| | `cwnd-min-target` | `1..=65535` (minimum cwnd packets) |
-| Warm start (6) | `warm-cwnd-cap` | `0..=4294967295` (send-history cap pkts; `0` removes profile cap) |
-| | `warm-rx-cwnd-cap` | `0..=4294967295` (RX-only cap pkts; `0` disables expansion) |
-| | `warm-pacing-pct`, `warm-bdp-pct` | `0..=1000` (warm-start pacing / BDP percent) |
-| | `warm-rounds` | `0..=255` (max warm-start rounds) |
-| | `downgrade-pct` | `0..=100` (peak downgrade delivery ratio percent) |
+| Gains (8) | `startup-pacing-gain`, `startup-cwnd-gain`, `drain-gain`, `cwnd-gain`, `probe-up-gain`, `probe-down-gain`, `full-bw-thresh` | `0 < gain <= 16` (must be `> 0` after rounding) |
+| Gain | `extra-acked-gain` | `0 <= gain <= 16` (can be `0` after rounding) |
+| Model thresholds (6) | `full-bw-cnt` | `1..=255` (consecutive rounds without growth) |
+| | `startup-loss-pct`, `loss-thresh-pct` | `0..=100` (loss percentage that triggers) |
+| | `min-rtt-win-ms` | `1..=3600000` (min-RTT filter window, ms) |
+| | `probe-rtt-ms` | `0..=60000` (ProbeRTT duration, ms) |
+| | `cwnd-min-target` | `1..=65535` (minimum cwnd, packets) |
+| Warm start (6) | `warm-cwnd-cap` | `0..=4294967295` (cap from send history, packets; `0` removes the profile cap) |
+| | `warm-rx-cwnd-cap` | `0..=4294967295` (cap from receive history only, packets; `0` disables expansion) |
+| | `warm-pacing-pct`, `warm-bdp-pct` | `0..=1000` (pacing / BDP percentage during warm start) |
+| | `warm-rounds` | `0..=255` (maximum warm start rounds) |
+| | `downgrade-pct` | `0..=100` (delivery ratio percentage for downgrading the peak) |
 
 ## ADTP
 
@@ -705,33 +730,40 @@ inbounds:
         startup: normal
 ```
 
-ADTP is not a standalone inbound type; it is a `transport` for `ss` / `ss2022` / `vless`. This section covers the server-side `transport.config`. Protocol details: [ADTP](/docs/protocols/adtp/).
+ADTP is a `transport` for `ss`, `ss2022` and `vless`, not a separate inbound type. This section describes the server side of `transport.config`. See [ADTP](/docs/protocols/adtp/) for protocol details.
 
 **`transport.type`**: `string`
 
-- `adtp-udp`: plain UDP, no privileges required.
-- `adtp-ftcp-mimic`: eBPF TCX/XDP Fake-TCP; requires `CAP_BPF` + `CAP_NET_ADMIN`, Linux 5.10+.
-- `adtp-ftcp-tun`: user-space TUN + `nf_tables` NAT Fake-TCP; requires `CAP_NET_ADMIN`.
+The carrier used by ADTP. Available values:
+
+- `adtp-udp`: plain UDP. No privileges are required.
+- `adtp-ftcp-mimic`: Fake-TCP with eBPF TCX/XDP. Requires `CAP_BPF`, `CAP_NET_ADMIN` and Linux 5.10+.
+- `adtp-ftcp-tun`: Fake-TCP with a userspace TUN and `nf_tables` NAT. Requires `CAP_NET_ADMIN`.
 
 **`cipher`**: `string`
 
-Default `none` (avoids double encryption when the upper layer is already encrypted). `auto` | `auto-fast` | `chacha20-poly1305` | `aes-128-gcm` | `chacha8-poly1305` | `chacha12-poly1305` | `chacha8-lite`.
+The encryption method of ADTP. Default value is `none`, which avoids encrypting twice when the upper layer is already encrypted. Other available values: `auto`, `auto-fast`, `chacha20-poly1305`, `aes-128-gcm`, `chacha8-poly1305`, `chacha12-poly1305`, `chacha8-lite`.
 
 **`psks`**: `[string]`
 
-32-byte pre-shared keys (64 hex chars or Base64). At least one when `cipher` is not `none`; optional with `none` for handshake authentication.
+The 32-byte pre-shared keys, written as 64 hex characters or Base64. At least one is required when `cipher` is not `none`. With `none` they are optional and authenticate the handshake.
 
 **`mode`**: `string`
 
-Default `fec`. `fec` (forward error correction) | `retransmit` (retransmission only).
+How lost packets are recovered. Default value is `fec`. Available values:
+
+- `fec`: forward error correction.
+- `retransmit`: retransmission only.
 
 **`dial`**: `i8`
 
-Default `0`. `-100..=100`, non-zero only in `fec` mode: `< 0` lowers residual loss, `> 0` favors throughput.
+The balance between residual loss and throughput. Default value is `0`. The valid range is `-100..=100`. Values `< 0` lower residual loss, and values `> 0` favor throughput. A non-zero value is only valid in `fec` mode.
 
 **`startup`**: `string`
 
-Default `normal`. Per-sender local startup preset (no wire negotiation: client controls upload, server controls download): `conservative` | `normal` | `aggressive` | `insane`. Non-default presets require `fec` or `retransmit` with `auto`/`bbr3` and `ml-startup: false`.
+The startup preset of the local sender. Available values: `conservative`, `normal`, `aggressive`, `insane`. Default value is `normal`.
+
+The preset is not negotiated with the peer. The client setting controls upload and the server setting controls download. In both `fec` and `retransmit` modes, presets other than `normal` require `congestion.algo` to be `auto` or `bbr3`, and `ml-startup: false`.
 
 | Preset | Initial `cwnd` | Initial `pacing` | Growth per 4B ACKed | Send warm cap |
 | --- | :---: | :---: | :---: | :---: |
@@ -742,68 +774,83 @@ Default `normal`. Per-sender local startup preset (no wire negotiation: client c
 
 **`startup-overrides`**: `object`
 
-Optional, **22** fields total. Per-sender startup parameter overrides (requires `auto`/`bbr3` and `ml-startup: false`; omitted fields keep the `startup` preset, unknown keys error, `warm-cap-kib` must cover the final initial cwnd):
+Overrides individual startup parameters of the local sender. Optional. There are **22** fields in total. Omitted fields keep the value of the `startup` preset, and unknown keys cause an error.
 
-- **Common (5, FEC & Retransmit)**: `initial-cwnd-kib` (`6..=1024`), `initial-pacing-mib-s` (`1..=1024`), `ack-growth-percent` (`1..=800`), `warm-cap-kib` (`6..=32768`), `probe-limit-percent` (`0..=400`, `0` disables).
-- **`mode: fec` only (8)**: `fec-warm-percent` (`1..=100`), `fec-reopen-percent` (`100..=400`), `fec-slow-percent` (`1..=100`), `fec-slow-delay-us` (`1..=15000`), `fec-max-rounds` (`1..=64`), `fec-validation-rounds` (`1..=8`), `fec-validation-growth-percent` (`0..=100`), `fec-validation-cap-percent` (`100..=200`).
-- **`mode: retransmit` only (9)**: `retx-warm-percent` (`1..=100`), `retx-warm-bdp-percent` (`1..=200`), `retx-warm-cap-mb-s` (`1..=1024`), `retx-pacing-gain-percent` (`100..=800`), `retx-cwnd-gain-percent` (`100..=800`), `retx-progress-percent` (`101..=200`), `retx-stall-rounds` (`1..=32`), `retx-flight-limit-percent` (`0..=800`, `0` adds no cap), `retx-early-brake` (`bool`).
+This option requires `auto`/`bbr3` and `ml-startup: false`. `warm-cap-kib` must not be smaller than the final initial cwnd.
+
+- 5 fields for both FEC and Retransmit: `initial-cwnd-kib` (`6..=1024`), `initial-pacing-mib-s` (`1..=1024`), `ack-growth-percent` (`1..=800`), `warm-cap-kib` (`6..=32768`), `probe-limit-percent` (`0..=400`, `0` disables it).
+- 8 fields for `mode: fec` only: `fec-warm-percent` (`1..=100`), `fec-reopen-percent` (`100..=400`), `fec-slow-percent` (`1..=100`), `fec-slow-delay-us` (`1..=15000`), `fec-max-rounds` (`1..=64`), `fec-validation-rounds` (`1..=8`), `fec-validation-growth-percent` (`0..=100`), `fec-validation-cap-percent` (`100..=200`).
+- 9 fields for `mode: retransmit` only: `retx-warm-percent` (`1..=100`), `retx-warm-bdp-percent` (`1..=200`), `retx-warm-cap-mb-s` (`1..=1024`), `retx-pacing-gain-percent` (`100..=800`), `retx-cwnd-gain-percent` (`100..=800`), `retx-progress-percent` (`101..=200`), `retx-stall-rounds` (`1..=32`), `retx-flight-limit-percent` (`0..=800`, `0` adds no cap), `retx-early-brake` (`bool`).
 
 **`fec`**: `object`
 
-Optional, `fec` mode only. `codec` (`rlc-gf256` default | `rs-block` | `xor-tail` | `none`), `policy` (`auto` default | `fixed` | `off`), `max-window` (`1..=64`, default `32`), `fixed-redundancy-bps` (default `2000`), `fixed-k` / `fixed-m` (`rs-block` + `fixed`).
+The FEC settings. Optional. This option is only valid in `fec` mode. Fields:
+
+- `codec`: `rlc-gf256`, `rs-block`, `xor-tail` or `none`. Default value is `rlc-gf256`.
+- `policy`: `auto`, `fixed` or `off`. Default value is `auto`.
+- `max-window`: the valid range is `1..=64`. Default value is `32`.
+- `fixed-redundancy-bps`: default value is `2000`.
+- `fixed-k` / `fixed-m`: only valid when `codec` is `rs-block` and `policy` is `fixed`.
 
 **`congestion`**: `object`
 
-Optional, `retransmit` mode only. `algo` (`auto` default | `bbr3` | `copa` | `brutal-guarded` | `brutal`), `warm-start` (default `true`, local send-history warm start), `rx-warm-start` (default `true`, reverse receive-history warm-start hint), `ml-startup` (default `false`, ML dynamic startup tier selection, `auto`/`bbr3` only; disables `startup-overrides`), `up-bps`, `down-bps`, `guard-delay-ms` (`1..=5000`, default `45`).
+The congestion control settings. Optional. This option is only valid in `retransmit` mode. Fields:
+
+- `algo`: `auto`, `bbr3`, `copa`, `brutal-guarded` or `brutal`. Default value is `auto`.
+- `warm-start`: whether to warm start from the local send history. Default value is `true`.
+- `rx-warm-start`: whether to use the receive history of the reverse direction as a warm start hint. Default value is `true`.
+- `ml-startup`: whether an ML model selects the startup tier dynamically. Default value is `false`. It is only valid with `auto`/`bbr3`, and it disables `startup-overrides`.
+- `up-bps`, `down-bps`: the upload and download rates.
+- `guard-delay-ms`: the valid range is `1..=5000`. Default value is `45`.
 
 **`mtu`**: `{ initial, max }`
 
-Default `{ initial: 1380, max: 1460 }`.
+The initial and maximum MTU. Default value is `{ initial: 1380, max: 1460 }`.
 
 **`allow-zero-rtt`**: `bool`
 
-Default `true`. Accepts client 0-RTT first packets.
+Whether to accept 0-RTT first packets from clients. Default value is `true`.
 
 **`replay-window-ms` / `replay-cache-capacity`**: `u64`
 
-Default `30000` / `65536`. Handshake anti-replay window and cache size.
+The time window and cache size for handshake replay protection. The defaults are `30000` and `65536`.
 
 **`allow-udp-fallback`**: `bool`
 
-Default `false`. `adtp-ftcp-*` only: also accepts native `adtp-udp` packets on the same port.
+Whether to also accept native `adtp-udp` packets on the same port. Default value is `false`. This option is only valid for `adtp-ftcp-*`.
 
 **`ebpf-iface` / `ebpf-object`**: `string`
 
-Optional, `adtp-ftcp-mimic` only. Attach interface (auto-detected from routes when omitted) and eBPF object (default `built-in`).
+The interface to attach to and the eBPF object to load. Optional. These options are only valid for `adtp-ftcp-mimic`. If not specified, the interface is detected from the routes and the object is `built-in`.
 
 **`tun-name` / `tun-ip`**: `string`
 
-Optional, `adtp-ftcp-tun` only. Dedicated TUN name and point-to-point CIDR (auto-assigned `100.127.x.1/30` when omitted).
+The name of the dedicated TUN interface and its point-to-point CIDR. Optional. These options are only valid for `adtp-ftcp-tun`. If not specified, `100.127.x.1/30` is assigned automatically.
 
 **`max-streams`**: `u32`
 
-Default `256`. Max concurrent streams per connection.
+The maximum number of concurrent streams per connection. Default value is `256`.
 
 **`max-datagram-size`**: `u16`
 
-Default `1200`.
+The maximum datagram size. Default value is `1200`.
 
 **`keepalive-interval-sec` / `idle-timeout-sec`**: `u64`
 
-Default `15` / `120`.
+The keepalive interval and the idle timeout, in seconds. The defaults are `15` and `120`.
 
 **`path-cache-capacity` / `path-cache-ttl-secs`**: `u64`
 
-Default `256` / `1800`. Per-peer-IP path profile cache (FEC profiles expire by TTL).
+The capacity and TTL of the path profile cache, which is keyed by peer IP. The TTL is in seconds. The defaults are `256` and `1800`. FEC profiles expire after the TTL.
 
 **`algo-switch-caps`**: `u8`
 
-Default `7`. Dynamic algorithm negotiation capability bitmask.
+The capability bitmask for dynamic algorithm negotiation. Default value is `7`.
 
 **`supported-versions`**: `[u16]`
 
-Default `[1]`. Allowed ADTP protocol versions for negotiation.
+The ADTP protocol versions accepted during negotiation. Default value is `[1]`.
 
 **`perf`**: `object`
 
-Optional. Per-node overrides for window and pool settings derived from the global `perf`.
+Window and pool settings for this node. Optional. They override the values from the global `perf`.
