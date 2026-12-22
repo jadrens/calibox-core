@@ -1,0 +1,107 @@
+.container {
+  position: fixed;
+  z-index: 1000;
+  right: 16px;
+  bottom: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  align-items: flex-end;
+  pointer-events: none;
+
+  @media (max-width: 768px) {
+    right: 10px;
+    left: 10px;
+    // 让出底部导航栏（80px）、其上的后端切换行和 iOS 底部安全区
+    bottom: calc(152px + env(safe-area-inset-bottom));
+    align-items: stretch;
+  }
+}
+
+.toast {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 48px;
+  max-width: 560px;
+  padding: 14px 12px 14px 16px;
+  border-radius: var(--md-sys-shape-xs);
+  // M3 snackbar：反色表面
+  background: var(--md-sys-color-inverse-surface);
+  color: var(--md-sys-color-inverse-on-surface);
+  box-shadow: var(--md-sys-elevation-3);
+  font-size: 0.875rem;
+  line-height: 20px;
+  animation: slide-in 0.3s var(--md-motion-emphasized-decelerate);
+
+  @media (max-width: 768px) {
+    max-width: none;
+  }
+}
+
+.icon {
+  flex-shrink: 0;
+  display: flex;
+}
+
+.success .icon {
+  color: #6dd58c;
+}
+
+// 反色表面上的状态色：浅色主题下底是深色，得用深色主题那一档
+.error .icon {
+  color: #f2b8b5;
+}
+
+:root[data-theme='dark'] .success .icon,
+:root[data-theme='black'] .success .icon {
+  color: #146c2e;
+}
+
+:root[data-theme='dark'] .error .icon,
+:root[data-theme='black'] .error .icon {
+  color: #b3261e;
+}
+
+.info .icon {
+  color: var(--md-sys-color-inverse-on-surface);
+}
+
+.message {
+  flex: 1;
+  word-break: break-word;
+}
+
+.close {
+  flex-shrink: 0;
+  display: flex;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  color: var(--md-sys-color-inverse-on-surface);
+  padding: 4px;
+  border-radius: var(--md-sys-shape-full);
+
+  &:hover {
+    background: color-mix(in srgb, var(--md-sys-color-inverse-on-surface) 8%, transparent);
+  }
+}
+
+@keyframes slide-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .toast {
+    animation: none;
+  }
+}

@@ -1,0 +1,210 @@
+@use '~/styles/utils/custom-media' as *;
+
+.root {
+  background: var(--color-chrome);
+  width: 200px;
+  min-width: 200px;
+  flex-shrink: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  padding: 12px 12px 0;
+
+  @media (max-width: 768px) {
+    width: 100%;
+    min-width: 0;
+    order: 1;
+    z-index: 100;
+    padding: 0 0 env(safe-area-inset-bottom);
+    background: var(--md-sys-color-surface-container-high);
+    border-top: 1px solid var(--color-card-border);
+  }
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 10px 16px;
+
+  @media (max-width: 768px) {
+    display: none;
+  }
+}
+
+.brandText {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.brandName {
+  font-size: 1.05rem;
+  font-weight: 700;
+  letter-spacing: -0.2px;
+  color: var(--color-text-highlight);
+  line-height: 1.2;
+}
+
+.brandVersion {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--color-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rows {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 8px;
+
+  @media (max-width: 768px) {
+    flex-direction: row;
+    justify-content: space-around;
+    align-items: stretch;
+    height: 70px;
+    margin: 0;
+    gap: 0;
+    padding: 0 2px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+
+    &::-webkit-scrollbar {
+      display: none;
+    }
+  }
+}
+
+.row {
+  position: relative;
+  color: var(--md-sys-color-on-surface-variant);
+  text-decoration: none;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 48px;
+  padding: 0 16px;
+  border-radius: var(--md-sys-shape-full);
+  font-size: 14px;
+  font-weight: 500;
+  letter-spacing: 0.1px;
+  transition: background-color 0.2s var(--md-motion-standard);
+
+  &:hover {
+    background-color: var(--color-hover-soft);
+    color: var(--md-sys-color-on-surface);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--md-sys-color-primary);
+    outline-offset: -2px;
+  }
+
+  svg {
+    width: 22px;
+    height: 22px;
+    flex-shrink: 0;
+  }
+
+  @media (max-width: 768px) {
+    flex: 1 1 0;
+    min-width: 0;
+    flex-direction: column;
+    justify-content: center;
+    gap: 2px;
+    height: auto;
+    padding: 6px 1px 10px;
+    border-radius: 0;
+    font-size: 10px;
+
+    &:hover {
+      background: none;
+    }
+
+    &:hover .indicator {
+      background-color: var(--color-hover-soft);
+    }
+  }
+}
+
+.indicator {
+  display: inline-flex;
+
+  @media (max-width: 768px) {
+    align-items: center;
+    justify-content: center;
+    width: min(48px, 85%);
+    height: 30px;
+    border-radius: var(--md-sys-shape-full);
+    transition: background-color 0.2s var(--md-motion-standard);
+  }
+}
+
+.rowActive {
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+
+  &:hover {
+    background: var(--md-sys-color-secondary-container);
+    color: var(--md-sys-color-on-secondary-container);
+  }
+
+  .label {
+    font-weight: 700;
+  }
+
+  @media (max-width: 768px) {
+    background: none;
+    color: var(--md-sys-color-on-surface);
+
+    &:hover {
+      background: none;
+      color: var(--md-sys-color-on-surface);
+    }
+
+    .indicator,
+    &:hover .indicator {
+      background: var(--md-sys-color-secondary-container);
+      color: var(--md-sys-color-on-secondary-container);
+    }
+  }
+}
+
+.label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.footer {
+  margin-top: auto;
+  display: flex;
+  justify-content: center;
+  padding: 12px 0 16px;
+}
+
+@media (max-width: 768px) {
+  .footer {
+    display: none;
+  }
+}
+
+@media (max-width: 768px) and (prefers-reduced-motion: no-preference) {
+  .rowActive .indicator {
+    animation: indicator-in 0.35s var(--md-motion-emphasized-decelerate);
+  }
+}
+
+@keyframes indicator-in {
+  from {
+    clip-path: inset(0 40% round 9999px);
+  }
+  to {
+    clip-path: inset(0 0 round 9999px);
+  }
+}

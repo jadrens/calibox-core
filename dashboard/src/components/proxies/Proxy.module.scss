@@ -1,0 +1,302 @@
+.proxy {
+  padding: 9px 11px;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  border-radius: var(--md-sys-shape-sm);
+  border: 1px solid var(--color-card-nested-border);
+  background-color: var(--color-card-nested);
+  color: var(--color-text);
+  transition:
+    border-color 0.15s ease,
+    background-color 0.15s ease,
+    box-shadow 0.15s ease,
+    outline-color 0.15s ease;
+  // 长按用来测速，别让 iOS 弹出文字选择 / 放大镜
+  -webkit-touch-callout: none;
+  user-select: none;
+  // hover 用 outline 画外圈，不碰 border / 背景，这样叠在选中态上两种颜色都看得见
+  outline: 2px solid transparent;
+  outline-offset: 1px;
+
+  &:focus-visible {
+    outline: none;
+    border-color: var(--color-focus-blue);
+    box-shadow: 0 0 0 3px var(--color-focus-ring);
+  }
+
+  &.now {
+    background-color: var(--color-node-active-bg);
+    border-color: var(--color-focus-blue);
+    box-shadow: inset 0 0 0 1px var(--color-focus-blue);
+  }
+
+  &.failed {
+    opacity: 0.5;
+  }
+
+  &.selectable {
+    cursor: pointer;
+
+    // 选中是蓝，hover 是紫；hover 到已选中节点上时蓝底蓝边外面再套一圈紫
+    @media (hover: hover) {
+      &:hover {
+        outline-color: var(--color-node-hover);
+      }
+    }
+  }
+}
+
+.topRow,
+.bottomRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+// 同一行卡片等高时，类型 / 延迟那一行贴底，名字一行、两行的卡片底边才对得齐
+.bottomRow {
+  margin-top: auto;
+}
+
+// 名称折成两行时徽章贴第一行，而不是居中到两行中间；单行时徽章和一行字差不多高，看不出区别
+.topRow {
+  align-items: flex-start;
+}
+
+// 名字前的组图标 / 国旗：和名字第一行垂直居中，名字折行时图标留在第一行
+.nameWrap {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.nameIcon {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  height: 1.5em;
+  font-size: 0.82rem;
+  color: var(--color-text-secondary);
+}
+
+.proxyName {
+  font-size: 0.82rem;
+  font-weight: 500;
+  color: var(--color-text-highlight);
+  // 行数可在设置里调（--proxy-name-lines，见 Proxies.tsx），超出的末尾省略号。
+  // 节点名常是一长串没空格的字符，overflow-wrap: anywhere 才折得下来
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: var(--proxy-name-lines, 1);
+  line-clamp: var(--proxy-name-lines, 1);
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.udpBadge {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 0.6rem;
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: 0.02em;
+  padding: 3px 5px;
+  border-radius: 5px;
+  background: var(--color-badge-bg);
+  color: var(--color-badge-fg);
+}
+
+.proxyType {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.72rem;
+  color: var(--color-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.dimmed {
+  color: var(--color-text-secondary);
+  font-weight: 400;
+}
+
+/* ---------- dialer-proxy 菜单节点 ---------- */
+
+/* Popover 的锚点包一层，让菜单卡片撑满网格格子 */
+.menuAnchor {
+  // flex 而不是 block：网格把锚点拉到整行等高，还得再传给里面的卡片
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+
+  > .menu {
+    flex: 1;
+  }
+}
+
+.menu {
+  cursor: pointer;
+
+  @media (hover: hover) {
+    &:hover {
+      outline-color: var(--color-node-hover);
+    }
+  }
+}
+
+.menuBadge {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 2px 3px 2px 5px;
+  border: 1px solid var(--color-card-border);
+  border-radius: 5px;
+  color: var(--color-text-secondary);
+  font-family: var(--font-mono);
+  font-size: 0.6rem;
+  line-height: 1;
+
+  svg {
+    transition: transform 0.15s ease;
+  }
+}
+
+/* 菜单卡片上「选中的是哪个变体」的后缀标签 */
+.menuPick {
+  flex-shrink: 0;
+  // topRow 是 space-between，三个元素时它会落在中间；推到右边挨着 +N 徽章
+  margin-left: auto;
+  margin-right: -3px;
+  // 和名字挤在一行时，名字先让位；标签自己太长（很少见）才截断
+  max-width: 50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 5px;
+  border-radius: 5px;
+  background: var(--color-focus-blue);
+  color: var(--color-on-primary);
+  font-family: var(--font-mono);
+  font-size: 0.6rem;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.menuOpen .menuBadge {
+  border-color: var(--color-focus-blue);
+  color: var(--color-focus-blue);
+
+  svg {
+    transform: rotate(180deg);
+  }
+}
+
+.menuPanel {
+  display: grid;
+  gap: 8px;
+  width: 220px;
+  // 同 ProxyList 的 .detail：给 hover 外圈留位置，免得被 Popover 的滚动区裁掉
+  padding: 3px;
+}
+
+/* ---------- 节点卡片前置跳板按钮与长按下滑反馈 ---------- */
+
+.bottomLeft {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+
+.dialerPill {
+  flex-shrink: 0;
+  max-width: 112px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--color-card-border);
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-family: var(--font-mono);
+  font-size: 0.65rem;
+  font-weight: 500;
+  line-height: 1.3;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition:
+    opacity 0.14s ease,
+    border-color 0.14s ease,
+    color 0.14s ease,
+    background-color 0.14s ease;
+
+  &:hover {
+    border-color: var(--color-focus-blue);
+    color: var(--color-focus-blue);
+    background: color-mix(in srgb, var(--color-focus-blue) 10%, transparent);
+    opacity: 1;
+  }
+}
+
+.dialerPillIdle {
+  padding: 1px 5px;
+  opacity: 0.55;
+
+  @media (hover: hover) {
+    opacity: 0;
+
+    .proxy:hover &,
+    .proxy:focus-within & {
+      opacity: 0.85;
+    }
+  }
+}
+
+.dialerPillActive {
+  border-color: color-mix(in srgb, var(--color-focus-blue) 55%, transparent);
+  background: color-mix(in srgb, var(--color-focus-blue) 13%, transparent);
+  color: var(--color-focus-blue);
+}
+
+.dialerPillOverridden {
+  border-color: color-mix(in srgb, #e6a23c 60%, transparent);
+  background: color-mix(in srgb, #e6a23c 15%, transparent);
+  color: #d48806;
+}
+
+.pulling {
+  transform: translateY(4px);
+  border-color: var(--color-focus-blue);
+}
+
+.pullHint {
+  position: absolute;
+  left: 50%;
+  bottom: -8px;
+  transform: translate(-50%, 100%);
+  z-index: 20;
+  pointer-events: none;
+  white-space: nowrap;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--color-focus-blue);
+  color: var(--color-on-primary, #fff);
+  font-size: 0.68rem;
+  font-weight: 600;
+  box-shadow: var(--md-sys-elevation-2);
+}

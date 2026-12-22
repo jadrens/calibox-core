@@ -1,0 +1,31 @@
+// grid-template-rows 0fr → 1fr 的过渡就能把高度从 0 动画到 auto，不需要 JS 量高度
+.root {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  visibility: hidden;
+}
+
+.animated {
+  transition:
+    grid-template-rows 0.3s var(--md-motion-standard),
+    opacity 0.3s var(--md-motion-standard),
+    visibility 0.3s;
+}
+
+.open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  visibility: visible;
+}
+
+.inner {
+  min-height: 0;
+  overflow: hidden;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animated {
+    transition: none;
+  }
+}
