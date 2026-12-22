@@ -27,6 +27,8 @@ bun typecheck    # tsc --noEmit
 bun format       # prettier --write
 ```
 
+The [online demo](https://jadrens.github.io/calibox-core/dashboard/) is built with `bun run build:demo`. It answers API calls to `https://demo.invalid` in the browser with sample data from `src/demo`; any other backend is contacted normally. The normal build does not include this code.
+
 To serve the built bundle directly from `calibox-core` at `GET /ui/`, point `api.ui` in your config to `./dashboard/public`:
 
 ```yaml

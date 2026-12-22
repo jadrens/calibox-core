@@ -5,7 +5,7 @@ import { Box, Button, Typography } from "@mui/material";
 import DocList from "./DocList";
 import type { DocGroup } from "./DocsSidebar";
 import Footer from "./Footer";
-import { DOCS_ICON_SRC, GITHUB_REPO, SITE_NAME } from "@lib/site";
+import { DASHBOARD_DEMO_HREF, DOCS_ICON_SRC, GITHUB_REPO, SITE_NAME } from "@lib/site";
 import { UI_STRINGS, withLocalePath, type Locale } from "@lib/i18n";
 
 const FEATURED_SLUGS = new Set([
@@ -56,6 +56,9 @@ export default function HomeClient({ groups, locale = "zh" }: { groups: DocGroup
           </Button>
           <Button component={Link} href={withLocalePath("/docs/", locale)} variant="outlined">
             {s.browseAll}
+          </Button>
+          <Button component="a" href={DASHBOARD_DEMO_HREF} variant="outlined">
+            {s.dashboardDemo}
           </Button>
           <Button component="a" href={GITHUB_REPO} target="_blank" rel="noopener noreferrer">
             GitHub

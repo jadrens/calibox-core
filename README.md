@@ -4,29 +4,201 @@
 <h1 align="center">calibox-core</h1>
 <p align="center">
   <a href="https://jadrens.github.io/calibox-core/"><img src="https://img.shields.io/badge/Docs-Online-0A66C2" alt="Online Docs"></a>
+  <a href="https://jadrens.github.io/calibox-core/dashboard/"><img src="https://img.shields.io/badge/Dashboard-Demo-7C4DFF" alt="Dashboard demo"></a>
   <a href="https://github.com/jadrens/calibox-core/actions/workflows/deploy-docs.yml"><img src="https://github.com/jadrens/calibox-core/actions/workflows/deploy-docs.yml/badge.svg?branch=main" alt="Deploy Docs"></a>
   <img src="https://img.shields.io/badge/Rust-2024%20Edition-DEA584?logo=rust&logoColor=white" alt="Rust 2024">
   <img src="https://img.shields.io/badge/Platforms-Linux%20%7C%20Android%20arm64-3DDC84" alt="Linux | Android arm64">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue" alt="License: Apache-2.0"></a>
 </p>
 
-calibox-core 是一个用 Rust 编写、面向高级用户的网络代理内核。
+calibox-core 是用 Rust 编写的网络代理内核，运行在 Linux 和 Android（arm64）上。它在本机接管网络流量，按你写的规则决定每条连接直连、拦截，还是经由代理服务器转发。同一个程序既可以做客户端，也可以做服务端。
 
-它的基础目的是探究前沿协议，并在性能和优化上尽力而为。
+它和 [Xray](https://github.com/XTLS/Xray-core)、[mihomo](https://github.com/MetaCubeX/mihomo)、[sing-box](https://github.com/SagerNet/sing-box) 属于同一类软件，支持常见的代理协议，并在此之外实现了两个自研传输：减少握手往返的 **DirTLS**，以及面向高丢包、UDP 限速线路的 **ADTP**。
 
-文档：<https://jadrens.github.io/calibox-core/>
+[文档](https://jadrens.github.io/calibox-core/) · [面板演示](https://jadrens.github.io/calibox-core/dashboard/) · [配置参考](https://jadrens.github.io/calibox-core/docs/config/overview/) · [English docs](https://jadrens.github.io/calibox-core/en/)
 
-## 特色
+[![Calibox 控制面板](docs/assets/dashboard.png)](https://jadrens.github.io/calibox-core/dashboard/)
 
-### 1. DirTLS
+```mermaid
+flowchart LR
+  A["应用 / 局域网设备"] -->|"HTTP · SOCKS5 · TUN · TPROXY"| B
+  subgraph C["calibox-core"]
+    B["识别域名和进程"] --> D["路由规则"] --> E["策略组"]
+  end
+  E --> F["直连"]
+  E --> G["代理服务器"]
+  D --> H["拦截"]
+```
 
-基于 VLESS + REALITY 的传输协议（`dirtls-reality-vision`），同时兼容 Xray 的 REALITY / Vision / XHTTP。
+## 是否适合你
 
-- 目标站是 TLS 1.3 时直接复用原连接转发，避免 TLS 套 TLS 和多余的往返
-- 目标站是 TLS 1.2 时在原连接上原地升级为 REALITY
-- 非法探测原样回落到伪装站点
-- Linux 下符合条件的连接走 `splice(2)` 零拷贝
+**适合**：愿意自己写 YAML 配置，想试用 DirTLS / ADTP，或需要按进程、用户、Lua 脚本精细分流的人。
 
-Benchmark：同机回环，内层为 TLS 1.3，5 轮取中位数。
+**目前的限制**：
+
+- 尚无发布版，需要自行从源码构建
+- 策略组只能手动选择，没有自动测速切换、故障转移和负载均衡
+- 命令行版使用自己的配置格式，不能直接读取 Clash 配置或订阅链接；路由规则的写法与 Clash / mihomo 相近
+
+## 功能
+
+| | |
+| --- | --- |
+| **接管流量** | HTTP、HTTPS、SOCKS5、Mixed、TPROXY、[TUN](https://jadrens.github.io/calibox-core/docs/config/tun/) |
+| **代理协议**（入站和出站） | [Shadowsocks / SS2022](https://jadrens.github.io/calibox-core/docs/protocols/shadowsocks/)、[Hysteria 2](https://jadrens.github.io/calibox-core/docs/protocols/hysteria2/)、[VLESS](https://jadrens.github.io/calibox-core/docs/protocols/dirtls/) |
+| **VLESS 传输** | DirTLS、REALITY + Vision（兼容 Xray）、TLS、WebSocket、XHTTP、ADTP |
+| **[路由](https://jadrens.github.io/calibox-core/docs/config/route/)** | 域名、IP、GeoIP / GeoSite、端口、进程、用户等规则，可用 `AND` / `OR` / `NOT` 组合，也可以写 Lua 脚本 |
+| **[DNS](https://jadrens.github.io/calibox-core/docs/config/dns/)** | Fake-IP，上游支持 DoH、DoT、DoQ |
+| **[带宽调度](https://jadrens.github.io/calibox-core/docs/config/qos/)** | 按路由规则分配带宽权重和限速 |
+| **[抓包](https://jadrens.github.io/calibox-core/docs/config/capture/)与[重写](https://jadrens.github.io/calibox-core/docs/config/mitm/)** | 查看 HTTP(S) 报文，改写请求和响应 |
+| **[用户](https://jadrens.github.io/calibox-core/docs/config/users/)与[统计](https://jadrens.github.io/calibox-core/docs/config/stats/)** | 多用户、流量配额，按节点、应用、域名统计 |
+| **[Web API](https://jadrens.github.io/calibox-core/docs/other/webapi/)** | 兼容 Clash 接口，附带控制面板 |
+
+## 快速开始
+
+### 1. 构建
+
+需要支持 Rust 2024 Edition 的工具链和 C 编译环境。构建会编译 AWS-LC、SQLite 和 LuaJIT，耗时较长。
+
+```sh
+git clone https://github.com/jadrens/calibox-core.git
+cd calibox-core
+cargo build --release --locked
+```
+
+产物是 `target/release/calibox-core`。静态 musl 和 Android 的构建方法见[架构与构建](https://jadrens.github.io/calibox-core/docs/other/architecture/)。
+
+### 2. 写配置
+
+下面的配置在本机开一个 HTTP / SOCKS5 代理端口，所有流量直连，可以先用来确认程序正常运行。保存为 `config.yaml`：
+
+```yaml
+api:
+  enable: true
+  listen: 127.0.0.1:19090
+
+dns:
+  enable: false
+
+inbounds:
+  - name: local
+    type: mixed
+    listen: 127.0.0.1:17897
+
+route:
+  - MATCH,DIRECT
+```
+
+### 3. 运行
+
+```sh
+./target/release/calibox-core --check -c config.yaml   # 只检查配置
+./target/release/calibox-core -c config.yaml
+
+# 另开一个终端
+curl -x http://127.0.0.1:17897 https://example.com
+```
+
+<details>
+<summary><b>接上代理服务器：DirTLS 服务端和客户端示例</b></summary>
+
+生成密钥：
+
+```sh
+openssl genpkey -algorithm X25519 -out reality.pem
+openssl pkey -in reality.pem -outform DER | tail -c 32 | basenc --base64url | tr -d =          # 私钥，填服务端
+openssl pkey -in reality.pem -pubout -outform DER | tail -c 32 | basenc --base64url | tr -d =  # 公钥，填客户端
+openssl rand -hex 16   # splice-secret，两端相同
+openssl rand -hex 4    # short-id，两端相同
+uuidgen                # uuid，两端相同
+```
+
+服务端。`target` 和 `server-name` 填一个支持 TLS 1.3 的真实网站，未通过认证的访问会原样转发给它：
+
+```yaml
+dns:
+  enable: false
+
+inbounds:
+  - name: vless-in
+    type: vless
+    listen: 0.0.0.0:443
+    users:
+      - uuid: <uuid>
+    transport:
+      type: dirtls-reality-vision
+      config:
+        server-name: www.example.com
+        target: www.example.com:443
+        private-key: <私钥>
+        short-ids: [<short-id>]
+        splice-secret: <splice-secret>
+
+route:
+  - GEOIP,LAN,REJECT
+  - MATCH,DIRECT
+```
+
+客户端：
+
+```yaml
+api:
+  enable: true
+  listen: 127.0.0.1:19090
+
+dns:
+  enable: false
+
+inbounds:
+  - name: local
+    type: mixed
+    listen: 127.0.0.1:17897
+
+outbounds:
+  - name: my-server
+    type: vless
+    server: <服务器地址>
+    port: 443
+    uuid: <uuid>
+    transport:
+      type: dirtls-reality-vision
+      config:
+        server-name: www.example.com
+        public-key: <公钥>
+        short-id: <short-id>
+        splice-secret: <splice-secret>
+
+groups:
+  - name: proxy
+    type: select
+    proxies: [my-server, DIRECT]
+
+route:
+  - GEOIP,LAN,DIRECT
+  - MATCH,proxy
+```
+
+</details>
+
+包含全部配置项的示例见 [`linux.yaml`](https://jadrens.github.io/calibox-core/examples/linux.yaml)。命令行选项、热重载信号见[命令行](https://jadrens.github.io/calibox-core/docs/other/cli/)，作为系统服务运行见[架构与构建](https://jadrens.github.io/calibox-core/docs/other/architecture/)。
+
+### 4. 控制面板
+
+[在线演示](https://jadrens.github.io/calibox-core/dashboard/)使用浏览器内的示例数据，不需要运行内核。要管理自己的内核，先构建面板：
+
+```sh
+cd dashboard && bun install --frozen-lockfile && bun run build
+```
+
+再在配置的 `api` 下加上 `ui: ./dashboard/public`（相对于配置文件所在目录），启动后打开 <http://127.0.0.1:19090/ui/>。
+
+在线演示页也能添加自己的内核地址，但内核必须设置 `api.secret`，而且部分浏览器会拦截从 HTTPS 页面访问本机 HTTP 接口。
+
+## DirTLS
+
+通过普通 TLS 代理访问 HTTPS 网站时，数据会被加密两次，新建连接也要多等一次握手。DirTLS（`dirtls-reality-vision`）基于 VLESS + REALITY，在目标网站使用 TLS 1.3 时直接复用网站自身的 TLS 连接，省去这两项开销。目标网站只支持 TLS 1.2 时，在原连接上升级为 REALITY。DirTLS 需要客户端和服务端都支持，官方版 Xray 不支持；与它互通时使用 `reality-vision`。
+
+同机回环测试，5 轮取中位数，CPU 为客户端与服务端之和：
 
 | 指标 | DirTLS | REALITY + Vision | Xray REALITY + Vision |
 | --- | ---: | ---: | ---: |
@@ -36,101 +208,47 @@ Benchmark：同机回环，内层为 TLS 1.3，5 轮取中位数。
 | 下载吞吐（4 连接） | 22.7 Gbps | 20.5 Gbps | 23.4 Gbps |
 | 上传吞吐（4 连接） | **23.9 Gbps** | 18.6 Gbps | 9.8 Gbps |
 
-DirTLS 新建连接少一次往返，CPU 占用更低；下载吞吐三者接近，差异在波动范围内。CPU 为客户端与服务端进程之和。测试环境、波动范围和复现方法见[性能基准](https://jadrens.github.io/calibox-core/docs/other/benchmarks/#dirtls)。
+新建连接少一次往返，CPU 占用更低；下载吞吐三者接近，差异在波动范围内。测试环境、波动范围和复现方法见[性能基准](https://jadrens.github.io/calibox-core/docs/other/benchmarks/#dirtls)，协议细节见 [VLESS / DirTLS](https://jadrens.github.io/calibox-core/docs/protocols/dirtls/)。
 
-详见 [VLESS / DirTLS](https://jadrens.github.io/calibox-core/docs/protocols/dirtls/)。
+## ADTP
 
-### 2. ADTP
+ADTP 是自研的多路复用传输协议，用于丢包高，或运营商对 UDP 限速的线路，例如中转服务器之间。
 
-自研的传输协议，主要用来解决中转线路的问题。可以基于 Fake-TCP 运行，把流量伪装成 TCP 以绕开运营商对 UDP 的限速和 QoS。
+- **两种抗丢包模式**：前向纠错（FEC，冗余量随丢包自动调整）和重传
+- **三种承载方式**：普通 UDP（`adtp-udp`，无需特权）；伪装成 TCP 的 `adtp-ftcp-tun`（需要 `CAP_NET_ADMIN`）和基于 eBPF 的 `adtp-ftcp-mimic`（另需 `CAP_BPF`）
+- **默认不加密**：用来承载 VLESS、SS2022 等协议，避免重复加密。VLESS 本身不加密，经过不可信网络时应设置 ADTP 的 `cipher` 和 `psks`，或改用 SS2022
 
-- `adtp-ftcp-mimic`：用 eBPF 在网卡上把 UDP 原地改写成 TCP（需要 `CAP_BPF` + `CAP_NET_ADMIN`）
-- `adtp-ftcp-tun`：通过 TUN 实现 Fake-TCP，不需要 eBPF（需要 `CAP_NET_ADMIN`）
-- `adtp-udp`：普通 UDP，无需特权
-- FEC（前向纠错）和重传两种模式，FEC 冗余量随丢包自动调整
-- 上层已经加密时默认不再重复加密
+协议细节见 [ADTP](https://jadrens.github.io/calibox-core/docs/protocols/adtp/)，测试数据见[性能基准](https://jadrens.github.io/calibox-core/docs/other/benchmarks/)。
 
-详见 [ADTP](https://jadrens.github.io/calibox-core/docs/protocols/adtp/)，测试数据见 [性能基准](https://jadrens.github.io/calibox-core/docs/other/benchmarks/)。
+## Android
 
-### 3. 灵活的路由
+Android 上编译为 `libcalibox.so`，由宿主 App 加载，通过 [`include/calibox.h`](include/calibox.h) 传入 `VpnService` 的 `tun_fd` 并注册回调。本仓库不包含 App。
 
-支持域名、IP、GeoIP / GeoSite、端口、入站、用户、UID、进程名等规则，可以用 `AND` / `OR` / `NOT` 组合，也可以写 Lua 脚本选路：
+## 开发
 
-```yaml
-route:
-  - 'LUA,choose.lua,process,DIRECT'
-  - 'GEOSITE,cn,DIRECT'
-  - 'MATCH,proxy'
-```
-
-```lua
--- data/choose.lua
-return function(f)
-  if f.host == 'api.example.org' then return 'DIRECT' end
-  if f.process_name == 'curl' and f.network == 'tcp' then return true end
-  return nil
-end
-```
-
-脚本运行在沙箱里，有指令数和内存上限。详见 [route / 路由](https://jadrens.github.io/calibox-core/docs/config/route/)。
-
-### 4. 抓包
-
-可以抓取 HTTP 和经 MITM 解密的 HTTPS 报文，支持通过 API 动态开关和实时订阅。关闭抓包和 MITM 时 TCP 仍保持零拷贝直通。
-
-详见 [capture / 抓包](https://jadrens.github.io/calibox-core/docs/config/capture/) 和 [mitm / 重写](https://jadrens.github.io/calibox-core/docs/config/mitm/)。
-
-### 5. 协议魔改
-
-- **Hysteria 2 0-RTT**：客户端持有会话票据时，认证请求和首包数据随 `ClientHello` 一起发出；早期数据被拒绝时自动在完整握手后重发。开启方式：`enable-zero-rtt: true`。
-- **REALITY Vision Seed**：可以自定义 Vision 握手阶段的填充长度、时序和包数（`vision-seed`），支持按用户覆盖。
-
-## 使用
-
-```sh
-# 检查配置
-calibox-core --check -c config.yaml
-
-# 运行
-calibox-core -c config.yaml
-```
-
-仓库里的 [`examples/linux.yaml`](https://jadrens.github.io/calibox-core/examples/linux.yaml) 是一个只监听本机、默认直连的示例：
-
-| 服务 | 地址 |
-| :--- | :--- |
-| HTTP | `127.0.0.1:17890` |
-| SOCKS5 | `127.0.0.1:17891` |
-| Mixed | `127.0.0.1:17897` |
-| DNS | `127.0.0.1:11053` |
-| Web API（兼容 Clash） | `127.0.0.1:19090` |
-
-配置项说明见 [配置概览](https://jadrens.github.io/calibox-core/docs/config/overview/)。
-
-仓库的 [`dashboard/`](dashboard/README.md) 目录内置了配套的 Web 控制面板。构建后在配置中设置 `api.ui: ./dashboard/public`，即可通过 `GET /ui/` 访问：
-
-```sh
-cd dashboard && bun install --frozen-lockfile && bun run build
-```
-
-Android 上由宿主 App 通过 [`include/calibox.h`](include/calibox.h) 传入 `tun_fd`，并注册 `protect` 和 UID/包名查询回调。
-
-## 构建
-
-需要 Rust 2024 工具链。构建时会编译 AWS-LC、SQLite 和 LuaJIT，比较吃 CPU 和内存。
-
-```sh
-cargo build --release --locked
-```
-
-产物在 `target/release/calibox-core`。
-
-静态 musl 和 Android arm64 的交叉编译方法见 [架构与构建](https://jadrens.github.io/calibox-core/docs/other/architecture/)。
-
-测试和检查：
+| 目录 | 内容 |
+| --- | --- |
+| `src/` | 引擎、热重载、命令行入口、Android 接口 |
+| `crates/` | 各协议、路由、DNS、TUN 等独立模块 |
+| `dashboard/` | [Web 控制面板](dashboard/README.md) |
+| `docs/site/` | [文档网站](docs/site/README.md) |
+| `tests/interop/` | 互通测试和性能测试脚本 |
 
 ```sh
 cargo test --workspace --locked
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
+
+## 许可证
+
+本项目采用 [Apache License 2.0](LICENSE)。以下部分沿用各自的许可证：
+
+| 路径 | 许可证 |
+| --- | --- |
+| `crates/reality/` | [MIT](crates/reality/LICENSE) |
+| `crates/dirtls/` | [MPL-2.0](crates/dirtls/LICENSE) |
+| `crates/hy2/` 中标注 MPL-2.0 的文件 | [MPL-2.0](crates/hy2/LICENSE-MPL-2.0) |
+| `crates/adtp/bpf/` | GPL-2.0 或 MIT |
+| `tools/tcp-cc/` 中的 eBPF 代码 | GPL-2.0 |
+| `dashboard/` | MIT |

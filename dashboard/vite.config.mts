@@ -32,7 +32,14 @@ export default defineConfig(({ mode }) => ({
   },
   plugins: [
     react(),
+    mode === 'demo' && {
+      name: 'demo-backend',
+      transformIndexHtml: (html: string) =>
+        html.replace(/data-base-url="[^"]*"/, 'data-base-url="https://demo.invalid"'),
+    },
     VitePWA({
+      // 演示页不需要离线缓存，免得更新后仍显示旧版本
+      disable: mode === 'demo',
       srcDir: 'src',
       outDir: 'public',
       filename: 'sw.ts',

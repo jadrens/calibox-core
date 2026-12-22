@@ -11,6 +11,8 @@ export const SITE_TITLE_EN = "calibox-core Documentation";
 export const SITE_DESCRIPTION_EN =
   "calibox-core is a network proxy core written in Rust for Linux and Android. This site covers configuration, protocols and the WebAPI.";
 export const GITHUB_REPO = "https://github.com/jadrens/calibox-core";
+/** Built from dashboard/ by the deploy workflow; not part of the Next.js app. */
+export const DASHBOARD_DEMO_HREF = `${BASE_PATH}/dashboard/`;
 export const DOCS_ICON_SRC = `${BASE_PATH}/calibox-icon.svg`;
 
 export function normalizePathname(pathname: string): string {
