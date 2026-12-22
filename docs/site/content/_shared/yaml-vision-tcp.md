@@ -13,6 +13,7 @@ tcp-congestion:
   prefer: ebpf           # ebpf | kernel
   bbr-profile: standard  # conservative | standard | aggressive | insane
   warm-start: true
+  ecn: auto
   # bbr-overrides:       # 覆盖档位中的参数
   #   startup-pacing-gain: 3.0
   #   startup-cwnd-gain: 2.25
@@ -34,6 +35,9 @@ tcp-congestion:
   #   warm-bdp-pct: 100
   #   warm-rounds: 1
   #   downgrade-pct: 75
+  #   ecn-classic-cut-pct: 15
+  #   ecn-factor-pct: 33
+  #   ecn-thresh-pct: 50
 # --- 或使用 Brutal ---
 # tcp-congestion:
 #   algorithm: brutal

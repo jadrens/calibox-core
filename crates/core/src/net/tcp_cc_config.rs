@@ -16,6 +16,7 @@ pub struct TcpCongestionConfig {
     bbr_profile: Option<CcProfile>,
     bbr_overrides: Option<CcOverrides>,
     warm_start: Option<bool>,
+    ecn: Option<CcEcn>,
     #[serde(default, deserialize_with = "deserialize_opt_byte_rate")]
     brutal_rate: Option<u64>,
     brutal_cwnd_gain: Option<f64>,
@@ -47,6 +48,20 @@ enum CcProfile {
     Aggressive,
     Insane,
 }
+
+/// How eBPF BBR treats congestion marks. Negotiation stays with the kernel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum CcEcn {
+    /// Respond as the profile, or `ecn-*` in `bbr-overrides`, says.
+    #[default]
+    Auto,
+    /// Ignore the marks.
+    Off,
+}
+
+/// ecn_factor_pct, ecn_thresh_pct and ecn_classic_cut_pct in cbcc.h.
+const ECN_WORDS: u32 = 0b111 << 21;
 
 #[derive(Clone, Debug)]
 struct CcOverrides(BbrOverrides);
@@ -95,6 +110,9 @@ impl<'de> Deserialize<'de> for CcOverrides {
                         "warm-bdp-pct" => (18, Integer(0..=1000)),
                         "warm-rounds" => (19, Integer(0..=255)),
                         "downgrade-pct" => (20, Integer(0..=100)),
+                        "ecn-factor-pct" => (21, Integer(0..=100)),
+                        "ecn-thresh-pct" => (22, Integer(0..=100)),
+                        "ecn-classic-cut-pct" => (23, Integer(0..=90)),
                         _ => {
                             return Err(M::Error::custom(format!(
                                 "unknown bbr-overrides key {key}"
@@ -151,6 +169,7 @@ impl TcpCongestionConfig {
                     self.bbr_profile.is_none()
                         && self.bbr_overrides.is_none()
                         && self.warm_start.is_none()
+                        && self.ecn.is_none()
                         && self.brutal_rate.is_none()
                         && self.brutal_cwnd_gain.is_none(),
                     "tcp-congestion: algorithm system takes no other options"
@@ -162,6 +181,15 @@ impl TcpCongestionConfig {
                     self.brutal_rate.is_none() && self.brutal_cwnd_gain.is_none(),
                     "tcp-congestion: brutal-rate and brutal-cwnd-gain need algorithm brutal"
                 );
+                let mut overrides = self.bbr_overrides.map(|o| o.0).unwrap_or_default();
+                if self.ecn == Some(CcEcn::Off) {
+                    ensure!(
+                        overrides.mask & ECN_WORDS == 0,
+                        "tcp-congestion: ecn off conflicts with ecn-* in bbr-overrides"
+                    );
+                    // The words are still zero, so selecting them disables each response.
+                    overrides.mask |= ECN_WORDS;
+                }
                 Ok(Some(TcpCongestion::Bbr {
                     profile: match self.bbr_profile.unwrap_or_default() {
                         CcProfile::Standard => BbrProfile::Standard,
@@ -169,7 +197,7 @@ impl TcpCongestionConfig {
                         CcProfile::Aggressive => BbrProfile::Aggressive,
                         CcProfile::Insane => BbrProfile::Insane,
                     },
-                    overrides: self.bbr_overrides.map(|o| o.0).unwrap_or_default(),
+                    overrides,
                     warm_start: self.warm_start.unwrap_or(true),
                     prefer,
                 }))
@@ -178,8 +206,9 @@ impl TcpCongestionConfig {
                 ensure!(
                     self.bbr_profile.is_none()
                         && self.bbr_overrides.is_none()
-                        && self.warm_start.is_none(),
-                    "tcp-congestion: bbr-profile, bbr-overrides and warm-start need algorithm bbr"
+                        && self.warm_start.is_none()
+                        && self.ecn.is_none(),
+                    "tcp-congestion: bbr-profile, bbr-overrides, warm-start and ecn need algorithm bbr"
                 );
                 let rate = self
                     .brutal_rate
