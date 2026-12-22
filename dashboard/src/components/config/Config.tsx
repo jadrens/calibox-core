@@ -78,7 +78,8 @@ import { ClashAPIConfig } from '~/types';
 
 import s0 from './Config.module.scss';
 
-type ConfigCategory = 'all' | 'core' | 'network' | 'ops' | 'panel';
+const CATEGORIES = ['general', 'tun', 'dns', 'overrides', 'ops', 'panel'] as const;
+type ConfigCategory = (typeof CATEGORIES)[number];
 
 function copyText(raw: string) {
   if (!raw || typeof navigator === 'undefined' || !navigator.clipboard) return;
@@ -435,7 +436,7 @@ export default function Config({ dispatch, configs, apiConfig, theme, accent, la
     dispatch,
   });
 
-  const [category, setCategory] = React.useState<ConfigCategory>('all');
+  const [category, setCategory] = React.useState<ConfigCategory>('general');
   const [searchQuery, setSearchQuery] = React.useState('');
   const [confirmClearOpen, setConfirmClearOpen] = React.useState(false);
 
@@ -453,34 +454,43 @@ export default function Config({ dispatch, configs, apiConfig, theme, accent, la
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
 
-  const cardVisible = React.useCallback(
-    (cardCat: Exclude<ConfigCategory, 'all'>, keywords: string) => {
-      if (category !== 'all' && category !== cardCat) return false;
-      if (!normalizedQuery) return true;
-      return keywords.toLowerCase().includes(normalizedQuery);
-    },
-    [category, normalizedQuery],
-  );
+  // 搜索跨所有分类；没有搜索词时只显示当前分类
+  const cardVisible = (cardCat: ConfigCategory, keywords: string) =>
+    normalizedQuery ? keywords.toLowerCase().includes(normalizedQuery) : category === cardCat;
 
   const overrideKeysJoined = overrideItems
     .map((it) => `${it.key} ${formatOverrideKeyLabel(it.key)}`)
     .join(' ');
 
   const showGeneral = cardVisible(
-    'core',
-    `general mode rule global direct find-process-mode log-level tun allow-lan lan 局域网 sniffing sniffer unified-delay stats stat.db 常规 路由模式 进程 日志 嗅探 统一延迟 流量统计 ${t('general')}`,
+    'general',
+    `general mode rule global direct find-process-mode log-level sniffing sniffer unified-delay 常规 路由模式 进程 日志 嗅探 统一延迟 ${t('general')}`,
+  );
+  const showListen = cardVisible(
+    'general',
+    `allow-lan lan port mixed-port socks-port bind interface listen 局域网 端口 监听 网卡 ${t('config_listen')} ${t('allow_lan')}`,
+  );
+  const showStats = cardVisible(
+    'general',
+    `stats stat.db traffic persist connections apps users 流量统计 ${t('config_stats')} ${t('stats_persist')}`,
   );
   const showPersistence = cardVisible(
-    'core',
+    'overrides',
     `persist runtime config.db overrides saved restore default 永久保存 持久化 覆盖项 恢复默认 ${t('persist_title')} ${overrideKeysJoined}`,
   );
-  const showDns = cardVisible(
-    'network',
-    `dns nameserver ns core-ns proxy-ns fake-ip ipv6 hijack cache lru lfu prefer 域名 解析 缓存 劫持 ${t('dns_debug')}`,
+  const showDnsSettings =
+    Boolean(dns) &&
+    cardVisible(
+      'dns',
+      `dns nameserver ns core-ns proxy-ns fake-ip ipv6 hijack cache lru lfu prefer 域名 解析 缓存 劫持 ${t('config_dns')}`,
+    );
+  const showDnsQuery = cardVisible(
+    'dns',
+    `dns query lookup debug record 域名 解析 查询 调试 ${t('config_dns_query')}`,
   );
-  const showRuntimeTun = cardVisible(
-    'network',
-    `tun stack mixed smoltcp system mtu forward-icmp auto-route auto-redirect strict-route endpoint-independent-nat fullcone port mixed-port socks-port bind interface 端口 网卡 协议栈 路由 ${t('runtime_info')}`,
+  const showTun = cardVisible(
+    'tun',
+    `tun stack mixed smoltcp system mtu forward-icmp auto-route auto-redirect strict-route endpoint-independent-nat fullcone interface 网卡 协议栈 路由 ${t('tun_mode')}`,
   );
   const showManagement = cardVisible(
     'ops',
@@ -497,12 +507,20 @@ export default function Config({ dispatch, configs, apiConfig, theme, accent, la
 
   const anyVisible =
     showGeneral ||
+    showListen ||
+    showStats ||
     showPersistence ||
-    showDns ||
-    showRuntimeTun ||
+    showDnsSettings ||
+    showDnsQuery ||
+    showTun ||
     showManagement ||
     showAppearance ||
     showBackend;
+
+  const selectCategory = (next: ConfigCategory) => {
+    setCategory(next);
+    setSearchQuery('');
+  };
 
   return (
     <div data-lang={lang}>
@@ -510,32 +528,15 @@ export default function Config({ dispatch, configs, apiConfig, theme, accent, la
         <HeaderTitle>{t('Config')}</HeaderTitle>
 
         <HeaderTabs label={t('Config')}>
-          <HeaderTab
-            active={category === 'all'}
-            label={t('config_tab_all')}
-            onClick={() => setCategory('all')}
-          />
-          <HeaderTab
-            active={category === 'core'}
-            label={t('config_tab_core')}
-            count={overridesCount > 0 ? overridesCount : undefined}
-            onClick={() => setCategory('core')}
-          />
-          <HeaderTab
-            active={category === 'network'}
-            label={t('config_tab_network')}
-            onClick={() => setCategory('network')}
-          />
-          <HeaderTab
-            active={category === 'ops'}
-            label={t('config_tab_ops')}
-            onClick={() => setCategory('ops')}
-          />
-          <HeaderTab
-            active={category === 'panel'}
-            label={t('config_tab_panel')}
-            onClick={() => setCategory('panel')}
-          />
+          {CATEGORIES.map((name) => (
+            <HeaderTab
+              key={name}
+              active={!normalizedQuery && category === name}
+              label={t(`config_tab_${name}`)}
+              count={name === 'overrides' && overridesCount > 0 ? overridesCount : undefined}
+              onClick={() => selectCategory(name)}
+            />
+          ))}
         </HeaderTabs>
 
         <HeaderSearch
@@ -547,134 +548,6 @@ export default function Config({ dispatch, configs, apiConfig, theme, accent, la
 
       <div className={s0.root}>
         {!anyVisible ? <div className={s0.emptySearch}>{t('config_search_empty')}</div> : null}
-
-        {/* Runtime Persistence & Saved Overrides (config.db) */}
-        {showPersistence ? (
-          <div className={cx(s0.card, s0.persistCard)}>
-            <div className={s0.sectionTitleRow}>
-              <div className={s0.sectionTitle}>
-                <MdOutlineSave size={21} />
-                {t('persist_title')}
-              </div>
-              <div className={s0.persistHeaderBadges}>
-                <span
-                  className={cx(s0.statusPill, {
-                    [s0.statusPillActive]: persistEnabled,
-                  })}
-                >
-                  {persistEnabled ? t('persist_status_on') : t('persist_status_off')}
-                </span>
-                {overridesData ? (
-                  <span className={s0.statusPillMuted}>
-                    {overridesData.yaml_default
-                      ? t('persist_yaml_default_on')
-                      : t('persist_yaml_default_off')}
-                  </span>
-                ) : null}
-              </div>
-            </div>
-
-            <div className={s0.persistMasterBox}>
-              <div className={s0.persistMasterText}>
-                <div className={s0.persistMasterTitle}>{t('persist_toggle_label')}</div>
-                <div className={s0.persistMasterDesc}>{t('persist_toggle_desc')}</div>
-              </div>
-              <div className={s0.persistMasterControls}>
-                <Switch
-                  name="persist-runtime-config"
-                  checked={persistEnabled}
-                  disabled={isMutatingOverrides}
-                  onChange={(val) => void handleTogglePersistConfig(val)}
-                />
-              </div>
-            </div>
-
-            <div className={s0.persistToolbar}>
-              <span className={s0.persistCountLabel}>
-                {t('persist_overrides_count', { count: overrideItems.length })}
-              </span>
-              <div className={s0.persistToolbarActions}>
-                <button
-                  type="button"
-                  className={s0.miniBtn}
-                  disabled={isMutatingOverrides}
-                  onClick={() => void refreshOverrides()}
-                  title={t('refresh')}
-                >
-                  <MdRefresh size={14} aria-hidden />
-                  <span>{t('refresh')}</span>
-                </button>
-                {overrideItems.length > 0 ? (
-                  <button
-                    type="button"
-                    className={cx(s0.miniBtn, s0.miniBtnDanger)}
-                    disabled={isMutatingOverrides}
-                    onClick={() => setConfirmClearOpen(true)}
-                  >
-                    <Trash2 size={13} />
-                    <span>{t('persist_clear_all')}</span>
-                  </button>
-                ) : null}
-              </div>
-            </div>
-
-            {!persistEnabled && overrideItems.length > 0 ? (
-              <div className={s0.persistInactiveNotice}>{t('persist_overrides_inactive_hint')}</div>
-            ) : null}
-
-            {overrideItems.length === 0 ? (
-              <div className={s0.persistEmpty}>{t('persist_overrides_empty')}</div>
-            ) : (
-              <div className={s0.overridesList}>
-                {overrideItems.map((item) => {
-                  const tsText = formatOverrideTimestamp(item.updated_at);
-                  return (
-                    <div key={item.key} className={s0.overrideRow}>
-                      <div className={s0.overrideMeta}>
-                        <span className={cx(s0.catBadge, s0[`cat_${item.category}`])}>
-                          {formatOverrideCategory(item.category)}
-                        </span>
-                        <span className={s0.overrideTitle}>{formatOverrideKeyLabel(item.key)}</span>
-                        <code className={s0.overrideKeyCode}>{item.key}</code>
-                      </div>
-
-                      <div className={s0.overrideDiff}>
-                        {item.base_value !== undefined ? (
-                          <>
-                            <span
-                              className={s0.overrideBaseVal}
-                              title={`${t('persist_base_label')}: ${formatOverrideValue(item.base_value)}`}
-                            >
-                              {formatOverrideValue(item.base_value)}
-                            </span>
-                            <span className={s0.overrideArrow} aria-hidden>
-                              →
-                            </span>
-                          </>
-                        ) : null}
-                        <span className={s0.overrideNewVal} title={formatOverrideValue(item.value)}>
-                          {formatOverrideValue(item.value)}
-                        </span>
-                      </div>
-
-                      <div className={s0.overrideRight}>
-                        {tsText ? <span className={s0.overrideTime}>{tsText}</span> : null}
-                        <button
-                          type="button"
-                          className={s0.miniBtn}
-                          disabled={isMutatingOverrides}
-                          onClick={() => void handleResetOverride(item.key)}
-                        >
-                          {t('persist_reset_one')}
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        ) : null}
 
         {/* Runtime controls supported by calibox-core PATCH /configs */}
         {showGeneral ? (
@@ -757,29 +630,6 @@ export default function Config({ dispatch, configs, apiConfig, theme, accent, la
 
             <div className={s0.toggles}>
               <ToggleItem
-                icon={<MdVpnLock size={18} aria-hidden />}
-                label={t('tun_mode')}
-                name="tun"
-                checked={Boolean(configState.tun?.enable)}
-                disabled={isTogglingTun}
-                overrideKey="tun.enable"
-                overriddenMap={overriddenMap}
-                onResetOverride={(k) => void handleResetOverride(k)}
-                onChange={handleToggleTun}
-              />
-              {configState['allow-lan'] !== undefined ? (
-                <ToggleItem
-                  icon={<MdLan size={18} aria-hidden />}
-                  label={t('allow_lan')}
-                  name="allow-lan"
-                  checked={configState['allow-lan']}
-                  overrideKey="allow-lan"
-                  overriddenMap={overriddenMap}
-                  onResetOverride={(k) => void handleResetOverride(k)}
-                  onChange={(value) => handlePatchConfig({ name: 'allow-lan', value })}
-                />
-              ) : null}
-              <ToggleItem
                 icon={<MdTravelExplore size={18} aria-hidden />}
                 label={t('tls_sniffing')}
                 name="sniffing"
@@ -799,6 +649,49 @@ export default function Config({ dispatch, configs, apiConfig, theme, accent, la
                 onResetOverride={(k) => void handleResetOverride(k)}
                 onChange={(value) => handlePatchConfig({ name: 'unified-delay', value })}
               />
+            </div>
+          </div>
+        ) : null}
+
+        {/* LAN access & ports */}
+        {showListen ? (
+          <div className={s0.card}>
+            <div className={s0.sectionTitle}>
+              <MdLan size={20} />
+              {t('config_listen')}
+            </div>
+            <div className={s0.toggles}>
+              {configState['allow-lan'] !== undefined ? (
+                <ToggleItem
+                  icon={<MdLan size={18} aria-hidden />}
+                  label={t('allow_lan')}
+                  name="allow-lan"
+                  checked={configState['allow-lan']}
+                  overrideKey="allow-lan"
+                  overriddenMap={overriddenMap}
+                  onResetOverride={(k) => void handleResetOverride(k)}
+                  onChange={(value) => handlePatchConfig({ name: 'allow-lan', value })}
+                />
+              ) : null}
+            </div>
+            <div className={s0.infoGrid}>
+              {activePorts.map((f) => (
+                <InfoItem key={f.key} label={f.label} value={configState[f.key]} />
+              ))}
+              <InfoItem label={t('bind_address')} value={configState['bind-address']} />
+              <InfoItem label={t('interface_name')} value={configState['interface-name']} />
+            </div>
+          </div>
+        ) : null}
+
+        {/* Traffic statistics */}
+        {showStats ? (
+          <div className={s0.card}>
+            <div className={s0.sectionTitle}>
+              <MdSpeed size={20} />
+              {t('config_stats')}
+            </div>
+            <div className={s0.toggles}>
               <ToggleItem
                 icon={<MdOutlineMemory size={18} aria-hidden />}
                 label={t('stats_persist')}
@@ -843,247 +736,32 @@ export default function Config({ dispatch, configs, apiConfig, theme, accent, la
           </div>
         ) : null}
 
-        {/* DNS Debug & Cache */}
-        {showDns ? (
+        {/* TUN */}
+        {showTun ? (
           <div className={s0.card}>
             <div className={s0.sectionTitle}>
-              <MdOutlineDns size={20} />
-              {t('dns_debug')}
+              <MdVpnLock size={20} />
+              {t('tun_mode')}
             </div>
-
-            <form className={s0.dnsForm} onSubmit={handleDnsQuery}>
-              <div className={s0.dnsInputWrap}>
-                <Input
-                  name="dns-query-name"
-                  placeholder={t('dns_query_placeholder')}
-                  value={dnsQueryName}
-                  onChange={(e) => setDnsQueryName(e.target.value)}
-                />
-              </div>
-              <SegmentedControl
-                className={s0.segmentFit}
-                options={toSegments(DNS_RECORD_TYPES)}
-                value={dnsQueryType}
-                onChange={setDnsQueryType}
-                label={t('dns_record_type')}
+            <div className={s0.toggles}>
+              <ToggleItem
+                icon={<MdVpnLock size={18} aria-hidden />}
+                label={t('config_tun_enable')}
+                name="tun"
+                checked={Boolean(configState.tun?.enable)}
+                disabled={isTogglingTun}
+                overrideKey="tun.enable"
+                overriddenMap={overriddenMap}
+                onResetOverride={(k) => void handleResetOverride(k)}
+                onChange={handleToggleTun}
               />
-              <Button
-                start={<MdOutlineSearch size={16} />}
-                label={t('dns_query_btn')}
-                isLoading={dnsQueryLoading}
-                disabled={!dnsQueryName.trim() || dnsQueryLoading}
-                onClick={() => handleDnsQuery()}
-              />
-            </form>
-
-            {dnsQueryError ? <div className={s0.dnsError}>{dnsQueryError}</div> : null}
-
-            {dnsQueryResult ? (
-              <div className={s0.dnsResultBox}>
-                <div className={s0.dnsStatusLine}>
-                  <span className={s0.dnsRcode}>{formatDnsRcode(dnsQueryResult.Status)}</span>
-                  <span className={s0.dnsFlags}>
-                    {[
-                      dnsQueryResult.RD ? 'RD' : null,
-                      dnsQueryResult.RA ? 'RA' : null,
-                      dnsQueryResult.AD ? 'AD' : null,
-                      dnsQueryResult.TC ? 'TC' : null,
-                    ]
-                      .filter(Boolean)
-                      .join(' · ')}
-                  </span>
-                </div>
-                <DnsRecordList title="Answer" records={dnsQueryResult.Answer} />
-                <DnsRecordList title="Authority" records={dnsQueryResult.Authority} />
-                <DnsRecordList title="Additional" records={dnsQueryResult.Additional} />
-                {!dnsQueryResult.Answer?.length &&
-                !dnsQueryResult.Authority?.length &&
-                !dnsQueryResult.Additional?.length ? (
-                  <div className={s0.dnsNoRecords}>{t('dns_no_records')}</div>
-                ) : null}
+            </div>
+            {tun ? (
+              <div className={s0.infoGrid}>
+                <InfoItem label={t('tun_device')} value={tun.device} />
+                <InfoItem label={t('tun_addresses')} value={tun.addresses?.join(', ')} />
               </div>
             ) : null}
-
-            {dns ? (
-              <div className={s0.subDivider}>
-                <div className={s0.sectionWrap}>
-                  <div>
-                    <div className={s0.label}>
-                      {t('dns_prefer')}
-                      <OverrideBadge
-                        overrideKey="dns.prefer"
-                        overriddenMap={overriddenMap}
-                        disabled={isPatchingDns || isMutatingOverrides}
-                        onReset={(k) => void handleResetOverride(k)}
-                      />
-                    </div>
-                    <SegmentedControl
-                      className={s0.segmentFit}
-                      options={toSegments(DNS_PREFER_OPTIONS)}
-                      value={(dns.prefer ?? 'default').toLowerCase()}
-                      onChange={(value) =>
-                        void handlePatchDns({ prefer: value as 'default' | 'ipv4' | 'ipv6' })
-                      }
-                      label={t('dns_prefer')}
-                    />
-                  </div>
-
-                  <div>
-                    <div className={s0.label}>
-                      {t('dns_cache_algo')}
-                      <OverrideBadge
-                        overrideKey="dns.cache.algorithm"
-                        overriddenMap={overriddenMap}
-                        disabled={isPatchingDns || isMutatingOverrides}
-                        onReset={(k) => void handleResetOverride(k)}
-                      />
-                    </div>
-                    <SegmentedControl
-                      className={s0.segmentFit}
-                      options={toSegments(DNS_CACHE_ALGO_OPTIONS)}
-                      value={(dns.cache?.algorithm ?? 'lru').toLowerCase()}
-                      onChange={(value) => void handlePatchDns({ cache: { algorithm: value } })}
-                      label={t('dns_cache_algo')}
-                    />
-                  </div>
-
-                  {dns['fake-ip'] ? (
-                    <div>
-                      <div className={s0.label}>
-                        {t('dns_fakeip_mode')}
-                        <OverrideBadge
-                          overrideKey="dns.fake-ip.mode"
-                          overriddenMap={overriddenMap}
-                          disabled={isPatchingDns || isMutatingOverrides}
-                          onReset={(k) => void handleResetOverride(k)}
-                        />
-                      </div>
-                      <SegmentedControl
-                        className={s0.segmentFit}
-                        options={toSegments(DNS_FAKEIP_MODE_OPTIONS)}
-                        value={(dns['fake-ip'].mode ?? 'random').toLowerCase()}
-                        onChange={(value) => void handlePatchDns({ 'fake-ip': { mode: value } })}
-                        label={t('dns_fakeip_mode')}
-                      />
-                    </div>
-                  ) : null}
-                </div>
-
-                <div className={s0.toggles}>
-                  <ToggleItem
-                    label={t('dns_server_enable')}
-                    name="dns-enable"
-                    checked={dns.enable !== false}
-                    disabled={isPatchingDns}
-                    overrideKey="dns.enable"
-                    overriddenMap={overriddenMap}
-                    onResetOverride={(k) => void handleResetOverride(k)}
-                    onChange={(value) => void handlePatchDns({ enable: value })}
-                  />
-                  <ToggleItem
-                    label="IPv6"
-                    name="dns-ipv6"
-                    checked={Boolean(dns.ipv6)}
-                    disabled={isPatchingDns}
-                    overrideKey="dns.ipv6"
-                    overriddenMap={overriddenMap}
-                    onResetOverride={(k) => void handleResetOverride(k)}
-                    onChange={(value) => void handlePatchDns({ ipv6: value })}
-                  />
-                  <ToggleItem
-                    label={t('dns_hijack')}
-                    name="dns-hijack"
-                    checked={Boolean(dns['dns-hijack'])}
-                    disabled={isPatchingDns}
-                    overrideKey="dns.dns-hijack"
-                    overriddenMap={overriddenMap}
-                    onResetOverride={(k) => void handleResetOverride(k)}
-                    onChange={(value) => void handlePatchDns({ 'dns-hijack': value })}
-                  />
-                </div>
-
-                <div className={s0.editFieldsGrid}>
-                  <EditableTextField
-                    label={t('dns_nameservers')}
-                    value={dns.ns?.join(', ') ?? ''}
-                    placeholder="udp://223.5.5.5, https://1.1.1.1/dns-query"
-                    disabled={isPatchingDns}
-                    overrideKey="dns.ns"
-                    overriddenMap={overriddenMap}
-                    onResetOverride={(k) => void handleResetOverride(k)}
-                    onSave={(draft) => handlePatchDns({ ns: parseListInput(draft) })}
-                  />
-                  <EditableTextField
-                    label={t('dns_core_ns')}
-                    value={dns['core-ns']?.join(', ') ?? ''}
-                    placeholder="udp://223.5.5.5"
-                    disabled={isPatchingDns}
-                    overrideKey="dns.core-ns"
-                    overriddenMap={overriddenMap}
-                    onResetOverride={(k) => void handleResetOverride(k)}
-                    onSave={(draft) => handlePatchDns({ 'core-ns': parseListInput(draft) })}
-                  />
-                  <EditableTextField
-                    label={t('dns_proxy_ns')}
-                    value={dns['proxy-ns']?.join(', ') ?? ''}
-                    placeholder="tls://223.5.5.5"
-                    disabled={isPatchingDns}
-                    overrideKey="dns.proxy-ns"
-                    overriddenMap={overriddenMap}
-                    onResetOverride={(k) => void handleResetOverride(k)}
-                    onSave={(draft) => handlePatchDns({ 'proxy-ns': parseListInput(draft) })}
-                  />
-                  <EditableTextField
-                    label={t('dns_fakeip_v4')}
-                    value={dns['fake-ip']?.['ipv4-range']?.join(', ') ?? ''}
-                    placeholder="198.18.0.0/15"
-                    disabled={isPatchingDns}
-                    overrideKey="dns.fake-ip.ipv4-range"
-                    overriddenMap={overriddenMap}
-                    onResetOverride={(k) => void handleResetOverride(k)}
-                    onSave={(draft) =>
-                      handlePatchDns({ 'fake-ip': { 'ipv4-range': parseListInput(draft) } })
-                    }
-                  />
-                  <EditableTextField
-                    label={t('dns_fakeip_v6')}
-                    value={dns['fake-ip']?.['ipv6-range']?.join(', ') ?? ''}
-                    placeholder="2001:2::/64"
-                    disabled={isPatchingDns || !dns.ipv6}
-                    overrideKey="dns.fake-ip.ipv6-range"
-                    overriddenMap={overriddenMap}
-                    onResetOverride={(k) => void handleResetOverride(k)}
-                    onSave={(draft) =>
-                      handlePatchDns({ 'fake-ip': { 'ipv6-range': parseListInput(draft) } })
-                    }
-                  />
-                </div>
-              </div>
-            ) : null}
-          </div>
-        ) : null}
-
-        {/* Runtime & TUN Config */}
-        {showRuntimeTun ? (
-          <div className={s0.card}>
-            <div className={s0.sectionTitle}>
-              <Cpu size={20} />
-              {t('runtime_info')}
-            </div>
-            <div className={s0.infoGrid}>
-              {activePorts.map((f) => (
-                <InfoItem key={f.key} label={f.label} value={configState[f.key]} />
-              ))}
-              <InfoItem label={t('bind_address')} value={configState['bind-address']} />
-              <InfoItem label={t('interface_name')} value={configState['interface-name']} />
-              {tun ? (
-                <>
-                  <InfoItem label="TUN" value={tun.enable} />
-                  <InfoItem label={t('tun_device')} value={tun.device} />
-                  <InfoItem label={t('tun_addresses')} value={tun.addresses?.join(', ')} />
-                </>
-              ) : null}
-            </div>
 
             {tun ? (
               <div className={s0.subDivider}>
@@ -1214,6 +892,360 @@ export default function Config({ dispatch, configs, apiConfig, theme, accent, la
                 </div>
               </div>
             ) : null}
+          </div>
+        ) : null}
+
+        {/* DNS settings */}
+        {showDnsSettings && dns ? (
+          <div className={s0.card}>
+            <div className={s0.sectionTitle}>
+              <MdOutlineDns size={20} />
+              {t('config_dns')}
+            </div>
+            <div className={s0.stack}>
+              <div className={s0.sectionWrap}>
+                <div>
+                  <div className={s0.label}>
+                    {t('dns_prefer')}
+                    <OverrideBadge
+                      overrideKey="dns.prefer"
+                      overriddenMap={overriddenMap}
+                      disabled={isPatchingDns || isMutatingOverrides}
+                      onReset={(k) => void handleResetOverride(k)}
+                    />
+                  </div>
+                  <SegmentedControl
+                    className={s0.segmentFit}
+                    options={toSegments(DNS_PREFER_OPTIONS)}
+                    value={(dns.prefer ?? 'default').toLowerCase()}
+                    onChange={(value) =>
+                      void handlePatchDns({ prefer: value as 'default' | 'ipv4' | 'ipv6' })
+                    }
+                    label={t('dns_prefer')}
+                  />
+                </div>
+
+                <div>
+                  <div className={s0.label}>
+                    {t('dns_cache_algo')}
+                    <OverrideBadge
+                      overrideKey="dns.cache.algorithm"
+                      overriddenMap={overriddenMap}
+                      disabled={isPatchingDns || isMutatingOverrides}
+                      onReset={(k) => void handleResetOverride(k)}
+                    />
+                  </div>
+                  <SegmentedControl
+                    className={s0.segmentFit}
+                    options={toSegments(DNS_CACHE_ALGO_OPTIONS)}
+                    value={(dns.cache?.algorithm ?? 'lru').toLowerCase()}
+                    onChange={(value) => void handlePatchDns({ cache: { algorithm: value } })}
+                    label={t('dns_cache_algo')}
+                  />
+                </div>
+
+                {dns['fake-ip'] ? (
+                  <div>
+                    <div className={s0.label}>
+                      {t('dns_fakeip_mode')}
+                      <OverrideBadge
+                        overrideKey="dns.fake-ip.mode"
+                        overriddenMap={overriddenMap}
+                        disabled={isPatchingDns || isMutatingOverrides}
+                        onReset={(k) => void handleResetOverride(k)}
+                      />
+                    </div>
+                    <SegmentedControl
+                      className={s0.segmentFit}
+                      options={toSegments(DNS_FAKEIP_MODE_OPTIONS)}
+                      value={(dns['fake-ip'].mode ?? 'random').toLowerCase()}
+                      onChange={(value) => void handlePatchDns({ 'fake-ip': { mode: value } })}
+                      label={t('dns_fakeip_mode')}
+                    />
+                  </div>
+                ) : null}
+              </div>
+
+              <div className={s0.toggles}>
+                <ToggleItem
+                  label={t('dns_server_enable')}
+                  name="dns-enable"
+                  checked={dns.enable !== false}
+                  disabled={isPatchingDns}
+                  overrideKey="dns.enable"
+                  overriddenMap={overriddenMap}
+                  onResetOverride={(k) => void handleResetOverride(k)}
+                  onChange={(value) => void handlePatchDns({ enable: value })}
+                />
+                <ToggleItem
+                  label="IPv6"
+                  name="dns-ipv6"
+                  checked={Boolean(dns.ipv6)}
+                  disabled={isPatchingDns}
+                  overrideKey="dns.ipv6"
+                  overriddenMap={overriddenMap}
+                  onResetOverride={(k) => void handleResetOverride(k)}
+                  onChange={(value) => void handlePatchDns({ ipv6: value })}
+                />
+                <ToggleItem
+                  label={t('dns_hijack')}
+                  name="dns-hijack"
+                  checked={Boolean(dns['dns-hijack'])}
+                  disabled={isPatchingDns}
+                  overrideKey="dns.dns-hijack"
+                  overriddenMap={overriddenMap}
+                  onResetOverride={(k) => void handleResetOverride(k)}
+                  onChange={(value) => void handlePatchDns({ 'dns-hijack': value })}
+                />
+              </div>
+
+              <div className={s0.editFieldsGrid}>
+                <EditableTextField
+                  label={t('dns_nameservers')}
+                  value={dns.ns?.join(', ') ?? ''}
+                  placeholder="udp://223.5.5.5, https://1.1.1.1/dns-query"
+                  disabled={isPatchingDns}
+                  overrideKey="dns.ns"
+                  overriddenMap={overriddenMap}
+                  onResetOverride={(k) => void handleResetOverride(k)}
+                  onSave={(draft) => handlePatchDns({ ns: parseListInput(draft) })}
+                />
+                <EditableTextField
+                  label={t('dns_core_ns')}
+                  value={dns['core-ns']?.join(', ') ?? ''}
+                  placeholder="udp://223.5.5.5"
+                  disabled={isPatchingDns}
+                  overrideKey="dns.core-ns"
+                  overriddenMap={overriddenMap}
+                  onResetOverride={(k) => void handleResetOverride(k)}
+                  onSave={(draft) => handlePatchDns({ 'core-ns': parseListInput(draft) })}
+                />
+                <EditableTextField
+                  label={t('dns_proxy_ns')}
+                  value={dns['proxy-ns']?.join(', ') ?? ''}
+                  placeholder="tls://223.5.5.5"
+                  disabled={isPatchingDns}
+                  overrideKey="dns.proxy-ns"
+                  overriddenMap={overriddenMap}
+                  onResetOverride={(k) => void handleResetOverride(k)}
+                  onSave={(draft) => handlePatchDns({ 'proxy-ns': parseListInput(draft) })}
+                />
+                <EditableTextField
+                  label={t('dns_fakeip_v4')}
+                  value={dns['fake-ip']?.['ipv4-range']?.join(', ') ?? ''}
+                  placeholder="198.18.0.0/15"
+                  disabled={isPatchingDns}
+                  overrideKey="dns.fake-ip.ipv4-range"
+                  overriddenMap={overriddenMap}
+                  onResetOverride={(k) => void handleResetOverride(k)}
+                  onSave={(draft) =>
+                    handlePatchDns({ 'fake-ip': { 'ipv4-range': parseListInput(draft) } })
+                  }
+                />
+                <EditableTextField
+                  label={t('dns_fakeip_v6')}
+                  value={dns['fake-ip']?.['ipv6-range']?.join(', ') ?? ''}
+                  placeholder="2001:2::/64"
+                  disabled={isPatchingDns || !dns.ipv6}
+                  overrideKey="dns.fake-ip.ipv6-range"
+                  overriddenMap={overriddenMap}
+                  onResetOverride={(k) => void handleResetOverride(k)}
+                  onSave={(draft) =>
+                    handlePatchDns({ 'fake-ip': { 'ipv6-range': parseListInput(draft) } })
+                  }
+                />
+              </div>
+            </div>
+          </div>
+        ) : null}
+
+        {/* DNS lookup */}
+        {showDnsQuery ? (
+          <div className={s0.card}>
+            <div className={s0.sectionTitle}>
+              <MdOutlineSearch size={20} />
+              {t('config_dns_query')}
+            </div>
+            <form className={s0.dnsForm} onSubmit={handleDnsQuery}>
+              <div className={s0.dnsInputWrap}>
+                <Input
+                  name="dns-query-name"
+                  placeholder={t('dns_query_placeholder')}
+                  value={dnsQueryName}
+                  onChange={(e) => setDnsQueryName(e.target.value)}
+                />
+              </div>
+              <SegmentedControl
+                className={s0.segmentFit}
+                options={toSegments(DNS_RECORD_TYPES)}
+                value={dnsQueryType}
+                onChange={setDnsQueryType}
+                label={t('dns_record_type')}
+              />
+              <Button
+                start={<MdOutlineSearch size={16} />}
+                label={t('dns_query_btn')}
+                isLoading={dnsQueryLoading}
+                disabled={!dnsQueryName.trim() || dnsQueryLoading}
+                onClick={() => handleDnsQuery()}
+              />
+            </form>
+
+            {dnsQueryError ? <div className={s0.dnsError}>{dnsQueryError}</div> : null}
+
+            {dnsQueryResult ? (
+              <div className={s0.dnsResultBox}>
+                <div className={s0.dnsStatusLine}>
+                  <span className={s0.dnsRcode}>{formatDnsRcode(dnsQueryResult.Status)}</span>
+                  <span className={s0.dnsFlags}>
+                    {[
+                      dnsQueryResult.RD ? 'RD' : null,
+                      dnsQueryResult.RA ? 'RA' : null,
+                      dnsQueryResult.AD ? 'AD' : null,
+                      dnsQueryResult.TC ? 'TC' : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </span>
+                </div>
+                <DnsRecordList title="Answer" records={dnsQueryResult.Answer} />
+                <DnsRecordList title="Authority" records={dnsQueryResult.Authority} />
+                <DnsRecordList title="Additional" records={dnsQueryResult.Additional} />
+                {!dnsQueryResult.Answer?.length &&
+                !dnsQueryResult.Authority?.length &&
+                !dnsQueryResult.Additional?.length ? (
+                  <div className={s0.dnsNoRecords}>{t('dns_no_records')}</div>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        {/* Runtime Persistence & Saved Overrides (config.db) */}
+        {showPersistence ? (
+          <div className={cx(s0.card, s0.persistCard)}>
+            <div className={s0.sectionTitleRow}>
+              <div className={s0.sectionTitle}>
+                <MdOutlineSave size={21} />
+                {t('persist_title')}
+              </div>
+              <div className={s0.persistHeaderBadges}>
+                <span
+                  className={cx(s0.statusPill, {
+                    [s0.statusPillActive]: persistEnabled,
+                  })}
+                >
+                  {persistEnabled ? t('persist_status_on') : t('persist_status_off')}
+                </span>
+                {overridesData ? (
+                  <span className={s0.statusPillMuted}>
+                    {overridesData.yaml_default
+                      ? t('persist_yaml_default_on')
+                      : t('persist_yaml_default_off')}
+                  </span>
+                ) : null}
+              </div>
+            </div>
+
+            <div className={s0.persistMasterBox}>
+              <div className={s0.persistMasterText}>
+                <div className={s0.persistMasterTitle}>{t('persist_toggle_label')}</div>
+                <div className={s0.persistMasterDesc}>{t('persist_toggle_desc')}</div>
+              </div>
+              <div className={s0.persistMasterControls}>
+                <Switch
+                  name="persist-runtime-config"
+                  checked={persistEnabled}
+                  disabled={isMutatingOverrides}
+                  onChange={(val) => void handleTogglePersistConfig(val)}
+                />
+              </div>
+            </div>
+
+            <div className={s0.persistToolbar}>
+              <span className={s0.persistCountLabel}>
+                {t('persist_overrides_count', { count: overrideItems.length })}
+              </span>
+              <div className={s0.persistToolbarActions}>
+                <button
+                  type="button"
+                  className={s0.miniBtn}
+                  disabled={isMutatingOverrides}
+                  onClick={() => void refreshOverrides()}
+                  title={t('refresh')}
+                >
+                  <MdRefresh size={14} aria-hidden />
+                  <span>{t('refresh')}</span>
+                </button>
+                {overrideItems.length > 0 ? (
+                  <button
+                    type="button"
+                    className={cx(s0.miniBtn, s0.miniBtnDanger)}
+                    disabled={isMutatingOverrides}
+                    onClick={() => setConfirmClearOpen(true)}
+                  >
+                    <Trash2 size={13} />
+                    <span>{t('persist_clear_all')}</span>
+                  </button>
+                ) : null}
+              </div>
+            </div>
+
+            {!persistEnabled && overrideItems.length > 0 ? (
+              <div className={s0.persistInactiveNotice}>{t('persist_overrides_inactive_hint')}</div>
+            ) : null}
+
+            {overrideItems.length === 0 ? (
+              <div className={s0.persistEmpty}>{t('persist_overrides_empty')}</div>
+            ) : (
+              <div className={s0.overridesList}>
+                {overrideItems.map((item) => {
+                  const tsText = formatOverrideTimestamp(item.updated_at);
+                  return (
+                    <div key={item.key} className={s0.overrideRow}>
+                      <div className={s0.overrideMeta}>
+                        <span className={cx(s0.catBadge, s0[`cat_${item.category}`])}>
+                          {formatOverrideCategory(item.category)}
+                        </span>
+                        <span className={s0.overrideTitle}>{formatOverrideKeyLabel(item.key)}</span>
+                        <code className={s0.overrideKeyCode}>{item.key}</code>
+                      </div>
+
+                      <div className={s0.overrideDiff}>
+                        {item.base_value !== undefined ? (
+                          <>
+                            <span
+                              className={s0.overrideBaseVal}
+                              title={`${t('persist_base_label')}: ${formatOverrideValue(item.base_value)}`}
+                            >
+                              {formatOverrideValue(item.base_value)}
+                            </span>
+                            <span className={s0.overrideArrow} aria-hidden>
+                              →
+                            </span>
+                          </>
+                        ) : null}
+                        <span className={s0.overrideNewVal} title={formatOverrideValue(item.value)}>
+                          {formatOverrideValue(item.value)}
+                        </span>
+                      </div>
+
+                      <div className={s0.overrideRight}>
+                        {tsText ? <span className={s0.overrideTime}>{tsText}</span> : null}
+                        <button
+                          type="button"
+                          className={s0.miniBtn}
+                          disabled={isMutatingOverrides}
+                          onClick={() => void handleResetOverride(item.key)}
+                        >
+                          {t('persist_reset_one')}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         ) : null}
 
