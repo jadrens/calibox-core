@@ -16,6 +16,7 @@
 pub mod arq;
 pub mod carrier;
 pub mod cc;
+pub mod clock;
 pub mod config;
 pub mod crypto;
 pub mod engine;
@@ -25,6 +26,7 @@ pub mod gf256;
 pub mod ml_residual;
 pub mod mux;
 pub mod optimizer;
+pub mod recovery_model;
 mod retx_ml;
 pub mod wire;
 

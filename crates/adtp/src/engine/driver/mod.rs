@@ -4,7 +4,9 @@ mod tx;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::clock::Instant;
 
 use bytes::Bytes;
 use rand::RngCore;
@@ -154,6 +156,11 @@ impl ConnDriver {
                 p.fec_cfg.fixed_redundancy_bps,
                 p.fec_cfg.fixed_k,
                 p.fec_cfg.fixed_m,
+                (
+                    p.fec_cfg.recovery,
+                    f64::from(p.fec_cfg.overhead_price_milli) / 1000.0,
+                    p.fec_cfg.exogenous_delay_filter,
+                ),
                 p.perf.gf256_fec,
                 p.perf.replay_window_packets,
                 now,
@@ -168,6 +175,7 @@ impl ConnDriver {
         // Set the local policy before either controller consumes path history.
         match &mut ctrl {
             ModeController::Fec { optimizer, .. } => {
+                optimizer.lab_is_client = p.is_client;
                 optimizer.configure_startup(p.startup, p.startup_overrides);
             }
             ModeController::Retransmit { cc, .. } => {
@@ -458,7 +466,7 @@ impl ConnDriver {
                 _ = self.tx_notify.notified() => {}
                 _ = async {
                     if let Some(dl) = self.pacer_deadline {
-                        tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await;
+                        tokio::time::sleep_until(dl).await;
                     }
                 }, if self.pacer_deadline.is_some() => {
                     self.pacer_deadline = None;

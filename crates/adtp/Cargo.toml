@@ -42,3 +42,4 @@ calibox-dirtls = { path = "../dirtls" }
 calibox-ss = { path = "../ss" }
 poly1305 = "0.8"
 serde_json = "1"
+tokio = { version = "1", features = ["test-util"] }
