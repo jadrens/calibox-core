@@ -500,5 +500,7 @@ pub struct Config {
     pub capture: calibox_mitm::CaptureConfig,
     #[serde(default)]
     pub proxy: Proxy,
+    #[serde(default)]
+    pub qos: calibox_qos::QosConfig,
     pub route: Vec<String>,
 }

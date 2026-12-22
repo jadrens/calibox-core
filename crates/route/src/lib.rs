@@ -109,6 +109,7 @@ pub struct RuleInfo {
     pub kind: String,
     pub payload: String,
     pub target: String,
+    pub qos: Option<calibox_qos::RuleTag>,
 }
 
 pub struct Router {
@@ -145,12 +146,16 @@ impl Router {
             {
                 continue;
             }
+            let mut lua_qos = None;
             let compiled_rule = if let Some((kind, spec)) = line.split_once(',')
                 && kind.trim().eq_ignore_ascii_case("LUA")
             {
                 if scripts.is_none() {
                     scripts = Some(lua::Scripts::new()?);
                 }
+                let (spec, qos) = parser::split_qos(spec.trim())
+                    .with_context(|| format!("rule {}", index + 1))?;
+                lua_qos = qos;
                 scripts
                     .as_mut()
                     .unwrap()
@@ -164,20 +169,26 @@ impl Router {
             let (rule, target) = compiled_rule.with_context(|| format!("rule {}", index + 1))?;
             let (kind, rest) = line.split_once(',').context("missing rule type")?;
             let kind = kind.trim().to_ascii_uppercase();
-            let payload = if kind == "LUA" {
-                rest.rsplit_once(',')
+            let (payload, qos) = if kind == "LUA" {
+                let payload = parser::split_qos(rest)?
+                    .0
+                    .rsplit_once(',')
                     .context("missing Lua target")?
                     .0
-                    .trim()
+                    .trim();
+                (payload, lua_qos)
             } else {
-                parser::fields(&kind, rest.trim(), true)?.0
+                let fields = parser::fields(&kind, rest.trim(), true)?;
+                (fields.value, fields.qos)
             };
+            let qos = qos.map(|qos| calibox_qos::RuleTag::new(qos, &kind, payload, &target));
             compiled.push((
                 rule,
                 Arc::new(RuleInfo {
                     kind,
                     payload: payload.into(),
                     target,
+                    qos,
                 }),
             ));
         }
@@ -243,6 +254,12 @@ impl Router {
 
     pub fn rules(&self) -> impl Iterator<Item = &RuleInfo> {
         self.rules.iter().map(|(_, info)| info.as_ref())
+    }
+
+    /// Whether any rule asks for a weighted share of the bandwidth.
+    pub fn has_qos_weight(&self) -> bool {
+        self.rules()
+            .any(|info| info.qos.as_ref().is_some_and(|tag| tag.qos.weight.is_some()))
     }
 
     pub fn has_lua(&self) -> bool {

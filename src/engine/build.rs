@@ -112,6 +112,18 @@ impl Engine {
             route_perf,
             &groups,
         )?;
+        // Unchanged settings keep the learned bandwidth and the filled buckets.
+        let qos = cfg.qos.enable.then(|| {
+            previous
+                .and_then(|prev| prev.qos.as_ref())
+                .filter(|qos| !check && *qos.config() == cfg.qos)
+                .cloned()
+                .unwrap_or_else(|| {
+                    let qos = calibox_qos::Qos::new(cfg.qos);
+                    qos.set_sharing(router.has_qos_weight());
+                    Arc::new(qos)
+                })
+        });
         let mut settings = cfg.dns.clone();
         if check {
             settings.cache.database = None;
@@ -240,6 +252,7 @@ impl Engine {
             "allow-lan": allow_lan,
             "log-level": "info",
             "perf": perf,
+            "qos": cfg.qos,
             "dns": {
                 "ipv6": cfg.dns.ipv6,
                 "cache": cfg.dns.cache,
@@ -507,6 +520,7 @@ impl Engine {
             direct_nodes: Arc::new(direct_nodes),
             direct_binds: Arc::new(direct_binds),
             reject_nodes: Arc::new(reject_nodes),
+            qos,
             stats,
             public_config,
             has_active_tun: cfg.proxy.tun.is_some(),

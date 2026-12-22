@@ -38,6 +38,7 @@ import AccountTreeIcon from "@mui/icons-material/AccountTreeOutlined";
 import ManageSearchIcon from "@mui/icons-material/ManageSearchOutlined";
 import SwapHorizIcon from "@mui/icons-material/SwapHorizOutlined";
 import RadarIcon from "@mui/icons-material/RadarOutlined";
+import NetworkCheckIcon from "@mui/icons-material/NetworkCheck";
 import LoginIcon from "@mui/icons-material/LoginOutlined";
 import LogoutIcon from "@mui/icons-material/LogoutOutlined";
 import type { SvgIconComponent } from "@mui/icons-material";
@@ -69,6 +70,7 @@ const CONFIG_KEYS: readonly { key: string; slug: string; zh: string; icon: SvgIc
   { key: "dns", slug: "dns", zh: "域名解析", icon: DnsIcon },
   { key: "tun", slug: "tun", zh: "虚拟网卡", icon: SettingsEthernetIcon },
   { key: "route", slug: "route", zh: "路由", icon: AltRouteIcon },
+  { key: "qos", slug: "qos", zh: "带宽调度", icon: NetworkCheckIcon },
   { key: "groups", slug: "group", zh: "组", icon: AccountTreeIcon },
   { key: "sniffer", slug: "sniffer", zh: "嗅探", icon: ManageSearchIcon },
   { key: "mitm", slug: "mitm", zh: "重写", icon: SwapHorizIcon },

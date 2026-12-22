@@ -1535,3 +1535,100 @@ route:
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod qos_tests {
+    use super::*;
+    use crate::platform::Native;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn build(dir: &std::path::Path, qos: &str, rules: &str, prev: Option<&Engine>) -> Result<Engine> {
+        let yaml = format!(
+            "config: {{data-dir: '{}'}}\nqos: {qos}\ninbounds: [{{name: local, type: socks5, listen: '127.0.0.1:1080'}}]\ndns: {{enable: false}}\nroute: {rules}\n",
+            dir.display()
+        );
+        let cfg = Config::parse(&dir.join("test.yaml"), &yaml)?;
+        Engine::build(&cfg, Arc::new(Native), false, prev)
+    }
+
+    fn flow(host: &str, port: u16) -> Flow {
+        Flow {
+            user: None,
+            inbound: "local".into(),
+            source: "127.0.0.1:50000".parse().unwrap(),
+            host: host.into(),
+            port,
+        }
+    }
+
+    /// Whether the outbound of a flow to `host` is wrapped by the shaper.
+    async fn shaped(engine: &Engine, host: &str) -> bool {
+        let dispatcher = engine.dispatcher();
+        let mut flow = flow(host, 80);
+        let pre = dispatcher.prepare(&flow).await.unwrap();
+        let decision = dispatcher.dispatch(&mut flow, pre, "tcp", None).await.unwrap();
+        !Arc::ptr_eq(&dispatcher.tcp_outbound(&decision), &engine.nodes["DIRECT"])
+    }
+
+    #[tokio::test]
+    async fn only_flows_that_need_it_are_shaped() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let weighted = "['DOMAIN,a.test,DIRECT,p200:l1MiB2', 'MATCH,DIRECT']";
+        // Off: rules keep their QoS but every flow uses the plain outbound.
+        for off in ["{}", "{enable: false, up: 1MB, down: 1MB}"] {
+            let engine = build(dir.path(), off, weighted, None)?;
+            assert!(engine.qos.is_none());
+            assert!(!shaped(&engine, "a.test").await && !shaped(&engine, "b.test").await);
+        }
+        // Without any weight there is nothing to share, so other flows stay untouched.
+        let limited = "['DOMAIN,a.test,DIRECT,l1MiB2', 'MATCH,DIRECT']";
+        let engine = build(dir.path(), "{enable: true}", limited, None)?;
+        assert!(shaped(&engine, "a.test").await && !shaped(&engine, "b.test").await);
+        // A weighted rule added at runtime brings every new flow in.
+        Control::create_route_rule(&engine, json!({"rule": "DOMAIN,c.test,DIRECT,p10"})).unwrap();
+        assert!(shaped(&engine, "b.test").await);
+
+        let first = build(dir.path(), "{enable: true}", weighted, None)?;
+        let same = build(dir.path(), "{enable: true}", weighted, Some(&first))?;
+        let other = build(dir.path(), "{enable: true, up: 1MB}", weighted, Some(&first))?;
+        let qos = |engine: &Engine| engine.qos.clone().unwrap();
+        assert!(Arc::ptr_eq(&qos(&first), &qos(&same)));
+        assert!(!Arc::ptr_eq(&qos(&first), &qos(&other)));
+        assert!(build(dir.path(), "{enable: true, up: fast}", weighted, None).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn limits_real_tcp_and_udp_flows() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let rules = "['MATCH,DIRECT,l2MB0.5']";
+        let engine = build(dir.path(), "{enable: true}", rules, None)?;
+
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = server.local_addr()?.port();
+        tokio::spawn(async move {
+            let (mut socket, _) = server.accept().await.unwrap();
+            let _ = socket.write_all(&vec![7; 3_000_000]).await;
+        });
+        let start = std::time::Instant::now();
+        let mut stream = engine.connect(flow("127.0.0.1", port)).await?;
+        let mut data = Vec::new();
+        stream.read_to_end(&mut data).await?;
+        assert_eq!(data.len(), 3_000_000);
+        // 1 MB from the bucket, 2 MB at 2 MB/s.
+        let spent = start.elapsed().as_secs_f64();
+        assert!((0.9..1.6).contains(&spent), "{spent}");
+
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let port = echo.local_addr()?.port();
+        tokio::spawn(async move {
+            let mut buf = [0; 100];
+            let (len, peer) = echo.recv_from(&mut buf).await.unwrap();
+            echo.send_to(&buf[..len], peer).await.unwrap();
+        });
+        let mut session = engine.associate(flow("127.0.0.1", port)).await?.unwrap();
+        session.send(b"ping".to_vec()).await?;
+        assert_eq!(timeout(Duration::from_secs(5), session.recv()).await??, b"ping");
+        Ok(())
+    }
+}

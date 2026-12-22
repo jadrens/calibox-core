@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
+use calibox_qos::RuleQos;
 use regex::RegexBuilder;
 
 use crate::geo::GeoData;
@@ -51,7 +52,13 @@ impl<'a> Parser<'a> {
             .context("missing rule payload or target")?;
         let kind = kind.trim().to_ascii_uppercase();
         let kind = kind.as_str();
-        let (value, target, source, no_resolve) = fields(kind, rest.trim(), top)?;
+        let Fields {
+            value,
+            target,
+            source,
+            no_resolve,
+            ..
+        } = fields(kind, rest.trim(), top)?;
         let regex = || {
             RegexBuilder::new(value)
                 .case_insensitive(true)
@@ -183,12 +190,41 @@ impl<'a> Parser<'a> {
     }
 }
 
-pub(super) fn fields<'a>(
-    kind: &str,
-    rest: &'a str,
-    top: bool,
-) -> Result<(&'a str, &'a str, bool, bool)> {
+pub(super) struct Fields<'a> {
+    pub(super) value: &'a str,
+    target: &'a str,
+    source: bool,
+    no_resolve: bool,
+    pub(super) qos: Option<RuleQos>,
+}
+
+/// Split a trailing `,qos=<spec>` off a rule. Regex and Lua rules only accept this explicit
+/// form, because their last field is the target.
+pub(super) fn split_qos(line: &str) -> Result<(&str, Option<RuleQos>)> {
+    if let Some((rest, last)) = line.rsplit_once(',')
+        && let Some(spec) = qos_option(last.trim())
+    {
+        return Ok((rest, Some(RuleQos::parse(spec)?)));
+    }
+    Ok((line, None))
+}
+
+fn qos_option(field: &str) -> Option<&str> {
+    let (key, spec) = field.split_once('=')?;
+    key.trim().eq_ignore_ascii_case("qos").then(|| spec.trim())
+}
+
+pub(super) fn fields<'a>(kind: &str, rest: &'a str, top: bool) -> Result<Fields<'a>> {
     let logic = matches!(kind, "AND" | "OR" | "NOT");
+    let regex = matches!(
+        kind,
+        "DOMAIN-REGEX" | "PROCESS-NAME-REGEX" | "PROCESS-PATH-REGEX"
+    );
+    let (rest, mut qos) = if regex && top {
+        split_qos(rest)?
+    } else {
+        (rest, None)
+    };
     let (value, tail) = match kind {
         "MATCH" => {
             ensure!(top, "MATCH must be a top-level rule");
@@ -204,7 +240,7 @@ pub(super) fn fields<'a>(
             };
             (inner, tail)
         }
-        "DOMAIN-REGEX" | "PROCESS-NAME-REGEX" | "PROCESS-PATH-REGEX" => {
+        _ if regex => {
             // Regex quantifiers like {1,3} contain commas.
             if top {
                 rest.rsplit_once(',').context("missing regex target")?
@@ -236,11 +272,24 @@ pub(super) fn fields<'a>(
             match option.to_ascii_lowercase().as_str() {
                 "no-resolve" if ip_rule || logic || kind == "RULE-SET" => no_resolve = true,
                 "src" if ip_rule => source = true,
-                _ => bail!("unexpected rule parameter"),
+                _ => {
+                    let spec = qos_option(option)
+                        .or_else(|| RuleQos::looks_like(option).then_some(option))
+                        .filter(|_| top)
+                        .context("unexpected rule parameter")?;
+                    ensure!(qos.is_none(), "duplicate QoS parameter");
+                    qos = Some(RuleQos::parse(spec)?);
+                }
             }
         }
     }
-    Ok((value, target, source, no_resolve))
+    Ok(Fields {
+        value,
+        target,
+        source,
+        no_resolve,
+        qos,
+    })
 }
 
 fn ranges<T>(value: &str) -> Result<Vec<RangeInclusive<T>>>

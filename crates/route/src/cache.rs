@@ -464,6 +464,7 @@ mod tests {
             kind: "DOMAIN".into(),
             payload: "example.com".into(),
             target: target.into(),
+            qos: None,
         })
     }
 
