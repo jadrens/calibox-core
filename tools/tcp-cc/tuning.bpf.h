@@ -38,7 +38,10 @@ struct {
 	X(warm_pacing_pct, 0, 1000) \
 	X(warm_bdp_pct, 0, 1000) \
 	X(warm_rounds, 0, 255) \
-	X(downgrade_pct, 0, 100)
+	X(downgrade_pct, 0, 100) \
+	X(ecn_factor_pct, 0, 100) \
+	X(ecn_thresh_pct, 0, 100) \
+	X(ecn_classic_cut_pct, 0, 90)
 
 static __always_inline bool valid_overrides(const struct cbcc_override *o)
 {

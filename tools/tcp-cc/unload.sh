@@ -15,6 +15,10 @@ for a in "$@"; do
 done
 [ -n "$CG" ] || CG=/sys/fs/cgroup
 [ -e "$PIN/hook" ] && "$BPFTOOL" cgroup detach "$CG" setsockopt pinned "$PIN/hook" || true
+# Kernels before 6.4 register without a bpf_link.
+for n in cbcc_std cbcc_cons cbcc_aggr cbcc_insane cbcc_brutal; do
+	"$BPFTOOL" struct_ops unregister name "$n" >/dev/null 2>&1 || true
+done
 rm -rf "$PIN"
 [ -z "$PURGE" ] || rm -f /sys/fs/bpf/cbcc_sock /sys/fs/bpf/cbcc_peak /sys/fs/bpf/cbcc_tune
 echo unloaded
