@@ -86,6 +86,7 @@ export const data = {
   theme_black: 'Black',
   appearance: 'Appearance',
   accent_color: 'Accent color',
+  accent_calibox: 'Calibox',
   accent_blue: 'Blue',
   accent_purple: 'Purple',
   accent_green: 'Green',
