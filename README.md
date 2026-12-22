@@ -242,6 +242,8 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 
 ## 许可证
 
+Copyright 2026 Jadren
+
 本项目采用 [Apache License 2.0](LICENSE)。以下部分沿用各自的许可证：
 
 | 路径 | 许可证 |
