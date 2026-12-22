@@ -1,4 +1,6 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::clock::Instant;
 
 use crate::cc::{CcStateSnapshot, CongestionController, build_cc};
 use crate::config::{CcAlgo, FecCodec, FecPolicy};

@@ -1,4 +1,6 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::clock::Instant;
 
 use crate::arq::{DeliveryRateSample, MIN_RTT_FILTER_WINDOW};
 use crate::config::{CcAlgo, Startup, StartupOverrides};

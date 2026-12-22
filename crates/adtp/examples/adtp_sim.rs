@@ -532,7 +532,7 @@ fn run_retransmit_bbr3(scenario: ChannelScenario) -> RetxBbrResult {
         let lost_bytes = m.phys_lost * PKT_BYTES as u64;
         let rtt_us = m.rtt_us.round() as u64;
         let q_us = rtt_us.saturating_sub(BASE_RTT_US as u64);
-        bbr.on_packet_sent(acked_bytes + lost_bytes, sim_now);
+        bbr.on_packet_sent(acked_bytes + lost_bytes, sim_now.into());
         bbr.on_ack(
             acked_bytes,
             0,
@@ -540,7 +540,7 @@ fn run_retransmit_bbr3(scenario: ChannelScenario) -> RetxBbrResult {
             rtt_us,
             BASE_RTT_US as u64,
             q_us,
-            sim_now,
+            sim_now.into(),
         );
 
         // In Retransmit Mode (zero FEC), every lost packet triggers RACK-TLP retransmission (+1 RTT),

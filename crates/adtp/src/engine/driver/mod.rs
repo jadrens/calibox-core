@@ -4,7 +4,9 @@ mod tx;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::clock::Instant;
 
 use bytes::Bytes;
 use rand::RngCore;
@@ -458,7 +460,7 @@ impl ConnDriver {
                 _ = self.tx_notify.notified() => {}
                 _ = async {
                     if let Some(dl) = self.pacer_deadline {
-                        tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await;
+                        tokio::time::sleep_until(dl).await;
                     }
                 }, if self.pacer_deadline.is_some() => {
                     self.pacer_deadline = None;
