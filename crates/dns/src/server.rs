@@ -776,8 +776,8 @@ pub async fn prepare(
     resolver: Resolver,
     listen: SocketAddr,
 ) -> Result<impl Future<Output = Result<()>>> {
-    let udp = Arc::new(UdpSocket::bind(listen).await?);
-    let tcp = TcpListener::bind(udp.local_addr()?).await?;
+    let udp = Arc::new(calibox_transport::net::bind_udp(listen).await?);
+    let tcp = calibox_transport::net::listen_tcp_with_interface(udp.local_addr()?, false, None)?;
     Ok(run(resolver, udp, tcp))
 }
 
