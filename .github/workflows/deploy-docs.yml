@@ -7,6 +7,7 @@ on:
     paths:
       - 'docs/site/**'
       - 'docs/assets/**'
+      - 'dashboard/**'
       - '.github/workflows/deploy-docs.yml'
   workflow_dispatch:
 
@@ -42,6 +43,15 @@ jobs:
       - name: Build documentation site
         working-directory: docs/site
         run: bun run build
+
+      # Dashboard demo with an in-browser sample backend, served at /calibox-core/dashboard/.
+      - name: Build dashboard demo
+        working-directory: dashboard
+        run: |
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun run build:demo
+          cp -r dist-demo ../docs/site/out/dashboard
 
       - name: Configure Pages
         uses: actions/configure-pages@v5

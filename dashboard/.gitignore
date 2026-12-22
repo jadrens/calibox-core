@@ -1,5 +1,6 @@
 node_modules/
 public/
+dist-demo/
 pkg/
 # 构建压缩包
 /public.zip
