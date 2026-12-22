@@ -369,4 +369,6 @@ transport:
 
 <!-- quote: vision-seed -->
 
+## `transport.config.tcp-congestion`
+
 <!-- quote: tcp-congestion -->

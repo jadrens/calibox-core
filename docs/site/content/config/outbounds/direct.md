@@ -21,6 +21,10 @@ outbounds:
       enable-prioritize-ipv6: true
       interleave: 1
       max-concurrent-try: 4
+    # tcp-congestion:           # 直连 TCP 的拥塞控制
+    #   algorithm: bbr
+    #   bbr-profile: aggressive
+    #   warm-start: false
 ```
 
 使用物理套接字直接连接目标．解析域名时先查 `dns.hosts`，再查 `dns.ns`．`dns.ns` 为空时使用系统解析器．解析结果中的 Fake-IP 网段地址会被过滤．
@@ -57,6 +61,10 @@ outbounds:
 
 RFC 8305 双栈并发拨号参数．可选，默认启用．
 
+**`tcp-congestion`**: [`object`](#tcp-congestion)
+
+直连 TCP 连接的拥塞控制．可选，省略时保留系统默认值．只影响本机 → 目标网站方向，即上传．
+
 ## `happy-eyeballs`
 
 ```yaml
@@ -87,3 +95,11 @@ happy-eyeballs:
 **`max-concurrent-try`**: `integer`
 
 建立单个连接时的并发尝试数上限．默认为 `4`，取值范围为 `1–16`．
+
+## `tcp-congestion`
+
+在 `direct` 出站中，该字段直接写在节点下，不需要 `transport`．
+
+热启动历史表由所有节点共用，默认只有 `128` 条．直连的目标 IP 很多，开启 `warm-start` 可能挤掉 VLESS 连接的历史．同时使用两者时，建议在此设置 `warm-start: false`，或在构建 eBPF 模块时调大 `CAPACITY`．
+
+<!-- quote: tcp-congestion -->

@@ -1,10 +1,10 @@
 mod inbound;
+mod limit;
 mod outbound;
 mod parsers;
 mod tcp_cc;
 #[cfg(test)]
 mod tests;
-mod units;
 
 pub use inbound::Inbound;
 pub use outbound::Proxy;
@@ -13,9 +13,9 @@ pub use parsers::{Id, user_id};
 #[cfg(test)]
 pub use inbound::Fallback;
 #[cfg(test)]
-pub use parsers::VerLimit;
+pub use limit::LimitFallback;
 #[cfg(test)]
-pub use units::LimitFallback;
+pub use parsers::VerLimit;
 
 #[cfg(test)]
 pub(crate) use tests::{
