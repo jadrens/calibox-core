@@ -16,6 +16,7 @@
 pub mod arq;
 pub mod carrier;
 pub mod cc;
+pub mod clock;
 pub mod config;
 pub mod crypto;
 pub mod engine;
