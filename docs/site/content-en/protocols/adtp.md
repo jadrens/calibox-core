@@ -71,6 +71,6 @@ The startup policy applies only to the local sender and is not negotiated on the
 
 See [inbounds / ADTP](/docs/config/inbounds/#adtp) for all keys and bounds.
 
-> Warning: `fec.recovery`, `fec.overhead-price-milli`, and `fec.exogenous-delay-filter` exist only on branch `feat/adtp-recovery-v2`. `main` rejects them.
+`fec.recovery` selects how redundancy is decided. The default, `analytic`, relies on retransmission while the sender is backlogged and adds FEC otherwise. See [`fec`](/docs/config/inbounds/#adtp) for the available values.
 
 See [Overview](/docs/config/overview/) for the full YAML configuration.

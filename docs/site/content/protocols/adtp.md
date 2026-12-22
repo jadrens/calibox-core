@@ -90,6 +90,6 @@ NAT 规则由 Rust 代码经 `NETLINK_NETFILTER` 直接下发：服务端使用 
 
 完整参数与校验约束见 [inbounds / ADTP](/docs/config/inbounds/#adtp)．
 
-> 提示：`fec.recovery`（`legacy` / `analytic` / `delay-model` / `online` / `neural`）、`fec.overhead-price-milli` 与 `fec.exogenous-delay-filter` 仅存在于 `feat/adtp-recovery-v2` 分支．`main` 分支会因 `deny_unknown_fields` 拒绝这些字段．
+`fec.recovery` 决定如何计算冗余．默认的 `analytic` 在发送端有积压时只用重传，其他情况下加入 FEC 冗余．可选值见 [`fec`](/docs/config/inbounds/#adtp)．
 
-完整 YAML 参数与双端示例见 [配置概览](/docs/config/overview/) 与 [ADTP 参数说明](/docs/config/overview/#完整配置全量选项-yaml)．
+完整 YAML 参数与双端示例见 [配置概览](/docs/config/overview/) 与 [ADTP 参数说明](/docs/config/overview/#完整配置（全量选项-yaml）)．

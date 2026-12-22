@@ -5,21 +5,21 @@ sidebar_position: 2
 
 # Benchmarks
 
-Results are grouped by measurement method and source branch.
+Results are grouped by measurement method and by version. Recovery v2 is the FEC and retransmission logic added in commit `3ba8cdb`, now in `main`.
 
-- `main` results come from `docs/adtp.md` §8.3.
-- `feat/adtp-recovery-v2` results come from `docs/adtp_research_v2_report.md` (`adtp_lab` v2 and `recovery_bench`).
+- **Before v2**: measured before that commit.
+- **Recovery v2**: from `docs/adtp_research_v2_report.md` (`adtp_lab` v2 and `recovery_bench`).
 
 ## 1. GF(2⁸) SIMD (`mul_add_slice`)
 
-| Branch | SIMD Throughput | Per Packet | Speedup vs Scalar |
+| Version | SIMD Throughput | Per Packet | Speedup vs Scalar |
 | --- | :---: | :---: | :---: |
-| `main` | `36.3 GB/s` | — | `14.51x` |
-| `feat/adtp-recovery-v2` | `35,662.7 MB/s` | `39.3 ns` | `14.05x` |
+| Before v2 | `36.3 GB/s` | — | `14.51x` |
+| Recovery v2 | `35,662.7 MB/s` | `39.3 ns` | `14.05x` |
 
 ## 2. Loopback UDP (`adtp_bench`)
 
-### `main`
+### Before v2
 
 | Scenario | Link | Mode / Dial | Throughput | Duration | Notes |
 | --- | --- | --- | :---: | :---: | --- |
@@ -32,7 +32,7 @@ Results are grouped by measurement method and source branch.
 | S6 Wi-Fi Jitter | 40 ms + 15–25 ms, 0.5%, 2 MiB | `retx(bbr3)` vs `fec(0/+100)` | `33.57` vs `51.42/54.35 Mbps` | `499.7` vs `326.3/308.7 ms` | retx `761` vs `107/23` |
 | S7 Step Change | 40 ms, 0%→8% GE→0% | `fec(-100/0)` | — | `63–64 ms` ramp, ~`1s` decay | Final `0.00%` |
 
-### `feat/adtp-recovery-v2`
+### Recovery v2
 
 - Proxy loopback (32 MiB, default FEC): `VLESS-over-ADTP` reaches `258.95 Mbps` and `SS2022-over-ADTP` reaches `307.37 Mbps`.
 - Wi-Fi jitter: `fec(dial=0)` reaches `27.39 Mbps` with `5` retx. `retx(bbr3)` reaches `25.36 Mbps` with `17` retx.
@@ -41,7 +41,7 @@ Results are grouped by measurement method and source branch.
   - 3% loss, 2 MiB: `12.78` vs `21.40 Mbps`.
   - 8% GE, 1 MiB: `6.56` vs `9.78 Mbps`.
 
-## 3. CPU Decision Latency (`recovery_bench`, `feat/adtp-recovery-v2`)
+## 3. CPU Decision Latency (`recovery_bench`)
 
 | Step | Naive DP | Single-Pass Forward DP | Amortized / pkt @ 20 Mbps, 40 ms |
 | --- | :---: | :---: | :---: |
@@ -61,23 +61,22 @@ Results are grouped by measurement method and source branch.
 | Shared mean `qdrop` | `141` | `1970` | `280` | `314` | `1128` |
 | Shared mean Jain | `0.949` | `0.964` | `0.972` | `0.969` | `0.969` |
 
-On `main`, the 42-point `adtp_sim` grid has a mean efficiency of `94.85%` and a minimum of `87.72%`.
+Before v2, the 42-point `adtp_sim` grid has a mean efficiency of `94.85%` and a minimum of `87.72%`.
 
 ## 5. Known Gaps
 
-- On `feat/adtp-recovery-v2`, `fec(dial=0)` is slower than `retx(bbr3)` on short and medium flows.
+- `fec(dial=0)` is slower than `retx(bbr3)` on short and medium flows. These results predate commit `c8a8253`, which fixes a slow FEC start, and have not been measured again.
 - `delay-model` adds `+0.088` overhead and is not the default.
 - The `qdrop` trade-offs at high RTT (300–600 ms) are unresolved. Results have not been cross-checked against `tc netem` on a real kernel.
 
 ## 6. Reproducing
 
 ```sh
-# main
+# Add `git checkout 3ba8cdb^` first to test the version before v2
 cargo run --release -p calibox-adtp --example adtp_sim --offline
 cargo run --release -p calibox-adtp --example adtp_bench --offline
 
-# feat/adtp-recovery-v2
-git checkout feat/adtp-recovery-v2
+# Recovery v2
 systemd-run --user --scope -p CPUQuota=1280% -p MemoryHigh=75% -p MemoryMax=80% \
   cargo build --release -p calibox-adtp --example adtp_lab --example recovery_bench --example adtp_bench -j 12
 ./target/release/examples/recovery_bench

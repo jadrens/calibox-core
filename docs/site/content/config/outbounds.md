@@ -26,7 +26,6 @@ outbounds:
 | `ss` / `ss2022` | [Shadowsocks](#shadowsocks) |
 | `hy2` | [Hysteria 2](#hysteria-2) |
 | `vless` | [VLESS](#vless) |
-| `adtp-*` | [ADTP](#adtp) |
 
 ## 公共字段
 
