@@ -603,6 +603,12 @@
   gap: 14px;
 }
 
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
 .editFieldsGrid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(270px, 1fr));
