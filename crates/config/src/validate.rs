@@ -21,7 +21,44 @@ pub(crate) fn validate_interface_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Client-facing proxy listeners. Server protocols and tproxy keep their configured address.
+fn is_local_proxy(inbound: &Inbound) -> bool {
+    matches!(
+        inbound.node.kind.as_str(),
+        "http" | "https" | "socks5" | "mixed"
+    )
+}
+
 impl Config {
+    /// Whether any HTTP, SOCKS5 or mixed inbound is reachable from other machines.
+    /// `None` when there is no such inbound.
+    pub fn allow_lan(&self) -> Option<bool> {
+        let mut found = None;
+        for inbound in self.inbounds.iter().filter(|i| is_local_proxy(i)) {
+            found = Some(found == Some(true) || !inbound.listen.ip().is_loopback());
+        }
+        found
+    }
+
+    /// Moves HTTP, SOCKS5 and mixed inbounds between loopback and all interfaces, keeping the
+    /// port and address family. An inbound already bound to a specific LAN address stays there
+    /// when `allow` is true.
+    pub fn set_allow_lan(&mut self, allow: bool) {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        for inbound in self.inbounds.iter_mut().filter(|i| is_local_proxy(i)) {
+            let ip = inbound.listen.ip();
+            if allow != ip.is_loopback() {
+                continue;
+            }
+            inbound.listen.set_ip(match (ip, allow) {
+                (IpAddr::V4(_), true) => Ipv4Addr::UNSPECIFIED.into(),
+                (IpAddr::V4(_), false) => Ipv4Addr::LOCALHOST.into(),
+                (IpAddr::V6(_), true) => Ipv6Addr::UNSPECIFIED.into(),
+                (IpAddr::V6(_), false) => Ipv6Addr::LOCALHOST.into(),
+            });
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             !self.inbounds.is_empty() && !self.route.is_empty(),

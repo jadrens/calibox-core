@@ -196,7 +196,8 @@ impl Control for Engine {
             None => {
                 let had_gen_patch = !runtime.dns_patch.read().is_empty()
                     || !runtime.tun_patch.read().is_empty()
-                    || runtime.tun_override.read().is_some();
+                    || runtime.tun_override.read().is_some()
+                    || runtime.allow_lan.read().is_some();
                 if let Some(s) = &store_opt {
                     s.clear_overrides().map_err(|_| ControlError::Internal)?;
                 }
@@ -250,6 +251,7 @@ impl Control for Engine {
                 next_tun_override,
                 next_dns,
                 next_tun,
+                remaining_session.allow_lan,
                 &guard,
             )?;
             rebuilt.apply_reverted_in_memory_state(&base_cfg, &remaining_session)?;
@@ -296,7 +298,8 @@ impl Control for Engine {
 
         let needs_generation_reload = (!host_vpn && tun_wanted.is_some())
             || saved.dns_patch.is_some()
-            || saved.tun_patch.is_some();
+            || saved.tun_patch.is_some()
+            || saved.allow_lan.is_some();
 
         if needs_generation_reload {
             let runtime = self.runtime.as_ref().ok_or(ControlError::Unsupported)?;
@@ -308,6 +311,7 @@ impl Control for Engine {
                 if host_vpn { None } else { tun_wanted },
                 saved.dns_patch.as_ref(),
                 saved.tun_patch.as_ref(),
+                saved.allow_lan,
                 &guard,
             )?;
             // The generation is already switched: a storage failure here must not turn the
@@ -862,6 +866,9 @@ pub(super) fn parse_config_patch(
                 let unified = value.as_bool().ok_or(ControlError::Invalid)?;
                 next.unified_delay = unified;
                 saved.unified_delay = Some(unified);
+            }
+            "allow-lan" => {
+                saved.allow_lan = Some(value.as_bool().ok_or(ControlError::Invalid)?);
             }
             "persist-runtime-config" | "enable-persist-runtime-config" => {
                 let persist = value.as_bool().ok_or(ControlError::Invalid)?;

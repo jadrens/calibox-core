@@ -55,6 +55,10 @@ api:
 | `GET` / `PATCH` / `PUT` | `/configs` | 读取脱敏配置（含 `on-unprivileged`、`warnings-count`）/ 原子修改运行时项 / 重载 YAML |
 | `GET` / `DELETE` | `/configs/overrides` | 查看或清空 `config.db` 覆盖项（单项：`DELETE /configs/overrides/{key}`） |
 
+`PATCH /configs` 的 `allow-lan`（`bool`）把 `http`、`https`、`socks5`、`mixed` 入站在回环地址和所有网卡之间切换，端口不变．已绑定具体局域网地址的入站在开启时不变．`tproxy` 和 VLESS 等服务端入站不受影响．切换会重建监听并断开现有连接．没有这类入站时，`GET /configs` 不返回 `allow-lan`．
+
+开启后，能访问本机端口的设备都可以使用代理．公网机器应先给入站设置 `users`，或用防火墙限制来源．
+
 ### 策略组、节点与拨号链
 
 | Method | Path | 说明 |

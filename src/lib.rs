@@ -383,6 +383,7 @@ struct Runtime {
     tun_template: parking_lot::RwLock<Option<calibox_config::Tun>>,
     dns_patch: parking_lot::RwLock<crate::state::DnsRuntimePatch>,
     tun_patch: parking_lot::RwLock<crate::state::TunRuntimePatch>,
+    allow_lan: parking_lot::RwLock<Option<bool>>,
     tun_cache: calibox_tun::TunCache,
     handle: reload::Handle,
     operation: tokio::sync::Mutex<()>,
@@ -547,6 +548,12 @@ impl Runtime {
             .unwrap_or(Path::new("."))
     }
 
+    fn apply_allow_lan(&self, cfg: &mut Config) {
+        if let Some(allow) = *self.allow_lan.read() {
+            cfg.set_allow_lan(allow);
+        }
+    }
+
     pub(crate) fn load_baseline_config(&self) -> Result<Config> {
         let mut cfg = Config::load_unvalidated(&self.path)?;
         apply_cli_overrides(&mut cfg, self.cli_data_dir.as_deref(), self.cli_ext_ctl)?;
@@ -559,6 +566,7 @@ impl Runtime {
         next_tun_override: Option<bool>,
         exact_dns_patch: crate::state::DnsRuntimePatch,
         exact_tun_patch: crate::state::TunRuntimePatch,
+        exact_allow_lan: Option<bool>,
         _guard: &tokio::sync::MutexGuard<'_, ()>,
     ) -> std::result::Result<Arc<Engine>, ControlError> {
         if !std::ptr::eq(self.current.read().as_ptr(), caller)
@@ -615,6 +623,9 @@ impl Runtime {
                 })?;
             }
         }
+        if let Some(allow) = exact_allow_lan {
+            cfg.set_allow_lan(allow);
+        }
         cfg.validate().map_err(|err| {
             tracing::warn!(%err, "runtime override reset failed config validation");
             ControlError::Invalid
@@ -622,6 +633,7 @@ impl Runtime {
 
         let prev_dns_patch = std::mem::replace(&mut *self.dns_patch.write(), exact_dns_patch);
         let prev_tun_patch = std::mem::replace(&mut *self.tun_patch.write(), exact_tun_patch);
+        let prev_allow_lan = std::mem::replace(&mut *self.allow_lan.write(), exact_allow_lan);
         let prev_template = std::mem::replace(&mut *self.tun_template.write(), candidate_template);
         let prev_tun_override = std::mem::replace(&mut *self.tun_override.write(), effective_tun_override);
 
@@ -631,6 +643,7 @@ impl Runtime {
                 tracing::warn!(%err, "runtime override reset failed during prepare");
                 *self.dns_patch.write() = prev_dns_patch;
                 *self.tun_patch.write() = prev_tun_patch;
+                *self.allow_lan.write() = prev_allow_lan;
                 *self.tun_template.write() = prev_template;
                 *self.tun_override.write() = prev_tun_override;
                 return Err(ControlError::Invalid);
@@ -641,6 +654,7 @@ impl Runtime {
         if self.handle.replace_blocking(Arc::new(next)).is_err() {
             *self.dns_patch.write() = prev_dns_patch;
             *self.tun_patch.write() = prev_tun_patch;
+            *self.allow_lan.write() = prev_allow_lan;
             *self.tun_template.write() = prev_template;
             *self.tun_override.write() = prev_tun_override;
             return Err(ControlError::Internal);
@@ -654,6 +668,7 @@ impl Runtime {
         tun_wanted: Option<bool>,
         new_dns_patch: Option<&crate::state::DnsRuntimePatch>,
         new_tun_patch: Option<&crate::state::TunRuntimePatch>,
+        new_allow_lan: Option<bool>,
         _guard: &tokio::sync::MutexGuard<'_, ()>,
     ) -> std::result::Result<Arc<Engine>, ControlError> {
         if !std::ptr::eq(self.current.read().as_ptr(), caller)
@@ -668,7 +683,8 @@ impl Runtime {
             return Err(ControlError::Unsupported);
         }
 
-        let no_extra_patches = new_dns_patch.is_none() && new_tun_patch.is_none();
+        let no_extra_patches =
+            new_dns_patch.is_none() && new_tun_patch.is_none() && new_allow_lan.is_none();
         if no_extra_patches
             && let Some(enable) = tun_wanted
             && (self.vpn.is_some() || caller.has_active_tun() == enable)
@@ -738,6 +754,14 @@ impl Runtime {
                 })?;
             }
         }
+        if new_allow_lan.is_some() && cfg.allow_lan().is_none() {
+            tracing::warn!("allow-lan needs an http, socks5 or mixed inbound");
+            return Err(ControlError::Invalid);
+        }
+        let next_allow_lan = new_allow_lan.or(*self.allow_lan.read());
+        if let Some(allow) = next_allow_lan {
+            cfg.set_allow_lan(allow);
+        }
         cfg.validate().map_err(|err| {
             tracing::warn!(%err, "runtime config patch failed config validation");
             ControlError::Invalid
@@ -746,6 +770,7 @@ impl Runtime {
         // Commit patches to Runtime prior to prepare() so inactive TUN template snapshot sees merged_tun.
         let prev_dns_patch = std::mem::replace(&mut *self.dns_patch.write(), merged_dns);
         let prev_tun_patch = std::mem::replace(&mut *self.tun_patch.write(), merged_tun);
+        let prev_allow_lan = std::mem::replace(&mut *self.allow_lan.write(), next_allow_lan);
         let prev_template = std::mem::replace(&mut *self.tun_template.write(), candidate_template);
 
         let next = match self.prepare(cfg, false) {
@@ -754,6 +779,7 @@ impl Runtime {
                 tracing::warn!(%err, "runtime config patch failed during prepare");
                 *self.dns_patch.write() = prev_dns_patch;
                 *self.tun_patch.write() = prev_tun_patch;
+                *self.allow_lan.write() = prev_allow_lan;
                 *self.tun_template.write() = prev_template;
                 return Err(ControlError::Invalid);
             }
@@ -763,6 +789,7 @@ impl Runtime {
         if self.handle.replace_blocking(Arc::new(next)).is_err() {
             *self.dns_patch.write() = prev_dns_patch;
             *self.tun_patch.write() = prev_tun_patch;
+            *self.allow_lan.write() = prev_allow_lan;
             *self.tun_template.write() = prev_template;
             return Err(ControlError::Internal);
         }
@@ -822,6 +849,7 @@ impl Runtime {
                     {
                         tp.apply_to(&mut tun.options);
                     }
+                    runtime.apply_allow_lan(&mut cfg);
                     cfg.validate()?;
                     Ok(())
                 })
@@ -906,6 +934,9 @@ impl Runtime {
                         }
                         None
                     };
+                    if !has_inline_payload {
+                        runtime.apply_allow_lan(&mut cfg);
+                    }
                     cfg.validate()?;
                     let prepared = runtime.prepare(cfg, false)?;
                     Ok((prepared, inline_tun))
@@ -921,6 +952,7 @@ impl Runtime {
                     *self.tun_override.write() = None;
                     *self.dns_patch.write() = Default::default();
                     *self.tun_patch.write() = Default::default();
+                    *self.allow_lan.write() = None;
                     if let Some(active) = self.current.read().upgrade() {
                         let _ = active.persist_runtime_config(&crate::state::SavedRuntimeConfig {
                             tun_enable: Some(tun_state),
@@ -1102,6 +1134,7 @@ impl Runtime {
             {
                 tp.apply_to(&mut tun.options);
             }
+            runtime.apply_allow_lan(&mut cfg);
             cfg.validate()?;
             runtime.prepare(cfg, false)
         })
@@ -1367,6 +1400,7 @@ async fn run_with_cli_overrides(
     let mut initial_override = None;
     let mut initial_dns_patch = crate::state::DnsRuntimePatch::default();
     let mut initial_tun_patch = crate::state::TunRuntimePatch::default();
+    let mut initial_allow_lan = None;
     #[cfg(unix)]
     let host_vpn = android_bridge::has_host_vpn_control();
     #[cfg(not(unix))]
@@ -1418,6 +1452,18 @@ async fn run_with_cli_overrides(
         if modified {
             cfg.validate()?;
         }
+        if let Some(allow) = saved.allow_lan {
+            let configured: Vec<_> = cfg.inbounds.iter().map(|i| i.listen).collect();
+            cfg.set_allow_lan(allow);
+            if let Err(err) = cfg.validate() {
+                tracing::warn!(%err, "ignoring incompatible persisted allow-lan on startup");
+                for (inbound, listen) in cfg.inbounds.iter_mut().zip(configured) {
+                    inbound.listen = listen;
+                }
+            } else {
+                initial_allow_lan = Some(allow);
+            }
+        }
     }
     let (updates_schedule, updates_rx) = tokio::sync::watch::channel(None);
     let runtime = Arc::new(Runtime {
@@ -1437,6 +1483,7 @@ async fn run_with_cli_overrides(
         tun_template: parking_lot::RwLock::new(initial_template),
         dns_patch: parking_lot::RwLock::new(initial_dns_patch),
         tun_patch: parking_lot::RwLock::new(initial_tun_patch),
+        allow_lan: parking_lot::RwLock::new(initial_allow_lan),
         tun_cache: Default::default(),
         operation: Default::default(),
         current: Default::default(),
@@ -1624,6 +1671,7 @@ route: ['MATCH,DIRECT']
             tun_template: parking_lot::RwLock::new(None),
             dns_patch: parking_lot::RwLock::new(Default::default()),
             tun_patch: parking_lot::RwLock::new(Default::default()),
+            allow_lan: parking_lot::RwLock::new(None),
             tun_cache: Default::default(),
             operation: Default::default(),
             current: Default::default(),
