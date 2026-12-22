@@ -312,13 +312,14 @@ pub(crate) enum AdtpOutbound {
     },
 }
 
-fn build_adtp_pool_for_addr(
+fn prepare_adtp_client_config(
     mut adtp_cfg: calibox_adtp::ClientConfig,
     server_addr: SocketAddr,
     bind: &calibox_transport::net::BindOptions,
-) -> Result<Arc<calibox_adtp::ClientPool>> {
+) -> Result<calibox_adtp::ClientConfig> {
     adtp_cfg.server_addr = server_addr;
-    let pool = if !bind.is_empty() {
+    adtp_cfg.bind = bind.clone();
+    if !bind.is_empty() {
         let is_v4 = adtp_cfg.server_addr.is_ipv4();
         let local_addr = bind.local_udp_addr(is_v4)?;
         if adtp_cfg.bind_addr.is_none() {
@@ -329,14 +330,64 @@ fn build_adtp_pool_for_addr(
                 adtp_cfg.carrier == calibox_adtp::CarrierKind::Udp,
                 "Shadowsocks ADTP Fake-TCP transport uses ebpf-iface or tun-name instead of interface-name"
             );
-            let raw = calibox_transport::net::udp_socket_with_bind(is_v4, bind)?;
-            calibox_transport::net::tune_udp_socket(&raw, 2 * 1024 * 1024);
-            let socket = tokio::net::UdpSocket::from_std(raw)?;
-            let carrier = Arc::new(calibox_adtp::carrier::udp::UdpCarrier::from_socket(socket));
-            calibox_adtp::ClientPool::with_carrier(adtp_cfg, carrier)?
-        } else {
-            calibox_adtp::ClientPool::new(adtp_cfg)?
         }
+    }
+    Ok(adtp_cfg)
+}
+
+fn prepare_adtp_server_config_with_mark(
+    mut adtp_cfg: calibox_adtp::ServerConfig,
+    listen: SocketAddr,
+    interface: Option<&str>,
+    adtp_perf: Option<calibox_adtp::AdtpPerf>,
+    fallback_mark: u32,
+) -> Result<calibox_adtp::ServerConfig> {
+    adtp_cfg.listen_addr = listen;
+    if let Some(perf) = adtp_perf {
+        adtp_cfg.perf.inherit_defaults_from(perf);
+        adtp_cfg.perf.validate()?;
+    }
+    if let Some(iface) = interface {
+        ensure!(
+            adtp_cfg.carrier == calibox_adtp::CarrierKind::Udp,
+            "Shadowsocks ADTP Fake-TCP transport uses ebpf-iface or tun-name instead of interface-name"
+        );
+        adtp_cfg.bind = adtp_cfg.bind.with_interface(Some(iface));
+    }
+    if adtp_cfg.bind.routing_mark.is_none_or(|m| m == 0) {
+        adtp_cfg.bind.routing_mark = (fallback_mark != 0).then_some(fallback_mark);
+    }
+    adtp_cfg.validate()?;
+    Ok(adtp_cfg)
+}
+
+fn prepare_adtp_server_config(
+    adtp_cfg: calibox_adtp::ServerConfig,
+    listen: SocketAddr,
+    interface: Option<&str>,
+    adtp_perf: Option<calibox_adtp::AdtpPerf>,
+) -> Result<calibox_adtp::ServerConfig> {
+    prepare_adtp_server_config_with_mark(
+        adtp_cfg,
+        listen,
+        interface,
+        adtp_perf,
+        calibox_transport::net::routing_mark(),
+    )
+}
+
+fn build_adtp_pool_for_addr(
+    adtp_cfg: calibox_adtp::ClientConfig,
+    server_addr: SocketAddr,
+    bind: &calibox_transport::net::BindOptions,
+) -> Result<Arc<calibox_adtp::ClientPool>> {
+    let adtp_cfg = prepare_adtp_client_config(adtp_cfg, server_addr, bind)?;
+    let pool = if !bind.is_empty() && adtp_cfg.carrier == calibox_adtp::CarrierKind::Udp {
+        let raw = calibox_transport::net::udp_socket_with_bind(adtp_cfg.server_addr.is_ipv4(), bind)?;
+        calibox_transport::net::tune_udp_socket(&raw, 2 * 1024 * 1024);
+        let socket = tokio::net::UdpSocket::from_std(raw)?;
+        let carrier = Arc::new(calibox_adtp::carrier::udp::UdpCarrier::from_socket(socket));
+        calibox_adtp::ClientPool::with_carrier(adtp_cfg, carrier)?
     } else {
         calibox_adtp::ClientPool::new(adtp_cfg)?
     };
@@ -568,24 +619,20 @@ pub async fn prepare_with_options(
     );
 
     let (listener, udp, external_guard) = match adtp_inbound_cfg {
-        Some(mut adtp_cfg) => {
-            adtp_cfg.listen_addr = listen;
-            if let Some(perf) = adtp_perf {
-                adtp_cfg.perf.inherit_defaults_from(perf);
-            }
+        Some(adtp_cfg) => {
+            let adtp_cfg = prepare_adtp_server_config(*adtp_cfg, listen, interface, adtp_perf)?;
             let adtp_listener = if let Some(iface) = interface {
-                ensure!(
-                    adtp_cfg.carrier == calibox_adtp::CarrierKind::Udp,
-                    "Shadowsocks ADTP Fake-TCP transport uses ebpf-iface or tun-name instead of interface-name"
-                );
-                let std_udp =
-                    calibox_transport::net::std_udp_listener_with_interface(listen, false, Some(iface))?;
+                let std_udp = calibox_transport::net::std_udp_listener_with_interface(
+                    listen,
+                    false,
+                    Some(iface),
+                )?;
                 calibox_transport::net::tune_udp_socket(&std_udp, 2 * 1024 * 1024);
                 let udp = tokio::net::UdpSocket::from_std(std_udp)?;
                 let carrier = Arc::new(calibox_adtp::carrier::udp::UdpCarrier::from_socket(udp));
-                calibox_adtp::Listener::with_carrier(*adtp_cfg, carrier)?
+                calibox_adtp::Listener::with_carrier(adtp_cfg, carrier)?
             } else {
-                calibox_adtp::Listener::bind(*adtp_cfg).await?
+                calibox_adtp::Listener::bind(adtp_cfg).await?
             };
             // ADTP owns the outer carrier port; UDP traffic is served via UoT over ADTP streams.
             (tcp::SsListener::Adtp(adtp_listener), None, None)
@@ -685,6 +732,19 @@ pub fn outbound_with_options(
     adtp_perf: Option<calibox_adtp::AdtpPerf>,
     bind: calibox_transport::net::BindOptions,
 ) -> Result<Arc<dyn Handler>> {
+    Ok(Arc::new(build_client(
+        kind, config, dialer, resolver, adtp_perf, bind,
+    )?))
+}
+
+fn build_client(
+    kind: &str,
+    config: Proxy,
+    dialer: Option<calibox_transport::Dialer>,
+    resolver: Option<Arc<calibox_transport::net::HostResolver>>,
+    adtp_perf: Option<calibox_adtp::AdtpPerf>,
+    bind: calibox_transport::net::BindOptions,
+) -> Result<Client> {
     check_target(&config.server, config.port)?;
     let uses_adtp = config.transport.is_adtp();
     if uses_adtp {
@@ -757,7 +817,9 @@ pub fn outbound_with_options(
         Some(mut adtp_cfg) => {
             if let Some(perf) = adtp_perf {
                 adtp_cfg.perf.inherit_defaults_from(perf);
+                adtp_cfg.perf.validate()?;
             }
+            adtp_cfg.bind = bind.clone();
             let default_addr = calibox_adtp::ClientConfig::default().server_addr;
             if adtp_cfg.server_addr != default_addr {
                 let explicit_addr = adtp_cfg.server_addr;
@@ -794,7 +856,7 @@ pub fn outbound_with_options(
     };
     let addr = ServerAddr::from((config.server, config.port));
     let (server, custom_cipher) = server_config(kind, addr, &config.cipher, &config.password, true)?;
-    Ok(Arc::new(Client {
+    Ok(Client {
         endpoint: Endpoint::new_with_bind(
             ServerType::Local,
             server,
@@ -809,7 +871,7 @@ pub fn outbound_with_options(
         udp: config.udp,
         uot_version,
         udp_pool: Arc::new(udp::Pool::default()),
-    }))
+    })
 }
 
 #[async_trait]
@@ -846,5 +908,295 @@ impl Handler for Client {
             .await??
         };
         Ok(Some(session))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine as _;
+
+    struct NoopHandler;
+
+    #[async_trait]
+    impl Handler for NoopHandler {
+        async fn connect(&self, _flow: Flow) -> Result<Stream> {
+            bail!("noop")
+        }
+
+        async fn associate(&self, _flow: Flow) -> Result<Option<Association>> {
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn h11_ss_adtp_perf_inherit_rejects_inverted_windows_on_inbound_and_outbound() {
+        use calibox_adtp::{AdtpPerf, PerfProfile};
+
+        let ss_key = base64::engine::general_purpose::STANDARD.encode([0x33u8; 16]);
+        let psk = "44".repeat(32);
+        let listen: SocketAddr = "127.0.0.1:0".parse().unwrap();
+
+        // Case 1: global max-throughput (stream_window=4 MiB) + small node conn-window (2 MiB)
+        let global_max = AdtpPerf::from_profile(PerfProfile::MaxThroughput);
+        let inb_small_conn: Inbound = serde_json::from_value(serde_json::json!({
+            "cipher": "2022-blake3-aes-128-gcm",
+            "password": ss_key,
+            "transport": {
+                "type": "adtp-udp",
+                "config": {
+                    "psks": [psk],
+                    "perf": { "conn-window": 2 * 1024 * 1024 }
+                }
+            }
+        }))
+        .unwrap();
+        assert!(
+            prepare_with_perf(
+                listen,
+                "ss-in".into(),
+                "ss2022",
+                inb_small_conn,
+                Arc::new(NoopHandler),
+                Some(global_max),
+            )
+            .await
+            .is_err(),
+            "SS inbound must reject stream_window > conn_window after inherit_defaults_from(max-throughput)"
+        );
+
+        for server in ["127.0.0.1", "adtp.example.test"] {
+            let out_small_conn: Proxy = serde_json::from_value(serde_json::json!({
+                "server": server,
+                "port": 443,
+                "cipher": "2022-blake3-aes-128-gcm",
+                "password": ss_key,
+                "transport": {
+                    "type": "adtp-udp",
+                    "config": {
+                        "psk": psk,
+                        "perf": { "conn-window": 2 * 1024 * 1024 }
+                    }
+                }
+            }))
+            .unwrap();
+            assert!(
+                outbound_with_perf("ss2022", out_small_conn, None, None, Some(global_max)).is_err(),
+                "SS outbound ({server}) must reject stream_window > conn_window after inherit_defaults_from(max-throughput)"
+            );
+        }
+
+        // Case 2: global low-memory (conn_window=1 MiB) + large node stream-window (2 MiB)
+        let global_low = AdtpPerf::from_profile(PerfProfile::LowMemory);
+        let inb_large_stream: Inbound = serde_json::from_value(serde_json::json!({
+            "cipher": "2022-blake3-aes-128-gcm",
+            "password": ss_key,
+            "transport": {
+                "type": "adtp-udp",
+                "config": {
+                    "psks": [psk],
+                    "perf": { "stream-window": 2 * 1024 * 1024 }
+                }
+            }
+        }))
+        .unwrap();
+        assert!(
+            prepare_with_perf(
+                listen,
+                "ss-in".into(),
+                "ss2022",
+                inb_large_stream,
+                Arc::new(NoopHandler),
+                Some(global_low),
+            )
+            .await
+            .is_err(),
+            "SS inbound must reject stream_window > conn_window after inherit_defaults_from(low-memory)"
+        );
+
+        for server in ["127.0.0.1", "adtp.example.test"] {
+            let out_large_stream: Proxy = serde_json::from_value(serde_json::json!({
+                "server": server,
+                "port": 443,
+                "cipher": "2022-blake3-aes-128-gcm",
+                "password": ss_key,
+                "transport": {
+                    "type": "adtp-udp",
+                    "config": {
+                        "psk": psk,
+                        "perf": { "stream-window": 2 * 1024 * 1024 }
+                    }
+                }
+            }))
+            .unwrap();
+            assert!(
+                outbound_with_perf("ss2022", out_large_stream, None, None, Some(global_low))
+                    .is_err(),
+                "SS outbound ({server}) must reject stream_window > conn_window after inherit_defaults_from(low-memory)"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn m4_ss_tfo_bind_listener_works_cleanly_with_tfo_false() -> Result<()> {
+        let listener =
+            tfo::bind_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), false, None).await?;
+        let addr = listener.local_addr()?;
+        assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_ne!(addr.port(), 0);
+
+        let connect_fut = tokio::net::TcpStream::connect(addr);
+        let accept_fut = listener.accept();
+        let (client, (server, _)) = tokio::try_join!(connect_fut, accept_fut)?;
+        assert_eq!(client.peer_addr()?, addr);
+        assert_eq!(server.local_addr()?, addr);
+        Ok(())
+    }
+
+    #[test]
+    fn l2_ss_adtp_preserves_bind_options_across_static_dynamic_and_inbound() -> Result<()> {
+        use calibox_transport::net::BindOptions;
+
+        let ss_key = base64::engine::general_purpose::STANDARD.encode([0x33u8; 16]);
+        let psk = "55".repeat(32);
+
+        // 1. Static sync outbound config helper preserves interface + routing_mark
+        let udp_bind = BindOptions::default()
+            .with_interface(Some("eth0"))
+            .with_routing_mark(Some(0x2468));
+        let mut udp_cfg = calibox_adtp::ClientConfig::default();
+        udp_cfg.carrier = calibox_adtp::CarrierKind::Udp;
+        let prepared_static = prepare_adtp_client_config(
+            udp_cfg,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 443)),
+            &udp_bind,
+        )?;
+        assert_eq!(prepared_static.carrier_options().bind, udp_bind);
+
+        // 2. Static sync outbound (UDP with ONLY routing_mark, interface = None) must invoke udp_socket_with_bind
+        let static_udp_proxy: Proxy = serde_json::from_value(serde_json::json!({
+            "server": "127.0.0.1",
+            "port": 443,
+            "cipher": "2022-blake3-aes-128-gcm",
+            "password": ss_key,
+            "transport": {
+                "type": "adtp-udp",
+                "config": { "psk": psk }
+            }
+        }))?;
+        let mark_only = BindOptions::default().with_routing_mark(Some(0x1234));
+        match build_client(
+            "ss2022",
+            static_udp_proxy,
+            None,
+            None,
+            None,
+            mark_only.clone(),
+        ) {
+            Ok(_) => {}
+            Err(err) => {
+                // Unprivileged Linux returns EPERM from SO_MARK inside udp_socket_with_bind,
+                // confirming udp_socket_with_bind was invoked even with interface = None.
+                let io_err = err.downcast_ref::<std::io::Error>();
+                assert_eq!(
+                    io_err.map(std::io::Error::kind),
+                    Some(std::io::ErrorKind::PermissionDenied),
+                    "unexpected error when binding SS ADTP UDP with routing_mark only: {err:#}"
+                );
+            }
+        }
+
+        // 3. Static sync outbound (Fake-TCP mimic with routing_mark + ipv4) succeeds and preserves bind
+        let static_mimic_proxy: Proxy = serde_json::from_value(serde_json::json!({
+            "server": "127.0.0.1",
+            "port": 443,
+            "cipher": "2022-blake3-aes-128-gcm",
+            "password": ss_key,
+            "transport": {
+                "type": "adtp-ftcp-mimic",
+                "config": { "psk": psk }
+            }
+        }))?;
+        let mimic_bind = BindOptions::default()
+            .with_ips(Some(Ipv4Addr::LOCALHOST), None)
+            .with_routing_mark(Some(0x1357));
+        let client_static = build_client(
+            "ss2022",
+            static_mimic_proxy,
+            None,
+            None,
+            None,
+            mimic_bind.clone(),
+        )?;
+        assert!(matches!(client_static.endpoint.adtp, Some(AdtpOutbound::Static(_))));
+        assert_eq!(client_static.endpoint.bind, mimic_bind);
+
+        // 4. Dynamic async outbound (hostname + interface + routing_mark) preserves bind in base_cfg
+        let dyn_udp_proxy: Proxy = serde_json::from_value(serde_json::json!({
+            "server": "adtp.example.test",
+            "port": 443,
+            "cipher": "2022-blake3-aes-128-gcm",
+            "password": ss_key,
+            "transport": {
+                "type": "adtp-udp",
+                "config": { "psk": psk }
+            }
+        }))?;
+        let client_dyn = build_client(
+            "ss2022",
+            dyn_udp_proxy,
+            None,
+            None,
+            None,
+            udp_bind.clone(),
+        )?;
+        let Some(AdtpOutbound::Dynamic { base_cfg, .. }) = &client_dyn.endpoint.adtp else {
+            panic!("expected dynamic ADTP outbound");
+        };
+        assert_eq!(base_cfg.carrier_options().bind, udp_bind);
+        let prepared_dyn = prepare_adtp_client_config(
+            (**base_cfg).clone(),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 443)),
+            &client_dyn.endpoint.bind,
+        )?;
+        assert_eq!(prepared_dyn.carrier_options().bind, udp_bind);
+
+        // 5. Inbound ServerConfig (interface + non-zero routing_mark fallback)
+        let mut srv_base = calibox_adtp::ServerConfig::default();
+        srv_base.carrier = calibox_adtp::CarrierKind::Udp;
+        let listen: SocketAddr = "127.0.0.1:8443".parse()?;
+        let prepared_srv = prepare_adtp_server_config_with_mark(
+            srv_base.clone(),
+            listen,
+            Some("eth0"),
+            None,
+            0x4242,
+        )?;
+        assert_eq!(prepared_srv.listen_addr, listen);
+        assert_eq!(
+            prepared_srv.carrier_options().bind.interface.as_deref(),
+            Some("eth0")
+        );
+        assert_eq!(prepared_srv.carrier_options().bind.routing_mark, Some(0x4242));
+
+        let prepared_srv_zero =
+            prepare_adtp_server_config_with_mark(srv_base, listen, None, None, 0)?;
+        assert_eq!(prepared_srv_zero.carrier_options().bind.interface, None);
+        assert_eq!(prepared_srv_zero.carrier_options().bind.routing_mark, None);
+
+        // Fake-TCP inbound rejects interface-name and preserves fallback routing_mark
+        let mut mimic_srv = calibox_adtp::ServerConfig::default();
+        mimic_srv.carrier = calibox_adtp::CarrierKind::FtcpMimic;
+        assert!(
+            prepare_adtp_server_config_with_mark(mimic_srv.clone(), listen, Some("eth0"), None, 0)
+                .is_err()
+        );
+        let prepared_mimic_srv =
+            prepare_adtp_server_config_with_mark(mimic_srv, listen, None, None, 0x7777)?;
+        assert_eq!(
+            prepared_mimic_srv.carrier_options().bind.routing_mark,
+            Some(0x7777)
+        );
+        Ok(())
     }
 }

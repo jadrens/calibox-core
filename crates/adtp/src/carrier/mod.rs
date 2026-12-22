@@ -5,6 +5,8 @@ pub mod mimic;
 pub mod tun;
 #[cfg(target_os = "linux")]
 pub mod tun_nft;
+#[cfg(target_os = "linux")]
+mod tun_route;
 pub mod udp;
 
 use std::future::Future;
@@ -37,6 +39,11 @@ pub trait PacketCarrier: Send + Sync {
         Err(io::ErrorKind::Unsupported.into())
     }
 
+    /// Notify the carrier that `peer` passed ADTP packet authentication (e.g. valid
+    /// `ClientHello` or authenticated short packet), allowing fallback peer tables to
+    /// promote `peer` out of unauthenticated pending slots.
+    fn confirm_authenticated_peer(&self, _peer: SocketAddr) {}
+
     /// Send one complete ADTP inner packet (Long/Short header + ciphertext + 16B tag).
     fn send_inner<'a>(&'a self, dst: SocketAddr, packet: &'a [u8]) -> CarrierFuture<'a, ()>;
 
@@ -53,7 +60,9 @@ pub async fn bind_carrier_with_context(
     opts: &CarrierOptions,
 ) -> Result<Arc<dyn PacketCarrier>> {
     match kind {
-        CarrierKind::Udp => Ok(Arc::new(udp::UdpCarrier::bind(bind_addr).await?)),
+        CarrierKind::Udp => Ok(Arc::new(
+            udp::UdpCarrier::bind_with_options(bind_addr, &opts.bind).await?,
+        )),
         CarrierKind::FtcpTun => Ok(Arc::new(
             tun::TunCarrier::bind_with_role(bind_addr, is_server, peer_hint, opts).await?,
         )),

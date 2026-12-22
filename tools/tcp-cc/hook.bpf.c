@@ -57,10 +57,13 @@ int cbcc_setsockopt(struct bpf_sockopt *ctx)
 		bool extended = ctx->optlen == sizeof(struct cbcc_opt_v2);
 		if ((!extended && ctx->optlen != sizeof(*o)) || (void *)(o + 1) > end)
 			return 0; /* EPERM: malformed */
-		struct cbcc_sock *s =
-			bpf_sk_storage_get(&cbcc_sock, sk, 0, BPF_SK_STORAGE_GET_F_CREATE);
-		if (!s)
-			return 0;
+		if (!extended && o->scope == 0 && o->generation == 0 &&
+		    o->brutal_rate == 0 && o->brutal_gain == 0 && o->flags == 0) {
+			bpf_sk_storage_delete(&cbcc_sock, sk);
+			bpf_sk_storage_delete(&cbcc_tune, sk);
+			ctx->optlen = -1; /* consumed, setsockopt returns 0 */
+			return 1;
+		}
 		if (o->brutal_rate &&
 		    (o->brutal_rate < BRUTAL_MIN_RATE || o->brutal_rate > BRUTAL_MAX_RATE))
 			return 0;
@@ -71,17 +74,33 @@ int cbcc_setsockopt(struct bpf_sockopt *ctx)
 			struct cbcc_opt_v2 *v2 = val;
 			if ((void *)(v2 + 1) > end || !valid_overrides(&v2->bbr))
 				return 0;
+			struct cbcc_sock *s =
+				bpf_sk_storage_get(&cbcc_sock, sk, 0, BPF_SK_STORAGE_GET_F_CREATE);
+			if (!s)
+				return 0;
 			struct cbcc_tuning *t =
 				bpf_sk_storage_get(&cbcc_tune, sk, 0, BPF_SK_STORAGE_GET_F_CREATE);
 			if (!t)
 				return 0;
 			t->pending = v2->bbr;
-		} else {
-			/* Reapplying the original option cancels pending overrides. */
-			struct cbcc_tuning *t = bpf_sk_storage_get(&cbcc_tune, sk, 0, 0);
-			if (t)
-				t->pending.mask = 0;
+			s->scope = o->scope;
+			s->generation = o->generation;
+			if (o->brutal_rate)
+				s->brutal_rate = o->brutal_rate;
+			if (o->brutal_gain)
+				s->brutal_gain = o->brutal_gain;
+			s->flags = (o->flags & ~CBCC_F_HAS_OPT) | CBCC_F_HAS_OPT;
+			ctx->optlen = -1; /* consumed, setsockopt returns 0 */
+			return 1;
 		}
+		struct cbcc_sock *s =
+			bpf_sk_storage_get(&cbcc_sock, sk, 0, BPF_SK_STORAGE_GET_F_CREATE);
+		if (!s)
+			return 0;
+		/* Reapplying the legacy option clears all pending override fields. */
+		struct cbcc_tuning *t = bpf_sk_storage_get(&cbcc_tune, sk, 0, 0);
+		if (t)
+			__builtin_memset(&t->pending, 0, sizeof(t->pending));
 		s->scope = o->scope;
 		s->generation = o->generation;
 		if (o->brutal_rate)

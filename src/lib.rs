@@ -22,17 +22,17 @@ use calibox_config::Config;
 use calibox_inbound::Listener;
 use platform::Platform;
 use std::sync::Arc;
-use tokio::{net::TcpListener, task::JoinSet};
+use tokio::task::JoinSet;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod vpn;
 
-pub use mem::configure_allocator;
+pub use mem::{configure_allocator, configure_allocator_with};
 
-/// Apply resolved `perf` parameters to process-wide runtime subsystems (allocator, kernel
-/// socket buffers/backlog/keepalive/nodelay, and UDP session idle/queue defaults).
+/// Apply resolved `perf` parameters to process-wide runtime subsystems (kernel socket
+/// buffers/backlog/keepalive/nodelay, and UDP session idle/queue defaults).
+/// Does NOT touch glibc `mallopt`; allocator tuning is strictly a one-time pre-Tokio step.
 pub fn apply_runtime_perf(perf: &calibox_config::ResolvedPerf) {
-    mem::configure_allocator_with(perf.allocator_arenas, perf.allocator_trim);
     calibox_transport::net::configure_socket_tuning(calibox_transport::net::SocketTuning {
         tcp_nodelay: perf.tcp_nodelay,
         tcp_listen_backlog: perf.tcp_listen_backlog,
@@ -67,7 +67,8 @@ pub fn startup_perf_for_config(path: &std::path::Path) -> calibox_config::Resolv
 /// Best-effort read of `perf` from `path` to configure glibc allocator arenas and trim
 /// thresholds before Tokio spawns worker threads. Falls back to default tuning on error.
 pub fn configure_allocator_for_config(path: &std::path::Path) {
-    let _ = startup_perf_for_config(path);
+    let perf = startup_perf_for_config(path);
+    mem::configure_allocator_with(perf.allocator_arenas, perf.allocator_trim);
 }
 
 pub fn maybe_handle_env_commands() -> Result<bool> {
@@ -198,12 +199,6 @@ pub async fn run_cli_with_exec(
             anyhow::bail!("inherited TUN file descriptors are supported only on Linux and Android");
         }
     } else {
-        if let Some(tun) = &cfg.proxy.tun
-            && (tun.options.auto_route || tun.options.auto_redirect)
-            && calibox_transport::privilege::Capabilities::detect(false).net_admin
-        {
-            calibox_transport::net::set_routing_mark(tun.options.routing_mark)?;
-        }
         None
     };
 
@@ -1122,13 +1117,42 @@ impl Runtime {
     }
 }
 
+struct RoutingMarkRollback<F: FnOnce(u32)> {
+    prev: Option<u32>,
+    restore: Option<F>,
+}
+
+impl<F: FnOnce(u32)> RoutingMarkRollback<F> {
+    fn new(prev: u32, restore: F) -> Self {
+        Self {
+            prev: Some(prev),
+            restore: Some(restore),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.prev = None;
+        self.restore = None;
+    }
+}
+
+impl<F: FnOnce(u32)> Drop for RoutingMarkRollback<F> {
+    fn drop(&mut self) {
+        if let (Some(prev), Some(restore)) = (self.prev.take(), self.restore.take()) {
+            restore(prev);
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl reload::Generation for Services {
     async fn start_classified(&self, tasks: &mut reload::GenerationTasks) -> Result<()> {
         let cfg = &self.cfg;
         let engine = &self.engine;
         let runtime = engine.runtime.as_ref().unwrap();
+        let mut mark_rollback = None;
         if runtime.vpn.is_none() {
+            let prev_mark = calibox_transport::net::routing_mark();
             let mark = cfg
                 .proxy
                 .tun
@@ -1136,11 +1160,17 @@ impl reload::Generation for Services {
                 .filter(|tun| tun.options.auto_route || tun.options.auto_redirect)
                 .map_or(0, |tun| tun.options.routing_mark);
             calibox_transport::net::set_routing_mark(mark)?;
+            mark_rollback = Some(RoutingMarkRollback::new(prev_mark, |prev| {
+                if let Err(err) = calibox_transport::net::set_routing_mark(prev) {
+                    tracing::warn!(%err, prev, "failed to restore previous routing mark on rollback");
+                }
+            }));
         }
         // Hold the bound services unpolled until the last fallible setup operation succeeds.
         let mut servers: Vec<(&'static str, calibox_tun::Service)> = Vec::new();
         if cfg.api.enable {
-            let listener = TcpListener::bind(cfg.api.listen).await?;
+            let listener =
+                calibox_transport::net::listen_tcp_with_interface(cfg.api.listen, false, None)?;
             let ui_dir = cfg.api.ui.clone().or_else(|| {
                 let default_ui = cfg.config.data_dir.as_ref()?.join("ui");
                 (cfg.config.updates.ui.is_some() || default_ui.is_dir()).then_some(default_ui)
@@ -1233,11 +1263,15 @@ impl reload::Generation for Services {
         for (name, server) in servers {
             tasks.spawn_critical(name, server);
         }
+        if let Some(guard) = mark_rollback.as_mut() {
+            guard.disarm();
+        }
         Ok(())
     }
     fn publish(&self) {
         self.published
             .store(true, std::sync::atomic::Ordering::Release);
+        self.engine.apply_published_perf();
         let runtime = self.engine.runtime.as_ref().unwrap();
         if let Ok(paths) = resolve_runtime_paths(&self.cfg) {
             *runtime.paths.write() = paths;
@@ -1492,5 +1526,115 @@ fn packet_handler(engine: Arc<Engine>, use_nat: bool) -> Arc<dyn calibox_transpo
         })
     } else {
         engine
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reload::Generation;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[tokio::test]
+    async fn m6_routing_mark_rollback_and_check_mode_never_mutates_mark() -> Result<()> {
+        // 1. Verify RoutingMarkRollback restores previous mark on drop unless disarmed.
+        let simulated_mark = Arc::new(AtomicU32::new(0x51a7));
+        {
+            let prev = simulated_mark.load(Ordering::Acquire);
+            simulated_mark.store(0x9999, Ordering::Release);
+            let m = simulated_mark.clone();
+            let _guard = RoutingMarkRollback::new(prev, move |p| {
+                m.store(p, Ordering::Release);
+            });
+            // Drop without disarming simulates early error return.
+        }
+        assert_eq!(simulated_mark.load(Ordering::Acquire), 0x51a7);
+        {
+            let prev = simulated_mark.load(Ordering::Acquire);
+            simulated_mark.store(0x2222, Ordering::Release);
+            let m = simulated_mark.clone();
+            let mut guard = RoutingMarkRollback::new(prev, move |p| {
+                m.store(p, Ordering::Release);
+            });
+            guard.disarm();
+        }
+        assert_eq!(simulated_mark.load(Ordering::Acquire), 0x2222);
+
+        // 2. Verify `run_cli_with_exec(..., check = true)` does not set process routing_mark
+        //    and `start_classified` fails cleanly on an occupied WebAPI port (using listen_tcp_with_interface).
+        let dir = tempfile::tempdir()?;
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let api_port = occupied.local_addr()?.port();
+        let probe_in = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let in_port = probe_in.local_addr()?.port();
+        drop(probe_in);
+
+        let cfg_path = dir.path().join("config.yaml");
+        let yaml = format!(
+            r#"
+config:
+  data-dir: "{}"
+  on-unprivileged:
+    default: degrade
+api:
+  enable: true
+  listen: "127.0.0.1:{api_port}"
+dns:
+  enable: false
+inbounds:
+  - {{ name: mixed-in, type: mixed, listen: "127.0.0.1:{in_port}" }}
+proxy:
+  tun:
+    inbound: mixed-in
+    enable-auto-route: true
+    routing-mark: 1234
+route: ['MATCH,DIRECT']
+"#,
+            dir.path().display()
+        );
+        std::fs::write(&cfg_path, &yaml)?;
+
+        let mark_before = calibox_transport::net::routing_mark();
+        let check_res = run_cli_with_exec(&cfg_path, true, None, None, None).await?;
+        assert!(check_res.is_none());
+        assert_eq!(
+            calibox_transport::net::routing_mark(),
+            mark_before,
+            "check=true must never call set_routing_mark"
+        );
+
+        let cfg = Config::parse(&cfg_path, &yaml)?;
+        let (handle, _supervisor) = reload::channel();
+        let paths = resolve_runtime_paths(&cfg)?;
+        let (updates_schedule, _updates_rx) = tokio::sync::watch::channel(None);
+        let runtime = Arc::new(Runtime {
+            path: cfg_path,
+            os: Arc::new(platform::Native),
+            vpn: None,
+            exec_ctx: None,
+            restart_requested: std::sync::atomic::AtomicBool::new(false),
+            restart_signal: tokio::sync::Notify::new(),
+            handle,
+            updates: cfg.config.updates.clone(),
+            updates_schedule,
+            cli_data_dir: None,
+            cli_ext_ctl: None,
+            paths: parking_lot::RwLock::new(paths),
+            tun_override: parking_lot::RwLock::new(None),
+            tun_template: parking_lot::RwLock::new(None),
+            dns_patch: parking_lot::RwLock::new(Default::default()),
+            tun_patch: parking_lot::RwLock::new(Default::default()),
+            tun_cache: Default::default(),
+            operation: Default::default(),
+            current: Default::default(),
+        });
+        let services = runtime.prepare(cfg, false)?;
+        let mut tasks = reload::GenerationTasks::new();
+        let res = services.start_classified(&mut tasks).await;
+        assert!(res.is_err(), "API port conflict must fail start_classified");
+        assert_eq!(calibox_transport::net::routing_mark(), mark_before);
+
+        drop(occupied);
+        Ok(())
     }
 }

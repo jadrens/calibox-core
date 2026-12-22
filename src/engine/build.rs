@@ -1,0 +1,629 @@
+use super::{AtomicRouting, Bindings, Engine, Routing, UserIdentity};
+use crate::{accounting::Account, platform::Platform, stats::Stats};
+use anyhow::{Context as _, Result};
+use calibox_config::{Config, ProcessMode};
+use calibox_dns::Resolver;
+use calibox_group::Groups;
+use calibox_route::Router;
+use calibox_transport::Handler;
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
+
+impl Engine {
+    pub fn build(
+        cfg: &Config,
+        platform: Arc<dyn Platform>,
+        check: bool,
+        previous: Option<&Self>,
+    ) -> Result<Self> {
+        let mut selectors = crate::dialer::selectors(cfg)?;
+        if !selectors.iter().any(|group| group.name == "GLOBAL")
+            && !cfg.outbounds.iter().any(|node| node.name == "GLOBAL")
+        {
+            let mut proxies: Vec<String> = selectors
+                .iter()
+                .map(|g| g.name.clone())
+                .chain(cfg.outbounds.iter().map(|n| n.name.clone()))
+                .collect();
+            for builtin in ["DIRECT", "REJECT"] {
+                if !cfg.outbounds.iter().any(|node| node.name == builtin) {
+                    proxies.push(builtin.into());
+                }
+            }
+            selectors.push(calibox_group::Group {
+                name: "GLOBAL".into(),
+                kind: "select".into(),
+                hidden: None,
+                switch_behavior: calibox_group::SwitchBehavior::ResetConn,
+                proxies,
+            });
+        }
+        let mut groups = Groups::new(cfg.outbounds.iter().map(|n| n.name.clone()), selectors)?;
+        let data_dir = cfg.config.data_dir.as_deref().context("missing data-dir")?;
+        let perf = cfg.perf.resolve();
+        let select_store = if check {
+            None
+        } else {
+            // select.db only remembers choices; without it groups start from their defaults.
+            match crate::state::SelectStore::open(data_dir)
+                .and_then(|store| Ok((store.load_group_selections()?, store)))
+            {
+                Ok((selections, store)) => {
+                    groups.restore(selections);
+                    Some(Arc::new(store))
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "select.db unavailable; group and dialer selections will not be restored or saved"
+                    );
+                    None
+                }
+            }
+        };
+        let route_store = if check {
+            None
+        } else {
+            match calibox_route::RouteStore::open(data_dir) {
+                Ok(store) => Some(Arc::new(store)),
+                // Existing rules are routing policy: refuse to run without them.
+                Err(error) if data_dir.join("route.db").exists() => return Err(error),
+                Err(error) => {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "route.db cannot be created; dynamic route rules are disabled"
+                    );
+                    None
+                }
+            }
+        };
+        let dynamic_route_rules = match &route_store {
+            Some(store) => store.list_rules()?,
+            None => Vec::new(),
+        };
+        let route_perf = calibox_route::RoutePerf {
+            ip_matcher: match perf.ip_matcher {
+                calibox_config::ResolvedIpMatcher::BinarySearch => {
+                    calibox_route::IpMatcher::BinarySearch
+                }
+                calibox_config::ResolvedIpMatcher::Dir24_8 => calibox_route::IpMatcher::Dir24_8,
+            },
+            domain_matcher: match perf.domain_matcher {
+                calibox_config::ResolvedDomainMatcher::Compact => {
+                    calibox_route::DomainMatcher::Compact
+                }
+                calibox_config::ResolvedDomainMatcher::Fast => calibox_route::DomainMatcher::Fast,
+            },
+            dir24_8_min_ranges: perf.dir24_8_min_ranges,
+            huge_pages: perf.huge_pages,
+            route_cache_min: perf.route_cache_min,
+            route_cache_max: perf.route_cache_max,
+            route_cache_ttl: Duration::from_secs(perf.route_cache_ttl_secs),
+            dynamic_scaling: perf.dynamic_scaling,
+        };
+        let (router, inactive_route_rules) = build_route_table(
+            &cfg.route,
+            &dynamic_route_rules,
+            data_dir,
+            route_perf,
+            &groups,
+        )?;
+        let mut settings = cfg.dns.clone();
+        if check {
+            settings.cache.database = None;
+            settings.restart_snapshot = None;
+        } else if settings.cache.database.is_none() {
+            settings.restart_snapshot = Some(data_dir.join("fakeip.db"));
+        }
+        let system_hosts = if settings.enable && settings.hosts.enable && settings.hosts.use_system
+        {
+            platform.system_hosts()?
+        } else {
+            String::new()
+        };
+        let previous_pool = if check {
+            None
+        } else {
+            previous.and_then(|prev| prev.dns.pool.as_ref())
+        };
+        let dns_perf = calibox_dns::DnsPerf {
+            answer_cache_min: perf.dns_answer_cache_min,
+            answer_cache_max: perf.dns_answer_cache_max,
+            message_cache_min: perf.dns_message_cache_min,
+            message_cache_max: perf.dns_message_cache_max,
+            max_concurrent: perf.dns_max_concurrent,
+            dynamic_scaling: perf.dynamic_scaling,
+        };
+        let dns = Resolver::new_with_perf(settings, &system_hosts, previous_pool, dns_perf)?;
+        let server_dns = dns.clone();
+        let resolver: Arc<calibox_transport::net::HostResolver> = Arc::new(move |host, port| {
+            let dns = server_dns.clone();
+            Box::pin(async move {
+                dns.proxy_server_addresses(&host, port)
+                    .await
+                    .map_err(std::io::Error::other)
+            })
+        });
+        let dialers = crate::dialer::Dialers::new(cfg, &groups, Some(resolver), select_store)?;
+        let direct_handler: Arc<dyn Handler> = Arc::new(calibox_outbound::Direct::new(dns.clone()));
+        let reject_handler: Arc<dyn Handler> = Arc::new(calibox_outbound::Reject);
+        let mut direct_nodes = HashSet::from(["DIRECT".to_owned()]);
+        let mut direct_binds = HashMap::from([(
+            "DIRECT".to_owned(),
+            calibox_transport::net::BindOptions::default(),
+        )]);
+        let mut reject_nodes = HashSet::from(["REJECT".to_owned()]);
+        let mut nodes: HashMap<String, Arc<dyn Handler>> = HashMap::new();
+        nodes.insert("DIRECT".into(), direct_handler.clone());
+        nodes.insert("REJECT".into(), reject_handler.clone());
+        let mut public_nodes = json!({
+            "DIRECT": {"name":"DIRECT", "type":"Direct", "udp":true, "history":[]},
+            "REJECT": {"name":"REJECT", "type":"Reject", "history":[]}
+        });
+        for node in &cfg.outbounds {
+            match node.kind.as_str() {
+                "direct" => {
+                    let options: calibox_outbound::DirectOptions = node.decode()?;
+                    options.validate()?;
+                    let bind = calibox_outbound::node_bind_options(node);
+                    if let Some(iface) = bind.interface.as_deref() {
+                        calibox_transport::net::validate_interface_name(iface)?;
+                    }
+                    direct_nodes.insert(node.name.clone());
+                    direct_binds.insert(node.name.clone(), bind.clone());
+                    reject_nodes.remove(&node.name);
+                    nodes.insert(
+                        node.name.clone(),
+                        Arc::new(calibox_outbound::Direct::with_options_and_bind(
+                            dns.clone(),
+                            options,
+                            bind,
+                        )),
+                    );
+                    public_nodes[&node.name] = json!({
+                        "name": node.name,
+                        "type": "Direct",
+                        "udp": true,
+                        "history": []
+                    });
+                }
+                "reject" => {
+                    reject_nodes.insert(node.name.clone());
+                    direct_nodes.remove(&node.name);
+                    direct_binds.remove(&node.name);
+                    nodes.insert(node.name.clone(), reject_handler.clone());
+                    public_nodes[&node.name] = json!({
+                        "name": node.name,
+                        "type": "Reject",
+                        "history": []
+                    });
+                }
+                other => {
+                    direct_nodes.remove(&node.name);
+                    direct_binds.remove(&node.name);
+                    reject_nodes.remove(&node.name);
+                    let outbound = dialers.handler(&node.name);
+                    nodes.insert(node.name.clone(), outbound);
+                    let kind = match other {
+                        "http" | "https" => "Http",
+                        "socks5" => "Socks5",
+                        "hy2" => "Hysteria2",
+                        "vless" => "VLESS",
+                        k => k,
+                    };
+                    let mut entry = json!({
+                        "name": node.name,
+                        "type": kind,
+                        "udp": node.udp_enabled(),
+                        "history": []
+                    });
+                    if let Some(dialer_proxy) = &node.dialer_proxy {
+                        entry["dialer-proxy"] = json!(dialer_proxy);
+                    }
+                    if node.disabled_reason().is_some() {
+                        entry["alive"] = json!(false);
+                    }
+                    public_nodes[&node.name] = entry;
+                }
+            }
+        }
+        let allow_lan = cfg
+            .inbounds
+            .iter()
+            .any(|listener| !listener.listen.ip().is_loopback());
+        let mut public_config = json!({
+            "mode-list": ["rule", "global", "direct"],
+            "allow-lan": allow_lan,
+            "log-level": "info",
+            "perf": perf,
+            "dns": {
+                "ipv6": cfg.dns.ipv6,
+                "cache": cfg.dns.cache,
+                "hosts": cfg.dns.hosts,
+                "enable": cfg.dns.enable,
+                "mode": cfg.dns.mode,
+                "prefer": cfg.dns.prefer,
+                "fake-ip": cfg.dns.fake_ip,
+                "dns-hijack": cfg.dns.dns_hijack,
+                "ns": cfg.dns.ns,
+                "core-ns": cfg.dns.core_ns,
+                "proxy-ns": cfg.dns.proxy_ns,
+                "update-ns": cfg.dns.update_ns,
+            },
+            "on-unprivileged": cfg.config.on_unprivileged.resolve(),
+            "tun": {"enable": cfg.proxy.tun.is_some()}
+        });
+        if let Some(tun) = &cfg.proxy.tun {
+            public_config["tun"] = json!(tun.options);
+            public_config["tun"]["enable"] = json!(true);
+        }
+        let mut unauth_ports = HashSet::new();
+        for listener in &cfg.inbounds {
+            let key = match listener.node.kind.as_str() {
+                "mixed" => "mixed-port",
+                "tproxy" => "tproxy-port",
+                "http" => "port",
+                "socks5" => "socks-port",
+                _ => continue,
+            };
+            let has_auth = listener
+                .node
+                .option("users")
+                .and_then(Value::as_array)
+                .is_some_and(|u| !u.is_empty());
+            if has_auth && unauth_ports.contains(key) {
+                continue;
+            }
+            public_config[key] = json!(listener.listen.port());
+            if !has_auth {
+                unauth_ports.insert(key);
+            }
+        }
+        let tun_dns_ips = cfg
+            .proxy
+            .tun
+            .as_ref()
+            .map(|tun| tun.options.dns_intercept_ips())
+            .unwrap_or_default();
+        let mut reused_accounts = HashSet::new();
+        let accounts: HashMap<_, _> = cfg
+            .users
+            .iter()
+            .map(|user| {
+                let account = if let Some(existing) = previous
+                    .and_then(|engine| engine.accounts.get(&user.name))
+                    .filter(|account| account.matches(user))
+                    .cloned()
+                {
+                    reused_accounts.insert(user.name.clone());
+                    existing
+                } else {
+                    Arc::new(Account::new(
+                        user.name.clone(),
+                        user.id.clone(),
+                        user.traffic_limit,
+                    ))
+                };
+                (user.name.clone(), account)
+            })
+            .collect();
+        let bindings: Bindings = cfg
+            .inbounds
+            .iter()
+            .map(|i| &i.node)
+            .filter(|node| !node.accounts.is_empty())
+            .map(|node| {
+                let list = node
+                    .accounts
+                    .iter()
+                    .map(|name| name.as_deref().map(|name| accounts[name].clone()))
+                    .collect();
+                (node.name.clone(), list)
+            })
+            .collect();
+        let inbound_users: HashMap<_, _> = cfg
+            .inbounds
+            .iter()
+            .filter_map(|i| {
+                let node = &i.node;
+                let inline_users = matches!(node.kind.as_str(), "http" | "https" | "socks5" | "mixed")
+                    .then(|| node.option("users").and_then(Value::as_array))
+                    .flatten();
+                let len = node
+                    .accounts
+                    .len()
+                    .max(inline_users.map_or(0, Vec::len));
+                let list: Vec<_> = (0..len)
+                    .map(|index| {
+                        if let Some(acc_name) =
+                            node.accounts.get(index).and_then(|opt| opt.as_deref())
+                        {
+                            let acc = &accounts[acc_name];
+                            Some(UserIdentity {
+                                name: Arc::from(acc.name()),
+                                id: acc.id().map(Arc::from),
+                            })
+                        } else {
+                            inline_users
+                                .and_then(|list| list.get(index))
+                                .and_then(|entry| entry.get("username"))
+                                .and_then(Value::as_str)
+                                .map(|username| UserIdentity {
+                                    name: Arc::from(username),
+                                    id: None,
+                                })
+                        }
+                    })
+                    .collect();
+                list.iter()
+                    .any(Option::is_some)
+                    .then(|| (node.name.clone(), list))
+            })
+            .collect();
+        let sniffer = Arc::new(calibox_sniffer::Sniffer::new(cfg.sniffer.clone())?);
+        let mitm = if cfg.mitm.enable || cfg.capture.enable || cfg.api.enable {
+            Some(Arc::new(calibox_mitm::MitmRuntime::new(
+                &cfg.mitm,
+                &cfg.capture,
+                data_dir,
+                check,
+            )?))
+        } else {
+            None
+        };
+        let effective_persist_runtime = if check {
+            cfg.config.persist_runtime_config
+        } else {
+            crate::state::RuntimeConfigStore::effective_persist_enabled(
+                Some(data_dir),
+                cfg.config.persist_runtime_config,
+            )?
+        };
+        let (runtime_config_store, saved_runtime) = if !check && effective_persist_runtime {
+            match crate::state::RuntimeConfigStore::open_for_startup(data_dir)? {
+                Some(store) => {
+                    let saved = store.load()?;
+                    (Some(Arc::new(store)), saved)
+                }
+                None => (None, crate::state::SavedRuntimeConfig::default()),
+            }
+        } else {
+            (None, crate::state::SavedRuntimeConfig::default())
+        };
+        let has_any_users = !cfg.users.is_empty() || !inbound_users.is_empty();
+        let mut resolved_stats = cfg.stats.resolve(cfg.api.enable, has_any_users);
+        if let Some(p) = saved_runtime.stats_persist {
+            resolved_stats.persist = p;
+        }
+        if let Some(u) = saved_runtime.stats_users {
+            resolved_stats.users = u;
+        }
+        if let Some(c) = saved_runtime.stats_connections {
+            resolved_stats.connections = c;
+        }
+        if let Some(a) = saved_runtime.stats_apps {
+            resolved_stats.apps = a;
+        }
+        for acc in accounts.values() {
+            acc.set_unlimited_enabled(resolved_stats.users);
+        }
+        let stats_tuning = crate::stats::StatsTuning {
+            tcp_flush_bytes: (perf.stats_batch_kb as u64) * 1024,
+            tcp_flush_ops: perf.stats_batch_ops,
+            udp_flush_bytes: ((perf.stats_batch_kb as u64) * 1024 / 2).max(4096),
+            udp_flush_ops: (perf.stats_batch_ops / 2).max(1),
+            max_buckets: perf.stats_max_buckets,
+        };
+        let stats = Arc::new(Stats::with_config_and_tuning(resolved_stats, stats_tuning));
+        let (initial_stat_store, initial_stat_loaded) = if !check && resolved_stats.persist {
+            if let Some(prev) = previous {
+                prev.flush_stats_sync();
+            }
+            match crate::state::StatStore::open(data_dir)
+                .and_then(|store| Ok((store.load()?, store)))
+            {
+                Ok((snap, store)) => {
+                    stats.merge_persisted(&snap);
+                    for (name, up, down) in &snap.accounts {
+                        if !reused_accounts.contains(name)
+                            && let Some(acc) = accounts.get(name)
+                        {
+                            acc.restore_usage(*up, *down);
+                        }
+                    }
+                    (Some(Arc::new(store)), true)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "stat.db unavailable; traffic statistics are kept in memory only"
+                    );
+                    (None, false)
+                }
+            }
+        } else {
+            (None, false)
+        };
+        let history = if !check && cfg.config.save_test_history {
+            match crate::state::HistoryStore::open(data_dir)
+                .and_then(|store| crate::delay::History::with_store(Arc::new(store)))
+            {
+                Ok(history) => history,
+                Err(error) => {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "history.db unavailable; delay test history is kept in memory only"
+                    );
+                    crate::delay::History::new()
+                }
+            }
+        } else {
+            crate::delay::History::new()
+        };
+        let initial_sniffing = saved_runtime
+            .sniffing
+            .unwrap_or_else(|| sniffer.enabled_by_default());
+        let initial_stats_active =
+            resolved_stats.connections || resolved_stats.apps || resolved_stats.users;
+        let initial_mitm_active = mitm.as_ref().is_some_and(|m| m.is_active());
+        let pipeline = Arc::new(crate::pipeline::CompiledPipeline::new(
+            crate::pipeline::PipelineFlags {
+                sniffing: initial_sniffing,
+                mitm_active: initial_mitm_active,
+                stats_active: initial_stats_active,
+                tcp_splice: perf.tcp_splice,
+            },
+        ));
+        let engine = Self {
+            runtime: None,
+            udp_endpoints: crate::fullcone::Mappings::with_tuning(
+                perf.udp_channel_capacity,
+                perf.fullcone_max_bindings,
+                Duration::from_secs(perf.udp_session_idle_secs),
+            ),
+            icmp_tunnels: Default::default(),
+            accounts,
+            bindings,
+            inbound_users: Arc::new(inbound_users),
+            platform,
+            dns,
+            dns_enabled: cfg.dns.enable,
+            tun_dns_ips,
+            router: parking_lot::RwLock::new(Arc::new(router)),
+            inactive_route_rules: parking_lot::Mutex::new(inactive_route_rules),
+            route_rules: cfg.route.clone(),
+            route_perf,
+            route_store,
+            data_dir: data_dir.to_path_buf(),
+            perf,
+            relay_buffer_size: perf.relay_buffer_bytes,
+            splice_pipe_size: perf.splice_pipe_bytes,
+            groups: Arc::new(groups),
+            nodes: Arc::new(nodes),
+            direct_nodes: Arc::new(direct_nodes),
+            direct_binds: Arc::new(direct_binds),
+            reject_nodes: Arc::new(reject_nodes),
+            stats,
+            public_config,
+            has_active_tun: cfg.proxy.tun.is_some(),
+            tun_enable_override: std::sync::atomic::AtomicU8::new(0),
+            public_nodes,
+            dialers,
+            switches: crate::switch::SwitchRegistry::new(),
+            runtime_config_store: parking_lot::Mutex::new(runtime_config_store),
+            persist_runtime_enabled: std::sync::atomic::AtomicBool::new(effective_persist_runtime),
+            yaml_persist_runtime_default: cfg.config.persist_runtime_config,
+            session_overrides: parking_lot::Mutex::new(crate::state::SavedRuntimeConfig {
+                persist_enabled: None,
+                ..saved_runtime.clone()
+            }),
+            stat_store: parking_lot::Mutex::new(initial_stat_store),
+            stat_loaded: std::sync::atomic::AtomicBool::new(initial_stat_loaded),
+            config_persist_lock: parking_lot::Mutex::new(()),
+            history,
+            probes: tokio::sync::Semaphore::new(perf.probe_concurrency.max(1)),
+            routing: Arc::new(AtomicRouting::new(Routing {
+                mode: saved_runtime.mode.unwrap_or(cfg.config.mode),
+                log_level: saved_runtime.log_level.unwrap_or(cfg.config.log_level),
+                process: saved_runtime.find_process_mode.unwrap_or_else(|| {
+                    cfg.config
+                        .find_process_mode
+                        .unwrap_or(if cfg.api.enable {
+                            ProcessMode::Always
+                        } else {
+                            ProcessMode::Strict
+                        })
+                }),
+                sniffing: initial_sniffing,
+                unified_delay: saved_runtime.unified_delay.unwrap_or(cfg.config.unified_delay),
+            })),
+            pipeline,
+            sniffer,
+            mitm,
+            disabled_nodes: cfg
+                .outbounds
+                .iter()
+                .filter(|n| n.disabled_reason().is_some())
+                .map(|n| n.name.clone())
+                .collect(),
+            capabilities: calibox_transport::privilege::Capabilities::all(),
+            warnings: Vec::new(),
+        };
+        if engine.perf.allocator_trim {
+            crate::mem::trim_heap();
+        }
+        Ok(engine)
+    }
+}
+
+/// Compile the static rules merged with the stored dynamic rules.
+///
+/// Dynamic rules live in `route.db` and outlive the YAML they were validated against, so a
+/// stale one (renamed target, removed RULE-SET or geo file, removed slot) is left out with a
+/// warning instead of failing the build. Errors in the static rules still fail.
+pub(super) fn build_route_table(
+    static_rules: &[String],
+    dynamic: &[calibox_route::DynamicRouteRule],
+    data_dir: &std::path::Path,
+    perf: calibox_route::RoutePerf,
+    groups: &Groups,
+) -> Result<(Router, Vec<calibox_route::InactiveRouteRule>)> {
+    let compile = |rules: &[String]| -> Result<Router> {
+        let router = Router::new_with_perf(rules, data_dir, perf)?;
+        for target in router.targets() {
+            groups.resolve(&target)?;
+        }
+        Ok(router)
+    };
+    let mut inactive = Vec::new();
+    for rule in calibox_route::orphaned_slot_rules(static_rules, dynamic)? {
+        tracing::warn!(
+            id = rule.id,
+            slot = %rule.slot,
+            rule = %rule.rule,
+            "dynamic route rule skipped: its slot is not declared in the static rules"
+        );
+        inactive.push(calibox_route::InactiveRouteRule {
+            id: rule.id,
+            reason: format!("slot {:?} is not declared in the static rules", rule.slot),
+        });
+    }
+    let merged = calibox_route::merge_route_rules(static_rules, dynamic)?;
+    let merged_error = match compile(&merged) {
+        Ok(router) => return Ok((router, inactive)),
+        Err(error) => error,
+    };
+    if !dynamic.iter().any(|rule| rule.enabled) {
+        return Err(merged_error);
+    }
+    // Report static errors with their own rule numbers, not merged positions.
+    compile(static_rules)?;
+    let mut usable = Vec::with_capacity(dynamic.len());
+    for rule in dynamic.iter().filter(|rule| rule.enabled) {
+        match compile(std::slice::from_ref(&rule.rule)) {
+            Ok(_) => usable.push(rule.clone()),
+            Err(error) => {
+                tracing::warn!(
+                    id = rule.id,
+                    rule = %rule.rule,
+                    error = %format!("{error:#}"),
+                    "dynamic route rule skipped: no longer valid for the current config"
+                );
+                if !inactive.iter().any(|item| item.id == rule.id) {
+                    inactive.push(calibox_route::InactiveRouteRule {
+                        id: rule.id,
+                        reason: format!("{error:#}"),
+                    });
+                }
+            }
+        }
+    }
+    let merged = calibox_route::merge_route_rules(static_rules, &usable)?;
+    let router = compile(&merged)
+        .with_context(|| format!("route rules merged with route.db ({merged_error:#})"))?;
+    Ok((router, inactive))
+}

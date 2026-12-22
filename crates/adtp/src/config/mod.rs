@@ -1,0 +1,370 @@
+mod carrier;
+mod perf;
+mod protocol;
+mod psk;
+mod startup;
+#[cfg(test)]
+mod tests;
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{AdtpError, Result};
+
+pub use carrier::{CarrierKind, CarrierOptions, EbpfObject, TunIpCidr};
+pub use perf::{AdtpPerf, PerfProfile, SimdMode};
+pub use protocol::{
+    AdtpMode, CcAlgo, CipherSuite, CongestionConfig, FecCodec, FecConfig, FecPolicy, MtuConfig,
+};
+pub use startup::{Startup, StartupOverrides};
+
+use psk::{deserialize_opt_psk, deserialize_psks};
+
+/// ADTP client configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ClientConfig {
+    pub server_addr: SocketAddr,
+    pub bind_addr: Option<SocketAddr>,
+    #[serde(default, deserialize_with = "deserialize_opt_psk")]
+    pub psk: Option<[u8; 32]>,
+    #[serde(skip)]
+    pub carrier: CarrierKind,
+    #[serde(skip)]
+    pub bind: calibox_transport::net::BindOptions,
+    pub ebpf_iface: Option<String>,
+    pub ebpf_object: EbpfObject,
+    pub tun_name: Option<String>,
+    pub tun_ip: Option<TunIpCidr>,
+    pub enable_zero_rtt: bool,
+    pub cipher: CipherSuite,
+    /// Transport mode (`fec` default, `retransmit` explicit zero-FEC path).
+    pub mode: AdtpMode,
+    /// Continuous FEC utility dial in `[-100, 100]` (default `0`: delay knee).
+    /// - `dial == 0`: delay knee (maximize goodput near minimum delay)
+    /// - `dial > 0`: shift toward higher goodput with congestion guardrail
+    /// - `dial < 0`: exponential reduction of recovery failure rate δ(s) = 10^(-2 + s/25)
+    pub dial: i8,
+    /// Local startup policy for new connections.
+    pub startup: Startup,
+    #[serde(skip_serializing_if = "StartupOverrides::is_empty")]
+    pub startup_overrides: StartupOverrides,
+    pub fec: FecConfig,
+    pub congestion: CongestionConfig,
+    pub mtu: MtuConfig,
+    pub perf: AdtpPerf,
+    pub max_streams: u64,
+    pub max_datagram_size: u16,
+    pub keepalive_interval_sec: u16,
+    pub idle_timeout_sec: u16,
+    pub handshake_timeout_ms: u64,
+    pub algo_switch_caps: u8,
+    pub max_pool_connections: usize,
+    /// Maximum number of per-IP historical path profiles cached in memory (`0` disables).
+    pub path_cache_capacity: usize,
+    /// FEC profile TTL in seconds. Retransmit peaks only expire by capacity.
+    pub path_cache_ttl_secs: u64,
+    /// Protocol version to propose in `CLIENT_HELLO` (defaults to `0x0001`).
+    pub protocol_version: u16,
+    /// Supported versions advertised in `CLIENT_HELLO`.
+    pub supported_versions: Vec<u16>,
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        Self {
+            server_addr: "127.0.0.1:443".parse().unwrap(),
+            bind_addr: None,
+            psk: None,
+            carrier: CarrierKind::Udp,
+            bind: calibox_transport::net::BindOptions::default(),
+            ebpf_iface: None,
+            ebpf_object: EbpfObject::BuiltIn,
+            tun_name: None,
+            tun_ip: None,
+            enable_zero_rtt: true,
+            cipher: CipherSuite::None,
+            mode: AdtpMode::Fec,
+            dial: 0,
+            startup: Startup::Normal,
+            startup_overrides: StartupOverrides::default(),
+            fec: FecConfig::default(),
+            congestion: CongestionConfig::default(),
+            mtu: MtuConfig::default(),
+            perf: AdtpPerf::default(),
+            max_streams: 256,
+            max_datagram_size: 1200,
+            keepalive_interval_sec: 15,
+            idle_timeout_sec: 120,
+            handshake_timeout_ms: 5_000,
+            algo_switch_caps: 0x07,
+            max_pool_connections: 1,
+            path_cache_capacity: crate::optimizer::DEFAULT_PATH_CACHE_CAPACITY,
+            path_cache_ttl_secs: crate::optimizer::DEFAULT_PATH_CACHE_TTL_SECS,
+            protocol_version: crate::crypto::ADTP_VERSION_1,
+            supported_versions: vec![crate::crypto::ADTP_VERSION_1],
+        }
+    }
+}
+
+impl ClientConfig {
+    pub fn carrier_options(&self) -> CarrierOptions {
+        CarrierOptions {
+            ebpf_iface: self.ebpf_iface.clone(),
+            ebpf_object: self.ebpf_object.clone(),
+            tun_name: self.tun_name.clone(),
+            tun_ip: self.tun_ip,
+            allow_udp_fallback: false,
+            bind: self.bind.clone(),
+        }
+    }
+
+    pub fn keepalive_interval(&self) -> Duration {
+        Duration::from_secs(u64::from(self.keepalive_interval_sec))
+    }
+
+    pub fn idle_timeout(&self) -> Duration {
+        Duration::from_secs(u64::from(self.idle_timeout_sec))
+    }
+
+    pub fn handshake_timeout(&self) -> Duration {
+        Duration::from_millis(self.handshake_timeout_ms)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.carrier_options().validate_for_carrier(self.carrier)?;
+        if let Some(psk) = self.psk {
+            if psk == [0u8; 32] {
+                return Err(AdtpError::InvalidConfig("psk must not be all zeros".into()));
+            }
+        } else if !self.cipher.is_none() {
+            return Err(AdtpError::InvalidConfig(
+                "encrypted cipher requires a non-empty psk".into(),
+            ));
+        }
+        if !(-100..=100).contains(&self.dial) {
+            return Err(AdtpError::InvalidConfig(
+                "dial must be in -100..=100".into(),
+            ));
+        }
+        if self.mode == AdtpMode::Retransmit && self.dial != 0 {
+            return Err(AdtpError::InvalidConfig(
+                "dial is only supported in fec mode".into(),
+            ));
+        }
+        if self.mode == AdtpMode::Fec && self.congestion != CongestionConfig::default() {
+            return Err(AdtpError::InvalidConfig(
+                "congestion is only supported in retransmit mode".into(),
+            ));
+        }
+        self.fec.validate()?;
+        self.congestion.validate()?;
+        self.startup.validate(self.congestion)?;
+        self.startup_overrides.validate(self.startup, self.mode, self.congestion)?;
+        self.mtu.validate()?;
+        self.perf.validate()?;
+        if self.max_streams == 0 {
+            return Err(AdtpError::InvalidConfig(
+                "max_streams must be at least 1".into(),
+            ));
+        }
+        if !(5..=120).contains(&self.keepalive_interval_sec) {
+            return Err(AdtpError::InvalidConfig(
+                "keepalive_interval_sec must be in 5..=120".into(),
+            ));
+        }
+        if self.idle_timeout_sec < self.keepalive_interval_sec {
+            return Err(AdtpError::InvalidConfig(
+                "idle_timeout_sec must be >= keepalive_interval_sec".into(),
+            ));
+        }
+        if self.handshake_timeout_ms < 100 {
+            return Err(AdtpError::InvalidConfig(
+                "handshake_timeout_ms must be >= 100".into(),
+            ));
+        }
+        if self.max_pool_connections == 0 {
+            return Err(AdtpError::InvalidConfig(
+                "max_pool_connections must be >= 1".into(),
+            ));
+        }
+        if self.supported_versions.is_empty() {
+            return Err(AdtpError::InvalidConfig(
+                "supported_versions must not be empty".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// ADTP server configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ServerConfig {
+    pub listen_addr: SocketAddr,
+    /// Optional authorized PSKs (multi-user O(1) lookup by `psk_id`).
+    /// Required when `cipher != CipherSuite::None`; optional (handshake MAC auth) when `cipher == CipherSuite::None`.
+    #[serde(default, deserialize_with = "deserialize_psks")]
+    pub psks: Vec<[u8; 32]>,
+    #[serde(skip)]
+    pub carrier: CarrierKind,
+    #[serde(skip)]
+    pub bind: calibox_transport::net::BindOptions,
+    pub ebpf_iface: Option<String>,
+    pub ebpf_object: EbpfObject,
+    pub tun_name: Option<String>,
+    pub tun_ip: Option<TunIpCidr>,
+    /// Accept plain `adtp-udp` packets alongside `adtp-ftcp-mimic` on the same UDP port.
+    pub allow_udp_fallback: bool,
+    pub allow_zero_rtt: bool,
+    pub replay_window_ms: u64,
+    pub replay_cache_capacity: usize,
+    pub cipher: CipherSuite,
+    /// Default transport mode for accepted connections (`fec` default; client may request `retransmit`).
+    pub mode: AdtpMode,
+    /// Default FEC utility dial in `[-100, 100]` (default `0`).
+    pub dial: i8,
+    /// Local startup policy for new connections.
+    pub startup: Startup,
+    #[serde(skip_serializing_if = "StartupOverrides::is_empty")]
+    pub startup_overrides: StartupOverrides,
+    pub fec: FecConfig,
+    pub congestion: CongestionConfig,
+    pub mtu: MtuConfig,
+    pub perf: AdtpPerf,
+    pub max_streams: u64,
+    pub max_datagram_size: u16,
+    pub keepalive_interval_sec: u16,
+    pub idle_timeout_sec: u16,
+    pub algo_switch_caps: u8,
+    /// Maximum number of per-IP historical path profiles cached in memory (`0` disables).
+    pub path_cache_capacity: usize,
+    /// FEC profile TTL in seconds. Retransmit peaks only expire by capacity.
+    pub path_cache_ttl_secs: u64,
+    pub supported_versions: Vec<u16>,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            listen_addr: "0.0.0.0:443".parse().unwrap(),
+            psks: Vec::new(),
+            carrier: CarrierKind::Udp,
+            bind: calibox_transport::net::BindOptions::default(),
+            ebpf_iface: None,
+            ebpf_object: EbpfObject::BuiltIn,
+            tun_name: None,
+            tun_ip: None,
+            allow_udp_fallback: false,
+            allow_zero_rtt: true,
+            replay_window_ms: 30_000,
+            replay_cache_capacity: 65_536,
+            cipher: CipherSuite::None,
+            mode: AdtpMode::Fec,
+            dial: 0,
+            startup: Startup::Normal,
+            startup_overrides: StartupOverrides::default(),
+            fec: FecConfig::default(),
+            congestion: CongestionConfig::default(),
+            mtu: MtuConfig::default(),
+            perf: AdtpPerf::default(),
+            max_streams: 256,
+            max_datagram_size: 1200,
+            keepalive_interval_sec: 15,
+            idle_timeout_sec: 120,
+            algo_switch_caps: 0x07,
+            path_cache_capacity: crate::optimizer::DEFAULT_PATH_CACHE_CAPACITY,
+            path_cache_ttl_secs: crate::optimizer::DEFAULT_PATH_CACHE_TTL_SECS,
+            supported_versions: vec![crate::crypto::ADTP_VERSION_1],
+        }
+    }
+}
+
+impl ServerConfig {
+    pub fn carrier_options(&self) -> CarrierOptions {
+        CarrierOptions {
+            ebpf_iface: self.ebpf_iface.clone(),
+            ebpf_object: self.ebpf_object.clone(),
+            tun_name: self.tun_name.clone(),
+            tun_ip: self.tun_ip,
+            allow_udp_fallback: self.allow_udp_fallback,
+            bind: self.bind.clone(),
+        }
+    }
+
+    pub fn keepalive_interval(&self) -> Duration {
+        Duration::from_secs(u64::from(self.keepalive_interval_sec))
+    }
+
+    pub fn idle_timeout(&self) -> Duration {
+        Duration::from_secs(u64::from(self.idle_timeout_sec))
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.carrier_options().validate_for_carrier(self.carrier)?;
+        if !self.cipher.is_none() && self.psks.is_empty() {
+            return Err(AdtpError::InvalidConfig(
+                "server requires at least one PSK for encrypted cipher".into(),
+            ));
+        }
+        if self.psks.contains(&[0u8; 32]) {
+            return Err(AdtpError::InvalidConfig(
+                "server psks must not contain an all-zero key".into(),
+            ));
+        }
+        if self.replay_window_ms == 0 || self.replay_window_ms > 300_000 {
+            return Err(AdtpError::InvalidConfig(
+                "replay_window_ms must be in 1..=300000".into(),
+            ));
+        }
+        if self.replay_cache_capacity < 16 {
+            return Err(AdtpError::InvalidConfig(
+                "replay_cache_capacity must be at least 16".into(),
+            ));
+        }
+        if !(-100..=100).contains(&self.dial) {
+            return Err(AdtpError::InvalidConfig(
+                "dial must be in -100..=100".into(),
+            ));
+        }
+        if self.mode == AdtpMode::Retransmit && self.dial != 0 {
+            return Err(AdtpError::InvalidConfig(
+                "dial is only supported in fec mode".into(),
+            ));
+        }
+        if self.mode == AdtpMode::Fec && self.congestion != CongestionConfig::default() {
+            return Err(AdtpError::InvalidConfig(
+                "congestion is only supported in retransmit mode".into(),
+            ));
+        }
+        self.fec.validate()?;
+        self.congestion.validate()?;
+        self.startup.validate(self.congestion)?;
+        self.startup_overrides.validate(self.startup, self.mode, self.congestion)?;
+        self.mtu.validate()?;
+        self.perf.validate()?;
+        if self.max_streams == 0 {
+            return Err(AdtpError::InvalidConfig(
+                "max_streams must be at least 1".into(),
+            ));
+        }
+        if !(5..=120).contains(&self.keepalive_interval_sec) {
+            return Err(AdtpError::InvalidConfig(
+                "keepalive_interval_sec must be in 5..=120".into(),
+            ));
+        }
+        if self.idle_timeout_sec < self.keepalive_interval_sec {
+            return Err(AdtpError::InvalidConfig(
+                "idle_timeout_sec must be >= keepalive_interval_sec".into(),
+            ));
+        }
+        if self.supported_versions.is_empty() {
+            return Err(AdtpError::InvalidConfig(
+                "supported_versions must not be empty".into(),
+            ));
+        }
+        Ok(())
+    }
+}

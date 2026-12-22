@@ -100,6 +100,12 @@ fn main() -> Result<()> {
         path.clone()
     };
     let startup_perf = calibox::startup_perf_for_config(&abs_config_path);
+    if !check {
+        calibox::configure_allocator_with(
+            startup_perf.allocator_arenas,
+            startup_perf.allocator_trim,
+        );
+    }
     let exec_ctx = (!check).then(|| calibox::ExecContext {
         exe_path,
         config_path: abs_config_path,
