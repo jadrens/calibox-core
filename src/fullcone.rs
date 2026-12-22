@@ -220,6 +220,27 @@ impl Mappings {
         {
             table.remove(&key);
         }
+        if !table.contains_key(&key)
+            && self.max_bindings > 0
+            && table.len() >= self.max_bindings
+        {
+            table.retain(|_, binding| {
+                let keep = !binding.pump.is_finished() && !binding.peers.lock().is_empty();
+                if !keep
+                    && let Some(task) = binding.expiry.take()
+                {
+                    task.abort();
+                }
+                keep
+            });
+            if table.len() >= self.max_bindings {
+                return Err(std::io::Error::other(format!(
+                    "fullcone UDP binding limit reached ({})",
+                    self.max_bindings
+                ))
+                .into());
+            }
+        }
         let binding = match table.entry(key.clone()) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -305,8 +326,10 @@ impl Drop for Session {
             let mut peers = binding.peers.lock();
             peers.remove(&self.target);
             if peers.is_empty() {
+                let pump_alive = !binding.pump.is_finished();
                 drop(peers);
-                if matches!(self.key.0, Source::Tunnel(..))
+                if pump_alive
+                    && matches!(self.key.0, Source::Tunnel(..))
                     && self.mappings.max_bindings > 0
                     && table.len() <= self.mappings.max_bindings
                     && let Ok(handle) = tokio::runtime::Handle::try_current()
@@ -317,6 +340,9 @@ impl Drop for Session {
                     let socket = Arc::downgrade(&self.socket);
                     let idle_ttl = self.mappings.idle_ttl;
                     let binding = table.get_mut(&key).unwrap();
+                    if let Some(prev) = binding.expiry.take() {
+                        prev.abort();
+                    }
                     binding.expiry = Some(handle.spawn(async move {
                         tokio::time::sleep(idle_ttl).await;
                         if let Some(mappings) = mappings.upgrade() {
@@ -551,6 +577,101 @@ mod tests {
         assert_eq!(mappings.table.lock().len(), 1);
         drop(session);
         assert!(mappings.table.lock().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn m9_max_bindings_enforced_sweeps_idle_and_removes_dead_pump_on_drop() -> Result<()> {
+        let mappings = Mappings::with_tuning(32, 2, Duration::from_secs(60));
+        let default_bind = calibox_transport::net::BindOptions::default();
+        let target = UdpSocket::bind("127.0.0.1:0").await?;
+        let target_addr = target.local_addr()?;
+
+        // 1. Two active bindings fill max_bindings=2; a 3rd active binding fails with io::Error.
+        let s1 = mappings.associate(
+            Source::Local("192.0.2.1:1001".parse()?),
+            target_addr,
+            false,
+            &default_bind,
+        )?;
+        let s2 = mappings.associate(
+            Source::Local("192.0.2.1:1002".parse()?),
+            target_addr,
+            false,
+            &default_bind,
+        )?;
+        let err = mappings
+            .associate(
+                Source::Local("192.0.2.1:1003".parse()?),
+                target_addr,
+                false,
+                &default_bind,
+            )
+            .err()
+            .expect("3rd binding must be rejected when max_bindings=2 is full");
+        assert!(err.downcast_ref::<std::io::Error>().is_some());
+        assert_eq!(mappings.table.lock().len(), 2);
+        drop(s1);
+        drop(s2);
+        assert!(mappings.table.lock().is_empty());
+
+        // 2. Idle tunnel binding is swept (and its expiry task aborted) to make room for a new binding.
+        let t1 = mappings.associate(
+            Source::Tunnel("in".into(), 0, [1; 8]),
+            target_addr,
+            false,
+            &default_bind,
+        )?;
+        let t2 = mappings.associate(
+            Source::Tunnel("in".into(), 0, [2; 8]),
+            target_addr,
+            false,
+            &default_bind,
+        )?;
+        drop(t1);
+        // t1 is now idle (retained for idle_ttl with an expiry task).
+        assert_eq!(mappings.table.lock().len(), 2);
+        let t3 = mappings.associate(
+            Source::Tunnel("in".into(), 0, [3; 8]),
+            target_addr,
+            false,
+            &default_bind,
+        )?;
+        assert_eq!(mappings.table.lock().len(), 2);
+        drop(t2);
+        drop(t3);
+
+        // 3. Dead pump on Tunnel session removes binding immediately on Drop instead of retaining 60s.
+        let mappings2 = Mappings::with_tuning(32, 4, Duration::from_secs(60));
+        let dead_sess = mappings2.associate(
+            Source::Tunnel("in".into(), 0, [7; 8]),
+            target_addr,
+            false,
+            &default_bind,
+        )?;
+        {
+            let table = mappings2.table.lock();
+            let binding = table.values().next().unwrap();
+            binding.pump.abort();
+        }
+        // Wait for the aborted pump JoinHandle to report is_finished().
+        for _ in 0..50 {
+            if mappings2
+                .table
+                .lock()
+                .values()
+                .next()
+                .is_some_and(|b| b.pump.is_finished())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        drop(dead_sess);
+        assert!(
+            mappings2.table.lock().is_empty(),
+            "dead-pump tunnel binding must be removed immediately on Session drop"
+        );
         Ok(())
     }
 }

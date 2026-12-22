@@ -1,0 +1,1466 @@
+use std::path::{Path, PathBuf};
+
+use serde_json::json;
+
+use crate::*;
+
+#[test]
+fn core_config_block_parses_all_fields_and_rejects_stray_top_level_keys() {
+    let base = |extra: &str| {
+        format!(
+            r#"
+inbounds:
+  - {{ name: local, type: socks5, listen: '127.0.0.1:17891' }}
+route:
+  - 'MATCH,DIRECT'
+{extra}
+"#
+        )
+    };
+
+    let minimal = Config::parse(Path::new("cfg.yaml"), &base("")).unwrap();
+    assert_eq!(minimal.config.mode, Mode::Rule);
+    assert!(!minimal.config.persist_runtime_config);
+    assert!(!minimal.config.save_test_history);
+    assert!(!minimal.api.enable);
+    assert!(minimal.api.redact_logs);
+    assert_eq!(minimal.api.listen, "127.0.0.1:19090".parse().unwrap());
+    assert!(minimal.api.ui.is_none());
+
+    let full = Config::parse(
+        Path::new("dir/cfg.yaml"),
+        &base(
+            r#"
+config:
+  data-dir: ./state
+  mode: global
+  find-process-mode: always
+  enable-persist-runtime-config: true
+  enable-save-test-history: true
+  updates:
+    core: { url: 'https://updates.example.org/core' }
+api:
+  enable: true
+  listen: '127.0.0.1:19090'
+  secret: test-secret
+  ui: ./dashboard
+"#,
+        ),
+    )
+    .unwrap();
+    assert_eq!(full.config.data_dir, Some(PathBuf::from("dir/./state")));
+    assert!(full.api.enable);
+    assert_eq!(full.api.listen, "127.0.0.1:19090".parse().unwrap());
+    assert_eq!(full.api.secret.as_deref(), Some("test-secret"));
+    assert_eq!(full.api.ui, Some(PathBuf::from("dir/./dashboard")));
+    assert_eq!(full.config.mode, Mode::Global);
+    assert_eq!(full.config.find_process_mode, Some(ProcessMode::Always));
+    assert!(full.config.persist_runtime_config);
+    assert!(full.config.save_test_history);
+    assert!(full.config.updates.core.is_some());
+    assert!(!full.config.updates.enable_auto);
+    assert_eq!(full.config.updates.interval, UpdateInterval::DEFAULT);
+    assert_eq!(full.config.updates.core_schedule(), None);
+    assert!(
+        Config::parse(
+            Path::new("cfg.yaml"),
+            &base("config:\n  updates:\n    core: { url: 'https://updates.example.org/core', sha256: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }")
+        )
+        .is_err()
+    );
+
+    let auto_updates = Config::parse(
+        Path::new("cfg.yaml"),
+        &base(
+            r#"
+config:
+  updates:
+    enable-auto: true
+    interval: 12h
+    core:
+      url: 'https://updates.example.org/core'
+      enable-auto: false
+    geoip:
+      url: 'https://updates.example.org/geoip.dat'
+    geosite:
+      url: 'https://updates.example.org/geosite.dat'
+    ui:
+      url: 'https://updates.example.org/ui.zip'
+      interval: 1d12h
+"#,
+        ),
+    )
+    .unwrap();
+    assert!(auto_updates.config.updates.enable_auto);
+    assert_eq!(auto_updates.config.updates.interval.as_secs(), 43_200);
+    assert_eq!(auto_updates.config.updates.core_schedule(), None);
+    assert_eq!(
+        auto_updates.config.updates.geo_schedule(),
+        Some(std::time::Duration::from_secs(43_200))
+    );
+    assert_eq!(
+        auto_updates.config.updates.ui_schedule(),
+        Some(std::time::Duration::from_secs(129_600))
+    );
+
+    let numeric_interval = Config::parse(
+        Path::new("cfg.yaml"),
+        &base("config:\n  updates:\n    enable-auto: true\n    interval: 3600\n    ui: { url: 'https://updates.example.org/ui.zip' }"),
+    )
+    .unwrap();
+    assert_eq!(
+        numeric_interval.config.updates.ui_schedule(),
+        Some(std::time::Duration::from_secs(3600))
+    );
+
+    for bad_updates in [
+        "config:\n  updates:\n    interval: 0",
+        "config:\n  updates:\n    interval: -10",
+        "config:\n  updates:\n    interval: ''",
+        "config:\n  updates:\n    interval: 10ms",
+        "config:\n  updates:\n    interval: 366d",
+        "config:\n  updates:\n    core: { enable-auto: true }",
+    ] {
+        assert!(
+            Config::parse(Path::new("cfg.yaml"), &base(bad_updates)).is_err(),
+            "expected error for: {bad_updates}"
+        );
+    }
+
+    let api_default_listen =
+        Config::parse(Path::new("cfg.yaml"), &base("api: { enable: true }")).unwrap();
+    assert!(api_default_listen.api.enable);
+    assert!(api_default_listen.api.redact_logs);
+    assert_eq!(
+        api_default_listen.api.listen,
+        "127.0.0.1:19090".parse().unwrap()
+    );
+
+    let api_no_redact =
+        Config::parse(Path::new("cfg.yaml"), &base("api: { redact-logs: false }")).unwrap();
+    assert!(!api_no_redact.api.redact_logs);
+
+    let api_disabled_nonloopback =
+        Config::parse(Path::new("cfg.yaml"), &base("api: { listen: '0.0.0.0:19090' }")).unwrap();
+    assert!(!api_disabled_nonloopback.api.enable);
+
+    let api_disabled_explicit = Config::parse(
+        Path::new("cfg.yaml"),
+        &base("api: { enable: false, listen: '0.0.0.0:19090' }"),
+    )
+    .unwrap();
+    assert!(!api_disabled_explicit.api.enable);
+
+    let api_disabled_conflict = Config::parse(
+        Path::new("cfg.yaml"),
+        &base("api: { enable: false, listen: '127.0.0.1:17891' }"),
+    )
+    .unwrap();
+    assert!(!api_disabled_conflict.api.enable);
+
+    assert!(
+        Config::parse(
+            Path::new("cfg.yaml"),
+            &base("api: { enable: true, listen: '0.0.0.0:19090' }"),
+        )
+        .is_err()
+    );
+    assert!(
+        Config::parse(
+            Path::new("cfg.yaml"),
+            &base("api: { enable: true, listen: '127.0.0.1:0' }"),
+        )
+        .is_err()
+    );
+    assert!(
+        Config::parse(
+            Path::new("cfg.yaml"),
+            &base("api: { enable: true, listen: '127.0.0.1:17891' }"),
+        )
+        .is_err()
+    );
+
+    assert!(Config::parse(Path::new("cfg.yaml"), &base("api: { ui: '' }")).is_err());
+
+    for stray in [
+        "data-dir: .",
+        "external-controller: '127.0.0.1:19090'",
+        "secret: s",
+        "ui: ./dashboard",
+        "external-ui: ./dashboard",
+        "listen: '127.0.0.1:19090'",
+        "mode: rule",
+        "find-process-mode: strict",
+        "enable-persist-runtime-config: true",
+        "enable-save-test-history: true",
+        "config:\n  persist-runtime-config: true",
+        "config:\n  save-test-history: true",
+        "updates: {}",
+        "unknown-top-key: 1",
+        "config:\n  external-controller: '127.0.0.1:19090'",
+        "config:\n  secret: s",
+        "config:\n  ui: ./dashboard",
+    ] {
+        assert!(
+            Config::parse(Path::new("cfg.yaml"), &base(stray)).is_err(),
+            "stray/misplaced key must fail: {stray}"
+        );
+    }
+}
+
+#[test]
+fn tcp_and_udp_listeners_can_share_a_port_without_conflicting_within_protocol() {
+    let parse = |yaml: &str| Config::parse(Path::new("cfg.yaml"), yaml);
+
+    assert!(
+        parse(
+            r#"
+inbounds:
+  - { name: vless-in, type: vless, listen: '[::]:54443' }
+  - { name: hy2-in, type: hy2, listen: '[::]:54443' }
+route:
+  - 'MATCH,DIRECT'
+"#
+        )
+        .is_ok()
+    );
+
+    let tcp_conflict = parse(
+        r#"
+inbounds:
+  - { name: vless-in, type: vless, listen: '[::]:54443' }
+  - { name: http-in, type: http, listen: '[::]:54443' }
+route:
+  - 'MATCH,DIRECT'
+"#,
+    )
+    .err()
+    .unwrap();
+    assert!(
+        tcp_conflict
+            .to_string()
+            .contains("conflicting listen address"),
+        "{tcp_conflict:#}"
+    );
+
+    let udp_conflict = parse(
+        r#"
+inbounds:
+  - { name: hy2-a, type: hy2, listen: '[::]:54443' }
+  - { name: hy2-b, type: hy2, listen: '[::]:54443' }
+route:
+  - 'MATCH,DIRECT'
+"#,
+    )
+    .err()
+    .unwrap();
+    assert!(
+        udp_conflict
+            .to_string()
+            .contains("conflicting listen address"),
+        "{udp_conflict:#}"
+    );
+
+    let ss_udp_conflict = parse(
+        r#"
+inbounds:
+  - { name: hy2-in, type: hy2, listen: '[::]:54443' }
+  - { name: ss-in, type: ss2022, listen: '[::]:54443', enable-udp: true }
+route:
+  - 'MATCH,DIRECT'
+"#,
+    )
+    .err()
+    .unwrap();
+    assert!(
+        ss_udp_conflict
+            .to_string()
+            .contains("conflicting listen address"),
+        "{ss_udp_conflict:#}"
+    );
+
+    assert!(
+        parse(
+            r#"
+inbounds:
+  - { name: hy2-in, type: hy2, listen: '[::]:54443' }
+  - { name: ss-in, type: ss2022, listen: '[::]:54443', enable-udp: false }
+route:
+  - 'MATCH,DIRECT'
+"#
+        )
+        .is_ok()
+    );
+
+    assert!(
+        parse(
+            r#"
+api:
+  enable: true
+  listen: '127.0.0.1:19090'
+inbounds:
+  - { name: hy2-in, type: hy2, listen: '127.0.0.1:19090' }
+route:
+  - 'MATCH,DIRECT'
+"#
+        )
+        .is_ok()
+    );
+
+    assert!(
+        parse(
+            r#"
+api:
+  enable: true
+  listen: '127.0.0.1:19090'
+inbounds:
+  - { name: socks-in, type: socks5, listen: '127.0.0.1:19090' }
+route:
+  - 'MATCH,DIRECT'
+"#
+        )
+        .is_err()
+    );
+
+    let min_yaml = "inbounds:\n  - { name: socks-in, type: socks5, listen: '127.0.0.1:1080' }\nroute:\n  - 'MATCH,DIRECT'\n";
+    assert!(Config::parse(Path::new("config.test.yaml.12345.new"), min_yaml).is_ok());
+    assert!(Config::parse(Path::new("config.yml.abc.new"), min_yaml).is_ok());
+    assert!(Config::parse(Path::new("config.txt.123.new"), min_yaml).is_err());
+
+    let v2ray_cfg = Config::parse(
+        Path::new("/etc/calibox/config.yaml"),
+        r#"
+inbounds:
+  - name: ss-in
+    type: ss
+    listen: '127.0.0.1:17895'
+    cipher: aes-128-gcm
+    password: secret
+    transport:
+      type: ws-plug-v2ray
+      config:
+        mode: websocket
+        tls: true
+        certificate: ./certs/site.pem
+        private-key: "-----BEGIN PRIVATE KEY-----\ninline\n-----END PRIVATE KEY-----"
+route:
+  - 'MATCH,DIRECT'
+"#,
+    )
+    .unwrap();
+    let opts = v2ray_cfg.inbounds[0].node.options["transport"]["config"]
+        .as_object()
+        .unwrap();
+    assert_eq!(opts["certificate"], "/etc/calibox/./certs/site.pem");
+    assert!(
+        opts["private-key"]
+            .as_str()
+            .unwrap()
+            .starts_with("-----BEGIN")
+    );
+}
+
+#[test]
+fn yaml_parse_error_reports_human_readable_location_and_unknown_field_name() {
+    let err = Config::parse(
+        Path::new("cfg.yaml"),
+        "inbounds:\n  - { name: local, type: socks5, listen: '127.0.0.1:17891' }\nroute:\n  - 'MATCH,DIRECT'\nconfig:\n  bogus-field: true\n",
+    )
+    .err()
+    .unwrap();
+    let msg = err.to_string();
+    assert!(msg.contains("invalid YAML configuration at line "), "{msg}");
+    assert!(msg.contains(", column "), "{msg}");
+    assert!(!msg.contains("Some(("), "{msg}");
+    assert!(msg.contains("bogus-field"), "{msg}");
+}
+
+#[test]
+fn parentless_config_path_and_empty_paths_are_handled_safely() {
+    let cfg = Config::parse(
+        Path::new("config.yaml"),
+        r#"
+config:
+  data-dir: ""
+inbounds:
+  - name: https-in
+    type: https
+    listen: '127.0.0.1:17892'
+    tls:
+      cert: ""
+      key: ""
+  - name: ss-in
+    type: ss
+    listen: '127.0.0.1:17895'
+    cipher: aes-128-gcm
+    password: secret
+    transport:
+      type: ws-plug-v2ray
+      config:
+        mode: websocket
+        tls: true
+        certificate: ""
+        private-key: ""
+route:
+  - 'MATCH,DIRECT'
+"#,
+    )
+    .unwrap();
+    assert_eq!(cfg.config.data_dir, Some(PathBuf::from(".")));
+    let tls = cfg.inbounds[0].node.options["tls"].as_object().unwrap();
+    assert_eq!(tls["cert"], "");
+    assert_eq!(tls["key"], "");
+    let plugin_opts = cfg.inbounds[1].node.options["transport"]["config"]
+        .as_object()
+        .unwrap();
+    assert_eq!(plugin_opts["certificate"], "");
+    assert_eq!(plugin_opts["private-key"], "");
+}
+
+#[test]
+fn wildcard_collisions_hy2_hop_ports_and_sip003_string_paths() {
+    let parse = |yaml: &str| Config::parse(Path::new("/etc/calibox/cfg.yaml"), yaml);
+
+    // Wildcard 0.0.0.0 vs specific 127.0.0.1 on same protocol conflicts
+    assert!(
+        parse(
+            r#"
+inbounds:
+  - { name: a, type: socks5, listen: '0.0.0.0:17891' }
+  - { name: b, type: http, listen: '127.0.0.1:17891' }
+route: ['MATCH,DIRECT']
+"#
+        )
+        .is_err()
+    );
+    // Dual-stack wildcard [::] vs 127.0.0.1 on same protocol conflicts
+    assert!(
+        parse(
+            r#"
+inbounds:
+  - { name: a, type: socks5, listen: '[::]:17891' }
+  - { name: b, type: http, listen: '127.0.0.1:17891' }
+route: ['MATCH,DIRECT']
+"#
+        )
+        .is_err()
+    );
+    // HY2 hop-ports colliding with another UDP listener conflicts
+    assert!(
+        parse(
+            r#"
+inbounds:
+  - { name: hy2-in, type: hy2, listen: '0.0.0.0:54443', hop-ports: '20000-20010,54443' }
+  - { name: ss-in, type: ss2022, listen: '127.0.0.1:20005', enable-udp: true }
+route: ['MATCH,DIRECT']
+"#
+        )
+        .is_err()
+    );
+    // HY2 hop-ports including its own listen port does not self-conflict
+    assert!(
+        parse(
+            r#"
+inbounds:
+  - { name: hy2-in, type: hy2, listen: '0.0.0.0:54443', hop-ports: '20000-20010,54443' }
+route: ['MATCH,DIRECT']
+"#
+        )
+        .is_ok()
+    );
+    // String-form SIP003 config under ws-plug-v2ray resolves relative cert/key paths
+    let sip_cfg = parse(
+        r#"
+inbounds:
+  - name: ss-in
+    type: ss
+    listen: '127.0.0.1:17895'
+    cipher: aes-128-gcm
+    password: secret
+    transport:
+      type: ws-plug-v2ray
+      config: 'server;tls;cert=./certs/a.pem;key=./certs/a.key;host=example.com'
+route: ['MATCH,DIRECT']
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        sip_cfg.inbounds[0].node.options["transport"]["config"],
+        "server;tls;cert=/etc/calibox/./certs/a.pem;key=/etc/calibox/./certs/a.key;host=example.com"
+    );
+    // ProcessMode::Off and LogLevel
+    let core_cfg = parse(
+        r#"
+config:
+  find-process-mode: off
+  log-level: warn
+inbounds:
+  - { name: local, type: socks5, listen: '127.0.0.1:17891' }
+route: ['MATCH,DIRECT']
+"#,
+    )
+    .unwrap();
+    assert_eq!(core_cfg.config.find_process_mode, Some(ProcessMode::Off));
+    assert_eq!(core_cfg.config.log_level, LogLevel::Warning);
+}
+
+#[test]
+fn adtp_inbounds_reserve_carrier_ports_and_resolve_ebpf_object() {
+    let parse = |yaml: &str| Config::parse(Path::new("/etc/calibox/cfg.yaml"), yaml);
+
+    // VLESS over adtp-udp shares port with TCP VLESS (UDP vs TCP);
+    // adtp-ftcp-mimic resolves custom ebpf-object paths while preserving 'built-in'.
+    let ok = parse(
+        r#"
+inbounds:
+  - { name: vless-tcp, type: vless, listen: '[::]:54443' }
+  - name: vless-adtp-udp
+    type: vless
+    listen: '[::]:54443'
+    transport:
+      type: adtp-udp
+  - name: vless-mimic-custom
+    type: vless
+    listen: '[::]:54447'
+    transport:
+      type: adtp-ftcp-mimic
+      config:
+        ebpf-object: ./bpf/adtp_mimic.o
+  - name: vless-mimic-builtin
+    type: vless
+    listen: '[::]:54448'
+    transport:
+      type: adtp-ftcp-mimic
+      config:
+        ebpf-object: built-in
+route: ['MATCH,DIRECT']
+"#,
+    )
+    .unwrap();
+    assert!(!ok.inbounds[0].node.uses_adtp_transport());
+    assert!(ok.inbounds[1].node.uses_adtp_transport());
+    assert_eq!(
+        ok.inbounds[2].node.options["transport"]["config"]["ebpf-object"],
+        "/etc/calibox/./bpf/adtp_mimic.o"
+    );
+    assert_eq!(
+        ok.inbounds[3].node.options["transport"]["config"]["ebpf-object"],
+        "built-in"
+    );
+
+    // SS2022 over adtp-udp shares port with TCP HTTP; adtp-ftcp-tun shares port with UDP HY2
+    assert!(
+        parse(
+            r#"
+inbounds:
+  - { name: http-in, type: http, listen: '127.0.0.1:54444' }
+  - name: ss-adtp
+    type: ss2022
+    listen: '127.0.0.1:54444'
+    transport: { type: adtp-udp }
+  - { name: hy2-in, type: hy2, listen: '127.0.0.1:54449' }
+  - name: ss-ftcp-tun
+    type: ss2022
+    listen: '127.0.0.1:54449'
+    transport: { type: adtp-ftcp-tun }
+route: ['MATCH,DIRECT']
+"#
+        )
+        .is_ok()
+    );
+
+    // VLESS over adtp-udp conflicts with HY2 on the same UDP port
+    assert!(
+        parse(
+            r#"
+inbounds:
+  - { name: hy2-in, type: hy2, listen: '127.0.0.1:54445' }
+  - name: vless-adtp
+    type: vless
+    listen: '127.0.0.1:54445'
+    transport: { type: adtp-udp }
+route: ['MATCH,DIRECT']
+"#
+        )
+        .is_err()
+    );
+
+    // SS over adtp-udp conflicts with VLESS over adtp-udp on the same UDP port
+    assert!(
+        parse(
+            r#"
+inbounds:
+  - name: ss-adtp
+    type: ss
+    listen: '127.0.0.1:54446'
+    transport: { type: adtp-udp }
+  - name: vless-adtp
+    type: vless
+    listen: '127.0.0.1:54446'
+    transport: { type: adtp-udp }
+route: ['MATCH,DIRECT']
+"#
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn inbound_and_outbound_interface_and_bind_address_validation() {
+    let parse = |yaml: &str| Config::parse(Path::new("/etc/calibox/cfg.yaml"), yaml);
+
+    // Distinct interface-name allows binding the same wildcard port on separate NICs
+    let multi_nic = parse(
+        r#"
+inbounds:
+  - { name: lan-a, type: mixed, listen: '0.0.0.0:17890', interface-name: eth0 }
+  - { name: lan-b, type: mixed, listen: '0.0.0.0:17890', interface-name: wg0 }
+outbounds:
+  - { name: wan-v4, type: direct, interface-name: eth1, bind-address: '198.51.100.2' }
+  - { name: wan-dual, type: socks5, server: 198.51.100.9, port: 1080, interface-name: ppp0, bind-address: ['198.51.100.3', '2001:db8::3'] }
+route: ['MATCH,wan-v4']
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        multi_nic.inbounds[0].node.interface_name.as_deref(),
+        Some("eth0")
+    );
+    assert_eq!(
+        multi_nic.inbounds[1].node.interface_name.as_deref(),
+        Some("wg0")
+    );
+    assert_eq!(
+        multi_nic.outbounds[0].interface_name.as_deref(),
+        Some("eth1")
+    );
+    assert_eq!(
+        multi_nic.outbounds[0].bind_address,
+        Some(BindAddresses {
+            ipv4: Some("198.51.100.2".parse().unwrap()),
+            ipv6: None,
+        })
+    );
+    assert_eq!(
+        multi_nic.outbounds[1].bind_address,
+        Some(BindAddresses {
+            ipv4: Some("198.51.100.3".parse().unwrap()),
+            ipv6: Some("2001:db8::3".parse().unwrap()),
+        })
+    );
+
+    // Same interface-name on the same wildcard port still conflicts
+    assert!(
+        parse(
+            r#"
+inbounds:
+  - { name: lan-a, type: mixed, listen: '0.0.0.0:17890', interface-name: eth0 }
+  - { name: lan-b, type: http, listen: '0.0.0.0:17890', interface-name: eth0 }
+route: ['MATCH,DIRECT']
+"#
+        )
+        .is_err()
+    );
+
+    // Unbound wildcard conflicts with interface-bound wildcard on the same port
+    assert!(
+        parse(
+            r#"
+inbounds:
+  - { name: all, type: mixed, listen: '0.0.0.0:17890' }
+  - { name: lan, type: http, listen: '0.0.0.0:17890', interface-name: eth0 }
+route: ['MATCH,DIRECT']
+"#
+        )
+        .is_err()
+    );
+
+    // bind-address on inbound is rejected
+    assert!(
+        parse(
+            r#"
+inbounds:
+  - { name: bad-in, type: socks5, listen: '0.0.0.0:17890', bind-address: '127.0.0.1' }
+route: ['MATCH,DIRECT']
+"#
+        )
+        .is_err()
+    );
+
+    // interface-name / bind-address on reject outbound is rejected
+    assert!(
+        parse(
+            r#"
+inbounds:
+  - { name: in0, type: socks5, listen: '127.0.0.1:17890' }
+outbounds:
+  - { name: bad-rej, type: reject, interface-name: eth0 }
+route: ['MATCH,DIRECT']
+"#
+        )
+        .is_err()
+    );
+
+    // Invalid bind-address variants: unspecified, duplicate family, empty list, mapped IPv6, oversized interface name
+    for bad in [
+        "bind-address: '0.0.0.0'",
+        "bind-address: '::'",
+        "bind-address: ['192.0.2.1', '192.0.2.2']",
+        "bind-address: []",
+        "bind-address: '::ffff:192.0.2.1'",
+        "interface-name: '0123456789abcdef'",
+        "interface-name: ''",
+        "routing-mark: 0",
+    ] {
+        assert!(
+            parse(&format!(
+                "inbounds:\n  - {{ name: in0, type: socks5, listen: '127.0.0.1:17890' }}\noutbounds:\n  - {{ name: d, type: direct, {bad} }}\nroute: ['MATCH,d']\n"
+            ))
+            .is_err(),
+            "expected error for {bad}"
+        );
+    }
+
+    // Valid outbound routing-mark parses; inbound and reject outbound routing-mark are rejected.
+    let ok_mark = parse(
+        r#"
+inbounds:
+  - { name: in0, type: socks5, listen: '127.0.0.1:17890' }
+outbounds:
+  - { name: cap, type: direct, interface-name: card4g, routing-mark: 17217 }
+route: ['MATCH,cap']
+"#,
+    )
+    .unwrap();
+    assert_eq!(ok_mark.outbounds[0].routing_mark, Some(17217));
+
+    assert!(
+        parse(
+            r#"
+inbounds:
+  - { name: in0, type: socks5, listen: '127.0.0.1:17890', routing-mark: 17217 }
+route: ['MATCH,DIRECT']
+"#
+        )
+        .is_err()
+    );
+    assert!(
+        parse(
+            r#"
+inbounds:
+  - { name: in0, type: socks5, listen: '127.0.0.1:17890' }
+outbounds:
+  - { name: bad-rej, type: reject, routing-mark: 17217 }
+route: ['MATCH,DIRECT']
+"#
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn adtp_ftcp_tun_conflicts_with_proxy_tun_are_rejected() {
+    let parse = |yaml: &str| Config::parse(Path::new("/etc/calibox/cfg.yaml"), yaml);
+    let base_tun = |tun_addrs: &str, inbounds_extra: &str, outbounds_extra: &str| {
+        format!(
+            r#"
+proxy:
+  tun:
+    inbound: local
+    device: calibox0
+    addresses: [{tun_addrs}]
+inbounds:
+  - {{ name: local, type: socks5, listen: '127.0.0.1:17890' }}
+{inbounds_extra}
+outbounds:
+{outbounds_extra}
+route: ['MATCH,DIRECT']
+"#
+        )
+    };
+
+    // Inbound tun-name matches proxy.tun.device.
+    let err = parse(&base_tun(
+        "'172.19.0.1/32'",
+        r#"
+  - name: adtp-in
+    type: vless
+    listen: '0.0.0.0:8443'
+    transport:
+      type: adtp-ftcp-tun
+      config:
+        tun-name: calibox0
+"#,
+        "",
+    ))
+    .err()
+    .expect("expected inbound tun-name conflict");
+    assert!(format!("{err:#}").contains("tun-name"));
+
+    // Outbound tun-name matches proxy.tun.device.
+    let err = parse(&base_tun(
+        "'172.19.0.1/32'",
+        "",
+        r#"
+  - name: adtp-out
+    type: vless
+    server: 198.51.100.1
+    port: 443
+    transport:
+      type: adtp-ftcp-tun
+      config:
+        tun-name: calibox0
+"#,
+    ))
+    .err()
+    .expect("expected outbound tun-name conflict");
+    assert!(format!("{err:#}").contains("tun-name"));
+
+    // Inbound tun-ip overlaps proxy.tun address (172.19.0.1/30 vs 172.19.0.1/32).
+    let err = parse(&base_tun(
+        "'172.19.0.1/32'",
+        r#"
+  - name: adtp-in
+    type: ss2022
+    listen: '0.0.0.0:8444'
+    transport:
+      type: adtp-ftcp-tun
+      config:
+        tun-ip: '172.19.0.1/30'
+"#,
+        "",
+    ))
+    .err()
+    .expect("expected inbound tun-ip overlap");
+    assert!(format!("{err:#}").contains("tun-ip"));
+
+    // Outbound tun-ip overlaps proxy.tun address (100.127.40.1/30 vs 100.127.40.2/30).
+    let err = parse(&base_tun(
+        "'100.127.40.2/30'",
+        "",
+        r#"
+  - name: adtp-out
+    type: ss2022
+    server: 198.51.100.2
+    port: 443
+    transport:
+      type: adtp-ftcp-tun
+      config:
+        tun-ip: '100.127.40.1/30'
+"#,
+    ))
+    .err()
+    .expect("expected outbound tun-ip overlap");
+    assert!(format!("{err:#}").contains("tun-ip"));
+
+    // Non-conflicting names and CIDRs pass validation.
+    assert!(
+        parse(&base_tun(
+            "'172.19.0.1/32'",
+            r#"
+  - name: adtp-in
+    type: vless
+    listen: '0.0.0.0:8443'
+    transport:
+      type: adtp-ftcp-tun
+      config:
+        tun-name: adtps8443
+        tun-ip: '100.127.50.1/30'
+"#,
+            r#"
+  - name: adtp-out
+    type: vless
+    server: 198.51.100.1
+    port: 443
+    transport:
+      type: adtp-ftcp-tun
+      config:
+        tun-name: adtpc1
+        tun-ip: '100.127.51.1/30'
+"#,
+        ))
+        .is_ok()
+    );
+}
+
+// ---- H1 regression tests ----
+
+fn node_from_json(value: serde_json::Value) -> Node {
+    serde_json::from_value(value).expect("valid test node")
+}
+
+#[test]
+fn h1_node_server_port_and_host_if_missing() {
+    let mut node = node_from_json(json!({
+        "name": "adtp-only-addr",
+        "type": "vless",
+        "transport": {
+            "type": "adtp-ftcp-mimic",
+            "config": { "server-addr": "198.51.100.10:443" }
+        }
+    }));
+
+    // Unconditionally inserts port even when previously absent.
+    assert_eq!(node.server_port(), None);
+    assert!(node.set_server_port(8443));
+    assert_eq!(node.server_port(), Some(8443));
+    assert!(node.set_server_port(9443));
+    assert_eq!(node.server_port(), Some(9443));
+
+    // Inserts host when missing, rejects empty host, does not overwrite existing host.
+    assert!(!node.set_server_host_if_missing("   "));
+    assert!(node.set_server_host_if_missing("198.51.100.10"));
+    assert_eq!(
+        node.option("server").and_then(|v| v.as_str()),
+        Some("198.51.100.10")
+    );
+    assert!(!node.set_server_host_if_missing("203.0.113.1"));
+    assert_eq!(
+        node.option("server").and_then(|v| v.as_str()),
+        Some("198.51.100.10")
+    );
+
+    // Replaces empty/null server field when missing.
+    let mut empty_host = node_from_json(json!({
+        "name": "empty-host",
+        "type": "vless",
+        "server": "  "
+    }));
+    assert!(empty_host.set_server_host_if_missing("example.com"));
+    assert_eq!(
+        empty_host.option("server").and_then(|v| v.as_str()),
+        Some("example.com")
+    );
+}
+
+#[test]
+fn h1_node_outer_tls_reality_and_protocol_encryption() {
+    // ADTP transport.config.tls / reality MUST NOT count as outer TLS/REALITY because
+    // set_transport_tcp() drops transport.config.
+    let adtp_with_inner_tls = node_from_json(json!({
+        "name": "vless-adtp-inner-tls",
+        "type": "vless",
+        "transport": {
+            "type": "adtp-ftcp-mimic",
+            "config": { "tls": { "server-name": "example.com" }, "reality": true }
+        }
+    }));
+    assert!(!adtp_with_inner_tls.has_outer_tls_or_reality());
+    assert!(!adtp_with_inner_tls.has_transport_or_protocol_encryption());
+
+    // Non-ADTP transports count TLS/REALITY properly.
+    for val in [
+        json!({"name": "a", "type": "vless", "transport": {"type": "tls"}}),
+        json!({"name": "b", "type": "vless", "transport": {"type": "wss"}}),
+        json!({"name": "c", "type": "vless", "transport": {"type": "reality-vision"}}),
+        json!({"name": "d", "type": "vless", "transport": {"type": "dirtls-reality-vision"}}),
+        json!({"name": "e", "type": "vless", "transport": {"type": "xhttp", "config": {"tls": {"server-name": "a.test"}}}}),
+        json!({"name": "f", "type": "vless", "tls": true, "transport": {"type": "adtp-ftcp-mimic"}}),
+        json!({"name": "g", "type": "vless", "security": {"type": "reality"}}),
+    ] {
+        let n = node_from_json(val);
+        assert!(n.has_outer_tls_or_reality(), "expected outer TLS/REALITY for {}", n.name);
+        assert!(n.has_transport_or_protocol_encryption(), "expected encryption for {}", n.name);
+    }
+
+    // Explicitly disabled TLS object does not count.
+    let disabled_tls = node_from_json(json!({
+        "name": "disabled-tls",
+        "type": "vless",
+        "tls": { "enable": false },
+        "transport": { "type": "tcp" }
+    }));
+    assert!(!disabled_tls.has_outer_tls_or_reality());
+    assert!(!disabled_tls.has_transport_or_protocol_encryption());
+
+    // VLESS encryption field.
+    let vless_enc = node_from_json(json!({
+        "name": "vless-enc",
+        "type": "vless",
+        "encryption": "mlkem768x25519plus.native.0rtt.key",
+        "transport": { "type": "adtp-ftcp-tun" }
+    }));
+    assert!(!vless_enc.has_outer_tls_or_reality());
+    assert!(vless_enc.has_transport_or_protocol_encryption());
+
+    let vless_none = node_from_json(json!({
+        "name": "vless-none",
+        "type": "vless",
+        "encryption": "none",
+        "transport": { "type": "tcp" }
+    }));
+    assert!(!vless_none.has_transport_or_protocol_encryption());
+
+    // SS / Shadowsocks / SS2022 ciphers.
+    for (kind, cipher, expected) in [
+        ("ss", "aes-128-gcm", true),
+        ("shadowsocks", "chacha20-ietf-poly1305", true),
+        ("ss2022", "2022-blake3-aes-256-gcm", true),
+        ("ss", "none", false),
+        ("shadowsocks", "plain", false),
+        ("ss2022", "2022-blake3-none", false),
+        ("ss", "", false),
+    ] {
+        let n = node_from_json(json!({
+            "name": format!("{kind}-{cipher}"),
+            "type": kind,
+            "cipher": cipher,
+            "transport": { "type": "adtp-ftcp-mimic" }
+        }));
+        assert_eq!(
+            n.has_transport_or_protocol_encryption(),
+            expected,
+            "kind={kind} cipher={cipher}"
+        );
+    }
+
+    // Inherently encrypted protocols.
+    for kind in ["trojan", "anytls", "hy2", "hysteria2"] {
+        let n = node_from_json(json!({"name": kind, "type": kind}));
+        assert!(n.has_transport_or_protocol_encryption(), "kind={kind}");
+    }
+
+    // VMess: reject none without TLS, allow auto/aes-128-gcm or none+TLS.
+    assert!(
+        !node_from_json(json!({"name": "vmess-none", "type": "vmess", "cipher": "none"}))
+            .has_transport_or_protocol_encryption()
+    );
+    assert!(
+        node_from_json(json!({"name": "vmess-none-tls", "type": "vmess", "cipher": "none", "tls": true}))
+            .has_transport_or_protocol_encryption()
+    );
+    assert!(
+        node_from_json(json!({"name": "vmess-auto", "type": "vmess", "cipher": "auto"}))
+            .has_transport_or_protocol_encryption()
+    );
+    assert!(
+        node_from_json(json!({"name": "vmess-default", "type": "vmess"}))
+            .has_transport_or_protocol_encryption()
+    );
+
+    // Unknown protocol: only encrypted if outer TLS/REALITY.
+    assert!(
+        !node_from_json(json!({"name": "custom-plain", "type": "custom-proto"}))
+            .has_transport_or_protocol_encryption()
+    );
+    assert!(
+        node_from_json(json!({"name": "custom-tls", "type": "custom-proto", "tls": true}))
+            .has_transport_or_protocol_encryption()
+    );
+}
+
+#[test]
+fn h1_node_tcp_congestion_helpers() {
+    // Top-level string forms.
+    let mut top_bbr = node_from_json(json!({
+        "name": "top-bbr",
+        "type": "vless",
+        "tcp-congestion": "bbr"
+    }));
+    assert!(top_bbr.has_tcp_congestion());
+    assert!(top_bbr.tcp_congestion_requires_ebpf());
+    assert!(top_bbr.clear_tcp_congestion());
+    assert!(!top_bbr.has_tcp_congestion());
+    assert!(!top_bbr.tcp_congestion_requires_ebpf());
+    assert!(!top_bbr.clear_tcp_congestion());
+
+    let top_cubic = node_from_json(json!({
+        "name": "top-cubic",
+        "type": "vless",
+        "tcp-congestion": "cubic"
+    }));
+    assert!(top_cubic.has_tcp_congestion());
+    assert!(!top_cubic.tcp_congestion_requires_ebpf());
+
+    let top_system = node_from_json(json!({
+        "name": "top-sys",
+        "type": "vless",
+        "tcp-congestion": "system"
+    }));
+    assert!(!top_system.has_tcp_congestion());
+    assert!(!top_system.tcp_congestion_requires_ebpf());
+
+    // transport.config.tcp-congestion object forms matching crates/dirtls/src/config.rs.
+    let mut dirtls_brutal = node_from_json(json!({
+        "name": "dirtls-brutal",
+        "type": "vless",
+        "transport": {
+            "type": "dirtls-reality-vision",
+            "config": {
+                "tcp-congestion": {
+                    "algorithm": "brutal",
+                    "brutal-rate": "100 Mbps"
+                }
+            }
+        }
+    }));
+    assert!(dirtls_brutal.has_tcp_congestion());
+    assert!(dirtls_brutal.tcp_congestion_requires_ebpf());
+    assert!(dirtls_brutal.clear_tcp_congestion());
+    assert!(!dirtls_brutal.has_tcp_congestion());
+    assert!(!dirtls_brutal.tcp_congestion_requires_ebpf());
+    assert_eq!(
+        dirtls_brutal.options["transport"]["config"]["tcp-congestion"],
+        json!({ "algorithm": "system" })
+    );
+    assert!(!dirtls_brutal.clear_tcp_congestion());
+
+    // prefer: kernel does not require eBPF.
+    let mut reality_kernel = node_from_json(json!({
+        "name": "reality-kernel",
+        "type": "vless",
+        "transport": {
+            "type": "reality-vision",
+            "config": {
+                "tcp-congestion": {
+                    "algorithm": "bbr",
+                    "prefer": "kernel"
+                }
+            }
+        }
+    }));
+    assert!(reality_kernel.has_tcp_congestion());
+    assert!(!reality_kernel.tcp_congestion_requires_ebpf());
+    assert!(reality_kernel.clear_tcp_congestion());
+    assert!(!reality_kernel.has_tcp_congestion());
+    assert!(reality_kernel.options["transport"]["config"]
+        .get("tcp-congestion")
+        .is_none());
+
+    // Omitted algorithm in object form defaults to BBR + eBPF.
+    let default_obj = node_from_json(json!({
+        "name": "default-obj",
+        "type": "vless",
+        "transport": {
+            "type": "reality-vision",
+            "config": {
+                "tcp-congestion": { "bbr-profile": "aggressive" }
+            }
+        }
+    }));
+    assert!(default_obj.has_tcp_congestion());
+    assert!(default_obj.tcp_congestion_requires_ebpf());
+
+    // Explicit algorithm: system is inactive.
+    let system_obj = node_from_json(json!({
+        "name": "system-obj",
+        "type": "vless",
+        "transport": {
+            "type": "dirtls-reality-vision",
+            "config": {
+                "tcp-congestion": { "algorithm": "system" }
+            }
+        }
+    }));
+    assert!(!system_obj.has_tcp_congestion());
+    assert!(!system_obj.tcp_congestion_requires_ebpf());
+}
+
+// ---- H10 regression tests ----
+
+#[test]
+fn h10_adtp_ftcp_tun_pairwise_conflicts_without_proxy_tun_malformed_and_ipv4_mapped() {
+    let parse = |yaml: &str| Config::parse(Path::new("/etc/calibox/cfg.yaml"), yaml);
+
+    // Pairwise duplicate tun-name across inbound and outbound WITHOUT proxy.tun.
+    let err = parse(
+        r#"
+inbounds:
+  - name: adtp-in
+    type: vless
+    listen: '0.0.0.0:8443'
+    transport:
+      type: adtp-ftcp-tun
+      config:
+        tun-name: adtp-dup
+outbounds:
+  - name: adtp-out
+    type: ss2022
+    server: 198.51.100.1
+    port: 443
+    transport:
+      type: adtp-ftcp-tun
+      config:
+        tun-name: adtp-dup
+route: ['MATCH,DIRECT']
+"#,
+    )
+    .err()
+    .expect("expected pairwise duplicate tun-name error without proxy.tun");
+    assert!(format!("{err:#}").contains("tun-name"), "{err:#}");
+
+    // Pairwise overlapping tun-ip across two outbounds WITHOUT proxy.tun.
+    let err = parse(
+        r#"
+inbounds:
+  - { name: local, type: socks5, listen: '127.0.0.1:17890' }
+outbounds:
+  - name: adtp-a
+    type: vless
+    server: 198.51.100.1
+    port: 443
+    transport:
+      type: adtp-ftcp-tun
+      config:
+        tun-ip: '100.127.60.1/30'
+  - name: adtp-b
+    type: vless
+    server: 198.51.100.2
+    port: 443
+    transport:
+      type: adtp-ftcp-tun
+      config:
+        tun-ip: '100.127.60.2/30'
+route: ['MATCH,DIRECT']
+"#,
+    )
+    .err()
+    .expect("expected pairwise overlapping tun-ip error without proxy.tun");
+    assert!(format!("{err:#}").contains("overlaps"), "{err:#}");
+
+    // Malformed string tun-ip must be rejected (not silently ignored).
+    let err = parse(
+        r#"
+inbounds:
+  - name: adtp-in
+    type: vless
+    listen: '0.0.0.0:8443'
+    transport:
+      type: adtp-ftcp-tun
+      config:
+        tun-ip: 'not-a-cidr'
+route: ['MATCH,DIRECT']
+"#,
+    )
+    .err()
+    .expect("expected malformed tun-ip to fail");
+    assert!(format!("{err:#}").contains("tun-ip"), "{err:#}");
+
+    // Non-string tun-ip must be rejected (not silently ignored).
+    let err = parse(
+        r#"
+inbounds:
+  - name: adtp-in
+    type: vless
+    listen: '0.0.0.0:8443'
+    transport:
+      type: adtp-ftcp-tun
+      config:
+        tun-ip: 12345
+route: ['MATCH,DIRECT']
+"#,
+    )
+    .err()
+    .expect("expected non-string tun-ip to fail");
+    assert!(format!("{err:#}").contains("tun-ip"), "{err:#}");
+
+    // IPv4-mapped IPv6 CIDR (::ffff:a.b.c.d/126) overlaps IPv4 CIDR (a.b.c.d/30).
+    let err = parse(
+        r#"
+inbounds:
+  - name: adtp-in
+    type: vless
+    listen: '0.0.0.0:8443'
+    transport:
+      type: adtp-ftcp-tun
+      config:
+        tun-ip: '100.127.70.1/30'
+outbounds:
+  - name: adtp-out
+    type: vless
+    server: 198.51.100.1
+    port: 443
+    transport:
+      type: adtp-ftcp-tun
+      config:
+        tun-ip: '::ffff:100.127.70.2/126'
+route: ['MATCH,DIRECT']
+"#,
+    )
+    .err()
+    .expect("expected IPv4-mapped IPv6 overlap to fail");
+    assert!(format!("{err:#}").contains("overlaps"), "{err:#}");
+
+    // Non-overlapping IPv4-mapped IPv6 CIDR passes.
+    assert!(
+        parse(
+            r#"
+inbounds:
+  - name: adtp-in
+    type: vless
+    listen: '0.0.0.0:8443'
+    transport:
+      type: adtp-ftcp-tun
+      config:
+        tun-ip: '100.127.70.1/30'
+outbounds:
+  - name: adtp-out
+    type: vless
+    server: 198.51.100.1
+    port: 443
+    transport:
+      type: adtp-ftcp-tun
+      config:
+        tun-ip: '::ffff:100.127.71.1/126'
+route: ['MATCH,DIRECT']
+"#
+        )
+        .is_ok()
+    );
+}
+
+// ---- H11 regression tests ----
+
+#[test]
+fn h11_adtp_node_perf_inheritance_and_validation() {
+    let parse = |yaml: &str| Config::parse(Path::new("/etc/calibox/cfg.yaml"), yaml);
+
+    // Global max-throughput (stream_window = 4 MiB) + small node conn-window (512 KiB) fails.
+    let err = parse(
+        r#"
+perf:
+  profile: max-throughput
+inbounds:
+  - { name: local, type: socks5, listen: '127.0.0.1:17890' }
+outbounds:
+  - name: adtp-out
+    type: vless
+    server: 198.51.100.1
+    port: 443
+    transport:
+      type: adtp-udp
+      config:
+        perf:
+          conn-window: 524288
+route: ['MATCH,DIRECT']
+"#,
+    )
+    .err()
+    .expect("expected inherited stream_window > conn_window error");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("adtp-out"), "{msg}");
+    assert!(msg.contains("stream-window"), "{msg}");
+
+    // Global low-mem (conn_window = 1 MiB) + large node stream-window (2 MiB) fails.
+    let err = parse(
+        r#"
+perf:
+  profile: low-mem
+inbounds:
+  - name: adtp-in
+    type: ss2022
+    listen: '0.0.0.0:8443'
+    transport:
+      type: adtp-ftcp-mimic
+      config:
+        perf:
+          stream-window: 2097152
+route: ['MATCH,DIRECT']
+"#,
+    )
+    .err()
+    .expect("expected stream_window > inherited conn_window error");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("adtp-in"), "{msg}");
+    assert!(msg.contains("stream-window"), "{msg}");
+
+    // Non-object perf (string, number, bool, array) must be rejected naming the node.
+    for bad_perf in ["'max-throughput'", "123", "true", "[1, 2]"] {
+        let err = parse(&format!(
+            r#"
+inbounds:
+  - name: bad-adtp-node
+    type: vless
+    listen: '0.0.0.0:8443'
+    transport:
+      type: adtp-ftcp-tun
+      config:
+        perf: {bad_perf}
+route: ['MATCH,DIRECT']
+"#
+        ))
+        .err()
+        .unwrap_or_else(|| panic!("expected error for non-object perf: {bad_perf}"));
+        let msg = format!("{err:#}");
+        assert!(msg.contains("bad-adtp-node"), "{msg}");
+    }
+
+    // Zero slab-pool-bytes must be rejected.
+    let err = parse(
+        r#"
+inbounds:
+  - name: zero-slab
+    type: vless
+    listen: '0.0.0.0:8443'
+    transport:
+      type: adtp-udp
+      config:
+        perf:
+          slab-pool-bytes: 0
+route: ['MATCH,DIRECT']
+"#,
+    )
+    .err()
+    .expect("expected zero slab-pool-bytes error");
+    assert!(format!("{err:#}").contains("slab-pool-bytes"), "{err:#}");
+
+    // Unknown field, wrong type, invalid profile, and boundary violations must be rejected.
+    for bad_obj in [
+        "unknown-field: 1",
+        "profile: 42",
+        "profile: turbo",
+        "conn-window: 65535",
+        "stream-window: 16383",
+        "fec-max-window: 0",
+        "fec-max-window: 65",
+        "replay-window-packets: 63",
+    ] {
+        assert!(
+            parse(&format!(
+                r#"
+inbounds:
+  - name: bad-obj
+    type: vless
+    listen: '0.0.0.0:8443'
+    transport:
+      type: adtp-udp
+      config:
+        perf:
+          {bad_obj}
+route: ['MATCH,DIRECT']
+"#
+            ))
+            .is_err(),
+            "expected error for perf object: {bad_obj}"
+        );
+    }
+
+    // Valid node profiles (low-memory, low-mem, balanced, max-throughput) and null perf pass.
+    for ok_perf in [
+        "perf: null",
+        "perf: { profile: low-memory }",
+        "perf: { profile: low-mem, conn-window: 524288 }",
+        "perf: { profile: balanced, gf256-fec: simd, checksum: scalar }",
+        "perf: { profile: max-throughput, fec-max-window: 64, replay-window-packets: 64 }",
+    ] {
+        assert!(
+            parse(&format!(
+                r#"
+perf:
+  profile: max-throughput
+inbounds:
+  - name: ok-adtp
+    type: vless
+    listen: '0.0.0.0:8443'
+    transport:
+      type: adtp-udp
+      config:
+        {ok_perf}
+route: ['MATCH,DIRECT']
+"#
+            ))
+            .is_ok(),
+            "expected valid perf config to pass: {ok_perf}"
+        );
+    }
+}

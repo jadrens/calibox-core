@@ -27,6 +27,11 @@ use crate::error::{AdtpError, Result};
 
 #[cfg(target_os = "linux")]
 use super::tun_nft::{TunNatMode, TunNftGuard};
+#[cfg(target_os = "linux")]
+use super::tun_route::{
+    GlobalSysctlGuard, TunSubnetGuard, allocate_point_to_point_v4_subnet, default_nft_table_name,
+    default_tun_name, effective_routing_mark, probe_snat_fallback_ip, write_sysctl_checked,
+};
 use super::{CarrierFuture, PacketCarrier};
 
 /// Handshake Window Scale shift (default 9 => 65535 * 512 ≈ 32 MiB).
@@ -377,192 +382,6 @@ fn unpack_length_framed_packets(
     }
 }
 
-#[cfg(target_os = "linux")]
-fn allocate_point_to_point_v4_subnet(seed: u16) -> (Ipv4Addr, Ipv4Addr, u8) {
-    // Pick a /30 inside 100.127.0.0/16 (RFC 6598 CGNAT upper block, disjoint from Fake-IP
-    // 198.18.0.0/15 & 28.0.0.0/8 and LAN 10/8, 172.16/12, 192.168/16) that does not overlap
-    // any active route in `/proc/net/route` or any assigned IPv4 interface prefix (including
-    // `IFA_F_NOPREFIXROUTE` interfaces such as the primary TUN device).
-    let routes = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
-    let mut used_prefixes: Vec<(u32, u32)> = Vec::new();
-    for line in routes.lines().skip(1) {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() >= 8
-            && let (Ok(dest_le), Ok(mask_le)) = (
-                u32::from_str_radix(cols[1], 16),
-                u32::from_str_radix(cols[7], 16),
-            )
-        {
-            let dest = u32::from_be(dest_le);
-            let mask = u32::from_be(mask_le);
-            used_prefixes.push((dest & mask, mask));
-        }
-    }
-
-    // SAFETY: getifaddrs allocates a linked list freed by freeifaddrs before returning.
-    unsafe {
-        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
-        if libc::getifaddrs(&mut ifap) == 0 {
-            let mut cur = ifap;
-            while !cur.is_null() {
-                let ifa = &*cur;
-                if !ifa.ifa_addr.is_null()
-                    && !ifa.ifa_netmask.is_null()
-                    && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET
-                    && (*ifa.ifa_netmask).sa_family as i32 == libc::AF_INET
-                {
-                    let sin_addr = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                    let sin_mask = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
-                    let addr = u32::from_be(sin_addr.sin_addr.s_addr);
-                    let mask = u32::from_be(sin_mask.sin_addr.s_addr);
-                    if mask != 0 {
-                        used_prefixes.push((addr & mask, mask));
-                    }
-                }
-                cur = ifa.ifa_next;
-            }
-            libc::freeifaddrs(ifap);
-        }
-    }
-
-    let cand_mask: u32 = !3u32;
-    for step in 0..1024u16 {
-        let idx = seed.wrapping_add(step);
-        let third = 40u8.wrapping_add((idx >> 6) as u8 % 200);
-        let fourth_base = ((idx & 0x3f) as u8) * 4;
-        let tun_host = Ipv4Addr::new(100, 127, third, fourth_base + 1);
-        let fake_peer = Ipv4Addr::new(100, 127, third, fourth_base + 2);
-        let cand_u32 = u32::from(tun_host);
-        let cand_net = cand_u32 & cand_mask;
-        let conflict = used_prefixes
-            .iter()
-            .any(|&(net, mask)| mask != 0 && ((cand_u32 & mask) == net || (net & cand_mask) == cand_net));
-        if !conflict {
-            return (tun_host, fake_peer, 30);
-        }
-    }
-    (
-        Ipv4Addr::new(100, 127, 250, 1),
-        Ipv4Addr::new(100, 127, 250, 2),
-        30,
-    )
-}
-
-/// Write a sysctl and verify it took effect. Returns `false` (after a warning) when it did
-/// not, e.g. without `CAP_NET_ADMIN` or on a read-only `/proc/sys`, so a carrier that will
-/// not pass traffic is visible in the logs instead of failing silently.
-#[cfg(target_os = "linux")]
-fn write_sysctl_checked(path: &str, value: &str) -> bool {
-    if let Err(e) = std::fs::write(path, value) {
-        tracing::warn!(path, value = value.trim(), error = %e, "failed to write sysctl");
-        return false;
-    }
-    match std::fs::read_to_string(path) {
-        Ok(cur) if cur.trim() == value.trim() => true,
-        Ok(cur) => {
-            tracing::warn!(
-                path,
-                wanted = value.trim(),
-                actual = cur.trim(),
-                "sysctl write did not take effect"
-            );
-            false
-        }
-        Err(e) => {
-            tracing::warn!(path, error = %e, "failed to verify sysctl");
-            false
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-struct SysctlOverride {
-    original: String,
-    ours: String,
-    holders: usize,
-}
-
-/// Host-global sysctls changed by live TUN carriers in this process, reference counted so
-/// the original value is restored when the last carrier that needed the change goes away.
-#[cfg(target_os = "linux")]
-static GLOBAL_SYSCTL_OVERRIDES: Mutex<Option<HashMap<String, SysctlOverride>>> = Mutex::new(None);
-
-/// Holds this carrier's share of the host-global sysctl overrides; restores them on drop.
-#[cfg(target_os = "linux")]
-#[derive(Default)]
-struct GlobalSysctlGuard {
-    paths: Vec<String>,
-}
-
-#[cfg(target_os = "linux")]
-impl GlobalSysctlGuard {
-    /// Set a host-global sysctl to `value`, remembering the previous value for restore.
-    /// Values that already match and were not set by us are left alone (and never restored).
-    fn set(&mut self, path: &str, value: &str) -> bool {
-        let mut reg = GLOBAL_SYSCTL_OVERRIDES.lock().unwrap();
-        let reg = reg.get_or_insert_with(HashMap::new);
-        if let Some(ov) = reg.get_mut(path) {
-            ov.holders += 1;
-            self.paths.push(path.to_string());
-            return true;
-        }
-        let original = match std::fs::read_to_string(path) {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!(path, error = %e, "failed to read sysctl");
-                return false;
-            }
-        };
-        if original.trim() == value.trim() {
-            return true;
-        }
-        if !write_sysctl_checked(path, value) {
-            return false;
-        }
-        reg.insert(
-            path.to_string(),
-            SysctlOverride {
-                original,
-                ours: value.to_string(),
-                holders: 1,
-            },
-        );
-        self.paths.push(path.to_string());
-        true
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for GlobalSysctlGuard {
-    fn drop(&mut self) {
-        let Ok(mut reg) = GLOBAL_SYSCTL_OVERRIDES.lock() else {
-            return;
-        };
-        let Some(reg) = reg.as_mut() else {
-            return;
-        };
-        for path in self.paths.drain(..) {
-            let Some(ov) = reg.get_mut(&path) else {
-                continue;
-            };
-            ov.holders = ov.holders.saturating_sub(1);
-            if ov.holders > 0 {
-                continue;
-            }
-            let ov = reg.remove(&path).unwrap();
-            // Only undo our own value: if something else changed it since, leave it alone.
-            match std::fs::read_to_string(&path) {
-                Ok(cur) if cur.trim() == ov.ours.trim() => {
-                    if let Err(e) = std::fs::write(&path, &ov.original) {
-                        tracing::warn!(path, error = %e, "failed to restore sysctl");
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
 /// TUN-based Fake-TCP `PacketCarrier`.
 pub struct TunCarrier {
     /// Reported bound address (`bind_addr` with resolved port).
@@ -578,6 +397,8 @@ pub struct TunCarrier {
     dev: tun_rs::AsyncDevice,
     #[cfg(target_os = "linux")]
     _nft_guard: Option<TunNftGuard>,
+    #[cfg(target_os = "linux")]
+    _subnet_guard: Option<TunSubnetGuard>,
     #[cfg(target_os = "linux")]
     _sysctl_guard: GlobalSysctlGuard,
 }
@@ -609,21 +430,7 @@ impl TunCarrier {
                 ));
             }
             let snat_fallback_ip = if !is_server {
-                let probe_dst = match peer_hint {
-                    Some(SocketAddr::V4(v4)) if !v4.ip().is_unspecified() => SocketAddr::V4(v4),
-                    _ => SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 80),
-                };
-                std::net::UdpSocket::bind("0.0.0.0:0")
-                    .and_then(|s| {
-                        let _ = calibox_transport::net::mark(&s);
-                        s.connect(probe_dst)?;
-                        s.local_addr()
-                    })
-                    .ok()
-                    .and_then(|a| match a.ip() {
-                        IpAddr::V4(ip) if !ip.is_unspecified() => Some(ip),
-                        _ => None,
-                    })
+                probe_snat_fallback_ip(peer_hint, &opts.bind)
             } else {
                 None
             };
@@ -641,19 +448,21 @@ impl TunCarrier {
                 32_768 + (u16::from_ne_bytes(rnd) % 28_000)
             };
 
-            let tun_name = opts.tun_name.clone().unwrap_or_else(|| {
-                if is_server {
-                    format!("adtps{effective_port}")
-                } else {
-                    format!("adtpc{}_{}", std::process::id() % 1000, seq_id)
-                }
-            });
+            let pid = std::process::id();
+            let tun_name = opts
+                .tun_name
+                .clone()
+                .unwrap_or_else(|| default_tun_name(is_server, pid, seq_id));
 
-            let seed = effective_port ^ (std::process::id() as u16) ^ seq_id;
-            let (tun_host_v4, stack_peer_v4, prefix_len) = opts
-                .tun_ip
-                .and_then(TunIpCidr::ipv4_pair)
-                .unwrap_or_else(|| allocate_point_to_point_v4_subnet(seed));
+            let seed = effective_port ^ (pid as u16) ^ seq_id;
+            let (tun_host_v4, stack_peer_v4, prefix_len, subnet_guard) =
+                if let Some(pair) = opts.tun_ip.and_then(TunIpCidr::ipv4_pair) {
+                    (pair.0, pair.1, pair.2, None)
+                } else {
+                    let guard = allocate_point_to_point_v4_subnet(seed).map_err(AdtpError::Io)?;
+                    let tuple = (guard.tun_host, guard.fake_peer, guard.prefix_len);
+                    (tuple.0, tuple.1, tuple.2, Some(guard))
+                };
 
             let dev = tun_rs::DeviceBuilder::new()
                 .name(&tun_name)
@@ -682,22 +491,17 @@ impl TunCarrier {
                 sysctl_guard.set("/proc/sys/net/ipv4/conf/all/rp_filter", "2\n");
             }
 
-            let table_name = if is_server {
-                format!("calibox_adtp_tun_s{effective_port}")
-            } else {
-                format!(
-                    "calibox_adtp_tun_c{}_{}_{}",
-                    std::process::id(),
-                    effective_port,
-                    seq_id
-                )
-            };
+            let table_name = default_nft_table_name(is_server, pid, effective_port, seq_id);
 
-            let mark = calibox_transport::net::routing_mark();
-            let routing_mark = (mark != 0).then_some(mark);
+            let routing_mark = effective_routing_mark(&opts.bind);
+            let listen_ip = match bind_addr.ip() {
+                IpAddr::V4(v4) if !v4.is_unspecified() => Some(v4),
+                _ => None,
+            };
             let nat_mode = if is_server {
                 TunNatMode::ServerDnat {
                     peer_ip: stack_peer_v4,
+                    listen_ip,
                     listen_port: effective_port,
                     routing_mark,
                 }
@@ -737,6 +541,7 @@ impl TunCarrier {
                 rx_scratch: tokio::sync::Mutex::new(vec![0u8; 65_536]),
                 dev,
                 _nft_guard: Some(nft_guard),
+                _subnet_guard: subnet_guard,
                 _sysctl_guard: sysctl_guard,
             })
         }
@@ -1158,49 +963,6 @@ mod tests {
         let later = now + Duration::from_secs(601);
         assert!(admit_faketcp_peer(&mut peers, &peer_addr(100), 8, later, |p| &p.state));
         assert!(peers.is_empty());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn global_sysctl_guard_restores_original_and_reports_failures() {
-        let dir = std::env::temp_dir().join(format!("calibox-sysctl-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("ip_forward");
-        let path_str = path.to_str().unwrap();
-        std::fs::write(&path, "0\n").unwrap();
-
-        let mut a = GlobalSysctlGuard::default();
-        let mut b = GlobalSysctlGuard::default();
-        assert!(a.set(path_str, "1\n"));
-        assert!(b.set(path_str, "1\n"));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "1\n");
-        drop(a);
-        // Still needed by `b`.
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "1\n");
-        drop(b);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "0\n");
-
-        // A value that was already as wanted is not ours to restore.
-        std::fs::write(&path, "1\n").unwrap();
-        let mut c = GlobalSysctlGuard::default();
-        assert!(c.set(path_str, "1\n"));
-        drop(c);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "1\n");
-
-        // A value changed by someone else in the meantime is left alone.
-        std::fs::write(&path, "0\n").unwrap();
-        let mut d = GlobalSysctlGuard::default();
-        assert!(d.set(path_str, "1\n"));
-        std::fs::write(&path, "2\n").unwrap();
-        drop(d);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "2\n");
-
-        // Failures are reported instead of being swallowed.
-        let missing = dir.join("no-such-dir").join("knob");
-        let mut e = GlobalSysctlGuard::default();
-        assert!(!e.set(missing.to_str().unwrap(), "1\n"));
-        assert!(!write_sysctl_checked(missing.to_str().unwrap(), "1\n"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

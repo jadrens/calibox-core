@@ -1,0 +1,34 @@
+//! The binary sets its egress mark once, before constructing any node.
+
+mod bind;
+mod io;
+mod monitor;
+mod socket;
+mod tcp_cc;
+#[cfg(test)]
+mod tests;
+
+pub use bind::{
+    BindOptions, HappyEyeballs, HostResolver, LookupFuture, interleave_addresses, resolve_host,
+    validate_interface_name,
+};
+pub use io::{
+    accept, bind_udp, bind_udp_with_interface, check_capacity, connect, connect_addresses,
+    connect_addresses_with_bind, connect_with_tfo, connect_with_tfo_and_bind,
+    listen_tcp_with_interface, listen_tfo, std_udp_listener_with_interface, tune_udp_socket,
+    udp_socket, udp_socket_with_bind,
+};
+pub use monitor::{
+    is_local_ip, network_generation, notify_network_changed, subscribe_network_changes,
+};
+#[cfg(unix)]
+pub use socket::install_protection;
+pub use socket::{
+    ANDROID_FWMARK_MASK, SocketTuning, android_fwmark, apply_tcp_stream_options, bind_interface,
+    configure_socket_tuning, mark, mark_with_bind, routing_mark, set_outbound_interface,
+    set_routing_mark, socket_tuning,
+};
+pub use tcp_cc::{
+    BRUTAL_GAIN_RANGE, BRUTAL_RATE_RANGE, BbrOverrides, BbrProfile, CcImpl, TcpCongestion,
+    apply_tcp_congestion,
+};
