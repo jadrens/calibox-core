@@ -441,6 +441,7 @@ dependencies = [
  "calibox-dns",
  "calibox-group",
  "calibox-mitm",
+ "calibox-qos",
  "calibox-sniffer",
  "calibox-tun",
  "serde",
@@ -464,6 +465,7 @@ dependencies = [
  "calibox-linux",
  "calibox-mitm",
  "calibox-outbound",
+ "calibox-qos",
  "calibox-route",
  "calibox-sniffer",
  "calibox-transport",
@@ -706,6 +708,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "calibox-qos"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "calibox-transport",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "calibox-reality"
 version = "0.1.0"
 dependencies = [
@@ -723,6 +739,7 @@ version = "0.1.0"
 dependencies = [
  "aho-corasick",
  "anyhow",
+ "calibox-qos",
  "ipnet",
  "libc",
  "maxminddb",

@@ -48,6 +48,8 @@ Format: `TYPE,PAYLOAD,TARGET[,options]` (`MATCH` omits payload; logical sub-rule
 | `SLOT` | `SLOT,default` | Dynamic `route.db` anchor (`^[A-Za-z0-9_.-]{1,64}$`) |
 | `MATCH` | `MATCH,DIRECT` | Top-level catch-all |
 
+Any top-level rule can carry a bandwidth weight and a rate limit after `TARGET`, e.g. `DOMAIN,api.example.org,proxy,p100:l100MiB2`. See [qos](/docs/config/qos/).
+
 ## LUA Script
 
 ```yaml
