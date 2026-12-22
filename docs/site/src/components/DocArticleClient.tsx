@@ -28,13 +28,15 @@ import { UI_STRINGS, withLocalePath, type Locale } from "@lib/i18n";
 
 interface DocArticleClientProps {
   doc: Doc;
+  /** Heading ids in the other language, where they differ. */
+  anchorTwins: Record<string, string>;
   groups: DocGroup[];
   prev: DocMeta | null;
   next: DocMeta | null;
   locale?: Locale;
 }
 
-function DocArticleInner({ doc, groups, prev, next, locale = "zh" }: DocArticleClientProps) {
+function DocArticleInner({ doc, anchorTwins, groups, prev, next, locale = "zh" }: DocArticleClientProps) {
   const [tocOpen, setTocOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const s = UI_STRINGS[locale].article;
@@ -92,7 +94,12 @@ function DocArticleInner({ doc, groups, prev, next, locale = "zh" }: DocArticleC
             component="article"
             sx={{ minWidth: 0 }}
           >
-            <MarkdownContent content={doc.content} currentSlug={doc.slug} locale={locale} />
+            <MarkdownContent
+              content={doc.content}
+              currentSlug={doc.slug}
+              locale={locale}
+              anchorTwins={anchorTwins}
+            />
           </Box>
 
           {(prev || next) && (

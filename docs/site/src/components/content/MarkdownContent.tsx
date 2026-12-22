@@ -16,12 +16,10 @@ import { findMentionedKey, linkYamlKeys } from "./yaml-key-links";
 import { readCommentedOption } from "./yaml-comment-tokens";
 import { parseHeadings, slugify, type Heading } from "../reading/headings";
 import { findActiveHeading } from "../reading/active-heading";
+import { ACTIVE_LINE, hasReadingPosition, registerArticle, restoreReadingPosition } from "../reading/locale-position";
 import { resolveDocHref } from "@lib/doc-links";
 import { BASE_PATH } from "@lib/site";
-import { UI_STRINGS, type Locale } from "@lib/i18n";
-
-/** Matches scroll-margin-top on headings: navbar height plus a gap. */
-const HEADING_OFFSET = 80;
+import { UI_STRINGS, withLocalePath, type Locale } from "@lib/i18n";
 
 function decodeHash(hash: string): string {
   try {
@@ -259,7 +257,10 @@ interface MarkdownContentProps {
   content: string;
   currentSlug?: string;
   locale?: Locale;
+  anchorTwins?: Record<string, string>;
 }
+
+const NO_TWINS: Record<string, string> = {};
 
 function textContent(children: React.ReactNode): string {
   return React.Children.toArray(children)
@@ -325,7 +326,7 @@ function HeadingWithAnchor({
   );
 }
 
-function MarkdownContent({ content, currentSlug, locale = "zh" }: MarkdownContentProps) {
+function MarkdownContent({ content, currentSlug, locale = "zh", anchorTwins = NO_TWINS }: MarkdownContentProps) {
   const { setHeadings, setActiveHeadingId } = useReadingProgressActions();
   const { headings, idsByLine } = useMemo(() => parseHeadings(content), [content]);
   const rehypePlugins = useMemo<NonNullable<ReactMarkdownOptions["rehypePlugins"]>>(
@@ -348,9 +349,12 @@ function MarkdownContent({ content, currentSlug, locale = "zh" }: MarkdownConten
     const listed = new Set<string>();
     const list = (hs: Heading[]) => hs.forEach((h) => (listed.add(h.id), list(h.children)));
     list(headings);
-    const headingEls = Array.from(contentRef.current?.querySelectorAll("[data-heading-id]") ?? []).filter(
+    const headingEls = Array.from(
+      contentRef.current?.querySelectorAll<HTMLElement>("[data-heading-id]") ?? [],
+    ).filter(
       (el) => listed.has(el.id),
     );
+    const unregister = registerArticle({ headings: headingEls, twins: anchorTwins });
     let frame: number | null = null;
     const updateActiveHeading = () => {
       frame = null;
@@ -364,7 +368,7 @@ function MarkdownContent({ content, currentSlug, locale = "zh" }: MarkdownConten
           return;
         }
       }
-      setActiveHeadingId(findActiveHeading(headingEls, HEADING_OFFSET + 16));
+      setActiveHeadingId(findActiveHeading(headingEls, ACTIVE_LINE));
     };
     const scheduleUpdate = () => {
       if (frame === null) frame = requestAnimationFrame(updateActiveHeading);
@@ -374,16 +378,23 @@ function MarkdownContent({ content, currentSlug, locale = "zh" }: MarkdownConten
     const observer = new ResizeObserver(scheduleUpdate);
     if (contentRef.current) observer.observe(contentRef.current);
     if (!window.location.hash) scheduleUpdate();
+    const path = withLocalePath(`/docs/${currentSlug}`, locale);
+    const stopRestoring =
+      contentRef.current && restoreReadingPosition(path, contentRef.current, headingEls);
 
     return () => {
+      unregister();
+      stopRestoring?.();
       window.removeEventListener("scroll", scheduleUpdate);
       window.removeEventListener("resize", scheduleUpdate);
       observer.disconnect();
       if (frame !== null) cancelAnimationFrame(frame);
     };
-  }, [headings, setActiveHeadingId]);
+  }, [headings, anchorTwins, currentSlug, locale, setActiveHeadingId]);
 
   useEffect(() => {
+    // The position kept from the other language is more exact than the hash.
+    if (hasReadingPosition(withLocalePath(`/docs/${currentSlug}`, locale))) return;
     const hash = window.location.hash;
     if (!hash || headings.length === 0) return;
 
@@ -408,7 +419,7 @@ function MarkdownContent({ content, currentSlug, locale = "zh" }: MarkdownConten
     };
     frame = requestAnimationFrame(tryScroll);
     return () => cancelAnimationFrame(frame);
-  }, [headings, setActiveHeadingId]);
+  }, [headings, currentSlug, locale, setActiveHeadingId]);
 
   useEffect(() => {
     setHeadings(headings);
