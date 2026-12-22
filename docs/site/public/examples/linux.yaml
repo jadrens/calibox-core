@@ -7,7 +7,7 @@
 #   apps: true                                  # 是否按应用/UID/进程统计流量（默认跟随 api.enable）
 
 # perf:                                         # [可选] 性能档位、匹配算法、缓存与 SIMD 加速配置（省略字段均随 profile 取默认值）
-#   profile: client                             # 性能预设档位：low-mem（别名 low-memory）| low-compute | client-lite | client（默认，别名 balanced）| client-heavy | server-lite | server | server-heavy | max-throughput（别名 max-throughout）| dynamic
+#   profile: client                             # 性能预设档位：low-mem（别名 low-memory）| low-compute | client-lite | client（默认，别名 balanced）| client-heavy | server-lite | server | server-heavy | max-throughput | dynamic
 #   ip-matcher: auto                            # IP 规则匹配器：auto（默认）| binary-search | dir24-8
 #   domain-matcher: auto                        # 域名规则匹配器：auto（默认）| compact | fast
 #   checksum: auto                              # 校验和实现：auto（默认）| scalar | simd
