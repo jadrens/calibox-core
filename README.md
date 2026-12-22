@@ -244,6 +244,8 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
+本地反复调试优化版时用 `cargo build --profile release-fast --locked`，它关闭 LTO 并启用增量编译，改动后重编快得多。二进制略大，性能未做对比，发布和跑基准仍用 `--release`。产物在 `target/release-fast/calibox-core`。
+
 ## 许可证
 
 Copyright 2026 Jadren
