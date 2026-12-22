@@ -5,6 +5,7 @@ mod io;
 mod monitor;
 mod socket;
 mod tcp_cc;
+mod tcp_cc_config;
 #[cfg(test)]
 mod tests;
 
@@ -32,3 +33,4 @@ pub use tcp_cc::{
     BRUTAL_GAIN_RANGE, BRUTAL_RATE_RANGE, BbrOverrides, BbrProfile, CcImpl, TcpCongestion,
     apply_tcp_congestion,
 };
+pub use tcp_cc_config::TcpCongestionConfig;

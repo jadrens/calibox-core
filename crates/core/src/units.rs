@@ -1,3 +1,5 @@
+//! Byte size and rate values such as `16 MiB` or `100 Mbps` in config files.
+
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Deserializer, de::Error as _};
 
@@ -105,7 +107,7 @@ fn parse_byte_rate(input: &str) -> Result<u64> {
     scale_to_bytes(num_str, scale, false)
 }
 
-fn deserialize_byte_size<'de, D>(deserializer: D) -> std::result::Result<u64, D::Error>
+pub fn deserialize_byte_size<'de, D>(deserializer: D) -> std::result::Result<u64, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -115,7 +117,7 @@ where
     }
 }
 
-pub(super) fn deserialize_byte_rate<'de, D>(deserializer: D) -> std::result::Result<u64, D::Error>
+pub fn deserialize_byte_rate<'de, D>(deserializer: D) -> std::result::Result<u64, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -125,22 +127,11 @@ where
     }
 }
 
-pub(super) fn deserialize_opt_byte_rate<'de, D>(
+pub fn deserialize_opt_byte_rate<'de, D>(
     deserializer: D,
 ) -> std::result::Result<Option<u64>, D::Error>
 where
     D: Deserializer<'de>,
 {
     deserialize_byte_rate(deserializer).map(Some)
-}
-
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct LimitFallback {
-    #[serde(default, deserialize_with = "deserialize_byte_size")]
-    pub after: u64,
-    #[serde(default, deserialize_with = "deserialize_byte_rate")]
-    pub rate: u64,
-    #[serde(default, deserialize_with = "deserialize_byte_rate")]
-    pub burst_rate: u64,
 }

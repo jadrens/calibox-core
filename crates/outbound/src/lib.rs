@@ -1,8 +1,11 @@
 use anyhow::{Result, bail, ensure};
-use calibox_transport::{Flow, Handler, Stream, net::HappyEyeballs};
-use serde::Deserialize;
+use calibox_transport::{
+    Flow, Handler, Stream,
+    net::{HappyEyeballs, TcpCongestion, TcpCongestionConfig},
+};
+use serde::{Deserialize, Deserializer, de::Error as _};
 use std::{sync::Arc, time::Duration};
-use tokio::net::UdpSocket;
+use tokio::net::{TcpStream, UdpSocket};
 
 fn enabled() -> bool {
     true
@@ -48,6 +51,29 @@ impl Default for HappyEyeballsOptions {
     }
 }
 
+/// Validated while decoding, so a decoded node never holds a bad value.
+fn deserialize_tcp_congestion<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<TcpCongestion>, D::Error> {
+    TcpCongestionConfig::deserialize(deserializer)?
+        .resolve()
+        .map_err(D::Error::custom)
+}
+
+/// Congestion control for the calibox -> target leg of one direct outbound.
+#[derive(Clone, Debug)]
+pub struct DirectCongestion {
+    cc: TcpCongestion,
+    /// Separates this node's path history from other nodes.
+    scope: u64,
+}
+
+impl DirectCongestion {
+    pub fn apply(&self, socket: &TcpStream) -> Option<&'static str> {
+        calibox_transport::net::apply_tcp_congestion(socket, &self.cc, self.scope)
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct DirectOptions {
@@ -55,6 +81,9 @@ pub struct DirectOptions {
     pub tfo: bool,
     #[serde(default)]
     pub happy_eyeballs: HappyEyeballsOptions,
+    /// `None` keeps the system default.
+    #[serde(default, deserialize_with = "deserialize_tcp_congestion")]
+    pub tcp_congestion: Option<TcpCongestion>,
 }
 
 impl DirectOptions {
@@ -74,6 +103,13 @@ impl DirectOptions {
             );
         }
         Ok(())
+    }
+
+    pub fn congestion(&self) -> Option<DirectCongestion> {
+        self.tcp_congestion.clone().map(|cc| DirectCongestion {
+            cc,
+            scope: rand::random(),
+        })
     }
 
     pub fn happy_eyeballs(&self) -> Option<HappyEyeballs> {
@@ -118,6 +154,7 @@ pub struct Direct {
     resolver: calibox_dns::Resolver,
     options: DirectOptions,
     happy_eyeballs: Option<HappyEyeballs>,
+    congestion: Option<DirectCongestion>,
     bind: calibox_transport::net::BindOptions,
 }
 
@@ -140,10 +177,12 @@ impl Direct {
         bind: calibox_transport::net::BindOptions,
     ) -> Self {
         let happy_eyeballs = options.happy_eyeballs();
+        let congestion = options.congestion();
         Self {
             resolver,
             options,
             happy_eyeballs,
+            congestion,
             bind,
         }
     }
@@ -167,15 +206,17 @@ fn order_udp_addresses(
 impl Handler for Direct {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
         let addresses = self.resolver.direct_addresses(&flow.host, flow.port).await?;
-        Ok(Box::new(
-            calibox_transport::net::connect_addresses_with_bind(
-                addresses.as_slice(),
-                self.options.tfo,
-                self.happy_eyeballs.as_ref(),
-                &self.bind,
-            )
-            .await?,
-        ))
+        let socket = calibox_transport::net::connect_addresses_with_bind(
+            addresses.as_slice(),
+            self.options.tfo,
+            self.happy_eyeballs.as_ref(),
+            &self.bind,
+        )
+        .await?;
+        if let Some(congestion) = &self.congestion {
+            congestion.apply(&socket);
+        }
+        Ok(Box::new(socket))
     }
     async fn associate(&self, flow: Flow) -> Result<Option<calibox_transport::udp::Association>> {
         let addresses = self.resolver.direct_addresses(&flow.host, flow.port).await?;
@@ -342,6 +383,7 @@ mod tests {
                 interleave: 2,
                 max_concurrent_try: 6,
             },
+            ..Default::default()
         };
         custom.validate().unwrap();
         let he = custom.happy_eyeballs().unwrap();
@@ -356,6 +398,7 @@ mod tests {
                 try_delay_ms: 1,
                 ..Default::default()
             },
+            ..Default::default()
         };
         assert!(bad_delay.validate().is_err());
 
@@ -366,9 +409,52 @@ mod tests {
                 try_delay_ms: 0,
                 ..Default::default()
             },
+            ..Default::default()
         };
         assert!(disabled.validate().is_ok());
         assert!(disabled.happy_eyeballs().is_none());
+    }
+
+    #[test]
+    fn direct_tcp_congestion_is_optional_and_validated_while_decoding() {
+        use calibox_transport::net::{BbrProfile, CcImpl};
+        let parse = |json: &str| serde_json::from_str::<DirectOptions>(json);
+
+        assert!(parse("{}").unwrap().congestion().is_none());
+        let system = parse(r#"{"tcp-congestion":{"algorithm":"system"}}"#).unwrap();
+        assert!(system.congestion().is_none());
+
+        let bbr = parse(
+            r#"{"tcp-congestion":{"algorithm":"bbr","bbr-profile":"aggressive","bbr-overrides":{"warm-cwnd-cap":768}}}"#,
+        )
+        .unwrap();
+        let Some(TcpCongestion::Bbr {
+            profile,
+            overrides,
+            warm_start,
+            prefer,
+        }) = &bbr.tcp_congestion
+        else {
+            panic!("expected BBR")
+        };
+        assert_eq!(*profile, BbrProfile::Aggressive);
+        assert_eq!((overrides.mask, overrides.values[15]), (1 << 15, 768));
+        assert!(*warm_start);
+        assert_eq!(*prefer, CcImpl::Ebpf);
+        // Each node keeps its own path history.
+        assert_ne!(
+            bbr.congestion().unwrap().scope,
+            bbr.congestion().unwrap().scope
+        );
+
+        for bad in [
+            r#"{"tcp-congestion":{"algorithm":"brutal"}}"#,
+            r#"{"tcp-congestion":{"brutal-rate":"10 Mbps"}}"#,
+            r#"{"tcp-congestion":{"algorithm":"system","warm-start":true}}"#,
+            r#"{"tcp-congestion":{"next-bbr-profile":"insane"}}"#,
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

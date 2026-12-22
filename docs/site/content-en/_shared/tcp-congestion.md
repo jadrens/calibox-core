@@ -1,5 +1,3 @@
-## `transport.config.tcp-congestion`
-
 ```yaml
 tcp-congestion:
   algorithm: bbr
@@ -18,7 +16,20 @@ tcp-congestion:
   brutal-cwnd-gain: 2.0
 ```
 
-Applies to the current TCP socket and never changes the global `sysctl`. Each side is configured independently. See `tools/tcp-cc/README.md` for building, loading and runtime tuning.
+Applies to the current TCP socket and never changes the global `sysctl`.
+
+Congestion control only affects data that the local host sends. Each leg is configured on its sender:
+
+| Direction | Where to configure |
+| --- | --- |
+| Client → proxy server | VLESS outbound on the client |
+| Proxy server → client | VLESS inbound on the server |
+| Relay → next hop | VLESS outbound on the relay |
+| Proxy server → target website | [Direct outbound](/docs/config/outbounds/direct/#tcp-congestion) on the server |
+
+The target website → proxy server direction is decided by the website and cannot be controlled locally.
+
+See `tools/tcp-cc/README.md` for building, loading and runtime tuning.
 
 **`algorithm`**: `string`
 

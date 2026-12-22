@@ -1,5 +1,3 @@
-## `transport.config.tcp-congestion`
-
 ```yaml
 tcp-congestion:
   algorithm: bbr
@@ -18,7 +16,20 @@ tcp-congestion:
   brutal-cwnd-gain: 2.0
 ```
 
-只对当前 TCP 连接的套接字生效，不修改全局 `sysctl`．两端各自独立配置．eBPF 模块的构建和运行参数见 `tools/tcp-cc/README.md`．
+只对当前 TCP 连接的套接字生效，不修改全局 `sysctl`．
+
+拥塞控制只影响本机发出的数据，每段连接在发送端配置：
+
+| 发送方向 | 配置位置 |
+| --- | --- |
+| 客户端 → 代理服务器 | 客户端的 VLESS 出站 |
+| 代理服务器 → 客户端 | 服务器的 VLESS 入站 |
+| 中转 → 下一跳 | 中转的 VLESS 出站 |
+| 代理服务器 → 目标网站 | 服务器的 [Direct 出站](/docs/config/outbounds/direct/#tcp-congestion) |
+
+目标网站 → 代理服务器方向由目标网站决定，本机无法控制．
+
+eBPF 模块的构建和运行参数见 `tools/tcp-cc/README.md`．
 
 **`algorithm`**: `string`
 

@@ -2,7 +2,7 @@ use super::{
     parsers::{
         EmptyConfig, client_version, enabled, mldsa65_verify, short_id, user_id, xhttp_alpn,
     },
-    tcp_cc::{TcpCongestionConfig, tcp_congestion},
+    tcp_cc::tcp_congestion,
 };
 use crate::{
     Guards, Outbound, OutboundMode, RealityOutbound, StandardOutbound,
@@ -15,6 +15,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use calibox_reality::{RealityClientConfig, fingerprint::Fingerprint};
+use calibox_transport::net::TcpCongestionConfig;
 use serde::Deserialize;
 use std::sync::Arc;
 use x25519_dalek::{PublicKey, StaticSecret};
