@@ -1,0 +1,257 @@
+//! Redundancy decision (`FecConfig::recovery`): traffic classification, the ARQ-only switch for
+//! backlogged senders and the glue between `UtilityOptimizer` and `recovery_model`.
+
+use crate::clock::Instant;
+use crate::config::RecoveryPolicy;
+use crate::recovery_model::{self, RecoveryInput, RecoveryPlan};
+
+use super::UtilityOptimizer;
+use super::model::dial_redundancy_cap;
+
+/// Multiple of the break-even busy time `T_arq / y` after which a backlogged sender stops
+/// sending redundancy. Measured on the lab matrix for 0.5, 1, 2 and 4; see the report.
+const RENT_FACTOR: f64 = 2.0;
+
+impl UtilityOptimizer {
+    /// Select the redundancy decision rule (`FecConfig::recovery`), the overhead price
+    /// `kappa` and whether the exogenous-delay filter is on.
+    pub fn set_recovery(&mut self, policy: RecoveryPolicy, overhead_price: f64, exo_filter: bool) {
+        self.recovery = policy;
+        self.overhead_price = overhead_price.clamp(0.0, 100.0);
+        self.exo_filter = exo_filter;
+    }
+
+    /// Per-ACK traffic sample from the engine: packets the ACK resolved and whether its
+    /// delivery-rate sample was taken while the sender was limited by the path (not by the
+    /// application). Runs on its own clock so thin flows, which never fill an optimizer
+    /// observation window, are still classified.
+    pub fn on_traffic_sample(
+        &mut self,
+        now: Instant,
+        packets: u64,
+        bytes: u64,
+        path_limited: bool,
+    ) -> bool {
+        let Some(start) = self.traffic_start else {
+            self.traffic_start = Some(now);
+            return false;
+        };
+        self.traffic_pkts += packets;
+        self.traffic_bytes += bytes;
+        self.traffic_path_limited |= path_limited;
+        let window_us = (2.0 * self.d0_us).clamp(100_000.0, 1_000_000.0);
+        let dt = now.saturating_duration_since(start).as_secs_f64();
+        let v2 = self.recovery != RecoveryPolicy::Legacy;
+        if v2 && dt * 1_000_000.0 > (2.5 * window_us).max(500_000.0) {
+            self.traffic_start = Some(now);
+            self.traffic_pkts = 0;
+            self.traffic_bytes = 0;
+            self.short_pkts = 0;
+            self.traffic_path_limited = false;
+            self.busy_secs = 0.0;
+            return false;
+        }
+        if dt * 1_000_000.0 < window_us {
+            return false;
+        }
+        let flag = if self.traffic_path_limited { 0.0 } else { 1.0 };
+        self.app_limited_ema = 0.7 * self.app_limited_ema + 0.3 * flag;
+        if self.app_limited_ema < 0.5 {
+            self.busy_secs += dt;
+        } else {
+            self.busy_secs = 0.0;
+        }
+        let rate = self.traffic_pkts as f64 / dt;
+        self.src_pkt_rate = if self.src_pkt_rate <= 0.0 {
+            rate
+        } else {
+            0.7 * self.src_pkt_rate + 0.3 * rate
+        };
+        self.traffic_start = Some(now);
+        let byte_rate = self.traffic_bytes as f64 / dt;
+        self.src_byte_rate = 0.7 * self.src_byte_rate + 0.3 * byte_rate;
+        let thin = if self.short_pkts >= 2 { 1.0 } else { 0.0 };
+        self.thin_ema = 0.7 * self.thin_ema + 0.3 * thin;
+        self.short_pkts = 0;
+        self.traffic_pkts = 0;
+        self.traffic_bytes = 0;
+        self.traffic_path_limited = false;
+        let before = (self.plan.y, self.plan.block);
+        self.refresh_plan();
+        (before.0 - self.plan.y).abs() >= 0.005 || before.1 != self.plan.block
+    }
+
+    /// A data packet left the sender less than half full (a stream had only that much).
+    pub fn on_short_data_packet(&mut self) {
+        self.short_pkts = self.short_pkts.saturating_add(1);
+    }
+
+    /// Mark whether the current RTT observation interval was purely application-limited.
+    pub fn set_interval_app_limited(&mut self, app_limited: bool) {
+        self.interval_app_limited = app_limited;
+    }
+
+    /// Whether the legacy (pre-v2) decision policy is active.
+    #[inline]
+    pub fn is_legacy(&self) -> bool {
+        self.recovery == RecoveryPolicy::Legacy
+    }
+
+    /// Number of single-packet selective FEC repairs to emit for a short/interactive packet
+    /// while a backlogged connection runs ARQ-only for bulk traffic.
+    pub fn selective_short_fec_repairs(&self) -> usize {
+        if self.recovery == RecoveryPolicy::Legacy
+            || !self.capacity_limited()
+            || self.dial < 0
+            || self.policer_cooldown > 0
+            || self.w_max_ratio.is_some()
+        {
+            return 0;
+        }
+        let p = self.effective_loss();
+        if p >= 0.10 || (p >= 0.03 && self.l_burst >= 2.5) {
+            2
+        } else if p >= 0.005 {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// The joint recovery model replaces the legacy redundancy for `dial >= 0`; negative
+    /// dials ask for latency-first protection and keep the legacy (always-on) rule.
+    #[inline]
+    pub(super) fn model_active(&self) -> bool {
+        self.recovery != RecoveryPolicy::Legacy && self.dial >= 0
+    }
+
+    #[inline]
+    pub(super) fn output_y(&self) -> f64 {
+        if self.model_active() { self.plan.y } else { self.y }
+    }
+
+    /// Current recovery plan (diagnostics).
+    pub fn recovery_plan(&self) -> RecoveryPlan {
+        self.plan
+    }
+
+    /// Whether redundancy now costs goodput.
+    ///
+    /// A backlogged sender is capacity-limited, but a transfer that ends soon pays one extra
+    /// `T_arq` for its tail losses, a fraction `T_arq / D` of its duration `D`, while FEC costs
+    /// the fraction `y`. `D` is unknown, so this is a rent-or-buy problem: keep redundancy
+    /// until the busy period has lasted `RENT_FACTOR * T_arq / y`, then drop it (break-even
+    /// stopping; cost at most `1 + RENT_FACTOR` times the clairvoyant choice).
+    pub(super) fn capacity_limited(&self) -> bool {
+        // A stream that keeps sending less than a packet at a time is latency-sensitive
+        // traffic sharing the connection: its tail delay, not bulk goodput, sets the policy.
+        let v2 = self.recovery != RecoveryPolicy::Legacy;
+        if self.app_limited_ema >= 0.5 || (!v2 && self.thin_ema >= 0.5) {
+            return false;
+        }
+        let t_arq = 1.25 * self.recent_median_rtt_us().max(self.d0_us) / 1_000_000.0;
+        self.busy_secs >= RENT_FACTOR * t_arq / self.y.max(0.02)
+    }
+
+    pub(super) fn refresh_plan(&mut self) {
+        if !self.model_active() {
+            return;
+        }
+        let p_now = self.effective_loss();
+        let cap_bps = self.bw_est_bps * (1.0 - p_now).max(0.1);
+        let headroom = if self.has_bw_sample && self.src_byte_rate > 1_000.0 {
+            ((0.85 * cap_bps / self.src_byte_rate) - 1.0).max(0.0)
+        } else {
+            f64::INFINITY
+        };
+        if self.recovery == RecoveryPolicy::Analytic {
+            // Backlogged: ARQ alone reaches the erasure capacity, any repair displaces data.
+            // Application-limited: keep the incumbent redundancy rule, bounded by spare
+            // capacity when load approaches bottleneck capacity.
+            self.plan = if self.capacity_limited() {
+                RecoveryPlan::ARQ_ONLY
+            } else {
+                let y = if !self.last_unqueued
+                    && self.has_bw_sample
+                    && self.src_byte_rate > 0.70 * cap_bps
+                {
+                    self.y.min(headroom)
+                } else {
+                    self.y
+                };
+                RecoveryPlan {
+                    y,
+                    ..RecoveryPlan::ARQ_ONLY
+                }
+            };
+            return;
+        }
+        let p = self.effective_loss();
+        let y_cap = if self.policer_cooldown > 0
+            || (self.w_max_ratio.is_some() && self.p_base < 0.015)
+            || !self.last_unqueued
+        {
+            // Loss that comes with a standing queue or a policer is our own overload:
+            // redundancy would add to it.
+            0.0
+        } else {
+            dial_redundancy_cap(self.dial).max(if self.dial == 0 { 0.5 } else { 0.0 })
+        };
+
+        // T_arq = RTT + reorder window (RTT / 4) + one packet gap.
+        let rtt_s = self.recent_median_rtt_us().max(self.d0_us) / 1_000_000.0;
+        let pkts_per_arq = 1.25 * self.src_pkt_rate * rtt_s + 1.0;
+        let dial_price = 2.0_f64.powf(f64::from(self.dial) / 25.0);
+        let price_mult = if self.recovery == RecoveryPolicy::Online {
+            self.bandit.multiplier()
+        } else {
+            1.0
+        };
+        // Redundancy displaces nothing while the flow uses a small share of what the path
+        // carries, so its price scales with the load `rho = A / C`.
+        let pacing = self.decision().pacing_rate_bps;
+        let load = if pacing > 0.0 {
+            (self.src_byte_rate / pacing).clamp(0.05, 1.0)
+        } else {
+            1.0
+        };
+        let input = RecoveryInput {
+            p,
+            l_burst: self.l_burst,
+            pkts_per_arq,
+            backlogged: self.capacity_limited(),
+            headroom,
+            overhead_price: self.overhead_price * dial_price * price_mult * load,
+            y_cap,
+        };
+        let mut plan = recovery_model::plan(&input);
+        if self.recovery == RecoveryPolicy::Online && !input.backlogged && p >= 0.001 {
+            let t_arq_us = (1.25 * rtt_s + 1.0 / self.src_pkt_rate.max(1.0)) * 1_000_000.0;
+            let base = self.d0_us + self.exo_delay_us;
+            let delay = (self.d_avg_us - base).max(0.0) + (self.d_p95_us - base).max(0.0);
+            self.bandit
+                .observe(self.overhead_price * dial_price * load * self.plan.y + delay / t_arq_us);
+        }
+        if self.recovery == RecoveryPolicy::Neural
+            && plan.y > 0.0
+            && let Some(feats) = self.last_feats
+        {
+            let (_, y_ml) =
+                crate::ml_residual::apply_residual(self.x, plan.y, &feats, self.dial, p);
+            plan.y = y_ml.clamp(plan.y * 0.88, (plan.y * 1.12).min(y_cap));
+        }
+        if plan.y > 0.0 {
+            // The encoder accumulates `y` in basis points per source packet; keep `s * y >= r`.
+            plan.y += 1e-4;
+        }
+        self.plan = plan;
+    }
+
+    pub(super) fn reset_drain_test(&mut self) {
+        self.drain_rtts = 0;
+        self.drain_budget_us = 0.0;
+        self.drain_sent_bps = 0.0;
+        self.drain_rate_bps = 0.0;
+        self.drain_min_excess_us = f64::MAX;
+    }
+}

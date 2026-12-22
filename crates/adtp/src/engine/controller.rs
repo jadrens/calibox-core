@@ -33,6 +33,9 @@ pub(super) enum ModeController {
         interval_burst_cnt: u64,
         interval_rank_deficit: u16,
         last_unrec_count: u64,
+        tx_src_pkts: u64,
+        tx_src_bytes: u64,
+        selective_fec_budget_bytes: i64,
     },
     /// Explicit Retransmit Mode (`cid & 1 == 1`): zero FEC memory allocation; RACK-TLP + BBRv3/Copa.
     Retransmit {
@@ -52,6 +55,7 @@ impl ModeController {
         fec_fixed_redundancy_bps: u16,
         fixed_k: u8,
         fixed_m: u8,
+        recovery: (crate::config::RecoveryPolicy, f64, bool),
         simd: crate::config::SimdMode,
         replay_window: usize,
         now: Instant,
@@ -66,7 +70,8 @@ impl ModeController {
             fec_enc.set_rs_params(fixed_k, fixed_m);
         }
         let fec_dec = Box::new(FecDecoderManager::new(1, simd, replay_window));
-        let optimizer = Box::new(UtilityOptimizer::new(dial, mss, fec_max_window.min(32)));
+        let mut optimizer = Box::new(UtilityOptimizer::new(dial, mss, fec_max_window.min(32)));
+        optimizer.set_recovery(recovery.0, recovery.1, recovery.2);
         Self::Fec {
             optimizer,
             fec_enc,
@@ -90,6 +95,9 @@ impl ModeController {
             interval_burst_cnt: 0,
             interval_rank_deficit: 0,
             last_unrec_count: 0,
+            tx_src_pkts: 0,
+            tx_src_bytes: 0,
+            selective_fec_budget_bytes: 0,
         }
     }
 

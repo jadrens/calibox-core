@@ -302,7 +302,7 @@ impl FecEncoder {
     /// Dynamically adjust the RLC target block length `K` (e.g. `16 -> 32` under heavy GE burst loss)
     /// without discarding in-progress source symbols.
     pub fn set_target_block_k(&mut self, k: usize) {
-        let clamped = k.clamp(8, self.max_window.clamp(8, 32));
+        let clamped = k.clamp(2, self.max_window.clamp(8, 32));
         self.block_k_override = Some(clamped);
     }
 
@@ -336,7 +336,7 @@ impl FecEncoder {
             FecCodec::XorTail => self.max_window.clamp(4, 8),
             FecCodec::RlcGf256 => {
                 let target = self.block_k_override.unwrap_or(16);
-                target.clamp(8, self.max_window.clamp(8, 32))
+                target.clamp(2, self.max_window.clamp(8, 32))
             }
             FecCodec::RsBlock => self.rs_k,
             FecCodec::None => 0,
@@ -421,7 +421,7 @@ impl FecEncoder {
         }
         match self.codec {
             FecCodec::XorTail | FecCodec::RlcGf256 => {
-                if self.window.len() < 2 || self.repair_credit_bps < 10_000 {
+                if self.window.is_empty() || self.repair_credit_bps < 10_000 {
                     return Vec::new();
                 }
                 let mut out = Vec::new();
@@ -438,6 +438,37 @@ impl FecEncoder {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// Emit a single-packet (`window_len = 1`) selective repair without mutating the active
+    /// coding window or repair credit accumulator. Used to protect short/interactive packets
+    /// while bulk traffic on the same connection runs ARQ-only.
+    pub fn emit_single_packet_repair(&mut self, pn: u64, plain: &[u8]) -> Option<FecRepairOutput> {
+        if !matches!(self.codec, FecCodec::XorTail | FecCodec::RlcGf256) || plain.is_empty() {
+            return None;
+        }
+        let framed = frame_source_symbol(plain);
+        self.next_seed = self.next_seed.wrapping_add(1).max(1);
+        let (repair_meta, repair_payload) = match self.codec {
+            FecCodec::XorTail => (0u32, framed),
+            FecCodec::RlcGf256 => {
+                let seed = self.next_seed;
+                let mut coeff = [0u8; 1];
+                TinyMt32::fill_nonzero_coeffs(seed, &mut coeff);
+                let mut repair = vec![0u8; framed.len()];
+                (self.mul_add)(&mut repair, &framed, coeff[0]);
+                (seed, repair)
+            }
+            _ => unreachable!(),
+        };
+        Some(FecRepairOutput {
+            fec_epoch: self.epoch,
+            codec: self.codec,
+            base_pn: pn,
+            window_len: 1,
+            repair_meta,
+            repair_payload: Bytes::from(repair_payload),
+        })
     }
 
     /// Emit an immediate incremental repair packet for the current sliding window
@@ -1528,5 +1559,75 @@ mod tests {
         hi_dec.on_source_packet(u64::MAX - 1, b"max-1");
         hi_dec.on_source_packet(u64::MAX, b"max");
         assert_eq!(hi_dec.decoded_upto_pn(), u64::MAX);
+    }
+
+    #[test]
+    fn single_packet_repair_recovers_without_disturbing_window() {
+        let mut enc = FecEncoder::new(7, FecCodec::RlcGf256, 32, 2000, SimdMode::Auto);
+        let mut dec = FecDecoder::new(7, SimdMode::Auto, 512);
+        let mut payloads = Vec::new();
+        for pn in 1u64..=10 {
+            let p = vec![(pn * 13) as u8; 180];
+            payloads.push((pn, p.clone()));
+            let _ = enc.on_source_packet(pn, &p);
+            if pn == 4 {
+                // Drop pn=4 and protect it selectively with window_len=1.
+                let rep = enc.emit_single_packet_repair(pn, &p).expect("single repair");
+                assert_eq!(rep.window_len, 1);
+                let rec = dec.on_repair_packet(
+                    rep.codec,
+                    rep.base_pn,
+                    rep.window_len,
+                    rep.repair_meta,
+                    &rep.repair_payload,
+                );
+                assert_eq!(rec.len(), 1);
+                assert_eq!(rec[0].pn, 4);
+                assert_eq!(rec[0].plaintext, p);
+            } else {
+                dec.on_source_packet(pn, &p);
+            }
+        }
+        assert_eq!(enc.window_len(), 10);
+        // Continue feeding up to block boundary and verify normal window repair still works.
+        for pn in 11u64..=16 {
+            let p = vec![(pn * 13) as u8; 180];
+            let reps = enc.on_source_packet(pn, &p);
+            if pn != 12 {
+                dec.on_source_packet(pn, &p);
+            }
+            for r in reps {
+                dec.on_repair_packet(r.codec, r.base_pn, r.window_len, r.repair_meta, &r.repair_payload);
+            }
+        }
+        assert!(dec.recovered_count >= 2, "recovered={}", dec.recovered_count);
+    }
+
+    #[test]
+    fn rlc_dynamic_k_down_to_2_and_midstream_switch() {
+        let mut enc = FecEncoder::new(3, FecCodec::RlcGf256, 32, 5000, SimdMode::Auto);
+        let mut dec = FecDecoder::new(3, SimdMode::Auto, 512);
+        enc.set_target_block_k(2);
+        let mut recovered_total = 0usize;
+        for pn in 1u64..=60 {
+            if pn == 20 {
+                enc.set_target_block_k(16);
+            } else if pn == 36 {
+                enc.set_target_block_k(2);
+            } else if pn == 48 {
+                enc.set_target_block_k(8);
+            }
+            let p = vec![(pn & 0xFF) as u8; 200];
+            let reps = enc.on_source_packet(pn, &p);
+            if pn % 11 != 0 {
+                dec.on_source_packet(pn, &p);
+            }
+            for r in reps {
+                recovered_total += dec
+                    .on_repair_packet(r.codec, r.base_pn, r.window_len, r.repair_meta, &r.repair_payload)
+                    .len();
+            }
+        }
+        assert!(recovered_total >= 4, "recovered_total={recovered_total}");
     }
 }

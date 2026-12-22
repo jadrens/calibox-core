@@ -26,6 +26,7 @@ pub mod gf256;
 pub mod ml_residual;
 pub mod mux;
 pub mod optimizer;
+pub mod recovery_model;
 mod retx_ml;
 pub mod wire;
 
