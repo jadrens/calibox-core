@@ -1,12 +1,20 @@
 name: ADTP Benchmark
 
-# Push to a bench/** branch to run. The benchmarked revision is the pushed commit;
-# BASE_REF is the revision it is compared against on the same runner.
+# Compares two revisions of ADTP. Either push to a bench/** branch (base: main), or run it by
+# hand on any branch and choose the base:
+#   gh workflow run adtp-bench.yml --ref dev -f base=origin/main -f seeds=30
 on:
   push:
     branches:
       - 'bench/**'
   workflow_dispatch:
+    inputs:
+      base:
+        description: Revision to compare against (branch as origin/<name>, tag or commit)
+        default: origin/main
+      seeds:
+        description: Lab seeds per scenario
+        default: '30'
 
 permissions:
   contents: read
@@ -16,9 +24,14 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BASE_REF: origin/before-adtp-recovery-v2
-  SEEDS: 30
+  BASE_REF: ${{ inputs.base || 'origin/main' }}
+  SEEDS: ${{ inputs.seeds || '30' }}
   CARGO_TERM_COLOR: never
+
+# Explicit bash enables pipefail.
+defaults:
+  run:
+    shell: bash
 
 jobs:
   # Wall-clock benchmarks: both revisions alternate on one runner.
@@ -38,12 +51,13 @@ jobs:
           git worktree add --detach "$RUNNER_TEMP/base" "$BASE_REF"
           cargo build --release --locked -p calibox-adtp --example adtp_bench --example adtp_lab --example recovery_bench
           cp target/release/examples/{adtp_bench,adtp_lab,recovery_bench} bin/
-          (cd "$RUNNER_TEMP/base" && CARGO_TARGET_DIR="$RUNNER_TEMP/base-target" cargo build --release --locked -p calibox-adtp --example adtp_bench)
-          cp "$RUNNER_TEMP/base-target/release/examples/adtp_bench" bin/adtp_bench_base
+          (cd "$RUNNER_TEMP/base" && CARGO_TARGET_DIR="$RUNNER_TEMP/base-target" cargo build --release --locked -p calibox-adtp --example adtp_bench --example adtp_lab)
+          for b in adtp_bench adtp_lab; do cp "$RUNNER_TEMP/base-target/release/examples/$b" "bin/${b}_base"; done
+          echo "base $(git rev-parse "$BASE_REF^{commit}")  new $GITHUB_SHA" | tee out/revisions.txt
       - uses: actions/upload-artifact@v4
         with:
           name: lab-bin
-          path: bin/adtp_lab
+          path: bin/adtp_lab*
       - name: Run alternating rounds
         run: |
           lscpu | tee out/cpu.txt
@@ -52,7 +66,7 @@ jobs:
             timeout 300 ./bin/adtp_bench_base > "out/base_$i.txt" 2>&1
             timeout 300 ./bin/adtp_bench > "out/new_$i.txt" 2>&1
           done
-          tail -n +1 out/base_*.txt out/new_*.txt
+          { echo "## Real UDP loopback"; cat out/revisions.txt; echo; python3 docs/adtp_lab_results/compare_loopback.py out; } | tee out/summary.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -67,18 +81,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [legacy, default, analytic-noexo]
+        include:
+          - { name: base, bin: adtp_lab_base, variant: default }
+          - { name: new, bin: adtp_lab, variant: default }
+          - { name: legacy, bin: adtp_lab, variant: legacy }
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: lab-bin
       - run: |
-          chmod +x adtp_lab
-          ./adtp_lab --seeds "$SEEDS" --variant "${{ matrix.variant }}" --json "${{ matrix.variant }}.json" > "${{ matrix.variant }}.md"
+          chmod +x adtp_lab*
+          "./${{ matrix.bin }}" --seeds "$SEEDS" --variant "${{ matrix.variant }}" --json "${{ matrix.name }}.json" > "${{ matrix.name }}.md"
       - uses: actions/upload-artifact@v4
         with:
-          name: lab-${{ matrix.variant }}
-          path: ${{ matrix.variant }}.*
+          name: lab-${{ matrix.name }}
+          path: ${{ matrix.name }}.*
 
   compare:
     needs: lab
@@ -90,15 +107,15 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          pattern: lab-*
+          pattern: lab-{base,new,legacy}
           path: lab
           merge-multiple: true
       - run: |
-          for v in default analytic-noexo; do
-            python3 docs/adtp_lab_results/compare.py lab/legacy.json "lab/$v.json" > "lab/$v.vs-legacy.md"
-            { echo "## legacy -> $v"; cat "lab/$v.vs-legacy.md"; } >> "$GITHUB_STEP_SUMMARY"
+          for b in base legacy; do
+            python3 docs/adtp_lab_results/compare.py "lab/$b.json" lab/new.json > "lab/new.vs-$b.md"
+            { echo "## Lab: $b -> new"; cat "lab/new.vs-$b.md"; } >> "$GITHUB_STEP_SUMMARY"
           done
       - uses: actions/upload-artifact@v4
         with:
           name: comparison
-          path: lab/*.vs-legacy.md
+          path: lab/new.vs-*.md
