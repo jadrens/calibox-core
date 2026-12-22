@@ -19,17 +19,15 @@ users:
 
 Global users. They can be referenced by inbounds for authentication and by outbounds for credentials, and they carry a shared traffic quota.
 
-## UserObject
-
 **`name`**: `string`
 
 The name of the user. Required. It must be unique. It is referenced by `IN-USER`, `/users` and `user: <name>`.
 
-**`id`**: `string` | `u64`
+**`id`**: `string` | `integer`
 
 The ID of the user. Optional. It must be unique. It is referenced by `IN-USER-ID` and `user: { id: ... }`.
 
-**`traffic-limit`**: `u64` | `string`
+**`traffic-limit`**: `integer` | `string`
 
 The traffic quota. Accepts a positive number of bytes or a string with an SI or IEC unit (`B..PB`, `KiB..PiB`). If not specified, traffic is unlimited.
 
@@ -51,7 +49,7 @@ The VLESS UUID. Optional.
 
 **`short-id`**: `string`
 
-A hex string of even length with `0..=16` characters. Optional. Requires `uuid`.
+A hex string of even length with `0–16` characters. Optional. Requires `uuid`.
 
 Each user must set at least one of `password`, `short-password` and `uuid`.
 

@@ -66,19 +66,19 @@ Controls process lookup. Available values: `always`, `strict`, `off`. The defaul
 
 Under `hidepid`, reading `/proc` entries of other UIDs requires `CAP_SYS_PTRACE`.
 
-**`enable-persist-runtime-config`**: `bool`
+**`enable-persist-runtime-config`**: `boolean`
 
 Whether to save changes made through `PATCH /configs` to `<data-dir>/config.db`. Default value is `false`.
 
-**`enable-save-test-history`**: `bool`
+**`enable-save-test-history`**: `boolean`
 
 Whether to save delay test results to `<data-dir>/history.db`. Up to 10 entries are kept per target. Default value is `false`.
 
-**`enable-unified-delay`**: `bool`
+**`enable-unified-delay`**: `boolean`
 
 Whether delay tests exclude the TCP and TLS handshakes and count only the HTTP round trip. Default value is `false`.
 
-**`on-unprivileged`**: `string` | [OnUnprivilegedObject](#onunprivilegedobject)
+**`on-unprivileged`**: `string` | [`object`](#config-on-unprivileged)
 
 What to do when a required Linux capability or `/dev/net/tun` is not available, for example on non-root Android or for an unprivileged desktop user. Default value is `error`.
 
@@ -87,11 +87,11 @@ The value is either an object or one of these strings:
 - `error`: startup fails.
 - `degrade`: safe fallbacks are applied and structured warnings are reported.
 
-**`updates`**: [UpdatesObject](#updatesobject)
+**`updates`**: [`object`](#config-updates)
 
 Online updates for the core, Geo data and the web UI. Optional.
 
-## OnUnprivilegedObject
+## `config.on-unprivileged`
 
 ```yaml
 config:
@@ -121,7 +121,7 @@ The behavior of fields that are not set. Available values: `error`, `degrade`. D
 
 How to handle listen ports `< 1024` in `api`, `dns` and `inbounds` without `CAP_NET_BIND_SERVICE`. Accepts `error`, `skip`, a formula string such as `"x + 10000"`, or an object `{ overrides, formula, on-conflict }`.
 
-Formulas are evaluated on integers. They support `x` (alias `port`), `+ - * / %`, parentheses and ternary comparisons (`< <= > >= == != ? :`). The result must be in `1024..=65535`. `on-conflict` accepts `error` (default) or `skip`.
+Formulas are evaluated on integers. They support `x` (alias `port`), `+ - * / %`, parentheses and ternary comparisons (`< <= > >= == != ? :`). The result must be in `1024–65535`. `on-conflict` accepts `error` (default) or `skip`.
 
 **`adtp-ftcp` / `adtp-ftcp-mimic` / `adtp-ftcp-tun`**: `string` | `object`
 
@@ -132,7 +132,7 @@ How to handle ADTP Fake-TCP when `CAP_BPF`, `CAP_NET_ADMIN`, `/dev/net/tun` or L
 - `fallback-tcp`, with the alias `tcp`
 - `disable`
 
-The object form is `{ action, port }`. `port` is an optional formula for the fallback port, and its result must be in `1..=65535`.
+The object form is `{ action, port }`. `port` is an optional formula for the fallback port, and its result must be in `1–65535`.
 
 **`tun`**: `string`
 
@@ -156,7 +156,7 @@ Reserved for eBPF TCP congestion control. Available values: `error`, `kernel-def
 
 > Note: Each fallback produces a structured `RuntimeWarning`. It is printed to stderr during startup and `--check`, logged through `tracing::warn!` (visible in `/logs`), and listed by `GET /warnings`. `GET /configs` also returns `on-unprivileged` and `warnings-count`.
 
-## UpdatesObject
+## `config.updates`
 
 ```yaml
 config:
@@ -175,13 +175,13 @@ config:
       url: 'https://updates.example.org/ui.zip'
 ```
 
-**`enable-auto`**: `bool`
+**`enable-auto`**: `boolean`
 
 Whether to run scheduled updates in the background. Default value is `false`.
 
-**`interval`**: `int` | `string`
+**`interval`**: `integer` | `string`
 
-The update interval. Default value is `24h`. Accepts integer seconds or a string with the unit `s`, `m`, `h`, `d` or `w`. The valid range is `1s..=365d`.
+The update interval. Default value is `24h`. Accepts integer seconds or a string with the unit `s`, `m`, `h`, `d` or `w`. The valid range is `1s–365d`.
 
 **`core` / `geoip` / `geosite` / `ui`**: `{ url, enable-auto?, interval? }`
 

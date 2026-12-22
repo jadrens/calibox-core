@@ -1,0 +1,84 @@
+## `transport.config.tcp-congestion`
+
+```yaml
+tcp-congestion:
+  algorithm: bbr
+  prefer: ebpf
+  bbr-profile: standard
+  warm-start: true
+  bbr-overrides:
+    warm-cwnd-cap: 768
+    warm-rounds: 1
+
+# Or fixed-rate Brutal
+tcp-congestion:
+  algorithm: brutal
+  prefer: ebpf
+  brutal-rate: 100 Mbps
+  brutal-cwnd-gain: 2.0
+```
+
+Applies to the current TCP socket and never changes the global `sysctl`. Each side is configured independently. See `tools/tcp-cc/README.md` for building, loading and runtime tuning.
+
+**`algorithm`**: `string`
+
+The congestion control algorithm. Available values:
+
+- `bbr`: the default on `dirtls-reality-vision`.
+- `brutal`: sends at a fixed rate.
+- `system`: does not override the OS setting. No other field is accepted.
+
+**`prefer`**: `string`
+
+Which implementation is tried first. Available values: `ebpf`, `kernel`. Default value is `ebpf`. The other implementation is used as the fallback. If neither is available, the OS default is kept.
+
+The table lists the names in the order they are tried:
+
+| `algorithm` | `prefer: ebpf` | `prefer: kernel` |
+| --- | :---: | :---: |
+| `bbr` | `cb_bbr*`, then `bbr` | `bbr`, then `cb_bbr*` |
+| `brutal` | `cb_brutal`, then `brutal` | `brutal`, then `cb_brutal` |
+
+**`bbr-profile`**: `string`
+
+The BBR profile. This option is only valid with `algorithm: bbr`. Available values: `conservative`, `standard`, `aggressive`, `insane`. Default value is `standard`. The kernel `bbr` ignores it.
+
+| Profile | TCP name | Startup pacing / cwnd | Stall rounds | Send warm cap (pkts) | RX-only warm cap (pkts) | Warm pacing / BDP | Max warm rounds |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `conservative` | `cb_bbr_cons` | `2.25 / 2` | `2` | `96` | `16` | `75% / 75%` | `3` |
+| `standard` | `cb_bbr` | `2.77 / 2` | `3` | `384` | `32` | `100% / 100%` | `4` |
+| `aggressive` | `cb_bbr_aggr` | `3.5 / 2.5` | `4` | `1536` | `64` | `100% / 100%` | `6` |
+| `insane` | `cb_bbr_insane` | `5 / 3` | `5` | No profile cap | `96` | `125% / 125%` | `8` |
+
+**`warm-start`**: `boolean`
+
+Whether to start from the peak rate learned from earlier connections. Default value is `true`. This option is only valid with `algorithm: bbr` on eBPF. Learned peaks are keyed by `(scope, net_gen, peer IP)`.
+
+**`brutal-rate`**: `string` | `integer`
+
+The target sending rate. Required for `algorithm: brutal`. The valid range is `500 Kbps to 1 Tbps`.
+
+**`brutal-cwnd-gain`**: `number`
+
+The window gain for `algorithm: brutal`. Optional. Default value is `2.0`. The valid range is `0.5–8.0`.
+
+**`bbr-overrides`**: `object`
+
+Overrides individual BBR parameters for each socket. Optional. This option is only valid with `algorithm: bbr` on eBPF. Omitted keys keep the value of the selected `bbr-profile`. An explicit `0` is applied as is. Unknown or duplicate keys cause an error.
+
+The values are captured per socket. They do not change the shared profile table, and later `ctl.py set` calls do not affect them. Gain multipliers are limited to `16` and rounded to `1/256`. After rounding they must be `> 0`, except for `extra-acked-gain`.
+
+| Group | Keys | Bounds / Notes |
+| --- | --- | --- |
+| Gains (8) | `startup-pacing-gain`, `startup-cwnd-gain`, `drain-gain`, `cwnd-gain`, `probe-up-gain`, `probe-down-gain`, `full-bw-thresh` | `0 < gain <= 16` (must be `> 0` after rounding) |
+| Gain | `extra-acked-gain` | `0 <= gain <= 16` (can be `0` after rounding) |
+| Model thresholds (6) | `full-bw-cnt` | `1–255` (consecutive rounds without growth) |
+| | `startup-loss-pct`, `loss-thresh-pct` | `0–100` (loss percentage that triggers) |
+| | `min-rtt-win-ms` | `1–3600000` (min-RTT filter window, ms) |
+| | `probe-rtt-ms` | `0–60000` (ProbeRTT duration, ms) |
+| | `cwnd-min-target` | `1–65535` (minimum cwnd, packets) |
+| Warm start (6) | `warm-cwnd-cap` | `0–4294967295` (cap from send history, packets; `0` removes the profile cap) |
+| | `warm-rx-cwnd-cap` | `0–4294967295` (cap from receive history only, packets; `0` disables expansion) |
+| | `warm-pacing-pct`, `warm-bdp-pct` | `0–1000` (pacing / BDP percentage during warm start) |
+| | `warm-rounds` | `0–255` (maximum warm start rounds) |
+| | `downgrade-pct` | `0–100` (delivery ratio percentage for downgrading the peak) |

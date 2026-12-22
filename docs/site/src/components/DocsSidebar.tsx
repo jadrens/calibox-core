@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
@@ -38,7 +38,6 @@ import NetworkCheckIcon from "@mui/icons-material/NetworkCheck";
 import LoginIcon from "@mui/icons-material/LoginOutlined";
 import LogoutIcon from "@mui/icons-material/LogoutOutlined";
 import type { SvgIconComponent } from "@mui/icons-material";
-import { useReadingHeadings, type Heading } from "./reading/ReadingProgressContext";
 import { normalizePathname } from "@lib/site";
 import type { CategoryInfo, DocCategory, DocMeta } from "@lib/docs";
 import { stripLocalePrefix, UI_STRINGS, withLocalePath, type Locale } from "@lib/i18n";
@@ -52,7 +51,6 @@ interface SidebarLeaf {
   label: string;
   href: string;
   slug: string;
-  hash?: string;
   hint?: string;
   mono?: boolean;
   icon?: SvgIconComponent;
@@ -90,51 +88,40 @@ function getConfigTopItems(locale: Locale): readonly SidebarLeaf[] {
   ];
 }
 
-function getInboundsItems(locale: Locale): readonly SidebarLeaf[] {
-  const s = UI_STRINGS[locale].sidebar;
-  const p = (path: string) => withLocalePath(path, locale);
-  return [
-    { label: s.commonFields, href: p("/docs/config/inbounds/"), slug: "config/inbounds", hash: "" },
-    { label: "HTTP", href: p("/docs/config/inbounds/#http"), slug: "config/inbounds", hash: "http" },
-    { label: "HTTPS", href: p("/docs/config/inbounds/#https"), slug: "config/inbounds", hash: "https" },
-    { label: "SOCKS5", href: p("/docs/config/inbounds/#socks5"), slug: "config/inbounds", hash: "socks5" },
-    { label: "Mixed", href: p("/docs/config/inbounds/#mixed"), slug: "config/inbounds", hash: "mixed" },
-    { label: "TPROXY", href: p("/docs/config/inbounds/#tproxy"), slug: "config/inbounds", hash: "tproxy" },
-    { label: "Shadowsocks", href: p("/docs/config/inbounds/#shadowsocks"), slug: "config/inbounds", hash: "shadowsocks" },
-    { label: "Hysteria 2", href: p("/docs/config/inbounds/#hysteria-2"), slug: "config/inbounds", hash: "hysteria-2" },
-    { label: "VLESS", href: p("/docs/config/inbounds/#vless"), slug: "config/inbounds", hash: "vless" },
-    { label: "ADTP", href: p("/docs/config/inbounds/#adtp"), slug: "config/inbounds", hash: "adtp" },
-  ];
-}
+const PROXY_PAGES: Record<"inbounds" | "outbounds", readonly (readonly [label: string, page: string])[]> = {
+  inbounds: [
+    ["HTTP", "http"],
+    ["HTTPS", "https"],
+    ["SOCKS5", "socks5"],
+    ["Mixed", "mixed"],
+    ["TPROXY", "tproxy"],
+    ["Shadowsocks", "shadowsocks"],
+    ["Hysteria 2", "hysteria2"],
+    ["VLESS", "vless"],
+  ],
+  outbounds: [
+    ["Direct", "direct"],
+    ["Reject", "reject"],
+    ["HTTP", "http"],
+    ["HTTPS", "https"],
+    ["SOCKS5", "socks5"],
+    ["Shadowsocks", "shadowsocks"],
+    ["Hysteria 2", "hysteria2"],
+    ["VLESS", "vless"],
+  ],
+};
 
-function getOutboundsItems(locale: Locale): readonly SidebarLeaf[] {
-  const s = UI_STRINGS[locale].sidebar;
-  const p = (path: string) => withLocalePath(path, locale);
-  return [
-    { label: s.commonFields, href: p("/docs/config/outbounds/"), slug: "config/outbounds", hash: "" },
-    { label: "Direct", href: p("/docs/config/outbounds/#direct"), slug: "config/outbounds", hash: "direct" },
-    { label: "Reject", href: p("/docs/config/outbounds/#reject"), slug: "config/outbounds", hash: "reject" },
-    { label: "HTTP", href: p("/docs/config/outbounds/#http"), slug: "config/outbounds", hash: "http" },
-    { label: "HTTPS", href: p("/docs/config/outbounds/#https"), slug: "config/outbounds", hash: "https" },
-    { label: "SOCKS5", href: p("/docs/config/outbounds/#socks5"), slug: "config/outbounds", hash: "socks5" },
-    { label: "Shadowsocks", href: p("/docs/config/outbounds/#shadowsocks"), slug: "config/outbounds", hash: "shadowsocks" },
-    { label: "Hysteria 2", href: p("/docs/config/outbounds/#hysteria-2"), slug: "config/outbounds", hash: "hysteria-2" },
-    { label: "VLESS", href: p("/docs/config/outbounds/#vless"), slug: "config/outbounds", hash: "vless" },
-    { label: "ADTP", href: p("/docs/config/outbounds/#adtp"), slug: "config/outbounds", hash: "adtp" },
-  ];
+function getProxyItems(kind: keyof typeof PROXY_PAGES, locale: Locale): readonly SidebarLeaf[] {
+  return PROXY_PAGES[kind].map(([label, page]) => {
+    const slug = `config/${kind}/${page}`;
+    return { label, slug, href: withLocalePath(`/docs/${slug}/`, locale) };
+  });
 }
 
 function inferActiveCategory(slug: string): DocCategory {
   if (slug.startsWith("protocols/")) return "protocols";
   if (slug.startsWith("other/")) return "other";
   return "config";
-}
-
-function isLeafActive(leaf: SidebarLeaf, currentSlug: string, currentHash: string): boolean {
-  if (currentSlug !== leaf.slug) return false;
-  if (leaf.hash === undefined) return true;
-  if (leaf.hash === "") return currentHash === "";
-  return currentHash === leaf.hash;
 }
 
 const MONO_FONT = '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
@@ -148,7 +135,6 @@ function SidebarLinkRow({
   mono,
   icon: Icon,
   onNavigate,
-  inPage,
 }: {
   label: string;
   href: string;
@@ -158,38 +144,13 @@ function SidebarLinkRow({
   mono?: boolean;
   icon?: SvgIconComponent;
   onNavigate?: () => void;
-  inPage?: boolean;
 }) {
-  const handleClick = (e: React.MouseEvent<HTMLAnchorElement>) => {
-    if (inPage) {
-      const idx = href.indexOf("#");
-      const hash = idx >= 0 ? href.slice(idx + 1) : "";
-      const targetId = decodeURIComponent(hash);
-      const behavior: ScrollBehavior = window.matchMedia("(prefers-reduced-motion: reduce)").matches
-        ? "instant"
-        : "smooth";
-      if (targetId) {
-        const el = document.getElementById(targetId);
-        if (el) {
-          e.preventDefault();
-          el.scrollIntoView({ behavior, block: "start" });
-          window.history.pushState(window.history.state, "", `#${encodeURIComponent(targetId)}`);
-        }
-      } else {
-        e.preventDefault();
-        window.scrollTo({ top: 0, behavior });
-        window.history.pushState(window.history.state, "", window.location.pathname);
-      }
-    }
-    onNavigate?.();
-  };
-
   return (
     <ListItem disablePadding sx={{ minWidth: 0 }}>
       <ListItemButton
         component={Link}
         href={href}
-        onClick={handleClick}
+        onClick={onNavigate}
         selected={active}
         aria-current={active ? "page" : undefined}
         sx={(theme) => ({
@@ -285,7 +246,6 @@ function CollapsibleProtocolGroup({
   expanded,
   onToggle,
   currentSlug,
-  currentHash,
   onNavigate,
 }: {
   title: string;
@@ -295,11 +255,8 @@ function CollapsibleProtocolGroup({
   expanded: boolean;
   onToggle: () => void;
   currentSlug: string;
-  currentHash: string;
   onNavigate?: () => void;
 }) {
-  const hasActive = items.some((item) => currentSlug === item.slug && item.hash !== undefined);
-
   return (
     <Box>
       <Button
@@ -317,7 +274,7 @@ function CollapsibleProtocolGroup({
           minHeight: 32,
           borderRadius: 1.5,
           textTransform: "none",
-          color: hasActive ? "text.secondary" : "text.secondary",
+          color: "text.secondary",
           "&:hover": { bgcolor: "action.hover", color: "text.primary" },
         }}
       >
@@ -369,9 +326,8 @@ function CollapsibleProtocolGroup({
               key={`${title}-${item.href}`}
               label={item.label}
               href={item.href}
-              active={isLeafActive(item, currentSlug, currentHash)}
+              active={currentSlug === item.slug}
               onNavigate={onNavigate}
-              inPage={currentSlug === item.slug}
             />
           ))}
         </List>
@@ -412,28 +368,12 @@ function SidebarContent({
 }) {
   const s = UI_STRINGS[locale].sidebar;
   const activeCategory = inferActiveCategory(currentSlug);
-  const { headings, activeHeadingId } = useReadingHeadings();
   const [inboundsOpen, setInboundsOpen] = useState(true);
   const [outboundsOpen, setOutboundsOpen] = useState(true);
 
   const configTopItems = useMemo(() => getConfigTopItems(locale), [locale]);
-  const inboundsItems = useMemo(() => getInboundsItems(locale), [locale]);
-  const outboundsItems = useMemo(() => getOutboundsItems(locale), [locale]);
-
-  // The deepest sidebar entry whose section contains the heading being read.
-  const currentHash = useMemo(() => {
-    const items = [...inboundsItems, ...outboundsItems].filter((i) => i.slug === currentSlug && i.hash);
-    const find = (hs: Heading[], section: string): string | null => {
-      for (const h of hs) {
-        const own = items.some((i) => i.hash === h.id) ? h.id : section;
-        if (h.id === activeHeadingId) return own;
-        const nested = find(h.children, own);
-        if (nested !== null) return nested;
-      }
-      return null;
-    };
-    return find(headings, "") ?? "";
-  }, [headings, activeHeadingId, inboundsItems, outboundsItems, currentSlug]);
+  const inboundsItems = useMemo(() => getProxyItems("inbounds", locale), [locale]);
+  const outboundsItems = useMemo(() => getProxyItems("outbounds", locale), [locale]);
 
   const activeDocs = useMemo(() => {
     return groups.find((g) => g.category.id === activeCategory)?.docs ?? [];
@@ -473,7 +413,6 @@ function SidebarContent({
             expanded={inboundsOpen}
             onToggle={() => setInboundsOpen((prev) => !prev)}
             currentSlug={currentSlug}
-            currentHash={currentHash}
             onNavigate={onNavigate}
           />
 
@@ -487,7 +426,6 @@ function SidebarContent({
             expanded={outboundsOpen}
             onToggle={() => setOutboundsOpen((prev) => !prev)}
             currentSlug={currentSlug}
-            currentHash={currentHash}
             onNavigate={onNavigate}
           />
         </Box>
@@ -508,6 +446,9 @@ function SidebarContent({
   );
 }
 
+// Every page mounts its own sidebar, so the scroll position is kept here between pages.
+let savedScrollTop = 0;
+
 export function DocsSidebar({
   groups,
   activeSlug,
@@ -520,10 +461,28 @@ export function DocsSidebar({
   const pathname = stripLocalePrefix(normalizePathname(usePathname() ?? "/"));
   const currentSlug =
     activeSlug ?? (pathname.startsWith("/docs/") ? pathname.slice("/docs/".length) : "");
+  const asideRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    const aside = asideRef.current;
+    if (!aside) return;
+    aside.scrollTop = savedScrollTop;
+    const active = aside.querySelector('[aria-current="page"]');
+    if (!active) return;
+    const box = aside.getBoundingClientRect();
+    const row = active.getBoundingClientRect();
+    if (row.top < box.top || row.bottom > box.bottom) {
+      aside.scrollTop += row.top - box.top - (box.height - row.height) / 2;
+    }
+  }, [currentSlug]);
 
   return (
     <Box
       component="aside"
+      ref={asideRef}
+      onScroll={(e: React.UIEvent<HTMLElement>) => {
+        savedScrollTop = e.currentTarget.scrollTop;
+      }}
       sx={(theme) => ({
         width: "100%",
         minWidth: 0,

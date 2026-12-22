@@ -71,7 +71,7 @@ FEC 模式（`cid & 1 == 0`）为默认模式．该模式关闭 BBR/Copa，由�
 
 用户态 UDP 套接字开启 `SO_NO_CHECK`（IPv6 为 `UDP_NO_CHECK6_TX`/`RX`），并在载荷前写入 12B 控制头（`"MMC"` + `flags` + `seq` + `ack_seq`）．由于 `8B udphdr + 12B mimic_hdr == 20B tcphdr`，`tc/egress` 与 `xdp`/`tc/ingress` 可以原地完成 UDP 与 Fake-TCP 的互相转换，无需调用 `bpf_skb_adjust_room`．在 Linux 上强制使用 `IP_PMTUDISC_PROBE`（`DF=1`），防止 IP 分片绕过 XDP．
 
-服务端可以设置 `transport.config.allow-udp-fallback: true`（默认为 `false`），在同一 UDP 端口上兼收原生 `adtp-udp` 报文并直接回复．客户端没有特权时的行为由 [`config.on-unprivileged`](/docs/config/config/#onunprivilegedobject) 决定，可选值为 `error`、`fallback-udp`、`fallback-tcp` 和 `disable`，均支持可选的回落端口公式．
+服务端可以设置 `transport.config.allow-udp-fallback: true`（默认为 `false`），在同一 UDP 端口上兼收原生 `adtp-udp` 报文并直接回复．客户端没有特权时的行为由 [`config.on-unprivileged`](/docs/config/config/#config-on-unprivileged) 决定，可选值为 `error`、`fallback-udp`、`fallback-tcp` 和 `disable`，均支持可选的回落端口公式．
 
 ### `adtp-ftcp-tun` 隔离 NAT
 
@@ -88,8 +88,66 @@ NAT 规则由 Rust 代码经 `NETLINK_NETFILTER` 直接下发：服务端使用 
 - `congestion.ml-startup` 默认为 `false`，仅适用于 `auto`/`bbr3`．
 - `startup-overrides` 可单独覆盖 22 项参数，包括通用 5 项、FEC 专用 8 项和纯重传专用 9 项．省略的项沿用所选的 `startup` 档位．使用时要求算法为 `auto`/`bbr3` 且 `ml-startup: false`，不能与 `ml-startup` 同时启用．
 
-完整参数与校验约束见 [inbounds / ADTP](/docs/config/inbounds/#adtp)．
+完整参数与校验约束见[配置](#配置)．
 
-`fec.recovery` 决定如何计算冗余．默认的 `analytic` 在发送端有积压时只用重传，其他情况下加入 FEC 冗余．可选值见 [`fec`](/docs/config/inbounds/#adtp)．
+`fec.recovery` 决定如何计算冗余．默认的 `analytic` 在发送端有积压时只用重传，其他情况下加入 FEC 冗余．可选值见 [`fec`](#服务端配置)．
 
 完整 YAML 参数与双端示例见 [配置概览](/docs/config/overview/) 与 [ADTP 参数说明](/docs/config/overview/#完整配置（全量选项-yaml）)．
+
+## 配置
+
+ADTP 不是独立的入站或出站类型，而是 `ss`、`ss2022` 和 `vless` 的一种 `transport`，参数写在 `transport.config` 中．
+
+### 服务端配置
+
+```yaml
+inbounds:
+  - name: vless-adtp
+    type: vless
+    listen: '0.0.0.0:8443'
+    users:
+      - uuid: '<UUID>'
+    transport:
+      type: adtp-ftcp-mimic
+      config:
+        cipher: none
+        mode: fec
+        dial: 0
+        startup: normal
+```
+
+**`transport.type`**: `string`
+
+ADTP 的承载方式．
+
+- `adtp-udp`：标准 UDP，不需要特权．
+- `adtp-ftcp-mimic`：用 eBPF TCX/XDP 构造 Fake-TCP．需要 `CAP_BPF` 和 `CAP_NET_ADMIN`，以及 Linux 5.10+．
+- `adtp-ftcp-tun`：用用户态 TUN 和 `nf_tables` NAT 构造 Fake-TCP．需要 `CAP_NET_ADMIN`．
+
+<!-- quote: adtp-common -->
+
+<!-- quote: adtp-server -->
+
+### 客户端配置
+
+```yaml
+outbounds:
+  - name: vless-adtp
+    type: vless
+    server: relay.example.org
+    port: 8443
+    uuid: '<UUID>'
+    transport:
+      type: adtp-ftcp-mimic
+      config:
+        cipher: none
+        mode: fec
+        dial: 0
+        startup: normal
+```
+
+ADTP 出站不支持 `dialer-proxy`．
+
+<!-- quote: adtp-common -->
+
+<!-- quote: adtp-client -->

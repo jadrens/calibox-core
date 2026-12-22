@@ -30,7 +30,7 @@ mitm:
 
 在本地解密 HTTPS，并重写 HTTP(S) 报文．MITM 与 [capture / 抓包](/docs/config/capture/) 都关闭时，TCP 仍走零拷贝直通．
 
-**`enable`**: `bool`
+**`enable`**: `boolean`
 
 是否启用 MITM．默认为 `false`．运行时可以通过 `PATCH /capture/status` 开关．
 
@@ -42,35 +42,35 @@ CA 证书和私钥的路径．可选，两者必须同时配置．省略时在 `
 
 缓存 CA 和叶证书的 SQLite 文件路径．可选．叶证书有效期为 365 天，按 LRU 最多缓存 `512` 张．
 
-**`hosts`**: `[string]`
+**`hosts`**: `字符串列表`
 
 需要解密的主机列表．默认为 `[]`．支持精确域名、`*.`、`*suffix`、`*` 和 IP．通配符不能出现在中间，例如 `a*.example.com`．
 
-**`excluded-hosts`**: `[string]`
+**`excluded-hosts`**: `字符串列表`
 
 不解密的主机列表．默认为 `[]`．优先级高于 `hosts`．
 
-**`skip-cert-verify`**: `bool`
+**`skip-cert-verify`**: `boolean`
 
 连接上游源站时是否跳过 TLS 证书校验．默认为 `false`．
 
-**`max-body-size`**: `usize`
+**`max-body-size`**: `integer`
 
-可改写的正文大小上限．默认为 `4194304`（4 MiB），取值范围为 `1..=64 MiB`．超出上限的正文直接流式转发，不改写．
+可改写的正文大小上限．默认为 `4194304`（4 MiB），取值范围为 `1 to 64 MiB`．超出上限的正文直接流式转发，不改写．
 
-**`rewrites`**: \[[RewriteObject](#rewriteobject)\]
+**`rewrites`**: [`对象列表`](#mitm-rewrites)
 
 结构化重写规则列表．默认为 `[]`．
 
-**`rewrite-rules`**: `[string]`
+**`rewrite-rules`**: `字符串列表`
 
 单行重写规则列表，使用 Surge、Loon 或 QX 语法．默认为 `[]`．
 
-**`module-files`**: `[string]`
+**`module-files`**: `字符串列表`
 
 外部模块文件的路径列表，支持 `.sgmodule` 和 `.conf`．默认为 `[]`．
 
-## RewriteObject
+## `mitm.rewrites`
 
 ```yaml
 mitm:

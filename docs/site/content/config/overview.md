@@ -25,65 +25,65 @@ proxy: {}
 
 配置文件只接受 `.yaml` 和 `.yml` 后缀．相对路径以 YAML 文件所在目录为基准．
 
-根结构体启用了 `#[serde(deny_unknown_fields, rename_all = "kebab-case")]`，遇到未知字段时解析报错．
+字段名写错或不存在时会直接报错，不会被忽略．
 
-**`config`**: [ConfigObject](/docs/config/config/)
+**`config`**: [`object`](/docs/config/config/)
 
 内核运行参数，包括数据目录、日志、进程查询、持久化和在线更新．
 
-**`perf`**: [PerfObject](/docs/config/perf/)
+**`perf`**: [`object`](/docs/config/perf/)
 
 性能参数，包括预设档位、IP 和域名匹配器、缓存大小、内存分配器与 SIMD．默认为 `profile: client`（兼容别名 `balanced`）．
 
-**`stats`**: [StatsObject](/docs/config/stats/)
+**`stats`**: [`object`](/docs/config/stats/)
 
 流量统计开关，以及 `stat.db` 持久化设置．默认跟随 `api.enable`．
 
-**`api`**: [ApiObject](/docs/config/api/)
+**`api`**: [`object`](/docs/config/api/)
 
 REST/WebSocket 控制器与 `/ui` 静态面板．默认为 `enable: false`．接口列表见 [WebAPI](/docs/other/webapi/)．
 
-**`users`**: \[[UserObject](/docs/config/users/)\]
+**`users`**: [`对象列表`](/docs/config/users/)
 
 全局用户列表，可以用 `traffic-limit` 设置跨入站共享的流量配额．默认为空数组．
 
-**`inbounds`**: \[[InboundObject](/docs/config/inbounds/)\]
+**`inbounds`**: [`对象列表`](/docs/config/inbounds/)
 
 入站监听器列表．必填，至少包含 1 项．
 
-**`outbounds`**: \[[OutboundObject](/docs/config/outbounds/)\]
+**`outbounds`**: [`对象列表`](/docs/config/outbounds/)
 
 出站节点列表．`DIRECT` 与 `REJECT` 始终内置，可以用同名节点覆盖．
 
-**`groups`**: \[[GroupObject](/docs/config/group/)\]
+**`groups`**: [`对象列表`](/docs/config/group/)
 
 策略组列表，包括 `select` 选择组与 `dialer` 前置拨号组．默认为空数组．
 
-**`route`**: `[string]`
+**`route`**: `字符串列表`
 
 路由规则列表，按顺序匹配．必填，至少包含 1 项．`SLOT` 用于标记动态规则的插入位置，`LUA` 用于调用选路脚本．详见 [route / 路由](/docs/config/route/)．
 
-**`qos`**: [QosObject](/docs/config/qos/)
+**`qos`**: [`object`](/docs/config/qos/)
 
 按路由规则分配带宽权重与限速。默认 `enable: false`。
 
-**`dns`**: [DnsObject](/docs/config/dns/)
+**`dns`**: [`object`](/docs/config/dns/)
 
 Fake-IP DNS 服务，支持 IPv4 和 IPv6，并可设置上游解析器、静态 `hosts` 与 53 端口劫持．默认为 `enable: true`，监听 `127.0.0.1:1053`．
 
-**`sniffer`**: [SnifferObject](/docs/config/sniffer/)
+**`sniffer`**: [`object`](/docs/config/sniffer/)
 
 从首包中嗅探 HTTP `Host`、TLS SNI 与 QUIC Initial SNI．默认为 `enable: false`．
 
-**`mitm`**: [MitmObject](/docs/config/mitm/)
+**`mitm`**: [`object`](/docs/config/mitm/)
 
 本地 HTTPS 解密，包括根 CA 与 Rewrite 规则．默认为 `enable: false`．
 
-**`capture`**: [CaptureObject](/docs/config/capture/)
+**`capture`**: [`object`](/docs/config/capture/)
 
 抓取 HTTP 和 MITM HTTPS 报文，存入环形缓冲．默认为 `enable: false`．
 
-**`proxy`**: [ProxyObject](/docs/config/tun/)
+**`proxy`**: [`object`](/docs/config/tun/)
 
 透明代理 `tun` 与桌面系统代理 `system-proxy`．默认不启用．
 

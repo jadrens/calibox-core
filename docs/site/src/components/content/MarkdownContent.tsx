@@ -11,11 +11,13 @@ import rehypeHighlight from "rehype-highlight";
 import { Box, Typography } from "@mui/material";
 import CodeBlock from "./CodeBlock";
 import { useReadingProgressActions } from "../reading/ReadingProgressContext";
-import { parseHeadings, slugify } from "../reading/headings";
+import { findMentionedKey, linkYamlKeys } from "./yaml-key-links";
+import { readCommentedOption } from "./yaml-comment-tokens";
+import { parseHeadings, slugify, type Heading } from "../reading/headings";
 import { findActiveHeading } from "../reading/active-heading";
 import { resolveDocHref } from "@lib/doc-links";
 import { BASE_PATH } from "@lib/site";
-import type { Locale } from "@lib/i18n";
+import { UI_STRINGS, type Locale } from "@lib/i18n";
 
 interface HastNode {
   type?: string;
@@ -37,7 +39,51 @@ function decodeHash(hash: string): string {
   }
 }
 
-function createRehypeGroupFieldCards(idsByLine: Map<number, string>) {
+/**
+ * Moves "Required." and "Default value is `x`." out of the first paragraph of a field, so they can be
+ * shown beside its name. Conditional wording ("Required for ...") does not match and stays in the text.
+ */
+function takeFieldFacts(paragraph: HastNode): { required: boolean; defaultValue: HastNode | null } {
+  const facts = { required: false, defaultValue: null as HastNode | null };
+  const nodes = paragraph.children ?? [];
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i];
+    if (node.type !== "text") continue;
+    let text = node.value ?? "";
+    const atStart = i === 0;
+
+    const required = /(^|\.\s|．)(?:Required\.(?:\s|$)|必填[．，])/.exec(text);
+    if (required && (atStart || required[1])) {
+      facts.required = true;
+      text = text.slice(0, required.index) + required[1] + text.slice(required.index + required[0].length);
+    }
+
+    const intro = /(^|\.\s|．)(?:Default value is|默认为)\s*$/.exec(text);
+    const code = nodes[i + 1];
+    const after = nodes[i + 2];
+    if (intro && (atStart || intro[1]) && code?.tagName === "code") {
+      const rest = after?.type === "text" ? (after.value ?? "") : "";
+      if (!after || /^[.．]/.test(rest)) {
+        facts.defaultValue = code;
+        text = text.slice(0, intro.index) + intro[1] + rest.slice(1).trimStart();
+        nodes.splice(i + 1, after ? 2 : 1);
+      } else if (rest.startsWith("，")) {
+        facts.defaultValue = code;
+      }
+    }
+    node.value = text;
+  }
+  return facts;
+}
+
+function createRehypeGroupFieldCards(idsByLine: Map<number, string>, locale: Locale) {
+  const labels = UI_STRINGS[locale].article;
+  const badge = (kind: string, children: HastNode[]): HastNode => ({
+    type: "element",
+    tagName: "span",
+    properties: { className: ["doc-field-badge"], "data-kind": kind },
+    children,
+  });
   return function rehypeGroupFieldCards() {
     return (tree: HastNode) => {
       const children = tree.children;
@@ -50,6 +96,14 @@ function createRehypeGroupFieldCards(idsByLine: Map<number, string>) {
           const fieldId =
             idsByLine.get(node.position?.start.line ?? -1) ??
             (slugify(getHastText(node.children?.[0])) || "field");
+          // `**name**: [object](#section)`: the name opens the section too.
+          const section = node.children?.find((c) => c.tagName === "a")?.properties?.href;
+          const name = node.children?.[0];
+          if (name && typeof section === "string" && section.startsWith("#")) {
+            name.children = [
+              { type: "element", tagName: "a", properties: { href: section }, children: name.children },
+            ];
+          }
           const cardChildren: HastNode[] = [
             {
               type: "element",
@@ -74,6 +128,18 @@ function createRehypeGroupFieldCards(idsByLine: Map<number, string>) {
           }
           i = look;
 
+          const intro = cardChildren[1];
+          if (intro?.tagName === "p") {
+            const { required, defaultValue } = takeFieldFacts(intro);
+            const badges: HastNode[] = [];
+            if (required) badges.push(badge("required", [{ type: "text", value: labels.required }]));
+            if (defaultValue) {
+              badges.push(badge("default", [{ type: "text", value: `${labels.default} ` }, defaultValue]));
+            }
+            cardChildren[0].children = [...(node.children ?? []), ...badges];
+            if (!getHastText(intro).trim()) cardChildren.splice(1, 1);
+          }
+
           out.push({
             type: "element",
             tagName: "div",
@@ -92,6 +158,100 @@ function createRehypeGroupFieldCards(idsByLine: Map<number, string>) {
         i++;
       }
       tree.children = out;
+    };
+  };
+}
+
+/** Turns the keys of YAML examples into links to their description, and highlights commented-out options. Runs after rehype-highlight. */
+function createRehypeYamlKeyLinks(headings: Heading[], slug: string) {
+  const span = (className: string, children: HastNode[]): HastNode => ({
+    type: "element",
+    tagName: "span",
+    properties: { className: [className] },
+    children,
+  });
+  const keyLink = (id: string) => ({
+    className: ["hljs-attr", "doc-key-link"],
+    href: `#${encodeURIComponent(id)}`,
+  });
+  return function rehypeYamlKeyLinks() {
+    return (tree: HastNode) => {
+      for (const pre of tree.children ?? []) {
+        const code = pre.tagName === "pre" ? pre.children?.[0] : undefined;
+        const classes = code?.properties?.className;
+        if (!code || !Array.isArray(classes) || !classes.includes("language-yaml")) continue;
+        const links = linkYamlKeys(getHastText(code), headings, slug, pre.position?.start.line ?? 0);
+        let line = 0;
+        // Whether anything but indentation came before the current node on its line.
+        let started = false;
+        const visit = (node: HastNode) => {
+          if (node.type === "text") {
+            const parts = (node.value ?? "").split("\n");
+            line += parts.length - 1;
+            started = (started && parts.length === 1) || parts[parts.length - 1].trim() !== "";
+            return;
+          }
+          const cls = node.properties?.className;
+          const id = links.get(line);
+          if (id && Array.isArray(cls) && cls.includes("hljs-attr")) {
+            // Only the first key of a line is resolved.
+            links.delete(line);
+            node.tagName = "a";
+            node.properties = keyLink(id);
+          }
+          const isComment = Array.isArray(cls) && cls.includes("hljs-comment");
+          const option = isComment && !started ? readCommentedOption(getHastText(node)) : null;
+          if (option) {
+            const [first, ...rest] = option.tokens.map((t): HastNode => {
+              const text: HastNode = { type: "text", value: t.text };
+              return t.className ? span(t.className, [text]) : text;
+            });
+            if (id && option.tokens[0]?.className === "hljs-attr") {
+              links.delete(line);
+              first.tagName = "a";
+              first.properties = keyLink(id);
+            }
+            node.properties = {};
+            node.children = [
+              span("hljs-comment", [{ type: "text", value: option.prefix }]),
+              span("doc-commented-option", first ? [first, ...rest] : []),
+              span("hljs-comment", [{ type: "text", value: option.note }]),
+            ];
+            started = true;
+            return;
+          }
+          node.children?.forEach(visit);
+        };
+        visit(code);
+      }
+    };
+  };
+}
+
+/** Turns config keys mentioned in the text, such as `reality-vision`, into links to their description. */
+function createRehypeKeyMentionLinks(headings: Heading[]) {
+  return function rehypeKeyMentionLinks() {
+    return (tree: HastNode) => {
+      const visit = (node: HastNode, blockLine: number) => {
+        // Headings, code blocks, existing links and the names of the fields themselves stay as they are.
+        if (/^(?:h[1-6]|pre|a)$/.test(node.tagName ?? "") || isFieldSignatureParagraph(node)) return;
+        node.children = node.children?.map((child) => {
+          const line = child.position?.start.line ?? blockLine;
+          if (child.tagName !== "code") {
+            visit(child, line);
+            return child;
+          }
+          const id = findMentionedKey(getHastText(child), headings, line);
+          if (!id) return child;
+          return {
+            type: "element",
+            tagName: "a",
+            properties: { href: `#${encodeURIComponent(id)}` },
+            children: [child],
+          };
+        });
+      };
+      visit(tree, 0);
     };
   };
 }
@@ -212,9 +372,11 @@ function MarkdownContent({ content, currentSlug, locale = "zh" }: MarkdownConten
     () => [
       rehypeKatex,
       [rehypeHighlight, { ignoreMissing: true }],
-      createRehypeGroupFieldCards(idsByLine),
+      createRehypeYamlKeyLinks(headings, currentSlug ?? ""),
+      createRehypeKeyMentionLinks(headings),
+      createRehypeGroupFieldCards(idsByLine, locale),
     ],
-    [idsByLine],
+    [headings, idsByLine, currentSlug, locale],
   );
   const headingId = (
     node: { position?: { start: { line: number } } } | undefined,
@@ -223,7 +385,12 @@ function MarkdownContent({ content, currentSlug, locale = "zh" }: MarkdownConten
   const contentRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    const headingEls = Array.from(contentRef.current?.querySelectorAll("[data-heading-id]") ?? []);
+    const listed = new Set<string>();
+    const list = (hs: Heading[]) => hs.forEach((h) => (listed.add(h.id), list(h.children)));
+    list(headings);
+    const headingEls = Array.from(contentRef.current?.querySelectorAll("[data-heading-id]") ?? []).filter(
+      (el) => listed.has(el.id),
+    );
     let frame: number | null = null;
     const updateActiveHeading = () => {
       frame = null;
@@ -254,7 +421,7 @@ function MarkdownContent({ content, currentSlug, locale = "zh" }: MarkdownConten
       observer.disconnect();
       if (frame !== null) cancelAnimationFrame(frame);
     };
-  }, [content, setActiveHeadingId]);
+  }, [headings, setActiveHeadingId]);
 
   useEffect(() => {
     const hash = window.location.hash;
@@ -365,7 +532,7 @@ function MarkdownContent({ content, currentSlug, locale = "zh" }: MarkdownConten
             color: "text.secondary",
             fontSize: "0.9rem",
             overflowWrap: "anywhere",
-            "& strong > code": {
+            "& strong code": {
               fontWeight: 700,
               fontSize: "0.95rem",
               color: "primary.main",
@@ -374,6 +541,14 @@ function MarkdownContent({ content, currentSlug, locale = "zh" }: MarkdownConten
             },
             "& > code": { bgcolor: "transparent", px: 0, color: "text.secondary" },
             "& a": { fontFamily: '"JetBrains Mono", Consolas, monospace' },
+            "& > a > code": { bgcolor: "transparent", px: 0 },
+            "& .doc-field-badge": {
+              ml: 1.25,
+              fontSize: "0.78rem",
+              whiteSpace: "nowrap",
+              "&[data-kind='required']": { color: "warning.main", fontWeight: 600 },
+              "& code": { whiteSpace: "normal" },
+            },
           },
         },
         "& :not(pre) > code": {
@@ -386,6 +561,20 @@ function MarkdownContent({ content, currentSlug, locale = "zh" }: MarkdownConten
           fontSize: "0.86em",
           color: "text.primary",
           wordBreak: "break-word",
+        },
+        "& a:has(> code)": {
+          color: "primary.main",
+          textDecoration: "underline",
+          textDecorationThickness: "1px",
+          textUnderlineOffset: "4px",
+          "&:hover": { textDecorationThickness: "2px" },
+          "& > code": { color: "inherit" },
+        },
+        "& :is(h2, h3) > code": {
+          px: 0,
+          fontSize: "0.92em",
+          bgcolor: "transparent",
+          "html[data-theme='dark'] &": { bgcolor: "transparent" },
         },
         "& table": {
           width: "100%",
@@ -529,7 +718,7 @@ function MarkdownContent({ content, currentSlug, locale = "zh" }: MarkdownConten
               <table>{children}</table>
             </Box>
           ),
-          a: ({ href = "", children }) => {
+          a: ({ href = "", className, children }) => {
             const resolved = resolveDocHref(href, currentSlug, locale);
             if (resolved.external) {
               return (
@@ -539,7 +728,11 @@ function MarkdownContent({ content, currentSlug, locale = "zh" }: MarkdownConten
               );
             }
             if (resolved.href.startsWith("#")) {
-              return <a href={resolved.href}>{children}</a>;
+              return (
+                <a href={resolved.href} className={className}>
+                  {children}
+                </a>
+              );
             }
             return <Link href={resolved.href}>{children}</Link>;
           },

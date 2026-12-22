@@ -243,8 +243,8 @@ export default function CodeBlock({ children, className, locale = "zh" }: CodeBl
           "--code-text": "#d4d4d4",
           "--code-keyword": "#569cd6",
           "--code-string": "#ce9178",
-          "--code-number": "#b5cea8",
-          "--code-comment": "#6a9955",
+          "--code-number": "#569cd6",
+          "--code-comment": "#8b949e",
           "--code-function": "#dcdcaa",
           "--code-class": "#4ec9b0",
           "--code-variable": "#9cdcfe",
@@ -372,6 +372,13 @@ export default function CodeBlock({ children, className, locale = "zh" }: CodeBl
             "& .hljs-punctuation": { color: "var(--code-text)" },
             "& .hljs-property, & .hljs-attr, & .hljs-attribute": {
               color: "var(--code-property)",
+            },
+            // Same colours as active options, only darker.
+            "& .doc-commented-option": { opacity: 0.7 },
+            "& .doc-key-link": {
+              textDecoration: "none",
+              borderRadius: "3px",
+              "&:hover, &:focus-visible": { textDecoration: "underline", textUnderlineOffset: "3px" },
             },
             "& .hljs-params": { color: "var(--code-text)" },
             "& .hljs-built_in, & .hljs-section": { color: "var(--code-builtin)" },

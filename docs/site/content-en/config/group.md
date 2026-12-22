@@ -20,8 +20,6 @@ groups:
 
 Groups of outbounds. A `select` group chooses the outbound for matched traffic, and a `dialer` group chooses the upstream hop of a proxy chain. With `mode: global`, all traffic goes through the `GLOBAL` group.
 
-## GroupObject
-
 **`name`**: `string`
 
 The name of the group. Required. It must be globally unique, and a `dialer` group cannot be named `GLOBAL`.
@@ -33,11 +31,11 @@ The type of the group. Required. Available values:
 - `select`: uses the first entry by default. Groups can be nested without cycles. The selection is saved in `<data-dir>/select.db`.
 - `dialer`: cannot be nested.
 
-**`proxies`**: `[string]`
+**`proxies`**: `list of strings`
 
 The outbounds or child groups in this group. Required. Must not be empty.
 
-**`enable-hidden`**: `bool`
+**`enable-hidden`**: `boolean`
 
 Whether to hide the group. This option is only valid for `dialer` groups. Default value is `true`. When set to `false`, the group is listed in `/proxies` and its selection is saved in `select.db`.
 
@@ -65,7 +63,7 @@ outbounds:
 
 The upstream outbound or `dialer` group used to reach this outbound. Optional. `null` is not allowed. Cycles are checked across all members, and a chain can have at most `16` hops.
 
-**`allowed-dialer-group`**: `[string]`
+**`allowed-dialer-group`**: `list of strings`
 
 The `dialer` groups that `PUT /dialers/{name}` may select for this outbound. Optional. If not specified, all `dialer` groups are allowed. `[]` forbids runtime overrides, and `null` is not allowed.
 

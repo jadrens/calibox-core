@@ -66,19 +66,19 @@ config:
 
 `/proc` 以 `hidepid` 挂载时，跨 UID 读取需要 `CAP_SYS_PTRACE` 或 `root`．
 
-**`enable-persist-runtime-config`**: `bool`
+**`enable-persist-runtime-config`**: `boolean`
 
 是否将 `PATCH /configs` 修改的运行态覆盖项保存到 `<data-dir>/config.db`．默认为 `false`．
 
-**`enable-save-test-history`**: `bool`
+**`enable-save-test-history`**: `boolean`
 
 是否将节点和策略组的测速历史保存到 `<data-dir>/history.db`．默认为 `false`．每个目标最多保留 10 条．
 
-**`enable-unified-delay`**: `bool`
+**`enable-unified-delay`**: `boolean`
 
 测速时是否扣除建立连接和握手的耗时，只计算一次 HTTP 往返的 RTT．默认为 `false`．
 
-**`on-unprivileged`**: `string` | [OnUnprivilegedObject](#onunprivilegedobject)
+**`on-unprivileged`**: `string` | [`object`](#config-on-unprivileged)
 
 缺少 Linux Capabilities 或 `/dev/net/tun` 权限时的回落策略，常见于 Android 非 root 环境和普通用户．默认为 `error`．
 
@@ -87,11 +87,11 @@ config:
 - `error`：报错并拒绝启动．
 - `degrade`：启用内置的降级策略，并输出结构化告警．
 
-**`updates`**: [UpdatesObject](#updatesobject)
+**`updates`**: [`object`](#config-updates)
 
 内核、Geo 数据库和 Web 面板的在线更新配置．可选．
 
-## OnUnprivilegedObject
+## `config.on-unprivileged`
 
 ```yaml
 config:
@@ -121,7 +121,7 @@ config:
 
 缺少 `CAP_NET_BIND_SERVICE` 时，如何处理 `< 1024` 的监听端口．对 `api`、`dns` 和 `inbounds` 生效．可选值为 `error`、`skip`、公式字符串（如 `"x + 10000"`）和对象 `{ overrides, formula, on-conflict }`．
 
-公式是整数表达式，变量为 `x`（别名 `port`）．支持 `+ - * / %`、括号和三元比较（`< <= > >= == != ? :`）．映射结果必须落在 `1024..=65535` 内．
+公式是整数表达式，变量为 `x`（别名 `port`）．支持 `+ - * / %`、括号和三元比较（`< <= > >= == != ? :`）．映射结果必须落在 `1024–65535` 内．
 
 `on-conflict` 的可选值为 `error` 和 `skip`，默认为 `error`．
 
@@ -129,7 +129,7 @@ config:
 
 缺少 `CAP_BPF`、`CAP_NET_ADMIN` 或 `/dev/net/tun`，或运行在非 Linux 平台时，如何处理 ADTP Fake-TCP．`adtp-ftcp` 是另外两项共同的默认值．
 
-可选值为 `error`、`fallback-udp`（别名 `adtp-udp` 和 `udp`）、`fallback-tcp`（别名 `tcp`）和 `disable`．也可以写成对象 `{ action, port }`，其中 `port` 是可选的回落端口公式，结果必须落在 `1..=65535` 内．
+可选值为 `error`、`fallback-udp`（别名 `adtp-udp` 和 `udp`）、`fallback-tcp`（别名 `tcp`）和 `disable`．也可以写成对象 `{ action, port }`，其中 `port` 是可选的回落端口公式，结果必须落在 `1–65535` 内．
 
 **`tun`**: `string`
 
@@ -157,7 +157,7 @@ config:
 
 > 提示：每次降级都会产生一条结构化的 `RuntimeWarning`．启动时和执行 `--check` 时，告警打印到 stderr，并写入 `tracing::warn!`，可以在 `/logs` 中看到．也可以通过 `GET /warnings` 查询．`GET /configs` 会返回 `on-unprivileged` 与 `warnings-count`．
 
-## UpdatesObject
+## `config.updates`
 
 ```yaml
 config:
@@ -176,13 +176,13 @@ config:
       url: 'https://updates.example.org/ui.zip'
 ```
 
-**`enable-auto`**: `bool`
+**`enable-auto`**: `boolean`
 
 是否在后台定时自动更新．默认为 `false`．
 
-**`interval`**: `int` | `string`
+**`interval`**: `integer` | `string`
 
-自动更新的间隔．默认为 `24h`，取值范围为 `1s..=365d`．可以填写正整数秒，也可以使用带 `s`、`m`、`h`、`d` 或 `w` 单位的时长．
+自动更新的间隔．默认为 `24h`，取值范围为 `1s–365d`．可以填写正整数秒，也可以使用带 `s`、`m`、`h`、`d` 或 `w` 单位的时长．
 
 **`core` / `geoip` / `geosite` / `ui`**: `{ url, enable-auto?, interval? }`
 

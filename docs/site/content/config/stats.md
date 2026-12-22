@@ -15,18 +15,18 @@ stats:
 
 设置需要统计哪些流量．关闭的项目不会产生统计开销．
 
-**`persist`**: `bool`
+**`persist`**: `boolean`
 
 是否将累计流量保存到 `<data-dir>/stat.db`．默认为 `false`．
 
-**`users`**: `bool`
+**`users`**: `boolean`
 
 是否按用户统计流量．默认值为 `api.enable && 存在认证用户`．`traffic-limit` 配额不受该开关影响，始终生效．
 
-**`connections`**: `bool`
+**`connections`**: `boolean`
 
 是否按活跃连接、入站、出站和域名统计流量．默认与 `api.enable` 相同．
 
-**`apps`**: `bool`
+**`apps`**: `boolean`
 
 是否按应用、UID 和进程统计流量．默认与 `api.enable` 相同．

@@ -9,6 +9,10 @@ export interface Heading {
   text: string;
   level: 1 | 2 | 3 | 4;
   isField?: boolean;
+  /** The heading is only a config key, such as `dns.cache` or `type: ws`. */
+  isKey?: boolean;
+  /** Line in the Markdown source. */
+  line: number;
   children: Heading[];
 }
 
@@ -24,6 +28,13 @@ const parser = unified().use(remarkParse).use(remarkGfm).use(remarkMath);
 
 export function slugify(text: string): string {
   return text.trim().toLowerCase().replace(".", "").replace(/\s+/g, "-").replace(/-+/g, "-");
+}
+
+/** A heading that is only a config key, such as `dns.cache` or `type: ws`. */
+function configKeyId(node: MarkdownNode): string | null {
+  const [only, ...rest] = node.children ?? [];
+  if (only?.type !== "inlineCode" || rest.length > 0) return null;
+  return (only.value ?? "").trim().toLowerCase().replace(/[.:*\s]+/g, "-").replace(/-+$/, "");
 }
 
 function extractFieldSignatureLabel(node: MarkdownNode): string | null {
@@ -61,11 +72,17 @@ export function parseHeadings(content: string) {
   const usedIds = new Set<string>();
   const parents: { level: number; children: Heading[] }[] = [{ level: 0, children: headings }];
 
-  function uniqueId(base: string): string {
+  const root: MarkdownNode = parser.parse(content);
+  // `#tls` must open the `tls` section, not the one-line `tls` field that links to it.
+  const sectionIds = new Set(
+    (root.children ?? []).flatMap((n) => (n.type === "heading" ? (configKeyId(n) ?? []) : [])),
+  );
+
+  function uniqueId(base: string, isField = false): string {
     const clean = slugify(base) || "section";
     let id = clean;
     let suffix = 0;
-    while (usedIds.has(id)) id = `${clean}-${++suffix}`;
+    while (usedIds.has(id) || (isField && sectionIds.has(id))) id = `${clean}-${++suffix}`;
     usedIds.add(id);
     return id;
   }
@@ -73,10 +90,18 @@ export function parseHeadings(content: string) {
   function visit(node: MarkdownNode) {
     if (node.type === "heading" && node.depth) {
       const text = toString(node, { includeHtml: false }).trim();
-      const id = uniqueId(text);
+      const keyId = configKeyId(node);
+      const id = uniqueId(keyId ?? text);
       if (node.position) idsByLine.set(node.position.start.line, id);
       if (node.depth <= 3) {
-        const heading: Heading = { id, text, level: node.depth as Heading["level"], children: [] };
+        const heading: Heading = {
+          id,
+          text,
+          level: node.depth as Heading["level"],
+          isKey: keyId !== null,
+          line: node.position?.start.line ?? 0,
+          children: [],
+        };
         while (parents.length > 1 && parents[parents.length - 1].level >= node.depth) parents.pop();
         parents[parents.length - 1].children.push(heading);
         parents.push(heading);
@@ -86,17 +111,26 @@ export function parseHeadings(content: string) {
 
     const fieldLabel = extractFieldSignatureLabel(node);
     if (fieldLabel) {
-      const id = uniqueId(fieldLabel);
+      const id = uniqueId(fieldLabel, true);
       if (node.position) idsByLine.set(node.position.start.line, id);
+      // The section of the same name is listed instead.
+      if (sectionIds.has(slugify(fieldLabel))) return;
       const parent = parents[parents.length - 1];
       const level = Math.min(Math.max(parent.level + 1, 2), 4) as Heading["level"];
-      parent.children.push({ id, text: fieldLabel, level, isField: true, children: [] });
+      parent.children.push({
+        id,
+        text: fieldLabel,
+        level,
+        isField: true,
+        line: node.position?.start.line ?? 0,
+        children: [],
+      });
       return;
     }
 
     for (const child of node.children ?? []) visit(child);
   }
 
-  visit(parser.parse(content));
+  visit(root);
   return { headings, idsByLine };
 }
