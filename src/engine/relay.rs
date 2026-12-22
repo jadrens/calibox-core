@@ -66,7 +66,7 @@ async fn relay_inspected_tcp(
     let chains = decision.chains.clone();
     let decision_sniff_host = decision.sniff_host.clone();
     let user_name = decision.user_name.clone();
-    let node = dispatcher.nodes[&chains[0]].clone();
+    let node = dispatcher.tcp_outbound(&decision);
     let (unlimited, limited) = match account {
         Some(a) if a.is_unlimited() => (a.enter_unlimited_opt(), None),
         other => (None, other),
@@ -382,7 +382,7 @@ impl Handler for Engine {
         let is_direct = self.direct_nodes.contains(&chains[0]);
         let mut decision_sniff_host = decision.sniff_host.clone();
         let user_name = decision.user_name.clone();
-        let node = self.nodes[&chains[0]].clone();
+        let node = dispatcher.tcp_outbound(&decision);
         let mut meter = if pipe.flags.stats_active {
             let unlimited = account.as_ref().and_then(|a| a.enter_unlimited_opt());
             Some(self.stats.open_for_flow(

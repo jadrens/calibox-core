@@ -15,6 +15,7 @@ inbounds: []
 outbounds: []
 groups: []
 route: []
+qos: {}
 dns: {}
 sniffer: {}
 mitm: {}
@@ -59,6 +60,10 @@ REST/WebSocket 控制器与 `/ui` 静态面板。默认 `enable: false`。接口
 **`route`**: `[string]`
 
 有序路由规则、`SLOT` 动态规则锚点与 `LUA` 选路脚本。**必填**（至少 1 项）。见 [route / 路由](/docs/config/route/)。
+
+**`qos`**: [QosObject](/docs/config/qos/)
+
+按路由规则分配带宽权重与限速。默认 `enable: false`。
 
 **`dns`**: [DnsObject](/docs/config/dns/)
 
@@ -1016,6 +1021,13 @@ groups:                                         # 策略组列表（默认选首
   #   enable-hidden: true                       # 是否在常规 /proxies 面板隐藏（仅 dialer 组支持，默认 true；false 则公开并参与 select.db 持久化）
   #   switch-behavior: reset-conn               # 切换前置拨号节点时的连接处理策略：reset-conn（默认）| keep-conn | trans-conn
   #   proxies: [upstream-socks, DIRECT]         # 候选前置出站节点列表
+
+# qos:                                          # [可选] 按路由规则分配带宽权重并限速（默认关闭；关闭时数据收发路径零开销）
+#   enable: true                                # 总开关（默认 false）
+#   up: 50Mbps                                  # 上行总带宽：auto（默认，自动探测）或速率，如 50Mbps / 6MiB
+#   down: auto                                  # 下行总带宽，格式同 up
+#   default-weight: 100                         # 未写 p 的规则与其他流量的权重（1..=10000，默认 100）
+#                                               # 规则写法：'DOMAIN,api.example.org,default,p100:l100MiB2'（权重 100，限速 100 MiB/s，2 秒令牌桶）
 
 route:                                          # 路由规则列表（从上到下首次命中生效，至少一项）
   # - 'SLOT,default'                            # [可选] 动态路由规则（route.db）显式插入锚点（默认槽位 default 位于最前，bottom 位于最后一条 MATCH 前，可自定义 ^[A-Za-z0-9_.-]{1,64}$）

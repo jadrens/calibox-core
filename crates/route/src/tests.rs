@@ -656,3 +656,42 @@ fn route_cache_case_sensitive_process_path_regex_does_not_cross_contaminate() {
     assert_eq!(r2.select(&lower_ctx), Some("DIRECT".into()));
     assert_eq!(r2.cache_metrics(), (2, 64, 2, 2));
 }
+
+#[test]
+fn qos_parameters() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("a.lua"), "return function(f) return true end")?;
+    let compile = |rule: &str| Router::new(&[rule.to_owned()], dir.path());
+    for (rule, payload, qos) in [
+        ("DOMAIN,api.example.org,default,p100:l100MiB2", "api.example.org", "p100:l104857600B2"),
+        ("IP-CIDR,203.0.113.0/24,default,no-resolve,p5", "203.0.113.0/24", "p5"),
+        ("IP-CIDR,203.0.113.0/24,default,qos=p5,no-resolve", "203.0.113.0/24", "p5"),
+        ("MATCH,default,l8Mbps", "", "l1000000B1"),
+        ("AND,((NETWORK,TCP),(DST-PORT,443)),default,p7", "(NETWORK,TCP),(DST-PORT,443)", "p7"),
+        ("DOMAIN-REGEX,^a{1,3}$,default,qos=p9", "^a{1,3}$", "p9"),
+        ("LUA,a.lua,default,qos=p9", "a.lua", "p9"),
+    ] {
+        let router = compile(rule)?;
+        let info = router.rules().next().unwrap();
+        assert_eq!((info.payload.as_str(), info.target.as_str()), (payload, "default"), "{rule}");
+        assert_eq!(info.qos.as_ref().unwrap().qos.to_string(), qos, "{rule}");
+        assert_eq!(router.has_qos_weight(), qos.starts_with('p'), "{rule}");
+    }
+    // A target that reads like QoS keeps working, also where the regex swallows commas.
+    for rule in ["DOMAIN,a.test,p100", "DOMAIN-REGEX,^a{1,3}$,p100", "LUA,a.lua,p100"] {
+        let router = compile(rule)?;
+        let info = router.rules().next().unwrap();
+        assert_eq!((info.target.as_str(), info.qos.is_none()), ("p100", true), "{rule}");
+    }
+    for rule in [
+        "DOMAIN,a.test,default,p0",
+        "DOMAIN,a.test,default,p1,p2",
+        "DOMAIN,a.test,default,l100",
+        "DOMAIN,a.test,default,fast",
+        "AND,((DOMAIN,a.test,p5),(NETWORK,TCP)),default",
+        "LUA,a.lua,default,qos=x",
+    ] {
+        assert!(compile(rule).is_err(), "{rule}");
+    }
+    Ok(())
+}

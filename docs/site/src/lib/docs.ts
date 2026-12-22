@@ -147,6 +147,13 @@ const DOC_OVERRIDES_ZH: Record<string, OverrideEntry> = {
     description: "有序规则语法、SLOT、RULE-SET 与 LuaJIT 沙盒选路。",
     tag: "route",
   },
+  "config/qos": {
+    category: "config",
+    order: 9.5,
+    title: "qos / 带宽调度",
+    description: "按路由规则分配带宽权重、限速与自动带宽探测。",
+    tag: "qos",
+  },
   "config/group": {
     category: "config",
     order: 10,
@@ -303,6 +310,13 @@ const DOC_OVERRIDES_EN: Record<string, OverrideEntry> = {
     title: "Route",
     description: "Ordered rule syntax, SLOT anchors, RULE-SET, and LuaJIT sandbox.",
     tag: "route",
+  },
+  "config/qos": {
+    category: "config",
+    order: 9.5,
+    title: "QoS",
+    description: "Weighted bandwidth sharing, rate limits per rule, and bandwidth detection.",
+    tag: "qos",
   },
   "config/group": {
     category: "config",

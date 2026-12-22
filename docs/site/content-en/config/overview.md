@@ -15,6 +15,7 @@ inbounds: []
 outbounds: []
 groups: []
 route: []
+qos: {}
 dns: {}
 sniffer: {}
 mitm: {}
@@ -59,6 +60,10 @@ Outbound nodes. `DIRECT` and `REJECT` are built-in and may be overridden by name
 **`route`**: `[string]`
 
 Ordered routing rules, `SLOT` anchors, and `LUA` scripts. **Required** (at least 1 item). See [route](/docs/config/route/).
+
+**`qos`**: [QosObject](/docs/config/qos/)
+
+Weighted bandwidth sharing and rate limits per route rule. Default `enable: false`.
 
 **`dns`**: [DnsObject](/docs/config/dns/)
 
@@ -1016,6 +1021,13 @@ groups:                                         # Policy group list (first entry
   #   enable-hidden: true                       # Hide from the regular /proxies panel (dialer groups only, default true; false makes it public and persisted in select.db)
   #   switch-behavior: reset-conn               # Existing connection handling on dialer switch: reset-conn (default) | keep-conn | trans-conn
   #   proxies: [upstream-socks, DIRECT]         # Candidate pre-dial outbound nodes
+
+# qos:                                          # [optional] Weighted bandwidth sharing and rate limits per route rule (off by default; no data path overhead while off)
+#   enable: true                                # Main switch (default false)
+#   up: 50Mbps                                  # Total upload bandwidth: auto (default, detected) or a rate such as 50Mbps / 6MiB
+#   down: auto                                  # Total download bandwidth, same format as up
+#   default-weight: 100                         # Weight of rules without p and of other traffic (1..=10000, default 100)
+#                                               # Rule syntax: 'DOMAIN,api.example.org,default,p100:l100MiB2' (weight 100, limit 100 MiB/s, 2 second bucket)
 
 route:                                          # Route rule list (first match from top to bottom wins; at least one entry)
   # - 'SLOT,default'                            # [optional] Explicit anchor for inserting dynamic route rules (route.db) (default slot default is first, bottom is before the last MATCH; custom names match ^[A-Za-z0-9_.-]{1,64}$)

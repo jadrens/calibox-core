@@ -11,6 +11,7 @@ serde_json = "1"
 serde_yaml_ng = "0.10"
 calibox-dns = { path = "../dns" }
 calibox-group = { path = "../group" }
+calibox-qos = { path = "../qos" }
 calibox-mitm = { path = "../mitm" }
 calibox-sniffer = { path = "../sniffer" }
 calibox-tun = { path = "../tun" }

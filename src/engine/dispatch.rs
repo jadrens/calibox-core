@@ -5,7 +5,7 @@ use anyhow::{Context as _, Result, ensure};
 use calibox_config::Mode;
 use calibox_dns::Resolver;
 use calibox_route::{Context, OwnerLookup};
-use calibox_transport::{Flow, Stream};
+use calibox_transport::{Flow, Handler, Stream};
 use std::{sync::Arc, time::Duration};
 use tokio::time::timeout;
 
@@ -223,6 +223,20 @@ impl Dispatcher {
         })
     }
 
+    fn flow_qos(&self, decision: &Decision) -> Option<calibox_qos::FlowQos> {
+        let qos = self.qos.as_ref()?;
+        qos.attach(decision.rule.as_ref().and_then(|rule| rule.qos.as_ref()))
+    }
+
+    /// The outbound a TCP flow connects through, shaped when QoS applies to it.
+    pub(super) fn tcp_outbound(&self, decision: &Decision) -> Arc<dyn Handler> {
+        let node = self.nodes[&decision.chains[0]].clone();
+        match self.flow_qos(decision) {
+            Some(qos) => qos.outbound(node),
+            None => node,
+        }
+    }
+
     pub(crate) fn is_reject_node(&self, name: &str) -> bool {
         self.reject_nodes.contains(name)
     }
@@ -244,6 +258,7 @@ impl Dispatcher {
         );
         let is_direct_node = self.direct_nodes.contains(&decision.chains[0]);
         let user_name = decision.user_name.clone();
+        let node = self.tcp_outbound(&decision);
         let stream = if is_direct_node
             && flow
                 .host
@@ -254,7 +269,7 @@ impl Dispatcher {
             close
                 .run_until_cancelled(timeout(
                     Duration::from_secs(15),
-                    self.nodes[&decision.chains[0]].connect(flow.clone()),
+                    node.connect(flow.clone()),
                 ))
                 .await
                 .context("TCP connection cancelled")???
@@ -362,6 +377,7 @@ impl Dispatcher {
         let original_v4 = pre.original.map(|s| s.is_ipv4());
         let is_fake_ip = pre.is_fake_ip;
         let decision = self.dispatch(&mut flow, pre, "udp", sniffed).await?;
+        let qos = self.flow_qos(&decision);
         let preserve_dest = is_fake_ip || flow.host.parse::<std::net::IpAddr>().is_err();
         let close = self.stats.retired.child_token();
         let mut reg = self.switches.register_udp(
@@ -450,6 +466,10 @@ impl Dispatcher {
                     session = self.stats.wrap_udp_with_meter(session, m);
                 }
             }
+        }
+        // Outermost, so datagrams dropped by the shaper are neither metered nor billed.
+        if let Some(qos) = qos {
+            session = qos.datagram(session);
         }
         Ok(session)
     }
