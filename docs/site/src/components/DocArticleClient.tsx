@@ -8,7 +8,6 @@ import {
   Card,
   CardActionArea,
   CardContent,
-  Chip,
   Stack,
   Typography,
 } from "@mui/material";
@@ -69,7 +68,7 @@ function DocArticleInner({ doc, groups, prev, next, locale = "zh" }: DocArticleC
       >
         <DocsSidebar groups={groups} activeSlug={doc.slug} locale={locale} />
 
-        <Box component="main" id="main-content" sx={{ minWidth: 0 }}>
+        <Box component="main" id="main-content" sx={{ minWidth: 0, width: "100%", maxWidth: 860, mx: "auto" }}>
           <DocsSidebarMobileBar
             groups={groups}
             activeSlug={doc.slug}
@@ -79,52 +78,34 @@ function DocArticleInner({ doc, groups, prev, next, locale = "zh" }: DocArticleC
             onClose={() => setSidebarOpen(false)}
           />
 
-          <Breadcrumbs aria-label="Breadcrumb" sx={{ mb: 2, fontSize: "0.875rem" }}>
+          <Breadcrumbs aria-label={s.docsBreadcrumb} sx={{ mb: 2, fontSize: "0.875rem" }}>
             <Link href={href("/docs/")}>{s.docsBreadcrumb}</Link>
-            <Typography variant="body2" color="text.secondary">
+            <Typography variant="body2" color="textSecondary">
               {doc.categoryLabel}
             </Typography>
-            <Typography variant="body2" color="text.primary">
+            <Typography variant="body2" color="textPrimary">
               {doc.title}
             </Typography>
           </Breadcrumbs>
 
           <Box
             component="article"
-            sx={{
-              bgcolor: "background.paper",
-              border: 1,
-              borderColor: "divider",
-              borderRadius: 4,
-              px: { xs: 2, sm: 3.5, md: 4.5 },
-              py: { xs: 3, sm: 4 },
-              minWidth: 0,
-              overflow: "visible",
-            }}
+            sx={{ minWidth: 0 }}
           >
-            <Stack
-              direction="row"
-              spacing={1}
-              sx={{ mb: 2, flexWrap: "wrap", gap: 0.75, alignItems: "center" }}
-            >
-              <Chip size="small" label={doc.categoryLabel} variant="outlined" />
-              <Chip size="small" label={doc.tag} color="primary" variant="outlined" />
-            </Stack>
-
             <MarkdownContent content={doc.content} currentSlug={doc.slug} locale={locale} />
           </Box>
 
           {(prev || next) && (
             <Box
               sx={{
-                mt: 3,
+                mt: 6,
                 display: "grid",
                 gridTemplateColumns: { xs: "1fr", sm: "repeat(2, 1fr)" },
                 gap: 2,
               }}
             >
               {prev ? (
-                <Card variant="outlined" sx={{ borderRadius: 3, bgcolor: "background.paper" }}>
+                <Card variant="outlined" sx={{ borderRadius: 2, bgcolor: "background.paper" }}>
                   <CardActionArea
                     component={Link}
                     href={href(`/docs/${prev.slug}/`)}
@@ -152,7 +133,7 @@ function DocArticleInner({ doc, groups, prev, next, locale = "zh" }: DocArticleC
               )}
 
               {next ? (
-                <Card variant="outlined" sx={{ borderRadius: 3, bgcolor: "background.paper" }}>
+                <Card variant="outlined" sx={{ borderRadius: 2, bgcolor: "background.paper" }}>
                   <CardActionArea
                     component={Link}
                     href={href(`/docs/${next.slug}/`)}

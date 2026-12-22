@@ -18,7 +18,7 @@ outbounds:
     allowed-dialer-group: [pool]
 ```
 
-Outbound node list. `DIRECT` and `REJECT` are always built-in and may be overridden by name.
+A list of outbound nodes. `DIRECT` and `REJECT` are always built in and can be overridden by name.
 
 | `type` | Reference |
 | --- | --- |
@@ -32,39 +32,41 @@ Outbound node list. `DIRECT` and `REJECT` are always built-in and may be overrid
 
 **`name`**: `string`
 
-Required unique node name.
+The name of the node. Required. It must be unique.
 
 **`type`**: `string`
 
-Required protocol: `direct` | `reject` | `http` | `https` | `socks5` | `ss` | `ss2022` | `hy2` | `vless`.
+The protocol of the outbound. Required. Available values: `direct`, `reject`, `http`, `https`, `socks5`, `ss`, `ss2022`, `hy2`, `vless`.
 
 **`server`**: `string`
 
-Required for proxy outbounds. Hostname or unbracketed IP.
+The hostname or IP address of the server. IPv6 addresses are written without brackets. Required for proxy outbounds.
 
 **`port`**: `u16`
 
-Required for proxy outbounds (`1..=65535`).
+The port of the server. Required for proxy outbounds. The valid range is `1..=65535`.
 
 **`interface-name`**: `string`
 
-Optional (except `reject`). `1..=15` byte interface name for `SO_BINDTODEVICE` (`CAP_NET_RAW`).
+The interface to bind to with `SO_BINDTODEVICE`. The name must be `1..=15` bytes long. Optional. Requires `CAP_NET_RAW`. Not available for `reject`.
 
 **`bind-address`**: `string` | `[string]`
 
-Optional (except `reject`). Single unicast IP or `[ipv4, ipv6]`; single-stack strictly filters target family (`AddrNotAvailable` on mismatch).
+The local address to bind to. Accepts one unicast IP or `[ipv4, ipv6]`. Optional. Not available for `reject`.
+
+When only one address family is configured, targets of the other family fail with `AddrNotAvailable`.
 
 **`routing-mark`**: `u32`
 
-Optional (except `reject`). Overrides process-level `SO_MARK` (`1..=2147483647`).
+The `SO_MARK` of this outbound, which overrides the process-level mark. Optional. The valid range is `1..=2147483647`. Not available for `reject`.
 
 **`dialer-proxy`**: `string`
 
-Optional upstream outbound or `dialer` group name (`null` forbidden). Forbidden on `direct`, `reject`, and `adtp-*`. See [groups](/docs/config/group/#dialer-proxy--allowed-dialer-group).
+The upstream outbound or `dialer` group used to reach this outbound. Optional. `null` is not allowed. Not available for `direct`, `reject` and `adtp-*`. See [groups](/docs/config/group/#dialer-proxy--allowed-dialer-group).
 
 **`allowed-dialer-group`**: `[string]`
 
-Optional whitelist for `PUT /dialers/{name}`; `[]` forbids runtime overrides (`null` forbidden).
+The `dialer` groups that `PUT /dialers/{name}` may select for this outbound. Optional. `[]` forbids runtime overrides, and `null` is not allowed.
 
 ## Direct
 
@@ -81,15 +83,15 @@ outbounds:
       max-concurrent-try: 4
 ```
 
-Connects directly via physical sockets. Resolves `dns.hosts` → `dns.ns` (or system resolver), filtering out Fake-IP ranges.
+Connects to the target directly through physical sockets. Domains are looked up in `dns.hosts` first, then resolved with `dns.ns` or the system resolver. Addresses in the Fake-IP ranges are filtered out.
 
 **`enable-tfo`**: `bool`
 
-Default `false`. Enables `TCP_FASTOPEN_CONNECT` on Linux/Android.
+Whether to enable `TCP_FASTOPEN_CONNECT`. Default value is `false`. Linux and Android only.
 
 **`happy-eyeballs`**: [HappyEyeballsObject](#happyeyeballsobject)
 
-Optional RFC 8305 dual-stack racing settings.
+Dual-stack connection racing as described in RFC 8305. Optional.
 
 ### HappyEyeballsObject
 
@@ -104,23 +106,23 @@ happy-eyeballs:
 
 **`enable`**: `bool`
 
-Default `true` (`false` dials serially and ignores remaining fields).
+Whether to enable Happy Eyeballs. Default value is `true`. When set to `false`, addresses are dialed one by one and the other fields are ignored.
 
 **`try-delay-ms`**: `u64`
 
-Default `250` (`10..=5000` ms).
+The delay between connection attempts, in milliseconds. Default value is `250`. The valid range is `10..=5000`.
 
 **`enable-prioritize-ipv6`**: `bool`
 
-Optional; defaults to `dns.prefer`.
+Whether to try IPv6 first. If not specified, `dns.prefer` is followed.
 
 **`interleave`**: `usize`
 
-Default `1` (`1..=8`).
+The number of addresses of the preferred family tried before each address of the other family. Default value is `1`. The valid range is `1..=8`.
 
 **`max-concurrent-try`**: `usize`
 
-Default `4` (`1..=16`).
+The maximum number of concurrent connection attempts. Default value is `4`. The valid range is `1..=16`.
 
 ## Reject
 
@@ -130,7 +132,7 @@ outbounds:
     type: reject
 ```
 
-Drops all TCP/UDP flows with `route rejected`. Accepts no binding or private fields.
+Drops all TCP and UDP flows with the error `route rejected`. Binding options and protocol-specific fields are not accepted.
 
 ## HTTP
 
@@ -145,15 +147,15 @@ outbounds:
       password: '<password>'
 ```
 
-Upstream HTTP/1.1 `CONNECT` proxy (TCP only).
+Connects through an upstream HTTP/1.1 `CONNECT` proxy. TCP only.
 
 **`auth`**: [AuthObject](#authobject)
 
-Optional Basic credentials (mutually exclusive with `user`).
+The credentials for Basic authentication. Optional. Cannot be used with `user`.
 
 **`user`**: `string` | `object`
 
-Optional reference to top-level `users`.
+A reference to an entry in the top-level `users`. Optional.
 
 ### AuthObject
 
@@ -165,11 +167,11 @@ auth:
 
 **`username`**: `string`
 
-Required username.
+The username. Required.
 
 **`password`**: `string`
 
-Required password.
+The password. Required.
 
 ## HTTPS
 
@@ -187,19 +189,19 @@ outbounds:
       ca-file: ./certs/ca.pem
 ```
 
-TLS-wrapped upstream HTTP/1.1 `CONNECT` proxy (TCP only).
+Connects through an upstream HTTP/1.1 `CONNECT` proxy over TLS. TCP only.
 
 **`auth`**: [AuthObject](#authobject)
 
-Optional Basic credentials.
+The credentials for Basic authentication. Optional.
 
 **`user`**: `string` | `object`
 
-Optional reference to top-level `users`.
+A reference to an entry in the top-level `users`. Optional.
 
 **`tls`**: [TlsObject](#tlsobject)
 
-Optional client TLS settings.
+The TLS settings of the client. Optional.
 
 ### TlsObject
 
@@ -211,11 +213,11 @@ tls:
 
 **`server-name`**: `string`
 
-Optional SNI and verification hostname; defaults to `server`.
+The hostname used for SNI and certificate verification. If not specified, the default is `server`.
 
 **`ca-file`**: `string`
 
-Optional PEM CA path added to built-in WebPKI roots.
+The path of a PEM CA file. It is added to the built-in WebPKI roots. Optional.
 
 ## SOCKS5
 
@@ -230,15 +232,15 @@ outbounds:
       password: '<password>'
 ```
 
-Upstream SOCKS5 proxy supporting TCP `CONNECT` and `UDP ASSOCIATE`.
+Connects through an upstream SOCKS5 proxy. Supports TCP `CONNECT` and `UDP ASSOCIATE`.
 
 **`auth`**: [AuthObject](#authobject)
 
-Optional RFC 1929 credentials.
+The credentials for RFC 1929 authentication. Optional.
 
 **`user`**: `string` | `object`
 
-Optional reference to top-level `users`.
+A reference to an entry in the top-level `users`. Optional.
 
 ## Shadowsocks
 
@@ -261,44 +263,46 @@ outbounds:
     password: '<Base64 key>'
 ```
 
-`ss` is SIP004 AEAD and `ss2022` is SIP022; fields are shared. Protocol details: [Shadowsocks](/docs/protocols/shadowsocks/).
+`ss` is SIP004 AEAD and `ss2022` is SIP022. Both use the same fields. See [Shadowsocks](/docs/protocols/shadowsocks/) for protocol details.
 
 **`cipher`**: `string`
 
-Required. Same values as the inbound:
+The encryption method. Required. The available values are the same as for the inbound:
 
-- `ss`: standard `aes-128-gcm` | `aes-256-gcm` | `chacha20-ietf-poly1305`; Calibox-only `none` | `plain` | `chacha8-lite` | `chacha8-ietf-poly1305` | `chacha12-ietf-poly1305`.
-- `ss2022`: standard `2022-blake3-aes-128-gcm` | `2022-blake3-aes-256-gcm` | `2022-blake3-chacha20-poly1305`; Calibox-only `2022-blake3-none` | `2022-blake3-chacha8-lite` | `2022-blake3-chacha8-poly1305` | `2022-blake3-chacha12-poly1305`.
+- `ss` standard ciphers: `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`.
+- `ss` ciphers specific to Calibox: `none`, `plain`, `chacha8-lite`, `chacha8-ietf-poly1305`, `chacha12-ietf-poly1305`.
+- `ss2022` standard ciphers: `2022-blake3-aes-128-gcm`, `2022-blake3-aes-256-gcm`, `2022-blake3-chacha20-poly1305`.
+- `ss2022` ciphers specific to Calibox: `2022-blake3-none`, `2022-blake3-chacha8-lite`, `2022-blake3-chacha8-poly1305`, `2022-blake3-chacha12-poly1305`.
 
-> Note: Calibox-only suites only work between two Calibox endpoints; `ss2022` requires synchronized clocks.
+> Note: Ciphers specific to Calibox only work between two Calibox endpoints. `ss2022` requires synchronized clocks on both sides.
 
 **`password`**: `string`
 
-Shared password for `ss`; Base64 master key for `ss2022`. Mutually exclusive with `user`.
+The shared password for `ss`, or the Base64 master key for `ss2022`. Cannot be used with `user`.
 
 **`user`**: `string` | `object`
 
-Optional. References top-level `users`. Mutually exclusive with `password`.
+A reference to an entry in the top-level `users`. Optional. Cannot be used with `password`.
 
 **`enable-udp`**: `bool`
 
-Default `true`.
+Whether to enable UDP. Default value is `true`.
 
 **`enable-tfo`**: `bool`
 
-Default `false`.
+Whether to enable TCP Fast Open. Default value is `false`.
 
 **`udp-over-tcp`**: `bool` | `u8` | `object`
 
-Default `false`. `true` | `1` | `2` | `{ enabled: true, version: 2 }`. `adtp-*` transports always use UoT v2.
+Whether to carry UDP over TCP (UoT). Default value is `false`. Accepts `true`, `1`, `2` or `{ enabled: true, version: 2 }`. `adtp-*` transports always use UoT v2.
 
 **`udp-over-tcp-version`**: `u8`
 
-Optional. With `udp-over-tcp: true`: `1` | `2` (default `2`).
+The UoT version. This option is only valid with `udp-over-tcp: true`. Available values: `1`, `2`. Default value is `2`.
 
 **`transport`**: [SsClientTransportObject](#ssclienttransportobject)
 
-Optional. Defaults to `tcp`.
+The transport of the connection. If not specified, the default is `tcp`.
 
 ### SsClientTransportObject
 
@@ -313,11 +317,13 @@ transport:
 
 **`type`**: `string`
 
-- `tcp`: default.
-- `tcp-plug-obfs`: simple-obfs. `config`: `mode` (`http` | `tls`), `host`, `uri`.
-- `ws-plug-v2ray`: v2ray-plugin. `config`: `host`, `path`, `tls`, `headers`, `skip-cert-verify`, `mux` (`false` only).
-- `tcp-plug-sip003`: external plugin. `config`: `plugin`, `opts`. Does not support `interface-name`, `bind-address`, or `dialer-proxy`.
-- `adtp-udp` | `adtp-ftcp-mimic` | `adtp-ftcp-tun`: see [ADTP](#adtp); no `dialer-proxy`.
+The type of the transport. Available values:
+
+- `tcp`: native TCP. This is the default.
+- `tcp-plug-obfs`: simple-obfs. `config` accepts `mode` (`http` or `tls`), `host` and `uri`.
+- `ws-plug-v2ray`: v2ray-plugin. `config` accepts `host`, `path`, `tls`, `headers`, `skip-cert-verify` and `mux`. `mux` can only be `false`.
+- `tcp-plug-sip003`: an external plugin. `config` accepts `plugin` and `opts`. It does not support `interface-name`, `bind-address` or `dialer-proxy`.
+- `adtp-udp`, `adtp-ftcp-mimic`, `adtp-ftcp-tun`: see [ADTP](#adtp). They do not support `dialer-proxy`.
 
 ## Hysteria 2
 
@@ -337,63 +343,65 @@ outbounds:
       bbr-profile: aggressive
 ```
 
-Hysteria 2 outbound. Protocol details: [Hysteria 2](/docs/protocols/hysteria2/).
+Connects to a Hysteria 2 server. See [Hysteria 2](/docs/protocols/hysteria2/) for protocol details.
 
 **`password`**: `string`
 
-Required (or use `user`). Auth password.
+The authentication password. Required unless `user` is set.
 
 **`sni`**: `string`
 
-Optional. TLS SNI; defaults to `server`.
+The TLS SNI. If not specified, the default is `server`.
 
 **`alpn`**: `[string]`
 
-Default `[h3]`.
+The TLS ALPN list. Default value is `[h3]`.
 
 **`ca`**: `string`
 
-Optional. Custom root CA PEM path; mutually exclusive with `disable-cert-verify: true`.
+The path of a custom root CA in PEM format. Optional. Cannot be used with `disable-cert-verify: true`.
 
 **`disable-cert-verify`**: `bool`
 
-Default `false`.
+Whether to skip verification of the server certificate. Default value is `false`.
 
 **`pin-sha256`**: `string`
 
-Optional. Extra check against the server leaf certificate SHA-256 fingerprint (hex).
+The SHA-256 fingerprint of the server leaf certificate, in hex. It is checked in addition to the normal verification. Optional.
 
 **`client-cert-file` / `client-key-file`**: `string`
 
-Optional, as a pair. mTLS client certificate; inline `client-cert` / `client-key` also work.
+The client certificate and key for mTLS. Optional. They must be set together. The inline forms `client-cert` and `client-key` are also accepted.
 
 **`ech-config`**: `string`
 
-Optional. Base64 ECHConfigList; disables Chrome Parrot.
+The ECHConfigList in Base64. Optional. Setting it disables Chrome Parrot.
 
 **`security`**: `object`
 
-Default `{ type: none }`. Or `{ type: obfs, config: { type: salamander, password, max-packet-size } }`, matching the server.
+The obfuscation settings, which must match the server. Default value is `{ type: none }`. The other accepted form is `{ type: obfs, config: { type: salamander, password, max-packet-size } }`.
 
 **`ports`**: `string`
 
-Optional. Port hopping targets, e.g. `'443,20000-20010'`.
+The target ports for port hopping, such as `'443,20000-20010'`. Optional.
 
 **`hop-interval`**: `u64`
 
-Default `30`. Hop interval in seconds (`>= 5`); requires `ports`.
+The interval between hops, in seconds. Default value is `30`. Must be `>= 5`. This option is only valid when `ports` is set.
 
 **`enable-udp`**: `bool`
 
-Default `true`.
+Whether to enable UDP. Default value is `true`.
 
 **`enable-zero-rtt`**: `bool`
 
-Default `false`. With a session ticket, the auth request and first-packet data are sent with the `ClientHello`; if early data is rejected, it is resent once (up to `64 KiB`) after the full handshake. Disables Chrome Parrot.
+Whether to enable 0-RTT. Default value is `false`. Enabling it disables Chrome Parrot.
+
+With a session ticket, the client sends the authentication request and the first data together with the `ClientHello`. If the server rejects the early data, up to `64 KiB` is sent again once after the full handshake.
 
 **`quic`**: `object`
 
-Optional. Same fields as the inbound [QuicObject](/docs/config/inbounds/#quicobject). On the client, `disable-chrome-parrot` defaults to `false` (Chrome QUIC fingerprinting on).
+The QUIC settings. Optional. The fields are the same as in the inbound [QuicObject](/docs/config/inbounds/#quicobject). On the client, `disable-chrome-parrot` defaults to `false`, so the Chrome QUIC fingerprint is used.
 
 ## VLESS
 
@@ -413,40 +421,45 @@ outbounds:
         splice-secret: '<shared splice secret>'
 ```
 
-VLESS outbound. Protocol details: [VLESS / DirTLS](/docs/protocols/dirtls/).
+Connects to a VLESS server. See [VLESS / DirTLS](/docs/protocols/dirtls/) for protocol details.
 
 **`uuid`**: `string`
 
-Required (or use `user`).
+The user ID. Required unless `user` is set.
 
 **`encryption`**: `string`
 
-Default `none`. Or `mlkem768x25519plus.<native|xorpub|random>....` post-quantum inner encryption.
+The inner encryption. Default value is `none`. Set it to `mlkem768x25519plus.<native|xorpub|random>....` for post-quantum encryption.
 
 **`xudp-reuse-mode`**: `string`
 
-Default `source`. `source` (reuse by source) | `multi-session` (pooled sessions).
+How XUDP sessions are reused. Default value is `source`. Available values:
+
+- `source`: reuses a session for the same source.
+- `multi-session`: uses a pool of sessions.
 
 **`xudp-max-sessions`**: `u16`
 
-Default `16`. `multi-session` only, `1..=65535`.
+The maximum number of XUDP sessions. Default value is `16`. The valid range is `1..=65535`. This option is only valid when `xudp-reuse-mode` is set to `multi-session`.
 
 **`enable-udp`**: `bool`
 
-Default `true`.
+Whether to enable UDP. Default value is `true`.
 
 **`enable-tfo`**: `bool`
 
-Default `false`.
+Whether to enable TCP Fast Open. Default value is `false`.
 
 **`transport`**: `object`
 
-Optional; defaults to raw `tcp`. `type` values match the inbound: `dirtls-reality-vision` | `reality-vision` | `tls` | `ws` | `wss` | `xhttp` | `tcp` | `adtp-*`.
+The transport of the connection. If not specified, the default is raw `tcp`. The values of `type` are the same as for the inbound: `dirtls-reality-vision`, `reality-vision`, `tls`, `ws`, `wss`, `xhttp`, `tcp`, `adtp-*`.
 
-- `dirtls-reality-vision` / `reality-vision`: see [RealityClientObject](#realityclientobject).
+The fields of `config` depend on `type`:
+
+- `dirtls-reality-vision` and `reality-vision`: see [RealityClientObject](#realityclientobject).
 - `tls`: `server-name`, `ca-file` / `ca`, `alpn`, `ech-config`, `client-cert-file`, `client-key-file`, `disable-cert-verify`.
-- `ws` / `wss`: `path`, `headers`, `max-early-data`, `early-data-header-name`; `wss` adds `tls` (same fields as above).
-- `xhttp`: `host`, `path`, `mode`, `x-padding-bytes`, `xmux`, `download-settings` (split up/down), `tls`.
+- `ws` and `wss`: `path`, `headers`, `max-early-data`, `early-data-header-name`. `wss` also accepts `tls`, with the fields listed above.
+- `xhttp`: `host`, `path`, `mode`, `x-padding-bytes`, `xmux`, `download-settings`, `tls`. `download-settings` separates the download connection from the upload connection.
 - `adtp-*`: see [ADTP](#adtp).
 
 ### RealityClientObject
@@ -469,51 +482,56 @@ config:
     warm-start: true
 ```
 
-`transport.config` for `dirtls-reality-vision` / `reality-vision`.
+The `transport.config` of `dirtls-reality-vision` and `reality-vision`.
 
 **`server-name`**: `string`
 
-Required. Borrowed target SNI.
+The SNI borrowed from the target site. Required.
 
 **`public-key`**: `string`
 
-Required. Server X25519 public key (Base64URL).
+The X25519 public key of the server, in Base64URL. Required.
 
 **`short-id`**: `string`
 
-Even-length hex, `0..=16` chars.
+A hex string of even length with `0..=16` characters.
 
 **`splice-secret`**: `string`
 
-Required for `dirtls-reality-vision`; must be omitted for `reality-vision`.
+The shared splice secret. Required for `dirtls-reality-vision`. It must be omitted for `reality-vision`.
 
 **`flow`**: `string`
 
-Default `xtls-rprx-vision-udp443` (allows UDP/443) | `xtls-rprx-vision` (blocks UDP/443).
+The flow control mode. Default value is `xtls-rprx-vision-udp443`. Available values:
+
+- `xtls-rprx-vision-udp443`: allows UDP/443.
+- `xtls-rprx-vision`: blocks UDP/443.
 
 **`enable-x25519mlkem768`**: `bool`
 
-Default `false`. Offers X25519MLKEM768 hybrid key exchange first in the ClientHello.
+Whether to offer the X25519MLKEM768 hybrid key exchange first in the ClientHello. Default value is `false`.
 
 **`mldsa65-verify`**: `string`
 
-Optional. ML-DSA-65 public key (Base64URL) for verifying the server's post-quantum signature.
+The ML-DSA-65 public key used to verify the post-quantum signature of the server, in Base64URL. Optional.
 
 **`client-fingerprint`**: `string`
 
-Default `chrome` (only `chrome` is supported).
+The TLS fingerprint of the client. The only available value is `chrome`, which is also the default.
 
 **`client-ver`**: `string`
 
-Optional. Written into the SessionId for the server's `ver-limit` check.
+The client version written into the SessionId. The server checks it against `ver-limit`. Optional.
 
 **`vision-seed`**: `object`
 
-Optional. Same fields as the inbound [VisionSeedObject](/docs/config/inbounds/#visionseedobject).
+The Vision padding settings. Optional. The fields are the same as in the inbound [VisionSeedObject](/docs/config/inbounds/#visionseedobject).
 
 **`tcp-congestion`**: [TcpCongestionObject](/docs/config/inbounds/#tcpcongestionobject)
 
-Optional. Outbound per-connection TCP congestion control (supported on both `dirtls-reality-vision` and `reality-vision`; same fields and 20 `bbr-overrides` as inbound): omitted defaults to `algorithm: bbr` on `dirtls-reality-vision` and keeps the OS default on `reality-vision`.
+TCP congestion control for each connection of this outbound. Optional. If not specified, `dirtls-reality-vision` uses `algorithm: bbr` and `reality-vision` keeps the OS default.
+
+Both transports support this option. The fields are the same as for the inbound, including the 20 keys of `bbr-overrides`.
 
 ## ADTP
 
@@ -533,30 +551,37 @@ outbounds:
         startup: normal
 ```
 
-ADTP is a `transport` for `ss` / `ss2022` / `vless` outbounds and does not support `dialer-proxy`. This section covers the client-side `transport.config`. Fields shared with the server (`cipher`, `mode`, `dial`, `startup`, `startup-overrides`, `fec`, `congestion` including `warm-start`/`rx-warm-start`/`ml-startup`, `mtu`, `ebpf-*`, `tun-*`, `max-streams`, `keepalive-interval-sec`, `idle-timeout-sec`, `path-cache-capacity`, `path-cache-ttl-secs`, `algo-switch-caps`, `supported-versions`, `perf`, etc.) are described in the inbound [ADTP](/docs/config/inbounds/#adtp) section. Protocol details: [ADTP](/docs/protocols/adtp/).
+ADTP is a `transport` for `ss`, `ss2022` and `vless` outbounds. It does not support `dialer-proxy`. See [ADTP](/docs/protocols/adtp/) for protocol details.
+
+This section describes the client side of `transport.config`. The following fields are shared with the server and are described in the inbound [ADTP](/docs/config/inbounds/#adtp) section:
+
+- `cipher`, `mode`, `dial`, `startup`, `startup-overrides` and `fec`.
+- `congestion`, including `warm-start`, `rx-warm-start` and `ml-startup`.
+- `mtu`, `ebpf-*`, `tun-*`, `max-streams`, `keepalive-interval-sec` and `idle-timeout-sec`.
+- `path-cache-capacity`, `path-cache-ttl-secs`, `algo-switch-caps`, `supported-versions` and `perf`.
 
 **`psk`**: `string`
 
-Optional. 32-byte pre-shared key; required when `cipher` is not `none`.
+The 32-byte pre-shared key. Required when `cipher` is not `none`, and optional otherwise.
 
 **`bind-addr`**: `string`
 
-Optional. Local bind address and source port.
+The local address and source port to bind to. Optional.
 
 **`enable-zero-rtt`**: `bool`
 
-Default `true`. Sends 0-RTT first packets.
+Whether to send data in 0-RTT first packets. Default value is `true`.
 
 **`max-pool-connections`**: `u32`
 
-Default `1`. Number of underlying ADTP connections in the pool.
+The number of underlying ADTP connections in the pool. Default value is `1`.
 
 **`handshake-timeout-ms`**: `u64`
 
-Default `5000` (`>= 100`).
+The handshake timeout, in milliseconds. Default value is `5000`. Must be `>= 100`.
 
 **`protocol-version`**: `u8`
 
-Default `1`.
+The ADTP protocol version. Default value is `1`.
 
-> Tip: without privileges, [`config.on-unprivileged`](/docs/config/config/#onunprivilegedobject) chooses between failing, falling back to `adtp-udp`, falling back to TCP, or disabling the node.
+> Tip: [`config.on-unprivileged`](/docs/config/config/#onunprivilegedobject) controls what happens without privileges. The node can fail, fall back to `adtp-udp`, fall back to TCP, or be disabled.

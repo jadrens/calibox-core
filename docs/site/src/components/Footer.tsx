@@ -51,7 +51,7 @@ export default function Footer({ locale = "zh" }: { locale?: Locale }) {
             }}
           />
         </Box>
-        <Typography variant="body2" color="text.secondary">
+        <Typography variant="body2" color="textSecondary">
           {SITE_NAME} · {s.subtitle}
         </Typography>
         <Box sx={{ display: "flex", gap: 1, flexWrap: "wrap", justifyContent: "center" }}>

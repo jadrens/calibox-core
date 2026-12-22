@@ -39,67 +39,67 @@ dns:
       router.example.org: '198.51.100.1'
 ```
 
-内置 Fake-IP DNS 监听（同地址 TCP/UDP），共享限额：128 个 TCP 会话、256 个并发查询。
+内置的 Fake-IP DNS 服务，在同一地址上监听 TCP 和 UDP．两者共享限额：最多 128 个 TCP 会话和 256 个并发查询．
 
 **`enable`**: `bool`
 
-默认 `true`。启停内置 DNS 监听与 Fake-IP 分配。
+是否启用内置 DNS 监听和 Fake-IP 分配．默认为 `true`．
 
 **`listen`**: `SocketAddr`
 
-默认 `127.0.0.1:1053`。TCP/UDP 监听地址，不可与入站或 API 冲突。
+TCP 和 UDP 的监听地址．默认为 `127.0.0.1:1053`．不能与入站或 API 的监听地址冲突．
 
 **`enable-ipv6`**: `bool`
 
-默认 `true`。设为 `false` 时清空 `ipv6-range`、置 `prefer: default`，AAAA 返回空 `NOERROR`。
+是否启用 IPv6 解析．默认为 `true`．设为 `false` 时会清空 `ipv6-range`，并置 `prefer: default`，AAAA 查询返回空的 `NOERROR`．
 
 **`mode`**: `string`
 
-固定 `fake-ip`。
+DNS 工作模式．固定为 `fake-ip`．
 
 **`prefer`**: `string`
 
-默认 `default`。取值 `default` | `ipv4` | `ipv6`，影响 `DIRECT` 地址排序。
+`DIRECT` 连接时地址的排序偏好．可选值为 `default`、`ipv4` 和 `ipv6`．默认为 `default`．
 
 **`enable-dns-hijack`**: `bool`
 
-默认 `false`。透明劫持进入核心的任意目标 TCP/UDP 53 流量。
+是否透明劫持进入内核、目标端口为 53 的 TCP 和 UDP 流量，不论目标地址．默认为 `false`．
 
 **`interface-name`**: `string`
 
-可选。`1..=15` 字节网卡名，绑定全部上游 DNS 套接字（含 `core-ns`）。
+上游 DNS 套接字绑定的网卡名，长度为 `1..=15` 字节．可选．对全部上游生效，包括 `core-ns`．
 
 **`fake-ip-filter`**: `[string]`
 
-默认 `[]`。精确、`*.` 单层、`+.` 后缀（禁 IP）；命中返回真实 IP。
+不分配 Fake-IP 的域名列表，命中时返回真实 IP．默认为 `[]`．支持精确域名、匹配单层子域的 `*.` 和匹配后缀的 `+.`，不能填写 IP．
 
 **`core-ns`**: `[string]`
 
-默认 `[]`。引导 DNS（仅纯 `IP[:port]` 或 `system`），用于解析其他上游域名，缓存 `300s`。
+引导 DNS，用于解析其他上游的域名．默认为 `[]`．只能填写 `IP[:port]` 或 `system`．解析结果缓存 `300s`．
 
 **`ns`**: `[string]`
 
-默认 `[]`。`DIRECT` 与 `fake-ip-filter` 上游；空则回落系统解析器。
+供 `DIRECT` 与 `fake-ip-filter` 使用的上游．默认为 `[]`，此时使用系统解析器．
 
 **`proxy-ns`**: `[string]`
 
-默认 `[]`。直拨 HY2 / VLESS / ADTP `server` 域名上游，独立于 `dns.enable`。
+直接拨号时，解析 HY2、VLESS 和 ADTP 节点 `server` 域名所用的上游．默认为 `[]`．该字段不受 `dns.enable` 影响．
 
 **`update-ns`**: `[string]`
 
-默认 `[]`。`config.updates` 上游；空按 `ns` → `core-ns` → 系统回退。
+供 `config.updates` 使用的上游．默认为 `[]`，此时依次尝试 `ns`、`core-ns` 和系统解析器．
 
 **`fake-ip`**: [FakeIpObject](#fakeipobject)
 
-Fake-IP 地址池配置。
+Fake-IP 地址池配置．
 
 **`cache`**: [CacheObject](#cacheobject)
 
-Fake-IP 租约缓存与持久化配置。
+Fake-IP 租约的缓存与持久化配置．
 
 **`hosts`**: [HostsObject](#hostsobject)
 
-静态 Hosts 映射表配置。
+静态 Hosts 映射配置．
 
 ### FakeIpObject
 
@@ -111,19 +111,19 @@ dns:
     mode: random
 ```
 
-每网段保留开头 2 个与末尾 1 个地址（v4 最长 `/30`、v6 最长 `/126`），至少保留一个非空池。
+每个网段保留开头 2 个地址和末尾 1 个地址，因此 IPv4 前缀最长为 `/30`，IPv6 前缀最长为 `/126`．至少要有一个非空的地址池．
 
 **`ipv4-range`**: `[string]`
 
-默认 `['198.18.0.0/15']`。无重叠 CIDR，最长 `/30`；空数组停用 IPv4 Fake-IP。
+IPv4 地址池，由互不重叠的 CIDR 组成．默认为 `['198.18.0.0/15']`．前缀最长为 `/30`．设为空数组时停用 IPv4 Fake-IP．
 
 **`ipv6-range`**: `[string]`
 
-默认 `['2001:2::/64']`。无重叠 CIDR，最长 `/126`，禁 IPv4-mapped。
+IPv6 地址池，由互不重叠的 CIDR 组成．默认为 `['2001:2::/64']`．前缀最长为 `/126`，不能使用 IPv4-mapped 地址．
 
 **`mode`**: `string`
 
-默认 `random`。取值 `random` | `sequential`。
+地址分配方式．可选值为 `random` 和 `sequential`．默认为 `random`．
 
 ### CacheObject
 
@@ -139,35 +139,37 @@ dns:
     database: ./fake-ip.sqlite
 ```
 
-同一域名可同时持有 1 个 v4 和 1 个 v6，共享 `capacity` 1 个名额。命中池但无有效租约的连接在 `restore` 时报错。
+同一域名可以同时持有 1 个 IPv4 地址和 1 个 IPv6 地址，两者只占用 `capacity` 中的 1 个名额．连接的目标落在地址池内但没有有效租约时，`restore` 会报错．
 
 **`algorithm`**: `string`
 
-默认 `reject`。池满淘汰策略：`reject` | `fifo` | `lru` | `lfu`。
+地址池已满时的淘汰策略．可选值为 `reject`、`fifo`、`lru` 和 `lfu`．默认为 `reject`．
 
 **`ttl`**: `u32`
 
-默认 `60`。应答 TTL 秒数（`> 0`）。
+DNS 应答的 TTL，单位为秒．默认为 `60`，必须 `> 0`．
 
 **`retention`**: `u32`
 
-默认 `86400`。租约保留秒数（`>= cache.ttl`）。
+租约的保留时间，单位为秒．默认为 `86400`，必须 `>= cache.ttl`．
 
 **`enable-sliding`**: `bool`
 
-默认 `true`。反查命中时是否续期 `retention`。
+反查命中时是否按 `retention` 续期．默认为 `true`．
 
 **`capacity`**: `u32`
 
-默认 `65536`。最大活跃域名租约数（`> 0`）。
+活跃域名租约的数量上限．默认为 `65536`，必须 `> 0`．
 
 **`restart-ttl`**: `u32`
 
-默认 `60`。进程内重启快照恢复 TTL（秒）。
+进程内重启时，已保存的快照在多长时间内可以恢复，单位为秒．默认为 `60`．
 
 **`database`**: `string`
 
-可选。SQLite 持久化文件路径（WAL，相对 YAML 目录）；省略为纯内存。更换 `ipv4-range` 或已有 `ipv6-range` 须更换数据库文件。
+SQLite 持久化文件的路径，使用 WAL 模式．可选，省略时只保存在内存中．相对路径以 YAML 文件所在目录为基准．
+
+更换 `ipv4-range` 或已有的 `ipv6-range` 时，必须同时更换数据库文件．
 
 ### HostsObject
 
@@ -184,44 +186,54 @@ dns:
 
 **`enable`**: `bool`
 
-默认 `false`。启用后优先于 Fake-IP。
+是否启用静态 Hosts．默认为 `false`．启用后优先于 Fake-IP．
 
 **`enable-system`**: `bool`
 
-默认 `false`。启动时读取 `/etc/hosts`（Android `/system/etc/hosts`）。
+启动时是否读取系统 Hosts 文件．默认为 `false`．文件路径为 `/etc/hosts`，在 Android 上为 `/system/etc/hosts`．
 
 **`enable-config`**: `bool`
 
-默认 `true`。启用 `entries`（覆盖系统 hosts 同名记录）。
+是否启用 `entries`．默认为 `true`．`entries` 会覆盖系统 Hosts 中的同名记录．
 
 **`entries`**: `map<string, string | [string]>`
 
-默认 `{}`。域名到单 IP 或多 IP 列表映射，禁落入活跃 Fake-IP 池。
+域名到 IP 的映射，值可以是单个 IP 或 IP 列表．默认为 `{}`．IP 不能落在活跃的 Fake-IP 池内．
 
 ## 上游 URL 语法
 
 | 协议 | 默认端口 | 说明 |
 | --- | :---: | --- |
-| `udp://host[:port]` 或 `IP[:port]` | `53` | 收到 `TC=1` 自动回退 TCP |
+| `udp://host[:port]` 或 `IP[:port]` | `53` | 收到 `TC=1` 时自动改用 TCP |
 | `tcp://host[:port]` | `53` | RFC 1035 两字节长度前缀 |
 | `tls://host[:port]` | `853` | DoT（ALPN `dot`） |
 | `https://host[:port][/path]` / `http://...` | `443` / `80` | DoH（HTTP/1.1 `POST`，默认 `/dns-query`） |
 | `quic://host[:port]` | `853` | DoQ（ALPN `doq`） |
-| `system` | — | 系统解析器（仅 IN 类 A/AAAA） |
+| `system` | — | 系统解析器（仅支持 IN 类 A/AAAA） |
 
-TLS 上游支持查询参数：`?sni=<host>&ca=<path>&skip-cert-verify=true`。多上游并发查询取首个非 `SERVFAIL` 应答；`DIRECT` 缓存上限 `30s`；出站 DNS 套接字自动附加 `routing-mark`。`POST /cache/fakeip/flush` 立即解绑域名，旧 IP 隔离至原 `expires`。
+TLS 上游支持查询参数 `?sni=<host>&ca=<path>&skip-cert-verify=true`．配置多个上游时会并发查询，采用首个非 `SERVFAIL` 的应答．
+
+`DIRECT` 的解析结果最多缓存 `30s`．出站 DNS 套接字会自动带上 `routing-mark`．
+
+调用 `POST /cache/fakeip/flush` 会立即解除域名绑定．旧 IP 会一直隔离到原定的 `expires`．
 
 ## `enable-dns-hijack` 组合
 
-| `enable` | `enable-dns-hijack` | 独立监听 & 反查 | 任意目的 TCP/UDP 53 | TUN 本机/对端 `:53` |
+| `enable` | `enable-dns-hijack` | 独立监听与反查 | 任意目标 TCP/UDP 53 | TUN 本机或对端 `:53` |
 | :---: | :---: | --- | --- | --- |
 | `true` | `false` | 开启 | 走 `route` | 交给内置 DNS |
 | `true` | `true` | 开启 | 截获并走内置 DNS | 交给内置 DNS |
 | `false` | `false` | 关闭 | 走 `route` | 不接管 |
 | `false` | `true` | 关闭 | 查 `ns` 返回真实 IP | 查 `ns` 返回真实 IP |
 
-> 注意：开启 TUN + `enable-dns-hijack: true` 时，避免将 `dns.ns` 设为 `system`（系统解析未带 `routing-mark` 会引发递归环路）。
+> 注意：同时开启 TUN 和 `enable-dns-hijack: true` 时，请不要将 `dns.ns` 设为 `system`．系统解析器发出的查询不带 `routing-mark`，会形成递归环路．
 
 ## `systemd-resolved` 接管
 
-Linux 开启 `proxy.tun.enable-auto-route: true` 与 `dns.enable: true` 且 `/etc/resolv.conf` 指向 `127.0.0.53` / `127.0.0.54` 时，直接通过 `/run/dbus/system_bus_socket`（SASL EXTERNAL，不依赖 `resolvectl`）注册 TUN link DNS 与路由域 `~.`；`systemd-resolved` 重启时自动重注册；正常退出时 `RevertLink`。
+在 Linux 上，同时满足以下条件时，内核会接管 `systemd-resolved`：
+
+- `proxy.tun.enable-auto-route: true`．
+- `dns.enable: true`．
+- `/etc/resolv.conf` 指向 `127.0.0.53` 或 `127.0.0.54`．
+
+内核通过 `/run/dbus/system_bus_socket` 为 TUN link 注册 DNS 和路由域 `~.`，认证方式为 SASL EXTERNAL，不依赖 `resolvectl`．`systemd-resolved` 重启后会自动重新注册．正常退出时调用 `RevertLink` 还原．

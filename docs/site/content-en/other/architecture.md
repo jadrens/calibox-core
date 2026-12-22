@@ -1,11 +1,11 @@
 ---
 title: Architecture & Build
-sidebar_position: 3
+sidebar_position: 4
 ---
 
 # Architecture & Build
 
-`calibox-core` uses Rust 2024 Edition across **18 workspace crates** (`crates/*`) and **1 root runtime crate** (`src/`). Shared ABI lives in `crates/core/src/lib.rs` (`Flow`, `Stream`, `Handler`).
+`calibox-core` is written in Rust 2024 Edition. It consists of 18 workspace crates (`crates/*`) and 1 root runtime crate (`src/`). The shared ABI (`Flow`, `Stream`, `Handler`) is defined in `crates/core/src/lib.rs`.
 
 ## Data Flow
 
@@ -35,11 +35,11 @@ Client / Kernel
 | L3 Assembly | `calibox-inbound`, `calibox-outbound` | Inbound listener factory (`tproxy`), outbound builder & chaining |
 | L4 Runtime | `calibox-core` (`src/`) | Engine, reload, dialer graph, metering, SQLite, CLI, Android ABI |
 
-Key invariants:
+The runtime follows these rules:
 
-- Failed proxy dials **never fall back to `DIRECT`**.
-- `dialer-proxy` chains are capped at depth `16` and resolved via lock-free snapshots.
-- Unix `EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM` trigger a **250 ms** backoff window while existing connections keep running.
+- A failed proxy dial never falls back to `DIRECT`.
+- `dialer-proxy` chains have a maximum depth of `16`. They are resolved from lock-free snapshots.
+- On Unix, `EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM` trigger a 250 ms backoff window. Existing connections keep running.
 
 ## Linux Capabilities
 
@@ -77,7 +77,7 @@ WantedBy=multi-user.target
 
 ## Build
 
-Release profile: `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`.
+The release profile sets `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`.
 
 ```sh
 # Static Linux x86-64 musl
@@ -88,4 +88,4 @@ systemd-run --user --scope -p CPUQuota=1280% -p MemoryHigh=75% -p MemoryMax=80% 
   cargo build --release --locked --target x86_64-unknown-linux-musl --bin calibox-core -j 12
 ```
 
-Checks: `cargo test --workspace`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`.
+The checks are `cargo test --workspace`, `cargo fmt --all -- --check`, and `cargo clippy --workspace --all-targets -- -D warnings`.

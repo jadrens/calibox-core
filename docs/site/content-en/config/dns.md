@@ -39,67 +39,67 @@ dns:
       router.example.org: '198.51.100.1'
 ```
 
-Built-in Fake-IP DNS listener (TCP/UDP on the same address). Shared limits: 128 TCP sessions, 256 concurrent queries.
+The built-in Fake-IP DNS server. It listens on TCP and UDP at the same address. The two share a limit of 128 TCP sessions and 256 concurrent queries.
 
 **`enable`**: `bool`
 
-Default `true`. Toggle built-in DNS listener and Fake-IP allocation.
+Whether to enable the built-in DNS listener and Fake-IP allocation. Default value is `true`.
 
 **`listen`**: `SocketAddr`
 
-Default `127.0.0.1:1053`. TCP/UDP bind address; must not conflict with inbounds or API.
+The TCP and UDP address to listen on. Default value is `127.0.0.1:1053`. It must not conflict with an inbound or the API.
 
 **`enable-ipv6`**: `bool`
 
-Default `true`. When `false`, clears `ipv6-range`, sets `prefer: default`, and returns empty `NOERROR` for AAAA.
+Whether to enable IPv6. Default value is `true`. When set to `false`, `ipv6-range` is cleared, `prefer: default` is used, and AAAA queries receive an empty `NOERROR` answer.
 
 **`mode`**: `string`
 
-Fixed to `fake-ip`.
+The DNS mode. The only available value is `fake-ip`.
 
 **`prefer`**: `string`
 
-Default `default`. Values: `default` | `ipv4` | `ipv6` (affects `DIRECT` sorting).
+The preferred address family, which affects how `DIRECT` sorts addresses. Available values: `default`, `ipv4`, `ipv6`. Default value is `default`.
 
 **`enable-dns-hijack`**: `bool`
 
-Default `false`. Transparently hijack TCP/UDP port 53 traffic entering the core.
+Whether to transparently hijack TCP and UDP traffic to port 53 that enters the core. Default value is `false`.
 
 **`interface-name`**: `string`
 
-Optional. `1..=15` byte interface name to bind all upstream DNS sockets (including `core-ns`).
+The interface that all upstream DNS sockets bind to, including those of `core-ns`. The name must be `1..=15` bytes long. Optional.
 
 **`fake-ip-filter`**: `[string]`
 
-Default `[]`. Exact, `*.` single-label, or `+.` suffix patterns (no IPs); matches return real IPs.
+Domains that resolve to real IPs instead of Fake-IPs. Default value is `[]`. Supports exact names, `*.` for a single label and `+.` for a suffix. IP addresses are not accepted.
 
 **`core-ns`**: `[string]`
 
-Default `[]`. Bootstrap DNS (plain `IP[:port]` or `system` only) used to resolve other upstreams; cached `300s`.
+Bootstrap DNS servers used to resolve the hostnames of other upstreams. Default value is `[]`. Only plain `IP[:port]` and `system` are accepted. Results are cached for `300s`.
 
 **`ns`**: `[string]`
 
-Default `[]`. Upstreams for `DIRECT` and `fake-ip-filter`; falls back to system resolver when empty.
+Upstreams for `DIRECT` and for domains in `fake-ip-filter`. Default value is `[]`. If empty, the system resolver is used.
 
 **`proxy-ns`**: `[string]`
 
-Default `[]`. Upstreams for direct HY2, VLESS, and ADTP `server` hostnames (independent of `dns.enable`).
+Upstreams that resolve the `server` hostname of HY2, VLESS and ADTP nodes that are dialed directly. Default value is `[]`. This option works regardless of `dns.enable`.
 
 **`update-ns`**: `[string]`
 
-Default `[]`. Upstreams for `config.updates`; falls back through `ns` → `core-ns` → system.
+Upstreams for `config.updates`. Default value is `[]`. If empty, `ns` is used, then `core-ns`, then the system resolver.
 
 **`fake-ip`**: [FakeIpObject](#fakeipobject)
 
-Fake-IP address pool settings.
+The Fake-IP address pools.
 
 **`cache`**: [CacheObject](#cacheobject)
 
-Fake-IP lease cache and persistence settings.
+The cache and persistence of Fake-IP leases.
 
 **`hosts`**: [HostsObject](#hostsobject)
 
-Static hosts table settings.
+The static hosts table.
 
 ### FakeIpObject
 
@@ -111,19 +111,19 @@ dns:
     mode: random
 ```
 
-Reserves the first 2 and last 1 addresses per CIDR (max prefix `/30` for IPv4, `/126` for IPv6).
+The first 2 addresses and the last address of each CIDR are reserved. The longest allowed prefix is `/30` for IPv4 and `/126` for IPv6.
 
 **`ipv4-range`**: `[string]`
 
-Default `['198.18.0.0/15']`. Non-overlapping CIDRs; empty disables IPv4 Fake-IP.
+The IPv4 CIDRs of the pool. Default value is `['198.18.0.0/15']`. CIDRs must not overlap. An empty list disables IPv4 Fake-IP.
 
 **`ipv6-range`**: `[string]`
 
-Default `['2001:2::/64']`. Non-overlapping CIDRs; IPv4-mapped ranges forbidden.
+The IPv6 CIDRs of the pool. Default value is `['2001:2::/64']`. CIDRs must not overlap, and IPv4-mapped ranges are not allowed.
 
 **`mode`**: `string`
 
-Default `random`. Values: `random` | `sequential`.
+The order in which addresses are allocated. Available values: `random`, `sequential`. Default value is `random`.
 
 ### CacheObject
 
@@ -139,35 +139,35 @@ dns:
     database: ./fake-ip.sqlite
 ```
 
-One domain may hold 1 IPv4 and 1 IPv6 under a single `capacity` slot.
+A domain can hold 1 IPv4 and 1 IPv6 address. Both count as one entry in `capacity`.
 
 **`algorithm`**: `string`
 
-Default `reject`. Eviction policy when full: `reject` | `fifo` | `lru` | `lfu`.
+The eviction policy when the cache is full. Available values: `reject`, `fifo`, `lru`, `lfu`. Default value is `reject`.
 
 **`ttl`**: `u32`
 
-Default `60`. DNS answer TTL in seconds (`> 0`).
+The TTL of DNS answers, in seconds. Default value is `60`. Must be `> 0`.
 
 **`retention`**: `u32`
 
-Default `86400`. Lease retention in seconds (`>= cache.ttl`).
+How long a lease is kept, in seconds. Default value is `86400`. Must be `>= cache.ttl`.
 
 **`enable-sliding`**: `bool`
 
-Default `true`. Extend `retention` on reverse-lookup hits.
+Whether a reverse lookup hit extends `retention`. Default value is `true`.
 
 **`capacity`**: `u32`
 
-Default `65536`. Max active domain leases (`> 0`).
+The maximum number of active domain leases. Default value is `65536`. Must be `> 0`.
 
 **`restart-ttl`**: `u32`
 
-Default `60`. Snapshot recovery TTL across in-process restarts.
+How long a saved snapshot can be recovered after an in-process restart, in seconds. Default value is `60`.
 
 **`database`**: `string`
 
-Optional SQLite file path (WAL mode, relative to YAML directory).
+The path of the SQLite file, which uses WAL mode. Relative paths are resolved from the directory of the YAML file. Optional.
 
 ### HostsObject
 
@@ -184,32 +184,32 @@ dns:
 
 **`enable`**: `bool`
 
-Default `false`. Takes precedence over Fake-IP when enabled.
+Whether to enable the hosts table. Default value is `false`. When enabled, it takes precedence over Fake-IP.
 
 **`enable-system`**: `bool`
 
-Default `false`. Load `/etc/hosts` (Android `/system/etc/hosts`) at startup.
+Whether to load `/etc/hosts` at startup. On Android the file is `/system/etc/hosts`. Default value is `false`.
 
 **`enable-config`**: `bool`
 
-Default `true`. Enable `entries` (overrides system hosts for matching names).
+Whether to use `entries`. Default value is `true`. They override system hosts with the same name.
 
 **`entries`**: `map<string, string | [string]>`
 
-Default `{}`. Static mappings; must not overlap active Fake-IP pools.
+Static mappings from names to IPs. Default value is `{}`. The IPs must not fall in an active Fake-IP pool.
 
 ## Upstream URLs
 
 | Scheme | Default Port | Notes |
 | --- | :---: | --- |
 | `udp://host[:port]` or `IP[:port]` | `53` | Falls back to TCP on `TC=1` |
-| `tcp://host[:port]` | `53` | RFC 1035 2-byte length prefix |
+| `tcp://host[:port]` | `53` | 2-byte length prefix (RFC 1035) |
 | `tls://host[:port]` | `853` | DoT (ALPN `dot`) |
 | `https://host[:port][/path]` / `http://...` | `443` / `80` | DoH (`POST`, default `/dns-query`) |
 | `quic://host[:port]` | `853` | DoQ (ALPN `doq`) |
-| `system` | — | OS resolver (IN A/AAAA only) |
+| `system` | — | OS resolver, IN A/AAAA only |
 
-TLS upstreams accept `?sni=<host>&ca=<path>&skip-cert-verify=true`. Multiple upstreams race concurrently for the first non-`SERVFAIL` answer. Outbound DNS sockets automatically carry `routing-mark`.
+TLS upstreams accept the parameters `?sni=<host>&ca=<path>&skip-cert-verify=true`. When several upstreams are configured, they are queried concurrently and the first answer that is not `SERVFAIL` is used. Outbound DNS sockets carry `routing-mark` automatically.
 
 ## `enable-dns-hijack` Matrix
 
@@ -220,8 +220,14 @@ TLS upstreams accept `?sni=<host>&ca=<path>&skip-cert-verify=true`. Multiple ups
 | `false` | `false` | Off | Follows `route` | Untouched |
 | `false` | `true` | Off | Real IP via `ns` | Real IP via `ns` |
 
-> Note: Avoid setting `dns.ns` to `system` when TUN + `enable-dns-hijack: true` are active, because system lookups lack `routing-mark` and can loop.
+> Warning: Avoid setting `dns.ns` to `system` when TUN and `enable-dns-hijack: true` are both active. System lookups do not carry `routing-mark` and can loop.
 
 ## `systemd-resolved`
 
-When `proxy.tun.enable-auto-route: true` and `dns.enable: true` on Linux with `/etc/resolv.conf` pointing to `127.0.0.53` / `127.0.0.54`, the core configures link DNS and `~.` directly via `/run/dbus/system_bus_socket` (SASL EXTERNAL, no `resolvectl`), re-applies on `systemd-resolved` restart, and calls `RevertLink` on clean exit.
+On Linux, the core configures `systemd-resolved` when all of these conditions are met:
+
+- `proxy.tun.enable-auto-route: true` is set.
+- `dns.enable: true` is set.
+- `/etc/resolv.conf` points to `127.0.0.53` or `127.0.0.54`.
+
+The core sets the link DNS and the `~.` domain through `/run/dbus/system_bus_socket`. It uses SASL EXTERNAL and does not call `resolvectl`. The settings are applied again when `systemd-resolved` restarts. On a clean exit the core calls `RevertLink`.

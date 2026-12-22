@@ -8,8 +8,7 @@ import remarkGfm from "remark-gfm";
 import rehypeKatex from "rehype-katex";
 import "katex/dist/katex.min.css";
 import rehypeHighlight from "rehype-highlight";
-import { Box, Paper, Typography } from "@mui/material";
-import TagIcon from "@mui/icons-material/Tag";
+import { Box, Typography } from "@mui/material";
 import CodeBlock from "./CodeBlock";
 import { useReadingProgressActions } from "../reading/ReadingProgressContext";
 import { parseHeadings, slugify } from "../reading/headings";
@@ -25,6 +24,17 @@ interface HastNode {
   properties?: Record<string, unknown>;
   position?: { start: { line: number } };
   children?: HastNode[];
+}
+
+/** Matches scroll-margin-top on headings: navbar height plus a gap. */
+const HEADING_OFFSET = 80;
+
+function decodeHash(hash: string): string {
+  try {
+    return decodeURIComponent(hash.slice(1));
+  } catch {
+    return hash.slice(1);
+  }
 }
 
 function createRehypeGroupFieldCards(idsByLine: Map<number, string>) {
@@ -50,30 +60,19 @@ function createRehypeGroupFieldCards(idsByLine: Map<number, string>) {
           ];
 
           let look = i + 1;
-          while (
-            look < children.length &&
-            children[look].type === "text" &&
-            /^\s*$/.test(children[look].value ?? "")
-          ) {
+          // Everything up to the next field, heading, code block or callout describes this field.
+          while (look < children.length) {
+            const next = children[look];
+            const isBlank = next.type === "text" && /^\s*$/.test(next.value ?? "");
+            const isBody =
+              next.type === "element" &&
+              /^(?:p|ul|ol)$/.test(next.tagName ?? "") &&
+              !isFieldSignatureParagraph(next);
+            if (!isBlank && !isBody) break;
+            if (isBody) cardChildren.push(next);
             look++;
           }
-
-          if (
-            look < children.length &&
-            children[look].type === "element" &&
-            children[look].tagName === "p" &&
-            !isFieldSignatureParagraph(children[look])
-          ) {
-            cardChildren.push({
-              type: "element",
-              tagName: "p",
-              properties: { className: ["doc-field-sig-body"] },
-              children: children[look].children ?? [],
-            });
-            i = look + 1;
-          } else {
-            i++;
-          }
+          i = look;
 
           out.push({
             type: "element",
@@ -87,7 +86,9 @@ function createRehypeGroupFieldCards(idsByLine: Map<number, string>) {
           });
           continue;
         }
-        out.push(node);
+        // Images render as <figure>, which is not allowed inside <p>.
+        const only = node.tagName === "p" && node.children?.length === 1 ? node.children[0] : null;
+        out.push(only?.tagName === "img" ? only : node);
         i++;
       }
       tree.children = out;
@@ -123,7 +124,7 @@ function isFieldSignatureParagraph(node: HastNode | undefined): boolean {
   if (second.type !== "text" || !/^\s*[:：]/.test(second.value ?? "")) return false;
 
   const fullText = getHastText(node);
-  if (fullText.includes("。") || /\.\s/.test(fullText)) return false;
+  if (/[。．]/.test(fullText) || /\.\s/.test(fullText)) return false;
   return true;
 }
 
@@ -155,12 +156,10 @@ function textContent(children: React.ReactNode): string {
 function HeadingWithAnchor({
   id,
   children,
-  sx,
   level,
 }: {
   id: string;
   children: React.ReactNode;
-  sx?: object;
   level: 1 | 2 | 3 | 4 | 5 | 6;
 }) {
   const handleClick = (e: React.MouseEvent) => {
@@ -175,87 +174,34 @@ function HeadingWithAnchor({
     }
   };
 
-  const Tag = `h${level}` as const;
-  const levelIndicator = { 1: "H1", 2: "H2", 3: "H3", 4: "H4", 5: "H5", 6: "H6" }[level];
-
   return (
-    <Tag id={id} data-heading-id={id} style={{ scrollMarginTop: "80px", position: "relative" }}>
-      <Paper
-        component="span"
-        elevation={0}
-        sx={{
-          position: "relative",
-          maxWidth: "100%",
-          overflow: "hidden",
-          overflowWrap: "anywhere",
-          display: "inline-flex",
-          alignItems: "center",
-          gap: 0.5,
-          px: 1,
-          py: 0.25,
-          ml: -1,
-          borderRadius: 1,
-          color: "text.primary",
-          textDecoration: "none",
-          fontWeight: "inherit",
-          fontSize: "inherit",
-          lineHeight: "inherit",
-          bgcolor: "transparent",
-          transition: "all 0.2s ease",
-          "& .heading-hash": {
-            position: "absolute",
-            opacity: 0.75,
-            transition: "opacity 0.2s ease",
-            display: "flex",
-            alignItems: "center",
-          },
-          "& .heading-label": {
-            opacity: 0,
-            transition: "opacity 0.2s ease",
-            display: "flex",
-            alignItems: "center",
-            fontWeight: 600,
-            fontSize: "0.72em",
-            color: "text.secondary",
-          },
-          "&:hover": { bgcolor: "action.selected", transform: "translateX(2px)" },
-          "&:hover .heading-hash": { opacity: 0 },
-          "&:hover .heading-label": { opacity: 1 },
-          "& a:focus-visible": {
-            outline: "2px solid",
-            outlineColor: "primary.main",
-            outlineOffset: 2,
-            borderRadius: 1,
-          },
-          ...sx,
-        }}
+    <Box
+      component={`h${level}` as const}
+      id={id}
+      data-heading-id={id}
+      sx={{
+        scrollMarginTop: "80px",
+        overflowWrap: "anywhere",
+        "& .heading-anchor": {
+          ml: 1,
+          fontWeight: 400,
+          color: "text.secondary",
+          opacity: 0,
+          transition: "opacity 150ms ease",
+        },
+        "&:hover .heading-anchor, & .heading-anchor:focus-visible": { opacity: 1 },
+      }}
+    >
+      {children}
+      <a
+        className="heading-anchor"
+        href={`#${encodeURIComponent(id)}`}
+        aria-label={`# ${textContent(children)}`}
+        onClick={handleClick}
       >
-        <a
-          href={`#${encodeURIComponent(id)}`}
-          aria-label={`# ${textContent(children)}`}
-          onClick={handleClick}
-          style={{
-            display: "inline-flex",
-            alignItems: "center",
-            justifyContent: "center",
-            width: "1.25em",
-            minWidth: "1.25em",
-            color: "inherit",
-            flexShrink: 0,
-          }}
-        >
-          <span className="heading-hash" aria-hidden="true">
-            <TagIcon sx={{ fontSize: "0.82em", color: "text.secondary" }} />
-          </span>
-          <span className="heading-label" aria-hidden="true">
-            {levelIndicator}
-          </span>
-        </a>
-        <span style={{ fontWeight: "inherit", fontSize: "inherit", position: "relative", zIndex: 1 }}>
-          {children}
-        </span>
-      </Paper>
-    </Tag>
+        #
+      </a>
+    </Box>
   );
 }
 
@@ -281,7 +227,17 @@ function MarkdownContent({ content, currentSlug, locale = "zh" }: MarkdownConten
     let frame: number | null = null;
     const updateActiveHeading = () => {
       frame = null;
-      setActiveHeadingId(findActiveHeading(headingEls, window.innerHeight * 0.3));
+      // A short section at the end of the page cannot reach the top. Keep it active if it was the jump target.
+      const atBottom = window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2;
+      if (atBottom && window.location.hash) {
+        const target = headingEls.find((el) => el.id === decodeHash(window.location.hash));
+        const top = target?.getBoundingClientRect().top ?? -1;
+        if (target && top >= 0 && top < window.innerHeight) {
+          setActiveHeadingId(target.id);
+          return;
+        }
+      }
+      setActiveHeadingId(findActiveHeading(headingEls, HEADING_OFFSET + 16));
     };
     const scheduleUpdate = () => {
       if (frame === null) frame = requestAnimationFrame(updateActiveHeading);
@@ -304,12 +260,7 @@ function MarkdownContent({ content, currentSlug, locale = "zh" }: MarkdownConten
     const hash = window.location.hash;
     if (!hash || headings.length === 0) return;
 
-    let targetId: string;
-    try {
-      targetId = decodeURIComponent(hash.slice(1));
-    } catch {
-      return;
-    }
+    const targetId = decodeHash(hash);
     const flatten = (hs: typeof headings): typeof headings =>
       hs.flatMap((h) => [h, ...flatten(h.children)]);
     const match = flatten(headings).find((h) => h.id === targetId);
@@ -321,10 +272,7 @@ function MarkdownContent({ content, currentSlug, locale = "zh" }: MarkdownConten
     const tryScroll = () => {
       const element = document.getElementById(match.id);
       if (element) {
-        element.scrollIntoView({
-          behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
-          block: "start",
-        });
+        element.scrollIntoView({ behavior: "instant", block: "start" });
         setActiveHeadingId(match.id);
       } else if (attempts < maxAttempts) {
         attempts++;
@@ -346,9 +294,9 @@ function MarkdownContent({ content, currentSlug, locale = "zh" }: MarkdownConten
         minWidth: 0,
         maxWidth: "100%",
         color: "text.primary",
-        "& h1": { mt: 4, mb: 2, fontWeight: 700, fontSize: { xs: "1.65rem", sm: "1.95rem" }, lineHeight: 1.3 },
+        "& h1": { mt: 0, mb: 2.5, fontWeight: 700, fontSize: { xs: "1.65rem", sm: "1.95rem" }, lineHeight: 1.3 },
         "& h2": {
-          mt: 4,
+          mt: 5,
           mb: 1.75,
           pb: 0.75,
           borderBottom: 1,
@@ -361,8 +309,13 @@ function MarkdownContent({ content, currentSlug, locale = "zh" }: MarkdownConten
         "& h4": { mt: 2.5, mb: 1, fontWeight: 650, fontSize: "1.05rem", lineHeight: 1.45 },
         "& h5": { mt: 2, mb: 0.75, fontWeight: 600, fontSize: "0.98rem" },
         "& h6": { mt: 2, mb: 0.75, fontWeight: 600, fontSize: "0.9rem", color: "text.secondary" },
-        "& p": { mb: 2, lineHeight: 1.78, color: "text.secondary" },
-        "& ul, & ol": { mb: 2, pl: 3.25, color: "text.secondary", lineHeight: 1.75 },
+        "& p": { mb: 2, lineHeight: 1.75, color: "text.primary" },
+        "& :is(p, li, td) a": {
+          textDecoration: "underline",
+          textDecorationThickness: "1px",
+          textUnderlineOffset: "3px",
+        },
+        "& ul, & ol": { mb: 2, pl: 3.25, color: "text.primary", lineHeight: 1.75 },
         "& ul": { listStyleType: "disc" },
         "& ol": { listStyleType: "decimal" },
         "& li": { mb: 0.6 },
@@ -397,77 +350,30 @@ function MarkdownContent({ content, currentSlug, locale = "zh" }: MarkdownConten
           },
         },
         "& .doc-field-card": {
-          my: 1.5,
-          px: 2.25,
-          py: 1.5,
-          borderRadius: "8px",
-          border: "1px solid",
-          borderColor: "rgba(58, 65, 80, 0.12)",
-          borderLeft: "3px solid",
-          borderLeftColor: "primary.main",
-          bgcolor: "rgba(123, 164, 217, 0.045)",
+          my: 2.5,
+          pl: 2,
+          borderLeft: "2px solid",
+          borderColor: "divider",
           scrollMarginTop: "80px",
-          "html[data-theme='dark'] &": {
-            borderColor: "rgba(255, 255, 255, 0.1)",
-            borderLeftColor: "primary.main",
-            bgcolor: "rgba(255, 255, 255, 0.035)",
-          },
-          "&:target": {
-            borderColor: "primary.main",
-          },
-          "& + :not(.doc-field-card)": { mt: 3 },
+          transition: "border-color 150ms ease",
+          "&:hover, &:target": { borderColor: "primary.main" },
+          "& > p, & > ul, & > ol": { mb: 1 },
+          "& > :last-child": { mb: 0 },
           "& .doc-field-sig-head": {
-            display: "flex",
-            flexWrap: "wrap",
-            alignItems: "center",
-            gap: 0.5,
-            lineHeight: 1.5,
+            mb: 0.75,
+            lineHeight: 1.7,
             color: "text.secondary",
             fontSize: "0.9rem",
-            "& strong": {
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 0.5,
-              fontWeight: 600,
-            },
+            overflowWrap: "anywhere",
             "& strong > code": {
               fontWeight: 700,
-              fontSize: "0.88rem",
-              color: "#25589b",
-              bgcolor: "rgba(123, 164, 217, 0.16)",
-              border: "none",
-              px: 0.9,
-              py: 0.25,
-              borderRadius: "5px",
-              "html[data-theme='dark'] &": {
-                color: "#b8d0f2",
-                bgcolor: "rgba(157, 180, 212, 0.16)",
-              },
-            },
-            "& > code": {
+              fontSize: "0.95rem",
+              color: "primary.main",
               bgcolor: "transparent",
-              border: "none",
-              px: 0.25,
-              py: 0,
-              color: "text.secondary",
-              fontSize: "0.88rem",
+              px: 0,
             },
-            "& a": {
-              fontFamily: '"JetBrains Mono", Consolas, monospace',
-              fontWeight: 600,
-              textDecoration: "underline",
-              textUnderlineOffset: "3px",
-            },
-          },
-          "& .doc-field-sig-body": {
-            mt: 1,
-            pt: 1,
-            borderTop: "1px solid",
-            borderColor: "divider",
-            mb: 0,
-            lineHeight: 1.75,
-            fontSize: "0.94rem",
-            color: "text.secondary",
+            "& > code": { bgcolor: "transparent", px: 0, color: "text.secondary" },
+            "& a": { fontFamily: '"JetBrains Mono", Consolas, monospace' },
           },
         },
         "& :not(pre) > code": {
@@ -500,9 +406,6 @@ function MarkdownContent({ content, currentSlug, locale = "zh" }: MarkdownConten
           bgcolor: "action.hover",
           color: "text.primary",
           whiteSpace: "nowrap",
-        },
-        "& td": {
-          color: "text.secondary",
         },
         "& td:first-of-type code": {
           whiteSpace: "nowrap",
@@ -596,7 +499,7 @@ function MarkdownContent({ content, currentSlug, locale = "zh" }: MarkdownConten
                   <Typography
                     component="figcaption"
                     variant="caption"
-                    color="text.secondary"
+                    color="textSecondary"
                     sx={{ display: "block", mt: 1.5 }}
                   >
                     {alt}
@@ -612,7 +515,7 @@ function MarkdownContent({ content, currentSlug, locale = "zh" }: MarkdownConten
                 className = child.props.className || "";
               }
             });
-            return <CodeBlock className={className}>{children}</CodeBlock>;
+            return <CodeBlock className={className} locale={locale}>{children}</CodeBlock>;
           },
           table: ({ children }) => (
             <Box

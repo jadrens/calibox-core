@@ -40,43 +40,56 @@ config:
       url: 'https://updates.example.org/ui.zip'
 ```
 
-内核全局运行参数、数据目录、日志级别、进程归属查询、运行态持久化与在线更新。
+设置内核的全局参数，包括数据目录、日志级别、进程查询、运行态持久化和在线更新．
 
 **`data-dir`**: `string`
 
-默认 `.`。Geo 数据、`RULE-SET`、Lua 脚本与运行态 SQLite 库（`select.db`、`config.db`、`history.db`、`stat.db`、`route.db`）目录，相对 YAML 配置文件所在目录解析。
+数据目录，存放 Geo 数据、`RULE-SET`、Lua 脚本和运行态 SQLite 库．默认为 `.`．相对路径以 YAML 配置文件所在目录为基准．
+
+运行态 SQLite 库包括 `select.db`、`config.db`、`history.db`、`stat.db` 和 `route.db`．
 
 **`mode`**: `string`
 
-默认 `rule`。路由模式：`rule`（按 `route` 匹配）| `global`（走 `GLOBAL` 组）| `direct`（全局直连）。
+路由模式．默认为 `rule`．
+
+- `rule`：按 `route` 匹配．
+- `global`：全部流量走 `GLOBAL` 组．
+- `direct`：全部流量直连．
 
 **`log-level`**: `string`
 
-默认 `info`。取值 `debug` | `info` | `warning`（别名 `warn`）| `error` | `silent`；设置环境变量 `RUST_LOG` 时以环境变量为准。
+日志级别．默认为 `info`．可选值为 `debug`、`info`、`warning`（别名 `warn`）、`error` 和 `silent`．设置了环境变量 `RUST_LOG` 时，以环境变量为准．
 
 **`find-process-mode`**: `string`
 
-默认开启 API 时为 `always`，否则 `strict`；可选 `off`。`hidepid` 挂载下跨 UID 读取 `/proc` 需 `CAP_SYS_PTRACE` 或 `root`。
+查询连接所属进程的方式．可选值为 `always`、`strict` 和 `off`．启用 API 时默认为 `always`，否则默认为 `strict`．
+
+`/proc` 以 `hidepid` 挂载时，跨 UID 读取需要 `CAP_SYS_PTRACE` 或 `root`．
 
 **`enable-persist-runtime-config`**: `bool`
 
-默认 `false`。是否将 `PATCH /configs` 修改的运行态覆盖项持久化至 `<data-dir>/config.db`。
+是否将 `PATCH /configs` 修改的运行态覆盖项保存到 `<data-dir>/config.db`．默认为 `false`．
 
 **`enable-save-test-history`**: `bool`
 
-默认 `false`。是否将节点与策略组测速历史（每目标最多 10 条）持久化至 `<data-dir>/history.db`。
+是否将节点和策略组的测速历史保存到 `<data-dir>/history.db`．默认为 `false`．每个目标最多保留 10 条．
 
 **`enable-unified-delay`**: `bool`
 
-默认 `false`。测速是否剔除建连与握手耗时、仅计单次 HTTP 往返 RTT。
+测速时是否扣除建立连接和握手的耗时，只计算一次 HTTP 往返的 RTT．默认为 `false`．
 
 **`on-unprivileged`**: `string` | [OnUnprivilegedObject](#onunprivilegedobject)
 
-默认 `error`。无对应 Linux Capabilities 或 `/dev/net/tun` 权限（如 Android 非 root 或普通用户）时的统一回落策略；支持简写 `error`（直接报错拒绝启动）| `degrade`（启用内置安全降级并输出结构化告警）或完整对象块。
+缺少 Linux Capabilities 或 `/dev/net/tun` 权限时的回落策略，常见于 Android 非 root 环境和普通用户．默认为 `error`．
+
+可以填写以下简写，也可以填写完整的对象：
+
+- `error`：报错并拒绝启动．
+- `degrade`：启用内置的降级策略，并输出结构化告警．
 
 **`updates`**: [UpdatesObject](#updatesobject)
 
-可选。内核、Geo 数据库与 Web 面板在线更新配置。
+内核、Geo 数据库和 Web 面板的在线更新配置．可选．
 
 ## OnUnprivilegedObject
 
@@ -102,37 +115,47 @@ config:
 
 **`default`**: `string`
 
-默认 `error`。子项未显式配置时的默认行为：`error` | `degrade`。
+子项未显式配置时采用的行为．可选值为 `error` 和 `degrade`．默认为 `error`．
 
 **`privileged-port`**: `string` | `object`
 
-控制监听端口 `< 1024`（`api`、`dns`、`inbounds`）缺少 `CAP_NET_BIND_SERVICE` 时的行为。可选 `error` | `skip` | 公式字符串（如 `"x + 10000"`）| `{ overrides, formula, on-conflict }`。公式为零依赖整数表达式，支持变量 `x`（别名 `port`）、`+ - * / %`、括号及三元比较（`< <= > >= == != ? :`）；映射结果必须落在 `1024..=65535`。`on-conflict` 可选 `error`（默认）| `skip`。
+缺少 `CAP_NET_BIND_SERVICE` 时，如何处理 `< 1024` 的监听端口．对 `api`、`dns` 和 `inbounds` 生效．可选值为 `error`、`skip`、公式字符串（如 `"x + 10000"`）和对象 `{ overrides, formula, on-conflict }`．
+
+公式是整数表达式，变量为 `x`（别名 `port`）．支持 `+ - * / %`、括号和三元比较（`< <= > >= == != ? :`）．映射结果必须落在 `1024..=65535` 内．
+
+`on-conflict` 的可选值为 `error` 和 `skip`，默认为 `error`．
 
 **`adtp-ftcp` / `adtp-ftcp-mimic` / `adtp-ftcp-tun`**: `string` | `object`
 
-控制 ADTP Fake-TCP 缺少 `CAP_BPF` / `CAP_NET_ADMIN` / `/dev/net/tun`（或非 Linux 平台）时的行为。`adtp-ftcp` 作为二者共同默认值。支持 `error` | `fallback-udp`（别名 `adtp-udp` / `udp`）| `fallback-tcp`（别名 `tcp`）| `disable`，或 `{ action, port }`（`port` 为可选回落端口公式，结果需在 `1..=65535`）。
+缺少 `CAP_BPF`、`CAP_NET_ADMIN` 或 `/dev/net/tun`，或运行在非 Linux 平台时，如何处理 ADTP Fake-TCP．`adtp-ftcp` 是另外两项共同的默认值．
+
+可选值为 `error`、`fallback-udp`（别名 `adtp-udp` 和 `udp`）、`fallback-tcp`（别名 `tcp`）和 `disable`．也可以写成对象 `{ action, port }`，其中 `port` 是可选的回落端口公式，结果必须落在 `1..=65535` 内．
 
 **`tun`**: `string`
 
-可选 `error` | `strip-route`（继承 `VpnService` `tun_fd` 时剥离内核自动路由项）| `disable`（无 `tun_fd` 时关闭 TUN 启动）。
+缺少权限时如何处理 TUN．
+
+- `error`：报错．
+- `strip-route`：继承 `VpnService` 的 `tun_fd` 时，去掉内核自动路由项．
+- `disable`：没有 `tun_fd` 时不启动 TUN．
 
 **`tproxy`**: `string`
 
-可选 `error` | `skip`（跳过需要 `CAP_NET_ADMIN` 的 `tproxy` 入站）。
+缺少 `CAP_NET_ADMIN` 时如何处理 `tproxy` 入站．可选值为 `error` 和 `skip`，后者跳过这些入站．
 
 **`socket-bind`**: `string`
 
-可选 `error` | `ignore`（忽略缺少 `CAP_NET_RAW`/`CAP_NET_ADMIN` 时的 `interface-name` 与 `routing-mark`）。
+缺少 `CAP_NET_RAW` 或 `CAP_NET_ADMIN` 时，如何处理 `interface-name` 与 `routing-mark`．可选值为 `error` 和 `ignore`，后者忽略这两个字段．
 
 **`icmp`**: `string`
 
-可选 `error` | `local`（栈内模拟 Echo 回包）| `blackhole`。
+缺少权限时如何处理 ICMP．可选值为 `error`、`local` 和 `blackhole`．`local` 表示在栈内模拟 Echo 回包．
 
 **`tcp-cc`**: `string`
 
-可选 `error` | `kernel-default`（预留给 eBPF TCP 拥塞控制）。
+可选值为 `error` 和 `kernel-default`．该字段预留给 eBPF TCP 拥塞控制．
 
-> 提示：每次触发降级都会生成结构化 `RuntimeWarning`，启动/`--check` 时打印至 stderr、写入 `tracing::warn!`（`/logs` 可见），并可通过 `GET /warnings` 查询（`GET /configs` 同步透出 `on-unprivileged` 与 `warnings-count`）。
+> 提示：每次降级都会产生一条结构化的 `RuntimeWarning`．启动时和执行 `--check` 时，告警打印到 stderr，并写入 `tracing::warn!`，可以在 `/logs` 中看到．也可以通过 `GET /warnings` 查询．`GET /configs` 会返回 `on-unprivileged` 与 `warnings-count`．
 
 ## UpdatesObject
 
@@ -155,14 +178,14 @@ config:
 
 **`enable-auto`**: `bool`
 
-默认 `false`。后台定时自动更新总开关。
+是否在后台定时自动更新．默认为 `false`．
 
 **`interval`**: `int` | `string`
 
-默认 `24h`。范围 `1s..=365d`，支持 `s`/`m`/`h`/`d`/`w` 单位时长或正整数秒。
+自动更新的间隔．默认为 `24h`，取值范围为 `1s..=365d`．可以填写正整数秒，也可以使用带 `s`、`m`、`h`、`d` 或 `w` 单位的时长．
 
 **`core` / `geoip` / `geosite` / `ui`**: `{ url, enable-auto?, interval? }`
 
-`url` 仅允许 HTTPS 或回环 HTTP（最多 10 跳重定向）。`geoip` 与 `geosite` 须成对配置。
+各更新条目的地址和可选的单独设置．`url` 只允许 HTTPS 或回环地址上的 HTTP，最多跟随 10 次重定向．`geoip` 与 `geosite` 必须同时配置．
 
-> 注意：热重载（`PUT /configs` / `POST /restart` / `SIGHUP`）可更新 `enable-auto` 与 `interval`，禁止修改已启动条目的 `url`。
+> 注意：热重载（`PUT /configs`、`POST /restart` 或 `SIGHUP`）可以更新 `enable-auto` 与 `interval`，但不能修改已启动条目的 `url`．

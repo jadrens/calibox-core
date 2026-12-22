@@ -1,14 +1,14 @@
 ---
 title: 性能基准
-sidebar_position: 1
+sidebar_position: 2
 ---
 
 # 性能基准
 
-数据严格按三类口径与两个分支来源分开记录，不混用比较：
+以下数据来自两个分支，按测试方法分为 SIMD 微基准、真实回环、CPU 决策耗时和虚拟时钟仿真．不同来源、不同方法的结果不能直接比较．
 
-- **`main`**：来自仓库 `docs/adtp.md` §8.3。
-- **`feat/adtp-recovery-v2`**：来自研究分支 `docs/adtp_research_v2_report.md`（含 `adtp_lab` v2 与 `recovery_bench`）。
+- `main` 分支的数据来自仓库 `docs/adtp.md` §8.3．
+- `feat/adtp-recovery-v2` 分支的数据来自研究报告 `docs/adtp_research_v2_report.md`，含 `adtp_lab` v2 与 `recovery_bench` 的结果．
 
 ## 1. GF(2⁸) SIMD（`mul_add_slice`）
 
@@ -30,14 +30,14 @@ sidebar_position: 1
 | S4 代理回环 (32 MiB) | `127.0.0.1` UDP, `fec(0)` | `VLESS` / `SS2022` | `1417.35 / 1376.95 Mbps` | `189.4 / 194.9 ms` | 冗余 `0.0%` |
 | S5 严重弱网 | 120 ms, 15% GE, 1 MiB | `retx(bbr3)` vs `fec(0/-100)` | `13.23` vs `12.79/12.74 Mbps` | `634.2` vs `656.1/658.3 ms` | retx `125` vs `64/72` |
 | S6 Wi-Fi 高抖动 | 40 ms + 15–25 ms, 0.5%, 2 MiB | `retx(bbr3)` vs `fec(0/+100)` | `33.57` vs `51.42/54.35 Mbps` | `499.7` vs `326.3/308.7 ms` | retx `761` vs `107/23` |
-| S7 动态突变 | 40 ms, 0%→8% GE→0% | `fec(-100/0)` | — | `63–64 ms` 拉升，约 `1s` 归零 | 最终 `0.00%` |
+| S7 动态突变 | 40 ms, 0%→8% GE→0% | `fec(-100/0)` | — | `63–64 ms` 内拉升冗余，约 `1s` 归零 | 最终 `0.00%` |
 
 ### 2.2 `feat/adtp-recovery-v2` 分支
 
-- **代理回环（32 MiB，默认 FEC）**：`VLESS-over-ADTP` **`258.95 Mbps`**，`SS2022-over-ADTP` **`307.37 Mbps`**。
-- **Wi-Fi 高抖动**：`fec(dial=0)` **`27.39 Mbps`**（`5` retx）vs `retx(bbr3)` `25.36 Mbps`（`17` retx）。
-- **动态突变**：`7.0 RTT` 拉升至 `34.3%`，恢复后 `27 ms` 归零。
-- **短/中流落后 `retx(bbr3)`**：Clean 16 MiB `199.05` vs `288.77 Mbps`；3% 随机丢包 2 MiB `12.78` vs `21.40 Mbps`；GE 8% 1 MiB `6.56` vs `9.78 Mbps`。
+- 代理回环（32 MiB，默认 FEC）：`VLESS-over-ADTP` 为 `258.95 Mbps`，`SS2022-over-ADTP` 为 `307.37 Mbps`．
+- Wi-Fi 高抖动：`fec(dial=0)` 为 `27.39 Mbps`（`5` 次重传），`retx(bbr3)` 为 `25.36 Mbps`（`17` 次重传）．
+- 动态突变：冗余在 `7.0 RTT` 内拉升至 `34.3%`，链路恢复后 `27 ms` 归零．
+- 短流和中等长度的流落后于 `retx(bbr3)`．Clean 16 MiB 为 `199.05` 对 `288.77 Mbps`，3% 随机丢包 2 MiB 为 `12.78` 对 `21.40 Mbps`，GE 8% 1 MiB 为 `6.56` 对 `9.78 Mbps`．
 
 ## 3. CPU 决策耗时（`recovery_bench`，`feat/adtp-recovery-v2`）
 
@@ -59,14 +59,14 @@ sidebar_position: 1
 | 共享瓶颈均值 `qdrop` | `141` | `1970` | `280` | **`314`** | `1128` |
 | 共享瓶颈均值 Jain | `0.949` | `0.964` | `0.972` | **`0.969`** | `0.969` |
 
-`main` 分支 `adtp_sim` 42 点网格（`C = 50 Mbps, D_0 = 40 ms, K = 16`）：平均效率 `94.85%`，最低 `87.72%`。
+`main` 分支的 `adtp_sim` 在 42 点网格（`C = 50 Mbps, D_0 = 40 ms, K = 16`）上的平均效率为 `94.85%`，最低为 `87.72%`．
 
 ## 5. 已知短板与未测项
 
-- `feat/adtp-recovery-v2` 下 `fec(dial=0)` 短/中突发起速仍落后 `retx(bbr3)`。
-- `delay-model` 开销 `+0.088`，暂未设为默认。
-- 高 RTT（300–600 ms）`qdrop` 权衡待优化；短流 `x-flows-20k-rtt300-rand3` p99 `877 ms` vs oracle `163 ms`。
-- 尚未在真实内核 `tc netem` 环境下完成交叉验证。
+- 在 `feat/adtp-recovery-v2` 分支上，`fec(dial=0)` 传输短、中突发数据时，起速仍慢于 `retx(bbr3)`．
+- `delay-model` 的开销增加 `+0.088`，暂未设为默认．
+- 高 RTT（300–600 ms）下 `qdrop` 的权衡仍待优化．短流 `x-flows-20k-rtt300-rand3` 的 p99 为 `877 ms`，oracle 为 `163 ms`．
+- 尚未在真实内核的 `tc netem` 环境中交叉验证．
 
 ## 6. 复现命令
 

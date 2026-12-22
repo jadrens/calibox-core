@@ -7,14 +7,14 @@ sidebar_position: 1
 
 ## 协议定义
 
-ADTP（Adaptive Datagram Transport Protocol，`calibox-adtp`）是一种面向高丢包、突发乱序、长肥管道（LFN）及 UDP QoS 限速环境的低延迟多路复用传输协议。
+ADTP（Adaptive Datagram Transport Protocol，`calibox-adtp`）是一种低延迟的多路复用传输协议，用于高丢包、突发乱序、长肥管道（LFN）以及 UDP 受 QoS 限速的网络．
 
-协议设计遵循四项约束：
+协议设计遵循以下约束：
 
-- **固定 10B 基础头 + 按需 TLV 扩展**：数据阶段无扩展字节开销，握手、协商与认证字段全部放入按需扩展区。
-- **`cid & 1` 双模式硬隔离**：连接 ID 最低比特将连接严格划分为前向纠错模式（`mode: fec`）与纯重传模式（`mode: retransmit`），两者帧语义、内存分配与拥塞控制互不混用。
-- **默认零加密数据面**：面向 `ss2022`、`vless` 等上层已加密代理消除双重加密与 16B Tag 开销；配置 PSK 时仅在握手扩展区附加 16B BLAKE3 Keyed MAC 防主动探测。
-- **无队头阻塞（No HoL Blocking）**：外层 Fake-TCP 仅推进 `seq`/`ack` 状态机，不做内核字节流重排；所有流与数据报帧在 ADTP 层独立交付。
+- 基础头固定为 10B，扩展使用 TLV 编码．握手、协商和认证字段都放在扩展区，数据阶段不携带扩展．
+- 连接 ID 的最低位 `cid & 1` 决定连接的模式：前向纠错模式（`mode: fec`）或纯重传模式（`mode: retransmit`）．两种模式的帧语义、内存分配和拥塞控制互相独立．
+- 数据面默认不加密．`ss2022`、`vless` 等上层代理已经加密，这样可以避免双重加密和 16B Tag 的开销．配置 PSK 时，仅在握手扩展区附加 16B 的 BLAKE3 Keyed MAC，用于防御主动探测．
+- 没有队头阻塞（HoL Blocking）．外层 Fake-TCP 只推进 `seq`/`ack` 状态机，不在内核中重排字节流，各个流和数据报帧在 ADTP 层独立交付．
 
 ## 报文与封装结构
 
@@ -24,66 +24,72 @@ ADTP（Adaptive Datagram Transport Protocol，`calibox-adtp`）是一种面向�
 
 | 字段 | 位宽 | 说明 |
 | --- | :---: | --- |
-| `ver` | `4b` | 协议版本（当前为 `1`） |
-| `pkt_type` | `3b` | 包类型标识 |
-| `ext` | `1b` | `1` 时后接 `ext_len(2B)` 与 `[len(2B) \| type(2B) \| data]` TLV 列表；数据面为 `0` |
+| `ver` | `4b` | 协议版本，当前为 `1` |
+| `pkt_type` | `3b` | 包类型 |
+| `ext` | `1b` | 为 `1` 时后接 `ext_len(2B)` 与 `[len(2B) \| type(2B) \| data]` TLV 列表；数据面为 `0` |
 | `flags` | `6b` | 包标志位 |
-| `chk2` | `2b` | 前 14 bit 的 2-bit XOR-fold 校验（非零种子 `0x01`），失败静默丢弃 |
+| `chk2` | `2b` | 前 14 bit 的 2-bit XOR-fold 校验（非零种子 `0x01`），校验失败时静默丢弃 |
 | `conn_id` | `32b` | 连接 ID；`conn_id & 1 == 0` 为 FEC 模式，`1` 为重传模式 |
-| `packet_number` | `32b` | 单调递增包号 |
+| `packet_number` | `32b` | 单调递增的包号 |
 
 ### Fake-TCP 外层头与抗 GRO 帧定界
 
-数据阶段外层 Fake-TCP 固定为 `Data Offset = 5`（20B 标准 TCP 头），**禁止携带 TCP Timestamp 选项（Kind=8）**，防止中间箱 PAWS 丢弃乱序或延迟到达的数据包。TCP 载荷内使用 `[u16 be_len][adtp_packet]` 前缀切分报文，抵抗内核 NAPI GRO 粘包。
+数据阶段的 Fake-TCP 外层头固定为 `Data Offset = 5`，即 20B 的标准 TCP 头．外层头不得携带 TCP Timestamp 选项（Kind=8），否则中间设备可能依据 PAWS 丢弃乱序或延迟到达的数据包．
+
+内核的 NAPI GRO 可能把多个报文合并，因此 TCP 载荷内使用 `[u16 be_len][adtp_packet]` 长度前缀切分报文．
 
 ### 三种传输载体
 
 | 载体 | 外层协议 | 开销（v4 / v6） | 权限与平台 | 防 RST 机制 |
 | --- | --- | :---: | --- | --- |
-| `adtp-udp` | UDP（`17`） | `28B / 48B` | 无特权，全平台双栈 | 不涉及内核 TCP 栈 |
-| `adtp-ftcp-mimic` | Fake-TCP（`6`） | `42B / 62B` | `CAP_BPF` + `CAP_NET_ADMIN`，Linux 5.10+ | `XDP` / `TCX ingress` 在进入 TCP 栈前原地改回 UDP |
+| `adtp-udp` | UDP（`17`） | `28B / 48B` | 无需特权，全平台双栈 | 不涉及内核 TCP 栈 |
+| `adtp-ftcp-mimic` | Fake-TCP（`6`） | `42B / 62B` | `CAP_BPF` + `CAP_NET_ADMIN`，Linux 5.10+ | `XDP` / `TCX ingress` 在报文进入 TCP 栈前将其原地改回 UDP |
 | `adtp-ftcp-tun` | Fake-TCP（`6`） | `42B`（IPv4） | `CAP_NET_ADMIN` + `/dev/net/tun`，Linux | 独立 `/30` 对端 IP + `nf_tables` 状态 NAT |
 
 ## 握手与连接生命周期
 
 ![ADTP 握手时序与双模式硬隔离](/diagrams/adtp-lifecycle.svg)
 
-1. **Fake-TCP 三次握手（仅 `adtp-ftcp-*`）**：`SYN`（32B：MSS、SACK Permitted、Window Scale，无 Timestamp）→ `SYN+ACK`（对称选项）→ `ACK|PSH`（20B，**直接捎带 ADTP 0-RTT `CLIENT_HELLO`**）。
-2. **0-RTT 防重放校验**：服务端校验 `|server_now_ms - client_ts_ms| <= replay-window-ms`（默认 `30000 ms`）并查重 `client_nonce`。命中重放或时钟超差时丢弃早期帧；若 PSK 合法则返回无状态 `RETRY`（含 `retry_token`）要求 1-RTT 重试。
-3. **保活与异常 RST**：空闲超过 `keepalive-interval-sec`（默认 `15s`）时发送最小 `PING` 帧推进 `tcp.seq`/`ack`。收到窗口外异常 `RST` 不立即销毁会话，触发 `PATH_CHALLENGE` 探活或沿用原 `conn_id` 重建外层四元组。
-4. **强杀回收**：`adtp-ftcp-mimic` 在 Linux 6.6+ 通过 `BPF_LINK_CREATE` 绑定 fd 自动卸载；`adtp-ftcp-tun` 通过 `NFT_TABLE_F_OWNER` 随 Netlink fd 关闭自动删表。
+1. Fake-TCP 三次握手，仅用于 `adtp-ftcp-*`．客户端发送 32B 的 `SYN`，携带 MSS、SACK Permitted 和 Window Scale 选项，不含 Timestamp．服务端以相同的选项回复 `SYN+ACK`．客户端随后发送 20B 的 `ACK|PSH`，同时捎带 ADTP 0-RTT `CLIENT_HELLO`．
+2. 0-RTT 防重放校验．服务端检查 `|server_now_ms - client_ts_ms| <= replay-window-ms`（默认为 `30000 ms`），并对 `client_nonce` 查重．命中重放或时钟超差时，服务端丢弃早期帧．此时若 PSK 合法，则返回含 `retry_token` 的无状态 `RETRY`，要求客户端以 1-RTT 重试．
+3. 保活与异常 RST．连接空闲超过 `keepalive-interval-sec`（默认为 `15s`）时，发送最小的 `PING` 帧以推进 `tcp.seq`/`ack`．收到窗口外的异常 `RST` 时不会立即销毁会话，而是触发 `PATH_CHALLENGE` 探活，或沿用原 `conn_id` 重建外层四元组．
+4. 进程被强制终止后的回收．在 Linux 6.6+ 上，`adtp-ftcp-mimic` 通过 `BPF_LINK_CREATE` 将 eBPF 程序绑定到 fd，fd 关闭时自动卸载．`adtp-ftcp-tun` 使用 `NFT_TABLE_F_OWNER`，Netlink fd 关闭时自动删表．
 
 ## 核心机制
 
 ### 双模式硬隔离（`cid & 1`）
 
-- **FEC 模式（`cid & 1 == 0`，默认）**：关闭 BBR/Copa，由二维联合效用优化器 `UtilityOptimizer(x, y, dial)` 控制在途预算与冗余比例。使用三合一 `FEC_ACK`（严格区分物理收到区间 `recv_ranges` 与 FEC 恢复区间 `fec_ranges`），对流保留低频 ARQ 兜底，对 `DATAGRAM` 不重传。持续 0 丢包链路上即使 `dial = -100` 冗余仍自动收敛至约 `0%`。
-- **重传模式（`cid & 1 == 1`）**：零 FEC 编解码内存分配、零 `T_fec_grace` 等待，仅使用 `RETX_ACK` 与 RACK-TLP，搭配 `bbr3` / `copa` / `brutal-guarded` / `brutal`。
+FEC 模式（`cid & 1 == 0`）为默认模式．该模式关闭 BBR/Copa，由二维联合效用优化器 `UtilityOptimizer(x, y, dial)` 控制在途预算与冗余比例．确认帧使用三合一的 `FEC_ACK`，其中区分实际收到的区间 `recv_ranges` 与 FEC 恢复的区间 `fec_ranges`．流数据保留低频 ARQ 兜底，`DATAGRAM` 不重传．在持续 0 丢包的链路上，即使 `dial = -100`，冗余也会自动收敛至约 `0%`．
+
+重传模式（`cid & 1 == 1`）不分配 FEC 编解码内存，也没有 `T_fec_grace` 等待．该模式仅使用 `RETX_ACK` 与 RACK-TLP，可搭配 `bbr3`、`copa`、`brutal-guarded` 或 `brutal`．
 
 ### GF(2⁸) 编码与 SIMD
 
-默认 `rlc-gf256` 弹性滑窗随机线性码，支持 `rs-block` 与 `xor-tail`。热点算子 `mul_add_slice` 在支持 AVX2/SSE2/NEON 时通过启动期函数指针分发 SIMD 路径。
+默认使用 `rlc-gf256` 弹性滑窗随机线性码，另支持 `rs-block` 与 `xor-tail`．热点算子 `mul_add_slice` 在启动时检测 CPU，支持 AVX2/SSE2/NEON 时通过函数指针选用对应的 SIMD 实现．
 
 ### `adtp-ftcp-mimic` 原地改写
 
-用户态 UDP 套接字开启 `SO_NO_CHECK`（IPv6 为 `UDP_NO_CHECK6_TX`/`RX`），在载荷前写入 12B 控制头（`"MMC"` + `flags` + `seq` + `ack_seq`）。因 `8B udphdr + 12B mimic_hdr == 20B tcphdr`，`tc/egress` 与 `xdp`/`tc/ingress` 无需调用 `bpf_skb_adjust_room` 即可原地完成 UDP ↔ Fake-TCP 转换。Linux 下强制 `IP_PMTUDISC_PROBE`（`DF=1`）防止 IP 分片绕过 XDP。
+用户态 UDP 套接字开启 `SO_NO_CHECK`（IPv6 为 `UDP_NO_CHECK6_TX`/`RX`），并在载荷前写入 12B 控制头（`"MMC"` + `flags` + `seq` + `ack_seq`）．由于 `8B udphdr + 12B mimic_hdr == 20B tcphdr`，`tc/egress` 与 `xdp`/`tc/ingress` 可以原地完成 UDP 与 Fake-TCP 的互相转换，无需调用 `bpf_skb_adjust_room`．在 Linux 上强制使用 `IP_PMTUDISC_PROBE`（`DF=1`），防止 IP 分片绕过 XDP．
 
-服务端可选配置 `transport.config.allow-udp-fallback: true`（默认 `false`），允许同一 UDP 端口兼收并直回原生 `adtp-udp` 报文；客户端无特权时可通过 [`config.on-unprivileged`](/docs/config/config/#onunprivilegedobject) 选择 `error`、`fallback-udp`、`fallback-tcp` 或 `disable`（均支持可选回落端口公式）。
+服务端可以设置 `transport.config.allow-udp-fallback: true`（默认为 `false`），在同一 UDP 端口上兼收原生 `adtp-udp` 报文并直接回复．客户端没有特权时的行为由 [`config.on-unprivileged`](/docs/config/config/#onunprivilegedobject) 决定，可选值为 `error`、`fallback-udp`、`fallback-tcp` 和 `disable`，均支持可选的回落端口公式．
 
 ### `adtp-ftcp-tun` 隔离 NAT
 
-通过 `tun-rs` 创建专属 `/30` 点对点网卡（默认 `100.127.x.1/30`），主机 `.1` 绑给内核 TUN，相邻 `.2` 专供用户态 Fake-TCP 栈。纯 Rust `NETLINK_NETFILTER` 下发服务端 `DNAT` 或客户端 `MASQUERADE`（缺失模块自动回退 `SNAT`），并开启 `nf_conntrack_tcp_be_liberal = 1` 防止高乱序包被判 `INVALID`。
+该载体通过 `tun-rs` 创建专用的 `/30` 点对点网卡，默认地址为 `100.127.x.1/30`．主机地址 `.1` 分配给内核 TUN，相邻的 `.2` 供用户态 Fake-TCP 栈使用．
+
+NAT 规则由 Rust 代码经 `NETLINK_NETFILTER` 直接下发：服务端使用 `DNAT`，客户端使用 `MASQUERADE`，缺失相应内核模块时自动回退到 `SNAT`．同时设置 `nf_conntrack_tcp_be_liberal = 1`，防止乱序严重的数据包被判为 `INVALID`．
 
 ### 启动档位、热启动与单端覆盖
 
-发送端启动策略完全本地生效、不做协议协商（客户端控上传、服务端控下载）：
+启动策略只在发送端本地生效，不参与协议协商．客户端的配置控制上传，服务端的配置控制下载．
 
-- **四档 `startup`**：`conservative` / `normal`（默认）/ `aggressive` / `insane`，控制初始 `cwnd`、初始 `pacing`、ACK 增长斜率与发送热启动上限。
-- **热启动与 `ml-startup`**：默认开启本端发送历史热启动（`congestion.warm-start: true`）与反向接收历史保守提示（`congestion.rx-warm-start: true`）；`congestion.ml-startup` 默认 `false`（仅 `auto`/`bbr3`）。
-- **单端 `startup-overrides`（22 项）**：含通用 5 项、FEC 专用 8 项与纯重传专用 9 项，省略沿用所选 `startup` 档位（要求 `auto`/`bbr3` 且 `ml-startup: false`）。
+- `startup` 有四档：`conservative`、`normal`（默认）、`aggressive` 和 `insane`．档位决定初始 `cwnd`、初始 `pacing`、ACK 增长斜率和发送热启动上限．
+- `congestion.warm-start: true` 根据本端的发送历史热启动，`congestion.rx-warm-start: true` 根据反向的接收历史给出保守提示．两者默认开启．
+- `congestion.ml-startup` 默认为 `false`，仅适用于 `auto`/`bbr3`．
+- `startup-overrides` 可单独覆盖 22 项参数，包括通用 5 项、FEC 专用 8 项和纯重传专用 9 项．省略的项沿用所选的 `startup` 档位．使用时要求算法为 `auto`/`bbr3` 且 `ml-startup: false`，不能与 `ml-startup` 同时启用．
 
-完整参数与校验约束见 [inbounds / ADTP](/docs/config/inbounds/#adtp)。
+完整参数与校验约束见 [inbounds / ADTP](/docs/config/inbounds/#adtp)．
 
-> 提示：仅 `feat/adtp-recovery-v2` 分支新增 `fec.recovery`（`legacy` / `analytic` / `delay-model` / `online` / `neural`）、`fec.overhead-price-milli` 与 `fec.exogenous-delay-filter`，`main` 分支会因 `deny_unknown_fields` 拒绝。
+> 提示：`fec.recovery`（`legacy` / `analytic` / `delay-model` / `online` / `neural`）、`fec.overhead-price-milli` 与 `fec.exogenous-delay-filter` 仅存在于 `feat/adtp-recovery-v2` 分支．`main` 分支会因 `deny_unknown_fields` 拒绝这些字段．
 
-完整 YAML 配置参数与双端示例见 [配置概览](/docs/config/overview/) 与 [ADTP 参数说明](/docs/config/overview/#完整配置全量选项-yaml)。
+完整 YAML 参数与双端示例见 [配置概览](/docs/config/overview/) 与 [ADTP 参数说明](/docs/config/overview/#完整配置全量选项-yaml)．

@@ -4,7 +4,7 @@ import { getAllDocs, getDocCategories } from "@lib/docs";
 
 export const metadata: Metadata = {
   title: "Documentation",
-  description: "Browse calibox-core configuration, protocol specs, and reference docs.",
+  description: "Index of all calibox-core pages: configuration, protocols, benchmarks, WebAPI and builds.",
 };
 
 export default function EnglishDocsIndexPage() {

@@ -1,14 +1,14 @@
 ---
 title: Benchmarks
-sidebar_position: 1
+sidebar_position: 2
 ---
 
 # Benchmarks
 
-Results are strictly separated by measurement method and source branch:
+Results are grouped by measurement method and source branch.
 
-- **`main`**: from `docs/adtp.md` §8.3.
-- **`feat/adtp-recovery-v2`**: from `docs/adtp_research_v2_report.md` (`adtp_lab` v2 and `recovery_bench`).
+- `main` results come from `docs/adtp.md` §8.3.
+- `feat/adtp-recovery-v2` results come from `docs/adtp_research_v2_report.md` (`adtp_lab` v2 and `recovery_bench`).
 
 ## 1. GF(2⁸) SIMD (`mul_add_slice`)
 
@@ -34,37 +34,40 @@ Results are strictly separated by measurement method and source branch:
 
 ### `feat/adtp-recovery-v2`
 
-- Proxy loopback (32 MiB, default FEC): `VLESS-over-ADTP` **`258.95 Mbps`**, `SS2022-over-ADTP` **`307.37 Mbps`**.
-- Wi-Fi jitter: `fec(dial=0)` **`27.39 Mbps`** (`5` retx) vs `retx(bbr3)` `25.36 Mbps` (`17` retx).
-- Short/medium ramp gap: `fec(dial=0)` trails `retx(bbr3)` on Clean 16 MiB (`199.05` vs `288.77 Mbps`), 3% loss 2 MiB (`12.78` vs `21.40 Mbps`), and 8% GE 1 MiB (`6.56` vs `9.78 Mbps`).
+- Proxy loopback (32 MiB, default FEC): `VLESS-over-ADTP` reaches `258.95 Mbps` and `SS2022-over-ADTP` reaches `307.37 Mbps`.
+- Wi-Fi jitter: `fec(dial=0)` reaches `27.39 Mbps` with `5` retx. `retx(bbr3)` reaches `25.36 Mbps` with `17` retx.
+- Short and medium flows: `fec(dial=0)` is slower than `retx(bbr3)` in the three scenarios below.
+  - Clean, 16 MiB: `199.05` vs `288.77 Mbps`.
+  - 3% loss, 2 MiB: `12.78` vs `21.40 Mbps`.
+  - 8% GE, 1 MiB: `6.56` vs `9.78 Mbps`.
 
 ## 3. CPU Decision Latency (`recovery_bench`, `feat/adtp-recovery-v2`)
 
 | Step | Naive DP | Single-Pass Forward DP | Amortized / pkt @ 20 Mbps, 40 ms |
 | --- | :---: | :---: | :---: |
-| `delay-model plan` | `11,055 ns` | **`1,096 ns`** (`10.1x`) | `13.16 ns` |
-| `online: bandit + plan` | `11,063 ns` | **`1,104 ns`** | `13.24 ns` |
-| `neural: MLP + plan` | `11,671 ns` | **`1,706 ns`** | `20.47 ns` |
-| MLP inference | `616 ns` | **`609 ns`** | `7.31 ns` |
+| `delay-model plan` | `11,055 ns` | `1,096 ns` (`10.1x`) | `13.16 ns` |
+| `online: bandit + plan` | `11,063 ns` | `1,104 ns` | `13.24 ns` |
+| `neural: MLP + plan` | `11,671 ns` | `1,706 ns` | `20.47 ns` |
+| MLP inference | `616 ns` | `609 ns` | `7.31 ns` |
 
 ## 4. Virtual-Clock Sim (`adtp_lab` v2, 108 scenarios × 30 seeds)
 
 | Metric | `legacy` (30s) | `f53_default` (10s ref) | `v2 analytic-noexo` (30s) | `v2 default` (30s) | `v2 delay-model` (30s) |
 | --- | :---: | :---: | :---: | :---: | :---: |
-| Completion rate | `3185/3240` | `1079/1080` | `3185/3240` | **`3240/3240`** | **`3240/3240`** |
-| Bulk mean % of bound | `75.5%` | `83.2%` | `80.0%` | **`83.2%`** | `82.8%` |
-| Non-bulk mean p99 / overhead | `676.7 ms / 1.313` | `510.9 ms / 1.294` | `521.3 ms / 1.311` | **`520.2 ms / 1.312`** | `512.5 ms / 1.400` |
-| Shared mean `q_mean` | `25.9 ms` | `58.5 ms` | `29.2 ms` | **`32.0 ms`** | `41.4 ms` |
-| Shared mean `qdrop` | `141` | `1970` | `280` | **`314`** | `1128` |
-| Shared mean Jain | `0.949` | `0.964` | `0.972` | **`0.969`** | `0.969` |
+| Completion rate | `3185/3240` | `1079/1080` | `3185/3240` | `3240/3240` | `3240/3240` |
+| Bulk mean % of bound | `75.5%` | `83.2%` | `80.0%` | `83.2%` | `82.8%` |
+| Non-bulk mean p99 / overhead | `676.7 ms / 1.313` | `510.9 ms / 1.294` | `521.3 ms / 1.311` | `520.2 ms / 1.312` | `512.5 ms / 1.400` |
+| Shared mean `q_mean` | `25.9 ms` | `58.5 ms` | `29.2 ms` | `32.0 ms` | `41.4 ms` |
+| Shared mean `qdrop` | `141` | `1970` | `280` | `314` | `1128` |
+| Shared mean Jain | `0.949` | `0.964` | `0.972` | `0.969` | `0.969` |
 
-`main` `adtp_sim` 42-point grid: mean efficiency `94.85%`, min `87.72%`.
+On `main`, the 42-point `adtp_sim` grid has a mean efficiency of `94.85%` and a minimum of `87.72%`.
 
 ## 5. Known Gaps
 
-- `fec(dial=0)` trails `retx(bbr3)` on short/medium flows in `feat/adtp-recovery-v2`.
-- `delay-model` adds `+0.088` overhead and is not default.
-- High-RTT (300–600 ms) `qdrop` trade-offs and real kernel `tc netem` cross-checks remain open.
+- On `feat/adtp-recovery-v2`, `fec(dial=0)` is slower than `retx(bbr3)` on short and medium flows.
+- `delay-model` adds `+0.088` overhead and is not the default.
+- The `qdrop` trade-offs at high RTT (300–600 ms) are unresolved. Results have not been cross-checked against `tc netem` on a real kernel.
 
 ## 6. Reproducing
 
