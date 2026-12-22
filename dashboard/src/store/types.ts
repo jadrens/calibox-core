@@ -13,6 +13,8 @@ export type StateApp = {
   theme: string;
   // 强调色名，见 store/app.ts 的 ACCENTS
   accent: string;
+  /** 旧的默认蓝色是否已换成新默认值 */
+  accentMigrated: boolean;
   // 界面语言：'auto' | 'zh' | 'en'
   lang: string;
 

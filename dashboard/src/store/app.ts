@@ -146,6 +146,7 @@ export type ThemeType = (typeof THEMES)[number];
 
 // color 是色板上显示的种子色（浅色主题的 primary）
 export const ACCENTS = [
+  { name: 'calibox', color: '#855b50' },
   { name: 'blue', color: '#0b57d0' },
   { name: 'purple', color: '#6750a4' },
   { name: 'green', color: '#146c2e' },
@@ -153,6 +154,8 @@ export const ACCENTS = [
   { name: 'orange', color: '#8b5000' },
   { name: 'pink', color: '#984061' },
 ] as const;
+
+const DEFAULT_ACCENT = 'calibox';
 
 const isTheme = (v: string): v is ThemeType => (THEMES as readonly string[]).includes(v);
 const isAccent = (v: string) => ACCENTS.some((a) => a.name === v);
@@ -163,7 +166,7 @@ function setTheme(theme: string) {
 }
 
 function setAccent(accent: string) {
-  rootEl.setAttribute('data-accent', isAccent(accent) ? accent : 'blue');
+  rootEl.setAttribute('data-accent', isAccent(accent) ? accent : DEFAULT_ACCENT);
 }
 
 /** 换配色时整页交叉淡化；浏览器不支持或用户要求减弱动效时直接切 */
@@ -192,7 +195,7 @@ export function switchTheme(nextTheme = 'auto') {
   };
 }
 
-export function switchAccent(nextAccent = 'blue') {
+export function switchAccent(nextAccent: string = DEFAULT_ACCENT) {
   return (dispatch: DispatchFn, getState: GetStateFn) => {
     if (getAccent(getState()) === nextAccent) return;
     // side effect
@@ -265,7 +268,8 @@ const defaultState: StateApp = {
   latencyTestExpectedStatus: '',
   providerHealthcheckTimeout: PROVIDER_HEALTHCHECK_TIMEOUT,
   theme: 'auto',
-  accent: 'blue',
+  accent: DEFAULT_ACCENT,
+  accentMigrated: true,
   lang: 'auto',
 
   // type { [string]: boolean }
@@ -368,6 +372,11 @@ export function initialState() {
     delete (persisted as Record<string, unknown>).autoCloseOldConns;
   }
   const s: StateApp = { ...defaultState, ...persisted };
+  // 以前默认是蓝色，而且每次保存都会写进存储，分不清是不是用户选的：旧数据里的蓝色换一次新默认值，
+  // 之后再选蓝色会连同 accentMigrated 一起存下，不再改动
+  if (persisted && !persisted.accentMigrated && s.accent === 'blue') {
+    s.accent = DEFAULT_ACCENT;
+  }
   const query = parseConfigQueryString();
 
   if (backendQueryKeys.some((key) => query[key])) {

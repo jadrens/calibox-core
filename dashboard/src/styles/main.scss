@@ -304,8 +304,28 @@ body {
   color-scheme: dark;
 }
 
-// 强调色：只替换 primary / secondary 这几个色调角色，默认蓝色就是上面 light / dark 里的值
+// 强调色：只替换 primary / secondary 这几个色调角色，蓝色就是上面 light / dark 里的值。
+// 默认的 calibox 与 Android 客户端同色（calibox/android 的 res/values*/app_colors.xml），
+// 它还会换掉表面和状态色，见下面的 calibox-light / calibox-dark
 $accents: (
+  calibox: (
+    light: (
+      primary: #855b50,
+      on-primary: #fff,
+      primary-container: #e9dad3,
+      on-primary-container: #573b33,
+      secondary-container: #e9dad3,
+      on-secondary-container: #573b33,
+    ),
+    dark: (
+      primary: #cda393,
+      on-primary: #382922,
+      primary-container: #584842,
+      on-primary-container: #efddd4,
+      secondary-container: #584842,
+      on-secondary-container: #efddd4,
+    ),
+  ),
   purple: (
     light: (
       primary: #6750a4,
@@ -424,6 +444,87 @@ $accents: (
     :root[data-accent='#{$name}'][data-theme='auto'] {
       @include accent(map.get($modes, dark));
     }
+  }
+}
+
+@mixin calibox-light {
+  --md-sys-color-error: #984b50;
+  --md-sys-color-error-container: #f0dcdb;
+  --md-sys-color-surface: #faf8f4;
+  --md-sys-color-surface-container-lowest: #faf8f4;
+  --md-sys-color-surface-container-low: #faf8f4;
+  --md-sys-color-surface-container: #f0ede8;
+  --md-sys-color-surface-container-high: #e3e8eb;
+  --md-sys-color-surface-container-highest: #d8dee2;
+  --md-sys-color-on-surface: #34373d;
+  --md-sys-color-on-surface-variant: #555c65;
+  --md-sys-color-outline: #8a827b;
+  --md-sys-color-outline-variant: #cbc8c2;
+  --md-sys-color-inverse-surface: #34373d;
+  --md-sys-color-inverse-on-surface: #f0ede8;
+
+  --color-card-border: #d9d8d3;
+  --bg-modal: var(--md-sys-color-surface);
+  --color-success: #426d56;
+  --color-success-soft-bg: #d9e6dd;
+  --color-warn: #805c38;
+  --color-warn-soft-bg: #efe1d0;
+}
+
+// 纯黑主题也用这组文字和状态色
+@mixin calibox-dark-content {
+  --md-sys-color-error: #e4a0a4;
+  --md-sys-color-on-error: #4a1f22;
+  --md-sys-color-error-container: #6b3a3e;
+  --md-sys-color-on-surface: #ebe6e0;
+  --md-sys-color-on-surface-variant: #c4c9cf;
+  --md-sys-color-outline: #8d8984;
+
+  --color-danger-soft-bg: rgba(228, 160, 164, 0.16);
+  --color-success: #9ab8a7;
+  --color-success-soft-bg: rgba(154, 184, 167, 0.16);
+  --color-warn: #d0b591;
+  --color-warn-soft-bg: rgba(208, 181, 145, 0.16);
+}
+
+@mixin calibox-dark {
+  @include calibox-dark-content;
+
+  --md-sys-color-surface: #23252b;
+  --md-sys-color-surface-container-lowest: #1d1f24;
+  --md-sys-color-surface-container-low: #282a30;
+  --md-sys-color-surface-container: #282a30;
+  --md-sys-color-surface-container-high: #2d3037;
+  --md-sys-color-surface-container-highest: #383f48;
+  --md-sys-color-outline-variant: #454a51;
+  --md-sys-color-inverse-surface: #ebe6e0;
+  --md-sys-color-inverse-on-surface: #2d3037;
+
+  --color-background: #23252b;
+  --color-card-border: #454a51;
+  --color-card-nested-border: #505761;
+  --color-badge-bg: #454d57;
+}
+
+:root[data-accent='calibox'][data-theme='light'] {
+  @include calibox-light;
+}
+
+:root[data-accent='calibox'][data-theme='dark'] {
+  @include calibox-dark;
+}
+
+:root[data-accent='calibox'][data-theme='black'] {
+  @include calibox-dark-content;
+}
+
+:root[data-accent='calibox'][data-theme='auto'] {
+  @media (prefers-color-scheme: light) {
+    @include calibox-light;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    @include calibox-dark;
   }
 }
 

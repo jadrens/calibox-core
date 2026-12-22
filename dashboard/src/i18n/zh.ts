@@ -88,6 +88,7 @@ export const data: Record<keyof typeof enData, string> = {
   theme_black: '纯黑',
   appearance: '界面外观与语言',
   accent_color: '强调色',
+  accent_calibox: 'Calibox',
   accent_blue: '蓝',
   accent_purple: '紫',
   accent_green: '绿',
