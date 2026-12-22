@@ -3,7 +3,6 @@
 import { useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { IconButton, ListItemIcon, Menu, MenuItem, SvgIcon, Typography } from "@mui/material";
-import { alpha } from "@mui/material/styles";
 import CheckIcon from "@mui/icons-material/Check";
 import { normalizePathname } from "@lib/site";
 import { getLocaleFromPathname, switchLocalePath, UI_STRINGS, type Locale } from "@lib/i18n";
@@ -12,7 +11,12 @@ const LOCALE_LABELS: Record<Locale, string> = { zh: "简体中文", en: "English
 const LOCALES: readonly Locale[] = ["zh", "en"];
 
 // Matches the theme toggle next to it: the moon's purple in light mode, the sun's yellow in dark mode.
-const ACCENT = { light: "#6366f1", dark: "#fbbf24" };
+const ACCENT = "var(--locale-accent)";
+const ACCENT_VARS = {
+  "--locale-accent": "#6366f1",
+  "html[data-theme='dark'] &": { "--locale-accent": "#fbbf24" },
+};
+const accentAlpha = (percent: number) => `color-mix(in srgb, ${ACCENT} ${percent}%, transparent)`;
 
 // Material "Translate" glyph split into its two shapes, so the current language's half can be lit.
 const GLYPH_PATHS: Record<Locale, string> = {
@@ -40,26 +44,26 @@ export default function LocaleSwitcher() {
         aria-haspopup="menu"
         aria-expanded={open}
         sx={(theme) => {
-          const accent = ACCENT[theme.palette.mode];
           const glow = {
             backgroundColor: "action.hover",
             boxShadow: [
-              `inset 0 0 0 1px ${alpha(accent, 0.45)}`,
-              `inset 0 0 10px ${alpha(accent, 0.3)}`,
-              `0 0 12px ${alpha(accent, 0.4)}`,
+              `inset 0 0 0 1px ${accentAlpha(45)}`,
+              `inset 0 0 10px ${accentAlpha(30)}`,
+              `0 0 12px ${accentAlpha(40)}`,
             ].join(", "),
-            "& .locale-glyph-active": { filter: `drop-shadow(0 0 2.5px ${alpha(accent, 0.6)})` },
+            "& .locale-glyph-active": { filter: `drop-shadow(0 0 2.5px ${accentAlpha(60)})` },
           };
           return {
+            ...ACCENT_VARS,
             width: 40,
             height: 40,
             transition: "box-shadow 0.25s ease, background-color 0.25s ease",
             "& .locale-glyph": {
-              fill: theme.palette.text.secondary,
+              fill: theme.vars.palette.text.secondary,
               opacity: 0.6,
               transition: "fill 0.3s ease, opacity 0.3s ease, filter 0.25s ease",
             },
-            "& .locale-glyph-active": { fill: accent, opacity: 1 },
+            "& .locale-glyph-active": { fill: ACCENT, opacity: 1 },
             "&:hover, &.Mui-focusVisible, &[aria-expanded='true']": glow,
           };
         }}
@@ -91,13 +95,11 @@ export default function LocaleSwitcher() {
               onClick={() => handleSelect(key)}
               selected={current}
               aria-current={current ? "true" : undefined}
-              sx={(theme) => {
-                const accent = ACCENT[theme.palette.mode];
-                return {
-                  color: current ? accent : "text.primary",
-                  "&.Mui-selected": { bgcolor: alpha(accent, 0.12) },
-                  "&.Mui-selected:hover": { bgcolor: alpha(accent, 0.18) },
-                };
+              sx={{
+                ...ACCENT_VARS,
+                color: current ? ACCENT : "text.primary",
+                "&.Mui-selected": { bgcolor: accentAlpha(12) },
+                "&.Mui-selected:hover": { bgcolor: accentAlpha(18) },
               }}
             >
               <ListItemIcon sx={{ minWidth: 28, color: "inherit" }}>
