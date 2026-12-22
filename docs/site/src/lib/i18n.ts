@@ -47,6 +47,11 @@ export interface UiStrings {
     button: string;
     open: string;
     close: string;
+    clear: string;
+    details: string;
+    navigateHint: string;
+    selectHint: string;
+    closeHint: string;
     placeholder: string;
     results: string;
     empty: (query: string) => string;
@@ -124,6 +129,11 @@ export const UI_STRINGS: Record<Locale, UiStrings> = {
       button: "搜索",
       open: "搜索文档",
       close: "关闭搜索",
+      clear: "清空",
+      details: "显示正文摘录",
+      navigateHint: "切换",
+      selectHint: "打开",
+      closeHint: "关闭",
       placeholder: "搜索页面、章节或字段名",
       results: "搜索结果",
       empty: (query) => `没有找到与「${query}」匹配的内容．`,
@@ -199,6 +209,11 @@ export const UI_STRINGS: Record<Locale, UiStrings> = {
       button: "Search",
       open: "Search the docs",
       close: "Close search",
+      clear: "Clear",
+      details: "Show excerpts",
+      navigateHint: "Navigate",
+      selectHint: "Select",
+      closeHint: "Close",
       placeholder: "Search pages, sections or field names",
       results: "Search results",
       empty: (query) => `No results for "${query}".`,
