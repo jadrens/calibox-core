@@ -1114,8 +1114,9 @@ pub(crate) fn apply_unprivileged_policy(
         }
     }
 
-    // 7. eBPF TCP congestion control (`tcp-congestion`) requires Linux kernel eBPF support.
-    if !caps.linux_kernel_ebpf {
+    // 7. `tcp-congestion` needs per-socket TCP_CONGESTION (Linux and Android). There a
+    // missing eBPF or kernel algorithm falls back at connect time, so keep the setting.
+    if !caps.linux_tcp_cc {
         for (scope, node) in cfg
             .inbounds
             .iter_mut()
@@ -1546,6 +1547,14 @@ route: ['MATCH,vless-out']
 "#;
         let mut no_ebpf = Capabilities::all();
         no_ebpf.linux_kernel_ebpf = false;
+        // Android: no eBPF, but a kernel algorithm may be loaded at any time.
+        let mut cfg_cc_android = parse_cfg(yaml_cc);
+        assert!(apply_unprivileged_policy(&mut cfg_cc_android, &no_ebpf)
+            .unwrap()
+            .is_empty());
+        assert!(cfg_cc_android.outbounds[0].has_tcp_congestion());
+
+        no_ebpf.linux_tcp_cc = false;
         let mut cfg_cc_err = parse_cfg(yaml_cc);
         assert!(apply_unprivileged_policy(&mut cfg_cc_err, &no_ebpf).is_err());
 

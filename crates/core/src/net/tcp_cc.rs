@@ -72,9 +72,9 @@ pub fn apply_tcp_congestion(
     cc: &TcpCongestion,
     scope: u64,
 ) -> Option<&'static str> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let (active, overrides_applied) = tcp_cc::apply(socket, cc, scope);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let (active, overrides_applied): (Option<&'static str>, bool) = {
         let _ = (socket, scope);
         (None, false)
@@ -92,7 +92,7 @@ pub fn apply_tcp_congestion(
     active
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod tcp_cc {
     use super::{BbrOverrides, BbrProfile, CcImpl, TcpCongestion};
     use crate::net::monitor::network_generation;
@@ -213,6 +213,46 @@ mod tcp_cc {
         }
     }
 
+    /// socket2 does not offer TCP_CONGESTION on Android.
+    fn set_tcp_congestion(socket: &TcpStream, name: &[u8]) -> std::io::Result<()> {
+        // SAFETY: the kernel reads at most name.len() bytes from `name`.
+        let r = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_CONGESTION,
+                name.as_ptr().cast(),
+                name.len() as libc::socklen_t,
+            )
+        };
+        if r == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    /// Current algorithm, NUL-padded to TCP_CA_NAME_MAX.
+    fn tcp_congestion(socket: &TcpStream) -> std::io::Result<[u8; 16]> {
+        let mut name = [0u8; 16];
+        let mut len = name.len() as libc::socklen_t;
+        // SAFETY: `name` and `len` are live and the kernel writes at most `len` bytes.
+        let r = unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_CONGESTION,
+                name.as_mut_ptr().cast(),
+                &mut len,
+            )
+        };
+        if r == 0 {
+            Ok(name)
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
     /// Log each distinct outcome once per process.
     fn note(key: &'static str, detail: impl std::fmt::Display) {
         use std::collections::HashSet;
@@ -227,17 +267,32 @@ mod tcp_cc {
         }
     }
 
+    /// Whether selecting `name` is worth trying. An unreadable list means yes.
+    fn worth_trying(available: Option<&str>, name: &str) -> bool {
+        available.is_none_or(|list| list.split_whitespace().any(|item| item == name))
+    }
+
+    /// Algorithms registered right now, consulted on Android only. Selecting a
+    /// missing one with CAP_NET_ADMIN makes the kernel run modprobe every time.
+    /// That autoload is wanted on Linux, but Android modules are loaded by hand.
+    fn registered() -> Option<String> {
+        if cfg!(target_os = "android") {
+            std::fs::read_to_string("/proc/sys/net/ipv4/tcp_available_congestion_control").ok()
+        } else {
+            None
+        }
+    }
+
     pub(super) fn apply(
         socket: &TcpStream,
         cc: &TcpCongestion,
         scope: u64,
     ) -> (Option<&'static str>, bool) {
-        let sock = socket2::SockRef::from(socket);
-        let original = sock.tcp_congestion().ok();
+        let original = tcp_congestion(socket).ok();
         let restore = || {
             if let Some(name) = &original {
                 let end = name.iter().position(|b| *b == 0).unwrap_or(name.len());
-                let _ = sock.set_tcp_congestion(&name[..end]);
+                let _ = set_tcp_congestion(socket, &name[..end]);
             }
         };
         let (prefer, brutal) = match cc {
@@ -252,6 +307,7 @@ mod tcp_cc {
             CcImpl::Ebpf => [CcImpl::Ebpf, CcImpl::Kernel],
             CcImpl::Kernel => [CcImpl::Kernel, CcImpl::Ebpf],
         };
+        let available = registered();
         for imp in order {
             match imp {
                 CcImpl::Ebpf => {
@@ -271,6 +327,10 @@ mod tcp_cc {
                         ),
                         TcpCongestion::Brutal { .. } => ("cb_brutal", false),
                     };
+                    if !worth_trying(available.as_deref(), name) {
+                        note("eBPF congestion control not registered", name);
+                        continue;
+                    }
                     let (rate, gain) = brutal.unwrap_or_default();
                     let opt = CbccOpt {
                         scope,
@@ -299,12 +359,12 @@ mod tcp_cc {
                     }
                     // If the socket is already running `name`, switch away briefly so
                     // Linux invokes tcp_reinit_congestion_control/.init with the new CBCC_OPT.
-                    if should_reinit_cc(original.as_deref(), name)
-                        && sock.set_tcp_congestion(b"cubic").is_err()
+                    if should_reinit_cc(original.as_ref().map(|n| n.as_slice()), name)
+                        && set_tcp_congestion(socket, b"cubic").is_err()
                     {
-                        let _ = sock.set_tcp_congestion(b"reno");
+                        let _ = set_tcp_congestion(socket, b"reno");
                     }
-                    match sock.set_tcp_congestion(name.as_bytes()) {
+                    match set_tcp_congestion(socket, name.as_bytes()) {
                         Ok(()) => {
                             note(name, "active");
                             return (Some(name), matches!(hook, Ok(true)));
@@ -319,7 +379,11 @@ mod tcp_cc {
                 }
                 CcImpl::Kernel => {
                     let name = if brutal.is_some() { "brutal" } else { "bbr" };
-                    if let Err(error) = sock.set_tcp_congestion(name.as_bytes()) {
+                    if !worth_trying(available.as_deref(), name) {
+                        note("kernel congestion control not registered", name);
+                        continue;
+                    }
+                    if let Err(error) = set_tcp_congestion(socket, name.as_bytes()) {
                         note(
                             if brutal.is_some() {
                                 "kernel brutal unavailable"
@@ -349,6 +413,14 @@ mod tcp_cc {
             "",
         );
         (None, false)
+    }
+
+    #[test]
+    fn registered_list_matches_whole_names() {
+        assert!(worth_trying(Some("reno cubic bbr\n"), "bbr"));
+        assert!(!worth_trying(Some("reno cubic cb_bbr\n"), "bbr"));
+        assert!(!worth_trying(Some("reno cubic\n"), "bbr"));
+        assert!(worth_trying(None, "bbr"));
     }
 
     #[test]
