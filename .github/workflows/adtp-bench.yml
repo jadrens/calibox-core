@@ -1,0 +1,104 @@
+name: ADTP Benchmark
+
+# Push to a bench/** branch to run. The benchmarked revision is the pushed commit;
+# BASE_REF is the revision it is compared against on the same runner.
+on:
+  push:
+    branches:
+      - 'bench/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: adtp-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BASE_REF: 9beb6a7
+  SEEDS: 30
+  CARGO_TERM_COLOR: never
+
+jobs:
+  # Wall-clock benchmarks: both revisions alternate on one runner.
+  loopback:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install 1.96.0 --profile minimal && rustup default 1.96.0
+      - name: Build both revisions
+        run: |
+          mkdir -p out bin
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE_REF"
+          cargo build --release --locked -p calibox-adtp --example adtp_bench --example adtp_lab --example recovery_bench
+          cp target/release/examples/{adtp_bench,adtp_lab,recovery_bench} bin/
+          (cd "$RUNNER_TEMP/base" && CARGO_TARGET_DIR="$RUNNER_TEMP/base-target" cargo build --release --locked -p calibox-adtp --example adtp_bench)
+          cp "$RUNNER_TEMP/base-target/release/examples/adtp_bench" bin/adtp_bench_base
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lab-bin
+          path: bin/adtp_lab
+      - name: Run alternating rounds
+        run: |
+          lscpu | tee out/cpu.txt
+          ./bin/recovery_bench | tee out/recovery_bench.txt
+          for i in 1 2 3 4 5; do
+            timeout 300 ./bin/adtp_bench_base > "out/base_$i.txt" 2>&1
+            timeout 300 ./bin/adtp_bench > "out/new_$i.txt" 2>&1
+          done
+          tail -n +1 out/base_*.txt out/new_*.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: loopback
+          path: out
+
+  # Virtual-time lab: deterministic, so variants can run on separate runners.
+  lab:
+    needs: loopback
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [legacy, default, analytic-noexo]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: lab-bin
+      - run: |
+          chmod +x adtp_lab
+          ./adtp_lab --seeds "$SEEDS" --variant "${{ matrix.variant }}" --json "${{ matrix.variant }}.json" > "${{ matrix.variant }}.md"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lab-${{ matrix.variant }}
+          path: ${{ matrix.variant }}.*
+
+  compare:
+    needs: lab
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: lab-*
+          path: lab
+          merge-multiple: true
+      - run: |
+          for v in default analytic-noexo; do
+            python3 docs/adtp_lab_results/compare.py lab/legacy.json "lab/$v.json" > "lab/$v.vs-legacy.md"
+            { echo "## legacy -> $v"; cat "lab/$v.vs-legacy.md"; } >> "$GITHUB_STEP_SUMMARY"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: comparison
+          path: lab/*.vs-legacy.md
