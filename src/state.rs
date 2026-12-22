@@ -49,6 +49,11 @@ pub(crate) fn set_sqlite_cache_kb(kb: usize) {
     SQLITE_CACHE_KB.store(kb.clamp(64, 16384), std::sync::atomic::Ordering::Relaxed);
 }
 
+#[cfg(test)]
+pub(crate) fn sqlite_cache_kb() -> usize {
+    SQLITE_CACHE_KB.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn try_open_and_init_db(
     path: &Path,
     sync_mode: &str,

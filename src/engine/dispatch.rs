@@ -1,0 +1,457 @@
+use super::{Dispatcher, PreSniff};
+use crate::accounting::Account;
+use crate::stats::Decision;
+use anyhow::{Context as _, Result, ensure};
+use calibox_config::Mode;
+use calibox_dns::Resolver;
+use calibox_route::{Context, OwnerLookup};
+use calibox_transport::{Flow, Stream};
+use std::{sync::Arc, time::Duration};
+use tokio::time::timeout;
+
+async fn resolve_route_ip(
+    dns: &Resolver,
+    domain: &str,
+    port: u16,
+) -> Option<std::net::IpAddr> {
+    timeout(Duration::from_secs(5), dns.direct_addresses(domain, port))
+        .await
+        .ok()?
+        .ok()?
+        .first()
+        .map(|addr| addr.ip().to_canonical())
+}
+
+impl Dispatcher {
+    pub(crate) async fn prepare(&self, flow: &Flow) -> Result<PreSniff> {
+        ensure!(flow.port != 0 && !flow.host.is_empty(), "invalid target");
+        self.prepare_inner(flow).await
+    }
+
+    pub(crate) async fn prepare_icmp(&self, flow: &Flow) -> Result<PreSniff> {
+        ensure!(!flow.host.is_empty(), "invalid target");
+        self.prepare_inner(flow).await
+    }
+
+    async fn prepare_inner(&self, flow: &Flow) -> Result<PreSniff> {
+        let host = flow.host.clone();
+        let source = flow.source;
+        let port = flow.port;
+        let original = host
+            .parse()
+            .ok()
+            .map(|ip| std::net::SocketAddr::new(ip, port));
+        let Some(pool) = self.dns.pool.as_ref() else {
+            return Ok(PreSniff {
+                original,
+                restored_host: host,
+                is_fake_ip: false,
+                unmapped_fake_ip: false,
+            });
+        };
+        let Some(addr) = original else {
+            return Ok(PreSniff {
+                original: None,
+                restored_host: host,
+                is_fake_ip: false,
+                unmapped_fake_ip: false,
+            });
+        };
+        if !pool.contains(addr.ip()) {
+            return Ok(PreSniff {
+                original,
+                restored_host: host,
+                is_fake_ip: false,
+                unmapped_fake_ip: false,
+            });
+        }
+        match pool.restore(&host) {
+            Ok(restored) => {
+                let is_fake_ip = restored != host;
+                Ok(PreSniff {
+                    original,
+                    restored_host: restored,
+                    is_fake_ip,
+                    unmapped_fake_ip: false,
+                })
+            }
+            Err(e) => {
+                tracing::debug!(%source, %e, "unmapped Fake-IP, deferring to sniffer");
+                Ok(PreSniff {
+                    original,
+                    restored_host: host,
+                    is_fake_ip: true,
+                    unmapped_fake_ip: true,
+                })
+            }
+        }
+    }
+
+    pub(super) async fn dispatch(
+        &self,
+        flow: &mut Flow,
+        pre: PreSniff,
+        network: &'static str,
+        sniffed: Option<calibox_sniffer::SniffResult>,
+    ) -> Result<Decision> {
+        let source = flow.source;
+        let routing = self.routing.load();
+        let lookup = (self.stats.ops().resolve_owner)(
+            routing.mode,
+            routing.process,
+            self.router.owner_lookup(),
+        );
+        let platform = (lookup != OwnerLookup::None).then(|| self.platform.clone());
+        let router = self.router.clone();
+        let inbound = flow.inbound.clone();
+        let user_identity = flow
+            .user
+            .and_then(|index| self.inbound_users.get(&inbound)?.get(index)?.as_ref())
+            .cloned();
+        let user_name = user_identity.as_ref().map(|u| u.name.clone());
+        let port = flow.port;
+
+        let sniff_host = sniffed.as_ref().map(|s| s.domain.clone());
+        let sniff_proto = sniffed.as_ref().map(|s| s.protocol.as_str());
+        let override_dest = sniffed.as_ref().is_some_and(|s| s.override_destination);
+        if pre.unmapped_fake_ip {
+            if let Some(domain) = &sniff_host {
+                tracing::debug!(
+                    %source,
+                    host = %pre.restored_host,
+                    sniff_host = %domain,
+                    "recovered unmapped Fake-IP via sniffer"
+                );
+            } else {
+                tracing::warn!(%source, host = %pre.restored_host, "Fake-IP rejected: unmapped fake IP");
+                anyhow::bail!("unmapped fake IP: {}", pre.restored_host);
+            }
+        }
+        let route_host = sniff_host
+            .clone()
+            .unwrap_or_else(|| pre.restored_host.clone());
+        let dial_host = if override_dest || pre.unmapped_fake_ip {
+            route_host.clone()
+        } else {
+            pre.restored_host
+        };
+        let route_ip = if pre.is_fake_ip {
+            None
+        } else {
+            pre.original.map(|s| s.ip())
+        };
+        let original = pre.original;
+
+        let mut owner = if let Some(os) = platform {
+            let need_process = lookup == OwnerLookup::Process;
+            tokio::task::spawn_blocking(move || os.owner(source, original, network, need_process))
+                .await?
+        } else {
+            None
+        };
+        let ctx = Context {
+            ip: route_ip,
+            host: route_host,
+            source,
+            port,
+            inbound,
+            user: user_identity.as_ref().map(|u| u.name.to_string()),
+            user_id: user_identity.and_then(|u| u.id.map(|id| id.to_string())),
+            network: network.into(),
+            process: owner.as_mut().and_then(|o| o.path.take()),
+        };
+        let uid = owner.as_ref().map(|o| o.uid);
+        let process = owner.and_then(|o| o.name);
+        let path = ctx.process.clone();
+        let (target, rule) = match routing.mode {
+            Mode::Rule => {
+                let dns = self.dns.clone();
+                let matched = if router.has_lua() {
+                    let process_name = process.clone();
+                    let handle = tokio::runtime::Handle::current();
+                    tokio::task::spawn_blocking(move || {
+                        router.matched_with_resolver(&ctx, process_name.as_deref(), uid, |domain| {
+                            handle.block_on(resolve_route_ip(&dns, domain, port))
+                        })
+                    })
+                    .await??
+                } else {
+                    router
+                        .matched_async(&ctx, process.as_deref(), uid, |domain| {
+                            let dns = dns.clone();
+                            let domain = domain.to_owned();
+                            async move { resolve_route_ip(&dns, &domain, port).await }
+                        })
+                        .await?
+                };
+                let (target, info) = matched.context("no route matched")?;
+                (target, Some(info))
+            }
+            Mode::Global => ("GLOBAL".into(), None),
+            Mode::Direct => ("DIRECT".into(), None),
+        };
+        flow.host = dial_host;
+        let chains = self.groups.chains(&target)?;
+        let name = &chains[0];
+        if let (Some(proto), Some(sniffed_domain)) = (sniff_proto, sniff_host.as_deref()) {
+            tracing::debug!(
+                inbound=%flow.inbound,
+                %source,
+                host=%flow.host,
+                sniff_protocol=%proto,
+                sniff_host=%sniffed_domain,
+                override_destination=override_dest,
+                port=flow.port,
+                network,
+                %target,
+                %name,
+                "route"
+            );
+        } else {
+            tracing::debug!(inbound=%flow.inbound,%source,host=%flow.host,port=flow.port,network,%target,%name,"route");
+        }
+        calibox_webapi::monitor::route(network, &flow.inbound, name);
+        ensure!(!self.reject_nodes.contains(name), "route rejected");
+        Ok(Decision {
+            chains,
+            rule,
+            process,
+            path,
+            uid,
+            sniff_host,
+            user_name,
+        })
+    }
+
+    pub(crate) fn is_reject_node(&self, name: &str) -> bool {
+        self.reject_nodes.contains(name)
+    }
+
+    pub(crate) async fn connect_tcp(
+        &self,
+        mut flow: Flow,
+        pre: PreSniff,
+        account: Option<Arc<Account>>,
+        close: calibox_transport::CancellationToken,
+        sniffed: Option<calibox_sniffer::SniffResult>,
+    ) -> Result<Stream> {
+        let decision = self.dispatch(&mut flow, pre, "tcp", sniffed).await?;
+        let guard = self.switches.register_tcp(
+            &decision.chains,
+            self.dialers.entry_id(&decision.chains[0]),
+            close.clone(),
+            crate::stats::ConnChainsHandle::default(),
+        );
+        let is_direct_node = self.direct_nodes.contains(&decision.chains[0]);
+        let user_name = decision.user_name.clone();
+        let stream = if is_direct_node
+            && flow
+                .host
+                .eq_ignore_ascii_case(calibox_transport::icmp::TUNNEL_HOST)
+        {
+            self.spawn_icmp_tunnel_exit(flow.clone())
+        } else {
+            close
+                .run_until_cancelled(timeout(
+                    Duration::from_secs(15),
+                    self.nodes[&decision.chains[0]].connect(flow.clone()),
+                ))
+                .await
+                .context("TCP connection cancelled")???
+        };
+        let (stream, unlimited_guard, can_direct_splice) = match account {
+            Some(a) if a.is_unlimited() => {
+                let guard = a.enter_unlimited_opt();
+                (stream, guard, is_direct_node)
+            }
+            Some(a) => (a.stream(stream), None, false),
+            None => (stream, None, is_direct_node),
+        };
+        let wrapped = self.stats.wrap_tcp_for_flow(
+            stream,
+            flow,
+            decision,
+            can_direct_splice,
+            unlimited_guard,
+            user_name,
+            close,
+        );
+        let wrapped = match guard {
+            Some(g) => {
+                let (wrapped, handle) = crate::stats::attach_tcp_guard(wrapped, None);
+                g.set_chains_handle(handle);
+                crate::stats::attach_tcp_guard(wrapped, Some(Box::new(g))).0
+            }
+            None => wrapped,
+        };
+        Ok(wrapped)
+    }
+
+    pub(crate) async fn open_raw_udp_outbound(
+        &self,
+        leaf: &str,
+        flow: &Flow,
+        original_v4: Option<bool>,
+        preserve_dest: bool,
+        has_account: bool,
+        mappings: Option<&crate::fullcone::PacketHandler>,
+    ) -> Result<calibox_transport::udp::Association> {
+        ensure!(!self.reject_nodes.contains(leaf), "route rejected");
+        if let Some(mappings) = mappings
+            && self.direct_nodes.contains(leaf)
+            && (!has_account || mappings.endpoint.is_some())
+        {
+            let direct_bind = self
+                .direct_binds
+                .get(leaf)
+                .cloned()
+                .unwrap_or_default();
+            let targets = if let Ok(ip) = flow.host.parse::<std::net::IpAddr>() {
+                vec![std::net::SocketAddr::new(ip.to_canonical(), flow.port)]
+            } else {
+                timeout(
+                    Duration::from_secs(15),
+                    self.dns.direct_addresses(&flow.host, flow.port),
+                )
+                .await??
+                .into_iter()
+                .map(|addr| std::net::SocketAddr::new(addr.ip().to_canonical(), addr.port()))
+                .collect()
+            };
+            let mut targets = direct_bind.filter_addresses(&targets)?;
+            if let Some(prefer_v4) = original_v4 {
+                targets.sort_by_key(|addr| addr.is_ipv4() != prefer_v4);
+            }
+            let mut last_err = None;
+            let mut bound = None;
+            for target in targets {
+                match mappings.direct(flow, target, preserve_dest, &direct_bind) {
+                    Ok(session) => {
+                        bound = Some(session);
+                        break;
+                    }
+                    Err(err) => last_err = Some(err),
+                }
+            }
+            match bound {
+                Some(session) => Ok(session),
+                None => Err(
+                    last_err.unwrap_or_else(|| anyhow::anyhow!("DIRECT found no usable address"))
+                ),
+            }
+        } else {
+            let node = self
+                .nodes
+                .get(leaf)
+                .with_context(|| format!("unknown outbound {leaf}"))?;
+            timeout(Duration::from_secs(15), node.associate(flow.clone()))
+                .await??
+                .context("selected outbound does not support UDP")
+        }
+    }
+
+    pub(crate) async fn establish_udp(
+        &self,
+        mut flow: Flow,
+        pre: PreSniff,
+        account: Option<Arc<Account>>,
+        mappings: Option<crate::fullcone::PacketHandler>,
+        sniffed: Option<calibox_sniffer::SniffResult>,
+    ) -> Result<calibox_transport::udp::Association> {
+        let pipe = self.pipeline.load();
+        let original_v4 = pre.original.map(|s| s.is_ipv4());
+        let is_fake_ip = pre.is_fake_ip;
+        let decision = self.dispatch(&mut flow, pre, "udp", sniffed).await?;
+        let preserve_dest = is_fake_ip || flow.host.parse::<std::net::IpAddr>().is_err();
+        let close = self.stats.retired.child_token();
+        let mut reg = self.switches.register_udp(
+            &decision.chains,
+            self.dialers.entry_id(&decision.chains[0]),
+            close.clone(),
+        );
+        let has_account = account.is_some();
+        let mut session: calibox_transport::udp::Association = close
+            .run_until_cancelled(self.open_raw_udp_outbound(
+                &decision.chains[0],
+                &flow,
+                original_v4,
+                preserve_dest,
+                has_account,
+                mappings.as_ref(),
+            ))
+            .await
+            .context("UDP session cancelled")??;
+        let (mut unlimited_guard, mut limited_account) = match account {
+            Some(a) if a.is_unlimited() => (a.enter_unlimited_opt(), None),
+            other => (None, other),
+        };
+        let initial_leaf = decision.chains[0].clone();
+        let mut decision = Some(decision);
+        let mut mappings = mappings;
+        let mut meter: Option<crate::stats::Meter> = None;
+        for stage in pipe.udp_session_layers {
+            match stage {
+                crate::pipeline::UdpLayerStage::SwitchUdp => {
+                    if let Some((guard, migrate_rx)) = reg.take() {
+                        let ctx = Arc::new(crate::switch::UdpReconnectCtx {
+                            dispatcher: self.clone(),
+                            flow: flow.clone(),
+                            original_v4,
+                            preserve_dest,
+                            has_account,
+                            mappings: mappings.take(),
+                        });
+                        let mut switch_udp = crate::switch::SwitchUdp::new(
+                            guard,
+                            close.clone(),
+                            migrate_rx,
+                            ctx,
+                            initial_leaf.clone(),
+                            session,
+                        );
+                        if pipe.flags.stats_active {
+                            let d = decision.take().expect("decision available for stats meter");
+                            let user_name = d.user_name.clone();
+                            let m = self.stats.open_for_flow(
+                                flow.clone(),
+                                d,
+                                "udp",
+                                unlimited_guard.take(),
+                                user_name,
+                                close.clone(),
+                            );
+                            switch_udp.set_chains_handle(m.chains_handle());
+                            meter = Some(m);
+                        }
+                        session = Box::new(switch_udp);
+                    }
+                }
+                crate::pipeline::UdpLayerStage::AccountLimit => {
+                    if let Some(a) = limited_account.take() {
+                        session = a.datagram(session);
+                    }
+                }
+                crate::pipeline::UdpLayerStage::StatsMeter => {
+                    let m = match meter.take() {
+                        Some(m) => m,
+                        None => {
+                            let d = decision.take().expect("decision available for stats meter");
+                            let user_name = d.user_name.clone();
+                            self.stats.open_for_flow(
+                                flow.clone(),
+                                d,
+                                "udp",
+                                unlimited_guard.take(),
+                                user_name,
+                                close.clone(),
+                            )
+                        }
+                    };
+                    session = self.stats.wrap_udp_with_meter(session, m);
+                }
+            }
+        }
+        Ok(session)
+    }
+
+}
