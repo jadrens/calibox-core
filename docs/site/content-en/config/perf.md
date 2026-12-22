@@ -63,7 +63,7 @@ Resolved once at startup via CPU feature detection (x86_64 AVX2/SSE2, aarch64 NE
 
 **`profile`**: `string`
 
-Default `client` (compatibility alias `balanced`). 10 presets: `low-mem` (alias `low-memory`) | `low-compute` | `client-lite` | `client` (default) | `client-heavy` | `server-lite` | `server` | `server-heavy` | `max-throughput` (alias `max-throughout`) | `dynamic`.
+Default `client` (compatibility alias `balanced`). 10 presets: `low-mem` (alias `low-memory`) | `low-compute` | `client-lite` | `client` (default) | `client-heavy` | `server-lite` | `server` | `server-heavy` | `max-throughput` | `dynamic`.
 
 **`ip-matcher`**: `string`
 

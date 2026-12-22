@@ -104,7 +104,7 @@ Mirrors `examples/linux.yaml` and includes all 14 top-level blocks and optional 
 #   apps: true                                  # Per-app/UID/process traffic stats (default follows api.enable)
 
 # perf:                                         # [optional] Performance profile, matchers, caches, allocator and SIMD acceleration (omitted fields follow profile defaults)
-#   profile: client                             # Performance preset: low-mem (alias low-memory) | low-compute | client-lite | client (default, alias balanced) | client-heavy | server-lite | server | server-heavy | max-throughput (alias max-throughout) | dynamic
+#   profile: client                             # Performance preset: low-mem (alias low-memory) | low-compute | client-lite | client (default, alias balanced) | client-heavy | server-lite | server | server-heavy | max-throughput | dynamic
 #   ip-matcher: auto                            # IP rule matcher: auto (default) | binary-search | dir24-8
 #   domain-matcher: auto                        # Domain rule matcher: auto (default) | compact | fast
 #   checksum: auto                              # Checksum implementation: auto (default) | scalar | simd

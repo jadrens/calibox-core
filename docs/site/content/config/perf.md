@@ -63,7 +63,7 @@ perf:
 
 **`profile`**: `string`
 
-默认 `client`（兼容别名 `balanced`）。共 10 个预设档位：`low-mem`（别名 `low-memory`）| `low-compute` | `client-lite` | `client`（默认）| `client-heavy` | `server-lite` | `server` | `server-heavy` | `max-throughput`（别名 `max-throughout`）| `dynamic`。
+默认 `client`（兼容别名 `balanced`）。共 10 个预设档位：`low-mem`（别名 `low-memory`）| `low-compute` | `client-lite` | `client`（默认）| `client-heavy` | `server-lite` | `server` | `server-heavy` | `max-throughput` | `dynamic`。
 
 **`ip-matcher`**: `string`
 

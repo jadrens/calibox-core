@@ -22,7 +22,6 @@ pub enum PerfProfile {
     ServerLite,
     Server,
     ServerHeavy,
-    #[serde(alias = "max-throughout")]
     MaxThroughput,
     Dynamic,
 }
