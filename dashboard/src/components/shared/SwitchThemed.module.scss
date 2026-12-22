@@ -1,0 +1,72 @@
+// M3 switch：轨道 52x32，关时描边轨道 + 16px 小滑块，开时主色轨道 + 24px 大滑块
+.root {
+  --switch-w: 52px;
+  --switch-h: 32px;
+  --thumb-off: 16px;
+  --thumb-on: 24px;
+
+  position: relative;
+  flex-shrink: 0;
+  width: var(--switch-w);
+  height: var(--switch-h);
+  padding: 0;
+  border: 2px solid var(--md-sys-color-outline);
+  border-radius: var(--md-sys-shape-full);
+  background-color: var(--md-sys-color-surface-container-highest);
+  cursor: pointer;
+  transition:
+    background-color 0.2s var(--md-motion-standard),
+    border-color 0.2s var(--md-motion-standard);
+  -webkit-tap-highlight-color: transparent;
+
+  &[data-state='checked'] {
+    background-color: var(--md-sys-color-primary);
+    border-color: var(--md-sys-color-primary);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--md-sys-color-primary);
+    outline-offset: 2px;
+  }
+
+  &:disabled {
+    opacity: 0.38;
+    cursor: not-allowed;
+  }
+}
+
+.mini {
+  --switch-w: 40px;
+  --switch-h: 24px;
+  --thumb-off: 12px;
+  --thumb-on: 16px;
+}
+
+.thumb {
+  --inner-h: calc(var(--switch-h) - 4px);
+
+  position: absolute;
+  top: 50%;
+  left: 0;
+  display: block;
+  width: var(--thumb-off);
+  height: var(--thumb-off);
+  border-radius: 50%;
+  background-color: var(--md-sys-color-outline);
+  transition:
+    transform 0.2s var(--md-motion-standard),
+    width 0.2s var(--md-motion-standard),
+    height 0.2s var(--md-motion-standard),
+    background-color 0.2s var(--md-motion-standard);
+  transform: translate(calc((var(--inner-h) - var(--thumb-off)) / 2), -50%);
+
+  &[data-state='checked'] {
+    width: var(--thumb-on);
+    height: var(--thumb-on);
+    background-color: var(--md-sys-color-on-primary);
+    transform: translate(
+      calc(var(--switch-w) - 4px - var(--thumb-on) - (var(--inner-h) - var(--thumb-on)) / 2),
+      -50%
+    );
+  }
+}

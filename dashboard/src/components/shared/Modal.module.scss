@@ -1,0 +1,84 @@
+@keyframes overlayShow {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes overlayHide {
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes contentHide {
+  to {
+    opacity: 0;
+    scale: 0.96;
+  }
+}
+
+@keyframes contentShow {
+  from {
+    opacity: 0;
+    scale: 0.96;
+  }
+  to {
+    opacity: 1;
+    scale: 1;
+  }
+}
+
+.overlay {
+  position: fixed;
+  inset: 0;
+  // M3 scrim
+  background: rgba(0, 0, 0, 0.32);
+  z-index: 1024;
+
+  &[data-state='open'] {
+    animation: overlayShow 0.25s var(--md-motion-standard);
+  }
+
+  &[data-state='closed'] {
+    animation: overlayHide 0.15s var(--md-motion-emphasized-accelerate);
+  }
+}
+
+// Radix 的 Content 是 Overlay 的兄弟节点，需自己定位。
+// 这里用独立的 translate / scale 属性而非 transform，避免与各 modal 自带的 transform 冲突。
+.content {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  translate: -50% -50%;
+  z-index: 1025;
+  max-height: 100vh;
+  overflow: auto;
+  outline: none;
+  color: var(--color-text);
+  background: var(--bg-modal);
+  padding: 24px;
+  border-radius: var(--md-sys-shape-xl);
+  box-shadow: var(--md-sys-elevation-3);
+
+  &[data-state='open'] {
+    animation: contentShow 0.35s var(--md-motion-emphasized-decelerate);
+  }
+
+  // Radix 会等退出动画播完再卸载
+  &[data-state='closed'] {
+    animation: contentHide 0.15s var(--md-motion-emphasized-accelerate);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .overlay,
+  .content {
+    &[data-state] {
+      animation: none;
+    }
+  }
+}

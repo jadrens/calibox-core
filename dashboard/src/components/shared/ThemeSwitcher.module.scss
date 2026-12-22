@@ -1,0 +1,182 @@
+.themeSwitchContainer {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+// M3 standard icon button
+.trigger {
+  --sz: 40px;
+
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--sz);
+  height: var(--sz);
+  padding: 0;
+  border: none;
+  border-radius: var(--md-sys-shape-full);
+  background: transparent;
+  color: var(--md-sys-color-on-surface-variant);
+  cursor: pointer;
+  transition:
+    background-color 0.2s var(--md-motion-standard),
+    color 0.2s var(--md-motion-standard);
+
+  &:hover {
+    background: var(--color-hover-soft);
+    color: var(--md-sys-color-on-surface);
+  }
+
+  &[aria-expanded='true'] {
+    background: var(--md-sys-color-secondary-container);
+    color: var(--md-sys-color-on-secondary-container);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--md-sys-color-primary);
+    outline-offset: 2px;
+  }
+}
+
+.iconWrapper {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  width: 100%;
+  height: 100%;
+  color: inherit;
+  pointer-events: none;
+}
+
+// 切换时图标转进来，替代原来的 framer-motion 动画
+.icon {
+  animation: themeIconIn 0.5s var(--md-motion-standard);
+}
+
+@keyframes themeIconIn {
+  from {
+    opacity: 0;
+    transform: rotate(-45deg) scale(0.7);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.menu {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 200;
+  min-width: 148px;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  background: var(--md-sys-color-surface-container-high);
+  border: 1px solid var(--color-card-border);
+  border-radius: 14px;
+  box-shadow:
+    0 10px 28px rgba(0, 0, 0, 0.32),
+    0 2px 6px rgba(0, 0, 0, 0.16);
+  transform-origin: bottom center;
+  animation: themeMenuIn 0.18s var(--md-motion-standard);
+}
+
+.menuEnd {
+  left: auto;
+  right: 0;
+  transform: none;
+  transform-origin: bottom right;
+  animation-name: themeMenuInEnd;
+}
+
+@keyframes themeMenuIn {
+  from {
+    opacity: 0;
+    transform: translateX(-50%) translateY(6px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0) scale(1);
+  }
+}
+
+@keyframes themeMenuInEnd {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.menuItem {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--md-sys-color-on-surface);
+  font-family: inherit;
+  font-size: 0.85rem;
+  font-weight: 500;
+  line-height: 1.2;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 0.15s var(--md-motion-standard),
+    color 0.15s var(--md-motion-standard);
+
+  &:hover {
+    background: var(--color-hover-soft);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--md-sys-color-primary);
+    outline-offset: -2px;
+  }
+}
+
+.menuItemActive {
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+  font-weight: 600;
+
+  &:hover {
+    background: var(--md-sys-color-secondary-container);
+  }
+}
+
+.menuItemIcon {
+  flex-shrink: 0;
+  opacity: 0.9;
+}
+
+.menuItemLabel {
+  flex: 1;
+}
+
+.checkIcon {
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .icon,
+  .menu,
+  .menuEnd {
+    animation: none;
+  }
+}
