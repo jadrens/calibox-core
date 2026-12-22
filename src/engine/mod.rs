@@ -142,6 +142,8 @@ pub(crate) struct Dispatcher {
     direct_nodes: Arc<HashSet<String>>,
     direct_binds: Arc<HashMap<String, calibox_transport::net::BindOptions>>,
     reject_nodes: Arc<HashSet<String>>,
+    /// `None` when QoS is off: connections then see one untaken branch and nothing else.
+    qos: Option<Arc<calibox_qos::Qos>>,
     inbound_users: Arc<HashMap<String, Vec<Option<UserIdentity>>>>,
     stats: Arc<Stats>,
     dialers: Arc<crate::dialer::Dialers>,
@@ -180,6 +182,7 @@ pub struct Engine {
     direct_nodes: Arc<HashSet<String>>,
     direct_binds: Arc<HashMap<String, calibox_transport::net::BindOptions>>,
     reject_nodes: Arc<HashSet<String>>,
+    qos: Option<Arc<calibox_qos::Qos>>,
     pub stats: Arc<Stats>,
     public_config: Value,
     has_active_tun: bool,
@@ -208,6 +211,10 @@ impl Engine {
     pub fn apply_published_perf(&self) {
         crate::apply_runtime_perf(&self.perf);
         crate::state::set_sqlite_cache_kb(self.perf.sqlite_cache_kb);
+        // The shaper may be shared with the previous generation until this one goes live.
+        if let Some(qos) = &self.qos {
+            qos.set_sharing(self.router.read().has_qos_weight());
+        }
     }
     pub(crate) fn set_privilege_report(
         &mut self,
@@ -730,6 +737,9 @@ impl Engine {
             self.route_perf,
             &self.groups,
         )?;
+        if let Some(qos) = &self.qos {
+            qos.set_sharing(router.has_qos_weight());
+        }
         *self.router.write() = Arc::new(router);
         *self.inactive_route_rules.lock() = inactive;
         Ok(())
@@ -800,6 +810,7 @@ impl Engine {
             direct_nodes: self.direct_nodes.clone(),
             direct_binds: self.direct_binds.clone(),
             reject_nodes: self.reject_nodes.clone(),
+            qos: self.qos.clone(),
             inbound_users: self.inbound_users.clone(),
             stats: self.stats.clone(),
             dialers: self.dialers.clone(),

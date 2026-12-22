@@ -12,6 +12,7 @@ name = "calibox"
 
 [dependencies]
 calibox-route = { path = "crates/route" }
+calibox-qos = { path = "crates/qos" }
 calibox-transport = { path = "crates/core" }
 calibox-sniffer = { path = "crates/sniffer" }
 calibox-mitm = { path = "crates/mitm" }
