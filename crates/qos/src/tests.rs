@@ -140,6 +140,31 @@ async fn light_traffic_is_not_delayed_by_a_saturating_class() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn pauses_do_not_earn_extra_bandwidth() {
+    // Bursts just far enough apart for the classes to go idle in between.
+    let qos = fixed("100KB");
+    let flows = ["a", "b"].map(|name| qos.attach(Some(&tag(name, "p100"))).unwrap());
+    let sent = Arc::new(AtomicU64::new(0));
+    for flow in flows {
+        let sent = sent.clone();
+        tokio::spawn(async move {
+            let mut gate = Gate::new(flow.up.clone(), flow.class);
+            loop {
+                for _ in 0..30 {
+                    gate.open().await;
+                    gate.charge(1000);
+                    sent.fetch_add(1000, Relaxed);
+                }
+                sleep(Duration::from_millis(110)).await;
+            }
+        });
+    }
+    sleep(Duration::from_secs(20)).await;
+    let rate = sent.load(Relaxed) as f64 / 20.0;
+    assert!(rate < 110_000.0, "{rate} B/s through a 100 KB/s link");
+}
+
+#[tokio::test(start_paused = true)]
 async fn limit_allows_its_bucket_then_holds_the_rate() {
     // Only a limit: the link is not shared and other flows stay untouched.
     let qos = qos(serde_json::json!({"enable": true}), false);
