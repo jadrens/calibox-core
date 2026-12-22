@@ -1,9 +1,13 @@
 #!/system/bin/sh
-# Run on the phone as root. Fails while a connection still uses bbr.
+# Run on the phone as root: sh unload.sh [tcp_cbcc|tcp_bbr]
+# Fails while a connection still uses the module.
 set -eu
-if [ "$(cat /proc/sys/net/ipv4/tcp_congestion_control)" = bbr ]; then
-	echo "bbr is the system default, switch it back first" >&2
+MOD=${1:-tcp_cbcc}
+case "$(cat /proc/sys/net/ipv4/tcp_congestion_control)" in
+bbr | cb_*)
+	echo "still the system default, switch it back first" >&2
 	exit 1
-fi
-rmmod tcp_bbr
+	;;
+esac
+rmmod "$MOD"
 echo "available: $(cat /proc/sys/net/ipv4/tcp_available_congestion_control)"
