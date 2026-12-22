@@ -16,7 +16,6 @@ import {
   ListItemButton,
   Toolbar,
   Typography,
-  alpha,
 } from "@mui/material";
 import CloseIcon from "@mui/icons-material/Close";
 import MenuBookIcon from "@mui/icons-material/MenuBook";
@@ -153,7 +152,7 @@ function SidebarLinkRow({
         onClick={onNavigate}
         selected={active}
         aria-current={active ? "page" : undefined}
-        sx={(theme) => ({
+        sx={{
           position: "relative",
           minWidth: 0,
           borderRadius: 1.5,
@@ -177,13 +176,14 @@ function SidebarLinkRow({
             transition: "opacity 120ms ease",
           },
           "&.Mui-selected, &.Mui-selected:hover": {
-            bgcolor: alpha(theme.palette.primary.main, theme.palette.mode === "dark" ? 0.12 : 0.08),
+            bgcolor: "color-mix(in srgb, var(--primary) 8%, transparent)",
+            "html[data-theme='dark'] &": { bgcolor: "color-mix(in srgb, var(--primary) 12%, transparent)" },
           },
           "&:hover": {
             bgcolor: "action.hover",
             color: active ? "primary.main" : "text.primary",
           },
-        })}
+        }}
       >
         {Icon ? (
           <Icon
@@ -483,7 +483,7 @@ export function DocsSidebar({
       onScroll={(e: React.UIEvent<HTMLElement>) => {
         savedScrollTop = e.currentTarget.scrollTop;
       }}
-      sx={(theme) => ({
+      sx={{
         width: "100%",
         minWidth: 0,
         overflowX: "hidden",
@@ -498,15 +498,15 @@ export function DocsSidebar({
         borderRight: 1,
         borderColor: "divider",
         scrollbarWidth: "thin",
-        scrollbarColor: `${alpha(theme.palette.text.primary, 0.18)} transparent`,
+        scrollbarColor: "color-mix(in srgb, var(--foreground) 18%, transparent) transparent",
         "&::-webkit-scrollbar": { width: 4 },
         "&::-webkit-scrollbar-thumb": {
-          background: alpha(theme.palette.text.primary, 0.18),
+          background: "color-mix(in srgb, var(--foreground) 18%, transparent)",
           borderRadius: 2,
         },
         "&:not(:hover)::-webkit-scrollbar-thumb": { background: "transparent" },
         display: { xs: "none", lg: "block" },
-      })}
+      }}
     >
       <SidebarContent groups={groups} currentSlug={currentSlug} locale={locale} />
     </Box>

@@ -17,8 +17,6 @@ import {
   Toolbar,
   Tooltip,
   Typography,
-  alpha,
-  useTheme,
 } from "@mui/material";
 import MenuIcon from "@mui/icons-material/Menu";
 import CloseIcon from "@mui/icons-material/Close";
@@ -52,7 +50,6 @@ export default function Navbar() {
   const locale = getLocaleFromPathname(pathname);
   const logicalPath = stripLocalePrefix(pathname);
   const s = UI_STRINGS[locale].nav;
-  const theme = useTheme();
 
   const navItems: NavItem[] = [
     {
@@ -85,7 +82,7 @@ export default function Navbar() {
     <>
       <AppBar
         position="sticky"
-        color="default"
+        color="transparent"
         elevation={0}
         sx={{
           top: 0,
@@ -94,7 +91,7 @@ export default function Navbar() {
           borderColor: "divider",
           backdropFilter: "blur(8px)",
           WebkitBackdropFilter: "blur(8px)",
-          backgroundColor: alpha(theme.palette.background.default, 0.82),
+          backgroundColor: "color-mix(in srgb, var(--background) 82%, transparent)",
         }}
       >
         <Toolbar
@@ -184,11 +181,12 @@ export default function Navbar() {
                     transition:
                       "background-color 150ms ease, color 150ms ease, border-color 150ms ease",
                     "&:hover, &:focus-visible": {
-                      color: theme.palette.mode === "dark" ? "primary.light" : "primary.dark",
-                      bgcolor: alpha(
-                        theme.palette.primary.main,
-                        theme.palette.mode === "dark" ? 0.2 : 0.16,
-                      ),
+                      color: "primary.dark",
+                      bgcolor: "color-mix(in srgb, var(--primary) 16%, transparent)",
+                      "html[data-theme='dark'] &": {
+                        color: "primary.light",
+                        bgcolor: "color-mix(in srgb, var(--primary) 20%, transparent)",
+                      },
                       borderColor: "primary.main",
                     },
                   }}
@@ -307,7 +305,7 @@ export default function Navbar() {
                       borderRadius: 2,
                       py: 1.25,
                       "&:hover": {
-                        bgcolor: alpha(theme.palette.primary.main, 0.08),
+                        bgcolor: "color-mix(in srgb, var(--primary) 8%, transparent)",
                       },
                     }}
                   >
@@ -320,7 +318,7 @@ export default function Navbar() {
                           alignItems: "center",
                           justifyContent: "center",
                           borderRadius: 1.5,
-                          bgcolor: alpha(theme.palette.primary.main, 0.09),
+                          bgcolor: "color-mix(in srgb, var(--primary) 9%, transparent)",
                           color: "primary.main",
                           flexShrink: 0,
                         }}
