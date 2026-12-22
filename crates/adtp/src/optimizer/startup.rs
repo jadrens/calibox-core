@@ -334,10 +334,11 @@ impl UtilityOptimizer {
             self.y = 0.0;
             return self.decision();
         }
-        let recent_overpush = self.x > 1.15
-            || self.prev_rtt_x > 1.15
-            || self.probing_bw
-            || self.prev_rtt_was_cold_start;
+        let recent_overpush = !self.last_app_limited
+            && (self.x > 1.15
+                || self.prev_rtt_x > 1.15
+                || self.probing_bw
+                || self.prev_rtt_was_cold_start);
         // On a confirmed shallow policer with clean baseline, sub-RTT tail-drops are overload
         // drops when operating near/above W_max, not wireless random loss: do not inflate FEC.
         if self.p_base < 0.015
