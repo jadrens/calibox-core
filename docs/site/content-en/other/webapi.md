@@ -16,11 +16,11 @@ api:
 
 WebAPI is a Clash-compatible controller over HTTP and WebSocket. It is implemented in `calibox-webapi` with `axum`.
 
-**`enable`**: `bool`
+**`enable`**: `boolean`
 
 Whether to enable the HTTP/WS controller. Default value is `false`.
 
-**`listen`**: `SocketAddr`
+**`listen`**: `IP:port`
 
 The address the controller listens on. Default value is `127.0.0.1:19090`. A non-loopback address requires a non-empty `secret`.
 
@@ -32,7 +32,7 @@ The Bearer token for the controller. WS also accepts it as `?token=`. Required w
 
 The directory of a static dashboard, served at `/ui/` without authentication. Optional.
 
-**`redact-logs`**: `bool`
+**`redact-logs`**: `boolean`
 
 Whether to redact credentials and private keys from log streams. Default value is `true`.
 

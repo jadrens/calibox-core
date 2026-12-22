@@ -15,18 +15,18 @@ stats:
 
 Switches for traffic accounting. A disabled counter adds no overhead to forwarding.
 
-**`persist`**: `bool`
+**`persist`**: `boolean`
 
 Whether to save cumulative totals to `<data-dir>/stat.db`. Default value is `false`.
 
-**`users`**: `bool`
+**`users`**: `boolean`
 
 Whether to count traffic per user. The default is `api.enable && authenticated users exist`. `traffic-limit` is enforced regardless of this option.
 
-**`connections`**: `bool`
+**`connections`**: `boolean`
 
 Whether to count traffic per active connection, inbound, outbound and domain. The default is the value of `api.enable`.
 
-**`apps`**: `bool`
+**`apps`**: `boolean`
 
 Whether to count traffic per application, UID and process. The default is the value of `api.enable`.

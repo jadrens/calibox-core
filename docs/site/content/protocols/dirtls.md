@@ -67,6 +67,6 @@ DirTLS 与标准 Xray-core 的 REALITY、Vision、XHTTP、PQ 加密和 XUDP 互�
 - 固定速率 Brutal（`cb_brutal`）支持丢包补偿，可与内核 `tcp-brutal` 互为回退．
 - `bbr-overrides` 逐连接覆盖参数．参数经 `CBCC_OPT` 扩展结构写入每个套接字的 `BPF_MAP_TYPE_SK_STORAGE`（`cbcc_tune`），并在初始化时固化为快照．覆盖不会修改共享档位表，也不受后续 `ctl.py set` 影响．
 
-完整字段与 20 项覆盖参数见 [TcpCongestionObject](/docs/config/inbounds/#tcpcongestionobject) 与 `tools/tcp-cc/README.md`．
+完整字段与 20 项覆盖参数见 [`tcp-congestion`](/docs/config/inbounds/vless/#transport-config-tcp-congestion) 与 `tools/tcp-cc/README.md`．
 
 完整 YAML 参数见 [配置概览](/docs/config/overview/) 与 [inbounds](/docs/config/inbounds/) / [outbounds](/docs/config/outbounds/)．

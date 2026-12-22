@@ -41,15 +41,15 @@ dns:
 
 The built-in Fake-IP DNS server. It listens on TCP and UDP at the same address. The two share a limit of 128 TCP sessions and 256 concurrent queries.
 
-**`enable`**: `bool`
+**`enable`**: `boolean`
 
 Whether to enable the built-in DNS listener and Fake-IP allocation. Default value is `true`.
 
-**`listen`**: `SocketAddr`
+**`listen`**: `IP:port`
 
 The TCP and UDP address to listen on. Default value is `127.0.0.1:1053`. It must not conflict with an inbound or the API.
 
-**`enable-ipv6`**: `bool`
+**`enable-ipv6`**: `boolean`
 
 Whether to enable IPv6. Default value is `true`. When set to `false`, `ipv6-range` is cleared, `prefer: default` is used, and AAAA queries receive an empty `NOERROR` answer.
 
@@ -61,47 +61,47 @@ The DNS mode. The only available value is `fake-ip`.
 
 The preferred address family, which affects how `DIRECT` sorts addresses. Available values: `default`, `ipv4`, `ipv6`. Default value is `default`.
 
-**`enable-dns-hijack`**: `bool`
+**`enable-dns-hijack`**: `boolean`
 
 Whether to transparently hijack TCP and UDP traffic to port 53 that enters the core. Default value is `false`.
 
 **`interface-name`**: `string`
 
-The interface that all upstream DNS sockets bind to, including those of `core-ns`. The name must be `1..=15` bytes long. Optional.
+The interface that all upstream DNS sockets bind to, including those of `core-ns`. The name must be `1–15` bytes long. Optional.
 
-**`fake-ip-filter`**: `[string]`
+**`fake-ip-filter`**: `list of strings`
 
 Domains that resolve to real IPs instead of Fake-IPs. Default value is `[]`. Supports exact names, `*.` for a single label and `+.` for a suffix. IP addresses are not accepted.
 
-**`core-ns`**: `[string]`
+**`core-ns`**: `list of strings`
 
 Bootstrap DNS servers used to resolve the hostnames of other upstreams. Default value is `[]`. Only plain `IP[:port]` and `system` are accepted. Results are cached for `300s`.
 
-**`ns`**: `[string]`
+**`ns`**: `list of strings`
 
 Upstreams for `DIRECT` and for domains in `fake-ip-filter`. Default value is `[]`. If empty, the system resolver is used.
 
-**`proxy-ns`**: `[string]`
+**`proxy-ns`**: `list of strings`
 
 Upstreams that resolve the `server` hostname of HY2, VLESS and ADTP nodes that are dialed directly. Default value is `[]`. This option works regardless of `dns.enable`.
 
-**`update-ns`**: `[string]`
+**`update-ns`**: `list of strings`
 
 Upstreams for `config.updates`. Default value is `[]`. If empty, `ns` is used, then `core-ns`, then the system resolver.
 
-**`fake-ip`**: [FakeIpObject](#fakeipobject)
+**`fake-ip`**: [`object`](#dns-fake-ip)
 
 The Fake-IP address pools.
 
-**`cache`**: [CacheObject](#cacheobject)
+**`cache`**: [`object`](#dns-cache)
 
 The cache and persistence of Fake-IP leases.
 
-**`hosts`**: [HostsObject](#hostsobject)
+**`hosts`**: [`object`](#dns-hosts)
 
 The static hosts table.
 
-### FakeIpObject
+### `dns.fake-ip`
 
 ```yaml
 dns:
@@ -113,11 +113,11 @@ dns:
 
 The first 2 addresses and the last address of each CIDR are reserved. The longest allowed prefix is `/30` for IPv4 and `/126` for IPv6.
 
-**`ipv4-range`**: `[string]`
+**`ipv4-range`**: `list of strings`
 
 The IPv4 CIDRs of the pool. Default value is `['198.18.0.0/15']`. CIDRs must not overlap. An empty list disables IPv4 Fake-IP.
 
-**`ipv6-range`**: `[string]`
+**`ipv6-range`**: `list of strings`
 
 The IPv6 CIDRs of the pool. Default value is `['2001:2::/64']`. CIDRs must not overlap, and IPv4-mapped ranges are not allowed.
 
@@ -125,7 +125,7 @@ The IPv6 CIDRs of the pool. Default value is `['2001:2::/64']`. CIDRs must not o
 
 The order in which addresses are allocated. Available values: `random`, `sequential`. Default value is `random`.
 
-### CacheObject
+### `dns.cache`
 
 ```yaml
 dns:
@@ -145,23 +145,23 @@ A domain can hold 1 IPv4 and 1 IPv6 address. Both count as one entry in `capacit
 
 The eviction policy when the cache is full. Available values: `reject`, `fifo`, `lru`, `lfu`. Default value is `reject`.
 
-**`ttl`**: `u32`
+**`ttl`**: `integer`
 
 The TTL of DNS answers, in seconds. Default value is `60`. Must be `> 0`.
 
-**`retention`**: `u32`
+**`retention`**: `integer`
 
 How long a lease is kept, in seconds. Default value is `86400`. Must be `>= cache.ttl`.
 
-**`enable-sliding`**: `bool`
+**`enable-sliding`**: `boolean`
 
 Whether a reverse lookup hit extends `retention`. Default value is `true`.
 
-**`capacity`**: `u32`
+**`capacity`**: `integer`
 
 The maximum number of active domain leases. Default value is `65536`. Must be `> 0`.
 
-**`restart-ttl`**: `u32`
+**`restart-ttl`**: `integer`
 
 How long a saved snapshot can be recovered after an in-process restart, in seconds. Default value is `60`.
 
@@ -169,7 +169,7 @@ How long a saved snapshot can be recovered after an in-process restart, in secon
 
 The path of the SQLite file, which uses WAL mode. Relative paths are resolved from the directory of the YAML file. Optional.
 
-### HostsObject
+### `dns.hosts`
 
 ```yaml
 dns:
@@ -182,19 +182,19 @@ dns:
       dual.example.org: ['198.51.100.10', '2001:db8::10']
 ```
 
-**`enable`**: `bool`
+**`enable`**: `boolean`
 
 Whether to enable the hosts table. Default value is `false`. When enabled, it takes precedence over Fake-IP.
 
-**`enable-system`**: `bool`
+**`enable-system`**: `boolean`
 
 Whether to load `/etc/hosts` at startup. On Android the file is `/system/etc/hosts`. Default value is `false`.
 
-**`enable-config`**: `bool`
+**`enable-config`**: `boolean`
 
 Whether to use `entries`. Default value is `true`. They override system hosts with the same name.
 
-**`entries`**: `map<string, string | [string]>`
+**`entries`**: `object`
 
 Static mappings from names to IPs. Default value is `{}`. The IPs must not fall in an active Fake-IP pool.
 

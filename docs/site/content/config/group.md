@@ -20,8 +20,6 @@ groups:
 
 定义策略组和前置拨号组．`mode: global` 使用名为 `GLOBAL` 的组．
 
-## GroupObject
-
 **`name`**: `string`
 
 组名．必填，全局唯一．`dialer` 组不能命名为 `GLOBAL`．
@@ -33,11 +31,11 @@ groups:
 - `select`：选择组，默认选中第一项．可以嵌套其他组，加载时会检查是否成环．切换结果写入 `<data-dir>/select.db`．
 - `dialer`：前置拨号组，不能嵌套其他组．
 
-**`proxies`**: `[string]`
+**`proxies`**: `字符串列表`
 
 候选出站或子组的列表．必填，不能为空．
 
-**`enable-hidden`**: `bool`
+**`enable-hidden`**: `boolean`
 
 是否隐藏该组．默认为 `true`，仅 `dialer` 组支持．设为 `false` 时，该组会出现在 `/proxies` 中，选择结果写入 `select.db`．
 
@@ -65,7 +63,7 @@ outbounds:
 
 前置跳，可以是出站名、`dialer` 组名或 `DIRECT`．可选，不能为 `null`．加载时会展开全部成员并检查是否成环，链路长度最大为 `16`．
 
-**`allowed-dialer-group`**: `[string]`
+**`allowed-dialer-group`**: `字符串列表`
 
 允许 `PUT /dialers/{name}` 切换到的 `dialer` 组白名单．可选，不能为 `null`．省略时允许全部 `dialer` 组，设为 `[]` 时禁止覆盖．
 

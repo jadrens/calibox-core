@@ -87,195 +87,195 @@ The implementation of the Hysteria 2 Salamander XOR. Available values: `auto`, `
 
 The implementation of the ADTP GF(2⁸) FEC codec. Available values: `auto`, `scalar`, `simd`. Default value is `auto`.
 
-**`relay-buffer-kb`**: `usize`
+**`relay-buffer-kb`**: `integer`
 
-The size of the relay copy buffer, in KiB. The valid range is `4..=1024`. The default is `16`, `32`, `64` or `128`, depending on `profile`.
+The size of the relay copy buffer, in KiB. The valid range is `4–1024`. The default is `16`, `32`, `64` or `128`, depending on `profile`.
 
-**`splice-pipe-kb`**: `usize`
+**`splice-pipe-kb`**: `integer`
 
-The size of the pipe used by Linux `splice(2)`, in KiB. The valid range is `16..=1024`. The default is `64`, `128` or `256`, depending on `profile`.
+The size of the pipe used by Linux `splice(2)`, in KiB. The valid range is `16–1024`. The default is `64`, `128` or `256`, depending on `profile`.
 
-**`tun-tcp-buffer-kb`**: `usize`
+**`tun-tcp-buffer-kb`**: `integer`
 
-The size of each buffer of a `smoltcp` TCP connection, in KiB. The valid range is `8..=256`. The default is `16`, `32`, `64` or `128`, depending on `profile`.
+The size of each buffer of a `smoltcp` TCP connection, in KiB. The valid range is `8–256`. The default is `16`, `32`, `64` or `128`, depending on `profile`.
 
-**`dir24-8-min-ranges`**: `usize`
+**`dir24-8-min-ranges`**: `integer`
 
-The minimum number of IPv4 CIDR ranges needed to build the 2 MiB `dir24-8` table. Smaller sets use binary search. Default value is `64`. The valid range is `1..=65536`.
+The minimum number of IPv4 CIDR ranges needed to build the 2 MiB `dir24-8` table. Smaller sets use binary search. Default value is `64`. The valid range is `1–65536`.
 
-**`huge-pages`**: `bool`
+**`huge-pages`**: `boolean`
 
 Whether to apply the Linux `MADV_HUGEPAGE` hint to large lookup tables such as `dir24-8`. The default depends on `profile`.
 
-**`route-cache-size`**: `usize`
+**`route-cache-size`**: `integer`
 
-The maximum number of entries in the route decision cache. The valid range is `0..=65536`. `0` disables the cache. The default depends on `profile`, and is `0` on the server profiles.
+The maximum number of entries in the route decision cache. The valid range is `0–65536`. `0` disables the cache. The default depends on `profile`, and is `0` on the server profiles.
 
-**`route-cache-ttl-secs`**: `u64`
+**`route-cache-ttl-secs`**: `integer`
 
-The TTL of entries in the route decision cache, in seconds. Default value is `300`. The valid range is `5..=3600`.
+The TTL of entries in the route decision cache, in seconds. Default value is `300`. The valid range is `5–3600`.
 
-**`dns-answer-cache-size`**: `usize`
+**`dns-answer-cache-size`**: `integer`
 
-The maximum number of entries in the cache of upstream DNS answers. The valid range is `0..=65536`. `0` disables the cache. The default depends on `profile`.
+The maximum number of entries in the cache of upstream DNS answers. The valid range is `0–65536`. `0` disables the cache. The default depends on `profile`.
 
-**`dns-message-cache-size`**: `usize`
+**`dns-message-cache-size`**: `integer`
 
-The maximum number of entries in the cache of complete DNS response messages. The valid range is `0..=65536`. `0` disables the cache. The default depends on `profile`.
+The maximum number of entries in the cache of complete DNS response messages. The valid range is `0–65536`. `0` disables the cache. The default depends on `profile`.
 
-**`stats-batch-kb`**: `usize`
+**`stats-batch-kb`**: `integer`
 
-The amount of traffic a connection accumulates before it updates the global traffic counters, in KiB. The valid range is `4..=1024`. The default depends on `profile`.
+The amount of traffic a connection accumulates before it updates the global traffic counters, in KiB. The valid range is `4–1024`. The default depends on `profile`.
 
-**`stats-batch-ops`**: `u16`
+**`stats-batch-ops`**: `integer`
 
-The number of reads and writes a connection accumulates before it updates the global traffic counters. The valid range is `1..=512`. The default depends on `profile`.
+The number of reads and writes a connection accumulates before it updates the global traffic counters. The valid range is `1–512`. The default depends on `profile`.
 
-**`stats-max-buckets`**: `usize`
+**`stats-max-buckets`**: `integer`
 
-The maximum number of statistics buckets for domains, apps and connections. The valid range is `64..=65536`. The default depends on `profile`.
+The maximum number of statistics buckets for domains, apps and connections. The valid range is `64–65536`. The default depends on `profile`.
 
-**`allocator-arenas`**: `usize`
+**`allocator-arenas`**: `integer`
 
-A hint for the number of memory allocator arenas. The valid range is `0..=128`. `0` uses the default of the allocator. The default depends on `profile`.
+A hint for the number of memory allocator arenas. The valid range is `0–128`. `0` uses the default of the allocator. The default depends on `profile`.
 
-**`allocator-trim`**: `bool`
+**`allocator-trim`**: `boolean`
 
 Whether to return unused heap memory periodically, for example with `malloc_trim`, to keep RSS low. The default depends on `profile`.
 
-**`sqlite-cache-kb`**: `usize`
+**`sqlite-cache-kb`**: `integer`
 
-The maximum page cache of the runtime SQLite databases, in KiB. This includes `stat.db`, `select.db` and the Fake-IP store. The valid range is `64..=16384`. The default depends on `profile`.
+The maximum page cache of the runtime SQLite databases, in KiB. This includes `stat.db`, `select.db` and the Fake-IP store. The valid range is `64–16384`. The default depends on `profile`.
 
-**`dynamic-scaling`**: `bool`
+**`dynamic-scaling`**: `boolean`
 
 Whether the route and DNS caches grow and shrink with load, within their `min..max` bounds. The default is `true` for the `dynamic` profile and `false` for the others.
 
-**`dynamic-shrink-idle-secs`**: `u64`
+**`dynamic-shrink-idle-secs`**: `integer`
 
-How long a dynamic cache must be idle before it starts to shrink towards its minimum capacity, in seconds. Default value is `120`. The valid range is `15..=3600`.
+How long a dynamic cache must be idle before it starts to shrink towards its minimum capacity, in seconds. Default value is `120`. The valid range is `15–3600`.
 
-**`dynamic-tick-secs`**: `u64`
+**`dynamic-tick-secs`**: `integer`
 
-How often the background task checks whether dynamic caches should shrink, in seconds. Default value is `30`. The valid range is `5..=600`.
+How often the background task checks whether dynamic caches should shrink, in seconds. Default value is `30`. The valid range is `5–600`.
 
 ### Tokio Runtime & Scheduler
 
 The following 5 fields are applied at process startup, before the Tokio runtime is created. Changing them requires a restart. Hot reload does not apply them.
 
-**`worker-threads`**: `usize`
+**`worker-threads`**: `integer`
 
-The number of worker threads of the Tokio multi-thread runtime. The valid range is `0..=256`. `0` selects the number from the CPU cores. The default is `2` on `low-mem`, `low-compute` and `client-lite`, and `0` on the other profiles.
+The number of worker threads of the Tokio multi-thread runtime. The valid range is `0–256`. `0` selects the number from the CPU cores. The default is `2` on `low-mem`, `low-compute` and `client-lite`, and `0` on the other profiles.
 
-**`max-blocking-threads`**: `usize`
+**`max-blocking-threads`**: `integer`
 
-The maximum number of threads in the Tokio blocking pool. The valid range is `1..=512`. The default depends on `profile`.
+The maximum number of threads in the Tokio blocking pool. The valid range is `1–512`. The default depends on `profile`.
 
-**`thread-stack-kb`**: `usize`
+**`thread-stack-kb`**: `integer`
 
-The stack size of each Tokio worker thread, in KiB. The valid range is `256..=16384`. The default depends on `profile`.
+The stack size of each Tokio worker thread, in KiB. The valid range is `256–16384`. The default depends on `profile`.
 
-**`tokio-event-interval`**: `u32`
+**`tokio-event-interval`**: `integer`
 
-The number of task ticks between polls of the I/O and timer drivers. The valid range is `1..=1024`. The default depends on `profile`.
+The number of task ticks between polls of the I/O and timer drivers. The valid range is `1–1024`. The default depends on `profile`.
 
-**`tokio-global-queue-interval`**: `u32`
+**`tokio-global-queue-interval`**: `integer`
 
-The number of task ticks between checks of the global run queue. The valid range is `1..=1024`. The default depends on `profile`.
+The number of task ticks between checks of the global run queue. The valid range is `1–1024`. The default depends on `profile`.
 
 ### Kernel Socket & Zero-Copy Datapath
 
-**`tcp-splice`**: `bool`
+**`tcp-splice`**: `boolean`
 
 Whether to forward TCP to TCP with Linux `splice(2)`, which avoids copying data to userspace. Default value is `true` on all profiles. When set to `false`, data is copied in userspace.
 
-**`tcp-nodelay`**: `bool`
+**`tcp-nodelay`**: `boolean`
 
 Whether to set `TCP_NODELAY` on inbound and outbound TCP sockets. Default value is `true` on all profiles.
 
-**`tcp-listen-backlog`**: `u32`
+**`tcp-listen-backlog`**: `integer`
 
-The `listen(2)` backlog of TCP listeners. The valid range is `16..=65535`. The default depends on `profile`.
+The `listen(2)` backlog of TCP listeners. The valid range is `16–65535`. The default depends on `profile`.
 
-**`tcp-keepalive-secs`**: `u32`
+**`tcp-keepalive-secs`**: `integer`
 
-The idle time before TCP keepalive probes are sent, in seconds. The valid range is `0..=7200`. `0` disables keepalive. The default depends on `profile`.
+The idle time before TCP keepalive probes are sent, in seconds. The valid range is `0–7200`. `0` disables keepalive. The default depends on `profile`.
 
-**`tcp-recv-buffer-kb`**: `usize`
+**`tcp-recv-buffer-kb`**: `integer`
 
-Overrides `SO_RCVBUF` of TCP sockets, in KiB. Accepts `0` or `4..=16384`. Default value is `0` on all profiles, which leaves the size to kernel autotuning.
+Overrides `SO_RCVBUF` of TCP sockets, in KiB. Accepts `0` or `4–16384`. Default value is `0` on all profiles, which leaves the size to kernel autotuning.
 
-**`tcp-send-buffer-kb`**: `usize`
+**`tcp-send-buffer-kb`**: `integer`
 
-Overrides `SO_SNDBUF` of TCP sockets, in KiB. Accepts `0` or `4..=16384`. Default value is `0` on all profiles, which leaves the size to kernel autotuning.
+Overrides `SO_SNDBUF` of TCP sockets, in KiB. Accepts `0` or `4–16384`. Default value is `0` on all profiles, which leaves the size to kernel autotuning.
 
-**`udp-recv-buffer-kb`**: `usize`
+**`udp-recv-buffer-kb`**: `integer`
 
-Overrides `SO_RCVBUF` of UDP sockets, in KiB. Accepts `0` or `16..=32768`. `0` uses the kernel default. The default depends on `profile`.
+Overrides `SO_RCVBUF` of UDP sockets, in KiB. Accepts `0` or `16–32768`. `0` uses the kernel default. The default depends on `profile`.
 
-**`udp-send-buffer-kb`**: `usize`
+**`udp-send-buffer-kb`**: `integer`
 
-Overrides `SO_SNDBUF` of UDP sockets, in KiB. Accepts `0` or `16..=32768`. `0` uses the kernel default. The default depends on `profile`.
+Overrides `SO_SNDBUF` of UDP sockets, in KiB. Accepts `0` or `16–32768`. `0` uses the kernel default. The default depends on `profile`.
 
 ### UDP Sessions & FullCone NAT
 
-**`udp-session-idle-secs`**: `u64`
+**`udp-session-idle-secs`**: `integer`
 
-How long a UDP session can be idle before it is closed, in seconds. The valid range is `5..=3600`. The default depends on `profile`.
+How long a UDP session can be idle before it is closed, in seconds. The valid range is `5–3600`. The default depends on `profile`.
 
-**`udp-channel-capacity`**: `usize`
+**`udp-channel-capacity`**: `integer`
 
-The capacity of the packet channel of each UDP session. The valid range is `8..=4096`. The default depends on `profile`.
+The capacity of the packet channel of each UDP session. The valid range is `8–4096`. The default depends on `profile`.
 
-**`fullcone-max-bindings`**: `usize`
+**`fullcone-max-bindings`**: `integer`
 
-The maximum number of cached FullCone NAT port bindings. The valid range is `0..=65536`. With `0`, bindings are released immediately and not cached. The default depends on `profile`.
+The maximum number of cached FullCone NAT port bindings. The valid range is `0–65536`. With `0`, bindings are released immediately and not cached. The default depends on `profile`.
 
 ### Concurrency & Warm ICMP Mux Pool
 
-**`dns-max-concurrent`**: `usize`
+**`dns-max-concurrent`**: `integer`
 
-The maximum number of concurrent DNS queries. The valid range is `16..=65536`. The default depends on `profile`.
+The maximum number of concurrent DNS queries. The valid range is `16–65536`. The default depends on `profile`.
 
-**`probe-concurrency`**: `usize`
+**`probe-concurrency`**: `integer`
 
-The maximum number of concurrent health and latency probes for outbounds. The valid range is `1..=256`. The default depends on `profile`.
+The maximum number of concurrent health and latency probes for outbounds. The valid range is `1–256`. The default depends on `profile`.
 
-**`tun-icmp-concurrency`**: `usize`
+**`tun-icmp-concurrency`**: `integer`
 
-The maximum number of concurrent ICMP echo tasks in TUN. The valid range is `4..=4096`. The default depends on `profile`.
+The maximum number of concurrent ICMP echo tasks in TUN. The valid range is `4–4096`. The default depends on `profile`.
 
-**`icmp-mux-pool-size`**: `usize`
+**`icmp-mux-pool-size`**: `integer`
 
-The maximum number of warm ICMP mux tunnels cached for each outbound. The valid range is `0..=128`. `0` disables the pool. The default depends on `profile`.
+The maximum number of warm ICMP mux tunnels cached for each outbound. The valid range is `0–128`. `0` disables the pool. The default depends on `profile`.
 
-**`icmp-mux-idle-secs`**: `u64`
+**`icmp-mux-idle-secs`**: `integer`
 
-How long a cached warm ICMP mux tunnel can be idle, in seconds. The valid range is `5..=600`. The default depends on `profile`.
+How long a cached warm ICMP mux tunnel can be idle, in seconds. The valid range is `5–600`. The default depends on `profile`.
 
 ### ADTP Global Transport Defaults
 
 These fields are the defaults for ADTP inbounds and outbounds. A field set in `transport.config.perf` of a node takes precedence.
 
-**`adtp-conn-window-kb`**: `usize`
+**`adtp-conn-window-kb`**: `integer`
 
-The receive flow control window of a connection, in KiB. The valid range is `64..=65536`. The default depends on `profile`.
+The receive flow control window of a connection, in KiB. The valid range is `64–65536`. The default depends on `profile`.
 
-**`adtp-stream-window-kb`**: `usize`
+**`adtp-stream-window-kb`**: `integer`
 
-The receive flow control window of a stream, in KiB. The valid range is `16..=65536`, and the value must be `<= adtp-conn-window-kb`. The default depends on `profile`.
+The receive flow control window of a stream, in KiB. The valid range is `16–65536`, and the value must be `<= adtp-conn-window-kb`. The default depends on `profile`.
 
-**`adtp-fec-max-window`**: `u8`
+**`adtp-fec-max-window`**: `integer`
 
-The maximum window of FEC data shards. The valid range is `1..=64`. The default depends on `profile`.
+The maximum window of FEC data shards. The valid range is `1–64`. The default depends on `profile`.
 
-**`adtp-replay-window`**: `usize`
+**`adtp-replay-window`**: `integer`
 
-The size of the anti-replay sliding window, in packets. The valid range is `64..=65536`. The default depends on `profile`.
+The size of the anti-replay sliding window, in packets. The valid range is `64–65536`. The default depends on `profile`.
 
-**`adtp-slab-pool-kb`**: `usize`
+**`adtp-slab-pool-kb`**: `integer`
 
-The memory budget of the ADTP slab buffer pool, in KiB. The valid range is `0..=65536`. `0` disables the pool. The default depends on `profile`.
+The memory budget of the ADTP slab buffer pool, in KiB. The valid range is `0–65536`. `0` disables the pool. The default depends on `profile`.
 
 ## Profiles
 

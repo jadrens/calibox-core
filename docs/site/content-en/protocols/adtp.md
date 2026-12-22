@@ -58,7 +58,7 @@ Fake-TCP data packets always use `Data Offset = 5`, a 20B header without the TCP
 **Unprivileged fallback** is configured on each side:
 
 - When `transport.config.allow-udp-fallback: true` is set, the server also accepts and answers raw `adtp-udp` packets on the same port. Default value is `false`.
-- Unprivileged clients choose `error`, `fallback-udp`, `fallback-tcp`, or `disable` in [`config.on-unprivileged`](/docs/config/config/#onunprivilegedobject). A port formula is optional.
+- Unprivileged clients choose `error`, `fallback-udp`, `fallback-tcp`, or `disable` in [`config.on-unprivileged`](/docs/config/config/#config-on-unprivileged). A port formula is optional.
 
 ### Startup Presets, Warm Start & Per-Sender Overrides
 
@@ -69,8 +69,66 @@ The startup policy applies only to the local sender and is not negotiated on the
 - `congestion.ml-startup` defaults to `false`. When enabled, `ml-startup` requires `auto`/`bbr3`.
 - `startup-overrides` accepts 22 keys: 5 common, 8 FEC-only, and 9 retransmit-only. Omitted keys keep the value of the selected `startup` preset. Overrides require `auto`/`bbr3` and `ml-startup: false`.
 
-See [inbounds / ADTP](/docs/config/inbounds/#adtp) for all keys and bounds.
+See [Configuration](#configuration) for all keys and bounds.
 
-`fec.recovery` selects how redundancy is decided. The default, `analytic`, relies on retransmission while the sender is backlogged and adds FEC otherwise. See [`fec`](/docs/config/inbounds/#adtp) for the available values.
+`fec.recovery` selects how redundancy is decided. The default, `analytic`, relies on retransmission while the sender is backlogged and adds FEC otherwise. See [`fec`](#server-configuration) for the available values.
 
 See [Overview](/docs/config/overview/) for the full YAML configuration.
+
+## Configuration
+
+ADTP is not an inbound or outbound type. It is a `transport` for `ss`, `ss2022` and `vless`, configured in `transport.config`.
+
+### Server configuration
+
+```yaml
+inbounds:
+  - name: vless-adtp
+    type: vless
+    listen: '0.0.0.0:8443'
+    users:
+      - uuid: '<UUID>'
+    transport:
+      type: adtp-ftcp-mimic
+      config:
+        cipher: none
+        mode: fec
+        dial: 0
+        startup: normal
+```
+
+**`transport.type`**: `string`
+
+The carrier used by ADTP. Available values:
+
+- `adtp-udp`: plain UDP. No privileges are required.
+- `adtp-ftcp-mimic`: Fake-TCP with eBPF TCX/XDP. Requires `CAP_BPF`, `CAP_NET_ADMIN` and Linux 5.10+.
+- `adtp-ftcp-tun`: Fake-TCP with a userspace TUN and `nf_tables` NAT. Requires `CAP_NET_ADMIN`.
+
+<!-- quote: adtp-common -->
+
+<!-- quote: adtp-server -->
+
+### Client configuration
+
+```yaml
+outbounds:
+  - name: vless-adtp
+    type: vless
+    server: relay.example.org
+    port: 8443
+    uuid: '<UUID>'
+    transport:
+      type: adtp-ftcp-mimic
+      config:
+        cipher: none
+        mode: fec
+        dial: 0
+        startup: normal
+```
+
+ADTP outbounds do not support `dialer-proxy`.
+
+<!-- quote: adtp-common -->
+
+<!-- quote: adtp-client -->
