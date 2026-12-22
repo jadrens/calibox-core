@@ -41,6 +41,9 @@ use model::{MAX_CWND_BYTES, ULTRA_LOW_RTT_US, dial_redundancy_cap};
 use spsa::SpsaState;
 use startup::ResumeTrain;
 
+/// Longest interval the engine accumulates before calling `on_observation`.
+pub(crate) const OBS_WINDOW_MAX_US: f64 = 120_000.0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum OptPhase {
     ColdStart,
@@ -179,6 +182,9 @@ pub struct UtilityOptimizer {
     pub(super) spsa_grad_y_ema: f64,
     pub(super) spsa_rng: u64,
     pub(super) interval_app_limited: bool,
+    /// The last closed interval was purely application-limited, so the nominal `x` was never
+    /// on the wire and loss cannot be blamed on it.
+    pub(super) last_app_limited: bool,
     pub(super) clean_pkts: u64,
 }
 
@@ -288,6 +294,7 @@ impl UtilityOptimizer {
             spsa_grad_y_ema: 0.0,
             spsa_rng: 0x9E37_79B9_7F4A_7C15,
             interval_app_limited: false,
+            last_app_limited: false,
             clean_pkts: 0,
         }
     }
@@ -447,6 +454,7 @@ impl UtilityOptimizer {
         let v2 = self.recovery != RecoveryPolicy::Legacy;
         let raw_app_lim = v2 && self.interval_app_limited;
         self.interval_app_limited = false;
+        self.last_app_limited = raw_app_lim;
         self.record_rtt_sample(obs.rtt_us);
 
         // Update delay observables (prefer receiver-measured d_avg/d_p95 when non-zero)
@@ -667,8 +675,11 @@ impl UtilityOptimizer {
         } else {
             0.0
         };
+        // An application-limited sender did not put `x > 1` on the wire: judging its losses as
+        // overshoot would misread random loss as a policer cliff and hold FEC off for 6 RTTs.
         let cur_x = self.x;
-        let wire_load = cur_x * (1.0 + self.y);
+        let pushed_x = if raw_app_lim { cur_x.min(1.0) } else { cur_x };
+        let wire_load = pushed_x * (1.0 + self.y);
         let prev_overpushed = self.prev_rtt_x > 1.12;
         let eff_wire_load = if prev_overpushed {
             wire_load.max(self.prev_rtt_wire_load)
@@ -676,7 +687,7 @@ impl UtilityOptimizer {
             wire_load
         };
         let was_cold_start_prev = self.prev_rtt_was_cold_start;
-        self.prev_rtt_x = cur_x;
+        self.prev_rtt_x = pushed_x;
         self.prev_rtt_wire_load = wire_load;
         self.prev_rtt_was_cold_start = self.phase == OptPhase::ColdStart;
 
@@ -702,7 +713,7 @@ impl UtilityOptimizer {
                     && (((!rate_growing || prev_overpushed)
                         && eff_wire_load > 1.10
                         && instant_loss > 0.06)
-                        || (bw_collapsed && instant_loss > 0.10)
+                        || (bw_collapsed && !raw_app_lim && instant_loss > 0.10)
                         || (self.w_max_ratio.is_some()
                             && eff_wire_load > 1.02
                             && instant_loss > 0.04))));
@@ -717,7 +728,10 @@ impl UtilityOptimizer {
 
         if obs.phys_lost == 0 && obs.rank_deficit == 0 {
             self.clean_rtts = self.clean_rtts.saturating_add(1);
-            if v2 {
+            if raw_app_lim {
+                // Sparse traffic: a few clean packets say little about the path, so forget
+                // slowly. A backlogged sender must forget fast, or the losses of its own queue
+                // overflow linger as "random loss" and keep it pushing into the full queue.
                 self.clean_pkts = self.clean_pkts.saturating_add(total_pkts);
                 let w = (total_pkts as f64 / (total_pkts as f64 + 40.0)).clamp(0.05, 0.85);
                 self.p_fast *= 1.0 - 0.60 * w;
@@ -971,7 +985,7 @@ impl UtilityOptimizer {
 
             let resume_plateau = self.resume_pacing_limit.is_some()
                 && (instant_loss > 0.0 || !unqueued || (self.rtt_count >= 3 && !rate_growing));
-            let base_rounds = self
+            let max_rounds = self
                 .overrides
                 .fec_max_rounds
                 .unwrap_or(if self.startup == Startup::Conservative {
@@ -979,21 +993,11 @@ impl UtilityOptimizer {
                 } else {
                     10
                 });
-            let cs_rtt_cap = if self.overrides.fec_max_rounds.is_none()
-                && v2
-                && rate_grew
-                && standing_q_us < 2_000.0
-                && instant_loss < 0.05
-            {
-                (f64::from(base_rounds) * (self.d0_us / 120_000.0).ceil().clamp(1.0, 3.0)) as u64
-            } else {
-                u64::from(base_rounds)
-            };
             if resume_plateau
                 || queue_exit
                 || loss_exit
                 || (!is_app_lim
-                    && (self.cold_start_plateau >= plateau_limit || self.rtt_count >= cs_rtt_cap))
+                    && (self.cold_start_plateau >= plateau_limit || self.rtt_count >= u64::from(max_rounds)))
             {
                 if loss_exit && rate_sample > 1000.0 {
                     self.clamp_bw_window(rate_sample.max(prev_bw * 0.94));
@@ -1079,12 +1083,18 @@ impl UtilityOptimizer {
             && cur_x < 0.95
         {
             self.drain_rtts = self.drain_rtts.saturating_add(1);
-            self.drain_budget_us += (1.0 - cur_x) * self.d0_us;
+            // Observation windows are capped at 120 ms, so on long paths one window is only a
+            // fraction of an RTT: count real time, or the test ends before our own queue could
+            // have responded to the backoff.
+            let window_us = standing_rtt_us.min(OBS_WINDOW_MAX_US);
+            self.drain_budget_us += (1.0 - cur_x) * window_us.min(self.d0_us);
+            let drained_rtts =
+                f64::from(self.drain_rtts) * window_us / standing_rtt_us.max(1.0);
             self.drain_sent_bps += cur_x * prev_bw;
             self.drain_rate_bps += raw_rate_sample;
             self.drain_min_excess_us = self.drain_min_excess_us.min(raw_excess_us);
             let delivered_ok = self.drain_rate_bps >= 0.90 * self.drain_sent_bps;
-            if self.drain_rtts >= 3
+            if drained_rtts >= 3.0 - 1e-9
                 && delivered_ok
                 && self.drain_budget_us >= 1.5 * raw_excess_us.max(self.drain_min_excess_us)
             {
