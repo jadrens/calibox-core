@@ -1,0 +1,41 @@
+.root {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+
+  @media (max-width: 768px) {
+    padding: 8px 12px 0;
+  }
+}
+
+.select {
+  flex: 1;
+  min-width: 0;
+  height: 40px;
+  font-size: 0.8em;
+  padding-left: 12px;
+  padding-right: 24px;
+  background-position: right 8px center;
+  text-overflow: ellipsis;
+}
+
+.manage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border: none;
+  border-radius: var(--md-sys-shape-full);
+  background: transparent;
+  color: var(--color-icon);
+  cursor: pointer;
+  transition: background-color 0.2s var(--md-motion-standard);
+
+  &:hover {
+    background-color: var(--color-hover-soft);
+    color: var(--md-sys-color-on-surface);
+  }
+}

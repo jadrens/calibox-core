@@ -1,0 +1,10 @@
+.overlay {
+  background-color: rgba(0, 0, 0, 0.32);
+}
+.cnt {
+  background-color: var(--bg-modal);
+  color: var(--color-text);
+  line-height: 1.4;
+  border-radius: var(--md-sys-shape-xl);
+  box-shadow: var(--md-sys-elevation-3);
+}

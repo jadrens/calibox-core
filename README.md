@@ -97,6 +97,12 @@ calibox-core -c config.yaml
 
 配置项说明见 [配置概览](docs/zh/config/overview.md)。
 
+仓库的 [`dashboard/`](dashboard/README.md) 目录内置了配套的 Web 控制面板。构建后在配置中设置 `api.ui: ./dashboard/public`，即可通过 `GET /ui/` 访问：
+
+```sh
+cd dashboard && bun install --frozen-lockfile && bun run build
+```
+
 Android 上由宿主 App 通过 [`include/calibox.h`](include/calibox.h) 传入 `tun_fd`，并注册 `protect` 和 UID/包名查询回调。
 
 ## 构建

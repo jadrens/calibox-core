@@ -1,0 +1,35 @@
+.select {
+  height: 38px;
+  line-height: 1.5;
+  width: 100%;
+  font-size: 0.95em;
+  padding-left: 14px;
+  appearance: none;
+  // M3 outlined select，与 Input 同一套
+  background-color: transparent;
+  color: var(--color-text);
+  font-family: inherit;
+  padding-right: 34px;
+  border-radius: var(--md-sys-shape-xs);
+  border: 1px solid var(--md-sys-color-outline);
+  box-shadow: none;
+  background-image: url(data:image/svg+xml,%0A%20%20%20%20%3Csvg%20width%3D%228%22%20height%3D%2224%22%20viewBox%3D%220%200%208%2024%22%20fill%3D%22none%22%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%0A%20%20%20%20%20%20%3Cpath%20d%3D%22M4%207L7%2011H1L4%207Z%22%20fill%3D%22%23999999%22%20%2F%3E%0A%20%20%20%20%20%20%3Cpath%20d%3D%22M4%2017L1%2013L7%2013L4%2017Z%22%20fill%3D%22%23999999%22%20%2F%3E%0A%20%20%20%20%3C%2Fsvg%3E%0A%20%20);
+  background-position: right 12px center;
+  background-repeat: no-repeat;
+  transition:
+    border-color 0.2s var(--md-motion-standard),
+    box-shadow 0.2s var(--md-motion-standard);
+}
+
+.select:hover {
+  border-color: var(--md-sys-color-on-surface);
+}
+.select:focus {
+  outline: none !important;
+  border-color: var(--md-sys-color-primary);
+  box-shadow: inset 0 0 0 1px var(--md-sys-color-primary);
+}
+
+.select option {
+  background-color: var(--md-sys-color-surface-container-high);
+}

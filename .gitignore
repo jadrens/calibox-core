@@ -23,6 +23,10 @@
 /docs/site/build
 /docs/site/.docusaurus
 /docs/site/tsconfig.tsbuildinfo
+/dashboard/node_modules
+/dashboard/public
+/dashboard/pkg
+/dashboard/public.zip
 __pycache__/
 *.db
 *.db-shm
