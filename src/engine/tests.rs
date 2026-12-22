@@ -1,0 +1,1537 @@
+use super::*;
+use super::control::parse_config_patch;
+use calibox_webapi::Control;
+use tokio::time::timeout;
+
+#[cfg(test)]
+mod happy_path_tests {
+    use super::*;
+    use crate::platform::Native;
+    use std::path::Path;
+
+    fn build(dir: &Path, extra: &str, route: &[&str]) -> Result<Engine> {
+        let mut yaml = format!(
+            "config:\n  data-dir: '{}'\n{extra}\ninbounds: [{{name: local, type: socks5, listen: '127.0.0.1:1080'}}]\ndns: {{enable: false}}\nroute:\n",
+            dir.display()
+        );
+        for rule in route {
+            yaml.push_str(&format!("  - '{rule}'\n"));
+        }
+        let cfg = Config::parse(&dir.join("test.yaml"), &yaml)?;
+        Engine::build(&cfg, Arc::new(Native), false, None)
+    }
+
+    const EXIT: &str = "outbounds: [{name: exit, type: socks5, server: 127.0.0.1, port: 1081}]";
+
+    fn inactive_ids(engine: &Engine) -> Vec<i64> {
+        let view = Control::route_rules(engine).unwrap();
+        view["inactive"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_i64().unwrap())
+            .collect()
+    }
+
+    fn payloads(engine: &Engine) -> Vec<String> {
+        engine
+            .router
+            .read()
+            .rules()
+            .map(|rule| format!("{},{},{}", rule.kind, rule.payload, rule.target))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn stale_dynamic_rules_are_skipped_instead_of_failing_the_build() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let route = ["SLOT,mid", "MATCH,DIRECT"];
+        let engine = build(dir.path(), EXIT, &route)?;
+        let stale_target =
+            Control::create_route_rule(&engine, json!({"rule": "DOMAIN,a.test,exit"})).unwrap();
+        let stale_slot = Control::create_route_rule(
+            &engine,
+            json!({"rule": "DOMAIN,b.test,REJECT", "slot": "mid"}),
+        )
+        .unwrap();
+        Control::create_route_rule(&engine, json!({"rule": "DOMAIN,keep.test,REJECT"})).unwrap();
+        assert!(inactive_ids(&engine).is_empty());
+        drop(engine);
+
+        // The YAML no longer has the outbound nor the slot: start anyway, keep the valid rule.
+        let engine = build(dir.path(), "", &["MATCH,DIRECT"])?;
+        assert_eq!(
+            payloads(&engine),
+            ["DOMAIN,keep.test,REJECT", "MATCH,,DIRECT"]
+        );
+        let mut inactive = inactive_ids(&engine);
+        inactive.sort_unstable();
+        assert_eq!(
+            inactive,
+            [
+                stale_target["id"].as_i64().unwrap(),
+                stale_slot["id"].as_i64().unwrap()
+            ]
+        );
+        engine.reload_router()?;
+        assert_eq!(inactive_ids(&engine).len(), 2);
+
+        // Errors in the static rules still fail, reported with their own rule number.
+        let error = build(dir.path(), "", &["DOMAIN,x.test,DIRECT", "MATCH,missing"])
+            .err()
+            .expect("static rule with unknown target must fail");
+        assert!(format!("{error:#}").contains("unknown target missing"), "{error:#}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rule_update_and_delete_roll_back_when_reload_fails() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let set = dir.path().join("myset.list");
+        std::fs::write(&set, "DOMAIN,set.test\n")?;
+        let engine = build(dir.path(), "", &["RULE-SET,myset,REJECT", "MATCH,DIRECT"])?;
+        let created =
+            Control::create_route_rule(&engine, json!({"rule": "DOMAIN,a.test,REJECT"})).unwrap();
+        let id = created["id"].as_i64().unwrap();
+        let store = engine.route_store.clone().unwrap();
+        let before = store.list_rules()?;
+
+        // A file the static rules need disappears: every reload now fails.
+        std::fs::remove_file(&set)?;
+        assert!(matches!(
+            Control::update_route_rule(&engine, id, json!({"rule": "DOMAIN,b.test,REJECT"})),
+            Err(ControlError::Internal)
+        ));
+        assert_eq!(store.list_rules()?, before);
+        assert!(matches!(
+            Control::delete_route_rule(&engine, id),
+            Err(ControlError::Internal)
+        ));
+        assert_eq!(store.list_rules()?, before);
+        assert!(payloads(&engine).contains(&"DOMAIN,a.test,REJECT".to_owned()));
+
+        std::fs::write(&set, "DOMAIN,set.test\n")?;
+        Control::update_route_rule(&engine, id, json!({"rule": "DOMAIN,b.test,REJECT"})).unwrap();
+        assert!(payloads(&engine).contains(&"DOMAIN,b.test,REJECT".to_owned()));
+        Control::delete_route_rule(&engine, id).unwrap();
+        assert!(store.list_rules()?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unusable_auxiliary_stores_do_not_block_startup() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        // A directory in place of each database makes SQLite fail to open it.
+        for name in ["select.db", "stat.db", "history.db"] {
+            std::fs::create_dir(dir.path().join(name))?;
+        }
+        let extra = "  enable-save-test-history: true\nstats: {persist: true}";
+        let engine = build(dir.path(), extra, &["MATCH,DIRECT"])?;
+        assert!(engine.stat_store.lock().is_none());
+        engine.flush_stats_sync();
+
+        // Stored route rules are policy: an existing route.db that cannot be read is fatal.
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir(dir.path().join("route.db"))?;
+        assert!(build(dir.path(), "", &["MATCH,DIRECT"]).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_stats_flush_is_retried() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let engine = build(dir.path(), "stats: {persist: true}", &["MATCH,DIRECT"])?;
+        let seq = engine.stats.dirty_seq();
+        let stale = seq.wrapping_sub(1);
+
+        let mut last = stale;
+        engine.flush_stats_if_dirty(&mut last);
+        assert_eq!(last, seq);
+
+        let conn = rusqlite::Connection::open(dir.path().join("stat.db"))?;
+        let tables: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for table in tables {
+            conn.execute_batch(&format!("DROP TABLE \"{table}\""))?;
+        }
+        drop(conn);
+        assert!(engine.try_flush_stats().is_err());
+        let mut last = stale;
+        engine.flush_stats_if_dirty(&mut last);
+        assert_eq!(last, stale, "a failed flush must stay pending");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn config_patch_is_all_or_nothing_when_persistence_fails() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let engine = build(dir.path(), "", &["MATCH,DIRECT"])?;
+        std::fs::create_dir(dir.path().join("config.db"))?;
+        std::fs::create_dir(dir.path().join("stat.db"))?;
+        let patch = json!({
+            "mode": "global",
+            "persist-runtime-config": true,
+            "stats": {"persist": true}
+        });
+        let (next, saved, _) = parse_config_patch(&patch, engine.routing.load()).unwrap();
+
+        assert!(matches!(
+            engine.apply_config_switches(next, &saved, true),
+            Err(ControlError::Internal)
+        ));
+        assert!(!engine.persist_runtime_enabled.load(Ordering::Acquire));
+        assert!(engine.routing.load().mode == Mode::Rule);
+        assert!(!engine.stats.flags().persist);
+        assert!(!engine.session_overrides.lock().has_overrides());
+
+        // After a generation switch the same failure only costs persistence.
+        engine.apply_config_switches(next, &saved, false).unwrap();
+        assert!(engine.routing.load().mode == Mode::Global);
+        assert!(!engine.persist_runtime_enabled.load(Ordering::Acquire));
+        assert!(!engine.stats.flags().persist);
+        assert!(engine.session_overrides.lock().has_overrides());
+
+        // With working storage everything is applied and saved.
+        let dir = tempfile::tempdir()?;
+        let engine = build(dir.path(), "", &["MATCH,DIRECT"])?;
+        engine.apply_config_switches(next, &saved, true).unwrap();
+        assert!(engine.persist_runtime_enabled.load(Ordering::Acquire));
+        assert!(engine.stats.flags().persist);
+        let stored = crate::state::RuntimeConfigStore::open(dir.path())?.load()?;
+        assert_eq!(stored.persist_enabled, Some(true));
+        assert_eq!(stored.mode, Some(Mode::Global));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod patch_tests {
+    use super::*;
+
+    fn default_routing() -> Routing {
+        Routing {
+            mode: calibox_config::Mode::Rule,
+            log_level: LogLevel::Info,
+            process: ProcessMode::Strict,
+            sniffing: true,
+            unified_delay: false,
+        }
+    }
+
+    #[test]
+    fn parse_config_patch_accepts_tun_dns_and_rejects_invalid_shapes() {
+        let base = default_routing();
+
+        let (_, saved, tun) =
+            parse_config_patch(&json!({"tun": {"enable": false}}), base).unwrap();
+        assert_eq!(tun, Some(false));
+        assert_eq!(saved, crate::state::SavedRuntimeConfig::default());
+
+        let (next, saved, tun) = parse_config_patch(
+            &json!({"mode": "global", "tun": {"enable": true, "stack": "mixed", "forward-icmp": "proxy", "mtu": 1400}}),
+            base,
+        )
+        .unwrap();
+        assert_eq!(next.mode, calibox_config::Mode::Global);
+        assert_eq!(saved.mode, Some(calibox_config::Mode::Global));
+        assert_eq!(tun, Some(true));
+        let tp = saved.tun_patch.unwrap();
+        assert_eq!(tp.stack, Some(calibox_tun::Stack::Mixed));
+        assert_eq!(tp.forward_icmp, Some(calibox_tun::ForwardIcmp::Proxy));
+        assert_eq!(tp.mtu, Some(1400));
+
+        let (_, saved, _) = parse_config_patch(
+            &json!({
+                "dns": {
+                    "mode": "normal",
+                    "prefer": "ipv4",
+                    "ipv6": false,
+                    "dns-hijack": true,
+                    "cache": { "algorithm": "lfu" },
+                    "ns": ["udp://223.5.5.5"],
+                    "fake-ip": { "ipv4-range": ["198.18.0.0/15"], "mode": "sequential" }
+                }
+            }),
+            base,
+        )
+        .unwrap();
+        let dp = saved.dns_patch.unwrap();
+        assert_eq!(dp.mode.as_deref(), Some("normal"));
+        assert_eq!(dp.prefer, Some(calibox_dns::Preference::Ipv4));
+        assert_eq!(dp.ipv6, Some(false));
+        assert_eq!(dp.dns_hijack, Some(true));
+        assert_eq!(dp.cache_algorithm, Some(calibox_dns::Algorithm::Lfu));
+        assert_eq!(dp.ns, Some(vec!["udp://223.5.5.5".to_owned()]));
+        assert_eq!(
+            dp.fake_ip_mode,
+            Some(calibox_dns::AllocationMode::Sequential)
+        );
+
+        let (_, saved, _) = parse_config_patch(
+            &json!({"stats": {"persist": true, "users": false, "connections": true, "apps": false}, "persist-runtime-config": true}),
+            base,
+        )
+        .unwrap();
+        assert_eq!(saved.persist_enabled, Some(true));
+        assert_eq!(saved.stats_persist, Some(true));
+        assert_eq!(saved.stats_users, Some(false));
+        assert_eq!(saved.stats_connections, Some(true));
+        assert_eq!(saved.stats_apps, Some(false));
+
+        for bad in [
+            json!({}),
+            json!({"persist-runtime-config": "true"}),
+            json!({"tun": true}),
+            json!({"tun": {}}),
+            json!({"tun": {"enable": "true"}}),
+            json!({"tun": {"stack": "bogus"}}),
+            json!({"tun": {"mtu": 100}}),
+            json!({"tun": {"unknown": true}}),
+            json!({"dns": true}),
+            json!({"dns": {}}),
+            json!({"dns": {"mode": "redir-host"}}),
+            json!({"dns": {"fake-ip": {"ipv4-range": ["not-a-cidr"]}}}),
+            json!({"dns": {"cache": {}}}),
+            json!({"dns": {"unknown": 1}}),
+            json!({"stats": true}),
+            json!({"stats": {}}),
+            json!({"stats": {"persist": "true"}}),
+            json!({"stats": {"unknown": true}}),
+            json!({"unknown": 1}),
+        ] {
+            assert!(
+                matches!(parse_config_patch(&bad, base), Err(ControlError::Invalid)),
+                "expected Invalid for {bad}"
+            );
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod icmp_e2e_tests {
+    use std::{
+        net::{IpAddr, Ipv4Addr, SocketAddr},
+        sync::Arc,
+        time::Duration,
+    };
+
+    use anyhow::Result;
+    use calibox_config::Config;
+    use calibox_inbound::Listener;
+    use calibox_transport::{
+        Handler,
+        icmp::{IcmpEchoRequest, IcmpTargetMode},
+    };
+    use hickory_proto::{
+        op::{Message, Query},
+        rr::{Name, RData, RecordType},
+    };
+    use tokio::{
+        net::{TcpListener, TcpStream, UdpSocket},
+        time::timeout,
+    };
+
+    use super::Engine;
+    use crate::platform::Platform;
+
+    struct TestPlatform;
+    impl Platform for TestPlatform {
+        fn system_hosts(&self) -> Result<String> {
+            Ok("127.0.0.1 remote.example.test local.example.test forbidden.example.test\n".into())
+        }
+        fn owner(
+            &self,
+            _: SocketAddr,
+            _: Option<SocketAddr>,
+            _: &str,
+            _: bool,
+        ) -> Option<calibox_linux::SocketOwner> {
+            None
+        }
+        fn system_proxy(&self, _: &str, _: SocketAddr) -> Result<Box<dyn Send>> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    async fn free_tcp_port() -> Result<u16> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        Ok(listener.local_addr()?.port())
+    }
+
+    async fn free_dns_addr() -> Result<SocketAddr> {
+        loop {
+            let tcp = TcpListener::bind("127.0.0.1:0").await?;
+            let addr = tcp.local_addr()?;
+            if let Ok(udp) = UdpSocket::bind(addr).await {
+                drop(udp);
+                drop(tcp);
+                return Ok(addr);
+            }
+        }
+    }
+
+    async fn resolve_fake_ip(dns_addr: SocketAddr, domain: &str) -> Result<Ipv4Addr> {
+        let mut query = Message::new();
+        query.set_id(77).add_query(Query::query(
+            Name::from_ascii(format!("{domain}."))?,
+            RecordType::A,
+        ));
+        let data = query.to_vec()?;
+        let socket = UdpSocket::bind("127.0.0.1:0").await?;
+        socket.send_to(&data, dns_addr).await?;
+        let mut buf = vec![0u8; 512];
+        let n = timeout(Duration::from_secs(3), socket.recv(&mut buf)).await??;
+        buf.truncate(n);
+        let msg = Message::from_vec(&buf)?;
+        let Some(RData::A(addr)) = msg.answers().first().and_then(|a| a.data()) else {
+            anyhow::bail!("expected Fake-IP A record for {domain}");
+        };
+        Ok(addr.0)
+    }
+
+    #[tokio::test]
+    async fn multihop_proxy_direct_fake_ip_and_reject_icmp_e2e() -> Result<()> {
+        let exit_dir = tempfile::tempdir()?;
+        let transit_dir = tempfile::tempdir()?;
+        let client_dir = tempfile::tempdir()?;
+
+        let exit_port = free_tcp_port().await?;
+        let exit_dns_addr = free_dns_addr().await?;
+        let transit_port = free_tcp_port().await?;
+        let client_in_port = free_tcp_port().await?;
+        let dns_addr = free_dns_addr().await?;
+
+        let exit_yaml = format!(
+            r#"config:
+  data-dir: '{}'
+inbounds:
+  - name: exit-in
+    type: socks5
+    listen: '127.0.0.1:{exit_port}'
+dns:
+  enable: true
+  listen: '{exit_dns_addr}'
+  hosts:
+    enable: true
+    enable-system: true
+  ns:
+    - '127.0.0.1:53'
+route:
+  - DOMAIN,forbidden.example.test,REJECT
+  - MATCH,DIRECT
+"#,
+            exit_dir.path().display()
+        );
+        let exit_cfg = Config::parse(&exit_dir.path().join("exit.yaml"), &exit_yaml)?;
+        let exit_engine = Arc::new(Engine::build(&exit_cfg, Arc::new(TestPlatform), false, None)?);
+        let exit_svc = Listener::new(&exit_cfg.inbounds[0])?
+            .start(exit_engine.clone())
+            .await?;
+        let _exit_task = tokio::spawn(exit_svc);
+
+        let transit_yaml = format!(
+            r#"config:
+  data-dir: '{}'
+inbounds:
+  - name: transit-in
+    type: socks5
+    listen: '127.0.0.1:{transit_port}'
+outbounds:
+  - name: exit-out
+    type: socks5
+    server: 127.0.0.1
+    port: {exit_port}
+route:
+  - MATCH,exit-out
+"#,
+            transit_dir.path().display()
+        );
+        let transit_cfg = Config::parse(&transit_dir.path().join("transit.yaml"), &transit_yaml)?;
+        let transit_engine =
+            Arc::new(Engine::build(&transit_cfg, Arc::new(TestPlatform), false, None)?);
+        let transit_svc = Listener::new(&transit_cfg.inbounds[0])?
+            .start(transit_engine.clone())
+            .await?;
+        let _transit_task = tokio::spawn(transit_svc);
+
+        let client_yaml = format!(
+            r#"config:
+  data-dir: '{}'
+inbounds:
+  - name: mixed-in
+    type: mixed
+    listen: '127.0.0.1:{client_in_port}'
+outbounds:
+  - name: transit-out
+    type: socks5
+    server: 127.0.0.1
+    port: {transit_port}
+dns:
+  enable: true
+  listen: '{dns_addr}'
+  mode: fake-ip
+  hosts:
+    enable: false
+  ns:
+    - '127.0.0.1:53'
+route:
+  - IP-CIDR,127.0.0.1/32,DIRECT
+  - DOMAIN,client-blocked.example.test,REJECT
+  - NETWORK,tcp,REJECT
+  - NETWORK,icmp,transit-out
+  - MATCH,REJECT
+"#,
+            client_dir.path().display()
+        );
+        let client_cfg = Config::parse(&client_dir.path().join("client.yaml"), &client_yaml)?;
+        let client_engine =
+            Arc::new(Engine::build(&client_cfg, Arc::new(TestPlatform), false, None)?);
+        let dns_svc =
+            calibox_dns::prepare(client_engine.dns.clone(), client_cfg.dns.listen).await?;
+        let _dns_task = tokio::spawn(dns_svc);
+
+        for port in [exit_port, transit_port] {
+            timeout(Duration::from_secs(3), async {
+                while TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)))
+                    .await
+                    .is_err()
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+        }
+
+        let fake_remote = resolve_fake_ip(dns_addr, "remote.example.test").await?;
+        assert_eq!(fake_remote.octets()[0], 198);
+        for seq in 1..=3u16 {
+            let payload = format!("multihop-seq-{seq}").into_bytes();
+            let rep = client_engine
+                .ping_icmp(IcmpEchoRequest {
+                    inbound: "mixed-in".into(),
+                    source: IpAddr::V4(Ipv4Addr::new(172, 17, 20, 101)),
+                    target: IpAddr::V4(fake_remote),
+                    id: 0x2233,
+                    seq,
+                    payload: payload.clone(),
+                    mode: IcmpTargetMode::Proxy,
+                })
+                .await?;
+            assert_eq!(rep.id, 0x2233);
+            assert_eq!(rep.seq, seq);
+            assert!(rep.ttl > 0);
+            assert_eq!(rep.payload, payload);
+        }
+
+        let rep_local = client_engine
+            .ping_icmp(IcmpEchoRequest {
+                inbound: "mixed-in".into(),
+                source: IpAddr::V4(Ipv4Addr::new(172, 17, 20, 101)),
+                target: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                id: 0x1111,
+                seq: 1,
+                payload: b"direct-route".to_vec(),
+                mode: IcmpTargetMode::Proxy,
+            })
+            .await?;
+        assert_eq!(rep_local.payload, b"direct-route");
+
+        let rep_direct_mode = client_engine
+            .ping_icmp(IcmpEchoRequest {
+                inbound: "mixed-in".into(),
+                source: IpAddr::V4(Ipv4Addr::new(172, 17, 20, 101)),
+                target: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                id: 0x9999,
+                seq: 2,
+                payload: b"forced-direct".to_vec(),
+                mode: IcmpTargetMode::Direct { interface: None },
+            })
+            .await?;
+        assert_eq!(rep_direct_mode.payload, b"forced-direct");
+
+        let fake_client_rej = resolve_fake_ip(dns_addr, "client-blocked.example.test").await?;
+        assert!(
+            client_engine
+                .ping_icmp(IcmpEchoRequest {
+                    inbound: "mixed-in".into(),
+                    source: IpAddr::V4(Ipv4Addr::new(172, 17, 20, 101)),
+                    target: IpAddr::V4(fake_client_rej),
+                    id: 1,
+                    seq: 1,
+                    payload: b"drop-client".to_vec(),
+                    mode: IcmpTargetMode::Proxy,
+                })
+                .await
+                .is_err()
+        );
+
+        let fake_srv_rej = resolve_fake_ip(dns_addr, "forbidden.example.test").await?;
+        assert!(
+            client_engine
+                .ping_icmp(IcmpEchoRequest {
+                    inbound: "mixed-in".into(),
+                    source: IpAddr::V4(Ipv4Addr::new(172, 17, 20, 101)),
+                    target: IpAddr::V4(fake_srv_rej),
+                    id: 2,
+                    seq: 1,
+                    payload: b"drop-exit".to_vec(),
+                    mode: IcmpTargetMode::Proxy,
+                })
+                .await
+                .is_err()
+        );
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod switch_behavior_tests {
+    use super::*;
+    use crate::platform::Native;
+    use calibox_inbound::Listener;
+    use std::net::SocketAddr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream, UdpSocket};
+
+    async fn free_port() -> Result<u16> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        Ok(listener.local_addr()?.port())
+    }
+
+    async fn wait_tcp_ready(port: u16) -> Result<()> {
+        timeout(Duration::from_secs(3), async {
+            while TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)))
+                .await
+                .is_err()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn spawn_socks5_node(
+        dir: &std::path::Path,
+        upstream: Option<(&str, u16)>,
+    ) -> Result<(u16, Arc<Engine>, tokio::task::JoinHandle<Result<()>>)> {
+        let port = free_port().await?;
+        let (outbounds_yaml, match_target) = match upstream {
+            Some((host, up_port)) => (
+                format!(
+                    "outbounds:\n  - name: up\n    type: socks5\n    server: {host}\n    port: {up_port}\n"
+                ),
+                "up",
+            ),
+            None => (String::new(), "DIRECT"),
+        };
+        let yaml = format!(
+            r#"config:
+  data-dir: '{}'
+stats:
+  connections: true
+inbounds:
+  - name: s5-in
+    type: socks5
+    listen: '127.0.0.1:{port}'
+{outbounds_yaml}dns:
+  enable: false
+route:
+  - MATCH,{match_target}
+"#,
+            dir.display()
+        );
+        let cfg = Config::parse(&dir.join(format!("node-{port}.yaml")), &yaml)?;
+        let engine = Arc::new(Engine::build(&cfg, Arc::new(Native), false, None)?);
+        let svc = Listener::new(&cfg.inbounds[0])?.start(engine.clone()).await?;
+        let task = tokio::spawn(svc);
+        wait_tcp_ready(port).await?;
+        Ok((port, engine, task))
+    }
+
+    fn test_flow(host: &str, port: u16) -> Flow {
+        Flow {
+            user: None,
+            inbound: "client-in".into(),
+            source: "127.0.0.1:40000".parse().unwrap(),
+            host: host.into(),
+            port,
+        }
+    }
+
+    #[tokio::test]
+    async fn proxies_snapshot_exposes_switch_behavior_and_defaults_to_reset_conn() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let yaml = format!(
+            r#"config:
+  data-dir: '{}'
+inbounds:
+  - name: client-in
+    type: socks5
+    listen: '127.0.0.1:1080'
+outbounds:
+  - name: node-a
+    type: socks5
+    server: 127.0.0.1
+    port: 11080
+  - name: node-b
+    type: socks5
+    server: 127.0.0.1
+    port: 11081
+groups:
+  - name: default-group
+    type: select
+    proxies: [node-a, node-b]
+  - name: keep-group
+    type: select
+    switch-behavior: keep-conn
+    proxies: [node-a, node-b]
+  - name: trans-group
+    type: select
+    switch-behaviour: trans-conn
+    proxies: [node-a, node-b]
+  - name: transit-dialers
+    type: dialer
+    enable-hidden: false
+    switch-behavior: trans-conn
+    proxies: [DIRECT, node-a]
+dns:
+  enable: false
+route:
+  - MATCH,default-group
+"#,
+            dir.path().display()
+        );
+        let cfg = Config::parse(&dir.path().join("cfg.yaml"), &yaml)?;
+        let engine = Engine::build(&cfg, Arc::new(Native), false, None)?;
+        let raw = Control::proxies(&engine);
+        assert_eq!(raw["default-group"]["switch-behavior"], "reset-conn");
+        assert_eq!(raw["keep-group"]["switch-behavior"], "keep-conn");
+        assert_eq!(raw["trans-group"]["switch-behavior"], "trans-conn");
+        assert_eq!(raw["transit-dialers"]["switch-behavior"], "trans-conn");
+        assert_eq!(raw["GLOBAL"]["switch-behavior"], "reset-conn");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reset_conn_cancels_active_and_inflight_tcp_and_udp_even_without_connection_stats()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dir_a = tempfile::tempdir()?;
+        let dir_b = tempfile::tempdir()?;
+        let (port_a, _eng_a, _task_a) = spawn_socks5_node(dir_a.path(), None).await?;
+        let (port_b, _eng_b, _task_b) = spawn_socks5_node(dir_b.path(), None).await?;
+
+        // Slow blackhole listener that accepts TCP but never responds to SOCKS5 greeting.
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let slow_port = slow_listener.local_addr()?.port();
+        let _slow_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = slow_listener.accept().await {
+                held.push(sock);
+            }
+        });
+
+        // TCP echo + hold server.
+        let tcp_srv = TcpListener::bind("127.0.0.1:0").await?;
+        let tcp_port = tcp_srv.local_addr()?.port();
+        let _tcp_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = tcp_srv.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 || sock.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        // UDP echo server.
+        let udp_srv = UdpSocket::bind("127.0.0.1:0").await?;
+        let udp_port = udp_srv.local_addr()?.port();
+        let _udp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            while let Ok((n, peer)) = udp_srv.recv_from(&mut buf).await {
+                let _ = udp_srv.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        let client_port = free_port().await?;
+        let yaml = format!(
+            r#"config:
+  data-dir: '{}'
+stats:
+  persist: false
+  users: false
+  connections: false
+  apps: false
+inbounds:
+  - name: client-in
+    type: socks5
+    listen: '127.0.0.1:{client_port}'
+outbounds:
+  - name: node-a
+    type: socks5
+    server: 127.0.0.1
+    port: {port_a}
+  - name: node-b
+    type: socks5
+    server: 127.0.0.1
+    port: {port_b}
+  - name: node-slow
+    type: socks5
+    server: 127.0.0.1
+    port: {slow_port}
+groups:
+  - name: sub-1
+    type: select
+    proxies: [node-a, node-b]
+  - name: sub-2
+    type: select
+    proxies: [node-a, node-b]
+  - name: reset-group
+    type: select
+    proxies: [sub-1, sub-2, node-b, node-slow]
+dns:
+  enable: false
+route:
+  - MATCH,reset-group
+"#,
+            dir.path().display()
+        );
+        let cfg = Config::parse(&dir.path().join("client.yaml"), &yaml)?;
+        let engine = Arc::new(Engine::build(&cfg, Arc::new(Native), false, None)?);
+
+        // 1. Open active TCP (both Handler::connect and Handler::open_tcp) and active UDP.
+        let mut conn_stream = Handler::connect(&*engine, test_flow("127.0.0.1", tcp_port)).await?;
+        conn_stream.write_all(b"ping").await?;
+        let mut pong = [0u8; 4];
+        conn_stream.read_exact(&mut pong).await?;
+        assert_eq!(&pong, b"ping");
+
+        let (mut open_stream, open_close) =
+            Handler::open_tcp(&*engine, test_flow("127.0.0.1", tcp_port)).await?;
+        open_stream.write_all(b"hello").await?;
+        let mut echo5 = [0u8; 5];
+        open_stream.read_exact(&mut echo5).await?;
+        assert_eq!(&echo5, b"hello");
+
+        let mut udp_assoc = Handler::associate(&*engine, test_flow("127.0.0.1", udp_port))
+            .await?
+            .expect("UDP association");
+        udp_assoc.send(b"u1".to_vec()).await?;
+        assert_eq!(udp_assoc.recv().await?, b"u1");
+
+        // 2. Switching reset-group from sub-1 -> sub-2 leaves effective leaf (`node-a`) unchanged:
+        //    existing TCP and UDP flows must NOT be killed!
+        Control::select(&*engine, "reset-group", "sub-2").unwrap();
+        assert!(!open_close.is_cancelled());
+        conn_stream.write_all(b"ok!!").await?;
+        conn_stream.read_exact(&mut pong).await?;
+        assert_eq!(&pong, b"ok!!");
+        udp_assoc.send(b"u2".to_vec()).await?;
+        assert_eq!(udp_assoc.recv().await?, b"u2");
+
+        // 3. Switching reset-group to node-b changes effective leaf -> immediately cancels all three!
+        let blocked_read = tokio::spawn(async move {
+            let mut buf = [0u8; 16];
+            conn_stream.read(&mut buf).await
+        });
+        let blocked_udp = tokio::spawn(async move { udp_assoc.recv().await });
+        tokio::task::yield_now().await;
+
+        Control::select(&*engine, "reset-group", "node-b").unwrap();
+        assert!(open_close.is_cancelled());
+        let tcp_res = timeout(Duration::from_secs(1), blocked_read).await??;
+        assert!(tcp_res.is_err(), "Handler::connect stream must abort on reset-conn");
+        let udp_res = timeout(Duration::from_secs(1), blocked_udp).await??;
+        assert!(udp_res.is_err(), "UDP association must abort on reset-conn");
+
+        // 4. In-flight slow handshake is also cancelled immediately on switch.
+        Control::select(&*engine, "reset-group", "node-slow").unwrap();
+        let eng_clone = engine.clone();
+        let inflight = tokio::spawn(async move {
+            Handler::open_tcp(&*eng_clone, test_flow("127.0.0.1", tcp_port)).await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        Control::select(&*engine, "reset-group", "node-b").unwrap();
+        let inflight_res = timeout(Duration::from_millis(500), inflight).await??;
+        assert!(inflight_res.is_err(), "in-flight slow handshake must abort immediately");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn keep_conn_preserves_existing_tcp_and_udp_while_routing_new_flows_to_new_node()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dir_a = tempfile::tempdir()?;
+        let dir_b = tempfile::tempdir()?;
+        let (port_a, eng_a, _task_a) = spawn_socks5_node(dir_a.path(), None).await?;
+        let (port_b, eng_b, _task_b) = spawn_socks5_node(dir_b.path(), None).await?;
+
+        let tcp_srv = TcpListener::bind("127.0.0.1:0").await?;
+        let tcp_port = tcp_srv.local_addr()?.port();
+        let _tcp_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = tcp_srv.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 || sock.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let udp_srv = UdpSocket::bind("127.0.0.1:0").await?;
+        let udp_port = udp_srv.local_addr()?.port();
+        let _udp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            while let Ok((n, peer)) = udp_srv.recv_from(&mut buf).await {
+                let _ = udp_srv.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        let client_port = free_port().await?;
+        let yaml = format!(
+            r#"config:
+  data-dir: '{}'
+inbounds:
+  - name: client-in
+    type: socks5
+    listen: '127.0.0.1:{client_port}'
+outbounds:
+  - name: node-a
+    type: socks5
+    server: 127.0.0.1
+    port: {port_a}
+  - name: node-b
+    type: socks5
+    server: 127.0.0.1
+    port: {port_b}
+groups:
+  - name: keep-group
+    type: select
+    switch-behavior: keep-conn
+    proxies: [node-a, node-b]
+dns:
+  enable: false
+route:
+  - MATCH,keep-group
+"#,
+            dir.path().display()
+        );
+        let cfg = Config::parse(&dir.path().join("client.yaml"), &yaml)?;
+        let engine = Arc::new(Engine::build(&cfg, Arc::new(Native), false, None)?);
+
+        let (mut tcp_old, tcp_close) =
+            Handler::open_tcp(&*engine, test_flow("127.0.0.1", tcp_port)).await?;
+        let mut udp_old = Handler::associate(&*engine, test_flow("127.0.0.1", udp_port))
+            .await?
+            .unwrap();
+        tcp_old.write_all(b"first").await?;
+        let mut buf5 = [0u8; 5];
+        tcp_old.read_exact(&mut buf5).await?;
+        assert_eq!(&buf5, b"first");
+        udp_old.send(b"udp-1".to_vec()).await?;
+        assert_eq!(udp_old.recv().await?, b"udp-1");
+
+        let b_conns_before = Control::connections(&*eng_b)["connections"]
+            .as_array()
+            .unwrap()
+            .len();
+        assert_eq!(b_conns_before, 0);
+
+        // Switch keep-group to node-b: old TCP and old UDP stay alive on node-a!
+        Control::select(&*engine, "keep-group", "node-b").unwrap();
+        assert!(!tcp_close.is_cancelled());
+        tcp_old.write_all(b"still").await?;
+        tcp_old.read_exact(&mut buf5).await?;
+        assert_eq!(&buf5, b"still");
+        udp_old.send(b"udp-2".to_vec()).await?;
+        assert_eq!(udp_old.recv().await?, b"udp-2");
+        assert!(
+            !Control::connections(&*eng_a)["connections"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            Control::connections(&*eng_b)["connections"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // New flow after switch uses node-b!
+        let mut tcp_new = Handler::connect(&*engine, test_flow("127.0.0.1", tcp_port)).await?;
+        tcp_new.write_all(b"fresh").await?;
+        tcp_new.read_exact(&mut buf5).await?;
+        assert_eq!(&buf5, b"fresh");
+        assert_eq!(
+            Control::connections(&*eng_b)["connections"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn trans_conn_resets_tcp_and_hot_migrates_udp_with_drain_and_dialer_hop_switch()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dir_a = tempfile::tempdir()?;
+        let dir_b = tempfile::tempdir()?;
+        let dir_c = tempfile::tempdir()?;
+        let dir_hop1 = tempfile::tempdir()?;
+        let dir_hop2 = tempfile::tempdir()?;
+
+        let (port_a, _eng_a, _task_a) = spawn_socks5_node(dir_a.path(), None).await?;
+        let (port_b, _eng_b, _task_b) = spawn_socks5_node(dir_b.path(), None).await?;
+        let (port_c, _eng_c, _task_c) = spawn_socks5_node(dir_c.path(), None).await?;
+        let (port_hop1, eng_hop1, _task_hop1) =
+            spawn_socks5_node(dir_hop1.path(), Some(("127.0.0.1", port_c))).await?;
+        let (port_hop2, eng_hop2, _task_hop2) =
+            spawn_socks5_node(dir_hop2.path(), Some(("127.0.0.1", port_c))).await?;
+
+        let tcp_srv = TcpListener::bind("127.0.0.1:0").await?;
+        let tcp_port = tcp_srv.local_addr()?.port();
+        let _tcp_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = tcp_srv.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 || sock.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        // Controlled UDP server so we can inspect exit NAT source ports and inject a late packet
+        // on the old exit socket during the 1.5s drain window!
+        let udp_srv = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+        let udp_port = udp_srv.local_addr()?.port();
+
+        let client_port = free_port().await?;
+        let yaml = format!(
+            r#"config:
+  data-dir: '{}'
+stats:
+  connections: true
+inbounds:
+  - name: client-in
+    type: socks5
+    listen: '127.0.0.1:{client_port}'
+outbounds:
+  - name: node-a
+    type: socks5
+    server: 127.0.0.1
+    port: {port_a}
+  - name: node-b
+    type: socks5
+    server: 127.0.0.1
+    port: {port_b}
+  - name: hop-1
+    type: socks5
+    server: 127.0.0.1
+    port: {port_hop1}
+  - name: hop-2
+    type: socks5
+    server: 127.0.0.1
+    port: {port_hop2}
+  - name: exit-via-dialer
+    type: socks5
+    server: 127.0.0.1
+    port: {port_c}
+    dialer-proxy: transit-dialers
+groups:
+  - name: transit-dialers
+    type: dialer
+    enable-hidden: false
+    switch-behavior: trans-conn
+    proxies: [hop-1, hop-2]
+  - name: trans-group
+    type: select
+    switch-behavior: trans-conn
+    proxies: [node-a, node-b]
+  - name: dialer-route
+    type: select
+    switch-behavior: trans-conn
+    proxies: [exit-via-dialer, node-b]
+dns:
+  enable: false
+route:
+  - DOMAIN-KEYWORD,dialer,dialer-route
+  - MATCH,trans-group
+"#,
+            dir.path().display()
+        );
+        let cfg = Config::parse(&dir.path().join("client.yaml"), &yaml)?;
+        let engine = Arc::new(Engine::build(&cfg, Arc::new(Native), false, None)?);
+
+        // 1. Open active TCP + active UDP on `trans-group` (initially `node-a`).
+        let (_tcp_stream, tcp_close) =
+            Handler::open_tcp(&*engine, test_flow("127.0.0.1", tcp_port)).await?;
+        let mut udp_assoc = Handler::associate(&*engine, test_flow("127.0.0.1", udp_port))
+            .await?
+            .unwrap();
+
+        udp_assoc.send(b"before-switch".to_vec()).await?;
+        let mut srv_buf = [0u8; 256];
+        let (n1, peer_a) = timeout(Duration::from_secs(2), udp_srv.recv_from(&mut srv_buf)).await??;
+        assert_eq!(&srv_buf[..n1], b"before-switch");
+        udp_srv.send_to(b"reply-from-a", peer_a).await?;
+        assert_eq!(
+            timeout(Duration::from_secs(2), udp_assoc.recv()).await??,
+            b"reply-from-a"
+        );
+
+        // Verify live `/connections` shows `chains == ["node-a", "trans-group"]` for the UDP flow.
+        let conns_before = Control::connections(&*engine);
+        let udp_conn_before = conns_before["connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["metadata"]["network"] == "udp")
+            .expect("tracked UDP connection");
+        let udp_conn_id = udp_conn_before["id"].as_str().unwrap().to_owned();
+        assert_eq!(udp_conn_before["chains"], json!(["node-a", "trans-group"]));
+
+        // 2. Switch `trans-group` -> `node-b`:
+        //    - TCP must be cancelled immediately (fallback to reset-conn).
+        //    - UDP make-before-break starts dialing `node-b` without stalling `send()`;
+        //      once `node-b` connects, post-switch datagrams exit via `peer_b`, `chains`
+        //      updates in-place, AND in-flight late packets on `peer_a` still drain!
+        Control::select(&*engine, "trans-group", "node-b").unwrap();
+        assert!(tcp_close.is_cancelled(), "trans-conn must reset TCP immediately");
+
+        let mut peer_b = peer_a;
+        for _ in 0..40 {
+            udp_assoc.send(b"after-switch".to_vec()).await?;
+            let (n2, peer) =
+                timeout(Duration::from_secs(2), udp_srv.recv_from(&mut srv_buf)).await??;
+            assert_eq!(&srv_buf[..n2], b"after-switch");
+            if peer != peer_a {
+                peer_b = peer;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_ne!(peer_a, peer_b, "post-switch UDP datagram must exit via node-b");
+
+        // Inject a late packet back to `peer_a` (old exit-a NAT binding) AND a normal reply to `peer_b`!
+        udp_srv.send_to(b"late-drain-a", peer_a).await?;
+        udp_srv.send_to(b"reply-from-b", peer_b).await?;
+
+        let r1 = timeout(Duration::from_secs(2), udp_assoc.recv()).await??;
+        let r2 = timeout(Duration::from_secs(2), udp_assoc.recv()).await??;
+        let mut received = vec![String::from_utf8(r1)?, String::from_utf8(r2)?];
+        received.sort();
+        assert_eq!(received, vec!["late-drain-a", "reply-from-b"]);
+
+        // Verify the exact same UDP connection ID now reports `chains == ["node-b", "trans-group"]`!
+        let conns_after = Control::connections(&*engine);
+        let udp_conn_after = conns_after["connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"].as_str() == Some(udp_conn_id.as_str()))
+            .expect("same UDP connection still active after hot migration");
+        assert_eq!(udp_conn_after["chains"], json!(["node-b", "trans-group"]));
+        drop(udp_assoc);
+
+        // 3. Test `type: dialer` (`enable-hidden: false`, `switch-behavior: trans-conn`) hop switch!
+        let udp_echo = UdpSocket::bind("127.0.0.1:0").await?;
+        let udp_echo_port = udp_echo.local_addr()?.port();
+        let _echo_task = tokio::spawn(async move {
+            let mut b = [0u8; 256];
+            while let Ok((n, p)) = udp_echo.recv_from(&mut b).await {
+                let _ = udp_echo.send_to(&b[..n], p).await;
+            }
+        });
+
+        // Route via `dialer-route` (`exit-via-dialer` with `dialer-proxy: transit-dialers`).
+        // Note: `127.0.0.1` doesn't match `DOMAIN-KEYWORD,dialer`, so select `exit-via-dialer` via
+        // switching `GLOBAL` / routing `127.0.0.1` or opening flow after adding a rule / using `dialer-route`.
+        Control::create_route_rule(
+            &*engine,
+            json!({"rule": format!("DST-PORT,{udp_echo_port},dialer-route")}),
+        )
+        .unwrap();
+
+        let mut dialer_udp = Handler::associate(&*engine, test_flow("127.0.0.1", udp_echo_port))
+            .await?
+            .unwrap();
+        dialer_udp.send(b"via-hop-1".to_vec()).await?;
+        assert_eq!(
+            timeout(Duration::from_secs(2), dialer_udp.recv()).await??,
+            b"via-hop-1"
+        );
+        assert!(
+            !Control::connections(&*eng_hop1)["connections"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "initial dialer hop-1 should carry the tunnel"
+        );
+        assert!(
+            Control::connections(&*eng_hop2)["connections"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Switch `transit-dialers` from `hop-1` to `hop-2`!
+        Control::select(&*engine, "transit-dialers", "hop-2").unwrap();
+
+        dialer_udp.send(b"via-hop-2".to_vec()).await?;
+        assert_eq!(
+            timeout(Duration::from_secs(2), dialer_udp.recv()).await??,
+            b"via-hop-2"
+        );
+        assert!(
+            !Control::connections(&*eng_hop2)["connections"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "switched dialer hop-2 must carry the reconnected UDP tunnel"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn h5_unrelated_group_switch_preserves_keep_conn_dialer_flow() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let tcp_srv = TcpListener::bind("127.0.0.1:0").await?;
+        let tcp_port = tcp_srv.local_addr()?.port();
+        let _echo = tokio::spawn(async move {
+            while let Ok((mut s, _)) = tcp_srv.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 || s.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let (hop1_port, _e1, _t1) = spawn_socks5_node(dir.path(), None).await?;
+        let (hop2_port, _e2, _t2) = spawn_socks5_node(dir.path(), None).await?;
+        let (exit_port, _ee, _te) = spawn_socks5_node(dir.path(), None).await?;
+        let (other_port, _eo, _to) = spawn_socks5_node(dir.path(), None).await?;
+
+        let yaml = format!(
+            r#"
+config:
+  data-dir: "{}"
+inbounds:
+  - {{ name: socks-in, type: socks5, listen: '127.0.0.1:1080' }}
+outbounds:
+  - {{ name: hop-1, type: socks5, server: 127.0.0.1, port: {hop1_port} }}
+  - {{ name: hop-2, type: socks5, server: 127.0.0.1, port: {hop2_port} }}
+  - {{ name: exit-via-dialer, type: socks5, server: 127.0.0.1, port: {exit_port}, dialer-proxy: keep-dialer }}
+  - {{ name: other-a, type: socks5, server: 127.0.0.1, port: {other_port} }}
+  - {{ name: other-b, type: socks5, server: 127.0.0.1, port: {exit_port} }}
+groups:
+  - name: keep-dialer
+    type: dialer
+    enable-hidden: false
+    switch-behavior: keep-conn
+    proxies: [hop-1, hop-2]
+  - name: sub-1
+    type: select
+    proxies: [exit-via-dialer]
+  - name: sub-2
+    type: select
+    proxies: [exit-via-dialer]
+  - name: main-group
+    type: select
+    switch-behavior: reset-conn
+    proxies: [sub-1, sub-2]
+  - name: unrelated-reset
+    type: select
+    switch-behavior: reset-conn
+    proxies: [other-a, other-b]
+dns:
+  enable: false
+route:
+  - MATCH,main-group
+"#,
+            dir.path().display()
+        );
+        let cfg = Config::parse(&dir.path().join("client.yaml"), &yaml)?;
+        let engine = Arc::new(Engine::build(&cfg, Arc::new(Native), false, None)?);
+
+        let (_stream, close) =
+            Handler::open_tcp(&*engine, test_flow("127.0.0.1", tcp_port)).await?;
+        assert!(!close.is_cancelled());
+
+        // 1. Switch `keep-dialer` (keep-conn) from hop-1 -> hop-2: flow stays alive AND
+        //    its stored `dialer_entry_id` is refreshed.
+        Control::select(&*engine, "keep-dialer", "hop-2").unwrap();
+        assert!(!close.is_cancelled(), "keep-conn dialer switch must keep flow alive");
+
+        // 2. Switch an unrelated `reset-conn` non-dialer group: MUST NOT kill the retained flow!
+        Control::select(&*engine, "unrelated-reset", "other-b").unwrap();
+        assert!(
+            !close.is_cancelled(),
+            "unrelated non-dialer group switch must not kill keep-conn dialer flow"
+        );
+
+        // 3. Switch `main-group` from sub-1 -> sub-2 (same leaf exit-via-dialer): MUST NOT kill flow!
+        Control::select(&*engine, "main-group", "sub-2").unwrap();
+        assert!(
+            !close.is_cancelled(),
+            "same-leaf non-dialer switch must not falsely re-trigger on refreshed dialer_entry_id"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn m8_set_dialer_honors_hidden_group_behavior_transitive_icmp_and_noop_select()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let tcp_srv = TcpListener::bind("127.0.0.1:0").await?;
+        let tcp_port = tcp_srv.local_addr()?.port();
+        let _accept = tokio::spawn(async move {
+            while let Ok((_s, _)) = tcp_srv.accept().await {}
+        });
+
+        let (hop1_port, _e1, _t1) = spawn_socks5_node(dir.path(), None).await?;
+        let (hop2_port, _e2, _t2) = spawn_socks5_node(dir.path(), None).await?;
+        let (mid_port, _em, _tm) = spawn_socks5_node(dir.path(), None).await?;
+        let (leaf_port, _el, _tl) = spawn_socks5_node(dir.path(), None).await?;
+
+        let yaml = format!(
+            r#"
+config:
+  data-dir: "{}"
+inbounds:
+  - {{ name: socks-in, type: socks5, listen: '127.0.0.1:1080' }}
+outbounds:
+  - {{ name: hop-1, type: socks5, server: 127.0.0.1, port: {hop1_port} }}
+  - {{ name: hop-2, type: socks5, server: 127.0.0.1, port: {hop2_port} }}
+  - {{ name: keep-edge, type: socks5, server: 127.0.0.1, port: {leaf_port}, dialer-proxy: hidden-keep, allowed-dialer-group: [hidden-keep] }}
+  - {{ name: reset-mid, type: socks5, server: 127.0.0.1, port: {mid_port}, dialer-proxy: hidden-reset, allowed-dialer-group: [hidden-reset] }}
+  - {{ name: reset-leaf, type: socks5, server: 127.0.0.1, port: {leaf_port}, dialer-proxy: reset-mid }}
+groups:
+  - name: hidden-keep
+    type: dialer
+    switch-behavior: keep-conn
+    proxies: [hop-1, hop-2]
+  - name: hidden-reset
+    type: dialer
+    switch-behavior: reset-conn
+    proxies: [hop-1, hop-2]
+  - name: sel
+    type: select
+    switch-behavior: reset-conn
+    proxies: [keep-edge, reset-leaf]
+dns:
+  enable: false
+route:
+  - MATCH,sel
+"#,
+            dir.path().display()
+        );
+        let cfg = Config::parse(&dir.path().join("client.yaml"), &yaml)?;
+        let engine = Arc::new(Engine::build(&cfg, Arc::new(Native), false, None)?);
+
+        // 1. Open active TCP flow on `keep-edge` (uses hidden-keep dialer group with keep-conn).
+        let (_s, close) = Handler::open_tcp(&*engine, test_flow("127.0.0.1", tcp_port)).await?;
+        assert!(!close.is_cancelled());
+
+        // Switching `keep-edge` via set_dialer MUST honor `hidden-keep`'s `keep-conn` behavior!
+        Control::set_dialer(&*engine, "keep-edge", Some("hop-2")).unwrap();
+        assert!(
+            !close.is_cancelled(),
+            "set_dialer must honor hidden dialer group switch-behavior (keep-conn)"
+        );
+
+        // 2. No-op select (re-selecting already selected direct member `keep-edge`) must NOT cancel flow.
+        Control::select(&*engine, "sel", "keep-edge").unwrap();
+        assert!(
+            !close.is_cancelled(),
+            "no-op select of already-active member must not trigger on_switch"
+        );
+
+        // 3. Seed warm ICMP tunnels for `reset-mid` AND its transitive dependent `reset-leaf`,
+        //    plus unrelated `keep-edge`; switching `reset-mid` (reset-conn) must evict BOTH
+        //    `reset-mid` and `reset-leaf`, while keeping `keep-edge`!
+        {
+            let mut pool = engine.icmp_tunnels.lock();
+            for key in ["reset-mid", "reset-leaf", "keep-edge"] {
+                let (a, _b) = tokio::io::duplex(16);
+                pool.insert(
+                    key.to_owned(),
+                    vec![WarmIcmpTunnel {
+                        stream: Box::new(a),
+                        last_used: std::time::Instant::now(),
+                    }],
+                );
+            }
+        }
+        Control::set_dialer(&*engine, "reset-mid", Some("hop-2")).unwrap();
+        {
+            let pool = engine.icmp_tunnels.lock();
+            assert!(!pool.contains_key("reset-mid"));
+            assert!(
+                !pool.contains_key("reset-leaf"),
+                "transitive dependent warm ICMP tunnel must be evicted on dialer switch"
+            );
+            assert!(pool.contains_key("keep-edge"));
+        }
+        Ok(())
+    }
+}
+
+mod h9_and_m10_tests {
+    use super::*;
+    use crate::platform::Native;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn h9_engine_build_check_and_failure_do_not_mutate_perf_until_publish() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let baseline_kb = 512usize;
+        crate::state::set_sqlite_cache_kb(baseline_kb);
+
+        let make_cfg = |kb: usize, extra_route: &str| -> Result<Config> {
+            let yaml = format!(
+                r#"
+config:
+  data-dir: "{}"
+perf:
+  sqlite-cache-kb: {kb}
+dns:
+  enable: false
+inbounds:
+  - {{ name: socks-in, type: socks5, listen: '127.0.0.1:1080' }}
+route:
+  - {extra_route}
+"#,
+                dir.path().display()
+            );
+            Config::parse(&dir.path().join("test.yaml"), &yaml)
+        };
+
+        // 1. `check = true` must NOT mutate global sqlite_cache_kb.
+        let cfg_check = make_cfg(4096, "MATCH,DIRECT")?;
+        let _ = Engine::build(&cfg_check, Arc::new(Native), true, None)?;
+        assert_eq!(crate::state::sqlite_cache_kb(), baseline_kb);
+
+        // 2. Failed `Engine::build(..., check = false)` must NOT mutate global sqlite_cache_kb.
+        let cfg_bad = make_cfg(8192, "MATCH,NON_EXISTENT_OUTBOUND")?;
+        assert!(Engine::build(&cfg_bad, Arc::new(Native), false, None).is_err());
+        assert_eq!(crate::state::sqlite_cache_kb(), baseline_kb);
+
+        // 3. Successful `Engine::build` still defers global perf mutation until `apply_published_perf()`.
+        let cfg_ok = make_cfg(2048, "MATCH,DIRECT")?;
+        let engine = Engine::build(&cfg_ok, Arc::new(Native), false, None)?;
+        assert_eq!(crate::state::sqlite_cache_kb(), baseline_kb);
+        engine.apply_published_perf();
+        assert_eq!(crate::state::sqlite_cache_kb(), 2048);
+
+        // Restore reasonable default.
+        crate::state::set_sqlite_cache_kb(256);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn m10_control_delay_respects_perf_probe_concurrency() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let srv = TcpListener::bind("127.0.0.1:0").await?;
+        let srv_port = srv.local_addr()?.port();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let active_c = active.clone();
+        let peak_c = peak.clone();
+        let _srv_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = srv.accept().await {
+                let active = active_c.clone();
+                let peak = peak_c.clone();
+                tokio::spawn(async move {
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(cur, Ordering::SeqCst);
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let _ = s
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        let yaml = format!(
+            r#"
+config:
+  data-dir: "{}"
+perf:
+  probe-concurrency: 2
+dns:
+  enable: false
+inbounds:
+  - {{ name: socks-in, type: socks5, listen: '127.0.0.1:1080' }}
+outbounds:
+  - {{ name: d1, type: direct }}
+  - {{ name: d2, type: direct }}
+  - {{ name: d3, type: direct }}
+  - {{ name: d4, type: direct }}
+  - {{ name: d5, type: direct }}
+groups:
+  - name: probe-group
+    type: select
+    proxies: [d1, d2, d3, d4, d5]
+route:
+  - MATCH,probe-group
+"#,
+            dir.path().display()
+        );
+        let cfg = Config::parse(&dir.path().join("delay.yaml"), &yaml)?;
+        let engine = Engine::build(&cfg, Arc::new(Native), false, None)?;
+        let res = Control::delay(
+            &engine,
+            "probe-group",
+            true,
+            calibox_webapi::Delay {
+                url: format!("http://127.0.0.1:{srv_port}/generate_204"),
+                timeout: Some(5000),
+                expected: Some("204".into()),
+                unified: None,
+            },
+        )
+        .await
+        .unwrap();
+        let map = res.as_object().unwrap();
+        assert_eq!(map.len(), 5);
+        for k in ["d1", "d2", "d3", "d4", "d5"] {
+            assert!(map[k].as_u64().unwrap() > 0, "probe {k} must succeed");
+        }
+        assert!(
+            peak.load(Ordering::SeqCst) <= 2,
+            "peak probe concurrency {} exceeded perf.probe-concurrency=2",
+            peak.load(Ordering::SeqCst)
+        );
+        Ok(())
+    }
+}
