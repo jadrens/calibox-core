@@ -41,15 +41,15 @@ dns:
 
 内置的 Fake-IP DNS 服务，在同一地址上监听 TCP 和 UDP．两者共享限额：最多 128 个 TCP 会话和 256 个并发查询．
 
-**`enable`**: `bool`
+**`enable`**: `boolean`
 
 是否启用内置 DNS 监听和 Fake-IP 分配．默认为 `true`．
 
-**`listen`**: `SocketAddr`
+**`listen`**: `IP:port`
 
 TCP 和 UDP 的监听地址．默认为 `127.0.0.1:1053`．不能与入站或 API 的监听地址冲突．
 
-**`enable-ipv6`**: `bool`
+**`enable-ipv6`**: `boolean`
 
 是否启用 IPv6 解析．默认为 `true`．设为 `false` 时会清空 `ipv6-range`，并置 `prefer: default`，AAAA 查询返回空的 `NOERROR`．
 
@@ -61,47 +61,47 @@ DNS 工作模式．固定为 `fake-ip`．
 
 `DIRECT` 连接时地址的排序偏好．可选值为 `default`、`ipv4` 和 `ipv6`．默认为 `default`．
 
-**`enable-dns-hijack`**: `bool`
+**`enable-dns-hijack`**: `boolean`
 
 是否透明劫持进入内核、目标端口为 53 的 TCP 和 UDP 流量，不论目标地址．默认为 `false`．
 
 **`interface-name`**: `string`
 
-上游 DNS 套接字绑定的网卡名，长度为 `1..=15` 字节．可选．对全部上游生效，包括 `core-ns`．
+上游 DNS 套接字绑定的网卡名，长度为 `1–15` 字节．可选．对全部上游生效，包括 `core-ns`．
 
-**`fake-ip-filter`**: `[string]`
+**`fake-ip-filter`**: `字符串列表`
 
 不分配 Fake-IP 的域名列表，命中时返回真实 IP．默认为 `[]`．支持精确域名、匹配单层子域的 `*.` 和匹配后缀的 `+.`，不能填写 IP．
 
-**`core-ns`**: `[string]`
+**`core-ns`**: `字符串列表`
 
 引导 DNS，用于解析其他上游的域名．默认为 `[]`．只能填写 `IP[:port]` 或 `system`．解析结果缓存 `300s`．
 
-**`ns`**: `[string]`
+**`ns`**: `字符串列表`
 
 供 `DIRECT` 与 `fake-ip-filter` 使用的上游．默认为 `[]`，此时使用系统解析器．
 
-**`proxy-ns`**: `[string]`
+**`proxy-ns`**: `字符串列表`
 
 直接拨号时，解析 HY2、VLESS 和 ADTP 节点 `server` 域名所用的上游．默认为 `[]`．该字段不受 `dns.enable` 影响．
 
-**`update-ns`**: `[string]`
+**`update-ns`**: `字符串列表`
 
 供 `config.updates` 使用的上游．默认为 `[]`，此时依次尝试 `ns`、`core-ns` 和系统解析器．
 
-**`fake-ip`**: [FakeIpObject](#fakeipobject)
+**`fake-ip`**: [`object`](#dns-fake-ip)
 
 Fake-IP 地址池配置．
 
-**`cache`**: [CacheObject](#cacheobject)
+**`cache`**: [`object`](#dns-cache)
 
 Fake-IP 租约的缓存与持久化配置．
 
-**`hosts`**: [HostsObject](#hostsobject)
+**`hosts`**: [`object`](#dns-hosts)
 
 静态 Hosts 映射配置．
 
-### FakeIpObject
+### `dns.fake-ip`
 
 ```yaml
 dns:
@@ -113,11 +113,11 @@ dns:
 
 每个网段保留开头 2 个地址和末尾 1 个地址，因此 IPv4 前缀最长为 `/30`，IPv6 前缀最长为 `/126`．至少要有一个非空的地址池．
 
-**`ipv4-range`**: `[string]`
+**`ipv4-range`**: `字符串列表`
 
 IPv4 地址池，由互不重叠的 CIDR 组成．默认为 `['198.18.0.0/15']`．前缀最长为 `/30`．设为空数组时停用 IPv4 Fake-IP．
 
-**`ipv6-range`**: `[string]`
+**`ipv6-range`**: `字符串列表`
 
 IPv6 地址池，由互不重叠的 CIDR 组成．默认为 `['2001:2::/64']`．前缀最长为 `/126`，不能使用 IPv4-mapped 地址．
 
@@ -125,7 +125,7 @@ IPv6 地址池，由互不重叠的 CIDR 组成．默认为 `['2001:2::/64']`．
 
 地址分配方式．可选值为 `random` 和 `sequential`．默认为 `random`．
 
-### CacheObject
+### `dns.cache`
 
 ```yaml
 dns:
@@ -145,23 +145,23 @@ dns:
 
 地址池已满时的淘汰策略．可选值为 `reject`、`fifo`、`lru` 和 `lfu`．默认为 `reject`．
 
-**`ttl`**: `u32`
+**`ttl`**: `integer`
 
 DNS 应答的 TTL，单位为秒．默认为 `60`，必须 `> 0`．
 
-**`retention`**: `u32`
+**`retention`**: `integer`
 
 租约的保留时间，单位为秒．默认为 `86400`，必须 `>= cache.ttl`．
 
-**`enable-sliding`**: `bool`
+**`enable-sliding`**: `boolean`
 
 反查命中时是否按 `retention` 续期．默认为 `true`．
 
-**`capacity`**: `u32`
+**`capacity`**: `integer`
 
 活跃域名租约的数量上限．默认为 `65536`，必须 `> 0`．
 
-**`restart-ttl`**: `u32`
+**`restart-ttl`**: `integer`
 
 进程内重启时，已保存的快照在多长时间内可以恢复，单位为秒．默认为 `60`．
 
@@ -171,7 +171,7 @@ SQLite 持久化文件的路径，使用 WAL 模式．可选，省略时只保�
 
 更换 `ipv4-range` 或已有的 `ipv6-range` 时，必须同时更换数据库文件．
 
-### HostsObject
+### `dns.hosts`
 
 ```yaml
 dns:
@@ -184,19 +184,19 @@ dns:
       dual.example.org: ['198.51.100.10', '2001:db8::10']
 ```
 
-**`enable`**: `bool`
+**`enable`**: `boolean`
 
 是否启用静态 Hosts．默认为 `false`．启用后优先于 Fake-IP．
 
-**`enable-system`**: `bool`
+**`enable-system`**: `boolean`
 
 启动时是否读取系统 Hosts 文件．默认为 `false`．文件路径为 `/etc/hosts`，在 Android 上为 `/system/etc/hosts`．
 
-**`enable-config`**: `bool`
+**`enable-config`**: `boolean`
 
 是否启用 `entries`．默认为 `true`．`entries` 会覆盖系统 Hosts 中的同名记录．
 
-**`entries`**: `map<string, string | [string]>`
+**`entries`**: `object`
 
 域名到 IP 的映射，值可以是单个 IP 或 IP 列表．默认为 `{}`．IP 不能落在活跃的 Fake-IP 池内．
 

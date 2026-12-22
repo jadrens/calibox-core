@@ -19,17 +19,15 @@ users:
 
 全局用户列表．入站认证和出站凭据都可以引用其中的用户，同一用户在多个入站间共享流量配额．
 
-## UserObject
-
 **`name`**: `string`
 
 用户名．必填，不能重复．供 `IN-USER` 规则、`/users` 接口和 `user: <name>` 引用．
 
-**`id`**: `string` | `u64`
+**`id`**: `string` | `integer`
 
 用户 ID．可选，不能重复．供 `IN-USER-ID` 规则和 `user: { id: ... }` 引用．
 
-**`traffic-limit`**: `u64` | `string`
+**`traffic-limit`**: `integer` | `string`
 
 流量配额．可选，省略时不限额．可以填写正整数字节，也可以使用 SI 或 IEC 单位（`B..PB`、`KiB..PiB`）．
 
@@ -51,7 +49,7 @@ VLESS 用户的 UUID．可选．
 
 **`short-id`**: `string`
 
-VLESS 用户的短标识．可选，必须与 `uuid` 同时使用．由偶数位十六进制字符组成，长度为 `0..=16` 字符．
+VLESS 用户的短标识．可选，必须与 `uuid` 同时使用．由偶数位十六进制字符组成，长度为 `0–16` 字符．
 
 每个用户至少需要设置 `password`、`short-password` 和 `uuid` 中的一项．
 

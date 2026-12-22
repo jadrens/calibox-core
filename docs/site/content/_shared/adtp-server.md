@@ -1,0 +1,15 @@
+**`psks`**: `字符串列表`
+
+32 字节预共享密钥的列表，使用 64 位十六进制或 Base64 编码．`cipher` 不为 `none` 时至少填写一项．`cipher` 为 `none` 时可选，用于握手认证．
+
+**`allow-zero-rtt`**: `boolean`
+
+是否允许客户端发送 0-RTT 首包．默认为 `true`．
+
+**`replay-window-ms` / `replay-cache-capacity`**: `integer`
+
+握手防重放的时间窗口与缓存容量．默认分别为 `30000` 和 `65536`．
+
+**`allow-udp-fallback`**: `boolean`
+
+是否在同一端口上兼收原生 `adtp-udp` 报文．默认为 `false`．仅用于 `adtp-ftcp-*`．

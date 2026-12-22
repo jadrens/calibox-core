@@ -21,7 +21,7 @@ route:
 
 Shares bandwidth by weight and applies rate limits per route rule, for the TCP and UDP payload passing through the core. Hijacked DNS and ICMP are not affected.
 
-**`enable`**: `bool`
+**`enable`**: `boolean`
 
 Default `false`. While off, QoS parameters on rules are only checked for syntax. Each new connection costs one extra null check, and the data path is the same as without QoS. Reload the config to apply a change.
 
@@ -29,7 +29,7 @@ Default `false`. While off, QoS parameters on rules are only checked for syntax.
 
 Default `auto`. Total bandwidth per direction, used only when at least one rule sets a weight. Set it to about 95% of the measured rate so that queues form in the core and not in an upstream device.
 
-**`default-weight`**: `1..=10000`
+**`default-weight`**: `integer`
 
 Default `100`. Weight of rules without `p` and of traffic without QoS.
 
@@ -39,8 +39,8 @@ Written after `TARGET`, in any order with `no-resolve` and `src`, joined by `:`.
 
 | Parameter | Example | Description |
 | --- | --- | --- |
-| `p<weight>` | `p100` | Relative share when bandwidth is short, `1..=10000` |
-| `l<rate>[seconds]` | `l100MiB2` | Limit each direction to 100 MiB/s with a bucket holding 2 seconds of traffic. Seconds default to `1`, range `0.1..=60` |
+| `p<weight>` | `p100` | Relative share when bandwidth is short, `1–10000` |
+| `l<rate>[seconds]` | `l100MiB2` | Limit each direction to 100 MiB/s with a bucket holding 2 seconds of traffic. Seconds default to `1`, range `0.1–60` |
 
 - `qos=p100:l100MiB2` works too. `DOMAIN-REGEX`, `PROCESS-*-REGEX` and `LUA` rules **require** the `qos=` form.
 - Units are case-sensitive: `B` means bytes (`MB`, `MiB`, `MiB/s`), `bps` / `bit` mean bits (`Mbps`, `Mbit`). `K`/`M`/`G`/`T` are powers of 1000, `Ki`/`Mi`/`Gi`/`Ti` powers of 1024.

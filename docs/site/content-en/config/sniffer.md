@@ -30,43 +30,43 @@ sniffer:
 
 Reads the domain name from the first packets of a TCP or UDP flow. The sources are the HTTP `Host` header, the TLS SNI and the QUIC Initial SNI. The domain is used for routing and can also replace the destination.
 
-**`enable`**: `bool`
+**`enable`**: `boolean`
 
 Whether to enable sniffing. Default value is `false`. It can be changed at runtime with `PATCH /configs` (`sniffing`).
 
-**`enable-parse-pure-ip`**: `bool`
+**`enable-parse-pure-ip`**: `boolean`
 
 Whether to sniff connections whose destination is an IP address. Default value is `true`.
 
-**`enable-force-dns-mapping`**: `bool`
+**`enable-force-dns-mapping`**: `boolean`
 
 Whether to sniff connections whose domain was already restored from a Fake-IP. Default value is `true`.
 
-**`enable-override-destination`**: `bool`
+**`enable-override-destination`**: `boolean`
 
 Whether to replace the outbound destination with the sniffed domain. Default value is `true`.
 
-**`timeout`**: `u64`
+**`timeout`**: `integer`
 
-The total time allowed for sniffing the initial packets, in milliseconds. Default value is `100`. The valid range is `1..=10000`.
+The total time allowed for sniffing the initial packets, in milliseconds. Default value is `100`. The valid range is `1–10000`.
 
 **`sniff`**: `{ http?, tls?, quic? }`
 
 The protocols to sniff. Optional. If not specified, the defaults below are used. If specified, only the listed protocols with non-empty `ports` are sniffed.
 
-**`force-domain`**: `[string]`
+**`force-domain`**: `list of strings`
 
 Domains that are always sniffed. Default value is `[]`. Supports exact names, `*.` and `+.` patterns.
 
-**`skip-domain`**: `[string]`
+**`skip-domain`**: `list of strings`
 
 Domains excluded from sniffing and destination override. Default value is `[]`.
 
-**`skip-src-address` / `skip-dst-address`**: `[string]`
+**`skip-src-address` / `skip-dst-address`**: `list of strings`
 
 Source or destination IPs and CIDRs excluded from sniffing. Default value is `[]`.
 
-### SniffProtocolObject
+### `sniffer.sniff`
 
 ```yaml
 sniffer:
@@ -76,11 +76,11 @@ sniffer:
       enable-override-destination: true
 ```
 
-**`ports`**: `[u16 | string]`
+**`ports`**: `list of integers or strings`
 
-The ports to sniff. Each item is an integer or a range written as `'start-end'`. Ports must be in `1..=65535`.
+The ports to sniff. Each item is an integer or a range written as `'start-end'`. Ports must be in `1–65535`.
 
-**`enable-override-destination`**: `bool`
+**`enable-override-destination`**: `boolean`
 
 Overrides the top-level setting for this protocol. Optional.
 

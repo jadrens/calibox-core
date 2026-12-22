@@ -23,65 +23,65 @@ capture: {}
 proxy: {}
 ```
 
-The configuration file must have the extension `.yaml` or `.yml`. Relative paths are resolved from the directory of the configuration file. The root struct uses `#[serde(deny_unknown_fields, rename_all = "kebab-case")]`, so a file with unknown fields fails validation.
+The configuration file must have the extension `.yaml` or `.yml`. Relative paths are resolved from the directory of the configuration file. A misspelled or unknown field is an error, not a warning.
 
-**`config`**: [ConfigObject](/docs/config/config/)
+**`config`**: [`object`](/docs/config/config/)
 
 Data directory, logging, process lookup, persistence and updates.
 
-**`perf`**: [PerfObject](/docs/config/perf/)
+**`perf`**: [`object`](/docs/config/perf/)
 
 Performance profile, IP and domain matchers, cache sizes, allocator settings and SIMD selection. The default is `profile: client` (alias `balanced`).
 
-**`stats`**: [StatsObject](/docs/config/stats/)
+**`stats`**: [`object`](/docs/config/stats/)
 
 Switches for traffic accounting and its persistence in `stat.db`. By default they follow `api.enable`.
 
-**`api`**: [ApiObject](/docs/config/api/)
+**`api`**: [`object`](/docs/config/api/)
 
 The REST and WebSocket controller, and the static files served at `/ui`. The default is `enable: false`. See [WebAPI](/docs/other/webapi/).
 
-**`users`**: \[[UserObject](/docs/config/users/)\]
+**`users`**: [`list of objects`](/docs/config/users/)
 
 Global users and their shared `traffic-limit` quotas. The default is an empty array.
 
-**`inbounds`**: \[[InboundObject](/docs/config/inbounds/)\]
+**`inbounds`**: [`list of objects`](/docs/config/inbounds/)
 
 Inbound listeners. Required. Must contain at least 1 item.
 
-**`outbounds`**: \[[OutboundObject](/docs/config/outbounds/)\]
+**`outbounds`**: [`list of objects`](/docs/config/outbounds/)
 
 Outbound nodes. `DIRECT` and `REJECT` are built in and can be overridden by name.
 
-**`groups`**: \[[GroupObject](/docs/config/group/)\]
+**`groups`**: [`list of objects`](/docs/config/group/)
 
 `select` groups for choosing outbounds and `dialer` groups for proxy chains. The default is an empty array.
 
-**`route`**: `[string]`
+**`route`**: `list of strings`
 
 Routing rules, `SLOT` anchors and `LUA` scripts, in order. Required. Must contain at least 1 item. See [route](/docs/config/route/).
 
-**`qos`**: [QosObject](/docs/config/qos/)
+**`qos`**: [`object`](/docs/config/qos/)
 
 Weighted bandwidth sharing and rate limits per route rule. Default `enable: false`.
 
-**`dns`**: [DnsObject](/docs/config/dns/)
+**`dns`**: [`object`](/docs/config/dns/)
 
 The dual-stack Fake-IP DNS server, its upstreams, static `hosts` and port 53 hijacking. The default is `enable: true` on `127.0.0.1:1053`.
 
-**`sniffer`**: [SnifferObject](/docs/config/sniffer/)
+**`sniffer`**: [`object`](/docs/config/sniffer/)
 
 Reads the domain from the HTTP `Host` header, the TLS SNI or the QUIC Initial SNI. The default is `enable: false`.
 
-**`mitm`**: [MitmObject](/docs/config/mitm/)
+**`mitm`**: [`object`](/docs/config/mitm/)
 
 Local HTTPS decryption, the root CA and rewrite rules. The default is `enable: false`.
 
-**`capture`**: [CaptureObject](/docs/config/capture/)
+**`capture`**: [`object`](/docs/config/capture/)
 
 Records HTTP traffic, and HTTPS traffic decrypted by MITM, in a ring buffer. The default is `enable: false`.
 
-**`proxy`**: [ProxyObject](/docs/config/tun/)
+**`proxy`**: [`object`](/docs/config/tun/)
 
 TUN capture (`tun`) and the GNOME system proxy (`system-proxy`). Disabled by default.
 

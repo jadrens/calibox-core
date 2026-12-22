@@ -40,9 +40,9 @@ TUN 流量所属的入站名称，写入 `Flow.inbound`．必填，必须是已�
 
 **`device`**: `string`
 
-TUN 网卡名，长度为 `1..=15` 字节．默认为 `calibox0`．创建和配置网卡需要 `CAP_NET_ADMIN`．
+TUN 网卡名，长度为 `1–15` 字节．默认为 `calibox0`．创建和配置网卡需要 `CAP_NET_ADMIN`．
 
-**`file-descriptor`**: `int32`
+**`file-descriptor`**: `integer`
 
 继承由外部打开的 TUN fd，无需 root．可选．该 fd 必须是非阻塞的原始 IP TUN．不能与 `enable-auto-route` 或 `enable-auto-redirect` 同时使用．
 
@@ -50,55 +50,55 @@ TUN 网卡名，长度为 `1..=15` 字节．默认为 `calibox0`．创建和配�
 
 TUN 使用的协议栈．可选值为 `smoltcp`、`mixed` 和 `system`．默认为 `smoltcp`．不支持 `gvisor`．
 
-**`mtu`**: `uint16`
+**`mtu`**: `integer`
 
 TUN 网卡的 MTU．默认为 `1500`．仅使用 IPv4 时必须 `>= 576`，包含 IPv6 时必须 `>= 1280`．
 
-**`addresses`**: `[string]`
+**`addresses`**: `字符串列表`
 
 TUN 网卡的地址，由单播 CIDR 组成．默认为 `['172.19.0.1/32']`．不能落在 Fake-IP 池内．
 
 使用 `mixed` 或 `system` 协议栈，或者开启 `enable-auto-route` 时，必须包含非回环地址．
 
-**`enable-auto-route`**: `bool`
+**`enable-auto-route`**: `boolean`
 
 是否通过 `NETLINK_ROUTE` 自动安装策略路由．默认为 `false`．需要 `CAP_NET_ADMIN`．
 
-**`enable-auto-redirect`**: `bool`
+**`enable-auto-redirect`**: `boolean`
 
 是否通过 `nf_tables` 在内核中透明重定向 TCP．默认为 `false`．仅支持 Linux 和 Android，需要 `CAP_NET_ADMIN`．
 
-**`enable-strict-route`**: `bool`
+**`enable-strict-route`**: `boolean`
 
 是否为未配置的地址族写入 `unreachable default` 路由．默认为 `false`．依赖 `enable-auto-route`．
 
-**`enable-auto-route-lan`**: `bool`
+**`enable-auto-route-lan`**: `boolean`
 
 是否同时接管局域网直连子网．默认为 `false`，即豁免这些子网．仅支持 Linux．
 
 > 注意：设置 `enable-auto-route-lan: true` 之前，必须先在 `route-exclude-address` 中排除网关和必要的管理网段，否则会断网．
 
-**`route-exclude-address`**: `[string]`
+**`route-exclude-address`**: `字符串列表`
 
 不接管的目标 CIDR 列表．默认为 `[]`．条目不能重复，不能为 `/0`，也不能包含主机位．依赖 `enable-auto-route` 或 `enable-auto-redirect`．
 
-**`exclude-interface`**: `[string]`
+**`exclude-interface`**: `字符串列表`
 
 不接管的入站网卡名，如 `docker0` 和 `ap0`．默认为 `[]`．
 
-**`exclude-uid`**: `[uint32]`
+**`exclude-uid`**: `整数列表`
 
 不接管的 UID 列表．默认为 `[]`．
 
-**`exclude-uid-range`**: `[string]`
+**`exclude-uid-range`**: `字符串列表`
 
 不接管的 UID 闭区间列表．默认为 `[]`．格式为 `'start:end'` 或 `'start-end'`，要求 `start <= end`．
 
-**`routing-mark`**: `uint32`
+**`routing-mark`**: `integer`
 
-为出站与 DNS 套接字设置的 `SO_MARK`，用于防止流量回环．默认为 `2026`，取值范围为 `1..=2147483647`．修改后需要重启进程．
+为出站与 DNS 套接字设置的 `SO_MARK`，用于防止流量回环．默认为 `2026`，取值范围为 `1–2147483647`．修改后需要重启进程．
 
-**`enable-endpoint-independent-nat`**: `bool`
+**`enable-endpoint-independent-nat`**: `boolean`
 
 是否为命中 `DIRECT` 的 TUN UDP 会话启用 Fullcone NAT．默认为 `false`．
 
@@ -112,15 +112,15 @@ ICMP 的处理方式．默认为 `blackhole`．
 - `direct`：带上 `routing-mark` 直接发送．
 - `<网卡名>`：绑定指定网卡直接发送，需要 `CAP_NET_RAW`．
 
-**`max-tcp-sessions`**: `usize`
+**`max-tcp-sessions`**: `integer`
 
 并发 TCP 会话数上限，与 `auto-redirect` 共享．默认为 `8192`，`0` 表示不限制．
 
-**`max-udp-sessions`**: `usize`
+**`max-udp-sessions`**: `integer`
 
 并发 UDP 会话数上限．默认为 `2048`，`0` 表示不限制．
 
-### SystemProxyObject
+### `proxy.system-proxy`
 
 ```yaml
 proxy:

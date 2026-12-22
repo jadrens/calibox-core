@@ -16,11 +16,11 @@ api:
 
 The Clash-compatible REST and WebSocket API. It also serves the web dashboard. See [WebAPI](/docs/other/webapi/) for the endpoints.
 
-**`enable`**: `bool`
+**`enable`**: `boolean`
 
 Whether to enable the HTTP and WebSocket controller. Default value is `false`.
 
-**`listen`**: `SocketAddr`
+**`listen`**: `IP:port`
 
 The address the controller listens on. Default value is `127.0.0.1:19090`. A non-loopback address requires a non-empty `secret`.
 
@@ -32,6 +32,6 @@ The Bearer token used to authenticate requests. WebSocket endpoints also accept 
 
 The directory of the static dashboard, served at `/ui/` without authentication. Relative paths are resolved from the directory of the YAML file. Optional.
 
-**`redact-logs`**: `bool`
+**`redact-logs`**: `boolean`
 
 Whether to redact passwords, private keys and secrets in log streams. Default value is `true`.

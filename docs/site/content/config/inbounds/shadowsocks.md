@@ -1,0 +1,233 @@
+---
+title: Shadowsocks 入站
+sidebar_position: 14.06
+description: Shadowsocks 与 SS2022 监听端．
+tag: inbounds
+---
+
+# Shadowsocks 入站
+
+```yaml
+inbounds:
+  - name: local-ss
+    type: ss                # 或 ss2022
+    listen: '127.0.0.1:17895'
+    # interface-name: eth0  # 绑定网卡
+    cipher: aes-128-gcm     # ss2022 使用 2022-blake3-aes-128-gcm 等
+    password: '<password>'  # ss2022 填写 Base64 密钥
+    # user: alice           # 代替 password，引用顶层 users
+    enable-udp: true
+    enable-tfo: false
+
+    # --- 传输方式默认为 TCP，也可以使用 simple-obfs ---
+    # transport:
+    #   type: tcp-plug-obfs
+    #   config:
+    #     mode: http        # http | tls
+    #     host: cover.example.org
+    #     uri: /
+
+    # --- 或 v2ray-plugin ---
+    # transport:
+    #   type: ws-plug-v2ray
+    #   config:
+    #     host: ws.example.org
+    #     path: /ws
+    #     tls: true
+    #     certificate: ./certs/fullchain.pem
+    #     private-key: ./certs/key.pem
+    #     mode: websocket
+
+    # --- 或外部 SIP003 插件 ---
+    # transport:
+    #   type: tcp-plug-sip003
+    #   config:
+    #     plugin: /usr/local/bin/my-plugin
+    #     opts: 'mode=example'
+
+    # --- 或 ADTP ---
+    # transport:
+    #   type: adtp-udp      # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun
+    #   config:
+    #     <!-- quote: yaml-adtp-common -->
+    #     <!-- quote: yaml-adtp-server -->
+
+    # --- 或显式写明 TCP ---
+    # transport:
+    #   type: tcp
+```
+
+`ss` 对应 SIP004 AEAD，`ss2022` 对应 SIP022．两者字段相同，只有 `cipher` 的取值和 `password` 的格式不同．协议细节见 [Shadowsocks](/docs/protocols/shadowsocks/)．
+
+**`name`**: `string`
+
+入站名称．必填，不能重复．供 `IN-NAME`、`proxy.tun.inbound` 和 `proxy.system-proxy.inbound` 引用．
+
+**`type`**: `string`
+
+必填，填写 `ss` 或 `ss2022`．
+
+**`listen`**: `string`
+
+监听地址，格式为 `IP:port`．必填．端口 `< 1024` 时需要 `CAP_NET_BIND_SERVICE`．
+
+**`interface-name`**: `string`
+
+监听套接字绑定的网卡名，长度为 `1–15` 字节．可选．通过 `SO_BINDTODEVICE` 绑定，需要 `CAP_NET_RAW`．绑定不同网卡的入站可以使用相同端口．
+
+**`cipher`**: `string`
+
+加密套件．必填．可选值取决于入站类型．
+
+- `ss` 的标准套件为 `aes-128-gcm`、`aes-256-gcm` 和 `chacha20-ietf-poly1305`．
+- `ss` 的 Calibox 专有套件为 `none`、`plain`、`chacha8-lite`、`chacha8-ietf-poly1305` 和 `chacha12-ietf-poly1305`．
+- `ss2022` 的标准套件为 `2022-blake3-aes-128-gcm`（16B 密钥）、`2022-blake3-aes-256-gcm`（32B 密钥）和 `2022-blake3-chacha20-poly1305`（32B 密钥）．
+- `ss2022` 的 Calibox 专有套件为 `2022-blake3-none`、`2022-blake3-chacha8-lite`、`2022-blake3-chacha8-poly1305` 和 `2022-blake3-chacha12-poly1305`，密钥可以为 16B 或 32B．
+
+> 注意：Calibox 专有套件不兼容标准客户端，只能在两端都是 Calibox 时使用．
+
+**`password`**: `string`
+
+共享口令或主密钥．不能与 `user` 同时使用．
+
+- `ss` 使用预共享口令．套件为 `none` 或 `plain` 时可以留空．
+- `ss2022` 使用 Base64 编码的主密钥，长度必须与 `cipher` 匹配．
+
+使用 `ss2022` 时，服务端与客户端的密钥相同，可以用以下命令生成（`aes-128` 方式用 `16`，其他方式用 `32`）：
+
+```sh
+openssl rand -base64 16
+```
+
+**`user`**: `string` | `object`
+
+引用顶层 `users` 中的用户口令．可选．不能与 `password` 同时使用．
+
+**`enable-udp`**: `boolean`
+
+是否在同一端口监听原生 UDP，并接受 UoT（UDP-over-TCP）．默认为 `true`．
+
+**`enable-tfo`**: `boolean`
+
+是否启用 TCP Fast Open．默认为 `false`．
+
+**`transport`**: [`object`](#transport)
+
+传输方式与插件．可选，省略时为 `tcp`．
+
+## `transport`
+
+```yaml
+transport:
+  type: tcp-plug-obfs   # 选择一种传输
+  config:               # 该传输的参数
+    mode: http
+```
+
+先选 `type`，再按对应小节填写 `config`．两端的 `type` 必须一致．
+
+| `type` | 用途 |
+| --- | --- |
+| `tcp` | 原生 TCP，没有 `config`．默认值 |
+| [`tcp-plug-obfs`](#type-tcp-plug-obfs) | 内置的 simple-obfs，伪装成 HTTP 或 TLS |
+| [`ws-plug-v2ray`](#type-ws-plug-v2ray) | 内置的 v2ray-plugin，使用 WebSocket |
+| [`tcp-plug-sip003`](#type-tcp-plug-sip003) | 外部 SIP003 插件 |
+| [`adtp-*`](#type-adtp) | ADTP，用于高丢包或 UDP 限速的线路 |
+
+插件的 `config` 也可以写成以分号分隔的 SIP003 字符串．
+
+### `type: tcp-plug-obfs`
+
+```yaml
+transport:
+  type: tcp-plug-obfs
+  config:
+    mode: http
+    host: cover.example.org
+    uri: /
+```
+
+**`mode`**: `string`
+
+伪装方式．可选值为 `http` 和 `tls`．默认为 `http`．
+
+**`host`**: `string`
+
+伪装使用的域名．
+
+**`uri`**: `string`
+
+`http` 方式的请求路径．默认为 `/`．
+
+### `type: ws-plug-v2ray`
+
+```yaml
+transport:
+  type: ws-plug-v2ray
+  config:
+    host: ws.example.org
+    path: /ws
+    tls: true
+    certificate: ./certs/fullchain.pem
+    private-key: ./certs/key.pem
+```
+
+**`host`**: `string`
+
+WebSocket 请求的域名．
+
+**`path`**: `string`
+
+WebSocket 路径，两端一致．默认为 `/`．
+
+**`tls`**: `boolean`
+
+是否使用 TLS．默认为 `false`．
+
+**`certificate` / `private-key`**: `string`
+
+证书与私钥，填写文件路径或 PEM 文本．`tls: true` 时必填．
+
+**`mode`**: `string`
+
+固定为 `websocket`，可以省略．
+
+### `type: tcp-plug-sip003`
+
+```yaml
+transport:
+  type: tcp-plug-sip003
+  config:
+    plugin: /usr/local/bin/my-plugin
+    opts: 'mode=example'
+```
+
+**`plugin`**: `string`
+
+插件的可执行文件．必填．
+
+**`opts`**: `string` | `object`
+
+插件参数，通过 `SS_PLUGIN_OPTIONS` 传给插件．可选．
+
+> 注意：该传输不支持 `interface-name`．
+
+### `type: adtp-*`
+
+```yaml
+transport:
+  type: adtp-udp
+  config:
+    mode: fec
+    startup: normal
+```
+
+- `adtp-udp`：标准 UDP，不需要特权．
+- `adtp-ftcp-mimic`：用 eBPF TCX/XDP 构造 Fake-TCP．需要 `CAP_BPF` 和 `CAP_NET_ADMIN`，以及 Linux 5.10+．
+- `adtp-ftcp-tun`：用用户态 TUN 和 `nf_tables` NAT 构造 Fake-TCP．需要 `CAP_NET_ADMIN`．
+
+三者的 `config` 字段相同．协议细节见 [ADTP](/docs/protocols/adtp/)．
+
+<!-- quote: adtp-common -->
+
+<!-- quote: adtp-server -->

@@ -146,19 +146,18 @@ export default function TableOfContents() {
   const trackRef = useRef<HTMLDivElement>(null);
   const markerRef = useRef<HTMLDivElement>(null);
 
-  const activeAncestorIds = useMemo(() => {
-    const result = new Set<string>();
-    const revealActiveBranch = (items: Heading[]): boolean =>
-      items.some((heading) => {
-        if (heading.id === activeHeadingId) return true;
-        if (revealActiveBranch(heading.children)) {
-          result.add(heading.id);
-          return true;
-        }
-        return false;
+  // The page title and the sections being read. Joined, so that moving between fields of one section
+  // keeps sections the reader opened by hand.
+  const openPath = useMemo(() => {
+    const path: string[] = headings.filter((h) => h.level === 1).map((h) => h.id);
+    const walk = (items: Heading[]): boolean =>
+      items.some((h) => {
+        if (h.id !== activeHeadingId && !walk(h.children)) return false;
+        if (h.children.length > 0 && !path.includes(h.id)) path.push(h.id);
+        return true;
       });
-    revealActiveBranch(headings);
-    return result;
+    walk(headings);
+    return path.join("\n");
   }, [headings, activeHeadingId]);
 
   useEffect(() => {
@@ -167,34 +166,8 @@ export default function TableOfContents() {
   }, []);
 
   useEffect(() => {
-    if (headings.length === 0) return;
-
-    const tryExpanded = new Set<string>();
-    let itemCount = 0;
-    const MAX_DEFAULT_EXPANDED = 60;
-
-    const walk = (items: Heading[]) => {
-      for (const h of items) {
-        if (itemCount >= MAX_DEFAULT_EXPANDED) return;
-        itemCount++;
-        if (h.children.length > 0) {
-          tryExpanded.add(h.id);
-          walk(h.children);
-        }
-      }
-    };
-    walk(headings);
-
-    setExpandedIds(tryExpanded);
-  }, [headings]);
-
-  useEffect(() => {
-    if (activeAncestorIds.size === 0) return;
-    setExpandedIds((current) => {
-      if ([...activeAncestorIds].every((id) => current.has(id))) return current;
-      return new Set([...current, ...activeAncestorIds]);
-    });
-  }, [activeAncestorIds]);
+    setExpandedIds(new Set(openPath.split("\n")));
+  }, [openPath]);
 
   useEffect(() => {
     if (!activeHeadingId || !listRef.current) return;
