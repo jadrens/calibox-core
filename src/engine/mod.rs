@@ -593,6 +593,7 @@ impl Engine {
             }
             "sniffing" => Some(json!(cfg.sniffer.enable)),
             "unified-delay" => Some(json!(cfg.config.unified_delay)),
+            "allow-lan" => cfg.allow_lan().map(|v| json!(v)),
             "stats.persist" => Some(json!(base_stats.persist)),
             "stats.users" => Some(json!(base_stats.users)),
             "stats.connections" => Some(json!(base_stats.connections)),

@@ -885,3 +885,92 @@ async fn dynamic_persist_toggle_and_overrides_management_work_across_restarts() 
     })
     .await?
 }
+
+/// `127.0.0.2` reaches a wildcard listener but not one bound to `127.0.0.1`.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn allow_lan_rebinds_local_proxies_and_survives_restart() -> Result<()> {
+    timeout(Duration::from_secs(20), async {
+        let dir = tempfile::tempdir()?;
+        let proxy_addr = reserve_port().await?;
+        let server_addr = reserve_port().await?;
+        let controller_addr = reserve_port().await?;
+        let cfg_path = dir.path().join("config.yaml");
+        let cfg = json!({
+            "config": {
+                "data-dir": dir.path().join("data"),
+                "enable-persist-runtime-config": true
+            },
+            "api": { "enable": true, "listen": controller_addr },
+            "dns": { "enable": false },
+            "inbounds": [
+                { "name": "local", "type": "mixed", "listen": proxy_addr },
+                {
+                    "name": "server", "type": "ss", "listen": server_addr,
+                    "cipher": "aes-128-gcm", "password": "test"
+                }
+            ],
+            "route": ["MATCH,DIRECT"]
+        });
+        std::fs::write(&cfg_path, cfg.to_string())?;
+        let client = Client::builder().no_proxy().build()?;
+        let other = |addr: SocketAddr| SocketAddr::from(([127, 0, 0, 2], addr.port()));
+        let reachable = |addr: SocketAddr| async move { TcpStream::connect(addr).await.is_ok() };
+        let configs = "/configs";
+
+        let child = start_core(&cfg_path, proxy_addr, controller_addr).await?;
+        let state = api_json(&client, controller_addr, Method::GET, configs, None, 200).await?;
+        assert_eq!(state["allow-lan"], false);
+        assert!(!reachable(other(proxy_addr)).await);
+
+        let invalid = Some(json!({ "allow-lan": "yes" }));
+        api_json(
+            &client,
+            controller_addr,
+            Method::PATCH,
+            configs,
+            invalid,
+            400,
+        )
+        .await?;
+
+        let enable = Some(json!({ "allow-lan": true }));
+        api_json(
+            &client,
+            controller_addr,
+            Method::PATCH,
+            configs,
+            enable,
+            204,
+        )
+        .await?;
+        let state = api_json(&client, controller_addr, Method::GET, configs, None, 200).await?;
+        assert_eq!(state["allow-lan"], true);
+        assert!(reachable(other(proxy_addr)).await);
+        assert!(reachable(proxy_addr).await);
+        assert!(
+            !reachable(other(server_addr)).await,
+            "server inbound must not move"
+        );
+        stop_core(child).await?;
+
+        let child = start_core(&cfg_path, proxy_addr, controller_addr).await?;
+        assert!(reachable(other(proxy_addr)).await);
+        let path = "/configs/overrides";
+        let list = api_json(&client, controller_addr, Method::GET, path, None, 200).await?;
+        assert_eq!(list["items"][0]["key"], "allow-lan");
+        assert_eq!(list["items"][0]["value"], true);
+        assert_eq!(list["items"][0]["base_value"], false);
+
+        // A YAML reload keeps the override; resetting it returns to the configured address.
+        let reload = Some(json!({ "path": "", "payload": "" }));
+        api_json(&client, controller_addr, Method::PUT, configs, reload, 204).await?;
+        assert!(reachable(other(proxy_addr)).await);
+        let path = "/configs/overrides/allow-lan";
+        api_json(&client, controller_addr, Method::DELETE, path, None, 200).await?;
+        assert!(!reachable(other(proxy_addr)).await);
+        assert!(reachable(proxy_addr).await);
+        stop_core(child).await
+    })
+    .await?
+}
