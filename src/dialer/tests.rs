@@ -743,3 +743,68 @@ route: ['MATCH,pick']
         assert!(non_dialer.is_empty());
         Ok(())
     }
+
+    /// Both direct dial paths must set the algorithm on their own socket, and
+    /// a node without `tcp-congestion` must keep the system default.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn direct_tcp_congestion_applies_to_each_dialed_socket() -> Result<()> {
+        use std::os::fd::AsRawFd;
+        fn algorithm(stream: &tokio::net::TcpStream) -> String {
+            let mut name = [0u8; 16];
+            let mut len = name.len() as libc::socklen_t;
+            // SAFETY: `name` and `len` outlive the call and describe the same buffer.
+            let rc = unsafe {
+                libc::getsockopt(
+                    stream.as_raw_fd(),
+                    libc::IPPROTO_TCP,
+                    libc::TCP_CONGESTION,
+                    name.as_mut_ptr().cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0);
+            let end = name.iter().position(|b| *b == 0).unwrap_or(name.len());
+            String::from_utf8_lossy(&name[..end]).into_owned()
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let system = algorithm(&tokio::net::TcpStream::connect(addr).await?);
+        let available =
+            std::fs::read_to_string("/proc/sys/net/ipv4/tcp_available_congestion_control")?;
+        let has_bbr = available.split_whitespace().any(|name| name == "bbr");
+
+        for (json, configured) in [
+            (r#"{"tcp-congestion":{"prefer":"kernel"}}"#, true),
+            ("{}", false),
+        ] {
+            let options: calibox_outbound::DirectOptions = serde_json::from_str(json)?;
+            let dns = calibox_dns::Resolver::new(calibox_dns::Config::default(), "")?;
+            let handlers: [Arc<dyn Handler>; 2] = [
+                Arc::new(calibox_outbound::Direct::with_options(dns, options.clone())),
+                Arc::new(DirectDialer::new(None, options, Default::default())),
+            ];
+            for handler in handlers {
+                let stream = handler
+                    .connect(Flow {
+                        user: None,
+                        inbound: "test".into(),
+                        source: addr,
+                        host: addr.ip().to_string(),
+                        port: addr.port(),
+                    })
+                    .await?;
+                let stream = (stream.as_ref() as &dyn std::any::Any)
+                    .downcast_ref::<tokio::net::TcpStream>()
+                    .expect("direct returns the raw socket for splice");
+                let got = algorithm(stream);
+                if !configured {
+                    assert_eq!(got, system);
+                } else if has_bbr {
+                    assert_eq!(got, "bbr");
+                }
+            }
+        }
+        Ok(())
+    }

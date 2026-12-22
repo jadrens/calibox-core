@@ -629,6 +629,10 @@ outbounds:                                      # Outbound node list (DIRECT and
     #   # enable-prioritize-ipv6: true          # [optional] Explicitly prefer IPv6 (true) or IPv4 (false); follows dns.prefer when omitted
     #   interleave: 1                           # Number of same-family addresses interleaved in the first round (1..=8, default 1)
     #   max-concurrent-try: 4                   # Max concurrent connection attempts per dial (1..=16, default 4)
+    # tcp-congestion:                           # [optional] Congestion control for direct TCP; only affects local -> target (uploads); omitted = system default; same fields as VLESS tcp-congestion
+    #   algorithm: bbr                          # Algorithm: bbr (default) | brutal | system
+    #   bbr-profile: aggressive                 # eBPF BBR profile: conservative | standard (default) | aggressive | insane
+    #   warm-start: false                       # Direct reaches many targets; false keeps them out of the shared warm start history (default true)
 
   - name: REJECT                                # Outbound name
     type: reject                                # Outbound type: reject (drops the connection immediately; binding and dial parameters are not configurable)

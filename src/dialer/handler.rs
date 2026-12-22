@@ -23,6 +23,7 @@ pub(super) struct DirectDialer {
     resolver: Option<Arc<calibox_transport::net::HostResolver>>,
     pub(super) options: calibox_outbound::DirectOptions,
     pub(super) happy_eyeballs: Option<calibox_transport::net::HappyEyeballs>,
+    congestion: Option<calibox_outbound::DirectCongestion>,
     bind: calibox_transport::net::BindOptions,
 }
 
@@ -33,10 +34,12 @@ impl DirectDialer {
         bind: calibox_transport::net::BindOptions,
     ) -> Self {
         let happy_eyeballs = options.happy_eyeballs();
+        let congestion = options.congestion();
         Self {
             resolver,
             options,
             happy_eyeballs,
+            congestion,
             bind,
         }
     }
@@ -51,15 +54,17 @@ impl Handler for DirectDialer {
             self.resolver.as_deref(),
         )
         .await?;
-        Ok(Box::new(
-            calibox_transport::net::connect_addresses_with_bind(
-                addresses.as_slice(),
-                self.options.tfo,
-                self.happy_eyeballs.as_ref(),
-                &self.bind,
-            )
-            .await?,
-        ))
+        let socket = calibox_transport::net::connect_addresses_with_bind(
+            addresses.as_slice(),
+            self.options.tfo,
+            self.happy_eyeballs.as_ref(),
+            &self.bind,
+        )
+        .await?;
+        if let Some(congestion) = &self.congestion {
+            congestion.apply(&socket);
+        }
+        Ok(Box::new(socket))
     }
 
     async fn associate(&self, flow: Flow) -> Result<Option<Association>> {

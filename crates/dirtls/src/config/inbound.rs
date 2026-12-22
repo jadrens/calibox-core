@@ -1,9 +1,9 @@
 use super::{
+    limit::LimitFallback,
     parsers::{
         EmptyConfig, VerLimit, client_version, enabled, mldsa65_seed, short_id, user_id, xhttp_alpn,
     },
-    tcp_cc::{TcpCongestionConfig, tcp_congestion},
-    units::LimitFallback,
+    tcp_cc::tcp_congestion,
 };
 use crate::{
     RealityServer, Server, ServerMode, StandardServer, TargetTemplateCache,
@@ -16,6 +16,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use calibox_reality::RealityServerConfig;
+use calibox_transport::net::TcpCongestionConfig;
 use serde::Deserialize;
 use std::{collections::HashMap, sync::Mutex};
 use x25519_dalek::StaticSecret;
