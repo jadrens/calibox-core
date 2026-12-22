@@ -1,6 +1,5 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -66,7 +65,7 @@ pub(crate) struct RouteCacheKey {
     network: Option<Box<str>>,
     inbound: Option<Box<str>>,
     process: Option<Box<str>>,
-    process_path: Option<Box<str>>,
+    process_path: Option<Vec<u8>>,
     uid: Option<u32>,
     source_ip: Option<IpAddr>,
     user: Option<Box<str>>,
@@ -92,15 +91,29 @@ pub(crate) fn build_key(
             .inbound
             .then(|| ctx.inbound.as_str().into()),
         process: if mask.process {
-            name.map(|n| n.to_ascii_lowercase().into_boxed_str())
+            #[cfg(windows)]
+            {
+                name.map(|n| n.to_ascii_lowercase().into_boxed_str())
+            }
+            #[cfg(not(windows))]
+            {
+                name.map(Into::into)
+            }
         } else {
             None
         },
         process_path: if mask.process {
-            ctx.process
-                .as_deref()
-                .and_then(Path::to_str)
-                .map(|p| p.to_ascii_lowercase().into_boxed_str())
+            ctx.process.as_deref().map(|path| {
+                let raw = path.as_os_str().as_encoded_bytes();
+                #[cfg(windows)]
+                {
+                    raw.iter().map(u8::to_ascii_lowercase).collect()
+                }
+                #[cfg(not(windows))]
+                {
+                    raw.to_vec()
+                }
+            })
         } else {
             None
         },
@@ -378,12 +391,15 @@ impl AdaptiveRouteCache {
         }
     }
 
-    /// Evict expired (and, under dynamic scaling, idle) entries and shrink capacity if warranted.
-    /// Returns `true` if entries were removed or memory was shrunk.
+    /// Evict expired (and, under dynamic scaling, idle) entries, adjust capacity,
+    /// decay hit/miss counters, and shrink backing storage if warranted.
+    /// Returns `true` only when backing container capacity actually shrank.
     pub fn maintain(&self, now: Instant, idle_timeout: Duration) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.max_cap == 0 {
+            return false;
+        }
         let before_len = state.entries.len();
-        let old_cap = state.current_cap;
         let dynamic = state.dynamic_scaling;
 
         state.entries.retain(|_, entry| {
@@ -399,7 +415,10 @@ impl AdaptiveRouteCache {
         let mut removed = before_len - state.entries.len();
 
         if dynamic && (state.is_miss_flood() || state.entries.len() < state.current_cap / 4) {
-            state.current_cap = (state.current_cap / 2).max(state.min_cap);
+            let floor = state.min_cap.max(1).min(state.max_cap);
+            if state.current_cap > floor {
+                state.current_cap = (state.current_cap / 2).max(floor);
+            }
         }
 
         if state.entries.len() > state.current_cap {
@@ -414,14 +433,19 @@ impl AdaptiveRouteCache {
             state.compact_order();
         }
 
-        let shrunk_or_removed = removed > 0 || state.current_cap < old_cap;
-        if shrunk_or_removed && state.entries.capacity() > 2 * state.entries.len().max(state.min_cap)
-        {
+        state.hits >>= 1;
+        state.misses >>= 1;
+
+        let threshold = state.entries.len().max(state.min_cap).saturating_mul(2);
+        if state.entries.capacity() > threshold {
+            let entries_cap_before = state.entries.capacity();
+            let order_cap_before = state.order.capacity();
             state.entries.shrink_to_fit();
             state.order.shrink_to_fit();
-            return true;
+            return state.entries.capacity() < entries_cap_before
+                || state.order.capacity() < order_cap_before;
         }
-        shrunk_or_removed
+        false
     }
 
     /// Return `(entries, current_cap, hits, misses)`.
@@ -599,9 +623,169 @@ mod tests {
         assert!(cache.get(&k1, t0 + Duration::from_secs(10)).is_none());
         assert_eq!(cache.metrics().0, 1);
 
-        // At t0+15s, k2 expires and maintain removes it.
-        assert!(cache.maintain(t0 + Duration::from_secs(15), Duration::from_secs(100)));
+        // At t0+15s, k2 expires and maintain removes it without shrinking backing capacity (L1).
+        assert!(!cache.maintain(t0 + Duration::from_secs(15), Duration::from_secs(100)));
         assert_eq!(cache.metrics().0, 0);
+    }
+
+    #[test]
+    fn m1_decay_recovers_from_cold_flood_and_reacts_to_late_flood() {
+        // Part 1: Cold-start miss flood shrinks/stays at floor, then decays so steady hits recover.
+        let cache = AdaptiveRouteCache::new(
+            4,
+            64,
+            Duration::from_secs(300),
+            true,
+            CacheKeyMask::default(),
+        );
+        let t0 = Instant::now();
+        let info = dummy_info("PROXY");
+
+        for i in 0..200u32 {
+            let ti = t0 + Duration::from_millis(u64::from(i));
+            let k = host_key(&format!("cold-{i}.example"));
+            assert!(cache.get(&k, ti).is_none());
+            cache.insert(k, "PROXY", Arc::clone(&info), ti);
+        }
+        assert_eq!(cache.metrics().1, 4);
+
+        let t1 = t0 + Duration::from_secs(1);
+        // Maintain decays stale misses without evicting live entries (idle_timeout > 0).
+        for _ in 0..5 {
+            cache.maintain(t1, Duration::from_secs(600));
+        }
+        assert!(cache.metrics().3 <= 10);
+
+        // Steady hits on the 4 surviving entries now restore healthy reuse and allow growth.
+        for i in 196..200u32 {
+            let k = host_key(&format!("cold-{i}.example"));
+            assert!(cache.get(&k, t1).is_some());
+        }
+        let grow_key = host_key("recover-grow.example");
+        assert!(cache.get(&grow_key, t1).is_none());
+        cache.insert(grow_key, "PROXY", Arc::clone(&info), t1);
+        assert!(
+            cache.metrics().1 > 4,
+            "cache should recover and grow after decay + hits, metrics={:?}",
+            cache.metrics()
+        );
+
+        // Part 2: Huge historical hits followed by sustained miss flood shrinks within a few ticks.
+        let steady = AdaptiveRouteCache::new(
+            4,
+            64,
+            Duration::from_secs(300),
+            true,
+            CacheKeyMask::default(),
+        );
+        // Seed initial 4 keys and build healthy reuse before expanding to 64.
+        for i in 0..4u32 {
+            let ti = t0 + Duration::from_millis(u64::from(i));
+            let k = host_key(&format!("s{i}.example"));
+            steady.insert(k, "PROXY", Arc::clone(&info), ti);
+        }
+        let hot0 = host_key("s0.example");
+        for i in 4..64u32 {
+            let ti = t0 + Duration::from_millis(u64::from(i));
+            assert!(steady.get(&hot0, ti).is_some());
+            let k = host_key(&format!("s{i}.example"));
+            let _ = steady.get(&k, ti);
+            steady.insert(k, "PROXY", Arc::clone(&info), ti);
+        }
+        let t2 = t0 + Duration::from_secs(1);
+        let peak_cap = steady.metrics().1;
+        assert!(peak_cap >= 32, "expected growth, got {peak_cap}");
+
+        for _ in 0..5_000 {
+            assert!(steady.get(&hot0, t2).is_some());
+        }
+
+        let mut shrank_cap = false;
+        for tick in 0..12u32 {
+            for j in 0..100u32 {
+                let k = host_key(&format!("flood-{tick}-{j}.example"));
+                let _ = steady.get(&k, t2);
+            }
+            steady.maintain(t2, Duration::from_secs(600));
+            if steady.metrics().1 < peak_cap {
+                shrank_cap = true;
+                break;
+            }
+        }
+        assert!(
+            shrank_cap,
+            "steady cache with huge prior hits must shrink under sustained miss flood: {:?}",
+            steady.metrics()
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn m2_preserves_process_case_and_non_utf8_unix_paths() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::PathBuf;
+
+        let mask = CacheKeyMask {
+            process: true,
+            ..Default::default()
+        };
+
+        let mut ctx_lower = base_ctx("example.com");
+        ctx_lower.process = Some(PathBuf::from("/opt/app/bin"));
+        let mut ctx_upper = base_ctx("example.com");
+        ctx_upper.process = Some(PathBuf::from("/opt/App/bin"));
+
+        let k_lower_path = build_key(mask, &ctx_lower, Some("example.com"), None, Some("bin"), None);
+        let k_upper_path = build_key(mask, &ctx_upper, Some("example.com"), None, Some("bin"), None);
+        assert_ne!(k_lower_path, k_upper_path);
+
+        let k_lower_name = build_key(mask, &ctx_lower, Some("example.com"), None, Some("app"), None);
+        let k_upper_name = build_key(mask, &ctx_lower, Some("example.com"), None, Some("App"), None);
+        assert_ne!(k_lower_name, k_upper_name);
+
+        let mut ctx_raw_a = base_ctx("example.com");
+        ctx_raw_a.process = Some(PathBuf::from(OsStr::from_bytes(b"/opt/\xff/bin")));
+        let mut ctx_raw_b = base_ctx("example.com");
+        ctx_raw_b.process = Some(PathBuf::from(OsStr::from_bytes(b"/opt/\xfe/bin")));
+
+        let k_raw_a = build_key(mask, &ctx_raw_a, Some("example.com"), None, None, None);
+        let k_raw_b = build_key(mask, &ctx_raw_b, Some("example.com"), None, None, None);
+        assert_ne!(k_raw_a, k_raw_b);
+        assert_eq!(k_raw_a.process_path.as_deref(), Some(&b"/opt/\xff/bin"[..]));
+        assert_eq!(k_raw_b.process_path.as_deref(), Some(&b"/opt/\xfe/bin"[..]));
+    }
+
+    #[test]
+    fn l1_maintain_returns_false_on_single_ttl_expiry_and_true_on_backing_shrink() {
+        let cache = AdaptiveRouteCache::new(
+            4,
+            128,
+            Duration::from_secs(10),
+            false,
+            CacheKeyMask::default(),
+        );
+        let t0 = Instant::now();
+        let info = dummy_info("PROXY");
+
+        // 1 naturally expired entry out of 64 does not shrink backing capacity -> false.
+        cache.insert(host_key("exp-0.example"), "PROXY", Arc::clone(&info), t0);
+        for i in 1..64u32 {
+            cache.insert(
+                host_key(&format!("live-{i}.example")),
+                "PROXY",
+                Arc::clone(&info),
+                t0 + Duration::from_secs(5),
+            );
+        }
+        assert!(!cache.maintain(t0 + Duration::from_secs(10), Duration::from_secs(600)));
+        assert_eq!(cache.metrics().0, 63);
+
+        // When all 63 remaining entries expire, backing capacity actually shrinks -> true.
+        assert!(cache.maintain(t0 + Duration::from_secs(16), Duration::from_secs(600)));
+        assert_eq!(cache.metrics().0, 0);
+        // Once shrunk, subsequent maintain() returns false.
+        assert!(!cache.maintain(t0 + Duration::from_secs(20), Duration::from_secs(600)));
     }
 
     #[test]
