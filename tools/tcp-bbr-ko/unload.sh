@@ -5,7 +5,7 @@ set -eu
 MOD=${1:-tcp_cbcc}
 case "$(cat /proc/sys/net/ipv4/tcp_congestion_control)" in
 bbr | cb_*)
-	echo "still the system default, switch it back first" >&2
+	echo "still the system default, run: setcc.sh cubic" >&2
 	exit 1
 	;;
 esac
