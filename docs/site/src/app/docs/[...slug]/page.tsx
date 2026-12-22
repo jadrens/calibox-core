@@ -7,6 +7,7 @@ import {
   getDocsByCategory,
   getPrevNextDocs,
 } from "@lib/docs";
+import { getAnchorTwins } from "@lib/anchor-twins";
 
 interface PageProps {
   params: Promise<{ slug: string[] }>;
@@ -34,5 +35,13 @@ export default async function DocPage({ params }: PageProps) {
   const groups = getDocsByCategory();
   const { prev, next } = getPrevNextDocs(doc.slug);
 
-  return <DocArticleClient doc={doc} groups={groups} prev={prev} next={next} />;
+  return (
+    <DocArticleClient
+      doc={doc}
+      anchorTwins={getAnchorTwins(slug, "zh")}
+      groups={groups}
+      prev={prev}
+      next={next}
+    />
+  );
 }

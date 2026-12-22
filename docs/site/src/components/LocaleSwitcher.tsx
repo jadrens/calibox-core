@@ -6,6 +6,7 @@ import { IconButton, ListItemIcon, Menu, MenuItem, SvgIcon, Typography } from "@
 import CheckIcon from "@mui/icons-material/Check";
 import { normalizePathname } from "@lib/site";
 import { getLocaleFromPathname, switchLocalePath, UI_STRINGS, type Locale } from "@lib/i18n";
+import { saveReadingPosition } from "./reading/locale-position";
 
 const LOCALE_LABELS: Record<Locale, string> = { zh: "简体中文", en: "English" };
 const LOCALES: readonly Locale[] = ["zh", "en"];
@@ -33,7 +34,11 @@ export default function LocaleSwitcher() {
 
   const handleSelect = (target: Locale) => {
     setAnchorEl(null);
-    if (target !== locale) router.push(switchLocalePath(pathname, target) + window.location.hash);
+    if (target === locale) return;
+    const path = switchLocalePath(pathname, target);
+    // The address bar lags behind scrolling, and translated headings have other ids, so do not copy its hash.
+    const id = saveReadingPosition(path);
+    router.push(id ? `${path}#${encodeURIComponent(id)}` : path, { scroll: false });
   };
 
   return (
