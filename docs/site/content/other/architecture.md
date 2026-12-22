@@ -1,11 +1,11 @@
 ---
 title: 架构与构建
-sidebar_position: 3
+sidebar_position: 4
 ---
 
 # 架构与构建
 
-`calibox-core` 使用 Rust 2024 Edition，由 **18 个独立 crate**（`crates/*`）与 **1 个根装配包**（`src/`）组成。共享 ABI 定义在 `crates/core/src/lib.rs`（`Flow`、`Stream`、`Handler`）。
+`calibox-core` 使用 Rust 2024 Edition 编写，由 18 个独立 crate（`crates/*`）与 1 个根装配包（`src/`）组成．各 crate 共用的 ABI 定义在 `crates/core/src/lib.rs` 中，包括 `Flow`、`Stream` 和 `Handler`．
 
 ## 数据流
 
@@ -35,18 +35,18 @@ Client / Kernel
 | L3 协议装配 | `calibox-inbound`, `calibox-outbound` | 入站监听工厂（含 `tproxy`）、出站构造与拨号链注入 |
 | L4 根运行时 | `calibox-core` (`src/`) | 引擎、热重载、拨号调度、计量、SQLite 状态、CLI、Android C ABI |
 
-关键不变量：
+运行时遵循以下规则：
 
-- 代理拨号失败**绝不回退 `DIRECT`**。
-- `dialer-proxy` 链路最大长度 `16`，快照无锁转发；仅路径未变的节点在重载时复用。
-- Unix 下遇到 `EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM` 进入 **250 ms** 退避窗口，已有连接不受影响。
-- 裸 `DIRECT` TCP 与符合条件的 DirTLS 流在 Linux 下走 `splice(2)` 零拷贝。
+- 代理拨号失败时不会回退到 `DIRECT`．
+- `dialer-proxy` 链路的最大长度为 `16`．转发时读取快照，不加锁．重载时只复用路径未变的节点．
+- 在 Unix 上遇到 `EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM` 时，进入 250 ms 的退避窗口．已有连接不受影响．
+- 在 Linux 上，裸 `DIRECT` TCP 与符合条件的 DirTLS 流使用 `splice(2)` 零拷贝转发．
 
 ## Linux Capabilities 矩阵
 
 | 功能 | 权限 |
 | --- | --- |
-| 高位端口普通入站、`adtp-udp`、`proxy.tun.file-descriptor` | 无特权 |
+| 高位端口普通入站、`adtp-udp`、`proxy.tun.file-descriptor` | 无需特权 |
 | 低位端口（`< 1024`） | `CAP_NET_BIND_SERVICE` |
 | `interface-name`（`SO_BINDTODEVICE`） | `CAP_NET_RAW` |
 | `routing-mark`（`SO_MARK`） | `CAP_NET_ADMIN` 或 `CAP_NET_RAW` |
@@ -78,7 +78,7 @@ WantedBy=multi-user.target
 
 ## 构建
 
-根 `Cargo.toml` release profile：`lto = "thin"`、`codegen-units = 1`、`strip = "symbols"`。
+根 `Cargo.toml` 的 release profile 设置了 `lto = "thin"`、`codegen-units = 1` 和 `strip = "symbols"`．
 
 ```sh
 # 静态 Linux x86-64 musl（无 glibc 版本依赖）
@@ -106,4 +106,4 @@ cargo rustc --locked --release --lib --crate-type cdylib --target aarch64-linux-
 "$ndk/llvm-strip" -o target/libcalibox.so target/aarch64-linux-android/release/libcalibox.so
 ```
 
-验证：`cargo test --workspace`、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`。
+验证时运行 `cargo test --workspace`、`cargo fmt --all -- --check` 和 `cargo clippy --workspace --all-targets -- -D warnings`．

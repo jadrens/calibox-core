@@ -1,8 +1,10 @@
 "use client";
 
 import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { usePathname } from "next/navigation";
 import { IconButton } from "@mui/material";
 import { useTheme, type Theme } from "@theme/ThemeProvider";
+import { getLocaleFromPathname, UI_STRINGS } from "@lib/i18n";
 import SunMoonIcon, { sunMoonColor } from "./SunMoonIcon";
 
 const FULL_MORPH_MS = 650;
@@ -10,6 +12,7 @@ const targetFor = (theme: Theme) => (theme === "dark" ? 0 : 100);
 
 export default function ThemeToggle() {
   const { theme, toggleTheme, getRequestedTheme } = useTheme();
+  const s = UI_STRINGS[getLocaleFromPathname(usePathname() ?? "/")].nav;
   const [progress, setProgress] = useState(() => targetFor(theme));
   const progressRef = useRef(progress);
   const targetRef = useRef(progress);
@@ -86,8 +89,8 @@ export default function ThemeToggle() {
           "--glow-icon": sunMoonColor(progress, 0.75),
         } as CSSProperties
       }
-      aria-label="切换主题"
-      title={theme === "dark" ? "切换到浅色模式" : "切换到深色模式"}
+      aria-label={s.toggleTheme}
+      title={theme === "dark" ? s.toLight : s.toDark}
     >
       <SunMoonIcon progress={progress} glow={false} />
     </IconButton>

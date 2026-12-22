@@ -7,14 +7,12 @@ sidebar_position: 1
 
 ## Definition
 
-ADTP (Adaptive Datagram Transport Protocol, `calibox-adtp`) is a low-latency multiplexed transport built for high packet loss, burst reordering, long fat networks (LFN), and UDP QoS shaping.
+ADTP (Adaptive Datagram Transport Protocol, `calibox-adtp`) is a low-latency multiplexed transport. It targets links with high packet loss, burst reordering, long fat networks (LFN), and UDP QoS shaping.
 
-Core invariants:
-
-- **Fixed 10B base header + on-demand TLV extension**: zero extension overhead on data packets; handshake, negotiation, and auth fields move to optional TLVs.
-- **`cid & 1` dual-mode hard isolation**: the LSB of `conn_id` separates FEC mode (`mode: fec`) from pure retransmission mode (`mode: retransmit`) with no shared state.
-- **Unencrypted data plane by default**: avoids double encryption and 16B tags under `ss2022` / `vless`; optional PSK adds a 16B BLAKE3 keyed MAC in handshake TLVs.
-- **No head-of-line blocking**: outer Fake-TCP advances `seq`/`ack` only and never performs kernel stream reordering.
+- The base header is fixed at 10B. Handshake, negotiation, and auth fields are carried in optional TLVs, so data packets have no extension overhead.
+- The LSB of `conn_id` (`cid & 1`) selects FEC mode (`mode: fec`) or pure retransmission mode (`mode: retransmit`). The two modes share no state.
+- The data plane is not encrypted by default. This avoids double encryption and 16B tags under `ss2022` / `vless`. An optional PSK adds a 16B BLAKE3 keyed MAC to the handshake TLVs.
+- There is no head-of-line blocking. The outer Fake-TCP layer only advances `seq`/`ack`, and the kernel never reorders the stream.
 
 ## Wire Format & Encapsulation
 
@@ -24,47 +22,55 @@ Core invariants:
 | --- | :---: | --- |
 | `ver` | `4b` | Protocol version (`1`) |
 | `pkt_type` | `3b` | Packet type |
-| `ext` | `1b` | `1` appends `ext_len(2B)` + `[len(2B) \| type(2B) \| data]` TLVs; `0` on data path |
+| `ext` | `1b` | `1` appends `ext_len(2B)` + `[len(2B) \| type(2B) \| data]` TLVs. `0` on the data path |
 | `flags` | `6b` | Header flags |
-| `chk2` | `2b` | 2-bit XOR-fold checksum over the first 14 bits (seed `0x01`); invalid packets dropped |
-| `conn_id` | `32b` | Connection ID (`& 1 == 0` FEC, `& 1 == 1` retransmit) |
+| `chk2` | `2b` | 2-bit XOR-fold checksum over the first 14 bits (seed `0x01`). Invalid packets are dropped |
+| `conn_id` | `32b` | Connection ID. `& 1 == 0` is FEC, `& 1 == 1` is retransmit |
 | `packet_number` | `32b` | Monotonic packet number |
 
-Fake-TCP data packets lock `Data Offset = 5` (20B, **no TCP Timestamp**) and prepend `[u16 be_len]` to resist NAPI GRO coalescing.
+Fake-TCP data packets always use `Data Offset = 5`, a 20B header without the TCP Timestamp option. Each packet is prefixed with `[u16 be_len]` to withstand NAPI GRO coalescing.
 
 | Carrier | Outer Proto | Overhead (v4 / v6) | Privileges & Platform | RST Prevention |
 | --- | --- | :---: | --- | --- |
-| `adtp-udp` | UDP (`17`) | `28B / 48B` | Unprivileged, cross-platform | No kernel TCP stack involved |
-| `adtp-ftcp-mimic` | Fake-TCP (`6`) | `42B / 62B` | `CAP_BPF` + `CAP_NET_ADMIN`, Linux 5.10+ | `XDP`/`TCX` rewrites back to UDP pre-stack |
+| `adtp-udp` | UDP (`17`) | `28B / 48B` | Unprivileged, cross-platform | The kernel TCP stack is not involved |
+| `adtp-ftcp-mimic` | Fake-TCP (`6`) | `42B / 62B` | `CAP_BPF` + `CAP_NET_ADMIN`, Linux 5.10+ | `XDP`/`TCX` rewrites packets back to UDP before the stack |
 | `adtp-ftcp-tun` | Fake-TCP (`6`) | `42B` (IPv4) | `CAP_NET_ADMIN` + `/dev/net/tun`, Linux | Isolated `/30` + `nf_tables` NAT |
 
 ## Handshake & Lifecycle
 
 ![ADTP handshake and dual-mode isolation](/diagrams/en/adtp-lifecycle.svg)
 
-1. **Fake-TCP 3-way handshake** (`adtp-ftcp-*`): `SYN` (32B, no TS) → `SYN+ACK` (32B, no TS) → `ACK|PSH` (20B piggybacking 0-RTT `CLIENT_HELLO`).
-2. **0-RTT anti-replay**: verifies `|server_now_ms - client_ts_ms| <= replay-window-ms` (default `30000 ms`) and deduplicates `client_nonce`. Replays receive a stateless `RETRY` for 1-RTT completion.
-3. **Keepalive & RST resilience**: `PING` frames advance `tcp.seq`/`ack` after `keepalive-interval-sec` (default `15s`). Out-of-window RSTs trigger `PATH_CHALLENGE` or outer 4-tuple rebuild preserving `conn_id`.
-4. **Crash cleanup**: `adtp-ftcp-mimic` detaches via `BPF_LINK_CREATE` fd (Linux 6.6+); `adtp-ftcp-tun` drops its table via `NFT_TABLE_F_OWNER`.
+1. `adtp-ftcp-*` starts with a Fake-TCP 3-way handshake. `SYN` and `SYN+ACK` are 32B each and carry no TS. The final `ACK|PSH` has a 20B header and piggybacks the 0-RTT `CLIENT_HELLO`.
+2. The server checks 0-RTT data for replays. It verifies `|server_now_ms - client_ts_ms| <= replay-window-ms` (default `30000 ms`) and deduplicates `client_nonce`. A replay receives a stateless `RETRY`, and the handshake completes in 1-RTT.
+3. `PING` frames advance `tcp.seq`/`ack` after `keepalive-interval-sec` (default `15s`). An out-of-window RST triggers `PATH_CHALLENGE` or a rebuild of the outer 4-tuple. `conn_id` is preserved.
+4. Kernel state is cleaned up after a crash. `adtp-ftcp-mimic` detaches through its `BPF_LINK_CREATE` fd (Linux 6.6+). `adtp-ftcp-tun` drops its table through `NFT_TABLE_F_OWNER`.
 
 ## Core Mechanisms
 
-- **FEC mode (`cid & 1 == 0`)**: driven by `UtilityOptimizer(x, y, dial)` with GF(2⁸) RLC/RS/XOR coding, `FEC_ACK` (separating physical vs FEC-recovered ranges), low-rate ARQ for streams, and no retransmission for `DATAGRAM`. Converges to `~0%` redundancy on sustained clean links even at `dial: -100`.
-- **Retransmit mode (`cid & 1 == 1`)**: zero FEC allocation, `RETX_ACK` + RACK-TLP, with `bbr3`, `copa`, `brutal-guarded`, or `brutal`.
-- **In-place eBPF rewrite (`adtp-ftcp-mimic`)**: `8B udphdr + 12B mimic_hdr == 20B tcphdr` avoids `bpf_skb_adjust_room`. Forces `SO_NO_CHECK` and `IP_PMTUDISC_PROBE` (`DF=1`).
-- **Unprivileged fallback**: servers may set `transport.config.allow-udp-fallback: true` (default `false`) to also accept and reply to raw `adtp-udp` packets on the same port; unprivileged clients configure `error`, `fallback-udp`, `fallback-tcp`, or `disable` (with optional port formula) via [`config.on-unprivileged`](/docs/config/config/#onunprivilegedobject).
-- **Isolated TUN NAT (`adtp-ftcp-tun`)**: creates `/30` TUN (`100.127.x.1/30`; `.1` kernel, `.2` userspace Fake-TCP) and applies Netlink `DNAT`/`MASQUERADE` with `nf_conntrack_tcp_be_liberal = 1`.
+**FEC mode** (`cid & 1 == 0`) is driven by `UtilityOptimizer(x, y, dial)` and uses GF(2⁸) RLC/RS/XOR coding. `FEC_ACK` reports physically received ranges and FEC-recovered ranges separately. Streams also use low-rate ARQ, while `DATAGRAM` is never retransmitted. On links that stay clean, redundancy converges to `~0%`, even at `dial: -100`.
+
+**Retransmit mode** (`cid & 1 == 1`) allocates no FEC state. It uses `RETX_ACK` and RACK-TLP. Available congestion controllers: `bbr3`, `copa`, `brutal-guarded`, `brutal`.
+
+**`adtp-ftcp-mimic`** rewrites headers in place with eBPF. Because `8B udphdr + 12B mimic_hdr == 20B tcphdr`, `bpf_skb_adjust_room` is not needed. This carrier forces `SO_NO_CHECK` and `IP_PMTUDISC_PROBE` (`DF=1`).
+
+**`adtp-ftcp-tun`** creates a `/30` TUN (`100.127.x.1/30`). `.1` belongs to the kernel and `.2` to the userspace Fake-TCP stack. `DNAT`/`MASQUERADE` rules are applied over Netlink with `nf_conntrack_tcp_be_liberal = 1`.
+
+**Unprivileged fallback** is configured on each side:
+
+- When `transport.config.allow-udp-fallback: true` is set, the server also accepts and answers raw `adtp-udp` packets on the same port. Default value is `false`.
+- Unprivileged clients choose `error`, `fallback-udp`, `fallback-tcp`, or `disable` in [`config.on-unprivileged`](/docs/config/config/#onunprivilegedobject). A port formula is optional.
 
 ### Startup Presets, Warm Start & Per-Sender Overrides
 
-Sender startup policy is strictly local with no wire negotiation (client controls upload, server controls download):
+The startup policy applies only to the local sender and is not negotiated on the wire. The client controls upload and the server controls download.
 
-- **Four `startup` presets**: `conservative`, `normal` (default), `aggressive`, and `insane` control initial `cwnd`, initial `pacing`, ACK growth rate, and send warm-start cap.
-- **Warm start & `ml-startup`**: local send-history warm start (`congestion.warm-start: true`) and reverse receive-history hint (`congestion.rx-warm-start: true`) are enabled by default; `congestion.ml-startup` defaults to `false` (`auto`/`bbr3` only).
-- **Per-sender `startup-overrides` (22 keys)**: 5 common, 8 FEC-only, and 9 retransmit-only keys; omitted keys keep the selected `startup` preset (requires `auto`/`bbr3` and `ml-startup: false`).
+- `startup` sets the initial `cwnd`, the initial `pacing`, the ACK growth rate, and the send warm-start cap. Available values: `conservative`, `normal` (default), `aggressive`, `insane`.
+- `congestion.warm-start: true` starts from the local send history. `congestion.rx-warm-start: true` uses the reverse receive history as a hint. Both are enabled by default.
+- `congestion.ml-startup` defaults to `false`. When enabled, `ml-startup` requires `auto`/`bbr3`.
+- `startup-overrides` accepts 22 keys: 5 common, 8 FEC-only, and 9 retransmit-only. Omitted keys keep the value of the selected `startup` preset. Overrides require `auto`/`bbr3` and `ml-startup: false`.
 
 See [inbounds / ADTP](/docs/config/inbounds/#adtp) for all keys and bounds.
 
-> Tip: `fec.recovery`, `fec.overhead-price-milli`, and `fec.exogenous-delay-filter` exist only on branch `feat/adtp-recovery-v2` and are rejected by `main`.
+> Warning: `fec.recovery`, `fec.overhead-price-milli`, and `fec.exogenous-delay-filter` exist only on branch `feat/adtp-recovery-v2`. `main` rejects them.
 
-See [Overview](/docs/config/overview/) for full YAML configuration.
+See [Overview](/docs/config/overview/) for the full YAML configuration.

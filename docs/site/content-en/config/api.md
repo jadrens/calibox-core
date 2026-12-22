@@ -14,24 +14,24 @@ api:
   redact-logs: true
 ```
 
-Clash-compatible REST/WebSocket control plane and static panel host. See [WebAPI](/docs/other/webapi/) for all endpoints.
+The Clash-compatible REST and WebSocket API. It also serves the web dashboard. See [WebAPI](/docs/other/webapi/) for the endpoints.
 
 **`enable`**: `bool`
 
-Default `false`. Enables the HTTP/WebSocket controller.
+Whether to enable the HTTP and WebSocket controller. Default value is `false`.
 
 **`listen`**: `SocketAddr`
 
-Default `127.0.0.1:19090`. Non-loopback addresses require a non-empty `secret`.
+The address the controller listens on. Default value is `127.0.0.1:19090`. A non-loopback address requires a non-empty `secret`.
 
 **`secret`**: `string`
 
-Optional (required on non-loopback). Bearer token (WebSocket endpoints also accept `?token=`).
+The Bearer token used to authenticate requests. WebSocket endpoints also accept `?token=`. Optional on loopback addresses, required on all others.
 
 **`ui`**: `string`
 
-Optional. Static dashboard directory mounted at `/ui/` (unauthenticated, relative to YAML directory).
+The directory of the static dashboard, served at `/ui/` without authentication. Relative paths are resolved from the directory of the YAML file. Optional.
 
 **`redact-logs`**: `bool`
 
-Default `true`. Redact passwords, private keys, and secrets from log streams.
+Whether to redact passwords, private keys and secrets in log streams. Default value is `true`.

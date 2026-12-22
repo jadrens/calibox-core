@@ -59,225 +59,233 @@ perf:
   adtp-slab-pool-kb: 2048
 ```
 
-启动期按 CPU 特性（x86_64 AVX2/SSE2、aarch64 NEON）解析为函数指针分发，热路径无配置分支。除 `profile`、`ip-matcher`、`domain-matcher` 与 SIMD 开关外，其余数值与开关字段均可选，省略时按所选 `profile` 自动填充默认值。
+调整匹配器、缓存、缓冲区和运行时参数．启动时按 CPU 特性（x86_64 的 AVX2/SSE2、aarch64 的 NEON）选定函数指针，转发过程中不再判断配置．
+
+除 `profile`、`ip-matcher`、`domain-matcher` 与 SIMD 开关外，其余字段均可选，省略时使用所选 `profile` 的默认值．
 
 **`profile`**: `string`
 
-默认 `client`（兼容别名 `balanced`）。共 10 个预设档位：`low-mem`（别名 `low-memory`）| `low-compute` | `client-lite` | `client`（默认）| `client-heavy` | `server-lite` | `server` | `server-heavy` | `max-throughput` | `dynamic`。
+性能预设档位．默认为 `client`（兼容别名 `balanced`）．各档位的取值见本页末尾的表格．
+
+共有 10 个档位：`low-mem`（别名 `low-memory`）、`low-compute`、`client-lite`、`client`、`client-heavy`、`server-lite`、`server`、`server-heavy`、`max-throughput` 和 `dynamic`．
 
 **`ip-matcher`**: `string`
 
-默认 `auto`。IP CIDR 规则匹配器：`auto` | `binary-search` | `dir24-8`（2 MiB `/24` 位图 + 溢出表）。
+IP CIDR 规则的匹配器．可选值为 `auto`、`binary-search` 和 `dir24-8`．默认为 `auto`．`dir24-8` 使用 2 MiB 的 `/24` 位图和溢出表．
 
 **`domain-matcher`**: `string`
 
-默认 `auto`。域名规则匹配器：`auto` | `compact` | `fast`（Aho-Corasick + `RegexSet`）。
+域名规则的匹配器．可选值为 `auto`、`compact` 和 `fast`．默认为 `auto`．`fast` 使用 Aho-Corasick 和 `RegexSet`．
 
 **`checksum`**: `string`
 
-默认 `auto`。RFC 1071 校验和实现：`auto` | `scalar` | `simd`。
+RFC 1071 校验和的计算方式．可选值为 `auto`、`scalar` 和 `simd`．默认为 `auto`．
 
 **`salamander-xor`**: `string`
 
-默认 `auto`。Hysteria 2 Salamander 混淆异或实现：`auto` | `scalar` | `simd`。
+Hysteria 2 Salamander 混淆的异或计算方式．可选值为 `auto`、`scalar` 和 `simd`．默认为 `auto`．
 
 **`gf256-fec`**: `string`
 
-默认 `auto`。ADTP GF(2⁸) FEC 编解码实现：`auto` | `scalar` | `simd`。
+ADTP GF(2⁸) FEC 的编解码方式．可选值为 `auto`、`scalar` 和 `simd`．默认为 `auto`．
 
 **`relay-buffer-kb`**: `usize`
 
-范围 `4..=1024` KiB。转发拷贝缓冲区大小，默认随 `profile` 取 `16` / `32` / `64` / `128`。
+转发时拷贝缓冲区的大小．取值范围为 `4..=1024` KiB．默认值随 `profile` 取 `16`、`32`、`64` 或 `128`．
 
 **`splice-pipe-kb`**: `usize`
 
-范围 `16..=1024` KiB。Linux `splice(2)` 管道缓冲区大小，默认随 `profile` 取 `64` / `128` / `256`。
+Linux `splice(2)` 管道缓冲区的大小．取值范围为 `16..=1024` KiB．默认值随 `profile` 取 `64`、`128` 或 `256`．
 
 **`tun-tcp-buffer-kb`**: `usize`
 
-范围 `8..=256` KiB。`smoltcp` 单 TCP 连接每缓冲区大小，默认随 `profile` 取 `16` / `32` / `64` / `128`。
+`smoltcp` 中单个 TCP 连接每个缓冲区的大小．取值范围为 `8..=256` KiB．默认值随 `profile` 取 `16`、`32`、`64` 或 `128`．
 
 **`dir24-8-min-ranges`**: `usize`
 
-默认 `64`，范围 `1..=65536`。启用 `dir24-8` 时构建 2 MiB 查表所需的最小 IPv4 CIDR 区间数，低于该阈值退回二分查找。
+使用 `dir24-8` 时，构建 2 MiB 查找表所需的最少 IPv4 CIDR 区间数．低于该值时改用二分查找．默认为 `64`，取值范围为 `1..=65536`．
 
 **`huge-pages`**: `bool`
 
-默认随 `profile`。是否对大块查找表（如 `dir24-8`）发出 Linux `MADV_HUGEPAGE` 提示。
+是否对 `dir24-8` 等大块查找表发出 Linux `MADV_HUGEPAGE` 提示．默认值随 `profile` 变化．
 
 **`route-cache-size`**: `usize`
 
-范围 `0..=65536`（`0` 表示关闭），默认随 `profile`。路由决策缓存条目上限（服务端档位默认 `0`）。
+路由决策缓存的条目上限．取值范围为 `0..=65536`，`0` 表示关闭．默认值随 `profile` 变化，服务端档位为 `0`．
 
 **`route-cache-ttl-secs`**: `u64`
 
-默认 `300`，范围 `5..=3600`。路由决策缓存条目存活时间（秒）。
+路由决策缓存条目的存活时间，单位为秒．默认为 `300`，取值范围为 `5..=3600`．
 
 **`dns-answer-cache-size`**: `usize`
 
-范围 `0..=65536`（`0` 表示关闭），默认随 `profile`。上游 DNS 解析结果缓存条目上限。
+上游 DNS 解析结果缓存的条目上限．取值范围为 `0..=65536`，`0` 表示关闭．默认值随 `profile` 变化．
 
 **`dns-message-cache-size`**: `usize`
 
-范围 `0..=65536`（`0` 表示关闭），默认随 `profile`。DNS 完整响应报文缓存条目上限。
+完整 DNS 响应报文缓存的条目上限．取值范围为 `0..=65536`，`0` 表示关闭．默认值随 `profile` 变化．
 
 **`stats-batch-kb`**: `usize`
 
-范围 `4..=1024` KiB，默认随 `profile`。流量统计在每连接本地累积达到该字节阈值后合并刷新至全局计数器。
+每个连接在本地累积多少流量后，刷新到全局计数器．取值范围为 `4..=1024` KiB．默认值随 `profile` 变化．
 
 **`stats-batch-ops`**: `u16`
 
-范围 `1..=512`，默认随 `profile`。流量统计在每连接本地累积达到该次读写操作数后刷新至全局计数器。
+每个连接在本地累积多少次读写操作后，将流量统计刷新到全局计数器．取值范围为 `1..=512`．默认值随 `profile` 变化．
 
 **`stats-max-buckets`**: `usize`
 
-范围 `64..=65536`，默认随 `profile`。流量统计（域名/应用/连接等）维度桶上限。
+流量统计中域名、应用、连接等维度的桶数上限．取值范围为 `64..=65536`．默认值随 `profile` 变化．
 
 **`allocator-arenas`**: `usize`
 
-范围 `0..=128`（`0` 表示使用分配器默认值），默认随 `profile`。内存分配器 arena 数提示。
+向内存分配器提示的 arena 数．取值范围为 `0..=128`，`0` 表示使用分配器的默认值．默认值随 `profile` 变化．
 
 **`allocator-trim`**: `bool`
 
-默认随 `profile`。是否周期性触发堆内存回收（`malloc_trim` 等）以压低常驻 RSS。
+是否定期回收堆内存（如调用 `malloc_trim`），以降低常驻内存 RSS．默认值随 `profile` 变化．
 
 **`sqlite-cache-kb`**: `usize`
 
-范围 `64..=16384` KiB，默认随 `profile`。运行态 SQLite 数据库（`stat.db`、`select.db`、`fake-ip` 等）页缓存上限。
+运行态 SQLite 数据库的页缓存上限，对 `stat.db`、`select.db`、`fake-ip` 等生效．取值范围为 `64..=16384` KiB．默认值随 `profile` 变化．
 
 **`dynamic-scaling`**: `bool`
 
-默认仅 `dynamic` 档位为 `true`，其余为 `false`。是否允许路由与 DNS 缓存在空闲与高峰间按 `min..max` 动态缩扩容。
+是否允许路由缓存和 DNS 缓存随负载在 `min..max` 之间调整容量．仅 `dynamic` 档位默认为 `true`，其余档位默认为 `false`．
 
 **`dynamic-shrink-idle-secs`**: `u64`
 
-默认 `120`，范围 `15..=3600`。开启动态缩容时，缓存空闲超过该秒数后开始向最小容量收缩。
+开启动态缩容时，缓存空闲多少秒后开始向最小容量收缩．默认为 `120`，取值范围为 `15..=3600`．
 
 **`dynamic-tick-secs`**: `u64`
 
-默认 `30`，范围 `5..=600`。动态缩容后台巡检周期（秒）。
+动态缩容的后台检查周期，单位为秒．默认为 `30`，取值范围为 `5..=600`．
 
 ### Tokio 运行时与调度
 
-以下 5 个字段在进程启动、创建 Tokio 运行时之前读取生效，修改后需重启进程（不支持热重载）。
+以下 5 个字段在创建 Tokio 运行时之前读取，不支持热重载．修改后需要重启进程．
 
 **`worker-threads`**: `usize`
 
-范围 `0..=256`（`0` 表示按 CPU 核数自动决定），默认随 `profile`（`low-mem` / `low-compute` / `client-lite` 为 `2`，其余为 `0`）。Tokio 多线程运行时工作线程数。
+Tokio 多线程运行时的工作线程数．取值范围为 `0..=256`，`0` 表示按 CPU 核数决定．`low-mem`、`low-compute` 和 `client-lite` 档位默认为 `2`，其余档位默认为 `0`．
 
 **`max-blocking-threads`**: `usize`
 
-范围 `1..=512`，默认随 `profile`。Tokio 阻塞线程池线程数上限。
+Tokio 阻塞线程池的线程数上限．取值范围为 `1..=512`．默认值随 `profile` 变化．
 
 **`thread-stack-kb`**: `usize`
 
-范围 `256..=16384` KiB，默认随 `profile`。Tokio 工作线程栈大小（KiB）。
+Tokio 工作线程的栈大小．取值范围为 `256..=16384` KiB．默认值随 `profile` 变化．
 
 **`tokio-event-interval`**: `u32`
 
-范围 `1..=1024`，默认随 `profile`。Tokio 工作线程轮询 I/O 与定时器驱动前执行的任务 tick 数。
+Tokio 工作线程每执行多少个任务 tick，轮询一次 I/O 与定时器驱动．取值范围为 `1..=1024`．默认值随 `profile` 变化．
 
 **`tokio-global-queue-interval`**: `u32`
 
-范围 `1..=1024`，默认随 `profile`。Tokio 工作线程检查全局运行队列前执行的任务 tick 数。
+Tokio 工作线程每执行多少个任务 tick，检查一次全局运行队列．取值范围为 `1..=1024`．默认值随 `profile` 变化．
 
 ### 内核套接字与零拷贝数据面
 
 **`tcp-splice`**: `bool`
 
-所有档位默认 `true`。是否启用 Linux TCP-to-TCP `splice(2)` 零拷贝转发；设为 `false` 时强制走用户态中继拷贝。
+是否用 Linux `splice(2)` 对 TCP 到 TCP 的转发做零拷贝．所有档位默认为 `true`．设为 `false` 时始终在用户态拷贝．
 
 **`tcp-nodelay`**: `bool`
 
-所有档位默认 `true`。是否在入站与出站 TCP 套接字上启用 `TCP_NODELAY`。
+是否在入站与出站 TCP 套接字上启用 `TCP_NODELAY`．所有档位默认为 `true`．
 
 **`tcp-listen-backlog`**: `u32`
 
-范围 `16..=65535`，默认随 `profile`。TCP 监听套接字 `listen(2)` backlog 队列长度。
+TCP 监听套接字的 `listen(2)` backlog 队列长度．取值范围为 `16..=65535`．默认值随 `profile` 变化．
 
 **`tcp-keepalive-secs`**: `u32`
 
-范围 `0..=7200`（`0` 表示关闭），默认随 `profile`。TCP keepalive 空闲探测阈值（秒）。
+TCP 连接空闲多少秒后开始发送 keepalive 探测．取值范围为 `0..=7200`，`0` 表示关闭．默认值随 `profile` 变化．
 
 **`tcp-recv-buffer-kb`**: `usize`
 
-范围 `0` 或 `4..=16384` KiB，所有档位默认 `0`（由内核自动调优）。显式覆盖 TCP 套接字 `SO_RCVBUF`。
+TCP 套接字的 `SO_RCVBUF`．取值为 `0` 或 `4..=16384` KiB．所有档位默认为 `0`，由内核自动调整．
 
 **`tcp-send-buffer-kb`**: `usize`
 
-范围 `0` 或 `4..=16384` KiB，所有档位默认 `0`（由内核自动调优）。显式覆盖 TCP 套接字 `SO_SNDBUF`。
+TCP 套接字的 `SO_SNDBUF`．取值为 `0` 或 `4..=16384` KiB．所有档位默认为 `0`，由内核自动调整．
 
 **`udp-recv-buffer-kb`**: `usize`
 
-范围 `0` 或 `16..=32768` KiB（`0` 表示使用内核默认值），默认随 `profile`。覆盖 UDP 套接字 `SO_RCVBUF`。
+UDP 套接字的 `SO_RCVBUF`．取值为 `0` 或 `16..=32768` KiB，`0` 表示使用内核默认值．默认值随 `profile` 变化．
 
 **`udp-send-buffer-kb`**: `usize`
 
-范围 `0` 或 `16..=32768` KiB（`0` 表示使用内核默认值），默认随 `profile`。覆盖 UDP 套接字 `SO_SNDBUF`。
+UDP 套接字的 `SO_SNDBUF`．取值为 `0` 或 `16..=32768` KiB，`0` 表示使用内核默认值．默认值随 `profile` 变化．
 
 ### UDP 会话与 FullCone NAT
 
 **`udp-session-idle-secs`**: `u64`
 
-范围 `5..=3600`，默认随 `profile`。UDP 会话空闲超时回收时间（秒）。
+UDP 会话空闲多少秒后回收．取值范围为 `5..=3600`．默认值随 `profile` 变化．
 
 **`udp-channel-capacity`**: `usize`
 
-范围 `8..=4096`，默认随 `profile`。单个 UDP 会话数据包通道容量。
+单个 UDP 会话的数据包通道容量．取值范围为 `8..=4096`．默认值随 `profile` 变化．
 
 **`fullcone-max-bindings`**: `usize`
 
-范围 `0..=65536`（`0` 表示不缓存、立即释放），默认随 `profile`。FullCone NAT 端口绑定缓存条目上限。
+FullCone NAT 端口绑定缓存的条目上限．取值范围为 `0..=65536`，`0` 表示不缓存并立即释放．默认值随 `profile` 变化．
 
 ### 并发控制与 ICMP 复用池
 
 **`dns-max-concurrent`**: `usize`
 
-范围 `16..=65536`，默认随 `profile`。并发 DNS 查询任务上限。
+并发 DNS 查询任务的上限．取值范围为 `16..=65536`．默认值随 `profile` 变化．
 
 **`probe-concurrency`**: `usize`
 
-范围 `1..=256`，默认随 `profile`。出站健康检查与延迟测速并发上限。
+出站健康检查与延迟测速的并发上限．取值范围为 `1..=256`．默认值随 `profile` 变化．
 
 **`tun-icmp-concurrency`**: `usize`
 
-范围 `4..=4096`，默认随 `profile`。TUN ICMP echo 并发处理任务上限。
+TUN 中并发处理 ICMP echo 的任务上限．取值范围为 `4..=4096`．默认值随 `profile` 变化．
 
 **`icmp-mux-pool-size`**: `usize`
 
-范围 `0..=128`（`0` 表示禁用预热池），默认随 `profile`。每个出站缓存的预热 ICMP 多路复用隧道数上限。
+每个出站缓存的预热 ICMP 多路复用隧道数上限．取值范围为 `0..=128`，`0` 表示禁用预热池．默认值随 `profile` 变化．
 
 **`icmp-mux-idle-secs`**: `u64`
 
-范围 `5..=600`，默认随 `profile`。预热 ICMP 多路复用隧道空闲存活时间（秒）。
+预热 ICMP 多路复用隧道的空闲存活时间，单位为秒．取值范围为 `5..=600`．默认值随 `profile` 变化．
 
 ### ADTP 全局传输默认值
 
-作为各 ADTP 入站/出站的全局默认值；当节点自身省略 `transport.config.perf` 对应字段时自动继承，节点显式配置优先。
+本节字段是所有 ADTP 入站和出站的默认值．节点的 `transport.config.perf` 中有对应字段时，以节点的配置为准．
 
 **`adtp-conn-window-kb`**: `usize`
 
-范围 `64..=65536` KiB，默认随 `profile`。ADTP 连接级接收流控窗口大小。
+ADTP 连接级接收流控窗口的大小．取值范围为 `64..=65536` KiB．默认值随 `profile` 变化．
 
 **`adtp-stream-window-kb`**: `usize`
 
-范围 `16..=65536` KiB（须 `<= adtp-conn-window-kb`），默认随 `profile`。ADTP 单流接收流控窗口大小。
+ADTP 单个流的接收流控窗口大小．取值范围为 `16..=65536` KiB，且必须 `<= adtp-conn-window-kb`．默认值随 `profile` 变化．
 
 **`adtp-fec-max-window`**: `u8`
 
-范围 `1..=64`，默认随 `profile`。ADTP FEC 数据分片窗口上限。
+ADTP FEC 数据分片窗口的上限．取值范围为 `1..=64`．默认值随 `profile` 变化．
 
 **`adtp-replay-window`**: `usize`
 
-范围 `64..=65536` 包，默认随 `profile`。ADTP 抗重放滑动窗口大小。
+ADTP 抗重放滑动窗口的大小．取值范围为 `64..=65536` 包．默认值随 `profile` 变化．
 
 **`adtp-slab-pool-kb`**: `usize`
 
-范围 `0..=65536` KiB（`0` 表示禁用），默认随 `profile`。ADTP slab 缓冲池预算上限。
+ADTP slab 缓冲池的内存上限．取值范围为 `0..=65536` KiB，`0` 表示禁用．默认值随 `profile` 变化．
 
 ## 预设档位对比
 
-`checksum`、`salamander-xor`、`gf256-fec` 在所有档位默认均为 `auto`（支持 AVX2/SSE2/NEON 时解析为 `simd`，否则 `scalar`）；`tcp-splice` 与 `tcp-nodelay` 在所有档位默认均为 `true`；`tcp-recv-buffer-kb` 与 `tcp-send-buffer-kb` 在所有档位默认均为 `0`（内核自动调优）。
+以下字段在所有档位中取值相同，不列入表格：
+
+- `checksum`、`salamander-xor` 和 `gf256-fec` 为 `auto`．CPU 支持 AVX2/SSE2/NEON 时使用 `simd`，否则使用 `scalar`．
+- `tcp-splice` 和 `tcp-nodelay` 为 `true`．
+- `tcp-recv-buffer-kb` 和 `tcp-send-buffer-kb` 为 `0`，由内核自动调整．
 
 | 字段 | `low-mem` | `low-compute` | `client-lite` | `client`（默认） | `client-heavy` | `server-lite` | `server` | `server-heavy` | `max-throughput` | `dynamic` |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |

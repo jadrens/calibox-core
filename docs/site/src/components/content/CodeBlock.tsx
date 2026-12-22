@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Box, IconButton, Tooltip, Typography } from "@mui/material";
+import { Box, Button, IconButton, Tooltip, Typography } from "@mui/material";
 import ContentCopyIcon from "@mui/icons-material/ContentCopy";
 import CheckIcon from "@mui/icons-material/Check";
 import {
@@ -28,10 +28,15 @@ import {
 import { Icon } from "@mdi/react";
 import ShellHighlighter from "./ShellHighlighter";
 import { useTheme } from "@theme/ThemeProvider";
+import { UI_STRINGS, type Locale } from "@lib/i18n";
+
+/** Longer blocks start collapsed so the text after them stays reachable. */
+const COLLAPSE_LINES = 60;
 
 interface CodeBlockProps {
   children: React.ReactNode;
   className?: string;
+  locale?: Locale;
 }
 
 const languageColorsLight: Record<string, string> = {
@@ -150,8 +155,10 @@ function extractText(node: React.ReactNode): string {
   return "";
 }
 
-export default function CodeBlock({ children, className }: CodeBlockProps) {
+export default function CodeBlock({ children, className, locale = "zh" }: CodeBlockProps) {
   const [copied, setCopied] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const s = UI_STRINGS[locale].code;
   const { theme } = useTheme();
   const isDark = theme === "dark";
   const rawLang = className?.match(/(?:^|\s)language-([\w-]+)/)?.[1] || "";
@@ -161,6 +168,9 @@ export default function CodeBlock({ children, className }: CodeBlockProps) {
     (isDark ? "#808080" : "#6d6d6d");
 
   const codeText = useMemo(() => extractText(children), [children]);
+
+  const lineCount = codeText.trimEnd().split("\n").length;
+  const collapsible = lineCount > COLLAPSE_LINES;
 
   const highlightedChildren = useMemo(() => {
     if (!SHELL_LANGUAGES.has(language)) return children;
@@ -294,13 +304,13 @@ export default function CodeBlock({ children, className }: CodeBlockProps) {
             {language || "text"}
           </Typography>
         </Box>
-        <Tooltip title={copied ? "已复制" : "复制代码"}>
+        <Tooltip title={copied ? s.copied : s.copy}>
           <IconButton
             onClick={() => {
               void handleCopy();
             }}
             size="small"
-            aria-label={copied ? "已复制" : "复制代码"}
+            aria-label={copied ? s.copied : s.copy}
             sx={{
               color: "var(--code-muted)",
               p: 0.5,
@@ -317,11 +327,13 @@ export default function CodeBlock({ children, className }: CodeBlockProps) {
 
       <Box
         data-code-block=""
+        tabIndex={collapsible && !expanded ? 0 : undefined}
         sx={{
           display: "block",
           width: "100%",
           overflowX: "auto",
-          overflowY: "visible",
+          overflowY: collapsible && !expanded ? "auto" : "visible",
+          maxHeight: collapsible && !expanded ? "min(60dvh, 560px)" : undefined,
           "& pre": {
             m: 0,
             p: 0,
@@ -368,6 +380,17 @@ export default function CodeBlock({ children, className }: CodeBlockProps) {
       >
         {highlightedChildren}
       </Box>
+      {collapsible ? (
+        <Button
+          fullWidth
+          size="small"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((v) => !v)}
+          sx={{ borderRadius: 0, borderTop: 1, borderColor: "var(--code-border)" }}
+        >
+          {expanded ? s.collapse : s.expand(lineCount)}
+        </Button>
+      ) : null}
     </Box>
   );
 }

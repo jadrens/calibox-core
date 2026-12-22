@@ -13,20 +13,20 @@ stats:
   apps: true
 ```
 
-On-demand traffic accounting switches. Disabled counters incur zero hot-path overhead.
+Switches for traffic accounting. A disabled counter adds no overhead to forwarding.
 
 **`persist`**: `bool`
 
-Default `false`. Persist cumulative totals to `<data-dir>/stat.db`.
+Whether to save cumulative totals to `<data-dir>/stat.db`. Default value is `false`.
 
 **`users`**: `bool`
 
-Defaults to `api.enable && authenticated users exist`. Note that `traffic-limit` enforcement always runs independently.
+Whether to count traffic per user. The default is `api.enable && authenticated users exist`. `traffic-limit` is enforced regardless of this option.
 
 **`connections`**: `bool`
 
-Defaults to `api.enable`. Track traffic per active connection, inbound, outbound, and domain.
+Whether to count traffic per active connection, inbound, outbound and domain. The default is the value of `api.enable`.
 
 **`apps`**: `bool`
 
-Defaults to `api.enable`. Track traffic per application, UID, and process.
+Whether to count traffic per application, UID and process. The default is the value of `api.enable`.

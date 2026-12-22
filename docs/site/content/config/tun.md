@@ -30,87 +30,95 @@ proxy:
     inbound: local-mixed
 ```
 
-`proxy.tun` 提供三层 TUN 透明接管（Linux、macOS `utun`、Windows `Wintun`、Android `VpnService`）。
+`proxy.tun` 通过三层 TUN 网卡透明接管流量．支持 Linux、macOS（`utun`）、Windows（`Wintun`）和 Android（`VpnService`）．
 
 ## `proxy.tun` 字段
 
 **`inbound`**: `string`
 
-必填。引用的已声明入站名称，写入 `Flow.inbound`。
+TUN 流量所属的入站名称，写入 `Flow.inbound`．必填，必须是已声明的入站．
 
 **`device`**: `string`
 
-默认 `calibox0`。`1..=15` 字节网卡名。创建/配置网卡需 `CAP_NET_ADMIN`。
+TUN 网卡名，长度为 `1..=15` 字节．默认为 `calibox0`．创建和配置网卡需要 `CAP_NET_ADMIN`．
 
 **`file-descriptor`**: `int32`
 
-可选。继承外部预打开的非阻塞原始 IP TUN fd（免 root）。不可与 `enable-auto-route` 或 `enable-auto-redirect` 同用。
+继承由外部打开的 TUN fd，无需 root．可选．该 fd 必须是非阻塞的原始 IP TUN．不能与 `enable-auto-route` 或 `enable-auto-redirect` 同时使用．
 
 **`stack`**: `string`
 
-默认 `smoltcp`。协议栈：`smoltcp` | `mixed` | `system`（不支持 `gvisor`）。
+TUN 使用的协议栈．可选值为 `smoltcp`、`mixed` 和 `system`．默认为 `smoltcp`．不支持 `gvisor`．
 
 **`mtu`**: `uint16`
 
-默认 `1500`。仅 IPv4 时 `>= 576`，含 IPv6 时 `>= 1280`。
+TUN 网卡的 MTU．默认为 `1500`．仅使用 IPv4 时必须 `>= 576`，包含 IPv6 时必须 `>= 1280`．
 
 **`addresses`**: `[string]`
 
-默认 `['172.19.0.1/32']`。单播 CIDR，禁落入 Fake-IP 池；`mixed`/`system` 或 `enable-auto-route` 开启时须含非回环地址。
+TUN 网卡的地址，由单播 CIDR 组成．默认为 `['172.19.0.1/32']`．不能落在 Fake-IP 池内．
+
+使用 `mixed` 或 `system` 协议栈，或者开启 `enable-auto-route` 时，必须包含非回环地址．
 
 **`enable-auto-route`**: `bool`
 
-默认 `false`。通过 `NETLINK_ROUTE` 自动安装策略路由（需 `CAP_NET_ADMIN`）。
+是否通过 `NETLINK_ROUTE` 自动安装策略路由．默认为 `false`．需要 `CAP_NET_ADMIN`．
 
 **`enable-auto-redirect`**: `bool`
 
-默认 `false`。仅 Linux / Android，通过 `nf_tables` 启用内核级 TCP 透明重定向（需 `CAP_NET_ADMIN`）。
+是否通过 `nf_tables` 在内核中透明重定向 TCP．默认为 `false`．仅支持 Linux 和 Android，需要 `CAP_NET_ADMIN`．
 
 **`enable-strict-route`**: `bool`
 
-默认 `false`。对未配置地址族写入 `unreachable default`，依赖 `enable-auto-route`。
+是否为未配置的地址族写入 `unreachable default` 路由．默认为 `false`．依赖 `enable-auto-route`．
 
 **`enable-auto-route-lan`**: `bool`
 
-默认 `false`。仅 Linux，关闭对局域网直连子网的默认豁免。
+是否同时接管局域网直连子网．默认为 `false`，即豁免这些子网．仅支持 Linux．
 
-> 注意：开启 `enable-auto-route-lan: true` 前，必须在 `route-exclude-address` 中排除网关及必要管理网段，否则会导致断网。
+> 注意：设置 `enable-auto-route-lan: true` 之前，必须先在 `route-exclude-address` 中排除网关和必要的管理网段，否则会断网．
 
 **`route-exclude-address`**: `[string]`
 
-默认 `[]`。豁免的目标 CIDR（唯一、非 `/0`、无主机位），依赖 `enable-auto-route` 或 `enable-auto-redirect`。
+不接管的目标 CIDR 列表．默认为 `[]`．条目不能重复，不能为 `/0`，也不能包含主机位．依赖 `enable-auto-route` 或 `enable-auto-redirect`．
 
 **`exclude-interface`**: `[string]`
 
-默认 `[]`。豁免的入站网卡名（如 `docker0`、`ap0`）。
+不接管的入站网卡名，如 `docker0` 和 `ap0`．默认为 `[]`．
 
 **`exclude-uid`**: `[uint32]`
 
-默认 `[]`。豁免单个 UID。
+不接管的 UID 列表．默认为 `[]`．
 
 **`exclude-uid-range`**: `[string]`
 
-默认 `[]`。豁免 UID 闭区间，格式 `'start:end'` 或 `'start-end'`（`start <= end`）。
+不接管的 UID 闭区间列表．默认为 `[]`．格式为 `'start:end'` 或 `'start-end'`，要求 `start <= end`．
 
 **`routing-mark`**: `uint32`
 
-默认 `2026`。范围 `1..=2147483647`，注入出站与 DNS 套接字的防回环 `SO_MARK`。修改后需重启进程。
+为出站与 DNS 套接字设置的 `SO_MARK`，用于防止流量回环．默认为 `2026`，取值范围为 `1..=2147483647`．修改后需要重启进程．
 
 **`enable-endpoint-independent-nat`**: `bool`
 
-默认 `false`。为命中 `DIRECT` 的 TUN UDP 会话启用 Fullcone NAT。
+是否为命中 `DIRECT` 的 TUN UDP 会话启用 Fullcone NAT．默认为 `false`．
 
 **`forward-icmp`**: `string`
 
-默认 `blackhole`。取值：`blackhole`（`none`）丢弃 | `local` 合成 `ttl=64` 回包 | `proxy` 按 `route` 分流 | `direct` 带 `routing-mark` 直发 | `<网卡名>` 绑定指定网卡直发（需 `CAP_NET_RAW`）。
+ICMP 的处理方式．默认为 `blackhole`．
+
+- `blackhole`（别名 `none`）：丢弃．
+- `local`：在本地合成 `ttl=64` 的回包．
+- `proxy`：按 `route` 分流．
+- `direct`：带上 `routing-mark` 直接发送．
+- `<网卡名>`：绑定指定网卡直接发送，需要 `CAP_NET_RAW`．
 
 **`max-tcp-sessions`**: `usize`
 
-默认 `8192`。最大并发 TCP 会话数（`0` 不限，与 `auto-redirect` 共享）。
+并发 TCP 会话数上限，与 `auto-redirect` 共享．默认为 `8192`，`0` 表示不限制．
 
 **`max-udp-sessions`**: `usize`
 
-默认 `2048`。最大并发 UDP 会话数（`0` 不限）。
+并发 UDP 会话数上限．默认为 `2048`，`0` 表示不限制．
 
 ### SystemProxyObject
 
@@ -120,41 +128,41 @@ proxy:
     inbound: local-mixed
 ```
 
-仅支持 Linux GNOME（`gsettings`），正常退出时恢复原设置。
+设置桌面系统代理．仅支持 Linux GNOME，通过 `gsettings` 修改，正常退出时恢复原设置．
 
 **`inbound`**: `string`
 
-必填。引用的本地入站名，仅接受 `http`、`socks5`、`mixed` 类型。
+系统代理指向的本地入站名称．必填．入站类型只能是 `http`、`socks5` 或 `mixed`．
 
 ## 协议栈与路由表 2026
 
 | `stack` | TCP | UDP | 约束 |
 | --- | --- | --- | --- |
-| `smoltcp`（默认） | 用户态 `netstack-smoltcp` | 用户态拆组包 | 全平台；受 `perf.tun-tcp-buffer-kb` 控制 |
-| `mixed` | 内核 TCP 套接字 | 用户态拆组包 | Linux / Android；需非回环 TUN 地址 |
-| `system` | 内核 TCP 套接字 | 内核 UDP 套接字 | Linux / Android；需非回环 TUN 地址 |
+| `smoltcp`（默认） | 用户态 `netstack-smoltcp` | 用户态拆包和组包 | 全平台；受 `perf.tun-tcp-buffer-kb` 控制 |
+| `mixed` | 内核 TCP 套接字 | 用户态拆包和组包 | Linux / Android；需要非回环 TUN 地址 |
+| `system` | 内核 TCP 套接字 | 内核 UDP 套接字 | Linux / Android；需要非回环 TUN 地址 |
 
-- Linux 原生设备模式下对每地址族选首个地址并用 `SO_BINDTODEVICE` 绑定 TUN。
-- `file-descriptor` / `VpnService` 模式下跳过 `SO_BINDTODEVICE`，前缀 `<= 30`（v4）/ `<= 126`（v6）时推导相邻 peer IP（如 `.1/30` → `.2`）。
-- 热重载时若 `device`、`mtu`、`addresses` 未变，`TunCache` 直接复用已有 fd 与 link index。
-- 会话超时：TCP 建连 `30s`，UDP 空闲 `60s`。
+- 使用 Linux 原生设备时，每个地址族选取首个地址，并用 `SO_BINDTODEVICE` 绑定 TUN．
+- 使用 `file-descriptor` 或 `VpnService` 时，不调用 `SO_BINDTODEVICE`．IPv4 前缀 `<= 30` 或 IPv6 前缀 `<= 126` 时，会推导相邻的 peer IP，例如由 `.1/30` 得到 `.2`．
+- 热重载时，如果 `device`、`mtu` 和 `addresses` 都没有变化，`TunCache` 会复用已有的 fd 与 link index．
+- TCP 建立连接的超时为 `30s`，UDP 会话的空闲超时为 `60s`．
 
 | 优先级 | Linux | Android |
 | --- | --- | --- |
 | `8795` | `table 2026` 中写 `throw` 路由 | `dst <excluded>` → `goto 8801` |
 | `8796` | `iif`/`oif <exclude-interface>` → `lookup main` | 同右 → `goto 8801` |
 | `8797` | `uidrange` → `lookup main` | `uidrange` → `goto 8801` |
-| `8798` | `lookup main suppress_prefixlength 0`（开 `dns-hijack` 时附加 `not dport 53`） | 同左 |
+| `8798` | `lookup main suppress_prefixlength 0`（开启 `dns-hijack` 时附加 `not dport 53`） | 同左 |
 | `8800` | `not fwmark <routing-mark>` → `lookup 2026` | `not fwmark <android_fwmark>` → `lookup 2026` |
 | `8801` | 保留 | `nop` |
 
-- `enable-auto-redirect: true` 创建 `inet calibox_auto_redirect` 表（`NFT_TABLE_F_OWNER` 崩溃自动销毁），动态跟踪直连子网并绝不排除 `dns.fake-ip` 网段。
-- 正常退出逆序回滚；`SIGKILL` 残留用 `ip rule` 与 `ip route show table 2026` 清理。
-- 检测到 `systemd-resolved` stub 且 `dns.enable: true` 时自动经 D-Bus 接管，详见 [dns](/docs/config/dns/#systemd-resolved-接管)。
+- `enable-auto-redirect: true` 会创建 `inet calibox_auto_redirect` 表．该表带有 `NFT_TABLE_F_OWNER`，进程崩溃时自动销毁．内核会动态跟踪直连子网，但不会排除 `dns.fake-ip` 网段．
+- 正常退出时按相反顺序撤销路由和规则．进程被 `SIGKILL` 终止时会有残留，请使用 `ip rule` 与 `ip route show table 2026` 检查并清理．
+- 检测到 `systemd-resolved` stub 且 `dns.enable: true` 时，会自动通过 D-Bus 接管，详见 [dns](/docs/config/dns/#systemd-resolved-接管)．
 
 ## Android VpnService C ABI v1
 
-头文件：`include/calibox.h`；动态库：`libcalibox.so`。每个实例同时仅允许运行一个核心。
+头文件为 `include/calibox.h`，动态库为 `libcalibox.so`．每个实例同时只能运行一个核心．
 
 ```c
 typedef struct {
@@ -168,9 +176,10 @@ typedef struct {
 int32_t calibox_run_v1(const char *path, int32_t tun, int32_t stop, const CaliboxHostV1 *host);
 ```
 
-- 返回值：`0` 正常停止、`-1` 参数非法、`-2` 资源冲突、`-3` 配置或运行错误、`-4` 捕获 panic。
-- `protect` 成功返回 `1`、失败返回 `0`（中止该次出站）；`release` 精确调用一次（含启动失败）。
-- `stop` 为管道读端，写端写入 1 字节触发优雅停止。
-- 回调可能在 Rust 工作线程并发调用，JNI 宿主须先 attach 线程。
-- 配置保持 `enable-auto-route: false`、`enable-auto-redirect: false`、`route-exclude-address: []`，省略 `proxy.system-proxy`，用 `file-descriptor` 或 `CALIBOX_TUN_FD` 传入 fd。
-- Android 独立 CLI 在 `--check` 阶段拒绝 `proxy.tun` 与 `proxy.system-proxy`。
+- 返回值 `0` 表示正常停止，`-1` 表示参数非法，`-2` 表示资源冲突，`-3` 表示配置或运行错误，`-4` 表示捕获到 panic．
+- `protect` 成功时返回 `1`，失败时返回 `0`．失败会中止该次出站．
+- `release` 只调用一次，启动失败时也会调用．
+- `stop` 为管道读端．向写端写入 1 字节即可触发正常停止．
+- 回调可能在 Rust 工作线程中并发调用，JNI 宿主必须先 attach 线程．
+- 配置中请保持 `enable-auto-route: false`、`enable-auto-redirect: false` 和 `route-exclude-address: []`，并省略 `proxy.system-proxy`．fd 通过 `file-descriptor` 或 `CALIBOX_TUN_FD` 传入．
+- Android 独立 CLI 在 `--check` 阶段拒绝 `proxy.tun` 与 `proxy.system-proxy`．
