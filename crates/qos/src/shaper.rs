@@ -68,6 +68,8 @@ struct State {
     sharing: bool,
     cap: Option<f64>,
     auto: Option<Auto>,
+    /// Tokens no busy class could take, kept for the next one to wake up.
+    spare: f64,
     window: Window,
     classes: Vec<Class>,
     /// Indices of classes in use, so idle rules cost nothing.
@@ -120,12 +122,20 @@ impl State {
     }
 
     fn set_cap(&mut self, cap: Option<f64>) {
-        if self.cap.is_none() && cap.is_some() {
-            for class in &mut self.classes {
-                class.credit = 0.0;
-            }
-        }
+        let start = self.cap.is_none() && cap.is_some();
         self.cap = cap;
+        if start {
+            self.reset_credit();
+        }
+    }
+
+    /// Start sharing from a clean slate.
+    fn reset_credit(&mut self) {
+        self.spare = 0.0;
+        let credit = self.cap.map_or(0.0, Self::ceiling);
+        for class in &mut self.classes {
+            class.credit = credit;
+        }
     }
 
     fn refill(&mut self, now: Instant) {
@@ -147,12 +157,15 @@ impl State {
             }
         }
         if let Some(cap) = self.link() {
-            self.share(cap * elapsed.as_secs_f64(), Self::ceiling(cap));
+            let ceiling = Self::ceiling(cap);
+            let unused = self.share(cap * elapsed.as_secs_f64(), ceiling);
+            self.spare = (self.spare + unused).min(ceiling);
         }
     }
 
     /// Hand out `pool` by weight. Full classes drop out and the rest share what is left.
-    fn share(&mut self, mut pool: f64, ceiling: f64) {
+    /// Returns what nobody could take.
+    fn share(&mut self, mut pool: f64, ceiling: f64) -> f64 {
         while pool >= 1.0 {
             let hungry = |class: &Class| class.credit < ceiling;
             let weights: f64 = self
@@ -176,6 +189,7 @@ impl State {
             }
             pool -= spent;
         }
+        pool
     }
 
     fn measure(&mut self, now: Instant) {
@@ -210,7 +224,12 @@ impl State {
         class.used_at = now;
         if !class.active {
             class.active = true;
-            class.credit = link.map_or(0.0, Self::ceiling);
+            if let Some(cap) = link {
+                // Take only what nobody used meanwhile, or pauses would mint bandwidth.
+                let taken = (Self::ceiling(cap) - class.credit).clamp(0.0, self.spare);
+                class.credit += taken;
+                self.spare -= taken;
+            }
             if let Some(bucket) = &mut class.bucket {
                 bucket.refill(now);
             }
@@ -292,6 +311,7 @@ impl Shaper {
                 sharing: false,
                 cap,
                 auto,
+                spare: 0.0,
                 window: Window::new(now),
                 classes: Vec::new(),
                 active: Vec::new(),
@@ -307,6 +327,7 @@ impl Shaper {
     pub fn add_class(&self, weight: u32, limit: Option<Limit>) -> usize {
         let now = Instant::now();
         let mut state = self.state.lock();
+        let credit = state.cap.map_or(0.0, State::ceiling);
         state.classes.push(Class {
             weight: f64::from(weight),
             bucket: limit.map(|limit| {
@@ -319,7 +340,7 @@ impl Shaper {
                     filled_at: now,
                 }
             }),
-            credit: 0.0,
+            credit,
             charged: 0,
             queue: VecDeque::new(),
             used_at: now,
@@ -336,9 +357,7 @@ impl Shaper {
         self.sharing.store(enabled, Ordering::Relaxed);
         let mut state = self.state.lock();
         if enabled && !state.sharing {
-            for class in &mut state.classes {
-                class.credit = 0.0;
-            }
+            state.reset_credit();
         }
         state.sharing = enabled;
     }
