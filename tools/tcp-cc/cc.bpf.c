@@ -1037,7 +1037,11 @@ inline_fn void brutal_update_rate(struct sock *sk)
 	u64 denom = 10 * (u64)max_u32(tp->mss_cache, 1);
 	u32 clamp = min_u32(tp->snd_cwnd_clamp, 0x7fffffff);
 	u64 cwnd;
-	if (bdp_bytes > ~0ULL / gain) {
+	/* Prevent Clang 23+ InstCombine from lowering (x > ~0ULL / y) + (x * y)
+	 * into llvm.umul.with.overflow.i64 / __multi3, which has no BPF helper. */
+	u64 gain_lim = ~0ULL / gain;
+	__asm__ volatile("" : "+r"(gain_lim));
+	if (bdp_bytes > gain_lim) {
 		u64 q = bdp_bytes / denom;
 		cwnd = (q > (u64)clamp / gain) ? clamp : q * gain;
 	} else {
