@@ -165,5 +165,58 @@ int main(void)
 	peak.tx = 0;
 	warm_init(sk, &b, &cbcc_profiles[CBCC_PROFILE_INSANE]);
 	assert(tp.snd_cwnd == 96);
+
+	/* M11 regression: tso_segs_goal handles mss_cache == 0 without div-by-zero. */
+	tp.mss_cache = 0;
+	sk->sk_pacing_rate = 1000000;
+	assert(tso_segs_goal(sk) >= 1);
+
+	/* M11 regression: warm_init guards against now < last unsigned underflow. */
+	tp.mss_cache = 1500;
+	tp.snd_cwnd = 10;
+	peak.tx = 30000000;
+	peak.last_trial = 1000000000ULL;
+	tp.tcp_clock_cache = 500000000ULL;
+	warm_init(sk, &b, &cbcc_profiles[CBCC_PROFILE_STANDARD]);
+	assert(tp.snd_cwnd == 10 && peak.last_trial == 1000000000ULL);
+
+	/* M11 regression: brutal_update_rate window, u64 counters, and overflow safety. */
+	struct tcp_sock btp = {};
+	struct sock *bsk = (struct sock *)&btp;
+	struct cbrutal *br = ca_priv(bsk);
+	bsk->sk_max_pacing_rate = ~0ULL;
+	btp.mss_cache = 1448;
+	btp.snd_cwnd_clamp = 65535;
+	storage.brutal_rate = 1000000;
+	storage.brutal_gain = 20;
+	/* Early boot sec=1 must not underflow min_sec, and must ignore future sec=2. */
+	btp.tcp_mstamp = 1 * USEC_PER_SEC;
+	br->slots[0] = (typeof(br->slots[0])){ .sec = 0, .acked = 40, .losses = 10 };
+	br->slots[1] = (typeof(br->slots[1])){ .sec = 1, .acked = 40, .losses = 10 };
+	br->slots[2] = (typeof(br->slots[2])){ .sec = 2, .acked = 0, .losses = 1000 };
+	br->slots[3] = (typeof(br->slots[3])){ .sec = 0, .acked = 0, .losses = 0 };
+	brutal_update_rate(bsk);
+	assert(br->ack_rate == 80);
+	/* sec=10 window is [7, 10]; slot with sec=6 must be excluded. */
+	btp.tcp_mstamp = 10 * USEC_PER_SEC;
+	br->slots[0] = (typeof(br->slots[0])){ .sec = 6, .acked = 0, .losses = 500 };
+	br->slots[1] = (typeof(br->slots[1])){ .sec = 7, .acked = 100, .losses = 0 };
+	br->slots[2] = (typeof(br->slots[2])){ .sec = 8, .acked = 0, .losses = 0 };
+	br->slots[3] = (typeof(br->slots[3])){ .sec = 9, .acked = 0, .losses = 0 };
+	brutal_update_rate(bsk);
+	assert(br->ack_rate == 100);
+	/* Large u32 slot sums exceeding u32::MAX must not wrap. */
+	br->slots[0] = (typeof(br->slots[0])){ .sec = 7, .acked = 3000000000U, .losses = 0 };
+	br->slots[1] = (typeof(br->slots[1])){ .sec = 8, .acked = 3000000000U, .losses = 0 };
+	br->slots[2] = (typeof(br->slots[2])){ .sec = 9, .acked = 0, .losses = 1000000000U };
+	br->slots[3] = (typeof(br->slots[3])){ .sec = 10, .acked = 0, .losses = 0 };
+	brutal_update_rate(bsk);
+	assert(br->ack_rate == 85);
+	/* Huge rate * rtt must not overflow u64. */
+	storage.brutal_rate = BRUTAL_MAX_RATE;
+	storage.brutal_gain = BRUTAL_MAX_GAIN;
+	btp.srtt_us = 500000000U << 3;
+	brutal_update_rate(bsk);
+	assert(btp.snd_cwnd == 65535);
 	return 0;
 }

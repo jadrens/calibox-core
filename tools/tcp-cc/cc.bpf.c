@@ -228,7 +228,8 @@ inline_fn u32 tso_segs_goal(const struct sock *sk)
 {
 	u64 bytes = min_u64(sk->sk_pacing_rate >> sk->sk_pacing_shift,
 			    GSO_LEGACY_MAX_SIZE - 1 - MAX_TCP_HEADER);
-	u32 segs = max_u32(bytes / tcp_sk(sk)->mss_cache, min_tso_segs(sk));
+	u32 mss = max_u32(tcp_sk(sk)->mss_cache, 1);
+	u32 segs = max_u32(bytes / mss, min_tso_segs(sk));
 	return min_u32(segs, 0x7f);
 }
 
@@ -693,7 +694,7 @@ inline_fn void warm_init(struct sock *sk, struct cbbr *b, const struct cbcc_prof
 		return;
 	/* One trial per path every two RTTs keeps parallel dials from bursting together. */
 	u64 now = tp->tcp_clock_cache, last = pk->last_trial;
-	if (now - last < (u64)rtt * 2000 ||
+	if (now < last || now - last < (u64)rtt * 2000 ||
 	    __sync_val_compare_and_swap(&pk->last_trial, last, now) != last)
 		return;
 
@@ -997,30 +998,53 @@ inline_fn void brutal_update_rate(struct sock *sk)
 	struct cbcc_sock *s = bpf_sk_storage_get(&cbcc_sock, sk, 0, 0);
 	u64 rate = s && s->brutal_rate ? s->brutal_rate : BRUTAL_INIT_RATE;
 	u32 gain = s && s->brutal_gain ? s->brutal_gain : BRUTAL_INIT_GAIN;
-	u32 sec = tp->tcp_mstamp / USEC_PER_SEC, min_sec = sec - BRUTAL_SLOTS;
-	u32 acked = 0, losses = 0, ack_rate;
+	u32 sec = tp->tcp_mstamp / USEC_PER_SEC;
+	u32 min_sec = sec >= (BRUTAL_SLOTS - 1) ? sec - (BRUTAL_SLOTS - 1) : 0;
+	u64 acked = 0, losses = 0, total;
+	u32 ack_rate;
 
 #pragma unroll
 	for (int i = 0; i < BRUTAL_SLOTS; i++) {
-		if (br->slots[i].sec >= min_sec) {
+		if (br->slots[i].sec >= min_sec && br->slots[i].sec <= sec) {
 			acked += br->slots[i].acked;
 			losses += br->slots[i].losses;
 		}
 	}
-	if (acked + losses < BRUTAL_MIN_SAMPLES) {
+	total = acked + losses;
+	if (total < BRUTAL_MIN_SAMPLES) {
 		ack_rate = 100;
 	} else {
-		ack_rate = (u64)acked * 100 / (acked + losses);
+		ack_rate = (u32)(acked * 100 / total);
 		if (ack_rate < BRUTAL_MIN_ACK_RATE)
 			ack_rate = BRUTAL_MIN_ACK_RATE;
 	}
 	br->ack_rate = ack_rate;
 	rate = rate * 100 / ack_rate;
 	u64 rtt = max_u32(tp->srtt_us >> 3, USEC_PER_MSEC);
-	u64 bdp_bytes = rate * rtt / USEC_PER_SEC;
-	u64 cwnd = bdp_bytes * gain / (10 * (u64)max_u32(tp->mss_cache, 1));
+	u64 bdp_bytes;
+	if (rate > ~0ULL / rtt) {
+		u64 q = rate / USEC_PER_SEC;
+		if (q > ~0ULL / rtt) {
+			bdp_bytes = ~0ULL;
+		} else {
+			u64 hi = q * rtt;
+			u64 lo = (rate % USEC_PER_SEC) * rtt / USEC_PER_SEC;
+			bdp_bytes = hi > ~0ULL - lo ? ~0ULL : hi + lo;
+		}
+	} else {
+		bdp_bytes = rate * rtt / USEC_PER_SEC;
+	}
+	u64 denom = 10 * (u64)max_u32(tp->mss_cache, 1);
+	u32 clamp = min_u32(tp->snd_cwnd_clamp, 0x7fffffff);
+	u64 cwnd;
+	if (bdp_bytes > ~0ULL / gain) {
+		u64 q = bdp_bytes / denom;
+		cwnd = (q > (u64)clamp / gain) ? clamp : q * gain;
+	} else {
+		cwnd = bdp_bytes * gain / denom;
+	}
 	cwnd = max_u64(cwnd, 4);
-	cwnd = min_u64(cwnd, min_u32(tp->snd_cwnd_clamp, 0x7fffffff));
+	cwnd = min_u64(cwnd, clamp);
 	tp->snd_cwnd = cwnd;
 	sk->sk_pacing_rate = min_u64(rate, sk->sk_max_pacing_rate);
 }
