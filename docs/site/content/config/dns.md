@@ -48,6 +48,8 @@ dns:
   #   enable-config: true                     # 使用 entries．默认：true
   #   entries:                                # 默认：{}
   #     router.example.org: '198.51.100.1'
+  # lab:                                      # 仅用于 ns 中的 lab:// 服务器
+  #   strategy: split-labels-pointer          # 默认：split-labels-pointer
 ```
 
 内置的 Fake-IP DNS 服务，在同一地址上监听 TCP 和 UDP．TCP 会话数和并发查询数的上限均为 `perf.dns-max-concurrent`．
@@ -193,6 +195,10 @@ Fake-IP 租约的缓存与持久化配置．
 
 静态 Hosts 映射配置．
 
+**`lab`**: [`object`](#lab)
+
+向 `lab://` 服务器发送的查询的写法．
+
 ### `dns.fake-ip`
 
 ```yaml
@@ -302,6 +308,7 @@ dns:
 | `https://host[:port][/path]` / `http://...` | `443` / `80` | DoH（HTTP/1.1 `POST`，默认 `/dns-query`） |
 | `quic://host[:port]` | `853` | DoQ（ALPN `doq`） |
 | `ts://出站名` | — | [Tailscale 出站](/docs/config/outbounds/tailscale/)的 DNS，仅用于 `ns`，见[下文](#ts) |
+| `lab://host[:port]` | `53` | [特殊写法](#lab)的 UDP 查询，实验性 |
 | `system` | — | 系统解析器（仅支持 IN 类 A/AAAA） |
 
 TLS 上游支持查询参数 `?sni=<host>&ca=<path>&skip-cert-verify=true`．多个上游的查询方式由 [`ns-concurrency-policy`](#ns-concurrency-policy) 决定．`SERVFAIL`、`REFUSED`、`FORMERR` 和 `NOTIMP` 视为失败．
@@ -331,6 +338,79 @@ route:
 - 不能用于 `base-ns`、`proxy-ns` 和 `update-ns`，因为该出站需要先用它们建立连接．`proxy-ns` 或 `update-ns` 为空时，使用 `ns` 中的其他服务器，没有其他服务器时使用 `system`．
 - 该出站登录完成之前，只有 `ts.net` 下的名称，以及 `route` 或 `dns-route` 指向该出站的域名会等待登录，其他名称交给其他服务器．
 - 使用 `fake-ip` 时不需要它，`fake-ip-filter`、`DIRECT` 和 IP 规则除外．
+
+### `lab://`
+
+以特殊写法发送明文 UDP 查询，使 DPI 可能无法从中找到域名．实验性功能．查询没有加密，能正确解析的一方仍然可以看到域名；`https://`、`tls://` 和 `quic://` 才能隐藏域名．
+
+```yaml
+dns:
+  ns: ['lab://198.51.100.53', 'https://dns.example.org/dns-query']
+  ns-concurrency-policy: fallback
+  lab:
+    strategy: split-labels-pointer
+    pointer-chain-depth: 20
+    padding-bytes: 32
+    fake-qdcount: 2
+    q2-type: AAAA
+    decoy-domain: example.com
+    flags-z: true
+    flags-tc: false
+    fake-ancount: 1
+    fake-nscount: 0
+    fake-arcount: 0
+```
+
+查询的名称不变，但并非所有 DNS 服务器都能理解每种写法．返回 `FORMERR`、`NOTIMP`、`REFUSED` 或 `SERVFAIL` 时视为失败，因此请同时配置其他服务器，并先用自己的服务器测试．应答被截断时，通过 TCP 重新发送同一查询．
+
+`dns.lab` 对所有 `lab://` 服务器生效．可以用参数为单个服务器覆盖：`strategy`、`depth`（`pointer-chain-depth`）、`padding`（`padding-bytes`）、`q2-type` 和 `decoy`（`decoy-domain`），例如 `lab://198.51.100.53?strategy=deep-pointer-chain&depth=30`．
+
+**`strategy`**: `string`
+
+查询的写法．
+
+| `strategy` | 查询 |
+| --- | --- |
+| `split-labels-pointer` | 默认．第一段标签在原位，其余部分位于问题之后，由指针指向 |
+| `forward-pointer` | 整个名称位于问题之后，由指针指向 |
+| `padding-forward-pointer` | 同上，中间填充零字节：`padding-bytes` |
+| `deep-pointer-chain` | 同上，经过一串指针：`pointer-chain-depth` |
+| `domain-in-edns0` | 名称位于 EDNS0 选项中，由指针指向 |
+| `q2-points-to-q1` | 同一问题询问两次，第二次使用指针 |
+| `multi-question-qtype` | 第二个问题查询同一名称，类型为 `q2-type` |
+| `multi-question-decoy` | 第二个问题查询 `decoy-domain` |
+| `falsify-qdcount` | 头部声称有 `fake-qdcount` 个问题，实际只有一个 |
+| `fake-counts` | 头部声称有实际不存在的记录：`fake-ancount`、`fake-nscount`、`fake-arcount` |
+| `flags-tc-z` | 设置查询中不使用的头部标志位：`flags-z`、`flags-tc` |
+| `non-standard-opcode` | 使用已废弃的操作码 `IQUERY` |
+
+**`pointer-chain-depth`**: `integer`
+
+指针的数量．默认为 `20`，取值范围为 `18–64`．
+
+**`padding-bytes`**: `integer`
+
+零字节的数量．默认为 `32`，取值范围为 `1–256`．
+
+**`fake-qdcount`**: `integer`
+
+头部中的问题数．默认为 `2`，取值范围为 `2–16`．
+
+**`q2-type`**: `string`
+
+第二个问题的类型：`AAAA`、`TXT` 或 `ANY`．默认为 `AAAA`．
+
+**`decoy-domain`**: `string`
+
+第二个问题中的名称．默认为 `example.com`．
+
+**`flags-z`**、**`flags-tc`**: `boolean`
+
+`flags-tc-z` 要设置的标志位．默认分别为 `true` 和 `false`．使用该写法时至少一个为 `true`．
+
+**`fake-ancount`**、**`fake-nscount`**、**`fake-arcount`**: `integer`
+
+`fake-counts` 在头部中写入的应答、授权和附加记录数．默认分别为 `1`、`0` 和 `0`．使用该写法时至少一个大于 `0`．
 
 ## `enable-dns-hijack` 组合
 

@@ -657,6 +657,14 @@ outbounds:                                      # Outbound node list (DIRECT and
     #   bbr-profile: aggressive                 # eBPF BBR profile: conservative | standard (default) | aggressive | insane
     #   warm-start: false                       # Direct reaches many targets; false keeps them out of the shared warm start history (default true)
 
+  # - name: LAB                                 # [optional] Experimental direct outbound that changes the first packets to avoid DPI; all options are off by default
+  #   type: direct-lab                          # Outbound type: direct-lab (also accepts the binding, happy-eyeballs and tcp-congestion fields of direct)
+  #   tls-record-clienthello-split:             # Split the TLS ClientHello into several TLS records
+  #     enable: true                            # Default false
+  #     position: sni-mid                       # Where to split: a number of bytes, a name or a list (default sni-mid)
+  #   tcp-split: true                           # Send the first message in several TCP segments (default false)
+  #   tcp-oob: false                            # Insert one byte of TCP urgent data (default false)
+
   - name: REJECT                                # Outbound name
     type: reject                                # Outbound type: reject (drops the connection immediately; binding and dial parameters are not configurable)
 
@@ -995,7 +1003,7 @@ dns:                                            # Built-in Fake-IP DNS service a
   # fake-ip-filter: ['localhost', '*.home.arpa', '+.lan', 'GEOSITE,private'] # [optional] Domain patterns exempt from Fake-IP that return real IPs (* matches one label, +. matches the apex and all subdomains), or domain rules without a target
   # base-ns:                                    # [optional] Bootstrap DNS for resolving domain-form upstream DNS servers (IP, local or system only; defaults to such entries of ns)
   #   - '223.5.5.5'                             # UDP bootstrap DNS IP (default port 53)
-  # ns:                                         # [optional] Upstream DNS for direct and fake-ip-filter domains (supports local/system, IP[:port], udp://, tcp://, tls://, https://, http://, quic://, ts://<Tailscale outbound>; TLS types accept ?sni=&ca=&skip-cert-verify=)
+  # ns:                                         # [optional] Upstream DNS for direct and fake-ip-filter domains (supports local/system, IP[:port], udp://, tcp://, tls://, https://, http://, quic://, ts://<Tailscale outbound>, lab://; TLS types accept ?sni=&ca=&skip-cert-verify=)
   #   - local                                   # Use the system resolver (A/AAAA only)
   # dns-route: follow-route                     # [optional] Outbound that carries ns queries: follow-route (default, same as route for the domain) | list of domain rules with a target
   # proxy-ns:                                   # [optional] Upstream DNS list for when the proxy control plane or rules need remote / pollution-resistant resolution (defaults to ns)
@@ -1019,6 +1027,8 @@ dns:                                            # Built-in Fake-IP DNS service a
     enable-sliding: true                        # Slide retention forward on reverse-lookup hits (default true)
     capacity: 65536                             # Max active domain leases (> 0, default 65536)
     # database: ./fake-ip.sqlite                # [optional] SQLite persistence file path for Fake-IP leases (resolved relative to the config file; in-memory only if omitted)
+  # lab:                                        # [optional] How queries to lab:// servers in ns are written (experimental)
+  #   strategy: split-labels-pointer            # Default split-labels-pointer; see the dns page for all strategies
   hosts:                                        # Static Hosts mapping configuration
     enable: false                               # Enable Hosts resolution (default false; when on, entries are checked first, then system hosts)
     enable-system: false                        # Load system /etc/hosts (default false)

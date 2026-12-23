@@ -555,6 +555,14 @@ outbounds:                                      # 出站节点列表（DIRECT �
     #   bbr-profile: aggressive                 # eBPF BBR 档位：conservative | standard（默认）| aggressive | insane
     #   warm-start: false                       # 直连目标多，关闭可避免挤占共用的热启动历史表（默认 true）
 
+  # - name: LAB                                 # [可选] 实验性直连出站，改变最初几个数据包以规避 DPI；所有选项默认关闭
+  #   type: direct-lab                          # 出站类型：direct-lab（同时支持 direct 的绑定、happy-eyeballs 与 tcp-congestion 字段）
+  #   tls-record-clienthello-split:             # 将 TLS ClientHello 拆分为多个 TLS 记录
+  #     enable: true                            # 默认 false
+  #     position: sni-mid                       # 拆分位置：字节数、名称或列表（默认 sni-mid）
+  #   tcp-split: true                           # 将第一条消息分为多个 TCP 段发送（默认 false）
+  #   tcp-oob: false                            # 插入 1 字节 TCP 紧急数据（默认 false）
+
   - name: REJECT                                # 出站名称
     type: reject                                # 出站类型：reject（直接拒绝并丢弃连接，不可配置绑定或拨号参数）
 
@@ -893,7 +901,7 @@ dns:                                            # 内置 Fake-IP DNS 服务与�
   # fake-ip-filter: ['localhost', '*.home.arpa', '+.lan', 'GEOSITE,private'] # [可选] 免除 Fake-IP 分配并返回真实 IP 的域名模式（* 匹配单级，+. 匹配根域及所有子域），或不带目标的域名规则
   # base-ns:                                    # [可选] 用于解析域名格式上游 DNS 服务器的引导 DNS（仅允许 IP、local 或 system；默认取 ns 中的这类条目）
   #   - '223.5.5.5'                             # UDP 引导 DNS IP（默认端口 53）
-  # ns:                                         # [可选] 直连与 fake-ip-filter 域名使用的上游 DNS（支持 local/system、IP[:port]、udp://、tcp://、tls://、https://、http://、quic://、ts://<Tailscale 出站名>；TLS 类支持 ?sni=&ca=&skip-cert-verify=）
+  # ns:                                         # [可选] 直连与 fake-ip-filter 域名使用的上游 DNS（支持 local/system、IP[:port]、udp://、tcp://、tls://、https://、http://、quic://、ts://<Tailscale 出站名>、lab://；TLS 类支持 ?sni=&ca=&skip-cert-verify=）
   #   - local                                   # 调用系统解析器（仅支持 A/AAAA）
   # dns-route: follow-route                     # [可选] ns 查询经由的出站：follow-route（默认，与该域名的 route 结果相同）| 带目标的域名规则列表
   # proxy-ns:                                   # [可选] 代理控制面或规则需要远程/防污染解析时的上游 DNS 列表（默认为 ns）
@@ -917,6 +925,8 @@ dns:                                            # 内置 Fake-IP DNS 服务与�
     enable-sliding: true                        # 命中连接反查时是否自动滑动续期 retention（默认 true）
     capacity: 65536                             # 最大活跃域名租约条数（> 0，默认 65536）
     # database: ./fake-ip.sqlite                # [可选] Fake-IP 租约 SQLite 持久化文件路径（相对配置文件解析，省略则使用纯内存库）
+  # lab:                                        # [可选] 向 ns 中 lab:// 服务器发送的查询的写法（实验性）
+  #   strategy: split-labels-pointer            # 默认 split-labels-pointer；全部写法见 dns 文档
   hosts:                                        # 静态 Hosts 映射表配置
     enable: false                               # 是否启用 Hosts 解析（默认 false；开启后优先查 entries 再查系统 hosts）
     enable-system: false                        # 是否加载系统 /etc/hosts（默认 false）
