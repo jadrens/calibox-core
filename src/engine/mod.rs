@@ -159,6 +159,7 @@ pub(crate) struct Dispatcher {
     groups: Arc<Groups>,
     nodes: Arc<HashMap<String, Arc<dyn Handler>>>,
     direct_nodes: Arc<HashSet<String>>,
+    direct_udp_transform_nodes: Arc<HashSet<String>>,
     direct_binds: Arc<HashMap<String, calibox_transport::net::BindOptions>>,
     reject_nodes: Arc<HashSet<String>>,
     /// `None` when QoS is off: connections then see one untaken branch and nothing else.
@@ -212,6 +213,7 @@ pub struct Engine {
     groups: Arc<Groups>,
     nodes: Arc<HashMap<String, Arc<dyn Handler>>>,
     direct_nodes: Arc<HashSet<String>>,
+    direct_udp_transform_nodes: Arc<HashSet<String>>,
     direct_binds: Arc<HashMap<String, calibox_transport::net::BindOptions>>,
     reject_nodes: Arc<HashSet<String>>,
     qos: Option<Arc<calibox_qos::Qos>>,
@@ -846,6 +848,7 @@ impl Engine {
             groups: self.groups.clone(),
             nodes: self.nodes.clone(),
             direct_nodes: self.direct_nodes.clone(),
+            direct_udp_transform_nodes: self.direct_udp_transform_nodes.clone(),
             direct_binds: self.direct_binds.clone(),
             reject_nodes: self.reject_nodes.clone(),
             qos: self.qos.clone(),

@@ -5,11 +5,13 @@ mod debug;
 mod dial;
 mod filter;
 mod hosts;
+mod lab;
 mod mapping;
 use allocation::AddressSpace;
 pub use allocation::{AllocationMode, FakeIp};
 pub use cache::{Algorithm, Cache};
 pub use hosts::{Addresses, Hosts};
+pub use lab::{DnsLabConfig, DnsLabQ2Type, DnsLabStrategy, build_lab_dns_query};
 mod server;
 mod tunnel;
 mod upstream;
@@ -92,6 +94,7 @@ pub struct Config {
     pub interface_name: Option<String>,
     pub cache: Cache,
     pub hosts: Hosts,
+    pub lab: DnsLabConfig,
     #[serde(skip)]
     pub restart_snapshot: Option<std::path::PathBuf>,
 }
@@ -118,6 +121,7 @@ impl Default for Config {
             interface_name: None,
             cache: Cache::default(),
             hosts: Hosts::default(),
+            lab: DnsLabConfig::default(),
             restart_snapshot: None,
         }
     }
@@ -150,6 +154,7 @@ impl Config {
             self.redir_host() || self.mode == "fake-ip",
             "dns.mode must be fake-ip or redir-host"
         );
+        self.lab.validate()?;
         Ok(())
     }
 
