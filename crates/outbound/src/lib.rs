@@ -513,11 +513,11 @@ mod tests {
     fn map_adtp_perf_propagates_global_tuning_and_preserves_node_overrides() {
         let cfg = calibox_config::PerfConfig {
             profile: calibox_config::PerfProfile::Client,
-            adtp_conn_window_kb: Some(8192),
-            adtp_stream_window_kb: Some(2048),
-            adtp_fec_max_window: Some(48),
-            adtp_replay_window: Some(4096),
-            adtp_slab_pool_kb: Some(1024),
+            adtp_conn_window_kb: calibox_config::ProfileOr::Set(8192),
+            adtp_stream_window_kb: calibox_config::ProfileOr::Set(2048),
+            adtp_fec_max_window: calibox_config::ProfileOr::Set(48),
+            adtp_replay_window: calibox_config::ProfileOr::Set(4096),
+            adtp_slab_pool_kb: calibox_config::ProfileOr::Set(1024),
             ..Default::default()
         };
         let resolved = cfg.resolve();
