@@ -1,6 +1,6 @@
 use std::convert::Infallible;
 use std::fmt::{self, Write as _};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -15,9 +15,12 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use tokio::time::{MissedTickBehavior, timeout};
 use tracing::field::{Field, Visit};
+use tracing::subscriber::Interest;
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::Layer;
+use tracing_subscriber::filter::dynamic_filter_fn;
 use tracing_subscriber::layer::Context;
+use tracing_subscriber::registry::LookupSpan;
 
 const LOG_CHANNEL_CAPACITY: usize = 256;
 const MAX_PAYLOAD_BYTES: usize = 1024;
@@ -193,6 +196,21 @@ impl MemorySnapshot {
 struct LogHub {
     tx: broadcast::Sender<LogEntry>,
     redact_logs: Arc<AtomicBool>,
+    /// The number of readers of each level.
+    readers: Arc<[AtomicUsize; 4]>,
+}
+
+/// A client of `/logs`.
+struct LogReader {
+    rx: broadcast::Receiver<LogEntry>,
+    level: LogLevel,
+    readers: Arc<[AtomicUsize; 4]>,
+}
+
+impl Drop for LogReader {
+    fn drop(&mut self) {
+        self.readers[self.level as usize].fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl LogHub {
@@ -201,6 +219,7 @@ impl LogHub {
         Self {
             tx,
             redact_logs: Arc::new(AtomicBool::new(true)),
+            readers: Default::default(),
         }
     }
 
@@ -212,8 +231,41 @@ impl LogHub {
         self.redact_logs.load(Ordering::Relaxed)
     }
 
-    fn subscribe(&self) -> broadcast::Receiver<LogEntry> {
-        self.tx.subscribe()
+    /// `level` is the lowest level to receive, and not `Silent`.
+    fn subscribe(&self, level: LogLevel) -> LogReader {
+        self.readers[level as usize].fetch_add(1, Ordering::Relaxed);
+        LogReader {
+            rx: self.tx.subscribe(),
+            level,
+            readers: self.readers.clone(),
+        }
+    }
+
+    fn layer<S>(&self) -> impl Layer<S> + use<S>
+    where
+        S: Subscriber + for<'a> LookupSpan<'a>,
+    {
+        let readers = self.readers.clone();
+        LogLayer {
+            tx: self.tx.clone(),
+            redact_logs: self.redact_logs.clone(),
+        }
+        .with_filter(
+            dynamic_filter_fn(move |meta, _| {
+                is_calibox_target(meta.target())
+                    && LogLevel::from_tracing(meta.level()).is_some_and(|level| {
+                        readers[..=level as usize].iter().any(|n| n.load(Ordering::Relaxed) > 0)
+                    })
+            })
+            // Tracing caches `never`, so the events of other crates are never created.
+            .with_callsite_filter(|meta| {
+                if is_calibox_target(meta.target()) && *meta.level() != Level::TRACE {
+                    Interest::sometimes()
+                } else {
+                    Interest::never()
+                }
+            }),
+        )
     }
 
     #[cfg(test)]
@@ -232,7 +284,10 @@ pub fn set_redact_logs(enabled: bool) {
 /// Set the global runtime log level (used as default for `/logs` and dynamic tracing filtering).
 pub fn set_log_level(level: &str) {
     let parsed = LogLevel::parse_with_default(Some(level), LogLevel::Info);
-    GLOBAL_LOG_LEVEL.store(parsed as u8, Ordering::Relaxed);
+    if GLOBAL_LOG_LEVEL.swap(parsed as u8, Ordering::Relaxed) != parsed as u8 {
+        // Tracing caches the result of `allows_tracing_level` for each callsite.
+        tracing::callsite::rebuild_interest_cache();
+    }
 }
 
 /// Return the current global runtime log level name (`debug`, `info`, `warning`, `error`, `silent`).
@@ -270,48 +325,22 @@ fn global_log_hub() -> &'static LogHub {
     GLOBAL_LOG_HUB.get_or_init(|| LogHub::new(LOG_CHANNEL_CAPACITY))
 }
 
-#[derive(Clone)]
-pub struct LogLayer {
+/// The layer that sends events to the clients of `/logs`.
+pub fn log_layer<S>() -> impl Layer<S>
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    global_log_hub().layer()
+}
+
+struct LogLayer {
     tx: broadcast::Sender<LogEntry>,
     redact_logs: Arc<AtomicBool>,
 }
 
-impl LogLayer {
-    pub fn new() -> Self {
-        let hub = global_log_hub();
-        Self {
-            tx: hub.tx.clone(),
-            redact_logs: Arc::clone(&hub.redact_logs),
-        }
-    }
-
-    #[cfg(test)]
-    fn with_hub(hub: &LogHub) -> Self {
-        Self {
-            tx: hub.tx.clone(),
-            redact_logs: Arc::clone(&hub.redact_logs),
-        }
-    }
-}
-
-impl Default for LogLayer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl<S: Subscriber> Layer<S> for LogLayer {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
-        if self.tx.receiver_count() == 0 {
-            return;
-        }
-
-        let meta = event.metadata();
-        if !is_calibox_target(meta.target()) {
-            return;
-        }
-
-        let Some(level) = LogLevel::from_tracing(meta.level()) else {
+        let Some(level) = LogLevel::from_tracing(event.metadata().level()) else {
             return;
         };
 
@@ -767,10 +796,10 @@ async fn serve_logs_ws(mut socket: WebSocket, hub: &'static LogHub, min_level: L
         return;
     }
 
-    let mut rx = hub.subscribe();
+    let mut reader = hub.subscribe(min_level);
     loop {
         tokio::select! {
-            recv = rx.recv() => {
+            recv = reader.rx.recv() => {
                 match recv {
                     Ok(entry) => {
                         if entry.level < min_level {
@@ -816,17 +845,17 @@ fn serve_logs_http(
         )));
     }
 
-    let rx = hub.subscribe();
-    let line_stream = stream::unfold(rx, move |mut rx| async move {
+    let reader = hub.subscribe(min_level);
+    let line_stream = stream::unfold(reader, move |mut reader| async move {
         loop {
-            match rx.recv().await {
+            match reader.rx.recv().await {
                 Ok(entry) => {
                     if entry.level < min_level {
                         continue;
                     }
                     let mut line = entry.to_json();
                     line.push('\n');
-                    return Some((Ok::<String, Infallible>(line), rx));
+                    return Some((Ok::<String, Infallible>(line), reader));
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     if LogLevel::Warning >= min_level {
@@ -836,7 +865,7 @@ fn serve_logs_http(
                         };
                         let mut line = notice.to_json();
                         line.push('\n');
-                        return Some((Ok::<String, Infallible>(line), rx));
+                        return Some((Ok::<String, Infallible>(line), reader));
                     }
                 }
                 Err(broadcast::error::RecvError::Closed) => return None,
@@ -1245,14 +1274,14 @@ mod tests {
     #[test]
     fn log_layer_filters_targets_fields_and_redacts_secrets() {
         let hub = LogHub::new(16);
-        let layer = LogLayer::with_hub(&hub);
-        let subscriber = tracing_subscriber::registry().with(layer);
+        let subscriber = tracing_subscriber::registry().with(hub.layer());
 
         // No subscribers yet: events must be ignored cleanly.
         tracing::subscriber::with_default(subscriber, || {
             tracing::info!(target: "calibox::proxy", "no subscriber");
 
-            let mut rx = hub.subscribe();
+            let mut reader = hub.subscribe(LogLevel::Debug);
+            let rx = &mut reader.rx;
 
             // Non-calibox targets must be dropped.
             tracing::info!(target: "hyper::proto", "external crate log");
@@ -1302,6 +1331,34 @@ mod tests {
             assert!(second.payload.contains("proxy=DIRECT"));
             assert!(!second.payload.contains("do-not-leak"));
             assert!(rx.try_recv().is_err());
+        });
+    }
+
+    #[test]
+    fn log_layer_passes_only_what_a_reader_wants() {
+        let hub = LogHub::new(16);
+        let mut all = hub.tx.subscribe();
+        // The same callsites each time, because tracing caches their state.
+        let mut logged = || {
+            tracing::trace!(target: "calibox_hy2", "x");
+            tracing::debug!(target: "calibox_hy2", "x");
+            tracing::info!(target: "calibox_hy2", "x");
+            tracing::error!(target: "calibox_hy2", "x");
+            assert!(!tracing::enabled!(target: "quinn_proto", Level::TRACE));
+            assert!(!tracing::enabled!(target: "quinn_proto", Level::ERROR));
+            std::iter::from_fn(|| all.try_recv().ok()).map(|entry| entry.level).collect::<Vec<_>>()
+        };
+        use LogLevel::{Debug, Error, Info};
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(hub.layer()), || {
+            assert_eq!(logged(), []);
+            let info = hub.subscribe(Info);
+            assert_eq!(logged(), [Info, Error]);
+            let debug = [Debug; 2].map(|level| hub.subscribe(level));
+            assert_eq!(logged(), [Debug, Info, Error]);
+            drop(debug);
+            assert_eq!(logged(), [Info, Error]);
+            drop(info);
+            assert_eq!(logged(), []);
         });
     }
 
@@ -1545,11 +1602,11 @@ mod tests {
     #[test]
     fn redact_logs_toggle_controls_secret_redaction() {
         let hub = LogHub::new(16);
-        let layer = LogLayer::with_hub(&hub);
-        let subscriber = tracing_subscriber::registry().with(layer);
+        let subscriber = tracing_subscriber::registry().with(hub.layer());
 
         tracing::subscriber::with_default(subscriber, || {
-            let mut rx = hub.subscribe();
+            let mut reader = hub.subscribe(LogLevel::Debug);
+            let rx = &mut reader.rx;
 
             // Default (redact_logs = true) redacts secrets.
             tracing::info!(
