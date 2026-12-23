@@ -821,7 +821,9 @@ impl Runtime {
         }
         let kind = match action {
             "/upgrade" if self.vpn.is_none() && self.updates.core.is_some() => "core",
-            "/upgrade/geo" if self.updates.geoip.is_some() => "geo",
+            "/upgrade/geo" if self.updates.sources().any(|(kind, _)| upgrade::is_geo(kind)) => {
+                "geo"
+            }
             "/upgrade/ui" if self.updates.ui.is_some() => "ui",
             "/network/changed" => {
                 caller.on_network_changed();
@@ -977,7 +979,7 @@ impl Runtime {
     ) -> Result<bool> {
         let resolver = self.current.read().upgrade().map(|engine| engine.dns.clone());
         let paths = self.paths.read().clone();
-        let geo_snapshot = if kind == "geo" {
+        let geo_snapshot = if upgrade::is_geo(kind) {
             Some(crate::upgrade::GeoSnapshot::take(&paths.data_dir)?)
         } else {
             None
@@ -992,7 +994,7 @@ impl Runtime {
                 resolver.as_ref(),
             )
             .await?;
-        let engine = if kind == "geo" && (changed || force_geo_reload) {
+        let engine = if upgrade::is_geo(kind) && (changed || force_geo_reload) {
             self.current.read().upgrade()
         } else {
             None
@@ -1045,18 +1047,10 @@ impl Runtime {
             while workers.join_next().await.is_some() {}
 
             if let Some(updates) = current {
-                let schedules = [
-                    (
-                        "core",
-                        self.vpn.is_none().then(|| updates.core_schedule()).flatten(),
-                    ),
-                    ("geo", updates.geo_schedule()),
-                    ("ui", updates.ui_schedule()),
-                ];
-                for (kind, schedule) in schedules {
-                    let Some(interval) = schedule else {
+                for (kind, interval) in updates.schedules() {
+                    if kind == "core" && self.vpn.is_some() {
                         continue;
-                    };
+                    }
                     let rt = self.clone();
                     workers.spawn(async move {
                         let initial = {

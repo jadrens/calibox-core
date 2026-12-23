@@ -765,9 +765,9 @@ async fn automatic_updates_run_on_interval_and_reload_schedule_with_fixed_source
   data-dir: ./state
   updates:
     enable-auto: true
-    interval: 1s
     ui:
       url: 'http://{update_addr}/ui.zip'
+      interval: 1s
 api:
   enable: true
   listen: '{api_addr}'
@@ -825,13 +825,13 @@ route:
         // 3. Hot-reloading enable-auto / interval with identical update URLs succeeds,
         //    whereas changing an update URL at runtime is still rejected.
         let reload_ok_yaml = format!(
-            "config:\n  data-dir: ./state\n  updates:\n    enable-auto: false\n    interval: 2h\n    ui:\n      url: 'http://{update_addr}/ui.zip'\napi:\n  enable: true\n  listen: '{api_addr}'\n  ui: ./ui\ninbounds:\n  - {{name: app, type: socks5, listen: '{socks_addr}'}}\ndns:\n  enable: false\nroute:\n  - MATCH,DIRECT\n"
+            "config:\n  data-dir: ./state\n  updates:\n    enable-auto: false\n    ui:\n      url: 'http://{update_addr}/ui.zip'\n      interval: 2h\napi:\n  enable: true\n  listen: '{api_addr}'\n  ui: ./ui\ninbounds:\n  - {{name: app, type: socks5, listen: '{socks_addr}'}}\ndns:\n  enable: false\nroute:\n  - MATCH,DIRECT\n"
         );
         let ok_body = serde_json::json!({ "payload": reload_ok_yaml }).to_string();
         api(api_addr, "PUT", "/configs", &ok_body).await?;
 
         let reload_bad_url_yaml = format!(
-            "config:\n  data-dir: ./state\n  updates:\n    enable-auto: false\n    interval: 2h\n    ui:\n      url: 'http://{update_addr}/evil.zip'\napi:\n  enable: true\n  listen: '{api_addr}'\n  ui: ./ui\ninbounds:\n  - {{name: app, type: socks5, listen: '{socks_addr}'}}\ndns:\n  enable: false\nroute:\n  - MATCH,DIRECT\n"
+            "config:\n  data-dir: ./state\n  updates:\n    enable-auto: false\n    ui:\n      url: 'http://{update_addr}/evil.zip'\n      interval: 2h\napi:\n  enable: true\n  listen: '{api_addr}'\n  ui: ./ui\ninbounds:\n  - {{name: app, type: socks5, listen: '{socks_addr}'}}\ndns:\n  enable: false\nroute:\n  - MATCH,DIRECT\n"
         );
         let bad_body = serde_json::json!({ "payload": reload_bad_url_yaml }).to_string();
         let mut conn = TcpStream::connect(api_addr).await?;

@@ -108,7 +108,7 @@ A file can contain further `SUB-RULE` rules, but not `SLOT`.
 
 ## ASN Database
 
-`IP-ASN` reads `ASN.mmdb`, `GeoLite2-ASN.mmdb` or `GeoIP2-ASN.mmdb` from `data-dir`. The formats of MaxMind and IPinfo are supported. The file is only needed if there is such a rule; if it is missing then, the configuration is rejected. It is not updated by `config.updates`.
+`IP-ASN` reads `ASN.mmdb`, `GeoLite2-ASN.mmdb` or `GeoIP2-ASN.mmdb` from `data-dir`. The formats of MaxMind and IPinfo are supported. The file is only needed if there is such a rule; if it is missing then, the configuration is rejected. It can be updated with [`config.updates.asn`](/docs/config/config/#config-updates), but must exist when the core starts.
 
 ## LUA Script
 

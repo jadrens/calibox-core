@@ -179,23 +179,24 @@ config:                                         # Global core runtime parameters
   #   socket-bind: ignore                       # error | ignore
   #   icmp: local                               # error | local | blackhole
   #   tcp-cc: kernel-default                    # error | kernel-default
-  # updates:                                    # [optional] Online update sources and background auto-update (geoip and geosite must be configured as a pair)
+  # updates:                                    # [optional] Online update sources and background auto-update
   #   enable-auto: true                         # Enable periodic background auto-update (default false; updates right after startup if the target file is missing or older than the interval)
-  #   interval: 24h                             # Default global update interval (positive integer seconds such as 86400, or duration with s/m/h/d/w unit such as '30m'/'6h'/'24h'/'7d'; 1s..=365d, default 24h)
   #   core:                                     # [optional] Core binary update source [replacing a binary in system dirs such as /usr/local/bin needs write permission or root]
   #     url: 'https://updates.example.org/calibox-core' # Core binary download URL (HTTPS or loopback HTTP only)
-  #     enable-auto: false                      # [optional] Per-item override of top-level enable-auto (e.g. auto-update only Geo/UI, keep core updates manual)
-  #     interval: 7d                            # [optional] Per-item override of top-level interval
-  #   geoip:                                    # [optional] GeoIP database update source (must be paired with geosite; routing tables hot-reload after update)
+  #     enable-auto: false                      # [optional] Overrides the top-level enable-auto for this source
+  #     interval: 7d                            # [optional] Update interval of this source (seconds or a duration with s/m/h/d/w such as 30m or 1d12h; 1s..=365d, default 24h)
+  #   geoip:                                    # [optional] GeoIP database update source (written to data-dir; rules reload after an update)
   #     url: 'https://updates.example.org/GeoIP.dat' # GeoIP.dat download URL
-  #     # enable-auto: true                     # [optional] Paired override of Geo auto-update switch (must match if both geoip and geosite set it)
-  #     # interval: 12h                         # [optional] Paired override of Geo auto-update interval (must match if both geoip and geosite set it)
-  #   geosite:                                  # [optional] GeoSite database update source (must be paired with geoip)
+  #     interval: 24h                           # [optional] Update interval of this source (seconds or a duration with s/m/h/d/w such as 30m or 1d12h; 1s..=365d, default 24h)
+  #   geosite:                                  # [optional] GeoSite database update source
   #     url: 'https://updates.example.org/GeoSite.dat' # GeoSite.dat download URL
+  #     interval: 12h                           # [optional] Update interval of this source (seconds or a duration with s/m/h/d/w such as 30m or 1d12h; 1s..=365d, default 24h)
+  #   asn:                                      # [optional] ASN database update source (for IP-ASN rules; an uncompressed .mmdb, written to data-dir/ASN.mmdb)
+  #     url: 'https://updates.example.org/ASN.mmdb' # ASN.mmdb download URL
+  #     interval: 7d                            # [optional] Update interval of this source (seconds or a duration with s/m/h/d/w such as 30m or 1d12h; 1s..=365d, default 24h)
   #   ui:                                       # [optional] Web dashboard static bundle update source (unpacked over api.ui or <data-dir>/ui)
   #     url: 'https://updates.example.org/ui.zip' # Dashboard ZIP archive download URL
-  #     # enable-auto: true                     # [optional] Per-item override of UI auto-update switch
-  #     # interval: 24h                         # [optional] Per-item override of UI auto-update interval
+  #     interval: 30d                           # [optional] Update interval of this source (seconds or a duration with s/m/h/d/w such as 30m or 1d12h; 1s..=365d, default 24h)
 
 api:                                            # REST/WebSocket control API and static dashboard server
   enable: true                                  # Enable the HTTP/WS control API (default false)
