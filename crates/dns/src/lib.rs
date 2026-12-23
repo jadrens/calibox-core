@@ -2,8 +2,10 @@
 mod allocation;
 mod cache;
 mod debug;
+mod dial;
 mod filter;
 mod hosts;
+mod mapping;
 use allocation::AddressSpace;
 pub use allocation::{AllocationMode, FakeIp};
 pub use cache::{Algorithm, Cache};
@@ -76,8 +78,16 @@ pub struct Config {
     pub ns_concurrency_policy: ConcurrencyPolicy,
     /// Milliseconds before `fallback` asks the next server.
     pub ns_fallback_timeout: u64,
-    /// Route rules without a target. An answer with an address they match is invalid.
+    /// Route rules without a target. An answer with an address they match is invalid. A rule can
+    /// end with the response code for clients if no server gives a valid answer.
     pub dns_filter: Vec<String>,
+    /// Route rules that only have domain conditions, for the queries to `ns`. Domains without a
+    /// match use the outbound that `route` selects. In YAML, the empty list is `follow-route`.
+    #[serde(deserialize_with = "dns_route")]
+    pub dns_route: Vec<String>,
+    /// Whether a proxy gets the domain, and looks it up again, for a connection to an address that
+    /// a client got from `ns`. Otherwise it gets the address.
+    pub proxy_relookup: bool,
     pub interface_name: Option<String>,
     pub cache: Cache,
     pub hosts: Hosts,
@@ -102,6 +112,8 @@ impl Default for Config {
             ns_concurrency_policy: ConcurrencyPolicy::Race,
             ns_fallback_timeout: 2000,
             dns_filter: Vec::new(),
+            dns_route: Vec::new(),
+            proxy_relookup: false,
             interface_name: None,
             cache: Cache::default(),
             hosts: Hosts::default(),
@@ -110,7 +122,36 @@ impl Default for Config {
     }
 }
 
+fn dns_route<'de, D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value {
+        Rules(Vec<String>),
+        Name(String),
+    }
+    match Value::deserialize(de)? {
+        Value::Rules(rules) => Ok(rules),
+        Value::Name(name) if name == "follow-route" => Ok(Vec::new()),
+        Value::Name(_) => Err(serde::de::Error::custom(
+            "dns-route must be follow-route or a list of rules",
+        )),
+    }
+}
+
 impl Config {
+    /// Whether clients get real addresses.
+    pub fn redir_host(&self) -> bool {
+        self.mode == "redir-host"
+    }
+
+    pub fn validate_mode(&self) -> Result<()> {
+        ensure!(
+            self.redir_host() || self.mode == "fake-ip",
+            "dns.mode must be fake-ip or redir-host"
+        );
+        Ok(())
+    }
+
     pub fn normalize(&mut self) {
         if !self.ipv6 {
             self.prefer = Preference::Default;
@@ -140,6 +181,7 @@ impl Config {
 }
 
 pub use debug::DnsPerf;
+pub use dial::{QueryNode, QueryOrigin, QueryRoute, Retired, RouteQuery};
 pub use server::{Resolver, prepare, serve};
 pub use filter::{CompileRules, RuleMatcher, RuleScope};
 
@@ -273,7 +315,7 @@ impl Pool {
 
     fn open_at(mut cfg: Config, now_ts: i64) -> Result<Self> {
         cfg.normalize();
-        ensure!(cfg.mode == "fake-ip", "only fake-ip DNS is supported");
+        ensure!(!cfg.redir_host(), "redir-host has no Fake-IP pool");
         cfg.cache.validate()?;
         let (v4, v6) = cfg.fake_ip.spaces()?;
         let mut db = match &cfg.cache.database {

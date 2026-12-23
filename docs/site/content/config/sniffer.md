@@ -40,7 +40,7 @@ sniffer:
 
 **`enable-force-dns-mapping`**: `boolean`
 
-是否对由 Fake-IP 还原出域名的连接继续嗅探．默认为 `true`．
+是否对由 Fake-IP，或由内置 DNS 给出的真实地址还原出域名的连接继续嗅探．默认为 `true`．
 
 **`enable-override-destination`**: `boolean`
 

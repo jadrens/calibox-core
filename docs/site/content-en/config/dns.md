@@ -10,7 +10,7 @@ dns:
   enable: true                                # Default: true. All options below are optional
   # listen: '127.0.0.1:1053'                  # TCP and UDP listen address. Default: 127.0.0.1:1053
   # enable-ipv6: true                         # Answer AAAA queries. Default: true
-  # mode: fake-ip                             # The only mode. Default: fake-ip
+  # mode: fake-ip                             # fake-ip | redir-host. Default: fake-ip
   # prefer: default                           # default | ipv4 | ipv6. Default: default
   # enable-dns-hijack: true                   # Hijack port 53 traffic. Default: true
   # interface-name: eth0                      # Interface for upstream sockets. Default: not bound
@@ -20,6 +20,8 @@ dns:
   # ns:                                       # Upstreams. Default: [], the system resolver
   #   - 'https://dns.example.org/dns-query'
   #   - '198.51.100.53'
+  # dns-route: follow-route                   # Outbound for ns queries: follow-route | rules. Default: follow-route
+  # proxy-relookup: false                     # Send proxies the domain instead of a real IP. Default: false
   # base-ns: ['198.51.100.53']                # Resolves upstream hostnames. Default: IPs in ns
   # proxy-ns: ['quic://doq.example.org:853']  # Resolves proxy server hostnames. Default: same as ns
   # update-ns: ['tls://dot.example.org:853']  # Used for updates. Default: same as ns
@@ -27,7 +29,7 @@ dns:
   # ns-fallback-timeout: 2000                 # Milliseconds, for fallback only. Default: 2000
   # dns-filter:                               # Rules that reject an answer. Default: []
   #   - 'AND,((DOMAIN-SUFFIX,example.com),(GEOIP,CN))'
-  #   - 'IP-CIDR,0.0.0.0/8'
+  #   - 'IP-CIDR,0.0.0.0/8,REFUSED'           # Optional response code at the end. Default: NXDOMAIN
   # fake-ip:
   #   ipv4-range: ['198.18.0.0/15']           # Default: ['198.18.0.0/15']
   #   ipv6-range: ['2001:2::/64']             # Default: ['2001:2::/64']
@@ -48,7 +50,7 @@ dns:
   #     router.example.org: '198.51.100.1'
 ```
 
-The built-in Fake-IP DNS server. It listens on TCP and UDP at the same address. The two share a limit of 128 TCP sessions and 256 concurrent queries.
+The built-in Fake-IP DNS server. It listens on TCP and UDP at the same address. The number of TCP sessions and of concurrent queries is limited to `perf.dns-max-concurrent` each.
 
 **`enable`**: `boolean`
 
@@ -64,7 +66,14 @@ Whether to enable IPv6. Default value is `true`. When set to `false`, `ipv6-rang
 
 **`mode`**: `string`
 
-The DNS mode. The only available value is `fake-ip`.
+What clients get as the address of a domain. Default value is `fake-ip`. See the [flowcharts of both modes](/docs/config/dns/modes/).
+
+- `fake-ip`: an address from the [`fake-ip`](#dns-fake-ip) pools. The core restores the domain when a client connects to it.
+- `redir-host`: the real addresses, looked up with `ns`. The core remembers which domain each address was given for, so domain rules in `route` still work, and IP rules use the real address. The connection goes to the address the client chose, unless the [sniffer](/docs/config/sniffer/) overrides it. If domains share an address, the one that was looked up last counts; the sniffer can correct this.
+
+`redir-host` does not use `fake-ip`, `fake-ip-filter` and the `algorithm`, `enable-sliding`, `restart-ttl` and `database` options of `cache`.
+
+In both modes, the core remembers the domain of each real address it gave to a client, including domains in `fake-ip-filter` and `hosts`. It keeps up to `cache.capacity` addresses for `cache.retention` seconds, in memory only.
 
 **`prefer`**: `string`
 
@@ -87,13 +96,53 @@ Domains that resolve to real IPs instead of Fake-IPs. Default value is `[]`. An 
 
 Only domain conditions are possible. `IP-CIDR`, `GEOIP` and rule sets that contain IP addresses are errors.
 
+<a id="proxy-relookup"></a>
+
+**`proxy-relookup`**: `boolean`
+
+What a proxy server receives when an app connects to a real IP that it got from `ns`: a domain in `fake-ip-filter`, or any domain in `redir-host` mode. Default value is `false`.
+
+- `false`: the IP. The proxy server connects to the address the app got.
+- `true`: the domain. The proxy server looks it up again and can connect to another address.
+
+`route` is matched as before, and `DIRECT` connects to the IP. The IP is also sent if the domain is in `hosts`, or if the sniffer finds a different domain in the connection. If the [sniffer](/docs/config/sniffer/) overrides the destination, which is its default, the sniffed domain replaces the IP in all these cases. A domain with a Fake-IP is always sent as the domain, even if an IP rule in `route` looked up its address.
+
 **`base-ns`**: `list of strings`
 
 Bootstrap DNS servers used to resolve the hostnames of other upstreams. Defaults to the entries of `ns` that are IP-based, `local` or `system`; if there are none, the system resolver is used. Hostnames are not accepted, so use for example `223.5.5.5`, `tls://1.1.1.1` or `local`. Results are cached for `300s`.
 
 **`ns`**: `list of strings`
 
-Upstreams for `DIRECT` and for domains in `fake-ip-filter`. Default value is `[]`. If empty, the system resolver is used. `local` also means the system resolver, for A and AAAA queries; `system` is the same.
+Upstreams for `DIRECT`, for domains in `fake-ip-filter` and for all domains in `redir-host` mode. [`dns-route`](#dns-route) decides which outbound carries the queries. Default value is `[]`. If empty, the system resolver is used. `local` also means the system resolver, for A and AAAA queries; `system` is the same.
+
+<a id="dns-route"></a>
+
+**`dns-route`**: `string` or `list of strings`
+
+Which outbound carries the queries to `ns`. Default value is `follow-route`.
+
+- `follow-route`: the outbound that [`route`](/docs/config/route/) selects for the domain. A domain that goes through a proxy is also looked up through that proxy, and a `DIRECT` domain is looked up directly.
+- A list of `route` rules with a target, for example `GEOSITE,cn,DIRECT`. Only domain conditions and `MATCH` are possible: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `DOMAIN-REGEX`, `GEOSITE`, `RULE-SET`, `AND`, `OR` and `NOT`. Others, such as `GEOIP` or `DST-PORT`, are errors. Domains without a match use `follow-route`.
+
+```yaml
+dns:
+  mode: redir-host
+  ns: ['tls://1.1.1.1']
+  dns-route:
+    - 'GEOSITE,cn,DIRECT'
+    - 'MATCH,PROXY'
+```
+
+Details:
+
+- Only the domain is known during a lookup. `follow-route` therefore skips rules that also depend on something else, such as `GEOIP`, `DST-PORT`, `PROCESS-NAME` or `LUA`, and uses the next one that matches. Without a match, the query is direct.
+- If the target is `REJECT`, the domain is not looked up and the client gets `NXDOMAIN`.
+- `localhost` is always looked up directly.
+- The modes `global` and `direct` apply to queries as well.
+- Lookups by the core itself, for a connection through `DIRECT` or for an IP rule in `route`, are direct unless a rule in the list matches.
+- `proxy-ns`, `base-ns` and `update-ns` are always queried directly, also when `proxy-ns` or `update-ns` default to `ns`.
+- Through a proxy, `local` and `system` are skipped if `ns` has other servers. If it has none, the system resolver is used directly.
+- The proxy resolves the hostname of a server in `ns`, so `base-ns` is not needed for it. `udp://` servers are queried over TCP if the proxy does not support UDP.
 
 **`proxy-ns`**: `list of strings`
 
@@ -102,6 +151,8 @@ Upstreams that resolve the `server` hostname of HY2, VLESS and ADTP nodes that a
 **`update-ns`**: `list of strings`
 
 Upstreams for `config.updates`. Defaults to `ns`.
+
+<a id="ns-concurrency-policy"></a>
 
 **`ns-concurrency-policy`**: `string`
 
@@ -112,7 +163,7 @@ How the servers of `ns`, `base-ns`, `proxy-ns` and `update-ns` are queried. Defa
 
 **`ns-fallback-timeout`**: `integer`
 
-How long `fallback` waits for a server, in milliseconds. Default value is `2000`, range `100–5000`. The last server always gets `5s`. Looking up the server's own hostname is not counted.
+How long `fallback` waits for a server, in milliseconds. Default value is `2000`, range `100–5000`. The last server always gets `5s`. Looking up the server's own hostname is not counted. Lookups for a connection stop after `15s` in total, and those for an IP rule in `route` after `5s`.
 
 **`dns-filter`**: `list of strings`
 
@@ -120,9 +171,15 @@ Rules that mark an answer as invalid, written like [`route`](/docs/config/route/
 
 Each address in an answer is checked. Domain conditions match the queried name, and IP conditions match the address. One match rejects the whole answer: `race` keeps waiting for another server and `fallback` asks the next one. If no server gives a valid answer, the lookup fails.
 
+A rule can end with the response code that clients get when every server's answer was rejected: `NXDOMAIN` (default), `REFUSED`, `NOTIMP`, `SERVFAIL` or `FORMERR`, for example `IP-CIDR,0.0.0.0/8,REFUSED`. If several rules rejected answers, the first of them in the list decides. If a server failed for another reason, such as a timeout or an error code of its own, clients get `SERVFAIL`.
+
 Available types: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `DOMAIN-REGEX`, `GEOSITE`, `IP-CIDR`, `IP-CIDR6`, `GEOIP`, `RULE-SET`, `AND`, `OR` and `NOT`. Conditions on the connection, such as ports, processes or source addresses, are errors.
 
-The filter applies to all four lists. A plain `GEOIP,CN` therefore also rejects proxy servers and DNS servers whose hostname resolves to a Chinese address; combine it with a domain condition to limit it. It does not apply to `hosts`, Fake-IPs or answers without addresses.
+The filter applies to all four lists. A plain `GEOIP,CN` therefore also rejects proxy servers and DNS servers whose hostname resolves to a Chinese address; combine it with a domain condition to limit it. It does not apply to `hosts` or answers without addresses.
+
+A domain that would get a Fake-IP has no real address yet, so only rules that match whatever the address is apply, such as `DOMAIN-SUFFIX,ads.example`. Clients then get the response code at once instead of a Fake-IP. `GEOIP,CN` and `NOT,((GEOIP,CN))` are skipped there.
+
+<!-- quote: dns-filter-fake-ip -->
 
 **`fake-ip`**: [`object`](#dns-fake-ip)
 
@@ -244,7 +301,7 @@ Static mappings from names to IPs. Default value is `{}`. The IPs must not fall 
 | `quic://host[:port]` | `853` | DoQ (ALPN `doq`) |
 | `system` | — | OS resolver, IN A/AAAA only |
 
-TLS upstreams accept the parameters `?sni=<host>&ca=<path>&skip-cert-verify=true`. When several upstreams are configured, they are queried concurrently and the first answer that is not `SERVFAIL` is used. Outbound DNS sockets carry `routing-mark` automatically.
+TLS upstreams accept the parameters `?sni=<host>&ca=<path>&skip-cert-verify=true`. [`ns-concurrency-policy`](#ns-concurrency-policy) decides how several upstreams are queried. `SERVFAIL`, `REFUSED`, `FORMERR` and `NOTIMP` count as failures. Outbound DNS sockets carry `routing-mark` automatically.
 
 ## `enable-dns-hijack` Matrix
 

@@ -164,6 +164,17 @@ function createRehypeYamlKeyLinks(headings: Heading[], slug: string) {
     className: ["hljs-attr", "doc-key-link"],
     href: `#${encodeURIComponent(id)}`,
   });
+  /** The description at the end of a line. The space in front keeps the width of the code. */
+  const noteNodes = (note: string): HastNode[] => {
+    const [, space, hash, text] = /^(\s*)(#*\s*)([^]*)$/.exec(note) ?? ["", "", "", note];
+    return [
+      { type: "text", value: space },
+      span("doc-note", [
+        span("doc-note-hash", [{ type: "text", value: hash }]),
+        { type: "text", value: text },
+      ]),
+    ];
+  };
   return function rehypeYamlKeyLinks() {
     return (tree: HastNode) => {
       for (const pre of tree.children ?? []) {
@@ -190,7 +201,12 @@ function createRehypeYamlKeyLinks(headings: Heading[], slug: string) {
             node.properties = keyLink(id);
           }
           const isComment = Array.isArray(cls) && cls.includes("hljs-comment");
-          const option = isComment && !started ? readCommentedOption(getHastText(node)) : null;
+          if (isComment && started) {
+            node.properties = {};
+            node.children = noteNodes(getHastText(node));
+            return;
+          }
+          const option = isComment ? readCommentedOption(getHastText(node)) : null;
           if (option) {
             const [first, ...rest] = option.tokens.map((t): HastNode => {
               const text: HastNode = { type: "text", value: t.text };
@@ -205,7 +221,7 @@ function createRehypeYamlKeyLinks(headings: Heading[], slug: string) {
             node.children = [
               span("hljs-comment", [{ type: "text", value: option.prefix }]),
               span("doc-commented-option", first ? [first, ...rest] : []),
-              span("hljs-comment", [{ type: "text", value: option.note }]),
+              ...noteNodes(option.note),
             ];
             started = true;
             return;
@@ -522,7 +538,7 @@ function MarkdownContent({ content, currentSlug, locale = "zh", anchorTwins = NO
             },
           },
         },
-        "& :not(pre) > code": {
+        "& :not(pre, [data-code-block]) > code": {
           bgcolor: "rgba(110, 125, 150, 0.1)",
           px: 0.55,
           py: 0.1,

@@ -4,22 +4,23 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 
 use crate::parser::Parser;
 use crate::predicate::prepare_flow;
-use crate::{Context, Flow, MatchOutcome, Predicate, RoutePerf};
+use crate::{Context, Flow, MatchOutcome, Predicate, RoutePerf, Router, Rule};
 
 /// Compile rules such as `GEOSITE,cn` or `AND,((DOMAIN-SUFFIX,example.com),(GEOIP,CN))`.
 ///
-/// The result tells whether any rule matches a queried name and, unless `domain_only`, one
-/// address of its answer. Conditions on the connection, such as ports or processes, are errors:
-/// a lookup has none.
+/// The result gives the index of the first rule that matches a queried name and, unless
+/// `domain_only`, one address of its answer. Without an address, only rules that match the name
+/// whatever its address count, so `NOT,((GEOIP,CN))` does not match. Conditions on the
+/// connection, such as ports or processes, are errors: a lookup has none.
 pub fn dns_matcher(
     rules: &[String],
     data_dir: &Path,
     domain_only: bool,
-) -> Result<Arc<dyn Fn(&str, Option<IpAddr>) -> bool + Send + Sync>> {
+) -> Result<Arc<dyn Fn(&str, Option<IpAddr>) -> Option<usize> + Send + Sync>> {
     let mut parser = Parser::new(data_dir, RoutePerf::default());
     let rules = rules
         .iter()
@@ -32,30 +33,73 @@ pub fn dns_matcher(
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(Arc::new(move |host, ip| {
-        let ctx = Context {
-            host: host.to_owned(),
-            ip,
-            source: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
-            port: 0,
-            inbound: String::new(),
-            user: None,
-            user_id: None,
-            network: String::new(),
-            process: None,
-        };
-        let (domain, ip) = prepare_flow(&ctx);
-        let flow = Flow {
-            name: None,
-            uid: None,
-            ctx: &ctx,
-            domain: domain.as_deref(),
-            ip,
-            resolved: true,
-        };
-        rules
-            .iter()
-            .any(|rule| rule.eval(&flow, false) == MatchOutcome::Matched)
+        with_flow(host, ip, |flow| {
+            rules
+                .iter()
+                .position(|rule| match ip {
+                    Some(_) => rule.eval(flow, false) == MatchOutcome::Matched,
+                    None => rule.known(flow) == Some(true),
+                })
+        })
     }))
+}
+
+/// Compile the rules of `dns-route`: route rules that only have domain conditions, and `MATCH`.
+pub fn dns_router(rules: &[String], data_dir: &Path) -> Result<Router> {
+    let perf = RoutePerf {
+        route_cache_max: 0,
+        ..RoutePerf::default()
+    };
+    let router = Router::new_with_perf(rules, data_dir, perf)?;
+    ensure!(
+        router.rules.len() == rules.len(),
+        "comments, empty rules and SLOT are not supported here"
+    );
+    for (index, (rule, _)) in router.rules.iter().enumerate() {
+        match rule {
+            Rule::Static(Predicate::Match) => Ok(()),
+            Rule::Static(rule) => check(rule, true),
+            Rule::Script(_) => bail!("rule {}: LUA is not supported here", index + 1),
+        }
+        .with_context(|| format!("rule {} {:?}", index + 1, rules[index]))?;
+    }
+    Ok(router)
+}
+
+impl Router {
+    /// The target of the first rule that matches every connection to `domain`. Rules that also
+    /// depend on something else, such as the address or the process, are skipped.
+    pub fn domain_target(&self, domain: &str) -> Option<&str> {
+        with_flow(domain, None, |flow| {
+            self.rules.iter().find_map(|(rule, info)| match rule {
+                Rule::Static(rule) if rule.known(flow) == Some(true) => Some(info.target.as_str()),
+                _ => None,
+            })
+        })
+    }
+}
+
+fn with_flow<T>(host: &str, ip: Option<IpAddr>, f: impl FnOnce(&Flow<'_>) -> T) -> T {
+    let ctx = Context {
+        host: host.to_owned(),
+        ip,
+        source: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+        port: 0,
+        inbound: String::new(),
+        user: None,
+        user_id: None,
+        network: String::new(),
+        process: None,
+    };
+    let (domain, ip) = prepare_flow(&ctx);
+    f(&Flow {
+        name: None,
+        uid: None,
+        ctx: &ctx,
+        domain: domain.as_deref(),
+        ip,
+        resolved: true,
+    })
 }
 
 fn check(rule: &Predicate, domain_only: bool) -> Result<()> {
@@ -88,7 +132,7 @@ mod tests {
     fn compile(rules: &[&str], dir: &Path) -> Result<impl Fn(&str, &str) -> bool + use<>> {
         let rules: Vec<_> = rules.iter().map(|s| s.to_string()).collect();
         let matcher = dns_matcher(&rules, dir, false)?;
-        Ok(move |host: &str, ip: &str| matcher(host, Some(ip.parse().unwrap())))
+        Ok(move |host: &str, ip: &str| matcher(host, Some(ip.parse().unwrap())).is_some())
     }
 
     #[test]
@@ -118,6 +162,37 @@ mod tests {
 
         let hits = compile(&["AND,((DOMAIN,a.example),(NOT,((GEOIP,CN))))"], dir.path()).unwrap();
         assert!(hits("a.example", "192.0.2.1") && !hits("a.example", "198.51.100.1"));
+    }
+
+    #[test]
+    fn without_an_address_only_rules_that_settle_the_name_match() {
+        let dir = tempfile::tempdir().unwrap();
+        // GeoIPList { GeoIP { code: "CN", cidr: 198.51.0.0/16 } }
+        let geoip = b"\x0a\x0e\x0a\x02CN\x12\x08\x0a\x04\xc6\x33\x00\x00\x10\x10";
+        std::fs::write(dir.path().join("geoip.dat"), geoip).unwrap();
+        std::fs::write(dir.path().join("mixed.yaml"), "payload: ['+.set.example', '10.0.0.0/8']")
+            .unwrap();
+        let rules = [
+            "GEOIP,CN",
+            "GEOIP,!LAN",
+            "NOT,((GEOIP,CN))",
+            "AND,((DOMAIN,and.example),(GEOIP,CN))",
+            "AND,((DOMAIN,and.example),(NOT,((GEOIP,CN))))",
+            "DOMAIN,ad.example",
+            "OR,((DOMAIN,or.example),(GEOIP,CN))",
+            "RULE-SET,mixed.yaml",
+        ]
+        .map(str::to_owned);
+        let matcher = dns_matcher(&rules, dir.path(), false).unwrap();
+        for (host, rule) in [
+            ("ad.example.", Some(5)),
+            ("or.example.", Some(6)),
+            ("www.set.example.", Some(7)),
+            ("and.example.", None),
+            ("www.example.", None),
+        ] {
+            assert_eq!(matcher(host, None), rule, "{host}");
+        }
     }
 
     #[test]
@@ -174,6 +249,55 @@ mod tests {
     }
 
     #[test]
+    fn domain_target_skips_rules_that_need_more_than_the_domain() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mixed.yaml"), "payload: ['+.set.example', '10.0.0.0/8']")
+            .unwrap();
+        let rules = [
+            "DST-PORT,53,a",
+            "NOT,((DST-PORT,53)),a",
+            "IP-CIDR,0.0.0.0/0,a",
+            "AND,((DOMAIN,port.example),(DST-PORT,443)),a",
+            "OR,((DOMAIN,or.example),(DST-PORT,443)),b",
+            "NOT,((OR,((DOMAIN-SUFFIX,example),(DST-PORT,443)))),a",
+            "RULE-SET,mixed.yaml,c",
+            "NOT,((RULE-SET,mixed.yaml)),a",
+            "NOT,((AND,((DOMAIN-SUFFIX,example),(PROCESS-NAME,x)))),d",
+            "MATCH,e",
+        ]
+        .map(str::to_owned);
+        let router = Router::new(&rules, dir.path()).unwrap();
+        for (domain, target) in [
+            ("or.example.", "b"),
+            ("www.SET.example", "c"),
+            ("www.example.org", "d"),
+            ("port.example", "e"),
+        ] {
+            assert_eq!(router.domain_target(domain), Some(target), "{domain}");
+        }
+        assert_eq!(Router::new(&rules[..4], dir.path()).unwrap().domain_target("x.org"), None);
+    }
+
+    #[test]
+    fn dns_router_only_accepts_domain_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let compile = |rule: &str| dns_router(&[rule.to_owned()], dir.path());
+        for rule in ["DOMAIN-SUFFIX,cn,DIRECT", "NOT,((DOMAIN,a.example)),x", "MATCH,x"] {
+            assert!(compile(rule).is_ok(), "{rule}");
+        }
+        for rule in [
+            "IP-CIDR,10.0.0.0/8,x",
+            "DST-PORT,53,x",
+            "AND,((DOMAIN,a.example),(NETWORK,UDP)),x",
+            "DOMAIN,a.example",
+            "SLOT,x",
+            "",
+        ] {
+            assert!(compile(rule).is_err(), "{rule}");
+        }
+    }
+
+    #[test]
     fn domain_only_rules() {
         let dir = tempfile::tempdir().unwrap();
         // GeoSiteList { GeoSite { code: "CN", domain: suffix cn.example } }
@@ -194,8 +318,8 @@ mod tests {
             "OR,((DOMAIN,x.example),(GEOSITE,cn))",
         ] {
             let matches = compile(rule).unwrap();
-            assert!(matches("WWW.cn.example.", None), "{rule}");
-            assert!(!matches("www.example.org.", None), "{rule}");
+            assert!(matches("WWW.cn.example.", None).is_some(), "{rule}");
+            assert!(matches("www.example.org.", None).is_none(), "{rule}");
         }
         for bad in [
             "IP-CIDR,10.0.0.0/8",

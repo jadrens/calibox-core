@@ -541,6 +541,7 @@ name = "calibox-dns"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "bytes",
  "calibox-transport",
  "hickory-proto",

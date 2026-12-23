@@ -10,7 +10,7 @@ dns:
   enable: true                                # 默认：true．以下选项均可省略
   # listen: '127.0.0.1:1053'                  # TCP 和 UDP 监听地址．默认：127.0.0.1:1053
   # enable-ipv6: true                         # 应答 AAAA 查询．默认：true
-  # mode: fake-ip                             # 唯一的模式．默认：fake-ip
+  # mode: fake-ip                             # fake-ip | redir-host．默认：fake-ip
   # prefer: default                           # default | ipv4 | ipv6．默认：default
   # enable-dns-hijack: true                   # 劫持 53 端口流量．默认：true
   # interface-name: eth0                      # 上游套接字绑定的网卡．默认：不绑定
@@ -20,6 +20,8 @@ dns:
   # ns:                                       # 上游服务器．默认：[]，即系统解析器
   #   - 'https://dns.example.org/dns-query'
   #   - '198.51.100.53'
+  # dns-route: follow-route                   # ns 查询的出站：follow-route | 规则列表．默认：follow-route
+  # proxy-relookup: false                     # 向代理发送域名，而不是真实 IP．默认：false
   # base-ns: ['198.51.100.53']                # 解析上游服务器的域名．默认：ns 中的 IP
   # proxy-ns: ['quic://doq.example.org:853']  # 解析代理服务器的域名．默认：同 ns
   # update-ns: ['tls://dot.example.org:853']  # 用于更新．默认：同 ns
@@ -27,7 +29,7 @@ dns:
   # ns-fallback-timeout: 2000                 # 毫秒，仅用于 fallback．默认：2000
   # dns-filter:                               # 拒绝应答的规则．默认：[]
   #   - 'AND,((DOMAIN-SUFFIX,example.com),(GEOIP,CN))'
-  #   - 'IP-CIDR,0.0.0.0/8'
+  #   - 'IP-CIDR,0.0.0.0/8,REFUSED'           # 末尾可选响应码．默认：NXDOMAIN
   # fake-ip:
   #   ipv4-range: ['198.18.0.0/15']           # 默认：['198.18.0.0/15']
   #   ipv6-range: ['2001:2::/64']             # 默认：['2001:2::/64']
@@ -48,7 +50,7 @@ dns:
   #     router.example.org: '198.51.100.1'
 ```
 
-内置的 Fake-IP DNS 服务，在同一地址上监听 TCP 和 UDP．两者共享限额：最多 128 个 TCP 会话和 256 个并发查询．
+内置的 Fake-IP DNS 服务，在同一地址上监听 TCP 和 UDP．TCP 会话数和并发查询数的上限均为 `perf.dns-max-concurrent`．
 
 **`enable`**: `boolean`
 
@@ -64,7 +66,14 @@ TCP 和 UDP 的监听地址．默认为 `127.0.0.1:1053`．不能与入站或 AP
 
 **`mode`**: `string`
 
-DNS 工作模式．固定为 `fake-ip`．
+客户端查询域名时得到的地址．默认为 `fake-ip`．参见[两种模式的流程图](/docs/config/dns/modes/)．
+
+- `fake-ip`：返回 [`fake-ip`](#dns-fake-ip) 地址池中的地址．客户端连接时，内核再还原出域名．
+- `redir-host`：返回通过 `ns` 查到的真实地址．内核会记住每个地址对应的域名，因此 `route` 中的域名规则仍然有效，IP 规则使用真实地址．连接目标是客户端选择的地址，除非被[嗅探](/docs/config/sniffer/)覆盖．多个域名共用一个地址时，以最后查询的为准，嗅探可以纠正．
+
+`redir-host` 不使用 `fake-ip`、`fake-ip-filter`，以及 `cache` 中的 `algorithm`、`enable-sliding`、`restart-ttl` 和 `database`．
+
+两种模式下，内核都会记住给出的每个真实地址对应的域名，包括 `fake-ip-filter` 和 `hosts` 中的域名．最多保留 `cache.capacity` 个地址，保留 `cache.retention` 秒，仅存于内存．
 
 **`prefer`**: `string`
 
@@ -87,13 +96,53 @@ DNS 工作模式．固定为 `fake-ip`．
 
 只支持域名条件．`IP-CIDR`、`GEOIP` 和包含 IP 地址的规则集会报错．
 
+<a id="proxy-relookup"></a>
+
+**`proxy-relookup`**: `布尔值`
+
+应用连接从 `ns` 得到的真实 IP 时，代理服务器收到什么．适用于 `fake-ip-filter` 中的域名，以及 `redir-host` 模式下的全部域名．默认为 `false`．
+
+- `false`：发送 IP．代理服务器连接应用得到的地址．
+- `true`：发送域名．代理服务器重新解析，可能连接到其他地址．
+
+`route` 的匹配方式不变，`DIRECT` 连接该 IP．域名在 `hosts` 中，或嗅探到的域名与之不同时，仍发送 IP．如果[嗅探](/docs/config/sniffer/)覆盖目标地址（默认开启），以上情况都改用嗅探到的域名．使用 Fake-IP 的域名始终以域名发送，即使 `route` 中的 IP 规则已经解析过它的地址．
+
 **`base-ns`**: `字符串列表`
 
 引导 DNS，用于解析其他上游的域名．默认取 `ns` 中的 IP 地址、`local` 和 `system` 条目，没有时使用系统解析器．不能填写域名，可以填写如 `223.5.5.5`、`tls://1.1.1.1` 或 `local`．解析结果缓存 `300s`．
 
 **`ns`**: `字符串列表`
 
-供 `DIRECT` 与 `fake-ip-filter` 使用的上游．默认为 `[]`，此时使用系统解析器．`local` 也表示系统解析器，用于 A 和 AAAA 查询，与 `system` 相同．
+供 `DIRECT`、`fake-ip-filter` 中的域名，以及 `redir-host` 模式下全部域名使用的上游．查询经由哪个出站由 [`dns-route`](#dns-route) 决定．默认为 `[]`，此时使用系统解析器．`local` 也表示系统解析器，用于 A 和 AAAA 查询，与 `system` 相同．
+
+<a id="dns-route"></a>
+
+**`dns-route`**: `字符串` 或 `字符串列表`
+
+向 `ns` 发出的查询经由哪个出站．默认为 `follow-route`．
+
+- `follow-route`：使用 [`route`](/docs/config/route/) 为该域名选择的出站．走代理的域名也经由该代理查询，`DIRECT` 的域名直接查询．
+- 带目标的 `route` 规则列表，如 `GEOSITE,cn,DIRECT`．只支持域名条件和 `MATCH`：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-REGEX`、`GEOSITE`、`RULE-SET`、`AND`、`OR` 和 `NOT`．`GEOIP`、`DST-PORT` 等其他类型会报错．未命中的域名按 `follow-route` 处理．
+
+```yaml
+dns:
+  mode: redir-host
+  ns: ['tls://1.1.1.1']
+  dns-route:
+    - 'GEOSITE,cn,DIRECT'
+    - 'MATCH,PROXY'
+```
+
+细节：
+
+- 查询时只知道域名．因此 `follow-route` 会跳过还取决于其他条件的规则，如 `GEOIP`、`DST-PORT`、`PROCESS-NAME` 和 `LUA`，使用之后命中的规则．没有命中时直接查询．
+- 目标为 `REJECT` 时不查询该域名，客户端得到 `NXDOMAIN`．
+- `localhost` 始终直接查询．
+- `global` 和 `direct` 模式对查询同样有效．
+- 内核自身的查询，即用于 `DIRECT` 连接或 `route` 中 IP 规则的查询，除非命中列表中的规则，否则直接发出．
+- `proxy-ns`、`base-ns` 和 `update-ns` 始终直接查询，`proxy-ns` 或 `update-ns` 默认取 `ns` 时也是如此．
+- 经由代理查询时，如果 `ns` 中还有其他服务器，则跳过 `local` 和 `system`．没有其他服务器时，直接使用系统解析器．
+- `ns` 中服务器的域名由代理解析，不需要 `base-ns`．代理不支持 UDP 时，`udp://` 服务器改用 TCP 查询．
 
 **`proxy-ns`**: `字符串列表`
 
@@ -102,6 +151,8 @@ DNS 工作模式．固定为 `fake-ip`．
 **`update-ns`**: `字符串列表`
 
 供 `config.updates` 使用的上游．默认为 `ns`．
+
+<a id="ns-concurrency-policy"></a>
 
 **`ns-concurrency-policy`**: `字符串`
 
@@ -112,7 +163,7 @@ DNS 工作模式．固定为 `fake-ip`．
 
 **`ns-fallback-timeout`**: `整数`
 
-`fallback` 等待单个服务器的毫秒数．默认为 `2000`，范围 `100–5000`．最后一个服务器固定等待 `5s`．解析服务器自身域名的时间不计入．
+`fallback` 等待单个服务器的毫秒数．默认为 `2000`，范围 `100–5000`．最后一个服务器固定等待 `5s`．解析服务器自身域名的时间不计入．为连接进行的解析总共最多 `15s`，为 `route` 中的 IP 规则进行的解析最多 `5s`．
 
 **`dns-filter`**: `字符串列表`
 
@@ -120,9 +171,15 @@ DNS 工作模式．固定为 `fake-ip`．
 
 逐个检查应答中的地址：域名条件匹配所查询的域名，IP 条件匹配该地址．任意一条命中即整个应答无效：`race` 继续等待其他服务器，`fallback` 查询下一个．没有服务器给出有效应答时，解析失败．
 
+规则末尾可以指定响应码，在所有服务器的应答都被拒绝时返回给客户端：`NXDOMAIN`（默认）、`REFUSED`、`NOTIMP`、`SERVFAIL` 或 `FORMERR`，例如 `IP-CIDR,0.0.0.0/8,REFUSED`．多条规则拒绝了应答时，以列表中最靠前的一条为准．有服务器因超时等其他原因失败时，客户端得到 `SERVFAIL`．
+
 可用类型：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-REGEX`、`GEOSITE`、`IP-CIDR`、`IP-CIDR6`、`GEOIP`、`RULE-SET`、`AND`、`OR` 和 `NOT`．端口、进程、来源地址等连接条件会报错．
 
-过滤对四个列表都生效，因此单独写 `GEOIP,CN` 也会拒绝域名解析到中国大陆地址的代理服务器和 DNS 服务器，可与域名条件组合以缩小范围．对 `hosts`、Fake-IP 和不含地址的应答不生效．
+过滤对四个列表都生效，因此单独写 `GEOIP,CN` 也会拒绝域名解析到中国大陆地址的代理服务器和 DNS 服务器，可与域名条件组合以缩小范围．对 `hosts` 和不含地址的应答不生效．
+
+将要分配 Fake-IP 的域名还没有真实地址，因此只有与地址无关的规则生效，例如 `DOMAIN-SUFFIX,ads.example`．命中时客户端直接得到响应码，不会得到 Fake-IP．`GEOIP,CN` 和 `NOT,((GEOIP,CN))` 会被跳过．
+
+<!-- quote: dns-filter-fake-ip -->
 
 **`fake-ip`**: [`object`](#dns-fake-ip)
 
@@ -246,7 +303,7 @@ dns:
 | `quic://host[:port]` | `853` | DoQ（ALPN `doq`） |
 | `system` | — | 系统解析器（仅支持 IN 类 A/AAAA） |
 
-TLS 上游支持查询参数 `?sni=<host>&ca=<path>&skip-cert-verify=true`．配置多个上游时会并发查询，采用首个非 `SERVFAIL` 的应答．
+TLS 上游支持查询参数 `?sni=<host>&ca=<path>&skip-cert-verify=true`．多个上游的查询方式由 [`ns-concurrency-policy`](#ns-concurrency-policy) 决定．`SERVFAIL`、`REFUSED`、`FORMERR` 和 `NOTIMP` 视为失败．
 
 `DIRECT` 的解析结果最多缓存 `30s`．出站 DNS 套接字会自动带上 `routing-mark`．
 

@@ -1,5 +1,6 @@
 ---
 title: TPROXY 入站
+sidebar_label: TPROXY
 sidebar_position: 14.05
 description: Linux 和 Android 的透明代理监听端．
 tag: inbounds

@@ -15,12 +15,12 @@ Client / Kernel
   └─ Inbounds / proxy.tun
        ▼
      Engine
-       1. Fake-IP restore
-       2. UID / process lookup (strict / always)
-       3. Sniffer (HTTP / TLS / QUIC)
-       4. MITM (matched hosts only)
-       5. Route / LuaJIT (first-match, offline)
-       6. Group resolve (select / dialer)
+       1. Fake-IP or redir-host restore
+       2. Sniffer (HTTP / TLS / QUIC)
+       3. UID / process lookup (strict / always)
+       4. Route / LuaJIT (first-match)
+       5. Group resolve (select / dialer)
+       6. MITM (matched hosts only)
        ▼
      DIRECT (SO_MARK=2026) | REJECT | Proxy Outbounds (ss/ss2022/hy2/vless)
 ```

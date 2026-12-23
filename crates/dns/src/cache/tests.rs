@@ -226,7 +226,7 @@ async fn message_cache_caches_responses_rewrites_id_and_skips_errors() {
     let req1 = make_query(1001, "cached.example.");
     let calls_ref = Arc::clone(&calls);
     let resp1 = cache
-        .lookup_or_exchange(&req1, || async move {
+        .lookup_or_exchange(&req1, None, || async move {
             calls_ref.fetch_add(1, Ordering::SeqCst);
             Ok(make_a_response(
                 1001,
@@ -244,7 +244,7 @@ async fn message_cache_caches_responses_rewrites_id_and_skips_errors() {
     let req2 = make_query(2002, "CACHED.EXAMPLE.");
     let calls_ref = Arc::clone(&calls);
     let resp2 = cache
-        .lookup_or_exchange(&req2, || async move {
+        .lookup_or_exchange(&req2, None, || async move {
             calls_ref.fetch_add(1, Ordering::SeqCst);
             bail!("should not hit upstream")
         })
@@ -259,7 +259,7 @@ async fn message_cache_caches_responses_rewrites_id_and_skips_errors() {
     let req3 = make_query(3003, "cached.example.");
     let calls_ref = Arc::clone(&calls);
     let resp3 = cache
-        .lookup_or_exchange(&req3, || async move {
+        .lookup_or_exchange(&req3, None, || async move {
             calls_ref.fetch_add(1, Ordering::SeqCst);
             let mut r = Message::new();
             r.set_id(3003)
@@ -280,7 +280,7 @@ async fn message_cache_caches_responses_rewrites_id_and_skips_errors() {
     let req4 = make_query(4004, "cached.example.");
     let calls_ref = Arc::clone(&calls);
     let resp4 = cache
-        .lookup_or_exchange(&req4, || async move {
+        .lookup_or_exchange(&req4, None, || async move {
             calls_ref.fetch_add(1, Ordering::SeqCst);
             let mut r = Message::new();
             r.set_id(4004)
@@ -452,7 +452,7 @@ async fn message_cache_dynamic_grow_shrink_and_zero_cap() {
         let req = make_query(id, "zero.example.");
         let calls = Arc::clone(&seq_calls);
         let resp = zero
-            .lookup_or_exchange(&req, || async move {
+            .lookup_or_exchange(&req, None, || async move {
                 calls.fetch_add(1, Ordering::SeqCst);
                 Ok(make_a_response(
                     id,
@@ -480,7 +480,7 @@ async fn message_cache_dynamic_grow_shrink_and_zero_cap() {
         let req = make_query(id, "zero-sf.example.");
         handles.push(tokio::spawn(async move {
             cache
-                .lookup_or_exchange(&req, || async move {
+                .lookup_or_exchange(&req, None, || async move {
                     calls.fetch_add(1, Ordering::SeqCst);
                     started.notify_one();
                     release.notified().await;
@@ -511,7 +511,7 @@ async fn message_cache_dynamic_grow_shrink_and_zero_cap() {
         let req = make_query(u16::from(i) + 1, &name);
         let name_owned = name.clone();
         dyn_cache
-            .lookup_or_exchange(&req, || async move {
+            .lookup_or_exchange(&req, None, || async move {
                 Ok(make_a_response(
                     u16::from(i) + 1,
                     &name_owned,
@@ -526,14 +526,14 @@ async fn message_cache_dynamic_grow_shrink_and_zero_cap() {
         let name = format!("hot-{i}.example.");
         let req = make_query(u16::from(i) + 100, &name);
         let resp = dyn_cache
-            .lookup_or_exchange(&req, || async { bail!("expected cache hit") })
+            .lookup_or_exchange(&req, None, || async { bail!("expected cache hit") })
             .await
             .unwrap();
         assert_eq!(resp.id(), u16::from(i) + 100);
     }
     let req3 = make_query(3, "hot-2.example.");
     dyn_cache
-        .lookup_or_exchange(&req3, || async {
+        .lookup_or_exchange(&req3, None, || async {
             Ok(make_a_response(
                 3,
                 "hot-2.example.",
@@ -563,7 +563,7 @@ async fn message_cache_dynamic_grow_shrink_and_zero_cap() {
         let req = make_query((i + 1) as u16, &name);
         let name_owned = name.clone();
         flood_cache
-            .lookup_or_exchange(&req, || async move {
+            .lookup_or_exchange(&req, None, || async move {
                 Ok(make_a_response(
                     (i + 1) as u16,
                     &name_owned,
@@ -654,7 +654,7 @@ async fn message_cache_h8_batch_shrink_preserves_hot_short_ttl_over_cold_long_tt
     // Insert hot short-TTL (10s) record first.
     let hot_req = make_query(1, "hot-cdn.example.");
     cache
-        .lookup_or_exchange(&hot_req, || async {
+        .lookup_or_exchange(&hot_req, None, || async {
             Ok(make_a_response(
                 1,
                 "hot-cdn.example.",
@@ -668,7 +668,7 @@ async fn message_cache_h8_batch_shrink_preserves_hot_short_ttl_over_cold_long_tt
     // Grow to 64 with healthy reuse and populate 63 cold long-TTL (3600s) entries.
     for _ in 0..40 {
         cache
-            .lookup_or_exchange(&hot_req, || async { bail!("expected hit") })
+            .lookup_or_exchange(&hot_req, None, || async { bail!("expected hit") })
             .await
             .unwrap();
     }
@@ -677,7 +677,7 @@ async fn message_cache_h8_batch_shrink_preserves_hot_short_ttl_over_cold_long_tt
         let req = make_query((i + 10) as u16, &name);
         let name_owned = name.clone();
         cache
-            .lookup_or_exchange(&req, || async move {
+            .lookup_or_exchange(&req, None, || async move {
                 Ok(make_a_response(
                     (i + 10) as u16,
                     &name_owned,
@@ -693,7 +693,7 @@ async fn message_cache_h8_batch_shrink_preserves_hot_short_ttl_over_cold_long_tt
 
     // Hit hot-cdn.example last so it has the highest logical last_hit tick.
     cache
-        .lookup_or_exchange(&hot_req, || async { bail!("expected hit") })
+        .lookup_or_exchange(&hot_req, None, || async { bail!("expected hit") })
         .await
         .unwrap();
 
@@ -703,7 +703,7 @@ async fn message_cache_h8_batch_shrink_preserves_hot_short_ttl_over_cold_long_tt
         let req = make_query((i + 1000) as u16, &name);
         let name_owned = name.clone();
         cache
-            .lookup_or_exchange(&req, || async move {
+            .lookup_or_exchange(&req, None, || async move {
                 let mut r = Message::new();
                 r.set_id((i + 1000) as u16)
                     .set_message_type(MessageType::Response)
@@ -724,7 +724,7 @@ async fn message_cache_h8_batch_shrink_preserves_hot_short_ttl_over_cold_long_tt
 
     // Hot short-TTL entry survived; earliest cold long-TTL entry was evicted.
     cache
-        .lookup_or_exchange(&hot_req, || async { bail!("hot entry must survive shrink") })
+        .lookup_or_exchange(&hot_req, None, || async { bail!("hot entry must survive shrink") })
         .await
         .unwrap();
 
@@ -732,7 +732,7 @@ async fn message_cache_h8_batch_shrink_preserves_hot_short_ttl_over_cold_long_tt
     let cold_missed = Arc::new(AtomicUsize::new(0));
     let cold_missed_ref = Arc::clone(&cold_missed);
     cache
-        .lookup_or_exchange(&cold_req, || async move {
+        .lookup_or_exchange(&cold_req, None, || async move {
             cold_missed_ref.fetch_add(1, Ordering::SeqCst);
             Ok(make_a_response(
                 999,
@@ -824,7 +824,7 @@ async fn message_cache_m1_decay_recovers_from_cold_flood_and_reacts_to_late_floo
         let req = make_query((i + 1) as u16, &name);
         let name_owned = name.clone();
         cache
-            .lookup_or_exchange(&req, || async move {
+            .lookup_or_exchange(&req, None, || async move {
                 Ok(make_a_response(
                     (i + 1) as u16,
                     &name_owned,
@@ -839,7 +839,7 @@ async fn message_cache_m1_decay_recovers_from_cold_flood_and_reacts_to_late_floo
     let hot_req = make_query(100, "steady-0.example.");
     for _ in 0..2_000 {
         cache
-            .lookup_or_exchange(&hot_req, || async { bail!("expected hit") })
+            .lookup_or_exchange(&hot_req, None, || async { bail!("expected hit") })
             .await
             .unwrap();
     }
@@ -852,7 +852,7 @@ async fn message_cache_m1_decay_recovers_from_cold_flood_and_reacts_to_late_floo
             let req = make_query((j + 1) as u16, &name);
             let name_owned = name.clone();
             cache
-                .lookup_or_exchange(&req, || async move {
+                .lookup_or_exchange(&req, None, || async move {
                     let mut r = Message::new();
                     r.set_id((j + 1) as u16)
                         .set_message_type(MessageType::Response)
@@ -930,7 +930,7 @@ async fn answer_and_message_cache_l1_maintain_returns_true_only_on_backing_shrin
     let req = make_query(1, "expire-one.example.");
     let msg_single_dyn = MessageCache::with_perf(4, 64, true);
     msg_single_dyn
-        .lookup_or_exchange(&req, || async {
+        .lookup_or_exchange(&req, None, || async {
             Ok(make_a_response(
                 1,
                 "expire-one.example.",
@@ -951,7 +951,7 @@ async fn answer_and_message_cache_l1_maintain_returns_true_only_on_backing_shrin
         let r = make_query((i + 1) as u16, &name);
         let name_owned = name.clone();
         msg_bulk
-            .lookup_or_exchange(&r, || async move {
+            .lookup_or_exchange(&r, None, || async move {
                 Ok(make_a_response(
                     (i + 1) as u16,
                     &name_owned,

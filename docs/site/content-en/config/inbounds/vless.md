@@ -1,5 +1,6 @@
 ---
 title: VLESS inbound
+sidebar_label: VLESS
 sidebar_position: 14.08
 description: VLESS listener, with DirTLS, REALITY and other transports.
 tag: inbounds

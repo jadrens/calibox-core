@@ -1,5 +1,6 @@
 ---
 title: VLESS 出站
+sidebar_label: VLESS
 sidebar_position: 15.08
 description: VLESS 客户端，以及 DirTLS、REALITY 等传输．
 tag: outbounds

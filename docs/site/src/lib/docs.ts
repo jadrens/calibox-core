@@ -19,6 +19,8 @@ export interface DocMeta {
   categoryLabel: string;
   order: number;
   title: string;
+  /** `sidebar_label`, or the title. */
+  sidebarLabel: string;
   description: string;
   tag: string;
 }
@@ -515,6 +517,9 @@ function readDocFile(relPath: string, locale: Locale): Doc {
       ? data.title.trim()
       : override?.title ?? headingMatch?.[1]?.trim() ?? slug;
 
+  const sidebarLabel =
+    typeof data.sidebar_label === "string" && data.sidebar_label.trim() ? data.sidebar_label.trim() : title;
+
   const order =
     typeof data.sidebar_position === "number"
       ? data.sidebar_position
@@ -537,6 +542,7 @@ function readDocFile(relPath: string, locale: Locale): Doc {
     categoryLabel: categoryInfo.label,
     order,
     title,
+    sidebarLabel,
     description,
     tag,
     content,
@@ -570,6 +576,7 @@ export function getAllDocs(locale: Locale = "zh"): DocMeta[] {
   return loadDocs(locale).map((doc) => ({
     slug: doc.slug,
     slugParts: doc.slugParts,
+    sidebarLabel: doc.sidebarLabel,
     category: doc.category,
     categoryLabel: doc.categoryLabel,
     order: doc.order,

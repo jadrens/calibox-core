@@ -1,5 +1,6 @@
 ---
 title: Hysteria 2 inbound
+sidebar_label: Hysteria 2
 sidebar_position: 14.07
 description: Hysteria 2 listener, with its TLS, obfuscation and QUIC settings.
 tag: inbounds

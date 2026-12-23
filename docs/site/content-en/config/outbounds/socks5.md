@@ -1,5 +1,6 @@
 ---
 title: SOCKS5 outbound
+sidebar_label: SOCKS5
 sidebar_position: 15.05
 description: Upstream SOCKS5 proxy.
 tag: outbounds

@@ -1,5 +1,6 @@
 ---
 title: HTTPS 出站
+sidebar_label: HTTPS
 sidebar_position: 15.04
 description: 经 TLS 连接的上游 HTTP CONNECT 代理．
 tag: outbounds

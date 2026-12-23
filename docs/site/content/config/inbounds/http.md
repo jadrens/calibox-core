@@ -1,5 +1,6 @@
 ---
 title: HTTP 入站
+sidebar_label: HTTP
 sidebar_position: 14.01
 description: HTTP 代理监听端．
 tag: inbounds

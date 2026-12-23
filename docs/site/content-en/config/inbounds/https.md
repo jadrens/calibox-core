@@ -1,5 +1,6 @@
 ---
 title: HTTPS inbound
+sidebar_label: HTTPS
 sidebar_position: 14.02
 description: HTTP proxy listener over TLS.
 tag: inbounds
