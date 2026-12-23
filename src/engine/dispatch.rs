@@ -1,10 +1,11 @@
 use super::{Dispatcher, PreSniff};
 use crate::accounting::Account;
+use crate::platform::Platform;
 use crate::stats::{Decision, Relookup};
 use anyhow::{Context as _, Result, ensure};
 use calibox_config::Mode;
 use calibox_dns::Resolver;
-use calibox_route::{Context, Origin, OwnerLookup};
+use calibox_route::{Context, Origin, Owner, OwnerLookup, Router, RuleInfo, Step};
 use calibox_transport::{Flow, Handler, Stream};
 use std::{sync::Arc, time::Duration};
 use tokio::time::timeout;
@@ -20,6 +21,76 @@ async fn resolve_route_ip(
         .ok()?
         .first()
         .map(|addr| addr.ip().to_canonical())
+}
+
+/// Finds the owner of the socket of one connection.
+struct OwnerSearch {
+    platform: Arc<dyn Platform>,
+    source: std::net::SocketAddr,
+    peer: Option<std::net::SocketAddr>,
+    network: &'static str,
+    /// What the configuration allows to look up.
+    allowed: OwnerLookup,
+}
+
+impl OwnerSearch {
+    async fn find(&self, wanted: OwnerLookup) -> Result<Owner> {
+        let wanted = wanted & self.allowed;
+        if !wanted.any() {
+            return Ok(Owner::default());
+        }
+        let (source, peer, network) = (self.source, self.peer, self.network);
+        // `/proc` only shows the GID of a process, not that of a socket.
+        let need_process = wanted.process || wanted.gid;
+        let mut found = self.platform.owner_quick(source, peer, network, need_process);
+        if found.is_none() {
+            let platform = self.platform.clone();
+            found = tokio::task::spawn_blocking(move || {
+                platform.owner(source, peer, network, need_process)
+            })
+            .await?;
+        }
+        // Some of it is found along the way.
+        Ok(found.map_or_else(Owner::default, |found| Owner {
+            name: found.name.filter(|_| wanted.process),
+            path: found.path.filter(|_| wanted.process),
+            uid: Some(found.uid).filter(|_| wanted.uid),
+            gid: found.gid.filter(|_| wanted.gid),
+            mark: found.mark.filter(|_| wanted.mark),
+        }))
+    }
+}
+
+/// Goes through the rules and looks up what they need on the way. `known` was looked up before.
+async fn route(
+    router: &Router,
+    dns: &Resolver,
+    search: &OwnerSearch,
+    ctx: &Context,
+    owner: Owner,
+    known: OwnerLookup,
+) -> Result<(String, Arc<RuleInfo>, Owner)> {
+    let mut evaluation = router.evaluate(ctx, owner, known);
+    loop {
+        match evaluation.step()? {
+            Step::Matched(target, info) => return Ok((target, info, evaluation.into_owner())),
+            Step::Owner(mut need) => {
+                if cfg!(target_os = "android") {
+                    // Each search asks the system service, which takes longer than the rest.
+                    need = need | router.owner_lookup().without(known);
+                }
+                evaluation.set_owner(need, search.find(need).await?);
+            }
+            Step::Resolve => {
+                let ip = match evaluation.domain() {
+                    Some(domain) => resolve_route_ip(dns, domain, ctx.port).await,
+                    None => None,
+                };
+                evaluation.set_ip(ip);
+            }
+            Step::End => anyhow::bail!("no route matched"),
+        }
+    }
 }
 
 impl Dispatcher {
@@ -92,7 +163,7 @@ impl Dispatcher {
         }
     }
 
-    /// What the rules and the connection list need to know about the owner of a socket.
+    /// What the rules and the connection list can need to know about the owner of a socket.
     pub(crate) fn owner_lookup(&self) -> OwnerLookup {
         let routing = self.routing.load();
         let needed = if routing.mode == Mode::Rule {
@@ -100,8 +171,13 @@ impl Dispatcher {
         } else {
             OwnerLookup::default()
         };
+        self.lookup_wanted(needed)
+    }
+
+    /// `needed` as far as it is not switched off, and what is always looked up.
+    fn lookup_wanted(&self, needed: OwnerLookup) -> OwnerLookup {
         OwnerLookup {
-            process: routing.process.wanted(needed.process),
+            process: self.routing.load().process.wanted(needed.process),
             uid: self.find.find_uid.wanted(needed.uid),
             gid: self.find.find_gid.wanted(needed.gid),
             mark: needed.mark,
@@ -168,9 +244,6 @@ impl Dispatcher {
     ) -> Result<Decision> {
         let source = flow.source;
         let routing = self.routing.load();
-        let lookup = self.owner_lookup();
-        let platform = lookup.any().then(|| self.platform.clone());
-        let router = self.router.clone();
         let inbound = flow.inbound.clone();
         let user_identity = flow
             .user
@@ -211,22 +284,20 @@ impl Dispatcher {
         };
         let peer = self.client_peer(flow, pre.original);
 
-        let mut owner = if let Some(os) = platform {
-            // `/proc` only shows the GID of a process, not that of a socket.
-            let need_process = lookup.process || lookup.gid;
-            tokio::task::spawn_blocking(move || os.owner(source, peer, network, need_process))
-                .await?
-        } else {
-            None
+        let search = OwnerSearch {
+            platform: self.platform.clone(),
+            source,
+            peer,
+            network,
+            allowed: self.lookup_wanted(OwnerLookup::ALL),
         };
-        if let Some(owner) = &mut owner {
-            // Some of it is found along the way.
-            if !lookup.process {
-                (owner.name, owner.path) = (None, None);
-            }
-            owner.gid = owner.gid.filter(|_| lookup.gid);
-            owner.mark = owner.mark.filter(|_| lookup.mark);
-        }
+        // The rest is looked up when a rule asks for it. One search finds everything.
+        let known = if self.lookup_wanted(OwnerLookup::default()).any() {
+            self.owner_lookup()
+        } else {
+            OwnerLookup::default()
+        };
+        let owner = search.find(known).await?;
         let ctx = Context {
             ip: route_ip,
             host: route_host,
@@ -236,45 +307,33 @@ impl Dispatcher {
             user: user_identity.as_ref().map(|u| u.name.to_string()),
             user_id: user_identity.and_then(|u| u.id.map(|id| id.to_string())),
             network: network.into(),
-            process: owner.as_mut().and_then(|o| o.path.take()),
+            process: None,
             origin: Origin {
                 port: flow.ingress.port,
                 interface: flow.ingress.interface.as_deref().map(str::to_owned),
                 dscp: flow.ingress.dscp,
-                mark: flow.ingress.mark.or(owner.as_ref().and_then(|o| o.mark)),
-                gid: owner.as_ref().and_then(|o| o.gid),
+                mark: flow.ingress.mark,
+                gid: None,
                 protocol: sniff_proto,
             },
         };
-        let uid = owner.as_ref().filter(|_| lookup.uid).map(|o| o.uid);
-        let process = owner.and_then(|o| o.name);
-        let path = ctx.process.clone();
-        let (target, rule) = match routing.mode {
+        let (target, rule, owner) = match routing.mode {
             Mode::Rule => {
-                let dns = self.dns.clone();
-                let matched = if router.has_lua() {
-                    let process_name = process.clone();
-                    let handle = tokio::runtime::Handle::current();
+                let router = self.router.clone();
+                let (target, info, owner) = if router.has_lua() {
+                    let dns = self.dns.clone();
+                    let runtime = tokio::runtime::Handle::current();
                     tokio::task::spawn_blocking(move || {
-                        router.matched_with_resolver(&ctx, process_name.as_deref(), uid, |domain| {
-                            handle.block_on(resolve_route_ip(&dns, domain, port))
-                        })
+                        runtime.block_on(route(&router, &dns, &search, &ctx, owner, known))
                     })
                     .await??
                 } else {
-                    router
-                        .matched_async(&ctx, process.as_deref(), uid, |domain| {
-                            let dns = dns.clone();
-                            let domain = domain.to_owned();
-                            async move { resolve_route_ip(&dns, &domain, port).await }
-                        })
-                        .await?
+                    route(&router, &self.dns, &search, &ctx, owner, known).await?
                 };
-                let (target, info) = matched.context("no route matched")?;
-                (target, Some(info))
+                (target, Some(info), owner)
             }
-            Mode::Global => ("GLOBAL".into(), None),
-            Mode::Direct => ("DIRECT".into(), None),
+            Mode::Global => ("GLOBAL".into(), None, owner),
+            Mode::Direct => ("DIRECT".into(), None, owner),
         };
         flow.host = dial_host;
         let chains = self.groups.chains(&target)?;
@@ -318,9 +377,9 @@ impl Dispatcher {
         Ok(Decision {
             chains,
             rule,
-            process,
-            path,
-            uid,
+            process: owner.name,
+            path: owner.path,
+            uid: owner.uid,
             // Also shown for connections to an address.
             sniff_host: sniff_host.or(pre.mapped_domain),
             user_name,

@@ -154,17 +154,17 @@ impl Scripts {
         metadata.set("user", ctx.user.as_deref())?;
         metadata.set("user_id", ctx.user_id.as_deref())?;
         metadata.set("network", ctx.network.as_str())?;
-        metadata.set("uid", flow.uid)?;
-        metadata.set("gid", ctx.origin.gid)?;
+        metadata.set("uid", flow.owner.uid)?;
+        metadata.set("gid", ctx.origin.gid.or(flow.owner.gid))?;
         metadata.set("in_port", ctx.origin.port)?;
         metadata.set("in_interface", ctx.origin.interface.as_deref())?;
         metadata.set("dscp", ctx.origin.dscp)?;
-        metadata.set("fwmark", ctx.origin.mark)?;
+        metadata.set("fwmark", ctx.origin.mark.or(flow.owner.mark))?;
         metadata.set("protocol", ctx.origin.protocol)?;
-        metadata.set("process_name", flow.name)?;
+        metadata.set("process_name", flow.owner.name.as_deref())?;
         metadata.set(
             "process_path",
-            ctx.process.as_ref().and_then(|path| path.to_str()),
+            flow.owner.path.as_ref().and_then(|path| path.to_str()),
         )?;
         self.budget.store(INSTRUCTION_BUDGET, Ordering::Relaxed);
         let decision = function.call::<Value>(metadata).map_err(|_| {
@@ -237,11 +237,13 @@ mod tests {
         let ctx = sample_context();
         let flow = Flow {
             ctx: &ctx,
+            owner: &crate::Owner::default(),
+            known: OwnerLookup::ALL,
             domain: Some("example.org"),
+            labels: &crate::domain_set::Labels::new("example.org"),
             ip: None,
-            name: None,
-            uid: None,
             resolved: false,
+            asn: &std::cell::Cell::new(None),
         };
         let err = scripts.select(&func, &flow, &target).unwrap_err();
         assert!(

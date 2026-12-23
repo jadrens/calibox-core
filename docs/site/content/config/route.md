@@ -67,6 +67,18 @@ route:
 
 任意顶层规则可在 `TARGET` 后附加带宽权重与限速，例如 `DOMAIN,api.example.org,proxy,p100:l100MiB2`，见 [qos / 带宽调度](/docs/config/qos/)。
 
+## 顺序与速度
+
+第一条命中的规则决定结果．只有当连接匹配到需要某项信息的规则时，才会查询该信息，因此应将不需要查询的规则放在前面：
+
+| 规则 | 查询 |
+| --- | --- |
+| 域名、端口、入站、只含域名的 `RULE-SET`、带 `no-resolve` 的目标 IP | 无 |
+| `PROCESS-*`、`UID`、`GID`、`FWMARK` | 本机进程 |
+| 不带 `no-resolve` 的目标 IP | DNS（目标为域名时） |
+
+逻辑规则内部的顺序没有影响：`AND,((PROCESS-NAME,curl),(DST-PORT,443))` 只在端口为 443 时查询进程．大量的 `DOMAIN`、`DOMAIN-SUFFIX` 或 `PROCESS-*` 规则与单条规则速度相近．
+
 ## 子规则
 
 ```yaml

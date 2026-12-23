@@ -2310,7 +2310,7 @@ mod find_tests {
             let decision = dispatcher.dispatch(&mut flow, pre, "tcp", None).await.unwrap();
             assert_eq!(decision.process.is_some(), decision.path.is_some());
             let lookups = self.platform.0.load(Ordering::Relaxed) - before;
-            assert_eq!(self.engine.needs_owner(), lookups > 0);
+            assert!(self.engine.needs_owner() || lookups == 0);
             (decision.chains[0].clone(), decision.process, decision.uid, lookups)
         }
     }
@@ -2337,6 +2337,31 @@ mod find_tests {
             let result = setup(find, &[rule, "MATCH,DIRECT"])?.connect().await;
             let (target, process, uid, lookups) = expected;
             assert_eq!(result, (target.to_owned(), process, uid, lookups), "{find} {rule}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn owner_is_not_looked_up_for_connections_decided_before() -> Result<()> {
+        let curl = || Some("curl".to_owned());
+        for (find, rules, expected) in [
+            ("{}", ["DOMAIN,a.test,hit", "PROCESS-NAME,curl,DIRECT"], ("hit", None, None, 0)),
+            ("{}", ["AND,((DST-PORT,443),(UID,1000)),hit", "MATCH,DIRECT"], ("DIRECT", None, None, 0)),
+            ("{}", ["PROCESS-NAME,wget,hit", "DOMAIN,a.test,DIRECT"], ("DIRECT", curl(), None, 1)),
+            // The UID does not need the search for the process.
+            ("{}", ["UID,1000,hit", "PROCESS-NAME,curl,DIRECT"], ("hit", None, Some(1000), 1)),
+            ("{}", ["UID,1,hit", "PROCESS-NAME,curl,hit"], ("hit", curl(), Some(1000), 2)),
+            // One search finds everything.
+            (
+                "{find-uid: always}",
+                ["DOMAIN,a.test,hit", "PROCESS-NAME,curl,DIRECT"],
+                ("hit", curl(), Some(1000), 1),
+            ),
+        ] {
+            let s = setup(find, &[rules[0], rules[1], "MATCH,DIRECT"])?;
+            let (target, process, uid, lookups) = expected;
+            let expected = (target.to_owned(), process, uid, lookups);
+            assert_eq!(s.connect().await, expected, "{find} {rules:?}");
         }
         Ok(())
     }

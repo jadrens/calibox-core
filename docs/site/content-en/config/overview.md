@@ -110,7 +110,7 @@ The example mirrors `examples/linux.yaml`. It includes all 15 top-level blocks a
 
 # perf:                                         # [optional] Performance profile, matchers, caches, allocator and SIMD acceleration (fields set to `profile`, the default, follow the profile)
 #   profile: client                             # Performance preset: low-mem (alias low-memory) | low-compute | client-lite | client (default, alias balanced) | client-heavy | server-lite | server | server-heavy | max-throughput | dynamic
-#   route:                                      # When to look up what the rules need: on-demand (default, only if a rule needs it) | always | off
+#   route:                                      # When to look up what the rules need: on-demand (default, when a connection reaches a rule that needs it) | always | off
 #     find-process: on-demand                   # Process name and path (names of other users' processes need root or CAP_SYS_PTRACE)
 #     find-uid: on-demand                       # UID
 #     find-gid: on-demand                       # GID
