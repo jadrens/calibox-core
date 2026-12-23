@@ -166,7 +166,7 @@ The example mirrors `examples/linux.yaml`. It includes all 15 top-level blocks a
 #   adtp-slab-pool-kb: profile                  # Default ADTP slab buffer pool budget (KiB, 0..=65536, 0 disables)
 
 config:                                         # Global core runtime parameters
-  data-dir: .                                   # Directory for Geo data, RULE-SET, Lua scripts and runtime databases (select.db/config.db/history.db/stat.db/route.db); resolved relative to this file (default .)
+  data-dir: .                                   # Directory for Geo data, RULE-SET, Lua scripts and runtime databases; resolved relative to this file (default .)
   mode: rule                                    # Routing mode: rule (default, follow route rules) | global (use GLOBAL select group) | direct (all direct)
   log-level: info                               # Log level: debug | info (default) | warning | error | silent (used when RUST_LOG is unset)
   persist:                                      # What to save to databases in data-dir
@@ -1062,7 +1062,7 @@ dns:                                            # Built-in Fake-IP DNS service a
 #   enable: false                               # Enable MITM decryption and rewriting (default false)
 #   # ca-cert: ./mitm-ca.crt                    # [optional] Custom root certificate path (must pair with ca-key; mitm-ca.crt/key are auto-generated in data-dir if omitted)
 #   # ca-key: ./mitm-ca.key                     # [optional] Custom root certificate private key path
-#   # cert-db: ./mitm-certs.db                  # [optional] Database path for the persistent cache of issued leaf certificates
+#   # cert-db: ./mitm-certs.db                  # [optional] Database path for the generated CA and its private key (default <data-dir>/cert.db)
 #   hosts: ['api.example.com', '*.debug.example.org'] # Hostnames to decrypt via TLS MITM (exact names, *.subdomain, *suffix, *, IP)
 #   excluded-hosts: ['pin.debug.example.org']   # Hosts exempt from MITM decryption (takes precedence over hosts)
 #   skip-cert-verify: false                     # Skip certificate verification when MITM connects to the upstream origin (default false)

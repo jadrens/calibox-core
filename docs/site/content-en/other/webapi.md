@@ -41,16 +41,4 @@ These commands show the version, list the nodes and groups, and switch the group
 
 ## Data files
 
-The core stores data set through the API in SQLite files in [`data-dir`](/docs/config/config/).
-
-| File | Content |
-| --- | --- |
-| `select.db` | Selected group members and dialers |
-| `config.db` | Changes made with `PATCH /configs` |
-| `history.db` | Delay test history, with `config.persist.test-history` |
-| `stat.db` | Traffic totals, with `stats.persist` |
-| `fakeip.db` | Fake-IP addresses kept across restarts |
-| `route.db` | Dynamic route rules |
-| `mitm.db` | MITM hosts and rewrite rules |
-| `cert.db` | Generated MITM CA with its private key |
-| `capture.db` | Captured requests |
+The core stores data set through the API in SQLite files, see [Data files](/docs/config/config/#data-files).
