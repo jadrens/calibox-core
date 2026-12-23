@@ -27,7 +27,7 @@ pub(crate) use ip_set::{Dir24_8, HUGE_PAGE_BYTES, HugeBitset};
 pub(crate) use ip_set::{DIR24_8_MIN_RANGES, IpSet, canonicalize_ipnet};
 pub(crate) use predicate::{Flow, MatchOutcome, Pattern, Predicate, prepare_flow};
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -91,6 +91,22 @@ pub struct Context {
     pub user_id: Option<String>,
     pub network: String,
     pub process: Option<PathBuf>,
+    pub origin: Origin,
+}
+
+/// Where a connection came from. Unknown values match no rule.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
+pub struct Origin {
+    /// Port of the inbound.
+    pub port: Option<u16>,
+    /// Network interface on which the connection arrived.
+    pub interface: Option<String>,
+    pub dscp: Option<u8>,
+    pub mark: Option<u32>,
+    /// Group of the local process.
+    pub gid: Option<u32>,
+    /// Application protocol that the sniffer found.
+    pub protocol: Option<&'static str>,
 }
 
 /// Highest level of local socket metadata needed by the compiled rules.
@@ -105,7 +121,11 @@ pub enum OwnerLookup {
 enum Rule {
     Static(Predicate),
     Script(mlua::Function),
+    /// Rules of another file, checked if the condition matches.
+    Sub(Predicate, Arc<[Entry]>),
 }
+
+type Entry = (Rule, Arc<RuleInfo>);
 
 pub struct RuleInfo {
     pub kind: String,
@@ -116,7 +136,9 @@ pub struct RuleInfo {
 
 pub struct Router {
     lookup: OwnerLookup,
-    rules: Vec<(Rule, Arc<RuleInfo>)>,
+    ingress: bool,
+    protocol: bool,
+    rules: Vec<Entry>,
     scripts: Option<lua::Scripts>,
     #[cfg(test)]
     pub(crate) cache: Option<cache::AdaptiveRouteCache>,
@@ -135,73 +157,21 @@ impl Router {
         // Validate any SLOT,<name> directives (syntax + no duplicates).
         let _ = store::extract_slots(rules)?;
         let mut parser = parser::Parser::new(data_dir, perf);
-        let mut compiled = Vec::new();
-        let mut scripts = None;
-        for (index, line) in rules.iter().enumerate() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            if store::parse_slot_directive(line)
-                .with_context(|| format!("rule {}", index + 1))?
-                .is_some()
-            {
-                continue;
-            }
-            let mut lua_qos = None;
-            let compiled_rule = if let Some((kind, spec)) = line.split_once(',')
-                && kind.trim().eq_ignore_ascii_case("LUA")
-            {
-                if scripts.is_none() {
-                    scripts = Some(lua::Scripts::new()?);
-                }
-                let (spec, qos) = parser::split_qos(spec.trim())
-                    .with_context(|| format!("rule {}", index + 1))?;
-                lua_qos = qos;
-                scripts
-                    .as_mut()
-                    .unwrap()
-                    .load(data_dir, spec.trim(), &mut parser.lookup)
-                    .map(|(function, target)| (Rule::Script(function), target))
-            } else {
-                parser
-                    .rule(line)
-                    .map(|(predicate, target)| (Rule::Static(predicate), target))
-            };
-            let (rule, target) = compiled_rule.with_context(|| format!("rule {}", index + 1))?;
-            let (kind, rest) = line.split_once(',').context("missing rule type")?;
-            let kind = kind.trim().to_ascii_uppercase();
-            let (payload, qos) = if kind == "LUA" {
-                let payload = parser::split_qos(rest)?
-                    .0
-                    .rsplit_once(',')
-                    .context("missing Lua target")?
-                    .0
-                    .trim();
-                (payload, lua_qos)
-            } else {
-                let fields = parser::fields(&kind, rest.trim(), true)?;
-                (fields.value, fields.qos)
-            };
-            let qos = qos.map(|qos| calibox_qos::RuleTag::new(qos, &kind, payload, &target));
-            compiled.push((
-                rule,
-                Arc::new(RuleInfo {
-                    kind,
-                    payload: payload.into(),
-                    target,
-                    qos,
-                }),
-            ));
-        }
+        let mut compiler = Compiler {
+            parser: &mut parser,
+            data_dir,
+            scripts: None,
+            files: HashMap::new(),
+            open: Vec::new(),
+        };
+        let compiled = compiler.rules(rules)?;
+        let scripts = compiler.scripts;
         let mut has_lua = false;
         let mut mask = cache::CacheKeyMask::default();
-        for (rule, _) in &compiled {
-            match rule {
-                Rule::Static(predicate) => mask.include_predicate(predicate),
-                Rule::Script(_) => has_lua = true,
-            }
-        }
+        visit(&compiled, &mut |(rule, _)| match rule {
+            Rule::Static(predicate) | Rule::Sub(predicate, _) => mask.include_predicate(predicate),
+            Rule::Script(_) => has_lua = true,
+        });
         let cache = (!has_lua && !mask.src_port && perf.route_cache_max > 0).then(|| {
             cache::AdaptiveRouteCache::new(
                 perf.route_cache_min,
@@ -215,12 +185,24 @@ impl Router {
             scripts,
             rules: compiled,
             lookup: parser.lookup,
+            ingress: parser.ingress || has_lua,
+            protocol: parser.protocol || has_lua,
             cache,
         })
     }
 
     pub fn owner_lookup(&self) -> OwnerLookup {
         self.lookup
+    }
+
+    /// Whether the rules use the interface, the DSCP or the mark of [`Origin`].
+    pub fn uses_ingress(&self) -> bool {
+        self.ingress
+    }
+
+    /// Whether the rules use the protocol of [`Origin`].
+    pub fn uses_protocol(&self) -> bool {
+        self.protocol
     }
 
     /// Return the target of the first matching rule, if any.
@@ -254,18 +236,22 @@ impl Router {
         Ok(self.matched(ctx, name, uid)?.map(|(target, _)| target))
     }
 
+    /// The top-level rules. The target of a `SUB-RULE` is its file.
     pub fn rules(&self) -> impl Iterator<Item = &RuleInfo> {
         self.rules.iter().map(|(_, info)| info.as_ref())
     }
 
     /// Whether any rule asks for a weighted share of the bandwidth.
     pub fn has_qos_weight(&self) -> bool {
-        self.rules()
-            .any(|info| info.qos.as_ref().is_some_and(|tag| tag.qos.weight.is_some()))
+        let mut found = false;
+        visit(&self.rules, &mut |(_, info)| {
+            found |= info.qos.as_ref().is_some_and(|tag| tag.qos.weight.is_some());
+        });
+        found
     }
 
     pub fn has_lua(&self) -> bool {
-        self.rules.iter().any(|(rule, _)| matches!(rule, Rule::Script(_)))
+        self.scripts.is_some()
     }
 
     /// Lua can override the declared target. Evaluate exactly once for routing and reporting.
@@ -324,38 +310,27 @@ impl Router {
             ip,
             resolved: false,
         };
-        for (rule, info) in &self.rules {
-            match rule {
-                Rule::Static(predicate) => match predicate.eval(&flow, true) {
-                    MatchOutcome::Matched => {
-                        if !flow.resolved
-                            && let (Some(cache), Some(key), Some(now)) =
-                                (&self.cache, cache_key, now)
-                        {
-                            cache.insert(key, &info.target, Arc::clone(info), now);
-                        }
-                        return Ok(Some((info.target.clone(), info.clone())));
+        let mut walk = Walk::new(self);
+        loop {
+            match walk.next(&flow)? {
+                Step::Matched(target, info, cacheable) => {
+                    if cacheable
+                        && !flow.resolved
+                        && let (Some(cache), Some(key), Some(now)) = (&self.cache, cache_key, now)
+                    {
+                        cache.insert(key, &target, Arc::clone(info), now);
                     }
-                    MatchOutcome::NotMatched => {}
-                    MatchOutcome::NeedResolve => {
-                        flow.resolved = true;
-                        if let Some(host) = flow.domain {
-                            flow.ip = resolve(host).map(|ip| ip.to_canonical());
-                        }
-                        if matches!(predicate.eval(&flow, true), MatchOutcome::Matched) {
-                            return Ok(Some((info.target.clone(), info.clone())));
-                        }
-                    }
-                },
-                Rule::Script(function) => {
-                    let scripts = self.scripts.as_ref().context("missing Lua runtime")?;
-                    if let Some(name) = scripts.select(function, &flow, &info.target)? {
-                        return Ok(Some((name, info.clone())));
+                    return Ok(Some((target, info.clone())));
+                }
+                Step::Resolve => {
+                    flow.resolved = true;
+                    if let Some(host) = flow.domain {
+                        flow.ip = resolve(host).map(|ip| ip.to_canonical());
                     }
                 }
+                Step::End => return Ok(None),
             }
         }
-        Ok(None)
     }
 
     /// Async variant of `matched_with_resolver` for on-demand DNS resolution without blocking.
@@ -389,46 +364,195 @@ impl Router {
             ip,
             resolved: false,
         };
-        for (rule, info) in &self.rules {
-            match rule {
-                Rule::Static(predicate) => match predicate.eval(&flow, true) {
-                    MatchOutcome::Matched => {
-                        if !flow.resolved
-                            && let (Some(cache), Some(key), Some(now)) =
-                                (&self.cache, cache_key, now)
-                        {
-                            cache.insert(key, &info.target, Arc::clone(info), now);
-                        }
-                        return Ok(Some((info.target.clone(), info.clone())));
+        let mut walk = Walk::new(self);
+        loop {
+            match walk.next(&flow)? {
+                Step::Matched(target, info, cacheable) => {
+                    if cacheable
+                        && !flow.resolved
+                        && let (Some(cache), Some(key), Some(now)) = (&self.cache, cache_key, now)
+                    {
+                        cache.insert(key, &target, Arc::clone(info), now);
                     }
-                    MatchOutcome::NotMatched => {}
-                    MatchOutcome::NeedResolve => {
-                        flow.resolved = true;
-                        if let Some(host) = flow.domain {
-                            flow.ip = resolve(host).await.map(|ip| ip.to_canonical());
-                        }
-                        if matches!(predicate.eval(&flow, true), MatchOutcome::Matched) {
-                            return Ok(Some((info.target.clone(), info.clone())));
-                        }
-                    }
-                },
-                Rule::Script(function) => {
-                    let scripts = self.scripts.as_ref().context("missing Lua runtime")?;
-                    if let Some(name) = scripts.select(function, &flow, &info.target)? {
-                        return Ok(Some((name, info.clone())));
+                    return Ok(Some((target, info.clone())));
+                }
+                Step::Resolve => {
+                    flow.resolved = true;
+                    if let Some(host) = flow.domain {
+                        flow.ip = resolve(host).await.map(|ip| ip.to_canonical());
                     }
                 }
+                Step::End => return Ok(None),
             }
         }
-        Ok(None)
     }
 
     /// Distinct targets in declaration order, including unreachable rules.
     pub fn targets(&self) -> Vec<String> {
         let mut seen = HashSet::new();
-        self.rules()
-            .filter(|info| seen.insert(&info.target))
-            .map(|info| info.target.clone())
-            .collect()
+        let mut targets = Vec::new();
+        visit(&self.rules, &mut |(rule, info)| {
+            if !matches!(rule, Rule::Sub(..)) && seen.insert(info.target.clone()) {
+                targets.push(info.target.clone());
+            }
+        });
+        targets
+    }
+}
+
+/// All rules, including those of `SUB-RULE` files.
+fn visit(rules: &[Entry], f: &mut impl FnMut(&Entry)) {
+    for entry in rules {
+        f(entry);
+        if let Rule::Sub(_, rules) = &entry.0 {
+            visit(rules, f);
+        }
+    }
+}
+
+enum Step<'a> {
+    /// The target, its rule, and whether equal connections have the same result.
+    Matched(String, &'a Arc<RuleInfo>, bool),
+    /// Look up the domain, then continue.
+    Resolve,
+    End,
+}
+
+/// Goes through the rules in order, into and out of `SUB-RULE` files.
+struct Walk<'a> {
+    router: &'a Router,
+    /// The rest of each file that is being checked.
+    files: Vec<&'a [Entry]>,
+}
+
+impl<'a> Walk<'a> {
+    fn new(router: &'a Router) -> Self {
+        Self {
+            router,
+            files: vec![&router.rules],
+        }
+    }
+
+    fn next(&mut self, flow: &Flow<'_>) -> Result<Step<'a>> {
+        while let Some(rest) = self.files.last_mut() {
+            let Some(((rule, info), tail)) = rest.split_first() else {
+                self.files.pop();
+                continue;
+            };
+            if let Rule::Static(predicate) | Rule::Sub(predicate, _) = rule {
+                match predicate.eval(flow, true) {
+                    MatchOutcome::Matched => {}
+                    MatchOutcome::NotMatched => {
+                        *rest = tail;
+                        continue;
+                    }
+                    // The same rule is checked again afterwards.
+                    MatchOutcome::NeedResolve => return Ok(Step::Resolve),
+                }
+            }
+            *rest = tail;
+            match rule {
+                Rule::Static(_) => return Ok(Step::Matched(info.target.clone(), info, true)),
+                Rule::Sub(_, rules) => self.files.push(rules),
+                Rule::Script(function) => {
+                    let scripts = self.router.scripts.as_ref().context("missing Lua runtime")?;
+                    if let Some(name) = scripts.select(function, flow, &info.target)? {
+                        return Ok(Step::Matched(name, info, false));
+                    }
+                }
+            }
+        }
+        Ok(Step::End)
+    }
+}
+
+struct Compiler<'p, 'd> {
+    parser: &'p mut parser::Parser<'d>,
+    data_dir: &'d Path,
+    scripts: Option<lua::Scripts>,
+    files: HashMap<PathBuf, Arc<[Entry]>>,
+    /// The `SUB-RULE` files being read, to find loops.
+    open: Vec<PathBuf>,
+}
+
+impl Compiler<'_, '_> {
+    fn rules(&mut self, lines: &[String]) -> Result<Vec<Entry>> {
+        let mut compiled = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let entry = self
+                .rule(line)
+                .with_context(|| format!("rule {}", index + 1))?;
+            compiled.extend(entry);
+        }
+        Ok(compiled)
+    }
+
+    fn rule(&mut self, line: &str) -> Result<Option<Entry>> {
+        if store::parse_slot_directive(line)?.is_some() {
+            anyhow::ensure!(self.open.is_empty(), "SLOT is not supported in a SUB-RULE file");
+            return Ok(None);
+        }
+        let (kind, rest) = line
+            .split_once(',')
+            .context("missing rule payload or target")?;
+        let kind = kind.trim().to_ascii_uppercase();
+        let (rule, payload, target, qos) = match kind.as_str() {
+            "LUA" => {
+                let (spec, qos) = parser::split_qos(rest.trim())?;
+                if self.scripts.is_none() {
+                    self.scripts = Some(lua::Scripts::new()?);
+                }
+                let (function, target) = self.scripts.as_mut().unwrap().load(
+                    self.data_dir,
+                    spec.trim(),
+                    &mut self.parser.lookup,
+                )?;
+                let payload = spec.rsplit_once(',').context("missing Lua target")?.0.trim();
+                (Rule::Script(function), payload, target, qos)
+            }
+            "SUB-RULE" => {
+                let fields = parser::fields(&kind, rest.trim(), true)?;
+                anyhow::ensure!(
+                    fields.qos.is_none(),
+                    "set the QoS parameters on the rules in the SUB-RULE file"
+                );
+                let mut condition = self.parser.condition(fields.value)?;
+                if fields.no_resolve {
+                    condition = Predicate::NoResolve(Box::new(condition));
+                }
+                let rules = self.file(fields.target).context("SUB-RULE file")?;
+                (Rule::Sub(condition, rules), fields.value, fields.target.to_owned(), None)
+            }
+            _ => {
+                let (predicate, target) = self.parser.rule(line)?;
+                let fields = parser::fields(&kind, rest.trim(), true)?;
+                (Rule::Static(predicate), fields.value, target, fields.qos)
+            }
+        };
+        let info = RuleInfo {
+            qos: qos.map(|qos| calibox_qos::RuleTag::new(qos, &kind, payload, &target)),
+            payload: payload.into(),
+            kind,
+            target,
+        };
+        Ok(Some((rule, Arc::new(info))))
+    }
+
+    fn file(&mut self, name: &str) -> Result<Arc<[Entry]>> {
+        let (path, lines) = ruleset::sub_rules(self.data_dir, name)?;
+        if let Some(rules) = self.files.get(&path) {
+            return Ok(rules.clone());
+        }
+        anyhow::ensure!(!self.open.contains(&path), "the file refers to itself");
+        anyhow::ensure!(self.open.len() < 16, "SUB-RULE files nested too deeply");
+        self.open.push(path.clone());
+        let rules: Arc<[Entry]> = self.rules(&lines)?.into();
+        self.open.pop();
+        self.files.insert(path, rules.clone());
+        Ok(rules)
     }
 }

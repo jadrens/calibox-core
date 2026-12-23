@@ -16,7 +16,7 @@ fn public_contract_v1() -> anyhow::Result<()> {
     shared::<Router>();
     let config = serde_json::json!({
         "route": [
-            "IP-CIDR,0.0.0.0/0,known",
+            "DST-IP-CIDR,0.0.0.0/0,known",
             "DOMAIN,restored.invalid,domain",
             "MATCH,default",
             "PROCESS-NAME,editor,late",
@@ -35,6 +35,7 @@ fn public_contract_v1() -> anyhow::Result<()> {
         user_id: None::<String>,
         network: String::from("tcp"),
         process: None::<std::path::PathBuf>,
+        origin: Default::default(),
     };
     assert_eq!(select(&r, &ctx).as_deref(), Some("domain"));
     assert_eq!(targets(&r), ["known", "domain", "default", "late"]);
@@ -65,6 +66,7 @@ fn context(host: &str) -> Context {
         user_id: None,
         network: "tcp".into(),
         process: None,
+        origin: Default::default(),
     }
 }
 
@@ -109,9 +111,9 @@ fn ordered_domains_and_targets() {
 fn nested_conditions_keep_domain_and_ip_independent() {
     let r = router(
         &[
-            "AND,((NETWORK,TCP),(IN-NAME,http/socks),(SRC-IP-CIDR,192.0.2.0/24),(SRC-PORT,4567-4570),(DST-PORT,80/420-443),(OR,((DOMAIN,ok.test),(IP-CIDR,203.0.113.0/24,no-resolve))),(NOT,((PROCESS-NAME,deny)))),ok",
-            "IP-CIDR6,2001:db8::/32,v6,no-resolve",
-            "GEOIP,LAN,local",
+            "AND,((NETWORK,TCP),(IN-NAME,http/socks),(SRC-IP-CIDR,192.0.2.0/24),(SRC-PORT,4567-4570),(DST-PORT,80/420-443),(OR,((DOMAIN,ok.test),(DST-IP-CIDR,203.0.113.0/24,no-resolve))),(NOT,((PROCESS-NAME,deny)))),ok",
+            "DST-IP-CIDR6,2001:db8::/32,v6,no-resolve",
+            "DST-GEOIP,LAN,local",
         ],
         Path::new("."),
     );
@@ -189,7 +191,7 @@ fn invalid_rules_report_the_index() {
         "NETWORK,xyz,x",
         "DOMAIN,foo,x,extra",
         "DOMAIN-REGEX,[,x",
-        "IP-CIDR,10.0.0.1/64,x",
+        "DST-IP-CIDR,10.0.0.1/64,x",
         "SRC-PORT,65536,x",
         "DST-PORT,3-1,x",
         "NOT,((NETWORK,TCP),(NETWORK,UDP)),x",
@@ -198,7 +200,7 @@ fn invalid_rules_report_the_index() {
         "AND,((DOMAIN,foo,target)),x",
         "RULE-SET,loop.txt,x",
         "GEOSITE,missing,x",
-        "GEOIP,missing,x",
+        "DST-GEOIP,missing,x",
         "INVALID,x,y",
     ] {
         let result = Router::new(&["MATCH,first".into(), rule.into()], dir.path());
@@ -251,7 +253,7 @@ fn geoip_dat_v4_v6_and_reverse() {
     };
     fs::write(dir.path().join("GeoIP.dat"), list.encode_to_vec()).unwrap();
     let r = router(
-        &["GEOIP,xx,yes,no-resolve", "GEOIP,other,reverse"],
+        &["DST-GEOIP,xx,yes,no-resolve", "DST-GEOIP,other,reverse"],
         dir.path(),
     );
     for host in ["2001:db8::f", "203.0.113.64"] {
@@ -262,7 +264,7 @@ fn geoip_dat_v4_v6_and_reverse() {
         Some("reverse")
     );
     assert_eq!(r.select(&context("unresolved.invalid")), None);
-    let r = router(&["GEOIP,!xx,other", "SRC-GEOIP,other,source"], dir.path());
+    let r = router(&["DST-GEOIP,!xx,other", "SRC-GEOIP,other,source"], dir.path());
     assert_eq!(
         r.select(&context("203.0.113.40")).as_deref(),
         Some("source")
@@ -337,7 +339,7 @@ fn mmdb_country_formats() {
         db.insert_node("203.0.113.0/24".parse::<IpAddrWithMask>().unwrap(), record);
         db.write_to(fs::File::create(dir.path().join("Country.mmdb")).unwrap())
             .unwrap();
-        let r = router(&["GEOIP,XX,match"], dir.path());
+        let r = router(&["DST-GEOIP,XX,match"], dir.path());
         assert_eq!(
             r.select(&context("203.0.113.7")).as_deref(),
             Some("match"),
@@ -577,4 +579,211 @@ end
         r.select(&with_user(None, None, "other.test")).as_deref(),
         Some("not-seven")
     );
+}
+
+fn origin(host: &str, origin: calibox_route::Origin) -> Context {
+    Context {
+        origin,
+        ..context(host)
+    }
+}
+
+#[test]
+fn matches_wildcards_suffixes_and_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let rules = [
+        "DOMAIN-WILDCARD,*.cdn-?.example.org,wildcard",
+        "SRC-IP-SUFFIX,::1:2/32,source",
+        "IP-SUFFIX,::aaaa:bbbb:cccc:dddd/64,suffix6",
+        "IP-SUFFIX,0.0.0.53/8,suffix4",
+        "IP-VERSION,v6,v6",
+        "IP-VERSION,v4,v4",
+    ];
+    let r = router(&rules, dir.path());
+    for (host, target) in [
+        ("a.b.CDN-1.example.org.", "wildcard"),
+        ("2001:db8:1:2:aaaa:bbbb:cccc:dddd", "suffix6"),
+        ("2001:db8:1:2:aaaa:bbbb:cccc:ddde", "v6"),
+        ("::ffff:198.51.100.53", "suffix4"),
+        ("198.51.100.54", "v4"),
+        // The low bits of an IPv4 address are not an IPv6 suffix.
+        ("::53", "v6"),
+    ] {
+        assert_eq!(r.select(&context(host)).as_deref(), Some(target), "{host}");
+    }
+    for host in ["cdn-1.example.org", "a.cdn-12.example.org", "a.cdn-1xexample.org"] {
+        assert_eq!(r.select(&context(host)), None, "{host}");
+    }
+    let mut ctx = context("198.51.100.54");
+    ctx.source = "[2001:db8::1:2]:1000".parse().unwrap();
+    assert_eq!(r.select(&ctx).as_deref(), Some("source"));
+
+    // A domain is looked up unless the rule has `no-resolve`.
+    let r = router(&["IP-VERSION,v4,a,no-resolve", "IP-SUFFIX,0.0.0.7/8,b"], dir.path());
+    let found = r
+        .matched_with_resolver(&context("x.test"), None, None, |_| "192.0.2.7".parse().ok())
+        .unwrap();
+    assert_eq!(found.unwrap().0, "b");
+}
+
+#[test]
+fn matches_the_origin_of_a_connection() {
+    use calibox_route::{OwnerLookup, Origin};
+    let dir = tempfile::tempdir().unwrap();
+    let rules = [
+        "IN-PORT,1080/2000-2010,port",
+        "IN-INTERFACE,eth0/br-lan,interface",
+        "DSCP,46/8-10,dscp",
+        "FWMARK,0x10-0x1f/100,mark",
+        "GID,1000/2000-2005,gid",
+        "PROTOCOL,ssh/STUN,protocol",
+        "NOT,((PROTOCOL,tls)),unknown",
+    ];
+    let r = router(&rules, dir.path());
+    assert!(r.uses_ingress() && r.uses_protocol());
+    assert_eq!(r.owner_lookup(), OwnerLookup::Process);
+    let base = Origin {
+        protocol: Some("tls"),
+        ..Origin::default()
+    };
+    for (origin_, target) in [
+        (Origin { port: Some(2010), ..base.clone() }, Some("port")),
+        (Origin { interface: Some("br-lan".into()), ..base.clone() }, Some("interface")),
+        (Origin { dscp: Some(9), ..base.clone() }, Some("dscp")),
+        (Origin { mark: Some(0x1f), ..base.clone() }, Some("mark")),
+        (Origin { mark: Some(100), ..base.clone() }, Some("mark")),
+        (Origin { gid: Some(2005), ..base.clone() }, Some("gid")),
+        (Origin { protocol: Some("stun"), ..base.clone() }, Some("protocol")),
+        (Origin::default(), Some("unknown")),
+        (base.clone(), None),
+    ] {
+        let text = format!("{origin_:?}");
+        assert_eq!(r.select(&origin("x.test", origin_)).as_deref(), target, "{text}");
+    }
+    let plain = router(&["IN-PORT,1,x"], dir.path());
+    assert!(!plain.uses_ingress() && !plain.uses_protocol());
+    assert_eq!(plain.owner_lookup(), OwnerLookup::None);
+    assert_eq!(router(&["FWMARK,1,x"], dir.path()).owner_lookup(), OwnerLookup::Uid);
+}
+
+#[test]
+fn cached_decisions_depend_on_the_origin() {
+    use calibox_route::{Origin, RoutePerf};
+    let dir = tempfile::tempdir().unwrap();
+    let rules = ["IN-PORT,1,a", "PROTOCOL,ssh,b", "MATCH,c"].map(str::to_owned);
+    let perf = RoutePerf {
+        route_cache_max: 16,
+        ..RoutePerf::default()
+    };
+    let r = Router::new_with_perf(&rules, dir.path(), perf).unwrap();
+    for _ in 0..2 {
+        for (port, protocol, target) in
+            [(1, None, "a"), (2, Some("ssh"), "b"), (2, None, "c"), (3, None, "c")]
+        {
+            let ctx = origin("x.test", Origin { port: Some(port), protocol, ..Origin::default() });
+            assert_eq!(r.select(&ctx).as_deref(), Some(target));
+        }
+    }
+    assert!(r.cache_metrics().2 >= 4);
+}
+
+#[test]
+fn sub_rules_continue_when_nothing_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+    write("alice.yaml", "payload:\n  - DOMAIN,a.test,one\n  - SUB-RULE,(DST-PORT,443),deep\n");
+    write("deep.list", "# comment\nDST-IP-CIDR,192.0.2.0/24,two\nDOMAIN,q.test,three,p5\n");
+    let rules = [
+        "SUB-RULE,(AND,((IN-USER,alice),(NETWORK,TCP))),alice",
+        "DOMAIN,a.test,four",
+        "MATCH,five",
+    ];
+    let r = router(&rules, dir.path());
+    assert_eq!(r.targets(), ["one", "two", "three", "four", "five"]);
+    assert!(r.has_qos_weight());
+    let mut ctx = context("a.test");
+    ctx.network = "tcp".into();
+    ctx.port = 443;
+    assert_eq!(r.select(&ctx).as_deref(), Some("four"));
+    ctx.user = Some("alice".into());
+    assert_eq!(r.select(&ctx).as_deref(), Some("one"));
+    // Looks the domain up once, inside the second file.
+    let mut lookups = 0;
+    let mut select = |host: &str, ip: &str| {
+        ctx.host = host.into();
+        let (target, info) = r
+            .matched_with_resolver(&ctx, None, None, |_| {
+                lookups += 1;
+                ip.parse().ok()
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.target, target);
+        target
+    };
+    assert_eq!(select("b.test", "192.0.2.1"), "two");
+    assert_eq!(select("q.test", "198.51.100.1"), "three");
+    assert_eq!(select("b.test", "198.51.100.1"), "five");
+    assert_eq!(lookups, 3);
+
+    write("loop.list", "SUB-RULE,(NETWORK,TCP),loop.list");
+    write("slot.list", "SLOT,x");
+    for bad in [
+        "SUB-RULE,(NETWORK,TCP),loop",
+        "SUB-RULE,(NETWORK,TCP),slot",
+        "SUB-RULE,(NETWORK,TCP),missing",
+        "SUB-RULE,(NETWORK,TCP),../x",
+        "SUB-RULE,(NETWORK,TCP),deep,p5",
+        "SUB-RULE,NETWORK,TCP,deep",
+        "SUB-RULE,(MATCH),deep",
+    ] {
+        assert!(Router::new(&[bad.to_owned()], dir.path()).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn rejects_invalid_values_and_old_names() {
+    let dir = tempfile::tempdir().unwrap();
+    for bad in [
+        "IP-SUFFIX,1.2.3.4,x",
+        "IP-SUFFIX,1.2.3.4/33,x",
+        "IP-SUFFIX,::1/0,x",
+        "IP-VERSION,5,x",
+        "DSCP,64,x",
+        "FWMARK,0xz,x",
+        "PROTOCOL,ftp,x",
+        "IN-INTERFACE,eth0/,x",
+        "IP-ASN,13335,x",
+        "IP-CIDR,10.0.0.0/8,x",
+        "IP-CIDR6,fd00::/8,x",
+        "GEOIP,LAN,x",
+        "DST-IP-CIDR,10.0.0.0/8,x,src",
+    ] {
+        assert!(Router::new(&[bad.to_owned()], dir.path()).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn matches_autonomous_systems() {
+    let dir = tempdir().unwrap();
+    for ipinfo in [false, true] {
+        let mut db = Database::default();
+        let record = if ipinfo {
+            db.insert_value(HashMap::from([("asn", "AS64500"), ("name", "Example")]))
+        } else {
+            db.insert_value(HashMap::from([("autonomous_system_number", 64500u32)]))
+        }
+        .unwrap();
+        db.insert_node("203.0.113.0/24".parse::<IpAddrWithMask>().unwrap(), record);
+        db.write_to(fs::File::create(dir.path().join("ASN.mmdb")).unwrap())
+            .unwrap();
+        let r = router(&["IP-ASN,64499/AS64500,match", "IP-ASN,1,other"], dir.path());
+        assert_eq!(r.select(&context("203.0.113.7")).as_deref(), Some("match"), "{ipinfo}");
+        assert_eq!(r.select(&context("192.0.2.1")), None);
+        let r = router(&["SRC-IP-ASN,64500,match"], dir.path());
+        let mut ctx = context("192.0.2.1");
+        assert_eq!(r.select(&ctx), None);
+        ctx.source = "203.0.113.7:1".parse().unwrap();
+        assert_eq!(r.select(&ctx).as_deref(), Some("match"));
+    }
 }

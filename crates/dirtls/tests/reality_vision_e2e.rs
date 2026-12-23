@@ -175,6 +175,7 @@ async fn standalone_reality_vision_tcp_inner_tls_fallback_and_udp443() -> Result
             host: tcp_echo_addr.ip().to_string(),
             port: tcp_echo_addr.port(),
             source: "127.0.0.1:10001".parse()?,
+            ingress: Default::default(),
         }),
     )
     .await??;
@@ -195,6 +196,7 @@ async fn standalone_reality_vision_tcp_inner_tls_fallback_and_udp443() -> Result
             host: inner_tls_addr.ip().to_string(),
             port: inner_tls_addr.port(),
             source: "127.0.0.1:10002".parse()?,
+            ingress: Default::default(),
         }),
     )
     .await??;
@@ -227,6 +229,7 @@ async fn standalone_reality_vision_tcp_inner_tls_fallback_and_udp443() -> Result
             host: "127.0.0.1".into(),
             port: 443,
             source: "127.0.0.1:10003".parse()?,
+            ingress: Default::default(),
         })
         .await;
     assert!(udp443_res.is_err());

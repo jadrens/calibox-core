@@ -97,7 +97,7 @@ impl Config {
                 "bind-address is outbound-only; set the inbound bind IP in listen"
             );
             ensure!(
-                !i.node.name.trim().is_empty() && names.insert(&i.node.name),
+                !i.node.name.trim().is_empty() && (i.extra || names.insert(&i.node.name)),
                 "duplicate or empty inbound"
             );
             ensure!(

@@ -20,7 +20,7 @@
 | `ns-concurrency-policy` | `race` | 四个上游列表的查询方式：`race` 并发查询并取首个有效应答，`fallback` 按顺序查询 |
 | `ns-fallback-timeout` | 2000 | `fallback` 等待单个服务器的毫秒数，范围 100–5000，最后一个服务器固定 5 秒 |
 | `proxy-relookup` | `false` | 应用连接从 `ns` 得到的真实 IP 且出站为代理时，发送域名由代理重新解析，而不是发送 IP。`hosts` 中的域名除外 |
-| `dns-filter` | `[]` | 不带目标的路由规则，如 `IP-CIDR,0.0.0.0/8`。应答中任一地址命中时，整个应答无效。末尾可加响应码（`NXDOMAIN` 默认、`REFUSED`、`NOTIMP`、`SERVFAIL`、`FORMERR`），在所有应答都被拒绝时返回 |
+| `dns-filter` | `[]` | 不带目标的路由规则，如 `DST-IP-CIDR,0.0.0.0/8`。应答中任一地址命中时，整个应答无效。末尾可加响应码（`NXDOMAIN` 默认、`REFUSED`、`NOTIMP`、`SERVFAIL`、`FORMERR`），在所有应答都被拒绝时返回 |
 | `fake-ip.ipv4-range` | `[198.18.0.0/15]` | A 查询的 IPv4 CIDR 数组 |
 | `fake-ip.ipv6-range` | `['2001:2::/64']` | AAAA 查询的 IPv6 CIDR 数组 |
 | `hosts.enable` | `false` | 启用内置静态域名表 |

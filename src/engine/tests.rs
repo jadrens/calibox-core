@@ -54,7 +54,7 @@ mod happy_path_tests {
         std::fs::write(dir.path().join("geoip.dat"), geoip(127))?;
         let cfg = Config::parse(
             &dir.path().join("config.yaml"),
-            "dns: {enable: false, enable-ipv6: false, ns: [local], dns-filter: ['AND,((DOMAIN,localhost),(GEOIP,CN))']}\n\
+            "dns: {enable: false, enable-ipv6: false, ns: [local], dns-filter: ['AND,((DOMAIN,localhost),(DST-GEOIP,CN))']}\n\
              inbounds: [{name: a, type: socks5, listen: '127.0.0.1:34568'}]\nroute: ['MATCH,DIRECT']\n",
         )?;
         let engine = Engine::build(&cfg, Arc::new(Native), false, None)?;
@@ -80,14 +80,14 @@ mod happy_path_tests {
             Engine::build(&cfg, Arc::new(Native), true, None).map(drop)
         };
         for good in [
-            "IP-CIDR,0.0.0.0/8,REFUSED",
-            "IP-CIDR,0.0.0.0/8,no-resolve,SERVFAIL",
-            "AND,((DOMAIN,localhost),(GEOIP,CN)),NOTIMP",
+            "DST-IP-CIDR,0.0.0.0/8,REFUSED",
+            "DST-IP-CIDR,0.0.0.0/8,no-resolve,SERVFAIL",
+            "AND,((DOMAIN,localhost),(DST-GEOIP,CN)),NOTIMP",
             "DOMAIN-KEYWORD,refused",
         ] {
             build(good)?;
         }
-        for bad in ["IP-CIDR,0.0.0.0/8,DIRECT", "GEOIP,CN,NOERROR", "IP-CIDR,REFUSED"] {
+        for bad in ["DST-IP-CIDR,0.0.0.0/8,DIRECT", "DST-GEOIP,CN,NOERROR", "DST-IP-CIDR,REFUSED"] {
             assert!(build(bad).is_err(), "{bad}");
         }
         Ok(())
@@ -99,7 +99,7 @@ mod happy_path_tests {
         let cfg = Config::parse(
             &dir.path().join("config.yaml"),
             "dns: {ns: ['127.0.0.1:9'], hosts: {enable: true, entries: {hosts.ad.example: 192.0.2.1}}, \
-             dns-filter: ['IP-CIDR,0.0.0.0/0', 'NOT,((IP-CIDR,10.0.0.0/8))', \
+             dns-filter: ['DST-IP-CIDR,0.0.0.0/0', 'NOT,((DST-IP-CIDR,10.0.0.0/8))', \
              'DOMAIN,refused.ad.example,REFUSED', 'DOMAIN-SUFFIX,ad.example']}\n\
              inbounds: [{name: a, type: socks5, listen: '127.0.0.1:34568'}]\nroute: ['MATCH,DIRECT']\n",
         )?;
@@ -156,7 +156,7 @@ mod happy_path_tests {
         assert!(is_real("www.bb.example").await);
         assert!(!is_real("www.aa.example").await);
 
-        for bad in ["'GEOIP,CN'", "'IP-CIDR,10.0.0.0/8'", "'GEOSITE,cn,DIRECT'"] {
+        for bad in ["'DST-GEOIP,CN'", "'DST-IP-CIDR,10.0.0.0/8'", "'GEOSITE,cn,DIRECT'"] {
             assert!(Engine::build(&parse(bad)?, Arc::new(Native), true, None).is_err(), "{bad}");
         }
         Ok(())
@@ -597,7 +597,7 @@ dns:
   ns:
     - '127.0.0.1:53'
 route:
-  - IP-CIDR,127.0.0.1/32,DIRECT
+  - DST-IP-CIDR,127.0.0.1/32,DIRECT
   - DOMAIN,client-blocked.example.test,REJECT
   - NETWORK,tcp,REJECT
   - NETWORK,icmp,transit-out
@@ -779,6 +779,7 @@ route:
             source: "127.0.0.1:40000".parse().unwrap(),
             host: host.into(),
             port,
+            ingress: Default::default(),
         }
     }
 
@@ -1678,6 +1679,7 @@ mod qos_tests {
             source: "127.0.0.1:50000".parse().unwrap(),
             host: host.into(),
             port,
+            ingress: Default::default(),
         }
     }
 
@@ -1930,7 +1932,7 @@ mod dns_route_tests {
         assert_eq!(query(&engine, host).await, EXIT);
 
         for bad in [
-            "dns-route: ['GEOIP,CN,exit']",
+            "dns-route: ['DST-GEOIP,CN,exit']",
             "dns-route: ['DST-PORT,53,exit']",
             "dns-route: ['MATCH,missing']",
             "dns-route: ['DOMAIN,a.example']",
@@ -1962,6 +1964,7 @@ mod dns_route_tests {
                     source: "127.0.0.1:50000".parse().unwrap(),
                     host: ip.into(),
                     port: 443,
+                    ingress: Default::default(),
                 };
                 let dispatcher = engine.dispatcher();
                 let pre = dispatcher.prepare(&flow).await?;
@@ -1990,11 +1993,12 @@ mod dns_route_tests {
                 source: "127.0.0.1:50000".parse().unwrap(),
                 host: ip.into(),
                 port: 443,
+                ingress: Default::default(),
             };
             let dispatcher = engine.dispatcher();
             let pre = dispatcher.prepare(&flow).await?;
             let sniffed = sniffed.map(|domain| calibox_sniffer::SniffResult {
-                domain: domain.into(),
+                domain: Some(domain.into()),
                 protocol: calibox_sniffer::Protocol::Tls,
                 override_destination: false,
             });
@@ -2052,6 +2056,7 @@ mod dns_route_tests {
             source: "127.0.0.1:50000".parse()?,
             host: EXIT.into(),
             port: 443,
+            ingress: Default::default(),
         };
         let dispatcher = engine.dispatcher();
         let pre = dispatcher.prepare(&flow).await?;
@@ -2153,6 +2158,7 @@ mod dns_route_tests {
             source: "127.0.0.1:50000".parse()?,
             host: "127.0.0.1".into(),
             port: target.local_addr()?.port(),
+            ingress: Default::default(),
         };
         let mut udp = Handler::associate(&*engine, flow).await?.unwrap();
         udp.send(b"one".to_vec()).await?;

@@ -27,8 +27,8 @@ description: What happens from a DNS query to the connection in both DNS modes.
 - If `dns-route` selects `REJECT` for a domain in `fake-ip-filter`, `ns` is not asked and the app gets `NXDOMAIN`.
 - An answer rejected by `dns-filter` is dropped. With [`ns-concurrency-policy`](/docs/config/dns/) `race`, the core waits for a valid answer from the other servers; with `fallback`, it asks the next server. If all answers are rejected, the app gets `NXDOMAIN`, or the response code set in the [`dns-filter`](/docs/config/dns/) rule. Addresses from `hosts` are not checked.
 - In step 2, the core asks `ns` directly, unless a rule in your own `dns-route` list matches the domain.
-- If no server gives a valid answer in step 2, a `DIRECT` connection is closed. For an IP rule in `route`, the connection stays open: matching continues without an IP, so `GEOIP,CN` does not match and `NOT,((GEOIP,CN))` does.
-- An IP rule such as `GEOIP,CN` makes the core look up the domain first. That IP is only used for matching: a proxy still receives the domain. Add `no-resolve` to the rule to skip it instead.
+- If no server gives a valid answer in step 2, a `DIRECT` connection is closed. For an IP rule in `route`, the connection stays open: matching continues without an IP, so `DST-GEOIP,CN` does not match and `NOT,((DST-GEOIP,CN))` does.
+- An IP rule such as `DST-GEOIP,CN` makes the core look up the domain first. That IP is only used for matching: a proxy still receives the domain. Add `no-resolve` to the rule to skip it instead.
 
 <!-- quote: dns-filter-fake-ip -->
 

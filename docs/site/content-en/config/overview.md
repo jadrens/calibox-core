@@ -217,7 +217,7 @@ api:                                            # REST/WebSocket control API and
 inbounds:                                       # Inbound listener list (at least one required)
   - name: local-http                            # Unique inbound name (referenced by IN-NAME, proxy.tun.inbound, proxy.system-proxy.inbound)
     type: http                                  # Inbound type: http (HTTP/1.1 and CONNECT proxy)
-    listen: '127.0.0.1:17890'                   # Listen IP and port [port < 1024 needs root / CAP_NET_BIND_SERVICE]
+    listen: '127.0.0.1:17890'                   # Listen IP and port; several ports are possible, e.g. 127.0.0.1:1080/2000-2010, or a list [port < 1024 needs root / CAP_NET_BIND_SERVICE]
     # interface-name: eth0                      # [optional] Bind the listen socket to a NIC (SO_BINDTODEVICE; the same port can be reused across NICs) [requires root / CAP_NET_RAW]
     # users:                                    # [optional] Inbound client auth list (omit for no auth)
     #   - username: '<user>'                    # Inline auth username
@@ -987,8 +987,8 @@ dns:                                            # Built-in Fake-IP DNS service a
   # ns-concurrency-policy: race                 # [optional] How each ns list is queried: race (default, all at once, first valid answer wins) | fallback (in order)
   # ns-fallback-timeout: 2000                   # [optional] How long fallback waits before the next server (ms, 100..=5000, default 2000)
   # dns-filter:                                 # [optional] An answer with an address matching any rule is invalid (route rules without a target)
-  #   - 'AND,((DOMAIN-SUFFIX,example.com),(GEOIP,CN))'
-  #   - 'IP-CIDR,0.0.0.0/8,REFUSED'             # Optional response code at the end, default NXDOMAIN
+  #   - 'AND,((DOMAIN-SUFFIX,example.com),(DST-GEOIP,CN))'
+  #   - 'DST-IP-CIDR,0.0.0.0/8,REFUSED'             # Optional response code at the end, default NXDOMAIN
   fake-ip:                                      # Fake-IP address pool configuration
     ipv4-range: [198.18.0.0/15]                 # IPv4 Fake-IP range list (default [198.18.0.0/15], must not overlap)
     ipv6-range: ['2001:2::/64']                 # IPv6 Fake-IP range list (default ['2001:2::/64'], IPv4-mapped ranges not allowed)
@@ -1081,20 +1081,30 @@ route:                                          # Route rule list (first match f
   # - 'LUA,route.lua,uid,default'               # [variant] Lua route selection with local connection f.uid injected
   # - 'LUA,route.lua,process,default'           # [variant] Lua route selection with f.uid, f.process_name and f.process_path injected [cross-UID under hidepid requires root]
   - 'AND,((DOMAIN,localhost),(NETWORK,TCP)),default' # Example compound AND rule: TCP traffic to localhost goes to the default group
-  - 'IP-CIDR,127.0.0.0/8,DIRECT,no-resolve'     # Loopback IPv4 range goes direct (no-resolve skips proactive DNS resolution for domain targets)
+  - 'DST-IP-CIDR,127.0.0.0/8,DIRECT,no-resolve'     # Loopback IPv4 range goes direct (no-resolve skips proactive DNS resolution for domain targets)
   # - 'DOMAIN,api.example.org,default'          # [optional] Exact domain match
   # - 'DOMAIN-SUFFIX,example.org,default'       # [optional] Domain suffix match (covers the apex and all subdomains)
   # - 'DOMAIN-KEYWORD,tracker,REJECT'           # [optional] Domain keyword substring match
   # - 'DOMAIN-REGEX,^cdn[0-9]+\.example\.net$,default' # [optional] Case-insensitive domain regex match (single quotes recommended to keep backslashes)
-  # - 'IP-CIDR6,2001:db8::/32,default,no-resolve' # [optional] Destination IPv6 CIDR match
-  # - 'SRC-IP-CIDR,192.0.2.0/24,default'        # [optional] Client source IPv4 CIDR match (can also append ,src to IP-CIDR)
+  # - 'DOMAIN-WILDCARD,*.cdn-?.example.org,default' # [optional] Domain wildcard match (* any text, ? one character)
+  # - 'DST-IP-CIDR6,2001:db8::/32,default,no-resolve' # [optional] Destination IPv6 CIDR match
+  # - 'SRC-IP-CIDR,192.0.2.0/24,default'        # [optional] Client source IPv4 CIDR match
   # - 'SRC-IP-CIDR6,fd00::/8,default'           # [optional] Client source IPv6 CIDR match
+  # - 'IP-SUFFIX,::aaaa:bbbb:cccc:dddd/64,default' # [optional] Match on the last bits of the destination IP (also SRC-IP-SUFFIX)
+  # - 'IP-VERSION,v6,default,no-resolve'        # [optional] Destination IP version match: v4 | v6
+  # - 'IP-ASN,13335/15169,default,no-resolve'   # [optional] Autonomous system match (needs ASN.mmdb in data-dir; also SRC-IP-ASN)
   # - 'UID,1000/2000-2005,default'              # [optional] Local socket owner UID match (single values, inclusive ranges and /-separated lists; UID cannot be looked up for raw TUN ICMP)
+  # - 'GID,1000/2000-2005,default'              # [optional] Group match of the local process [cross-UID under hidepid requires root]
   # - 'PROCESS-NAME,curl,default'               # [optional] Exact local process name match [cross-UID under hidepid requires root]
   # - 'PROCESS-PATH,/usr/bin/firefox,default'   # [optional] Local process executable absolute path match [cross-UID under hidepid requires root]
   # - 'PROCESS-NAME-REGEX,^(firefox|chromium)$,default' # [optional] Local process name regex match [cross-UID under hidepid requires root]
   # - 'PROCESS-PATH-REGEX,^/opt/tools/.*$,default' # [optional] Local process path regex match [cross-UID under hidepid requires root]
   # - 'IN-NAME,local-http/local-socks,default'  # [optional] Inbound name match (/-separated list of inbound names)
+  # - 'IN-PORT,1080/2000-2010,default'          # [optional] Inbound port match
+  # - 'IN-INTERFACE,br-lan/eth0,default'        # [optional] Match on the network interface on which the connection arrived
+  # - 'DSCP,46/8-10,default'                    # [optional] DSCP match (0-63)
+  # - 'FWMARK,0x10/100-110,default'             # [optional] Firewall mark match [the mark of local sockets requires CAP_NET_ADMIN]
+  # - 'PROTOCOL,ssh/stun,default'               # [optional] Sniffed protocol match: tls | dtls | quic | http | ssh | dns | stun (needs sniffer.enable)
   # - 'IN-USER,alice/bob,default'               # [optional] Inbound authenticated username match (global users[].name or inline username)
   # - 'IN-USER-ID,7/beta,default'               # [optional] Inbound global user users[].id match
   # - 'NETWORK,UDP,default'                     # [optional] Transport protocol match: TCP | UDP | ICMP (ICMP requires proxy.tun.forward-icmp: proxy)
@@ -1102,10 +1112,11 @@ route:                                          # Route rule list (first match f
   # - 'DST-PORT,80/443/8000-8100,default'       # [optional] Destination port match
   # - 'OR,((DOMAIN,one.test),(DOMAIN,two.test)),default' # [optional] Compound OR rule (matches if any sub-condition holds)
   # - 'NOT,((NETWORK,TCP)),default'             # [optional] Logical NOT rule (exactly one sub-condition allowed)
-  # - 'GEOIP,LAN,DIRECT,no-resolve'             # [optional] Destination IP geo / private-network group match (LAN built in; country codes need GeoIP.dat or MMDB; prefix ! negates)
+  # - 'DST-GEOIP,LAN,DIRECT,no-resolve'             # [optional] Destination IP geo / private-network group match (LAN built in; country codes need GeoIP.dat or MMDB; prefix ! negates)
   # - 'SRC-GEOIP,LAN,default'                   # [optional] Client source IP geo / private-network group match
   # - 'GEOSITE,video@cn@!ads,default'           # [optional] GeoSite domain set match (needs GeoSite.dat; supports @attr and @!excluded-attr; prefix ! negates the whole)
   # - 'RULE-SET,lists/media.yaml,default,no-resolve' # [optional] External rule-set file match (relative to data-dir; file may be payload: [...], a YAML array or plain-text lines; nested RULE-SET not allowed)
+  # - 'SUB-RULE,(IN-USER,alice),rules/alice.yaml' # [optional] If the condition matches, check the complete rules in a file (relative to data-dir); continues below if none matches
   - 'MATCH,default'                             # Catch-all rule (place last; if omitted and nothing matches, the connection is rejected)
 
 # proxy:                                        # [optional] Platform transparent interception and desktop system proxy integration

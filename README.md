@@ -135,7 +135,7 @@ inbounds:
         splice-secret: <splice-secret>
 
 route:
-  - GEOIP,LAN,REJECT
+  - DST-GEOIP,LAN,REJECT
   - MATCH,DIRECT
 ```
 
@@ -174,7 +174,7 @@ groups:
     proxies: [my-server, DIRECT]
 
 route:
-  - GEOIP,LAN,DIRECT
+  - DST-GEOIP,LAN,DIRECT
   - MATCH,proxy
 ```
 
