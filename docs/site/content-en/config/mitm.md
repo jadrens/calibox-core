@@ -40,7 +40,9 @@ The paths of the CA certificate and private key. They must be set together. If n
 
 **`cert-db`**: `string`
 
-The path of the SQLite cache for the CA and issued leaf certificates. Optional. Leaf certificates are valid for 365 days. The LRU cache holds `512` entries.
+The path of the SQLite file with the generated CA and its private key. Default value is `<data-dir>/cert.db`. Not used if `ca-cert` and `ca-key` are set.
+
+Leaf certificates are valid for 365 days. Up to `512` are kept in memory.
 
 **`hosts`**: `list of strings`
 

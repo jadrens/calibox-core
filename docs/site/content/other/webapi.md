@@ -41,16 +41,4 @@ curl -X PUT -H "Authorization: Bearer $CALIBOX_SECRET" \
 
 ## 数据文件
 
-通过接口设置的数据，保存在 [`data-dir`](/docs/config/config/) 下的 SQLite 文件中．
-
-| 文件 | 内容 |
-| --- | --- |
-| `select.db` | 策略组和前置节点的选择 |
-| `config.db` | 用 `PATCH /configs` 做的修改 |
-| `history.db` | 测速历史，需要 `config.persist.test-history` |
-| `stat.db` | 流量累计，需要 `stats.persist` |
-| `fakeip.db` | 重启后保留的 Fake-IP 地址 |
-| `route.db` | 动态路由规则 |
-| `mitm.db` | MITM 主机和重写规则 |
-| `cert.db` | 自动生成的 MITM CA，含私钥 |
-| `capture.db` | 抓包记录 |
+通过接口设置的数据保存在 SQLite 文件中，见[数据文件](/docs/config/config/#shu-ju-wen-jian)．

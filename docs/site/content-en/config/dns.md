@@ -261,7 +261,7 @@ The maximum number of active domain leases. Default value is `65536`. Must be `>
 
 **`restart-ttl`**: `integer`
 
-How long a saved snapshot can be recovered after an in-process restart, in seconds. Default value is `60`.
+How long after an exit or reload the addresses saved in [`fakeip.db`](/docs/config/config/#data-files) can be used again, in seconds. Default value is `60`. `0` does not save them. Not used with `database`.
 
 **`database`**: `string`
 

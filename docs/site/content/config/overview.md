@@ -168,7 +168,7 @@ calibox-core -d /etc/calibox -c config.yaml  # 指定工作目录
 #   adtp-slab-pool-kb: profile                  # ADTP 默认 slab 缓冲池预算（KiB，0..=65536，0 禁用）
 
 config:                                         # 内核全局运行参数
-  data-dir: .                                   # Geo 数据、RULE-SET、Lua 脚本与运行态数据库（select.db/config.db/history.db/stat.db/route.db）目录（相对本配置文件解析，默认 .）
+  data-dir: .                                   # Geo 数据、RULE-SET、Lua 脚本与运行态数据库目录（相对本配置文件解析，默认 .）
   mode: rule                                    # 路由模式：rule（默认，按 route 规则）| global（走 GLOBAL 选择组）| direct（全局直连）
   log-level: info                               # 日志级别：debug | info（默认）| warning | error | silent（未设置 RUST_LOG 时生效）
   persist:                                      # 保存到 data-dir 中数据库的内容
@@ -1064,7 +1064,7 @@ dns:                                            # 内置 Fake-IP DNS 服务与�
 #   enable: false                               # 是否启用 MITM 解密与重写（默认 false）
 #   # ca-cert: ./mitm-ca.crt                    # [可选] 自定义根证书路径（须与 ca-key 成对；省略时自动在 data-dir 生成 mitm-ca.crt/key）
 #   # ca-key: ./mitm-ca.key                     # [可选] 自定义根证书私钥路径
-#   # cert-db: ./mitm-certs.db                  # [可选] 签发叶证书持久化缓存数据库路径
+#   # cert-db: ./mitm-certs.db                  # [可选] 保存自动生成的 CA 及其私钥的数据库路径（默认 <data-dir>/cert.db）
 #   hosts: ['api.example.com', '*.debug.example.org'] # 需要执行 TLS MITM 解密的主机名列表（支持精确名、*.子域、*后缀、*、IP）
 #   excluded-hosts: ['pin.debug.example.org']   # 豁免 MITM 解密的主机列表（优先级高于 hosts）
 #   skip-cert-verify: false                     # MITM 连接上游源站时是否跳过证书校验（默认 false）

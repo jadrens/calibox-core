@@ -261,7 +261,7 @@ DNS 应答的 TTL，单位为秒．默认为 `60`，必须 `> 0`．
 
 **`restart-ttl`**: `integer`
 
-进程内重启时，已保存的快照在多长时间内可以恢复，单位为秒．默认为 `60`．
+退出或重载后，[`fakeip.db`](/docs/config/config/#shu-ju-wen-jian) 中保存的地址在多长时间内可以继续使用，单位为秒．默认为 `60`．`0` 表示不保存．设置 `database` 时不使用．
 
 **`database`**: `string`
 

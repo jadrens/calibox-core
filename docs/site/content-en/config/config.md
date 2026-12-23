@@ -47,7 +47,7 @@ Global settings for the data directory, logging, persistence and online updates.
 
 The directory for Geo data, `RULE-SET` files, Lua scripts and SQLite databases. Default value is `.`. Relative paths are resolved from the directory of the YAML file.
 
-The databases are `select.db`, `config.db`, `history.db`, `stat.db` and `route.db`.
+The databases are listed in [Data files](#data-files).
 
 **`mode`**: `string`
 
@@ -98,6 +98,41 @@ Whether to save delay test results to `<data-dir>/history.db`. Up to 10 entries 
 **`runtime-config`**: `boolean`
 
 Whether to save changes made through `PATCH /configs` to `<data-dir>/config.db`. Default value is `false`.
+
+## Data files
+
+Runtime data is kept in SQLite files in [`data-dir`](#data-dir). They are created when they are needed, and `--check` does not create any.
+
+| File | Content | Created | If you delete it |
+| --- | --- | --- | --- |
+| `select.db` | The selected members of groups and dialers | Always | Groups start with their default |
+| `route.db` | Route rules added through the [API](/docs/other/webapi/rules/) | Always | These rules are gone |
+| `config.db` | Changes made through [`PATCH /configs`](/docs/other/webapi/configs/) | With [`persist.runtime-config`](#config-persist) | The YAML file applies again |
+| `history.db` | Results of delay tests | With [`persist.test-history`](#config-persist) | The history is empty |
+| `stat.db` | Traffic totals, also of users with a `traffic-limit` | With [`stats.persist`](/docs/config/stats/) | Totals and used quotas start at 0 |
+| `fakeip.db` | Fake-IP addresses, saved on exit and reload | With [`fake-ip`](/docs/config/dns/), unless `dns.cache.database` is set or `restart-ttl` is `0` | Clients that still use an old address have to look it up again |
+| `mitm.db` | MITM hosts and rules added through the [API](/docs/other/webapi/mitm/) | With `api`, `mitm` or `capture` enabled | These hosts and rules are gone |
+| `cert.db` | The generated MITM CA with its private key | With `mitm` enabled, unless `ca-cert` and `ca-key` are set | A new CA is created, and every device has to trust it again |
+| `capture.db` | Recorded requests, only while [`capture`](/docs/config/capture/) is on | With `api`, `mitm` or `capture` enabled | The records are gone |
+
+Two paths can be changed: [`dns.cache.database`](/docs/config/dns/#dns-cache) keeps all Fake-IP addresses in a file of its own instead of `fakeip.db`, and [`mitm.cert-db`](/docs/config/mitm/) replaces `cert.db`. A [Tailscale outbound](/docs/config/outbounds/tailscale/) keeps its login in `tailscale/<name>/tailscale.json`; without it, the device has to log in again.
+
+### Backup and deletion
+
+Stop calibox before you copy or delete a file. While it runs, a database also has a `-wal` and a `-shm` file with the same name; these belong to it and can contain the latest changes.
+
+### Private data
+
+`cert.db` and `tailscale.json` contain private keys, and only their owner can read them. The other files get the default permissions of the system, so other users of the computer can often read them. `capture.db` can contain passwords and cookies, and `stat.db` and `fakeip.db` show which domains were visited. To protect them, limit access to the directory, for example with `chmod 700`.
+
+### Damaged files
+
+| File | What happens at startup |
+| --- | --- |
+| `select.db`, `config.db`, `history.db`, `stat.db` | The file is renamed to `<name>.corrupt` and a new one is created |
+| `mitm.db` | A warning. Hosts and rules from the API are off |
+| `capture.db` | A warning. Records are kept in memory only |
+| `route.db`, `cert.db` | Calibox does not start. Restore the file or delete it |
 
 ## `config.on-unprivileged`
 
