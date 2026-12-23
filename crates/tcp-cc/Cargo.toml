@@ -7,7 +7,7 @@ publish = false
 [target.'cfg(target_os = "linux")'.dependencies]
 anyhow = "1"
 aya-obj = "0.3"
-flate2 = "1"
+calibox-bpf = { path = "../bpf" }
 libc = "0.2"
 object = { version = "0.39", default-features = false, features = ["elf", "read_core", "std"] }
 tracing = "0.1"

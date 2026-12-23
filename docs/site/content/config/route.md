@@ -63,6 +63,8 @@ route:
 
 `DST-GEOIP` 依次查找 `geoip.dat`、`Country.mmdb`、`GeoLite2-Country.mmdb`、`GeoIP2-Country.mmdb` 和 `geoip.mmdb`．
 
+`PROCESS-PATH` 和 `PROCESS-PATH-REGEX` 在 Android 上可以写入配置，但不会命中．
+
 任意顶层规则可在 `TARGET` 后附加带宽权重与限速，例如 `DOMAIN,api.example.org,proxy,p100:l100MiB2`，见 [qos / 带宽调度](/docs/config/qos/)。
 
 ## 子规则
@@ -99,7 +101,7 @@ payload:
 
 - 对于 TCP，只有设置了 `sysctl net.ipv4.tcp_fwmark_accept=1`，内核才会传递数据包的标记．
 - 对于本机程序，`FWMARK` 也匹配其套接字的 `SO_MARK`，需要 `CAP_NET_ADMIN`．
-- `GID` 和本机套接字的 `FWMARK` 与 `UID` 一样需要进程查询，见 [config](/docs/config/config/) 的 `find-process-mode`．
+- `GID` 和本机套接字的 `FWMARK` 与 `UID`、`PROCESS-*` 一样需要查询本机套接字，由 [`perf.route`](/docs/config/perf/#perf-route) 控制．
 
 ## 协议识别
 
@@ -112,7 +114,7 @@ payload:
 
 ## ASN 数据库
 
-`IP-ASN` 从 `data-dir` 读取 `ASN.mmdb`、`GeoLite2-ASN.mmdb` 或 `GeoIP2-ASN.mmdb`，支持 MaxMind 和 IPinfo 的格式．只有使用此类规则时才需要该文件，此时缺少文件会导致配置报错．可以通过 [`config.updates.asn`](/docs/config/config/#config-updates) 更新，但启动内核时文件必须已经存在．
+`IP-ASN` 从 `data-dir` 读取 `ASN.mmdb`、`GeoLite2-ASN.mmdb` 或 `GeoIP2-ASN.mmdb`，支持 MaxMind 和 IPinfo 的格式．只有使用此类规则时才需要该文件，此时缺少文件会导致配置报错．可以通过 [`config.updates.asn`](/docs/config/config/#config-updates) 更新，但启动内核时文件必须已经存在．设置 [`perf.route.find-geoasn: off`](/docs/config/perf/#perf-route) 时忽略这些规则．
 
 ## LUA 选路脚本
 

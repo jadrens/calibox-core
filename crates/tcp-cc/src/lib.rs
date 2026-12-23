@@ -9,6 +9,5 @@ mod btf;
 mod load;
 mod manage;
 mod object;
-mod sys;
 
 pub use manage::{Status, ensure_loaded};

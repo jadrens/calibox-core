@@ -8,6 +8,11 @@
 
 # perf:                                         # [可选] 性能档位、匹配算法、缓存与 SIMD 加速配置（省略字段均随 profile 取默认值）
 #   profile: client                             # 性能预设档位：low-mem（别名 low-memory）| low-compute | client-lite | client（默认，别名 balanced）| client-heavy | server-lite | server | server-heavy | max-throughput | dynamic
+#   route:                                      # 何时查询规则需要的信息：on-demand（默认，仅规则需要时）| always | off
+#     find-process: on-demand                   # 进程名和路径（查询其他用户的进程名需 root 或 CAP_SYS_PTRACE）
+#     find-uid: on-demand                       # UID
+#     find-gid: on-demand                       # GID
+#     find-geoasn: on-demand                    # ASN 数据库（off 时忽略含 IP-ASN 的规则）
 #   ip-matcher: auto                            # IP 规则匹配器：auto（默认）| binary-search | dir24-8
 #   domain-matcher: auto                        # 域名规则匹配器：auto（默认）| compact | fast
 #   checksum: auto                              # 校验和实现：auto（默认）| scalar | simd
@@ -62,9 +67,9 @@ config:                                         # 内核全局运行参数
   data-dir: .                                   # Geo 数据、RULE-SET、Lua 脚本与运行态数据库（select.db/config.db/history.db/stat.db/route.db）目录（相对本配置文件解析，默认 .）
   mode: rule                                    # 路由模式：rule（默认，按 route 规则）| global（走 GLOBAL 选择组）| direct（全局直连）
   log-level: info                               # 日志级别：debug | info（默认）| warning | error | silent（未设置 RUST_LOG 时生效）
-  find-process-mode: always                     # 本地进程查询策略：always（每连接查询）| strict（仅规则需要时查询）| off（禁用） [hidepid 挂载下跨 UID 读取 /proc 需 root 或 CAP_SYS_PTRACE]
-  enable-persist-runtime-config: false          # 是否将 PATCH /configs 修改的运行态参数持久化到 config.db（默认 false）
-  enable-save-test-history: false               # 是否将节点与策略组测速记录持久化到 history.db（每目标最多 10 条，默认 false）
+  persist:                                      # 保存到 data-dir 中数据库的内容
+    test-history: false                         # 节点与策略组测速记录，保存到 history.db（每目标最多 10 条，默认 false）
+    runtime-config: false                       # PATCH /configs 修改的运行态参数，保存到 config.db（默认 false）
   enable-unified-delay: false                   # 测速是否剔除建连与握手耗时、仅计单次 HTTP 往返 RTT（默认 false）
   # on-unprivileged: error                      # [可选] 无特权时的统一回落策略：error（默认直接报错）| degrade | 对象块
   # on-unprivileged:

@@ -103,7 +103,7 @@ curl -G -H "Authorization: Bearer $CALIBOX_SECRET" \
 | `404` | 名称不存在 |
 | `504` | 超时、连接错误或状态码不符 |
 
-结果写入 `history`，失败也会写入．测试策略组时，实际测试的节点也会记录．开启 [`enable-save-test-history`](/docs/config/config/) 时，结果保存到 `history.db`．
+结果写入 `history`，失败也会写入．测试策略组时，实际测试的节点也会记录．开启 [`config.persist.test-history`](/docs/config/config/) 时，结果保存到 `history.db`．
 
 ## `GET /group`
 

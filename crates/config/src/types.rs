@@ -394,14 +394,6 @@ pub enum Mode {
     Direct,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum ProcessMode {
-    Strict,
-    Always,
-    Off,
-}
-
 #[derive(Default, Clone, Copy, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum LogLevel {
@@ -432,16 +424,20 @@ pub struct CoreConfig {
     pub data_dir: Option<PathBuf>,
     pub mode: Mode,
     pub log_level: LogLevel,
-    pub find_process_mode: Option<ProcessMode>,
-    #[serde(rename = "enable-persist-runtime-config")]
-    pub persist_runtime_config: bool,
-    #[serde(rename = "enable-save-test-history")]
-    pub save_test_history: bool,
+    pub persist: PersistConfig,
     #[serde(rename = "enable-unified-delay")]
     pub unified_delay: bool,
     #[serde(default)]
     pub on_unprivileged: OnUnprivilegedConfig,
     pub updates: Updates,
+}
+
+/// What is saved in databases in `data-dir`.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct PersistConfig {
+    pub test_history: bool,
+    pub runtime_config: bool,
 }
 
 fn default_true() -> bool {

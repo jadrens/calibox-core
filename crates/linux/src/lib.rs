@@ -5,6 +5,8 @@ mod process;
 #[cfg(target_os = "linux")]
 mod proxy;
 
-pub use process::{SocketOwner, android_package_for_uid, process, socket_owner};
+pub use process::{
+    ProcessInfo, SocketOwner, android_package_for_uid, process, process_by_pid, socket_owner,
+};
 #[cfg(target_os = "linux")]
 pub use proxy::{Guard, system_proxy};

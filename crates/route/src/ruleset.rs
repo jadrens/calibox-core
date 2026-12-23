@@ -32,7 +32,10 @@ impl RuleSet {
             }
             let location = || format!("RULE-SET entry {}", index + 1);
             if line.contains(',') {
-                match parser.set_entry(line).with_context(location)? {
+                let Some(entry) = parser.set_entry(line).with_context(location)? else {
+                    continue;
+                };
+                match entry {
                     Predicate::Cidr {
                         net,
                         source: false,

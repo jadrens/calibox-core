@@ -4,8 +4,7 @@ use super::{
     wrappers::{DirectPassthrough, MeteredUdp, Tracked},
 };
 use crate::accounting::UnlimitedGuard;
-use calibox_config::{Mode, ProcessMode, ResolvedStatsConfig};
-use calibox_route::OwnerLookup;
+use calibox_config::ResolvedStatsConfig;
 use calibox_transport::{CancellationToken, Flow, Stream, udp::Association};
 use parking_lot::RwLock;
 use std::sync::{
@@ -22,7 +21,6 @@ pub struct MeterOps {
 #[allow(clippy::type_complexity)]
 pub struct StatsOps {
     pub flags: ResolvedStatsConfig,
-    pub resolve_owner: fn(Mode, ProcessMode, OwnerLookup) -> OwnerLookup,
     pub open: fn(
         stats: &Arc<Stats>,
         flow: Flow,
@@ -262,31 +260,6 @@ impl<const CONN: bool, const APPS: bool, const USERS: bool, const PERSIST: bool>
     };
 }
 
-fn resolve_owner_with_apps(
-    mode: Mode,
-    process: ProcessMode,
-    router_lookup: OwnerLookup,
-) -> OwnerLookup {
-    match (process, mode) {
-        (ProcessMode::Off, _) => OwnerLookup::None,
-        (ProcessMode::Always, _) => OwnerLookup::Process,
-        (ProcessMode::Strict, Mode::Rule) => router_lookup,
-        _ => OwnerLookup::None,
-    }
-}
-
-fn resolve_owner_without_apps(
-    mode: Mode,
-    process: ProcessMode,
-    router_lookup: OwnerLookup,
-) -> OwnerLookup {
-    match (process, mode) {
-        (ProcessMode::Off, _) => OwnerLookup::None,
-        (_, Mode::Rule) => router_lookup,
-        _ => OwnerLookup::None,
-    }
-}
-
 fn open_fn<const CONN: bool, const APPS: bool, const USERS: bool, const PERSIST: bool>(
     stats: &Arc<Stats>,
     flow: Flow,
@@ -443,11 +416,6 @@ const fn make_stats_ops<
             users: USERS,
             connections: CONN,
             apps: APPS,
-        },
-        resolve_owner: if APPS {
-            resolve_owner_with_apps
-        } else {
-            resolve_owner_without_apps
         },
         open: open_fn::<CONN, APPS, USERS, PERSIST>,
         wrap_tcp: wrap_tcp_fn::<CONN, APPS, USERS, PERSIST>,

@@ -1,9 +1,10 @@
 use std::collections::HashMap;
+use std::ffi::CStr;
 use std::fs;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -12,16 +13,17 @@ use std::time::{Duration, Instant, SystemTime};
 /// Find the executable that owns a local TCP or UDP source socket.
 ///
 /// Queries the kernel directly via `NETLINK_SOCK_DIAG` (falling back to procfs
-/// only if `NETLINK_SOCK_DIAG` is blocked by sandbox policy) and resolves the
-/// owning process using a race-verified `(inode -> /proc/<pid>/fd/<n>)` cache.
+/// only if `NETLINK_SOCK_DIAG` is blocked by sandbox policy) and looks for the
+/// socket in `/proc/<pid>/fd`, first of the processes found by recent lookups.
 pub fn process(source: SocketAddr, network: &str) -> Option<PathBuf> {
-    socket_owner(source, network, true)?.path
+    socket_owner(source, None, network, true)?.path
 }
 
 /// The kernel can expose the socket UID even when the process directory is private.
 #[derive(Debug)]
 pub struct SocketOwner {
     pub uid: u32,
+    /// Always `None` on Android, where the name identifies the app.
     pub path: Option<PathBuf>,
     pub name: Option<String>,
     /// Effective group of the process.
@@ -38,9 +40,10 @@ struct Socket {
 }
 
 const NETLINK_SOCK_DIAG: libc::c_int = 4;
+/// Older request whose dump covers both address families of TCP in one pass.
+const TCPDIAG_GETSOCK: u16 = 18;
 const SOCK_DIAG_BY_FAMILY: u16 = 20;
 const INET_DIAG_MARK: u16 = 15;
-const NLMSG_NOOP: u16 = 0x1;
 const NLMSG_ERROR: u16 = 0x2;
 const NLMSG_DONE: u16 = 0x3;
 const NLM_F_REQUEST: u16 = 0x001;
@@ -50,6 +53,10 @@ const NLM_F_DUMP: u16 = 0x300;
 const TCP_TIME_WAIT: u8 = 6;
 const TCP_CLOSE: u8 = 7;
 const TCP_LISTEN: u8 = 10;
+const TCP_BOUND_INACTIVE: u8 = 13;
+/// Without the unwanted states the kernel skips its tables of listening and of bound sockets.
+const TCP_STATES: u32 =
+    !(1 << TCP_TIME_WAIT | 1 << TCP_CLOSE | 1 << TCP_LISTEN | 1 << TCP_BOUND_INACTIVE);
 
 static DIAG_DENIED: AtomicBool = AtomicBool::new(false);
 static DIAG_SEQ: AtomicU32 = AtomicU32::new(1);
@@ -67,6 +74,71 @@ fn attribute(mut data: &[u8], kind: u16) -> u32 {
         data = data.get((len + 3) & !3..).unwrap_or_default();
     }
     0
+}
+
+/// `struct inet_diag_sockid` for a local port or a whole connection.
+fn socket_id(port: u16, ends: Option<(SocketAddr, SocketAddr)>, interface: u32) -> [u8; 48] {
+    let mut id = [0u8; 48];
+    id[0..2].copy_from_slice(&port.to_be_bytes()); // idiag_sport
+    if let Some((source, target)) = ends {
+        let mut put = |at: usize, ip: IpAddr| match ip {
+            IpAddr::V4(ip) => id[at..at + 4].copy_from_slice(&ip.octets()),
+            IpAddr::V6(ip) => id[at..at + 16].copy_from_slice(&ip.octets()),
+        };
+        put(4, source.ip()); // idiag_src
+        put(20, target.ip()); // idiag_dst
+        id[2..4].copy_from_slice(&target.port().to_be_bytes()); // idiag_dport
+    }
+    id[36..40].copy_from_slice(&interface.to_ne_bytes()); // idiag_if
+    id[40..48].fill(0xff); // INET_DIAG_NOCOOKIE
+    id
+}
+
+/// Without the scope and flow label, and with IPv4-mapped addresses as IPv4.
+fn canonical(addr: SocketAddr) -> SocketAddr {
+    SocketAddr::new(addr.ip().to_canonical(), addr.port())
+}
+
+/// `struct inet_diag_msg` with canonical addresses.
+struct Found {
+    state: u8,
+    source: SocketAddr,
+    target: SocketAddr,
+    socket: Socket,
+}
+
+impl Found {
+    fn parse(data: &[u8]) -> Option<Self> {
+        let (msg, attributes) = data.split_at_checked(72)?;
+        let addr = |ip: usize, port: usize| {
+            let ip = match msg[0] as libc::c_int {
+                libc::AF_INET => {
+                    IpAddr::from(<[u8; 4]>::try_from(&msg[ip..ip + 4]).unwrap())
+                }
+                libc::AF_INET6 => {
+                    IpAddr::from(<[u8; 16]>::try_from(&msg[ip..ip + 16]).unwrap()).to_canonical()
+                }
+                _ => return None,
+            };
+            Some(SocketAddr::new(ip, u16::from_be_bytes([msg[port], msg[port + 1]])))
+        };
+        Some(Self {
+            state: msg[1],
+            source: addr(8, 4)?,
+            target: addr(24, 6)?,
+            socket: Socket {
+                uid: u32::from_ne_bytes(msg[64..68].try_into().unwrap()),
+                inode: u32::from_ne_bytes(msg[68..72].try_into().unwrap()) as u64,
+                mark: attribute(attributes, INET_DIAG_MARK),
+            },
+        })
+    }
+
+    /// The socket, if a process can still have it open and it can have sent traffic.
+    fn owned(&self, udp: bool) -> Option<Socket> {
+        let closed = matches!(self.state, TCP_LISTEN | TCP_TIME_WAIT | TCP_CLOSE);
+        ((udp || !closed) && self.socket.inode != 0).then_some(self.socket)
+    }
 }
 
 struct DiagClient {
@@ -121,35 +193,84 @@ impl DiagClient {
         Ok(Self { fd })
     }
 
-    fn query_family(
+    /// Adds the sockets with the port of `source`. `AF_UNSPEC` is only valid for TCP.
+    fn dump(
         &self,
-        family: u8,
+        family: libc::c_int,
         protocol: u8,
         source: SocketAddr,
         udp: bool,
         candidates: &mut Candidates,
     ) -> io::Result<()> {
-        let seq = DIAG_SEQ.fetch_add(1, Ordering::Relaxed);
-        let sport = source.port();
-        let target_ip = source.ip().to_canonical();
+        let ip = source.ip().to_canonical();
+        let id = socket_id(source.port(), None, 0);
+        let states = if udp { u32::MAX } else { TCP_STATES };
+        self.request(family, protocol, states, NLM_F_DUMP, &id, |found| {
+            if found.source.port() == source.port()
+                && let Some(socket) = found.owned(udp)
+            {
+                candidates.record(found.source.ip(), socket, ip, udp);
+            }
+        })
+    }
 
-        // nlmsghdr (16 bytes) + inet_diag_req_v2 (56 bytes) = 72 bytes.
+    /// The kernel looks up the TCP connection in its hash table instead of walking it.
+    fn exact(&self, source: SocketAddr, target: SocketAddr) -> Option<Socket> {
+        let ends = (canonical(source), canonical(target));
+        // The table for AF_INET also has the IPv4 connections of dual-stack sockets.
+        let family = match ends {
+            (SocketAddr::V4(_), SocketAddr::V4(_)) => libc::AF_INET,
+            (SocketAddr::V6(_), SocketAddr::V6(_)) => libc::AF_INET6,
+            _ => return None,
+        };
+        // A socket bound to an interface, as all link-local ones, only matches with its index.
+        let scope = [source, target].iter().find_map(|addr| match addr {
+            SocketAddr::V6(addr) => Some(addr.scope_id()).filter(|scope| *scope != 0),
+            SocketAddr::V4(_) => None,
+        });
+        let id = socket_id(source.port(), Some(ends), scope.unwrap_or(0));
+        let mut socket = None;
+        self.request(family, libc::IPPROTO_TCP as u8, u32::MAX, 0, &id, |found| {
+            // Without such a connection the kernel answers with a listener on the source port.
+            if (found.source, found.target) == ends {
+                socket = found.owned(false);
+            }
+        })
+        .ok()?;
+        socket
+    }
+
+    fn request(
+        &self,
+        family: libc::c_int,
+        protocol: u8,
+        states: u32,
+        flags: u16,
+        id: &[u8; 48],
+        mut each: impl FnMut(Found),
+    ) -> io::Result<()> {
+        let seq = DIAG_SEQ.fetch_add(1, Ordering::Relaxed);
+        let kind = if family == libc::AF_UNSPEC {
+            TCPDIAG_GETSOCK
+        } else {
+            SOCK_DIAG_BY_FAMILY
+        };
+
+        // nlmsghdr (16 bytes) + inet_diag_req or inet_diag_req_v2 (56 bytes each) = 72 bytes.
         let mut req = [0u8; 72];
         req[0..4].copy_from_slice(&(72u32).to_ne_bytes());
-        req[4..6].copy_from_slice(&SOCK_DIAG_BY_FAMILY.to_ne_bytes());
-        req[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
+        req[4..6].copy_from_slice(&kind.to_ne_bytes());
+        req[6..8].copy_from_slice(&(NLM_F_REQUEST | flags).to_ne_bytes());
         req[8..12].copy_from_slice(&seq.to_ne_bytes());
-
-        // struct inet_diag_req_v2 at offset 16..72
-        req[16] = family;
-        req[17] = protocol;
-        req[18] = 0; // idiag_ext
-        req[19] = 0; // pad
-        req[20..24].copy_from_slice(&u32::MAX.to_ne_bytes()); // idiag_states
-        // struct inet_diag_sockid at offset 24..72
-        req[24..26].copy_from_slice(&sport.to_be_bytes()); // idiag_sport
-        // idiag_dport (26..28), idiag_src (28..44), idiag_dst (44..60), idiag_if (60..64) remain 0
-        req[64..72].fill(0xff); // INET_DIAG_NOCOOKIE
+        if kind == TCPDIAG_GETSOCK {
+            req[20..68].copy_from_slice(id);
+            req[68..72].copy_from_slice(&states.to_ne_bytes()); // idiag_states
+        } else {
+            req[16] = family as u8;
+            req[17] = protocol;
+            req[20..24].copy_from_slice(&states.to_ne_bytes()); // idiag_states
+            req[24..72].copy_from_slice(id);
+        }
 
         // SAFETY: sockaddr_nl targeting kernel (nl_pid = 0).
         let mut kernel: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
@@ -207,44 +328,13 @@ impl DiagClient {
                         }
                         return Err(io::Error::from_raw_os_error(-code));
                     }
-                    if msg_type == SOCK_DIAG_BY_FAMILY && len >= 16 + 72 {
-                        let msg = &rx[off + 16..off + 16 + 72];
-                        let idiag_family = msg[0];
-                        let idiag_state = msg[1];
-                        let idiag_sport = u16::from_be_bytes([msg[4], msg[5]]);
-                        if idiag_sport == sport
-                            && (udp
-                                || !matches!(
-                                    idiag_state,
-                                    TCP_LISTEN | TCP_TIME_WAIT | TCP_CLOSE
-                                ))
-                        {
-                            let uid = u32::from_ne_bytes(msg[64..68].try_into().unwrap());
-                            let inode = u32::from_ne_bytes(msg[68..72].try_into().unwrap()) as u64;
-                            let mark = attribute(&rx[off + 16 + 72..off + len], INET_DIAG_MARK);
-                            if inode != 0 {
-                                let addr = if idiag_family == libc::AF_INET as u8 {
-                                    Some(IpAddr::V4(Ipv4Addr::new(
-                                        msg[8], msg[9], msg[10], msg[11],
-                                    )))
-                                } else if idiag_family == libc::AF_INET6 as u8 {
-                                    let octets: [u8; 16] = msg[8..24].try_into().unwrap();
-                                    Some(IpAddr::V6(Ipv6Addr::from(octets)).to_canonical())
-                                } else {
-                                    None
-                                };
-                                if let Some(addr) = addr {
-                                    candidates.record(
-                                        addr,
-                                        Socket { inode, uid, mark },
-                                        target_ip,
-                                        udp,
-                                    );
-                                }
-                            }
+                    if msg_type == kind && len >= 16 + 72 {
+                        if let Some(found) = Found::parse(&rx[off + 16..off + len]) {
+                            each(found);
                         }
-                    } else if msg_type != NLMSG_NOOP {
-                        // Ignore unrelated nlmsg types.
+                        if flags & NLM_F_DUMP == 0 {
+                            return Ok(());
+                        }
                     }
                 }
                 off += (len + 3) & !3;
@@ -258,7 +348,12 @@ thread_local! {
     static THREAD_DIAG: std::cell::RefCell<Option<DiagClient>> = const { std::cell::RefCell::new(None) };
 }
 
-fn query_sock_diag(source: SocketAddr, protocol: u8, udp: bool) -> Option<Candidates> {
+fn query_sock_diag(
+    source: SocketAddr,
+    target: Option<SocketAddr>,
+    protocol: u8,
+    udp: bool,
+) -> Option<Candidates> {
     if DIAG_DENIED.load(Ordering::Relaxed) {
         return None;
     }
@@ -281,15 +376,25 @@ fn query_sock_diag(source: SocketAddr, protocol: u8, udp: bool) -> Option<Candid
         let mut candidates = Candidates::default();
         let res = {
             let client = slot.as_ref().unwrap();
-            let r4 = client.query_family(libc::AF_INET as u8, protocol, source, udp, &mut candidates);
-            let r6 = match client.query_family(
-                libc::AF_INET6 as u8,
-                protocol,
-                source,
-                udp,
-                &mut candidates,
-            ) {
-                Ok(()) => Ok(()),
+            if !udp
+                && let Some(target) = target
+                && let Some(socket) = client.exact(source, target)
+            {
+                candidates.exact = Some(socket);
+                return Some(candidates);
+            }
+            let mut dump = |family| client.dump(family, protocol, source, udp, &mut candidates);
+            // An IPv4 socket cannot have an IPv6 source, and one request covers all of TCP.
+            let single = if source.ip().to_canonical().is_ipv6() {
+                Some(libc::AF_INET6)
+            } else {
+                (!udp).then_some(libc::AF_UNSPEC)
+            };
+            if single.is_some_and(|family| dump(family).is_ok()) {
+                return Some(candidates);
+            }
+            let r4 = dump(libc::AF_INET);
+            let r6 = match dump(libc::AF_INET6) {
                 Err(err)
                     if matches!(
                         err.raw_os_error(),
@@ -298,7 +403,7 @@ fn query_sock_diag(source: SocketAddr, protocol: u8, udp: bool) -> Option<Candid
                 {
                     Ok(())
                 }
-                Err(err) => Err(err),
+                result => result,
             };
             r4.and(r6)
         };
@@ -318,9 +423,14 @@ fn query_sock_diag(source: SocketAddr, protocol: u8, udp: bool) -> Option<Candid
     })
 }
 
+/// `source` and `target` are the local and the remote address of the socket. The target only
+/// makes the search for TCP faster and more exact; a connection to a proxy has the proxy's
+/// address, not the destination that the client asked for.
+///
 /// Skip the per-PID scan when only UID rules are present.
 pub fn socket_owner(
     source: SocketAddr,
+    target: Option<SocketAddr>,
     network: &str,
     inspect_process: bool,
 ) -> Option<SocketOwner> {
@@ -343,7 +453,7 @@ pub fn socket_owner(
         return None;
     }
 
-    let matches = if let Some(diag_matches) = query_sock_diag(source, protocol, udp) {
+    let matches = if let Some(diag_matches) = query_sock_diag(source, target, protocol, udp) {
         diag_matches
     } else {
         #[cfg(target_os = "android")]
@@ -399,6 +509,15 @@ pub fn socket_owner(
         mark: Some(socket.mark).filter(|mark| *mark != 0),
     };
     if inspect_process {
+        // The package identifies an app, and its primary group has the number of its UID.
+        #[cfg(target_os = "android")]
+        if is_app_uid(info.uid)
+            && let Some(package) = android_package_for_uid(info.uid)
+        {
+            info.name = Some(package);
+            info.gid = Some(info.uid);
+            return Some(info);
+        }
         populate_process(socket.inode, socket.uid, &mut info);
         #[cfg(target_os = "android")]
         if info.name.is_none() {
@@ -518,8 +637,30 @@ fn inode_cache() -> &'static Mutex<HashMap<u64, CachedInodeOwner>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// A process that owned a socket. Never trusted: a hit needs the descriptor to have the inode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Recent {
+    /// Of the socket, like the one that the next lookup knows.
+    uid: u32,
+    pid: u32,
+    fd: u32,
+}
+
+const MAX_RECENT: usize = 8;
+/// Bounds the extra work for a miss when a recent process has thousands of descriptors.
+const MAX_RECENT_FDS: usize = 512;
+
+/// Latest first.
+static RECENT: Mutex<Vec<Recent>> = Mutex::new(Vec::new());
+
+fn remember(list: &mut Vec<Recent>, found: Recent) {
+    list.retain(|recent| (recent.uid, recent.pid) != (found.uid, found.pid));
+    list.truncate(MAX_RECENT - 1);
+    list.insert(0, found);
+}
+
 fn populate_process(inode: u64, expected_uid: u32, info: &mut SocketOwner) {
-    let target = PathBuf::from(format!("socket:[{inode}]"));
+    let target = format!("socket:[{inode}]");
 
     // Fast path: O(1) race-free verification via a single readlink on the cached `/proc/<pid>/fd/<n>`.
     let cached = {
@@ -527,7 +668,7 @@ fn populate_process(inode: u64, expected_uid: u32, info: &mut SocketOwner) {
         guard.get(&inode).cloned()
     };
     if let Some(entry) = cached {
-        if fs::read_link(&entry.fd_link_path).is_ok_and(|link| link == target) {
+        if links_to(&entry.fd_link_path, &target) {
             info.path = entry.path;
             info.name = entry.name;
             info.gid = entry.gid;
@@ -537,70 +678,141 @@ fn populate_process(inode: u64, expected_uid: u32, info: &mut SocketOwner) {
         guard.remove(&inode);
     }
 
+    let recent = RECENT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut searched = Vec::new();
+    for Recent { pid, fd, .. } in recent.into_iter().filter(|r| r.uid == expected_uid) {
+        match search_fds(pid, &target, fd, MAX_RECENT_FDS) {
+            Search::Found(fd) => {
+                let (pid, fd) = first_holder(pid, fd, |parent| {
+                    links_to(&fd_link(parent, fd), &target).then_some(fd)
+                });
+                if inspect_pid(pid, fd, inode, expected_uid, &target, info) {
+                    return;
+                }
+            }
+            Search::Missing => searched.push(pid),
+            Search::Unfinished => {}
+        }
+    }
+
     let Ok(entries) = fs::read_dir("/proc") else {
         return;
     };
+    let mut inspect = |pid| {
+        let Search::Found(fd) = search_fds(pid, &target, 0, usize::MAX) else {
+            return false;
+        };
+        let (pid, fd) = first_holder(pid, fd, |parent| {
+            match search_fds(parent, &target, fd, MAX_RECENT_FDS) {
+                Search::Found(fd) => Some(fd),
+                _ => None,
+            }
+        });
+        inspect_pid(pid, fd, inode, expected_uid, &target, info)
+    };
+    let mut pids: Vec<_> = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .filter(|pid| !searched.contains(pid))
+        .collect();
+    newest_first(&mut pids, last_pid().unwrap_or(u32::MAX));
     let mut fallback_pids = Vec::new();
-    for entry in entries.flatten() {
-        if !entry
-            .file_name()
-            .as_encoded_bytes()
-            .iter()
-            .all(u8::is_ascii_digit)
-        {
-            continue;
-        }
-        let pid = entry.path();
+    for pid in pids {
         // Prioritize processes matching the socket's kernel UID before inspecting other UIDs.
-        if entry.metadata().is_ok_and(|m| m.uid() != expected_uid) {
+        if fs::metadata(format!("/proc/{pid}")).is_ok_and(|m| m.uid() != expected_uid) {
             fallback_pids.push(pid);
-            continue;
-        }
-        if try_inspect_pid(&pid, inode, &target, info) {
+        } else if inspect(pid) {
             return;
         }
     }
     for pid in fallback_pids {
-        if try_inspect_pid(&pid, inode, &target, info) {
+        if inspect(pid) {
             return;
         }
     }
 }
 
-fn try_inspect_pid(pid: &Path, inode: u64, target: &Path, info: &mut SocketOwner) -> bool {
-    let Some(fd) = socket_fd(pid, target) else {
-        return false;
-    };
-    let path = fs::read_link(pid.join("exe")).ok().map(normalize_exe_path);
-    let name = process_name(pid, path.as_deref());
-    let gid = effective_gid(pid);
-    // The process may have exited or reused the descriptor during lookup.
-    if (path.is_some() || name.is_some()) && fs::read_link(&fd).is_ok_and(|link| link == target) {
-        let mut guard = inode_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= MAX_INODE_CACHE_ENTRIES {
-            guard.clear();
-        }
-        guard.insert(
-            inode,
-            CachedInodeOwner {
-                fd_link_path: fd,
-                path: path.clone(),
-                name: name.clone(),
-                gid,
-            },
-        );
-        info.path = path;
-        info.name = name;
-        info.gid = gid;
-        return true;
-    }
-    false
+/// PIDs count up and start again from the lowest, so those above `last` are the oldest. A process
+/// that no recent lookup found has often just started.
+fn newest_first(pids: &mut [u32], last: u32) {
+    pids.sort_unstable_by_key(|pid| (*pid > last, std::cmp::Reverse(*pid)));
 }
 
-fn effective_gid(pid: &Path) -> Option<u32> {
-    let status = fs::read_to_string(pid.join("status")).ok()?;
-    let line = status.lines().find_map(|line| line.strip_prefix("Gid:"))?;
-    line.split_ascii_whitespace().nth(1)?.parse().ok()
+/// The PID that the kernel gave out last.
+fn last_pid() -> Option<u32> {
+    let load = fs::read_to_string("/proc/loadavg").ok()?;
+    load.split_ascii_whitespace().last()?.parse().ok()
+}
+
+fn fd_link(pid: u32, fd: u32) -> PathBuf {
+    PathBuf::from(format!("/proc/{pid}/fd/{fd}"))
+}
+
+fn links_to(link: &Path, target: &str) -> bool {
+    fs::read_link(link).is_ok_and(|link| link.as_os_str() == target)
+}
+
+/// Processes share a socket after a fork. The owner is the oldest ancestor that still has it,
+/// for which `held` returns the descriptor.
+fn first_holder(mut pid: u32, mut fd: u32, held: impl Fn(u32) -> Option<u32>) -> (u32, u32) {
+    while let Some(parent) = status_field(&process_status(pid), "PPid:", 0)
+        && let Some(parent_fd) = held(parent)
+    {
+        (pid, fd) = (parent, parent_fd);
+    }
+    (pid, fd)
+}
+
+fn inspect_pid(
+    pid: u32,
+    fd: u32,
+    inode: u64,
+    expected_uid: u32,
+    target: &str,
+    info: &mut SocketOwner,
+) -> bool {
+    let dir = PathBuf::from(format!("/proc/{pid}"));
+    let path = fs::read_link(dir.join("exe")).ok().map(normalize_exe_path);
+    let name = process_name(&dir, path.as_deref());
+    // Effective group.
+    let gid = status_field(&process_status(pid), "Gid:", 1);
+    let fd_link_path = fd_link(pid, fd);
+    // The process may have exited or reused the descriptor during lookup.
+    if (path.is_none() && name.is_none()) || !links_to(&fd_link_path, target) {
+        return false;
+    }
+    // Only needed for the name.
+    #[cfg(target_os = "android")]
+    let path = None;
+    let mut guard = inode_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MAX_INODE_CACHE_ENTRIES {
+        guard.clear();
+    }
+    guard.insert(
+        inode,
+        CachedInodeOwner {
+            fd_link_path,
+            path: path.clone(),
+            name: name.clone(),
+            gid,
+        },
+    );
+    drop(guard);
+    let found = Recent { uid: expected_uid, pid, fd };
+    remember(&mut RECENT.lock().unwrap_or_else(|e| e.into_inner()), found);
+    info.path = path;
+    info.name = name;
+    info.gid = gid;
+    true
+}
+
+fn process_status(pid: u32) -> String {
+    fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default()
+}
+
+fn status_field(status: &str, key: &str, index: usize) -> Option<u32> {
+    let line = status.lines().find_map(|line| line.strip_prefix(key))?;
+    line.split_ascii_whitespace().nth(index)?.parse().ok()
 }
 
 fn normalize_exe_path(path: PathBuf) -> PathBuf {
@@ -671,12 +883,81 @@ fn application_name(first: &[u8]) -> Option<&str> {
     Some(name)
 }
 
-fn socket_fd(pid: &Path, target: &Path) -> Option<PathBuf> {
-    fs::read_dir(pid.join("fd"))
-        .ok()?
-        .flatten()
-        .map(|fd| fd.path())
-        .find(|fd| fs::read_link(fd).is_ok_and(|link| link == target))
+#[derive(Debug, PartialEq, Eq)]
+enum Search {
+    Found(u32),
+    Missing,
+    /// `limit` descriptors were read and there are more.
+    Unfinished,
+}
+
+/// Looks for the socket from a few descriptors below `near` upwards, then from 0. A new socket
+/// gets the lowest free descriptor, which mostly is close to the one before.
+fn search_fds(pid: u32, target: &str, near: u32, limit: usize) -> Search {
+    let start = near.saturating_sub(16);
+    let mut left = limit;
+    match search_fd_range(pid, target, start, u32::MAX, &mut left) {
+        Search::Missing if start > 0 => search_fd_range(pid, target, 0, start, &mut left),
+        result => result,
+    }
+}
+
+/// Reads the links relative to the open directory, which saves a path lookup for each of them.
+fn search_fd_range(pid: u32, target: &str, start: u32, end: u32, left: &mut usize) -> Search {
+    let Ok(dir) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(format!("/proc/{pid}/fd"))
+    else {
+        return Search::Missing;
+    };
+    let dir = dir.as_raw_fd();
+    if start > 0 {
+        // The entry of descriptor `n` is at position `n + 2`, after `.` and `..`.
+        // SAFETY: only moves the position of the open directory.
+        unsafe { libc::lseek64(dir, i64::from(start) + 2, libc::SEEK_SET) };
+    }
+    // Small, so that little is listed in vain when the socket is among the first.
+    let mut entries = [0u8; 1024];
+    let mut link = [0u8; 32];
+    loop {
+        // SAFETY: the kernel writes at most `entries.len()` bytes.
+        let read = unsafe {
+            libc::syscall(libc::SYS_getdents64, dir, entries.as_mut_ptr(), entries.len())
+        };
+        if read <= 0 {
+            return Search::Missing;
+        }
+        let mut rest = &entries[..read as usize];
+        // struct linux_dirent64: the length is at offset 16 and the name at 19.
+        while rest.len() > 19 {
+            let len = u16::from_ne_bytes([rest[16], rest[17]]) as usize;
+            let Some((entry, next)) = rest.split_at_checked(len) else {
+                break;
+            };
+            rest = next;
+            let Ok(name) = CStr::from_bytes_until_nul(entry.get(19..).unwrap_or_default()) else {
+                break;
+            };
+            let Some(fd) = name.to_str().ok().and_then(|name| name.parse::<u32>().ok()) else {
+                continue;
+            };
+            if fd >= end {
+                return Search::Missing;
+            }
+            if *left == 0 {
+                return Search::Unfinished;
+            }
+            *left -= 1;
+            // SAFETY: the name is terminated and the kernel writes at most `link.len()` bytes.
+            let len = unsafe {
+                libc::readlinkat(dir, name.as_ptr(), link.as_mut_ptr().cast(), link.len())
+            };
+            if usize::try_from(len).is_ok_and(|len| &link[..len] == target.as_bytes()) {
+                return Search::Found(fd);
+            }
+        }
+    }
 }
 
 const PACKAGES_LIST_PATH: &str = "/data/system/packages.list";
@@ -721,6 +1002,12 @@ fn parse_packages_list(contents: &str) -> HashMap<u32, String> {
         }
     }
     map
+}
+
+/// Lower UIDs belong to root, the shell and system services, which run many programs each.
+#[cfg(any(target_os = "android", test))]
+fn is_app_uid(uid: u32) -> bool {
+    uid % 100_000 >= 10_000
 }
 
 fn well_known_android_uid(uid: u32) -> Option<&'static str> {
@@ -779,6 +1066,23 @@ pub fn android_package_for_uid(uid: u32) -> Option<String> {
     lookup_in_packages_map(&cache.map, uid)
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct ProcessInfo {
+    pub path: Option<PathBuf>,
+    pub name: Option<String>,
+}
+
+/// The program that a process runs now. Fails for kernel threads.
+pub fn process_by_pid(pid: u32) -> io::Result<ProcessInfo> {
+    let dir = PathBuf::from(format!("/proc/{pid}"));
+    let path = normalize_exe_path(fs::read_link(dir.join("exe"))?);
+    let name = process_name(&dir, Some(&path));
+    Ok(ProcessInfo {
+        path: Some(path),
+        name,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -806,7 +1110,7 @@ mod tests {
         assert_eq!(process(source, "tcp").as_ref(), Some(&exe));
         // Second call hits the race-verified inode cache via a single readlink syscall.
         assert_eq!(process(source, "tcp").as_ref(), Some(&exe));
-        let uid_only = socket_owner(source, "tcp", false).unwrap();
+        let uid_only = socket_owner(source, None, "tcp", false).unwrap();
         assert!(uid_only.path.is_none() && uid_only.name.is_none());
         assert_eq!(uid_only.uid, MetadataExt::uid(&fs::metadata("/proc/self").unwrap()));
         let mapped = SocketAddr::new(Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(), source.port());
@@ -817,10 +1121,10 @@ mod tests {
         let udp = UdpSocket::bind("0.0.0.0:0").unwrap();
         let source = SocketAddr::from((Ipv4Addr::LOCALHOST, udp.local_addr().unwrap().port()));
         assert_eq!(process(source, "udp"), Some(exe.clone()));
-        let owner = socket_owner(source, "udp", true).unwrap();
+        let owner = socket_owner(source, None, "udp", true).unwrap();
         assert_eq!(owner.name.as_deref(), exe.file_name().unwrap().to_str());
         drop(udp);
-        assert!(socket_owner(source, "udp", true).is_none());
+        assert!(socket_owner(source, None, "udp", true).is_none());
     }
 
     #[test]
@@ -832,6 +1136,201 @@ mod tests {
             process(udp.local_addr().unwrap(), "udp"),
             std::env::current_exe().ok()
         );
+    }
+
+    fn exact(source: SocketAddr, target: SocketAddr) -> Option<Socket> {
+        DiagClient::open().unwrap().exact(source, target)
+    }
+
+    fn inode_of(socket: &impl AsRawFd) -> u64 {
+        fs::metadata(format!("/proc/self/fd/{}", socket.as_raw_fd())).unwrap().ino()
+    }
+
+    #[test]
+    fn exact_lookup_finds_only_the_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = listener.local_addr().unwrap();
+        let client = TcpStream::connect(server).unwrap();
+        let source = client.local_addr().unwrap();
+        let found = exact(source, server).unwrap();
+        assert_eq!(found.inode, inode_of(&client));
+        // The accepted socket has the ends the other way round.
+        let (accepted, _) = listener.accept().unwrap();
+        assert_eq!(exact(server, source).unwrap().inode, inode_of(&accepted));
+        let mapped = |addr: SocketAddr| match addr.ip() {
+            IpAddr::V4(ip) => SocketAddr::new(ip.to_ipv6_mapped().into(), addr.port()),
+            IpAddr::V6(_) => addr,
+        };
+        assert_eq!(exact(mapped(source), mapped(server)), Some(found));
+
+        // The kernel answers with the listener here.
+        let other = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+        assert_eq!(exact(server, other), None);
+        assert_eq!(exact(source, other), None);
+        assert_eq!(exact(source, SocketAddr::from((Ipv6Addr::LOCALHOST, server.port()))), None);
+
+        // A wrong or no target still finds the owner.
+        let exe = std::env::current_exe().ok();
+        for target in [Some(server), Some(other), None] {
+            assert_eq!(socket_owner(source, target, "tcp", true).unwrap().path, exe);
+        }
+        let idle = TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(socket_owner(idle.local_addr().unwrap(), Some(other), "tcp", true).is_none());
+
+        // TIME_WAIT: closed first by the client.
+        drop(client);
+        drop(accepted);
+        assert_eq!(exact(source, server), None);
+        assert!(socket_owner(source, Some(server), "tcp", true).is_none());
+    }
+
+    #[test]
+    fn exact_lookup_of_ipv6_and_dual_stack_sockets() {
+        let Ok(listener) = TcpListener::bind("[::1]:0") else {
+            return;
+        };
+        let server = listener.local_addr().unwrap();
+        let client = TcpStream::connect(server).unwrap();
+        let source = client.local_addr().unwrap();
+        assert_eq!(exact(source, server).unwrap().inode, inode_of(&client));
+        assert_eq!(exact(server, SocketAddr::from((Ipv6Addr::LOCALHOST, 9))), None);
+
+        // An AF_INET6 socket connected to an IPv4 address.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = listener.local_addr().unwrap();
+        let mapped = SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), server.port()));
+        let client = TcpStream::connect(mapped).unwrap();
+        let source = client.local_addr().unwrap();
+        assert!(source.is_ipv6());
+        for source in [source, canonical(source)] {
+            assert_eq!(exact(source, server).unwrap().inode, inode_of(&client));
+            // Also by the search for the port only.
+            let owner = socket_owner(source, None, "tcp", true).unwrap();
+            assert_eq!(owner.path, std::env::current_exe().ok());
+        }
+    }
+
+    #[test]
+    fn both_connections_that_share_a_source_port_have_an_owner() {
+        let listeners = [0, 0].map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+        let servers = listeners.each_ref().map(|l| l.local_addr().unwrap());
+        // SAFETY: plain socket calls on descriptors that are open and valid storage.
+        let connect = |source: SocketAddr, target: SocketAddr| unsafe {
+            let addr = |addr: SocketAddr| libc::sockaddr_in {
+                sin_family: libc::AF_INET as _,
+                sin_port: addr.port().to_be(),
+                sin_addr: libc::in_addr { s_addr: Ipv4Addr::LOCALHOST.to_bits().to_be() },
+                sin_zero: [0; 8],
+            };
+            let raw = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            let fd = OwnedFd::from_raw_fd(raw);
+            let len = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            let one = 1i32;
+            let reuse = libc::SO_REUSEADDR;
+            libc::setsockopt(raw, libc::SOL_SOCKET, reuse, (&raw const one).cast(), 4);
+            assert_eq!(libc::bind(raw, (&addr(source) as *const libc::sockaddr_in).cast(), len), 0);
+            assert_eq!(libc::connect(raw, (&addr(target) as *const libc::sockaddr_in).cast(), len), 0);
+            TcpStream::from(fd)
+        };
+        let first = connect(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), servers[0]);
+        let source = first.local_addr().unwrap();
+        let second = connect(source, servers[1]);
+        assert_eq!(exact(source, servers[0]).unwrap().inode, inode_of(&first));
+        assert_eq!(exact(source, servers[1]).unwrap().inode, inode_of(&second));
+        // Ambiguous by the port alone.
+        assert!(socket_owner(source, None, "tcp", false).is_none());
+    }
+
+    #[test]
+    fn search_of_descriptors_starts_near_the_last_one_and_covers_all() {
+        let sockets: Vec<_> = (0..60).map(|_| UdpSocket::bind("127.0.0.1:0").unwrap()).collect();
+        let me = std::process::id();
+        for socket in [&sockets[0], &sockets[30], &sockets[59]] {
+            let target = format!("socket:[{}]", inode_of(socket));
+            let fd = socket.as_raw_fd() as u32;
+            for near in [0, fd - 1, fd, fd + 1, fd + 40, 100_000, u32::MAX] {
+                assert_eq!(search_fds(me, &target, near, usize::MAX), Search::Found(fd));
+            }
+            assert_eq!(search_fds(me, &target, fd, 40), Search::Found(fd));
+        }
+        assert_eq!(search_fds(me, "socket:[0]", 9, usize::MAX), Search::Missing);
+        assert_eq!(search_fds(me, "socket:[0]", 9, 40), Search::Unfinished);
+    }
+
+    #[test]
+    fn recent_processes_are_bounded_and_latest_first() {
+        let recent = |uid, pid, fd| Recent { uid, pid, fd };
+        let mut list = Vec::new();
+        for pid in 0..20 {
+            remember(&mut list, recent(1, pid, 3));
+        }
+        assert_eq!(list.len(), MAX_RECENT);
+        remember(&mut list, recent(1, 15, 9));
+        assert_eq!(list[..2], [recent(1, 15, 9), recent(1, 19, 3)]);
+        assert_eq!(list.len(), MAX_RECENT);
+        assert_eq!(list.iter().filter(|r| r.pid == 15).count(), 1);
+    }
+
+    #[test]
+    fn full_search_starts_with_the_newest_process() {
+        let mut pids = [1, 20, 300, 4000, 50_000];
+        newest_first(&mut pids, 310);
+        assert_eq!(pids, [300, 20, 1, 50_000, 4000]);
+        newest_first(&mut pids, u32::MAX);
+        assert_eq!(pids, [50_000, 4000, 300, 20, 1]);
+        assert!(last_pid().is_some());
+    }
+
+    #[test]
+    fn stale_recent_processes_do_not_change_the_owner() {
+        // SAFETY: getuid has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        // `sleep` stands for a process that got the PID of an earlier client; the other has exited.
+        let spawn = || std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let (mut reused, mut exited) = (spawn(), spawn());
+        exited.kill().unwrap();
+        exited.wait().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = listener.local_addr().unwrap();
+        for _ in 0..3 {
+            let client = TcpStream::connect(server).unwrap();
+            for pid in [exited.id(), reused.id()] {
+                let fd = client.as_raw_fd() as u32;
+                remember(&mut RECENT.lock().unwrap(), Recent { uid, pid, fd });
+            }
+            let source = client.local_addr().unwrap();
+            let owner = socket_owner(source, Some(server), "tcp", true).unwrap();
+            assert_eq!(owner.path, std::env::current_exe().ok());
+        }
+        reused.kill().unwrap();
+        reused.wait().unwrap();
+    }
+
+    #[test]
+    fn a_socket_shared_after_a_fork_belongs_to_the_parent() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let fd = socket.as_raw_fd();
+        // A child gets the socket only without the close-on-exec flag.
+        // SAFETY: only changes the flag of an open descriptor.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
+        let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        // SAFETY: as above.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        let target = format!("socket:[{}]", inode_of(&socket));
+        let found = search_fds(child.id(), &target, 0, usize::MAX);
+        let source = socket.local_addr().unwrap();
+        // Found by the full search, the cache of inodes, and as a recent process.
+        let mut owners = vec![process(source, "udp"), process(source, "udp")];
+        inode_cache().lock().unwrap().clear();
+        // SAFETY: getuid has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        let recent = Recent { uid, pid: child.id(), fd: fd as u32 };
+        remember(&mut RECENT.lock().unwrap(), recent);
+        owners.push(process(source, "udp"));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(found, Search::Found(fd as u32));
+        assert_eq!(owners, vec![std::env::current_exe().ok(); 3]);
     }
 
     fn row(ip: Ipv4Addr, state: &str, inode: u64) -> String {
@@ -918,5 +1417,10 @@ com.example.broken not_a_uid 0 /data/user/0/broken
             Some("com.android.shell")
         );
         assert_eq!(lookup_in_packages_map(&map, 99999), None);
+        // An isolated process has no package, so the search of /proc has to name it.
+        assert_eq!(lookup_in_packages_map(&map, 1_099_001), None);
+
+        assert!([10_000, 10_475, 99_001, 1_010_475].into_iter().all(is_app_uid));
+        assert!(![0, 1000, 2000, 9999, 1_001_000].into_iter().any(is_app_uid));
     }
 }

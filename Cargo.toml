@@ -50,6 +50,7 @@ libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 calibox-tcp-cc = { path = "crates/tcp-cc" }
+calibox-sock-owner = { path = "crates/sock-owner" }
 
 [dev-dependencies]
 aes = "0.8"
