@@ -22,7 +22,7 @@ fn main() -> Result<()> {
                 tracing_subscriber::fmt::layer()
                     .with_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())),
             )
-            .with(calibox_webapi::monitor::LogLayer::default())
+            .with(calibox_webapi::monitor::log_layer())
             .init();
     } else {
         tracing_subscriber::registry()
@@ -35,7 +35,7 @@ fn main() -> Result<()> {
                     }),
                 ),
             )
-            .with(calibox_webapi::monitor::LogLayer::default())
+            .with(calibox_webapi::monitor::log_layer())
             .init();
     }
     if calibox::maybe_handle_env_commands()? {
