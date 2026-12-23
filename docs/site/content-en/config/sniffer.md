@@ -93,6 +93,6 @@ Overrides the top-level setting for this protocol. Optional.
 | `quic` | `[443, 8443]` | 4 datagrams | SNI from the decrypted `CRYPTO` frames of a QUIC v1/v2 Initial |
 
 - [`PROTOCOL`](/docs/config/route/#protocol-detection) rules in `route` check every port, not only the ports above. They also recognize `dtls`, `ssh`, `dns` and `stun`, which carry no domain.
-- If the server speaks first and the port is sniffed, or there is a `PROTOCOL` rule, the connection waits up to `timeout`.
+- If the server speaks first and the port is sniffed, or the connection reaches a `PROTOCOL` or `LUA` rule, it waits up to `timeout`, but only once. [`perf.sniff`](/docs/config/perf/#perf-sniff) controls when the protocol is detected.
 
 Each connection goes through DNS hijack, Fake-IP restore, the `skip-*` filters, sniffing and `route`, in this order.

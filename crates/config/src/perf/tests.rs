@@ -727,7 +727,7 @@ fn every_field_defaults_to_profile() {
     let defaults = serde_json::to_value(PerfConfig::default()).unwrap();
     let mut yaml = String::from("perf:\n  profile: server\n");
     for (field, value) in defaults.as_object().unwrap() {
-        if field != "profile" && field != "route" {
+        if !["profile", "route", "sniff"].contains(&field.as_str()) {
             assert_eq!(value, "profile", "{field}");
             yaml += &format!("  {field}: profile\n");
         }
@@ -757,4 +757,25 @@ fn fields_take_profile_or_a_value() {
         let error = format!("{:#}", perf(fields).unwrap_err());
         assert!(error.contains(expected), "{fields}: {error}");
     }
+}
+
+#[test]
+fn the_protocol_is_detected_on_demand_by_default() {
+    let mode = |yaml: &str| {
+        parse_with_perf(yaml).map(|c| c.perf.resolve().sniff.find_server_first_protocol)
+    };
+    for profile in ["low-mem", "client", "server", "dynamic"] {
+        let yaml = format!("perf: {{ profile: {profile} }}");
+        assert_eq!(mode(&yaml).unwrap(), FindMode::OnDemand, "{profile}");
+    }
+    for (value, expected) in [
+        ("always", FindMode::Always),
+        ("on-demand", FindMode::OnDemand),
+        ("off", FindMode::Off),
+    ] {
+        let yaml = format!("perf: {{ sniff: {{ find-server-first-protocol: {value} }} }}");
+        assert_eq!(mode(&yaml).unwrap(), expected);
+    }
+    assert!(mode("perf: { sniff: { find-server-first-protocol: true } }").is_err());
+    assert!(mode("perf: { sniff: { find-protocol: off } }").is_err());
 }

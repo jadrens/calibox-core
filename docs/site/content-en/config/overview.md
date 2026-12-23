@@ -115,6 +115,8 @@ The example mirrors `examples/linux.yaml`. It includes all 15 top-level blocks a
 #     find-uid: on-demand                       # UID
 #     find-gid: on-demand                       # GID
 #     find-geoasn: on-demand                    # ASN database (off: rules with IP-ASN are ignored)
+#   sniff:                                      # When to detect the protocol of a connection (all protocols of PROTOCOL rules, needs sniffer.enable)
+#     find-server-first-protocol: on-demand     # on-demand (default, when a connection reaches a PROTOCOL or LUA rule; may wait if the server speaks first) | always | off
 #   ip-matcher: profile                         # IP rule matcher: binary-search | dir24-8
 #   domain-matcher: profile                     # Domain rule matcher: compact | fast
 #   checksum: profile                           # Checksum implementation: auto (detect CPU) | scalar | simd

@@ -117,6 +117,8 @@ calibox-core -d /etc/calibox -c config.yaml  # 指定工作目录
 #     find-uid: on-demand                       # UID
 #     find-gid: on-demand                       # GID
 #     find-geoasn: on-demand                    # ASN 数据库（off 时忽略含 IP-ASN 的规则）
+#   sniff:                                      # 何时识别连接的协议（PROTOCOL 规则支持的所有协议，需 sniffer.enable）
+#     find-server-first-protocol: on-demand     # on-demand（默认，连接匹配到 PROTOCOL 或 LUA 规则时，服务端先发送数据时可能需要等待）| always | off
 #   ip-matcher: profile                         # IP 规则匹配器：binary-search | dir24-8
 #   domain-matcher: profile                     # 域名规则匹配器：compact | fast
 #   checksum: profile                           # 校验和实现：auto（检测 CPU）| scalar | simd

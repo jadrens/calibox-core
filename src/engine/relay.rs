@@ -1,4 +1,4 @@
-use super::{Dispatcher, Engine, PreSniff};
+use super::{Detection, Dispatcher, Engine, PreSniff, remote_detection};
 use crate::accounting::Account;
 use anyhow::{Result, ensure};
 use calibox_dns::Resolver;
@@ -50,13 +50,24 @@ async fn relay_inspected_tcp(
 ) -> Result<()> {
     use tokio::io::AsyncWriteExt;
 
-    let (mut prefix, sniffed) = if dispatcher.routing.load().sniffing
-        && let Some(plan) = dispatcher.tcp_plan(&flow, &pre) {
-        crate::sniff::sniff_tcp_prefix(&mut client, &dispatcher.sniffer, &plan).await?
-    } else {
-        (Vec::new(), None)
-    };
-    let decision = dispatcher.dispatch(&mut flow, pre, "tcp", sniffed).await?;
+    let (mut prefix, mut sniffed, mut on_demand) = (Vec::new(), None, None);
+    if dispatcher.routing.load().sniffing {
+        if let Some(plan) = dispatcher.tcp_plan(&flow, &pre) {
+            (prefix, sniffed) =
+                crate::sniff::sniff_tcp_prefix(&mut client, &dispatcher.sniffer, &plan).await?;
+        } else {
+            on_demand = dispatcher.tcp_detection(&flow, &pre);
+        }
+    }
+    let detection = on_demand.map(|plan| -> Detection<'_> {
+        let (client, prefix, sniffer) = (&mut client, &mut prefix, &dispatcher.sniffer);
+        Box::pin(async move {
+            let found;
+            (*prefix, found) = crate::sniff::sniff_tcp_prefix(client, sniffer, &plan).await?;
+            Ok(found.map(|found| found.protocol))
+        })
+    });
+    let decision = dispatcher.dispatch(&mut flow, pre, "tcp", sniffed, detection).await?;
     let chains = decision.chains.clone();
     let decision_sniff_host = decision.sniff_host.clone();
     let user_name = decision.user_name.clone();
@@ -263,8 +274,28 @@ impl Handler for Engine {
                 close,
             ));
         }
+        if self.routing.load().sniffing
+            && let Some(plan) = dispatcher.tcp_detection(&flow, &pre)
+        {
+            let sniffer = dispatcher.sniffer.clone();
+            let connect_close = close.clone();
+            let (detection, asked) = remote_detection();
+            let mut connect: crate::sniff::ConnectFut = Box::pin(async move {
+                dispatcher
+                    .connect_tcp(flow, pre, account, connect_close, None, Some(detection))
+                    .await
+            });
+            let stream = tokio::select! {
+                stream = &mut connect => stream?,
+                // The data only comes once the caller has the stream.
+                Ok(answer) = asked => Box::new(crate::sniff::SniffingTcpStream::detecting(
+                    sniffer, plan, connect, answer,
+                )),
+            };
+            return Ok((stream, close));
+        }
         let stream = dispatcher
-            .connect_tcp(flow, pre, account, close.clone(), None)
+            .connect_tcp(flow, pre, account, close.clone(), None, None)
             .await?;
         Ok((stream, close))
     }
@@ -329,6 +360,7 @@ impl Handler for Engine {
         let mut reply_sent = false;
         let mut prefix = Vec::new();
         let mut sniffed = None;
+        let mut on_demand = None;
         for stage in pipe.tcp_pre_dispatch {
             match stage {
                 TcpPreStage::Sniff => {
@@ -342,11 +374,26 @@ impl Handler for Engine {
                                 .await?;
                         prefix = buf;
                         sniffed = res;
+                    } else {
+                        on_demand = dispatcher.tcp_detection(&flow, &pre);
                     }
                 }
             }
         }
-        let decision = match dispatcher.dispatch(&mut flow, pre, "tcp", sniffed).await {
+        let detection = on_demand.map(|plan| -> Detection<'_> {
+            let (client, prefix, reply_sent) = (&mut client, &mut prefix, &mut reply_sent);
+            Box::pin(async move {
+                if !reply.ok.is_empty() {
+                    client.write_all(reply.ok).await?;
+                    *reply_sent = true;
+                }
+                let found;
+                (*prefix, found) =
+                    crate::sniff::sniff_tcp_prefix(client, &self.sniffer, &plan).await?;
+                Ok(found.map(|found| found.protocol))
+            })
+        });
+        let decision = match dispatcher.dispatch(&mut flow, pre, "tcp", sniffed, detection).await {
             Ok(decision) => decision,
             Err(error) => {
                 if !reply_sent && !reply.err.is_empty() {
