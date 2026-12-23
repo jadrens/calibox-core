@@ -1,7 +1,10 @@
 use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use anyhow::{Result, ensure};
@@ -948,4 +951,162 @@ async fn update_addresses_uses_update_ns_independently() -> Result<()> {
     proxy_srv.abort();
     update_srv.abort();
     Ok(())
+}
+
+/// A UDP server that waits, then answers every query with these records.
+async fn answering(delay_ms: u64, records: Vec<RData>) -> Result<(String, Arc<AtomicUsize>)> {
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+    let addr = socket.local_addr()?.to_string();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = hits.clone();
+    tokio::spawn(async move {
+        let mut buf = [0; 4096];
+        while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
+            seen.fetch_add(1, Ordering::SeqCst);
+            let req = Message::from_vec(&buf[..n]).unwrap();
+            let query = req.queries()[0].clone();
+            let mut resp = Message::new();
+            resp.set_id(req.id()).set_message_type(MessageType::Response);
+            for data in &records {
+                resp.add_answer(Record::from_rdata(query.name().clone(), 60, data.clone()));
+            }
+            resp.add_query(query);
+            let (socket, wire) = (socket.clone(), resp.to_vec().unwrap());
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                let _ = socket.send_to(&wire, peer).await;
+            });
+        }
+    });
+    Ok((addr, hits))
+}
+
+fn a(ip: &str) -> RData {
+    RData::A(A(ip.parse().unwrap()))
+}
+
+/// Stands in for the route rules of the engine: `<name> <start of the address>`.
+fn stub_filter(
+    _: calibox_dns::RuleScope,
+    rules: &[String],
+) -> Result<calibox_dns::RuleMatcher> {
+    let rules = rules.to_vec();
+    Ok(Arc::new(move |host, ip| {
+        rules.iter().any(|rule| {
+            rule.split_once(' ')
+                .is_some_and(|(name, start)| {
+                    name == host && ip.is_some_and(|ip| ip.to_string().starts_with(start))
+                })
+        })
+    }))
+}
+
+async fn lookup(config: serde_json::Value) -> Result<String> {
+    let mut config = config;
+    config["enable-ipv6"] = json!(false);
+    let resolver = Resolver::new_with_perf(
+        serde_json::from_value(config)?,
+        "",
+        None,
+        calibox_dns::DnsPerf::default(),
+        &stub_filter,
+    )?;
+    let addrs = resolver.direct_addresses("app.example.test", 443).await?;
+    Ok(addrs.iter().map(|a| a.ip().to_string()).collect::<Vec<_>>().join(","))
+}
+
+#[tokio::test]
+async fn fallback_asks_in_order_and_race_asks_all() -> Result<()> {
+    let count = |hits: &AtomicUsize| hits.swap(0, Ordering::SeqCst);
+    let (first, first_hits) = answering(50, vec![a("192.0.2.1")]).await?;
+    let (second, second_hits) = answering(0, vec![a("192.0.2.2")]).await?;
+    let ns = json!([first, second]);
+
+    assert_eq!(lookup(json!({ "ns": ns })).await?, "192.0.2.2");
+    assert_eq!((count(&first_hits), count(&second_hits)), (1, 1));
+
+    let config = json!({ "ns": ns, "ns-concurrency-policy": "fallback" });
+    assert_eq!(lookup(config).await?, "192.0.2.1");
+    assert_eq!((count(&first_hits), count(&second_hits)), (1, 0));
+
+    // The first server is slower than the timeout.
+    let (slow, _) = answering(3000, vec![a("192.0.2.3")]).await?;
+    let started = std::time::Instant::now();
+    let config = json!({ "ns": [slow, second], "ns-concurrency-policy": "fallback",
+        "ns-fallback-timeout": 200 });
+    assert_eq!(lookup(config).await?, "192.0.2.2");
+    let elapsed = started.elapsed().as_millis();
+    assert!((200..1500).contains(&elapsed), "{elapsed}");
+
+    // The timeout does not cut off the only or the last server.
+    let (late, _) = answering(400, vec![a("192.0.2.4")]).await?;
+    let config = json!({ "ns": [late], "ns-concurrency-policy": "fallback",
+        "ns-fallback-timeout": 100 });
+    assert_eq!(lookup(config).await?, "192.0.2.4");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_dead_base_server_does_not_use_up_the_fallback_timeout() -> Result<()> {
+    let (dead, _) = answering(60_000, vec![]).await?;
+    let (base, _) = answering(0, vec![a("127.0.0.1")]).await?;
+    let (first, _) = answering(0, vec![a("192.0.2.1")]).await?;
+    let (second, _) = answering(0, vec![a("192.0.2.2")]).await?;
+    let port = first.rsplit(':').next().unwrap();
+    let config = json!({ "ns": [format!("udp://dns.example.test:{port}"), second],
+        "base-ns": [dead, base], "ns-concurrency-policy": "fallback", "ns-fallback-timeout": 200 });
+    assert_eq!(lookup(config).await?, "192.0.2.1");
+    Ok(())
+}
+
+#[tokio::test]
+async fn dns_filter_rejects_answers() -> Result<()> {
+    let filter = "app.example.test. 203.";
+    for bad in [vec![a("203.0.113.7")], vec![a("192.0.2.9"), a("203.0.113.7")]] {
+        let (bad, _) = answering(0, bad).await?;
+        let (good, _) = answering(100, vec![a("192.0.2.1")]).await?;
+        for policy in ["race", "fallback"] {
+            let config = json!({ "ns": [bad, good], "ns-concurrency-policy": policy,
+                "dns-filter": [filter] });
+            assert_eq!(lookup(config).await?, "192.0.2.1", "{policy}");
+        }
+        assert!(lookup(json!({ "ns": [bad], "dns-filter": [filter] })).await.is_err());
+        let other = "other.example.test. 203.";
+        assert!(lookup(json!({ "ns": [bad], "dns-filter": [other] })).await.is_ok());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dns_filter_covers_the_system_resolver() -> Result<()> {
+    for ns in [json!([]), json!(["local"])] {
+        let r = Resolver::new_with_perf(
+            serde_json::from_value(json!({ "enable": false, "enable-ipv6": false, "ns": ns,
+                "dns-filter": ["localhost 127.", "localhost. 127."] }))?,
+            "",
+            None,
+            calibox_dns::DnsPerf::default(),
+            &stub_filter,
+        )?;
+        assert!(r.direct_addresses("localhost", 80).await.is_err());
+        let raw = r.exchange(make_wire_query("localhost.", RecordType::A, 7)?).await?;
+        let resp = Message::from_vec(&raw)?;
+        assert_eq!(resp.response_code(), ResponseCode::ServFail);
+        assert!(resp.answers().is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn policy_is_validated() {
+    for bad in [
+        json!({ "ns-concurrency-policy": "parallel" }),
+        json!({ "ns-fallback-timeout": 0 }),
+        json!({ "ns-fallback-timeout": 5001 }),
+    ] {
+        let built = serde_json::from_value(bad.clone())
+            .map_err(anyhow::Error::from)
+            .and_then(|config| Resolver::new(config, "").map(|_| ()));
+        assert!(built.is_err(), "{bad}");
+    }
 }

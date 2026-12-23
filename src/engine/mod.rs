@@ -157,6 +157,16 @@ pub(crate) struct Dispatcher {
     icmp_mux_idle: Duration,
 }
 
+/// Compiles the rules of `dns.fake-ip-filter` and `dns.dns-filter`.
+fn dns_rules(
+    data_dir: &std::path::Path,
+) -> impl Fn(calibox_dns::RuleScope, &[String]) -> Result<calibox_dns::RuleMatcher> + '_ {
+    move |scope, rules| {
+        let domain_only = scope == calibox_dns::RuleScope::Domain;
+        calibox_route::dns_matcher(rules, data_dir, domain_only)
+    }
+}
+
 pub struct Engine {
     pub runtime: Option<Arc<crate::Runtime>>,
     accounts: HashMap<String, Arc<Account>>,
@@ -738,6 +748,7 @@ impl Engine {
             self.route_perf,
             &self.groups,
         )?;
+        self.dns.reload_filters(&dns_rules(&self.data_dir))?;
         if let Some(qos) = &self.qos {
             qos.set_sharing(router.has_qos_weight());
         }

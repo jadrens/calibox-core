@@ -71,6 +71,10 @@ impl RuleSet {
         })
     }
 
+    pub(super) fn has_addresses(&self) -> bool {
+        !self.addresses.is_empty() || !self.no_resolve_addresses.is_empty()
+    }
+
     pub(super) fn classical(&self) -> &[Predicate] {
         &self.classical
     }
