@@ -343,6 +343,19 @@ inbounds:                                       # 入站监听器列表（至少
   #     disable-gso: false                      # 是否禁用 UDP GSO 批量发包卸载（默认 false）
   #     disable-chrome-parrot: true             # Chrome QUIC 指纹模拟开关（仅客户端支持开启，服务端须保持 true 或省略）
 
+  # - name: local-wg                            # [可选] WireGuard 入站（用户态运行，不创建网卡）
+  #   type: wireguard                           # 入站协议类型：wireguard
+  #   listen: '0.0.0.0:51820'                   # 监听地址（UDP）
+  #   private-key: '<服务端私钥>'               # 服务端私钥（wg genkey）
+  #   mtu: 1420                                 # 隧道 MTU（1280..=9000，默认 1420）
+  #   forward-icmp: blackhole                   # ping 处理方式：blackhole（默认）| local | proxy | direct | <网卡名>
+  #   enable-endpoint-independent-nat: false    # 是否启用 Fullcone NAT（默认 false）
+  #   peers:                                    # 客户端列表（至少一项）
+  #     - public-key: '<客户端公钥>'            # 客户端公钥
+  #       allowed-ips: [10.0.0.2/32]            # 客户端的隧道地址，其他源地址会被丢弃
+  #       preshared-key: '<Base64 密钥>'        # [可选] 预共享密钥（wg genpsk）
+  #       persistent-keepalive: 0               # 保活间隔（秒，默认 0，不发送）
+
   # - name: local-vless                         # [可选] VLESS 入站（支持 DirTLS REALITY、标准 REALITY、TLS、WS、WSS、TCP、ADTP）
   #   type: vless                               # 入站协议类型：vless
   #   listen: '127.0.0.1:17894'                 # 监听地址与端口（adtp-udp 为 UDP，adtp-ftcp-mimic / adtp-ftcp-tun 为 Fake-TCP，其余为 TCP） [端口 < 1024 需 root / CAP_NET_BIND_SERVICE]
@@ -711,6 +724,20 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #     disable-path-mtu-discovery: false       # 是否禁用 PMTU 探测（默认 false）
   #     disable-gso: false                      # 是否禁用 UDP GSO（默认 false）
   #     disable-chrome-parrot: false            # 是否禁用 Chrome QUIC 握手参数模拟（客户端默认 false 即开启模拟）
+
+  # - name: upstream-wg                         # [可选] WireGuard 出站（用户态运行，不创建网卡）
+  #   type: wireguard                           # 出站类型：wireguard
+  #   server: wg.example.org                    # 上游服务器域名或 IP
+  #   port: 51820                               # 上游服务器端口
+  #   private-key: '<客户端私钥>'               # 客户端私钥（wg genkey）
+  #   public-key: '<服务端公钥>'                # 服务端公钥
+  #   preshared-key: '<Base64 密钥>'            # [可选] 预共享密钥（wg genpsk）
+  #   addresses: [10.0.0.2/32]                  # 隧道地址（IPv4 和 IPv6 各最多一个）
+  #   dns: ['tls://1.1.1.1']                    # 通过隧道查询的 DNS，语法同 dns.ns（可选，省略时由 dns.proxy-ns 解析域名）
+  #   mtu: 1420                                 # 隧道 MTU（1280..=9000，默认 1420）
+  #   persistent-keepalive: 0                   # 保活间隔（秒，默认 0，不发送）
+  #   reserved: [0, 0, 0]                       # 报文保留字节（默认全 0，仅在服务商要求时填写）
+  #   enable-udp: true                          # 是否允许 UDP（默认 true）
 
   # - name: upstream-vless                      # [可选] VLESS 出站
   #   type: vless                               # 出站类型：vless

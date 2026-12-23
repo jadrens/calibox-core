@@ -45,7 +45,7 @@ flowchart LR
 | | |
 | --- | --- |
 | **接管流量** | HTTP、HTTPS、SOCKS5、Mixed、TPROXY、[TUN](https://jadrens.github.io/calibox-core/docs/config/tun/) |
-| **代理协议**（入站和出站） | [Shadowsocks / SS2022](https://jadrens.github.io/calibox-core/docs/protocols/shadowsocks/)、[Hysteria 2](https://jadrens.github.io/calibox-core/docs/protocols/hysteria2/)、[VLESS](https://jadrens.github.io/calibox-core/docs/protocols/dirtls/) |
+| **代理协议**（入站和出站） | [Shadowsocks / SS2022](https://jadrens.github.io/calibox-core/docs/protocols/shadowsocks/)、[Hysteria 2](https://jadrens.github.io/calibox-core/docs/protocols/hysteria2/)、[VLESS](https://jadrens.github.io/calibox-core/docs/protocols/dirtls/)、[WireGuard](https://jadrens.github.io/calibox-core/docs/config/outbounds/wireguard/) |
 | **VLESS 传输** | DirTLS、REALITY + Vision（兼容 Xray）、TLS、WebSocket、XHTTP、ADTP |
 | **[路由](https://jadrens.github.io/calibox-core/docs/config/route/)** | 域名、IP、GeoIP / GeoSite、端口、进程、用户等规则，可用 `AND` / `OR` / `NOT` 组合，也可以写 Lua 脚本 |
 | **[DNS](https://jadrens.github.io/calibox-core/docs/config/dns/)** | Fake-IP，上游支持 DoH、DoT、DoQ |

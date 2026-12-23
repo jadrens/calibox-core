@@ -343,6 +343,41 @@ route: [ 'MATCH,v' ]
     }
 
     #[tokio::test]
+    async fn wireguard_needs_a_dialer_with_udp() -> Result<()> {
+        let build = |kind: &str| {
+            let yaml = format!(
+                r#"
+inbounds:
+  - {{name: app, type: socks5, listen: '127.0.0.1:1080'}}
+outbounds:
+  - {{name: hop, type: {kind}, server: 127.0.0.1, port: 1234}}
+  - name: wg
+    type: wireguard
+    server: 127.0.0.1
+    port: 51820
+    private-key: '{}'
+    public-key: '{}'
+    addresses: [10.0.0.2/32]
+    dialer-proxy: hop
+route: ['MATCH,wg']
+"#,
+                format!("{}=", "A".repeat(43)),
+                format!("{}=", "B".repeat(42) + "A"),
+            );
+            let cfg = Config::parse(std::path::Path::new("test.yaml"), &yaml)?;
+            let groups = Groups::new(
+                cfg.outbounds.iter().map(|n| n.name.clone()),
+                selectors(&cfg)?,
+            )?;
+            Dialers::new(&cfg, &groups, None, None)
+        };
+        assert!(build("socks5").is_ok());
+        let error = build("http").err().expect("HTTP has no UDP").to_string();
+        assert!(error.contains("wg requires UDP from dialer hop"), "{error}");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn custom_direct_outbound_as_dialer_proxy_preserves_and_applies_options() -> Result<()> {
         use tokio::net::{TcpListener, UdpSocket};
 

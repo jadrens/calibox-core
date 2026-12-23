@@ -28,3 +28,4 @@ A list of inbound listeners. Required. Must not be empty. Unknown fields are rej
 | `ss` / `ss2022` | [Shadowsocks](/docs/config/inbounds/shadowsocks/) |
 | `hy2` | [Hysteria 2](/docs/config/inbounds/hysteria2/) |
 | `vless` | [VLESS](/docs/config/inbounds/vless/) |
+| `wireguard` | [WireGuard](/docs/config/inbounds/wireguard/) |

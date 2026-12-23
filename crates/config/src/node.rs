@@ -119,10 +119,15 @@ fn tcp_congestion_value_requires_ebpf(v: &Value) -> bool {
 }
 
 impl Node {
+    /// Whether the protocol itself runs over UDP, so that a dialer must support it.
+    pub fn runs_over_udp(&self) -> bool {
+        matches!(self.kind.as_str(), "hy2" | "wireguard")
+    }
+
     pub fn udp_enabled(&self) -> bool {
         match self.kind.as_str() {
             "direct" | "socks5" | "mixed" => true,
-            "tproxy" | "vless" | "hy2" | "ss" | "ss2022" => self
+            "tproxy" | "vless" | "hy2" | "wireguard" | "ss" | "ss2022" => self
                 .options
                 .get("enable-udp")
                 .and_then(Value::as_bool)
@@ -297,7 +302,7 @@ impl Node {
                     let norm = c.trim().to_ascii_lowercase();
                     !norm.is_empty() && !matches!(norm.as_str(), "none" | "plain" | "2022-blake3-none")
                 }),
-            "trojan" | "anytls" | "hy2" | "hysteria2" => true,
+            "trojan" | "anytls" | "hy2" | "hysteria2" | "wireguard" => true,
             "vmess" => match self
                 .options
                 .get("cipher")
