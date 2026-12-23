@@ -33,7 +33,8 @@ pub struct Resolver {
     ipv6: bool,
     prefer: Preference,
     hosts: Arc<hosts::HostTable>,
-    filter: Arc<filter::FakeIpFilter>,
+    filter: filter::NameFilter,
+    answer_filter: upstream::AnswerFilter,
     answers: Arc<debug::AnswerCache>,
     messages: Arc<debug::MessageCache>,
     upstream: upstream::UpstreamPool,
@@ -57,7 +58,9 @@ impl Resolver {
         system_hosts: &str,
         previous_pool: Option<&Arc<Pool>>,
     ) -> Result<Self> {
-        Self::new_with_perf(config, system_hosts, previous_pool, DnsPerf::default())
+        Self::new_with_perf(config, system_hosts, previous_pool, DnsPerf::default(), &|_, _| {
+            anyhow::bail!("rules are not available here")
+        })
     }
 
     pub fn new_with_perf(
@@ -65,17 +68,31 @@ impl Resolver {
         system_hosts: &str,
         previous_pool: Option<&Arc<Pool>>,
         perf: DnsPerf,
+        compile_rules: filter::CompileRules<'_>,
     ) -> Result<Self> {
         config.normalize();
-        let filter = filter::FakeIpFilter::new(&std::mem::take(&mut config.fake_ip_filter))
+        let filter = filter::NameFilter::new(std::mem::take(&mut config.fake_ip_filter))
             .map_err(anyhow::Error::msg)?;
+        let answer_filter =
+            upstream::AnswerFilter(filter::RuleFilter::new(std::mem::take(&mut config.dns_filter)));
+        compile_filters(&filter, &answer_filter, compile_rules)?;
         if let Some(iface) = config.interface_name.as_deref() {
             calibox_transport::net::validate_interface_name(iface)?;
         }
         let iface = config.interface_name.as_deref();
         let base_ns = upstream::base_nameservers(&config.base_ns, &config.ns);
-        let pool_for =
-            |ns: &[String]| upstream::UpstreamPool::new_with_interface(ns, &base_ns, iface);
+        ensure!(
+            (100..=5000).contains(&config.ns_fallback_timeout),
+            "dns.ns-fallback-timeout must be 100..=5000 ms"
+        );
+        let policy = upstream::QueryPolicy {
+            fallback: (config.ns_concurrency_policy == crate::ConcurrencyPolicy::Fallback)
+                .then(|| Duration::from_millis(config.ns_fallback_timeout)),
+            filter: answer_filter.clone(),
+        };
+        let pool_for = |ns: &[String]| {
+            upstream::UpstreamPool::new_with_policy(ns, &base_ns, iface, policy.clone())
+        };
         let upstream = pool_for(&config.ns)?;
         // When these are empty, `resolve_specialized` uses `ns`.
         let proxy_server_upstream = pool_for(&config.proxy_ns)?;
@@ -100,18 +117,14 @@ impl Resolver {
             config.fake_ip.validate()?;
             None
         };
-        if hijack && (!upstream.is_configured() || upstream.uses_system()) {
-            tracing::warn!(
-                "dns-hijack is enabled while using unmarked system DNS (getaddrinfo); configure explicit IP/DoH/DoT/DoQ upstreams in dns.ns to avoid DNS recursion under TUN"
-            );
-        }
         let max_concurrent = perf.max_concurrent.clamp(16, 65536);
         Ok(Self {
             pool,
             ipv6,
             prefer,
             hosts: Arc::new(hosts),
-            filter: Arc::new(filter),
+            filter,
+            answer_filter,
             answers: Arc::new(debug::AnswerCache::with_perf(
                 debug::DEFAULT_CACHE_TTL,
                 perf.answer_cache_min,
@@ -143,6 +156,14 @@ impl Resolver {
             queries: Arc::new(Semaphore::new(max_concurrent)),
             connections: Arc::new(Semaphore::new(max_concurrent)),
         })
+    }
+
+    /// Compiles the filter rules again after the files they refer to changed.
+    pub fn reload_filters(
+        &self,
+        compile_rules: filter::CompileRules<'_>,
+    ) -> Result<()> {
+        compile_filters(&self.filter, &self.answer_filter, compile_rules)
     }
 
     pub fn flush_dns(&self) {
@@ -200,7 +221,8 @@ impl Resolver {
         } else {
             let mut answers: Vec<_> = match self.hosts.lookup(host) {
                 Some(ips) => ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect(),
-                None => self
+                None => {
+                    let mut ips = self
                     .answers
                     .lookup_or_resolve(host, || async {
                         if self.upstream.is_configured() {
@@ -234,10 +256,13 @@ impl Resolver {
                             Ok((ips, Duration::MAX))
                         }
                     })
-                    .await?
-                    .into_iter()
-                    .map(|ip| SocketAddr::new(ip, port))
-                    .collect(),
+                    .await?;
+                    // `upstream` has checked its answers; this covers the OS lookup.
+                    self.answer_filter.retain_valid(host, &mut ips)?;
+                    ips.into_iter()
+                        .map(|ip| SocketAddr::new(ip, port))
+                        .collect()
+                }
             };
             if self.ipv6 {
                 self.prefer.order(&mut answers);
@@ -313,6 +338,12 @@ impl Resolver {
         answers.retain(|addr| self.usable(addr.ip()));
         ensure!(!answers.is_empty(), "{empty_err}");
         Ok(answers)
+    }
+
+    /// Whether hijacked queries can be answered by the OS resolver. Its own queries are not
+    /// marked, so under TUN they are hijacked again.
+    pub fn hijacks_to_system(&self) -> bool {
+        self.hijack && (!self.upstream.is_configured() || self.upstream.uses_system())
     }
 
     pub fn intercepts(&self, port: u16) -> bool {
@@ -442,6 +473,25 @@ impl Resolver {
             }
         }
     }
+}
+
+/// Nothing is replaced if any rule fails to compile.
+fn compile_filters(
+    names: &filter::NameFilter,
+    answers: &upstream::AnswerFilter,
+    compile: filter::CompileRules<'_>,
+) -> Result<()> {
+    let name_matcher = names
+        .rules
+        .compile(filter::RuleScope::Domain, compile)
+        .context("dns.fake-ip-filter")?;
+    let answer_matcher = answers
+        .0
+        .compile(filter::RuleScope::Answer, compile)
+        .context("dns.dns-filter")?;
+    names.rules.install(name_matcher);
+    answers.0.install(answer_matcher);
+    Ok(())
 }
 
 async fn acquire_connection_permit(sem: Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
@@ -575,6 +625,13 @@ async fn system_answer_async(resolver: &Resolver, request: &Message) -> Result<M
         })
         .await;
     match addresses {
+        Ok(addresses)
+            if addresses
+                .iter()
+                .any(|ip| ip.is_ipv6() == v6 && resolver.answer_filter.hits(&name, *ip)) =>
+        {
+            response.set_response_code(ResponseCode::ServFail);
+        }
         Ok(addresses) => {
             for ip in addresses {
                 let data = match ip {

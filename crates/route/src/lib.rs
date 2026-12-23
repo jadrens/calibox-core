@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 mod cache;
+mod dns;
 mod domain_set;
 mod geo;
 mod ip_set;
@@ -12,6 +13,7 @@ pub mod store;
 #[cfg(test)]
 mod tests;
 
+pub use dns::dns_matcher;
 pub use geo::{GeoFileKind, validate_geo_file};
 pub use store::{
     BOTTOM_SLOT, CreateRouteRule, DEFAULT_SLOT, DynamicRouteRule, InactiveRouteRule,

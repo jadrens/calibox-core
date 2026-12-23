@@ -43,6 +43,75 @@ mod happy_path_tests {
     }
 
     #[tokio::test]
+    async fn dns_filter_reads_geoip_data_and_follows_updates() -> Result<()> {
+        // GeoIPList { GeoIP { code: "CN", cidr: <first octet>.0.0.0/8 } }
+        let geoip = |octet: u8| {
+            let mut data = vec![0x0a, 14, 0x0a, 2, b'C', b'N', 0x12, 8];
+            data.extend([0x0a, 4, octet, 0, 0, 0, 0x10, 8]);
+            data
+        };
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("geoip.dat"), geoip(127))?;
+        let cfg = Config::parse(
+            &dir.path().join("config.yaml"),
+            "dns: {enable: false, enable-ipv6: false, ns: [local], dns-filter: ['AND,((DOMAIN,localhost),(GEOIP,CN))']}\n\
+             inbounds: [{name: a, type: socks5, listen: '127.0.0.1:34568'}]\nroute: ['MATCH,DIRECT']\n",
+        )?;
+        let engine = Engine::build(&cfg, Arc::new(Native), false, None)?;
+        assert!(engine.dns.direct_addresses("localhost", 80).await.is_err());
+
+        std::fs::write(dir.path().join("geoip.dat"), geoip(10))?;
+        engine.reload_router()?;
+        engine.dns.flush_dns();
+        assert_eq!(engine.dns.direct_addresses("localhost", 80).await?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fake_ip_filter_accepts_domain_rules_and_patterns() -> Result<()> {
+        let geosite = |name: &[u8; 10]| {
+            // GeoSiteList { GeoSite { code: "CN", domain: suffix <name> } }
+            let mut data = b"\x0a\x14\x0a\x02CN\x12\x0e\x08\x02\x12\x0a".to_vec();
+            data.extend(name);
+            data
+        };
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("geosite.dat"), geosite(b"aa.example"))?;
+        let parse = |filter: &str| {
+            Config::parse(
+                &dir.path().join("config.yaml"),
+                &format!(
+                    "dns: {{ns: ['127.0.0.1:9'], fake-ip-filter: [{filter}]}}\n\
+                     inbounds: [{{name: a, type: socks5, listen: '127.0.0.1:34568'}}]\n\
+                     route: ['MATCH,DIRECT']\n"
+                ),
+            )
+        };
+        let cfg = parse("'GEOSITE,cn', 'DOMAIN-KEYWORD,real', '+.lan'")?;
+        let engine = Engine::build(&cfg, Arc::new(Native), false, None)?;
+        // MX queries for names without a Fake-IP go to `ns`, which is dead here. Others get an
+        // empty answer at once.
+        let is_real = async |name: &str| {
+            let answer = engine.dns.query(name, "MX").await;
+            !answer.is_ok_and(|answer| answer["Status"] == 0)
+        };
+        for name in ["www.aa.example", "surreal.example", "nas.lan"] {
+            assert!(is_real(name).await, "{name}");
+        }
+        assert!(!is_real("www.bb.example").await);
+
+        std::fs::write(dir.path().join("geosite.dat"), geosite(b"bb.example"))?;
+        engine.reload_router()?;
+        assert!(is_real("www.bb.example").await);
+        assert!(!is_real("www.aa.example").await);
+
+        for bad in ["'GEOIP,CN'", "'IP-CIDR,10.0.0.0/8'", "'GEOSITE,cn,DIRECT'"] {
+            assert!(Engine::build(&parse(bad)?, Arc::new(Native), true, None).is_err(), "{bad}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn stale_dynamic_rules_are_skipped_instead_of_failing_the_build() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let route = ["SLOT,mid", "MATCH,DIRECT"];

@@ -7,36 +7,45 @@ sidebar_position: 7
 
 ```yaml
 dns:
-  enable: true
-  listen: '127.0.0.1:11053'
-  enable-ipv6: true
-  mode: fake-ip
-  prefer: default
-  enable-dns-hijack: false
-  interface-name: eth0
-  fake-ip-filter: ['localhost', '*.office.example.org', '+.home.arpa']
-  base-ns: ['198.51.100.53']
-  ns: ['https://dns.example.org/dns-query', 'tls://dot.example.org:853']
-  proxy-ns: ['quic://doq.example.org:853']
-  update-ns: ['https://dns.example.org/dns-query']
-  fake-ip:
-    ipv4-range: ['198.18.0.0/15']
-    ipv6-range: ['2001:2::/64']
-    mode: random
-  cache:
-    algorithm: lru
-    ttl: 60
-    retention: 86400
-    enable-sliding: true
-    capacity: 65536
-    restart-ttl: 60
-    database: ./fake-ip.sqlite
-  hosts:
-    enable: true
-    enable-system: false
-    enable-config: true
-    entries:
-      router.example.org: '198.51.100.1'
+  enable: true                                # Default: true. All options below are optional
+  # listen: '127.0.0.1:1053'                  # TCP and UDP listen address. Default: 127.0.0.1:1053
+  # enable-ipv6: true                         # Answer AAAA queries. Default: true
+  # mode: fake-ip                             # The only mode. Default: fake-ip
+  # prefer: default                           # default | ipv4 | ipv6. Default: default
+  # enable-dns-hijack: true                   # Hijack port 53 traffic. Default: true
+  # interface-name: eth0                      # Interface for upstream sockets. Default: not bound
+  # fake-ip-filter:                           # Domains that get real IPs. Default: []
+  #   - '+.home.arpa'
+  #   - 'GEOSITE,private'
+  # ns:                                       # Upstreams. Default: [], the system resolver
+  #   - 'https://dns.example.org/dns-query'
+  #   - '198.51.100.53'
+  # base-ns: ['198.51.100.53']                # Resolves upstream hostnames. Default: IPs in ns
+  # proxy-ns: ['quic://doq.example.org:853']  # Resolves proxy server hostnames. Default: same as ns
+  # update-ns: ['tls://dot.example.org:853']  # Used for updates. Default: same as ns
+  # ns-concurrency-policy: race               # race | fallback. Default: race
+  # ns-fallback-timeout: 2000                 # Milliseconds, for fallback only. Default: 2000
+  # dns-filter:                               # Rules that reject an answer. Default: []
+  #   - 'AND,((DOMAIN-SUFFIX,example.com),(GEOIP,CN))'
+  #   - 'IP-CIDR,0.0.0.0/8'
+  # fake-ip:
+  #   ipv4-range: ['198.18.0.0/15']           # Default: ['198.18.0.0/15']
+  #   ipv6-range: ['2001:2::/64']             # Default: ['2001:2::/64']
+  #   mode: random                            # random | sequential. Default: random
+  # cache:
+  #   algorithm: reject                       # reject | fifo | lru | lfu. Default: reject
+  #   ttl: 60                                 # Seconds. Default: 60
+  #   retention: 86400                        # Seconds. Default: 86400
+  #   enable-sliding: true                    # Renew a mapping when it is used. Default: true
+  #   capacity: 65536                         # Maximum number of domains. Default: 65536
+  #   restart-ttl: 60                         # Seconds. Default: 60
+  #   database: ./fake-ip.sqlite              # Keep mappings in this file. Default: in memory
+  # hosts:
+  #   enable: false                           # Default: false
+  #   enable-system: false                    # Also use the system hosts file. Default: false
+  #   enable-config: true                     # Use entries. Default: true
+  #   entries:                                # Default: {}
+  #     router.example.org: '198.51.100.1'
 ```
 
 The built-in Fake-IP DNS server. It listens on TCP and UDP at the same address. The two share a limit of 128 TCP sessions and 256 concurrent queries.
@@ -63,7 +72,7 @@ The preferred address family, which affects how `DIRECT` sorts addresses. Availa
 
 **`enable-dns-hijack`**: `boolean`
 
-Whether to transparently hijack TCP and UDP traffic to port 53 that enters the core. Default value is `false`.
+Whether to transparently hijack TCP and UDP traffic to port 53 that enters the core. Default value is `true`. With TUN, also set `ns` to servers other than `local` and `system`; see the [warning](#enable-dns-hijack-matrix).
 
 **`interface-name`**: `string`
 
@@ -71,7 +80,12 @@ The interface that all upstream DNS sockets bind to, including those of `base-ns
 
 **`fake-ip-filter`**: `list of strings`
 
-Domains that resolve to real IPs instead of Fake-IPs. Default value is `[]`. Supports exact names, `*.` for a single label and `+.` for a suffix. IP addresses are not accepted.
+Domains that resolve to real IPs instead of Fake-IPs. Default value is `[]`. An entry is either a name pattern or a rule:
+
+- Name pattern: an exact name, `*.` for a single label or `+.` for a suffix, for example `+.lan`.
+- Rule: written like [`route`](/docs/config/route/) rules without a target, for example `GEOSITE,cn`. Available types: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `DOMAIN-REGEX`, `GEOSITE`, `RULE-SET`, `AND`, `OR` and `NOT`.
+
+Only domain conditions are possible. `IP-CIDR`, `GEOIP` and rule sets that contain IP addresses are errors.
 
 **`base-ns`**: `list of strings`
 
@@ -88,6 +102,27 @@ Upstreams that resolve the `server` hostname of HY2, VLESS and ADTP nodes that a
 **`update-ns`**: `list of strings`
 
 Upstreams for `config.updates`. Defaults to `ns`.
+
+**`ns-concurrency-policy`**: `string`
+
+How the servers of `ns`, `base-ns`, `proxy-ns` and `update-ns` are queried. Default value is `race`.
+
+- `race`: ask all servers of the list at once and use the first valid answer.
+- `fallback`: ask the servers in order. The next one is asked only if the current one fails, returns an error such as `SERVFAIL`, gives an answer rejected by `dns-filter`, or exceeds `ns-fallback-timeout`.
+
+**`ns-fallback-timeout`**: `integer`
+
+How long `fallback` waits for a server, in milliseconds. Default value is `2000`, range `100–5000`. The last server always gets `5s`. Looking up the server's own hostname is not counted.
+
+**`dns-filter`**: `list of strings`
+
+Rules that mark an answer as invalid, written like [`route`](/docs/config/route/) rules without a target. Default value is `[]`.
+
+Each address in an answer is checked. Domain conditions match the queried name, and IP conditions match the address. One match rejects the whole answer: `race` keeps waiting for another server and `fallback` asks the next one. If no server gives a valid answer, the lookup fails.
+
+Available types: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `DOMAIN-REGEX`, `GEOSITE`, `IP-CIDR`, `IP-CIDR6`, `GEOIP`, `RULE-SET`, `AND`, `OR` and `NOT`. Conditions on the connection, such as ports, processes or source addresses, are errors.
+
+The filter applies to all four lists. A plain `GEOIP,CN` therefore also rejects proxy servers and DNS servers whose hostname resolves to a Chinese address; combine it with a domain condition to limit it. It does not apply to `hosts`, Fake-IPs or answers without addresses.
 
 **`fake-ip`**: [`object`](#dns-fake-ip)
 
@@ -220,7 +255,7 @@ TLS upstreams accept the parameters `?sni=<host>&ca=<path>&skip-cert-verify=true
 | `false` | `false` | Off | Follows `route` | Untouched |
 | `false` | `true` | Off | Real IP via `ns` | Real IP via `ns` |
 
-> Warning: Avoid setting `dns.ns` to `system` when TUN and `enable-dns-hijack: true` are both active. System lookups do not carry `routing-mark` and can loop.
+> Warning: Avoid leaving `dns.ns` empty or setting it to `local` or `system` when TUN and `enable-dns-hijack: true` are both active. System lookups do not carry `routing-mark` and can loop.
 
 ## `systemd-resolved`
 
