@@ -108,62 +108,62 @@ The example mirrors `examples/linux.yaml`. It includes all 15 top-level blocks a
 #   connections: true                           # Per-active-connection, inbound, outbound and domain traffic stats (default follows api.enable)
 #   apps: true                                  # Per-app/UID/process traffic stats (default follows api.enable)
 
-# perf:                                         # [optional] Performance profile, matchers, caches, allocator and SIMD acceleration (omitted fields follow profile defaults)
+# perf:                                         # [optional] Performance profile, matchers, caches, allocator and SIMD acceleration (fields set to `profile`, the default, follow the profile)
 #   profile: client                             # Performance preset: low-mem (alias low-memory) | low-compute | client-lite | client (default, alias balanced) | client-heavy | server-lite | server | server-heavy | max-throughput | dynamic
 #   route:                                      # When to look up what the rules need: on-demand (default, only if a rule needs it) | always | off
 #     find-process: on-demand                   # Process name and path (names of other users' processes need root or CAP_SYS_PTRACE)
 #     find-uid: on-demand                       # UID
 #     find-gid: on-demand                       # GID
 #     find-geoasn: on-demand                    # ASN database (off: rules with IP-ASN are ignored)
-#   ip-matcher: auto                            # IP rule matcher: auto (default) | binary-search | dir24-8
-#   domain-matcher: auto                        # Domain rule matcher: auto (default) | compact | fast
-#   checksum: auto                              # Checksum implementation: auto (default) | scalar | simd
-#   salamander-xor: auto                        # HY2 Salamander obfuscation implementation: auto (default) | scalar | simd
-#   gf256-fec: auto                             # ADTP GF(256) FEC codec implementation: auto (default) | scalar | simd
-#   relay-buffer-kb: 64                         # Relay buffer size (KiB, 4..=1024; default 16/32/64/128 by profile)
-#   splice-pipe-kb: 256                         # Linux splice pipe size (KiB, 16..=1024; default 64/128/256 by profile)
-#   tun-tcp-buffer-kb: 64                       # smoltcp per-TCP-connection buffer size (KiB, 8..=256; default 16/32/64/128 by profile)
-#   dir24-8-min-ranges: 64                      # Minimum IPv4 CIDR ranges to build a dir24-8 table (1..=65536, default 64)
-#   huge-pages: false                           # Enable Linux MADV_HUGEPAGE hints for large lookup tables (default follows profile)
-#   route-cache-size: 512                       # Route decision cache cap (0..=65536, 0 disables; 0 on server profiles, otherwise follows profile)
-#   route-cache-ttl-secs: 300                   # Route decision cache entry TTL in seconds (5..=3600, default 300)
-#   dns-answer-cache-size: 1024                 # Upstream DNS answer cache cap (0..=65536, 0 disables; follows profile)
-#   dns-message-cache-size: 2048                # Full DNS response message cache cap (0..=65536, 0 disables; follows profile)
-#   stats-batch-kb: 64                          # Per-connection local stats flush byte threshold (KiB, 4..=1024; follows profile)
-#   stats-batch-ops: 32                         # Per-connection local stats flush operation count threshold (1..=512; follows profile)
-#   stats-max-buckets: 1024                     # Max traffic stats dimension buckets (64..=65536; follows profile)
-#   allocator-arenas: 4                         # Allocator arena count hint (0..=128, 0 uses allocator default; follows profile)
-#   allocator-trim: true                        # Periodically trim idle heap memory to reduce RSS (follows profile)
-#   sqlite-cache-kb: 256                        # Runtime SQLite page cache cap (KiB, 64..=16384; follows profile)
-#   dynamic-scaling: false                      # Enable dynamic cache scaling for route and DNS caches (default true only for dynamic profile)
-#   dynamic-shrink-idle-secs: 120               # Idle threshold in seconds before dynamic shrink (15..=3600, default 120)
-#   dynamic-tick-secs: 30                       # Dynamic shrink check interval in seconds (5..=600, default 30)
-#   worker-threads: 0                           # Tokio worker thread count (0..=256, 0 = auto by CPU cores; startup only, follows profile)
-#   max-blocking-threads: 32                    # Tokio blocking pool thread cap (1..=512; startup only, follows profile)
-#   thread-stack-kb: 4096                       # Tokio worker thread stack size (KiB, 256..=16384; startup only, follows profile)
-#   tokio-event-interval: 61                    # Tokio I/O & timer driver poll interval ticks (1..=1024; startup only, follows profile)
-#   tokio-global-queue-interval: 31             # Tokio global queue poll interval ticks (1..=1024; startup only, follows profile)
-#   tcp-splice: true                            # Enable Linux TCP-to-TCP splice(2) zero-copy (false forces userspace relay, default true)
-#   tcp-nodelay: true                           # Set TCP_NODELAY on TCP sockets (default true)
-#   tcp-listen-backlog: 1024                    # TCP listener listen(2) backlog (16..=65535; follows profile)
-#   tcp-keepalive-secs: 0                       # TCP keepalive idle probe interval (seconds, 0..=7200, 0 disables; follows profile)
-#   tcp-recv-buffer-kb: 0                       # TCP SO_RCVBUF override (KiB, 0 or 4..=16384, 0 = kernel autotune)
-#   tcp-send-buffer-kb: 0                       # TCP SO_SNDBUF override (KiB, 0 or 4..=16384, 0 = kernel autotune)
-#   udp-recv-buffer-kb: 512                     # UDP SO_RCVBUF override (KiB, 0 or 16..=32768, 0 = kernel default; follows profile)
-#   udp-send-buffer-kb: 512                     # UDP SO_SNDBUF override (KiB, 0 or 16..=32768, 0 = kernel default; follows profile)
-#   udp-session-idle-secs: 60                   # UDP session idle timeout (seconds, 5..=3600; follows profile)
-#   udp-channel-capacity: 64                    # Per-UDP-session packet channel capacity (8..=4096; follows profile)
-#   fullcone-max-bindings: 2048                 # FullCone NAT cached port binding cap (0..=65536, 0 disables caching; follows profile)
-#   dns-max-concurrent: 1024                    # Max concurrent DNS queries (16..=65536; follows profile)
-#   probe-concurrency: 16                       # Max concurrent outbound health/latency probes (1..=256; follows profile)
-#   tun-icmp-concurrency: 256                   # Max concurrent TUN ICMP echo tasks (4..=4096; follows profile)
-#   icmp-mux-pool-size: 8                       # Warm ICMP mux tunnel cache cap per outbound (0..=128, 0 disables; follows profile)
-#   icmp-mux-idle-secs: 30                      # Warm ICMP mux tunnel idle TTL (seconds, 5..=600; follows profile)
-#   adtp-conn-window-kb: 4096                   # Default ADTP connection-level receive window (KiB, 64..=65536; overridable per node, follows profile)
-#   adtp-stream-window-kb: 1024                 # Default ADTP per-stream receive window (KiB, 16..=65536, <= conn-window; follows profile)
-#   adtp-fec-max-window: 32                     # Default ADTP FEC data shard window cap (1..=64; follows profile)
-#   adtp-replay-window: 2048                    # Default ADTP anti-replay sliding window (packets, 64..=65536; follows profile)
-#   adtp-slab-pool-kb: 2048                     # Default ADTP slab buffer pool budget (KiB, 0..=65536, 0 disables; follows profile)
+#   ip-matcher: profile                         # IP rule matcher: binary-search | dir24-8
+#   domain-matcher: profile                     # Domain rule matcher: compact | fast
+#   checksum: profile                           # Checksum implementation: auto (detect CPU) | scalar | simd
+#   salamander-xor: profile                     # HY2 Salamander obfuscation implementation: auto (detect CPU) | scalar | simd
+#   gf256-fec: profile                          # ADTP GF(256) FEC codec implementation: auto (detect CPU) | scalar | simd
+#   relay-buffer-kb: profile                    # Relay buffer size (KiB, 4..=1024)
+#   splice-pipe-kb: profile                     # Linux splice pipe size (KiB, 16..=1024)
+#   tun-tcp-buffer-kb: profile                  # smoltcp per-TCP-connection buffer size (KiB, 8..=256)
+#   dir24-8-min-ranges: profile                 # Minimum IPv4 CIDR ranges to build a dir24-8 table (1..=65536)
+#   huge-pages: profile                         # Enable Linux MADV_HUGEPAGE hints for large lookup tables
+#   route-cache-size: profile                   # Route decision cache cap (0..=65536, 0 disables)
+#   route-cache-ttl-secs: profile               # Route decision cache entry TTL in seconds (5..=3600)
+#   dns-answer-cache-size: profile              # Upstream DNS answer cache cap (0..=65536, 0 disables)
+#   dns-message-cache-size: profile             # Full DNS response message cache cap (0..=65536, 0 disables)
+#   stats-batch-kb: profile                     # Per-connection local stats flush byte threshold (KiB, 4..=1024)
+#   stats-batch-ops: profile                    # Per-connection local stats flush operation count threshold (1..=512)
+#   stats-max-buckets: profile                  # Max traffic stats dimension buckets (64..=65536)
+#   allocator-arenas: profile                   # Allocator arena count hint (0..=128, 0 uses allocator default)
+#   allocator-trim: profile                     # Periodically trim idle heap memory to reduce RSS
+#   sqlite-cache-kb: profile                    # Runtime SQLite page cache cap (KiB, 64..=16384)
+#   dynamic-scaling: profile                    # Enable dynamic cache scaling for route and DNS caches
+#   dynamic-shrink-idle-secs: profile           # Idle threshold in seconds before dynamic shrink (15..=3600)
+#   dynamic-tick-secs: profile                  # Dynamic shrink check interval in seconds (5..=600)
+#   worker-threads: profile                     # Tokio worker thread count (0..=256, 0 = auto by CPU cores; startup only)
+#   max-blocking-threads: profile               # Tokio blocking pool thread cap (1..=512; startup only)
+#   thread-stack-kb: profile                    # Tokio worker thread stack size (KiB, 256..=16384; startup only)
+#   tokio-event-interval: profile               # Tokio I/O & timer driver poll interval ticks (1..=1024; startup only)
+#   tokio-global-queue-interval: profile        # Tokio global queue poll interval ticks (1..=1024; startup only)
+#   tcp-splice: profile                         # Enable Linux TCP-to-TCP splice(2) zero-copy (false forces userspace relay)
+#   tcp-nodelay: profile                        # Set TCP_NODELAY on TCP sockets
+#   tcp-listen-backlog: profile                 # TCP listener listen(2) backlog (16..=65535)
+#   tcp-keepalive-secs: profile                 # TCP keepalive idle probe interval (seconds, 0..=7200, 0 disables)
+#   tcp-recv-buffer-kb: profile                 # TCP SO_RCVBUF override (KiB, 0 or 4..=16384, 0 = kernel autotune)
+#   tcp-send-buffer-kb: profile                 # TCP SO_SNDBUF override (KiB, 0 or 4..=16384, 0 = kernel autotune)
+#   udp-recv-buffer-kb: profile                 # UDP SO_RCVBUF override (KiB, 0 or 16..=32768, 0 = kernel default)
+#   udp-send-buffer-kb: profile                 # UDP SO_SNDBUF override (KiB, 0 or 16..=32768, 0 = kernel default)
+#   udp-session-idle-secs: profile              # UDP session idle timeout (seconds, 5..=3600)
+#   udp-channel-capacity: profile               # Per-UDP-session packet channel capacity (8..=4096)
+#   fullcone-max-bindings: profile              # FullCone NAT cached port binding cap (0..=65536, 0 disables caching)
+#   dns-max-concurrent: profile                 # Max concurrent DNS queries (16..=65536)
+#   probe-concurrency: profile                  # Max concurrent outbound health/latency probes (1..=256)
+#   tun-icmp-concurrency: profile               # Max concurrent TUN ICMP echo tasks (4..=4096)
+#   icmp-mux-pool-size: profile                 # Warm ICMP mux tunnel cache cap per outbound (0..=128, 0 disables)
+#   icmp-mux-idle-secs: profile                 # Warm ICMP mux tunnel idle TTL (seconds, 5..=600)
+#   adtp-conn-window-kb: profile                # Default ADTP connection-level receive window (KiB, 64..=65536; overridable per node)
+#   adtp-stream-window-kb: profile              # Default ADTP per-stream receive window (KiB, 16..=65536, <= conn-window)
+#   adtp-fec-max-window: profile                # Default ADTP FEC data shard window cap (1..=64)
+#   adtp-replay-window: profile                 # Default ADTP anti-replay sliding window (packets, 64..=65536)
+#   adtp-slab-pool-kb: profile                  # Default ADTP slab buffer pool budget (KiB, 0..=65536, 0 disables)
 
 config:                                         # Global core runtime parameters
   data-dir: .                                   # Directory for Geo data, RULE-SET, Lua scripts and runtime databases (select.db/config.db/history.db/stat.db/route.db); resolved relative to this file (default .)

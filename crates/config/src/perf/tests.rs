@@ -494,7 +494,7 @@ perf:
     );
 
     // Small default_max (< 16) never panics in clamp.
-    assert_eq!(cache_bounds(None, 8, 8, true), (8, 8));
+    assert_eq!(cache_bounds(ProfileOr::Profile, 8, 8, true), (8, 8));
 }
 
 #[test]
@@ -719,5 +719,42 @@ perf:
             parse_with_perf(bad).is_err(),
             "invalid perf config must fail: {bad}"
         );
+    }
+}
+
+#[test]
+fn every_field_defaults_to_profile() {
+    let defaults = serde_json::to_value(PerfConfig::default()).unwrap();
+    let mut yaml = String::from("perf:\n  profile: server\n");
+    for (field, value) in defaults.as_object().unwrap() {
+        if field != "profile" && field != "route" {
+            assert_eq!(value, "profile", "{field}");
+            yaml += &format!("  {field}: profile\n");
+        }
+    }
+    let written = parse_with_perf(&yaml).unwrap().perf;
+    let omitted = parse_with_perf("perf: { profile: server }").unwrap().perf;
+    assert_eq!(written, omitted);
+    assert_eq!(written.resolve(), omitted.resolve());
+}
+
+#[test]
+fn fields_take_profile_or_a_value() {
+    let perf = |fields: &str| parse_with_perf(&format!("perf: {{ {fields} }}")).map(|c| c.perf);
+    let p = perf("checksum: auto, ip-matcher: dir24-8, huge-pages: true, stats-batch-ops: 8").unwrap();
+    assert_eq!(p.checksum, Set(SimdMode::Auto));
+    assert_eq!(p.ip_matcher, Set(ResolvedIpMatcher::Dir24_8));
+    assert_eq!((p.huge_pages, p.stats_batch_ops), (Set(true), Set(8)));
+    assert_eq!(p.salamander_xor, ProfileOr::Profile);
+    for (fields, expected) in [
+        ("ip-matcher: auto", "unknown variant `auto`"),
+        ("relay-buffer-kb: auto", "or `profile`"),
+        ("huge-pages: 1", "expected a boolean, or `profile`"),
+        ("relay-buffer-kb: -1", "or `profile`"),
+        ("adtp-fec-max-window: 300", "or `profile`"),
+        ("relay-buffer-kb: 2", "between 4 and 1024"),
+    ] {
+        let error = format!("{:#}", perf(fields).unwrap_err());
+        assert!(error.contains(expected), "{fields}: {error}");
     }
 }
