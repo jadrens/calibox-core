@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::predicate::OriginTest;
-use crate::{Context, Origin, Predicate, RuleInfo};
+use crate::{Context, Origin, Owner, OwnerLookup, Predicate, RuleInfo};
 
 /// Context dimensions actually referenced by a compiled router's static rules.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -88,6 +88,8 @@ pub(crate) struct RouteCacheKey {
     user: Option<Box<str>>,
     user_id: Option<Box<str>>,
     origin: Origin,
+    /// What was known of the owner. A decision without it holds whoever the owner is.
+    known: OwnerLookup,
 }
 
 pub(crate) fn build_key(
@@ -95,9 +97,10 @@ pub(crate) fn build_key(
     ctx: &Context,
     domain: Option<&str>,
     ip: Option<IpAddr>,
-    name: Option<&str>,
-    uid: Option<u32>,
+    owner: &Owner,
+    known: OwnerLookup,
 ) -> RouteCacheKey {
+    let name = owner.name.as_deref();
     RouteCacheKey {
         host: domain.unwrap_or("").into(),
         dst_port: ctx.port,
@@ -121,7 +124,7 @@ pub(crate) fn build_key(
             None
         },
         process_path: if mask.process {
-            ctx.process.as_deref().map(|path| {
+            owner.path.as_deref().map(|path| {
                 let raw = path.as_os_str().as_encoded_bytes();
                 #[cfg(windows)]
                 {
@@ -135,7 +138,7 @@ pub(crate) fn build_key(
         } else {
             None
         },
-        uid: if mask.uid { uid } else { None },
+        uid: owner.uid.filter(|_| mask.uid),
         source_ip: mask.source_ip.then(|| ctx.source.ip().to_canonical()),
         user: if mask.user {
             ctx.user.as_deref().map(Into::into)
@@ -151,11 +154,38 @@ pub(crate) fn build_key(
             port: ctx.origin.port.filter(|_| mask.in_port),
             interface: ctx.origin.interface.clone().filter(|_| mask.interface),
             dscp: ctx.origin.dscp.filter(|_| mask.dscp),
-            mark: ctx.origin.mark.filter(|_| mask.mark),
-            gid: ctx.origin.gid.filter(|_| mask.gid),
+            mark: ctx.origin.mark.or(owner.mark).filter(|_| mask.mark),
+            gid: ctx.origin.gid.or(owner.gid).filter(|_| mask.gid),
             protocol: ctx.origin.protocol.filter(|_| mask.protocol),
         },
+        known: known
+            & OwnerLookup {
+                process: mask.process,
+                uid: mask.uid,
+                gid: mask.gid,
+                mark: mask.mark,
+            },
     }
+}
+
+/// The time to within a few milliseconds, for entries that live for seconds. Reading the exact time
+/// can take a microsecond, longer than checking the rules.
+pub(crate) fn coarse_now() -> Instant {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        static START: std::sync::OnceLock<(Instant, Duration)> = std::sync::OnceLock::new();
+        let coarse = || {
+            let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            // SAFETY: `time` is valid for writing.
+            let result = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_COARSE, &mut time) };
+            (result == 0).then(|| Duration::new(time.tv_sec as u64, time.tv_nsec as u32))
+        };
+        if let Some(now) = coarse() {
+            let (start, since) = START.get_or_init(|| (Instant::now(), now));
+            return *start + now.saturating_sub(*since);
+        }
+    }
+    Instant::now()
 }
 
 struct CacheEntry {
@@ -331,11 +361,11 @@ impl AdaptiveRouteCache {
         ctx: &Context,
         domain: Option<&str>,
         ip: Option<IpAddr>,
-        name: Option<&str>,
-        uid: Option<u32>,
+        owner: &Owner,
+        known: OwnerLookup,
     ) -> RouteCacheKey {
         let mask = self.state.lock().unwrap_or_else(|e| e.into_inner()).mask;
-        build_key(mask, ctx, domain, ip, name, uid)
+        build_key(mask, ctx, domain, ip, owner, known)
     }
 
     pub(crate) fn get(&self, key: &RouteCacheKey, now: Instant) -> Option<(String, Arc<RuleInfo>)> {
@@ -523,6 +553,7 @@ mod tests {
             user: None,
             user_id: None,
             origin: Default::default(),
+            known: Default::default(),
         }
     }
 
@@ -760,26 +791,21 @@ mod tests {
             ..Default::default()
         };
 
-        let mut ctx_lower = base_ctx("example.com");
-        ctx_lower.process = Some(PathBuf::from("/opt/app/bin"));
-        let mut ctx_upper = base_ctx("example.com");
-        ctx_upper.process = Some(PathBuf::from("/opt/App/bin"));
+        let ctx = base_ctx("example.com");
+        let key = |name: Option<&str>, path: Option<PathBuf>| {
+            let owner = Owner {
+                name: name.map(str::to_owned),
+                path,
+                ..Default::default()
+            };
+            build_key(mask, &ctx, Some("example.com"), None, &owner, OwnerLookup::ALL)
+        };
+        let lower_path = Some(PathBuf::from("/opt/app/bin"));
+        assert_ne!(key(Some("bin"), lower_path.clone()), key(Some("bin"), Some("/opt/App/bin".into())));
+        assert_ne!(key(Some("app"), lower_path.clone()), key(Some("App"), lower_path));
 
-        let k_lower_path = build_key(mask, &ctx_lower, Some("example.com"), None, Some("bin"), None);
-        let k_upper_path = build_key(mask, &ctx_upper, Some("example.com"), None, Some("bin"), None);
-        assert_ne!(k_lower_path, k_upper_path);
-
-        let k_lower_name = build_key(mask, &ctx_lower, Some("example.com"), None, Some("app"), None);
-        let k_upper_name = build_key(mask, &ctx_lower, Some("example.com"), None, Some("App"), None);
-        assert_ne!(k_lower_name, k_upper_name);
-
-        let mut ctx_raw_a = base_ctx("example.com");
-        ctx_raw_a.process = Some(PathBuf::from(OsStr::from_bytes(b"/opt/\xff/bin")));
-        let mut ctx_raw_b = base_ctx("example.com");
-        ctx_raw_b.process = Some(PathBuf::from(OsStr::from_bytes(b"/opt/\xfe/bin")));
-
-        let k_raw_a = build_key(mask, &ctx_raw_a, Some("example.com"), None, None, None);
-        let k_raw_b = build_key(mask, &ctx_raw_b, Some("example.com"), None, None, None);
+        let k_raw_a = key(None, Some(PathBuf::from(OsStr::from_bytes(b"/opt/\xff/bin"))));
+        let k_raw_b = key(None, Some(PathBuf::from(OsStr::from_bytes(b"/opt/\xfe/bin"))));
         assert_ne!(k_raw_a, k_raw_b);
         assert_eq!(k_raw_a.process_path.as_deref(), Some(&b"/opt/\xff/bin"[..]));
         assert_eq!(k_raw_b.process_path.as_deref(), Some(&b"/opt/\xfe/bin"[..]));
@@ -826,11 +852,23 @@ mod tests {
         ctx_b.user = Some("bob".into());
         ctx_b.user_id = Some("u2".into());
         ctx_b.source = "192.0.2.1:54321".parse().unwrap();
-        ctx_b.process = Some("/usr/bin/wget".into());
+        let owner = |name: &str, uid| Owner {
+            name: Some(name.into()),
+            path: Some(format!("/usr/bin/{name}").into()),
+            uid: Some(uid),
+            ..Default::default()
+        };
+        let (owner_a, owner_b) = (owner("curl", 100), owner("wget", 200));
+        let key_a = |mask| {
+            build_key(mask, &ctx_a, Some("example.com"), None, &owner_a, OwnerLookup::ALL)
+        };
+        let key_b = |mask| {
+            build_key(mask, &ctx_b, Some("example.com"), None, &owner_b, OwnerLookup::ALL)
+        };
 
         // Empty mask: all unreferenced context differences collapse to the same key.
-        let k_a = build_key(CacheKeyMask::default(), &ctx_a, Some("example.com"), None, Some("curl"), Some(100));
-        let k_b = build_key(CacheKeyMask::default(), &ctx_b, Some("example.com"), None, Some("wget"), Some(200));
+        let k_a = key_a(CacheKeyMask::default());
+        let k_b = key_b(CacheKeyMask::default());
         assert_eq!(k_a, k_b);
 
         // Enabling each individual flag isolates that dimension.
@@ -843,8 +881,8 @@ mod tests {
             CacheKeyMask { user: true, ..Default::default() },
         ];
         for mask in flags {
-            let ka = build_key(mask, &ctx_a, Some("example.com"), None, Some("curl"), Some(100));
-            let kb = build_key(mask, &ctx_b, Some("example.com"), None, Some("wget"), Some(200));
+            let ka = key_a(mask);
+            let kb = key_b(mask);
             assert_ne!(ka, kb, "mask {mask:?} failed to isolate dimension");
         }
     }

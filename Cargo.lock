@@ -839,6 +839,7 @@ dependencies = [
  "aho-corasick",
  "anyhow",
  "calibox-qos",
+ "hashbrown 0.15.5",
  "ipnet",
  "libc",
  "maxminddb",
@@ -850,6 +851,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "smallvec",
  "tempfile",
  "tracing",
 ]

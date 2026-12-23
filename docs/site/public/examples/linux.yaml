@@ -8,7 +8,7 @@
 
 # perf:                                         # [可选] 性能档位、匹配算法、缓存与 SIMD 加速配置（字段默认为 profile，即跟随所选档位）
 #   profile: client                             # 性能预设档位：low-mem（别名 low-memory）| low-compute | client-lite | client（默认，别名 balanced）| client-heavy | server-lite | server | server-heavy | max-throughput | dynamic
-#   route:                                      # 何时查询规则需要的信息：on-demand（默认，仅规则需要时）| always | off
+#   route:                                      # 何时查询规则需要的信息：on-demand（默认，连接匹配到需要的规则时）| always | off
 #     find-process: on-demand                   # 进程名和路径（查询其他用户的进程名需 root 或 CAP_SYS_PTRACE）
 #     find-uid: on-demand                       # UID
 #     find-gid: on-demand                       # GID

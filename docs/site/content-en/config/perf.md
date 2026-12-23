@@ -301,8 +301,8 @@ perf:
 
 Each field is one of:
 
-- `on-demand`: only if a rule needs it, including rules added at runtime at a `SLOT`. This is the default.
-- `always`: also without such a rule, for example to see the process of every connection in the web UI.
+- `on-demand`: only when a connection reaches a rule that needs it, including rules added at runtime at a `SLOT`. This is the default. A connection decided by an earlier rule is not looked up, so it has no process in the web UI.
+- `always`: for every connection, for example to see the process of every connection in the web UI.
 - `off`: never.
 
 **`find-process`**: `string`

@@ -28,7 +28,7 @@ Android 从不返回可执行路径。应用的套接字直接由 UID 得到包�
 
 原生程序取可执行文件名。Android 的 `app_process`、`app_process32`、`app_process64` 或路径不可读时，读取 `/proc/<pid>/cmdline` 的首个 NUL 结尾字段，最多读取 1024 字节，保留 `:worker` 等后缀。名称无效或不可读时留空。详见 [Android 接入](../../docs/configuration.md#android)。
 
-查询通过 `NETLINK_SOCK_DIAG` 读取当前网络命名空间的套接字，不可用时读取 `/proc/net/{tcp,tcp6,udp,udp6}`。TCP 先按完整四元组精确查询，未命中时按源端口遍历。随后通过 socket inode 查找 `/proc/<pid>/fd` 和 `/proc/<pid>/exe`，先查最近 8 个命中且 UID 相同的进程，再从新到旧遍历全部进程。支持 IPv4、IPv6 和 IPv4 映射地址。UDP 优先精确匹配。只有源地址是回环地址或本机接口地址时，才会考虑同一地址族的通配绑定。未指定的源地址返回 `None`。
+查询通过 `NETLINK_SOCK_DIAG` 读取当前网络命名空间的套接字，不可用时读取 `/proc/net/{tcp,tcp6,udp,udp6}`。TCP 先按完整四元组精确查询，未命中时按源端口遍历。随后通过 socket inode 查找 `/proc/<pid>/fd` 和 `/proc/<pid>/exe`，先查最近命中且 UID 相同的进程（最多 64 个，每个先查少量描述符），再从新到旧遍历全部进程。支持 IPv4、IPv6 和 IPv4 映射地址。UDP 优先精确匹配。只有源地址是回环地址或本机接口地址时，才会考虑同一地址族的通配绑定。未指定的源地址返回 `None`。
 
 同一优先级命中多个 inode、找不到套接字或协议未知时返回 `None`。持有进程不可见或已退出时仍可返回套接字表记录的 UID。多个进程共享同一 socket 时，返回仍持有它的最早祖先进程。排查时检查客户端是否仍在运行、是否处于相同网络命名空间、当前用户能否读取对应的 fd 和 exe 链接，以及 procfs 的 `hidepid` 选项。
 

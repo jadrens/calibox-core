@@ -67,13 +67,12 @@ pub(crate) struct Asn {
 }
 
 impl Asn {
-    pub(crate) fn contains(&self, ip: IpAddr) -> bool {
-        let Ok(Some(record)) = self.db.lookup::<AsnRecord>(ip) else {
-            return false;
-        };
-        record
-            .number()
-            .is_some_and(|number| self.numbers.contains(&number))
+    pub(crate) fn number(&self, ip: IpAddr) -> Option<u32> {
+        self.db.lookup::<AsnRecord>(ip).ok()??.number()
+    }
+
+    pub(crate) fn contains(&self, number: Option<u32>) -> bool {
+        number.is_some_and(|number| self.numbers.contains(&number))
     }
 }
 

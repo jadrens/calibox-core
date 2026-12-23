@@ -63,6 +63,18 @@ On Android, `PROCESS-PATH` and `PROCESS-PATH-REGEX` are accepted but never match
 
 Any top-level rule can carry a bandwidth weight and a rate limit after `TARGET`, e.g. `DOMAIN,api.example.org,proxy,p100:l100MiB2`. See [qos](/docs/config/qos/).
 
+## Order and Speed
+
+The first matching rule decides. Information is only looked up when a connection reaches a rule that needs it, so put rules without a lookup first:
+
+| Rules | Lookup |
+| --- | --- |
+| Domains, ports, inbounds, `RULE-SET` with domains, destination IPs with `no-resolve` | None |
+| `PROCESS-*`, `UID`, `GID`, `FWMARK` | The local process |
+| Destination IPs without `no-resolve` | DNS, if the destination is a domain |
+
+Within a logical rule the order does not matter: `AND,((PROCESS-NAME,curl),(DST-PORT,443))` looks up the process only for port 443. Many `DOMAIN`, `DOMAIN-SUFFIX` or `PROCESS-*` rules are about as fast as one.
+
 ## Sub-rules
 
 ```yaml

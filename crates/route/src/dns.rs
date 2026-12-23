@@ -1,14 +1,18 @@
 //! Route rules without a target, matched against DNS names and answers.
 
+use std::cell::Cell;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail, ensure};
 
+use crate::domain_set::Labels;
 use crate::parser::Parser;
 use crate::predicate::prepare_flow;
-use crate::{Context, Entry, Flow, MatchOutcome, Predicate, RoutePerf, Router, Rule};
+use crate::{
+    Block, Context, Entry, Flow, MatchOutcome, Owner, OwnerLookup, Predicate, RoutePerf, Router, Rule,
+};
 
 /// Compile rules such as `GEOSITE,cn` or `AND,((DOMAIN-SUFFIX,example.com),(DST-GEOIP,CN))`.
 ///
@@ -52,10 +56,10 @@ pub fn dns_router(rules: &[String], data_dir: &Path) -> Result<Router> {
     };
     let router = Router::new_with_perf(rules, data_dir, perf)?;
     ensure!(
-        router.rules.len() == rules.len(),
+        router.rules.entries.len() == rules.len(),
         "comments, empty rules and SLOT are not supported here"
     );
-    for (index, entry) in router.rules.iter().enumerate() {
+    for (index, entry) in router.rules.entries.iter().enumerate() {
         check_entry(entry).with_context(|| format!("rule {} {:?}", index + 1, rules[index]))?;
     }
     Ok(router)
@@ -69,6 +73,7 @@ fn check_entry((rule, _): &Entry) -> Result<()> {
         Rule::Sub(condition, rules) => {
             check(condition, true)?;
             rules
+                .entries
                 .iter()
                 .try_for_each(check_entry)
                 .context("SUB-RULE file")
@@ -76,14 +81,18 @@ fn check_entry((rule, _): &Entry) -> Result<()> {
     }
 }
 
-fn domain_target<'a>(rules: &'a [Entry], flow: &Flow<'_>) -> Option<&'a str> {
-    rules.iter().find_map(|(rule, info)| match rule {
+fn domain_target<'a>(rules: &'a Block, flow: &Flow<'_>) -> Option<&'a str> {
+    // Rules for processes depend on something else.
+    let hit = rules.domain_hit(flow);
+    let others = rules.rest.iter().copied().take_while(|index| *index < hit);
+    let found = others.map(|index| &rules.entries[index]).find_map(|(rule, info)| match rule {
         Rule::Static(rule) if rule.known(flow) == Some(true) => Some(info.target.as_str()),
         Rule::Sub(condition, rules) if condition.known(flow) == Some(true) => {
             domain_target(rules, flow)
         }
         _ => None,
-    })
+    });
+    found.or_else(|| rules.entries.get(hit).map(|(_, info)| info.target.as_str()))
 }
 
 impl Router {
@@ -109,12 +118,14 @@ fn with_flow<T>(host: &str, ip: Option<IpAddr>, f: impl FnOnce(&Flow<'_>) -> T) 
     };
     let (domain, ip) = prepare_flow(&ctx);
     f(&Flow {
-        name: None,
-        uid: None,
         ctx: &ctx,
+        owner: &Owner::default(),
+        known: OwnerLookup::ALL,
+        labels: &domain.as_deref().map(Labels::new).unwrap_or_default(),
         domain: domain.as_deref(),
         ip,
         resolved: true,
+        asn: &Cell::new(None),
     })
 }
 
