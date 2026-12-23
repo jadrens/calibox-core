@@ -10,9 +10,9 @@ config:
   data-dir: .
   mode: rule
   log-level: info
-  find-process-mode: always
-  enable-persist-runtime-config: false
-  enable-save-test-history: false
+  persist:
+    test-history: false
+    runtime-config: false
   enable-unified-delay: false
   on-unprivileged:
     default: error
@@ -28,7 +28,6 @@ config:
     tcp-cc: kernel-default
   updates:
     enable-auto: true
-    interval: 24h
     core:
       url: 'https://updates.example.org/calibox-core'
       enable-auto: false
@@ -36,11 +35,13 @@ config:
       url: 'https://updates.example.org/GeoIP.dat'
     geosite:
       url: 'https://updates.example.org/GeoSite.dat'
+    asn:
+      url: 'https://updates.example.org/ASN.mmdb'
     ui:
       url: 'https://updates.example.org/ui.zip'
 ```
 
-Global settings for the data directory, logging, process lookup, persistence and online updates.
+Global settings for the data directory, logging, persistence and online updates.
 
 **`data-dir`**: `string`
 
@@ -60,19 +61,9 @@ The routing mode. Default value is `rule`. Available values:
 
 The log level. Default value is `info`. Available values: `debug`, `info`, `warning` (alias `warn`), `error`, `silent`. The `RUST_LOG` environment variable overrides this option.
 
-**`find-process-mode`**: `string`
+**`persist`**: [`object`](#config-persist)
 
-Controls process lookup. Available values: `always`, `strict`, `off`. The default is `always` when the API is enabled, and `strict` otherwise.
-
-Under `hidepid`, reading `/proc` entries of other UIDs requires `CAP_SYS_PTRACE`.
-
-**`enable-persist-runtime-config`**: `boolean`
-
-Whether to save changes made through `PATCH /configs` to `<data-dir>/config.db`. Default value is `false`.
-
-**`enable-save-test-history`**: `boolean`
-
-Whether to save delay test results to `<data-dir>/history.db`. Up to 10 entries are kept per target. Default value is `false`.
+What is saved to databases in `data-dir`. Optional.
 
 **`enable-unified-delay`**: `boolean`
 
@@ -90,6 +81,23 @@ The value is either an object or one of these strings:
 **`updates`**: [`object`](#config-updates)
 
 Online updates for the core, Geo data and the web UI. Optional.
+
+## `config.persist`
+
+```yaml
+config:
+  persist:
+    test-history: false
+    runtime-config: false
+```
+
+**`test-history`**: `boolean`
+
+Whether to save delay test results to `<data-dir>/history.db`. Up to 10 entries are kept per target. Default value is `false`.
+
+**`runtime-config`**: `boolean`
+
+Whether to save changes made through `PATCH /configs` to `<data-dir>/config.db`. Default value is `false`.
 
 ## `config.on-unprivileged`
 
@@ -162,29 +170,44 @@ How to handle `tcp-congestion` on platforms without per-connection TCP congestio
 config:
   updates:
     enable-auto: true
-    interval: 24h
     core:
       url: 'https://updates.example.org/calibox-core'
       enable-auto: false
       interval: 7d
     geoip:
       url: 'https://updates.example.org/GeoIP.dat'
+      interval: 24h
     geosite:
       url: 'https://updates.example.org/GeoSite.dat'
+      interval: 12h
+    asn:
+      url: 'https://updates.example.org/ASN.mmdb'
+      interval: 7d
     ui:
       url: 'https://updates.example.org/ui.zip'
+      interval: 30d
 ```
 
 **`enable-auto`**: `boolean`
 
-Whether to run scheduled updates in the background. Default value is `false`.
+Whether to run scheduled updates in the background. Default value is `false`. Each source can override it.
 
-**`interval`**: `integer` | `string`
+**`core` / `geoip` / `geosite` / `asn` / `ui`**: `{ url, enable-auto?, interval? }`
 
-The update interval. Default value is `24h`. Accepts integer seconds or a string with the unit `s`, `m`, `h`, `d` or `w`. The valid range is `1s–365d`.
+The update sources. All are optional and independent of each other.
 
-**`core` / `geoip` / `geosite` / `ui`**: `{ url, enable-auto?, interval? }`
+| Source | Updates |
+| --- | --- |
+| `core` | The core binary |
+| `geoip` | `geoip.dat` in `data-dir` |
+| `geosite` | `geosite.dat` in `data-dir` |
+| `asn` | `ASN.mmdb` in `data-dir`, for [`IP-ASN`](/docs/config/route/#asn-database) rules. The file must be an uncompressed `.mmdb` |
+| `ui` | The web UI, from a ZIP file |
 
-The update source of each component. `url` must use HTTPS, or HTTP on a loopback address. At most 10 redirects are followed. `geoip` and `geosite` must be configured together.
+- `url`: Required. Must use HTTPS, or HTTP on a loopback address. At most 10 redirects are followed.
+- `enable-auto`: Overrides `updates.enable-auto` for this source.
+- `interval`: The time between updates of this source. Default value is `24h`. Accepts integer seconds or a string with the unit `s`, `m`, `h`, `d` or `w`. The valid range is `1s–365d`.
+
+A database is checked before it replaces the old file, and the rules are reloaded without closing connections. If a rule needs a database, the file must already exist when the core starts.
 
 > Warning: A hot reload (`PUT /configs`, `POST /restart` or `SIGHUP`) can change `enable-auto` and `interval`. It cannot change the `url` of an active entry.

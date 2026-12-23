@@ -2,13 +2,13 @@ use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
 use super::{
     debug::AnswerCache,
-    dial::{Dial, Peer, PoolKey, QueryNode},
+    dial::{Dial, FindOutbound, Peer, PoolKey, QueryNode},
     filter::RuleFilter,
     lab::{
         DnsLabConfig, DnsLabOverrides, DnsLabQ2Type, DnsLabStrategy, MAX_PADDING_BYTES,
@@ -352,6 +352,8 @@ enum HostTarget {
 #[derive(Clone)]
 enum Transport {
     System,
+    /// The network behind an outbound, asked before the other servers.
+    Outbound(String),
     Udp {
         host: HostTarget,
         port: u16,
@@ -393,7 +395,10 @@ enum Transport {
 impl Transport {
     fn clear_pool(&self) {
         match self {
-            Transport::System | Transport::Udp { .. } | Transport::Lab { .. } => {}
+            Transport::System
+            | Transport::Outbound(_)
+            | Transport::Udp { .. }
+            | Transport::Lab { .. } => {}
             Transport::Tcp { pool, .. } => pool.clear(),
             Transport::Dot { pool, .. } => pool.clear(),
             Transport::Doh { pool, .. } => pool.clear(),
@@ -519,6 +524,7 @@ pub(crate) struct UpstreamPool {
     bind: calibox_transport::net::BindOptions,
     policy: QueryPolicy,
     lab: Arc<DnsLabConfig>,
+    outbounds: Arc<OnceLock<Box<FindOutbound>>>,
 }
 
 impl UpstreamPool {
@@ -587,6 +593,42 @@ impl UpstreamPool {
             bind,
             policy,
             lab: Arc::new(lab),
+            outbounds: Arc::default(),
+        })
+    }
+
+    /// Servers that are only asked through an outbound, which looks up their hostnames itself.
+    pub(crate) fn for_tunnel(servers: &[String], fallback: Duration) -> Result<Self> {
+        let mut parsed = Vec::with_capacity(servers.len());
+        for (i, raw) in servers.iter().enumerate() {
+            let server = parse_upstream(raw, false).with_context(|| format!("dns[{i}] {raw:?}"))?;
+            ensure!(
+                !matches!(server.transport, Transport::System | Transport::Outbound(_)),
+                "dns[{i}]: {} cannot be reached through a tunnel",
+                server.label
+            );
+            parsed.push(server);
+        }
+        Ok(Self {
+            servers: Arc::new(parsed),
+            bootstrap: Arc::default(),
+            bootstrap_cache: Arc::default(),
+            system_cache: Arc::default(),
+            bind: Default::default(),
+            policy: QueryPolicy {
+                fallback: Some(fallback),
+                ..Default::default()
+            },
+            lab: Arc::default(),
+            outbounds: Arc::default(),
+        })
+    }
+
+    /// The servers that are given by address.
+    pub(crate) fn server_ips(&self) -> impl Iterator<Item = IpAddr> {
+        self.servers.iter().filter_map(|server| match server.host_port() {
+            Some((HostTarget::Ip(ip), _)) => Some(*ip),
+            _ => None,
         })
     }
 
@@ -631,8 +673,63 @@ impl UpstreamPool {
             !self.servers.is_empty(),
             "no upstream nameserver configured"
         );
-        self.exchange_group(&self.servers, request, ipv6, usable, node)
+        let (own, others): (Vec<_>, Vec<_>) = (self.servers.iter().cloned())
+            .partition(|server| matches!(server.transport, Transport::Outbound(_)));
+        if let Some(answer) = self.ask_outbounds(&own, request, others.is_empty(), node).await? {
+            return Ok(answer);
+        }
+        self.exchange_group(&others, request, ipv6, usable, node)
             .await
+    }
+
+    pub(crate) fn set_outbounds(&self, find: Box<FindOutbound>) {
+        let _ = self.outbounds.set(find);
+    }
+
+    /// Asks the `ts://` servers. They come first whatever the order is, because other servers
+    /// would say that the names of a private network do not exist. `None` means that the name
+    /// belongs to none of these networks. After an error the other servers are not asked, so that
+    /// they do not see private names.
+    async fn ask_outbounds(
+        &self,
+        servers: &[Upstream],
+        request: &Message,
+        any: bool,
+        node: Option<&QueryNode>,
+    ) -> Result<Option<Message>> {
+        let mut failure = None;
+        for server in servers {
+            let Transport::Outbound(name) = &server.transport else {
+                continue;
+            };
+            let ask = async {
+                let find = self.outbounds.get().context("outbounds are not available here")?;
+                // A name whose connections go there is worth waiting for.
+                let wait = any || node.is_some_and(|node| *node.name == **name);
+                let answer = find(name)?.query_dns(request.to_vec()?, any, wait).await?;
+                let answer = answer.map(|answer| Message::from_vec(&answer)).transpose()?;
+                if let Some(answer) = &answer {
+                    self.policy.filter.check_message(request, answer)?;
+                }
+                anyhow::Ok(answer)
+            };
+            let answer = timeout(UPSTREAM_TIMEOUT, ask).await;
+            match answer.with_context(|| format!("DNS upstream {} timed out", server.label)) {
+                Ok(Ok(Some(answer))) => return Ok(Some(answer)),
+                Ok(Ok(None)) => {}
+                Ok(Err(error)) | Err(error) => {
+                    tracing::debug!(upstream = %server.label, %error, "DNS upstream query failed");
+                    failure = Some(error);
+                }
+            }
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => {
+                ensure!(!any, "no DNS server for this name");
+                Ok(None)
+            }
+        }
     }
 
     pub(crate) async fn lookup_ips<F>(
@@ -872,7 +969,7 @@ impl UpstreamPool {
 impl Upstream {
     fn host_port(&self) -> Option<(&HostTarget, u16)> {
         match &self.transport {
-            Transport::System => None,
+            Transport::System | Transport::Outbound(_) => None,
             Transport::Udp { host, port }
             | Transport::Tcp { host, port, .. }
             | Transport::Dot { host, port, .. }
@@ -1076,6 +1173,7 @@ where
     let fut = async {
         match &upstream.transport {
             Transport::System => exchange_system(request, ipv6, usable, system_cache).await,
+            Transport::Outbound(_) => bail!("{} was already asked", upstream.label),
             Transport::Udp { .. } => {
                 let wire = request.to_vec()?;
                 try_addrs(addrs, limit, |addr| exchange_udp(addr, &wire, request.id(), dial)).await
@@ -1142,7 +1240,8 @@ where
         .with_context(|| format!("DNS upstream {} timed out", upstream.label))?
 }
 
-pub(crate) fn resolve_ca_in_spec(raw: &str, base: &Path) -> String {
+/// Makes the `ca` path of a server relative to the configuration file.
+pub fn resolve_ca_in_spec(raw: &str, base: &Path) -> String {
     let trimmed = raw.trim();
     if !trimmed.contains("://") {
         return raw.to_owned();
@@ -1176,6 +1275,23 @@ fn is_system(raw: &str) -> bool {
     raw.eq_ignore_ascii_case("local") || raw.eq_ignore_ascii_case("system")
 }
 
+/// The name of the outbound in a `ts://` server.
+pub fn outbound_server(raw: &str) -> Option<&str> {
+    let (scheme, name) = raw.trim().split_once("://")?;
+    scheme.eq_ignore_ascii_case("ts").then_some(name)
+}
+
+/// What finds proxy servers and updates if there is no list for that. An outbound needs these
+/// addresses to connect, so its own DNS cannot provide them.
+pub(crate) fn without_outbounds(own: &[String], ns: &[String]) -> Vec<String> {
+    if !own.is_empty() || !ns.iter().any(|raw| outbound_server(raw).is_some()) {
+        return own.to_vec();
+    }
+    let others = ns.iter().filter(|raw| outbound_server(raw).is_none());
+    let others: Vec<_> = others.cloned().collect();
+    if others.is_empty() { vec!["system".into()] } else { others }
+}
+
 /// The servers that can resolve the hostnames of other upstreams: `base-ns`, or by default the
 /// `ns` entries that need no lookup themselves. If there are none, the OS resolver is used.
 pub(crate) fn base_nameservers(base_ns: &[String], ns: &[String]) -> Vec<String> {
@@ -1197,6 +1313,14 @@ fn parse_upstream(raw: &str, require_ip: bool) -> Result<Upstream> {
             transport: Transport::System,
         });
     }
+    if let Some(name) = outbound_server(trimmed) {
+        ensure!(!name.is_empty(), "ts:// needs the name of a Tailscale outbound");
+        ensure!(!require_ip, "ts:// is only possible in dns.ns");
+        return Ok(Upstream {
+            label: trimmed.to_owned(),
+            transport: Transport::Outbound(name.to_owned()),
+        });
+    }
     if !trimmed.contains("://") {
         let (ip, port) = if let Ok(addr) = trimmed.parse::<SocketAddr>() {
             ensure!(addr.port() != 0, "DNS server port must be nonzero");
@@ -1212,7 +1336,7 @@ fn parse_upstream(raw: &str, require_ip: bool) -> Result<Upstream> {
             )
         } else {
             bail!(
-                "invalid DNS server {trimmed:?}: expected scheme (udp://, tcp://, tls://, https://, http://, quic://, lab://), 'local', 'system', or IP[:port]"
+                "invalid DNS server {trimmed:?}: expected scheme (udp://, tcp://, tls://, https://, http://, quic://, lab://, ts://), 'local', 'system', or IP[:port]"
             );
         };
         return Ok(Upstream {
@@ -1971,6 +2095,11 @@ async fn read_framed<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
 
+    fn list(entries: &[&str]) -> Vec<String> {
+        entries.iter().map(|entry| (*entry).to_owned()).collect()
+    }
+
+
     fn resp_with_code(code: ResponseCode) -> Message {
         let mut msg = Message::new();
         msg.set_message_type(MessageType::Response)
@@ -1980,11 +2109,78 @@ mod tests {
 
     #[test]
     fn base_nameservers_default_to_ns_entries_without_hostnames() {
-        let list = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let ns = list(&["https://dns.google/dns-query", "tls://1.1.1.1", "local", "8.8.8.8"]);
         assert_eq!(base_nameservers(&[], &ns), list(&["tls://1.1.1.1", "local", "8.8.8.8"]));
         assert_eq!(base_nameservers(&list(&["9.9.9.9"]), &ns), list(&["9.9.9.9"]));
         assert!(base_nameservers(&[], &ns[..1]).is_empty());
+    }
+
+    #[test]
+    fn outbound_servers_never_find_proxy_servers() {
+        let ns = list(&["ts://my net", "8.8.8.8"]);
+        assert_eq!(outbound_server(&ns[0]), Some("my net"));
+        assert_eq!(base_nameservers(&[], &ns), list(&["8.8.8.8"]));
+        assert_eq!(without_outbounds(&[], &ns), list(&["8.8.8.8"]));
+        assert_eq!(without_outbounds(&[], &ns[..1]), list(&["system"]));
+        assert_eq!(without_outbounds(&list(&["9.9.9.9"]), &ns), list(&["9.9.9.9"]));
+        // As before, these lists stay empty and `ns` is used.
+        assert!(without_outbounds(&[], &ns[1..]).is_empty());
+        assert!(UpstreamPool::new(&list(&["ts://"]), &[]).is_err());
+        assert!(UpstreamPool::new(&ns, &ns[..1]).is_err());
+        assert!(UpstreamPool::for_tunnel(&ns, Duration::from_secs(1)).is_err());
+    }
+
+    struct Network;
+
+    #[async_trait::async_trait]
+    impl calibox_transport::Handler for Network {
+        async fn connect(&self, _: calibox_transport::Flow) -> Result<Stream> {
+            bail!("not used")
+        }
+        async fn query_dns(
+            &self,
+            query: Vec<u8>,
+            any: bool,
+            _: bool,
+        ) -> Result<Option<Vec<u8>>> {
+            let request = Message::from_vec(&query)?;
+            let name = request.queries()[0].name().to_ascii();
+            ensure!(name != "broken.net.", "not connected");
+            let mut answer = resp_with_code(ResponseCode::NXDomain);
+            answer.set_id(request.id());
+            Ok((any || name == "own.net.").then_some(answer.to_vec()?))
+        }
+    }
+
+    #[tokio::test]
+    async fn outbound_servers_are_asked_first() {
+        let public = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = public.local_addr().unwrap().to_string();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        tokio::spawn(async move {
+            let mut buf = [0; 1500];
+            while let Ok((len, from)) = public.recv_from(&mut buf).await {
+                let request = Message::from_vec(&buf[..len]).unwrap();
+                seen.lock().push(request.queries()[0].name().to_ascii());
+                let mut answer = resp_with_code(ResponseCode::NoError);
+                answer.set_id(request.id()).add_queries(request.queries().to_vec());
+                public.send_to(&answer.to_vec().unwrap(), from).await.unwrap();
+            }
+        });
+        let ask = async |ns: &[&str], name: &str| {
+            let pool = UpstreamPool::new(&list(ns), &[]).unwrap();
+            pool.set_outbounds(Box::new(|_| Ok(Arc::new(Network))));
+            let query = make_query(Name::from_ascii(name).unwrap(), RecordType::A);
+            let answer = pool.exchange(&query, true, |_| true, None).await;
+            answer.map(|answer| answer.response_code())
+        };
+        let both = [address.as_str(), "ts://net"];
+        assert_eq!(ask(&both, "own.net.").await.unwrap(), ResponseCode::NXDomain);
+        assert!(ask(&both, "broken.net.").await.is_err());
+        assert_eq!(ask(&both, "other.net.").await.unwrap(), ResponseCode::NoError);
+        assert_eq!(ask(&both[1..], "other.net.").await.unwrap(), ResponseCode::NXDomain);
+        assert_eq!(*asked.lock(), ["other.net."]);
     }
 
     #[tokio::test]

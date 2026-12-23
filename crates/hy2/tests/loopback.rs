@@ -112,6 +112,7 @@ fn flow(host: &str) -> Flow {
         source: SocketAddr::from(([192, 0, 2, 42], 5555)),
         host: host.into(),
         port: 443,
+        ingress: Default::default(),
     }
 }
 

@@ -28,7 +28,7 @@ Clash API 没有 `/warnings` 和 `/network/changed`．
 
 ## `GET /warnings`
 
-列出因核心缺少权限而关闭或改变的功能，见 [`on-unprivileged`](/docs/config/config/#config-on-unprivileged)．
+列出因核心缺少权限而关闭或改变的功能，见 [`on-unprivileged`](/docs/config/config/#config-on-unprivileged)．`tcp_cc.not_loaded` 表示未能加载 [eBPF 拥塞控制](/docs/config/outbounds/direct/#tcp-congestion)，原因见 `message`．
 
 ```json
 {
@@ -83,7 +83,7 @@ curl -X POST -H "Authorization: Bearer $CALIBOX_SECRET" http://127.0.0.1:19090/r
 | `204` | 应答后随即开始重启 |
 | `400` | 配置无效，或请求体不为空．核心继续运行 |
 
-所有连接和数据流都会断开．进程会替换自身，进程 ID 不变．在 Windows 上，或 TUN 设备由宿主系统提供时，核心只重载配置．没有[保存](/docs/other/webapi/configs/#get-/configs/overrides)的运行时修改会丢失．
+所有连接和数据流都会断开．进程会替换自身，进程 ID 不变．在 Windows 上，或 TUN 设备由宿主系统提供时，核心只重载配置．没有[保存](/docs/other/webapi/configs/#get-configs-overrides)的运行时修改会丢失．
 
 ## `POST /network/changed`
 
@@ -104,7 +104,7 @@ curl -X POST -H "Authorization: Bearer $CALIBOX_SECRET" http://127.0.0.1:19090/r
 
 ## `POST /upgrade/geo`
 
-下载 `geoip.dat` 和 `geosite.dat`，并载入规则．两个更新源都要设置．连接保持不变．新文件无法载入时，恢复旧文件．状态码与 `POST /upgrade` 相同．
+下载已设置更新源的 `geoip.dat`、`geosite.dat` 和 `ASN.mmdb`，并载入规则．至少要设置其中一个更新源．连接保持不变．新文件无法载入时，恢复旧文件．状态码与 `POST /upgrade` 相同．
 
 ## `POST /upgrade/ui`
 

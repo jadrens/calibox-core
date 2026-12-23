@@ -67,7 +67,7 @@ tag: API
 | `created_at`、`updated_at` | Unix 秒 |
 | `inactive` | 已启用但目前不能使用的规则和原因．原因消除后会生效 |
 
-其他字段见 [`POST /route/rules`](#post-/route/rules)．
+其他字段见 [`POST /route/rules`](#post-route-rules)．
 
 ## `POST /route/rules`
 
@@ -103,7 +103,7 @@ curl -X POST -H "Authorization: Bearer $CALIBOX_SECRET" \
 | 状态码 | 含义 |
 | --- | --- |
 | `201` | 已添加．响应体为新规则 |
-| `400` | 规则无效，或目标、槽位不存在 |
+| `400` | 规则无效，或目标、槽位不存在，或在 [`find-geoasn: off`](/docs/config/perf/#perf-route) 时添加 ASN 规则 |
 | `501` | 启动时无法打开 `route.db` |
 
 规则立即用于新连接，已有连接的路由不变．没有 `route.db` 时，`/route/rules` 的其他接口也返回 `501`．

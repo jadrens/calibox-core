@@ -724,6 +724,7 @@ async fn bench_vless_over_adtp(sink_addr: SocketAddr, total_bytes: usize) -> Res
             host: sink_addr.ip().to_string(),
             port: sink_addr.port(),
             source: "127.0.0.1:30000".parse()?,
+            ingress: Default::default(),
         })
         .await?;
 
@@ -800,6 +801,7 @@ async fn bench_ss2022_over_adtp(sink_addr: SocketAddr, total_bytes: usize) -> Re
             host: sink_addr.ip().to_string(),
             port: sink_addr.port(),
             source: "127.0.0.1:30001".parse()?,
+            ingress: Default::default(),
         })
         .await?;
 

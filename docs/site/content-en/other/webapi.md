@@ -47,7 +47,7 @@ The core stores data set through the API in SQLite files in [`data-dir`](/docs/c
 | --- | --- |
 | `select.db` | Selected group members and dialers |
 | `config.db` | Changes made with `PATCH /configs` |
-| `history.db` | Delay test history, with `enable-save-test-history` |
+| `history.db` | Delay test history, with `config.persist.test-history` |
 | `stat.db` | Traffic totals, with `stats.persist` |
 | `fakeip.db` | Fake-IP addresses kept across restarts |
 | `route.db` | Dynamic route rules |

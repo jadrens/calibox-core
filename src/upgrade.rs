@@ -23,6 +23,7 @@ const MAX_UI_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_UI_ENTRIES: usize = 4096;
 
 use calibox_config::{Artifact, Updates};
+use calibox_route::GeoFileKind;
 
 pub(crate) trait Upgrade {
     #[cfg_attr(not(test), allow(dead_code))]
@@ -60,6 +61,7 @@ pub(crate) trait Upgrade {
     ) -> Result<bool>;
     async fn apply_geo(
         &self,
+        kind: &str,
         data_dir: &Path,
         resolver: Option<&calibox_dns::Resolver>,
     ) -> Result<bool>;
@@ -71,29 +73,20 @@ pub(crate) trait Upgrade {
     ) -> Result<bool>;
 }
 
+/// The databases for rules: update name, file in the data directory, and format.
+const GEO_FILES: [(&str, &str, GeoFileKind); 3] = [
+    ("geoip", "geoip.dat", GeoFileKind::Ip),
+    ("geosite", "geosite.dat", GeoFileKind::Site),
+    ("asn", "ASN.mmdb", GeoFileKind::Asn),
+];
+
+/// Whether an update changes what the router has loaded. `geo` stands for all databases.
+pub(crate) fn is_geo(kind: &str) -> bool {
+    kind == "geo" || GEO_FILES.iter().any(|(name, ..)| *name == kind)
+}
+
 pub(crate) fn validate(config: &Updates) -> Result<()> {
-    anyhow::ensure!(
-        config.geoip.is_some() == config.geosite.is_some(),
-        "updates require both geoip and geosite"
-    );
-    if let (Some(ip), Some(site)) = (&config.geoip, &config.geosite) {
-        if let (Some(a), Some(b)) = (ip.enable_auto, site.enable_auto) {
-            anyhow::ensure!(
-                a == b,
-                "geoip and geosite must use matching enable-auto settings"
-            );
-        }
-        if let (Some(a), Some(b)) = (ip.interval, site.interval) {
-            anyhow::ensure!(
-                a == b,
-                "geoip and geosite must use matching interval settings"
-            );
-        }
-    }
-    for artifact in [&config.core, &config.geoip, &config.geosite, &config.ui]
-        .into_iter()
-        .flatten()
-    {
+    for (_, artifact) in config.sources() {
         validate_url(&artifact.url).map_err(|_| anyhow!("invalid update source"))?;
     }
     Ok(())
@@ -111,17 +104,12 @@ pub(crate) fn initial_delay(
             .map(normalize_exe_path)
             .map(|p| fs::canonicalize(&p).unwrap_or(p))
             .and_then(|p| file_mtime(&p)),
-        "geo" => {
-            let ip = geo_destination(data_dir, "geoip.dat")
-                .ok()
-                .and_then(|p| file_mtime(&p));
-            let site = geo_destination(data_dir, "geosite.dat")
-                .ok()
-                .and_then(|p| file_mtime(&p));
-            ip.zip(site).map(|(a, b)| a.min(b))
-        }
         "ui" => ui_dir.and_then(nonempty_dir_mtime),
-        _ => None,
+        _ => GEO_FILES
+            .iter()
+            .find(|(name, ..)| *name == kind)
+            .and_then(|(_, file, _)| geo_destination(data_dir, file).ok())
+            .and_then(|p| file_mtime(&p)),
     };
     let Some(modified) = mtime else {
         return Duration::ZERO;
@@ -165,7 +153,7 @@ impl Upgrade for Updates {
                 self.apply_core_to_checked(&target, preflight, resolver)
                     .await
             }
-            "geo" => self.apply_geo(data_dir, resolver).await,
+            geo if is_geo(geo) => self.apply_geo(geo, data_dir, resolver).await,
             "ui" => {
                 let dir = ui_dir.context("ui_dir is required for ui upgrade")?;
                 self.apply_ui(data_dir, dir, resolver).await
@@ -206,47 +194,56 @@ impl Upgrade for Updates {
 
     async fn apply_geo(
         &self,
+        kind: &str,
         data_dir: &Path,
         resolver: Option<&calibox_dns::Resolver>,
     ) -> Result<bool> {
-        let geoip = self
-            .geoip
-            .as_ref()
-            .context("geoip update is not configured")?;
-        let geosite = self
-            .geosite
-            .as_ref()
-            .context("geosite update is not configured")?;
+        let files: Vec<_> = self
+            .sources()
+            .filter(|(name, _)| kind == "geo" || *name == kind)
+            .filter_map(|(name, artifact)| {
+                let (_, file, format) = GEO_FILES.into_iter().find(|(n, ..)| *n == name)?;
+                Some((artifact, file, format))
+            })
+            .collect();
+        anyhow::ensure!(!files.is_empty(), "{kind} update is not configured");
         fs::create_dir_all(data_dir)
             .with_context(|| format!("create data_dir {}", data_dir.display()))?;
 
         let client = build_client(resolver)?;
-        let (geoip_tmp, geosite_tmp) = tokio::try_join!(
-            download(&client, geoip, MAX_GEO_BYTES, data_dir),
-            download(&client, geosite, MAX_GEO_BYTES, data_dir),
-        )?;
-
-        // A 200 response is not proof of geo data (mirror error pages, truncated bodies).
-        // Decode both candidates before they can replace the installed files.
-        let (geoip_tmp, geosite_tmp) = tokio::task::spawn_blocking(move || {
-            calibox_route::validate_geo_file(geoip_tmp.path(), calibox_route::GeoFileKind::Ip)
-                .context("downloaded geoip.dat is not valid geo data")?;
-            calibox_route::validate_geo_file(geosite_tmp.path(), calibox_route::GeoFileKind::Site)
-                .context("downloaded geosite.dat is not valid geo data")?;
-            anyhow::Ok((geoip_tmp, geosite_tmp))
-        })
-        .await
-        .context("geo validation task failed")??;
-
-        let geoip_dst = geo_destination(data_dir, "geoip.dat")?;
-        let geosite_dst = geo_destination(data_dir, "geosite.dat")?;
-        if files_identical(geoip_tmp.path(), &geoip_dst)
-            && files_identical(geosite_tmp.path(), &geosite_dst)
-        {
+        let downloads = files.into_iter().map(|(artifact, file, format)| {
+            let client = &client;
+            async move {
+                let tmp = download(client, artifact, MAX_GEO_BYTES, data_dir).await?;
+                // A 200 response is not proof of geo data (mirror error pages, truncated
+                // bodies). Decode every candidate before it can replace the installed file.
+                tokio::task::spawn_blocking(move || {
+                    calibox_route::validate_geo_file(tmp.path(), format)
+                        .with_context(|| format!("downloaded {file} is not valid"))?;
+                    anyhow::Ok((tmp, file))
+                })
+                .await
+                .context("geo validation task failed")?
+            }
+        });
+        let mut changed = Vec::new();
+        for (tmp, file) in futures_util::future::try_join_all(downloads).await? {
+            let destination = geo_destination(data_dir, file)?;
+            if !files_identical(tmp.path(), &destination) {
+                changed.push((tmp, destination));
+            }
+        }
+        if changed.is_empty() {
             return Ok(false);
         }
 
-        replace_pair_with_rollback(data_dir, geoip_tmp, &geoip_dst, geosite_tmp, &geosite_dst)?;
+        let snapshot = GeoSnapshot::take(data_dir)?;
+        for (tmp, destination) in changed {
+            if let Err(error) = tmp.persist(&destination) {
+                snapshot.restore()?;
+                bail!("replace {}: {}", destination.display(), error.error);
+            }
+        }
         Ok(true)
     }
 
@@ -308,7 +305,7 @@ impl GeoSnapshot {
         fs::create_dir_all(data_dir)
             .with_context(|| format!("create data_dir {}", data_dir.display()))?;
         let mut snapshot = Self { files: Vec::new() };
-        for name in ["geoip.dat", "geosite.dat"] {
+        for (_, name, _) in GEO_FILES {
             let dst = geo_destination(data_dir, name)?;
             let backup = if dst.is_file() {
                 let bak = reserve_sibling_path(data_dir, ".geo-prev-")?;
@@ -330,7 +327,14 @@ impl GeoSnapshot {
         let mut result = Ok(());
         for (dst, backup) in self.files.drain(..) {
             let step = match backup {
-                Some(bak) => fs::rename(&bak, &dst),
+                Some(bak) => {
+                    let step = fs::rename(&bak, &dst);
+                    if step.is_ok() {
+                        // Renaming between links to the same unchanged file does nothing.
+                        let _ = fs::remove_file(&bak);
+                    }
+                    step
+                }
                 None => match fs::remove_file(&dst) {
                     Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
                     _ => Ok(()),
@@ -736,44 +740,6 @@ fn replace_executable_path(staged: tempfile::TempPath, target: &Path) -> Result<
             }
         }
     }
-}
-
-fn replace_pair_with_rollback(
-    dir: &Path,
-    first_tmp: NamedTempFile,
-    first_dst: &Path,
-    second_tmp: NamedTempFile,
-    second_dst: &Path,
-) -> Result<()> {
-    let first_had_orig = first_dst.exists();
-    let first_bak = if first_had_orig {
-        let bak = reserve_sibling_path(dir, ".geo-bak-")?;
-        fs::rename(first_dst, &bak).with_context(|| format!("backup {}", first_dst.display()))?;
-        Some(bak)
-    } else {
-        None
-    };
-
-    if let Err(e) = first_tmp.persist(first_dst) {
-        if let Some(bak) = &first_bak {
-            let _ = fs::rename(bak, first_dst);
-        }
-        return Err(anyhow!("replace {}: {}", first_dst.display(), e.error));
-    }
-
-    if let Err(e) = second_tmp.persist(second_dst) {
-        if let Some(bak) = &first_bak {
-            let _ = fs::rename(bak, first_dst);
-        } else {
-            let _ = fs::remove_file(first_dst);
-        }
-        return Err(anyhow!("replace {}: {}", second_dst.display(), e.error));
-    }
-
-    if let Some(bak) = first_bak {
-        let _ = fs::remove_file(bak);
-    }
-    Ok(())
 }
 
 fn lexical_normalize(path: &Path) -> PathBuf {
@@ -1339,6 +1305,8 @@ mod tests {
         fs::rename(&staged, &ip).unwrap();
         fs::write(&site, b"new-site").unwrap();
         snapshot.restore().unwrap();
+        // An untouched file leaves no backup behind either.
+        GeoSnapshot::take(dir.path()).unwrap().restore().unwrap();
         assert_eq!(fs::read(&ip).unwrap(), b"old-ip");
         assert!(!site.exists());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
@@ -1443,6 +1411,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn databases_update_one_by_one_or_together() {
+        use maxminddb_writer::{Database, metadata::IpVersion, paths::IpAddrWithMask};
+        let mmdb = |key: &'static str, value: &'static str| {
+            let mut db = Database::default();
+            db.metadata.ip_version = IpVersion::V4;
+            let data = db
+                .insert_value(std::collections::HashMap::from([(key, value)]))
+                .unwrap();
+            db.insert_node("203.0.113.0/24".parse::<IpAddrWithMask>().unwrap(), data);
+            let mut bytes = Vec::new();
+            db.write_to(&mut bytes).unwrap();
+            bytes
+        };
+        let asn = mmdb("asn", "AS64500");
+        let mut routes = HashMap::new();
+        for (path, body) in [
+            ("/geoip.dat", sample_geoip()),
+            ("/asn", asn.clone()),
+            ("/country", mmdb("country", "CN")),
+        ] {
+            let resp = MockResp { status: "200 OK", headers: vec![], body };
+            routes.insert(path.into(), resp);
+        }
+        let base = spawn_server(routes).await;
+        let source = |path: &str| {
+            Some(Artifact { url: format!("{base}{path}"), ..Default::default() })
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let updates = Updates {
+            geoip: source("/geoip.dat"),
+            asn: source("/asn"),
+            ..Default::default()
+        };
+        assert!(updates.apply("asn", dir.path(), None, None).await.unwrap());
+        assert_eq!(fs::read(dir.path().join("ASN.mmdb")).unwrap(), asn);
+        assert!(!dir.path().join("geoip.dat").exists());
+        assert!(!updates.apply("asn", dir.path(), None, None).await.unwrap());
+        assert!(updates.apply("geosite", dir.path(), None, None).await.is_err());
+        assert!(updates.apply("geo", dir.path(), None, None).await.unwrap());
+        assert!(dir.path().join("geoip.dat").exists());
+
+        for wrong in ["/country", "/geoip.dat"] {
+            let updates = Updates { asn: source(wrong), ..Default::default() };
+            assert!(updates.apply("asn", dir.path(), None, None).await.is_err());
+        }
+        assert_eq!(fs::read(dir.path().join("ASN.mmdb")).unwrap(), asn);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[tokio::test]
     async fn ui_upgrade_replaces_safely_and_blocks_zip_attacks() {
         let good_zip = make_zip(&[
             ("index.html", b"<h1>v2</h1>"),
@@ -1537,55 +1555,28 @@ mod tests {
     }
 
     #[test]
-    fn validate_checks_paired_geo_auto_settings_and_initial_delay() {
+    fn validate_checks_each_source_and_initial_delay() {
         use calibox_config::UpdateInterval;
 
+        // Every database stands alone.
+        let source = |url: &str, secs| {
+            Some(Artifact {
+                url: url.into(),
+                interval: UpdateInterval::from_secs(secs).unwrap(),
+                ..Default::default()
+            })
+        };
         let ok = Updates {
-            enable_auto: true,
-            interval: UpdateInterval::from_secs(3600).unwrap(),
-            geoip: Some(Artifact {
-                url: "https://example.com/geoip.dat".into(),
-                interval: Some(UpdateInterval::from_secs(7200).unwrap()),
-                ..Default::default()
-            }),
-            geosite: Some(Artifact {
-                url: "https://example.com/geosite.dat".into(),
-                interval: Some(UpdateInterval::from_secs(7200).unwrap()),
-                ..Default::default()
-            }),
+            geoip: source("https://example.com/geoip.dat", 600),
+            asn: source("https://example.com/ASN.mmdb", 1200),
             ..Default::default()
         };
         assert!(validate(&ok).is_ok());
-
-        let mismatch_auto = Updates {
-            geoip: Some(Artifact {
-                url: "https://example.com/geoip.dat".into(),
-                enable_auto: Some(true),
-                ..Default::default()
-            }),
-            geosite: Some(Artifact {
-                url: "https://example.com/geosite.dat".into(),
-                enable_auto: Some(false),
-                ..Default::default()
-            }),
+        let insecure = Updates {
+            asn: source("http://example.com/ASN.mmdb", 600),
             ..Default::default()
         };
-        assert!(validate(&mismatch_auto).is_err());
-
-        let mismatch_interval = Updates {
-            geoip: Some(Artifact {
-                url: "https://example.com/geoip.dat".into(),
-                interval: Some(UpdateInterval::from_secs(600).unwrap()),
-                ..Default::default()
-            }),
-            geosite: Some(Artifact {
-                url: "https://example.com/geosite.dat".into(),
-                interval: Some(UpdateInterval::from_secs(1200).unwrap()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        assert!(validate(&mismatch_interval).is_err());
+        assert!(validate(&insecure).is_err());
 
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().join("data");
@@ -1593,7 +1584,7 @@ mod tests {
         fs::create_dir_all(&data_dir).unwrap();
         fs::create_dir_all(&ui_dir).unwrap();
         assert_eq!(
-            initial_delay("geo", Duration::from_secs(3600), &data_dir, Some(&ui_dir)),
+            initial_delay("geoip", Duration::from_secs(3600), &data_dir, Some(&ui_dir)),
             Duration::ZERO
         );
         assert_eq!(
@@ -1602,10 +1593,15 @@ mod tests {
         );
 
         fs::write(data_dir.join("geoip.dat"), b"ip").unwrap();
-        fs::write(data_dir.join("geosite.dat"), b"site").unwrap();
+        for missing in ["geosite", "asn"] {
+            assert_eq!(
+                initial_delay(missing, Duration::from_secs(3600), &data_dir, None),
+                Duration::ZERO
+            );
+        }
         fs::write(ui_dir.join("index.html"), b"ui").unwrap();
         assert!(
-            initial_delay("geo", Duration::from_secs(3600), &data_dir, Some(&ui_dir))
+            initial_delay("geoip", Duration::from_secs(3600), &data_dir, Some(&ui_dir))
                 > Duration::from_secs(3500)
         );
         assert!(
@@ -1620,7 +1616,9 @@ mod tests {
         let empty = Updates::default();
         assert!(empty.apply("unknown", dir.path(), None, None).await.is_err());
         assert!(empty.apply("core", dir.path(), None, None).await.is_err());
-        assert!(empty.apply("geo", dir.path(), None, None).await.is_err());
+        for kind in ["geo", "geoip", "geosite", "asn"] {
+            assert!(empty.apply(kind, dir.path(), None, None).await.is_err());
+        }
         assert!(empty.apply("ui", dir.path(), None, None).await.is_err());
     }
 

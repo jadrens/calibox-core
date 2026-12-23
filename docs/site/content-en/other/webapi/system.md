@@ -28,7 +28,7 @@ Returns a fixed greeting, used by clients to detect the API.
 
 ## `GET /warnings`
 
-Lists functions that were turned off or changed because the core lacks a privilege; see [`on-unprivileged`](/docs/config/config/#config-on-unprivileged).
+Lists functions that were turned off or changed because the core lacks a privilege; see [`on-unprivileged`](/docs/config/config/#config-on-unprivileged). `tcp_cc.not_loaded` means that the [eBPF congestion control](/docs/config/outbounds/direct/#tcp-congestion) could not be loaded, for the reason in `message`.
 
 ```json
 {
@@ -83,7 +83,7 @@ curl -X POST -H "Authorization: Bearer $CALIBOX_SECRET" http://127.0.0.1:19090/r
 | `204` | The restart begins shortly after the answer |
 | `400` | The configuration is invalid or the body is not empty. The core keeps running |
 
-All connections and streams close. The process replaces itself and keeps its process ID. On Windows, and when the TUN device comes from the host system, the core only reloads the configuration. Runtime changes that were not [saved](/docs/other/webapi/configs/#get-/configs/overrides) are lost.
+All connections and streams close. The process replaces itself and keeps its process ID. On Windows, and when the TUN device comes from the host system, the core only reloads the configuration. Runtime changes that were not [saved](/docs/other/webapi/configs/#get-configs-overrides) are lost.
 
 ## `POST /network/changed`
 
@@ -104,7 +104,7 @@ The new file must fit the platform and accept the current configuration. If the 
 
 ## `POST /upgrade/geo`
 
-Downloads `geoip.dat` and `geosite.dat` and loads them into the rules. Both sources must be set. Connections stay open. If the new files cannot be loaded, the old ones are restored. The status codes are those of `POST /upgrade`.
+Downloads `geoip.dat`, `geosite.dat` and `ASN.mmdb`, as far as their sources are set, and loads them into the rules. At least one source must be set. Connections stay open. If the new files cannot be loaded, the old ones are restored. The status codes are those of `POST /upgrade`.
 
 ## `POST /upgrade/ui`
 

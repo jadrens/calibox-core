@@ -13,6 +13,7 @@ pub use cache::{Algorithm, Cache};
 pub use hosts::{Addresses, Hosts};
 pub use lab::{DnsLabConfig, DnsLabQ2Type, DnsLabStrategy, build_lab_dns_query};
 mod server;
+mod tunnel;
 mod upstream;
 use anyhow::{Context, Result, ensure};
 use parking_lot::{Mutex, RwLock};
@@ -186,8 +187,10 @@ impl Config {
 }
 
 pub use debug::DnsPerf;
-pub use dial::{QueryNode, QueryOrigin, QueryRoute, Retired, RouteQuery};
+pub use dial::{FindOutbound, QueryNode, QueryOrigin, QueryRoute, Retired, RouteQuery};
 pub use server::{Resolver, prepare, serve};
+pub use tunnel::TunnelResolver;
+pub use upstream::{outbound_server, resolve_ca_in_spec};
 pub use filter::{CompileRules, RuleMatcher, RuleScope};
 
 /// Whether `pattern` is a valid name pattern. Rules are not checked here.

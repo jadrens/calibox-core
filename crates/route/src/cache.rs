@@ -3,7 +3,8 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::{Context, Predicate, RuleInfo};
+use crate::predicate::OriginTest;
+use crate::{Context, Origin, Predicate, RuleInfo};
 
 /// Context dimensions actually referenced by a compiled router's static rules.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -15,6 +16,12 @@ pub struct CacheKeyMask {
     pub source_ip: bool,
     pub user: bool,
     pub src_port: bool,
+    pub in_port: bool,
+    pub interface: bool,
+    pub dscp: bool,
+    pub mark: bool,
+    pub gid: bool,
+    pub protocol: bool,
 }
 
 impl CacheKeyMask {
@@ -27,11 +34,21 @@ impl CacheKeyMask {
             | Predicate::Keyword(_)
             | Predicate::DomainRegex(_)
             | Predicate::GeoSite(_, _) => {}
-            Predicate::Cidr { source, .. } | Predicate::GeoIp { source, .. } => {
+            Predicate::Cidr { source, .. }
+            | Predicate::GeoIp { source, .. }
+            | Predicate::Ip { source, .. } => {
                 if *source {
                     self.source_ip = true;
                 }
             }
+            Predicate::Origin(test) => match test {
+                OriginTest::Port(_) => self.in_port = true,
+                OriginTest::Interface(_) => self.interface = true,
+                OriginTest::Dscp(_) => self.dscp = true,
+                OriginTest::Mark(_) => self.mark = true,
+                OriginTest::Gid(_) => self.gid = true,
+                OriginTest::Protocol(_) => self.protocol = true,
+            },
             Predicate::Port { source, .. } => {
                 if *source {
                     self.src_port = true;
@@ -70,6 +87,7 @@ pub(crate) struct RouteCacheKey {
     source_ip: Option<IpAddr>,
     user: Option<Box<str>>,
     user_id: Option<Box<str>>,
+    origin: Origin,
 }
 
 pub(crate) fn build_key(
@@ -128,6 +146,14 @@ pub(crate) fn build_key(
             ctx.user_id.as_deref().map(Into::into)
         } else {
             None
+        },
+        origin: Origin {
+            port: ctx.origin.port.filter(|_| mask.in_port),
+            interface: ctx.origin.interface.clone().filter(|_| mask.interface),
+            dscp: ctx.origin.dscp.filter(|_| mask.dscp),
+            mark: ctx.origin.mark.filter(|_| mask.mark),
+            gid: ctx.origin.gid.filter(|_| mask.gid),
+            protocol: ctx.origin.protocol.filter(|_| mask.protocol),
         },
     }
 }
@@ -479,6 +505,7 @@ mod tests {
             user_id: Some("u1".into()),
             network: "tcp".into(),
             process: Some("/usr/bin/curl".into()),
+            origin: Default::default(),
         }
     }
 
@@ -495,6 +522,7 @@ mod tests {
             source_ip: None,
             user: None,
             user_id: None,
+            origin: Default::default(),
         }
     }
 

@@ -38,8 +38,8 @@ export const MODE_OPTIONS: SelectOption[] = [
   ['direct', 'Direct'],
 ];
 
-export const FIND_PROCESS_MODE_OPTIONS: SelectOption[] = [
-  ['strict', 'Strict'],
+export const FIND_PROCESS_OPTIONS: SelectOption[] = [
+  ['on-demand', 'On Demand'],
   ['always', 'Always'],
   ['off', 'Off'],
 ];
@@ -139,7 +139,7 @@ export function getBackendContent(version: { version?: string } | undefined) {
 const OVERRIDE_KEY_I18N: Record<string, string> = {
   mode: 'mode',
   'log-level': 'log_level',
-  'find-process-mode': 'find_process_mode',
+  'find-process': 'find_process',
   sniffing: 'tls_sniffing',
   'unified-delay': 'unified_delay',
   'allow-lan': 'allow_lan',

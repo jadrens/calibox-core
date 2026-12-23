@@ -16,6 +16,8 @@ calibox-config = { path = "../config" }
 calibox-direct-lab = { path = "../direct-lab" }
 calibox-proxy = { path = "../proxy" }
 calibox-hy2 = { path = "../hy2" }
+calibox-tailscale = { path = "../tailscale" }
+calibox-wireguard = { path = "../wireguard" }
 calibox-dirtls = { path = "../dirtls" }
 calibox-adtp = { path = "../adtp" }
 

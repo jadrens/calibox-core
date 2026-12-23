@@ -52,6 +52,9 @@ impl std::error::Error for Retired {}
 /// Decides how to look up a domain. Set by the engine, which knows the outbounds.
 pub type RouteQuery = dyn Fn(&str, QueryOrigin) -> Result<QueryRoute> + Send + Sync;
 
+/// Finds the outbound of a `ts://` server. Set by the engine.
+pub type FindOutbound = dyn Fn(&str) -> Result<Arc<dyn Handler>> + Send + Sync;
+
 #[derive(Clone)]
 pub struct QueryNode {
     pub name: Arc<str>,

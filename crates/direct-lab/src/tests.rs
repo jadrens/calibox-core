@@ -1950,6 +1950,7 @@ async fn syn_bait_fail_open_connects_over_loopback() {
         source: "127.0.0.1:0".parse().unwrap(),
         host: "127.0.0.1".to_owned(),
         port: addr.port(),
+        ingress: Default::default(),
     };
     let mut stream = dialer.connect(flow.clone()).await.unwrap();
     stream.write_all(b"ping").await.unwrap();

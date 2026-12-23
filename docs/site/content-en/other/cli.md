@@ -61,6 +61,25 @@ Error: invalid YAML configuration at line 2, column 41: inbounds[0].listen: inva
 
 > Note: `--check` does not open listening ports, so a port that is already in use is only reported at startup.
 
+## Converting a Configuration
+
+```sh
+calibox-core convert -o config.yaml profile.json
+```
+
+Converts a Clash (Mihomo), Xray or sing-box configuration, detecting the format. The input is a file, or standard input if it is missing or `-`. The result is validated before it is written, and an output file is readable only by its owner.
+
+| Option | Description |
+| --- | --- |
+| `-o`, `--output <path>` | Write to a file instead of standard output. |
+| `--from <format>` | `clash`, `xray`, `sing-box` or `calibox`. Detected by default. |
+| `--work-dir <dir>` | Where `RULE-SET` and `LUA` files are looked up. Without it these rules are left out. |
+| `--vpn` | For unprivileged use behind an Android VPN: no ports below `1024` and no TPROXY. |
+| `--no-defaults` | Do not add a missing controller, DNS servers or groups. |
+| `--no-ipv6` | Turn off IPv6 in DNS. |
+
+Anything the core does not support is left out and reported on stderr as a `warning:` line, for example VMess, Trojan and TUIC nodes, gRPC transports, and REALITY without Vision. A node whose upstream hop is left out is left out too, rather than dialed directly. Automatic groups (`url-test`, `urltest`, balancers) become `select` groups. TUN settings are not converted.
+
 ## Signals
 
 | Signal | Action |

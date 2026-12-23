@@ -52,7 +52,8 @@ const DEFAULT_RELAY_BUFFER_SIZE: usize = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Each operation transfers exactly one raw IP packet, without a TUN PI header.
-pub(crate) trait PacketDevice {
+#[allow(async_fn_in_trait)]
+pub trait PacketDevice {
     async fn read_packet(&self, buf: &mut [u8]) -> io::Result<usize>;
     async fn write_packet(&self, packet: &[u8]) -> io::Result<usize>;
 }
@@ -72,11 +73,13 @@ pub(super) enum Incoming<'a> {
     Tcp {
         source: SocketAddr,
         target: SocketAddr,
+        dscp: u8,
         segment: TcpSlice<'a>,
     },
     Udp {
         source: SocketAddr,
         target: SocketAddr,
+        dscp: u8,
         data: &'a [u8],
     },
     IcmpLocal {
@@ -142,6 +145,10 @@ fn parse<'a>(
     if ip.is_fragmenting_payload() || !filters.is_allowed(&source, &target) {
         return None;
     }
+    let dscp = match &ip {
+        IpSlice::Ipv4(ip) => ip.header().dcp().value(),
+        IpSlice::Ipv6(ip) => ip.header().traffic_class() >> 2,
+    };
     let payload = ip.payload();
     match payload.ip_number {
         IpNumber::TCP => {
@@ -149,6 +156,7 @@ fn parse<'a>(
             Some(Incoming::Tcp {
                 source: SocketAddr::new(source, segment.source_port()),
                 target: SocketAddr::new(target, segment.destination_port()),
+                dscp,
                 segment,
             })
         }
@@ -158,6 +166,7 @@ fn parse<'a>(
             Some(Incoming::Udp {
                 source: SocketAddr::new(source, datagram.source_port()),
                 target: SocketAddr::new(target, datagram.destination_port()),
+                dscp,
                 data: datagram.payload(),
             })
         }
@@ -277,13 +286,17 @@ impl Dispatcher {
             .ok()
     }
 
-    fn flow(&self, source: SocketAddr, target: SocketAddr) -> Flow {
+    fn flow(&self, source: SocketAddr, target: SocketAddr, dscp: Option<u8>) -> Flow {
         Flow {
             user: None,
             inbound: self.inbound.clone(),
             source,
             host: target.ip().to_string(),
             port: target.port(),
+            ingress: calibox_transport::Ingress {
+                dscp,
+                ..Default::default()
+            },
         }
     }
 
@@ -293,9 +306,10 @@ impl Dispatcher {
         mut client: impl calibox_transport::Io,
         source: SocketAddr,
         target: SocketAddr,
+        dscp: u8,
     ) -> Result<()> {
-        let (mut upstream, close) =
-            timeout(TIMEOUT, self.handler.open_tcp(self.flow(source, target)))
+        let flow = self.flow(source, target, Some(dscp));
+        let (mut upstream, close) = timeout(TIMEOUT, self.handler.open_tcp(flow))
                 .await
                 .context("TCP connect timeout")??;
         let buf_size = self.relay_buffer_size;
@@ -318,11 +332,12 @@ impl Dispatcher {
         client: tokio::net::TcpStream,
         source: SocketAddr,
         target: SocketAddr,
+        dscp: Option<u8>,
     ) -> Result<()> {
-        self.handler
+        calibox_transport::Tagged::accepted(&self.handler, &client)
             .relay_tcp(
                 client,
-                self.flow(source, target),
+                self.flow(source, target, dscp),
                 calibox_transport::TcpReply::default(),
             )
             .await
@@ -335,11 +350,12 @@ impl Dispatcher {
         key: K,
         source: SocketAddr,
         target: SocketAddr,
+        dscp: Option<u8>,
         data: Vec<u8>,
     ) where
         K: Clone + Eq + std::hash::Hash + Send + 'static,
     {
-        sessions.send(key, &self.handler, self.flow(source, target), data);
+        sessions.send(key, &self.handler, self.flow(source, target, dscp), data);
     }
 
     fn udp(
@@ -347,12 +363,13 @@ impl Dispatcher {
         sessions: &mut calibox_transport::udp::Sessions<Endpoints>,
         source: SocketAddr,
         target: SocketAddr,
+        dscp: Option<u8>,
         data: Vec<u8>,
     ) {
         sessions.send(
             Endpoints { source, target },
             &self.handler,
-            self.flow(source, target),
+            self.flow(source, target, dscp),
             data,
         );
     }
@@ -466,6 +483,7 @@ fn tcp_rst_packet(
 }
 
 struct TcpConnState {
+    dscp: u8,
     pending_permit: Option<OwnedSemaphorePermit>,
     client_next_seq: u32,
     server_next_seq: Option<u32>,
@@ -484,8 +502,9 @@ impl Drop for TcpConnGuard {
     }
 }
 
-#[cfg(any(test, target_os = "macos", target_os = "windows"))]
-pub(crate) async fn run(
+/// Runs the stack on any source of IP packets. Only the `smoltcp` stack works without a real
+/// interface. Reads must be cancellation safe.
+pub async fn run(
     device: impl PacketDevice,
     config: Config,
     inbound: String,
@@ -592,6 +611,7 @@ async fn run_with_mode(
                         Some(Incoming::Tcp {
                             source,
                             target,
+                            dscp,
                             segment,
                         }) => {
                             let endpoints = Endpoints { source, target };
@@ -617,6 +637,7 @@ async fn run_with_mode(
                                     endpoints,
                                     TcpConnState {
                                         pending_permit: Some(permit),
+                                        dscp,
                                         client_next_seq: next_seq,
                                         server_next_seq: None,
                                         last_seen: now,
@@ -636,8 +657,8 @@ async fn run_with_mode(
                                 }
                             }
                         }
-                        Some(Incoming::Udp { source, target, data }) => {
-                            dispatcher.udp(&mut udp, source, target, data.to_vec());
+                        Some(Incoming::Udp { source, target, dscp, data }) => {
+                            dispatcher.udp(&mut udp, source, target, Some(dscp), data.to_vec());
                         }
                         Some(Incoming::IcmpLocal { reply }) => {
                             if let Err(error) = write_fragmented(&device, reply, mtu).await {
@@ -711,6 +732,7 @@ async fn run_with_mode(
                         }
                         continue;
                     };
+                    let dscp = active_tcp.get(&endpoints).map_or(0, |state| state.dscp);
                     let dispatcher = dispatcher.clone();
                     let closed_tx = closed_tx.clone();
                     tcp.spawn(async move {
@@ -719,7 +741,7 @@ async fn run_with_mode(
                             failed: true,
                             closed_tx,
                         };
-                        let result = dispatcher.tcp(slot, stream, source, target).await;
+                        let result = dispatcher.tcp(slot, stream, source, target, dscp).await;
                         guard.failed = result.is_err();
                         result
                     });

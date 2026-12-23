@@ -294,6 +294,7 @@ async fn authorized_reality_borrows_target_with_xver_v1() -> Result<()> {
             inbound: "test".into(),
             host: "example.com".into(),
             port: 80,
+            ingress: Default::default(),
         })
         .await?;
     let msg = b"hello through reality with xver=1";
@@ -404,6 +405,7 @@ async fn reality_caches_target_template_across_connections() -> Result<()> {
                 inbound: "test".into(),
                 host: "example.com".into(),
                 port: 80,
+                ingress: Default::default(),
             })
             .await?;
         let msg = format!("cached-reality-{i}");
@@ -463,6 +465,7 @@ async fn reality_succeeds_when_target_returns_hrr_or_is_unreachable() -> Result<
             inbound: "test".into(),
             host: "example.com".into(),
             port: 80,
+            ingress: Default::default(),
         })
         .await?;
     let msg = b"hrr-resilient-reality";
@@ -496,6 +499,7 @@ async fn reality_succeeds_when_target_returns_hrr_or_is_unreachable() -> Result<
             inbound: "test".into(),
             host: "example.com".into(),
             port: 80,
+            ingress: Default::default(),
         })
         .await?;
     let msg = b"unreachable-target-resilient-reality";
@@ -597,6 +601,7 @@ async fn reality_target_probe_collects_multiple_separate_encrypted_records() -> 
             inbound: "test".into(),
             host: "example.com".into(),
             port: 80,
+            ingress: Default::default(),
         })
         .await?;
     let msg = b"multi-record-separate-template";
@@ -674,6 +679,7 @@ async fn fragmented_reality_client_hello_authenticates() -> Result<()> {
             inbound: "test".into(),
             host: "example.com".into(),
             port: 80,
+            ingress: Default::default(),
         })
         .await?;
     let msg = b"fragmented-reality-client-hello-ok";

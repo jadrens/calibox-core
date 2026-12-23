@@ -159,6 +159,7 @@ fn flow(host: &str) -> Flow {
         source: SocketAddr::from(([192, 0, 2, 42], 5555)),
         host: host.into(),
         port: 443,
+        ingress: Default::default(),
     }
 }
 
@@ -1084,6 +1085,7 @@ async fn udp_fullcone_shares_endpoint_and_preserves_third_party_reply_peer() -> 
             source: SocketAddr::from(([192, 0, 2, 42], 5555)),
             host: addr_a.ip().to_string(),
             port: addr_a.port(),
+            ingress: Default::default(),
         })
         .await?
         .context("missing UDP association")?;
@@ -1117,6 +1119,7 @@ async fn udp_fullcone_shares_endpoint_and_preserves_third_party_reply_peer() -> 
         source: SocketAddr::from(([192, 0, 2, 42], source)),
         host: target.ip().to_string(),
         port: target.port(),
+        ingress: Default::default(),
     };
     let mut second = outbound
         .associate(local(5555, addr_c))
@@ -1469,6 +1472,7 @@ async fn selects_certificate_by_sni_exact_wildcard_and_default() -> Result<()> {
         source: SocketAddr::from(([192, 0, 2, 10], 40000)),
         host: "echo.invalid".into(),
         port: 443,
+        ingress: Default::default(),
     };
     let dial = |extra: Value| {
         let flow = flow.clone();

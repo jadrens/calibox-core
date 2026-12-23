@@ -88,7 +88,7 @@ curl -G -H "Authorization: Bearer $CALIBOX_SECRET" \
 | `url` | string | Required | `http://` or `https://`, without credentials |
 | `timeout` | integer | `5000` | Milliseconds, `1` to `60000` |
 | `expected` | string | Any status | Accepted status codes: `204`, `200-299`, or several separated by `/` or `,` |
-| `unified` | boolean | `unified-delay` in the [configuration](/docs/other/webapi/configs/#patch-/configs) | `true` measures only one HTTP round trip; `false` also counts connecting and TLS |
+| `unified` | boolean | `unified-delay` in the [configuration](/docs/other/webapi/configs/#patch-configs) | `true` measures only one HTTP round trip; `false` also counts connecting and TLS |
 
 ```json
 { "delay": 36 }
@@ -103,7 +103,7 @@ curl -G -H "Authorization: Bearer $CALIBOX_SECRET" \
 | `404` | Unknown name |
 | `504` | No answer in time, connection error or unexpected status |
 
-The result is added to `history`, also after a failure. For a group, the tested node gets the entry too. With [`enable-save-test-history`](/docs/config/config/), it is saved in `history.db`.
+The result is added to `history`, also after a failure. For a group, the tested node gets the entry too. With [`config.persist.test-history`](/docs/config/config/), it is saved in `history.db`.
 
 ## `GET /group`
 
@@ -126,7 +126,7 @@ Returns only the groups, as a list. The entries are the same as in `/proxies`.
 
 ## `GET /group/{name}/delay`
 
-Tests all members of a group at the same time. The parameters are those of [`GET /proxies/{name}/delay`](#get-/proxies/{name}/delay).
+Tests all members of a group at the same time. The parameters are those of [`GET /proxies/{name}/delay`](#get-proxies-name-delay).
 
 ```json
 { "DIRECT": 21, "edge": 36, "edge-2": 0 }

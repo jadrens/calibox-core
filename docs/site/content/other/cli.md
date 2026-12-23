@@ -61,6 +61,25 @@ Error: invalid YAML configuration at line 2, column 41: inbounds[0].listen: inva
 
 > 注意：`--check` 不会监听端口，因此端口被占用的问题要到启动时才会报错．
 
+## 转换配置
+
+```sh
+calibox-core convert -o config.yaml profile.json
+```
+
+转换 Clash（Mihomo）、Xray 或 sing-box 配置，自动识别格式。输入为文件；省略或写 `-` 时读取标准输入。结果通过校验后才会写出，输出文件仅所有者可读。
+
+| 选项 | 说明 |
+| --- | --- |
+| `-o`、`--output <path>` | 写入文件，而不是标准输出。 |
+| `--from <format>` | `clash`、`xray`、`sing-box` 或 `calibox`。默认自动识别。 |
+| `--work-dir <dir>` | 查找 `RULE-SET` 和 `LUA` 文件的目录。不指定时会略过这些规则。 |
+| `--vpn` | 用于 Android VPN 下的免 Root 运行：不使用 `1024` 以下端口和 TPROXY。 |
+| `--no-defaults` | 不补全缺少的控制器、DNS 服务器和分组。 |
+| `--no-ipv6` | 关闭 DNS 的 IPv6。 |
+
+内核不支持的内容会被略过，并在 stderr 中以 `warning:` 行列出，例如 VMess、Trojan、TUIC 节点、gRPC 传输，以及未启用 Vision 的 REALITY。如果节点的前置代理被略过，该节点也会被略过，不会改为直连。自动分组（`url-test`、`urltest`、负载均衡器）会变成 `select` 分组。TUN 设置不会转换。
+
 ## 信号
 
 | 信号 | 作用 |
@@ -78,4 +97,4 @@ kill -HUP "$(pidof calibox-core)"
 
 终端日志的过滤规则，例如 `debug` 或 `info,calibox=debug`．设置后覆盖 [`config.log-level`](/docs/config/config/)．
 
-以服务方式运行时，参考 [systemd 服务模板](/docs/other/architecture/#systemd-服务模板)．
+以服务方式运行时，参考 [systemd 服务模板](/docs/other/architecture/#systemd-fu-wu-mu-ban)．

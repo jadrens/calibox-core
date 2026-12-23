@@ -10,8 +10,8 @@ route:
   - 'SLOT,default'
   - 'LUA,choose.lua,process,DIRECT'
   - 'AND,((DOMAIN,localhost),(NETWORK,TCP)),default'
-  - 'IP-CIDR,127.0.0.0/8,DIRECT,no-resolve'
-  - 'GEOIP,LAN,DIRECT,no-resolve'
+  - 'DST-IP-CIDR,127.0.0.0/8,DIRECT,no-resolve'
+  - 'DST-GEOIP,LAN,DIRECT,no-resolve'
   - 'GEOSITE,cn,DIRECT'
   - 'RULE-SET,lists/media.yaml,default,no-resolve'
   - 'MATCH,default'
@@ -29,26 +29,88 @@ The format is `TYPE,PAYLOAD,TARGET[,options]`. `MATCH` has no payload. Sub-rules
 | `DOMAIN-SUFFIX` | `DOMAIN-SUFFIX,example.org,proxy` | The domain and its subdomains |
 | `DOMAIN-KEYWORD` | `DOMAIN-KEYWORD,tracker,REJECT` | Substring match |
 | `DOMAIN-REGEX` | `DOMAIN-REGEX,^cdn[0-9]+\.example\.org$,proxy` | Rust `regex`, without lookaround or backreferences |
-| `IP-CIDR` / `IP-CIDR6` | `IP-CIDR,198.51.100.0/24,DIRECT,no-resolve` | Destination CIDR; accepts `,src` and `,no-resolve` |
+| `DOMAIN-WILDCARD` | `DOMAIN-WILDCARD,*.cdn-?.example.org,proxy` | `*` is any text, including dots and nothing; `?` is one character |
+| `DST-IP-CIDR` / `DST-IP-CIDR6` | `DST-IP-CIDR,198.51.100.0/24,DIRECT,no-resolve` | Destination CIDR; accepts `,no-resolve` |
 | `SRC-IP-CIDR` / `SRC-IP-CIDR6` | `SRC-IP-CIDR,203.0.113.0/24,DIRECT` | Source CIDR |
-| `GEOIP` | `GEOIP,CN,DIRECT,no-resolve` | `geoip.dat` or MMDB; `LAN` is built in; `!` negates |
+| `IP-SUFFIX` / `SRC-IP-SUFFIX` | `IP-SUFFIX,::aaaa:bbbb:cccc:dddd/64,proxy` | The last bits of the IP, e.g. a device whose IPv6 prefix changes; accepts `,no-resolve` |
+| `IP-VERSION` | `IP-VERSION,v6,proxy,no-resolve` | `v4` or `v6` destination |
+| `IP-ASN` / `SRC-IP-ASN` | `IP-ASN,13335/15169,proxy,no-resolve` | Autonomous system; needs an [ASN database](#asn-database) |
+| `DST-GEOIP` | `DST-GEOIP,CN,DIRECT,no-resolve` | `geoip.dat` or MMDB; `LAN` is built in; `!` negates |
 | `SRC-GEOIP` | `SRC-GEOIP,LAN,DIRECT` | GeoIP group of the source IP |
 | `GEOSITE` | `GEOSITE,video@cn@!ads,proxy` | `geosite.dat`; supports `@attr`, `@!attr` and `!` |
 | `DST-PORT` / `SRC-PORT` | `DST-PORT,80/443/8000-8100,proxy` | Ports and ranges, separated by `/` |
+| `IN-PORT` | `IN-PORT,1080/2000-2010,proxy` | Port of the inbound. An inbound can listen on [several ports](/docs/config/inbounds/#several-ports) |
+| `IN-INTERFACE` | `IN-INTERFACE,br-lan/eth0,proxy` | Network interface on which the connection arrived. See [Connection origin](#connection-origin) |
+| `DSCP` | `DSCP,46/8-10,proxy` | DSCP of the first packet, `0–63` |
+| `FWMARK` | `FWMARK,0x10/100-110,proxy` | Firewall mark, decimal or `0x` hex |
+| `PROTOCOL` | `PROTOCOL,ssh/stun,DIRECT` | `tls`, `dtls`, `quic`, `http`, `ssh`, `dns` or `stun`. See [Protocol detection](#protocol-detection) |
 | `NETWORK` | `NETWORK,UDP,proxy` | `TCP` / `UDP` / `ICMP` |
 | `IN-NAME` | `IN-NAME,local-http/local-socks,proxy` | List of inbound names |
 | `IN-USER` / `IN-USER-ID` | `IN-USER,alice/bob,vip` | Authenticated username / global `users[].id` |
 | `UID` | `UID,1000/2000-2005,proxy` | Socket UID; not available for raw TUN ICMP |
+| `GID` | `GID,1000/2000-2005,proxy` | Group of the local process |
 | `PROCESS-NAME` / `PROCESS-PATH` | `PROCESS-NAME,curl,proxy` | Process name (package name on Android) / path |
 | `PROCESS-NAME-REGEX` / `PROCESS-PATH-REGEX` | `PROCESS-NAME-REGEX,^(curl\|wget)$,proxy` | Case-insensitive regex |
 | `AND` / `OR` | `AND,((NETWORK,TCP),(DST-PORT,443)),proxy` | Can be nested up to depth `63` |
 | `NOT` | `NOT,((NETWORK,TCP)),proxy` | Accepts one sub-condition |
 | `RULE-SET` | `RULE-SET,lists/media.yaml,proxy,no-resolve` | Relative to `data-dir`; cannot be nested |
+| `SUB-RULE` | `SUB-RULE,(IN-USER,alice),rules/alice.yaml` | If the condition matches, checks the rules of a file. See [Sub-rules](#sub-rules) |
 | `LUA` | `LUA,choose.lua[,uid\|process],TARGET` | Sandboxed LuaJIT script |
 | `SLOT` | `SLOT,default` | Position for dynamic rules from `route.db` (`^[A-Za-z0-9_.-]{1,64}$`) |
 | `MATCH` | `MATCH,DIRECT` | Matches everything; top level only |
 
+On Android, `PROCESS-PATH` and `PROCESS-PATH-REGEX` are accepted but never match.
+
 Any top-level rule can carry a bandwidth weight and a rate limit after `TARGET`, e.g. `DOMAIN,api.example.org,proxy,p100:l100MiB2`. See [qos](/docs/config/qos/).
+
+## Sub-rules
+
+```yaml
+route:
+  - 'SUB-RULE,(IN-USER,alice),rules/alice.yaml'
+  - 'SUB-RULE,(AND,((NETWORK,UDP),(IN-PORT,1081))),rules/games'
+  - 'MATCH,default'
+```
+
+```yaml
+# <data-dir>/rules/alice.yaml
+payload:
+  - 'DOMAIN-SUFFIX,example.org,proxy'
+  - 'DST-GEOIP,CN,DIRECT'
+```
+
+The file is found and written like a `RULE-SET` file, but its rules are complete: each has a target. If none of them matches, matching continues after the `SUB-RULE`. End the file with `MATCH` to prevent that.
+
+A file can contain further `SUB-RULE` rules, but not `SLOT`.
+
+## Connection Origin
+
+`IN-INTERFACE`, `DSCP` and `FWMARK` are available on Linux and Android. An unknown value matches no rule.
+
+| Inbound | `IN-INTERFACE` | `DSCP` | `FWMARK` |
+| --- | --- | --- | --- |
+| `http`, `https`, `socks5`, `mixed`, and TCP of `ss` and `vless` | Yes | Yes | See below |
+| `tproxy` | Yes | Yes | UDP: yes, Linux 5.19 or later. TCP: see below |
+| TUN | The TUN device, or the real interface with `enable-auto-redirect` | Yes | See below |
+| `wireguard` | No | Yes, of the packet in the tunnel | No |
+| `hy2`, UDP of `ss`, ADTP transports | No | No | No |
+
+- For TCP, the kernel only passes on the mark of a packet if `sysctl net.ipv4.tcp_fwmark_accept=1` is set.
+- For a program on the same machine, `FWMARK` also matches the `SO_MARK` of its socket. This needs `CAP_NET_ADMIN`.
+- `GID`, and `FWMARK` of local sockets, need a lookup of the local socket, like `UID` and `PROCESS-*`. [`perf.route`](/docs/config/perf/#perf-route) controls it.
+
+## Protocol Detection
+
+`PROTOCOL` needs [`sniffer.enable`](/docs/config/sniffer/). Without it, the rule never matches.
+
+- With such a rule, the first data of every connection is checked, on all ports. `sniffer.sniff` only limits where domains are read. `skip-src-address` and `skip-dst-address` still apply.
+- `tls`, `http`, `ssh` and `dns` are recognized over TCP, `quic`, `dtls` and `dns` over UDP, and `stun` over both.
+- If the server speaks first, as in SMTP or MySQL, the connection is delayed by `sniffer.timeout` (`100` ms by default).
+- DNS queries that the core answers itself (`dns.enable-dns-hijack`) never reach `route`.
+
+## ASN Database
+
+`IP-ASN` reads `ASN.mmdb`, `GeoLite2-ASN.mmdb` or `GeoIP2-ASN.mmdb` from `data-dir`. The formats of MaxMind and IPinfo are supported. The file is only needed if there is such a rule; if it is missing then, the configuration is rejected. It can be updated with [`config.updates.asn`](/docs/config/config/#config-updates), but must exist when the core starts. With [`perf.route.find-geoasn: off`](/docs/config/perf/#perf-route), these rules are ignored.
 
 ## LUA Script
 
@@ -66,7 +128,7 @@ return function(f)
 end
 ```
 
-Script paths are relative to `data-dir` and cannot point outside it. The input table `f` contains `host`, `ip`, `port`, `source_ip`, `source_port`, `inbound`, `user`, `user_id` and `network`. The fields `uid`, `process_name` and `process_path` are optional.
+Script paths are relative to `data-dir` and cannot point outside it. The input table `f` contains `host`, `ip`, `port`, `source_ip`, `source_port`, `inbound`, `user`, `user_id` and `network`. The fields `uid`, `gid`, `process_name`, `process_path`, `in_port`, `in_interface`, `dscp`, `fwmark` and `protocol` are `nil` if unknown.
 
 Scripts run in a sandbox, implemented in `crates/route/src/lua.rs`:
 

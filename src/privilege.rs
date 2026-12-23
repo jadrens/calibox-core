@@ -44,7 +44,7 @@ fn inbound_transports(inbound: &Inbound) -> (bool, bool) {
         _ => {}
     }
     match inbound.node.kind.as_str() {
-        "hy2" => (false, true),
+        "hy2" | "wireguard" => (false, true),
         "ss" | "ss2022" => (
             true,
             inbound

@@ -766,6 +766,7 @@ mod tests {
             source: "127.0.0.1:31000".parse().unwrap(),
             host: "192.0.2.1".into(),
             port: 443,
+            ingress: Default::default(),
         };
         let (first, id) = pool.tunnel(&flow);
         flow.host = "192.0.2.2".into();
@@ -848,6 +849,7 @@ mod tests {
             source: "10.0.0.2:40000".parse().unwrap(),
             host: "a.example".into(),
             port: 443,
+            ingress: Default::default(),
         };
         let first = pool.claim_global(&flow);
         assert!(first.is_some());
@@ -1021,6 +1023,7 @@ mod tests {
                 source: src,
                 host: "192.0.2.10".into(),
                 port: 53,
+                ingress: Default::default(),
             })
             .await
             .unwrap()
@@ -1041,6 +1044,7 @@ mod tests {
                 source: src,
                 host: "alpha.example".into(),
                 port: 443,
+                ingress: Default::default(),
             })
             .await
             .unwrap()
@@ -1062,6 +1066,7 @@ mod tests {
                 source: src,
                 host: "beta.example".into(),
                 port: 443,
+                ingress: Default::default(),
             })
             .await
             .unwrap()
@@ -1085,6 +1090,7 @@ mod tests {
                 source: src,
                 host: "gamma.example".into(),
                 port: 443,
+                ingress: Default::default(),
             })
             .await
             .unwrap()
@@ -1116,6 +1122,7 @@ mod tests {
                 source: "10.0.0.1:41001".parse().unwrap(),
                 host: "one.example".into(),
                 port: 443,
+                ingress: Default::default(),
             })
             .await
             .unwrap()
@@ -1127,6 +1134,7 @@ mod tests {
                 source: "10.0.0.2:41002".parse().unwrap(),
                 host: "two.example".into(),
                 port: 443,
+                ingress: Default::default(),
             })
             .await
             .unwrap()
@@ -1158,6 +1166,7 @@ mod tests {
                 source: "10.0.0.3:41003".parse().unwrap(),
                 host: "three.example".into(),
                 port: 443,
+                ingress: Default::default(),
             })
             .await
             .unwrap()
@@ -1181,6 +1190,7 @@ mod tests {
                 source: "10.0.0.4:41004".parse().unwrap(),
                 host: "four.example".into(),
                 port: 443,
+                ingress: Default::default(),
             })
             .await
             .unwrap()
@@ -1217,6 +1227,7 @@ mod tests {
             source: source.parse().unwrap(),
             host: host.into(),
             port,
+            ingress: Default::default(),
         }
     }
 

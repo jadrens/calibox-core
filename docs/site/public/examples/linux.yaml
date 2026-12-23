@@ -8,6 +8,11 @@
 
 # perf:                                         # [可选] 性能档位、匹配算法、缓存与 SIMD 加速配置（省略字段均随 profile 取默认值）
 #   profile: client                             # 性能预设档位：low-mem（别名 low-memory）| low-compute | client-lite | client（默认，别名 balanced）| client-heavy | server-lite | server | server-heavy | max-throughput | dynamic
+#   route:                                      # 何时查询规则需要的信息：on-demand（默认，仅规则需要时）| always | off
+#     find-process: on-demand                   # 进程名和路径（查询其他用户的进程名需 root 或 CAP_SYS_PTRACE）
+#     find-uid: on-demand                       # UID
+#     find-gid: on-demand                       # GID
+#     find-geoasn: on-demand                    # ASN 数据库（off 时忽略含 IP-ASN 的规则）
 #   ip-matcher: auto                            # IP 规则匹配器：auto（默认）| binary-search | dir24-8
 #   domain-matcher: auto                        # 域名规则匹配器：auto（默认）| compact | fast
 #   checksum: auto                              # 校验和实现：auto（默认）| scalar | simd
@@ -62,9 +67,9 @@ config:                                         # 内核全局运行参数
   data-dir: .                                   # Geo 数据、RULE-SET、Lua 脚本与运行态数据库（select.db/config.db/history.db/stat.db/route.db）目录（相对本配置文件解析，默认 .）
   mode: rule                                    # 路由模式：rule（默认，按 route 规则）| global（走 GLOBAL 选择组）| direct（全局直连）
   log-level: info                               # 日志级别：debug | info（默认）| warning | error | silent（未设置 RUST_LOG 时生效）
-  find-process-mode: always                     # 本地进程查询策略：always（每连接查询）| strict（仅规则需要时查询）| off（禁用） [hidepid 挂载下跨 UID 读取 /proc 需 root 或 CAP_SYS_PTRACE]
-  enable-persist-runtime-config: false          # 是否将 PATCH /configs 修改的运行态参数持久化到 config.db（默认 false）
-  enable-save-test-history: false               # 是否将节点与策略组测速记录持久化到 history.db（每目标最多 10 条，默认 false）
+  persist:                                      # 保存到 data-dir 中数据库的内容
+    test-history: false                         # 节点与策略组测速记录，保存到 history.db（每目标最多 10 条，默认 false）
+    runtime-config: false                       # PATCH /configs 修改的运行态参数，保存到 config.db（默认 false）
   enable-unified-delay: false                   # 测速是否剔除建连与握手耗时、仅计单次 HTTP 往返 RTT（默认 false）
   # on-unprivileged: error                      # [可选] 无特权时的统一回落策略：error（默认直接报错）| degrade | 对象块
   # on-unprivileged:
@@ -77,23 +82,24 @@ config:                                         # 内核全局运行参数
   #   socket-bind: ignore                       # error | ignore
   #   icmp: local                               # error | local | blackhole
   #   tcp-cc: kernel-default                    # error | kernel-default
-  # updates:                                    # [可选] 在线更新源与后台自动更新配置（geoip 与 geosite 须成对配置）
+  # updates:                                    # [可选] 在线更新源与后台自动更新配置
   #   enable-auto: true                         # 是否开启后台定时自动更新（默认 false；缺失目标文件或距上次修改超期时启动后立即更新）
-  #   interval: 24h                             # 全局默认自动更新间隔（正整数秒如 86400 或带 s/m/h/d/w 单位时长如 '30m'/'6h'/'24h'/'7d'，1s..=365d，默认 24h）
   #   core:                                     # [可选] 内核二进制更新源 [替换 /usr/local/bin 等系统目录二进制需对应写权限或 root]
   #     url: 'https://updates.example.org/calibox-core' # 内核二进制下载 URL（仅允许 HTTPS 或回环 HTTP）
-  #     enable-auto: false                      # [可选] 单项覆盖顶层 enable-auto（例如仅自动更新 Geo/UI、保留内核手动更新）
-  #     interval: 7d                            # [可选] 单项覆盖顶层 interval
-  #   geoip:                                    # [可选] GeoIP 数据库更新源（须与 geosite 成对配置，更新后自动热重载路由表）
+  #     enable-auto: false                      # [可选] 单独覆盖顶层 enable-auto
+  #     interval: 7d                            # [可选] 该更新源的更新间隔（正整数秒，或带 s/m/h/d/w 单位的时长，如 30m、1d12h；1s..=365d，默认 24h）
+  #   geoip:                                    # [可选] GeoIP 数据库更新源（写入 data-dir，更新后自动重新载入规则）
   #     url: 'https://updates.example.org/GeoIP.dat' # GeoIP.dat 下载 URL
-  #     # enable-auto: true                     # [可选] 成对覆盖 Geo 自动更新开关（若 geoip 与 geosite 同时指定须一致）
-  #     # interval: 12h                         # [可选] 成对覆盖 Geo 自动更新间隔（若 geoip 与 geosite 同时指定须一致）
-  #   geosite:                                  # [可选] GeoSite 数据库更新源（须与 geoip 成对配置）
+  #     interval: 24h                           # [可选] 该更新源的更新间隔（正整数秒，或带 s/m/h/d/w 单位的时长，如 30m、1d12h；1s..=365d，默认 24h）
+  #   geosite:                                  # [可选] GeoSite 数据库更新源
   #     url: 'https://updates.example.org/GeoSite.dat' # GeoSite.dat 下载 URL
+  #     interval: 12h                           # [可选] 该更新源的更新间隔（正整数秒，或带 s/m/h/d/w 单位的时长，如 30m、1d12h；1s..=365d，默认 24h）
+  #   asn:                                      # [可选] ASN 数据库更新源（供 IP-ASN 规则使用；未压缩的 .mmdb，写入 data-dir/ASN.mmdb）
+  #     url: 'https://updates.example.org/ASN.mmdb' # ASN.mmdb 下载 URL
+  #     interval: 7d                            # [可选] 该更新源的更新间隔（正整数秒，或带 s/m/h/d/w 单位的时长，如 30m、1d12h；1s..=365d，默认 24h）
   #   ui:                                       # [可选] Web 控制面板静态包更新源（解包替换 api.ui 或 <data-dir>/ui）
   #     url: 'https://updates.example.org/ui.zip' # 面板 ZIP 压缩包下载 URL
-  #     # enable-auto: true                     # [可选] 单项覆盖 UI 自动更新开关
-  #     # interval: 24h                         # [可选] 单项覆盖 UI 自动更新间隔
+  #     interval: 30d                           # [可选] 该更新源的更新间隔（正整数秒，或带 s/m/h/d/w 单位的时长，如 30m、1d12h；1s..=365d，默认 24h）
 
 api:                                            # REST/WebSocket 控制接口与静态面板服务
   enable: true                                  # 是否启用 HTTP/WS 控制 API（默认 false）
@@ -115,7 +121,7 @@ api:                                            # REST/WebSocket 控制接口与
 inbounds:                                       # 入站监听器列表（至少配置一项）
   - name: local-http                            # 入站唯一名称（供 IN-NAME、proxy.tun.inbound、proxy.system-proxy.inbound 引用）
     type: http                                  # 入站协议类型：http（HTTP/1.1 与 CONNECT 代理）
-    listen: '127.0.0.1:17890'                   # 监听 IP 与端口 [端口 < 1024 需 root / CAP_NET_BIND_SERVICE]
+    listen: '127.0.0.1:17890'                   # 监听 IP 与端口；可写多个端口，如 127.0.0.1:1080/2000-2010，或列表 [端口 < 1024 需 root / CAP_NET_BIND_SERVICE]
     # interface-name: eth0                      # [可选] 绑定监听套接字到指定网卡（SO_BINDTODEVICE，不同网卡可复用同端口） [需 root / CAP_NET_RAW]
     # users:                                    # [可选] 入站客户端认证列表（省略则免认证）
     #   - username: '<用户名>'                   # 内联认证用户名
@@ -342,6 +348,19 @@ inbounds:                                       # 入站监听器列表（至少
   #     disable-path-mtu-discovery: false       # 是否禁用路径 MTU 探测（默认 false）
   #     disable-gso: false                      # 是否禁用 UDP GSO 批量发包卸载（默认 false）
   #     disable-chrome-parrot: true             # Chrome QUIC 指纹模拟开关（仅客户端支持开启，服务端须保持 true 或省略）
+
+  # - name: local-wg                            # [可选] WireGuard 入站（用户态运行，不创建网卡）
+  #   type: wireguard                           # 入站协议类型：wireguard
+  #   listen: '0.0.0.0:51820'                   # 监听地址（UDP）
+  #   private-key: '<服务端私钥>'               # 服务端私钥（wg genkey）
+  #   mtu: 1420                                 # 隧道 MTU（1280..=9000，默认 1420）
+  #   forward-icmp: blackhole                   # ping 处理方式：blackhole（默认）| local | proxy | direct | <网卡名>
+  #   enable-endpoint-independent-nat: false    # 是否启用 Fullcone NAT（默认 false）
+  #   peers:                                    # 客户端列表（至少一项）
+  #     - public-key: '<客户端公钥>'            # 客户端公钥
+  #       allowed-ips: [10.0.0.2/32]            # 客户端的隧道地址，其他源地址会被丢弃
+  #       preshared-key: '<Base64 密钥>'        # [可选] 预共享密钥（wg genpsk）
+  #       persistent-keepalive: 0               # 保活间隔（秒，默认 0，不发送）
 
   # - name: local-vless                         # [可选] VLESS 入站（支持 DirTLS REALITY、标准 REALITY、TLS、WS、WSS、TCP、ADTP）
   #   type: vless                               # 入站协议类型：vless
@@ -712,6 +731,33 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #     disable-gso: false                      # 是否禁用 UDP GSO（默认 false）
   #     disable-chrome-parrot: false            # 是否禁用 Chrome QUIC 握手参数模拟（客户端默认 false 即开启模拟）
 
+  # - name: upstream-wg                         # [可选] WireGuard 出站（用户态运行，不创建网卡）
+  #   type: wireguard                           # 出站类型：wireguard
+  #   server: wg.example.org                    # 上游服务器域名或 IP
+  #   port: 51820                               # 上游服务器端口
+  #   private-key: '<客户端私钥>'               # 客户端私钥（wg genkey）
+  #   public-key: '<服务端公钥>'                # 服务端公钥
+  #   preshared-key: '<Base64 密钥>'            # [可选] 预共享密钥（wg genpsk）
+  #   addresses: [10.0.0.2/32]                  # 隧道地址（IPv4 和 IPv6 各最多一个）
+  #   dns: ['tls://1.1.1.1']                    # 通过隧道查询的 DNS，语法同 dns.ns（可选，省略时由 dns.proxy-ns 解析域名）
+  #   mtu: 1420                                 # 隧道 MTU（1280..=9000，默认 1420）
+  #   persistent-keepalive: 0                   # 保活间隔（秒，默认 0，不发送）
+  #   reserved: [0, 0, 0]                       # 报文保留字节（默认全 0，仅在服务商要求时填写）
+  #   enable-udp: true                          # 是否允许 UDP（默认 true）
+
+  # - name: tailnet                             # [可选] Tailscale 出站（用户态运行，不创建网卡）
+  #   type: tailscale                           # 出站类型：tailscale
+  #   auth-key: '<认证密钥>'                    # [可选] 将本设备加入网络的密钥（省略时在日志中输出登录网址）
+  #   hostname: calibox                         # 本设备的名称（默认 calibox）
+  #   control-url: https://hs.example.org       # Headscale 服务器（默认 https://controlplane.tailscale.com）
+  #   state-dir: tailscale/tailnet              # 保存本设备密钥的目录（默认 data-dir/tailscale/<name>）
+  #   exit-node: home-server                    # 出口节点：名称、IP 或 auto:any（可选，默认不使用）
+  #   enable-accept-routes: true                # 是否使用其他设备提供的子网路由（默认 true）
+  #   enable-ephemeral: false                   # 离线后是否由服务器删除本设备（默认 false）
+  #   dns: ['tls://1.1.1.1']                    # 解析 tailnet 以外域名的 DNS，语法同 dns.ns（可选）
+  #   ca: ca.pem                                # [可选] 私有 Headscale 服务器的附加 CA
+  #   enable-udp: true                          # 是否允许 UDP（默认 true）
+
   # - name: upstream-vless                      # [可选] VLESS 出站
   #   type: vless                               # 出站类型：vless
   #   server: vless.example.org                 # 上游服务器域名或 IP
@@ -847,7 +893,7 @@ dns:                                            # 内置 Fake-IP DNS 服务与�
   # fake-ip-filter: ['localhost', '*.home.arpa', '+.lan', 'GEOSITE,private'] # [可选] 免除 Fake-IP 分配并返回真实 IP 的域名模式（* 匹配单级，+. 匹配根域及所有子域），或不带目标的域名规则
   # base-ns:                                    # [可选] 用于解析域名格式上游 DNS 服务器的引导 DNS（仅允许 IP、local 或 system；默认取 ns 中的这类条目）
   #   - '223.5.5.5'                             # UDP 引导 DNS IP（默认端口 53）
-  # ns:                                         # [可选] 直连与 fake-ip-filter 域名使用的上游 DNS（支持 local/system、IP[:port]、udp://、tcp://、tls://、https://、http://、quic://；TLS 类支持 ?sni=&ca=&skip-cert-verify=）
+  # ns:                                         # [可选] 直连与 fake-ip-filter 域名使用的上游 DNS（支持 local/system、IP[:port]、udp://、tcp://、tls://、https://、http://、quic://、ts://<Tailscale 出站名>；TLS 类支持 ?sni=&ca=&skip-cert-verify=）
   #   - local                                   # 调用系统解析器（仅支持 A/AAAA）
   # dns-route: follow-route                     # [可选] ns 查询经由的出站：follow-route（默认，与该域名的 route 结果相同）| 带目标的域名规则列表
   # proxy-ns:                                   # [可选] 代理控制面或规则需要远程/防污染解析时的上游 DNS 列表（默认为 ns）
@@ -858,8 +904,8 @@ dns:                                            # 内置 Fake-IP DNS 服务与�
   # ns-concurrency-policy: race                 # [可选] 各 ns 列表的查询方式：race（默认，并发查询，采用最先有效应答）| fallback（按顺序查询）
   # ns-fallback-timeout: 2000                   # [可选] fallback 切换到下一个服务器前的等待时间（毫秒，100..=5000，默认 2000）
   # dns-filter:                                 # [可选] 应答中的地址命中任一规则即视为无效（写法同 route，不带目标）
-  #   - 'AND,((DOMAIN-SUFFIX,example.com),(GEOIP,CN))'
-  #   - 'IP-CIDR,0.0.0.0/8,REFUSED'             # 末尾可选响应码，默认 NXDOMAIN
+  #   - 'AND,((DOMAIN-SUFFIX,example.com),(DST-GEOIP,CN))'
+  #   - 'DST-IP-CIDR,0.0.0.0/8,REFUSED'             # 末尾可选响应码，默认 NXDOMAIN
   fake-ip:                                      # Fake-IP 地址池配置
     ipv4-range: [198.18.0.0/15]                 # IPv4 Fake-IP 网段列表（默认 [198.18.0.0/15]，不可重叠）
     ipv6-range: ['2001:2::/64']                 # IPv6 Fake-IP 网段列表（默认 ['2001:2::/64']，禁止 IPv4-mapped 网段）
@@ -952,20 +998,30 @@ route:                                          # 路由规则列表（从上到
   # - 'LUA,route.lua,uid,default'               # [变体] Lua 脚本选路并注入本地连接 f.uid
   # - 'LUA,route.lua,process,default'           # [变体] Lua 脚本选路并注入 f.uid、f.process_name 与 f.process_path [hidepid 下跨 UID 需 root]
   - 'AND,((DOMAIN,localhost),(NETWORK,TCP)),default' # 复合逻辑与规则示例：匹配 localhost 的 TCP 流量走 default 组
-  - 'IP-CIDR,127.0.0.0/8,DIRECT,no-resolve'     # 回环 IPv4 网段直连（no-resolve 跳过对域名目标主动触发 DNS 解析）
+  - 'DST-IP-CIDR,127.0.0.0/8,DIRECT,no-resolve'     # 回环 IPv4 网段直连（no-resolve 跳过对域名目标主动触发 DNS 解析）
   # - 'DOMAIN,api.example.org,default'          # [可选] 精确域名匹配
   # - 'DOMAIN-SUFFIX,example.org,default'       # [可选] 域名后缀匹配（同时覆盖根域与各级子域）
   # - 'DOMAIN-KEYWORD,tracker,REJECT'           # [可选] 域名关键字子串匹配
   # - 'DOMAIN-REGEX,^cdn[0-9]+\.example\.net$,default' # [可选] 域名大小写不敏感正则匹配（建议单引号包裹保留反斜杠）
-  # - 'IP-CIDR6,2001:db8::/32,default,no-resolve' # [可选] 目标 IPv6 CIDR 匹配
-  # - 'SRC-IP-CIDR,192.0.2.0/24,default'        # [可选] 客户端源 IPv4 CIDR 匹配（也可在 IP-CIDR 末尾追加 ,src）
+  # - 'DOMAIN-WILDCARD,*.cdn-?.example.org,default' # [可选] 域名通配匹配（* 任意文本，? 一个字符）
+  # - 'DST-IP-CIDR6,2001:db8::/32,default,no-resolve' # [可选] 目标 IPv6 CIDR 匹配
+  # - 'SRC-IP-CIDR,192.0.2.0/24,default'        # [可选] 客户端源 IPv4 CIDR 匹配
   # - 'SRC-IP-CIDR6,fd00::/8,default'           # [可选] 客户端源 IPv6 CIDR 匹配
+  # - 'IP-SUFFIX,::aaaa:bbbb:cccc:dddd/64,default' # [可选] 目标 IP 末尾若干位匹配（源 IP 用 SRC-IP-SUFFIX）
+  # - 'IP-VERSION,v6,default,no-resolve'        # [可选] 目标 IP 版本匹配：v4 | v6
+  # - 'IP-ASN,13335/15169,default,no-resolve'   # [可选] 自治系统号匹配（data-dir 中需要 ASN.mmdb；源 IP 用 SRC-IP-ASN）
   # - 'UID,1000/2000-2005,default'              # [可选] 本地套接字所属 UID 匹配（支持单值、闭区间与 / 分隔列表；原始 TUN ICMP 无法反查 UID）
+  # - 'GID,1000/2000-2005,default'              # [可选] 本机进程用户组匹配 [hidepid 下跨 UID 需 root]
   # - 'PROCESS-NAME,curl,default'               # [可选] 本地进程名精确匹配 [hidepid 下跨 UID 需 root]
   # - 'PROCESS-PATH,/usr/bin/firefox,default'   # [可选] 本地进程可执行文件绝对路径匹配 [hidepid 下跨 UID 需 root]
   # - 'PROCESS-NAME-REGEX,^(firefox|chromium)$,default' # [可选] 本地进程名正则匹配 [hidepid 下跨 UID 需 root]
   # - 'PROCESS-PATH-REGEX,^/opt/tools/.*$,default' # [可选] 本地进程路径正则匹配 [hidepid 下跨 UID 需 root]
   # - 'IN-NAME,local-http/local-socks,default'  # [可选] 入站名称匹配（/ 分隔多个入站名）
+  # - 'IN-PORT,1080/2000-2010,default'          # [可选] 入站端口匹配
+  # - 'IN-INTERFACE,br-lan/eth0,default'        # [可选] 连接进入的网卡匹配
+  # - 'DSCP,46/8-10,default'                    # [可选] DSCP 匹配（0-63）
+  # - 'FWMARK,0x10/100-110,default'             # [可选] 防火墙标记匹配 [本机套接字的标记需 CAP_NET_ADMIN]
+  # - 'PROTOCOL,ssh/stun,default'               # [可选] 嗅探协议匹配：tls | dtls | quic | http | ssh | dns | stun（需 sniffer.enable）
   # - 'IN-USER,alice/bob,default'               # [可选] 入站认证用户名匹配（全局 users[].name 或内联 username）
   # - 'IN-USER-ID,7/beta,default'               # [可选] 入站全局用户 users[].id 匹配
   # - 'NETWORK,UDP,default'                     # [可选] 传输层协议匹配：TCP | UDP | ICMP（ICMP 需配合 proxy.tun.forward-icmp: proxy）
@@ -973,10 +1029,11 @@ route:                                          # 路由规则列表（从上到
   # - 'DST-PORT,80/443/8000-8100,default'       # [可选] 目标端口匹配
   # - 'OR,((DOMAIN,one.test),(DOMAIN,two.test)),default' # [可选] 复合逻辑或规则（任意子条件成立即命中）
   # - 'NOT,((NETWORK,TCP)),default'             # [可选] 逻辑非规则（仅允许单个子条件）
-  # - 'GEOIP,LAN,DIRECT,no-resolve'             # [可选] 目标 IP 地理/内网分组匹配（LAN 内置，国家码需 GeoIP.dat 或 MMDB，前缀 ! 取反）
+  # - 'DST-GEOIP,LAN,DIRECT,no-resolve'             # [可选] 目标 IP 地理/内网分组匹配（LAN 内置，国家码需 GeoIP.dat 或 MMDB，前缀 ! 取反）
   # - 'SRC-GEOIP,LAN,default'                   # [可选] 客户端源 IP 地理/内网分组匹配
   # - 'GEOSITE,video@cn@!ads,default'           # [可选] GeoSite 域名集匹配（需 GeoSite.dat，支持 @属性 与 @!排除属性，前缀 ! 整体取反）
   # - 'RULE-SET,lists/media.yaml,default,no-resolve' # [可选] 外部规则集文件匹配（相对 data-dir，文件支持 payload: [...]、YAML 数组或纯文本行，禁止嵌套 RULE-SET）
+  # - 'SUB-RULE,(IN-USER,alice),rules/alice.yaml' # [可选] 条件命中时匹配文件中的完整规则（相对 data-dir）；全部未命中则继续向下
   - 'MATCH,default'                             # 兜底全匹配规则（置于末尾；省略且未命中任何规则时连接将被拒绝）
 
 # proxy:                                        # [可选] 平台透明接管与桌面系统代理集成

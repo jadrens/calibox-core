@@ -89,7 +89,7 @@ def check_connections(api, entry):
         with socket.create_connection((LOCAL, entry), timeout=3) as blocked:
             blocked.sendall(b'CONNECT 127.0.0.1:80 HTTP/1.1\r\nHost: localhost\r\n\r\n')
             assert b' 502 ' in blocked.recv(4096)
-        api('/configs', 'PATCH', {'mode': 'Direct', 'find-process-mode': 'strict'}, 204)
+        api('/configs', 'PATCH', {'mode': 'Direct', 'find-process': 'on-demand'}, 204)
         third, origin3 = tunnel()
         current = wait_for_count(api, 3)
         assert current[0]['chains'] == row['chains'] and current[2]['chains'] == ['DIRECT']
@@ -104,7 +104,7 @@ def check_connections(api, entry):
         api('/connections', 'DELETE', status=204)
         assert all(sock.recv(1) == b'' for sock in [second, third, origin2, origin3])
         wait_for_count(api, 0)
-        api('/configs', 'PATCH', {'mode': 'Rule', 'find-process-mode': 'always'}, 204)
+        api('/configs', 'PATCH', {'mode': 'Rule', 'find-process': 'always'}, 204)
         api('/proxies/pool', 'PUT', {'name': 'DIRECT'}, 204)
         print('Rule/Global/Direct, process metadata, nested chains, half-close and bulk DELETE OK')
 
@@ -162,6 +162,7 @@ def check(origin, directory):
         bundle.writestr('index.html', 'example')
     origin.files = {'/ui': archive.getvalue(), '/geoip': b'ip', '/geosite': b'site'}
     config = {
+        'perf': {'route': {'find-process': 'always', 'find-uid': 'always'}},
         'config': {
             'data-dir': str(directory),
             'updates': {path[1:]: {'url': base + path}

@@ -3,6 +3,7 @@
 mod accounting;
 #[cfg(unix)]
 mod android_bridge;
+pub mod convert_cli;
 mod delay;
 mod dialer;
 mod engine;
@@ -430,7 +431,7 @@ impl Runtime {
                 .as_ref()
                 .is_some_and(|t| t.options.file_descriptor.is_some());
         let caps = calibox_transport::privilege::Capabilities::detect(inherited_tun_mode);
-        let warnings = privilege::apply_unprivileged_policy(&mut cfg, &caps)?;
+        let mut warnings = privilege::apply_unprivileged_policy(&mut cfg, &caps)?;
         for w in &warnings {
             tracing::warn!(
                 code = %w.code,
@@ -480,6 +481,9 @@ impl Runtime {
         resolve_runtime_paths(&cfg)?;
         let previous = self.current.read().upgrade();
         let mut engine = Engine::build(&cfg, self.os.clone(), check, previous.as_deref())?;
+        if !check {
+            warnings.extend(platform::load_congestion_controls(&cfg));
+        }
         engine.set_privilege_report(caps, warnings);
         if cfg.proxy.tun.is_none() {
             let tmpl_guard = self.tun_template.read();
@@ -509,6 +513,10 @@ impl Runtime {
                     "TUN address overlaps Fake-IP pool"
                 );
             }
+        }
+        // Before any traffic arrives, because it does not know sockets that are older.
+        if !check && engine.needs_owner() {
+            platform::start_process_lookup();
         }
         Ok(Services {
             cfg,
@@ -821,7 +829,9 @@ impl Runtime {
         }
         let kind = match action {
             "/upgrade" if self.vpn.is_none() && self.updates.core.is_some() => "core",
-            "/upgrade/geo" if self.updates.geoip.is_some() => "geo",
+            "/upgrade/geo" if self.updates.sources().any(|(kind, _)| upgrade::is_geo(kind)) => {
+                "geo"
+            }
             "/upgrade/ui" if self.updates.ui.is_some() => "ui",
             "/network/changed" => {
                 caller.on_network_changed();
@@ -977,7 +987,7 @@ impl Runtime {
     ) -> Result<bool> {
         let resolver = self.current.read().upgrade().map(|engine| engine.dns.clone());
         let paths = self.paths.read().clone();
-        let geo_snapshot = if kind == "geo" {
+        let geo_snapshot = if upgrade::is_geo(kind) {
             Some(crate::upgrade::GeoSnapshot::take(&paths.data_dir)?)
         } else {
             None
@@ -992,7 +1002,7 @@ impl Runtime {
                 resolver.as_ref(),
             )
             .await?;
-        let engine = if kind == "geo" && (changed || force_geo_reload) {
+        let engine = if upgrade::is_geo(kind) && (changed || force_geo_reload) {
             self.current.read().upgrade()
         } else {
             None
@@ -1045,18 +1055,10 @@ impl Runtime {
             while workers.join_next().await.is_some() {}
 
             if let Some(updates) = current {
-                let schedules = [
-                    (
-                        "core",
-                        self.vpn.is_none().then(|| updates.core_schedule()).flatten(),
-                    ),
-                    ("geo", updates.geo_schedule()),
-                    ("ui", updates.ui_schedule()),
-                ];
-                for (kind, schedule) in schedules {
-                    let Some(interval) = schedule else {
+                for (kind, interval) in updates.schedules() {
+                    if kind == "core" && self.vpn.is_some() {
                         continue;
-                    };
+                    }
                     let rt = self.clone();
                     workers.spawn(async move {
                         let initial = {
@@ -1226,11 +1228,12 @@ impl reload::Generation for Services {
         }
         let perf = cfg.perf.resolve();
         for inbound in &cfg.inbounds {
-            let use_nat = inbound.node.kind == "tproxy"
+            let use_nat = matches!(inbound.node.kind.as_str(), "tproxy" | "wireguard")
                 && inbound
                     .node
-                    .decode::<calibox_inbound::tproxy::Config>()?
-                    .endpoint_independent_nat;
+                    .option("enable-endpoint-independent-nat")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
             let service = Listener::new_with_perf(inbound, perf)?
                 .start(packet_handler(engine.clone(), use_nat))
                 .await?;
@@ -1252,7 +1255,13 @@ impl reload::Generation for Services {
                 .with_dns_hijack(cfg.dns.enable && cfg.dns.dns_hijack)
                 .with_fake_ip_ranges(cfg.dns.fake_ip.all_ranges());
             let name = tun.inbound.clone();
-            let handler = packet_handler(engine.clone(), settings.endpoint_independent_nat);
+            let handler = calibox_transport::Tagged::wrap(
+                packet_handler(engine.clone(), settings.endpoint_independent_nat),
+                calibox_transport::Ingress {
+                    interface: Some(settings.device.as_str().into()),
+                    ..Default::default()
+                },
+            );
             servers.push((
                 "tun",
                 match &runtime.vpn {
@@ -1321,6 +1330,9 @@ impl reload::Generation for Services {
         }
         *current = Arc::downgrade(&self.engine);
         drop(current);
+        if !self.engine.needs_owner() {
+            platform::stop_process_lookup();
+        }
         let next_updates = Some(self.cfg.config.updates.clone());
         runtime.updates_schedule.send_if_modified(|cur| {
             if *cur != next_updates {
@@ -1406,11 +1418,11 @@ async fn run_with_cli_overrides(
     #[cfg(not(unix))]
     let host_vpn = false;
     let effective_persist_runtime = if check {
-        cfg.config.persist_runtime_config
+        cfg.config.persist.runtime_config
     } else {
         crate::state::RuntimeConfigStore::effective_persist_enabled(
             cfg.config.data_dir.as_deref(),
-            cfg.config.persist_runtime_config,
+            cfg.config.persist.runtime_config,
         )?
     };
     if !check

@@ -165,7 +165,7 @@ export function useConfigPage({
       switch (name) {
         case 'mode':
         case 'log-level':
-        case 'find-process-mode':
+        case 'find-process':
         case 'sniffing':
         case 'unified-delay':
         case 'allow-lan':

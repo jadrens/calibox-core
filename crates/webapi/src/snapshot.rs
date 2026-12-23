@@ -64,7 +64,7 @@ pub(super) fn configs(mut value: Value) -> Result<Value, ControlError> {
         | "log-level"
         | "interface-name"
         | "bind-address"
-        | "find-process-mode"
+        | "find-process"
         | "external-controller" => value.is_string(),
         "mode-list" => strings(value),
         "dns" => {
