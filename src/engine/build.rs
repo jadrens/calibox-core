@@ -179,6 +179,7 @@ impl Engine {
         let direct_handler: Arc<dyn Handler> = Arc::new(calibox_outbound::Direct::new(dns.clone()));
         let reject_handler: Arc<dyn Handler> = Arc::new(calibox_outbound::Reject);
         let mut direct_nodes = HashSet::from(["DIRECT".to_owned()]);
+        let mut direct_udp_transform_nodes = HashSet::new();
         let mut direct_binds = HashMap::from([(
             "DIRECT".to_owned(),
             calibox_transport::net::BindOptions::default(),
@@ -201,6 +202,7 @@ impl Engine {
                         calibox_transport::net::validate_interface_name(iface)?;
                     }
                     direct_nodes.insert(node.name.clone());
+                    direct_udp_transform_nodes.remove(&node.name);
                     direct_binds.insert(node.name.clone(), bind.clone());
                     reject_nodes.remove(&node.name);
                     nodes.insert(
@@ -218,9 +220,40 @@ impl Engine {
                         "history": []
                     });
                 }
+                "direct-lab" => {
+                    let options: calibox_outbound::DirectLabOptions = node.decode()?;
+                    options.validate()?;
+                    let bind = calibox_outbound::node_bind_options(node);
+                    if let Some(iface) = bind.interface.as_deref() {
+                        calibox_transport::net::validate_interface_name(iface)?;
+                    }
+                    direct_nodes.insert(node.name.clone());
+                    if options.has_udp_transforms() {
+                        direct_udp_transform_nodes.insert(node.name.clone());
+                    } else {
+                        direct_udp_transform_nodes.remove(&node.name);
+                    }
+                    direct_binds.insert(node.name.clone(), bind.clone());
+                    reject_nodes.remove(&node.name);
+                    nodes.insert(
+                        node.name.clone(),
+                        Arc::new(calibox_outbound::DirectLab::with_options_and_bind(
+                            dns.clone(),
+                            options,
+                            bind,
+                        )),
+                    );
+                    public_nodes[&node.name] = json!({
+                        "name": node.name,
+                        "type": "DirectLab",
+                        "udp": true,
+                        "history": []
+                    });
+                }
                 "reject" => {
                     reject_nodes.insert(node.name.clone());
                     direct_nodes.remove(&node.name);
+                    direct_udp_transform_nodes.remove(&node.name);
                     direct_binds.remove(&node.name);
                     nodes.insert(node.name.clone(), reject_handler.clone());
                     public_nodes[&node.name] = json!({
@@ -231,6 +264,7 @@ impl Engine {
                 }
                 other => {
                     direct_nodes.remove(&node.name);
+                    direct_udp_transform_nodes.remove(&node.name);
                     direct_binds.remove(&node.name);
                     reject_nodes.remove(&node.name);
                     let outbound = dialers.handler(&node.name);
@@ -276,6 +310,7 @@ impl Engine {
                 "base-ns": cfg.dns.base_ns,
                 "proxy-ns": cfg.dns.proxy_ns,
                 "update-ns": cfg.dns.update_ns,
+                "lab": cfg.dns.lab,
             },
             "on-unprivileged": cfg.config.on_unprivileged.resolve(),
             "tun": {"enable": cfg.proxy.tun.is_some()}
@@ -571,6 +606,7 @@ impl Engine {
             groups,
             nodes,
             direct_nodes: Arc::new(direct_nodes),
+            direct_udp_transform_nodes: Arc::new(direct_udp_transform_nodes),
             direct_binds,
             reject_nodes,
             qos,

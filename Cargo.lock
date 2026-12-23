@@ -496,6 +496,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "calibox-direct-lab"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "aes-gcm",
+ "anyhow",
+ "async-trait",
+ "calibox-dns",
+ "calibox-transport",
+ "hkdf",
+ "libc",
+ "rand 0.8.8",
+ "rcgen 0.13.2",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+]
+
+[[package]]
 name = "calibox-dirtls"
 version = "0.1.0"
 dependencies = [
@@ -675,6 +698,7 @@ dependencies = [
  "async-trait",
  "calibox-adtp",
  "calibox-config",
+ "calibox-direct-lab",
  "calibox-dirtls",
  "calibox-dns",
  "calibox-hy2",

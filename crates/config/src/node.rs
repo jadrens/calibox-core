@@ -121,7 +121,7 @@ fn tcp_congestion_value_requires_ebpf(v: &Value) -> bool {
 impl Node {
     pub fn udp_enabled(&self) -> bool {
         match self.kind.as_str() {
-            "direct" | "socks5" | "mixed" => true,
+            "direct" | "direct-lab" | "socks5" | "mixed" => true,
             "tproxy" | "vless" | "hy2" | "ss" | "ss2022" => self
                 .options
                 .get("enable-udp")

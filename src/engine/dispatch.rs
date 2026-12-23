@@ -345,6 +345,7 @@ impl Dispatcher {
         let flow = &flow;
         if let Some(mappings) = mappings
             && self.direct_nodes.contains(leaf)
+            && !self.direct_udp_transform_nodes.contains(leaf)
             && (!has_account || mappings.endpoint.is_some())
         {
             let direct_bind = self
