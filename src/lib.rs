@@ -430,7 +430,7 @@ impl Runtime {
                 .as_ref()
                 .is_some_and(|t| t.options.file_descriptor.is_some());
         let caps = calibox_transport::privilege::Capabilities::detect(inherited_tun_mode);
-        let warnings = privilege::apply_unprivileged_policy(&mut cfg, &caps)?;
+        let mut warnings = privilege::apply_unprivileged_policy(&mut cfg, &caps)?;
         for w in &warnings {
             tracing::warn!(
                 code = %w.code,
@@ -480,6 +480,9 @@ impl Runtime {
         resolve_runtime_paths(&cfg)?;
         let previous = self.current.read().upgrade();
         let mut engine = Engine::build(&cfg, self.os.clone(), check, previous.as_deref())?;
+        if !check {
+            warnings.extend(platform::load_congestion_controls(&cfg));
+        }
         engine.set_privilege_report(caps, warnings);
         if cfg.proxy.tun.is_none() {
             let tmpl_guard = self.tun_template.read();

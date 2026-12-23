@@ -67,7 +67,19 @@ AccECN 一行沿用 BBRv3 的公式和常量。经典接收端会重复 ECE 直�
 - 连接中途切换到其他拥塞控制后，最后一次的限速会留在套接字上，需要应用重设 `SO_MAX_PACING_RATE`。
 - 未 root 的 Android 无法加载，calibox 会回退到内核实现或系统默认。
 
-## 构建与加载
+## 自动加载
+
+四个内核版本的对象和参数钩子都内置于 calibox-core（`crates/tcp-cc`）。配置中有节点使用 eBPF 拥塞控制时，calibox 在启动或重载时加载，不需要 `bpftool`。固定路径与 `load.sh` 相同，`unload.sh` 和 `ctl.py` 可以直接使用。
+
+- 固定目录中的 `version_*` 标记内置对象的版本，版本不同时自动替换。没有该标记的视为手动加载，保持不变。
+- 卸载后，calibox 下次启动或重载时会重新加载。不需要时在配置中使用 `prefer: kernel`。
+- 加载失败只产生警告 `tcp_cc.not_loaded`，连接回退到内核实现。
+
+修改 `cc.bpf.c`、`hook.bpf.c` 或头文件后，运行 `make -C tools/tcp-cc embed` 更新内置对象，并一起提交。
+
+## 手动构建与加载
+
+用于调整 `CAPACITY`、`BRUTAL_NAME`，或在不运行 calibox 的机器上使用。
 
 ```sh
 make -C tools/tcp-cc                     # CAPACITY=256 调整历史条目数，默认 128，须与已固定的 cbcc_peak 一致

@@ -383,6 +383,18 @@ impl Node {
             .is_some_and(tcp_congestion_value_requires_ebpf)
     }
 
+    /// Whether connections of this node ask for eBPF congestion control first, also by default.
+    pub fn uses_ebpf_congestion(&self) -> bool {
+        let transport = self.options.get("transport");
+        self.tcp_congestion_requires_ebpf()
+            || transport.and_then(|t| t.get("type")).and_then(Value::as_str)
+                == Some("dirtls-reality-vision")
+                && transport
+                    .and_then(|t| t.get("config"))
+                    .and_then(|c| c.get("tcp-congestion"))
+                    .is_none_or(Value::is_null)
+    }
+
     /// Clears active TCP congestion control configuration at top-level
     /// `tcp-congestion` and/or `transport.config.tcp-congestion`, returning `true`
     /// if any active configuration was cleared.

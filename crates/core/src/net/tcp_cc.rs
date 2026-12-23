@@ -397,7 +397,7 @@ mod tcp_cc {
                             if hook.is_ok() {
                                 reset_cbcc_opt(socket);
                             }
-                            note("eBPF module not loaded (tools/tcp-cc/load.sh)", error);
+                            note("eBPF module not loaded", error);
                         }
                     }
                 }

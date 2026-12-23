@@ -1043,6 +1043,31 @@ fn h1_node_outer_tls_reality_and_protocol_encryption() {
 }
 
 #[test]
+fn ebpf_congestion_is_the_default_of_dirtls_only() {
+    let uses = |kind: &str, congestion: serde_json::Value| {
+        node_from_json(json!({
+            "name": "a",
+            "type": "vless",
+            "transport": {"type": kind, "config": {"tcp-congestion": congestion}}
+        }))
+        .uses_ebpf_congestion()
+    };
+    assert!(uses("dirtls-reality-vision", json!(null)));
+    assert!(!uses("reality-vision", json!(null)));
+    assert!(uses("reality-vision", json!({"algorithm": "bbr"})));
+    assert!(!uses("dirtls-reality-vision", json!({"algorithm": "system"})));
+    assert!(!uses("dirtls-reality-vision", json!({"prefer": "kernel"})));
+    assert!(
+        node_from_json(json!({
+            "name": "a",
+            "type": "direct",
+            "tcp-congestion": {"algorithm": "brutal", "brutal-rate": "10 Mbps"}
+        }))
+        .uses_ebpf_congestion()
+    );
+}
+
+#[test]
 fn h1_node_tcp_congestion_helpers() {
     // Top-level string forms.
     let mut top_bbr = node_from_json(json!({

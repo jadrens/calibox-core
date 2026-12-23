@@ -28,7 +28,7 @@ Returns a fixed greeting, used by clients to detect the API.
 
 ## `GET /warnings`
 
-Lists functions that were turned off or changed because the core lacks a privilege; see [`on-unprivileged`](/docs/config/config/#config-on-unprivileged).
+Lists functions that were turned off or changed because the core lacks a privilege; see [`on-unprivileged`](/docs/config/config/#config-on-unprivileged). `tcp_cc.not_loaded` means that the [eBPF congestion control](/docs/config/outbounds/direct/#tcp-congestion) could not be loaded, for the reason in `message`.
 
 ```json
 {
