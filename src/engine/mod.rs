@@ -613,7 +613,7 @@ impl Engine {
             "dns.prefer" => serde_json::to_value(cfg.dns.prefer).ok(),
             "dns.cache.algorithm" => serde_json::to_value(cfg.dns.cache.algorithm).ok(),
             "dns.ns" => Some(json!(cfg.dns.ns)),
-            "dns.core-ns" => Some(json!(cfg.dns.core_ns)),
+            "dns.base-ns" => Some(json!(cfg.dns.base_ns)),
             "dns.proxy-ns" => Some(json!(cfg.dns.proxy_ns)),
             "dns.update-ns" => Some(json!(cfg.dns.update_ns)),
             "dns.fake-ip.ipv4-range" => Some(

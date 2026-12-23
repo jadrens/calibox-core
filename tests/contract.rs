@@ -271,7 +271,7 @@ route:
         snapshot["dns"],
         serde_json::json!({
             "enable":enable, "mode":"fake-ip", "prefer":"default", "dns-hijack":hijack,
-            "ns":[], "core-ns":[], "ipv6":true,
+            "ns":[], "base-ns":[], "ipv6":true,
             "proxy-ns":["https://127.0.0.1:8443"], "update-ns":[],
             "hosts":{"enable":false,"use-system":false,"use-config":true},
             "cache":{"algorithm":"reject","capacity":65536,"sliding":true,"ttl":60,"retention":86400},

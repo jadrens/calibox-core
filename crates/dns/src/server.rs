@@ -73,33 +73,13 @@ impl Resolver {
             calibox_transport::net::validate_interface_name(iface)?;
         }
         let iface = config.interface_name.as_deref();
-        let upstream = upstream::UpstreamPool::new_with_interface(
-            &config.ns,
-            &config.core_ns,
-            iface,
-        )?;
-        let proxy_server_upstream = if !config.proxy_ns.is_empty() {
-            upstream::UpstreamPool::new_with_interface(
-                &config.proxy_ns,
-                &config.core_ns,
-                iface,
-            )?
-        } else if !config.core_ns.is_empty() && config.ns.is_empty() {
-            upstream::UpstreamPool::new_with_interface(&config.core_ns, &[], iface)?
-        } else {
-            upstream::UpstreamPool::new(&[], &[])?
-        };
-        let update_upstream = if !config.update_ns.is_empty() {
-            upstream::UpstreamPool::new_with_interface(
-                &config.update_ns,
-                &config.core_ns,
-                iface,
-            )?
-        } else if !config.core_ns.is_empty() && config.ns.is_empty() {
-            upstream::UpstreamPool::new_with_interface(&config.core_ns, &[], iface)?
-        } else {
-            upstream::UpstreamPool::new(&[], &[])?
-        };
+        let base_ns = upstream::base_nameservers(&config.base_ns, &config.ns);
+        let pool_for =
+            |ns: &[String]| upstream::UpstreamPool::new_with_interface(ns, &base_ns, iface);
+        let upstream = pool_for(&config.ns)?;
+        // When these are empty, `resolve_specialized` uses `ns`.
+        let proxy_server_upstream = pool_for(&config.proxy_ns)?;
+        let update_upstream = pool_for(&config.update_ns)?;
         let ipv6 = config.ipv6;
         let prefer = config.prefer;
         let hosts = if config.enable {
@@ -272,7 +252,7 @@ impl Resolver {
     }
 
     /// Resolves outbound proxy server hostnames using `proxy-ns`
-    /// when configured, falling back to `ns`, `core-ns`, or OS DNS.
+    /// when configured, or `ns` by default.
     pub async fn proxy_server_addresses(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
         self.resolve_specialized(
             host,
@@ -285,7 +265,7 @@ impl Resolver {
     }
 
     /// Resolves update endpoint hostnames using `update-ns`
-    /// when configured, falling back to `ns`, `core-ns`, or OS DNS.
+    /// when configured, or `ns` by default.
     pub async fn update_addresses(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
         self.resolve_specialized(
             host,

@@ -845,13 +845,13 @@ dns:                                            # 内置 Fake-IP DNS 服务与�
   enable-dns-hijack: false                      # 是否在入站转发路径上透明劫持任意目标 IP 的 TCP/UDP 53 流量交由内置 DNS 处理（默认 false）
   # interface-name: eth0                        # [可选] 绑定所有上游 DNS 查询套接字到指定物理网卡 [需 root / CAP_NET_RAW]
   # fake-ip-filter: ['localhost', '*.home.arpa', '+.lan'] # [可选] 免除 Fake-IP 分配并返回真实 IP 的域名模式（* 匹配单级，+. 匹配根域及所有子域）
-  # core-ns:                                    # [可选] 用于解析域名格式上游 DNS 服务器的引导 DNS（仅允许纯 IP[:port] 或 system）
+  # base-ns:                                    # [可选] 用于解析域名格式上游 DNS 服务器的引导 DNS（仅允许 IP、local 或 system；默认取 ns 中的这类条目）
   #   - '223.5.5.5'                             # UDP 引导 DNS IP（默认端口 53）
-  # ns:                                         # [可选] 直连与 fake-ip-filter 域名使用的上游 DNS（支持 system、IP[:port]、udp://、tcp://、tls://、https://、http://、quic://；TLS 类支持 ?sni=&ca=&skip-cert-verify=）
-  #   - system                                  # 调用系统解析器（仅支持 A/AAAA）
-  # proxy-ns:                                   # [可选] 代理控制面或规则需要远程/防污染解析时的上游 DNS 列表
-  #   - 'tls://dns.alidns.com:853'              # DoT 上游示例（若用域名建议同时配置 core-ns）
-  # update-ns:                                  # [可选] 在线更新（config.updates）专用上游 DNS 列表
+  # ns:                                         # [可选] 直连与 fake-ip-filter 域名使用的上游 DNS（支持 local/system、IP[:port]、udp://、tcp://、tls://、https://、http://、quic://；TLS 类支持 ?sni=&ca=&skip-cert-verify=）
+  #   - local                                   # 调用系统解析器（仅支持 A/AAAA）
+  # proxy-ns:                                   # [可选] 代理控制面或规则需要远程/防污染解析时的上游 DNS 列表（默认为 ns）
+  #   - 'tls://dns.alidns.com:853'              # DoT 上游示例（若用域名，由 base-ns 解析）
+  # update-ns:                                  # [可选] 在线更新（config.updates）专用上游 DNS 列表（默认为 ns）
   #   - 'https://dns.alidns.com/dns-query'      # DoH 上游示例
   fake-ip:                                      # Fake-IP 地址池配置
     ipv4-range: [198.18.0.0/15]                 # IPv4 Fake-IP 网段列表（默认 [198.18.0.0/15]，不可重叠）

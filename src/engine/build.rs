@@ -258,7 +258,7 @@ impl Engine {
                 "fake-ip": cfg.dns.fake_ip,
                 "dns-hijack": cfg.dns.dns_hijack,
                 "ns": cfg.dns.ns,
-                "core-ns": cfg.dns.core_ns,
+                "base-ns": cfg.dns.base_ns,
                 "proxy-ns": cfg.dns.proxy_ns,
                 "update-ns": cfg.dns.update_ns,
             },
