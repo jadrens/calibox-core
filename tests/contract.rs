@@ -568,6 +568,90 @@ route:
     .await?
 }
 
+/// Counts the debug events of a new connection on the terminal and in `/logs`.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn log_levels_can_change_at_runtime() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+
+    static TERMINAL: AtomicUsize = AtomicUsize::new(0);
+    static LOGS: AtomicUsize = AtomicUsize::new(0);
+    fn count(input: impl AsyncRead + Send + Unpin + 'static, counter: &'static AtomicUsize) {
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(input).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line.contains("client DIRECT TCP splice") {
+                    counter.fetch_add(1, Relaxed);
+                }
+            }
+        });
+    }
+
+    let startup = STARTUP.lock().await;
+    let (socks, controller) = (reserve().await?, reserve().await?);
+    let (proxy, api_address) = (socks.local_addr()?, controller.local_addr()?);
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join("config.yaml");
+    std::fs::write(
+        &config,
+        format!(
+            "config: {{log-level: info}}
+api: {{enable: true, listen: '{api_address}'}}
+dns: {{enable: false}}
+inbounds: [{{name: local, type: socks5, listen: '{proxy}'}}]
+route: ['MATCH,DIRECT']
+"
+        ),
+    )?;
+    drop((socks, controller));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_calibox-core"))
+        .arg("-c")
+        .arg(&config)
+        .env_remove("RUST_LOG")
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    count(child.stdout.take().unwrap(), &TERMINAL);
+    timeout(Duration::from_secs(5), async {
+        while api(api_address, "GET", "/configs", "").await.is_err() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?;
+    drop(startup);
+
+    let server = reserve().await?;
+    let port = server.local_addr()?.port();
+    // The new events on the terminal and in `/logs`.
+    let events = async || {
+        let before = (TERMINAL.load(Relaxed), LOGS.load(Relaxed));
+        let mut client = connect(proxy, Ipv4Addr::LOCALHOST, port, true).await?;
+        client.write_all(b"x").await?;
+        server.accept().await?.0.read_u8().await?;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        anyhow::Ok((TERMINAL.load(Relaxed) - before.0, LOGS.load(Relaxed) - before.1))
+    };
+    let set_level = async |level: &str| {
+        let body = format!(r#"{{"log-level":"{level}"}}"#);
+        api(api_address, "PATCH", "/configs", &body).await
+    };
+    assert_eq!(events().await?, (0, 0));
+    set_level("debug").await?;
+    assert_eq!(events().await?, (1, 0));
+    set_level("info").await?;
+    assert_eq!(events().await?, (0, 0));
+
+    let mut logs = TcpStream::connect(api_address).await?;
+    logs.write_all(b"GET /logs?level=debug HTTP/1.1\r\nHost: localhost\r\n\r\n").await?;
+    logs.read_u8().await?;
+    count(logs, &LOGS);
+    assert_eq!(events().await?, (0, 1));
+    set_level("debug").await?;
+    assert_eq!(events().await?, (1, 1));
+    Ok(())
+}
+
 #[tokio::test]
 async fn api_disabled_does_not_bind_even_with_listen_configured() -> Result<()> {
     timeout(Duration::from_secs(10), async {

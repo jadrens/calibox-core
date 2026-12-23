@@ -8,6 +8,7 @@ sidebar_position: 13
 ```yaml
 capture:
   enable: false
+  persist: true
   max-entries: 500
   max-body-size: 65536
 ```
@@ -17,6 +18,10 @@ capture:
 **`enable`**: `boolean`
 
 是否启用抓包．默认为 `false`．运行时可以通过 `PATCH /capture/status` 开关．
+
+**`persist`**: `boolean`
+
+是否将抓包记录保存到 `<data-dir>/capture.db`．默认为 `true`．设为 `false` 时不使用已有的文件，记录仅保存在内存中，直到 calibox 退出．
 
 **`max-entries`**: `integer`
 

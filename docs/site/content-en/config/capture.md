@@ -8,6 +8,7 @@ sidebar_position: 13
 ```yaml
 capture:
   enable: false
+  persist: true
   max-entries: 500
   max-body-size: 65536
 ```
@@ -17,6 +18,10 @@ Records HTTP traffic, and HTTPS traffic decrypted by MITM, in a ring buffer. It 
 **`enable`**: `boolean`
 
 Whether to enable traffic capture. Default value is `false`. It can be changed at runtime with `PATCH /capture/status`.
+
+**`persist`**: `boolean`
+
+Whether to save records to `<data-dir>/capture.db`. Default value is `true`. When set to `false`, an existing file is not used, and records are kept in memory until calibox exits.
 
 **`max-entries`**: `integer`
 

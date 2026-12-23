@@ -215,6 +215,7 @@ pub struct RouteRulesView {
 
 pub struct RouteStore {
     conn: Mutex<Connection>,
+    in_memory: bool,
 }
 
 impl RouteStore {
@@ -224,6 +225,19 @@ impl RouteStore {
         let db_path = data_dir.join("route.db");
         let conn = Connection::open(&db_path)
             .with_context(|| format!("failed to open route db {}", db_path.display()))?;
+        Self::init(conn, false)
+    }
+
+    /// Rules that are gone when the process ends.
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?, true)
+    }
+
+    pub fn is_in_memory(&self) -> bool {
+        self.in_memory
+    }
+
+    fn init(conn: Connection, in_memory: bool) -> Result<Self> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -243,6 +257,7 @@ impl RouteStore {
         )?;
         Ok(Self {
             conn: Mutex::new(conn),
+            in_memory,
         })
     }
 

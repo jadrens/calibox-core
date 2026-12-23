@@ -110,70 +110,73 @@ calibox-core -d /etc/calibox -c config.yaml  # 指定工作目录
 #   connections: true                           # 是否按活跃连接、入站、出站与域名统计流量（默认跟随 api.enable）
 #   apps: true                                  # 是否按应用/UID/进程统计流量（默认跟随 api.enable）
 
-# perf:                                         # [可选] 性能档位、匹配算法、缓存与 SIMD 加速配置（省略字段均随 profile 取默认值）
+# perf:                                         # [可选] 性能档位、匹配算法、缓存与 SIMD 加速配置（字段默认为 profile，即跟随所选档位）
 #   profile: client                             # 性能预设档位：low-mem（别名 low-memory）| low-compute | client-lite | client（默认，别名 balanced）| client-heavy | server-lite | server | server-heavy | max-throughput | dynamic
-#   route:                                      # 何时查询规则需要的信息：on-demand（默认，仅规则需要时）| always | off
+#   route:                                      # 何时查询规则需要的信息：on-demand（默认，连接匹配到需要的规则时）| always | off
 #     find-process: on-demand                   # 进程名和路径（查询其他用户的进程名需 root 或 CAP_SYS_PTRACE）
 #     find-uid: on-demand                       # UID
 #     find-gid: on-demand                       # GID
 #     find-geoasn: on-demand                    # ASN 数据库（off 时忽略含 IP-ASN 的规则）
-#   ip-matcher: auto                            # IP 规则匹配器：auto（默认）| binary-search | dir24-8
-#   domain-matcher: auto                        # 域名规则匹配器：auto（默认）| compact | fast
-#   checksum: auto                              # 校验和实现：auto（默认）| scalar | simd
-#   salamander-xor: auto                        # HY2 Salamander 混淆实现：auto（默认）| scalar | simd
-#   gf256-fec: auto                             # ADTP GF(256) FEC 编解码实现：auto（默认）| scalar | simd
-#   relay-buffer-kb: 64                         # 转发缓冲区大小（KiB，4..=1024；默认随 profile 取 16/32/64/128）
-#   splice-pipe-kb: 256                         # Linux splice 管道大小（KiB，16..=1024；默认随 profile 取 64/128/256）
-#   tun-tcp-buffer-kb: 64                       # smoltcp 单 TCP 连接收发缓冲大小（KiB，8..=256；默认随 profile 取 16/32/64/128）
-#   dir24-8-min-ranges: 64                      # 构建 dir24-8 查表的最小 IPv4 CIDR 区间数（1..=65536，默认 64）
-#   huge-pages: false                           # 是否对大块查找表启用 Linux MADV_HUGEPAGE 提示（默认随 profile）
-#   route-cache-size: 512                       # 路由决策缓存上限（0..=65536，0 关闭；服务端档位默认 0，其余随 profile）
-#   route-cache-ttl-secs: 300                   # 路由决策缓存条目 TTL（秒，5..=3600，默认 300）
-#   dns-answer-cache-size: 1024                 # 上游 DNS 解析结果缓存上限（0..=65536，0 关闭；默认随 profile）
-#   dns-message-cache-size: 2048                # DNS 完整响应报文缓存上限（0..=65536，0 关闭；默认随 profile）
-#   stats-batch-kb: 64                          # 每连接本地统计刷新字节阈值（KiB，4..=1024；默认随 profile）
-#   stats-batch-ops: 32                         # 每连接本地统计刷新操作次数阈值（1..=512；默认随 profile）
-#   stats-max-buckets: 1024                     # 流量统计维度桶上限（64..=65536；默认随 profile）
-#   allocator-arenas: 4                         # 内存分配器 arena 数提示（0..=128，0 表示使用分配器默认；默认随 profile）
-#   allocator-trim: true                        # 是否周期性回收闲置堆内存以压低 RSS（默认随 profile）
-#   sqlite-cache-kb: 256                        # 运行态 SQLite 页缓存上限（KiB，64..=16384；默认随 profile）
-#   dynamic-scaling: false                      # 是否启用路由与 DNS 缓存动态缩扩容（默认仅 dynamic 档位为 true）
-#   dynamic-shrink-idle-secs: 120               # 动态缩容触发空闲阈值（秒，15..=3600，默认 120）
-#   dynamic-tick-secs: 30                       # 动态缩容巡检间隔（秒，5..=600，默认 30）
-#   worker-threads: 0                           # Tokio 工作线程数（0..=256，0 按 CPU 核数自动；仅启动期生效，默认随 profile）
-#   max-blocking-threads: 32                    # Tokio 阻塞线程池上限（1..=512；仅启动期生效，默认随 profile）
-#   thread-stack-kb: 4096                       # Tokio 工作线程栈大小（KiB，256..=16384；仅启动期生效，默认随 profile）
-#   tokio-event-interval: 61                    # Tokio 轮询 I/O/定时器间隔 tick（1..=1024；仅启动期生效，默认随 profile）
-#   tokio-global-queue-interval: 31             # Tokio 检查全局队列间隔 tick（1..=1024；仅启动期生效，默认随 profile）
-#   tcp-splice: true                            # 是否启用 Linux TCP-to-TCP splice(2) 零拷贝（false 走用户态拷贝，默认 true）
-#   tcp-nodelay: true                           # 是否启用 TCP_NODELAY（默认 true）
-#   tcp-listen-backlog: 1024                    # TCP 监听 backlog 队列长度（16..=65535；默认随 profile）
-#   tcp-keepalive-secs: 0                       # TCP keepalive 空闲探测阈值（秒，0..=7200，0 关闭；默认随 profile）
-#   tcp-recv-buffer-kb: 0                       # TCP SO_RCVBUF 大小（KiB，0 或 4..=16384，0 内核自动调优）
-#   tcp-send-buffer-kb: 0                       # TCP SO_SNDBUF 大小（KiB，0 或 4..=16384，0 内核自动调优）
-#   udp-recv-buffer-kb: 512                     # UDP SO_RCVBUF 大小（KiB，0 或 16..=32768，0 内核默认；默认随 profile）
-#   udp-send-buffer-kb: 512                     # UDP SO_SNDBUF 大小（KiB，0 或 16..=32768，0 内核默认；默认随 profile）
-#   udp-session-idle-secs: 60                   # UDP 会话空闲超时回收（秒，5..=3600；默认随 profile）
-#   udp-channel-capacity: 64                    # 单 UDP 会话数据包通道容量（8..=4096；默认随 profile）
-#   fullcone-max-bindings: 2048                 # FullCone NAT 端口绑定缓存上限（0..=65536，0 不缓存；默认随 profile）
-#   dns-max-concurrent: 1024                    # 并发 DNS 查询上限（16..=65536；默认随 profile）
-#   probe-concurrency: 16                       # 出站健康检查/测速并发上限（1..=256；默认随 profile）
-#   tun-icmp-concurrency: 256                   # TUN ICMP echo 并发上限（4..=4096；默认随 profile）
-#   icmp-mux-pool-size: 8                       # 每出站预热 ICMP 复用隧道缓存上限（0..=128，0 禁用；默认随 profile）
-#   icmp-mux-idle-secs: 30                      # 预热 ICMP 复用隧道空闲 TTL（秒，5..=600；默认随 profile）
-#   adtp-conn-window-kb: 4096                   # ADTP 默认连接级接收窗口（KiB，64..=65536；节点可覆盖，默认随 profile）
-#   adtp-stream-window-kb: 1024                 # ADTP 默认单流接收窗口（KiB，16..=65536 且 <= conn-window；默认随 profile）
-#   adtp-fec-max-window: 32                     # ADTP 默认 FEC 分片窗口上限（1..=64；默认随 profile）
-#   adtp-replay-window: 2048                    # ADTP 默认抗重放滑动窗口（包，64..=65536；默认随 profile）
-#   adtp-slab-pool-kb: 2048                     # ADTP 默认 slab 缓冲池预算（KiB，0..=65536，0 禁用；默认随 profile）
+#   sniff:                                      # 何时识别连接的协议（PROTOCOL 规则支持的所有协议，需 sniffer.enable）
+#     find-server-first-protocol: on-demand     # on-demand（默认，连接匹配到 PROTOCOL 或 LUA 规则时，服务端先发送数据时可能需要等待）| always | off
+#   ip-matcher: profile                         # IP 规则匹配器：binary-search | dir24-8
+#   domain-matcher: profile                     # 域名规则匹配器：compact | fast
+#   checksum: profile                           # 校验和实现：auto（检测 CPU）| scalar | simd
+#   salamander-xor: profile                     # HY2 Salamander 混淆实现：auto（检测 CPU）| scalar | simd
+#   gf256-fec: profile                          # ADTP GF(256) FEC 编解码实现：auto（检测 CPU）| scalar | simd
+#   relay-buffer-kb: profile                    # 转发缓冲区大小（KiB，4..=1024）
+#   splice-pipe-kb: profile                     # Linux splice 管道大小（KiB，16..=1024）
+#   tun-tcp-buffer-kb: profile                  # smoltcp 单 TCP 连接收发缓冲大小（KiB，8..=256）
+#   dir24-8-min-ranges: profile                 # 构建 dir24-8 查表的最小 IPv4 CIDR 区间数（1..=65536）
+#   huge-pages: profile                         # 是否对大块查找表启用 Linux MADV_HUGEPAGE 提示
+#   route-cache-size: profile                   # 路由决策缓存上限（0..=65536，0 关闭）
+#   route-cache-ttl-secs: profile               # 路由决策缓存条目 TTL（秒，5..=3600）
+#   dns-answer-cache-size: profile              # 上游 DNS 解析结果缓存上限（0..=65536，0 关闭）
+#   dns-message-cache-size: profile             # DNS 完整响应报文缓存上限（0..=65536，0 关闭）
+#   stats-batch-kb: profile                     # 每连接本地统计刷新字节阈值（KiB，4..=1024）
+#   stats-batch-ops: profile                    # 每连接本地统计刷新操作次数阈值（1..=512）
+#   stats-max-buckets: profile                  # 流量统计维度桶上限（64..=65536）
+#   allocator-arenas: profile                   # 内存分配器 arena 数提示（0..=128，0 表示使用分配器默认）
+#   allocator-trim: profile                     # 是否周期性回收闲置堆内存以压低 RSS
+#   sqlite-cache-kb: profile                    # 运行态 SQLite 页缓存上限（KiB，64..=16384）
+#   dynamic-scaling: profile                    # 是否启用路由与 DNS 缓存动态缩扩容
+#   dynamic-shrink-idle-secs: profile           # 动态缩容触发空闲阈值（秒，15..=3600）
+#   dynamic-tick-secs: profile                  # 动态缩容巡检间隔（秒，5..=600）
+#   worker-threads: profile                     # Tokio 工作线程数（0..=256，0 按 CPU 核数自动；仅启动期生效）
+#   max-blocking-threads: profile               # Tokio 阻塞线程池上限（1..=512；仅启动期生效）
+#   thread-stack-kb: profile                    # Tokio 工作线程栈大小（KiB，256..=16384；仅启动期生效）
+#   tokio-event-interval: profile               # Tokio 轮询 I/O/定时器间隔 tick（1..=1024；仅启动期生效）
+#   tokio-global-queue-interval: profile        # Tokio 检查全局队列间隔 tick（1..=1024；仅启动期生效）
+#   tcp-splice: profile                         # 是否启用 Linux TCP-to-TCP splice(2) 零拷贝（false 走用户态拷贝）
+#   tcp-nodelay: profile                        # 是否启用 TCP_NODELAY
+#   tcp-listen-backlog: profile                 # TCP 监听 backlog 队列长度（16..=65535）
+#   tcp-keepalive-secs: profile                 # TCP keepalive 空闲探测阈值（秒，0..=7200，0 关闭）
+#   tcp-recv-buffer-kb: profile                 # TCP SO_RCVBUF 大小（KiB，0 或 4..=16384，0 内核自动调优）
+#   tcp-send-buffer-kb: profile                 # TCP SO_SNDBUF 大小（KiB，0 或 4..=16384，0 内核自动调优）
+#   udp-recv-buffer-kb: profile                 # UDP SO_RCVBUF 大小（KiB，0 或 16..=32768，0 内核默认）
+#   udp-send-buffer-kb: profile                 # UDP SO_SNDBUF 大小（KiB，0 或 16..=32768，0 内核默认）
+#   udp-session-idle-secs: profile              # UDP 会话空闲超时回收（秒，5..=3600）
+#   udp-channel-capacity: profile               # 单 UDP 会话数据包通道容量（8..=4096）
+#   fullcone-max-bindings: profile              # FullCone NAT 端口绑定缓存上限（0..=65536，0 不缓存）
+#   dns-max-concurrent: profile                 # 并发 DNS 查询上限（16..=65536）
+#   probe-concurrency: profile                  # 出站健康检查/测速并发上限（1..=256）
+#   tun-icmp-concurrency: profile               # TUN ICMP echo 并发上限（4..=4096）
+#   icmp-mux-pool-size: profile                 # 每出站预热 ICMP 复用隧道缓存上限（0..=128，0 禁用）
+#   icmp-mux-idle-secs: profile                 # 预热 ICMP 复用隧道空闲 TTL（秒，5..=600）
+#   adtp-conn-window-kb: profile                # ADTP 默认连接级接收窗口（KiB，64..=65536；节点可覆盖）
+#   adtp-stream-window-kb: profile              # ADTP 默认单流接收窗口（KiB，16..=65536 且 <= conn-window）
+#   adtp-fec-max-window: profile                # ADTP 默认 FEC 分片窗口上限（1..=64）
+#   adtp-replay-window: profile                 # ADTP 默认抗重放滑动窗口（包，64..=65536）
+#   adtp-slab-pool-kb: profile                  # ADTP 默认 slab 缓冲池预算（KiB，0..=65536，0 禁用）
 
 config:                                         # 内核全局运行参数
-  data-dir: .                                   # Geo 数据、RULE-SET、Lua 脚本与运行态数据库（select.db/config.db/history.db/stat.db/route.db）目录（相对本配置文件解析，默认 .）
+  data-dir: .                                   # Geo 数据、RULE-SET、Lua 脚本与运行态数据库目录（相对本配置文件解析，默认 .）
   mode: rule                                    # 路由模式：rule（默认，按 route 规则）| global（走 GLOBAL 选择组）| direct（全局直连）
   log-level: info                               # 日志级别：debug | info（默认）| warning | error | silent（未设置 RUST_LOG 时生效）
   persist:                                      # 保存到 data-dir 中数据库的内容
     test-history: false                         # 节点与策略组测速记录，保存到 history.db（每目标最多 10 条，默认 false）
     runtime-config: false                       # PATCH /configs 修改的运行态参数，保存到 config.db（默认 false）
+    route: true                                 # 通过接口添加的路由规则，保存到 route.db（默认 true）
   enable-unified-delay: false                   # 测速是否剔除建连与握手耗时、仅计单次 HTTP 往返 RTT（默认 false）
   # on-unprivileged: error                      # [可选] 无特权时的统一回落策略：error（默认直接报错）| degrade | 对象块
   # on-unprivileged:
@@ -659,6 +662,14 @@ outbounds:                                      # 出站节点列表（DIRECT �
     #   bbr-profile: aggressive                 # eBPF BBR 档位：conservative | standard（默认）| aggressive | insane
     #   warm-start: false                       # 直连目标多，关闭可避免挤占共用的热启动历史表（默认 true）
 
+  # - name: LAB                                 # [可选] 实验性直连出站，改变最初几个数据包以规避 DPI；所有选项默认关闭
+  #   type: direct-lab                          # 出站类型：direct-lab（同时支持 direct 的绑定、happy-eyeballs 与 tcp-congestion 字段）
+  #   tls-record-clienthello-split:             # 将 TLS ClientHello 拆分为多个 TLS 记录
+  #     enable: true                            # 默认 false
+  #     position: sni-mid                       # 拆分位置：字节数、名称或列表（默认 sni-mid）
+  #   tcp-split: true                           # 将第一条消息分为多个 TCP 段发送（默认 false）
+  #   tcp-oob: false                            # 插入 1 字节 TCP 紧急数据（默认 false）
+
   - name: REJECT                                # 出站名称
     type: reject                                # 出站类型：reject（直接拒绝并丢弃连接，不可配置绑定或拨号参数）
 
@@ -997,7 +1008,7 @@ dns:                                            # 内置 Fake-IP DNS 服务与�
   # fake-ip-filter: ['localhost', '*.home.arpa', '+.lan', 'GEOSITE,private'] # [可选] 免除 Fake-IP 分配并返回真实 IP 的域名模式（* 匹配单级，+. 匹配根域及所有子域），或不带目标的域名规则
   # base-ns:                                    # [可选] 用于解析域名格式上游 DNS 服务器的引导 DNS（仅允许 IP、local 或 system；默认取 ns 中的这类条目）
   #   - '223.5.5.5'                             # UDP 引导 DNS IP（默认端口 53）
-  # ns:                                         # [可选] 直连与 fake-ip-filter 域名使用的上游 DNS（支持 local/system、IP[:port]、udp://、tcp://、tls://、https://、http://、quic://、ts://<Tailscale 出站名>；TLS 类支持 ?sni=&ca=&skip-cert-verify=）
+  # ns:                                         # [可选] 直连与 fake-ip-filter 域名使用的上游 DNS（支持 local/system、IP[:port]、udp://、tcp://、tls://、https://、http://、quic://、ts://<Tailscale 出站名>、lab://；TLS 类支持 ?sni=&ca=&skip-cert-verify=）
   #   - local                                   # 调用系统解析器（仅支持 A/AAAA）
   # dns-route: follow-route                     # [可选] ns 查询经由的出站：follow-route（默认，与该域名的 route 结果相同）| 带目标的域名规则列表
   # proxy-ns:                                   # [可选] 代理控制面或规则需要远程/防污染解析时的上游 DNS 列表（默认为 ns）
@@ -1021,6 +1032,8 @@ dns:                                            # 内置 Fake-IP DNS 服务与�
     enable-sliding: true                        # 命中连接反查时是否自动滑动续期 retention（默认 true）
     capacity: 65536                             # 最大活跃域名租约条数（> 0，默认 65536）
     # database: ./fake-ip.sqlite                # [可选] Fake-IP 租约 SQLite 持久化文件路径（相对配置文件解析，省略则使用纯内存库）
+  # lab:                                        # [可选] 向 ns 中 lab:// 服务器发送的查询的写法（实验性）
+  #   strategy: split-labels-pointer            # 默认 split-labels-pointer；全部写法见 dns 文档
   hosts:                                        # 静态 Hosts 映射表配置
     enable: false                               # 是否启用 Hosts 解析（默认 false；开启后优先查 entries 再查系统 hosts）
     enable-system: false                        # 是否加载系统 /etc/hosts（默认 false）
@@ -1052,9 +1065,10 @@ dns:                                            # 内置 Fake-IP DNS 服务与�
 
 # mitm:                                         # [可选] 本地 HTTPS MITM 解密与 HTTP(S) 重写引擎（默认关闭，零开销）
 #   enable: false                               # 是否启用 MITM 解密与重写（默认 false）
+#   persist: true                               # 将通过接口添加的主机和规则保存到 mitm.db（默认 true）
 #   # ca-cert: ./mitm-ca.crt                    # [可选] 自定义根证书路径（须与 ca-key 成对；省略时自动在 data-dir 生成 mitm-ca.crt/key）
 #   # ca-key: ./mitm-ca.key                     # [可选] 自定义根证书私钥路径
-#   # cert-db: ./mitm-certs.db                  # [可选] 签发叶证书持久化缓存数据库路径
+#   # cert-db: ./mitm-certs.db                  # [可选] 保存自动生成的 CA 及其私钥的数据库路径（默认 <data-dir>/cert.db）
 #   hosts: ['api.example.com', '*.debug.example.org'] # 需要执行 TLS MITM 解密的主机名列表（支持精确名、*.子域、*后缀、*、IP）
 #   excluded-hosts: ['pin.debug.example.org']   # 豁免 MITM 解密的主机列表（优先级高于 hosts）
 #   skip-cert-verify: false                     # MITM 连接上游源站时是否跳过证书校验（默认 false）
@@ -1075,6 +1089,7 @@ dns:                                            # 内置 Fake-IP DNS 服务与�
 
 # capture:                                      # [可选] HTTP / MITM HTTPS 报文环形抓包配置（也可经 PATCH /capture/status 热开关）
 #   enable: false                               # 是否默认开启报文抓包（默认 false）
+#   persist: true                               # 将抓包记录保存到 capture.db（默认 true）
 #   max-entries: 500                            # 内存/抓包库最多保留的会话条数（1..=10000，默认 500）
 #   max-body-size: 65536                        # 单条请求或响应体记录截断字节上限（0..=4194304，默认 64 KiB）
 

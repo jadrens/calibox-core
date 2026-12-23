@@ -354,6 +354,43 @@ fn query_sock_diag(
     protocol: u8,
     udp: bool,
 ) -> Option<Candidates> {
+    with_sock_diag(|client| {
+        let mut candidates = Candidates::default();
+        if !udp
+            && let Some(target) = target
+            && let Some(socket) = client.exact(source, target)
+        {
+            candidates.exact = Some(socket);
+            return Ok(candidates);
+        }
+        let mut dump = |family| client.dump(family, protocol, source, udp, &mut candidates);
+        // An IPv4 socket cannot have an IPv6 source, and one request covers all of TCP.
+        let single = if source.ip().to_canonical().is_ipv6() {
+            Some(libc::AF_INET6)
+        } else {
+            (!udp).then_some(libc::AF_UNSPEC)
+        };
+        if single.is_some_and(|family| dump(family).is_ok()) {
+            return Ok(candidates);
+        }
+        let r4 = dump(libc::AF_INET);
+        let r6 = match dump(libc::AF_INET6) {
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::EAFNOSUPPORT | libc::ENOENT | libc::EOPNOTSUPP)
+                ) =>
+            {
+                Ok(())
+            }
+            result => result,
+        };
+        r4.and(r6).map(|()| candidates)
+    })
+}
+
+/// `None` if the kernel does not answer such requests.
+fn with_sock_diag<T>(ask: impl FnOnce(&DiagClient) -> io::Result<T>) -> Option<T> {
     if DIAG_DENIED.load(Ordering::Relaxed) {
         return None;
     }
@@ -373,42 +410,11 @@ fn query_sock_diag(
                 }
             }
         }
-        let mut candidates = Candidates::default();
         let res = {
-            let client = slot.as_ref().unwrap();
-            if !udp
-                && let Some(target) = target
-                && let Some(socket) = client.exact(source, target)
-            {
-                candidates.exact = Some(socket);
-                return Some(candidates);
-            }
-            let mut dump = |family| client.dump(family, protocol, source, udp, &mut candidates);
-            // An IPv4 socket cannot have an IPv6 source, and one request covers all of TCP.
-            let single = if source.ip().to_canonical().is_ipv6() {
-                Some(libc::AF_INET6)
-            } else {
-                (!udp).then_some(libc::AF_UNSPEC)
-            };
-            if single.is_some_and(|family| dump(family).is_ok()) {
-                return Some(candidates);
-            }
-            let r4 = dump(libc::AF_INET);
-            let r6 = match dump(libc::AF_INET6) {
-                Err(err)
-                    if matches!(
-                        err.raw_os_error(),
-                        Some(libc::EAFNOSUPPORT | libc::ENOENT | libc::EOPNOTSUPP)
-                    ) =>
-                {
-                    Ok(())
-                }
-                result => result,
-            };
-            r4.and(r6)
+            ask(slot.as_ref().unwrap())
         };
         match res {
-            Ok(()) => Some(candidates),
+            Ok(found) => Some(found),
             Err(err) => {
                 *slot = None;
                 if matches!(
@@ -421,6 +427,36 @@ fn query_sock_diag(
             }
         }
     })
+}
+
+/// The answer of [`socket_owner`] if it takes only a few microseconds: the kernel finds the TCP
+/// connection by both addresses, and a process that was found before has it. `None` means that the
+/// full search is needed, which can take milliseconds.
+#[cfg(target_os = "linux")]
+pub fn socket_owner_quick(
+    source: SocketAddr,
+    target: SocketAddr,
+    network: &str,
+    inspect_process: bool,
+) -> Option<SocketOwner> {
+    if network != "tcp" || source.port() == 0 || source.ip().to_canonical().is_unspecified() {
+        return None;
+    }
+    let socket = with_sock_diag(|client| Ok(client.exact(source, target)))??;
+    if socket.inode == 0 {
+        return None;
+    }
+    let mut info = SocketOwner {
+        uid: socket.uid,
+        path: None,
+        name: None,
+        gid: None,
+        mark: Some(socket.mark).filter(|mark| *mark != 0),
+    };
+    let link = format!("socket:[{}]", socket.inode);
+    (!inspect_process
+        || known_process(socket.inode, socket.uid, &link, SEARCH_QUICK, &mut info, &mut Vec::new()))
+    .then_some(info)
 }
 
 /// `source` and `target` are the local and the remote address of the socket. The target only
@@ -646,9 +682,14 @@ struct Recent {
     fd: u32,
 }
 
-const MAX_RECENT: usize = 8;
-/// Bounds the extra work for a miss when a recent process has thousands of descriptors.
-const MAX_RECENT_FDS: usize = 512;
+const MAX_RECENT: usize = 64;
+
+/// How many of the recent processes to check, and how many descriptors of each. A new socket is
+/// mostly close to the last one, so a short look at many processes comes first.
+const SEARCH_RECENT: &[(usize, usize)] = &[(MAX_RECENT, 32), (8, 512)];
+/// The same for a lookup that must not take long.
+#[cfg(target_os = "linux")]
+const SEARCH_QUICK: &[(usize, usize)] = &[(4, 32)];
 
 /// Latest first.
 static RECENT: Mutex<Vec<Recent>> = Mutex::new(Vec::new());
@@ -659,40 +700,61 @@ fn remember(list: &mut Vec<Recent>, found: Recent) {
     list.insert(0, found);
 }
 
-fn populate_process(inode: u64, expected_uid: u32, info: &mut SocketOwner) {
-    let target = format!("socket:[{inode}]");
-
+/// Whether one of the processes found before has the socket. `limits` is like [`SEARCH_RECENT`].
+/// Processes that do not have it are added to `searched`.
+fn known_process(
+    inode: u64,
+    expected_uid: u32,
+    target: &str,
+    limits: &[(usize, usize)],
+    info: &mut SocketOwner,
+    searched: &mut Vec<u32>,
+) -> bool {
     // Fast path: O(1) race-free verification via a single readlink on the cached `/proc/<pid>/fd/<n>`.
     let cached = {
         let guard = inode_cache().lock().unwrap_or_else(|e| e.into_inner());
         guard.get(&inode).cloned()
     };
     if let Some(entry) = cached {
-        if links_to(&entry.fd_link_path, &target) {
+        if links_to(&entry.fd_link_path, target) {
             info.path = entry.path;
             info.name = entry.name;
             info.gid = entry.gid;
-            return;
+            return true;
         }
         let mut guard = inode_cache().lock().unwrap_or_else(|e| e.into_inner());
         guard.remove(&inode);
     }
 
-    let recent = RECENT.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let mut searched = Vec::new();
-    for Recent { pid, fd, .. } in recent.into_iter().filter(|r| r.uid == expected_uid) {
-        match search_fds(pid, &target, fd, MAX_RECENT_FDS) {
-            Search::Found(fd) => {
-                let (pid, fd) = first_holder(pid, fd, |parent| {
-                    links_to(&fd_link(parent, fd), &target).then_some(fd)
-                });
-                if inspect_pid(pid, fd, inode, expected_uid, &target, info) {
-                    return;
-                }
+    let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    recent.retain(|r| r.uid == expected_uid);
+    for &(processes, fds) in limits {
+        for &Recent { pid, fd, .. } in recent.iter().take(processes) {
+            if searched.contains(&pid) {
+                continue;
             }
-            Search::Missing => searched.push(pid),
-            Search::Unfinished => {}
+            match search_fds(pid, target, fd, fds) {
+                Search::Found(fd) => {
+                    let (pid, fd, status) = first_holder(pid, fd, |parent| {
+                        links_to(&fd_link(parent, fd), target).then_some(fd)
+                    });
+                    if inspect_pid(pid, fd, &status, inode, expected_uid, target, info) {
+                        return true;
+                    }
+                }
+                Search::Missing => searched.push(pid),
+                Search::Unfinished => {}
+            }
         }
+    }
+    false
+}
+
+fn populate_process(inode: u64, expected_uid: u32, info: &mut SocketOwner) {
+    let target = format!("socket:[{inode}]");
+    let mut searched = Vec::new();
+    if known_process(inode, expected_uid, &target, SEARCH_RECENT, info, &mut searched) {
+        return;
     }
 
     let Ok(entries) = fs::read_dir("/proc") else {
@@ -702,13 +764,13 @@ fn populate_process(inode: u64, expected_uid: u32, info: &mut SocketOwner) {
         let Search::Found(fd) = search_fds(pid, &target, 0, usize::MAX) else {
             return false;
         };
-        let (pid, fd) = first_holder(pid, fd, |parent| {
-            match search_fds(parent, &target, fd, MAX_RECENT_FDS) {
+        let (pid, fd, status) = first_holder(pid, fd, |parent| {
+            match search_fds(parent, &target, fd, 512) {
                 Search::Found(fd) => Some(fd),
                 _ => None,
             }
         });
-        inspect_pid(pid, fd, inode, expected_uid, &target, info)
+        inspect_pid(pid, fd, &status, inode, expected_uid, &target, info)
     };
     let mut pids: Vec<_> = entries
         .flatten()
@@ -753,19 +815,28 @@ fn links_to(link: &Path, target: &str) -> bool {
 }
 
 /// Processes share a socket after a fork. The owner is the oldest ancestor that still has it,
-/// for which `held` returns the descriptor.
-fn first_holder(mut pid: u32, mut fd: u32, held: impl Fn(u32) -> Option<u32>) -> (u32, u32) {
-    while let Some(parent) = status_field(&process_status(pid), "PPid:", 0)
-        && let Some(parent_fd) = held(parent)
-    {
+/// for which `held` returns the descriptor. Also returns its status.
+fn first_holder(
+    mut pid: u32,
+    mut fd: u32,
+    held: impl Fn(u32) -> Option<u32>,
+) -> (u32, u32, String) {
+    loop {
+        let status = process_status(pid);
+        let Some(parent) = status_field(&status, "PPid:", 0) else {
+            return (pid, fd, status);
+        };
+        let Some(parent_fd) = held(parent) else {
+            return (pid, fd, status);
+        };
         (pid, fd) = (parent, parent_fd);
     }
-    (pid, fd)
 }
 
 fn inspect_pid(
     pid: u32,
     fd: u32,
+    status: &str,
     inode: u64,
     expected_uid: u32,
     target: &str,
@@ -775,7 +846,7 @@ fn inspect_pid(
     let path = fs::read_link(dir.join("exe")).ok().map(normalize_exe_path);
     let name = process_name(&dir, path.as_deref());
     // Effective group.
-    let gid = status_field(&process_status(pid), "Gid:", 1);
+    let gid = status_field(status, "Gid:", 1);
     let fd_link_path = fd_link(pid, fd);
     // The process may have exited or reused the descriptor during lookup.
     if (path.is_none() && name.is_none()) || !links_to(&fd_link_path, target) {
@@ -806,8 +877,13 @@ fn inspect_pid(
     true
 }
 
+/// The beginning, which has the IDs. The kernel writes it for one large read at once.
 fn process_status(pid: u32) -> String {
-    fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default()
+    let mut text = [0; 2048];
+    let len = fs::File::open(format!("/proc/{pid}/status"))
+        .and_then(|mut file| io::Read::read(&mut file, &mut text))
+        .unwrap_or_default();
+    String::from_utf8_lossy(&text[..len]).into_owned()
 }
 
 fn status_field(status: &str, key: &str, index: usize) -> Option<u32> {
@@ -1261,14 +1337,14 @@ mod tests {
     fn recent_processes_are_bounded_and_latest_first() {
         let recent = |uid, pid, fd| Recent { uid, pid, fd };
         let mut list = Vec::new();
-        for pid in 0..20 {
+        for pid in 0..100 {
             remember(&mut list, recent(1, pid, 3));
         }
         assert_eq!(list.len(), MAX_RECENT);
-        remember(&mut list, recent(1, 15, 9));
-        assert_eq!(list[..2], [recent(1, 15, 9), recent(1, 19, 3)]);
+        remember(&mut list, recent(1, 65, 9));
+        assert_eq!(list[..2], [recent(1, 65, 9), recent(1, 99, 3)]);
         assert_eq!(list.len(), MAX_RECENT);
-        assert_eq!(list.iter().filter(|r| r.pid == 15).count(), 1);
+        assert_eq!(list.iter().filter(|r| r.pid == 65).count(), 1);
     }
 
     #[test]
@@ -1279,6 +1355,35 @@ mod tests {
         newest_first(&mut pids, u32::MAX);
         assert_eq!(pids, [50_000, 4000, 300, 20, 1]);
         assert!(last_pid().is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn quick_search_agrees_with_the_full_one_or_gives_up() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = server.local_addr().unwrap();
+        let connect = || std::net::TcpStream::connect(target).unwrap();
+        let first = connect();
+        let full = socket_owner(first.local_addr().unwrap(), Some(target), "tcp", true).unwrap();
+        // A new connection of the same process. Other tests may push it out of the list.
+        let agrees = (0..20).any(|_| {
+            let next = connect();
+            let source = next.local_addr().unwrap();
+            socket_owner(source, Some(target), "tcp", true);
+            let quick = socket_owner_quick(source, target, "tcp", true);
+            if let Some(quick) = &quick {
+                assert_eq!((quick.uid, quick.gid), (full.uid, full.gid));
+                assert_eq!((&quick.path, &quick.name), (&full.path, &full.name));
+            }
+            quick.is_some()
+        });
+        assert!(agrees);
+        let source = first.local_addr().unwrap();
+        let uid = socket_owner_quick(source, target, "tcp", false).unwrap();
+        assert_eq!((uid.uid, uid.path), (full.uid, None));
+        assert!(socket_owner_quick(source, target, "udp", false).is_none());
+        drop(first);
+        assert!(socket_owner_quick(source, target, "tcp", false).is_none());
     }
 
     #[test]

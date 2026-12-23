@@ -62,7 +62,7 @@ Returns which hosts are decrypted.
 
 | Field | Description |
 | --- | --- |
-| `hosts`, `excluded_hosts` | Lists set through the API, stored in `mitm.db` |
+| `hosts`, `excluded_hosts` | Lists set through the API, stored in `mitm.db` with [`mitm.persist`](/docs/config/mitm/) |
 | `static_hosts`, `static_excluded_hosts` | Lists from the configuration, read-only here |
 
 ## `PUT /mitm/hosts`

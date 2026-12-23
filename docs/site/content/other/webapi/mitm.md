@@ -62,7 +62,7 @@ curl -H "Authorization: Bearer $CALIBOX_SECRET" -o calibox-mitm-ca.crt http://12
 
 | 字段 | 说明 |
 | --- | --- |
-| `hosts`、`excluded_hosts` | 通过接口设置的列表，保存在 `mitm.db` 中 |
+| `hosts`、`excluded_hosts` | 通过接口设置的列表，启用 [`mitm.persist`](/docs/config/mitm/) 时保存在 `mitm.db` 中 |
 | `static_hosts`、`static_excluded_hosts` | 配置中的列表，在这里只读 |
 
 ## `PUT /mitm/hosts`

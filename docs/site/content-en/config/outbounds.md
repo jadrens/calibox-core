@@ -23,6 +23,7 @@ A list of outbound nodes. `DIRECT` and `REJECT` are always built in and can be o
 | `type` | Reference |
 | --- | --- |
 | `direct` | [Direct](/docs/config/outbounds/direct/) |
+| `direct-lab` | [Direct Lab](/docs/config/outbounds/direct-lab/) |
 | `reject` | [Reject](/docs/config/outbounds/reject/) |
 | `http` | [HTTP](/docs/config/outbounds/http/) |
 | `https` | [HTTPS](/docs/config/outbounds/https/) |

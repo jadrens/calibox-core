@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::net::IpAddr;
 use std::ops::RangeInclusive;
 use std::path::Path;
@@ -7,10 +8,10 @@ use std::sync::Arc;
 use ipnet::IpNet;
 use regex::Regex;
 
-use crate::Context;
-use crate::domain_set::DomainSet;
+use crate::domain_set::{DomainSet, Labels};
 use crate::geo::{Asn, GeoIp};
 use crate::ruleset::RuleSet;
+use crate::{Context, Owner, OwnerLookup};
 
 pub(crate) fn prepare_flow(ctx: &Context) -> (Option<Cow<'_, str>>, Option<IpAddr>) {
     let literal = ctx.host.parse::<IpAddr>().ok();
@@ -30,10 +31,48 @@ pub(crate) fn prepare_flow(ctx: &Context) -> (Option<Cow<'_, str>>, Option<IpAdd
 pub(crate) enum MatchOutcome {
     Matched,
     NotMatched,
-    NeedResolve,
+    /// Not known yet. No condition that is known rules it out.
+    Need(Need),
+}
+
+/// What has to be looked up to go on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Need {
+    pub(crate) owner: OwnerLookup,
+    pub(crate) protocol: bool,
+    pub(crate) address: bool,
+}
+
+impl Need {
+    const NOTHING: Self = Self {
+        owner: OwnerLookup { process: false, uid: false, gid: false, mark: false },
+        protocol: false,
+        address: false,
+    };
+    const PROTOCOL: Self = Self { protocol: true, ..Self::NOTHING };
+    const ADDRESS: Self = Self { address: true, ..Self::NOTHING };
+
+    pub(crate) fn add(&mut self, other: Self) {
+        self.owner = self.owner | other.owner;
+        self.protocol |= other.protocol;
+        self.address |= other.address;
+    }
+
+    pub(crate) fn any(self) -> bool {
+        self.address || self.protocol || self.owner.any()
+    }
 }
 
 impl MatchOutcome {
+    /// `matches`, or what has to be looked up first if `missing` has anything.
+    fn of_owner(missing: OwnerLookup, matches: impl FnOnce() -> bool) -> Self {
+        if missing.any() {
+            Self::Need(Need { owner: missing, ..Need::NOTHING })
+        } else {
+            Self::from_bool(matches())
+        }
+    }
+
     fn from_bool(matched: bool) -> Self {
         if matched {
             Self::Matched
@@ -44,12 +83,18 @@ impl MatchOutcome {
 }
 
 pub(crate) struct Flow<'a> {
-    pub(crate) name: Option<&'a str>,
-    pub(crate) uid: Option<u32>,
     pub(crate) ctx: &'a Context,
+    pub(crate) owner: &'a Owner,
+    /// What was looked up of the owner, found or not.
+    pub(crate) known: OwnerLookup,
+    /// `None` until it is detected, `Some(None)` if it is not recognized.
+    pub(crate) protocol: Option<Option<&'static str>>,
     pub(crate) domain: Option<&'a str>,
+    pub(crate) labels: &'a Labels,
     pub(crate) ip: Option<IpAddr>,
     pub(crate) resolved: bool,
+    /// The number of the autonomous system of `ip`, once a rule asked for it.
+    pub(crate) asn: &'a Cell<Option<Option<u32>>>,
 }
 
 pub(crate) enum Predicate {
@@ -75,6 +120,7 @@ pub(crate) enum Predicate {
         no_resolve: bool,
     },
     Origin(OriginTest),
+    Protocol(Vec<String>),
     Port {
         ranges: Vec<RangeInclusive<u16>>,
         source: bool,
@@ -106,12 +152,18 @@ pub(crate) enum IpTest {
 }
 
 impl IpTest {
-    fn matches(&self, ip: IpAddr) -> bool {
+    fn matches(&self, ip: IpAddr, flow: &Flow<'_>, source: bool) -> bool {
         match self {
             Self::Suffix { bits, mask, v6 } => {
                 ip.is_ipv6() == *v6 && ip_bits(ip) & mask == *bits
             }
-            Self::Asn(asn) => asn.contains(ip),
+            Self::Asn(asn) if source => asn.contains(asn.number(ip)),
+            // All rules use the same database.
+            Self::Asn(asn) => {
+                let number = flow.asn.get().unwrap_or_else(|| asn.number(ip));
+                flow.asn.set(Some(number));
+                asn.contains(number)
+            }
             Self::Version6(v6) => ip.is_ipv6() == *v6,
         }
     }
@@ -131,11 +183,19 @@ pub(crate) enum OriginTest {
     Dscp(Vec<RangeInclusive<u8>>),
     Mark(Vec<RangeInclusive<u32>>),
     Gid(Vec<RangeInclusive<u32>>),
-    Protocol(Vec<String>),
 }
 
 impl OriginTest {
-    fn matches(&self, origin: &crate::Origin) -> bool {
+    /// What the condition needs to know of the owner of the connection.
+    fn owner(&self) -> OwnerLookup {
+        OwnerLookup {
+            gid: matches!(self, Self::Gid(_)),
+            mark: matches!(self, Self::Mark(_)),
+            ..Default::default()
+        }
+    }
+
+    fn matches(&self, origin: &crate::Origin, owner: &Owner) -> bool {
         fn within<T: PartialOrd>(ranges: &[RangeInclusive<T>], value: Option<T>) -> bool {
             value.is_some_and(|value| ranges.iter().any(|range| range.contains(&value)))
         }
@@ -143,9 +203,8 @@ impl OriginTest {
             Self::Port(ranges) => within(ranges, origin.port),
             Self::Interface(names) => origin.interface.as_ref().is_some_and(|i| names.contains(i)),
             Self::Dscp(ranges) => within(ranges, origin.dscp),
-            Self::Mark(ranges) => within(ranges, origin.mark),
-            Self::Gid(ranges) => within(ranges, origin.gid),
-            Self::Protocol(names) => origin.protocol.is_some_and(|p| names.iter().any(|n| n == p)),
+            Self::Mark(ranges) => within(ranges, origin.mark.or(owner.mark)),
+            Self::Gid(ranges) => within(ranges, origin.gid.or(owner.gid)),
         }
     }
 }
@@ -172,7 +231,7 @@ impl Predicate {
                 MatchOutcome::from_bool(flow.domain.is_some_and(|d| regex.is_match(d)))
             }
             Self::GeoSite(set, invert) => {
-                MatchOutcome::from_bool(flow.domain.is_some_and(|d| set.contains(d) != *invert))
+                MatchOutcome::from_bool(flow.domain.is_some_and(|d| set.matches(d, flow.labels) != *invert))
             }
             Self::Cidr {
                 net,
@@ -182,7 +241,7 @@ impl Predicate {
                 if let Some(ip) = flow.address(*source) {
                     MatchOutcome::from_bool(net.contains(&ip))
                 } else if !*source && allow_resolve && !*no_resolve && flow.can_resolve() {
-                    MatchOutcome::NeedResolve
+                    MatchOutcome::Need(Need::ADDRESS)
                 } else {
                     MatchOutcome::NotMatched
                 }
@@ -195,7 +254,7 @@ impl Predicate {
                 if let Some(ip) = flow.address(*source) {
                     MatchOutcome::from_bool(matcher.contains(ip))
                 } else if !*source && allow_resolve && !*no_resolve && flow.can_resolve() {
-                    MatchOutcome::NeedResolve
+                    MatchOutcome::Need(Need::ADDRESS)
                 } else {
                     MatchOutcome::NotMatched
                 }
@@ -206,14 +265,25 @@ impl Predicate {
                 no_resolve,
             } => {
                 if let Some(ip) = flow.address(*source) {
-                    MatchOutcome::from_bool(test.matches(ip))
+                    MatchOutcome::from_bool(test.matches(ip, flow, *source))
                 } else if !*source && allow_resolve && !*no_resolve && flow.can_resolve() {
-                    MatchOutcome::NeedResolve
+                    MatchOutcome::Need(Need::ADDRESS)
                 } else {
                     MatchOutcome::NotMatched
                 }
             }
-            Self::Origin(test) => MatchOutcome::from_bool(test.matches(&ctx.origin)),
+            Self::Origin(test) => {
+                let mut missing = test.owner().without(flow.known);
+                missing.mark &= ctx.origin.mark.is_none();
+                missing.gid &= ctx.origin.gid.is_none();
+                MatchOutcome::of_owner(missing, || test.matches(&ctx.origin, flow.owner))
+            }
+            Self::Protocol(names) => match flow.protocol {
+                None => MatchOutcome::Need(Need::PROTOCOL),
+                Some(found) => {
+                    MatchOutcome::from_bool(found.is_some_and(|p| names.iter().any(|n| n == p)))
+                }
+            },
             Self::Port { ranges, source } => {
                 let port = if *source { ctx.source.port() } else { ctx.port };
                 MatchOutcome::from_bool(ranges.iter().any(|range| range.contains(&port)))
@@ -228,47 +298,54 @@ impl Predicate {
             Self::Network(network) => {
                 MatchOutcome::from_bool(ctx.network.eq_ignore_ascii_case(network))
             }
-            Self::Uid(ranges) => MatchOutcome::from_bool(
-                flow.uid
-                    .is_some_and(|uid| ranges.iter().any(|r| r.contains(&uid))),
-            ),
+            Self::Uid(ranges) => {
+                let uid = OwnerLookup { uid: true, ..Default::default() };
+                MatchOutcome::of_owner(uid.without(flow.known), || {
+                    flow.owner
+                        .uid
+                        .is_some_and(|uid| ranges.iter().any(|r| r.contains(&uid)))
+                })
+            }
             Self::Process { path, pattern } => {
-                let value = if *path {
-                    ctx.process.as_deref().and_then(Path::to_str)
-                } else {
-                    flow.name
-                };
-                MatchOutcome::from_bool(value.is_some_and(|s| match pattern {
-                    Pattern::Exact(name) => s.eq_ignore_ascii_case(name),
-                    Pattern::Regex(regex) => regex.is_match(s),
-                }))
+                let process = OwnerLookup { process: true, ..Default::default() };
+                MatchOutcome::of_owner(process.without(flow.known), || {
+                    let value = if *path {
+                        flow.owner.path.as_deref().and_then(Path::to_str)
+                    } else {
+                        flow.owner.name.as_deref()
+                    };
+                    value.is_some_and(|s| match pattern {
+                        Pattern::Exact(name) => s.eq_ignore_ascii_case(name),
+                        Pattern::Regex(regex) => regex.is_match(s),
+                    })
+                })
             }
             Self::All(rules) => {
-                let mut need_resolve = false;
+                let mut missing = Need::default();
                 for rule in rules {
                     match rule.eval(flow, allow_resolve) {
                         MatchOutcome::Matched => {}
                         MatchOutcome::NotMatched => return MatchOutcome::NotMatched,
-                        MatchOutcome::NeedResolve => need_resolve = true,
+                        MatchOutcome::Need(need) => missing.add(need),
                     }
                 }
-                if need_resolve {
-                    MatchOutcome::NeedResolve
+                if missing.any() {
+                    MatchOutcome::Need(missing)
                 } else {
                     MatchOutcome::Matched
                 }
             }
             Self::Any(rules) => {
-                let mut need_resolve = false;
+                let mut missing = Need::default();
                 for rule in rules {
                     match rule.eval(flow, allow_resolve) {
                         MatchOutcome::Matched => return MatchOutcome::Matched,
                         MatchOutcome::NotMatched => {}
-                        MatchOutcome::NeedResolve => need_resolve = true,
+                        MatchOutcome::Need(need) => missing.add(need),
                     }
                 }
-                if need_resolve {
-                    MatchOutcome::NeedResolve
+                if missing.any() {
+                    MatchOutcome::Need(missing)
                 } else {
                     MatchOutcome::NotMatched
                 }
@@ -276,7 +353,7 @@ impl Predicate {
             Self::Not(rule) => match rule.eval(flow, allow_resolve) {
                 MatchOutcome::Matched => MatchOutcome::NotMatched,
                 MatchOutcome::NotMatched => MatchOutcome::Matched,
-                MatchOutcome::NeedResolve => MatchOutcome::NeedResolve,
+                need => need,
             },
             Self::NoResolve(rule) => rule.eval(flow, false),
             Self::Set { set, no_resolve } => set.eval(flow, allow_resolve && !*no_resolve),
@@ -299,6 +376,7 @@ impl Predicate {
             | Self::GeoIp { .. }
             | Self::Ip { .. }
             | Self::Origin(_)
+            | Self::Protocol(_)
             | Self::Port { .. }
             | Self::Inbound(_)
             | Self::InboundUser(_)

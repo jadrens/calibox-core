@@ -7,6 +7,7 @@ mod geo;
 mod ip_set;
 mod lua;
 mod parser;
+mod pipeline;
 mod predicate;
 mod ruleset;
 pub mod store;
@@ -15,6 +16,7 @@ mod tests;
 
 pub use dns::{dns_matcher, dns_router};
 pub use geo::{GeoFileKind, validate_geo_file};
+pub use pipeline::{Evaluation, Owner, Step};
 pub use store::{
     BOTTOM_SLOT, CreateRouteRule, DEFAULT_SLOT, DynamicRouteRule, InactiveRouteRule,
     RouteRulesView, RouteStore, UpdateRouteRule, extract_slots, is_valid_slot_name,
@@ -25,13 +27,14 @@ pub(crate) use domain_set::{DomainSet, DomainSetBuilder};
 #[cfg(test)]
 pub(crate) use ip_set::{Dir24_8, HUGE_PAGE_BYTES, HugeBitset};
 pub(crate) use ip_set::{DIR24_8_MIN_RANGES, IpSet, canonicalize_ipnet};
-pub(crate) use predicate::{Flow, MatchOutcome, Pattern, Predicate, prepare_flow};
+pub(crate) use pipeline::Block;
+pub(crate) use predicate::{Flow, MatchOutcome, Pattern, Predicate};
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 
@@ -85,7 +88,7 @@ impl Default for RoutePerf {
     }
 }
 
-/// Metadata supplied by the caller. The router performs no DNS or process lookup.
+/// Metadata supplied by the caller. The router performs no DNS or process lookup, see [`Step`].
 #[derive(Debug, Clone)]
 pub struct Context {
     pub host: String,
@@ -111,12 +114,12 @@ pub struct Origin {
     pub mark: Option<u32>,
     /// Group of the local process.
     pub gid: Option<u32>,
-    /// Application protocol that the sniffer found.
+    /// Application protocol, if it is known before the rules are checked. See [`Step::Protocol`].
     pub protocol: Option<&'static str>,
 }
 
 /// What has to be known about the local socket of a connection.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct OwnerLookup {
     /// The name and the path of the process.
     pub process: bool,
@@ -127,8 +130,48 @@ pub struct OwnerLookup {
 }
 
 impl OwnerLookup {
+    pub const ALL: Self = Self {
+        process: true,
+        uid: true,
+        gid: true,
+        mark: true,
+    };
+
+    pub fn without(self, other: Self) -> Self {
+        Self {
+            process: self.process && !other.process,
+            uid: self.uid && !other.uid,
+            gid: self.gid && !other.gid,
+            mark: self.mark && !other.mark,
+        }
+    }
+
     pub fn any(self) -> bool {
         self.process || self.uid || self.gid || self.mark
+    }
+}
+
+impl std::ops::BitOr for OwnerLookup {
+    type Output = Self;
+    fn bitor(self, other: Self) -> Self {
+        Self {
+            process: self.process || other.process,
+            uid: self.uid || other.uid,
+            gid: self.gid || other.gid,
+            mark: self.mark || other.mark,
+        }
+    }
+}
+
+impl std::ops::BitAnd for OwnerLookup {
+    type Output = Self;
+    fn bitand(self, other: Self) -> Self {
+        Self {
+            process: self.process && other.process,
+            uid: self.uid && other.uid,
+            gid: self.gid && other.gid,
+            mark: self.mark && other.mark,
+        }
     }
 }
 
@@ -136,7 +179,7 @@ enum Rule {
     Static(Predicate),
     Script(mlua::Function),
     /// Rules of another file, checked if the condition matches.
-    Sub(Predicate, Arc<[Entry]>),
+    Sub(Predicate, Arc<Block>),
 }
 
 type Entry = (Rule, Arc<RuleInfo>);
@@ -155,7 +198,7 @@ pub struct Router {
     ignored: Vec<String>,
     /// Only kept in memory here. The rules have their own reference.
     _asn: Option<Arc<geo::Database>>,
-    rules: Vec<Entry>,
+    rules: Block,
     scripts: Option<lua::Scripts>,
     #[cfg(test)]
     pub(crate) cache: Option<cache::AdaptiveRouteCache>,
@@ -205,7 +248,7 @@ impl Router {
         });
         Ok(Self {
             scripts,
-            rules: compiled,
+            rules: Block::new(compiled),
             lookup: parser.lookup,
             ignored: parser.ignored,
             _asn: asn,
@@ -267,13 +310,13 @@ impl Router {
 
     /// The top-level rules. The target of a `SUB-RULE` is its file.
     pub fn rules(&self) -> impl Iterator<Item = &RuleInfo> {
-        self.rules.iter().map(|(_, info)| info.as_ref())
+        self.rules.entries.iter().map(|(_, info)| info.as_ref())
     }
 
     /// Whether any rule asks for a weighted share of the bandwidth.
     pub fn has_qos_weight(&self) -> bool {
         let mut found = false;
-        visit(&self.rules, &mut |(_, info)| {
+        visit(&self.rules.entries, &mut |(_, info)| {
             found |= info.qos.as_ref().is_some_and(|tag| tag.qos.weight.is_some());
         });
         found
@@ -298,7 +341,7 @@ impl Router {
     pub fn maintain_cache(&self, idle_timeout: Duration) -> bool {
         self.cache
             .as_ref()
-            .is_some_and(|cache| cache.maintain(Instant::now(), idle_timeout))
+            .is_some_and(|cache| cache.maintain(cache::coarse_now(), idle_timeout))
     }
 
     /// Return `(entries, current_cap, hits, misses)` for the route decision cache.
@@ -320,97 +363,23 @@ impl Router {
     where
         F: FnMut(&str) -> Option<IpAddr>,
     {
-        let (domain, ip) = prepare_flow(ctx);
-        let cache_key = self
-            .cache
-            .as_ref()
-            .map(|cache| cache.build_key(ctx, domain.as_deref(), ip, name, uid));
-        let now = cache_key.as_ref().map(|_| Instant::now());
-        if let (Some(cache), Some(key), Some(now)) = (&self.cache, &cache_key, now)
-            && let Some(hit) = cache.get(key, now)
-        {
-            return Ok(Some(hit));
-        }
-        let mut flow = Flow {
-            ctx,
-            name,
+        let owner = Owner {
+            name: name.map(str::to_owned),
+            path: ctx.process.clone(),
             uid,
-            domain: domain.as_deref(),
-            ip,
-            resolved: false,
+            gid: ctx.origin.gid,
+            mark: ctx.origin.mark,
         };
-        let mut walk = Walk::new(self);
+        let mut evaluation = self.evaluate(ctx, owner, OwnerLookup::ALL);
         loop {
-            match walk.next(&flow)? {
-                Step::Matched(target, info, cacheable) => {
-                    if cacheable
-                        && !flow.resolved
-                        && let (Some(cache), Some(key), Some(now)) = (&self.cache, cache_key, now)
-                    {
-                        cache.insert(key, &target, Arc::clone(info), now);
-                    }
-                    return Ok(Some((target, info.clone())));
-                }
+            match evaluation.step()? {
+                Step::Matched(target, info) => return Ok(Some((target, info))),
                 Step::Resolve => {
-                    flow.resolved = true;
-                    if let Some(host) = flow.domain {
-                        flow.ip = resolve(host).map(|ip| ip.to_canonical());
-                    }
+                    let ip = evaluation.domain().and_then(&mut resolve);
+                    evaluation.set_ip(ip);
                 }
-                Step::End => return Ok(None),
-            }
-        }
-    }
-
-    /// Async variant of `matched_with_resolver` for on-demand DNS resolution without blocking.
-    pub async fn matched_async<F, Fut>(
-        &self,
-        ctx: &Context,
-        name: Option<&str>,
-        uid: Option<u32>,
-        mut resolve: F,
-    ) -> Result<Option<(String, Arc<RuleInfo>)>>
-    where
-        F: FnMut(&str) -> Fut,
-        Fut: std::future::Future<Output = Option<IpAddr>>,
-    {
-        let (domain, ip) = prepare_flow(ctx);
-        let cache_key = self
-            .cache
-            .as_ref()
-            .map(|cache| cache.build_key(ctx, domain.as_deref(), ip, name, uid));
-        let now = cache_key.as_ref().map(|_| Instant::now());
-        if let (Some(cache), Some(key), Some(now)) = (&self.cache, &cache_key, now)
-            && let Some(hit) = cache.get(key, now)
-        {
-            return Ok(Some(hit));
-        }
-        let mut flow = Flow {
-            ctx,
-            name,
-            uid,
-            domain: domain.as_deref(),
-            ip,
-            resolved: false,
-        };
-        let mut walk = Walk::new(self);
-        loop {
-            match walk.next(&flow)? {
-                Step::Matched(target, info, cacheable) => {
-                    if cacheable
-                        && !flow.resolved
-                        && let (Some(cache), Some(key), Some(now)) = (&self.cache, cache_key, now)
-                    {
-                        cache.insert(key, &target, Arc::clone(info), now);
-                    }
-                    return Ok(Some((target, info.clone())));
-                }
-                Step::Resolve => {
-                    flow.resolved = true;
-                    if let Some(host) = flow.domain {
-                        flow.ip = resolve(host).await.map(|ip| ip.to_canonical());
-                    }
-                }
+                Step::Protocol => evaluation.set_protocol(None),
+                Step::Owner(_) => anyhow::bail!("the owner is known"),
                 Step::End => return Ok(None),
             }
         }
@@ -420,7 +389,7 @@ impl Router {
     pub fn targets(&self) -> Vec<String> {
         let mut seen = HashSet::new();
         let mut targets = Vec::new();
-        visit(&self.rules, &mut |(rule, info)| {
+        visit(&self.rules.entries, &mut |(rule, info)| {
             if !matches!(rule, Rule::Sub(..)) && seen.insert(info.target.clone()) {
                 targets.push(info.target.clone());
             }
@@ -434,64 +403,8 @@ fn visit(rules: &[Entry], f: &mut impl FnMut(&Entry)) {
     for entry in rules {
         f(entry);
         if let Rule::Sub(_, rules) = &entry.0 {
-            visit(rules, f);
+            visit(&rules.entries, f);
         }
-    }
-}
-
-enum Step<'a> {
-    /// The target, its rule, and whether equal connections have the same result.
-    Matched(String, &'a Arc<RuleInfo>, bool),
-    /// Look up the domain, then continue.
-    Resolve,
-    End,
-}
-
-/// Goes through the rules in order, into and out of `SUB-RULE` files.
-struct Walk<'a> {
-    router: &'a Router,
-    /// The rest of each file that is being checked.
-    files: Vec<&'a [Entry]>,
-}
-
-impl<'a> Walk<'a> {
-    fn new(router: &'a Router) -> Self {
-        Self {
-            router,
-            files: vec![&router.rules],
-        }
-    }
-
-    fn next(&mut self, flow: &Flow<'_>) -> Result<Step<'a>> {
-        while let Some(rest) = self.files.last_mut() {
-            let Some(((rule, info), tail)) = rest.split_first() else {
-                self.files.pop();
-                continue;
-            };
-            if let Rule::Static(predicate) | Rule::Sub(predicate, _) = rule {
-                match predicate.eval(flow, true) {
-                    MatchOutcome::Matched => {}
-                    MatchOutcome::NotMatched => {
-                        *rest = tail;
-                        continue;
-                    }
-                    // The same rule is checked again afterwards.
-                    MatchOutcome::NeedResolve => return Ok(Step::Resolve),
-                }
-            }
-            *rest = tail;
-            match rule {
-                Rule::Static(_) => return Ok(Step::Matched(info.target.clone(), info, true)),
-                Rule::Sub(_, rules) => self.files.push(rules),
-                Rule::Script(function) => {
-                    let scripts = self.router.scripts.as_ref().context("missing Lua runtime")?;
-                    if let Some(name) = scripts.select(function, flow, &info.target)? {
-                        return Ok(Step::Matched(name, info, false));
-                    }
-                }
-            }
-        }
-        Ok(Step::End)
     }
 }
 
@@ -499,7 +412,7 @@ struct Compiler<'p, 'd> {
     parser: &'p mut parser::Parser<'d>,
     data_dir: &'d Path,
     scripts: Option<lua::Scripts>,
-    files: HashMap<PathBuf, Arc<[Entry]>>,
+    files: HashMap<PathBuf, Arc<Block>>,
     /// The `SUB-RULE` files being read, to find loops.
     open: Vec<PathBuf>,
 }
@@ -577,7 +490,7 @@ impl Compiler<'_, '_> {
         Ok(Some((rule, Arc::new(info))))
     }
 
-    fn file(&mut self, name: &str) -> Result<Arc<[Entry]>> {
+    fn file(&mut self, name: &str) -> Result<Arc<Block>> {
         let (path, lines) = ruleset::sub_rules(self.data_dir, name)?;
         if let Some(rules) = self.files.get(&path) {
             return Ok(rules.clone());
@@ -585,7 +498,7 @@ impl Compiler<'_, '_> {
         anyhow::ensure!(!self.open.contains(&path), "the file refers to itself");
         anyhow::ensure!(self.open.len() < 16, "SUB-RULE files nested too deeply");
         self.open.push(path.clone());
-        let rules: Arc<[Entry]> = self.rules(&lines)?.into();
+        let rules = Arc::new(Block::new(self.rules(&lines)?));
         self.open.pop();
         self.files.insert(path, rules.clone());
         Ok(rules)

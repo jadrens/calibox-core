@@ -48,6 +48,8 @@ dns:
   #   enable-config: true                     # Use entries. Default: true
   #   entries:                                # Default: {}
   #     router.example.org: '198.51.100.1'
+  # lab:                                      # Only for lab:// servers in ns
+  #   strategy: split-labels-pointer          # Default: split-labels-pointer
 ```
 
 The built-in Fake-IP DNS server. It listens on TCP and UDP at the same address. The number of TCP sessions and of concurrent queries is limited to `perf.dns-max-concurrent` each.
@@ -193,6 +195,10 @@ The cache and persistence of Fake-IP leases.
 
 The static hosts table.
 
+**`lab`**: [`object`](#lab)
+
+How queries to `lab://` servers are written.
+
 ### `dns.fake-ip`
 
 ```yaml
@@ -255,7 +261,7 @@ The maximum number of active domain leases. Default value is `65536`. Must be `>
 
 **`restart-ttl`**: `integer`
 
-How long a saved snapshot can be recovered after an in-process restart, in seconds. Default value is `60`.
+How long after an exit or reload the addresses saved in [`fakeip.db`](/docs/config/config/#data-files) can be used again, in seconds. Default value is `60`. `0` does not save them. Not used with `database`.
 
 **`database`**: `string`
 
@@ -300,6 +306,7 @@ Static mappings from names to IPs. Default value is `{}`. The IPs must not fall 
 | `https://host[:port][/path]` / `http://...` | `443` / `80` | DoH (`POST`, default `/dns-query`) |
 | `quic://host[:port]` | `853` | DoQ (ALPN `doq`) |
 | `ts://outbound` | — | DNS of a [Tailscale outbound](/docs/config/outbounds/tailscale/), only in `ns`. See [below](#ts) |
+| `lab://host[:port]` | `53` | UDP queries in an [unusual form](#lab), experimental |
 | `system` | — | OS resolver, IN A/AAAA only |
 
 TLS upstreams accept the parameters `?sni=<host>&ca=<path>&skip-cert-verify=true`. [`ns-concurrency-policy`](#ns-concurrency-policy) decides how several upstreams are queried. `SERVFAIL`, `REFUSED`, `FORMERR` and `NOTIMP` count as failures. Outbound DNS sockets carry `routing-mark` automatically.
@@ -325,6 +332,79 @@ route:
 - It is not possible in `base-ns`, `proxy-ns` and `update-ns`, because the outbound needs these to connect. If `proxy-ns` or `update-ns` is empty, it uses the other servers of `ns`, or `system` if there are none.
 - Until the outbound has logged in, only names under `ts.net`, and domains that `route` or `dns-route` sends to it, wait for it. Other names go to the other servers.
 - It is not needed with `fake-ip`, except for `fake-ip-filter`, `DIRECT` and IP rules.
+
+### `lab://`
+
+Sends plain UDP queries that are written in an unusual way, so that a DPI may not find the domain in them. Experimental. The queries are not encrypted, and whoever reads them correctly still sees the domain; `https://`, `tls://` and `quic://` hide it.
+
+```yaml
+dns:
+  ns: ['lab://198.51.100.53', 'https://dns.example.org/dns-query']
+  ns-concurrency-policy: fallback
+  lab:
+    strategy: split-labels-pointer
+    pointer-chain-depth: 20
+    padding-bytes: 32
+    fake-qdcount: 2
+    q2-type: AAAA
+    decoy-domain: example.com
+    flags-z: true
+    flags-tc: false
+    fake-ancount: 1
+    fake-nscount: 0
+    fake-arcount: 0
+```
+
+The query asks for the same name, but not every DNS server understands every strategy. An answer of `FORMERR`, `NOTIMP`, `REFUSED` or `SERVFAIL` counts as a failure, so add another server and test the strategy with yours. If the answer is truncated, the same query is sent again over TCP.
+
+`dns.lab` applies to all `lab://` servers. One server can override it with parameters: `strategy`, `depth` (`pointer-chain-depth`), `padding` (`padding-bytes`), `q2-type` and `decoy` (`decoy-domain`), for example `lab://198.51.100.53?strategy=deep-pointer-chain&depth=30`.
+
+**`strategy`**: `string`
+
+How the query is written.
+
+| `strategy` | Query |
+| --- | --- |
+| `split-labels-pointer` | Default. The first label is in place, a pointer leads to the rest of the name behind the question |
+| `forward-pointer` | The whole name is behind the question, with a pointer to it |
+| `padding-forward-pointer` | The same, with zero bytes in between: `padding-bytes` |
+| `deep-pointer-chain` | The same, through a chain of pointers: `pointer-chain-depth` |
+| `domain-in-edns0` | The name is in an EDNS0 option, with a pointer to it |
+| `q2-points-to-q1` | Asks the same question twice, the second time with a pointer |
+| `multi-question-qtype` | A second question for the same name with the type `q2-type` |
+| `multi-question-decoy` | A second question for `decoy-domain` |
+| `falsify-qdcount` | The header claims `fake-qdcount` questions, but there is one |
+| `fake-counts` | The header claims records that are not there: `fake-ancount`, `fake-nscount`, `fake-arcount` |
+| `flags-tc-z` | Sets header bits that a query does not use: `flags-z`, `flags-tc` |
+| `non-standard-opcode` | Uses the obsolete operation code `IQUERY` |
+
+**`pointer-chain-depth`**: `integer`
+
+The number of pointers. Default value is `20`. The valid range is `18–64`.
+
+**`padding-bytes`**: `integer`
+
+The number of zero bytes. Default value is `32`. The valid range is `1–256`.
+
+**`fake-qdcount`**: `integer`
+
+The number of questions in the header. Default value is `2`. The valid range is `2–16`.
+
+**`q2-type`**: `string`
+
+The type of the second question: `AAAA`, `TXT` or `ANY`. Default value is `AAAA`.
+
+**`decoy-domain`**: `string`
+
+The name in the second question. Default value is `example.com`.
+
+**`flags-z`**, **`flags-tc`**: `boolean`
+
+The bits to set with `flags-tc-z`. Default values are `true` and `false`. At least one must be `true` with this strategy.
+
+**`fake-ancount`**, **`fake-nscount`**, **`fake-arcount`**: `integer`
+
+The numbers of answer, authority and additional records in the header with `fake-counts`. Default values are `1`, `0` and `0`. At least one must be above `0` with this strategy.
 
 ## `enable-dns-hijack` Matrix
 

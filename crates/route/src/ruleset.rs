@@ -6,6 +6,7 @@ use ipnet::IpNet;
 use serde::Deserialize;
 
 use crate::parser::Parser;
+use crate::predicate::Need;
 use crate::{DomainSet, DomainSetBuilder, Flow, IpSet, MatchOutcome, Predicate};
 
 pub(super) struct RuleSet {
@@ -84,34 +85,34 @@ impl RuleSet {
 
     /// See [`Predicate::known`].
     pub(super) fn known(&self, flow: &Flow<'_>) -> Option<bool> {
-        let domains = flow.domain.is_some_and(|d| self.domains.contains(d));
+        let domains = flow.domain.is_some_and(|d| self.domains.matches(d, flow.labels));
         let addresses = if self.has_addresses() { None } else { Some(false) };
         let own = [Some(domains), addresses].into_iter();
         crate::predicate::decide(own.chain(self.classical.iter().map(|r| r.known(flow))), true)
     }
 
     pub(super) fn eval(&self, flow: &Flow<'_>, allow_resolve: bool) -> MatchOutcome {
-        if flow.domain.is_some_and(|d| self.domains.contains(d)) {
+        if flow.domain.is_some_and(|d| self.domains.matches(d, flow.labels)) {
             return MatchOutcome::Matched;
         }
-        let mut need_resolve = false;
+        let mut missing = Need::default();
         if let Some(ip) = flow.ip {
             let ip = ip.to_canonical();
             if self.addresses.contains(ip) || self.no_resolve_addresses.contains(ip) {
                 return MatchOutcome::Matched;
             }
         } else if allow_resolve && flow.can_resolve() && !self.addresses.is_empty() {
-            need_resolve = true;
+            missing.address = true;
         }
         for rule in &self.classical {
             match rule.eval(flow, allow_resolve) {
                 MatchOutcome::Matched => return MatchOutcome::Matched,
                 MatchOutcome::NotMatched => {}
-                MatchOutcome::NeedResolve => need_resolve = true,
+                MatchOutcome::Need(need) => missing.add(need),
             }
         }
-        if need_resolve {
-            MatchOutcome::NeedResolve
+        if missing.any() {
+            MatchOutcome::Need(missing)
         } else {
             MatchOutcome::NotMatched
         }

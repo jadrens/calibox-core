@@ -8,6 +8,7 @@ sidebar_position: 12
 ```yaml
 mitm:
   enable: false
+  persist: true
   ca-cert: ./mitm-ca.crt
   ca-key: ./mitm-ca.key
   cert-db: ./mitm-certs.db
@@ -34,13 +35,19 @@ mitm:
 
 是否启用 MITM．默认为 `false`．运行时可以通过 `PATCH /capture/status` 开关．
 
+**`persist`**: `boolean`
+
+是否将通过[接口](/docs/other/webapi/mitm/)添加的主机和规则保存到 `<data-dir>/mitm.db`．默认为 `true`．设为 `false` 时不使用已有的文件，新的主机和规则保留到 calibox 退出为止．自动生成的 CA 始终保存到 `cert-db`．
+
 **`ca-cert` / `ca-key`**: `string`
 
 CA 证书和私钥的路径．可选，两者必须同时配置．省略时在 `data-dir` 下自动生成有效期为 10 年的 ECDSA P-256 CA，文件权限为 `0600`．
 
 **`cert-db`**: `string`
 
-缓存 CA 和叶证书的 SQLite 文件路径．可选．叶证书有效期为 365 天，按 LRU 最多缓存 `512` 张．
+保存自动生成的 CA 及其私钥的 SQLite 文件路径．默认为 `<data-dir>/cert.db`．设置了 `ca-cert` 和 `ca-key` 时不使用．
+
+叶证书有效期为 365 天，最多在内存中缓存 `512` 张．
 
 **`hosts`**: `字符串列表`
 

@@ -11,8 +11,8 @@ mod tests;
 
 pub use node::Node;
 pub use perf::{
-    DomainMatcherMode, FindMode, IpMatcherMode, PerfConfig, PerfProfile, ResolvedDomainMatcher,
-    ResolvedIpMatcher, ResolvedPerf, ResolvedSimd, RoutePerfConfig, SimdMode, cpu_supports_simd,
+    FindMode, PerfConfig, PerfProfile, ProfileOr, ResolvedDomainMatcher, ResolvedIpMatcher,
+    ResolvedPerf, ResolvedSimd, RoutePerfConfig, SimdMode, SniffPerfConfig, cpu_supports_simd,
 };
 pub use privilege::{
     AdtpFtcpAction, AdtpFtcpPolicy, IcmpPrivilegePolicy, OnUnprivilegedConfig, PortConflictPolicy,
