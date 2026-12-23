@@ -59,7 +59,7 @@ fn only_canonical_fields_and_protocols_are_accepted() {
     let mut valid_blocks = base.clone();
     valid_blocks["config"] = json!({
         "mode": "rule",
-        "persist": { "runtime-config": false, "test-history": false }
+        "persist": { "runtime-config": false, "test-history": false, "route": false }
     });
     valid_blocks["api"] = json!({
         "enable": true,

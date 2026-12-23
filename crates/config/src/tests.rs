@@ -22,6 +22,7 @@ route:
     assert_eq!(minimal.config.mode, Mode::Rule);
     assert!(!minimal.config.persist.runtime_config);
     assert!(!minimal.config.persist.test_history);
+    assert!(minimal.config.persist.route && minimal.mitm.persist && minimal.capture.persist);
     assert!(!minimal.api.enable);
     assert!(minimal.api.redact_logs);
     assert_eq!(minimal.api.listen, "127.0.0.1:19090".parse().unwrap());

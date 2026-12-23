@@ -30,10 +30,12 @@ pub struct RewriteRuleConfig {
     pub value: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct MitmConfig {
     pub enable: bool,
+    /// Whether hosts and rules added through the API are saved to `mitm.db`.
+    pub persist: bool,
     pub ca_cert: Option<PathBuf>,
     pub ca_key: Option<PathBuf>,
     pub cert_db: Option<PathBuf>,
@@ -44,6 +46,25 @@ pub struct MitmConfig {
     pub rewrites: Vec<RewriteRuleConfig>,
     pub rewrite_rules: Vec<String>,
     pub module_files: Vec<PathBuf>,
+}
+
+impl Default for MitmConfig {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            persist: true,
+            ca_cert: None,
+            ca_key: None,
+            cert_db: None,
+            hosts: Vec::new(),
+            excluded_hosts: Vec::new(),
+            skip_cert_verify: false,
+            max_body_size: None,
+            rewrites: Vec::new(),
+            rewrite_rules: Vec::new(),
+            module_files: Vec::new(),
+        }
+    }
 }
 
 fn is_blank_path(p: &Path) -> bool {
@@ -130,6 +151,8 @@ fn default_capture_max_body_size() -> usize {
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct CaptureConfig {
     pub enable: bool,
+    /// Whether records are saved to `capture.db`.
+    pub persist: bool,
     #[serde(default = "default_capture_max_entries")]
     pub max_entries: usize,
     #[serde(default = "default_capture_max_body_size")]
@@ -140,6 +163,7 @@ impl Default for CaptureConfig {
     fn default() -> Self {
         Self {
             enable: false,
+            persist: true,
             max_entries: DEFAULT_CAPTURE_MAX_ENTRIES,
             max_body_size: DEFAULT_CAPTURE_MAX_BODY_SIZE,
         }
@@ -172,6 +196,7 @@ mod tests {
     fn config_validation_enforces_bounds_and_blank_paths() {
         let bad_entries = CaptureConfig {
             enable: true,
+            persist: true,
             max_entries: MAX_CAPTURE_ENTRIES + 1,
             max_body_size: DEFAULT_CAPTURE_MAX_BODY_SIZE,
         };
@@ -179,6 +204,7 @@ mod tests {
 
         let bad_capture_body = CaptureConfig {
             enable: true,
+            persist: true,
             max_entries: 100,
             max_body_size: MAX_CAPTURE_BODY_SIZE + 1,
         };
@@ -221,7 +247,7 @@ mod tests {
             ..Default::default()
         };
         cfg.validate().unwrap();
-        let rt = crate::MitmRuntime::new(&cfg, &CaptureConfig::default(), dir.path(), true).unwrap();
+        let rt = crate::MitmRuntime::new(&cfg, &CaptureConfig::default(), dir.path(), true, None).unwrap();
         assert!(rt.should_intercept("api.module.test"));
         assert!(!rt.should_intercept("blocked.module.test"));
 

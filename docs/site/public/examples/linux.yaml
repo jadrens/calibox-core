@@ -70,6 +70,7 @@ config:                                         # 内核全局运行参数
   persist:                                      # 保存到 data-dir 中数据库的内容
     test-history: false                         # 节点与策略组测速记录，保存到 history.db（每目标最多 10 条，默认 false）
     runtime-config: false                       # PATCH /configs 修改的运行态参数，保存到 config.db（默认 false）
+    route: true                                 # 通过接口添加的路由规则，保存到 route.db（默认 true）
   enable-unified-delay: false                   # 测速是否剔除建连与握手耗时、仅计单次 HTTP 往返 RTT（默认 false）
   # on-unprivileged: error                      # [可选] 无特权时的统一回落策略：error（默认直接报错）| degrade | 对象块
   # on-unprivileged:
@@ -958,6 +959,7 @@ dns:                                            # 内置 Fake-IP DNS 服务与�
 
 # mitm:                                         # [可选] 本地 HTTPS MITM 解密与 HTTP(S) 重写引擎（默认关闭，零开销）
 #   enable: false                               # 是否启用 MITM 解密与重写（默认 false）
+#   persist: true                               # 将通过接口添加的主机和规则保存到 mitm.db（默认 true）
 #   # ca-cert: ./mitm-ca.crt                    # [可选] 自定义根证书路径（须与 ca-key 成对；省略时自动在 data-dir 生成 mitm-ca.crt/key）
 #   # ca-key: ./mitm-ca.key                     # [可选] 自定义根证书私钥路径
 #   # cert-db: ./mitm-certs.db                  # [可选] 保存自动生成的 CA 及其私钥的数据库路径（默认 <data-dir>/cert.db）
@@ -981,6 +983,7 @@ dns:                                            # 内置 Fake-IP DNS 服务与�
 
 # capture:                                      # [可选] HTTP / MITM HTTPS 报文环形抓包配置（也可经 PATCH /capture/status 热开关）
 #   enable: false                               # 是否默认开启报文抓包（默认 false）
+#   persist: true                               # 将抓包记录保存到 capture.db（默认 true）
 #   max-entries: 500                            # 内存/抓包库最多保留的会话条数（1..=10000，默认 500）
 #   max-body-size: 65536                        # 单条请求或响应体记录截断字节上限（0..=4194304，默认 64 KiB）
 

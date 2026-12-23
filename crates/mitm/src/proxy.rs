@@ -3109,7 +3109,7 @@ mod tests {
             ..Default::default()
         };
         let runtime = Arc::new(
-            MitmRuntime::new(&mitm_cfg, &CaptureConfig::default(), dir.path(), false).unwrap(),
+            MitmRuntime::new(&mitm_cfg, &CaptureConfig::default(), dir.path(), false, None).unwrap(),
         );
         let ca_pem = runtime.ca().unwrap().ca_cert_pem().to_owned();
         let ca_der = CertificateDer::from_pem_slice(ca_pem.as_bytes()).unwrap();
@@ -3187,7 +3187,7 @@ mod tests {
 
     fn test_runtime(mitm_cfg: MitmConfig) -> Arc<MitmRuntime> {
         let dir = tempfile::tempdir().unwrap();
-        Arc::new(MitmRuntime::new(&mitm_cfg, &CaptureConfig::default(), dir.path(), true).unwrap())
+        Arc::new(MitmRuntime::new(&mitm_cfg, &CaptureConfig::default(), dir.path(), true, None).unwrap())
     }
 
     async fn run_single_bad_request(raw_req: &[u8]) -> String {

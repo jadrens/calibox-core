@@ -68,6 +68,15 @@ impl Engine {
         };
         let route_store = if check {
             None
+        } else if !cfg.config.persist.route {
+            // Not saved, but a reload keeps the rules.
+            match previous
+                .and_then(|prev| prev.route_store.as_ref())
+                .filter(|store| store.is_in_memory())
+            {
+                Some(store) => Some(Arc::clone(store)),
+                None => Some(Arc::new(calibox_route::RouteStore::open_in_memory()?)),
+            }
         } else {
             match calibox_route::RouteStore::open(data_dir) {
                 Ok(store) => Some(Arc::new(store)),
@@ -436,6 +445,7 @@ impl Engine {
                 &cfg.capture,
                 data_dir,
                 check,
+                previous.and_then(|prev| prev.mitm.as_deref()),
             )?))
         } else {
             None

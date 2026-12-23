@@ -8,6 +8,7 @@ sidebar_position: 12
 ```yaml
 mitm:
   enable: false
+  persist: true
   ca-cert: ./mitm-ca.crt
   ca-key: ./mitm-ca.key
   cert-db: ./mitm-certs.db
@@ -33,6 +34,10 @@ Decrypts HTTPS locally and rewrites HTTP and HTTPS requests and responses. It ad
 **`enable`**: `boolean`
 
 Whether to enable MITM. Default value is `false`. It can be changed at runtime with `PATCH /capture/status`.
+
+**`persist`**: `boolean`
+
+Whether to save hosts and rules added through the [API](/docs/other/webapi/mitm/) to `<data-dir>/mitm.db`. Default value is `true`. When set to `false`, an existing file is not used, and new hosts and rules are kept until calibox exits. The generated CA is always saved to `cert-db`.
 
 **`ca-cert` / `ca-key`**: `string`
 

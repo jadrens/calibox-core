@@ -8,6 +8,7 @@ sidebar_position: 12
 ```yaml
 mitm:
   enable: false
+  persist: true
   ca-cert: ./mitm-ca.crt
   ca-key: ./mitm-ca.key
   cert-db: ./mitm-certs.db
@@ -33,6 +34,10 @@ mitm:
 **`enable`**: `boolean`
 
 是否启用 MITM．默认为 `false`．运行时可以通过 `PATCH /capture/status` 开关．
+
+**`persist`**: `boolean`
+
+是否将通过[接口](/docs/other/webapi/mitm/)添加的主机和规则保存到 `<data-dir>/mitm.db`．默认为 `true`．设为 `false` 时不使用已有的文件，新的主机和规则保留到 calibox 退出为止．自动生成的 CA 始终保存到 `cert-db`．
 
 **`ca-cert` / `ca-key`**: `string`
 
