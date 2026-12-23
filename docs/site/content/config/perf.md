@@ -8,6 +8,11 @@ sidebar_position: 3
 ```yaml
 perf:
   profile: client
+  route:
+    find-process: on-demand
+    find-uid: on-demand
+    find-gid: on-demand
+    find-geoasn: on-demand
   ip-matcher: auto
   domain-matcher: auto
   checksum: auto
@@ -68,6 +73,10 @@ perf:
 性能预设档位．默认为 `client`（兼容别名 `balanced`）．各档位的取值见本页末尾的表格．
 
 共有 10 个档位：`low-mem`（别名 `low-memory`）、`low-compute`、`client-lite`、`client`、`client-heavy`、`server-lite`、`server`、`server-heavy`、`max-throughput` 和 `dynamic`．
+
+**`route`**: [`object`](#perf-route)
+
+为路由规则查询哪些信息．默认值与 `profile` 无关．
 
 **`ip-matcher`**: `string`
 
@@ -278,6 +287,47 @@ ADTP 抗重放滑动窗口的大小．取值范围为 `64–65536` 包．默认�
 **`adtp-slab-pool-kb`**: `integer`
 
 ADTP slab 缓冲池的内存上限．取值范围为 `0–65536` KiB，`0` 表示禁用．默认值随 `profile` 变化．
+
+## `perf.route`
+
+```yaml
+perf:
+  route:
+    find-process: on-demand
+    find-uid: on-demand
+    find-gid: on-demand
+    find-geoasn: on-demand
+```
+
+每个字段的可选值相同：
+
+- `on-demand`：仅在有规则需要时查询，包括运行时通过 `SLOT` 添加的规则．此为默认值．
+- `always`：没有此类规则时也查询，例如需要在 Web 面板中查看每个连接的进程．
+- `off`：从不查询．
+
+**`find-process`**: `string`
+
+发起连接的进程名和路径，用于 `PROCESS-*` 和 `LUA` 规则．`global` 和 `direct` 模式不使用规则，因此 `on-demand` 在这两种模式下不会查询．未查询时进程名和路径为空，`PROCESS-*` 规则不会命中．可以在运行时通过 [`PATCH /configs`](/docs/other/webapi/configs/) 修改．
+
+[`stats.apps`](/docs/config/stats/) 只列出查询过进程或 UID 的应用．要列出全部应用，请设为 `always`．
+
+**`find-uid`**: `string`
+
+用户 ID，用于 `UID` 和 `LUA` 规则．未查询时 UID 未知，`UID` 规则不会命中．
+
+**`find-gid`**: `string`
+
+组 ID，用于 `GID` 规则．未查询时 GID 未知，`GID` 规则不会命中．
+
+**`find-geoasn`**: `string`
+
+[ASN 数据库](/docs/config/route/#asn-shu-ju-ku)，用于 `IP-ASN` 和 `SRC-IP-ASN` 规则．设为 `always` 时，没有此类规则也会在启动时加载，且文件必须存在．设为 `off` 时从不加载，含有此类条件的规则会被整条忽略，运行时也不能添加．在 `RULE-SET` 或 `SUB-RULE` 文件中，只忽略含有此类条件的那一行．此设置不影响 `dns-filter`．
+
+### eBPF 进程查找
+
+在 Linux 上，由 eBPF 程序记录打开 socket 的进程，查找耗时从毫秒级降到微秒级．需要查找时自动加载，calibox 退出后自动移除．需要 Linux 5.15 及以上、BTF、cgroup v2，以及 `CAP_BPF`、`CAP_PERFMON` 和 `CAP_NET_ADMIN`．在有独立 PID 命名空间的容器中不使用．未加载时，以及对加载前已打开的 socket，改为搜索 `/proc`，结果相同．
+
+除非以拥有全部 capability 的 `root` 运行，否则查找其他用户的进程名需要 `CAP_SYS_PTRACE`，不使用 eBPF 时还需要 `CAP_DAC_READ_SEARCH`．
 
 ## 预设档位对比
 

@@ -1,6 +1,6 @@
 //! SQLite persistence for group/dialer selections, runtime config patches, and delay history.
 use anyhow::{Context, Result};
-use calibox_config::{LogLevel, Mode, ProcessMode};
+use calibox_config::{FindMode, LogLevel, Mode};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
@@ -658,7 +658,7 @@ pub(crate) struct SavedRuntimeConfig {
     pub(crate) persist_enabled: Option<bool>,
     pub(crate) mode: Option<Mode>,
     pub(crate) log_level: Option<LogLevel>,
-    pub(crate) find_process_mode: Option<ProcessMode>,
+    pub(crate) find_process: Option<FindMode>,
     pub(crate) sniffing: Option<bool>,
     pub(crate) unified_delay: Option<bool>,
     pub(crate) allow_lan: Option<bool>,
@@ -675,7 +675,7 @@ impl SavedRuntimeConfig {
     pub(crate) fn has_overrides(&self) -> bool {
         self.mode.is_some()
             || self.log_level.is_some()
-            || self.find_process_mode.is_some()
+            || self.find_process.is_some()
             || self.sniffing.is_some()
             || self.unified_delay.is_some()
             || self.allow_lan.is_some()
@@ -698,8 +698,8 @@ impl SavedRuntimeConfig {
         if let Some(v) = newer.log_level {
             self.log_level = Some(v);
         }
-        if let Some(v) = newer.find_process_mode {
-            self.find_process_mode = Some(v);
+        if let Some(v) = newer.find_process {
+            self.find_process = Some(v);
         }
         if let Some(v) = newer.sniffing {
             self.sniffing = Some(v);
@@ -755,7 +755,7 @@ impl SavedRuntimeConfig {
         let removed = match key {
             "mode" => self.mode.take().is_some(),
             "log-level" => self.log_level.take().is_some(),
-            "find-process-mode" => self.find_process_mode.take().is_some(),
+            "find-process" => self.find_process.take().is_some(),
             "sniffing" => self.sniffing.take().is_some(),
             "unified-delay" => self.unified_delay.take().is_some(),
             "allow-lan" => self.allow_lan.take().is_some(),
@@ -805,7 +805,7 @@ impl SavedRuntimeConfig {
     }
 }
 
-/// Persistent storage for `PATCH /configs` when `config.persist-runtime-config` is enabled (`data-dir/config.db`).
+/// Persistent storage for `PATCH /configs` when `config.persist.runtime-config` is enabled (`data-dir/config.db`).
 pub(crate) struct RuntimeConfigStore {
     conn: Mutex<Connection>,
 }
@@ -895,11 +895,11 @@ impl RuntimeConfigStore {
                         }
                     }
                 }
-                "find-process-mode" => {
-                    match serde_json::from_value::<ProcessMode>(Value::String(value.clone())) {
-                        Ok(mode) => out.find_process_mode = Some(mode),
+                "find-process" => {
+                    match serde_json::from_value::<FindMode>(Value::String(value.clone())) {
+                        Ok(mode) => out.find_process = Some(mode),
                         Err(err) => {
-                            tracing::warn!(%err, value, "ignoring invalid persisted find-process-mode");
+                            tracing::warn!(%err, value, "ignoring invalid persisted find-process");
                         }
                     }
                 }
@@ -986,11 +986,11 @@ impl RuntimeConfigStore {
                 params!["log-level", level.as_str(), ts],
             )?;
         }
-        if let Some(process) = updates.find_process_mode {
+        if let Some(process) = updates.find_process {
             let val = serde_json::to_value(process)?;
             tx.execute(
                 "INSERT OR REPLACE INTO runtime_config (key, value, updated_at) VALUES (?1, ?2, ?3)",
-                params!["find-process-mode", val.as_str().unwrap_or("strict"), ts],
+                params!["find-process", val.as_str().unwrap_or("on-demand"), ts],
             )?;
         }
         if let Some(sniffing) = updates.sniffing {
@@ -1102,10 +1102,10 @@ impl RuntimeConfigStore {
                         ));
                     }
                 }
-                "find-process-mode" => {
-                    if let Ok(pm) = serde_json::from_value::<ProcessMode>(Value::String(value)) {
+                "find-process" => {
+                    if let Ok(pm) = serde_json::from_value::<FindMode>(Value::String(value)) {
                         out.push(RuntimeOverrideEntry::new(
-                            "find-process-mode",
+                            "find-process",
                             "general",
                             serde_json::to_value(pm).unwrap_or(Value::Null),
                             updated_at,
@@ -1224,7 +1224,7 @@ impl RuntimeConfigStore {
         let direct_row_key = match key {
             "mode" => Some("mode"),
             "log-level" => Some("log-level"),
-            "find-process-mode" => Some("find-process-mode"),
+            "find-process" => Some("find-process"),
             "sniffing" => Some("sniffing"),
             "unified-delay" => Some("unified-delay"),
             "allow-lan" => Some("allow-lan"),
@@ -1551,7 +1551,7 @@ impl StatStore {
     }
 }
 
-/// Persistent storage for proxy/group delay test history when `config.save-test-history` is enabled (`data-dir/history.db`).
+/// Persistent storage for proxy/group delay test history when `config.persist.test-history` is enabled (`data-dir/history.db`).
 pub(crate) struct HistoryStore {
     conn: Mutex<Connection>,
 }
@@ -1701,7 +1701,7 @@ mod tests {
             persist_enabled: None,
             mode: Some(Mode::Global),
             log_level: Some(LogLevel::Debug),
-            find_process_mode: Some(ProcessMode::Always),
+            find_process: Some(FindMode::Always),
             sniffing: Some(false),
             unified_delay: Some(true),
             allow_lan: Some(true),
@@ -1719,7 +1719,7 @@ mod tests {
                 persist_enabled: None,
                 mode: Some(Mode::Global),
                 log_level: Some(LogLevel::Debug),
-                find_process_mode: Some(ProcessMode::Always),
+                find_process: Some(FindMode::Always),
                 sniffing: Some(false),
                 unified_delay: Some(true),
                 allow_lan: Some(true),
@@ -1747,7 +1747,7 @@ mod tests {
                 persist_enabled: None,
                 mode: None,
                 log_level: Some(LogLevel::Debug),
-                find_process_mode: Some(ProcessMode::Always),
+                find_process: Some(FindMode::Always),
                 sniffing: Some(false),
                 unified_delay: Some(true),
                 allow_lan: Some(true),

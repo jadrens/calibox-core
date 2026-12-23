@@ -11,7 +11,7 @@ Web control dashboard tailored for [`calibox-core`](../README.md) (`calibox-weba
 - **Users**: Global user traffic accounting, quota progress, and active session counts (`GET /users`).
 - **Logs**: Real-time log stream with level filtering.
 - **Config & DNS Debug**:
-  - Live runtime patching (`mode`, `find-process-mode`, `sniffing`, `unified-delay`)
+  - Live runtime patching (`mode`, `find-process`, `sniffing`, `unified-delay`)
   - Built-in DNS resolver debug query (`GET /dns/query`)
   - Read-only inspection of ports, DNS, and TUN state
   - Cache flush (`DNS` / `Fake-IP`), config reload, restart, and core/GEO/UI upgrades

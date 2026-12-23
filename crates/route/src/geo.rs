@@ -11,7 +11,7 @@ use prost::{Message, bytes::Bytes};
 
 use crate::{DomainSet, DomainSetBuilder, IpSet, RoutePerf};
 
-type Database = Reader<Vec<u8>>;
+pub(crate) type Database = Reader<Vec<u8>>;
 
 pub(super) struct GeoData {
     perf: RoutePerf,
@@ -62,8 +62,8 @@ impl GeoIp {
 
 /// Autonomous systems, looked up in an MMDB.
 pub(crate) struct Asn {
-    db: Arc<Database>,
-    numbers: Vec<u32>,
+    pub(crate) db: Arc<Database>,
+    pub(crate) numbers: Vec<u32>,
 }
 
 impl Asn {
@@ -141,17 +141,21 @@ fn country_matches(db: &Database, ip: IpAddr, code: &str) -> bool {
     }
 }
 
+/// The numbers of an `IP-ASN` rule.
+pub(super) fn asn_numbers(value: &str) -> Result<Vec<u32>> {
+    value
+        .split('/')
+        .map(|number| {
+            let number = number.trim();
+            let digits = number.strip_prefix("AS").unwrap_or(number);
+            digits.parse().context("invalid ASN")
+        })
+        .collect()
+}
+
 impl GeoData {
-    pub(super) fn asn(&mut self, dir: &Path, value: &str) -> Result<Asn> {
-        let numbers = value
-            .split('/')
-            .map(|number| {
-                let number = number.trim();
-                let digits = number.strip_prefix("AS").unwrap_or(number);
-                digits.parse().context("invalid ASN")
-            })
-            .collect::<Result<_>>()?;
-        let db = match &self.asn {
+    pub(super) fn asn_database(&mut self, dir: &Path) -> Result<Arc<Database>> {
+        Ok(match &self.asn {
             Some(db) => db.clone(),
             None => {
                 let names = ["ASN.mmdb", "GeoLite2-ASN.mmdb", "GeoIP2-ASN.mmdb"];
@@ -161,8 +165,7 @@ impl GeoData {
                     Reader::open_readfile(&path).with_context(|| path.display().to_string())?;
                 self.asn.insert(Arc::new(db)).clone()
             }
-        };
-        Ok(Asn { db, numbers })
+        })
     }
 
     pub(super) fn ip(&mut self, dir: &Path, value: &str) -> Result<GeoIp> {

@@ -1,6 +1,5 @@
 use super::{Engine, Routing};
 use calibox_config::LogLevel;
-use calibox_route::Router;
 use calibox_webapi::{Control, ControlError};
 use serde_json::{Value, json};
 use std::{
@@ -94,7 +93,7 @@ impl Control for Engine {
         let mut config = self.public_config.clone();
         config["mode"] = json!(routing.mode);
         config["log-level"] = json!(routing.log_level);
-        config["find-process-mode"] = json!(routing.process);
+        config["find-process"] = json!(routing.process);
         config["sniffing"] = json!(routing.sniffing);
         config["unified-delay"] = json!(routing.unified_delay);
         config["stats"] = json!(self.stats.flags());
@@ -625,8 +624,7 @@ impl Control for Engine {
             return Err(ControlError::Invalid);
         }
         // Validate rule syntax & target outbound/group before persisting.
-        let probe_router = Router::new(std::slice::from_ref(&req.rule), &self.data_dir)
-            .map_err(|_| ControlError::Invalid)?;
+        let probe_router = self.probe_route_rule(&req.rule)?;
         for target in probe_router.targets() {
             self.groups
                 .resolve(&target)
@@ -662,8 +660,7 @@ impl Control for Engine {
             return Err(ControlError::Invalid);
         }
         let candidate_rule = req.rule.as_deref().unwrap_or(&existing.rule).to_owned();
-        let probe_router = Router::new(std::slice::from_ref(&candidate_rule), &self.data_dir)
-            .map_err(|_| ControlError::Invalid)?;
+        let probe_router = self.probe_route_rule(&candidate_rule)?;
         for target in probe_router.targets() {
             self.groups
                 .resolve(&target)
@@ -847,7 +844,7 @@ pub(super) fn parse_config_patch(
                 next.log_level = level;
                 saved.log_level = Some(level);
             }
-            "find-process-mode" => {
+            "find-process" => {
                 let value = value
                     .as_str()
                     .ok_or(ControlError::Invalid)?
@@ -855,7 +852,7 @@ pub(super) fn parse_config_patch(
                 let process = serde_json::from_value(Value::String(value))
                     .map_err(|_| ControlError::Invalid)?;
                 next.process = process;
-                saved.find_process_mode = Some(process);
+                saved.find_process = Some(process);
             }
             "sniffing" => {
                 let sniffing = value.as_bool().ok_or(ControlError::Invalid)?;
@@ -870,7 +867,7 @@ pub(super) fn parse_config_patch(
             "allow-lan" => {
                 saved.allow_lan = Some(value.as_bool().ok_or(ControlError::Invalid)?);
             }
-            "persist-runtime-config" | "enable-persist-runtime-config" => {
+            "persist-runtime-config" => {
                 let persist = value.as_bool().ok_or(ControlError::Invalid)?;
                 saved.persist_enabled = Some(persist);
             }

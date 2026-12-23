@@ -110,6 +110,11 @@ The example mirrors `examples/linux.yaml`. It includes all 15 top-level blocks a
 
 # perf:                                         # [optional] Performance profile, matchers, caches, allocator and SIMD acceleration (omitted fields follow profile defaults)
 #   profile: client                             # Performance preset: low-mem (alias low-memory) | low-compute | client-lite | client (default, alias balanced) | client-heavy | server-lite | server | server-heavy | max-throughput | dynamic
+#   route:                                      # When to look up what the rules need: on-demand (default, only if a rule needs it) | always | off
+#     find-process: on-demand                   # Process name and path (names of other users' processes need root or CAP_SYS_PTRACE)
+#     find-uid: on-demand                       # UID
+#     find-gid: on-demand                       # GID
+#     find-geoasn: on-demand                    # ASN database (off: rules with IP-ASN are ignored)
 #   ip-matcher: auto                            # IP rule matcher: auto (default) | binary-search | dir24-8
 #   domain-matcher: auto                        # Domain rule matcher: auto (default) | compact | fast
 #   checksum: auto                              # Checksum implementation: auto (default) | scalar | simd
@@ -164,9 +169,9 @@ config:                                         # Global core runtime parameters
   data-dir: .                                   # Directory for Geo data, RULE-SET, Lua scripts and runtime databases (select.db/config.db/history.db/stat.db/route.db); resolved relative to this file (default .)
   mode: rule                                    # Routing mode: rule (default, follow route rules) | global (use GLOBAL select group) | direct (all direct)
   log-level: info                               # Log level: debug | info (default) | warning | error | silent (used when RUST_LOG is unset)
-  find-process-mode: always                     # Local process lookup: always (every connection) | strict (only when a rule needs it) | off (disabled) [cross-UID /proc reads under hidepid need root or CAP_SYS_PTRACE]
-  enable-persist-runtime-config: false          # Persist runtime parameters changed via PATCH /configs to config.db (default false)
-  enable-save-test-history: false               # Persist node and group latency test history to history.db (max 10 entries per target, default false)
+  persist:                                      # What to save to databases in data-dir
+    test-history: false                         # Node and group latency test history, to history.db (max 10 entries per target, default false)
+    runtime-config: false                       # Runtime parameters changed via PATCH /configs, to config.db (default false)
   enable-unified-delay: false                   # Exclude connect and handshake time from latency tests, measure a single HTTP round-trip RTT only (default false)
   # on-unprivileged: error                      # [optional] Fallback policy when unprivileged: error (default) | degrade | object block
   # on-unprivileged:

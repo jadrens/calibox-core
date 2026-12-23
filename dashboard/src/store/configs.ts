@@ -302,7 +302,7 @@ export function flushDNSCache(apiConfig: ClashAPIConfig) {
 export const initialState: StateConfigs = {
   configs: {
     mode: 'rule',
-    'find-process-mode': 'strict',
+    'find-process': 'on-demand',
     'log-level': 'info',
     sniffing: false,
     'unified-delay': false,

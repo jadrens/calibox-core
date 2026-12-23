@@ -47,7 +47,7 @@ curl -X PUT -H "Authorization: Bearer $CALIBOX_SECRET" \
 | --- | --- |
 | `select.db` | 策略组和前置节点的选择 |
 | `config.db` | 用 `PATCH /configs` 做的修改 |
-| `history.db` | 测速历史，需要 `enable-save-test-history` |
+| `history.db` | 测速历史，需要 `config.persist.test-history` |
 | `stat.db` | 流量累计，需要 `stats.persist` |
 | `fakeip.db` | 重启后保留的 Fake-IP 地址 |
 | `route.db` | 动态路由规则 |

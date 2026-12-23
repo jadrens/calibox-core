@@ -10,7 +10,7 @@ mod tests;
 use crate::accounting::Account;
 use crate::{platform::Platform, stats::Stats};
 use anyhow::{Context as _, Result, ensure};
-use calibox_config::{Config, LogLevel, Mode, ProcessMode};
+use calibox_config::{Config, FindMode, LogLevel, Mode};
 use calibox_dns::Resolver;
 use calibox_group::Groups;
 use calibox_route::Router;
@@ -32,7 +32,7 @@ type Bindings = HashMap<String, Vec<Option<Arc<Account>>>>;
 struct Routing {
     mode: Mode,
     log_level: LogLevel,
-    process: ProcessMode,
+    process: FindMode,
     sniffing: bool,
     unified_delay: bool,
 }
@@ -53,9 +53,9 @@ impl Routing {
             LogLevel::Silent => 4,
         };
         let process = match self.process {
-            ProcessMode::Strict => 0u32,
-            ProcessMode::Always => 1,
-            ProcessMode::Off => 2,
+            FindMode::OnDemand => 0u32,
+            FindMode::Always => 1,
+            FindMode::Off => 2,
         };
         mode | (log_level << 2)
             | (process << 5)
@@ -78,9 +78,9 @@ impl Routing {
             _ => LogLevel::Info,
         };
         let process = match (bits >> 5) & 0b11 {
-            1 => ProcessMode::Always,
-            2 => ProcessMode::Off,
-            _ => ProcessMode::Strict,
+            1 => FindMode::Always,
+            2 => FindMode::Off,
+            _ => FindMode::OnDemand,
         };
         Self {
             mode,
@@ -155,6 +155,7 @@ pub(crate) struct Dispatcher {
     platform: Arc<dyn Platform>,
     dns: Resolver,
     router: Arc<Router>,
+    find: calibox_config::RoutePerfConfig,
     groups: Arc<Groups>,
     nodes: Arc<HashMap<String, Arc<dyn Handler>>>,
     direct_nodes: Arc<HashSet<String>>,
@@ -163,6 +164,7 @@ pub(crate) struct Dispatcher {
     /// `None` when QoS is off: connections then see one untaken branch and nothing else.
     qos: Option<Arc<calibox_qos::Qos>>,
     inbound_users: Arc<HashMap<String, Vec<Option<UserIdentity>>>>,
+    tproxy_inbounds: Arc<HashSet<String>>,
     stats: Arc<Stats>,
     dialers: Arc<crate::dialer::Dialers>,
     switches: crate::switch::SwitchRegistry,
@@ -190,6 +192,7 @@ pub struct Engine {
     accounts: HashMap<String, Arc<Account>>,
     bindings: Bindings,
     inbound_users: Arc<HashMap<String, Vec<Option<UserIdentity>>>>,
+    tproxy_inbounds: Arc<HashSet<String>>,
     pub(crate) udp_endpoints: crate::fullcone::Mappings,
     icmp_tunnels: IcmpTunnelPool,
     platform: Arc<dyn Platform>,
@@ -612,14 +615,7 @@ impl Engine {
         match key {
             "mode" => serde_json::to_value(cfg.config.mode).ok(),
             "log-level" => Some(json!(cfg.config.log_level.as_str())),
-            "find-process-mode" => {
-                let pm = cfg.config.find_process_mode.unwrap_or(if cfg.api.enable {
-                    ProcessMode::Always
-                } else {
-                    ProcessMode::Strict
-                });
-                serde_json::to_value(pm).ok()
-            }
+            "find-process" => serde_json::to_value(cfg.perf.route.find_process).ok(),
             "sniffing" => Some(json!(cfg.sniffer.enable)),
             "unified-delay" => Some(json!(cfg.config.unified_delay)),
             "allow-lan" => cfg.allow_lan().map(|v| json!(v)),
@@ -720,18 +716,10 @@ impl Engine {
             }
         }
 
-        let base_process = base_cfg
-            .config
-            .find_process_mode
-            .unwrap_or(if base_cfg.api.enable {
-                ProcessMode::Always
-            } else {
-                ProcessMode::Strict
-            });
         let next_routing = Routing {
             mode: remaining.mode.unwrap_or(base_cfg.config.mode),
             log_level: remaining.log_level.unwrap_or(base_cfg.config.log_level),
-            process: remaining.find_process_mode.unwrap_or(base_process),
+            process: remaining.find_process.unwrap_or(base_cfg.perf.route.find_process),
             sniffing: remaining.sniffing.unwrap_or(base_cfg.sniffer.enable),
             unified_delay: remaining
                 .unified_delay
@@ -834,12 +822,27 @@ impl Engine {
         }
         Ok(account)
     }
+    /// Compiles one rule to check it. Fails if the rule would be left out.
+    fn probe_route_rule(&self, rule: &str) -> Result<Router, ControlError> {
+        let perf = calibox_route::RoutePerf {
+            ignore_asn: self.route_perf.ignore_asn,
+            ..Default::default()
+        };
+        Router::new_with_perf(&[rule.to_owned()], &self.data_dir, perf)
+            .ok()
+            .filter(|router| router.ignored().is_empty())
+            .ok_or(ControlError::Invalid)
+    }
+    pub(crate) fn needs_owner(&self) -> bool {
+        self.dispatcher().owner_lookup().any()
+    }
     pub(crate) fn dispatcher(&self) -> Dispatcher {
         Dispatcher {
             _dns_route: self.dns_route.clone(),
             platform: self.platform.clone(),
             dns: self.dns.clone(),
             router: self.router.read().clone(),
+            find: self.perf.route,
             groups: self.groups.clone(),
             nodes: self.nodes.clone(),
             direct_nodes: self.direct_nodes.clone(),
@@ -847,6 +850,7 @@ impl Engine {
             reject_nodes: self.reject_nodes.clone(),
             qos: self.qos.clone(),
             inbound_users: self.inbound_users.clone(),
+            tproxy_inbounds: self.tproxy_inbounds.clone(),
             stats: self.stats.clone(),
             dialers: self.dialers.clone(),
             switches: self.switches.clone(),

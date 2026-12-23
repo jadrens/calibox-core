@@ -1,8 +1,9 @@
 //! Decides whether to load, and keeps the result in bpffs so that it outlives the process.
 
-use crate::load::{self, Kernel, Registered};
-use crate::{object, sys};
+use crate::load::{self, Registered};
+use crate::object;
 use anyhow::{Context, Result, bail};
+use calibox_bpf::{Kernel, cgroup_root, sys};
 use std::fs::File;
 use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
@@ -153,20 +154,6 @@ fn lock() -> Result<File> {
     Ok(dir)
 }
 
-/// The root of the cgroup v2 tree, also when v1 is mounted beside it.
-fn cgroup_root() -> Result<File> {
-    let mounts = std::fs::read_to_string("/proc/self/mounts")?;
-    let path = mounts
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split(' ').skip(1);
-            Some((fields.next()?, fields.next()?))
-        })
-        .find_map(|(path, kind)| (kind == "cgroup2").then_some(path))
-        .context("no cgroup v2 mount for the setsockopt hook")?;
-    File::open(path).with_context(|| format!("opening {path}"))
-}
-
 fn load_all(pins: &Path, tag: &Path) -> Result<&'static str> {
     let kernel = Kernel::read()?;
     let cgroup = cgroup_root()?;
@@ -176,7 +163,7 @@ fn load_all(pins: &Path, tag: &Path) -> Result<&'static str> {
     let result = (|| {
         std::fs::create_dir(&marker)?;
         let mut failure = None;
-        for object in kernel.candidates()? {
+        for object in load::candidates(&kernel)? {
             match load::load_cc(*object, &kernel, shared) {
                 Ok(loaded) => {
                     let result = install(&loaded, &kernel, &cgroup, pins, shared);

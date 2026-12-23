@@ -10,9 +10,9 @@ config:
   data-dir: .
   mode: rule
   log-level: info
-  find-process-mode: always
-  enable-persist-runtime-config: false
-  enable-save-test-history: false
+  persist:
+    test-history: false
+    runtime-config: false
   enable-unified-delay: false
   on-unprivileged:
     default: error
@@ -61,19 +61,9 @@ config:
 
 日志级别．默认为 `info`．可选值为 `debug`、`info`、`warning`（别名 `warn`）、`error` 和 `silent`．设置了环境变量 `RUST_LOG` 时，以环境变量为准．
 
-**`find-process-mode`**: `string`
+**`persist`**: [`object`](#config-persist)
 
-查询连接所属进程的方式．可选值为 `always`、`strict` 和 `off`．启用 API 时默认为 `always`，否则默认为 `strict`．
-
-`/proc` 以 `hidepid` 挂载时，跨 UID 读取需要 `CAP_SYS_PTRACE` 或 `root`．
-
-**`enable-persist-runtime-config`**: `boolean`
-
-是否将 `PATCH /configs` 修改的运行态覆盖项保存到 `<data-dir>/config.db`．默认为 `false`．
-
-**`enable-save-test-history`**: `boolean`
-
-是否将节点和策略组的测速历史保存到 `<data-dir>/history.db`．默认为 `false`．每个目标最多保留 10 条．
+哪些内容保存到 `data-dir` 中的数据库．可选．
 
 **`enable-unified-delay`**: `boolean`
 
@@ -91,6 +81,23 @@ config:
 **`updates`**: [`object`](#config-updates)
 
 内核、Geo 数据库和 Web 面板的在线更新配置．可选．
+
+## `config.persist`
+
+```yaml
+config:
+  persist:
+    test-history: false
+    runtime-config: false
+```
+
+**`test-history`**: `boolean`
+
+是否将节点和策略组的测速历史保存到 `<data-dir>/history.db`．默认为 `false`．每个目标最多保留 10 条．
+
+**`runtime-config`**: `boolean`
+
+是否将 `PATCH /configs` 修改的运行态覆盖项保存到 `<data-dir>/config.db`．默认为 `false`．
 
 ## `config.on-unprivileged`
 

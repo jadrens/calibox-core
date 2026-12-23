@@ -249,7 +249,7 @@ export const data = {
   show_secret: 'Show secret',
   hide_secret: 'Hide secret',
   mode: 'Mode',
-  find_process_mode: 'Find Process Mode',
+  find_process: 'Find Process',
   unified_delay: 'Unified Delay',
   stats_persist: 'Persist Traffic Stats (stat.db)',
   stats_connections: 'Connection Traffic Stats',
