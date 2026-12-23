@@ -13,6 +13,8 @@ perf:
     find-uid: on-demand
     find-gid: on-demand
     find-geoasn: on-demand
+  sniff:
+    find-server-first-protocol: on-demand
   ip-matcher: profile
   domain-matcher: profile
   checksum: profile
@@ -66,7 +68,7 @@ perf:
 
 调整匹配器、缓存、缓冲区和运行时参数．启动时按 CPU 特性（x86_64 的 AVX2/SSE2、aarch64 的 NEON）选定函数指针，转发过程中不再判断配置．
 
-所有字段均可选．除 `profile` 和 `route` 外，每个字段的默认值都是 `profile`，表示由所选的 `profile` 决定．各档位的取值见[预设档位对比](#yu-she-dang-wei-dui-bi)．设为具体的值时，该字段不再跟随档位．
+所有字段均可选．除 `profile`、`route` 和 `sniff` 外，每个字段的默认值都是 `profile`，表示由所选的 `profile` 决定．各档位的取值见[预设档位对比](#yu-she-dang-wei-dui-bi)．设为具体的值时，该字段不再跟随档位．
 
 **`profile`**: `string`
 
@@ -77,6 +79,10 @@ perf:
 **`route`**: [`object`](#perf-route)
 
 为路由规则查询哪些信息．默认值与 `profile` 无关．
+
+**`sniff`**: [`object`](#perf-sniff)
+
+何时识别连接的协议．默认值与 `profile` 无关．
 
 **`ip-matcher`**: `string`
 
@@ -328,6 +334,29 @@ perf:
 在 Linux 上，由 eBPF 程序记录打开 socket 的进程，查找耗时从毫秒级降到微秒级．需要查找时自动加载，calibox 退出后自动移除．需要 Linux 5.15 及以上、BTF、cgroup v2，以及 `CAP_BPF`、`CAP_PERFMON` 和 `CAP_NET_ADMIN`．在有独立 PID 命名空间的容器中不使用．未加载时，以及对加载前已打开的 socket，改为搜索 `/proc`，结果相同．
 
 除非以拥有全部 capability 的 `root` 运行，否则查找其他用户的进程名需要 `CAP_SYS_PTRACE`，不使用 eBPF 时还需要 `CAP_DAC_READ_SEARCH`．
+
+## `perf.sniff`
+
+```yaml
+perf:
+  sniff:
+    find-server-first-protocol: on-demand
+```
+
+**`find-server-first-protocol`**: `string`
+
+何时识别连接的协议，适用于 [`PROTOCOL`](/docs/config/route/#xie-yi-shi-bie) 支持的所有协议；可以避免的开销是 SMTP、MySQL 等由服务端先发送数据的连接的等待．默认为 `on-demand`．
+
+- `on-demand`：仅当连接匹配到 `PROTOCOL` 或 `LUA` 规则时识别．已由前面的规则决定的连接不会等待．
+- `always`：在匹配规则之前识别每个连接，没有此类规则时也是如此．所有由服务端先发送数据的连接都会等待．
+- `off`：从不识别．`PROTOCOL` 规则不会命中，`LUA` 脚本中的 `protocol` 为 `nil`．
+
+协议根据客户端发送的首批数据识别．如果客户端不发送数据，连接最多等待 [`sniffer.timeout`](/docs/config/sniffer/)．
+
+- `sniffer.enable: false` 时，无论此项为何值都不会识别．
+- 域名嗅探不受此项影响．如果已经为域名读取了首批数据，则直接从中识别协议，不会再次等待．
+- `global` 和 `direct` 模式不使用规则，因此 `on-demand` 在这两种模式下不会识别．
+- `log-level: debug` 时，协议会写入日志．Web 面板和 API 不显示协议．
 
 ## 预设档位对比
 

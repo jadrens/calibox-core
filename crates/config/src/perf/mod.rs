@@ -92,9 +92,17 @@ pub struct RoutePerfConfig {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct SniffPerfConfig {
+    /// Detects every protocol that `PROTOCOL` knows. Where the server speaks first, this waits.
+    pub find_server_first_protocol: FindMode,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct PerfConfig {
     pub profile: PerfProfile,
     pub route: RoutePerfConfig,
+    pub sniff: SniffPerfConfig,
     pub ip_matcher: ProfileOr<ResolvedIpMatcher>,
     pub domain_matcher: ProfileOr<ResolvedDomainMatcher>,
     pub checksum: ProfileOr<SimdMode>,
@@ -156,6 +164,7 @@ pub struct PerfConfig {
 pub struct ResolvedPerf {
     pub profile: PerfProfile,
     pub route: RoutePerfConfig,
+    pub sniff: SniffPerfConfig,
     pub ip_matcher: ResolvedIpMatcher,
     pub domain_matcher: ResolvedDomainMatcher,
     pub checksum: ResolvedSimd,
@@ -553,6 +562,7 @@ impl PerfConfig {
         ResolvedPerf {
             profile: self.profile,
             route: self.route,
+            sniff: self.sniff,
             ip_matcher: self.ip_matcher.unwrap_or(d.ip_matcher),
             domain_matcher: self.domain_matcher.unwrap_or(d.domain_matcher),
             checksum: simd(self.checksum),

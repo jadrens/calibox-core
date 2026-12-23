@@ -121,6 +121,7 @@ fn with_flow<T>(host: &str, ip: Option<IpAddr>, f: impl FnOnce(&Flow<'_>) -> T) 
         ctx: &ctx,
         owner: &Owner::default(),
         known: OwnerLookup::ALL,
+        protocol: Some(None),
         labels: &domain.as_deref().map(Labels::new).unwrap_or_default(),
         domain: domain.as_deref(),
         ip,

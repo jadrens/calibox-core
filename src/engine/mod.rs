@@ -8,6 +8,7 @@ mod relay;
 mod tests;
 
 use crate::accounting::Account;
+pub(crate) use dispatch::{Answer, Detection, remote_detection};
 use crate::{platform::Platform, stats::Stats};
 use anyhow::{Context as _, Result, ensure};
 use calibox_config::{Config, FindMode, LogLevel, Mode};
@@ -156,6 +157,7 @@ pub(crate) struct Dispatcher {
     dns: Resolver,
     router: Arc<Router>,
     find: calibox_config::RoutePerfConfig,
+    find_protocol: FindMode,
     groups: Arc<Groups>,
     nodes: Arc<HashMap<String, Arc<dyn Handler>>>,
     direct_nodes: Arc<HashSet<String>>,
@@ -845,6 +847,7 @@ impl Engine {
             dns: self.dns.clone(),
             router: self.router.read().clone(),
             find: self.perf.route,
+            find_protocol: self.perf.sniff.find_server_first_protocol,
             groups: self.groups.clone(),
             nodes: self.nodes.clone(),
             direct_nodes: self.direct_nodes.clone(),
@@ -890,9 +893,27 @@ impl Engine {
                 plan,
             ))));
         }
+        if self.routing.load().sniffing
+            && let Some(plan) = dispatcher.udp_detection(&flow, &pre)
+        {
+            let sniffer = dispatcher.sniffer.clone();
+            let mappings = mappings.cloned();
+            let (detection, asked) = remote_detection();
+            let mut session: crate::sniff::EstablishFut = Box::pin(async move {
+                dispatcher
+                    .establish_udp(flow, pre, account, mappings, None, Some(detection))
+                    .await
+            });
+            return Ok(Some(tokio::select! {
+                session = &mut session => session?,
+                Ok(answer) = asked => Box::new(crate::sniff::SniffingUdp::detecting(
+                    sniffer, plan, session, answer,
+                )),
+            }));
+        }
         Ok(Some(
             dispatcher
-                .establish_udp(flow, pre, account, mappings.cloned(), None)
+                .establish_udp(flow, pre, account, mappings.cloned(), None, None)
                 .await?,
         ))
     }

@@ -13,6 +13,8 @@ perf:
     find-uid: on-demand
     find-gid: on-demand
     find-geoasn: on-demand
+  sniff:
+    find-server-first-protocol: on-demand
   ip-matcher: profile
   domain-matcher: profile
   checksum: profile
@@ -66,7 +68,7 @@ perf:
 
 Settings for lookup tables, buffers, caches, threads and sockets. All fields are optional.
 
-The default value of every field except `profile` and `route` is `profile`, which means that the selected `profile` decides. The values of each profile are listed in [Profiles](#profiles). Set a value to override the profile for that field.
+The default value of every field except `profile`, `route` and `sniff` is `profile`, which means that the selected `profile` decides. The values of each profile are listed in [Profiles](#profiles). Set a value to override the profile for that field.
 
 CPU features are detected once at startup (AVX2 or SSE2 on x86_64, NEON on aarch64). The matching functions are then stored as function pointers, so no detection happens while traffic is forwarded.
 
@@ -77,6 +79,10 @@ The preset that provides the defaults. Default value is `client`, with the compa
 **`route`**: [`object`](#perf-route)
 
 What is looked up for the routing rules. The defaults are the same for every `profile`.
+
+**`sniff`**: [`object`](#perf-sniff)
+
+When the protocol of a connection is detected. The default is the same for every `profile`.
 
 **`ip-matcher`**: `string`
 
@@ -328,6 +334,29 @@ The [ASN database](/docs/config/route/#asn-database), for `IP-ASN` and `SRC-IP-A
 On Linux, an eBPF program that records which process opens a socket makes the lookup take microseconds instead of milliseconds. It is loaded automatically when lookups are needed, and removed when calibox exits. It needs Linux 5.15 or later with BTF and cgroup v2, and `CAP_BPF`, `CAP_PERFMON` and `CAP_NET_ADMIN`. It is not used in a container with its own PID namespace. Without it, and for sockets that were opened before it was loaded, calibox searches `/proc`; the result is the same.
 
 Unless calibox runs as `root` with all capabilities, finding the names of processes of other users needs `CAP_SYS_PTRACE`, and without eBPF also `CAP_DAC_READ_SEARCH`.
+
+## `perf.sniff`
+
+```yaml
+perf:
+  sniff:
+    find-server-first-protocol: on-demand
+```
+
+**`find-server-first-protocol`**: `string`
+
+When to detect the protocol of a connection, for every protocol that [`PROTOCOL`](/docs/config/route/#protocol-detection) knows; what this can avoid is the wait on connections where the server speaks first, as in SMTP or MySQL. Default value is `on-demand`.
+
+- `on-demand`: only when a connection reaches a `PROTOCOL` or `LUA` rule. A connection decided by an earlier rule does not wait.
+- `always`: for every connection, before the rules and also without such a rule. Every connection where the server speaks first waits.
+- `off`: never. `PROTOCOL` rules do not match, and `protocol` is `nil` in `LUA` scripts.
+
+The protocol is recognized from the first data that the client sends. If the client sends nothing, the connection waits for [`sniffer.timeout`](/docs/config/sniffer/) at most.
+
+- With `sniffer.enable: false`, nothing is detected, whatever the value is.
+- Reading domains does not depend on this setting. If the first data was already read for the domain, the protocol is taken from it, without another wait.
+- Rules are not used in the modes `global` and `direct`, so `on-demand` detects nothing there.
+- The protocol is written to the log with `log-level: debug`. The web UI and API do not show it.
 
 ## Profiles
 
