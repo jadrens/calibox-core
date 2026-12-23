@@ -3,6 +3,7 @@ use crate::{config::OutboundConfig, outbound, stack::Stack};
 use anyhow::{Result, ensure};
 use calibox_dns::{QueryNode, TunnelResolver};
 use calibox_transport::{Flow, Handler, Stream, net::HostResolver, udp::Association};
+use hickory_proto::op::Message;
 use parking_lot::Mutex;
 use std::{
     collections::HashMap,
@@ -14,13 +15,13 @@ use std::{
 const MAX_TTL: Duration = Duration::from_secs(300);
 const MAX_ENTRIES: usize = 1024;
 
-pub(crate) struct Names {
+pub struct Names {
     servers: TunnelResolver,
     cache: Mutex<HashMap<String, (Vec<IpAddr>, Instant)>>,
 }
 
 impl Names {
-    pub(crate) fn new(servers: &[String]) -> Result<Self> {
+    pub fn new(servers: &[String]) -> Result<Self> {
         Ok(Self {
             servers: TunnelResolver::new(servers)?,
             cache: Mutex::default(),
@@ -28,11 +29,16 @@ impl Names {
     }
 
     /// Connections to the servers belong to one tunnel.
-    pub(crate) fn tunnel_changed(&self) {
+    pub fn tunnel_changed(&self) {
         self.servers.flush();
     }
 
-    pub(crate) async fn lookup(
+    /// Passes on a query as it is.
+    pub async fn exchange(&self, query: &Message, node: &QueryNode) -> Result<Message> {
+        self.servers.exchange(query, node).await
+    }
+
+    pub async fn lookup(
         &self,
         host: &str,
         node: &QueryNode,

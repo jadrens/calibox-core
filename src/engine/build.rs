@@ -240,6 +240,7 @@ impl Engine {
                         "socks5" => "Socks5",
                         "hy2" => "Hysteria2",
                         "wireguard" => "WireGuard",
+                        "tailscale" => "Tailscale",
                         "vless" => "VLESS",
                         k => k,
                     };
@@ -546,6 +547,17 @@ impl Engine {
         let weak = Arc::downgrade(&dns_route);
         dns.set_route(Box::new(move |domain, origin| {
             weak.upgrade().ok_or(calibox_dns::Retired)?.route(domain, origin)
+        }));
+        for name in cfg.dns.ns.iter().filter_map(|raw| calibox_dns::outbound_server(raw)) {
+            anyhow::ensure!(
+                cfg.outbounds.iter().any(|node| node.name == name && node.kind == "tailscale"),
+                "dns.ns: ts://{name} is not the name of a Tailscale outbound"
+            );
+        }
+        let weak = Arc::downgrade(&dns_route);
+        dns.set_outbounds(Box::new(move |name| {
+            let route = weak.upgrade().ok_or(calibox_dns::Retired)?;
+            route.nodes.get(name).cloned().context("unknown outbound")
         }));
         let engine = Self {
             runtime: None,

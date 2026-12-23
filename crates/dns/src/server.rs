@@ -106,8 +106,14 @@ impl Resolver {
         };
         let upstream = pool_for(&config.ns)?;
         // When these are empty, `resolve_specialized` uses `ns`.
-        let proxy_server_upstream = pool_for(&config.proxy_ns)?;
-        let update_upstream = pool_for(&config.update_ns)?;
+        for (list, name) in [(&config.proxy_ns, "proxy-ns"), (&config.update_ns, "update-ns")] {
+            let has_outbound = list.iter().any(|raw| upstream::outbound_server(raw).is_some());
+            ensure!(!has_outbound, "dns.{name}: ts:// is only possible in dns.ns");
+        }
+        let proxy_server_upstream =
+            pool_for(&upstream::without_outbounds(&config.proxy_ns, &config.ns))?;
+        let update_upstream =
+            pool_for(&upstream::without_outbounds(&config.update_ns, &config.ns))?;
         let ipv6 = config.ipv6;
         let prefer = config.prefer;
         let hosts = if config.enable {
@@ -192,6 +198,11 @@ impl Resolver {
     /// Sets how queries to `ns` are sent. Without this, or for the other lists, they are direct.
     pub fn set_route(&self, route: Box<RouteQuery>) {
         let _ = self.route.set(route);
+    }
+
+    /// Sets where the `ts://` servers of `ns` are found.
+    pub fn set_outbounds(&self, find: Box<crate::FindOutbound>) {
+        self.upstream.set_outbounds(find);
     }
 
     fn route(&self, name: &str, origin: QueryOrigin) -> Result<QueryRoute> {

@@ -147,7 +147,7 @@ struct State {
     closed: bool,
 }
 
-pub(crate) struct Stack {
+pub struct Stack {
     state: Mutex<State>,
     /// Wakes the tunnel when a socket has something to send.
     work: Notify,
@@ -155,7 +155,7 @@ pub(crate) struct Stack {
 }
 
 impl Stack {
-    pub(crate) fn new(addresses: &[IpAddr], mtu: u16, tcp_buffer: usize) -> Self {
+    pub fn new(addresses: &[IpAddr], mtu: u16, tcp_buffer: usize) -> Self {
         let mut device = Device {
             mtu: mtu.into(),
             incoming: VecDeque::new(),
@@ -190,11 +190,11 @@ impl Stack {
         }
     }
 
-    pub(crate) async fn work(&self) {
+    pub async fn work(&self) {
         self.work.notified().await;
     }
 
-    pub(crate) fn receive(&self, packet: &[u8]) {
+    pub fn receive(&self, packet: &[u8]) {
         let mut state = self.state.lock();
         if state.device.incoming.len() < MAX_QUEUE {
             state.device.incoming.push_back(packet.to_vec());
@@ -202,7 +202,7 @@ impl Stack {
     }
 
     /// Runs the sockets. Returns the packets to send and when to call this again.
-    pub(crate) fn poll(&self) -> (VecDeque<Vec<u8>>, Option<std::time::Duration>) {
+    pub fn poll(&self) -> (VecDeque<Vec<u8>>, Option<std::time::Duration>) {
         let mut state = self.state.lock();
         let State {
             iface,
@@ -243,7 +243,7 @@ impl Stack {
         (std::mem::take(&mut device.outgoing), delay.map(Into::into))
     }
 
-    pub(crate) fn is_idle(&self) -> bool {
+    pub fn is_idle(&self) -> bool {
         self.state.lock().sockets.iter().next().is_none()
     }
 
@@ -252,7 +252,7 @@ impl Stack {
     }
 
     /// Fails all connections.
-    pub(crate) fn close(&self) {
+    pub fn close(&self) {
         let mut state = self.state.lock();
         state.closed = true;
         for (_, socket) in state.sockets.iter_mut() {
@@ -273,17 +273,17 @@ impl Stack {
                 return Ok(port);
             }
         }
-        bail!("no free port in the WireGuard tunnel")
+        bail!("no free port in the tunnel")
     }
 
-    pub(crate) async fn connect(
+    pub async fn connect(
         self: &Arc<Self>,
         source: IpAddr,
         target: SocketAddr,
     ) -> Result<TcpStream> {
         let stream = {
             let state = &mut *self.state.lock();
-            ensure!(!state.closed, "the WireGuard tunnel is closed");
+            ensure!(!state.closed, "the tunnel is closed");
             let buffer = || tcp::SocketBuffer::new(vec![0; self.tcp_buffer]);
             let mut socket = tcp::Socket::new(buffer(), buffer());
             socket.set_congestion_control(tcp::CongestionControl::Cubic);
@@ -320,13 +320,13 @@ impl Stack {
         Ok(stream)
     }
 
-    pub(crate) fn bind_udp(
+    pub fn bind_udp(
         self: &Arc<Self>,
         source: IpAddr,
         target: SocketAddr,
     ) -> Result<UdpFlow> {
         let state = &mut *self.state.lock();
-        ensure!(!state.closed, "the WireGuard tunnel is closed");
+        ensure!(!state.closed, "the tunnel is closed");
         let buffer = || {
             udp::PacketBuffer::new(
                 vec![udp::PacketMetadata::EMPTY; UDP_PACKETS],
@@ -354,7 +354,7 @@ impl Stack {
     }
 }
 
-pub(crate) struct TcpStream {
+pub struct TcpStream {
     stack: Arc<Stack>,
     handle: SocketHandle,
     port: u16,
@@ -453,7 +453,7 @@ impl Drop for TcpStream {
     }
 }
 
-pub(crate) struct UdpFlow {
+pub struct UdpFlow {
     stack: Arc<Stack>,
     handle: SocketHandle,
     port: u16,
@@ -470,7 +470,7 @@ impl UdpFlow {
     ) -> Poll<Result<T>> {
         let state = &mut *self.stack.state.lock();
         if state.closed {
-            return Poll::Ready(Err(anyhow::anyhow!("the WireGuard tunnel is closed")));
+            return Poll::Ready(Err(anyhow::anyhow!("the tunnel is closed")));
         }
         f(state.sockets.get_mut(self.handle))
     }
@@ -482,7 +482,7 @@ impl Datagram for UdpFlow {
         if packet.len() > self.max_payload {
             tracing::debug!(
                 len = packet.len(),
-                "UDP packet too large for the WireGuard tunnel"
+                "UDP packet too large for the tunnel"
             );
             return Ok(());
         }

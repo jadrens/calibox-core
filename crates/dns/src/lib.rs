@@ -182,10 +182,10 @@ impl Config {
 }
 
 pub use debug::DnsPerf;
-pub use dial::{QueryNode, QueryOrigin, QueryRoute, Retired, RouteQuery};
+pub use dial::{FindOutbound, QueryNode, QueryOrigin, QueryRoute, Retired, RouteQuery};
 pub use server::{Resolver, prepare, serve};
 pub use tunnel::TunnelResolver;
-pub use upstream::resolve_ca_in_spec;
+pub use upstream::{outbound_server, resolve_ca_in_spec};
 pub use filter::{CompileRules, RuleMatcher, RuleScope};
 
 /// Whether `pattern` is a valid name pattern. Rules are not checked here.
