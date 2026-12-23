@@ -1,0 +1,2043 @@
+//! Clash (Mihomo) profile to calibox-core configuration.
+//!
+//! This is also the back end of the Xray and sing-box front ends, which first translate their
+//! input to a Clash profile. Pruning, defaults and VPN restrictions therefore live only here.
+
+use std::{
+    collections::HashSet,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::Path,
+};
+
+use anyhow::{Result, bail, ensure};
+use serde_json::{Map, Value, json};
+
+use crate::{
+    Options, Warnings,
+    util::{array, is_empty_array, is_set, scalar_as_string, text, yaml_bool, yaml_u16},
+};
+
+const DEFAULT_CONTROLLER: &str = "127.0.0.1:9090";
+const DEFAULT_DNS_LISTEN: &str = "127.0.0.1:1053";
+
+/// Converts a Clash (Mihomo) profile to a calibox-core configuration.
+pub fn convert_clash(
+    clash: &Map<String, Value>,
+    opts: &Options,
+    warnings: &Warnings,
+) -> Result<Map<String, Value>> {
+    let mut out = Map::new();
+
+    // 1. config block
+    let mut core_cfg = Map::new();
+    core_cfg.insert("data-dir".to_owned(), json!("."));
+    let mode = clash
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .filter(|m| matches!(m.as_str(), "rule" | "global" | "direct"))
+        .unwrap_or_else(|| "rule".to_owned());
+    core_cfg.insert("mode".to_owned(), json!(mode));
+    let fpm = match clash.get("find-process-mode") {
+        Some(Value::Bool(false)) => Some("off"),
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "off" => Some("off"),
+            "strict" => Some("on-demand"),
+            "always" => Some("always"),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(fpm) = fpm {
+        out.insert("perf".to_owned(), json!({"route": {"find-process": fpm}}));
+    }
+    if let Some(level) = clash.get("log-level").and_then(Value::as_str) {
+        let mapped = match level.trim().to_ascii_lowercase().as_str() {
+            "debug" => Some("debug"),
+            "info" => Some("info"),
+            "warning" | "warn" => Some("warning"),
+            "error" => Some("error"),
+            "silent" => Some("silent"),
+            _ => None,
+        };
+        if let Some(lvl) = mapped {
+            core_cfg.insert("log-level".to_owned(), json!(lvl));
+        }
+    }
+    if let Some(unified) = yaml_bool(clash.get("unified-delay")) {
+        core_cfg.insert("enable-unified-delay".to_owned(), json!(unified));
+    }
+    let mut clash_updates = Map::new();
+    if let Some(auto_geo) = yaml_bool(clash.get("geo-auto-update")) {
+        clash_updates.insert("enable-auto".to_owned(), json!(auto_geo));
+    }
+    let clash_geo_hours = match clash.get("geo-update-interval") {
+        Some(Value::Number(n)) => n.as_u64(),
+        Some(Value::String(s)) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    };
+    let clash_geo_hours = clash_geo_hours.filter(|&h| (1..=365 * 24).contains(&h));
+    if let Some(Value::Object(geox)) = clash.get("geox-url") {
+        for kind in ["geoip", "geosite", "asn"] {
+            let url = geox
+                .get(kind)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|u| is_valid_clash_update_url(u));
+            let Some(url) = url else { continue };
+            let mut source = json!({ "url": url });
+            if let Some(hours) = clash_geo_hours {
+                source["interval"] = json!(format!("{hours}h"));
+            }
+            clash_updates.insert(kind.to_owned(), source);
+        }
+    }
+    if !clash_updates.is_empty() {
+        core_cfg.insert("updates".to_owned(), Value::Object(clash_updates));
+    }
+    out.insert("config".to_owned(), Value::Object(core_cfg));
+
+    // 2. api block
+    if let Some(api) = convert_api(clash, opts) {
+        out.insert("api".to_owned(), Value::Object(api));
+    }
+
+    // 3. outbounds (converted from proxies; unsupported types skipped with warning)
+    let mut outbounds = convert_proxies(clash.get("proxies"), warnings);
+    let mut valid_outbounds: HashSet<String> = outbounds
+        .iter()
+        .filter_map(|v| v.get("name").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    valid_outbounds.insert("DIRECT".to_owned());
+    valid_outbounds.insert("REJECT".to_owned());
+    let mut concrete_dialer_nodes: HashSet<String> = outbounds
+        .iter()
+        .filter(|v| v.get("type").and_then(Value::as_str) != Some("reject"))
+        .filter_map(|v| v.get("name").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    concrete_dialer_nodes.insert("DIRECT".to_owned());
+
+    // 4. groups (converted & pruned)
+    let mut groups = convert_groups(
+        clash.get("proxy-groups"),
+        &valid_outbounds,
+        &concrete_dialer_nodes,
+        warnings,
+    );
+
+    // Prune dangling dialer references on outbounds (matching Dialers::new constraints).
+    let dialer_groups: HashSet<String> = groups
+        .iter()
+        .filter(|g| g.get("type").and_then(Value::as_str) == Some("dialer"))
+        .filter_map(|g| g.get("name").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    for node in &mut outbounds {
+        let Some(obj) = node.as_object_mut() else {
+            continue;
+        };
+        let node_name = obj.get("name").and_then(Value::as_str).unwrap_or("");
+        let hy2_with_ports = obj.get("type").and_then(Value::as_str) == Some("hy2")
+            && obj.get("ports").is_some();
+        if let Some(dialer) = obj.get("dialer-proxy").and_then(Value::as_str)
+            && (hy2_with_ports
+                || dialer == node_name
+                || (!concrete_dialer_nodes.contains(dialer) && !dialer_groups.contains(dialer)))
+        {
+            obj.remove("dialer-proxy");
+        }
+        if let Some(Value::Array(allowed)) = obj.get_mut("allowed-dialer-group") {
+            allowed.retain(|v| v.as_str().is_some_and(|s| dialer_groups.contains(s)));
+            if allowed.is_empty() {
+                obj.remove("allowed-dialer-group");
+            }
+        }
+    }
+
+    // Ensure at least one selector group if defaults enabled and proxies exist without groups.
+    if groups.is_empty() && opts.defaults {
+        let member_names: Vec<String> = outbounds
+            .iter()
+            .filter_map(|v| v.get("name").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        if !member_names.is_empty() {
+            let mut group_name = "Proxy".to_owned();
+            while valid_outbounds.contains(&group_name) {
+                group_name.push('_');
+            }
+            groups.push(json!({
+                "name": group_name,
+                "type": "select",
+                "proxies": member_names,
+            }));
+        } else if is_empty_array(clash.get("rules")) && mode != "direct" {
+            bail!("profile contains no supported proxies");
+        }
+    }
+
+    // 5. dns (must come before inbounds port-collision checks if dns.listen is set)
+    let dns = convert_dns(clash, opts)?;
+    let dns_listen = dns
+        .get("listen")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<SocketAddr>().ok());
+    let api_listen = out
+        .get("api")
+        .filter(|a| a.get("enable").and_then(Value::as_bool) == Some(true))
+        .and_then(|a| a.get("listen").and_then(Value::as_str))
+        .and_then(|s| s.parse::<SocketAddr>().ok());
+
+    // 6. inbounds
+    let inbounds = convert_inbounds(clash, opts, api_listen, dns_listen, warnings);
+    ensure!(!inbounds.is_empty(), "inbounds required");
+
+    // 7. route
+    let valid_targets: HashSet<String> = valid_outbounds
+        .into_iter()
+        .chain(
+            groups
+                .iter()
+                .filter_map(|g| g.get("name").and_then(Value::as_str).map(str::to_owned)),
+        )
+        .collect();
+    let default_target = groups
+        .first()
+        .and_then(|g| g.get("name").and_then(Value::as_str))
+        .unwrap_or("DIRECT")
+        .to_owned();
+    let mut route = convert_rules(
+        clash.get("rules"),
+        &valid_targets,
+        opts.work_dir.as_deref(),
+        warnings,
+    );
+    if route.is_empty() && (opts.defaults || mode == "direct" || !outbounds.is_empty()) {
+        route.push(Value::String(format!("MATCH,{default_target}")));
+    }
+    ensure!(!route.is_empty(), "route rules required");
+    // The engine fails every connection that matches no rule, while Clash sends it out
+    // directly. Surviving rules without any MATCH (never written, or pruned because its
+    // target was dropped during conversion) must not turn into "imported but nothing works".
+    let has_match = route
+        .iter()
+        .filter_map(Value::as_str)
+        .any(|rule| rule.starts_with("MATCH,"));
+    if !has_match {
+        let pruned_match = clash
+            .get("rules")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|rule| {
+                rule.split(',')
+                    .next()
+                    .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("MATCH"))
+            });
+        let fallback = if pruned_match {
+            default_target.as_str()
+        } else {
+            "DIRECT"
+        };
+        warnings.push(format!("no usable MATCH rule; added MATCH,{fallback}"));
+        route.push(Value::String(format!("MATCH,{fallback}")));
+    }
+
+    // 8. optional sniffer & stats
+    if let Some(sniffer) = convert_sniffer(clash.get("sniffer")) {
+        out.insert("sniffer".to_owned(), Value::Object(sniffer));
+    }
+    if let Some(stats_obj) = clash.get("stats").and_then(Value::as_object) {
+        let mut clean_stats = Map::new();
+        for key in ["persist", "users", "connections", "apps"] {
+            if let Some(flag) = yaml_bool(stats_obj.get(key)) {
+                clean_stats.insert(key.to_owned(), json!(flag));
+            }
+        }
+        if !clean_stats.is_empty() {
+            out.insert("stats".to_owned(), Value::Object(clean_stats));
+        }
+    }
+
+    out.insert("inbounds".to_owned(), Value::Array(inbounds));
+    if !outbounds.is_empty() {
+        out.insert("outbounds".to_owned(), Value::Array(outbounds));
+    }
+    if !groups.is_empty() {
+        out.insert("groups".to_owned(), Value::Array(groups));
+    }
+    out.insert("dns".to_owned(), Value::Object(dns));
+    out.insert("route".to_owned(), Value::Array(route));
+    Ok(out)
+}
+
+fn convert_api(clash: &Map<String, Value>, opts: &Options) -> Option<Map<String, Value>> {
+    let secret = clash
+        .get("secret")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let controller = clash
+        .get("external-controller")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let parsed_controller = controller.and_then(|raw| {
+        let mut addr = if let Some(port_str) = raw.strip_prefix(':') {
+            let port: u16 = port_str.parse().ok()?;
+            let host = if secret.is_some() {
+                "0.0.0.0"
+            } else {
+                "127.0.0.1"
+            };
+            format!("{host}:{port}").parse::<SocketAddr>().ok()?
+        } else {
+            raw.parse::<SocketAddr>().ok()?
+        };
+        if addr.port() == 0 {
+            return None;
+        }
+        if opts.vpn && addr.port() < 1024 {
+            addr.set_port(9090);
+        }
+        if !addr.ip().is_loopback() && secret.is_none() {
+            addr = SocketAddr::from(([127, 0, 0, 1], addr.port()));
+        }
+        Some(addr)
+    });
+
+    let listen = if let Some(addr) = parsed_controller {
+        addr
+    } else if opts.defaults {
+        DEFAULT_CONTROLLER.parse().unwrap()
+    } else {
+        return None;
+    };
+
+    let mut api = Map::new();
+    api.insert("enable".to_owned(), json!(true));
+    api.insert("listen".to_owned(), json!(listen.to_string()));
+    if let Some(secret) = secret {
+        api.insert("secret".to_owned(), json!(secret));
+    }
+    Some(api)
+}
+
+fn convert_inbounds(
+    clash: &Map<String, Value>,
+    opts: &Options,
+    api_listen: Option<SocketAddr>,
+    dns_listen: Option<SocketAddr>,
+    warnings: &Warnings,
+) -> Vec<Value> {
+    let bind_ip = clash
+        .get("bind-address")
+        .and_then(Value::as_str)
+        .and_then(|s| match s.trim() {
+            "*" => Some(IpAddr::from([0, 0, 0, 0])),
+            other => other.parse::<IpAddr>().ok(),
+        })
+        .unwrap_or_else(|| {
+            if !opts.vpn && yaml_bool(clash.get("allow-lan")).unwrap_or(false) {
+                IpAddr::from([0, 0, 0, 0])
+            } else {
+                IpAddr::from([127, 0, 0, 1])
+            }
+        });
+
+    let users = parse_clash_auth(clash.get("authentication"));
+    let mut used_ports: HashSet<u16> = HashSet::new();
+    if let Some(addr) = api_listen {
+        used_ports.insert(addr.port());
+    }
+    if let Some(addr) = dns_listen {
+        used_ports.insert(addr.port());
+    }
+
+    let mut inbounds = Vec::new();
+    let mut push_inbound = |name: &str, kind: &str, port_key: &str| {
+        let Some(port) = yaml_u16(clash.get(port_key)) else {
+            return;
+        };
+        if port == 0 || (opts.vpn && port < 1024) || !used_ports.insert(port) {
+            return;
+        }
+        let mut entry = Map::new();
+        entry.insert("name".to_owned(), json!(name));
+        entry.insert("type".to_owned(), json!(kind));
+        entry.insert(
+            "listen".to_owned(),
+            json!(SocketAddr::new(bind_ip, port).to_string()),
+        );
+        if kind != "tproxy" && !users.is_empty() {
+            entry.insert("users".to_owned(), Value::Array(users.clone()));
+        }
+        inbounds.push(Value::Object(entry));
+    };
+
+    push_inbound("mixed-in", "mixed", "mixed-port");
+    push_inbound("http-in", "http", "port");
+    push_inbound("socks-in", "socks5", "socks-port");
+    if !opts.vpn {
+        push_inbound("tproxy-in", "tproxy", "tproxy-port");
+    }
+
+    convert_listeners(clash, opts, &mut used_ports, &mut inbounds, warnings);
+
+    if inbounds.is_empty() && (opts.defaults || opts.tun) {
+        let mut port = 7890u16;
+        while used_ports.contains(&port) && port < u16::MAX {
+            port += 1;
+        }
+        let mut entry = Map::new();
+        entry.insert("name".to_owned(), json!("mixed-in"));
+        entry.insert("type".to_owned(), json!("mixed"));
+        entry.insert("listen".to_owned(), json!(format!("127.0.0.1:{port}")));
+        inbounds.push(Value::Object(entry));
+    }
+
+    inbounds
+}
+
+/// Clash `listeners`: the per-port form of the inbound options above.
+fn convert_listeners(
+    clash: &Map<String, Value>,
+    opts: &Options,
+    used_ports: &mut HashSet<u16>,
+    inbounds: &mut Vec<Value>,
+    warnings: &Warnings,
+) {
+    let mut names: HashSet<String> = inbounds
+        .iter()
+        .filter_map(|i| i.get("name").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    for item in array(clash, "listeners").iter().filter_map(Value::as_object) {
+        let Some(name) = text(item, "name") else {
+            continue;
+        };
+        let kind = match text(item, "type").unwrap_or_default() {
+            "socks" | "socks5" => "socks5",
+            "http" => "http",
+            "mixed" => "mixed",
+            other => {
+                warnings.push(format!("listener {name:?} skipped: unsupported type {other}"));
+                continue;
+            }
+        };
+        // These change where the traffic goes or how clients connect, so dropping the option
+        // while keeping the listener would be wrong.
+        if ["proxy", "rule", "certificate", "private-key"]
+            .iter()
+            .any(|key| item.get(*key).is_some_and(is_set))
+        {
+            warnings.push(format!(
+                "listener {name:?} skipped: it uses a fixed proxy, sub-rule or TLS"
+            ));
+            continue;
+        }
+        let Some(port) = yaml_u16(item.get("port")).filter(|p| *p > 0) else {
+            warnings.push(format!("listener {name:?} skipped: it needs a single port"));
+            continue;
+        };
+        if opts.vpn && port < 1024 {
+            warnings.push(format!("listener {name:?} skipped: port {port} needs root"));
+            continue;
+        }
+        let mut users = Vec::new();
+        let mut incomplete = false;
+        for user in array(item, "users").iter().filter_map(Value::as_object) {
+            match (
+                user.get("username").and_then(scalar_as_string),
+                user.get("password").and_then(scalar_as_string),
+            ) {
+                (Some(u), Some(p)) if !u.is_empty() && !p.is_empty() => {
+                    users.push(json!({ "username": u, "password": p }));
+                }
+                _ => incomplete = true,
+            }
+        }
+        if incomplete {
+            warnings.push(format!("listener {name:?} skipped: a user is incomplete"));
+            continue;
+        }
+        let mut ip = match text(item, "listen") {
+            None | Some("*") => IpAddr::from([0, 0, 0, 0]),
+            Some("localhost") => IpAddr::from([127, 0, 0, 1]),
+            Some(raw) => match raw.parse() {
+                Ok(ip) => ip,
+                Err(_) => {
+                    warnings.push(format!("listener {name:?} skipped: invalid listen address"));
+                    continue;
+                }
+            },
+        };
+        if opts.vpn && users.is_empty() && !ip.is_loopback() {
+            ip = IpAddr::from([127, 0, 0, 1]);
+            warnings.push(format!(
+                "listener {name:?} has no password; it now listens on 127.0.0.1 only"
+            ));
+        }
+        if names.contains(name) || !used_ports.insert(port) {
+            warnings.push(format!("listener {name:?} skipped: its name or port is taken"));
+            continue;
+        }
+        names.insert(name.to_owned());
+        let mut entry = Map::new();
+        entry.insert("name".to_owned(), json!(name));
+        entry.insert("type".to_owned(), json!(kind));
+        entry.insert(
+            "listen".to_owned(),
+            json!(SocketAddr::new(ip, port).to_string()),
+        );
+        if !users.is_empty() {
+            entry.insert("users".to_owned(), Value::Array(users));
+        }
+        inbounds.push(Value::Object(entry));
+    }
+}
+
+fn parse_clash_auth(value: Option<&Value>) -> Vec<Value> {
+    let Some(items) = value.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut users = Vec::new();
+    let mut seen = HashSet::new();
+    for item in items {
+        let Some(raw) = item.as_str() else {
+            continue;
+        };
+        let Some((user, pass)) = raw.split_once(':') else {
+            continue;
+        };
+        if user.is_empty() || pass.is_empty() || user.contains(':') || !seen.insert(user.to_owned())
+        {
+            continue;
+        }
+        users.push(json!({ "username": user, "password": pass }));
+    }
+    users
+}
+
+fn convert_proxies(value: Option<&Value>, warnings: &Warnings) -> Vec<Value> {
+    let Some(items) = value.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in items {
+        let Some(proxy) = item.as_object() else {
+            continue;
+        };
+        let Some(name) = proxy
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if matches!(name, "DIRECT" | "REJECT") || seen.contains(name) {
+            continue;
+        }
+        let Some(kind) = proxy.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(converted) = convert_one_proxy(name, kind, proxy, warnings) {
+            seen.insert(name.to_owned());
+            out.push(Value::Object(converted));
+        }
+    }
+    out
+}
+
+fn copy_common_dialer(src: &Map<String, Value>, dst: &mut Map<String, Value>) {
+    if let Some(dialer) = src
+        .get("dialer-proxy")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        dst.insert("dialer-proxy".to_owned(), json!(dialer));
+    }
+    if let Some(allowed) = src.get("allowed-dialer-group").and_then(Value::as_array) {
+        let list: Vec<Value> = allowed
+            .iter()
+            .filter_map(|v| v.as_str().filter(|s| !s.trim().is_empty()))
+            .map(|s| json!(s))
+            .collect();
+        if !list.is_empty() {
+            dst.insert("allowed-dialer-group".to_owned(), Value::Array(list));
+        }
+    }
+    if let Some(iface) = src
+        .get("interface-name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('\0') && !s.contains('/') && s.len() < 16)
+    {
+        dst.insert("interface-name".to_owned(), json!(iface));
+    }
+    if let Some(raw_bind) = src.get("bind-address")
+        && is_valid_bind_address(raw_bind)
+    {
+        dst.insert("bind-address".to_owned(), raw_bind.clone());
+    }
+}
+
+fn convert_one_proxy(
+    name: &str,
+    raw_kind: &str,
+    src: &Map<String, Value>,
+    warnings: &Warnings,
+) -> Option<Map<String, Value>> {
+    let kind = raw_kind.to_ascii_lowercase();
+    match kind.as_str() {
+        "direct" | "reject" => {
+            let mut dst = Map::new();
+            dst.insert("name".to_owned(), json!(name));
+            dst.insert("type".to_owned(), json!(kind));
+            Some(dst)
+        }
+        "vless" => convert_vless_proxy(name, src, warnings),
+        "hysteria2" | "hy2" => convert_hy2_proxy(name, src, warnings),
+        "ss" | "ss2022" => convert_ss_proxy(name, src, warnings),
+        "socks5" | "http" | "https" => convert_basic_proxy(name, &kind, src),
+        _ => {
+            warnings.push(format!("proxy {name:?} skipped: unsupported type {raw_kind}"));
+            None
+        }
+    }
+}
+
+fn convert_vless_proxy(
+    name: &str,
+    src: &Map<String, Value>,
+    warnings: &Warnings,
+) -> Option<Map<String, Value>> {
+    let server = src
+        .get("server")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let port = yaml_u16(src.get("port")).filter(|&p| p > 0)?;
+    let uuid = src
+        .get("uuid")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+
+    let mut dst = Map::new();
+    dst.insert("name".to_owned(), json!(name));
+    dst.insert("type".to_owned(), json!("vless"));
+    dst.insert("server".to_owned(), json!(server));
+    dst.insert("port".to_owned(), json!(port));
+    dst.insert("uuid".to_owned(), json!(uuid));
+    if let Some(udp) = yaml_bool(src.get("udp")) {
+        dst.insert("enable-udp".to_owned(), json!(udp));
+    }
+    if let Some(tfo) = yaml_bool(src.get("tfo")) {
+        dst.insert("enable-tfo".to_owned(), json!(tfo));
+    }
+    if let Some(enc) = src
+        .get("encryption")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        dst.insert("encryption".to_owned(), json!(enc));
+    }
+
+    if let Some(reality) = src.get("reality-opts").and_then(Value::as_object) {
+        let network = src
+            .get("network")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("tcp")
+            .to_ascii_lowercase();
+        if network != "tcp" {
+            warnings.push(format!(
+                "proxy {name:?} skipped: REALITY over {network} is not supported"
+            ));
+            return None;
+        }
+        let Some(public_key) = reality
+            .get("public-key")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            warnings.push(format!("proxy {name:?} skipped: REALITY public key is missing"));
+            return None;
+        };
+        let Some(server_name) = src
+            .get("servername")
+            .or_else(|| src.get("sni"))
+            .or_else(|| reality.get("server-name"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            warnings.push(format!("proxy {name:?} skipped: REALITY server name is missing"));
+            return None;
+        };
+        let mut sec_cfg = Map::new();
+        sec_cfg.insert("public-key".to_owned(), json!(public_key));
+        sec_cfg.insert("server-name".to_owned(), json!(server_name));
+        let splice_enabled = yaml_bool(reality.get("enable-ech-splice")).unwrap_or(true);
+        if splice_enabled
+            && let Some(splice_secret) = reality
+                .get("ech-splice-secret")
+                .or_else(|| src.get("ech-splice-secret"))
+                .or_else(|| reality.get("splice-secret"))
+                .or_else(|| src.get("splice-secret"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        {
+            sec_cfg.insert("splice-secret".to_owned(), json!(splice_secret));
+        }
+
+        if let Some(sid) = reality.get("short-id").and_then(scalar_as_string)
+            && !sid.is_empty()
+        {
+            sec_cfg.insert("short-id".to_owned(), json!(sid));
+        }
+        if let Some(hybrid) = yaml_bool(reality.get("support-x25519mlkem768")) {
+            sec_cfg.insert("enable-x25519mlkem768".to_owned(), json!(hybrid));
+        }
+        if let Some(verify) = reality
+            .get("mldsa65-verify")
+            .or_else(|| src.get("mldsa65-verify"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            sec_cfg.insert("mldsa65-verify".to_owned(), json!(verify));
+        }
+        if let Some(fp) = src.get("client-fingerprint").and_then(Value::as_str)
+            && fp == "chrome"
+        {
+            sec_cfg.insert("client-fingerprint".to_owned(), json!(fp));
+        }
+        if let Some(flow) = src.get("flow").and_then(Value::as_str)
+            && matches!(flow, "xtls-rprx-vision" | "xtls-rprx-vision-udp443")
+        {
+            sec_cfg.insert("flow".to_owned(), json!(flow));
+        }
+        dst.insert(
+            "transport".to_owned(),
+            json!({
+                "type": "dirtls-reality-vision",
+                "config": sec_cfg,
+            }),
+        );
+    } else {
+        let network = src
+            .get("network")
+            .and_then(Value::as_str)
+            .unwrap_or("tcp")
+            .to_ascii_lowercase();
+        if !matches!(network.as_str(), "tcp" | "ws" | "xhttp") {
+            warnings.push(format!("proxy {name:?} skipped: unsupported VLESS network {network}"));
+            return None;
+        }
+        let tls_on = yaml_bool(src.get("tls")).unwrap_or(false);
+        let mut tls = Map::new();
+        if tls_on {
+            if let Some(sni) = src
+                .get("servername")
+                .or_else(|| src.get("sni"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                tls.insert("server-name".to_owned(), json!(sni));
+            }
+            if let Some(skip) = yaml_bool(src.get("skip-cert-verify")) {
+                tls.insert("disable-cert-verify".to_owned(), json!(skip));
+            }
+            if let Some(alpn) = src.get("alpn").and_then(Value::as_array) {
+                let items: Vec<Value> = alpn
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| json!(s)))
+                    .collect();
+                if !items.is_empty() {
+                    tls.insert("alpn".to_owned(), Value::Array(items));
+                }
+            }
+            if let Some(ca) = src
+                .get("ca-file")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                tls.insert("ca-file".to_owned(), json!(ca));
+            }
+            if let Some(ech) = src
+                .get("ech-config")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                tls.insert("ech-config".to_owned(), json!(ech));
+            }
+        }
+
+        if network == "xhttp" {
+            let mut cfg = convert_xhttp_opts(name, src.get("xhttp-opts"), warnings)?;
+            if tls_on {
+                // The core speaks XHTTP over HTTP/1.1 and HTTP/2 only.
+                if let Some(Value::Array(alpn)) = tls.get_mut("alpn") {
+                    alpn.retain(|v| v.as_str() != Some("h3"));
+                    if alpn.is_empty() {
+                        warnings.push(format!("proxy {name:?} skipped: XHTTP over HTTP/3"));
+                        return None;
+                    }
+                }
+                cfg.insert("tls".to_owned(), Value::Object(tls));
+            }
+            dst.insert(
+                "transport".to_owned(),
+                json!({ "type": "xhttp", "config": cfg }),
+            );
+        } else if network == "ws" {
+            let mut ws_cfg = Map::new();
+            if let Some(ws_opts) = src.get("ws-opts").and_then(Value::as_object) {
+                if let Some(path) = ws_opts
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    ws_cfg.insert("path".to_owned(), json!(path));
+                }
+                if let Some(headers) = ws_opts.get("headers").and_then(Value::as_object) {
+                    let mut clean_headers = Map::new();
+                    for (k, v) in headers {
+                        if let Some(vs) = scalar_as_string(v) {
+                            clean_headers.insert(k.clone(), json!(vs));
+                        }
+                    }
+                    if !clean_headers.is_empty() {
+                        ws_cfg.insert("headers".to_owned(), Value::Object(clean_headers));
+                    }
+                }
+                if let Some(max_ed) = ws_opts.get("max-early-data").and_then(Value::as_u64)
+                    && max_ed > 0
+                {
+                    ws_cfg.insert("max-early-data".to_owned(), json!(max_ed));
+                }
+                if let Some(ed_hdr) = ws_opts
+                    .get("early-data-header-name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    ws_cfg.insert("early-data-header-name".to_owned(), json!(ed_hdr));
+                }
+            }
+            if tls_on {
+                if !tls.is_empty() {
+                    ws_cfg.insert("tls".to_owned(), Value::Object(tls));
+                }
+                dst.insert(
+                    "transport".to_owned(),
+                    json!({ "type": "wss", "config": ws_cfg }),
+                );
+            } else {
+                dst.insert(
+                    "transport".to_owned(),
+                    json!({ "type": "ws", "config": ws_cfg }),
+                );
+            }
+        } else if tls_on {
+            dst.insert(
+                "transport".to_owned(),
+                json!({ "type": "tls", "config": tls }),
+            );
+        } else {
+            dst.insert("transport".to_owned(), json!({ "type": "tcp" }));
+        }
+
+        if let Some(flow) = src
+            .get("flow")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && flow != "none"
+        {
+            warnings.push(format!(
+                "proxy {name:?} skipped: flow {flow} is only supported with REALITY"
+            ));
+            return None;
+        }
+    }
+
+    copy_common_dialer(src, &mut dst);
+    Some(dst)
+}
+
+fn convert_xhttp_opts(
+    name: &str,
+    value: Option<&Value>,
+    warnings: &Warnings,
+) -> Option<Map<String, Value>> {
+    let mut dst = Map::new();
+    let Some(src) = value.and_then(Value::as_object) else {
+        return Some(dst);
+    };
+    for (key, value) in src {
+        if !is_set(value) {
+            continue;
+        }
+        let mapped = match key.as_str() {
+            "path" | "host" | "mode" | "no-grpc-header" | "x-padding-bytes"
+            | "x-padding-obfs-mode" | "x-padding-key" | "x-padding-header"
+            | "x-padding-placement" | "x-padding-method" | "uplink-http-method"
+            | "seq-placement" | "seq-key" | "uplink-data-placement" | "uplink-data-key"
+            | "uplink-chunk-size" | "sc-max-each-post-bytes" | "sc-min-posts-interval-ms"
+            | "session-id-placement" | "session-id-key" | "session-id-table"
+            | "session-id-length" => key.as_str(),
+            "session-placement" => "session-id-placement",
+            "session-key" => "session-id-key",
+            "session-table" => "session-id-table",
+            "session-length" => "session-id-length",
+            "headers" => {
+                let headers: Map<String, Value> = value
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(k, v)| Some((k.clone(), json!(scalar_as_string(v)?))))
+                    .filter(|(k, _)| !k.eq_ignore_ascii_case("host"))
+                    .collect();
+                dst.insert("headers".to_owned(), Value::Object(headers));
+                continue;
+            }
+            "reuse-settings" => {
+                let xmux: Map<String, Value> = value
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter(|(k, _)| {
+                        matches!(
+                            k.as_str(),
+                            "max-concurrency"
+                                | "max-connections"
+                                | "c-max-reuse-times"
+                                | "h-max-request-times"
+                                | "h-max-reusable-secs"
+                                | "h-keep-alive-period"
+                        )
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                dst.insert("xmux".to_owned(), Value::Object(xmux));
+                continue;
+            }
+            "download-settings" => {
+                warnings.push(format!(
+                    "proxy {name:?} skipped: separate XHTTP download settings are not converted"
+                ));
+                return None;
+            }
+            other => {
+                warnings.push(format!("proxy {name:?}: ignored XHTTP option {other}"));
+                continue;
+            }
+        };
+        dst.insert(mapped.to_owned(), value.clone());
+    }
+    Some(dst)
+}
+
+fn normalize_hy2_bandwidth(val: &Value) -> Option<String> {
+    let (value_str, unit) = match val {
+        Value::Number(n) => {
+            let v = n.as_f64()?;
+            if v <= 0.0 || !v.is_finite() {
+                return None;
+            }
+            let num = if v.fract() == 0.0 {
+                (v as u64).to_string()
+            } else {
+                v.to_string()
+            };
+            (num, "mbps")
+        }
+        Value::String(s) => {
+            let text = s.trim();
+            if text.is_empty() || text == "0" {
+                return None;
+            }
+            let end = text
+                .find(|c: char| !c.is_ascii_digit() && c != '.')
+                .unwrap_or(text.len());
+            let num_part = text[..end].trim();
+            if num_part.is_empty() {
+                return None;
+            }
+            let unit = text[end..].trim().to_ascii_lowercase();
+            let normalized_unit = match unit.as_str() {
+                "" | "m" | "mb" | "mbps" => "mbps",
+                "k" | "kb" | "kbps" => "kbps",
+                "g" | "gb" | "gbps" => "gbps",
+                "t" | "tb" | "tbps" => "tbps",
+                "b" | "bps" => "bps",
+                _ => return None,
+            };
+            (num_part.to_owned(), normalized_unit)
+        }
+        _ => return None,
+    };
+    let num: f64 = value_str.parse().ok()?;
+    let power = match unit {
+        "bps" => 0,
+        "kbps" => 1,
+        "mbps" => 2,
+        "gbps" => 3,
+        "tbps" => 4,
+        _ => return None,
+    };
+    let bits = num * 1024_f64.powi(power);
+    (bits >= 524_288.0 && bits < u64::MAX as f64).then(|| format!("{value_str} {unit}"))
+}
+
+fn normalize_hy2_pin(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .trim()
+        .chars()
+        .filter(|c| *c != ':')
+        .collect();
+    (clean.len() == 64 && clean.bytes().all(|b| b.is_ascii_hexdigit())).then_some(clean)
+}
+
+fn convert_hy2_proxy(
+    name: &str,
+    src: &Map<String, Value>,
+    warnings: &Warnings,
+) -> Option<Map<String, Value>> {
+    let server = src
+        .get("server")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let port = yaml_u16(src.get("port")).filter(|&p| p > 0)?;
+    let password = src
+        .get("password")
+        .or_else(|| src.get("auth"))
+        .and_then(scalar_as_string)
+        .filter(|s| !s.is_empty())?;
+
+    let mut dst = Map::new();
+    dst.insert("name".to_owned(), json!(name));
+    dst.insert("type".to_owned(), json!("hy2"));
+    dst.insert("server".to_owned(), json!(server));
+    dst.insert("port".to_owned(), json!(port));
+    dst.insert("password".to_owned(), json!(password));
+
+    let skip_cert = yaml_bool(src.get("skip-cert-verify"));
+    for key in ["sni", "ca", "ports", "ech-config"] {
+        if key == "ca" && skip_cert == Some(true) {
+            continue;
+        }
+        if let Some(val) = src
+            .get(key)
+            .and_then(scalar_as_string)
+            .filter(|s| !s.trim().is_empty())
+        {
+            dst.insert(key.to_owned(), json!(val.trim()));
+        }
+    }
+    if let Some(raw_pin) = src
+        .get("pin-sha256")
+        .or_else(|| src.get("fingerprint"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(pin) = normalize_hy2_pin(raw_pin) {
+            dst.insert("pin-sha256".to_owned(), json!(pin));
+        } else {
+            warnings.push(format!("proxy {name:?}: ignored a certificate pin that is not SHA-256"));
+        }
+    }
+    if let Some(udp) = yaml_bool(src.get("udp")) {
+        dst.insert("enable-udp".to_owned(), json!(udp));
+    }
+    if let Some(skip) = skip_cert {
+        dst.insert("disable-cert-verify".to_owned(), json!(skip));
+    }
+    if dst.contains_key("ports")
+        && let Some(hop) = src.get("hop-interval").and_then(Value::as_u64)
+        && hop >= 5
+    {
+        dst.insert("hop-interval".to_owned(), json!(hop));
+    }
+    if let Some(alpn) = src.get("alpn").and_then(Value::as_array) {
+        let items: Vec<Value> = alpn
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| json!(s)))
+            .collect();
+        if !items.is_empty() {
+            dst.insert("alpn".to_owned(), Value::Array(items));
+        }
+    }
+    if let Some(Value::Object(sec)) = src.get("security") {
+        dst.insert("security".to_owned(), Value::Object(sec.clone()));
+    } else {
+        match src.get("obfs") {
+            Some(Value::String(kind)) if kind.eq_ignore_ascii_case("salamander") => {
+                let Some(obfs_pw) = src
+                    .get("obfs-password")
+                    .and_then(scalar_as_string)
+                    .filter(|s| !s.is_empty())
+                else {
+                    warnings.push(format!("proxy {name:?} skipped: obfs password is missing"));
+                    return None;
+                };
+                dst.insert(
+                    "security".to_owned(),
+                    json!({
+                        "type": "obfs",
+                        "config": { "type": "salamander", "password": obfs_pw }
+                    }),
+                );
+            }
+            Some(Value::String(other)) if !other.is_empty() => {
+                warnings.push(format!("proxy {name:?} skipped: unsupported obfs {other}"));
+                return None;
+            }
+            Some(Value::Object(obj)) => {
+                dst.insert(
+                    "security".to_owned(),
+                    json!({ "type": "obfs", "config": obj }),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(Value::Object(quic)) = src.get("quic") {
+        dst.insert("quic".to_owned(), Value::Object(quic.clone()));
+    } else {
+        let up = src.get("up").and_then(normalize_hy2_bandwidth);
+        let down = src.get("down").and_then(normalize_hy2_bandwidth);
+        if up.is_some() || down.is_some() {
+            let mut quic = Map::new();
+            let mut brutal = Map::new();
+            quic.insert("congestion".to_owned(), json!("brutal"));
+            if let Some(u) = up {
+                brutal.insert("up".to_owned(), json!(u));
+            }
+            if let Some(d) = down {
+                brutal.insert("down".to_owned(), json!(d));
+            }
+            quic.insert("brutal".to_owned(), Value::Object(brutal));
+            dst.insert("quic".to_owned(), Value::Object(quic));
+        }
+    }
+
+    copy_common_dialer(src, &mut dst);
+    Some(dst)
+}
+
+fn convert_ss_proxy(
+    name: &str,
+    src: &Map<String, Value>,
+    warnings: &Warnings,
+) -> Option<Map<String, Value>> {
+    let server = src
+        .get("server")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let port = yaml_u16(src.get("port")).filter(|&p| p > 0)?;
+    let cipher = src
+        .get("cipher")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let is_plain_ss = matches!(cipher, "none" | "plain");
+    let password = match src.get("password").and_then(scalar_as_string) {
+        Some(s) if !s.is_empty() => s,
+        _ if is_plain_ss => String::new(),
+        _ => return None,
+    };
+
+    let kind = match cipher {
+        "none"
+        | "plain"
+        | "aes-128-gcm"
+        | "aes-256-gcm"
+        | "chacha20-ietf-poly1305"
+        | "chacha8-lite"
+        | "chacha8-ietf-poly1305"
+        | "chacha12-ietf-poly1305" => "ss",
+        "2022-blake3-none"
+        | "2022-blake3-aes-128-gcm"
+        | "2022-blake3-aes-256-gcm"
+        | "2022-blake3-chacha20-poly1305"
+        | "2022-blake3-chacha8-lite"
+        | "2022-blake3-chacha8-poly1305"
+        | "2022-blake3-chacha12-poly1305" => "ss2022",
+        other => {
+            warnings.push(format!("proxy {name:?} skipped: unsupported cipher {other}"));
+            return None;
+        }
+    };
+
+    let mut dst = Map::new();
+    dst.insert("name".to_owned(), json!(name));
+    dst.insert("type".to_owned(), json!(kind));
+    dst.insert("server".to_owned(), json!(server));
+    dst.insert("port".to_owned(), json!(port));
+    dst.insert("cipher".to_owned(), json!(cipher));
+    dst.insert("password".to_owned(), json!(password));
+    if let Some(udp) = yaml_bool(src.get("udp")) {
+        dst.insert("enable-udp".to_owned(), json!(udp));
+    }
+    if let Some(tfo) = yaml_bool(src.get("tfo")) {
+        dst.insert("enable-tfo".to_owned(), json!(tfo));
+    }
+    if let Some(plugin) = src
+        .get("plugin")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let transport_val = match plugin {
+            "obfs" | "simple-obfs" | "obfs-local" => match src.get("plugin-opts") {
+                Some(opts) => json!({ "type": "tcp-plug-obfs", "config": opts }),
+                None => json!({ "type": "tcp-plug-obfs" }),
+            },
+            "v2ray-plugin" => match src.get("plugin-opts") {
+                Some(opts) => json!({ "type": "ws-plug-v2ray", "config": opts }),
+                None => json!({ "type": "ws-plug-v2ray" }),
+            },
+            other => {
+                let mut cfg = Map::new();
+                cfg.insert("plugin".to_owned(), json!(other));
+                if let Some(opts) = src.get("plugin-opts") {
+                    cfg.insert("opts".to_owned(), opts.clone());
+                }
+                json!({ "type": "tcp-plug-sip003", "config": cfg })
+            }
+        };
+        dst.insert("transport".to_owned(), transport_val);
+    }
+    if let Some(uot) = src.get("udp-over-tcp") {
+        dst.insert("udp-over-tcp".to_owned(), uot.clone());
+    }
+    if let Some(ver) = src.get("udp-over-tcp-version").and_then(Value::as_u64) {
+        dst.insert("udp-over-tcp-version".to_owned(), json!(ver));
+    }
+    copy_common_dialer(src, &mut dst);
+    Some(dst)
+}
+
+fn convert_basic_proxy(
+    name: &str,
+    raw_kind: &str,
+    src: &Map<String, Value>,
+) -> Option<Map<String, Value>> {
+    let server = src
+        .get("server")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let port = yaml_u16(src.get("port")).filter(|&p| p > 0)?;
+    let kind = if raw_kind == "http" && yaml_bool(src.get("tls")).unwrap_or(false) {
+        "https"
+    } else {
+        raw_kind
+    };
+
+    let mut dst = Map::new();
+    dst.insert("name".to_owned(), json!(name));
+    dst.insert("type".to_owned(), json!(kind));
+    dst.insert("server".to_owned(), json!(server));
+    dst.insert("port".to_owned(), json!(port));
+
+    if let Some(Value::Object(auth)) = src.get("auth") {
+        let user = auth.get("username").and_then(Value::as_str).unwrap_or("");
+        let pass = auth.get("password").and_then(Value::as_str).unwrap_or("");
+        if !user.is_empty() && !pass.is_empty() {
+            dst.insert(
+                "auth".to_owned(),
+                json!({ "username": user, "password": pass }),
+            );
+        }
+    } else if let (Some(user), Some(pass)) = (
+        src.get("username")
+            .and_then(scalar_as_string)
+            .filter(|s| !s.is_empty()),
+        src.get("password")
+            .and_then(scalar_as_string)
+            .filter(|s| !s.is_empty()),
+    ) {
+        dst.insert(
+            "auth".to_owned(),
+            json!({ "username": user, "password": pass }),
+        );
+    }
+
+    if kind == "https" {
+        let mut tls = Map::new();
+        if let Some(sni) = src
+            .get("servername")
+            .or_else(|| src.get("sni"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            tls.insert("server-name".to_owned(), json!(sni));
+        }
+        if let Some(ca) = src
+            .get("ca-file")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            tls.insert("ca-file".to_owned(), json!(ca));
+        }
+        if !tls.is_empty() {
+            dst.insert("tls".to_owned(), Value::Object(tls));
+        }
+    }
+
+    copy_common_dialer(src, &mut dst);
+    Some(dst)
+}
+
+#[derive(Clone)]
+struct ConvertedGroup {
+    name: String,
+    kind: String,
+    hidden: Option<bool>,
+    switch_behavior: Option<String>,
+    proxies: Vec<String>,
+}
+
+fn convert_groups(
+    value: Option<&Value>,
+    valid_outbounds: &HashSet<String>,
+    concrete_dialer_nodes: &HashSet<String>,
+    warnings: &Warnings,
+) -> Vec<Value> {
+    let Some(items) = value.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut parsed = Vec::new();
+    let mut seen_names = HashSet::new();
+    for item in items {
+        let Some(group) = item.as_object() else {
+            continue;
+        };
+        let Some(name) = group
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if valid_outbounds.contains(name) || !seen_names.insert(name.to_owned()) {
+            continue;
+        }
+        let Some(raw_kind) = group.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        let kind = match raw_kind.to_ascii_lowercase().as_str() {
+            "select" | "url-test" | "fallback" | "load-balance" => "select".to_owned(),
+            "dialer" => "dialer".to_owned(),
+            other => {
+                warnings.push(format!("group {name:?} skipped: unsupported type {other}"));
+                continue;
+            }
+        };
+        let hidden = if kind == "dialer" {
+            yaml_bool(group.get("hidden")).or_else(|| yaml_bool(group.get("enable-hidden")))
+        } else {
+            None
+        };
+        let switch_behavior = group
+            .get("switch-behavior")
+            .or_else(|| group.get("switch-behaviour"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| matches!(*s, "reset-conn" | "keep-conn" | "trans-conn"))
+            .map(str::to_owned);
+        let mut members = Vec::new();
+        let mut seen_members = HashSet::new();
+        if let Some(list) = group.get("proxies").and_then(Value::as_array) {
+            for member in list {
+                if let Some(m) = member
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && seen_members.insert(m.to_owned())
+                {
+                    members.push(m.to_owned());
+                }
+            }
+        }
+        parsed.push(ConvertedGroup {
+            name: name.to_owned(),
+            kind,
+            hidden,
+            switch_behavior,
+            proxies: members,
+        });
+    }
+
+    // Iteratively prune dangling references and empty groups to a fixed point.
+    loop {
+        let active_groups: HashSet<String> = parsed.iter().map(|g| g.name.clone()).collect();
+        let before = parsed.len();
+        let mut changed = false;
+        for group in &mut parsed {
+            let prev_len = group.proxies.len();
+            if group.kind == "dialer" {
+                group.proxies.retain(|m| concrete_dialer_nodes.contains(m));
+            } else {
+                group.proxies.retain(|m| {
+                    valid_outbounds.contains(m) || (active_groups.contains(m) && m != &group.name)
+                });
+            }
+            if group.proxies.len() != prev_len {
+                changed = true;
+            }
+        }
+        parsed.retain(|g| !g.proxies.is_empty());
+        if parsed.len() == before && !changed {
+            break;
+        }
+    }
+
+    parsed
+        .into_iter()
+        .map(|g| {
+            let mut obj = Map::new();
+            obj.insert("name".to_owned(), json!(g.name));
+            obj.insert("type".to_owned(), json!(g.kind));
+            obj.insert("proxies".to_owned(), json!(g.proxies));
+            if let Some(hidden) = g.hidden {
+                obj.insert("enable-hidden".to_owned(), json!(hidden));
+            }
+            if let Some(sb) = g.switch_behavior {
+                obj.insert("switch-behavior".to_owned(), json!(sb));
+            }
+            Value::Object(obj)
+        })
+        .collect()
+}
+
+fn convert_rules(
+    value: Option<&Value>,
+    valid_targets: &HashSet<String>,
+    work_dir: Option<&Path>,
+    warnings: &Warnings,
+) -> Vec<Value> {
+    let Some(items) = value.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(raw) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if let Some(converted) = convert_one_rule(raw, valid_targets, work_dir, warnings) {
+            out.push(Value::String(converted));
+        }
+    }
+    out
+}
+
+fn convert_one_rule(
+    raw: &str,
+    valid_targets: &HashSet<String>,
+    work_dir: Option<&Path>,
+    warnings: &Warnings,
+) -> Option<String> {
+    let (kind_raw, rest) = raw.split_once(',')?;
+    let kind = kind_raw.trim().to_ascii_uppercase();
+    let supported = matches!(
+        kind.as_str(),
+        "MATCH"
+            | "DOMAIN"
+            | "DOMAIN-SUFFIX"
+            | "DOMAIN-KEYWORD"
+            | "DOMAIN-REGEX"
+            | "DOMAIN-WILDCARD"
+            | "IP-SUFFIX"
+            | "SRC-IP-SUFFIX"
+            | "IP-CIDR"
+            | "IP-CIDR6"
+            | "SRC-IP-CIDR"
+            | "SRC-IP-CIDR6"
+            | "GEOIP"
+            | "SRC-GEOIP"
+            | "GEOSITE"
+            | "DST-PORT"
+            | "SRC-PORT"
+            | "NETWORK"
+            | "IN-NAME"
+            | "IN-USER"
+            | "IN-USER-ID"
+            | "UID"
+            | "PROCESS-NAME"
+            | "PROCESS-PATH"
+            | "PROCESS-NAME-REGEX"
+            | "PROCESS-PATH-REGEX"
+            | "AND"
+            | "OR"
+            | "NOT"
+            | "RULE-SET"
+            | "LUA"
+    );
+    if !supported {
+        warnings.push(format!("rule skipped: unsupported type {kind}"));
+        return None;
+    }
+
+    if kind == "MATCH" {
+        let target = normalize_rule_target(rest.split(',').next()?.trim(), valid_targets, warnings)?;
+        return Some(format!("MATCH,{target}"));
+    }
+
+    let mut tail_opts = Vec::new();
+    let mut source = false;
+    let mut tail = rest.trim();
+    let supports_no_resolve = matches!(
+        kind.as_str(),
+        "IP-CIDR"
+            | "IP-CIDR6"
+            | "SRC-IP-CIDR"
+            | "SRC-IP-CIDR6"
+            | "IP-SUFFIX"
+            | "SRC-IP-SUFFIX"
+            | "GEOIP"
+            | "SRC-GEOIP"
+            | "RULE-SET"
+            | "AND"
+            | "OR"
+            | "NOT"
+    );
+    let supports_src = matches!(
+        kind.as_str(),
+        "IP-CIDR" | "IP-CIDR6" | "SRC-IP-CIDR" | "SRC-IP-CIDR6" | "GEOIP" | "SRC-GEOIP"
+    );
+    while let Some((head, last)) = tail.rsplit_once(',') {
+        let last_trimmed = last.trim();
+        let lower = last_trimmed.to_ascii_lowercase();
+        if lower == "no-resolve" {
+            if supports_no_resolve {
+                tail_opts.push(last_trimmed);
+            }
+            tail = head;
+        } else if lower == "src" {
+            source |= supports_src;
+            tail = head;
+        } else {
+            break;
+        }
+    }
+    let (payload, target_raw) = tail.rsplit_once(',')?;
+    let payload = payload.trim();
+    if payload.is_empty() {
+        return None;
+    }
+    if kind == "RULE-SET" {
+        let present = work_dir.is_some_and(|dir| dir.join(payload).is_file());
+        if !present {
+            warnings.push(format!("RULE-SET {payload:?} skipped: no local file"));
+            return None;
+        }
+    } else if kind == "LUA" {
+        let parts: Vec<&str> = payload.split(',').map(str::trim).collect();
+        let lua_rel = match parts.as_slice() {
+            [file] if !file.is_empty() => *file,
+            [file, "uid" | "process"] if !file.is_empty() => *file,
+            _ => {
+                warnings.push("malformed LUA rule skipped".to_owned());
+                return None;
+            }
+        };
+        let present = work_dir.is_some_and(|dir| {
+            let Ok(canonical_root) = dir.canonicalize() else {
+                return false;
+            };
+            let Ok(canonical_file) = canonical_root.join(lua_rel).canonicalize() else {
+                return false;
+            };
+            canonical_file.starts_with(&canonical_root) && canonical_file.is_file()
+        });
+        if !present {
+            warnings.push(format!("LUA rule skipped: no local script {lua_rel:?}"));
+            return None;
+        }
+    }
+    let target = normalize_rule_target(target_raw.trim(), valid_targets, warnings)?;
+    let kind = match kind.as_str() {
+        "IP-CIDR" | "IP-CIDR6" | "GEOIP" if source => format!("SRC-{kind}"),
+        "IP-CIDR" | "IP-CIDR6" | "GEOIP" => format!("DST-{kind}"),
+        "AND" | "OR" | "NOT" => return convert_logic(&kind, payload, target, &tail_opts),
+        _ => kind,
+    };
+    tail_opts.reverse();
+    if tail_opts.is_empty() {
+        Some(format!("{kind},{payload},{target}"))
+    } else {
+        Some(format!("{kind},{payload},{target},{}", tail_opts.join(",")))
+    }
+}
+
+/// Clash uses other names for some conditions inside a logical rule.
+fn convert_logic(kind: &str, payload: &str, target: &str, options: &[&str]) -> Option<String> {
+    let mut out = String::with_capacity(payload.len() + 16);
+    let mut rest = payload;
+    while let Some(start) = rest.find('(') {
+        let (head, tail) = rest.split_at(start + 1);
+        out.push_str(head);
+        let name = tail.split(',').next().unwrap_or_default().trim();
+        if matches!(name.to_ascii_uppercase().as_str(), "IP-CIDR" | "IP-CIDR6" | "GEOIP") {
+            let end = tail.find(')').unwrap_or(tail.len());
+            let condition = tail[..end].trim();
+            let without_src = condition.split(',').filter(|part| !part.trim().eq_ignore_ascii_case("src"));
+            let without_src: Vec<_> = without_src.collect();
+            let source = without_src.len() != condition.split(',').count();
+            out.push_str(if source { "SRC-" } else { "DST-" });
+            out.push_str(&without_src.join(","));
+            rest = &tail[end..];
+        } else {
+            rest = tail;
+        }
+    }
+    out.push_str(rest);
+    out.insert_str(0, &format!("{kind},"));
+    out.push(',');
+    out.push_str(target);
+    for option in options.iter().rev() {
+        out.push(',');
+        out.push_str(option);
+    }
+    Some(out)
+}
+
+fn normalize_rule_target<'a>(
+    raw: &'a str,
+    valid_targets: &'a HashSet<String>,
+    warnings: &Warnings,
+) -> Option<&'a str> {
+    if valid_targets.contains(raw) {
+        return Some(raw);
+    }
+    match raw.to_ascii_uppercase().as_str() {
+        "REJECT-DROP" => Some("REJECT"),
+        "COMPATIBLE" => Some("DIRECT"),
+        "PASS" => {
+            None
+        }
+        _ => {
+            warnings.push(format!("rule skipped: target {raw:?} does not exist"));
+            None
+        }
+    }
+}
+
+fn convert_dns(clash: &Map<String, Value>, opts: &Options) -> Result<Map<String, Value>> {
+    let clash_dns = clash.get("dns").and_then(Value::as_object);
+    let mut dns = Map::new();
+
+    let enable = clash_dns
+        .and_then(|d| yaml_bool(d.get("enable")))
+        .unwrap_or(opts.defaults);
+    if opts.vpn && !opts.defaults && !enable {
+        bail!(
+            "VPN needs enabled DNS and nameservers; enable compatibility defaults or supply DNS"
+        );
+    }
+    let enable = if opts.vpn && opts.defaults {
+        true
+    } else {
+        enable
+    };
+    dns.insert("enable".to_owned(), json!(enable));
+    dns.insert("mode".to_owned(), json!("fake-ip"));
+
+    let ipv6 = if !opts.ipv6 {
+        false
+    } else {
+        clash_dns
+            .and_then(|d| yaml_bool(d.get("ipv6")))
+            .or_else(|| yaml_bool(clash.get("ipv6")))
+            .unwrap_or(true)
+    };
+    dns.insert("enable-ipv6".to_owned(), json!(ipv6));
+    dns.insert("enable-dns-hijack".to_owned(), json!(opts.dns_hijack));
+
+    if let Some(raw_listen) = clash_dns.and_then(|d| d.get("listen")).and_then(Value::as_str) {
+        let trimmed = raw_listen.trim();
+        let parsed = if let Some(port) = trimmed.strip_prefix(':') {
+            format!("127.0.0.1:{port}").parse::<SocketAddr>().ok()
+        } else {
+            trimmed.parse::<SocketAddr>().ok()
+        };
+        if let Some(mut addr) = parsed {
+            if opts.vpn && addr.port() > 0 && addr.port() < 1024 {
+                addr.set_port(1053);
+            }
+            if addr.port() != 0 {
+                dns.insert("listen".to_owned(), json!(addr.to_string()));
+            }
+        }
+    }
+    if !dns.contains_key("listen") {
+        dns.insert("listen".to_owned(), json!(DEFAULT_DNS_LISTEN));
+    }
+
+    let mut fake_ip = Map::new();
+    if let Some(range) = clash_dns
+        .and_then(|d| d.get("fake-ip-range"))
+        .and_then(Value::as_str)
+        && let Some(cidr) = normalize_ipv4_cidr(range)
+    {
+        fake_ip.insert("ipv4-range".to_owned(), json!([cidr]));
+    }
+    if !ipv6 {
+        fake_ip.insert("ipv6-range".to_owned(), json!([]));
+    }
+    if !fake_ip.is_empty() {
+        dns.insert("fake-ip".to_owned(), Value::Object(fake_ip));
+    }
+
+    if let Some(filter) = clash_dns
+        .and_then(|d| d.get("fake-ip-filter"))
+        .and_then(Value::as_array)
+    {
+        let items: Vec<Value> = filter
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(convert_fake_ip_filter_entry)
+            .filter(|entry| is_valid_fake_ip_filter_entry(entry))
+            .map(|entry| json!(entry))
+            .collect();
+        if !items.is_empty() {
+            dns.insert("fake-ip-filter".to_owned(), Value::Array(items));
+        }
+    }
+
+    let base_ns = convert_nameservers(
+        clash_dns.and_then(|d| d.get("default-nameserver")),
+        true,
+    );
+
+    let mut ns = convert_nameservers(
+        clash_dns.and_then(|d| d.get("direct-nameserver")),
+        false,
+    );
+    if ns.is_empty() {
+        ns = convert_nameservers(clash_dns.and_then(|d| d.get("nameserver")), false);
+    }
+    if ns.is_empty() && opts.defaults {
+        ns = vec![
+            json!("https://1.1.1.1/dns-query"),
+            json!("https://dns.google/dns-query"),
+        ];
+    }
+    if opts.vpn && ns.is_empty() {
+        bail!(
+            "VPN needs enabled DNS and ns; enable compatibility defaults or supply DNS"
+        );
+    }
+    if !ns.is_empty() {
+        dns.insert("ns".to_owned(), Value::Array(ns));
+    }
+    if !base_ns.is_empty() {
+        dns.insert("base-ns".to_owned(), Value::Array(base_ns));
+    } else if opts.defaults && convert_nameservers(dns.get("ns"), true).is_empty() {
+        // `base-ns` defaults to `ns`, which needs a server that is not a hostname.
+        dns.insert("base-ns".to_owned(), json!(["1.1.1.1", "8.8.8.8"]));
+    }
+
+    let mut proxy_ns = convert_nameservers(
+        clash_dns.and_then(|d| d.get("proxy-server-nameserver")),
+        false,
+    );
+    if proxy_ns.is_empty() {
+        proxy_ns = convert_nameservers(clash_dns.and_then(|d| d.get("proxy-ns")), false);
+    }
+    if !proxy_ns.is_empty() {
+        dns.insert("proxy-ns".to_owned(), Value::Array(proxy_ns));
+    }
+
+    if let Some(clash_hosts) = clash.get("hosts").and_then(Value::as_object) {
+        let mut entries = Map::new();
+        for (host, val) in clash_hosts {
+            let clean = host.trim().trim_end_matches('.');
+            if clean.is_empty()
+                || clean.contains('*')
+                || clean.contains('+')
+                || clean.parse::<IpAddr>().is_ok()
+            {
+                continue;
+            }
+            match val {
+                Value::String(s) => {
+                    if let Ok(ip) = s.trim().parse::<IpAddr>() {
+                        entries.insert(clean.to_owned(), json!(ip.to_string()));
+                    }
+                }
+                Value::Array(arr) => {
+                    let ips: Vec<Value> = arr
+                        .iter()
+                        .filter_map(|v| v.as_str()?.trim().parse::<IpAddr>().ok())
+                        .map(|ip| json!(ip.to_string()))
+                        .collect();
+                    if !ips.is_empty() {
+                        entries.insert(clean.to_owned(), Value::Array(ips));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !entries.is_empty() {
+            dns.insert(
+                "hosts".to_owned(),
+                json!({ "enable": true, "enable-config": true, "entries": entries }),
+            );
+        }
+    }
+
+    Ok(dns)
+}
+
+fn normalize_ipv4_cidr(raw: &str) -> Option<String> {
+    let (ip_str, prefix_str) = raw.trim().split_once('/')?;
+    let ip: Ipv4Addr = ip_str.parse().ok()?;
+    let prefix: u32 = prefix_str.parse().ok()?;
+    if prefix > 30 {
+        return None;
+    }
+    let mask = if prefix == 0 {
+        0u32
+    } else {
+        !0u32 << (32 - prefix)
+    };
+    let network = Ipv4Addr::from(u32::from(ip) & mask);
+    Some(format!("{network}/{prefix}"))
+}
+
+/// The DNS servers that the core supports. With `ip_only`, those that are not hostnames.
+pub fn convert_nameservers(value: Option<&Value>, ip_only: bool) -> Vec<Value> {
+    let Some(items) = value.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(raw) = item.as_str() else {
+            continue;
+        };
+        let stripped = raw.split('#').next().unwrap_or(raw).trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        let normalized = if stripped.eq_ignore_ascii_case("dhcp://system") {
+            "system"
+        } else {
+            stripped
+        };
+        if normalized.eq_ignore_ascii_case("system") || normalized.eq_ignore_ascii_case("local") {
+            out.push(json!("system"));
+            continue;
+        }
+        if !normalized.contains("://") {
+            let valid = normalized.parse::<IpAddr>().is_ok()
+                || normalized
+                    .parse::<SocketAddr>()
+                    .is_ok_and(|a| a.port() != 0);
+            if valid {
+                out.push(json!(normalized));
+            }
+            continue;
+        }
+        if let Ok(url) = url::Url::parse(normalized)
+            && matches!(
+                url.scheme(),
+                "udp" | "tcp" | "tls" | "quic" | "https" | "http"
+            )
+            && url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && (!ip_only
+                || url
+                    .host_str()
+                    .is_some_and(|h| h.trim_matches(['[', ']']).parse::<IpAddr>().is_ok()))
+        {
+            out.push(json!(normalized));
+        }
+    }
+    out
+}
+
+fn convert_fake_ip_filter_entry(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let pattern = if trimmed.contains(',') {
+        let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+        if parts.len() != 3 || !parts[2].eq_ignore_ascii_case("real-ip") {
+            return None;
+        }
+        match parts[0].to_ascii_uppercase().as_str() {
+            "DOMAIN" | "DOMAIN-WILDCARD" => parts[1].to_owned(),
+            "DOMAIN-SUFFIX" => format!("+.{}", parts[1].trim_start_matches('.')),
+            _ => return None,
+        }
+    } else if let Some(rest) = trimmed.strip_prefix('.') {
+        format!("+.{rest}")
+    } else {
+        trimmed.to_owned()
+    };
+    Some(pattern)
+}
+
+fn convert_sniffer(value: Option<&Value>) -> Option<Map<String, Value>> {
+    let src = value.and_then(Value::as_object)?;
+    let mut dst = Map::new();
+    for (src_key, dst_key) in [
+        ("enable", "enable"),
+        ("parse-pure-ip", "enable-parse-pure-ip"),
+        ("force-dns-mapping", "enable-force-dns-mapping"),
+        ("override-destination", "enable-override-destination"),
+    ] {
+        if let Some(b) = yaml_bool(src.get(src_key)) {
+            dst.insert(dst_key.to_owned(), json!(b));
+        }
+    }
+    if let Some(timeout) = src.get("timeout").and_then(Value::as_u64) {
+        dst.insert("timeout".to_owned(), json!(timeout));
+    }
+    for key in [
+        "force-domain",
+        "skip-domain",
+        "skip-src-address",
+        "skip-dst-address",
+    ] {
+        if let Some(arr) = src.get(key).and_then(Value::as_array) {
+            let items: Vec<Value> = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| json!(s)))
+                .collect();
+            if !items.is_empty() {
+                dst.insert(key.to_owned(), Value::Array(items));
+            }
+        }
+    }
+    if let Some(protocols) = src.get("sniff").and_then(Value::as_object) {
+        let mut mapped = Map::new();
+        for (proto, cfg) in protocols {
+            let key = proto.to_ascii_lowercase();
+            if !matches!(key.as_str(), "http" | "tls" | "quic") {
+                continue;
+            }
+            let Some(cfg_obj) = cfg.as_object() else {
+                continue;
+            };
+            let mut proto_dst = Map::new();
+            if let Some(ports) = cfg_obj.get("ports").and_then(Value::as_array) {
+                let clean_ports: Vec<Value> = ports
+                    .iter()
+                    .filter(|p| p.is_u64() || p.is_string())
+                    .cloned()
+                    .collect();
+                if !clean_ports.is_empty() {
+                    proto_dst.insert("ports".to_owned(), Value::Array(clean_ports));
+                }
+            }
+            if let Some(ov) = yaml_bool(cfg_obj.get("override-destination")) {
+                proto_dst.insert("enable-override-destination".to_owned(), json!(ov));
+            }
+            mapped.insert(key, Value::Object(proto_dst));
+        }
+        if !mapped.is_empty() {
+            dst.insert("sniff".to_owned(), Value::Object(mapped));
+        }
+    }
+    Some(dst)
+}
+
+fn is_valid_clash_update_url(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str().filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    match url.scheme() {
+        "https" => true,
+        "http" => {
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        }
+        _ => false,
+    }
+}
+
+/// Mirrors the checks of `calibox_config::BindAddresses`.
+fn is_valid_bind_address(value: &Value) -> bool {
+    let items: Vec<&Value> = match value {
+        Value::Array(items) => items.iter().collect(),
+        other => vec![other],
+    };
+    let (mut v4, mut v6) = (0, 0);
+    for item in &items {
+        let Some(ip) = item.as_str().and_then(|s| s.trim().parse::<IpAddr>().ok()) else {
+            return false;
+        };
+        if ip.is_unspecified() || ip.is_multicast() {
+            return false;
+        }
+        match ip {
+            IpAddr::V4(_) => v4 += 1,
+            IpAddr::V6(ip) if ip.to_ipv4_mapped().is_none() => v6 += 1,
+            IpAddr::V6(_) => return false,
+        }
+    }
+    !items.is_empty() && v4 <= 1 && v6 <= 1
+}
+
+/// Mirrors `calibox_dns::is_valid_fake_ip_filter_entry`.
+fn is_valid_fake_ip_filter_entry(pattern: &str) -> bool {
+    let rule = pattern.strip_suffix('.').unwrap_or(pattern);
+    let name = rule.strip_prefix("+.").unwrap_or(rule);
+    name.len() <= 253
+        && name.parse::<IpAddr>().is_err()
+        && name.split('.').all(|label| {
+            label == "*"
+                || (1..=63).contains(&label.len())
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_clash_rule_names() {
+        let targets = HashSet::from(["DIRECT".to_owned()]);
+        for (clash, own) in [
+            ("GEOIP,CN,DIRECT", "DST-GEOIP,CN,DIRECT"),
+            ("IP-CIDR6,fd00::/8,DIRECT,no-resolve", "DST-IP-CIDR6,fd00::/8,DIRECT,no-resolve"),
+            ("IP-CIDR,10.0.0.0/8,DIRECT,src", "SRC-IP-CIDR,10.0.0.0/8,DIRECT"),
+            ("SRC-GEOIP,CN,DIRECT", "SRC-GEOIP,CN,DIRECT"),
+            (
+                "AND,((IP-CIDR,10.0.0.0/8,src),(NOT,((GEOIP,CN,no-resolve))),(NETWORK,TCP)),DIRECT",
+                "AND,((SRC-IP-CIDR,10.0.0.0/8),(NOT,((DST-GEOIP,CN,no-resolve))),(NETWORK,TCP)),DIRECT",
+            ),
+        ] {
+            assert_eq!(convert_one_rule(clash, &targets, None, &Warnings::default()).as_deref(), Some(own));
+        }
+    }
+}

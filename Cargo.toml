@@ -27,6 +27,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 calibox-group = { path = "crates/group" }
 calibox-dns = { path = "crates/dns" }
 calibox-config = { path = "crates/config" }
+calibox-convert = { path = "crates/convert" }
 calibox-webapi = { path = "crates/webapi" }
 calibox-tun = { path = "crates/tun" }
 calibox-inbound = { path = "crates/inbound" }
