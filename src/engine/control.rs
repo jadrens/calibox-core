@@ -482,12 +482,12 @@ impl Control for Engine {
         Ok(())
     }
     fn flush_fakeip(&self) -> Result<(), ControlError> {
-        self.dns
-            .pool
-            .as_ref()
-            .ok_or(ControlError::Unsupported)?
-            .flush()
-            .map_err(|_| ControlError::Internal)
+        let flushed = self.dns.flush_mapping();
+        match &self.dns.pool {
+            Some(pool) => pool.flush().map_err(|_| ControlError::Internal),
+            None if flushed => Ok(()),
+            None => Err(ControlError::Unsupported),
+        }
     }
     fn mitm_ca_pem(&self) -> Result<String, ControlError> {
         let mitm = self.mitm.as_ref().ok_or(ControlError::Unsupported)?;
@@ -953,7 +953,7 @@ pub(super) fn parse_config_patch(
                                 .ok_or(ControlError::Invalid)?
                                 .trim()
                                 .to_ascii_lowercase();
-                            if !matches!(m.as_str(), "fake-ip" | "normal") {
+                            if !matches!(m.as_str(), "fake-ip" | "redir-host") {
                                 return Err(ControlError::Invalid);
                             }
                             dns_patch.mode = Some(m);

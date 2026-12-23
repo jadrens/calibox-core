@@ -1,5 +1,6 @@
 ---
 title: TPROXY inbound
+sidebar_label: TPROXY
 sidebar_position: 14.05
 description: Transparent proxy listener for Linux and Android.
 tag: inbounds

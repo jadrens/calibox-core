@@ -1,5 +1,6 @@
 ---
 title: SOCKS5 入站
+sidebar_label: SOCKS5
 sidebar_position: 14.03
 description: SOCKS5 代理监听端．
 tag: inbounds

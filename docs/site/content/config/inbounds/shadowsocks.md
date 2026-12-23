@@ -1,5 +1,6 @@
 ---
 title: Shadowsocks 入站
+sidebar_label: Shadowsocks
 sidebar_position: 14.06
 description: Shadowsocks 与 SS2022 监听端．
 tag: inbounds

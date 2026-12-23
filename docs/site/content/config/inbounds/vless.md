@@ -1,5 +1,6 @@
 ---
 title: VLESS 入站
+sidebar_label: VLESS
 sidebar_position: 14.08
 description: VLESS 监听端，以及 DirTLS、REALITY 等传输．
 tag: inbounds

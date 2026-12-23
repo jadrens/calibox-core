@@ -1,5 +1,6 @@
 ---
 title: SOCKS5 inbound
+sidebar_label: SOCKS5
 sidebar_position: 14.03
 description: SOCKS5 proxy listener.
 tag: inbounds

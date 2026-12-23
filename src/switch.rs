@@ -371,6 +371,7 @@ impl AsyncWrite for CancelAwareStream {
 pub(crate) struct UdpReconnectCtx {
     pub(crate) dispatcher: Dispatcher,
     pub(crate) flow: Flow,
+    pub(crate) relookup: Option<crate::stats::Relookup>,
     pub(crate) original_v4: Option<bool>,
     pub(crate) preserve_dest: bool,
     pub(crate) has_account: bool,
@@ -408,6 +409,7 @@ impl UdpConnector {
                         .open_raw_udp_outbound(
                             &leaf,
                             &ctx.flow,
+                            ctx.relookup.as_ref(),
                             ctx.original_v4,
                             ctx.preserve_dest,
                             ctx.has_account,

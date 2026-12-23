@@ -1,5 +1,6 @@
 ---
 title: HTTP 出站
+sidebar_label: HTTP
 sidebar_position: 15.03
 description: 上游 HTTP CONNECT 代理．
 tag: outbounds

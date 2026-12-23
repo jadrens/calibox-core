@@ -1,6 +1,7 @@
 mod build;
 mod control;
 mod dispatch;
+mod dns_route;
 mod icmp;
 mod relay;
 #[cfg(test)]
@@ -112,11 +113,26 @@ impl AtomicRouting {
     }
 }
 
+impl PreSniff {
+    /// Whether the client got the address from the built-in DNS for a known domain.
+    pub(crate) fn is_mapped(&self) -> bool {
+        self.is_fake_ip || self.mapped_domain.is_some()
+    }
+
+    /// What the sniffer matches `force-domain` and `skip-domain` against.
+    pub(crate) fn known_host(&self) -> &str {
+        self.mapped_domain.as_deref().unwrap_or(&self.restored_host)
+    }
+}
+
 pub(crate) struct PreSniff {
     pub(crate) original: Option<std::net::SocketAddr>,
     pub(crate) restored_host: String,
     pub(crate) is_fake_ip: bool,
     pub(crate) unmapped_fake_ip: bool,
+    /// The domain the client got this real address for. Only rules use it; the
+    /// connection goes to the address.
+    pub(crate) mapped_domain: Option<String>,
 }
 
 #[derive(Clone)]
@@ -134,6 +150,8 @@ type IcmpTunnelPool = Arc<parking_lot::Mutex<HashMap<String, Vec<WarmIcmpTunnel>
 
 #[derive(Clone)]
 pub(crate) struct Dispatcher {
+    /// The resolver only has a weak reference to it.
+    _dns_route: Arc<dns_route::DnsRoute>,
     platform: Arc<dyn Platform>,
     dns: Resolver,
     router: Arc<Router>,
@@ -178,7 +196,8 @@ pub struct Engine {
     pub dns: Resolver,
     dns_enabled: bool,
     tun_dns_ips: HashSet<std::net::IpAddr>,
-    router: parking_lot::RwLock<Arc<Router>>,
+    router: Arc<parking_lot::RwLock<Arc<Router>>>,
+    dns_route: Arc<dns_route::DnsRoute>,
     inactive_route_rules: parking_lot::Mutex<Vec<calibox_route::InactiveRouteRule>>,
     route_rules: Vec<String>,
     route_perf: calibox_route::RoutePerf,
@@ -748,7 +767,10 @@ impl Engine {
             self.route_perf,
             &self.groups,
         )?;
+        let dns_router =
+            dns_route::DnsRoute::compile(&self.dns_route.rules, &self.data_dir, &self.groups)?;
         self.dns.reload_filters(&dns_rules(&self.data_dir))?;
+        *self.dns_route.own.write() = dns_router;
         if let Some(qos) = &self.qos {
             qos.set_sharing(router.has_qos_weight());
         }
@@ -814,6 +836,7 @@ impl Engine {
     }
     pub(crate) fn dispatcher(&self) -> Dispatcher {
         Dispatcher {
+            _dns_route: self.dns_route.clone(),
             platform: self.platform.clone(),
             dns: self.dns.clone(),
             router: self.router.read().clone(),
@@ -852,9 +875,9 @@ impl Engine {
             && let Some(plan) = self.sniffer.udp_plan(
                 flow.source,
                 pre.original.map(|s| s.ip()),
-                &pre.restored_host,
+                pre.known_host(),
                 flow.port,
-                pre.is_fake_ip,
+                pre.is_mapped(),
             )
         {
             return Ok(Some(Box::new(crate::sniff::SniffingUdp::new(

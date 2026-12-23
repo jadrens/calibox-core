@@ -62,8 +62,59 @@ mod happy_path_tests {
 
         std::fs::write(dir.path().join("geoip.dat"), geoip(10))?;
         engine.reload_router()?;
-        engine.dns.flush_dns();
         assert_eq!(engine.dns.direct_addresses("localhost", 80).await?.len(), 1);
+        // Cached answers are checked again after an update.
+        std::fs::write(dir.path().join("geoip.dat"), geoip(127))?;
+        engine.reload_router()?;
+        assert!(engine.dns.direct_addresses("localhost", 80).await.is_err());
+
+        // A rule can end with a response code, but not with a route target.
+        let build = |rule: &str| {
+            let cfg = Config::parse(
+                &dir.path().join("config.yaml"),
+                &format!(
+                    "dns: {{enable: false, ns: [local], dns-filter: ['{rule}']}}\n\
+                     inbounds: [{{name: a, type: socks5, listen: '127.0.0.1:34568'}}]\nroute: ['MATCH,DIRECT']\n"
+                ),
+            )?;
+            Engine::build(&cfg, Arc::new(Native), true, None).map(drop)
+        };
+        for good in [
+            "IP-CIDR,0.0.0.0/8,REFUSED",
+            "IP-CIDR,0.0.0.0/8,no-resolve,SERVFAIL",
+            "AND,((DOMAIN,localhost),(GEOIP,CN)),NOTIMP",
+            "DOMAIN-KEYWORD,refused",
+        ] {
+            build(good)?;
+        }
+        for bad in ["IP-CIDR,0.0.0.0/8,DIRECT", "GEOIP,CN,NOERROR", "IP-CIDR,REFUSED"] {
+            assert!(build(bad).is_err(), "{bad}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dns_filter_blocks_a_domain_before_it_gets_a_fake_ip() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = Config::parse(
+            &dir.path().join("config.yaml"),
+            "dns: {ns: ['127.0.0.1:9'], hosts: {enable: true, entries: {hosts.ad.example: 192.0.2.1}}, \
+             dns-filter: ['IP-CIDR,0.0.0.0/0', 'NOT,((IP-CIDR,10.0.0.0/8))', \
+             'DOMAIN,refused.ad.example,REFUSED', 'DOMAIN-SUFFIX,ad.example']}\n\
+             inbounds: [{name: a, type: socks5, listen: '127.0.0.1:34568'}]\nroute: ['MATCH,DIRECT']\n",
+        )?;
+        let engine = Engine::build(&cfg, Arc::new(Native), false, None)?;
+        for (name, status, answered) in [
+            ("www.example", 0, true),
+            ("www.ad.example", 3, false),
+            ("refused.ad.example", 5, false),
+            ("hosts.ad.example", 0, true),
+        ] {
+            let answer = engine.dns.query(name, "A").await?;
+            assert_eq!(answer["Status"], status, "{name}: {answer}");
+            let records = answer["Answer"].as_array().map_or(0, Vec::len);
+            assert_eq!(records > 0, answered, "{name}: {answer}");
+        }
         Ok(())
     }
 
@@ -314,7 +365,7 @@ mod patch_tests {
         let (_, saved, _) = parse_config_patch(
             &json!({
                 "dns": {
-                    "mode": "normal",
+                    "mode": "redir-host",
                     "prefer": "ipv4",
                     "ipv6": false,
                     "dns-hijack": true,
@@ -327,7 +378,7 @@ mod patch_tests {
         )
         .unwrap();
         let dp = saved.dns_patch.unwrap();
-        assert_eq!(dp.mode.as_deref(), Some("normal"));
+        assert_eq!(dp.mode.as_deref(), Some("redir-host"));
         assert_eq!(dp.prefer, Some(calibox_dns::Preference::Ipv4));
         assert_eq!(dp.ipv6, Some(false));
         assert_eq!(dp.dns_hijack, Some(true));
@@ -360,7 +411,7 @@ mod patch_tests {
             json!({"tun": {"unknown": true}}),
             json!({"dns": true}),
             json!({"dns": {}}),
-            json!({"dns": {"mode": "redir-host"}}),
+            json!({"dns": {"mode": "normal"}}),
             json!({"dns": {"fake-ip": {"ipv4-range": ["not-a-cidr"]}}}),
             json!({"dns": {"cache": {}}}),
             json!({"dns": {"unknown": 1}}),
@@ -1698,6 +1749,440 @@ mod qos_tests {
         let mut session = engine.associate(flow("127.0.0.1", port)).await?.unwrap();
         session.send(b"ping".to_vec()).await?;
         assert_eq!(timeout(Duration::from_secs(5), session.recv()).await??, b"ping");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod dns_route_tests {
+    use super::*;
+    use crate::platform::Native;
+    use hickory_proto::{
+        op::{Message, MessageType},
+        rr::{RData, Record, RecordType, rdata::A},
+    };
+    use std::net::SocketAddr;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, UdpSocket},
+    };
+
+    const DIRECT: &str = "203.0.113.1";
+    const EXIT: &str = "203.0.113.2";
+
+    fn answer(query: &[u8], ip: &str) -> Vec<u8> {
+        let request = Message::from_vec(query).unwrap();
+        let question = request.queries()[0].clone();
+        let mut response = Message::new();
+        response
+            .set_id(request.id())
+            .set_message_type(MessageType::Response)
+            .add_query(question.clone());
+        if question.query_type() == RecordType::A {
+            let data = RData::A(A(ip.parse().unwrap()));
+            response.add_answer(Record::from_rdata(question.name().clone(), 60, data));
+        }
+        response.to_vec().unwrap()
+    }
+
+    /// A DNS server that answers `DIRECT`.
+    async fn dns_server() -> Result<SocketAddr> {
+        let socket = UdpSocket::bind("127.0.0.1:0").await?;
+        let addr = socket.local_addr()?;
+        tokio::spawn(async move {
+            let mut buf = [0; 4096];
+            while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
+                let _ = socket.send_to(&answer(&buf[..n], DIRECT), peer).await;
+            }
+        });
+        Ok(addr)
+    }
+
+    /// A SOCKS5 server without UDP. Every DNS server behind it answers `EXIT`.
+    async fn proxy_server() -> Result<u16> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _: std::io::Result<()> = async {
+                        let methods = stream.read_u16().await? as u8;
+                        stream.read_exact(&mut vec![0; methods.into()]).await?;
+                        stream.write_all(&[5, 0]).await?;
+                        // Only IPv4 destinations are used here.
+                        let mut request = [0; 10];
+                        stream.read_exact(&mut request).await?;
+                        let status = if request[1] == 1 { 0 } else { 7 };
+                        stream.write_all(&[5, status, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+                        if status != 0 {
+                            return Ok(());
+                        }
+                        loop {
+                            let mut query = vec![0; stream.read_u16().await?.into()];
+                            stream.read_exact(&mut query).await?;
+                            let response = answer(&query, EXIT);
+                            stream.write_u16(response.len() as u16).await?;
+                            stream.write_all(&response).await?;
+                        }
+                    }
+                    .await;
+                });
+            }
+        });
+        Ok(port)
+    }
+
+    struct Setup {
+        dir: tempfile::TempDir,
+        ns: SocketAddr,
+        proxy: u16,
+    }
+
+    impl Setup {
+        async fn new() -> Result<Self> {
+            Ok(Self {
+                dir: tempfile::tempdir()?,
+                ns: dns_server().await?,
+                proxy: proxy_server().await?,
+            })
+        }
+
+        fn build(&self, dns: &str, previous: Option<&Engine>) -> Result<Engine> {
+            let yaml = format!(
+                "config: {{data-dir: '{}'}}\n\
+                 inbounds: [{{name: local, type: socks5, listen: '127.0.0.1:1080'}}]\n\
+                 outbounds: [{{name: exit, type: socks5, server: 127.0.0.1, port: {}}}]\n\
+                 dns: {{enable-ipv6: false, ns: ['{}'], {dns}}}\n\
+                 route:\n\
+                 - DST-PORT,9999,REJECT\n\
+                 - DOMAIN-SUFFIX,direct.example,DIRECT\n\
+                 - DOMAIN-SUFFIX,ads.example,REJECT\n\
+                 - MATCH,exit\n",
+                self.dir.path().display(),
+                self.proxy,
+                self.ns,
+            );
+            let cfg = Config::parse(&self.dir.path().join("test.yaml"), &yaml)?;
+            Engine::build(&cfg, Arc::new(Native), false, previous)
+        }
+    }
+
+    /// The address a client gets, or the DNS status code.
+    async fn query(engine: &Engine, name: &str) -> String {
+        let answer = engine.dns.query(name, "A").await.unwrap();
+        match answer["Answer"][0]["data"].as_str() {
+            Some(ip) => ip.to_owned(),
+            None => answer["Status"].to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn queries_follow_the_route_in_both_modes() -> Result<()> {
+        let setup = Setup::new().await?;
+        for dns in ["mode: redir-host", "dns-route: follow-route, fake-ip-filter: ['+.example']"] {
+            let engine = setup.build(dns, None)?;
+            assert_eq!(query(&engine, "www.direct.example").await, DIRECT, "{dns}");
+            assert_eq!(query(&engine, "www.other.example").await, EXIT, "{dns}");
+            assert_eq!(query(&engine, "www.ads.example").await, "3", "{dns}");
+            for name in ["localhost", "app.LOCALHOST"] {
+                let route = engine.dns_route.route(name, calibox_dns::QueryOrigin::Client)?;
+                assert!(matches!(route, calibox_dns::QueryRoute::Direct), "{name}");
+            }
+            // A connection that already leaves through DIRECT.
+            let direct = engine.dns.direct_addresses("www.other.example", 80).await?;
+            assert_eq!(direct[0].ip().to_string(), DIRECT, "{dns}");
+
+            // Answers are not reused for another outbound.
+            for (mode, ip) in [(Mode::Global, EXIT), (Mode::Direct, DIRECT)] {
+                engine.routing.store(Routing {
+                    mode,
+                    ..engine.routing.load()
+                });
+                for name in ["www.direct.example", "www.other.example"] {
+                    assert_eq!(query(&engine, name).await, ip, "{dns} {mode:?} {name}");
+                }
+            }
+
+            // The nodes, the resolver and its route must not keep each other alive.
+            let route = Arc::downgrade(&engine.dns_route);
+            drop(engine);
+            assert!(route.upgrade().is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn own_rules_come_first_except_for_proxy_servers() -> Result<()> {
+        let setup = Setup::new().await?;
+        let engine = setup.build(
+            "mode: redir-host, dns-route: ['DOMAIN-SUFFIX,direct.example,exit', 'DOMAIN,a.other.example,DIRECT']",
+            None,
+        )?;
+        assert_eq!(query(&engine, "www.direct.example").await, EXIT);
+        assert_eq!(query(&engine, "a.other.example").await, DIRECT);
+        assert_eq!(query(&engine, "b.other.example").await, EXIT);
+        let host = "www.direct.example";
+        assert_eq!(engine.dns.direct_addresses(host, 80).await?[0].ip().to_string(), EXIT);
+        let server = engine.dns.proxy_server_addresses(host, 80).await?;
+        assert_eq!(server[0].ip().to_string(), DIRECT);
+        engine.reload_router()?;
+        engine.dns.flush_dns();
+        assert_eq!(query(&engine, host).await, EXIT);
+
+        for bad in [
+            "dns-route: ['GEOIP,CN,exit']",
+            "dns-route: ['DST-PORT,53,exit']",
+            "dns-route: ['MATCH,missing']",
+            "dns-route: ['DOMAIN,a.example']",
+            "dns-route: follow",
+            "mode: normal",
+        ] {
+            assert!(setup.build(bad, None).is_err(), "{bad}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn real_addresses_are_routed_by_domain_and_connected_to() -> Result<()> {
+        let setup = Setup::new().await?;
+        for mode in ["mode: redir-host", "fake-ip-filter: ['+.example']"] {
+            let dns =
+                format!("{mode}, hosts: {{enable: true, entries: {{nas.direct.example: 192.0.2.7}}}}");
+            let mut engine = setup.build(&dns, None)?;
+            assert_eq!(engine.dns.pool.is_none(), mode == "mode: redir-host");
+            assert_eq!(query(&engine, "www.direct.example").await, DIRECT);
+            assert_eq!(query(&engine, "nas.direct.example").await, "192.0.2.7");
+            // The address is still known after a reload.
+            engine = setup.build(&dns, Some(&engine))?;
+
+            let dispatch = async |engine: &Engine, ip: &str| {
+                let mut flow = Flow {
+                    user: None,
+                    inbound: "local".into(),
+                    source: "127.0.0.1:50000".parse().unwrap(),
+                    host: ip.into(),
+                    port: 443,
+                };
+                let dispatcher = engine.dispatcher();
+                let pre = dispatcher.prepare(&flow).await?;
+                let decision = dispatcher.dispatch(&mut flow, pre, "tcp", None).await?;
+                assert_eq!(flow.host, ip);
+                Result::<_>::Ok((decision.chains[0].clone(), decision.sniff_host))
+            };
+            let direct = |domain: &str| ("DIRECT".to_owned(), Some(domain.to_owned()));
+            assert_eq!(dispatch(&engine, DIRECT).await?, direct("www.direct.example"));
+            assert_eq!(dispatch(&engine, "192.0.2.7").await?, direct("nas.direct.example"));
+            assert_eq!(dispatch(&engine, "192.0.2.8").await?, ("exit".into(), None));
+
+            Control::flush_fakeip(&engine).unwrap();
+            assert_eq!(dispatch(&engine, DIRECT).await?, ("exit".into(), None));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn proxy_relookup_sends_the_domain_to_proxies() -> Result<()> {
+        let setup = Setup::new().await?;
+        let dispatch = async |engine: &Engine, ip: &str, sniffed: Option<&str>| {
+            let mut flow = Flow {
+                user: None,
+                inbound: "local".into(),
+                source: "127.0.0.1:50000".parse().unwrap(),
+                host: ip.into(),
+                port: 443,
+            };
+            let dispatcher = engine.dispatcher();
+            let pre = dispatcher.prepare(&flow).await?;
+            let sniffed = sniffed.map(|domain| calibox_sniffer::SniffResult {
+                domain: domain.into(),
+                protocol: calibox_sniffer::Protocol::Tls,
+                override_destination: false,
+            });
+            let decision = dispatcher.dispatch(&mut flow, pre, "tcp", sniffed).await?;
+            Result::<_>::Ok((decision.chains[0].clone(), flow.host))
+        };
+        let exit = |host: &str| ("exit".to_owned(), host.to_owned());
+        let hosts = "hosts: {enable: true, entries: {nas.other.example: 192.0.2.7}}";
+        for mode in ["mode: redir-host", "fake-ip-filter: ['+.other.example', '+.direct.example']"] {
+            let (name, other) = ("www.other.example", "www.unrelated.example");
+            let engine = setup.build(&format!("{mode}, {hosts}"), None)?;
+            assert_eq!(query(&engine, name).await, EXIT);
+            assert_eq!(dispatch(&engine, EXIT, None).await?, exit(EXIT), "{mode}");
+
+            let dns = format!("{mode}, {hosts}, proxy-relookup: true");
+            let mut engine = setup.build(&dns, None)?;
+            assert_eq!(dispatch(&engine, EXIT, None).await?, exit(EXIT), "{mode}");
+            assert_eq!(query(&engine, name).await, EXIT);
+            engine = setup.build(&dns, Some(&engine))?;
+            assert_eq!(dispatch(&engine, EXIT, None).await?, exit(name), "{mode}");
+            assert_eq!(dispatch(&engine, EXIT, Some(name)).await?, exit(name), "{mode}");
+            assert_eq!(dispatch(&engine, EXIT, Some(other)).await?, exit(EXIT), "{mode}");
+            // The proxy does not know the addresses in `hosts`.
+            assert_eq!(query(&engine, "nas.other.example").await, "192.0.2.7");
+            assert_eq!(dispatch(&engine, "192.0.2.7", None).await?, exit("192.0.2.7"), "{mode}");
+
+            Control::flush_fakeip(&engine).unwrap();
+            assert_eq!(dispatch(&engine, EXIT, None).await?, exit(EXIT), "{mode}");
+
+            // DIRECT connects to the address that the client chose.
+            engine.routing.store(Routing { mode: Mode::Direct, ..engine.routing.load() });
+            let ip = query(&engine, name).await;
+            let direct = ("DIRECT".to_owned(), ip.clone());
+            assert_eq!(dispatch(&engine, &ip, None).await?, direct, "{mode}");
+        }
+
+        // A flush clears the Fake-IPs as well.
+        let engine = setup.build("fake-ip-filter: ['+.direct.example'], proxy-relookup: true", None)?;
+        let fake = query(&engine, "www.other.example").await;
+        assert_eq!(dispatch(&engine, &fake, None).await?, exit("www.other.example"));
+        Control::flush_fakeip(&engine).unwrap();
+        assert!(dispatch(&engine, &fake, None).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_shared_address_keeps_the_domain_it_was_routed_by() -> Result<()> {
+        let setup = Setup::new().await?;
+        let engine = setup.build("mode: redir-host, proxy-relookup: true", None)?;
+        let (routed, later) = ("a.other.example", "b.other.example");
+        assert_eq!(query(&engine, routed).await, EXIT);
+        let mut flow = Flow {
+            user: None,
+            inbound: "local".into(),
+            source: "127.0.0.1:50000".parse()?,
+            host: EXIT.into(),
+            port: 443,
+        };
+        let dispatcher = engine.dispatcher();
+        let pre = dispatcher.prepare(&flow).await?;
+        assert_eq!(query(&engine, later).await, EXIT);
+        let decision = dispatcher.dispatch(&mut flow, pre, "tcp", None).await?;
+        assert_eq!(decision.sniff_host.as_deref(), Some(routed));
+        assert_eq!(flow.host, routed);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retired_engines_do_not_answer() -> Result<()> {
+        let setup = Setup::new().await?;
+        let engine = setup.build("mode: redir-host", None)?;
+        let dns = engine.dns.clone();
+        assert!(dns.query("www.direct.example", "A").await.is_ok());
+        drop(engine);
+        assert!(dns.query("www.direct.example", "A").await.is_err());
+        Ok(())
+    }
+
+    /// A SOCKS5 server that reports the destination host of each UDP datagram.
+    async fn udp_proxy(seen: tokio::sync::mpsc::UnboundedSender<String>) -> Result<u16> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let udp = UdpSocket::bind("127.0.0.1:0").await?;
+        let udp_port = udp.local_addr()?.port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let methods = stream.read_u16().await? as u8;
+                    stream.read_exact(&mut vec![0; methods.into()]).await?;
+                    stream.write_all(&[5, 0]).await?;
+                    stream.read_exact(&mut [0; 10]).await?;
+                    stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1]).await?;
+                    stream.write_u16(udp_port).await?;
+                    // The association lasts as long as this connection.
+                    let _ = stream.read_u8().await;
+                    std::io::Result::Ok(())
+                });
+            }
+        });
+        tokio::spawn(async move {
+            let mut buf = [0; 2048];
+            while let Ok((n, _)) = udp.recv_from(&mut buf).await {
+                let host = match &buf[3..n] {
+                    [1, ip @ ..] => format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]),
+                    [3, len, name @ ..] => {
+                        String::from_utf8_lossy(&name[..usize::from(*len)]).into_owned()
+                    }
+                    _ => "?".into(),
+                };
+                let _ = seen.send(host);
+            }
+        });
+        Ok(port)
+    }
+
+    #[tokio::test]
+    async fn a_live_udp_switch_picks_the_destination_for_the_new_outbound() -> Result<()> {
+        let (seen, mut at_proxy) = tokio::sync::mpsc::unbounded_channel();
+        let proxy = udp_proxy(seen).await?;
+        let target = UdpSocket::bind("127.0.0.1:0").await?;
+
+        // The domain moves to another address after the app has looked it up.
+        let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ns = UdpSocket::bind("127.0.0.1:0").await?;
+        let ns_addr = ns.local_addr()?;
+        let has_moved = moved.clone();
+        tokio::spawn(async move {
+            let mut buf = [0; 4096];
+            while let Ok((n, peer)) = ns.recv_from(&mut buf).await {
+                let moved = has_moved.load(std::sync::atomic::Ordering::SeqCst);
+                let ip = if moved { "127.0.0.2" } else { "127.0.0.1" };
+                let _ = ns.send_to(&answer(&buf[..n], ip), peer).await;
+            }
+        });
+
+        let dir = tempfile::tempdir()?;
+        let yaml = format!(
+            "config: {{data-dir: '{}'}}\n\
+             inbounds: [{{name: local, type: socks5, listen: '127.0.0.1:1080'}}]\n\
+             outbounds: [{{name: exit, type: socks5, server: 127.0.0.1, port: {proxy}}}]\n\
+             groups: [{{name: pick, type: select, switch-behavior: trans-conn, proxies: [exit, DIRECT]}}]\n\
+             dns: {{mode: redir-host, proxy-relookup: true, enable-ipv6: false, ns: ['{ns_addr}'], \
+             dns-route: ['MATCH,DIRECT']}}\n\
+             route: ['MATCH,pick']\n",
+            dir.path().display(),
+        );
+        let cfg = Config::parse(&dir.path().join("test.yaml"), &yaml)?;
+        let engine = Arc::new(Engine::build(&cfg, Arc::new(Native), false, None)?);
+        assert_eq!(query(&engine, "www.example").await, "127.0.0.1");
+        moved.store(true, std::sync::atomic::Ordering::SeqCst);
+        engine.dns.flush_dns();
+
+        let flow = Flow {
+            user: None,
+            inbound: "local".into(),
+            source: "127.0.0.1:50000".parse()?,
+            host: "127.0.0.1".into(),
+            port: target.local_addr()?.port(),
+        };
+        let mut udp = Handler::associate(&*engine, flow).await?.unwrap();
+        udp.send(b"one".to_vec()).await?;
+        let wait = Duration::from_secs(3);
+        assert_eq!(timeout(wait, at_proxy.recv()).await?.unwrap(), "www.example");
+
+        Control::select(&*engine, "pick", "DIRECT").unwrap();
+        let mut buf = [0; 64];
+        timeout(wait, async {
+            loop {
+                udp.send(b"two".to_vec()).await?;
+                if timeout(Duration::from_millis(20), target.recv_from(&mut buf)).await.is_ok() {
+                    return Result::<_>::Ok(());
+                }
+            }
+        })
+        .await??;
+
+        while at_proxy.try_recv().is_ok() {}
+        Control::select(&*engine, "pick", "exit").unwrap();
+        let host = timeout(wait, async {
+            loop {
+                udp.send(b"three".to_vec()).await?;
+                if let Ok(host) = timeout(Duration::from_millis(20), at_proxy.recv()).await {
+                    return Result::<_>::Ok(host.unwrap());
+                }
+            }
+        })
+        .await??;
+        assert_eq!(host, "www.example");
         Ok(())
     }
 }

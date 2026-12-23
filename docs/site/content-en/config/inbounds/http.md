@@ -1,5 +1,6 @@
 ---
 title: HTTP inbound
+sidebar_label: HTTP
 sidebar_position: 14.01
 description: HTTP proxy listener.
 tag: inbounds

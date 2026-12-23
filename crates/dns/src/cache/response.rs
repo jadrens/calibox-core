@@ -392,6 +392,8 @@ impl AnswerCache {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct MessageCacheKey {
+    /// The outbound that carried the query. Servers can answer differently through another one.
+    node: Option<std::sync::Arc<str>>,
     name: String,
     query_type: RecordType,
     query_class: DNSClass,
@@ -555,13 +557,14 @@ impl MessageCache {
     pub(crate) async fn lookup_or_exchange<F, Fut>(
         &self,
         request: &Message,
+        node: Option<&std::sync::Arc<str>>,
         exchange: F,
     ) -> Result<Message>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Message>>,
     {
-        let Some(key) = message_cache_key(request) else {
+        let Some(key) = message_cache_key(request, node) else {
             return exchange().await;
         };
 
@@ -701,7 +704,10 @@ impl MessageCache {
     }
 }
 
-fn message_cache_key(request: &Message) -> Option<MessageCacheKey> {
+fn message_cache_key(
+    request: &Message,
+    node: Option<&std::sync::Arc<str>>,
+) -> Option<MessageCacheKey> {
     if request.message_type() != MessageType::Query
         || request.op_code() != OpCode::Query
         || request.queries().len() != 1
@@ -711,6 +717,7 @@ fn message_cache_key(request: &Message) -> Option<MessageCacheKey> {
     let query = &request.queries()[0];
     let name = normalize_cache_key(&query.name().to_ascii())?;
     Some(MessageCacheKey {
+        node: node.cloned(),
         name,
         query_type: query.query_type(),
         query_class: query.query_class(),

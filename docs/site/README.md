@@ -2,6 +2,10 @@
 
 Static-export **Next.js 16 + React 19 + Bun + MUI v9 + Tailwind CSS v4** documentation site for `calibox-core`.
 
+## Sub-pages
+
+A page at `config/<section>/<page>.md` (in both `content/` and `content-en/`) appears in the sidebar under `<section>`, ordered by `sidebar_position`. Set `sidebar_label` in its front matter when the title is too long for the sidebar. Its icon comes from `PAGE_ICONS` in `src/components/DocsSidebar.tsx`.
+
 ## Commands
 
 ```sh

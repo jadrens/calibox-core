@@ -110,6 +110,22 @@ pub struct Decision {
     pub uid: Option<u32>,
     pub sniff_host: Option<String>,
     pub user_name: Option<Arc<str>>,
+    pub relookup: Option<Relookup>,
+}
+
+/// With `proxy-relookup`, the destination depends on the outbound.
+#[derive(Clone, Debug)]
+pub struct Relookup {
+    /// `DIRECT` connects to the address that the client chose.
+    pub ip: String,
+    /// Proxies get the domain.
+    pub domain: String,
+}
+
+impl Relookup {
+    pub fn host(&self, direct: bool) -> &str {
+        if direct { &self.ip } else { &self.domain }
+    }
 }
 
 #[derive(Clone, Default)]
