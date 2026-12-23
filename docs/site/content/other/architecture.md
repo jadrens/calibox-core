@@ -22,7 +22,7 @@ Client / Kernel
        5. Group resolve (select / dialer)
        6. MITM (matched hosts only)
        ▼
-     DIRECT (SO_MARK=2026) | REJECT | Proxy Outbounds (ss/ss2022/hy2/vless)
+     DIRECT (SO_MARK=2026) | REJECT | Proxy Outbounds (ss/ss2022/hy2/vless/wireguard)
 ```
 
 ## Crate 分层
@@ -30,7 +30,7 @@ Client / Kernel
 | 层级 | Crates | 说明 |
 | --- | --- | --- |
 | L0 契约与独立内核 | `calibox-transport` (`crates/core`), `calibox-reality`, `calibox-group`, `calibox-sniffer`, `calibox-route`, `calibox-qos`, `calibox-mitm`, `calibox-webapi` | 共享 ABI、REALITY、策略组、嗅探、规则/LuaJIT、MITM、控制器 |
-| L1 平台与基础传输 | `calibox-linux`, `calibox-tun`, `calibox-proxy`, `calibox-dns`, `calibox-hy2`, `calibox-adtp` | Linux 能力、TUN/Netlink、本地代理、DNS、HY2、ADTP |
+| L1 平台与基础传输 | `calibox-linux`, `calibox-tun`, `calibox-proxy`, `calibox-dns`, `calibox-hy2`, `calibox-adtp`, `calibox-wireguard` | Linux 能力、TUN/Netlink、本地代理、DNS、HY2、ADTP、WireGuard |
 | L2 配置与复合协议 | `calibox-config`, `calibox-dirtls`, `calibox-ss` | 15 块 YAML 模型、VLESS/DirTLS/XHTTP、SS/SS2022 |
 | L3 协议装配 | `calibox-inbound`, `calibox-outbound` | 入站监听工厂（含 `tproxy`）、出站构造与拨号链注入 |
 | L4 根运行时 | `calibox-core` (`src/`) | 引擎、热重载、拨号调度、计量、SQLite 状态、CLI、Android C ABI |

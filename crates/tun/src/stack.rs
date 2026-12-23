@@ -52,7 +52,8 @@ const DEFAULT_RELAY_BUFFER_SIZE: usize = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Each operation transfers exactly one raw IP packet, without a TUN PI header.
-pub(crate) trait PacketDevice {
+#[allow(async_fn_in_trait)]
+pub trait PacketDevice {
     async fn read_packet(&self, buf: &mut [u8]) -> io::Result<usize>;
     async fn write_packet(&self, packet: &[u8]) -> io::Result<usize>;
 }
@@ -484,8 +485,9 @@ impl Drop for TcpConnGuard {
     }
 }
 
-#[cfg(any(test, target_os = "macos", target_os = "windows"))]
-pub(crate) async fn run(
+/// Runs the stack on any source of IP packets. Only the `smoltcp` stack works without a real
+/// interface. Reads must be cancellation safe.
+pub async fn run(
     device: impl PacketDevice,
     config: Config,
     inbound: String,

@@ -445,6 +445,19 @@ inbounds:                                       # Inbound listener list (at leas
   #     disable-gso: false                      # Disable UDP GSO batched send offload (default false)
   #     disable-chrome-parrot: true             # Chrome QUIC fingerprint mimicry switch (client-side only; server must keep true or omit)
 
+  # - name: local-wg                            # [optional] WireGuard inbound (runs in user space, no network interface)
+  #   type: wireguard                           # Inbound type: wireguard
+  #   listen: '0.0.0.0:51820'                   # Listen address (UDP)
+  #   private-key: '<server private key>'       # Server private key (wg genkey)
+  #   mtu: 1420                                 # Tunnel MTU (1280..=9000, default 1420)
+  #   forward-icmp: blackhole                   # Ping handling: blackhole (default) | local | proxy | direct | <interface>
+  #   enable-endpoint-independent-nat: false    # Whether to use Fullcone NAT (default false)
+  #   peers:                                    # Clients (at least one)
+  #     - public-key: '<client public key>'     # Client public key
+  #       allowed-ips: [10.0.0.2/32]            # Tunnel addresses of the client; other sources are dropped
+  #       preshared-key: '<Base64 key>'         # [optional] Preshared key (wg genpsk)
+  #       persistent-keepalive: 0               # Keepalive interval (seconds, default 0, off)
+
   # - name: local-vless                         # [optional] VLESS inbound (DirTLS REALITY, standard REALITY, TLS, WS, WSS, TCP, ADTP)
   #   type: vless                               # Inbound type: vless
   #   listen: '127.0.0.1:17894'                 # Listen address and port (UDP for adtp-udp, Fake-TCP for adtp-ftcp-mimic / adtp-ftcp-tun, TCP otherwise) [port < 1024 needs root / CAP_NET_BIND_SERVICE]
@@ -813,6 +826,20 @@ outbounds:                                      # Outbound node list (DIRECT and
   #     disable-path-mtu-discovery: false       # Disable PMTU discovery (default false)
   #     disable-gso: false                      # Disable UDP GSO (default false)
   #     disable-chrome-parrot: false            # Disable Chrome QUIC handshake parameter emulation (client default false, i.e. emulation on)
+
+  # - name: upstream-wg                         # [optional] WireGuard outbound (runs in user space, no network interface)
+  #   type: wireguard                           # Outbound type: wireguard
+  #   server: wg.example.org                    # Upstream server domain or IP
+  #   port: 51820                               # Upstream server port
+  #   private-key: '<client private key>'       # Client private key (wg genkey)
+  #   public-key: '<server public key>'         # Server public key
+  #   preshared-key: '<Base64 key>'             # [optional] Preshared key (wg genpsk)
+  #   addresses: [10.0.0.2/32]                  # Tunnel addresses (at most one IPv4 and one IPv6)
+  #   dns: ['tls://1.1.1.1']                    # DNS to ask through the tunnel, written like dns.ns (optional, defaults to resolving with dns.proxy-ns)
+  #   mtu: 1420                                 # Tunnel MTU (1280..=9000, default 1420)
+  #   persistent-keepalive: 0                   # Keepalive interval (seconds, default 0, off)
+  #   reserved: [0, 0, 0]                       # Reserved bytes of each message (default all 0, only if the provider asks for it)
+  #   enable-udp: true                          # Whether to enable UDP (default true)
 
   # - name: upstream-vless                      # [optional] VLESS outbound
   #   type: vless                               # Outbound type: vless

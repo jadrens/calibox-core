@@ -17,10 +17,11 @@ impl Dialers {
             .values()
             .filter(|n| n.dialer_proxy.as_deref() == Some(group_name))
         {
-            if node.kind == "hy2" && is_proxy {
+            if node.runs_over_udp() && is_proxy {
                 ensure!(
                     self.nodes[member].udp_enabled(),
-                    "HY2 requires UDP from dialer {member}"
+                    "{} requires UDP from dialer {member}",
+                    node.name
                 );
             }
             if has_dialer && node.kind == "hy2" && node.option("ports").is_some() {
@@ -147,12 +148,12 @@ impl Dialers {
                         "ADTP outbound {current} cannot use dialer-proxy"
                     );
                 }
-                if node.kind == "hy2"
+                if node.runs_over_udp()
                     && let Some(via_name) = via
                 {
                     ensure!(
                         self.nodes[via_name].udp_enabled(),
-                        "HY2 requires UDP from dialer {via_name}"
+                        "{current} requires UDP from dialer {via_name}"
                     );
                 }
                 let dialer = parent
@@ -215,7 +216,7 @@ impl Dialers {
         }
         let is_proxy = self.nodes.contains_key(candidate);
         let has_dialer = is_proxy || self.direct_handlers.contains_key(candidate);
-        if node.kind == "hy2" && is_proxy && !self.nodes[candidate].udp_enabled() {
+        if node.runs_over_udp() && is_proxy && !self.nodes[candidate].udp_enabled() {
             return false;
         }
         if has_dialer && node.kind == "hy2" && node.option("ports").is_some() {

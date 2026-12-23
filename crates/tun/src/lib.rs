@@ -31,6 +31,7 @@ mod windows;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use inherited::{prepare_fd, serve_fd};
+pub use stack::{PacketDevice, run as run_device};
 
 /// Reusable Linux TUN handle cache allowing zero-teardown link preservation across hot reloads.
 #[derive(Default)]
