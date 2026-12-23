@@ -241,7 +241,7 @@ pub(crate) struct DnsRuntimePatch {
     pub(crate) prefer: Option<calibox_dns::Preference>,
     pub(crate) dns_hijack: Option<bool>,
     pub(crate) ns: Option<Vec<String>>,
-    pub(crate) core_ns: Option<Vec<String>>,
+    pub(crate) base_ns: Option<Vec<String>>,
     pub(crate) proxy_ns: Option<Vec<String>>,
     pub(crate) update_ns: Option<Vec<String>>,
     pub(crate) cache_algorithm: Option<calibox_dns::Algorithm>,
@@ -274,8 +274,8 @@ impl DnsRuntimePatch {
         if let Some(v) = &newer.ns {
             self.ns = Some(v.clone());
         }
-        if let Some(v) = &newer.core_ns {
-            self.core_ns = Some(v.clone());
+        if let Some(v) = &newer.base_ns {
+            self.base_ns = Some(v.clone());
         }
         if let Some(v) = &newer.proxy_ns {
             self.proxy_ns = Some(v.clone());
@@ -319,8 +319,8 @@ impl DnsRuntimePatch {
         if let Some(v) = &self.ns {
             dns.ns = v.clone();
         }
-        if let Some(v) = &self.core_ns {
-            dns.core_ns = v.clone();
+        if let Some(v) = &self.base_ns {
+            dns.base_ns = v.clone();
         }
         if let Some(v) = &self.proxy_ns {
             dns.proxy_ns = v.clone();
@@ -357,7 +357,7 @@ impl DnsRuntimePatch {
             "prefer" => self.prefer.take().is_some(),
             "dns-hijack" | "enable-dns-hijack" => self.dns_hijack.take().is_some(),
             "ns" => self.ns.take().is_some(),
-            "core-ns" => self.core_ns.take().is_some(),
+            "base-ns" => self.base_ns.take().is_some(),
             "proxy-ns" => self.proxy_ns.take().is_some(),
             "update-ns" => self.update_ns.take().is_some(),
             "cache.algorithm" => self.cache_algorithm.take().is_some(),
@@ -426,9 +426,9 @@ impl DnsRuntimePatch {
                 updated_at,
             ));
         }
-        if let Some(v) = &self.core_ns {
+        if let Some(v) = &self.base_ns {
             out.push(RuntimeOverrideEntry::new(
-                "dns.core-ns",
+                "dns.base-ns",
                 "dns",
                 serde_json::json!(v),
                 updated_at,

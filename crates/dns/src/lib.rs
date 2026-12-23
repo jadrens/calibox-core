@@ -58,7 +58,7 @@ pub struct Config {
     pub fake_ip: FakeIp,
     pub fake_ip_filter: Vec<String>,
     pub ns: Vec<String>,
-    pub core_ns: Vec<String>,
+    pub base_ns: Vec<String>,
     pub proxy_ns: Vec<String>,
     pub update_ns: Vec<String>,
     pub interface_name: Option<String>,
@@ -79,7 +79,7 @@ impl Default for Config {
             fake_ip: FakeIp::default(),
             fake_ip_filter: Vec::new(),
             ns: Vec::new(),
-            core_ns: Vec::new(),
+            base_ns: Vec::new(),
             proxy_ns: Vec::new(),
             update_ns: Vec::new(),
             interface_name: None,
@@ -107,7 +107,7 @@ impl Config {
         for entry in &mut self.ns {
             *entry = upstream::resolve_ca_in_spec(entry, base);
         }
-        for entry in &mut self.core_ns {
+        for entry in &mut self.base_ns {
             *entry = upstream::resolve_ca_in_spec(entry, base);
         }
         for entry in &mut self.proxy_ns {

@@ -514,7 +514,7 @@ export const data = {
   dns_server_enable: 'DNS Server',
   dns_hijack: 'DNS Hijack',
   dns_nameservers: 'Nameservers (ns)',
-  dns_core_ns: 'Bootstrap / Core NS',
+  dns_base_ns: 'Bootstrap / Base NS',
   dns_proxy_ns: 'Proxy NS',
   dns_fakeip_v4: 'Fake-IP IPv4 Range',
   dns_fakeip_v6: 'Fake-IP IPv6 Range',

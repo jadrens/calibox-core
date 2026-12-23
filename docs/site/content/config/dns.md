@@ -15,7 +15,7 @@ dns:
   enable-dns-hijack: false
   interface-name: eth0
   fake-ip-filter: ['localhost', '*.office.example.org', '+.home.arpa']
-  core-ns: ['198.51.100.53']
+  base-ns: ['198.51.100.53']
   ns: ['https://dns.example.org/dns-query', 'tls://dot.example.org:853']
   proxy-ns: ['quic://doq.example.org:853']
   update-ns: ['https://dns.example.org/dns-query']
@@ -67,27 +67,27 @@ DNS 工作模式．固定为 `fake-ip`．
 
 **`interface-name`**: `string`
 
-上游 DNS 套接字绑定的网卡名，长度为 `1–15` 字节．可选．对全部上游生效，包括 `core-ns`．
+上游 DNS 套接字绑定的网卡名，长度为 `1–15` 字节．可选．对全部上游生效，包括 `base-ns`．
 
 **`fake-ip-filter`**: `字符串列表`
 
 不分配 Fake-IP 的域名列表，命中时返回真实 IP．默认为 `[]`．支持精确域名、匹配单层子域的 `*.` 和匹配后缀的 `+.`，不能填写 IP．
 
-**`core-ns`**: `字符串列表`
+**`base-ns`**: `字符串列表`
 
-引导 DNS，用于解析其他上游的域名．默认为 `[]`．只能填写 `IP[:port]` 或 `system`．解析结果缓存 `300s`．
+引导 DNS，用于解析其他上游的域名．默认取 `ns` 中的 IP 地址、`local` 和 `system` 条目，没有时使用系统解析器．不能填写域名，可以填写如 `223.5.5.5`、`tls://1.1.1.1` 或 `local`．解析结果缓存 `300s`．
 
 **`ns`**: `字符串列表`
 
-供 `DIRECT` 与 `fake-ip-filter` 使用的上游．默认为 `[]`，此时使用系统解析器．
+供 `DIRECT` 与 `fake-ip-filter` 使用的上游．默认为 `[]`，此时使用系统解析器．`local` 也表示系统解析器，用于 A 和 AAAA 查询，与 `system` 相同．
 
 **`proxy-ns`**: `字符串列表`
 
-直接拨号时，解析 HY2、VLESS 和 ADTP 节点 `server` 域名所用的上游．默认为 `[]`．该字段不受 `dns.enable` 影响．
+直接拨号时，解析 HY2、VLESS 和 ADTP 节点 `server` 域名所用的上游．默认为 `ns`．该字段不受 `dns.enable` 影响．
 
 **`update-ns`**: `字符串列表`
 
-供 `config.updates` 使用的上游．默认为 `[]`，此时依次尝试 `ns`、`core-ns` 和系统解析器．
+供 `config.updates` 使用的上游．默认为 `ns`．
 
 **`fake-ip`**: [`object`](#dns-fake-ip)
 
