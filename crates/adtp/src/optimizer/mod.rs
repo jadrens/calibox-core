@@ -341,6 +341,12 @@ impl UtilityOptimizer {
     }
 
     #[inline]
+    fn long_feedback_path(&self) -> bool {
+        // Three observation windows normally decide a startup plateau.
+        !self.is_legacy() && self.d0_us > 3.0 * OBS_WINDOW_MAX_US
+    }
+
+    #[inline]
     pub fn is_high_jitter(&self) -> bool {
         self.last_high_jitter
     }
@@ -967,6 +973,13 @@ impl UtilityOptimizer {
                 3
             };
 
+            // On a long path several observations can close before the next
+            // flight is acknowledged. Queue and loss exits still apply immediately.
+            let plateau_limit = if v2 {
+                plateau_limit.max((self.d0_us / OBS_WINDOW_MAX_US).ceil() as u8)
+            } else {
+                plateau_limit
+            };
             let preset_gain = self.overrides.growth_percent(self.startup) as f64 / 100.0;
             if rate_grew && eff_q_us < 4_000.0 && instant_loss < 0.02 {
                 self.startup_growth_gain = (self.startup_growth_gain + 0.08).min(preset_gain);
@@ -985,14 +998,19 @@ impl UtilityOptimizer {
 
             let resume_plateau = self.resume_pacing_limit.is_some()
                 && (instant_loss > 0.0 || !unqueued || (self.rtt_count >= 3 && !rate_growing));
-            let max_rounds = self
-                .overrides
-                .fec_max_rounds
-                .unwrap_or(if self.startup == Startup::Conservative {
-                    18
-                } else {
-                    10
-                });
+            // Leave room for four feedback cycles, bounded even on extreme
+            // paths. An explicit round limit always wins.
+            let default_rounds = if self.startup == Startup::Conservative {
+                18
+            } else {
+                10
+            };
+            let default_rounds = if self.long_feedback_path() {
+                default_rounds.max((4.0 * self.d0_us / OBS_WINDOW_MAX_US).ceil().min(32.0) as u16)
+            } else {
+                default_rounds
+            };
+            let max_rounds = self.overrides.fec_max_rounds.unwrap_or(default_rounds);
             if resume_plateau
                 || queue_exit
                 || loss_exit
@@ -1047,6 +1065,13 @@ impl UtilityOptimizer {
             (10_000.0_f64).max(q_frac * self.d0_us)
         };
 
+        // Bound standing delay by one observation interval's queue budget.
+        // A fraction of a long RTT can exceed the entire bottleneck buffer.
+        let q_thresh_us = if self.long_feedback_path() {
+            q_thresh_us.min(q_frac * OBS_WINDOW_MAX_US)
+        } else {
+            q_thresh_us
+        };
         let queue_inflated = if is_ultra_low_rtt {
             eff_q_us > 15_000.0 && !rate_growing
         } else {

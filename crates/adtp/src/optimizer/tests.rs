@@ -1357,3 +1357,30 @@ fn drain_test_counts_round_trips_not_observation_windows() {
     let long = learned_after(300.0).unwrap_or(usize::MAX);
     assert!(long >= 10, "300 ms path decided after {long} windows");
 }
+
+#[test]
+fn long_rtt_waits_for_feedback_before_declaring_a_startup_plateau() {
+    for (rtt_ms, expected) in [(40.0, OptPhase::Steady), (600.0, OptPhase::ColdStart)] {
+        let mut opt = UtilityOptimizer::new(0, 1300, 16);
+        for _ in 0..5 {
+            opt.on_observation(window(rtt_ms, 200_000.0, 0, 20));
+        }
+        assert_eq!(opt.phase, expected);
+        for _ in 0..5 {
+            opt.on_observation(window(rtt_ms, 200_000.0, 0, 20));
+        }
+        assert_eq!(opt.phase, OptPhase::Steady);
+    }
+}
+
+#[test]
+fn long_rtt_drains_a_standing_queue_before_a_quarter_round_trip() {
+    let mut opt = UtilityOptimizer::new(0, 1300, 16);
+    for _ in 0..10 {
+        opt.on_observation(window(600.0, 1_250_000.0, 0, 100));
+    }
+    for _ in 0..4 {
+        opt.on_observation(window(670.0, 1_250_000.0, 0, 100));
+    }
+    assert!(opt.sustained_q_rtts > 0);
+}
