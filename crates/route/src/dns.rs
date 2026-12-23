@@ -8,13 +8,13 @@ use anyhow::{Context as _, Result, bail, ensure};
 
 use crate::parser::Parser;
 use crate::predicate::prepare_flow;
-use crate::{Context, Flow, MatchOutcome, Predicate, RoutePerf, Router, Rule};
+use crate::{Context, Entry, Flow, MatchOutcome, Predicate, RoutePerf, Router, Rule};
 
-/// Compile rules such as `GEOSITE,cn` or `AND,((DOMAIN-SUFFIX,example.com),(GEOIP,CN))`.
+/// Compile rules such as `GEOSITE,cn` or `AND,((DOMAIN-SUFFIX,example.com),(DST-GEOIP,CN))`.
 ///
 /// The result gives the index of the first rule that matches a queried name and, unless
 /// `domain_only`, one address of its answer. Without an address, only rules that match the name
-/// whatever its address count, so `NOT,((GEOIP,CN))` does not match. Conditions on the
+/// whatever its address count, so `NOT,((DST-GEOIP,CN))` does not match. Conditions on the
 /// connection, such as ports or processes, are errors: a lookup has none.
 pub fn dns_matcher(
     rules: &[String],
@@ -55,27 +55,42 @@ pub fn dns_router(rules: &[String], data_dir: &Path) -> Result<Router> {
         router.rules.len() == rules.len(),
         "comments, empty rules and SLOT are not supported here"
     );
-    for (index, (rule, _)) in router.rules.iter().enumerate() {
-        match rule {
-            Rule::Static(Predicate::Match) => Ok(()),
-            Rule::Static(rule) => check(rule, true),
-            Rule::Script(_) => bail!("rule {}: LUA is not supported here", index + 1),
-        }
-        .with_context(|| format!("rule {} {:?}", index + 1, rules[index]))?;
+    for (index, entry) in router.rules.iter().enumerate() {
+        check_entry(entry).with_context(|| format!("rule {} {:?}", index + 1, rules[index]))?;
     }
     Ok(router)
+}
+
+fn check_entry((rule, _): &Entry) -> Result<()> {
+    match rule {
+        Rule::Static(Predicate::Match) => Ok(()),
+        Rule::Static(rule) => check(rule, true),
+        Rule::Script(_) => bail!("LUA is not supported here"),
+        Rule::Sub(condition, rules) => {
+            check(condition, true)?;
+            rules
+                .iter()
+                .try_for_each(check_entry)
+                .context("SUB-RULE file")
+        }
+    }
+}
+
+fn domain_target<'a>(rules: &'a [Entry], flow: &Flow<'_>) -> Option<&'a str> {
+    rules.iter().find_map(|(rule, info)| match rule {
+        Rule::Static(rule) if rule.known(flow) == Some(true) => Some(info.target.as_str()),
+        Rule::Sub(condition, rules) if condition.known(flow) == Some(true) => {
+            domain_target(rules, flow)
+        }
+        _ => None,
+    })
 }
 
 impl Router {
     /// The target of the first rule that matches every connection to `domain`. Rules that also
     /// depend on something else, such as the address or the process, are skipped.
     pub fn domain_target(&self, domain: &str) -> Option<&str> {
-        with_flow(domain, None, |flow| {
-            self.rules.iter().find_map(|(rule, info)| match rule {
-                Rule::Static(rule) if rule.known(flow) == Some(true) => Some(info.target.as_str()),
-                _ => None,
-            })
-        })
+        with_flow(domain, None, |flow| domain_target(&self.rules, flow))
     }
 }
 
@@ -90,6 +105,7 @@ fn with_flow<T>(host: &str, ip: Option<IpAddr>, f: impl FnOnce(&Flow<'_>) -> T) 
         user_id: None,
         network: String::new(),
         process: None,
+        origin: Default::default(),
     };
     let (domain, ip) = prepare_flow(&ctx);
     f(&Flow {
@@ -110,7 +126,9 @@ fn check(rule: &Predicate, domain_only: bool) -> Result<()> {
         | Predicate::Keyword(_)
         | Predicate::DomainRegex(_)
         | Predicate::GeoSite(..) => Ok(()),
-        Predicate::Cidr { source: false, .. } | Predicate::GeoIp { source: false, .. }
+        Predicate::Cidr { source: false, .. }
+        | Predicate::GeoIp { source: false, .. }
+        | Predicate::Ip { source: false, .. }
             if !domain_only =>
         {
             Ok(())
@@ -145,8 +163,8 @@ mod tests {
             .unwrap();
         let hits = compile(
             &[
-                "AND,((DOMAIN-SUFFIX,example.com),(GEOIP,CN))",
-                "IP-CIDR,0.0.0.0/8",
+                "AND,((DOMAIN-SUFFIX,example.com),(DST-GEOIP,CN))",
+                "DST-IP-CIDR,0.0.0.0/8",
                 "RULE-SET,bad.yaml",
             ],
             dir.path(),
@@ -160,7 +178,7 @@ mod tests {
         assert!(hits("www.example.net.", "203.0.113.5"));
         assert!(hits("a.bad.example.", "192.0.2.1"));
 
-        let hits = compile(&["AND,((DOMAIN,a.example),(NOT,((GEOIP,CN))))"], dir.path()).unwrap();
+        let hits = compile(&["AND,((DOMAIN,a.example),(NOT,((DST-GEOIP,CN))))"], dir.path()).unwrap();
         assert!(hits("a.example", "192.0.2.1") && !hits("a.example", "198.51.100.1"));
     }
 
@@ -173,13 +191,13 @@ mod tests {
         std::fs::write(dir.path().join("mixed.yaml"), "payload: ['+.set.example', '10.0.0.0/8']")
             .unwrap();
         let rules = [
-            "GEOIP,CN",
-            "GEOIP,!LAN",
-            "NOT,((GEOIP,CN))",
-            "AND,((DOMAIN,and.example),(GEOIP,CN))",
-            "AND,((DOMAIN,and.example),(NOT,((GEOIP,CN))))",
+            "DST-GEOIP,CN",
+            "DST-GEOIP,!LAN",
+            "NOT,((DST-GEOIP,CN))",
+            "AND,((DOMAIN,and.example),(DST-GEOIP,CN))",
+            "AND,((DOMAIN,and.example),(NOT,((DST-GEOIP,CN))))",
             "DOMAIN,ad.example",
-            "OR,((DOMAIN,or.example),(GEOIP,CN))",
+            "OR,((DOMAIN,or.example),(DST-GEOIP,CN))",
             "RULE-SET,mixed.yaml",
         ]
         .map(str::to_owned);
@@ -212,21 +230,23 @@ mod tests {
             "DOMAIN-SUFFIX,cn.example",
             "DOMAIN-KEYWORD,cn.ex",
             r"DOMAIN-REGEX,^w{1,3}\.cn\.",
+            "DOMAIN-WILDCARD,w?w.*.example",
             "GEOSITE,cn",
-            "IP-CIDR,198.51.100.0/24",
-            "IP-CIDR,198.51.100.0/24,no-resolve",
-            "GEOIP,CN",
-            "GEOIP,!LAN",
+            "DST-IP-CIDR,198.51.100.0/24",
+            "DST-IP-CIDR,198.51.100.0/24,no-resolve",
+            "DST-GEOIP,CN",
+            "DST-GEOIP,!LAN",
+            "IP-SUFFIX,0.0.100.1/16",
             "RULE-SET,set.yaml",
-            "AND,((GEOSITE,cn),(GEOIP,CN))",
-            "OR,((DOMAIN,x.example),(GEOIP,CN))",
+            "AND,((GEOSITE,cn),(DST-GEOIP,CN))",
+            "OR,((DOMAIN,x.example),(DST-GEOIP,CN))",
             "NOT,((DOMAIN-SUFFIX,example.org))",
         ] {
             let hits = compile(&[rule], dir.path()).unwrap();
             assert!(hits(yes.0, yes.1), "{rule}");
-            assert_eq!(hits(no.0, no.1), rule == "GEOIP,!LAN", "{rule}");
+            assert_eq!(hits(no.0, no.1), rule == "DST-GEOIP,!LAN", "{rule}");
         }
-        let hits = compile(&["IP-CIDR6,2001:db8::/32"], dir.path()).unwrap();
+        let hits = compile(&["DST-IP-CIDR6,2001:db8::/32"], dir.path()).unwrap();
         assert!(hits("a.example", "2001:db8::1") && !hits("a.example", "2001:db9::1"));
     }
 
@@ -236,9 +256,12 @@ mod tests {
         for bad in [
             "MATCH",
             "0.0.0.0/8",
-            "IP-CIDR,0.0.0.0/8,REJECT",
+            "DST-IP-CIDR,0.0.0.0/8,REJECT",
             "SRC-IP-CIDR,0.0.0.0/8",
             "DST-PORT,53",
+            "IN-PORT,53",
+            "PROTOCOL,dns",
+            "SUB-RULE,(DOMAIN,a.example),x",
             "NOT,((NETWORK,UDP))",
             "AND,((DOMAIN,a.example),(PROCESS-NAME,curl))",
             "LUA,x.lua",
@@ -256,7 +279,7 @@ mod tests {
         let rules = [
             "DST-PORT,53,a",
             "NOT,((DST-PORT,53)),a",
-            "IP-CIDR,0.0.0.0/0,a",
+            "DST-IP-CIDR,0.0.0.0/0,a",
             "AND,((DOMAIN,port.example),(DST-PORT,443)),a",
             "OR,((DOMAIN,or.example),(DST-PORT,443)),b",
             "NOT,((OR,((DOMAIN-SUFFIX,example),(DST-PORT,443)))),a",
@@ -286,7 +309,7 @@ mod tests {
             assert!(compile(rule).is_ok(), "{rule}");
         }
         for rule in [
-            "IP-CIDR,10.0.0.0/8,x",
+            "DST-IP-CIDR,10.0.0.0/8,x",
             "DST-PORT,53,x",
             "AND,((DOMAIN,a.example),(NETWORK,UDP)),x",
             "DOMAIN,a.example",
@@ -312,6 +335,7 @@ mod tests {
             "DOMAIN-SUFFIX,cn.example",
             "DOMAIN-KEYWORD,cn.ex",
             r"DOMAIN-REGEX,^w{1,3}\.cn\.",
+            "DOMAIN-WILDCARD,w?w.*.example",
             "GEOSITE,CN",
             "RULE-SET,names.yaml",
             "AND,((GEOSITE,cn),(NOT,((DOMAIN,x.cn.example))))",
@@ -322,9 +346,9 @@ mod tests {
             assert!(matches("www.example.org.", None).is_none(), "{rule}");
         }
         for bad in [
-            "IP-CIDR,10.0.0.0/8",
-            "GEOIP,CN",
-            "AND,((GEOSITE,cn),(GEOIP,CN))",
+            "DST-IP-CIDR,10.0.0.0/8",
+            "DST-GEOIP,CN",
+            "AND,((GEOSITE,cn),(DST-GEOIP,CN))",
             "RULE-SET,mixed.yaml",
             "DST-PORT,53",
             "GEOSITE,missing",

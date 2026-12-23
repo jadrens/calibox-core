@@ -482,6 +482,7 @@ async fn destination(
         port,
         source,
         inbound,
+        ingress: Default::default(),
     })
 }
 pub(crate) fn encode_request(id: Id, addons: &[u8], tcp: Option<&Flow>) -> Result<Vec<u8>> {

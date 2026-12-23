@@ -1,7 +1,7 @@
 pub mod tproxy;
 
 use anyhow::{Result, bail};
-use calibox_transport::Handler;
+use calibox_transport::{Handler, Ingress, Tagged};
 use std::{net::SocketAddr, sync::Arc};
 
 fn map_adtp_perf(perf: calibox_config::ResolvedPerf) -> calibox_adtp::AdtpPerf {
@@ -108,6 +108,11 @@ impl Listener {
         self,
         handler: Arc<dyn Handler>,
     ) -> Result<impl Future<Output = Result<()>> + Send + 'static> {
+        let ingress = Ingress {
+            port: Some(self.addr.port()),
+            ..Ingress::default()
+        };
+        let handler = Tagged::wrap(handler, ingress);
         let serve: std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send>> = match self.protocol
         {
             Protocol::Proxy(config) => {

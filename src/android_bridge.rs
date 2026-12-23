@@ -1378,7 +1378,7 @@ mod owner {
                 uid,
                 path: None,
                 name,
-            })
+                gid: None,                mark: None,            })
         }
 
         pub(super) fn resolve_package(&self, uid: u32) -> Option<String> {
@@ -3255,6 +3255,9 @@ fn convert_one_rule(
             | "DOMAIN-SUFFIX"
             | "DOMAIN-KEYWORD"
             | "DOMAIN-REGEX"
+            | "DOMAIN-WILDCARD"
+            | "IP-SUFFIX"
+            | "SRC-IP-SUFFIX"
             | "IP-CIDR"
             | "IP-CIDR6"
             | "SRC-IP-CIDR"
@@ -3290,6 +3293,7 @@ fn convert_one_rule(
     }
 
     let mut tail_opts = Vec::new();
+    let mut source = false;
     let mut tail = rest.trim();
     let supports_no_resolve = matches!(
         kind.as_str(),
@@ -3297,6 +3301,8 @@ fn convert_one_rule(
             | "IP-CIDR6"
             | "SRC-IP-CIDR"
             | "SRC-IP-CIDR6"
+            | "IP-SUFFIX"
+            | "SRC-IP-SUFFIX"
             | "GEOIP"
             | "SRC-GEOIP"
             | "RULE-SET"
@@ -3317,9 +3323,7 @@ fn convert_one_rule(
             }
             tail = head;
         } else if lower == "src" {
-            if supports_src {
-                tail_opts.push(last_trimmed);
-            }
+            source |= supports_src;
             tail = head;
         } else {
             break;
@@ -3364,12 +3368,50 @@ fn convert_one_rule(
         }
     }
     let target = normalize_rule_target(target_raw.trim(), valid_targets)?;
+    let kind = match kind.as_str() {
+        "IP-CIDR" | "IP-CIDR6" | "GEOIP" if source => format!("SRC-{kind}"),
+        "IP-CIDR" | "IP-CIDR6" | "GEOIP" => format!("DST-{kind}"),
+        "AND" | "OR" | "NOT" => return convert_logic(&kind, payload, target, &tail_opts),
+        _ => kind,
+    };
     tail_opts.reverse();
     if tail_opts.is_empty() {
         Some(format!("{kind},{payload},{target}"))
     } else {
         Some(format!("{kind},{payload},{target},{}", tail_opts.join(",")))
     }
+}
+
+/// Clash uses other names for some conditions inside a logical rule.
+fn convert_logic(kind: &str, payload: &str, target: &str, options: &[&str]) -> Option<String> {
+    let mut out = String::with_capacity(payload.len() + 16);
+    let mut rest = payload;
+    while let Some(start) = rest.find('(') {
+        let (head, tail) = rest.split_at(start + 1);
+        out.push_str(head);
+        let name = tail.split(',').next().unwrap_or_default().trim();
+        if matches!(name.to_ascii_uppercase().as_str(), "IP-CIDR" | "IP-CIDR6" | "GEOIP") {
+            let end = tail.find(')').unwrap_or(tail.len());
+            let condition = tail[..end].trim();
+            let without_src = condition.split(',').filter(|part| !part.trim().eq_ignore_ascii_case("src"));
+            let without_src: Vec<_> = without_src.collect();
+            let source = without_src.len() != condition.split(',').count();
+            out.push_str(if source { "SRC-" } else { "DST-" });
+            out.push_str(&without_src.join(","));
+            rest = &tail[end..];
+        } else {
+            rest = tail;
+        }
+    }
+    out.push_str(rest);
+    out.insert_str(0, &format!("{kind},"));
+    out.push(',');
+    out.push_str(target);
+    for option in options.iter().rev() {
+        out.push(',');
+        out.push_str(option);
+    }
+    Some(out)
 }
 
 fn normalize_rule_target<'a>(
@@ -6055,7 +6097,7 @@ append-rules:
 
         // Pruned rules & unsupported rule types dropped; override prepend/append applied.
         assert_eq!(cfg.route.first().map(String::as_str), Some("DOMAIN,override.example,DIRECT"));
-        assert!(cfg.route.contains(&"IP-CIDR,192.168.0.0/16,DIRECT,no-resolve".to_owned()));
+        assert!(cfg.route.contains(&"DST-IP-CIDR,192.168.0.0/16,DIRECT,no-resolve".to_owned()));
         assert!(!cfg.route.iter().any(|r| r.contains("DeadGroup") || r.contains("IP-ASN")));
         assert_eq!(cfg.route.last().map(String::as_str), Some("DOMAIN,after.example,REJECT"));
     }
@@ -6220,6 +6262,23 @@ rules:
             "inbounds: []\n---\ninbounds: []\n",
         ] {
             assert!(prepare_profile(bad, Path::new("cfg.yaml"), &opts).is_err());
+        }
+    }
+
+    #[test]
+    fn converts_clash_rule_names() {
+        let targets = HashSet::from(["DIRECT".to_owned()]);
+        for (clash, own) in [
+            ("GEOIP,CN,DIRECT", "DST-GEOIP,CN,DIRECT"),
+            ("IP-CIDR6,fd00::/8,DIRECT,no-resolve", "DST-IP-CIDR6,fd00::/8,DIRECT,no-resolve"),
+            ("IP-CIDR,10.0.0.0/8,DIRECT,src", "SRC-IP-CIDR,10.0.0.0/8,DIRECT"),
+            ("SRC-GEOIP,CN,DIRECT", "SRC-GEOIP,CN,DIRECT"),
+            (
+                "AND,((IP-CIDR,10.0.0.0/8,src),(NOT,((GEOIP,CN,no-resolve))),(NETWORK,TCP)),DIRECT",
+                "AND,((SRC-IP-CIDR,10.0.0.0/8),(NOT,((DST-GEOIP,CN,no-resolve))),(NETWORK,TCP)),DIRECT",
+            ),
+        ] {
+            assert_eq!(convert_one_rule(clash, &targets, None).as_deref(), Some(own));
         }
     }
 

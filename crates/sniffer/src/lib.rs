@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 mod config;
+mod detect;
 mod http;
 mod quic;
 mod tls;
@@ -17,6 +18,10 @@ pub enum Protocol {
     Http,
     Tls,
     Quic,
+    Dtls,
+    Ssh,
+    Dns,
+    Stun,
 }
 
 impl Protocol {
@@ -25,6 +30,10 @@ impl Protocol {
             Self::Http => "http",
             Self::Tls => "tls",
             Self::Quic => "quic",
+            Self::Dtls => "dtls",
+            Self::Ssh => "ssh",
+            Self::Dns => "dns",
+            Self::Stun => "stun",
         }
     }
 }
@@ -32,8 +41,19 @@ impl Protocol {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SniffResult {
     pub protocol: Protocol,
-    pub domain: String,
+    /// `None` if only the protocol is known.
+    pub domain: Option<String>,
     pub override_destination: bool,
+}
+
+impl SniffResult {
+    fn only(protocol: Protocol) -> Self {
+        Self {
+            protocol,
+            domain: None,
+            override_destination: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,13 +159,7 @@ impl Sniffer {
         host: &str,
         is_fake_ip: bool,
     ) -> bool {
-        let source_ip = source.ip().to_canonical();
-        if self.skip_src.iter().any(|net| net.contains(&source_ip)) {
-            return false;
-        }
-        if let Some(ip) = original_ip.map(|ip| ip.to_canonical())
-            && self.skip_dst.iter().any(|net| net.contains(&ip))
-        {
+        if self.is_skipped_address(source, original_ip) {
             return false;
         }
 
@@ -197,6 +211,7 @@ impl Sniffer {
         Some(TcpPlan {
             tls_override,
             http_override,
+            detect: false,
         })
     }
 
@@ -218,7 +233,8 @@ impl Sniffer {
             return None;
         }
         Some(UdpPlan {
-            override_destination: quic_override,
+            quic_override: Some(quic_override),
+            detect: false,
         })
     }
 
@@ -227,15 +243,7 @@ impl Sniffer {
         if let Some(override_destination) = plan.tls_override {
             match tls::parse_tls_record(buf) {
                 tls::TlsParse::Domain(domain) => {
-                    return if self.is_skipped_domain(&domain) {
-                        SniffStatus::NotMatched
-                    } else {
-                        SniffStatus::Matched(SniffResult {
-                            protocol: Protocol::Tls,
-                            domain,
-                            override_destination,
-                        })
-                    };
+                    return self.found(Protocol::Tls, domain, override_destination, plan.detect);
                 }
                 tls::TlsParse::NeedMore => need_more = true,
                 tls::TlsParse::NotMatched => {}
@@ -244,49 +252,104 @@ impl Sniffer {
         if let Some(override_destination) = plan.http_override {
             match http::parse_http(buf) {
                 http::HttpParse::Domain(domain) => {
-                    return if self.is_skipped_domain(&domain) {
-                        SniffStatus::NotMatched
-                    } else {
-                        SniffStatus::Matched(SniffResult {
-                            protocol: Protocol::Http,
-                            domain,
-                            override_destination,
-                        })
-                    };
+                    return self.found(Protocol::Http, domain, override_destination, plan.detect);
                 }
                 http::HttpParse::NeedMore => need_more = true,
                 http::HttpParse::NotMatched => {}
             }
         }
         if need_more {
-            SniffStatus::NeedMore
+            return SniffStatus::NeedMore;
+        }
+        match detect::tcp(buf) {
+            detect::Detected::Yes(protocol) if plan.detect => {
+                SniffStatus::Matched(SniffResult::only(protocol))
+            }
+            detect::Detected::NeedMore if plan.detect => SniffStatus::NeedMore,
+            _ => SniffStatus::NotMatched,
+        }
+    }
+
+    /// The result if no more data arrives.
+    pub fn finish_tcp(&self, plan: TcpPlan, buf: &[u8]) -> Option<SniffResult> {
+        match detect::tcp(buf) {
+            detect::Detected::Yes(protocol) if plan.detect => Some(SniffResult::only(protocol)),
+            _ => None,
+        }
+    }
+
+    fn found(
+        &self,
+        protocol: Protocol,
+        domain: String,
+        override_destination: bool,
+        detect: bool,
+    ) -> SniffStatus {
+        if !self.is_skipped_domain(&domain) {
+            SniffStatus::Matched(SniffResult {
+                protocol,
+                domain: Some(domain),
+                override_destination,
+            })
+        } else if detect {
+            SniffStatus::Matched(SniffResult::only(protocol))
         } else {
             SniffStatus::NotMatched
         }
     }
 
-    pub fn sniff_udp(&self, plan: UdpPlan, packet: &[u8]) -> Option<SniffResult> {
-        let domain = quic::parse_quic_initial(packet)?;
-        if self.is_skipped_domain(&domain) {
-            return None;
+    /// Whether the source or the destination is excluded from sniffing.
+    fn is_skipped_address(&self, source: SocketAddr, original_ip: Option<IpAddr>) -> bool {
+        let source = source.ip().to_canonical();
+        let target = original_ip.map(|ip| ip.to_canonical());
+        self.skip_src.iter().any(|net| net.contains(&source))
+            || target.is_some_and(|ip| self.skip_dst.iter().any(|net| net.contains(&ip)))
+    }
+
+    /// Extends a plan to detect the protocol on any port, for `PROTOCOL` rules.
+    pub fn detect_tcp(
+        &self,
+        plan: Option<TcpPlan>,
+        source: SocketAddr,
+        original_ip: Option<IpAddr>,
+    ) -> Option<TcpPlan> {
+        if self.is_skipped_address(source, original_ip) {
+            return plan;
         }
-        Some(SniffResult {
-            protocol: Protocol::Quic,
-            domain,
-            override_destination: plan.override_destination,
+        Some(TcpPlan {
+            detect: true,
+            ..plan.unwrap_or_default()
+        })
+    }
+
+    /// See [`Self::detect_tcp`].
+    pub fn detect_udp(
+        &self,
+        plan: Option<UdpPlan>,
+        source: SocketAddr,
+        original_ip: Option<IpAddr>,
+    ) -> Option<UdpPlan> {
+        if self.is_skipped_address(source, original_ip) {
+            return plan;
+        }
+        Some(UdpPlan {
+            detect: true,
+            ..plan.unwrap_or_default()
         })
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TcpPlan {
+    detect: bool,
     tls_override: Option<bool>,
     http_override: Option<bool>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UdpPlan {
-    override_destination: bool,
+    detect: bool,
+    quic_override: Option<bool>,
 }
 
 /// Stateful QUIC Initial sniffer that reassembles multi-packet ClientHello CRYPTO frames
@@ -294,6 +357,9 @@ pub struct UdpPlan {
 pub struct QuicSniffer {
     plan: UdpPlan,
     reassembler: quic::QuicReassembler,
+    /// The protocol of the first packet.
+    detected: Option<Protocol>,
+    started: bool,
 }
 
 impl QuicSniffer {
@@ -301,25 +367,34 @@ impl QuicSniffer {
         Self {
             plan,
             reassembler: quic::QuicReassembler::new(),
+            detected: None,
+            started: false,
         }
     }
 
     pub fn feed(&mut self, sniffer: &Sniffer, packet: &[u8]) -> SniffStatus {
-        match self.reassembler.feed(packet) {
-            tls::TlsParse::Domain(domain) => {
-                if sniffer.is_skipped_domain(&domain) {
-                    SniffStatus::NotMatched
-                } else {
-                    SniffStatus::Matched(SniffResult {
-                        protocol: Protocol::Quic,
-                        domain,
-                        override_destination: self.plan.override_destination,
-                    })
-                }
-            }
-            tls::TlsParse::NeedMore => SniffStatus::NeedMore,
-            tls::TlsParse::NotMatched => SniffStatus::NotMatched,
+        if !std::mem::replace(&mut self.started, true) && self.plan.detect {
+            self.detected = detect::udp(packet);
         }
+        let status = match self.plan.quic_override {
+            Some(override_destination) => match self.reassembler.feed(packet) {
+                tls::TlsParse::Domain(domain) => {
+                    sniffer.found(Protocol::Quic, domain, override_destination, self.plan.detect)
+                }
+                tls::TlsParse::NeedMore => SniffStatus::NeedMore,
+                tls::TlsParse::NotMatched => SniffStatus::NotMatched,
+            },
+            None => SniffStatus::NotMatched,
+        };
+        match (status, self.finish()) {
+            (SniffStatus::NotMatched, Some(result)) => SniffStatus::Matched(result),
+            (status, _) => status,
+        }
+    }
+
+    /// The result if no more packets arrive.
+    pub fn finish(&self) -> Option<SniffResult> {
+        self.detected.map(SniffResult::only)
     }
 }
 
@@ -549,7 +624,7 @@ mod tests {
             sniffer.sniff_tcp(plan, &rec),
             SniffStatus::Matched(SniffResult {
                 protocol: Protocol::Tls,
-                domain: "api.example.org".into(),
+                domain: Some("api.example.org".into()),
                 override_destination: true,
             })
         );
@@ -563,7 +638,7 @@ mod tests {
             sniffer.sniff_tcp(plan, &frag),
             SniffStatus::Matched(SniffResult {
                 protocol: Protocol::Tls,
-                domain: "api.example.org".into(),
+                domain: Some("api.example.org".into()),
                 override_destination: true,
             })
         );
@@ -603,7 +678,7 @@ mod tests {
             sniffer.sniff_tcp(plan, b"GET / HTTP/1.1\r\nHost: Example.COM:8080\r\n\r\n"),
             SniffStatus::Matched(SniffResult {
                 protocol: Protocol::Http,
-                domain: "example.com".into(),
+                domain: Some("example.com".into()),
                 override_destination: true,
             })
         );
@@ -642,10 +717,10 @@ mod tests {
             &[(mid as u64, &hs[mid..]), (0, &hs[..mid])],
         );
         assert_eq!(
-            sniffer.sniff_udp(plan, &pkt_v1),
-            Some(SniffResult {
+            QuicSniffer::new(plan).feed(&sniffer, &pkt_v1),
+            SniffStatus::Matched(SniffResult {
                 protocol: Protocol::Quic,
-                domain: "quic.example.net".into(),
+                domain: Some("quic.example.net".into()),
                 override_destination: true,
             })
         );
@@ -658,10 +733,10 @@ mod tests {
             &[(0, &hs)],
         );
         assert_eq!(
-            sniffer.sniff_udp(plan, &pkt_v2),
-            Some(SniffResult {
+            QuicSniffer::new(plan).feed(&sniffer, &pkt_v2),
+            SniffStatus::Matched(SniffResult {
                 protocol: Protocol::Quic,
-                domain: "quic.example.net".into(),
+                domain: Some("quic.example.net".into()),
                 override_destination: true,
             })
         );
@@ -787,7 +862,7 @@ mod tests {
             sniffer.sniff_tcp(plan, &ok_hello),
             SniffStatus::Matched(SniffResult {
                 protocol: Protocol::Tls,
-                domain: "ok.example".into(),
+                domain: Some("ok.example".into()),
                 override_destination: true,
             })
         );
@@ -805,7 +880,7 @@ mod tests {
             sniffer.sniff_tcp(http_plan, b"GET / HTTP/1.1\r\nHost: ok.example\r\n\r\n"),
             SniffStatus::Matched(SniffResult {
                 protocol: Protocol::Http,
-                domain: "ok.example".into(),
+                domain: Some("ok.example".into()),
                 override_destination: false,
             })
         );
@@ -908,7 +983,7 @@ mod tests {
             qs.feed(&sniffer, &pkt2),
             SniffStatus::Matched(SniffResult {
                 protocol: Protocol::Quic,
-                domain: "pq.example.org".into(),
+                domain: Some("pq.example.org".into()),
                 override_destination: true,
             })
         );
@@ -920,9 +995,41 @@ mod tests {
             qs_ooo.feed(&sniffer, &pkt1),
             SniffStatus::Matched(SniffResult {
                 protocol: Protocol::Quic,
-                domain: "pq.example.org".into(),
+                domain: Some("pq.example.org".into()),
                 override_destination: true,
             })
         );
+    }
+
+    #[test]
+    fn detection_covers_other_ports_and_keeps_domains() {
+        let config = Config {
+            enable: true,
+            skip_src_address: vec!["10.0.0.9".into()],
+            ..Config::default()
+        };
+        let sniffer = Sniffer::new(config).unwrap();
+        let ip = Some("192.0.2.1".parse().unwrap());
+        let plan = |source: &str, port| {
+            let source = source.parse().unwrap();
+            let plan = sniffer.tcp_plan(source, ip, "192.0.2.1", port, false);
+            sniffer.detect_tcp(plan, source, ip)
+        };
+        assert_eq!(plan("10.0.0.9:1", 22), None);
+        let ssh = plan("10.0.0.1:1", 22).unwrap();
+        assert_eq!(sniffer.sniff_tcp(ssh, b"SS"), SniffStatus::NeedMore);
+        assert_eq!(sniffer.finish_tcp(ssh, b"SS"), None);
+        let only = |protocol| SniffStatus::Matched(SniffResult::only(protocol));
+        assert_eq!(sniffer.sniff_tcp(ssh, b"SSH-2.0-x"), only(Protocol::Ssh));
+        let request = b"GET / HTTP/1.1\r\nHost: a.example\r\n\r\n";
+        assert_eq!(sniffer.sniff_tcp(ssh, request), only(Protocol::Http));
+        // On a sniffed port, the domain is still found.
+        let http = plan("10.0.0.1:1", 80).unwrap();
+        assert_eq!(sniffer.sniff_tcp(http, &request[..20]), SniffStatus::NeedMore);
+        assert_eq!(sniffer.finish_tcp(http, &request[..20]).unwrap().protocol, Protocol::Http);
+        let SniffStatus::Matched(result) = sniffer.sniff_tcp(http, request) else {
+            panic!("no result");
+        };
+        assert_eq!(result.domain.as_deref(), Some("a.example"));
     }
 }

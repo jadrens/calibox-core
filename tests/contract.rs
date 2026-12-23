@@ -297,6 +297,7 @@ route:
             source: listener,
             host: destination.to_string(),
             port: 53,
+            ingress: Default::default(),
         };
         for id in [7, 8] {
             let mut request = Message::new();
@@ -480,7 +481,7 @@ outbounds:
   - {{name: DIRECT, type: socks5, server: 127.0.0.1, port: {}}}
   - {{name: REJECT, type: direct}}
 route:
-  - IP-CIDR,127.0.0.1/32,REJECT,no-resolve
+  - DST-IP-CIDR,127.0.0.1/32,REJECT,no-resolve
   - MATCH,DIRECT
 "#,
                     backend_addr.port()

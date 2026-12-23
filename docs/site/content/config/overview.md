@@ -219,7 +219,7 @@ api:                                            # REST/WebSocket 控制接口与
 inbounds:                                       # 入站监听器列表（至少配置一项）
   - name: local-http                            # 入站唯一名称（供 IN-NAME、proxy.tun.inbound、proxy.system-proxy.inbound 引用）
     type: http                                  # 入站协议类型：http（HTTP/1.1 与 CONNECT 代理）
-    listen: '127.0.0.1:17890'                   # 监听 IP 与端口 [端口 < 1024 需 root / CAP_NET_BIND_SERVICE]
+    listen: '127.0.0.1:17890'                   # 监听 IP 与端口；可写多个端口，如 127.0.0.1:1080/2000-2010，或列表 [端口 < 1024 需 root / CAP_NET_BIND_SERVICE]
     # interface-name: eth0                      # [可选] 绑定监听套接字到指定网卡（SO_BINDTODEVICE，不同网卡可复用同端口） [需 root / CAP_NET_RAW]
     # users:                                    # [可选] 入站客户端认证列表（省略则免认证）
     #   - username: '<用户名>'                   # 内联认证用户名
@@ -989,8 +989,8 @@ dns:                                            # 内置 Fake-IP DNS 服务与�
   # ns-concurrency-policy: race                 # [可选] 各 ns 列表的查询方式：race（默认，并发查询，采用最先有效应答）| fallback（按顺序查询）
   # ns-fallback-timeout: 2000                   # [可选] fallback 切换到下一个服务器前的等待时间（毫秒，100..=5000，默认 2000）
   # dns-filter:                                 # [可选] 应答中的地址命中任一规则即视为无效（写法同 route，不带目标）
-  #   - 'AND,((DOMAIN-SUFFIX,example.com),(GEOIP,CN))'
-  #   - 'IP-CIDR,0.0.0.0/8,REFUSED'             # 末尾可选响应码，默认 NXDOMAIN
+  #   - 'AND,((DOMAIN-SUFFIX,example.com),(DST-GEOIP,CN))'
+  #   - 'DST-IP-CIDR,0.0.0.0/8,REFUSED'             # 末尾可选响应码，默认 NXDOMAIN
   fake-ip:                                      # Fake-IP 地址池配置
     ipv4-range: [198.18.0.0/15]                 # IPv4 Fake-IP 网段列表（默认 [198.18.0.0/15]，不可重叠）
     ipv6-range: ['2001:2::/64']                 # IPv6 Fake-IP 网段列表（默认 ['2001:2::/64']，禁止 IPv4-mapped 网段）
@@ -1083,20 +1083,30 @@ route:                                          # 路由规则列表（从上到
   # - 'LUA,route.lua,uid,default'               # [变体] Lua 脚本选路并注入本地连接 f.uid
   # - 'LUA,route.lua,process,default'           # [变体] Lua 脚本选路并注入 f.uid、f.process_name 与 f.process_path [hidepid 下跨 UID 需 root]
   - 'AND,((DOMAIN,localhost),(NETWORK,TCP)),default' # 复合逻辑与规则示例：匹配 localhost 的 TCP 流量走 default 组
-  - 'IP-CIDR,127.0.0.0/8,DIRECT,no-resolve'     # 回环 IPv4 网段直连（no-resolve 跳过对域名目标主动触发 DNS 解析）
+  - 'DST-IP-CIDR,127.0.0.0/8,DIRECT,no-resolve'     # 回环 IPv4 网段直连（no-resolve 跳过对域名目标主动触发 DNS 解析）
   # - 'DOMAIN,api.example.org,default'          # [可选] 精确域名匹配
   # - 'DOMAIN-SUFFIX,example.org,default'       # [可选] 域名后缀匹配（同时覆盖根域与各级子域）
   # - 'DOMAIN-KEYWORD,tracker,REJECT'           # [可选] 域名关键字子串匹配
   # - 'DOMAIN-REGEX,^cdn[0-9]+\.example\.net$,default' # [可选] 域名大小写不敏感正则匹配（建议单引号包裹保留反斜杠）
-  # - 'IP-CIDR6,2001:db8::/32,default,no-resolve' # [可选] 目标 IPv6 CIDR 匹配
-  # - 'SRC-IP-CIDR,192.0.2.0/24,default'        # [可选] 客户端源 IPv4 CIDR 匹配（也可在 IP-CIDR 末尾追加 ,src）
+  # - 'DOMAIN-WILDCARD,*.cdn-?.example.org,default' # [可选] 域名通配匹配（* 任意文本，? 一个字符）
+  # - 'DST-IP-CIDR6,2001:db8::/32,default,no-resolve' # [可选] 目标 IPv6 CIDR 匹配
+  # - 'SRC-IP-CIDR,192.0.2.0/24,default'        # [可选] 客户端源 IPv4 CIDR 匹配
   # - 'SRC-IP-CIDR6,fd00::/8,default'           # [可选] 客户端源 IPv6 CIDR 匹配
+  # - 'IP-SUFFIX,::aaaa:bbbb:cccc:dddd/64,default' # [可选] 目标 IP 末尾若干位匹配（源 IP 用 SRC-IP-SUFFIX）
+  # - 'IP-VERSION,v6,default,no-resolve'        # [可选] 目标 IP 版本匹配：v4 | v6
+  # - 'IP-ASN,13335/15169,default,no-resolve'   # [可选] 自治系统号匹配（data-dir 中需要 ASN.mmdb；源 IP 用 SRC-IP-ASN）
   # - 'UID,1000/2000-2005,default'              # [可选] 本地套接字所属 UID 匹配（支持单值、闭区间与 / 分隔列表；原始 TUN ICMP 无法反查 UID）
+  # - 'GID,1000/2000-2005,default'              # [可选] 本机进程用户组匹配 [hidepid 下跨 UID 需 root]
   # - 'PROCESS-NAME,curl,default'               # [可选] 本地进程名精确匹配 [hidepid 下跨 UID 需 root]
   # - 'PROCESS-PATH,/usr/bin/firefox,default'   # [可选] 本地进程可执行文件绝对路径匹配 [hidepid 下跨 UID 需 root]
   # - 'PROCESS-NAME-REGEX,^(firefox|chromium)$,default' # [可选] 本地进程名正则匹配 [hidepid 下跨 UID 需 root]
   # - 'PROCESS-PATH-REGEX,^/opt/tools/.*$,default' # [可选] 本地进程路径正则匹配 [hidepid 下跨 UID 需 root]
   # - 'IN-NAME,local-http/local-socks,default'  # [可选] 入站名称匹配（/ 分隔多个入站名）
+  # - 'IN-PORT,1080/2000-2010,default'          # [可选] 入站端口匹配
+  # - 'IN-INTERFACE,br-lan/eth0,default'        # [可选] 连接进入的网卡匹配
+  # - 'DSCP,46/8-10,default'                    # [可选] DSCP 匹配（0-63）
+  # - 'FWMARK,0x10/100-110,default'             # [可选] 防火墙标记匹配 [本机套接字的标记需 CAP_NET_ADMIN]
+  # - 'PROTOCOL,ssh/stun,default'               # [可选] 嗅探协议匹配：tls | dtls | quic | http | ssh | dns | stun（需 sniffer.enable）
   # - 'IN-USER,alice/bob,default'               # [可选] 入站认证用户名匹配（全局 users[].name 或内联 username）
   # - 'IN-USER-ID,7/beta,default'               # [可选] 入站全局用户 users[].id 匹配
   # - 'NETWORK,UDP,default'                     # [可选] 传输层协议匹配：TCP | UDP | ICMP（ICMP 需配合 proxy.tun.forward-icmp: proxy）
@@ -1104,10 +1114,11 @@ route:                                          # 路由规则列表（从上到
   # - 'DST-PORT,80/443/8000-8100,default'       # [可选] 目标端口匹配
   # - 'OR,((DOMAIN,one.test),(DOMAIN,two.test)),default' # [可选] 复合逻辑或规则（任意子条件成立即命中）
   # - 'NOT,((NETWORK,TCP)),default'             # [可选] 逻辑非规则（仅允许单个子条件）
-  # - 'GEOIP,LAN,DIRECT,no-resolve'             # [可选] 目标 IP 地理/内网分组匹配（LAN 内置，国家码需 GeoIP.dat 或 MMDB，前缀 ! 取反）
+  # - 'DST-GEOIP,LAN,DIRECT,no-resolve'             # [可选] 目标 IP 地理/内网分组匹配（LAN 内置，国家码需 GeoIP.dat 或 MMDB，前缀 ! 取反）
   # - 'SRC-GEOIP,LAN,default'                   # [可选] 客户端源 IP 地理/内网分组匹配
   # - 'GEOSITE,video@cn@!ads,default'           # [可选] GeoSite 域名集匹配（需 GeoSite.dat，支持 @属性 与 @!排除属性，前缀 ! 整体取反）
   # - 'RULE-SET,lists/media.yaml,default,no-resolve' # [可选] 外部规则集文件匹配（相对 data-dir，文件支持 payload: [...]、YAML 数组或纯文本行，禁止嵌套 RULE-SET）
+  # - 'SUB-RULE,(IN-USER,alice),rules/alice.yaml' # [可选] 条件命中时匹配文件中的完整规则（相对 data-dir）；全部未命中则继续向下
   - 'MATCH,default'                             # 兜底全匹配规则（置于末尾；省略且未命中任何规则时连接将被拒绝）
 
 # proxy:                                        # [可选] 平台透明接管与桌面系统代理集成

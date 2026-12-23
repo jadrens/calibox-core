@@ -1,6 +1,10 @@
 mod dialer;
 pub use dialer::Dialer;
 pub mod icmp;
+mod ingress;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub use ingress::{interface_name, packet_info};
+pub use ingress::{Ingress, Tagged};
 pub mod net;
 pub mod privilege;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -27,6 +31,7 @@ pub struct Flow {
     /// Original domain or IP literal, without brackets. Never resolve in an inbound.
     pub host: String,
     pub port: u16,
+    pub ingress: Ingress,
 }
 
 /// Optional bytes an inbound wants written to a raw `TcpStream` once the
@@ -115,6 +120,10 @@ pub trait Handler: Send + Sync {
     }
     async fn ping_icmp(&self, _req: icmp::IcmpEchoRequest) -> Result<icmp::IcmpEchoReply> {
         anyhow::bail!("ICMP forwarding unavailable")
+    }
+    /// Whether the interface, the DSCP and the mark in [`Flow::ingress`] are of use.
+    fn wants_ingress(&self) -> bool {
+        false
     }
     /// Invoked when the host's physical network topology changes or wakes from sleep,
     /// allowing pooled transports (QUIC, XUDP, FullCone, DNS) to evict stale sockets.

@@ -94,9 +94,9 @@ The name of the inbound. Required. It must be unique. It is referenced by `IN-NA
 
 Required. Must be `vless`.
 
-**`listen`**: `string`
+**`listen`**: `string or list of strings`
 
-The address to listen on, written as `IP:port`. Required. Ports `< 1024` require `CAP_NET_BIND_SERVICE`.
+The address to listen on, written as `IP:port`. Required. [Several ports](/docs/config/inbounds/#several-ports) are possible. Ports `< 1024` require `CAP_NET_BIND_SERVICE`.
 
 **`interface-name`**: `string`
 

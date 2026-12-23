@@ -28,8 +28,8 @@ dns:
   # ns-concurrency-policy: race               # race | fallback．默认：race
   # ns-fallback-timeout: 2000                 # 毫秒，仅用于 fallback．默认：2000
   # dns-filter:                               # 拒绝应答的规则．默认：[]
-  #   - 'AND,((DOMAIN-SUFFIX,example.com),(GEOIP,CN))'
-  #   - 'IP-CIDR,0.0.0.0/8,REFUSED'           # 末尾可选响应码．默认：NXDOMAIN
+  #   - 'AND,((DOMAIN-SUFFIX,example.com),(DST-GEOIP,CN))'
+  #   - 'DST-IP-CIDR,0.0.0.0/8,REFUSED'           # 末尾可选响应码．默认：NXDOMAIN
   # fake-ip:
   #   ipv4-range: ['198.18.0.0/15']           # 默认：['198.18.0.0/15']
   #   ipv6-range: ['2001:2::/64']             # 默认：['2001:2::/64']
@@ -92,9 +92,9 @@ TCP 和 UDP 的监听地址．默认为 `127.0.0.1:1053`．不能与入站或 AP
 不分配 Fake-IP 的域名列表，命中时返回真实 IP．默认为 `[]`．每项为域名模式或规则：
 
 - 域名模式：精确域名、匹配单层子域的 `*.` 或匹配后缀的 `+.`，如 `+.lan`．
-- 规则：写法同 [`route`](/docs/config/route/)，但不带目标，如 `GEOSITE,cn`．可用类型：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-REGEX`、`GEOSITE`、`RULE-SET`、`AND`、`OR` 和 `NOT`．
+- 规则：写法同 [`route`](/docs/config/route/)，但不带目标，如 `GEOSITE,cn`．可用类型：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-REGEX`、`DOMAIN-WILDCARD`、`GEOSITE`、`RULE-SET`、`AND`、`OR` 和 `NOT`．
 
-只支持域名条件．`IP-CIDR`、`GEOIP` 和包含 IP 地址的规则集会报错．
+只支持域名条件．`DST-IP-CIDR`、`DST-GEOIP` 和包含 IP 地址的规则集会报错．
 
 <a id="proxy-relookup"></a>
 
@@ -122,7 +122,7 @@ TCP 和 UDP 的监听地址．默认为 `127.0.0.1:1053`．不能与入站或 AP
 向 `ns` 发出的查询经由哪个出站．默认为 `follow-route`．
 
 - `follow-route`：使用 [`route`](/docs/config/route/) 为该域名选择的出站．走代理的域名也经由该代理查询，`DIRECT` 的域名直接查询．
-- 带目标的 `route` 规则列表，如 `GEOSITE,cn,DIRECT`．只支持域名条件和 `MATCH`：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-REGEX`、`GEOSITE`、`RULE-SET`、`AND`、`OR` 和 `NOT`．`GEOIP`、`DST-PORT` 等其他类型会报错．未命中的域名按 `follow-route` 处理．
+- 带目标的 `route` 规则列表，如 `GEOSITE,cn,DIRECT`．只支持域名条件和 `MATCH`：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-REGEX`、`DOMAIN-WILDCARD`、`GEOSITE`、`RULE-SET`、`AND`、`OR` 和 `NOT`．`DST-GEOIP`、`DST-PORT` 等其他类型会报错．未命中的域名按 `follow-route` 处理．
 
 ```yaml
 dns:
@@ -135,7 +135,7 @@ dns:
 
 细节：
 
-- 查询时只知道域名．因此 `follow-route` 会跳过还取决于其他条件的规则，如 `GEOIP`、`DST-PORT`、`PROCESS-NAME` 和 `LUA`，使用之后命中的规则．没有命中时直接查询．
+- 查询时只知道域名．因此 `follow-route` 会跳过还取决于其他条件的规则，如 `DST-GEOIP`、`DST-PORT`、`PROCESS-NAME` 和 `LUA`，使用之后命中的规则．没有命中时直接查询．
 - 目标为 `REJECT` 时不查询该域名，客户端得到 `NXDOMAIN`．
 - `localhost` 始终直接查询．
 - `global` 和 `direct` 模式对查询同样有效．
@@ -171,13 +171,13 @@ dns:
 
 逐个检查应答中的地址：域名条件匹配所查询的域名，IP 条件匹配该地址．任意一条命中即整个应答无效：`race` 继续等待其他服务器，`fallback` 查询下一个．没有服务器给出有效应答时，解析失败．
 
-规则末尾可以指定响应码，在所有服务器的应答都被拒绝时返回给客户端：`NXDOMAIN`（默认）、`REFUSED`、`NOTIMP`、`SERVFAIL` 或 `FORMERR`，例如 `IP-CIDR,0.0.0.0/8,REFUSED`．多条规则拒绝了应答时，以列表中最靠前的一条为准．有服务器因超时等其他原因失败时，客户端得到 `SERVFAIL`．
+规则末尾可以指定响应码，在所有服务器的应答都被拒绝时返回给客户端：`NXDOMAIN`（默认）、`REFUSED`、`NOTIMP`、`SERVFAIL` 或 `FORMERR`，例如 `DST-IP-CIDR,0.0.0.0/8,REFUSED`．多条规则拒绝了应答时，以列表中最靠前的一条为准．有服务器因超时等其他原因失败时，客户端得到 `SERVFAIL`．
 
-可用类型：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-REGEX`、`GEOSITE`、`IP-CIDR`、`IP-CIDR6`、`GEOIP`、`RULE-SET`、`AND`、`OR` 和 `NOT`．端口、进程、来源地址等连接条件会报错．
+可用类型：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-REGEX`、`DOMAIN-WILDCARD`、`GEOSITE`、`DST-IP-CIDR`、`DST-IP-CIDR6`、`DST-GEOIP`、`IP-SUFFIX`、`IP-VERSION`、`IP-ASN`、`RULE-SET`、`AND`、`OR` 和 `NOT`．端口、进程、来源地址等连接条件会报错．
 
-过滤对四个列表都生效，因此单独写 `GEOIP,CN` 也会拒绝域名解析到中国大陆地址的代理服务器和 DNS 服务器，可与域名条件组合以缩小范围．对 `hosts` 和不含地址的应答不生效．
+过滤对四个列表都生效，因此单独写 `DST-GEOIP,CN` 也会拒绝域名解析到中国大陆地址的代理服务器和 DNS 服务器，可与域名条件组合以缩小范围．对 `hosts` 和不含地址的应答不生效．
 
-将要分配 Fake-IP 的域名还没有真实地址，因此只有与地址无关的规则生效，例如 `DOMAIN-SUFFIX,ads.example`．命中时客户端直接得到响应码，不会得到 Fake-IP．`GEOIP,CN` 和 `NOT,((GEOIP,CN))` 会被跳过．
+将要分配 Fake-IP 的域名还没有真实地址，因此只有与地址无关的规则生效，例如 `DOMAIN-SUFFIX,ads.example`．命中时客户端直接得到响应码，不会得到 Fake-IP．`DST-GEOIP,CN` 和 `NOT,((DST-GEOIP,CN))` 会被跳过．
 
 <!-- quote: dns-filter-fake-ip -->
 

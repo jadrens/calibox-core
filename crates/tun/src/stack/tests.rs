@@ -155,6 +155,7 @@ async fn rejected_udp_does_not_generate_a_reply() {
         &mut sessions,
         "[2001:db8::1]:32000".parse().unwrap(),
         "[2001:db8::2]:443".parse().unwrap(),
+        None,
         b"denied".to_vec(),
     );
     assert!(

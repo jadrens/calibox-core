@@ -242,7 +242,7 @@ pub(super) async fn serve(
                         let (socket, source) = accepted?;
                         let endpoint = endpoint.clone();
                         let plugin = plugin.clone();
-                        let handler = handler.clone();
+                        let handler = calibox_transport::Tagged::accepted(&handler, &socket);
                         let name = name.to_owned();
                         tasks.spawn(async move {
                             let deadline = Instant::now() + SETUP_TIMEOUT;

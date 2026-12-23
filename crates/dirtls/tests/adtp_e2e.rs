@@ -106,6 +106,7 @@ async fn vless_over_adtp_forwarding_half_close_0rtt_and_concurrent_streams() -> 
             host: echo_addr.ip().to_string(),
             port: echo_addr.port(),
             source: "127.0.0.1:10000".parse()?,
+            ingress: Default::default(),
         }),
     )
     .await??;
@@ -132,6 +133,7 @@ async fn vless_over_adtp_forwarding_half_close_0rtt_and_concurrent_streams() -> 
                     host: echo_addr.ip().to_string(),
                     port: echo_addr.port(),
                     source: "127.0.0.1:10001".parse().unwrap(),
+                    ingress: Default::default(),
                 }),
             )
             .await??;
@@ -198,6 +200,7 @@ async fn vless_over_adtp_resolves_hostname_server() -> Result<()> {
             host: echo_addr.ip().to_string(),
             port: echo_addr.port(),
             source: "127.0.0.1:10002".parse()?,
+            ingress: Default::default(),
         }),
     )
     .await??;

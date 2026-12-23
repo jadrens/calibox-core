@@ -293,6 +293,7 @@ route: [ 'MATCH,v' ]
             source: "127.0.0.1:1".parse().unwrap(),
             host: "example.org".into(),
             port: 443,
+            ingress: Default::default(),
         };
         let reply = calibox_transport::TcpReply {
             ok: b"OK",
@@ -473,6 +474,7 @@ route: ['MATCH,a']
                 source: "127.0.0.1:0".parse().unwrap(),
                 host: "tcp.test".into(),
                 port: tcp_addr.port(),
+                ingress: Default::default(),
             })
             .await?;
         stream.write_all(b"hi").await?;
@@ -485,6 +487,7 @@ route: ['MATCH,a']
                 source: "127.0.0.1:0".parse().unwrap(),
                 host: "udp.test".into(),
                 port: udp_addr.port(),
+                ingress: Default::default(),
             })
             .await?
             .expect("direct dialer must support UDP");
@@ -694,6 +697,7 @@ route: ['MATCH,DIRECT']
             source: "127.0.0.1:12345".parse().unwrap(),
             host: "127.0.0.1".into(),
             port: 80,
+            ingress: Default::default(),
         };
 
         // 1. Proxy outbound with its own bind-address: 127.0.0.4
@@ -828,6 +832,7 @@ route: ['MATCH,pick']
                         source: addr,
                         host: addr.ip().to_string(),
                         port: addr.port(),
+                        ingress: Default::default(),
                     })
                     .await?;
                 let stream = (stream.as_ref() as &dyn std::any::Any)

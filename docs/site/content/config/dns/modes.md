@@ -27,8 +27,8 @@ description: 两种 DNS 模式从查询域名到建立连接的过程．
 - 如果 `dns-route` 为 `fake-ip-filter` 中的域名选择了 `REJECT`，则不查询 `ns`，应用得到 `NXDOMAIN`．
 - 被 `dns-filter` 拒绝的应答会被丢弃．[`ns-concurrency-policy`](/docs/config/dns/) 为 `race` 时，内核等待其他服务器的有效应答；为 `fallback` 时，询问下一个服务器．所有应答都被拒绝时，应用得到 `NXDOMAIN`，或 [`dns-filter`](/docs/config/dns/) 规则中指定的响应码．`hosts` 中的地址不受检查．
 - 在第 2 步中，内核直接查询 `ns`，除非自定义的 `dns-route` 列表中有规则匹配该域名．
-- 在第 2 步中，如果没有服务器给出有效应答，`DIRECT` 连接会被关闭．对于 `route` 中的 IP 规则，连接不会关闭：内核在没有 IP 的情况下继续匹配，因此 `GEOIP,CN` 不命中，而 `NOT,((GEOIP,CN))` 命中．
-- 遇到 `GEOIP,CN` 等 IP 规则时，内核会先解析域名．该 IP 只用于匹配，代理收到的仍是域名．为规则加上 `no-resolve` 可以改为跳过该规则．
+- 在第 2 步中，如果没有服务器给出有效应答，`DIRECT` 连接会被关闭．对于 `route` 中的 IP 规则，连接不会关闭：内核在没有 IP 的情况下继续匹配，因此 `DST-GEOIP,CN` 不命中，而 `NOT,((DST-GEOIP,CN))` 命中．
+- 遇到 `DST-GEOIP,CN` 等 IP 规则时，内核会先解析域名．该 IP 只用于匹配，代理收到的仍是域名．为规则加上 `no-resolve` 可以改为跳过该规则．
 
 <!-- quote: dns-filter-fake-ip -->
 

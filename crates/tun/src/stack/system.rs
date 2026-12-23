@@ -285,6 +285,7 @@ pub(super) async fn run(
                     Some(Incoming::Tcp {
                         source,
                         target,
+                        dscp,
                         segment,
                     }) => {
                         let Some(socket) = relay(target) else {
@@ -316,6 +317,9 @@ pub(super) async fn run(
                         ) else {
                             continue;
                         };
+                        if opening {
+                            tcp_map.set_dscp(pair.source, dscp);
+                        }
                         let mut header = segment.to_header();
                         header.source_port = pair.source.port();
                         header.destination_port = pair.target.port();
@@ -337,6 +341,7 @@ pub(super) async fn run(
                     Some(Incoming::Udp {
                         source,
                         target,
+                        dscp,
                         data,
                     }) if config.stack == Stack::Mixed => {
                         dispatcher.udp_with_key(
@@ -347,6 +352,7 @@ pub(super) async fn run(
                             },
                             source,
                             target,
+                            Some(dscp),
                             data.to_vec(),
                         );
                         continue;
@@ -354,6 +360,7 @@ pub(super) async fn run(
                     Some(Incoming::Udp {
                         source,
                         target,
+                        dscp,
                         data,
                     }) => {
                         let Some(relay_entry) = relay(target) else {
@@ -371,6 +378,7 @@ pub(super) async fn run(
                         ) else {
                             continue;
                         };
+                        udp_map.set_dscp(pair.source, dscp);
                         match udp_packet(pair.source, pair.target, data) {
                             Ok(pkt) => pkt,
                             Err(error) => {
@@ -412,6 +420,7 @@ pub(super) async fn run(
                 let Some(pair) = tcp_map.accept(peer) else {
                     continue;
                 };
+                let dscp = tcp_map.dscp(peer);
                 let dispatcher = dispatcher.clone();
                 let guard = TcpSlotGuard {
                     peer,
@@ -419,12 +428,15 @@ pub(super) async fn run(
                 };
                 tcp.spawn(async move {
                     let _guard = guard;
-                    let result = dispatcher.tcp_direct(slot, stream, pair.source, pair.target).await;
+                    let result = dispatcher
+                        .tcp_direct(slot, stream, pair.source, pair.target, dscp)
+                        .await;
                     result.is_err()
                 });
             }
             Event::Datagram(peer, data) => {
                 if let Some(pair) = udp_map.original(peer) {
+                    let dscp = udp_map.dscp(peer);
                     dispatcher.udp_with_key(
                         &mut udp,
                         UdpKey {
@@ -433,6 +445,7 @@ pub(super) async fn run(
                         },
                         pair.source,
                         pair.target,
+                        dscp,
                         data,
                     );
                 }

@@ -122,6 +122,7 @@ fn test_flow(host: &str, port: u16) -> Flow {
         source: "127.0.0.1:40000".parse().unwrap(),
         host: host.into(),
         port,
+        ingress: Default::default(),
     }
 }
 
