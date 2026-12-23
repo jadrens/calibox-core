@@ -42,6 +42,31 @@ mod happy_path_tests {
             .collect()
     }
 
+    /// Every connection allocates this future, so futures that are rarely needed belong in a box.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_relay_future_stays_small() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let engine = build(dir.path(), "", &["MATCH,DIRECT"])?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let client = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
+        let flow = Flow {
+            inbound: "local".into(),
+            user: None,
+            source: client.local_addr()?,
+            host: "127.0.0.1".into(),
+            port: 1,
+            ingress: Default::default(),
+        };
+        let relay = engine.relay_tcp(client, flow, Default::default());
+        let size = std::mem::size_of_val(&*relay);
+        assert!(size < 16 * 1024, "the relay future has {size} bytes");
+        let resolve = engine.dns.direct_addresses("example.com", 1);
+        let size = std::mem::size_of_val(&resolve);
+        assert!(size < 4 * 1024, "the resolve future has {size} bytes");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn dns_filter_reads_geoip_data_and_follows_updates() -> Result<()> {
         // GeoIPList { GeoIP { code: "CN", cidr: <first octet>.0.0.0/8 } }
