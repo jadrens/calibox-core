@@ -511,7 +511,7 @@ export const data: Record<keyof typeof enData, string> = {
   dns_server_enable: '内置 DNS 服务',
   dns_hijack: 'DNS 劫持',
   dns_nameservers: '主解析服务器 (ns)',
-  dns_core_ns: '核心引导解析 (core-ns)',
+  dns_base_ns: '引导解析 (base-ns)',
   dns_proxy_ns: '代理链路解析 (proxy-ns)',
   dns_fakeip_v4: 'Fake-IP IPv4 网段',
   dns_fakeip_v6: 'Fake-IP IPv6 网段',

@@ -1965,9 +1965,6 @@ fn adapt_native(root: &Map<String, Value>, opts: &PrepareOptions) -> Result<Map<
         } else {
             dns.insert("enable-ipv6".to_owned(), json!(false));
         }
-        if is_empty_array(dns.get("core-ns")) {
-            dns.insert("core-ns".to_owned(), json!(["1.1.1.1", "8.8.8.8"]));
-        }
         if is_empty_array(dns.get("ns")) {
             dns.insert(
                 "ns".to_owned(),
@@ -1976,6 +1973,12 @@ fn adapt_native(root: &Map<String, Value>, opts: &PrepareOptions) -> Result<Map<
                     "https://dns.google/dns-query"
                 ]),
             );
+        }
+        // `base-ns` defaults to `ns`, which needs a server that is not a hostname.
+        if is_empty_array(dns.get("base-ns"))
+            && convert_nameservers(dns.get("ns"), true).is_empty()
+        {
+            dns.insert("base-ns".to_owned(), json!(["1.1.1.1", "8.8.8.8"]));
         }
     } else if !opts.ipv6 {
         dns.insert("enable-ipv6".to_owned(), json!(false));
@@ -3472,16 +3475,10 @@ fn convert_dns(clash: &Map<String, Value>, opts: &PrepareOptions) -> Result<Map<
         }
     }
 
-    let mut core_ns = convert_nameservers(
+    let base_ns = convert_nameservers(
         clash_dns.and_then(|d| d.get("default-nameserver")),
         true,
     );
-    if core_ns.is_empty() && opts.defaults {
-        core_ns = vec![json!("1.1.1.1"), json!("8.8.8.8")];
-    }
-    if !core_ns.is_empty() {
-        dns.insert("core-ns".to_owned(), Value::Array(core_ns));
-    }
 
     let mut ns = convert_nameservers(
         clash_dns.and_then(|d| d.get("direct-nameserver")),
@@ -3503,6 +3500,12 @@ fn convert_dns(clash: &Map<String, Value>, opts: &PrepareOptions) -> Result<Map<
     }
     if !ns.is_empty() {
         dns.insert("ns".to_owned(), Value::Array(ns));
+    }
+    if !base_ns.is_empty() {
+        dns.insert("base-ns".to_owned(), Value::Array(base_ns));
+    } else if opts.defaults && convert_nameservers(dns.get("ns"), true).is_empty() {
+        // `base-ns` defaults to `ns`, which needs a server that is not a hostname.
+        dns.insert("base-ns".to_owned(), json!(["1.1.1.1", "8.8.8.8"]));
     }
 
     let mut proxy_ns = convert_nameservers(
@@ -3591,7 +3594,7 @@ fn convert_nameservers(value: Option<&Value>, ip_only: bool) -> Vec<Value> {
         } else {
             stripped
         };
-        if normalized.eq_ignore_ascii_case("system") {
+        if normalized.eq_ignore_ascii_case("system") || normalized.eq_ignore_ascii_case("local") {
             out.push(json!("system"));
             continue;
         }
@@ -6040,11 +6043,11 @@ append-rules:
         assert_eq!(cfg.groups[0].proxies, vec!["vl-reality"]);
         assert!(!cfg.groups[1].proxies.contains(&"DeadGroup".to_owned()));
 
-        // DNS normalized to fake-ip, non-privileged port, #fragment stripped, domain filtered from core-ns.
+        // DNS normalized to fake-ip, non-privileged port, #fragment stripped, domain filtered from base-ns.
         assert!(cfg.dns.enable);
         assert_eq!(cfg.dns.mode, "fake-ip");
         assert_eq!(cfg.dns.listen.port(), 1053);
-        assert_eq!(cfg.dns.core_ns, vec!["1.1.1.1"]);
+        assert_eq!(cfg.dns.base_ns, vec!["1.1.1.1"]);
         assert_eq!(
             cfg.dns.ns,
             vec!["https://1.1.1.1/dns-query", "system"]
@@ -6123,7 +6126,7 @@ rules:
         assert!(hk_brutal.get("up").and_then(Value::as_str).is_some());
         assert!(hk_brutal.get("down").and_then(Value::as_str).is_some());
         assert!(!hk_quic.contains_key("brutal-up") && !hk_quic.contains_key("brutal-down"));
-        assert_eq!(cfg.dns.core_ns, vec!["udp://223.5.5.5"]);
+        assert_eq!(cfg.dns.base_ns, vec!["udp://223.5.5.5"]);
         assert_eq!(
             cfg.dns.fake_ip_filter,
             vec!["+.lan", "time.*.com", "+.local"]

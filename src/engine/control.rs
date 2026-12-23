@@ -974,7 +974,7 @@ pub(super) fn parse_config_patch(
                                 Some(dv.as_bool().ok_or(ControlError::Invalid)?);
                         }
                         "ns" => dns_patch.ns = Some(parse_string_list(dv)?),
-                        "core-ns" => dns_patch.core_ns = Some(parse_string_list(dv)?),
+                        "base-ns" => dns_patch.base_ns = Some(parse_string_list(dv)?),
                         "proxy-ns" => dns_patch.proxy_ns = Some(parse_string_list(dv)?),
                         "update-ns" => dns_patch.update_ns = Some(parse_string_list(dv)?),
                         "cache" => {

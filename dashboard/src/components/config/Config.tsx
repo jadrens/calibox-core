@@ -482,7 +482,7 @@ export default function Config({ dispatch, configs, apiConfig, theme, accent, la
     Boolean(dns) &&
     cardVisible(
       'dns',
-      `dns nameserver ns core-ns proxy-ns fake-ip ipv6 hijack cache lru lfu prefer 域名 解析 缓存 劫持 ${t('config_dns')}`,
+      `dns nameserver ns base-ns proxy-ns fake-ip ipv6 hijack cache lru lfu prefer 域名 解析 缓存 劫持 ${t('config_dns')}`,
     );
   const showDnsQuery = cardVisible(
     'dns',
@@ -1011,14 +1011,14 @@ export default function Config({ dispatch, configs, apiConfig, theme, accent, la
                   onSave={(draft) => handlePatchDns({ ns: parseListInput(draft) })}
                 />
                 <EditableTextField
-                  label={t('dns_core_ns')}
-                  value={dns['core-ns']?.join(', ') ?? ''}
+                  label={t('dns_base_ns')}
+                  value={dns['base-ns']?.join(', ') ?? ''}
                   placeholder="udp://223.5.5.5"
                   disabled={isPatchingDns}
-                  overrideKey="dns.core-ns"
+                  overrideKey="dns.base-ns"
                   overriddenMap={overriddenMap}
                   onResetOverride={(k) => void handleResetOverride(k)}
-                  onSave={(draft) => handlePatchDns({ 'core-ns': parseListInput(draft) })}
+                  onSave={(draft) => handlePatchDns({ 'base-ns': parseListInput(draft) })}
                 />
                 <EditableTextField
                   label={t('dns_proxy_ns')}
