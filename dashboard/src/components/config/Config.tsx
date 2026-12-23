@@ -55,7 +55,7 @@ import {
   DNS_FAKEIP_MODE_OPTIONS,
   DNS_PREFER_OPTIONS,
   DNS_RECORD_TYPES,
-  FIND_PROCESS_MODE_OPTIONS,
+  FIND_PROCESS_OPTIONS,
   formatDnsRcode,
   formatDnsType,
   formatOverrideCategory,
@@ -464,7 +464,7 @@ export default function Config({ dispatch, configs, apiConfig, theme, accent, la
 
   const showGeneral = cardVisible(
     'general',
-    `general mode rule global direct find-process-mode log-level sniffing sniffer unified-delay 常规 路由模式 进程 日志 嗅探 统一延迟 ${t('general')}`,
+    `general mode rule global direct find-process log-level sniffing sniffer unified-delay 常规 路由模式 进程 日志 嗅探 统一延迟 ${t('general')}`,
   );
   const showListen = cardVisible(
     'general',
@@ -482,7 +482,7 @@ export default function Config({ dispatch, configs, apiConfig, theme, accent, la
     Boolean(dns) &&
     cardVisible(
       'dns',
-      `dns nameserver ns core-ns proxy-ns fake-ip ipv6 hijack cache lru lfu prefer 域名 解析 缓存 劫持 ${t('config_dns')}`,
+      `dns nameserver ns base-ns proxy-ns fake-ip ipv6 hijack cache lru lfu prefer 域名 解析 缓存 劫持 ${t('config_dns')}`,
     );
   const showDnsQuery = cardVisible(
     'dns',
@@ -590,9 +590,9 @@ export default function Config({ dispatch, configs, apiConfig, theme, accent, la
               <div>
                 <div className={s0.label}>
                   <Cpu size={16} aria-hidden />
-                  {t('find_process_mode')}
+                  {t('find_process')}
                   <OverrideBadge
-                    overrideKey="find-process-mode"
+                    overrideKey="find-process"
                     overriddenMap={overriddenMap}
                     disabled={isMutatingOverrides}
                     onReset={(k) => void handleResetOverride(k)}
@@ -600,10 +600,10 @@ export default function Config({ dispatch, configs, apiConfig, theme, accent, la
                 </div>
                 <SegmentedControl
                   className={s0.segmentFit}
-                  options={toSegments(FIND_PROCESS_MODE_OPTIONS)}
-                  value={(configState['find-process-mode'] ?? 'strict').toLowerCase()}
-                  onChange={(value) => handlePatchConfig({ name: 'find-process-mode', value })}
-                  label={t('find_process_mode')}
+                  options={toSegments(FIND_PROCESS_OPTIONS)}
+                  value={(configState['find-process'] ?? 'on-demand').toLowerCase()}
+                  onChange={(value) => handlePatchConfig({ name: 'find-process', value })}
+                  label={t('find_process')}
                 />
               </div>
 
@@ -1011,14 +1011,14 @@ export default function Config({ dispatch, configs, apiConfig, theme, accent, la
                   onSave={(draft) => handlePatchDns({ ns: parseListInput(draft) })}
                 />
                 <EditableTextField
-                  label={t('dns_core_ns')}
-                  value={dns['core-ns']?.join(', ') ?? ''}
+                  label={t('dns_base_ns')}
+                  value={dns['base-ns']?.join(', ') ?? ''}
                   placeholder="udp://223.5.5.5"
                   disabled={isPatchingDns}
-                  overrideKey="dns.core-ns"
+                  overrideKey="dns.base-ns"
                   overriddenMap={overriddenMap}
                   onResetOverride={(k) => void handleResetOverride(k)}
-                  onSave={(draft) => handlePatchDns({ 'core-ns': parseListInput(draft) })}
+                  onSave={(draft) => handlePatchDns({ 'base-ns': parseListInput(draft) })}
                 />
                 <EditableTextField
                   label={t('dns_proxy_ns')}

@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 calibox-transport = { path = "../core" }
 anyhow = "1"
+async-trait = "0.1"
 bytes = "1"
 hickory-proto = "0.24.4"
 http = "1"

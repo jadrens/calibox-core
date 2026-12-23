@@ -1,5 +1,6 @@
 ---
 title: Hysteria 2 outbound
+sidebar_label: Hysteria 2
 sidebar_position: 15.07
 description: Hysteria 2 client.
 tag: outbounds
@@ -77,7 +78,7 @@ The `SO_MARK` of this outbound, which overrides the process-level mark. Optional
 
 **`dialer-proxy`**: `string`
 
-The upstream outbound or `dialer` group used to reach this outbound. Optional. `null` is not allowed. See [groups](/docs/config/group/#dialer-proxy-&-allowed-dialer-group).
+The upstream outbound or `dialer` group used to reach this outbound. Optional. `null` is not allowed. See [groups](/docs/config/group/#dialer-proxy-allowed-dialer-group).
 
 **`allowed-dialer-group`**: `list of strings`
 

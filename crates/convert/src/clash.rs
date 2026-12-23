@@ -42,14 +42,14 @@ pub fn convert_clash(
         Some(Value::Bool(false)) => Some("off"),
         Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
             "off" => Some("off"),
-            "strict" => Some("strict"),
+            "strict" => Some("on-demand"),
             "always" => Some("always"),
             _ => None,
         },
         _ => None,
     };
     if let Some(fpm) = fpm {
-        core_cfg.insert("find-process-mode".to_owned(), json!(fpm));
+        out.insert("perf".to_owned(), json!({"route": {"find-process": fpm}}));
     }
     if let Some(level) = clash.get("log-level").and_then(Value::as_str) {
         let mapped = match level.trim().to_ascii_lowercase().as_str() {
@@ -76,23 +76,20 @@ pub fn convert_clash(
         Some(Value::String(s)) => s.trim().parse::<u64>().ok(),
         _ => None,
     };
-    if let Some(hours) = clash_geo_hours.filter(|&h| (1..=365 * 24).contains(&h)) {
-        clash_updates.insert("interval".to_owned(), json!(format!("{hours}h")));
-    }
+    let clash_geo_hours = clash_geo_hours.filter(|&h| (1..=365 * 24).contains(&h));
     if let Some(Value::Object(geox)) = clash.get("geox-url") {
-        let ip = geox
-            .get("geoip")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|u| is_valid_clash_update_url(u));
-        let site = geox
-            .get("geosite")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|u| is_valid_clash_update_url(u));
-        if let (Some(ip_url), Some(site_url)) = (ip, site) {
-            clash_updates.insert("geoip".to_owned(), json!({ "url": ip_url }));
-            clash_updates.insert("geosite".to_owned(), json!({ "url": site_url }));
+        for kind in ["geoip", "geosite", "asn"] {
+            let url = geox
+                .get(kind)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|u| is_valid_clash_update_url(u));
+            let Some(url) = url else { continue };
+            let mut source = json!({ "url": url });
+            if let Some(hours) = clash_geo_hours {
+                source["interval"] = json!(format!("{hours}h"));
+            }
+            clash_updates.insert(kind.to_owned(), source);
         }
     }
     if !clash_updates.is_empty() {
@@ -1459,6 +1456,9 @@ fn convert_one_rule(
             | "DOMAIN-SUFFIX"
             | "DOMAIN-KEYWORD"
             | "DOMAIN-REGEX"
+            | "DOMAIN-WILDCARD"
+            | "IP-SUFFIX"
+            | "SRC-IP-SUFFIX"
             | "IP-CIDR"
             | "IP-CIDR6"
             | "SRC-IP-CIDR"
@@ -1494,6 +1494,7 @@ fn convert_one_rule(
     }
 
     let mut tail_opts = Vec::new();
+    let mut source = false;
     let mut tail = rest.trim();
     let supports_no_resolve = matches!(
         kind.as_str(),
@@ -1501,6 +1502,8 @@ fn convert_one_rule(
             | "IP-CIDR6"
             | "SRC-IP-CIDR"
             | "SRC-IP-CIDR6"
+            | "IP-SUFFIX"
+            | "SRC-IP-SUFFIX"
             | "GEOIP"
             | "SRC-GEOIP"
             | "RULE-SET"
@@ -1521,9 +1524,7 @@ fn convert_one_rule(
             }
             tail = head;
         } else if lower == "src" {
-            if supports_src {
-                tail_opts.push(last_trimmed);
-            }
+            source |= supports_src;
             tail = head;
         } else {
             break;
@@ -1565,12 +1566,50 @@ fn convert_one_rule(
         }
     }
     let target = normalize_rule_target(target_raw.trim(), valid_targets, warnings)?;
+    let kind = match kind.as_str() {
+        "IP-CIDR" | "IP-CIDR6" | "GEOIP" if source => format!("SRC-{kind}"),
+        "IP-CIDR" | "IP-CIDR6" | "GEOIP" => format!("DST-{kind}"),
+        "AND" | "OR" | "NOT" => return convert_logic(&kind, payload, target, &tail_opts),
+        _ => kind,
+    };
     tail_opts.reverse();
     if tail_opts.is_empty() {
         Some(format!("{kind},{payload},{target}"))
     } else {
         Some(format!("{kind},{payload},{target},{}", tail_opts.join(",")))
     }
+}
+
+/// Clash uses other names for some conditions inside a logical rule.
+fn convert_logic(kind: &str, payload: &str, target: &str, options: &[&str]) -> Option<String> {
+    let mut out = String::with_capacity(payload.len() + 16);
+    let mut rest = payload;
+    while let Some(start) = rest.find('(') {
+        let (head, tail) = rest.split_at(start + 1);
+        out.push_str(head);
+        let name = tail.split(',').next().unwrap_or_default().trim();
+        if matches!(name.to_ascii_uppercase().as_str(), "IP-CIDR" | "IP-CIDR6" | "GEOIP") {
+            let end = tail.find(')').unwrap_or(tail.len());
+            let condition = tail[..end].trim();
+            let without_src = condition.split(',').filter(|part| !part.trim().eq_ignore_ascii_case("src"));
+            let without_src: Vec<_> = without_src.collect();
+            let source = without_src.len() != condition.split(',').count();
+            out.push_str(if source { "SRC-" } else { "DST-" });
+            out.push_str(&without_src.join(","));
+            rest = &tail[end..];
+        } else {
+            rest = tail;
+        }
+    }
+    out.push_str(rest);
+    out.insert_str(0, &format!("{kind},"));
+    out.push(',');
+    out.push_str(target);
+    for option in options.iter().rev() {
+        out.push(',');
+        out.push_str(option);
+    }
+    Some(out)
 }
 
 fn normalize_rule_target<'a>(
@@ -1676,16 +1715,10 @@ fn convert_dns(clash: &Map<String, Value>, opts: &Options) -> Result<Map<String,
         }
     }
 
-    let mut core_ns = convert_nameservers(
+    let base_ns = convert_nameservers(
         clash_dns.and_then(|d| d.get("default-nameserver")),
         true,
     );
-    if core_ns.is_empty() && opts.defaults {
-        core_ns = vec![json!("1.1.1.1"), json!("8.8.8.8")];
-    }
-    if !core_ns.is_empty() {
-        dns.insert("core-ns".to_owned(), Value::Array(core_ns));
-    }
 
     let mut ns = convert_nameservers(
         clash_dns.and_then(|d| d.get("direct-nameserver")),
@@ -1707,6 +1740,12 @@ fn convert_dns(clash: &Map<String, Value>, opts: &Options) -> Result<Map<String,
     }
     if !ns.is_empty() {
         dns.insert("ns".to_owned(), Value::Array(ns));
+    }
+    if !base_ns.is_empty() {
+        dns.insert("base-ns".to_owned(), Value::Array(base_ns));
+    } else if opts.defaults && convert_nameservers(dns.get("ns"), true).is_empty() {
+        // `base-ns` defaults to `ns`, which needs a server that is not a hostname.
+        dns.insert("base-ns".to_owned(), json!(["1.1.1.1", "8.8.8.8"]));
     }
 
     let mut proxy_ns = convert_nameservers(
@@ -1777,7 +1816,8 @@ fn normalize_ipv4_cidr(raw: &str) -> Option<String> {
     Some(format!("{network}/{prefix}"))
 }
 
-fn convert_nameservers(value: Option<&Value>, ip_only: bool) -> Vec<Value> {
+/// The DNS servers that the core supports. With `ip_only`, those that are not hostnames.
+pub fn convert_nameservers(value: Option<&Value>, ip_only: bool) -> Vec<Value> {
     let Some(items) = value.and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -1795,7 +1835,7 @@ fn convert_nameservers(value: Option<&Value>, ip_only: bool) -> Vec<Value> {
         } else {
             stripped
         };
-        if normalized.eq_ignore_ascii_case("system") {
+        if normalized.eq_ignore_ascii_case("system") || normalized.eq_ignore_ascii_case("local") {
             out.push(json!("system"));
             continue;
         }
@@ -1978,4 +2018,26 @@ fn is_valid_fake_ip_filter_entry(pattern: &str) -> bool {
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_clash_rule_names() {
+        let targets = HashSet::from(["DIRECT".to_owned()]);
+        for (clash, own) in [
+            ("GEOIP,CN,DIRECT", "DST-GEOIP,CN,DIRECT"),
+            ("IP-CIDR6,fd00::/8,DIRECT,no-resolve", "DST-IP-CIDR6,fd00::/8,DIRECT,no-resolve"),
+            ("IP-CIDR,10.0.0.0/8,DIRECT,src", "SRC-IP-CIDR,10.0.0.0/8,DIRECT"),
+            ("SRC-GEOIP,CN,DIRECT", "SRC-GEOIP,CN,DIRECT"),
+            (
+                "AND,((IP-CIDR,10.0.0.0/8,src),(NOT,((GEOIP,CN,no-resolve))),(NETWORK,TCP)),DIRECT",
+                "AND,((SRC-IP-CIDR,10.0.0.0/8),(NOT,((DST-GEOIP,CN,no-resolve))),(NETWORK,TCP)),DIRECT",
+            ),
+        ] {
+            assert_eq!(convert_one_rule(clash, &targets, None, &Warnings::default()).as_deref(), Some(own));
+        }
+    }
 }

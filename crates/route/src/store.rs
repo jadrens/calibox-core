@@ -439,6 +439,7 @@ mod tests {
             user_id: None,
             network: "tcp".to_owned(),
             process: None,
+            origin: Default::default(),
         }
     }
 

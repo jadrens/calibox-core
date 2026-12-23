@@ -188,10 +188,9 @@ async fn select_db_persists_group_and_dialer_and_respects_opt_in_dbs() -> Result
             "config": {
                 "data-dir": data_dir,
                 "mode": "rule",
-                "find-process-mode": "always",
-                "enable-persist-runtime-config": false,
-                "enable-save-test-history": false
+                "persist": { "test-history": false, "runtime-config": false }
             },
+            "perf": { "route": { "find-process": "always" } },
             "api": {
                 "enable": true,
                 "listen": controller_addr
@@ -349,10 +348,9 @@ async fn opt_in_config_db_and_history_db_persist_across_restart() -> Result<()> 
             "config": {
                 "data-dir": data_dir,
                 "mode": "rule",
-                "find-process-mode": "always",
-                "enable-persist-runtime-config": true,
-                "enable-save-test-history": true
+                "persist": { "test-history": true, "runtime-config": true }
             },
+            "perf": { "route": { "find-process": "always" } },
             "api": {
                 "enable": true,
                 "listen": controller_addr
@@ -378,7 +376,7 @@ async fn opt_in_config_db_and_history_db_persist_across_restart() -> Result<()> 
             "/configs",
             Some(json!({
                 "mode": "global",
-                "find-process-mode": "strict",
+                "find-process": "on-demand",
                 "sniffing": false,
                 "dns": {
                     "prefer": "ipv4",
@@ -418,7 +416,7 @@ async fn opt_in_config_db_and_history_db_persist_across_restart() -> Result<()> 
         let configs =
             api_json(&client, controller_addr, Method::GET, "/configs", None, 200).await?;
         assert_eq!(configs["mode"], "global");
-        assert_eq!(configs["find-process-mode"], "strict");
+        assert_eq!(configs["find-process"], "on-demand");
         assert_eq!(configs["sniffing"], false);
         assert_eq!(configs["dns"]["prefer"], "ipv4");
         assert_eq!(configs["dns"]["ipv6"], true);
@@ -592,9 +590,9 @@ async fn stat_db_persists_traffic_across_restart_and_honors_selective_switches()
             "config": {
                 "data-dir": data_dir,
                 "mode": "rule",
-                "find-process-mode": "always",
-                "enable-persist-runtime-config": true
+                "persist": { "runtime-config": true }
             },
+            "perf": { "route": { "find-process": "always" } },
             "api": {
                 "enable": true,
                 "listen": controller_addr
@@ -743,10 +741,10 @@ async fn dynamic_persist_toggle_and_overrides_management_work_across_restarts() 
                 "data-dir": data_dir,
                 "mode": "rule",
                 "log-level": "info",
-                "find-process-mode": "always",
-                "enable-persist-runtime-config": false,
-                "enable-unified-delay": false
+                "enable-unified-delay": false,
+                "persist": { "runtime-config": false }
             },
+            "perf": { "route": { "find-process": "always" } },
             "api": {
                 "enable": true,
                 "listen": controller_addr
@@ -832,7 +830,7 @@ async fn dynamic_persist_toggle_and_overrides_management_work_across_restarts() 
 
         stop_core(child1).await?;
 
-        // Restart even though YAML still says enable-persist-runtime-config: false!
+        // Restart even though YAML still says persist.runtime-config: false!
         let child2 = start_core(&cfg_path, socks_addr, controller_addr).await?;
         let cfg2 = api_json(&client, controller_addr, Method::GET, "/configs", None, 200).await?;
         assert_eq!(cfg2["persist-runtime-config"], json!(true));
@@ -899,7 +897,7 @@ async fn allow_lan_rebinds_local_proxies_and_survives_restart() -> Result<()> {
         let cfg = json!({
             "config": {
                 "data-dir": dir.path().join("data"),
-                "enable-persist-runtime-config": true
+                "persist": { "runtime-config": true }
             },
             "api": { "enable": true, "listen": controller_addr },
             "dns": { "enable": false },

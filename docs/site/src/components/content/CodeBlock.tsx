@@ -1,31 +1,9 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Box, Button, IconButton, Tooltip, Typography } from "@mui/material";
+import { Box, Button, IconButton, Tooltip } from "@mui/material";
 import ContentCopyIcon from "@mui/icons-material/ContentCopy";
 import CheckIcon from "@mui/icons-material/Check";
-import {
-  mdiBash,
-  mdiCodeBraces,
-  mdiCodeJson,
-  mdiCodeTags,
-  mdiCogOutline,
-  mdiFileDocumentOutline,
-  mdiLanguageC,
-  mdiLanguageCpp,
-  mdiLanguageCss3,
-  mdiLanguageGo,
-  mdiLanguageHtml5,
-  mdiLanguageJava,
-  mdiLanguageJavascript,
-  mdiLanguageLua,
-  mdiLanguageMarkdown,
-  mdiLanguagePython,
-  mdiLanguageRust,
-  mdiLanguageTypescript,
-  mdiSitemapOutline,
-} from "@mdi/js";
-import { Icon } from "@mdi/react";
 import ShellHighlighter from "./ShellHighlighter";
 import { UI_STRINGS, type Locale } from "@lib/i18n";
 
@@ -38,109 +16,16 @@ interface CodeBlockProps {
   locale?: Locale;
 }
 
-const languageColorsLight: Record<string, string> = {
-  javascript: "#c49c08",
-  js: "#c49c08",
-  typescript: "#2565ae",
-  ts: "#2565ae",
-  python: "#2e6dad",
-  py: "#2e6dad",
-  bash: "#2e8c1c",
-  sh: "#2e8c1c",
-  shell: "#2e8c1c",
-  zsh: "#2e8c1c",
-  console: "#2e8c1c",
-  terminal: "#2e8c1c",
-  html: "#c23d1e",
-  css: "#3d2666",
-  json: "#444444",
-  yaml: "#cb171e",
-  yml: "#cb171e",
-  toml: "#9c4221",
-  ini: "#5a6778",
-  conf: "#2e8c1c",
-  md: "#2565ae",
-  markdown: "#2565ae",
-  txt: "#6d778a",
-  text: "#6d778a",
-  lua: "#000080",
-  mermaid: "#d93675",
-  rust: "#b85c32",
-  rs: "#b85c32",
-  go: "#0095c2",
-  java: "#8a4b1c",
-  cpp: "#c93068",
-  c: "#444444",
-};
+/** A first line longer than this can reach the label and the copy button. */
+const LONG_FIRST_LINE = 60;
 
-const languageColorsDark: Record<string, string> = {
-  javascript: "#f7df1e",
-  js: "#f7df1e",
-  typescript: "#3178c6",
-  ts: "#3178c6",
-  python: "#3572a5",
-  py: "#3572a5",
-  bash: "#4eaa25",
-  sh: "#4eaa25",
-  shell: "#4eaa25",
-  zsh: "#4eaa25",
-  console: "#4eaa25",
-  terminal: "#4eaa25",
-  html: "#e34c26",
-  css: "#7c5cbf",
-  json: "#bbbbbb",
-  yaml: "#e06c75",
-  yml: "#e06c75",
-  toml: "#d19a66",
-  ini: "#abb2bf",
-  conf: "#4eaa25",
-  md: "#61afef",
-  markdown: "#61afef",
-  txt: "#9a9a9a",
-  text: "#9a9a9a",
-  lua: "#569cd6",
-  mermaid: "#ff6ea1",
-  rust: "#dea584",
-  rs: "#dea584",
-  go: "#00add8",
-  java: "#b07219",
-  cpp: "#f34b7d",
-  c: "#cccccc",
-};
-
-const languageIcons: Record<string, string> = {
-  javascript: mdiLanguageJavascript,
-  js: mdiLanguageJavascript,
-  typescript: mdiLanguageTypescript,
-  ts: mdiLanguageTypescript,
-  python: mdiLanguagePython,
-  py: mdiLanguagePython,
-  bash: mdiBash,
-  sh: mdiBash,
-  shell: mdiBash,
-  zsh: mdiBash,
-  console: mdiBash,
-  terminal: mdiBash,
-  html: mdiLanguageHtml5,
-  css: mdiLanguageCss3,
-  json: mdiCodeJson,
-  yaml: mdiCodeBraces,
-  yml: mdiCodeBraces,
-  toml: mdiCogOutline,
-  ini: mdiCogOutline,
-  conf: mdiCogOutline,
-  md: mdiLanguageMarkdown,
-  markdown: mdiLanguageMarkdown,
-  txt: mdiFileDocumentOutline,
-  text: mdiFileDocumentOutline,
-  lua: mdiLanguageLua,
-  mermaid: mdiSitemapOutline,
-  rust: mdiLanguageRust,
-  rs: mdiLanguageRust,
-  go: mdiLanguageGo,
-  java: mdiLanguageJava,
-  cpp: mdiLanguageCpp,
-  c: mdiLanguageC,
+const LANGUAGE_NAMES: Record<string, string> = {
+  yaml: "YAML",
+  yml: "YAML",
+  json: "JSON",
+  ini: "INI",
+  lua: "Lua",
+  c: "C",
 };
 
 const SHELL_LANGUAGES = new Set(["bash", "sh", "shell", "zsh", "console", "terminal"]);
@@ -163,6 +48,8 @@ export default function CodeBlock({ children, className, locale = "zh" }: CodeBl
 
   const codeText = useMemo(() => extractText(children), [children]);
 
+  const label = SHELL_LANGUAGES.has(language) ? "Shell" : (LANGUAGE_NAMES[language] ?? "");
+  const longFirstLine = codeText.split("\n", 1)[0].length > LONG_FIRST_LINE;
   const lineCount = codeText.trimEnd().split("\n").length;
   const collapsible = lineCount > COLLAPSE_LINES;
 
@@ -214,48 +101,41 @@ export default function CodeBlock({ children, className, locale = "zh" }: CodeBl
   return (
     <Box
       sx={{
-        "--code-icon": languageColorsLight[language] ?? "#6d6d6d",
-        "--code-hover-text": "#000",
-        "--code-hover-bg": "rgba(0,0,0,0.05)",
         "--code-bg": "#ffffff",
-        "--code-header-bg": "#ebebeb",
-        "--code-border": "#e0e0e0",
-        "--code-muted": "#6d6d6d",
-        "--code-text": "#24292e",
-        "--code-keyword": "#d73a49",
-        "--code-string": "#032f62",
-        "--code-number": "#005cc5",
-        "--code-comment": "#6a737d",
-        "--code-function": "#6f42c1",
-        "--code-class": "#22863a",
-        "--code-variable": "#e36209",
-        "--code-operator": "#005cc5",
-        "--code-property": "#005cc5",
-        "--code-builtin": "#22863a",
+        "--code-border": "#dfe6f0",
+        "--code-text": "#2c3340",
+        "--code-faint": "#aeb7c6",
+        "--code-comment": "#667085",
+        "--code-property": "#2f6cb3",
+        "--code-string": "#3a7556",
+        "--code-number": "#a25a1c",
+        "--code-keyword": "#a25a1c",
+        "--code-function": "#7650a5",
+        "--code-class": "#7650a5",
+        "--code-variable": "#a25a1c",
+        "--code-operator": "#667085",
+        "--code-builtin": "#2f6cb3",
         "html[data-theme='dark'] &": {
-          "--code-icon": languageColorsDark[language] ?? "#808080",
-          "--code-hover-text": "#fff",
-          "--code-hover-bg": "rgba(255,255,255,0.1)",
-          "--code-bg": "#1e1e1e",
-          "--code-header-bg": "#252526",
-          "--code-border": "#3c3c3c",
-          "--code-muted": "#9a9a9a",
-          "--code-text": "#d4d4d4",
-          "--code-keyword": "#569cd6",
-          "--code-string": "#ce9178",
-          "--code-number": "#569cd6",
-          "--code-comment": "#8b949e",
-          "--code-function": "#dcdcaa",
-          "--code-class": "#4ec9b0",
-          "--code-variable": "#9cdcfe",
-          "--code-operator": "#d4d4d4",
-          "--code-property": "#9cdcfe",
-          "--code-builtin": "#4ec9b0",
+          "--code-bg": "#242424",
+          "--code-border": "#383838",
+          "--code-text": "#e3dfda",
+          "--code-faint": "#5f6266",
+          "--code-comment": "#9c9fa5",
+          "--code-property": "#9dbce4",
+          "--code-string": "#a5c9a8",
+          "--code-number": "#dcb185",
+          "--code-keyword": "#dcb185",
+          "--code-function": "#c4b0e6",
+          "--code-class": "#c4b0e6",
+          "--code-variable": "#dcb185",
+          "--code-operator": "#9c9fa5",
+          "--code-builtin": "#9dbce4",
         },
+        position: "relative",
         mb: 2.5,
         minWidth: 0,
         maxWidth: "100%",
-        borderRadius: 1.5,
+        borderRadius: 2.5,
         overflow: "hidden",
         bgcolor: "var(--code-bg)",
         border: 1,
@@ -280,29 +160,21 @@ export default function CodeBlock({ children, className, locale = "zh" }: CodeBl
     >
       <Box
         sx={{
+          position: "absolute",
+          zIndex: 1,
+          top: 6,
+          right: 6,
           display: "flex",
-          justifyContent: "space-between",
           alignItems: "center",
-          px: 1.5,
-          py: 0.5,
-          bgcolor: "var(--code-header-bg)",
-          borderBottom: 1,
-          borderColor: "var(--code-border)",
+          gap: 0.5,
+          pl: 1,
+          borderRadius: 1.5,
+          bgcolor: "var(--code-bg)",
+          color: "var(--code-comment)",
         }}
       >
-        <Box sx={{ display: "flex", alignItems: "center", gap: 0.75 }}>
-          <Icon path={languageIcons[language] || mdiCodeTags} size={0.6} color="var(--code-icon)" />
-          <Typography
-            variant="caption"
-            sx={{
-              color: "var(--code-muted)",
-              fontFamily: '"JetBrains Mono", Consolas, monospace',
-              fontSize: "0.72rem",
-              lineHeight: 1,
-            }}
-          >
-            {language || "text"}
-          </Typography>
+        <Box component="span" sx={{ fontSize: "0.7rem", fontWeight: 500, lineHeight: 1, userSelect: "none" }}>
+          {label}
         </Box>
         <Tooltip title={copied ? s.copied : s.copy}>
           <IconButton
@@ -312,15 +184,13 @@ export default function CodeBlock({ children, className, locale = "zh" }: CodeBl
             size="small"
             aria-label={copied ? s.copied : s.copy}
             sx={{
-              color: "var(--code-muted)",
-              p: 0.5,
-              "&:hover": {
-                color: "var(--code-hover-text)",
-                bgcolor: "var(--code-hover-bg)",
-              },
+              p: 0.75,
+              borderRadius: 1.5,
+              color: copied ? "var(--code-string)" : "inherit",
+              "&:hover": { color: "var(--code-text)", bgcolor: "action.hover" },
             }}
           >
-            {copied ? <CheckIcon sx={{ fontSize: 14 }} /> : <ContentCopyIcon sx={{ fontSize: 14 }} />}
+            {copied ? <CheckIcon sx={{ fontSize: 15 }} /> : <ContentCopyIcon sx={{ fontSize: 15 }} />}
           </IconButton>
         </Tooltip>
       </Box>
@@ -331,6 +201,8 @@ export default function CodeBlock({ children, className, locale = "zh" }: CodeBl
         sx={{
           display: "block",
           width: "100%",
+          containerType: "inline-size",
+          "&::-webkit-scrollbar-corner": { bgcolor: "transparent" },
           overflowX: "auto",
           overflowY: collapsible && !expanded ? "auto" : "visible",
           maxHeight: collapsible && !expanded ? "min(60dvh, 560px)" : undefined,
@@ -346,13 +218,16 @@ export default function CodeBlock({ children, className, locale = "zh" }: CodeBl
             minWidth: "100%",
             boxSizing: "border-box",
             m: 0,
-            px: 2,
-            py: 1.5,
+            pl: 2.25,
+            pr: longFirstLine ? 12 : 2.25,
+            py: 1.75,
             bgcolor: "transparent",
             borderRadius: 0,
             fontFamily: '"JetBrains Mono", Consolas, monospace',
-            fontSize: "0.84rem",
-            lineHeight: 1.62,
+            fontSize: "0.8rem",
+            // Otherwise `//` and `->` are drawn as one symbol.
+            fontVariantLigatures: "none",
+            lineHeight: "1.4rem",
             whiteSpace: "pre",
             color: "var(--code-text)",
           },
@@ -373,8 +248,21 @@ export default function CodeBlock({ children, className, locale = "zh" }: CodeBl
             "& .hljs-property, & .hljs-attr, & .hljs-attribute": {
               color: "var(--code-property)",
             },
-            // Same colours as active options, only darker.
-            "& .doc-commented-option": { opacity: 0.7 },
+            // Active keys stand out from the commented-out ones.
+            "& .hljs-attr": { fontWeight: 600 },
+            "& .doc-commented-option .hljs-attr": { fontWeight: 400 },
+            "& :has(> .doc-commented-option) > .hljs-comment, & .doc-note-hash": { color: "var(--code-faint)" },
+            // Reads as text, and is narrower than code, so that fewer lines need scrolling.
+            "& .doc-note": {
+              // Long descriptions wrap in their own column. They start 46 characters in.
+              display: "inline-block",
+              verticalAlign: "top",
+              maxWidth: "max(18rem, calc(100cqw - 25.5rem))",
+              whiteSpace: "normal",
+              fontFamily: '"Inter", "PingFang SC", "Noto Sans SC", system-ui, sans-serif',
+              fontSize: "0.79rem",
+              color: "var(--code-comment)",
+            },
             "& .doc-key-link": {
               textDecoration: "none",
               borderRadius: "3px",
@@ -393,7 +281,7 @@ export default function CodeBlock({ children, className, locale = "zh" }: CodeBl
           size="small"
           aria-expanded={expanded}
           onClick={() => setExpanded((v) => !v)}
-          sx={{ borderRadius: 0, borderTop: 1, borderColor: "var(--code-border)" }}
+          sx={{ borderRadius: 0, borderTop: 1, borderColor: "var(--code-border)", color: "var(--code-comment)", fontSize: "0.78rem" }}
         >
           {expanded ? s.collapse : s.expand(lineCount)}
         </Button>

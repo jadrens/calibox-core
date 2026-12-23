@@ -29,7 +29,9 @@ fn main() -> Result<()> {
             .with(
                 tracing_subscriber::fmt::layer().with_filter(
                     tracing_subscriber::filter::filter_fn(|meta| {
-                        calibox_webapi::monitor::allows_tracing_level(meta.level())
+                        // Reports every idle WireGuard peer as an error.
+                        !meta.target().starts_with("boringtun")
+                            && calibox_webapi::monitor::allows_tracing_level(meta.level())
                     }),
                 ),
             )

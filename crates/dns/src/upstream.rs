@@ -2,13 +2,18 @@ use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
-use super::debug::AnswerCache;
+use super::{
+    debug::AnswerCache,
+    dial::{Dial, FindOutbound, Peer, PoolKey, QueryNode},
+    filter::RuleFilter,
+};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use bytes::Bytes;
+use calibox_transport::Stream;
 use hickory_proto::{
     op::{Message, MessageType, OpCode, Query, ResponseCode},
     rr::{
@@ -28,7 +33,6 @@ use rustls::{
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{TcpStream, UdpSocket},
     task::JoinSet,
     time::timeout,
 };
@@ -48,7 +52,7 @@ struct PooledStream<S> {
 }
 
 struct StreamPool<S> {
-    idle: Mutex<HashMap<SocketAddr, Vec<PooledStream<S>>>>,
+    idle: Mutex<HashMap<PoolKey, Vec<PooledStream<S>>>>,
 }
 
 impl<S> Default for StreamPool<S> {
@@ -60,23 +64,23 @@ impl<S> Default for StreamPool<S> {
 }
 
 impl<S> StreamPool<S> {
-    fn take(&self, addr: SocketAddr) -> Option<S> {
+    fn take(&self, key: &PoolKey) -> Option<S> {
         let now = Instant::now();
         let mut map = self.idle.lock();
-        let list = map.get_mut(&addr)?;
+        let list = map.get_mut(key)?;
         while let Some(entry) = list.pop() {
             if now.saturating_duration_since(entry.last_used) < POOL_IDLE_TTL {
                 return Some(entry.stream);
             }
         }
-        map.remove(&addr);
+        map.remove(key);
         None
     }
 
-    fn put(&self, addr: SocketAddr, stream: S) {
+    fn put(&self, key: PoolKey, stream: S) {
         let now = Instant::now();
         let mut map = self.idle.lock();
-        let list = map.entry(addr).or_default();
+        let list = map.entry(key).or_default();
         list.retain(|e| now.saturating_duration_since(e.last_used) < POOL_IDLE_TTL);
         if list.len() < MAX_IDLE_CONNS_PER_ADDR {
             list.push(PooledStream {
@@ -99,14 +103,14 @@ struct PooledDohConn {
 
 #[derive(Default)]
 struct DohPool {
-    idle: Mutex<HashMap<SocketAddr, Vec<PooledDohConn>>>,
+    idle: Mutex<HashMap<PoolKey, Vec<PooledDohConn>>>,
 }
 
 impl DohPool {
-    fn take(&self, addr: SocketAddr) -> Option<PooledDohConn> {
+    fn take(&self, key: &PoolKey) -> Option<PooledDohConn> {
         let now = Instant::now();
         let mut map = self.idle.lock();
-        let list = map.get_mut(&addr)?;
+        let list = map.get_mut(key)?;
         while let Some(entry) = list.pop() {
             if now.saturating_duration_since(entry.last_used) < POOL_IDLE_TTL
                 && !entry.sender.is_closed()
@@ -114,18 +118,18 @@ impl DohPool {
                 return Some(entry);
             }
         }
-        map.remove(&addr);
+        map.remove(key);
         None
     }
 
-    fn put(&self, addr: SocketAddr, mut conn: PooledDohConn) {
+    fn put(&self, key: PoolKey, mut conn: PooledDohConn) {
         if conn.sender.is_closed() {
             return;
         }
         let now = Instant::now();
         conn.last_used = now;
         let mut map = self.idle.lock();
-        let list = map.entry(addr).or_default();
+        let list = map.entry(key).or_default();
         list.retain(|e| {
             now.saturating_duration_since(e.last_used) < POOL_IDLE_TTL && !e.sender.is_closed()
         });
@@ -146,8 +150,8 @@ struct DoqPoolState {
     generation: u64,
     next_flight: u64,
     endpoints: (Option<quinn::Endpoint>, Option<quinn::Endpoint>),
-    conns: HashMap<SocketAddr, quinn::Connection>,
-    in_flight: HashMap<SocketAddr, (u64, tokio::sync::watch::Receiver<DoqFlightResult>)>,
+    conns: HashMap<PoolKey, quinn::Connection>,
+    in_flight: HashMap<PoolKey, (u64, tokio::sync::watch::Receiver<DoqFlightResult>)>,
 }
 
 #[derive(Default)]
@@ -157,7 +161,7 @@ struct DoqPool {
 
 struct DoqInFlightGuard<'a> {
     pool: &'a DoqPool,
-    addr: SocketAddr,
+    key: PoolKey,
     flight_id: u64,
 }
 
@@ -166,10 +170,10 @@ impl Drop for DoqInFlightGuard<'_> {
         let mut state = self.state_lock();
         if state
             .in_flight
-            .get(&self.addr)
+            .get(&self.key)
             .is_some_and(|(id, _)| *id == self.flight_id)
         {
-            state.in_flight.remove(&self.addr);
+            state.in_flight.remove(&self.key);
         }
     }
 }
@@ -209,34 +213,42 @@ impl DoqPool {
 
     async fn get_or_connect(
         &self,
-        addr: SocketAddr,
+        peer: &Peer,
         sni: &str,
         quic_config: &quinn::ClientConfig,
-        bind: &calibox_transport::net::BindOptions,
+        dial: &Dial,
     ) -> Result<(quinn::Connection, bool)> {
+        let key = dial.key(peer);
         let (endpoint, generation, flight_id, tx) = loop {
             let wait_rx = {
                 let mut state = self.state.lock();
-                if let Some(conn) = state.conns.get(&addr) {
+                if let Some(conn) = state.conns.get(&key) {
                     if conn.close_reason().is_none() {
                         return Ok((conn.clone(), true));
                     }
-                    state.conns.remove(&addr);
+                    state.conns.remove(&key);
                 }
-                if let Some((_, rx)) = state.in_flight.get(&addr) {
+                if let Some((_, rx)) = state.in_flight.get(&key) {
                     Some(rx.clone())
                 } else {
-                    let endpoint = Self::endpoint_for_locked(
-                        &mut state.endpoints,
-                        addr.is_ipv6(),
-                        quic_config,
-                        bind,
-                    )?;
+                    // Direct connections share a socket per address family.
+                    let endpoint = match (&dial.node, peer) {
+                        (None, Peer::Ip(addr)) => Some((
+                            Self::endpoint_for_locked(
+                                &mut state.endpoints,
+                                addr.is_ipv6(),
+                                quic_config,
+                                &dial.bind,
+                            )?,
+                            *addr,
+                        )),
+                        _ => None,
+                    };
                     let flight_id = state.next_flight;
                     state.next_flight = state.next_flight.wrapping_add(1);
                     let generation = state.generation;
                     let (tx, rx) = tokio::sync::watch::channel(None);
-                    state.in_flight.insert(addr, (flight_id, rx));
+                    state.in_flight.insert(key.clone(), (flight_id, rx));
                     break (endpoint, generation, flight_id, tx);
                 }
             };
@@ -258,29 +270,33 @@ impl DoqPool {
 
         let _guard = DoqInFlightGuard {
             pool: self,
-            addr,
+            key: key.clone(),
             flight_id,
         };
-        let connecting = match endpoint.connect(addr, sni) {
-            Ok(connecting) => connecting,
-            Err(err) => {
-                let _ = tx.send(Some(Err(err.to_string())));
-                return Err(err.into());
-            }
+        let connect = async {
+            let (endpoint, addr) = match endpoint {
+                Some(endpoint) => endpoint,
+                None => dial.quic_endpoint(peer).await?,
+            };
+            Ok::<_, anyhow::Error>(
+                endpoint
+                    .connect_with(quic_config.clone(), addr, sni)?
+                    .await?,
+            )
         };
-        match connecting.await {
+        match connect.await {
             Ok(conn) => {
                 {
                     let mut state = self.state.lock();
                     if state
                         .in_flight
-                        .get(&addr)
+                        .get(&key)
                         .is_some_and(|(id, _)| *id == flight_id)
                     {
-                        state.in_flight.remove(&addr);
+                        state.in_flight.remove(&key);
                     }
                     if state.generation == generation {
-                        state.conns.insert(addr, conn.clone());
+                        state.conns.insert(key, conn.clone());
                     } else {
                         conn.close(quinn::VarInt::from_u32(0), b"");
                     }
@@ -290,19 +306,19 @@ impl DoqPool {
             }
             Err(err) => {
                 let _ = tx.send(Some(Err(err.to_string())));
-                Err(err.into())
+                Err(err)
             }
         }
     }
 
-    fn evict_if_same(&self, addr: SocketAddr, stable_id: usize) {
+    fn evict_if_same(&self, key: &PoolKey, stable_id: usize) {
         let mut state = self.state.lock();
         if state
             .conns
-            .get(&addr)
+            .get(key)
             .is_some_and(|c| c.stable_id() == stable_id)
         {
-            state.conns.remove(&addr);
+            state.conns.remove(key);
         }
     }
 
@@ -331,6 +347,8 @@ enum HostTarget {
 #[derive(Clone)]
 enum Transport {
     System,
+    /// The network behind an outbound, asked before the other servers.
+    Outbound(String),
     Udp {
         host: HostTarget,
         port: u16,
@@ -338,14 +356,14 @@ enum Transport {
     Tcp {
         host: HostTarget,
         port: u16,
-        pool: Arc<StreamPool<TcpStream>>,
+        pool: Arc<StreamPool<Stream>>,
     },
     Dot {
         host: HostTarget,
         port: u16,
         sni: String,
         tls: Arc<ClientConfig>,
-        pool: Arc<StreamPool<TlsStream<TcpStream>>>,
+        pool: Arc<StreamPool<TlsStream<Stream>>>,
     },
     Doh {
         host: HostTarget,
@@ -367,7 +385,7 @@ enum Transport {
 impl Transport {
     fn clear_pool(&self) {
         match self {
-            Transport::System | Transport::Udp { .. } => {}
+            Transport::System | Transport::Outbound(_) | Transport::Udp { .. } => {}
             Transport::Tcp { pool, .. } => pool.clear(),
             Transport::Dot { pool, .. } => pool.clear(),
             Transport::Doh { pool, .. } => pool.clear(),
@@ -382,6 +400,108 @@ struct Upstream {
     transport: Transport,
 }
 
+/// `dns-filter`. An answer is invalid if a rule matches any of its addresses.
+#[derive(Clone, Default)]
+pub(crate) struct AnswerFilter {
+    pub(crate) rules: RuleFilter,
+    /// What clients get if a rule leaves no valid answer, for each rule.
+    codes: Arc<Vec<ResponseCode>>,
+}
+
+/// The error for an answer that `dns-filter` rejects.
+#[derive(Debug)]
+pub(crate) struct Rejected {
+    /// The first matching rule of the list.
+    rule: usize,
+    pub(crate) code: ResponseCode,
+}
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the answer is rejected by rule {} of dns-filter", self.rule + 1)
+    }
+}
+
+impl std::error::Error for Rejected {}
+
+/// Splits the response code off the end of a `dns-filter` rule. The default is `NXDOMAIN`.
+fn split_code(rule: String) -> (String, ResponseCode) {
+    if let Some((condition, code)) = rule.rsplit_once(',')
+        // In `DOMAIN-KEYWORD,refused`, the last field is the keyword.
+        && condition.contains(',')
+        && let Some(code) = match code.trim().to_ascii_uppercase().as_str() {
+            "NXDOMAIN" => Some(ResponseCode::NXDomain),
+            "REFUSED" => Some(ResponseCode::Refused),
+            "NOTIMP" => Some(ResponseCode::NotImp),
+            "SERVFAIL" => Some(ResponseCode::ServFail),
+            "FORMERR" => Some(ResponseCode::FormErr),
+            _ => None,
+        }
+    {
+        return (condition.to_owned(), code);
+    }
+    (rule, ResponseCode::NXDomain)
+}
+
+impl AnswerFilter {
+    pub(crate) fn new(rules: Vec<String>) -> Self {
+        let (rules, codes) = rules.into_iter().map(split_code).unzip();
+        Self {
+            rules: RuleFilter::new(rules),
+            codes: Arc::new(codes),
+        }
+    }
+
+    /// Fails with [`Rejected`] if a rule matches any of the addresses.
+    pub(crate) fn check(&self, host: &str, ips: impl IntoIterator<Item = IpAddr>) -> Result<()> {
+        if self.rules.is_empty() {
+            return Ok(());
+        }
+        let rule = ips
+            .into_iter()
+            .filter_map(|ip| self.rules.first_match(host, Some(ip.to_canonical())))
+            .min();
+        match rule {
+            Some(rule) => Err(Rejected { rule, code: self.codes[rule] }.into()),
+            None => Ok(()),
+        }
+    }
+
+    /// The code of the first rule that rejects every address of the name.
+    pub(crate) fn blocks(&self, host: &str) -> Option<ResponseCode> {
+        let rule = self.rules.first_match(host, None)?;
+        Some(self.codes[rule])
+    }
+
+    fn check_message(&self, request: &Message, answer: &Message) -> Result<()> {
+        let Some(query) = request.queries().first() else {
+            return Ok(());
+        };
+        let ips = answer.answers().iter().filter_map(|record| match record.data() {
+            Some(RData::A(A(ip))) => Some(IpAddr::V4(*ip)),
+            Some(RData::AAAA(AAAA(ip))) => Some(IpAddr::V6(*ip)),
+            _ => None,
+        });
+        self.check(&query.name().to_ascii(), ips)
+    }
+
+    /// The same check for an OS lookup, which returns the A and AAAA answers together.
+    pub(crate) fn retain_valid(&self, host: &str, ips: &mut Vec<IpAddr>) -> Result<()> {
+        let v4 = self.check(host, ips.iter().copied().filter(IpAddr::is_ipv4));
+        let v6 = self.check(host, ips.iter().copied().filter(IpAddr::is_ipv6));
+        ips.retain(|ip| if ip.is_ipv4() { v4.is_ok() } else { v6.is_ok() });
+        if ips.is_empty() { v4.and(v6) } else { Ok(()) }
+    }
+}
+
+/// How a list of servers is queried and which answers count.
+#[derive(Clone, Default)]
+pub(crate) struct QueryPolicy {
+    /// Ask one server at a time, for this long. `None` asks all at once.
+    pub(crate) fallback: Option<Duration>,
+    pub(crate) filter: AnswerFilter,
+}
+
 #[derive(Clone)]
 pub(crate) struct UpstreamPool {
     servers: Arc<Vec<Upstream>>,
@@ -389,18 +509,21 @@ pub(crate) struct UpstreamPool {
     bootstrap_cache: Arc<AnswerCache>,
     system_cache: Arc<AnswerCache>,
     bind: calibox_transport::net::BindOptions,
+    policy: QueryPolicy,
+    outbounds: Arc<OnceLock<Box<FindOutbound>>>,
 }
 
 impl UpstreamPool {
     #[allow(dead_code)]
     pub(crate) fn new(nameservers: &[String], default_nameservers: &[String]) -> Result<Self> {
-        Self::new_with_interface(nameservers, default_nameservers, None)
+        Self::new_with_policy(nameservers, default_nameservers, None, QueryPolicy::default())
     }
 
-    pub(crate) fn new_with_interface(
+    pub(crate) fn new_with_policy(
         nameservers: &[String],
         default_nameservers: &[String],
         interface: Option<&str>,
+        policy: QueryPolicy,
     ) -> Result<Self> {
         if let Some(iface) = interface {
             calibox_transport::net::validate_interface_name(iface)?;
@@ -410,7 +533,7 @@ impl UpstreamPool {
         for (i, raw) in default_nameservers.iter().enumerate() {
             bootstrap.push(
                 parse_upstream(raw, true)
-                    .with_context(|| format!("dns.core-ns[{i}] {raw:?}"))?,
+                    .with_context(|| format!("dns.base-ns[{i}] {raw:?}"))?,
             );
         }
         let mut servers = Vec::with_capacity(nameservers.len());
@@ -428,7 +551,7 @@ impl UpstreamPool {
             .any(|u| matches!(u.host_port(), Some((HostTarget::Ip(_), _))));
         if has_domain_server && !has_ip_bootstrap {
             tracing::warn!(
-                "domain-based DNS upstream configured without IP-based core-ns; bootstrap will fall back to unmarked OS getaddrinfo (risk of recursion under TUN)"
+                "domain-based DNS upstream configured without an IP-based server in base-ns or ns; bootstrap will fall back to unmarked OS getaddrinfo (risk of recursion under TUN)"
             );
         }
         Ok(Self {
@@ -440,11 +563,53 @@ impl UpstreamPool {
             )),
             system_cache: Arc::new(AnswerCache::default()),
             bind,
+            policy,
+            outbounds: Arc::default(),
+        })
+    }
+
+    /// Servers that are only asked through an outbound, which looks up their hostnames itself.
+    pub(crate) fn for_tunnel(servers: &[String], fallback: Duration) -> Result<Self> {
+        let mut parsed = Vec::with_capacity(servers.len());
+        for (i, raw) in servers.iter().enumerate() {
+            let server = parse_upstream(raw, false).with_context(|| format!("dns[{i}] {raw:?}"))?;
+            ensure!(
+                !matches!(server.transport, Transport::System | Transport::Outbound(_)),
+                "dns[{i}]: {} cannot be reached through a tunnel",
+                server.label
+            );
+            parsed.push(server);
+        }
+        Ok(Self {
+            servers: Arc::new(parsed),
+            bootstrap: Arc::default(),
+            bootstrap_cache: Arc::default(),
+            system_cache: Arc::default(),
+            bind: Default::default(),
+            policy: QueryPolicy {
+                fallback: Some(fallback),
+                ..Default::default()
+            },
+            outbounds: Arc::default(),
+        })
+    }
+
+    /// The servers that are given by address.
+    pub(crate) fn server_ips(&self) -> impl Iterator<Item = IpAddr> {
+        self.servers.iter().filter_map(|server| match server.host_port() {
+            Some((HostTarget::Ip(ip), _)) => Some(*ip),
+            _ => None,
         })
     }
 
     pub(crate) fn is_configured(&self) -> bool {
         !self.servers.is_empty()
+    }
+
+    /// Enough for every server to be asked, with some time to look up their hostnames.
+    pub(crate) fn total_timeout(&self) -> Duration {
+        let before_last = self.servers.len().saturating_sub(1) as u32;
+        self.policy.fallback.unwrap_or_default() * before_last + 2 * UPSTREAM_TIMEOUT
     }
 
     pub(crate) fn uses_system(&self) -> bool {
@@ -469,6 +634,7 @@ impl UpstreamPool {
         request: &Message,
         ipv6: bool,
         usable: F,
+        node: Option<&QueryNode>,
     ) -> Result<Message>
     where
         F: Fn(IpAddr) -> bool + Send + Sync + Clone + 'static,
@@ -477,8 +643,63 @@ impl UpstreamPool {
             !self.servers.is_empty(),
             "no upstream nameserver configured"
         );
-        self.exchange_group(&self.servers, request, ipv6, usable)
+        let (own, others): (Vec<_>, Vec<_>) = (self.servers.iter().cloned())
+            .partition(|server| matches!(server.transport, Transport::Outbound(_)));
+        if let Some(answer) = self.ask_outbounds(&own, request, others.is_empty(), node).await? {
+            return Ok(answer);
+        }
+        self.exchange_group(&others, request, ipv6, usable, node)
             .await
+    }
+
+    pub(crate) fn set_outbounds(&self, find: Box<FindOutbound>) {
+        let _ = self.outbounds.set(find);
+    }
+
+    /// Asks the `ts://` servers. They come first whatever the order is, because other servers
+    /// would say that the names of a private network do not exist. `None` means that the name
+    /// belongs to none of these networks. After an error the other servers are not asked, so that
+    /// they do not see private names.
+    async fn ask_outbounds(
+        &self,
+        servers: &[Upstream],
+        request: &Message,
+        any: bool,
+        node: Option<&QueryNode>,
+    ) -> Result<Option<Message>> {
+        let mut failure = None;
+        for server in servers {
+            let Transport::Outbound(name) = &server.transport else {
+                continue;
+            };
+            let ask = async {
+                let find = self.outbounds.get().context("outbounds are not available here")?;
+                // A name whose connections go there is worth waiting for.
+                let wait = any || node.is_some_and(|node| *node.name == **name);
+                let answer = find(name)?.query_dns(request.to_vec()?, any, wait).await?;
+                let answer = answer.map(|answer| Message::from_vec(&answer)).transpose()?;
+                if let Some(answer) = &answer {
+                    self.policy.filter.check_message(request, answer)?;
+                }
+                anyhow::Ok(answer)
+            };
+            let answer = timeout(UPSTREAM_TIMEOUT, ask).await;
+            match answer.with_context(|| format!("DNS upstream {} timed out", server.label)) {
+                Ok(Ok(Some(answer))) => return Ok(Some(answer)),
+                Ok(Ok(None)) => {}
+                Ok(Err(error)) | Err(error) => {
+                    tracing::debug!(upstream = %server.label, %error, "DNS upstream query failed");
+                    failure = Some(error);
+                }
+            }
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => {
+                ensure!(!any, "no DNS server for this name");
+                Ok(None)
+            }
+        }
     }
 
     pub(crate) async fn lookup_ips<F>(
@@ -486,6 +707,7 @@ impl UpstreamPool {
         host: &str,
         ipv6: bool,
         usable: F,
+        node: Option<&QueryNode>,
     ) -> Result<(Vec<IpAddr>, Duration)>
     where
         F: Fn(IpAddr) -> bool + Send + Sync + Clone + 'static,
@@ -495,7 +717,7 @@ impl UpstreamPool {
         name.set_fqdn(true);
         let q4 = make_query(name.clone(), RecordType::A);
         if !ipv6 {
-            let r4 = self.exchange(&q4, false, usable.clone()).await?;
+            let r4 = self.exchange(&q4, false, usable.clone(), node).await?;
             return Ok((extract_ips(&r4, false, &usable), answer_ttl(&r4)));
         }
         let q6 = make_query(name, RecordType::AAAA);
@@ -503,8 +725,8 @@ impl UpstreamPool {
         let started = Instant::now();
         let mut ttl = Duration::MAX;
         let (res4, res6) = tokio::join!(
-            self.exchange(&q4, true, usable.clone()),
-            self.exchange(&q6, true, usable.clone())
+            self.exchange(&q4, true, usable.clone(), node),
+            self.exchange(&q6, true, usable.clone(), node)
         );
         let mut ips = Vec::new();
         let mut seen = HashSet::new();
@@ -536,60 +758,55 @@ impl UpstreamPool {
         request: &Message,
         ipv6: bool,
         usable: F,
+        node: Option<&QueryNode>,
     ) -> Result<Message>
     where
         F: Fn(IpAddr) -> bool + Send + Sync + Clone + 'static,
     {
-        if group.len() == 1 {
-            let addrs = self.resolve_upstream(&group[0], ipv6, &usable).await?;
-            return exchange_with_addrs(
-                &group[0],
-                &addrs,
-                request,
-                ipv6,
-                &usable,
-                &self.system_cache,
-                &self.bind,
-            )
-            .await;
-        }
         // NSS can only answer address queries. An empty synthetic answer must
-        // not cancel the network resolvers for other types.
+        // not cancel the network resolvers for other types. It also cannot send
+        // queries through an outbound.
         let skip_system = group
             .iter()
             .any(|server| !matches!(server.transport, Transport::System))
-            && request
-                .queries()
-                .first()
-                .is_some_and(|q| !system_supports(q, ipv6));
-        let mut set = JoinSet::new();
-        for upstream in group.iter().cloned() {
-            if skip_system && matches!(upstream.transport, Transport::System) {
-                continue;
-            }
+            && (node.is_some()
+                || request
+                    .queries()
+                    .first()
+                    .is_some_and(|q| !system_supports(q, ipv6)));
+        let servers = group
+            .iter()
+            .filter(|server| !(skip_system && matches!(server.transport, Transport::System)))
+            .cloned()
+            .collect();
+        let dial = Dial {
+            bind: self.bind.clone(),
+            node: node.cloned(),
+        };
+        query_servers(servers, self.policy.fallback, |upstream, limit| {
             let pool = self.clone();
             let req = request.clone();
             let usable = usable.clone();
-            set.spawn(async move {
-                let label = upstream.label.clone();
-                let res = async {
-                    let addrs = pool.resolve_upstream(&upstream, ipv6, &usable).await?;
-                    exchange_with_addrs(
-                        &upstream,
-                        &addrs,
-                        &req,
-                        ipv6,
-                        &usable,
-                        &pool.system_cache,
-                        &pool.bind,
-                    )
-                    .await
-                }
-                .await;
-                (label, res)
-            });
-        }
-        collect_first_ok(set).await
+            let dial = dial.clone();
+            async move {
+                // Looking up the server itself does not count towards its time limit.
+                let addrs = pool.resolve_upstream(&upstream, ipv6, &usable, &dial).await?;
+                let msg = exchange_with_addrs(
+                    &upstream,
+                    &addrs,
+                    &req,
+                    ipv6,
+                    &usable,
+                    &pool.system_cache,
+                    &dial,
+                    limit,
+                )
+                .await?;
+                pool.policy.filter.check_message(&req, &msg)?;
+                Ok(msg)
+            }
+        })
+        .await
     }
 
     async fn resolve_upstream<F>(
@@ -597,7 +814,8 @@ impl UpstreamPool {
         upstream: &Upstream,
         ipv6: bool,
         usable: &F,
-    ) -> Result<Vec<SocketAddr>>
+        dial: &Dial,
+    ) -> Result<Vec<Peer>>
     where
         F: Fn(IpAddr) -> bool + Send + Sync + Clone + 'static,
     {
@@ -605,9 +823,12 @@ impl UpstreamPool {
             return Ok(Vec::new());
         };
         let domain = match host {
-            HostTarget::Ip(ip) => return Ok(vec![SocketAddr::new(*ip, port)]),
+            HostTarget::Ip(ip) => return Ok(vec![Peer::Ip(SocketAddr::new(*ip, port))]),
             HostTarget::Domain(domain) => domain,
         };
+        if dial.node.as_ref().is_some_and(|node| node.remote_dns) {
+            return Ok(vec![Peer::Name(domain.clone(), port)]);
+        }
         let ips = self
             .bootstrap_cache
             .lookup_or_resolve(domain, || async {
@@ -627,6 +848,7 @@ impl UpstreamPool {
                                 usable.clone(),
                                 Arc::clone(&self.system_cache),
                                 self.bind.clone(),
+                                self.policy.clone(),
                             ),
                             exchange_bootstrap_group(
                                 &self.bootstrap,
@@ -635,6 +857,7 @@ impl UpstreamPool {
                                 usable.clone(),
                                 Arc::clone(&self.system_cache),
                                 self.bind.clone(),
+                                self.policy.clone(),
                             ),
                         );
                         for (res, is_v6) in [(r4, false), (r6, true)] {
@@ -653,6 +876,7 @@ impl UpstreamPool {
                         usable.clone(),
                         Arc::clone(&self.system_cache),
                         self.bind.clone(),
+                        self.policy.clone(),
                     )
                     .await
                     {
@@ -684,9 +908,14 @@ impl UpstreamPool {
                     if raw_count > 0 && out.is_empty() {
                         tracing::warn!(
                             %domain,
-                            "OS bootstrap lookup for DNS server returned only fake-IP addresses; configure IP-based core-ns to avoid getaddrinfo recursion"
+                            "OS bootstrap lookup for DNS server returned only fake-IP addresses; configure IP-based base-ns to avoid getaddrinfo recursion"
                         );
                     }
+                    // Not `Rejected`: this is about the server, not the answer for the client.
+                    self.policy
+                        .filter
+                        .retain_valid(domain, &mut out)
+                        .map_err(|err| anyhow!("{err}"))?;
                     out
                 };
                 ensure!(!collected.is_empty(), "no usable IP for DNS server {domain}");
@@ -696,7 +925,7 @@ impl UpstreamPool {
         let addrs: Vec<_> = ips
             .into_iter()
             .filter(|ip| (ipv6 || ip.is_ipv4()) && usable(*ip))
-            .map(|ip| SocketAddr::new(ip, port))
+            .map(|ip| Peer::Ip(SocketAddr::new(ip, port)))
             .collect();
         ensure!(!addrs.is_empty(), "no usable IP for DNS server {domain}");
         Ok(addrs)
@@ -706,7 +935,7 @@ impl UpstreamPool {
 impl Upstream {
     fn host_port(&self) -> Option<(&HostTarget, u16)> {
         match &self.transport {
-            Transport::System => None,
+            Transport::System | Transport::Outbound(_) => None,
             Transport::Udp { host, port }
             | Transport::Tcp { host, port, .. }
             | Transport::Dot { host, port, .. }
@@ -715,10 +944,10 @@ impl Upstream {
         }
     }
 
-    fn static_addrs(&self) -> Result<Vec<SocketAddr>> {
+    fn static_addrs(&self) -> Result<Vec<Peer>> {
         match self.host_port() {
             None => Ok(Vec::new()),
-            Some((HostTarget::Ip(ip), port)) => Ok(vec![SocketAddr::new(*ip, port)]),
+            Some((HostTarget::Ip(ip), port)) => Ok(vec![Peer::Ip(SocketAddr::new(*ip, port))]),
             Some((HostTarget::Domain(domain), _)) => {
                 bail!("bootstrap DNS server must use an IP address, got {domain:?}")
             }
@@ -733,41 +962,73 @@ async fn exchange_bootstrap_group<F>(
     usable: F,
     system_cache: Arc<AnswerCache>,
     bind: calibox_transport::net::BindOptions,
+    policy: QueryPolicy,
 ) -> Result<Message>
 where
     F: Fn(IpAddr) -> bool + Send + Sync + Clone + 'static,
 {
-    if group.len() == 1 {
-        let addrs = group[0].static_addrs()?;
-        return exchange_with_addrs(
-            &group[0],
-            &addrs,
-            request,
-            ipv6,
-            &usable,
-            &system_cache,
-            &bind,
-        )
-        .await;
-    }
-    let mut set = JoinSet::new();
-    for upstream in group.iter().cloned() {
+    query_servers(group.to_vec(), policy.fallback, |upstream, limit| {
         let req = request.clone();
         let usable = usable.clone();
         let system_cache = Arc::clone(&system_cache);
-        let bind = bind.clone();
-        set.spawn(async move {
-            let label = upstream.label.clone();
-            let res = async {
-                let addrs = upstream.static_addrs()?;
-                exchange_with_addrs(&upstream, &addrs, &req, ipv6, &usable, &system_cache, &bind)
-                    .await
-            }
-            .await;
-            (label, res)
-        });
+        let dial = Dial {
+            bind: bind.clone(),
+            node: None,
+        };
+        let filter = policy.filter.clone();
+        async move {
+            let addrs = upstream.static_addrs()?;
+            let msg = exchange_with_addrs(
+                &upstream,
+                &addrs,
+                &req,
+                ipv6,
+                &usable,
+                &system_cache,
+                &dial,
+                limit,
+            )
+            .await?;
+            filter.check_message(&req, &msg)?;
+            Ok(msg)
+        }
+    })
+    .await
+}
+
+/// Calls `query` with each server and its time limit, all at once or in order.
+async fn query_servers<Q, Fut>(
+    mut servers: Vec<Upstream>,
+    fallback: Option<Duration>,
+    query: Q,
+) -> Result<Message>
+where
+    Q: Fn(Upstream, Duration) -> Fut,
+    Fut: std::future::Future<Output = Result<Message>> + Send + 'static,
+{
+    if servers.len() == 1 {
+        return query(servers.remove(0), UPSTREAM_TIMEOUT).await;
     }
-    collect_first_ok(set).await
+    let Some(limit) = fallback else {
+        let mut set = JoinSet::new();
+        for upstream in servers {
+            let label = upstream.label.clone();
+            let answer = query(upstream, UPSTREAM_TIMEOUT);
+            set.spawn(async move { (label, answer.await) });
+        }
+        return collect_first_ok(set).await;
+    };
+    let mut failures = Failures::default();
+    let last = servers.len().saturating_sub(1);
+    for (i, upstream) in servers.into_iter().enumerate() {
+        let label = upstream.label.clone();
+        // There is nothing left to try after the last server, so it gets the full time.
+        let limit = if i == last { UPSTREAM_TIMEOUT } else { limit };
+        if let Some(msg) = failures.accept(&label, query(upstream, limit).await) {
+            return Ok(msg);
+        }
+    }
+    failures.finish()
 }
 
 fn is_retryable_rcode(code: ResponseCode) -> bool {
@@ -780,46 +1041,91 @@ fn is_retryable_rcode(code: ResponseCode) -> bool {
     )
 }
 
-async fn collect_first_ok(mut set: JoinSet<(String, Result<Message>)>) -> Result<Message> {
-    let mut fallback_response = None;
-    let mut last_err = None;
-    while let Some(joined) = set.join_next().await {
-        match joined {
-            Ok((label, Ok(msg))) => {
-                if !is_retryable_rcode(msg.response_code()) {
-                    set.abort_all();
-                    return Ok(msg);
-                }
+/// The outcomes of the servers that gave no valid answer.
+#[derive(Default)]
+struct Failures {
+    response: Option<Message>,
+    error: Option<anyhow::Error>,
+    rejected: bool,
+}
+
+impl Failures {
+    /// Returns the answer if it is final, or records why it is not.
+    fn accept(&mut self, label: &str, result: Result<Message>) -> Option<Message> {
+        match result {
+            Ok(msg) if !is_retryable_rcode(msg.response_code()) => return Some(msg),
+            Ok(msg) => {
                 tracing::debug!(
                     upstream = %label,
                     rcode = ?msg.response_code(),
                     "DNS upstream returned retryable error rcode"
                 );
-                if fallback_response.is_none() {
-                    fallback_response = Some(msg);
-                }
+                self.response.get_or_insert(msg);
             }
-            Ok((label, Err(err))) => {
+            Err(err) => {
                 tracing::debug!(upstream = %label, %err, "DNS upstream query failed");
-                last_err = Some(err);
+                self.fail(err);
             }
-            Err(err) => last_err = Some(err.into()),
+        }
+        None
+    }
+
+    /// `Rejected` is only kept if every server was rejected, with the first rule of the list.
+    fn fail(&mut self, err: anyhow::Error) {
+        let rule = |err: &anyhow::Error| err.downcast_ref::<Rejected>().map(|r| r.rule);
+        self.rejected |= rule(&err).is_some();
+        let replace = match (self.error.as_ref().map(rule), rule(&err)) {
+            (Some(None), Some(_)) => false,
+            (Some(Some(old)), Some(new)) => new < old,
+            _ => true,
+        };
+        if replace {
+            self.error = Some(err);
         }
     }
-    if let Some(msg) = fallback_response {
-        return Ok(msg);
+
+    fn finish(self) -> Result<Message> {
+        if let Some(msg) = self.response {
+            // The code of one server would look like the code of a `dns-filter` rule.
+            ensure!(
+                !self.rejected,
+                "DNS upstreams gave a rejected answer and {}",
+                msg.response_code()
+            );
+            return Ok(msg);
+        }
+        Err(self
+            .error
+            .unwrap_or_else(|| anyhow!("all DNS upstreams failed")))
     }
-    Err(last_err.unwrap_or_else(|| anyhow!("all DNS upstreams failed")))
 }
 
+async fn collect_first_ok(mut set: JoinSet<(String, Result<Message>)>) -> Result<Message> {
+    let mut failures = Failures::default();
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok((label, result)) => {
+                if let Some(msg) = failures.accept(&label, result) {
+                    set.abort_all();
+                    return Ok(msg);
+                }
+            }
+            Err(err) => failures.fail(err.into()),
+        }
+    }
+    failures.finish()
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn exchange_with_addrs<F>(
     upstream: &Upstream,
-    addrs: &[SocketAddr],
+    addrs: &[Peer],
     request: &Message,
     ipv6: bool,
     usable: &F,
     system_cache: &AnswerCache,
-    bind: &calibox_transport::net::BindOptions,
+    dial: &Dial,
+    limit: Duration,
 ) -> Result<Message>
 where
     F: Fn(IpAddr) -> bool + Send + Sync + Clone + 'static,
@@ -827,21 +1133,22 @@ where
     let fut = async {
         match &upstream.transport {
             Transport::System => exchange_system(request, ipv6, usable, system_cache).await,
+            Transport::Outbound(_) => bail!("{} was already asked", upstream.label),
             Transport::Udp { .. } => {
                 let wire = request.to_vec()?;
-                try_addrs(addrs, |addr| exchange_udp(addr, &wire, request.id(), bind)).await
+                try_addrs(addrs, limit, |addr| exchange_udp(addr, &wire, request.id(), dial)).await
             }
             Transport::Tcp { pool, .. } => {
                 let wire = request.to_vec()?;
-                try_addrs(addrs, |addr| {
-                    exchange_tcp(addr, &wire, request.id(), Some(pool), bind)
+                try_addrs(addrs, limit, |addr| {
+                    exchange_tcp(addr, &wire, request.id(), Some(pool), dial)
                 })
                 .await
             }
             Transport::Dot { sni, tls, pool, .. } => {
                 let wire = request.to_vec()?;
-                try_addrs(addrs, |addr| {
-                    exchange_dot(addr, sni, tls.clone(), &wire, request.id(), pool, bind)
+                try_addrs(addrs, limit, |addr| {
+                    exchange_dot(addr, sni, tls.clone(), &wire, request.id(), pool, dial)
                 })
                 .await
             }
@@ -855,7 +1162,7 @@ where
                 let mut zero_req = request.clone();
                 zero_req.set_id(0);
                 let wire = zero_req.to_vec()?;
-                try_addrs(addrs, |addr| {
+                try_addrs(addrs, limit, |addr| {
                     exchange_doh(
                         addr,
                         authority,
@@ -864,7 +1171,7 @@ where
                         &wire,
                         request.id(),
                         pool,
-                        bind,
+                        dial,
                     )
                 })
                 .await
@@ -875,19 +1182,21 @@ where
                 let mut zero_req = request.clone();
                 zero_req.set_id(0);
                 let wire = zero_req.to_vec()?;
-                try_addrs(addrs, |addr| {
-                    exchange_doq(addr, sni, quic.clone(), &wire, request.id(), pool, bind)
+                try_addrs(addrs, limit, |addr| {
+                    exchange_doq(addr, sni, quic.clone(), &wire, request.id(), pool, dial)
                 })
                 .await
             }
         }
     };
-    timeout(UPSTREAM_TIMEOUT, fut)
+    // Boxed because the callers nest many futures, more than rustc accepts in one type.
+    timeout(limit, Box::pin(fut))
         .await
         .with_context(|| format!("DNS upstream {} timed out", upstream.label))?
 }
 
-pub(crate) fn resolve_ca_in_spec(raw: &str, base: &Path) -> String {
+/// Makes the `ca` path of a server relative to the configuration file.
+pub fn resolve_ca_in_spec(raw: &str, base: &Path) -> String {
     let trimmed = raw.trim();
     if !trimmed.contains("://") {
         return raw.to_owned();
@@ -916,13 +1225,55 @@ pub(crate) fn resolve_ca_in_spec(raw: &str, base: &Path) -> String {
     url.into()
 }
 
+/// `local` and `system` both name the operating system's resolver.
+fn is_system(raw: &str) -> bool {
+    raw.eq_ignore_ascii_case("local") || raw.eq_ignore_ascii_case("system")
+}
+
+/// The name of the outbound in a `ts://` server.
+pub fn outbound_server(raw: &str) -> Option<&str> {
+    let (scheme, name) = raw.trim().split_once("://")?;
+    scheme.eq_ignore_ascii_case("ts").then_some(name)
+}
+
+/// What finds proxy servers and updates if there is no list for that. An outbound needs these
+/// addresses to connect, so its own DNS cannot provide them.
+pub(crate) fn without_outbounds(own: &[String], ns: &[String]) -> Vec<String> {
+    if !own.is_empty() || !ns.iter().any(|raw| outbound_server(raw).is_some()) {
+        return own.to_vec();
+    }
+    let others = ns.iter().filter(|raw| outbound_server(raw).is_none());
+    let others: Vec<_> = others.cloned().collect();
+    if others.is_empty() { vec!["system".into()] } else { others }
+}
+
+/// The servers that can resolve the hostnames of other upstreams: `base-ns`, or by default the
+/// `ns` entries that need no lookup themselves. If there are none, the OS resolver is used.
+pub(crate) fn base_nameservers(base_ns: &[String], ns: &[String]) -> Vec<String> {
+    if !base_ns.is_empty() {
+        return base_ns.to_vec();
+    }
+    ns.iter()
+        .filter(|raw| parse_upstream(raw, true).is_ok())
+        .cloned()
+        .collect()
+}
+
 fn parse_upstream(raw: &str, require_ip: bool) -> Result<Upstream> {
     let trimmed = raw.trim();
     ensure!(!trimmed.is_empty(), "DNS server must not be empty");
-    if trimmed.eq_ignore_ascii_case("system") {
+    if is_system(trimmed) {
         return Ok(Upstream {
             label: "system".into(),
             transport: Transport::System,
+        });
+    }
+    if let Some(name) = outbound_server(trimmed) {
+        ensure!(!name.is_empty(), "ts:// needs the name of a Tailscale outbound");
+        ensure!(!require_ip, "ts:// is only possible in dns.ns");
+        return Ok(Upstream {
+            label: trimmed.to_owned(),
+            transport: Transport::Outbound(name.to_owned()),
         });
     }
     if !trimmed.contains("://") {
@@ -940,7 +1291,7 @@ fn parse_upstream(raw: &str, require_ip: bool) -> Result<Upstream> {
             )
         } else {
             bail!(
-                "invalid DNS server {trimmed:?}: expected scheme (udp://, tcp://, tls://, https://, http://, quic://), 'system', or IP[:port]"
+                "invalid DNS server {trimmed:?}: expected scheme (udp://, tcp://, tls://, https://, http://, quic://, ts://), 'local', 'system', or IP[:port]"
             );
         };
         return Ok(Upstream {
@@ -978,7 +1329,7 @@ fn parse_upstream(raw: &str, require_ip: bool) -> Result<Upstream> {
             } else {
                 ensure!(
                     !require_ip,
-                    "core-ns must use IP addresses or 'system', not domain {domain:?}"
+                    "base-ns must use IP addresses, 'local' or 'system', not domain {domain:?}"
                 );
                 (HostTarget::Domain(domain.to_owned()), domain.to_owned())
             }
@@ -1247,27 +1598,29 @@ where
     out
 }
 
-async fn try_addrs<F, Fut>(addrs: &[SocketAddr], f: F) -> Result<Message>
+async fn try_addrs<'a, A, F, Fut>(addrs: &'a [A], limit: Duration, f: F) -> Result<Message>
 where
-    F: FnMut(SocketAddr) -> Fut,
+    A: std::fmt::Display,
+    F: FnMut(&'a A) -> Fut,
     Fut: std::future::Future<Output = Result<Message>>,
 {
-    try_addrs_with_timeout(addrs, UPSTREAM_TIMEOUT, MIN_ADDR_ATTEMPT_TIMEOUT, f).await
+    try_addrs_with_timeout(addrs, limit, MIN_ADDR_ATTEMPT_TIMEOUT.min(limit / 4), f).await
 }
 
-async fn try_addrs_with_timeout<F, Fut>(
-    addrs: &[SocketAddr],
+async fn try_addrs_with_timeout<'a, A, F, Fut>(
+    addrs: &'a [A],
     total_timeout: Duration,
     min_attempt_timeout: Duration,
     mut f: F,
 ) -> Result<Message>
 where
-    F: FnMut(SocketAddr) -> Fut,
+    A: std::fmt::Display,
+    F: FnMut(&'a A) -> Fut,
     Fut: std::future::Future<Output = Result<Message>>,
 {
     let deadline = Instant::now() + total_timeout;
     let mut last_err = None;
-    for (idx, &addr) in addrs.iter().enumerate() {
+    for (idx, addr) in addrs.iter().enumerate() {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             break;
         };
@@ -1362,18 +1715,22 @@ where
 }
 
 async fn exchange_udp(
-    addr: SocketAddr,
+    addr: &Peer,
     wire: &[u8],
     expected_id: u16,
-    bind: &calibox_transport::net::BindOptions,
+    dial: &Dial,
 ) -> Result<Message> {
-    let std_socket = calibox_transport::net::udp_socket_with_bind(addr.is_ipv4(), bind)?;
-    let socket = UdpSocket::from_std(std_socket)?;
-    socket.connect(addr).await?;
-    socket.send(wire).await?;
-    let mut buf = vec![0u8; MAX_DNS_MESSAGE];
-    let n = socket.recv(&mut buf).await?;
-    let resp = match Message::from_vec(&buf[..n]) {
+    let mut socket = match dial.udp(addr).await {
+        Ok(socket) => socket,
+        // Not every outbound supports UDP.
+        Err(error) if dial.node.is_some() => {
+            tracing::debug!(%addr, %error, "DNS over UDP is unavailable; using TCP");
+            return exchange_tcp(addr, wire, expected_id, None, dial).await;
+        }
+        Err(error) => return Err(error),
+    };
+    socket.send(wire.to_vec()).await?;
+    let resp = match Message::from_vec(&socket.recv().await?) {
         Ok(resp) => resp,
         Err(udp_err) => {
             tracing::debug!(
@@ -1381,7 +1738,7 @@ async fn exchange_udp(
                 %udp_err,
                 "failed to parse UDP DNS response; retrying over TCP"
             );
-            return exchange_tcp(addr, wire, expected_id, None, bind)
+            return exchange_tcp(addr, wire, expected_id, None, dial)
                 .await
                 .map_err(|_| udp_err.into());
         }
@@ -1392,7 +1749,7 @@ async fn exchange_udp(
     );
     ensure!(resp.id() == expected_id, "DNS UDP response ID mismatch");
     if resp.truncated() {
-        return exchange_tcp(addr, wire, expected_id, None, bind).await;
+        return exchange_tcp(addr, wire, expected_id, None, dial).await;
     }
     Ok(resp)
 }
@@ -1415,68 +1772,71 @@ async fn exchange_framed<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 async fn exchange_tcp(
-    addr: SocketAddr,
+    addr: &Peer,
     wire: &[u8],
     expected_id: u16,
-    pool: Option<&StreamPool<TcpStream>>,
-    bind: &calibox_transport::net::BindOptions,
+    pool: Option<&StreamPool<Stream>>,
+    dial: &Dial,
 ) -> Result<Message> {
+    let key = dial.key(addr);
     if let Some(pool) = pool
-        && let Some(mut stream) = pool.take(addr)
+        && let Some(mut stream) = pool.take(&key)
         && let Ok(resp) = exchange_framed(&mut stream, wire, expected_id, "DNS TCP").await
     {
-        pool.put(addr, stream);
+        pool.put(key, stream);
         return Ok(resp);
     }
-    let mut stream = calibox_transport::net::connect_with_tfo_and_bind(addr, false, bind).await?;
+    let mut stream = dial.tcp(addr).await?;
     let resp = exchange_framed(&mut stream, wire, expected_id, "DNS TCP").await?;
     if let Some(pool) = pool {
-        pool.put(addr, stream);
+        pool.put(key, stream);
     }
     Ok(resp)
 }
 
 async fn exchange_dot(
-    addr: SocketAddr,
+    addr: &Peer,
     sni: &str,
     tls_config: Arc<ClientConfig>,
     wire: &[u8],
     expected_id: u16,
-    pool: &StreamPool<TlsStream<TcpStream>>,
-    bind: &calibox_transport::net::BindOptions,
+    pool: &StreamPool<TlsStream<Stream>>,
+    dial: &Dial,
 ) -> Result<Message> {
-    if let Some(mut tls) = pool.take(addr)
+    let key = dial.key(addr);
+    if let Some(mut tls) = pool.take(&key)
         && let Ok(resp) = exchange_framed(&mut tls, wire, expected_id, "DoT").await
     {
-        pool.put(addr, tls);
+        pool.put(key, tls);
         return Ok(resp);
     }
-    let tcp = calibox_transport::net::connect_with_tfo_and_bind(addr, false, bind).await?;
+    let tcp = dial.tcp(addr).await?;
     let server_name = validate_server_name(sni)?;
     let mut tls = TlsConnector::from(tls_config)
         .connect(server_name, tcp)
         .await?;
     let resp = exchange_framed(&mut tls, wire, expected_id, "DoT").await?;
-    pool.put(addr, tls);
+    pool.put(key, tls);
     Ok(resp)
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn exchange_doh(
-    addr: SocketAddr,
+    addr: &Peer,
     authority: &str,
     path_and_query: &str,
     tls: Option<&(String, Arc<ClientConfig>)>,
     zero_id_wire: &[u8],
     orig_id: u16,
     pool: &DohPool,
-    bind: &calibox_transport::net::BindOptions,
+    dial: &Dial,
 ) -> Result<Message> {
-    if let Some(mut pooled) = pool.take(addr)
+    let key = dial.key(addr);
+    if let Some(mut pooled) = pool.take(&key)
         && let Ok(body) =
             send_doh_on_sender(&mut pooled.sender, authority, path_and_query, zero_id_wire).await
     {
-        pool.put(addr, pooled);
+        pool.put(key, pooled);
         let mut resp = Message::from_vec(&body)?;
         ensure!(
             resp.message_type() == MessageType::Response,
@@ -1485,10 +1845,10 @@ async fn exchange_doh(
         resp.set_id(orig_id);
         return Ok(resp);
     }
-    let mut conn = dial_doh(addr, tls, bind).await?;
+    let mut conn = dial_doh(addr, tls, dial).await?;
     let body =
         send_doh_on_sender(&mut conn.sender, authority, path_and_query, zero_id_wire).await?;
-    pool.put(addr, conn);
+    pool.put(key, conn);
     let mut resp = Message::from_vec(&body)?;
     ensure!(
         resp.message_type() == MessageType::Response,
@@ -1499,11 +1859,11 @@ async fn exchange_doh(
 }
 
 async fn dial_doh(
-    addr: SocketAddr,
+    addr: &Peer,
     tls: Option<&(String, Arc<ClientConfig>)>,
-    bind: &calibox_transport::net::BindOptions,
+    dial: &Dial,
 ) -> Result<PooledDohConn> {
-    let tcp = calibox_transport::net::connect_with_tfo_and_bind(addr, false, bind).await?;
+    let tcp = dial.tcp(addr).await?;
     if let Some((sni, tls_config)) = tls {
         let server_name = validate_server_name(sni)?;
         let stream = TlsConnector::from(tls_config.clone())
@@ -1570,30 +1930,30 @@ async fn send_doh_on_sender(
 }
 
 async fn exchange_doq(
-    addr: SocketAddr,
+    addr: &Peer,
     sni: &str,
     quic_config: quinn::ClientConfig,
     zero_id_wire: &[u8],
     orig_id: u16,
     pool: &DoqPool,
-    bind: &calibox_transport::net::BindOptions,
+    dial: &Dial,
 ) -> Result<Message> {
-    let (conn, reused) = pool.get_or_connect(addr, sni, &quic_config, bind).await?;
+    let (conn, reused) = pool.get_or_connect(addr, sni, &quic_config, dial).await?;
     match doq_query(&conn, zero_id_wire, orig_id).await {
         Ok(resp) => Ok(resp),
         Err(_) if reused => {
-            pool.evict_if_same(addr, conn.stable_id());
-            let (fresh, _) = pool.get_or_connect(addr, sni, &quic_config, bind).await?;
+            pool.evict_if_same(&dial.key(addr), conn.stable_id());
+            let (fresh, _) = pool.get_or_connect(addr, sni, &quic_config, dial).await?;
             match doq_query(&fresh, zero_id_wire, orig_id).await {
                 Ok(resp) => Ok(resp),
                 Err(err) => {
-                    pool.evict_if_same(addr, fresh.stable_id());
+                    pool.evict_if_same(&dial.key(addr), fresh.stable_id());
                     Err(err)
                 }
             }
         }
         Err(err) => {
-            pool.evict_if_same(addr, conn.stable_id());
+            pool.evict_if_same(&dial.key(addr), conn.stable_id());
             Err(err)
         }
     }
@@ -1644,11 +2004,92 @@ async fn read_framed<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
 
+    fn list(entries: &[&str]) -> Vec<String> {
+        entries.iter().map(|entry| (*entry).to_owned()).collect()
+    }
+
+
     fn resp_with_code(code: ResponseCode) -> Message {
         let mut msg = Message::new();
         msg.set_message_type(MessageType::Response)
             .set_response_code(code);
         msg
+    }
+
+    #[test]
+    fn base_nameservers_default_to_ns_entries_without_hostnames() {
+        let ns = list(&["https://dns.google/dns-query", "tls://1.1.1.1", "local", "8.8.8.8"]);
+        assert_eq!(base_nameservers(&[], &ns), list(&["tls://1.1.1.1", "local", "8.8.8.8"]));
+        assert_eq!(base_nameservers(&list(&["9.9.9.9"]), &ns), list(&["9.9.9.9"]));
+        assert!(base_nameservers(&[], &ns[..1]).is_empty());
+    }
+
+    #[test]
+    fn outbound_servers_never_find_proxy_servers() {
+        let ns = list(&["ts://my net", "8.8.8.8"]);
+        assert_eq!(outbound_server(&ns[0]), Some("my net"));
+        assert_eq!(base_nameservers(&[], &ns), list(&["8.8.8.8"]));
+        assert_eq!(without_outbounds(&[], &ns), list(&["8.8.8.8"]));
+        assert_eq!(without_outbounds(&[], &ns[..1]), list(&["system"]));
+        assert_eq!(without_outbounds(&list(&["9.9.9.9"]), &ns), list(&["9.9.9.9"]));
+        // As before, these lists stay empty and `ns` is used.
+        assert!(without_outbounds(&[], &ns[1..]).is_empty());
+        assert!(UpstreamPool::new(&list(&["ts://"]), &[]).is_err());
+        assert!(UpstreamPool::new(&ns, &ns[..1]).is_err());
+        assert!(UpstreamPool::for_tunnel(&ns, Duration::from_secs(1)).is_err());
+    }
+
+    struct Network;
+
+    #[async_trait::async_trait]
+    impl calibox_transport::Handler for Network {
+        async fn connect(&self, _: calibox_transport::Flow) -> Result<Stream> {
+            bail!("not used")
+        }
+        async fn query_dns(
+            &self,
+            query: Vec<u8>,
+            any: bool,
+            _: bool,
+        ) -> Result<Option<Vec<u8>>> {
+            let request = Message::from_vec(&query)?;
+            let name = request.queries()[0].name().to_ascii();
+            ensure!(name != "broken.net.", "not connected");
+            let mut answer = resp_with_code(ResponseCode::NXDomain);
+            answer.set_id(request.id());
+            Ok((any || name == "own.net.").then_some(answer.to_vec()?))
+        }
+    }
+
+    #[tokio::test]
+    async fn outbound_servers_are_asked_first() {
+        let public = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = public.local_addr().unwrap().to_string();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        tokio::spawn(async move {
+            let mut buf = [0; 1500];
+            while let Ok((len, from)) = public.recv_from(&mut buf).await {
+                let request = Message::from_vec(&buf[..len]).unwrap();
+                seen.lock().push(request.queries()[0].name().to_ascii());
+                let mut answer = resp_with_code(ResponseCode::NoError);
+                answer.set_id(request.id()).add_queries(request.queries().to_vec());
+                public.send_to(&answer.to_vec().unwrap(), from).await.unwrap();
+            }
+        });
+        let ask = async |ns: &[&str], name: &str| {
+            let pool = UpstreamPool::new(&list(ns), &[]).unwrap();
+            pool.set_outbounds(Box::new(|_| Ok(Arc::new(Network))));
+            let query = make_query(Name::from_ascii(name).unwrap(), RecordType::A);
+            let answer = pool.exchange(&query, true, |_| true, None).await;
+            answer.map(|answer| answer.response_code())
+        };
+        let both = [address.as_str(), "ts://net"];
+        assert_eq!(ask(&both, "own.net.").await.unwrap(), ResponseCode::NXDomain);
+        assert!(ask(&both, "broken.net.").await.is_err());
+        assert_eq!(ask(&both, "other.net.").await.unwrap(), ResponseCode::NoError);
+        assert_eq!(ask(&both[1..], "other.net.").await.unwrap(), ResponseCode::NXDomain);
+        assert_eq!(*asked.lock(), ["other.net."]);
     }
 
     #[tokio::test]

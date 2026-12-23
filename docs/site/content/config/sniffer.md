@@ -40,7 +40,7 @@ sniffer:
 
 **`enable-force-dns-mapping`**: `boolean`
 
-是否对由 Fake-IP 还原出域名的连接继续嗅探．默认为 `true`．
+是否对由 Fake-IP，或由内置 DNS 给出的真实地址还原出域名的连接继续嗅探．默认为 `true`．
 
 **`enable-override-destination`**: `boolean`
 
@@ -94,5 +94,6 @@ sniffer:
 
 每个连接依次经过 DNS 劫持、Fake-IP 反查、`skip-*` 过滤、嗅探决策和 `route` 匹配．
 
-- SSH 等由服务端先发送数据的协议如果使用了嗅探端口，会等待一次 `timeout`．
+- `route` 中的 [`PROTOCOL`](/docs/config/route/#xie-yi-shi-bie) 规则检查所有端口，不限于上表的端口，还可识别不含域名的 `dtls`、`ssh`、`dns` 和 `stun`．
+- 对于由服务端先发送数据的协议，如果端口在嗅探范围内，或存在 `PROTOCOL` 规则，连接最多等待一次 `timeout`．
 - 在 `GET /connections` 的返回中，`metadata.host` 为出站目标，`metadata.sniffHost` 为嗅探结果．

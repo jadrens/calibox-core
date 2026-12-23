@@ -107,9 +107,9 @@ export const rules: RuleItem[] = [
   ['DOMAIN-KEYWORD', 'cdn', 'Download'],
   ['PROCESS-NAME', 'git', 'Proxy'],
   ['AND', '((NETWORK,UDP),(DST-PORT,443))', 'Proxy'],
-  ['IP-CIDR', '192.0.2.0/24', 'DIRECT'],
+  ['DST-IP-CIDR', '192.0.2.0/24', 'DIRECT'],
   ['GEOSITE', 'cn', 'DIRECT'],
-  ['GEOIP', 'cn', 'DIRECT'],
+  ['DST-GEOIP', 'cn', 'DIRECT'],
   ['MATCH', '', 'Proxy'],
 ].map(([type, payload, proxy]) => ({ type, payload, proxy }));
 
@@ -123,7 +123,7 @@ export const configs: ClashGeneralConfig = {
   'external-controller': '127.0.0.1:19090',
   mode: 'rule',
   'mode-list': ['rule', 'global', 'direct'],
-  'find-process-mode': 'always',
+  'find-process': 'always',
   'log-level': 'info',
   sniffing: true,
   'unified-delay': true,

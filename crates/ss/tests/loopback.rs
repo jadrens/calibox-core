@@ -51,6 +51,7 @@ fn flow(host: &str, port: u16) -> Flow {
         host: host.into(),
         port,
         source: LOCAL.parse().unwrap(),
+        ingress: Default::default(),
     }
 }
 

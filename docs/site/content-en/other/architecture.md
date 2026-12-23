@@ -5,7 +5,7 @@ sidebar_position: 4
 
 # Architecture & Build
 
-`calibox-core` is written in Rust 2024 Edition. It consists of 19 workspace crates (`crates/*`) and 1 root runtime crate (`src/`). The shared ABI (`Flow`, `Stream`, `Handler`) is defined in `crates/core/src/lib.rs`.
+`calibox-core` is written in Rust 2024 Edition. It consists of 24 workspace crates (`crates/*`) and 1 root runtime crate (`src/`). The shared ABI (`Flow`, `Stream`, `Handler`) is defined in `crates/core/src/lib.rs`.
 
 ## Data Flow
 
@@ -15,14 +15,14 @@ Client / Kernel
   └─ Inbounds / proxy.tun
        ▼
      Engine
-       1. Fake-IP restore
-       2. UID / process lookup (strict / always)
-       3. Sniffer (HTTP / TLS / QUIC)
-       4. MITM (matched hosts only)
-       5. Route / LuaJIT (first-match, offline)
-       6. Group resolve (select / dialer)
+       1. Fake-IP or redir-host restore
+       2. Sniffer (HTTP / TLS / QUIC)
+       3. UID / process lookup (strict / always)
+       4. Route / LuaJIT (first-match)
+       5. Group resolve (select / dialer)
+       6. MITM (matched hosts only)
        ▼
-     DIRECT (SO_MARK=2026) | REJECT | Proxy Outbounds (ss/ss2022/hy2/vless)
+     DIRECT (SO_MARK=2026) | REJECT | Proxy Outbounds (ss/ss2022/hy2/vless/wireguard/tailscale)
 ```
 
 ## Crate Layering
@@ -30,7 +30,7 @@ Client / Kernel
 | Layer | Crates | Role |
 | --- | --- | --- |
 | L0 Contracts & Engines | `calibox-transport` (`crates/core`), `calibox-reality`, `calibox-group`, `calibox-sniffer`, `calibox-route`, `calibox-qos`, `calibox-mitm`, `calibox-webapi` | ABI, REALITY, groups, sniffing, rules/LuaJIT, MITM, controller |
-| L1 Platform & Transport | `calibox-linux`, `calibox-tun`, `calibox-proxy`, `calibox-dns`, `calibox-hy2`, `calibox-adtp` | Linux capabilities, TUN/Netlink, local proxy, DNS, HY2, ADTP |
+| L1 Platform & Transport | `calibox-linux`, `calibox-tun`, `calibox-proxy`, `calibox-dns`, `calibox-hy2`, `calibox-adtp`, `calibox-wireguard`, `calibox-tailscale`, `calibox-bpf`, `calibox-tcp-cc`, `calibox-sock-owner` | Linux capabilities, TUN/Netlink, local proxy, DNS, HY2, ADTP, WireGuard, Tailscale, eBPF |
 | L2 Config & Protocols | `calibox-config`, `calibox-dirtls`, `calibox-ss` | 15-block YAML schema, VLESS/DirTLS/XHTTP, SS/SS2022 |
 | L3 Assembly | `calibox-inbound`, `calibox-outbound` | Inbound listener factory (`tproxy`), outbound builder & chaining |
 | L4 Runtime | `calibox-core` (`src/`) | Engine, reload, dialer graph, metering, SQLite, CLI, Android ABI |
@@ -51,7 +51,9 @@ The runtime follows these rules:
 | `routing-mark` (`SO_MARK`) | `CAP_NET_ADMIN` or `CAP_NET_RAW` |
 | `proxy.tun` device / `auto-route` / `auto-redirect` / `tproxy` / `adtp-ftcp-tun` | `CAP_NET_ADMIN` |
 | `adtp-ftcp-mimic` (eBPF `TCX`/`XDP`) | `CAP_BPF` + `CAP_NET_ADMIN` (+ `CAP_NET_RAW`) |
-| Cross-UID `find-process-mode` under `hidepid` | `CAP_SYS_PTRACE` |
+| `cb_bbr*` / `cb_brutal` (eBPF `struct_ops`) | root, `CAP_BPF` + `CAP_PERFMON` + `CAP_NET_ADMIN` |
+| eBPF process lookup ([`perf.route`](/docs/config/perf/#perf-route)) | `CAP_BPF` + `CAP_PERFMON` + `CAP_NET_ADMIN` |
+| Process names of other users | `CAP_SYS_PTRACE` (+ `CAP_DAC_READ_SEARCH` without eBPF) |
 
 ## systemd Unit
 
@@ -67,8 +69,8 @@ ExecStartPre=/usr/local/bin/calibox-core --check -c /etc/calibox/config.yaml
 ExecStart=/usr/local/bin/calibox-core -c /etc/calibox/config.yaml
 Restart=on-failure
 RestartSec=3
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_BPF
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_BPF
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_BPF CAP_PERFMON
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_BPF CAP_PERFMON
 LimitNOFILE=1048576
 
 [Install]

@@ -1,5 +1,6 @@
 ---
 title: VLESS outbound
+sidebar_label: VLESS
 sidebar_position: 15.08
 description: VLESS client, with DirTLS, REALITY and other transports.
 tag: outbounds
@@ -107,7 +108,7 @@ The `SO_MARK` of this outbound, which overrides the process-level mark. Optional
 
 **`dialer-proxy`**: `string`
 
-The upstream outbound or `dialer` group used to reach this outbound. Optional. `null` is not allowed. Not available with `adtp-*` transports. See [groups](/docs/config/group/#dialer-proxy-&-allowed-dialer-group).
+The upstream outbound or `dialer` group used to reach this outbound. Optional. `null` is not allowed. Not available with `adtp-*` transports. See [groups](/docs/config/group/#dialer-proxy-allowed-dialer-group).
 
 **`allowed-dialer-group`**: `list of strings`
 

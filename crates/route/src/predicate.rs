@@ -9,7 +9,7 @@ use regex::Regex;
 
 use crate::Context;
 use crate::domain_set::DomainSet;
-use crate::geo::GeoIp;
+use crate::geo::{Asn, GeoIp};
 use crate::ruleset::RuleSet;
 
 pub(crate) fn prepare_flow(ctx: &Context) -> (Option<Cow<'_, str>>, Option<IpAddr>) {
@@ -69,6 +69,12 @@ pub(crate) enum Predicate {
         source: bool,
         no_resolve: bool,
     },
+    Ip {
+        test: IpTest,
+        source: bool,
+        no_resolve: bool,
+    },
+    Origin(OriginTest),
     Port {
         ranges: Vec<RangeInclusive<u16>>,
         source: bool,
@@ -90,6 +96,58 @@ pub(crate) enum Predicate {
         set: Arc<RuleSet>,
         no_resolve: bool,
     },
+}
+
+pub(crate) enum IpTest {
+    /// The low bits that `mask` selects.
+    Suffix { bits: u128, mask: u128, v6: bool },
+    Asn(Asn),
+    Version6(bool),
+}
+
+impl IpTest {
+    fn matches(&self, ip: IpAddr) -> bool {
+        match self {
+            Self::Suffix { bits, mask, v6 } => {
+                ip.is_ipv6() == *v6 && ip_bits(ip) & mask == *bits
+            }
+            Self::Asn(asn) => asn.contains(ip),
+            Self::Version6(v6) => ip.is_ipv6() == *v6,
+        }
+    }
+}
+
+pub(crate) fn ip_bits(ip: IpAddr) -> u128 {
+    match ip {
+        IpAddr::V4(ip) => ip.to_bits().into(),
+        IpAddr::V6(ip) => ip.to_bits(),
+    }
+}
+
+/// Conditions on [`Origin`](crate::Origin).
+pub(crate) enum OriginTest {
+    Port(Vec<RangeInclusive<u16>>),
+    Interface(Vec<String>),
+    Dscp(Vec<RangeInclusive<u8>>),
+    Mark(Vec<RangeInclusive<u32>>),
+    Gid(Vec<RangeInclusive<u32>>),
+    Protocol(Vec<String>),
+}
+
+impl OriginTest {
+    fn matches(&self, origin: &crate::Origin) -> bool {
+        fn within<T: PartialOrd>(ranges: &[RangeInclusive<T>], value: Option<T>) -> bool {
+            value.is_some_and(|value| ranges.iter().any(|range| range.contains(&value)))
+        }
+        match self {
+            Self::Port(ranges) => within(ranges, origin.port),
+            Self::Interface(names) => origin.interface.as_ref().is_some_and(|i| names.contains(i)),
+            Self::Dscp(ranges) => within(ranges, origin.dscp),
+            Self::Mark(ranges) => within(ranges, origin.mark),
+            Self::Gid(ranges) => within(ranges, origin.gid),
+            Self::Protocol(names) => origin.protocol.is_some_and(|p| names.iter().any(|n| n == p)),
+        }
+    }
 }
 
 pub(crate) enum Pattern {
@@ -142,6 +200,20 @@ impl Predicate {
                     MatchOutcome::NotMatched
                 }
             }
+            Self::Ip {
+                test,
+                source,
+                no_resolve,
+            } => {
+                if let Some(ip) = flow.address(*source) {
+                    MatchOutcome::from_bool(test.matches(ip))
+                } else if !*source && allow_resolve && !*no_resolve && flow.can_resolve() {
+                    MatchOutcome::NeedResolve
+                } else {
+                    MatchOutcome::NotMatched
+                }
+            }
+            Self::Origin(test) => MatchOutcome::from_bool(test.matches(&ctx.origin)),
             Self::Port { ranges, source } => {
                 let port = if *source { ctx.source.port() } else { ctx.port };
                 MatchOutcome::from_bool(ranges.iter().any(|range| range.contains(&port)))
@@ -210,6 +282,53 @@ impl Predicate {
             Self::Set { set, no_resolve } => set.eval(flow, allow_resolve && !*no_resolve),
         }
     }
+}
+
+impl Predicate {
+    /// The result for every connection to the domain of `flow`, or `None` if it also depends on
+    /// something else, such as the address, the port or the process.
+    pub(crate) fn known(&self, flow: &Flow<'_>) -> Option<bool> {
+        match self {
+            Self::Match
+            | Self::Domain(_)
+            | Self::Suffix(_)
+            | Self::Keyword(_)
+            | Self::DomainRegex(_)
+            | Self::GeoSite(..) => Some(self.eval(flow, false) == MatchOutcome::Matched),
+            Self::Cidr { .. }
+            | Self::GeoIp { .. }
+            | Self::Ip { .. }
+            | Self::Origin(_)
+            | Self::Port { .. }
+            | Self::Inbound(_)
+            | Self::InboundUser(_)
+            | Self::InboundUserId(_)
+            | Self::Uid(_)
+            | Self::Network(_)
+            | Self::Process { .. } => None,
+            Self::All(rules) => decide(rules.iter().map(|rule| rule.known(flow)), false),
+            Self::Any(rules) => decide(rules.iter().map(|rule| rule.known(flow)), true),
+            Self::Not(rule) => rule.known(flow).map(|matched| !matched),
+            Self::NoResolve(rule) => rule.known(flow),
+            Self::Set { set, .. } => set.known(flow),
+        }
+    }
+}
+
+/// One `decisive` result settles a combination, even if others are unknown.
+pub(crate) fn decide(
+    results: impl Iterator<Item = Option<bool>>,
+    decisive: bool,
+) -> Option<bool> {
+    let mut outcome = Some(!decisive);
+    for result in results {
+        match result {
+            Some(result) if result == decisive => return Some(decisive),
+            Some(_) => {}
+            None => outcome = None,
+        }
+    }
+    outcome
 }
 
 impl Flow<'_> {

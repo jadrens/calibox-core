@@ -1,7 +1,8 @@
+use super::dns_route::DnsRoute;
 use super::{AtomicRouting, Bindings, Engine, Routing, UserIdentity};
 use crate::{accounting::Account, platform::Platform, stats::Stats};
 use anyhow::{Context as _, Result};
-use calibox_config::{Config, ProcessMode};
+use calibox_config::{Config, FindMode};
 use calibox_dns::Resolver;
 use calibox_group::Groups;
 use calibox_route::Router;
@@ -104,6 +105,8 @@ impl Engine {
             route_cache_max: perf.route_cache_max,
             route_cache_ttl: Duration::from_secs(perf.route_cache_ttl_secs),
             dynamic_scaling: perf.dynamic_scaling,
+            ignore_asn: perf.route.find_geoasn == FindMode::Off,
+            preload_asn: perf.route.find_geoasn == FindMode::Always,
         };
         let (router, inactive_route_rules) = build_route_table(
             &cfg.route,
@@ -150,7 +153,21 @@ impl Engine {
             max_concurrent: perf.dns_max_concurrent,
             dynamic_scaling: perf.dynamic_scaling,
         };
-        let dns = Resolver::new_with_perf(settings, &system_hosts, previous_pool, dns_perf)?;
+        let mut dns = Resolver::new_with_perf(
+            settings,
+            &system_hosts,
+            previous_pool,
+            dns_perf,
+            &super::dns_rules(data_dir),
+        )?;
+        if let Some(previous) = previous.filter(|_| !check) {
+            dns.keep_mapping(&previous.dns);
+        }
+        if cfg.proxy.tun.is_some() && dns.hijacks_to_system() {
+            tracing::warn!(
+                "dns-hijack is enabled while using unmarked system DNS (getaddrinfo); configure explicit IP/DoH/DoT/DoQ upstreams in dns.ns to avoid DNS recursion under TUN"
+            );
+        }
         let server_dns = dns.clone();
         let resolver: Arc<calibox_transport::net::HostResolver> = Arc::new(move |host, port| {
             let dns = server_dns.clone();
@@ -224,6 +241,8 @@ impl Engine {
                         "http" | "https" => "Http",
                         "socks5" => "Socks5",
                         "hy2" => "Hysteria2",
+                        "wireguard" => "WireGuard",
+                        "tailscale" => "Tailscale",
                         "vless" => "VLESS",
                         k => k,
                     };
@@ -258,7 +277,7 @@ impl Engine {
                 "fake-ip": cfg.dns.fake_ip,
                 "dns-hijack": cfg.dns.dns_hijack,
                 "ns": cfg.dns.ns,
-                "core-ns": cfg.dns.core_ns,
+                "base-ns": cfg.dns.base_ns,
                 "proxy-ns": cfg.dns.proxy_ns,
                 "update-ns": cfg.dns.update_ns,
             },
@@ -273,7 +292,7 @@ impl Engine {
             public_config["tun"]["enable"] = json!(true);
         }
         let mut unauth_ports = HashSet::new();
-        for listener in &cfg.inbounds {
+        for listener in cfg.inbounds.iter().filter(|inbound| !inbound.extra) {
             let key = match listener.node.kind.as_str() {
                 "mixed" => "mixed-port",
                 "tproxy" => "tproxy-port",
@@ -387,11 +406,11 @@ impl Engine {
             None
         };
         let effective_persist_runtime = if check {
-            cfg.config.persist_runtime_config
+            cfg.config.persist.runtime_config
         } else {
             crate::state::RuntimeConfigStore::effective_persist_enabled(
                 Some(data_dir),
-                cfg.config.persist_runtime_config,
+                cfg.config.persist.runtime_config,
             )?
         };
         let (runtime_config_store, saved_runtime) = if !check && effective_persist_runtime {
@@ -459,7 +478,7 @@ impl Engine {
         } else {
             (None, false)
         };
-        let history = if !check && cfg.config.save_test_history {
+        let history = if !check && cfg.config.persist.test_history {
             match crate::state::HistoryStore::open(data_dir)
                 .and_then(|store| crate::delay::History::with_store(Arc::new(store)))
             {
@@ -478,6 +497,9 @@ impl Engine {
         let initial_sniffing = saved_runtime
             .sniffing
             .unwrap_or_else(|| sniffer.enabled_by_default());
+        if !initial_sniffing && router.uses_protocol() && !router.has_lua() {
+            tracing::warn!("PROTOCOL rules match nothing while the sniffer is disabled");
+        }
         let initial_stats_active =
             resolved_stats.connections || resolved_stats.apps || resolved_stats.users;
         let initial_mitm_active = mitm.as_ref().is_some_and(|m| m.is_active());
@@ -489,6 +511,48 @@ impl Engine {
                 tcp_splice: perf.tcp_splice,
             },
         ));
+        let routing = Arc::new(AtomicRouting::new(Routing {
+            mode: saved_runtime.mode.unwrap_or(cfg.config.mode),
+            log_level: saved_runtime.log_level.unwrap_or(cfg.config.log_level),
+            process: saved_runtime.find_process.unwrap_or(perf.route.find_process),
+            sniffing: initial_sniffing,
+            unified_delay: saved_runtime.unified_delay.unwrap_or(cfg.config.unified_delay),
+        }));
+        let router = Arc::new(parking_lot::RwLock::new(Arc::new(router)));
+        let groups = Arc::new(groups);
+        let nodes = Arc::new(nodes);
+        let direct_binds = Arc::new(direct_binds);
+        let reject_nodes = Arc::new(reject_nodes);
+        let dns_route = Arc::new(DnsRoute {
+            own: parking_lot::RwLock::new(DnsRoute::compile(
+                &cfg.dns.dns_route,
+                data_dir,
+                &groups,
+            )?),
+            rules: cfg.dns.dns_route.clone(),
+            router: router.clone(),
+            groups: groups.clone(),
+            nodes: nodes.clone(),
+            direct_binds: direct_binds.clone(),
+            reject_nodes: reject_nodes.clone(),
+            routing: routing.clone(),
+        });
+        // The nodes hold the resolver, so it must not keep them alive.
+        let weak = Arc::downgrade(&dns_route);
+        dns.set_route(Box::new(move |domain, origin| {
+            weak.upgrade().ok_or(calibox_dns::Retired)?.route(domain, origin)
+        }));
+        for name in cfg.dns.ns.iter().filter_map(|raw| calibox_dns::outbound_server(raw)) {
+            anyhow::ensure!(
+                cfg.outbounds.iter().any(|node| node.name == name && node.kind == "tailscale"),
+                "dns.ns: ts://{name} is not the name of a Tailscale outbound"
+            );
+        }
+        let weak = Arc::downgrade(&dns_route);
+        dns.set_outbounds(Box::new(move |name| {
+            let route = weak.upgrade().ok_or(calibox_dns::Retired)?;
+            route.nodes.get(name).cloned().context("unknown outbound")
+        }));
         let engine = Self {
             runtime: None,
             udp_endpoints: crate::fullcone::Mappings::with_tuning(
@@ -500,11 +564,19 @@ impl Engine {
             accounts,
             bindings,
             inbound_users: Arc::new(inbound_users),
+            tproxy_inbounds: Arc::new(
+                cfg.inbounds
+                    .iter()
+                    .filter(|inbound| inbound.node.kind == "tproxy")
+                    .map(|inbound| inbound.node.name.clone())
+                    .collect(),
+            ),
             platform,
             dns,
             dns_enabled: cfg.dns.enable,
             tun_dns_ips,
-            router: parking_lot::RwLock::new(Arc::new(router)),
+            router,
+            dns_route,
             inactive_route_rules: parking_lot::Mutex::new(inactive_route_rules),
             route_rules: cfg.route.clone(),
             route_perf,
@@ -513,11 +585,11 @@ impl Engine {
             perf,
             relay_buffer_size: perf.relay_buffer_bytes,
             splice_pipe_size: perf.splice_pipe_bytes,
-            groups: Arc::new(groups),
-            nodes: Arc::new(nodes),
+            groups,
+            nodes,
             direct_nodes: Arc::new(direct_nodes),
-            direct_binds: Arc::new(direct_binds),
-            reject_nodes: Arc::new(reject_nodes),
+            direct_binds,
+            reject_nodes,
             qos,
             stats,
             public_config,
@@ -528,7 +600,7 @@ impl Engine {
             switches: crate::switch::SwitchRegistry::new(),
             runtime_config_store: parking_lot::Mutex::new(runtime_config_store),
             persist_runtime_enabled: std::sync::atomic::AtomicBool::new(effective_persist_runtime),
-            yaml_persist_runtime_default: cfg.config.persist_runtime_config,
+            yaml_persist_runtime_default: cfg.config.persist.runtime_config,
             session_overrides: parking_lot::Mutex::new(crate::state::SavedRuntimeConfig {
                 persist_enabled: None,
                 ..saved_runtime.clone()
@@ -538,21 +610,7 @@ impl Engine {
             config_persist_lock: parking_lot::Mutex::new(()),
             history,
             probes: tokio::sync::Semaphore::new(perf.probe_concurrency.max(1)),
-            routing: Arc::new(AtomicRouting::new(Routing {
-                mode: saved_runtime.mode.unwrap_or(cfg.config.mode),
-                log_level: saved_runtime.log_level.unwrap_or(cfg.config.log_level),
-                process: saved_runtime.find_process_mode.unwrap_or_else(|| {
-                    cfg.config
-                        .find_process_mode
-                        .unwrap_or(if cfg.api.enable {
-                            ProcessMode::Always
-                        } else {
-                            ProcessMode::Strict
-                        })
-                }),
-                sniffing: initial_sniffing,
-                unified_delay: saved_runtime.unified_delay.unwrap_or(cfg.config.unified_delay),
-            })),
+            routing,
             pipeline,
             sniffer,
             mitm,
@@ -606,7 +664,10 @@ pub(super) fn build_route_table(
     }
     let merged = calibox_route::merge_route_rules(static_rules, dynamic)?;
     let merged_error = match compile(&merged) {
-        Ok(router) => return Ok((router, inactive)),
+        Ok(router) => {
+            add_ignored(&router, dynamic, &mut inactive);
+            return Ok((router, inactive));
+        }
         Err(error) => error,
     };
     if !dynamic.iter().any(|rule| rule.enabled) {
@@ -637,5 +698,24 @@ pub(super) fn build_route_table(
     let merged = calibox_route::merge_route_rules(static_rules, &usable)?;
     let router = compile(&merged)
         .with_context(|| format!("route rules merged with route.db ({merged_error:#})"))?;
+    add_ignored(&router, &usable, &mut inactive);
     Ok((router, inactive))
+}
+
+/// Lists the dynamic rules that the router left out because the ASN database is off.
+fn add_ignored(
+    router: &Router,
+    dynamic: &[calibox_route::DynamicRouteRule],
+    inactive: &mut Vec<calibox_route::InactiveRouteRule>,
+) {
+    for rule in dynamic.iter().filter(|rule| rule.enabled) {
+        if router.ignored().iter().any(|line| line == rule.rule.trim())
+            && !inactive.iter().any(|item| item.id == rule.id)
+        {
+            inactive.push(calibox_route::InactiveRouteRule {
+                id: rule.id,
+                reason: "it needs the ASN database, but perf.route.find-geoasn is off".into(),
+            });
+        }
+    }
 }

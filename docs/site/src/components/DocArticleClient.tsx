@@ -24,10 +24,14 @@ import { DocsSidebar, DocsSidebarMobileBar, type DocGroup } from "./DocsSidebar"
 import Footer from "./Footer";
 import { useScrollProgress } from "@hooks/useScrollProgress";
 import type { Doc, DocMeta } from "@lib/docs";
+import type { Heading } from "./reading/headings";
 import { UI_STRINGS, withLocalePath, type Locale } from "@lib/i18n";
 
 interface DocArticleClientProps {
   doc: Doc;
+  headings: Heading[];
+  /** Ids of headings and fields by line in the Markdown source. */
+  idsByLine: Map<number, string>;
   /** Heading ids in the other language, where they differ. */
   anchorTwins: Record<string, string>;
   groups: DocGroup[];
@@ -36,7 +40,7 @@ interface DocArticleClientProps {
   locale?: Locale;
 }
 
-function DocArticleInner({ doc, anchorTwins, groups, prev, next, locale = "zh" }: DocArticleClientProps) {
+function DocArticleInner({ doc, headings, idsByLine, anchorTwins, groups, prev, next, locale = "zh" }: DocArticleClientProps) {
   const [tocOpen, setTocOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const s = UI_STRINGS[locale].article;
@@ -96,6 +100,8 @@ function DocArticleInner({ doc, anchorTwins, groups, prev, next, locale = "zh" }
           >
             <MarkdownContent
               content={doc.content}
+              headings={headings}
+              idsByLine={idsByLine}
               currentSlug={doc.slug}
               locale={locale}
               anchorTwins={anchorTwins}

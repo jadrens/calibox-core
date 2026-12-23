@@ -1,7 +1,7 @@
 pub mod tproxy;
 
 use anyhow::{Result, bail};
-use calibox_transport::Handler;
+use calibox_transport::{Handler, Ingress, Tagged};
 use std::{net::SocketAddr, sync::Arc};
 
 fn map_adtp_perf(perf: calibox_config::ResolvedPerf) -> calibox_adtp::AdtpPerf {
@@ -40,6 +40,7 @@ enum Protocol {
     Hy2(Box<calibox_hy2::Inbound>),
     Shadowsocks(String, calibox_ss::Inbound, calibox_adtp::AdtpPerf),
     Vless(Box<calibox_dirtls::Server>),
+    Wireguard(Box<calibox_wireguard::InboundConfig>, u32, usize),
 }
 pub struct Listener {
     name: String,
@@ -75,6 +76,11 @@ impl Listener {
                 node.decode()?,
                 Some(adtp_perf),
             )?)),
+            "wireguard" => Protocol::Wireguard(
+                Box::new(node.decode()?),
+                calibox_wireguard::tcp_buffer(perf.tun_tcp_buffer_bytes),
+                perf.relay_buffer_bytes,
+            ),
             other => bail!("unknown inbound type {other}"),
         };
         match &protocol {
@@ -88,6 +94,7 @@ impl Listener {
             }
             Protocol::Hy2(c) => c.check()?,
             Protocol::Vless(_) => {}
+            Protocol::Wireguard(c, ..) => c.check()?,
         }
         Ok(Self {
             name: node.name.clone(),
@@ -101,6 +108,11 @@ impl Listener {
         self,
         handler: Arc<dyn Handler>,
     ) -> Result<impl Future<Output = Result<()>> + Send + 'static> {
+        let ingress = Ingress {
+            port: Some(self.addr.port()),
+            ..Ingress::default()
+        };
+        let handler = Tagged::wrap(handler, ingress);
         let serve: std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send>> = match self.protocol
         {
             Protocol::Proxy(config) => {
@@ -142,6 +154,17 @@ impl Listener {
                 )
                 .await?,
             ),
+            Protocol::Wireguard(config, tcp_buffer, relay_buffer) => {
+                Box::pin(calibox_wireguard::prepare(
+                    self.addr,
+                    self.name,
+                    *config,
+                    self.interface.as_deref(),
+                    tcp_buffer,
+                    relay_buffer,
+                    handler,
+                )?)
+            }
             Protocol::Hy2(config) => Box::pin(calibox_hy2::prepare_with_interface(
                 self.addr,
                 self.name,

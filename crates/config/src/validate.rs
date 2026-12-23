@@ -67,7 +67,7 @@ impl Config {
         let mut names = HashSet::new();
         let mut tcp_addresses: Vec<(Option<&str>, std::net::IpAddr, u16, u16)> = Vec::new();
         let mut udp_addresses: Vec<(Option<&str>, std::net::IpAddr, u16, u16)> = Vec::new();
-        ensure!(self.dns.mode == "fake-ip", "only fake-ip DNS is supported");
+        self.dns.validate_mode()?;
         self.perf.validate()?;
         let global_perf = self.perf.resolve();
         self.sniffer.validate()?;
@@ -97,7 +97,7 @@ impl Config {
                 "bind-address is outbound-only; set the inbound bind IP in listen"
             );
             ensure!(
-                !i.node.name.trim().is_empty() && names.insert(&i.node.name),
+                !i.node.name.trim().is_empty() && (i.extra || names.insert(&i.node.name)),
                 "duplicate or empty inbound"
             );
             ensure!(
@@ -569,7 +569,7 @@ fn inbound_transports(inbound: &Inbound) -> (bool, bool) {
         _ => {}
     }
     match inbound.node.kind.as_str() {
-        "hy2" => (false, true),
+        "hy2" | "wireguard" => (false, true),
         "ss" | "ss2022" => (
             true,
             inbound

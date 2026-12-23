@@ -38,8 +38,8 @@ export const MODE_OPTIONS: SelectOption[] = [
   ['direct', 'Direct'],
 ];
 
-export const FIND_PROCESS_MODE_OPTIONS: SelectOption[] = [
-  ['strict', 'Strict'],
+export const FIND_PROCESS_OPTIONS: SelectOption[] = [
+  ['on-demand', 'On Demand'],
   ['always', 'Always'],
   ['off', 'Off'],
 ];
@@ -139,7 +139,7 @@ export function getBackendContent(version: { version?: string } | undefined) {
 const OVERRIDE_KEY_I18N: Record<string, string> = {
   mode: 'mode',
   'log-level': 'log_level',
-  'find-process-mode': 'find_process_mode',
+  'find-process': 'find_process',
   sniffing: 'tls_sniffing',
   'unified-delay': 'unified_delay',
   'allow-lan': 'allow_lan',
@@ -162,7 +162,7 @@ const OVERRIDE_KEY_I18N: Record<string, string> = {
   'dns.prefer': 'dns_prefer',
   'dns.cache.algorithm': 'dns_cache_algo',
   'dns.ns': 'dns_nameservers',
-  'dns.core-ns': 'dns_core_ns',
+  'dns.base-ns': 'dns_base_ns',
   'dns.proxy-ns': 'dns_proxy_ns',
   'dns.fake-ip.ipv4-range': 'dns_fakeip_v4',
   'dns.fake-ip.ipv6-range': 'dns_fakeip_v6',

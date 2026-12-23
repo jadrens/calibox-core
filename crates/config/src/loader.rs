@@ -313,6 +313,18 @@ impl Config {
                     _ => {}
                 }
             }
+            if node.kind == "tailscale" {
+                relative_paths(base, options, &["state-dir", "ca"])?;
+            }
+            if matches!(node.kind.as_str(), "wireguard" | "tailscale")
+                && let Some(servers) = options.get_mut("dns").and_then(Value::as_array_mut)
+            {
+                for server in servers {
+                    if let Value::String(raw) = server {
+                        *raw = calibox_dns::resolve_ca_in_spec(raw, base);
+                    }
+                }
+            }
             if node.kind == "hy2" {
                 if let Some(security) =
                     options.get_mut("security").and_then(Value::as_object_mut)

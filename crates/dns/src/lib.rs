@@ -2,13 +2,16 @@
 mod allocation;
 mod cache;
 mod debug;
+mod dial;
 mod filter;
 mod hosts;
+mod mapping;
 use allocation::AddressSpace;
 pub use allocation::{AllocationMode, FakeIp};
 pub use cache::{Algorithm, Cache};
 pub use hosts::{Addresses, Hosts};
 mod server;
+mod tunnel;
 mod upstream;
 use anyhow::{Context, Result, ensure};
 use parking_lot::{Mutex, RwLock};
@@ -23,6 +26,17 @@ use std::{
     },
     time::{SystemTime, UNIX_EPOCH},
 };
+
+/// How the servers of one list (`ns`, `base-ns`, `proxy-ns` or `update-ns`) are queried.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConcurrencyPolicy {
+    /// All at once; the first valid answer wins.
+    #[default]
+    Race,
+    /// In order; the next server is asked when one fails or takes too long.
+    Fallback,
+}
 
 /// Local destination address order. A and AAAA queries keep their requested family.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -56,11 +70,25 @@ pub struct Config {
     #[serde(rename = "enable-dns-hijack")]
     pub dns_hijack: bool,
     pub fake_ip: FakeIp,
+    /// Name patterns, and route rules without a target that only have domain conditions.
     pub fake_ip_filter: Vec<String>,
     pub ns: Vec<String>,
-    pub core_ns: Vec<String>,
+    pub base_ns: Vec<String>,
     pub proxy_ns: Vec<String>,
     pub update_ns: Vec<String>,
+    pub ns_concurrency_policy: ConcurrencyPolicy,
+    /// Milliseconds before `fallback` asks the next server.
+    pub ns_fallback_timeout: u64,
+    /// Route rules without a target. An answer with an address they match is invalid. A rule can
+    /// end with the response code for clients if no server gives a valid answer.
+    pub dns_filter: Vec<String>,
+    /// Route rules that only have domain conditions, for the queries to `ns`. Domains without a
+    /// match use the outbound that `route` selects. In YAML, the empty list is `follow-route`.
+    #[serde(deserialize_with = "dns_route")]
+    pub dns_route: Vec<String>,
+    /// Whether a proxy gets the domain, and looks it up again, for a connection to an address that
+    /// a client got from `ns`. Otherwise it gets the address.
+    pub proxy_relookup: bool,
     pub interface_name: Option<String>,
     pub cache: Cache,
     pub hosts: Hosts,
@@ -75,13 +103,18 @@ impl Default for Config {
             ipv6: true,
             mode: "fake-ip".into(),
             prefer: Preference::Default,
-            dns_hijack: false,
+            dns_hijack: true,
             fake_ip: FakeIp::default(),
             fake_ip_filter: Vec::new(),
             ns: Vec::new(),
-            core_ns: Vec::new(),
+            base_ns: Vec::new(),
             proxy_ns: Vec::new(),
             update_ns: Vec::new(),
+            ns_concurrency_policy: ConcurrencyPolicy::Race,
+            ns_fallback_timeout: 2000,
+            dns_filter: Vec::new(),
+            dns_route: Vec::new(),
+            proxy_relookup: false,
             interface_name: None,
             cache: Cache::default(),
             hosts: Hosts::default(),
@@ -90,7 +123,36 @@ impl Default for Config {
     }
 }
 
+fn dns_route<'de, D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value {
+        Rules(Vec<String>),
+        Name(String),
+    }
+    match Value::deserialize(de)? {
+        Value::Rules(rules) => Ok(rules),
+        Value::Name(name) if name == "follow-route" => Ok(Vec::new()),
+        Value::Name(_) => Err(serde::de::Error::custom(
+            "dns-route must be follow-route or a list of rules",
+        )),
+    }
+}
+
 impl Config {
+    /// Whether clients get real addresses.
+    pub fn redir_host(&self) -> bool {
+        self.mode == "redir-host"
+    }
+
+    pub fn validate_mode(&self) -> Result<()> {
+        ensure!(
+            self.redir_host() || self.mode == "fake-ip",
+            "dns.mode must be fake-ip or redir-host"
+        );
+        Ok(())
+    }
+
     pub fn normalize(&mut self) {
         if !self.ipv6 {
             self.prefer = Preference::Default;
@@ -107,7 +169,7 @@ impl Config {
         for entry in &mut self.ns {
             *entry = upstream::resolve_ca_in_spec(entry, base);
         }
-        for entry in &mut self.core_ns {
+        for entry in &mut self.base_ns {
             *entry = upstream::resolve_ca_in_spec(entry, base);
         }
         for entry in &mut self.proxy_ns {
@@ -120,8 +182,13 @@ impl Config {
 }
 
 pub use debug::DnsPerf;
+pub use dial::{FindOutbound, QueryNode, QueryOrigin, QueryRoute, Retired, RouteQuery};
 pub use server::{Resolver, prepare, serve};
+pub use tunnel::TunnelResolver;
+pub use upstream::{outbound_server, resolve_ca_in_spec};
+pub use filter::{CompileRules, RuleMatcher, RuleScope};
 
+/// Whether `pattern` is a valid name pattern. Rules are not checked here.
 pub fn is_valid_fake_ip_filter_entry(pattern: &str) -> bool {
     filter::FakeIpFilter::new(&[pattern.to_owned()]).is_ok()
 }
@@ -251,7 +318,7 @@ impl Pool {
 
     fn open_at(mut cfg: Config, now_ts: i64) -> Result<Self> {
         cfg.normalize();
-        ensure!(cfg.mode == "fake-ip", "only fake-ip DNS is supported");
+        ensure!(!cfg.redir_host(), "redir-host has no Fake-IP pool");
         cfg.cache.validate()?;
         let (v4, v6) = cfg.fake_ip.spaces()?;
         let mut db = match &cfg.cache.database {

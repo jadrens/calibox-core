@@ -1,6 +1,9 @@
-use std::net::SocketAddr;
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
@@ -119,10 +122,30 @@ fn tcp_congestion_value_requires_ebpf(v: &Value) -> bool {
 }
 
 impl Node {
+    /// Whether the protocol itself runs over UDP, so that a dialer must support it.
+    pub fn runs_over_udp(&self) -> bool {
+        matches!(self.kind.as_str(), "hy2" | "wireguard")
+    }
+
+    /// Returns where a Tailscale outbound keeps its identity, by default a folder with its name.
+    pub fn resolve_state_dir(&mut self, data_dir: Option<&Path>) -> Result<PathBuf> {
+        if let Some(dir) = self.options.get("state-dir") {
+            return Ok(dir.as_str().context("state-dir must be a path")?.into());
+        }
+        // Names may have characters that a path cannot have.
+        let name: String = (self.name.chars())
+            .map(|c| if c.is_alphanumeric() || "-_".contains(c) { c } else { '_' })
+            .collect();
+        let dir = data_dir.unwrap_or(Path::new(".")).join("tailscale").join(name);
+        let text = dir.to_str().context("invalid data-dir")?;
+        self.options.insert("state-dir".into(), text.into());
+        Ok(dir)
+    }
+
     pub fn udp_enabled(&self) -> bool {
         match self.kind.as_str() {
             "direct" | "socks5" | "mixed" => true,
-            "tproxy" | "vless" | "hy2" | "ss" | "ss2022" => self
+            "tproxy" | "vless" | "hy2" | "wireguard" | "tailscale" | "ss" | "ss2022" => self
                 .options
                 .get("enable-udp")
                 .and_then(Value::as_bool)
@@ -297,7 +320,7 @@ impl Node {
                     let norm = c.trim().to_ascii_lowercase();
                     !norm.is_empty() && !matches!(norm.as_str(), "none" | "plain" | "2022-blake3-none")
                 }),
-            "trojan" | "anytls" | "hy2" | "hysteria2" => true,
+            "trojan" | "anytls" | "hy2" | "hysteria2" | "wireguard" | "tailscale" => true,
             "vmess" => match self
                 .options
                 .get("cipher")
@@ -358,6 +381,18 @@ impl Node {
             .and_then(Value::as_object)
             .and_then(|c| c.get("tcp-congestion"))
             .is_some_and(tcp_congestion_value_requires_ebpf)
+    }
+
+    /// Whether connections of this node ask for eBPF congestion control first, also by default.
+    pub fn uses_ebpf_congestion(&self) -> bool {
+        let transport = self.options.get("transport");
+        self.tcp_congestion_requires_ebpf()
+            || transport.and_then(|t| t.get("type")).and_then(Value::as_str)
+                == Some("dirtls-reality-vision")
+                && transport
+                    .and_then(|t| t.get("config"))
+                    .and_then(|c| c.get("tcp-congestion"))
+                    .is_none_or(Value::is_null)
     }
 
     /// Clears active TCP congestion control configuration at top-level

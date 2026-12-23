@@ -3,7 +3,7 @@ import { withLocalePath, type Locale } from "./i18n";
 /**
  * Resolve relative markdown links (e.g. `./foo.md`, `../config/dns.md#section`)
  * or `/docs/...` paths into Next.js `<Link>` routes compatible with `trailingSlash: true`
- * and optional locale prefix (`/en`).
+ * and the locale prefix (`/zh`, `/en`).
  */
 export function resolveDocHref(
   href: string,
@@ -33,7 +33,7 @@ export function resolveDocHref(
     return { href: suffix || "#", external: false };
   }
 
-  if (rawPath === "/en/docs" || rawPath.startsWith("/en/docs/")) {
+  if (/^\/(zh|en)\/docs(\/|$)/.test(rawPath)) {
     const clean = rawPath.replace(/\.md$/i, "").replace(/\/+$/, "");
     return { href: `${clean}/${suffix}`, external: false };
   }

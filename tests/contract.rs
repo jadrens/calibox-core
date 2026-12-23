@@ -271,7 +271,7 @@ route:
         snapshot["dns"],
         serde_json::json!({
             "enable":enable, "mode":"fake-ip", "prefer":"default", "dns-hijack":hijack,
-            "ns":[], "core-ns":[], "ipv6":true,
+            "ns":[], "base-ns":[], "ipv6":true,
             "proxy-ns":["https://127.0.0.1:8443"], "update-ns":[],
             "hosts":{"enable":false,"use-system":false,"use-config":true},
             "cache":{"algorithm":"reject","capacity":65536,"sliding":true,"ttl":60,"retention":86400},
@@ -297,6 +297,7 @@ route:
             source: listener,
             host: destination.to_string(),
             port: 53,
+            ingress: Default::default(),
         };
         for id in [7, 8] {
             let mut request = Message::new();
@@ -480,7 +481,7 @@ outbounds:
   - {{name: DIRECT, type: socks5, server: 127.0.0.1, port: {}}}
   - {{name: REJECT, type: direct}}
 route:
-  - IP-CIDR,127.0.0.1/32,REJECT,no-resolve
+  - DST-IP-CIDR,127.0.0.1/32,REJECT,no-resolve
   - MATCH,DIRECT
 "#,
                     backend_addr.port()
@@ -764,9 +765,9 @@ async fn automatic_updates_run_on_interval_and_reload_schedule_with_fixed_source
   data-dir: ./state
   updates:
     enable-auto: true
-    interval: 1s
     ui:
       url: 'http://{update_addr}/ui.zip'
+      interval: 1s
 api:
   enable: true
   listen: '{api_addr}'
@@ -824,13 +825,13 @@ route:
         // 3. Hot-reloading enable-auto / interval with identical update URLs succeeds,
         //    whereas changing an update URL at runtime is still rejected.
         let reload_ok_yaml = format!(
-            "config:\n  data-dir: ./state\n  updates:\n    enable-auto: false\n    interval: 2h\n    ui:\n      url: 'http://{update_addr}/ui.zip'\napi:\n  enable: true\n  listen: '{api_addr}'\n  ui: ./ui\ninbounds:\n  - {{name: app, type: socks5, listen: '{socks_addr}'}}\ndns:\n  enable: false\nroute:\n  - MATCH,DIRECT\n"
+            "config:\n  data-dir: ./state\n  updates:\n    enable-auto: false\n    ui:\n      url: 'http://{update_addr}/ui.zip'\n      interval: 2h\napi:\n  enable: true\n  listen: '{api_addr}'\n  ui: ./ui\ninbounds:\n  - {{name: app, type: socks5, listen: '{socks_addr}'}}\ndns:\n  enable: false\nroute:\n  - MATCH,DIRECT\n"
         );
         let ok_body = serde_json::json!({ "payload": reload_ok_yaml }).to_string();
         api(api_addr, "PUT", "/configs", &ok_body).await?;
 
         let reload_bad_url_yaml = format!(
-            "config:\n  data-dir: ./state\n  updates:\n    enable-auto: false\n    interval: 2h\n    ui:\n      url: 'http://{update_addr}/evil.zip'\napi:\n  enable: true\n  listen: '{api_addr}'\n  ui: ./ui\ninbounds:\n  - {{name: app, type: socks5, listen: '{socks_addr}'}}\ndns:\n  enable: false\nroute:\n  - MATCH,DIRECT\n"
+            "config:\n  data-dir: ./state\n  updates:\n    enable-auto: false\n    ui:\n      url: 'http://{update_addr}/evil.zip'\n      interval: 2h\napi:\n  enable: true\n  listen: '{api_addr}'\n  ui: ./ui\ninbounds:\n  - {{name: app, type: socks5, listen: '{socks_addr}'}}\ndns:\n  enable: false\nroute:\n  - MATCH,DIRECT\n"
         );
         let bad_body = serde_json::json!({ "payload": reload_bad_url_yaml }).to_string();
         let mut conn = TcpStream::connect(api_addr).await?;

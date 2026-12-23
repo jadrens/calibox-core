@@ -13,6 +13,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
             uid: None,
             sniff_host: None,
             user_name: None,
+            relookup: None,
         }
     }
     fn flow() -> Flow {
@@ -22,6 +23,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
             host: "echo.test".into(),
             source: "127.0.0.1:2345".parse().unwrap(),
             port: 443,
+            ingress: Default::default(),
         }
     }
 
@@ -133,6 +135,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
             uid: Some(10145),
             sniff_host: Some("Api.GitHub.com.".into()),
             user_name: Some(Arc::from("alice")),
+            relookup: None,
         };
         let m1 = stats.open_for_flow(
             f1,
@@ -161,6 +164,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
             uid: Some(10200),
             sniff_host: None,
             user_name: None,
+            relookup: None,
         };
         let m2 = stats.open(f2, d2, "udp");
         m2.upload(50);
@@ -544,6 +548,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
             uid: Some(1001),
             sniff_host: None,
             user_name: Some(Arc::from("alice")),
+            relookup: None,
         };
         let m1 = stats.open_for_flow(
             flow(),
@@ -583,6 +588,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
             uid: Some(1002),
             sniff_host: None,
             user_name: Some(Arc::from("bob")),
+            relookup: None,
         };
         let m2 = stats.open_for_flow(
             flow(),

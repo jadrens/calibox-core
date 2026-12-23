@@ -350,6 +350,24 @@ pub fn build_with_perf(
                     .with_dialer(dialer)?,
             ))
         }
+        "wireguard" => {
+            let tcp_buffer = calibox_wireguard::tcp_buffer(perf.tun_tcp_buffer_bytes) as usize;
+            Ok(Arc::new(
+                calibox_wireguard::Outbound::new(node.decode()?, tcp_buffer)?
+                    .with_resolver(resolver)
+                    .with_bind(bind)
+                    .with_dialer(dialer),
+            ))
+        }
+        "tailscale" => {
+            let tcp_buffer = calibox_wireguard::tcp_buffer(perf.tun_tcp_buffer_bytes) as usize;
+            Ok(Arc::new(
+                calibox_tailscale::Outbound::new(node.decode()?, tcp_buffer)?
+                    .with_resolver(resolver)
+                    .with_bind(bind)
+                    .with_dialer(dialer),
+            ))
+        }
         "vless" => Ok(Arc::new(
             calibox_dirtls::Outbound::new_with_perf(node.decode()?, Some(adtp_perf))?
                 .with_resolver(resolver)

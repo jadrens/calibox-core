@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 790 1069" width="790" height="1069" role="img" aria-label="How redir-host works">
+<defs><marker id="a0" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 1 L10 5 L0 9 z" fill="#7d828c"/></marker></defs>
+<text x="0" y="14" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="650" text-anchor="start" fill="#a9c3e6">1. The app looks up a domain</text>
+<line x1="215.8" y1="9.5" x2="790" y2="9.5" stroke="#45474d" stroke-width="1"/>
+<text x="0" y="672" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="650" text-anchor="start" fill="#86d0ad">2. The app connects</text>
+<line x1="150.3" y1="667.5" x2="790" y2="667.5" stroke="#45474d" stroke-width="1"/>
+<path d="M340 72 C340 90 340 90 340 108" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M340 148 C340 173.5 340 173.5 340 199" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M430 128 H698 Q712 128 712 142 V578 Q712 592 698 592 H353" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M290 253 C290 283 228 283 228 313" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M410 253 C410 283 585 283 585 313" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M228 367 C228 391.5 228 391.5 228 416" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M353 436 C407.75 436 407.75 436 462.5 436" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M570 463 C570 483 570 483 570 503" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M490 409 C490 374.5 387.5 340 353 340" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M228 456 C228 510.5 228 510.5 228 565" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M103 592 L54 592 Q40 592 40 578 L40 66 Q40 52 54 52 L235 52" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M685 340 L754 340 Q768 340 768 326 L768 66 Q768 52 754 52 L445 52" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M677.5 530 L754 530 Q768 530 768 516 L768 66 Q768 52 754 52 L445 52" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M228 619 C228 660.5 228 660.5 228 702" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M228 742 C228 765.5 380 765.5 380 789" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M70 957 C70 985 76 985 76 1013" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M170 957 C170 985 226 985 226 1013" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M320 843 C320 873 120 873 120 903" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M380 843 C380 876.5 380 876.5 380 910" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M440 843 C440 876.5 645 876.5 645 910" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
+<rect x="235" y="32" width="210" height="40" rx="6" fill="#26303d" stroke="#7d9cc6" stroke-width="1"/>
+<text x="340" y="56.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#a9c3e6">App asks for a domain</text>
+<rect x="250" y="108" width="180" height="40" rx="6" fill="#2c2d30" stroke="#55585f" stroke-width="1"/>
+<text x="340" y="132.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#e8e4df">Check hosts</text>
+<rect x="205" y="199" width="270" height="54" rx="6" fill="#2c2d30" stroke="#55585f" stroke-width="1"/>
+<text x="340" y="222" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#e8e4df">dns-route picks the outbound</text>
+<text x="340" y="240" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">by default, the one route uses</text>
+<rect x="103" y="313" width="250" height="54" rx="6" fill="#352d22" stroke="#b89466" stroke-width="1"/>
+<text x="228" y="336" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#dcbb8f">Query ns</text>
+<text x="228" y="354" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">through that proxy, or directly</text>
+<rect x="485" y="313" width="200" height="54" rx="6" fill="#3a2626" stroke="#c07070" stroke-width="1"/>
+<text x="585" y="336" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#eba6a6">Answer NXDOMAIN</text>
+<text x="585" y="354" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">ns is not asked</text>
+<rect x="103" y="416" width="250" height="40" rx="6" fill="#2c2d30" stroke="#55585f" stroke-width="1"/>
+<text x="228" y="440.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#e8e4df">dns-filter checks the answer</text>
+<rect x="462.5" y="503" width="215" height="54" rx="6" fill="#3a2626" stroke="#c07070" stroke-width="1"/>
+<text x="570" y="526" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#eba6a6">Answer NXDOMAIN</text>
+<text x="570" y="544" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">or the code set in the rule</text>
+<rect x="462.5" y="409" width="215" height="54" rx="6" fill="#3a2626" stroke="#c07070" stroke-width="1"/>
+<text x="570" y="432" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#eba6a6">Drop the answer</text>
+<text x="570" y="450" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">race waits, fallback asks next</text>
+<rect x="103" y="565" width="250" height="54" rx="6" fill="#2e2a3a" stroke="#9581c2" stroke-width="1"/>
+<text x="228" y="588" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#c3b2ea">App gets the real IP</text>
+<text x="228" y="606" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">the core remembers its domain</text>
+<rect x="103" y="702" width="250" height="40" rx="6" fill="#2e2a3a" stroke="#9581c2" stroke-width="1"/>
+<text x="228" y="726.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#c3b2ea">Find the domain of the IP</text>
+<rect x="270" y="789" width="220" height="54" rx="6" fill="#22322b" stroke="#4f9e7d" stroke-width="1"/>
+<text x="380" y="812" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#86d0ad">Match route</text>
+<text x="380" y="830" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">by domain and real IP</text>
+<rect x="8" y="1013" width="136" height="54" rx="6" fill="#26303d" stroke="#7d9cc6" stroke-width="1"/>
+<text x="76" y="1036" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#a9c3e6">Send the IP</text>
+<text x="76" y="1054" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">proxy dials the IP</text>
+<rect x="158" y="1013" width="136" height="54" rx="6" fill="#26303d" stroke="#7d9cc6" stroke-width="1"/>
+<text x="226" y="1036" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#a9c3e6">Send the domain</text>
+<text x="226" y="1054" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">proxy looks it up</text>
+<rect x="10" y="903" width="220" height="54" rx="6" fill="#26303d" stroke="#7d9cc6" stroke-width="1"/>
+<text x="120" y="926" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#a9c3e6">Check proxy-relookup</text>
+<text x="120" y="944" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">what should the proxy get?</text>
+<rect x="270" y="910" width="220" height="40" rx="6" fill="#22322b" stroke="#4f9e7d" stroke-width="1"/>
+<text x="380" y="934.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#86d0ad">Connect to the real IP</text>
+<rect x="555" y="910" width="180" height="40" rx="6" fill="#3a2626" stroke="#c07070" stroke-width="1"/>
+<text x="645" y="934.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#eba6a6">Close the connection</text>
+<rect x="305" y="163.5" width="70" height="20" rx="4" fill="#232323" stroke="#45474d" stroke-width="1"/>
+<text x="340" y="177.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">Not found</text>
+<rect x="680.2" y="257.2" width="63.5" height="20" rx="4" fill="#232323" stroke="#45474d" stroke-width="1"/>
+<text x="712" y="271.2" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">In hosts</text>
+<rect x="204.7" y="273" width="108.6" height="20" rx="4" fill="#232323" stroke="#45474d" stroke-width="1"/>
+<text x="259" y="287" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">Proxy or DIRECT</text>
+<rect x="472.2" y="273" width="50.6" height="20" rx="4" fill="#232323" stroke="#45474d" stroke-width="1"/>
+<text x="497.5" y="287" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">REJECT</text>
+<rect x="379.2" y="426" width="57.1" height="20" rx="4" fill="#232323" stroke="#45474d" stroke-width="1"/>
+<text x="407.75" y="440" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">Invalid</text>
+<rect x="528.6" y="473" width="82.8" height="20" rx="4" fill="#232323" stroke="#45474d" stroke-width="1"/>
+<text x="570" y="487" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">All invalid</text>
+<rect x="205.9" y="500.5" width="44.2" height="20" rx="4" fill="#232323" stroke="#45474d" stroke-width="1"/>
+<text x="228" y="514.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">Valid</text>
+<rect x="104.7" y="42" width="50.6" height="20" rx="4" fill="#232323" stroke="#45474d" stroke-width="1"/>
+<text x="130" y="56" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">Answer</text>
+<rect x="574.7" y="42" width="50.6" height="20" rx="4" fill="#232323" stroke="#45474d" stroke-width="1"/>
+<text x="600" y="56" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">Answer</text>
+<rect x="50.9" y="975" width="44.2" height="20" rx="4" fill="#232323" stroke="#45474d" stroke-width="1"/>
+<text x="73" y="989" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">false</text>
+<rect x="179.1" y="975" width="37.8" height="20" rx="4" fill="#232323" stroke="#45474d" stroke-width="1"/>
+<text x="198" y="989" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">true</text>
+<rect x="197.9" y="863" width="44.2" height="20" rx="4" fill="#232323" stroke="#45474d" stroke-width="1"/>
+<text x="220" y="877" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">Proxy</text>
+<rect x="354.7" y="866.5" width="50.6" height="20" rx="4" fill="#232323" stroke="#45474d" stroke-width="1"/>
+<text x="380" y="880.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">DIRECT</text>
+<rect x="517.2" y="866.5" width="50.6" height="20" rx="4" fill="#232323" stroke="#45474d" stroke-width="1"/>
+<text x="542.5" y="880.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">REJECT</text>
+</svg>

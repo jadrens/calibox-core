@@ -1,0 +1,1 @@
+> Warning: In `fake-ip` mode, `dns-filter` rules that depend on the IP, such as `DST-GEOIP,CN` or `DST-IP-CIDR,0.0.0.0/8`, have no effect on domains sent to a proxy server. The proxy server resolves the domain itself, so the core does not see that address. To filter by IP, add the domain to `fake-ip-filter` or use `redir-host` mode.

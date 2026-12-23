@@ -1,5 +1,6 @@
 ---
 title: SOCKS5 出站
+sidebar_label: SOCKS5
 sidebar_position: 15.05
 description: 上游 SOCKS5 代理．
 tag: outbounds
@@ -56,7 +57,7 @@ outbounds:
 
 前置出站名或 `dialer` 组名．可选，省略时由本机直接拨号．不能填写 `null`．
 
-详见 [groups / 组](/docs/config/group/#dialer-proxy-与-allowed-dialer-group)．
+详见 [groups / 组](/docs/config/group/#dialer-proxy-yu-allowed-dialer-group)．
 
 **`allowed-dialer-group`**: `字符串列表`
 

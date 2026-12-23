@@ -55,7 +55,7 @@ export type CaliboxDnsConfig = {
   mode?: string;
   prefer?: 'ipv4' | 'ipv6' | 'default';
   ns?: string[];
-  'core-ns'?: string[];
+  'base-ns'?: string[];
   'proxy-ns'?: string[];
   'update-ns'?: string[];
   cache?: {
@@ -98,7 +98,7 @@ export type ClashGeneralConfig = {
   'external-controller'?: string;
   mode: string;
   'mode-list'?: string[];
-  'find-process-mode'?: string;
+  'find-process'?: string;
   'log-level'?: string;
   sniffing?: boolean;
   'unified-delay'?: boolean;
@@ -118,7 +118,7 @@ export type CaliboxDnsPatch = {
   mode?: string;
   prefer?: 'ipv4' | 'ipv6' | 'default';
   ns?: string[];
-  'core-ns'?: string[];
+  'base-ns'?: string[];
   'proxy-ns'?: string[];
   'update-ns'?: string[];
   cache?: {

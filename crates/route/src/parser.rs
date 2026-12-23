@@ -7,13 +7,21 @@ use anyhow::{Context, Result, bail, ensure};
 use calibox_qos::RuleQos;
 use regex::RegexBuilder;
 
-use crate::geo::GeoData;
+use crate::geo::{Asn, Database, GeoData, asn_numbers};
 use crate::ruleset::RuleSet;
+use crate::predicate::{IpTest, OriginTest, ip_bits};
 use crate::{OwnerLookup, Pattern, Predicate, RoutePerf};
 
 pub(super) struct Parser<'a> {
     pub(super) lookup: OwnerLookup,
     pub(super) perf: RoutePerf,
+    /// Whether a rule needs the interface, the DSCP or the mark of a connection.
+    pub(super) ingress: bool,
+    /// Whether a rule needs the application protocol.
+    pub(super) protocol: bool,
+    pub(super) ignored: Vec<String>,
+    /// Whether the rule being read needs the ASN database although it is not used.
+    needs_ignored_asn: bool,
     data_dir: &'a Path,
     geo: GeoData,
     sets: HashMap<String, Arc<RuleSet>>,
@@ -23,8 +31,12 @@ impl<'a> Parser<'a> {
     pub(super) fn new(data_dir: &'a Path, perf: RoutePerf) -> Self {
         Self {
             data_dir,
-            lookup: OwnerLookup::None,
+            lookup: OwnerLookup::default(),
             perf,
+            ingress: false,
+            protocol: false,
+            ignored: Vec::new(),
+            needs_ignored_asn: false,
             geo: GeoData::new(perf),
             sets: HashMap::new(),
         }
@@ -35,8 +47,33 @@ impl<'a> Parser<'a> {
         Ok((rule, target.to_owned()))
     }
 
-    pub(super) fn set_entry(&mut self, line: &str) -> Result<Predicate> {
-        self.parse(line, false, 0, true).map(|(rule, _)| rule)
+    /// A rule without a target.
+    pub(super) fn condition(&mut self, line: &str) -> Result<Predicate> {
+        self.parse(line, false, 0, false).map(|(rule, _)| rule)
+    }
+
+    /// `None` if the entry is ignored.
+    pub(super) fn set_entry(&mut self, line: &str) -> Result<Option<Predicate>> {
+        // The set can be a part of a rule that is ignored itself.
+        let outer = std::mem::take(&mut self.needs_ignored_asn);
+        let (rule, _) = self.parse(line, false, 0, true)?;
+        let ignored = self.take_ignored(line);
+        self.needs_ignored_asn = outer;
+        Ok((!ignored).then_some(rule))
+    }
+
+    /// Whether the rule just read has to be left out. Only a whole rule can be: without the
+    /// condition, the rest of it would match something else.
+    pub(super) fn take_ignored(&mut self, line: &str) -> bool {
+        let ignored = std::mem::take(&mut self.needs_ignored_asn);
+        if ignored {
+            self.ignored.push(line.to_owned());
+        }
+        ignored
+    }
+
+    pub(super) fn asn_database(&mut self) -> Result<Arc<Database>> {
+        self.geo.asn_database(self.data_dir)
     }
 
     fn parse<'s>(
@@ -82,12 +119,92 @@ impl<'a> Parser<'a> {
             }
             "DOMAIN-KEYWORD" => Predicate::Keyword(value.to_ascii_lowercase()),
             "DOMAIN-REGEX" => Predicate::DomainRegex(regex()?),
-            "IP-CIDR" | "IP-CIDR6" | "SRC-IP-CIDR" | "SRC-IP-CIDR6" => Predicate::Cidr {
+            "DOMAIN-WILDCARD" => {
+                let name = value.trim_end_matches('.').to_ascii_lowercase();
+                let pattern = regex::escape(&name).replace(r"\*", ".*").replace(r"\?", ".");
+                Predicate::DomainRegex(regex::Regex::new(&format!("^{pattern}$"))?)
+            }
+            "DST-IP-CIDR" | "DST-IP-CIDR6" | "SRC-IP-CIDR" | "SRC-IP-CIDR6" => Predicate::Cidr {
                 net: crate::canonicalize_ipnet(value.parse()?),
                 source,
                 no_resolve,
             },
-            "GEOIP" | "SRC-GEOIP" => Predicate::GeoIp {
+            "IP-SUFFIX" | "SRC-IP-SUFFIX" => {
+                // The host bits matter here, so this is not an `IpNet`.
+                let (ip, len) = value.split_once('/').context("expected IP/length")?;
+                let ip: std::net::IpAddr = ip.trim().parse()?;
+                let len: u32 = len.trim().parse()?;
+                let max = if ip.is_ipv6() { 128 } else { 32 };
+                ensure!((1..=max).contains(&len), "suffix length must be within 1..={max}");
+                let mask = u128::MAX >> (128 - len);
+                Predicate::Ip {
+                    test: IpTest::Suffix {
+                        bits: ip_bits(ip) & mask,
+                        mask,
+                        v6: ip.is_ipv6(),
+                    },
+                    source,
+                    no_resolve,
+                }
+            }
+            "IP-ASN" | "SRC-IP-ASN" => {
+                let numbers = asn_numbers(value)?;
+                if self.perf.ignore_asn {
+                    self.needs_ignored_asn = true;
+                    Predicate::Any(Vec::new())
+                } else {
+                    let db = self.asn_database()?;
+                    Predicate::Ip {
+                        test: IpTest::Asn(Asn { db, numbers }),
+                        source,
+                        no_resolve,
+                    }
+                }
+            }
+            "IP-VERSION" => Predicate::Ip {
+                test: IpTest::Version6(match value.to_ascii_lowercase().as_str() {
+                    "v4" => false,
+                    "v6" => true,
+                    _ => bail!("IP-VERSION is v4 or v6"),
+                }),
+                source,
+                no_resolve,
+            },
+            "IN-PORT" => Predicate::Origin(OriginTest::Port(ranges(value)?)),
+            "IN-INTERFACE" => {
+                self.ingress = true;
+                Predicate::Origin(OriginTest::Interface(names(value)?))
+            }
+            "DSCP" => {
+                self.ingress = true;
+                let ranges = ranges::<u8>(value)?;
+                ensure!(ranges.iter().all(|r| *r.end() < 64), "DSCP must be within 0..=63");
+                Predicate::Origin(OriginTest::Dscp(ranges))
+            }
+            "FWMARK" => {
+                self.ingress = true;
+                self.lookup.mark = true;
+                Predicate::Origin(OriginTest::Mark(ranges_by(value, |mark| {
+                    match mark.strip_prefix("0x") {
+                        Some(hex) => u32::from_str_radix(hex, 16),
+                        None => mark.parse(),
+                    }
+                })?))
+            }
+            "GID" => {
+                self.lookup.gid = true;
+                Predicate::Origin(OriginTest::Gid(ranges(value)?))
+            }
+            "PROTOCOL" => {
+                self.protocol = true;
+                let names = names(&value.to_ascii_lowercase())?;
+                ensure!(
+                    names.iter().all(|name| PROTOCOLS.contains(&name.as_str())),
+                    "unknown protocol"
+                );
+                Predicate::Origin(OriginTest::Protocol(names))
+            }
+            "DST-GEOIP" | "SRC-GEOIP" => Predicate::GeoIp {
                 matcher: self.geo.ip(self.data_dir, value)?,
                 source,
                 no_resolve,
@@ -124,13 +241,11 @@ impl<'a> Parser<'a> {
                 Predicate::InboundUserId(ids)
             }
             "UID" => {
-                if self.lookup == OwnerLookup::None {
-                    self.lookup = OwnerLookup::Uid;
-                }
+                self.lookup.uid = true;
                 Predicate::Uid(ranges(value)?)
             }
             "PROCESS-NAME" | "PROCESS-PATH" | "PROCESS-NAME-REGEX" | "PROCESS-PATH-REGEX" => {
-                self.lookup = OwnerLookup::Process;
+                self.lookup.process = true;
                 let pattern = if kind.ends_with("-REGEX") {
                     Pattern::Regex(regex()?)
                 } else {
@@ -190,11 +305,20 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// What the sniffer can report.
+const PROTOCOLS: [&str; 7] = ["tls", "dtls", "quic", "http", "ssh", "dns", "stun"];
+
+fn names(value: &str) -> Result<Vec<String>> {
+    let names: Vec<_> = value.split('/').map(|s| s.trim().to_owned()).collect();
+    ensure!(names.iter().all(|s| !s.is_empty()), "empty name");
+    Ok(names)
+}
+
 pub(super) struct Fields<'a> {
     pub(super) value: &'a str,
-    target: &'a str,
+    pub(super) target: &'a str,
     source: bool,
-    no_resolve: bool,
+    pub(super) no_resolve: bool,
     pub(super) qos: Option<RuleQos>,
 }
 
@@ -215,7 +339,7 @@ fn qos_option(field: &str) -> Option<&str> {
 }
 
 pub(super) fn fields<'a>(kind: &str, rest: &'a str, top: bool) -> Result<Fields<'a>> {
-    let logic = matches!(kind, "AND" | "OR" | "NOT");
+    let logic = matches!(kind, "AND" | "OR" | "NOT" | "SUB-RULE");
     let regex = matches!(
         kind,
         "DOMAIN-REGEX" | "PROCESS-NAME-REGEX" | "PROCESS-PATH-REGEX"
@@ -261,17 +385,16 @@ pub(super) fn fields<'a>(kind: &str, rest: &'a str, top: bool) -> Result<Fields<
     };
     ensure!(!top || !target.is_empty(), "missing rule target");
 
-    let mut source = kind.starts_with("SRC-");
+    let source = kind.starts_with("SRC-");
     let mut no_resolve = false;
     let ip_rule = matches!(
-        kind.trim_start_matches("SRC-"),
-        "GEOIP" | "IP-CIDR" | "IP-CIDR6"
+        kind.trim_start_matches("SRC-").trim_start_matches("DST-"),
+        "GEOIP" | "IP-CIDR" | "IP-CIDR6" | "IP-SUFFIX" | "IP-ASN" | "IP-VERSION"
     );
     if !tail.is_empty() {
         for option in fields {
             match option.to_ascii_lowercase().as_str() {
                 "no-resolve" if ip_rule || logic || kind == "RULE-SET" => no_resolve = true,
-                "src" if ip_rule => source = true,
                 _ => {
                     let spec = qos_option(option)
                         .or_else(|| RuleQos::looks_like(option).then_some(option))
@@ -296,12 +419,19 @@ fn ranges<T>(value: &str) -> Result<Vec<RangeInclusive<T>>>
 where
     T: std::str::FromStr<Err = std::num::ParseIntError> + Ord,
 {
+    ranges_by(value, str::parse)
+}
+
+fn ranges_by<T: Ord>(
+    value: &str,
+    parse: impl Fn(&str) -> std::result::Result<T, std::num::ParseIntError>,
+) -> Result<Vec<RangeInclusive<T>>> {
     value
         .split('/')
         .map(|range| {
             let (start, end) = range.split_once('-').unwrap_or((range, range));
-            let start = start.trim().parse::<T>()?;
-            let end = end.trim().parse::<T>()?;
+            let start = parse(start.trim())?;
+            let end = parse(end.trim())?;
             ensure!(start <= end, "reversed numeric range");
             Ok(start..=end)
         })

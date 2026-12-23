@@ -13,7 +13,8 @@ fn strings(value: &Value) -> bool {
 // DoH paths and queries can contain private identifiers, and ca= is a local path.
 fn public_nameserver(value: &Value) -> Option<Value> {
     let raw = value.as_str()?.trim();
-    if raw.eq_ignore_ascii_case("system")
+    if raw.eq_ignore_ascii_case("local")
+        || raw.eq_ignore_ascii_case("system")
         || raw.parse::<std::net::IpAddr>().is_ok()
         || raw.parse::<std::net::SocketAddr>().is_ok()
     {
@@ -63,7 +64,7 @@ pub(super) fn configs(mut value: Value) -> Result<Value, ControlError> {
         | "log-level"
         | "interface-name"
         | "bind-address"
-        | "find-process-mode"
+        | "find-process"
         | "external-controller" => value.is_string(),
         "mode-list" => strings(value),
         "dns" => {
@@ -72,7 +73,7 @@ pub(super) fn configs(mut value: Value) -> Result<Value, ControlError> {
             };
             dns.retain(|key, value| match key.as_str() {
                 "enable" | "dns-hijack" | "ipv6" => value.is_boolean(),
-                "ns" | "core-ns" | "proxy-ns" | "update-ns" => {
+                "ns" | "base-ns" | "proxy-ns" | "update-ns" => {
                     let Some(servers) = value.as_array_mut() else {
                         return false;
                     };
@@ -208,7 +209,7 @@ pub(super) fn proxies(mut value: Value) -> Result<Value, ControlError> {
 fn sanitize_override_ns(key: &str, value: &mut Value) {
     if matches!(
         key,
-        "dns.ns" | "dns.core-ns" | "dns.proxy-ns" | "dns.update-ns"
+        "dns.ns" | "dns.base-ns" | "dns.proxy-ns" | "dns.update-ns"
     ) && let Some(servers) = value.as_array_mut()
     {
         *servers = servers.iter().filter_map(public_nameserver).collect();

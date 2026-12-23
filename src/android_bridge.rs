@@ -11,7 +11,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use calibox_config::Config;
 use calibox_convert::{
-    Format, Warnings, convert_clash,
+    Format, Warnings, convert_clash, convert_nameservers,
     util::{ensure_object, insert_missing, is_empty_array, yaml_bool},
     yaml::{parse_yaml_document, to_yaml_string},
 };
@@ -1382,7 +1382,7 @@ mod owner {
                 uid,
                 path: None,
                 name,
-            })
+                gid: None,                mark: None,            })
         }
 
         pub(super) fn resolve_package(&self, uid: u32) -> Option<String> {
@@ -1454,7 +1454,7 @@ mod owner {
                 }
                 return Some(info);
             }
-            let mut info = calibox_linux::socket_owner(source, network, inspect_process)?;
+            let mut info = calibox_linux::socket_owner(source, target, network, inspect_process)?;
             if inspect_process && info.name.is_none() {
                 info.name = self
                     .owner
@@ -1852,7 +1852,8 @@ fn prepare_profile(raw: &str, validation_path: &Path, opts: &PrepareOptions) -> 
     apply_stats_overrides(&mut out, &opts.stats)?;
     if let Some(persist) = opts.persist_runtime_config {
         let cfg_obj = ensure_object(&mut out, "config")?;
-        cfg_obj.insert("enable-persist-runtime-config".to_owned(), json!(persist));
+        let persist_obj = ensure_object(cfg_obj, "persist")?;
+        persist_obj.insert("runtime-config".to_owned(), json!(persist));
     }
 
     let rendered = to_yaml_string(&Value::Object(out));
@@ -1980,9 +1981,6 @@ fn adapt_native(root: &Map<String, Value>, opts: &PrepareOptions) -> Result<Map<
         } else {
             dns.insert("enable-ipv6".to_owned(), json!(false));
         }
-        if is_empty_array(dns.get("core-ns")) {
-            dns.insert("core-ns".to_owned(), json!(["1.1.1.1", "8.8.8.8"]));
-        }
         if is_empty_array(dns.get("ns")) {
             dns.insert(
                 "ns".to_owned(),
@@ -1991,6 +1989,12 @@ fn adapt_native(root: &Map<String, Value>, opts: &PrepareOptions) -> Result<Map<
                     "https://dns.google/dns-query"
                 ]),
             );
+        }
+        // `base-ns` defaults to `ns`, which needs a server that is not a hostname.
+        if is_empty_array(dns.get("base-ns"))
+            && convert_nameservers(dns.get("ns"), true).is_empty()
+        {
+            dns.insert("base-ns".to_owned(), json!(["1.1.1.1", "8.8.8.8"]));
         }
     } else if !opts.ipv6 {
         dns.insert("enable-ipv6".to_owned(), json!(false));
@@ -2183,33 +2187,12 @@ fn apply_tun_and_mode_settings(out: &mut Map<String, Value>, opts: &PrepareOptio
 }
 
 fn apply_geox_updates(out: &mut Map<String, Value>, geox: &BTreeMap<String, String>) -> Result<()> {
-    let geoip_override = geox.get("geoip").cloned();
-    let geosite_override = geox.get("geosite").cloned();
-    if geoip_override.is_none() && geosite_override.is_none() {
-        return Ok(());
+    for kind in ["geoip", "geosite", "asn"] {
+        if let Some(url) = geox.get(kind) {
+            let updates = ensure_object(ensure_object(out, "config")?, "updates")?;
+            ensure_object(updates, kind)?.insert("url".to_owned(), json!(url));
+        }
     }
-    let config = ensure_object(out, "config")?;
-    let updates = ensure_object(config, "updates")?;
-    let geoip_url = geoip_override.or_else(|| {
-        updates
-            .get("geoip")
-            .and_then(|v| v.get("url"))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    });
-    let geosite_url = geosite_override.or_else(|| {
-        updates
-            .get("geosite")
-            .and_then(|v| v.get("url"))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    });
-    ensure!(
-        geoip_url.is_some() && geosite_url.is_some(),
-        "GEO updates require both geoip and geosite URLs"
-    );
-    ensure_object(updates, "geoip")?.insert("url".to_owned(), json!(geoip_url.unwrap()));
-    ensure_object(updates, "geosite")?.insert("url".to_owned(), json!(geosite_url.unwrap()));
     Ok(())
 }
 
@@ -2513,7 +2496,11 @@ route:
         let root_no_tun_cfg = Config::parse(Path::new("cfg.yaml"), &root_no_tun_yaml).unwrap();
         assert!(root_no_tun_cfg.proxy.tun.is_none());
 
-        // GEOX URLs populate config.updates.{geoip,geosite}.url and require both keys.
+        // GEOX URLs populate config.updates.{geoip,geosite,asn}.url.
+        let hours = |cfg: &Config| -> Vec<_> {
+            let schedules = cfg.config.updates.schedules();
+            schedules.map(|(kind, interval)| (kind, interval.as_secs() / 3600)).collect()
+        };
         let geox = BTreeMap::from([
             ("geoip".to_owned(), "https://example.com/GeoIP.dat".to_owned()),
             ("geosite".to_owned(), "https://example.com/GeoSite.dat".to_owned()),
@@ -2544,13 +2531,12 @@ route:
 config:
   updates:
     enable-auto: true
-    interval: 12h
     geoip:
       url: 'https://old.example/geoip.dat'
       interval: 6h
     geosite:
       url: 'https://old.example/geosite.dat'
-      interval: 6h
+      interval: 12h
 inbounds:
   - { name: mixed-in, type: mixed, listen: '127.0.0.1:17892' }
 route:
@@ -2572,10 +2558,9 @@ route:
         .unwrap();
         let preserved_cfg = Config::parse(Path::new("cfg.yaml"), &preserved_yaml).unwrap();
         assert!(preserved_cfg.config.updates.enable_auto);
-        assert_eq!(preserved_cfg.config.updates.interval.as_secs(), 12 * 3600);
         assert_eq!(
-            preserved_cfg.config.updates.geo_schedule(),
-            Some(std::time::Duration::from_secs(6 * 3600))
+            hours(&preserved_cfg),
+            [("geoip", 6), ("geosite", 12)]
         );
         assert_eq!(
             preserved_cfg.config.updates.geoip.as_ref().map(|a| a.url.as_str()),
@@ -2588,6 +2573,7 @@ geo-update-interval: 48
 geox-url:
   geoip: https://clash.example/geoip.dat
   geosite: https://clash.example/geosite.dat
+  asn: https://clash.example/GeoLite2-ASN.mmdb
 proxies: []
 rules:
   - MATCH,DIRECT
@@ -2605,30 +2591,30 @@ rules:
         let clash_geo_cfg = Config::parse(Path::new("cfg.yaml"), &clash_geo_yaml).unwrap();
         assert!(clash_geo_cfg.config.updates.enable_auto);
         assert_eq!(
-            clash_geo_cfg.config.updates.geo_schedule(),
-            Some(std::time::Duration::from_secs(48 * 3600))
+            hours(&clash_geo_cfg),
+            [("geoip", 48), ("geosite", 48), ("asn", 48)]
         );
         assert_eq!(
             clash_geo_cfg.config.updates.geoip.as_ref().map(|a| a.url.as_str()),
             Some("https://clash.example/geoip.dat")
         );
 
-        let partial_geox = BTreeMap::from([
-            ("geoip".to_owned(), "https://example.com/GeoIP.dat".to_owned()),
-        ]);
-        assert!(
-            prepare_profile(
-                native,
-                Path::new("cfg.yaml"),
-                &PrepareOptions {
-                    vpn: true,
-                    defaults: true,
-                    geox: partial_geox,
-                    ..Default::default()
-                },
-            )
-            .is_err()
-        );
+        let only_asn = prepare_profile(
+            native,
+            Path::new("cfg.yaml"),
+            &PrepareOptions {
+                vpn: true,
+                defaults: true,
+                geox: BTreeMap::from([(
+                    "asn".to_owned(),
+                    "https://example.com/GeoLite2-ASN.mmdb".to_owned(),
+                )]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let updates = Config::parse(Path::new("cfg.yaml"), &only_asn).unwrap().config.updates;
+        assert!(updates.asn.is_some() && updates.geoip.is_none());
 
         // Native profile with existing TUN & DNS hijack: opts.dns_hijack overrides existing value,
         // VPN preserves existing valid TUN inbound & VPN-safe TUN options, and Root !ipv6 strips IPv6 CIDRs.
@@ -3102,11 +3088,11 @@ append-rules:
         assert_eq!(cfg.groups[0].proxies, vec!["vl-reality"]);
         assert!(!cfg.groups[1].proxies.contains(&"DeadGroup".to_owned()));
 
-        // DNS normalized to fake-ip, non-privileged port, #fragment stripped, domain filtered from core-ns.
+        // DNS normalized to fake-ip, non-privileged port, #fragment stripped, domain filtered from base-ns.
         assert!(cfg.dns.enable);
         assert_eq!(cfg.dns.mode, "fake-ip");
         assert_eq!(cfg.dns.listen.port(), 1053);
-        assert_eq!(cfg.dns.core_ns, vec!["1.1.1.1"]);
+        assert_eq!(cfg.dns.base_ns, vec!["1.1.1.1"]);
         assert_eq!(
             cfg.dns.ns,
             vec!["https://1.1.1.1/dns-query", "system"]
@@ -3114,7 +3100,7 @@ append-rules:
 
         // Pruned rules & unsupported rule types dropped; override prepend/append applied.
         assert_eq!(cfg.route.first().map(String::as_str), Some("DOMAIN,override.example,DIRECT"));
-        assert!(cfg.route.contains(&"IP-CIDR,192.168.0.0/16,DIRECT,no-resolve".to_owned()));
+        assert!(cfg.route.contains(&"DST-IP-CIDR,192.168.0.0/16,DIRECT,no-resolve".to_owned()));
         assert!(!cfg.route.iter().any(|r| r.contains("DeadGroup") || r.contains("IP-ASN")));
         assert_eq!(cfg.route.last().map(String::as_str), Some("DOMAIN,after.example,REJECT"));
     }
@@ -3185,7 +3171,7 @@ rules:
         assert!(hk_brutal.get("up").and_then(Value::as_str).is_some());
         assert!(hk_brutal.get("down").and_then(Value::as_str).is_some());
         assert!(!hk_quic.contains_key("brutal-up") && !hk_quic.contains_key("brutal-down"));
-        assert_eq!(cfg.dns.core_ns, vec!["udp://223.5.5.5"]);
+        assert_eq!(cfg.dns.base_ns, vec!["udp://223.5.5.5"]);
         assert_eq!(
             cfg.dns.fake_ip_filter,
             vec!["+.lan", "time.*.com", "+.local"]
@@ -3246,13 +3232,13 @@ rules:
         )
         .unwrap();
         let parsed_doc = parse_yaml_document(&prepared).unwrap();
-        assert_eq!(parsed_doc["config"]["find-process-mode"], json!("off"));
+        assert_eq!(parsed_doc["perf"]["route"]["find-process"], json!("off"));
         assert_eq!(parsed_doc["config"]["log-level"], json!("warning"));
 
         let cfg = Config::parse(Path::new("cfg.yaml"), &prepared).unwrap();
         assert_eq!(
-            cfg.config.find_process_mode,
-            Some(calibox_config::ProcessMode::Off)
+            cfg.perf.route.find_process,
+            calibox_config::FindMode::Off
         );
         assert_eq!(cfg.dns.ns, vec!["https://223.5.5.5/dns-query"]);
         assert!(cfg.dns.proxy_ns.is_empty());
@@ -3662,7 +3648,7 @@ rules:
         let fallback_owner = platform
             .owner(fallback_src, Some(fallback_dst), "tcp", true)
             .unwrap();
-        assert!(fallback_owner.path.is_some());
+        assert_eq!(fallback_owner.path.is_some(), !cfg!(target_os = "android"));
         assert!(fallback_owner.name.is_some());
 
         server.join().unwrap();

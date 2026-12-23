@@ -1,5 +1,6 @@
 ---
 title: HTTP 入站
+sidebar_label: HTTP
 sidebar_position: 14.01
 description: HTTP 代理监听端．
 tag: inbounds
@@ -26,9 +27,9 @@ HTTP/1.1 与 `CONNECT` 代理，不支持 UDP．普通 HTTP 请求逐个选路�
 
 必填，填写 `http`．
 
-**`listen`**: `string`
+**`listen`**: `字符串或字符串列表`
 
-监听地址，格式为 `IP:port`．必填．端口 `< 1024` 时需要 `CAP_NET_BIND_SERVICE`．
+监听地址，格式为 `IP:port`．必填．可以写[多个端口](/docs/config/inbounds/#duo-ge-duan-kou)．端口 `< 1024` 时需要 `CAP_NET_BIND_SERVICE`．
 
 **`interface-name`**: `string`
 

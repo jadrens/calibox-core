@@ -1,4 +1,8 @@
-use super::*;
+use super::{
+    dial::{QueryNode, QueryOrigin, QueryRoute, RouteQuery},
+    mapping::Mapping,
+    *,
+};
 use hickory_proto::{
     op::{Message, MessageType, OpCode, ResponseCode},
     rr::{
@@ -30,10 +34,17 @@ const SYSTEM_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 #[derive(Clone)]
 pub struct Resolver {
     pub pool: Option<Arc<Pool>>,
+    /// Only if `enable` is set.
+    mapping: Option<Arc<Mapping>>,
+    proxy_relookup: bool,
+    route: Arc<OnceLock<Box<RouteQuery>>>,
+    /// The TTL of answers from `hosts`.
+    ttl: u32,
     ipv6: bool,
     prefer: Preference,
     hosts: Arc<hosts::HostTable>,
-    filter: Arc<filter::FakeIpFilter>,
+    filter: filter::NameFilter,
+    answer_filter: upstream::AnswerFilter,
     answers: Arc<debug::AnswerCache>,
     messages: Arc<debug::MessageCache>,
     upstream: upstream::UpstreamPool,
@@ -57,7 +68,9 @@ impl Resolver {
         system_hosts: &str,
         previous_pool: Option<&Arc<Pool>>,
     ) -> Result<Self> {
-        Self::new_with_perf(config, system_hosts, previous_pool, DnsPerf::default())
+        Self::new_with_perf(config, system_hosts, previous_pool, DnsPerf::default(), &|_, _| {
+            anyhow::bail!("rules are not available here")
+        })
     }
 
     pub fn new_with_perf(
@@ -65,41 +78,42 @@ impl Resolver {
         system_hosts: &str,
         previous_pool: Option<&Arc<Pool>>,
         perf: DnsPerf,
+        compile_rules: filter::CompileRules<'_>,
     ) -> Result<Self> {
         config.normalize();
-        let filter = filter::FakeIpFilter::new(&std::mem::take(&mut config.fake_ip_filter))
+        config.validate_mode()?;
+        let filter = filter::NameFilter::new(std::mem::take(&mut config.fake_ip_filter))
             .map_err(anyhow::Error::msg)?;
+        let answer_filter =
+            upstream::AnswerFilter::new(std::mem::take(&mut config.dns_filter));
+        compile_filters(&filter, &answer_filter, compile_rules)?;
         if let Some(iface) = config.interface_name.as_deref() {
             calibox_transport::net::validate_interface_name(iface)?;
         }
         let iface = config.interface_name.as_deref();
-        let upstream = upstream::UpstreamPool::new_with_interface(
-            &config.ns,
-            &config.core_ns,
-            iface,
-        )?;
-        let proxy_server_upstream = if !config.proxy_ns.is_empty() {
-            upstream::UpstreamPool::new_with_interface(
-                &config.proxy_ns,
-                &config.core_ns,
-                iface,
-            )?
-        } else if !config.core_ns.is_empty() && config.ns.is_empty() {
-            upstream::UpstreamPool::new_with_interface(&config.core_ns, &[], iface)?
-        } else {
-            upstream::UpstreamPool::new(&[], &[])?
+        let base_ns = upstream::base_nameservers(&config.base_ns, &config.ns);
+        ensure!(
+            (100..=5000).contains(&config.ns_fallback_timeout),
+            "dns.ns-fallback-timeout must be 100..=5000 ms"
+        );
+        let policy = upstream::QueryPolicy {
+            fallback: (config.ns_concurrency_policy == crate::ConcurrencyPolicy::Fallback)
+                .then(|| Duration::from_millis(config.ns_fallback_timeout)),
+            filter: answer_filter.clone(),
         };
-        let update_upstream = if !config.update_ns.is_empty() {
-            upstream::UpstreamPool::new_with_interface(
-                &config.update_ns,
-                &config.core_ns,
-                iface,
-            )?
-        } else if !config.core_ns.is_empty() && config.ns.is_empty() {
-            upstream::UpstreamPool::new_with_interface(&config.core_ns, &[], iface)?
-        } else {
-            upstream::UpstreamPool::new(&[], &[])?
+        let pool_for = |ns: &[String]| {
+            upstream::UpstreamPool::new_with_policy(ns, &base_ns, iface, policy.clone())
         };
+        let upstream = pool_for(&config.ns)?;
+        // When these are empty, `resolve_specialized` uses `ns`.
+        for (list, name) in [(&config.proxy_ns, "proxy-ns"), (&config.update_ns, "update-ns")] {
+            let has_outbound = list.iter().any(|raw| upstream::outbound_server(raw).is_some());
+            ensure!(!has_outbound, "dns.{name}: ts:// is only possible in dns.ns");
+        }
+        let proxy_server_upstream =
+            pool_for(&upstream::without_outbounds(&config.proxy_ns, &config.ns))?;
+        let update_upstream =
+            pool_for(&upstream::without_outbounds(&config.update_ns, &config.ns))?;
         let ipv6 = config.ipv6;
         let prefer = config.prefer;
         let hosts = if config.enable {
@@ -108,7 +122,10 @@ impl Resolver {
             hosts::HostTable::default()
         };
         let hijack = config.dns_hijack;
-        let pool = if config.enable {
+        let ttl = config.cache.ttl;
+        let proxy_relookup = config.proxy_relookup;
+        let mapping = config.enable.then(|| Arc::new(Mapping::new(&config.cache)));
+        let pool = if config.enable && !config.redir_host() {
             hosts.validate(&config.fake_ip)?;
             if let Some(prev) = previous_pool.filter(|p| p.reusable_for(&config)) {
                 Some(Arc::clone(prev))
@@ -120,18 +137,18 @@ impl Resolver {
             config.fake_ip.validate()?;
             None
         };
-        if hijack && (!upstream.is_configured() || upstream.uses_system()) {
-            tracing::warn!(
-                "dns-hijack is enabled while using unmarked system DNS (getaddrinfo); configure explicit IP/DoH/DoT/DoQ upstreams in dns.ns to avoid DNS recursion under TUN"
-            );
-        }
         let max_concurrent = perf.max_concurrent.clamp(16, 65536);
         Ok(Self {
             pool,
+            mapping,
+            proxy_relookup,
+            route: Arc::default(),
+            ttl,
             ipv6,
             prefer,
             hosts: Arc::new(hosts),
-            filter: Arc::new(filter),
+            filter,
+            answer_filter,
             answers: Arc::new(debug::AnswerCache::with_perf(
                 debug::DEFAULT_CACHE_TTL,
                 perf.answer_cache_min,
@@ -163,6 +180,61 @@ impl Resolver {
             queries: Arc::new(Semaphore::new(max_concurrent)),
             connections: Arc::new(Semaphore::new(max_concurrent)),
         })
+    }
+
+    /// Compiles the filter rules again after the files they refer to changed.
+    pub fn reload_filters(
+        &self,
+        compile_rules: filter::CompileRules<'_>,
+    ) -> Result<()> {
+        compile_filters(&self.filter, &self.answer_filter, compile_rules)?;
+        // These answers were checked with the old rules.
+        if !self.answer_filter.rules.is_empty() {
+            self.flush_dns();
+        }
+        Ok(())
+    }
+
+    /// Sets how queries to `ns` are sent. Without this, or for the other lists, they are direct.
+    pub fn set_route(&self, route: Box<RouteQuery>) {
+        let _ = self.route.set(route);
+    }
+
+    /// Sets where the `ts://` servers of `ns` are found.
+    pub fn set_outbounds(&self, find: Box<crate::FindOutbound>) {
+        self.upstream.set_outbounds(find);
+    }
+
+    fn route(&self, name: &str, origin: QueryOrigin) -> Result<QueryRoute> {
+        match self.route.get() {
+            Some(route) => route(name, origin),
+            None => Ok(QueryRoute::Direct),
+        }
+    }
+
+    /// The domain a client got this real address for.
+    pub fn mapped_domain(&self, ip: IpAddr) -> Option<String> {
+        self.mapping.as_ref()?.domain(ip)
+    }
+
+    /// Whether a proxy gets this domain instead of its address, with `proxy-relookup`. Addresses
+    /// from `hosts` are kept, because the proxy does not know them.
+    pub fn relooks_up(&self, domain: &str) -> bool {
+        self.proxy_relookup && self.hosts.lookup(domain).is_none()
+    }
+
+    /// Clients keep using the addresses they got before a reload.
+    pub fn keep_mapping(&mut self, previous: &Self) {
+        if let (Some(mapping), Some(previous)) = (&mut self.mapping, &previous.mapping)
+            && mapping.same_limits(previous)
+        {
+            *mapping = previous.clone();
+        }
+    }
+
+    /// Forgets which addresses belong to which domain.
+    pub fn flush_mapping(&self) -> bool {
+        self.mapping.as_ref().inspect(|mapping| mapping.clear()).is_some()
     }
 
     pub fn flush_dns(&self) {
@@ -215,18 +287,42 @@ impl Resolver {
     }
     /// Only DIRECT resolves target domains here. Numeric destinations bypass DNS.
     pub async fn direct_addresses(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+        let node = if host.parse::<IpAddr>().is_ok() || self.hosts.lookup(host).is_some() {
+            None
+        } else {
+            match self.route(host, QueryOrigin::Direct)? {
+                QueryRoute::Direct => None,
+                QueryRoute::Node(node) => Some(node),
+                QueryRoute::Reject => anyhow::bail!("dns-route rejects {host}"),
+            }
+        };
+        self.addresses_through(host, port, node.as_ref()).await
+    }
+
+    async fn addresses_through(
+        &self,
+        host: &str,
+        port: u16,
+        node: Option<&QueryNode>,
+    ) -> Result<Vec<SocketAddr>> {
+        let key = match node {
+            // Hostnames have no spaces, so this cannot be the key of another host.
+            Some(node) => format!("{} {host}", node.name),
+            None => host.to_owned(),
+        };
         let mut addresses = if let Ok(ip) = host.parse::<IpAddr>() {
             vec![SocketAddr::new(ip, port)]
         } else {
             let mut answers: Vec<_> = match self.hosts.lookup(host) {
                 Some(ips) => ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect(),
-                None => self
+                None => {
+                    let mut ips = self
                     .answers
-                    .lookup_or_resolve(host, || async {
+                    .lookup_or_resolve(&key, || async {
                         if self.upstream.is_configured() {
                             let resolver = self.clone();
                             self.upstream
-                                .lookup_ips(host, self.ipv6, move |ip| resolver.usable(ip))
+                                .lookup_ips(host, self.ipv6, move |ip| resolver.usable(ip), node)
                                 .await
                         } else {
                             let addresses = timeout(
@@ -254,10 +350,13 @@ impl Resolver {
                             Ok((ips, Duration::MAX))
                         }
                     })
-                    .await?
-                    .into_iter()
-                    .map(|ip| SocketAddr::new(ip, port))
-                    .collect(),
+                    .await?;
+                    // `upstream` has checked its answers; this covers the OS lookup.
+                    self.answer_filter.retain_valid(host, &mut ips)?;
+                    ips.into_iter()
+                        .map(|ip| SocketAddr::new(ip, port))
+                        .collect()
+                }
             };
             if self.ipv6 {
                 self.prefer.order(&mut answers);
@@ -272,7 +371,7 @@ impl Resolver {
     }
 
     /// Resolves outbound proxy server hostnames using `proxy-ns`
-    /// when configured, falling back to `ns`, `core-ns`, or OS DNS.
+    /// when configured, or `ns` by default.
     pub async fn proxy_server_addresses(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
         self.resolve_specialized(
             host,
@@ -285,7 +384,7 @@ impl Resolver {
     }
 
     /// Resolves update endpoint hostnames using `update-ns`
-    /// when configured, falling back to `ns`, `core-ns`, or OS DNS.
+    /// when configured, or `ns` by default.
     pub async fn update_addresses(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
         self.resolve_specialized(
             host,
@@ -309,7 +408,8 @@ impl Resolver {
             return Ok(vec![SocketAddr::new(ip, port)]);
         }
         if !upstream.is_configured() {
-            return self.direct_addresses(host, port).await;
+            // The outbounds need these addresses, so the query cannot depend on an outbound.
+            return self.addresses_through(host, port, None).await;
         }
         let mut answers: Vec<_> = match self.hosts.lookup(host) {
             Some(ips) => ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect(),
@@ -317,7 +417,7 @@ impl Resolver {
                 .lookup_or_resolve(host, || async {
                     let resolver = self.clone();
                     upstream
-                        .lookup_ips(host, self.ipv6, move |ip| resolver.usable(ip))
+                        .lookup_ips(host, self.ipv6, move |ip| resolver.usable(ip), None)
                         .await
                 })
                 .await?
@@ -333,6 +433,12 @@ impl Resolver {
         answers.retain(|addr| self.usable(addr.ip()));
         ensure!(!answers.is_empty(), "{empty_err}");
         Ok(answers)
+    }
+
+    /// Whether hijacked queries can be answered by the OS resolver. Its own queries are not
+    /// marked, so under TUN they are hijacked again.
+    pub fn hijacks_to_system(&self) -> bool {
+        self.hijack && (!self.upstream.is_configured() || self.upstream.uses_system())
     }
 
     pub fn intercepts(&self, port: u16) -> bool {
@@ -354,6 +460,7 @@ impl Resolver {
         ensure!(data.len() <= 4096, "oversized DNS request");
         match self.exchange_inner(&data, udp).await {
             Ok(response) => Ok(response),
+            Err(error) if error.is::<crate::Retired>() => Err(error),
             Err(error) => match failure_response(&data) {
                 Some(response) => {
                     tracing::debug!(%error, "DNS request failed; answering with an error response");
@@ -374,27 +481,44 @@ impl Resolver {
             let request = Message::from_vec(data)?;
             let limit = udp.then(|| usize::from(request.max_payload()).min(65507));
             if let Some(local) = local_answer_async(&resolver, &request).await? {
+                resolver.record(&local);
                 return encode_response(local, limit);
             }
+            let name = request.queries()[0].name().to_ascii();
+            let node = match resolver.route(&name, QueryOrigin::Client)? {
+                QueryRoute::Direct => None,
+                QueryRoute::Node(node) => Some(node),
+                QueryRoute::Reject => {
+                    let mut response = servfail(&request);
+                    response.set_response_code(ResponseCode::NXDomain);
+                    return encode_response(response, limit);
+                }
+            };
             if !resolver.upstream.is_configured() {
                 let response = system_answer_async(&resolver, &request).await?;
+                resolver.record(&response);
                 return encode_response(response, limit);
             }
             let mut response = match resolver
                 .messages
-                .lookup_or_exchange(&request, || {
+                .lookup_or_exchange(&request, node.as_ref().map(|node| &node.name), || {
                     let r = resolver.clone();
                     let mut req = request.clone();
+                    let node = node.clone();
                     let edns = req.extensions_mut().get_or_insert_default();
                     if edns.max_payload() < 4096 {
                         edns.set_max_payload(4096);
                     }
                     async move {
                         let r_usable = r.clone();
-                        let mut resp = r
+                        let answer = r
                             .upstream
-                            .exchange(&req, r.ipv6, move |ip| r_usable.usable(ip))
-                            .await?;
+                            .exchange(&req, r.ipv6, move |ip| r_usable.usable(ip), node.as_ref())
+                            .await;
+                        let mut resp = match answer {
+                            Err(error) => return rejected_response(&req, error),
+                            Ok(resp) => resp,
+                        };
                         sanitize_upstream_response(&r, &mut resp);
                         Ok(resp)
                     }
@@ -407,14 +531,22 @@ impl Resolver {
                     servfail(&request)
                 }
             };
+            resolver.record(&response);
             if request.extensions().is_none() {
                 *response.extensions_mut() = None;
             }
             encode_response(response, limit)
         };
-        timeout(EXCHANGE_TIMEOUT, fut)
+        timeout(self.upstream.total_timeout().max(EXCHANGE_TIMEOUT), fut)
             .await
             .context("DNS exchange timed out")?
+    }
+
+    fn record(&self, response: &Message) {
+        if let Some(mapping) = &self.mapping {
+            // A Fake-IP leads to its domain through the pool.
+            mapping.record(response, |ip| self.usable(ip));
+        }
     }
 
     pub fn connect(&self) -> Result<DuplexStream> {
@@ -464,6 +596,25 @@ impl Resolver {
     }
 }
 
+/// Nothing is replaced if any rule fails to compile.
+fn compile_filters(
+    names: &filter::NameFilter,
+    answers: &upstream::AnswerFilter,
+    compile: filter::CompileRules<'_>,
+) -> Result<()> {
+    let name_matcher = names
+        .rules
+        .compile(filter::RuleScope::Domain, compile)
+        .context("dns.fake-ip-filter")?;
+    let answer_matcher = answers
+        .rules
+        .compile(filter::RuleScope::Answer, compile)
+        .context("dns.dns-filter")?;
+    names.rules.install(name_matcher);
+    answers.rules.install(answer_matcher);
+    Ok(())
+}
+
 async fn acquire_connection_permit(sem: Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
     match sem.clone().try_acquire_owned() {
         Ok(permit) => Some(permit),
@@ -494,10 +645,19 @@ async fn local_answer_async(resolver: &Resolver, request: &Message) -> Result<Op
     if v6 && !resolver.ipv6 {
         return Ok(Some(response));
     }
+    let name = query.name().to_ascii();
     let Some(pool) = resolver.pool.as_deref() else {
+        if query.query_class() == DNSClass::IN
+            && (query.query_type() == RecordType::A || v6)
+            && let Some(ips) = resolver.hosts.lookup(&name)
+        {
+            for &ip in ips {
+                add_record(&mut response, query.name(), v6, ip, resolver.ttl);
+            }
+            return Ok(Some(response));
+        }
         return Ok(None);
     };
-    let name = query.name().to_ascii();
     if query.query_class() != DNSClass::IN || !(query.query_type() == RecordType::A || v6) {
         if resolver.filter.matches(&name) {
             return Ok(None);
@@ -519,6 +679,10 @@ async fn local_answer_async(resolver: &Resolver, request: &Message) -> Result<Op
         return Ok(Some(response));
     }
     if !resolver.filter.matches(&name) {
+        if let Some(code) = resolver.answer_filter.blocks(&name) {
+            response.set_response_code(code);
+            return Ok(Some(response));
+        }
         if !pool.has_space(v6) {
             return Ok(Some(response));
         }
@@ -596,6 +760,10 @@ async fn system_answer_async(resolver: &Resolver, request: &Message) -> Result<M
         .await;
     match addresses {
         Ok(addresses) => {
+            let answer = addresses.iter().copied().filter(|ip| ip.is_ipv6() == v6);
+            if let Err(error) = resolver.answer_filter.check(&name, answer) {
+                return rejected_response(request, error);
+            }
             for ip in addresses {
                 let data = match ip {
                     IpAddr::V4(ip) if !v6 => RData::A(A(ip)),
@@ -667,6 +835,14 @@ fn failure_response(data: &[u8]) -> Option<Vec<u8>> {
     response[2] = 0x80 | (data[2] & 0x79);
     response[3] = 0x80 | 1;
     Some(response)
+}
+
+/// The response if `dns-filter` rejected every answer. Other errors are returned.
+fn rejected_response(request: &Message, error: anyhow::Error) -> Result<Message> {
+    let code = error.downcast::<upstream::Rejected>()?.code;
+    let mut response = servfail(request);
+    response.set_response_code(code);
+    Ok(response)
 }
 
 fn servfail(request: &Message) -> Message {

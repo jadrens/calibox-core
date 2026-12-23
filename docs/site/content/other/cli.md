@@ -97,4 +97,4 @@ kill -HUP "$(pidof calibox-core)"
 
 终端日志的过滤规则，例如 `debug` 或 `info,calibox=debug`．设置后覆盖 [`config.log-level`](/docs/config/config/)．
 
-以服务方式运行时，参考 [systemd 服务模板](/docs/other/architecture/#systemd-服务模板)．
+以服务方式运行时，参考 [systemd 服务模板](/docs/other/architecture/#systemd-fu-wu-mu-ban)．

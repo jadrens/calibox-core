@@ -57,7 +57,7 @@ impl Control for Mock {
                "persist-runtime-config":true,"persisted-overrides-count":2,
                "dns": {
                    "ns":["https://dns.example.test/private?ca=local.pem", "system", "tls://[::1]:853?sni=dns.test", "invalid"],
-                   "core-ns":["127.0.0.1:5353", "::1", null],
+                   "base-ns":["local", "127.0.0.1:5353", "::1", null],
                    "proxy-ns":["https://dns.example.test/proxy?sni=dns.test", "1.1.1.1"],
                    "update-ns":["tls://223.5.5.5:853", null]
                },
@@ -299,7 +299,7 @@ async fn snapshots_follow_clash_envelopes_and_encoded_names() {
             "persisted-overrides-count": 2,
             "dns": {
                 "ns":["https://dns.example.test", "system", "tls://[::1]:853"],
-                "core-ns":["127.0.0.1:5353", "::1"],
+                "base-ns":["local", "127.0.0.1:5353", "::1"],
                 "proxy-ns":["https://dns.example.test", "1.1.1.1"],
                 "update-ns":["tls://223.5.5.5:853"]
             }

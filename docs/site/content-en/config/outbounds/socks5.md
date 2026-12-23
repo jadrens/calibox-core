@@ -1,5 +1,6 @@
 ---
 title: SOCKS5 outbound
+sidebar_label: SOCKS5
 sidebar_position: 15.05
 description: Upstream SOCKS5 proxy.
 tag: outbounds
@@ -54,7 +55,7 @@ The `SO_MARK` of this outbound, which overrides the process-level mark. Optional
 
 **`dialer-proxy`**: `string`
 
-The upstream outbound or `dialer` group used to reach this outbound. Optional. `null` is not allowed. See [groups](/docs/config/group/#dialer-proxy-&-allowed-dialer-group).
+The upstream outbound or `dialer` group used to reach this outbound. Optional. `null` is not allowed. See [groups](/docs/config/group/#dialer-proxy-allowed-dialer-group).
 
 **`allowed-dialer-group`**: `list of strings`
 

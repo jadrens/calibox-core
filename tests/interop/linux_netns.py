@@ -130,8 +130,8 @@ proxy:
   system-proxy: {{ inbound: local }}
 route:
   - AND,((IN-NAME,local),(DOMAIN,localhost)),DIRECT
-  - IP-CIDR,172.17.0.0/24,DIRECT
-  - IP-CIDR6,fd17::/64,DIRECT
+  - DST-IP-CIDR,172.17.0.0/24,DIRECT
+  - DST-IP-CIDR6,fd17::/64,DIRECT
   - MATCH,REJECT
 """)
         log = Path(workspace) / "calibox.log"

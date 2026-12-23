@@ -336,7 +336,7 @@ route:
   - DOMAIN,tls-sniffed.example,up_tls
   - DOMAIN,http-sniffed.example,up_http
   - DOMAIN,quic-sniffed.example,up_quic
-  - IP-CIDR,198.51.100.30/32,up_fallback,no-resolve
+  - DST-IP-CIDR,198.51.100.30/32,up_fallback,no-resolve
   - MATCH,REJECT
 "#,
             up_tls.local_addr()?.port(),

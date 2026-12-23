@@ -20,8 +20,8 @@ route:
 
     let minimal = Config::parse(Path::new("cfg.yaml"), &base("")).unwrap();
     assert_eq!(minimal.config.mode, Mode::Rule);
-    assert!(!minimal.config.persist_runtime_config);
-    assert!(!minimal.config.save_test_history);
+    assert!(!minimal.config.persist.runtime_config);
+    assert!(!minimal.config.persist.test_history);
     assert!(!minimal.api.enable);
     assert!(minimal.api.redact_logs);
     assert_eq!(minimal.api.listen, "127.0.0.1:19090".parse().unwrap());
@@ -34,9 +34,9 @@ route:
 config:
   data-dir: ./state
   mode: global
-  find-process-mode: always
-  enable-persist-runtime-config: true
-  enable-save-test-history: true
+  persist:
+    test-history: true
+    runtime-config: true
   updates:
     core: { url: 'https://updates.example.org/core' }
 api:
@@ -54,13 +54,11 @@ api:
     assert_eq!(full.api.secret.as_deref(), Some("test-secret"));
     assert_eq!(full.api.ui, Some(PathBuf::from("dir/./dashboard")));
     assert_eq!(full.config.mode, Mode::Global);
-    assert_eq!(full.config.find_process_mode, Some(ProcessMode::Always));
-    assert!(full.config.persist_runtime_config);
-    assert!(full.config.save_test_history);
+    assert!(full.config.persist.runtime_config);
+    assert!(full.config.persist.test_history);
     assert!(full.config.updates.core.is_some());
     assert!(!full.config.updates.enable_auto);
-    assert_eq!(full.config.updates.interval, UpdateInterval::DEFAULT);
-    assert_eq!(full.config.updates.core_schedule(), None);
+    assert_eq!(full.config.updates.schedules().count(), 0);
     assert!(
         Config::parse(
             Path::new("cfg.yaml"),
@@ -76,7 +74,6 @@ api:
 config:
   updates:
     enable-auto: true
-    interval: 12h
     core:
       url: 'https://updates.example.org/core'
       enable-auto: false
@@ -84,6 +81,10 @@ config:
       url: 'https://updates.example.org/geoip.dat'
     geosite:
       url: 'https://updates.example.org/geosite.dat'
+      interval: 3600
+    asn:
+      url: 'https://updates.example.org/ASN.mmdb'
+      interval: 7d
     ui:
       url: 'https://updates.example.org/ui.zip'
       interval: 1d12h
@@ -92,33 +93,24 @@ config:
     )
     .unwrap();
     assert!(auto_updates.config.updates.enable_auto);
-    assert_eq!(auto_updates.config.updates.interval.as_secs(), 43_200);
-    assert_eq!(auto_updates.config.updates.core_schedule(), None);
+    let schedules: Vec<_> = auto_updates
+        .config
+        .updates
+        .schedules()
+        .map(|(kind, interval)| (kind, interval.as_secs()))
+        .collect();
     assert_eq!(
-        auto_updates.config.updates.geo_schedule(),
-        Some(std::time::Duration::from_secs(43_200))
-    );
-    assert_eq!(
-        auto_updates.config.updates.ui_schedule(),
-        Some(std::time::Duration::from_secs(129_600))
-    );
-
-    let numeric_interval = Config::parse(
-        Path::new("cfg.yaml"),
-        &base("config:\n  updates:\n    enable-auto: true\n    interval: 3600\n    ui: { url: 'https://updates.example.org/ui.zip' }"),
-    )
-    .unwrap();
-    assert_eq!(
-        numeric_interval.config.updates.ui_schedule(),
-        Some(std::time::Duration::from_secs(3600))
+        schedules,
+        [("geoip", 86_400), ("geosite", 3600), ("asn", 604_800), ("ui", 129_600)]
     );
 
     for bad_updates in [
-        "config:\n  updates:\n    interval: 0",
-        "config:\n  updates:\n    interval: -10",
-        "config:\n  updates:\n    interval: ''",
-        "config:\n  updates:\n    interval: 10ms",
-        "config:\n  updates:\n    interval: 366d",
+        "config:\n  updates:\n    interval: 24h",
+        "config:\n  updates:\n    ui: { url: 'https://updates.example.org/ui.zip', interval: 0 }",
+        "config:\n  updates:\n    ui: { url: 'https://updates.example.org/ui.zip', interval: -10 }",
+        "config:\n  updates:\n    ui: { url: 'https://updates.example.org/ui.zip', interval: '' }",
+        "config:\n  updates:\n    ui: { url: 'https://updates.example.org/ui.zip', interval: 10ms }",
+        "config:\n  updates:\n    ui: { url: 'https://updates.example.org/ui.zip', interval: 366d }",
         "config:\n  updates:\n    core: { enable-auto: true }",
     ] {
         assert!(
@@ -190,11 +182,13 @@ config:
         "external-ui: ./dashboard",
         "listen: '127.0.0.1:19090'",
         "mode: rule",
-        "find-process-mode: strict",
-        "enable-persist-runtime-config: true",
-        "enable-save-test-history: true",
-        "config:\n  persist-runtime-config: true",
-        "config:\n  save-test-history: true",
+        "persist: {test-history: true}",
+        "config:\n  find-process-mode: always",
+        "config:\n  enable-persist-runtime-config: true",
+        "config:\n  enable-save-test-history: true",
+        "perf:\n  route: {find-process: strict}",
+        "perf:\n  route: {find-uid: true}",
+        "perf:\n  find-process: always",
         "updates: {}",
         "unknown-top-key: 1",
         "config:\n  external-controller: '127.0.0.1:19090'",
@@ -488,19 +482,27 @@ route: ['MATCH,DIRECT']
         sip_cfg.inbounds[0].node.options["transport"]["config"],
         "server;tls;cert=/etc/calibox/./certs/a.pem;key=/etc/calibox/./certs/a.key;host=example.com"
     );
-    // ProcessMode::Off and LogLevel
+    // FindMode and LogLevel
     let core_cfg = parse(
         r#"
 config:
-  find-process-mode: off
   log-level: warn
+perf:
+  route: { find-process: off, find-uid: always, find-geoasn: on-demand }
 inbounds:
   - { name: local, type: socks5, listen: '127.0.0.1:17891' }
 route: ['MATCH,DIRECT']
 "#,
     )
     .unwrap();
-    assert_eq!(core_cfg.config.find_process_mode, Some(ProcessMode::Off));
+    let expected = RoutePerfConfig {
+        find_process: FindMode::Off,
+        find_uid: FindMode::Always,
+        find_gid: FindMode::OnDemand,
+        find_geoasn: FindMode::OnDemand,
+    };
+    assert_eq!(core_cfg.perf.route, expected);
+    assert_eq!(core_cfg.perf.resolve().route, expected);
     assert_eq!(core_cfg.config.log_level, LogLevel::Warning);
 }
 
@@ -1050,6 +1052,31 @@ fn h1_node_outer_tls_reality_and_protocol_encryption() {
 }
 
 #[test]
+fn ebpf_congestion_is_the_default_of_dirtls_only() {
+    let uses = |kind: &str, congestion: serde_json::Value| {
+        node_from_json(json!({
+            "name": "a",
+            "type": "vless",
+            "transport": {"type": kind, "config": {"tcp-congestion": congestion}}
+        }))
+        .uses_ebpf_congestion()
+    };
+    assert!(uses("dirtls-reality-vision", json!(null)));
+    assert!(!uses("reality-vision", json!(null)));
+    assert!(uses("reality-vision", json!({"algorithm": "bbr"})));
+    assert!(!uses("dirtls-reality-vision", json!({"algorithm": "system"})));
+    assert!(!uses("dirtls-reality-vision", json!({"prefer": "kernel"})));
+    assert!(
+        node_from_json(json!({
+            "name": "a",
+            "type": "direct",
+            "tcp-congestion": {"algorithm": "brutal", "brutal-rate": "10 Mbps"}
+        }))
+        .uses_ebpf_congestion()
+    );
+}
+
+#[test]
 fn h1_node_tcp_congestion_helpers() {
     // Top-level string forms.
     let mut top_bbr = node_from_json(json!({
@@ -1509,4 +1536,38 @@ route: ['MATCH,DIRECT']
     );
     cfg.inbounds.retain(|i| i.node.name == "server");
     assert_eq!(cfg.allow_lan(), None);
+}
+
+#[test]
+fn an_inbound_can_listen_on_several_ports() {
+    let parse = |listen: &str, more: &str| {
+        let text = format!(
+            "inbounds: [{{name: a, type: mixed, listen: {listen}}}{more}]\n\
+             outbounds: [{{name: direct, type: direct}}]\nroute: ['MATCH,direct']"
+        );
+        Config::parse(std::path::Path::new("test.yaml"), &text)
+    };
+    let list = "['127.0.0.1:1080/2000-2002', '[::1]:1080']";
+    let cfg = parse(list, "").unwrap();
+    let listen: Vec<_> = cfg.inbounds.iter().map(|i| i.listen.to_string()).collect();
+    assert_eq!(
+        listen,
+        ["127.0.0.1:1080", "127.0.0.1:2000", "127.0.0.1:2001", "127.0.0.1:2002", "[::1]:1080"]
+    );
+    assert!(cfg.inbounds.iter().all(|i| i.node.name == "a"));
+    assert_eq!(cfg.inbound("a").unwrap().listen.port(), 1080);
+    assert_eq!(parse("'127.0.0.1:1080'", "").unwrap().inbounds.len(), 1);
+    for bad in [
+        "[]",
+        "'127.0.0.1'",
+        "'127.0.0.1:1080/'",
+        "'127.0.0.1:20-10'",
+        "'127.0.0.1:0'",
+        "'127.0.0.1:1000-9000'",
+        "'127.0.0.1:1080/1080'",
+    ] {
+        assert!(parse(bad, "").is_err(), "{bad}");
+    }
+    assert!(parse(list, ", {name: a, type: mixed, listen: '127.0.0.1:9'}").is_err());
+    assert!(parse(list, ", {name: b, type: mixed, listen: '127.0.0.1:2001'}").is_err());
 }

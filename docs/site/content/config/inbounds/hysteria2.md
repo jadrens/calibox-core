@@ -1,5 +1,6 @@
 ---
 title: Hysteria 2 入站
+sidebar_label: Hysteria 2
 sidebar_position: 14.07
 description: Hysteria 2 监听端，以及 TLS、混淆和 QUIC 参数．
 tag: inbounds
@@ -59,9 +60,9 @@ Hysteria 2 入站，基于 QUIC / HTTP3，监听 UDP 端口．协议细节见 [H
 
 必填，填写 `hy2`．
 
-**`listen`**: `string`
+**`listen`**: `字符串或字符串列表`
 
-监听地址，格式为 `IP:port`．必填．端口 `< 1024` 时需要 `CAP_NET_BIND_SERVICE`．
+监听地址，格式为 `IP:port`．必填．可以写[多个端口](/docs/config/inbounds/#duo-ge-duan-kou)．端口 `< 1024` 时需要 `CAP_NET_BIND_SERVICE`．
 
 **`interface-name`**: `string`
 
