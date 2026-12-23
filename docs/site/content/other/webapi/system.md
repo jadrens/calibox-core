@@ -28,7 +28,7 @@ Clash API 没有 `/warnings` 和 `/network/changed`．
 
 ## `GET /warnings`
 
-列出因核心缺少权限而关闭或改变的功能，见 [`on-unprivileged`](/docs/config/config/#config-on-unprivileged)．
+列出因核心缺少权限而关闭或改变的功能，见 [`on-unprivileged`](/docs/config/config/#config-on-unprivileged)．`tcp_cc.not_loaded` 表示未能加载 [eBPF 拥塞控制](/docs/config/outbounds/direct/#tcp-congestion)，原因见 `message`．
 
 ```json
 {

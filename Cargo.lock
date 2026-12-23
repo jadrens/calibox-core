@@ -261,6 +261,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "aya-obj"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c76b9c75d9cdc155ff8f6a06d61e873f67bf47be8cfa92a3b5aaea43f4b4077"
+dependencies = [
+ "bytes",
+ "log",
+ "object",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -502,6 +514,7 @@ dependencies = [
  "calibox-qos",
  "calibox-route",
  "calibox-sniffer",
+ "calibox-tcp-cc",
  "calibox-transport",
  "calibox-tun",
  "calibox-webapi",
@@ -877,6 +890,18 @@ dependencies = [
  "url",
  "webpki-roots",
  "x25519-dalek",
+]
+
+[[package]]
+name = "calibox-tcp-cc"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aya-obj",
+ "flate2",
+ "libc",
+ "object",
+ "tracing",
 ]
 
 [[package]]
@@ -2515,6 +2540,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "object"
+version = "0.39.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e5a6c098c7a3b6547378093f5cc30bc54fd361ce711e05293a5cc589562739b"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]

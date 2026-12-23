@@ -259,5 +259,5 @@ Copyright 2026 Jadren
 | `crates/dirtls/` | [MPL-2.0](crates/dirtls/LICENSE) |
 | `crates/hy2/` 中标注 MPL-2.0 的文件 | [MPL-2.0](crates/hy2/LICENSE-MPL-2.0) |
 | `crates/adtp/bpf/` | GPL-2.0 或 MIT |
-| `tools/tcp-cc/` 中的 eBPF 代码 | GPL-2.0 |
+| `tools/tcp-cc/` 中的 eBPF 代码，及其编译产物 `crates/tcp-cc/bpf/` | GPL-2.0 |
 | `dashboard/` | MIT |

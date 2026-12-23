@@ -162,3 +162,47 @@ impl Platform for Native {
         anyhow::bail!("system proxy is unavailable on this platform")
     }
 }
+
+/// Loads the eBPF congestion controls if a node uses them. Without them connections fall back to the
+/// kernel's own, so a failure is only a warning.
+#[cfg(target_os = "linux")]
+pub(crate) fn load_congestion_controls(
+    cfg: &calibox_config::Config,
+) -> Option<calibox_transport::privilege::RuntimeWarning> {
+    let (scope, node) = cfg
+        .inbounds
+        .iter()
+        .map(|inbound| ("inbound", &inbound.node))
+        .chain(cfg.outbounds.iter().map(|node| ("outbound", node)))
+        .find(|(_, node)| node.uses_ebpf_congestion())?;
+    match calibox_tcp_cc::ensure_loaded() {
+        Ok(calibox_tcp_cc::Status::Present) => None,
+        Ok(status) => {
+            tracing::info!(?status, "eBPF TCP congestion control loaded");
+            None
+        }
+        Err(error) => {
+            let message = format!(
+                "eBPF TCP congestion control is not loaded, connections use the kernel's: {error:#}"
+            );
+            tracing::warn!(code = "tcp_cc.not_loaded", "{message}");
+            Some(calibox_transport::privilege::RuntimeWarning::privilege(
+                "tcp_cc.not_loaded",
+                "tcp-cc",
+                format!("{scope}:{}", node.name),
+                [],
+                "kernel-default",
+                Some("ebpf".to_owned()),
+                Some("kernel".to_owned()),
+                message,
+            ))
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn load_congestion_controls(
+    _: &calibox_config::Config,
+) -> Option<calibox_transport::privilege::RuntimeWarning> {
+    None
+}

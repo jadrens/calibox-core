@@ -222,7 +222,16 @@ inline_fn struct inet_connection_sock *inet_csk(const struct sock *sk)
 {
 	return (struct inet_connection_sock *)sk;
 }
-inline_fn void *ca_priv(const struct sock *sk) { return (void *)inet_csk(sk)->icsk_ca_priv; }
+/* The size of icsk_ca_priv differs between kernels. A load that contains the
+ * offset of the array would be relocated together with that size, so compute
+ * the address in an instruction of its own. */
+inline_fn void *ca_priv(const struct sock *sk)
+{
+	void *priv = (void *)inet_csk(sk)->icsk_ca_priv;
+
+	asm volatile("" : "+r"(priv));
+	return priv;
+}
 inline_fn bool before(u32 a, u32 b) { return (s32)(a - b) < 0; }
 inline_fn bool after(u32 a, u32 b) { return before(b, a); }
 inline_fn u32 min_u32(u32 a, u32 b) { return a < b ? a : b; }
