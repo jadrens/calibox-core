@@ -1,5 +1,6 @@
 ---
 title: Mixed 入站
+sidebar_label: Mixed
 sidebar_position: 14.04
 description: 在同一端口接受 SOCKS5 和 HTTP．
 tag: inbounds

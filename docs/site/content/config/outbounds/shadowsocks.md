@@ -1,5 +1,6 @@
 ---
 title: Shadowsocks 出站
+sidebar_label: Shadowsocks
 sidebar_position: 15.06
 description: Shadowsocks 与 SS2022 客户端．
 tag: outbounds

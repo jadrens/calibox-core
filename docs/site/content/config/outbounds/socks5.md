@@ -1,5 +1,6 @@
 ---
 title: SOCKS5 出站
+sidebar_label: SOCKS5
 sidebar_position: 15.05
 description: 上游 SOCKS5 代理．
 tag: outbounds

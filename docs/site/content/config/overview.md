@@ -944,7 +944,7 @@ dns:                                            # 内置 Fake-IP DNS 服务与�
   listen: '127.0.0.1:11053'                     # DNS TCP/UDP 监听地址（默认 127.0.0.1:1053） [端口 < 1024 需 root / CAP_NET_BIND_SERVICE]
   enable: true                                  # 是否启动内置 DNS 监听与 Fake-IP 分配（默认 true；false 时不监听端口且走系统解析）
   enable-ipv6: true                             # 是否响应 AAAA 查询并解析 IPv6 上游（默认 true；false 时忽略 ipv6-range 与 prefer）
-  mode: fake-ip                                 # DNS 工作模式：固定为 fake-ip
+  mode: fake-ip                                 # DNS 工作模式：fake-ip（默认）| redir-host（客户端得到真实 IP）
   prefer: default                               # 直连域名解析地址排序偏好：default（默认）| ipv4 | ipv6
   enable-dns-hijack: true                       # 是否在入站转发路径上透明劫持任意目标 IP 的 TCP/UDP 53 流量交由内置 DNS 处理（默认 true）
   # interface-name: eth0                        # [可选] 绑定所有上游 DNS 查询套接字到指定物理网卡 [需 root / CAP_NET_RAW]
@@ -953,15 +953,17 @@ dns:                                            # 内置 Fake-IP DNS 服务与�
   #   - '223.5.5.5'                             # UDP 引导 DNS IP（默认端口 53）
   # ns:                                         # [可选] 直连与 fake-ip-filter 域名使用的上游 DNS（支持 local/system、IP[:port]、udp://、tcp://、tls://、https://、http://、quic://；TLS 类支持 ?sni=&ca=&skip-cert-verify=）
   #   - local                                   # 调用系统解析器（仅支持 A/AAAA）
+  # dns-route: follow-route                     # [可选] ns 查询经由的出站：follow-route（默认，与该域名的 route 结果相同）| 带目标的域名规则列表
   # proxy-ns:                                   # [可选] 代理控制面或规则需要远程/防污染解析时的上游 DNS 列表（默认为 ns）
   #   - 'tls://dns.alidns.com:853'              # DoT 上游示例（若用域名，由 base-ns 解析）
   # update-ns:                                  # [可选] 在线更新（config.updates）专用上游 DNS 列表（默认为 ns）
   #   - 'https://dns.alidns.com/dns-query'      # DoH 上游示例
+  # proxy-relookup: false                       # [可选] 应用使用真实 IP 连接时，向代理发送域名并由其重新解析，而不是发送 IP（默认 false）
   # ns-concurrency-policy: race                 # [可选] 各 ns 列表的查询方式：race（默认，并发查询，采用最先有效应答）| fallback（按顺序查询）
   # ns-fallback-timeout: 2000                   # [可选] fallback 切换到下一个服务器前的等待时间（毫秒，100..=5000，默认 2000）
   # dns-filter:                                 # [可选] 应答中的地址命中任一规则即视为无效（写法同 route，不带目标）
   #   - 'AND,((DOMAIN-SUFFIX,example.com),(GEOIP,CN))'
-  #   - 'IP-CIDR,0.0.0.0/8'
+  #   - 'IP-CIDR,0.0.0.0/8,REFUSED'             # 末尾可选响应码，默认 NXDOMAIN
   fake-ip:                                      # Fake-IP 地址池配置
     ipv4-range: [198.18.0.0/15]                 # IPv4 Fake-IP 网段列表（默认 [198.18.0.0/15]，不可重叠）
     ipv6-range: ['2001:2::/64']                 # IPv6 Fake-IP 网段列表（默认 ['2001:2::/64']，禁止 IPv4-mapped 网段）

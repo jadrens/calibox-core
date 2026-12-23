@@ -1,5 +1,6 @@
 ---
 title: HTTPS 入站
+sidebar_label: HTTPS
 sidebar_position: 14.02
 description: 经 TLS 加密的 HTTP 代理监听端．
 tag: inbounds

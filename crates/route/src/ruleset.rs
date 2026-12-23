@@ -79,6 +79,14 @@ impl RuleSet {
         &self.classical
     }
 
+    /// See [`Predicate::known`].
+    pub(super) fn known(&self, flow: &Flow<'_>) -> Option<bool> {
+        let domains = flow.domain.is_some_and(|d| self.domains.contains(d));
+        let addresses = if self.has_addresses() { None } else { Some(false) };
+        let own = [Some(domains), addresses].into_iter();
+        crate::predicate::decide(own.chain(self.classical.iter().map(|r| r.known(flow))), true)
+    }
+
     pub(super) fn eval(&self, flow: &Flow<'_>, allow_resolve: bool) -> MatchOutcome {
         if flow.domain.is_some_and(|d| self.domains.contains(d)) {
             return MatchOutcome::Matched;

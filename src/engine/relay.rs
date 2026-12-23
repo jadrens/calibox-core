@@ -54,9 +54,9 @@ async fn relay_inspected_tcp(
         && let Some(plan) = dispatcher.sniffer.tcp_plan(
             flow.source,
             pre.original.map(|s| s.ip()),
-            &pre.restored_host,
+            pre.known_host(),
             flow.port,
-            pre.is_fake_ip,
+            pre.is_mapped(),
         ) {
         crate::sniff::sniff_tcp_prefix(&mut client, &dispatcher.sniffer, &plan).await?
     } else {
@@ -258,9 +258,9 @@ impl Handler for Engine {
             && let Some(plan) = self.sniffer.tcp_plan(
                 flow.source,
                 pre.original.map(|s| s.ip()),
-                &pre.restored_host,
+                pre.known_host(),
                 flow.port,
-                pre.is_fake_ip,
+                pre.is_mapped(),
             )
         {
             return Ok((
@@ -347,9 +347,9 @@ impl Handler for Engine {
                     if let Some(plan) = self.sniffer.tcp_plan(
                         flow.source,
                         pre.original.map(|s| s.ip()),
-                        &pre.restored_host,
+                        pre.known_host(),
                         flow.port,
-                        pre.is_fake_ip,
+                        pre.is_mapped(),
                     ) {
                         if !reply.ok.is_empty() {
                             client.write_all(reply.ok).await?;
