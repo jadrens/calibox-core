@@ -289,7 +289,7 @@ impl Engine {
             public_config["tun"]["enable"] = json!(true);
         }
         let mut unauth_ports = HashSet::new();
-        for listener in &cfg.inbounds {
+        for listener in cfg.inbounds.iter().filter(|inbound| !inbound.extra) {
             let key = match listener.node.kind.as_str() {
                 "mixed" => "mixed-port",
                 "tproxy" => "tproxy-port",
@@ -494,6 +494,9 @@ impl Engine {
         let initial_sniffing = saved_runtime
             .sniffing
             .unwrap_or_else(|| sniffer.enabled_by_default());
+        if !initial_sniffing && router.uses_protocol() && !router.has_lua() {
+            tracing::warn!("PROTOCOL rules match nothing while the sniffer is disabled");
+        }
         let initial_stats_active =
             resolved_stats.connections || resolved_stats.apps || resolved_stats.users;
         let initial_mitm_active = mitm.as_ref().is_some_and(|m| m.is_active());

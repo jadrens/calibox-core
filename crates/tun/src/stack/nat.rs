@@ -21,6 +21,8 @@ struct Entry {
     original: Endpoints,
     last_seen: Instant,
     state: State,
+    /// Of the first packet, because the kernel only sees rebuilt ones.
+    dscp: Option<u8>,
 }
 
 #[derive(Default)]
@@ -73,6 +75,7 @@ impl Table {
                 original,
                 last_seen: Instant::now(),
                 state: State::Opening,
+                dscp: None,
             },
         );
         Some(peer)
@@ -92,6 +95,16 @@ impl Table {
         entry.state = State::Connected;
         entry.last_seen = Instant::now();
         Some(entry.original)
+    }
+
+    pub fn set_dscp(&mut self, peer: SocketAddr, dscp: u8) {
+        if let Some(entry) = self.reverse.get_mut(&peer) {
+            entry.dscp.get_or_insert(dscp);
+        }
+    }
+
+    pub fn dscp(&self, peer: SocketAddr) -> Option<u8> {
+        self.reverse.get(&peer)?.dscp
     }
 
     pub fn close(&mut self, peer: SocketAddr) {

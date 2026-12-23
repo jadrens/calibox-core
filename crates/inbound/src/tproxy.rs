@@ -80,7 +80,7 @@ pub fn prepare_with_interface(
 mod linux {
     use super::Config;
     use anyhow::{Context, Result};
-    use calibox_transport::{Flow, Handler};
+    use calibox_transport::{Flow, Handler, Ingress, Tagged};
     use socket2::{Domain, Protocol, Socket, Type};
     use std::{
         collections::HashMap,
@@ -99,6 +99,8 @@ mod linux {
     use tracing::debug;
 
     const MAX_DATAGRAM: usize = 65535;
+    /// Linux 5.19. Not in the libc crate for all targets.
+    const SO_RCVMARK: libc::c_int = 75;
     const MAX_REPLY_SOCKETS: usize = 256;
 
     #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
@@ -153,6 +155,18 @@ mod linux {
         Ok(())
     }
 
+    /// Only for rules, so an old kernel without some of these is fine.
+    fn set_recv_ingress(socket: &Socket, is_v6: bool) {
+        let fd = socket.as_raw_fd();
+        let _ = setsockopt_int(fd, libc::SOL_IP, libc::IP_PKTINFO, 1);
+        let _ = setsockopt_int(fd, libc::SOL_IP, libc::IP_RECVTOS, 1);
+        let _ = setsockopt_int(fd, libc::SOL_SOCKET, SO_RCVMARK, 1);
+        if is_v6 {
+            let _ = setsockopt_int(fd, libc::SOL_IPV6, libc::IPV6_RECVPKTINFO, 1);
+            let _ = setsockopt_int(fd, libc::SOL_IPV6, libc::IPV6_RECVTCLASS, 1);
+        }
+    }
+
     fn canonical_addr(addr: SocketAddr) -> SocketAddr {
         SocketAddr::new(addr.ip().to_canonical(), addr.port())
     }
@@ -204,6 +218,7 @@ mod linux {
             .context("set IP_TRANSPARENT on TPROXY UDP socket (requires CAP_NET_ADMIN)")?;
         set_recv_orig_dst(&socket, addr.is_ipv6())
             .context("set IP_RECVORIGDSTADDR on TPROXY UDP socket")?;
+        set_recv_ingress(&socket, addr.is_ipv6());
         if let Some(iface) = interface {
             calibox_transport::net::bind_interface(&socket, iface)?;
         }
@@ -262,7 +277,7 @@ mod linux {
     fn recv_with_orig_dst(
         fd: RawFd,
         buf: &mut [u8],
-    ) -> io::Result<(usize, SocketAddr, SocketAddr)> {
+    ) -> io::Result<(usize, SocketAddr, SocketAddr, Ingress)> {
         let mut src_storage: MaybeUninit<libc::sockaddr_storage> = MaybeUninit::zeroed();
         let mut cmsg_buf = [0usize; 256 / size_of::<usize>()];
         let mut iov = libc::iovec {
@@ -293,6 +308,12 @@ mod linux {
         let source = parse_sockaddr(&src_storage)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unknown TPROXY source"))?;
 
+        let (index, tos) = calibox_transport::packet_info(&msg);
+        let mut ingress = Ingress {
+            interface: index.and_then(calibox_transport::interface_name),
+            dscp: tos.map(|tos| tos >> 2),
+            ..Ingress::default()
+        };
         let mut orig_dst = None;
         // SAFETY: CMSG_FIRSTHDR / CMSG_NXTHDR iterate over kernel-populated cmsg_buf.
         unsafe {
@@ -300,12 +321,15 @@ mod linux {
             while !cmsg.is_null() {
                 let hdr = &*cmsg;
                 let data = libc::CMSG_DATA(cmsg);
+                if hdr.cmsg_level == libc::SOL_SOCKET && hdr.cmsg_type == libc::SO_MARK {
+                    let mark = data.cast::<u32>().read_unaligned();
+                    ingress.mark = Some(mark).filter(|mark| *mark != 0);
+                }
                 if hdr.cmsg_level == libc::SOL_IP && hdr.cmsg_type == libc::IP_ORIGDSTADDR {
                     let sin = std::ptr::read_unaligned(data.cast::<libc::sockaddr_in>());
                     let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
                     let port = u16::from_be(sin.sin_port);
                     orig_dst = Some(SocketAddr::V4(SocketAddrV4::new(ip, port)));
-                    break;
                 }
                 if hdr.cmsg_level == libc::SOL_IPV6 && hdr.cmsg_type == libc::IPV6_ORIGDSTADDR {
                     let sin6 = std::ptr::read_unaligned(data.cast::<libc::sockaddr_in6>());
@@ -317,7 +341,6 @@ mod linux {
                         sin6.sin6_flowinfo,
                         sin6.sin6_scope_id,
                     ))));
-                    break;
                 }
                 cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
             }
@@ -328,7 +351,7 @@ mod linux {
                 "missing IP_ORIGDSTADDR ancillary data",
             )
         })?;
-        Ok((n as usize, source, orig_dst))
+        Ok((n as usize, source, orig_dst, ingress))
     }
 
     async fn handle_tcp(
@@ -350,6 +373,7 @@ mod linux {
             source,
             host: target.ip().to_string(),
             port: target.port(),
+            ingress: Default::default(),
         };
         handler
             .relay_tcp(stream, flow, calibox_transport::TcpReply::default())
@@ -365,7 +389,7 @@ mod linux {
         loop {
             let (stream, source) = calibox_transport::net::accept(&listener).await?;
             let inbound = inbound.clone();
-            let handler = handler.clone();
+            let handler = Tagged::accepted(&handler, &stream);
             tokio::spawn(async move {
                 if let Err(error) = handle_tcp(stream, source, listen, inbound, handler).await {
                     debug!(%source, %error, "TPROXY TCP connection ended");
@@ -429,7 +453,7 @@ mod linux {
                 result = socket.async_io(Interest::READABLE, || {
                     recv_with_orig_dst(socket.as_raw_fd(), &mut buf)
                 }) => {
-                    let (n, source, target) = match result {
+                    let (n, source, target, ingress) = match result {
                         Ok(tuple) => tuple,
                         Err(error) if matches!(
                             error.kind(),
@@ -458,6 +482,7 @@ mod linux {
                         source,
                         host: target.ip().to_string(),
                         port: target.port(),
+                        ingress,
                     };
                     sessions.send(Endpoints { source, target }, &handler, flow, buf[..n].to_vec());
                 }
@@ -502,6 +527,34 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[tokio::test]
+        async fn reads_the_origin_of_a_datagram() {
+            for (listen, level, option) in [
+                ("127.0.0.1:0", libc::SOL_IP, libc::IP_TOS),
+                ("[::1]:0", libc::SOL_IPV6, libc::IPV6_TCLASS),
+            ] {
+                let server = std::net::UdpSocket::bind(listen).unwrap();
+                let server = Socket::from(server);
+                set_recv_orig_dst(&server, listen.starts_with('[')).unwrap();
+                set_recv_ingress(&server, listen.starts_with('['));
+                let target = server.local_addr().unwrap().as_socket().unwrap();
+                let client = std::net::UdpSocket::bind(listen).unwrap();
+                let fd = client.as_raw_fd();
+                setsockopt_int(fd, level, option, 46 << 2).unwrap();
+                // Needs CAP_NET_ADMIN.
+                let marked = setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_MARK, 7).is_ok();
+                client.send_to(b"hello", target).unwrap();
+                let mut buffer = [0; 64];
+                let (len, source, original, ingress) =
+                    recv_with_orig_dst(server.as_raw_fd(), &mut buffer).unwrap();
+                assert_eq!(&buffer[..len], b"hello");
+                assert_eq!((source, original), (client.local_addr().unwrap(), target));
+                assert_eq!(ingress.interface.as_deref(), Some("lo"), "{listen}");
+                assert_eq!(ingress.dscp, Some(46), "{listen}");
+                assert_eq!(ingress.mark, marked.then_some(7), "{listen}");
+            }
+        }
 
         #[test]
         fn self_loop_detection_blocks_listener_and_local_targets() {

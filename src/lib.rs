@@ -1253,7 +1253,13 @@ impl reload::Generation for Services {
                 .with_dns_hijack(cfg.dns.enable && cfg.dns.dns_hijack)
                 .with_fake_ip_ranges(cfg.dns.fake_ip.all_ranges());
             let name = tun.inbound.clone();
-            let handler = packet_handler(engine.clone(), settings.endpoint_independent_nat);
+            let handler = calibox_transport::Tagged::wrap(
+                packet_handler(engine.clone(), settings.endpoint_independent_nat),
+                calibox_transport::Ingress {
+                    interface: Some(settings.device.as_str().into()),
+                    ..Default::default()
+                },
+            );
             servers.push((
                 "tun",
                 match &runtime.vpn {

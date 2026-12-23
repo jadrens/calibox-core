@@ -69,6 +69,9 @@ impl Handler for PacketHandler {
     ) -> Result<calibox_transport::icmp::IcmpEchoReply> {
         self.engine.ping_icmp(req).await
     }
+    fn wants_ingress(&self) -> bool {
+        self.engine.wants_ingress()
+    }
     fn on_network_changed(&self) {
         self.engine.on_network_changed();
     }

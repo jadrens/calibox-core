@@ -145,7 +145,7 @@ impl Scripts {
     ) -> Result<Option<String>> {
         let _guard = self.call_lock.lock().unwrap_or_else(|e| e.into_inner());
         let ctx = flow.ctx;
-        let metadata = self.lua.create_table_with_capacity(0, 13)?;
+        let metadata = self.lua.create_table_with_capacity(0, 19)?;
         metadata.set("host", ctx.host.as_str())?;
         metadata.set("ip", flow.ip.map(|ip| ip.to_string()))?;
         metadata.set("port", ctx.port)?;
@@ -156,6 +156,12 @@ impl Scripts {
         metadata.set("user_id", ctx.user_id.as_deref())?;
         metadata.set("network", ctx.network.as_str())?;
         metadata.set("uid", flow.uid)?;
+        metadata.set("gid", ctx.origin.gid)?;
+        metadata.set("in_port", ctx.origin.port)?;
+        metadata.set("in_interface", ctx.origin.interface.as_deref())?;
+        metadata.set("dscp", ctx.origin.dscp)?;
+        metadata.set("fwmark", ctx.origin.mark)?;
+        metadata.set("protocol", ctx.origin.protocol)?;
         metadata.set("process_name", flow.name)?;
         metadata.set(
             "process_path",
@@ -198,6 +204,7 @@ mod tests {
             network: "tcp".into(),
             source: "127.0.0.1:12345".parse::<SocketAddr>().unwrap(),
             process: None,
+            origin: Default::default(),
         }
     }
 

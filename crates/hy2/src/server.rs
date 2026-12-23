@@ -293,7 +293,7 @@ async fn connection(
             packet = receiver.receive(&conn), if udp_enabled => {
                 let packet = packet?;
                 let Ok((host, port)) = wire::split_target(&packet.address) else { continue };
-                let flow = Flow {user: Some(user), inbound: name.clone(), source: conn.remote_address(), host, port};
+                let flow = Flow {user: Some(user), inbound: name.clone(), source: conn.remote_address(), host, port, ingress: Default::default()};
                 let item = (flow, packet.address, packet.payload);
                 let item = match udp_sessions.get(&packet.session) {
                     Some(tx) => match tx.try_send(item) {
@@ -369,6 +369,7 @@ async fn relay(
         source,
         host,
         port,
+        ingress: Default::default(),
     };
     let upstream = timeout(TIMEOUT, handler.open_tcp(flow)).await;
     wire::respond(&mut io, matches!(upstream, Ok(Ok(_)))).await?;

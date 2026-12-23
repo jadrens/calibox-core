@@ -413,6 +413,7 @@ async fn xudp_matches_xray_frames() -> Result<()> {
         source: "127.0.0.1:1".parse()?,
         host: "dns.example".into(),
         port: 53,
+        ingress: Default::default(),
     };
     let mut xudp = vless::Xudp::new(
         vless::VlessStream::plain(client),

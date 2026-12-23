@@ -348,6 +348,7 @@ where
         host: parsed.host.clone(),
         port: parsed.port,
         user: None,
+        ingress: Default::default(),
     };
 
     let start = Instant::now();

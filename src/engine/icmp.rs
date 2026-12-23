@@ -125,6 +125,7 @@ impl Dispatcher {
                     source: std::net::SocketAddr::new(source, 0),
                     host: TUNNEL_HOST.to_owned(),
                     port: TUNNEL_PORT,
+                    ingress: Default::default(),
                 };
                 let fresh = timeout(Duration::from_secs(6), node.connect(tunnel_flow)).await??;
                 (fresh, false)
@@ -244,6 +245,7 @@ impl Dispatcher {
             source: tunnel_flow.source,
             host: req.host.clone(),
             port: 0,
+            ingress: Default::default(),
         };
         let pre = self.prepare_icmp(&inner_flow).await?;
         let decision = self.dispatch(&mut inner_flow, pre, "icmp", None).await?;
@@ -290,6 +292,7 @@ impl Dispatcher {
             source: std::net::SocketAddr::new(req.source, 0),
             host: req.target.to_string(),
             port: 0,
+            ingress: Default::default(),
         };
         let pre = self.prepare_icmp(&flow).await?;
         ensure!(
