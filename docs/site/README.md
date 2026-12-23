@@ -4,7 +4,7 @@ Static-export **Next.js 16 + React 19 + Bun + MUI v9 + Tailwind CSS v4** documen
 
 ## Sub-pages
 
-A page at `config/<section>/<page>.md` (in both `content/` and `content-en/`) appears in the sidebar under `<section>`, ordered by `sidebar_position`. Set `sidebar_label` in its front matter when the title is too long for the sidebar. Its icon comes from `PAGE_ICONS` in `src/components/DocsSidebar.tsx`.
+A page at `config/<section>/<page>.md` or `other/<section>/<page>.md` (in both `content/` and `content-en/`) appears in the sidebar under `<section>`, ordered by `sidebar_position`. Set `sidebar_label` in its front matter when the title is too long for the sidebar. Its icon comes from `PAGE_ICONS` in `src/components/DocsSidebar.tsx`.
 
 ## Commands
 
@@ -37,7 +37,7 @@ bunx tsc --noEmit
 
 ## Structure
 
-- `content/`, `content-en/` — Markdown sources in Chinese and English (40 pages each, 3 categories); `inbounds` and `outbounds` have one page per protocol.
+- `content/`, `content-en/` — Markdown sources in Chinese and English (51 pages each, 3 categories); `inbounds` and `outbounds` have one page per protocol.
   A section shared by several pages lives in `_shared/` and is inserted with a `<!-- quote: name -->` line
 - `public/calibox-icon.svg` — Official Calibox SVG icon (served under `basePath`)
 - `src/app/` — App Router pages (`/` landing, `/docs/` index, `/docs/[...slug]/` articles, the same under `/en/`) and the search index route (`/search/<locale>.json`)

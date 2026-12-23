@@ -1,0 +1,186 @@
+---
+title: Proxies and groups API
+sidebar_label: Proxies & groups
+sidebar_position: 3.03
+description: List nodes and groups, switch the selection, test delay and change dialers.
+tag: API
+---
+
+# Proxies and groups API
+
+Nodes and groups share one namespace. Percent-encode names in the path.
+
+## `GET /proxies`
+
+Returns all nodes and groups by name, including the built-in `DIRECT`, `REJECT` and `GLOBAL`. Hidden `dialer` groups are left out.
+
+```json
+{
+  "proxies": {
+    "default": {
+      "name": "default",
+      "type": "Selector",
+      "now": "DIRECT",
+      "all": ["DIRECT", "edge", "edge-2"],
+      "switch-behavior": "reset-conn",
+      "alive": true,
+      "history": [{ "time": "2026-12-23T07:28:44.779007552Z", "delay": 21 }]
+    },
+    "edge-2": {
+      "name": "edge-2",
+      "type": "Socks5",
+      "udp": true,
+      "dialer-proxy": "pool",
+      "history": []
+    },
+    "DIRECT": { "name": "DIRECT", "type": "Direct", "udp": true, "history": [] }
+  }
+}
+```
+
+| Field | Description |
+| --- | --- |
+| `type` | `Selector` for a group. For a node `Direct`, `Reject`, `Http`, `Socks5`, `Hysteria2`, `VLESS` or the `type` from the configuration |
+| `now`, `all` | Groups only: selected member and all members |
+| `switch-behavior` | Groups only: what happens to connections on a switch, see [groups](/docs/config/group/) |
+| `udp` | Whether the node carries UDP. Absent for groups and `REJECT` |
+| `dialer-proxy` | The configured upstream hop. Absent if there is none |
+| `alive` | Whether the last delay test succeeded. Absent before the first test. `false` for a node disabled by [`on-unprivileged`](/docs/config/config/#config-on-unprivileged) |
+| `history` | Up to 10 delay tests, oldest first. `delay` is in milliseconds, `0` means failed |
+
+## `GET /proxies/{name}`
+
+Returns one entry of `/proxies`, without the outer object. An unknown name gives `404`.
+
+## `PUT /proxies/{name}`
+
+Selects a member of a group.
+
+```sh
+curl -X PUT -H "Authorization: Bearer $CALIBOX_SECRET" \
+  -d '{"name":"edge"}' http://127.0.0.1:19090/proxies/default
+```
+
+| Body field | Type | Description |
+| --- | --- | --- |
+| `name` | string | The member to select. Required |
+
+| Status | Meaning |
+| --- | --- |
+| `204` | Selected, or it was already selected |
+| `400` | Not a member, `{name}` is not a visible group, or the dialer chain would be invalid |
+| `404` | Unknown name |
+
+The selection is saved in `select.db`. Open connections are handled as set in `switch-behavior`; by default they are closed.
+
+## `GET /proxies/{name}/delay`
+
+Tests a node or group with an HTTP request through it. A group is tested through its selected member. Use a URL you trust, because the core really requests it.
+
+```sh
+curl -G -H "Authorization: Bearer $CALIBOX_SECRET" \
+  --data-urlencode 'url=http://www.example.org/generate_204' \
+  -d expected=204 http://127.0.0.1:19090/proxies/edge/delay
+```
+
+| Query | Type | Default | Description |
+| --- | --- | --- | --- |
+| `url` | string | Required | `http://` or `https://`, without credentials |
+| `timeout` | integer | `5000` | Milliseconds, `1` to `60000` |
+| `expected` | string | Any status | Accepted status codes: `204`, `200-299`, or several separated by `/` or `,` |
+| `unified` | boolean | `unified-delay` in the [configuration](/docs/other/webapi/configs/#patch-/configs) | `true` measures only one HTTP round trip; `false` also counts connecting and TLS |
+
+```json
+{ "delay": 36 }
+```
+
+`delay` is in milliseconds. With `unified`, the test sends `HEAD` requests, otherwise `GET`.
+
+| Status | Meaning |
+| --- | --- |
+| `200` | The test succeeded |
+| `400` | Missing or invalid parameter |
+| `404` | Unknown name |
+| `504` | No answer in time, connection error or unexpected status |
+
+The result is added to `history`, also after a failure. For a group, the tested node gets the entry too. With [`enable-save-test-history`](/docs/config/config/), it is saved in `history.db`.
+
+## `GET /group`
+
+Returns only the groups, as a list. The entries are the same as in `/proxies`.
+
+```json
+{
+  "proxies": [
+    {
+      "name": "default",
+      "type": "Selector",
+      "now": "DIRECT",
+      "all": ["DIRECT", "edge", "edge-2"],
+      "switch-behavior": "reset-conn",
+      "history": []
+    }
+  ]
+}
+```
+
+## `GET /group/{name}/delay`
+
+Tests all members of a group at the same time. The parameters are those of [`GET /proxies/{name}/delay`](#get-/proxies/{name}/delay).
+
+```json
+{ "DIRECT": 21, "edge": 36, "edge-2": 0 }
+```
+
+The answer has the delay of each member. A failed member is listed with `0`, so the status is `200` even if all fail. An unknown or hidden group gives `404`, and an invalid parameter `400`. The results are added to `history`, and the group gets the result of its selected member. The number of parallel tests is limited by [`probe-concurrency`](/docs/config/perf/).
+
+## `GET /dialers`
+
+Shows how each node reaches its server: directly or through another node. The Clash API has no such endpoint. The answer is `{"dialers": {...}}` with one entry per proxy node. `DIRECT` and `REJECT` are not listed.
+
+## `GET /dialers/{name}`
+
+Returns the entry of one node, or `404`.
+
+```json
+{
+  "name": "edge-2",
+  "default": "pool",
+  "override": "hop-a",
+  "selected": "hop-a",
+  "now": "hop-a",
+  "locked": false,
+  "groups": [{ "name": "pool", "all": ["DIRECT", "hop-a"], "now": "DIRECT" }],
+  "candidates": ["DIRECT", "edge", "hop-a"]
+}
+```
+
+| Field | Description |
+| --- | --- |
+| `default` | `dialer-proxy` from the configuration, or `DIRECT` |
+| `override` | Choice made with `PUT`, or `null` |
+| `selected` | `override` if set, otherwise `default` |
+| `now` | The hop in use. If `selected` is a group, this is its current member |
+| `locked` | Whether the node allows no override |
+| `groups` | `dialer` groups this node may use |
+| `candidates` | Nodes this node may use as a hop |
+
+## `PUT /dialers/{name}`
+
+Sets the upstream hop of a node. The body is `{"name":"hop-a"}`, with a `dialer` group or a node.
+
+If the node sets [`allowed-dialer-group`](/docs/config/group/), only those groups and their members are allowed.
+
+| Status | Meaning |
+| --- | --- |
+| `204` | Set |
+| `400` | Not allowed, a loop, or the hop cannot carry the protocol of the node |
+| `404` | Unknown node |
+
+The choice is saved in `select.db`. Connections through this node are handled as set in the `switch-behavior` of the groups involved.
+
+To change the member of a `dialer` group, use `PUT /proxies/{name}`. This requires `enable-hidden: false` on the group.
+
+## `DELETE /dialers/{name}`
+
+Removes the override, so that `default` is used again. The answer is `204`, also if there was no override, and `404` for an unknown node.
