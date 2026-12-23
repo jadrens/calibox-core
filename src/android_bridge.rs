@@ -1438,6 +1438,7 @@ mod owner {
             &self,
             source: SocketAddr,
             target: Option<SocketAddr>,
+            _: Option<u16>,
             network: &str,
             inspect_process: bool,
         ) -> Option<SocketOwner> {
@@ -6639,7 +6640,7 @@ rules:
         // Platform fallback: op=1 returns 0 (miss), falls back to local /proc socket_owner.
         let platform = owner::AndroidBridgePlatform::new(sock_name);
         let fallback_owner = platform
-            .owner(fallback_src, Some(fallback_dst), "tcp", true)
+            .owner(fallback_src, Some(fallback_dst), None, "tcp", true)
             .unwrap();
         assert!(fallback_owner.path.is_some());
         assert!(fallback_owner.name.is_some());

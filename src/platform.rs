@@ -97,10 +97,12 @@ pub fn notify_stopping() {
 
 pub trait Platform: Send + Sync {
     fn system_hosts(&self) -> Result<String>;
+    /// `inbound` is the port of the inbound that the client connected to, if any.
     fn owner(
         &self,
         source: SocketAddr,
         target: Option<SocketAddr>,
+        inbound: Option<u16>,
         network: &str,
         inspect_process: bool,
     ) -> Option<SocketOwner>;
@@ -126,10 +128,26 @@ impl Platform for Native {
     fn owner(
         &self,
         source: SocketAddr,
-        _target: Option<SocketAddr>,
+        target: Option<SocketAddr>,
+        inbound: Option<u16>,
         network: &str,
         inspect_process: bool,
     ) -> Option<SocketOwner> {
+        #[cfg(target_os = "linux")]
+        {
+            // A client of a proxy inbound is connected to this host, not to the target.
+            let targets = inbound
+                .map(|port| SocketAddr::new(source.ip(), port))
+                .into_iter()
+                .chain(target);
+            let owner =
+                calibox_sock_owner::lookup(source, targets, network, inspect_process);
+            if owner.is_some() {
+                return owner;
+            }
+        }
+        #[cfg(target_os = "android")]
+        let _ = (target, inbound);
         calibox_linux::socket_owner(source, network, inspect_process)
     }
     fn system_proxy(&self, kind: &str, address: SocketAddr) -> Result<Box<dyn Send>> {
@@ -154,7 +172,14 @@ impl Platform for Native {
         Ok(std::fs::read_to_string(path)?)
     }
 
-    fn owner(&self, _: SocketAddr, _: Option<SocketAddr>, _: &str, _: bool) -> Option<SocketOwner> {
+    fn owner(
+        &self,
+        _: SocketAddr,
+        _: Option<SocketAddr>,
+        _: Option<u16>,
+        _: &str,
+        _: bool,
+    ) -> Option<SocketOwner> {
         None
     }
 
@@ -205,4 +230,15 @@ pub(crate) fn load_congestion_controls(
     _: &calibox_config::Config,
 ) -> Option<calibox_transport::privilege::RuntimeWarning> {
     None
+}
+
+/// Loads the eBPF process lookup. Without it, lookups search `/proc`.
+pub(crate) fn start_process_lookup() {
+    #[cfg(target_os = "linux")]
+    calibox_sock_owner::start();
+}
+
+pub(crate) fn stop_process_lookup() {
+    #[cfg(target_os = "linux")]
+    calibox_sock_owner::stop();
 }

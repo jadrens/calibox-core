@@ -1,0 +1,11 @@
+[package]
+name = "calibox-bpf"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[target.'cfg(target_os = "linux")'.dependencies]
+anyhow = "1"
+aya-obj = "0.3"
+flate2 = "1"
+libc = "0.2"

@@ -14,14 +14,23 @@ const OBJ_PIN: libc::c_long = 6;
 const OBJ_GET: libc::c_long = 7;
 const PROG_ATTACH: libc::c_long = 8;
 const PROG_DETACH: libc::c_long = 9;
+const PROG_TEST_RUN: libc::c_long = 10;
 const OBJ_GET_INFO_BY_FD: libc::c_long = 15;
 const BTF_LOAD: libc::c_long = 18;
 const MAP_FREEZE: libc::c_long = 22;
 const LINK_CREATE: libc::c_long = 28;
 
 pub const MAP_TYPE_STRUCT_OPS: u32 = 26;
+pub const PROG_TYPE_SCHED_CLS: u32 = 3;
+pub const PROG_TYPE_CGROUP_SOCK: u32 = 9;
+pub const PROG_TYPE_CGROUP_SOCK_ADDR: u32 = 18;
 pub const PROG_TYPE_CGROUP_SOCKOPT: u32 = 25;
 pub const PROG_TYPE_STRUCT_OPS: u32 = 27;
+pub const ATTACH_CGROUP_SOCK_CREATE: u32 = 2;
+pub const ATTACH_CGROUP_CONNECT4: u32 = 10;
+pub const ATTACH_CGROUP_CONNECT6: u32 = 11;
+pub const ATTACH_CGROUP_SENDMSG4: u32 = 14;
+pub const ATTACH_CGROUP_SENDMSG6: u32 = 15;
 pub const ATTACH_CGROUP_SETSOCKOPT: u32 = 22;
 const ATTACH_STRUCT_OPS: u32 = 44;
 /// The struct_ops map is registered by a link instead of by its update (Linux 6.4).
@@ -255,6 +264,30 @@ pub fn link_struct_ops(map: &OwnedFd) -> Result<OwnedFd> {
     a.__bindgen_anon_1.map_fd = raw(map);
     a.attach_type = ATTACH_STRUCT_OPS;
     call_fd(LINK_CREATE, &mut attr)
+}
+
+/// Attaches to a cgroup, beside the programs of others, until the returned link is closed.
+pub fn link_cgroup(cgroup: &impl AsRawFd, program: &OwnedFd, attach_type: u32) -> Result<OwnedFd> {
+    let mut attr = zeroed();
+    // SAFETY: every union field is plain data.
+    let a = unsafe { &mut attr.link_create };
+    a.__bindgen_anon_1.prog_fd = raw(program);
+    a.__bindgen_anon_2.target_fd = raw(cgroup);
+    a.attach_type = attach_type;
+    call_fd(LINK_CREATE, &mut attr)
+}
+
+/// Runs a program once on a packet, which it can change.
+pub fn test_run(program: &OwnedFd, packet: &mut [u8]) -> Result<()> {
+    let mut attr = zeroed();
+    // SAFETY: every union field is plain data.
+    let a = unsafe { &mut attr.test };
+    a.prog_fd = raw(program);
+    a.data_in = packet.as_ptr() as u64;
+    a.data_size_in = packet.len() as u32;
+    a.data_out = packet.as_mut_ptr() as u64;
+    a.data_size_out = packet.len() as u32;
+    call(PROG_TEST_RUN, &mut attr).map(drop)
 }
 
 fn cgroup_program(

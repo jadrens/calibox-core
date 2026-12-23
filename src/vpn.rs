@@ -54,6 +54,7 @@ impl Platform for Host {
         &self,
         source: SocketAddr,
         target: Option<SocketAddr>,
+        _: Option<u16>,
         network: &str,
         inspect_process: bool,
     ) -> Option<SocketOwner> {

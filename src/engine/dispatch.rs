@@ -92,6 +92,16 @@ impl Dispatcher {
         }
     }
 
+    /// What the rules and the connection list need to know about the owner of a socket.
+    pub(crate) fn owner_lookup(&self) -> OwnerLookup {
+        let routing = self.routing.load();
+        (self.stats.ops().resolve_owner)(
+            routing.mode,
+            routing.process,
+            self.router.owner_lookup(),
+        )
+    }
+
     fn detects_protocol(&self) -> bool {
         self.routing.load().mode == Mode::Rule && self.router.uses_protocol()
     }
@@ -131,11 +141,7 @@ impl Dispatcher {
     ) -> Result<Decision> {
         let source = flow.source;
         let routing = self.routing.load();
-        let lookup = (self.stats.ops().resolve_owner)(
-            routing.mode,
-            routing.process,
-            self.router.owner_lookup(),
-        );
+        let lookup = self.owner_lookup();
         let platform = (lookup != OwnerLookup::None).then(|| self.platform.clone());
         let router = self.router.clone();
         let inbound = flow.inbound.clone();
@@ -180,8 +186,11 @@ impl Dispatcher {
 
         let mut owner = if let Some(os) = platform {
             let need_process = lookup == OwnerLookup::Process;
-            tokio::task::spawn_blocking(move || os.owner(source, original, network, need_process))
-                .await?
+            let port = flow.ingress.port;
+            tokio::task::spawn_blocking(move || {
+                os.owner(source, original, port, network, need_process)
+            })
+            .await?
         } else {
             None
         };
