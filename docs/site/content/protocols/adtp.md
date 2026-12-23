@@ -92,6 +92,10 @@ NAT 规则由 Rust 代码经 `NETLINK_NETFILTER` 直接下发：服务端使用 
 
 `fec.recovery` 决定如何计算冗余．默认的 `analytic` 在发送端有积压时只用重传，其他情况下加入 FEC 冗余．可选值见 [`fec`](#服务端配置)．
 
+默认的自动 FEC 在确认丢包前不发修复包．当 `dial: 0` 且使用 `analytic` 时，如果稀疏流量已出现丢包，发送端会尝试将冗余率提高到 22%，增量受可用带宽限制．如果已有冗余更高则保留原值．出现排队或限速迹象时不再追加．
+
+基础 RTT 超过 360 ms 时，非 `legacy` 的 FEC 控制器会延长默认起速观察期并收紧稳态排队阈值．显式设置的 `fec-max-rounds` 仍然优先．
+
 完整 YAML 参数与双端示例见 [配置概览](/docs/config/overview/) 与 [ADTP 参数说明](/docs/config/overview/#完整配置（全量选项-yaml）)．
 
 ## 配置

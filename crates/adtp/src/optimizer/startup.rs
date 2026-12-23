@@ -499,6 +499,10 @@ impl UtilityOptimizer {
         let mut pacing_rate_bps = pacing_rate_bps;
         if self.phase == OptPhase::ColdStart
             && !self.is_ultra_low_rtt()
+            // On long paths the initial train can include delayed or duplicate
+            // ACKs. Retire this hint once a feedback cycle has elapsed.
+            && (!self.long_feedback_path()
+                || self.rtt_count as f64 * super::OBS_WINDOW_MAX_US < self.d0_us)
             && let Some(limit) = self.initial_train.limit
         {
             let ceiling = match self.overrides.probe_percent(self.startup) {

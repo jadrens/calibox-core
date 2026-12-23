@@ -1357,3 +1357,88 @@ fn drain_test_counts_round_trips_not_observation_windows() {
     let long = learned_after(300.0).unwrap_or(usize::MAX);
     assert!(long >= 10, "300 ms path decided after {long} windows");
 }
+
+#[test]
+fn long_rtt_waits_for_feedback_before_declaring_a_startup_plateau() {
+    for (rtt_ms, expected) in [(40.0, OptPhase::Steady), (600.0, OptPhase::ColdStart)] {
+        let mut opt = UtilityOptimizer::new(0, 1300, 16);
+        for _ in 0..5 {
+            opt.on_observation(window(rtt_ms, 200_000.0, 0, 20));
+        }
+        assert_eq!(opt.phase, expected);
+        for _ in 0..5 {
+            opt.on_observation(window(rtt_ms, 200_000.0, 0, 20));
+        }
+        assert_eq!(opt.phase, OptPhase::Steady);
+    }
+}
+
+#[test]
+fn long_rtt_drains_a_standing_queue_before_a_quarter_round_trip() {
+    let mut opt = UtilityOptimizer::new(0, 1300, 16);
+    for _ in 0..10 {
+        opt.on_observation(window(600.0, 1_250_000.0, 0, 100));
+    }
+    for _ in 0..4 {
+        opt.on_observation(window(670.0, 1_250_000.0, 0, 100));
+    }
+    assert!(opt.sustained_q_rtts > 0);
+}
+
+#[test]
+fn sparse_repair_budget_tracks_loss_and_spare_capacity() {
+    let mut opt = UtilityOptimizer::new(0, 1300, 16);
+    opt.set_recovery(crate::config::RecoveryPolicy::Analytic, 0.25, true);
+    opt.d0_us = 300_000.0;
+    opt.last_app_limited = true;
+    opt.src_pkt_rate = 40.0;
+    opt.src_byte_rate = 50_000.0;
+    opt.p_fast = 0.03;
+    opt.y = 0.11;
+    opt.refresh_plan();
+    assert_eq!(opt.decision().y, 0.22);
+    opt.y = 0.29;
+    opt.refresh_plan();
+    assert_eq!(opt.decision().y, 0.29);
+    opt.y = 0.11;
+    opt.has_bw_sample = true;
+    opt.bw_est_bps = 100_000.0;
+    opt.src_byte_rate = 72_000.0;
+    opt.refresh_plan();
+    let expected = 0.85 * 97_000.0 / 72_000.0 - 1.0;
+    assert!((opt.decision().y - expected).abs() < 1e-9);
+    opt.p_fast = 0.0;
+    opt.y = 0.0;
+    opt.refresh_plan();
+    assert_eq!(opt.decision().y, 0.0);
+}
+
+#[test]
+fn sparse_repair_budget_respects_congestion_and_traffic_class() {
+    let check = |change: fn(&mut UtilityOptimizer)| {
+        let mut opt = UtilityOptimizer::new(0, 1300, 16);
+        opt.set_recovery(crate::config::RecoveryPolicy::Analytic, 0.25, true);
+        opt.d0_us = 40_000.0;
+        opt.last_app_limited = true;
+        opt.src_pkt_rate = 150.0;
+        opt.src_byte_rate = 180_000.0;
+        opt.p_fast = 0.03;
+        opt.y = 0.11;
+        opt.refresh_plan();
+        assert_eq!(opt.decision().y, 0.22);
+        change(&mut opt);
+        opt.refresh_plan();
+        assert_eq!(opt.decision().y, 0.11);
+    };
+    check(|opt| opt.last_unqueued = false);
+    check(|opt| opt.last_app_limited = false);
+    check(|opt| opt.app_limited_ema = 0.2);
+    check(|opt| opt.policer_cooldown = 1);
+    check(|opt| opt.w_max_ratio = Some(1.0));
+    check(|opt| opt.dial = 50);
+    check(|opt| opt.src_byte_rate = 10_000.0);
+    check(|opt| {
+        opt.src_pkt_rate = 500.0;
+        opt.src_byte_rate = 600_000.0;
+    });
+}
