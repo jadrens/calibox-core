@@ -1,5 +1,6 @@
 ---
 title: Mixed inbound
+sidebar_label: Mixed
 sidebar_position: 14.04
 description: SOCKS5 and HTTP on the same port.
 tag: inbounds
@@ -26,9 +27,9 @@ The name of the inbound. Required. It must be unique. It is referenced by `IN-NA
 
 Required. Must be `mixed`.
 
-**`listen`**: `string`
+**`listen`**: `string or list of strings`
 
-The address to listen on, written as `IP:port`. Required. Ports `< 1024` require `CAP_NET_BIND_SERVICE`.
+The address to listen on, written as `IP:port`. Required. [Several ports](/docs/config/inbounds/#several-ports) are possible. Ports `< 1024` require `CAP_NET_BIND_SERVICE`.
 
 **`interface-name`**: `string`
 

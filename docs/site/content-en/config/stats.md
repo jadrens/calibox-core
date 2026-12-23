@@ -29,4 +29,4 @@ Whether to count traffic per active connection, inbound, outbound and domain. Th
 
 **`apps`**: `boolean`
 
-Whether to count traffic per application, UID and process. The default is the value of `api.enable`.
+Whether to count traffic per application, UID and process. The default is the value of `api.enable`. Only connections whose process or UID is looked up are assigned to an app, see [`perf.route`](/docs/config/perf/#perf-route).

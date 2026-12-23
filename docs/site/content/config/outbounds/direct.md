@@ -1,5 +1,6 @@
 ---
 title: Direct 出站
+sidebar_label: Direct
 sidebar_position: 15.01
 description: 直连，以及 Happy Eyeballs 参数．
 tag: outbounds

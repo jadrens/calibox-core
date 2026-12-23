@@ -179,6 +179,26 @@ impl UtilityOptimizer {
                 } else {
                     self.y
                 };
+                // A short train may end before it earns the next whole repair.
+                // Only raise an active loss response on a lightly loaded path.
+                // Exclude tiny interactive packets and sustained transfers.
+                let packets_per_rtt = self.src_pkt_rate * self.d0_us / 1_000_000.0;
+                let y = if self.dial == 0
+                    && self.last_app_limited
+                    && self.last_unqueued
+                    && self.app_limited_ema >= 0.5
+                    && self.policer_cooldown == 0
+                    && self.w_max_ratio.is_none()
+                    && p_now >= 0.005
+                    && y > 0.0
+                    && packets_per_rtt > 0.0
+                    && packets_per_rtt <= f64::from(self.window_k)
+                    && self.src_byte_rate >= self.src_pkt_rate * self.mss as f64 * 0.5
+                {
+                    y.max(0.22_f64.min(headroom))
+                } else {
+                    y
+                };
                 RecoveryPlan {
                     y,
                     ..RecoveryPlan::ARQ_ONLY

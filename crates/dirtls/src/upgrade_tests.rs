@@ -259,6 +259,7 @@ async fn flows_with(
                 source: "127.0.0.1:9".parse()?,
                 host: "origin.example".into(),
                 port: 443,
+                ingress: Default::default(),
             })
             .await?;
         app.write_all(&hello).await?;
@@ -527,6 +528,7 @@ async fn direct_reality_roundtrip(opts: SampleOptions) -> Result<()> {
             source: "127.0.0.1:9".parse()?,
             host: "origin.example".into(),
             port: 80,
+            ingress: Default::default(),
         })
         .await?;
     app.write_all(b"ping").await?;
@@ -562,6 +564,7 @@ async fn reject_unlisted_splice_roundtrip(opts: SampleOptions) -> Result<()> {
             source: "127.0.0.1:9".parse()?,
             host: "origin.example".into(),
             port: 443,
+            ingress: Default::default(),
         })
         .await?;
     app.write_all(&client_hello()?).await?;
@@ -883,6 +886,7 @@ mod client_splice_tests {
                 source: peer,
                 host: "origin.example".into(),
                 port: 443,
+                ingress: Default::default(),
             };
             let rest = outbound_c
                 .relay_direct_tcp(client_sock, flow, &[], TcpReply::default(), Some(&*meter_c))
@@ -973,6 +977,7 @@ mod client_splice_tests {
                 source: peer,
                 host: "origin.example".into(),
                 port: 443,
+                ingress: Default::default(),
             };
             const OK: [u8; 10] = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
             outbound
@@ -1051,6 +1056,7 @@ mod client_splice_tests {
                 source: peer,
                 host: "bad-mac.example".into(),
                 port: 443,
+                ingress: Default::default(),
             };
             outbound_c
                 .relay_direct_tcp(client_sock, flow, &[], TcpReply::default(), None)
@@ -1139,6 +1145,7 @@ mod client_splice_tests {
                 source: peer,
                 host: "origin.example".into(),
                 port: 443,
+                ingress: Default::default(),
             };
             let rest = outbound
                 .relay_direct_tcp(
@@ -1238,6 +1245,7 @@ mod client_splice_tests {
                 source: peer,
                 host: "origin.example".into(),
                 port: 443,
+                ingress: Default::default(),
             };
             let rest = outbound
                 .relay_direct_tcp(
@@ -1319,6 +1327,7 @@ mod client_splice_tests {
                 source: "127.0.0.1:12345".parse().unwrap(),
                 host: host.into(),
                 port: 443,
+                ingress: Default::default(),
             };
             let mut stream = outbound.connect(flow).await?;
             stream.write_all(&hello).await?;
@@ -1403,6 +1412,7 @@ mod client_splice_tests {
                     source: peer,
                     host: host_owned,
                     port: 443,
+                    ingress: Default::default(),
                 };
                 let _ = outbound_c
                     .relay_direct_tcp(client_sock, flow, &[], TcpReply::default(), None)

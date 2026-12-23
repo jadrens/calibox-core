@@ -422,6 +422,7 @@ mod tests {
             source: "127.0.0.1:32000".parse().unwrap(),
             host: "localhost".into(),
             port: 53,
+            ingress: Default::default(),
         };
         let mut sessions = Sessions::new(1);
         sessions.send(1, &handler, flow.clone(), vec![1]);
@@ -444,6 +445,7 @@ mod tests {
             source: "127.0.0.1:32000".parse().unwrap(),
             host: "localhost".into(),
             port: 53,
+            ingress: Default::default(),
         };
         let mut sessions = Sessions::new(2);
         sessions.send(1, &handler, flow.clone(), vec![10]);
@@ -475,6 +477,7 @@ mod tests {
             source: "127.0.0.1:32001".parse().unwrap(),
             host: "localhost".into(),
             port: 53,
+            ingress: Default::default(),
         };
         let custom_idle = Duration::from_secs(12);
         let mut sessions = Sessions::with_tuning(4, custom_idle, 128);

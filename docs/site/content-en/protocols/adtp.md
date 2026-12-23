@@ -73,6 +73,10 @@ See [Configuration](#configuration) for all keys and bounds.
 
 `fec.recovery` selects how redundancy is decided. The default, `analytic`, relies on retransmission while the sender is backlogged and adds FEC otherwise. See [`fec`](#server-configuration) for the available values.
 
+Automatic FEC starts without repairs. With `analytic` and `dial: 0`, the sender targets at least 22% redundancy for sparse bursts after loss, subject to spare bandwidth. It keeps higher estimates and skips the increase when it detects queuing or policing.
+
+Above a base RTT of 360 ms, non-legacy FEC controllers allow more time for feedback during startup and lower the steady-state queue threshold. An explicit `fec-max-rounds` still takes precedence.
+
 See [Overview](/docs/config/overview/) for the full YAML configuration.
 
 ## Configuration

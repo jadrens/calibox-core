@@ -1,5 +1,6 @@
 ---
 title: VLESS 入站
+sidebar_label: VLESS
 sidebar_position: 14.08
 description: VLESS 监听端，以及 DirTLS、REALITY 等传输．
 tag: inbounds
@@ -93,9 +94,9 @@ VLESS 入站，支持 DirTLS、标准 REALITY、TLS、WS、WSS、XHTTP、裸 TCP
 
 必填，填写 `vless`．
 
-**`listen`**: `string`
+**`listen`**: `字符串或字符串列表`
 
-监听地址，格式为 `IP:port`．必填．端口 `< 1024` 时需要 `CAP_NET_BIND_SERVICE`．
+监听地址，格式为 `IP:port`．必填．可以写[多个端口](/docs/config/inbounds/#duo-ge-duan-kou)．端口 `< 1024` 时需要 `CAP_NET_BIND_SERVICE`．
 
 **`interface-name`**: `string`
 

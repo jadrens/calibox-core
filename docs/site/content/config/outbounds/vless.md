@@ -1,5 +1,6 @@
 ---
 title: VLESS 出站
+sidebar_label: VLESS
 sidebar_position: 15.08
 description: VLESS 客户端，以及 DirTLS、REALITY 等传输．
 tag: outbounds
@@ -109,7 +110,7 @@ VLESS 出站．协议细节见 [VLESS / DirTLS](/docs/protocols/dirtls/)．
 
 前置出站名或 `dialer` 组名．可选，省略时由本机直接拨号．不能填写 `null`．
 
-使用 `adtp-*` 传输时不能设置该字段．详见 [groups / 组](/docs/config/group/#dialer-proxy-与-allowed-dialer-group)．
+使用 `adtp-*` 传输时不能设置该字段．详见 [groups / 组](/docs/config/group/#dialer-proxy-yu-allowed-dialer-group)．
 
 **`allowed-dialer-group`**: `字符串列表`
 

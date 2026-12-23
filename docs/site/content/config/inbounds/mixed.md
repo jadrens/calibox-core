@@ -1,5 +1,6 @@
 ---
 title: Mixed 入站
+sidebar_label: Mixed
 sidebar_position: 14.04
 description: 在同一端口接受 SOCKS5 和 HTTP．
 tag: inbounds
@@ -26,9 +27,9 @@ inbounds:
 
 必填，填写 `mixed`．
 
-**`listen`**: `string`
+**`listen`**: `字符串或字符串列表`
 
-监听地址，格式为 `IP:port`．必填．端口 `< 1024` 时需要 `CAP_NET_BIND_SERVICE`．
+监听地址，格式为 `IP:port`．必填．可以写[多个端口](/docs/config/inbounds/#duo-ge-duan-kou)．端口 `< 1024` 时需要 `CAP_NET_BIND_SERVICE`．
 
 **`interface-name`**: `string`
 

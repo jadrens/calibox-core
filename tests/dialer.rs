@@ -121,6 +121,7 @@ fn flow(port: u16) -> Flow {
         source: ([127, 0, 0, 1], 1234).into(),
         host: "target.invalid".into(),
         port,
+        ingress: Default::default(),
     }
 }
 async fn tcp(stream: &mut Stream) -> Result<()> {

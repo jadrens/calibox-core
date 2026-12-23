@@ -1,5 +1,6 @@
 ---
 title: HTTPS 入站
+sidebar_label: HTTPS
 sidebar_position: 14.02
 description: 经 TLS 加密的 HTTP 代理监听端．
 tag: inbounds
@@ -29,9 +30,9 @@ inbounds:
 
 必填，填写 `https`．
 
-**`listen`**: `string`
+**`listen`**: `字符串或字符串列表`
 
-监听地址，格式为 `IP:port`．必填．端口 `< 1024` 时需要 `CAP_NET_BIND_SERVICE`．
+监听地址，格式为 `IP:port`．必填．可以写[多个端口](/docs/config/inbounds/#duo-ge-duan-kou)．端口 `< 1024` 时需要 `CAP_NET_BIND_SERVICE`．
 
 **`interface-name`**: `string`
 

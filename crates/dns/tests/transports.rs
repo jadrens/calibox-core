@@ -1,12 +1,16 @@
 use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use anyhow::{Result, ensure};
 use bytes::Bytes;
-use calibox_dns::{Config, Resolver};
+use calibox_dns::{Config, QueryNode, QueryRoute, Resolver};
+use calibox_transport::{Flow, Handler, Stream, udp::Association};
 use hickory_proto::{
     op::{Message, MessageType, OpCode, Query, ResponseCode},
     rr::{
@@ -118,16 +122,110 @@ fn make_wire_query(name: &str, kind: RecordType, id: u16) -> Result<Vec<u8>> {
 
 fn resolver_with(
     ns: Vec<String>,
-    core_ns: Vec<String>,
+    base_ns: Vec<String>,
     ipv6: bool,
 ) -> Result<Resolver> {
     let cfg: Config = serde_json::from_value(json!({
         "enable-ipv6": ipv6,
         "fake-ip-filter": ["+.example.test"],
         "ns": ns,
-        "core-ns": core_ns,
+        "base-ns": base_ns,
     }))?;
     Resolver::new(cfg, "")
+}
+
+/// An outbound that reaches every host at 127.0.0.1.
+struct Outbound {
+    udp: bool,
+    targets: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl Handler for Outbound {
+    async fn connect(&self, flow: Flow) -> Result<Stream> {
+        self.targets.lock().unwrap().push(format!("tcp {}", flow.host));
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", flow.port)).await?;
+        Ok(Box::new(stream))
+    }
+
+    async fn associate(&self, flow: Flow) -> Result<Option<Association>> {
+        if !self.udp {
+            return Ok(None);
+        }
+        self.targets.lock().unwrap().push(format!("udp {}", flow.host));
+        let socket = UdpSocket::bind("127.0.0.1:0").await?;
+        socket.connect(("127.0.0.1", flow.port)).await?;
+        Ok(Some(Box::new(calibox_transport::udp::Connected(socket))))
+    }
+}
+
+/// Queries `ns` through an outbound and returns how the outbound was used. The host of `ns`
+/// must be `dns.invalid`, which only the outbound can reach.
+async fn through_outbound(ns: String, udp: bool) -> Result<Vec<String>> {
+    let resolver = resolver_with(vec![ns], vec!["127.0.0.1:9".into()], false)?;
+    let outbound = Arc::new(Outbound {
+        udp,
+        targets: Default::default(),
+    });
+    let handler = outbound.clone();
+    resolver.set_route(Box::new(move |_, _| {
+        Ok(QueryRoute::Node(QueryNode {
+            name: "exit".into(),
+            handler: handler.clone(),
+            remote_dns: true,
+        }))
+    }));
+    for (id, name) in [(1, "one.example.test."), (2, "two.example.test.")] {
+        let raw = resolver
+            .exchange(make_wire_query(name, RecordType::A, id)?)
+            .await?;
+        let answer = Message::from_vec(&raw)?;
+        assert_eq!(answer.id(), id);
+        assert_eq!(answer.answers()[0].data().unwrap().to_string(), "203.0.113.10");
+    }
+    let addrs = resolver.direct_addresses("three.example.test", 80).await?;
+    assert_eq!(addrs, ["203.0.113.10:80".parse()?]);
+    let targets = outbound.targets.lock().unwrap().clone();
+    Ok(targets)
+}
+
+#[tokio::test]
+async fn a_closed_udp_port_fails_at_once() -> Result<()> {
+    let closed = UdpSocket::bind("127.0.0.1:0").await?.local_addr()?;
+    let resolver = resolver_with(vec![closed.to_string()], vec![], false)?;
+    let started = std::time::Instant::now();
+    assert!(resolver.direct_addresses("app.example.test", 80).await.is_err());
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn udp_through_an_outbound_uses_tcp_if_udp_is_unavailable() -> Result<()> {
+    let (tcp, udp) = bind_dns_pair().await?;
+    let port = udp.local_addr()?.port();
+    let udp_server = tokio::spawn(async move {
+        while let Ok((req, peer)) = receive_query(&udp).await {
+            let wire = build_mock_response(&req, false, false).to_vec().unwrap();
+            let _ = udp.send_to(&wire, peer).await;
+        }
+    });
+    let tcp_server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = tcp.accept().await {
+            let len = stream.read_u16().await.unwrap();
+            let mut buf = vec![0; len.into()];
+            stream.read_exact(&mut buf).await.unwrap();
+            let req = Message::from_vec(&buf).unwrap();
+            let wire = build_mock_response(&req, false, false).to_vec().unwrap();
+            stream.write_u16(wire.len() as u16).await.unwrap();
+            stream.write_all(&wire).await.unwrap();
+        }
+    });
+    let ns = format!("udp://dns.invalid:{port}");
+    assert_eq!(through_outbound(ns.clone(), true).await?, ["udp dns.invalid"; 3]);
+    assert_eq!(through_outbound(ns, false).await?, ["tcp dns.invalid"; 3]);
+    udp_server.abort();
+    tcp_server.abort();
+    Ok(())
 }
 
 async fn receive_query(socket: &UdpSocket) -> Result<(Message, SocketAddr)> {
@@ -248,6 +346,74 @@ async fn direct_observes_zero_ttl_and_flush_during_bootstrap() -> Result<()> {
     Ok(())
 }
 
+/// Answers every query with `ip` and counts them.
+async fn counting_server(ip: &str) -> Result<(SocketAddr, Arc<std::sync::atomic::AtomicUsize>)> {
+    let socket = UdpSocket::bind("127.0.0.1:0").await?;
+    let addr = socket.local_addr()?;
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (seen, ip) = (count.clone(), ip.parse()?);
+    tokio::spawn(async move {
+        let mut buf = [0; 4096];
+        while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
+            let req = Message::from_vec(&buf[..n]).unwrap();
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut resp = Message::new();
+            let query = req.queries()[0].clone();
+            resp.set_id(req.id())
+                .set_message_type(MessageType::Response)
+                .add_answer(Record::from_rdata(query.name().clone(), 60, RData::A(A(ip))))
+                .add_query(query);
+            socket.send_to(&resp.to_vec().unwrap(), peer).await.unwrap();
+        }
+    });
+    Ok((addr, count))
+}
+
+#[tokio::test]
+async fn other_nameservers_default_to_ns() -> Result<()> {
+    let count = |c: &std::sync::atomic::AtomicUsize| c.load(std::sync::atomic::Ordering::SeqCst);
+    // `ns` resolves everything to loopback, so it also yields the address of `named`.
+    let (ns, ns_hits) = counting_server("127.0.0.1").await?;
+    let (named, named_hits) = counting_server("203.0.113.7").await?;
+    let named_ns = format!("udp://dns.example.test:{}", named.port());
+    let resolver = |value: serde_json::Value| -> Result<Resolver> {
+        Resolver::new(serde_json::from_value(value)?, "")
+    };
+
+    // base-ns: the hostname in proxy-ns is looked up with ns.
+    let r = resolver(json!({"enable-ipv6": false, "ns": [ns.to_string()], "proxy-ns": [named_ns]}))?;
+    let addrs = r.proxy_server_addresses("node.example.test", 443).await?;
+    assert_eq!(addrs, ["203.0.113.7:443".parse::<SocketAddr>()?]);
+    assert_eq!((count(&ns_hits), count(&named_hits)), (1, 1));
+    // update-ns
+    let addrs = r.update_addresses("update.example.test", 443).await?;
+    assert_eq!(addrs, ["127.0.0.1:443".parse::<SocketAddr>()?]);
+    assert_eq!((count(&ns_hits), count(&named_hits)), (2, 1));
+
+    // proxy-ns
+    let r = resolver(json!({"enable-ipv6": false, "ns": [ns.to_string()]}))?;
+    let addrs = r.proxy_server_addresses("node.example.test", 443).await?;
+    assert_eq!(addrs, ["127.0.0.1:443".parse::<SocketAddr>()?]);
+    assert_eq!(count(&ns_hits), 3);
+
+    // An explicit base-ns resolves hostnames of upstreams only; it does not replace an empty ns.
+    let r = resolver(json!({"enable-ipv6": false, "base-ns": [ns.to_string()]}))?;
+    r.proxy_server_addresses("localhost", 443).await?;
+    r.update_addresses("localhost", 443).await?;
+    assert_eq!(count(&ns_hits), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_uses_the_system_resolver() -> Result<()> {
+    for name in ["local", "LOCAL", "system"] {
+        let r = resolver_with(vec![name.into()], vec![], false)?;
+        let addrs = r.direct_addresses("localhost", 80).await?;
+        assert_eq!(addrs, ["127.0.0.1:80".parse::<SocketAddr>()?]);
+    }
+    Ok(())
+}
+
 #[test]
 fn config_validation_rejects_invalid_upstreams() -> Result<()> {
     for bad in [
@@ -269,7 +435,7 @@ fn config_validation_rejects_invalid_upstreams() -> Result<()> {
             "expected failure for ns {bad:?}"
         );
     }
-    // core-ns rejects domain names to prevent bootstrap recursion.
+    // base-ns rejects domain names to prevent bootstrap recursion.
     for bad_bootstrap in [
         "udp://dns.example.test:53",
         "tls://dns.example.test:853",
@@ -278,11 +444,12 @@ fn config_validation_rejects_invalid_upstreams() -> Result<()> {
     ] {
         assert!(
             resolver_with(vec![], vec![bad_bootstrap.into()], true).is_err(),
-            "expected failure for core-ns {bad_bootstrap:?}"
+            "expected failure for base-ns {bad_bootstrap:?}"
         );
     }
     // Valid formats parse cleanly.
     let ok_list = vec![
+        "local".into(),
         "system".into(),
         "1.1.1.1".into(),
         "1.1.1.1:5353".into(),
@@ -296,6 +463,7 @@ fn config_validation_rejects_invalid_upstreams() -> Result<()> {
         "quic://dns.adguard-dns.com:853".into(),
     ];
     let ok_bootstrap = vec![
+        "local".into(),
         "system".into(),
         "223.5.5.5".into(),
         "tcp://1.1.1.1:53".into(),
@@ -422,6 +590,9 @@ async fn dns_over_tcp_roundtrip() -> Result<()> {
     assert_eq!(resp.response_code(), ResponseCode::NoError);
     assert!(resp.answers().is_empty());
 
+    let used = through_outbound(format!("tcp://dns.invalid:{}", addr.port()), false).await?;
+    assert!(!used.is_empty() && used.iter().all(|t| t == "tcp dns.invalid"));
+
     srv.abort();
     Ok(())
 }
@@ -502,6 +673,17 @@ async fn dot_roundtrip_with_ca_and_skip_verify() -> Result<()> {
             .await
             .is_err()
     );
+
+    let used = through_outbound(
+        format!(
+            "tls://dns.invalid:{}?sni=dns.example.test&ca={}",
+            addr.port(),
+            ca_path.display()
+        ),
+        false,
+    )
+    .await?;
+    assert!(!used.is_empty() && used.iter().all(|t| t == "tcp dns.invalid"));
 
     srv.abort();
     let _ = std::fs::remove_file(&ca_path);
@@ -593,6 +775,18 @@ async fn doh_https_and_http_roundtrip() -> Result<()> {
     let addrs = doh_http.direct_addresses("app.example.test", 80).await?;
     ensure!(addrs.contains(&"203.0.113.10:80".parse()?));
 
+    // The outbound connection is reused for all three queries.
+    let used = through_outbound(
+        format!(
+            "https://dns.invalid:{}/custom-dns?sni=doh.example.test&ca={}",
+            https_addr.port(),
+            ca_path.display()
+        ),
+        false,
+    )
+    .await?;
+    assert_eq!(used, ["tcp dns.invalid"]);
+
     https_srv.abort();
     http_srv.abort();
     let _ = std::fs::remove_file(&ca_path);
@@ -652,6 +846,18 @@ async fn doq_roundtrip() -> Result<()> {
         resp.answers()[0].data().unwrap().to_string(),
         "203.0.113.10"
     );
+
+    // The outbound connection is reused for all three queries.
+    let used = through_outbound(
+        format!(
+            "quic://dns.invalid:{}?sni=doq.example.test&ca={}",
+            addr.port(),
+            ca_path.display()
+        ),
+        true,
+    )
+    .await?;
+    assert_eq!(used, ["udp dns.invalid"]);
 
     srv.abort();
     let _ = std::fs::remove_file(&ca_path);
@@ -878,4 +1084,254 @@ async fn update_addresses_uses_update_ns_independently() -> Result<()> {
     proxy_srv.abort();
     update_srv.abort();
     Ok(())
+}
+
+/// A UDP server that waits, then answers every query with these records.
+async fn answering(delay_ms: u64, records: Vec<RData>) -> Result<(String, Arc<AtomicUsize>)> {
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+    let addr = socket.local_addr()?.to_string();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = hits.clone();
+    tokio::spawn(async move {
+        let mut buf = [0; 4096];
+        while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
+            seen.fetch_add(1, Ordering::SeqCst);
+            let req = Message::from_vec(&buf[..n]).unwrap();
+            let query = req.queries()[0].clone();
+            let mut resp = Message::new();
+            resp.set_id(req.id()).set_message_type(MessageType::Response);
+            for data in &records {
+                resp.add_answer(Record::from_rdata(query.name().clone(), 60, data.clone()));
+            }
+            resp.add_query(query);
+            let (socket, wire) = (socket.clone(), resp.to_vec().unwrap());
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                let _ = socket.send_to(&wire, peer).await;
+            });
+        }
+    });
+    Ok((addr, hits))
+}
+
+fn a(ip: &str) -> RData {
+    RData::A(A(ip.parse().unwrap()))
+}
+
+/// A server that answers every query with `REFUSED`.
+async fn refusing() -> Result<String> {
+    let socket = UdpSocket::bind("127.0.0.1:0").await?;
+    let server = format!("udp://{}", socket.local_addr()?);
+    tokio::spawn(async move {
+        let mut buf = [0; 4096];
+        while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
+            // The header flags: a response, with code 5.
+            buf[2] |= 0x80;
+            buf[3] = 5;
+            let _ = socket.send_to(&buf[..n], peer).await;
+        }
+    });
+    Ok(server)
+}
+
+/// Stands in for the route rules of the engine: `<name>,<start of the address>`.
+fn stub_filter(
+    _: calibox_dns::RuleScope,
+    rules: &[String],
+) -> Result<calibox_dns::RuleMatcher> {
+    let rules = rules.to_vec();
+    Ok(Arc::new(move |host, ip| {
+        rules.iter().position(|rule| {
+            rule.split_once(',')
+                .is_some_and(|(name, start)| {
+                    name == host && ip.is_some_and(|ip| ip.to_string().starts_with(start))
+                })
+        })
+    }))
+}
+
+async fn lookup(config: serde_json::Value) -> Result<String> {
+    let mut config = config;
+    config["enable-ipv6"] = json!(false);
+    let resolver = Resolver::new_with_perf(
+        serde_json::from_value(config)?,
+        "",
+        None,
+        calibox_dns::DnsPerf::default(),
+        &stub_filter,
+    )?;
+    let addrs = resolver.direct_addresses("app.example.test", 443).await?;
+    Ok(addrs.iter().map(|a| a.ip().to_string()).collect::<Vec<_>>().join(","))
+}
+
+#[tokio::test]
+async fn fallback_asks_in_order_and_race_asks_all() -> Result<()> {
+    let count = |hits: &AtomicUsize| hits.swap(0, Ordering::SeqCst);
+    let (first, first_hits) = answering(50, vec![a("192.0.2.1")]).await?;
+    let (second, second_hits) = answering(0, vec![a("192.0.2.2")]).await?;
+    let ns = json!([first, second]);
+
+    assert_eq!(lookup(json!({ "ns": ns })).await?, "192.0.2.2");
+    assert_eq!((count(&first_hits), count(&second_hits)), (1, 1));
+
+    let config = json!({ "ns": ns, "ns-concurrency-policy": "fallback" });
+    assert_eq!(lookup(config).await?, "192.0.2.1");
+    assert_eq!((count(&first_hits), count(&second_hits)), (1, 0));
+
+    // The first server is slower than the timeout.
+    let (slow, _) = answering(3000, vec![a("192.0.2.3")]).await?;
+    let started = std::time::Instant::now();
+    let config = json!({ "ns": [slow, second], "ns-concurrency-policy": "fallback",
+        "ns-fallback-timeout": 200 });
+    assert_eq!(lookup(config).await?, "192.0.2.2");
+    let elapsed = started.elapsed().as_millis();
+    assert!((200..1500).contains(&elapsed), "{elapsed}");
+
+    // The timeout does not cut off the only or the last server.
+    let (late, _) = answering(400, vec![a("192.0.2.4")]).await?;
+    let config = json!({ "ns": [late], "ns-concurrency-policy": "fallback",
+        "ns-fallback-timeout": 100 });
+    assert_eq!(lookup(config).await?, "192.0.2.4");
+    Ok(())
+}
+
+#[tokio::test]
+async fn fallback_reaches_the_last_server_for_clients() -> Result<()> {
+    let (dead, _) = answering(60_000, vec![]).await?;
+    let (good, _) = answering(0, vec![a("192.0.2.1")]).await?;
+    let resolver = Resolver::new(
+        serde_json::from_value(json!({ "enable": false, "enable-ipv6": false,
+            "ns": [dead, dead, dead, good], "ns-concurrency-policy": "fallback",
+            "ns-fallback-timeout": 4000 }))?,
+        "",
+    )?;
+    let raw = resolver.exchange(make_wire_query("app.example.test.", RecordType::A, 7)?).await?;
+    assert_eq!(Message::from_vec(&raw)?.response_code(), ResponseCode::NoError);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_dead_base_server_does_not_use_up_the_fallback_timeout() -> Result<()> {
+    let (dead, _) = answering(60_000, vec![]).await?;
+    let (base, _) = answering(0, vec![a("127.0.0.1")]).await?;
+    let (first, _) = answering(0, vec![a("192.0.2.1")]).await?;
+    let (second, _) = answering(0, vec![a("192.0.2.2")]).await?;
+    let port = first.rsplit(':').next().unwrap();
+    let config = json!({ "ns": [format!("udp://dns.example.test:{port}"), second],
+        "base-ns": [dead, base], "ns-concurrency-policy": "fallback", "ns-fallback-timeout": 200 });
+    assert_eq!(lookup(config).await?, "192.0.2.1");
+    Ok(())
+}
+
+#[tokio::test]
+async fn dns_filter_rejects_answers() -> Result<()> {
+    let filter = "app.example.test.,203.";
+    for bad in [vec![a("203.0.113.7")], vec![a("192.0.2.9"), a("203.0.113.7")]] {
+        let (bad, _) = answering(0, bad).await?;
+        let (good, _) = answering(100, vec![a("192.0.2.1")]).await?;
+        for policy in ["race", "fallback"] {
+            let config = json!({ "ns": [bad, good], "ns-concurrency-policy": policy,
+                "dns-filter": [filter] });
+            assert_eq!(lookup(config).await?, "192.0.2.1", "{policy}");
+        }
+        assert!(lookup(json!({ "ns": [bad], "dns-filter": [filter] })).await.is_err());
+        let other = "other.example.test.,203.";
+        assert!(lookup(json!({ "ns": [bad], "dns-filter": [other] })).await.is_ok());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dns_filter_covers_the_system_resolver() -> Result<()> {
+    for ns in [json!([]), json!(["local"])] {
+        let r = Resolver::new_with_perf(
+            serde_json::from_value(json!({ "enable": false, "enable-ipv6": false, "ns": ns,
+                "dns-filter": ["localhost,127.", "localhost.,127.,refused"] }))?,
+            "",
+            None,
+            calibox_dns::DnsPerf::default(),
+            &stub_filter,
+        )?;
+        assert!(r.direct_addresses("localhost", 80).await.is_err());
+        let raw = r.exchange(make_wire_query("localhost.", RecordType::A, 7)?).await?;
+        let resp = Message::from_vec(&raw)?;
+        assert_eq!(resp.response_code(), ResponseCode::Refused);
+        assert!(resp.answers().is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dns_filter_sets_the_response_code_if_no_answer_is_valid() -> Result<()> {
+    let (a203, hits) = answering(100, vec![a("203.0.113.7")]).await?;
+    let (a198, _) = answering(0, vec![a("198.51.100.7")]).await?;
+    let (both, _) = answering(0, vec![a("203.0.113.7"), a("198.51.100.7")]).await?;
+    let (good, _) = answering(50, vec![a("192.0.2.1")]).await?;
+    let dead = "tcp://127.0.0.1:1".to_owned();
+    let refused = refusing().await?;
+    let code = async |ns: &[&String], policy: &str, rules: &[&str]| -> Result<ResponseCode> {
+        let resolver = Resolver::new_with_perf(
+            serde_json::from_value(json!({ "enable": false, "enable-ipv6": false, "ns": ns,
+                "ns-concurrency-policy": policy, "dns-filter": rules }))?,
+            "",
+            None,
+            calibox_dns::DnsPerf::default(),
+            &stub_filter,
+        )?;
+        // Two clients share one lookup, and both get the code.
+        let ask = async |id| -> Result<ResponseCode> {
+            let raw = resolver
+                .exchange(make_wire_query("app.example.test.", RecordType::A, id)?)
+                .await?;
+            let resp = Message::from_vec(&raw)?;
+            assert_eq!((resp.id(), resp.queries().len()), (id, 1));
+            Ok(resp.response_code())
+        };
+        let (first, second) = tokio::join!(ask(1), ask(2));
+        let first = first?;
+        assert_eq!(first, second?);
+        Ok(first)
+    };
+    for (suffix, expected) in [
+        ("", ResponseCode::NXDomain),
+        (",NXDOMAIN", ResponseCode::NXDomain),
+        (",REFUSED", ResponseCode::Refused),
+        (",NOTIMP", ResponseCode::NotImp),
+        (",SERVFAIL", ResponseCode::ServFail),
+        (", formerr", ResponseCode::FormErr),
+    ] {
+        let rule = format!("app.example.test.,203.{suffix}");
+        hits.store(0, Ordering::SeqCst);
+        assert_eq!(code(&[&a203], "race", &[&rule]).await?, expected, "{suffix}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+    let rules = ["app.example.test.,198.,REFUSED", "app.example.test.,203.,NOTIMP"];
+    for policy in ["race", "fallback"] {
+        // The first matching rule of the list counts, whichever server answers first.
+        assert_eq!(code(&[&a203, &a198], policy, &rules).await?, ResponseCode::Refused);
+        assert_eq!(code(&[&a198, &a203], policy, &rules).await?, ResponseCode::Refused);
+        assert_eq!(code(&[&both], policy, &rules).await?, ResponseCode::Refused);
+        assert_eq!(code(&[&a203, &good], policy, &rules).await?, ResponseCode::NoError);
+        // A server that failed might have had a valid answer.
+        assert_eq!(code(&[&a203, &dead], policy, &rules).await?, ResponseCode::ServFail);
+        assert_eq!(code(&[&dead, &a203], policy, &rules).await?, ResponseCode::ServFail);
+        assert_eq!(code(&[&a203, &refused], policy, &rules).await?, ResponseCode::ServFail);
+        assert_eq!(code(&[&refused, &a203], policy, &rules).await?, ResponseCode::ServFail);
+        assert_eq!(code(&[&refused], policy, &rules).await?, ResponseCode::Refused);
+    }
+    Ok(())
+}
+
+#[test]
+fn policy_is_validated() {
+    for bad in [
+        json!({ "ns-concurrency-policy": "parallel" }),
+        json!({ "ns-fallback-timeout": 0 }),
+        json!({ "ns-fallback-timeout": 5001 }),
+    ] {
+        let built = serde_json::from_value(bad.clone())
+            .map_err(anyhow::Error::from)
+            .and_then(|config| Resolver::new(config, "").map(|_| ()));
+        assert!(built.is_err(), "{bad}");
+    }
 }

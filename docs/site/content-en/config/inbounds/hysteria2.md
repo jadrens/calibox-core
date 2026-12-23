@@ -1,5 +1,6 @@
 ---
 title: Hysteria 2 inbound
+sidebar_label: Hysteria 2
 sidebar_position: 14.07
 description: Hysteria 2 listener, with its TLS, obfuscation and QUIC settings.
 tag: inbounds
@@ -59,9 +60,9 @@ The name of the inbound. Required. It must be unique. It is referenced by `IN-NA
 
 Required. Must be `hy2`.
 
-**`listen`**: `string`
+**`listen`**: `string or list of strings`
 
-The address to listen on, written as `IP:port`. Required. Ports `< 1024` require `CAP_NET_BIND_SERVICE`.
+The address to listen on, written as `IP:port`. Required. [Several ports](/docs/config/inbounds/#several-ports) are possible. Ports `< 1024` require `CAP_NET_BIND_SERVICE`.
 
 **`interface-name`**: `string`
 

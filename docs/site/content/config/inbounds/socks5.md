@@ -1,5 +1,6 @@
 ---
 title: SOCKS5 入站
+sidebar_label: SOCKS5
 sidebar_position: 14.03
 description: SOCKS5 代理监听端．
 tag: inbounds
@@ -26,9 +27,9 @@ SOCKS5 代理，支持 TCP `CONNECT` 与 `UDP ASSOCIATE`．握手超时为 `30s`
 
 必填，填写 `socks5`．
 
-**`listen`**: `string`
+**`listen`**: `字符串或字符串列表`
 
-监听地址，格式为 `IP:port`．必填．端口 `< 1024` 时需要 `CAP_NET_BIND_SERVICE`．
+监听地址，格式为 `IP:port`．必填．可以写[多个端口](/docs/config/inbounds/#duo-ge-duan-kou)．端口 `< 1024` 时需要 `CAP_NET_BIND_SERVICE`．
 
 **`interface-name`**: `string`
 

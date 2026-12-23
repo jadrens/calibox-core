@@ -1,5 +1,6 @@
 ---
 title: Shadowsocks 出站
+sidebar_label: Shadowsocks
 sidebar_position: 15.06
 description: Shadowsocks 与 SS2022 客户端．
 tag: outbounds
@@ -96,7 +97,7 @@ outbounds:
 
 前置出站名或 `dialer` 组名．可选，省略时由本机直接拨号．不能填写 `null`．
 
-使用 `adtp-*` 传输时不能设置该字段．详见 [groups / 组](/docs/config/group/#dialer-proxy-与-allowed-dialer-group)．
+使用 `adtp-*` 传输时不能设置该字段．详见 [groups / 组](/docs/config/group/#dialer-proxy-yu-allowed-dialer-group)．
 
 **`allowed-dialer-group`**: `字符串列表`
 

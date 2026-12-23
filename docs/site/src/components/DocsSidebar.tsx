@@ -8,7 +8,6 @@ import {
   Box,
   Button,
   Collapse,
-  Divider,
   Drawer,
   IconButton,
   List,
@@ -36,6 +35,27 @@ import RadarIcon from "@mui/icons-material/RadarOutlined";
 import NetworkCheckIcon from "@mui/icons-material/NetworkCheck";
 import LoginIcon from "@mui/icons-material/LoginOutlined";
 import LogoutIcon from "@mui/icons-material/LogoutOutlined";
+import ArticleIcon from "@mui/icons-material/ArticleOutlined";
+import MapIcon from "@mui/icons-material/MapOutlined";
+import DirectIcon from "@mui/icons-material/ArrowForwardOutlined";
+import RejectIcon from "@mui/icons-material/BlockOutlined";
+import HttpIcon from "@mui/icons-material/PublicOutlined";
+import HttpsIcon from "@mui/icons-material/LockOutlined";
+import SocksIcon from "@mui/icons-material/LanOutlined";
+import MixedIcon from "@mui/icons-material/CallMergeOutlined";
+import TproxyIcon from "@mui/icons-material/VisibilityOffOutlined";
+import ShadowsocksIcon from "@mui/icons-material/SendOutlined";
+import HysteriaIcon from "@mui/icons-material/BoltOutlined";
+import VlessIcon from "@mui/icons-material/ShieldOutlined";
+import WireguardIcon from "@mui/icons-material/VpnLockOutlined";
+import TailscaleIcon from "@mui/icons-material/DeviceHubOutlined";
+import RequestsIcon from "@mui/icons-material/VpnKeyOutlined";
+import SettingsIcon from "@mui/icons-material/SettingsOutlined";
+import HubIcon from "@mui/icons-material/HubOutlined";
+import ConnectionsIcon from "@mui/icons-material/CableOutlined";
+import StreamIcon from "@mui/icons-material/StreamOutlined";
+import RuleIcon from "@mui/icons-material/RuleOutlined";
+import SystemIcon from "@mui/icons-material/SystemUpdateAltOutlined";
 import type { SvgIconComponent } from "@mui/icons-material";
 import { normalizePathname } from "@lib/site";
 import type { CategoryInfo, DocCategory, DocMeta } from "@lib/docs";
@@ -53,6 +73,8 @@ interface SidebarLeaf {
   hint?: string;
   mono?: boolean;
   icon?: SvgIconComponent;
+  /** Pages below this one, shown in a collapsible list. */
+  items?: readonly SidebarLeaf[];
 }
 
 const CONFIG_KEYS: readonly { key: string; slug: string; zh: string; icon: SvgIconComponent }[] = [
@@ -69,52 +91,79 @@ const CONFIG_KEYS: readonly { key: string; slug: string; zh: string; icon: SvgIc
   { key: "sniffer", slug: "sniffer", zh: "嗅探", icon: ManageSearchIcon },
   { key: "mitm", slug: "mitm", zh: "重写", icon: SwapHorizIcon },
   { key: "capture", slug: "capture", zh: "抓包", icon: RadarIcon },
+  { key: "inbounds", slug: "inbounds", zh: "入站", icon: LoginIcon },
+  { key: "outbounds", slug: "outbounds", zh: "出站", icon: LogoutIcon },
 ];
 
-function getConfigTopItems(locale: Locale): readonly SidebarLeaf[] {
+/** Icons of the pages below another page, by file name. Others get `ArticleIcon`. */
+const PAGE_ICONS: Record<string, SvgIconComponent> = {
+  modes: MapIcon,
+  direct: DirectIcon,
+  reject: RejectIcon,
+  http: HttpIcon,
+  https: HttpsIcon,
+  socks5: SocksIcon,
+  mixed: MixedIcon,
+  tproxy: TproxyIcon,
+  shadowsocks: ShadowsocksIcon,
+  hysteria2: HysteriaIcon,
+  vless: VlessIcon,
+  wireguard: WireguardIcon,
+  tailscale: TailscaleIcon,
+  requests: RequestsIcon,
+  configs: SettingsIcon,
+  proxies: HubIcon,
+  connections: ConnectionsIcon,
+  streams: StreamIcon,
+  dns: DnsIcon,
+  rules: RuleIcon,
+  mitm: SwapHorizIcon,
+  capture: RadarIcon,
+  system: SystemIcon,
+};
+
+/** Pages in `<slug>/` become the children of the page `<slug>`. */
+function getSubPages(slug: string, locale: Locale, docs: readonly DocMeta[]): readonly SidebarLeaf[] {
+  return docs
+    .filter((doc) => doc.slug.startsWith(`${slug}/`))
+    .map((doc) => ({
+      label: doc.sidebarLabel,
+      href: withLocalePath(`/docs/${doc.slug}/`, locale),
+      slug: doc.slug,
+      icon: PAGE_ICONS[doc.slug.slice(slug.length + 1)] ?? ArticleIcon,
+    }));
+}
+
+function getConfigItems(locale: Locale, docs: readonly DocMeta[]): readonly SidebarLeaf[] {
   const s = UI_STRINGS[locale].sidebar;
-  const p = (path: string) => withLocalePath(path, locale);
+  const p = (slug: string) => withLocalePath(`/docs/${slug}/`, locale);
   return [
-    { label: s.overview, href: p("/docs/config/overview/"), slug: "config/overview", icon: DashboardIcon },
-    ...CONFIG_KEYS.map((k) => ({
-      label: k.key,
-      icon: k.icon,
-      hint: locale === "zh" ? k.zh : undefined,
-      mono: true,
-      href: p(`/docs/config/${k.slug}/`),
-      slug: `config/${k.slug}`,
-    })),
+    { label: s.overview, href: p("config/overview"), slug: "config/overview", icon: DashboardIcon },
+    ...CONFIG_KEYS.map((k) => {
+      const slug = `config/${k.slug}`;
+      return {
+        label: k.key,
+        icon: k.icon,
+        hint: locale === "zh" ? k.zh : undefined,
+        mono: true,
+        href: p(slug),
+        slug,
+        items: getSubPages(slug, locale, docs),
+      };
+    }),
   ];
 }
 
-const PROXY_PAGES: Record<"inbounds" | "outbounds", readonly (readonly [label: string, page: string])[]> = {
-  inbounds: [
-    ["HTTP", "http"],
-    ["HTTPS", "https"],
-    ["SOCKS5", "socks5"],
-    ["Mixed", "mixed"],
-    ["TPROXY", "tproxy"],
-    ["Shadowsocks", "shadowsocks"],
-    ["Hysteria 2", "hysteria2"],
-    ["VLESS", "vless"],
-  ],
-  outbounds: [
-    ["Direct", "direct"],
-    ["Reject", "reject"],
-    ["HTTP", "http"],
-    ["HTTPS", "https"],
-    ["SOCKS5", "socks5"],
-    ["Shadowsocks", "shadowsocks"],
-    ["Hysteria 2", "hysteria2"],
-    ["VLESS", "vless"],
-  ],
-};
-
-function getProxyItems(kind: keyof typeof PROXY_PAGES, locale: Locale): readonly SidebarLeaf[] {
-  return PROXY_PAGES[kind].map(([label, page]) => {
-    const slug = `config/${kind}/${page}`;
-    return { label, slug, href: withLocalePath(`/docs/${slug}/`, locale) };
-  });
+/** Pages of the other categories, `<category>/<page>`, with the pages below them. */
+function getPageItems(locale: Locale, docs: readonly DocMeta[]): readonly SidebarLeaf[] {
+  return docs
+    .filter((doc) => doc.slugParts.length === 2)
+    .map((doc) => ({
+      label: doc.sidebarLabel,
+      href: withLocalePath(`/docs/${doc.slug}/`, locale),
+      slug: doc.slug,
+      items: getSubPages(doc.slug, locale, docs),
+    }));
 }
 
 function inferActiveCategory(slug: string): DocCategory {
@@ -133,6 +182,8 @@ function SidebarLinkRow({
   hint,
   mono,
   icon: Icon,
+  containsActive = false,
+  toggle,
   onNavigate,
 }: {
   label: string;
@@ -142,6 +193,9 @@ function SidebarLinkRow({
   hint?: string;
   mono?: boolean;
   icon?: SvgIconComponent;
+  /** The current page is one of the pages below this one. */
+  containsActive?: boolean;
+  toggle?: { expanded: boolean; label: string; onClick: () => void };
   onNavigate?: () => void;
 }) {
   return (
@@ -158,11 +212,12 @@ function SidebarLinkRow({
           borderRadius: 1.5,
           py: 0.6,
           pl: 1.5,
-          pr: 1,
+          // Rows with an icon keep a column for the arrow, so that the hints line up.
+          pr: Icon || toggle ? 3.75 : 1,
           gap: 1,
           alignItems: Icon ? "center" : "baseline",
           transition: "background-color 120ms ease, color 120ms ease",
-          color: active ? "primary.main" : "text.secondary",
+          color: active ? "primary.main" : containsActive ? "text.primary" : "text.secondary",
           "&::before": {
             content: '""',
             position: "absolute",
@@ -202,7 +257,7 @@ function SidebarLinkRow({
               display: "block",
               fontFamily: mono ? MONO_FONT : undefined,
               fontSize: mono ? "0.8rem" : "0.85rem",
-              fontWeight: active ? 600 : 450,
+              fontWeight: active || containsActive ? 600 : 450,
               lineHeight: 1.5,
               color: "inherit",
               overflowWrap: "anywhere",
@@ -234,105 +289,110 @@ function SidebarLinkRow({
           </Box>
         ) : null}
       </ListItemButton>
+      {toggle ? (
+        <IconButton
+          size="small"
+          onClick={toggle.onClick}
+          aria-expanded={toggle.expanded}
+          aria-label={toggle.label}
+          sx={{
+            position: "absolute",
+            right: 4,
+            top: "50%",
+            transform: "translateY(-50%)",
+            p: 0.25,
+            color: "text.secondary",
+            "&:hover": { color: "text.primary" },
+          }}
+        >
+          <ChevronRightIcon
+            sx={{
+              fontSize: 17,
+              transform: toggle.expanded ? "rotate(90deg)" : "none",
+              transition: "transform 150ms ease",
+            }}
+          />
+        </IconButton>
+      ) : null}
     </ListItem>
   );
 }
 
-function CollapsibleProtocolGroup({
-  title,
-  hint,
-  icon: Icon,
-  items,
-  expanded,
-  onToggle,
+// Sections the reader opened or closed. Every page mounts its own sidebar, so this is kept here.
+const savedExpanded = new Map<string, boolean>();
+
+function SidebarSection({
+  item,
   currentSlug,
+  locale,
   onNavigate,
 }: {
-  title: string;
-  hint?: string;
-  icon?: SvgIconComponent;
-  items: readonly SidebarLeaf[];
-  expanded: boolean;
-  onToggle: () => void;
+  item: SidebarLeaf;
   currentSlug: string;
+  locale: Locale;
   onNavigate?: () => void;
 }) {
-  return (
-    <Box>
-      <Button
-        fullWidth
-        size="small"
-        onClick={onToggle}
-        aria-expanded={expanded}
-        sx={{
-          justifyContent: "flex-start",
-          alignItems: "center",
-          gap: 0.75,
-          pl: 0.75,
-          pr: 1,
-          py: 0.5,
-          minHeight: 32,
-          borderRadius: 1.5,
-          textTransform: "none",
-          color: "text.secondary",
-          "&:hover": { bgcolor: "action.hover", color: "text.primary" },
-        }}
-      >
-        <ChevronRightIcon
-          sx={{
-            fontSize: 16,
-            opacity: 0.7,
-            transform: expanded ? "rotate(90deg)" : "none",
-            transition: "transform 150ms ease",
-          }}
-        />
-        {Icon ? <Icon sx={{ fontSize: 16, opacity: 0.8 }} /> : null}
-        <Box
-          component="span"
-          sx={{
-            fontSize: "0.7rem",
-            fontWeight: 600,
-            letterSpacing: "0.08em",
-            textTransform: "uppercase",
-            flex: 1,
-            textAlign: "left",
-          }}
-        >
-          {title}
-        </Box>
-        {hint ? (
-          <Box component="span" sx={{ fontSize: "0.75rem", color: "text.secondary", fontWeight: 400 }}>
-            {hint}
-          </Box>
-        ) : null}
-      </Button>
+  const s = UI_STRINGS[locale].sidebar;
+  const active = currentSlug === item.slug;
+  const containsActive = currentSlug.startsWith(`${item.slug}/`);
+  const [choice, setChoice] = useState(() => savedExpanded.get(item.slug));
+  const expanded = choice ?? (active || containsActive);
+  const items = item.items ?? [];
 
-      <Collapse in={expanded} timeout="auto">
-        <List
-          disablePadding
-          sx={{
-            display: "flex",
-            flexDirection: "column",
-            gap: 0.125,
-            mt: 0.25,
-            ml: 1.25,
-            pl: 0.5,
-            borderLeft: 1,
-            borderColor: "divider",
-          }}
-        >
-          {items.map((item) => (
-            <SidebarLinkRow
-              key={`${title}-${item.href}`}
-              label={item.label}
-              href={item.href}
-              active={currentSlug === item.slug}
-              onNavigate={onNavigate}
-            />
-          ))}
-        </List>
-      </Collapse>
-    </Box>
+  return (
+    <>
+      <SidebarLinkRow
+        label={item.label}
+        hint={item.hint}
+        mono={item.mono}
+        icon={item.icon}
+        href={item.href}
+        active={active}
+        containsActive={containsActive}
+        toggle={
+          items.length > 0
+            ? {
+                expanded,
+                label: expanded ? s.collapseAria(item.label) : s.expandAria(item.label),
+                onClick: () => {
+                  savedExpanded.set(item.slug, !expanded);
+                  setChoice(!expanded);
+                },
+              }
+            : undefined
+        }
+        onNavigate={onNavigate}
+      />
+      {items.length > 0 ? (
+        <Collapse component="li" in={expanded} timeout="auto" unmountOnExit>
+          <List
+            disablePadding
+            sx={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 0.125,
+              // The line runs below the middle of the section's icon.
+              ml: "20px",
+              pl: 0.75,
+              my: 0.25,
+              borderLeft: 1,
+              borderColor: "divider",
+            }}
+          >
+            {items.map((child) => (
+              <SidebarLinkRow
+                key={child.slug}
+                label={child.label}
+                icon={child.icon}
+                href={child.href}
+                active={currentSlug === child.slug}
+                onNavigate={onNavigate}
+              />
+            ))}
+          </List>
+        </Collapse>
+      ) : null}
+    </>
   );
 }
 
@@ -368,16 +428,13 @@ function SidebarContent({
 }) {
   const s = UI_STRINGS[locale].sidebar;
   const activeCategory = inferActiveCategory(currentSlug);
-  const [inboundsOpen, setInboundsOpen] = useState(true);
-  const [outboundsOpen, setOutboundsOpen] = useState(true);
-
-  const configTopItems = useMemo(() => getConfigTopItems(locale), [locale]);
-  const inboundsItems = useMemo(() => getProxyItems("inbounds", locale), [locale]);
-  const outboundsItems = useMemo(() => getProxyItems("outbounds", locale), [locale]);
-
   const activeDocs = useMemo(() => {
     return groups.find((g) => g.category.id === activeCategory)?.docs ?? [];
   }, [groups, activeCategory]);
+  const items = useMemo(
+    () => (activeCategory === "config" ? getConfigItems : getPageItems)(locale, activeDocs),
+    [activeCategory, locale, activeDocs],
+  );
 
   return (
     <Box
@@ -385,63 +442,20 @@ function SidebarContent({
       aria-label={s.navAria}
       sx={{ display: "flex", flexDirection: "column", gap: 1.5 }}
     >
-      {activeCategory === "config" ? (
-        <Box sx={{ display: "flex", flexDirection: "column", gap: 0.75 }}>
-          <SectionLabel>{s.configSection}</SectionLabel>
-          <List disablePadding sx={{ display: "flex", flexDirection: "column", gap: 0.125 }}>
-            {configTopItems.map((item) => (
-              <SidebarLinkRow
-                key={item.slug}
-                label={item.label}
-                hint={item.hint}
-                mono={item.mono}
-                icon={item.icon}
-                href={item.href}
-                active={currentSlug === item.slug}
-                onNavigate={onNavigate}
-              />
-            ))}
-          </List>
-
-          <Divider sx={{ my: 0.75 }} />
-
-          <CollapsibleProtocolGroup
-            title={s.inboundsGroup}
-            hint={s.inboundsHint}
-            icon={LoginIcon}
-            items={inboundsItems}
-            expanded={inboundsOpen}
-            onToggle={() => setInboundsOpen((prev) => !prev)}
-            currentSlug={currentSlug}
-            onNavigate={onNavigate}
-          />
-
-          <Divider sx={{ my: 0.75 }} />
-
-          <CollapsibleProtocolGroup
-            title={s.outboundsGroup}
-            hint={s.outboundsHint}
-            icon={LogoutIcon}
-            items={outboundsItems}
-            expanded={outboundsOpen}
-            onToggle={() => setOutboundsOpen((prev) => !prev)}
-            currentSlug={currentSlug}
-            onNavigate={onNavigate}
-          />
-        </Box>
-      ) : (
-        <List disablePadding sx={{ display: "flex", flexDirection: "column", gap: 0.25 }}>
-          {activeDocs.map((doc) => (
-            <SidebarLinkRow
-              key={doc.slug}
-              label={doc.title}
-              href={withLocalePath(`/docs/${doc.slug}/`, locale)}
-              active={currentSlug === doc.slug}
+      <Box sx={{ display: "flex", flexDirection: "column", gap: 0.75 }}>
+        {activeCategory === "config" ? <SectionLabel>{s.configSection}</SectionLabel> : null}
+        <List disablePadding sx={{ display: "flex", flexDirection: "column", gap: 0.125 }}>
+          {items.map((item) => (
+            <SidebarSection
+              key={item.slug}
+              item={item}
+              currentSlug={currentSlug}
+              locale={locale}
               onNavigate={onNavigate}
             />
           ))}
         </List>
-      )}
+      </Box>
     </Box>
   );
 }

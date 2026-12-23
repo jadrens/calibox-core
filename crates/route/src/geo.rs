@@ -11,13 +11,14 @@ use prost::{Message, bytes::Bytes};
 
 use crate::{DomainSet, DomainSetBuilder, IpSet, RoutePerf};
 
-type Database = Reader<Vec<u8>>;
+pub(crate) type Database = Reader<Vec<u8>>;
 
 pub(super) struct GeoData {
     perf: RoutePerf,
     geoip: Option<Index>,
     geosite: Option<Index>,
     mmdb: Option<Arc<Database>>,
+    asn: Option<Arc<Database>>,
     countries: HashMap<String, (Arc<IpSet>, bool)>,
     sites: HashMap<String, Arc<DomainSet>>,
 }
@@ -29,6 +30,7 @@ impl GeoData {
             geoip: None,
             geosite: None,
             mmdb: None,
+            asn: None,
             countries: HashMap::new(),
             sites: HashMap::new(),
         }
@@ -56,6 +58,50 @@ impl GeoIp {
         };
         matched != self.invert
     }
+}
+
+/// Autonomous systems, looked up in an MMDB.
+pub(crate) struct Asn {
+    pub(crate) db: Arc<Database>,
+    pub(crate) numbers: Vec<u32>,
+}
+
+impl Asn {
+    pub(crate) fn contains(&self, ip: IpAddr) -> bool {
+        let Ok(Some(record)) = self.db.lookup::<AsnRecord>(ip) else {
+            return false;
+        };
+        record
+            .number()
+            .is_some_and(|number| self.numbers.contains(&number))
+    }
+}
+
+/// MaxMind has a number, IPinfo a string such as "AS13335".
+#[derive(serde::Deserialize)]
+struct AsnRecord<'a> {
+    autonomous_system_number: Option<u32>,
+    #[serde(borrow)]
+    asn: Option<&'a str>,
+}
+
+impl AsnRecord<'_> {
+    fn number(&self) -> Option<u32> {
+        self.autonomous_system_number
+            .or_else(|| self.asn?.trim_start_matches("AS").parse().ok())
+    }
+}
+
+/// Other databases, such as the one for countries, have the same file format.
+fn validate_asn(path: &Path) -> Result<()> {
+    let db = Reader::open_readfile(path).with_context(|| path.display().to_string())?;
+    let all = if db.metadata.ip_version == 6 { "::/0" } else { "0.0.0.0/0" };
+    for item in db.within::<AsnRecord>(all.parse()?)? {
+        if item?.info.number().is_some() {
+            return Ok(());
+        }
+    }
+    bail!("no ASN in {}", path.display())
 }
 
 fn is_lan(ip: IpAddr) -> bool {
@@ -95,7 +141,33 @@ fn country_matches(db: &Database, ip: IpAddr, code: &str) -> bool {
     }
 }
 
+/// The numbers of an `IP-ASN` rule.
+pub(super) fn asn_numbers(value: &str) -> Result<Vec<u32>> {
+    value
+        .split('/')
+        .map(|number| {
+            let number = number.trim();
+            let digits = number.strip_prefix("AS").unwrap_or(number);
+            digits.parse().context("invalid ASN")
+        })
+        .collect()
+}
+
 impl GeoData {
+    pub(super) fn asn_database(&mut self, dir: &Path) -> Result<Arc<Database>> {
+        Ok(match &self.asn {
+            Some(db) => db.clone(),
+            None => {
+                let names = ["ASN.mmdb", "GeoLite2-ASN.mmdb", "GeoIP2-ASN.mmdb"];
+                let path = find_file(dir, &names)?
+                    .with_context(|| format!("no ASN.mmdb in {}", dir.display()))?;
+                let db =
+                    Reader::open_readfile(&path).with_context(|| path.display().to_string())?;
+                self.asn.insert(Arc::new(db)).clone()
+            }
+        })
+    }
+
     pub(super) fn ip(&mut self, dir: &Path, value: &str) -> Result<GeoIp> {
         let (code, mut invert) = selector(value)?;
         let backend = if code == "lan" {
@@ -137,7 +209,7 @@ impl GeoData {
                             "geoip.mmdb",
                         ],
                     )?
-                    .context("GEOIP group missing from geoip.dat and no MMDB available")?;
+                    .context("DST-GEOIP group missing from geoip.dat and no MMDB available")?;
                     self.mmdb = Some(Arc::new(
                         Reader::open_readfile(&path).with_context(|| path.display().to_string())?,
                     ));
@@ -249,24 +321,29 @@ impl Index {
 pub enum GeoFileKind {
     Ip,
     Site,
+    Asn,
 }
 
-/// Fully decode a `geoip.dat` / `geosite.dat` candidate without installing it.
+/// Decode a `geoip.dat`, `geosite.dat` or `ASN.mmdb` candidate without installing it.
 /// Rejects anything the router could not load later: non-protobuf payloads,
 /// truncated bodies, empty lists, and malformed groups.
 pub fn validate_geo_file(path: &Path, kind: GeoFileKind) -> Result<()> {
+    if matches!(kind, GeoFileKind::Asn) {
+        return validate_asn(path);
+    }
     let index = Index::load(path)?;
     ensure!(!index.0.is_empty(), "no geo groups in {}", path.display());
     for (code, raw) in index.0 {
         match kind {
             GeoFileKind::Ip => {
                 for cidr in Country::decode(raw)
-                    .with_context(|| format!("GEOIP group {code}"))?
+                    .with_context(|| format!("geo group {code}"))?
                     .cidrs
                 {
-                    cidr.net().with_context(|| format!("GEOIP group {code}"))?;
+                    cidr.net().with_context(|| format!("geo group {code}"))?;
                 }
             }
+            GeoFileKind::Asn => unreachable!("checked above"),
             GeoFileKind::Site => {
                 for domain in Site::decode(raw)
                     .with_context(|| format!("GEOSITE group {code}"))?
@@ -316,7 +393,7 @@ impl Cidr {
         let ip = match self.ip.len() {
             4 => IpAddr::from(<[u8; 4]>::try_from(self.ip.as_ref())?),
             16 => IpAddr::from(<[u8; 16]>::try_from(self.ip.as_ref())?),
-            size => bail!("invalid GEOIP address length {size}"),
+            size => bail!("invalid DST-GEOIP address length {size}"),
         };
         Ok(IpNet::new(ip, self.prefix.try_into()?)?)
     }

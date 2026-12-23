@@ -51,13 +51,7 @@ async fn relay_inspected_tcp(
     use tokio::io::AsyncWriteExt;
 
     let (mut prefix, sniffed) = if dispatcher.routing.load().sniffing
-        && let Some(plan) = dispatcher.sniffer.tcp_plan(
-            flow.source,
-            pre.original.map(|s| s.ip()),
-            &pre.restored_host,
-            flow.port,
-            pre.is_fake_ip,
-        ) {
+        && let Some(plan) = dispatcher.tcp_plan(&flow, &pre) {
         crate::sniff::sniff_tcp_prefix(&mut client, &dispatcher.sniffer, &plan).await?
     } else {
         (Vec::new(), None)
@@ -255,13 +249,7 @@ impl Handler for Engine {
             return Ok((Box::new(client_end), close));
         }
         if self.routing.load().sniffing
-            && let Some(plan) = self.sniffer.tcp_plan(
-                flow.source,
-                pre.original.map(|s| s.ip()),
-                &pre.restored_host,
-                flow.port,
-                pre.is_fake_ip,
-            )
+            && let Some(plan) = dispatcher.tcp_plan(&flow, &pre)
         {
             return Ok((
                 Box::new(crate::sniff::SniffingTcpStream::new(
@@ -344,13 +332,7 @@ impl Handler for Engine {
         for stage in pipe.tcp_pre_dispatch {
             match stage {
                 TcpPreStage::Sniff => {
-                    if let Some(plan) = self.sniffer.tcp_plan(
-                        flow.source,
-                        pre.original.map(|s| s.ip()),
-                        &pre.restored_host,
-                        flow.port,
-                        pre.is_fake_ip,
-                    ) {
+                    if let Some(plan) = dispatcher.tcp_plan(&flow, &pre) {
                         if !reply.ok.is_empty() {
                             client.write_all(reply.ok).await?;
                             reply_sent = true;
@@ -812,6 +794,9 @@ impl Handler for Engine {
     ) -> Result<calibox_transport::icmp::IcmpEchoReply> {
         ensure!(!self.stats.retired.is_cancelled(), "retired generation");
         self.dispatcher().execute_tun_icmp(req).await
+    }
+    fn wants_ingress(&self) -> bool {
+        self.router.read().uses_ingress()
     }
     fn on_network_changed(&self) {
         Engine::on_network_changed(self);

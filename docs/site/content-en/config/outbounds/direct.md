@@ -1,5 +1,6 @@
 ---
 title: Direct outbound
+sidebar_label: Direct
 sidebar_position: 15.01
 description: Direct connections and Happy Eyeballs.
 tag: outbounds

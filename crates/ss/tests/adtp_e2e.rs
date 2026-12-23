@@ -136,6 +136,7 @@ async fn ss2022_over_adtp_forwarding_half_close_0rtt_concurrency_and_uot() -> Re
             host: echo_addr.ip().to_string(),
             port: echo_addr.port(),
             source: "127.0.0.1:20000".parse()?,
+            ingress: Default::default(),
         }),
     )
     .await??;
@@ -162,6 +163,7 @@ async fn ss2022_over_adtp_forwarding_half_close_0rtt_concurrency_and_uot() -> Re
                     host: echo_addr.ip().to_string(),
                     port: echo_addr.port(),
                     source: "127.0.0.1:20001".parse().unwrap(),
+                    ingress: Default::default(),
                 }),
             )
             .await??;
@@ -188,6 +190,7 @@ async fn ss2022_over_adtp_forwarding_half_close_0rtt_concurrency_and_uot() -> Re
                 host: udp_echo_addr.ip().to_string(),
                 port: udp_echo_addr.port(),
                 source: "127.0.0.1:20002".parse()?,
+                ingress: Default::default(),
             },
             b"ping-uot-adtp".to_vec(),
         ),
@@ -351,6 +354,7 @@ async fn software_fast_ciphers_tcp_udp_and_adtp_roundtrip() -> Result<()> {
                 host: echo_addr.ip().to_string(),
                 port: echo_addr.port(),
                 source: "127.0.0.1:21000".parse()?,
+                ingress: Default::default(),
             }),
         )
         .await??;
@@ -372,6 +376,7 @@ async fn software_fast_ciphers_tcp_udp_and_adtp_roundtrip() -> Result<()> {
                     host: udp_echo_addr.ip().to_string(),
                     port: udp_echo_addr.port(),
                     source: "127.0.0.1:21001".parse()?,
+                    ingress: Default::default(),
                 },
                 format!("udp-{cipher}").into_bytes(),
             ),
@@ -450,6 +455,7 @@ async fn software_fast_ciphers_tcp_udp_and_adtp_roundtrip() -> Result<()> {
                 host: echo_addr.ip().to_string(),
                 port: echo_addr.port(),
                 source: "127.0.0.1:21002".parse()?,
+                ingress: Default::default(),
             }),
         )
         .await??;
@@ -472,6 +478,7 @@ async fn software_fast_ciphers_tcp_udp_and_adtp_roundtrip() -> Result<()> {
                     host: udp_echo_addr.ip().to_string(),
                     port: udp_echo_addr.port(),
                     source: "127.0.0.1:21003".parse()?,
+                    ingress: Default::default(),
                 },
                 b"uot-fast-cipher".to_vec(),
             ),
@@ -551,6 +558,7 @@ async fn ss2022_over_adtp_resolves_hostname_server() -> Result<()> {
             host: echo_addr.ip().to_string(),
             port: echo_addr.port(),
             source: "127.0.0.1:21100".parse()?,
+            ingress: Default::default(),
         }),
     )
     .await??;

@@ -1,24 +1,21 @@
 export type Locale = "zh" | "en";
 
+export const DEFAULT_LOCALE: Locale = "zh";
+
+const LOCALE_PREFIX = /^\/(zh|en)(?=\/|$)/;
+
 export function getLocaleFromPathname(pathname: string): Locale {
-  if (pathname === "/en" || pathname.startsWith("/en/")) return "en";
-  return "zh";
+  return (LOCALE_PREFIX.exec(pathname)?.[1] as Locale | undefined) ?? DEFAULT_LOCALE;
 }
 
 export function stripLocalePrefix(pathname: string): string {
-  if (!pathname || pathname === "/" || pathname === "/en" || pathname === "/en/") return "/";
-  if (pathname.startsWith("/en/")) {
-    return pathname.slice(3) || "/";
-  }
-  return pathname;
+  return pathname.replace(LOCALE_PREFIX, "") || "/";
 }
 
+/** Every page is under `/zh/` or `/en/`. Paths that already have a locale stay as they are. */
 export function withLocalePath(path: string, locale: Locale): string {
   const normalized = path.startsWith("/") ? path : `/${path}`;
-  if (locale === "zh") return normalized;
-  if (normalized === "/en" || normalized.startsWith("/en/")) return normalized;
-  if (normalized === "/") return "/en/";
-  return `/en${normalized}`;
+  return LOCALE_PREFIX.test(normalized) ? normalized : `/${locale}${normalized}`;
 }
 
 export function switchLocalePath(pathname: string, target: Locale): string {
@@ -86,11 +83,9 @@ export interface UiStrings {
     mobileTitle: string;
     mobileCloseAria: string;
     overview: string;
-    inboundsGroup: string;
-    outboundsGroup: string;
-    inboundsHint: string;
-    outboundsHint: string;
     configSection: string;
+    expandAria: (section: string) => string;
+    collapseAria: (section: string) => string;
   };
   toc: {
     title: string;
@@ -168,11 +163,9 @@ export const UI_STRINGS: Record<Locale, UiStrings> = {
       mobileTitle: "文档目录",
       mobileCloseAria: "关闭文档导航",
       overview: "配置概览",
-      inboundsGroup: "inbounds",
-      outboundsGroup: "outbounds",
-      inboundsHint: "入站",
-      outboundsHint: "出站",
       configSection: "配置项",
+      expandAria: (section) => `展开 ${section}`,
+      collapseAria: (section) => `收起 ${section}`,
     },
     toc: {
       title: "本页目录",
@@ -248,11 +241,9 @@ export const UI_STRINGS: Record<Locale, UiStrings> = {
       mobileTitle: "Contents",
       mobileCloseAria: "Close navigation",
       overview: "Overview",
-      inboundsGroup: "inbounds",
-      outboundsGroup: "outbounds",
-      inboundsHint: "",
-      outboundsHint: "",
       configSection: "Configuration",
+      expandAria: (section) => `Expand ${section}`,
+      collapseAria: (section) => `Collapse ${section}`,
     },
     toc: {
       title: "On this page",

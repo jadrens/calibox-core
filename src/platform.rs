@@ -7,6 +7,8 @@ pub struct SocketOwner {
     pub uid: u32,
     pub name: Option<String>,
     pub path: Option<std::path::PathBuf>,
+    pub gid: Option<u32>,
+    pub mark: Option<u32>,
 }
 use std::net::SocketAddr;
 
@@ -124,11 +126,18 @@ impl Platform for Native {
     fn owner(
         &self,
         source: SocketAddr,
-        _target: Option<SocketAddr>,
+        target: Option<SocketAddr>,
         network: &str,
         inspect_process: bool,
     ) -> Option<SocketOwner> {
-        calibox_linux::socket_owner(source, network, inspect_process)
+        #[cfg(target_os = "linux")]
+        {
+            let owner = calibox_sock_owner::lookup(source, target, network, inspect_process);
+            if owner.is_some() {
+                return owner;
+            }
+        }
+        calibox_linux::socket_owner(source, target, network, inspect_process)
     }
     fn system_proxy(&self, kind: &str, address: SocketAddr) -> Result<Box<dyn Send>> {
         #[cfg(target_os = "linux")]
@@ -152,11 +161,72 @@ impl Platform for Native {
         Ok(std::fs::read_to_string(path)?)
     }
 
-    fn owner(&self, _: SocketAddr, _: Option<SocketAddr>, _: &str, _: bool) -> Option<SocketOwner> {
+    fn owner(
+        &self,
+        _: SocketAddr,
+        _: Option<SocketAddr>,
+        _: &str,
+        _: bool,
+    ) -> Option<SocketOwner> {
         None
     }
 
     fn system_proxy(&self, _: &str, _: SocketAddr) -> Result<Box<dyn Send>> {
         anyhow::bail!("system proxy is unavailable on this platform")
     }
+}
+
+/// Loads the eBPF congestion controls if a node uses them. Without them connections fall back to the
+/// kernel's own, so a failure is only a warning.
+#[cfg(target_os = "linux")]
+pub(crate) fn load_congestion_controls(
+    cfg: &calibox_config::Config,
+) -> Option<calibox_transport::privilege::RuntimeWarning> {
+    let (scope, node) = cfg
+        .inbounds
+        .iter()
+        .map(|inbound| ("inbound", &inbound.node))
+        .chain(cfg.outbounds.iter().map(|node| ("outbound", node)))
+        .find(|(_, node)| node.uses_ebpf_congestion())?;
+    match calibox_tcp_cc::ensure_loaded() {
+        Ok(calibox_tcp_cc::Status::Present) => None,
+        Ok(status) => {
+            tracing::info!(?status, "eBPF TCP congestion control loaded");
+            None
+        }
+        Err(error) => {
+            let message = format!(
+                "eBPF TCP congestion control is not loaded, connections use the kernel's: {error:#}"
+            );
+            tracing::warn!(code = "tcp_cc.not_loaded", "{message}");
+            Some(calibox_transport::privilege::RuntimeWarning::privilege(
+                "tcp_cc.not_loaded",
+                "tcp-cc",
+                format!("{scope}:{}", node.name),
+                [],
+                "kernel-default",
+                Some("ebpf".to_owned()),
+                Some("kernel".to_owned()),
+                message,
+            ))
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn load_congestion_controls(
+    _: &calibox_config::Config,
+) -> Option<calibox_transport::privilege::RuntimeWarning> {
+    None
+}
+
+/// Loads the eBPF process lookup. Without it, lookups search `/proc`.
+pub(crate) fn start_process_lookup() {
+    #[cfg(target_os = "linux")]
+    calibox_sock_owner::start();
+}
+
+pub(crate) fn stop_process_lookup() {
+    #[cfg(target_os = "linux")]
+    calibox_sock_owner::stop();
 }

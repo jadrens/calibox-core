@@ -110,6 +110,11 @@ The example mirrors `examples/linux.yaml`. It includes all 15 top-level blocks a
 
 # perf:                                         # [optional] Performance profile, matchers, caches, allocator and SIMD acceleration (omitted fields follow profile defaults)
 #   profile: client                             # Performance preset: low-mem (alias low-memory) | low-compute | client-lite | client (default, alias balanced) | client-heavy | server-lite | server | server-heavy | max-throughput | dynamic
+#   route:                                      # When to look up what the rules need: on-demand (default, only if a rule needs it) | always | off
+#     find-process: on-demand                   # Process name and path (names of other users' processes need root or CAP_SYS_PTRACE)
+#     find-uid: on-demand                       # UID
+#     find-gid: on-demand                       # GID
+#     find-geoasn: on-demand                    # ASN database (off: rules with IP-ASN are ignored)
 #   ip-matcher: auto                            # IP rule matcher: auto (default) | binary-search | dir24-8
 #   domain-matcher: auto                        # Domain rule matcher: auto (default) | compact | fast
 #   checksum: auto                              # Checksum implementation: auto (default) | scalar | simd
@@ -164,9 +169,9 @@ config:                                         # Global core runtime parameters
   data-dir: .                                   # Directory for Geo data, RULE-SET, Lua scripts and runtime databases (select.db/config.db/history.db/stat.db/route.db); resolved relative to this file (default .)
   mode: rule                                    # Routing mode: rule (default, follow route rules) | global (use GLOBAL select group) | direct (all direct)
   log-level: info                               # Log level: debug | info (default) | warning | error | silent (used when RUST_LOG is unset)
-  find-process-mode: always                     # Local process lookup: always (every connection) | strict (only when a rule needs it) | off (disabled) [cross-UID /proc reads under hidepid need root or CAP_SYS_PTRACE]
-  enable-persist-runtime-config: false          # Persist runtime parameters changed via PATCH /configs to config.db (default false)
-  enable-save-test-history: false               # Persist node and group latency test history to history.db (max 10 entries per target, default false)
+  persist:                                      # What to save to databases in data-dir
+    test-history: false                         # Node and group latency test history, to history.db (max 10 entries per target, default false)
+    runtime-config: false                       # Runtime parameters changed via PATCH /configs, to config.db (default false)
   enable-unified-delay: false                   # Exclude connect and handshake time from latency tests, measure a single HTTP round-trip RTT only (default false)
   # on-unprivileged: error                      # [optional] Fallback policy when unprivileged: error (default) | degrade | object block
   # on-unprivileged:
@@ -179,23 +184,24 @@ config:                                         # Global core runtime parameters
   #   socket-bind: ignore                       # error | ignore
   #   icmp: local                               # error | local | blackhole
   #   tcp-cc: kernel-default                    # error | kernel-default
-  # updates:                                    # [optional] Online update sources and background auto-update (geoip and geosite must be configured as a pair)
+  # updates:                                    # [optional] Online update sources and background auto-update
   #   enable-auto: true                         # Enable periodic background auto-update (default false; updates right after startup if the target file is missing or older than the interval)
-  #   interval: 24h                             # Default global update interval (positive integer seconds such as 86400, or duration with s/m/h/d/w unit such as '30m'/'6h'/'24h'/'7d'; 1s..=365d, default 24h)
   #   core:                                     # [optional] Core binary update source [replacing a binary in system dirs such as /usr/local/bin needs write permission or root]
   #     url: 'https://updates.example.org/calibox-core' # Core binary download URL (HTTPS or loopback HTTP only)
-  #     enable-auto: false                      # [optional] Per-item override of top-level enable-auto (e.g. auto-update only Geo/UI, keep core updates manual)
-  #     interval: 7d                            # [optional] Per-item override of top-level interval
-  #   geoip:                                    # [optional] GeoIP database update source (must be paired with geosite; routing tables hot-reload after update)
+  #     enable-auto: false                      # [optional] Overrides the top-level enable-auto for this source
+  #     interval: 7d                            # [optional] Update interval of this source (seconds or a duration with s/m/h/d/w such as 30m or 1d12h; 1s..=365d, default 24h)
+  #   geoip:                                    # [optional] GeoIP database update source (written to data-dir; rules reload after an update)
   #     url: 'https://updates.example.org/GeoIP.dat' # GeoIP.dat download URL
-  #     # enable-auto: true                     # [optional] Paired override of Geo auto-update switch (must match if both geoip and geosite set it)
-  #     # interval: 12h                         # [optional] Paired override of Geo auto-update interval (must match if both geoip and geosite set it)
-  #   geosite:                                  # [optional] GeoSite database update source (must be paired with geoip)
+  #     interval: 24h                           # [optional] Update interval of this source (seconds or a duration with s/m/h/d/w such as 30m or 1d12h; 1s..=365d, default 24h)
+  #   geosite:                                  # [optional] GeoSite database update source
   #     url: 'https://updates.example.org/GeoSite.dat' # GeoSite.dat download URL
+  #     interval: 12h                           # [optional] Update interval of this source (seconds or a duration with s/m/h/d/w such as 30m or 1d12h; 1s..=365d, default 24h)
+  #   asn:                                      # [optional] ASN database update source (for IP-ASN rules; an uncompressed .mmdb, written to data-dir/ASN.mmdb)
+  #     url: 'https://updates.example.org/ASN.mmdb' # ASN.mmdb download URL
+  #     interval: 7d                            # [optional] Update interval of this source (seconds or a duration with s/m/h/d/w such as 30m or 1d12h; 1s..=365d, default 24h)
   #   ui:                                       # [optional] Web dashboard static bundle update source (unpacked over api.ui or <data-dir>/ui)
   #     url: 'https://updates.example.org/ui.zip' # Dashboard ZIP archive download URL
-  #     # enable-auto: true                     # [optional] Per-item override of UI auto-update switch
-  #     # interval: 24h                         # [optional] Per-item override of UI auto-update interval
+  #     interval: 30d                           # [optional] Update interval of this source (seconds or a duration with s/m/h/d/w such as 30m or 1d12h; 1s..=365d, default 24h)
 
 api:                                            # REST/WebSocket control API and static dashboard server
   enable: true                                  # Enable the HTTP/WS control API (default false)
@@ -217,7 +223,7 @@ api:                                            # REST/WebSocket control API and
 inbounds:                                       # Inbound listener list (at least one required)
   - name: local-http                            # Unique inbound name (referenced by IN-NAME, proxy.tun.inbound, proxy.system-proxy.inbound)
     type: http                                  # Inbound type: http (HTTP/1.1 and CONNECT proxy)
-    listen: '127.0.0.1:17890'                   # Listen IP and port [port < 1024 needs root / CAP_NET_BIND_SERVICE]
+    listen: '127.0.0.1:17890'                   # Listen IP and port; several ports are possible, e.g. 127.0.0.1:1080/2000-2010, or a list [port < 1024 needs root / CAP_NET_BIND_SERVICE]
     # interface-name: eth0                      # [optional] Bind the listen socket to a NIC (SO_BINDTODEVICE; the same port can be reused across NICs) [requires root / CAP_NET_RAW]
     # users:                                    # [optional] Inbound client auth list (omit for no auth)
     #   - username: '<user>'                    # Inline auth username
@@ -444,6 +450,19 @@ inbounds:                                       # Inbound listener list (at leas
   #     disable-path-mtu-discovery: false       # Disable path MTU discovery (default false)
   #     disable-gso: false                      # Disable UDP GSO batched send offload (default false)
   #     disable-chrome-parrot: true             # Chrome QUIC fingerprint mimicry switch (client-side only; server must keep true or omit)
+
+  # - name: local-wg                            # [optional] WireGuard inbound (runs in user space, no network interface)
+  #   type: wireguard                           # Inbound type: wireguard
+  #   listen: '0.0.0.0:51820'                   # Listen address (UDP)
+  #   private-key: '<server private key>'       # Server private key (wg genkey)
+  #   mtu: 1420                                 # Tunnel MTU (1280..=9000, default 1420)
+  #   forward-icmp: blackhole                   # Ping handling: blackhole (default) | local | proxy | direct | <interface>
+  #   enable-endpoint-independent-nat: false    # Whether to use Fullcone NAT (default false)
+  #   peers:                                    # Clients (at least one)
+  #     - public-key: '<client public key>'     # Client public key
+  #       allowed-ips: [10.0.0.2/32]            # Tunnel addresses of the client; other sources are dropped
+  #       preshared-key: '<Base64 key>'         # [optional] Preshared key (wg genpsk)
+  #       persistent-keepalive: 0               # Keepalive interval (seconds, default 0, off)
 
   # - name: local-vless                         # [optional] VLESS inbound (DirTLS REALITY, standard REALITY, TLS, WS, WSS, TCP, ADTP)
   #   type: vless                               # Inbound type: vless
@@ -814,6 +833,33 @@ outbounds:                                      # Outbound node list (DIRECT and
   #     disable-gso: false                      # Disable UDP GSO (default false)
   #     disable-chrome-parrot: false            # Disable Chrome QUIC handshake parameter emulation (client default false, i.e. emulation on)
 
+  # - name: upstream-wg                         # [optional] WireGuard outbound (runs in user space, no network interface)
+  #   type: wireguard                           # Outbound type: wireguard
+  #   server: wg.example.org                    # Upstream server domain or IP
+  #   port: 51820                               # Upstream server port
+  #   private-key: '<client private key>'       # Client private key (wg genkey)
+  #   public-key: '<server public key>'         # Server public key
+  #   preshared-key: '<Base64 key>'             # [optional] Preshared key (wg genpsk)
+  #   addresses: [10.0.0.2/32]                  # Tunnel addresses (at most one IPv4 and one IPv6)
+  #   dns: ['tls://1.1.1.1']                    # DNS to ask through the tunnel, written like dns.ns (optional, defaults to resolving with dns.proxy-ns)
+  #   mtu: 1420                                 # Tunnel MTU (1280..=9000, default 1420)
+  #   persistent-keepalive: 0                   # Keepalive interval (seconds, default 0, off)
+  #   reserved: [0, 0, 0]                       # Reserved bytes of each message (default all 0, only if the provider asks for it)
+  #   enable-udp: true                          # Whether to enable UDP (default true)
+
+  # - name: tailnet                             # [optional] Tailscale outbound (runs in user space, no network interface)
+  #   type: tailscale                           # Outbound type: tailscale
+  #   auth-key: '<auth key>'                    # [optional] Key that adds this device; without it a login address is logged
+  #   hostname: calibox                         # Name of this device (default calibox)
+  #   control-url: https://hs.example.org       # Headscale server (default https://controlplane.tailscale.com)
+  #   state-dir: tailscale/tailnet              # Folder for the keys of this device (default data-dir/tailscale/<name>)
+  #   exit-node: home-server                    # Exit node: name, IP or auto:any (optional, default none)
+  #   enable-accept-routes: true                # Whether to use the subnet routes of other devices (default true)
+  #   enable-ephemeral: false                   # Whether the server deletes this device once it is offline (default false)
+  #   dns: ['tls://1.1.1.1']                    # DNS for domains outside the tailnet, written like dns.ns (optional)
+  #   ca: ca.pem                                # [optional] Additional CA for a private Headscale server
+  #   enable-udp: true                          # Whether to enable UDP (default true)
+
   # - name: upstream-vless                      # [optional] VLESS outbound
   #   type: vless                               # Outbound type: vless
   #   server: vless.example.org                 # Upstream server domain or IP
@@ -942,19 +988,26 @@ dns:                                            # Built-in Fake-IP DNS service a
   listen: '127.0.0.1:11053'                     # DNS TCP/UDP listen address (default 127.0.0.1:1053) [ports < 1024 require root / CAP_NET_BIND_SERVICE]
   enable: true                                  # Start the built-in DNS listener and Fake-IP allocation (default true; false means no port is bound and the system resolver is used)
   enable-ipv6: true                             # Answer AAAA queries and resolve IPv6 upstreams (default true; false ignores ipv6-range and prefer)
-  mode: fake-ip                                 # DNS mode: fake-ip only
+  mode: fake-ip                                 # DNS mode: fake-ip (default) | redir-host (clients get real IPs)
   prefer: default                               # Address ordering preference for directly resolved domains: default (default) | ipv4 | ipv6
-  enable-dns-hijack: false                      # Transparently hijack TCP/UDP port 53 traffic to any destination IP on the inbound forwarding path and hand it to the built-in DNS (default false)
+  enable-dns-hijack: true                       # Transparently hijack TCP/UDP port 53 traffic to any destination IP on the inbound forwarding path and hand it to the built-in DNS (default true)
   # interface-name: eth0                        # [optional] Bind all upstream DNS query sockets to a physical NIC [requires root / CAP_NET_RAW]
-  # fake-ip-filter: ['localhost', '*.home.arpa', '+.lan'] # [optional] Domain patterns exempt from Fake-IP that return real IPs (* matches one label, +. matches the apex and all subdomains)
-  # core-ns:                                    # [optional] Bootstrap DNS for resolving domain-form upstream DNS servers (plain IP[:port] or system only)
+  # fake-ip-filter: ['localhost', '*.home.arpa', '+.lan', 'GEOSITE,private'] # [optional] Domain patterns exempt from Fake-IP that return real IPs (* matches one label, +. matches the apex and all subdomains), or domain rules without a target
+  # base-ns:                                    # [optional] Bootstrap DNS for resolving domain-form upstream DNS servers (IP, local or system only; defaults to such entries of ns)
   #   - '223.5.5.5'                             # UDP bootstrap DNS IP (default port 53)
-  # ns:                                         # [optional] Upstream DNS for direct and fake-ip-filter domains (supports system, IP[:port], udp://, tcp://, tls://, https://, http://, quic://; TLS types accept ?sni=&ca=&skip-cert-verify=)
-  #   - system                                  # Use the system resolver (A/AAAA only)
-  # proxy-ns:                                   # [optional] Upstream DNS list for when the proxy control plane or rules need remote / pollution-resistant resolution
-  #   - 'tls://dns.alidns.com:853'              # DoT upstream example (if using a domain name, also configure core-ns)
-  # update-ns:                                  # [optional] Dedicated upstream DNS list for online updates (config.updates)
+  # ns:                                         # [optional] Upstream DNS for direct and fake-ip-filter domains (supports local/system, IP[:port], udp://, tcp://, tls://, https://, http://, quic://, ts://<Tailscale outbound>; TLS types accept ?sni=&ca=&skip-cert-verify=)
+  #   - local                                   # Use the system resolver (A/AAAA only)
+  # dns-route: follow-route                     # [optional] Outbound that carries ns queries: follow-route (default, same as route for the domain) | list of domain rules with a target
+  # proxy-ns:                                   # [optional] Upstream DNS list for when the proxy control plane or rules need remote / pollution-resistant resolution (defaults to ns)
+  #   - 'tls://dns.alidns.com:853'              # DoT upstream example (a domain name is resolved with base-ns)
+  # update-ns:                                  # [optional] Dedicated upstream DNS list for online updates (config.updates; defaults to ns)
   #   - 'https://dns.alidns.com/dns-query'      # DoH upstream example
+  # proxy-relookup: false                       # [optional] For connections to a real IP, send proxies the domain to look up again instead of the IP (default false)
+  # ns-concurrency-policy: race                 # [optional] How each ns list is queried: race (default, all at once, first valid answer wins) | fallback (in order)
+  # ns-fallback-timeout: 2000                   # [optional] How long fallback waits before the next server (ms, 100..=5000, default 2000)
+  # dns-filter:                                 # [optional] An answer with an address matching any rule is invalid (route rules without a target)
+  #   - 'AND,((DOMAIN-SUFFIX,example.com),(DST-GEOIP,CN))'
+  #   - 'DST-IP-CIDR,0.0.0.0/8,REFUSED'             # Optional response code at the end, default NXDOMAIN
   fake-ip:                                      # Fake-IP address pool configuration
     ipv4-range: [198.18.0.0/15]                 # IPv4 Fake-IP range list (default [198.18.0.0/15], must not overlap)
     ipv6-range: ['2001:2::/64']                 # IPv6 Fake-IP range list (default ['2001:2::/64'], IPv4-mapped ranges not allowed)
@@ -1047,20 +1100,30 @@ route:                                          # Route rule list (first match f
   # - 'LUA,route.lua,uid,default'               # [variant] Lua route selection with local connection f.uid injected
   # - 'LUA,route.lua,process,default'           # [variant] Lua route selection with f.uid, f.process_name and f.process_path injected [cross-UID under hidepid requires root]
   - 'AND,((DOMAIN,localhost),(NETWORK,TCP)),default' # Example compound AND rule: TCP traffic to localhost goes to the default group
-  - 'IP-CIDR,127.0.0.0/8,DIRECT,no-resolve'     # Loopback IPv4 range goes direct (no-resolve skips proactive DNS resolution for domain targets)
+  - 'DST-IP-CIDR,127.0.0.0/8,DIRECT,no-resolve'     # Loopback IPv4 range goes direct (no-resolve skips proactive DNS resolution for domain targets)
   # - 'DOMAIN,api.example.org,default'          # [optional] Exact domain match
   # - 'DOMAIN-SUFFIX,example.org,default'       # [optional] Domain suffix match (covers the apex and all subdomains)
   # - 'DOMAIN-KEYWORD,tracker,REJECT'           # [optional] Domain keyword substring match
   # - 'DOMAIN-REGEX,^cdn[0-9]+\.example\.net$,default' # [optional] Case-insensitive domain regex match (single quotes recommended to keep backslashes)
-  # - 'IP-CIDR6,2001:db8::/32,default,no-resolve' # [optional] Destination IPv6 CIDR match
-  # - 'SRC-IP-CIDR,192.0.2.0/24,default'        # [optional] Client source IPv4 CIDR match (can also append ,src to IP-CIDR)
+  # - 'DOMAIN-WILDCARD,*.cdn-?.example.org,default' # [optional] Domain wildcard match (* any text, ? one character)
+  # - 'DST-IP-CIDR6,2001:db8::/32,default,no-resolve' # [optional] Destination IPv6 CIDR match
+  # - 'SRC-IP-CIDR,192.0.2.0/24,default'        # [optional] Client source IPv4 CIDR match
   # - 'SRC-IP-CIDR6,fd00::/8,default'           # [optional] Client source IPv6 CIDR match
+  # - 'IP-SUFFIX,::aaaa:bbbb:cccc:dddd/64,default' # [optional] Match on the last bits of the destination IP (also SRC-IP-SUFFIX)
+  # - 'IP-VERSION,v6,default,no-resolve'        # [optional] Destination IP version match: v4 | v6
+  # - 'IP-ASN,13335/15169,default,no-resolve'   # [optional] Autonomous system match (needs ASN.mmdb in data-dir; also SRC-IP-ASN)
   # - 'UID,1000/2000-2005,default'              # [optional] Local socket owner UID match (single values, inclusive ranges and /-separated lists; UID cannot be looked up for raw TUN ICMP)
+  # - 'GID,1000/2000-2005,default'              # [optional] Group match of the local process [cross-UID under hidepid requires root]
   # - 'PROCESS-NAME,curl,default'               # [optional] Exact local process name match [cross-UID under hidepid requires root]
   # - 'PROCESS-PATH,/usr/bin/firefox,default'   # [optional] Local process executable absolute path match [cross-UID under hidepid requires root]
   # - 'PROCESS-NAME-REGEX,^(firefox|chromium)$,default' # [optional] Local process name regex match [cross-UID under hidepid requires root]
   # - 'PROCESS-PATH-REGEX,^/opt/tools/.*$,default' # [optional] Local process path regex match [cross-UID under hidepid requires root]
   # - 'IN-NAME,local-http/local-socks,default'  # [optional] Inbound name match (/-separated list of inbound names)
+  # - 'IN-PORT,1080/2000-2010,default'          # [optional] Inbound port match
+  # - 'IN-INTERFACE,br-lan/eth0,default'        # [optional] Match on the network interface on which the connection arrived
+  # - 'DSCP,46/8-10,default'                    # [optional] DSCP match (0-63)
+  # - 'FWMARK,0x10/100-110,default'             # [optional] Firewall mark match [the mark of local sockets requires CAP_NET_ADMIN]
+  # - 'PROTOCOL,ssh/stun,default'               # [optional] Sniffed protocol match: tls | dtls | quic | http | ssh | dns | stun (needs sniffer.enable)
   # - 'IN-USER,alice/bob,default'               # [optional] Inbound authenticated username match (global users[].name or inline username)
   # - 'IN-USER-ID,7/beta,default'               # [optional] Inbound global user users[].id match
   # - 'NETWORK,UDP,default'                     # [optional] Transport protocol match: TCP | UDP | ICMP (ICMP requires proxy.tun.forward-icmp: proxy)
@@ -1068,10 +1131,11 @@ route:                                          # Route rule list (first match f
   # - 'DST-PORT,80/443/8000-8100,default'       # [optional] Destination port match
   # - 'OR,((DOMAIN,one.test),(DOMAIN,two.test)),default' # [optional] Compound OR rule (matches if any sub-condition holds)
   # - 'NOT,((NETWORK,TCP)),default'             # [optional] Logical NOT rule (exactly one sub-condition allowed)
-  # - 'GEOIP,LAN,DIRECT,no-resolve'             # [optional] Destination IP geo / private-network group match (LAN built in; country codes need GeoIP.dat or MMDB; prefix ! negates)
+  # - 'DST-GEOIP,LAN,DIRECT,no-resolve'             # [optional] Destination IP geo / private-network group match (LAN built in; country codes need GeoIP.dat or MMDB; prefix ! negates)
   # - 'SRC-GEOIP,LAN,default'                   # [optional] Client source IP geo / private-network group match
   # - 'GEOSITE,video@cn@!ads,default'           # [optional] GeoSite domain set match (needs GeoSite.dat; supports @attr and @!excluded-attr; prefix ! negates the whole)
   # - 'RULE-SET,lists/media.yaml,default,no-resolve' # [optional] External rule-set file match (relative to data-dir; file may be payload: [...], a YAML array or plain-text lines; nested RULE-SET not allowed)
+  # - 'SUB-RULE,(IN-USER,alice),rules/alice.yaml' # [optional] If the condition matches, check the complete rules in a file (relative to data-dir); continues below if none matches
   - 'MATCH,default'                             # Catch-all rule (place last; if omitted and nothing matches, the connection is rejected)
 
 # proxy:                                        # [optional] Platform transparent interception and desktop system proxy integration

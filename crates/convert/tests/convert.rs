@@ -94,12 +94,12 @@ fn xray_routing_dns_and_inbounds() {
             "DOMAIN-REGEX,^ad[0-9]{1,3}\\.,REJECT",
             "DOMAIN-KEYWORD,tracker,REJECT",
             "AND,((DOMAIN-SUFFIX,cn.example),(NETWORK,TCP),(DST-PORT,80/443/1000-2000)),DIRECT",
-            "GEOIP,LAN,DIRECT,no-resolve",
-            "IP-CIDR,198.51.100.0/24,DIRECT,no-resolve",
+            "DST-GEOIP,LAN,DIRECT,no-resolve",
+            "DST-IP-CIDR,198.51.100.0/24,DIRECT,no-resolve",
             "IN-NAME,http-in,auto",
             "DOMAIN-SUFFIX,video.example,Proxy",
-            "GEOIP,LAN,DIRECT",
-            "IP-CIDR,198.51.100.0/24,DIRECT",
+            "DST-GEOIP,LAN,DIRECT",
+            "DST-IP-CIDR,198.51.100.0/24,DIRECT",
             "MATCH,Proxy"
         ])
     );
@@ -110,7 +110,7 @@ fn xray_routing_dns_and_inbounds() {
     assert_eq!(socks["users"][0]["username"], "alice");
     let dns = &c.config["dns"];
     assert_eq!(dns["ns"], json!(["https://1.1.1.1/dns-query", "192.0.2.53:5353", "system"]));
-    assert_eq!(dns["core-ns"], json!(["192.0.2.53:5353", "system"]));
+    assert_eq!(dns["base-ns"], json!(["192.0.2.53:5353", "system"]));
     assert_eq!(dns["enable-ipv6"], false);
     assert_eq!(dns["hosts"]["entries"], json!({ "router.example": ["192.0.2.1"] }));
     assert_eq!(c.config["sniffer"]["enable-override-destination"], false);
@@ -175,7 +175,7 @@ fn sing_box_routing_dns_and_api() {
     assert_eq!(
         c.config["route"],
         json!([
-            "GEOIP,LAN,DIRECT,no-resolve",
+            "DST-GEOIP,LAN,DIRECT,no-resolve",
             "DOMAIN,ads.example,REJECT",
             "AND,((DOMAIN-SUFFIX,ads.example),(NOT,((DOMAIN,ads.example)))),REJECT",
             "AND,((NETWORK,UDP),(PROCESS-NAME,com.example.app),(DST-PORT,0-1023/5000-6000)),chained  node",
@@ -183,7 +183,7 @@ fn sing_box_routing_dns_and_api() {
             "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT",
             "NOT,((AND,((IN-NAME,mixed-in),(SRC-IP-CIDR,203.0.113.7/32),(DOMAIN-KEYWORD,corp)))),select",
             "DOMAIN-SUFFIX,cn.example,DIRECT",
-            "IP-CIDR,198.51.100.0/24,DIRECT,no-resolve",
+            "DST-IP-CIDR,198.51.100.0/24,DIRECT,no-resolve",
             "MATCH,select"
         ])
     );
@@ -191,7 +191,7 @@ fn sing_box_routing_dns_and_api() {
     assert!(warned(&c, "unsupported condition wifi_ssid"));
     let dns = &c.config["dns"];
     assert_eq!(dns["ns"], json!(["192.0.2.53", "https://dns.example:8443/dns-query"]));
-    assert_eq!(dns["core-ns"], json!(["192.0.2.53"]));
+    assert_eq!(dns["base-ns"], json!(["192.0.2.53"]));
     assert_eq!(c.config["api"]["secret"], "api-secret");
     assert_eq!(c.config["sniffer"]["enable"], true);
 }
@@ -215,7 +215,7 @@ fn sing_box_rule_sets_resolve_and_unavailable_default() {
     })));
     assert_eq!(
         c.config["route"],
-        json!(["AND,((DST-PORT,443),(OR,((GEOSITE,cn),(GEOIP,us)))),ss", "MATCH,REJECT"])
+        json!(["AND,((DST-PORT,443),(OR,((GEOSITE,cn),(DST-GEOIP,us)))),ss", "MATCH,REJECT"])
     );
     assert!(warned(&c, "unmatched traffic is rejected"));
 }

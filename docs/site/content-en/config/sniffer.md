@@ -40,7 +40,7 @@ Whether to sniff connections whose destination is an IP address. Default value i
 
 **`enable-force-dns-mapping`**: `boolean`
 
-Whether to sniff connections whose domain was already restored from a Fake-IP. Default value is `true`.
+Whether to sniff connections whose domain was already restored from a Fake-IP, or from a real address that the built-in DNS gave the app. Default value is `true`.
 
 **`enable-override-destination`**: `boolean`
 
@@ -91,5 +91,8 @@ Overrides the top-level setting for this protocol. Optional.
 | `http` | `[80, '8080-8880']` | 8 KiB (16 KiB total) | HTTP/1.x `Host`; IP literals are ignored |
 | `tls` | `[443, 8443]` | 16 KiB | SNI of a `ClientHello` in one or more records |
 | `quic` | `[443, 8443]` | 4 datagrams | SNI from the decrypted `CRYPTO` frames of a QUIC v1/v2 Initial |
+
+- [`PROTOCOL`](/docs/config/route/#protocol-detection) rules in `route` check every port, not only the ports above. They also recognize `dtls`, `ssh`, `dns` and `stun`, which carry no domain.
+- If the server speaks first and the port is sniffed, or there is a `PROTOCOL` rule, the connection waits up to `timeout`.
 
 Each connection goes through DNS hijack, Fake-IP restore, the `skip-*` filters, sniffing and `route`, in this order.

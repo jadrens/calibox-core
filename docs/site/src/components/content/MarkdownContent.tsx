@@ -14,7 +14,7 @@ import { useReadingProgressActions } from "../reading/ReadingProgressContext";
 import { getHastText, isFieldSignatureParagraph, type HastNode } from "./hast";
 import { findMentionedKey, linkYamlKeys } from "./yaml-key-links";
 import { readCommentedOption } from "./yaml-comment-tokens";
-import { parseHeadings, slugify, type Heading } from "../reading/headings";
+import type { Heading } from "../reading/headings";
 import { findActiveHeading } from "../reading/active-heading";
 import { ACTIVE_LINE, hasReadingPosition, registerArticle, restoreReadingPosition } from "../reading/locale-position";
 import { resolveDocHref } from "@lib/doc-links";
@@ -84,8 +84,7 @@ function createRehypeGroupFieldCards(idsByLine: Map<number, string>, locale: Loc
         const node = children[i];
         if (node.type === "element" && node.tagName === "p" && isFieldSignatureParagraph(node)) {
           const fieldId =
-            idsByLine.get(node.position?.start.line ?? -1) ??
-            (slugify(getHastText(node.children?.[0])) || "field");
+            idsByLine.get(node.position?.start.line ?? -1) ?? "field";
           // `**name**: [object](#section)`: the name opens the section too.
           const section = node.children?.find((c) => c.tagName === "a")?.properties?.href;
           const name = node.children?.[0];
@@ -164,6 +163,17 @@ function createRehypeYamlKeyLinks(headings: Heading[], slug: string) {
     className: ["hljs-attr", "doc-key-link"],
     href: `#${encodeURIComponent(id)}`,
   });
+  /** The description at the end of a line. The space in front keeps the width of the code. */
+  const noteNodes = (note: string): HastNode[] => {
+    const [, space, hash, text] = /^(\s*)(#*\s*)([^]*)$/.exec(note) ?? ["", "", "", note];
+    return [
+      { type: "text", value: space },
+      span("doc-note", [
+        span("doc-note-hash", [{ type: "text", value: hash }]),
+        { type: "text", value: text },
+      ]),
+    ];
+  };
   return function rehypeYamlKeyLinks() {
     return (tree: HastNode) => {
       for (const pre of tree.children ?? []) {
@@ -190,7 +200,12 @@ function createRehypeYamlKeyLinks(headings: Heading[], slug: string) {
             node.properties = keyLink(id);
           }
           const isComment = Array.isArray(cls) && cls.includes("hljs-comment");
-          const option = isComment && !started ? readCommentedOption(getHastText(node)) : null;
+          if (isComment && started) {
+            node.properties = {};
+            node.children = noteNodes(getHastText(node));
+            return;
+          }
+          const option = isComment ? readCommentedOption(getHastText(node)) : null;
           if (option) {
             const [first, ...rest] = option.tokens.map((t): HastNode => {
               const text: HastNode = { type: "text", value: t.text };
@@ -205,7 +220,7 @@ function createRehypeYamlKeyLinks(headings: Heading[], slug: string) {
             node.children = [
               span("hljs-comment", [{ type: "text", value: option.prefix }]),
               span("doc-commented-option", first ? [first, ...rest] : []),
-              span("hljs-comment", [{ type: "text", value: option.note }]),
+              ...noteNodes(option.note),
             ];
             started = true;
             return;
@@ -246,6 +261,31 @@ function createRehypeKeyMentionLinks(headings: Heading[]) {
   };
 }
 
+/** Marks the HTTP method of endpoints such as `GET /version` in headings and tables. */
+function rehypeHttpMethods() {
+  return (tree: HastNode) => {
+    const visit = (node: HastNode, marked: boolean) => {
+      if (node.tagName === "pre") return;
+      const text = node.tagName === "code" && marked ? getHastText(node) : "";
+      const method = /^(?:GET|POST|PUT|PATCH|DELETE)(?= \/)/.exec(text)?.[0];
+      if (method) {
+        node.children = [
+          {
+            type: "element",
+            tagName: "span",
+            properties: { className: ["doc-method"], "data-method": method },
+            children: [{ type: "text", value: method }],
+          },
+          { type: "text", value: text.slice(method.length) },
+        ];
+        return;
+      }
+      node.children?.forEach((child) => visit(child, marked || /^(?:h[2-4]|td)$/.test(node.tagName ?? "")));
+    };
+    visit(tree, false);
+  };
+}
+
 function getBlockquoteKind(node: HastNode | undefined): "tip" | "warning" | "note" {
   const text = getHastText(node).trimStart();
   if (/^(?:注意|警告|WARNING)/i.test(text)) return "warning";
@@ -254,6 +294,8 @@ function getBlockquoteKind(node: HastNode | undefined): "tip" | "warning" | "not
 }
 
 interface MarkdownContentProps {
+  headings: Heading[];
+  idsByLine: Map<number, string>;
   content: string;
   currentSlug?: string;
   locale?: Locale;
@@ -326,15 +368,15 @@ function HeadingWithAnchor({
   );
 }
 
-function MarkdownContent({ content, currentSlug, locale = "zh", anchorTwins = NO_TWINS }: MarkdownContentProps) {
+function MarkdownContent({ content, headings, idsByLine, currentSlug, locale = "zh", anchorTwins = NO_TWINS }: MarkdownContentProps) {
   const { setHeadings, setActiveHeadingId } = useReadingProgressActions();
-  const { headings, idsByLine } = useMemo(() => parseHeadings(content), [content]);
   const rehypePlugins = useMemo<NonNullable<ReactMarkdownOptions["rehypePlugins"]>>(
     () => [
       rehypeKatex,
       [rehypeHighlight, { ignoreMissing: true }],
       createRehypeYamlKeyLinks(headings, currentSlug ?? ""),
       createRehypeKeyMentionLinks(headings),
+      rehypeHttpMethods,
       createRehypeGroupFieldCards(idsByLine, locale),
     ],
     [headings, idsByLine, currentSlug, locale],
@@ -342,7 +384,7 @@ function MarkdownContent({ content, currentSlug, locale = "zh", anchorTwins = NO
   const headingId = (
     node: { position?: { start: { line: number } } } | undefined,
     children: React.ReactNode,
-  ) => idsByLine.get(node?.position?.start.line ?? -1) ?? (slugify(textContent(children)) || "section");
+  ) => idsByLine.get(node?.position?.start.line ?? -1) ?? "section";
   const contentRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -522,7 +564,7 @@ function MarkdownContent({ content, currentSlug, locale = "zh", anchorTwins = NO
             },
           },
         },
-        "& :not(pre) > code": {
+        "& :not(pre, [data-code-block]) > code": {
           bgcolor: "rgba(110, 125, 150, 0.1)",
           px: 0.55,
           py: 0.1,
@@ -546,6 +588,32 @@ function MarkdownContent({ content, currentSlug, locale = "zh", anchorTwins = NO
           fontSize: "0.92em",
           bgcolor: "transparent",
           "html[data-theme='dark'] &": { bgcolor: "transparent" },
+        },
+        "& :is(h2, h3) > code:has(> .doc-method)": {
+          px: 0,
+          bgcolor: "transparent",
+          "html[data-theme='dark'] &": { bgcolor: "transparent" },
+        },
+        "& .doc-method": {
+          "--method": "#2f6cb3",
+          "&[data-method='POST']": { "--method": "#2f7a4f" },
+          "&[data-method='PUT']": { "--method": "#a25a1c" },
+          "&[data-method='PATCH']": { "--method": "#7650a5" },
+          "&[data-method='DELETE']": { "--method": "#b3403a" },
+          "html[data-theme='dark'] &": {
+            "--method": "#9dbce4",
+            "&[data-method='POST']": { "--method": "#a5c9a8" },
+            "&[data-method='PUT']": { "--method": "#dcb185" },
+            "&[data-method='PATCH']": { "--method": "#c4b0e6" },
+            "&[data-method='DELETE']": { "--method": "#eaa39c" },
+          },
+          px: 0.75,
+          py: 0.25,
+          borderRadius: "4px",
+          fontSize: "0.88em",
+          fontWeight: 700,
+          color: "var(--method)",
+          bgcolor: "color-mix(in srgb, var(--method) 13%, transparent)",
         },
         "& table": {
           width: "100%",

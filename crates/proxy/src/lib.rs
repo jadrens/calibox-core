@@ -112,6 +112,7 @@ impl Session {
             source: self.peer,
             host,
             port,
+            ingress: Default::default(),
         }
     }
 
@@ -194,7 +195,7 @@ pub async fn serve_with_interface(
             peer,
             auth: auth.clone(),
             user: None,
-            handler: handler.clone(),
+            handler: calibox_transport::Tagged::accepted(&handler, &socket),
         };
         let acceptor = acceptor.clone();
         tokio::spawn(async move {

@@ -32,7 +32,7 @@ use std::{cell::RefCell, fmt, path::PathBuf, str::FromStr};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value};
 
-pub use clash::convert_clash;
+pub use clash::{convert_clash, convert_nameservers};
 
 /// A configuration format that can be read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

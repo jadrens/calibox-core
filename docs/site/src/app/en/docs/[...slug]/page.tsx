@@ -7,6 +7,7 @@ import {
   getDocsByCategory,
   getPrevNextDocs,
 } from "@lib/docs";
+import { parseHeadings } from "@components/reading/headings";
 import { getAnchorTwins } from "@lib/anchor-twins";
 
 interface PageProps {
@@ -38,6 +39,7 @@ export default async function EnglishDocPage({ params }: PageProps) {
   return (
     <DocArticleClient
       doc={doc}
+      {...parseHeadings(doc.content)}
       anchorTwins={getAnchorTwins(slug, "en")}
       groups={groups}
       prev={prev}

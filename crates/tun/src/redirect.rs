@@ -515,7 +515,7 @@ impl Redirect {
                 continue;
             }
             let dispatcher = dispatcher.clone();
-            tasks.spawn(async move { dispatcher.tcp_direct(slot, stream, source, target).await });
+            tasks.spawn(async move { dispatcher.tcp_direct(slot, stream, source, target, None).await });
         }
     }
 }

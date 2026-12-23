@@ -1,5 +1,6 @@
 ---
 title: HTTPS inbound
+sidebar_label: HTTPS
 sidebar_position: 14.02
 description: HTTP proxy listener over TLS.
 tag: inbounds
@@ -29,9 +30,9 @@ The name of the inbound. Required. It must be unique. It is referenced by `IN-NA
 
 Required. Must be `https`.
 
-**`listen`**: `string`
+**`listen`**: `string or list of strings`
 
-The address to listen on, written as `IP:port`. Required. Ports `< 1024` require `CAP_NET_BIND_SERVICE`.
+The address to listen on, written as `IP:port`. Required. [Several ports](/docs/config/inbounds/#several-ports) are possible. Ports `< 1024` require `CAP_NET_BIND_SERVICE`.
 
 **`interface-name`**: `string`
 
