@@ -19,6 +19,7 @@ fn ctx_with(host: &str, ip: Option<IpAddr>, source: &str) -> Context {
         user_id: None,
         network: "tcp".into(),
         process: None,
+        origin: Default::default(),
     }
 }
 
@@ -28,7 +29,7 @@ fn ipv4_mapped_ipv6_matches_ipv4_rules_and_ipset() {
     let router = Router::new(
         &[
             "SRC-IP-CIDR,10.0.0.0/8,SRC_MATCH".into(),
-            "IP-CIDR,198.51.100.0/24,DST_MATCH".into(),
+            "DST-IP-CIDR,198.51.100.0/24,DST_MATCH".into(),
             "SRC-GEOIP,LAN,LAN_MATCH".into(),
             "MATCH,DIRECT".into(),
         ],
@@ -125,18 +126,18 @@ fn no_resolve_preserved_and_on_demand_resolution_cached() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("cidrs.list"),
-        "IP-CIDR,203.0.113.0/24,no-resolve\n198.51.100.0/24\n",
+        "DST-IP-CIDR,203.0.113.0/24,no-resolve\n198.51.100.0/24\n",
     )
     .unwrap();
 
     let router = Router::new(
         &[
             "DOMAIN-SUFFIX,skip-dns.test,DOMAIN_HIT".into(),
-            "IP-CIDR,198.51.100.0/24,NO_RES_CIDR,no-resolve".into(),
-            "GEOIP,LAN,NO_RES_LAN,no-resolve".into(),
+            "DST-IP-CIDR,198.51.100.0/24,NO_RES_CIDR,no-resolve".into(),
+            "DST-GEOIP,LAN,NO_RES_LAN,no-resolve".into(),
             "RULE-SET,cidrs,NO_RES_SET,no-resolve".into(),
-            "GEOIP,LAN,LAN_RESOLVED".into(),
-            "IP-CIDR,198.51.100.0/24,CIDR_RESOLVED".into(),
+            "DST-GEOIP,LAN,LAN_RESOLVED".into(),
+            "DST-IP-CIDR,198.51.100.0/24,CIDR_RESOLVED".into(),
             "MATCH,FALLBACK".into(),
         ],
         dir.path(),
@@ -160,7 +161,7 @@ fn no_resolve_preserved_and_on_demand_resolution_cached() {
     assert_eq!(hit.as_deref(), Some("DOMAIN_HIT"));
     assert_eq!(calls, 0);
 
-    // Skips all no-resolve rules, resolves once at GEOIP,LAN, and matches LAN_RESOLVED.
+    // Skips all no-resolve rules, resolves once at DST-GEOIP,LAN, and matches LAN_RESOLVED.
     let mut calls = 0;
     let hit = router
         .matched_with_resolver(
@@ -178,7 +179,7 @@ fn no_resolve_preserved_and_on_demand_resolution_cached() {
     assert_eq!(hit.as_deref(), Some("LAN_RESOLVED"));
     assert_eq!(calls, 1);
 
-    // Resolves once at GEOIP,LAN (miss), reuses cached IP for IP-CIDR (hit).
+    // Resolves once at DST-GEOIP,LAN (miss), reuses cached IP for DST-IP-CIDR (hit).
     let mut calls = 0;
     let hit = router
         .matched_with_resolver(
@@ -221,12 +222,12 @@ fn no_resolve_preserved_and_on_demand_resolution_cached() {
 fn not_geoip_resolves_on_demand_unless_no_resolve() {
     let dir = tempfile::tempdir().unwrap();
     let router = Router::new(
-        &["NOT,(GEOIP,LAN),PROXY".into(), "MATCH,DIRECT".into()],
+        &["NOT,(DST-GEOIP,LAN),PROXY".into(), "MATCH,DIRECT".into()],
         dir.path(),
     )
     .unwrap();
 
-    // Domestic/LAN domain resolves to LAN IP -> GEOIP,LAN is true -> NOT is false -> DIRECT.
+    // Domestic/LAN domain resolves to LAN IP -> DST-GEOIP,LAN is true -> NOT is false -> DIRECT.
     let mut calls = 0;
     let hit = router
         .matched_with_resolver(
@@ -243,7 +244,7 @@ fn not_geoip_resolves_on_demand_unless_no_resolve() {
     assert_eq!(hit.as_deref(), Some("DIRECT"));
     assert_eq!(calls, 1);
 
-    // External domain resolves to public IP -> GEOIP,LAN is false -> NOT is true -> PROXY.
+    // External domain resolves to public IP -> DST-GEOIP,LAN is false -> NOT is true -> PROXY.
     let mut calls = 0;
     let hit = router
         .matched_with_resolver(
@@ -260,10 +261,10 @@ fn not_geoip_resolves_on_demand_unless_no_resolve() {
     assert_eq!(hit.as_deref(), Some("PROXY"));
     assert_eq!(calls, 1);
 
-    // Both inner and outer no-resolve suppress DNS resolution on NOT,(GEOIP,...).
+    // Both inner and outer no-resolve suppress DNS resolution on NOT,(DST-GEOIP,...).
     for rule in [
-        "NOT,(GEOIP,LAN,no-resolve),PROXY",
-        "NOT,(GEOIP,LAN),PROXY,no-resolve",
+        "NOT,(DST-GEOIP,LAN,no-resolve),PROXY",
+        "NOT,(DST-GEOIP,LAN),PROXY,no-resolve",
     ] {
         let no_res_router =
             Router::new(&[rule.into(), "MATCH,DIRECT".into()], dir.path()).unwrap();
@@ -512,7 +513,7 @@ fn route_cache_hits_and_misses_and_dns_not_cached() {
     let router = Router::new_with_perf(
         &[
             "DOMAIN-SUFFIX,static.test,STATIC_HIT".into(),
-            "GEOIP,LAN,LAN_RESOLVED".into(),
+            "DST-GEOIP,LAN,LAN_RESOLVED".into(),
             "MATCH,FALLBACK".into(),
         ],
         dir.path(),
@@ -664,8 +665,8 @@ fn qos_parameters() -> anyhow::Result<()> {
     let compile = |rule: &str| Router::new(&[rule.to_owned()], dir.path());
     for (rule, payload, qos) in [
         ("DOMAIN,api.example.org,default,p100:l100MiB2", "api.example.org", "p100:l104857600B2"),
-        ("IP-CIDR,203.0.113.0/24,default,no-resolve,p5", "203.0.113.0/24", "p5"),
-        ("IP-CIDR,203.0.113.0/24,default,qos=p5,no-resolve", "203.0.113.0/24", "p5"),
+        ("DST-IP-CIDR,203.0.113.0/24,default,no-resolve,p5", "203.0.113.0/24", "p5"),
+        ("DST-IP-CIDR,203.0.113.0/24,default,qos=p5,no-resolve", "203.0.113.0/24", "p5"),
         ("MATCH,default,l8Mbps", "", "l1000000B1"),
         ("AND,((NETWORK,TCP),(DST-PORT,443)),default,p7", "(NETWORK,TCP),(DST-PORT,443)", "p7"),
         ("DOMAIN-REGEX,^a{1,3}$,default,qos=p9", "^a{1,3}$", "p9"),

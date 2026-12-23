@@ -19,7 +19,7 @@ Returns the running configuration without secrets, users, nodes and rules.
   "mode": "rule",
   "mode-list": ["rule", "global", "direct"],
   "log-level": "info",
-  "find-process-mode": "always",
+  "find-process": "on-demand",
   "sniffing": false,
   "unified-delay": false,
   "allow-lan": false,
@@ -57,8 +57,8 @@ The example is shortened: `on-unprivileged` and `perf` have more fields.
 | `port`, `socks-port`, `mixed-port`, `tproxy-port` | Port of an `http`, `socks5`, `mixed` or `tproxy` inbound. Absent if there is none. With several of one type, the last one without `users` is shown |
 | `allow-lan` | Whether a local proxy inbound accepts other devices. Absent if there is no `http`, `https`, `socks5` or `mixed` inbound |
 | `persist-runtime-config` | Whether changes are saved to `config.db` |
-| `persisted-overrides-count` | Number of saved changes, see [`GET /configs/overrides`](#get-/configs/overrides) |
-| `warnings-count` | Number of entries in [`GET /warnings`](/docs/other/webapi/system/#get-/warnings) |
+| `persisted-overrides-count` | Number of saved changes, see [`GET /configs/overrides`](#get-configs-overrides) |
+| `warnings-count` | Number of entries in [`GET /warnings`](/docs/other/webapi/system/#get-warnings) |
 | `tun` | The [TUN options](/docs/config/tun/) with `enable`. Only `enable` if TUN was never configured |
 | `dns` | The main [DNS options](/docs/config/dns/). Upstream URLs are cut to scheme, host and port |
 | `on-unprivileged`, `perf` | The values in effect after defaults are applied |
@@ -77,9 +77,9 @@ curl -X PATCH -H "Authorization: Bearer $CALIBOX_SECRET" \
 | --- | --- | --- |
 | `mode` | string | `rule`, `global`, `direct` |
 | `log-level` | string | `debug`, `info`, `warning`, `error`, `silent` |
-| `find-process-mode` | string | `always`, `strict`, `off` |
+| `find-process` | string | `always`, `on-demand`, `off`, as in [`perf.route`](/docs/config/perf/#perf-route) |
 | `sniffing` | boolean | Turns the [sniffer](/docs/config/sniffer/) on or off |
-| `unified-delay` | boolean | Default for `unified` in [delay tests](/docs/other/webapi/proxies/#get-/proxies/{name}/delay) |
+| `unified-delay` | boolean | Default for `unified` in [delay tests](/docs/other/webapi/proxies/#get-proxies-name-delay) |
 | `persist-runtime-config` | boolean | Saves changes to `config.db` |
 | `stats` | object | `persist`, `users`, `connections`, `apps`; all boolean |
 | `allow-lan` | boolean | See [Allow LAN](#allow-lan) |
@@ -116,7 +116,7 @@ A dot means a nested object: `{"dns":{"cache":{"algorithm":"lru"}}}`. An empty o
 
 - `allow-lan`, `tun` and `dns` [rebuild the listeners](/docs/other/webapi/requests/#changes-that-rebuild-the-listeners) and close all connections. The other keys apply at once and keep connections open.
 - With `persist-runtime-config` on, changes are saved to `config.db` and applied again after a reload or restart. Turning it on also saves the changes made before.
-- With it off, `mode`, `log-level`, `find-process-mode`, `sniffing`, `unified-delay` and `stats` return to the YAML values at the next reload. `allow-lan`, `tun` and `dns` last until a restart.
+- With it off, `mode`, `log-level`, `find-process`, `sniffing`, `unified-delay` and `stats` return to the YAML values at the next reload. `allow-lan`, `tun` and `dns` last until a restart.
 - The value of `persist-runtime-config` itself is stored and takes precedence over the YAML file.
 
 Unlike in Clash, ports cannot be changed here, and unknown keys are errors.
@@ -187,7 +187,7 @@ Lists the changes saved in `config.db`.
 | Field | Description |
 | --- | --- |
 | `persist_enabled` | Whether changes are being saved now |
-| `yaml_default` | `enable-persist-runtime-config` from the YAML file |
+| `yaml_default` | `config.persist.runtime-config` from the YAML file |
 | `items[].key` | Changed option. Nested options use dots, such as `dns.cache.algorithm` |
 | `items[].category` | `general`, `stats`, `tun` or `dns` |
 | `items[].value` | Saved value. DNS upstream URLs are cut to scheme, host and port |

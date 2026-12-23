@@ -29,4 +29,4 @@ stats:
 
 **`apps`**: `boolean`
 
-是否按应用、UID 和进程统计流量．默认与 `api.enable` 相同．
+是否按应用、UID 和进程统计流量．默认与 `api.enable` 相同．只有查询过进程或 UID 的连接才会归入应用，见 [`perf.route`](/docs/config/perf/#perf-route)．

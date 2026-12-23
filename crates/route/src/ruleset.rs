@@ -32,7 +32,10 @@ impl RuleSet {
             }
             let location = || format!("RULE-SET entry {}", index + 1);
             if line.contains(',') {
-                match parser.set_entry(line).with_context(location)? {
+                let Some(entry) = parser.set_entry(line).with_context(location)? else {
+                    continue;
+                };
+                match entry {
                     Predicate::Cidr {
                         net,
                         source: false,
@@ -115,6 +118,14 @@ impl RuleSet {
     }
 }
 
+/// The lines of a file with complete rules.
+pub(super) fn sub_rules(dir: &Path, name: &str) -> Result<(PathBuf, Vec<String>)> {
+    let path = locate(dir, name)?;
+    let text = fs::read_to_string(&path).context("cannot read the file")?;
+    let lines = entries(&text, &path).map_err(|_| anyhow::anyhow!("invalid YAML"))?;
+    Ok((path, lines))
+}
+
 fn locate(dir: &Path, name: &str) -> Result<PathBuf> {
     let root = dir
         .canonicalize()
@@ -123,11 +134,11 @@ fn locate(dir: &Path, name: &str) -> Result<PathBuf> {
         let path = root.join(format!("{name}{extension}"));
         if path.is_file() {
             let path = path.canonicalize()?;
-            ensure!(path.starts_with(&root), "RULE-SET outside data directory");
+            ensure!(path.starts_with(&root), "file outside data directory");
             return Ok(path);
         }
     }
-    bail!("cannot find RULE-SET in data directory")
+    bail!("cannot find the file in data directory")
 }
 
 fn entries(text: &str, path: &Path) -> Result<Vec<String>> {

@@ -1,0 +1,12 @@
+[package]
+name = "calibox-convert"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Converts Clash, Xray and sing-box configurations to calibox-core configurations"
+
+# Keep this crate portable: no async runtime, no platform APIs, no other calibox crates.
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+url = "2"

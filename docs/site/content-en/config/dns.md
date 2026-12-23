@@ -28,8 +28,8 @@ dns:
   # ns-concurrency-policy: race               # race | fallback. Default: race
   # ns-fallback-timeout: 2000                 # Milliseconds, for fallback only. Default: 2000
   # dns-filter:                               # Rules that reject an answer. Default: []
-  #   - 'AND,((DOMAIN-SUFFIX,example.com),(GEOIP,CN))'
-  #   - 'IP-CIDR,0.0.0.0/8,REFUSED'           # Optional response code at the end. Default: NXDOMAIN
+  #   - 'AND,((DOMAIN-SUFFIX,example.com),(DST-GEOIP,CN))'
+  #   - 'DST-IP-CIDR,0.0.0.0/8,REFUSED'           # Optional response code at the end. Default: NXDOMAIN
   # fake-ip:
   #   ipv4-range: ['198.18.0.0/15']           # Default: ['198.18.0.0/15']
   #   ipv6-range: ['2001:2::/64']             # Default: ['2001:2::/64']
@@ -92,9 +92,9 @@ The interface that all upstream DNS sockets bind to, including those of `base-ns
 Domains that resolve to real IPs instead of Fake-IPs. Default value is `[]`. An entry is either a name pattern or a rule:
 
 - Name pattern: an exact name, `*.` for a single label or `+.` for a suffix, for example `+.lan`.
-- Rule: written like [`route`](/docs/config/route/) rules without a target, for example `GEOSITE,cn`. Available types: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `DOMAIN-REGEX`, `GEOSITE`, `RULE-SET`, `AND`, `OR` and `NOT`.
+- Rule: written like [`route`](/docs/config/route/) rules without a target, for example `GEOSITE,cn`. Available types: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `DOMAIN-REGEX`, `DOMAIN-WILDCARD`, `GEOSITE`, `RULE-SET`, `AND`, `OR` and `NOT`.
 
-Only domain conditions are possible. `IP-CIDR`, `GEOIP` and rule sets that contain IP addresses are errors.
+Only domain conditions are possible. `DST-IP-CIDR`, `DST-GEOIP` and rule sets that contain IP addresses are errors.
 
 <a id="proxy-relookup"></a>
 
@@ -122,7 +122,7 @@ Upstreams for `DIRECT`, for domains in `fake-ip-filter` and for all domains in `
 Which outbound carries the queries to `ns`. Default value is `follow-route`.
 
 - `follow-route`: the outbound that [`route`](/docs/config/route/) selects for the domain. A domain that goes through a proxy is also looked up through that proxy, and a `DIRECT` domain is looked up directly.
-- A list of `route` rules with a target, for example `GEOSITE,cn,DIRECT`. Only domain conditions and `MATCH` are possible: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `DOMAIN-REGEX`, `GEOSITE`, `RULE-SET`, `AND`, `OR` and `NOT`. Others, such as `GEOIP` or `DST-PORT`, are errors. Domains without a match use `follow-route`.
+- A list of `route` rules with a target, for example `GEOSITE,cn,DIRECT`. Only domain conditions and `MATCH` are possible: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `DOMAIN-REGEX`, `DOMAIN-WILDCARD`, `GEOSITE`, `RULE-SET`, `AND`, `OR` and `NOT`. Others, such as `DST-GEOIP` or `DST-PORT`, are errors. Domains without a match use `follow-route`.
 
 ```yaml
 dns:
@@ -135,7 +135,7 @@ dns:
 
 Details:
 
-- Only the domain is known during a lookup. `follow-route` therefore skips rules that also depend on something else, such as `GEOIP`, `DST-PORT`, `PROCESS-NAME` or `LUA`, and uses the next one that matches. Without a match, the query is direct.
+- Only the domain is known during a lookup. `follow-route` therefore skips rules that also depend on something else, such as `DST-GEOIP`, `DST-PORT`, `PROCESS-NAME` or `LUA`, and uses the next one that matches. Without a match, the query is direct.
 - If the target is `REJECT`, the domain is not looked up and the client gets `NXDOMAIN`.
 - `localhost` is always looked up directly.
 - The modes `global` and `direct` apply to queries as well.
@@ -171,13 +171,13 @@ Rules that mark an answer as invalid, written like [`route`](/docs/config/route/
 
 Each address in an answer is checked. Domain conditions match the queried name, and IP conditions match the address. One match rejects the whole answer: `race` keeps waiting for another server and `fallback` asks the next one. If no server gives a valid answer, the lookup fails.
 
-A rule can end with the response code that clients get when every server's answer was rejected: `NXDOMAIN` (default), `REFUSED`, `NOTIMP`, `SERVFAIL` or `FORMERR`, for example `IP-CIDR,0.0.0.0/8,REFUSED`. If several rules rejected answers, the first of them in the list decides. If a server failed for another reason, such as a timeout or an error code of its own, clients get `SERVFAIL`.
+A rule can end with the response code that clients get when every server's answer was rejected: `NXDOMAIN` (default), `REFUSED`, `NOTIMP`, `SERVFAIL` or `FORMERR`, for example `DST-IP-CIDR,0.0.0.0/8,REFUSED`. If several rules rejected answers, the first of them in the list decides. If a server failed for another reason, such as a timeout or an error code of its own, clients get `SERVFAIL`.
 
-Available types: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `DOMAIN-REGEX`, `GEOSITE`, `IP-CIDR`, `IP-CIDR6`, `GEOIP`, `RULE-SET`, `AND`, `OR` and `NOT`. Conditions on the connection, such as ports, processes or source addresses, are errors.
+Available types: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `DOMAIN-REGEX`, `DOMAIN-WILDCARD`, `GEOSITE`, `DST-IP-CIDR`, `DST-IP-CIDR6`, `DST-GEOIP`, `IP-SUFFIX`, `IP-VERSION`, `IP-ASN`, `RULE-SET`, `AND`, `OR` and `NOT`. Conditions on the connection, such as ports, processes or source addresses, are errors.
 
-The filter applies to all four lists. A plain `GEOIP,CN` therefore also rejects proxy servers and DNS servers whose hostname resolves to a Chinese address; combine it with a domain condition to limit it. It does not apply to `hosts` or answers without addresses.
+The filter applies to all four lists. A plain `DST-GEOIP,CN` therefore also rejects proxy servers and DNS servers whose hostname resolves to a Chinese address; combine it with a domain condition to limit it. It does not apply to `hosts` or answers without addresses.
 
-A domain that would get a Fake-IP has no real address yet, so only rules that match whatever the address is apply, such as `DOMAIN-SUFFIX,ads.example`. Clients then get the response code at once instead of a Fake-IP. `GEOIP,CN` and `NOT,((GEOIP,CN))` are skipped there.
+A domain that would get a Fake-IP has no real address yet, so only rules that match whatever the address is apply, such as `DOMAIN-SUFFIX,ads.example`. Clients then get the response code at once instead of a Fake-IP. `DST-GEOIP,CN` and `NOT,((DST-GEOIP,CN))` are skipped there.
 
 <!-- quote: dns-filter-fake-ip -->
 
@@ -299,9 +299,32 @@ Static mappings from names to IPs. Default value is `{}`. The IPs must not fall 
 | `tls://host[:port]` | `853` | DoT (ALPN `dot`) |
 | `https://host[:port][/path]` / `http://...` | `443` / `80` | DoH (`POST`, default `/dns-query`) |
 | `quic://host[:port]` | `853` | DoQ (ALPN `doq`) |
+| `ts://outbound` | — | DNS of a [Tailscale outbound](/docs/config/outbounds/tailscale/), only in `ns`. See [below](#ts) |
 | `system` | — | OS resolver, IN A/AAAA only |
 
 TLS upstreams accept the parameters `?sni=<host>&ca=<path>&skip-cert-verify=true`. [`ns-concurrency-policy`](#ns-concurrency-policy) decides how several upstreams are queried. `SERVFAIL`, `REFUSED`, `FORMERR` and `NOTIMP` count as failures. Outbound DNS sockets carry `routing-mark` automatically.
+
+### `ts://`
+
+Resolves the names of a tailnet: MagicDNS names, its DNS records and the domains with servers of their own (split DNS). Write the name of the [Tailscale outbound](/docs/config/outbounds/tailscale/) after `ts://`.
+
+```yaml
+dns:
+  mode: redir-host
+  ns: ['ts://tailnet', 'https://1.1.1.1/dns-query']
+
+route:
+  - DOMAIN-SUFFIX,ts.net,tailnet
+  - DST-IP-CIDR,100.64.0.0/10,tailnet
+  - MATCH,DIRECT
+```
+
+- It is asked before the other servers, whatever the order and [`ns-concurrency-policy`](#ns-concurrency-policy) are. The other servers only get names that do not belong to the tailnet.
+- If a name belongs to the tailnet but the lookup fails, the other servers are not asked, so they never see it.
+- If `ns` has only `ts://`, other names are resolved with the `dns` option of the outbound or the global nameservers of the tailnet. Without either, they fail.
+- It is not possible in `base-ns`, `proxy-ns` and `update-ns`, because the outbound needs these to connect. If `proxy-ns` or `update-ns` is empty, it uses the other servers of `ns`, or `system` if there are none.
+- Until the outbound has logged in, only names under `ts.net`, and domains that `route` or `dns-route` sends to it, wait for it. Other names go to the other servers.
+- It is not needed with `fake-ip`, except for `fake-ip-filter`, `DIRECT` and IP rules.
 
 ## `enable-dns-hijack` Matrix
 

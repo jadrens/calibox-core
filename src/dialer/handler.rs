@@ -122,6 +122,14 @@ impl Handler for Outbound {
     async fn associate(&self, flow: Flow) -> Result<Option<Association>> {
         self.current().handler.associate(flow).await
     }
+    async fn query_dns(
+        &self,
+        query: Vec<u8>,
+        any: bool,
+        wait: bool,
+    ) -> Result<Option<Vec<u8>>> {
+        self.current().handler.query_dns(query, any, wait).await
+    }
     // One snapshot owns the relay until it ends. A node that declines has done no
     // I/O, so the caller's later connect() may use a newer graph.
     #[cfg(any(target_os = "linux", target_os = "android"))]

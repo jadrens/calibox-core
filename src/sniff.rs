@@ -43,7 +43,8 @@ pub(crate) async fn sniff_tcp_prefix<S: AsyncRead + Unpin>(
             SniffStatus::NeedMore => {}
         }
     }
-    Ok((buf, None))
+    let sniffed = sniffer.finish_tcp(*plan, &buf);
+    Ok((buf, sniffed))
 }
 
 type ConnectFut = Pin<Box<dyn Future<Output = Result<Stream>> + Send>>;
@@ -131,8 +132,10 @@ impl SniffingTcpStream {
             close,
             buf,
             read_waker,
+            plan,
             ..
         } = *buffering;
+        let sniffed = sniffed.or_else(|| dispatcher.sniffer.finish_tcp(plan, &buf));
         let fut = Box::pin(async move {
             dispatcher
                 .connect_tcp(flow, pre, account, close, sniffed)
@@ -398,8 +401,10 @@ impl SniffingUdp {
             account,
             mappings,
             buffered,
+            quic_sniffer,
             ..
         } = *pending;
+        let sniffed = sniffed.or_else(|| quic_sniffer.finish());
         let mut session = dispatcher
             .establish_udp(flow, pre, account, mappings, sniffed)
             .await?;
@@ -523,6 +528,7 @@ route:
             source: "127.0.0.1:12345".parse()?,
             host: target.ip().to_string(),
             port: target.port(),
+            ingress: Default::default(),
         };
         let mut stream = engine.connect(flow).await?;
         let request = b"GET / HTTP/1.1\r\nHost: late.test\r\n\r\n";
@@ -595,6 +601,7 @@ route:
             source: "127.0.0.1:12345".parse()?,
             host: "slow.test".into(),
             port,
+            ingress: Default::default(),
         };
         let dispatcher = engine.dispatcher();
         let pre = dispatcher.prepare(&flow).await?;

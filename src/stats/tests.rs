@@ -23,6 +23,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
             host: "echo.test".into(),
             source: "127.0.0.1:2345".parse().unwrap(),
             port: 443,
+            ingress: Default::default(),
         }
     }
 

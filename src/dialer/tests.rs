@@ -145,6 +145,28 @@ route: ['MATCH,a']
     }
 
     #[test]
+    fn tailscale_outbounds_keep_their_identities_apart() {
+        let build = |second: &str| -> Result<Arc<Dialers>> {
+            let mut cfg = Config::parse(
+                std::path::Path::new("dialers.yaml"),
+                &format!(
+                    "config: {{data-dir: state}}\ninbounds: [{{name: in, type: mixed, listen: '127.0.0.1:1'}}]\noutbounds:\n  - {{name: a b, type: tailscale}}\n  - {second}\nroute: ['MATCH,DIRECT']"
+                ),
+            )?;
+            // As with the command line option.
+            cfg.config.data_dir = Some("other".into());
+            let groups = Groups::new(cfg.outbounds.iter().map(|n| n.name.clone()), vec![])?;
+            Dialers::new(&cfg, &groups, None, None)
+        };
+        let dialers = build("{name: c, type: tailscale, state-dir: x}").unwrap();
+        let dir = |name: &str| dialers.nodes[name].option("state-dir").cloned();
+        assert_eq!(dir("a b"), Some("other/tailscale/a_b".into()));
+        assert_eq!(dir("c"), Some("./x".into()));
+        assert!(build("{name: a_b, type: tailscale}").is_err());
+        assert!(build("{name: c, type: tailscale, exit-node: ''}").is_err());
+    }
+
+    #[test]
     fn rejects_invalid_defaults_and_permissions() {
         for extra in [
             "dialer-proxy: b",
@@ -293,6 +315,7 @@ route: [ 'MATCH,v' ]
             source: "127.0.0.1:1".parse().unwrap(),
             host: "example.org".into(),
             port: 443,
+            ingress: Default::default(),
         };
         let reply = calibox_transport::TcpReply {
             ok: b"OK",
@@ -339,6 +362,41 @@ route: [ 'MATCH,v' ]
         assert!(relay.await.unwrap_err().is_cancelled());
         assert_eq!(timeout(WAIT, upstream.read(&mut ok)).await??, 0);
         assert_eq!(timeout(WAIT, app.read(&mut ok)).await??, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wireguard_needs_a_dialer_with_udp() -> Result<()> {
+        let build = |kind: &str| {
+            let yaml = format!(
+                r#"
+inbounds:
+  - {{name: app, type: socks5, listen: '127.0.0.1:1080'}}
+outbounds:
+  - {{name: hop, type: {kind}, server: 127.0.0.1, port: 1234}}
+  - name: wg
+    type: wireguard
+    server: 127.0.0.1
+    port: 51820
+    private-key: '{}'
+    public-key: '{}'
+    addresses: [10.0.0.2/32]
+    dialer-proxy: hop
+route: ['MATCH,wg']
+"#,
+                format!("{}=", "A".repeat(43)),
+                format!("{}=", "B".repeat(42) + "A"),
+            );
+            let cfg = Config::parse(std::path::Path::new("test.yaml"), &yaml)?;
+            let groups = Groups::new(
+                cfg.outbounds.iter().map(|n| n.name.clone()),
+                selectors(&cfg)?,
+            )?;
+            Dialers::new(&cfg, &groups, None, None)
+        };
+        assert!(build("socks5").is_ok());
+        let error = build("http").err().expect("HTTP has no UDP").to_string();
+        assert!(error.contains("wg requires UDP from dialer hop"), "{error}");
         Ok(())
     }
 
@@ -438,6 +496,7 @@ route: ['MATCH,a']
                 source: "127.0.0.1:0".parse().unwrap(),
                 host: "tcp.test".into(),
                 port: tcp_addr.port(),
+                ingress: Default::default(),
             })
             .await?;
         stream.write_all(b"hi").await?;
@@ -450,6 +509,7 @@ route: ['MATCH,a']
                 source: "127.0.0.1:0".parse().unwrap(),
                 host: "udp.test".into(),
                 port: udp_addr.port(),
+                ingress: Default::default(),
             })
             .await?
             .expect("direct dialer must support UDP");
@@ -659,6 +719,7 @@ route: ['MATCH,DIRECT']
             source: "127.0.0.1:12345".parse().unwrap(),
             host: "127.0.0.1".into(),
             port: 80,
+            ingress: Default::default(),
         };
 
         // 1. Proxy outbound with its own bind-address: 127.0.0.4
@@ -793,6 +854,7 @@ route: ['MATCH,pick']
                         source: addr,
                         host: addr.ip().to_string(),
                         port: addr.port(),
+                        ingress: Default::default(),
                     })
                     .await?;
                 let stream = (stream.as_ref() as &dyn std::any::Any)

@@ -94,15 +94,6 @@ impl QuicReassembler {
     }
 }
 
-/// Parse a QUIC v1/v2 Initial packet, decrypt its CRYPTO frames, and extract the TLS ClientHello SNI.
-pub fn parse_quic_initial(packet: &[u8]) -> Option<String> {
-    let mut reassembler = QuicReassembler::new();
-    match reassembler.feed(packet) {
-        TlsParse::Domain(domain) => Some(domain),
-        _ => None,
-    }
-}
-
 enum LongPacket {
     Initial {
         plaintext: Vec<u8>,

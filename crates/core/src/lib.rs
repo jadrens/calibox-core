@@ -1,6 +1,10 @@
 mod dialer;
 pub use dialer::Dialer;
 pub mod icmp;
+mod ingress;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub use ingress::{interface_name, packet_info};
+pub use ingress::{Ingress, Tagged};
 pub mod net;
 pub mod privilege;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -27,6 +31,7 @@ pub struct Flow {
     /// Original domain or IP literal, without brackets. Never resolve in an inbound.
     pub host: String,
     pub port: u16,
+    pub ingress: Ingress,
 }
 
 /// Optional bytes an inbound wants written to a raw `TcpStream` once the
@@ -113,8 +118,18 @@ pub trait Handler: Send + Sync {
             .ok_or_else(|| anyhow::anyhow!("UDP unavailable"))?;
         udp::exchange(session, payload).await
     }
+    /// Answers a DNS message with what the network behind this outbound knows. If `any` is
+    /// false, names that do not belong to that network give `None`. This is also the answer if
+    /// the network is not connected yet, unless `wait` is set.
+    async fn query_dns(&self, _query: Vec<u8>, _any: bool, _wait: bool) -> Result<Option<Vec<u8>>> {
+        anyhow::bail!("this outbound has no DNS of its own")
+    }
     async fn ping_icmp(&self, _req: icmp::IcmpEchoRequest) -> Result<icmp::IcmpEchoReply> {
         anyhow::bail!("ICMP forwarding unavailable")
+    }
+    /// Whether the interface, the DSCP and the mark in [`Flow::ingress`] are of use.
+    fn wants_ingress(&self) -> bool {
+        false
     }
     /// Invoked when the host's physical network topology changes or wakes from sleep,
     /// allowing pooled transports (QUIC, XUDP, FullCone, DNS) to evict stale sockets.

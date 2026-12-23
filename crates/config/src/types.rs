@@ -162,74 +162,49 @@ pub struct Artifact {
     #[serde(default)]
     pub enable_auto: Option<bool>,
     #[serde(default)]
-    pub interval: Option<UpdateInterval>,
+    pub interval: UpdateInterval,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Updates {
     pub enable_auto: bool,
-    pub interval: UpdateInterval,
     pub core: Option<Artifact>,
     pub geoip: Option<Artifact>,
     pub geosite: Option<Artifact>,
+    pub asn: Option<Artifact>,
     pub ui: Option<Artifact>,
 }
 
-impl Default for Updates {
-    fn default() -> Self {
-        Self {
-            enable_auto: false,
-            interval: UpdateInterval::DEFAULT,
-            core: None,
-            geoip: None,
-            geosite: None,
-            ui: None,
-        }
-    }
-}
-
 impl Updates {
+    /// Every configured source with its name.
+    pub fn sources(&self) -> impl Iterator<Item = (&'static str, &Artifact)> {
+        [
+            ("core", &self.core),
+            ("geoip", &self.geoip),
+            ("geosite", &self.geosite),
+            ("asn", &self.asn),
+            ("ui", &self.ui),
+        ]
+        .into_iter()
+        .filter_map(|(kind, artifact)| Some((kind, artifact.as_ref()?)))
+    }
+
     pub fn same_sources(&self, other: &Self) -> bool {
-        fn url_of(a: &Option<Artifact>) -> Option<&str> {
-            a.as_ref().map(|x| x.url.as_str())
-        }
-        url_of(&self.core) == url_of(&other.core)
-            && url_of(&self.geoip) == url_of(&other.geoip)
-            && url_of(&self.geosite) == url_of(&other.geosite)
-            && url_of(&self.ui) == url_of(&other.ui)
-    }
-
-    pub fn core_schedule(&self) -> Option<std::time::Duration> {
-        let artifact = self.core.as_ref()?;
-        artifact
-            .enable_auto
-            .unwrap_or(self.enable_auto)
-            .then(|| artifact.interval.unwrap_or(self.interval).as_duration())
-    }
-
-    pub fn geo_schedule(&self) -> Option<std::time::Duration> {
-        let (Some(ip), Some(site)) = (&self.geoip, &self.geosite) else {
-            return None;
+        let urls = |updates: &Self| -> Vec<_> {
+            updates
+                .sources()
+                .map(|(kind, artifact)| (kind, artifact.url.clone()))
+                .collect()
         };
-        let enabled = ip
-            .enable_auto
-            .or(site.enable_auto)
-            .unwrap_or(self.enable_auto);
-        enabled.then(|| {
-            ip.interval
-                .or(site.interval)
-                .unwrap_or(self.interval)
-                .as_duration()
-        })
+        urls(self) == urls(other)
     }
 
-    pub fn ui_schedule(&self) -> Option<std::time::Duration> {
-        let artifact = self.ui.as_ref()?;
-        artifact
-            .enable_auto
-            .unwrap_or(self.enable_auto)
-            .then(|| artifact.interval.unwrap_or(self.interval).as_duration())
+    /// The sources that update themselves, each with its own interval.
+    pub fn schedules(&self) -> impl Iterator<Item = (&'static str, std::time::Duration)> {
+        self.sources()
+            .filter(|(_, artifact)| artifact.enable_auto.unwrap_or(self.enable_auto))
+            .map(|(kind, artifact)| (kind, artifact.interval.as_duration()))
     }
 }
 
@@ -318,11 +293,75 @@ impl<'de> Deserialize<'de> for BindAddresses {
     }
 }
 
+/// One listening address. An inbound with several has one entry for each, with the same name.
 #[derive(Deserialize, Clone)]
 pub struct Inbound {
     pub listen: SocketAddr,
+    /// Whether this is not the first address of the inbound.
+    #[serde(skip)]
+    pub extra: bool,
     #[serde(flatten)]
     pub node: Node,
+}
+
+const MAX_LISTEN: usize = 256;
+
+pub(crate) fn inbounds<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Inbound>, D::Error> {
+    use serde::de::Error;
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Listen {
+        One(String),
+        List(Vec<String>),
+    }
+    #[derive(Deserialize)]
+    struct Raw {
+        listen: Listen,
+        #[serde(flatten)]
+        node: Node,
+    }
+    let mut out = Vec::new();
+    for Raw { listen, node } in Vec::<Raw>::deserialize(d)? {
+        let specs = match listen {
+            Listen::One(spec) => vec![spec],
+            Listen::List(specs) => specs,
+        };
+        let mut addresses = Vec::new();
+        for spec in &specs {
+            listen_addresses(spec, &mut addresses)
+                .map_err(|error| D::Error::custom(format!("inbound {}: {error}", node.name)))?;
+        }
+        if addresses.is_empty() {
+            return Err(D::Error::custom(format!("inbound {}: listen is empty", node.name)));
+        }
+        out.extend(addresses.into_iter().enumerate().map(|(index, listen)| Inbound {
+            listen,
+            extra: index > 0,
+            node: node.clone(),
+        }));
+    }
+    Ok(out)
+}
+
+/// Reads an address with ports such as `127.0.0.1:1080/2000-2010`.
+fn listen_addresses(spec: &str, out: &mut Vec<SocketAddr>) -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    let invalid = || format!("invalid listen address {spec:?}");
+    let (ip, ports) = spec.rsplit_once(':').with_context(invalid)?;
+    for range in ports.split('/') {
+        let (first, last) = range.split_once('-').unwrap_or((range, range));
+        let address = |port: &str| {
+            format!("{}:{}", ip.trim(), port.trim()).parse::<SocketAddr>().with_context(invalid)
+        };
+        let (first, last) = (address(first)?, address(last)?);
+        ensure!(first.port() <= last.port(), "reversed port range in {spec:?}");
+        ensure!(
+            out.len() + usize::from(last.port() - first.port()) < MAX_LISTEN,
+            "more than {MAX_LISTEN} listen addresses"
+        );
+        out.extend((first.port()..=last.port()).map(|port| SocketAddr::new(first.ip(), port)));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -355,14 +394,6 @@ pub enum Mode {
     Direct,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum ProcessMode {
-    Strict,
-    Always,
-    Off,
-}
-
 #[derive(Default, Clone, Copy, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum LogLevel {
@@ -393,16 +424,20 @@ pub struct CoreConfig {
     pub data_dir: Option<PathBuf>,
     pub mode: Mode,
     pub log_level: LogLevel,
-    pub find_process_mode: Option<ProcessMode>,
-    #[serde(rename = "enable-persist-runtime-config")]
-    pub persist_runtime_config: bool,
-    #[serde(rename = "enable-save-test-history")]
-    pub save_test_history: bool,
+    pub persist: PersistConfig,
     #[serde(rename = "enable-unified-delay")]
     pub unified_delay: bool,
     #[serde(default)]
     pub on_unprivileged: OnUnprivilegedConfig,
     pub updates: Updates,
+}
+
+/// What is saved in databases in `data-dir`.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct PersistConfig {
+    pub test_history: bool,
+    pub runtime_config: bool,
 }
 
 fn default_true() -> bool {
@@ -485,6 +520,7 @@ pub struct Config {
     pub api: ApiConfig,
     #[serde(default)]
     pub users: Vec<User>,
+    #[serde(deserialize_with = "inbounds")]
     pub inbounds: Vec<Inbound>,
     #[serde(default)]
     pub outbounds: Vec<Node>,

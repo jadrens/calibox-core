@@ -4,7 +4,7 @@ use crate::stats::{Decision, Relookup};
 use anyhow::{Context as _, Result, ensure};
 use calibox_config::Mode;
 use calibox_dns::Resolver;
-use calibox_route::{Context, OwnerLookup};
+use calibox_route::{Context, Origin, OwnerLookup};
 use calibox_transport::{Flow, Handler, Stream};
 use std::{sync::Arc, time::Duration};
 use tokio::time::timeout;
@@ -92,6 +92,73 @@ impl Dispatcher {
         }
     }
 
+    /// What the rules and the connection list need to know about the owner of a socket.
+    pub(crate) fn owner_lookup(&self) -> OwnerLookup {
+        let routing = self.routing.load();
+        let needed = if routing.mode == Mode::Rule {
+            self.router.owner_lookup()
+        } else {
+            OwnerLookup::default()
+        };
+        OwnerLookup {
+            process: routing.process.wanted(needed.process),
+            uid: self.find.find_uid.wanted(needed.uid),
+            gid: self.find.find_gid.wanted(needed.gid),
+            mark: needed.mark,
+        }
+    }
+
+    fn detects_protocol(&self) -> bool {
+        self.routing.load().mode == Mode::Rule && self.router.uses_protocol()
+    }
+
+    pub(crate) fn tcp_plan(&self, flow: &Flow, pre: &PreSniff) -> Option<calibox_sniffer::TcpPlan> {
+        let ip = pre.original.map(|s| s.ip());
+        let host = pre.known_host();
+        let plan = self
+            .sniffer
+            .tcp_plan(flow.source, ip, host, flow.port, pre.is_mapped());
+        if self.detects_protocol() {
+            self.sniffer.detect_tcp(plan, flow.source, ip)
+        } else {
+            plan
+        }
+    }
+
+    pub(crate) fn udp_plan(&self, flow: &Flow, pre: &PreSniff) -> Option<calibox_sniffer::UdpPlan> {
+        let ip = pre.original.map(|s| s.ip());
+        let host = pre.known_host();
+        let plan = self
+            .sniffer
+            .udp_plan(flow.source, ip, host, flow.port, pre.is_mapped());
+        if self.detects_protocol() {
+            self.sniffer.detect_udp(plan, flow.source, ip)
+        } else {
+            plan
+        }
+    }
+
+    /// The remote address of the client's own socket. A client of a proxy inbound is connected to
+    /// the listener, and the kernel gives both ends of a connection to an own address that address.
+    pub(super) fn client_peer(
+        &self,
+        flow: &Flow,
+        original: Option<std::net::SocketAddr>,
+    ) -> Option<std::net::SocketAddr> {
+        match flow.ingress.port {
+            // Android asks the system with the destination.
+            Some(port)
+                if !cfg!(target_os = "android")
+                    && !self.tproxy_inbounds.contains(&flow.inbound) =>
+            {
+                let mut peer = flow.source;
+                peer.set_port(port);
+                Some(peer)
+            }
+            _ => original,
+        }
+    }
+
     pub(super) async fn dispatch(
         &self,
         flow: &mut Flow,
@@ -101,12 +168,8 @@ impl Dispatcher {
     ) -> Result<Decision> {
         let source = flow.source;
         let routing = self.routing.load();
-        let lookup = (self.stats.ops().resolve_owner)(
-            routing.mode,
-            routing.process,
-            self.router.owner_lookup(),
-        );
-        let platform = (lookup != OwnerLookup::None).then(|| self.platform.clone());
+        let lookup = self.owner_lookup();
+        let platform = lookup.any().then(|| self.platform.clone());
         let router = self.router.clone();
         let inbound = flow.inbound.clone();
         let user_identity = flow
@@ -116,7 +179,7 @@ impl Dispatcher {
         let user_name = user_identity.as_ref().map(|u| u.name.clone());
         let port = flow.port;
 
-        let sniff_host = sniffed.as_ref().map(|s| s.domain.clone());
+        let sniff_host = sniffed.as_ref().and_then(|s| s.domain.clone());
         let sniff_proto = sniffed.as_ref().map(|s| s.protocol.as_str());
         let override_dest = sniffed.as_ref().is_some_and(|s| s.override_destination);
         if pre.unmapped_fake_ip {
@@ -146,15 +209,24 @@ impl Dispatcher {
         } else {
             pre.original.map(|s| s.ip())
         };
-        let original = pre.original;
+        let peer = self.client_peer(flow, pre.original);
 
         let mut owner = if let Some(os) = platform {
-            let need_process = lookup == OwnerLookup::Process;
-            tokio::task::spawn_blocking(move || os.owner(source, original, network, need_process))
+            // `/proc` only shows the GID of a process, not that of a socket.
+            let need_process = lookup.process || lookup.gid;
+            tokio::task::spawn_blocking(move || os.owner(source, peer, network, need_process))
                 .await?
         } else {
             None
         };
+        if let Some(owner) = &mut owner {
+            // Some of it is found along the way.
+            if !lookup.process {
+                (owner.name, owner.path) = (None, None);
+            }
+            owner.gid = owner.gid.filter(|_| lookup.gid);
+            owner.mark = owner.mark.filter(|_| lookup.mark);
+        }
         let ctx = Context {
             ip: route_ip,
             host: route_host,
@@ -165,8 +237,16 @@ impl Dispatcher {
             user_id: user_identity.and_then(|u| u.id.map(|id| id.to_string())),
             network: network.into(),
             process: owner.as_mut().and_then(|o| o.path.take()),
+            origin: Origin {
+                port: flow.ingress.port,
+                interface: flow.ingress.interface.as_deref().map(str::to_owned),
+                dscp: flow.ingress.dscp,
+                mark: flow.ingress.mark.or(owner.as_ref().and_then(|o| o.mark)),
+                gid: owner.as_ref().and_then(|o| o.gid),
+                protocol: sniff_proto,
+            },
         };
-        let uid = owner.as_ref().map(|o| o.uid);
+        let uid = owner.as_ref().filter(|_| lookup.uid).map(|o| o.uid);
         let process = owner.and_then(|o| o.name);
         let path = ctx.process.clone();
         let (target, rule) = match routing.mode {

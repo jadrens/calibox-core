@@ -29,7 +29,9 @@ fn main() -> Result<()> {
             .with(
                 tracing_subscriber::fmt::layer().with_filter(
                     tracing_subscriber::filter::filter_fn(|meta| {
-                        calibox_webapi::monitor::allows_tracing_level(meta.level())
+                        // Reports every idle WireGuard peer as an error.
+                        !meta.target().starts_with("boringtun")
+                            && calibox_webapi::monitor::allows_tracing_level(meta.level())
                     }),
                 ),
             )
@@ -43,7 +45,10 @@ fn main() -> Result<()> {
     let mut check = false;
     let mut workdir: Option<PathBuf> = None;
     let mut ext_ctl: Option<String> = None;
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
+    if args.next_if(|arg| arg == "convert").is_some() {
+        return calibox::convert_cli::run(args);
+    }
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-c" | "-f" | "--config" => {
@@ -59,7 +64,7 @@ fn main() -> Result<()> {
             }
             "-h" | "--help" => {
                 println!(
-                    "{} [-c|-f config.yaml] [-d workdir] [-ext-ctl addr] [--check]",
+                    "{0} [-c|-f config.yaml] [-d workdir] [-ext-ctl addr] [--check]\n{0} convert --help",
                     env!("CARGO_PKG_NAME")
                 );
                 return Ok(());

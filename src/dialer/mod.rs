@@ -108,6 +108,7 @@ impl Dialers {
         let mut direct_handlers = BTreeMap::new();
         let mut direct_lab_handlers = BTreeMap::new();
         let mut nodes = BTreeMap::new();
+        let mut state_dirs = HashSet::new();
         for node in &cfg.outbounds {
             match node.kind.as_str() {
                 "direct" => {
@@ -167,7 +168,16 @@ impl Dialers {
                     direct_names.remove(&node.name);
                     direct_handlers.remove(&node.name);
                     direct_lab_handlers.remove(&node.name);
-                    nodes.insert(node.name.clone(), node.clone());
+                    let mut node = node.clone();
+                    if node.kind == "tailscale" {
+                        let dir = node.resolve_state_dir(cfg.config.data_dir.as_deref())?;
+                        ensure!(
+                            state_dirs.insert(dir),
+                            "Tailscale outbound {} needs a state-dir of its own",
+                            node.name
+                        );
+                    }
+                    nodes.insert(node.name.clone(), node);
                 }
             }
         }

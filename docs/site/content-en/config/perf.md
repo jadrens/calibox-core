@@ -8,6 +8,11 @@ sidebar_position: 3
 ```yaml
 perf:
   profile: client
+  route:
+    find-process: on-demand
+    find-uid: on-demand
+    find-gid: on-demand
+    find-geoasn: on-demand
   ip-matcher: auto
   domain-matcher: auto
   checksum: auto
@@ -66,6 +71,10 @@ CPU features are detected once at startup (AVX2 or SSE2 on x86_64, NEON on aarch
 **`profile`**: `string`
 
 The preset that provides the defaults. Default value is `client`, with the compatibility alias `balanced`. The 10 available values are `low-mem` (alias `low-memory`), `low-compute`, `client-lite`, `client`, `client-heavy`, `server-lite`, `server`, `server-heavy`, `max-throughput` and `dynamic`.
+
+**`route`**: [`object`](#perf-route)
+
+What is looked up for the routing rules. The defaults are the same for every `profile`.
 
 **`ip-matcher`**: `string`
 
@@ -276,6 +285,47 @@ The size of the anti-replay sliding window, in packets. The valid range is `64â€
 **`adtp-slab-pool-kb`**: `integer`
 
 The memory budget of the ADTP slab buffer pool, in KiB. The valid range is `0â€“65536`. `0` disables the pool. The default depends on `profile`.
+
+## `perf.route`
+
+```yaml
+perf:
+  route:
+    find-process: on-demand
+    find-uid: on-demand
+    find-gid: on-demand
+    find-geoasn: on-demand
+```
+
+Each field is one of:
+
+- `on-demand`: only if a rule needs it, including rules added at runtime at a `SLOT`. This is the default.
+- `always`: also without such a rule, for example to see the process of every connection in the web UI.
+- `off`: never.
+
+**`find-process`**: `string`
+
+The name and path of the process that opened a connection, for `PROCESS-*` and `LUA` rules. Rules of the modes `global` and `direct` are not used, so `on-demand` finds nothing there. If it is not looked up, the name and path are empty and `PROCESS-*` rules do not match. It can be changed at runtime with [`PATCH /configs`](/docs/other/webapi/configs/).
+
+[`stats.apps`](/docs/config/stats/) only lists apps whose process or UID was looked up. Set `always` to list all of them.
+
+**`find-uid`**: `string`
+
+The user ID, for `UID` and `LUA` rules. If it is not looked up, the UID is unknown and `UID` rules do not match.
+
+**`find-gid`**: `string`
+
+The group ID, for `GID` rules. If it is not looked up, the GID is unknown and `GID` rules do not match.
+
+**`find-geoasn`**: `string`
+
+The [ASN database](/docs/config/route/#asn-database), for `IP-ASN` and `SRC-IP-ASN` rules. `always` loads it at startup even without such a rule, and the file must exist. With `off`, it is never loaded, every rule with such a condition is left out, and new ones are refused at runtime. In a `RULE-SET` or `SUB-RULE` file, only the line with the condition is left out. The setting does not apply to `dns-filter`.
+
+### eBPF Process Lookup
+
+On Linux, an eBPF program that records which process opens a socket makes the lookup take microseconds instead of milliseconds. It is loaded automatically when lookups are needed, and removed when calibox exits. It needs Linux 5.15 or later with BTF and cgroup v2, and `CAP_BPF`, `CAP_PERFMON` and `CAP_NET_ADMIN`. It is not used in a container with its own PID namespace. Without it, and for sockets that were opened before it was loaded, calibox searches `/proc`; the result is the same.
+
+Unless calibox runs as `root` with all capabilities, finding the names of processes of other users needs `CAP_SYS_PTRACE`, and without eBPF also `CAP_DAC_READ_SEARCH`.
 
 ## Profiles
 
