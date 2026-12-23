@@ -1734,7 +1734,7 @@ mod qos_tests {
         let dispatcher = engine.dispatcher();
         let mut flow = flow(host, 80);
         let pre = dispatcher.prepare(&flow).await.unwrap();
-        let decision = dispatcher.dispatch(&mut flow, pre, "tcp", None).await.unwrap();
+        let decision = dispatcher.dispatch(&mut flow, pre, "tcp", None, None).await.unwrap();
         !Arc::ptr_eq(&dispatcher.tcp_outbound(&decision), &engine.nodes["DIRECT"])
     }
 
@@ -2039,7 +2039,7 @@ mod dns_route_tests {
                 };
                 let dispatcher = engine.dispatcher();
                 let pre = dispatcher.prepare(&flow).await?;
-                let decision = dispatcher.dispatch(&mut flow, pre, "tcp", None).await?;
+                let decision = dispatcher.dispatch(&mut flow, pre, "tcp", None, None).await?;
                 assert_eq!(flow.host, ip);
                 Result::<_>::Ok((decision.chains[0].clone(), decision.sniff_host))
             };
@@ -2073,7 +2073,7 @@ mod dns_route_tests {
                 protocol: calibox_sniffer::Protocol::Tls,
                 override_destination: false,
             });
-            let decision = dispatcher.dispatch(&mut flow, pre, "tcp", sniffed).await?;
+            let decision = dispatcher.dispatch(&mut flow, pre, "tcp", sniffed, None).await?;
             Result::<_>::Ok((decision.chains[0].clone(), flow.host))
         };
         let exit = |host: &str| ("exit".to_owned(), host.to_owned());
@@ -2132,7 +2132,7 @@ mod dns_route_tests {
         let dispatcher = engine.dispatcher();
         let pre = dispatcher.prepare(&flow).await?;
         assert_eq!(query(&engine, later).await, EXIT);
-        let decision = dispatcher.dispatch(&mut flow, pre, "tcp", None).await?;
+        let decision = dispatcher.dispatch(&mut flow, pre, "tcp", None, None).await?;
         assert_eq!(decision.sniff_host.as_deref(), Some(routed));
         assert_eq!(flow.host, routed);
         Ok(())
@@ -2332,7 +2332,7 @@ mod find_tests {
                 ingress: Default::default(),
             };
             let pre = dispatcher.prepare(&flow).await.unwrap();
-            let decision = dispatcher.dispatch(&mut flow, pre, "tcp", None).await.unwrap();
+            let decision = dispatcher.dispatch(&mut flow, pre, "tcp", None, None).await.unwrap();
             assert_eq!(decision.process.is_some(), decision.path.is_some());
             let lookups = self.platform.0.load(Ordering::Relaxed) - before;
             assert!(self.engine.needs_owner() || lookups == 0);
@@ -2436,6 +2436,290 @@ mod find_tests {
         let view = Control::route_rules(&s.engine).unwrap();
         assert_eq!(view["inactive"][0]["id"], stored.id);
         assert!(view["inactive"][0]["reason"].as_str().unwrap().contains("find-geoasn"));
+        Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod protocol_tests {
+    use super::*;
+    use crate::platform::Native;
+    use calibox_transport::TcpReply;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream, UdpSocket};
+    use tokio::time::Instant;
+
+    const WAIT: Duration = Duration::from_millis(1000);
+    const HELLO: &[u8] = b"220 hello";
+    const STUN: [u8; 20] = [0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9];
+
+    /// How a connection gets into the engine.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Entry {
+        /// A socket of a proxy inbound.
+        Socket,
+        /// TUN, encrypted inbounds and other systems.
+        Stream,
+        /// With capture, which reads the first data as well.
+        Captured,
+    }
+
+    async fn listen() -> TcpListener {
+        for port in 22300..22400 {
+            if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await {
+                return listener;
+            }
+        }
+        panic!("no free port");
+    }
+
+    struct Setup {
+        _dir: tempfile::TempDir,
+        engine: Arc<Engine>,
+        entry: Entry,
+        /// Reached through `DIRECT`.
+        target: TcpListener,
+        /// The server of the outbound `trap`.
+        trap: TcpListener,
+    }
+
+    impl Setup {
+        /// `<port>` in the options and rules is the port of the target.
+        async fn new(entry: Entry, options: &str, rules: &[&str]) -> Result<Self> {
+            let dir = tempfile::tempdir()?;
+            std::fs::write(
+                dir.path().join("ssh.lua"),
+                "return function(f) return f.protocol == 'ssh' end",
+            )?;
+            let (target, trap) = (listen().await, listen().await);
+            let yaml = format!(
+                "config: {{data-dir: '{}'}}\ncapture: {{enable: {}}}\ninbounds: [{{name: local, type: socks5, listen: '127.0.0.1:1080'}}]\ndns: {{enable: false}}\noutbounds: [{{name: trap, type: socks5, server: 127.0.0.1, port: {}}}]\nroute: {}\n{options}\n",
+                dir.path().display(),
+                entry == Entry::Captured,
+                trap.local_addr()?.port(),
+                json!(rules),
+            )
+            .replace("<port>", &target.local_addr()?.port().to_string());
+            let cfg = Config::parse(&dir.path().join("test.yaml"), &yaml)?;
+            let engine = Arc::new(Engine::build(&cfg, Arc::new(Native), false, None)?);
+            assert_eq!(engine.mitm.as_ref().is_some_and(|m| m.is_active()), entry == Entry::Captured);
+            Ok(Self { _dir: dir, engine, entry, target, trap })
+        }
+
+        async fn connect(&self) -> Result<Stream> {
+            let target = self.target.local_addr()?;
+            let mut flow = Flow {
+                user: None,
+                inbound: "local".into(),
+                source: "127.0.0.1:50000".parse()?,
+                host: target.ip().to_string(),
+                port: target.port(),
+                ingress: Default::default(),
+            };
+            if self.entry != Entry::Socket {
+                return Ok(self.engine.open_tcp(flow).await?.0);
+            }
+            let inbound = listen().await;
+            let client = TcpStream::connect(inbound.local_addr()?).await?;
+            let (socket, source) = inbound.accept().await?;
+            flow.source = source;
+            let engine = self.engine.clone();
+            tokio::spawn(async move {
+                let reply = TcpReply { ok: b"ok", err: b"no" };
+                engine.relay_tcp(socket, flow, reply).await
+            });
+            Ok(Box::new(client))
+        }
+
+        /// Sends the parts one after the other. Returns where the connection went and how long that
+        /// took. `DIRECT` has to get exactly these parts, and the client the answer of the server.
+        async fn send(&self, parts: &[&[u8]]) -> Result<(&'static str, Duration)> {
+            let sent = parts.concat();
+            let start = Instant::now();
+            let client = async {
+                let mut stream = self.connect().await?;
+                if self.entry == Entry::Socket {
+                    let mut reply = [0; 2];
+                    stream.read_exact(&mut reply).await?;
+                    assert_eq!(&reply, b"ok");
+                }
+                for part in parts {
+                    stream.write_all(part).await?;
+                    stream.flush().await?;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                let mut hello = [0; HELLO.len()];
+                stream.read_exact(&mut hello).await?;
+                assert_eq!(hello, HELLO);
+                Result::<_>::Ok(stream)
+            };
+            let server = async {
+                let (mut stream, _) = self.target.accept().await?;
+                let took = start.elapsed();
+                stream.write_all(HELLO).await?;
+                let mut got = vec![0; sent.len()];
+                stream.read_exact(&mut got).await?;
+                assert!(got == sent, "the data changed");
+                Result::<_>::Ok((stream, took))
+            };
+            let direct = async {
+                let (client, (server, took)) = tokio::try_join!(client, server)?;
+                drop((client, server));
+                Result::<_>::Ok(("DIRECT", took))
+            };
+            timeout(Duration::from_secs(10), async {
+                tokio::select! {
+                    direct = direct => direct,
+                    trap = self.trap.accept() => trap.map(|_| ("trap", start.elapsed())).map_err(Into::into),
+                }
+            })
+            .await?
+        }
+    }
+
+    fn options(find: &str, sniff: &str) -> String {
+        format!(
+            "sniffer: {{enable: true, timeout: {}, sniff: {sniff}, enable-override-destination: false}}\nperf: {{sniff: {find}}}",
+            WAIT.as_millis()
+        )
+    }
+
+    async fn tcp(entry: Entry) -> Result<()> {
+        let always = "{find-server-first-protocol: always}";
+        let off = "{find-server-first-protocol: off}";
+        let bulk = vec![7; 300_000];
+        let ssh: &[&[u8]] = &[b"SS", b"H-2.0-test\r\n", &bulk];
+        let http: &[&[u8]] = &[b"GET / HTT", b"P/1.1\r\nHost: a.test\r\n\r\n", &bulk];
+        let silent: &[&[u8]] = &[];
+        let before = &["DST-PORT,<port>,DIRECT", "PROTOCOL,ssh,trap", "MATCH,trap"][..];
+        let hit = &["PROTOCOL,ssh,DIRECT", "MATCH,trap"][..];
+        let miss = &["PROTOCOL,ssh,trap", "MATCH,DIRECT"][..];
+        let lua = &["LUA,ssh.lua,DIRECT", "MATCH,trap"][..];
+        let lua_miss = &["LUA,ssh.lua,trap", "MATCH,DIRECT"][..];
+        let both = &["AND,((PROTOCOL,http),(DOMAIN,a.test)),DIRECT", "MATCH,trap"][..];
+        let domain = "{http: {ports: [<port>]}}";
+        for (find, sniff, rules, parts, target, waits) in [
+            // On demand by default.
+            ("{}", "{}", before, silent, "DIRECT", false),
+            ("{}", "{}", before, ssh, "DIRECT", false),
+            ("{}", "{}", miss, silent, "DIRECT", true),
+            ("{}", "{}", hit, ssh, "DIRECT", false),
+            ("{}", "{}", miss, ssh, "trap", false),
+            ("{}", "{}", hit, http, "trap", false),
+            ("{}", "{}", lua, ssh, "DIRECT", false),
+            ("{}", "{}", lua_miss, silent, "DIRECT", true),
+            // The domain is read first, whatever the rules are, and shows the protocol.
+            ("{}", domain, both, http, "DIRECT", false),
+            ("{}", domain, before, silent, "DIRECT", true),
+            ("{}", domain, miss, silent, "DIRECT", true),
+            (always, "{}", before, silent, "DIRECT", true),
+            (always, "{}", &["MATCH,DIRECT"], silent, "DIRECT", true),
+            (always, "{}", hit, ssh, "DIRECT", false),
+            (off, "{}", miss, silent, "DIRECT", false),
+            (off, "{}", miss, ssh, "DIRECT", false),
+            (off, "{}", lua, ssh, "trap", false),
+            (off, domain, both, http, "trap", false),
+        ] {
+            // The capture answers for the server, and does not pass on data that is not HTTP.
+            if entry == Entry::Captured && parts == http && target == "DIRECT" {
+                continue;
+            }
+            let setup = Setup::new(entry, &options(find, sniff), rules).await?;
+            let case = format!("{entry:?} {find} {sniff} {rules:?}");
+            let (went, took) = setup.send(parts).await.with_context(|| case.clone())?;
+            assert_eq!(went, target, "{case}");
+            assert_eq!(took >= WAIT, waits, "{case}: {took:?}");
+            // Nothing waits twice.
+            assert!(took < WAIT + WAIT * 3 / 4, "{case}: {took:?}");
+        }
+        let options = options(always, "{}").replace("enable: true", "enable: false");
+        let setup = Setup::new(entry, &options, hit).await?;
+        assert_eq!(setup.send(ssh).await?.0, "trap");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn detects_the_protocol_of_a_socket() -> Result<()> {
+        tcp(Entry::Socket).await
+    }
+
+    #[tokio::test]
+    async fn detects_the_protocol_of_a_stream() -> Result<()> {
+        tcp(Entry::Stream).await
+    }
+
+    /// The capture needs more stack than a test thread has in debug builds.
+    #[test]
+    fn detects_the_protocol_of_a_captured_stream() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let thread = std::thread::Builder::new().stack_size(8 << 20);
+        thread.spawn(move || runtime.block_on(tcp(Entry::Captured)))?.join().unwrap()
+    }
+
+    /// Scripts run on blocking threads, of which there can be few.
+    #[test]
+    fn a_silent_client_occupies_no_blocking_thread() -> Result<()> {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        runtime.enable_all().max_blocking_threads(1).build()?.block_on(async {
+            let rules = ["LUA,ssh.lua,trap", "MATCH,DIRECT"];
+            let setup = Setup::new(Entry::Stream, &options("{}", "{}"), &rules).await?;
+            let free = async {
+                tokio::time::sleep(WAIT / 4).await;
+                timeout(WAIT / 4, tokio::task::spawn_blocking(|| ())).await??;
+                Ok(())
+            };
+            let ((went, took), ()) = tokio::try_join!(setup.send(&[]), free)?;
+            assert_eq!(went, "DIRECT");
+            assert!(took >= WAIT);
+            Ok(())
+        })
+    }
+
+    #[tokio::test]
+    async fn detects_the_protocol_of_datagrams() -> Result<()> {
+        let hit = &["PROTOCOL,stun,DIRECT", "MATCH,REJECT"][..];
+        let before = &["DST-PORT,<port>,REJECT", "PROTOCOL,stun,DIRECT"][..];
+        let lua = &["LUA,ssh.lua,REJECT", "PROTOCOL,stun,DIRECT"][..];
+        // Whether the session opens before the first packet, and whether that one arrives.
+        for (find, rules, opens, arrives) in [
+            ("on-demand", hit, true, true),
+            ("on-demand", before, false, false),
+            ("on-demand", lua, true, true),
+            ("always", hit, true, true),
+            ("always", before, true, false),
+            ("off", hit, false, false),
+        ] {
+            let case = format!("{find} {rules:?}");
+            let options = options(&format!("{{find-server-first-protocol: {find}}}"), "{}");
+            let setup = Setup::new(Entry::Stream, &options, rules).await?;
+            let port = setup.target.local_addr()?.port();
+            let target = UdpSocket::bind(("127.0.0.1", port)).await?;
+            let flow = Flow {
+                user: None,
+                inbound: "local".into(),
+                source: "127.0.0.1:50000".parse()?,
+                host: "127.0.0.1".into(),
+                port,
+                ingress: Default::default(),
+            };
+            let session = setup.engine.associate(flow).await;
+            assert_eq!(session.is_ok(), opens, "{case}");
+            let Ok(Some(mut session)) = session else {
+                continue;
+            };
+            assert_eq!(session.send(STUN.to_vec()).await.is_ok(), arrives, "{case}");
+            if !arrives {
+                continue;
+            }
+            session.send(b"second".to_vec()).await?;
+            let mut buffer = [0; 64];
+            for expected in [&STUN[..], b"second"] {
+                let (len, peer) = timeout(WAIT, target.recv_from(&mut buffer)).await??;
+                assert_eq!(&buffer[..len], expected, "{case}");
+                target.send_to(b"answer", peer).await?;
+            }
+            assert_eq!(timeout(WAIT, session.recv()).await??, b"answer", "{case}");
+        }
         Ok(())
     }
 }

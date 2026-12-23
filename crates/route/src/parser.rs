@@ -202,7 +202,7 @@ impl<'a> Parser<'a> {
                     names.iter().all(|name| PROTOCOLS.contains(&name.as_str())),
                     "unknown protocol"
                 );
-                Predicate::Origin(OriginTest::Protocol(names))
+                Predicate::Protocol(names)
             }
             "DST-GEOIP" | "SRC-GEOIP" => Predicate::GeoIp {
                 matcher: self.geo.ip(self.data_dir, value)?,

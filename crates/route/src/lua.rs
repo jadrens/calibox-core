@@ -160,7 +160,7 @@ impl Scripts {
         metadata.set("in_interface", ctx.origin.interface.as_deref())?;
         metadata.set("dscp", ctx.origin.dscp)?;
         metadata.set("fwmark", ctx.origin.mark.or(flow.owner.mark))?;
-        metadata.set("protocol", ctx.origin.protocol)?;
+        metadata.set("protocol", flow.protocol.flatten())?;
         metadata.set("process_name", flow.owner.name.as_deref())?;
         metadata.set(
             "process_path",
@@ -239,6 +239,7 @@ mod tests {
             ctx: &ctx,
             owner: &crate::Owner::default(),
             known: OwnerLookup::ALL,
+            protocol: Some(None),
             domain: Some("example.org"),
             labels: &crate::domain_set::Labels::new("example.org"),
             ip: None,
