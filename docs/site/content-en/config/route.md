@@ -117,7 +117,7 @@ A file can contain further `SUB-RULE` rules, but not `SLOT`.
 
 - With such a rule, the first data of every connection is checked, on all ports. `sniffer.sniff` only limits where domains are read. `skip-src-address` and `skip-dst-address` still apply.
 - `tls`, `http`, `ssh` and `dns` are recognized over TCP, `quic`, `dtls` and `dns` over UDP, and `stun` over both.
-- If the server speaks first, as in SMTP or MySQL, the connection is delayed by `sniffer.timeout` (`100` ms by default).
+- If the server speaks first, the connection is delayed. The delay is about `10` ms on the [usual ports](/docs/config/sniffer/#defaults-order) of such protocols, and `sniffer.timeout` (`100` ms by default) on other ports. SSH clients usually send first and are not delayed.
 - DNS queries that the core answers itself (`dns.enable-dns-hijack`) never reach `route`.
 
 ## ASN Database

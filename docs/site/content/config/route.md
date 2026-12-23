@@ -121,7 +121,7 @@ payload:
 
 - 存在此类规则时，会检查所有端口上每个连接的首批数据．`sniffer.sniff` 只限制在哪些端口读取域名．`skip-src-address` 和 `skip-dst-address` 仍然生效．
 - TCP 可识别 `tls`、`http`、`ssh` 和 `dns`，UDP 可识别 `quic`、`dtls` 和 `dns`，两者都可识别 `stun`．
-- SMTP、MySQL 等由服务端先发送数据的连接会延迟 `sniffer.timeout`（默认 `100` 毫秒）．
+- 由服务端先发送数据的连接会有延迟．在此类协议的[常用端口](/docs/config/sniffer/#mo-ren-xie-yi-yu-zhi-xing-shun-xu)上约延迟 `10` 毫秒，在其他端口上延迟 `sniffer.timeout`（默认 `100` 毫秒）．SSH 客户端通常先发送数据，不会延迟．
 - 由内核直接应答的 DNS 查询（`dns.enable-dns-hijack`）不会进入 `route`．
 
 ## ASN 数据库
