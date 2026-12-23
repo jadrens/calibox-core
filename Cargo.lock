@@ -480,6 +480,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "calibox-bpf"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aya-obj",
+ "flate2",
+ "libc",
+]
+
+[[package]]
 name = "calibox-config"
 version = "0.1.0"
 dependencies = [
@@ -514,6 +524,7 @@ dependencies = [
  "calibox-qos",
  "calibox-route",
  "calibox-sniffer",
+ "calibox-sock-owner",
  "calibox-tcp-cc",
  "calibox-transport",
  "calibox-tun",
@@ -823,6 +834,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "calibox-sock-owner"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aya-obj",
+ "calibox-bpf",
+ "calibox-linux",
+ "calibox-transport",
+ "libc",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "calibox-ss"
 version = "0.1.0"
 dependencies = [
@@ -898,7 +923,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aya-obj",
- "flate2",
+ "calibox-bpf",
  "libc",
  "object",
  "tracing",

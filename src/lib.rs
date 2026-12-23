@@ -513,6 +513,10 @@ impl Runtime {
                 );
             }
         }
+        // Before any traffic arrives, because it does not know sockets that are older.
+        if !check && engine.needs_owner() {
+            platform::start_process_lookup();
+        }
         Ok(Services {
             cfg,
             engine: Arc::new(engine),
@@ -1325,6 +1329,9 @@ impl reload::Generation for Services {
         }
         *current = Arc::downgrade(&self.engine);
         drop(current);
+        if !self.engine.needs_owner() {
+            platform::stop_process_lookup();
+        }
         let next_updates = Some(self.cfg.config.updates.clone());
         runtime.updates_schedule.send_if_modified(|cur| {
             if *cur != next_updates {

@@ -836,6 +836,9 @@ impl Engine {
         }
         Ok(account)
     }
+    pub(crate) fn needs_owner(&self) -> bool {
+        self.dispatcher().owner_lookup() != calibox_route::OwnerLookup::None
+    }
     pub(crate) fn dispatcher(&self) -> Dispatcher {
         Dispatcher {
             _dns_route: self.dns_route.clone(),

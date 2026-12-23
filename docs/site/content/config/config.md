@@ -65,7 +65,9 @@ config:
 
 查询连接所属进程的方式．可选值为 `always`、`strict` 和 `off`．启用 API 时默认为 `always`，否则默认为 `strict`．
 
-`/proc` 以 `hidepid` 挂载时，跨 UID 读取需要 `CAP_SYS_PTRACE` 或 `root`．
+在 Linux 上，由 eBPF 程序记录打开 socket 的进程，查找耗时从毫秒级降到微秒级．需要查找时自动加载，calibox 退出后自动移除．需要 Linux 5.15 及以上、BTF、cgroup v2，以及 `CAP_BPF`、`CAP_PERFMON` 和 `CAP_NET_ADMIN`．在有独立 PID 命名空间的容器中不使用．未加载时，以及对加载前已打开的 socket，改为搜索 `/proc`，结果相同．
+
+除非以拥有全部 capability 的 `root` 运行，否则查找其他用户的进程名需要 `CAP_SYS_PTRACE`，不使用 eBPF 时还需要 `CAP_DAC_READ_SEARCH`．
 
 **`enable-persist-runtime-config`**: `boolean`
 
