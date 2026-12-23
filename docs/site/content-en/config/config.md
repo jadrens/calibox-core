@@ -10,9 +10,9 @@ config:
   data-dir: .
   mode: rule
   log-level: info
-  find-process-mode: always
-  enable-persist-runtime-config: false
-  enable-save-test-history: false
+  persist:
+    test-history: false
+    runtime-config: false
   enable-unified-delay: false
   on-unprivileged:
     default: error
@@ -41,7 +41,7 @@ config:
       url: 'https://updates.example.org/ui.zip'
 ```
 
-Global settings for the data directory, logging, process lookup, persistence and online updates.
+Global settings for the data directory, logging, persistence and online updates.
 
 **`data-dir`**: `string`
 
@@ -61,21 +61,9 @@ The routing mode. Default value is `rule`. Available values:
 
 The log level. Default value is `info`. Available values: `debug`, `info`, `warning` (alias `warn`), `error`, `silent`. The `RUST_LOG` environment variable overrides this option.
 
-**`find-process-mode`**: `string`
+**`persist`**: [`object`](#config-persist)
 
-Controls process lookup. Available values: `always`, `strict`, `off`. The default is `always` when the API is enabled, and `strict` otherwise.
-
-On Linux, an eBPF program that records which process opens a socket makes the lookup take microseconds instead of milliseconds. It is loaded automatically when lookups are needed, and removed when calibox exits. It needs Linux 5.15 or later with BTF and cgroup v2, and `CAP_BPF`, `CAP_PERFMON` and `CAP_NET_ADMIN`. It is not used in a container with its own PID namespace. Without it, and for sockets that were opened before it was loaded, calibox searches `/proc`; the result is the same.
-
-Unless calibox runs as `root` with all capabilities, finding the names of processes of other users needs `CAP_SYS_PTRACE`, and without eBPF also `CAP_DAC_READ_SEARCH`.
-
-**`enable-persist-runtime-config`**: `boolean`
-
-Whether to save changes made through `PATCH /configs` to `<data-dir>/config.db`. Default value is `false`.
-
-**`enable-save-test-history`**: `boolean`
-
-Whether to save delay test results to `<data-dir>/history.db`. Up to 10 entries are kept per target. Default value is `false`.
+What is saved to databases in `data-dir`. Optional.
 
 **`enable-unified-delay`**: `boolean`
 
@@ -93,6 +81,23 @@ The value is either an object or one of these strings:
 **`updates`**: [`object`](#config-updates)
 
 Online updates for the core, Geo data and the web UI. Optional.
+
+## `config.persist`
+
+```yaml
+config:
+  persist:
+    test-history: false
+    runtime-config: false
+```
+
+**`test-history`**: `boolean`
+
+Whether to save delay test results to `<data-dir>/history.db`. Up to 10 entries are kept per target. Default value is `false`.
+
+**`runtime-config`**: `boolean`
+
+Whether to save changes made through `PATCH /configs` to `<data-dir>/config.db`. Default value is `false`.
 
 ## `config.on-unprivileged`
 

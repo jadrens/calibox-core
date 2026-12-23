@@ -64,7 +64,7 @@ Returns the active connections and the traffic totals. A normal HTTP request get
 | `metadata.host` | Destination, a domain or an IP |
 | `metadata.destinationIP` | Destination if `host` is an IP, otherwise empty |
 | `metadata.sniffHost` | Domain found by the [sniffer](/docs/config/sniffer/), otherwise empty |
-| `metadata.process`, `processPath`, `uid` | The app that opened the connection. Empty or `null` if unknown |
+| `metadata.process`, `processPath`, `uid` | The app that opened the connection. Empty or `null` if unknown or [not looked up](/docs/config/perf/#perf-route) |
 
 An `interval` out of range gives `400`, also without a WebSocket. With both `stats.connections` and `stats.apps` off, connections are not listed.
 

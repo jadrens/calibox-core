@@ -1837,7 +1837,8 @@ fn prepare_profile(raw: &str, validation_path: &Path, opts: &PrepareOptions) -> 
     apply_stats_overrides(&mut out, &opts.stats)?;
     if let Some(persist) = opts.persist_runtime_config {
         let cfg_obj = ensure_object(&mut out, "config")?;
-        cfg_obj.insert("enable-persist-runtime-config".to_owned(), json!(persist));
+        let persist_obj = ensure_object(cfg_obj, "persist")?;
+        persist_obj.insert("runtime-config".to_owned(), json!(persist));
     }
 
     let rendered = to_yaml_string(&Value::Object(out));
@@ -2038,14 +2039,14 @@ fn convert_clash(clash: &Map<String, Value>, opts: &PrepareOptions) -> Result<Ma
         Some(Value::Bool(false)) => Some("off"),
         Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
             "off" => Some("off"),
-            "strict" => Some("strict"),
+            "strict" => Some("on-demand"),
             "always" => Some("always"),
             _ => None,
         },
         _ => None,
     };
     if let Some(fpm) = fpm {
-        core_cfg.insert("find-process-mode".to_owned(), json!(fpm));
+        out.insert("perf".to_owned(), json!({"route": {"find-process": fpm}}));
     }
     if let Some(level) = clash.get("log-level").and_then(Value::as_str) {
         let mapped = match level.trim().to_ascii_lowercase().as_str() {
@@ -6208,13 +6209,13 @@ rules:
         )
         .unwrap();
         let parsed_doc = parse_yaml_document(&prepared).unwrap();
-        assert_eq!(parsed_doc["config"]["find-process-mode"], json!("off"));
+        assert_eq!(parsed_doc["perf"]["route"]["find-process"], json!("off"));
         assert_eq!(parsed_doc["config"]["log-level"], json!("warning"));
 
         let cfg = Config::parse(Path::new("cfg.yaml"), &prepared).unwrap();
         assert_eq!(
-            cfg.config.find_process_mode,
-            Some(calibox_config::ProcessMode::Off)
+            cfg.perf.route.find_process,
+            calibox_config::FindMode::Off
         );
         assert_eq!(cfg.dns.ns, vec!["https://223.5.5.5/dns-query"]);
         assert!(cfg.dns.proxy_ns.is_empty());

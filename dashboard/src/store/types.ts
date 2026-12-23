@@ -98,7 +98,7 @@ export type ClashGeneralConfig = {
   'external-controller'?: string;
   mode: string;
   'mode-list'?: string[];
-  'find-process-mode'?: string;
+  'find-process'?: string;
   'log-level'?: string;
   sniffing?: boolean;
   'unified-delay'?: boolean;

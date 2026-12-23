@@ -53,7 +53,7 @@ Client / Kernel
 | `proxy.tun` 自建设备 / `auto-route` / `auto-redirect` / `tproxy` / `adtp-ftcp-tun` | `CAP_NET_ADMIN` |
 | `adtp-ftcp-mimic`（eBPF `TCX`/`XDP`） | `CAP_BPF` + `CAP_NET_ADMIN`（+ `CAP_NET_RAW`） |
 | `cb_bbr*` / `cb_brutal` (eBPF `struct_ops`) | root, `CAP_BPF` + `CAP_PERFMON` + `CAP_NET_ADMIN` |
-| eBPF 进程查找（`find-process-mode`） | `CAP_BPF` + `CAP_PERFMON` + `CAP_NET_ADMIN` |
+| eBPF 进程查找（[`perf.route`](/docs/config/perf/#perf-route)） | `CAP_BPF` + `CAP_PERFMON` + `CAP_NET_ADMIN` |
 | 其他用户的进程名 | `CAP_SYS_PTRACE`（无 eBPF 时另需 `CAP_DAC_READ_SEARCH`） |
 
 ## systemd 服务模板

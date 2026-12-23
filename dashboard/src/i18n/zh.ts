@@ -251,7 +251,7 @@ export const data: Record<keyof typeof enData, string> = {
   show_secret: '显示密钥',
   hide_secret: '隐藏密钥',
   mode: '路由模式',
-  find_process_mode: '进程匹配模式',
+  find_process: '进程查找',
   unified_delay: '统一延迟计算 (Unified Delay)',
   stats_persist: '持久化流量统计 (stat.db)',
   stats_connections: '按连接与节点统计流量',
