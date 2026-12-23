@@ -95,5 +95,5 @@ sniffer:
 每个连接依次经过 DNS 劫持、Fake-IP 反查、`skip-*` 过滤、嗅探决策和 `route` 匹配．
 
 - `route` 中的 [`PROTOCOL`](/docs/config/route/#xie-yi-shi-bie) 规则检查所有端口，不限于上表的端口，还可识别不含域名的 `dtls`、`ssh`、`dns` 和 `stun`．
-- 对于由服务端先发送数据的协议，如果端口在嗅探范围内，或连接匹配到 `PROTOCOL` 或 `LUA` 规则，则最多等待一次 `timeout`．何时识别协议由 [`perf.sniff`](/docs/config/perf/#perf-sniff) 控制．
+- 对于由服务端先发送数据的协议，如果端口在嗅探范围内，或连接匹配到 `PROTOCOL` 或 `LUA` 规则，则等待一次 `timeout`．在此类协议的常用端口上，等待首批数据的时间只有约 `10` 毫秒：`21`、`23`、`25`、`110`、`119`、`143`、`587`、`2525`、`3306` 和 `5900–5909`．何时识别协议由 [`perf.sniff`](/docs/config/perf/#perf-sniff) 控制．
 - 在 `GET /connections` 的返回中，`metadata.host` 为出站目标，`metadata.sniffHost` 为嗅探结果．

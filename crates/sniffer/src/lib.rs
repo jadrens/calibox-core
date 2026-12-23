@@ -75,6 +75,15 @@ impl CompiledProtocol {
     }
 }
 
+/// How long to wait for the client on a port where the server usually speaks first.
+const SERVER_FIRST_WAIT: Duration = Duration::from_millis(10);
+
+/// FTP, Telnet, SMTP, POP3, NNTP, IMAP, MySQL and VNC. SSH is not listed because its clients
+/// send their banner without waiting for the server.
+fn server_speaks_first(port: u16) -> bool {
+    matches!(port, 21 | 23 | 25 | 110 | 119 | 143 | 587 | 2525 | 3306 | 5900..=5909)
+}
+
 /// Compiled protocol sniffer shared across engine sessions.
 #[derive(Clone, Debug)]
 pub struct Sniffer {
@@ -152,6 +161,15 @@ impl Sniffer {
         self.timeout
     }
 
+    /// How long to wait for the first data. The rest has [`Self::timeout`] in total.
+    pub fn first_wait(&self, plan: &TcpPlan) -> Duration {
+        if plan.server_first {
+            self.timeout.min(SERVER_FIRST_WAIT)
+        } else {
+            self.timeout
+        }
+    }
+
     fn should_inspect(
         &self,
         source: SocketAddr,
@@ -212,6 +230,7 @@ impl Sniffer {
             tls_override,
             http_override,
             detect: false,
+            server_first: server_speaks_first(port),
         })
     }
 
@@ -312,12 +331,14 @@ impl Sniffer {
         plan: Option<TcpPlan>,
         source: SocketAddr,
         original_ip: Option<IpAddr>,
+        port: u16,
     ) -> Option<TcpPlan> {
         if self.is_skipped_address(source, original_ip) {
             return plan;
         }
         Some(TcpPlan {
             detect: true,
+            server_first: server_speaks_first(port),
             ..plan.unwrap_or_default()
         })
     }
@@ -342,6 +363,7 @@ impl Sniffer {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TcpPlan {
     detect: bool,
+    server_first: bool,
     tls_override: Option<bool>,
     http_override: Option<bool>,
 }
@@ -1013,7 +1035,7 @@ mod tests {
         let plan = |source: &str, port| {
             let source = source.parse().unwrap();
             let plan = sniffer.tcp_plan(source, ip, "192.0.2.1", port, false);
-            sniffer.detect_tcp(plan, source, ip)
+            sniffer.detect_tcp(plan, source, ip, port)
         };
         assert_eq!(plan("10.0.0.9:1", 22), None);
         let ssh = plan("10.0.0.1:1", 22).unwrap();

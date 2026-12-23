@@ -238,7 +238,7 @@ impl Dispatcher {
             .sniffer
             .tcp_plan(flow.source, ip, host, flow.port, pre.is_mapped());
         if self.detects_first(plan.is_some()) {
-            self.sniffer.detect_tcp(plan, flow.source, ip)
+            self.sniffer.detect_tcp(plan, flow.source, ip, flow.port)
         } else {
             plan
         }
@@ -262,7 +262,7 @@ impl Dispatcher {
     pub(crate) fn tcp_detection(&self, flow: &Flow, pre: &PreSniff) -> Option<calibox_sniffer::TcpPlan> {
         let ip = pre.original.map(|s| s.ip());
         self.detects_on_demand()
-            .then(|| self.sniffer.detect_tcp(None, flow.source, ip))?
+            .then(|| self.sniffer.detect_tcp(None, flow.source, ip, flow.port))?
     }
 
     /// See [`Self::tcp_detection`].
