@@ -118,7 +118,7 @@ A file can contain further `SUB-RULE` rules, but not `SLOT`.
 
 - The first data of a connection is checked when it reaches such a rule or a `LUA` rule, on all ports. [`perf.sniff`](/docs/config/perf/#perf-sniff) can change that. `sniffer.sniff` only limits where domains are read. `skip-src-address` and `skip-dst-address` still apply.
 - `tls`, `http`, `ssh` and `dns` are recognized over TCP, `quic`, `dtls` and `dns` over UDP, and `stun` over both.
-- If the server speaks first, as in SMTP or MySQL, a connection that reaches the rule waits for `sniffer.timeout` (`100` ms by default) at most. To avoid that, decide it with an earlier rule such as `DST-PORT,25/3306,DIRECT`.
+- If the server speaks first, a connection that reaches the rule waits. It waits about `10` ms on the [usual ports](/docs/config/sniffer/#defaults-order) of such protocols, and `sniffer.timeout` (`100` ms by default) on other ports. SSH clients usually send first and do not wait. To avoid the wait, decide the connection with an earlier rule such as `DST-PORT,25/3306,DIRECT`.
 - DNS queries that the core answers itself (`dns.enable-dns-hijack`) never reach `route`.
 
 ## ASN Database
