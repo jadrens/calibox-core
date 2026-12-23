@@ -39,9 +39,9 @@ WireGuard 服务端，任何 WireGuard 客户端都可以连接．它在用户�
 
 必填，填写 `wireguard`．
 
-**`listen`**: `string`
+**`listen`**: `字符串或字符串列表`
 
-监听地址，格式为 `IP:port`．必填．端口 `< 1024` 时需要 `CAP_NET_BIND_SERVICE`．
+监听地址，格式为 `IP:port`．必填．可以写[多个端口](/docs/config/inbounds/#多个端口)．端口 `< 1024` 时需要 `CAP_NET_BIND_SERVICE`．
 
 **`interface-name`**: `string`
 

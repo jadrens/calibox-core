@@ -872,13 +872,7 @@ impl Engine {
         let dispatcher = self.dispatcher();
         let pre = dispatcher.prepare(&flow).await?;
         if self.routing.load().sniffing
-            && let Some(plan) = self.sniffer.udp_plan(
-                flow.source,
-                pre.original.map(|s| s.ip()),
-                pre.known_host(),
-                flow.port,
-                pre.is_mapped(),
-            )
+            && let Some(plan) = dispatcher.udp_plan(&flow, &pre)
         {
             return Ok(Some(Box::new(crate::sniff::SniffingUdp::new(
                 dispatcher,

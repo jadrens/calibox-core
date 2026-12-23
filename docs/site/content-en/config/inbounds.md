@@ -29,3 +29,21 @@ A list of inbound listeners. Required. Must not be empty. Unknown fields are rej
 | `hy2` | [Hysteria 2](/docs/config/inbounds/hysteria2/) |
 | `vless` | [VLESS](/docs/config/inbounds/vless/) |
 | `wireguard` | [WireGuard](/docs/config/inbounds/wireguard/) |
+
+## Several Ports
+
+Every inbound can listen on several ports or addresses:
+
+```yaml
+inbounds:
+  - name: local
+    type: mixed
+    listen: '127.0.0.1:1080/2000-2010'
+  - name: dual
+    type: socks5
+    listen: ['127.0.0.1:1081', '[::1]:1081']
+```
+
+- `/` separates ports, and `-` is a range. At most `256` addresses are allowed for one inbound.
+- All ports share the name, the users and the settings. Use [`IN-PORT`](/docs/config/route/) in `route` to tell them apart.
+- `proxy.system-proxy` uses the first one.

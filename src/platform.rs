@@ -7,6 +7,8 @@ pub struct SocketOwner {
     pub uid: u32,
     pub name: Option<String>,
     pub path: Option<std::path::PathBuf>,
+    pub gid: Option<u32>,
+    pub mark: Option<u32>,
 }
 use std::net::SocketAddr;
 

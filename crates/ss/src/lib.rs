@@ -291,6 +291,7 @@ fn inbound_flow(name: &str, source: SocketAddr, target: &Address) -> Result<Flow
         host,
         port,
         source,
+        ingress: Default::default(),
     })
 }
 

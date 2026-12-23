@@ -18,6 +18,7 @@ pub(super) struct GeoData {
     geoip: Option<Index>,
     geosite: Option<Index>,
     mmdb: Option<Arc<Database>>,
+    asn: Option<Arc<Database>>,
     countries: HashMap<String, (Arc<IpSet>, bool)>,
     sites: HashMap<String, Arc<DomainSet>>,
 }
@@ -29,6 +30,7 @@ impl GeoData {
             geoip: None,
             geosite: None,
             mmdb: None,
+            asn: None,
             countries: HashMap::new(),
             sites: HashMap::new(),
         }
@@ -55,6 +57,31 @@ impl GeoIp {
             Backend::Mmdb(db, code) => country_matches(db, ip, code),
         };
         matched != self.invert
+    }
+}
+
+/// Autonomous systems, looked up in an MMDB.
+pub(crate) struct Asn {
+    db: Arc<Database>,
+    numbers: Vec<u32>,
+}
+
+impl Asn {
+    pub(crate) fn contains(&self, ip: IpAddr) -> bool {
+        // MaxMind has a number, IPinfo a string such as "AS13335".
+        #[derive(serde::Deserialize)]
+        struct Record<'a> {
+            autonomous_system_number: Option<u32>,
+            #[serde(borrow)]
+            asn: Option<&'a str>,
+        }
+        let Ok(Some(record)) = self.db.lookup::<Record>(ip) else {
+            return false;
+        };
+        record
+            .autonomous_system_number
+            .or_else(|| record.asn?.trim_start_matches("AS").parse().ok())
+            .is_some_and(|number| self.numbers.contains(&number))
     }
 }
 
@@ -96,6 +123,29 @@ fn country_matches(db: &Database, ip: IpAddr, code: &str) -> bool {
 }
 
 impl GeoData {
+    pub(super) fn asn(&mut self, dir: &Path, value: &str) -> Result<Asn> {
+        let numbers = value
+            .split('/')
+            .map(|number| {
+                let number = number.trim();
+                let digits = number.strip_prefix("AS").unwrap_or(number);
+                digits.parse().context("invalid ASN")
+            })
+            .collect::<Result<_>>()?;
+        let db = match &self.asn {
+            Some(db) => db.clone(),
+            None => {
+                let names = ["ASN.mmdb", "GeoLite2-ASN.mmdb", "GeoIP2-ASN.mmdb"];
+                let path = find_file(dir, &names)?
+                    .with_context(|| format!("no ASN.mmdb in {}", dir.display()))?;
+                let db =
+                    Reader::open_readfile(&path).with_context(|| path.display().to_string())?;
+                self.asn.insert(Arc::new(db)).clone()
+            }
+        };
+        Ok(Asn { db, numbers })
+    }
+
     pub(super) fn ip(&mut self, dir: &Path, value: &str) -> Result<GeoIp> {
         let (code, mut invert) = selector(value)?;
         let backend = if code == "lan" {
@@ -137,7 +187,7 @@ impl GeoData {
                             "geoip.mmdb",
                         ],
                     )?
-                    .context("GEOIP group missing from geoip.dat and no MMDB available")?;
+                    .context("DST-GEOIP group missing from geoip.dat and no MMDB available")?;
                     self.mmdb = Some(Arc::new(
                         Reader::open_readfile(&path).with_context(|| path.display().to_string())?,
                     ));
@@ -261,10 +311,10 @@ pub fn validate_geo_file(path: &Path, kind: GeoFileKind) -> Result<()> {
         match kind {
             GeoFileKind::Ip => {
                 for cidr in Country::decode(raw)
-                    .with_context(|| format!("GEOIP group {code}"))?
+                    .with_context(|| format!("geo group {code}"))?
                     .cidrs
                 {
-                    cidr.net().with_context(|| format!("GEOIP group {code}"))?;
+                    cidr.net().with_context(|| format!("geo group {code}"))?;
                 }
             }
             GeoFileKind::Site => {
@@ -316,7 +366,7 @@ impl Cidr {
         let ip = match self.ip.len() {
             4 => IpAddr::from(<[u8; 4]>::try_from(self.ip.as_ref())?),
             16 => IpAddr::from(<[u8; 16]>::try_from(self.ip.as_ref())?),
-            size => bail!("invalid GEOIP address length {size}"),
+            size => bail!("invalid DST-GEOIP address length {size}"),
         };
         Ok(IpNet::new(ip, self.prefix.try_into()?)?)
     }

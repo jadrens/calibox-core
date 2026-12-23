@@ -1510,3 +1510,37 @@ route: ['MATCH,DIRECT']
     cfg.inbounds.retain(|i| i.node.name == "server");
     assert_eq!(cfg.allow_lan(), None);
 }
+
+#[test]
+fn an_inbound_can_listen_on_several_ports() {
+    let parse = |listen: &str, more: &str| {
+        let text = format!(
+            "inbounds: [{{name: a, type: mixed, listen: {listen}}}{more}]\n\
+             outbounds: [{{name: direct, type: direct}}]\nroute: ['MATCH,direct']"
+        );
+        Config::parse(std::path::Path::new("test.yaml"), &text)
+    };
+    let list = "['127.0.0.1:1080/2000-2002', '[::1]:1080']";
+    let cfg = parse(list, "").unwrap();
+    let listen: Vec<_> = cfg.inbounds.iter().map(|i| i.listen.to_string()).collect();
+    assert_eq!(
+        listen,
+        ["127.0.0.1:1080", "127.0.0.1:2000", "127.0.0.1:2001", "127.0.0.1:2002", "[::1]:1080"]
+    );
+    assert!(cfg.inbounds.iter().all(|i| i.node.name == "a"));
+    assert_eq!(cfg.inbound("a").unwrap().listen.port(), 1080);
+    assert_eq!(parse("'127.0.0.1:1080'", "").unwrap().inbounds.len(), 1);
+    for bad in [
+        "[]",
+        "'127.0.0.1'",
+        "'127.0.0.1:1080/'",
+        "'127.0.0.1:20-10'",
+        "'127.0.0.1:0'",
+        "'127.0.0.1:1000-9000'",
+        "'127.0.0.1:1080/1080'",
+    ] {
+        assert!(parse(bad, "").is_err(), "{bad}");
+    }
+    assert!(parse(list, ", {name: a, type: mixed, listen: '127.0.0.1:9'}").is_err());
+    assert!(parse(list, ", {name: b, type: mixed, listen: '127.0.0.1:2001'}").is_err());
+}

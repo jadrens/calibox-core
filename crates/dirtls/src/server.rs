@@ -710,6 +710,7 @@ impl Server {
                         inbound,
                         host: opened.host,
                         port: opened.port,
+                        ingress: Default::default(),
                     })
                     .await?;
                 let seed = self
@@ -895,7 +896,7 @@ impl Server {
                         calibox_transport::net::apply_tcp_congestion(&client, cc, r.cc_scope);
                     }
                     let server = server.clone();
-                    let handler = handler.clone();
+                    let handler = calibox_transport::Tagged::accepted(&handler, &client);
                     let name = name.clone();
                     tokio::spawn(async move {
                         let _permit = permit;

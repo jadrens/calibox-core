@@ -69,6 +69,7 @@ fn flow(host: &str) -> Flow {
         source: "127.0.0.1:12345".parse().unwrap(),
         host: host.into(),
         port: 8443,
+        ingress: Default::default(),
     }
 }
 

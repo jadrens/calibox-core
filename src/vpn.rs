@@ -79,6 +79,8 @@ impl Platform for Host {
                 uid,
                 name,
                 path: None,
+                gid: None,
+                mark: None,
             });
         }
         let mut info = calibox_linux::socket_owner(source, network, inspect_process)?;

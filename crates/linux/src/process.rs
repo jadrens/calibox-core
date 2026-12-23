@@ -24,16 +24,22 @@ pub struct SocketOwner {
     pub uid: u32,
     pub path: Option<PathBuf>,
     pub name: Option<String>,
+    /// Effective group of the process.
+    pub gid: Option<u32>,
+    /// `SO_MARK` of the socket. Needs `CAP_NET_ADMIN`.
+    pub mark: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Socket {
     inode: u64,
     uid: u32,
+    mark: u32,
 }
 
 const NETLINK_SOCK_DIAG: libc::c_int = 4;
 const SOCK_DIAG_BY_FAMILY: u16 = 20;
+const INET_DIAG_MARK: u16 = 15;
 const NLMSG_NOOP: u16 = 0x1;
 const NLMSG_ERROR: u16 = 0x2;
 const NLMSG_DONE: u16 = 0x3;
@@ -47,6 +53,21 @@ const TCP_LISTEN: u8 = 10;
 
 static DIAG_DENIED: AtomicBool = AtomicBool::new(false);
 static DIAG_SEQ: AtomicU32 = AtomicU32::new(1);
+
+/// A 32-bit netlink attribute, or 0.
+fn attribute(mut data: &[u8], kind: u16) -> u32 {
+    while data.len() >= 4 {
+        let len = u16::from_ne_bytes([data[0], data[1]]) as usize;
+        if len < 4 || len > data.len() {
+            break;
+        }
+        if u16::from_ne_bytes([data[2], data[3]]) == kind && len == 8 {
+            return u32::from_ne_bytes(data[4..8].try_into().unwrap());
+        }
+        data = data.get((len + 3) & !3..).unwrap_or_default();
+    }
+    0
+}
 
 struct DiagClient {
     fd: OwnedFd,
@@ -200,6 +221,7 @@ impl DiagClient {
                         {
                             let uid = u32::from_ne_bytes(msg[64..68].try_into().unwrap());
                             let inode = u32::from_ne_bytes(msg[68..72].try_into().unwrap()) as u64;
+                            let mark = attribute(&rx[off + 16 + 72..off + len], INET_DIAG_MARK);
                             if inode != 0 {
                                 let addr = if idiag_family == libc::AF_INET as u8 {
                                     Some(IpAddr::V4(Ipv4Addr::new(
@@ -214,7 +236,7 @@ impl DiagClient {
                                 if let Some(addr) = addr {
                                     candidates.record(
                                         addr,
-                                        Socket { inode, uid },
+                                        Socket { inode, uid, mark },
                                         target_ip,
                                         udp,
                                     );
@@ -373,6 +395,8 @@ pub fn socket_owner(
         uid: socket.uid,
         path: None,
         name: None,
+        gid: None,
+        mark: Some(socket.mark).filter(|mark| *mark != 0),
     };
     if inspect_process {
         populate_process(socket.inode, socket.uid, &mut info);
@@ -459,7 +483,7 @@ fn socket(line: &str, port: u16, udp: bool) -> Option<(IpAddr, Socket)> {
     if inode == 0 {
         return None;
     }
-    Some((parse_ip(address)?.to_canonical(), Socket { inode, uid }))
+    Some((parse_ip(address)?.to_canonical(), Socket { inode, uid, mark: 0 }))
 }
 
 // Linux prints each 32-bit word in host byte order, including in tcp6/udp6.
@@ -486,6 +510,7 @@ struct CachedInodeOwner {
     fd_link_path: PathBuf,
     path: Option<PathBuf>,
     name: Option<String>,
+    gid: Option<u32>,
 }
 
 fn inode_cache() -> &'static Mutex<HashMap<u64, CachedInodeOwner>> {
@@ -505,6 +530,7 @@ fn populate_process(inode: u64, expected_uid: u32, info: &mut SocketOwner) {
         if fs::read_link(&entry.fd_link_path).is_ok_and(|link| link == target) {
             info.path = entry.path;
             info.name = entry.name;
+            info.gid = entry.gid;
             return;
         }
         let mut guard = inode_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -547,6 +573,7 @@ fn try_inspect_pid(pid: &Path, inode: u64, target: &Path, info: &mut SocketOwner
     };
     let path = fs::read_link(pid.join("exe")).ok().map(normalize_exe_path);
     let name = process_name(pid, path.as_deref());
+    let gid = effective_gid(pid);
     // The process may have exited or reused the descriptor during lookup.
     if (path.is_some() || name.is_some()) && fs::read_link(&fd).is_ok_and(|link| link == target) {
         let mut guard = inode_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -559,13 +586,21 @@ fn try_inspect_pid(pid: &Path, inode: u64, target: &Path, info: &mut SocketOwner
                 fd_link_path: fd,
                 path: path.clone(),
                 name: name.clone(),
+                gid,
             },
         );
         info.path = path;
         info.name = name;
+        info.gid = gid;
         return true;
     }
     false
+}
+
+fn effective_gid(pid: &Path) -> Option<u32> {
+    let status = fs::read_to_string(pid.join("status")).ok()?;
+    let line = status.lines().find_map(|line| line.strip_prefix("Gid:"))?;
+    line.split_ascii_whitespace().nth(1)?.parse().ok()
 }
 
 fn normalize_exe_path(path: PathBuf) -> PathBuf {

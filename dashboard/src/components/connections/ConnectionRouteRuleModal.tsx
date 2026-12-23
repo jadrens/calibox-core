@@ -223,7 +223,7 @@ export default function ConnectionRouteRuleModal({
             />
           </div>
 
-          {composer.matchType === 'IP-CIDR' ? (
+          {composer.matchType === 'DST-IP-CIDR' ? (
             <div className={s.checkboxRow}>
               <Switch
                 size="mini"

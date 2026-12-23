@@ -439,7 +439,7 @@ export type ConnectionRuleMatchType =
   | 'DOMAIN-SUFFIX'
   | 'DOMAIN'
   | 'DOMAIN-KEYWORD'
-  | 'IP-CIDR'
+  | 'DST-IP-CIDR'
   | 'PROCESS-NAME'
   | 'DST-PORT';
 
@@ -447,7 +447,7 @@ export const CONNECTION_RULE_MATCH_TYPES: ConnectionRuleMatchType[] = [
   'DOMAIN-SUFFIX',
   'DOMAIN',
   'DOMAIN-KEYWORD',
-  'IP-CIDR',
+  'DST-IP-CIDR',
   'PROCESS-NAME',
   'DST-PORT',
 ];
@@ -568,14 +568,14 @@ export function deriveConnectionRuleSuggestions(conn: FormattedConn): Connection
     'DOMAIN-SUFFIX': rootDomain || domain,
     DOMAIN: domain,
     'DOMAIN-KEYWORD': keyword,
-    'IP-CIDR': ipCidr,
+    'DST-IP-CIDR': ipCidr,
     'PROCESS-NAME': processName,
     'DST-PORT': dstPort,
   };
 
   let defaultType: ConnectionRuleMatchType = 'DOMAIN-SUFFIX';
   if (byType['DOMAIN-SUFFIX']) defaultType = 'DOMAIN-SUFFIX';
-  else if (byType['IP-CIDR']) defaultType = 'IP-CIDR';
+  else if (byType['DST-IP-CIDR']) defaultType = 'DST-IP-CIDR';
   else if (byType['PROCESS-NAME']) defaultType = 'PROCESS-NAME';
   else defaultType = 'DST-PORT';
 
@@ -593,8 +593,8 @@ export function buildRouteRuleExpression(
   const cleanPayload = payload.trim();
   const cleanTarget = target.trim();
   if (!cleanPayload || !cleanTarget) return '';
-  if (matchType === 'IP-CIDR') {
-    const ruleKind = cleanPayload.includes(':') ? 'IP-CIDR6' : 'IP-CIDR';
+  if (matchType === 'DST-IP-CIDR') {
+    const ruleKind = cleanPayload.includes(':') ? 'DST-IP-CIDR6' : 'DST-IP-CIDR';
     return noResolve
       ? `${ruleKind},${cleanPayload},${cleanTarget},no-resolve`
       : `${ruleKind},${cleanPayload},${cleanTarget}`;
@@ -627,7 +627,7 @@ export function doesConnectionMatchRule(
     }
     case 'DOMAIN-KEYWORD':
       return hostOnly.includes(needle) || sniOnly.includes(needle);
-    case 'IP-CIDR': {
+    case 'DST-IP-CIDR': {
       const ipOnly = needle.split('/')[0] ?? '';
       return (
         stripHostPort(conn.destinationIP || '').toLowerCase() === ipOnly || hostOnly === ipOnly

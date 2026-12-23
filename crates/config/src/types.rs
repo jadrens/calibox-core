@@ -318,11 +318,75 @@ impl<'de> Deserialize<'de> for BindAddresses {
     }
 }
 
+/// One listening address. An inbound with several has one entry for each, with the same name.
 #[derive(Deserialize, Clone)]
 pub struct Inbound {
     pub listen: SocketAddr,
+    /// Whether this is not the first address of the inbound.
+    #[serde(skip)]
+    pub extra: bool,
     #[serde(flatten)]
     pub node: Node,
+}
+
+const MAX_LISTEN: usize = 256;
+
+pub(crate) fn inbounds<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Inbound>, D::Error> {
+    use serde::de::Error;
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Listen {
+        One(String),
+        List(Vec<String>),
+    }
+    #[derive(Deserialize)]
+    struct Raw {
+        listen: Listen,
+        #[serde(flatten)]
+        node: Node,
+    }
+    let mut out = Vec::new();
+    for Raw { listen, node } in Vec::<Raw>::deserialize(d)? {
+        let specs = match listen {
+            Listen::One(spec) => vec![spec],
+            Listen::List(specs) => specs,
+        };
+        let mut addresses = Vec::new();
+        for spec in &specs {
+            listen_addresses(spec, &mut addresses)
+                .map_err(|error| D::Error::custom(format!("inbound {}: {error}", node.name)))?;
+        }
+        if addresses.is_empty() {
+            return Err(D::Error::custom(format!("inbound {}: listen is empty", node.name)));
+        }
+        out.extend(addresses.into_iter().enumerate().map(|(index, listen)| Inbound {
+            listen,
+            extra: index > 0,
+            node: node.clone(),
+        }));
+    }
+    Ok(out)
+}
+
+/// Reads an address with ports such as `127.0.0.1:1080/2000-2010`.
+fn listen_addresses(spec: &str, out: &mut Vec<SocketAddr>) -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    let invalid = || format!("invalid listen address {spec:?}");
+    let (ip, ports) = spec.rsplit_once(':').with_context(invalid)?;
+    for range in ports.split('/') {
+        let (first, last) = range.split_once('-').unwrap_or((range, range));
+        let address = |port: &str| {
+            format!("{}:{}", ip.trim(), port.trim()).parse::<SocketAddr>().with_context(invalid)
+        };
+        let (first, last) = (address(first)?, address(last)?);
+        ensure!(first.port() <= last.port(), "reversed port range in {spec:?}");
+        ensure!(
+            out.len() + usize::from(last.port() - first.port()) < MAX_LISTEN,
+            "more than {MAX_LISTEN} listen addresses"
+        );
+        out.extend((first.port()..=last.port()).map(|port| SocketAddr::new(first.ip(), port)));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -485,6 +549,7 @@ pub struct Config {
     pub api: ApiConfig,
     #[serde(default)]
     pub users: Vec<User>,
+    #[serde(deserialize_with = "inbounds")]
     pub inbounds: Vec<Inbound>,
     #[serde(default)]
     pub outbounds: Vec<Node>,

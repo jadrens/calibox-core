@@ -336,6 +336,7 @@ async fn end_to_end_vless_reality_with_pq_encryption() -> Result<()> {
                 inbound: "test".into(),
                 host: "example.com".into(),
                 port: 80,
+                ingress: Default::default(),
             })
             .await?;
         let msg = format!("hello-vless-pq-encryption-flow-{i}");
