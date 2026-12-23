@@ -68,21 +68,40 @@ pub(crate) struct Asn {
 
 impl Asn {
     pub(crate) fn contains(&self, ip: IpAddr) -> bool {
-        // MaxMind has a number, IPinfo a string such as "AS13335".
-        #[derive(serde::Deserialize)]
-        struct Record<'a> {
-            autonomous_system_number: Option<u32>,
-            #[serde(borrow)]
-            asn: Option<&'a str>,
-        }
-        let Ok(Some(record)) = self.db.lookup::<Record>(ip) else {
+        let Ok(Some(record)) = self.db.lookup::<AsnRecord>(ip) else {
             return false;
         };
         record
-            .autonomous_system_number
-            .or_else(|| record.asn?.trim_start_matches("AS").parse().ok())
+            .number()
             .is_some_and(|number| self.numbers.contains(&number))
     }
+}
+
+/// MaxMind has a number, IPinfo a string such as "AS13335".
+#[derive(serde::Deserialize)]
+struct AsnRecord<'a> {
+    autonomous_system_number: Option<u32>,
+    #[serde(borrow)]
+    asn: Option<&'a str>,
+}
+
+impl AsnRecord<'_> {
+    fn number(&self) -> Option<u32> {
+        self.autonomous_system_number
+            .or_else(|| self.asn?.trim_start_matches("AS").parse().ok())
+    }
+}
+
+/// Other databases, such as the one for countries, have the same file format.
+fn validate_asn(path: &Path) -> Result<()> {
+    let db = Reader::open_readfile(path).with_context(|| path.display().to_string())?;
+    let all = if db.metadata.ip_version == 6 { "::/0" } else { "0.0.0.0/0" };
+    for item in db.within::<AsnRecord>(all.parse()?)? {
+        if item?.info.number().is_some() {
+            return Ok(());
+        }
+    }
+    bail!("no ASN in {}", path.display())
 }
 
 fn is_lan(ip: IpAddr) -> bool {
@@ -299,12 +318,16 @@ impl Index {
 pub enum GeoFileKind {
     Ip,
     Site,
+    Asn,
 }
 
-/// Fully decode a `geoip.dat` / `geosite.dat` candidate without installing it.
+/// Decode a `geoip.dat`, `geosite.dat` or `ASN.mmdb` candidate without installing it.
 /// Rejects anything the router could not load later: non-protobuf payloads,
 /// truncated bodies, empty lists, and malformed groups.
 pub fn validate_geo_file(path: &Path, kind: GeoFileKind) -> Result<()> {
+    if matches!(kind, GeoFileKind::Asn) {
+        return validate_asn(path);
+    }
     let index = Index::load(path)?;
     ensure!(!index.0.is_empty(), "no geo groups in {}", path.display());
     for (code, raw) in index.0 {
@@ -317,6 +340,7 @@ pub fn validate_geo_file(path: &Path, kind: GeoFileKind) -> Result<()> {
                     cidr.net().with_context(|| format!("geo group {code}"))?;
                 }
             }
+            GeoFileKind::Asn => unreachable!("checked above"),
             GeoFileKind::Site => {
                 for domain in Site::decode(raw)
                     .with_context(|| format!("GEOSITE group {code}"))?

@@ -28,7 +28,6 @@ config:
     tcp-cc: kernel-default
   updates:
     enable-auto: true
-    interval: 24h
     core:
       url: 'https://updates.example.org/calibox-core'
       enable-auto: false
@@ -36,6 +35,8 @@ config:
       url: 'https://updates.example.org/GeoIP.dat'
     geosite:
       url: 'https://updates.example.org/GeoSite.dat'
+    asn:
+      url: 'https://updates.example.org/ASN.mmdb'
     ui:
       url: 'https://updates.example.org/ui.zip'
 ```
@@ -162,29 +163,44 @@ How to handle `tcp-congestion` on platforms without per-connection TCP congestio
 config:
   updates:
     enable-auto: true
-    interval: 24h
     core:
       url: 'https://updates.example.org/calibox-core'
       enable-auto: false
       interval: 7d
     geoip:
       url: 'https://updates.example.org/GeoIP.dat'
+      interval: 24h
     geosite:
       url: 'https://updates.example.org/GeoSite.dat'
+      interval: 12h
+    asn:
+      url: 'https://updates.example.org/ASN.mmdb'
+      interval: 7d
     ui:
       url: 'https://updates.example.org/ui.zip'
+      interval: 30d
 ```
 
 **`enable-auto`**: `boolean`
 
-Whether to run scheduled updates in the background. Default value is `false`.
+Whether to run scheduled updates in the background. Default value is `false`. Each source can override it.
 
-**`interval`**: `integer` | `string`
+**`core` / `geoip` / `geosite` / `asn` / `ui`**: `{ url, enable-auto?, interval? }`
 
-The update interval. Default value is `24h`. Accepts integer seconds or a string with the unit `s`, `m`, `h`, `d` or `w`. The valid range is `1s–365d`.
+The update sources. All are optional and independent of each other.
 
-**`core` / `geoip` / `geosite` / `ui`**: `{ url, enable-auto?, interval? }`
+| Source | Updates |
+| --- | --- |
+| `core` | The core binary |
+| `geoip` | `geoip.dat` in `data-dir` |
+| `geosite` | `geosite.dat` in `data-dir` |
+| `asn` | `ASN.mmdb` in `data-dir`, for [`IP-ASN`](/docs/config/route/#asn-database) rules. The file must be an uncompressed `.mmdb` |
+| `ui` | The web UI, from a ZIP file |
 
-The update source of each component. `url` must use HTTPS, or HTTP on a loopback address. At most 10 redirects are followed. `geoip` and `geosite` must be configured together.
+- `url`: Required. Must use HTTPS, or HTTP on a loopback address. At most 10 redirects are followed.
+- `enable-auto`: Overrides `updates.enable-auto` for this source.
+- `interval`: The time between updates of this source. Default value is `24h`. Accepts integer seconds or a string with the unit `s`, `m`, `h`, `d` or `w`. The valid range is `1s–365d`.
+
+A database is checked before it replaces the old file, and the rules are reloaded without closing connections. If a rule needs a database, the file must already exist when the core starts.
 
 > Warning: A hot reload (`PUT /configs`, `POST /restart` or `SIGHUP`) can change `enable-auto` and `interval`. It cannot change the `url` of an active entry.
