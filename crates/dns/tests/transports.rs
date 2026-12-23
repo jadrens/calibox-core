@@ -118,14 +118,14 @@ fn make_wire_query(name: &str, kind: RecordType, id: u16) -> Result<Vec<u8>> {
 
 fn resolver_with(
     ns: Vec<String>,
-    core_ns: Vec<String>,
+    base_ns: Vec<String>,
     ipv6: bool,
 ) -> Result<Resolver> {
     let cfg: Config = serde_json::from_value(json!({
         "enable-ipv6": ipv6,
         "fake-ip-filter": ["+.example.test"],
         "ns": ns,
-        "core-ns": core_ns,
+        "base-ns": base_ns,
     }))?;
     Resolver::new(cfg, "")
 }
@@ -248,6 +248,74 @@ async fn direct_observes_zero_ttl_and_flush_during_bootstrap() -> Result<()> {
     Ok(())
 }
 
+/// Answers every query with `ip` and counts them.
+async fn counting_server(ip: &str) -> Result<(SocketAddr, Arc<std::sync::atomic::AtomicUsize>)> {
+    let socket = UdpSocket::bind("127.0.0.1:0").await?;
+    let addr = socket.local_addr()?;
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (seen, ip) = (count.clone(), ip.parse()?);
+    tokio::spawn(async move {
+        let mut buf = [0; 4096];
+        while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
+            let req = Message::from_vec(&buf[..n]).unwrap();
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut resp = Message::new();
+            let query = req.queries()[0].clone();
+            resp.set_id(req.id())
+                .set_message_type(MessageType::Response)
+                .add_answer(Record::from_rdata(query.name().clone(), 60, RData::A(A(ip))))
+                .add_query(query);
+            socket.send_to(&resp.to_vec().unwrap(), peer).await.unwrap();
+        }
+    });
+    Ok((addr, count))
+}
+
+#[tokio::test]
+async fn other_nameservers_default_to_ns() -> Result<()> {
+    let count = |c: &std::sync::atomic::AtomicUsize| c.load(std::sync::atomic::Ordering::SeqCst);
+    // `ns` resolves everything to loopback, so it also yields the address of `named`.
+    let (ns, ns_hits) = counting_server("127.0.0.1").await?;
+    let (named, named_hits) = counting_server("203.0.113.7").await?;
+    let named_ns = format!("udp://dns.example.test:{}", named.port());
+    let resolver = |value: serde_json::Value| -> Result<Resolver> {
+        Resolver::new(serde_json::from_value(value)?, "")
+    };
+
+    // base-ns: the hostname in proxy-ns is looked up with ns.
+    let r = resolver(json!({"enable-ipv6": false, "ns": [ns.to_string()], "proxy-ns": [named_ns]}))?;
+    let addrs = r.proxy_server_addresses("node.example.test", 443).await?;
+    assert_eq!(addrs, ["203.0.113.7:443".parse::<SocketAddr>()?]);
+    assert_eq!((count(&ns_hits), count(&named_hits)), (1, 1));
+    // update-ns
+    let addrs = r.update_addresses("update.example.test", 443).await?;
+    assert_eq!(addrs, ["127.0.0.1:443".parse::<SocketAddr>()?]);
+    assert_eq!((count(&ns_hits), count(&named_hits)), (2, 1));
+
+    // proxy-ns
+    let r = resolver(json!({"enable-ipv6": false, "ns": [ns.to_string()]}))?;
+    let addrs = r.proxy_server_addresses("node.example.test", 443).await?;
+    assert_eq!(addrs, ["127.0.0.1:443".parse::<SocketAddr>()?]);
+    assert_eq!(count(&ns_hits), 3);
+
+    // An explicit base-ns resolves hostnames of upstreams only; it does not replace an empty ns.
+    let r = resolver(json!({"enable-ipv6": false, "base-ns": [ns.to_string()]}))?;
+    r.proxy_server_addresses("localhost", 443).await?;
+    r.update_addresses("localhost", 443).await?;
+    assert_eq!(count(&ns_hits), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_uses_the_system_resolver() -> Result<()> {
+    for name in ["local", "LOCAL", "system"] {
+        let r = resolver_with(vec![name.into()], vec![], false)?;
+        let addrs = r.direct_addresses("localhost", 80).await?;
+        assert_eq!(addrs, ["127.0.0.1:80".parse::<SocketAddr>()?]);
+    }
+    Ok(())
+}
+
 #[test]
 fn config_validation_rejects_invalid_upstreams() -> Result<()> {
     for bad in [
@@ -269,7 +337,7 @@ fn config_validation_rejects_invalid_upstreams() -> Result<()> {
             "expected failure for ns {bad:?}"
         );
     }
-    // core-ns rejects domain names to prevent bootstrap recursion.
+    // base-ns rejects domain names to prevent bootstrap recursion.
     for bad_bootstrap in [
         "udp://dns.example.test:53",
         "tls://dns.example.test:853",
@@ -278,11 +346,12 @@ fn config_validation_rejects_invalid_upstreams() -> Result<()> {
     ] {
         assert!(
             resolver_with(vec![], vec![bad_bootstrap.into()], true).is_err(),
-            "expected failure for core-ns {bad_bootstrap:?}"
+            "expected failure for base-ns {bad_bootstrap:?}"
         );
     }
     // Valid formats parse cleanly.
     let ok_list = vec![
+        "local".into(),
         "system".into(),
         "1.1.1.1".into(),
         "1.1.1.1:5353".into(),
@@ -296,6 +365,7 @@ fn config_validation_rejects_invalid_upstreams() -> Result<()> {
         "quic://dns.adguard-dns.com:853".into(),
     ];
     let ok_bootstrap = vec![
+        "local".into(),
         "system".into(),
         "223.5.5.5".into(),
         "tcp://1.1.1.1:53".into(),

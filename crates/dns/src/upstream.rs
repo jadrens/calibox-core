@@ -410,7 +410,7 @@ impl UpstreamPool {
         for (i, raw) in default_nameservers.iter().enumerate() {
             bootstrap.push(
                 parse_upstream(raw, true)
-                    .with_context(|| format!("dns.core-ns[{i}] {raw:?}"))?,
+                    .with_context(|| format!("dns.base-ns[{i}] {raw:?}"))?,
             );
         }
         let mut servers = Vec::with_capacity(nameservers.len());
@@ -428,7 +428,7 @@ impl UpstreamPool {
             .any(|u| matches!(u.host_port(), Some((HostTarget::Ip(_), _))));
         if has_domain_server && !has_ip_bootstrap {
             tracing::warn!(
-                "domain-based DNS upstream configured without IP-based core-ns; bootstrap will fall back to unmarked OS getaddrinfo (risk of recursion under TUN)"
+                "domain-based DNS upstream configured without an IP-based server in base-ns or ns; bootstrap will fall back to unmarked OS getaddrinfo (risk of recursion under TUN)"
             );
         }
         Ok(Self {
@@ -684,7 +684,7 @@ impl UpstreamPool {
                     if raw_count > 0 && out.is_empty() {
                         tracing::warn!(
                             %domain,
-                            "OS bootstrap lookup for DNS server returned only fake-IP addresses; configure IP-based core-ns to avoid getaddrinfo recursion"
+                            "OS bootstrap lookup for DNS server returned only fake-IP addresses; configure IP-based base-ns to avoid getaddrinfo recursion"
                         );
                     }
                     out
@@ -916,10 +916,27 @@ pub(crate) fn resolve_ca_in_spec(raw: &str, base: &Path) -> String {
     url.into()
 }
 
+/// `local` and `system` both name the operating system's resolver.
+fn is_system(raw: &str) -> bool {
+    raw.eq_ignore_ascii_case("local") || raw.eq_ignore_ascii_case("system")
+}
+
+/// The servers that can resolve the hostnames of other upstreams: `base-ns`, or by default the
+/// `ns` entries that need no lookup themselves. If there are none, the OS resolver is used.
+pub(crate) fn base_nameservers(base_ns: &[String], ns: &[String]) -> Vec<String> {
+    if !base_ns.is_empty() {
+        return base_ns.to_vec();
+    }
+    ns.iter()
+        .filter(|raw| parse_upstream(raw, true).is_ok())
+        .cloned()
+        .collect()
+}
+
 fn parse_upstream(raw: &str, require_ip: bool) -> Result<Upstream> {
     let trimmed = raw.trim();
     ensure!(!trimmed.is_empty(), "DNS server must not be empty");
-    if trimmed.eq_ignore_ascii_case("system") {
+    if is_system(trimmed) {
         return Ok(Upstream {
             label: "system".into(),
             transport: Transport::System,
@@ -940,7 +957,7 @@ fn parse_upstream(raw: &str, require_ip: bool) -> Result<Upstream> {
             )
         } else {
             bail!(
-                "invalid DNS server {trimmed:?}: expected scheme (udp://, tcp://, tls://, https://, http://, quic://), 'system', or IP[:port]"
+                "invalid DNS server {trimmed:?}: expected scheme (udp://, tcp://, tls://, https://, http://, quic://), 'local', 'system', or IP[:port]"
             );
         };
         return Ok(Upstream {
@@ -978,7 +995,7 @@ fn parse_upstream(raw: &str, require_ip: bool) -> Result<Upstream> {
             } else {
                 ensure!(
                     !require_ip,
-                    "core-ns must use IP addresses or 'system', not domain {domain:?}"
+                    "base-ns must use IP addresses, 'local' or 'system', not domain {domain:?}"
                 );
                 (HostTarget::Domain(domain.to_owned()), domain.to_owned())
             }
@@ -1649,6 +1666,15 @@ mod tests {
         msg.set_message_type(MessageType::Response)
             .set_response_code(code);
         msg
+    }
+
+    #[test]
+    fn base_nameservers_default_to_ns_entries_without_hostnames() {
+        let list = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let ns = list(&["https://dns.google/dns-query", "tls://1.1.1.1", "local", "8.8.8.8"]);
+        assert_eq!(base_nameservers(&[], &ns), list(&["tls://1.1.1.1", "local", "8.8.8.8"]));
+        assert_eq!(base_nameservers(&list(&["9.9.9.9"]), &ns), list(&["9.9.9.9"]));
+        assert!(base_nameservers(&[], &ns[..1]).is_empty());
     }
 
     #[tokio::test]

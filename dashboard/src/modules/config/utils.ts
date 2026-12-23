@@ -162,7 +162,7 @@ const OVERRIDE_KEY_I18N: Record<string, string> = {
   'dns.prefer': 'dns_prefer',
   'dns.cache.algorithm': 'dns_cache_algo',
   'dns.ns': 'dns_nameservers',
-  'dns.core-ns': 'dns_core_ns',
+  'dns.base-ns': 'dns_base_ns',
   'dns.proxy-ns': 'dns_proxy_ns',
   'dns.fake-ip.ipv4-range': 'dns_fakeip_v4',
   'dns.fake-ip.ipv6-range': 'dns_fakeip_v6',

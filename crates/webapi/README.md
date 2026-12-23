@@ -49,7 +49,7 @@ async fn run_controller(
 | 请求 | 响应 |
 | --- | --- |
 | `GET /`、`GET /version` | Clash 问候语、版本对象（使用本 crate 版本，premium 和 meta 均为 false） |
-| `GET /configs`、`PATCH /configs` | 读取配置（含 `persist-runtime-config` 与 `persisted-overrides-count`）、原子更新 `mode`、`log-level`、`find-process-mode`、`sniffing`、`unified-delay`、`persist-runtime-config`、`stats.*`、`tun.*` 和 `dns.*` 的任意非空组合。`dns.ns`、`dns.core-ns`、`dns.proxy-ns` 和 `dns.update-ns` 只显示地址，URL 省略路径、查询参数和片段 |
+| `GET /configs`、`PATCH /configs` | 读取配置（含 `persist-runtime-config` 与 `persisted-overrides-count`）、原子更新 `mode`、`log-level`、`find-process-mode`、`sniffing`、`unified-delay`、`persist-runtime-config`、`stats.*`、`tun.*` 和 `dns.*` 的任意非空组合。`dns.ns`、`dns.base-ns`、`dns.proxy-ns` 和 `dns.update-ns` 只显示地址，URL 省略路径、查询参数和片段 |
 | `GET /configs/overrides`、`DELETE /configs/overrides`、`DELETE /configs/overrides/{key}` | 查看 `data-dir/config.db` 中已持久化的运行时覆盖项（含 `key`、`category`、`value`、`base_value`、`updated_at`）、一键清空全部覆盖项或按点分键名（如 `mode`、`tun.mtu`、`dns.ipv6`）删除单项并热恢复到启动配置基线 |
 | `GET /proxies`、`GET /proxies/{name}` | `{"proxies":{...}}`、单个节点或组对象 |
 | `GET /group` | `{"proxies":[...]}`，只列可见策略组 |

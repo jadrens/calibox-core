@@ -947,13 +947,13 @@ dns:                                            # Built-in Fake-IP DNS service a
   enable-dns-hijack: false                      # Transparently hijack TCP/UDP port 53 traffic to any destination IP on the inbound forwarding path and hand it to the built-in DNS (default false)
   # interface-name: eth0                        # [optional] Bind all upstream DNS query sockets to a physical NIC [requires root / CAP_NET_RAW]
   # fake-ip-filter: ['localhost', '*.home.arpa', '+.lan'] # [optional] Domain patterns exempt from Fake-IP that return real IPs (* matches one label, +. matches the apex and all subdomains)
-  # core-ns:                                    # [optional] Bootstrap DNS for resolving domain-form upstream DNS servers (plain IP[:port] or system only)
+  # base-ns:                                    # [optional] Bootstrap DNS for resolving domain-form upstream DNS servers (IP, local or system only; defaults to such entries of ns)
   #   - '223.5.5.5'                             # UDP bootstrap DNS IP (default port 53)
-  # ns:                                         # [optional] Upstream DNS for direct and fake-ip-filter domains (supports system, IP[:port], udp://, tcp://, tls://, https://, http://, quic://; TLS types accept ?sni=&ca=&skip-cert-verify=)
-  #   - system                                  # Use the system resolver (A/AAAA only)
-  # proxy-ns:                                   # [optional] Upstream DNS list for when the proxy control plane or rules need remote / pollution-resistant resolution
-  #   - 'tls://dns.alidns.com:853'              # DoT upstream example (if using a domain name, also configure core-ns)
-  # update-ns:                                  # [optional] Dedicated upstream DNS list for online updates (config.updates)
+  # ns:                                         # [optional] Upstream DNS for direct and fake-ip-filter domains (supports local/system, IP[:port], udp://, tcp://, tls://, https://, http://, quic://; TLS types accept ?sni=&ca=&skip-cert-verify=)
+  #   - local                                   # Use the system resolver (A/AAAA only)
+  # proxy-ns:                                   # [optional] Upstream DNS list for when the proxy control plane or rules need remote / pollution-resistant resolution (defaults to ns)
+  #   - 'tls://dns.alidns.com:853'              # DoT upstream example (a domain name is resolved with base-ns)
+  # update-ns:                                  # [optional] Dedicated upstream DNS list for online updates (config.updates; defaults to ns)
   #   - 'https://dns.alidns.com/dns-query'      # DoH upstream example
   fake-ip:                                      # Fake-IP address pool configuration
     ipv4-range: [198.18.0.0/15]                 # IPv4 Fake-IP range list (default [198.18.0.0/15], must not overlap)

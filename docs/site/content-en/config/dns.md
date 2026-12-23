@@ -15,7 +15,7 @@ dns:
   enable-dns-hijack: false
   interface-name: eth0
   fake-ip-filter: ['localhost', '*.office.example.org', '+.home.arpa']
-  core-ns: ['198.51.100.53']
+  base-ns: ['198.51.100.53']
   ns: ['https://dns.example.org/dns-query', 'tls://dot.example.org:853']
   proxy-ns: ['quic://doq.example.org:853']
   update-ns: ['https://dns.example.org/dns-query']
@@ -67,27 +67,27 @@ Whether to transparently hijack TCP and UDP traffic to port 53 that enters the c
 
 **`interface-name`**: `string`
 
-The interface that all upstream DNS sockets bind to, including those of `core-ns`. The name must be `1–15` bytes long. Optional.
+The interface that all upstream DNS sockets bind to, including those of `base-ns`. The name must be `1–15` bytes long. Optional.
 
 **`fake-ip-filter`**: `list of strings`
 
 Domains that resolve to real IPs instead of Fake-IPs. Default value is `[]`. Supports exact names, `*.` for a single label and `+.` for a suffix. IP addresses are not accepted.
 
-**`core-ns`**: `list of strings`
+**`base-ns`**: `list of strings`
 
-Bootstrap DNS servers used to resolve the hostnames of other upstreams. Default value is `[]`. Only plain `IP[:port]` and `system` are accepted. Results are cached for `300s`.
+Bootstrap DNS servers used to resolve the hostnames of other upstreams. Defaults to the entries of `ns` that are IP-based, `local` or `system`; if there are none, the system resolver is used. Hostnames are not accepted, so use for example `223.5.5.5`, `tls://1.1.1.1` or `local`. Results are cached for `300s`.
 
 **`ns`**: `list of strings`
 
-Upstreams for `DIRECT` and for domains in `fake-ip-filter`. Default value is `[]`. If empty, the system resolver is used.
+Upstreams for `DIRECT` and for domains in `fake-ip-filter`. Default value is `[]`. If empty, the system resolver is used. `local` also means the system resolver, for A and AAAA queries; `system` is the same.
 
 **`proxy-ns`**: `list of strings`
 
-Upstreams that resolve the `server` hostname of HY2, VLESS and ADTP nodes that are dialed directly. Default value is `[]`. This option works regardless of `dns.enable`.
+Upstreams that resolve the `server` hostname of HY2, VLESS and ADTP nodes that are dialed directly. Defaults to `ns`. This option works regardless of `dns.enable`.
 
 **`update-ns`**: `list of strings`
 
-Upstreams for `config.updates`. Default value is `[]`. If empty, `ns` is used, then `core-ns`, then the system resolver.
+Upstreams for `config.updates`. Defaults to `ns`.
 
 **`fake-ip`**: [`object`](#dns-fake-ip)
 
