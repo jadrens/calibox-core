@@ -48,6 +48,7 @@ import ShadowsocksIcon from "@mui/icons-material/SendOutlined";
 import HysteriaIcon from "@mui/icons-material/BoltOutlined";
 import VlessIcon from "@mui/icons-material/ShieldOutlined";
 import WireguardIcon from "@mui/icons-material/VpnLockOutlined";
+import TailscaleIcon from "@mui/icons-material/DeviceHubOutlined";
 import RequestsIcon from "@mui/icons-material/VpnKeyOutlined";
 import SettingsIcon from "@mui/icons-material/SettingsOutlined";
 import HubIcon from "@mui/icons-material/HubOutlined";
@@ -108,6 +109,7 @@ const PAGE_ICONS: Record<string, SvgIconComponent> = {
   hysteria2: HysteriaIcon,
   vless: VlessIcon,
   wireguard: WireguardIcon,
+  tailscale: TailscaleIcon,
   requests: RequestsIcon,
   configs: SettingsIcon,
   proxies: HubIcon,

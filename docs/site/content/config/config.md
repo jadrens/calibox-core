@@ -195,7 +195,7 @@ config:
 | `core` | 内核二进制文件 |
 | `geoip` | `data-dir` 中的 `geoip.dat` |
 | `geosite` | `data-dir` 中的 `geosite.dat` |
-| `asn` | `data-dir` 中的 `ASN.mmdb`，供 [`IP-ASN`](/docs/config/route/#asn-数据库) 规则使用．必须是未压缩的 `.mmdb` 文件 |
+| `asn` | `data-dir` 中的 `ASN.mmdb`，供 [`IP-ASN`](/docs/config/route/#asn-shu-ju-ku) 规则使用．必须是未压缩的 `.mmdb` 文件 |
 | `ui` | Web 面板，格式为 ZIP |
 
 - `url`：必填．只允许 HTTPS 或回环地址上的 HTTP，最多跟随 10 次重定向．

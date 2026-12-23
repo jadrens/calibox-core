@@ -62,7 +62,7 @@ The `SO_MARK` of this outbound, which overrides the process-level mark. Optional
 
 **`dialer-proxy`**: `string`
 
-The upstream outbound or `dialer` group used to reach this outbound. Optional. `null` is not allowed. The upstream must support UDP. See [groups](/docs/config/group/#dialer-proxy-&-allowed-dialer-group).
+The upstream outbound or `dialer` group used to reach this outbound. Optional. `null` is not allowed. The upstream must support UDP. See [groups](/docs/config/group/#dialer-proxy-allowed-dialer-group).
 
 **`allowed-dialer-group`**: `list of strings`
 

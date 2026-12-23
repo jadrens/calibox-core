@@ -34,16 +34,16 @@ route:
 | `SRC-IP-CIDR` / `SRC-IP-CIDR6` | `SRC-IP-CIDR,203.0.113.0/24,DIRECT` | 源 IP CIDR |
 | `IP-SUFFIX` / `SRC-IP-SUFFIX` | `IP-SUFFIX,::aaaa:bbbb:cccc:dddd/64,proxy` | 匹配 IP 的末尾若干位，如 IPv6 前缀会变化的设备；可选 `,no-resolve` |
 | `IP-VERSION` | `IP-VERSION,v6,proxy,no-resolve` | 目标为 `v4` 或 `v6` |
-| `IP-ASN` / `SRC-IP-ASN` | `IP-ASN,13335/15169,proxy,no-resolve` | 自治系统号；需要 [ASN 数据库](#asn-数据库) |
+| `IP-ASN` / `SRC-IP-ASN` | `IP-ASN,13335/15169,proxy,no-resolve` | 自治系统号；需要 [ASN 数据库](#asn-shu-ju-ku) |
 | `DST-GEOIP` | `DST-GEOIP,CN,DIRECT,no-resolve` | 内置 `LAN`；其余查 `geoip.dat` / MMDB；`!` 取反 |
 | `SRC-GEOIP` | `SRC-GEOIP,LAN,DIRECT` | 源 IP 分组 |
 | `GEOSITE` | `GEOSITE,video@cn@!ads,proxy` | `geosite.dat`；支持 `@attr`/`@!attr` 与 `!` 取反 |
 | `DST-PORT` / `SRC-PORT` | `DST-PORT,80/443/8000-8100,proxy` | 单端口、闭区间、`/` 分隔 |
-| `IN-PORT` | `IN-PORT,1080/2000-2010,proxy` | 入站端口．一个入站可以监听[多个端口](/docs/config/inbounds/#多个端口) |
-| `IN-INTERFACE` | `IN-INTERFACE,br-lan/eth0,proxy` | 连接进入的网卡．见[连接来源](#连接来源) |
+| `IN-PORT` | `IN-PORT,1080/2000-2010,proxy` | 入站端口．一个入站可以监听[多个端口](/docs/config/inbounds/#duo-ge-duan-kou) |
+| `IN-INTERFACE` | `IN-INTERFACE,br-lan/eth0,proxy` | 连接进入的网卡．见[连接来源](#lian-jie-lai-yuan) |
 | `DSCP` | `DSCP,46/8-10,proxy` | 首个数据包的 DSCP，`0–63` |
 | `FWMARK` | `FWMARK,0x10/100-110,proxy` | 防火墙标记，十进制或 `0x` 十六进制 |
-| `PROTOCOL` | `PROTOCOL,ssh/stun,DIRECT` | `tls`、`dtls`、`quic`、`http`、`ssh`、`dns` 或 `stun`．见[协议识别](#协议识别) |
+| `PROTOCOL` | `PROTOCOL,ssh/stun,DIRECT` | `tls`、`dtls`、`quic`、`http`、`ssh`、`dns` 或 `stun`．见[协议识别](#xie-yi-shi-bie) |
 | `NETWORK` | `NETWORK,UDP,proxy` | `TCP` / `UDP` / `ICMP` |
 | `IN-NAME` | `IN-NAME,local-http/local-socks,proxy` | 入站名，`/` 分隔 |
 | `IN-USER` / `IN-USER-ID` | `IN-USER,alice/bob,vip` | 认证用户名 / 全局 `users[].id` |
@@ -54,7 +54,7 @@ route:
 | `AND` / `OR` | `AND,((NETWORK,TCP),(DST-PORT,443)),proxy` | 可嵌套，最大深度 `63` |
 | `NOT` | `NOT,((NETWORK,TCP)),proxy` | 只能有 `1` 个子条件 |
 | `RULE-SET` | `RULE-SET,lists/media.yaml,proxy,no-resolve` | 相对 `data-dir`；不能嵌套 `RULE-SET` |
-| `SUB-RULE` | `SUB-RULE,(IN-USER,alice),rules/alice.yaml` | 条件命中时，继续匹配文件中的规则．见[子规则](#子规则) |
+| `SUB-RULE` | `SUB-RULE,(IN-USER,alice),rules/alice.yaml` | 条件命中时，继续匹配文件中的规则．见[子规则](#zi-gui-ze) |
 | `LUA` | `LUA,choose.lua[,uid\|process],TARGET` | 本地 LuaJIT 脚本选路 |
 | `SLOT` | `SLOT,default` | `route.db` 动态规则插入锚点（`^[A-Za-z0-9_.-]{1,64}$`） |
 | `MATCH` | `MATCH,DIRECT` | 顶层兜底规则 |

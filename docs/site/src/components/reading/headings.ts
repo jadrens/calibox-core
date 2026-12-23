@@ -3,6 +3,9 @@ import remarkParse from "remark-parse";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { toString } from "mdast-util-to-string";
+import { pinyin } from "pinyin-pro";
+
+// Only runs on the server: the pinyin dictionary is too large to send to the browser.
 
 export interface Heading {
   id: string;
@@ -26,15 +29,20 @@ interface MarkdownNode {
 
 const parser = unified().use(remarkParse).use(remarkGfm).use(remarkMath);
 
-export function slugify(text: string): string {
-  return text.trim().toLowerCase().replace(".", "").replace(/\s+/g, "-").replace(/-+/g, "-");
+/** Ids only use `a-z`, `0-9`, `_` and `-`, so links to them stay readable when copied. Chinese becomes pinyin. */
+function slugify(text: string): string {
+  return text
+    .replace(/\p{Script=Han}+/gu, (han) => ` ${pinyin(han, { toneType: "none", v: true, type: "array" }).join(" ")} `)
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, "-")
+    .replace(/^-|-$/g, "");
 }
 
 /** A heading that is only a config key, such as `dns.cache` or `type: ws`. */
 function configKeyId(node: MarkdownNode): string | null {
   const [only, ...rest] = node.children ?? [];
   if (only?.type !== "inlineCode" || rest.length > 0) return null;
-  return (only.value ?? "").trim().toLowerCase().replace(/[.:*\s]+/g, "-").replace(/-+$/, "");
+  return slugify(only.value ?? "");
 }
 
 function extractFieldSignatureLabel(node: MarkdownNode): string | null {

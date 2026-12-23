@@ -8,7 +8,7 @@ tag: API
 
 # 连接与统计接口
 
-统计的内容取决于 [`stats`](/docs/config/stats/) 中的开关，可以用 [`PATCH /configs`](/docs/other/webapi/configs/#patch-/configs) 修改．
+统计的内容取决于 [`stats`](/docs/config/stats/) 中的开关，可以用 [`PATCH /configs`](/docs/other/webapi/configs/#patch-configs) 修改．
 
 ## `GET /connections`
 

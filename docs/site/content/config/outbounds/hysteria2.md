@@ -80,7 +80,7 @@ Hysteria 2 出站．协议细节见 [Hysteria 2](/docs/protocols/hysteria2/)．
 
 前置出站名或 `dialer` 组名．可选，省略时由本机直接拨号．不能填写 `null`．
 
-详见 [groups / 组](/docs/config/group/#dialer-proxy-与-allowed-dialer-group)．
+详见 [groups / 组](/docs/config/group/#dialer-proxy-yu-allowed-dialer-group)．
 
 **`allowed-dialer-group`**: `字符串列表`
 

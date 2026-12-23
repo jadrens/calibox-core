@@ -740,6 +740,19 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   reserved: [0, 0, 0]                       # 报文保留字节（默认全 0，仅在服务商要求时填写）
   #   enable-udp: true                          # 是否允许 UDP（默认 true）
 
+  # - name: tailnet                             # [可选] Tailscale 出站（用户态运行，不创建网卡）
+  #   type: tailscale                           # 出站类型：tailscale
+  #   auth-key: '<认证密钥>'                    # [可选] 将本设备加入网络的密钥（省略时在日志中输出登录网址）
+  #   hostname: calibox                         # 本设备的名称（默认 calibox）
+  #   control-url: https://hs.example.org       # Headscale 服务器（默认 https://controlplane.tailscale.com）
+  #   state-dir: tailscale/tailnet              # 保存本设备密钥的目录（默认 data-dir/tailscale/<name>）
+  #   exit-node: home-server                    # 出口节点：名称、IP 或 auto:any（可选，默认不使用）
+  #   enable-accept-routes: true                # 是否使用其他设备提供的子网路由（默认 true）
+  #   enable-ephemeral: false                   # 离线后是否由服务器删除本设备（默认 false）
+  #   dns: ['tls://1.1.1.1']                    # 解析 tailnet 以外域名的 DNS，语法同 dns.ns（可选）
+  #   ca: ca.pem                                # [可选] 私有 Headscale 服务器的附加 CA
+  #   enable-udp: true                          # 是否允许 UDP（默认 true）
+
   # - name: upstream-vless                      # [可选] VLESS 出站
   #   type: vless                               # 出站类型：vless
   #   server: vless.example.org                 # 上游服务器域名或 IP
@@ -875,7 +888,7 @@ dns:                                            # 内置 Fake-IP DNS 服务与�
   # fake-ip-filter: ['localhost', '*.home.arpa', '+.lan', 'GEOSITE,private'] # [可选] 免除 Fake-IP 分配并返回真实 IP 的域名模式（* 匹配单级，+. 匹配根域及所有子域），或不带目标的域名规则
   # base-ns:                                    # [可选] 用于解析域名格式上游 DNS 服务器的引导 DNS（仅允许 IP、local 或 system；默认取 ns 中的这类条目）
   #   - '223.5.5.5'                             # UDP 引导 DNS IP（默认端口 53）
-  # ns:                                         # [可选] 直连与 fake-ip-filter 域名使用的上游 DNS（支持 local/system、IP[:port]、udp://、tcp://、tls://、https://、http://、quic://；TLS 类支持 ?sni=&ca=&skip-cert-verify=）
+  # ns:                                         # [可选] 直连与 fake-ip-filter 域名使用的上游 DNS（支持 local/system、IP[:port]、udp://、tcp://、tls://、https://、http://、quic://、ts://<Tailscale 出站名>；TLS 类支持 ?sni=&ca=&skip-cert-verify=）
   #   - local                                   # 调用系统解析器（仅支持 A/AAAA）
   # dns-route: follow-route                     # [可选] ns 查询经由的出站：follow-route（默认，与该域名的 route 结果相同）| 带目标的域名规则列表
   # proxy-ns:                                   # [可选] 代理控制面或规则需要远程/防污染解析时的上游 DNS 列表（默认为 ns）

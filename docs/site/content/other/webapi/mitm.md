@@ -8,7 +8,7 @@ tag: API
 
 # MITM 接口
 
-管理 HTTPS 解密和重写，原理见 [`mitm`](/docs/config/mitm/)．用 [`PATCH /capture/status`](/docs/other/webapi/capture/#patch-/capture/status) 开关．Clash API 没有这些接口．
+管理 HTTPS 解密和重写，原理见 [`mitm`](/docs/config/mitm/)．用 [`PATCH /capture/status`](/docs/other/webapi/capture/#patch-capture-status) 开关．Clash API 没有这些接口．
 
 ## `GET /mitm/ca.crt`
 

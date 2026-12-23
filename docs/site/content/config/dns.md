@@ -81,7 +81,7 @@ TCP 和 UDP 的监听地址．默认为 `127.0.0.1:1053`．不能与入站或 AP
 
 **`enable-dns-hijack`**: `boolean`
 
-是否透明劫持进入内核、目标端口为 53 的 TCP 和 UDP 流量，不论目标地址．默认为 `true`．同时使用 TUN 时，`ns` 应填写 `local`、`system` 以外的服务器，见下文的[注意事项](#enable-dns-hijack-组合)．
+是否透明劫持进入内核、目标端口为 53 的 TCP 和 UDP 流量，不论目标地址．默认为 `true`．同时使用 TUN 时，`ns` 应填写 `local`、`system` 以外的服务器，见下文的[注意事项](#enable-dns-hijack-zu-he)．
 
 **`interface-name`**: `string`
 
@@ -301,6 +301,7 @@ dns:
 | `tls://host[:port]` | `853` | DoT（ALPN `dot`） |
 | `https://host[:port][/path]` / `http://...` | `443` / `80` | DoH（HTTP/1.1 `POST`，默认 `/dns-query`） |
 | `quic://host[:port]` | `853` | DoQ（ALPN `doq`） |
+| `ts://出站名` | — | [Tailscale 出站](/docs/config/outbounds/tailscale/)的 DNS，仅用于 `ns`，见[下文](#ts) |
 | `system` | — | 系统解析器（仅支持 IN 类 A/AAAA） |
 
 TLS 上游支持查询参数 `?sni=<host>&ca=<path>&skip-cert-verify=true`．多个上游的查询方式由 [`ns-concurrency-policy`](#ns-concurrency-policy) 决定．`SERVFAIL`、`REFUSED`、`FORMERR` 和 `NOTIMP` 视为失败．
@@ -308,6 +309,28 @@ TLS 上游支持查询参数 `?sni=<host>&ca=<path>&skip-cert-verify=true`．多
 `DIRECT` 的解析结果最多缓存 `30s`．出站 DNS 套接字会自动带上 `routing-mark`．
 
 调用 `POST /cache/fakeip/flush` 会立即解除域名绑定．旧 IP 会一直隔离到原定的 `expires`．
+
+### `ts://`
+
+解析 tailnet 中的名称：MagicDNS 名称、tailnet 的 DNS 记录，以及指定了专用服务器的域名（split DNS）．在 `ts://` 后填写 [Tailscale 出站](/docs/config/outbounds/tailscale/)的名称．
+
+```yaml
+dns:
+  mode: redir-host
+  ns: ['ts://tailnet', 'https://1.1.1.1/dns-query']
+
+route:
+  - DOMAIN-SUFFIX,ts.net,tailnet
+  - DST-IP-CIDR,100.64.0.0/10,tailnet
+  - MATCH,DIRECT
+```
+
+- 无论排列顺序和 [`ns-concurrency-policy`](#ns-concurrency-policy) 如何，都先于其他服务器查询．其他服务器只会收到不属于 tailnet 的名称．
+- 名称属于 tailnet 但查询失败时，不会再查询其他服务器，因此它们不会看到该名称．
+- `ns` 中只有 `ts://` 时，其他名称通过该出站的 `dns` 选项或 tailnet 的全局 DNS 服务器解析．两者都没有时解析失败．
+- 不能用于 `base-ns`、`proxy-ns` 和 `update-ns`，因为该出站需要先用它们建立连接．`proxy-ns` 或 `update-ns` 为空时，使用 `ns` 中的其他服务器，没有其他服务器时使用 `system`．
+- 该出站登录完成之前，只有 `ts.net` 下的名称，以及 `route` 或 `dns-route` 指向该出站的域名会等待登录，其他名称交给其他服务器．
+- 使用 `fake-ip` 时不需要它，`fake-ip-filter`、`DIRECT` 和 IP 规则除外．
 
 ## `enable-dns-hijack` 组合
 

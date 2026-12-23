@@ -14,7 +14,7 @@ import { useReadingProgressActions } from "../reading/ReadingProgressContext";
 import { getHastText, isFieldSignatureParagraph, type HastNode } from "./hast";
 import { findMentionedKey, linkYamlKeys } from "./yaml-key-links";
 import { readCommentedOption } from "./yaml-comment-tokens";
-import { parseHeadings, slugify, type Heading } from "../reading/headings";
+import type { Heading } from "../reading/headings";
 import { findActiveHeading } from "../reading/active-heading";
 import { ACTIVE_LINE, hasReadingPosition, registerArticle, restoreReadingPosition } from "../reading/locale-position";
 import { resolveDocHref } from "@lib/doc-links";
@@ -84,8 +84,7 @@ function createRehypeGroupFieldCards(idsByLine: Map<number, string>, locale: Loc
         const node = children[i];
         if (node.type === "element" && node.tagName === "p" && isFieldSignatureParagraph(node)) {
           const fieldId =
-            idsByLine.get(node.position?.start.line ?? -1) ??
-            (slugify(getHastText(node.children?.[0])) || "field");
+            idsByLine.get(node.position?.start.line ?? -1) ?? "field";
           // `**name**: [object](#section)`: the name opens the section too.
           const section = node.children?.find((c) => c.tagName === "a")?.properties?.href;
           const name = node.children?.[0];
@@ -295,6 +294,8 @@ function getBlockquoteKind(node: HastNode | undefined): "tip" | "warning" | "not
 }
 
 interface MarkdownContentProps {
+  headings: Heading[];
+  idsByLine: Map<number, string>;
   content: string;
   currentSlug?: string;
   locale?: Locale;
@@ -367,9 +368,8 @@ function HeadingWithAnchor({
   );
 }
 
-function MarkdownContent({ content, currentSlug, locale = "zh", anchorTwins = NO_TWINS }: MarkdownContentProps) {
+function MarkdownContent({ content, headings, idsByLine, currentSlug, locale = "zh", anchorTwins = NO_TWINS }: MarkdownContentProps) {
   const { setHeadings, setActiveHeadingId } = useReadingProgressActions();
-  const { headings, idsByLine } = useMemo(() => parseHeadings(content), [content]);
   const rehypePlugins = useMemo<NonNullable<ReactMarkdownOptions["rehypePlugins"]>>(
     () => [
       rehypeKatex,
@@ -384,7 +384,7 @@ function MarkdownContent({ content, currentSlug, locale = "zh", anchorTwins = NO
   const headingId = (
     node: { position?: { start: { line: number } } } | undefined,
     children: React.ReactNode,
-  ) => idsByLine.get(node?.position?.start.line ?? -1) ?? (slugify(textContent(children)) || "section");
+  ) => idsByLine.get(node?.position?.start.line ?? -1) ?? "section";
   const contentRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {

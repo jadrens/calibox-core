@@ -34,7 +34,7 @@ tag: API
 | 字段 | 说明 |
 | --- | --- |
 | `capture_enabled`、`mitm_enabled` | 两个开关 |
-| `ca_ready`、`ca_source`、`ca_fingerprint` | 与 [`GET /mitm/ca`](/docs/other/webapi/mitm/#get-/mitm/ca) 相同 |
+| `ca_ready`、`ca_source`、`ca_fingerprint` | 与 [`GET /mitm/ca`](/docs/other/webapi/mitm/#get-mitm-ca) 相同 |
 | `hosts_count`、`rules_count` | MITM 主机数和重写规则数 |
 | `captured_count`、`max_entries` | 内存中的记录数和上限 |
 | `persist` | 未能写入 `capture.db` 的记录数 |
@@ -117,7 +117,7 @@ curl -H "Authorization: Bearer $CALIBOX_SECRET" \
 | `mitm` | 是否解密了 HTTPS |
 | `rewritten`、`matched_rules` | 是否经过重写，以及使用的规则 |
 | `request_size`、`response_size` | 正文大小，单位为字节 |
-| `frame_count` | 记录的[帧](#get-/capture/requests/{id}/frames)数 |
+| `frame_count` | 记录的[帧](#get-capture-requests-id-frames)数 |
 | `metadata` | 连接的路由和来源．字段因协议而异 |
 | `error` | 错误信息，或 `null` |
 
@@ -218,7 +218,7 @@ ID 不存在时返回 `404`，ID 不是数字时返回 `400`．
 | 查询参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `exchange_id` | integer | 只接收这条记录的消息 |
-| `token` | string | 见[鉴权](/docs/other/webapi/requests/#鉴权) |
+| `token` | string | 见[鉴权](/docs/other/webapi/requests/#jian-quan) |
 
 ```json
 {"type":"exchange","data":{"id":15,"protocol":"ws","url":"http://api.example.org/chat","status":101,"frame_count":0}}
