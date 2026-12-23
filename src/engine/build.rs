@@ -150,7 +150,18 @@ impl Engine {
             max_concurrent: perf.dns_max_concurrent,
             dynamic_scaling: perf.dynamic_scaling,
         };
-        let dns = Resolver::new_with_perf(settings, &system_hosts, previous_pool, dns_perf)?;
+        let dns = Resolver::new_with_perf(
+            settings,
+            &system_hosts,
+            previous_pool,
+            dns_perf,
+            &super::dns_rules(data_dir),
+        )?;
+        if cfg.proxy.tun.is_some() && dns.hijacks_to_system() {
+            tracing::warn!(
+                "dns-hijack is enabled while using unmarked system DNS (getaddrinfo); configure explicit IP/DoH/DoT/DoQ upstreams in dns.ns to avoid DNS recursion under TUN"
+            );
+        }
         let server_dns = dns.clone();
         let resolver: Arc<calibox_transport::net::HostResolver> = Arc::new(move |host, port| {
             let dns = server_dns.clone();

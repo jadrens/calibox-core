@@ -1,6 +1,89 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::str::RSplit;
+use std::sync::Arc;
+
+use parking_lot::RwLock;
+
+/// What the conditions of a rule can refer to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleScope {
+    /// The queried name.
+    Domain,
+    /// The queried name and one address of its answer.
+    Answer,
+}
+
+/// Whether any rule of a list matches a name and, for `RuleScope::Answer`, an address.
+pub type RuleMatcher = Arc<dyn Fn(&str, Option<IpAddr>) -> bool + Send + Sync>;
+
+/// Compiles route rules without a target. The rule language belongs to the caller.
+pub type CompileRules<'a> = &'a dyn Fn(RuleScope, &[String]) -> anyhow::Result<RuleMatcher>;
+
+/// A list of rules that can be compiled again when the files it refers to change.
+#[derive(Clone, Default)]
+pub(crate) struct RuleFilter {
+    rules: Arc<Vec<String>>,
+    /// Shared by all clones, so that a reload takes effect everywhere.
+    matcher: Arc<RwLock<Option<RuleMatcher>>>,
+}
+
+impl RuleFilter {
+    pub(crate) fn new(rules: Vec<String>) -> Self {
+        Self {
+            rules: Arc::new(rules),
+            matcher: Arc::default(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    pub(crate) fn compile(
+        &self,
+        scope: RuleScope,
+        compile: CompileRules<'_>,
+    ) -> anyhow::Result<Option<RuleMatcher>> {
+        (!self.is_empty())
+            .then(|| compile(scope, &self.rules))
+            .transpose()
+    }
+
+    pub(crate) fn install(&self, matcher: Option<RuleMatcher>) {
+        *self.matcher.write() = matcher;
+    }
+
+    pub(crate) fn matches(&self, host: &str, ip: Option<IpAddr>) -> bool {
+        self.matcher
+            .read()
+            .as_ref()
+            .is_some_and(|matches| matches(host, ip))
+    }
+}
+
+/// `fake-ip-filter`: name patterns such as `+.lan`, and domain rules such as `GEOSITE,cn`.
+#[derive(Clone, Default)]
+pub(crate) struct NameFilter {
+    patterns: Arc<FakeIpFilter>,
+    pub(crate) rules: RuleFilter,
+}
+
+impl NameFilter {
+    pub(crate) fn new(entries: Vec<String>) -> Result<Self, String> {
+        // A comma cannot occur in a name pattern.
+        let (rules, patterns): (Vec<_>, Vec<_>) =
+            entries.into_iter().partition(|entry| entry.contains(','));
+        Ok(Self {
+            patterns: Arc::new(FakeIpFilter::new(&patterns)?),
+            rules: RuleFilter::new(rules),
+        })
+    }
+
+    pub(crate) fn matches(&self, name: &str) -> bool {
+        self.patterns.matches(name) || self.rules.matches(name, None)
+    }
+}
 
 /// A trie keyed by DNS labels from right to left. A suffix match can stop
 /// at its node, while an exact match must consume the entire name.

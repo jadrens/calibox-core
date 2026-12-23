@@ -35,6 +35,11 @@ impl<'a> Parser<'a> {
         Ok((rule, target.to_owned()))
     }
 
+    /// A rule without a target.
+    pub(super) fn condition(&mut self, line: &str) -> Result<Predicate> {
+        self.parse(line, false, 0, false).map(|(rule, _)| rule)
+    }
+
     pub(super) fn set_entry(&mut self, line: &str) -> Result<Predicate> {
         self.parse(line, false, 0, true).map(|(rule, _)| rule)
     }
