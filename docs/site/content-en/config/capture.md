@@ -30,4 +30,4 @@ The maximum body size to record, in bytes. Default value is `65536` (64 KiB). Th
 
 - SQLite writes are asynchronous. The queue holds `4096` items and each batch writes up to `256`.
 - Each WebSocket or stream exchange keeps at most `2048` frames.
-- The endpoints `/capture/status`, `/capture/requests` and `/capture/ws` are described in [WebAPI](/docs/other/webapi/).
+- Records are read through the [capture API](/docs/other/webapi/capture/).

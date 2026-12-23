@@ -47,6 +47,13 @@ import TproxyIcon from "@mui/icons-material/VisibilityOffOutlined";
 import ShadowsocksIcon from "@mui/icons-material/SendOutlined";
 import HysteriaIcon from "@mui/icons-material/BoltOutlined";
 import VlessIcon from "@mui/icons-material/ShieldOutlined";
+import RequestsIcon from "@mui/icons-material/VpnKeyOutlined";
+import SettingsIcon from "@mui/icons-material/SettingsOutlined";
+import HubIcon from "@mui/icons-material/HubOutlined";
+import ConnectionsIcon from "@mui/icons-material/CableOutlined";
+import StreamIcon from "@mui/icons-material/StreamOutlined";
+import RuleIcon from "@mui/icons-material/RuleOutlined";
+import SystemIcon from "@mui/icons-material/SystemUpdateAltOutlined";
 import type { SvgIconComponent } from "@mui/icons-material";
 import { normalizePathname } from "@lib/site";
 import type { CategoryInfo, DocCategory, DocMeta } from "@lib/docs";
@@ -86,7 +93,7 @@ const CONFIG_KEYS: readonly { key: string; slug: string; zh: string; icon: SvgIc
   { key: "outbounds", slug: "outbounds", zh: "出站", icon: LogoutIcon },
 ];
 
-/** Icons of the pages in `config/<section>/`, by file name. Others get `ArticleIcon`. */
+/** Icons of the pages below another page, by file name. Others get `ArticleIcon`. */
 const PAGE_ICONS: Record<string, SvgIconComponent> = {
   modes: MapIcon,
   direct: DirectIcon,
@@ -99,9 +106,30 @@ const PAGE_ICONS: Record<string, SvgIconComponent> = {
   shadowsocks: ShadowsocksIcon,
   hysteria2: HysteriaIcon,
   vless: VlessIcon,
+  requests: RequestsIcon,
+  configs: SettingsIcon,
+  proxies: HubIcon,
+  connections: ConnectionsIcon,
+  streams: StreamIcon,
+  dns: DnsIcon,
+  rules: RuleIcon,
+  mitm: SwapHorizIcon,
+  capture: RadarIcon,
+  system: SystemIcon,
 };
 
-/** Pages in `config/<section>/` become the children of that section. */
+/** Pages in `<slug>/` become the children of the page `<slug>`. */
+function getSubPages(slug: string, locale: Locale, docs: readonly DocMeta[]): readonly SidebarLeaf[] {
+  return docs
+    .filter((doc) => doc.slug.startsWith(`${slug}/`))
+    .map((doc) => ({
+      label: doc.sidebarLabel,
+      href: withLocalePath(`/docs/${doc.slug}/`, locale),
+      slug: doc.slug,
+      icon: PAGE_ICONS[doc.slug.slice(slug.length + 1)] ?? ArticleIcon,
+    }));
+}
+
 function getConfigItems(locale: Locale, docs: readonly DocMeta[]): readonly SidebarLeaf[] {
   const s = UI_STRINGS[locale].sidebar;
   const p = (slug: string) => withLocalePath(`/docs/${slug}/`, locale);
@@ -116,17 +144,22 @@ function getConfigItems(locale: Locale, docs: readonly DocMeta[]): readonly Side
         mono: true,
         href: p(slug),
         slug,
-        items: docs
-          .filter((doc) => doc.slug.startsWith(`${slug}/`))
-          .map((doc) => ({
-            label: doc.sidebarLabel,
-            href: p(doc.slug),
-            slug: doc.slug,
-            icon: PAGE_ICONS[doc.slug.slice(slug.length + 1)] ?? ArticleIcon,
-          })),
+        items: getSubPages(slug, locale, docs),
       };
     }),
   ];
+}
+
+/** Pages of the other categories, `<category>/<page>`, with the pages below them. */
+function getPageItems(locale: Locale, docs: readonly DocMeta[]): readonly SidebarLeaf[] {
+  return docs
+    .filter((doc) => doc.slugParts.length === 2)
+    .map((doc) => ({
+      label: doc.sidebarLabel,
+      href: withLocalePath(`/docs/${doc.slug}/`, locale),
+      slug: doc.slug,
+      items: getSubPages(doc.slug, locale, docs),
+    }));
 }
 
 function inferActiveCategory(slug: string): DocCategory {
@@ -176,7 +209,7 @@ function SidebarLinkRow({
           py: 0.6,
           pl: 1.5,
           // Rows with an icon keep a column for the arrow, so that the hints line up.
-          pr: Icon ? 3.75 : 1,
+          pr: Icon || toggle ? 3.75 : 1,
           gap: 1,
           alignItems: Icon ? "center" : "baseline",
           transition: "background-color 120ms ease, color 120ms ease",
@@ -394,7 +427,10 @@ function SidebarContent({
   const activeDocs = useMemo(() => {
     return groups.find((g) => g.category.id === activeCategory)?.docs ?? [];
   }, [groups, activeCategory]);
-  const configItems = useMemo(() => getConfigItems(locale, activeDocs), [locale, activeDocs]);
+  const items = useMemo(
+    () => (activeCategory === "config" ? getConfigItems : getPageItems)(locale, activeDocs),
+    [activeCategory, locale, activeDocs],
+  );
 
   return (
     <Box
@@ -402,34 +438,20 @@ function SidebarContent({
       aria-label={s.navAria}
       sx={{ display: "flex", flexDirection: "column", gap: 1.5 }}
     >
-      {activeCategory === "config" ? (
-        <Box sx={{ display: "flex", flexDirection: "column", gap: 0.75 }}>
-          <SectionLabel>{s.configSection}</SectionLabel>
-          <List disablePadding sx={{ display: "flex", flexDirection: "column", gap: 0.125 }}>
-            {configItems.map((item) => (
-              <SidebarSection
-                key={item.slug}
-                item={item}
-                currentSlug={currentSlug}
-                locale={locale}
-                onNavigate={onNavigate}
-              />
-            ))}
-          </List>
-        </Box>
-      ) : (
-        <List disablePadding sx={{ display: "flex", flexDirection: "column", gap: 0.25 }}>
-          {activeDocs.map((doc) => (
-            <SidebarLinkRow
-              key={doc.slug}
-              label={doc.title}
-              href={withLocalePath(`/docs/${doc.slug}/`, locale)}
-              active={currentSlug === doc.slug}
+      <Box sx={{ display: "flex", flexDirection: "column", gap: 0.75 }}>
+        {activeCategory === "config" ? <SectionLabel>{s.configSection}</SectionLabel> : null}
+        <List disablePadding sx={{ display: "flex", flexDirection: "column", gap: 0.125 }}>
+          {items.map((item) => (
+            <SidebarSection
+              key={item.slug}
+              item={item}
+              currentSlug={currentSlug}
+              locale={locale}
               onNavigate={onNavigate}
             />
           ))}
         </List>
-      )}
+      </Box>
     </Box>
   );
 }

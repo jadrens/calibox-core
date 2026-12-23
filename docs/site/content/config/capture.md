@@ -30,4 +30,4 @@ capture:
 
 - SQLite 异步写入，队列容量为 `4096`，每批写入 `256` 条．
 - 单个 WebSocket 或流会话最多保留 `2048` 帧．
-- 相关接口 `/capture/status`、`/capture/requests` 和 `/capture/ws` 见 [WebAPI](/docs/other/webapi/)．
+- 用[抓包接口](/docs/other/webapi/capture/)读取记录．

@@ -262,6 +262,31 @@ function createRehypeKeyMentionLinks(headings: Heading[]) {
   };
 }
 
+/** Marks the HTTP method of endpoints such as `GET /version` in headings and tables. */
+function rehypeHttpMethods() {
+  return (tree: HastNode) => {
+    const visit = (node: HastNode, marked: boolean) => {
+      if (node.tagName === "pre") return;
+      const text = node.tagName === "code" && marked ? getHastText(node) : "";
+      const method = /^(?:GET|POST|PUT|PATCH|DELETE)(?= \/)/.exec(text)?.[0];
+      if (method) {
+        node.children = [
+          {
+            type: "element",
+            tagName: "span",
+            properties: { className: ["doc-method"], "data-method": method },
+            children: [{ type: "text", value: method }],
+          },
+          { type: "text", value: text.slice(method.length) },
+        ];
+        return;
+      }
+      node.children?.forEach((child) => visit(child, marked || /^(?:h[2-4]|td)$/.test(node.tagName ?? "")));
+    };
+    visit(tree, false);
+  };
+}
+
 function getBlockquoteKind(node: HastNode | undefined): "tip" | "warning" | "note" {
   const text = getHastText(node).trimStart();
   if (/^(?:注意|警告|WARNING)/i.test(text)) return "warning";
@@ -351,6 +376,7 @@ function MarkdownContent({ content, currentSlug, locale = "zh", anchorTwins = NO
       [rehypeHighlight, { ignoreMissing: true }],
       createRehypeYamlKeyLinks(headings, currentSlug ?? ""),
       createRehypeKeyMentionLinks(headings),
+      rehypeHttpMethods,
       createRehypeGroupFieldCards(idsByLine, locale),
     ],
     [headings, idsByLine, currentSlug, locale],
@@ -562,6 +588,32 @@ function MarkdownContent({ content, currentSlug, locale = "zh", anchorTwins = NO
           fontSize: "0.92em",
           bgcolor: "transparent",
           "html[data-theme='dark'] &": { bgcolor: "transparent" },
+        },
+        "& :is(h2, h3) > code:has(> .doc-method)": {
+          px: 0,
+          bgcolor: "transparent",
+          "html[data-theme='dark'] &": { bgcolor: "transparent" },
+        },
+        "& .doc-method": {
+          "--method": "#2f6cb3",
+          "&[data-method='POST']": { "--method": "#2f7a4f" },
+          "&[data-method='PUT']": { "--method": "#a25a1c" },
+          "&[data-method='PATCH']": { "--method": "#7650a5" },
+          "&[data-method='DELETE']": { "--method": "#b3403a" },
+          "html[data-theme='dark'] &": {
+            "--method": "#9dbce4",
+            "&[data-method='POST']": { "--method": "#a5c9a8" },
+            "&[data-method='PUT']": { "--method": "#dcb185" },
+            "&[data-method='PATCH']": { "--method": "#c4b0e6" },
+            "&[data-method='DELETE']": { "--method": "#eaa39c" },
+          },
+          px: 0.75,
+          py: 0.25,
+          borderRadius: "4px",
+          fontSize: "0.88em",
+          fontWeight: 700,
+          color: "var(--method)",
+          bgcolor: "color-mix(in srgb, var(--method) 13%, transparent)",
         },
         "& table": {
           width: "100%",
