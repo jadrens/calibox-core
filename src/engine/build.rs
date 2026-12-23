@@ -570,6 +570,13 @@ impl Engine {
             accounts,
             bindings,
             inbound_users: Arc::new(inbound_users),
+            tproxy_inbounds: Arc::new(
+                cfg.inbounds
+                    .iter()
+                    .filter(|inbound| inbound.node.kind == "tproxy")
+                    .map(|inbound| inbound.node.name.clone())
+                    .collect(),
+            ),
             platform,
             dns,
             dns_enabled: cfg.dns.enable,

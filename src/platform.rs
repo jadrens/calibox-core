@@ -126,11 +126,11 @@ impl Platform for Native {
     fn owner(
         &self,
         source: SocketAddr,
-        _target: Option<SocketAddr>,
+        target: Option<SocketAddr>,
         network: &str,
         inspect_process: bool,
     ) -> Option<SocketOwner> {
-        calibox_linux::socket_owner(source, network, inspect_process)
+        calibox_linux::socket_owner(source, target, network, inspect_process)
     }
     fn system_proxy(&self, kind: &str, address: SocketAddr) -> Result<Box<dyn Send>> {
         #[cfg(target_os = "linux")]

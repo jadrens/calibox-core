@@ -63,6 +63,8 @@ route:
 
 `DST-GEOIP` 依次查找 `geoip.dat`、`Country.mmdb`、`GeoLite2-Country.mmdb`、`GeoIP2-Country.mmdb` 和 `geoip.mmdb`．
 
+`PROCESS-PATH` 和 `PROCESS-PATH-REGEX` 在 Android 上可以写入配置，但不会命中．
+
 任意顶层规则可在 `TARGET` 后附加带宽权重与限速，例如 `DOMAIN,api.example.org,proxy,p100:l100MiB2`，见 [qos / 带宽调度](/docs/config/qos/)。
 
 ## 子规则

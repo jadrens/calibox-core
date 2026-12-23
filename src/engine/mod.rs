@@ -163,6 +163,7 @@ pub(crate) struct Dispatcher {
     /// `None` when QoS is off: connections then see one untaken branch and nothing else.
     qos: Option<Arc<calibox_qos::Qos>>,
     inbound_users: Arc<HashMap<String, Vec<Option<UserIdentity>>>>,
+    tproxy_inbounds: Arc<HashSet<String>>,
     stats: Arc<Stats>,
     dialers: Arc<crate::dialer::Dialers>,
     switches: crate::switch::SwitchRegistry,
@@ -190,6 +191,7 @@ pub struct Engine {
     accounts: HashMap<String, Arc<Account>>,
     bindings: Bindings,
     inbound_users: Arc<HashMap<String, Vec<Option<UserIdentity>>>>,
+    tproxy_inbounds: Arc<HashSet<String>>,
     pub(crate) udp_endpoints: crate::fullcone::Mappings,
     icmp_tunnels: IcmpTunnelPool,
     platform: Arc<dyn Platform>,
@@ -847,6 +849,7 @@ impl Engine {
             reject_nodes: self.reject_nodes.clone(),
             qos: self.qos.clone(),
             inbound_users: self.inbound_users.clone(),
+            tproxy_inbounds: self.tproxy_inbounds.clone(),
             stats: self.stats.clone(),
             dialers: self.dialers.clone(),
             switches: self.switches.clone(),
