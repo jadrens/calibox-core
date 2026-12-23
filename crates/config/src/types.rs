@@ -433,11 +433,23 @@ pub struct CoreConfig {
 }
 
 /// What is saved in databases in `data-dir`.
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct PersistConfig {
     pub test_history: bool,
     pub runtime_config: bool,
+    /// Route rules added through the API.
+    pub route: bool,
+}
+
+impl Default for PersistConfig {
+    fn default() -> Self {
+        Self {
+            test_history: false,
+            runtime_config: false,
+            route: true,
+        }
+    }
 }
 
 fn default_true() -> bool {

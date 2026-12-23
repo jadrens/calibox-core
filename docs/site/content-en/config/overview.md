@@ -172,6 +172,7 @@ config:                                         # Global core runtime parameters
   persist:                                      # What to save to databases in data-dir
     test-history: false                         # Node and group latency test history, to history.db (max 10 entries per target, default false)
     runtime-config: false                       # Runtime parameters changed via PATCH /configs, to config.db (default false)
+    route: true                                 # Route rules added through the API, to route.db (default true)
   enable-unified-delay: false                   # Exclude connect and handshake time from latency tests, measure a single HTTP round-trip RTT only (default false)
   # on-unprivileged: error                      # [optional] Fallback policy when unprivileged: error (default) | degrade | object block
   # on-unprivileged:
@@ -1060,6 +1061,7 @@ dns:                                            # Built-in Fake-IP DNS service a
 
 # mitm:                                         # [optional] Local HTTPS MITM decryption and HTTP(S) rewrite engine (off by default, zero overhead)
 #   enable: false                               # Enable MITM decryption and rewriting (default false)
+#   persist: true                               # Save hosts and rules added through the API to mitm.db (default true)
 #   # ca-cert: ./mitm-ca.crt                    # [optional] Custom root certificate path (must pair with ca-key; mitm-ca.crt/key are auto-generated in data-dir if omitted)
 #   # ca-key: ./mitm-ca.key                     # [optional] Custom root certificate private key path
 #   # cert-db: ./mitm-certs.db                  # [optional] Database path for the generated CA and its private key (default <data-dir>/cert.db)
@@ -1083,6 +1085,7 @@ dns:                                            # Built-in Fake-IP DNS service a
 
 # capture:                                      # [optional] HTTP / MITM HTTPS message ring-buffer capture (can also be toggled live via PATCH /capture/status)
 #   enable: false                               # Enable message capture by default (default false)
+#   persist: true                               # Save records to capture.db (default true)
 #   max-entries: 500                            # Max sessions kept in memory / capture store (1..=10000, default 500)
 #   max-body-size: 65536                        # Truncation limit in bytes per recorded request or response body (0..=4194304, default 64 KiB)
 

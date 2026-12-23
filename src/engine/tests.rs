@@ -239,6 +239,27 @@ mod happy_path_tests {
     }
 
     #[tokio::test]
+    async fn unsaved_route_rules_survive_a_reload_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        // Not opened, so a damaged file does not matter either.
+        std::fs::write(dir.path().join("route.db"), "damaged")?;
+        let yaml = format!(
+            "config: {{data-dir: '{}', persist: {{route: false}}}}\ninbounds: [{{name: local, type: socks5, listen: '127.0.0.1:1080'}}]\ndns: {{enable: false}}\nroute: ['MATCH,DIRECT']\n",
+            dir.path().display()
+        );
+        let cfg = Config::parse(&dir.path().join("test.yaml"), &yaml)?;
+        let build = |previous: Option<&Engine>| Engine::build(&cfg, Arc::new(Native), false, previous);
+        let rule = "DOMAIN,a.test,REJECT".to_owned();
+        let engine = build(None)?;
+        Control::create_route_rule(&engine, json!({"rule": rule})).unwrap();
+        assert!(payloads(&engine).contains(&rule));
+        assert!(payloads(&build(Some(&engine))?).contains(&rule));
+        assert!(!payloads(&build(None)?).contains(&rule));
+        assert_eq!(std::fs::read(dir.path().join("route.db"))?, b"damaged");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn unusable_auxiliary_stores_do_not_block_startup() -> Result<()> {
         let dir = tempfile::tempdir()?;
         // A directory in place of each database makes SQLite fail to open it.

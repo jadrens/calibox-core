@@ -52,7 +52,7 @@ pub struct MitmRuntime {
     cert_db_path: Option<PathBuf>,
     data_dir: PathBuf,
     static_mitm_cfg: MitmConfig,
-    mitm_store: Option<MitmStore>,
+    mitm_store: Option<Arc<MitmStore>>,
     /// Serializes "persist + swap compiled rules" so that the in-memory
     /// rule set always matches the last committed transaction.
     reload_lock: Mutex<()>,
@@ -64,19 +64,21 @@ pub struct MitmRuntime {
 }
 
 impl MitmRuntime {
+    /// `previous` is the runtime before a reload. Data that is not persisted is taken from it.
     pub fn new(
         mitm_cfg: &MitmConfig,
         capture_cfg: &CaptureConfig,
         data_dir: &Path,
         check: bool,
+        previous: Option<&Self>,
     ) -> Result<Self> {
+        // mitm.db only holds optional dynamic hosts/rules: a broken file
+        // must not keep the proxy from starting.
         let mitm_store = if check {
             None
-        } else {
-            // mitm.db only holds optional dynamic hosts/rules: a broken file
-            // must not keep the proxy from starting.
+        } else if mitm_cfg.persist {
             match MitmStore::open(data_dir) {
-                Ok(store) => Some(store),
+                Ok(store) => Some(Arc::new(store)),
                 Err(error) => {
                     tracing::warn!(
                         error = %format!("{error:#}"),
@@ -85,39 +87,50 @@ impl MitmRuntime {
                     None
                 }
             }
+        } else {
+            match previous
+                .and_then(|prev| prev.mitm_store.as_ref())
+                .filter(|store| store.is_in_memory())
+            {
+                Some(store) => Some(Arc::clone(store)),
+                None => Some(Arc::new(MitmStore::open_in_memory()?)),
+            }
         };
 
-        let (matcher, rewrite) = Self::compile_from_store(mitm_cfg, mitm_store.as_ref())?;
+        let (matcher, rewrite) = Self::compile_from_store(mitm_cfg, mitm_store.as_deref())?;
 
-        let capture = if check {
-            Arc::new(CaptureStore::new(
+        let memory_capture = || {
+            CaptureStore::new(
                 capture_cfg.enable,
                 capture_cfg.max_entries,
                 capture_cfg.max_body_size,
-            ))
-        } else {
+            )
+        };
+        let capture = Arc::new(if check {
+            memory_capture()
+        } else if capture_cfg.persist {
             let path = data_dir.join("capture.db");
-            match CaptureStore::open(
+            CaptureStore::open(
                 capture_cfg.enable,
                 capture_cfg.max_entries,
                 capture_cfg.max_body_size,
                 &path,
-            ) {
-                Ok(store) => Arc::new(store),
-                Err(error) => {
-                    tracing::warn!(
-                        path = %path.display(),
-                        error = %format!("{error:#}"),
-                        "capture.db is unavailable; captures are kept in memory only"
-                    );
-                    Arc::new(CaptureStore::new(
-                        capture_cfg.enable,
-                        capture_cfg.max_entries,
-                        capture_cfg.max_body_size,
-                    ))
-                }
+            )
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %format!("{error:#}"),
+                    "capture.db is unavailable; captures are kept in memory only"
+                );
+                memory_capture()
+            })
+        } else {
+            let store = memory_capture();
+            if let Some(prev) = previous.filter(|prev| prev.capture.is_in_memory()) {
+                store.adopt(&prev.capture);
             }
-        };
+            store
+        });
 
         let ca = if mitm_cfg.enable && !check {
             Some(Arc::new(CertificateAuthority::load_or_generate_with_db(

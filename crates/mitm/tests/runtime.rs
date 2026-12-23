@@ -14,7 +14,7 @@ fn broken_optional_databases_do_not_prevent_startup() {
     // A directory in place of the file cannot be opened as a database.
     std::fs::create_dir(dir.path().join("capture.db")).unwrap();
 
-    let runtime = MitmRuntime::new(&MitmConfig::default(), &capture_cfg(), dir.path(), false)
+    let runtime = MitmRuntime::new(&MitmConfig::default(), &capture_cfg(), dir.path(), false, None)
         .expect("runtime must start without mitm.db / capture.db");
 
     // Capture still works in memory; the dynamic store reports itself unavailable.
@@ -29,7 +29,7 @@ fn one_bad_stored_rule_is_skipped_and_can_be_deleted() {
     let dir = tempfile::tempdir().unwrap();
     {
         let runtime =
-            MitmRuntime::new(&MitmConfig::default(), &capture_cfg(), dir.path(), false).unwrap();
+            MitmRuntime::new(&MitmConfig::default(), &capture_cfg(), dir.path(), false, None).unwrap();
         runtime
             .create_rule(CreateMitmRule {
                 name: Some("good".into()),
@@ -58,7 +58,7 @@ fn one_bad_stored_rule_is_skipped_and_can_be_deleted() {
     .unwrap();
     drop(conn);
 
-    let runtime = MitmRuntime::new(&MitmConfig::default(), &capture_cfg(), dir.path(), false)
+    let runtime = MitmRuntime::new(&MitmConfig::default(), &capture_cfg(), dir.path(), false, None)
         .expect("bad dynamic rows must not prevent startup");
     assert_eq!(runtime.status().rules_count, 1, "only the valid rule is active");
     let rules = runtime.list_rules().unwrap();
@@ -79,7 +79,7 @@ fn failed_reload_rolls_back_the_persisted_change() {
         module_files: vec![module.clone()],
         ..Default::default()
     };
-    let runtime = MitmRuntime::new(&cfg, &capture_cfg(), dir.path(), false).unwrap();
+    let runtime = MitmRuntime::new(&cfg, &capture_cfg(), dir.path(), false, None).unwrap();
     let kept = runtime
         .create_rule(CreateMitmRule {
             name: Some("kept".into()),
@@ -125,4 +125,38 @@ fn failed_reload_rolls_back_the_persisted_change() {
         })
         .unwrap();
     assert_eq!(runtime.status().rules_count, 2);
+}
+
+#[test]
+fn without_persist_data_survives_a_reload_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let mitm: MitmConfig = serde_json::from_str(r#"{"persist": false}"#).unwrap();
+    let capture: CaptureConfig =
+        serde_json::from_str(r#"{"enable": true, "persist": false}"#).unwrap();
+    let new = |previous: Option<&MitmRuntime>| {
+        MitmRuntime::new(&mitm, &capture, dir.path(), false, previous).unwrap()
+    };
+    let first = new(None);
+    first
+        .create_rule(CreateMitmRule {
+            name: Some("ads".into()),
+            rule: Some(r"^https?://ads\.example\.com/.* - reject-dict".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    first
+        .set_dynamic_hosts(DynamicMitmHosts {
+            hosts: vec!["ads.example.com".into()],
+            ..Default::default()
+        })
+        .unwrap();
+
+    let reloaded = new(Some(&first));
+    assert_eq!(reloaded.list_rules().unwrap().len(), 1);
+    assert_eq!(reloaded.get_hosts().unwrap().hosts, ["ads.example.com"]);
+    assert!(reloaded.has_rewrites());
+
+    assert!(new(None).list_rules().unwrap().is_empty());
+    assert!(!dir.path().join("mitm.db").exists());
+    assert!(!dir.path().join("capture.db").exists());
 }

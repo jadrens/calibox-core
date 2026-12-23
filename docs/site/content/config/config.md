@@ -13,6 +13,7 @@ config:
   persist:
     test-history: false
     runtime-config: false
+    route: true
   enable-unified-delay: false
   on-unprivileged:
     default: error
@@ -89,6 +90,7 @@ config:
   persist:
     test-history: false
     runtime-config: false
+    route: true
 ```
 
 **`test-history`**: `boolean`
@@ -99,33 +101,37 @@ config:
 
 是否将 `PATCH /configs` 修改的运行态覆盖项保存到 `<data-dir>/config.db`．默认为 `false`．
 
-## 数据文件
+**`route`**: `boolean`
+
+是否将通过[接口](/docs/other/webapi/rules/)添加的路由规则保存到 `<data-dir>/route.db`．默认为 `true`．设为 `false` 时不使用已有的文件，新规则保留到 calibox 退出为止．
+
+### 数据文件
 
 运行时数据保存在 [`data-dir`](#data-dir) 下的 SQLite 文件中，在需要时创建．`--check` 不会创建任何文件．
 
 | 文件 | 内容 | 何时创建 | 删除后 |
 | --- | --- | --- | --- |
 | `select.db` | 策略组和前置节点的选择 | 始终 | 各组使用默认选择 |
-| `route.db` | 通过[接口](/docs/other/webapi/rules/)添加的路由规则 | 始终 | 这些规则丢失 |
+| `route.db` | 通过[接口](/docs/other/webapi/rules/)添加的路由规则 | 启用 [`persist.route`](#config-persist) | 这些规则丢失 |
 | `config.db` | 通过 [`PATCH /configs`](/docs/other/webapi/configs/) 做的修改 | 启用 [`persist.runtime-config`](#config-persist) | 恢复为 YAML 中的配置 |
 | `history.db` | 测速结果 | 启用 [`persist.test-history`](#config-persist) | 历史为空 |
 | `stat.db` | 流量累计，包括有 `traffic-limit` 的用户 | 启用 [`stats.persist`](/docs/config/stats/) | 累计值和已用配额从 0 开始 |
 | `fakeip.db` | Fake-IP 地址，在退出和重载时保存 | 使用 [`fake-ip`](/docs/config/dns/)，且未设置 `dns.cache.database`、`restart-ttl` 不为 `0` | 仍在使用旧地址的客户端需要重新解析 |
-| `mitm.db` | 通过[接口](/docs/other/webapi/mitm/)添加的 MITM 主机和规则 | 启用 `api`、`mitm` 或 `capture` | 这些主机和规则丢失 |
+| `mitm.db` | 通过[接口](/docs/other/webapi/mitm/)添加的 MITM 主机和规则 | 启用 [`mitm.persist`](/docs/config/mitm/)，且启用 `api`、`mitm` 或 `capture` | 这些主机和规则丢失 |
 | `cert.db` | 自动生成的 MITM CA，含私钥 | 启用 `mitm`，且未设置 `ca-cert` 和 `ca-key` | 生成新的 CA，所有设备需要重新信任 |
-| `capture.db` | 抓包记录，仅在 [`capture`](/docs/config/capture/) 开启时写入 | 启用 `api`、`mitm` 或 `capture` | 记录丢失 |
+| `capture.db` | 抓包记录，仅在 [`capture`](/docs/config/capture/) 开启时写入 | 启用 [`capture.persist`](/docs/config/capture/)，且启用 `api`、`mitm` 或 `capture` | 记录丢失 |
 
 有两个路径可以修改：[`dns.cache.database`](/docs/config/dns/#dns-cache) 将全部 Fake-IP 地址保存到单独的文件，取代 `fakeip.db`；[`mitm.cert-db`](/docs/config/mitm/) 取代 `cert.db`．[Tailscale 出站](/docs/config/outbounds/tailscale/)的登录状态保存在 `tailscale/<名称>/tailscale.json` 中，删除后需要重新登录．
 
-### 备份与删除
+#### 备份与删除
 
 复制或删除文件前，请先停止 calibox．运行期间，数据库还有同名的 `-wal` 和 `-shm` 文件，它们是数据库的一部分，可能包含最新的修改．
 
-### 隐私数据
+#### 隐私数据
 
-`cert.db` 和 `tailscale.json` 含有私钥，仅所有者可以读取．其他文件使用系统的默认权限，本机的其他用户通常也能读取．`capture.db` 可能含有密码和 Cookie，`stat.db` 和 `fakeip.db` 会显示访问过的域名．如需保护，请限制目录的访问权限，例如使用 `chmod 700`．
+`cert.db` 和 `tailscale.json` 含有私钥，仅所有者可以读取．其他文件使用系统的默认权限，本机的其他用户通常也能读取．`capture.db` 可能含有密码和 Cookie，`stat.db` 和 `fakeip.db` 会显示访问过的域名．如需保护，请限制目录的访问权限，例如使用 `chmod 700`．设置 `capture.persist: false` 后，抓包记录不会写入磁盘．
 
-### 文件损坏
+#### 文件损坏
 
 | 文件 | 启动时的行为 |
 | --- | --- |
