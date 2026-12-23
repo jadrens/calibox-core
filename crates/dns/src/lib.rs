@@ -24,6 +24,17 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+/// How the servers of one list (`ns`, `base-ns`, `proxy-ns` or `update-ns`) are queried.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConcurrencyPolicy {
+    /// All at once; the first valid answer wins.
+    #[default]
+    Race,
+    /// In order; the next server is asked when one fails or takes too long.
+    Fallback,
+}
+
 /// Local destination address order. A and AAAA queries keep their requested family.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -56,11 +67,17 @@ pub struct Config {
     #[serde(rename = "enable-dns-hijack")]
     pub dns_hijack: bool,
     pub fake_ip: FakeIp,
+    /// Name patterns, and route rules without a target that only have domain conditions.
     pub fake_ip_filter: Vec<String>,
     pub ns: Vec<String>,
     pub base_ns: Vec<String>,
     pub proxy_ns: Vec<String>,
     pub update_ns: Vec<String>,
+    pub ns_concurrency_policy: ConcurrencyPolicy,
+    /// Milliseconds before `fallback` asks the next server.
+    pub ns_fallback_timeout: u64,
+    /// Route rules without a target. An answer with an address they match is invalid.
+    pub dns_filter: Vec<String>,
     pub interface_name: Option<String>,
     pub cache: Cache,
     pub hosts: Hosts,
@@ -75,13 +92,16 @@ impl Default for Config {
             ipv6: true,
             mode: "fake-ip".into(),
             prefer: Preference::Default,
-            dns_hijack: false,
+            dns_hijack: true,
             fake_ip: FakeIp::default(),
             fake_ip_filter: Vec::new(),
             ns: Vec::new(),
             base_ns: Vec::new(),
             proxy_ns: Vec::new(),
             update_ns: Vec::new(),
+            ns_concurrency_policy: ConcurrencyPolicy::Race,
+            ns_fallback_timeout: 2000,
+            dns_filter: Vec::new(),
             interface_name: None,
             cache: Cache::default(),
             hosts: Hosts::default(),
@@ -121,7 +141,9 @@ impl Config {
 
 pub use debug::DnsPerf;
 pub use server::{Resolver, prepare, serve};
+pub use filter::{CompileRules, RuleMatcher, RuleScope};
 
+/// Whether `pattern` is a valid name pattern. Rules are not checked here.
 pub fn is_valid_fake_ip_filter_entry(pattern: &str) -> bool {
     filter::FakeIpFilter::new(&[pattern.to_owned()]).is_ok()
 }

@@ -944,9 +944,9 @@ dns:                                            # Built-in Fake-IP DNS service a
   enable-ipv6: true                             # Answer AAAA queries and resolve IPv6 upstreams (default true; false ignores ipv6-range and prefer)
   mode: fake-ip                                 # DNS mode: fake-ip only
   prefer: default                               # Address ordering preference for directly resolved domains: default (default) | ipv4 | ipv6
-  enable-dns-hijack: false                      # Transparently hijack TCP/UDP port 53 traffic to any destination IP on the inbound forwarding path and hand it to the built-in DNS (default false)
+  enable-dns-hijack: true                       # Transparently hijack TCP/UDP port 53 traffic to any destination IP on the inbound forwarding path and hand it to the built-in DNS (default true)
   # interface-name: eth0                        # [optional] Bind all upstream DNS query sockets to a physical NIC [requires root / CAP_NET_RAW]
-  # fake-ip-filter: ['localhost', '*.home.arpa', '+.lan'] # [optional] Domain patterns exempt from Fake-IP that return real IPs (* matches one label, +. matches the apex and all subdomains)
+  # fake-ip-filter: ['localhost', '*.home.arpa', '+.lan', 'GEOSITE,private'] # [optional] Domain patterns exempt from Fake-IP that return real IPs (* matches one label, +. matches the apex and all subdomains), or domain rules without a target
   # base-ns:                                    # [optional] Bootstrap DNS for resolving domain-form upstream DNS servers (IP, local or system only; defaults to such entries of ns)
   #   - '223.5.5.5'                             # UDP bootstrap DNS IP (default port 53)
   # ns:                                         # [optional] Upstream DNS for direct and fake-ip-filter domains (supports local/system, IP[:port], udp://, tcp://, tls://, https://, http://, quic://; TLS types accept ?sni=&ca=&skip-cert-verify=)
@@ -955,6 +955,11 @@ dns:                                            # Built-in Fake-IP DNS service a
   #   - 'tls://dns.alidns.com:853'              # DoT upstream example (a domain name is resolved with base-ns)
   # update-ns:                                  # [optional] Dedicated upstream DNS list for online updates (config.updates; defaults to ns)
   #   - 'https://dns.alidns.com/dns-query'      # DoH upstream example
+  # ns-concurrency-policy: race                 # [optional] How each ns list is queried: race (default, all at once, first valid answer wins) | fallback (in order)
+  # ns-fallback-timeout: 2000                   # [optional] How long fallback waits before the next server (ms, 100..=5000, default 2000)
+  # dns-filter:                                 # [optional] An answer with an address matching any rule is invalid (route rules without a target)
+  #   - 'AND,((DOMAIN-SUFFIX,example.com),(GEOIP,CN))'
+  #   - 'IP-CIDR,0.0.0.0/8'
   fake-ip:                                      # Fake-IP address pool configuration
     ipv4-range: [198.18.0.0/15]                 # IPv4 Fake-IP range list (default [198.18.0.0/15], must not overlap)
     ipv6-range: ['2001:2::/64']                 # IPv6 Fake-IP range list (default ['2001:2::/64'], IPv4-mapped ranges not allowed)
