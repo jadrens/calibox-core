@@ -59,8 +59,7 @@ api:
     assert!(full.config.save_test_history);
     assert!(full.config.updates.core.is_some());
     assert!(!full.config.updates.enable_auto);
-    assert_eq!(full.config.updates.interval, UpdateInterval::DEFAULT);
-    assert_eq!(full.config.updates.core_schedule(), None);
+    assert_eq!(full.config.updates.schedules().count(), 0);
     assert!(
         Config::parse(
             Path::new("cfg.yaml"),
@@ -76,7 +75,6 @@ api:
 config:
   updates:
     enable-auto: true
-    interval: 12h
     core:
       url: 'https://updates.example.org/core'
       enable-auto: false
@@ -84,6 +82,10 @@ config:
       url: 'https://updates.example.org/geoip.dat'
     geosite:
       url: 'https://updates.example.org/geosite.dat'
+      interval: 3600
+    asn:
+      url: 'https://updates.example.org/ASN.mmdb'
+      interval: 7d
     ui:
       url: 'https://updates.example.org/ui.zip'
       interval: 1d12h
@@ -92,33 +94,24 @@ config:
     )
     .unwrap();
     assert!(auto_updates.config.updates.enable_auto);
-    assert_eq!(auto_updates.config.updates.interval.as_secs(), 43_200);
-    assert_eq!(auto_updates.config.updates.core_schedule(), None);
+    let schedules: Vec<_> = auto_updates
+        .config
+        .updates
+        .schedules()
+        .map(|(kind, interval)| (kind, interval.as_secs()))
+        .collect();
     assert_eq!(
-        auto_updates.config.updates.geo_schedule(),
-        Some(std::time::Duration::from_secs(43_200))
-    );
-    assert_eq!(
-        auto_updates.config.updates.ui_schedule(),
-        Some(std::time::Duration::from_secs(129_600))
-    );
-
-    let numeric_interval = Config::parse(
-        Path::new("cfg.yaml"),
-        &base("config:\n  updates:\n    enable-auto: true\n    interval: 3600\n    ui: { url: 'https://updates.example.org/ui.zip' }"),
-    )
-    .unwrap();
-    assert_eq!(
-        numeric_interval.config.updates.ui_schedule(),
-        Some(std::time::Duration::from_secs(3600))
+        schedules,
+        [("geoip", 86_400), ("geosite", 3600), ("asn", 604_800), ("ui", 129_600)]
     );
 
     for bad_updates in [
-        "config:\n  updates:\n    interval: 0",
-        "config:\n  updates:\n    interval: -10",
-        "config:\n  updates:\n    interval: ''",
-        "config:\n  updates:\n    interval: 10ms",
-        "config:\n  updates:\n    interval: 366d",
+        "config:\n  updates:\n    interval: 24h",
+        "config:\n  updates:\n    ui: { url: 'https://updates.example.org/ui.zip', interval: 0 }",
+        "config:\n  updates:\n    ui: { url: 'https://updates.example.org/ui.zip', interval: -10 }",
+        "config:\n  updates:\n    ui: { url: 'https://updates.example.org/ui.zip', interval: '' }",
+        "config:\n  updates:\n    ui: { url: 'https://updates.example.org/ui.zip', interval: 10ms }",
+        "config:\n  updates:\n    ui: { url: 'https://updates.example.org/ui.zip', interval: 366d }",
         "config:\n  updates:\n    core: { enable-auto: true }",
     ] {
         assert!(

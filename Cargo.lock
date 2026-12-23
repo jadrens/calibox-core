@@ -511,6 +511,7 @@ dependencies = [
  "hkdf",
  "http",
  "libc",
+ "maxminddb-writer",
  "parking_lot",
  "rcgen 0.13.2",
  "reqwest",

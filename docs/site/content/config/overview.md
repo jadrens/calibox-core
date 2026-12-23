@@ -181,23 +181,24 @@ config:                                         # 内核全局运行参数
   #   socket-bind: ignore                       # error | ignore
   #   icmp: local                               # error | local | blackhole
   #   tcp-cc: kernel-default                    # error | kernel-default
-  # updates:                                    # [可选] 在线更新源与后台自动更新配置（geoip 与 geosite 须成对配置）
+  # updates:                                    # [可选] 在线更新源与后台自动更新配置
   #   enable-auto: true                         # 是否开启后台定时自动更新（默认 false；缺失目标文件或距上次修改超期时启动后立即更新）
-  #   interval: 24h                             # 全局默认自动更新间隔（正整数秒如 86400 或带 s/m/h/d/w 单位时长如 '30m'/'6h'/'24h'/'7d'，1s..=365d，默认 24h）
   #   core:                                     # [可选] 内核二进制更新源 [替换 /usr/local/bin 等系统目录二进制需对应写权限或 root]
   #     url: 'https://updates.example.org/calibox-core' # 内核二进制下载 URL（仅允许 HTTPS 或回环 HTTP）
-  #     enable-auto: false                      # [可选] 单项覆盖顶层 enable-auto（例如仅自动更新 Geo/UI、保留内核手动更新）
-  #     interval: 7d                            # [可选] 单项覆盖顶层 interval
-  #   geoip:                                    # [可选] GeoIP 数据库更新源（须与 geosite 成对配置，更新后自动热重载路由表）
+  #     enable-auto: false                      # [可选] 单独覆盖顶层 enable-auto
+  #     interval: 7d                            # [可选] 该更新源的更新间隔（正整数秒，或带 s/m/h/d/w 单位的时长，如 30m、1d12h；1s..=365d，默认 24h）
+  #   geoip:                                    # [可选] GeoIP 数据库更新源（写入 data-dir，更新后自动重新载入规则）
   #     url: 'https://updates.example.org/GeoIP.dat' # GeoIP.dat 下载 URL
-  #     # enable-auto: true                     # [可选] 成对覆盖 Geo 自动更新开关（若 geoip 与 geosite 同时指定须一致）
-  #     # interval: 12h                         # [可选] 成对覆盖 Geo 自动更新间隔（若 geoip 与 geosite 同时指定须一致）
-  #   geosite:                                  # [可选] GeoSite 数据库更新源（须与 geoip 成对配置）
+  #     interval: 24h                           # [可选] 该更新源的更新间隔（正整数秒，或带 s/m/h/d/w 单位的时长，如 30m、1d12h；1s..=365d，默认 24h）
+  #   geosite:                                  # [可选] GeoSite 数据库更新源
   #     url: 'https://updates.example.org/GeoSite.dat' # GeoSite.dat 下载 URL
+  #     interval: 12h                           # [可选] 该更新源的更新间隔（正整数秒，或带 s/m/h/d/w 单位的时长，如 30m、1d12h；1s..=365d，默认 24h）
+  #   asn:                                      # [可选] ASN 数据库更新源（供 IP-ASN 规则使用；未压缩的 .mmdb，写入 data-dir/ASN.mmdb）
+  #     url: 'https://updates.example.org/ASN.mmdb' # ASN.mmdb 下载 URL
+  #     interval: 7d                            # [可选] 该更新源的更新间隔（正整数秒，或带 s/m/h/d/w 单位的时长，如 30m、1d12h；1s..=365d，默认 24h）
   #   ui:                                       # [可选] Web 控制面板静态包更新源（解包替换 api.ui 或 <data-dir>/ui）
   #     url: 'https://updates.example.org/ui.zip' # 面板 ZIP 压缩包下载 URL
-  #     # enable-auto: true                     # [可选] 单项覆盖 UI 自动更新开关
-  #     # interval: 24h                         # [可选] 单项覆盖 UI 自动更新间隔
+  #     interval: 30d                           # [可选] 该更新源的更新间隔（正整数秒，或带 s/m/h/d/w 单位的时长，如 30m、1d12h；1s..=365d，默认 24h）
 
 api:                                            # REST/WebSocket 控制接口与静态面板服务
   enable: true                                  # 是否启用 HTTP/WS 控制 API（默认 false）

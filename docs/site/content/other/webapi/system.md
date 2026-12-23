@@ -104,7 +104,7 @@ curl -X POST -H "Authorization: Bearer $CALIBOX_SECRET" http://127.0.0.1:19090/r
 
 ## `POST /upgrade/geo`
 
-下载 `geoip.dat` 和 `geosite.dat`，并载入规则．两个更新源都要设置．连接保持不变．新文件无法载入时，恢复旧文件．状态码与 `POST /upgrade` 相同．
+下载已设置更新源的 `geoip.dat`、`geosite.dat` 和 `ASN.mmdb`，并载入规则．至少要设置其中一个更新源．连接保持不变．新文件无法载入时，恢复旧文件．状态码与 `POST /upgrade` 相同．
 
 ## `POST /upgrade/ui`
 
