@@ -10,6 +10,11 @@ use super::{
     debug::AnswerCache,
     dial::{Dial, Peer, PoolKey, QueryNode},
     filter::RuleFilter,
+    lab::{
+        DnsLabConfig, DnsLabOverrides, DnsLabQ2Type, DnsLabStrategy, MAX_PADDING_BYTES,
+        MAX_POINTER_CHAIN_DEPTH, MIN_PADDING_BYTES, MIN_POINTER_CHAIN_DEPTH, build_lab_dns_query,
+        parse_decoy_domain,
+    },
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use bytes::Bytes;
@@ -378,12 +383,17 @@ enum Transport {
         quic: quinn::ClientConfig,
         pool: Arc<DoqPool>,
     },
+    Lab {
+        host: HostTarget,
+        port: u16,
+        overrides: DnsLabOverrides,
+    },
 }
 
 impl Transport {
     fn clear_pool(&self) {
         match self {
-            Transport::System | Transport::Udp { .. } => {}
+            Transport::System | Transport::Udp { .. } | Transport::Lab { .. } => {}
             Transport::Tcp { pool, .. } => pool.clear(),
             Transport::Dot { pool, .. } => pool.clear(),
             Transport::Doh { pool, .. } => pool.clear(),
@@ -508,12 +518,19 @@ pub(crate) struct UpstreamPool {
     system_cache: Arc<AnswerCache>,
     bind: calibox_transport::net::BindOptions,
     policy: QueryPolicy,
+    lab: Arc<DnsLabConfig>,
 }
 
 impl UpstreamPool {
     #[allow(dead_code)]
     pub(crate) fn new(nameservers: &[String], default_nameservers: &[String]) -> Result<Self> {
-        Self::new_with_policy(nameservers, default_nameservers, None, QueryPolicy::default())
+        Self::new_with_policy(
+            nameservers,
+            default_nameservers,
+            None,
+            QueryPolicy::default(),
+            DnsLabConfig::default(),
+        )
     }
 
     pub(crate) fn new_with_policy(
@@ -521,24 +538,32 @@ impl UpstreamPool {
         default_nameservers: &[String],
         interface: Option<&str>,
         policy: QueryPolicy,
+        lab: DnsLabConfig,
     ) -> Result<Self> {
+        lab.validate()?;
         if let Some(iface) = interface {
             calibox_transport::net::validate_interface_name(iface)?;
         }
         let bind = calibox_transport::net::BindOptions::default().with_interface(interface);
         let mut bootstrap = Vec::with_capacity(default_nameservers.len());
         for (i, raw) in default_nameservers.iter().enumerate() {
-            bootstrap.push(
-                parse_upstream(raw, true)
-                    .with_context(|| format!("dns.base-ns[{i}] {raw:?}"))?,
-            );
+            let parsed = parse_upstream(raw, true)
+                .with_context(|| format!("dns.base-ns[{i}] {raw:?}"))?;
+            if let Transport::Lab { ref overrides, .. } = parsed.transport {
+                lab.apply_lab_overrides(overrides)
+                    .with_context(|| format!("dns.base-ns[{i}] {raw:?}"))?;
+            }
+            bootstrap.push(parsed);
         }
         let mut servers = Vec::with_capacity(nameservers.len());
         for (i, raw) in nameservers.iter().enumerate() {
-            servers.push(
-                parse_upstream(raw, false)
-                    .with_context(|| format!("dns.ns[{i}] {raw:?}"))?,
-            );
+            let parsed =
+                parse_upstream(raw, false).with_context(|| format!("dns.ns[{i}] {raw:?}"))?;
+            if let Transport::Lab { ref overrides, .. } = parsed.transport {
+                lab.apply_lab_overrides(overrides)
+                    .with_context(|| format!("dns.ns[{i}] {raw:?}"))?;
+            }
+            servers.push(parsed);
         }
         let has_domain_server = servers
             .iter()
@@ -561,6 +586,7 @@ impl UpstreamPool {
             system_cache: Arc::new(AnswerCache::default()),
             bind,
             policy,
+            lab: Arc::new(lab),
         })
     }
 
@@ -706,6 +732,7 @@ impl UpstreamPool {
                     &usable,
                     &pool.system_cache,
                     &dial,
+                    &pool.lab,
                     limit,
                 )
                 .await?;
@@ -756,6 +783,7 @@ impl UpstreamPool {
                                 Arc::clone(&self.system_cache),
                                 self.bind.clone(),
                                 self.policy.clone(),
+                                Arc::clone(&self.lab),
                             ),
                             exchange_bootstrap_group(
                                 &self.bootstrap,
@@ -765,6 +793,7 @@ impl UpstreamPool {
                                 Arc::clone(&self.system_cache),
                                 self.bind.clone(),
                                 self.policy.clone(),
+                                Arc::clone(&self.lab),
                             ),
                         );
                         for (res, is_v6) in [(r4, false), (r6, true)] {
@@ -784,6 +813,7 @@ impl UpstreamPool {
                         Arc::clone(&self.system_cache),
                         self.bind.clone(),
                         self.policy.clone(),
+                        Arc::clone(&self.lab),
                     )
                     .await
                     {
@@ -847,7 +877,8 @@ impl Upstream {
             | Transport::Tcp { host, port, .. }
             | Transport::Dot { host, port, .. }
             | Transport::Doh { host, port, .. }
-            | Transport::Doq { host, port, .. } => Some((host, *port)),
+            | Transport::Doq { host, port, .. }
+            | Transport::Lab { host, port, .. } => Some((host, *port)),
         }
     }
 
@@ -862,6 +893,7 @@ impl Upstream {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn exchange_bootstrap_group<F>(
     group: &[Upstream],
     request: &Message,
@@ -870,6 +902,7 @@ async fn exchange_bootstrap_group<F>(
     system_cache: Arc<AnswerCache>,
     bind: calibox_transport::net::BindOptions,
     policy: QueryPolicy,
+    lab: Arc<DnsLabConfig>,
 ) -> Result<Message>
 where
     F: Fn(IpAddr) -> bool + Send + Sync + Clone + 'static,
@@ -883,6 +916,7 @@ where
             node: None,
         };
         let filter = policy.filter.clone();
+        let lab = Arc::clone(&lab);
         async move {
             let addrs = upstream.static_addrs()?;
             let msg = exchange_with_addrs(
@@ -893,6 +927,7 @@ where
                 &usable,
                 &system_cache,
                 &dial,
+                &lab,
                 limit,
             )
             .await?;
@@ -1032,6 +1067,7 @@ async fn exchange_with_addrs<F>(
     usable: &F,
     system_cache: &AnswerCache,
     dial: &Dial,
+    lab: &DnsLabConfig,
     limit: Duration,
 ) -> Result<Message>
 where
@@ -1042,6 +1078,11 @@ where
             Transport::System => exchange_system(request, ipv6, usable, system_cache).await,
             Transport::Udp { .. } => {
                 let wire = request.to_vec()?;
+                try_addrs(addrs, limit, |addr| exchange_udp(addr, &wire, request.id(), dial)).await
+            }
+            Transport::Lab { overrides, .. } => {
+                let effective = lab.apply_lab_overrides(overrides)?;
+                let wire = build_lab_dns_query(request, &effective)?;
                 try_addrs(addrs, limit, |addr| exchange_udp(addr, &wire, request.id(), dial)).await
             }
             Transport::Tcp { pool, .. } => {
@@ -1171,7 +1212,7 @@ fn parse_upstream(raw: &str, require_ip: bool) -> Result<Upstream> {
             )
         } else {
             bail!(
-                "invalid DNS server {trimmed:?}: expected scheme (udp://, tcp://, tls://, https://, http://, quic://), 'local', 'system', or IP[:port]"
+                "invalid DNS server {trimmed:?}: expected scheme (udp://, tcp://, tls://, https://, http://, quic://, lab://), 'local', 'system', or IP[:port]"
             );
         };
         return Ok(Upstream {
@@ -1190,7 +1231,7 @@ fn parse_upstream(raw: &str, require_ip: bool) -> Result<Upstream> {
     );
     let scheme = url.scheme().to_ascii_lowercase();
     let default_port = match scheme.as_str() {
-        "udp" | "tcp" => 53,
+        "udp" | "tcp" | "lab" => 53,
         "tls" | "quic" => 853,
         "https" => 443,
         "http" => 80,
@@ -1221,7 +1262,9 @@ fn parse_upstream(raw: &str, require_ip: bool) -> Result<Upstream> {
     let mut skip_cert_verify = false;
     let mut ca: Option<PathBuf> = None;
     let mut passthrough_query: Vec<(String, String)> = Vec::new();
+    let mut lab_overrides = DnsLabOverrides::default();
     let tls_capable = matches!(scheme.as_str(), "tls" | "https" | "quic");
+    let is_lab = scheme == "lab";
     for (k, v) in url.query_pairs() {
         match k.as_ref() {
             "sni" if tls_capable => {
@@ -1236,6 +1279,45 @@ fn parse_upstream(raw: &str, require_ip: bool) -> Result<Upstream> {
                 ensure!(!v.trim().is_empty(), "ca parameter must not be empty");
                 ca = Some(PathBuf::from(v.as_ref()));
             }
+            "strategy" if is_lab => {
+                lab_overrides.strategy = Some(
+                    v.parse::<DnsLabStrategy>()
+                        .with_context(|| format!("invalid strategy value {v:?}"))?,
+                );
+            }
+            "depth" if is_lab => {
+                let depth = v
+                    .trim()
+                    .parse::<usize>()
+                    .with_context(|| format!("invalid depth value {v:?}"))?;
+                ensure!(
+                    (MIN_POINTER_CHAIN_DEPTH..=MAX_POINTER_CHAIN_DEPTH).contains(&depth),
+                    "depth parameter must be {MIN_POINTER_CHAIN_DEPTH}..={MAX_POINTER_CHAIN_DEPTH}, got {depth}"
+                );
+                lab_overrides.pointer_chain_depth = Some(depth);
+            }
+            "decoy" if is_lab => {
+                parse_decoy_domain(&v)
+                    .with_context(|| format!("invalid decoy value {v:?}"))?;
+                lab_overrides.decoy_domain = Some(v.trim().to_owned());
+            }
+            "q2-type" if is_lab => {
+                lab_overrides.q2_type = Some(
+                    v.parse::<DnsLabQ2Type>()
+                        .with_context(|| format!("invalid q2-type value {v:?}"))?,
+                );
+            }
+            "padding" if is_lab => {
+                let padding = v
+                    .trim()
+                    .parse::<usize>()
+                    .with_context(|| format!("invalid padding value {v:?}"))?;
+                ensure!(
+                    (MIN_PADDING_BYTES..=MAX_PADDING_BYTES).contains(&padding),
+                    "padding parameter must be {MIN_PADDING_BYTES}..={MAX_PADDING_BYTES}, got {padding}"
+                );
+                lab_overrides.padding_bytes = Some(padding);
+            }
             _ if matches!(scheme.as_str(), "http" | "https") => {
                 passthrough_query.push((k.into_owned(), v.into_owned()));
             }
@@ -1243,7 +1325,7 @@ fn parse_upstream(raw: &str, require_ip: bool) -> Result<Upstream> {
         }
     }
 
-    if matches!(scheme.as_str(), "udp" | "tcp" | "tls" | "quic") {
+    if matches!(scheme.as_str(), "udp" | "tcp" | "tls" | "quic" | "lab") {
         ensure!(
             url.path().is_empty() || url.path() == "/",
             "path is not supported for {scheme}:// DNS server"
@@ -1253,6 +1335,11 @@ fn parse_upstream(raw: &str, require_ip: bool) -> Result<Upstream> {
     let label = format!("{scheme}://{}:{port}", format_host_display(&host));
     let transport = match scheme.as_str() {
         "udp" => Transport::Udp { host, port },
+        "lab" => Transport::Lab {
+            host,
+            port,
+            overrides: lab_overrides,
+        },
         "tcp" => Transport::Tcp {
             host,
             port,

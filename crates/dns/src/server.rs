@@ -101,8 +101,15 @@ impl Resolver {
                 .then(|| Duration::from_millis(config.ns_fallback_timeout)),
             filter: answer_filter.clone(),
         };
+        let lab = config.lab.clone();
         let pool_for = |ns: &[String]| {
-            upstream::UpstreamPool::new_with_policy(ns, &base_ns, iface, policy.clone())
+            upstream::UpstreamPool::new_with_policy(
+                ns,
+                &base_ns,
+                iface,
+                policy.clone(),
+                lab.clone(),
+            )
         };
         let upstream = pool_for(&config.ns)?;
         // When these are empty, `resolve_specialized` uses `ns`.

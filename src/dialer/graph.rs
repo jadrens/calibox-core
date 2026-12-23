@@ -11,7 +11,7 @@ use std::{
 impl Dialers {
     pub(super) fn check_member_for_group(&self, group_name: &str, member: &str) -> Result<()> {
         let is_proxy = self.nodes.contains_key(member);
-        let has_dialer = is_proxy || self.direct_handlers.contains_key(member);
+        let has_dialer = is_proxy || self.has_direct_handler(member);
         for node in self
             .nodes
             .values()
@@ -126,7 +126,7 @@ impl Dialers {
                 let via = self.via_proxy(&choices, node);
                 let direct_via = choices
                     .via(node)
-                    .filter(|v| self.direct_handlers.contains_key(*v));
+                    .filter(|v| self.has_direct_handler(v));
                 let effective_via = via.or(direct_via);
                 let parent = via.and_then(|v| entries.get(v));
                 let depth = parent.map_or(1, |p| p.depth + 1);
@@ -158,8 +158,9 @@ impl Dialers {
                 let dialer = parent
                     .map(|p| calibox_transport::Dialer::new(p.handler.clone()))
                     .or_else(|| {
-                        direct_via.map(|name| {
-                            calibox_transport::Dialer::new(self.direct_handlers[name].clone())
+                        direct_via.and_then(|name| {
+                            self.direct_handler(name)
+                                .map(calibox_transport::Dialer::new)
                         })
                     });
                 let handler: Arc<dyn Handler> = if let Some(reason) = node.disabled_reason() {
@@ -206,7 +207,7 @@ impl Dialers {
                 .is_some_and(Vec::is_empty)
             || (node.kind == "hy2"
                 && node.option("ports").is_some()
-                && self.direct_handlers.is_empty())
+                && !self.has_any_direct_handler())
     }
 
     fn is_compatible_hop(&self, node: &Node, candidate: &str) -> bool {
@@ -214,7 +215,7 @@ impl Dialers {
             return false;
         }
         let is_proxy = self.nodes.contains_key(candidate);
-        let has_dialer = is_proxy || self.direct_handlers.contains_key(candidate);
+        let has_dialer = is_proxy || self.has_direct_handler(candidate);
         if node.kind == "hy2" && is_proxy && !self.nodes[candidate].udp_enabled() {
             return false;
         }
@@ -247,7 +248,7 @@ impl Dialers {
         if self.direct_names.contains(DIRECT) && self.is_compatible_hop(node, DIRECT) {
             out.push(DIRECT.to_owned());
         }
-        for name in self.direct_handlers.keys() {
+        for name in self.direct_handler_names() {
             if name != DIRECT && self.is_compatible_hop(node, name) {
                 out.push(name.clone());
             }
