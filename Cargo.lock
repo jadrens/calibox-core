@@ -451,6 +451,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "calibox-convert"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde_json",
+ "url",
+]
+
+[[package]]
 name = "calibox-core"
 version = "0.1.0"
 dependencies = [
@@ -459,6 +468,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "calibox-config",
+ "calibox-convert",
  "calibox-dns",
  "calibox-group",
  "calibox-inbound",
