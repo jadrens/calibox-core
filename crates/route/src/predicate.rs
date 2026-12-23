@@ -39,22 +39,27 @@ pub(crate) enum MatchOutcome {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Need {
     pub(crate) owner: OwnerLookup,
+    pub(crate) protocol: bool,
     pub(crate) address: bool,
 }
 
 impl Need {
-    const ADDRESS: Self = Self {
+    const NOTHING: Self = Self {
         owner: OwnerLookup { process: false, uid: false, gid: false, mark: false },
-        address: true,
+        protocol: false,
+        address: false,
     };
+    const PROTOCOL: Self = Self { protocol: true, ..Self::NOTHING };
+    const ADDRESS: Self = Self { address: true, ..Self::NOTHING };
 
     pub(crate) fn add(&mut self, other: Self) {
         self.owner = self.owner | other.owner;
+        self.protocol |= other.protocol;
         self.address |= other.address;
     }
 
     pub(crate) fn any(self) -> bool {
-        self.address || self.owner.any()
+        self.address || self.protocol || self.owner.any()
     }
 }
 
@@ -62,7 +67,7 @@ impl MatchOutcome {
     /// `matches`, or what has to be looked up first if `missing` has anything.
     fn of_owner(missing: OwnerLookup, matches: impl FnOnce() -> bool) -> Self {
         if missing.any() {
-            Self::Need(Need { owner: missing, address: false })
+            Self::Need(Need { owner: missing, ..Need::NOTHING })
         } else {
             Self::from_bool(matches())
         }
@@ -82,6 +87,8 @@ pub(crate) struct Flow<'a> {
     pub(crate) owner: &'a Owner,
     /// What was looked up of the owner, found or not.
     pub(crate) known: OwnerLookup,
+    /// `None` until it is detected, `Some(None)` if it is not recognized.
+    pub(crate) protocol: Option<Option<&'static str>>,
     pub(crate) domain: Option<&'a str>,
     pub(crate) labels: &'a Labels,
     pub(crate) ip: Option<IpAddr>,
@@ -113,6 +120,7 @@ pub(crate) enum Predicate {
         no_resolve: bool,
     },
     Origin(OriginTest),
+    Protocol(Vec<String>),
     Port {
         ranges: Vec<RangeInclusive<u16>>,
         source: bool,
@@ -175,7 +183,6 @@ pub(crate) enum OriginTest {
     Dscp(Vec<RangeInclusive<u8>>),
     Mark(Vec<RangeInclusive<u32>>),
     Gid(Vec<RangeInclusive<u32>>),
-    Protocol(Vec<String>),
 }
 
 impl OriginTest {
@@ -198,7 +205,6 @@ impl OriginTest {
             Self::Dscp(ranges) => within(ranges, origin.dscp),
             Self::Mark(ranges) => within(ranges, origin.mark.or(owner.mark)),
             Self::Gid(ranges) => within(ranges, origin.gid.or(owner.gid)),
-            Self::Protocol(names) => origin.protocol.is_some_and(|p| names.iter().any(|n| n == p)),
         }
     }
 }
@@ -272,6 +278,12 @@ impl Predicate {
                 missing.gid &= ctx.origin.gid.is_none();
                 MatchOutcome::of_owner(missing, || test.matches(&ctx.origin, flow.owner))
             }
+            Self::Protocol(names) => match flow.protocol {
+                None => MatchOutcome::Need(Need::PROTOCOL),
+                Some(found) => {
+                    MatchOutcome::from_bool(found.is_some_and(|p| names.iter().any(|n| n == p)))
+                }
+            },
             Self::Port { ranges, source } => {
                 let port = if *source { ctx.source.port() } else { ctx.port };
                 MatchOutcome::from_bool(ranges.iter().any(|range| range.contains(&port)))
@@ -364,6 +376,7 @@ impl Predicate {
             | Self::GeoIp { .. }
             | Self::Ip { .. }
             | Self::Origin(_)
+            | Self::Protocol(_)
             | Self::Port { .. }
             | Self::Inbound(_)
             | Self::InboundUser(_)

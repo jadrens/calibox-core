@@ -75,6 +75,7 @@ route:
 | --- | --- |
 | 域名、端口、入站、只含域名的 `RULE-SET`、带 `no-resolve` 的目标 IP | 无 |
 | `PROCESS-*`、`UID`、`GID`、`FWMARK` | 本机进程 |
+| `PROTOCOL`、`LUA` | 客户端的首批数据（启用 `sniffer.enable` 时） |
 | 不带 `no-resolve` 的目标 IP | DNS（目标为域名时） |
 
 逻辑规则内部的顺序没有影响：`AND,((PROCESS-NAME,curl),(DST-PORT,443))` 只在端口为 443 时查询进程．大量的 `DOMAIN`、`DOMAIN-SUFFIX` 或 `PROCESS-*` 规则与单条规则速度相近．
@@ -119,9 +120,9 @@ payload:
 
 `PROTOCOL` 需要启用 [`sniffer.enable`](/docs/config/sniffer/)，否则永远不会命中．
 
-- 存在此类规则时，会检查所有端口上每个连接的首批数据．`sniffer.sniff` 只限制在哪些端口读取域名．`skip-src-address` 和 `skip-dst-address` 仍然生效．
+- 连接匹配到此类规则或 `LUA` 规则时，会检查其首批数据，不限端口．可以通过 [`perf.sniff`](/docs/config/perf/#perf-sniff) 修改．`sniffer.sniff` 只限制在哪些端口读取域名．`skip-src-address` 和 `skip-dst-address` 仍然生效．
 - TCP 可识别 `tls`、`http`、`ssh` 和 `dns`，UDP 可识别 `quic`、`dtls` 和 `dns`，两者都可识别 `stun`．
-- SMTP、MySQL 等由服务端先发送数据的连接会延迟 `sniffer.timeout`（默认 `100` 毫秒）．
+- SMTP、MySQL 等由服务端先发送数据的连接匹配到此类规则时，最多等待 `sniffer.timeout`（默认 `100` 毫秒）．要避免等待，可以用前面的规则决定这些连接，例如 `DST-PORT,25/3306,DIRECT`．
 - 由内核直接应答的 DNS 查询（`dns.enable-dns-hijack`）不会进入 `route`．
 
 ## ASN 数据库

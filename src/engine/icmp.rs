@@ -248,7 +248,7 @@ impl Dispatcher {
             ingress: Default::default(),
         };
         let pre = self.prepare_icmp(&inner_flow).await?;
-        let decision = self.dispatch(&mut inner_flow, pre, "icmp", None).await?;
+        let decision = self.dispatch(&mut inner_flow, pre, "icmp", None, None).await?;
         let node_name = &decision.chains[0];
         if self.direct_nodes.contains(node_name) {
             let bind = self
@@ -316,7 +316,7 @@ impl Dispatcher {
                 .await
             }
             IcmpTargetMode::Proxy => {
-                let decision = self.dispatch(&mut flow, pre, "icmp", None).await?;
+                let decision = self.dispatch(&mut flow, pre, "icmp", None, None).await?;
                 let node_name = &decision.chains[0];
                 if self.direct_nodes.contains(node_name) {
                     let bind = self

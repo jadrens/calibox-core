@@ -114,7 +114,7 @@ pub struct Origin {
     pub mark: Option<u32>,
     /// Group of the local process.
     pub gid: Option<u32>,
-    /// Application protocol that the sniffer found.
+    /// Application protocol, if it is known before the rules are checked. See [`Step::Protocol`].
     pub protocol: Option<&'static str>,
 }
 
@@ -378,6 +378,7 @@ impl Router {
                     let ip = evaluation.domain().and_then(&mut resolve);
                     evaluation.set_ip(ip);
                 }
+                Step::Protocol => evaluation.set_protocol(None),
                 Step::Owner(_) => anyhow::bail!("the owner is known"),
                 Step::End => return Ok(None),
             }

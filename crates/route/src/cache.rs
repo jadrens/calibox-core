@@ -47,8 +47,8 @@ impl CacheKeyMask {
                 OriginTest::Dscp(_) => self.dscp = true,
                 OriginTest::Mark(_) => self.mark = true,
                 OriginTest::Gid(_) => self.gid = true,
-                OriginTest::Protocol(_) => self.protocol = true,
             },
+            Predicate::Protocol(_) => self.protocol = true,
             Predicate::Port { source, .. } => {
                 if *source {
                     self.src_port = true;
@@ -90,6 +90,8 @@ pub(crate) struct RouteCacheKey {
     origin: Origin,
     /// What was known of the owner. A decision without it holds whoever the owner is.
     known: OwnerLookup,
+    /// `None` if it was not detected yet. Such a decision holds for every protocol.
+    protocol: Option<Option<&'static str>>,
 }
 
 pub(crate) fn build_key(
@@ -99,6 +101,7 @@ pub(crate) fn build_key(
     ip: Option<IpAddr>,
     owner: &Owner,
     known: OwnerLookup,
+    protocol: Option<Option<&'static str>>,
 ) -> RouteCacheKey {
     let name = owner.name.as_deref();
     RouteCacheKey {
@@ -156,8 +159,9 @@ pub(crate) fn build_key(
             dscp: ctx.origin.dscp.filter(|_| mask.dscp),
             mark: ctx.origin.mark.or(owner.mark).filter(|_| mask.mark),
             gid: ctx.origin.gid.or(owner.gid).filter(|_| mask.gid),
-            protocol: ctx.origin.protocol.filter(|_| mask.protocol),
+            protocol: None,
         },
+        protocol: protocol.filter(|_| mask.protocol),
         known: known
             & OwnerLookup {
                 process: mask.process,
@@ -363,9 +367,10 @@ impl AdaptiveRouteCache {
         ip: Option<IpAddr>,
         owner: &Owner,
         known: OwnerLookup,
+        protocol: Option<Option<&'static str>>,
     ) -> RouteCacheKey {
         let mask = self.state.lock().unwrap_or_else(|e| e.into_inner()).mask;
-        build_key(mask, ctx, domain, ip, owner, known)
+        build_key(mask, ctx, domain, ip, owner, known, protocol)
     }
 
     pub(crate) fn get(&self, key: &RouteCacheKey, now: Instant) -> Option<(String, Arc<RuleInfo>)> {
@@ -554,6 +559,7 @@ mod tests {
             user_id: None,
             origin: Default::default(),
             known: Default::default(),
+            protocol: None,
         }
     }
 
@@ -798,7 +804,7 @@ mod tests {
                 path,
                 ..Default::default()
             };
-            build_key(mask, &ctx, Some("example.com"), None, &owner, OwnerLookup::ALL)
+            build_key(mask, &ctx, Some("example.com"), None, &owner, OwnerLookup::ALL, Some(None))
         };
         let lower_path = Some(PathBuf::from("/opt/app/bin"));
         assert_ne!(key(Some("bin"), lower_path.clone()), key(Some("bin"), Some("/opt/App/bin".into())));
@@ -860,10 +866,10 @@ mod tests {
         };
         let (owner_a, owner_b) = (owner("curl", 100), owner("wget", 200));
         let key_a = |mask| {
-            build_key(mask, &ctx_a, Some("example.com"), None, &owner_a, OwnerLookup::ALL)
+            build_key(mask, &ctx_a, Some("example.com"), None, &owner_a, OwnerLookup::ALL, Some(None))
         };
         let key_b = |mask| {
-            build_key(mask, &ctx_b, Some("example.com"), None, &owner_b, OwnerLookup::ALL)
+            build_key(mask, &ctx_b, Some("example.com"), None, &owner_b, OwnerLookup::ALL, Some(None))
         };
 
         // Empty mask: all unreferenced context differences collapse to the same key.
