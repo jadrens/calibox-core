@@ -10,6 +10,12 @@ mod tunnel;
 pub use config::{InboundConfig, OutboundConfig};
 pub use inbound::prepare;
 pub use outbound::Outbound;
+/// For other tunnels that carry IP packets.
+pub use {
+    dns::Names,
+    outbound::{Target, connect},
+    stack::Stack,
+};
 
 /// Message overhead of a data packet: type, receiver, counter and tag.
 const DATA_OVERHEAD: usize = 32;

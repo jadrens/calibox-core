@@ -1,6 +1,7 @@
 //! DNS servers that belong to one outbound, such as those inside a WireGuard tunnel.
 use crate::{QueryNode, upstream::UpstreamPool};
 use anyhow::Result;
+use hickory_proto::op::Message;
 use std::{net::IpAddr, time::Duration};
 
 /// Asks the next server after this time.
@@ -25,6 +26,11 @@ impl TunnelResolver {
     /// Closes the connections to the servers.
     pub fn flush(&self) {
         self.0.flush();
+    }
+
+    /// Passes on a query as it is.
+    pub async fn exchange(&self, request: &Message, node: &QueryNode) -> Result<Message> {
+        self.0.exchange(request, true, |_| true, Some(node)).await
     }
 
     /// Returns the addresses and how long they are valid.

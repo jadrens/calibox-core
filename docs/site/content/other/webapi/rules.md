@@ -67,7 +67,7 @@ tag: API
 | `created_at`、`updated_at` | Unix 秒 |
 | `inactive` | 已启用但目前不能使用的规则和原因．原因消除后会生效 |
 
-其他字段见 [`POST /route/rules`](#post-/route/rules)．
+其他字段见 [`POST /route/rules`](#post-route-rules)．
 
 ## `POST /route/rules`
 

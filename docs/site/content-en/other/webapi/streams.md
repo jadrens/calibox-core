@@ -25,7 +25,7 @@ Rules for all streams:
 - Messages from the client are ignored.
 - A WebSocket client that accepts no data for 10 seconds is disconnected.
 
-Two streams are described on other pages: [`GET /connections`](/docs/other/webapi/connections/#get-/connections) and [`GET /capture/ws`](/docs/other/webapi/capture/#get-/capture/ws). They stream over WebSocket only.
+Two streams are described on other pages: [`GET /connections`](/docs/other/webapi/connections/#get-connections) and [`GET /capture/ws`](/docs/other/webapi/capture/#get-capture-ws). They stream over WebSocket only.
 
 ## `GET /traffic`
 

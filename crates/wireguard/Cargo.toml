@@ -12,6 +12,7 @@ boringtun = { version = "0.7", default-features = false }
 calibox-dns = { path = "../dns" }
 calibox-transport = { path = "../core" }
 calibox-tun = { path = "../tun" }
+hickory-proto = "0.24.4"
 futures-util = "0.3"
 ipnet = { version = "2", features = ["serde"] }
 parking_lot = "0.12"
@@ -23,7 +24,6 @@ tracing = "0.1"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 
 [dev-dependencies]
-hickory-proto = "0.24.4"
 rcgen = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }

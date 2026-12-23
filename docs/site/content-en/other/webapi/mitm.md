@@ -8,7 +8,7 @@ tag: API
 
 # MITM API
 
-Manages HTTPS decryption and rewriting; see [`mitm`](/docs/config/mitm/) for how it works. Turn it on or off with [`PATCH /capture/status`](/docs/other/webapi/capture/#patch-/capture/status). The Clash API has none of these endpoints.
+Manages HTTPS decryption and rewriting; see [`mitm`](/docs/config/mitm/) for how it works. Turn it on or off with [`PATCH /capture/status`](/docs/other/webapi/capture/#patch-capture-status). The Clash API has none of these endpoints.
 
 ## `GET /mitm/ca.crt`
 

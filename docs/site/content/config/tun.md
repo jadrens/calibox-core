@@ -158,7 +158,7 @@ proxy:
 
 - `enable-auto-redirect: true` 会创建 `inet calibox_auto_redirect` 表．该表带有 `NFT_TABLE_F_OWNER`，进程崩溃时自动销毁．内核会动态跟踪直连子网，但不会排除 `dns.fake-ip` 网段．
 - 正常退出时按相反顺序撤销路由和规则．进程被 `SIGKILL` 终止时会有残留，请使用 `ip rule` 与 `ip route show table 2026` 检查并清理．
-- 检测到 `systemd-resolved` stub 且 `dns.enable: true` 时，会自动通过 D-Bus 接管，详见 [dns](/docs/config/dns/#systemd-resolved-接管)．
+- 检测到 `systemd-resolved` stub 且 `dns.enable: true` 时，会自动通过 D-Bus 接管，详见 [dns](/docs/config/dns/#systemd-resolved-jie-guan)．
 
 ## Android VpnService C ABI v1
 

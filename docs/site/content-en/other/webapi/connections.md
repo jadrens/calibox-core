@@ -8,7 +8,7 @@ tag: API
 
 # Connections and stats API
 
-Counters depend on the switches in [`stats`](/docs/config/stats/). They can be changed with [`PATCH /configs`](/docs/other/webapi/configs/#patch-/configs).
+Counters depend on the switches in [`stats`](/docs/config/stats/). They can be changed with [`PATCH /configs`](/docs/other/webapi/configs/#patch-configs).
 
 ## `GET /connections`
 

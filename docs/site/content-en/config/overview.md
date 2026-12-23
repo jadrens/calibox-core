@@ -842,6 +842,19 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   reserved: [0, 0, 0]                       # Reserved bytes of each message (default all 0, only if the provider asks for it)
   #   enable-udp: true                          # Whether to enable UDP (default true)
 
+  # - name: tailnet                             # [optional] Tailscale outbound (runs in user space, no network interface)
+  #   type: tailscale                           # Outbound type: tailscale
+  #   auth-key: '<auth key>'                    # [optional] Key that adds this device; without it a login address is logged
+  #   hostname: calibox                         # Name of this device (default calibox)
+  #   control-url: https://hs.example.org       # Headscale server (default https://controlplane.tailscale.com)
+  #   state-dir: tailscale/tailnet              # Folder for the keys of this device (default data-dir/tailscale/<name>)
+  #   exit-node: home-server                    # Exit node: name, IP or auto:any (optional, default none)
+  #   enable-accept-routes: true                # Whether to use the subnet routes of other devices (default true)
+  #   enable-ephemeral: false                   # Whether the server deletes this device once it is offline (default false)
+  #   dns: ['tls://1.1.1.1']                    # DNS for domains outside the tailnet, written like dns.ns (optional)
+  #   ca: ca.pem                                # [optional] Additional CA for a private Headscale server
+  #   enable-udp: true                          # Whether to enable UDP (default true)
+
   # - name: upstream-vless                      # [optional] VLESS outbound
   #   type: vless                               # Outbound type: vless
   #   server: vless.example.org                 # Upstream server domain or IP
@@ -977,7 +990,7 @@ dns:                                            # Built-in Fake-IP DNS service a
   # fake-ip-filter: ['localhost', '*.home.arpa', '+.lan', 'GEOSITE,private'] # [optional] Domain patterns exempt from Fake-IP that return real IPs (* matches one label, +. matches the apex and all subdomains), or domain rules without a target
   # base-ns:                                    # [optional] Bootstrap DNS for resolving domain-form upstream DNS servers (IP, local or system only; defaults to such entries of ns)
   #   - '223.5.5.5'                             # UDP bootstrap DNS IP (default port 53)
-  # ns:                                         # [optional] Upstream DNS for direct and fake-ip-filter domains (supports local/system, IP[:port], udp://, tcp://, tls://, https://, http://, quic://; TLS types accept ?sni=&ca=&skip-cert-verify=)
+  # ns:                                         # [optional] Upstream DNS for direct and fake-ip-filter domains (supports local/system, IP[:port], udp://, tcp://, tls://, https://, http://, quic://, ts://<Tailscale outbound>; TLS types accept ?sni=&ca=&skip-cert-verify=)
   #   - local                                   # Use the system resolver (A/AAAA only)
   # dns-route: follow-route                     # [optional] Outbound that carries ns queries: follow-route (default, same as route for the domain) | list of domain rules with a target
   # proxy-ns:                                   # [optional] Upstream DNS list for when the proxy control plane or rules need remote / pollution-resistant resolution (defaults to ns)
