@@ -261,7 +261,7 @@ impl AnswerCache {
         E: std::fmt::Display + From<anyhow::Error>,
     {
         let Some(key) = normalize_cache_key(name) else {
-            return resolve().await.map(|(addresses, _)| addresses);
+            return Box::pin(resolve()).await.map(|(addresses, _)| addresses);
         };
 
         let (generation, flight_id, tx) = loop {
@@ -319,7 +319,8 @@ impl AnswerCache {
             flight_id,
         };
 
-        match resolve().await {
+        // Boxed: callers would hold its size even when the answer is cached.
+        match Box::pin(resolve()).await {
             Ok((addresses, answer_ttl)) => {
                 let ttl = self.ttl.min(answer_ttl);
                 if !addresses.is_empty() && self.max_entries > 0 && !ttl.is_zero() {
