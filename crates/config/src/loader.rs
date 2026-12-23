@@ -313,7 +313,10 @@ impl Config {
                     _ => {}
                 }
             }
-            if node.kind == "wireguard"
+            if node.kind == "tailscale" {
+                relative_paths(base, options, &["state-dir", "ca"])?;
+            }
+            if matches!(node.kind.as_str(), "wireguard" | "tailscale")
                 && let Some(servers) = options.get_mut("dns").and_then(Value::as_array_mut)
             {
                 for server in servers {

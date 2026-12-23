@@ -145,6 +145,28 @@ route: ['MATCH,a']
     }
 
     #[test]
+    fn tailscale_outbounds_keep_their_identities_apart() {
+        let build = |second: &str| -> Result<Arc<Dialers>> {
+            let mut cfg = Config::parse(
+                std::path::Path::new("dialers.yaml"),
+                &format!(
+                    "config: {{data-dir: state}}\ninbounds: [{{name: in, type: mixed, listen: '127.0.0.1:1'}}]\noutbounds:\n  - {{name: a b, type: tailscale}}\n  - {second}\nroute: ['MATCH,DIRECT']"
+                ),
+            )?;
+            // As with the command line option.
+            cfg.config.data_dir = Some("other".into());
+            let groups = Groups::new(cfg.outbounds.iter().map(|n| n.name.clone()), vec![])?;
+            Dialers::new(&cfg, &groups, None, None)
+        };
+        let dialers = build("{name: c, type: tailscale, state-dir: x}").unwrap();
+        let dir = |name: &str| dialers.nodes[name].option("state-dir").cloned();
+        assert_eq!(dir("a b"), Some("other/tailscale/a_b".into()));
+        assert_eq!(dir("c"), Some("./x".into()));
+        assert!(build("{name: a_b, type: tailscale}").is_err());
+        assert!(build("{name: c, type: tailscale, exit-node: ''}").is_err());
+    }
+
+    #[test]
     fn rejects_invalid_defaults_and_permissions() {
         for extra in [
             "dialer-proxy: b",
