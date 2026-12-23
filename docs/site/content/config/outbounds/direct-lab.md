@@ -32,7 +32,7 @@ outbounds:
     #   enable: true
     #   position: sni-mid
     #   leading-padding: 0
-    # quic-crypto-bogus-frame:
+    # quic-crypto-bogus-frame:  # 不能与 quic-crypto-split 同时使用
     #   offset: 4096
     #   length: 32
     #   padding: 16
