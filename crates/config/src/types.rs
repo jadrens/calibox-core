@@ -162,74 +162,49 @@ pub struct Artifact {
     #[serde(default)]
     pub enable_auto: Option<bool>,
     #[serde(default)]
-    pub interval: Option<UpdateInterval>,
+    pub interval: UpdateInterval,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Updates {
     pub enable_auto: bool,
-    pub interval: UpdateInterval,
     pub core: Option<Artifact>,
     pub geoip: Option<Artifact>,
     pub geosite: Option<Artifact>,
+    pub asn: Option<Artifact>,
     pub ui: Option<Artifact>,
 }
 
-impl Default for Updates {
-    fn default() -> Self {
-        Self {
-            enable_auto: false,
-            interval: UpdateInterval::DEFAULT,
-            core: None,
-            geoip: None,
-            geosite: None,
-            ui: None,
-        }
-    }
-}
-
 impl Updates {
+    /// Every configured source with its name.
+    pub fn sources(&self) -> impl Iterator<Item = (&'static str, &Artifact)> {
+        [
+            ("core", &self.core),
+            ("geoip", &self.geoip),
+            ("geosite", &self.geosite),
+            ("asn", &self.asn),
+            ("ui", &self.ui),
+        ]
+        .into_iter()
+        .filter_map(|(kind, artifact)| Some((kind, artifact.as_ref()?)))
+    }
+
     pub fn same_sources(&self, other: &Self) -> bool {
-        fn url_of(a: &Option<Artifact>) -> Option<&str> {
-            a.as_ref().map(|x| x.url.as_str())
-        }
-        url_of(&self.core) == url_of(&other.core)
-            && url_of(&self.geoip) == url_of(&other.geoip)
-            && url_of(&self.geosite) == url_of(&other.geosite)
-            && url_of(&self.ui) == url_of(&other.ui)
-    }
-
-    pub fn core_schedule(&self) -> Option<std::time::Duration> {
-        let artifact = self.core.as_ref()?;
-        artifact
-            .enable_auto
-            .unwrap_or(self.enable_auto)
-            .then(|| artifact.interval.unwrap_or(self.interval).as_duration())
-    }
-
-    pub fn geo_schedule(&self) -> Option<std::time::Duration> {
-        let (Some(ip), Some(site)) = (&self.geoip, &self.geosite) else {
-            return None;
+        let urls = |updates: &Self| -> Vec<_> {
+            updates
+                .sources()
+                .map(|(kind, artifact)| (kind, artifact.url.clone()))
+                .collect()
         };
-        let enabled = ip
-            .enable_auto
-            .or(site.enable_auto)
-            .unwrap_or(self.enable_auto);
-        enabled.then(|| {
-            ip.interval
-                .or(site.interval)
-                .unwrap_or(self.interval)
-                .as_duration()
-        })
+        urls(self) == urls(other)
     }
 
-    pub fn ui_schedule(&self) -> Option<std::time::Duration> {
-        let artifact = self.ui.as_ref()?;
-        artifact
-            .enable_auto
-            .unwrap_or(self.enable_auto)
-            .then(|| artifact.interval.unwrap_or(self.interval).as_duration())
+    /// The sources that update themselves, each with its own interval.
+    pub fn schedules(&self) -> impl Iterator<Item = (&'static str, std::time::Duration)> {
+        self.sources()
+            .filter(|(_, artifact)| artifact.enable_auto.unwrap_or(self.enable_auto))
+            .map(|(kind, artifact)| (kind, artifact.interval.as_duration()))
     }
 }
 

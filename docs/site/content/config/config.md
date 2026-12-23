@@ -28,7 +28,6 @@ config:
     tcp-cc: kernel-default
   updates:
     enable-auto: true
-    interval: 24h
     core:
       url: 'https://updates.example.org/calibox-core'
       enable-auto: false
@@ -36,6 +35,8 @@ config:
       url: 'https://updates.example.org/GeoIP.dat'
     geosite:
       url: 'https://updates.example.org/GeoSite.dat'
+    asn:
+      url: 'https://updates.example.org/ASN.mmdb'
     ui:
       url: 'https://updates.example.org/ui.zip'
 ```
@@ -163,29 +164,44 @@ config:
 config:
   updates:
     enable-auto: true
-    interval: 24h
     core:
       url: 'https://updates.example.org/calibox-core'
       enable-auto: false
       interval: 7d
     geoip:
       url: 'https://updates.example.org/GeoIP.dat'
+      interval: 24h
     geosite:
       url: 'https://updates.example.org/GeoSite.dat'
+      interval: 12h
+    asn:
+      url: 'https://updates.example.org/ASN.mmdb'
+      interval: 7d
     ui:
       url: 'https://updates.example.org/ui.zip'
+      interval: 30d
 ```
 
 **`enable-auto`**: `boolean`
 
-是否在后台定时自动更新．默认为 `false`．
+是否在后台定时自动更新．默认为 `false`．各更新源可以单独覆盖．
 
-**`interval`**: `integer` | `string`
+**`core` / `geoip` / `geosite` / `asn` / `ui`**: `{ url, enable-auto?, interval? }`
 
-自动更新的间隔．默认为 `24h`，取值范围为 `1s–365d`．可以填写正整数秒，也可以使用带 `s`、`m`、`h`、`d` 或 `w` 单位的时长．
+更新源．均为可选，互不依赖．
 
-**`core` / `geoip` / `geosite` / `ui`**: `{ url, enable-auto?, interval? }`
+| 更新源 | 更新内容 |
+| --- | --- |
+| `core` | 内核二进制文件 |
+| `geoip` | `data-dir` 中的 `geoip.dat` |
+| `geosite` | `data-dir` 中的 `geosite.dat` |
+| `asn` | `data-dir` 中的 `ASN.mmdb`，供 [`IP-ASN`](/docs/config/route/#asn-数据库) 规则使用．必须是未压缩的 `.mmdb` 文件 |
+| `ui` | Web 面板，格式为 ZIP |
 
-各更新条目的地址和可选的单独设置．`url` 只允许 HTTPS 或回环地址上的 HTTP，最多跟随 10 次重定向．`geoip` 与 `geosite` 必须同时配置．
+- `url`：必填．只允许 HTTPS 或回环地址上的 HTTP，最多跟随 10 次重定向．
+- `enable-auto`：单独覆盖 `updates.enable-auto`．
+- `interval`：该更新源的更新间隔．默认为 `24h`，取值范围为 `1s–365d`．可以填写正整数秒，也可以使用带 `s`、`m`、`h`、`d` 或 `w` 单位的时长．
+
+数据库通过检查后才会替换旧文件，随后重新载入规则，不断开连接．如果有规则使用某个数据库，启动内核时该文件必须已经存在．
 
 > 注意：热重载（`PUT /configs`、`POST /restart` 或 `SIGHUP`）可以更新 `enable-auto` 与 `interval`，但不能修改已启动条目的 `url`．

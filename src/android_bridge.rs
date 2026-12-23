@@ -2072,23 +2072,20 @@ fn convert_clash(clash: &Map<String, Value>, opts: &PrepareOptions) -> Result<Ma
         Some(Value::String(s)) => s.trim().parse::<u64>().ok(),
         _ => None,
     };
-    if let Some(hours) = clash_geo_hours.filter(|&h| (1..=365 * 24).contains(&h)) {
-        clash_updates.insert("interval".to_owned(), json!(format!("{hours}h")));
-    }
+    let clash_geo_hours = clash_geo_hours.filter(|&h| (1..=365 * 24).contains(&h));
     if let Some(Value::Object(geox)) = clash.get("geox-url") {
-        let ip = geox
-            .get("geoip")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|u| is_valid_clash_update_url(u));
-        let site = geox
-            .get("geosite")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|u| is_valid_clash_update_url(u));
-        if let (Some(ip_url), Some(site_url)) = (ip, site) {
-            clash_updates.insert("geoip".to_owned(), json!({ "url": ip_url }));
-            clash_updates.insert("geosite".to_owned(), json!({ "url": site_url }));
+        for kind in ["geoip", "geosite", "asn"] {
+            let url = geox
+                .get(kind)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|u| is_valid_clash_update_url(u));
+            let Some(url) = url else { continue };
+            let mut source = json!({ "url": url });
+            if let Some(hours) = clash_geo_hours {
+                source["interval"] = json!(format!("{hours}h"));
+            }
+            clash_updates.insert(kind.to_owned(), source);
         }
     }
     if !clash_updates.is_empty() {
@@ -3907,33 +3904,12 @@ fn apply_tun_and_mode_settings(out: &mut Map<String, Value>, opts: &PrepareOptio
 }
 
 fn apply_geox_updates(out: &mut Map<String, Value>, geox: &BTreeMap<String, String>) -> Result<()> {
-    let geoip_override = geox.get("geoip").cloned();
-    let geosite_override = geox.get("geosite").cloned();
-    if geoip_override.is_none() && geosite_override.is_none() {
-        return Ok(());
+    for kind in ["geoip", "geosite", "asn"] {
+        if let Some(url) = geox.get(kind) {
+            let updates = ensure_object(ensure_object(out, "config")?, "updates")?;
+            ensure_object(updates, kind)?.insert("url".to_owned(), json!(url));
+        }
     }
-    let config = ensure_object(out, "config")?;
-    let updates = ensure_object(config, "updates")?;
-    let geoip_url = geoip_override.or_else(|| {
-        updates
-            .get("geoip")
-            .and_then(|v| v.get("url"))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    });
-    let geosite_url = geosite_override.or_else(|| {
-        updates
-            .get("geosite")
-            .and_then(|v| v.get("url"))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    });
-    ensure!(
-        geoip_url.is_some() && geosite_url.is_some(),
-        "GEO updates require both geoip and geosite URLs"
-    );
-    ensure_object(updates, "geoip")?.insert("url".to_owned(), json!(geoip_url.unwrap()));
-    ensure_object(updates, "geosite")?.insert("url".to_owned(), json!(geosite_url.unwrap()));
     Ok(())
 }
 
@@ -5496,7 +5472,11 @@ route:
         let root_no_tun_cfg = Config::parse(Path::new("cfg.yaml"), &root_no_tun_yaml).unwrap();
         assert!(root_no_tun_cfg.proxy.tun.is_none());
 
-        // GEOX URLs populate config.updates.{geoip,geosite}.url and require both keys.
+        // GEOX URLs populate config.updates.{geoip,geosite,asn}.url.
+        let hours = |cfg: &Config| -> Vec<_> {
+            let schedules = cfg.config.updates.schedules();
+            schedules.map(|(kind, interval)| (kind, interval.as_secs() / 3600)).collect()
+        };
         let geox = BTreeMap::from([
             ("geoip".to_owned(), "https://example.com/GeoIP.dat".to_owned()),
             ("geosite".to_owned(), "https://example.com/GeoSite.dat".to_owned()),
@@ -5527,13 +5507,12 @@ route:
 config:
   updates:
     enable-auto: true
-    interval: 12h
     geoip:
       url: 'https://old.example/geoip.dat'
       interval: 6h
     geosite:
       url: 'https://old.example/geosite.dat'
-      interval: 6h
+      interval: 12h
 inbounds:
   - { name: mixed-in, type: mixed, listen: '127.0.0.1:17892' }
 route:
@@ -5555,10 +5534,9 @@ route:
         .unwrap();
         let preserved_cfg = Config::parse(Path::new("cfg.yaml"), &preserved_yaml).unwrap();
         assert!(preserved_cfg.config.updates.enable_auto);
-        assert_eq!(preserved_cfg.config.updates.interval.as_secs(), 12 * 3600);
         assert_eq!(
-            preserved_cfg.config.updates.geo_schedule(),
-            Some(std::time::Duration::from_secs(6 * 3600))
+            hours(&preserved_cfg),
+            [("geoip", 6), ("geosite", 12)]
         );
         assert_eq!(
             preserved_cfg.config.updates.geoip.as_ref().map(|a| a.url.as_str()),
@@ -5571,6 +5549,7 @@ geo-update-interval: 48
 geox-url:
   geoip: https://clash.example/geoip.dat
   geosite: https://clash.example/geosite.dat
+  asn: https://clash.example/GeoLite2-ASN.mmdb
 proxies: []
 rules:
   - MATCH,DIRECT
@@ -5588,30 +5567,30 @@ rules:
         let clash_geo_cfg = Config::parse(Path::new("cfg.yaml"), &clash_geo_yaml).unwrap();
         assert!(clash_geo_cfg.config.updates.enable_auto);
         assert_eq!(
-            clash_geo_cfg.config.updates.geo_schedule(),
-            Some(std::time::Duration::from_secs(48 * 3600))
+            hours(&clash_geo_cfg),
+            [("geoip", 48), ("geosite", 48), ("asn", 48)]
         );
         assert_eq!(
             clash_geo_cfg.config.updates.geoip.as_ref().map(|a| a.url.as_str()),
             Some("https://clash.example/geoip.dat")
         );
 
-        let partial_geox = BTreeMap::from([
-            ("geoip".to_owned(), "https://example.com/GeoIP.dat".to_owned()),
-        ]);
-        assert!(
-            prepare_profile(
-                native,
-                Path::new("cfg.yaml"),
-                &PrepareOptions {
-                    vpn: true,
-                    defaults: true,
-                    geox: partial_geox,
-                    ..Default::default()
-                },
-            )
-            .is_err()
-        );
+        let only_asn = prepare_profile(
+            native,
+            Path::new("cfg.yaml"),
+            &PrepareOptions {
+                vpn: true,
+                defaults: true,
+                geox: BTreeMap::from([(
+                    "asn".to_owned(),
+                    "https://example.com/GeoLite2-ASN.mmdb".to_owned(),
+                )]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let updates = Config::parse(Path::new("cfg.yaml"), &only_asn).unwrap().config.updates;
+        assert!(updates.asn.is_some() && updates.geoip.is_none());
 
         // Native profile with existing TUN & DNS hijack: opts.dns_hijack overrides existing value,
         // VPN preserves existing valid TUN inbound & VPN-safe TUN options, and Root !ipv6 strips IPv6 CIDRs.
