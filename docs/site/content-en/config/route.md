@@ -59,6 +59,8 @@ The format is `TYPE,PAYLOAD,TARGET[,options]`. `MATCH` has no payload. Sub-rules
 | `SLOT` | `SLOT,default` | Position for dynamic rules from `route.db` (`^[A-Za-z0-9_.-]{1,64}$`) |
 | `MATCH` | `MATCH,DIRECT` | Matches everything; top level only |
 
+On Android, `PROCESS-PATH` and `PROCESS-PATH-REGEX` are accepted but never match.
+
 Any top-level rule can carry a bandwidth weight and a rate limit after `TARGET`, e.g. `DOMAIN,api.example.org,proxy,p100:l100MiB2`. See [qos](/docs/config/qos/).
 
 ## Sub-rules
