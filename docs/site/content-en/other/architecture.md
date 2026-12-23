@@ -52,7 +52,7 @@ The runtime follows these rules:
 | `proxy.tun` device / `auto-route` / `auto-redirect` / `tproxy` / `adtp-ftcp-tun` | `CAP_NET_ADMIN` |
 | `adtp-ftcp-mimic` (eBPF `TCX`/`XDP`) | `CAP_BPF` + `CAP_NET_ADMIN` (+ `CAP_NET_RAW`) |
 | `cb_bbr*` / `cb_brutal` (eBPF `struct_ops`) | root, `CAP_BPF` + `CAP_PERFMON` + `CAP_NET_ADMIN` |
-| eBPF process lookup (`find-process-mode`) | `CAP_BPF` + `CAP_PERFMON` + `CAP_NET_ADMIN` |
+| eBPF process lookup ([`perf.route`](/docs/config/perf/#perf-route)) | `CAP_BPF` + `CAP_PERFMON` + `CAP_NET_ADMIN` |
 | Process names of other users | `CAP_SYS_PTRACE` (+ `CAP_DAC_READ_SEARCH` without eBPF) |
 
 ## systemd Unit

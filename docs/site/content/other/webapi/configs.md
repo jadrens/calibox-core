@@ -19,7 +19,7 @@ tag: API
   "mode": "rule",
   "mode-list": ["rule", "global", "direct"],
   "log-level": "info",
-  "find-process-mode": "always",
+  "find-process": "on-demand",
   "sniffing": false,
   "unified-delay": false,
   "allow-lan": false,
@@ -77,7 +77,7 @@ curl -X PATCH -H "Authorization: Bearer $CALIBOX_SECRET" \
 | --- | --- | --- |
 | `mode` | string | `rule`、`global`、`direct` |
 | `log-level` | string | `debug`、`info`、`warning`、`error`、`silent` |
-| `find-process-mode` | string | `always`、`strict`、`off` |
+| `find-process` | string | `always`、`on-demand`、`off`，见 [`perf.route`](/docs/config/perf/#perf-route) |
 | `sniffing` | boolean | 开关[嗅探](/docs/config/sniffer/) |
 | `unified-delay` | boolean | [测速](/docs/other/webapi/proxies/#get-proxies-name-delay)参数 `unified` 的默认值 |
 | `persist-runtime-config` | boolean | 是否把修改保存到 `config.db` |
@@ -116,7 +116,7 @@ curl -X PATCH -H "Authorization: Bearer $CALIBOX_SECRET" \
 
 - `allow-lan`、`tun` 和 `dns` 会[重建监听](/docs/other/webapi/requests/#chong-jian-jian-ting-de-cao-zuo)，断开所有连接．其他键立即生效，连接保持不变．
 - `persist-runtime-config` 开启时，修改保存到 `config.db`，重载或重启后继续生效．开启它时，之前做过的修改也会一并保存．
-- 关闭时，`mode`、`log-level`、`find-process-mode`、`sniffing`、`unified-delay` 和 `stats` 在下次重载时恢复为 YAML 中的值．`allow-lan`、`tun` 和 `dns` 保持到重启为止．
+- 关闭时，`mode`、`log-level`、`find-process`、`sniffing`、`unified-delay` 和 `stats` 在下次重载时恢复为 YAML 中的值．`allow-lan`、`tun` 和 `dns` 保持到重启为止．
 - `persist-runtime-config` 本身的值会保存，并优先于 YAML 文件．
 
 与 Clash 不同，这里不能修改端口，未知的键会报错．
@@ -187,7 +187,7 @@ curl -X PUT -H "Authorization: Bearer $CALIBOX_SECRET" http://127.0.0.1:19090/co
 | 字段 | 说明 |
 | --- | --- |
 | `persist_enabled` | 当前是否保存修改 |
-| `yaml_default` | YAML 文件中的 `enable-persist-runtime-config` |
+| `yaml_default` | YAML 文件中的 `config.persist.runtime-config` |
 | `items[].key` | 修改过的选项．嵌套的选项用点号连接，如 `dns.cache.algorithm` |
 | `items[].category` | `general`、`stats`、`tun` 或 `dns` |
 | `items[].value` | 保存的值．DNS 上游 URL 只保留协议、主机和端口 |

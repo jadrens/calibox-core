@@ -245,7 +245,7 @@ mod happy_path_tests {
         for name in ["select.db", "stat.db", "history.db"] {
             std::fs::create_dir(dir.path().join(name))?;
         }
-        let extra = "  enable-save-test-history: true\nstats: {persist: true}";
+        let extra = "  persist: {test-history: true}\nstats: {persist: true}";
         let engine = build(dir.path(), extra, &["MATCH,DIRECT"])?;
         assert!(engine.stat_store.lock().is_none());
         engine.flush_stats_sync();
@@ -334,7 +334,7 @@ mod patch_tests {
         Routing {
             mode: calibox_config::Mode::Rule,
             log_level: LogLevel::Info,
-            process: ProcessMode::Strict,
+            process: FindMode::OnDemand,
             sniffing: true,
             unified_delay: false,
         }
@@ -2214,6 +2214,157 @@ mod dns_route_tests {
         })
         .await??;
         assert_eq!(host, "www.example");
+        Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod find_tests {
+    use super::*;
+    use std::net::SocketAddr;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Every socket belongs to one process. Counts the lookups.
+    #[derive(Default)]
+    struct OneProcess(AtomicUsize);
+
+    impl Platform for OneProcess {
+        fn system_hosts(&self) -> Result<String> {
+            Ok(String::new())
+        }
+        fn owner(
+            &self,
+            _: SocketAddr,
+            _: Option<SocketAddr>,
+            _: &str,
+            inspect_process: bool,
+        ) -> Option<calibox_linux::SocketOwner> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Some(calibox_linux::SocketOwner {
+                uid: 1000,
+                gid: inspect_process.then_some(100),
+                mark: Some(7),
+                path: inspect_process.then(|| "/usr/bin/curl".into()),
+                name: inspect_process.then(|| "curl".into()),
+            })
+        }
+        fn system_proxy(&self, _: &str, _: SocketAddr) -> Result<Box<dyn Send>> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    struct Setup {
+        dir: tempfile::TempDir,
+        platform: Arc<OneProcess>,
+        engine: Engine,
+    }
+
+    fn setup(find: &str, rules: &[&str]) -> Result<Setup> {
+        let dir = tempfile::tempdir()?;
+        let yaml = format!(
+            "config: {{data-dir: '{}'}}\nperf: {{route: {find}}}\ninbounds: [{{name: local, type: socks5, listen: '127.0.0.1:1080'}}]\ndns: {{enable: false}}\noutbounds: [{{name: hit, type: socks5, server: 127.0.0.1, port: 1081}}]\nroute: {}\n",
+            dir.path().display(),
+            json!(rules)
+        );
+        let cfg = Config::parse(&dir.path().join("test.yaml"), &yaml)?;
+        let platform = Arc::new(OneProcess::default());
+        let engine = Engine::build(&cfg, platform.clone(), false, None)?;
+        Ok(Setup { dir, platform, engine })
+    }
+
+    impl Setup {
+        /// The outbound, the process, the UID and the number of lookups of a new connection.
+        async fn connect(&self) -> (String, Option<String>, Option<u32>, usize) {
+            let before = self.platform.0.load(Ordering::Relaxed);
+            let dispatcher = self.engine.dispatcher();
+            let mut flow = Flow {
+                user: None,
+                inbound: "local".into(),
+                source: "127.0.0.1:50000".parse().unwrap(),
+                host: "a.test".into(),
+                port: 80,
+                ingress: Default::default(),
+            };
+            let pre = dispatcher.prepare(&flow).await.unwrap();
+            let decision = dispatcher.dispatch(&mut flow, pre, "tcp", None).await.unwrap();
+            assert_eq!(decision.process.is_some(), decision.path.is_some());
+            let lookups = self.platform.0.load(Ordering::Relaxed) - before;
+            assert_eq!(self.engine.needs_owner(), lookups > 0);
+            (decision.chains[0].clone(), decision.process, decision.uid, lookups)
+        }
+    }
+
+    #[tokio::test]
+    async fn owner_is_looked_up_as_configured() -> Result<()> {
+        let curl = || Some("curl".to_owned());
+        for (find, rule, expected) in [
+            // On demand by default.
+            ("{}", "DOMAIN,x.test,hit", ("DIRECT", None, None, 0)),
+            ("{}", "PROCESS-NAME,curl,hit", ("hit", curl(), None, 1)),
+            ("{}", "UID,1000,hit", ("hit", None, Some(1000), 1)),
+            ("{}", "GID,100,hit", ("hit", None, None, 1)),
+            ("{}", "FWMARK,7,hit", ("hit", None, None, 1)),
+            ("{}", "AND,((UID,1000),(PROCESS-PATH,/usr/bin/curl)),hit", ("hit", curl(), Some(1000), 1)),
+            ("{find-process: off}", "PROCESS-NAME,curl,hit", ("DIRECT", None, None, 0)),
+            ("{find-process: off}", "UID,1000,hit", ("hit", None, Some(1000), 1)),
+            ("{find-uid: off}", "UID,1000,hit", ("DIRECT", None, None, 0)),
+            ("{find-gid: off}", "GID,100,hit", ("DIRECT", None, None, 0)),
+            ("{find-gid: off}", "OR,((GID,100),(PROCESS-NAME,wget)),hit", ("DIRECT", curl(), None, 1)),
+            ("{find-process: always}", "DOMAIN,x.test,hit", ("DIRECT", curl(), None, 1)),
+            ("{find-uid: always}", "DOMAIN,x.test,hit", ("DIRECT", None, Some(1000), 1)),
+        ] {
+            let result = setup(find, &[rule, "MATCH,DIRECT"])?.connect().await;
+            let (target, process, uid, lookups) = expected;
+            assert_eq!(result, (target.to_owned(), process, uid, lookups), "{find} {rule}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn owner_lookup_follows_changes_at_runtime() -> Result<()> {
+        let s = setup("{}", &["MATCH,DIRECT"])?;
+        assert_eq!(s.connect().await, ("DIRECT".into(), None, None, 0));
+        let rule = Control::create_route_rule(&s.engine, json!({"rule": "PROCESS-NAME,curl,hit"}))
+            .unwrap();
+        assert_eq!(s.connect().await, ("hit".into(), Some("curl".into()), None, 1));
+        let patch = |patch| {
+            let (next, ..) = parse_config_patch(&patch, s.engine.routing.load())?;
+            s.engine.routing.store(next);
+            Ok::<_, ControlError>(())
+        };
+        patch(json!({"find-process": "off"})).unwrap();
+        assert_eq!(s.connect().await, ("DIRECT".into(), None, None, 0));
+        patch(json!({"find-process": "on-demand"})).unwrap();
+        Control::delete_route_rule(&s.engine, rule["id"].as_i64().unwrap()).unwrap();
+        assert_eq!(s.connect().await, ("DIRECT".into(), None, None, 0));
+        // Rules are not used in the other modes.
+        patch(json!({"find-process": "always", "mode": "direct"})).unwrap();
+        assert_eq!(s.connect().await, ("DIRECT".into(), Some("curl".into()), None, 1));
+        assert_eq!(Control::configs(&s.engine)["find-process"], "always");
+        for old in [json!({"find-process": "strict"}), json!({"find-process-mode": "always"})] {
+            assert!(patch(old).is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dynamic_rules_follow_the_asn_setting() -> Result<()> {
+        let rule = "IP-ASN,64500,hit";
+        // The file is only looked for once there is such a rule.
+        let s = setup("{}", &["MATCH,DIRECT"])?;
+        assert!(Control::create_route_rule(&s.engine, json!({"rule": rule})).is_err());
+        assert!(setup("{find-geoasn: always}", &["MATCH,DIRECT"]).is_err());
+
+        let s = setup("{find-geoasn: off}", &[rule, "MATCH,DIRECT"])?;
+        assert_eq!(s.connect().await.0, "DIRECT");
+        assert!(Control::create_route_rule(&s.engine, json!({"rule": rule})).is_err());
+        // Stored while it was allowed.
+        let store = calibox_route::RouteStore::open(s.dir.path())?;
+        let stored = store.create_rule(serde_json::from_value(json!({"rule": rule}))?)?;
+        s.engine.reload_router()?;
+        let view = Control::route_rules(&s.engine).unwrap();
+        assert_eq!(view["inactive"][0]["id"], stored.id);
+        assert!(view["inactive"][0]["reason"].as_str().unwrap().contains("find-geoasn"));
         Ok(())
     }
 }

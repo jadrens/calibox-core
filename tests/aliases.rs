@@ -32,22 +32,13 @@ fn only_canonical_fields_and_protocols_are_accepted() {
         "mode",
         "find-process-mode",
         "updates",
-        "persist-runtime-config",
-        "save-test-history",
-        "enable-persist-runtime-config",
-        "enable-save-test-history",
+        "persist",
     ] {
         let mut config = base.clone();
         config[key] = if key == "updates" {
             json!({})
-        } else if matches!(
-            key,
-            "persist-runtime-config"
-                | "save-test-history"
-                | "enable-persist-runtime-config"
-                | "enable-save-test-history"
-        ) {
-            json!(true)
+        } else if key == "persist" {
+            json!({ "test-history": true })
         } else if matches!(
             key,
             "data-dir"
@@ -68,8 +59,7 @@ fn only_canonical_fields_and_protocols_are_accepted() {
     let mut valid_blocks = base.clone();
     valid_blocks["config"] = json!({
         "mode": "rule",
-        "enable-persist-runtime-config": false,
-        "enable-save-test-history": false
+        "persist": { "runtime-config": false, "test-history": false }
     });
     valid_blocks["api"] = json!({
         "enable": true,

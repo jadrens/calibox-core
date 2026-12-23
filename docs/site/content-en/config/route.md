@@ -97,7 +97,7 @@ A file can contain further `SUB-RULE` rules, but not `SLOT`.
 
 - For TCP, the kernel only passes on the mark of a packet if `sysctl net.ipv4.tcp_fwmark_accept=1` is set.
 - For a program on the same machine, `FWMARK` also matches the `SO_MARK` of its socket. This needs `CAP_NET_ADMIN`.
-- `GID`, and `FWMARK` of local sockets, need process lookup, like `UID`. See `find-process-mode` in [config](/docs/config/config/).
+- `GID`, and `FWMARK` of local sockets, need a lookup of the local socket, like `UID` and `PROCESS-*`. [`perf.route`](/docs/config/perf/#perf-route) controls it.
 
 ## Protocol Detection
 
@@ -110,7 +110,7 @@ A file can contain further `SUB-RULE` rules, but not `SLOT`.
 
 ## ASN Database
 
-`IP-ASN` reads `ASN.mmdb`, `GeoLite2-ASN.mmdb` or `GeoIP2-ASN.mmdb` from `data-dir`. The formats of MaxMind and IPinfo are supported. The file is only needed if there is such a rule; if it is missing then, the configuration is rejected. It can be updated with [`config.updates.asn`](/docs/config/config/#config-updates), but must exist when the core starts.
+`IP-ASN` reads `ASN.mmdb`, `GeoLite2-ASN.mmdb` or `GeoIP2-ASN.mmdb` from `data-dir`. The formats of MaxMind and IPinfo are supported. The file is only needed if there is such a rule; if it is missing then, the configuration is rejected. It can be updated with [`config.updates.asn`](/docs/config/config/#config-updates), but must exist when the core starts. With [`perf.route.find-geoasn: off`](/docs/config/perf/#perf-route), these rules are ignored.
 
 ## LUA Script
 

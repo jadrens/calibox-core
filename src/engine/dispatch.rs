@@ -95,11 +95,17 @@ impl Dispatcher {
     /// What the rules and the connection list need to know about the owner of a socket.
     pub(crate) fn owner_lookup(&self) -> OwnerLookup {
         let routing = self.routing.load();
-        (self.stats.ops().resolve_owner)(
-            routing.mode,
-            routing.process,
-            self.router.owner_lookup(),
-        )
+        let needed = if routing.mode == Mode::Rule {
+            self.router.owner_lookup()
+        } else {
+            OwnerLookup::default()
+        };
+        OwnerLookup {
+            process: routing.process.wanted(needed.process),
+            uid: self.find.find_uid.wanted(needed.uid),
+            gid: self.find.find_gid.wanted(needed.gid),
+            mark: needed.mark,
+        }
     }
 
     fn detects_protocol(&self) -> bool {
@@ -163,7 +169,7 @@ impl Dispatcher {
         let source = flow.source;
         let routing = self.routing.load();
         let lookup = self.owner_lookup();
-        let platform = (lookup != OwnerLookup::None).then(|| self.platform.clone());
+        let platform = lookup.any().then(|| self.platform.clone());
         let router = self.router.clone();
         let inbound = flow.inbound.clone();
         let user_identity = flow
@@ -206,12 +212,21 @@ impl Dispatcher {
         let peer = self.client_peer(flow, pre.original);
 
         let mut owner = if let Some(os) = platform {
-            let need_process = lookup == OwnerLookup::Process;
+            // `/proc` only shows the GID of a process, not that of a socket.
+            let need_process = lookup.process || lookup.gid;
             tokio::task::spawn_blocking(move || os.owner(source, peer, network, need_process))
                 .await?
         } else {
             None
         };
+        if let Some(owner) = &mut owner {
+            // Some of it is found along the way.
+            if !lookup.process {
+                (owner.name, owner.path) = (None, None);
+            }
+            owner.gid = owner.gid.filter(|_| lookup.gid);
+            owner.mark = owner.mark.filter(|_| lookup.mark);
+        }
         let ctx = Context {
             ip: route_ip,
             host: route_host,
@@ -231,7 +246,7 @@ impl Dispatcher {
                 protocol: sniff_proto,
             },
         };
-        let uid = owner.as_ref().map(|o| o.uid);
+        let uid = owner.as_ref().filter(|_| lookup.uid).map(|o| o.uid);
         let process = owner.and_then(|o| o.name);
         let path = ctx.process.clone();
         let (target, rule) = match routing.mode {

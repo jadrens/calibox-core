@@ -103,7 +103,7 @@ curl -G -H "Authorization: Bearer $CALIBOX_SECRET" \
 | `404` | Unknown name |
 | `504` | No answer in time, connection error or unexpected status |
 
-The result is added to `history`, also after a failure. For a group, the tested node gets the entry too. With [`enable-save-test-history`](/docs/config/config/), it is saved in `history.db`.
+The result is added to `history`, also after a failure. For a group, the tested node gets the entry too. With [`config.persist.test-history`](/docs/config/config/), it is saved in `history.db`.
 
 ## `GET /group`
 

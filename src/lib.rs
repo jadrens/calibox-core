@@ -1417,11 +1417,11 @@ async fn run_with_cli_overrides(
     #[cfg(not(unix))]
     let host_vpn = false;
     let effective_persist_runtime = if check {
-        cfg.config.persist_runtime_config
+        cfg.config.persist.runtime_config
     } else {
         crate::state::RuntimeConfigStore::effective_persist_enabled(
             cfg.config.data_dir.as_deref(),
-            cfg.config.persist_runtime_config,
+            cfg.config.persist.runtime_config,
         )?
     };
     if !check

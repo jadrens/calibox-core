@@ -367,7 +367,7 @@ fn android_process_name_is_independent_of_executable_and_uid() {
         Some("path")
     );
     let uid = router(&["UID,1000/100000-120000,profile"], dir.path());
-    assert_eq!(uid.owner_lookup(), OwnerLookup::Uid);
+    assert_eq!(uid.owner_lookup(), OwnerLookup { uid: true, ..Default::default() });
     assert_eq!(uid.select(&ctx), None);
     assert_eq!(
         uid.select_with_owner(&ctx, None, Some(110001)).as_deref(),
@@ -386,11 +386,12 @@ fn android_process_name_is_independent_of_executable_and_uid() {
     let rules = ["RULE-SET,apps.list,selected", "UID,2000,other"];
     assert_eq!(
         router(&rules[..1], dir.path()).owner_lookup(),
-        OwnerLookup::None
+        OwnerLookup::default()
     );
     fs::write(&path, r"AND,((PROCESS-NAME,org.calibox.test:worker),(PROCESS-NAME-REGEX,^org\.calibox\.test:),(PROCESS-PATH,/system/bin/app_process64),(UID,2000))").unwrap();
     let r = router(&rules, dir.path());
-    assert_eq!(r.owner_lookup(), OwnerLookup::Process);
+    let needed = OwnerLookup { process: true, uid: true, ..Default::default() };
+    assert_eq!(r.owner_lookup(), needed);
     assert_eq!(
         r.select_with_owner(&ctx, Some("org.calibox.test:worker"), Some(2000))
             .as_deref(),
@@ -435,7 +436,8 @@ fn lua_order_metadata_and_shared_runtime() {
         dir.path(),
     );
     fs::remove_file(file).unwrap();
-    assert_eq!(r.owner_lookup(), calibox_route::OwnerLookup::Process);
+    let needed = calibox_route::OwnerLookup { process: true, uid: true, ..Default::default() };
+    assert_eq!(r.owner_lookup(), needed);
     assert_eq!(r.targets(), ["first", "second", "last"]);
     assert_eq!(
         r.select_with_owner(&context("first.test"), Some("client"), Some(25))
@@ -641,7 +643,8 @@ fn matches_the_origin_of_a_connection() {
     ];
     let r = router(&rules, dir.path());
     assert!(r.uses_ingress() && r.uses_protocol());
-    assert_eq!(r.owner_lookup(), OwnerLookup::Process);
+    let needed = OwnerLookup { gid: true, mark: true, ..Default::default() };
+    assert_eq!(r.owner_lookup(), needed);
     let base = Origin {
         protocol: Some("tls"),
         ..Origin::default()
@@ -662,8 +665,9 @@ fn matches_the_origin_of_a_connection() {
     }
     let plain = router(&["IN-PORT,1,x"], dir.path());
     assert!(!plain.uses_ingress() && !plain.uses_protocol());
-    assert_eq!(plain.owner_lookup(), OwnerLookup::None);
-    assert_eq!(router(&["FWMARK,1,x"], dir.path()).owner_lookup(), OwnerLookup::Uid);
+    assert_eq!(plain.owner_lookup(), OwnerLookup::default());
+    let mark = OwnerLookup { mark: true, ..Default::default() };
+    assert_eq!(router(&["FWMARK,1,x"], dir.path()).owner_lookup(), mark);
 }
 
 #[test]
@@ -786,4 +790,47 @@ fn matches_autonomous_systems() {
         ctx.source = "203.0.113.7:1".parse().unwrap();
         assert_eq!(r.select(&ctx).as_deref(), Some("match"));
     }
+}
+
+#[test]
+fn asn_database_can_be_ignored_or_loaded_early() {
+    use calibox_route::RoutePerf;
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("set.list"), "IP-ASN,64500\nDOMAIN,in-set.test\n").unwrap();
+    fs::write(dir.path().join("sub.list"), "SRC-IP-ASN,64500,sub\nDOMAIN,in-sub.test,sub\n")
+        .unwrap();
+    let rules = [
+        "IP-ASN,64500,asn",
+        "NOT,((IP-ASN,64500)),not",
+        "AND,((IP-ASN,64500),(RULE-SET,set.list)),and",
+        "SUB-RULE,(OR,((IP-ASN,1),(NETWORK,tcp))),sub.list",
+        "SUB-RULE,(NETWORK,tcp),sub.list",
+        "RULE-SET,set.list,set",
+        "MATCH,last",
+    ]
+    .map(str::to_owned);
+    let compile = |rules: &[String], ignore_asn, preload_asn| {
+        let perf = RoutePerf { ignore_asn, preload_asn, ..RoutePerf::default() };
+        Router::new_with_perf(rules, dir.path(), perf)
+    };
+    // There is no database, so nothing may read it.
+    let r = compile(&rules, true, false).unwrap();
+    assert_eq!(r.ignored().len(), 6, "{:?}", r.ignored());
+    for (host, target) in [("in-set.test", "set"), ("in-sub.test", "sub"), ("1.2.3.4", "last")] {
+        assert_eq!(r.select(&context(host)).as_deref(), Some(target));
+    }
+    assert!(compile(&["IP-ASN,x,y".to_owned()], true, false).is_err());
+    assert!(compile(&rules, false, false).is_err());
+    assert!(compile(&rules[6..], false, false).unwrap().ignored().is_empty());
+    assert!(compile(&rules[6..], false, true).is_err());
+
+    let mut db = Database::default();
+    let record = db
+        .insert_value(HashMap::from([("autonomous_system_number", 64500u32)]))
+        .unwrap();
+    db.insert_node("203.0.113.0/24".parse::<IpAddrWithMask>().unwrap(), record);
+    db.write_to(fs::File::create(dir.path().join("ASN.mmdb")).unwrap()).unwrap();
+    assert!(compile(&rules[6..], false, true).is_ok());
+    let r = compile(&rules, false, false).unwrap();
+    assert_eq!(r.select(&context("203.0.113.7")).as_deref(), Some("asn"));
 }

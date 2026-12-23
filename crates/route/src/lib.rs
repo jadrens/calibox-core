@@ -62,6 +62,10 @@ pub struct RoutePerf {
     pub route_cache_max: usize,
     pub route_cache_ttl: Duration,
     pub dynamic_scaling: bool,
+    /// Leave out the rules that need the ASN database.
+    pub ignore_asn: bool,
+    /// Load the ASN database even if no rule needs it.
+    pub preload_asn: bool,
 }
 
 impl Default for RoutePerf {
@@ -75,6 +79,8 @@ impl Default for RoutePerf {
             route_cache_max: 0,
             route_cache_ttl: Duration::from_secs(300),
             dynamic_scaling: false,
+            ignore_asn: false,
+            preload_asn: false,
         }
     }
 }
@@ -109,13 +115,21 @@ pub struct Origin {
     pub protocol: Option<&'static str>,
 }
 
-/// Highest level of local socket metadata needed by the compiled rules.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum OwnerLookup {
-    #[default]
-    None,
-    Uid,
-    Process,
+/// What has to be known about the local socket of a connection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OwnerLookup {
+    /// The name and the path of the process.
+    pub process: bool,
+    pub uid: bool,
+    pub gid: bool,
+    /// The mark that the application set on the socket.
+    pub mark: bool,
+}
+
+impl OwnerLookup {
+    pub fn any(self) -> bool {
+        self.process || self.uid || self.gid || self.mark
+    }
 }
 
 enum Rule {
@@ -138,6 +152,9 @@ pub struct Router {
     lookup: OwnerLookup,
     ingress: bool,
     protocol: bool,
+    ignored: Vec<String>,
+    /// Only kept in memory here. The rules have their own reference.
+    _asn: Option<Arc<geo::Database>>,
     rules: Vec<Entry>,
     scripts: Option<lua::Scripts>,
     #[cfg(test)]
@@ -166,6 +183,11 @@ impl Router {
         };
         let compiled = compiler.rules(rules)?;
         let scripts = compiler.scripts;
+        let asn = if perf.preload_asn {
+            Some(parser.asn_database()?)
+        } else {
+            None
+        };
         let mut has_lua = false;
         let mut mask = cache::CacheKeyMask::default();
         visit(&compiled, &mut |(rule, _)| match rule {
@@ -185,6 +207,8 @@ impl Router {
             scripts,
             rules: compiled,
             lookup: parser.lookup,
+            ignored: parser.ignored,
+            _asn: asn,
             ingress: parser.ingress || has_lua,
             protocol: parser.protocol || has_lua,
             cache,
@@ -193,6 +217,11 @@ impl Router {
 
     pub fn owner_lookup(&self) -> OwnerLookup {
         self.lookup
+    }
+
+    /// The rules left out because of [`RoutePerf::ignore_asn`], also those of files.
+    pub fn ignored(&self) -> &[String] {
+        &self.ignored
     }
 
     /// Whether the rules use the interface, the DSCP or the mark of [`Origin`].
@@ -521,6 +550,9 @@ impl Compiler<'_, '_> {
                     "set the QoS parameters on the rules in the SUB-RULE file"
                 );
                 let mut condition = self.parser.condition(fields.value)?;
+                if self.parser.take_ignored(line) {
+                    return Ok(None);
+                }
                 if fields.no_resolve {
                     condition = Predicate::NoResolve(Box::new(condition));
                 }
@@ -529,6 +561,9 @@ impl Compiler<'_, '_> {
             }
             _ => {
                 let (predicate, target) = self.parser.rule(line)?;
+                if self.parser.take_ignored(line) {
+                    return Ok(None);
+                }
                 let fields = parser::fields(&kind, rest.trim(), true)?;
                 (Rule::Static(predicate), fields.value, target, fields.qos)
             }

@@ -123,7 +123,7 @@ export const configs: ClashGeneralConfig = {
   'external-controller': '127.0.0.1:19090',
   mode: 'rule',
   'mode-list': ['rule', 'global', 'direct'],
-  'find-process-mode': 'always',
+  'find-process': 'always',
   'log-level': 'info',
   sniffing: true,
   'unified-delay': true,

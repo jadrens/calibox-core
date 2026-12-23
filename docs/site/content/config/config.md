@@ -10,9 +10,9 @@ config:
   data-dir: .
   mode: rule
   log-level: info
-  find-process-mode: always
-  enable-persist-runtime-config: false
-  enable-save-test-history: false
+  persist:
+    test-history: false
+    runtime-config: false
   enable-unified-delay: false
   on-unprivileged:
     default: error
@@ -61,21 +61,9 @@ config:
 
 日志级别．默认为 `info`．可选值为 `debug`、`info`、`warning`（别名 `warn`）、`error` 和 `silent`．设置了环境变量 `RUST_LOG` 时，以环境变量为准．
 
-**`find-process-mode`**: `string`
+**`persist`**: [`object`](#config-persist)
 
-查询连接所属进程的方式．可选值为 `always`、`strict` 和 `off`．启用 API 时默认为 `always`，否则默认为 `strict`．
-
-在 Linux 上，由 eBPF 程序记录打开 socket 的进程，查找耗时从毫秒级降到微秒级．需要查找时自动加载，calibox 退出后自动移除．需要 Linux 5.15 及以上、BTF、cgroup v2，以及 `CAP_BPF`、`CAP_PERFMON` 和 `CAP_NET_ADMIN`．在有独立 PID 命名空间的容器中不使用．未加载时，以及对加载前已打开的 socket，改为搜索 `/proc`，结果相同．
-
-除非以拥有全部 capability 的 `root` 运行，否则查找其他用户的进程名需要 `CAP_SYS_PTRACE`，不使用 eBPF 时还需要 `CAP_DAC_READ_SEARCH`．
-
-**`enable-persist-runtime-config`**: `boolean`
-
-是否将 `PATCH /configs` 修改的运行态覆盖项保存到 `<data-dir>/config.db`．默认为 `false`．
-
-**`enable-save-test-history`**: `boolean`
-
-是否将节点和策略组的测速历史保存到 `<data-dir>/history.db`．默认为 `false`．每个目标最多保留 10 条．
+哪些内容保存到 `data-dir` 中的数据库．可选．
 
 **`enable-unified-delay`**: `boolean`
 
@@ -93,6 +81,23 @@ config:
 **`updates`**: [`object`](#config-updates)
 
 内核、Geo 数据库和 Web 面板的在线更新配置．可选．
+
+## `config.persist`
+
+```yaml
+config:
+  persist:
+    test-history: false
+    runtime-config: false
+```
+
+**`test-history`**: `boolean`
+
+是否将节点和策略组的测速历史保存到 `<data-dir>/history.db`．默认为 `false`．每个目标最多保留 10 条．
+
+**`runtime-config`**: `boolean`
+
+是否将 `PATCH /configs` 修改的运行态覆盖项保存到 `<data-dir>/config.db`．默认为 `false`．
 
 ## `config.on-unprivileged`
 

@@ -76,10 +76,41 @@ pub enum ResolvedSimd {
     Simd,
 }
 
+/// When something that costs time or memory is looked up for the route rules.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FindMode {
+    Always,
+    /// Only if a rule needs it.
+    #[default]
+    OnDemand,
+    Off,
+}
+
+impl FindMode {
+    pub fn wanted(self, needed: bool) -> bool {
+        match self {
+            Self::Always => true,
+            Self::OnDemand => needed,
+            Self::Off => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct RoutePerfConfig {
+    pub find_process: FindMode,
+    pub find_uid: FindMode,
+    pub find_gid: FindMode,
+    pub find_geoasn: FindMode,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct PerfConfig {
     pub profile: PerfProfile,
+    pub route: RoutePerfConfig,
     pub ip_matcher: IpMatcherMode,
     pub domain_matcher: DomainMatcherMode,
     pub checksum: SimdMode,
@@ -140,6 +171,7 @@ pub struct PerfConfig {
 #[serde(rename_all = "kebab-case")]
 pub struct ResolvedPerf {
     pub profile: PerfProfile,
+    pub route: RoutePerfConfig,
     pub ip_matcher: ResolvedIpMatcher,
     pub domain_matcher: ResolvedDomainMatcher,
     pub checksum: ResolvedSimd,
@@ -555,6 +587,7 @@ impl PerfConfig {
         let adtp_slab_pool_kb = self.adtp_slab_pool_kb.unwrap_or(d.adtp_slab_pool_kb);
         ResolvedPerf {
             profile: self.profile,
+            route: self.route,
             ip_matcher,
             domain_matcher,
             checksum,

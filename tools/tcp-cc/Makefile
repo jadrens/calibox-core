@@ -5,7 +5,9 @@ BRUTAL_NAME ?= cb_brutal
 PAGE_SIZE ?= $(shell getconf PAGESIZE)
 OUT ?= build
 BTF ?= /sys/kernel/btf/vmlinux
+# Without the directory, the objects are the same wherever they are built.
 CFLAGS := -O2 -g -target bpf -mcpu=v3 -Wall -Werror -Wno-missing-declarations -I$(OUT) -I. \
+	-fdebug-compilation-dir=. \
 	-DPEAK_CAPACITY=$(CAPACITY) -DBRUTAL_NAME='"$(BRUTAL_NAME)"' -DHOST_PAGE_SIZE=$(PAGE_SIZE)
 
 # cc.bpf.o for kernels with tcp_congestion_ops.cwnd_event_tx_start (7.x),

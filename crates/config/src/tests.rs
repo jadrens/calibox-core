@@ -20,8 +20,8 @@ route:
 
     let minimal = Config::parse(Path::new("cfg.yaml"), &base("")).unwrap();
     assert_eq!(minimal.config.mode, Mode::Rule);
-    assert!(!minimal.config.persist_runtime_config);
-    assert!(!minimal.config.save_test_history);
+    assert!(!minimal.config.persist.runtime_config);
+    assert!(!minimal.config.persist.test_history);
     assert!(!minimal.api.enable);
     assert!(minimal.api.redact_logs);
     assert_eq!(minimal.api.listen, "127.0.0.1:19090".parse().unwrap());
@@ -34,9 +34,9 @@ route:
 config:
   data-dir: ./state
   mode: global
-  find-process-mode: always
-  enable-persist-runtime-config: true
-  enable-save-test-history: true
+  persist:
+    test-history: true
+    runtime-config: true
   updates:
     core: { url: 'https://updates.example.org/core' }
 api:
@@ -54,9 +54,8 @@ api:
     assert_eq!(full.api.secret.as_deref(), Some("test-secret"));
     assert_eq!(full.api.ui, Some(PathBuf::from("dir/./dashboard")));
     assert_eq!(full.config.mode, Mode::Global);
-    assert_eq!(full.config.find_process_mode, Some(ProcessMode::Always));
-    assert!(full.config.persist_runtime_config);
-    assert!(full.config.save_test_history);
+    assert!(full.config.persist.runtime_config);
+    assert!(full.config.persist.test_history);
     assert!(full.config.updates.core.is_some());
     assert!(!full.config.updates.enable_auto);
     assert_eq!(full.config.updates.schedules().count(), 0);
@@ -183,11 +182,13 @@ config:
         "external-ui: ./dashboard",
         "listen: '127.0.0.1:19090'",
         "mode: rule",
-        "find-process-mode: strict",
-        "enable-persist-runtime-config: true",
-        "enable-save-test-history: true",
-        "config:\n  persist-runtime-config: true",
-        "config:\n  save-test-history: true",
+        "persist: {test-history: true}",
+        "config:\n  find-process-mode: always",
+        "config:\n  enable-persist-runtime-config: true",
+        "config:\n  enable-save-test-history: true",
+        "perf:\n  route: {find-process: strict}",
+        "perf:\n  route: {find-uid: true}",
+        "perf:\n  find-process: always",
         "updates: {}",
         "unknown-top-key: 1",
         "config:\n  external-controller: '127.0.0.1:19090'",
@@ -481,19 +482,27 @@ route: ['MATCH,DIRECT']
         sip_cfg.inbounds[0].node.options["transport"]["config"],
         "server;tls;cert=/etc/calibox/./certs/a.pem;key=/etc/calibox/./certs/a.key;host=example.com"
     );
-    // ProcessMode::Off and LogLevel
+    // FindMode and LogLevel
     let core_cfg = parse(
         r#"
 config:
-  find-process-mode: off
   log-level: warn
+perf:
+  route: { find-process: off, find-uid: always, find-geoasn: on-demand }
 inbounds:
   - { name: local, type: socks5, listen: '127.0.0.1:17891' }
 route: ['MATCH,DIRECT']
 "#,
     )
     .unwrap();
-    assert_eq!(core_cfg.config.find_process_mode, Some(ProcessMode::Off));
+    let expected = RoutePerfConfig {
+        find_process: FindMode::Off,
+        find_uid: FindMode::Always,
+        find_gid: FindMode::OnDemand,
+        find_geoasn: FindMode::OnDemand,
+    };
+    assert_eq!(core_cfg.perf.route, expected);
+    assert_eq!(core_cfg.perf.resolve().route, expected);
     assert_eq!(core_cfg.config.log_level, LogLevel::Warning);
 }
 
