@@ -1066,6 +1066,23 @@ pub fn android_package_for_uid(uid: u32) -> Option<String> {
     lookup_in_packages_map(&cache.map, uid)
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct ProcessInfo {
+    pub path: Option<PathBuf>,
+    pub name: Option<String>,
+}
+
+/// The program that a process runs now. Fails for kernel threads.
+pub fn process_by_pid(pid: u32) -> io::Result<ProcessInfo> {
+    let dir = PathBuf::from(format!("/proc/{pid}"));
+    let path = normalize_exe_path(fs::read_link(dir.join("exe"))?);
+    let name = process_name(&dir, Some(&path));
+    Ok(ProcessInfo {
+        path: Some(path),
+        name,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -92,6 +92,16 @@ impl Dispatcher {
         }
     }
 
+    /// What the rules and the connection list need to know about the owner of a socket.
+    pub(crate) fn owner_lookup(&self) -> OwnerLookup {
+        let routing = self.routing.load();
+        (self.stats.ops().resolve_owner)(
+            routing.mode,
+            routing.process,
+            self.router.owner_lookup(),
+        )
+    }
+
     fn detects_protocol(&self) -> bool {
         self.routing.load().mode == Mode::Rule && self.router.uses_protocol()
     }
@@ -128,13 +138,11 @@ impl Dispatcher {
         &self,
         flow: &Flow,
         original: Option<std::net::SocketAddr>,
-        network: &str,
     ) -> Option<std::net::SocketAddr> {
         match flow.ingress.port {
             // Android asks the system with the destination.
             Some(port)
-                if network == "tcp"
-                    && !cfg!(target_os = "android")
+                if !cfg!(target_os = "android")
                     && !self.tproxy_inbounds.contains(&flow.inbound) =>
             {
                 let mut peer = flow.source;
@@ -154,11 +162,7 @@ impl Dispatcher {
     ) -> Result<Decision> {
         let source = flow.source;
         let routing = self.routing.load();
-        let lookup = (self.stats.ops().resolve_owner)(
-            routing.mode,
-            routing.process,
-            self.router.owner_lookup(),
-        );
+        let lookup = self.owner_lookup();
         let platform = (lookup != OwnerLookup::None).then(|| self.platform.clone());
         let router = self.router.clone();
         let inbound = flow.inbound.clone();
@@ -199,7 +203,7 @@ impl Dispatcher {
         } else {
             pre.original.map(|s| s.ip())
         };
-        let peer = self.client_peer(flow, pre.original, network);
+        let peer = self.client_peer(flow, pre.original);
 
         let mut owner = if let Some(os) = platform {
             let need_process = lookup == OwnerLookup::Process;

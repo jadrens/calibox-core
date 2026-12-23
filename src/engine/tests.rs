@@ -1703,18 +1703,17 @@ mod qos_tests {
         let cfg = Config::parse(&dir.path().join("test.yaml"), &yaml)?;
         let dispatcher = Engine::build(&cfg, Arc::new(Native), false, None)?.dispatcher();
         let original = Some("192.0.2.1:443".parse()?);
-        let peer = |inbound: &str, port, original, network: &str| {
+        let peer = |inbound: &str, port, original| {
             let mut flow = flow("192.0.2.1", 443);
             flow.inbound = inbound.into();
             flow.ingress.port = port;
-            dispatcher.client_peer(&flow, original, network)
+            dispatcher.client_peer(&flow, original)
         };
         let listener = Some("127.0.0.1:1080".parse()?);
-        assert_eq!(peer("local", Some(1080), original, "tcp"), listener);
-        assert_eq!(peer("local", Some(1080), None, "tcp"), listener);
-        assert_eq!(peer("tp", Some(1081), original, "tcp"), original);
-        assert_eq!(peer("tun", None, original, "tcp"), original);
-        assert_eq!(peer("local", Some(1080), original, "udp"), original);
+        assert_eq!(peer("local", Some(1080), original), listener);
+        assert_eq!(peer("local", Some(1080), None), listener);
+        assert_eq!(peer("tp", Some(1081), original), original);
+        assert_eq!(peer("tun", None, original), original);
         Ok(())
     }
 

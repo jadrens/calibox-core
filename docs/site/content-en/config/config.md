@@ -65,7 +65,9 @@ The log level. Default value is `info`. Available values: `debug`, `info`, `warn
 
 Controls process lookup. Available values: `always`, `strict`, `off`. The default is `always` when the API is enabled, and `strict` otherwise.
 
-Under `hidepid`, reading `/proc` entries of other UIDs requires `CAP_SYS_PTRACE`.
+On Linux, an eBPF program that records which process opens a socket makes the lookup take microseconds instead of milliseconds. It is loaded automatically when lookups are needed, and removed when calibox exits. It needs Linux 5.15 or later with BTF and cgroup v2, and `CAP_BPF`, `CAP_PERFMON` and `CAP_NET_ADMIN`. It is not used in a container with its own PID namespace. Without it, and for sockets that were opened before it was loaded, calibox searches `/proc`; the result is the same.
+
+Unless calibox runs as `root` with all capabilities, finding the names of processes of other users needs `CAP_SYS_PTRACE`, and without eBPF also `CAP_DAC_READ_SEARCH`.
 
 **`enable-persist-runtime-config`**: `boolean`
 
