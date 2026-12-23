@@ -1,0 +1,57 @@
+{
+  "log": { "level": "warn" },
+  "dns": {
+    "servers": [
+      { "tag": "remote", "type": "tls", "server": "8.8.8.8", "detour": "select" },
+      { "tag": "local", "type": "udp", "server": "192.0.2.53" },
+      { "tag": "doh", "type": "https", "server": "dns.example", "server_port": 8443, "domain_resolver": "local" },
+      { "tag": "fake", "type": "fakeip", "inet4_range": "198.18.0.0/15" }
+    ],
+    "final": "remote"
+  },
+  "inbounds": [
+    { "type": "tun", "tag": "tun-in", "address": ["172.19.0.1/30"], "auto_route": true },
+    { "type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 2080,
+      "users": [{ "username": "alice", "password": "in-secret" }] }
+  ],
+  "outbounds": [
+    { "type": "selector", "tag": "select", "outbounds": ["auto", "reality", "hop", "direct"], "default": "reality" },
+    { "type": "urltest", "tag": "auto", "outbounds": ["ss", "hop", "tuic"] },
+    { "type": "vless", "tag": "reality", "server": "reality.example", "server_port": 443,
+      "uuid": "00000000-0000-4000-8000-000000000001", "flow": "xtls-rprx-vision",
+      "tls": { "enabled": true, "server_name": "cover.example", "utls": { "enabled": true, "fingerprint": "chrome" },
+        "reality": { "enabled": true, "public_key": "CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "short_id": "a1b2" } } },
+    { "type": "shadowsocks", "tag": "ss", "server": "192.0.2.10", "server_port": 8388,
+      "method": "2022-blake3-aes-128-gcm", "password": "AAAAAAAAAAAAAAAAAAAAAA==", "network": "tcp" },
+    { "type": "hysteria2", "tag": "hop", "server": "hy2.example", "server_ports": ["2080:3000"], "hop_interval": "30s",
+      "up_mbps": 50, "down_mbps": 200, "password": "hy2-secret",
+      "obfs": { "type": "salamander", "password": "mask-secret" },
+      "tls": { "enabled": true, "server_name": "hy2.example", "alpn": "h3" } },
+    { "type": "socks", "tag": "chained, node", "server": "192.0.2.11", "server_port": 1080, "detour": "select" },
+    { "type": "tuic", "tag": "tuic", "server": "192.0.2.12", "server_port": 443 },
+    { "type": "socks", "tag": "behind-tuic", "server": "192.0.2.13", "server_port": 1080, "detour": "tuic" },
+    { "type": "direct", "tag": "direct" }
+  ],
+  "route": {
+    "rules": [
+      { "action": "sniff" },
+      { "protocol": "dns", "action": "hijack-dns" },
+      { "clash_mode": "Direct", "outbound": "direct" },
+      { "ip_is_private": true, "outbound": "direct" },
+      { "domain": "ads.example", "domain_suffix": [".ads.example"], "action": "reject" },
+      { "package_name": ["com.example.app"], "network": "udp", "port_range": [":1023", "5000:6000"], "outbound": "chained, node" },
+      { "type": "logical", "mode": "or", "rules": [{ "port": 853 }, { "network": "udp", "port": 443 }], "action": "reject" },
+      { "inbound": "mixed-in", "domain_keyword": "corp", "invert": true, "source_ip_cidr": "203.0.113.7", "outbound": "select" },
+      { "rule_set": "inline", "outbound": "direct" },
+      { "rule_set": ["custom"], "outbound": "direct" },
+      { "wifi_ssid": "home", "outbound": "direct" }
+    ],
+    "rule_set": [
+      { "type": "inline", "tag": "inline", "rules": [{ "domain_suffix": ["cn.example"] }, { "ip_cidr": ["198.51.100.0/24"] }] },
+      { "type": "remote", "tag": "custom", "url": "https://rules.example/custom.srs" }
+    ],
+    "final": "select",
+    "auto_detect_interface": true
+  },
+  "experimental": { "clash_api": { "external_controller": "127.0.0.1:9090", "secret": "api-secret" } }
+}
