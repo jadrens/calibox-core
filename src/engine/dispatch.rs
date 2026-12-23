@@ -122,6 +122,29 @@ impl Dispatcher {
         }
     }
 
+    /// The remote address of the client's own socket. A client of a proxy inbound is connected to
+    /// the listener, and the kernel gives both ends of a connection to an own address that address.
+    pub(super) fn client_peer(
+        &self,
+        flow: &Flow,
+        original: Option<std::net::SocketAddr>,
+        network: &str,
+    ) -> Option<std::net::SocketAddr> {
+        match flow.ingress.port {
+            // Android asks the system with the destination.
+            Some(port)
+                if network == "tcp"
+                    && !cfg!(target_os = "android")
+                    && !self.tproxy_inbounds.contains(&flow.inbound) =>
+            {
+                let mut peer = flow.source;
+                peer.set_port(port);
+                Some(peer)
+            }
+            _ => original,
+        }
+    }
+
     pub(super) async fn dispatch(
         &self,
         flow: &mut Flow,
@@ -176,11 +199,11 @@ impl Dispatcher {
         } else {
             pre.original.map(|s| s.ip())
         };
-        let original = pre.original;
+        let peer = self.client_peer(flow, pre.original, network);
 
         let mut owner = if let Some(os) = platform {
             let need_process = lookup == OwnerLookup::Process;
-            tokio::task::spawn_blocking(move || os.owner(source, original, network, need_process))
+            tokio::task::spawn_blocking(move || os.owner(source, peer, network, need_process))
                 .await?
         } else {
             None

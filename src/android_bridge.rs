@@ -1450,7 +1450,7 @@ mod owner {
                 }
                 return Some(info);
             }
-            let mut info = calibox_linux::socket_owner(source, network, inspect_process)?;
+            let mut info = calibox_linux::socket_owner(source, target, network, inspect_process)?;
             if inspect_process && info.name.is_none() {
                 info.name = self
                     .owner
@@ -6641,7 +6641,7 @@ rules:
         let fallback_owner = platform
             .owner(fallback_src, Some(fallback_dst), "tcp", true)
             .unwrap();
-        assert!(fallback_owner.path.is_some());
+        assert_eq!(fallback_owner.path.is_some(), !cfg!(target_os = "android"));
         assert!(fallback_owner.name.is_some());
 
         server.join().unwrap();

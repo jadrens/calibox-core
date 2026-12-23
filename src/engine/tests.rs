@@ -1692,6 +1692,32 @@ mod qos_tests {
         !Arc::ptr_eq(&dispatcher.tcp_outbound(&decision), &engine.nodes["DIRECT"])
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn owner_lookup_gets_the_address_that_the_client_is_connected_to() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let yaml = format!(
+            "config: {{data-dir: '{}'}}\ninbounds: [{{name: local, type: socks5, listen: '127.0.0.1:1080'}}, {{name: tp, type: tproxy, listen: '127.0.0.1:1081'}}]\ndns: {{enable: false}}\nroute: ['MATCH,DIRECT']\n",
+            dir.path().display()
+        );
+        let cfg = Config::parse(&dir.path().join("test.yaml"), &yaml)?;
+        let dispatcher = Engine::build(&cfg, Arc::new(Native), false, None)?.dispatcher();
+        let original = Some("192.0.2.1:443".parse()?);
+        let peer = |inbound: &str, port, original, network: &str| {
+            let mut flow = flow("192.0.2.1", 443);
+            flow.inbound = inbound.into();
+            flow.ingress.port = port;
+            dispatcher.client_peer(&flow, original, network)
+        };
+        let listener = Some("127.0.0.1:1080".parse()?);
+        assert_eq!(peer("local", Some(1080), original, "tcp"), listener);
+        assert_eq!(peer("local", Some(1080), None, "tcp"), listener);
+        assert_eq!(peer("tp", Some(1081), original, "tcp"), original);
+        assert_eq!(peer("tun", None, original, "tcp"), original);
+        assert_eq!(peer("local", Some(1080), original, "udp"), original);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn only_flows_that_need_it_are_shaped() -> Result<()> {
         let dir = tempfile::tempdir()?;
