@@ -1,24 +1,21 @@
 export type Locale = "zh" | "en";
 
+export const DEFAULT_LOCALE: Locale = "zh";
+
+const LOCALE_PREFIX = /^\/(zh|en)(?=\/|$)/;
+
 export function getLocaleFromPathname(pathname: string): Locale {
-  if (pathname === "/en" || pathname.startsWith("/en/")) return "en";
-  return "zh";
+  return (LOCALE_PREFIX.exec(pathname)?.[1] as Locale | undefined) ?? DEFAULT_LOCALE;
 }
 
 export function stripLocalePrefix(pathname: string): string {
-  if (!pathname || pathname === "/" || pathname === "/en" || pathname === "/en/") return "/";
-  if (pathname.startsWith("/en/")) {
-    return pathname.slice(3) || "/";
-  }
-  return pathname;
+  return pathname.replace(LOCALE_PREFIX, "") || "/";
 }
 
+/** Every page is under `/zh/` or `/en/`. Paths that already have a locale stay as they are. */
 export function withLocalePath(path: string, locale: Locale): string {
   const normalized = path.startsWith("/") ? path : `/${path}`;
-  if (locale === "zh") return normalized;
-  if (normalized === "/en" || normalized.startsWith("/en/")) return normalized;
-  if (normalized === "/") return "/en/";
-  return `/en${normalized}`;
+  return LOCALE_PREFIX.test(normalized) ? normalized : `/${locale}${normalized}`;
 }
 
 export function switchLocalePath(pathname: string, target: Locale): string {

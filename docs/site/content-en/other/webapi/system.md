@@ -83,7 +83,7 @@ curl -X POST -H "Authorization: Bearer $CALIBOX_SECRET" http://127.0.0.1:19090/r
 | `204` | The restart begins shortly after the answer |
 | `400` | The configuration is invalid or the body is not empty. The core keeps running |
 
-All connections and streams close. The process replaces itself and keeps its process ID. On Windows, and when the TUN device comes from the host system, the core only reloads the configuration. Runtime changes that were not [saved](/docs/other/webapi/configs/#get-/configs/overrides) are lost.
+All connections and streams close. The process replaces itself and keeps its process ID. On Windows, and when the TUN device comes from the host system, the core only reloads the configuration. Runtime changes that were not [saved](/docs/other/webapi/configs/#get-configs-overrides) are lost.
 
 ## `POST /network/changed`
 

@@ -15,7 +15,7 @@ calibox-core 是用 Rust 编写的网络代理内核，运行在 Linux 和 Andro
 
 它和 [Xray](https://github.com/XTLS/Xray-core)、[mihomo](https://github.com/MetaCubeX/mihomo)、[sing-box](https://github.com/SagerNet/sing-box) 属于同一类软件，支持常见的代理协议，并在此之外实现了两个自研传输：减少握手往返的 **DirTLS**，以及面向高丢包、UDP 限速线路的 **ADTP**。
 
-[文档](https://jadrens.github.io/calibox-core/) · [面板演示](https://jadrens.github.io/calibox-core/dashboard/) · [在线面板](https://cbox.calico.moe) · [配置参考](https://jadrens.github.io/calibox-core/docs/config/overview/) · [English docs](https://jadrens.github.io/calibox-core/en/)
+[文档](https://jadrens.github.io/calibox-core/) · [面板演示](https://jadrens.github.io/calibox-core/dashboard/) · [在线面板](https://cbox.calico.moe) · [配置参考](https://jadrens.github.io/calibox-core/zh/docs/config/overview/) · [English docs](https://jadrens.github.io/calibox-core/en/)
 
 [![Calibox 控制面板](docs/assets/dashboard.png)](https://jadrens.github.io/calibox-core/dashboard/)
 
@@ -44,15 +44,16 @@ flowchart LR
 
 | | |
 | --- | --- |
-| **接管流量** | HTTP、HTTPS、SOCKS5、Mixed、TPROXY、[TUN](https://jadrens.github.io/calibox-core/docs/config/tun/) |
-| **代理协议**（入站和出站） | [Shadowsocks / SS2022](https://jadrens.github.io/calibox-core/docs/protocols/shadowsocks/)、[Hysteria 2](https://jadrens.github.io/calibox-core/docs/protocols/hysteria2/)、[VLESS](https://jadrens.github.io/calibox-core/docs/protocols/dirtls/)、[WireGuard](https://jadrens.github.io/calibox-core/docs/config/outbounds/wireguard/) |
+| **接管流量** | HTTP、HTTPS、SOCKS5、Mixed、TPROXY、[TUN](https://jadrens.github.io/calibox-core/zh/docs/config/tun/) |
+| **代理协议**（入站和出站） | [Shadowsocks / SS2022](https://jadrens.github.io/calibox-core/zh/docs/protocols/shadowsocks/)、[Hysteria 2](https://jadrens.github.io/calibox-core/zh/docs/protocols/hysteria2/)、[VLESS](https://jadrens.github.io/calibox-core/zh/docs/protocols/dirtls/)、[WireGuard](https://jadrens.github.io/calibox-core/zh/docs/config/outbounds/wireguard/) |
+| **组网**（仅出站） | [Tailscale / Headscale](https://jadrens.github.io/calibox-core/zh/docs/config/outbounds/tailscale/) |
 | **VLESS 传输** | DirTLS、REALITY + Vision（兼容 Xray）、TLS、WebSocket、XHTTP、ADTP |
-| **[路由](https://jadrens.github.io/calibox-core/docs/config/route/)** | 域名、IP、GeoIP / GeoSite、端口、进程、用户等规则，可用 `AND` / `OR` / `NOT` 组合，也可以写 Lua 脚本 |
-| **[DNS](https://jadrens.github.io/calibox-core/docs/config/dns/)** | Fake-IP，上游支持 DoH、DoT、DoQ |
-| **[带宽调度](https://jadrens.github.io/calibox-core/docs/config/qos/)** | 按路由规则分配带宽权重和限速 |
-| **[抓包](https://jadrens.github.io/calibox-core/docs/config/capture/)与[重写](https://jadrens.github.io/calibox-core/docs/config/mitm/)** | 查看 HTTP(S) 报文，改写请求和响应 |
-| **[用户](https://jadrens.github.io/calibox-core/docs/config/users/)与[统计](https://jadrens.github.io/calibox-core/docs/config/stats/)** | 多用户、流量配额，按节点、应用、域名统计 |
-| **[Web API](https://jadrens.github.io/calibox-core/docs/other/webapi/)** | 兼容 Clash 接口，附带控制面板 |
+| **[路由](https://jadrens.github.io/calibox-core/zh/docs/config/route/)** | 域名、IP、GeoIP / GeoSite、端口、进程、用户等规则，可用 `AND` / `OR` / `NOT` 组合，也可以写 Lua 脚本 |
+| **[DNS](https://jadrens.github.io/calibox-core/zh/docs/config/dns/)** | Fake-IP，上游支持 DoH、DoT、DoQ |
+| **[带宽调度](https://jadrens.github.io/calibox-core/zh/docs/config/qos/)** | 按路由规则分配带宽权重和限速 |
+| **[抓包](https://jadrens.github.io/calibox-core/zh/docs/config/capture/)与[重写](https://jadrens.github.io/calibox-core/zh/docs/config/mitm/)** | 查看 HTTP(S) 报文，改写请求和响应 |
+| **[用户](https://jadrens.github.io/calibox-core/zh/docs/config/users/)与[统计](https://jadrens.github.io/calibox-core/zh/docs/config/stats/)** | 多用户、流量配额，按节点、应用、域名统计 |
+| **[Web API](https://jadrens.github.io/calibox-core/zh/docs/other/webapi/)** | 兼容 Clash 接口，附带控制面板 |
 
 ## 快速开始
 
@@ -66,7 +67,7 @@ cd calibox-core
 cargo build --release --locked
 ```
 
-产物是 `target/release/calibox-core`。静态 musl 和 Android 的构建方法见[架构与构建](https://jadrens.github.io/calibox-core/docs/other/architecture/)。
+产物是 `target/release/calibox-core`。静态 musl 和 Android 的构建方法见[架构与构建](https://jadrens.github.io/calibox-core/zh/docs/other/architecture/)。
 
 ### 2. 写配置
 
@@ -180,7 +181,7 @@ route:
 
 </details>
 
-包含全部配置项的示例见 [`linux.yaml`](https://jadrens.github.io/calibox-core/examples/linux.yaml)。命令行选项、热重载信号见[命令行](https://jadrens.github.io/calibox-core/docs/other/cli/)，作为系统服务运行见[架构与构建](https://jadrens.github.io/calibox-core/docs/other/architecture/)。
+包含全部配置项的示例见 [`linux.yaml`](https://jadrens.github.io/calibox-core/examples/linux.yaml)。命令行选项、热重载信号见[命令行](https://jadrens.github.io/calibox-core/zh/docs/other/cli/)，作为系统服务运行见[架构与构建](https://jadrens.github.io/calibox-core/zh/docs/other/architecture/)。
 
 ### 4. 控制面板
 
@@ -212,7 +213,7 @@ cd dashboard && bun install --frozen-lockfile && bun run build
 | 下载吞吐（4 连接） | 22.7 Gbps | 20.5 Gbps | 23.4 Gbps |
 | 上传吞吐（4 连接） | **23.9 Gbps** | 18.6 Gbps | 9.8 Gbps |
 
-新建连接少一次往返，CPU 占用更低；下载吞吐三者接近，差异在波动范围内。测试环境、波动范围和复现方法见[性能基准](https://jadrens.github.io/calibox-core/docs/other/benchmarks/#dirtls)，协议细节见 [VLESS / DirTLS](https://jadrens.github.io/calibox-core/docs/protocols/dirtls/)。
+新建连接少一次往返，CPU 占用更低；下载吞吐三者接近，差异在波动范围内。测试环境、波动范围和复现方法见[性能基准](https://jadrens.github.io/calibox-core/zh/docs/other/benchmarks/#dirtls)，协议细节见 [VLESS / DirTLS](https://jadrens.github.io/calibox-core/zh/docs/protocols/dirtls/)。
 
 ## ADTP
 
@@ -222,7 +223,7 @@ ADTP 是自研的多路复用传输协议，用于丢包高，或运营商对 UD
 - **三种承载方式**：普通 UDP（`adtp-udp`，无需特权）；伪装成 TCP 的 `adtp-ftcp-tun`（需要 `CAP_NET_ADMIN`）和基于 eBPF 的 `adtp-ftcp-mimic`（另需 `CAP_BPF`）
 - **默认不加密**：用来承载 VLESS、SS2022 等协议，避免重复加密。VLESS 本身不加密，经过不可信网络时应设置 ADTP 的 `cipher` 和 `psks`，或改用 SS2022
 
-协议细节见 [ADTP](https://jadrens.github.io/calibox-core/docs/protocols/adtp/)，测试数据见[性能基准](https://jadrens.github.io/calibox-core/docs/other/benchmarks/)。
+协议细节见 [ADTP](https://jadrens.github.io/calibox-core/zh/docs/protocols/adtp/)，测试数据见[性能基准](https://jadrens.github.io/calibox-core/zh/docs/other/benchmarks/)。
 
 ## Android
 

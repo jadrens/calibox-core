@@ -67,7 +67,7 @@ Returns all dynamic rules, sorted by `priority` and then `id`.
 | `created_at`, `updated_at` | Unix seconds |
 | `inactive` | Enabled rules that cannot be used now, with the reason. They become active once the cause is gone |
 
-The other fields are explained under [`POST /route/rules`](#post-/route/rules).
+The other fields are explained under [`POST /route/rules`](#post-route-rules).
 
 ## `POST /route/rules`
 

@@ -88,7 +88,7 @@ curl -G -H "Authorization: Bearer $CALIBOX_SECRET" \
 | `url` | string | 必填 | `http://` 或 `https://`，不能包含用户名和密码 |
 | `timeout` | integer | `5000` | 毫秒，`1` 到 `60000` |
 | `expected` | string | 任意状态码 | 接受的状态码：`204`、`200-299`，或用 `/`、`,` 分隔的多个值 |
-| `unified` | boolean | [配置](/docs/other/webapi/configs/#patch-/configs)中的 `unified-delay` | `true` 只计一次 HTTP 往返，`false` 还包含连接和 TLS 的时间 |
+| `unified` | boolean | [配置](/docs/other/webapi/configs/#patch-configs)中的 `unified-delay` | `true` 只计一次 HTTP 往返，`false` 还包含连接和 TLS 的时间 |
 
 ```json
 { "delay": 36 }
@@ -126,7 +126,7 @@ curl -G -H "Authorization: Bearer $CALIBOX_SECRET" \
 
 ## `GET /group/{name}/delay`
 
-同时测试策略组的所有成员．参数与 [`GET /proxies/{name}/delay`](#get-/proxies/{name}/delay) 相同．
+同时测试策略组的所有成员．参数与 [`GET /proxies/{name}/delay`](#get-proxies-name-delay) 相同．
 
 ```json
 { "DIRECT": 21, "edge": 36, "edge-2": 0 }

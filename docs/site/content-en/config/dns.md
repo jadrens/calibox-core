@@ -299,9 +299,32 @@ Static mappings from names to IPs. Default value is `{}`. The IPs must not fall 
 | `tls://host[:port]` | `853` | DoT (ALPN `dot`) |
 | `https://host[:port][/path]` / `http://...` | `443` / `80` | DoH (`POST`, default `/dns-query`) |
 | `quic://host[:port]` | `853` | DoQ (ALPN `doq`) |
+| `ts://outbound` | — | DNS of a [Tailscale outbound](/docs/config/outbounds/tailscale/), only in `ns`. See [below](#ts) |
 | `system` | — | OS resolver, IN A/AAAA only |
 
 TLS upstreams accept the parameters `?sni=<host>&ca=<path>&skip-cert-verify=true`. [`ns-concurrency-policy`](#ns-concurrency-policy) decides how several upstreams are queried. `SERVFAIL`, `REFUSED`, `FORMERR` and `NOTIMP` count as failures. Outbound DNS sockets carry `routing-mark` automatically.
+
+### `ts://`
+
+Resolves the names of a tailnet: MagicDNS names, its DNS records and the domains with servers of their own (split DNS). Write the name of the [Tailscale outbound](/docs/config/outbounds/tailscale/) after `ts://`.
+
+```yaml
+dns:
+  mode: redir-host
+  ns: ['ts://tailnet', 'https://1.1.1.1/dns-query']
+
+route:
+  - DOMAIN-SUFFIX,ts.net,tailnet
+  - DST-IP-CIDR,100.64.0.0/10,tailnet
+  - MATCH,DIRECT
+```
+
+- It is asked before the other servers, whatever the order and [`ns-concurrency-policy`](#ns-concurrency-policy) are. The other servers only get names that do not belong to the tailnet.
+- If a name belongs to the tailnet but the lookup fails, the other servers are not asked, so they never see it.
+- If `ns` has only `ts://`, other names are resolved with the `dns` option of the outbound or the global nameservers of the tailnet. Without either, they fail.
+- It is not possible in `base-ns`, `proxy-ns` and `update-ns`, because the outbound needs these to connect. If `proxy-ns` or `update-ns` is empty, it uses the other servers of `ns`, or `system` if there are none.
+- Until the outbound has logged in, only names under `ts.net`, and domains that `route` or `dns-route` sends to it, wait for it. Other names go to the other servers.
+- It is not needed with `fake-ip`, except for `fake-ip-filter`, `DIRECT` and IP rules.
 
 ## `enable-dns-hijack` Matrix
 
