@@ -244,7 +244,7 @@ const DOC_OVERRIDES_ZH: Record<string, OverrideEntry> = {
     category: "other",
     order: 3,
     title: "WebAPI",
-    description: "REST 与 WebSocket 接口列表．",
+    description: "控制接口的各类端点、调用示例和数据文件．",
     tag: "API",
   },
   "other/architecture": {
@@ -415,7 +415,7 @@ const DOC_OVERRIDES_EN: Record<string, OverrideEntry> = {
     category: "other",
     order: 3,
     title: "WebAPI",
-    description: "List of REST and WebSocket endpoints.",
+    description: "Endpoints of the control API, first requests and data files.",
     tag: "API",
   },
   "other/architecture": {
