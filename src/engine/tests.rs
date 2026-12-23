@@ -465,6 +465,7 @@ mod icmp_e2e_tests {
             &self,
             _: SocketAddr,
             _: Option<SocketAddr>,
+            _: Option<u16>,
             _: &str,
             _: bool,
         ) -> Option<calibox_linux::SocketOwner> {

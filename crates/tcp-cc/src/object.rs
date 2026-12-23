@@ -4,7 +4,6 @@ use crate::btf::Types;
 use anyhow::{Context, Result, bail};
 use object::{Object as _, ObjectSection as _, ObjectSymbol as _, RelocationTarget};
 use std::collections::HashMap;
-use std::io::Read as _;
 
 macro_rules! embedded {
     ($name:literal) => {
@@ -30,11 +29,7 @@ pub struct Embedded {
 
 impl Embedded {
     pub fn unpack(&self) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        flate2::read::GzDecoder::new(self.data)
-            .read_to_end(&mut out)
-            .with_context(|| format!("unpacking {}.bpf.o", self.name))?;
-        Ok(out)
+        calibox_bpf::unpack(self.data).with_context(|| format!("unpacking {}.bpf.o", self.name))
     }
 }
 
