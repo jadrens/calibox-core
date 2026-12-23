@@ -564,6 +564,38 @@ impl UpstreamPool {
         })
     }
 
+    /// Servers that are only asked through an outbound, which looks up their hostnames itself.
+    pub(crate) fn for_tunnel(servers: &[String], fallback: Duration) -> Result<Self> {
+        let mut parsed = Vec::with_capacity(servers.len());
+        for (i, raw) in servers.iter().enumerate() {
+            let server = parse_upstream(raw, false).with_context(|| format!("dns[{i}] {raw:?}"))?;
+            ensure!(
+                !matches!(server.transport, Transport::System),
+                "dns[{i}]: the system resolver cannot be reached through a tunnel"
+            );
+            parsed.push(server);
+        }
+        Ok(Self {
+            servers: Arc::new(parsed),
+            bootstrap: Arc::default(),
+            bootstrap_cache: Arc::default(),
+            system_cache: Arc::default(),
+            bind: Default::default(),
+            policy: QueryPolicy {
+                fallback: Some(fallback),
+                ..Default::default()
+            },
+        })
+    }
+
+    /// The servers that are given by address.
+    pub(crate) fn server_ips(&self) -> impl Iterator<Item = IpAddr> {
+        self.servers.iter().filter_map(|server| match server.host_port() {
+            Some((HostTarget::Ip(ip), _)) => Some(*ip),
+            _ => None,
+        })
+    }
+
     pub(crate) fn is_configured(&self) -> bool {
         !self.servers.is_empty()
     }
@@ -1101,7 +1133,8 @@ where
         .with_context(|| format!("DNS upstream {} timed out", upstream.label))?
 }
 
-pub(crate) fn resolve_ca_in_spec(raw: &str, base: &Path) -> String {
+/// Makes the `ca` path of a server relative to the configuration file.
+pub fn resolve_ca_in_spec(raw: &str, base: &Path) -> String {
     let trimmed = raw.trim();
     if !trimmed.contains("://") {
         return raw.to_owned();

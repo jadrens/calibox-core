@@ -30,3 +30,4 @@ outbounds:
 | `ss` / `ss2022` | [Shadowsocks](/docs/config/outbounds/shadowsocks/) |
 | `hy2` | [Hysteria 2](/docs/config/outbounds/hysteria2/) |
 | `vless` | [VLESS](/docs/config/outbounds/vless/) |
+| `wireguard` | [WireGuard](/docs/config/outbounds/wireguard/) |

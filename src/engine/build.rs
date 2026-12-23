@@ -239,6 +239,7 @@ impl Engine {
                         "http" | "https" => "Http",
                         "socks5" => "Socks5",
                         "hy2" => "Hysteria2",
+                        "wireguard" => "WireGuard",
                         "vless" => "VLESS",
                         k => k,
                     };
