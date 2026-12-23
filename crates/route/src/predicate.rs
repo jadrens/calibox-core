@@ -212,6 +212,51 @@ impl Predicate {
     }
 }
 
+impl Predicate {
+    /// The result for every connection to the domain of `flow`, or `None` if it also depends on
+    /// something else, such as the address, the port or the process.
+    pub(crate) fn known(&self, flow: &Flow<'_>) -> Option<bool> {
+        match self {
+            Self::Match
+            | Self::Domain(_)
+            | Self::Suffix(_)
+            | Self::Keyword(_)
+            | Self::DomainRegex(_)
+            | Self::GeoSite(..) => Some(self.eval(flow, false) == MatchOutcome::Matched),
+            Self::Cidr { .. }
+            | Self::GeoIp { .. }
+            | Self::Port { .. }
+            | Self::Inbound(_)
+            | Self::InboundUser(_)
+            | Self::InboundUserId(_)
+            | Self::Uid(_)
+            | Self::Network(_)
+            | Self::Process { .. } => None,
+            Self::All(rules) => decide(rules.iter().map(|rule| rule.known(flow)), false),
+            Self::Any(rules) => decide(rules.iter().map(|rule| rule.known(flow)), true),
+            Self::Not(rule) => rule.known(flow).map(|matched| !matched),
+            Self::NoResolve(rule) => rule.known(flow),
+            Self::Set { set, .. } => set.known(flow),
+        }
+    }
+}
+
+/// One `decisive` result settles a combination, even if others are unknown.
+pub(crate) fn decide(
+    results: impl Iterator<Item = Option<bool>>,
+    decisive: bool,
+) -> Option<bool> {
+    let mut outcome = Some(!decisive);
+    for result in results {
+        match result {
+            Some(result) if result == decisive => return Some(decisive),
+            Some(_) => {}
+            None => outcome = None,
+        }
+    }
+    outcome
+}
+
 impl Flow<'_> {
     pub(crate) fn can_resolve(&self) -> bool {
         self.ip.is_none() && !self.resolved && self.domain.is_some()

@@ -1,5 +1,6 @@
 ---
 title: Shadowsocks outbound
+sidebar_label: Shadowsocks
 sidebar_position: 15.06
 description: Shadowsocks and SS2022 client.
 tag: outbounds

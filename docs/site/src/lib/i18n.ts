@@ -86,11 +86,9 @@ export interface UiStrings {
     mobileTitle: string;
     mobileCloseAria: string;
     overview: string;
-    inboundsGroup: string;
-    outboundsGroup: string;
-    inboundsHint: string;
-    outboundsHint: string;
     configSection: string;
+    expandAria: (section: string) => string;
+    collapseAria: (section: string) => string;
   };
   toc: {
     title: string;
@@ -168,11 +166,9 @@ export const UI_STRINGS: Record<Locale, UiStrings> = {
       mobileTitle: "文档目录",
       mobileCloseAria: "关闭文档导航",
       overview: "配置概览",
-      inboundsGroup: "inbounds",
-      outboundsGroup: "outbounds",
-      inboundsHint: "入站",
-      outboundsHint: "出站",
       configSection: "配置项",
+      expandAria: (section) => `展开 ${section}`,
+      collapseAria: (section) => `收起 ${section}`,
     },
     toc: {
       title: "本页目录",
@@ -248,11 +244,9 @@ export const UI_STRINGS: Record<Locale, UiStrings> = {
       mobileTitle: "Contents",
       mobileCloseAria: "Close navigation",
       overview: "Overview",
-      inboundsGroup: "inbounds",
-      outboundsGroup: "outbounds",
-      inboundsHint: "",
-      outboundsHint: "",
       configSection: "Configuration",
+      expandAria: (section) => `Expand ${section}`,
+      collapseAria: (section) => `Collapse ${section}`,
     },
     toc: {
       title: "On this page",

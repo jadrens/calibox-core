@@ -13,7 +13,7 @@ pub mod store;
 #[cfg(test)]
 mod tests;
 
-pub use dns::dns_matcher;
+pub use dns::{dns_matcher, dns_router};
 pub use geo::{GeoFileKind, validate_geo_file};
 pub use store::{
     BOTTOM_SLOT, CreateRouteRule, DEFAULT_SLOT, DynamicRouteRule, InactiveRouteRule,

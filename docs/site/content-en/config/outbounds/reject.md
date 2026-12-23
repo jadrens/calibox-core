@@ -1,5 +1,6 @@
 ---
 title: Reject outbound
+sidebar_label: Reject
 sidebar_position: 15.02
 description: Drops matching connections.
 tag: outbounds

@@ -1,6 +1,6 @@
 use super::{Dispatcher, PreSniff};
 use crate::accounting::Account;
-use crate::stats::Decision;
+use crate::stats::{Decision, Relookup};
 use anyhow::{Context as _, Result, ensure};
 use calibox_config::Mode;
 use calibox_dns::Resolver;
@@ -47,6 +47,7 @@ impl Dispatcher {
                 restored_host: host,
                 is_fake_ip: false,
                 unmapped_fake_ip: false,
+                mapped_domain: original.and_then(|addr| self.dns.mapped_domain(addr.ip())),
             });
         };
         let Some(addr) = original else {
@@ -55,6 +56,7 @@ impl Dispatcher {
                 restored_host: host,
                 is_fake_ip: false,
                 unmapped_fake_ip: false,
+                mapped_domain: None,
             });
         };
         if !pool.contains(addr.ip()) {
@@ -63,6 +65,7 @@ impl Dispatcher {
                 restored_host: host,
                 is_fake_ip: false,
                 unmapped_fake_ip: false,
+                mapped_domain: self.dns.mapped_domain(addr.ip()),
             });
         }
         match pool.restore(&host) {
@@ -73,6 +76,7 @@ impl Dispatcher {
                     restored_host: restored,
                     is_fake_ip,
                     unmapped_fake_ip: false,
+                    mapped_domain: None,
                 })
             }
             Err(e) => {
@@ -82,6 +86,7 @@ impl Dispatcher {
                     restored_host: host,
                     is_fake_ip: true,
                     unmapped_fake_ip: true,
+                    mapped_domain: None,
                 })
             }
         }
@@ -129,6 +134,7 @@ impl Dispatcher {
         }
         let route_host = sniff_host
             .clone()
+            .or_else(|| pre.mapped_domain.clone())
             .unwrap_or_else(|| pre.restored_host.clone());
         let dial_host = if override_dest || pre.unmapped_fake_ip {
             route_host.clone()
@@ -193,6 +199,23 @@ impl Dispatcher {
         flow.host = dial_host;
         let chains = self.groups.chains(&target)?;
         let name = &chains[0];
+        // The domain that was used for routing: another one can share the address, and
+        // can have been looked up since.
+        let relookup = pre
+            .mapped_domain
+            .as_ref()
+            .filter(|domain| {
+                !override_dest
+                    && sniff_host.as_deref().is_none_or(|sniffed| sniffed.eq_ignore_ascii_case(domain))
+                    && self.dns.relooks_up(domain)
+            })
+            .map(|domain| Relookup {
+                ip: flow.host.clone(),
+                domain: domain.clone(),
+            });
+        if let Some(relookup) = &relookup {
+            flow.host = relookup.host(self.direct_nodes.contains(name)).to_owned();
+        }
         if let (Some(proto), Some(sniffed_domain)) = (sniff_proto, sniff_host.as_deref()) {
             tracing::debug!(
                 inbound=%flow.inbound,
@@ -218,8 +241,10 @@ impl Dispatcher {
             process,
             path,
             uid,
-            sniff_host,
+            // Also shown for connections to an address.
+            sniff_host: sniff_host.or(pre.mapped_domain),
             user_name,
+            relookup,
         })
     }
 
@@ -306,12 +331,18 @@ impl Dispatcher {
         &self,
         leaf: &str,
         flow: &Flow,
+        relookup: Option<&Relookup>,
         original_v4: Option<bool>,
         preserve_dest: bool,
         has_account: bool,
         mappings: Option<&crate::fullcone::PacketHandler>,
     ) -> Result<calibox_transport::udp::Association> {
         ensure!(!self.reject_nodes.contains(leaf), "route rejected");
+        let mut flow = flow.clone();
+        if let Some(relookup) = relookup {
+            flow.host = relookup.host(self.direct_nodes.contains(leaf)).to_owned();
+        }
+        let flow = &flow;
         if let Some(mappings) = mappings
             && self.direct_nodes.contains(leaf)
             && (!has_account || mappings.endpoint.is_some())
@@ -378,7 +409,10 @@ impl Dispatcher {
         let is_fake_ip = pre.is_fake_ip;
         let decision = self.dispatch(&mut flow, pre, "udp", sniffed).await?;
         let qos = self.flow_qos(&decision);
-        let preserve_dest = is_fake_ip || flow.host.parse::<std::net::IpAddr>().is_err();
+        let relookup = decision.relookup.clone();
+        // Only matters for DIRECT, which gets the address if there is a choice.
+        let preserve_dest = is_fake_ip
+            || (relookup.is_none() && flow.host.parse::<std::net::IpAddr>().is_err());
         let close = self.stats.retired.child_token();
         let mut reg = self.switches.register_udp(
             &decision.chains,
@@ -390,6 +424,7 @@ impl Dispatcher {
             .run_until_cancelled(self.open_raw_udp_outbound(
                 &decision.chains[0],
                 &flow,
+                relookup.as_ref(),
                 original_v4,
                 preserve_dest,
                 has_account,
@@ -412,6 +447,7 @@ impl Dispatcher {
                         let ctx = Arc::new(crate::switch::UdpReconnectCtx {
                             dispatcher: self.clone(),
                             flow: flow.clone(),
+                            relookup: relookup.clone(),
                             original_v4,
                             preserve_dest,
                             has_account,

@@ -6,9 +6,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{debug::AnswerCache, filter::RuleFilter};
+use super::{
+    debug::AnswerCache,
+    dial::{Dial, Peer, PoolKey, QueryNode},
+    filter::RuleFilter,
+};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use bytes::Bytes;
+use calibox_transport::Stream;
 use hickory_proto::{
     op::{Message, MessageType, OpCode, Query, ResponseCode},
     rr::{
@@ -28,7 +33,6 @@ use rustls::{
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{TcpStream, UdpSocket},
     task::JoinSet,
     time::timeout,
 };
@@ -48,7 +52,7 @@ struct PooledStream<S> {
 }
 
 struct StreamPool<S> {
-    idle: Mutex<HashMap<SocketAddr, Vec<PooledStream<S>>>>,
+    idle: Mutex<HashMap<PoolKey, Vec<PooledStream<S>>>>,
 }
 
 impl<S> Default for StreamPool<S> {
@@ -60,23 +64,23 @@ impl<S> Default for StreamPool<S> {
 }
 
 impl<S> StreamPool<S> {
-    fn take(&self, addr: SocketAddr) -> Option<S> {
+    fn take(&self, key: &PoolKey) -> Option<S> {
         let now = Instant::now();
         let mut map = self.idle.lock();
-        let list = map.get_mut(&addr)?;
+        let list = map.get_mut(key)?;
         while let Some(entry) = list.pop() {
             if now.saturating_duration_since(entry.last_used) < POOL_IDLE_TTL {
                 return Some(entry.stream);
             }
         }
-        map.remove(&addr);
+        map.remove(key);
         None
     }
 
-    fn put(&self, addr: SocketAddr, stream: S) {
+    fn put(&self, key: PoolKey, stream: S) {
         let now = Instant::now();
         let mut map = self.idle.lock();
-        let list = map.entry(addr).or_default();
+        let list = map.entry(key).or_default();
         list.retain(|e| now.saturating_duration_since(e.last_used) < POOL_IDLE_TTL);
         if list.len() < MAX_IDLE_CONNS_PER_ADDR {
             list.push(PooledStream {
@@ -99,14 +103,14 @@ struct PooledDohConn {
 
 #[derive(Default)]
 struct DohPool {
-    idle: Mutex<HashMap<SocketAddr, Vec<PooledDohConn>>>,
+    idle: Mutex<HashMap<PoolKey, Vec<PooledDohConn>>>,
 }
 
 impl DohPool {
-    fn take(&self, addr: SocketAddr) -> Option<PooledDohConn> {
+    fn take(&self, key: &PoolKey) -> Option<PooledDohConn> {
         let now = Instant::now();
         let mut map = self.idle.lock();
-        let list = map.get_mut(&addr)?;
+        let list = map.get_mut(key)?;
         while let Some(entry) = list.pop() {
             if now.saturating_duration_since(entry.last_used) < POOL_IDLE_TTL
                 && !entry.sender.is_closed()
@@ -114,18 +118,18 @@ impl DohPool {
                 return Some(entry);
             }
         }
-        map.remove(&addr);
+        map.remove(key);
         None
     }
 
-    fn put(&self, addr: SocketAddr, mut conn: PooledDohConn) {
+    fn put(&self, key: PoolKey, mut conn: PooledDohConn) {
         if conn.sender.is_closed() {
             return;
         }
         let now = Instant::now();
         conn.last_used = now;
         let mut map = self.idle.lock();
-        let list = map.entry(addr).or_default();
+        let list = map.entry(key).or_default();
         list.retain(|e| {
             now.saturating_duration_since(e.last_used) < POOL_IDLE_TTL && !e.sender.is_closed()
         });
@@ -146,8 +150,8 @@ struct DoqPoolState {
     generation: u64,
     next_flight: u64,
     endpoints: (Option<quinn::Endpoint>, Option<quinn::Endpoint>),
-    conns: HashMap<SocketAddr, quinn::Connection>,
-    in_flight: HashMap<SocketAddr, (u64, tokio::sync::watch::Receiver<DoqFlightResult>)>,
+    conns: HashMap<PoolKey, quinn::Connection>,
+    in_flight: HashMap<PoolKey, (u64, tokio::sync::watch::Receiver<DoqFlightResult>)>,
 }
 
 #[derive(Default)]
@@ -157,7 +161,7 @@ struct DoqPool {
 
 struct DoqInFlightGuard<'a> {
     pool: &'a DoqPool,
-    addr: SocketAddr,
+    key: PoolKey,
     flight_id: u64,
 }
 
@@ -166,10 +170,10 @@ impl Drop for DoqInFlightGuard<'_> {
         let mut state = self.state_lock();
         if state
             .in_flight
-            .get(&self.addr)
+            .get(&self.key)
             .is_some_and(|(id, _)| *id == self.flight_id)
         {
-            state.in_flight.remove(&self.addr);
+            state.in_flight.remove(&self.key);
         }
     }
 }
@@ -209,34 +213,42 @@ impl DoqPool {
 
     async fn get_or_connect(
         &self,
-        addr: SocketAddr,
+        peer: &Peer,
         sni: &str,
         quic_config: &quinn::ClientConfig,
-        bind: &calibox_transport::net::BindOptions,
+        dial: &Dial,
     ) -> Result<(quinn::Connection, bool)> {
+        let key = dial.key(peer);
         let (endpoint, generation, flight_id, tx) = loop {
             let wait_rx = {
                 let mut state = self.state.lock();
-                if let Some(conn) = state.conns.get(&addr) {
+                if let Some(conn) = state.conns.get(&key) {
                     if conn.close_reason().is_none() {
                         return Ok((conn.clone(), true));
                     }
-                    state.conns.remove(&addr);
+                    state.conns.remove(&key);
                 }
-                if let Some((_, rx)) = state.in_flight.get(&addr) {
+                if let Some((_, rx)) = state.in_flight.get(&key) {
                     Some(rx.clone())
                 } else {
-                    let endpoint = Self::endpoint_for_locked(
-                        &mut state.endpoints,
-                        addr.is_ipv6(),
-                        quic_config,
-                        bind,
-                    )?;
+                    // Direct connections share a socket per address family.
+                    let endpoint = match (&dial.node, peer) {
+                        (None, Peer::Ip(addr)) => Some((
+                            Self::endpoint_for_locked(
+                                &mut state.endpoints,
+                                addr.is_ipv6(),
+                                quic_config,
+                                &dial.bind,
+                            )?,
+                            *addr,
+                        )),
+                        _ => None,
+                    };
                     let flight_id = state.next_flight;
                     state.next_flight = state.next_flight.wrapping_add(1);
                     let generation = state.generation;
                     let (tx, rx) = tokio::sync::watch::channel(None);
-                    state.in_flight.insert(addr, (flight_id, rx));
+                    state.in_flight.insert(key.clone(), (flight_id, rx));
                     break (endpoint, generation, flight_id, tx);
                 }
             };
@@ -258,29 +270,33 @@ impl DoqPool {
 
         let _guard = DoqInFlightGuard {
             pool: self,
-            addr,
+            key: key.clone(),
             flight_id,
         };
-        let connecting = match endpoint.connect(addr, sni) {
-            Ok(connecting) => connecting,
-            Err(err) => {
-                let _ = tx.send(Some(Err(err.to_string())));
-                return Err(err.into());
-            }
+        let connect = async {
+            let (endpoint, addr) = match endpoint {
+                Some(endpoint) => endpoint,
+                None => dial.quic_endpoint(peer).await?,
+            };
+            Ok::<_, anyhow::Error>(
+                endpoint
+                    .connect_with(quic_config.clone(), addr, sni)?
+                    .await?,
+            )
         };
-        match connecting.await {
+        match connect.await {
             Ok(conn) => {
                 {
                     let mut state = self.state.lock();
                     if state
                         .in_flight
-                        .get(&addr)
+                        .get(&key)
                         .is_some_and(|(id, _)| *id == flight_id)
                     {
-                        state.in_flight.remove(&addr);
+                        state.in_flight.remove(&key);
                     }
                     if state.generation == generation {
-                        state.conns.insert(addr, conn.clone());
+                        state.conns.insert(key, conn.clone());
                     } else {
                         conn.close(quinn::VarInt::from_u32(0), b"");
                     }
@@ -290,19 +306,19 @@ impl DoqPool {
             }
             Err(err) => {
                 let _ = tx.send(Some(Err(err.to_string())));
-                Err(err.into())
+                Err(err)
             }
         }
     }
 
-    fn evict_if_same(&self, addr: SocketAddr, stable_id: usize) {
+    fn evict_if_same(&self, key: &PoolKey, stable_id: usize) {
         let mut state = self.state.lock();
         if state
             .conns
-            .get(&addr)
+            .get(key)
             .is_some_and(|c| c.stable_id() == stable_id)
         {
-            state.conns.remove(&addr);
+            state.conns.remove(key);
         }
     }
 
@@ -338,14 +354,14 @@ enum Transport {
     Tcp {
         host: HostTarget,
         port: u16,
-        pool: Arc<StreamPool<TcpStream>>,
+        pool: Arc<StreamPool<Stream>>,
     },
     Dot {
         host: HostTarget,
         port: u16,
         sni: String,
         tls: Arc<ClientConfig>,
-        pool: Arc<StreamPool<TlsStream<TcpStream>>>,
+        pool: Arc<StreamPool<TlsStream<Stream>>>,
     },
     Doh {
         host: HostTarget,
@@ -384,42 +400,95 @@ struct Upstream {
 
 /// `dns-filter`. An answer is invalid if a rule matches any of its addresses.
 #[derive(Clone, Default)]
-pub(crate) struct AnswerFilter(pub(crate) RuleFilter);
+pub(crate) struct AnswerFilter {
+    pub(crate) rules: RuleFilter,
+    /// What clients get if a rule leaves no valid answer, for each rule.
+    codes: Arc<Vec<ResponseCode>>,
+}
+
+/// The error for an answer that `dns-filter` rejects.
+#[derive(Debug)]
+pub(crate) struct Rejected {
+    /// The first matching rule of the list.
+    rule: usize,
+    pub(crate) code: ResponseCode,
+}
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the answer is rejected by rule {} of dns-filter", self.rule + 1)
+    }
+}
+
+impl std::error::Error for Rejected {}
+
+/// Splits the response code off the end of a `dns-filter` rule. The default is `NXDOMAIN`.
+fn split_code(rule: String) -> (String, ResponseCode) {
+    if let Some((condition, code)) = rule.rsplit_once(',')
+        // In `DOMAIN-KEYWORD,refused`, the last field is the keyword.
+        && condition.contains(',')
+        && let Some(code) = match code.trim().to_ascii_uppercase().as_str() {
+            "NXDOMAIN" => Some(ResponseCode::NXDomain),
+            "REFUSED" => Some(ResponseCode::Refused),
+            "NOTIMP" => Some(ResponseCode::NotImp),
+            "SERVFAIL" => Some(ResponseCode::ServFail),
+            "FORMERR" => Some(ResponseCode::FormErr),
+            _ => None,
+        }
+    {
+        return (condition.to_owned(), code);
+    }
+    (rule, ResponseCode::NXDomain)
+}
 
 impl AnswerFilter {
-    pub(crate) fn hits(&self, host: &str, ip: IpAddr) -> bool {
-        self.0.matches(host, Some(ip.to_canonical()))
+    pub(crate) fn new(rules: Vec<String>) -> Self {
+        let (rules, codes) = rules.into_iter().map(split_code).unzip();
+        Self {
+            rules: RuleFilter::new(rules),
+            codes: Arc::new(codes),
+        }
     }
 
-    fn check(&self, request: &Message, answer: &Message) -> Result<()> {
-        if self.0.is_empty() {
+    /// Fails with [`Rejected`] if a rule matches any of the addresses.
+    pub(crate) fn check(&self, host: &str, ips: impl IntoIterator<Item = IpAddr>) -> Result<()> {
+        if self.rules.is_empty() {
             return Ok(());
         }
+        let rule = ips
+            .into_iter()
+            .filter_map(|ip| self.rules.first_match(host, Some(ip.to_canonical())))
+            .min();
+        match rule {
+            Some(rule) => Err(Rejected { rule, code: self.codes[rule] }.into()),
+            None => Ok(()),
+        }
+    }
+
+    /// The code of the first rule that rejects every address of the name.
+    pub(crate) fn blocks(&self, host: &str) -> Option<ResponseCode> {
+        let rule = self.rules.first_match(host, None)?;
+        Some(self.codes[rule])
+    }
+
+    fn check_message(&self, request: &Message, answer: &Message) -> Result<()> {
         let Some(query) = request.queries().first() else {
             return Ok(());
         };
-        let host = query.name().to_ascii();
-        for record in answer.answers() {
-            let ip = match record.data() {
-                Some(RData::A(A(ip))) => IpAddr::V4(*ip),
-                Some(RData::AAAA(AAAA(ip))) => IpAddr::V6(*ip),
-                _ => continue,
-            };
-            ensure!(!self.hits(&host, ip), "answer {ip} is rejected by dns-filter");
-        }
-        Ok(())
+        let ips = answer.answers().iter().filter_map(|record| match record.data() {
+            Some(RData::A(A(ip))) => Some(IpAddr::V4(*ip)),
+            Some(RData::AAAA(AAAA(ip))) => Some(IpAddr::V6(*ip)),
+            _ => None,
+        });
+        self.check(&query.name().to_ascii(), ips)
     }
 
     /// The same check for an OS lookup, which returns the A and AAAA answers together.
     pub(crate) fn retain_valid(&self, host: &str, ips: &mut Vec<IpAddr>) -> Result<()> {
-        let bad_v4 = ips.iter().any(|ip| ip.is_ipv4() && self.hits(host, *ip));
-        let bad_v6 = ips.iter().any(|ip| ip.is_ipv6() && self.hits(host, *ip));
-        ips.retain(|ip| !(if ip.is_ipv4() { bad_v4 } else { bad_v6 }));
-        ensure!(
-            !ips.is_empty() || !(bad_v4 || bad_v6),
-            "the system DNS answer is rejected by dns-filter"
-        );
-        Ok(())
+        let v4 = self.check(host, ips.iter().copied().filter(IpAddr::is_ipv4));
+        let v6 = self.check(host, ips.iter().copied().filter(IpAddr::is_ipv6));
+        ips.retain(|ip| if ip.is_ipv4() { v4.is_ok() } else { v6.is_ok() });
+        if ips.is_empty() { v4.and(v6) } else { Ok(()) }
     }
 }
 
@@ -499,6 +568,12 @@ impl UpstreamPool {
         !self.servers.is_empty()
     }
 
+    /// Enough for every server to be asked, with some time to look up their hostnames.
+    pub(crate) fn total_timeout(&self) -> Duration {
+        let before_last = self.servers.len().saturating_sub(1) as u32;
+        self.policy.fallback.unwrap_or_default() * before_last + 2 * UPSTREAM_TIMEOUT
+    }
+
     pub(crate) fn uses_system(&self) -> bool {
         self.servers
             .iter()
@@ -521,6 +596,7 @@ impl UpstreamPool {
         request: &Message,
         ipv6: bool,
         usable: F,
+        node: Option<&QueryNode>,
     ) -> Result<Message>
     where
         F: Fn(IpAddr) -> bool + Send + Sync + Clone + 'static,
@@ -529,7 +605,7 @@ impl UpstreamPool {
             !self.servers.is_empty(),
             "no upstream nameserver configured"
         );
-        self.exchange_group(&self.servers, request, ipv6, usable)
+        self.exchange_group(&self.servers, request, ipv6, usable, node)
             .await
     }
 
@@ -538,6 +614,7 @@ impl UpstreamPool {
         host: &str,
         ipv6: bool,
         usable: F,
+        node: Option<&QueryNode>,
     ) -> Result<(Vec<IpAddr>, Duration)>
     where
         F: Fn(IpAddr) -> bool + Send + Sync + Clone + 'static,
@@ -547,7 +624,7 @@ impl UpstreamPool {
         name.set_fqdn(true);
         let q4 = make_query(name.clone(), RecordType::A);
         if !ipv6 {
-            let r4 = self.exchange(&q4, false, usable.clone()).await?;
+            let r4 = self.exchange(&q4, false, usable.clone(), node).await?;
             return Ok((extract_ips(&r4, false, &usable), answer_ttl(&r4)));
         }
         let q6 = make_query(name, RecordType::AAAA);
@@ -555,8 +632,8 @@ impl UpstreamPool {
         let started = Instant::now();
         let mut ttl = Duration::MAX;
         let (res4, res6) = tokio::join!(
-            self.exchange(&q4, true, usable.clone()),
-            self.exchange(&q6, true, usable.clone())
+            self.exchange(&q4, true, usable.clone(), node),
+            self.exchange(&q6, true, usable.clone(), node)
         );
         let mut ips = Vec::new();
         let mut seen = HashSet::new();
@@ -588,31 +665,39 @@ impl UpstreamPool {
         request: &Message,
         ipv6: bool,
         usable: F,
+        node: Option<&QueryNode>,
     ) -> Result<Message>
     where
         F: Fn(IpAddr) -> bool + Send + Sync + Clone + 'static,
     {
         // NSS can only answer address queries. An empty synthetic answer must
-        // not cancel the network resolvers for other types.
+        // not cancel the network resolvers for other types. It also cannot send
+        // queries through an outbound.
         let skip_system = group
             .iter()
             .any(|server| !matches!(server.transport, Transport::System))
-            && request
-                .queries()
-                .first()
-                .is_some_and(|q| !system_supports(q, ipv6));
+            && (node.is_some()
+                || request
+                    .queries()
+                    .first()
+                    .is_some_and(|q| !system_supports(q, ipv6)));
         let servers = group
             .iter()
             .filter(|server| !(skip_system && matches!(server.transport, Transport::System)))
             .cloned()
             .collect();
+        let dial = Dial {
+            bind: self.bind.clone(),
+            node: node.cloned(),
+        };
         query_servers(servers, self.policy.fallback, |upstream, limit| {
             let pool = self.clone();
             let req = request.clone();
             let usable = usable.clone();
+            let dial = dial.clone();
             async move {
                 // Looking up the server itself does not count towards its time limit.
-                let addrs = pool.resolve_upstream(&upstream, ipv6, &usable).await?;
+                let addrs = pool.resolve_upstream(&upstream, ipv6, &usable, &dial).await?;
                 let msg = exchange_with_addrs(
                     &upstream,
                     &addrs,
@@ -620,11 +705,11 @@ impl UpstreamPool {
                     ipv6,
                     &usable,
                     &pool.system_cache,
-                    &pool.bind,
+                    &dial,
                     limit,
                 )
                 .await?;
-                pool.policy.filter.check(&req, &msg)?;
+                pool.policy.filter.check_message(&req, &msg)?;
                 Ok(msg)
             }
         })
@@ -636,7 +721,8 @@ impl UpstreamPool {
         upstream: &Upstream,
         ipv6: bool,
         usable: &F,
-    ) -> Result<Vec<SocketAddr>>
+        dial: &Dial,
+    ) -> Result<Vec<Peer>>
     where
         F: Fn(IpAddr) -> bool + Send + Sync + Clone + 'static,
     {
@@ -644,9 +730,12 @@ impl UpstreamPool {
             return Ok(Vec::new());
         };
         let domain = match host {
-            HostTarget::Ip(ip) => return Ok(vec![SocketAddr::new(*ip, port)]),
+            HostTarget::Ip(ip) => return Ok(vec![Peer::Ip(SocketAddr::new(*ip, port))]),
             HostTarget::Domain(domain) => domain,
         };
+        if dial.node.as_ref().is_some_and(|node| node.remote_dns) {
+            return Ok(vec![Peer::Name(domain.clone(), port)]);
+        }
         let ips = self
             .bootstrap_cache
             .lookup_or_resolve(domain, || async {
@@ -729,7 +818,11 @@ impl UpstreamPool {
                             "OS bootstrap lookup for DNS server returned only fake-IP addresses; configure IP-based base-ns to avoid getaddrinfo recursion"
                         );
                     }
-                    self.policy.filter.retain_valid(domain, &mut out)?;
+                    // Not `Rejected`: this is about the server, not the answer for the client.
+                    self.policy
+                        .filter
+                        .retain_valid(domain, &mut out)
+                        .map_err(|err| anyhow!("{err}"))?;
                     out
                 };
                 ensure!(!collected.is_empty(), "no usable IP for DNS server {domain}");
@@ -739,7 +832,7 @@ impl UpstreamPool {
         let addrs: Vec<_> = ips
             .into_iter()
             .filter(|ip| (ipv6 || ip.is_ipv4()) && usable(*ip))
-            .map(|ip| SocketAddr::new(ip, port))
+            .map(|ip| Peer::Ip(SocketAddr::new(ip, port)))
             .collect();
         ensure!(!addrs.is_empty(), "no usable IP for DNS server {domain}");
         Ok(addrs)
@@ -758,10 +851,10 @@ impl Upstream {
         }
     }
 
-    fn static_addrs(&self) -> Result<Vec<SocketAddr>> {
+    fn static_addrs(&self) -> Result<Vec<Peer>> {
         match self.host_port() {
             None => Ok(Vec::new()),
-            Some((HostTarget::Ip(ip), port)) => Ok(vec![SocketAddr::new(*ip, port)]),
+            Some((HostTarget::Ip(ip), port)) => Ok(vec![Peer::Ip(SocketAddr::new(*ip, port))]),
             Some((HostTarget::Domain(domain), _)) => {
                 bail!("bootstrap DNS server must use an IP address, got {domain:?}")
             }
@@ -785,7 +878,10 @@ where
         let req = request.clone();
         let usable = usable.clone();
         let system_cache = Arc::clone(&system_cache);
-        let bind = bind.clone();
+        let dial = Dial {
+            bind: bind.clone(),
+            node: None,
+        };
         let filter = policy.filter.clone();
         async move {
             let addrs = upstream.static_addrs()?;
@@ -796,11 +892,11 @@ where
                 ipv6,
                 &usable,
                 &system_cache,
-                &bind,
+                &dial,
                 limit,
             )
             .await?;
-            filter.check(&req, &msg)?;
+            filter.check_message(&req, &msg)?;
             Ok(msg)
         }
     })
@@ -857,6 +953,7 @@ fn is_retryable_rcode(code: ResponseCode) -> bool {
 struct Failures {
     response: Option<Message>,
     error: Option<anyhow::Error>,
+    rejected: bool,
 }
 
 impl Failures {
@@ -874,14 +971,34 @@ impl Failures {
             }
             Err(err) => {
                 tracing::debug!(upstream = %label, %err, "DNS upstream query failed");
-                self.error = Some(err);
+                self.fail(err);
             }
         }
         None
     }
 
+    /// `Rejected` is only kept if every server was rejected, with the first rule of the list.
+    fn fail(&mut self, err: anyhow::Error) {
+        let rule = |err: &anyhow::Error| err.downcast_ref::<Rejected>().map(|r| r.rule);
+        self.rejected |= rule(&err).is_some();
+        let replace = match (self.error.as_ref().map(rule), rule(&err)) {
+            (Some(None), Some(_)) => false,
+            (Some(Some(old)), Some(new)) => new < old,
+            _ => true,
+        };
+        if replace {
+            self.error = Some(err);
+        }
+    }
+
     fn finish(self) -> Result<Message> {
         if let Some(msg) = self.response {
+            // The code of one server would look like the code of a `dns-filter` rule.
+            ensure!(
+                !self.rejected,
+                "DNS upstreams gave a rejected answer and {}",
+                msg.response_code()
+            );
             return Ok(msg);
         }
         Err(self
@@ -900,7 +1017,7 @@ async fn collect_first_ok(mut set: JoinSet<(String, Result<Message>)>) -> Result
                     return Ok(msg);
                 }
             }
-            Err(err) => failures.error = Some(err.into()),
+            Err(err) => failures.fail(err.into()),
         }
     }
     failures.finish()
@@ -909,12 +1026,12 @@ async fn collect_first_ok(mut set: JoinSet<(String, Result<Message>)>) -> Result
 #[allow(clippy::too_many_arguments)]
 async fn exchange_with_addrs<F>(
     upstream: &Upstream,
-    addrs: &[SocketAddr],
+    addrs: &[Peer],
     request: &Message,
     ipv6: bool,
     usable: &F,
     system_cache: &AnswerCache,
-    bind: &calibox_transport::net::BindOptions,
+    dial: &Dial,
     limit: Duration,
 ) -> Result<Message>
 where
@@ -925,19 +1042,19 @@ where
             Transport::System => exchange_system(request, ipv6, usable, system_cache).await,
             Transport::Udp { .. } => {
                 let wire = request.to_vec()?;
-                try_addrs(addrs, limit, |addr| exchange_udp(addr, &wire, request.id(), bind)).await
+                try_addrs(addrs, limit, |addr| exchange_udp(addr, &wire, request.id(), dial)).await
             }
             Transport::Tcp { pool, .. } => {
                 let wire = request.to_vec()?;
                 try_addrs(addrs, limit, |addr| {
-                    exchange_tcp(addr, &wire, request.id(), Some(pool), bind)
+                    exchange_tcp(addr, &wire, request.id(), Some(pool), dial)
                 })
                 .await
             }
             Transport::Dot { sni, tls, pool, .. } => {
                 let wire = request.to_vec()?;
                 try_addrs(addrs, limit, |addr| {
-                    exchange_dot(addr, sni, tls.clone(), &wire, request.id(), pool, bind)
+                    exchange_dot(addr, sni, tls.clone(), &wire, request.id(), pool, dial)
                 })
                 .await
             }
@@ -960,7 +1077,7 @@ where
                         &wire,
                         request.id(),
                         pool,
-                        bind,
+                        dial,
                     )
                 })
                 .await
@@ -972,13 +1089,14 @@ where
                 zero_req.set_id(0);
                 let wire = zero_req.to_vec()?;
                 try_addrs(addrs, limit, |addr| {
-                    exchange_doq(addr, sni, quic.clone(), &wire, request.id(), pool, bind)
+                    exchange_doq(addr, sni, quic.clone(), &wire, request.id(), pool, dial)
                 })
                 .await
             }
         }
     };
-    timeout(limit, fut)
+    // Boxed because the callers nest many futures, more than rustc accepts in one type.
+    timeout(limit, Box::pin(fut))
         .await
         .with_context(|| format!("DNS upstream {} timed out", upstream.label))?
 }
@@ -1360,27 +1478,29 @@ where
     out
 }
 
-async fn try_addrs<F, Fut>(addrs: &[SocketAddr], limit: Duration, f: F) -> Result<Message>
+async fn try_addrs<'a, A, F, Fut>(addrs: &'a [A], limit: Duration, f: F) -> Result<Message>
 where
-    F: FnMut(SocketAddr) -> Fut,
+    A: std::fmt::Display,
+    F: FnMut(&'a A) -> Fut,
     Fut: std::future::Future<Output = Result<Message>>,
 {
     try_addrs_with_timeout(addrs, limit, MIN_ADDR_ATTEMPT_TIMEOUT.min(limit / 4), f).await
 }
 
-async fn try_addrs_with_timeout<F, Fut>(
-    addrs: &[SocketAddr],
+async fn try_addrs_with_timeout<'a, A, F, Fut>(
+    addrs: &'a [A],
     total_timeout: Duration,
     min_attempt_timeout: Duration,
     mut f: F,
 ) -> Result<Message>
 where
-    F: FnMut(SocketAddr) -> Fut,
+    A: std::fmt::Display,
+    F: FnMut(&'a A) -> Fut,
     Fut: std::future::Future<Output = Result<Message>>,
 {
     let deadline = Instant::now() + total_timeout;
     let mut last_err = None;
-    for (idx, &addr) in addrs.iter().enumerate() {
+    for (idx, addr) in addrs.iter().enumerate() {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             break;
         };
@@ -1475,18 +1595,22 @@ where
 }
 
 async fn exchange_udp(
-    addr: SocketAddr,
+    addr: &Peer,
     wire: &[u8],
     expected_id: u16,
-    bind: &calibox_transport::net::BindOptions,
+    dial: &Dial,
 ) -> Result<Message> {
-    let std_socket = calibox_transport::net::udp_socket_with_bind(addr.is_ipv4(), bind)?;
-    let socket = UdpSocket::from_std(std_socket)?;
-    socket.connect(addr).await?;
-    socket.send(wire).await?;
-    let mut buf = vec![0u8; MAX_DNS_MESSAGE];
-    let n = socket.recv(&mut buf).await?;
-    let resp = match Message::from_vec(&buf[..n]) {
+    let mut socket = match dial.udp(addr).await {
+        Ok(socket) => socket,
+        // Not every outbound supports UDP.
+        Err(error) if dial.node.is_some() => {
+            tracing::debug!(%addr, %error, "DNS over UDP is unavailable; using TCP");
+            return exchange_tcp(addr, wire, expected_id, None, dial).await;
+        }
+        Err(error) => return Err(error),
+    };
+    socket.send(wire.to_vec()).await?;
+    let resp = match Message::from_vec(&socket.recv().await?) {
         Ok(resp) => resp,
         Err(udp_err) => {
             tracing::debug!(
@@ -1494,7 +1618,7 @@ async fn exchange_udp(
                 %udp_err,
                 "failed to parse UDP DNS response; retrying over TCP"
             );
-            return exchange_tcp(addr, wire, expected_id, None, bind)
+            return exchange_tcp(addr, wire, expected_id, None, dial)
                 .await
                 .map_err(|_| udp_err.into());
         }
@@ -1505,7 +1629,7 @@ async fn exchange_udp(
     );
     ensure!(resp.id() == expected_id, "DNS UDP response ID mismatch");
     if resp.truncated() {
-        return exchange_tcp(addr, wire, expected_id, None, bind).await;
+        return exchange_tcp(addr, wire, expected_id, None, dial).await;
     }
     Ok(resp)
 }
@@ -1528,68 +1652,71 @@ async fn exchange_framed<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 async fn exchange_tcp(
-    addr: SocketAddr,
+    addr: &Peer,
     wire: &[u8],
     expected_id: u16,
-    pool: Option<&StreamPool<TcpStream>>,
-    bind: &calibox_transport::net::BindOptions,
+    pool: Option<&StreamPool<Stream>>,
+    dial: &Dial,
 ) -> Result<Message> {
+    let key = dial.key(addr);
     if let Some(pool) = pool
-        && let Some(mut stream) = pool.take(addr)
+        && let Some(mut stream) = pool.take(&key)
         && let Ok(resp) = exchange_framed(&mut stream, wire, expected_id, "DNS TCP").await
     {
-        pool.put(addr, stream);
+        pool.put(key, stream);
         return Ok(resp);
     }
-    let mut stream = calibox_transport::net::connect_with_tfo_and_bind(addr, false, bind).await?;
+    let mut stream = dial.tcp(addr).await?;
     let resp = exchange_framed(&mut stream, wire, expected_id, "DNS TCP").await?;
     if let Some(pool) = pool {
-        pool.put(addr, stream);
+        pool.put(key, stream);
     }
     Ok(resp)
 }
 
 async fn exchange_dot(
-    addr: SocketAddr,
+    addr: &Peer,
     sni: &str,
     tls_config: Arc<ClientConfig>,
     wire: &[u8],
     expected_id: u16,
-    pool: &StreamPool<TlsStream<TcpStream>>,
-    bind: &calibox_transport::net::BindOptions,
+    pool: &StreamPool<TlsStream<Stream>>,
+    dial: &Dial,
 ) -> Result<Message> {
-    if let Some(mut tls) = pool.take(addr)
+    let key = dial.key(addr);
+    if let Some(mut tls) = pool.take(&key)
         && let Ok(resp) = exchange_framed(&mut tls, wire, expected_id, "DoT").await
     {
-        pool.put(addr, tls);
+        pool.put(key, tls);
         return Ok(resp);
     }
-    let tcp = calibox_transport::net::connect_with_tfo_and_bind(addr, false, bind).await?;
+    let tcp = dial.tcp(addr).await?;
     let server_name = validate_server_name(sni)?;
     let mut tls = TlsConnector::from(tls_config)
         .connect(server_name, tcp)
         .await?;
     let resp = exchange_framed(&mut tls, wire, expected_id, "DoT").await?;
-    pool.put(addr, tls);
+    pool.put(key, tls);
     Ok(resp)
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn exchange_doh(
-    addr: SocketAddr,
+    addr: &Peer,
     authority: &str,
     path_and_query: &str,
     tls: Option<&(String, Arc<ClientConfig>)>,
     zero_id_wire: &[u8],
     orig_id: u16,
     pool: &DohPool,
-    bind: &calibox_transport::net::BindOptions,
+    dial: &Dial,
 ) -> Result<Message> {
-    if let Some(mut pooled) = pool.take(addr)
+    let key = dial.key(addr);
+    if let Some(mut pooled) = pool.take(&key)
         && let Ok(body) =
             send_doh_on_sender(&mut pooled.sender, authority, path_and_query, zero_id_wire).await
     {
-        pool.put(addr, pooled);
+        pool.put(key, pooled);
         let mut resp = Message::from_vec(&body)?;
         ensure!(
             resp.message_type() == MessageType::Response,
@@ -1598,10 +1725,10 @@ async fn exchange_doh(
         resp.set_id(orig_id);
         return Ok(resp);
     }
-    let mut conn = dial_doh(addr, tls, bind).await?;
+    let mut conn = dial_doh(addr, tls, dial).await?;
     let body =
         send_doh_on_sender(&mut conn.sender, authority, path_and_query, zero_id_wire).await?;
-    pool.put(addr, conn);
+    pool.put(key, conn);
     let mut resp = Message::from_vec(&body)?;
     ensure!(
         resp.message_type() == MessageType::Response,
@@ -1612,11 +1739,11 @@ async fn exchange_doh(
 }
 
 async fn dial_doh(
-    addr: SocketAddr,
+    addr: &Peer,
     tls: Option<&(String, Arc<ClientConfig>)>,
-    bind: &calibox_transport::net::BindOptions,
+    dial: &Dial,
 ) -> Result<PooledDohConn> {
-    let tcp = calibox_transport::net::connect_with_tfo_and_bind(addr, false, bind).await?;
+    let tcp = dial.tcp(addr).await?;
     if let Some((sni, tls_config)) = tls {
         let server_name = validate_server_name(sni)?;
         let stream = TlsConnector::from(tls_config.clone())
@@ -1683,30 +1810,30 @@ async fn send_doh_on_sender(
 }
 
 async fn exchange_doq(
-    addr: SocketAddr,
+    addr: &Peer,
     sni: &str,
     quic_config: quinn::ClientConfig,
     zero_id_wire: &[u8],
     orig_id: u16,
     pool: &DoqPool,
-    bind: &calibox_transport::net::BindOptions,
+    dial: &Dial,
 ) -> Result<Message> {
-    let (conn, reused) = pool.get_or_connect(addr, sni, &quic_config, bind).await?;
+    let (conn, reused) = pool.get_or_connect(addr, sni, &quic_config, dial).await?;
     match doq_query(&conn, zero_id_wire, orig_id).await {
         Ok(resp) => Ok(resp),
         Err(_) if reused => {
-            pool.evict_if_same(addr, conn.stable_id());
-            let (fresh, _) = pool.get_or_connect(addr, sni, &quic_config, bind).await?;
+            pool.evict_if_same(&dial.key(addr), conn.stable_id());
+            let (fresh, _) = pool.get_or_connect(addr, sni, &quic_config, dial).await?;
             match doq_query(&fresh, zero_id_wire, orig_id).await {
                 Ok(resp) => Ok(resp),
                 Err(err) => {
-                    pool.evict_if_same(addr, fresh.stable_id());
+                    pool.evict_if_same(&dial.key(addr), fresh.stable_id());
                     Err(err)
                 }
             }
         }
         Err(err) => {
-            pool.evict_if_same(addr, conn.stable_id());
+            pool.evict_if_same(&dial.key(addr), conn.stable_id());
             Err(err)
         }
     }

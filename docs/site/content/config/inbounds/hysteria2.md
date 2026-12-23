@@ -1,5 +1,6 @@
 ---
 title: Hysteria 2 入站
+sidebar_label: Hysteria 2
 sidebar_position: 14.07
 description: Hysteria 2 监听端，以及 TLS、混淆和 QUIC 参数．
 tag: inbounds

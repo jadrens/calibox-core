@@ -1,5 +1,6 @@
 ---
 title: Mixed inbound
+sidebar_label: Mixed
 sidebar_position: 14.04
 description: SOCKS5 and HTTP on the same port.
 tag: inbounds

@@ -1,5 +1,6 @@
 ---
 title: Reject 出站
+sidebar_label: Reject
 sidebar_position: 15.02
 description: 拒绝匹配的连接．
 tag: outbounds

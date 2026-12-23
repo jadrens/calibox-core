@@ -1,3 +1,4 @@
+use super::dns_route::DnsRoute;
 use super::{AtomicRouting, Bindings, Engine, Routing, UserIdentity};
 use crate::{accounting::Account, platform::Platform, stats::Stats};
 use anyhow::{Context as _, Result};
@@ -150,13 +151,16 @@ impl Engine {
             max_concurrent: perf.dns_max_concurrent,
             dynamic_scaling: perf.dynamic_scaling,
         };
-        let dns = Resolver::new_with_perf(
+        let mut dns = Resolver::new_with_perf(
             settings,
             &system_hosts,
             previous_pool,
             dns_perf,
             &super::dns_rules(data_dir),
         )?;
+        if let Some(previous) = previous.filter(|_| !check) {
+            dns.keep_mapping(&previous.dns);
+        }
         if cfg.proxy.tun.is_some() && dns.hijacks_to_system() {
             tracing::warn!(
                 "dns-hijack is enabled while using unmarked system DNS (getaddrinfo); configure explicit IP/DoH/DoT/DoQ upstreams in dns.ns to avoid DNS recursion under TUN"
@@ -500,6 +504,45 @@ impl Engine {
                 tcp_splice: perf.tcp_splice,
             },
         ));
+        let routing = Arc::new(AtomicRouting::new(Routing {
+            mode: saved_runtime.mode.unwrap_or(cfg.config.mode),
+            log_level: saved_runtime.log_level.unwrap_or(cfg.config.log_level),
+            process: saved_runtime.find_process_mode.unwrap_or_else(|| {
+                cfg.config
+                    .find_process_mode
+                    .unwrap_or(if cfg.api.enable {
+                        ProcessMode::Always
+                    } else {
+                        ProcessMode::Strict
+                    })
+            }),
+            sniffing: initial_sniffing,
+            unified_delay: saved_runtime.unified_delay.unwrap_or(cfg.config.unified_delay),
+        }));
+        let router = Arc::new(parking_lot::RwLock::new(Arc::new(router)));
+        let groups = Arc::new(groups);
+        let nodes = Arc::new(nodes);
+        let direct_binds = Arc::new(direct_binds);
+        let reject_nodes = Arc::new(reject_nodes);
+        let dns_route = Arc::new(DnsRoute {
+            own: parking_lot::RwLock::new(DnsRoute::compile(
+                &cfg.dns.dns_route,
+                data_dir,
+                &groups,
+            )?),
+            rules: cfg.dns.dns_route.clone(),
+            router: router.clone(),
+            groups: groups.clone(),
+            nodes: nodes.clone(),
+            direct_binds: direct_binds.clone(),
+            reject_nodes: reject_nodes.clone(),
+            routing: routing.clone(),
+        });
+        // The nodes hold the resolver, so it must not keep them alive.
+        let weak = Arc::downgrade(&dns_route);
+        dns.set_route(Box::new(move |domain, origin| {
+            weak.upgrade().ok_or(calibox_dns::Retired)?.route(domain, origin)
+        }));
         let engine = Self {
             runtime: None,
             udp_endpoints: crate::fullcone::Mappings::with_tuning(
@@ -515,7 +558,8 @@ impl Engine {
             dns,
             dns_enabled: cfg.dns.enable,
             tun_dns_ips,
-            router: parking_lot::RwLock::new(Arc::new(router)),
+            router,
+            dns_route,
             inactive_route_rules: parking_lot::Mutex::new(inactive_route_rules),
             route_rules: cfg.route.clone(),
             route_perf,
@@ -524,11 +568,11 @@ impl Engine {
             perf,
             relay_buffer_size: perf.relay_buffer_bytes,
             splice_pipe_size: perf.splice_pipe_bytes,
-            groups: Arc::new(groups),
-            nodes: Arc::new(nodes),
+            groups,
+            nodes,
             direct_nodes: Arc::new(direct_nodes),
-            direct_binds: Arc::new(direct_binds),
-            reject_nodes: Arc::new(reject_nodes),
+            direct_binds,
+            reject_nodes,
             qos,
             stats,
             public_config,
@@ -549,21 +593,7 @@ impl Engine {
             config_persist_lock: parking_lot::Mutex::new(()),
             history,
             probes: tokio::sync::Semaphore::new(perf.probe_concurrency.max(1)),
-            routing: Arc::new(AtomicRouting::new(Routing {
-                mode: saved_runtime.mode.unwrap_or(cfg.config.mode),
-                log_level: saved_runtime.log_level.unwrap_or(cfg.config.log_level),
-                process: saved_runtime.find_process_mode.unwrap_or_else(|| {
-                    cfg.config
-                        .find_process_mode
-                        .unwrap_or(if cfg.api.enable {
-                            ProcessMode::Always
-                        } else {
-                            ProcessMode::Strict
-                        })
-                }),
-                sniffing: initial_sniffing,
-                unified_delay: saved_runtime.unified_delay.unwrap_or(cfg.config.unified_delay),
-            })),
+            routing,
             pipeline,
             sniffer,
             mitm,

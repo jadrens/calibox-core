@@ -40,7 +40,7 @@ Whether to sniff connections whose destination is an IP address. Default value i
 
 **`enable-force-dns-mapping`**: `boolean`
 
-Whether to sniff connections whose domain was already restored from a Fake-IP. Default value is `true`.
+Whether to sniff connections whose domain was already restored from a Fake-IP, or from a real address that the built-in DNS gave the app. Default value is `true`.
 
 **`enable-override-destination`**: `boolean`
 

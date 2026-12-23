@@ -1,5 +1,6 @@
 ---
 title: HTTPS outbound
+sidebar_label: HTTPS
 sidebar_position: 15.04
 description: Upstream HTTP CONNECT proxy over TLS.
 tag: outbounds

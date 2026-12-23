@@ -14,8 +14,9 @@ pub enum RuleScope {
     Answer,
 }
 
-/// Whether any rule of a list matches a name and, for `RuleScope::Answer`, an address.
-pub type RuleMatcher = Arc<dyn Fn(&str, Option<IpAddr>) -> bool + Send + Sync>;
+/// The index of the first rule that matches a name and an address. Without an address, only rules
+/// that match the name whatever its address count.
+pub type RuleMatcher = Arc<dyn Fn(&str, Option<IpAddr>) -> Option<usize> + Send + Sync>;
 
 /// Compiles route rules without a target. The rule language belongs to the caller.
 pub type CompileRules<'a> = &'a dyn Fn(RuleScope, &[String]) -> anyhow::Result<RuleMatcher>;
@@ -54,11 +55,8 @@ impl RuleFilter {
         *self.matcher.write() = matcher;
     }
 
-    pub(crate) fn matches(&self, host: &str, ip: Option<IpAddr>) -> bool {
-        self.matcher
-            .read()
-            .as_ref()
-            .is_some_and(|matches| matches(host, ip))
+    pub(crate) fn first_match(&self, host: &str, ip: Option<IpAddr>) -> Option<usize> {
+        self.matcher.read().as_ref()?(host, ip)
     }
 }
 
@@ -81,7 +79,7 @@ impl NameFilter {
     }
 
     pub(crate) fn matches(&self, name: &str) -> bool {
-        self.patterns.matches(name) || self.rules.matches(name, None)
+        self.patterns.matches(name) || self.rules.first_match(name, None).is_some()
     }
 }
 

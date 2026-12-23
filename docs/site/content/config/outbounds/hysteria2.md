@@ -1,5 +1,6 @@
 ---
 title: Hysteria 2 出站
+sidebar_label: Hysteria 2
 sidebar_position: 15.07
 description: Hysteria 2 客户端．
 tag: outbounds

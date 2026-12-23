@@ -1,5 +1,6 @@
 ---
 title: VLESS outbound
+sidebar_label: VLESS
 sidebar_position: 15.08
 description: VLESS client, with DirTLS, REALITY and other transports.
 tag: outbounds

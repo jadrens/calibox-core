@@ -1,5 +1,6 @@
 ---
 title: Shadowsocks inbound
+sidebar_label: Shadowsocks
 sidebar_position: 14.06
 description: Shadowsocks and SS2022 listener.
 tag: inbounds

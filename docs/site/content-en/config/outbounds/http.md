@@ -1,5 +1,6 @@
 ---
 title: HTTP outbound
+sidebar_label: HTTP
 sidebar_position: 15.03
 description: Upstream HTTP CONNECT proxy.
 tag: outbounds
