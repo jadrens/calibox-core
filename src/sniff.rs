@@ -1,8 +1,8 @@
 use crate::accounting::Account;
-use crate::engine::{Dispatcher, PreSniff};
+use crate::engine::{Answer, Dispatcher, PreSniff};
 use crate::fullcone::PacketHandler;
 use anyhow::Result;
-use calibox_sniffer::{QuicSniffer, SniffResult, SniffStatus, TcpPlan, UdpPlan};
+use calibox_sniffer::{QuicSniffer, SniffResult, SniffStatus, Sniffer, TcpPlan, UdpPlan};
 use calibox_transport::udp::{Association, Datagram};
 use calibox_transport::{CancellationToken, Flow, Stream};
 use std::future::Future;
@@ -27,11 +27,12 @@ pub(crate) async fn sniff_tcp_prefix<S: AsyncRead + Unpin>(
     use tokio::io::AsyncReadExt;
 
     let mut buf = Vec::new();
-    let deadline = Instant::now() + sniffer.timeout();
+    let start = Instant::now();
     let mut chunk = [0u8; 4096];
     while buf.len() < MAX_SNIFF_BUF {
         let cap = (MAX_SNIFF_BUF - buf.len()).min(chunk.len());
-        let read = match tokio::time::timeout_at(deadline, client.read(&mut chunk[..cap])).await {
+        let wait = if buf.is_empty() { sniffer.first_wait(plan) } else { sniffer.timeout() };
+        let read = match tokio::time::timeout_at(start + wait, client.read(&mut chunk[..cap])).await {
             Ok(Ok(0)) | Err(_) => break,
             Ok(Ok(n)) => n,
             Ok(Err(err)) => return Err(err.into()),
@@ -47,7 +48,9 @@ pub(crate) async fn sniff_tcp_prefix<S: AsyncRead + Unpin>(
     Ok((buf, sniffed))
 }
 
-type ConnectFut = Pin<Box<dyn Future<Output = Result<Stream>> + Send>>;
+pub(crate) type ConnectFut = Pin<Box<dyn Future<Output = Result<Stream>> + Send>>;
+/// Goes on with the result of the sniffer.
+type Continue<T> = Box<dyn FnOnce(Option<SniffResult>) -> T + Send>;
 
 pub(crate) struct SniffingTcpStream {
     state: TcpState,
@@ -55,11 +58,8 @@ pub(crate) struct SniffingTcpStream {
 }
 
 struct TcpBuffering {
-    dispatcher: Dispatcher,
-    flow: Flow,
-    pre: PreSniff,
-    account: Option<Arc<Account>>,
-    close: CancellationToken,
+    sniffer: Arc<Sniffer>,
+    connect: Continue<ConnectFut>,
     plan: TcpPlan,
     buf: Vec<u8>,
     timer: Pin<Box<Sleep>>,
@@ -92,14 +92,37 @@ impl SniffingTcpStream {
         close: CancellationToken,
         plan: TcpPlan,
     ) -> Self {
-        let timer = Box::pin(tokio::time::sleep(dispatcher.sniffer.timeout()));
+        let sniffer = dispatcher.sniffer.clone();
+        let connect = move |sniffed| -> ConnectFut {
+            Box::pin(async move {
+                dispatcher
+                    .connect_tcp(flow, pre, account, close, sniffed, None)
+                    .await
+            })
+        };
+        Self::buffering(sniffer, plan, Box::new(connect))
+    }
+
+    /// `connect` waits for the protocol as the `answer`.
+    pub(crate) fn detecting(
+        sniffer: Arc<Sniffer>,
+        plan: TcpPlan,
+        connect: ConnectFut,
+        answer: Answer,
+    ) -> Self {
+        let connect = move |sniffed: Option<SniffResult>| {
+            let _ = answer.send(sniffed.map(|s| s.protocol));
+            connect
+        };
+        Self::buffering(sniffer, plan, Box::new(connect))
+    }
+
+    fn buffering(sniffer: Arc<Sniffer>, plan: TcpPlan, connect: Continue<ConnectFut>) -> Self {
+        let timer = Box::pin(tokio::time::sleep(sniffer.first_wait(&plan)));
         Self {
             state: TcpState::Buffering(Box::new(TcpBuffering {
-                dispatcher,
-                flow,
-                pre,
-                account,
-                close,
+                sniffer,
+                connect,
                 plan,
                 buf: Vec::new(),
                 timer,
@@ -125,24 +148,16 @@ impl SniffingTcpStream {
             return;
         };
         let TcpBuffering {
-            dispatcher,
-            flow,
-            pre,
-            account,
-            close,
+            sniffer,
+            connect,
             buf,
             read_waker,
             plan,
             ..
         } = *buffering;
-        let sniffed = sniffed.or_else(|| dispatcher.sniffer.finish_tcp(plan, &buf));
-        let fut = Box::pin(async move {
-            dispatcher
-                .connect_tcp(flow, pre, account, close, sniffed)
-                .await
-        });
+        let sniffed = sniffed.or_else(|| sniffer.finish_tcp(plan, &buf));
         self.state = TcpState::Connecting {
-            fut,
+            fut: connect(sniffed),
             pending_write: buf,
             shutdown_requested,
         };
@@ -275,7 +290,6 @@ impl AsyncWrite for SniffingTcpStream {
             let take = data.len().min(MAX_SNIFF_BUF - buffering.buf.len());
             buffering.buf.extend_from_slice(&data[..take]);
             let status = buffering
-                .dispatcher
                 .sniffer
                 .sniff_tcp(buffering.plan, &buffering.buf);
             let done = match status {
@@ -286,6 +300,12 @@ impl AsyncWrite for SniffingTcpStream {
             };
             if let Some(sniffed) = done {
                 self.start_connect(sniffed, false);
+            } else if buffering.buf.len() == take {
+                // The client does speak first, so the rest of its data gets the whole timeout.
+                let sniffer = &buffering.sniffer;
+                let extra = sniffer.timeout() - sniffer.first_wait(&buffering.plan);
+                let deadline = buffering.timer.deadline() + extra;
+                buffering.timer.as_mut().reset(deadline);
             }
             return Poll::Ready(Ok(take));
         }
@@ -344,17 +364,14 @@ pub(crate) struct SniffingUdp {
 }
 
 struct UdpPending {
-    dispatcher: Dispatcher,
-    flow: Flow,
-    pre: PreSniff,
-    account: Option<Arc<Account>>,
-    mappings: Option<PacketHandler>,
+    sniffer: Arc<Sniffer>,
+    establish: Continue<EstablishFut>,
     quic_sniffer: QuicSniffer,
     buffered: Vec<Vec<u8>>,
     deadline: Instant,
 }
 
-type EstablishFut = Pin<Box<dyn Future<Output = Result<Association>> + Send>>;
+pub(crate) type EstablishFut = Pin<Box<dyn Future<Output = Result<Association>> + Send>>;
 
 enum UdpState {
     Pending(Box<UdpPending>),
@@ -375,14 +392,37 @@ impl SniffingUdp {
         mappings: Option<PacketHandler>,
         plan: UdpPlan,
     ) -> Self {
-        let deadline = Instant::now() + dispatcher.sniffer.timeout();
+        let sniffer = dispatcher.sniffer.clone();
+        let establish = move |sniffed| -> EstablishFut {
+            Box::pin(async move {
+                dispatcher
+                    .establish_udp(flow, pre, account, mappings, sniffed, None)
+                    .await
+            })
+        };
+        Self::pending(sniffer, plan, Box::new(establish))
+    }
+
+    /// `establish` waits for the protocol as the `answer`.
+    pub(crate) fn detecting(
+        sniffer: Arc<Sniffer>,
+        plan: UdpPlan,
+        establish: EstablishFut,
+        answer: Answer,
+    ) -> Self {
+        let establish = move |sniffed: Option<SniffResult>| {
+            let _ = answer.send(sniffed.map(|s| s.protocol));
+            establish
+        };
+        Self::pending(sniffer, plan, Box::new(establish))
+    }
+
+    fn pending(sniffer: Arc<Sniffer>, plan: UdpPlan, establish: Continue<EstablishFut>) -> Self {
+        let deadline = Instant::now() + sniffer.timeout();
         Self {
             state: UdpState::Pending(Box::new(UdpPending {
-                dispatcher,
-                flow,
-                pre,
-                account,
-                mappings,
+                sniffer,
+                establish,
                 quic_sniffer: QuicSniffer::new(plan),
                 buffered: Vec::with_capacity(MAX_UDP_SNIFF_PACKETS),
                 deadline,
@@ -395,19 +435,13 @@ impl SniffingUdp {
         sniffed: Option<SniffResult>,
     ) -> Result<Association> {
         let UdpPending {
-            dispatcher,
-            flow,
-            pre,
-            account,
-            mappings,
+            establish,
             buffered,
             quic_sniffer,
             ..
         } = *pending;
         let sniffed = sniffed.or_else(|| quic_sniffer.finish());
-        let mut session = dispatcher
-            .establish_udp(flow, pre, account, mappings, sniffed)
-            .await?;
+        let mut session = establish(sniffed).await?;
         for packet in buffered {
             session.send(packet).await?;
         }
@@ -460,7 +494,7 @@ impl Datagram for SniffingUdp {
         };
         let status = pending
             .quic_sniffer
-            .feed(&pending.dispatcher.sniffer, &packet);
+            .feed(&pending.sniffer, &packet);
         pending.buffered.push(packet);
         let done = match status {
             SniffStatus::Matched(res) => Some(Some(res)),
@@ -481,7 +515,7 @@ impl Datagram for SniffingUdp {
     }
 
     async fn recv(&mut self) -> Result<Vec<u8>> {
-        match &self.state {
+        match &mut self.state {
             UdpState::Pending(pending) if !pending.buffered.is_empty() => {
                 tokio::time::sleep_until(pending.deadline).await;
                 self.start_establish(None);
@@ -634,6 +668,101 @@ route:
         echo.send_to(b"pong", peer).await?;
         let reply = timeout(Duration::from_secs(2), udp.recv()).await??;
         assert_eq!(reply, b"pong");
+        Ok(())
+    }
+
+    /// A SOCKS5 server that greets like a mail server, then returns the requested target
+    /// (a domain only if one was sniffed).
+    async fn greeting_proxy(listener: TcpListener) -> Result<String> {
+        let (mut peer, _) = listener.accept().await?;
+        peer.read_exact(&mut [0; 3]).await?;
+        peer.write_all(&[5, 0]).await?;
+        let mut head = [0; 5];
+        peer.read_exact(&mut head).await?;
+        let len = if head[3] == 3 { usize::from(head[4]) } else { 3 };
+        let mut host = vec![0; len + 2];
+        peer.read_exact(&mut host).await?;
+        host.truncate(len);
+        peer.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+        peer.write_all(b"220 hi").await?;
+        // Wait for the client to close.
+        peer.read_to_end(&mut Vec::new()).await?;
+        Ok(if head[3] == 3 { String::from_utf8(host)? } else { "address".into() })
+    }
+
+    /// Sends the parts, each after its delay, and returns the sniffed target and the time until
+    /// the greeting arrived. The sniffer timeout is 2 seconds.
+    async fn greet(port: u16, spliced: bool, parts: &[(u64, &[u8])]) -> Result<(String, Duration)> {
+        let proxy = TcpListener::bind("127.0.0.1:0").await?;
+        let yaml = format!(
+            "inbounds: [{{name: local, type: socks5, listen: '127.0.0.1:1080'}}]
+dns: {{enable: false}}
+sniffer: {{enable: true, timeout: 2000, sniff: {{http: {{ports: [587, 8080]}}}}}}
+outbounds: [{{name: up, type: socks5, server: 127.0.0.1, port: {}}}]
+route:
+  - PROTOCOL,ssh,REJECT
+  - MATCH,up",
+            proxy.local_addr()?.port()
+        );
+        let cfg = Config::parse("test.yaml".as_ref(), &yaml)?;
+        let engine = Arc::new(Engine::build(&cfg, Arc::new(Native), true, None)?);
+        let flow = Flow {
+            inbound: "local".into(),
+            user: None,
+            source: "127.0.0.1:12345".parse()?,
+            host: "192.0.2.1".into(),
+            port,
+            ingress: Default::default(),
+        };
+        let target = tokio::spawn(greeting_proxy(proxy));
+        let start = std::time::Instant::now();
+        let client: Stream = if spliced {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let client = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
+            let (socket, _) = listener.accept().await?;
+            tokio::spawn(async move { engine.relay_tcp(socket, flow, Default::default()).await });
+            Box::new(client)
+        } else {
+            engine.connect(flow).await?
+        };
+        let (mut reader, mut writer) = tokio::io::split(client);
+        let write = async {
+            for (delay, part) in parts {
+                sleep(Duration::from_millis(*delay)).await;
+                writer.write_all(part).await?;
+            }
+            anyhow::Ok(())
+        };
+        let read = async {
+            let mut greeting = [0; 6];
+            reader.read_exact(&mut greeting).await?;
+            assert_eq!(&greeting, b"220 hi");
+            anyhow::Ok(start.elapsed())
+        };
+        let (_, waited) = tokio::try_join!(write, read)?;
+        drop((reader, writer));
+        Ok((target.await??, waited))
+    }
+
+    #[tokio::test]
+    async fn server_first_ports_wait_only_briefly() -> Result<()> {
+        let request = b"GET / HTTP/1.1\r\nHost: slow.test\r\n\r\n";
+        for spliced in [false, true] {
+            // 587 is sniffed for domains, 25 only for the PROTOCOL rule.
+            for port in [587, 25] {
+                let (target, waited) = greet(port, spliced, &[]).await?;
+                assert_eq!(target, "address");
+                assert!(waited < Duration::from_secs(1), "port {port} waited {waited:?}");
+            }
+            // A client that speaks first keeps the whole timeout for the rest of its request.
+            let parts: [(u64, &[u8]); 2] = [(0, &request[..9]), (100, &request[9..])];
+            assert_eq!(greet(587, spliced, &parts).await?.0, "slow.test");
+            // Other ports wait for a slow client.
+            assert_eq!(greet(8080, spliced, &[(100, request)]).await?.0, "slow.test");
+            let (target, waited) = greet(8080, spliced, &[]).await?;
+            assert_eq!(target, "address");
+            assert!(waited >= Duration::from_secs(2));
+        }
         Ok(())
     }
 }

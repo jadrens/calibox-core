@@ -68,6 +68,15 @@ impl Engine {
         };
         let route_store = if check {
             None
+        } else if !cfg.config.persist.route {
+            // Not saved, but a reload keeps the rules.
+            match previous
+                .and_then(|prev| prev.route_store.as_ref())
+                .filter(|store| store.is_in_memory())
+            {
+                Some(store) => Some(Arc::clone(store)),
+                None => Some(Arc::new(calibox_route::RouteStore::open_in_memory()?)),
+            }
         } else {
             match calibox_route::RouteStore::open(data_dir) {
                 Ok(store) => Some(Arc::new(store)),
@@ -436,6 +445,7 @@ impl Engine {
                 &cfg.capture,
                 data_dir,
                 check,
+                previous.and_then(|prev| prev.mitm.as_deref()),
             )?))
         } else {
             None
@@ -532,8 +542,14 @@ impl Engine {
         let initial_sniffing = saved_runtime
             .sniffing
             .unwrap_or_else(|| sniffer.enabled_by_default());
-        if !initial_sniffing && router.uses_protocol() && !router.has_lua() {
-            tracing::warn!("PROTOCOL rules match nothing while the sniffer is disabled");
+        if router.uses_protocol() && !router.has_lua() {
+            if !initial_sniffing {
+                tracing::warn!("PROTOCOL rules match nothing while the sniffer is disabled");
+            } else if perf.sniff.find_server_first_protocol == FindMode::Off {
+                tracing::warn!(
+                    "PROTOCOL rules match nothing while perf.sniff.find-server-first-protocol is off"
+                );
+            }
         }
         let initial_stats_active =
             resolved_stats.connections || resolved_stats.apps || resolved_stats.users;

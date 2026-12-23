@@ -1503,8 +1503,10 @@ tokio::task_local! {
 
 /// Attaches connection-level routing metadata (`process`, `uid`, `inbound`, `outbound`, `rule`)
 /// to any captured exchanges recorded within `fut`.
-pub async fn with_connection_metadata<F: std::future::Future>(meta: Value, fut: F) -> F::Output {
-    CAPTURE_CONN_META.scope(meta, fut).await
+///
+/// `fut` is boxed: it is large, and would take that space in the caller even if it is never run.
+pub fn with_connection_metadata<F: Future>(meta: Value, fut: F) -> impl Future<Output = F::Output> {
+    CAPTURE_CONN_META.scope(meta, Box::pin(fut))
 }
 
 fn merge_conn_metadata(metadata: Option<Value>) -> Option<Value> {
@@ -3109,7 +3111,7 @@ mod tests {
             ..Default::default()
         };
         let runtime = Arc::new(
-            MitmRuntime::new(&mitm_cfg, &CaptureConfig::default(), dir.path(), false).unwrap(),
+            MitmRuntime::new(&mitm_cfg, &CaptureConfig::default(), dir.path(), false, None).unwrap(),
         );
         let ca_pem = runtime.ca().unwrap().ca_cert_pem().to_owned();
         let ca_der = CertificateDer::from_pem_slice(ca_pem.as_bytes()).unwrap();
@@ -3187,7 +3189,7 @@ mod tests {
 
     fn test_runtime(mitm_cfg: MitmConfig) -> Arc<MitmRuntime> {
         let dir = tempfile::tempdir().unwrap();
-        Arc::new(MitmRuntime::new(&mitm_cfg, &CaptureConfig::default(), dir.path(), true).unwrap())
+        Arc::new(MitmRuntime::new(&mitm_cfg, &CaptureConfig::default(), dir.path(), true, None).unwrap())
     }
 
     async fn run_single_bad_request(raw_req: &[u8]) -> String {

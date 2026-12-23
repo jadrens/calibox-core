@@ -104,6 +104,16 @@ pub trait Platform: Send + Sync {
         network: &str,
         inspect_process: bool,
     ) -> Option<SocketOwner>;
+    /// The same if it is known within microseconds, so that no other thread has to do it.
+    fn owner_quick(
+        &self,
+        _source: SocketAddr,
+        _target: Option<SocketAddr>,
+        _network: &str,
+        _inspect_process: bool,
+    ) -> Option<SocketOwner> {
+        None
+    }
     fn system_proxy(&self, kind: &str, address: SocketAddr) -> Result<Box<dyn Send>>;
 }
 #[cfg(windows)]
@@ -138,6 +148,18 @@ impl Platform for Native {
             }
         }
         calibox_linux::socket_owner(source, target, network, inspect_process)
+    }
+    #[cfg(target_os = "linux")]
+    fn owner_quick(
+        &self,
+        source: SocketAddr,
+        target: Option<SocketAddr>,
+        network: &str,
+        inspect_process: bool,
+    ) -> Option<SocketOwner> {
+        calibox_sock_owner::lookup(source, target, network, inspect_process).or_else(|| {
+            calibox_linux::socket_owner_quick(source, target?, network, inspect_process)
+        })
     }
     fn system_proxy(&self, kind: &str, address: SocketAddr) -> Result<Box<dyn Send>> {
         #[cfg(target_os = "linux")]

@@ -281,6 +281,31 @@ impl CaptureStore {
         }
     }
 
+    /// Takes over the records of `previous`, so that a reload keeps them without capture.db.
+    pub(crate) fn adopt(&self, previous: &Self) {
+        let mut next = {
+            let state = previous.state.read();
+            InMemoryState {
+                entries: state.entries.clone(),
+                frames: state.frames.clone(),
+                frame_seq: state.frame_seq.clone(),
+            }
+        };
+        while next.entries.len() > self.max_entries {
+            if let Some(evicted) = next.entries.pop_front() {
+                next.frames.remove(&evicted.id);
+                next.frame_seq.remove(&evicted.id);
+            }
+        }
+        self.next_id
+            .store(previous.next_id.load(Ordering::Relaxed), Ordering::Relaxed);
+        *self.state.write() = next;
+    }
+
+    pub(crate) fn is_in_memory(&self) -> bool {
+        self.writer.is_none()
+    }
+
     pub fn open(
         enabled: bool,
         max_entries: usize,
@@ -1231,6 +1256,20 @@ mod tests {
             metadata: None,
             error: None,
         }
+    }
+
+    #[test]
+    fn adopts_the_newest_records_of_a_memory_store() {
+        let old = CaptureStore::new(true, 5, 16);
+        let ids: Vec<u64> = (0..4)
+            .map(|_| old.record(sample_exchange("a.test", "http://a.test/", false, false)))
+            .collect();
+        let new = CaptureStore::new(true, 2, 16);
+        new.adopt(&old);
+        assert_eq!(new.len(), 2);
+        assert!(new.get(ids[0]).is_none() && new.get(ids[3]).is_some());
+        let next = new.record(sample_exchange("a.test", "http://a.test/", false, false));
+        assert!(next > ids[3]);
     }
 
     #[test]

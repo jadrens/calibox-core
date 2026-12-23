@@ -201,8 +201,8 @@ route:
             r#"
 perf:
   profile: client
-  ip-matcher: auto
-  domain-matcher: auto
+  ip-matcher: profile
+  domain-matcher: profile
   dir24-8-min-ranges: 512
   huge-pages: false
   checksum: auto

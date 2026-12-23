@@ -139,6 +139,7 @@ pub struct UpdateMitmRule {
 
 pub struct MitmStore {
     conn: Mutex<Connection>,
+    in_memory: bool,
 }
 
 impl MitmStore {
@@ -148,6 +149,20 @@ impl MitmStore {
         let path = data_dir.join("mitm.db");
         let conn = Connection::open(&path)
             .with_context(|| format!("failed to open {}", path.display()))?;
+        Self::init(conn, false)
+            .with_context(|| format!("failed to initialize {}", path.display()))
+    }
+
+    /// Hosts and rules that are gone when the process ends.
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?, true)
+    }
+
+    pub fn is_in_memory(&self) -> bool {
+        self.in_memory
+    }
+
+    fn init(conn: Connection, in_memory: bool) -> Result<Self> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA busy_timeout = 5000;
@@ -173,10 +188,10 @@ impl MitmStore {
                  updated_at INTEGER NOT NULL
              );
              CREATE INDEX IF NOT EXISTS idx_mitm_rules_order ON mitm_rules(priority ASC, id ASC);",
-        )
-        .with_context(|| format!("failed to initialize {}", path.display()))?;
+        )?;
         Ok(Self {
             conn: Mutex::new(conn),
+            in_memory,
         })
     }
 

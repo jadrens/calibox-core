@@ -38,6 +38,7 @@ import LogoutIcon from "@mui/icons-material/LogoutOutlined";
 import ArticleIcon from "@mui/icons-material/ArticleOutlined";
 import MapIcon from "@mui/icons-material/MapOutlined";
 import DirectIcon from "@mui/icons-material/ArrowForwardOutlined";
+import LabIcon from "@mui/icons-material/ScienceOutlined";
 import RejectIcon from "@mui/icons-material/BlockOutlined";
 import HttpIcon from "@mui/icons-material/PublicOutlined";
 import HttpsIcon from "@mui/icons-material/LockOutlined";
@@ -99,6 +100,7 @@ const CONFIG_KEYS: readonly { key: string; slug: string; zh: string; icon: SvgIc
 const PAGE_ICONS: Record<string, SvgIconComponent> = {
   modes: MapIcon,
   direct: DirectIcon,
+  "direct-lab": LabIcon,
   reject: RejectIcon,
   http: HttpIcon,
   https: HttpsIcon,

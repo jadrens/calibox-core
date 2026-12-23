@@ -108,70 +108,73 @@ The example mirrors `examples/linux.yaml`. It includes all 15 top-level blocks a
 #   connections: true                           # Per-active-connection, inbound, outbound and domain traffic stats (default follows api.enable)
 #   apps: true                                  # Per-app/UID/process traffic stats (default follows api.enable)
 
-# perf:                                         # [optional] Performance profile, matchers, caches, allocator and SIMD acceleration (omitted fields follow profile defaults)
+# perf:                                         # [optional] Performance profile, matchers, caches, allocator and SIMD acceleration (fields set to `profile`, the default, follow the profile)
 #   profile: client                             # Performance preset: low-mem (alias low-memory) | low-compute | client-lite | client (default, alias balanced) | client-heavy | server-lite | server | server-heavy | max-throughput | dynamic
-#   route:                                      # When to look up what the rules need: on-demand (default, only if a rule needs it) | always | off
+#   route:                                      # When to look up what the rules need: on-demand (default, when a connection reaches a rule that needs it) | always | off
 #     find-process: on-demand                   # Process name and path (names of other users' processes need root or CAP_SYS_PTRACE)
 #     find-uid: on-demand                       # UID
 #     find-gid: on-demand                       # GID
 #     find-geoasn: on-demand                    # ASN database (off: rules with IP-ASN are ignored)
-#   ip-matcher: auto                            # IP rule matcher: auto (default) | binary-search | dir24-8
-#   domain-matcher: auto                        # Domain rule matcher: auto (default) | compact | fast
-#   checksum: auto                              # Checksum implementation: auto (default) | scalar | simd
-#   salamander-xor: auto                        # HY2 Salamander obfuscation implementation: auto (default) | scalar | simd
-#   gf256-fec: auto                             # ADTP GF(256) FEC codec implementation: auto (default) | scalar | simd
-#   relay-buffer-kb: 64                         # Relay buffer size (KiB, 4..=1024; default 16/32/64/128 by profile)
-#   splice-pipe-kb: 256                         # Linux splice pipe size (KiB, 16..=1024; default 64/128/256 by profile)
-#   tun-tcp-buffer-kb: 64                       # smoltcp per-TCP-connection buffer size (KiB, 8..=256; default 16/32/64/128 by profile)
-#   dir24-8-min-ranges: 64                      # Minimum IPv4 CIDR ranges to build a dir24-8 table (1..=65536, default 64)
-#   huge-pages: false                           # Enable Linux MADV_HUGEPAGE hints for large lookup tables (default follows profile)
-#   route-cache-size: 512                       # Route decision cache cap (0..=65536, 0 disables; 0 on server profiles, otherwise follows profile)
-#   route-cache-ttl-secs: 300                   # Route decision cache entry TTL in seconds (5..=3600, default 300)
-#   dns-answer-cache-size: 1024                 # Upstream DNS answer cache cap (0..=65536, 0 disables; follows profile)
-#   dns-message-cache-size: 2048                # Full DNS response message cache cap (0..=65536, 0 disables; follows profile)
-#   stats-batch-kb: 64                          # Per-connection local stats flush byte threshold (KiB, 4..=1024; follows profile)
-#   stats-batch-ops: 32                         # Per-connection local stats flush operation count threshold (1..=512; follows profile)
-#   stats-max-buckets: 1024                     # Max traffic stats dimension buckets (64..=65536; follows profile)
-#   allocator-arenas: 4                         # Allocator arena count hint (0..=128, 0 uses allocator default; follows profile)
-#   allocator-trim: true                        # Periodically trim idle heap memory to reduce RSS (follows profile)
-#   sqlite-cache-kb: 256                        # Runtime SQLite page cache cap (KiB, 64..=16384; follows profile)
-#   dynamic-scaling: false                      # Enable dynamic cache scaling for route and DNS caches (default true only for dynamic profile)
-#   dynamic-shrink-idle-secs: 120               # Idle threshold in seconds before dynamic shrink (15..=3600, default 120)
-#   dynamic-tick-secs: 30                       # Dynamic shrink check interval in seconds (5..=600, default 30)
-#   worker-threads: 0                           # Tokio worker thread count (0..=256, 0 = auto by CPU cores; startup only, follows profile)
-#   max-blocking-threads: 32                    # Tokio blocking pool thread cap (1..=512; startup only, follows profile)
-#   thread-stack-kb: 4096                       # Tokio worker thread stack size (KiB, 256..=16384; startup only, follows profile)
-#   tokio-event-interval: 61                    # Tokio I/O & timer driver poll interval ticks (1..=1024; startup only, follows profile)
-#   tokio-global-queue-interval: 31             # Tokio global queue poll interval ticks (1..=1024; startup only, follows profile)
-#   tcp-splice: true                            # Enable Linux TCP-to-TCP splice(2) zero-copy (false forces userspace relay, default true)
-#   tcp-nodelay: true                           # Set TCP_NODELAY on TCP sockets (default true)
-#   tcp-listen-backlog: 1024                    # TCP listener listen(2) backlog (16..=65535; follows profile)
-#   tcp-keepalive-secs: 0                       # TCP keepalive idle probe interval (seconds, 0..=7200, 0 disables; follows profile)
-#   tcp-recv-buffer-kb: 0                       # TCP SO_RCVBUF override (KiB, 0 or 4..=16384, 0 = kernel autotune)
-#   tcp-send-buffer-kb: 0                       # TCP SO_SNDBUF override (KiB, 0 or 4..=16384, 0 = kernel autotune)
-#   udp-recv-buffer-kb: 512                     # UDP SO_RCVBUF override (KiB, 0 or 16..=32768, 0 = kernel default; follows profile)
-#   udp-send-buffer-kb: 512                     # UDP SO_SNDBUF override (KiB, 0 or 16..=32768, 0 = kernel default; follows profile)
-#   udp-session-idle-secs: 60                   # UDP session idle timeout (seconds, 5..=3600; follows profile)
-#   udp-channel-capacity: 64                    # Per-UDP-session packet channel capacity (8..=4096; follows profile)
-#   fullcone-max-bindings: 2048                 # FullCone NAT cached port binding cap (0..=65536, 0 disables caching; follows profile)
-#   dns-max-concurrent: 1024                    # Max concurrent DNS queries (16..=65536; follows profile)
-#   probe-concurrency: 16                       # Max concurrent outbound health/latency probes (1..=256; follows profile)
-#   tun-icmp-concurrency: 256                   # Max concurrent TUN ICMP echo tasks (4..=4096; follows profile)
-#   icmp-mux-pool-size: 8                       # Warm ICMP mux tunnel cache cap per outbound (0..=128, 0 disables; follows profile)
-#   icmp-mux-idle-secs: 30                      # Warm ICMP mux tunnel idle TTL (seconds, 5..=600; follows profile)
-#   adtp-conn-window-kb: 4096                   # Default ADTP connection-level receive window (KiB, 64..=65536; overridable per node, follows profile)
-#   adtp-stream-window-kb: 1024                 # Default ADTP per-stream receive window (KiB, 16..=65536, <= conn-window; follows profile)
-#   adtp-fec-max-window: 32                     # Default ADTP FEC data shard window cap (1..=64; follows profile)
-#   adtp-replay-window: 2048                    # Default ADTP anti-replay sliding window (packets, 64..=65536; follows profile)
-#   adtp-slab-pool-kb: 2048                     # Default ADTP slab buffer pool budget (KiB, 0..=65536, 0 disables; follows profile)
+#   sniff:                                      # When to detect the protocol of a connection (all protocols of PROTOCOL rules, needs sniffer.enable)
+#     find-server-first-protocol: on-demand     # on-demand (default, when a connection reaches a PROTOCOL or LUA rule; may wait if the server speaks first) | always | off
+#   ip-matcher: profile                         # IP rule matcher: binary-search | dir24-8
+#   domain-matcher: profile                     # Domain rule matcher: compact | fast
+#   checksum: profile                           # Checksum implementation: auto (detect CPU) | scalar | simd
+#   salamander-xor: profile                     # HY2 Salamander obfuscation implementation: auto (detect CPU) | scalar | simd
+#   gf256-fec: profile                          # ADTP GF(256) FEC codec implementation: auto (detect CPU) | scalar | simd
+#   relay-buffer-kb: profile                    # Relay buffer size (KiB, 4..=1024)
+#   splice-pipe-kb: profile                     # Linux splice pipe size (KiB, 16..=1024)
+#   tun-tcp-buffer-kb: profile                  # smoltcp per-TCP-connection buffer size (KiB, 8..=256)
+#   dir24-8-min-ranges: profile                 # Minimum IPv4 CIDR ranges to build a dir24-8 table (1..=65536)
+#   huge-pages: profile                         # Enable Linux MADV_HUGEPAGE hints for large lookup tables
+#   route-cache-size: profile                   # Route decision cache cap (0..=65536, 0 disables)
+#   route-cache-ttl-secs: profile               # Route decision cache entry TTL in seconds (5..=3600)
+#   dns-answer-cache-size: profile              # Upstream DNS answer cache cap (0..=65536, 0 disables)
+#   dns-message-cache-size: profile             # Full DNS response message cache cap (0..=65536, 0 disables)
+#   stats-batch-kb: profile                     # Per-connection local stats flush byte threshold (KiB, 4..=1024)
+#   stats-batch-ops: profile                    # Per-connection local stats flush operation count threshold (1..=512)
+#   stats-max-buckets: profile                  # Max traffic stats dimension buckets (64..=65536)
+#   allocator-arenas: profile                   # Allocator arena count hint (0..=128, 0 uses allocator default)
+#   allocator-trim: profile                     # Periodically trim idle heap memory to reduce RSS
+#   sqlite-cache-kb: profile                    # Runtime SQLite page cache cap (KiB, 64..=16384)
+#   dynamic-scaling: profile                    # Enable dynamic cache scaling for route and DNS caches
+#   dynamic-shrink-idle-secs: profile           # Idle threshold in seconds before dynamic shrink (15..=3600)
+#   dynamic-tick-secs: profile                  # Dynamic shrink check interval in seconds (5..=600)
+#   worker-threads: profile                     # Tokio worker thread count (0..=256, 0 = auto by CPU cores; startup only)
+#   max-blocking-threads: profile               # Tokio blocking pool thread cap (1..=512; startup only)
+#   thread-stack-kb: profile                    # Tokio worker thread stack size (KiB, 256..=16384; startup only)
+#   tokio-event-interval: profile               # Tokio I/O & timer driver poll interval ticks (1..=1024; startup only)
+#   tokio-global-queue-interval: profile        # Tokio global queue poll interval ticks (1..=1024; startup only)
+#   tcp-splice: profile                         # Enable Linux TCP-to-TCP splice(2) zero-copy (false forces userspace relay)
+#   tcp-nodelay: profile                        # Set TCP_NODELAY on TCP sockets
+#   tcp-listen-backlog: profile                 # TCP listener listen(2) backlog (16..=65535)
+#   tcp-keepalive-secs: profile                 # TCP keepalive idle probe interval (seconds, 0..=7200, 0 disables)
+#   tcp-recv-buffer-kb: profile                 # TCP SO_RCVBUF override (KiB, 0 or 4..=16384, 0 = kernel autotune)
+#   tcp-send-buffer-kb: profile                 # TCP SO_SNDBUF override (KiB, 0 or 4..=16384, 0 = kernel autotune)
+#   udp-recv-buffer-kb: profile                 # UDP SO_RCVBUF override (KiB, 0 or 16..=32768, 0 = kernel default)
+#   udp-send-buffer-kb: profile                 # UDP SO_SNDBUF override (KiB, 0 or 16..=32768, 0 = kernel default)
+#   udp-session-idle-secs: profile              # UDP session idle timeout (seconds, 5..=3600)
+#   udp-channel-capacity: profile               # Per-UDP-session packet channel capacity (8..=4096)
+#   fullcone-max-bindings: profile              # FullCone NAT cached port binding cap (0..=65536, 0 disables caching)
+#   dns-max-concurrent: profile                 # Max concurrent DNS queries (16..=65536)
+#   probe-concurrency: profile                  # Max concurrent outbound health/latency probes (1..=256)
+#   tun-icmp-concurrency: profile               # Max concurrent TUN ICMP echo tasks (4..=4096)
+#   icmp-mux-pool-size: profile                 # Warm ICMP mux tunnel cache cap per outbound (0..=128, 0 disables)
+#   icmp-mux-idle-secs: profile                 # Warm ICMP mux tunnel idle TTL (seconds, 5..=600)
+#   adtp-conn-window-kb: profile                # Default ADTP connection-level receive window (KiB, 64..=65536; overridable per node)
+#   adtp-stream-window-kb: profile              # Default ADTP per-stream receive window (KiB, 16..=65536, <= conn-window)
+#   adtp-fec-max-window: profile                # Default ADTP FEC data shard window cap (1..=64)
+#   adtp-replay-window: profile                 # Default ADTP anti-replay sliding window (packets, 64..=65536)
+#   adtp-slab-pool-kb: profile                  # Default ADTP slab buffer pool budget (KiB, 0..=65536, 0 disables)
 
 config:                                         # Global core runtime parameters
-  data-dir: .                                   # Directory for Geo data, RULE-SET, Lua scripts and runtime databases (select.db/config.db/history.db/stat.db/route.db); resolved relative to this file (default .)
+  data-dir: .                                   # Directory for Geo data, RULE-SET, Lua scripts and runtime databases; resolved relative to this file (default .)
   mode: rule                                    # Routing mode: rule (default, follow route rules) | global (use GLOBAL select group) | direct (all direct)
   log-level: info                               # Log level: debug | info (default) | warning | error | silent (used when RUST_LOG is unset)
   persist:                                      # What to save to databases in data-dir
     test-history: false                         # Node and group latency test history, to history.db (max 10 entries per target, default false)
     runtime-config: false                       # Runtime parameters changed via PATCH /configs, to config.db (default false)
+    route: true                                 # Route rules added through the API, to route.db (default true)
   enable-unified-delay: false                   # Exclude connect and handshake time from latency tests, measure a single HTTP round-trip RTT only (default false)
   # on-unprivileged: error                      # [optional] Fallback policy when unprivileged: error (default) | degrade | object block
   # on-unprivileged:
@@ -657,6 +660,14 @@ outbounds:                                      # Outbound node list (DIRECT and
     #   bbr-profile: aggressive                 # eBPF BBR profile: conservative | standard (default) | aggressive | insane
     #   warm-start: false                       # Direct reaches many targets; false keeps them out of the shared warm start history (default true)
 
+  # - name: LAB                                 # [optional] Experimental direct outbound that changes the first packets to avoid DPI; all options are off by default
+  #   type: direct-lab                          # Outbound type: direct-lab (also accepts the binding, happy-eyeballs and tcp-congestion fields of direct)
+  #   tls-record-clienthello-split:             # Split the TLS ClientHello into several TLS records
+  #     enable: true                            # Default false
+  #     position: sni-mid                       # Where to split: a number of bytes, a name or a list (default sni-mid)
+  #   tcp-split: true                           # Send the first message in several TCP segments (default false)
+  #   tcp-oob: false                            # Insert one byte of TCP urgent data (default false)
+
   - name: REJECT                                # Outbound name
     type: reject                                # Outbound type: reject (drops the connection immediately; binding and dial parameters are not configurable)
 
@@ -995,7 +1006,7 @@ dns:                                            # Built-in Fake-IP DNS service a
   # fake-ip-filter: ['localhost', '*.home.arpa', '+.lan', 'GEOSITE,private'] # [optional] Domain patterns exempt from Fake-IP that return real IPs (* matches one label, +. matches the apex and all subdomains), or domain rules without a target
   # base-ns:                                    # [optional] Bootstrap DNS for resolving domain-form upstream DNS servers (IP, local or system only; defaults to such entries of ns)
   #   - '223.5.5.5'                             # UDP bootstrap DNS IP (default port 53)
-  # ns:                                         # [optional] Upstream DNS for direct and fake-ip-filter domains (supports local/system, IP[:port], udp://, tcp://, tls://, https://, http://, quic://, ts://<Tailscale outbound>; TLS types accept ?sni=&ca=&skip-cert-verify=)
+  # ns:                                         # [optional] Upstream DNS for direct and fake-ip-filter domains (supports local/system, IP[:port], udp://, tcp://, tls://, https://, http://, quic://, ts://<Tailscale outbound>, lab://; TLS types accept ?sni=&ca=&skip-cert-verify=)
   #   - local                                   # Use the system resolver (A/AAAA only)
   # dns-route: follow-route                     # [optional] Outbound that carries ns queries: follow-route (default, same as route for the domain) | list of domain rules with a target
   # proxy-ns:                                   # [optional] Upstream DNS list for when the proxy control plane or rules need remote / pollution-resistant resolution (defaults to ns)
@@ -1019,6 +1030,8 @@ dns:                                            # Built-in Fake-IP DNS service a
     enable-sliding: true                        # Slide retention forward on reverse-lookup hits (default true)
     capacity: 65536                             # Max active domain leases (> 0, default 65536)
     # database: ./fake-ip.sqlite                # [optional] SQLite persistence file path for Fake-IP leases (resolved relative to the config file; in-memory only if omitted)
+  # lab:                                        # [optional] How queries to lab:// servers in ns are written (experimental)
+  #   strategy: split-labels-pointer            # Default split-labels-pointer; see the dns page for all strategies
   hosts:                                        # Static Hosts mapping configuration
     enable: false                               # Enable Hosts resolution (default false; when on, entries are checked first, then system hosts)
     enable-system: false                        # Load system /etc/hosts (default false)
@@ -1050,9 +1063,10 @@ dns:                                            # Built-in Fake-IP DNS service a
 
 # mitm:                                         # [optional] Local HTTPS MITM decryption and HTTP(S) rewrite engine (off by default, zero overhead)
 #   enable: false                               # Enable MITM decryption and rewriting (default false)
+#   persist: true                               # Save hosts and rules added through the API to mitm.db (default true)
 #   # ca-cert: ./mitm-ca.crt                    # [optional] Custom root certificate path (must pair with ca-key; mitm-ca.crt/key are auto-generated in data-dir if omitted)
 #   # ca-key: ./mitm-ca.key                     # [optional] Custom root certificate private key path
-#   # cert-db: ./mitm-certs.db                  # [optional] Database path for the persistent cache of issued leaf certificates
+#   # cert-db: ./mitm-certs.db                  # [optional] Database path for the generated CA and its private key (default <data-dir>/cert.db)
 #   hosts: ['api.example.com', '*.debug.example.org'] # Hostnames to decrypt via TLS MITM (exact names, *.subdomain, *suffix, *, IP)
 #   excluded-hosts: ['pin.debug.example.org']   # Hosts exempt from MITM decryption (takes precedence over hosts)
 #   skip-cert-verify: false                     # Skip certificate verification when MITM connects to the upstream origin (default false)
@@ -1073,6 +1087,7 @@ dns:                                            # Built-in Fake-IP DNS service a
 
 # capture:                                      # [optional] HTTP / MITM HTTPS message ring-buffer capture (can also be toggled live via PATCH /capture/status)
 #   enable: false                               # Enable message capture by default (default false)
+#   persist: true                               # Save records to capture.db (default true)
 #   max-entries: 500                            # Max sessions kept in memory / capture store (1..=10000, default 500)
 #   max-body-size: 65536                        # Truncation limit in bytes per recorded request or response body (0..=4194304, default 64 KiB)
 

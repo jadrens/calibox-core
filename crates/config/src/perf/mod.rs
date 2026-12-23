@@ -1,4 +1,5 @@
 mod profiles;
+mod value;
 
 #[cfg(test)]
 mod tests;
@@ -6,7 +7,9 @@ mod tests;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
+use ProfileOr::Set;
 use profiles::ProfileDefaults;
+pub use value::ProfileOr;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -26,35 +29,16 @@ pub enum PerfProfile {
     Dynamic,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum IpMatcherMode {
-    #[default]
-    Auto,
-    BinarySearch,
-    #[serde(rename = "dir24-8")]
-    Dir24_8,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum DomainMatcherMode {
-    #[default]
-    Auto,
-    Compact,
-    Fast,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SimdMode {
-    #[default]
+    /// `Simd` if the CPU supports it.
     Auto,
     Scalar,
     Simd,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ResolvedIpMatcher {
     BinarySearch,
@@ -62,7 +46,7 @@ pub enum ResolvedIpMatcher {
     Dir24_8,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ResolvedDomainMatcher {
     Compact,
@@ -108,63 +92,71 @@ pub struct RoutePerfConfig {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct SniffPerfConfig {
+    /// Detects every protocol that `PROTOCOL` knows. Where the server speaks first, this waits.
+    pub find_server_first_protocol: FindMode,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct PerfConfig {
     pub profile: PerfProfile,
     pub route: RoutePerfConfig,
-    pub ip_matcher: IpMatcherMode,
-    pub domain_matcher: DomainMatcherMode,
-    pub checksum: SimdMode,
-    pub salamander_xor: SimdMode,
-    pub gf256_fec: SimdMode,
-    pub relay_buffer_kb: Option<usize>,
-    pub splice_pipe_kb: Option<usize>,
-    pub tun_tcp_buffer_kb: Option<usize>,
-    pub dir24_8_min_ranges: Option<usize>,
-    pub huge_pages: Option<bool>,
-    pub route_cache_size: Option<usize>,
-    pub route_cache_ttl_secs: Option<u64>,
-    pub dns_answer_cache_size: Option<usize>,
-    pub dns_message_cache_size: Option<usize>,
-    pub stats_batch_kb: Option<usize>,
-    pub stats_batch_ops: Option<u16>,
-    pub stats_max_buckets: Option<usize>,
-    pub allocator_arenas: Option<usize>,
-    pub allocator_trim: Option<bool>,
-    pub sqlite_cache_kb: Option<usize>,
-    pub dynamic_scaling: Option<bool>,
-    pub dynamic_shrink_idle_secs: Option<u64>,
-    pub dynamic_tick_secs: Option<u64>,
+    pub sniff: SniffPerfConfig,
+    pub ip_matcher: ProfileOr<ResolvedIpMatcher>,
+    pub domain_matcher: ProfileOr<ResolvedDomainMatcher>,
+    pub checksum: ProfileOr<SimdMode>,
+    pub salamander_xor: ProfileOr<SimdMode>,
+    pub gf256_fec: ProfileOr<SimdMode>,
+    pub relay_buffer_kb: ProfileOr<usize>,
+    pub splice_pipe_kb: ProfileOr<usize>,
+    pub tun_tcp_buffer_kb: ProfileOr<usize>,
+    pub dir24_8_min_ranges: ProfileOr<usize>,
+    pub huge_pages: ProfileOr<bool>,
+    pub route_cache_size: ProfileOr<usize>,
+    pub route_cache_ttl_secs: ProfileOr<u64>,
+    pub dns_answer_cache_size: ProfileOr<usize>,
+    pub dns_message_cache_size: ProfileOr<usize>,
+    pub stats_batch_kb: ProfileOr<usize>,
+    pub stats_batch_ops: ProfileOr<u16>,
+    pub stats_max_buckets: ProfileOr<usize>,
+    pub allocator_arenas: ProfileOr<usize>,
+    pub allocator_trim: ProfileOr<bool>,
+    pub sqlite_cache_kb: ProfileOr<usize>,
+    pub dynamic_scaling: ProfileOr<bool>,
+    pub dynamic_shrink_idle_secs: ProfileOr<u64>,
+    pub dynamic_tick_secs: ProfileOr<u64>,
     // Tokio runtime & scheduler tuning
-    pub worker_threads: Option<usize>,
-    pub max_blocking_threads: Option<usize>,
-    pub thread_stack_kb: Option<usize>,
-    pub tokio_event_interval: Option<u32>,
-    pub tokio_global_queue_interval: Option<u32>,
+    pub worker_threads: ProfileOr<usize>,
+    pub max_blocking_threads: ProfileOr<usize>,
+    pub thread_stack_kb: ProfileOr<usize>,
+    pub tokio_event_interval: ProfileOr<u32>,
+    pub tokio_global_queue_interval: ProfileOr<u32>,
     // Kernel socket & zero-copy datapath tuning
-    pub tcp_splice: Option<bool>,
-    pub tcp_nodelay: Option<bool>,
-    pub tcp_listen_backlog: Option<u32>,
-    pub tcp_keepalive_secs: Option<u32>,
-    pub tcp_recv_buffer_kb: Option<usize>,
-    pub tcp_send_buffer_kb: Option<usize>,
-    pub udp_recv_buffer_kb: Option<usize>,
-    pub udp_send_buffer_kb: Option<usize>,
+    pub tcp_splice: ProfileOr<bool>,
+    pub tcp_nodelay: ProfileOr<bool>,
+    pub tcp_listen_backlog: ProfileOr<u32>,
+    pub tcp_keepalive_secs: ProfileOr<u32>,
+    pub tcp_recv_buffer_kb: ProfileOr<usize>,
+    pub tcp_send_buffer_kb: ProfileOr<usize>,
+    pub udp_recv_buffer_kb: ProfileOr<usize>,
+    pub udp_send_buffer_kb: ProfileOr<usize>,
     // UDP session queues & FullCone NAT tuning
-    pub udp_session_idle_secs: Option<u64>,
-    pub udp_channel_capacity: Option<usize>,
-    pub fullcone_max_bindings: Option<usize>,
+    pub udp_session_idle_secs: ProfileOr<u64>,
+    pub udp_channel_capacity: ProfileOr<usize>,
+    pub fullcone_max_bindings: ProfileOr<usize>,
     // Concurrency & warm tunnel pools
-    pub dns_max_concurrent: Option<usize>,
-    pub probe_concurrency: Option<usize>,
-    pub tun_icmp_concurrency: Option<usize>,
-    pub icmp_mux_pool_size: Option<usize>,
-    pub icmp_mux_idle_secs: Option<u64>,
+    pub dns_max_concurrent: ProfileOr<usize>,
+    pub probe_concurrency: ProfileOr<usize>,
+    pub tun_icmp_concurrency: ProfileOr<usize>,
+    pub icmp_mux_pool_size: ProfileOr<usize>,
+    pub icmp_mux_idle_secs: ProfileOr<u64>,
     // Global ADTP transport defaults (inheritable by per-node `transport.config.perf`)
-    pub adtp_conn_window_kb: Option<usize>,
-    pub adtp_stream_window_kb: Option<usize>,
-    pub adtp_fec_max_window: Option<u8>,
-    pub adtp_replay_window: Option<usize>,
-    pub adtp_slab_pool_kb: Option<usize>,
+    pub adtp_conn_window_kb: ProfileOr<usize>,
+    pub adtp_stream_window_kb: ProfileOr<usize>,
+    pub adtp_fec_max_window: ProfileOr<u8>,
+    pub adtp_replay_window: ProfileOr<usize>,
+    pub adtp_slab_pool_kb: ProfileOr<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -172,6 +164,7 @@ pub struct PerfConfig {
 pub struct ResolvedPerf {
     pub profile: PerfProfile,
     pub route: RoutePerfConfig,
+    pub sniff: SniffPerfConfig,
     pub ip_matcher: ResolvedIpMatcher,
     pub domain_matcher: ResolvedDomainMatcher,
     pub checksum: ResolvedSimd,
@@ -232,19 +225,19 @@ pub struct ResolvedPerf {
 }
 
 fn cache_bounds(
-    override_max: Option<usize>,
+    size: ProfileOr<usize>,
     default_min: usize,
     default_max: usize,
     dynamic: bool,
 ) -> (usize, usize) {
-    let max = override_max.unwrap_or(default_max);
+    let max = size.unwrap_or(default_max);
     if max == 0 {
         return (0, 0);
     }
     if !dynamic {
         return (max, max);
     }
-    if override_max.is_some() {
+    if matches!(size, Set(_)) {
         return ((max / 16).clamp(16.min(max), max), max);
     }
     if default_min == default_max {
@@ -275,217 +268,217 @@ pub fn cpu_supports_simd() -> bool {
 impl PerfConfig {
     pub fn validate(&self) -> Result<()> {
         let d = ProfileDefaults::for_profile(self.profile);
-        if let Some(kb) = self.relay_buffer_kb {
+        if let Set(kb) = self.relay_buffer_kb {
             ensure!(
                 (4..=1024).contains(&kb),
                 "perf.relay-buffer-kb must be between 4 and 1024"
             );
         }
-        if let Some(kb) = self.splice_pipe_kb {
+        if let Set(kb) = self.splice_pipe_kb {
             ensure!(
                 (16..=1024).contains(&kb),
                 "perf.splice-pipe-kb must be between 16 and 1024"
             );
         }
-        if let Some(kb) = self.tun_tcp_buffer_kb {
+        if let Set(kb) = self.tun_tcp_buffer_kb {
             ensure!(
                 (8..=256).contains(&kb),
                 "perf.tun-tcp-buffer-kb must be between 8 and 256"
             );
         }
-        if let Some(ranges) = self.dir24_8_min_ranges {
+        if let Set(ranges) = self.dir24_8_min_ranges {
             ensure!(
                 (1..=65536).contains(&ranges),
                 "perf.dir24-8-min-ranges must be between 1 and 65536"
             );
         }
-        if let Some(size) = self.route_cache_size {
+        if let Set(size) = self.route_cache_size {
             ensure!(
                 size <= 65536,
                 "perf.route-cache-size must be between 0 and 65536"
             );
         }
-        if let Some(secs) = self.route_cache_ttl_secs {
+        if let Set(secs) = self.route_cache_ttl_secs {
             ensure!(
                 (5..=3600).contains(&secs),
                 "perf.route-cache-ttl-secs must be between 5 and 3600"
             );
         }
-        if let Some(size) = self.dns_answer_cache_size {
+        if let Set(size) = self.dns_answer_cache_size {
             ensure!(
                 size <= 65536,
                 "perf.dns-answer-cache-size must be between 0 and 65536"
             );
         }
-        if let Some(size) = self.dns_message_cache_size {
+        if let Set(size) = self.dns_message_cache_size {
             ensure!(
                 size <= 65536,
                 "perf.dns-message-cache-size must be between 0 and 65536"
             );
         }
-        if let Some(kb) = self.stats_batch_kb {
+        if let Set(kb) = self.stats_batch_kb {
             ensure!(
                 (4..=1024).contains(&kb),
                 "perf.stats-batch-kb must be between 4 and 1024"
             );
         }
-        if let Some(ops) = self.stats_batch_ops {
+        if let Set(ops) = self.stats_batch_ops {
             ensure!(
                 (1..=512).contains(&ops),
                 "perf.stats-batch-ops must be between 1 and 512"
             );
         }
-        if let Some(buckets) = self.stats_max_buckets {
+        if let Set(buckets) = self.stats_max_buckets {
             ensure!(
                 (64..=65536).contains(&buckets),
                 "perf.stats-max-buckets must be between 64 and 65536"
             );
         }
-        if let Some(arenas) = self.allocator_arenas {
+        if let Set(arenas) = self.allocator_arenas {
             ensure!(
                 arenas <= 128,
                 "perf.allocator-arenas must be between 0 and 128"
             );
         }
-        if let Some(kb) = self.sqlite_cache_kb {
+        if let Set(kb) = self.sqlite_cache_kb {
             ensure!(
                 (64..=16384).contains(&kb),
                 "perf.sqlite-cache-kb must be between 64 and 16384"
             );
         }
-        if let Some(secs) = self.dynamic_shrink_idle_secs {
+        if let Set(secs) = self.dynamic_shrink_idle_secs {
             ensure!(
                 (15..=3600).contains(&secs),
                 "perf.dynamic-shrink-idle-secs must be between 15 and 3600"
             );
         }
-        if let Some(secs) = self.dynamic_tick_secs {
+        if let Set(secs) = self.dynamic_tick_secs {
             ensure!(
                 (5..=600).contains(&secs),
                 "perf.dynamic-tick-secs must be between 5 and 600"
             );
         }
-        if let Some(threads) = self.worker_threads {
+        if let Set(threads) = self.worker_threads {
             ensure!(
                 threads <= 256,
                 "perf.worker-threads must be between 0 and 256"
             );
         }
-        if let Some(threads) = self.max_blocking_threads {
+        if let Set(threads) = self.max_blocking_threads {
             ensure!(
                 (1..=512).contains(&threads),
                 "perf.max-blocking-threads must be between 1 and 512"
             );
         }
-        if let Some(kb) = self.thread_stack_kb {
+        if let Set(kb) = self.thread_stack_kb {
             ensure!(
                 (256..=16384).contains(&kb),
                 "perf.thread-stack-kb must be between 256 and 16384"
             );
         }
-        if let Some(interval) = self.tokio_event_interval {
+        if let Set(interval) = self.tokio_event_interval {
             ensure!(
                 (1..=1024).contains(&interval),
                 "perf.tokio-event-interval must be between 1 and 1024"
             );
         }
-        if let Some(interval) = self.tokio_global_queue_interval {
+        if let Set(interval) = self.tokio_global_queue_interval {
             ensure!(
                 (1..=1024).contains(&interval),
                 "perf.tokio-global-queue-interval must be between 1 and 1024"
             );
         }
-        if let Some(backlog) = self.tcp_listen_backlog {
+        if let Set(backlog) = self.tcp_listen_backlog {
             ensure!(
                 (16..=65535).contains(&backlog),
                 "perf.tcp-listen-backlog must be between 16 and 65535"
             );
         }
-        if let Some(secs) = self.tcp_keepalive_secs {
+        if let Set(secs) = self.tcp_keepalive_secs {
             ensure!(
                 secs <= 7200,
                 "perf.tcp-keepalive-secs must be between 0 and 7200"
             );
         }
-        if let Some(kb) = self.tcp_recv_buffer_kb {
+        if let Set(kb) = self.tcp_recv_buffer_kb {
             ensure!(
                 kb == 0 || (4..=16384).contains(&kb),
                 "perf.tcp-recv-buffer-kb must be 0 or between 4 and 16384"
             );
         }
-        if let Some(kb) = self.tcp_send_buffer_kb {
+        if let Set(kb) = self.tcp_send_buffer_kb {
             ensure!(
                 kb == 0 || (4..=16384).contains(&kb),
                 "perf.tcp-send-buffer-kb must be 0 or between 4 and 16384"
             );
         }
-        if let Some(kb) = self.udp_recv_buffer_kb {
+        if let Set(kb) = self.udp_recv_buffer_kb {
             ensure!(
                 kb == 0 || (16..=32768).contains(&kb),
                 "perf.udp-recv-buffer-kb must be 0 or between 16 and 32768"
             );
         }
-        if let Some(kb) = self.udp_send_buffer_kb {
+        if let Set(kb) = self.udp_send_buffer_kb {
             ensure!(
                 kb == 0 || (16..=32768).contains(&kb),
                 "perf.udp-send-buffer-kb must be 0 or between 16 and 32768"
             );
         }
-        if let Some(secs) = self.udp_session_idle_secs {
+        if let Set(secs) = self.udp_session_idle_secs {
             ensure!(
                 (5..=3600).contains(&secs),
                 "perf.udp-session-idle-secs must be between 5 and 3600"
             );
         }
-        if let Some(cap) = self.udp_channel_capacity {
+        if let Set(cap) = self.udp_channel_capacity {
             ensure!(
                 (8..=4096).contains(&cap),
                 "perf.udp-channel-capacity must be between 8 and 4096"
             );
         }
-        if let Some(max) = self.fullcone_max_bindings {
+        if let Set(max) = self.fullcone_max_bindings {
             ensure!(
                 max <= 65536,
                 "perf.fullcone-max-bindings must be between 0 and 65536"
             );
         }
-        if let Some(max) = self.dns_max_concurrent {
+        if let Set(max) = self.dns_max_concurrent {
             ensure!(
                 (16..=65536).contains(&max),
                 "perf.dns-max-concurrent must be between 16 and 65536"
             );
         }
-        if let Some(max) = self.probe_concurrency {
+        if let Set(max) = self.probe_concurrency {
             ensure!(
                 (1..=256).contains(&max),
                 "perf.probe-concurrency must be between 1 and 256"
             );
         }
-        if let Some(max) = self.tun_icmp_concurrency {
+        if let Set(max) = self.tun_icmp_concurrency {
             ensure!(
                 (4..=4096).contains(&max),
                 "perf.tun-icmp-concurrency must be between 4 and 4096"
             );
         }
-        if let Some(pool) = self.icmp_mux_pool_size {
+        if let Set(pool) = self.icmp_mux_pool_size {
             ensure!(
                 pool <= 128,
                 "perf.icmp-mux-pool-size must be between 0 and 128"
             );
         }
-        if let Some(secs) = self.icmp_mux_idle_secs {
+        if let Set(secs) = self.icmp_mux_idle_secs {
             ensure!(
                 (5..=600).contains(&secs),
                 "perf.icmp-mux-idle-secs must be between 5 and 600"
             );
         }
-        if let Some(kb) = self.adtp_conn_window_kb {
+        if let Set(kb) = self.adtp_conn_window_kb {
             ensure!(
                 (64..=65536).contains(&kb),
                 "perf.adtp-conn-window-kb must be between 64 and 65536"
             );
         }
-        if let Some(kb) = self.adtp_stream_window_kb {
+        if let Set(kb) = self.adtp_stream_window_kb {
             ensure!(
                 (16..=65536).contains(&kb),
                 "perf.adtp-stream-window-kb must be between 16 and 65536"
@@ -496,19 +489,19 @@ impl PerfConfig {
                 "perf.adtp-stream-window-kb cannot exceed perf.adtp-conn-window-kb"
             );
         }
-        if let Some(win) = self.adtp_fec_max_window {
+        if let Set(win) = self.adtp_fec_max_window {
             ensure!(
                 (1..=64).contains(&win),
                 "perf.adtp-fec-max-window must be between 1 and 64"
             );
         }
-        if let Some(win) = self.adtp_replay_window {
+        if let Set(win) = self.adtp_replay_window {
             ensure!(
                 (64..=65536).contains(&win),
                 "perf.adtp-replay-window must be between 64 and 65536"
             );
         }
-        if let Some(kb) = self.adtp_slab_pool_kb {
+        if let Set(kb) = self.adtp_slab_pool_kb {
             ensure!(
                 kb <= 65536,
                 "perf.adtp-slab-pool-kb must be between 0 and 65536"
@@ -528,27 +521,8 @@ impl PerfConfig {
         } else {
             ResolvedSimd::Scalar
         };
-        let ip_matcher = match self.ip_matcher {
-            IpMatcherMode::Auto => d.ip_matcher,
-            IpMatcherMode::BinarySearch => ResolvedIpMatcher::BinarySearch,
-            IpMatcherMode::Dir24_8 => ResolvedIpMatcher::Dir24_8,
-        };
-        let domain_matcher = match self.domain_matcher {
-            DomainMatcherMode::Auto => d.domain_matcher,
-            DomainMatcherMode::Compact => ResolvedDomainMatcher::Compact,
-            DomainMatcherMode::Fast => ResolvedDomainMatcher::Fast,
-        };
-        let checksum = match self.checksum {
-            SimdMode::Auto => auto_simd,
-            SimdMode::Scalar => ResolvedSimd::Scalar,
-            SimdMode::Simd => ResolvedSimd::Simd,
-        };
-        let salamander_xor = match self.salamander_xor {
-            SimdMode::Auto => auto_simd,
-            SimdMode::Scalar => ResolvedSimd::Scalar,
-            SimdMode::Simd => ResolvedSimd::Simd,
-        };
-        let gf256_fec = match self.gf256_fec {
+        // The SIMD fields are `auto` on every profile.
+        let simd = |mode: ProfileOr<SimdMode>| match mode.unwrap_or(SimdMode::Auto) {
             SimdMode::Auto => auto_simd,
             SimdMode::Scalar => ResolvedSimd::Scalar,
             SimdMode::Simd => ResolvedSimd::Simd,
@@ -583,16 +557,17 @@ impl PerfConfig {
         let adtp_conn_window_kb = self.adtp_conn_window_kb.unwrap_or(d.adtp_conn_window_kb);
         let adtp_stream_window_kb = self
             .adtp_stream_window_kb
-            .unwrap_or_else(|| d.adtp_stream_window_kb.min(adtp_conn_window_kb));
+            .unwrap_or(d.adtp_stream_window_kb.min(adtp_conn_window_kb));
         let adtp_slab_pool_kb = self.adtp_slab_pool_kb.unwrap_or(d.adtp_slab_pool_kb);
         ResolvedPerf {
             profile: self.profile,
             route: self.route,
-            ip_matcher,
-            domain_matcher,
-            checksum,
-            salamander_xor,
-            gf256_fec,
+            sniff: self.sniff,
+            ip_matcher: self.ip_matcher.unwrap_or(d.ip_matcher),
+            domain_matcher: self.domain_matcher.unwrap_or(d.domain_matcher),
+            checksum: simd(self.checksum),
+            salamander_xor: simd(self.salamander_xor),
+            gf256_fec: simd(self.gf256_fec),
             relay_buffer_bytes: relay_buffer_kb * 1024,
             splice_pipe_bytes: splice_pipe_kb * 1024,
             tun_tcp_buffer_bytes: (tun_tcp_buffer_kb * 1024) as u32,

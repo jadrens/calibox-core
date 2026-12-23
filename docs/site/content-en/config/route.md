@@ -63,6 +63,19 @@ On Android, `PROCESS-PATH` and `PROCESS-PATH-REGEX` are accepted but never match
 
 Any top-level rule can carry a bandwidth weight and a rate limit after `TARGET`, e.g. `DOMAIN,api.example.org,proxy,p100:l100MiB2`. See [qos](/docs/config/qos/).
 
+## Order and Speed
+
+The first matching rule decides. Information is only looked up when a connection reaches a rule that needs it, so put rules without a lookup first:
+
+| Rules | Lookup |
+| --- | --- |
+| Domains, ports, inbounds, `RULE-SET` with domains, destination IPs with `no-resolve` | None |
+| `PROCESS-*`, `UID`, `GID`, `FWMARK` | The local process |
+| `PROTOCOL`, `LUA` | The first data of the client, if `sniffer.enable` is set |
+| Destination IPs without `no-resolve` | DNS, if the destination is a domain |
+
+Within a logical rule the order does not matter: `AND,((PROCESS-NAME,curl),(DST-PORT,443))` looks up the process only for port 443. Many `DOMAIN`, `DOMAIN-SUFFIX` or `PROCESS-*` rules are about as fast as one.
+
 ## Sub-rules
 
 ```yaml
@@ -103,9 +116,9 @@ A file can contain further `SUB-RULE` rules, but not `SLOT`.
 
 `PROTOCOL` needs [`sniffer.enable`](/docs/config/sniffer/). Without it, the rule never matches.
 
-- With such a rule, the first data of every connection is checked, on all ports. `sniffer.sniff` only limits where domains are read. `skip-src-address` and `skip-dst-address` still apply.
+- The first data of a connection is checked when it reaches such a rule or a `LUA` rule, on all ports. [`perf.sniff`](/docs/config/perf/#perf-sniff) can change that. `sniffer.sniff` only limits where domains are read. `skip-src-address` and `skip-dst-address` still apply.
 - `tls`, `http`, `ssh` and `dns` are recognized over TCP, `quic`, `dtls` and `dns` over UDP, and `stun` over both.
-- If the server speaks first, as in SMTP or MySQL, the connection is delayed by `sniffer.timeout` (`100` ms by default).
+- If the server speaks first, a connection that reaches the rule waits. It waits about `10` ms on the [usual ports](/docs/config/sniffer/#defaults-order) of such protocols, and `sniffer.timeout` (`100` ms by default) on other ports. SSH clients usually send first and do not wait. To avoid the wait, decide the connection with an earlier rule such as `DST-PORT,25/3306,DIRECT`.
 - DNS queries that the core answers itself (`dns.enable-dns-hijack`) never reach `route`.
 
 ## ASN Database
