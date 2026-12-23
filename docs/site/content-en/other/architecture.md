@@ -5,7 +5,7 @@ sidebar_position: 4
 
 # Architecture & Build
 
-`calibox-core` is written in Rust 2024 Edition. It consists of 19 workspace crates (`crates/*`) and 1 root runtime crate (`src/`). The shared ABI (`Flow`, `Stream`, `Handler`) is defined in `crates/core/src/lib.rs`.
+`calibox-core` is written in Rust 2024 Edition. It consists of 22 workspace crates (`crates/*`) and 1 root runtime crate (`src/`). The shared ABI (`Flow`, `Stream`, `Handler`) is defined in `crates/core/src/lib.rs`.
 
 ## Data Flow
 
@@ -30,7 +30,7 @@ Client / Kernel
 | Layer | Crates | Role |
 | --- | --- | --- |
 | L0 Contracts & Engines | `calibox-transport` (`crates/core`), `calibox-reality`, `calibox-group`, `calibox-sniffer`, `calibox-route`, `calibox-qos`, `calibox-mitm`, `calibox-webapi` | ABI, REALITY, groups, sniffing, rules/LuaJIT, MITM, controller |
-| L1 Platform & Transport | `calibox-linux`, `calibox-tun`, `calibox-proxy`, `calibox-dns`, `calibox-hy2`, `calibox-adtp`, `calibox-wireguard`, `calibox-tailscale` | Linux capabilities, TUN/Netlink, local proxy, DNS, HY2, ADTP, WireGuard, Tailscale |
+| L1 Platform & Transport | `calibox-linux`, `calibox-tun`, `calibox-proxy`, `calibox-dns`, `calibox-hy2`, `calibox-adtp`, `calibox-wireguard`, `calibox-tailscale`, `calibox-tcp-cc` | Linux capabilities, TUN/Netlink, local proxy, DNS, HY2, ADTP, WireGuard, Tailscale |
 | L2 Config & Protocols | `calibox-config`, `calibox-dirtls`, `calibox-ss` | 15-block YAML schema, VLESS/DirTLS/XHTTP, SS/SS2022 |
 | L3 Assembly | `calibox-inbound`, `calibox-outbound` | Inbound listener factory (`tproxy`), outbound builder & chaining |
 | L4 Runtime | `calibox-core` (`src/`) | Engine, reload, dialer graph, metering, SQLite, CLI, Android ABI |
@@ -51,6 +51,7 @@ The runtime follows these rules:
 | `routing-mark` (`SO_MARK`) | `CAP_NET_ADMIN` or `CAP_NET_RAW` |
 | `proxy.tun` device / `auto-route` / `auto-redirect` / `tproxy` / `adtp-ftcp-tun` | `CAP_NET_ADMIN` |
 | `adtp-ftcp-mimic` (eBPF `TCX`/`XDP`) | `CAP_BPF` + `CAP_NET_ADMIN` (+ `CAP_NET_RAW`) |
+| `cb_bbr*` / `cb_brutal` (eBPF `struct_ops`) | root, `CAP_BPF` + `CAP_PERFMON` + `CAP_NET_ADMIN` |
 | Cross-UID `find-process-mode` under `hidepid` | `CAP_SYS_PTRACE` |
 
 ## systemd Unit
@@ -67,8 +68,8 @@ ExecStartPre=/usr/local/bin/calibox-core --check -c /etc/calibox/config.yaml
 ExecStart=/usr/local/bin/calibox-core -c /etc/calibox/config.yaml
 Restart=on-failure
 RestartSec=3
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_BPF
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_BPF
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_BPF CAP_PERFMON
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_BPF CAP_PERFMON
 LimitNOFILE=1048576
 
 [Install]

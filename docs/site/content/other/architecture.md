@@ -5,7 +5,7 @@ sidebar_position: 4
 
 # 架构与构建
 
-`calibox-core` 使用 Rust 2024 Edition 编写，由 19 个独立 crate（`crates/*`）与 1 个根装配包（`src/`）组成．各 crate 共用的 ABI 定义在 `crates/core/src/lib.rs` 中，包括 `Flow`、`Stream` 和 `Handler`．
+`calibox-core` 使用 Rust 2024 Edition 编写，由 22 个独立 crate（`crates/*`）与 1 个根装配包（`src/`）组成．各 crate 共用的 ABI 定义在 `crates/core/src/lib.rs` 中，包括 `Flow`、`Stream` 和 `Handler`．
 
 ## 数据流
 
@@ -30,7 +30,7 @@ Client / Kernel
 | 层级 | Crates | 说明 |
 | --- | --- | --- |
 | L0 契约与独立内核 | `calibox-transport` (`crates/core`), `calibox-reality`, `calibox-group`, `calibox-sniffer`, `calibox-route`, `calibox-qos`, `calibox-mitm`, `calibox-webapi` | 共享 ABI、REALITY、策略组、嗅探、规则/LuaJIT、MITM、控制器 |
-| L1 平台与基础传输 | `calibox-linux`, `calibox-tun`, `calibox-proxy`, `calibox-dns`, `calibox-hy2`, `calibox-adtp`, `calibox-wireguard`, `calibox-tailscale` | Linux 能力、TUN/Netlink、本地代理、DNS、HY2、ADTP、WireGuard、Tailscale |
+| L1 平台与基础传输 | `calibox-linux`, `calibox-tun`, `calibox-proxy`, `calibox-dns`, `calibox-hy2`, `calibox-adtp`, `calibox-wireguard`, `calibox-tailscale`, `calibox-tcp-cc` | Linux 能力、TUN/Netlink、本地代理、DNS、HY2、ADTP、WireGuard、Tailscale |
 | L2 配置与复合协议 | `calibox-config`, `calibox-dirtls`, `calibox-ss` | 15 块 YAML 模型、VLESS/DirTLS/XHTTP、SS/SS2022 |
 | L3 协议装配 | `calibox-inbound`, `calibox-outbound` | 入站监听工厂（含 `tproxy`）、出站构造与拨号链注入 |
 | L4 根运行时 | `calibox-core` (`src/`) | 引擎、热重载、拨号调度、计量、SQLite 状态、CLI、Android C ABI |
@@ -52,6 +52,7 @@ Client / Kernel
 | `routing-mark`（`SO_MARK`） | `CAP_NET_ADMIN` 或 `CAP_NET_RAW` |
 | `proxy.tun` 自建设备 / `auto-route` / `auto-redirect` / `tproxy` / `adtp-ftcp-tun` | `CAP_NET_ADMIN` |
 | `adtp-ftcp-mimic`（eBPF `TCX`/`XDP`） | `CAP_BPF` + `CAP_NET_ADMIN`（+ `CAP_NET_RAW`） |
+| `cb_bbr*` / `cb_brutal` (eBPF `struct_ops`) | root, `CAP_BPF` + `CAP_PERFMON` + `CAP_NET_ADMIN` |
 | `hidepid` 下跨 UID `find-process-mode` | `CAP_SYS_PTRACE` |
 
 ## systemd 服务模板
@@ -68,8 +69,8 @@ ExecStartPre=/usr/local/bin/calibox-core --check -c /etc/calibox/config.yaml
 ExecStart=/usr/local/bin/calibox-core -c /etc/calibox/config.yaml
 Restart=on-failure
 RestartSec=3
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_BPF
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_BPF
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_BPF CAP_PERFMON
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_BPF CAP_PERFMON
 LimitNOFILE=1048576
 
 [Install]

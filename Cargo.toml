@@ -48,6 +48,9 @@ zip = { version = "2.4", default-features = false, features = ["deflate"] }
 calibox-linux = { path = "crates/linux" }
 libc = "0.2"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+calibox-tcp-cc = { path = "crates/tcp-cc" }
+
 [dev-dependencies]
 aes = "0.8"
 aes-gcm = "0.10"
