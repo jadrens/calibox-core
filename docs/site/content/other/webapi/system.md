@@ -83,7 +83,7 @@ curl -X POST -H "Authorization: Bearer $CALIBOX_SECRET" http://127.0.0.1:19090/r
 | `204` | 应答后随即开始重启 |
 | `400` | 配置无效，或请求体不为空．核心继续运行 |
 
-所有连接和数据流都会断开．进程会替换自身，进程 ID 不变．在 Windows 上，或 TUN 设备由宿主系统提供时，核心只重载配置．没有[保存](/docs/other/webapi/configs/#get-/configs/overrides)的运行时修改会丢失．
+所有连接和数据流都会断开．进程会替换自身，进程 ID 不变．在 Windows 上，或 TUN 设备由宿主系统提供时，核心只重载配置．没有[保存](/docs/other/webapi/configs/#get-configs-overrides)的运行时修改会丢失．
 
 ## `POST /network/changed`
 

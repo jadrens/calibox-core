@@ -22,7 +22,7 @@ Client / Kernel
        5. Group resolve (select / dialer)
        6. MITM (matched hosts only)
        ▼
-     DIRECT (SO_MARK=2026) | REJECT | Proxy Outbounds (ss/ss2022/hy2/vless/wireguard)
+     DIRECT (SO_MARK=2026) | REJECT | Proxy Outbounds (ss/ss2022/hy2/vless/wireguard/tailscale)
 ```
 
 ## Crate Layering
@@ -30,7 +30,7 @@ Client / Kernel
 | Layer | Crates | Role |
 | --- | --- | --- |
 | L0 Contracts & Engines | `calibox-transport` (`crates/core`), `calibox-reality`, `calibox-group`, `calibox-sniffer`, `calibox-route`, `calibox-qos`, `calibox-mitm`, `calibox-webapi` | ABI, REALITY, groups, sniffing, rules/LuaJIT, MITM, controller |
-| L1 Platform & Transport | `calibox-linux`, `calibox-tun`, `calibox-proxy`, `calibox-dns`, `calibox-hy2`, `calibox-adtp`, `calibox-wireguard` | Linux capabilities, TUN/Netlink, local proxy, DNS, HY2, ADTP, WireGuard |
+| L1 Platform & Transport | `calibox-linux`, `calibox-tun`, `calibox-proxy`, `calibox-dns`, `calibox-hy2`, `calibox-adtp`, `calibox-wireguard`, `calibox-tailscale` | Linux capabilities, TUN/Netlink, local proxy, DNS, HY2, ADTP, WireGuard, Tailscale |
 | L2 Config & Protocols | `calibox-config`, `calibox-dirtls`, `calibox-ss` | 15-block YAML schema, VLESS/DirTLS/XHTTP, SS/SS2022 |
 | L3 Assembly | `calibox-inbound`, `calibox-outbound` | Inbound listener factory (`tproxy`), outbound builder & chaining |
 | L4 Runtime | `calibox-core` (`src/`) | Engine, reload, dialer graph, metering, SQLite, CLI, Android ABI |

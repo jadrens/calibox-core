@@ -57,8 +57,8 @@ The example is shortened: `on-unprivileged` and `perf` have more fields.
 | `port`, `socks-port`, `mixed-port`, `tproxy-port` | Port of an `http`, `socks5`, `mixed` or `tproxy` inbound. Absent if there is none. With several of one type, the last one without `users` is shown |
 | `allow-lan` | Whether a local proxy inbound accepts other devices. Absent if there is no `http`, `https`, `socks5` or `mixed` inbound |
 | `persist-runtime-config` | Whether changes are saved to `config.db` |
-| `persisted-overrides-count` | Number of saved changes, see [`GET /configs/overrides`](#get-/configs/overrides) |
-| `warnings-count` | Number of entries in [`GET /warnings`](/docs/other/webapi/system/#get-/warnings) |
+| `persisted-overrides-count` | Number of saved changes, see [`GET /configs/overrides`](#get-configs-overrides) |
+| `warnings-count` | Number of entries in [`GET /warnings`](/docs/other/webapi/system/#get-warnings) |
 | `tun` | The [TUN options](/docs/config/tun/) with `enable`. Only `enable` if TUN was never configured |
 | `dns` | The main [DNS options](/docs/config/dns/). Upstream URLs are cut to scheme, host and port |
 | `on-unprivileged`, `perf` | The values in effect after defaults are applied |
@@ -79,7 +79,7 @@ curl -X PATCH -H "Authorization: Bearer $CALIBOX_SECRET" \
 | `log-level` | string | `debug`, `info`, `warning`, `error`, `silent` |
 | `find-process-mode` | string | `always`, `strict`, `off` |
 | `sniffing` | boolean | Turns the [sniffer](/docs/config/sniffer/) on or off |
-| `unified-delay` | boolean | Default for `unified` in [delay tests](/docs/other/webapi/proxies/#get-/proxies/{name}/delay) |
+| `unified-delay` | boolean | Default for `unified` in [delay tests](/docs/other/webapi/proxies/#get-proxies-name-delay) |
 | `persist-runtime-config` | boolean | Saves changes to `config.db` |
 | `stats` | object | `persist`, `users`, `connections`, `apps`; all boolean |
 | `allow-lan` | boolean | See [Allow LAN](#allow-lan) |

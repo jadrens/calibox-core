@@ -118,6 +118,12 @@ pub trait Handler: Send + Sync {
             .ok_or_else(|| anyhow::anyhow!("UDP unavailable"))?;
         udp::exchange(session, payload).await
     }
+    /// Answers a DNS message with what the network behind this outbound knows. If `any` is
+    /// false, names that do not belong to that network give `None`. This is also the answer if
+    /// the network is not connected yet, unless `wait` is set.
+    async fn query_dns(&self, _query: Vec<u8>, _any: bool, _wait: bool) -> Result<Option<Vec<u8>>> {
+        anyhow::bail!("this outbound has no DNS of its own")
+    }
     async fn ping_icmp(&self, _req: icmp::IcmpEchoRequest) -> Result<icmp::IcmpEchoReply> {
         anyhow::bail!("ICMP forwarding unavailable")
     }

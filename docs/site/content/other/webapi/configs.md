@@ -57,8 +57,8 @@ tag: API
 | `port`、`socks-port`、`mixed-port`、`tproxy-port` | `http`、`socks5`、`mixed`、`tproxy` 入站的端口．没有这类入站时不返回．同类有多个时，取最后一个没有 `users` 的入站 |
 | `allow-lan` | 本地代理入站是否接受其他设备．没有 `http`、`https`、`socks5`、`mixed` 入站时不返回 |
 | `persist-runtime-config` | 是否把修改保存到 `config.db` |
-| `persisted-overrides-count` | 已保存的修改数，见 [`GET /configs/overrides`](#get-/configs/overrides) |
-| `warnings-count` | [`GET /warnings`](/docs/other/webapi/system/#get-/warnings) 的条目数 |
+| `persisted-overrides-count` | 已保存的修改数，见 [`GET /configs/overrides`](#get-configs-overrides) |
+| `warnings-count` | [`GET /warnings`](/docs/other/webapi/system/#get-warnings) 的条目数 |
 | `tun` | [TUN 选项](/docs/config/tun/)和 `enable`．从未配置 TUN 时只有 `enable` |
 | `dns` | 主要的 [DNS 选项](/docs/config/dns/)．上游 URL 只保留协议、主机和端口 |
 | `on-unprivileged`、`perf` | 套用默认值后实际生效的值 |
@@ -79,10 +79,10 @@ curl -X PATCH -H "Authorization: Bearer $CALIBOX_SECRET" \
 | `log-level` | string | `debug`、`info`、`warning`、`error`、`silent` |
 | `find-process-mode` | string | `always`、`strict`、`off` |
 | `sniffing` | boolean | 开关[嗅探](/docs/config/sniffer/) |
-| `unified-delay` | boolean | [测速](/docs/other/webapi/proxies/#get-/proxies/{name}/delay)参数 `unified` 的默认值 |
+| `unified-delay` | boolean | [测速](/docs/other/webapi/proxies/#get-proxies-name-delay)参数 `unified` 的默认值 |
 | `persist-runtime-config` | boolean | 是否把修改保存到 `config.db` |
 | `stats` | object | `persist`、`users`、`connections`、`apps`，都是 boolean |
-| `allow-lan` | boolean | 见[允许局域网](#允许局域网) |
+| `allow-lan` | boolean | 见[允许局域网](#yun-xu-ju-yu-wang) |
 | `tun` | object | 见下表 |
 | `dns` | object | 见下表 |
 
@@ -114,7 +114,7 @@ curl -X PATCH -H "Authorization: Bearer $CALIBOX_SECRET" \
 
 **副作用**
 
-- `allow-lan`、`tun` 和 `dns` 会[重建监听](/docs/other/webapi/requests/#重建监听的操作)，断开所有连接．其他键立即生效，连接保持不变．
+- `allow-lan`、`tun` 和 `dns` 会[重建监听](/docs/other/webapi/requests/#chong-jian-jian-ting-de-cao-zuo)，断开所有连接．其他键立即生效，连接保持不变．
 - `persist-runtime-config` 开启时，修改保存到 `config.db`，重载或重启后继续生效．开启它时，之前做过的修改也会一并保存．
 - 关闭时，`mode`、`log-level`、`find-process-mode`、`sniffing`、`unified-delay` 和 `stats` 在下次重载时恢复为 YAML 中的值．`allow-lan`、`tun` 和 `dns` 保持到重启为止．
 - `persist-runtime-config` 本身的值会保存，并优先于 YAML 文件．
@@ -150,7 +150,7 @@ curl -X PUT -H "Authorization: Bearer $CALIBOX_SECRET" http://127.0.0.1:19090/co
 
 **副作用**
 
-- [重建监听](/docs/other/webapi/requests/#重建监听的操作)，断开所有连接．
+- [重建监听](/docs/other/webapi/requests/#chong-jian-jian-ting-de-cao-zuo)，断开所有连接．
 - 流量累计从零开始，除非开启了 [`stats.persist`](/docs/config/stats/)．
 - `payload` 不写入磁盘，下次重载仍读取启动文件．它还会丢弃运行时对 `allow-lan`、`tun` 和 `dns` 的修改．其他已保存的修改仍会叠加在它上面．
 
@@ -199,7 +199,7 @@ curl -X PUT -H "Authorization: Bearer $CALIBOX_SECRET" http://127.0.0.1:19090/co
 
 删除所有运行时修改，包括没有保存的，恢复为 YAML 文件中的值．`persist-runtime-config` 的设置不变．响应为新的列表，格式与 `GET /configs/overrides` 相同．
 
-如果修改过 `allow-lan`、`tun` 或 `dns`，会[重建监听](/docs/other/webapi/requests/#重建监听的操作)．
+如果修改过 `allow-lan`、`tun` 或 `dns`，会[重建监听](/docs/other/webapi/requests/#chong-jian-jian-ting-de-cao-zuo)．
 
 ## `DELETE /configs/overrides/{key}`
 
@@ -211,4 +211,4 @@ curl -X PUT -H "Authorization: Bearer $CALIBOX_SECRET" http://127.0.0.1:19090/co
 | `400` | 键未知 |
 | `404` | 这个选项没有修改 |
 
-属于 `allow-lan`、`tun` 和 `dns` 的键会[重建监听](/docs/other/webapi/requests/#重建监听的操作)．
+属于 `allow-lan`、`tun` 和 `dns` 的键会[重建监听](/docs/other/webapi/requests/#chong-jian-jian-ting-de-cao-zuo)．

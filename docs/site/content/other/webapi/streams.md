@@ -21,11 +21,11 @@ curl -N -H "Authorization: Bearer $CALIBOX_SECRET" 'http://127.0.0.1:19090/traff
 
 所有数据流的规则：
 
-- [重建监听](/docs/other/webapi/requests/#重建监听的操作)时数据流结束，客户端需要重新连接．
+- [重建监听](/docs/other/webapi/requests/#chong-jian-jian-ting-de-cao-zuo)时数据流结束，客户端需要重新连接．
 - 客户端发来的消息会被忽略．
 - WebSocket 客户端 10 秒内不接收数据，会被断开．
 
-另外两个数据流在其他页面：[`GET /connections`](/docs/other/webapi/connections/#get-/connections) 和 [`GET /capture/ws`](/docs/other/webapi/capture/#get-/capture/ws)．它们只通过 WebSocket 持续发送．
+另外两个数据流在其他页面：[`GET /connections`](/docs/other/webapi/connections/#get-connections) 和 [`GET /capture/ws`](/docs/other/webapi/capture/#get-capture-ws)．它们只通过 WebSocket 持续发送．
 
 ## `GET /traffic`
 

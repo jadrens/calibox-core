@@ -64,7 +64,7 @@ WireGuard 出站．它自带 TCP/IP 协议栈，不需要 root，也不创建网
 
 前置出站名或 `dialer` 组名．可选，省略时由本机直接拨号．前置出站必须支持 UDP．不能填写 `null`．
 
-详见 [groups / 组](/docs/config/group/#dialer-proxy-与-allowed-dialer-group)．
+详见 [groups / 组](/docs/config/group/#dialer-proxy-yu-allowed-dialer-group)．
 
 **`allowed-dialer-group`**: `字符串列表`
 
@@ -98,7 +98,7 @@ WireGuard 出站．它自带 TCP/IP 协议栈，不需要 root，也不创建网
 | DoH | `https://1.1.1.1/dns-query` |
 | DoQ | `quic://dns.example.org` |
 
-- 语法与 [`dns.ns`](/docs/config/dns/#上游-url-语法) 相同，包括 `?sni=` 等参数．不能使用 `local` 和 `system`．
+- 语法与 [`dns.ns`](/docs/config/dns/#shang-you-url-yu-fa) 相同，包括 `?sni=` 等参数．不能使用 `local` 和 `system`．
 - 按顺序查询．出错或超过 `3` 秒时改用下一个．
 - 服务器自身的域名（如 `dns.example.org`）由内核的 `dns.proxy-ns` 在隧道外解析．填写 IP 可以避免．
 - 省略 `dns` 时，所有域名都由 `dns.proxy-ns` 在隧道外解析，结果可能更适合你所在的位置，而不是服务端的位置．

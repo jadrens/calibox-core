@@ -70,7 +70,7 @@ inbounds:
 
 **`listen`**: `字符串或字符串列表`
 
-监听地址，格式为 `IP:port`．必填．可以写[多个端口](/docs/config/inbounds/#多个端口)．端口 `< 1024` 时需要 `CAP_NET_BIND_SERVICE`．
+监听地址，格式为 `IP:port`．必填．可以写[多个端口](/docs/config/inbounds/#duo-ge-duan-kou)．端口 `< 1024` 时需要 `CAP_NET_BIND_SERVICE`．
 
 **`interface-name`**: `string`
 

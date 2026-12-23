@@ -1,6 +1,9 @@
-use std::net::SocketAddr;
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
@@ -124,10 +127,25 @@ impl Node {
         matches!(self.kind.as_str(), "hy2" | "wireguard")
     }
 
+    /// Returns where a Tailscale outbound keeps its identity, by default a folder with its name.
+    pub fn resolve_state_dir(&mut self, data_dir: Option<&Path>) -> Result<PathBuf> {
+        if let Some(dir) = self.options.get("state-dir") {
+            return Ok(dir.as_str().context("state-dir must be a path")?.into());
+        }
+        // Names may have characters that a path cannot have.
+        let name: String = (self.name.chars())
+            .map(|c| if c.is_alphanumeric() || "-_".contains(c) { c } else { '_' })
+            .collect();
+        let dir = data_dir.unwrap_or(Path::new(".")).join("tailscale").join(name);
+        let text = dir.to_str().context("invalid data-dir")?;
+        self.options.insert("state-dir".into(), text.into());
+        Ok(dir)
+    }
+
     pub fn udp_enabled(&self) -> bool {
         match self.kind.as_str() {
             "direct" | "socks5" | "mixed" => true,
-            "tproxy" | "vless" | "hy2" | "wireguard" | "ss" | "ss2022" => self
+            "tproxy" | "vless" | "hy2" | "wireguard" | "tailscale" | "ss" | "ss2022" => self
                 .options
                 .get("enable-udp")
                 .and_then(Value::as_bool)
@@ -302,7 +320,7 @@ impl Node {
                     let norm = c.trim().to_ascii_lowercase();
                     !norm.is_empty() && !matches!(norm.as_str(), "none" | "plain" | "2022-blake3-none")
                 }),
-            "trojan" | "anytls" | "hy2" | "hysteria2" | "wireguard" => true,
+            "trojan" | "anytls" | "hy2" | "hysteria2" | "wireguard" | "tailscale" => true,
             "vmess" => match self
                 .options
                 .get("cipher")

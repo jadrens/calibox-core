@@ -146,7 +146,7 @@ struct Open {
 }
 
 /// The address to connect to, after the tunnel address to use for it.
-pub(crate) type Target = (IpAddr, SocketAddr);
+pub type Target = (IpAddr, SocketAddr);
 
 /// Without the DNS servers inside the tunnel.
 pub(crate) async fn resolve_outside(
@@ -181,7 +181,7 @@ pub(crate) fn targets(
 }
 
 /// Tries the targets in order.
-pub(crate) async fn connect(stack: &Arc<Stack>, targets: Vec<Target>) -> Result<Stream> {
+pub async fn connect(stack: &Arc<Stack>, targets: Vec<Target>) -> Result<Stream> {
     let limit = CONNECT_TIMEOUT / targets.len() as u32;
     let mut last = None;
     for (source, target) in targets {

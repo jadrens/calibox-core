@@ -34,7 +34,7 @@ Returns the state of capture and MITM.
 | Field | Description |
 | --- | --- |
 | `capture_enabled`, `mitm_enabled` | The two switches |
-| `ca_ready`, `ca_source`, `ca_fingerprint` | As in [`GET /mitm/ca`](/docs/other/webapi/mitm/#get-/mitm/ca) |
+| `ca_ready`, `ca_source`, `ca_fingerprint` | As in [`GET /mitm/ca`](/docs/other/webapi/mitm/#get-mitm-ca) |
 | `hosts_count`, `rules_count` | Number of MITM hosts and rewrite rules |
 | `captured_count`, `max_entries` | Records in memory and their limit |
 | `persist` | Records that could not be written to `capture.db` |
@@ -117,7 +117,7 @@ All filters must match. Empty values are ignored. An invalid value gives `400`.
 | `mitm` | Whether HTTPS was decrypted |
 | `rewritten`, `matched_rules` | Whether the request was rewritten, and by which rules |
 | `request_size`, `response_size` | Body size in bytes |
-| `frame_count` | Number of recorded [frames](#get-/capture/requests/{id}/frames) |
+| `frame_count` | Number of recorded [frames](#get-capture-requests-id-frames) |
 | `metadata` | Route and source of the connection. The fields depend on the protocol |
 | `error` | Error text, or `null` |
 
