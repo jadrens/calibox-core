@@ -583,7 +583,7 @@ impl Engine {
 
     fn baseline_value_for_key(&self, cfg: &Config, key: &str) -> Option<Value> {
         let has_any_users = !cfg.users.is_empty() || !self.inbound_users.is_empty();
-        let base_stats = cfg.stats.resolve(cfg.api.enable, has_any_users);
+        let base_stats = cfg.stats.resolve(cfg.api.enable, has_any_users, cfg.perf.route);
         let base_tun = cfg
             .proxy
             .tun
@@ -648,7 +648,8 @@ impl Engine {
     ) -> Result<(), ControlError> {
         let _persist = self.config_persist_lock.lock();
         let has_any_users = !base_cfg.users.is_empty() || !self.inbound_users.is_empty();
-        let mut next_stats = base_cfg.stats.resolve(base_cfg.api.enable, has_any_users);
+        let mut next_stats =
+            base_cfg.stats.resolve(base_cfg.api.enable, has_any_users, base_cfg.perf.route);
         if let Some(p) = remaining.stats_persist {
             next_stats.persist = p;
         }
