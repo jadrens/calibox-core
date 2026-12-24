@@ -839,6 +839,7 @@ dependencies = [
  "aho-corasick",
  "anyhow",
  "calibox-qos",
+ "calibox-sniffer",
  "calibox-transport",
  "hashbrown 0.15.5",
  "ipnet",

@@ -115,13 +115,13 @@ calibox-core -d /etc/calibox -c config.yaml  # 指定工作目录
 #   route:                                      # 何时查询或加载规则需要的信息：on-demand（默认，连接匹配到需要的规则时）| always | off
 #     find-socket: on-demand                    # UID，套接字标记；find-process 也需要它
 #     find-process: on-demand                   # 进程名、路径和 GID（查询其他用户的进程名需 root 或 CAP_SYS_PTRACE）
+#     find-protocol: on-demand                  # 从客户端首段数据识别协议，用于 PROTOCOL 和 LUA 规则（需 sniffer.enable）
+#     find-server-first-protocol: on-demand     # 同上，用于 SMTP、MySQL 等由服务器先发送数据的端口（约等待 10 毫秒）
 #     load-asndata: on-demand                   # ASN 数据库（off 时忽略含 IP-ASN 的规则）
 #     load-geoip: on-demand                     # GeoIP 数据（off 时忽略含 DST-GEOIP、SRC-GEOIP 的规则）
 #     load-geosite: on-demand                   # GeoSite 数据（off 时忽略含 GEOSITE 的规则）
 #     geoip-load-mode: profile                  # GeoIP 数据占用内存的方式：standard | low-mem
 #     geosite-load-mode: profile                # GeoSite 数据占用内存的方式：standard | low-mem
-#   sniff:                                      # 何时识别连接的协议（PROTOCOL 规则支持的所有协议，需 sniffer.enable）
-#     find-server-first-protocol: on-demand     # on-demand（默认，连接匹配到 PROTOCOL 或 LUA 规则时，服务端先发送数据时可能需要等待）| always | off
 #   ip-matcher: profile                         # IP 规则匹配器：binary-search | dir24-8
 #   domain-matcher: profile                     # 域名规则匹配器：compact | fast
 #   checksum: profile                           # 校验和实现：auto（检测 CPU）| scalar | simd

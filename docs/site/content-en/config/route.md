@@ -143,20 +143,21 @@ The first matching rule decides. Information is only looked up when a connection
 | Rules | Lookup | What happens |
 | --- | --- | --- |
 | Domains, ports, inbounds, `RULE-SET` with domains, destination IPs with `no-resolve` | `none` | Only compares what is already known |
+| Domains, if the sniffer finds them and [`enable-override-destination`](/docs/config/sniffer/) is `false` | `sniff` | Reads the first data, unless it was already read |
 | `UID`, `FWMARK` | `find-socket` | Finds the local socket |
 | `GID` | `find-socket`, and without eBPF also `find-process` | Finds the socket, then its process if needed |
 | `PROCESS-*` | `find-socket`, `find-process` | Finds the socket, then its process |
 | `GEOSITE` | `none`, after `load-geosite` | The first connection loads the data |
 | `DST-GEOIP`, `SRC-GEOIP` | `none`, after `load-geoip` | The first connection loads the data |
 | `IP-ASN`, `SRC-IP-ASN` | `none`, after `load-asndata` | The first connection loads the data |
-| `PROTOCOL`, if the client speaks first: `tls`, `http`, `ssh`, `quic`, `dtls`, `dns`, `stun` | `sniff` | Reads the first data, which the client sends anyway |
-| `PROTOCOL`, if the [server speaks first](#who-speaks-first): FTP, SMTP, MySQL and others | `sniff`, `find-server-first-protocol` | Waits for data that the client does not send, then does not match |
+| `PROTOCOL`, if the client speaks first: `tls`, `http`, `ssh`, `quic`, `dtls`, `dns`, `stun` | `sniff`, `find-protocol` | Reads the first data, which the client sends anyway |
+| `PROTOCOL`, if the [server speaks first](#who-speaks-first): FTP, SMTP, MySQL and others | `sniff`, on their usual ports `find-server-first-protocol` | Waits for data that the client does not send, then does not match |
 | `LUA` | As `PROTOCOL`. With `uid` also `find-socket`, with `process` also `find-process` | Runs the script |
 | Destination IPs without `no-resolve` | DNS | Looks up the IP, if the destination is a domain |
 
-`none` means that nothing is looked up. `sniff` means that the [sniffer](/docs/config/sniffer/#how-protocols-are-recognized) reads the first data of the client, which needs `sniffer.enable`. The other names are options in [`perf.route`](/docs/config/perf/#perf-route) and [`perf.sniff`](/docs/config/perf/#perf-sniff), which can change when each lookup is made.
+`none` means that nothing is looked up. `sniff` means that the [sniffer](/docs/config/sniffer/#how-protocols-are-recognized) reads the first data of the client, which needs `sniffer.enable`. The other names are options in [`perf.route`](/docs/config/perf/#perf-route), which can change when each lookup is made.
 
-Whether a `PROTOCOL` rule waits depends on the connection, not on the protocols in the rule: `PROTOCOL,tls` also waits on an SMTP connection, because calibox cannot know that the client stays silent. With `find-server-first-protocol: off`, there is no wait, but `PROTOCOL` rules never match.
+Whether a `PROTOCOL` rule waits depends on the connection, not on the protocols in the rule: `PROTOCOL,tls` also waits on an SMTP connection, because calibox cannot know that the client stays silent. With `find-server-first-protocol: off`, there is no wait on the usual ports of these protocols, and `PROTOCOL` rules do not match there. An exception is a rule whose protocols do not exist over TCP, such as `PROTOCOL,quic`: a TCP connection skips it without reading anything.
 
 Within a logical rule the order does not matter: `AND,((PROCESS-NAME,curl),(DST-PORT,443))` looks up the process only for port 443. Many `DOMAIN`, `DOMAIN-SUFFIX` or `PROCESS-*` rules are about as fast as one.
 
@@ -225,7 +226,7 @@ A file can contain further `SUB-RULE` rules, but not `SLOT`.
 
 `PROTOCOL` needs [`sniffer.enable`](/docs/config/sniffer/). Without it, the rule never matches.
 
-- The first data of a connection is checked when it reaches such a rule or a `LUA` rule, on all ports. [`perf.sniff`](/docs/config/perf/#perf-sniff) can change that. `sniffer.sniff` only limits where domains are read. `skip-src-address` and `skip-dst-address` still apply.
+- The first data of a connection is checked when it reaches such a rule or a `LUA` rule, on all ports. Only the protocols that your rules name are checked. [`perf.route.find-protocol`](/docs/config/perf/#perf-route) can change when. `sniffer.sniff` only limits where domains are read. `skip-src-address` and `skip-dst-address` still apply.
 - `tls`, `http`, `ssh` and `dns` are recognized over TCP, `quic`, `dtls` and `dns` over UDP, and `stun` over both. See [how they are recognized](/docs/config/sniffer/#how-protocols-are-recognized). Protocols in which the server speaks first, such as FTP and SMTP, are not recognized.
 - DNS queries that the core answers itself (`dns.enable-dns-hijack`) never reach `route`.
 

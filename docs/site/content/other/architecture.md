@@ -31,10 +31,10 @@ Client / Kernel
 | --- | --- |
 | 进程、UID、GID 或 mark | 通过 eBPF 或 `/proc` 查找 |
 | GeoIP、GeoSite 或 ASN 数据 | 从文件载入，只载入一次 |
-| 协议 | 从客户端最先发送的数据中识别 |
+| 协议，或嗅探得到的域名 | 从客户端最先发送的数据中识别 |
 | 域名的 IP | DNS 查询，最长 5 秒 |
 
-可以用 [`perf.route`](/docs/config/perf/#perf-route) 和 [`perf.sniff`](/docs/config/perf/#perf-sniff) 修改．`global` 和 `direct` 模式不使用规则．
+可以用 [`perf.route`](/docs/config/perf/#perf-route) 修改．如果嗅探到的域名会替换连接目标，则在第 3 步之前读取．`global` 和 `direct` 模式不使用规则．
 
 ## Crate 分层
 

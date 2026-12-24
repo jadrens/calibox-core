@@ -41,7 +41,7 @@ fn main() -> anyhow::Result<()> {
 - `Router::select(&self, ctx: &Context) -> Option<String>` 返回首条命中的策略名，未命中返回 `None`。调用方可共享 `Arc<Router>`。
 - `source` 是客户端套接字地址，`port` 是目标端口，`network` 取 `tcp` 或 `udp`。目标 `host` 为原始域名或无方括号的 IP 字面量。Fake-IP 还原后传真实域名和 `ip: None`。目标 IP 规则优先使用 `ip`，其次解析 `host` 中的 IP 字面量。只有域名时目标 IP 规则不命中。加不加 `no-resolve` 都不会触发 DNS。
 - `Context.process` 提供可执行路径。`select` 取文件名作为进程名。`select_with_owner(ctx, name, uid)` 使用显式进程名和 UID，适合 Android 的 `包名:子进程`。缺少哪个字段，对应的基础条件就返回假。`NOT` 仍对结果取反。
-- `Router::evaluate(ctx, owner, known)` 逐步匹配：`Evaluation::step()` 返回命中结果，或当前规则缺少的信息（`Step::Owner`、`Step::Protocol`、`Step::Resolve`）。调用方查询后用 `set_owner`、`set_protocol`、`set_ip` 传回并继续。前面的规则已决定结果时不会要求查询。
+- `Router::evaluate(ctx, owner, known)` 逐步匹配：`Evaluation::step()` 返回命中结果，或当前规则缺少的信息（`Step::Owner`、`Step::Detect`、`Step::Resolve`）。调用方查询后用 `set_owner`、`set_detected`、`set_ip` 传回并继续。`Step::Detect` 表示读取客户端首段数据，协议与域名一次得出；`can_detect` 预先声明还能得到哪些。`PROTOCOL` 规则的协议编译为 `ProtocolSet` 位集合，与连接的“已检查”“已识别”两个集合做位运算。前面的规则已决定结果时不会要求查询。
 - `owner_lookup()` 汇总逻辑条件和本地规则集的查询需求。仅有 UID 条件时可跳过进程目录扫描。
 
 ## 规则语法

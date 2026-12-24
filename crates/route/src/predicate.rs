@@ -5,6 +5,7 @@ use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::Arc;
 
+use calibox_sniffer::ProtocolSet;
 use ipnet::IpNet;
 use regex::Regex;
 
@@ -39,7 +40,8 @@ pub(crate) enum MatchOutcome {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Need {
     pub(crate) owner: OwnerLookup,
-    pub(crate) protocol: bool,
+    /// The first data of the client, for the protocol or the domain.
+    pub(crate) detection: bool,
     pub(crate) address: bool,
     /// Some data of the rule, see [`Flow::loaded`].
     pub(crate) data: bool,
@@ -48,23 +50,23 @@ pub(crate) struct Need {
 impl Need {
     const NOTHING: Self = Self {
         owner: OwnerLookup { process: false, uid: false, gid: false, mark: false },
-        protocol: false,
+        detection: false,
         address: false,
         data: false,
     };
     const DATA: Self = Self { data: true, ..Self::NOTHING };
-    const PROTOCOL: Self = Self { protocol: true, ..Self::NOTHING };
+    const DETECTION: Self = Self { detection: true, ..Self::NOTHING };
     const ADDRESS: Self = Self { address: true, ..Self::NOTHING };
 
     pub(crate) fn add(&mut self, other: Self) {
         self.owner = self.owner | other.owner;
-        self.protocol |= other.protocol;
+        self.detection |= other.detection;
         self.address |= other.address;
         self.data |= other.data;
     }
 
     pub(crate) fn any(self) -> bool {
-        self.address || self.protocol || self.data || self.owner.any()
+        self.address || self.detection || self.data || self.owner.any()
     }
 }
 
@@ -94,12 +96,18 @@ impl MatchOutcome {
 
 pub(crate) struct Flow<'a> {
     pub(crate) ctx: &'a Context,
+    /// As it was given: a domain in any spelling or an address.
+    pub(crate) host: &'a str,
     pub(crate) owner: &'a Owner,
     /// What was looked up of the owner, found or not.
     pub(crate) known: OwnerLookup,
-    /// `None` until it is detected, `Some(None)` if it is not recognized.
-    pub(crate) protocol: Option<Option<&'static str>>,
+    /// The protocols that were looked for, found or not.
+    pub(crate) detected: ProtocolSet,
+    /// The one that was found, if any.
+    pub(crate) protocol: ProtocolSet,
     pub(crate) domain: Option<&'a str>,
+    /// The first data of the client can still show another domain.
+    pub(crate) domain_pending: bool,
     pub(crate) labels: &'a Labels,
     pub(crate) ip: Option<IpAddr>,
     pub(crate) resolved: bool,
@@ -132,7 +140,7 @@ pub(crate) enum Predicate {
         no_resolve: bool,
     },
     Origin(OriginTest),
-    Protocol(Vec<String>),
+    Protocol(ProtocolSet),
     Port {
         ranges: Vec<RangeInclusive<u16>>,
         source: bool,
@@ -235,6 +243,15 @@ impl Predicate {
         let ctx = flow.ctx;
         match self {
             Self::Match => MatchOutcome::Matched,
+            Self::Domain(_)
+            | Self::Suffix(_)
+            | Self::Keyword(_)
+            | Self::DomainRegex(_)
+            | Self::GeoSite(..)
+                if flow.domain_pending =>
+            {
+                MatchOutcome::Need(Need::DETECTION)
+            }
             Self::Domain(name) => MatchOutcome::from_bool(flow.domain == Some(name)),
             Self::Suffix(suffix) => MatchOutcome::from_bool(flow.domain.is_some_and(|d| {
                 d.strip_suffix(suffix)
@@ -260,7 +277,7 @@ impl Predicate {
                 if let Some(ip) = flow.address(*source) {
                     MatchOutcome::from_bool(net.contains(&ip))
                 } else if !*source && allow_resolve && !*no_resolve && flow.can_resolve() {
-                    MatchOutcome::Need(Need::ADDRESS)
+                    MatchOutcome::Need(flow.address_need())
                 } else {
                     MatchOutcome::NotMatched
                 }
@@ -273,7 +290,7 @@ impl Predicate {
                 if let Some(ip) = flow.address(*source) {
                     MatchOutcome::with_data(matcher.contains(ip, flow))
                 } else if !*source && allow_resolve && !*no_resolve && flow.can_resolve() {
-                    MatchOutcome::Need(Need::ADDRESS)
+                    MatchOutcome::Need(flow.address_need())
                 } else {
                     MatchOutcome::NotMatched
                 }
@@ -286,7 +303,7 @@ impl Predicate {
                 if let Some(ip) = flow.address(*source) {
                     MatchOutcome::with_data(test.matches(ip, flow, *source))
                 } else if !*source && allow_resolve && !*no_resolve && flow.can_resolve() {
-                    MatchOutcome::Need(Need::ADDRESS)
+                    MatchOutcome::Need(flow.address_need())
                 } else {
                     MatchOutcome::NotMatched
                 }
@@ -297,12 +314,15 @@ impl Predicate {
                 missing.gid &= ctx.origin.gid.is_none();
                 MatchOutcome::of_owner(missing, || test.matches(&ctx.origin, flow.owner))
             }
-            Self::Protocol(names) => match flow.protocol {
-                None => MatchOutcome::Need(Need::PROTOCOL),
-                Some(found) => {
-                    MatchOutcome::from_bool(found.is_some_and(|p| names.iter().any(|n| n == p)))
+            Self::Protocol(wanted) => {
+                if !(*wanted & flow.protocol).is_empty() {
+                    MatchOutcome::Matched
+                } else if wanted.without(flow.detected).is_empty() {
+                    MatchOutcome::NotMatched
+                } else {
+                    MatchOutcome::Need(Need::DETECTION)
                 }
-            },
+            }
             Self::Port { ranges, source } => {
                 let port = if *source { ctx.source.port() } else { ctx.port };
                 MatchOutcome::from_bool(ranges.iter().any(|range| range.contains(&port)))
@@ -441,6 +461,11 @@ impl Flow<'_> {
 
     pub(crate) fn can_resolve(&self) -> bool {
         self.ip.is_none() && !self.resolved && self.domain.is_some()
+    }
+
+    /// What an unknown address needs. The domain has to be the right one.
+    pub(crate) fn address_need(&self) -> Need {
+        if self.domain_pending { Need::DETECTION } else { Need::ADDRESS }
     }
 
     pub(crate) fn address(&self, source: bool) -> Option<IpAddr> {

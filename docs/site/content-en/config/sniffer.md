@@ -46,6 +46,9 @@ Whether to sniff connections whose domain was already restored from a Fake-IP, o
 
 Whether to replace the outbound destination with the sniffed domain. Default value is `true`.
 
+- `true`: the first data of every sniffed connection is read before the rules are checked, because it decides where to connect to.
+- `false`: the domain is only used by rules, so it is read when a connection reaches a rule that needs it. A connection decided by an earlier rule does not wait, and has no sniffed domain in the web UI. [`perf.route.find-protocol: always`](/docs/config/perf/#perf-route) reads it every time.
+
 **`timeout`**: `integer`
 
 The total time allowed for sniffing the initial packets, in milliseconds. Default value is `100`. The valid range is `1–10000`.
@@ -90,6 +93,8 @@ A TCP connection only carries data after the handshake. calibox therefore accept
 
 ![How a TCP connection is sniffed](/diagrams/en/sniffer-tcp.svg)
 
+The diagram shows `enable-override-destination: true`. With `false`, `route` starts first, and the domain is read when a rule needs it.
+
 | Protocol | The domain is read from | Why it is readable |
 | --- | --- | --- |
 | HTTP | The `Host` header | HTTP is not encrypted |
@@ -104,7 +109,7 @@ A TCP connection only carries data after the handshake. calibox therefore accept
 
 ## How Protocols Are Recognized
 
-The port does not matter. The core compares the first bytes that the client sends with a fixed pattern. These names can be used in [`PROTOCOL`](/docs/config/route/#protocol-detection) rules.
+The port does not matter. The core compares the first bytes that the client sends with a fixed pattern. Only the protocols that your rules name are checked, each on its own. These names can be used in [`PROTOCOL`](/docs/config/route/#protocol-detection) rules.
 
 ![TCP: how the protocol is recognized](/diagrams/en/sniffer-detect-tcp.svg)
 
@@ -122,9 +127,9 @@ The domain of `tls`, `http` and `quic` is only read on the ports in [`sniffer.sn
 | `quic` | UDP | An Initial packet of version 1 or 2, at least `1200` bytes | `00 00 00 01` or `6B 33 43 CF` at byte 1 |
 | `dtls` | UDP | A handshake record with a `ClientHello` | `16 FE FD` or `16 FE FF` |
 
-`??` can be any value. Bytes are counted from 0. TCP data is checked in the order of the table. For UDP, the order is `quic`, `stun`, `dtls`, `dns`, and only the first packet counts.
+`??` can be any value. Bytes are counted from 0. For UDP, only the first packet counts.
 
-- If the bytes received so far fit a pattern but are too short, the core waits for more, up to `timeout`. If nothing fits, it stops at once.
+- If the bytes received so far fit the pattern of a checked protocol but are too short, the core waits for more, up to `timeout`. If nothing fits, it stops at once.
 - Only the outermost protocol is seen. HTTPS, WSS, DNS over TLS and SSH inside TLS are all `tls`. HTTP/3 is `quic`.
 - A proxy protocol that imitates TLS, such as REALITY, is also `tls`.
 
@@ -139,6 +144,6 @@ FTP, SMTP, POP3, IMAP, Telnet, MySQL and VNC are not recognized. In these protoc
 | `quic` | `[443, 8443]` | 4 datagrams | SNI from the decrypted `CRYPTO` frames of a QUIC v1/v2 Initial |
 
 - [`PROTOCOL`](/docs/config/route/#protocol-detection) rules in `route` check every port, not only the ports above. They also recognize `dtls`, `ssh`, `dns` and `stun`, which carry no domain.
-- If the server speaks first and the port is sniffed, or the connection reaches a `PROTOCOL` or `LUA` rule, it waits for `timeout`, but only once. On ports where this is usual, it waits only about `10` ms for the first data: `21`, `23`, `25`, `110`, `119`, `143`, `587`, `2525`, `3306` and `5900–5909`. [`perf.sniff`](/docs/config/perf/#perf-sniff) controls when the protocol is detected.
+- If the server speaks first, the connection waits for `timeout` when its first data is read, but only once. On ports where this is usual, it waits only about `10` ms for the first data: `21`, `23`, `25`, `110`, `119`, `143`, `587`, `2525`, `3306` and `5900–5909`. [`perf.route`](/docs/config/perf/#perf-route) controls when the data is read.
 
-Each connection goes through DNS hijack, Fake-IP restore, the `skip-*` filters, sniffing and `route`, in this order.
+Each connection goes through DNS hijack, Fake-IP restore, the `skip-*` filters, sniffing and `route`, in this order. With `enable-override-destination: false`, sniffing happens inside `route`, when a rule needs the domain.

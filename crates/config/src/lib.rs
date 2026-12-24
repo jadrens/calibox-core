@@ -12,7 +12,7 @@ mod tests;
 pub use node::Node;
 pub use perf::{
     FindMode, LoadMode, PerfConfig, PerfProfile, ProfileOr, ResolvedDomainMatcher, ResolvedIpMatcher,
-    ResolvedPerf, ResolvedSimd, RoutePerfConfig, SimdMode, SniffPerfConfig, cpu_supports_simd,
+    ResolvedPerf, ResolvedSimd, RoutePerfConfig, SimdMode, cpu_supports_simd,
 };
 pub use privilege::{
     AdtpFtcpAction, AdtpFtcpPolicy, IcmpPrivilegePolicy, OnUnprivilegedConfig, PortConflictPolicy,

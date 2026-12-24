@@ -66,7 +66,7 @@ tag: API
 | `metadata.sourceIP`、`sourcePort` | 客户端的地址 |
 | `metadata.host`、`destinationPort` | 目标的域名或 IP，以及端口 |
 | `metadata.destinationIP` | `host` 是 IP 时为目标地址，否则为空 |
-| `metadata.sniffHost` | [嗅探](/docs/config/sniffer/)得到的域名，没有时为空 |
+| `metadata.sniffHost` | [嗅探器](/docs/config/sniffer/)得到的域名．未找到，或因没有规则需要而未读取时为空 |
 | `metadata.process`、`processPath`、`uid` | 发起连接的应用．未知或[未查询](/docs/config/perf/#perf-route)时为空或 `null` |
 
 `interval` 超出范围时返回 `400`，普通 HTTP 请求也一样．`stats.connections` 和 `stats.apps` 都关闭时，不列出连接．

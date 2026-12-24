@@ -61,10 +61,10 @@ async fn relay_inspected_tcp(
     }
     let detection = on_demand.map(|plan| -> Detection<'_> {
         let (client, prefix, sniffer) = (&mut client, &mut prefix, &dispatcher.sniffer);
-        Box::pin(async move {
+        Detection::new(plan.domain(), async move {
             let found;
             (*prefix, found) = crate::sniff::sniff_tcp_prefix(client, sniffer, &plan).await?;
-            Ok(found.map(|found| found.protocol))
+            Ok(found)
         })
     });
     let decision = dispatcher.dispatch(&mut flow, pre, "tcp", sniffed, detection).await?;
@@ -279,7 +279,7 @@ impl Handler for Engine {
         {
             let sniffer = dispatcher.sniffer.clone();
             let connect_close = close.clone();
-            let (detection, asked) = remote_detection();
+            let (detection, asked) = remote_detection(plan.domain());
             let mut connect: crate::sniff::ConnectFut = Box::pin(async move {
                 dispatcher
                     .connect_tcp(flow, pre, account, connect_close, None, Some(detection))
@@ -382,7 +382,7 @@ impl Handler for Engine {
         }
         let detection = on_demand.map(|plan| -> Detection<'_> {
             let (client, prefix, reply_sent) = (&mut client, &mut prefix, &mut reply_sent);
-            Box::pin(async move {
+            Detection::new(plan.domain(), async move {
                 if !reply.ok.is_empty() {
                     client.write_all(reply.ok).await?;
                     *reply_sent = true;
@@ -390,7 +390,7 @@ impl Handler for Engine {
                 let found;
                 (*prefix, found) =
                     crate::sniff::sniff_tcp_prefix(client, &self.sniffer, &plan).await?;
-                Ok(found.map(|found| found.protocol))
+                Ok(found)
             })
         });
         let decision = match dispatcher.dispatch(&mut flow, pre, "tcp", sniffed, detection).await {

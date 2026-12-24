@@ -31,10 +31,10 @@ In step 3, the engine looks something up only when a connection reaches a rule t
 | --- | --- |
 | Process, UID, GID or mark | Lookup with eBPF, or in `/proc` |
 | GeoIP, GeoSite or ASN data | Loaded from the file, once |
-| Protocol | Detected from the first data of the client |
+| Protocol, or a domain from the sniffer | Detected from the first data of the client |
 | IP of a domain | DNS query, up to 5 s |
 
-[`perf.route`](/docs/config/perf/#perf-route) and [`perf.sniff`](/docs/config/perf/#perf-sniff) change this. The modes `global` and `direct` skip the rules.
+[`perf.route`](/docs/config/perf/#perf-route) changes this. The sniffer reads a domain that replaces the destination before step 3. The modes `global` and `direct` skip the rules.
 
 ## Crate Layering
 

@@ -3,40 +3,17 @@
 mod config;
 mod detect;
 mod http;
+mod protocol;
 mod quic;
 mod tls;
 
 pub use config::{Config, DomainPattern, PortRange, ProtocolConfig, SniffProtocols};
+pub use protocol::{Protocol, ProtocolSet};
 
 use anyhow::Result;
 use ipnet::IpNet;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Protocol {
-    Http,
-    Tls,
-    Quic,
-    Dtls,
-    Ssh,
-    Dns,
-    Stun,
-}
-
-impl Protocol {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Http => "http",
-            Self::Tls => "tls",
-            Self::Quic => "quic",
-            Self::Dtls => "dtls",
-            Self::Ssh => "ssh",
-            Self::Dns => "dns",
-            Self::Stun => "stun",
-        }
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SniffResult {
@@ -80,7 +57,7 @@ const SERVER_FIRST_WAIT: Duration = Duration::from_millis(10);
 
 /// FTP, Telnet, SMTP, POP3, NNTP, IMAP, MySQL and VNC. SSH is not listed because its clients
 /// send their banner without waiting for the server.
-fn server_speaks_first(port: u16) -> bool {
+pub fn server_speaks_first(port: u16) -> bool {
     matches!(port, 21 | 23 | 25 | 110 | 119 | 143 | 587 | 2525 | 3306 | 5900..=5909)
 }
 
@@ -229,7 +206,7 @@ impl Sniffer {
         Some(TcpPlan {
             tls_override,
             http_override,
-            detect: false,
+            wanted: ProtocolSet::NONE,
             server_first: server_speaks_first(port),
         })
     }
@@ -253,7 +230,7 @@ impl Sniffer {
         }
         Some(UdpPlan {
             quic_override: Some(quic_override),
-            detect: false,
+            wanted: ProtocolSet::NONE,
         })
     }
 
@@ -262,7 +239,7 @@ impl Sniffer {
         if let Some(override_destination) = plan.tls_override {
             match tls::parse_tls_record(buf) {
                 tls::TlsParse::Domain(domain) => {
-                    return self.found(Protocol::Tls, domain, override_destination, plan.detect);
+                    return self.found(Protocol::Tls, domain, override_destination, plan.wanted);
                 }
                 tls::TlsParse::NeedMore => need_more = true,
                 tls::TlsParse::NotMatched => {}
@@ -271,7 +248,7 @@ impl Sniffer {
         if let Some(override_destination) = plan.http_override {
             match http::parse_http(buf) {
                 http::HttpParse::Domain(domain) => {
-                    return self.found(Protocol::Http, domain, override_destination, plan.detect);
+                    return self.found(Protocol::Http, domain, override_destination, plan.wanted);
                 }
                 http::HttpParse::NeedMore => need_more = true,
                 http::HttpParse::NotMatched => {}
@@ -280,19 +257,17 @@ impl Sniffer {
         if need_more {
             return SniffStatus::NeedMore;
         }
-        match detect::tcp(buf) {
-            detect::Detected::Yes(protocol) if plan.detect => {
-                SniffStatus::Matched(SniffResult::only(protocol))
-            }
-            detect::Detected::NeedMore if plan.detect => SniffStatus::NeedMore,
-            _ => SniffStatus::NotMatched,
+        match detect::tcp(buf, plan.wanted) {
+            detect::Detected::Yes(protocol) => SniffStatus::Matched(SniffResult::only(protocol)),
+            detect::Detected::NeedMore => SniffStatus::NeedMore,
+            detect::Detected::No => SniffStatus::NotMatched,
         }
     }
 
     /// The result if no more data arrives.
     pub fn finish_tcp(&self, plan: TcpPlan, buf: &[u8]) -> Option<SniffResult> {
-        match detect::tcp(buf) {
-            detect::Detected::Yes(protocol) if plan.detect => Some(SniffResult::only(protocol)),
+        match detect::tcp(buf, plan.wanted) {
+            detect::Detected::Yes(protocol) => Some(SniffResult::only(protocol)),
             _ => None,
         }
     }
@@ -302,7 +277,7 @@ impl Sniffer {
         protocol: Protocol,
         domain: String,
         override_destination: bool,
-        detect: bool,
+        wanted: ProtocolSet,
     ) -> SniffStatus {
         if !self.is_skipped_domain(&domain) {
             SniffStatus::Matched(SniffResult {
@@ -310,7 +285,7 @@ impl Sniffer {
                 domain: Some(domain),
                 override_destination,
             })
-        } else if detect {
+        } else if wanted.contains(protocol) {
             SniffStatus::Matched(SniffResult::only(protocol))
         } else {
             SniffStatus::NotMatched
@@ -325,19 +300,21 @@ impl Sniffer {
             || target.is_some_and(|ip| self.skip_dst.iter().any(|net| net.contains(&ip)))
     }
 
-    /// Extends a plan to detect the protocol on any port, for `PROTOCOL` rules.
+    /// Extends a plan to detect the `wanted` protocols on any port, for `PROTOCOL` rules.
     pub fn detect_tcp(
         &self,
         plan: Option<TcpPlan>,
         source: SocketAddr,
         original_ip: Option<IpAddr>,
         port: u16,
+        wanted: ProtocolSet,
     ) -> Option<TcpPlan> {
-        if self.is_skipped_address(source, original_ip) {
+        let wanted = wanted & ProtocolSet::TCP;
+        if wanted.is_empty() || self.is_skipped_address(source, original_ip) {
             return plan;
         }
         Some(TcpPlan {
-            detect: true,
+            wanted,
             server_first: server_speaks_first(port),
             ..plan.unwrap_or_default()
         })
@@ -349,12 +326,14 @@ impl Sniffer {
         plan: Option<UdpPlan>,
         source: SocketAddr,
         original_ip: Option<IpAddr>,
+        wanted: ProtocolSet,
     ) -> Option<UdpPlan> {
-        if self.is_skipped_address(source, original_ip) {
+        let wanted = wanted & ProtocolSet::UDP;
+        if wanted.is_empty() || self.is_skipped_address(source, original_ip) {
             return plan;
         }
         Some(UdpPlan {
-            detect: true,
+            wanted,
             ..plan.unwrap_or_default()
         })
     }
@@ -362,16 +341,30 @@ impl Sniffer {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TcpPlan {
-    detect: bool,
+    wanted: ProtocolSet,
     server_first: bool,
     tls_override: Option<bool>,
     http_override: Option<bool>,
 }
 
+impl TcpPlan {
+    /// `None` if no domain is read, otherwise whether it can replace the destination.
+    pub fn domain(&self) -> Option<bool> {
+        self.tls_override.into_iter().chain(self.http_override).reduce(|a, b| a || b)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UdpPlan {
-    detect: bool,
+    wanted: ProtocolSet,
     quic_override: Option<bool>,
+}
+
+impl UdpPlan {
+    /// See [`TcpPlan::domain`].
+    pub fn domain(&self) -> Option<bool> {
+        self.quic_override
+    }
 }
 
 /// Stateful QUIC Initial sniffer that reassembles multi-packet ClientHello CRYPTO frames
@@ -395,13 +388,13 @@ impl QuicSniffer {
     }
 
     pub fn feed(&mut self, sniffer: &Sniffer, packet: &[u8]) -> SniffStatus {
-        if !std::mem::replace(&mut self.started, true) && self.plan.detect {
-            self.detected = detect::udp(packet);
+        if !std::mem::replace(&mut self.started, true) {
+            self.detected = detect::udp(packet, self.plan.wanted);
         }
         let status = match self.plan.quic_override {
             Some(override_destination) => match self.reassembler.feed(packet) {
                 tls::TlsParse::Domain(domain) => {
-                    sniffer.found(Protocol::Quic, domain, override_destination, self.plan.detect)
+                    sniffer.found(Protocol::Quic, domain, override_destination, self.plan.wanted)
                 }
                 tls::TlsParse::NeedMore => SniffStatus::NeedMore,
                 tls::TlsParse::NotMatched => SniffStatus::NotMatched,
@@ -1035,7 +1028,7 @@ mod tests {
         let plan = |source: &str, port| {
             let source = source.parse().unwrap();
             let plan = sniffer.tcp_plan(source, ip, "192.0.2.1", port, false);
-            sniffer.detect_tcp(plan, source, ip, port)
+            sniffer.detect_tcp(plan, source, ip, port, ProtocolSet::ALL)
         };
         assert_eq!(plan("10.0.0.9:1", 22), None);
         let ssh = plan("10.0.0.1:1", 22).unwrap();
