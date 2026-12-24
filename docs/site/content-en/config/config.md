@@ -23,6 +23,7 @@ config:
   #     action: fallback-udp                     # Required
   #     port: 'x + 1000'                         # New port. Default: the same port
   #   adtp-ftcp-tun: fallback-tcp                # As above. Default: same as adtp-ftcp
+  #   adtp-ftcp-raw: fallback-udp                # As above. Default: same as adtp-ftcp
   #   tun: error                                 # error | strip-route | disable. Default: same as default
   #   tproxy: error                              # error | skip. Default: same as default
   #   socket-bind: error                         # error | ignore. Default: same as default
@@ -161,6 +162,7 @@ config:
       action: fallback-udp
       port: "x + 1000"
     adtp-ftcp-tun: fallback-tcp
+    adtp-ftcp-raw: fallback-udp
     tun: disable
     tproxy: skip
     socket-bind: ignore
@@ -188,9 +190,9 @@ How to handle listen ports `< 1024` in `api`, `dns` and `inbounds` without `CAP_
 
 Formulas are evaluated on integers. They support `x` (alias `port`), `+ - * / %`, parentheses and ternary comparisons (`< <= > >= == != ? :`). The new port must be in `1024–65535`. `on-conflict` decides what happens if it is already used in the configuration: `error` (default) or `skip`.
 
-**`adtp-ftcp` / `adtp-ftcp-mimic` / `adtp-ftcp-tun`**: `string` | `object`
+**`adtp-ftcp` / `adtp-ftcp-mimic` / `adtp-ftcp-tun` / `adtp-ftcp-raw`**: `string` | `object`
 
-How to handle ADTP Fake-TCP when `CAP_BPF`, `CAP_NET_ADMIN`, `/dev/net/tun` or Linux support is missing. `adtp-ftcp` sets the default for both carriers. Available values:
+How to handle ADTP Fake-TCP when `CAP_BPF`, `CAP_NET_ADMIN`, `CAP_NET_RAW`, `/dev/net/tun` or Linux support is missing. `adtp-ftcp` sets the default for the other three keys. Available values:
 
 - `error`
 - `fallback-udp`: uses ADTP over UDP.

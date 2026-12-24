@@ -80,7 +80,7 @@ inbounds:
     #       alpn: [h2, http/1.1]                        # Default: [h2, http/1.1]
 
     # transport:                                # ADTP, for lossy links
-    #   type: adtp-udp                          # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun
+    #   type: adtp-udp                          # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun | adtp-ftcp-raw
     #   config:
     #     cipher: none                          # none | auto | auto-fast | other ciphers. Default: none
     #     <!-- quote: yaml-adtp-common -->
@@ -360,6 +360,7 @@ transport:
 - `adtp-udp`: plain UDP. No privileges are required.
 - `adtp-ftcp-mimic`: Fake-TCP with eBPF TCX/XDP. Requires `CAP_BPF`, `CAP_NET_ADMIN` and Linux 5.10+.
 - `adtp-ftcp-tun`: Fake-TCP with a userspace TUN and `nf_tables` NAT. Requires `CAP_NET_ADMIN`.
+- `adtp-ftcp-raw`: Fake-TCP over raw sockets, for IPv4 and IPv6. Requires `CAP_NET_RAW`, `CAP_NET_ADMIN` and Linux 5.12+.
 
 All three take the same `config`. See [ADTP](/docs/protocols/adtp/) for protocol details.
 

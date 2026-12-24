@@ -579,5 +579,34 @@ fn l2_dirtls_adtp_preserves_bind_options_across_static_dynamic_and_inbound() -> 
         Some(0x7777)
     );
 
+    // The raw-socket carrier has no device option of its own and takes interface-name
+    let mut raw_srv = calibox_adtp::ServerConfig::default();
+    raw_srv.carrier = calibox_adtp::CarrierKind::FtcpRaw;
+    let prepared_raw_srv =
+        crate::server::prepare_adtp_server_config_with_mark(&raw_srv, listen, Some("eth0"), 0)?;
+    assert_eq!(
+        prepared_raw_srv.carrier_options().bind.interface.as_deref(),
+        Some("eth0")
+    );
+    let raw_proxy: crate::Proxy = serde_json::from_value(serde_json::json!({
+        "server": "127.0.0.1",
+        "port": 443,
+        "uuid": uuid,
+        "transport": { "type": "adtp-ftcp-raw", "config": { "psk": psk } }
+    }))?;
+    let raw_bind = BindOptions {
+        interface: Some("eth0".into()),
+        ..Default::default()
+    };
+    let raw_out = crate::Outbound::new(raw_proxy)?.with_bind(raw_bind.clone())?;
+    let crate::OutboundMode::Standard(raw_out) = &raw_out.mode else {
+        panic!("expected standard outbound");
+    };
+    let Some(crate::VlessAdtpOutbound::Static { cfg, .. }) = &raw_out.adtp else {
+        panic!("expected static ADTP outbound");
+    };
+    assert_eq!(cfg.carrier, calibox_adtp::CarrierKind::FtcpRaw);
+    assert_eq!(cfg.carrier_options().bind, raw_bind);
+
     Ok(())
 }

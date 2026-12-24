@@ -3,8 +3,8 @@
 use anyhow::{Result, bail};
 use calibox_config::{
     AdtpFtcpAction, AdtpFtcpPolicy, Config, IcmpPrivilegePolicy, Inbound, PortConflictPolicy,
-    PrivilegedPortPolicy, SocketBindPrivilegePolicy, TcpCcPrivilegePolicy, TproxyPrivilegePolicy,
-    TunPrivilegePolicy,
+    PrivilegedPortPolicy, ResolvedOnUnprivileged, SocketBindPrivilegePolicy, TcpCcPrivilegePolicy,
+    TproxyPrivilegePolicy, TunPrivilegePolicy,
 };
 use calibox_transport::privilege::{Capabilities, RuntimeWarning};
 use calibox_tun::ForwardIcmp;
@@ -40,7 +40,7 @@ fn inbound_transports(inbound: &Inbound) -> (bool, bool) {
     match inbound.node.adtp_transport_type() {
         Some("adtp-udp") => return (false, true),
         Some("adtp-ftcp-mimic") => return (true, true),
-        Some("adtp-ftcp-tun") => return (true, false),
+        Some("adtp-ftcp-tun" | "adtp-ftcp-raw") => return (true, false),
         _ => {}
     }
     match inbound.node.kind.as_str() {
@@ -172,18 +172,19 @@ fn adtp_required_caps(transport: &str) -> &'static [&'static str] {
     match transport {
         "adtp-ftcp-mimic" => &["CAP_BPF", "CAP_NET_ADMIN"],
         "adtp-ftcp-tun" => &["CAP_NET_ADMIN", "/dev/net/tun"],
+        "adtp-ftcp-raw" => &["CAP_NET_RAW", "CAP_NET_ADMIN"],
         _ => &[],
     }
 }
 
 fn adtp_policy_for<'a>(
     transport: &str,
-    mimic: &'a AdtpFtcpPolicy,
-    tun: &'a AdtpFtcpPolicy,
+    policy: &'a ResolvedOnUnprivileged,
 ) -> Option<&'a AdtpFtcpPolicy> {
     match transport {
-        "adtp-ftcp-mimic" => Some(mimic),
-        "adtp-ftcp-tun" => Some(tun),
+        "adtp-ftcp-mimic" => Some(&policy.adtp_ftcp_mimic),
+        "adtp-ftcp-tun" => Some(&policy.adtp_ftcp_tun),
+        "adtp-ftcp-raw" => Some(&policy.adtp_ftcp_raw),
         _ => None,
     }
 }
@@ -192,6 +193,7 @@ fn can_run_adtp_transport(transport: &str, caps: &Capabilities) -> bool {
     match transport {
         "adtp-ftcp-mimic" => caps.can_adtp_ftcp_mimic(),
         "adtp-ftcp-tun" => caps.can_adtp_ftcp_tun(),
+        "adtp-ftcp-raw" => caps.can_adtp_ftcp_raw(),
         _ => true,
     }
 }
@@ -303,7 +305,7 @@ pub(crate) fn apply_unprivileged_policy(
         }
     }
 
-    // 2. ADTP Fake-TCP carriers (`adtp-ftcp-mimic` / `adtp-ftcp-tun`) on outbounds and inbounds.
+    // 2. ADTP Fake-TCP carriers (`adtp-ftcp-mimic` / `-tun` / `-raw`) on outbounds and inbounds.
     for node in &mut cfg.outbounds {
         let Some(transport) = node.adtp_transport_type().map(str::to_owned) else {
             continue;
@@ -311,9 +313,7 @@ pub(crate) fn apply_unprivileged_policy(
         if can_run_adtp_transport(&transport, caps) {
             continue;
         }
-        let Some(adtp_policy) =
-            adtp_policy_for(&transport, &policy.adtp_ftcp_mimic, &policy.adtp_ftcp_tun)
-        else {
+        let Some(adtp_policy) = adtp_policy_for(&transport, &policy) else {
             continue;
         };
         let req_caps = adtp_required_caps(&transport);
@@ -460,9 +460,7 @@ pub(crate) fn apply_unprivileged_policy(
             kept_inbounds.push(inbound);
             continue;
         }
-        let Some(adtp_policy) =
-            adtp_policy_for(&transport, &policy.adtp_ftcp_mimic, &policy.adtp_ftcp_tun)
-        else {
+        let Some(adtp_policy) = adtp_policy_for(&transport, &policy) else {
             kept_inbounds.push(inbound);
             continue;
         };
@@ -1269,6 +1267,41 @@ route: ['MATCH,node-tun']
         assert_eq!(warns_tcp[0].action, "fallback-tcp");
         assert_eq!(cfg_tcp.outbounds[0].transport_type(), Some("tcp"));
         assert_eq!(cfg_tcp.outbounds[0].server_port(), Some(2443));
+
+        // adtp-ftcp-raw has its own key and falls back to the common adtp-ftcp one.
+        let raw = |policy: &str| {
+            parse_cfg(&format!(
+                r#"
+config:
+  on-unprivileged:
+    {policy}
+inbounds:
+  - {{ name: mixed-in, type: mixed, listen: 127.0.0.1:7890 }}
+outbounds:
+  - name: node-raw
+    type: ss
+    server: 1.2.3.4
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+    transport: {{ type: adtp-ftcp-raw }}
+route: ['MATCH,node-raw']
+"#
+            ))
+        };
+        let caps = Capabilities::unprivileged(false);
+        for policy in ["adtp-ftcp-raw: fallback-udp", "adtp-ftcp: fallback-udp"] {
+            let mut cfg = raw(policy);
+            assert_eq!(apply_unprivileged_policy(&mut cfg, &caps).unwrap().len(), 1);
+            assert_eq!(cfg.outbounds[0].adtp_transport_type(), Some("adtp-udp"));
+        }
+        let mut cfg = raw("adtp-ftcp-raw: disable");
+        apply_unprivileged_policy(&mut cfg, &caps).unwrap();
+        assert!(cfg.outbounds[0].disabled_reason().is_some());
+        let err = apply_unprivileged_policy(&mut raw("adtp-ftcp-mimic: disable"), &caps)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("adtp-ftcp-raw") && err.contains("CAP_NET_RAW"), "{err}");
 
         let mut cfg_dis = parse_cfg(
             r#"

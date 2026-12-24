@@ -113,6 +113,10 @@ pub(super) enum InboundTransport {
         #[serde(default)]
         config: Box<calibox_adtp::ServerConfig>,
     },
+    AdtpFtcpRaw {
+        #[serde(default)]
+        config: Box<calibox_adtp::ServerConfig>,
+    },
 }
 
 impl Default for InboundTransport {
@@ -428,7 +432,8 @@ impl Server {
                     } => (None, None, None),
                     transport @ (InboundTransport::AdtpUdp { .. }
                     | InboundTransport::AdtpFtcpMimic { .. }
-                    | InboundTransport::AdtpFtcpTun { .. }) => {
+                    | InboundTransport::AdtpFtcpTun { .. }
+                    | InboundTransport::AdtpFtcpRaw { .. }) => {
                         let (carrier, mut config) = match transport {
                             InboundTransport::AdtpUdp { config } => {
                                 (calibox_adtp::CarrierKind::Udp, config)
@@ -438,6 +443,9 @@ impl Server {
                             }
                             InboundTransport::AdtpFtcpTun { config } => {
                                 (calibox_adtp::CarrierKind::FtcpTun, config)
+                            }
+                            InboundTransport::AdtpFtcpRaw { config } => {
+                                (calibox_adtp::CarrierKind::FtcpRaw, config)
                             }
                             _ => unreachable!(),
                         };

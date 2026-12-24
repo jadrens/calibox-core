@@ -171,7 +171,7 @@ impl Node {
             return None;
         }
         match self.transport_type() {
-            Some(t @ ("adtp-udp" | "adtp-ftcp-mimic" | "adtp-ftcp-tun")) => Some(t),
+            Some(t @ ("adtp-udp" | "adtp-ftcp-mimic" | "adtp-ftcp-tun" | "adtp-ftcp-raw")) => Some(t),
             _ => None,
         }
     }
@@ -275,7 +275,7 @@ impl Node {
                 .map(|s| s.trim().to_ascii_lowercase());
             if matches!(
                 ttype.as_deref(),
-                Some("adtp-udp" | "adtp-ftcp-mimic" | "adtp-ftcp-tun")
+                Some("adtp-udp" | "adtp-ftcp-mimic" | "adtp-ftcp-tun" | "adtp-ftcp-raw")
             ) {
                 return false;
             }

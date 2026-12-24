@@ -184,6 +184,12 @@ impl Capabilities {
         self.linux_ftcp_tun && self.net_admin && self.tun_device
     }
 
+    /// Raw sockets carry the segments, nf_tables suppresses the kernel's RSTs. Linux only, like
+    /// the TUN carrier.
+    pub const fn can_adtp_ftcp_raw(&self) -> bool {
+        self.linux_ftcp_tun && self.net_raw && self.net_admin
+    }
+
     pub const fn can_open_tun(&self) -> bool {
         self.inherited_tun_fd || (self.net_admin && self.tun_device)
     }
@@ -344,6 +350,7 @@ mod tests {
         assert!(!caps.net_raw);
         assert!(!caps.net_bind_service);
         assert!(!caps.can_adtp_ftcp_tun());
+        assert!(!caps.can_adtp_ftcp_raw(), "CAP_NET_RAW is missing");
 
         assert_eq!(parse_cap_eff("CapEff:\t   \n"), None);
         assert_eq!(parse_cap_eff("CapEff:\tnot-hex\n"), None);
@@ -367,6 +374,7 @@ mod tests {
         let all = Capabilities::all();
         assert!(all.can_adtp_ftcp_mimic());
         assert!(all.can_adtp_ftcp_tun());
+        assert!(all.can_adtp_ftcp_raw());
         assert!(all.can_open_tun());
         assert!(all.can_icmp_direct());
     }
@@ -403,6 +411,7 @@ mod tests {
         assert!(root.can_icmp_direct());
         assert!(!root.can_adtp_ftcp_mimic());
         assert!(!root.can_adtp_ftcp_tun());
+        assert!(!root.can_adtp_ftcp_raw());
     }
 
     #[test]

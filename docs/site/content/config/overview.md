@@ -185,6 +185,7 @@ config:                                         # 内核全局运行参数
   #   privileged-port: "x + 10000"              # 特权端口（< 1024）：error | skip | 公式（支持 x/port、四则运算与三元）| { overrides, formula, on-conflict }
   #   adtp-ftcp-mimic: { action: fallback-udp, port: "x + 1000" } # error | fallback-udp | fallback-tcp | disable（可选 port 公式）
   #   adtp-ftcp-tun: fallback-tcp               # error | fallback-udp | fallback-tcp | disable
+  #   adtp-ftcp-raw: fallback-udp               # error | fallback-udp | fallback-tcp | disable
   #   tun: disable                              # error | strip-route | disable
   #   tproxy: skip                              # error | skip
   #   socket-bind: ignore                       # error | ignore
@@ -301,7 +302,7 @@ inbounds:                                       # 入站监听器列表（至少
     #     plugin: /usr/local/bin/custom-sip003  # 外部 SIP003 可执行程序名或路径
     #     opts: 'server;mode=custom'            # 传给 SS_PLUGIN_OPTIONS 的分号字符串或键值对象（可选）
     # transport:                                # [变体 5/6/7] 承载于 ADTP（Adaptive Datagram Transport Protocol）抗丢包多流复用传输层
-    #   type: adtp-udp                          # 传输类型三选一：adtp-udp（标准 UDP 封装，仅占用 UDP 端口，无需特权）| adtp-ftcp-mimic（内置 eBPF TCX/XDP 零拷贝 Fake-TCP）[需 root / CAP_BPF + CAP_NET_ADMIN] | adtp-ftcp-tun（内置用户态点对点 TUN + Netlink nf_tables NAT Fake-TCP）[需 root / CAP_NET_ADMIN]
+    #   type: adtp-udp                          # 传输类型四选一：adtp-udp（标准 UDP 封装，仅占用 UDP 端口，无需特权）| adtp-ftcp-mimic（内置 eBPF TCX/XDP 零拷贝 Fake-TCP）[需 root / CAP_BPF + CAP_NET_ADMIN] | adtp-ftcp-tun（内置用户态点对点 TUN + Netlink nf_tables NAT Fake-TCP）[需 root / CAP_NET_ADMIN] | adtp-ftcp-raw（原始套接字用户态 Fake-TCP，Linux 5.12+）[需 root / CAP_NET_RAW + CAP_NET_ADMIN]
     #   config:                                 # ADTP 服务端配置
     #     cipher: none                          # 数据面加密：none（默认，避免双重加密）| auto | auto-fast | chacha20-poly1305 | aes-128-gcm | chacha8-poly1305 | chacha12-poly1305 | chacha8-lite
     #     psks: []                              # 32 字节预共享密钥列表（64 位十六进制或 Base64；cipher != none 时至少填一项，cipher == none 时可选用于握手认证）
@@ -386,7 +387,7 @@ inbounds:                                       # 入站监听器列表（至少
   #   password: '<Base64 密钥>'                  # 单个 Base64 编码主密钥（也可改用 user: alice 引用全局用户）
   #   enable-udp: true                          # 是否启用原生 UDP 与 UoT（默认 true）
   #   enable-tfo: false                         # 是否启用 TCP Fast Open（默认 false）
-  #   # transport:                              # [可选] 统一传输层（tcp | tcp-plug-obfs | ws-plug-v2ray | tcp-plug-sip003 | adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun，字段同 local-ss）
+  #   # transport:                              # [可选] 统一传输层（tcp | tcp-plug-obfs | ws-plug-v2ray | tcp-plug-sip003 | adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun | adtp-ftcp-raw，字段同 local-ss）
 
   # - name: local-hy2                           # [可选] Hysteria 2（QUIC/HTTP3）入站
   #   type: hy2                                 # 入站协议类型：hy2
@@ -472,7 +473,7 @@ inbounds:                                       # 入站监听器列表（至少
 
   # - name: local-vless                         # [可选] VLESS 入站（支持 DirTLS REALITY、标准 REALITY、TLS、WS、WSS、TCP、ADTP）
   #   type: vless                               # 入站协议类型：vless
-  #   listen: '127.0.0.1:17894'                 # 监听地址与端口（adtp-udp 为 UDP，adtp-ftcp-mimic / adtp-ftcp-tun 为 Fake-TCP，其余为 TCP） [端口 < 1024 需 root / CAP_NET_BIND_SERVICE]
+  #   listen: '127.0.0.1:17894'                 # 监听地址与端口（adtp-udp 为 UDP，adtp-ftcp-mimic / adtp-ftcp-tun / adtp-ftcp-raw 为 Fake-TCP，其余为 TCP） [端口 < 1024 需 root / CAP_NET_BIND_SERVICE]
   #   # interface-name: eth0                    # [可选] 绑定监听套接字到指定网卡 [需 root / CAP_NET_RAW]
   #   enable-tfo: false                         # 是否启用 TCP Fast Open（默认 false）
   #   decryption: none                          # VLESS 内层解密：none（默认）或 mlkem768x25519plus.native.600s.<服务端私钥...> 后量子加密
@@ -633,7 +634,7 @@ inbounds:                                       # 入站监听器列表（至少
   #   #       certs:                            # 服务端证书列表
   #   #         - { cert-file: ./certs/fullchain.pem, key-file: ./certs/key.pem } # 证书与私钥路径
   #   # transport:                              # [变体] VLESS over ADTP 多流抗丢包传输
-  #   #   type: adtp-udp                        # 传输类型：adtp-udp | adtp-ftcp-mimic [需 root] | adtp-ftcp-tun [需 root]
+  #   #   type: adtp-udp                        # 传输类型：adtp-udp | adtp-ftcp-mimic [需 root] | adtp-ftcp-tun [需 root] | adtp-ftcp-raw [需 root]
   #   #   config:                               # ADTP 服务端配置（完整字段同上方 local-ss 的 ADTP transport.config，含 allow-udp-fallback/congestion/path-cache-*/algo-switch-caps/supported-versions）
   #   #     cipher: none                        # 数据面加密算法（默认 none）
   #   #     mode: fec                           # 传输模式：fec（默认）| retransmit
@@ -730,7 +731,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #   type: tcp-plug-sip003                 # 传输类型：tcp-plug-sip003
   #   #   config: { plugin: /usr/local/bin/custom-sip003, opts: 'client;mode=custom' }
   #   # transport:                              # [变体] 承载于 ADTP 客户端传输层（与 dialer-proxy 互斥）
-  #   #   type: adtp-udp                        # 传输类型三选一：adtp-udp（标准 UDP）| adtp-ftcp-mimic（内置 eBPF Fake-TCP）[需 root / CAP_BPF + CAP_NET_ADMIN] | adtp-ftcp-tun（内置点对点 TUN + nf_tables NAT Fake-TCP）[需 root / CAP_NET_ADMIN]
+  #   #   type: adtp-udp                        # 传输类型四选一：adtp-udp（标准 UDP）| adtp-ftcp-mimic（内置 eBPF Fake-TCP）[需 root / CAP_BPF + CAP_NET_ADMIN] | adtp-ftcp-tun（内置点对点 TUN + nf_tables NAT Fake-TCP）[需 root / CAP_NET_ADMIN] | adtp-ftcp-raw（原始套接字用户态 Fake-TCP，Linux 5.12+）[需 root / CAP_NET_RAW + CAP_NET_ADMIN]
   #   #   config:                               # ADTP 客户端配置
   #   #     cipher: none                        # 数据面加密：none（默认）| auto | auto-fast | chacha20-poly1305 | aes-128-gcm | chacha8-poly1305 | chacha12-poly1305 | chacha8-lite
   #   #     # psk: '<64位hex或Base64>'          # [可选] 32 字节预共享密钥（cipher != none 时必填）
@@ -806,7 +807,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   password: '<Base64 密钥>'                  # 单个 Base64 主密钥（或改用 user: alice）
   #   enable-udp: true                          # 是否启用 UDP 转发（默认 true）
   #   enable-tfo: false                         # 是否启用 TCP Fast Open（默认 false）
-  #   # udp-over-tcp / transport:               # [可选] UoT 与统一传输层（tcp | tcp-plug-obfs | ws-plug-v2ray | tcp-plug-sip003 | adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun，字段同 upstream-ss）
+  #   # udp-over-tcp / transport:               # [可选] UoT 与统一传输层（tcp | tcp-plug-obfs | ws-plug-v2ray | tcp-plug-sip003 | adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun | adtp-ftcp-raw，字段同 upstream-ss）
 
   # - name: upstream-hy2                        # [可选] Hysteria 2 出站
   #   type: hy2                                 # 出站类型：hy2
@@ -986,7 +987,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #     tls:                                # [可选] 客户端 TLS（省略为明文 HTTP/1.1；alpn 仅 http/1.1 时用 HTTP/1.1，否则 HTTP/2）
   #   #       server-name: xhttp.example.org    # SNI 主机名
   #   # transport:                              # [变体] VLESS over ADTP 客户端传输层（与 dialer-proxy 互斥）
-  #   #   type: adtp-udp                        # 传输类型：adtp-udp | adtp-ftcp-mimic [需 root] | adtp-ftcp-tun [需 root]
+  #   #   type: adtp-udp                        # 传输类型：adtp-udp | adtp-ftcp-mimic [需 root] | adtp-ftcp-tun [需 root] | adtp-ftcp-raw [需 root]
   #   #   config:                               # ADTP 客户端参数（完整字段同上方 upstream-ss 的 ADTP transport.config，含 startup/startup-overrides/congestion）
   #   #     cipher: none                        # 数据面加密算法（默认 none）
   #   #     mode: fec                           # 传输模式：fec（默认）| retransmit

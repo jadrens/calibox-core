@@ -68,6 +68,7 @@ Returns the running configuration without secrets, users, nodes and rules.
     "privileged-port": { "mode": "error" },
     "adtp-ftcp-mimic": { "action": "error" },
     "adtp-ftcp-tun": { "action": "error" },
+    "adtp-ftcp-raw": { "action": "error" },
     "tun": "error",
     "tproxy": "error",
     "socket-bind": "error",
