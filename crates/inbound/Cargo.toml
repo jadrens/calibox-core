@@ -13,6 +13,7 @@ calibox-transport = { path = "../core" }
 calibox-config = { path = "../config" }
 calibox-proxy = { path = "../proxy" }
 calibox-hy2 = { path = "../hy2" }
+calibox-tsubasa = { path = "../tsubasa" }
 calibox-wireguard = { path = "../wireguard" }
 calibox-dirtls = { path = "../dirtls" }
 calibox-adtp = { path = "../adtp" }

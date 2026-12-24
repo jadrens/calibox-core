@@ -303,6 +303,7 @@ impl Engine {
                         "http" | "https" => "Http",
                         "socks5" => "Socks5",
                         "hy2" => "Hysteria2",
+                        "tsubasa" => "Tsubasa",
                         "wireguard" => "WireGuard",
                         "tailscale" => "Tailscale",
                         "vless" => "VLESS",

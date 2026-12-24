@@ -124,7 +124,7 @@ fn tcp_congestion_value_requires_ebpf(v: &Value) -> bool {
 impl Node {
     /// Whether the protocol itself runs over UDP, so that a dialer must support it.
     pub fn runs_over_udp(&self) -> bool {
-        matches!(self.kind.as_str(), "hy2" | "wireguard")
+        matches!(self.kind.as_str(), "hy2" | "wireguard" | "tsubasa")
     }
 
     /// Returns where a Tailscale outbound keeps its identity, by default a folder with its name.
@@ -145,7 +145,7 @@ impl Node {
     pub fn udp_enabled(&self) -> bool {
         match self.kind.as_str() {
             "direct" | "direct-lab" | "socks5" | "mixed" => true,
-            "tproxy" | "vless" | "hy2" | "wireguard" | "tailscale" | "ss" | "ss2022" => self
+            "tproxy" | "vless" | "hy2" | "tsubasa" | "wireguard" | "tailscale" | "ss" | "ss2022" => self
                 .options
                 .get("enable-udp")
                 .and_then(Value::as_bool)
@@ -326,7 +326,7 @@ impl Node {
                     let norm = c.trim().to_ascii_lowercase();
                     !norm.is_empty() && !matches!(norm.as_str(), "none" | "plain" | "2022-blake3-none")
                 }),
-            "trojan" | "anytls" | "hy2" | "hysteria2" | "wireguard" | "tailscale" => true,
+            "trojan" | "anytls" | "hy2" | "hysteria2" | "tsubasa" | "wireguard" | "tailscale" => true,
             "vmess" => match self
                 .options
                 .get("cipher")

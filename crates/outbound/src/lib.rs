@@ -373,6 +373,18 @@ pub fn build_with_perf(
                     .with_dialer(dialer)?,
             ))
         }
+        "tsubasa" => {
+            ensure!(
+                dialer.is_none(),
+                "tsubasa outbound {} does not support dialer-proxy",
+                node.name
+            );
+            Ok(Arc::new(
+                calibox_tsubasa::Outbound::new(node.decode()?)?
+                    .with_resolver(resolver)
+                    .with_bind(bind),
+            ))
+        }
         "wireguard" => {
             let tcp_buffer = calibox_wireguard::tcp_buffer(perf.tun_tcp_buffer_bytes) as usize;
             Ok(Arc::new(

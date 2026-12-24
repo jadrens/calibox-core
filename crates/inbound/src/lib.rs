@@ -38,6 +38,7 @@ enum Protocol {
     Proxy(calibox_proxy::Inbound),
     Tproxy(tproxy::Config),
     Hy2(Box<calibox_hy2::Inbound>),
+    Tsubasa(Box<calibox_tsubasa::Inbound>),
     Shadowsocks(String, calibox_ss::Inbound, calibox_adtp::AdtpPerf),
     Vless(Box<calibox_dirtls::Server>),
     Wireguard(Box<calibox_wireguard::InboundConfig>, u32, usize),
@@ -72,6 +73,7 @@ impl Listener {
                 let hy2: calibox_hy2::Inbound = node.decode()?;
                 Protocol::Hy2(Box::new(hy2.with_salamander_simd(salamander_simd)))
             }
+            "tsubasa" => Protocol::Tsubasa(Box::new(node.decode()?)),
             "vless" => Protocol::Vless(Box::new(
                 calibox_dirtls::Server::new_with_perf(node.decode()?, Some(adtp_perf))?
                     .with_name(&node.name),
@@ -93,6 +95,7 @@ impl Listener {
                 }
             }
             Protocol::Hy2(c) => c.check()?,
+            Protocol::Tsubasa(c) => c.check()?,
             Protocol::Vless(_) => {}
             Protocol::Wireguard(c, ..) => c.check()?,
         }
@@ -166,6 +169,13 @@ impl Listener {
                 )?)
             }
             Protocol::Hy2(config) => Box::pin(calibox_hy2::prepare_with_interface(
+                self.addr,
+                self.name,
+                *config,
+                self.interface.as_deref(),
+                handler,
+            )?),
+            Protocol::Tsubasa(config) => Box::pin(calibox_tsubasa::prepare_with_interface(
                 self.addr,
                 self.name,
                 *config,
