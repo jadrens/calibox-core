@@ -1,5 +1,5 @@
 //! Recognizes the protocol of a connection from the first bytes that the client sends.
-use crate::Protocol;
+use crate::{Protocol, ProtocolSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Detected {
@@ -15,7 +15,7 @@ enum Match {
     No,
 }
 
-const METHODS: [&[u8]; 10] = [
+const HTTP_STARTS: [&[u8]; 10] = [
     b"GET ",
     b"POST ",
     b"HEAD ",
@@ -29,42 +29,59 @@ const METHODS: [&[u8]; 10] = [
     b"PRI * HTTP/2.0\r\n",
 ];
 
-pub(crate) fn tcp(data: &[u8]) -> Detected {
-    let http = METHODS
-        .iter()
-        .map(|method| prefix(data, method))
-        .find(|found| *found != Match::No)
-        .unwrap_or(Match::No);
-    let results = [
-        (Protocol::Tls, tls(data)),
-        (Protocol::Ssh, prefix(data, b"SSH-")),
-        (Protocol::Http, http),
-        (Protocol::Stun, stun(data, false)),
-        (Protocol::Dns, dns_over_tcp(data)),
-    ];
-    if let Some((protocol, _)) = results.iter().find(|(_, found)| *found == Match::Yes) {
-        return Detected::Yes(*protocol);
-    }
-    if results.iter().any(|(_, found)| *found == Match::Maybe) {
-        Detected::NeedMore
-    } else {
-        Detected::No
-    }
+/// How one protocol is recognized. `None` if it does not use that transport.
+struct Method {
+    protocol: Protocol,
+    /// The data can still be incomplete.
+    tcp: Option<fn(&[u8]) -> Match>,
+    /// The first packet settles it.
+    udp: Option<fn(&[u8]) -> bool>,
 }
 
-/// The first packet settles this.
-pub(crate) fn udp(packet: &[u8]) -> Option<Protocol> {
-    if quic(packet) {
-        Some(Protocol::Quic)
-    } else if stun(packet, true) == Match::Yes {
-        Some(Protocol::Stun)
-    } else if dtls(packet) {
-        Some(Protocol::Dtls)
-    } else if dns(packet) {
-        Some(Protocol::Dns)
-    } else {
-        None
+const METHODS: [Method; Protocol::COUNT] = [
+    Method { protocol: Protocol::Tls, tcp: Some(tls), udp: None },
+    Method { protocol: Protocol::Ssh, tcp: Some(|data| prefix(data, b"SSH-")), udp: None },
+    Method { protocol: Protocol::Http, tcp: Some(http), udp: None },
+    Method { protocol: Protocol::Quic, tcp: None, udp: Some(quic) },
+    Method {
+        protocol: Protocol::Stun,
+        tcp: Some(|data| stun(data, false)),
+        udp: Some(|packet| stun(packet, true) == Match::Yes),
+    },
+    Method { protocol: Protocol::Dtls, tcp: None, udp: Some(dtls) },
+    Method { protocol: Protocol::Dns, tcp: Some(dns_over_tcp), udp: Some(dns) },
+];
+
+fn methods(wanted: ProtocolSet) -> impl Iterator<Item = &'static Method> {
+    METHODS.iter().filter(move |method| wanted.contains(method.protocol))
+}
+
+/// Only checks the `wanted` protocols.
+pub(crate) fn tcp(data: &[u8], wanted: ProtocolSet) -> Detected {
+    let mut result = Detected::No;
+    for method in methods(wanted) {
+        match method.tcp.map_or(Match::No, |check| check(data)) {
+            Match::Yes => return Detected::Yes(method.protocol),
+            Match::Maybe => result = Detected::NeedMore,
+            Match::No => {}
+        }
     }
+    result
+}
+
+/// Only checks the `wanted` protocols.
+pub(crate) fn udp(packet: &[u8], wanted: ProtocolSet) -> Option<Protocol> {
+    methods(wanted)
+        .find(|method| method.udp.is_some_and(|check| check(packet)))
+        .map(|method| method.protocol)
+}
+
+fn http(data: &[u8]) -> Match {
+    HTTP_STARTS
+        .iter()
+        .map(|start| prefix(data, start))
+        .find(|found| *found != Match::No)
+        .unwrap_or(Match::No)
 }
 
 fn prefix(data: &[u8], expected: &[u8]) -> Match {
@@ -186,6 +203,14 @@ fn dns(message: &[u8]) -> bool {
 mod tests {
     use super::*;
 
+    fn tcp(data: &[u8]) -> Detected {
+        super::tcp(data, ProtocolSet::ALL)
+    }
+
+    fn udp(packet: &[u8]) -> Option<Protocol> {
+        super::udp(packet, ProtocolSet::ALL)
+    }
+
     const DNS: &[u8] = b"\x12\x34\x01\0\0\x01\0\0\0\0\0\0\x07example\x03org\0\0\x01\0\x01";
 
     fn stun_request() -> Vec<u8> {
@@ -237,5 +262,23 @@ mod tests {
         let mut reply = DNS.to_vec();
         reply[2] = 0x81;
         assert_eq!(udp(&reply), None);
+    }
+
+    #[test]
+    fn checks_only_the_wanted_protocols() {
+        for (index, method) in METHODS.iter().enumerate() {
+            assert_eq!(method.protocol as usize, index);
+            assert_eq!(method.tcp.is_some(), ProtocolSet::TCP.contains(method.protocol));
+            assert_eq!(method.udp.is_some(), ProtocolSet::UDP.contains(method.protocol));
+        }
+        let wanted = [Protocol::Tls, Protocol::Ssh, Protocol::Dtls].into_iter().collect();
+        assert_eq!(super::tcp(b"SSH-2.0-x", wanted), Detected::Yes(Protocol::Ssh));
+        assert_eq!(super::tcp(b"GET / HTTP/1.1\r\n", wanted), Detected::No);
+        // Could become a DNS query or a STUN message, but nobody asks for those.
+        assert_eq!(super::tcp(&[0], ProtocolSet::ALL), Detected::NeedMore);
+        assert_eq!(super::tcp(&[0], wanted), Detected::No);
+        assert_eq!(super::tcp(b"", ProtocolSet::NONE), Detected::No);
+        assert_eq!(super::udp(DNS, wanted), None);
+        assert_eq!(super::udp(DNS, Protocol::Dns.into()), Some(Protocol::Dns));
     }
 }

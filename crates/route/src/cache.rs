@@ -3,6 +3,8 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use calibox_sniffer::ProtocolSet;
+
 use crate::predicate::OriginTest;
 use crate::{Context, Origin, Owner, OwnerLookup, Predicate, RuleInfo};
 
@@ -21,7 +23,7 @@ pub struct CacheKeyMask {
     pub dscp: bool,
     pub mark: bool,
     pub gid: bool,
-    pub protocol: bool,
+    pub protocols: ProtocolSet,
 }
 
 impl CacheKeyMask {
@@ -48,7 +50,7 @@ impl CacheKeyMask {
                 OriginTest::Mark(_) => self.mark = true,
                 OriginTest::Gid(_) => self.gid = true,
             },
-            Predicate::Protocol(_) => self.protocol = true,
+            Predicate::Protocol(wanted) => self.protocols = self.protocols | *wanted,
             Predicate::Port { source, .. } => {
                 if *source {
                     self.src_port = true;
@@ -90,8 +92,20 @@ pub(crate) struct RouteCacheKey {
     origin: Origin,
     /// What was known of the owner. A decision without it holds whoever the owner is.
     known: OwnerLookup,
-    /// `None` if it was not detected yet. Such a decision holds for every protocol.
-    protocol: Option<Option<&'static str>>,
+    /// The protocols that rules ask for, as far as they were looked for. A decision without one
+    /// holds whether the connection uses it or not.
+    detected: ProtocolSet,
+    protocol: ProtocolSet,
+    /// A decision that holds whatever domain the first data shows.
+    domain_pending: bool,
+}
+
+/// What the first data of the client has shown so far, see [`Flow`](crate::Flow).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Detected {
+    pub(crate) looked_for: ProtocolSet,
+    pub(crate) protocol: ProtocolSet,
+    pub(crate) domain_pending: bool,
 }
 
 pub(crate) fn build_key(
@@ -101,7 +115,7 @@ pub(crate) fn build_key(
     ip: Option<IpAddr>,
     owner: &Owner,
     known: OwnerLookup,
-    protocol: Option<Option<&'static str>>,
+    detected: Detected,
 ) -> RouteCacheKey {
     let name = owner.name.as_deref();
     RouteCacheKey {
@@ -161,7 +175,9 @@ pub(crate) fn build_key(
             gid: ctx.origin.gid.or(owner.gid).filter(|_| mask.gid),
             protocol: None,
         },
-        protocol: protocol.filter(|_| mask.protocol),
+        detected: detected.looked_for & mask.protocols,
+        protocol: detected.protocol & mask.protocols,
+        domain_pending: detected.domain_pending,
         known: known
             & OwnerLookup {
                 process: mask.process,
@@ -367,10 +383,10 @@ impl AdaptiveRouteCache {
         ip: Option<IpAddr>,
         owner: &Owner,
         known: OwnerLookup,
-        protocol: Option<Option<&'static str>>,
+        detected: Detected,
     ) -> RouteCacheKey {
         let mask = self.state.lock().unwrap_or_else(|e| e.into_inner()).mask;
-        build_key(mask, ctx, domain, ip, owner, known, protocol)
+        build_key(mask, ctx, domain, ip, owner, known, detected)
     }
 
     pub(crate) fn get(&self, key: &RouteCacheKey, now: Instant) -> Option<(String, Arc<RuleInfo>)> {
@@ -559,7 +575,9 @@ mod tests {
             user_id: None,
             origin: Default::default(),
             known: Default::default(),
-            protocol: None,
+            detected: Default::default(),
+            protocol: Default::default(),
+            domain_pending: false,
         }
     }
 
@@ -804,7 +822,7 @@ mod tests {
                 path,
                 ..Default::default()
             };
-            build_key(mask, &ctx, Some("example.com"), None, &owner, OwnerLookup::ALL, Some(None))
+            build_key(mask, &ctx, Some("example.com"), None, &owner, OwnerLookup::ALL, Detected::default())
         };
         let lower_path = Some(PathBuf::from("/opt/app/bin"));
         assert_ne!(key(Some("bin"), lower_path.clone()), key(Some("bin"), Some("/opt/App/bin".into())));
@@ -866,10 +884,10 @@ mod tests {
         };
         let (owner_a, owner_b) = (owner("curl", 100), owner("wget", 200));
         let key_a = |mask| {
-            build_key(mask, &ctx_a, Some("example.com"), None, &owner_a, OwnerLookup::ALL, Some(None))
+            build_key(mask, &ctx_a, Some("example.com"), None, &owner_a, OwnerLookup::ALL, Detected::default())
         };
         let key_b = |mask| {
-            build_key(mask, &ctx_b, Some("example.com"), None, &owner_b, OwnerLookup::ALL, Some(None))
+            build_key(mask, &ctx_b, Some("example.com"), None, &owner_b, OwnerLookup::ALL, Detected::default())
         };
 
         // Empty mask: all unreferenced context differences collapse to the same key.

@@ -6,21 +6,36 @@ use anyhow::{Context as _, Result, ensure};
 use calibox_config::{FindMode, Mode};
 use calibox_dns::Resolver;
 use calibox_route::{Context, Origin, Owner, OwnerLookup, Router, RuleInfo, Step};
-use calibox_sniffer::Protocol;
+use calibox_sniffer::{Protocol, ProtocolSet, SniffResult, TcpPlan, UdpPlan, server_speaks_first};
 use calibox_transport::{Flow, Handler, Stream};
 use std::{pin::Pin, sync::Arc, time::Duration};
 use tokio::{sync::oneshot, time::timeout};
 
-/// Reads the first data of the client and detects the protocol. Reads nothing until it is awaited.
-pub(crate) type Detection<'a> =
-    Pin<Box<dyn Future<Output = Result<Option<Protocol>>> + Send + 'a>>;
-pub(crate) type Answer = oneshot::Sender<Option<Protocol>>;
+/// Reads the first data of the client when a rule asks for the protocol or the domain.
+pub(crate) struct Detection<'a> {
+    /// Whether the data can show a domain.
+    domain: bool,
+    read: Pin<Box<dyn Future<Output = Result<Option<SniffResult>>> + Send + 'a>>,
+}
+pub(crate) type Answer = oneshot::Sender<Option<SniffResult>>;
+
+impl<'a> Detection<'a> {
+    /// `domain` is that of the plan. `read` does nothing until it is awaited.
+    pub(super) fn new(
+        domain: Option<bool>,
+        read: impl Future<Output = Result<Option<SniffResult>>> + Send + 'a,
+    ) -> Self {
+        Self { domain: domain.is_some(), read: Box::pin(read) }
+    }
+}
 
 /// A detection by someone else, who has the client's data. The receiver gets the place for the
 /// answer once the detection is awaited, or an error if it never is.
-pub(crate) fn remote_detection() -> (Detection<'static>, oneshot::Receiver<Answer>) {
+pub(crate) fn remote_detection(
+    domain: Option<bool>,
+) -> (Detection<'static>, oneshot::Receiver<Answer>) {
     let (ask, asked) = oneshot::channel();
-    let detection = Box::pin(async move {
+    let detection = Detection::new(domain, async move {
         let (answer, answered) = oneshot::channel();
         let _ = ask.send(answer);
         answered.await.context("the client is gone")
@@ -95,10 +110,17 @@ impl OwnerSearch {
 }
 
 /// The target, its rule, and what was found out about the connection.
-type Routed = (String, Arc<RuleInfo>, Owner, Option<&'static str>);
+struct Routed {
+    target: String,
+    rule: Arc<RuleInfo>,
+    owner: Owner,
+    protocol: Option<Protocol>,
+    /// What the detection found, if a rule asked for it.
+    sniffed: Option<SniffResult>,
+}
 
 /// Goes through the rules and looks up what they need on the way. `known` was looked up before.
-/// Without a `detection`, the protocol is not found out.
+/// Without a `detection`, no more data is read. `protocol` is whether it can find the protocol.
 async fn route(
     router: &Router,
     dns: &Resolver,
@@ -107,13 +129,19 @@ async fn route(
     owner: Owner,
     known: OwnerLookup,
     mut detection: Option<Detection<'_>>,
+    protocol: bool,
 ) -> Result<Routed> {
     let mut evaluation = router.evaluate(ctx, owner, known);
+    evaluation.can_detect(
+        protocol && detection.is_some(),
+        detection.as_ref().is_some_and(|detection| detection.domain),
+    );
+    let mut sniffed = None;
     loop {
         match evaluation.step()? {
-            Step::Matched(target, info) => {
+            Step::Matched(target, rule) => {
                 let protocol = evaluation.protocol();
-                return Ok((target, info, evaluation.into_owner(), protocol));
+                return Ok(Routed { target, rule, owner: evaluation.into_owner(), protocol, sniffed });
             }
             Step::Owner(mut need) => {
                 if cfg!(target_os = "android") {
@@ -124,12 +152,15 @@ async fn route(
                 evaluation.set_owner(known | need, owner);
             }
             Step::Load(load) => tokio::task::spawn_blocking(move || load.run()).await??,
-            Step::Protocol => {
-                let protocol = match detection.take() {
-                    Some(detection) => detection.await?,
-                    None => None,
-                };
-                evaluation.set_protocol(protocol.map(Protocol::as_str));
+            Step::Detect => {
+                if let Some(detection) = detection.take() {
+                    sniffed = detection.read.await?;
+                }
+                let found = sniffed.as_ref();
+                evaluation.set_detected(
+                    found.map(|s| s.protocol).filter(|_| protocol),
+                    found.and_then(|s| s.domain.clone()),
+                );
             }
             Step::Resolve => {
                 let ip = match evaluation.domain() {
@@ -239,59 +270,76 @@ impl Dispatcher {
         }
     }
 
-    /// Whether a rule can ask for the protocol.
-    fn detects_on_demand(&self) -> bool {
-        self.find_protocol == FindMode::OnDemand
-            && self.routing.load().mode == Mode::Rule
-            && self.router.uses_protocol()
-    }
-
-    /// Whether the data that is read before routing is also used to detect the protocol. If it is
-    /// not read for the domain (`sniffed`), only `always` reads it.
-    fn detects_first(&self, sniffed: bool) -> bool {
-        self.find_protocol == FindMode::Always || sniffed && self.detects_on_demand()
-    }
-
-    /// What to look for in the first data before routing.
-    pub(crate) fn tcp_plan(&self, flow: &Flow, pre: &PreSniff) -> Option<calibox_sniffer::TcpPlan> {
-        let ip = pre.original.map(|s| s.ip());
-        let host = pre.known_host();
-        let plan = self
-            .sniffer
-            .tcp_plan(flow.source, ip, host, flow.port, pre.is_mapped());
-        if self.detects_first(plan.is_some()) {
-            self.sniffer.detect_tcp(plan, flow.source, ip, flow.port)
-        } else {
-            plan
+    /// When the protocol of a connection to `port` is found out.
+    fn find_protocol(&self, network: &str, port: u16) -> FindMode {
+        match self.find.find_protocol {
+            FindMode::Off => FindMode::Off,
+            _ if network == "tcp" && server_speaks_first(port) => {
+                self.find.find_server_first_protocol
+            }
+            mode => mode,
         }
     }
 
-    pub(crate) fn udp_plan(&self, flow: &Flow, pre: &PreSniff) -> Option<calibox_sniffer::UdpPlan> {
-        let ip = pre.original.map(|s| s.ip());
-        let host = pre.known_host();
-        let plan = self
-            .sniffer
-            .udp_plan(flow.source, ip, host, flow.port, pre.is_mapped());
-        if self.detects_first(plan.is_some()) {
-            self.sniffer.detect_udp(plan, flow.source, ip)
-        } else {
-            plan
+    /// The protocols to look for.
+    fn wanted_protocols(&self, mode: FindMode) -> ProtocolSet {
+        match mode {
+            FindMode::Always => ProtocolSet::ALL,
+            FindMode::OnDemand if self.routing.load().mode == Mode::Rule => self.router.protocols(),
+            _ => ProtocolSet::NONE,
         }
     }
 
-    /// What to look for in the first data when a rule asks for the protocol. Only for connections
-    /// without a [`Self::tcp_plan`].
-    pub(crate) fn tcp_detection(&self, flow: &Flow, pre: &PreSniff) -> Option<calibox_sniffer::TcpPlan> {
+    /// Whether the first data is read before the rules are checked: it has to be if it can show
+    /// where to connect to. `domain` is that of the plan.
+    fn sniffs_first(mode: FindMode, domain: Option<bool>, pre: &PreSniff) -> bool {
+        mode == FindMode::Always
+            || domain.is_some_and(|replaces| replaces || pre.unmapped_fake_ip)
+    }
+
+    /// What to look for in the first data, and whether that is before the rules are checked.
+    fn tcp_sniffing(&self, flow: &Flow, pre: &PreSniff) -> Option<(TcpPlan, bool)> {
         let ip = pre.original.map(|s| s.ip());
-        self.detects_on_demand()
-            .then(|| self.sniffer.detect_tcp(None, flow.source, ip, flow.port))?
+        let (host, port) = (pre.known_host(), flow.port);
+        let plan = self.sniffer.tcp_plan(flow.source, ip, host, port, pre.is_mapped());
+        let mode = self.find_protocol("tcp", port);
+        let wanted = self.wanted_protocols(mode);
+        let plan = self.sniffer.detect_tcp(plan, flow.source, ip, port, wanted)?;
+        Some((plan, Self::sniffs_first(mode, plan.domain(), pre)))
+    }
+
+    fn udp_sniffing(&self, flow: &Flow, pre: &PreSniff) -> Option<(UdpPlan, bool)> {
+        let ip = pre.original.map(|s| s.ip());
+        let (host, port) = (pre.known_host(), flow.port);
+        let plan = self.sniffer.udp_plan(flow.source, ip, host, port, pre.is_mapped());
+        let mode = self.find_protocol("udp", port);
+        let wanted = self.wanted_protocols(mode);
+        let plan = self.sniffer.detect_udp(plan, flow.source, ip, wanted)?;
+        Some((plan, Self::sniffs_first(mode, plan.domain(), pre)))
+    }
+
+    /// What to look for in the first data before the rules are checked.
+    pub(crate) fn tcp_plan(&self, flow: &Flow, pre: &PreSniff) -> Option<TcpPlan> {
+        self.tcp_sniffing(flow, pre).filter(|(_, first)| *first).map(|(plan, _)| plan)
+    }
+
+    pub(crate) fn udp_plan(&self, flow: &Flow, pre: &PreSniff) -> Option<UdpPlan> {
+        self.udp_sniffing(flow, pre).filter(|(_, first)| *first).map(|(plan, _)| plan)
+    }
+
+    /// What to look for in the first data when a rule asks for the protocol or the domain. Only for
+    /// connections without a [`Self::tcp_plan`].
+    pub(crate) fn tcp_detection(&self, flow: &Flow, pre: &PreSniff) -> Option<TcpPlan> {
+        self.rules_ask().then(|| self.tcp_sniffing(flow, pre))?.map(|(plan, _)| plan)
     }
 
     /// See [`Self::tcp_detection`].
-    pub(crate) fn udp_detection(&self, flow: &Flow, pre: &PreSniff) -> Option<calibox_sniffer::UdpPlan> {
-        let ip = pre.original.map(|s| s.ip());
-        self.detects_on_demand()
-            .then(|| self.sniffer.detect_udp(None, flow.source, ip))?
+    pub(crate) fn udp_detection(&self, flow: &Flow, pre: &PreSniff) -> Option<UdpPlan> {
+        self.rules_ask().then(|| self.udp_sniffing(flow, pre))?.map(|(plan, _)| plan)
+    }
+
+    fn rules_ask(&self) -> bool {
+        self.routing.load().mode == Mode::Rule
     }
 
     /// The remote address of the client's own socket. A client of a proxy inbound is connected to
@@ -316,13 +364,13 @@ impl Dispatcher {
     }
 
     /// `sniffed` is the result if the first data was already read. `detection` reads it when a rule
-    /// asks for the protocol.
+    /// asks for the protocol or the domain.
     pub(super) async fn dispatch(
         &self,
         flow: &mut Flow,
         pre: PreSniff,
         network: &'static str,
-        sniffed: Option<calibox_sniffer::SniffResult>,
+        sniffed: Option<SniffResult>,
         detection: Option<Detection<'_>>,
     ) -> Result<Decision> {
         let source = flow.source;
@@ -335,11 +383,12 @@ impl Dispatcher {
         let user_name = user_identity.as_ref().map(|u| u.name.clone());
         let port = flow.port;
 
-        let sniff_host = sniffed.as_ref().and_then(|s| s.domain.clone());
+        let mut sniff_host = sniffed.as_ref().and_then(|s| s.domain.clone());
+        let finds_protocol = self.find_protocol(network, port) != FindMode::Off;
         let sniff_proto = sniffed
             .as_ref()
-            .filter(|_| self.find_protocol != FindMode::Off)
-            .map(|s| s.protocol.as_str());
+            .filter(|_| finds_protocol)
+            .map(|s| s.protocol);
         let override_dest = sniffed.as_ref().is_some_and(|s| s.override_destination);
         if pre.unmapped_fake_ip {
             if let Some(domain) = &sniff_host {
@@ -401,13 +450,14 @@ impl Dispatcher {
         let (target, rule, owner, protocol) = match routing.mode {
             Mode::Rule => {
                 let router = self.router.clone();
-                let (target, info, owner, protocol) = if router.has_lua() {
+                let routed = if router.has_lua() {
                     let dns = self.dns.clone();
                     let runtime = tokio::runtime::Handle::current();
-                    let (remote, asked) = remote_detection();
+                    let domain = detection.as_ref().and_then(|d| d.domain.then_some(false));
+                    let (remote, asked) = remote_detection(domain);
                     let remote = detection.is_some().then_some(remote);
                     let mut routing = Box::pin(async move {
-                        route(&router, &dns, &search, &ctx, owner, known, remote).await
+                        route(&router, &dns, &search, &ctx, owner, known, remote, finds_protocol).await
                     });
                     // Scripts only run once the protocol is known, so no blocking thread waits for
                     // the client.
@@ -415,7 +465,7 @@ impl Dispatcher {
                         Some(detection) => tokio::select! {
                             routed = &mut routing => Some(routed?),
                             Ok(answer) = asked => {
-                                let _ = answer.send(detection.await?);
+                                let _ = answer.send(detection.read.await?);
                                 None
                             }
                         },
@@ -428,13 +478,16 @@ impl Dispatcher {
                         }
                     }
                 } else {
-                    route(&router, &self.dns, &search, &ctx, owner, known, detection).await?
+                    let dns = &self.dns;
+                    route(&router, dns, &search, &ctx, owner, known, detection, finds_protocol).await?
                 };
-                (target, Some(info), owner, protocol)
+                sniff_host = sniff_host.or(routed.sniffed.and_then(|s| s.domain));
+                (routed.target, Some(routed.rule), routed.owner, routed.protocol)
             }
             Mode::Global => ("GLOBAL".into(), None, owner, sniff_proto),
             Mode::Direct => ("DIRECT".into(), None, owner, sniff_proto),
         };
+        let protocol = protocol.map(Protocol::as_str);
         flow.host = dial_host;
         let chains = self.groups.chains(&target)?;
         let name = &chains[0];
@@ -511,7 +564,7 @@ impl Dispatcher {
         pre: PreSniff,
         account: Option<Arc<Account>>,
         close: calibox_transport::CancellationToken,
-        sniffed: Option<calibox_sniffer::SniffResult>,
+        sniffed: Option<SniffResult>,
         detection: Option<Detection<'_>>,
     ) -> Result<Stream> {
         let decision = self.dispatch(&mut flow, pre, "tcp", sniffed, detection).await?;
@@ -643,7 +696,7 @@ impl Dispatcher {
         pre: PreSniff,
         account: Option<Arc<Account>>,
         mappings: Option<crate::fullcone::PacketHandler>,
-        sniffed: Option<calibox_sniffer::SniffResult>,
+        sniffed: Option<SniffResult>,
         detection: Option<Detection<'_>>,
     ) -> Result<calibox_transport::udp::Association> {
         let pipe = self.pipeline.load();

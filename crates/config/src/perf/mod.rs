@@ -87,6 +87,11 @@ pub struct RoutePerfConfig {
     pub find_socket: FindMode,
     /// The name, the path and the GID.
     pub find_process: FindMode,
+    /// What the first data of the client shows: the protocol, and the domain where the sniffer looks
+    /// for one that does not replace the destination. `Off` also covers the next one.
+    pub find_protocol: FindMode,
+    /// The same on TCP ports where the server usually speaks first, because this waits there.
+    pub find_server_first_protocol: FindMode,
     pub load_asndata: FindMode,
     pub load_geoip: FindMode,
     pub load_geosite: FindMode,
@@ -104,17 +109,9 @@ pub enum LoadMode {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
-pub struct SniffPerfConfig {
-    /// Detects every protocol that `PROTOCOL` knows. Where the server speaks first, this waits.
-    pub find_server_first_protocol: FindMode,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct PerfConfig {
     pub profile: PerfProfile,
     pub route: RoutePerfConfig,
-    pub sniff: SniffPerfConfig,
     pub ip_matcher: ProfileOr<ResolvedIpMatcher>,
     pub domain_matcher: ProfileOr<ResolvedDomainMatcher>,
     pub checksum: ProfileOr<SimdMode>,
@@ -178,7 +175,6 @@ pub struct ResolvedPerf {
     pub route: RoutePerfConfig,
     pub geoip_load_mode: LoadMode,
     pub geosite_load_mode: LoadMode,
-    pub sniff: SniffPerfConfig,
     pub ip_matcher: ResolvedIpMatcher,
     pub domain_matcher: ResolvedDomainMatcher,
     pub checksum: ResolvedSimd,
@@ -583,7 +579,6 @@ impl PerfConfig {
             route: self.route,
             geoip_load_mode: self.route.geoip_load_mode.unwrap_or(load_mode),
             geosite_load_mode: self.route.geosite_load_mode.unwrap_or(load_mode),
-            sniff: self.sniff,
             ip_matcher: self.ip_matcher.unwrap_or(d.ip_matcher),
             domain_matcher: self.domain_matcher.unwrap_or(d.domain_matcher),
             checksum: simd(self.checksum),

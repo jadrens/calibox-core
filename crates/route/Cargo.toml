@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 calibox-transport = { path = "../core" }
 calibox-qos = { path = "../qos" }
+calibox-sniffer = { path = "../sniffer" }
 aho-corasick = "1"
 mlua = { version = "0.11", features = ["luajit", "vendored", "send"] }
 anyhow = "1"

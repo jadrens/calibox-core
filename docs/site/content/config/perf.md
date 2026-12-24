@@ -11,13 +11,13 @@ perf:
   # route:
   #   find-socket: on-demand                 # 查询连接的用户．on-demand | always | off．默认：on-demand
   #   find-process: on-demand                # 查询连接的程序．on-demand | always | off．默认：on-demand
+  #   find-protocol: on-demand               # 识别协议．on-demand | always | off．默认：on-demand
+  #   find-server-first-protocol: on-demand  # 同上，用于 SMTP、MySQL 等端口．on-demand | always | off．默认：on-demand
   #   load-asndata: on-demand                # ASN 数据．on-demand | always | off．默认：on-demand
   #   load-geoip: on-demand                  # GeoIP 数据．on-demand | always | off．默认：on-demand
   #   load-geosite: on-demand                # GeoSite 数据．on-demand | always | off．默认：on-demand
   #   geoip-load-mode: profile               # standard | low-mem．默认：profile
   #   geosite-load-mode: profile             # standard | low-mem．默认：profile
-  # sniff:
-  #   find-server-first-protocol: on-demand  # 识别协议．on-demand | always | off．默认：on-demand
   # ip-matcher: profile                      # binary-search | dir24-8．默认：profile
   # domain-matcher: profile                  # compact | fast．默认：profile
   # checksum: profile                        # auto | scalar | simd．默认：profile
@@ -80,8 +80,6 @@ perf:
 **`route`**: [`object`](#perf-route)
 
 为路由规则查询哪些信息．默认值与 `profile` 无关．
-
-**`sniff`**: [`object`](#perf-sniff)
 
 何时识别连接的协议．默认值与 `profile` 无关．
 
@@ -302,6 +300,8 @@ perf:
   route:
     find-socket: on-demand
     find-process: on-demand
+    find-protocol: on-demand
+    find-server-first-protocol: on-demand
     load-asndata: on-demand
     load-geoip: on-demand
     load-geosite: on-demand
@@ -322,6 +322,7 @@ perf:
 | `UID`、`FWMARK`（数据包自身带有标记时除外） | `find-socket` |
 | `GID` | `find-socket`，不使用 eBPF 时还需要 `find-process` |
 | `PROCESS-NAME`、`PROCESS-NAME-REGEX`、`PROCESS-PATH`、`PROCESS-PATH-REGEX` | `find-socket` 和 `find-process` |
+| `PROTOCOL`、`LUA` | `find-protocol`，在服务器先发送数据的端口上为 `find-server-first-protocol` |
 | 带 `uid` 的 `LUA` | `find-socket` |
 | 带 `process` 的 `LUA` | `find-socket` 和 `find-process` |
 | `IP-ASN`、`SRC-IP-ASN` | `load-asndata` |
@@ -337,6 +338,32 @@ perf:
 查找套接字所属的进程，得到进程名、路径和组 ID．不使用 eBPF 时比 `find-socket` 慢得多．`global` 和 `direct` 模式不使用规则，因此 `on-demand` 在这两种模式下不会查询．未查询时进程名和路径为空，`PROCESS-*` 规则不会命中．可以在运行时通过 [`PATCH /configs`](/docs/other/webapi/configs/) 修改．默认为 `on-demand`．
 
 [`stats.apps`](/docs/config/stats/) 只列出查询过进程或 UID 的应用．要列出全部应用，请设为 `always`．
+
+**`find-protocol`**: `string`
+
+何时为 [`PROTOCOL`](/docs/config/route/#xie-yi-shi-bie) 规则和 `LUA` 脚本读取连接的首段数据．默认为 `on-demand`．
+
+- `on-demand`：连接匹配到此类规则时读取．只检查规则中写出的协议，且只检查 TCP 或 UDP 中可能出现的协议．例如 `PROTOCOL,tls/ssh/dtls`：TCP 连接只检查 `tls` 和 `ssh`，UDP 会话只检查 `dtls`．有 `LUA` 规则时检查所有协议．
+- `always`：在匹配规则之前读取每个连接，并检查所有协议．如果客户端不发送数据，连接会等待 [`sniffer.timeout`](/docs/config/sniffer/)．
+- `off`：从不识别．`PROTOCOL` 规则不会命中，`LUA` 脚本中的 `protocol` 为 `nil`．同时也关闭 `find-server-first-protocol`．
+
+它还决定[嗅探器](/docs/config/sniffer/)何时读取域名：
+
+| `enable-override-destination` | `find-protocol` | 读取域名的时机 |
+| --- | --- | --- |
+| `true` | 任意 | 匹配规则之前，因为域名会替换连接目标 |
+| `false` | `on-demand`、`off` | 连接匹配到需要域名的规则时 |
+| `false` | `always` | 匹配规则之前 |
+
+- 数据只读取一次，域名和协议都从中得出，因此连接不会等待两次．
+- 如果连接的目标是 [Fake-IP](/docs/config/dns/)，且其域名已经无法查到，则始终在匹配规则之前读取．
+- `sniffer.enable: false` 时，无论此项为何值都不会读取．
+- `global` 和 `direct` 模式不使用规则，因此 `on-demand` 在这两种模式下不会识别．
+- `log-level: debug` 时，协议会写入日志．Web 面板和 API 不显示协议．
+
+**`find-server-first-protocol`**: `string`
+
+与上一项相同，但用于通常由服务器先发送数据的 TCP 端口：`21`、`23`、`25`、`110`、`119`、`143`、`587`、`2525`、`3306` 和 `5900–5909`．在这些端口上，客户端会等服务器先发送，因此识别只会白白等待约 `10` 毫秒．设为 `off` 后，这些连接不再等待，`PROTOCOL` 规则也不会命中它们，但在其他端口上仍然有效．默认为 `on-demand`．
 
 **`load-asndata`**: `string`
 
@@ -380,29 +407,6 @@ GeoSite 分组中的域名在内存中的保存方式：
 在 Linux 上，由 eBPF 程序记录打开 socket 的进程，查找耗时从毫秒级降到微秒级．需要查找时自动加载，calibox 退出后自动移除．需要 Linux 5.15 及以上、BTF、cgroup v2，以及 `CAP_BPF`、`CAP_PERFMON` 和 `CAP_NET_ADMIN`．在有独立 PID 命名空间的容器中不使用．未加载时，以及对加载前已打开的 socket，改为搜索 `/proc`，结果相同．
 
 除非以拥有全部 capability 的 `root` 运行，否则查找其他用户的进程名需要 `CAP_SYS_PTRACE`，不使用 eBPF 时还需要 `CAP_DAC_READ_SEARCH`．
-
-## `perf.sniff`
-
-```yaml
-perf:
-  sniff:
-    find-server-first-protocol: on-demand
-```
-
-**`find-server-first-protocol`**: `string`
-
-何时为 [`PROTOCOL`](/docs/config/route/#xie-yi-shi-bie) 规则识别连接的协议．只有 SMTP、MySQL 等由服务端先发送数据的连接会因识别而变慢：内核会等待客户端的数据，而客户端并不发送．虽然名称如此，该字段对所有协议生效．默认为 `on-demand`．
-
-- `on-demand`：仅当连接匹配到 `PROTOCOL` 或 `LUA` 规则时识别．已由前面的规则决定的连接不会等待．
-- `always`：在匹配规则之前识别每个连接，没有此类规则时也是如此．所有由服务端先发送数据的连接都会等待．
-- `off`：从不识别．`PROTOCOL` 规则不会命中，`LUA` 脚本中的 `protocol` 为 `nil`．
-
-协议根据客户端发送的首批数据识别．如果客户端不发送数据，连接最多等待 [`sniffer.timeout`](/docs/config/sniffer/)．
-
-- `sniffer.enable: false` 时，无论此项为何值都不会识别．
-- 域名嗅探不受此项影响．如果已经为域名读取了首批数据，则直接从中识别协议，不会再次等待．
-- `global` 和 `direct` 模式不使用规则，因此 `on-demand` 在这两种模式下不会识别．
-- `log-level: debug` 时，协议会写入日志．Web 面板和 API 不显示协议．
 
 ## 预设档位对比
 

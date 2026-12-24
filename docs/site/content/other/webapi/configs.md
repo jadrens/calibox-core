@@ -145,7 +145,7 @@ tag: API
 | `warnings-count` | [`GET /warnings`](/docs/other/webapi/system/#get-warnings) 的条目数 |
 | `tun` | [TUN 选项](/docs/config/tun/)和 `enable`．选项名不带 `enable-` 前缀．从未配置 TUN 时只有 `enable` |
 | `dns` | 主要的 [DNS 选项](/docs/config/dns/)．上游 URL 只保留协议、主机和端口．不列出 `lab://` 和 `ts://` 上游 |
-| `on-unprivileged`、`perf` | 套用默认值后实际生效的值．`perf` 不含 [`perf.route`](/docs/config/perf/#perf-route) 和 [`perf.sniff`](/docs/config/perf/#perf-sniff)．缓冲区等大小以字节为单位 |
+| `on-unprivileged`、`perf` | 套用默认值后实际生效的值．`perf` 不含 [`perf.route`](/docs/config/perf/#perf-route)．缓冲区等大小以字节为单位 |
 
 ## `PATCH /configs`
 

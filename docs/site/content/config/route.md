@@ -143,20 +143,21 @@ UDP 没有表示会话开始或结束的信号，因此以下两种情况无法�
 | 规则 | 查询 | 过程 |
 | --- | --- | --- |
 | 域名、端口、入站、只含域名的 `RULE-SET`、带 `no-resolve` 的目标 IP | `none` | 只比较已知信息 |
+| 域名，由嗅探器得到，且 [`enable-override-destination`](/docs/config/sniffer/) 为 `false` | `sniff` | 读取首段数据，已读取过则不再读取 |
 | `UID`、`FWMARK` | `find-socket` | 查找本机套接字 |
 | `GID` | `find-socket`，不使用 eBPF 时还需要 `find-process` | 查找套接字，必要时再查找其进程 |
 | `PROCESS-*` | `find-socket`、`find-process` | 查找套接字，然后查找其进程 |
 | `GEOSITE` | `none`，需先 `load-geosite` | 第一个连接会加载数据 |
 | `DST-GEOIP`、`SRC-GEOIP` | `none`，需先 `load-geoip` | 第一个连接会加载数据 |
 | `IP-ASN`、`SRC-IP-ASN` | `none`，需先 `load-asndata` | 第一个连接会加载数据 |
-| `PROTOCOL`，客户端先发送数据：`tls`、`http`、`ssh`、`quic`、`dtls`、`dns`、`stun` | `sniff` | 读取客户端本来就会发送的首段数据 |
-| `PROTOCOL`，[服务器先发送数据](#shui-xian-fa-song-shu-ju)：FTP、SMTP、MySQL 等 | `sniff`、`find-server-first-protocol` | 等待客户端并不会发送的数据，然后不命中 |
+| `PROTOCOL`，客户端先发送数据：`tls`、`http`、`ssh`、`quic`、`dtls`、`dns`、`stun` | `sniff`、`find-protocol` | 读取客户端本来就会发送的首段数据 |
+| `PROTOCOL`，[服务器先发送数据](#shui-xian-fa-song-shu-ju)：FTP、SMTP、MySQL 等 | `sniff`，在其常用端口上为 `find-server-first-protocol` | 等待客户端并不会发送的数据，然后不命中 |
 | `LUA` | 与 `PROTOCOL` 相同．带 `uid` 时还需要 `find-socket`，带 `process` 时还需要 `find-process` | 运行脚本 |
 | 不带 `no-resolve` 的目标 IP | DNS | 目标为域名时查询其 IP |
 
-`none` 表示不查询．`sniff` 表示由[嗅探器](/docs/config/sniffer/#xie-yi-shi-bie-fang-shi)读取客户端的首段数据，需要启用 `sniffer.enable`．其他名称是 [`perf.route`](/docs/config/perf/#perf-route) 和 [`perf.sniff`](/docs/config/perf/#perf-sniff) 中的选项，可以修改各项查询的时机．
+`none` 表示不查询．`sniff` 表示由[嗅探器](/docs/config/sniffer/#xie-yi-shi-bie-fang-shi)读取客户端的首段数据，需要启用 `sniffer.enable`．其他名称是 [`perf.route`](/docs/config/perf/#perf-route) 中的选项，可以修改各项查询的时机．
 
-`PROTOCOL` 规则是否等待取决于连接，而不是规则中的协议：`PROTOCOL,tls` 在 SMTP 连接上也会等待，因为 calibox 无法预知客户端不会发送数据．设置 `find-server-first-protocol: off` 后不再等待，但 `PROTOCOL` 规则永远不会命中．
+`PROTOCOL` 规则是否等待取决于连接，而不是规则中的协议：`PROTOCOL,tls` 在 SMTP 连接上也会等待，因为 calibox 无法预知客户端不会发送数据．设置 `find-server-first-protocol: off` 后，在这些协议的常用端口上不再等待，`PROTOCOL` 规则在这些端口上也不会命中．例外是规则中的协议都不会出现在 TCP 中，例如 `PROTOCOL,quic`：TCP 连接会直接跳过它，不读取任何数据．
 
 逻辑规则内部的顺序没有影响：`AND,((PROCESS-NAME,curl),(DST-PORT,443))` 只在端口为 443 时查询进程．大量的 `DOMAIN`、`DOMAIN-SUFFIX` 或 `PROCESS-*` 规则与单条规则速度相近．
 
@@ -225,7 +226,7 @@ payload:
 
 `PROTOCOL` 需要启用 [`sniffer.enable`](/docs/config/sniffer/)，否则永远不会命中．
 
-- 连接匹配到此类规则或 `LUA` 规则时，会检查其首批数据，不限端口．可以通过 [`perf.sniff`](/docs/config/perf/#perf-sniff) 修改．`sniffer.sniff` 只限制在哪些端口读取域名．`skip-src-address` 和 `skip-dst-address` 仍然生效．
+- 连接匹配到此类规则或 `LUA` 规则时，会检查其首批数据，不限端口，且只检查规则中写出的协议．可以通过 [`perf.route.find-protocol`](/docs/config/perf/#perf-route) 修改识别时机．`sniffer.sniff` 只限制在哪些端口读取域名．`skip-src-address` 和 `skip-dst-address` 仍然生效．
 - TCP 可识别 `tls`、`http`、`ssh` 和 `dns`，UDP 可识别 `quic`、`dtls` 和 `dns`，两者都可识别 `stun`．参见[协议识别方式](/docs/config/sniffer/#xie-yi-shi-bie-fang-shi)．由服务器先发送数据的协议无法识别，例如 FTP 和 SMTP．
 - 由内核直接应答的 DNS 查询（`dns.enable-dns-hijack`）不会进入 `route`．
 

@@ -91,6 +91,13 @@ impl Default for NameSetBuilder {
 }
 
 impl NameSetBuilder {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Names(names) => names.is_empty(),
+            Self::Hashes(hashes) => hashes.is_empty(),
+        }
+    }
+
     pub(crate) fn insert(&mut self, name: String) {
         match self {
             Self::Names(names) => {
@@ -185,6 +192,11 @@ impl DomainSetBuilder {
     }
 
     pub(crate) fn build(self, mode: DomainMatcher) -> Result<DomainSet> {
+        let empty = self.full.is_empty()
+            && self.suffix.is_empty()
+            && self.strict_suffix.is_empty()
+            && self.keywords.is_empty()
+            && self.regex_patterns.is_empty();
         let names = NameSets::new(self.full, self.suffix, self.strict_suffix);
         match mode {
             DomainMatcher::Compact => {
@@ -200,6 +212,7 @@ impl DomainSetBuilder {
                     .map(String::into_boxed_str)
                     .collect();
                 Ok(DomainSet {
+                    empty,
                     names,
                     keywords,
                     regexes,
@@ -240,6 +253,7 @@ impl DomainSetBuilder {
                 };
                 regexes.shrink_to_fit();
                 Ok(DomainSet {
+                    empty,
                     names,
                     keywords: Box::default(),
                     regexes,
@@ -255,6 +269,7 @@ impl DomainSetBuilder {
 type DomainLookupFn = fn(&DomainSet, &str, &Labels) -> bool;
 
 pub(crate) struct DomainSet {
+    empty: bool,
     names: NameSets,
     keywords: Box<[Box<str>]>,
     regexes: Vec<Regex>,
@@ -273,6 +288,10 @@ impl DomainSet {
     #[cfg(test)]
     pub(crate) fn contains(&self, domain: &str) -> bool {
         self.matches(domain, &Labels::new(domain))
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.empty
     }
 
     /// `labels` are those of `domain`.
