@@ -497,12 +497,15 @@ impl ConnDriver {
             }
             self.record_sent(packet, has_data_frame, has_new_data, pacing_bps);
 
-            // On high-loss paths or stream tails, send one companion copy of a twice-lost
-            // retransmit frame (empty `frames` prevents exponential requeue amplification).
-            if pkt_retx_gen >= 2
+            // On high-loss paths in ARQ-only mode (`!protected`), send one companion copy of a
+            // thrice-lost retransmit frame (or twice-lost when the stream tail/window is blocked).
+            // Never duplicate `protected` packets carrying `Frame::FecSource { sn }`, whose GF(256)
+            // symbol embeds the primary `pn`.
+            if !protected
                 && !has_new_data
-                && (self.arq.total_lost.saturating_mul(12) >= self.arq.total_phys_acked.max(1)
-                    || !self.mux.has_sendable_data())
+                && ((pkt_retx_gen >= 3
+                    && self.arq.total_lost.saturating_mul(12) >= self.arq.total_phys_acked.max(1))
+                    || (pkt_retx_gen >= 2 && !self.mux.has_sendable_data()))
             {
                 let dup_pn = self.arq.alloc_pn();
                 if seal_short_packet_into(

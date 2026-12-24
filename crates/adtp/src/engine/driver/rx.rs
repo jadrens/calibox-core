@@ -112,7 +112,10 @@ impl ConnDriver {
     fn process_fec_recovered(&mut self, recovered: Vec<crate::fec::RecoveredPacket>, now: Instant) {
         for rec in recovered {
             let pn = rec.full_pn(self.largest_rx_pn);
-            if !self.replay_win.is_acceptable(pn) {
+            if pn == 0
+                || (self.largest_rx_pn > 0 && pn > self.largest_rx_pn.saturating_add(4096))
+                || !self.replay_win.is_acceptable(pn)
+            {
                 continue;
             }
             self.replay_win.mark_received(pn);
