@@ -639,6 +639,8 @@ pub struct OnUnprivilegedConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adtp_ftcp_tun: Option<AdtpFtcpPolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub adtp_ftcp_raw: Option<AdtpFtcpPolicy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tun: Option<TunPrivilegePolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tproxy: Option<TproxyPrivilegePolicy>,
@@ -658,6 +660,7 @@ impl OnUnprivilegedConfig {
             adtp_ftcp: None,
             adtp_ftcp_mimic: None,
             adtp_ftcp_tun: None,
+            adtp_ftcp_raw: None,
             tun: None,
             tproxy: None,
             socket_bind: None,
@@ -687,7 +690,11 @@ impl OnUnprivilegedConfig {
                 .adtp_ftcp_mimic
                 .clone()
                 .unwrap_or_else(|| shared_ftcp.clone()),
-            adtp_ftcp_tun: self.adtp_ftcp_tun.clone().unwrap_or(shared_ftcp),
+            adtp_ftcp_tun: self
+                .adtp_ftcp_tun
+                .clone()
+                .unwrap_or_else(|| shared_ftcp.clone()),
+            adtp_ftcp_raw: self.adtp_ftcp_raw.clone().unwrap_or(shared_ftcp),
             tun: self.tun.unwrap_or(if is_degrade {
                 TunPrivilegePolicy::Disable
             } else {
@@ -727,6 +734,7 @@ impl<'de> Deserialize<'de> for OnUnprivilegedConfig {
             adtp_ftcp: Option<AdtpFtcpPolicy>,
             adtp_ftcp_mimic: Option<AdtpFtcpPolicy>,
             adtp_ftcp_tun: Option<AdtpFtcpPolicy>,
+            adtp_ftcp_raw: Option<AdtpFtcpPolicy>,
             tun: Option<TunPrivilegePolicy>,
             tproxy: Option<TproxyPrivilegePolicy>,
             socket_bind: Option<SocketBindPrivilegePolicy>,
@@ -751,6 +759,7 @@ impl<'de> Deserialize<'de> for OnUnprivilegedConfig {
                     adtp_ftcp: obj.adtp_ftcp,
                     adtp_ftcp_mimic: obj.adtp_ftcp_mimic,
                     adtp_ftcp_tun: obj.adtp_ftcp_tun,
+                    adtp_ftcp_raw: obj.adtp_ftcp_raw,
                     tun: obj.tun,
                     tproxy: obj.tproxy,
                     socket_bind: obj.socket_bind,
@@ -773,6 +782,7 @@ pub struct ResolvedOnUnprivileged {
     pub privileged_port: PrivilegedPortPolicy,
     pub adtp_ftcp_mimic: AdtpFtcpPolicy,
     pub adtp_ftcp_tun: AdtpFtcpPolicy,
+    pub adtp_ftcp_raw: AdtpFtcpPolicy,
     pub tun: TunPrivilegePolicy,
     pub tproxy: TproxyPrivilegePolicy,
     pub socket_bind: SocketBindPrivilegePolicy,
@@ -822,6 +832,7 @@ mod tests {
         assert_eq!(resolved_deg.default, UnprivilegedDefault::Degrade);
         assert_eq!(resolved_deg.adtp_ftcp_mimic, AdtpFtcpPolicy::fallback_udp());
         assert_eq!(resolved_deg.adtp_ftcp_tun, AdtpFtcpPolicy::fallback_udp());
+        assert_eq!(resolved_deg.adtp_ftcp_raw, AdtpFtcpPolicy::fallback_udp());
         assert_eq!(resolved_deg.tun, TunPrivilegePolicy::Disable);
         assert_eq!(resolved_deg.tproxy, TproxyPrivilegePolicy::Skip);
         assert_eq!(resolved_deg.socket_bind, SocketBindPrivilegePolicy::Ignore);
@@ -836,6 +847,7 @@ mod tests {
                 "action": "fallback-tcp",
                 "port": "x + 1000"
             },
+            "adtp-ftcp-raw": "disable",
             "tun": "strip-route",
             "tproxy": "skip"
         }))
@@ -843,6 +855,7 @@ mod tests {
         let rc = custom.resolve();
         assert_eq!(rc.adtp_ftcp_tun, AdtpFtcpPolicy::fallback_udp());
         assert_eq!(rc.adtp_ftcp_mimic.action, AdtpFtcpAction::FallbackTcp);
+        assert_eq!(rc.adtp_ftcp_raw.action, AdtpFtcpAction::Disable);
         assert_eq!(
             rc.adtp_ftcp_mimic.port.as_ref().unwrap().eval_port(443).unwrap(),
             1443

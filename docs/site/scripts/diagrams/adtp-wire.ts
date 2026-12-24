@@ -79,7 +79,7 @@ const adtpWire: Diagram = {
 
     // 4. Carriers
     const y4 = noteY + 46;
-    rowLabel(c, y4, 40, { zh: "三种载体", en: "Carriers" }, { zh: "上层完全一致", en: "same inner packet" });
+    rowLabel(c, y4, 40, { zh: "四种载体", en: "Carriers" }, { zh: "上层完全一致", en: "same inner packet" });
     const carriers: { name: string; tone: Tone; a: L; b: L }[] = [
       {
         name: "adtp-udp",
@@ -98,6 +98,12 @@ const adtpWire: Diagram = {
         tone: "amber",
         a: { zh: "专用 /30 TUN + nftables NAT", en: "dedicated /30 TUN + nftables NAT" },
         b: { zh: "仅 IPv4 · CAP_NET_ADMIN", en: "IPv4 only · CAP_NET_ADMIN" },
+      },
+      {
+        name: "adtp-ftcp-raw",
+        tone: "violet",
+        a: { zh: "原始套接字 + nftables 拦 RST", en: "raw sockets + nftables RST drop" },
+        b: { zh: "双栈 · NET_RAW + NET_ADMIN", en: "dual-stack · NET_RAW + NET_ADMIN" },
       },
     ];
     const rh = 34;

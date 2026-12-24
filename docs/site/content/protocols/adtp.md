@@ -38,13 +38,14 @@ ADTP（Adaptive Datagram Transport Protocol，`calibox-adtp`）是一种低延�
 
 内核的 NAPI GRO 可能把多个报文合并，因此 TCP 载荷内使用 `[u16 be_len][adtp_packet]` 长度前缀切分报文．
 
-### 三种传输载体
+### 四种传输载体
 
 | 载体 | 外层协议 | 开销（v4 / v6） | 权限与平台 | 防 RST 机制 |
 | --- | --- | :---: | --- | --- |
 | `adtp-udp` | UDP（`17`） | `28B / 48B` | 无需特权，全平台双栈 | 不涉及内核 TCP 栈 |
 | `adtp-ftcp-mimic` | Fake-TCP（`6`） | `42B / 62B` | `CAP_BPF` + `CAP_NET_ADMIN`，Linux 5.10+ | `XDP` / `TCX ingress` 在报文进入 TCP 栈前将其原地改回 UDP |
 | `adtp-ftcp-tun` | Fake-TCP（`6`） | `42B`（IPv4） | `CAP_NET_ADMIN` + `/dev/net/tun`，Linux | 独立 `/30` 对端 IP + `nf_tables` 状态 NAT |
+| `adtp-ftcp-raw` | Fake-TCP（`6`） | `42B / 62B` | `CAP_NET_RAW` + `CAP_NET_ADMIN`，Linux 5.12+ | `nf_tables` 规则丢弃内核从本端口发出的 `RST` |
 
 ## 握手与连接生命周期
 
@@ -53,7 +54,7 @@ ADTP（Adaptive Datagram Transport Protocol，`calibox-adtp`）是一种低延�
 1. Fake-TCP 三次握手，仅用于 `adtp-ftcp-*`．客户端发送 32B 的 `SYN`，携带 MSS、SACK Permitted 和 Window Scale 选项，不含 Timestamp．服务端以相同的选项回复 `SYN+ACK`．客户端随后发送 20B 的 `ACK|PSH`，同时捎带 ADTP 0-RTT `CLIENT_HELLO`．
 2. 0-RTT 防重放校验．服务端检查 `|server_now_ms - client_ts_ms| <= replay-window-ms`（默认为 `30000 ms`），并对 `client_nonce` 查重．命中重放或时钟超差时，服务端丢弃早期帧．此时若 PSK 合法，则返回含 `retry_token` 的无状态 `RETRY`，要求客户端以 1-RTT 重试．
 3. 保活与异常 RST．连接空闲超过 `keepalive-interval-sec`（默认为 `15s`）时，发送最小的 `PING` 帧以推进 `tcp.seq`/`ack`．收到窗口外的异常 `RST` 时不会立即销毁会话，而是触发 `PATH_CHALLENGE` 探活，或沿用原 `conn_id` 重建外层四元组．
-4. 进程被强制终止后的回收．在 Linux 6.6+ 上，`adtp-ftcp-mimic` 通过 `BPF_LINK_CREATE` 将 eBPF 程序绑定到 fd，fd 关闭时自动卸载．`adtp-ftcp-tun` 使用 `NFT_TABLE_F_OWNER`，Netlink fd 关闭时自动删表．
+4. 进程被强制终止后的回收．在 Linux 6.6+ 上，`adtp-ftcp-mimic` 通过 `BPF_LINK_CREATE` 将 eBPF 程序绑定到 fd，fd 关闭时自动卸载．`adtp-ftcp-tun` 使用 `NFT_TABLE_F_OWNER`，Netlink fd 关闭时自动删表．`adtp-ftcp-raw` 同样如此．
 
 ## 核心机制
 
@@ -78,6 +79,20 @@ FEC 模式（`cid & 1 == 0`）为默认模式．该模式关闭 BBR/Copa，由�
 该载体通过 `tun-rs` 创建专用的 `/30` 点对点网卡，默认地址为 `100.127.x.1/30`．主机地址 `.1` 分配给内核 TUN，相邻的 `.2` 供用户态 Fake-TCP 栈使用．
 
 NAT 规则由 Rust 代码经 `NETLINK_NETFILTER` 直接下发：服务端使用 `DNAT`，客户端使用 `MASQUERADE`，缺失相应内核模块时自动回退到 `SNAT`．同时设置 `nf_conntrack_tcp_be_liberal = 1`，防止乱序严重的数据包被判为 `INVALID`．
+
+### `adtp-ftcp-raw` 原始套接字
+
+该载体在用户态收发完整的 TCP 报文，不加载 eBPF 程序，也不创建网卡或修改 sysctl．
+
+- 发送使用自带 IP 头的原始套接字，设置 `DF=1`．接收使用原始套接字和按端口过滤的 BPF 程序，并批量收发．
+- 本地端口由一个不监听的 TCP 套接字占用，防止被其他程序使用．
+- 内核没有对应的 TCP 连接，会对收到的报文回复 `RST`．一条 `nf_tables` 规则只丢弃从该端口发出的 `RST`，客户端还限定对端地址．现有的防火墙规则不受影响．
+- 收到的报文先经过主机的防火墙，因此服务端的 `INPUT` 规则必须放行该 TCP 端口．
+- 只有序号与预期完全一致的 `RST` 才会断开连接．序号仅落在窗口内时回复 challenge ACK，其他情况直接忽略．
+
+设置 `interface-name` 时，收发都绑定到该网卡．
+
+三种 `adtp-ftcp-*` 载体在线路上的格式相同．`adtp-ftcp-raw` 与 `adtp-ftcp-tun` 之间的互通经过双向测试，与 `adtp-ftcp-mimic` 的互通尚未测试．
 
 ### 启动档位、热启动与单端覆盖
 
@@ -110,7 +125,7 @@ inbounds:
     users:
       - uuid: '<UUID>'
     transport:
-      type: adtp-udp                            # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun
+      type: adtp-udp                            # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun | adtp-ftcp-raw
       config:
         cipher: none                            # none | auto | auto-fast | 其他套件．默认：none
         # <!-- quote: yaml-adtp-common -->
@@ -124,6 +139,7 @@ ADTP 的承载方式．
 - `adtp-udp`：标准 UDP，不需要特权．
 - `adtp-ftcp-mimic`：用 eBPF TCX/XDP 构造 Fake-TCP．需要 `CAP_BPF` 和 `CAP_NET_ADMIN`，以及 Linux 5.10+．
 - `adtp-ftcp-tun`：用用户态 TUN 和 `nf_tables` NAT 构造 Fake-TCP．需要 `CAP_NET_ADMIN`．
+- `adtp-ftcp-raw`：用原始套接字在用户态构造 Fake-TCP，支持 IPv4 和 IPv6．需要 `CAP_NET_RAW` 和 `CAP_NET_ADMIN`，以及 Linux 5.12+．
 
 <!-- quote: adtp-common -->
 

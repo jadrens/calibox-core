@@ -238,6 +238,26 @@ fn perf_profiles_match_spec() {
     assert!(bad_fallback.validate().is_err());
     bad_fallback.carrier = CarrierKind::FtcpMimic;
     assert!(bad_fallback.validate().is_ok());
+
+    // adtp-ftcp-raw has no options of its own, but takes a plain interface-name.
+    bad_fallback.carrier = CarrierKind::FtcpRaw;
+    assert!(bad_fallback.validate().is_err());
+    let raw = ClientConfig {
+        carrier: CarrierKind::FtcpRaw,
+        ..Default::default()
+    };
+    assert!(raw.validate().is_ok());
+    assert!(raw.carrier.supports_interface_name());
+    for options in [
+        serde_json::json!({ "tun-name": "adtp0" }),
+        serde_json::json!({ "tun-ip": "100.127.250.1/30" }),
+        serde_json::json!({ "ebpf-iface": "eth0" }),
+        serde_json::json!({ "ebpf-object": "custom.o" }),
+    ] {
+        let mut wrong: ClientConfig = serde_json::from_value(options.clone()).unwrap();
+        wrong.carrier = CarrierKind::FtcpRaw;
+        assert!(wrong.validate().is_err(), "{options}");
+    }
 }
 
 #[test]
