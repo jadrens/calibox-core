@@ -85,6 +85,8 @@ The startup policy applies only to the local sender and is not negotiated on the
 
 When packets are lost during startup, the sender checks for a queue and whether delivery still grows with the sending rate. If there is no queue and delivery keeps growing, the loss belongs to the path, so the sender keeps accelerating and repairs the loss. Otherwise it slows down.
 
+After startup, `bbr3` slows down slightly at regular intervals. Loss that remains during that time belongs to the path. The sender raises its rate to make up for it instead of slowing down every round.
+
 See [Configuration](#configuration) for all keys and bounds.
 
 `fec.recovery` selects how redundancy is decided. The default, `analytic`, relies on retransmission while the sender is backlogged and adds FEC otherwise. See [`fec`](#server-configuration) for the available values.
