@@ -9,10 +9,10 @@ sidebar_position: 3
 perf:
   profile: client                            # The preset that sets everything below. See Profiles. Default: client
   # route:
-  #   find-socket: on-demand                 # Look up the user of a connection. on-demand | always | off. Default: on-demand
+  #   find-socket: on-demand                 # Look up the user. on-demand | always | off. Default: on-demand
   #   find-process: on-demand                # Look up the program. on-demand | always | off. Default: on-demand
   #   find-protocol: on-demand               # Detect the protocol. on-demand | always | off. Default: on-demand
-  #   find-server-first-protocol: on-demand  # The same on SMTP, MySQL and similar ports. on-demand | always | off. Default: on-demand
+  #   find-server-first-protocol: on-demand  # Same, for SMTP etc. on-demand | always | off. Default: on-demand
   #   load-asndata: on-demand                # ASN data. on-demand | always | off. Default: on-demand
   #   load-geoip: on-demand                  # GeoIP data. on-demand | always | off. Default: on-demand
   #   load-geosite: on-demand                # GeoSite data. on-demand | always | off. Default: on-demand

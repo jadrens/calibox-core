@@ -12,7 +12,7 @@ perf:
   #   find-socket: on-demand                 # 查询连接的用户．on-demand | always | off．默认：on-demand
   #   find-process: on-demand                # 查询连接的程序．on-demand | always | off．默认：on-demand
   #   find-protocol: on-demand               # 识别协议．on-demand | always | off．默认：on-demand
-  #   find-server-first-protocol: on-demand  # 同上，用于 SMTP、MySQL 等端口．on-demand | always | off．默认：on-demand
+  #   find-server-first-protocol: on-demand  # 同上，用于 SMTP 等端口．on-demand | always | off．默认：on-demand
   #   load-asndata: on-demand                # ASN 数据．on-demand | always | off．默认：on-demand
   #   load-geoip: on-demand                  # GeoIP 数据．on-demand | always | off．默认：on-demand
   #   load-geosite: on-demand                # GeoSite 数据．on-demand | always | off．默认：on-demand
