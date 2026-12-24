@@ -843,7 +843,7 @@ fn build_response(
 struct SessionState {
     phases: [Option<Arc<PhaseKeys>>; 2],
     send_num: [[u64; MAX_PATHS]; 2],
-    windows: [[Option<ReplayWindow>; MAX_PATHS]; 2],
+    windows: [[Option<Box<ReplayWindow>>; MAX_PATHS]; 2],
     upgraded: bool,
     chain: Option<[u8; PSK_SIZE]>,
 }
@@ -996,7 +996,7 @@ impl Session {
         let verdict = {
             let mut st = self.state.lock();
             let slot = &mut st.windows[ph][path as usize];
-            let w = slot.get_or_insert_with(ReplayWindow::new);
+            let w = slot.get_or_insert_with(|| Box::new(ReplayWindow::new()));
             w.admit(number)
         };
         match verdict {
