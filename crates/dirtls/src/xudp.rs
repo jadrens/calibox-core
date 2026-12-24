@@ -1,6 +1,7 @@
 //! Multiplex UDP associations over XUDP / VLESS Mux tunnels.
 use super::{
     HANDSHAKE, Outbound,
+    flight_recorder::FlowRecorder,
     vless::{self, Xudp, XudpFrame},
 };
 use anyhow::{Context, Result, ensure};
@@ -220,21 +221,40 @@ impl Pool {
         let tunnel = &session.tunnel;
         let cancel = tunnel.cancel.clone();
 
+        let mut rec = FlowRecorder::new_udp(&flow.host, flow.port);
         let init = tunnel
             .tx
             .get_or_try_init(|| async {
                 let transport = open_xudp(node).await?;
                 let (tx, rx) = mpsc::channel(64);
                 let peers = tunnel.peers.clone();
+                let mut pump_rec = FlowRecorder::new_udp(&flow.host, flow.port);
+                pump_rec.event("xudp_pump_start", || "source".into());
                 tokio::spawn(async move {
-                    let _ = pump(transport, global, rx, &peers, cancel).await;
+                    if let Err(err) = pump(transport, global, rx, &peers, cancel).await {
+                        pump_rec.flag("xudp_pump_error");
+                        pump_rec.set_error(&err);
+                    }
+                    pump_rec.finish();
                     peers.lock().unwrap().queues.clear();
                 });
                 Ok::<_, anyhow::Error>(tx)
             })
             .await;
 
-        ensure!(!tunnel.is_closed() && !init?.is_closed(), "XUDP tunnel closed");
+        let tx = match init {
+            Ok(tx) => tx,
+            Err(err) => {
+                rec.flag("xudp_open_error");
+                rec.set_error(&err);
+                return Err(err);
+            }
+        };
+        if tunnel.is_closed() || tx.is_closed() {
+            rec.flag("xudp_closed_early");
+            rec.set_error("XUDP tunnel closed");
+            anyhow::bail!("XUDP tunnel closed");
+        }
         Ok(Box::new(session))
     }
 

@@ -11,6 +11,7 @@ mod encryption_tests;
 mod fallback;
 #[cfg(test)]
 mod fallback_tests;
+mod flight_recorder;
 mod guard;
 mod hello;
 mod io;
