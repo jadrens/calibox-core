@@ -70,7 +70,7 @@ export IMAGE=<Image> CC=<NDK 的 aarch64-linux-android33-clang>
 
 ## 真机测试
 
-2026-12-23 在 Redmi K60 Pro 上，两个模块均完成加载、16 MiB 回环传输和卸载，`tcp_cbcc.ko` 覆盖四个 BBR 档位，手机未重启，默认算法保持 `cubic`。测试程序为 `test/transfer.c`。未测长时间运行。2026-12-24 的构建尚未在真机加载。
+2026-12-23 在 Redmi K60 Pro 上，两个模块均完成加载、16 MiB 回环传输和卸载，`tcp_cbcc.ko` 覆盖四个 BBR 档位，手机未重启，默认算法保持 `cubic`。测试程序为 `test/transfer.c`。未测长时间运行。2026-12-24 的构建于当日加载，四个 BBR 档位回环传输通过，未测真实网络。
 
 ## 加载
 
