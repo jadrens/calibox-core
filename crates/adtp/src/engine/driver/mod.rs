@@ -14,7 +14,7 @@ use tokio::sync::{Notify, mpsc};
 
 use crate::arq::{AckReceiver, ArqSender, SentPacket};
 use crate::carrier::PacketCarrier;
-use crate::cc::EdtPacer;
+use crate::cc::{CappedPacer, RateCap};
 use crate::config::{AdtpMode, CcAlgo, FecCodec, FecPolicy};
 use crate::crypto::{BASE_HDR_LEN, DirectionKeys, PacketReplayWindow};
 use crate::error::AdtpError;
@@ -54,6 +54,7 @@ pub(super) struct ConnInitParams {
     pub(super) local_max_streams: u64,
     pub(super) on_close: Option<Box<dyn FnOnce(u32) + Send>>,
     pub(super) path_cache: Option<Arc<PathProfileCache>>,
+    pub(super) rate_cap: Option<Arc<RateCap>>,
 }
 
 pub(super) struct ConnDriver {
@@ -68,7 +69,7 @@ pub(super) struct ConnDriver {
     pub(super) arq: ArqSender,
     pub(super) ack_rx: AckReceiver,
     pub(super) replay_win: PacketReplayWindow,
-    pub(super) pacer: EdtPacer,
+    pub(super) pacer: CappedPacer,
     pub(super) pacer_deadline: Option<Instant>,
     pub(super) ctrl: ModeController,
     pub(super) ctrl_queue: VecDeque<Frame>,
@@ -260,7 +261,7 @@ impl ConnDriver {
             arq: ArqSender::new(fec_grace),
             ack_rx: AckReceiver::new(p.perf.replay_window_packets),
             replay_win: PacketReplayWindow::new(p.perf.replay_window_packets),
-            pacer: EdtPacer::new(24 * 1024),
+            pacer: CappedPacer::new(24 * 1024, p.rate_cap),
             pacer_deadline: None,
             ctrl,
             ctrl_queue: VecDeque::new(),
@@ -524,7 +525,8 @@ impl ConnDriver {
                 self.update_peer_addr(new_peer);
                 let mut token = [0u8; 8];
                 rand::thread_rng().fill_bytes(&mut token);
-                self.ctrl_queue.push_back(Frame::PathChallenge { data: token });
+                self.ctrl_queue
+                    .push_back(Frame::PathChallenge { data: token });
                 self.sync_stats();
             }
             ConnCommand::Close { code, reason } => {
@@ -609,7 +611,11 @@ impl ConnDriver {
             .is_ok()
             {
                 let wire_len = self.tx_wire_buf.len();
-                match self.carrier.send_inner(self.peer_addr, &self.tx_wire_buf).await {
+                match self
+                    .carrier
+                    .send_inner(self.peer_addr, &self.tx_wire_buf)
+                    .await
+                {
                     Ok(()) => {
                         self.arq.on_packet_sent(SentPacket {
                             pn,
@@ -689,7 +695,7 @@ impl ConnDriver {
         st.d_p95_us = d_p95;
         st.current_mtu = self.current_mtu;
         st.cwnd_bytes = self.ctrl.cwnd_bytes();
-        st.pacing_rate_bps = self.ctrl.pacing_rate_bps();
+        st.pacing_rate_bps = self.pacer.rate(self.ctrl.pacing_rate_bps());
         st.packets_sent = self.packets_sent;
         st.packets_recv = self.packets_recv;
         st.fec_recovered = self.fec_recovered;
@@ -742,9 +748,11 @@ mod tests {
     use super::*;
     use crate::carrier::CarrierFuture;
     use crate::cc::{INITIAL_CWND_BYTES, RetxPath};
-    use crate::config::{AdtpPerf, CongestionConfig, FecConfig, MtuConfig, Startup, StartupOverrides};
-    use crate::engine::types::client_capabilities;
     use crate::config::ClientConfig;
+    use crate::config::{
+        AdtpPerf, CongestionConfig, FecConfig, MtuConfig, Startup, StartupOverrides,
+    };
+    use crate::engine::types::client_capabilities;
 
     struct DummyCarrier;
 
@@ -759,9 +767,7 @@ mod tests {
             Box::pin(async { Ok(()) })
         }
         fn recv_inner<'a>(&'a self, _buf: &'a mut [u8]) -> CarrierFuture<'a, (usize, SocketAddr)> {
-            Box::pin(async {
-                std::future::pending::<std::io::Result<(usize, SocketAddr)>>().await
-            })
+            Box::pin(async { std::future::pending::<std::io::Result<(usize, SocketAddr)>>().await })
         }
     }
 
@@ -803,6 +809,7 @@ mod tests {
             local_max_streams: 64,
             on_close: None,
             path_cache: Some(cache),
+            rate_cap: None,
         });
         (drv, accept_stream_rx, datagram_rx)
     }
@@ -870,11 +877,26 @@ mod tests {
             is_fec_repair: false,
             frames: Vec::new(),
         });
-        drv.on_ack(p1, 0, &[(p1, 1)], &[], 0, 0, 0, start + Duration::from_millis(140));
+        drv.on_ack(
+            p1,
+            0,
+            &[(p1, 1)],
+            &[],
+            0,
+            0,
+            0,
+            start + Duration::from_millis(140),
+        );
 
         // 1) Resume finished (reverted by 35ms queue): retx_peak Arc lease MUST be released NOW!
-        assert!(drv.retx_peak.is_none(), "retx_peak lease must be released when Resume ends");
-        assert!(drv.retx_peak_weak.is_some(), "retx_peak_weak identity token must stay alive");
+        assert!(
+            drv.retx_peak.is_none(),
+            "retx_peak lease must be released when Resume ends"
+        );
+        assert!(
+            drv.retx_peak_weak.is_some(),
+            "retx_peak_weak identity token must stay alive"
+        );
         // Concurrent pool connection can IMMEDIATELY borrow_retx!
         let concurrent_lease = cache
             .borrow_retx(ip, generation)
@@ -898,7 +920,16 @@ mod tests {
             is_fec_repair: false,
             frames: Vec::new(),
         });
-        drv.on_ack(p2, 0, &[(p2, 1)], &[], 0, 0, 0, start + Duration::from_millis(275));
+        drv.on_ack(
+            p2,
+            0,
+            &[(p2, 1)],
+            &[],
+            0,
+            0,
+            0,
+            start + Duration::from_millis(275),
+        );
 
         let downgraded = cache.borrow_retx(ip, generation).unwrap();
         assert!(

@@ -719,3 +719,59 @@ fn bbr3_startup_overrides_apply_per_connection_without_changing_defaults() {
     assert_eq!(r.pace, 50_000_000);
     assert_eq!(r.flight, 256 * 1024);
 }
+
+/// The 20-packet initial flight outruns the peer's per-packet ACKs, so its tail is acknowledged
+/// by the 5 ms delayed-ACK timer. That wait is not the bottleneck's packet spacing.
+#[test]
+fn delayed_ack_does_not_lower_the_startup_ceiling() {
+    let ceiling = |ack_delay_us: u64| {
+        let mut bbr = Bbr3::from_snapshot(&CcStateSnapshot::default());
+        let start = Instant::now();
+        bbr.on_packet_sent(INITIAL_CWND_BYTES, start);
+        // 100 Mbit/s spacing: 1.4 kB every 112 us, the last 9.8 kB held back by the peer.
+        for (bytes, at_us, held) in [(1_400, 0, 0), (8_400, 672, 0), (9_800, 1_456, ack_delay_us)] {
+            bbr.note_ack_delay(Duration::from_micros(held));
+            let now = start + Duration::from_micros(120_000 + at_us + held);
+            bbr.on_ack(bytes, 0, 0, 120_000, 120_000, 0, now);
+        }
+        bbr.train.limit.unwrap()
+    };
+    assert_eq!(ceiling(3_000), ceiling(0));
+    assert!(ceiling(3_000) > 12_000_000, "{}", ceiling(3_000));
+}
+
+#[test]
+fn startup_ceiling_rises_only_when_a_full_window_reaches_it() {
+    let mut train = InitialTrain { limit: Some(4_000_000), ..InitialTrain::default() };
+    train.confirm(3_000_000);
+    assert_eq!(train.limit, Some(4_000_000));
+    train.confirm(3_600_000);
+    assert!(train.limit.unwrap() > 4_800_000);
+}
+
+#[test]
+fn rate_cap_is_shared_and_never_raises_a_rate() {
+    let start = Instant::now();
+    let cap = RateCap::new(1_000_000);
+    let mut pacers = [
+        CappedPacer::new(24 * 1024, cap.clone()),
+        CappedPacer::new(24 * 1024, cap),
+    ];
+    let mut sent = [0u64; 2];
+    for tick in 0..2_000u64 {
+        let now = start + Duration::from_millis(tick);
+        for (i, p) in pacers.iter_mut().enumerate() {
+            let rate = p.rate(50_000_000);
+            assert_eq!(rate, 1_000_000);
+            assert_eq!(p.rate(20_000), 20_000);
+            while p.peek_wait(now).is_zero() {
+                p.charge(1_400, rate, now);
+                sent[i] += 1_400;
+            }
+        }
+    }
+    let total = sent[0] + sent[1];
+    assert!((1_990_000..=2_010_000).contains(&total), "{sent:?}");
+    assert!(RateCap::new(0).is_none());
+    assert_eq!(CappedPacer::new(1500, None).rate(7), 7);
+}

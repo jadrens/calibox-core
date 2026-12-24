@@ -1442,3 +1442,48 @@ fn sparse_repair_budget_respects_congestion_and_traffic_class() {
         opt.src_byte_rate = 600_000.0;
     });
 }
+
+/// Feed a link whose deliveries show what was sent `lag` windows earlier, as real ones do.
+fn run_lagged_link(opt: &mut UtilityOptimizer, capacity: f64, rtt_us: f64, lag: usize, windows: usize) -> Vec<f64> {
+    let mut sent = VecDeque::from(vec![opt.decision().pacing_rate_bps / 1.035; lag]);
+    let mut delivered = Vec::new();
+    for _ in 0..windows {
+        let rate = sent.pop_front().unwrap().min(capacity);
+        let pkts = (rate * rtt_us.min(OBS_WINDOW_MAX_US) / 1e6 / 1300.0) as u64;
+        let d = opt.on_observation(UtilityObservation {
+            rtt_us,
+            d_avg_us: rtt_us,
+            d_p95_us: rtt_us,
+            goodput_bps: rate,
+            delivery_rate_bps: rate,
+            phys_lost: 0,
+            phys_received: pkts,
+            burst_len: 1.0,
+            rank_deficit: 0,
+        });
+        sent.push_back(d.pacing_rate_bps / 1.035);
+        delivered.push(rate);
+    }
+    delivered
+}
+
+/// A probe is acknowledged one round trip after it was sent. Judged any earlier it always
+/// fails, and a sender that left startup early then needs many seconds to find the capacity.
+#[test]
+fn steady_probe_waits_for_its_own_acknowledgements() {
+    for (rtt_us, lag) in [(40_000.0, 1), (120_000.0, 1), (300_000.0, 3)] {
+        let mut opt = UtilityOptimizer::new(0, 1300, 16);
+        opt.phase = OptPhase::Steady;
+        opt.bw_window = [0.0; 12];
+        opt.push_bw_sample(3_000_000.0);
+        opt.g_max_bps = 3_000_000.0;
+        opt.has_bw_sample = true;
+        opt.observe_min_rtt(rtt_us);
+        let got = run_lagged_link(&mut opt, 12_000_000.0, rtt_us, lag + 1, 80);
+        assert!(
+            got[40..].iter().any(|r| *r >= 11_000_000.0),
+            "rtt {rtt_us}: {:?}",
+            got.iter().map(|r| (*r / 1e5) as u32).collect::<Vec<_>>()
+        );
+    }
+}

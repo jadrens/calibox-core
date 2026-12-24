@@ -10,6 +10,7 @@ use rand::RngCore;
 use tokio::sync::mpsc;
 
 use crate::carrier::{PacketCarrier, bind_carrier_for_server};
+use crate::cc::RateCap;
 use crate::config::ServerConfig;
 use crate::crypto::{
     BASE_HDR_LEN, DirectionKeys, EarlyKeys, EarlyReplayGuard, SessionKeys, compute_transcript_hash,
@@ -146,6 +147,7 @@ async fn run_server_demux(
     // retransmitted immediately when the client resends its authenticated ClientHello.
     let mut recent_server_hellos: HashMap<u32, ([u8; 16], Bytes, Instant)> = HashMap::new();
 
+    let rate_cap = RateCap::new(config.max_rate_bps);
     let mut buf = vec![0u8; 65_535];
     let mut recv_errors = 0u32;
     loop {
@@ -418,6 +420,7 @@ async fn run_server_demux(
                 conns_cleanup.write().unwrap().remove(&dead_cid);
             })),
             path_cache: Some(Arc::clone(&path_cache)),
+            rate_cap: rate_cap.clone(),
         });
         tokio::spawn(driver.run(inbound_rx, cmd_rx));
 

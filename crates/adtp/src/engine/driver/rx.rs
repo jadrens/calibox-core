@@ -327,6 +327,7 @@ impl ConnDriver {
                 }
                 let was_confirmed = cc.confirmed_decline();
                 cc.on_rate_sample(outcome.rate_sample);
+                cc.note_ack_delay(Duration::from_micros(ack_delay_us));
                 cc.on_ack(
                     outcome.physical_acked_bytes,
                     0,
@@ -421,6 +422,7 @@ impl ConnDriver {
                 };
 
                 let acked_useful = outcome.physical_acked_bytes + outcome.fec_recovered_bytes;
+                optimizer.ack_delay = Duration::from_micros(ack_delay_us);
                 optimizer.on_startup_ack(
                     outcome.physical_acked_bytes,
                     lost_pkts > 0 || outcome.fec_recovered_packets > 0,

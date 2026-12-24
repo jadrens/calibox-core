@@ -107,6 +107,48 @@ async fn startup_overrides_are_sender_local_in_both_modes() {
     }
 }
 
+/// The ceiling holds for all connections of a pool together, in both modes, even on loopback
+/// where the controllers would otherwise send at gigabits.
+#[tokio::test]
+async fn max_rate_bounds_the_whole_pool() {
+    const BYTES: usize = 1_000_000;
+    for mode in [AdtpMode::Fec, AdtpMode::Retransmit] {
+        let mut server = base_server_config("127.0.0.1:0".parse().unwrap());
+        server.mode = mode;
+        let listener = AdtpListener::bind(server).await.unwrap();
+        let mut client = base_client_config(listener.local_addr());
+        client.mode = mode;
+        client.max_rate_bps = 2_500_000;
+        let pool = AdtpClientPool::new(client).unwrap();
+        let started = std::time::Instant::now();
+        let mut tasks = Vec::new();
+        for _ in 0..2 {
+            let local = pool.connect().await.unwrap();
+            let remote = listener.accept().await.unwrap();
+            assert!(local.stats().pacing_rate_bps <= 2_500_000);
+            tasks.push(tokio::spawn(async move {
+                let mut send = local.open_stream().await.unwrap();
+                let writer = async {
+                    send.write_all(&vec![7u8; BYTES]).await.unwrap();
+                    send.shutdown().await.unwrap();
+                };
+                let reader = async {
+                    let mut recv = remote.accept_stream().await.unwrap();
+                    let mut buf = Vec::new();
+                    recv.read_to_end(&mut buf).await.unwrap();
+                    assert_eq!(buf.len(), BYTES);
+                };
+                tokio::join!(writer, reader);
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        let took = started.elapsed().as_secs_f64();
+        assert!((0.75..4.0).contains(&took), "{mode:?} took {took}");
+    }
+}
+
 /// Deterministic XorShift64 PRNG for reproducible loss/burst/reordering tests.
 struct FastRng(u64);
 

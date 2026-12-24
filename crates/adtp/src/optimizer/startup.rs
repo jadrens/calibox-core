@@ -181,7 +181,7 @@ impl UtilityOptimizer {
             if self.resume_cached_d0_us == 0.0 && !loss {
                 self.initial_train.observe(
                     bytes,
-                    now,
+                    now.checked_sub(self.ack_delay).unwrap_or(now),
                     self.d0_us as u64,
                     self.overrides.initial_cwnd(self.startup),
                 );
@@ -288,7 +288,8 @@ impl UtilityOptimizer {
                 return;
             }
             // Bound growth on lossy paths even when a fast preset was selected.
-            let loss_active = self.p_fast >= 0.02 || self.p_base >= 0.02;
+            let loss_active =
+                !self.startup_loss_random && (self.p_fast >= 0.02 || self.p_base >= 0.02);
             let dial_pos = (f64::from(self.dial.max(0)) / 100.0).clamp(0.0, 1.0);
             let gain = if loss_active {
                 self.startup_growth_gain.min(1.00 + 0.15 * dial_pos)

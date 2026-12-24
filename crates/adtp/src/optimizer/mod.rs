@@ -22,6 +22,7 @@ mod startup;
 mod tests;
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use crate::cc::InitialTrain;
 use crate::clock::Instant;
@@ -97,7 +98,11 @@ pub struct UtilityOptimizer {
     pub(super) startup: Startup,
     pub(super) overrides: StartupOverrides,
     pub(super) initial_train: InitialTrain,
+    /// How long the peer held back the ACK being processed.
+    pub(crate) ack_delay: Duration,
     pub(super) startup_queued: bool,
+    /// Startup loss comes without a queue and without slowing delivery: not our doing.
+    pub(super) startup_loss_random: bool,
     pub(super) startup_cwnd_bytes: f64,
     /// Self-learned ACK-clocked exponential growth factor during ColdStart (`+1.75` -> `2.75x/RTT`).
     pub(super) startup_growth_gain: f64,
@@ -134,6 +139,8 @@ pub struct UtilityOptimizer {
     pub(super) last_high_jitter: bool,
     probe_bw_cooldown: u8,
     pub(super) probing_bw: bool,
+    /// Windows left until the acknowledgements of the last upward probe are all in.
+    pub(super) probe_pending: u8,
     /// Consecutive successful upward bandwidth probes (drives exponential probe gain `2^streak`).
     probe_streak: u8,
     /// Consecutive ceiling-hit probes (drives self-learned exponential cooldown backoff).
@@ -226,7 +233,9 @@ impl UtilityOptimizer {
             startup: Startup::Normal,
             overrides: StartupOverrides::default(),
             initial_train: InitialTrain::default(),
+            ack_delay: Duration::ZERO,
             startup_queued: false,
+            startup_loss_random: false,
             startup_cwnd_bytes: 0.0,
             startup_growth_gain: Startup::Normal.growth_quarters() as f64 / 4.0,
             sustained_q_rtts: 0,
@@ -258,6 +267,7 @@ impl UtilityOptimizer {
             last_high_jitter: false,
             probe_bw_cooldown: 3,
             probing_bw: false,
+            probe_pending: 0,
             probe_streak: 0,
             probe_fail_streak: 0,
             probe_aggressiveness: 1.10,
@@ -479,9 +489,7 @@ impl UtilityOptimizer {
         self.d_p95_us = 0.65 * self.d_p95_us + 0.35 * cur_p95;
 
         // Track wireless/Wi-Fi jitter spread `(D95 - D50)` for adaptive deadband elevation
-        let spread_sample = (win_p95 - win_p50)
-            .max(cur_p95 - cur_avg)
-            .max(0.0);
+        let spread_sample = (win_p95 - win_p50).max(cur_p95 - cur_avg).max(0.0);
         if self.rtt_count <= 2 {
             self.jitter_spread_ema_us = spread_sample;
         } else {
@@ -495,9 +503,12 @@ impl UtilityOptimizer {
         // standing-RTT shift (distinguishes zero-mean Wi-Fi jitter / isolated spikes from a
         // 2-RTT step increase in standing bufferbloat).
         let standing_rtt_us = self.recent_median_rtt_us();
-        let recent_shift_us =
-            (standing_rtt_us - self.d0_us).max(win_p50 - self.d0_us)
-                - if self.exo_filter { self.exo_delay_us } else { 0.0 };
+        let recent_shift_us = (standing_rtt_us - self.d0_us).max(win_p50 - self.d0_us)
+            - if self.exo_filter {
+                self.exo_delay_us
+            } else {
+                0.0
+            };
         let jitter_thresh = (5_000.0_f64).max(0.15 * self.d0_us);
         let is_high_jitter = !is_ultra_low_rtt
             && self.jitter_spread_ema_us > jitter_thresh
@@ -521,9 +532,12 @@ impl UtilityOptimizer {
             // The exogenous offset can only shrink as fast as the path shows it did.
             self.exo_delay_us = 0.95 * self.exo_delay_us + 0.05 * raw_excess_us;
         }
-        let exo_us = if self.exo_filter { self.exo_delay_us } else { 0.0 };
-        let standing_q_us =
-            (standing_rtt_us - self.d0_us - exo_us - adaptive_deadband_us).max(0.0);
+        let exo_us = if self.exo_filter {
+            self.exo_delay_us
+        } else {
+            0.0
+        };
+        let standing_q_us = (standing_rtt_us - self.d0_us - exo_us - adaptive_deadband_us).max(0.0);
         let p50_q_us = (win_p50 - self.d0_us - exo_us - adaptive_deadband_us).max(0.0);
         let eff_q_us = standing_q_us.max(p50_q_us);
         // Sub-queue tolerance (4 ms or 8% of D0): absorbs userspace pacing / delayed-ACK jitter
@@ -551,9 +565,8 @@ impl UtilityOptimizer {
             self.rtt_count = self.rtt_count.saturating_add(1);
         }
         let raw_standing_q_us = raw_excess_us;
-        let truly_unqueued_for_comp = raw_standing_q_us < 4_000.0
-            && !is_high_jitter
-            && self.p_slow.max(self.p_base) >= 0.04;
+        let truly_unqueued_for_comp =
+            raw_standing_q_us < 4_000.0 && !is_high_jitter && self.p_slow.max(self.p_base) >= 0.04;
         // Compensate non-congestive random WAN loss when queueing delay is genuinely absent.
         // High-loss compensation (> 18%) is gated on raw (unfiltered) standing queue, no policer
         // history, and smoothed baseline loss so drop-tail congestion bursts can never amplify bw_est.
@@ -620,10 +633,7 @@ impl UtilityOptimizer {
                 if rate_sample >= self.bw_est_bps {
                     self.low_bw_rtts = 0;
                     self.push_bw_sample(rate_sample);
-                } else if !is_ultra_low_rtt
-                    && !self.probing_bw
-                    && (self.x >= 0.90 || !unqueued)
-                {
+                } else if !is_ultra_low_rtt && !self.probing_bw && (self.x >= 0.90 || !unqueued) {
                     let drop_cond = if v2 {
                         !is_high_jitter
                             && raw_rate_sample < self.bw_est_bps * 0.65
@@ -645,8 +655,8 @@ impl UtilityOptimizer {
                         if trigger {
                             let bw_floor = (self.g_max_bps * 0.18).max(128.0 * 1024.0);
                             let w = if v2 { 0.60 } else { 0.30 };
-                            let lowered = ((1.0 - w) * self.bw_est_bps + w * raw_rate_sample)
-                                .max(bw_floor);
+                            let lowered =
+                                ((1.0 - w) * self.bw_est_bps + w * raw_rate_sample).max(bw_floor);
                             self.clamp_bw_window(lowered);
                         }
                     } else {
@@ -813,12 +823,8 @@ impl UtilityOptimizer {
 
         // Evaluate utility using LOSS-SIMULATED delivery delay `(d_avg_sim, d_p95_sim)` rather
         // than raw link-layer RTT P95, so uncontrollable Wi-Fi jitter never distorts `U(x, y)`.
-        let p_cur_fail = fec_block_fail_prob(
-            self.effective_loss(),
-            self.l_burst,
-            self.window_k,
-            self.y,
-        );
+        let p_cur_fail =
+            fec_block_fail_prob(self.effective_loss(), self.l_burst, self.window_k, self.y);
         let q_model_now_us = if is_high_jitter && self.dial >= 0 {
             self.d0_us * (wire_load - 1.0).max(0.0)
         } else {
@@ -886,7 +892,11 @@ impl UtilityOptimizer {
                     let updated_bw = 0.50 * self.bw_est_bps + 0.50 * self.g_max_bps;
                     self.push_bw_sample(updated_bw);
                 }
-                self.x = if self.w_max_ratio.is_some() { 0.98 } else { 1.05 };
+                self.x = if self.w_max_ratio.is_some() {
+                    0.98
+                } else {
+                    1.05
+                };
                 self.probe_bw_cooldown = 2;
                 return self.decision();
             }
@@ -916,6 +926,7 @@ impl UtilityOptimizer {
             };
             self.policer_cooldown = 6;
             self.probing_bw = false;
+            self.probe_pending = 0;
             self.probe_streak = 0;
             self.probe_fail_streak = self.probe_fail_streak.saturating_add(1).min(5);
             self.probe_aggressiveness = (self.probe_aggressiveness * 0.72).max(0.45);
@@ -961,6 +972,14 @@ impl UtilityOptimizer {
                 self.cold_start_plateau = 0;
             }
             self.last_goodput_bps = self.last_goodput_bps.max(rate_sample);
+            if !is_app_lim && eff_q_us < 4_000.0 && instant_loss < 0.12 {
+                self.initial_train.confirm((rate_sample * 1.035) as u64);
+            }
+
+            // A shallow queue or policer drops what exceeds its rate, so delivery stops
+            // following. Loss that leaves delivery growing is the path's own: repair it,
+            // but keep opening up as on a clean path.
+            self.startup_loss_random = rate_grew && eff_q_us < 4_000.0 && instant_loss < 0.12;
 
             let p_eff = self.effective_loss();
             self.y = analytic_redundancy(p_eff, self.l_burst, self.window_k, self.dial);
@@ -984,7 +1003,7 @@ impl UtilityOptimizer {
             if rate_grew && eff_q_us < 4_000.0 && instant_loss < 0.02 {
                 self.startup_growth_gain = (self.startup_growth_gain + 0.08).min(preset_gain);
                 self.probe_aggressiveness = (self.probe_aggressiveness * 1.06).min(1.40);
-            } else if instant_loss >= 0.03 {
+            } else if instant_loss >= 0.03 && !self.startup_loss_random {
                 self.startup_growth_gain =
                     (self.startup_growth_gain * 0.75).max(0.85_f64.min(preset_gain));
             }
@@ -1015,7 +1034,8 @@ impl UtilityOptimizer {
                 || queue_exit
                 || loss_exit
                 || (!is_app_lim
-                    && (self.cold_start_plateau >= plateau_limit || self.rtt_count >= u64::from(max_rounds)))
+                    && (self.cold_start_plateau >= plateau_limit
+                        || self.rtt_count >= u64::from(max_rounds)))
             {
                 if loss_exit && rate_sample > 1000.0 {
                     self.clamp_bw_window(rate_sample.max(prev_bw * 0.94));
@@ -1035,6 +1055,10 @@ impl UtilityOptimizer {
                 self.probe_bw_cooldown = 3;
                 self.spsa_cooldown = 4;
                 self.sustained_q_rtts = 0;
+            } else if self.startup_loss_random {
+                // The wire, repairs included, runs at the clean path's gain.
+                let gain = 1.0 + self.startup_growth_gain;
+                self.x = (self.x * gain).min(gain / (1.0 + self.y)).max(1.0);
             } else if instant_loss >= 0.03 || self.p_base >= 0.02 {
                 let dial_pos = (f64::from(self.dial.max(0)) / 100.0).clamp(0.0, 1.0);
                 let wire_push = 2.15 + 0.50 * dial_pos;
@@ -1084,8 +1108,10 @@ impl UtilityOptimizer {
             self.sustained_q_rtts = 0;
         }
 
-        let sudden_severe_queue =
-            !is_ultra_low_rtt && !is_high_jitter && standing_q_us > q_thresh_us * 2.0 && !rate_growing;
+        let sudden_severe_queue = !is_ultra_low_rtt
+            && !is_high_jitter
+            && standing_q_us > q_thresh_us * 2.0
+            && !rate_growing;
         let congestive_loss_surge =
             !is_ultra_low_rtt && instant_loss > 0.15 && eff_q_us > q_thresh_us;
         let delay_backoff = if is_high_jitter && self.dial >= 0 {
@@ -1113,8 +1139,7 @@ impl UtilityOptimizer {
             // have responded to the backoff.
             let window_us = standing_rtt_us.min(OBS_WINDOW_MAX_US);
             self.drain_budget_us += (1.0 - cur_x) * window_us.min(self.d0_us);
-            let drained_rtts =
-                f64::from(self.drain_rtts) * window_us / standing_rtt_us.max(1.0);
+            let drained_rtts = f64::from(self.drain_rtts) * window_us / standing_rtt_us.max(1.0);
             self.drain_sent_bps += cur_x * prev_bw;
             self.drain_rate_bps += raw_rate_sample;
             self.drain_min_excess_us = self.drain_min_excess_us.min(raw_excess_us);
@@ -1177,6 +1202,7 @@ impl UtilityOptimizer {
 
         if guardrail_triggered {
             self.probing_bw = false;
+            self.probe_pending = 0;
             self.probe_streak = 0;
             self.probe_fail_streak = self.probe_fail_streak.saturating_add(1).min(5);
             self.probe_aggressiveness = (self.probe_aggressiveness * 0.78).max(0.45);
@@ -1203,7 +1229,7 @@ impl UtilityOptimizer {
                 self.spsa_state = SpsaState::Idle;
                 self.spsa_cooldown = 4;
             }
-            if self.probing_bw {
+            if self.probing_bw || self.probe_pending > 0 {
                 let probe_loss_ok = obs.phys_lost == 0
                     || (self.p_base >= 0.015 && instant_loss <= self.p_base * 1.8 + 0.05);
                 if rate_sample > prev_bw * 1.08 && probe_loss_ok {
@@ -1221,8 +1247,28 @@ impl UtilityOptimizer {
                         2.10
                     };
                     self.x = (1.0 + exp_step).clamp(1.18, x_hi);
+                    self.probing_bw = true;
+                    self.probe_pending = 0;
                     return self.decision();
                 }
+                let nominal = if self.w_max_ratio.is_some() {
+                    1.00
+                } else {
+                    1.01 + 0.03 * (f64::from(self.dial.max(0)) / 100.0)
+                };
+                // What was sent faster in this window is acknowledged a round trip later:
+                // judge the probe by those windows, back at the nominal rate meanwhile.
+                if v2 && (self.probing_bw || self.probe_pending > 1) {
+                    self.probe_pending = if self.probing_bw {
+                        (self.d0_us / OBS_WINDOW_MAX_US).ceil().clamp(1.0, 16.0) as u8
+                    } else {
+                        self.probe_pending - 1
+                    };
+                    self.probing_bw = false;
+                    self.x = self.x.min(nominal);
+                    return self.decision();
+                }
+                self.probe_pending = 0;
                 self.probing_bw = false;
                 self.probe_streak = 0;
                 self.probe_fail_streak = self.probe_fail_streak.saturating_add(1).min(5);
@@ -1233,11 +1279,6 @@ impl UtilityOptimizer {
                     4
                 } else {
                     (3u16 << self.probe_fail_streak.min(3)).min(20) as u8
-                };
-                let nominal = if self.w_max_ratio.is_some() {
-                    1.00
-                } else {
-                    1.01 + 0.03 * (f64::from(self.dial.max(0)) / 100.0)
                 };
                 self.x = self.x.min(nominal);
             } else if matches!(self.spsa_state, SpsaState::Idle) {
@@ -1263,8 +1304,9 @@ impl UtilityOptimizer {
                     return self.decision();
                 }
             }
-        } else if self.probing_bw {
+        } else if self.probing_bw || self.probe_pending > 0 {
             self.probing_bw = false;
+            self.probe_pending = 0;
             self.probe_streak = 0;
             self.probe_fail_streak = self.probe_fail_streak.saturating_add(1).min(5);
             self.probe_aggressiveness = (self.probe_aggressiveness * 0.78).max(0.45);

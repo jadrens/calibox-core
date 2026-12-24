@@ -389,3 +389,19 @@ fn startup_overrides_validation_and_serde() {
         assert!(cfg.validate().is_err(), "expected validation failure for {bad}");
     }
 }
+
+#[test]
+fn max_rate_defaults_off_and_is_validated_in_both_modes() {
+    assert_eq!(ClientConfig::default().max_rate_bps, 0);
+    assert_eq!(ServerConfig::default().max_rate_bps, 0);
+    for (value, ok) in [(0u64, true), (12_500_000, true), (16_384, true), (16_383, false), (400_000_001, false)] {
+        for mode in ["fec", "retransmit"] {
+            let json = serde_json::json!({"max-rate-bps": value, "mode": mode});
+            let client: ClientConfig = serde_json::from_value(json.clone()).unwrap();
+            let server: ServerConfig = serde_json::from_value(json).unwrap();
+            assert_eq!(client.max_rate_bps, value);
+            assert_eq!(client.validate().is_ok(), ok, "{value}");
+            assert_eq!(server.validate().is_ok(), ok, "{value}");
+        }
+    }
+}

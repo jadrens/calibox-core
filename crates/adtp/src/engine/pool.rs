@@ -8,6 +8,7 @@ use rand::RngCore;
 use tokio::sync::{Notify, mpsc};
 
 use crate::carrier::{PacketCarrier, bind_carrier_for_client};
+use crate::cc::RateCap;
 use crate::config::ClientConfig;
 use crate::crypto::{
     BASE_HDR_LEN, DirectionKeys, EarlyKeys, SessionKeys, compute_transcript_hash,
@@ -71,6 +72,7 @@ pub struct AdtpClientPool {
     pool_changed: Notify,
     next_rr: std::sync::atomic::AtomicUsize,
     path_cache: Arc<PathProfileCache>,
+    rate_cap: Option<Arc<RateCap>>,
 }
 
 impl AdtpClientPool {
@@ -81,6 +83,7 @@ impl AdtpClientPool {
             Duration::from_secs(config.path_cache_ttl_secs),
         ));
         Ok(Self {
+            rate_cap: RateCap::new(config.max_rate_bps),
             config,
             custom_carrier: None,
             pool: std::sync::Mutex::new(PoolState::default()),
@@ -97,6 +100,7 @@ impl AdtpClientPool {
             Duration::from_secs(config.path_cache_ttl_secs),
         ));
         Ok(Self {
+            rate_cap: RateCap::new(config.max_rate_bps),
             config,
             custom_carrier: Some(carrier),
             pool: std::sync::Mutex::new(PoolState::default()),
@@ -495,6 +499,7 @@ impl AdtpClientPool {
                             local_max_streams: self.config.max_streams,
                             on_close: None,
                             path_cache: Some(Arc::clone(&self.path_cache)),
+                            rate_cap: self.rate_cap.clone(),
                         });
                         tokio::spawn(driver.run(inbound_rx, cmd_rx));
 

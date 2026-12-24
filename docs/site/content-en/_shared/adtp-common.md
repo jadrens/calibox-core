@@ -65,6 +65,12 @@ The congestion control settings. Optional. This option is only valid in `retrans
 - `up-bps`, `down-bps`: the upload and download rates for `brutal` and `brutal-guarded`, in bytes per second. The defaults are `13107200` and `26214400`, which is 100 and 200 Mbps in 1024-based units.
 - `guard-delay-ms`: the valid range is `1–5000`. Default value is `45`.
 
+**`max-rate-bps`**: `integer`
+
+The ceiling of the local sending rate in bytes per second, including headers, retransmissions and repair packets. Optional. The default `0` means no ceiling. Other values are `16384–400000000`.
+
+It works in both modes and is shared by all connections of the node. It only lowers the rate, and congestion control keeps working. The client value limits upload and the server value limits download. On a rate-limited line, a value slightly below the limit avoids queueing and loss.
+
 **`mtu`**: `{ initial, max }`
 
 The initial and maximum MTU. Default value is `{ initial: 1380, max: 1460 }`. `initial` is at least `1200`, and `max` at most `9000`.

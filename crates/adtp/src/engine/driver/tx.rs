@@ -270,7 +270,7 @@ impl ConnDriver {
         // Pace queued FEC repair packets strictly through EDT pacer (never burst repairs
         // back-to-back into shallow token-bucket policers).
         while !self.pending_repairs.is_empty() {
-            let pacing_bps = self.ctrl.pacing_rate_bps();
+            let pacing_bps = self.pacer.rate(self.ctrl.pacing_rate_bps());
             let pacer_now = Instant::now();
             if pacing_bps < 500_000_000 {
                 let wait = self.pacer.peek_wait(pacer_now);
@@ -309,7 +309,7 @@ impl ConnDriver {
             }
 
             // Non-blocking EDT pacer gate for data/retransmit packets
-            let pacing_bps = self.ctrl.pacing_rate_bps();
+            let pacing_bps = self.pacer.rate(self.ctrl.pacing_rate_bps());
             let pacer_now = Instant::now();
             let pacer_wait = if pacing_bps < 500_000_000 {
                 self.pacer.peek_wait(pacer_now)
@@ -497,7 +497,7 @@ impl ConnDriver {
             }
 
             for rep in repairs {
-                let r_pacing = self.ctrl.pacing_rate_bps();
+                let r_pacing = self.pacer.rate(self.ctrl.pacing_rate_bps());
                 let r_now = Instant::now();
                 let r_wait = if r_pacing < 500_000_000 {
                     self.pacer.peek_wait(r_now)
@@ -532,7 +532,7 @@ impl ConnDriver {
                 Vec::new()
             };
             for rep in tail_repairs {
-                let r_pacing = self.ctrl.pacing_rate_bps();
+                let r_pacing = self.pacer.rate(self.ctrl.pacing_rate_bps());
                 let r_now = Instant::now();
                 let r_wait = if r_pacing < 500_000_000 {
                     self.pacer.peek_wait(r_now)
@@ -602,7 +602,7 @@ impl ConnDriver {
         .is_ok()
         {
             let r_len = self.tx_wire_buf.len();
-            let pacing_bps = self.ctrl.pacing_rate_bps();
+            let pacing_bps = self.pacer.rate(self.ctrl.pacing_rate_bps());
             let now = Instant::now();
             if let Err(e) = self.carrier.send_inner(self.peer_addr, &self.tx_wire_buf).await {
                 self.on_send_error(&e, now);

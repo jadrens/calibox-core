@@ -147,6 +147,7 @@ pub struct Bbr3 {
     window_has_non_app_limited: bool,
     window_start: Instant,
     clamp: Option<(u64, Instant)>,
+    ack_delay: Duration,
 }
 
 impl Bbr3 {
@@ -194,6 +195,7 @@ impl Bbr3 {
             window_has_non_app_limited: false,
             window_start: now,
             clamp: None,
+            ack_delay: Duration::ZERO,
         }
     }
 
@@ -377,6 +379,10 @@ impl CongestionController for Bbr3 {
         {
             probe.sent_with_limit(0, now, true);
         }
+    }
+
+    fn note_ack_delay(&mut self, delay: Duration) {
+        self.ack_delay = delay;
     }
 
     fn on_rate_sample(&mut self, sample: DeliveryRateSample) {
@@ -585,6 +591,13 @@ impl CongestionController for Bbr3 {
                 bw_l2
             };
 
+            if self.in_startup
+                && !window_app_limited
+                && queueing_delay_us < (self.min_rtt_us / 16).clamp(4_000, 10_000)
+            {
+                self.train.confirm(fallback_bw_l2);
+            }
+
             if !self.in_probe_rtt {
                 if window_app_limited {
                     // App-limited window (e.g. intermittent web/RPC bursts): never erode
@@ -787,7 +800,7 @@ impl CongestionController for Bbr3 {
         let raw_rate = if self.in_startup {
             self.train.observe(
                 phys_acked_bytes,
-                now,
+                now.checked_sub(self.ack_delay).unwrap_or(now),
                 self.min_rtt_us,
                 self.overrides.initial_cwnd(self.startup),
             );

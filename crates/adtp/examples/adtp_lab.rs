@@ -776,6 +776,14 @@ fn scenarios() -> Vec<Scenario> {
     add("x-jitter30-rand2-long", "x-long", base.jitter(30.0).loss(0.02), vec![bulk(60 * MB)]);
     add("x-shallowq-rand2-long", "x-long", base.queue(10.0).loss(0.02), vec![bulk(60 * MB)]);
     add("x-bw100-rtt100-rand1-long", "x-long", Link::new(100.0, 50.0).loss(0.01), vec![bulk(200 * MB)]);
+    // A download behind a request, as a proxy sees it. The ACK of the initial flight's tail is
+    // delayed by the receiver here, which an uplink bulk transfer does not always show.
+    let w100 = Link::new(100.0, 61.5);
+    add("x-bw100-rtt120-clean-download", "x-fast", w100, vec![bulk_down(60 * MB)]);
+    add("x-bw100-rtt120-rand5-download", "x-fast", w100.loss(0.05), vec![bulk_down(60 * MB)]);
+    add("x-bw100-rtt120-shallowq-download", "x-fast", w100.queue(10.0), vec![bulk_down(60 * MB)]);
+    add("x-bw100-rtt120-clean-upload", "x-fast", w100, vec![bulk(60 * MB)]);
+    add("x-bw300-rtt60-clean-download", "x-fast", Link::new(300.0, 30.0), vec![bulk_down(120 * MB)]);
     add("x-rand5-interactive", "x-inter", base.loss(0.05), vec![interactive(60.0)]);
     add("x-rtt300-rand3-interactive", "x-inter", h300.loss(0.03), vec![interactive(60.0)]);
     add("x-rtt300-ge-interactive", "x-inter", h300.ge(0.01, 0.3), vec![interactive(60.0)]);

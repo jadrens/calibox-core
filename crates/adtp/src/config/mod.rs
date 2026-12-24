@@ -54,6 +54,8 @@ pub struct ClientConfig {
     pub startup_overrides: StartupOverrides,
     pub fec: FecConfig,
     pub congestion: CongestionConfig,
+    /// Sending ceiling in wire bytes/sec, shared by every connection (`0`: none).
+    pub max_rate_bps: u64,
     pub mtu: MtuConfig,
     pub perf: AdtpPerf,
     pub max_streams: u64,
@@ -93,6 +95,7 @@ impl Default for ClientConfig {
             startup_overrides: StartupOverrides::default(),
             fec: FecConfig::default(),
             congestion: CongestionConfig::default(),
+            max_rate_bps: 0,
             mtu: MtuConfig::default(),
             perf: AdtpPerf::default(),
             max_streams: 256,
@@ -162,8 +165,10 @@ impl ClientConfig {
         }
         self.fec.validate()?;
         self.congestion.validate()?;
+        validate_max_rate(self.max_rate_bps)?;
         self.startup.validate(self.congestion)?;
-        self.startup_overrides.validate(self.startup, self.mode, self.congestion)?;
+        self.startup_overrides
+            .validate(self.startup, self.mode, self.congestion)?;
         self.mtu.validate()?;
         self.perf.validate()?;
         if self.max_streams == 0 {
@@ -200,6 +205,16 @@ impl ClientConfig {
     }
 }
 
+/// Below the 500 MB/s from which the sender no longer paces, or the ceiling would not hold.
+fn validate_max_rate(bps: u64) -> Result<()> {
+    if bps != 0 && !(16_384..=400_000_000).contains(&bps) {
+        return Err(AdtpError::InvalidConfig(
+            "max_rate_bps must be 0 or in 16384..=400000000".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// ADTP server configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
@@ -233,6 +248,8 @@ pub struct ServerConfig {
     pub startup_overrides: StartupOverrides,
     pub fec: FecConfig,
     pub congestion: CongestionConfig,
+    /// Sending ceiling in wire bytes/sec, shared by every connection (`0`: none).
+    pub max_rate_bps: u64,
     pub mtu: MtuConfig,
     pub perf: AdtpPerf,
     pub max_streams: u64,
@@ -269,6 +286,7 @@ impl Default for ServerConfig {
             startup_overrides: StartupOverrides::default(),
             fec: FecConfig::default(),
             congestion: CongestionConfig::default(),
+            max_rate_bps: 0,
             mtu: MtuConfig::default(),
             perf: AdtpPerf::default(),
             max_streams: 256,
@@ -342,8 +360,10 @@ impl ServerConfig {
         }
         self.fec.validate()?;
         self.congestion.validate()?;
+        validate_max_rate(self.max_rate_bps)?;
         self.startup.validate(self.congestion)?;
-        self.startup_overrides.validate(self.startup, self.mode, self.congestion)?;
+        self.startup_overrides
+            .validate(self.startup, self.mode, self.congestion)?;
         self.mtu.validate()?;
         self.perf.validate()?;
         if self.max_streams == 0 {
