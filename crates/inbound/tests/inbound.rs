@@ -181,10 +181,31 @@ async fn tproxy_tcp_and_udp_in_isolated_netns() -> Result<()> {
     let listener = Listener::new(&cfg)?;
     let task = tokio::spawn(listener.start(handler.clone()).await?);
 
-    // TCP connect directly to 127.0.0.1:17899 (or any TPROXY-redirected address).
-    let target: SocketAddr = std::env::var("TPROXY_TEST_TARGET")
-        .unwrap_or_else(|_| tproxy_addr.to_string())
-        .parse()?;
+    // Send packets for `target` back in through `lo`, where TPROXY hands them to the listener.
+    let target: SocketAddr = "192.0.2.1:4433".parse()?;
+    let rules = format!(
+        "table ip tproxy_test {{
+            chain out {{
+                type route hook output priority mangle
+                ip daddr {ip} meta mark set 1
+            }}
+            chain pre {{
+                type filter hook prerouting priority mangle
+                ip daddr {ip} meta l4proto {{ tcp, udp }} tproxy to {tproxy_addr} accept
+            }}
+        }}",
+        ip = target.ip()
+    );
+    for command in [
+        "ip link set lo up",
+        "ip route add default dev lo",
+        "ip rule add fwmark 1 lookup 100",
+        "ip route add local default dev lo table 100",
+        &format!("nft '{rules}'"),
+    ] {
+        let output = std::process::Command::new("sh").args(["-c", command]).output()?;
+        anyhow::ensure!(output.status.success(), "{command}: {output:?}");
+    }
 
     // Verify TCP + cancellation token
     let cancel = CancellationToken::new();
