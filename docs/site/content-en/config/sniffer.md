@@ -102,6 +102,28 @@ A TCP connection only carries data after the handshake. calibox therefore accept
 - If no domain is found before `timeout`, the connection continues with the address the app used.
 - With ECH, the real domain is encrypted. The sniffer only finds the public name in the outer `ClientHello`.
 
+## How Protocols Are Recognized
+
+The port does not matter. The core compares the first bytes that the client sends with a fixed pattern. These names can be used in [`PROTOCOL`](/docs/config/route/#protocol-detection) rules.
+
+| Protocol | Over | The first data must be | First bytes |
+| --- | --- | --- | --- |
+| `tls` | TCP | A handshake record with a `ClientHello` | `16 03 ?? ?? ?? 01` |
+| `ssh` | TCP | The version line of the client | `SSH-` |
+| `http` | TCP | A method and a space, or the HTTP/2 preface | `GET `, `POST `, `PRI * HTTP/2.0` |
+| `stun` | TCP, UDP | A 20-byte header with the magic cookie at byte 4, and a length that fits | `21 12 A4 42` at byte 4 |
+| `dns` | TCP, UDP | A standard query with exactly one question. Over TCP, a 2-byte length comes first | No fixed value |
+| `quic` | UDP | An Initial packet of version 1 or 2, at least `1200` bytes | `00 00 00 01` or `6B 33 43 CF` at byte 1 |
+| `dtls` | UDP | A handshake record with a `ClientHello` | `16 FE FD` or `16 FE FF` |
+
+`??` can be any value. Bytes are counted from 0. TCP data is checked in the order of the table. For UDP, the order is `quic`, `stun`, `dtls`, `dns`, and only the first packet counts.
+
+- If the bytes received so far fit a pattern but are too short, the core waits for more, up to `timeout`. If nothing fits, it stops at once.
+- Only the outermost protocol is seen. HTTPS, WSS, DNS over TLS and SSH inside TLS are all `tls`. HTTP/3 is `quic`.
+- A proxy protocol that imitates TLS, such as REALITY, is also `tls`.
+
+FTP, SMTP, POP3, IMAP, Telnet, MySQL and VNC are not recognized. In these protocols, the server sends first, but the core has to choose the outbound before it connects to the server. Use the port instead, such as `DST-PORT,21,DIRECT`. Their variants that start with TLS, such as FTPS on port `990`, are recognized as `tls`.
+
 ## Defaults & Order
 
 | Protocol | Default Ports | Buffer Limit | Notes |

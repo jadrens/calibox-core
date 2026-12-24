@@ -102,6 +102,28 @@ TCP 连接在握手完成后才能传输数据．因此 calibox 先接受应用�
 - 在 `timeout` 内没有找到域名时，连接继续使用应用给出的地址．
 - 使用 ECH 时，真实域名已加密，只能读到外层 `ClientHello` 中的公开名称．
 
+## 协议识别方式
+
+识别与端口无关．内核将客户端最先发送的字节与固定特征比较．以下名称可用于 [`PROTOCOL`](/docs/config/route/#xie-yi-shi-bie) 规则．
+
+| 协议 | 传输层 | 首段数据必须是 | 起始字节 |
+| --- | --- | --- | --- |
+| `tls` | TCP | 包含 `ClientHello` 的握手记录 | `16 03 ?? ?? ?? 01` |
+| `ssh` | TCP | 客户端的版本行 | `SSH-` |
+| `http` | TCP | 请求方法加空格，或 HTTP/2 前言 | `GET `、`POST `、`PRI * HTTP/2.0` |
+| `stun` | TCP、UDP | 20 字节头部，第 4 字节起为 magic cookie，且长度相符 | 第 4 字节起为 `21 12 A4 42` |
+| `dns` | TCP、UDP | 只含一个问题的标准查询．TCP 中前面还有 2 字节长度 | 无固定值 |
+| `quic` | UDP | 版本 1 或 2 的 Initial 包，至少 `1200` 字节 | 第 1 字节起为 `00 00 00 01` 或 `6B 33 43 CF` |
+| `dtls` | UDP | 包含 `ClientHello` 的握手记录 | `16 FE FD` 或 `16 FE FF` |
+
+`??` 表示任意值，字节从 0 开始计数．TCP 按表中顺序检查．UDP 的顺序为 `quic`、`stun`、`dtls`、`dns`，且只检查第一个数据包．
+
+- 已收到的字节符合某个特征但长度不足时，内核继续等待，最长为 `timeout`．都不符合时立即结束．
+- 只能识别最外层协议．HTTPS、WSS、DNS over TLS 和 TLS 中的 SSH 都是 `tls`，HTTP/3 是 `quic`．
+- 模仿 TLS 的代理协议也识别为 `tls`，例如 REALITY．
+
+FTP、SMTP、POP3、IMAP、Telnet、MySQL 和 VNC 无法识别．这些协议由服务器先发送数据，而内核必须在连接服务器之前选定出站．请改用端口，例如 `DST-PORT,21,DIRECT`．直接以 TLS 开始的变体识别为 `tls`，例如端口 `990` 上的 FTPS．
+
 ## 默认协议与执行顺序
 
 | 协议 | 默认端口 | 缓冲上限 | 说明 |

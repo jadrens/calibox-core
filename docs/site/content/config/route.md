@@ -168,7 +168,7 @@ payload:
 `PROTOCOL` 需要启用 [`sniffer.enable`](/docs/config/sniffer/)，否则永远不会命中．
 
 - 连接匹配到此类规则或 `LUA` 规则时，会检查其首批数据，不限端口．可以通过 [`perf.sniff`](/docs/config/perf/#perf-sniff) 修改．`sniffer.sniff` 只限制在哪些端口读取域名．`skip-src-address` 和 `skip-dst-address` 仍然生效．
-- TCP 可识别 `tls`、`http`、`ssh` 和 `dns`，UDP 可识别 `quic`、`dtls` 和 `dns`，两者都可识别 `stun`．
+- TCP 可识别 `tls`、`http`、`ssh` 和 `dns`，UDP 可识别 `quic`、`dtls` 和 `dns`，两者都可识别 `stun`．参见[协议识别方式](/docs/config/sniffer/#xie-yi-shi-bie-fang-shi)．由服务器先发送数据的协议无法识别，例如 FTP 和 SMTP．
 - 由服务端先发送数据的连接匹配到此类规则时需要等待．在此类协议的[常用端口](/docs/config/sniffer/#mo-ren-xie-yi-yu-zhi-xing-shun-xu)上约等待 `10` 毫秒，在其他端口上等待 `sniffer.timeout`（默认 `100` 毫秒）．SSH 客户端通常先发送数据，不需要等待．要避免等待，可以用前面的规则决定这些连接，例如 `DST-PORT,25/3306,DIRECT`．
 - 由内核直接应答的 DNS 查询（`dns.enable-dns-hijack`）不会进入 `route`．
 
