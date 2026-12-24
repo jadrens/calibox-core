@@ -1240,7 +1240,7 @@ where
         .with_context(|| format!("DNS upstream {} timed out", upstream.label))?
 }
 
-/// Makes the `ca` path of a server relative to the configuration file.
+/// Makes the `ca-file` path of a server relative to the configuration file.
 pub fn resolve_ca_in_spec(raw: &str, base: &Path) -> String {
     let trimmed = raw.trim();
     if !trimmed.contains("://") {
@@ -1253,7 +1253,7 @@ pub fn resolve_ca_in_spec(raw: &str, base: &Path) -> String {
     let pairs: Vec<(String, String)> = url
         .query_pairs()
         .map(|(k, v)| {
-            if k == "ca" && !v.is_empty() {
+            if k == "ca-file" && !v.is_empty() {
                 let p = Path::new(v.as_ref());
                 if p.is_relative() {
                     changed = true;
@@ -1395,12 +1395,12 @@ fn parse_upstream(raw: &str, require_ip: bool) -> Result<Upstream> {
                 ensure!(!v.trim().is_empty(), "sni parameter must not be empty");
                 sni = Some(v.into_owned());
             }
-            "skip-cert-verify" if tls_capable => {
+            "disable-cert-verify" if tls_capable => {
                 skip_cert_verify = parse_bool(&v)
-                    .with_context(|| format!("invalid skip-cert-verify value {v:?}"))?;
+                    .with_context(|| format!("invalid disable-cert-verify value {v:?}"))?;
             }
-            "ca" if tls_capable => {
-                ensure!(!v.trim().is_empty(), "ca parameter must not be empty");
+            "ca-file" if tls_capable => {
+                ensure!(!v.trim().is_empty(), "ca-file parameter must not be empty");
                 ca = Some(PathBuf::from(v.as_ref()));
             }
             "strategy" if is_lab => {

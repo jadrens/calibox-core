@@ -50,7 +50,7 @@ UDP 监听和接管入口按请求的 EDNS 容量应答，默认 512 字节。�
 - `https://host[:443][/dns-query]` / `http://host[:80][/dns-query]`：RFC 8484 DNS-over-HTTPS（HTTP/1.1，`POST application/dns-message`，默认路径 `/dns-query`，请求 ID 置 0 并在返回时还原客户端 ID）。
 - `quic://host[:853]`：RFC 9250 DNS-over-QUIC（ALPN `doq`，两字节长度前缀，请求 ID 置 0 并还原）。
 - `local`（或 `system`）使用本机系统解析器。和网络上游并用时，仅参与 IN 类 A/AAAA 查询。
-- TLS 类协议（`tls://`、`https://`、`quic://`）支持可选查询参数 `sni=<域名>`、`ca=<PEM 路径>`（相对配置文件目录解析）和 `skip-cert-verify=true`。
+- TLS 类协议（`tls://`、`https://`、`quic://`）支持可选查询参数 `sni=<域名>`、`ca-file=<PEM 路径>`（相对配置文件目录解析）和 `disable-cert-verify=true`。
 - 配置多个 `ns` 时，默认并发查询并取首个有效应答，`ns-concurrency-policy: fallback` 改为按顺序查询。`SERVFAIL` 等错误和命中 `dns-filter` 的应答无效。应答、权威和附加区的地址记录均过滤活动 Fake-IP 网段，并在 `enable-ipv6: false` 时剔除 AAAA。
 - DIRECT 网络解析按应答链最短 TTL 缓存至多 30 秒，TTL 为 0 时跳过缓存。清缓存后，已在途的地址和引导查询无法回填旧结果。
 - `ns`、`proxy-ns`、`update-ns` 使用域名时，通过 `base-ns` 解析其 IP（缓存 300 秒，`POST /cache/dns/flush` 一并清空）；未配置 `base-ns` 时使用 `ns` 中的 IP、`local` 和 `system` 条目，没有时使用系统解析器。

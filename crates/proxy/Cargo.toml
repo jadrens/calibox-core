@@ -9,6 +9,7 @@ anyhow = "1"
 async-trait = "0.1"
 base64 = "0.22"
 bytes = "1"
+calibox-dirtls = { path = "../dirtls" }
 calibox-transport = { path = "../core" }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "server"] }

@@ -162,8 +162,8 @@ fn sing_box_outbounds_and_groups() {
     assert_eq!(dialer["proxies"], json!(["reality", "ss", "hop", "DIRECT"]));
 
     let hop = node(&c, "outbounds", "hop");
-    assert_eq!((&hop["port"], &hop["ports"]), (&json!(2080), &json!("2080-3000")));
-    assert_eq!(hop["hop-interval"], 30);
+    assert_eq!((&hop["port"], &hop["quic"]["hop-ports"]), (&json!(2080), &json!("2080-3000")));
+    assert_eq!(hop["quic"]["hop-interval"], 30);
     let ss = node(&c, "outbounds", "ss");
     assert_eq!((&ss["type"], &ss["enable-udp"]), (&json!("ss2022"), &json!(false)));
     assert!(warned(&c, "\"behind-tuic\" skipped: its upstream"));
@@ -236,6 +236,31 @@ listeners:
     let c = convert(text, None, &vpn).unwrap();
     assert_eq!(names(&c, "inbounds"), ["open"]);
     assert_eq!(c.config["inbounds"][0]["listen"], "127.0.0.1:7001");
+}
+
+#[test]
+fn clash_tfo_goes_into_the_transport() {
+    let ss = "type: ss, server: 192.0.2.1, port: 1, cipher: aes-128-gcm, password: p, tfo: true";
+    let c = run(&format!(
+        "proxies:\n- {{name: plain, {ss}}}\n- {{name: obfs, {ss}, plugin: obfs, plugin-opts: {{mode: tls}}}}\n\
+         - {{name: other, {ss}, plugin: some-plugin}}\n\
+         - {{name: vless, type: vless, server: 192.0.2.1, port: 1, tls: true, tfo: true, \
+         uuid: 11111111-1111-4111-8111-111111111111}}\nrules: ['MATCH,DIRECT']"
+    ));
+    for (name, kind) in [("plain", "tcp"), ("obfs", "tcp-plug-obfs"), ("vless", "tls")] {
+        let outbound = node(&c, "outbounds", name);
+        assert_eq!(outbound["transport"]["type"], kind);
+        assert_eq!(outbound["transport"]["config"]["enable-tfo"], true, "{name}");
+        assert!(outbound.get("enable-tfo").is_none());
+    }
+    let v2ray = "plugin: v2ray-plugin, plugin-opts: {tls: true, skip-cert-verify: true}";
+    let v2ray = run(&format!("proxies: [{{name: a, {ss}, {v2ray}}}]\nrules: ['MATCH,DIRECT']"));
+    let config = &node(&v2ray, "outbounds", "a")["transport"]["config"];
+    assert_eq!(*config, json!({ "tls": true, "disable-cert-verify": true, "enable-tfo": true }));
+
+    let other = &node(&c, "outbounds", "other")["transport"]["config"];
+    assert!(other.get("enable-tfo").is_none());
+    assert!(warned(&c, "ignored tfo"));
 }
 
 #[test]

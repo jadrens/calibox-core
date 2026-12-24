@@ -322,7 +322,7 @@ Static mappings from a name to an IP or a list of IPs. Default value is `{}`. Th
 | `lab://host[:port]` | `53` | UDP queries in an [unusual form](#lab), experimental |
 | `system` or `local` | — | OS resolver, A and AAAA only |
 
-`tls://`, `https://` and `quic://` accept the parameters `?sni=<host>&ca=<path>&skip-cert-verify=true`. A relative `ca` path is resolved from the directory of the YAML file. Other parameters of `https://` and `http://` are sent to the server.
+`tls://`, `https://` and `quic://` accept the parameters `?sni=<host>&ca-file=<path>&disable-cert-verify=true`. A relative `ca-file` path is resolved from the directory of the YAML file. Other parameters of `https://` and `http://` are sent to the server.
 
 [`ns-concurrency-policy`](#ns-concurrency-policy) decides how several upstreams are queried. `SERVFAIL`, `REFUSED`, `FORMERR` and `NOTIMP` count as failures. The addresses that the core looks up for `DIRECT` are cached for at most `30s`.
 

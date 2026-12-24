@@ -20,7 +20,7 @@ outbounds:
     # enable-accept-routes: true                       # Use the subnet routes of other devices. Default: true
     # enable-ephemeral: false                          # Delete this device soon after it goes offline. Default: false
     # dns: ['tls://198.51.100.53']                     # For domains outside the tailnet. Default: see dns below
-    # ca: ./certs/ca.pem                               # CA besides the built-in roots, for Headscale. Default: none
+    # ca-file: ./certs/ca.pem                          # CA besides the built-in roots, for Headscale. Default: none
     # enable-udp: true                                 # Default: true
 
     <!-- quote: yaml-dial -->
@@ -114,7 +114,7 @@ Servers for steps 2 to 4 are reached through the tailnet if a device or `exit-no
 
 The core has to send the domain and not an IP to this outbound for this. That is the case with `fake-ip`, except for domains in `fake-ip-filter`. With `redir-host`, add [`ts://<name>`](/docs/config/dns/#ts) to `dns.ns`, so that clients get the real addresses of the devices.
 
-**`ca`**: `string`
+**`ca-file`**: `string`
 
 A PEM file with an additional CA for `control-url` and its relays, relative to the config file. Optional. Only needed if Headscale uses a certificate of a private CA.
 

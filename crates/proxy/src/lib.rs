@@ -5,6 +5,7 @@ mod tls;
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
+use calibox_dirtls::ServerTls;
 use calibox_transport::{Flow, Handler, Stream};
 use serde::Deserialize;
 use std::{fmt, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
@@ -37,13 +38,6 @@ impl fmt::Debug for Auth {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ServerTls {
-    pub cert: PathBuf,
-    pub key: PathBuf,
-}
-
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct ClientTls {
@@ -51,7 +45,8 @@ pub struct ClientTls {
     pub ca_file: Option<PathBuf>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+/// Has no `Debug`, because `tls` can hold a private key.
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Inbound {
     #[serde(rename = "type")]
@@ -152,7 +147,7 @@ impl Inbound {
             tls::acceptor(
                 self.tls
                     .clone()
-                    .context("HTTPS inbound requires tls.cert and tls.key")?,
+                    .context("HTTPS inbound requires tls.certs")?,
             )?;
         }
         Ok(())
@@ -180,7 +175,7 @@ pub async fn serve_with_interface(
         Some(tls::acceptor(
             config
                 .tls
-                .context("HTTPS inbound requires tls.cert and tls.key")?,
+                .context("HTTPS inbound requires tls.certs")?,
         )?)
     } else {
         None
