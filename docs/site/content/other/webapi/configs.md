@@ -28,7 +28,7 @@ tag: API
   "persist-runtime-config": true,
   "persisted-overrides-count": 0,
   "warnings-count": 0,
-  "stats": { "persist": false, "users": true, "connections": true, "apps": true },
+  "stats": { "persist": false, "users": true, "connections": true, "apps": false },
   "tun": {
     "enable": true,
     "device": "calibox0",
@@ -163,7 +163,7 @@ curl -X PATCH -H "Authorization: Bearer $CALIBOX_SECRET" \
 | `sniffing` | boolean | 开关[嗅探](/docs/config/sniffer/) |
 | `unified-delay` | boolean | [测速](/docs/other/webapi/proxies/#get-proxies-name-delay)参数 `unified` 的默认值 |
 | `persist-runtime-config` | boolean | 是否把修改保存到 `config.db` |
-| `stats` | object | `persist`、`users`、`connections`、`apps`，都是 boolean |
+| `stats` | object | `persist`、`users`、`connections`、`apps`，都是 boolean．`apps` 还会查找每个连接的进程 |
 | `allow-lan` | boolean | 见[允许局域网](#yun-xu-ju-yu-wang) |
 | `tun` | object | 见下表 |
 | `dns` | object | 见下表 |

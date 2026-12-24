@@ -106,7 +106,7 @@ The example mirrors `examples/linux.yaml`. It includes all 15 top-level blocks a
 #   persist: false                              # Persist cumulative traffic to <data-dir>/stat.db (default false)
 #   users: true                                 # Per-user traffic stats (default follows api.enable && authenticated users exist; traffic-limit quotas always apply)
 #   connections: true                           # Per-active-connection, inbound, outbound and domain traffic stats (default follows api.enable)
-#   apps: true                                  # Per-app/UID/process traffic stats (default follows api.enable)
+#   apps: true                                  # Per-app/UID/process traffic stats, looks up the process of every connection (default true if api.enable and find-process: always)
 
 # perf:                                         # [optional] Performance profile, matchers, caches, allocator and SIMD acceleration (fields set to `profile`, the default, follow the profile)
 #   profile: client                             # Performance preset: low-mem | low-compute | client-lite | client (default) | client-heavy | server-lite | server | server-heavy | max-throughput | dynamic

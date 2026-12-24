@@ -10,7 +10,7 @@ stats:
   persist: true        # Save totals to stat.db. Default: false
   # users: true        # Count per user. Default: true if the API is on and there are users
   # connections: true  # Count per connection, inbound, outbound and domain. Default: same as api.enable
-  # apps: true         # Count per app and process. Default: same as api.enable
+  # apps: true         # Count per app, looks up every process. Default: see below
 ```
 
 Switches for traffic accounting. A disabled counter adds no overhead to forwarding.
@@ -29,4 +29,8 @@ Whether to count traffic per active connection, inbound, outbound and domain. Th
 
 **`apps`**: `boolean`
 
-Whether to count traffic per application, UID and process. The default is the value of `api.enable`. Only connections whose process or UID is looked up are assigned to an app, see [`perf.route`](/docs/config/perf/#perf-route).
+Whether to count traffic per application, UID and process.
+
+This needs the process of every connection. While it is on, calibox looks it up as with [`find-process: always`](/docs/config/perf/#find-process), whatever `find-process` and `find-socket` say. Without [eBPF](/docs/config/perf/#ebpf-process-lookup), this makes each new connection slower.
+
+The default is therefore only `true` if `api.enable` is `true` and every process is looked up anyway: `find-process` is `always` and `find-socket` is not `off`.

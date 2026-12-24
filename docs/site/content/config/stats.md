@@ -10,7 +10,7 @@ stats:
   persist: true        # 将累计值保存到 stat.db．默认：false
   # users: true        # 按用户统计．默认：启用 API 且存在用户时为 true
   # connections: true  # 按连接、入站、出站和域名统计．默认：同 api.enable
-  # apps: true         # 按应用和进程统计．默认：同 api.enable
+  # apps: true         # 按应用统计，会查找每个进程．默认：见下文
 ```
 
 设置需要统计哪些流量．关闭的项目不会产生统计开销．
@@ -29,4 +29,8 @@ stats:
 
 **`apps`**: `boolean`
 
-是否按应用、UID 和进程统计流量．默认与 `api.enable` 相同．只有查询过进程或 UID 的连接才会归入应用，见 [`perf.route`](/docs/config/perf/#perf-route)．
+是否按应用、UID 和进程统计流量．
+
+统计需要知道每个连接的进程．开启后，无论 `find-process` 和 `find-socket` 如何设置，calibox 都会像 [`find-process: always`](/docs/config/perf/#find-process) 一样查找进程．不使用 [eBPF](/docs/config/perf/#ebpf-jin-cheng-cha-zhao) 时，每个新连接都会因此变慢．
+
+因此，只有 `api.enable` 为 `true`，并且本来就会查找每个进程时（`find-process` 为 `always` 且 `find-socket` 不为 `off`），默认值才为 `true`．
