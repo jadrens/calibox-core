@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail, ensure};
 use calibox_config::Config;
 use calibox_convert::{
     Format, Warnings, convert_clash, convert_nameservers,
-    util::{ensure_object, insert_missing, is_empty_array, yaml_bool},
+    util::{ensure_object, insert_missing, is_empty_array},
     yaml::{parse_yaml_document, to_yaml_string},
 };
 use serde_json::{Map, Value, json};
@@ -28,19 +28,15 @@ fn env_non_empty(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.is_empty())
 }
 
-fn env_either(primary: &str, fallback: &str) -> Option<String> {
-    env_non_empty(primary).or_else(|| env_non_empty(fallback))
-}
-
 /// Handles Android bridge environment-driven subcommands before normal CLI startup.
 /// Returns `Ok(true)` if an env command was handled and the process should exit 0.
 pub fn maybe_handle_env_commands() -> Result<bool> {
-    let sync = env_either("CALIBOX_SYNC_SELECTIONS", "MIHOMOD_SYNC_SELECTIONS");
-    let caps = env_either("CALIBOX_CAPABILITIES", "MIHOMOD_CAPABILITIES");
-    let prepare = env_either("CALIBOX_PREPARE_INPUT", "MIHOMOD_PREPARE_INPUT");
+    let sync = env_non_empty("CALIBOX_SYNC_SELECTIONS");
+    let caps = env_non_empty("CALIBOX_CAPABILITIES");
+    let prepare = env_non_empty("CALIBOX_PREPARE_INPUT");
     if let Some(config_path) = sync.as_deref() {
         sync_selections_from_env(Path::new(config_path))?;
-        println!("mihomod-selections-ok");
+        println!("calibox-selections-ok");
         return Ok(true);
     }
     if let Some(output) = handle_probe_or_sync(None, caps.as_deref()) {
@@ -265,20 +261,12 @@ fn read_selection_rows(db: &Path) -> Result<SelectionRows> {
     Ok((groups, dialers))
 }
 
-fn merge_sqlite_selections(
-    sources: &[&Path],
-    dst: &Path,
-    to_vpn: bool,
-) -> Result<()> {
-    let mut groups = Vec::new();
-    let mut dialers = Vec::new();
-    for src in sources {
-        if src.is_file() && is_sqlite_file(src) {
-            let (mut g, mut d) = read_selection_rows(src)?;
-            groups.append(&mut g);
-            dialers.append(&mut d);
-        }
-    }
+fn merge_sqlite_selections(src: &Path, dst: &Path, to_vpn: bool) -> Result<()> {
+    let (groups, dialers) = if is_sqlite_file(src) {
+        read_selection_rows(src)?
+    } else {
+        Default::default()
+    };
 
     let dst_is_sqlite = dst.is_file() && is_sqlite_file(dst);
     if dst_is_sqlite {
@@ -863,61 +851,22 @@ fn sync_stat_db(root_stat: &Path, vpn_stat: &Path, to_vpn: bool) -> Result<()> {
     Ok(())
 }
 
-fn sync_select_db(
-    root_workdir: &Path,
-    root_dir: &Path,
-    vpn_db: &Path,
-    to_vpn: bool,
-) -> Result<()> {
-    let root_db = root_workdir.join("select.db");
-    // Pre-fix versions wrote to `<root_dir>/select.db` when `work-dir` did not exist yet.
-    let legacy_root_db = (root_workdir != root_dir).then(|| root_dir.join("select.db"));
-    let (src, dst): (&Path, &Path) = if to_vpn {
-        (root_db.as_path(), vpn_db)
+fn sync_select_db(root_db: &Path, vpn_db: &Path, to_vpn: bool) -> Result<()> {
+    let (src, dst) = if to_vpn {
+        (root_db, vpn_db)
     } else {
-        (vpn_db, root_db.as_path())
+        (vpn_db, root_db)
     };
-
-    let any_sqlite = is_sqlite_file(src)
-        || is_sqlite_file(dst)
-        || legacy_root_db.as_deref().is_some_and(is_sqlite_file);
-    if any_sqlite {
-        let mut sources: Vec<&Path> = Vec::new();
-        if let Some(legacy) = legacy_root_db.as_deref()
-            && legacy.is_file()
-            && is_sqlite_file(legacy)
-        {
-            sources.push(legacy);
-        }
-        if src.is_file() && is_sqlite_file(src) {
-            sources.push(src);
-        }
-        merge_sqlite_selections(&sources, dst, to_vpn)?;
-        if !to_vpn
-            && let Some(legacy) = legacy_root_db.as_deref()
-            && legacy.is_file()
-            && is_sqlite_file(legacy)
-        {
-            let _ = fs::remove_file(legacy);
-            remove_wal_sidecars(legacy);
-        }
-        return Ok(());
+    if is_sqlite_file(src) || is_sqlite_file(dst) {
+        return merge_sqlite_selections(src, dst, to_vpn);
     }
-
-    let actual_src = if src.is_file() {
-        Some(src)
-    } else if to_vpn {
-        legacy_root_db.as_deref().filter(|p| p.is_file())
-    } else {
-        None
-    };
-    let Some(actual_src) = actual_src else {
+    if !src.is_file() {
         if to_vpn && dst.is_file() && fs::metadata(dst).is_ok_and(|m| m.len() == 0) {
             let _ = fs::remove_file(dst);
         }
         return Ok(());
-    };
-    let data = fs::read(actual_src)?;
+    }
+    let data = fs::read(src)?;
     if data.is_empty() {
         return Ok(());
     }
@@ -979,24 +928,14 @@ fn sync_runtime_config_db(root_cfg: &Path, vpn_cfg: &Path, to_vpn: bool) -> Resu
 }
 
 fn sync_selections_from_env(root_config_json: &Path) -> Result<()> {
-    let Some(vpn_raw) = env_either("CALIBOX_VPN_CACHE", "MIHOMOD_VPN_CACHE") else {
+    let Some(vpn_raw) = env_non_empty("CALIBOX_VPN_CACHE") else {
         return Ok(());
     };
-    let root_dir = root_config_json
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
     let root_workdir = resolve_root_workdir(root_config_json);
-    let vpn_path = Path::new(&vpn_raw);
-    let vpn_db = if vpn_path.file_name().is_some_and(|n| n == "cache.db") {
-        vpn_path.with_file_name("select.db")
-    } else {
-        vpn_path.to_path_buf()
-    };
-    let to_vpn = env_either("CALIBOX_SYNC_TO_VPN", "MIHOMOD_SYNC_TO_VPN")
-        .is_some_and(|v| v == "1");
+    let vpn_db = Path::new(&vpn_raw);
+    let to_vpn = env_non_empty("CALIBOX_SYNC_TO_VPN").is_some_and(|v| v == "1");
 
-    sync_select_db(&root_workdir, root_dir, &vpn_db, to_vpn)?;
+    sync_select_db(&root_workdir.join("select.db"), vpn_db, to_vpn)?;
     let vpn_stat = vpn_db.with_file_name("stat.db");
     let root_stat = root_workdir.join("stat.db");
     sync_stat_db(&root_stat, &vpn_stat, to_vpn)?;
@@ -1008,10 +947,10 @@ fn sync_selections_from_env(root_config_json: &Path) -> Result<()> {
 
 fn handle_probe_or_sync(sync: Option<&str>, caps: Option<&str>) -> Option<&'static str> {
     if sync.is_some_and(|v| !v.is_empty()) {
-        return Some("mihomod-selections-ok");
+        return Some("calibox-selections-ok");
     }
     if caps.is_some_and(|v| v == "1") {
-        return Some("calibox-bridge-v1 mihomod-bridge-v1: protect,profile-defaults,geox");
+        return Some("calibox-bridge-v1: protect,profile-defaults,geox");
     }
     None
 }
@@ -1119,7 +1058,7 @@ mod unix_abstract {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod protect {
-    use super::{env_either, unix_abstract};
+    use super::{env_non_empty, unix_abstract};
     use anyhow::Result;
     use std::{
         io,
@@ -1132,7 +1071,7 @@ mod protect {
     const IO_TIMEOUT_SECS: libc::time_t = 3;
 
     pub(crate) fn install_from_env() -> Result<Option<Box<dyn Send + Sync>>> {
-        let Some(name) = env_either("CALIBOX_PROTECT_SOCKET", "MIHOMOD_PROTECT_SOCKET") else {
+        let Some(name) = env_non_empty("CALIBOX_PROTECT_SOCKET") else {
             return Ok(None);
         };
         let guard =
@@ -1290,7 +1229,7 @@ pub(crate) fn install_protect_from_env() -> Result<Option<Box<dyn Send + Sync>>>
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub(crate) fn install_protect_from_env() -> Result<Option<Box<dyn Send + Sync>>> {
-    if env_either("CALIBOX_PROTECT_SOCKET", "MIHOMOD_PROTECT_SOCKET").is_some() {
+    if env_non_empty("CALIBOX_PROTECT_SOCKET").is_some() {
         bail!("socket protection is only supported on Linux and Android");
     }
     Ok(None)
@@ -1299,7 +1238,7 @@ pub(crate) fn install_protect_from_env() -> Result<Option<Box<dyn Send + Sync>>>
 pub(crate) fn has_host_vpn_control() -> bool {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        env_either("CALIBOX_PROTECT_SOCKET", "MIHOMOD_PROTECT_SOCKET").is_some()
+        env_non_empty("CALIBOX_PROTECT_SOCKET").is_some()
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
@@ -1312,7 +1251,7 @@ pub(crate) fn request_host_vpn_tun(
 ) -> std::result::Result<(), calibox_webapi::ControlError> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        let name = env_either("CALIBOX_PROTECT_SOCKET", "MIHOMOD_PROTECT_SOCKET")
+        let name = env_non_empty("CALIBOX_PROTECT_SOCKET")
             .ok_or(calibox_webapi::ControlError::Unsupported)?;
         protect::request_tun_control(&name, enable)
     }
@@ -1553,7 +1492,7 @@ mod owner {
 
 pub(crate) fn platform_from_env() -> std::sync::Arc<dyn crate::platform::Platform> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    if let Some(name) = env_either("CALIBOX_OWNER_SOCKET", "MIHOMOD_OWNER_SOCKET") {
+    if let Some(name) = env_non_empty("CALIBOX_OWNER_SOCKET") {
         return std::sync::Arc::new(owner::AndroidBridgePlatform::new(name));
     }
     std::sync::Arc::new(crate::platform::Native)
@@ -1651,43 +1590,32 @@ fn parse_prepare_stats(text: &str) -> Result<PrepareStatsOverrides> {
 }
 
 fn prepare_from_env() -> Result<()> {
-    let input = env_either("CALIBOX_PREPARE_INPUT", "MIHOMOD_PREPARE_INPUT")
-        .context("missing PREPARE_INPUT")?;
-    let output = env_either("CALIBOX_PREPARE_OUTPUT", "MIHOMOD_PREPARE_OUTPUT")
-        .context("missing PREPARE_OUTPUT")?;
-    let mode = env_either("CALIBOX_PREPARE_MODE", "MIHOMOD_PREPARE_MODE").unwrap_or_default();
+    let input = env_non_empty("CALIBOX_PREPARE_INPUT").context("missing PREPARE_INPUT")?;
+    let output = env_non_empty("CALIBOX_PREPARE_OUTPUT").context("missing PREPARE_OUTPUT")?;
+    let mode = env_non_empty("CALIBOX_PREPARE_MODE").unwrap_or_default();
     let vpn = match mode.as_str() {
         "" | "vpn" => true,
         "root" => false,
         other => bail!("unsupported prepare mode {other:?}"),
     };
-    let defaults = env_either("CALIBOX_PREPARE_DEFAULTS", "MIHOMOD_PREPARE_DEFAULTS")
-        .is_some_and(|v| v == "1");
-    let raw_stack =
-        env_either("CALIBOX_PREPARE_STACK", "MIHOMOD_PREPARE_STACK").unwrap_or_default();
+    let defaults = env_non_empty("CALIBOX_PREPARE_DEFAULTS").is_some_and(|v| v == "1");
+    let raw_stack = env_non_empty("CALIBOX_PREPARE_STACK").unwrap_or_default();
     let stack_explicit = !raw_stack.trim().is_empty();
     let stack = normalize_stack(&raw_stack, vpn)?;
-    let dns_hijack = env_either("CALIBOX_PREPARE_DNS_HIJACK", "MIHOMOD_PREPARE_DNS_HIJACK")
-        .is_none_or(|v| v != "0");
-    let ipv6 =
-        env_either("CALIBOX_PREPARE_IPV6", "MIHOMOD_PREPARE_IPV6").is_none_or(|v| v != "0");
-    let tun = env_either("CALIBOX_PREPARE_TUN", "MIHOMOD_PREPARE_TUN").is_none_or(|v| v != "0");
-    let override_yaml = match env_either("CALIBOX_PREPARE_OVERRIDE", "MIHOMOD_PREPARE_OVERRIDE") {
+    let dns_hijack = env_non_empty("CALIBOX_PREPARE_DNS_HIJACK").is_none_or(|v| v != "0");
+    let ipv6 = env_non_empty("CALIBOX_PREPARE_IPV6").is_none_or(|v| v != "0");
+    let tun = env_non_empty("CALIBOX_PREPARE_TUN").is_none_or(|v| v != "0");
+    let override_yaml = match env_non_empty("CALIBOX_PREPARE_OVERRIDE") {
         Some(path) => Some(read_limited(Path::new(&path), MAX_PROFILE_BYTES)?),
         None => None,
     };
-    let geox_raw =
-        env_either("CALIBOX_PREPARE_GEOX", "MIHOMOD_PREPARE_GEOX").unwrap_or_default();
+    let geox_raw = env_non_empty("CALIBOX_PREPARE_GEOX").unwrap_or_default();
     let geox = parse_geox(&geox_raw)?;
-    let stats_raw =
-        env_either("CALIBOX_PREPARE_STATS", "MIHOMOD_PREPARE_STATS").unwrap_or_default();
+    let stats_raw = env_non_empty("CALIBOX_PREPARE_STATS").unwrap_or_default();
     let stats = parse_prepare_stats(&stats_raw)?;
-    let persist_runtime_config = match env_either(
-        "CALIBOX_PREPARE_PERSIST_CONFIG",
-        "MIHOMOD_PREPARE_PERSIST_CONFIG",
-    )
-    .as_deref()
-    .map(str::trim)
+    let persist_runtime_config = match env_non_empty("CALIBOX_PREPARE_PERSIST_CONFIG")
+        .as_deref()
+        .map(str::trim)
     {
         None | Some("") => None,
         Some("1" | "true") => Some(true),
@@ -1696,7 +1624,7 @@ fn prepare_from_env() -> Result<()> {
     };
 
     let work_dir = resolve_prepare_workdir(
-        env_either("CALIBOX_PREPARE_WORKDIR", "MIHOMOD_PREPARE_WORKDIR").as_deref(),
+        env_non_empty("CALIBOX_PREPARE_WORKDIR").as_deref(),
         Path::new(&output),
     );
     let opts = PrepareOptions {
@@ -2118,14 +2046,6 @@ fn apply_tun_and_mode_settings(out: &mut Map<String, Value>, opts: &PrepareOptio
                 tun.insert(key.to_owned(), val.clone());
             }
         }
-        if !tun.contains_key("forward-icmp")
-            && let Some(legacy_icmp) = yaml_bool(existing_tun.get("enable-icmp"))
-        {
-            tun.insert(
-                "forward-icmp".to_owned(),
-                json!(if legacy_icmp { "local" } else { "blackhole" }),
-            );
-        }
         proxy.insert("tun".to_owned(), Value::Object(tun));
         return Ok(());
     }
@@ -2149,15 +2069,6 @@ fn apply_tun_and_mode_settings(out: &mut Map<String, Value>, opts: &PrepareOptio
         .unwrap_or_default();
     let mut tun = existing_tun;
     tun.remove("file-descriptor");
-    if let Some(legacy_val) = tun.remove("enable-icmp")
-        && !tun.contains_key("forward-icmp")
-        && let Some(legacy_icmp) = yaml_bool(Some(&legacy_val))
-    {
-        tun.insert(
-            "forward-icmp".to_owned(),
-            json!(if legacy_icmp { "local" } else { "blackhole" }),
-        );
-    }
     let valid_existing_inbound = tun
         .get("inbound")
         .and_then(Value::as_str)
@@ -2258,15 +2169,15 @@ mod tests {
     fn capabilities_and_sync_stub_match_contract() {
         assert_eq!(
             handle_probe_or_sync(None, Some("1")),
-            Some("calibox-bridge-v1 mihomod-bridge-v1: protect,profile-defaults,geox")
+            Some("calibox-bridge-v1: protect,profile-defaults,geox")
         );
         assert_eq!(
             handle_probe_or_sync(Some("/data/adb/mihomo/config.json"), None),
-            Some("mihomod-selections-ok")
+            Some("calibox-selections-ok")
         );
         assert_eq!(
             handle_probe_or_sync(Some("/data/adb/mihomo/config.json"), Some("1")),
-            Some("mihomod-selections-ok")
+            Some("calibox-selections-ok")
         );
         assert_eq!(handle_probe_or_sync(None, Some("0")), None);
         assert_eq!(handle_probe_or_sync(None, None), None);
@@ -2706,15 +2617,13 @@ route:
         let root_dir = dir.path().join("root");
         let root_work_dir = root_dir.join("work-dir");
         let vpn_dir = dir.path().join("vpn");
-        fs::create_dir_all(&root_dir).unwrap();
+        fs::create_dir_all(&root_work_dir).unwrap();
         fs::create_dir_all(&vpn_dir).unwrap();
         let root_cfg = root_dir.join("config.json");
         fs::write(&root_cfg, "{}").unwrap();
-        // Legacy fallback when reading from `<root_dir>/select.db` before `work-dir` exists.
-        let legacy_root_db = root_dir.join("select.db");
         let root_db = root_work_dir.join("select.db");
         let vpn_db = vpn_dir.join("select.db");
-        fs::write(&legacy_root_db, b"select-db-payload").unwrap();
+        fs::write(&root_db, b"select-db-payload").unwrap();
 
         let (orig_cache, orig_dir) = (
             std::env::var_os("CALIBOX_VPN_CACHE"),
@@ -2737,7 +2646,6 @@ route:
         assert_eq!(fs::read(&root_db).unwrap(), b"updated-in-vpn");
 
         // Verify SQLite WAL transactions in src are checkpointed before merge and stale WAL sidecars cleaned.
-        fs::remove_file(&legacy_root_db).unwrap();
         fs::remove_file(&root_db).unwrap();
         fs::remove_file(&vpn_db).unwrap();
         let store = crate::state::SelectStore::open(&root_work_dir).unwrap();
@@ -2830,20 +2738,7 @@ route:
         drop(survived_vpn);
 
         // 4. Now update `"Proxy"` in Root mode with a newer timestamp and verify Root -> VPN merges it
-        //    while keeping `"Streaming"` and recovering any legacy `<root_dir>/select.db` row!
-        let legacy_conn = rusqlite::Connection::open(root_dir.join("select.db")).unwrap();
-        legacy_conn
-            .execute_batch(
-                "CREATE TABLE group_selections (
-                    group_name TEXT PRIMARY KEY,
-                    member_name TEXT NOT NULL,
-                    updated_at INTEGER NOT NULL
-                );
-                INSERT INTO group_selections VALUES ('LegacyGroup', 'US-01', 100);",
-            )
-            .unwrap();
-        drop(legacy_conn);
-
+        //    while keeping `"Streaming"`.
         let root_conn = rusqlite::Connection::open(root_work_dir.join("select.db")).unwrap();
         root_conn
             .execute(
@@ -2859,7 +2754,6 @@ route:
         let merged_groups = merged_vpn.load_group_selections().unwrap();
         assert_eq!(merged_groups.get("Proxy").map(String::as_str), Some("HK-03"));
         assert_eq!(merged_groups.get("Streaming").map(String::as_str), Some("SG-02"));
-        assert_eq!(merged_groups.get("LegacyGroup").map(String::as_str), Some("US-01"));
         drop(merged_vpn);
 
         #[cfg(any(target_os = "linux", target_os = "android"))]

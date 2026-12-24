@@ -675,9 +675,6 @@ async fn verify_staged_core_config(
         "CALIBOX_PREPARE_INPUT",
         "CALIBOX_SYNC_SELECTIONS",
         "CALIBOX_BRIDGE_CAPS",
-        "MIHOMOD_PREPARE_INPUT",
-        "MIHOMOD_SYNC_SELECTIONS",
-        "MIHOMOD_BRIDGE_CAPS",
         "NOTIFY_SOCKET",
     ] {
         cmd.env_remove(key);
