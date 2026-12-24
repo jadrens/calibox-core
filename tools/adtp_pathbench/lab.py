@@ -102,7 +102,7 @@ def calibox(stack, origin, client):
     for end in ("server", "client"):
         cfg = {**stack.get("config", {}), **stack.get(end, {})}
         if cfg.get("cipher", "none") != "none":
-            cfg["psk"] = key
+            cfg.update({"psks": [key]} if end == "server" else {"psk": key})
         ends[end] = {"type": stack["transport"], "config": cfg}
     origin_cfg = {
         "inbounds": [{"name": "in", "type": "vless", "listen": f"{ORIGIN}:{ADTP}", "users": [{"uuid": who}],

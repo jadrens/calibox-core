@@ -6,7 +6,11 @@ import json
 import sys
 from bisect import bisect_right
 from collections import defaultdict
+from pathlib import Path
 from statistics import median
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from run import disturbed  # noqa: E402
 
 WARM = 5.0  # seconds of a datagram stream left out of its main figures
 
@@ -26,9 +30,11 @@ def bulk(c):
     steady = sum(x[len(x) // 2:]) / (len(x) - len(x) // 2)
     k = int(1 / w)
     t90 = next((i * w for i in range(len(x) - k) if sum(x[i:i + k]) / k >= 0.9 * steady), float("nan"))
+    half = c["spec"]["path"]["rate"] / 2
+    to_half = next((i * w for i in range(len(x) - k) if sum(x[i:i + k]) / k >= half), float("inf"))
     got = sum(b["bytes"])
     down, up = counters(c["trace"], b["start"], b["end"])
-    return {"Mbit/s": steady, "whole": sum(x) / len(x), "t90 s": t90,
+    return {"Mbit/s": steady, "whole": sum(x) / len(x), "t90 s": t90, "to half rate s": to_half,
             "cost": down["bytes"] / got, "back": up["bytes"] / got, "queue drops": down["overflow"],
             "CPU s/GB": sum(b["cpu_s"]) / got * 1e9}
 
@@ -51,6 +57,8 @@ def udp(c):
 
 
 def num(v):
+    if v == float("inf"):
+        return "never"
     return f"{v:.0f}" if abs(v) >= 100 else f"{v:.1f}" if abs(v) >= 10 else f"{v:.2f}"
 
 
@@ -60,28 +68,33 @@ def fetch(c):
 
 
 def main():
-    groups, order = defaultdict(list), {}
+    groups, order, last = defaultdict(list), {}, {}
     for f in sys.argv[1:]:
         for line in gzip.open(f, "rt"):
             c = json.loads(line)
+            key = c["spec"]["key"]
+            order.setdefault(tuple(key.split("/")[:2]), len(order))
             if "error" in c or "pps" not in c["out"] and c["spec"]["stack"]["kind"] == "probe":
                 continue
-            suite, path, stack, _ = c["spec"]["key"].split("/")
-            order.setdefault((suite, path), len(order))
+            # The newest undisturbed run of a cell counts; a disturbed one only if there is no other.
+            if key in last and disturbed(c) and not last[key][1]:
+                continue
             row = {"download": bulk, "fetch": fetch, "datagrams": udp}[c["spec"]["work"]["kind"]](c)
-            groups[suite, path, stack].append((row, max(c["load"])))
+            last[key] = (row, disturbed(c))
+    for key, (row, bad) in last.items():
+        groups[tuple(key.split("/")[:3])].append((row, bad))
     head = None
     for (suite, path, stack), cells in sorted(groups.items(), key=lambda g: (g[0][0], order[g[0][:2]], g[0][2])):
         cols = list(cells[0][0])
         if head != (suite, path):
             head = (suite, path)
-            print(f"\n### {suite} · {path}\n\n| stack | n | {' | '.join(cols)} | load |")
+            print(f"\n### {suite} · {path}\n\n| stack | n | {' | '.join(cols)} | disturbed |")
             print("|---" * (len(cols) + 3) + "|")
         out = []
         for c in cols:
             v = [row[c] for row, _ in cells]
             out.append(num(median(v)) + (f" ({num(min(v))}–{num(max(v))})" if min(v) != max(v) else ""))
-        print(f"| {stack} | {len(cells)} | {' | '.join(out)} | {max(x for _, x in cells):.0f} |")
+        print(f"| {stack} | {len(cells)} | {' | '.join(out)} | {sum(x for _, x in cells)} |")
 
 
 main()

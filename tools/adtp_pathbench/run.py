@@ -4,15 +4,20 @@
     run.py --suite download --core new=target/release/calibox-core --out .ai-data/x.jsonl.gz
 
 Stacks are interleaved within each seed and their order turns with the seed. A cell that is
-already in the output file is skipped, so an interrupted run goes on where it stopped.
+already in the output file is skipped, so an interrupted run goes on where it stopped. One that
+a compiler ran beside is marked, and the next run repeats it.
 """
 
 import argparse
 import gzip
 import json
+import math
 import os
+import resource
 import subprocess
 import sys
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -29,6 +34,7 @@ PATHS = {
     "burst5": path(5, 5),
     "burst10": path(10, 8),
     "short1": path(1, delay=10, queue=40),
+    "shallow": path(queue=15),
 }
 
 
@@ -65,19 +71,23 @@ def stacks(args):
             out[f"dgram-{label}{tag}"] = {
                 "kind": "probe", "probe": os.path.abspath(probe),
                 "config": {"mode": "fec", "fec": cfg, **extra}}
+        for mode in ("fec", "retransmit"):
+            out[f"api-{mode}{tag}"] = {"kind": "probe", "probe": os.path.abspath(probe),
+                                       "config": {"mode": mode, **extra}}
     return out
 
 
 def suite(args, st):
     work = {
         "download": {"kind": "download", "secs": args.secs},
+        "trace": {"kind": "download", "secs": args.secs},
         "fetch": {"kind": "fetch", "count": 40, "size": 65536, "gap": "100ms"},
         "udp200": {"kind": "datagrams", "pps": 200, "size": 1000, "secs": args.secs},
         "udp1000": {"kind": "datagrams", "pps": 1000, "size": 1000, "secs": args.secs},
     }[args.suite]
-    streams = args.suite in ("download", "fetch")
+    skip = {"trace": ("tcp", "adtp", "tsubasa", "dgram"), "download": ("dgram", "api"), "fetch": ("dgram", "api")}
+    names = [n for n in st if not n.startswith(skip.get(args.suite, ("tcp", "adtp-fec-aes", "api")))]
     paths = PATHS
-    names = [n for n in st if not n.startswith("dgram" if streams else ("tcp", "adtp-fec-aes"))]
     if args.stacks:
         names = [n for n in names if any(n == s or n.startswith(s + "@") for s in args.stacks.split(","))]
     if args.paths:
@@ -93,6 +103,73 @@ def suite(args, st):
                        "path": {**spec, "seed": seed}, "work": work}
 
 
+COMPILERS = {"rustc", "cargo", "clippy-driver", "cargo-clippy", "cc1", "cc1plus", "ld", "ld.lld", "rust-lld", "mold", "compile", "link"}
+TICK = os.sysconf("SC_CLK_TCK")
+
+
+def compiler_cpu():
+    """CPU seconds used so far by every compiler or linker alive now, by process."""
+    out = {}
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            name, _, rest = open(f"/proc/{pid}/stat").read().partition("(")[2].rpartition(")")
+        except OSError:
+            continue
+        if name in COMPILERS:
+            f = rest.split()
+            out[pid] = (int(f[11]) + int(f[12])) / TICK
+    return out
+
+
+class HostWatch(threading.Thread):
+    """Samples, once a second, how many cores compilers used and how many were busy at all."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.over, self.compilers, self.busy = threading.Event(), [], []
+
+    def run(self):
+        def stat():
+            v = list(map(int, open("/proc/stat").readline().split()[1:]))
+            return sum(v[:8]) - v[3] - v[4]
+        cpu, total, t = compiler_cpu(), stat(), time.monotonic()
+        while not self.over.wait(1):
+            cpu2, total2, t2 = compiler_cpu(), stat(), time.monotonic()
+            used = sum(c - cpu.get(p, 0) for p, c in cpu2.items() if c > cpu.get(p, 0))
+            self.compilers.append(round(used / (t2 - t), 2))
+            self.busy.append(round((total2 - total) / TICK / (t2 - t), 1))
+            cpu, total, t = cpu2, total2, t2
+
+    def result(self):
+        self.over.set()
+        self.join()
+        return {"compiler_cores": self.compilers, "busy_cores": self.busy}
+
+
+def quiet(secs):
+    """Whether compilers stay under half a core for that long."""
+    w = HostWatch()
+    w.start()
+    time.sleep(secs + 0.2)
+    return max(w.result()["compiler_cores"], default=0) < 0.5
+
+
+def own_cpu():
+    r = [resource.getrusage(w) for w in (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN)]
+    return sum(x.ru_utime + x.ru_stime for x in r)
+
+
+def disturbed(c):
+    """Whether other work ran beside a cell, by what was recorded and never by its result."""
+    if "host" in c:
+        cores = c["host"]["compiler_cores"]
+        return sum(x >= 0.5 for x in cores) > 0.1 * len(cores) or c["host"].get("foreign_cores", 0) > 4
+    # Cells from before the host was watched have only the load average at both ends. It decays
+    # over a minute, so its start value is mostly history; solve for what ran in between.
+    keep = math.exp(-(c["spec"]["work"].get("secs", 20) + 2) / 60)
+    return (c["load"][-1] - c["load"][0] * keep) / (1 - keep) > 5
+
+
 def cell(spec):
     p = subprocess.run([*UNSHARE, sys.executable, "-I", str(HERE / "lab.py")],
                        input=json.dumps(spec), capture_output=True, text=True)
@@ -106,15 +183,23 @@ def batch(jobs=None):
     """
     specs = json.load(sys.stdin)
     jobs = int(jobs or len(specs))
+    if not quiet(2):
+        return  # give the lock back; the parent tries again
     for i in range(0, len(specs), jobs):
+        watch, cpu, t = HostWatch(), own_cpu(), time.monotonic()
+        watch.start()
         with ThreadPoolExecutor(jobs) as pool:
-            for line in pool.map(cell, specs[i:i + jobs]):
-                print(line, flush=True)
+            lines = list(pool.map(cell, specs[i:i + jobs]))
+        own = (own_cpu() - cpu) / (time.monotonic() - t)
+        host = watch.result()
+        host["foreign_cores"] = round(sum(host["busy_cores"]) / max(1, len(host["busy_cores"])) - own, 1)
+        for line in lines:
+            print(json.dumps({**json.loads(line), "host": host}), flush=True)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--suite", choices=["download", "fetch", "udp200", "udp1000"], required=True)
+    ap.add_argument("--suite", choices=["download", "fetch", "udp200", "udp1000", "trace"], required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--pathbench", required=True, help="the built Go tool")
     ap.add_argument("--core", action="append", default=[], metavar="[NAME=]PATH", help="calibox-core binary, repeatable")
@@ -135,19 +220,24 @@ def main():
     if os.path.exists(args.out):
         for line in gzip.open(args.out, "rt"):
             r = json.loads(line)
-            if "error" not in r:
+            if "error" not in r and not disturbed(r):
                 done.add(r["spec"]["key"])
     todo = [s for s in suite(args, stacks(args)) if s["key"] not in done]
     print(f"{len(todo)} cells to run, {len(done)} in the file", flush=True)
     n = args.jobs * args.turn
     for i in range(0, len(todo), n):
-        r = subprocess.run([*args.lock.split(), sys.executable, str(Path(__file__).resolve()), "_batch", str(args.jobs)],
-                           input=json.dumps(todo[i:i + n]), stdout=subprocess.PIPE, text=True)
+        for _ in range(60):
+            while not quiet(3):  # holding no lock
+                pass
+            r = subprocess.run([*args.lock.split(), sys.executable, str(Path(__file__).resolve()), "_batch", str(args.jobs)],
+                               input=json.dumps(todo[i:i + n]), stdout=subprocess.PIPE, text=True)
+            if r.stdout:
+                break
         with gzip.open(args.out, "at") as f:
             f.write(r.stdout)
         for line in r.stdout.splitlines():
             c = json.loads(line)
-            print(c["spec"]["key"], c.get("error", "ok"), flush=True)
+            print(c["spec"]["key"], c.get("error") or ("disturbed" if disturbed(c) else "ok"), flush=True)
 
 
 if __name__ == "__main__":
