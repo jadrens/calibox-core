@@ -1568,3 +1568,28 @@ fn repair_share_covers_loss_only_when_the_plan_repairs() {
     opt.last_app_limited = false;
     assert_eq!(opt.repair_share(), opt.decision().y);
 }
+
+#[test]
+fn shallow_fifo_15ms_tail_drop_exits_startup_and_suppresses_fec() {
+    let mut opt = UtilityOptimizer::new(0, 1300, 16);
+    opt.observe_min_rtt(120_000.0);
+    // Two clean ramp windows on a 100 Mbit/s (12.5 MB/s) link.
+    for (rtt_ms, rate) in [(120.0, 2_000_000.0), (120.0, 8_000_000.0)] {
+        opt.on_observation(window(rtt_ms, rate, 0, 200));
+    }
+    // Hit 15 ms shallow FIFO tail-drop: rtt jumps to 135 ms and drops 28%.
+    opt.on_observation(window(135.0, 12_500_000.0, 56, 144));
+    assert_eq!(opt.phase, OptPhase::Steady, "15ms queue + tail-drop must exit ColdStart");
+    assert!(
+        opt.bw_est_bps <= 13_500_000.0,
+        "shallow FIFO tail-drop must not inflate bw_est_bps, got {}",
+        opt.bw_est_bps
+    );
+    // Subsequent steady window at the same shallow cliff locks W_max and keeps FEC suppressed.
+    opt.on_observation(window(135.0, 12_500_000.0, 30, 170));
+    assert!(
+        opt.y() <= 0.02,
+        "shallow FIFO tail-drop must keep FEC suppressed, got y={}",
+        opt.y()
+    );
+}

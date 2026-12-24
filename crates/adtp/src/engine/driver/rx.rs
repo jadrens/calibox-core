@@ -82,6 +82,15 @@ impl ConnDriver {
         self.ack_rx
             .on_physical_recv(full_pn, ack_eliciting, is_fec_repair, now);
         self.packets_recv += 1;
+        if ack_eliciting {
+            let was_quiet = self
+                .last_rx_ack_eliciting_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(80));
+            self.last_rx_ack_eliciting_at = Some(now);
+            if self.packets_recv <= 160 || was_quiet {
+                self.ack_echo_left = 2;
+            }
+        }
 
         if !fec_recovered.is_empty() {
             self.process_fec_recovered(fec_recovered, now);
@@ -90,12 +99,12 @@ impl ConnDriver {
         for frame in frames {
             self.handle_frame(frame, now);
         }
-        if let Some(fb) = self.take_fec_feedback_frame() {
-            self.ctrl_queue.push_back(fb);
-            if self.ack_rx.has_pending_ack()
-                && let Some(ack) = self.build_ack_frame(now)
-            {
-                self.ctrl_queue.push_back(ack);
+        if self.packets_recv >= 20
+            && let ModeController::Fec { optimizer, .. } = &mut self.ctrl
+        {
+            let rx_loss_hint = self.fec_recovered as f64 / self.packets_recv as f64;
+            if rx_loss_hint >= 0.015 {
+                optimizer.hint_asymmetric_rx_loss(rx_loss_hint);
             }
         }
     }
@@ -219,20 +228,26 @@ impl ConnDriver {
                     ..
                 } = &mut self.ctrl
                 {
-                    let hold = Duration::from_micros(
-                        (self.arq.rtt.srtt_us.saturating_mul(5) / 4).clamp(25_000, 600_000),
-                    );
-                    let repairs = fec_enc.on_feedback(
-                        first_sn,
-                        len,
-                        needed,
-                        optimizer.effective_loss(),
-                        hold,
-                        now,
-                    );
-                    if !repairs.is_empty() {
-                        self.pending_repairs.extend(repairs);
-                        self.tx_notify.notify_one();
+                    let allow_fb = fec_enc.active()
+                        || optimizer.datagrams_recently_active(now)
+                        || !self.mux.has_sendable_data()
+                        || self.arq.in_flight_count() <= 80;
+                    if allow_fb {
+                        let hold = Duration::from_micros(
+                            (self.arq.rtt.srtt_us.saturating_mul(5) / 4).clamp(25_000, 600_000),
+                        );
+                        let repairs = fec_enc.on_feedback(
+                            first_sn,
+                            len,
+                            needed,
+                            optimizer.effective_loss(),
+                            hold,
+                            now,
+                        );
+                        if !repairs.is_empty() {
+                            self.pending_repairs.extend(repairs);
+                            self.tx_notify.notify_one();
+                        }
                     }
                 }
             }
@@ -567,7 +582,12 @@ impl ConnDriver {
                     fec_enc.set_span(Duration::from_micros(
                         (srtt_us.saturating_mul(5) / 4).clamp(40_000, 250_000),
                     ));
-                    let covered = fec_enc.window_len().clamp(8, usize::from(*fec_max_window).max(8));
+                    let win_len = fec_enc.window_len();
+                    let covered = if win_len > 0 && win_len <= 40 {
+                        (win_len * 2 / 5).clamp(8, 24)
+                    } else {
+                        win_len.clamp(8, usize::from(*fec_max_window).max(8))
+                    };
                     optimizer.set_window_k(covered as u8);
 
                     let target_bps = match *fec_policy {

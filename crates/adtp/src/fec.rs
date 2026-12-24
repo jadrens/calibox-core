@@ -452,6 +452,7 @@ pub struct FecDecoder {
     seen_any: bool,
     feedback_dirty: bool,
     last_fb: Option<(u64, u8, u64)>,
+    last_fb_at: Option<Instant>,
     pub recovered_count: u64,
     pub unrecoverable_count: u64,
 }
@@ -467,6 +468,7 @@ impl FecDecoder {
             seen_any: false,
             feedback_dirty: false,
             last_fb: None,
+            last_fb_at: None,
             recovered_count: 0,
             unrecoverable_count: 0,
         }
@@ -561,6 +563,35 @@ impl FecDecoder {
         self.seen_any = true;
         self.feedback_dirty = true;
         recovered
+    }
+
+    /// Time-throttled wrapper around [`Self::take_feedback`]. Leaves `feedback_dirty` set
+    /// when throttled so the next scheduled ACK or timer flushes the pending deficit.
+    pub fn take_feedback_at(
+        &mut self,
+        now: Instant,
+        min_interval: Duration,
+    ) -> Option<(u64, u8, u8)> {
+        if !self.seen_any || !self.feedback_dirty {
+            return None;
+        }
+        if let Some(prev_at) = self.last_fb_at {
+            let elapsed = now.saturating_duration_since(prev_at);
+            if elapsed < min_interval {
+                let allow_early = elapsed >= Duration::from_millis(5)
+                    && self.last_fb.is_none_or(|(pf, _, ph)| {
+                        self.highest_sn >= ph.saturating_add(16) && self.cutoff_sn() > pf
+                    });
+                if !allow_early {
+                    return None;
+                }
+            }
+        }
+        let res = self.take_feedback();
+        if res.is_some() {
+            self.last_fb_at = Some(now);
+        }
+        res
     }
 
     /// Return `(first_sn, len, needed)` when missing packets inside the active window exceed

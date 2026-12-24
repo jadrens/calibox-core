@@ -113,6 +113,8 @@ pub(super) struct ConnDriver {
     pub(super) peer_ip_migrated: bool,
     pub(super) last_cache_save_rtt: u64,
     pub(super) last_saved_samples_rtts: u64,
+    pub(super) ack_echo_left: u8,
+    pub(super) last_rx_ack_eliciting_at: Option<Instant>,
     // Local telemetry counters flushed in batches inside `sync_stats()` to avoid
     // per-packet `RwLock::write()` contention on the TX/RX hot path.
     pub(super) packets_sent: u64,
@@ -293,6 +295,8 @@ impl ConnDriver {
             peer_ip_migrated: false,
             last_cache_save_rtt: 0,
             last_saved_samples_rtts: 0,
+            ack_echo_left: 0,
+            last_rx_ack_eliciting_at: None,
             packets_sent: 0,
             packets_recv: 0,
             fec_recovered: 0,
@@ -342,15 +346,16 @@ impl ConnDriver {
         )
     }
 
-    pub(super) fn take_fec_feedback_frame(&mut self) -> Option<Frame> {
-        if let ModeController::Fec { fec_dec, .. } = &mut self.ctrl
-            && let Some((first_sn, len, needed)) = fec_dec.take_feedback()
-        {
-            Some(Frame::FecFeedback {
-                first_sn,
-                len,
-                needed,
-            })
+    pub(super) fn take_fec_feedback_frame(&mut self, now: Instant) -> Option<Frame> {
+        if let ModeController::Fec { fec_dec, .. } = &mut self.ctrl {
+            let min_iv = Duration::from_micros((self.arq.rtt.srtt_us / 4).clamp(12_000, 40_000));
+            fec_dec
+                .take_feedback_at(now, min_iv)
+                .map(|(first_sn, len, needed)| Frame::FecFeedback {
+                    first_sn,
+                    len,
+                    needed,
+                })
         } else {
             None
         }
@@ -512,6 +517,13 @@ impl ConnDriver {
                             while let Ok((src2, pkt2)) = inbound_rx.try_recv() {
                                 self.on_raw_packet(src2, &pkt2).await;
                                 if self.closed { break; }
+                                if self.packets_recv <= 80
+                                    && self.ack_rx.ack_eliciting_since_ack() >= 2
+                                    && let Some(ack) = self.build_ack_frame(Instant::now())
+                                {
+                                    self.ctrl_queue.push_back(ack);
+                                    self.flush_ctrl_only().await;
+                                }
                             }
                             self.sync_stats_throttled(Instant::now());
                         }
@@ -626,10 +638,20 @@ impl ConnDriver {
         if self.ack_rx.has_pending_ack()
             && let Some(ack) = self.build_ack_frame(now)
         {
-            if let Some(fb) = self.take_fec_feedback_frame() {
+            if let Some(fb) = self.take_fec_feedback_frame(now) {
                 self.ctrl_queue.push_back(fb);
             }
             self.ctrl_queue.push_back(ack);
+        } else if self.ack_echo_left > 0
+            && let Some(last_rx) = self.last_rx_ack_eliciting_at
+            && now.saturating_duration_since(last_rx) >= Duration::from_millis(12)
+        {
+            self.ack_echo_left -= 1;
+            self.last_rx_ack_eliciting_at = Some(now);
+            let (d_avg, d_p95) = self.arq.rtt.measured_avg_p95_us();
+            if let Some(ack) = self.ack_rx.build_echo_ack(d_avg, d_p95, self.mode.is_fec(), now) {
+                self.ctrl_queue.push_back(ack);
+            }
         }
         // Keepalive PING
         if now.saturating_duration_since(self.last_send) >= self.keepalive {

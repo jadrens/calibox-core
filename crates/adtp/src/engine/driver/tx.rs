@@ -263,12 +263,18 @@ impl ConnDriver {
         // During the initial flight, delayed ACKs would bias the
         // sender's ACK-spacing sample. Still coalesce each receive batch.
         let early_ack = self.packets_recv <= 16 && self.ack_rx.has_pending_ack();
-        if (early_ack || self.ack_rx.should_send_ack_now())
-            && let Some(ack) = self.build_ack_frame(now)
-        {
+        let send_ack_now = early_ack || self.ack_rx.should_send_ack_now_at(now);
+        if send_ack_now && let Some(ack) = self.build_ack_frame(now) {
             self.ctrl_queue.push_front(ack);
-            if let Some(fb) = self.take_fec_feedback_frame() {
+            if let Some(fb) = self.take_fec_feedback_frame(now) {
                 self.ctrl_queue.push_front(fb);
+            }
+        } else if let Some(fb) = self.take_fec_feedback_frame(now) {
+            self.ctrl_queue.push_front(fb);
+            if self.ack_rx.has_pending_ack()
+                && let Some(ack) = self.build_ack_frame(now)
+            {
+                self.ctrl_queue.push_front(ack);
             }
         }
 

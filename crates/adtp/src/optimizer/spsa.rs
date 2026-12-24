@@ -203,11 +203,14 @@ impl UtilityOptimizer {
             && self.policer_cooldown == 0
             && self.w_max_ratio.is_none()
             && y_wire == 0.0;
-        let x_min = if (turbo_unqueued && p_eff > 0.0) || (arq_bulk_unqueued && self.p_base >= 0.03) {
-            // On an unqueued link with established random loss and 0% FEC (dial=100 or ARQ-only
-            // bulk), ARQ retransmissions consume ~p/(1-p) wire share; floor `x_min` at `1.03` so
+        let x_min = if turbo_unqueued && p_eff > 0.0 {
+            // On an unqueued link with established random loss and 0% FEC (dial=100),
+            // ARQ retransmissions consume ~p/(1-p) wire share; floor `x_min` at `1.03` so
             // steady-state wire pacing matches BBRv3 without dipping below bottleneck rate.
             1.03
+        } else if arq_bulk_unqueued && self.p_base >= 0.03 {
+            // At dial=0 cruise gently at 101% of bottleneck rate to avoid creeping the queue up.
+            1.01
         } else if (clean_cruise && self.dial >= 0) || turbo_unqueued {
             // All non-negative dials (`dial ∈ [0, 100]`) on clean 0%-loss links — and
             // `dial == 100` (BBR-turbo) on non-congestive unqueued links — must sustain

@@ -92,6 +92,37 @@ impl UtilityOptimizer {
         self.last_datagram_at = Some(now);
     }
 
+    #[inline]
+    pub fn datagrams_recently_active(&self, now: Instant) -> bool {
+        self.last_datagram_at
+            .is_some_and(|t| now.saturating_duration_since(t) < std::time::Duration::from_secs(1))
+    }
+
+    /// Pre-arm mild loss awareness on an asymmetric thin/interactive TX flow when the
+    /// connection's RX side is already observing confirmed FEC recoveries/losses.
+    pub fn hint_asymmetric_rx_loss(&mut self, rx_loss: f64) {
+        if !rx_loss.is_finite() || rx_loss < 0.01 {
+            return;
+        }
+        if (self.last_app_limited || self.app_limited_ema >= 0.5)
+            && self.rtt_count <= 4
+            && self.policer_cooldown == 0
+            && self.w_max_ratio.is_none()
+            && self.effective_loss() < 0.01
+        {
+            let seeded = rx_loss.clamp(0.01, 0.15);
+            self.p_fast = self.p_fast.max(seeded);
+            self.p_slow = self.p_slow.max(seeded * 0.8);
+            self.y = super::model::analytic_redundancy(
+                self.effective_loss(),
+                self.l_burst,
+                self.window_k,
+                self.dial,
+            );
+            self.refresh_plan();
+        }
+    }
+
     /// Mark whether the current RTT observation interval was purely application-limited.
     pub fn set_interval_app_limited(&mut self, app_limited: bool) {
         self.interval_app_limited = app_limited;

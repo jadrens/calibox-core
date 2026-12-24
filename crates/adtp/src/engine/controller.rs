@@ -89,7 +89,7 @@ impl ModeController {
             last_unrec_count: 0,
             tx_src_pkts: 0,
             tx_src_bytes: 0,
-            selective_fec_budget_bytes: 0,
+            selective_fec_budget_bytes: 3_000,
         }
     }
 
