@@ -1,7 +1,7 @@
 #!/bin/bash
 # Boot the phone's exact GKI Image in QEMU and exercise the modules.
 #   run.sh                 tcp_bbr.ko
-#   run.sh cbcc [MODE...]  tcp_cbcc.ko: functional network paths stress, in parallel
+#   run.sh cbcc [MODE...]  tcp_cbcc.ko: functional network paths release stress, in parallel
 #   IMAGE  uncompressed arm64 Image of the same build as the phone
 #   CC     arm64 compiler able to link static binaries, e.g. the NDK's
 #          aarch64-linux-android33-clang
@@ -13,6 +13,7 @@ trap 'rm -rf "$T"' EXIT
 initrd() { # source module name-in-initrd
 	mkdir -p "$T/root/dev"
 	"$CC" -static -O2 -Wall -I"$HERE/.." -I"$HERE/../../tcp-cc" -o "$T/root/init" "$HERE/$1"
+	"$CC" -static -O2 -Wall -o "$T/root/release" "$HERE/../release.c"
 	cp "$HERE/../build/$2" "$T/root/$3"
 	(cd "$T/root" && find . | cpio -o -H newc --quiet) > "$T/initrd"
 }
@@ -32,7 +33,7 @@ if [ "${1:-}" != cbcc ]; then
 	exit $rc
 fi
 shift
-[ $# -gt 0 ] || set -- functional network paths stress
+[ $# -gt 0 ] || set -- functional network paths release stress
 initrd cbcc_init.c tcp_cbcc.ko mod.ko
 pids=()
 for m; do boot "$T/$m" "$m" & pids[${#pids[@]}]=$!; done

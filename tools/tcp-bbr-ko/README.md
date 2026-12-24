@@ -23,6 +23,7 @@ cat /proc/calibox_cc                                     # 各档位参数和历
 echo "aggressive warm_cwnd_cap 1024" > /proc/calibox_cc   # 原始值，增益以 1/256 为单位
 echo reset > /proc/calibox_cc                            # 恢复默认参数
 echo forget > /proc/calibox_cc                           # 清空历史
+echo release > /proc/calibox_cc                          # 把已建立的连接交给系统默认算法，连接不断开
 ```
 
 calibox 需包含 `IPPROTO_IP` 回退（`feat/android-cbbr-options`）才能传递档位以外的设置。
@@ -56,7 +57,7 @@ REF_KO=<手机上任一 .ko> BTF=<手机的 /sys/kernel/btf/vmlinux> ./build.sh 
 ```sh
 export IMAGE=<Image> CC=<NDK 的 aarch64-linux-android33-clang>
 ./test/run.sh          # tcp_bbr.ko
-./test/run.sh cbcc     # tcp_cbcc.ko，functional、network、paths、stress 四台虚拟机并行，约 45 秒
+./test/run.sh cbcc     # tcp_cbcc.ko，functional、network、paths、release、stress 五台虚拟机并行，约 50 秒
 ```
 
 2026-12-23 全部通过，无 CFI 失败、Oops、KFENCE 或 WARNING。`cbcc` 的覆盖范围和结果：
@@ -64,6 +65,7 @@ export IMAGE=<Image> CC=<NDK 的 aarch64-linux-android33-clang>
 - functional：四个档位的 IPv4/IPv6 传输、参数覆盖、重启模型、清除设置、错误输入、非特权使用、在线调参。
 - network：netem 100 Mbit/s、20 ms。无丢包 11.2 MB/s；1% 丢包 `cb_bbr` 10.0、`cubic` 2.8 MB/s；`cb_brutal` 目标 5 MB/s 实际 4.82；热启动首窗 181 包；2% 随机 ECN 标记时 1.2 MB/s，关闭响应后 11.9 MB/s。随机标记不反映真实队列，只用来确认响应生效。
 - paths（2026-12-24 新增）：每 6.5 秒发送 1 秒数据时不以 ProbeRTT 开始；其他应用的 200 个目标填满历史表后，calibox 路径仍能热启动。2026-12-23 构建的模块两项都不通过。
+- release（2026-12-24 新增）：40 个无主的卡死连接、一个监听、一个未使用的套接字和一个正在传输的连接占用模块时，全部交给 `cubic` 并立即卸载，传输不中断，内容一致。
 - stress：24 个进程反复建连、切换算法、重置和断开，同时调参，共 6 轮加载和卸载。
 
 2026-12-24 起包含 `cc.bpf.c` 的两级最小 RTT 窗口，四组全部通过。1% 丢包下新旧模块各测 48 次，`cb_bbr` 平均 8.3 和 8.4 MB/s，单次在 4.7–10.3 MB/s 之间，没有差别。`network` 的 ECN 对比受随机标记影响，旧模块 3 次中有 1 次未通过，新模块 4 次都通过。
@@ -72,12 +74,23 @@ export IMAGE=<Image> CC=<NDK 的 aarch64-linux-android33-clang>
 
 2026-12-23 在 Redmi K60 Pro 上，两个模块均完成加载、16 MiB 回环传输和卸载，`tcp_cbcc.ko` 覆盖四个 BBR 档位，手机未重启，默认算法保持 `cubic`。测试程序为 `test/transfer.c`。未测长时间运行。2026-12-24 的构建于当日加载，四个 BBR 档位回环传输通过，未测真实网络。
 
+## 不重启卸载或更换
+
+只要有套接字使用模块，`rmmod` 就会失败。`unload.sh` 先把它们全部交给系统默认算法再卸载，连接不断开：
+
+- `release`（`release.c`）用 `pidfd_getfd` 处理各进程持有的套接字，包括监听和未连接的。
+- `/proc/calibox_cc` 的 `release` 处理模块记录的连接，包括已没有进程持有的。系统默认仍是 `cb_*` 时返回 `EBUSY`。
+
+不要用 `ss -K` 或 `SOCK_DESTROY` 腾空模块。5.15 的 `tcp_abort` 会清空正在关闭的连接的发送队列而不结束它，连接从此没有定时器，一直占用模块到重启。Android 切换网络时也会产生这种连接。
+
+2026-12-24 及更早的模块没有 `release` 命令，存在这种连接时仍需重启一次才能换下。
+
 ## 加载
 
 需要 root，不需要解锁 Bootloader。模块只进入内存，不写任何分区，重启即消失。
 
 ```sh
-adb push build/tcp_cbcc.ko load.sh unload.sh /data/local/tmp/
+adb push build/tcp_cbcc.ko build/release load.sh unload.sh /data/local/tmp/
 # 在手机的 root shell 中
 sh /data/local/tmp/load.sh
 sh /data/local/tmp/unload.sh

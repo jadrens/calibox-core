@@ -3,6 +3,7 @@
 #   setcc.sh             interactive menu
 #   setcc.sh ALGORITHM   set the default and exit, e.g. setcc.sh cubic
 #   setcc.sh status      show the current state and exit
+#   setcc.sh unload      move open connections to cubic, unload the module and exit
 # The default applies to new connections of every app until the next reboot.
 P=${CC_PROC:-/proc/sys/net/ipv4}
 MODULES=${CC_MODULES:-/proc/modules}
@@ -61,7 +62,7 @@ unload() {
 	case "$(current)" in
 	cb_*) set_default cubic || return 1 ;;
 	esac
-	sh "$DIR/rmmod.sh" || echo "still used by open connections, try again later" >&2
+	sh "$DIR/rmmod.sh"
 }
 
 menu() {
@@ -103,7 +104,8 @@ if [ "${1:-}" = status ]; then
 fi
 [ -w "$P/tcp_congestion_control" ] || { echo "root required" >&2; exit 1; }
 case "${1:-}" in
+unload) unload ;;
 '') menu ;;
--*) sed -n '2,6s/^# \{0,1\}//p' "$0" ;;
+-*) sed -n '2,7s/^# \{0,1\}//p' "$0" ;;
 *) set_default "$1" ;;
 esac
