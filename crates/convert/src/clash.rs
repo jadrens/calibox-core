@@ -551,6 +551,27 @@ fn convert_proxies(value: Option<&Value>, warnings: &Warnings) -> Vec<Value> {
     out
 }
 
+fn copy_tfo(name: &str, src: &Map<String, Value>, dst: &mut Map<String, Value>, warnings: &Warnings) {
+    if yaml_bool(src.get("tfo")) != Some(true) {
+        return;
+    }
+    let transport = dst
+        .entry("transport")
+        .or_insert_with(|| json!({ "type": "tcp" }));
+    let plugin = transport["type"] == "tcp-plug-sip003";
+    if transport.get("config").is_none() {
+        transport["config"] = json!({});
+    }
+    match transport["config"].as_object_mut() {
+        Some(config) if !plugin => {
+            config.insert("enable-tfo".to_owned(), json!(true));
+        }
+        _ => warnings.push(format!(
+            "proxy {name:?}: ignored tfo; the plugin makes the connection"
+        )),
+    }
+}
+
 fn copy_common_dialer(src: &Map<String, Value>, dst: &mut Map<String, Value>) {
     if let Some(dialer) = src
         .get("dialer-proxy")
@@ -634,9 +655,6 @@ fn convert_vless_proxy(
     dst.insert("uuid".to_owned(), json!(uuid));
     if let Some(udp) = yaml_bool(src.get("udp")) {
         dst.insert("enable-udp".to_owned(), json!(udp));
-    }
-    if let Some(tfo) = yaml_bool(src.get("tfo")) {
-        dst.insert("enable-tfo".to_owned(), json!(tfo));
     }
     if let Some(enc) = src
         .get("encryption")
@@ -864,6 +882,7 @@ fn convert_vless_proxy(
         }
     }
 
+    copy_tfo(name, src, &mut dst, warnings);
     copy_common_dialer(src, &mut dst);
     Some(dst)
 }
@@ -1186,9 +1205,6 @@ fn convert_ss_proxy(
     if let Some(udp) = yaml_bool(src.get("udp")) {
         dst.insert("enable-udp".to_owned(), json!(udp));
     }
-    if let Some(tfo) = yaml_bool(src.get("tfo")) {
-        dst.insert("enable-tfo".to_owned(), json!(tfo));
-    }
     if let Some(plugin) = src
         .get("plugin")
         .and_then(Value::as_str)
@@ -1221,6 +1237,7 @@ fn convert_ss_proxy(
     if let Some(ver) = src.get("udp-over-tcp-version").and_then(Value::as_u64) {
         dst.insert("udp-over-tcp-version".to_owned(), json!(ver));
     }
+    copy_tfo(name, src, &mut dst, warnings);
     copy_common_dialer(src, &mut dst);
     Some(dst)
 }

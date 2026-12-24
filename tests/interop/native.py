@@ -525,12 +525,12 @@ def vision():
         identity = str(uuid.uuid4())
         short_id = secrets.token_hex(6)
         inbound = {
-            'type': 'vless', 'name': 'relay', 'listen': f'{LOCAL}:{relay}', 'enable-tfo': True,
+            'type': 'vless', 'name': 'relay', 'listen': f'{LOCAL}:{relay}',
             'users': [{'uuid': str(uuid.uuid4())}, {'uuid': identity, 'transconf-override': {'vision-seed': {'scheme': ['0=128-256', 'stop=2']}}}],
             'transport': {
                 'type': 'dirtls-reality-vision',
                 'config': {
-                    'server-name': 'cover.test', 'splice-secret': splice_sec,
+                    'enable-tfo': True, 'server-name': 'cover.test', 'splice-secret': splice_sec,
                     'target': f'{LOCAL}:{cover.getsockname()[1]}',
                     'private-key': encode(sk.private_bytes_raw()), 'short-ids': [short_id],
                     'vision-seed': {'packets': 2, 'regular-max': 48},
@@ -538,11 +538,11 @@ def vision():
             },
         }
         outbound = {
-            'type': 'vless', 'name': 'relay-out', 'server': LOCAL, 'port': relay, 'enable-tfo': True, 'uuid': identity,
+            'type': 'vless', 'name': 'relay-out', 'server': LOCAL, 'port': relay, 'uuid': identity,
             'transport': {
                 'type': 'dirtls-reality-vision',
                 'config': {
-                    'server-name': 'cover.test', 'splice-secret': splice_sec,
+                    'enable-tfo': True, 'server-name': 'cover.test', 'splice-secret': splice_sec,
                     'public-key': encode(sk.public_key().public_bytes_raw()), 'short-id': short_id,
                     'vision-seed': {'packets': 2, 'regular-max': 48},
                 },

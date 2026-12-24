@@ -173,9 +173,10 @@ inbounds:                                       # 入站监听器列表（至少
     password: 'passwd'                          # 预共享口令（none/plain 可留空；与 user 引用二选一）
     # user: alice                               # [变体] 引用全局 users 中的用户口令（须删除上方 password）
     enable-udp: true                            # 是否同时启用原生 UDP 监听与 UoT（UDP-over-TCP）支持（默认 true）
-    enable-tfo: false                           # 是否启用 TCP Fast Open（默认 false）
     # transport:                                # [可选] 统一传输层与插件封装（省略时默认 type: tcp）
     #   type: tcp                               # [变体 1] 原生 TCP（默认；enable-udp: true 时同时监听同端口原生 UDP）
+    #   config:
+    #     enable-tfo: false                     # 是否启用 TCP Fast Open（默认 false）
     # transport:                                # [变体 2] 内置 simple-obfs HTTP/TLS 流量混淆传输
     #   type: tcp-plug-obfs                     # 传输类型：tcp-plug-obfs
     #   config:                                 # simple-obfs 服务端参数（支持键值对象或 SIP003 分号字符串）
@@ -281,7 +282,6 @@ inbounds:                                       # 入站监听器列表（至少
   #   cipher: 2022-blake3-aes-128-gcm           # 算法：标准 2022-blake3-aes-128-gcm(16B) | 2022-blake3-aes-256-gcm(32B) | 2022-blake3-chacha20-poly1305(32B)；Calibox 专有(16B/32B 均可) 2022-blake3-none | 2022-blake3-chacha8-lite | 2022-blake3-chacha8-poly1305 | 2022-blake3-chacha12-poly1305
   #   password: '<Base64 密钥>'                  # 单个 Base64 编码主密钥（也可改用 user: alice 引用全局用户）
   #   enable-udp: true                          # 是否启用原生 UDP 与 UoT（默认 true）
-  #   enable-tfo: false                         # 是否启用 TCP Fast Open（默认 false）
   #   # transport:                              # [可选] 统一传输层（tcp | tcp-plug-obfs | ws-plug-v2ray | tcp-plug-sip003 | adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun，字段同 local-ss）
 
   # - name: local-hy2                           # [可选] Hysteria 2（QUIC/HTTP3）入站
@@ -370,7 +370,6 @@ inbounds:                                       # 入站监听器列表（至少
   #   type: vless                               # 入站协议类型：vless
   #   listen: '127.0.0.1:17894'                 # 监听地址与端口（adtp-udp 为 UDP，adtp-ftcp-mimic / adtp-ftcp-tun 为 Fake-TCP，其余为 TCP） [端口 < 1024 需 root / CAP_NET_BIND_SERVICE]
   #   # interface-name: eth0                    # [可选] 绑定监听套接字到指定网卡 [需 root / CAP_NET_RAW]
-  #   enable-tfo: false                         # 是否启用 TCP Fast Open（默认 false）
   #   decryption: none                          # VLESS 内层解密：none（默认）或 mlkem768x25519plus.native.600s.<服务端私钥...> 后量子加密
   #   enable-udp: true                          # 是否允许 XUDP / VLESS Mux 转发 UDP（默认 true）
   #   users:                                    # 授权用户列表（至少一项）
@@ -383,6 +382,7 @@ inbounds:                                       # 入站监听器列表（至少
   #   transport:                                # 传输层配置（省略时默认裸 tcp）
   #     type: dirtls-reality-vision             # 传输类型：dirtls-reality-vision（含零拷贝 splice-secret；若用标准 Xray REALITY 则改为 reality-vision 并删去 splice-secret）
   #     config:                                 # REALITY + Vision 服务端参数
+  #       enable-tfo: false                     # 是否启用 TCP Fast Open（默认 false）
   #       flow: xtls-rprx-vision                # 流控模式：xtls-rprx-vision（可选，省略或填该值）
   #       server-name: cover.example.org        # 允许的单个借用 SNI 域名（与 server-names 二选一）
   #       # server-names: [cover.example.org, alt.example.org] # [变体] 允许的多个借用 SNI 域名列表（须删除 server-name）
@@ -606,7 +606,6 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   cipher: chacha20-ietf-poly1305            # 算法：标准 aes-128-gcm | aes-256-gcm | chacha20-ietf-poly1305；Calibox 专有 none | plain | chacha8-lite | chacha8-ietf-poly1305 | chacha12-ietf-poly1305
   #   password: '<口令>'                        # 共享口令（none/plain 可留空；或改用 user: alice）
   #   enable-udp: true                          # 是否启用 UDP 转发（默认 true）
-  #   enable-tfo: false                         # 是否启用 TCP Fast Open（默认 false）
   #   udp-over-tcp: false                       # 是否走 UoT 封装 UDP：false（默认）| true | 1 | 2 | { enabled: true, version: 2 }（启用 adtp-* 传输时自动走 UoT v2）
   #   # udp-over-tcp-version: 2                 # [可选] 配合 udp-over-tcp: true 指定协议版本：1 | 2（默认 2）
   #   # transport:                              # [可选] 统一客户端传输层（省略时默认 type: tcp）
@@ -701,7 +700,6 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   cipher: 2022-blake3-aes-256-gcm           # 算法：标准 2022-blake3-aes-128-gcm | 2022-blake3-aes-256-gcm | 2022-blake3-chacha20-poly1305；Calibox 专有 2022-blake3-none | 2022-blake3-chacha8-lite | 2022-blake3-chacha8-poly1305 | 2022-blake3-chacha12-poly1305
   #   password: '<Base64 密钥>'                  # 单个 Base64 主密钥（或改用 user: alice）
   #   enable-udp: true                          # 是否启用 UDP 转发（默认 true）
-  #   enable-tfo: false                         # 是否启用 TCP Fast Open（默认 false）
   #   # udp-over-tcp / transport:               # [可选] UoT 与统一传输层（tcp | tcp-plug-obfs | ws-plug-v2ray | tcp-plug-sip003 | adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun，字段同 upstream-ss）
 
   # - name: upstream-hy2                        # [可选] Hysteria 2 出站
@@ -775,7 +773,6 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   server: vless.example.org                 # 上游服务器域名或 IP
   #   port: 443                                 # 上游服务器端口
   #   uuid: '<用户 UUID>'                       # VLESS 用户 UUID（或改用 user: alice 引用全局用户）
-  #   enable-tfo: false                         # 是否启用 TCP Fast Open（默认 false）
   #   encryption: none                          # VLESS 内层加密：none（默认）或 mlkem768x25519plus.native.0rtt.<服务端公钥...> 后量子加密
   #   xudp-reuse-mode: source                   # XUDP 隧道复用策略：source（默认，按源复用）| multi-session（多会话 Mux 池化）
   #   # xudp-max-sessions: 16                   # [可选] multi-session 模式单连接最大并发 UDP 会话数（1..=65535，默认 16）
@@ -783,6 +780,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   transport:                                # 传输层配置（省略时默认裸 tcp）
   #     type: dirtls-reality-vision             # 传输类型：dirtls-reality-vision（标准 Xray 服务端请改用 reality-vision 并删去 splice-secret）
   #     config:                                 # REALITY + Vision 客户端参数
+  #       enable-tfo: false                     # 是否启用 TCP Fast Open（默认 false）
   #       flow: xtls-rprx-vision-udp443         # 流控模式：xtls-rprx-vision-udp443（默认，放行 UDP/443）| xtls-rprx-vision（拦截 UDP/443）
   #       server-name: cover.example.org        # 伪装借用的目标 SNI 域名
   #       public-key: '<X25519 服务端公钥>'     # REALITY 服务端 X25519 公钥（Base64URL）
