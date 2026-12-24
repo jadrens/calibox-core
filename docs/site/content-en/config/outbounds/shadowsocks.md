@@ -18,13 +18,14 @@ outbounds:
     password: '<password>'                      # A Base64 key for ss2022
     # user: alice                               # Instead of password, refers to the top-level users
     # enable-udp: true                          # Default: true
-    # enable-tfo: false                         # TCP Fast Open. Default: false
     # udp-over-tcp: false                       # false | true | 1 | 2 | { enabled, version }. Default: false, true with ADTP
     # udp-over-tcp-version: 2                   # 1 | 2, with udp-over-tcp. Default: 2
     <!-- quote: yaml-dial -->
 
     # transport:                                # Default: type tcp
-    #   type: tcp                               # Plain TCP, no config
+    #   type: tcp                               # Plain TCP
+    #   config:
+    #     # enable-tfo: false                   # TCP Fast Open, Linux and Android. Default: false
 
     # transport:                                # simple-obfs. Only one transport is possible
     #   type: tcp-plug-obfs
@@ -32,6 +33,7 @@ outbounds:
     #     mode: http                            # http | tls. Default: http
     #     host: cover.example.org               # Domain to show. Default: server
     #     uri: /                                # Path for http. Default: /
+    #     # enable-tfo: false                   # TCP Fast Open, Linux and Android. Default: false
 
     # transport:                                # v2ray-plugin
     #   type: ws-plug-v2ray
@@ -43,6 +45,7 @@ outbounds:
     #     tls: false                            # Default: false
     #     skip-cert-verify: false               # Accept any certificate. Default: false
     #     # headers: { X-Custom: value }        # Extra HTTP headers. Default: none
+    #     # enable-tfo: false                   # TCP Fast Open, Linux and Android. Default: false
 
     # transport:                                # External SIP003 plugin
     #   type: tcp-plug-sip003
@@ -127,10 +130,6 @@ A reference to an entry in the top-level [`users`](/docs/config/users/), whose `
 
 Whether to enable UDP. Default value is `true`.
 
-**`enable-tfo`**: `boolean`
-
-Whether to enable TCP Fast Open. Default value is `false`.
-
 **`udp-over-tcp`**: `boolean` | `integer` | `object`
 
 Whether to carry UDP over TCP (UoT). Default value is `false`. Accepts `true`, `1`, `2` or `{ enabled: true, version: 2 }`. `adtp-*` transports always use UoT v2 and do not accept `false` unless `enable-udp` is `false`.
@@ -156,11 +155,17 @@ Pick a `type`, then fill in `config` from its section below. Both ends must use 
 
 | `type` | Use |
 | --- | --- |
-| `tcp` | Plain TCP, with no `config`. The default |
+| `tcp` | Plain TCP. The default |
 | [`tcp-plug-obfs`](#type-tcp-plug-obfs) | Built-in simple-obfs. Looks like HTTP or TLS |
 | [`ws-plug-v2ray`](#type-ws-plug-v2ray) | Built-in v2ray-plugin. Uses WebSocket |
 | [`tcp-plug-sip003`](#type-tcp-plug-sip003) | An external SIP003 plugin |
 | [`adtp-*`](#type-adtp) | ADTP, for lossy links or links that throttle UDP |
+
+This field goes into the `config` of every type except `adtp-*` and `tcp-plug-sip003`:
+
+**`enable-tfo`**: `boolean`
+
+Whether to enable TCP Fast Open. Only supported on Linux and Android. Default value is `false`.
 
 ### `type: tcp-plug-obfs`
 

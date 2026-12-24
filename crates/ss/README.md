@@ -48,7 +48,7 @@ SS2022 使用单一预共享密钥，两端系统时钟需同步。下面的占�
 
 ### 其他可选扩展字段
 
-- `enable-tfo`（布尔值，默认 `false`）：开启 TCP Fast Open。Linux/Android 上入站设置 `TCP_FASTOPEN`（队列 128），出站设置 `TCP_FASTOPEN_CONNECT`；不支持的内核或平台自动回退为普通 TCP。
+- `transport.config.enable-tfo`（布尔值，默认 `false`）：开启 TCP Fast Open，`adtp-*` 和 `tcp-plug-sip003` 不支持。Linux/Android 上入站设置 `TCP_FASTOPEN`（队列 128），出站设置 `TCP_FASTOPEN_CONNECT`；不支持的内核或平台自动回退为普通 TCP。
 
 出站 `Proxy` 另支持 UDP-over-TCP（SagerNet UoT v1/v2）：
 
@@ -63,7 +63,7 @@ SS2022 使用单一预共享密钥，两端系统时钟需同步。下面的占�
   "cipher": "chacha20-ietf-poly1305",
   "password": "<口令>",
   "enable-udp": true,
-  "enable-tfo": true
+  "transport": {"type": "tcp", "config": {"enable-tfo": true}}
 }
 ```
 
@@ -76,7 +76,7 @@ SS2022 使用单一预共享密钥，两端系统时钟需同步。下面的占�
   "cipher": "2022-blake3-aes-256-gcm",
   "password": "<32 字节密钥的 Base64>",
   "enable-udp": true,
-  "enable-tfo": true,
+  "transport": {"type": "tcp", "config": {"enable-tfo": true}},
   "udp-over-tcp": true,
   "udp-over-tcp-version": 2
 }

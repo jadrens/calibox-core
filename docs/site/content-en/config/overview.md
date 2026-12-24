@@ -275,9 +275,10 @@ inbounds:                                       # Inbound listener list (at leas
     password: 'passwd'                          # Pre-shared password (may be empty for none/plain; mutually exclusive with user reference)
     # user: alice                               # [variant] Reference a global users password (remove password above)
     enable-udp: true                            # Enable native UDP listener and UoT (UDP-over-TCP) support (default true)
-    enable-tfo: false                           # Enable TCP Fast Open (default false)
     # transport:                                # [optional] Unified transport layer and plugin wrapping (default type: tcp when omitted)
     #   type: tcp                               # [variant 1] Native TCP (default; with enable-udp: true also listens on native UDP on the same port)
+    #   config:
+    #     enable-tfo: false                     # Enable TCP Fast Open (default false)
     # transport:                                # [variant 2] Built-in simple-obfs HTTP/TLS traffic obfuscation transport
     #   type: tcp-plug-obfs                     # Transport type: tcp-plug-obfs
     #   config:                                 # simple-obfs server parameters (key-value object or SIP003 semicolon string)
@@ -383,7 +384,6 @@ inbounds:                                       # Inbound listener list (at leas
   #   cipher: 2022-blake3-aes-128-gcm           # Cipher: standard 2022-blake3-aes-128-gcm(16B) | 2022-blake3-aes-256-gcm(32B) | 2022-blake3-chacha20-poly1305(32B); Calibox proprietary (16B/32B both allowed) 2022-blake3-none | 2022-blake3-chacha8-lite | 2022-blake3-chacha8-poly1305 | 2022-blake3-chacha12-poly1305
   #   password: '<Base64 key>'                  # Single Base64-encoded master key (or use user: alice to reference a global user)
   #   enable-udp: true                          # Enable native UDP and UoT (default true)
-  #   enable-tfo: false                         # Enable TCP Fast Open (default false)
   #   # transport:                              # [optional] Unified transport layer (tcp | tcp-plug-obfs | ws-plug-v2ray | tcp-plug-sip003 | adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun; fields as in local-ss)
 
   # - name: local-hy2                           # [optional] Hysteria 2 (QUIC/HTTP3) inbound
@@ -472,7 +472,6 @@ inbounds:                                       # Inbound listener list (at leas
   #   type: vless                               # Inbound type: vless
   #   listen: '127.0.0.1:17894'                 # Listen address and port (UDP for adtp-udp, Fake-TCP for adtp-ftcp-mimic / adtp-ftcp-tun, TCP otherwise) [port < 1024 needs root / CAP_NET_BIND_SERVICE]
   #   # interface-name: eth0                    # [optional] Bind the listen socket to a NIC [requires root / CAP_NET_RAW]
-  #   enable-tfo: false                         # Enable TCP Fast Open (default false)
   #   decryption: none                          # VLESS inner decryption: none (default) or post-quantum mlkem768x25519plus.native.600s.<server private key...>
   #   enable-udp: true                          # Allow UDP forwarding via XUDP / VLESS Mux (default true)
   #   users:                                    # Authorized user list (at least one)
@@ -485,6 +484,7 @@ inbounds:                                       # Inbound listener list (at leas
   #   transport:                                # Transport layer config (plain tcp when omitted)
   #     type: dirtls-reality-vision             # Transport type: dirtls-reality-vision (with zero-copy splice-secret; for standard Xray REALITY use reality-vision and remove splice-secret)
   #     config:                                 # REALITY + Vision server parameters
+  #       enable-tfo: false                     # Enable TCP Fast Open (default false)
   #       flow: xtls-rprx-vision                # Flow control mode: xtls-rprx-vision (optional, omit or set to this value)
   #       server-name: cover.example.org        # Single allowed borrowed SNI domain (mutually exclusive with server-names)
   #       # server-names: [cover.example.org, alt.example.org] # [variant] List of allowed borrowed SNI domains (remove server-name)
@@ -708,7 +708,6 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   cipher: chacha20-ietf-poly1305            # Cipher: standard aes-128-gcm | aes-256-gcm | chacha20-ietf-poly1305; Calibox-specific none | plain | chacha8-lite | chacha8-ietf-poly1305 | chacha12-ietf-poly1305
   #   password: '<pass>'                        # Shared password (may be empty for none/plain; or use user: alice)
   #   enable-udp: true                          # Enable UDP forwarding (default true)
-  #   enable-tfo: false                         # Enable TCP Fast Open (default false)
   #   udp-over-tcp: false                       # Wrap UDP in UoT: false (default) | true | 1 | 2 | { enabled: true, version: 2 } (adtp-* transports automatically use UoT v2)
   #   # udp-over-tcp-version: 2                 # [optional] Protocol version with udp-over-tcp: true: 1 | 2 (default 2)
   #   # transport:                              # [optional] Unified client transport (defaults to type: tcp)
@@ -803,7 +802,6 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   cipher: 2022-blake3-aes-256-gcm           # Cipher: standard 2022-blake3-aes-128-gcm | 2022-blake3-aes-256-gcm | 2022-blake3-chacha20-poly1305; Calibox-specific 2022-blake3-none | 2022-blake3-chacha8-lite | 2022-blake3-chacha8-poly1305 | 2022-blake3-chacha12-poly1305
   #   password: '<Base64 key>'                  # Single Base64 master key (or use user: alice)
   #   enable-udp: true                          # Enable UDP forwarding (default true)
-  #   enable-tfo: false                         # Enable TCP Fast Open (default false)
   #   # udp-over-tcp / transport:               # [optional] UoT and unified transport (tcp | tcp-plug-obfs | ws-plug-v2ray | tcp-plug-sip003 | adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun; fields as in upstream-ss)
 
   # - name: upstream-hy2                        # [optional] Hysteria 2 outbound
@@ -877,7 +875,6 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   server: vless.example.org                 # Upstream server domain or IP
   #   port: 443                                 # Upstream server port
   #   uuid: '<user UUID>'                       # VLESS user UUID (or use user: alice to reference a global user)
-  #   enable-tfo: false                         # Enable TCP Fast Open (default false)
   #   encryption: none                          # VLESS inner encryption: none (default) or mlkem768x25519plus.native.0rtt.<server public key...> post-quantum encryption
   #   xudp-reuse-mode: source                   # XUDP tunnel reuse policy: source (default, reuse per source) | multi-session (pooled multi-session Mux)
   #   # xudp-max-sessions: 16                   # [optional] Max concurrent UDP sessions per connection in multi-session mode (1..=65535, default 16)
@@ -885,6 +882,7 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   transport:                                # Transport configuration (defaults to bare tcp if omitted)
   #     type: dirtls-reality-vision             # Transport type: dirtls-reality-vision (for a standard Xray server use reality-vision instead and remove splice-secret)
   #     config:                                 # REALITY + Vision client parameters
+  #       enable-tfo: false                     # Enable TCP Fast Open (default false)
   #       flow: xtls-rprx-vision-udp443         # Flow control: xtls-rprx-vision-udp443 (default, allows UDP/443) | xtls-rprx-vision (blocks UDP/443)
   #       server-name: cover.example.org        # Camouflage target SNI domain to borrow
   #       public-key: '<X25519 server public key>' # REALITY server X25519 public key (Base64URL)

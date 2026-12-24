@@ -41,7 +41,7 @@ sidebar_position: 4
 ![Shadowsocks 统一 transport 与 UoT](/diagrams/ss-transport-uot.svg)
 
 1. 建立传输层．按 `transport.type` 建立原生 TCP、内置 `simple-obfs`（HTTP/TLS）、内置 `v2ray-plugin`（WS/WSS）、外部 `SIP003` 子进程或 `adtp-*` 多路复用流．
-2. 转发 TCP．支持服务端先发数据与半关闭．启用 `enable-tfo` 时，在 Linux/Android 上设置 `TCP_FASTOPEN` / `TCP_FASTOPEN_CONNECT`．
+2. 转发 TCP．支持服务端先发数据与半关闭．启用 `transport.config.enable-tfo` 时，在 Linux/Android 上设置 `TCP_FASTOPEN` / `TCP_FASTOPEN_CONNECT`．
 3. 转发 UDP，按配置使用原生 UDP 或 UoT v1/v2：
    - `transport.type: tcp` 且未启用 UoT 时，使用原生 UDP 套接字．
    - UoT 在 TCP 或插件通道内复用 UDP．v1 的魔术地址为 `sp.udp-over-tcp.arpa:0`．v2 的魔术地址为 `sp.v2.udp-over-tcp.arpa:0`，含 `is_connect` 标志与带长度前缀的数据报．

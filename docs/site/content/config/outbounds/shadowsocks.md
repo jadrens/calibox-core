@@ -18,13 +18,14 @@ outbounds:
     password: '<password>'                      # ss2022 填写 Base64 密钥
     # user: alice                               # 代替 password，引用顶层 users
     # enable-udp: true                          # 默认：true
-    # enable-tfo: false                         # TCP Fast Open．默认：false
     # udp-over-tcp: false                       # false | true | 1 | 2 | { enabled, version }．默认：false，ADTP 为 true
     # udp-over-tcp-version: 2                   # 1 | 2，与 udp-over-tcp 同用．默认：2
     <!-- quote: yaml-dial -->
 
     # transport:                                # 默认：type 为 tcp
-    #   type: tcp                               # 原生 TCP，没有 config
+    #   type: tcp                               # 原生 TCP
+    #   config:
+    #     # enable-tfo: false                   # TCP Fast Open，仅 Linux 和 Android．默认：false
 
     # transport:                                # simple-obfs．transport 只能选择一种
     #   type: tcp-plug-obfs
@@ -32,6 +33,7 @@ outbounds:
     #     mode: http                            # http | tls．默认：http
     #     host: cover.example.org               # 伪装的域名．默认：server
     #     uri: /                                # 用于 http 的路径．默认：/
+    #     # enable-tfo: false                   # TCP Fast Open，仅 Linux 和 Android．默认：false
 
     # transport:                                # v2ray-plugin
     #   type: ws-plug-v2ray
@@ -43,6 +45,7 @@ outbounds:
     #     tls: false                            # 默认：false
     #     skip-cert-verify: false               # 接受任何证书．默认：false
     #     # headers: { X-Custom: value }        # 附加的 HTTP 头．默认：无
+    #     # enable-tfo: false                   # TCP Fast Open，仅 Linux 和 Android．默认：false
 
     # transport:                                # 外部 SIP003 插件
     #   type: tcp-plug-sip003
@@ -129,10 +132,6 @@ openssl rand -base64 16
 
 是否支持转发 UDP．默认为 `true`．
 
-**`enable-tfo`**: `boolean`
-
-是否启用 TCP Fast Open．默认为 `false`．
-
 **`udp-over-tcp`**: `boolean` | `integer` | `object`
 
 是否通过 TCP 传输 UDP（UoT）．默认为 `false`．可以填写 `true`、版本号 `1` 或 `2`，也可以填写对象 `{ enabled: true, version: 2 }`．使用 `adtp-*` 传输时自动采用 UoT v2，此时不能设为 `false`，除非 `enable-udp` 为 `false`．
@@ -158,11 +157,17 @@ transport:
 
 | `type` | 用途 |
 | --- | --- |
-| `tcp` | 原生 TCP，没有 `config`．默认值 |
+| `tcp` | 原生 TCP．默认值 |
 | [`tcp-plug-obfs`](#type-tcp-plug-obfs) | 内置的 simple-obfs，伪装成 HTTP 或 TLS |
 | [`ws-plug-v2ray`](#type-ws-plug-v2ray) | 内置的 v2ray-plugin，使用 WebSocket |
 | [`tcp-plug-sip003`](#type-tcp-plug-sip003) | 外部 SIP003 插件 |
 | [`adtp-*`](#type-adtp) | ADTP，用于高丢包或 UDP 限速的线路 |
+
+以下字段可用于除 `adtp-*` 和 `tcp-plug-sip003` 以外所有类型的 `config`：
+
+**`enable-tfo`**: `boolean`
+
+是否启用 TCP Fast Open．仅支持 Linux 和 Android．默认为 `false`．
 
 ### `type: tcp-plug-obfs`
 

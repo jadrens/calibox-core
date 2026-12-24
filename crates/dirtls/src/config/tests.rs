@@ -107,9 +107,9 @@ fn sample_full(
                 vision_seed: None,
                 tcp_congestion: None,
             }),
-        },
+        }
+        .into(),
         udp: true,
-        tfo: false,
         encryption: None,
         xudp_reuse_mode: XudpReuseMode::Source,
         xudp_max_sessions: None,
@@ -137,10 +137,10 @@ fn sample_full(
                 vision_seed: None,
                 tcp_congestion: None,
             }),
-        },
+        }
+        .into(),
         decryption: None,
         udp: true,
-        tfo: false,
     })?;
     Ok((outbound, server, public))
 }
@@ -168,9 +168,9 @@ pub(crate) fn sample_with_encryption(
                 short_id: Some("01".into()),
                 ..Default::default()
             }),
-        },
+        }
+        .into(),
         udp: true,
-        tfo: false,
         encryption,
         xudp_reuse_mode: XudpReuseMode::default(),
         xudp_max_sessions: None,
@@ -189,10 +189,10 @@ pub(crate) fn sample_with_encryption(
                 short_id: Some("01".into()),
                 ..Default::default()
             }),
-        },
+        }
+        .into(),
         decryption,
         udp: true,
-        tfo: false,
     })?;
     Ok((outbound, server))
 }
@@ -231,9 +231,9 @@ pub(crate) fn sample_with_xudp_encryption(
                 short_id: Some("01".into()),
                 ..Default::default()
             }),
-        },
+        }
+        .into(),
         udp: true,
-        tfo: false,
         encryption,
         xudp_reuse_mode: mode,
         xudp_max_sessions: max_sessions,
@@ -252,10 +252,10 @@ pub(crate) fn sample_with_xudp_encryption(
                 short_id: Some("01".into()),
                 ..Default::default()
             }),
-        },
+        }
+        .into(),
         decryption,
         udp: true,
-        tfo: false,
     })?;
     Ok((outbound, server))
 }
@@ -275,7 +275,7 @@ fn test_keys() -> (String, String, String, String) {
 
 impl Inbound {
     fn reality_cfg(&mut self) -> &mut InboundRealityConfig {
-        match &mut self.transport {
+        match &mut self.transport.kind {
             InboundTransport::DirtlsRealityVision { config } => config,
             _ => unreachable!(),
         }
@@ -284,7 +284,7 @@ impl Inbound {
 
 impl Proxy {
     fn reality_cfg(&mut self) -> &mut OutboundRealityConfig {
-        match &mut self.transport {
+        match &mut self.transport.kind {
             OutboundTransport::DirtlsRealityVision { config } => config,
             _ => unreachable!(),
         }
@@ -293,7 +293,6 @@ impl Proxy {
 
 fn base_inbound(priv_b64: &str) -> Inbound {
     Inbound {
-        tfo: false,
         users: vec![User {
             uuid: uuid::Uuid::from_bytes([1; 16]).to_string(),
             transconf_override: None,
@@ -307,7 +306,8 @@ fn base_inbound(priv_b64: &str) -> Inbound {
                 short_id: Some("01".into()),
                 ..Default::default()
             }),
-        },
+        }
+        .into(),
         decryption: None,
         udp: true,
     }
@@ -317,7 +317,6 @@ fn base_proxy(pub_b64: &str) -> Proxy {
     Proxy {
         server: "127.0.0.1".into(),
         port: 443,
-        tfo: false,
         uuid: uuid::Uuid::from_bytes([1; 16]).to_string(),
         transport: OutboundTransport::DirtlsRealityVision {
             config: Box::new(OutboundRealityConfig {
@@ -327,7 +326,8 @@ fn base_proxy(pub_b64: &str) -> Proxy {
                 short_id: Some("01".into()),
                 ..Default::default()
             }),
-        },
+        }
+        .into(),
         udp: true,
         encryption: None,
         xudp_reuse_mode: XudpReuseMode::default(),
@@ -1043,4 +1043,42 @@ fn adtp_perf_inherit_rejects_inverted_windows_on_inbound_and_outbound() {
             "outbound ({server}) must reject stream_window > conn_window after inherit_defaults_from(low-memory)"
         );
     }
+}
+
+#[test]
+fn enable_tfo_belongs_to_the_transport() {
+    let uuid = uuid::Uuid::from_bytes([1; 16]).to_string();
+    let proxy = |transport: serde_json::Value| {
+        serde_json::from_value::<Proxy>(serde_json::json!({
+            "server": "127.0.0.1", "port": 443, "uuid": uuid, "transport": transport
+        }))
+    };
+    let inbound = |transport: serde_json::Value| {
+        serde_json::from_value::<Inbound>(serde_json::json!({
+            "users": [{ "uuid": uuid }], "transport": transport
+        }))
+    };
+    for kind in ["dirtls-reality-vision", "reality-vision", "tls", "ws", "wss", "xhttp", "tcp"] {
+        let transport = serde_json::json!({ "type": kind, "config": { "enable-tfo": true } });
+        assert!(proxy(transport.clone()).unwrap().transport.tfo, "{kind}");
+        assert!(inbound(transport).unwrap().transport.tfo, "{kind}");
+        assert!(!proxy(serde_json::json!({ "type": kind })).unwrap().transport.tfo);
+    }
+    let ws = serde_json::json!({ "type": "ws", "config": { "path": "/a", "enable-tfo": false } });
+    assert!(!proxy(ws).unwrap().transport.tfo);
+    for bad in [
+        serde_json::json!({ "type": "adtp-udp", "config": { "enable-tfo": true } }),
+        serde_json::json!({ "type": "tcp", "config": { "enable-tfo": "yes" } }),
+        serde_json::json!({ "type": "tcp", "enable-tfo": true }),
+        serde_json::json!({ "type": "wss", "config": { "tls": { "enable-tfo": true } } }),
+    ] {
+        assert!(proxy(bad.clone()).is_err(), "{bad}");
+        assert!(inbound(bad.clone()).is_err(), "{bad}");
+    }
+    assert!(
+        serde_json::from_value::<Proxy>(serde_json::json!({
+            "server": "127.0.0.1", "port": 443, "uuid": uuid, "enable-tfo": true
+        }))
+        .is_err()
+    );
 }
