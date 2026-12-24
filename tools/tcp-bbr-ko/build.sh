@@ -4,6 +4,7 @@
 #   CLANG   directory of the clang that built that kernel (contains bin/)
 #   KCONFIG uncompressed /proc/config.gz from the phone
 #   REF_KO  optional, any module from the phone, for check.py
+#   CC      optional, arm64 compiler for static programs, builds release
 #   BTF     optional, copy of /sys/kernel/btf/vmlinux, for layout.py
 set -euo pipefail
 : "${KSRC:?}" "${CLANG:?}" "${KCONFIG:?}"
@@ -75,3 +76,4 @@ for m in tcp_bbr tcp_cbcc; do
 		python3 -I "$HERE/layout.py" "$MOD/$m.ko" "$BTF" "$CLANG/bin/llvm-dwarfdump"
 	fi
 done
+[ -z "${CC:-}" ] || "$CC" -static -O2 -Wall -s -o "$BUILD/release" "$HERE/release.c"

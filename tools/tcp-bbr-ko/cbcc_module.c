@@ -391,6 +391,107 @@ static struct nf_sockopt_ops sockopts = {
 	.owner = THIS_MODULE,
 };
 
+/* ---------------------------------------------------- live release ---- */
+
+/* Hand a connection to another algorithm, as setsockopt(TCP_CONGESTION) does.
+ * That function is not exported and cannot reach sockets without an owner. */
+static int move_sock(struct sock *sk, const struct tcp_congestion_ops *to)
+{
+	struct inet_connection_sock *icsk = inet_csk(sk);
+	const struct tcp_congestion_ops *from;
+	int err = 0;
+
+	/* The spinlock without ownership also excludes inet_csk_listen_stop(). */
+	local_bh_disable();
+	bh_lock_sock(sk);
+	from = icsk->icsk_ca_ops;
+	if (sock_owned_by_user(sk)) {
+		err = -EAGAIN;
+	} else if (entry_find(sk) && from >= kops && from < kops + ARRAY_SIZE(kops)) {
+		/* No entry means the socket was destroyed or switched meanwhile. */
+		if (!try_module_get(to->owner)) {
+			err = -EBUSY;
+			goto out;
+		}
+		from->release(sk);
+		icsk->icsk_ca_ops = to;
+		icsk->icsk_ca_setsockopt = 1;
+		memset(icsk->icsk_ca_priv, 0, sizeof(icsk->icsk_ca_priv));
+		if (to->flags & TCP_CONG_NEEDS_ECN)
+			INET_ECN_xmit(sk);
+		else
+			INET_ECN_dontxmit(sk);
+		if (!((1 << sk->sk_state) & (TCPF_CLOSE | TCPF_LISTEN))) {
+			tcp_sk(sk)->prior_ssthresh = 0;
+			if (to->init)
+				to->init(sk);
+			icsk->icsk_ca_initialized = 1;
+		}
+		module_put(THIS_MODULE);
+	}
+out:
+	bh_unlock_sock(sk);
+	local_bh_enable();
+	return err;
+}
+
+/* An entry goes away before its socket is freed, so under the lock the socket
+ * is still valid. */
+static int entries_hold(int bucket, struct sock **sks, int max)
+{
+	struct cbcc_entry *e;
+	int n = 0;
+
+	spin_lock_bh(&entries_lock);
+	hlist_for_each_entry(e, &entries[bucket], node) {
+		struct sock *sk = (struct sock *)e->sk;
+
+		if (n == max)
+			break;
+		if (refcount_inc_not_zero(&sk->sk_refcnt))
+			sks[n++] = sk;
+	}
+	spin_unlock_bh(&entries_lock);
+	return n;
+}
+
+/* Move every tracked connection to the system default, which must not be ours.
+ * Listeners and sockets that never connected have no entry, see release.c. */
+static int release_all(void)
+{
+	const struct tcp_congestion_ops *to;
+	struct sock *sks[32];
+	struct socket *tmp;
+	int err, b, i, n, left = 0, waits = 0;
+
+	err = sock_create_kern(&init_net, AF_INET, SOCK_STREAM, IPPROTO_TCP, &tmp);
+	if (err)
+		return err;
+	to = inet_csk(tmp->sk)->icsk_ca_ops; /* held by tmp */
+	if (to >= kops && to < kops + ARRAY_SIZE(kops)) {
+		sock_release(tmp);
+		return -EBUSY;
+	}
+	do {
+		if (left) {
+			msleep(10);
+			waits++;
+		}
+		left = 0;
+		for (b = 0; b < ARRAY_SIZE(entries); b++) {
+			n = entries_hold(b, sks, ARRAY_SIZE(sks));
+			for (i = 0; i < n; i++) {
+				left += !!move_sock(sks[i], to);
+				sock_put(sks[i]);
+			}
+			left += n == ARRAY_SIZE(sks); /* maybe more in this bucket */
+			cond_resched();
+		}
+	} while (left && waits < 200 && !fatal_signal_pending(current));
+	sock_release(tmp);
+	return left ? -EAGAIN : 0;
+}
+
 /* -------------------------------------------------- /proc/calibox_cc ---- */
 
 static const char *const profile_names[CBCC_PROFILES] = {
@@ -442,6 +543,8 @@ static int proc_command(char *buf)
 		spin_unlock_bh(&peak_lock);
 		return 0;
 	}
+	if (!strcmp(buf, "release"))
+		return release_all();
 	if (sscanf(buf, "%15s %31s %u", profile, field, &val) != 3)
 		return -EINVAL;
 	for (i = 0; i < CBCC_PROFILES; i++) {
@@ -460,7 +563,7 @@ static int proc_command(char *buf)
 	return -EINVAL;
 }
 
-/* "<profile> <field> <raw value>", "reset" or "forget". Gains are in 1/256. */
+/* "<profile> <field> <raw value>", "reset", "forget" or "release". Gains are in 1/256. */
 static ssize_t proc_write(struct file *file, const char __user *user, size_t len, loff_t *pos)
 {
 	char *buf;
