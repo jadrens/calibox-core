@@ -344,12 +344,9 @@ inbounds:                                       # Inbound listener list (at leas
     #     #   # retx-flight-limit-percent: 150  # STARTUP in-flight cap percent (0..=800; 0 adds no cap)
     #     #   # retx-early-brake: true          # Early queueing brake toggle (bool)
     #     # fec:                                # [optional] Fine-grained FEC parameters (effective when mode: fec)
-    #     #   codec: rlc-gf256                  # Erasure codec: rlc-gf256 (default) | rs-block | xor-tail | none
     #     #   policy: auto                      # Redundancy policy: auto (default, adaptive) | fixed | off
-    #     #   max-window: 32                    # Max coding window in packets (1..=64, default 32)
+    #     #   max-window: 64                    # Max coding window in packets (1..=64, default 64)
     #     #   fixed-redundancy-bps: 2000        # Fixed redundancy in basis points when policy: fixed (0..=10000, default 2000 = 20%)
-    #     #   fixed-k: 10                       # Data shard count K for rs-block + fixed (K + M <= 64, default 10)
-    #     #   fixed-m: 3                        # Parity shard count M for rs-block + fixed (default 3)
     #     # congestion:                         # [variant] Retransmit-only congestion control (allowed only with mode: retransmit; non-default values are rejected in fec mode)
     #     #   algo: auto                        # Congestion algorithm: auto (default) | bbr3 | copa | brutal-guarded | brutal
     #     #   warm-start: true                  # Enable local send-history warm start (default true)
@@ -769,12 +766,9 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #     #   # retx-flight-limit-percent: 150 # STARTUP in-flight cap percent (0..=800; 0 adds no cap)
   #   #     #   # retx-early-brake: true        # Early queueing brake toggle (bool)
   #   #     # fec:                              # [optional] Fine-grained FEC configuration
-  #   #     #   codec: rlc-gf256                # Error-correction codec: rlc-gf256 (default) | rs-block | xor-tail | none
   #   #     #   policy: auto                    # Redundancy policy: auto (default) | fixed | off
-  #   #     #   max-window: 32                  # Max coding window in packets (1..=64, default 32)
+  #   #     #   max-window: 64                  # Max coding window in packets (1..=64, default 64)
   #   #     #   fixed-redundancy-bps: 2000      # Fixed redundancy in basis points (0..=10000, default 2000 = 20%)
-  #   #     #   fixed-k: 10                     # Data shards K for rs-block + fixed (K + M <= 64, default 10)
-  #   #     #   fixed-m: 3                      # Parity shards M for rs-block + fixed (default 3)
   #   #     # congestion:                       # [variant] Pure-retransmit congestion control configuration (only allowed with mode: retransmit)
   #   #     #   algo: bbr3                      # Congestion algorithm: auto (default) | bbr3 | copa | brutal-guarded | brutal
   #   #     #   warm-start: true                # Enable local send-history warm start (default true)
@@ -794,7 +788,7 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #     algo-switch-caps: 7                 # Bitmask of dynamic algorithm negotiation capabilities (default 7)
   #   #     path-cache-capacity: 256            # Path-parameter cache capacity keyed by server IP (0 disables, default 256)
   #   #     path-cache-ttl-secs: 1800           # Path cache expiry in seconds (default 1800)
-  #   #     protocol-version: 1                 # ADTP protocol version proposed by the client (default 1)
+  #   #     protocol-version: 2                 # ADTP protocol version proposed by the client (default 2)
   #   #     supported-versions: [1]             # List of ADTP protocol versions supported by the client (default [1])
 
   # - name: upstream-ss2022                     # [optional] Shadowsocks 2022 outbound

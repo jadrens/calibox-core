@@ -16,7 +16,7 @@ use crate::error::{AdtpError, Result};
 pub use carrier::{CarrierKind, CarrierOptions, EbpfObject, TunIpCidr};
 pub use perf::{AdtpPerf, PerfProfile, SimdMode};
 pub use protocol::{
-    AdtpMode, CcAlgo, CipherSuite, CongestionConfig, FecCodec, FecConfig, FecPolicy, MtuConfig,
+    AdtpMode, CcAlgo, CipherSuite, CongestionConfig, FecConfig, FecPolicy, MtuConfig,
     RecoveryPolicy, StreamRecovery,
 };
 pub use startup::{Startup, StartupOverrides};
@@ -110,8 +110,8 @@ impl Default for ClientConfig {
             max_pool_connections: 1,
             path_cache_capacity: crate::optimizer::DEFAULT_PATH_CACHE_CAPACITY,
             path_cache_ttl_secs: crate::optimizer::DEFAULT_PATH_CACHE_TTL_SECS,
-            protocol_version: crate::crypto::ADTP_VERSION_1,
-            supported_versions: vec![crate::crypto::ADTP_VERSION_1],
+            protocol_version: crate::crypto::ADTP_VERSION,
+            supported_versions: vec![crate::crypto::ADTP_VERSION],
         }
     }
 }
@@ -301,7 +301,7 @@ impl Default for ServerConfig {
             algo_switch_caps: 0x07,
             path_cache_capacity: crate::optimizer::DEFAULT_PATH_CACHE_CAPACITY,
             path_cache_ttl_secs: crate::optimizer::DEFAULT_PATH_CACHE_TTL_SECS,
-            supported_versions: vec![crate::crypto::ADTP_VERSION_1],
+            supported_versions: vec![crate::crypto::ADTP_VERSION],
         }
     }
 }

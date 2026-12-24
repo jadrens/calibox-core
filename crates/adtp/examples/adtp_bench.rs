@@ -14,7 +14,7 @@ use calibox_dirtls::{Inbound as VlessInbound, Outbound as VlessOutbound, Proxy a
 use calibox_adtp::carrier::{CarrierFuture, PacketCarrier};
 use calibox_adtp::gf256::select_mul_add_fn;
 use calibox_adtp::{
-    CarrierKind, CcAlgo, CipherSuite, ClientConfig, FecCodec, FecPolicy, AdtpClientPool,
+    CarrierKind, CcAlgo, CipherSuite, ClientConfig, FecPolicy, AdtpClientPool,
     AdtpListener, AdtpMode, AdtpPerf, ServerConfig, SimdMode,
 };
 use calibox_ss::{
@@ -446,7 +446,6 @@ async fn run_link_scenario(
     mode: AdtpMode,
     dial: i8,
     fec_policy: FecPolicy,
-    fec_codec: FecCodec,
     cc_algo: CcAlgo,
     brutal_mbps: u64,
     num_streams: usize,
@@ -470,7 +469,6 @@ async fn run_link_scenario(
     };
     if mode == AdtpMode::Fec {
         srv_cfg.fec.policy = fec_policy;
-        srv_cfg.fec.codec = fec_codec;
     } else {
         srv_cfg.congestion.algo = cc_algo;
         srv_cfg.congestion.up_bps = brutal_bps;
@@ -489,7 +487,6 @@ async fn run_link_scenario(
     };
     if mode == AdtpMode::Fec {
         cli_cfg.fec.policy = fec_policy;
-        cli_cfg.fec.codec = fec_codec;
     } else {
         cli_cfg.congestion.algo = cc_algo;
         cli_cfg.congestion.up_bps = brutal_bps;
@@ -993,7 +990,6 @@ async fn main() -> Result<()> {
                 mode,
                 dial,
                 FecPolicy::Auto,
-                FecCodec::RlcGf256,
                 cc,
                 50,
                 1,
@@ -1026,7 +1022,6 @@ async fn main() -> Result<()> {
             mode,
             dial,
             FecPolicy::Auto,
-            FecCodec::RlcGf256,
             cc,
             50,
             1,
@@ -1056,7 +1051,6 @@ async fn main() -> Result<()> {
             mode,
             dial,
             FecPolicy::Auto,
-            FecCodec::RlcGf256,
             cc,
             50,
             4,
@@ -1111,7 +1105,6 @@ async fn main() -> Result<()> {
             mode,
             dial,
             FecPolicy::Auto,
-            FecCodec::RlcGf256,
             cc,
             50,
             1,
@@ -1143,7 +1136,6 @@ async fn main() -> Result<()> {
             mode,
             dial,
             FecPolicy::Auto,
-            FecCodec::RlcGf256,
             cc,
             50,
             1,

@@ -25,15 +25,12 @@ startup-overrides:                    # 单独覆盖档位中的参数，此处�
   # retx-flight-limit-percent: 0      # 0-800，0 表示不限制
   # retx-early-brake: false           # true | false
 fec:                                  # 仅用于 mode: fec
-  codec: rlc-gf256                    # rlc-gf256 | rs-block | xor-tail | none．默认：rlc-gf256
   policy: auto                        # auto | fixed | off．默认：auto
-  max-window: 32                      # 1-64．默认：32
+  max-window: 64                      # 1-64．默认：64
   recovery: analytic                  # analytic | legacy | delay-model | online | neural．默认：analytic
   overhead-price-milli: 250           # 越大冗余越少．默认：250
   exogenous-delay-filter: true        # 忽略与发送无关的时延．默认：true
   fixed-redundancy-bps: 2000          # 用于 policy: fixed．0-10000，100 为 1%．默认：2000
-  fixed-k: 10                         # 数据包数，用于 rs-block 与 fixed．默认：10
-  fixed-m: 3                          # 修复包数，k + m 最大 64．默认：3
 # congestion:                         # 仅用于 mode: retransmit
 #   algo: auto                        # auto | bbr3 | copa | brutal-guarded | brutal．默认：auto
 #   warm-start: true                  # 使用发送历史．默认：true

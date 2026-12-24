@@ -543,11 +543,6 @@ impl UtilityOptimizer {
             p_hat: self.effective_loss(),
             l_burst: self.l_burst,
             utility: self.last_utility,
-            fec_block: if self.model_active() {
-                self.plan.block
-            } else {
-                0
-            },
         }
     }
 }

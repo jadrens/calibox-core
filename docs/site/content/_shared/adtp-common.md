@@ -66,11 +66,9 @@ ADTP 层的加密套件．默认为 `none`，以免与上层协议重复加密�
 
 FEC 参数．可选．仅用于 `fec` 模式．
 
-- `codec`：编码方式．可选值为 `rlc-gf256`、`rs-block`、`xor-tail` 和 `none`．默认为 `rlc-gf256`．
 - `policy`：冗余策略．可选值为 `auto`、`fixed` 和 `off`．默认为 `auto`．
-- `max-window`：窗口上限．默认为 `32`，取值范围为 `1–64`．
+- `max-window`：一个修复包最多覆盖的包数．默认为 `64`，取值范围为 `1–64`，同时受 `perf` 的 `fec-max-window` 限制．
 - `fixed-redundancy-bps`：`policy: fixed` 时的冗余率，单位为万分之一．取值范围为 `0–10000`．默认为 `2000`，即 20%．
-- `fixed-k` 和 `fixed-m`：每个块的数据包数和修复包数，与 `codec: rs-block` 和 `policy: fixed` 搭配使用．默认分别为 `10` 和 `3`，两者之和不超过 `64`．
 - `recovery`：`policy` 为 `auto` 时的冗余决策方式．默认为 `analytic`．可选值：
   - `analytic`：发送端有积压时只用重传，其他情况下沿用 `legacy` 的规则．
   - `legacy`：根据 `dial` 和实测丢包率计算冗余．

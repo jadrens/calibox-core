@@ -19,12 +19,12 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use crate::config::CipherSuite;
 use crate::error::{AdtpError, Result};
 
-/// Explicit protocol version for ADTP v1 (Long Header `version: u16`).
-pub const ADTP_VERSION_1: u16 = 0x0001;
+/// Protocol version in the long header. Peers with another one are refused.
+pub const ADTP_VERSION: u16 = 0x0002;
 /// Reserved version for `VERSION_NEGOTIATION` packets.
 pub const ADTP_VERSION_NEGOTIATION: u16 = 0x0000;
-/// Short Header `ver: u8` for ADTP v1.
-pub const ADTP_SHORT_VER_1: u8 = 0x01;
+/// Protocol version in the short header.
+pub const ADTP_SHORT_VER: u8 = 0x02;
 /// AEAD authentication tag length (16 bytes).
 pub const AEAD_TAG_LEN: usize = 16;
 /// Lightweight BLAKE3 keyed MAC length for `cipher=none` + PSK handshakes (16 bytes).
@@ -1079,7 +1079,7 @@ mod tests {
             assert_eq!(c_keys.master_secret, s_keys.master_secret);
 
             let mut hdr = [0u8; BASE_HDR_LEN];
-            hdr[0] = ADTP_SHORT_VER_1 << 4; // ver=1, Short, ext=0
+            hdr[0] = ADTP_SHORT_VER << 4; // ver=1, Short, ext=0
             hdr[1] = 0x30; // flags + chk2
             hdr[2..6].copy_from_slice(&0x1122_3344u32.to_be_bytes());
             hdr[6..10].copy_from_slice(&42u32.to_be_bytes());
@@ -1215,7 +1215,7 @@ mod tests {
     fn cipher_none_zero_overhead_and_handshake_mac() {
         let keys = DirectionKeys::none();
         let mut hdr = [0u8; BASE_HDR_LEN];
-        hdr[0] = ADTP_SHORT_VER_1 << 4;
+        hdr[0] = ADTP_SHORT_VER << 4;
         hdr[1] = 0x30;
         hdr[2..6].copy_from_slice(&0x1122_3344u32.to_be_bytes());
         hdr[6..10].copy_from_slice(&7u32.to_be_bytes());
@@ -1236,7 +1236,7 @@ mod tests {
         // Lightweight BLAKE3 handshake MAC verification & tamper rejection
         let psk = [0x99u8; 32];
         let nonce = [0x11u8; 16];
-        let (c2s_mac, s2c_mac) = derive_handshake_mac_keys(&psk, &nonce, ADTP_VERSION_1);
+        let (c2s_mac, s2c_mac) = derive_handshake_mac_keys(&psk, &nonce, ADTP_VERSION);
         assert_ne!(c2s_mac, s2c_mac);
 
         let mut buf = b"hello-handshake".to_vec();

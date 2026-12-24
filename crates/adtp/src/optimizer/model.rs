@@ -290,6 +290,4 @@ pub struct OptimizerDecision {
     pub l_burst: f64,
     /// Latest computed normalized utility `U(x, y)`.
     pub utility: f64,
-    /// Source block length chosen by the recovery model (`0`: use the engine's default rule).
-    pub fec_block: u8,
 }

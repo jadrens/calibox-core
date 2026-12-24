@@ -4,4 +4,4 @@
 enable-zero-rtt: true                 # 在首包中发送数据．默认：true
 max-pool-connections: 1               # 打开的连接数，至少 1．默认：1
 handshake-timeout-ms: 5000            # 至少 100．默认：5000
-protocol-version: 1                   # 默认：1
+protocol-version: 2                   # 默认：2

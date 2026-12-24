@@ -242,12 +242,9 @@ inbounds:                                       # 入站监听器列表（至少
     #     #   # retx-flight-limit-percent: 150  # STARTUP 在途量上限百分比（0..=800；0 不额外限制）
     #     #   # retx-early-brake: true          # 提前排队刹车开关（bool）
     #     # fec:                                # [可选] FEC 细粒度参数（mode: fec 时生效）
-    #     #   codec: rlc-gf256                  # 纠错编码：rlc-gf256（默认）| rs-block | xor-tail | none
     #     #   policy: auto                      # 冗余策略：auto（默认，自适应）| fixed | off
-    #     #   max-window: 32                    # 最大编码窗口包数（1..=64，默认 32）
+    #     #   max-window: 64                    # 最大编码窗口包数（1..=64，默认 64）
     #     #   fixed-redundancy-bps: 2000        # policy: fixed 时的固定冗余基点（0..=10000，默认 2000 = 20%）
-    #     #   fixed-k: 10                       # rs-block + fixed 模式下的数据分片数 K（K + M <= 64，默认 10）
-    #     #   fixed-m: 3                        # rs-block + fixed 模式下的校验分片数 M（默认 3）
     #     # congestion:                         # [变体] 纯重传拥塞控制参数（仅 mode: retransmit 允许配置，fec 模式下配置非默认值会被拒绝）
     #     #   algo: auto                        # 拥塞算法：auto（默认）| bbr3 | copa | brutal-guarded | brutal
     #     #   warm-start: true                  # 是否启用本端发送历史热启动（默认 true）
@@ -667,12 +664,9 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #     #   # retx-flight-limit-percent: 150 # STARTUP 在途量上限百分比（0..=800；0 不额外限制）
   #   #     #   # retx-early-brake: true        # 提前排队刹车开关（bool）
   #   #     # fec:                              # [可选] FEC 细粒度配置
-  #   #     #   codec: rlc-gf256                # 纠错编码：rlc-gf256（默认）| rs-block | xor-tail | none
   #   #     #   policy: auto                    # 冗余策略：auto（默认）| fixed | off
-  #   #     #   max-window: 32                  # 最大编码窗口包数（1..=64，默认 32）
+  #   #     #   max-window: 64                  # 最大编码窗口包数（1..=64，默认 64）
   #   #     #   fixed-redundancy-bps: 2000      # 固定冗余基点（0..=10000，默认 2000 = 20%）
-  #   #     #   fixed-k: 10                     # rs-block + fixed 模式下的数据分片数 K（K + M <= 64，默认 10）
-  #   #     #   fixed-m: 3                      # rs-block + fixed 模式下的校验分片数 M（默认 3）
   #   #     # congestion:                       # [变体] 纯重传拥塞控制配置（仅 mode: retransmit 允许配置）
   #   #     #   algo: bbr3                      # 拥塞算法：auto（默认）| bbr3 | copa | brutal-guarded | brutal
   #   #     #   warm-start: true                # 是否启用本端发送历史热启动（默认 true）
@@ -692,7 +686,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #     algo-switch-caps: 7                 # 动态算法协商能力位掩码（默认 7）
   #   #     path-cache-capacity: 256            # 按服务端 IP 缓存路径参数容量（0 禁用，默认 256）
   #   #     path-cache-ttl-secs: 1800           # 路径缓存过期秒数（默认 1800）
-  #   #     protocol-version: 1                 # 客户端提议的 ADTP 协议版本（默认 1）
+  #   #     protocol-version: 2                 # 客户端提议的 ADTP 协议版本（默认 2）
   #   #     supported-versions: [1]             # 客户端支持的 ADTP 协议版本列表（默认 [1]）
 
   # - name: upstream-ss2022                     # [可选] Shadowsocks 2022 出站

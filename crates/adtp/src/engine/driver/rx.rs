@@ -54,12 +54,14 @@ impl ConnDriver {
         }
 
         let is_fec_repair = (hdr.flags & FLAG_FEC_REPAIR) != 0;
-        // Feed non-repair source packet into FEC decoder while `plain` is live.
+        let sn = frames.iter().find_map(|f| match f {
+            Frame::FecSource { sn } => Some(*sn),
+            _ => None,
+        });
         let fec_recovered = if let ModeController::Fec { fec_dec, .. } = &mut self.ctrl
-            && !is_fec_repair
-            && self.coded.is_none()
+            && let Some(sn) = sn
         {
-            fec_dec.on_source_packet(full_pn, &plain)
+            fec_dec.on_source(sn, full_pn, &plain)
         } else {
             Vec::new()
         };
@@ -92,11 +94,12 @@ impl ConnDriver {
 
     fn process_fec_recovered(&mut self, recovered: Vec<crate::fec::RecoveredPacket>, now: Instant) {
         for rec in recovered {
-            if !self.replay_win.is_acceptable(rec.pn) {
+            let pn = rec.full_pn(self.largest_rx_pn);
+            if !self.replay_win.is_acceptable(pn) {
                 continue;
             }
-            self.replay_win.mark_received(rec.pn);
-            self.ack_rx.on_fec_recovered(rec.pn, now);
+            self.replay_win.mark_received(pn);
+            self.ack_rx.on_fec_recovered(pn, now);
             self.fec_recovered += 1;
             if let Ok(rec_frames) = decode_frames(&rec.plaintext) {
                 for rf in rec_frames {
@@ -207,25 +210,10 @@ impl ConnDriver {
                     now,
                 );
             }
-            Frame::FecRepair {
-                epoch_id,
-                codec,
-                base_pn,
-                window_size,
-                repair_index,
-                seed,
-                payload,
-            } => {
-                let repair_meta = u32::from(seed) | (u32::from(repair_index) << 16);
+            Frame::FecSource { .. } => {}
+            Frame::FecRepair(repair) => {
                 let recovered = if let ModeController::Fec { fec_dec, .. } = &mut self.ctrl {
-                    fec_dec.on_repair_packet(
-                        epoch_id as u16,
-                        codec,
-                        base_pn,
-                        window_size,
-                        repair_meta,
-                        &payload,
-                    )
+                    fec_dec.on_repair(&repair)
                 } else {
                     Vec::new()
                 };
@@ -390,7 +378,6 @@ impl ConnDriver {
             ModeController::Fec {
                 optimizer,
                 fec_enc,
-                fec_codec,
                 fec_policy,
                 fec_max_window,
                 fec_fixed_redundancy_bps,
@@ -490,17 +477,6 @@ impl ConnDriver {
                     *interval_burst_cnt += 1;
                 }
                 *interval_rank_deficit = (*interval_rank_deficit).max(rank_deficit);
-
-                fec_enc.ack_decoded_upto(largest_acked);
-
-                if rank_deficit > 0 && *last_redundancy_bps > 0 {
-                    let extra = usize::from(rank_deficit.min(3));
-                    for _ in 0..extra {
-                        if let Some(rep) = fec_enc.emit_incremental_repair() {
-                            self.pending_repairs.push_back(rep);
-                        }
-                    }
-                }
 
                 let rtt_period =
                     Duration::from_micros(srtt_us.clamp(4_000, OBS_WINDOW_MAX_US as u64));
@@ -602,22 +578,17 @@ impl ConnDriver {
                 if apply_decision.is_none() && plan_changed {
                     apply_decision = Some(optimizer.decision());
                 }
-                if let Some(decision) = apply_decision {
-                    let target_k = if decision.fec_block > 0 {
-                        decision.fec_block.min(*fec_max_window)
-                    } else if decision.l_burst >= 2.8 && decision.p_hat >= 0.08 {
-                        (*fec_max_window).clamp(16, 32)
-                    } else {
-                        (*fec_max_window).clamp(8, 16)
-                    };
-                    fec_enc.set_target_block_k(usize::from(target_k));
-                    optimizer.set_window_k(target_k);
+                if apply_decision.is_some() {
+                    // A repair helps until the packet is resent, about a round trip later.
+                    fec_enc.set_span(Duration::from_micros((srtt_us / 2).clamp(20_000, 150_000)));
+                    let covered = fec_enc.window_len().clamp(8, usize::from(*fec_max_window).max(8));
+                    optimizer.set_window_k(covered as u8);
 
                     let target_bps = match *fec_policy {
                         FecPolicy::Off => 0,
                         FecPolicy::Fixed => *fec_fixed_redundancy_bps,
                         FecPolicy::Auto => {
-                            (decision.y * 10_000.0).round().clamp(0.0, 6500.0) as u16
+                            (optimizer.repair_share() * 10_000.0).round().clamp(0.0, 6500.0) as u16
                         }
                     };
                     if target_bps.abs_diff(*last_redundancy_bps) >= 50
@@ -625,9 +596,7 @@ impl ConnDriver {
                         || (target_bps > 0 && *last_redundancy_bps == 0)
                     {
                         *last_redundancy_bps = target_bps;
-                        let epoch = fec_enc.epoch();
-                        fec_enc.reconfigure(epoch, *fec_codec, *fec_max_window, target_bps);
-                        fec_enc.set_target_block_k(usize::from(target_k));
+                        fec_enc.set_redundancy(target_bps);
                     }
                     let (sender_avg, sender_p95) = self.arq.rtt.window_avg_p95_us();
                     let jitter_spread_us = u64::from(sender_p95.saturating_sub(sender_avg));

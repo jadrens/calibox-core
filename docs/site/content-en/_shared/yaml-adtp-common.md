@@ -25,15 +25,12 @@ startup-overrides:                    # Replaces single values of the preset, he
   # retx-flight-limit-percent: 0      # 0-800, 0 is no limit
   # retx-early-brake: false           # true | false
 fec:                                  # Only with mode: fec
-  codec: rlc-gf256                    # rlc-gf256 | rs-block | xor-tail | none. Default: rlc-gf256
   policy: auto                        # auto | fixed | off. Default: auto
-  max-window: 32                      # 1-64. Default: 32
+  max-window: 64                      # 1-64. Default: 64
   recovery: analytic                  # analytic | legacy | delay-model | online | neural. Default: analytic
   overhead-price-milli: 250           # Higher sends less redundancy. Default: 250
   exogenous-delay-filter: true        # Ignore delay that is not caused by sending. Default: true
   fixed-redundancy-bps: 2000          # For policy: fixed. 0-10000, 100 is 1%. Default: 2000
-  fixed-k: 10                         # Data packets, for rs-block and fixed. Default: 10
-  fixed-m: 3                          # Repair packets, k + m up to 64. Default: 3
 # congestion:                         # Only with mode: retransmit
 #   algo: auto                        # auto | bbr3 | copa | brutal-guarded | brutal. Default: auto
 #   warm-start: true                  # Use the send history. Default: true

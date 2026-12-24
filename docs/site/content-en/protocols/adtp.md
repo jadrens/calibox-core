@@ -48,7 +48,9 @@ Fake-TCP data packets always use `Data Offset = 5`, a 20B header without the TCP
 
 ## Core Mechanisms
 
-**FEC mode** (`cid & 1 == 0`) is driven by `UtilityOptimizer(x, y, dial)` and uses GF(2⁸) RLC/RS/XOR coding. `FEC_ACK` reports physically received ranges and FEC-recovered ranges separately. Streams also use low-rate ARQ, while `DATAGRAM` is never retransmitted. On links that stay clean, redundancy converges to `~0%`, even at `dial: -100`.
+**FEC mode** (`cid & 1 == 0`) is driven by `UtilityOptimizer(x, y, dial)` and uses a sliding window of random linear codes over GF(2⁸). `FEC_ACK` reports physically received ranges and FEC-recovered ranges separately. Streams also use low-rate ARQ, while `DATAGRAM` is never retransmitted. On links that stay clean, redundancy converges to `~0%`, even at `dial: -100`.
+
+Every protected packet has its own sequence number in each direction. It starts at 0, rises by one, and is sent in the encrypted part. A repair packet combines a run of these packets and states its first number and length in full, so reordering, duplicates and lost repairs cannot shift the window. Sending a repair does not clear the window. Repairs overlap, so a loss that one cannot cover can be recovered by the next. The window holds about half a round trip of packets, between 8 and 64. When the flow pauses, a short timer sends a repair for the last packets. The long-term share of repairs stays within the configured redundancy.
 
 **Retransmit mode** (`cid & 1 == 1`) allocates no FEC state. It uses `RETX_ACK` and RACK-TLP. Available congestion controllers: `bbr3`, `copa`, `brutal-guarded`, `brutal`.
 

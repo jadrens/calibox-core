@@ -16,7 +16,7 @@ use crate::arq::{AckReceiver, ArqSender, SentPacket};
 use crate::carrier::PacketCarrier;
 use crate::cc::{CappedPacer, RateCap};
 use crate::coded::CodedStreams;
-use crate::config::{AdtpMode, CcAlgo, FecCodec, FecPolicy, StreamRecovery};
+use crate::config::{AdtpMode, CcAlgo, FecPolicy, StreamRecovery};
 use crate::crypto::{BASE_HDR_LEN, DirectionKeys, PacketReplayWindow};
 use crate::error::AdtpError;
 use crate::mux::{AdtpStream, StreamMuxer};
@@ -78,7 +78,7 @@ pub(super) struct ConnDriver {
     pub(super) coded: Option<Box<CodedStreams>>,
     pub(super) ctrl_queue: VecDeque<Frame>,
     pub(super) retransmit_queue: VecDeque<Frame>,
-    pub(super) pending_repairs: VecDeque<crate::fec::FecRepairOutput>,
+    pub(super) pending_repairs: VecDeque<crate::fec::FecRepair>,
     pub(super) datagram_queue: VecDeque<Bytes>,
     pub(super) stats: Arc<RwLock<ConnectionStats>>,
     pub(super) keepalive: Duration,
@@ -165,20 +165,16 @@ impl ConnDriver {
             AdtpMode::Fec => ModeController::new_fec(
                 p.dial,
                 max_payload,
-                p.fec_cfg.codec,
                 // The stripes carry the redundancy.
                 if coded.is_some() { FecPolicy::Off } else { p.fec_cfg.policy },
                 p.fec_cfg.max_window.min(p.perf.fec_max_window),
                 p.fec_cfg.fixed_redundancy_bps,
-                p.fec_cfg.fixed_k,
-                p.fec_cfg.fixed_m,
                 (
                     p.fec_cfg.recovery,
                     f64::from(p.fec_cfg.overhead_price_milli) / 1000.0,
                     p.fec_cfg.exogenous_delay_filter,
                 ),
                 p.perf.gf256_fec,
-                p.perf.replay_window_packets,
                 now,
             ),
             AdtpMode::Retransmit => ModeController::new_retransmit(
@@ -229,9 +225,7 @@ impl ConnDriver {
         if let ModeController::Fec {
             ref mut optimizer,
             ref mut fec_enc,
-            fec_codec,
             fec_policy,
-            fec_max_window,
             ref mut last_redundancy_bps,
             ..
         } = ctrl
@@ -243,8 +237,7 @@ impl ConnDriver {
                 let target_bps = (optimizer.y() * 10_000.0).round().clamp(0.0, 6500.0) as u16;
                 if target_bps > 0 {
                     *last_redundancy_bps = target_bps;
-                    let epoch = fec_enc.epoch();
-                    fec_enc.reconfigure(epoch, fec_codec, fec_max_window, target_bps);
+                    fec_enc.set_redundancy(target_bps);
                 }
             }
         }
@@ -342,6 +335,27 @@ impl ConnDriver {
             .max(256)
     }
 
+    /// Room for frames in a protected packet. Its number, and all of it as a repair symbol,
+    /// must fit a packet as well.
+    pub(super) fn protected_budget(&self) -> usize {
+        const NUMBER: usize = 1 + 8;
+        const REPAIR: usize = 1 + 8 + 1 + 2 + 2 + 2 + 4;
+        self.max_frame_budget() - NUMBER - REPAIR
+    }
+
+    /// Whether every packet with data gets covered by repairs.
+    pub(super) fn protects(&self) -> bool {
+        self.coded.is_none()
+            && matches!(&self.ctrl, ModeController::Fec { fec_enc, .. } if fec_enc.active())
+    }
+
+    fn fec_tail_at(&self) -> Option<Instant> {
+        match &self.ctrl {
+            ModeController::Fec { fec_enc, .. } => fec_enc.tail_at(),
+            ModeController::Retransmit { .. } => None,
+        }
+    }
+
     /// Largest encoded `STREAM` frame that still fits a packet as a source and as a repair
     /// symbol. Symbols keep their size for good, so they must also fit the base MTU, to
     /// which the connection may have to fall back.
@@ -361,7 +375,8 @@ impl ConnDriver {
                 | Frame::Ping
                 | Frame::RetxAck { .. }
                 | Frame::FecAck { .. }
-                | Frame::FecRepair { .. }
+                | Frame::FecRepair(_)
+                | Frame::FecSource { .. }
                 | Frame::StripeReport { .. } => {}
                 Frame::Coded { stripe, .. } | Frame::CodedRepair { stripe, .. } => {
                     if let Some(c) = &mut self.coded {
@@ -470,7 +485,8 @@ impl ConnDriver {
                 | Frame::Ping
                 | Frame::RetxAck { .. }
                 | Frame::FecAck { .. }
-                | Frame::FecRepair { .. }
+                | Frame::FecRepair(_)
+                | Frame::FecSource { .. }
                 | Frame::StripeReport { .. } => {}
                 Frame::Coded { stripe, .. } | Frame::CodedRepair { stripe, .. } => {
                     if let Some(c) = &mut self.coded {
@@ -498,6 +514,7 @@ impl ConnDriver {
             }
             // Flush outbound packets whenever possible
             self.flush_tx().await;
+            let fec_tail = self.fec_tail_at();
 
             tokio::select! {
                 biased;
@@ -528,6 +545,11 @@ impl ConnDriver {
                 }, if self.pacer_deadline.is_some() => {
                     self.pacer_deadline = None;
                 }
+                _ = async {
+                    if let Some(at) = fec_tail {
+                        tokio::time::sleep_until(at).await;
+                    }
+                }, if fec_tail.is_some() => {}
                 _ = tick.tick() => {
                     self.on_timer().await;
                 }
@@ -713,7 +735,7 @@ impl ConnDriver {
                 ..
             } => {
                 let (d_avg, d_p95) = self.arq.rtt.measured_avg_p95_us();
-                let (_, _, unrec) = fec_dec.stats();
+                let unrec = fec_dec.unrecoverable_count;
                 let deficit = unrec.saturating_sub(*last_unrec_count).min(u16::MAX as u64) as u16;
                 *last_unrec_count = unrec;
                 self.ack_rx.build_fec_ack(d_avg, d_p95, deficit, now)
@@ -763,14 +785,12 @@ impl ConnDriver {
         match &self.ctrl {
             ModeController::Fec {
                 optimizer,
-                fec_codec,
                 last_redundancy_bps,
                 ..
             } => {
                 let d = optimizer.decision();
                 st.dial = optimizer.dial();
                 st.fec_allocated = true;
-                st.fec_codec = *fec_codec;
                 st.fec_redundancy_bps = *last_redundancy_bps;
                 if optimizer.resumed_full_rate {
                     st.startup_profile = "fec-full";
@@ -783,7 +803,6 @@ impl ConnDriver {
             ModeController::Retransmit { cc_algo, cc } => {
                 st.startup_profile = cc.startup_profile();
                 st.fec_allocated = false;
-                st.fec_codec = FecCodec::None;
                 st.fec_redundancy_bps = 0;
                 st.optimizer_x = 0.0;
                 st.optimizer_y = 0.0;

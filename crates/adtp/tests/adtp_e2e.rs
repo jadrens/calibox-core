@@ -8,7 +8,7 @@ use bytes::Bytes;
 use calibox_adtp::carrier::udp::UdpCarrier;
 use calibox_adtp::carrier::{CarrierFuture, PacketCarrier};
 use calibox_adtp::crypto::{
-    EarlyKeys, ADTP_VERSION_1, derive_handshake_mac_keys, derive_psk_id, generate_x25519_keypair,
+    EarlyKeys, ADTP_VERSION, derive_handshake_mac_keys, derive_psk_id, generate_x25519_keypair,
     now_unix_ms,
 };
 use calibox_adtp::gf256::select_mul_add_fn;
@@ -17,7 +17,7 @@ use calibox_adtp::wire::{
     seal_short_packet,
 };
 use calibox_adtp::{
-    CarrierKind, CcAlgo, CipherSuite, ClientConfig, FecCodec, FecPolicy, AdtpClientPool,
+    CarrierKind, CcAlgo, CipherSuite, ClientConfig, FecPolicy, AdtpClientPool,
     AdtpListener, AdtpMode, ServerConfig, SimdMode,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -333,13 +333,13 @@ async fn e2e_version_negotiation_and_default_fec_mode() {
     });
 
     let mut client_cfg = base_client_config(srv_addr);
-    client_cfg.protocol_version = 0x0002;
-    client_cfg.supported_versions = vec![ADTP_VERSION_1, 0x0002];
+    client_cfg.protocol_version = 0x0003;
+    client_cfg.supported_versions = vec![ADTP_VERSION, 0x0003];
 
     let pool = AdtpClientPool::new(client_cfg).expect("client pool");
     let conn = pool.connect().await.expect("connect via version negotiation");
     let st = conn.stats();
-    assert_eq!(st.negotiated_version, ADTP_VERSION_1);
+    assert_eq!(st.negotiated_version, ADTP_VERSION);
     assert_eq!(st.mode, AdtpMode::Fec);
     assert_eq!(st.cid & 1, 0, "FEC mode must have cid & 1 == 0");
     assert!(st.fec_allocated);
@@ -356,7 +356,7 @@ async fn e2e_version_negotiation_and_default_fec_mode() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(srv_stats.negotiated_version, ADTP_VERSION_1);
+    assert_eq!(srv_stats.negotiated_version, ADTP_VERSION);
     assert_eq!(srv_stats.mode, AdtpMode::Fec);
     conn.close(0, "done");
 }
@@ -411,15 +411,12 @@ async fn e2e_retransmit_mode_zero_fec_and_rejects_fec_frames() {
     // and verify the server rejects it without crashing or corrupting the stream.
     let rogue_sock = UdpCarrier::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
     let mut fec_plain = Vec::new();
-    Frame::FecRepair {
-        epoch_id: 1,
-        codec: FecCodec::RlcGf256,
-        base_pn: 1,
-        window_size: 8,
-        repair_index: 0,
+    Frame::FecRepair(calibox_adtp::fec::FecRepair {
+        first_sn: 1,
+        len: 8,
         seed: 7,
-        payload: vec![0xAA; 16],
-    }
+        payload: vec![0xAA; 16].into(),
+    })
     .encode(&mut fec_plain);
     let dummy_keys = calibox_adtp::crypto::DirectionKeys::none();
     let forged = seal_short_packet(&dummy_keys, cli_st.cid, 9999, 0, &fec_plain).unwrap();
@@ -538,14 +535,14 @@ async fn e2e_antireplay_retry_cipher_none_and_aead() {
     let raw_sock = UdpCarrier::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
     let client_nonce = [0xAAu8; 16];
     let (_sk, pk) = generate_x25519_keypair();
-    let early_keys = EarlyKeys::derive(&TEST_PSK, &client_nonce, ADTP_VERSION_1);
+    let early_keys = EarlyKeys::derive(&TEST_PSK, &client_nonce, ADTP_VERSION);
     let ch = ClientHello {
         psk_id: derive_psk_id(&TEST_PSK),
         client_nonce,
         timestamp_ms: now_unix_ms(),
         client_ephemeral_pk: pk,
-        client_version: ADTP_VERSION_1,
-        supported_versions: vec![ADTP_VERSION_1],
+        client_version: ADTP_VERSION,
+        supported_versions: vec![ADTP_VERSION],
         mode: AdtpMode::Fec,
         capabilities: Capabilities {
             cipher_suites: CipherSuite::ChaCha20Poly1305.preferred_list(),
@@ -587,14 +584,14 @@ async fn e2e_antireplay_retry_cipher_none_and_aead() {
     .unwrap();
     let none_addr = srv_none.local_addr();
     let nonce2 = [0xBBu8; 16];
-    let (c2s_mac, _) = derive_handshake_mac_keys(&TEST_PSK, &nonce2, ADTP_VERSION_1);
+    let (c2s_mac, _) = derive_handshake_mac_keys(&TEST_PSK, &nonce2, ADTP_VERSION);
     let ch2 = ClientHello {
         psk_id: derive_psk_id(&TEST_PSK),
         client_nonce: nonce2,
         timestamp_ms: now_unix_ms(),
         client_ephemeral_pk: [0u8; 32],
-        client_version: ADTP_VERSION_1,
-        supported_versions: vec![ADTP_VERSION_1],
+        client_version: ADTP_VERSION,
+        supported_versions: vec![ADTP_VERSION],
         mode: AdtpMode::Fec,
         capabilities: Capabilities::default(),
         retry_token: Vec::new(),
@@ -646,13 +643,11 @@ async fn e2e_lossy_burst_reordered_multistream_fec_recovery() {
         SimEndpoint::pair(client_addr, server_addr, 0.10, 0.03, 3, 0.15);
 
     let mut srv_cfg = base_server_config(server_addr);
-    srv_cfg.fec.codec = FecCodec::RlcGf256;
     srv_cfg.fec.policy = FecPolicy::Fixed;
     srv_cfg.fec.fixed_redundancy_bps = 3500;
     srv_cfg.fec.max_window = 16;
 
     let mut cli_cfg = base_client_config(server_addr);
-    cli_cfg.fec.codec = FecCodec::RlcGf256;
     cli_cfg.fec.policy = FecPolicy::Fixed;
     cli_cfg.fec.fixed_redundancy_bps = 3500;
     cli_cfg.fec.max_window = 16;

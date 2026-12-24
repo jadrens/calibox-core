@@ -99,9 +99,7 @@ fn client_and_server_config_validation() {
     client.mtu = MtuConfig::default();
 
     client.fec.policy = FecPolicy::Fixed;
-    client.fec.codec = FecCodec::RsBlock;
-    client.fec.fixed_k = 50;
-    client.fec.fixed_m = 20;
+    client.fec.fixed_redundancy_bps = 10_001;
     assert!(client.validate().is_err());
 
     let mut server = ServerConfig::default();

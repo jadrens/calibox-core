@@ -4,9 +4,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 
 use crate::config::{
-    AdtpMode, CcAlgo, CipherSuite, ClientConfig, FecCodec, FecPolicy, ServerConfig, StreamRecovery,
+    AdtpMode, CcAlgo, CipherSuite, ClientConfig, FecPolicy, ServerConfig, StreamRecovery,
 };
-use crate::crypto::ADTP_VERSION_1;
+use crate::crypto::ADTP_VERSION;
 use crate::error::Result;
 use crate::mux::AdtpStream;
 use crate::wire::{Capabilities, FEATURE_CODED_STREAMS, Frame};
@@ -27,7 +27,6 @@ pub struct ConnectionStats {
     pub negotiated_version: u16,
     pub cipher_suite: CipherSuite,
     pub fec_allocated: bool,
-    pub fec_codec: FecCodec,
     pub fec_redundancy_bps: u16,
     pub optimizer_x: f64,
     pub optimizer_y: f64,
@@ -68,10 +67,9 @@ impl Default for ConnectionStats {
             cid: 0,
             mode: AdtpMode::Fec,
             dial: 0,
-            negotiated_version: ADTP_VERSION_1,
+            negotiated_version: ADTP_VERSION,
             cipher_suite: CipherSuite::None,
             fec_allocated: true,
-            fec_codec: FecCodec::RlcGf256,
             fec_redundancy_bps: 0,
             optimizer_x: 1.0,
             optimizer_y: 0.0,
@@ -215,16 +213,6 @@ fn features(streams: StreamRecovery) -> u8 {
 
 pub(super) fn client_capabilities(cfg: &ClientConfig) -> Capabilities {
     Capabilities {
-        fec_codecs: if cfg.mode.is_retransmit() {
-            vec![FecCodec::None]
-        } else {
-            vec![
-                cfg.fec.codec,
-                FecCodec::RlcGf256,
-                FecCodec::XorTail,
-                FecCodec::RsBlock,
-            ]
-        },
         fec_policy: if cfg.mode.is_retransmit() {
             FecPolicy::Off
         } else {
@@ -247,16 +235,6 @@ pub(super) fn client_capabilities(cfg: &ClientConfig) -> Capabilities {
 
 pub(super) fn server_capabilities(cfg: &ServerConfig, mode: AdtpMode, dial: i8) -> Capabilities {
     Capabilities {
-        fec_codecs: if mode.is_retransmit() {
-            vec![FecCodec::None]
-        } else {
-            vec![
-                cfg.fec.codec,
-                FecCodec::RlcGf256,
-                FecCodec::XorTail,
-                FecCodec::RsBlock,
-            ]
-        },
         fec_policy: if mode.is_retransmit() {
             FecPolicy::Off
         } else {

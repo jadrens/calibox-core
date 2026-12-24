@@ -24,6 +24,6 @@ The handshake timeout, in milliseconds. Default value is `5000`. Must be `>= 100
 
 **`protocol-version`**: `integer`
 
-The ADTP protocol version. Default value is `1`.
+The ADTP protocol version. Default value is `2`. Both ends must use the same version. Version 1 is no longer supported.
 
 > Tip: [`config.on-unprivileged`](/docs/config/config/#config-on-unprivileged) controls what happens without privileges. The node can fail, fall back to `adtp-udp`, fall back to TCP, or be disabled.

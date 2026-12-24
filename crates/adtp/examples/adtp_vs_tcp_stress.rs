@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow};
 use calibox_adtp::carrier::{CarrierFuture, PacketCarrier};
 use calibox_adtp::{
-    CarrierKind, CcAlgo, CipherSuite, ClientConfig, FecCodec, FecPolicy, AdtpClientPool,
+    CarrierKind, CcAlgo, CipherSuite, ClientConfig, FecPolicy, AdtpClientPool,
     AdtpListener, AdtpMode, ServerConfig, SimdMode,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -571,7 +571,6 @@ async fn run_adtp_server(listen: &str, adtp_mode: AdtpMode, dial: i8) -> Result<
         ..Default::default()
     };
     if adtp_mode == AdtpMode::Fec {
-        cfg.fec.codec = FecCodec::RlcGf256;
         cfg.fec.policy = FecPolicy::Auto;
         cfg.fec.max_window = 32;
     } else {
@@ -637,7 +636,6 @@ async fn run_adtp_client(
         ..Default::default()
     };
     if adtp_mode == AdtpMode::Fec {
-        cfg.fec.codec = FecCodec::RlcGf256;
         cfg.fec.policy = FecPolicy::Auto;
         cfg.fec.max_window = 32;
     } else {
@@ -857,7 +855,6 @@ async fn run_b3_stress() -> Result<()> {
         cipher: CipherSuite::None,
         ..Default::default()
     };
-    scfg.fec.codec = FecCodec::RlcGf256;
     scfg.fec.policy = FecPolicy::Auto;
     scfg.fec.max_window = 32;
     let listener = AdtpListener::with_carrier(scfg, server_carrier)?;
@@ -886,7 +883,6 @@ async fn run_b3_stress() -> Result<()> {
         handshake_timeout_ms: 10_000,
         ..Default::default()
     };
-    ccfg.fec.codec = FecCodec::RlcGf256;
     ccfg.fec.policy = FecPolicy::Auto;
     ccfg.fec.max_window = 32;
 

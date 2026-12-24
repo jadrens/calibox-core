@@ -34,10 +34,10 @@ pub mod wire;
 pub use carrier::{PacketCarrier, bind_carrier};
 pub use config::{
     AdtpMode, AdtpPerf, CarrierKind, CarrierOptions, CcAlgo, CipherSuite, ClientConfig,
-    CongestionConfig, EbpfObject, FecCodec, FecConfig, FecPolicy, MtuConfig, PerfProfile,
+    CongestionConfig, EbpfObject, FecConfig, FecPolicy, MtuConfig, PerfProfile,
     ServerConfig, SimdMode, Startup, StartupOverrides, StreamRecovery, TunIpCidr,
 };
-pub use crypto::{ADTP_SHORT_VER_1, ADTP_VERSION_1, ADTP_VERSION_NEGOTIATION, BASE_HDR_LEN};
+pub use crypto::{ADTP_SHORT_VER, ADTP_VERSION, ADTP_VERSION_NEGOTIATION, BASE_HDR_LEN};
 pub use engine::{
     AdtpClientPool, AdtpClientPool as ClientPool, AdtpConnection, AdtpListener,
     AdtpListener as Listener, ConnectionStats,

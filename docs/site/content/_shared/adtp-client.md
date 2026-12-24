@@ -24,6 +24,6 @@
 
 **`protocol-version`**: `integer`
 
-ADTP 协议版本号．默认为 `1`．
+ADTP 协议版本号．默认为 `2`．两端必须使用相同的版本，版本 1 已不再支持．
 
 > 提示：客户端没有特权时，可以通过 [`config.on-unprivileged`](/docs/config/config/#config-on-unprivileged) 选择报错、回落到 `adtp-udp`、回落到 TCP 或禁用该节点．

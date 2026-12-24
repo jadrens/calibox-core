@@ -273,25 +273,18 @@ impl ConnDriver {
             }
         }
 
-        let mut repair_pacer_deadline = None;
-        // Pace queued FEC repair packets strictly through EDT pacer (never burst repairs
-        // back-to-back into shallow token-bucket policers).
-        while !self.pending_repairs.is_empty() {
-            let pacing_bps = self.pacer.rate(self.ctrl.pacing_rate_bps());
-            let pacer_now = Instant::now();
-            if pacing_bps < 500_000_000 {
-                let wait = self.pacer.peek_wait(pacer_now);
-                if wait > Duration::from_micros(500) {
-                    repair_pacer_deadline = Some(pacer_now + wait.min(Duration::from_millis(25)));
-                    break;
-                }
-            }
-            if let Some(rep) = self.pending_repairs.pop_front() {
-                self.send_fec_repair(rep).await;
-            }
+        if let ModeController::Fec { fec_enc, .. } = &mut self.ctrl
+            && let Some(repair) = fec_enc.tail_repair(now)
+        {
+            self.pending_repairs.push_back(repair);
         }
+        let repair_pacer_deadline = self.send_due_repairs().await;
 
-        let budget = self.max_frame_budget();
+        let budget = if self.protects() {
+            self.protected_budget()
+        } else {
+            self.max_frame_budget()
+        };
         let mut burst_sent = 0usize;
         self.pacer_deadline = repair_pacer_deadline;
 
@@ -440,6 +433,28 @@ impl ConnDriver {
                 break;
             }
 
+            // Short new data beside bulk traffic that runs without repairs.
+            let selective = if has_new_data
+                && !self.protects()
+                && self.coded.is_none()
+                && self.tx_plain_buf.len() * 2 < budget
+                && let ModeController::Fec {
+                    fec_policy: FecPolicy::Auto,
+                    optimizer,
+                    selective_fec_budget_bytes,
+                    ..
+                } = &self.ctrl
+            {
+                let affordable = *selective_fec_budget_bytes / (self.tx_plain_buf.len() as i64 + 64);
+                optimizer.selective_short_fec_repairs().min(affordable.max(0) as usize)
+            } else {
+                0
+            };
+            let protected = selective > 0 || (ack_eliciting && self.protects());
+            if protected && let ModeController::Fec { fec_enc, .. } = &self.ctrl {
+                Frame::FecSource { sn: fec_enc.next_sn() }.encode(&mut self.tx_plain_buf);
+            }
+
             let pn = self.arq.alloc_pn();
             let mut flags = if self.spin_bit { FLAG_SPIN } else { 0 };
             if ack_eliciting {
@@ -475,7 +490,7 @@ impl ConnDriver {
                 && self.retransmit_queue.is_empty()
                 && self.ctrl_queue.is_empty()
                 && self.datagram_queue.is_empty()
-                && !matches!(&self.ctrl, ModeController::Fec { fec_enc, .. } if fec_enc.active())
+                && !protected
                 && self.mux.has_sendable_data()
             {
                 let (sent, failed) = self
@@ -506,57 +521,25 @@ impl ConnDriver {
             }
             self.record_sent(packet, has_data_frame, has_new_data, pacing_bps);
 
-            let mut repairs = if let ModeController::Fec { fec_enc, .. } = &mut self.ctrl
-                && (ack_eliciting || fec_enc.window_len() > 0)
-            {
-                fec_enc.on_source_packet(pn, &self.tx_plain_buf)
-            } else {
-                Vec::new()
-            };
-            // Selective single-packet FEC for short/interactive new data packets when bulk
-            // traffic on the same connection is running ARQ-only.
-            if has_new_data
-                && self.tx_plain_buf.len() * 2 < budget
+            if protected
                 && let ModeController::Fec {
                     fec_enc,
-                    fec_policy,
-                    last_redundancy_bps,
-                    optimizer,
                     selective_fec_budget_bytes,
                     ..
                 } = &mut self.ctrl
-                && *fec_policy == FecPolicy::Auto
-                && *last_redundancy_bps == 0
             {
-                let n_sel = optimizer.selective_short_fec_repairs();
-                for _ in 0..n_sel {
-                    if *selective_fec_budget_bytes >= wire_len as i64
-                        && let Some(rep) =
-                            fec_enc.emit_single_packet_repair(pn, &self.tx_plain_buf)
-                    {
-                        *selective_fec_budget_bytes -= wire_len as i64;
-                        repairs.push(rep);
-                    } else {
-                        break;
+                fec_enc.push(pn, &self.tx_plain_buf, pacer_now);
+                while let Some(repair) = fec_enc.next_repair() {
+                    self.pending_repairs.push_back(repair);
+                }
+                for _ in 0..selective {
+                    if let Some(repair) = fec_enc.repair() {
+                        *selective_fec_budget_bytes -= repair.payload.len() as i64;
+                        self.pending_repairs.push_back(repair);
                     }
                 }
-            }
-
-            for rep in repairs {
-                let r_pacing = self.pacer.rate(self.ctrl.pacing_rate_bps());
-                let r_now = Instant::now();
-                let r_wait = if r_pacing < 500_000_000 {
-                    self.pacer.peek_wait(r_now)
-                } else {
-                    Duration::ZERO
-                };
-                if r_wait <= Duration::from_micros(500) {
-                    self.send_fec_repair(rep).await;
-                } else {
-                    self.pending_repairs.push_back(rep);
-                    if self.pacer_deadline.is_none() {
-                        self.pacer_deadline = Some(r_now + r_wait.min(Duration::from_millis(25)));
-                    }
+                if let Some(at) = self.send_due_repairs().await {
+                    self.pacer_deadline.get_or_insert(at);
                 }
             }
 
@@ -577,30 +560,6 @@ impl ConnDriver {
                 c.spare.spend(ahead * size);
                 if c.tx.has_repair_due() {
                     self.tx_notify.notify_one();
-                }
-            }
-            let tail_repairs = if truly_draining
-                && let ModeController::Fec { fec_enc, .. } = &mut self.ctrl
-            {
-                fec_enc.flush_tail_repairs()
-            } else {
-                Vec::new()
-            };
-            for rep in tail_repairs {
-                let r_pacing = self.pacer.rate(self.ctrl.pacing_rate_bps());
-                let r_now = Instant::now();
-                let r_wait = if r_pacing < 500_000_000 {
-                    self.pacer.peek_wait(r_now)
-                } else {
-                    Duration::ZERO
-                };
-                if r_wait <= Duration::from_micros(500) {
-                    self.send_fec_repair(rep).await;
-                } else {
-                    self.pending_repairs.push_back(rep);
-                    if self.pacer_deadline.is_none() {
-                        self.pacer_deadline = Some(r_now + r_wait.min(Duration::from_millis(25)));
-                    }
                 }
             }
             self.sync_stats_throttled(Instant::now());
@@ -631,21 +590,28 @@ impl ConnDriver {
         }
     }
 
-    async fn send_fec_repair(&mut self, rep: crate::fec::FecRepairOutput) {
+    /// Send queued repairs as fast as the pacer lets them, never in a burst a policer would
+    /// drop. Returns when to go on if some are left.
+    async fn send_due_repairs(&mut self) -> Option<Instant> {
+        while !self.pending_repairs.is_empty() {
+            if self.pacer.rate(self.ctrl.pacing_rate_bps()) < 500_000_000 {
+                let now = Instant::now();
+                let wait = self.pacer.peek_wait(now);
+                if wait > Duration::from_micros(500) {
+                    return Some(now + wait.min(Duration::from_millis(25)));
+                }
+            }
+            if let Some(repair) = self.pending_repairs.pop_front() {
+                self.send_fec_repair(repair).await;
+            }
+        }
+        None
+    }
+
+    async fn send_fec_repair(&mut self, repair: crate::fec::FecRepair) {
         let r_pn = self.arq.alloc_pn();
         self.tx_plain_buf.clear();
-        self.tx_plain_buf.push(0x0B);
-        self.tx_plain_buf
-            .extend_from_slice(&u32::from(rep.fec_epoch).to_be_bytes());
-        self.tx_plain_buf.push(rep.codec.as_u8());
-        crate::wire::encode_varint(rep.base_pn, &mut self.tx_plain_buf);
-        self.tx_plain_buf.push(rep.window_len);
-        self.tx_plain_buf
-            .push(((rep.repair_meta >> 16) & 0xFF) as u8);
-        self.tx_plain_buf
-            .extend_from_slice(&((rep.repair_meta & 0xFFFF) as u16).to_be_bytes());
-        crate::wire::encode_varint(rep.repair_payload.len() as u64, &mut self.tx_plain_buf);
-        self.tx_plain_buf.extend_from_slice(&rep.repair_payload);
+        Frame::FecRepair(repair).encode(&mut self.tx_plain_buf);
 
         let r_flags = FLAG_FEC_REPAIR | if self.spin_bit { FLAG_SPIN } else { 0 };
         if seal_short_packet_into(

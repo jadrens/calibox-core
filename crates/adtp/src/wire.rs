@@ -6,9 +6,10 @@
 
 use bytes::Bytes;
 
-use crate::config::{CcAlgo, CipherSuite, FecCodec, FecPolicy, AdtpMode};
+use crate::fec::{FecRepair, MAX_FEC_WINDOW};
+use crate::config::{CcAlgo, CipherSuite, FecPolicy, AdtpMode};
 use crate::crypto::{
-    AEAD_TAG_LEN, BASE_HDR_LEN, DirectionKeys, HANDSHAKE_MAC_LEN, ADTP_SHORT_VER_1, blake3_mac16,
+    AEAD_TAG_LEN, BASE_HDR_LEN, DirectionKeys, HANDSHAKE_MAC_LEN, ADTP_SHORT_VER, blake3_mac16,
     decode_pn_u32,
 };
 use crate::error::{AdtpError, Result};
@@ -192,7 +193,7 @@ pub const fn compute_chk2(byte0: u8, flags6: u8) -> u8 {
 /// - `Bytes 6..10`: `packet_number: u32` (big-endian)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PacketHeader {
-    /// 4-bit protocol version (`ADTP_SHORT_VER_1 = 1` for v1).
+    /// 4-bit protocol version (`ADTP_SHORT_VER`).
     pub ver: u8,
     pub pkt_type: PacketType,
     /// Whether an Extension Area (`ext_len: u16` + TLVs) immediately follows byte 10.
@@ -368,7 +369,6 @@ pub fn find_ext(tlvs: &[ExtTlv], ty: u16) -> Option<&[u8]> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Capabilities {
-    pub fec_codecs: Vec<FecCodec>,
     pub fec_policy: FecPolicy,
     pub fec_max_window: u8,
     pub cc_algos: Vec<CcAlgo>,
@@ -392,7 +392,6 @@ pub const FEATURE_CODED_STREAMS: u8 = 1 << 0;
 impl Default for Capabilities {
     fn default() -> Self {
         Self {
-            fec_codecs: vec![FecCodec::RlcGf256, FecCodec::XorTail, FecCodec::RsBlock],
             fec_policy: FecPolicy::Auto,
             fec_max_window: 32,
             cc_algos: vec![CcAlgo::Bbr3, CcAlgo::Copa],
@@ -412,10 +411,6 @@ impl Default for Capabilities {
 
 impl Capabilities {
     pub fn encode(&self, out: &mut Vec<u8>) {
-        out.push(self.fec_codecs.len() as u8);
-        for c in &self.fec_codecs {
-            out.push(c.as_u8());
-        }
         out.push(self.fec_policy.as_u8());
         out.push(self.fec_max_window);
         out.push(self.cc_algos.len() as u8);
@@ -439,14 +434,6 @@ impl Capabilities {
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
         let mut pos = 0;
-        let n_fec = read_u8(buf, &mut pos)? as usize;
-        let mut fec_codecs = Vec::with_capacity(n_fec);
-        for _ in 0..n_fec {
-            let b = read_u8(buf, &mut pos)?;
-            if let Some(c) = FecCodec::from_u8(b) {
-                fec_codecs.push(c);
-            }
-        }
         let fec_policy = FecPolicy::from_u8(read_u8(buf, &mut pos)?)
             .ok_or_else(|| AdtpError::Wire("invalid fec_policy".into()))?;
         let fec_max_window = read_u8(buf, &mut pos)?;
@@ -483,7 +470,6 @@ impl Capabilities {
             0
         };
         Ok(Self {
-            fec_codecs,
             fec_policy,
             fec_max_window,
             cc_algos,
@@ -754,7 +740,7 @@ pub fn seal_server_hello(
         flags |= FLAG_ENCRYPTED;
     }
     let hdr = PacketHeader {
-        ver: ADTP_SHORT_VER_1,
+        ver: ADTP_SHORT_VER,
         pkt_type: PacketType::Init,
         ext: true,
         flags,
@@ -948,7 +934,7 @@ pub fn open_version_negotiation(pkt: &[u8]) -> Result<(PacketHeader, VersionNego
 /// Seal a `RETRY` packet (`PacketType::Retry`, `ext = 1`).
 pub fn seal_retry_packet(cid: u32, retry: &RetryPacket) -> Result<Vec<u8>> {
     let hdr = PacketHeader {
-        ver: ADTP_SHORT_VER_1,
+        ver: ADTP_SHORT_VER,
         pkt_type: PacketType::Retry,
         ext: true,
         flags: 0,
@@ -1010,7 +996,7 @@ pub fn seal_short_packet_into(
         f |= FLAG_ENCRYPTED;
     }
     let hdr = PacketHeader {
-        ver: ADTP_SHORT_VER_1,
+        ver: ADTP_SHORT_VER,
         pkt_type: PacketType::Short,
         ext: false,
         flags: f,
@@ -1073,7 +1059,7 @@ pub fn open_short_packet_into<'a>(
 
     // Validate chk2 + version + pkt_type BEFORE decryption (HP only masks bytes 6..10).
     let pre_hdr = PacketHeader::decode(&hdr_bytes)?;
-    if pre_hdr.ver != ADTP_SHORT_VER_1 {
+    if pre_hdr.ver != ADTP_SHORT_VER {
         return Err(AdtpError::Wire(format!(
             "unexpected short header version {}",
             pre_hdr.ver
@@ -1121,7 +1107,7 @@ pub fn open_short_packet_bytes(
     hdr_bytes.copy_from_slice(&pkt[..BASE_HDR_LEN]);
 
     let pre_hdr = PacketHeader::decode(&hdr_bytes)?;
-    if pre_hdr.ver != ADTP_SHORT_VER_1 {
+    if pre_hdr.ver != ADTP_SHORT_VER {
         return Err(AdtpError::Wire(format!(
             "unexpected short header version {}",
             pre_hdr.ver
@@ -1239,14 +1225,11 @@ pub enum Frame {
         d_p95_us: u32,
         rank_deficit: u16,
     },
-    FecRepair {
-        epoch_id: u32,
-        codec: FecCodec,
-        base_pn: u64,
-        window_size: u8,
-        repair_index: u8,
-        seed: u16,
-        payload: Vec<u8>,
+    /// Combination of the protected packets `first_sn .. first_sn + len`.
+    FecRepair(FecRepair),
+    /// Marks a protected packet and carries its number, counted per direction from 0.
+    FecSource {
+        sn: u64,
     },
     /// Lightweight runtime dial update (`dial ∈ [-100, 100]`).
     DialUpdate {
@@ -1297,7 +1280,7 @@ impl Frame {
     pub fn is_fec_only(&self) -> bool {
         matches!(
             self,
-            Frame::FecAck { .. } | Frame::FecRepair { .. } | Frame::DialUpdate { .. }
+            Frame::FecAck { .. } | Frame::FecRepair(_) | Frame::DialUpdate { .. }
         )
     }
 
@@ -1409,24 +1392,17 @@ impl Frame {
                 out.extend_from_slice(&d_p95_us.to_be_bytes());
                 out.extend_from_slice(&rank_deficit.to_be_bytes());
             }
-            Frame::FecRepair {
-                epoch_id,
-                codec,
-                base_pn,
-                window_size,
-                repair_index,
-                seed,
-                payload,
-            } => {
+            Frame::FecRepair(repair) => {
                 out.push(0x0B);
-                out.extend_from_slice(&epoch_id.to_be_bytes());
-                out.push(codec.as_u8());
-                encode_varint(*base_pn, out);
-                out.push(*window_size);
-                out.push(*repair_index);
-                out.extend_from_slice(&seed.to_be_bytes());
-                encode_varint(payload.len() as u64, out);
-                out.extend_from_slice(payload);
+                encode_varint(repair.first_sn, out);
+                out.push(repair.len);
+                out.extend_from_slice(&repair.seed.to_be_bytes());
+                encode_varint(repair.payload.len() as u64, out);
+                out.extend_from_slice(&repair.payload);
+            }
+            Frame::FecSource { sn } => {
+                out.push(0x11);
+                encode_varint(*sn, out);
             }
             Frame::DialUpdate { seq, dial } => {
                 out.push(0x0C);
@@ -1598,25 +1574,19 @@ impl Frame {
                 })
             }
             0x0B => {
-                let epoch_id = read_u32(buf, pos)?;
-                let codec = FecCodec::from_u8(read_u8(buf, pos)?)
-                    .ok_or_else(|| AdtpError::Wire("invalid FEC codec in FecRepair".into()))?;
-                let base_pn = read_varint_at(buf, pos)?;
-                let window_size = read_u8(buf, pos)?;
-                let repair_index = read_u8(buf, pos)?;
+                let first_sn = read_varint_at(buf, pos)?;
+                let len = read_u8(buf, pos)?;
                 let seed = read_u16(buf, pos)?;
-                let len = read_varint_at(buf, pos)? as usize;
-                let payload = read_bytes(buf, pos, len)?.to_vec();
-                Ok(Frame::FecRepair {
-                    epoch_id,
-                    codec,
-                    base_pn,
-                    window_size,
-                    repair_index,
-                    seed,
-                    payload,
-                })
+                if len == 0 || usize::from(len) > MAX_FEC_WINDOW {
+                    return Err(AdtpError::Wire("invalid window in FecRepair".into()));
+                }
+                let size = read_varint_at(buf, pos)? as usize;
+                let payload = Bytes::copy_from_slice(read_bytes(buf, pos, size)?);
+                Ok(Frame::FecRepair(FecRepair { first_sn, len, seed, payload }))
             }
+            0x11 => Ok(Frame::FecSource {
+                sn: read_varint_at(buf, pos)?,
+            }),
             0x0C => {
                 let seq = read_u32(buf, pos)?;
                 let dial = read_u8(buf, pos)? as i8;
@@ -1747,12 +1717,12 @@ pub fn encode_pmtud_ping_padding(target_payload_len: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::{EarlyKeys, ADTP_VERSION_1, derive_handshake_mac_keys, generate_x25519_keypair};
+    use crate::crypto::{EarlyKeys, ADTP_VERSION, derive_handshake_mac_keys, generate_x25519_keypair};
 
     #[test]
     fn unified_10b_header_chk2_and_mode_bit() {
         let h_fec = PacketHeader {
-            ver: ADTP_SHORT_VER_1,
+            ver: ADTP_SHORT_VER,
             pkt_type: PacketType::Short,
             ext: false,
             flags: FLAG_SPIN | FLAG_ACK_ELICITING,
@@ -1827,15 +1797,15 @@ mod tests {
         let nonce = [0x11u8; 16];
         let (_, c_pk) = generate_x25519_keypair();
         let (_, s_pk) = generate_x25519_keypair();
-        let (c2s_mac, s2c_mac) = derive_handshake_mac_keys(&psk, &nonce, ADTP_VERSION_1);
+        let (c2s_mac, s2c_mac) = derive_handshake_mac_keys(&psk, &nonce, ADTP_VERSION);
 
         let ch = ClientHello {
             psk_id: 0x1122_3344,
             client_nonce: nonce,
             timestamp_ms: 1_700_000_000_000,
             client_ephemeral_pk: c_pk,
-            client_version: ADTP_VERSION_1,
-            supported_versions: vec![ADTP_VERSION_1],
+            client_version: ADTP_VERSION,
+            supported_versions: vec![ADTP_VERSION],
             mode: AdtpMode::Fec,
             capabilities: Capabilities::default(),
             retry_token: Vec::new(),
@@ -1849,7 +1819,7 @@ mod tests {
         assert!(open_client_hello(&pkt, None, Some(&s2c_mac)).is_err());
 
         // AEAD encrypted ClientHello
-        let early = EarlyKeys::derive(&psk, &nonce, ADTP_VERSION_1);
+        let early = EarlyKeys::derive(&psk, &nonce, ADTP_VERSION);
         let epkt = seal_client_hello(0x2000, &ch, Some(&early.c2s_early), None).unwrap();
         let (_, decoded_ech) = open_client_hello(&epkt, Some(&early.c2s_early), None).unwrap();
         assert_eq!(decoded_ech, ch);
@@ -1857,7 +1827,7 @@ mod tests {
         let sh = ServerHello {
             psk_id: 0x1122_3344,
             server_ephemeral_pk: s_pk,
-            selected_version: ADTP_VERSION_1,
+            selected_version: ADTP_VERSION,
             selected_cipher: CipherSuite::None,
             selected_mode: AdtpMode::Retransmit,
             selected_dial: -50,
@@ -1913,15 +1883,13 @@ mod tests {
                 d_p95_us: 28_500,
                 rank_deficit: 1,
             },
-            Frame::FecRepair {
-                epoch_id: 7,
-                codec: FecCodec::RlcGf256,
-                base_pn: 190,
-                window_size: 10,
-                repair_index: 0,
+            Frame::FecRepair(FecRepair {
+                first_sn: 190,
+                len: 10,
                 seed: 42,
-                payload: vec![9; 16],
-            },
+                payload: vec![9; 16].into(),
+            }),
+            Frame::FecSource { sn: 1 << 20 },
             Frame::DialUpdate { seq: 3, dial: -75 },
             Frame::StopSending {
                 stream_id: 6,

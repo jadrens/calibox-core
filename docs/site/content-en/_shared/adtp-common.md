@@ -40,11 +40,9 @@ This option requires `auto`/`bbr3` and `ml-startup: false`. `warm-cap-kib` must 
 
 The FEC settings. Optional. This option is only valid in `fec` mode. Fields:
 
-- `codec`: `rlc-gf256`, `rs-block`, `xor-tail` or `none`. Default value is `rlc-gf256`.
 - `policy`: `auto`, `fixed` or `off`. Default value is `auto`.
-- `max-window`: the valid range is `1–64`. Default value is `32`.
+- `max-window`: the most packets one repair packet covers. The valid range is `1–64`. Default value is `64`. `fec-max-window` in `perf` also limits it.
 - `fixed-redundancy-bps`: the redundancy with `policy: fixed`, in hundredths of a percent. The valid range is `0–10000`. Default value is `2000`, which is 20%.
-- `fixed-k` / `fixed-m`: the data and repair packets of each block, for `codec: rs-block` with `policy: fixed`. The defaults are `10` and `3`. Their sum is at most `64`.
 - `recovery`: how redundancy is decided when `policy` is `auto`. Default value is `analytic`. Available values:
   - `analytic`: retransmission only while the sender is backlogged, and the `legacy` rule otherwise.
   - `legacy`: redundancy based on `dial` and the measured loss.
