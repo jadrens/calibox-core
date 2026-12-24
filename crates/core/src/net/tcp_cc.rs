@@ -64,6 +64,15 @@ pub(super) fn should_warn_overrides_ignored(
         && (!active.is_some_and(|name| name.starts_with("cb_bbr")) || !overrides_applied)
 }
 
+/// The key that separates the path history of one node from the others. It is the same in every
+/// run, because the history outlives the process.
+pub fn congestion_scope(kind: &str, name: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    (kind, name).hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Apply `cc` to this TCP leg only and return the algorithm now in effect, or
 /// `None` when every candidate failed and the system default remains.
 /// `scope` separates this node's path history from other nodes.
@@ -95,7 +104,7 @@ pub fn apply_tcp_congestion(
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod tcp_cc {
     use super::{BbrOverrides, BbrProfile, CcImpl, TcpCongestion};
-    use crate::net::monitor::network_generation;
+    use crate::net::monitor::network_key;
     use std::os::fd::AsRawFd;
     use tokio::net::TcpStream;
 
@@ -355,7 +364,7 @@ mod tcp_cc {
                     let (rate, gain) = brutal.unwrap_or_default();
                     let opt = CbccOpt {
                         scope,
-                        generation: network_generation(),
+                        generation: network_key(),
                         brutal_rate: rate,
                         brutal_gain: gain,
                         flags: if warm { CBCC_F_WARM } else { 0 },
