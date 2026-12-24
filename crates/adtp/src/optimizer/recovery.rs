@@ -100,12 +100,13 @@ impl UtilityOptimizer {
     /// Repairs per packet. A sender with little to send gets more than the loss takes, repairs
     /// included: 20% on top is only 17% of what is sent, too little for 20% loss.
     pub fn repair_share(&self) -> f64 {
-        if self.y <= 0.0 || !self.last_app_limited {
-            return self.y;
+        let y = self.decision().y;
+        if y <= 0.0 || !self.last_app_limited || !self.last_unqueued {
+            return y;
         }
         let p = self.effective_loss().min(0.5);
         let needed = 1.25 * p / (1.0 - p) + 0.02;
-        self.y.max(needed.min(dial_redundancy_cap(self.dial)))
+        y.max(needed.min(dial_redundancy_cap(self.dial)))
     }
 
     /// Number of single-packet selective FEC repairs to emit for a short/interactive packet

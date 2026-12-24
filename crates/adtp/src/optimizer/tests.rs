@@ -1549,3 +1549,22 @@ fn startup_accepts_high_loss_only_if_it_did_not_come_with_the_rate() {
     assert!(random_after([20, 20, 22]));
     assert!(!random_after([0, 0, 22]));
 }
+
+/// Bulk traffic relies on retransmission: a loss estimate alone must not bring repairs back.
+#[test]
+fn repair_share_covers_loss_only_when_the_plan_repairs() {
+    let mut opt = UtilityOptimizer::new(0, 1300, 16);
+    opt.p_base = 0.2;
+    opt.p_slow = 0.2;
+    opt.p_fast = 0.2;
+    opt.y = 0.1;
+    opt.last_app_limited = true;
+    opt.last_unqueued = true;
+    opt.plan.y = 0.0;
+    assert_eq!(opt.repair_share(), 0.0);
+    opt.plan.y = 0.1;
+    let y = opt.repair_share();
+    assert!(y / (1.0 + y) > 0.2, "{y}");
+    opt.last_app_limited = false;
+    assert_eq!(opt.repair_share(), opt.decision().y);
+}
