@@ -587,7 +587,8 @@ impl ArqSender {
                 let post_idle_ack_us = now.saturating_duration_since(first_ack_at).as_micros() as u64;
                 let post_idle_bytes = delivered.saturating_sub(first_ack_bytes);
                 let send_us = send_elapsed.as_micros() as u64;
-                if post_idle_ack_us >= min_interval_us && send_us >= min_interval_us {
+                let post_idle_min_us = 2_000u64;
+                if post_idle_ack_us >= post_idle_min_us && send_us >= post_idle_min_us {
                     let send_rate = (u128::from(delivered) * 1_000_000) / u128::from(send_us);
                     let ack_rate =
                         (u128::from(post_idle_bytes) * 1_000_000) / u128::from(post_idle_ack_us);
