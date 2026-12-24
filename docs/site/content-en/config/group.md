@@ -41,7 +41,7 @@ Whether to hide the group. This option is only valid for `dialer` groups. Defaul
 
 **`switch-behavior`**: `string`
 
-How active connections through this group are handled when the selected outbound changes. Default value is `reset-conn`. The alias `switch-behaviour` is also accepted. Available values:
+How active connections through this group are handled when the selected outbound changes. Default value is `reset-conn`. Available values:
 
 - `reset-conn`: resets the active connections that depend on this group, so clients reconnect through the new outbound.
 - `keep-conn`: keeps existing connections on the previous outbound. Only new connections use the new selection.

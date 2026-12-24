@@ -105,7 +105,7 @@ pub(crate) struct SelectStore {
 
 impl SelectStore {
     pub(crate) fn open(data_dir: &Path) -> Result<Self> {
-        let mut conn = open_db(
+        let conn = open_db(
             data_dir,
             "select.db",
             "FULL",
@@ -120,7 +120,6 @@ impl SelectStore {
                 updated_at INTEGER NOT NULL
             );",
         )?;
-        migrate_legacy_selections_json(&mut conn, data_dir)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -183,52 +182,6 @@ impl SelectStore {
         }
         Ok(())
     }
-}
-
-fn migrate_legacy_selections_json(conn: &mut Connection, data_dir: &Path) -> Result<()> {
-    let has_rows: i64 = conn
-        .query_row("SELECT EXISTS(SELECT 1 FROM group_selections)", [], |row| {
-            row.get(0)
-        })
-        .optional()?
-        .unwrap_or(0);
-    if has_rows != 0 {
-        return Ok(());
-    }
-    let legacy_path = data_dir.join("selections.json");
-    if !legacy_path.is_file() {
-        return Ok(());
-    }
-    let raw = match std::fs::read_to_string(&legacy_path) {
-        Ok(content) => content,
-        Err(err) => {
-            tracing::warn!(%err, path = %legacy_path.display(), "failed to read legacy selections.json");
-            return Ok(());
-        }
-    };
-    let saved: BTreeMap<String, String> = match serde_json::from_str(&raw) {
-        Ok(map) => map,
-        Err(err) => {
-            tracing::warn!(%err, path = %legacy_path.display(), "ignoring invalid legacy selections.json");
-            return Ok(());
-        }
-    };
-    if saved.is_empty() {
-        return Ok(());
-    }
-    let tx = conn.transaction()?;
-    let ts = now_epoch();
-    {
-        let mut stmt = tx.prepare(
-            "INSERT OR IGNORE INTO group_selections (group_name, member_name, updated_at)
-             VALUES (?1, ?2, ?3)",
-        )?;
-        for (group, member) in saved {
-            stmt.execute(params![group, member, ts])?;
-        }
-    }
-    tx.commit()?;
-    Ok(())
 }
 
 /// Persisted subset of `PATCH /configs` runtime switches (`data-dir/config.db`).
@@ -1644,25 +1597,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn select_store_persists_selections_overrides_and_migrates_legacy_json() -> Result<()> {
+    fn select_store_persists_selections_and_overrides() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        std::fs::write(
-            dir.path().join("selections.json"),
-            r#"{"pick":"node-b","other":"node-c"}"#,
-        )?;
-
         {
             let store = SelectStore::open(dir.path())?;
-            let groups = store.load_group_selections()?;
-            assert_eq!(groups.get("pick").map(String::as_str), Some("node-b"));
-            assert_eq!(groups.get("other").map(String::as_str), Some("node-c"));
-
             store.set_group_selection("pick", "node-a")?;
             store.set_dialer_override("edge", Some("relay-1"))?;
         }
 
         let reopened = SelectStore::open(dir.path())?;
-        // Migration must not overwrite newer DB entries on reopen.
         assert_eq!(
             reopened
                 .load_group_selections()?

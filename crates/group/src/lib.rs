@@ -1,8 +1,7 @@
 use anyhow::{Context, Result, ensure};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
-use std::{fs::File, io::ErrorKind, path::PathBuf};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SwitchBehavior {
@@ -34,7 +33,7 @@ pub struct Group {
     pub proxies: Vec<String>,
     #[serde(rename = "enable-hidden")]
     pub hidden: Option<bool>,
-    #[serde(default, rename = "switch-behavior", alias = "switch-behaviour")]
+    #[serde(default, rename = "switch-behavior")]
     pub switch_behavior: SwitchBehavior,
 }
 
@@ -42,8 +41,6 @@ pub struct Groups {
     nodes: HashSet<String>,
     choices: BTreeMap<String, Vec<String>>,
     behaviors: BTreeMap<String, SwitchBehavior>,
-    store: Option<PathBuf>,
-    writer: Mutex<()>,
     selected: RwLock<BTreeMap<String, String>>,
 }
 impl Groups {
@@ -97,8 +94,6 @@ impl Groups {
         }
         Ok(Self {
             nodes: all,
-            store: None,
-            writer: Mutex::new(()),
             choices,
             behaviors,
             selected: RwLock::new(selected),
@@ -126,20 +121,6 @@ impl Groups {
         path.reverse();
         Ok(path)
     }
-    pub fn with_store(mut self, path: PathBuf) -> Result<Self> {
-        let saved: BTreeMap<String, String> = match File::open(&path) {
-            Ok(file) => serde_json::from_reader(file).context("invalid group selection file")?,
-            Err(error) if error.kind() == ErrorKind::NotFound => BTreeMap::new(),
-            Err(error) => return Err(error.into()),
-        };
-        for (name, member) in saved {
-            if self.has_member(&name, &member) {
-                self.selected.get_mut().insert(name, member);
-            }
-        }
-        self.store = Some(path);
-        Ok(self)
-    }
 
     /// Restore persisted group selections that still exist and are valid members.
     pub fn restore(&mut self, saved: impl IntoIterator<Item = (String, String)>) {
@@ -163,19 +144,7 @@ impl Groups {
 
     pub fn select(&self, name: &str, member: &str) -> Result<()> {
         ensure!(self.has_member(name, member), "not a group member");
-        // Serialize writers without making the forwarding path wait for disk I/O.
-        let _writer = self.writer.lock();
-        let mut next = self.selected.read().clone();
-        next.insert(name.into(), member.into());
-        if let Some(path) = &self.store {
-            let parent = path.parent().context("invalid selection path")?;
-            std::fs::create_dir_all(parent)?;
-            let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-            serde_json::to_writer(&mut tmp, &next)?;
-            tmp.as_file().sync_all()?;
-            tmp.persist(path)?;
-        }
-        *self.selected.write() = next;
+        self.selected.write().insert(name.into(), member.into());
         Ok(())
     }
     pub fn switch_behavior(&self, name: &str) -> Option<SwitchBehavior> {
@@ -207,11 +176,9 @@ fn reject_unselected_loop_and_reselect() {
 }
 
 #[test]
-fn restore_valid_members_and_reject_failed_writes() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("choices.json");
+fn restores_only_valid_members() {
     let load = |second: &str| {
-        Groups::new(
+        let mut groups = Groups::new(
             [],
             vec![Group {
                 name: "pool".into(),
@@ -221,18 +188,12 @@ fn restore_valid_members_and_reject_failed_writes() {
                 proxies: vec!["DIRECT".into(), second.into()],
             }],
         )
-        .unwrap()
-        .with_store(path.clone())
-        .unwrap()
+        .unwrap();
+        groups.restore([("pool".to_owned(), "REJECT".to_owned())]);
+        groups
     };
-    load("REJECT").select("pool", "REJECT").unwrap();
-    let restored = load("REJECT");
-    assert_eq!(restored.chains("pool").unwrap(), ["REJECT", "pool"]);
+    assert_eq!(load("REJECT").chains("pool").unwrap(), ["REJECT", "pool"]);
     assert_eq!(load("DIRECT").resolve("pool").unwrap(), "DIRECT");
-    std::fs::remove_file(&path).unwrap();
-    std::fs::create_dir(&path).unwrap();
-    assert!(restored.select("pool", "DIRECT").is_err());
-    assert_eq!(restored.resolve("pool").unwrap(), "REJECT");
 }
 
 #[test]
@@ -273,7 +234,7 @@ fn builtin_direct_and_reject_can_be_overridden_without_duplicates() {
 }
 
 #[test]
-fn switch_behavior_defaults_to_reset_and_supports_aliases() {
+fn switch_behavior_defaults_to_reset() {
     let def: Group = serde_json::from_value(serde_json::json!({
         "name": "g1",
         "type": "select",
@@ -295,7 +256,7 @@ fn switch_behavior_defaults_to_reset_and_supports_aliases() {
     let trans: Group = serde_json::from_value(serde_json::json!({
         "name": "g3",
         "type": "select",
-        "switch-behaviour": "trans-conn",
+        "switch-behavior": "trans-conn",
         "proxies": ["DIRECT"]
     }))
     .unwrap();

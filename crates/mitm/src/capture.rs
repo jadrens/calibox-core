@@ -878,13 +878,6 @@ fn open_capture_db(db_path: &Path) -> Result<Connection> {
          CREATE INDEX IF NOT EXISTS idx_capture_frames_exchange_seq ON capture_frames(exchange_id, seq);",
     )
     .with_context(|| format!("failed to initialize {}", db_path.display()))?;
-    // Databases written before the per-exchange cap may hold unbounded frames.
-    if let Err(error) = conn.execute(
-        "DELETE FROM capture_frames WHERE seq > ?1",
-        params![MAX_PERSISTED_FRAMES_PER_EXCHANGE as i64],
-    ) {
-        tracing::warn!(%error, "failed to prune excess capture frames");
-    }
     Ok(conn)
 }
 
