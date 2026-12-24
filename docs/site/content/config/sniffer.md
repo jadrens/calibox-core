@@ -93,6 +93,8 @@ TCP 连接在握手完成后才能传输数据．因此 calibox 先接受应用�
 
 ![嗅探 TCP 连接的过程](/diagrams/sniffer-tcp.svg)
 
+图中为 `enable-override-destination: true` 的情况．设为 `false` 时先开始匹配 `route`，规则需要域名时才读取．
+
 | 协议 | 域名来源 | 可以读取的原因 |
 | --- | --- | --- |
 | HTTP | `Host` 请求头 | HTTP 不加密 |
@@ -141,7 +143,7 @@ FTP、SMTP、POP3、IMAP、Telnet、MySQL 和 VNC 无法识别．这些协议由
 | `tls` | `[443, 8443]` | 16 KiB | `ClientHello` 中的 SNI，支持单条或多条记录 |
 | `quic` | `[443, 8443]` | 4 个数据报 | 解密 QUIC v1/v2 Initial，读取 `CRYPTO` 帧中的 SNI |
 
-每个连接依次经过 DNS 劫持、Fake-IP 反查、`skip-*` 过滤、嗅探决策和 `route` 匹配．
+每个连接依次经过 DNS 劫持、Fake-IP 反查、`skip-*` 过滤、嗅探决策和 `route` 匹配．`enable-override-destination: false` 时，嗅探在匹配 `route` 的过程中进行，即规则需要域名时．
 
 - `route` 中的 [`PROTOCOL`](/docs/config/route/#xie-yi-shi-bie) 规则检查所有端口，不限于上表的端口，还可识别不含域名的 `dtls`、`ssh`、`dns` 和 `stun`．
 - 对于由服务端先发送数据的协议，读取首段数据时会等待一次 `timeout`．在此类协议的常用端口上，等待首批数据的时间只有约 `10` 毫秒：`21`、`23`、`25`、`110`、`119`、`143`、`587`、`2525`、`3306` 和 `5900–5909`．何时读取由 [`perf.route`](/docs/config/perf/#perf-route) 控制．
