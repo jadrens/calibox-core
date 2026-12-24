@@ -26,6 +26,7 @@ fn default_max_concurrent_try() -> usize {
 pub(crate) const MAX_TLS_RECORD_LEN: usize = 16384;
 const MAX_SPLIT_POINTS: usize = 16;
 const MAX_WRITE_DELAY_MS: u64 = 500;
+const MAX_TCP_DELAY_MS: u64 = 2000;
 const MAX_SIGNED_OFFSET: i32 = 16383;
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1022,6 +1023,70 @@ impl SynBaitOptions {
     }
 }
 
+fn default_tcp_delay_ms() -> u64 {
+    200
+}
+
+/// Tells clients which sites accept HTTP/3, so that they use QUIC instead of TCP.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreferQuicOptions {
+    pub enable: bool,
+    /// How much later TCP connections to these sites start.
+    pub tcp_delay_ms: u64,
+}
+
+impl Default for PreferQuicOptions {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            tcp_delay_ms: default_tcp_delay_ms(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct PreferQuicMap {
+    #[serde(default = "default_true")]
+    enable: bool,
+    #[serde(default = "default_tcp_delay_ms")]
+    tcp_delay_ms: u64,
+}
+
+impl From<bool> for PreferQuicOptions {
+    fn from(enable: bool) -> Self {
+        Self {
+            enable,
+            ..Self::default()
+        }
+    }
+}
+
+impl From<PreferQuicMap> for PreferQuicOptions {
+    fn from(m: PreferQuicMap) -> Self {
+        Self {
+            enable: m.enable,
+            tcp_delay_ms: m.tcp_delay_ms,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PreferQuicOptions {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        deserialize_bool_or_struct::<D, Self, PreferQuicMap>(deserializer)
+    }
+}
+
+impl PreferQuicOptions {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.tcp_delay_ms <= MAX_TCP_DELAY_MS,
+            "prefer-quic.tcp-delay-ms must be <= {MAX_TCP_DELAY_MS}"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct DirectLabOptions {
@@ -1048,6 +1113,8 @@ pub struct DirectLabOptions {
     pub quic_crypto_split: QuicCryptoSplitOptions,
     #[serde(default)]
     pub quic_crypto_bogus_frame: QuicCryptoBogusFrameOptions,
+    #[serde(default)]
+    pub prefer_quic: PreferQuicOptions,
 }
 
 impl DirectLabOptions {
@@ -1074,6 +1141,7 @@ impl DirectLabOptions {
         }
         self.quic_crypto_split.validate()?;
         self.quic_crypto_bogus_frame.validate()?;
+        self.prefer_quic.validate()?;
         self.syn_bait.validate()?;
         ensure!(
             !(self.syn_bait.enable && self.tfo),
