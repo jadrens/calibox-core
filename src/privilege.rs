@@ -1649,12 +1649,11 @@ inbounds:
   - name: hy2-in
     type: hy2
     listen: 0.0.0.0:1443
-    hop-ports: "10050-10060"
+    quic: { hop-ports: "10050-10060" }
     users:
       - { name: u1, password: secret }
     tls:
-      cert: /tmp/cert.pem
-      key: /tmp/key.pem
+      certs: [{ cert-file: /tmp/cert.pem, key-file: /tmp/key.pem }]
 route: ['MATCH,DIRECT']
 "#,
         );
