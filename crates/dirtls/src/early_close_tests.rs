@@ -3,6 +3,7 @@
 use crate::{
     Outbound, Server,
     config::{Id, sample},
+    outbound::OutboundMode,
     relay::{DRAIN_LIMIT, DRAIN_TIMEOUT, close_gracefully},
     vision::Reader,
 };
@@ -381,6 +382,132 @@ async fn failed_target_ends_a_splice_attempt_in_place() -> Result<()> {
     assert!(read_to_end(&mut probe).await?.is_empty());
     assert_eq!(target.load(Ordering::SeqCst), 1);
     assert_eq!(handler.0.load(Ordering::SeqCst), opened);
+    Ok(())
+}
+
+/// Reaches `origin`, or fails without one, only after `delay`.
+struct Slow {
+    delay: Duration,
+    origin: Option<SocketAddr>,
+    abandoned: AtomicUsize,
+}
+#[async_trait::async_trait]
+impl Handler for Slow {
+    async fn connect(&self, _flow: Flow) -> Result<Stream> {
+        struct Pending<'a>(&'a AtomicUsize);
+        impl Drop for Pending<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let pending = Pending(&self.abandoned);
+        sleep(self.delay).await;
+        std::mem::forget(pending);
+        match self.origin {
+            Some(origin) => Ok(Box::new(TcpStream::connect(origin).await?)),
+            None => bail!("no route to host"),
+        }
+    }
+}
+
+/// An origin that reads a ClientHello, sends `answer` and closes.
+async fn origin(answer: &'static [u8], reset: bool) -> Result<SocketAddr> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let _ = socket.read(&mut [0; 16384]).await;
+            let _ = socket.write_all(answer).await;
+            if reset {
+                let _ = socket.set_zero_linger();
+            }
+        }
+    });
+    Ok(address)
+}
+
+const ALERT: &[u8] = &[21, 3, 3, 0, 2, 2, 40];
+
+/// The client gives up on a splice attempt after 10 s, the server on a target
+/// after 15 s. The client must hear from the server before it redials.
+#[tokio::test]
+async fn slow_target_does_not_make_the_client_redial() -> Result<()> {
+    async fn run(origin: Option<SocketAddr>) -> Result<Vec<u8>> {
+        let handler = Arc::new(Slow {
+            delay: Duration::from_secs(11),
+            origin,
+            abandoned: Default::default(),
+        });
+        let (outbound, _, tap, target) = reality(handler.clone()).await?;
+        let mut app = outbound.connect(to(443)).await?;
+        app.write_all(&client_hello()?).await?;
+        let mut data = Vec::new();
+        timeout(Duration::from_secs(20), app.read_to_end(&mut data)).await??;
+        drop(app);
+        assert_orderly(&tap, 1).await?;
+        assert_eq!(handler.abandoned.load(Ordering::SeqCst), 0);
+        assert_eq!(target.load(Ordering::SeqCst), 0);
+        Ok(data)
+    }
+    let origin = origin(ALERT, false).await?;
+    let (reached, failed) = tokio::join!(run(Some(origin)), run(None));
+    assert_eq!(reached?, ALERT);
+    assert!(failed?.is_empty());
+    Ok(())
+}
+
+/// A client that left gets no answer, and its target is not dialed any longer.
+#[tokio::test]
+async fn client_that_leaves_ends_the_splice_attempt() -> Result<()> {
+    let handler = Arc::new(Slow {
+        delay: WAIT * 2,
+        origin: None,
+        abandoned: Default::default(),
+    });
+    let (outbound, server, _, target) = reality(handler.clone()).await?;
+    let OutboundMode::Reality(r) = &outbound.mode else {
+        bail!("not REALITY")
+    };
+    let sealed = r.identity.as_ref().unwrap().mask(
+        &client_hello()?,
+        "origin.example",
+        443,
+        &r.public,
+    )?;
+    let mut client = TcpStream::connect(server).await?;
+    client.write_all(&sealed.record).await?;
+    sleep(Duration::from_millis(300)).await;
+    client.shutdown().await?;
+    let mut data = Vec::new();
+    timeout(Duration::from_secs(3), client.read_to_end(&mut data)).await??;
+    assert!(data.is_empty());
+    assert_eq!(handler.abandoned.load(Ordering::SeqCst), 1);
+    assert_eq!(target.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+/// What the origin answers reaches the application on the first connection.
+#[tokio::test]
+async fn origin_without_a_server_hello_does_not_make_the_client_redial() -> Result<()> {
+    const PARTIAL: &[u8] = &[22, 3, 3, 0, 80, 2, 0];
+    for (answer, reset) in [(ALERT, false), (PARTIAL, false), (b"", false), (b"", true)] {
+        let handler = Arc::new(To(origin(answer, reset).await?));
+        let (outbound, _, tap, target) = reality(handler).await?;
+        for round in 1..=2 {
+            let mut app = outbound.connect(to(443)).await?;
+            app.write_all(&client_hello()?).await?;
+            assert_eq!(read_to_end(&mut app).await?, answer);
+            drop(app);
+            assert_orderly(&tap, round).await?;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let got = relay_socket(outbound, 443, &client_hello()?).await?;
+            assert_eq!(got, answer);
+            assert_orderly(&tap, 3).await?;
+        }
+        assert_eq!(target.load(Ordering::SeqCst), 0);
+    }
     Ok(())
 }
 

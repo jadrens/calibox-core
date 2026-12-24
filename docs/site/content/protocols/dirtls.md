@@ -30,7 +30,7 @@ DirTLS 与标准 Xray-core 的 REALITY、Vision、XHTTP、PQ 加密和 XUDP 互�
 目标为明文端口（21/22/23/25/80/110/143/587/3306/5432/6379/11211/27017）或已识别的服务端先发目标时，客户端直接使用 REALITY / Vision．其余连接最多等待 `350 ms` 以收集应用的 `ClientHello`，然后按以下三条路径处理：
 
 1. 路径 A：拼接原有的 TLS 1.3 连接．源站返回 TLS 1.3 `ServerHello` 时，服务端直接透传并复用已有的双向 TCP 连接，不连接 REALITY `target`．
-2. 路径 B：通过 `UpgradeTag` 原地升级．源站返回 TLS 1.2 `ServerHello` 或 `HelloRetryRequest`，且双方都支持 `UpgradeTag` 时，服务端在既有连接上返回含标签的合成 `ServerHello`，将连接升级为 REALITY TLS 1.3．升级失败时，客户端重新连接 REALITY，并重发保留的首部．服务端无法连接源站时，同样先原地升级，再正常结束连接，客户端不会重拨．
+2. 路径 B：通过 `UpgradeTag` 原地升级．源站返回 TLS 1.2 `ServerHello` 或 `HelloRetryRequest`，且双方都支持 `UpgradeTag` 时，服务端在既有连接上返回含标签的合成 `ServerHello`，将连接升级为 REALITY TLS 1.3．升级失败时，客户端重新连接 REALITY，并重发保留的首部．源站返回 alert、未应答就关闭、无法连接，或 7 秒内没有应答时，服务端同样原地升级，客户端在同一条连接上收到源站的应答或正常的连接结束，不会重拨．客户端提前关闭连接时，服务端停止连接源站，也不再发送数据．
 3. 路径 C：回落到 REALITY．通过认证的连接使用 Chrome 155 指纹新建 REALITY 握手．未授权的探测、SNI 不匹配的连接和重放连接会保留完整的原始分片字节，透明回落至 `target` 或匹配的 `fallbacks`．回落可选用 PROXY protocol v1/v2，以及令牌桶限速 `rxcap`/`txcap`．
 
 ## 核心机制
