@@ -82,7 +82,8 @@ struct cbbr {
 	u32 full_bw;
 	u16 pacing_gain;
 	u16 cwnd_gain;
-	u64 ack_epoch_mstamp;
+	u32 ack_epoch_us; /* low half of the TCP clock */
+	u32 probe_rtt_min_us; /* lowest RTT since probe_rtt_stamp */
 	u16 extra_acked[2];
 	u32 ack_epoch_acked;
 	u8 mode, prev_ca_state, cycle_idx, full_bw_cnt;
@@ -285,8 +286,6 @@ inline_fn void pacing_enable(struct sock *sk)
 		sk->sk_pacing_status = SK_PACING_NEEDED;
 #endif
 }
-
-inline_fn s64 us_delta(u64 t1, u64 t0) { return t1 > t0 ? (s64)(t1 - t0) : 0; }
 
 /* ---------------------------------------------------------------- BBR ---- */
 
@@ -723,11 +722,12 @@ inline_fn void update_ack_aggregation(struct sock *sk, struct cbbr *b,
 				b->extra_acked[0] = 0;
 		}
 	}
-	u32 epoch_us = us_delta(tp->delivered_mstamp, b->ack_epoch_mstamp);
+	s32 epoch = (u32)tp->delivered_mstamp - b->ack_epoch_us;
+	u32 epoch_us = epoch > 0 ? epoch : 0;
 	u32 expected = ((u64)bbr_bw(b) * epoch_us) / BW_UNIT;
 	if (b->ack_epoch_acked <= expected || b->ack_epoch_acked + rs->acked_sacked >= (1U << 20)) {
 		b->ack_epoch_acked = 0;
-		b->ack_epoch_mstamp = tp->delivered_mstamp;
+		b->ack_epoch_us = tp->delivered_mstamp;
 		expected = 0;
 	}
 	b->ack_epoch_acked = min_u32(0xfffff, b->ack_epoch_acked + rs->acked_sacked);
@@ -772,15 +772,22 @@ inline_fn void update_min_rtt(struct sock *sk, struct cbbr *b, const struct cbcc
 {
 	struct tcp_sock *tp = tcp_sk(sk);
 	u32 now = now_ms(tp);
-	bool expired = after(now, b->min_rtt_stamp + p->min_rtt_win_ms);
+	bool expired = after(now, b->probe_rtt_stamp + p->min_rtt_win_ms / 2);
 
+	/* Two filters as in BBRv3. The short one times ProbeRTT, and its first sample after
+	 * an idle period makes a probe unnecessary. The long one only takes over what the
+	 * short one found, so it never expires into a sample with a queue. */
 	if (rs->rtt_us >= 0 &&
-	    ((u64)rs->rtt_us < b->min_rtt_us || (expired && !rs->is_ack_delayed))) {
-		b->min_rtt_us = rs->rtt_us;
-		b->min_rtt_stamp = now;
+	    ((u32)rs->rtt_us < b->probe_rtt_min_us || (expired && !rs->is_ack_delayed))) {
+		b->probe_rtt_min_us = rs->rtt_us;
 		b->probe_rtt_stamp = now;
 	}
-	if (p->probe_rtt_ms && after(now, b->probe_rtt_stamp + p->min_rtt_win_ms / 2) &&
+	if (b->probe_rtt_min_us <= b->min_rtt_us ||
+	    after(now, b->min_rtt_stamp + p->min_rtt_win_ms)) {
+		b->min_rtt_us = b->probe_rtt_min_us;
+		b->min_rtt_stamp = b->probe_rtt_stamp;
+	}
+	if (p->probe_rtt_ms && expired &&
 	    !(b->flags & F_IDLE_RESTART) && b->mode != BBR_PROBE_RTT) {
 		b->mode = BBR_PROBE_RTT;
 		save_cwnd(sk, b);
@@ -1139,7 +1146,7 @@ inline_fn void bbr_init(struct sock *sk, u32 idx)
 		}
 	}
 	b->probe_rtt_done_stamp = 0;
-	b->min_rtt_us = tp->rtt_min.s[0].v;
+	b->min_rtt_us = b->probe_rtt_min_us = tp->rtt_min.s[0].v;
 	b->min_rtt_stamp = now_ms(tp);
 	b->probe_rtt_stamp = b->min_rtt_stamp;
 	init_pacing_rate_from_rtt(sk, b, p);
@@ -1150,7 +1157,7 @@ inline_fn void bbr_init(struct sock *sk, u32 idx)
 	b->mode = BBR_STARTUP;
 	b->pacing_gain = p->startup_pacing_gain;
 	b->cwnd_gain = p->startup_cwnd_gain;
-	b->ack_epoch_mstamp = tp->tcp_mstamp;
+	b->ack_epoch_us = tp->tcp_mstamp;
 	b->ack_epoch_acked = 0;
 	b->extra_acked_win_rtts = 0;
 	b->extra_acked_win_idx = 0;
@@ -1200,7 +1207,7 @@ inline_fn void bbr_tx_start(struct sock *sk, const struct cbcc_profile *p)
 	if (!tp->app_limited)
 		return;
 	b->flags |= F_IDLE_RESTART;
-	b->ack_epoch_mstamp = tp->tcp_mstamp;
+	b->ack_epoch_us = tp->tcp_mstamp;
 	b->ack_epoch_acked = 0;
 	if (b->mode == BBR_PROBE_BW)
 		set_pacing_rate(sk, b, p, bbr_bw(b), BBR_UNIT);
