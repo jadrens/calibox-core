@@ -56,7 +56,7 @@ The packet is decrypted, its CRYPTO frames are changed by `quic-crypto-split` **
   - Gracefully skipped with a debug log on non-Unix platforms or non-`TcpStream` transports.
 
 ### Linux eBPF `syn-bait` (Linux 5.x & 6.x, Privileged)
-- `syn-bait` (aliases `syn-balt`, `syndata`): `bool` or `{ enable (default true), ebpf-iface, ebpf-object, payload (tls | random | hex:<even hex>, default tls), length (1..=64, default 32), fail-open (default false) }`
+- `syn-bait`: `bool` or `{ enable (default true), ebpf-iface, ebpf-object, payload (tls | random | hex:<even hex>, default tls), length (1..=64, default 32), fail-open (default false) }`
   - Attaches a pure-UAPI `tc/egress` eBPF program (`crates/direct-lab/bpf/syn_bait.o`, no CO-RE/BTF, no loops) to append decoy payload bytes to matching pure outbound TCP `SYN` packets and recompute L3/L4 checksums.
   - Uses Linux 6.6+ `TCX` (`BPF_LINK_CREATE`) when available and automatically falls back to pure-Rust `NETLINK_ROUTE` `clsact` + `cls_bpf` (`prio = 49152 + (pid % 10000)`, `handle = 1`, avoiding `adtp_mimic` priorities `20000..45000`). On drop, removes only its own filter (never deletes `clsact`).
   - Keyed by `(src_port, dst_port, is_ipv6)` in a BPF hash map — **zero `SO_MARK` / `crates/tun` interaction**.
@@ -72,7 +72,7 @@ Accepts a single position or a non-empty list of up to 16 positions (`tcp-oob` t
 
 ### QUIC Options
 - `quic-crypto-split`: `{ enable (default false), position (default sni-mid), leading-padding (0..=512) }`
-- `quic-crypto-bogus-frame` (alias `quic-crypto-bongus-frame`): `bool` or `{ enable, offset (1..=65535, default 4096), length (1..=256, default 32), padding (0..=256, default 16) }`
+- `quic-crypto-bogus-frame`: `bool` or `{ enable, offset (1..=65535, default 4096), length (1..=256, default 32), padding (0..=256, default 16) }`
 
 ---
 
