@@ -70,11 +70,22 @@ The first matching rule decides. Information is only looked up when a connection
 | Rules | Lookup |
 | --- | --- |
 | Domains, ports, inbounds, `RULE-SET` with domains, destination IPs with `no-resolve` | None |
-| `PROCESS-*`, `UID`, `GID`, `FWMARK` | The local process |
+| `UID`, `FWMARK` | The local socket |
+| `PROCESS-*`, `GID` | The local socket, then its process |
+| `GEOSITE`, `DST-GEOIP`, `IP-ASN` | None, but the first connection loads the data |
 | `PROTOCOL`, `LUA` | The first data of the client, if `sniffer.enable` is set |
 | Destination IPs without `no-resolve` | DNS, if the destination is a domain |
 
 Within a logical rule the order does not matter: `AND,((PROCESS-NAME,curl),(DST-PORT,443))` looks up the process only for port 443. Many `DOMAIN`, `DOMAIN-SUFFIX` or `PROCESS-*` rules are about as fast as one.
+
+[`perf.route`](/docs/config/perf/#perf-route) lists what each rule looks up or loads, and can change it.
+
+### Caching
+
+- `RULE-SET` and `SUB-RULE` files and `LUA` scripts are read and compiled once at startup. Rules that use the same file share it.
+- Decisions are cached if [`route-cache-size`](/docs/config/perf/#profiles) is not `0`, including those made by a `RULE-SET` or in a `SUB-RULE` file. A cached decision checks no rules. DNS results are not part of this cache.
+- Decisions after a `LUA` script was called are not cached, since the script can decide differently each time. Rules before it are cached as usual, so put `LUA` rules last.
+- A `SRC-PORT` rule turns the cache off for all connections, since almost every connection has a different port.
 
 ## Sub-rules
 
@@ -123,7 +134,7 @@ A file can contain further `SUB-RULE` rules, but not `SLOT`.
 
 ## ASN Database
 
-`IP-ASN` reads `ASN.mmdb`, `GeoLite2-ASN.mmdb` or `GeoIP2-ASN.mmdb` from `data-dir`. The formats of MaxMind and IPinfo are supported. The file is only needed if there is such a rule; if it is missing then, the configuration is rejected. It can be updated with [`config.updates.asn`](/docs/config/config/#config-updates), but must exist when the core starts. With [`perf.route.find-geoasn: off`](/docs/config/perf/#perf-route), these rules are ignored.
+`IP-ASN` reads `ASN.mmdb`, `GeoLite2-ASN.mmdb` or `GeoIP2-ASN.mmdb` from `data-dir`. The formats of MaxMind and IPinfo are supported. The file is only needed if there is such a rule; if it is missing then, the configuration is rejected. It can be updated with [`config.updates.asn`](/docs/config/config/#config-updates), but must exist when the core starts. [`perf.route.load-asndata`](/docs/config/perf/#perf-route) sets when it is loaded.
 
 ## LUA Script
 

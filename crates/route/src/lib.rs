@@ -15,7 +15,7 @@ pub mod store;
 mod tests;
 
 pub use dns::{dns_matcher, dns_router};
-pub use geo::{GeoFileKind, validate_geo_file};
+pub use geo::{GeoFileKind, Load, validate_geo_file};
 pub use pipeline::{Evaluation, Owner, Step};
 pub use store::{
     BOTTOM_SLOT, CreateRouteRule, DEFAULT_SLOT, DynamicRouteRule, InactiveRouteRule,
@@ -54,6 +54,19 @@ pub enum DomainMatcher {
     Fast,
 }
 
+/// When the data of a rule is loaded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LoadTime {
+    /// With the rules.
+    #[default]
+    Always,
+    /// When a connection reaches the rule, see [`Step::Load`]. Missing files and groups are still
+    /// errors at the start.
+    OnDemand,
+    /// Never. The rules that need it are left out.
+    Off,
+}
+
 /// Startup-resolved routing performance options.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RoutePerf {
@@ -65,10 +78,13 @@ pub struct RoutePerf {
     pub route_cache_max: usize,
     pub route_cache_ttl: Duration,
     pub dynamic_scaling: bool,
-    /// Leave out the rules that need the ASN database.
-    pub ignore_asn: bool,
-    /// Load the ASN database even if no rule needs it.
-    pub preload_asn: bool,
+    pub load_asndata: LoadTime,
+    pub load_geoip: LoadTime,
+    pub load_geosite: LoadTime,
+    /// Keep only the addresses of the countries in the rules, not the whole MMDB, and no DIR24-8.
+    pub geoip_low_mem: bool,
+    /// Keep a hash instead of each name.
+    pub geosite_low_mem: bool,
 }
 
 impl Default for RoutePerf {
@@ -82,8 +98,11 @@ impl Default for RoutePerf {
             route_cache_max: 0,
             route_cache_ttl: Duration::from_secs(300),
             dynamic_scaling: false,
-            ignore_asn: false,
-            preload_asn: false,
+            load_asndata: LoadTime::default(),
+            load_geoip: LoadTime::default(),
+            load_geosite: LoadTime::default(),
+            geoip_low_mem: false,
+            geosite_low_mem: false,
         }
     }
 }
@@ -191,13 +210,19 @@ pub struct RuleInfo {
     pub qos: Option<calibox_qos::RuleTag>,
 }
 
+/// A rule that is left out because its data is not loaded ([`LoadTime::Off`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ignored {
+    pub rule: String,
+    /// The setting, such as `load-geoip`.
+    pub setting: &'static str,
+}
+
 pub struct Router {
     lookup: OwnerLookup,
     ingress: bool,
     protocol: bool,
-    ignored: Vec<String>,
-    /// Only kept in memory here. The rules have their own reference.
-    _asn: Option<Arc<geo::Database>>,
+    ignored: Vec<Ignored>,
     rules: Block,
     scripts: Option<lua::Scripts>,
     #[cfg(test)]
@@ -226,18 +251,13 @@ impl Router {
         };
         let compiled = compiler.rules(rules)?;
         let scripts = compiler.scripts;
-        let asn = if perf.preload_asn {
-            Some(parser.asn_database()?)
-        } else {
-            None
-        };
         let mut has_lua = false;
         let mut mask = cache::CacheKeyMask::default();
         visit(&compiled, &mut |(rule, _)| match rule {
             Rule::Static(predicate) | Rule::Sub(predicate, _) => mask.include_predicate(predicate),
             Rule::Script(_) => has_lua = true,
         });
-        let cache = (!has_lua && !mask.src_port && perf.route_cache_max > 0).then(|| {
+        let cache = (!mask.src_port && perf.route_cache_max > 0).then(|| {
             cache::AdaptiveRouteCache::new(
                 perf.route_cache_min,
                 perf.route_cache_max,
@@ -251,7 +271,6 @@ impl Router {
             rules: Block::new(compiled),
             lookup: parser.lookup,
             ignored: parser.ignored,
-            _asn: asn,
             ingress: parser.ingress || has_lua,
             protocol: parser.protocol || has_lua,
             cache,
@@ -262,8 +281,8 @@ impl Router {
         self.lookup
     }
 
-    /// The rules left out because of [`RoutePerf::ignore_asn`], also those of files.
-    pub fn ignored(&self) -> &[String] {
+    /// Also those of files.
+    pub fn ignored(&self) -> &[Ignored] {
         &self.ignored
     }
 
@@ -379,6 +398,7 @@ impl Router {
                     evaluation.set_ip(ip);
                 }
                 Step::Protocol => evaluation.set_protocol(None),
+                Step::Load(load) => load.run()?,
                 Step::Owner(_) => anyhow::bail!("the owner is known"),
                 Step::End => return Ok(None),
             }

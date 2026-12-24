@@ -74,11 +74,22 @@ route:
 | 规则 | 查询 |
 | --- | --- |
 | 域名、端口、入站、只含域名的 `RULE-SET`、带 `no-resolve` 的目标 IP | 无 |
-| `PROCESS-*`、`UID`、`GID`、`FWMARK` | 本机进程 |
+| `UID`、`FWMARK` | 本机套接字 |
+| `PROCESS-*`、`GID` | 本机套接字，然后是其进程 |
+| `GEOSITE`、`DST-GEOIP`、`IP-ASN` | 无，但第一个连接会加载数据 |
 | `PROTOCOL`、`LUA` | 客户端的首批数据（启用 `sniffer.enable` 时） |
 | 不带 `no-resolve` 的目标 IP | DNS（目标为域名时） |
 
 逻辑规则内部的顺序没有影响：`AND,((PROCESS-NAME,curl),(DST-PORT,443))` 只在端口为 443 时查询进程．大量的 `DOMAIN`、`DOMAIN-SUFFIX` 或 `PROCESS-*` 规则与单条规则速度相近．
+
+[`perf.route`](/docs/config/perf/#perf-route) 列出了每种规则需要查询或加载的信息，并可以修改．
+
+### 缓存
+
+- `RULE-SET`、`SUB-RULE` 文件和 `LUA` 脚本只在启动时读取并编译一次．使用同一文件的规则共用一份．
+- [`route-cache-size`](/docs/config/perf/#yu-she-dang-wei-dui-bi) 不为 `0` 时会缓存选路结果，包括由 `RULE-SET` 和 `SUB-RULE` 文件得出的结果．命中缓存时不再检查任何规则．此缓存不包含 DNS 结果．
+- 调用过 `LUA` 脚本的结果不会缓存，因为脚本每次的结果可能不同．在它之前的规则照常缓存，因此应将 `LUA` 规则放在最后．
+- 只要有 `SRC-PORT` 规则，所有连接都不使用缓存，因为几乎每个连接的端口都不同．
 
 ## 子规则
 
@@ -127,7 +138,7 @@ payload:
 
 ## ASN 数据库
 
-`IP-ASN` 从 `data-dir` 读取 `ASN.mmdb`、`GeoLite2-ASN.mmdb` 或 `GeoIP2-ASN.mmdb`，支持 MaxMind 和 IPinfo 的格式．只有使用此类规则时才需要该文件，此时缺少文件会导致配置报错．可以通过 [`config.updates.asn`](/docs/config/config/#config-updates) 更新，但启动内核时文件必须已经存在．设置 [`perf.route.find-geoasn: off`](/docs/config/perf/#perf-route) 时忽略这些规则．
+`IP-ASN` 从 `data-dir` 读取 `ASN.mmdb`、`GeoLite2-ASN.mmdb` 或 `GeoIP2-ASN.mmdb`，支持 MaxMind 和 IPinfo 的格式．只有使用此类规则时才需要该文件，此时缺少文件会导致配置报错．可以通过 [`config.updates.asn`](/docs/config/config/#config-updates) 更新，但启动内核时文件必须已经存在．何时加载由 [`perf.route.load-asndata`](/docs/config/perf/#perf-route) 决定．
 
 ## LUA 选路脚本
 

@@ -1,4 +1,7 @@
+use std::cell::OnceCell;
 use std::collections::HashSet;
+use std::hash::{BuildHasher, RandomState};
+use std::sync::LazyLock;
 
 use aho_corasick::{AhoCorasick, MatchKind};
 use anyhow::Result;
@@ -10,9 +13,9 @@ use crate::DomainMatcher;
 
 #[derive(Default)]
 pub(crate) struct DomainSetBuilder {
-    pub(crate) full: HashSet<String>,
-    pub(crate) suffix: HashSet<String>,
-    pub(crate) strict_suffix: HashSet<String>,
+    pub(crate) full: NameSetBuilder,
+    pub(crate) suffix: NameSetBuilder,
+    pub(crate) strict_suffix: NameSetBuilder,
     pub(crate) keywords: Vec<String>,
     pub(crate) regex_patterns: Vec<String>,
 }
@@ -43,30 +46,71 @@ pub(crate) fn hash_name(name: &str) -> u64 {
 
 /// The start and the hash of a domain and of each of its parent domains, shortest first.
 #[derive(Default)]
-pub(crate) struct Labels(SmallVec<[(u32, u64); 8]>);
+pub(crate) struct Labels {
+    names: SmallVec<[(u32, u64); 8]>,
+    /// The [`secret_hash`] of each, once a set needs them.
+    secret: OnceCell<SmallVec<[u64; 8]>>,
+}
 
 impl Labels {
     pub(crate) fn new(domain: &str) -> Self {
-        let mut labels = SmallVec::new();
+        let mut names = SmallVec::new();
         let mut hash = NameHash::NEW;
         for (index, byte) in domain.bytes().enumerate().rev() {
             if byte == b'.' {
-                labels.push((index as u32 + 1, hash.finish()));
+                names.push((index as u32 + 1, hash.finish()));
             }
             hash.add(byte);
         }
-        labels.push((0, hash.finish()));
-        Self(labels)
+        names.push((0, hash.finish()));
+        Self { names, secret: OnceCell::new() }
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, u64)> {
-        self.0.iter().map(|&(start, hash)| (start as usize, hash))
+        self.names.iter().map(|&(start, hash)| (start as usize, hash))
+    }
+
+    /// Like [`Self::iter`]. `domain` is the one of [`Self::new`].
+    fn secret(&self, domain: &str) -> impl Iterator<Item = (usize, u64)> {
+        let hashes = self.secret.get_or_init(|| {
+            self.iter().map(|(start, _)| secret_hash(&domain[start..])).collect()
+        });
+        self.iter().map(|(start, _)| start).zip(hashes.iter().copied())
     }
 }
 
-struct NameSet(HashTable<Box<str>>);
+pub(crate) enum NameSetBuilder {
+    Names(HashSet<String>),
+    Hashes(Vec<u64>),
+}
 
-impl NameSet {
+impl Default for NameSetBuilder {
+    fn default() -> Self {
+        Self::Names(HashSet::new())
+    }
+}
+
+impl NameSetBuilder {
+    pub(crate) fn insert(&mut self, name: String) {
+        match self {
+            Self::Names(names) => {
+                names.insert(name);
+            }
+            Self::Hashes(hashes) => hashes.push(secret_hash(&name)),
+        }
+    }
+}
+
+/// Unlike [`hash_name`], nobody can find another name with the same hash, because the key is
+/// random. So it can stand for the name: in a set of 100,000 names, one lookup in 10^14 is wrong.
+fn secret_hash(name: &str) -> u64 {
+    static KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    KEY.hash_one(name)
+}
+
+struct NameTable(HashTable<Box<str>>);
+
+impl NameTable {
     fn new(names: HashSet<String>) -> Self {
         let mut table = HashTable::with_capacity(names.len());
         for name in names {
@@ -80,8 +124,68 @@ impl NameSet {
     }
 }
 
+/// Sorted hashes. Takes 8 bytes for each name.
+struct HashList(Box<[u64]>);
+
+impl HashList {
+    fn new(mut hashes: Vec<u64>) -> Self {
+        hashes.sort_unstable();
+        hashes.dedup();
+        Self(hashes.into())
+    }
+
+    fn contains(&self, hash: u64) -> bool {
+        self.0.binary_search(&hash).is_ok()
+    }
+}
+
+/// The names of a set, by how they match.
+struct Names<T> {
+    full: T,
+    suffix: T,
+    strict_suffix: T,
+}
+
+enum NameSets {
+    Names(Names<NameTable>),
+    Hashes(Names<HashList>),
+}
+
+impl NameSets {
+    fn new(full: NameSetBuilder, suffix: NameSetBuilder, strict_suffix: NameSetBuilder) -> Self {
+        use NameSetBuilder::{Hashes, Names as Strings};
+        match (full, suffix, strict_suffix) {
+            (Strings(full), Strings(suffix), Strings(strict_suffix)) => Self::Names(Names {
+                full: NameTable::new(full),
+                suffix: NameTable::new(suffix),
+                strict_suffix: NameTable::new(strict_suffix),
+            }),
+            (Hashes(full), Hashes(suffix), Hashes(strict_suffix)) => Self::Hashes(Names {
+                full: HashList::new(full),
+                suffix: HashList::new(suffix),
+                strict_suffix: HashList::new(strict_suffix),
+            }),
+            _ => unreachable!("DomainSetBuilder::new makes them the same"),
+        }
+    }
+}
+
 impl DomainSetBuilder {
+    /// With `low_mem`, the set does not keep the names.
+    pub(crate) fn new(low_mem: bool) -> Self {
+        let names = || {
+            if low_mem { NameSetBuilder::Hashes(Vec::new()) } else { NameSetBuilder::default() }
+        };
+        Self {
+            full: names(),
+            suffix: names(),
+            strict_suffix: names(),
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn build(self, mode: DomainMatcher) -> Result<DomainSet> {
+        let names = NameSets::new(self.full, self.suffix, self.strict_suffix);
         match mode {
             DomainMatcher::Compact => {
                 let mut regexes = self
@@ -96,9 +200,7 @@ impl DomainSetBuilder {
                     .map(String::into_boxed_str)
                     .collect();
                 Ok(DomainSet {
-                    full: NameSet::new(self.full),
-                    suffix: NameSet::new(self.suffix),
-                    strict_suffix: NameSet::new(self.strict_suffix),
+                    names,
                     keywords,
                     regexes,
                     ac: None,
@@ -138,9 +240,7 @@ impl DomainSetBuilder {
                 };
                 regexes.shrink_to_fit();
                 Ok(DomainSet {
-                    full: NameSet::new(self.full),
-                    suffix: NameSet::new(self.suffix),
-                    strict_suffix: NameSet::new(self.strict_suffix),
+                    names,
                     keywords: Box::default(),
                     regexes,
                     ac,
@@ -155,9 +255,7 @@ impl DomainSetBuilder {
 type DomainLookupFn = fn(&DomainSet, &str, &Labels) -> bool;
 
 pub(crate) struct DomainSet {
-    full: NameSet,
-    suffix: NameSet,
-    strict_suffix: NameSet,
+    names: NameSets,
     keywords: Box<[Box<str>]>,
     regexes: Vec<Regex>,
     #[cfg(test)]
@@ -185,11 +283,17 @@ impl DomainSet {
 
     #[inline]
     fn matches_exact_or_suffix(&self, domain: &str, labels: &Labels) -> bool {
-        labels.iter().any(|(start, hash)| {
-            let name = &domain[start..];
-            let other = if start == 0 { &self.full } else { &self.strict_suffix };
-            self.suffix.contains(name, hash) || other.contains(name, hash)
-        })
+        match &self.names {
+            NameSets::Names(names) => labels.iter().any(|(start, hash)| {
+                let name = &domain[start..];
+                let other = if start == 0 { &names.full } else { &names.strict_suffix };
+                names.suffix.contains(name, hash) || other.contains(name, hash)
+            }),
+            NameSets::Hashes(names) => labels.secret(domain).any(|(start, hash)| {
+                let other = if start == 0 { &names.full } else { &names.strict_suffix };
+                names.suffix.contains(hash) || other.contains(hash)
+            }),
+        }
     }
 }
 

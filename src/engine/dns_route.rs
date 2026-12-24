@@ -3,7 +3,7 @@ use super::{AtomicRouting, Mode};
 use anyhow::{Context as _, Result};
 use calibox_dns::{QueryNode, QueryOrigin, QueryRoute};
 use calibox_group::Groups;
-use calibox_route::Router;
+use calibox_route::{RoutePerf, Router};
 use calibox_transport::{Handler, net::BindOptions};
 use parking_lot::RwLock;
 use std::{
@@ -25,8 +25,13 @@ pub(super) struct DnsRoute {
 }
 
 impl DnsRoute {
-    pub(super) fn compile(rules: &[String], data_dir: &Path, groups: &Groups) -> Result<Router> {
-        let router = calibox_route::dns_router(rules, data_dir).context("dns.dns-route")?;
+    pub(super) fn compile(
+        rules: &[String],
+        data_dir: &Path,
+        perf: RoutePerf,
+        groups: &Groups,
+    ) -> Result<Router> {
+        let router = calibox_route::dns_router(rules, data_dir, perf).context("dns.dns-route")?;
         for target in router.targets() {
             groups.resolve(&target).context("dns.dns-route")?;
         }

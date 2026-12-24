@@ -793,8 +793,8 @@ fn matches_autonomous_systems() {
 }
 
 #[test]
-fn asn_database_can_be_ignored_or_loaded_early() {
-    use calibox_route::RoutePerf;
+fn rules_without_their_data_are_left_out() {
+    use calibox_route::{LoadTime::Off, RoutePerf};
     let dir = tempdir().unwrap();
     fs::write(dir.path().join("set.list"), "IP-ASN,64500\nDOMAIN,in-set.test\n").unwrap();
     fs::write(dir.path().join("sub.list"), "SRC-IP-ASN,64500,sub\nDOMAIN,in-sub.test,sub\n")
@@ -809,20 +809,38 @@ fn asn_database_can_be_ignored_or_loaded_early() {
         "MATCH,last",
     ]
     .map(str::to_owned);
-    let compile = |rules: &[String], ignore_asn, preload_asn| {
-        let perf = RoutePerf { ignore_asn, preload_asn, ..RoutePerf::default() };
-        Router::new_with_perf(rules, dir.path(), perf)
-    };
+    let compile = |rules: &[String], perf| Router::new_with_perf(rules, dir.path(), perf);
+    let no_asn = RoutePerf { load_asndata: Off, ..Default::default() };
     // There is no database, so nothing may read it.
-    let r = compile(&rules, true, false).unwrap();
+    let r = compile(&rules, no_asn).unwrap();
     assert_eq!(r.ignored().len(), 6, "{:?}", r.ignored());
     for (host, target) in [("in-set.test", "set"), ("in-sub.test", "sub"), ("1.2.3.4", "last")] {
         assert_eq!(r.select(&context(host)).as_deref(), Some(target));
     }
-    assert!(compile(&["IP-ASN,x,y".to_owned()], true, false).is_err());
-    assert!(compile(&rules, false, false).is_err());
-    assert!(compile(&rules[6..], false, false).unwrap().ignored().is_empty());
-    assert!(compile(&rules[6..], false, true).is_err());
+    assert!(compile(&["IP-ASN,x,y".to_owned()], no_asn).is_err());
+
+    let rules = ["DST-GEOIP,CN,a", "SRC-GEOIP,!CN,a", "GEOSITE,cn,a", "DST-GEOIP,!lan,b", "MATCH,c"]
+        .map(str::to_owned);
+    let no_geo = RoutePerf { load_geoip: Off, load_geosite: Off, ..Default::default() };
+    let r = compile(&rules, no_geo).unwrap();
+    let settings: Vec<_> = r.ignored().iter().map(|ignored| ignored.setting).collect();
+    assert_eq!(settings, ["load-geoip", "load-geoip", "load-geosite"]);
+    assert_eq!(r.select(&context("1.2.3.4")).as_deref(), Some("b"));
+    assert_eq!(r.select(&context("10.2.3.4")).as_deref(), Some("c"));
+}
+
+#[test]
+fn asn_database_is_loaded_when_a_connection_needs_it() {
+    use calibox_route::{LoadTime, OwnerLookup, RoutePerf, Step};
+    let dir = tempdir().unwrap();
+    let rules = ["DOMAIN,early.test,early", "IP-ASN,64500,asn", "MATCH,last"].map(str::to_owned);
+    let perf = RoutePerf { load_asndata: LoadTime::OnDemand, ..Default::default() };
+    let compile = |rules: &[String]| Router::new_with_perf(rules, dir.path(), perf);
+    // The file is only needed for such a rule, and has to be the right kind.
+    assert!(compile(&rules[2..]).is_ok());
+    assert!(compile(&rules).is_err());
+    fs::write(dir.path().join("ASN.mmdb"), "<html>404</html>").unwrap();
+    assert!(compile(&rules).is_err());
 
     let mut db = Database::default();
     let record = db
@@ -830,7 +848,44 @@ fn asn_database_can_be_ignored_or_loaded_early() {
         .unwrap();
     db.insert_node("203.0.113.0/24".parse::<IpAddrWithMask>().unwrap(), record);
     db.write_to(fs::File::create(dir.path().join("ASN.mmdb")).unwrap()).unwrap();
-    assert!(compile(&rules[6..], false, true).is_ok());
-    let r = compile(&rules, false, false).unwrap();
-    assert_eq!(r.select(&context("203.0.113.7")).as_deref(), Some("asn"));
+    let r = compile(&rules).unwrap();
+    let loads = |host: &str| {
+        let ctx = context(host);
+        let mut evaluation = r.evaluate(&ctx, Default::default(), OwnerLookup::ALL);
+        let mut loads = 0;
+        loop {
+            match evaluation.step().unwrap() {
+                Step::Matched(target, _) => return (target, loads),
+                Step::Load(load) => {
+                    load.run().unwrap();
+                    loads += 1;
+                }
+                _ => unreachable!(),
+            }
+        }
+    };
+    assert_eq!(loads("early.test"), ("early".into(), 0));
+    assert_eq!(loads("203.0.113.7"), ("asn".into(), 1));
+    assert_eq!(loads("203.0.113.8"), ("asn".into(), 0));
+    assert_eq!(loads("192.0.2.1"), ("last".into(), 0));
+}
+
+#[test]
+fn decisions_without_a_script_are_cached() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("r.lua"), "return function(m) return m.host == 'lua.test' end").unwrap();
+    let rules = ["DOMAIN,early.test,early", "LUA,r.lua,lua", "MATCH,last"].map(str::to_owned);
+    let perf = calibox_route::RoutePerf { route_cache_max: 16, ..Default::default() };
+    let r = Router::new_with_perf(&rules, dir.path(), perf).unwrap();
+    for (host, target, hits) in [
+        ("early.test", "early", 0),
+        ("early.test", "early", 1),
+        ("lua.test", "lua", 1),
+        ("lua.test", "lua", 1),
+        ("late.test", "last", 1),
+        ("late.test", "last", 1),
+    ] {
+        assert_eq!(r.select(&context(host)).as_deref(), Some(target));
+        assert_eq!(r.cache_metrics().2, hits, "{host}");
+    }
 }

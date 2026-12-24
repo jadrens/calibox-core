@@ -162,7 +162,7 @@ def check(origin, directory):
         bundle.writestr('index.html', 'example')
     origin.files = {'/ui': archive.getvalue(), '/geoip': b'ip', '/geosite': b'site'}
     config = {
-        'perf': {'route': {'find-process': 'always', 'find-uid': 'always'}},
+        'perf': {'route': {'find-process': 'always', 'find-socket': 'always'}},
         'config': {
             'data-dir': str(directory),
             'updates': {path[1:]: {'url': base + path}

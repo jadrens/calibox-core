@@ -60,7 +60,7 @@ pub enum ResolvedSimd {
     Simd,
 }
 
-/// When something that costs time or memory is looked up for the route rules.
+/// When something that costs time or memory is looked up or loaded for the route rules.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FindMode {
@@ -84,10 +84,24 @@ impl FindMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct RoutePerfConfig {
+    /// One question to the kernel: the UID and the mark, with eBPF also the GID. The search for the
+    /// process starts with the socket, so it needs this too.
+    pub find_socket: FindMode,
+    /// The name, the path and the GID.
     pub find_process: FindMode,
-    pub find_uid: FindMode,
-    pub find_gid: FindMode,
-    pub find_geoasn: FindMode,
+    pub load_asndata: FindMode,
+    pub load_geoip: FindMode,
+    pub load_geosite: FindMode,
+    pub geoip_load_mode: ProfileOr<LoadMode>,
+    pub geosite_load_mode: ProfileOr<LoadMode>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LoadMode {
+    Standard,
+    /// Takes less memory, but a bit more time.
+    LowMem,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -164,6 +178,8 @@ pub struct PerfConfig {
 pub struct ResolvedPerf {
     pub profile: PerfProfile,
     pub route: RoutePerfConfig,
+    pub geoip_load_mode: LoadMode,
+    pub geosite_load_mode: LoadMode,
     pub sniff: SniffPerfConfig,
     pub ip_matcher: ResolvedIpMatcher,
     pub domain_matcher: ResolvedDomainMatcher,
@@ -546,6 +562,11 @@ impl PerfConfig {
             d.dns_message_cache_max,
             dynamic_scaling,
         );
+        let load_mode = if self.profile == PerfProfile::LowMem {
+            LoadMode::LowMem
+        } else {
+            LoadMode::Standard
+        };
         let relay_buffer_kb = self.relay_buffer_kb.unwrap_or(d.relay_buffer_kb);
         let splice_pipe_kb = self.splice_pipe_kb.unwrap_or(d.splice_pipe_kb);
         let tun_tcp_buffer_kb = self.tun_tcp_buffer_kb.unwrap_or(d.tun_tcp_buffer_kb);
@@ -562,6 +583,8 @@ impl PerfConfig {
         ResolvedPerf {
             profile: self.profile,
             route: self.route,
+            geoip_load_mode: self.route.geoip_load_mode.unwrap_or(load_mode),
+            geosite_load_mode: self.route.geosite_load_mode.unwrap_or(load_mode),
             sniff: self.sniff,
             ip_matcher: self.ip_matcher.unwrap_or(d.ip_matcher),
             domain_matcher: self.domain_matcher.unwrap_or(d.domain_matcher),
