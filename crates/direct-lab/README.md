@@ -12,7 +12,7 @@ When all TCP transforms are disabled, `DirectLab` returns the raw `TcpStream` so
 Only the initial protocol message (one TLS ClientHello record, one plaintext HTTP/1.x header block up to 16 KiB, or the first write chunk for other TCP) is inspected and transformed; afterwards the stream transitions to zero-overhead passthrough mode.
 
 1. **TLS ClientHello** (`0x16 0x03 0x00..=0x04 ... 0x01`):
-   `tls-server-name` → `tls-record-clienthello-split` → `tcp-split` / `tcp-oob`
+   `tls-record-clienthello-split` → `tcp-split` / `tcp-oob`
 2. **Plaintext HTTP/1.x** (`GET`/`POST`/`PUT`/`DELETE`/`HEAD`/`OPTIONS`/`PATCH`/`CONNECT`):
    `http-host-evasion` → `http-crlf-prefix` → `tcp-split` / `tcp-oob`
 3. **Other TCP**:
@@ -21,13 +21,7 @@ Only the initial protocol message (one TLS ClientHello record, one plaintext HTT
 ### QUIC Initial Pipeline (`QuicTransformAssociation`)
 Applied only to QUIC v1/v2 Initial packets (UDP); all other datagrams pass through untouched.
 
-1. Frame transforms on decrypted Initial CRYPTO payload:
-   - `quic-dualsni` (strips SNI from 1st ClientHello, appends SNI-only 2nd ClientHello)
-   - `quic-sni-punycode-hex` (encodes SNI as `xn--<hex>`, targeting 2nd ClientHello if `quic-dualsni` is active)
-   - `quic-crypto-split` **or** `quic-crypto-bogus-frame`
-   - `quic-ack-prefix` (prepends synthetic `ACK` frame before CRYPTO/PADDING)
-2. Header re-encryption & reserved-bit rewrite:
-   - `quic-reserved-bits` (`00` / `01` / `10` / `11`)
+The packet is decrypted, its CRYPTO frames are changed by `quic-crypto-split` **or** `quic-crypto-bogus-frame`, and it is encrypted again. The CRYPTO data itself stays the same.
 
 ---
 
@@ -39,9 +33,6 @@ Applied only to QUIC v1/v2 Initial packets (UDP); all other datagrams pass throu
 - `tcp-congestion`: optional congestion control config (same schema as `direct`)
 
 ### TLS Options
-- `tls-server-name`: `{ enable (default true), type: append-point | remove }`
-  - `append-point` (alias `append-dot`): appends trailing `.` to SNI hostname.
-  - `remove`: removes the entire `server_name` (`0x0000`) extension.
 - `tls-record-clienthello-split`: `{ enable (default false), position (default sni-mid), heterogeneous-version (default false), split-write (default true), write-delay-ms (0..=500) }`
   - Splits the ClientHello handshake payload into multiple valid TLS handshake records.
   - `heterogeneous-version: true` sets outer record version `0x0303` on the first record and `0x0301` on subsequent records.
@@ -80,12 +71,8 @@ Accepts a single position or a non-empty list of up to 16 positions (`tcp-oob` t
 - Generic points: `mid` (`half`), `random`
 
 ### QUIC Options
-- `quic-reserved-bits`: `00` | `01` | `10` | `11`
 - `quic-crypto-split`: `{ enable (default false), position (default sni-mid), leading-padding (0..=512) }`
 - `quic-crypto-bogus-frame` (alias `quic-crypto-bongus-frame`): `bool` or `{ enable, offset (1..=65535, default 4096), length (1..=256, default 32), padding (0..=256, default 16) }`
-- `quic-dualsni` (alias `quic-dual-sni`): `bool` or `{ enable, leading-padding (0..=256, default 12), gap (0..=256, default 10) }`
-- `quic-sni-punycode-hex` (aliases `quic-punycode-hex`, `punycode-hex`): `bool` or `{ enable }`
-- `quic-ack-prefix` (alias `quic-ack-perfix`): `bool` or `{ enable, largest-acked (default 10000000) }`
 
 ---
 
@@ -93,7 +80,6 @@ Accepts a single position or a non-empty list of up to 16 positions (`tcp-oob` t
 - `direct-lab` cannot specify `dialer-proxy` (it is a direct outbound, though other outbounds may reference it via `dialer-proxy`).
 - `syn-bait` and `enable-tfo` are **mutually exclusive**.
 - `quic-crypto-split` and `quic-crypto-bogus-frame` are **mutually exclusive**.
-- `tls-server-name` requires `type` when `enable: true`.
 - `http-host-evasion` requires `mode` and a valid non-empty `decoy-host` when `enable: true`.
 - `write-delay-ms` must be `<= 500`.
 
@@ -109,9 +95,6 @@ outbounds:
     happy-eyeballs:
       enable: true
       try-delay-ms: 250
-    tls-server-name:
-      enable: true
-      type: append-point
     tls-record-clienthello-split:
       enable: true
       position: [sub-header, sni-mid]
@@ -136,10 +119,6 @@ outbounds:
       payload: tls
       length: 32
       fail-open: true
-    quic-reserved-bits: "11"
-    quic-ack-prefix: true
-    quic-dualsni: true
-    quic-sni-punycode-hex: true
     quic-crypto-split:
       enable: true
       position: sni-mid
