@@ -145,7 +145,7 @@ Returns the running configuration without secrets, users, nodes and rules.
 | `warnings-count` | Number of entries in [`GET /warnings`](/docs/other/webapi/system/#get-warnings) |
 | `tun` | The [TUN options](/docs/config/tun/) with `enable`, named without the prefix `enable-`. Only `enable` if TUN was never configured |
 | `dns` | The main [DNS options](/docs/config/dns/). Upstream URLs are cut to scheme, host and port. `lab://` and `ts://` upstreams are not listed |
-| `on-unprivileged`, `perf` | The values in effect after defaults are applied. `perf` does not include [`perf.route`](/docs/config/perf/#perf-route) and [`perf.sniff`](/docs/config/perf/#perf-sniff). Sizes are in bytes |
+| `on-unprivileged`, `perf` | The values in effect after defaults are applied. `perf` does not include [`perf.route`](/docs/config/perf/#perf-route). Sizes are in bytes |
 
 ## `PATCH /configs`
 

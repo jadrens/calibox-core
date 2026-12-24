@@ -46,6 +46,9 @@ Whether to sniff connections whose domain was already restored from a Fake-IP, o
 
 Whether to replace the outbound destination with the sniffed domain. Default value is `true`.
 
+- `true`: the first data of every sniffed connection is read before the rules are checked, because it decides where to connect to.
+- `false`: the domain is only used by rules, so it is read when a connection reaches a rule that needs it. A connection decided by an earlier rule does not wait, and has no sniffed domain in the web UI. [`perf.route.find-protocol: always`](/docs/config/perf/#perf-route) reads it every time.
+
 **`timeout`**: `integer`
 
 The total time allowed for sniffing the initial packets, in milliseconds. Default value is `100`. The valid range is `1–10000`.
@@ -104,7 +107,7 @@ A TCP connection only carries data after the handshake. calibox therefore accept
 
 ## How Protocols Are Recognized
 
-The port does not matter. The core compares the first bytes that the client sends with a fixed pattern. These names can be used in [`PROTOCOL`](/docs/config/route/#protocol-detection) rules.
+The port does not matter. The core compares the first bytes that the client sends with a fixed pattern. Only the protocols that your rules name are checked. The diagrams show all of them. These names can be used in [`PROTOCOL`](/docs/config/route/#protocol-detection) rules.
 
 ![TCP: how the protocol is recognized](/diagrams/en/sniffer-detect-tcp.svg)
 
@@ -139,6 +142,6 @@ FTP, SMTP, POP3, IMAP, Telnet, MySQL and VNC are not recognized. In these protoc
 | `quic` | `[443, 8443]` | 4 datagrams | SNI from the decrypted `CRYPTO` frames of a QUIC v1/v2 Initial |
 
 - [`PROTOCOL`](/docs/config/route/#protocol-detection) rules in `route` check every port, not only the ports above. They also recognize `dtls`, `ssh`, `dns` and `stun`, which carry no domain.
-- If the server speaks first and the port is sniffed, or the connection reaches a `PROTOCOL` or `LUA` rule, it waits for `timeout`, but only once. On ports where this is usual, it waits only about `10` ms for the first data: `21`, `23`, `25`, `110`, `119`, `143`, `587`, `2525`, `3306` and `5900–5909`. [`perf.sniff`](/docs/config/perf/#perf-sniff) controls when the protocol is detected.
+- If the server speaks first, the connection waits for `timeout` when its first data is read, but only once. On ports where this is usual, it waits only about `10` ms for the first data: `21`, `23`, `25`, `110`, `119`, `143`, `587`, `2525`, `3306` and `5900–5909`. [`perf.route`](/docs/config/perf/#perf-route) controls when the data is read.
 
 Each connection goes through DNS hijack, Fake-IP restore, the `skip-*` filters, sniffing and `route`, in this order.

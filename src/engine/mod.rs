@@ -157,7 +157,6 @@ pub(crate) struct Dispatcher {
     dns: Resolver,
     router: Arc<Router>,
     find: calibox_config::RoutePerfConfig,
-    find_protocol: FindMode,
     groups: Arc<Groups>,
     nodes: Arc<HashMap<String, Arc<dyn Handler>>>,
     direct_nodes: Arc<HashSet<String>>,
@@ -853,7 +852,6 @@ impl Engine {
             dns: self.dns.clone(),
             router: self.router.read().clone(),
             find: self.perf.route,
-            find_protocol: self.perf.sniff.find_server_first_protocol,
             groups: self.groups.clone(),
             nodes: self.nodes.clone(),
             direct_nodes: self.direct_nodes.clone(),
@@ -904,7 +902,7 @@ impl Engine {
         {
             let sniffer = dispatcher.sniffer.clone();
             let mappings = mappings.cloned();
-            let (detection, asked) = remote_detection();
+            let (detection, asked) = remote_detection(plan.domain());
             let mut session: crate::sniff::EstablishFut = Box::pin(async move {
                 dispatcher
                     .establish_udp(flow, pre, account, mappings, None, Some(detection))

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
+use calibox_sniffer::Protocol;
 use calibox_route::{Context, Router};
 use maxminddb_writer::{Database, paths::IpAddrWithMask};
 use prost::Message;
@@ -642,11 +643,12 @@ fn matches_the_origin_of_a_connection() {
         "NOT,((PROTOCOL,tls)),unknown",
     ];
     let r = router(&rules, dir.path());
-    assert!(r.uses_ingress() && r.uses_protocol());
+    assert!(r.uses_ingress());
+    assert_eq!(r.protocols(), [Protocol::Ssh, Protocol::Stun, Protocol::Tls].into_iter().collect());
     let needed = OwnerLookup { gid: true, mark: true, ..Default::default() };
     assert_eq!(r.owner_lookup(), needed);
     let base = Origin {
-        protocol: Some("tls"),
+        protocol: Some(Protocol::Tls),
         ..Origin::default()
     };
     for (origin_, target) in [
@@ -656,7 +658,7 @@ fn matches_the_origin_of_a_connection() {
         (Origin { mark: Some(0x1f), ..base.clone() }, Some("mark")),
         (Origin { mark: Some(100), ..base.clone() }, Some("mark")),
         (Origin { gid: Some(2005), ..base.clone() }, Some("gid")),
-        (Origin { protocol: Some("stun"), ..base.clone() }, Some("protocol")),
+        (Origin { protocol: Some(Protocol::Stun), ..base.clone() }, Some("protocol")),
         (Origin::default(), Some("unknown")),
         (base.clone(), None),
     ] {
@@ -664,7 +666,7 @@ fn matches_the_origin_of_a_connection() {
         assert_eq!(r.select(&origin("x.test", origin_)).as_deref(), target, "{text}");
     }
     let plain = router(&["IN-PORT,1,x"], dir.path());
-    assert!(!plain.uses_ingress() && !plain.uses_protocol());
+    assert!(!plain.uses_ingress() && plain.protocols().is_empty());
     assert_eq!(plain.owner_lookup(), OwnerLookup::default());
     let mark = OwnerLookup { mark: true, ..Default::default() };
     assert_eq!(router(&["FWMARK,1,x"], dir.path()).owner_lookup(), mark);
@@ -682,7 +684,7 @@ fn cached_decisions_depend_on_the_origin() {
     let r = Router::new_with_perf(&rules, dir.path(), perf).unwrap();
     for _ in 0..2 {
         for (port, protocol, target) in
-            [(1, None, "a"), (2, Some("ssh"), "b"), (2, None, "c"), (3, None, "c")]
+            [(1, None, "a"), (2, Some(Protocol::Ssh), "b"), (2, None, "c"), (3, None, "c")]
         {
             let ctx = origin("x.test", Origin { port: Some(port), protocol, ..Origin::default() });
             assert_eq!(r.select(&ctx).as_deref(), Some(target));

@@ -7,7 +7,7 @@
 - `tls`：解析单记录及多记录分片 TLS ClientHello，提取 `server_name`（SNI）。
 - `http`：解析 HTTP/1.x 请求首行与 `Host` 请求头，忽略端口与 IP 字面量。
 - `quic`：解析 QUIC v1（RFC 9001）与 QUIC v2（RFC 9369）Initial 报文，按 DCID 派生 Initial 密钥、去除头部保护、解密 AEAD 负载、重组 `CRYPTO` 帧并提取 ClientHello SNI。
-- 仅识别协议（供 `PROTOCOL` 规则使用，不限端口）：`tls`、`http`、`ssh`、`dns`、`stun`、`quic`、`dtls`，见 `detect.rs`。
+- 仅识别协议（供 `PROTOCOL` 规则使用，不限端口）：`tls`、`http`、`ssh`、`dns`、`stun`、`quic`、`dtls`，见 `detect.rs`。每个协议在方法表 `METHODS` 中占一项（TCP、UDP 各一个检查函数），只检查调用方以 `ProtocolSet` 指定的协议。
 
 ## 匹配与过滤
 

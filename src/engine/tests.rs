@@ -2469,7 +2469,11 @@ mod protocol_tests {
     }
 
     async fn listen() -> TcpListener {
-        for port in 22300..22400 {
+        listen_on(22300..=22399).await
+    }
+
+    async fn listen_on(ports: std::ops::RangeInclusive<u16>) -> TcpListener {
+        for port in ports {
             if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await {
                 return listener;
             }
@@ -2490,12 +2494,21 @@ mod protocol_tests {
     impl Setup {
         /// `<port>` in the options and rules is the port of the target.
         async fn new(entry: Entry, options: &str, rules: &[&str]) -> Result<Self> {
+            Self::with_target(listen().await, entry, options, rules).await
+        }
+
+        async fn with_target(
+            target: TcpListener,
+            entry: Entry,
+            options: &str,
+            rules: &[&str],
+        ) -> Result<Self> {
             let dir = tempfile::tempdir()?;
             std::fs::write(
                 dir.path().join("ssh.lua"),
                 "return function(f) return f.protocol == 'ssh' end",
             )?;
-            let (target, trap) = (listen().await, listen().await);
+            let trap = listen().await;
             let yaml = format!(
                 "config: {{data-dir: '{}'}}\ncapture: {{enable: {}}}\ninbounds: [{{name: local, type: socks5, listen: '127.0.0.1:1080'}}]\ndns: {{enable: false}}\noutbounds: [{{name: trap, type: socks5, server: 127.0.0.1, port: {}}}]\nroute: {}\n{options}\n",
                 dir.path().display(),
@@ -2583,14 +2596,14 @@ mod protocol_tests {
 
     fn options(find: &str, sniff: &str) -> String {
         format!(
-            "sniffer: {{enable: true, timeout: {}, sniff: {sniff}, enable-override-destination: false}}\nperf: {{sniff: {find}}}",
+            "sniffer: {{enable: true, timeout: {}, sniff: {sniff}, enable-override-destination: false}}\nperf: {{route: {find}}}",
             WAIT.as_millis()
         )
     }
 
     async fn tcp(entry: Entry) -> Result<()> {
-        let always = "{find-server-first-protocol: always}";
-        let off = "{find-server-first-protocol: off}";
+        let always = "{find-protocol: always}";
+        let off = "{find-protocol: off}";
         let bulk = vec![7; 300_000];
         let ssh: &[&[u8]] = &[b"SS", b"H-2.0-test\r\n", &bulk];
         let http: &[&[u8]] = &[b"GET / HTT", b"P/1.1\r\nHost: a.test\r\n\r\n", &bulk];
@@ -2601,7 +2614,11 @@ mod protocol_tests {
         let lua = &["LUA,ssh.lua,DIRECT", "MATCH,trap"][..];
         let lua_miss = &["LUA,ssh.lua,trap", "MATCH,DIRECT"][..];
         let both = &["AND,((PROTOCOL,http),(DOMAIN,a.test)),DIRECT", "MATCH,trap"][..];
+        let quic = &["PROTOCOL,quic/dtls,trap", "MATCH,DIRECT"][..];
+        let name = &["DOMAIN,a.test,DIRECT", "MATCH,trap"][..];
+        let other_name = &["DOMAIN,b.test,trap", "MATCH,DIRECT"][..];
         let domain = "{http: {ports: [<port>]}}";
+        let replace = "{http: {ports: [<port>], enable-override-destination: true}}";
         for (find, sniff, rules, parts, target, waits) in [
             // On demand by default.
             ("{}", "{}", before, silent, "DIRECT", false),
@@ -2612,10 +2629,19 @@ mod protocol_tests {
             ("{}", "{}", hit, http, "trap", false),
             ("{}", "{}", lua, ssh, "DIRECT", false),
             ("{}", "{}", lua_miss, silent, "DIRECT", true),
-            // The domain is read first, whatever the rules are, and shows the protocol.
+            // Could still become other protocols, but no rule asks for those.
+            ("{}", "{}", miss, &[b"\0"], "DIRECT", false),
+            ("{}", "{}", quic, silent, "DIRECT", false),
+            // The domain is also read on demand, together with the protocol.
             ("{}", domain, both, http, "DIRECT", false),
-            ("{}", domain, before, silent, "DIRECT", true),
+            ("{}", domain, name, http, "DIRECT", false),
+            ("{}", domain, other_name, silent, "DIRECT", true),
+            ("{}", domain, before, silent, "DIRECT", false),
             ("{}", domain, miss, silent, "DIRECT", true),
+            // It is read first, whatever the rules are, if it replaces the destination.
+            ("{}", replace, before, silent, "DIRECT", true),
+            ("{}", replace, &["AND,((PROTOCOL,http),(DOMAIN,a.test)),trap"], http, "trap", false),
+            (always, domain, before, silent, "DIRECT", true),
             (always, "{}", before, silent, "DIRECT", true),
             (always, "{}", &["MATCH,DIRECT"], silent, "DIRECT", true),
             (always, "{}", hit, ssh, "DIRECT", false),
@@ -2623,6 +2649,9 @@ mod protocol_tests {
             (off, "{}", miss, ssh, "DIRECT", false),
             (off, "{}", lua, ssh, "trap", false),
             (off, domain, both, http, "trap", false),
+            (off, domain, name, http, "DIRECT", false),
+            (off, domain, miss, silent, "DIRECT", false),
+            (off, replace, before, silent, "DIRECT", true),
         ] {
             // The capture answers for the server, and does not pass on data that is not HTTP.
             if entry == Entry::Captured && parts == http && target == "DIRECT" {
@@ -2650,6 +2679,33 @@ mod protocol_tests {
     #[tokio::test]
     async fn detects_the_protocol_of_a_stream() -> Result<()> {
         tcp(Entry::Stream).await
+    }
+
+    #[tokio::test]
+    async fn ports_where_the_server_speaks_first_have_their_own_setting() -> Result<()> {
+        let rules = ["PROTOCOL,ssh,trap", "MATCH,DIRECT"];
+        for (find, ssh) in [
+            ("{}", "trap"),
+            ("{find-server-first-protocol: always}", "trap"),
+            ("{find-server-first-protocol: off}", "DIRECT"),
+            ("{find-protocol: always, find-server-first-protocol: off}", "DIRECT"),
+            // Switches both off.
+            ("{find-protocol: off, find-server-first-protocol: always}", "DIRECT"),
+        ] {
+            for entry in [Entry::Socket, Entry::Stream] {
+                let target = listen_on(5900..=5909).await;
+                let setup = Setup::with_target(target, entry, &options(find, "{}"), &rules).await?;
+                assert_eq!(setup.send(&[b"SSH-2.0-test\r\n"]).await?.0, ssh, "{find}");
+                let (went, took) = setup.send(&[]).await?;
+                assert_eq!(went, "DIRECT", "{find}");
+                assert!(took < WAIT / 2, "{find}: {took:?}");
+            }
+        }
+        // Elsewhere, the other setting applies.
+        let options = options("{find-server-first-protocol: off}", "{}");
+        let setup = Setup::new(Entry::Stream, &options, &rules).await?;
+        assert_eq!(setup.send(&[b"SSH-2.0-test\r\n"]).await?.0, "trap");
+        Ok(())
     }
 
     /// The capture needs more stack than a test thread has in debug builds.
@@ -2694,7 +2750,7 @@ mod protocol_tests {
             ("off", hit, false, false),
         ] {
             let case = format!("{find} {rules:?}");
-            let options = options(&format!("{{find-server-first-protocol: {find}}}"), "{}");
+            let options = options(&format!("{{find-protocol: {find}}}"), "{}");
             let setup = Setup::new(Entry::Stream, &options, rules).await?;
             let port = setup.target.local_addr()?.port();
             let target = UdpSocket::bind(("127.0.0.1", port)).await?;

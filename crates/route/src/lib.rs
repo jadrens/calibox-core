@@ -37,6 +37,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
+use calibox_sniffer::{Protocol, ProtocolSet};
 
 /// IPv4 lookup algorithm for `IpSet` matchers, resolved once at construction.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -133,8 +134,8 @@ pub struct Origin {
     pub mark: Option<u32>,
     /// Group of the local process.
     pub gid: Option<u32>,
-    /// Application protocol, if it is known before the rules are checked. See [`Step::Protocol`].
-    pub protocol: Option<&'static str>,
+    /// Application protocol, if it is known before the rules are checked. See [`Step::Detect`].
+    pub protocol: Option<Protocol>,
 }
 
 /// What has to be known about the local socket of a connection.
@@ -221,7 +222,7 @@ pub struct Ignored {
 pub struct Router {
     lookup: OwnerLookup,
     ingress: bool,
-    protocol: bool,
+    protocols: ProtocolSet,
     ignored: Vec<Ignored>,
     rules: Block,
     scripts: Option<lua::Scripts>,
@@ -272,7 +273,7 @@ impl Router {
             lookup: parser.lookup,
             ignored: parser.ignored,
             ingress: parser.ingress || has_lua,
-            protocol: parser.protocol || has_lua,
+            protocols: if has_lua { ProtocolSet::ALL } else { parser.protocols },
             cache,
         })
     }
@@ -291,9 +292,9 @@ impl Router {
         self.ingress
     }
 
-    /// Whether the rules use the protocol of [`Origin`].
-    pub fn uses_protocol(&self) -> bool {
-        self.protocol
+    /// The protocols that the rules ask for. A script can ask for every one.
+    pub fn protocols(&self) -> ProtocolSet {
+        self.protocols
     }
 
     /// Return the target of the first matching rule, if any.
@@ -397,7 +398,7 @@ impl Router {
                     let ip = evaluation.domain().and_then(&mut resolve);
                     evaluation.set_ip(ip);
                 }
-                Step::Protocol => evaluation.set_protocol(None),
+                Step::Detect => evaluation.set_detected(None, None),
                 Step::Load(load) => load.run()?,
                 Step::Owner(_) => anyhow::bail!("the owner is known"),
                 Step::End => return Ok(None),
