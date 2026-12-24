@@ -666,12 +666,13 @@ mod tests {
         let t0 = Instant::now();
         let info = dummy_info("PROXY");
 
+        let hot = host_key("h0.example");
         for i in 0..64 {
-            let hot = host_key(&format!("h{}.example", i % 4));
-            let _ = cache.get(&hot, t0);
+            let now = t0 + Duration::from_millis(i + 1);
+            let _ = cache.get(&hot, now);
             let k = host_key(&format!("h{i}.example"));
-            let _ = cache.get(&k, t0);
-            cache.insert(k, "PROXY", Arc::clone(&info), t0);
+            let _ = cache.get(&k, now);
+            cache.insert(k, "PROXY", Arc::clone(&info), now);
         }
         let cap_peak = cache.metrics().1;
         assert!(cap_peak > 4, "cache should have grown, got {cap_peak}");
