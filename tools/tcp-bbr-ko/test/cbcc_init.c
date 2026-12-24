@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* PID 1 of the tcp_cbcc.ko QEMU tests. argv[1]: functional | network | stress */
+/* PID 1 of the tcp_cbcc.ko QEMU tests. argv[1]: functional | network | paths | stress */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -267,6 +267,12 @@ static void functional(void)
 	close(c);
 	close(s);
 
+	o = opt(1, 1, 0);
+	check(!pair(AF_INET6, &c, &s) && !setopt(c, &o, sizeof(o)) && !setcc(c, "cb_bbr") && !state(c, &st) &&
+	      !st.wstate, "options on an IPv6 socket");
+	close(c);
+	close(s);
+
 	/* Malformed input. */
 	check(!pair(AF_INET, &c, &s), "pair");
 	o = opt(1, 1, 1);
@@ -393,6 +399,108 @@ static void network(void)
 	netem(0, 0, 0, 0);
 }
 
+/* A connection to 127.0.1.n without options, as other apps make when cb_bbr is
+ * the system default, long enough to enter the history. */
+static int other_app(int n)
+{
+	static char buf[1 << 20];
+	struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7f000100 + n) };
+	socklen_t len = sizeof(a);
+	int l = socket(AF_INET, SOCK_STREAM, 0), c = socket(AF_INET, SOCK_STREAM, 0), s, r;
+	long left = 4 * sizeof(buf);
+	pid_t pid;
+
+	r = bind(l, (void *)&a, len) || listen(l, 1) || getsockname(l, (void *)&a, &len) ||
+	    connect(c, (void *)&a, len) || (s = accept(l, NULL, NULL)) < 0 || setcc(c, "cb_bbr");
+	close(l);
+	if (r)
+		return -1;
+	pid = fork();
+	if (!pid) {
+		close(c);
+		while (read(s, buf, sizeof(buf)) > 0)
+			;
+		_exit(0);
+	}
+	close(s);
+	while (left > 0 && (r = write(c, buf, sizeof(buf))) > 0)
+		left -= r;
+	close(c);
+	waitpid(pid, NULL, 0);
+	return 0;
+}
+
+static int history_lines(void)
+{
+	int n = 0;
+
+	for (char *p = get("/proc/calibox_cc"); (p = strstr(p, "history ")); p++)
+		n++;
+	return n;
+}
+
+/* Long-lived connections and many destinations. */
+static void paths(void)
+{
+	static char buf[65536];
+	struct cbcc_state st;
+	struct cbcc_opt o = opt(20, 1, 0);
+	int c, s, bad = 0, samples = 0, probing = 0;
+	pid_t pid;
+
+	/* One second of data every 6.5 s must not start with ProbeRTT. */
+	check(!netem(10000, 0, 0, 12500000), "netem 100 Mbit/s, 20 ms");
+	check(!pair(AF_INET, &c, &s) && !setopt(c, &o, sizeof(o)) && !setcc(c, "cb_bbr"), "burst connection");
+	pid = fork();
+	if (!pid) {
+		close(c);
+		while (read(s, buf, sizeof(buf)) > 0)
+			;
+		_exit(0);
+	}
+	close(s);
+	fcntl(c, F_SETFL, O_NONBLOCK);
+	for (int i = 0; i < 4; i++) {
+		int hit = 0, all = 0;
+
+		for (double t0 = now(), next = t0; now() - t0 < 1;) {
+			if (write(c, buf, sizeof(buf)) < 0)
+				usleep(500);
+			if (now() < next)
+				continue;
+			next += 0.01;
+			all++;
+			hit += !state(c, &st) && st.mode == 3;
+		}
+		printf("info  burst %d: ProbeRTT in %d of %d samples, min_rtt %u us\n", i, hit, all, st.min_rtt_us);
+		if (i) {
+			samples += all;
+			probing += hit;
+		}
+		usleep(5500000);
+	}
+	close(c);
+	kill(pid, SIGKILL);
+	waitpid(pid, NULL, 0);
+	check(samples > 100 && !probing, "bursts do not start in ProbeRTT");
+
+	/* The history of a calibox path outlives the traffic of other apps. */
+	o = opt(21, 1, 1);
+	run("cb_bbr", (void *)&o, sizeof(o), 3, &st);
+	netem(0, 0, 0, 0);
+	for (int i = 1; i <= 200; i++)
+		bad |= other_app(i);
+	printf("info  %d paths in the history\n", history_lines());
+	check(!bad && history_lines() > 100, "other apps fill the history");
+	check(!netem(10000, 0, 0, 12500000) && !pair(AF_INET, &c, &s) && !setopt(c, &o, sizeof(o)) &&
+	      !setcc(c, "cb_bbr") && !state(c, &st), "calibox connection");
+	printf("info  after other apps: wstate %u, cwnd %u\n", st.wstate, st.cwnd);
+	check((st.wstate & 7) == 7, "calibox history kept");
+	close(c);
+	close(s);
+	netem(0, 0, 0, 0);
+}
+
 static void churn(unsigned seed, double until)
 {
 	static char buf[32768];
@@ -511,6 +619,8 @@ int main(int argc, char **argv)
 		check(!!strstr(get("/proc/sys/net/ipv4/tcp_available_congestion_control"), names[i]), names[i]);
 	if (!strcmp(mode, "network"))
 		network();
+	else if (!strcmp(mode, "paths"))
+		paths();
 	else if (!strcmp(mode, "stress"))
 		stress();
 	else
