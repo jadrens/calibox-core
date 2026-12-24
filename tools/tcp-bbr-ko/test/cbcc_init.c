@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0
-/* PID 1 of the tcp_cbcc.ko QEMU tests. argv[1]: functional | network | paths | stress */
+/* PID 1 of the tcp_cbcc.ko QEMU tests. argv[1]: functional | network | paths | release | stress */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/inet_diag.h>
 #include <linux/netlink.h>
 #include <linux/pkt_sched.h>
 #include <linux/rtnetlink.h>
+#include <linux/sock_diag.h>
 #include <linux/types.h>
 #include <net/if.h>
 #include <netinet/tcp.h>
@@ -501,6 +503,135 @@ static void paths(void)
 	netem(0, 0, 0, 0);
 }
 
+/* What Android and `ss -K` do to a connection. */
+static int destroy(const struct sockaddr_in *local, const struct sockaddr_in *peer)
+{
+	struct { struct nlmsghdr n; struct inet_diag_req_v2 r; } q = {
+		.n = { .nlmsg_len = sizeof(q), .nlmsg_type = SOCK_DESTROY, .nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK },
+		.r = { .sdiag_family = AF_INET, .sdiag_protocol = IPPROTO_TCP, .idiag_states = -1,
+		       .id = { .idiag_sport = local->sin_port, .idiag_dport = peer->sin_port,
+			       .idiag_src = { local->sin_addr.s_addr }, .idiag_dst = { peer->sin_addr.s_addr },
+			       .idiag_cookie = { INET_DIAG_NOCOOKIE, INET_DIAG_NOCOOKIE } } },
+	};
+	struct { struct nlmsghdr n; struct nlmsgerr e; char b[512]; } a = { .e.error = -EIO };
+	int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_SOCK_DIAG);
+
+	if (send(fd, &q, sizeof(q), 0) < 0 || recv(fd, &a, sizeof(a), 0) < 0)
+		a.e.error = -errno;
+	close(fd);
+	errno = -a.e.error;
+	return a.e.error ? -1 : 0;
+}
+
+static int refs(void) { return atoi(get("/sys/module/tcp_cbcc/refcnt")); }
+
+static int helper(void)
+{
+	int st;
+
+	if (!fork()) {
+		execl("/release", "release", NULL);
+		_exit(127);
+	}
+	wait(&st);
+	return st;
+}
+
+/* Unload under open connections, including ones that never end by themselves. */
+static void release(void)
+{
+	static char buf[65536];
+	struct sockaddr_in a, b;
+	socklen_t len = sizeof(a);
+	int c, s, l, idle, bad = 0, st, p[2];
+	long sent = 0, got = 0;
+	char name[16] = "";
+	pid_t pid;
+
+	mkdir("/sys", 0755);
+	check(!mount("sysfs", "/sys", "sysfs", 0, NULL), "sysfs");
+	for (int i = 0; i < 40; i++) {
+		int f;
+
+		bad |= pair(AF_INET, &c, &s) || setcc(c, names[i % 5]);
+		fcntl(c, F_SETFL, O_NONBLOCK);
+		while ((f = write(c, buf, sizeof(buf))) > 0)
+			;
+		bad |= getsockname(c, (void *)&a, &len) || getpeername(c, (void *)&b, &len);
+		close(c); /* FIN-WAIT-1 against a full receive window */
+		usleep(1000);
+		bad |= destroy(&a, &b);
+	}
+	check(!bad, "40 closing connections destroyed");
+	sleep(3);
+	printf("info  %d references without an owner\n", refs());
+	check(refs() == 40 && syscall(SYS_delete_module, "tcp_cbcc", O_NONBLOCK), "they hold the module");
+
+	/* Another process: a transfer, a listener with a waiting child, unused sockets. */
+	check(!pipe(p) && !pair(AF_INET, &c, &s) && !setcc(c, "cb_bbr_aggr"), "live transfer");
+	pid = fork();
+	if (!pid) {
+		struct sockaddr_in in = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+
+		l = socket(AF_INET, SOCK_STREAM, 0);
+		idle = socket(AF_INET, SOCK_STREAM, 0);
+		setcc(l, "cb_bbr");
+		setcc(idle, "cb_brutal");
+		if (bind(l, (void *)&in, len) || listen(l, 4) || getsockname(l, (void *)&in, &len) ||
+		    connect(socket(AF_INET, SOCK_STREAM, 0), (void *)&in, len))
+			_exit(1);
+		close(s);
+		for (double t0 = now(); now() - t0 < 4;) {
+			for (int i = 0; i < 65536; i++)
+				buf[i] = (sent + i) % 251;
+			for (int o = 0, r; o < 65536; o += r)
+				if ((r = write(c, buf + o, 65536 - o)) < 0)
+					_exit(2);
+			sent += 65536;
+		}
+		if (write(p[1], &sent, sizeof(sent)) < 0)
+			_exit(3);
+		shutdown(c, SHUT_WR);
+		pause();
+	}
+	close(c);
+	{
+		pid_t ctl = fork();
+
+		if (!ctl) {
+			sleep(1);
+			close(s);
+			check(refs() >= 44, "live sockets hold the module");
+			check(!put("/proc/sys/net/ipv4/tcp_congestion_control", "cb_bbr") &&
+			      put("/proc/calibox_cc", "release") && errno == EBUSY, "refused while it is the default");
+			check(!put("/proc/sys/net/ipv4/tcp_congestion_control", "cubic"), "default cubic");
+			check(!put("/proc/calibox_cc", "release"), "release");
+			printf("info  %d references left for the helper\n", refs());
+			check(refs() == 2, "only the listener and the unused socket are left");
+			check(!helper() && !refs(), "helper");
+			check(!syscall(SYS_delete_module, "tcp_cbcc", O_NONBLOCK), "unload at once");
+			_exit(failed);
+		}
+		for (int r; (r = read(s, buf, sizeof(buf))) > 0; got += r)
+			for (int i = 0; i < r; i++)
+				bad |= buf[i] != (char)((got + i) % 251);
+		waitpid(ctl, &st, 0);
+		failed += !!st;
+	}
+	if (read(p[0], &sent, sizeof(sent)) != sizeof(sent))
+		sent = -1;
+	printf("info  %ld MB sent across the unload\n", sent >> 20);
+	check(!bad && sent == got && sent > 0, "transfer complete and intact");
+	kill(pid, SIGKILL);
+	waitpid(pid, NULL, 0);
+	close(s);
+	check(!load(), "load again");
+	check(!pair(AF_INET, &c, &s) && !setcc(c, "cb_bbr") && !setcc(c, "cubic") &&
+	      !getsockopt(c, IPPROTO_TCP, TCP_CONGESTION, name, &len), "select after reload");
+	close(c);
+	close(s);
+}
+
 static void churn(unsigned seed, double until)
 {
 	static char buf[32768];
@@ -581,6 +712,8 @@ static void stress(void)
 			put("/proc/calibox_cc", "standard warm_rounds 9");
 			get("/proc/calibox_cc");
 			put("/proc/calibox_cc", now() - (int)now() > 0.5 ? "forget" : "reset");
+			if (round > 2)
+				put("/proc/calibox_cc", "release");
 			usleep(2000);
 		}
 		while (wait(&st) > 0)
@@ -621,6 +754,8 @@ int main(int argc, char **argv)
 		network();
 	else if (!strcmp(mode, "paths"))
 		paths();
+	else if (!strcmp(mode, "release"))
+		release();
 	else if (!strcmp(mode, "stress"))
 		stress();
 	else
