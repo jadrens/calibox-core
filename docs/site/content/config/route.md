@@ -149,11 +149,14 @@ UDP 没有表示会话开始或结束的信号，因此以下两种情况无法�
 | `GEOSITE` | `none`，需先 `load-geosite` | 第一个连接会加载数据 |
 | `DST-GEOIP`、`SRC-GEOIP` | `none`，需先 `load-geoip` | 第一个连接会加载数据 |
 | `IP-ASN`、`SRC-IP-ASN` | `none`，需先 `load-asndata` | 第一个连接会加载数据 |
-| `PROTOCOL` | `find-server-first-protocol` | 读取客户端的首段数据．[服务器先发送](#shui-xian-fa-song-shu-ju)时需要等待 |
-| `LUA` | `find-server-first-protocol`．带 `uid` 时还需要 `find-socket`，带 `process` 时还需要 `find-process` | 同上，然后运行脚本 |
+| `PROTOCOL`，客户端先发送数据：`tls`、`http`、`ssh`、`quic`、`dtls`、`dns`、`stun` | `none` | 读取客户端本来就会发送的首段数据 |
+| `PROTOCOL`，[服务器先发送数据](#shui-xian-fa-song-shu-ju)：FTP、SMTP、MySQL 等 | `find-server-first-protocol` | 等待客户端并不会发送的数据，然后不命中 |
+| `LUA` | 与 `PROTOCOL` 相同．带 `uid` 时还需要 `find-socket`，带 `process` 时还需要 `find-process` | 运行脚本 |
 | 不带 `no-resolve` 的目标 IP | DNS | 目标为域名时查询其 IP |
 
 `none` 表示不查询．其他名称是 [`perf.route`](/docs/config/perf/#perf-route) 和 [`perf.sniff`](/docs/config/perf/#perf-sniff) 中的选项，可以修改各项查询的时机．
+
+`PROTOCOL` 规则是否等待取决于连接，而不是规则中的协议：`PROTOCOL,tls` 在 SMTP 连接上也会等待，因为 calibox 无法预知客户端不会发送数据．设置 `find-server-first-protocol: off` 后不再等待，但 `PROTOCOL` 规则永远不会命中．
 
 逻辑规则内部的顺序没有影响：`AND,((PROCESS-NAME,curl),(DST-PORT,443))` 只在端口为 443 时查询进程．大量的 `DOMAIN`、`DOMAIN-SUFFIX` 或 `PROCESS-*` 规则与单条规则速度相近．
 
