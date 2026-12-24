@@ -291,6 +291,219 @@ impl BatchSocket {
             Ok(sent)
         }
     }
+
+    /// Receives a datagram (or coalesced `UDP_GRO` super-datagram on Linux) and
+    /// its sender address. Returns `(bytes_read, peer, gro_segment_size)` where
+    /// `gro_segment_size == 0` indicates a single uncoalesced datagram.
+    pub fn recv_gro_from(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, SocketAddr, usize)> {
+        #[cfg(target_os = "linux")]
+        {
+            recv_gro_linux(sock, buf, true).map(|(n, addr, seg)| (n, addr.unwrap(), seg))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let (n, addr) = sock.recv_from(buf)?;
+            Ok((n, addr, 0))
+        }
+    }
+
+    /// Receives a datagram (or coalesced `UDP_GRO` super-datagram on Linux) on a
+    /// connected socket. Returns `(bytes_read, gro_segment_size)`.
+    pub fn recv_gro(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, usize)> {
+        #[cfg(target_os = "linux")]
+        {
+            recv_gro_linux(sock, buf, false).map(|(n, _, seg)| (n, seg))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let n = sock.recv(buf)?;
+            Ok((n, 0))
+        }
+    }
+
+    /// Async batched send over a Tokio UDP socket (`sendmmsg` + optional
+    /// `UDP_SEGMENT` GSO on Linux; sequential `send` / `send_to` elsewhere).
+    pub async fn send_batch_async(
+        sock: &tokio::net::UdpSocket,
+        pkts: &[&[u8]],
+        dest: Option<SocketAddr>,
+        use_gso: bool,
+    ) -> io::Result<usize> {
+        if pkts.is_empty() {
+            return Ok(0);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::mem::ManuallyDrop;
+            use std::os::fd::{AsRawFd, FromRawFd};
+
+            let mut offset = 0;
+            while offset < pkts.len() {
+                let n = sock
+                    .async_io(tokio::io::Interest::WRITABLE, || {
+                        // SAFETY: `sock` owns the fd for the duration of this closure;
+                        // `ManuallyDrop` ensures it is never closed here.
+                        let borrowed =
+                            ManuallyDrop::new(unsafe { UdpSocket::from_raw_fd(sock.as_raw_fd()) });
+                        send_batch_linux(&borrowed, &pkts[offset..], dest, use_gso)
+                    })
+                    .await?;
+                if n == 0 {
+                    break;
+                }
+                offset += n;
+            }
+            Ok(offset)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = use_gso;
+            let mut sent = 0;
+            for pkt in pkts {
+                let res = match dest {
+                    Some(addr) => sock.send_to(pkt, addr).await,
+                    None => sock.send(pkt).await,
+                };
+                match res {
+                    Ok(_) => sent += 1,
+                    Err(_) if sent > 0 => return Ok(sent),
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(sent)
+        }
+    }
+
+    /// Async `UDP_GRO`-aware `recv_from` over a Tokio UDP socket.
+    /// Returns `(bytes_read, peer, gro_segment_size)`.
+    pub async fn recv_gro_from_async(
+        sock: &tokio::net::UdpSocket,
+        buf: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr, usize)> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::mem::ManuallyDrop;
+            use std::os::fd::{AsRawFd, FromRawFd};
+
+            sock.async_io(tokio::io::Interest::READABLE, || {
+                let borrowed =
+                    ManuallyDrop::new(unsafe { UdpSocket::from_raw_fd(sock.as_raw_fd()) });
+                recv_gro_linux(&borrowed, buf, true).map(|(n, addr, seg)| (n, addr.unwrap(), seg))
+            })
+            .await
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let (n, addr) = sock.recv_from(buf).await?;
+            Ok((n, addr, 0))
+        }
+    }
+
+    /// Async `UDP_GRO`-aware `recv` over a connected Tokio UDP socket.
+    /// Returns `(bytes_read, gro_segment_size)`.
+    pub async fn recv_gro_async(
+        sock: &tokio::net::UdpSocket,
+        buf: &mut [u8],
+    ) -> io::Result<(usize, usize)> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::mem::ManuallyDrop;
+            use std::os::fd::{AsRawFd, FromRawFd};
+
+            sock.async_io(tokio::io::Interest::READABLE, || {
+                let borrowed =
+                    ManuallyDrop::new(unsafe { UdpSocket::from_raw_fd(sock.as_raw_fd()) });
+                recv_gro_linux(&borrowed, buf, false).map(|(n, _, seg)| (n, seg))
+            })
+            .await
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let n = sock.recv(buf).await?;
+            Ok((n, 0))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn decode_sockaddr(storage: &libc::sockaddr_storage) -> io::Result<SocketAddr> {
+    match i32::from(storage.ss_family) {
+        libc::AF_INET => {
+            // SAFETY: `ss_family == AF_INET` guarantees layout matches `libc::sockaddr_in`.
+            let sin: &libc::sockaddr_in =
+                unsafe { &*(storage as *const libc::sockaddr_storage).cast::<libc::sockaddr_in>() };
+            let ip = std::net::Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes());
+            let port = u16::from_be(sin.sin_port);
+            Ok(SocketAddr::V4(std::net::SocketAddrV4::new(ip, port)))
+        }
+        libc::AF_INET6 => {
+            // SAFETY: `ss_family == AF_INET6` guarantees layout matches `libc::sockaddr_in6`.
+            let sin6: &libc::sockaddr_in6 = unsafe {
+                &*(storage as *const libc::sockaddr_storage).cast::<libc::sockaddr_in6>()
+            };
+            let ip = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+            let port = u16::from_be(sin6.sin6_port);
+            Ok(SocketAddr::V6(std::net::SocketAddrV6::new(
+                ip,
+                port,
+                sin6.sin6_flowinfo,
+                sin6.sin6_scope_id,
+            )))
+        }
+        fam => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported sockaddr family {fam}"),
+        )),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn recv_gro_linux(
+    sock: &UdpSocket,
+    buf: &mut [u8],
+    want_addr: bool,
+) -> io::Result<(usize, Option<SocketAddr>, usize)> {
+    use std::os::fd::AsRawFd;
+
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast::<libc::c_void>(),
+        iov_len: buf.len(),
+    };
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut cmsg_buf = [0u64; 8]; // 64 bytes, 8-byte aligned
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    if want_addr {
+        msg.msg_name = (&mut storage as *mut libc::sockaddr_storage).cast::<libc::c_void>();
+        msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    }
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
+    msg.msg_controllen = std::mem::size_of_val(&cmsg_buf) as _;
+
+    // SAFETY: `sock` owns a valid UDP fd and all pointers inside `msg` stay live for the call.
+    let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, 0) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut seg_size = 0usize;
+    unsafe {
+        let mut hdr = libc::CMSG_FIRSTHDR(&msg);
+        while !hdr.is_null() {
+            if (*hdr).cmsg_level == libc::SOL_UDP && (*hdr).cmsg_type == UDP_GRO {
+                let data = libc::CMSG_DATA(hdr).cast::<u16>();
+                seg_size = std::ptr::read_unaligned(data) as usize;
+                break;
+            }
+            hdr = libc::CMSG_NXTHDR(&msg, hdr);
+        }
+    }
+    let addr = if want_addr {
+        Some(decode_sockaddr(&storage)?)
+    } else {
+        None
+    };
+    Ok((n as usize, addr, seg_size))
 }
 
 #[cfg(target_os = "linux")]
@@ -489,5 +702,48 @@ mod tests {
         // Updating ports resets unknown additions as untried and alive.
         sel.set_ports(vec![15300, 15305]);
         assert_eq!(sel.pick(), Some(15305));
+    }
+
+    #[tokio::test]
+    async fn batch_send_and_gro_recv_round_trip() {
+        let rx_std = bind_udp_reuseport("127.0.0.1:0".parse().unwrap(), None, false).unwrap();
+        rx_std.set_nonblocking(true).unwrap();
+        let _ = BatchSocket::enable_gro(&rx_std);
+        let rx_addr = rx_std.local_addr().unwrap();
+        let rx = tokio::net::UdpSocket::from_std(rx_std).unwrap();
+
+        let tx_std = bind_udp_reuseport("127.0.0.1:0".parse().unwrap(), None, false).unwrap();
+        tx_std.set_nonblocking(true).unwrap();
+        let tx = tokio::net::UdpSocket::from_std(tx_std).unwrap();
+
+        let p0 = vec![0x11u8; 512];
+        let p1 = vec![0x22u8; 512];
+        let p2 = vec![0x33u8; 256];
+        let sent = BatchSocket::send_batch_async(&tx, &[&p0, &p1, &p2], Some(rx_addr), true)
+            .await
+            .unwrap();
+        assert_eq!(sent, 3);
+
+        let mut got = Vec::new();
+        let mut buf = vec![0u8; 65536];
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while got.len() < 3 {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let (n, _peer, seg) = tokio::time::timeout(rem, BatchSocket::recv_gro_from_async(&rx, &mut buf))
+                .await
+                .expect("timed out waiting for batch UDP packets")
+                .unwrap();
+            if seg > 0 && seg < n {
+                for chunk in buf[..n].chunks(seg) {
+                    got.push(chunk.to_vec());
+                }
+            } else {
+                got.push(buf[..n].to_vec());
+            }
+        }
+        assert_eq!(got.len(), 3);
+        assert!(got.contains(&p0));
+        assert!(got.contains(&p1));
+        assert!(got.contains(&p2));
     }
 }

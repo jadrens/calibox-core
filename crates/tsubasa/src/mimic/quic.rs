@@ -395,6 +395,79 @@ pub fn initial_packet(
 }
 
 /// Packs a ClientHello byte stream into `datagram_size`-byte QUIC Initial packets.
+const CHAFF_RESERVE: usize = 64;
+
+/// Builds a QUIC Initial payload of exactly `room` bytes carrying `piece` starting at stream
+/// offset `off`, split into 3..=10 `CRYPTO` frames interleaved with 2..=8 `PING` frames and
+/// `PADDING` runs (matches Go `internal/mimic/chaff.go`).
+pub fn chaff_payload(piece: &[u8], off: usize, room: usize) -> Vec<u8> {
+    assert!(
+        room >= CHAFF_RESERVE && piece.len() <= room - CHAFF_RESERVE,
+        "mimic: chaff piece exceeds datagram room"
+    );
+    if piece.is_empty() {
+        return vec![FRAME_PADDING as u8; room];
+    }
+    let mut rng_buf = [0u8; 8];
+    OsRng.fill_bytes(&mut rng_buf);
+    let mut s = u64::from_le_bytes(rng_buf) | 1;
+    let mut next_u64 = || -> u64 {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s
+    };
+
+    let n_frames = (3 + (next_u64() as usize % 8)).min(piece.len());
+    let n_pings = 2 + (next_u64() as usize % 7);
+
+    let mut cuts = Vec::with_capacity(n_frames + 1);
+    cuts.push(0usize);
+    while cuts.len() < n_frames {
+        let c = 1 + (next_u64() as usize % (piece.len() - 1));
+        if !cuts.contains(&c) {
+            cuts.push(c);
+        }
+    }
+    cuts.sort_unstable();
+    cuts.push(piece.len());
+
+    let mut frames: Vec<Vec<u8>> = Vec::with_capacity(n_frames + n_pings);
+    let mut used = 0usize;
+    for w in cuts.windows(2) {
+        if w[0] == w[1] {
+            continue;
+        }
+        let mut f = Vec::with_capacity(1 + varint_len((off + w[0]) as u64) + 2 + (w[1] - w[0]));
+        append_crypto_frame(&mut f, (off + w[0]) as u64, &piece[w[0]..w[1]], 0, 2);
+        used += f.len();
+        frames.push(f);
+    }
+    for _ in 0..n_pings {
+        frames.push(vec![FRAME_PING as u8]);
+        used += 1;
+    }
+    // Fisher-Yates shuffle.
+    for i in (1..frames.len()).rev() {
+        let j = next_u64() as usize % (i + 1);
+        frames.swap(i, j);
+    }
+
+    let mut payload = Vec::with_capacity(room);
+    let mut pad_left = room.saturating_sub(used);
+    for (idx, f) in frames.iter().enumerate() {
+        if idx > 0 && pad_left > 0 && (next_u64() & 1) == 0 {
+            let take = 1 + (next_u64() as usize % pad_left.min(24));
+            let take = take.min(pad_left);
+            payload.resize(payload.len() + take, FRAME_PADDING as u8);
+            pad_left -= take;
+        }
+        payload.extend_from_slice(f);
+    }
+    payload.resize(room, FRAME_PADDING as u8);
+    payload
+}
+
 pub fn assemble_client_initial(
     keys: &InitialKeys,
     dcid: &[u8],
@@ -418,9 +491,10 @@ pub fn assemble_client_initial(
     let overhead = initial_header_overhead(dcid, scid);
     ensure!(datagram_size > overhead + AEAD_TAG_LEN, "mimic: datagram size too small");
     let room = datagram_size - overhead - AEAD_TAG_LEN;
-    ensure!(room >= 64, "mimic: datagram size too small for headers");
+    ensure!(room > CHAFF_RESERVE + 16, "mimic: datagram size too small for chaff headers");
 
-    let max_datagrams = hello.len() / (room - 16) + 2;
+    let share = room - CHAFF_RESERVE;
+    let max_datagrams = hello.len() / share + 2;
     let mut out = Vec::new();
     let mut off = 0usize;
     let mut pn = first_pn;
@@ -431,16 +505,9 @@ pub fn assemble_client_initial(
             out.len() < max_datagrams,
             "mimic: flight exceeded expected datagram bound"
         );
-        let crypto_hdr = 1 + varint_len(off as u64) + 2;
-        let take = room.saturating_sub(crypto_hdr).min(hello.len() - off);
-        let mut frames = Vec::with_capacity(room);
-        if take > 0 {
-            append_crypto_frame(&mut frames, off as u64, &hello[off..off + take], 0, 2);
-            off += take;
-        }
-        if frames.len() < room {
-            frames.resize(room, FRAME_PADDING as u8);
-        }
+        let take = share.min(hello.len() - off);
+        let frames = chaff_payload(&hello[off..off + take], off, room);
+        off += take;
         let hdr = build_initial_header(dcid, scid, 1 + frames.len() + AEAD_TAG_LEN, pn);
         let pkt = keys.seal(&hdr, 1, pn, &frames)?;
         ensure!(pkt.len() == datagram_size, "mimic: assembled datagram size mismatch");
@@ -1041,5 +1108,31 @@ mod tests {
         assert_eq!(wire_s2c.len(), c2s.len() + DATA_OVERHEAD_SERVER);
         assert_eq!(c.peek_sid(&wire_s2c), Some(0x1122_3344));
         assert_eq!(c.unwrap(&wire_s2c).as_deref(), Some(c2s.as_slice()));
+    }
+
+    #[test]
+    fn mimic_chaff_payload_reassembles_and_exact_size() {
+        let piece: Vec<u8> = (0..1000u32).map(|i| (i.wrapping_mul(73) & 0xff) as u8).collect();
+        let room = 1200usize;
+        let payload = chaff_payload(&piece, 17, room);
+        assert_eq!(payload.len(), room);
+        let frames = parse_frames(&payload).unwrap();
+        let mut crypto_count = 0usize;
+        let mut ping_count = 0usize;
+        let mut asm = CryptoAssembler::new();
+        for f in frames {
+            match f {
+                QuicFrame::Crypto { offset, data } => {
+                    crypto_count += 1;
+                    assert!(asm.add(offset - 17, data));
+                }
+                QuicFrame::Ping => ping_count += 1,
+                QuicFrame::Padding(_) => {}
+                other => panic!("unexpected frame in chaff payload: {other:?}"),
+            }
+        }
+        assert!((3..=10).contains(&crypto_count));
+        assert!((2..=8).contains(&ping_count));
+        assert_eq!(asm.contiguous(), piece);
     }
 }

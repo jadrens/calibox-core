@@ -15,11 +15,8 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use aes::Aes256;
-use aes::cipher::{
-    InnerIvInit, KeyInit, StreamCipher, StreamCipherCoreWrapper, generic_array::GenericArray,
-};
-use ctr::{Ctr32BE, CtrCore, flavors::Ctr32BE as Ctr32BEFlavor};
+use aws_lc_rs::cipher::{AES_256, EncryptingKey, EncryptionContext, UnboundCipherKey};
+use aws_lc_rs::iv::FixedLength;
 use rand::RngCore;
 use rand::rngs::OsRng;
 
@@ -52,9 +49,10 @@ impl Mode {
     }
 }
 
-/// Thread-safe AES-256-CTR datagram obfuscator backed by `aes::Aes256` and `ctr::Ctr32BE`.
+/// Thread-safe AES-256-CTR datagram obfuscator backed by `aws-lc-rs`
+/// (runtime-dispatched AVX-512 VAES on x86_64 and ARMv8 Crypto on aarch64).
 pub struct Obfuscator {
-    cipher: Aes256,
+    cipher: EncryptingKey,
     mode: AtomicU8,
 }
 
@@ -67,16 +65,24 @@ impl Obfuscator {
     /// Constructs an obfuscator from a tunnel PSK with the given initial prefix mode.
     pub fn with_mode(psk: &Psk, mode: Mode) -> Self {
         let key = psk.obfs_key();
+        let cipher = EncryptingKey::ctr(
+            UnboundCipherKey::new(&AES_256, &key).expect("32-byte key selects AES-256"),
+        )
+        .expect("AES-256-CTR supported");
         Self {
-            cipher: Aes256::new(GenericArray::from_slice(&key)),
+            cipher,
             mode: AtomicU8::new(mode as u8),
         }
     }
 
     /// Constructs an obfuscator directly from a pre-derived 32-byte obfuscation key.
     pub fn from_bytes(key: &[u8; 32]) -> Self {
+        let cipher = EncryptingKey::ctr(
+            UnboundCipherKey::new(&AES_256, key).expect("32-byte key selects AES-256"),
+        )
+        .expect("AES-256-CTR supported");
         Self {
-            cipher: Aes256::new(GenericArray::from_slice(key)),
+            cipher,
             mode: AtomicU8::new(Mode::Plain as u8),
         }
     }
@@ -158,20 +164,18 @@ impl Obfuscator {
         }
         let mut iv = [0u8; 16];
         iv[..NONCE_LEN].copy_from_slice(nonce);
-        let core = CtrCore::<Aes256, Ctr32BEFlavor>::inner_iv_init(
-            self.cipher.clone(),
-            GenericArray::from_slice(&iv),
-        );
-        let mut stream: Ctr32BE<Aes256> = StreamCipherCoreWrapper::from_core(core);
         dst.copy_from_slice(src);
-        stream.apply_keystream(dst);
+        self.cipher
+            .less_safe_encrypt(dst, EncryptionContext::Iv128(FixedLength::from(iv)))
+            .expect("AES-256-CTR encryption");
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aes::cipher::BlockEncrypt;
+    use aes::Aes256;
+    use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
 
     #[test]
     fn aes256_fips_197_appendix_c3_vector() {

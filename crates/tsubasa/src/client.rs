@@ -30,7 +30,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use crate::crypto::{
-    CAP_DATAGRAM, CAP_PQ, CAP_STREAM, Psk, Session, client_hello, is_handshake_init,
+    CAP_CARRY, CAP_DATAGRAM, CAP_PQ, CAP_STREAM, Psk, Session, client_hello, is_handshake_init,
 };
 use crate::link::{
     DEFAULT_MAX_UDP_PAYLOAD, Link, LinkEvent, STREAM_HDR, WireShaper, format_host_port,
@@ -39,8 +39,8 @@ use crate::link::{
 use crate::mimic::{MimicDialer, Shape};
 use crate::obfs::{Mode as ObfsMode, Obfuscator};
 use crate::pathmemory::PathMemory;
-use crate::ports::PortSelector;
-use crate::pq::PqInitiator;
+use crate::ports::{BatchSocket, PortSelector};
+use crate::pq::{PathJoin, PqInitiator};
 use crate::sizing::{self, Calibrator, Window, WindowSpec};
 use crate::stream::{Config as StreamConfig, StreamConn, TsubasaStream};
 use crate::{LookMode, Proxy};
@@ -586,23 +586,31 @@ impl Outbound {
 
         let std_sock = calibox_transport::net::udp_socket_with_bind(remote.is_ipv4(), &self.bind)?;
         calibox_transport::net::tune_udp_socket(&std_sock, UDP_SOCKET_BUFFER);
+        let _ = BatchSocket::enable_gro(&std_sock);
         let outer_sock = Arc::new(UdpSocket::from_std(std_sock)?);
         outer_sock.connect(remote).await?;
 
         let outer_obfs = (self.proxy.obfs && self.proxy.look != LookMode::Quic)
             .then(|| Arc::new(Obfuscator::with_mode(via_psk, self.proxy.obfs_prefix.to_mode())));
-        let mut caps = CAP_STREAM;
+        let mut caps = CAP_CARRY | CAP_STREAM;
         if self.proxy.enable_udp {
             caps |= CAP_DATAGRAM;
         }
-        if self.proxy.pq {
+        if self.proxy.pq || self.proxy.look == LookMode::Quic {
             caps |= CAP_PQ;
         }
-        let (session, hs_rtt) =
-            handshake_plain(&outer_sock, via_psk, outer_obfs.as_ref(), caps).await?;
-        let shaper = match outer_obfs {
-            Some(o) => WireShaper::Obfs(o),
-            None => WireShaper::None,
+        let (session, shaper, hs_rtt) = if self.proxy.look == LookMode::Quic {
+            let look_name = self.proxy.look_name.as_deref().unwrap_or(&via_host);
+            let (s, sh, rtt) = handshake_mimic(&outer_sock, via_psk, caps, look_name).await?;
+            (s, WireShaper::QuicShort(Arc::new(sh)), rtt)
+        } else {
+            let (s, rtt) =
+                handshake_plain(&outer_sock, via_psk, outer_obfs.as_ref(), caps).await?;
+            let shaper = match outer_obfs {
+                Some(o) => WireShaper::Obfs(o),
+                None => WireShaper::None,
+            };
+            (s, shaper, rtt)
         };
         let mtu = self.base_mtu();
         let params = sizing::Params {
@@ -623,10 +631,11 @@ impl Outbound {
         let bridge_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
         let local_addr = bridge_sock.local_addr()?;
         let client_addr: Arc<RwLock<Option<SocketAddr>>> = Arc::new(RwLock::new(None));
+        let use_bare = outer_link.session().has_cap(CAP_CARRY);
 
         let mut tasks = Vec::with_capacity(2);
 
-        // Inner -> Outer forwarding.
+        // Inner -> Outer forwarding (bare FRAME_STREAM when CAP_CARRY is negotiated, else 2B+DATA).
         {
             let b_sock = Arc::clone(&bridge_sock);
             let o_sock = Arc::clone(&outer_sock);
@@ -637,41 +646,58 @@ impl Outbound {
                 let mut seq = 0u32;
                 while let Ok((n, src)) = b_sock.recv_from(&mut buf).await {
                     *c_addr.write() = Some(src);
+                    let now = Instant::now();
+                    if use_bare
+                        && let Ok(wire) = o_link.seal_stream(0, &buf[..n], false, now)
+                    {
+                        let _ = o_sock.try_send(&wire);
+                        continue;
+                    }
                     seq = seq.wrapping_add(1);
                     // Prepend 2-byte BE channel ID matching Go `relay/carry.go` (`carryHdr = 2`).
                     let mut carried = Vec::with_capacity(2 + n);
                     carried.extend_from_slice(&0u16.to_be_bytes());
                     carried.extend_from_slice(&buf[..n]);
-                    if let Ok(wire) = o_link.seal_data(0, seq, &carried, Instant::now()) {
+                    if let Ok(wire) = o_link.seal_data(0, seq, &carried, now) {
                         let _ = o_sock.try_send(&wire);
                     }
                 }
             }));
         }
 
-        // Outer -> Inner forwarding.
+        // Outer -> Inner forwarding (UDP_GRO aware).
         {
             let b_sock = Arc::clone(&bridge_sock);
             let o_sock = Arc::clone(&outer_sock);
             let o_link = Arc::clone(&outer_link);
             let c_addr = Arc::clone(&client_addr);
             tasks.push(tokio::spawn(async move {
-                let mut buf = vec![0u8; 65535];
-                while let Ok(n) = o_sock.recv(&mut buf).await {
-                    let now = Instant::now();
-                    let Ok(outcome) = o_link.open_packet_outcome(&buf[..n], now) else {
-                        continue;
-                    };
-                    if let LinkEvent::Data { data, .. } = outcome.event
-                        && data.len() >= 2
-                        && let Some(dest) = *c_addr.read()
-                    {
-                        let _ = b_sock.try_send_to(&data[2..], dest);
-                    }
-                    if outcome.report_due
-                        && let Ok(Some(rep)) = o_link.seal_report(now)
-                    {
-                        let _ = o_sock.try_send(&rep);
+                let mut buf = vec![0u8; 65536];
+                while let Ok((n, seg)) = BatchSocket::recv_gro_async(&o_sock, &mut buf).await {
+                    let step = if seg > 0 && seg < n { seg } else { n };
+                    for pkt in buf[..n].chunks(step) {
+                        let now = Instant::now();
+                        let Ok(outcome) = o_link.open_packet_outcome(pkt, now) else {
+                            continue;
+                        };
+                        match outcome.event {
+                            LinkEvent::Stream { data, .. } => {
+                                if let Some(dest) = *c_addr.read() {
+                                    let _ = b_sock.try_send_to(&data, dest);
+                                }
+                            }
+                            LinkEvent::Data { data, .. } if data.len() >= 2 => {
+                                if let Some(dest) = *c_addr.read() {
+                                    let _ = b_sock.try_send_to(&data[2..], dest);
+                                }
+                            }
+                            _ => {}
+                        }
+                        if outcome.report_due
+                            && let Ok(Some(rep)) = o_link.seal_report(now)
+                        {
+                            let _ = o_sock.try_send(&rep);
+                        }
                     }
                 }
             }));
@@ -742,6 +768,7 @@ impl Outbound {
                 calibox_transport::net::udp_socket_with_bind(remote.is_ipv4(), &self.bind)?
             };
             calibox_transport::net::tune_udp_socket(&std_sock, UDP_SOCKET_BUFFER);
+            let _ = BatchSocket::enable_gro(&std_sock);
             let socket = Arc::new(UdpSocket::from_std(std_sock)?);
             socket.connect(remote).await?;
 
@@ -798,12 +825,33 @@ impl Outbound {
                 self.proxy.paths.unwrap_or(1).clamp(1, crate::crypto::MAX_PATHS)
             };
             let mut sockets = vec![socket];
-            for _ in 1..num_paths {
+            let sid_for_join = link.session().id();
+            let look_name_for_join = self.proxy.look_name.as_deref().unwrap_or(&host).to_owned();
+            for path_idx in 1..num_paths {
                 let extra_std =
                     calibox_transport::net::udp_socket_with_bind(remote.is_ipv4(), &self.bind)?;
                 calibox_transport::net::tune_udp_socket(&extra_std, UDP_SOCKET_BUFFER);
+                let _ = BatchSocket::enable_gro(&extra_std);
                 let extra_sock = Arc::new(UdpSocket::from_std(extra_std)?);
                 if extra_sock.connect(remote).await.is_ok() {
+                    if self.proxy.look == LookMode::Quic {
+                        let join = PathJoin {
+                            sid: sid_for_join,
+                            path: path_idx as u8,
+                        };
+                        if handshake_mimic_for_path(
+                            &extra_sock,
+                            &self.psk,
+                            caps,
+                            &look_name_for_join,
+                            join,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            continue;
+                        }
+                    }
                     sockets.push(extra_sock);
                 }
             }
@@ -881,55 +929,63 @@ impl Outbound {
                                 let _ = recv_sock.try_send(&ka);
                             }
                         }
-                        res = recv_sock.recv(&mut buf) => {
-                            let Ok(n) = res else {
+                        res = BatchSocket::recv_gro_async(&recv_sock, &mut buf) => {
+                            let Ok((n, seg)) = res else {
                                 break;
                             };
-                            let now = Instant::now();
-                            let Ok(outcome) = recv_link.open_packet_outcome(&buf[..n], now) else {
-                                continue;
-                            };
-                            if let Some(ports) = outcome.declared_ports {
-                                sel.set_ports(ports);
-                            }
-                            if let Some((win, largest)) = outcome.declared_sizes {
-                                let mut params = recv_link.sizing();
-                                if largest > 0 {
-                                    params.max_wire = params.max_wire.min(largest as usize);
+                            let step = if seg > 0 && seg < n { seg } else { n };
+                            for pkt in buf[..n].chunks(step) {
+                                let now = Instant::now();
+                                let Ok(outcome) = recv_link.open_packet_outcome(pkt, now) else {
+                                    continue;
+                                };
+                                if let Some(ports) = outcome.declared_ports {
+                                    sel.set_ports(ports);
                                 }
-                                if win.is_active() {
-                                    params.win = win;
+                                if let Some((win, largest)) = outcome.declared_sizes {
+                                    let mut params = recv_link.sizing();
+                                    if largest > 0 {
+                                        params.max_wire = params.max_wire.min(largest as usize);
+                                    }
+                                    if win.is_active() {
+                                        params.win = win;
+                                    }
+                                    recv_link.set_sizing(params);
                                 }
-                                recv_link.set_sizing(params);
-                            }
-                            let (loss, known) = recv_link.path_estimator(outcome.path).loss();
-                            if known {
-                                sel.record_outcome(primary_port, loss, true);
-                            }
-                            match outcome.event {
-                                LinkEvent::Stream { token: t, data } if t == token => {
-                                    recv_conn.receive(&data);
+                                let (loss, known) = recv_link.path_estimator(outcome.path).loss();
+                                if known {
+                                    sel.record_outcome(primary_port, loss, true);
                                 }
-                                LinkEvent::ProbeReq { round, specs } => {
-                                    for spec in specs {
-                                        for _ in 0..spec.count {
-                                            if let Ok(probe) = recv_link.seal_probe(round, spec.size as usize, Instant::now()) {
-                                                let _ = recv_sock.try_send(&probe);
+                                match outcome.event {
+                                    LinkEvent::Stream { token: t, data } if t == token => {
+                                        recv_conn.receive(&data);
+                                    }
+                                    LinkEvent::ProbeReq { round, specs } => {
+                                        let mut burst = Vec::new();
+                                        for spec in specs {
+                                            for _ in 0..spec.count {
+                                                if let Ok(probe) = recv_link.seal_probe(round, spec.size as usize, Instant::now()) {
+                                                    burst.push(probe);
+                                                }
                                             }
                                         }
+                                        if !burst.is_empty() {
+                                            let refs: Vec<&[u8]> = burst.iter().map(Vec::as_slice).collect();
+                                            let _ = BatchSocket::send_batch_async(&recv_sock, &refs, None, true).await;
+                                        }
                                     }
+                                    LinkEvent::Keepalive
+                                    | LinkEvent::None
+                                    | LinkEvent::Stream { .. }
+                                    | LinkEvent::Data { .. }
+                                    | LinkEvent::Probe { .. }
+                                    | LinkEvent::Kem(_) => {}
                                 }
-                                LinkEvent::Keepalive
-                                | LinkEvent::None
-                                | LinkEvent::Stream { .. }
-                                | LinkEvent::Data { .. }
-                                | LinkEvent::Probe { .. }
-                                | LinkEvent::Kem(_) => {}
-                            }
-                            if outcome.report_due
-                                && let Ok(Some(rep)) = recv_link.seal_report(now)
-                            {
-                                let _ = recv_sock.try_send(&rep);
+                                if outcome.report_due
+                                    && let Ok(Some(rep)) = recv_link.seal_report(now)
+                                {
+                                    let _ = recv_sock.try_send(&rep);
+                                }
                             }
                         }
                     }
@@ -1012,9 +1068,8 @@ async fn handshake_mimic(
     for _ in 0..HANDSHAKE_TRIES {
         let flight = dialer.initial_datagrams()?;
         let sent_at = Instant::now();
-        for pkt in flight {
-            socket.send(&pkt).await?;
-        }
+        let refs: Vec<&[u8]> = flight.iter().map(Vec::as_slice).collect();
+        BatchSocket::send_batch_async(socket, &refs, None, true).await?;
         let deadline = tokio::time::Instant::now() + HANDSHAKE_TRY_TIMEOUT;
         loop {
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1034,11 +1089,48 @@ async fn handshake_mimic(
     bail!("tsubasa QUIC mimic handshake timed out after {HANDSHAKE_TRIES} attempts")
 }
 
+async fn handshake_mimic_for_path(
+    socket: &UdpSocket,
+    psk: &Psk,
+    caps: u64,
+    look_name: &str,
+    join: PathJoin,
+) -> Result<()> {
+    let mut dialer = MimicDialer::new_for_path(psk, caps, look_name, Shape::default(), join)?;
+    let mut buf = vec![0u8; 4096];
+
+    for _ in 0..HANDSHAKE_TRIES {
+        let flight = dialer.initial_datagrams()?;
+        let refs: Vec<&[u8]> = flight.iter().map(Vec::as_slice).collect();
+        BatchSocket::send_batch_async(socket, &refs, None, true).await?;
+        let deadline = tokio::time::Instant::now() + HANDSHAKE_TRY_TIMEOUT;
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let Ok(res) = timeout(rem, socket.recv(&mut buf)).await else {
+                break;
+            };
+            let n = res?;
+            if matches!(dialer.on_datagram_path(&buf[..n]), Ok(true)) {
+                return Ok(());
+            }
+        }
+    }
+
+    bail!("tsubasa QUIC mimic path-join timed out after {HANDSHAKE_TRIES} attempts")
+}
+
 async fn pq_upgrade_client(socket: &UdpSocket, link: &Link) -> Result<()> {
     let mut init = PqInitiator::new(Arc::clone(link.session()))?;
+    let mut initial_burst = Vec::new();
     for frame in init.initial_frames() {
-        let wire = link.seal_kem(&frame, Instant::now())?;
-        let _ = socket.send(&wire).await;
+        initial_burst.push(link.seal_kem(&frame, Instant::now())?);
+    }
+    if !initial_burst.is_empty() {
+        let refs: Vec<&[u8]> = initial_burst.iter().map(Vec::as_slice).collect();
+        let _ = BatchSocket::send_batch_async(socket, &refs, None, true).await;
     }
 
     let deadline = tokio::time::Instant::now() + PQ_UPGRADE_TIMEOUT;
@@ -1054,10 +1146,15 @@ async fn pq_upgrade_client(socket: &UdpSocket, link: &Link) -> Result<()> {
         }
         tokio::select! {
             _ = tick.tick() => {
+                let mut burst = Vec::new();
                 for frame in init.on_tick() {
                     if let Ok(wire) = link.seal_kem(&frame, Instant::now()) {
-                        let _ = socket.send(&wire).await;
+                        burst.push(wire);
                     }
+                }
+                if !burst.is_empty() {
+                    let refs: Vec<&[u8]> = burst.iter().map(Vec::as_slice).collect();
+                    let _ = BatchSocket::send_batch_async(socket, &refs, None, true).await;
                 }
             }
             res = timeout(rem, socket.recv(&mut buf)) => {
@@ -1068,6 +1165,12 @@ async fn pq_upgrade_client(socket: &UdpSocket, link: &Link) -> Result<()> {
                     && let LinkEvent::Kem(kf) = outcome.event
                     && init.on_frame(&kf)?
                 {
+                    // Send phase-1 FRAME_NONE confirmation so responder can free cached KEM replies.
+                    if init.should_confirm_upgrade()
+                        && let Ok(confirm) = link.seal_empty(Instant::now())
+                    {
+                        let _ = socket.send(&confirm).await;
+                    }
                     return Ok(());
                 }
             }

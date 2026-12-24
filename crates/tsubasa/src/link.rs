@@ -602,6 +602,16 @@ impl Link {
         Ok(Some(self.seal_plain(0, &plain, true, now)?))
     }
 
+    /// Seals a phase-1 `FRAME_NONE` confirmation packet on path `0` (sent after
+    /// the initiator completes two-step PQ upgrade so the responder may drop
+    /// cached phase-0 `KEM` replies, matching Go `link/pq.go:363`).
+    pub fn seal_empty(&self, now: Instant) -> Result<Vec<u8>> {
+        if !self.is_ready() {
+            bail!("link: session awaiting PQ upgrade");
+        }
+        self.seal_plain(0, &[FRAME_NONE], true, now)
+    }
+
     /// Seals a `FRAME_KEEPALIVE` packet on path `0`, optionally setting `FLAG_WANT`.
     pub fn seal_keepalive(&self, ask_report: bool, now: Instant) -> Result<Vec<u8>> {
         self.seal_keepalive_on(0, ask_report, now)

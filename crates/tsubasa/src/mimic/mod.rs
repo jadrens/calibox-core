@@ -7,6 +7,7 @@ pub mod clienthello;
 pub mod quic;
 
 pub use carrier::{
-    AcceptOutcome, DEFAULT_DATAGRAM_SIZE, MimicAcceptor, MimicDialer, MimicError, ProbeRelay, Shape,
+    AcceptOutcome, DEFAULT_DATAGRAM_SIZE, MimicAcceptor, MimicDialer, MimicError, MimicOutcome,
+    ProbeRelay, Shape,
 };
 pub use quic::ShortHeader;

@@ -12,10 +12,9 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use aes_gcm::aead::{Aead, AeadInPlace, Payload};
-use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use anyhow::Result;
 use argon2::{Algorithm, Argon2, Params, Version as ArgonVersion};
+use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce as AwsNonce, UnboundKey};
 use hkdf::Hkdf;
 use parking_lot::Mutex;
 use rand::RngCore;
@@ -88,6 +87,7 @@ const NUMBER_MASK: u64 = (1u64 << PATH_SHIFT) - 1;
 const FIELD_END: u8 = 0;
 const FIELD_VERSIONS: u8 = 1;
 const FIELD_CAPS: u8 = 2;
+const FIELD_PATH: u8 = 3;
 
 // Argon2id parameters (RFC 9106 §4, second recommended option).
 const PSK_SALT: &[u8] = b"tsubasa-psk-v1\0\0";
@@ -252,21 +252,80 @@ fn handshake_key(psk: &Psk, bind: &[u8]) -> [u8; PSK_SIZE] {
     key
 }
 
-fn new_gcm(key: &[u8; PSK_SIZE]) -> Aes256Gcm {
-    Aes256Gcm::new_from_slice(key).expect("32-byte key selects AES-256-GCM")
+fn new_gcm(key: &[u8; PSK_SIZE]) -> LessSafeKey {
+    LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key).expect("32-byte key selects AES-256-GCM"))
 }
 
-pub(crate) fn append_hs_fields(out: &mut Vec<u8>, versions: &[u8], caps: u64) {
+pub(crate) fn aead_seal_detached(
+    key: &[u8; PSK_SIZE],
+    nonce: &[u8; NONCE_SIZE],
+    aad: &[u8],
+    in_out: &mut [u8],
+) -> Result<[u8; TAG_SIZE]> {
+    let aead = new_gcm(key);
+    let tag = aead
+        .seal_in_place_separate_tag(AwsNonce::assume_unique_for_key(*nonce), Aad::from(aad), in_out)
+        .map_err(|_| CryptoError::AuthFailed)?;
+    let mut out = [0u8; TAG_SIZE];
+    out.copy_from_slice(tag.as_ref());
+    Ok(out)
+}
+
+pub(crate) fn aead_seal_vec(
+    key: &[u8; PSK_SIZE],
+    nonce: &[u8; NONCE_SIZE],
+    aad: &[u8],
+    pt: &[u8],
+) -> Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(pt.len() + TAG_SIZE);
+    buf.extend_from_slice(pt);
+    let tag = aead_seal_detached(key, nonce, aad, &mut buf)?;
+    buf.extend_from_slice(&tag);
+    Ok(buf)
+}
+
+pub(crate) fn aead_open_vec(
+    key: &[u8; PSK_SIZE],
+    nonce: &[u8; NONCE_SIZE],
+    aad: &[u8],
+    ct_and_tag: &[u8],
+) -> Result<Vec<u8>> {
+    let aead = new_gcm(key);
+    let mut buf = ct_and_tag.to_vec();
+    let pt_len = aead
+        .open_in_place(
+            AwsNonce::assume_unique_for_key(*nonce),
+            Aad::from(aad),
+            &mut buf,
+        )
+        .map_err(|_| CryptoError::AuthFailed)?
+        .len();
+    buf.truncate(pt_len);
+    Ok(buf)
+}
+
+pub(crate) fn append_hs_fields_with_path(
+    out: &mut Vec<u8>,
+    versions: &[u8],
+    caps: u64,
+    path_join: Option<(u32, u8)>,
+) {
     out.push(FIELD_VERSIONS);
     out.push(versions.len() as u8);
     out.extend_from_slice(versions);
     out.push(FIELD_CAPS);
     out.push(8);
     out.extend_from_slice(&caps.to_le_bytes());
+    if let Some((sid, path)) = path_join {
+        out.push(FIELD_PATH);
+        out.push(5);
+        out.extend_from_slice(&sid.to_be_bytes());
+        out.push(path);
+    }
 }
 
-pub(crate) fn parse_hs_fields(data: &[u8]) -> Option<(Vec<u8>, u64)> {
-    parse_fields(data).map(|(versions, caps)| (versions.to_vec(), caps))
+pub(crate) fn parse_hs_fields_with_path(data: &[u8]) -> Option<(Vec<u8>, u64, Option<(u32, u8)>)> {
+    parse_fields_with_path(data).map(|(versions, caps, path)| (versions.to_vec(), caps, path))
 }
 
 fn put_fields(buf: &mut [u8], versions: &[u8], caps: u64) {
@@ -280,9 +339,14 @@ fn put_fields(buf: &mut [u8], versions: &[u8], caps: u64) {
     buf[off + 2..off + 10].copy_from_slice(&caps.to_le_bytes());
 }
 
-fn parse_fields(mut buf: &[u8]) -> Option<(&[u8], u64)> {
+fn parse_fields(buf: &[u8]) -> Option<(&[u8], u64)> {
+    parse_fields_with_path(buf).map(|(versions, caps, _)| (versions, caps))
+}
+
+fn parse_fields_with_path(mut buf: &[u8]) -> Option<(&[u8], u64, Option<(u32, u8)>)> {
     let mut versions: &[u8] = &[];
     let mut caps = 0u64;
+    let mut path_join: Option<(u32, u8)> = None;
     while buf.len() >= 2 && buf[0] != FIELD_END {
         let tag = buf[0];
         let len = buf[1] as usize;
@@ -298,16 +362,20 @@ fn parse_fields(mut buf: &[u8]) -> Option<(&[u8], u64)> {
                 raw[..copy_len].copy_from_slice(&val[..copy_len]);
                 caps = u64::from_le_bytes(raw);
             }
+            FIELD_PATH if len == 5 => {
+                let sid = u32::from_be_bytes([val[0], val[1], val[2], val[3]]);
+                path_join = Some((sid, val[4]));
+            }
             _ => {}
         }
         buf = &buf[2 + len..];
     }
-    Some((versions, caps))
+    Some((versions, caps, path_join))
 }
 
 struct PhaseKeys {
-    send: Aes256Gcm,
-    recv: Aes256Gcm,
+    send: LessSafeKey,
+    recv: LessSafeKey,
 }
 
 fn derive_directional_keys(prk: &[u8], context: &[u8], initiator: bool) -> PhaseKeys {
@@ -445,7 +513,6 @@ fn client_hello_versions(
     let eph_c = PublicKey::from(&secret).to_bytes();
 
     let key = handshake_key(psk, &eph_c);
-    let aead = new_gcm(&key);
 
     let mut nonce = [0u8; NONCE_SIZE];
     OsRng.fill_bytes(&mut nonce);
@@ -455,15 +522,7 @@ fn client_hello_versions(
     pt[..8].copy_from_slice(&now_unix.to_be_bytes());
     put_fields(&mut pt[8..], &[min_version, max_version], caps);
 
-    let ct = aead
-        .encrypt(
-            Nonce::from_slice(&nonce),
-            Payload {
-                msg: &pt,
-                aad: &eph_c,
-            },
-        )
-        .map_err(|_| CryptoError::AuthFailed)?;
+    let ct = aead_seal_vec(&key, &nonce, &eph_c, &pt)?;
 
     let mut bytes = Vec::with_capacity(size);
     bytes.extend_from_slice(&[0u8; 4]);
@@ -503,17 +562,8 @@ impl ClientHandshake {
         bind[..PUB_SIZE].copy_from_slice(&self.eph_c);
         bind[PUB_SIZE..].copy_from_slice(&eph_s);
         let key = handshake_key(&self.psk, &bind);
-        let aead = new_gcm(&key);
-
-        let pt = aead
-            .decrypt(
-                Nonce::from_slice(nonce),
-                Payload {
-                    msg: ct,
-                    aad: &eph_s,
-                },
-            )
-            .map_err(|_| CryptoError::AuthFailed)?;
+        let nonce_arr: [u8; NONCE_SIZE] = nonce.try_into().map_err(|_| CryptoError::ShortPacket)?;
+        let pt = aead_open_vec(&key, &nonce_arr, &eph_s, ct)?;
         if pt.len() < 12 {
             return Err(CryptoError::Malformed.into());
         }
@@ -595,14 +645,16 @@ impl ReplayCache {
         server_caps: u64,
         now_unix: u64,
     ) -> Result<(Vec<u8>, Session)> {
-        let (_, resp, sess) = self.accept_init_versions(
-            std::slice::from_ref(psk),
-            pkt,
-            server_caps,
-            MIN_VERSION,
-            VERSION,
-            now_unix,
-        )?;
+        let (_, resp, sess) = self
+            .accept_init_versions(
+                std::slice::from_ref(psk),
+                pkt,
+                server_caps,
+                MIN_VERSION,
+                VERSION,
+                now_unix,
+            )
+            .map_err(|(err, _)| err)?;
         Ok((resp, sess))
     }
 
@@ -616,6 +668,17 @@ impl ReplayCache {
         self.accept_init_multi_with_time(psks, pkt, server_caps, unix_now())
     }
 
+    /// Validates a Handshake-Init against multiple PSKs, returning an optional `sid = 0` refusal
+    /// packet when the handshake authenticates with no protocol version in common.
+    pub fn accept_init_multi_with_refusal(
+        &self,
+        psks: &[Psk],
+        pkt: &[u8],
+        server_caps: u64,
+    ) -> std::result::Result<(usize, Vec<u8>, Session), (anyhow::Error, Option<Vec<u8>>)> {
+        self.accept_init_versions(psks, pkt, server_caps, MIN_VERSION, VERSION, unix_now())
+    }
+
     /// Validates a Handshake-Init against multiple PSKs with an explicit Unix timestamp.
     pub fn accept_init_multi_with_time(
         &self,
@@ -625,6 +688,7 @@ impl ReplayCache {
         now_unix: u64,
     ) -> Result<(usize, Vec<u8>, Session)> {
         self.accept_init_versions(psks, pkt, server_caps, MIN_VERSION, VERSION, now_unix)
+            .map_err(|(err, _)| err)
     }
 
     pub(crate) fn check_and_record_eph_c(
@@ -649,60 +713,74 @@ impl ReplayCache {
         min_version: u8,
         max_version: u8,
         now_unix: u64,
-    ) -> Result<(usize, Vec<u8>, Session)> {
+    ) -> std::result::Result<(usize, Vec<u8>, Session), (anyhow::Error, Option<Vec<u8>>)> {
         if pkt.len() < HS_INIT_MIN {
-            return Err(CryptoError::ShortPacket.into());
+            return Err((CryptoError::ShortPacket.into(), None));
         }
         if pkt[..4] != [0, 0, 0, 0] {
-            return Err(CryptoError::NotInit.into());
+            return Err((CryptoError::NotInit.into(), None));
         }
         let eph_c: [u8; PUB_SIZE] = pkt[4..4 + PUB_SIZE].try_into().unwrap();
-        let nonce = &pkt[4 + PUB_SIZE..HS_INIT_HEAD];
+        let nonce: [u8; NONCE_SIZE] = pkt[4 + PUB_SIZE..HS_INIT_HEAD].try_into().unwrap();
         let ct = &pkt[HS_INIT_HEAD..];
 
         let mut matched: Option<(usize, Vec<u8>)> = None;
         for (idx, psk) in psks.iter().enumerate() {
             let key = handshake_key(psk, &eph_c);
-            let aead = new_gcm(&key);
-            if let Ok(pt) = aead.decrypt(
-                Nonce::from_slice(nonce),
-                Payload {
-                    msg: ct,
-                    aad: &eph_c,
-                },
-            ) {
+            if let Ok(pt) = aead_open_vec(&key, &nonce, &eph_c, ct) {
                 matched = Some((idx, pt));
                 break;
             }
         }
-        let (key_idx, pt) = matched.ok_or(CryptoError::AuthFailed)?;
+        let Some((key_idx, pt)) = matched else {
+            return Err((CryptoError::AuthFailed.into(), None));
+        };
         let psk = &psks[key_idx];
 
         if pt.len() < 8 {
-            return Err(CryptoError::Malformed.into());
+            return Err((CryptoError::Malformed.into(), None));
         }
         let raw_ts = u64::from_be_bytes(pt[..8].try_into().unwrap());
         if raw_ts > i64::MAX as u64 || raw_ts.abs_diff(now_unix) > MAX_SKEW_SECS {
-            return Err(CryptoError::StaleTimestamp.into());
+            return Err((CryptoError::StaleTimestamp.into(), None));
         }
-        let (versions, peer_caps) = parse_fields(&pt[8..]).ok_or(CryptoError::Malformed)?;
+        let Some((versions, peer_caps)) = parse_fields(&pt[8..]) else {
+            return Err((CryptoError::Malformed.into(), None));
+        };
         if versions.len() != 2 || versions[0] > versions[1] {
-            return Err(CryptoError::Malformed.into());
+            return Err((CryptoError::Malformed.into(), None));
         }
 
         // Check and record ephC in the replay cache only after full authentication and validation.
-        self.check_and_record_eph_c(eph_c, now_unix)?;
+        if let Err(err) = self.check_and_record_eph_c(eph_c, now_unix) {
+            return Err((err, None));
+        }
 
         let version = versions[1].min(max_version);
         if version < versions[0] || version < min_version {
             // No common version: craft a refusal response (sid = 0, random ephS) and report VersionError.
-            return Err(VersionError {
-                peer_min: versions[0],
-                peer_max: versions[1],
-                min: min_version,
-                max: max_version,
-            }
-            .into());
+            let mut none = [0u8; PUB_SIZE];
+            OsRng.fill_bytes(&mut none);
+            let refusal = build_response(
+                psk,
+                &eph_c,
+                &none,
+                now_unix,
+                0,
+                &[min_version, max_version],
+                server_caps,
+            )
+            .ok();
+            return Err((
+                VersionError {
+                    peer_min: versions[0],
+                    peer_max: versions[1],
+                    min: min_version,
+                    max: max_version,
+                }
+                .into(),
+                refusal,
+            ));
         }
 
         let secret = StaticSecret::random_from_rng(OsRng);
@@ -722,7 +800,11 @@ impl ReplayCache {
             server_caps,
             peer_caps,
         );
-        let resp = build_response(psk, &eph_c, &eph_s, now_unix, sid, &[version], server_caps)?;
+        let resp = match build_response(psk, &eph_c, &eph_s, now_unix, sid, &[version], server_caps)
+        {
+            Ok(r) => r,
+            Err(err) => return Err((err, None)),
+        };
         Ok((key_idx, resp, session))
     }
 }
@@ -749,16 +831,7 @@ fn build_response(
     bind[..PUB_SIZE].copy_from_slice(eph_c);
     bind[PUB_SIZE..].copy_from_slice(eph_s);
     let key = handshake_key(psk, &bind);
-    let aead = new_gcm(&key);
-    let ct = aead
-        .encrypt(
-            Nonce::from_slice(&nonce),
-            Payload {
-                msg: &pt,
-                aad: eph_s,
-            },
-        )
-        .map_err(|_| CryptoError::AuthFailed)?;
+    let ct = aead_seal_vec(&key, &nonce, eph_s, &pt)?;
 
     let mut resp = Vec::with_capacity(size);
     resp.extend_from_slice(eph_s);
@@ -870,9 +943,13 @@ impl Session {
         ];
         let tag = phase_keys
             .send
-            .encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut out[HEADER_SIZE..])
+            .seal_in_place_separate_tag(
+                AwsNonce::assume_unique_for_key(nonce),
+                Aad::from(&aad),
+                &mut out[HEADER_SIZE..],
+            )
             .map_err(|_| CryptoError::AuthFailed)?;
-        out.extend_from_slice(&tag);
+        out.extend_from_slice(tag.as_ref());
         Ok(ctr)
     }
 
@@ -904,16 +981,17 @@ impl Session {
         };
 
         let nonce = nonce_for(ctr);
-        let pt = phase_keys
+        let mut pt = pkt[HEADER_SIZE..].to_vec();
+        let pt_len = phase_keys
             .recv
-            .decrypt(
-                Nonce::from_slice(&nonce),
-                Payload {
-                    msg: &pkt[HEADER_SIZE..],
-                    aad: &pkt[..HEADER_SIZE],
-                },
+            .open_in_place(
+                AwsNonce::assume_unique_for_key(nonce),
+                Aad::from(&pkt[..HEADER_SIZE]),
+                &mut pt,
             )
-            .map_err(|_| CryptoError::AuthFailed)?;
+            .map_err(|_| CryptoError::AuthFailed)?
+            .len();
+        pt.truncate(pt_len);
 
         let verdict = {
             let mut st = self.state.lock();
@@ -1224,7 +1302,7 @@ mod tests {
         let cache = ReplayCache::new();
         let now = unix_now();
         let init = client_hello_versions(&psk, CAP_STREAM, 1, 1, now).unwrap();
-        let err = cache
+        let (err, refusal) = cache
             .accept_init_versions(std::slice::from_ref(&psk), &init.bytes, CAP_STREAM, 2, 2, now)
             .unwrap_err();
         let ve = err.downcast_ref::<VersionError>().expect("VersionError");
@@ -1234,9 +1312,7 @@ mod tests {
         assert_eq!(ve.max, 2);
 
         // Responder refusal packet (sid = 0) decodes to VersionError on client side.
-        let eph_s = [0x55u8; PUB_SIZE];
-        let refusal = build_response(&psk, &init.state.eph_c, &eph_s, now, 0, &[2, 2], CAP_STREAM)
-            .unwrap();
+        let refusal = refusal.expect("version mismatch must emit sid=0 refusal packet");
         let cerr = init.state.finish_with_time(&refusal, now).unwrap_err();
         let cve = cerr.downcast_ref::<VersionError>().expect("VersionError");
         assert_eq!(cve.peer_min, 2);

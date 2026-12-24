@@ -30,7 +30,7 @@ use crate::link::{
     DEFAULT_MAX_UDP_PAYLOAD, Link, LinkEvent, OpenOutcome, PqServerExchange, STREAM_HDR,
     WireShaper, make_rate_reserve, parse_host_port,
 };
-use crate::mimic::{MimicAcceptor, MimicError, ProbeRelay, Shape, ShortHeader};
+use crate::mimic::{MimicAcceptor, MimicError, MimicOutcome, ProbeRelay, Shape, ShortHeader};
 use crate::obfs::{OVERHEAD as OBFS_OVERHEAD, Obfuscator};
 use crate::pathmemory::PathMemory;
 use crate::ports::{BatchSocket, bind_udp_reuseport, parse_port_range};
@@ -204,14 +204,54 @@ impl ReplyTarget {
                 if !session.link.is_ready() {
                     return;
                 }
+                let now = Instant::now();
+                let dest = *session.peer.read();
+                if session.link.session().has_cap(CAP_CARRY)
+                    && let Ok(wire) = session.link.seal_stream(0, data, false, now)
+                {
+                    let _ = socket.try_send_to(&wire, dest);
+                    return;
+                }
                 let seq = session.next_seq();
                 // Prepend 2-byte BE channel ID matching Go `relay/carry.go` (`carryHdr = 2`).
                 let mut carried = Vec::with_capacity(2 + data.len());
                 carried.extend_from_slice(&0u16.to_be_bytes());
                 carried.extend_from_slice(data);
-                if let Ok(wire) = session.link.seal_data(0, seq, &carried, Instant::now()) {
-                    let dest = *session.peer.read();
+                if let Ok(wire) = session.link.seal_data(0, seq, &carried, now) {
                     let _ = socket.try_send_to(&wire, dest);
+                }
+            }
+        }
+    }
+
+    fn send_batch(&self, pkts: &[Vec<u8>]) {
+        if pkts.is_empty() {
+            return;
+        }
+        match self {
+            Self::Direct { socket, peer } => {
+                let refs: Vec<&[u8]> = pkts.iter().map(Vec::as_slice).collect();
+                let s = Arc::clone(socket);
+                let p = *peer;
+                if s.try_send_to(refs[0], p).is_ok() {
+                    if refs.len() > 1 {
+                        let tail: Vec<Vec<u8>> = pkts[1..].to_vec();
+                        tokio::spawn(async move {
+                            let tre: Vec<&[u8]> = tail.iter().map(Vec::as_slice).collect();
+                            let _ = BatchSocket::send_batch_async(&s, &tre, Some(p), true).await;
+                        });
+                    }
+                } else {
+                    let owned = pkts.to_vec();
+                    tokio::spawn(async move {
+                        let ore: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+                        let _ = BatchSocket::send_batch_async(&s, &ore, Some(p), true).await;
+                    });
+                }
+            }
+            Self::Carry { .. } => {
+                for p in pkts {
+                    self.send(p);
                 }
             }
         }
@@ -488,18 +528,20 @@ async fn run(
 }
 
 async fn recv_loop(socket: Arc<UdpSocket>, state: Arc<ServerState>) {
-    let mut buf = vec![0u8; 65535];
+    let mut buf = vec![0u8; 65536];
     loop {
-        let Ok((n, peer)) = socket.recv_from(&mut buf).await else {
+        let Ok((n, peer, seg)) = BatchSocket::recv_gro_from_async(&socket, &mut buf).await else {
             continue;
         };
-        let wire = &buf[..n];
+        let step = if seg > 0 && seg < n { seg } else { n };
         let now = Instant::now();
-        let reply = ReplyTarget::Direct {
-            socket: Arc::clone(&socket),
-            peer,
-        };
-        dispatch_datagram(wire, reply, Some(&socket), now, &state);
+        for wire in buf[..n].chunks(step) {
+            let reply = ReplyTarget::Direct {
+                socket: Arc::clone(&socket),
+                peer,
+            };
+            dispatch_datagram(wire, reply, Some(&socket), now, &state);
+        }
     }
 }
 
@@ -513,11 +555,15 @@ async fn carry_recv_loop(
     let sessions: Arc<RwLock<HashMap<u32, Arc<CarrySession>>>> =
         Arc::new(RwLock::new(HashMap::new()));
     let mut carry_caps = CAP_CARRY | CAP_STREAM | CAP_DATAGRAM;
-    if state.config.pq {
+    if state.config.pq || state.config.look == LookMode::Quic {
         carry_caps |= CAP_PQ;
     }
+    let carry_mimic = (state.config.look == LookMode::Quic)
+        .then(|| MimicAcceptor::new(vec![(*carry_psk).clone()], carry_caps, Shape::default()));
+    let carry_short =
+        (state.config.look == LookMode::Quic).then(|| Arc::new(ShortHeader::new(&carry_psk, false)));
 
-    let mut buf = vec![0u8; 65535];
+    let mut buf = vec![0u8; 65536];
     let mut prune_tick = tokio::time::interval(PRUNE_INTERVAL);
     prune_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -529,104 +575,209 @@ async fn carry_recv_loop(
                     now.saturating_duration_since(*cs.last_seen.read()) < state.session_idle
                 });
             }
-            res = socket.recv_from(&mut buf) => {
-                let Ok((n, peer)) = res else {
+            res = BatchSocket::recv_gro_from_async(&socket, &mut buf) => {
+                let Ok((n, peer, seg)) = res else {
                     continue;
                 };
-                let wire = &buf[..n];
+                let step = if seg > 0 && seg < n { seg } else { n };
                 let now = Instant::now();
-                let inner_owned;
-                let inner = if let Some(obfs) = &carry_obfs {
-                    let Some(u) = obfs.unwrap(wire) else {
-                        continue;
-                    };
-                    inner_owned = u;
-                    inner_owned.as_slice()
-                } else {
-                    wire
-                };
-
-                if is_handshake_init(inner) {
-                    if let Ok((resp, sess)) =
-                        replay_cache.accept_init(&carry_psk, inner, carry_caps)
-                    {
-                        let out = match &carry_obfs {
-                            Some(obfs) => obfs.wrap(&resp),
-                            None => resp,
-                        };
-                        let _ = socket.try_send_to(&out, peer);
-                        let sid = sess.id();
-                        let sess = Arc::new(sess);
-                        let pq_exchange = (sess.has_cap(CAP_PQ) && !sess.is_upgraded())
-                            .then(PqServerExchange::new);
-                        let shaper = match &carry_obfs {
-                            Some(obfs) => WireShaper::Obfs(Arc::clone(obfs)),
-                            None => WireShaper::None,
-                        };
-                        let link = Arc::new(Link::new_with_shaper(
-                            sess,
-                            shaper,
-                            state.base_sizing.max_wire,
-                            state.base_sizing,
-                        ));
-                        sessions.write().insert(
-                            sid,
-                            Arc::new(CarrySession {
-                                link,
-                                peer: RwLock::new(peer),
-                                pq_exchange: Mutex::new(pq_exchange),
-                                last_seen: RwLock::new(now),
-                                seq: AtomicU32::new(0),
-                            }),
-                        );
-                    }
-                    continue;
-                }
-
-                let Some(sid) = peek_session_id(inner) else {
-                    continue;
-                };
-                let Some(cs) = sessions.read().get(&sid).cloned() else {
-                    continue;
-                };
-                let Ok(outcome) = cs.link.open_unwrapped(inner, now) else {
-                    continue;
-                };
-                *cs.last_seen.write() = now;
-                if outcome.newest {
-                    *cs.peer.write() = peer;
-                }
-                match outcome.event {
-                    LinkEvent::Kem(kf) => {
-                        let replies = cs
-                            .pq_exchange
-                            .lock()
-                            .as_mut()
-                            .and_then(|r| r.on_frame(&cs.link, &kf, Instant::now()).ok())
-                            .unwrap_or_default();
-                        for w in replies {
-                            let dest = *cs.peer.read();
-                            let _ = socket.try_send_to(&w, dest);
-                        }
-                    }
-                    LinkEvent::Data { data, .. } => {
-                        if data.len() < 2 {
+                for wire in buf[..n].chunks(step) {
+                    if let (Some(acceptor), Some(sh)) = (&carry_mimic, &carry_short) {
+                        if ShortHeader::is_short_header(wire) {
+                            let Some(sid) = sh.peek_sid(wire) else {
+                                continue;
+                            };
+                            let Some(cs) = sessions.read().get(&sid).cloned() else {
+                                continue;
+                            };
+                            let Some(inner) = sh.unwrap(wire) else {
+                                continue;
+                            };
+                            let Ok(outcome) = cs.link.open_unwrapped(&inner, now) else {
+                                continue;
+                            };
+                            *cs.last_seen.write() = now;
+                            if outcome.newest {
+                                *cs.peer.write() = peer;
+                            }
+                            match outcome.event {
+                                LinkEvent::Stream { data, .. } => {
+                                    let inner_reply = ReplyTarget::Carry {
+                                        socket: Arc::clone(&socket),
+                                        session: Arc::clone(&cs),
+                                    };
+                                    dispatch_datagram(&data, inner_reply, None, now, &state);
+                                }
+                                LinkEvent::Data { data, .. } if data.len() >= 2 => {
+                                    let inner_reply = ReplyTarget::Carry {
+                                        socket: Arc::clone(&socket),
+                                        session: Arc::clone(&cs),
+                                    };
+                                    dispatch_datagram(&data[2..], inner_reply, None, now, &state);
+                                }
+                                _ => {}
+                            }
+                            if outcome.report_due
+                                && cs.link.is_ready()
+                                && let Ok(Some(rep)) = cs.link.seal_report(now)
+                            {
+                                let dest = *cs.peer.read();
+                                let _ = socket.try_send_to(&rep, dest);
+                            }
                             continue;
                         }
-                        let inner_reply = ReplyTarget::Carry {
-                            socket: Arc::clone(&socket),
-                            session: Arc::clone(&cs),
-                        };
-                        dispatch_datagram(&data[2..], inner_reply, None, now, &state);
+                        if let Ok(Some(m_out)) = acceptor.on_datagram(peer, wire) {
+                            match m_out {
+                                MimicOutcome::Session(out) => {
+                                    let rt = ReplyTarget::Direct {
+                                        socket: Arc::clone(&socket),
+                                        peer,
+                                    };
+                                    rt.send_batch(&out.reply_datagrams);
+                                    let sid = out.session.id();
+                                    let sess = Arc::new(out.session);
+                                    let link = Arc::new(Link::new_with_shaper(
+                                        sess,
+                                        WireShaper::QuicShort(Arc::new(out.short_header)),
+                                        state.base_sizing.max_wire,
+                                        state.base_sizing,
+                                    ));
+                                    sessions.write().insert(
+                                        sid,
+                                        Arc::new(CarrySession {
+                                            link,
+                                            peer: RwLock::new(peer),
+                                            pq_exchange: Mutex::new(None),
+                                            last_seen: RwLock::new(now),
+                                            seq: AtomicU32::new(0),
+                                        }),
+                                    );
+                                }
+                                MimicOutcome::PathJoin { reply_datagrams, .. }
+                                | MimicOutcome::Resend(reply_datagrams) => {
+                                    let rt = ReplyTarget::Direct {
+                                        socket: Arc::clone(&socket),
+                                        peer,
+                                    };
+                                    rt.send_batch(&reply_datagrams);
+                                }
+                            }
+                        }
+                        continue;
                     }
-                    _ => {}
-                }
-                if outcome.report_due
-                    && cs.link.is_ready()
-                    && let Ok(Some(rep)) = cs.link.seal_report(now)
-                {
-                    let dest = *cs.peer.read();
-                    let _ = socket.try_send_to(&rep, dest);
+
+                    let inner_owned;
+                    let inner = if let Some(obfs) = &carry_obfs {
+                        let Some(u) = obfs.unwrap(wire) else {
+                            continue;
+                        };
+                        inner_owned = u;
+                        inner_owned.as_slice()
+                    } else {
+                        wire
+                    };
+
+                    if is_handshake_init(inner) {
+                        match replay_cache.accept_init_multi_with_refusal(
+                            std::slice::from_ref(&*carry_psk),
+                            inner,
+                            carry_caps,
+                        ) {
+                            Ok((_, resp, sess)) => {
+                                let out = match &carry_obfs {
+                                    Some(obfs) => obfs.wrap(&resp),
+                                    None => resp,
+                                };
+                                let _ = socket.try_send_to(&out, peer);
+                                let sid = sess.id();
+                                let sess = Arc::new(sess);
+                                let pq_exchange = (sess.has_cap(CAP_PQ) && !sess.is_upgraded())
+                                    .then(PqServerExchange::new);
+                                let shaper = match &carry_obfs {
+                                    Some(obfs) => WireShaper::Obfs(Arc::clone(obfs)),
+                                    None => WireShaper::None,
+                                };
+                                let link = Arc::new(Link::new_with_shaper(
+                                    sess,
+                                    shaper,
+                                    state.base_sizing.max_wire,
+                                    state.base_sizing,
+                                ));
+                                sessions.write().insert(
+                                    sid,
+                                    Arc::new(CarrySession {
+                                        link,
+                                        peer: RwLock::new(peer),
+                                        pq_exchange: Mutex::new(pq_exchange),
+                                        last_seen: RwLock::new(now),
+                                        seq: AtomicU32::new(0),
+                                    }),
+                                );
+                            }
+                            Err((_, Some(refusal))) => {
+                                let out = match &carry_obfs {
+                                    Some(obfs) => obfs.wrap(&refusal),
+                                    None => refusal,
+                                };
+                                let _ = socket.try_send_to(&out, peer);
+                            }
+                            Err(_) => {}
+                        }
+                        continue;
+                    }
+
+                    let Some(sid) = peek_session_id(inner) else {
+                        continue;
+                    };
+                    let Some(cs) = sessions.read().get(&sid).cloned() else {
+                        continue;
+                    };
+                    let Ok(outcome) = cs.link.open_unwrapped(inner, now) else {
+                        continue;
+                    };
+                    *cs.last_seen.write() = now;
+                    if outcome.newest {
+                        *cs.peer.write() = peer;
+                    }
+                    match outcome.event {
+                        LinkEvent::Kem(kf) => {
+                            let replies = cs
+                                .pq_exchange
+                                .lock()
+                                .as_mut()
+                                .and_then(|r| r.on_frame(&cs.link, &kf, Instant::now()).ok())
+                                .unwrap_or_default();
+                            let dest = *cs.peer.read();
+                            for w in replies {
+                                let _ = socket.try_send_to(&w, dest);
+                            }
+                        }
+                        LinkEvent::Stream { data, .. } => {
+                            let inner_reply = ReplyTarget::Carry {
+                                socket: Arc::clone(&socket),
+                                session: Arc::clone(&cs),
+                            };
+                            dispatch_datagram(&data, inner_reply, None, now, &state);
+                        }
+                        LinkEvent::Data { data, .. } => {
+                            if data.len() < 2 {
+                                continue;
+                            }
+                            let inner_reply = ReplyTarget::Carry {
+                                socket: Arc::clone(&socket),
+                                session: Arc::clone(&cs),
+                            };
+                            dispatch_datagram(&data[2..], inner_reply, None, now, &state);
+                        }
+                        _ => {}
+                    }
+                    if outcome.report_due
+                        && cs.link.is_ready()
+                        && let Ok(Some(rep)) = cs.link.seal_report(now)
+                    {
+                        let dest = *cs.peer.read();
+                        let _ = socket.try_send_to(&rep, dest);
+                    }
                 }
             }
         }
@@ -647,13 +798,19 @@ fn dispatch_datagram(
 
     if !state.config.obfs {
         if is_handshake_init(wire) {
-            if let Ok((user_idx, resp, sess)) =
-                state
-                    .replay_cache
-                    .accept_init_multi(&state.psks, wire, state.server_caps)
-            {
-                reply.send(&resp);
-                register_session(user_idx, sess, WireShaper::None, reply, now, state);
+            match state.replay_cache.accept_init_multi_with_refusal(
+                &state.psks,
+                wire,
+                state.server_caps,
+            ) {
+                Ok((user_idx, resp, sess)) => {
+                    reply.send(&resp);
+                    register_session(user_idx, sess, WireShaper::None, reply, now, state);
+                }
+                Err((_, Some(refusal))) => {
+                    reply.send(&refusal);
+                }
+                Err(_) => {}
             }
             return;
         }
@@ -673,21 +830,28 @@ fn dispatch_datagram(
             return;
         };
         if is_handshake_init(&inner) {
-            if let Ok((resp, sess)) =
-                state
-                    .replay_cache
-                    .accept_init(&state.psks[0], &inner, state.server_caps)
-            {
-                let wrapped = obfs.wrap(&resp);
-                reply.send(&wrapped);
-                register_session(
-                    0,
-                    sess,
-                    WireShaper::Obfs(Arc::clone(obfs)),
-                    reply,
-                    now,
-                    state,
-                );
+            match state.replay_cache.accept_init_multi_with_refusal(
+                std::slice::from_ref(&state.psks[0]),
+                &inner,
+                state.server_caps,
+            ) {
+                Ok((_, resp, sess)) => {
+                    let wrapped = obfs.wrap(&resp);
+                    reply.send(&wrapped);
+                    register_session(
+                        0,
+                        sess,
+                        WireShaper::Obfs(Arc::clone(obfs)),
+                        reply,
+                        now,
+                        state,
+                    );
+                }
+                Err((_, Some(refusal))) => {
+                    let wrapped = obfs.wrap(&refusal);
+                    reply.send(&wrapped);
+                }
+                Err(_) => {}
             }
             return;
         }
@@ -801,10 +965,8 @@ fn dispatch_mimic(
     };
     let peer = reply.peer_addr();
     match acceptor.on_datagram(peer, wire) {
-        Ok(Some(outcome)) => {
-            for dgram in outcome.reply_datagrams {
-                reply.send(&dgram);
-            }
+        Ok(Some(MimicOutcome::Session(outcome))) => {
+            reply.send_batch(&outcome.reply_datagrams);
             let sh = Arc::new(outcome.short_header);
             register_session(
                 outcome.user_idx,
@@ -815,14 +977,19 @@ fn dispatch_mimic(
                 state,
             );
         }
+        Ok(Some(MimicOutcome::PathJoin { reply_datagrams, .. }))
+        | Ok(Some(MimicOutcome::Resend(reply_datagrams))) => {
+            reply.send_batch(&reply_datagrams);
+        }
         Ok(None) => {}
-        Err(MimicError::NotOurs) => {
+        Err(MimicError::NotOurs(held)) => {
             if let (Some(probe_relay), Some(sock)) = (&state.probe_relay, direct_sock) {
                 let pr = Arc::clone(probe_relay);
                 let sock = Arc::clone(sock);
-                let pkt = wire.to_vec();
                 tokio::spawn(async move {
-                    pr.forward(peer, &pkt, sock).await;
+                    for pkt in held {
+                        pr.forward(peer, &pkt, Arc::clone(&sock)).await;
+                    }
                 });
             }
         }
@@ -893,19 +1060,23 @@ fn handle_outcome(
                 .as_mut()
                 .and_then(|r| r.on_frame(&ss.link, &kf, Instant::now()).ok())
                 .unwrap_or_default();
-            for w in replies {
-                ss.reply.read().send(&w);
+            if !replies.is_empty() {
+                ss.reply.read().send_batch(&replies);
             }
         }
         LinkEvent::ProbeReq { round, specs } => {
+            let mut burst = Vec::new();
             for spec in specs {
                 for _ in 0..spec.count {
                     if let Ok(probe) =
                         ss.link.seal_probe(round, spec.size as usize, Instant::now())
                     {
-                        ss.reply.read().send(&probe);
+                        burst.push(probe);
                     }
                 }
+            }
+            if !burst.is_empty() {
+                ss.reply.read().send_batch(&burst);
             }
         }
         LinkEvent::Stream { token, data } => {

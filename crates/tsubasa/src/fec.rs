@@ -25,6 +25,9 @@ struct GfTables {
     mul: Box<[[u8; 256]; 256]>,
     lo_nib: Box<[[u8; 16]; 256]>,
     hi_nib: Box<[[u8; 16]; 256]>,
+    /// 8×8 GF(2) multiplication matrices matching `internal/fec/kernel_amd64.go:84-100`
+    /// for `GF2P8AFFINEQB` (row for bit `i` of product sits in byte `7 - i`).
+    affine: Box<[u64; 256]>,
 }
 
 #[derive(Clone, Copy)]
@@ -34,6 +37,10 @@ enum SimdLevel {
     Ssse3,
     #[cfg(target_arch = "x86_64")]
     Avx2,
+    #[cfg(target_arch = "x86_64")]
+    GfniAvx2,
+    #[cfg(target_arch = "x86_64")]
+    GfniAvx512,
     #[cfg(target_arch = "aarch64")]
     Neon,
 }
@@ -43,6 +50,16 @@ fn simd_level() -> SimdLevel {
     *LEVEL.get_or_init(|| {
         #[cfg(target_arch = "x86_64")]
         {
+            if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("gfni")
+            {
+                return SimdLevel::GfniAvx512;
+            }
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("gfni")
+            {
+                return SimdLevel::GfniAvx2;
+            }
             if std::arch::is_x86_feature_detected!("avx2") {
                 return SimdLevel::Avx2;
             }
@@ -80,6 +97,7 @@ fn gf_tables() -> &'static GfTables {
         let mut mul = Box::new([[0u8; 256]; 256]);
         let mut lo_nib = Box::new([[0u8; 16]; 256]);
         let mut hi_nib = Box::new([[0u8; 16]; 256]);
+        let mut affine = Box::new([0u64; 256]);
         for c in 1..256 {
             let lc = log[c] as usize;
             for y in 1..256 {
@@ -89,6 +107,17 @@ fn gf_tables() -> &'static GfTables {
                 lo_nib[c][n] = mul[c][n];
                 hi_nib[c][n] = mul[c][n << 4];
             }
+            let mut m = 0u64;
+            for i in 0..8u32 {
+                let mut row = 0u64;
+                for j in 0..8u32 {
+                    if ((mul[c][1usize << j] >> i) & 1) == 1 {
+                        row |= 1u64 << j;
+                    }
+                }
+                m |= row << (8 * (7 - i));
+            }
+            affine[c] = m;
         }
         GfTables {
             exp,
@@ -96,6 +125,7 @@ fn gf_tables() -> &'static GfTables {
             mul,
             lo_nib,
             hi_nib,
+            affine,
         }
     })
 }
@@ -125,6 +155,10 @@ pub fn add_mul(dst: &mut [u8], src: &[u8], c: u8) {
     }
     let src = &src[..dst.len()];
     match simd_level() {
+        #[cfg(target_arch = "x86_64")]
+        SimdLevel::GfniAvx512 => unsafe { add_mul_gfni_avx512(dst, src, c) },
+        #[cfg(target_arch = "x86_64")]
+        SimdLevel::GfniAvx2 => unsafe { add_mul_gfni_avx2(dst, src, c) },
         #[cfg(target_arch = "x86_64")]
         SimdLevel::Avx2 => unsafe { add_mul_avx2(dst, src, c) },
         #[cfg(target_arch = "x86_64")]
@@ -392,130 +426,6 @@ unsafe fn add_sum_n_ssse3<const N: usize>(mut dsts: [&mut [u8]; N], src: &[u8], 
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn add_sum_n_avx2<const N: usize>(mut dsts: [&mut [u8]; N], src: &[u8], coeffs: [u8; N]) {
-    use std::arch::x86_64::*;
-
-    let len = src.len();
-    if len == 0 || coeffs.iter().all(|&c| c == 0) {
-        return;
-    }
-    let t = gf_tables();
-    let (zero, mask_0f) = (_mm256_setzero_si256(), _mm256_set1_epi8(0x0F));
-    let mut lo_v = [zero; N];
-    let mut hi_v = [zero; N];
-    for ((lv, hv), &c) in lo_v.iter_mut().zip(hi_v.iter_mut()).zip(coeffs.iter()) {
-        let idx = usize::from(c);
-        unsafe {
-            let lo128 = _mm_loadu_si128(t.lo_nib[idx].as_ptr().cast());
-            let hi128 = _mm_loadu_si128(t.hi_nib[idx].as_ptr().cast());
-            *lv = _mm256_broadcastsi128_si256(lo128);
-            *hv = _mm256_broadcastsi128_si256(hi128);
-        }
-    }
-    let mut i = 0;
-    while i + 32 <= len {
-        unsafe {
-            let v = _mm256_loadu_si256(src.as_ptr().add(i).cast());
-            let lo = _mm256_and_si256(v, mask_0f);
-            let hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask_0f);
-            for (d, (lv, hv)) in dsts.iter_mut().zip(lo_v.iter().zip(hi_v.iter())) {
-                let dp = d.as_mut_ptr().add(i);
-                let cur = _mm256_loadu_si256(dp.cast());
-                let prod = _mm256_xor_si256(
-                    _mm256_shuffle_epi8(*lv, lo),
-                    _mm256_shuffle_epi8(*hv, hi),
-                );
-                _mm256_storeu_si256(dp.cast(), _mm256_xor_si256(cur, prod));
-            }
-        }
-        i += 32;
-    }
-    if i + 16 <= len {
-        unsafe {
-            let mask128 = _mm256_castsi256_si128(mask_0f);
-            let v = _mm_loadu_si128(src.as_ptr().add(i).cast());
-            let lo = _mm_and_si128(v, mask128);
-            let hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask128);
-            for (d, (lv, hv)) in dsts.iter_mut().zip(lo_v.iter().zip(hi_v.iter())) {
-                let dp = d.as_mut_ptr().add(i);
-                let cur = _mm_loadu_si128(dp.cast());
-                let prod = _mm_xor_si128(
-                    _mm_shuffle_epi8(_mm256_castsi256_si128(*lv), lo),
-                    _mm_shuffle_epi8(_mm256_castsi256_si128(*hv), hi),
-                );
-                _mm_storeu_si128(dp.cast(), _mm_xor_si128(cur, prod));
-            }
-        }
-        i += 16;
-    }
-    if i < len {
-        let tail = &src[i..len];
-        for (d, &c) in dsts.iter_mut().zip(coeffs.iter()) {
-            add_mul_scalar(&mut d[i..len], tail, c);
-        }
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn add_sum_n_neon<const N: usize>(mut dsts: [&mut [u8]; N], src: &[u8], coeffs: [u8; N]) {
-    use std::arch::aarch64::*;
-
-    let len = src.len();
-    if len == 0 || coeffs.iter().all(|&c| c == 0) {
-        return;
-    }
-    let t = gf_tables();
-    let (zero, mask_0f) = unsafe { (vdupq_n_u8(0), vdupq_n_u8(0x0F)) };
-    let mut lo_v = [zero; N];
-    let mut hi_v = [zero; N];
-    for ((lv, hv), &c) in lo_v.iter_mut().zip(hi_v.iter_mut()).zip(coeffs.iter()) {
-        let idx = usize::from(c);
-        unsafe {
-            *lv = vld1q_u8(t.lo_nib[idx].as_ptr());
-            *hv = vld1q_u8(t.hi_nib[idx].as_ptr());
-        }
-    }
-    let mut i = 0;
-    while i + 16 <= len {
-        unsafe {
-            let v = vld1q_u8(src.as_ptr().add(i));
-            let lo = vandq_u8(v, mask_0f);
-            let hi = vshrq_n_u8(v, 4);
-            for (d, (lv, hv)) in dsts.iter_mut().zip(lo_v.iter().zip(hi_v.iter())) {
-                let dp = d.as_mut_ptr().add(i);
-                let cur = vld1q_u8(dp);
-                let prod = veorq_u8(vqtbl1q_u8(*lv, lo), vqtbl1q_u8(*hv, hi));
-                vst1q_u8(dp, veorq_u8(cur, prod));
-            }
-        }
-        i += 16;
-    }
-    if i < len {
-        let tail = &src[i..len];
-        for (d, &c) in dsts.iter_mut().zip(coeffs.iter()) {
-            add_mul_scalar(&mut d[i..len], tail, c);
-        }
-    }
-}
-
-fn add_sum_n<const N: usize>(dsts: [&mut [u8]; N], src: &[u8], coeffs: [u8; N]) {
-    if src.is_empty() || coeffs.iter().all(|&c| c == 0) {
-        return;
-    }
-    match simd_level() {
-        #[cfg(target_arch = "x86_64")]
-        SimdLevel::Avx2 => unsafe { add_sum_n_avx2(dsts, src, coeffs) },
-        #[cfg(target_arch = "x86_64")]
-        SimdLevel::Ssse3 => unsafe { add_sum_n_ssse3(dsts, src, coeffs) },
-        #[cfg(target_arch = "aarch64")]
-        SimdLevel::Neon => unsafe { add_sum_n_neon(dsts, src, coeffs) },
-        SimdLevel::Scalar => add_sum_n_scalar(dsts, src, coeffs),
-    }
-}
-
 /// Scales `v[i] *= c` in place over GF(2^8).
 fn scale(v: &mut [u8], c: u8) {
     if c == 1 {
@@ -531,8 +441,437 @@ fn scale(v: &mut [u8], c: u8) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,gfni")]
+unsafe fn add_mul_gfni_avx512(dst: &mut [u8], src: &[u8], c: u8) {
+    use std::arch::x86_64::*;
+
+    let len = dst.len();
+    let mat = gf_tables().affine[usize::from(c)] as i64;
+    let m512 = _mm512_set1_epi64(mat);
+    let mut i = 0;
+    while i + 64 <= len {
+        unsafe {
+            let sp = src.as_ptr().add(i);
+            let dp = dst.as_mut_ptr().add(i);
+            let v = _mm512_loadu_si512(sp.cast());
+            let cur = _mm512_loadu_si512(dp.cast());
+            let prod = _mm512_gf2p8affine_epi64_epi8::<0>(v, m512);
+            _mm512_storeu_si512(dp.cast(), _mm512_xor_si512(cur, prod));
+        }
+        i += 64;
+    }
+    if i + 32 <= len {
+        unsafe {
+            let m256 = _mm256_set1_epi64x(mat);
+            let v = _mm256_loadu_si256(src.as_ptr().add(i).cast());
+            let cur = _mm256_loadu_si256(dst.as_mut_ptr().add(i).cast());
+            let prod = _mm256_gf2p8affine_epi64_epi8::<0>(v, m256);
+            _mm256_storeu_si256(dst.as_mut_ptr().add(i).cast(), _mm256_xor_si256(cur, prod));
+        }
+        i += 32;
+    }
+    if i + 16 <= len {
+        unsafe {
+            let m128 = _mm_set1_epi64x(mat);
+            let v = _mm_loadu_si128(src.as_ptr().add(i).cast());
+            let cur = _mm_loadu_si128(dst.as_mut_ptr().add(i).cast());
+            let prod = _mm_gf2p8affine_epi64_epi8::<0>(v, m128);
+            _mm_storeu_si128(dst.as_mut_ptr().add(i).cast(), _mm_xor_si128(cur, prod));
+        }
+        i += 16;
+    }
+    if i < len {
+        add_mul_scalar(&mut dst[i..len], &src[i..len], c);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,gfni")]
+unsafe fn add_mul_gfni_avx2(dst: &mut [u8], src: &[u8], c: u8) {
+    use std::arch::x86_64::*;
+
+    let len = dst.len();
+    let mat = gf_tables().affine[usize::from(c)] as i64;
+    let m256 = _mm256_set1_epi64x(mat);
+    let mut i = 0;
+    while i + 32 <= len {
+        unsafe {
+            let v = _mm256_loadu_si256(src.as_ptr().add(i).cast());
+            let cur = _mm256_loadu_si256(dst.as_mut_ptr().add(i).cast());
+            let prod = _mm256_gf2p8affine_epi64_epi8::<0>(v, m256);
+            _mm256_storeu_si256(dst.as_mut_ptr().add(i).cast(), _mm256_xor_si256(cur, prod));
+        }
+        i += 32;
+    }
+    if i + 16 <= len {
+        unsafe {
+            let m128 = _mm_set1_epi64x(mat);
+            let v = _mm_loadu_si128(src.as_ptr().add(i).cast());
+            let cur = _mm_loadu_si128(dst.as_mut_ptr().add(i).cast());
+            let prod = _mm_gf2p8affine_epi64_epi8::<0>(v, m128);
+            _mm_storeu_si128(dst.as_mut_ptr().add(i).cast(), _mm_xor_si128(cur, prod));
+        }
+        i += 16;
+    }
+    if i < len {
+        add_mul_scalar(&mut dst[i..len], &src[i..len], c);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,gfni")]
+unsafe fn add_sum_multi_gfni_avx512<const N: usize>(
+    dsts: &mut [&mut [u8]; N],
+    srcs: &[&[u8]],
+    coeffs: [&[u8]; N],
+) {
+    use std::arch::x86_64::*;
+
+    let len = dsts[0].len();
+    let affine = &gf_tables().affine;
+    let mut off = 0usize;
+    // Register-resident 64B×2 = 128B tile: load dst accumulators once, stream all srcs once
+    // with T0 prefetch on the next source tile, then store dst accumulators once.
+    while off + 128 <= len {
+        unsafe {
+            let mut acc0 = [_mm512_setzero_si512(); N];
+            let mut acc1 = [_mm512_setzero_si512(); N];
+            for j in 0..N {
+                let dp = dsts[j].as_ptr().add(off);
+                acc0[j] = _mm512_loadu_si512(dp.cast());
+                acc1[j] = _mm512_loadu_si512(dp.add(64).cast());
+            }
+            for (i, &src) in srcs.iter().enumerate() {
+                if i + 1 < srcs.len() {
+                    let np = srcs[i + 1].as_ptr().add(off).cast::<i8>();
+                    _mm_prefetch(np, _MM_HINT_T0);
+                    _mm_prefetch(np.add(64), _MM_HINT_T0);
+                }
+                let sp = src.as_ptr().add(off);
+                let v0 = _mm512_loadu_si512(sp.cast());
+                let v1 = _mm512_loadu_si512(sp.add(64).cast());
+                for j in 0..N {
+                    let c = coeffs[j][i];
+                    if c != 0 {
+                        let m = _mm512_set1_epi64(affine[usize::from(c)] as i64);
+                        acc0[j] =
+                            _mm512_xor_si512(acc0[j], _mm512_gf2p8affine_epi64_epi8::<0>(v0, m));
+                        acc1[j] =
+                            _mm512_xor_si512(acc1[j], _mm512_gf2p8affine_epi64_epi8::<0>(v1, m));
+                    }
+                }
+            }
+            for j in 0..N {
+                let dp = dsts[j].as_mut_ptr().add(off);
+                _mm512_storeu_si512(dp.cast(), acc0[j]);
+                _mm512_storeu_si512(dp.add(64).cast(), acc1[j]);
+            }
+        }
+        off += 128;
+    }
+    if off + 64 <= len {
+        unsafe {
+            let mut acc0 = [_mm512_setzero_si512(); N];
+            for j in 0..N {
+                acc0[j] = _mm512_loadu_si512(dsts[j].as_ptr().add(off).cast());
+            }
+            for (i, &src) in srcs.iter().enumerate() {
+                if i + 1 < srcs.len() {
+                    _mm_prefetch(srcs[i + 1].as_ptr().add(off).cast::<i8>(), _MM_HINT_T0);
+                }
+                let v0 = _mm512_loadu_si512(src.as_ptr().add(off).cast());
+                for j in 0..N {
+                    let c = coeffs[j][i];
+                    if c != 0 {
+                        let m = _mm512_set1_epi64(affine[usize::from(c)] as i64);
+                        acc0[j] =
+                            _mm512_xor_si512(acc0[j], _mm512_gf2p8affine_epi64_epi8::<0>(v0, m));
+                    }
+                }
+            }
+            for j in 0..N {
+                _mm512_storeu_si512(dsts[j].as_mut_ptr().add(off).cast(), acc0[j]);
+            }
+        }
+        off += 64;
+    }
+    if off < len {
+        for (i, &src) in srcs.iter().enumerate() {
+            for j in 0..N {
+                let c = coeffs[j][i];
+                if c != 0 {
+                    unsafe {
+                        add_mul_gfni_avx512(&mut dsts[j][off..len], &src[off..len], c);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,gfni")]
+unsafe fn add_sum_multi_gfni_avx2<const N: usize>(
+    dsts: &mut [&mut [u8]; N],
+    srcs: &[&[u8]],
+    coeffs: [&[u8]; N],
+) {
+    use std::arch::x86_64::*;
+
+    let len = dsts[0].len();
+    let affine = &gf_tables().affine;
+    let mut off = 0usize;
+    // Register-resident 32B×2 = 64B tile with T0 prefetch on the next source tile.
+    while off + 64 <= len {
+        unsafe {
+            let mut acc0 = [_mm256_setzero_si256(); N];
+            let mut acc1 = [_mm256_setzero_si256(); N];
+            for j in 0..N {
+                let dp = dsts[j].as_ptr().add(off);
+                acc0[j] = _mm256_loadu_si256(dp.cast());
+                acc1[j] = _mm256_loadu_si256(dp.add(32).cast());
+            }
+            for (i, &src) in srcs.iter().enumerate() {
+                if i + 1 < srcs.len() {
+                    _mm_prefetch(srcs[i + 1].as_ptr().add(off).cast::<i8>(), _MM_HINT_T0);
+                }
+                let sp = src.as_ptr().add(off);
+                let v0 = _mm256_loadu_si256(sp.cast());
+                let v1 = _mm256_loadu_si256(sp.add(32).cast());
+                for j in 0..N {
+                    let c = coeffs[j][i];
+                    if c != 0 {
+                        let m = _mm256_set1_epi64x(affine[usize::from(c)] as i64);
+                        acc0[j] =
+                            _mm256_xor_si256(acc0[j], _mm256_gf2p8affine_epi64_epi8::<0>(v0, m));
+                        acc1[j] =
+                            _mm256_xor_si256(acc1[j], _mm256_gf2p8affine_epi64_epi8::<0>(v1, m));
+                    }
+                }
+            }
+            for j in 0..N {
+                let dp = dsts[j].as_mut_ptr().add(off);
+                _mm256_storeu_si256(dp.cast(), acc0[j]);
+                _mm256_storeu_si256(dp.add(32).cast(), acc1[j]);
+            }
+        }
+        off += 64;
+    }
+    if off < len {
+        for (i, &src) in srcs.iter().enumerate() {
+            for j in 0..N {
+                let c = coeffs[j][i];
+                if c != 0 {
+                    unsafe {
+                        add_mul_gfni_avx2(&mut dsts[j][off..len], &src[off..len], c);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn add_sum_multi_avx2<const N: usize>(
+    dsts: &mut [&mut [u8]; N],
+    srcs: &[&[u8]],
+    coeffs: [&[u8]; N],
+) {
+    use std::arch::x86_64::*;
+
+    let len = dsts[0].len();
+    let t = gf_tables();
+    let mask_0f = _mm256_set1_epi8(0x0F);
+    let mut off = 0usize;
+    while off + 64 <= len {
+        unsafe {
+            let mut acc0 = [_mm256_setzero_si256(); N];
+            let mut acc1 = [_mm256_setzero_si256(); N];
+            for j in 0..N {
+                let dp = dsts[j].as_ptr().add(off);
+                acc0[j] = _mm256_loadu_si256(dp.cast());
+                acc1[j] = _mm256_loadu_si256(dp.add(32).cast());
+            }
+            for (i, &src) in srcs.iter().enumerate() {
+                if i + 1 < srcs.len() {
+                    _mm_prefetch(srcs[i + 1].as_ptr().add(off).cast::<i8>(), _MM_HINT_T0);
+                }
+                let sp = src.as_ptr().add(off);
+                let v0 = _mm256_loadu_si256(sp.cast());
+                let v1 = _mm256_loadu_si256(sp.add(32).cast());
+                let lo0 = _mm256_and_si256(v0, mask_0f);
+                let hi0 = _mm256_and_si256(_mm256_srli_epi16(v0, 4), mask_0f);
+                let lo1 = _mm256_and_si256(v1, mask_0f);
+                let hi1 = _mm256_and_si256(_mm256_srli_epi16(v1, 4), mask_0f);
+                for j in 0..N {
+                    let c = coeffs[j][i];
+                    if c != 0 {
+                        let idx = usize::from(c);
+                        let lv = _mm256_broadcastsi128_si256(_mm_loadu_si128(
+                            t.lo_nib[idx].as_ptr().cast(),
+                        ));
+                        let hv = _mm256_broadcastsi128_si256(_mm_loadu_si128(
+                            t.hi_nib[idx].as_ptr().cast(),
+                        ));
+                        acc0[j] = _mm256_xor_si256(
+                            acc0[j],
+                            _mm256_xor_si256(
+                                _mm256_shuffle_epi8(lv, lo0),
+                                _mm256_shuffle_epi8(hv, hi0),
+                            ),
+                        );
+                        acc1[j] = _mm256_xor_si256(
+                            acc1[j],
+                            _mm256_xor_si256(
+                                _mm256_shuffle_epi8(lv, lo1),
+                                _mm256_shuffle_epi8(hv, hi1),
+                            ),
+                        );
+                    }
+                }
+            }
+            for j in 0..N {
+                let dp = dsts[j].as_mut_ptr().add(off);
+                _mm256_storeu_si256(dp.cast(), acc0[j]);
+                _mm256_storeu_si256(dp.add(32).cast(), acc1[j]);
+            }
+        }
+        off += 64;
+    }
+    if off < len {
+        for (i, &src) in srcs.iter().enumerate() {
+            for j in 0..N {
+                let c = coeffs[j][i];
+                if c != 0 {
+                    unsafe {
+                        add_mul_avx2(&mut dsts[j][off..len], &src[off..len], c);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn add_sum_multi_neon<const N: usize>(
+    dsts: &mut [&mut [u8]; N],
+    srcs: &[&[u8]],
+    coeffs: [&[u8]; N],
+) {
+    use std::arch::aarch64::*;
+
+    let len = dsts[0].len();
+    let t = gf_tables();
+    let mask_0f = vdupq_n_u8(0x0F);
+    let mut off = 0usize;
+    while off + 32 <= len {
+        unsafe {
+            let mut acc0 = [vdupq_n_u8(0); N];
+            let mut acc1 = [vdupq_n_u8(0); N];
+            for j in 0..N {
+                let dp = dsts[j].as_ptr().add(off);
+                acc0[j] = vld1q_u8(dp);
+                acc1[j] = vld1q_u8(dp.add(16));
+            }
+            for (i, &src) in srcs.iter().enumerate() {
+                let sp = src.as_ptr().add(off);
+                let v0 = vld1q_u8(sp);
+                let v1 = vld1q_u8(sp.add(16));
+                let lo0 = vandq_u8(v0, mask_0f);
+                let hi0 = vshrq_n_u8(v0, 4);
+                let lo1 = vandq_u8(v1, mask_0f);
+                let hi1 = vshrq_n_u8(v1, 4);
+                for j in 0..N {
+                    let c = coeffs[j][i];
+                    if c != 0 {
+                        let idx = usize::from(c);
+                        let lv = vld1q_u8(t.lo_nib[idx].as_ptr());
+                        let hv = vld1q_u8(t.hi_nib[idx].as_ptr());
+                        acc0[j] = veorq_u8(
+                            acc0[j],
+                            veorq_u8(vqtbl1q_u8(lv, lo0), vqtbl1q_u8(hv, hi0)),
+                        );
+                        acc1[j] = veorq_u8(
+                            acc1[j],
+                            veorq_u8(vqtbl1q_u8(lv, lo1), vqtbl1q_u8(hv, hi1)),
+                        );
+                    }
+                }
+            }
+            for j in 0..N {
+                let dp = dsts[j].as_mut_ptr().add(off);
+                vst1q_u8(dp, acc0[j]);
+                vst1q_u8(dp.add(16), acc1[j]);
+            }
+        }
+        off += 32;
+    }
+    if off < len {
+        for (i, &src) in srcs.iter().enumerate() {
+            for j in 0..N {
+                let c = coeffs[j][i];
+                if c != 0 {
+                    unsafe {
+                        add_mul_neon(&mut dsts[j][off..len], &src[off..len], c);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn add_sum_n_dispatch<const N: usize>(
+    dsts: &mut [&mut [u8]; N],
+    srcs: &[&[u8]],
+    coeffs: [&[u8]; N],
+) {
+    if srcs.is_empty() || dsts[0].is_empty() {
+        return;
+    }
+    match simd_level() {
+        #[cfg(target_arch = "x86_64")]
+        SimdLevel::GfniAvx512 => unsafe { add_sum_multi_gfni_avx512(dsts, srcs, coeffs) },
+        #[cfg(target_arch = "x86_64")]
+        SimdLevel::GfniAvx2 => unsafe { add_sum_multi_gfni_avx2(dsts, srcs, coeffs) },
+        #[cfg(target_arch = "x86_64")]
+        SimdLevel::Avx2 => unsafe { add_sum_multi_avx2(dsts, srcs, coeffs) },
+        #[cfg(target_arch = "x86_64")]
+        SimdLevel::Ssse3 => {
+            let len = dsts[0].len();
+            for (i, &src) in srcs.iter().enumerate() {
+                let cs = std::array::from_fn::<u8, N, _>(|j| coeffs[j][i]);
+                if cs.iter().any(|&c| c != 0) {
+                    let slices = dsts.each_mut().map(|d| &mut d[..len]);
+                    unsafe { add_sum_n_ssse3(slices, &src[..len], cs) };
+                }
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        SimdLevel::Neon => unsafe { add_sum_multi_neon(dsts, srcs, coeffs) },
+        SimdLevel::Scalar => {
+            let len = dsts[0].len();
+            for (i, &src) in srcs.iter().enumerate() {
+                let cs = std::array::from_fn::<u8, N, _>(|j| coeffs[j][i]);
+                if cs.iter().any(|&c| c != 0) {
+                    let slices = dsts.each_mut().map(|d| &mut d[..len]);
+                    add_sum_n_scalar(slices, &src[..len], cs);
+                }
+            }
+        }
+    }
+}
+
+/// Public alias for the register-resident fused multi-source accumulator [`add_sum`].
+#[inline]
+pub fn add_sum_multi(dsts: &mut [&mut [u8]], srcs: &[&[u8]], coeffs: &[&[u8]]) {
+    add_sum(dsts, srcs, coeffs);
+}
+
 /// Computes `dsts[j] ^= coeffs[j][i] * srcs[i]` over GF(2^8), updating up to 4
-/// destinations per pass over `srcs` for cache locality.
+/// destinations per register-resident pass over `srcs`.
 pub fn add_sum(dsts: &mut [&mut [u8]], srcs: &[&[u8]], coeffs: &[&[u8]]) {
     if dsts.is_empty() || srcs.is_empty() {
         return;
@@ -546,51 +885,38 @@ pub fn add_sum(dsts: &mut [&mut [u8]], srcs: &[&[u8]], coeffs: &[&[u8]]) {
                 let (d1, rest) = rest.split_first_mut().unwrap();
                 let (d2, rest) = rest.split_first_mut().unwrap();
                 let d3 = &mut rest[0];
-                let (c0, c1, c2, c3) = (
-                    coeffs[base],
-                    coeffs[base + 1],
-                    coeffs[base + 2],
-                    coeffs[base + 3],
-                );
                 let len = d0.len();
-                for (i, &src) in srcs.iter().enumerate() {
-                    let s = &src[..len];
-                    add_sum_n(
-                        [
-                            &mut d0[..len],
-                            &mut d1[..len],
-                            &mut d2[..len],
-                            &mut d3[..len],
-                        ],
-                        s,
-                        [c0[i], c1[i], c2[i], c3[i]],
-                    );
-                }
+                let mut arr = [
+                    &mut d0[..len],
+                    &mut d1[..len],
+                    &mut d2[..len],
+                    &mut d3[..len],
+                ];
+                add_sum_n_dispatch(
+                    &mut arr,
+                    srcs,
+                    [
+                        coeffs[base],
+                        coeffs[base + 1],
+                        coeffs[base + 2],
+                        coeffs[base + 3],
+                    ],
+                );
             }
             3 => {
                 let (d0, rest) = dsts[base..base + 3].split_first_mut().unwrap();
                 let (d1, rest) = rest.split_first_mut().unwrap();
                 let d2 = &mut rest[0];
-                let (c0, c1, c2) = (coeffs[base], coeffs[base + 1], coeffs[base + 2]);
                 let len = d0.len();
-                for (i, &src) in srcs.iter().enumerate() {
-                    let s = &src[..len];
-                    add_sum_n(
-                        [&mut d0[..len], &mut d1[..len], &mut d2[..len]],
-                        s,
-                        [c0[i], c1[i], c2[i]],
-                    );
-                }
+                let mut arr = [&mut d0[..len], &mut d1[..len], &mut d2[..len]];
+                add_sum_n_dispatch(&mut arr, srcs, [coeffs[base], coeffs[base + 1], coeffs[base + 2]]);
             }
             2 => {
                 let (d0, rest) = dsts[base..base + 2].split_first_mut().unwrap();
                 let d1 = &mut rest[0];
-                let (c0, c1) = (coeffs[base], coeffs[base + 1]);
                 let len = d0.len();
-                for (i, &src) in srcs.iter().enumerate() {
-                    let s = &src[..len];
-                    add_sum_n([&mut d0[..len], &mut d1[..len]], s, [c0[i], c1[i]]);
-                }
+                let mut arr = [&mut d0[..len], &mut d1[..len]];
+                add_sum_n_dispatch(&mut arr, srcs, [coeffs[base], coeffs[base + 1]]);
             }
             _ => {
                 let d0 = &mut dsts[base];
@@ -1144,17 +1470,45 @@ mod tests {
             }
         }
 
-        // Verify explicit SSSE3 path when available on x86_64.
+        // Verify explicit SSSE3 and GFNI paths when available on x86_64.
         #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("ssse3") {
-            let len = 4109usize;
-            let src = &src_full[1..1 + len];
-            for coeff in 0u8..=255 {
-                let mut dst_ssse3 = init_full[3..3 + len].to_vec();
-                let mut dst_scalar = dst_ssse3.clone();
-                unsafe { add_mul_ssse3(&mut dst_ssse3, src, coeff) };
-                add_mul_scalar(&mut dst_scalar, src, coeff);
-                assert_eq!(dst_ssse3, dst_scalar, "ssse3 add_mul coeff={coeff}");
+        {
+            if std::arch::is_x86_feature_detected!("ssse3") {
+                let len = 4109usize;
+                let src = &src_full[1..1 + len];
+                for coeff in 0u8..=255 {
+                    let mut dst_ssse3 = init_full[3..3 + len].to_vec();
+                    let mut dst_scalar = dst_ssse3.clone();
+                    unsafe { add_mul_ssse3(&mut dst_ssse3, src, coeff) };
+                    add_mul_scalar(&mut dst_scalar, src, coeff);
+                    assert_eq!(dst_ssse3, dst_scalar, "ssse3 add_mul coeff={coeff}");
+                }
+            }
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("gfni")
+            {
+                let len = 4109usize;
+                let src = &src_full[1..1 + len];
+                for coeff in 0u8..=255 {
+                    let mut dst_gfni = init_full[3..3 + len].to_vec();
+                    let mut dst_scalar = dst_gfni.clone();
+                    unsafe { add_mul_gfni_avx2(&mut dst_gfni, src, coeff) };
+                    add_mul_scalar(&mut dst_scalar, src, coeff);
+                    assert_eq!(dst_gfni, dst_scalar, "gfni-avx2 add_mul coeff={coeff}");
+                }
+            }
+            if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("gfni")
+            {
+                let len = 4109usize;
+                let src = &src_full[1..1 + len];
+                for coeff in 0u8..=255 {
+                    let mut dst_gfni = init_full[3..3 + len].to_vec();
+                    let mut dst_scalar = dst_gfni.clone();
+                    unsafe { add_mul_gfni_avx512(&mut dst_gfni, src, coeff) };
+                    add_mul_scalar(&mut dst_scalar, src, coeff);
+                    assert_eq!(dst_gfni, dst_scalar, "gfni-avx512 add_mul coeff={coeff}");
+                }
             }
         }
 
@@ -1205,6 +1559,26 @@ mod tests {
                 assert_eq!(
                     simd_bufs, scalar_bufs,
                     "add_sum mismatch at n_dst={n_dst}, len={len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gfni_affine_matrix_matches_gf_mul_all_pairs() {
+        let t = gf_tables();
+        for c in 0..256usize {
+            let mat = t.affine[c];
+            for x in 0..256usize {
+                let mut out = 0u8;
+                for i in 0..8u32 {
+                    let row = ((mat >> (8 * (7 - i))) & 0xFF) as u8;
+                    let parity = (row & (x as u8)).count_ones() & 1;
+                    out |= (parity as u8) << i;
+                }
+                assert_eq!(
+                    out, t.mul[c][x],
+                    "GFNI affine matrix mismatch for c={c}, x={x}"
                 );
             }
         }

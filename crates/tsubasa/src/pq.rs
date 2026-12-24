@@ -12,8 +12,6 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use aes_gcm::aead::{Aead, Payload};
-use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use anyhow::{Result, anyhow, ensure};
 use aws_lc_rs::kem::{Ciphertext, DecapsulationKey, EncapsulationKey, ML_KEM_768};
 use rand::RngCore;
@@ -23,8 +21,8 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use crate::crypto::{
     CAP_PQ, CryptoError, DATA_OVERHEAD, HANDSHAKE_MAX_LEN, HANDSHAKE_MIN_LEN, MAX_SKEW_SECS,
     MIN_VERSION, NONCE_SIZE, PSK_SIZE, PUB_SIZE, Psk, ReplayCache, Session, TAG_SIZE, VERSION,
-    VersionError, append_hs_fields, handshake_key_with_label, new_session_from_dh, parse_hs_fields,
-    unix_now_secs,
+    VersionError, aead_open_vec, aead_seal_vec, append_hs_fields_with_path,
+    handshake_key_with_label, new_session_from_dh, parse_hs_fields_with_path, unix_now_secs,
 };
 use crate::fec::{self, Repair, SYM_LEN_HDR};
 
@@ -70,10 +68,6 @@ const HYBRID_INIT_LABEL: &[u8] = b"tsubasa-hybrid-v1|init|";
 const HYBRID_REPLY_LABEL: &[u8] = b"tsubasa-hybrid-v1|reply|";
 const FRAME_TYPE_MASK: u8 = 0x3F;
 const PQ_CODED_LEN: usize = PQ_SYMBOL + SYM_LEN_HDR;
-
-fn new_gcm(key: &[u8; PSK_SIZE]) -> Aes256Gcm {
-    Aes256Gcm::new_from_slice(key).expect("32-byte key selects AES-256-GCM")
-}
 
 fn concat_slices(a: &[u8], b: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(a.len() + b.len());
@@ -164,6 +158,27 @@ pub struct HybridReply {
     pub sealed: Vec<u8>,
 }
 
+/// Names a further path of an existing session opened via a hybrid `PathJoin` handshake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PathJoin {
+    pub sid: u32,
+    pub path: u8,
+}
+
+/// Result of accepting a hybrid handshake init: either a new session or a path join.
+pub enum HybridAccept {
+    Session {
+        user_idx: usize,
+        reply: HybridReply,
+        session: Session,
+    },
+    PathJoin {
+        user_idx: usize,
+        reply: HybridReply,
+        join: PathJoin,
+    },
+}
+
 /// Initiator state for a single 1-RTT ML-KEM-768 + X25519 hybrid handshake.
 pub struct HybridInitiator {
     psk: Psk,
@@ -174,6 +189,7 @@ pub struct HybridInitiator {
     min_version: u8,
     max_version: u8,
     caps: u64,
+    path_join: Option<PathJoin>,
 }
 
 impl HybridInitiator {
@@ -185,8 +201,33 @@ impl HybridInitiator {
     /// Generates ephemeral X25519 + ML-KEM-768 keys and builds a [`HybridInit`] whose `sealed`
     /// field is padded to `sealed_len` bytes (at least [`HYBRID_INIT_MIN`]).
     pub fn new_with_len(psk: &Psk, caps: u64, sealed_len: usize) -> Result<(Self, HybridInit)> {
+        Self::new_with_len_and_path(psk, caps, sealed_len, None)
+    }
+
+    /// Generates ephemeral X25519 + ML-KEM-768 keys and builds a [`HybridInit`] for joining
+    /// an extra `path` of an existing session `sid` (`fieldPath = 3`).
+    pub fn new_for_path(
+        psk: &Psk,
+        caps: u64,
+        sealed_len: usize,
+        join: PathJoin,
+    ) -> Result<(Self, HybridInit)> {
+        Self::new_with_len_and_path(psk, caps, sealed_len, Some(join))
+    }
+
+    fn new_with_len_and_path(
+        psk: &Psk,
+        caps: u64,
+        sealed_len: usize,
+        path_join: Option<PathJoin>,
+    ) -> Result<(Self, HybridInit)> {
+        let min_len = if path_join.is_some() {
+            HYBRID_INIT_MIN + 7
+        } else {
+            HYBRID_INIT_MIN
+        };
         ensure!(
-            sealed_len >= HYBRID_INIT_MIN,
+            sealed_len >= min_len,
             "crypto: hybrid init shorter than its fields"
         );
         let secret = StaticSecret::random_from_rng(OsRng);
@@ -207,21 +248,24 @@ impl HybridInitiator {
             ek.len()
         );
 
-        let aead = new_gcm(&hybrid_init_key(psk, &eph_c));
+        let key = hybrid_init_key(psk, &eph_c);
         let mut nonce = [0u8; NONCE_SIZE];
         OsRng.fill_bytes(&mut nonce);
 
         let pt_len = sealed_len - TAG_SIZE;
         let mut pt = Vec::with_capacity(pt_len);
         pt.extend_from_slice(&unix_now_secs().to_be_bytes());
-        append_hs_fields(&mut pt, &[MIN_VERSION, VERSION], caps);
+        append_hs_fields_with_path(
+            &mut pt,
+            &[MIN_VERSION, VERSION],
+            caps,
+            path_join.map(|j| (j.sid, j.path)),
+        );
         ensure!(pt.len() <= pt_len, "crypto: hybrid init fields overflow");
         pt.resize(pt_len, 0);
 
         let aad = concat_slices(&eph_c, &ek);
-        let sealed = aead
-            .encrypt(Nonce::from_slice(&nonce), Payload { msg: &pt, aad: &aad })
-            .map_err(|_| CryptoError::AuthFailed)?;
+        let sealed = aead_seal_vec(&key, &nonce, &aad, &pt)?;
 
         let init = HybridInit {
             x25519: eph_c,
@@ -238,28 +282,19 @@ impl HybridInitiator {
             min_version: MIN_VERSION,
             max_version: VERSION,
             caps,
+            path_join,
         };
         Ok((state, init))
     }
 
-    /// Authenticates `reply`, derives the hybrid keys, and returns an upgraded [`Session`] with
-    /// phase-0 keys cleared.
-    pub fn finish(self, reply: &HybridReply) -> Result<Session> {
+    fn verify_reply(&self, reply: &HybridReply) -> Result<(u32, u8, u64)> {
         if reply.kem_cipher.len() != HYBRID_KEM_CIPHER_SIZE || reply.sealed.len() < HYBRID_REPLY_MIN
         {
             return Err(CryptoError::ShortPacket.into());
         }
-        let aead = new_gcm(&hybrid_reply_key(&self.psk, &self.eph_c, &reply.x25519));
+        let key = hybrid_reply_key(&self.psk, &self.eph_c, &reply.x25519);
         let aad = concat_slices(&reply.x25519, &reply.kem_cipher);
-        let pt = aead
-            .decrypt(
-                Nonce::from_slice(&reply.nonce),
-                Payload {
-                    msg: &reply.sealed,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| CryptoError::AuthFailed)?;
+        let pt = aead_open_vec(&key, &reply.nonce, &aad, &reply.sealed)?;
         if pt.len() < 12 {
             return Err(CryptoError::Malformed.into());
         }
@@ -271,7 +306,8 @@ impl HybridInitiator {
         }
 
         let sid = u32::from_be_bytes(pt[8..12].try_into().unwrap());
-        let (versions, peer_caps) = parse_hs_fields(&pt[12..]).ok_or(CryptoError::Malformed)?;
+        let (versions, peer_caps, _) =
+            parse_hs_fields_with_path(&pt[12..]).ok_or(CryptoError::Malformed)?;
         if sid == 0 {
             if versions.len() == 2 {
                 return Err(VersionError {
@@ -287,7 +323,27 @@ impl HybridInitiator {
         if versions.len() != 1 || versions[0] < self.min_version || versions[0] > self.max_version {
             return Err(CryptoError::Malformed.into());
         }
+        Ok((sid, versions[0], peer_caps))
+    }
 
+    /// Authenticates `reply` for a `PathJoin` handshake without allocating a session.
+    pub fn finish_path(self, reply: &HybridReply) -> Result<()> {
+        let expect = self
+            .path_join
+            .ok_or_else(|| anyhow!("pq: not a path-join handshake"))?;
+        let (sid, _, _) = self.verify_reply(reply)?;
+        ensure!(
+            sid == expect.sid,
+            "pq: path-join reply sid mismatch ({sid} != {})",
+            expect.sid
+        );
+        Ok(())
+    }
+
+    /// Authenticates `reply`, derives the hybrid keys, and returns an upgraded [`Session`] with
+    /// phase-0 keys cleared.
+    pub fn finish(self, reply: &HybridReply) -> Result<Session> {
+        let (sid, version, peer_caps) = self.verify_reply(reply)?;
         let peer_pub = PublicKey::from(reply.x25519);
         let dh = self.secret.diffie_hellman(&peer_pub).to_bytes();
         let shared = self
@@ -302,7 +358,7 @@ impl HybridInitiator {
             &reply.x25519,
             sid,
             true,
-            versions[0],
+            version,
             self.caps,
             peer_caps,
             shared.as_ref(),
@@ -331,21 +387,173 @@ fn seal_hybrid_reply(
     let mut pt = Vec::with_capacity(pt_len);
     pt.extend_from_slice(&now_unix.to_be_bytes());
     pt.extend_from_slice(&sid.to_be_bytes());
-    append_hs_fields(&mut pt, versions, server_caps);
+    append_hs_fields_with_path(&mut pt, versions, server_caps, None);
     ensure!(pt.len() <= pt_len, "crypto: hybrid reply fields overflow");
     pt.resize(pt_len, 0);
 
-    let aead = new_gcm(&hybrid_reply_key(psk, eph_c, &eph_s));
+    let key = hybrid_reply_key(psk, eph_c, &eph_s);
     let aad = concat_slices(&eph_s, &kem_cipher);
-    let sealed = aead
-        .encrypt(Nonce::from_slice(&nonce), Payload { msg: &pt, aad: &aad })
-        .map_err(|_| CryptoError::AuthFailed)?;
+    let sealed = aead_seal_vec(&key, &nonce, &aad, &pt)?;
 
     Ok(HybridReply {
         x25519: eph_s,
         kem_cipher,
         nonce,
         sealed,
+    })
+}
+
+/// Validates a [`HybridInit`] against multiple PSKs, supporting both new sessions and `PathJoin`
+/// (`fieldPath = 3`) handshakes, and emitting an optional `sid = 0` version refusal reply.
+pub fn accept_hybrid_init_multi_or_path(
+    cache: &ReplayCache,
+    psks: &[Psk],
+    init: &HybridInit,
+    server_caps: u64,
+    reply_sealed_len: usize,
+) -> std::result::Result<HybridAccept, (anyhow::Error, Option<HybridReply>)> {
+    if init.kem_key.len() != HYBRID_KEM_KEY_SIZE || init.sealed.len() < HYBRID_INIT_MIN {
+        return Err((CryptoError::ShortPacket.into(), None));
+    }
+    if reply_sealed_len < HYBRID_REPLY_MIN {
+        return Err((anyhow!("crypto: hybrid reply shorter than its fields"), None));
+    }
+
+    let aad = concat_slices(&init.x25519, &init.kem_key);
+    let mut matched: Option<(usize, Vec<u8>)> = None;
+    for (idx, psk) in psks.iter().enumerate() {
+        let key = hybrid_init_key(psk, &init.x25519);
+        if let Ok(pt) = aead_open_vec(&key, &init.nonce, &aad, &init.sealed) {
+            matched = Some((idx, pt));
+            break;
+        }
+    }
+    let Some((key_idx, pt)) = matched else {
+        return Err((CryptoError::AuthFailed.into(), None));
+    };
+    let psk = &psks[key_idx];
+
+    if pt.len() < 8 {
+        return Err((CryptoError::Malformed.into(), None));
+    }
+    let now = unix_now_secs();
+    let raw_ts = u64::from_be_bytes(pt[..8].try_into().unwrap());
+    if raw_ts > i64::MAX as u64 || raw_ts.abs_diff(now) > MAX_SKEW_SECS {
+        return Err((CryptoError::StaleTimestamp.into(), None));
+    }
+    let Some((versions, peer_caps, path_join)) = parse_hs_fields_with_path(&pt[8..]) else {
+        return Err((CryptoError::Malformed.into(), None));
+    };
+    if versions.len() != 2 || versions[0] > versions[1] {
+        return Err((CryptoError::Malformed.into(), None));
+    }
+
+    if let Err(err) = cache.check_and_record_eph_c(init.x25519, now) {
+        return Err((err, None));
+    }
+
+    let ek = match EncapsulationKey::new(&ML_KEM_768, &init.kem_key) {
+        Ok(ek) => ek,
+        Err(_) => return Err((CryptoError::Malformed.into(), None)),
+    };
+    let (ct, shared) = match ek.encapsulate() {
+        Ok(pair) => pair,
+        Err(_) => return Err((CryptoError::Malformed.into(), None)),
+    };
+    let ct_bytes = ct.as_ref().to_vec();
+
+    let version = versions[1].min(VERSION);
+    if version < versions[0] || version < MIN_VERSION {
+        let mut eph_s = [0u8; PUB_SIZE];
+        OsRng.fill_bytes(&mut eph_s);
+        let refusal = seal_hybrid_reply(
+            psk,
+            &init.x25519,
+            eph_s,
+            ct_bytes,
+            now,
+            0,
+            &[MIN_VERSION, VERSION],
+            server_caps,
+            reply_sealed_len,
+        )
+        .ok();
+        return Err((
+            VersionError {
+                peer_min: versions[0],
+                peer_max: versions[1],
+                min: MIN_VERSION,
+                max: VERSION,
+            }
+            .into(),
+            refusal,
+        ));
+    }
+
+    let secret = StaticSecret::random_from_rng(OsRng);
+    let eph_s = PublicKey::from(&secret).to_bytes();
+
+    if let Some((sid, path)) = path_join {
+        let reply = match seal_hybrid_reply(
+            psk,
+            &init.x25519,
+            eph_s,
+            ct_bytes,
+            now,
+            sid,
+            &[version],
+            server_caps,
+            reply_sealed_len,
+        ) {
+            Ok(r) => r,
+            Err(err) => return Err((err, None)),
+        };
+        return Ok(HybridAccept::PathJoin {
+            user_idx: key_idx,
+            reply,
+            join: PathJoin { sid, path },
+        });
+    }
+
+    let peer_pub = PublicKey::from(init.x25519);
+    let dh = secret.diffie_hellman(&peer_pub).to_bytes();
+
+    let sid = random_session_id();
+    let session = match hybrid_session(
+        psk,
+        &dh,
+        &init.x25519,
+        &eph_s,
+        sid,
+        false,
+        version,
+        server_caps,
+        peer_caps,
+        shared.as_ref(),
+        &init.kem_key,
+        &ct_bytes,
+    ) {
+        Ok(s) => s,
+        Err(err) => return Err((err, None)),
+    };
+    let reply = match seal_hybrid_reply(
+        psk,
+        &init.x25519,
+        eph_s,
+        ct_bytes,
+        now,
+        sid,
+        &[version],
+        server_caps,
+        reply_sealed_len,
+    ) {
+        Ok(r) => r,
+        Err(err) => return Err((err, None)),
+    };
+    Ok(HybridAccept::Session {
+        user_idx: key_idx,
+        reply,
+        session,
     })
 }
 
@@ -360,95 +568,15 @@ pub fn accept_hybrid_init_multi(
     server_caps: u64,
     reply_sealed_len: usize,
 ) -> Result<(usize, HybridReply, Session)> {
-    if init.kem_key.len() != HYBRID_KEM_KEY_SIZE || init.sealed.len() < HYBRID_INIT_MIN {
-        return Err(CryptoError::ShortPacket.into());
+    match accept_hybrid_init_multi_or_path(cache, psks, init, server_caps, reply_sealed_len) {
+        Ok(HybridAccept::Session {
+            user_idx,
+            reply,
+            session,
+        }) => Ok((user_idx, reply, session)),
+        Ok(HybridAccept::PathJoin { .. }) => Err(CryptoError::Malformed.into()),
+        Err((err, _)) => Err(err),
     }
-    ensure!(
-        reply_sealed_len >= HYBRID_REPLY_MIN,
-        "crypto: hybrid reply shorter than its fields"
-    );
-
-    let aad = concat_slices(&init.x25519, &init.kem_key);
-    let mut matched: Option<(usize, Vec<u8>)> = None;
-    for (idx, psk) in psks.iter().enumerate() {
-        let aead = new_gcm(&hybrid_init_key(psk, &init.x25519));
-        if let Ok(pt) = aead.decrypt(
-            Nonce::from_slice(&init.nonce),
-            Payload {
-                msg: &init.sealed,
-                aad: &aad,
-            },
-        ) {
-            matched = Some((idx, pt));
-            break;
-        }
-    }
-    let (key_idx, pt) = matched.ok_or(CryptoError::AuthFailed)?;
-    let psk = &psks[key_idx];
-
-    if pt.len() < 8 {
-        return Err(CryptoError::Malformed.into());
-    }
-    let now = unix_now_secs();
-    let raw_ts = u64::from_be_bytes(pt[..8].try_into().unwrap());
-    if raw_ts > i64::MAX as u64 || raw_ts.abs_diff(now) > MAX_SKEW_SECS {
-        return Err(CryptoError::StaleTimestamp.into());
-    }
-    let (versions, peer_caps) = parse_hs_fields(&pt[8..]).ok_or(CryptoError::Malformed)?;
-    if versions.len() != 2 || versions[0] > versions[1] {
-        return Err(CryptoError::Malformed.into());
-    }
-
-    cache.check_and_record_eph_c(init.x25519, now)?;
-
-    let version = versions[1].min(VERSION);
-    if version < versions[0] || version < MIN_VERSION {
-        return Err(VersionError {
-            peer_min: versions[0],
-            peer_max: versions[1],
-            min: MIN_VERSION,
-            max: VERSION,
-        }
-        .into());
-    }
-
-    let ek = EncapsulationKey::new(&ML_KEM_768, &init.kem_key)
-        .map_err(|_| CryptoError::Malformed)?;
-    let (ct, shared) = ek.encapsulate().map_err(|_| CryptoError::Malformed)?;
-    let ct_bytes = ct.as_ref().to_vec();
-
-    let secret = StaticSecret::random_from_rng(OsRng);
-    let eph_s = PublicKey::from(&secret).to_bytes();
-    let peer_pub = PublicKey::from(init.x25519);
-    let dh = secret.diffie_hellman(&peer_pub).to_bytes();
-
-    let sid = random_session_id();
-    let session = hybrid_session(
-        psk,
-        &dh,
-        &init.x25519,
-        &eph_s,
-        sid,
-        false,
-        version,
-        server_caps,
-        peer_caps,
-        shared.as_ref(),
-        &init.kem_key,
-        &ct_bytes,
-    )?;
-    let reply = seal_hybrid_reply(
-        psk,
-        &init.x25519,
-        eph_s,
-        ct_bytes,
-        now,
-        sid,
-        &[version],
-        server_caps,
-        reply_sealed_len,
-    )?;
-    Ok((key_idx, reply, session))
 }
 
 /// Validates a [`HybridInit`] against a single PSK and returns `(reply, session)`.
@@ -750,6 +878,12 @@ impl PqInitiator {
         self.session.upgrade(shared.as_ref(), &transcript)?;
         self.done = true;
         Ok(true)
+    }
+
+    /// Returns a phase-1 confirmation `FRAME_NONE` signal (`true`) if the initiator should
+    /// notify the responder that phase-0 `KEM` replies may be released (matches `link/pq.go:363`).
+    pub fn should_confirm_upgrade(&self) -> bool {
+        self.done
     }
 
     /// Timer hook: while not upgraded, re-emits encapsulation key symbols if nothing from the
