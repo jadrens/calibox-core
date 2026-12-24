@@ -514,7 +514,7 @@ impl MimicAcceptor {
         let secrets = derive_initial_secrets(first_hdr.dcid)
             .map_err(|_| MimicError::NotOurs(vec![pkt.to_vec()]))?;
 
-        let mut parsed_initials = Vec::new();
+        let mut parsed_initials: Vec<(u64, Vec<(u64, Vec<u8>)>)> = Vec::new();
         let mut off = 0usize;
         while off < pkt.len() {
             let Ok(h) = parse_initial_header(&pkt[off..]) else {
@@ -530,7 +530,14 @@ impl MimicAcceptor {
             let Ok(frames) = parse_frames(&payload) else {
                 return Err(MimicError::NotOurs(vec![pkt.to_vec()]));
             };
-            parsed_initials.push((pn, frames));
+            let crypto_chunks: Vec<(u64, Vec<u8>)> = frames
+                .into_iter()
+                .filter_map(|f| match f {
+                    QuicFrame::Crypto { offset, data } => Some((offset, data.to_vec())),
+                    _ => None,
+                })
+                .collect();
+            parsed_initials.push((pn, crypto_chunks));
             off += h.end;
         }
         if parsed_initials.is_empty() {
@@ -592,12 +599,10 @@ impl MimicAcceptor {
                 let held = std::mem::take(&mut f.held);
                 return Err(MimicError::NotOurs(held));
             }
-            for (pn, frames) in parsed_initials {
+            for (pn, crypto_chunks) in parsed_initials {
                 f.largest_pn = f.largest_pn.max(pn);
-                for frame in frames {
-                    if let QuicFrame::Crypto { offset, data } = frame
-                        && !f.assembler.add(offset, data)
-                    {
+                for (offset, data) in crypto_chunks {
+                    if !f.assembler.add(offset, &data) {
                         f.not_ours = true;
                         let held = std::mem::take(&mut f.held);
                         return Err(MimicError::NotOurs(held));
