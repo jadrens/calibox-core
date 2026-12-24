@@ -9,10 +9,13 @@ sidebar_position: 3
 perf:
   profile: client
   route:
+    find-socket: on-demand
     find-process: on-demand
-    find-uid: on-demand
-    find-gid: on-demand
-    find-geoasn: on-demand
+    load-asndata: on-demand
+    load-geoip: on-demand
+    load-geosite: on-demand
+    geoip-load-mode: profile
+    geosite-load-mode: profile
   sniff:
     find-server-first-protocol: on-demand
   ip-matcher: profile
@@ -299,35 +302,79 @@ ADTP slab 缓冲池的内存上限．取值范围为 `0–65536` KiB，`0` 表�
 ```yaml
 perf:
   route:
+    find-socket: on-demand
     find-process: on-demand
-    find-uid: on-demand
-    find-gid: on-demand
-    find-geoasn: on-demand
+    load-asndata: on-demand
+    load-geoip: on-demand
+    load-geosite: on-demand
+    geoip-load-mode: profile
+    geosite-load-mode: profile
 ```
 
-每个字段的可选值相同：
+`find-*` 和 `load-*` 字段的可选值相同：
 
-- `on-demand`：仅当连接匹配到需要该信息的规则时查询，包括运行时通过 `SLOT` 添加的规则．此为默认值．已由前面的规则决定的连接不会查询，因此在 Web 面板中不显示进程．
-- `always`：每个连接都查询，例如需要在 Web 面板中查看每个连接的进程．
-- `off`：从不查询．
+- `on-demand`：仅当连接匹配到需要该信息的规则时查询或加载，包括运行时通过 `SLOT` 添加的规则．此为默认值．已由前面的规则决定的连接不会查询，因此在 Web 面板中不显示进程．
+- `always`：`find-*` 对每个连接都查询，例如需要在 Web 面板中查看每个连接的进程．`load-*` 在启动时加载数据．
+- `off`：从不查询或加载．
+
+以下规则需要这些信息，在 `AND`、`OR`、`NOT`、`RULE-SET` 和 `SUB-RULE` 中使用时也一样：
+
+| 规则 | 字段 |
+| --- | --- |
+| `UID`、`FWMARK`（数据包自身带有标记时除外） | `find-socket` |
+| `GID` | `find-socket`，不使用 eBPF 时还需要 `find-process` |
+| `PROCESS-NAME`、`PROCESS-NAME-REGEX`、`PROCESS-PATH`、`PROCESS-PATH-REGEX` | `find-socket` 和 `find-process` |
+| `LUA` | `find-socket` 和 `find-process` |
+| `IP-ASN`、`SRC-IP-ASN` | `load-asndata` |
+| `DST-GEOIP`、`SRC-GEOIP`，`lan` 除外 | `load-geoip` |
+| `GEOSITE` | `load-geosite` |
+
+**`find-socket`**: `string`
+
+向系统内核查询连接对应的本机套接字，得到用户 ID 和套接字的标记，使用 [eBPF](#ebpf-jin-cheng-cha-zhao) 时还能得到组 ID．查询很快，同时也是查找进程的第一步：设为 `off` 时也无法找到进程，上表中需要它的规则都不会命中．默认为 `on-demand`．
 
 **`find-process`**: `string`
 
-发起连接的进程名和路径，用于 `PROCESS-*` 和 `LUA` 规则．`global` 和 `direct` 模式不使用规则，因此 `on-demand` 在这两种模式下不会查询．未查询时进程名和路径为空，`PROCESS-*` 规则不会命中．可以在运行时通过 [`PATCH /configs`](/docs/other/webapi/configs/) 修改．
+查找套接字所属的进程，得到进程名、路径和组 ID．不使用 eBPF 时比 `find-socket` 慢得多．`global` 和 `direct` 模式不使用规则，因此 `on-demand` 在这两种模式下不会查询．未查询时进程名和路径为空，`PROCESS-*` 规则不会命中．可以在运行时通过 [`PATCH /configs`](/docs/other/webapi/configs/) 修改．默认为 `on-demand`．
 
 [`stats.apps`](/docs/config/stats/) 只列出查询过进程或 UID 的应用．要列出全部应用，请设为 `always`．
 
-**`find-uid`**: `string`
+**`load-asndata`**: `string`
 
-用户 ID，用于 `UID` 和 `LUA` 规则．未查询时 UID 未知，`UID` 规则不会命中．
+何时加载 [ASN 数据库](/docs/config/route/#asn-shu-ju-ku)．默认为 `on-demand`．
 
-**`find-gid`**: `string`
+**`load-geoip`**: `string`
 
-组 ID，用于 `GID` 规则．未查询时 GID 未知，`GID` 规则不会命中．
+何时加载规则中用到的国家．默认为 `on-demand`．
 
-**`find-geoasn`**: `string`
+**`load-geosite`**: `string`
 
-[ASN 数据库](/docs/config/route/#asn-shu-ju-ku)，用于 `IP-ASN` 和 `SRC-IP-ASN` 规则．设为 `always` 时，没有此类规则也会在启动时加载，且文件必须存在．设为 `off` 时从不加载，含有此类条件的规则会被整条忽略，运行时也不能添加．在 `RULE-SET` 或 `SUB-RULE` 文件中，只忽略含有此类条件的那一行．此设置不影响 `dns-filter`．
+何时加载规则中用到的分组．默认为 `on-demand`．
+
+所有 `load-*` 字段：
+
+- 只加载规则用到的数据．数据只加载一次，之后保留在内存中，由所有规则共用．
+- 设为 `on-demand` 时，第一个需要该数据的连接会等待加载完成，在 PC 上通常约为 `0.1` 秒．缺少文件或分组仍会在启动时报错．如果加载时发现数据损坏，需要该数据的连接会失败．
+- 设为 `off` 时，含有此类条件的规则会被整条忽略，运行时也不能添加．在 `RULE-SET` 或 `SUB-RULE` 文件中，只忽略含有此类条件的那一行．
+- 不影响 `fake-ip-filter`、`dns-filter` 和 `dns-route`，它们的数据在启动时加载．
+
+**`geoip-load-mode`**: `string`
+
+GeoIP 数据在内存中的保存方式：
+
+- `standard`：使用 MMDB 文件时保存整个文件；使用 `geoip.dat` 时保存各个国家的网段，匹配器由 `ip-matcher` 决定．
+- `low-mem`：只保存规则中用到的国家的网段，始终使用 `binary-search`．加载 MMDB 文件需要更长时间．
+
+默认为 `profile`：档位为 `low-mem` 时使用 `low-mem`，否则使用 `standard`．
+
+**`geosite-load-mode`**: `string`
+
+GeoSite 分组中的域名在内存中的保存方式：
+
+- `standard`：保存域名．
+- `low-mem`：每个域名只保存 8 字节的哈希值，内存占用约为三分之一．匹配耗时更长，每个连接约增加 `1` 到 `2` 微秒．
+
+默认为 `profile`，规则同上．这两种方式也用于 `dns` 中的规则．
 
 ### eBPF 进程查找
 
@@ -371,6 +418,7 @@ perf:
 | 字段 | `low-mem` | `low-compute` | `client-lite` | `client`（默认） | `client-heavy` | `server-lite` | `server` | `server-heavy` | `max-throughput` | `dynamic` |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | `ip-matcher` | `binary-search` | `binary-search` | `binary-search` | `binary-search` | `dir24-8` | `binary-search` | `dir24-8` | `dir24-8` | `dir24-8` | `binary-search` |
+| `geoip-load-mode`、`geosite-load-mode` | `low-mem` | `standard` | `standard` | `standard` | `standard` | `standard` | `standard` | `standard` | `standard` | `standard` |
 | `domain-matcher` | `compact` | `compact` | `compact` | `compact` | `fast` | `compact` | `fast` | `fast` | `fast` | `compact` |
 | `huge-pages` | `false` | `false` | `false` | `false` | `true` | `false` | `true` | `true` | `true` | `false` |
 | `relay-buffer-kb` | `16` | `32` | `32` | `64` | `128` | `32` | `64` | `32` | `128` | `64` |

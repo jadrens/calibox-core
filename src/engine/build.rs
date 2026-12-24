@@ -2,7 +2,7 @@ use super::dns_route::DnsRoute;
 use super::{AtomicRouting, Bindings, Engine, Routing, UserIdentity};
 use crate::{accounting::Account, platform::Platform, stats::Stats};
 use anyhow::{Context as _, Result};
-use calibox_config::{Config, FindMode};
+use calibox_config::{Config, FindMode, LoadMode};
 use calibox_dns::Resolver;
 use calibox_group::Groups;
 use calibox_route::Router;
@@ -114,8 +114,11 @@ impl Engine {
             route_cache_max: perf.route_cache_max,
             route_cache_ttl: Duration::from_secs(perf.route_cache_ttl_secs),
             dynamic_scaling: perf.dynamic_scaling,
-            ignore_asn: perf.route.find_geoasn == FindMode::Off,
-            preload_asn: perf.route.find_geoasn == FindMode::Always,
+            load_asndata: load_time(perf.route.load_asndata),
+            load_geoip: load_time(perf.route.load_geoip),
+            load_geosite: load_time(perf.route.load_geosite),
+            geoip_low_mem: perf.geoip_load_mode == LoadMode::LowMem,
+            geosite_low_mem: perf.geosite_load_mode == LoadMode::LowMem,
         };
         let (router, inactive_route_rules) = build_route_table(
             &cfg.route,
@@ -124,6 +127,12 @@ impl Engine {
             route_perf,
             &groups,
         )?;
+        for setting in ["load-asndata", "load-geoip", "load-geosite"] {
+            let rules = router.ignored().iter().filter(|ignored| ignored.setting == setting).count();
+            if rules > 0 {
+                tracing::warn!(rules, "rules are left out because perf.route.{setting} is off");
+            }
+        }
         // Unchanged settings keep the learned bandwidth and the filled buckets.
         let qos = cfg.qos.enable.then(|| {
             previous
@@ -167,7 +176,7 @@ impl Engine {
             &system_hosts,
             previous_pool,
             dns_perf,
-            &super::dns_rules(data_dir),
+            &super::dns_rules(data_dir, route_perf),
         )?;
         if let Some(previous) = previous.filter(|_| !check) {
             dns.keep_mapping(&previous.dns);
@@ -578,6 +587,7 @@ impl Engine {
             own: parking_lot::RwLock::new(DnsRoute::compile(
                 &cfg.dns.dns_route,
                 data_dir,
+                route_perf,
                 &groups,
             )?),
             rules: cfg.dns.dns_route.clone(),
@@ -682,6 +692,14 @@ impl Engine {
     }
 }
 
+fn load_time(mode: FindMode) -> calibox_route::LoadTime {
+    match mode {
+        FindMode::Always => calibox_route::LoadTime::Always,
+        FindMode::OnDemand => calibox_route::LoadTime::OnDemand,
+        FindMode::Off => calibox_route::LoadTime::Off,
+    }
+}
+
 /// Compile the static rules merged with the stored dynamic rules.
 ///
 /// Dynamic rules live in `route.db` and outlive the YAML they were validated against, so a
@@ -754,19 +772,20 @@ pub(super) fn build_route_table(
     Ok((router, inactive))
 }
 
-/// Lists the dynamic rules that the router left out because the ASN database is off.
+/// Lists the dynamic rules that the router left out because their data is not loaded.
 fn add_ignored(
     router: &Router,
     dynamic: &[calibox_route::DynamicRouteRule],
     inactive: &mut Vec<calibox_route::InactiveRouteRule>,
 ) {
     for rule in dynamic.iter().filter(|rule| rule.enabled) {
-        if router.ignored().iter().any(|line| line == rule.rule.trim())
+        let ignored = router.ignored().iter().find(|ignored| ignored.rule == rule.rule.trim());
+        if let Some(ignored) = ignored
             && !inactive.iter().any(|item| item.id == rule.id)
         {
             inactive.push(calibox_route::InactiveRouteRule {
                 id: rule.id,
-                reason: "it needs the ASN database, but perf.route.find-geoasn is off".into(),
+                reason: format!("perf.route.{} is off", ignored.setting),
             });
         }
     }

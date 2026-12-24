@@ -9,7 +9,7 @@ use ipnet::IpNet;
 use regex::Regex;
 
 use crate::domain_set::{DomainSet, Labels};
-use crate::geo::{Asn, GeoIp};
+use crate::geo::{Asn, GeoIp, Lazy, Load};
 use crate::ruleset::RuleSet;
 use crate::{Context, Owner, OwnerLookup};
 
@@ -41,6 +41,8 @@ pub(crate) struct Need {
     pub(crate) owner: OwnerLookup,
     pub(crate) protocol: bool,
     pub(crate) address: bool,
+    /// Some data of the rule, see [`Flow::loaded`].
+    pub(crate) data: bool,
 }
 
 impl Need {
@@ -48,7 +50,9 @@ impl Need {
         owner: OwnerLookup { process: false, uid: false, gid: false, mark: false },
         protocol: false,
         address: false,
+        data: false,
     };
+    const DATA: Self = Self { data: true, ..Self::NOTHING };
     const PROTOCOL: Self = Self { protocol: true, ..Self::NOTHING };
     const ADDRESS: Self = Self { address: true, ..Self::NOTHING };
 
@@ -56,14 +60,20 @@ impl Need {
         self.owner = self.owner | other.owner;
         self.protocol |= other.protocol;
         self.address |= other.address;
+        self.data |= other.data;
     }
 
     pub(crate) fn any(self) -> bool {
-        self.address || self.protocol || self.owner.any()
+        self.address || self.protocol || self.data || self.owner.any()
     }
 }
 
 impl MatchOutcome {
+    /// `None` if some data has to be loaded first.
+    fn with_data(matches: Option<bool>) -> Self {
+        matches.map_or(Self::Need(Need::DATA), Self::from_bool)
+    }
+
     /// `matches`, or what has to be looked up first if `missing` has anything.
     fn of_owner(missing: OwnerLookup, matches: impl FnOnce() -> bool) -> Self {
         if missing.any() {
@@ -95,6 +105,8 @@ pub(crate) struct Flow<'a> {
     pub(crate) resolved: bool,
     /// The number of the autonomous system of `ip`, once a rule asked for it.
     pub(crate) asn: &'a Cell<Option<Option<u32>>>,
+    /// The first data that was needed but is not loaded.
+    pub(crate) load: &'a Cell<Option<Load>>,
 }
 
 pub(crate) enum Predicate {
@@ -103,7 +115,7 @@ pub(crate) enum Predicate {
     Suffix(String),
     Keyword(String),
     DomainRegex(Regex),
-    GeoSite(Arc<DomainSet>, bool),
+    GeoSite(Arc<Lazy<DomainSet>>, bool),
     Cidr {
         net: IpNet,
         source: bool,
@@ -152,20 +164,24 @@ pub(crate) enum IpTest {
 }
 
 impl IpTest {
-    fn matches(&self, ip: IpAddr, flow: &Flow<'_>, source: bool) -> bool {
-        match self {
+    /// `None` if the data is not loaded yet.
+    fn matches(&self, ip: IpAddr, flow: &Flow<'_>, source: bool) -> Option<bool> {
+        Some(match self {
             Self::Suffix { bits, mask, v6 } => {
                 ip.is_ipv6() == *v6 && ip_bits(ip) & mask == *bits
             }
-            Self::Asn(asn) if source => asn.contains(asn.number(ip)),
+            Self::Asn(asn) if source => asn.contains(Asn::number(flow.loaded(&asn.db)?, ip)),
             // All rules use the same database.
             Self::Asn(asn) => {
-                let number = flow.asn.get().unwrap_or_else(|| asn.number(ip));
+                let number = match flow.asn.get() {
+                    Some(number) => number,
+                    None => Asn::number(flow.loaded(&asn.db)?, ip),
+                };
                 flow.asn.set(Some(number));
                 asn.contains(number)
             }
             Self::Version6(v6) => ip.is_ipv6() == *v6,
-        }
+        })
     }
 }
 
@@ -230,9 +246,12 @@ impl Predicate {
             Self::DomainRegex(regex) => {
                 MatchOutcome::from_bool(flow.domain.is_some_and(|d| regex.is_match(d)))
             }
-            Self::GeoSite(set, invert) => {
-                MatchOutcome::from_bool(flow.domain.is_some_and(|d| set.matches(d, flow.labels) != *invert))
-            }
+            Self::GeoSite(set, invert) => match flow.domain {
+                Some(domain) => MatchOutcome::with_data(
+                    flow.loaded(set).map(|set| set.matches(domain, flow.labels) != *invert),
+                ),
+                None => MatchOutcome::NotMatched,
+            },
             Self::Cidr {
                 net,
                 source,
@@ -252,7 +271,7 @@ impl Predicate {
                 no_resolve,
             } => {
                 if let Some(ip) = flow.address(*source) {
-                    MatchOutcome::from_bool(matcher.contains(ip))
+                    MatchOutcome::with_data(matcher.contains(ip, flow))
                 } else if !*source && allow_resolve && !*no_resolve && flow.can_resolve() {
                     MatchOutcome::Need(Need::ADDRESS)
                 } else {
@@ -265,7 +284,7 @@ impl Predicate {
                 no_resolve,
             } => {
                 if let Some(ip) = flow.address(*source) {
-                    MatchOutcome::from_bool(test.matches(ip, flow, *source))
+                    MatchOutcome::with_data(test.matches(ip, flow, *source))
                 } else if !*source && allow_resolve && !*no_resolve && flow.can_resolve() {
                     MatchOutcome::Need(Need::ADDRESS)
                 } else {
@@ -410,6 +429,16 @@ pub(crate) fn decide(
 }
 
 impl Flow<'_> {
+    /// The data, unless it has to be loaded first.
+    pub(crate) fn loaded<'d, T: Send + Sync + 'static>(&self, data: &'d Arc<Lazy<T>>) -> Option<&'d T> {
+        let loaded = data.get();
+        if loaded.is_none() {
+            let first = self.load.take();
+            self.load.set(first.or_else(|| Some(Load::of(data))));
+        }
+        loaded
+    }
+
     pub(crate) fn can_resolve(&self) -> bool {
         self.ip.is_none() && !self.resolved && self.domain.is_some()
     }
