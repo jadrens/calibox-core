@@ -43,7 +43,7 @@ outbounds:
     #     mode: websocket                       # The only value. Default: websocket
     #     mux: false                            # The only value. Default: false
     #     tls: false                            # Default: false
-    #     skip-cert-verify: false               # Accept any certificate. Default: false
+    #     disable-cert-verify: false            # Accept any certificate. Default: false
     #     # headers: { X-Custom: value }        # Extra HTTP headers. Default: none
     #     # enable-tfo: false                   # TCP Fast Open, Linux and Android. Default: false
 
@@ -217,7 +217,7 @@ Whether to use TLS. Default value is `false`.
 
 Extra HTTP headers. Optional.
 
-**`skip-cert-verify`**: `boolean`
+**`disable-cert-verify`**: `boolean`
 
 Whether to skip certificate verification. Default value is `false`.
 

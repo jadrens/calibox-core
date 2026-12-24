@@ -243,6 +243,11 @@ impl ResolvesServerCert for SniCertResolver {
     }
 }
 
+/// Loads the certificates of a server and picks one by the requested name.
+pub fn server_acceptor(tls: &ServerTls) -> Result<TlsAcceptor> {
+    Ok(build_acceptor(tls)?.0)
+}
+
 pub(crate) fn build_acceptor(tls: &ServerTls) -> Result<TlsAcceptorWrap> {
     ensure!(!tls.certs.is_empty(), "tls.certs cannot be empty");
     let provider = Arc::new(aws_lc_rs::default_provider());

@@ -26,8 +26,6 @@ fn resolve_tls_paths(base: &Path, tls: &mut Map<String, Value>) -> Result<()> {
         base,
         tls,
         &[
-            "cert",
-            "key",
             "ca-file",
             "client-ca-file",
             "client-cert-file",
@@ -314,7 +312,7 @@ impl Config {
                 }
             }
             if node.kind == "tailscale" {
-                relative_paths(base, options, &["state-dir", "ca"])?;
+                relative_paths(base, options, &["state-dir", "ca-file"])?;
             }
             if matches!(node.kind.as_str(), "wireguard" | "tailscale")
                 && let Some(servers) = options.get_mut("dns").and_then(Value::as_array_mut)
@@ -334,11 +332,6 @@ impl Config {
                 {
                     relative_paths(base, masque, &["dir"])?;
                 }
-                relative_paths(
-                    base,
-                    options,
-                    &["ca", "client-cert-file", "client-key-file"],
-                )?;
             }
         }
         Ok(cfg)

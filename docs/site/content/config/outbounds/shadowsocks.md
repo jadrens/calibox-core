@@ -43,7 +43,7 @@ outbounds:
     #     mode: websocket                       # 唯一可用的值．默认：websocket
     #     mux: false                            # 唯一可用的值．默认：false
     #     tls: false                            # 默认：false
-    #     skip-cert-verify: false               # 接受任何证书．默认：false
+    #     disable-cert-verify: false            # 接受任何证书．默认：false
     #     # headers: { X-Custom: value }        # 附加的 HTTP 头．默认：无
     #     # enable-tfo: false                   # TCP Fast Open，仅 Linux 和 Android．默认：false
 
@@ -219,7 +219,7 @@ WebSocket 路径，两端一致．默认为 `/`．
 
 附加的 HTTP 头．可选．
 
-**`skip-cert-verify`**: `boolean`
+**`disable-cert-verify`**: `boolean`
 
 是否跳过证书校验．默认为 `false`．
 

@@ -359,8 +359,8 @@ def native_hy2():
     try:
         auth = secrets.token_hex(16)
         relay = port()
-        shared = {'type': 'hy2', 'enable-zero-rtt': True,
-                  'quic': {'congestion': 'bbr', 'max-idle-timeout': 30,
+        shared = {'type': 'hy2',
+                  'quic': {'enable-zero-rtt': True, 'congestion': 'bbr', 'max-idle-timeout': 30,
                            'keep-alive-period': 8, 'max-incoming-streams': 32,
                            'max-stream-receive-window': 1048576, 'disable-gso': True}}
         ca = f'/proc/{os.getpid()}/fd/{cert}'
@@ -369,22 +369,25 @@ def native_hy2():
                                        'key-file': f'/proc/{os.getpid()}/fd/{key}'}]})
         inbound.update({'users': [{'auth': secrets.token_hex(16)}, {'auth': auth}],
                         'udp-idle-timeout': 30})
-        outbound = dict(shared, name='relay-out', server=LOCAL, port=relay, ca=ca,
-                        sni='localhost', password=auth)
+        outbound = dict(shared, name='relay-out', server=LOCAL, port=relay, password=auth,
+                        tls={'ca-file': ca, 'server-name': 'localhost'})
         entry, config = pair(inbound, outbound)
         validate(config, True)
         extended = {'security': {'type': 'obfs', 'config': {'type': 'salamander', 'password': secrets.token_hex(8)}}}
         masq = {'type': 'proxy', 'url': 'http://127.0.0.1:1444', 'enable-rewrite-host': True}
-        listener_obfs = inbound | extended | {'hop-ports': '20000-20001'}
-        listener_masq = inbound | {'hop-ports': '20000-20001', 'security': {'type': 'masque', 'config': masq}}
-        node = outbound | extended | {'ports': '20000-20001', 'hop-interval': 5,
-                                     'pin-sha256': secrets.token_hex(32), 'enable-zero-rtt': False}
+        hop = {'quic': shared['quic'] | {'hop-ports': '20000-20001'}}
+        listener_obfs = inbound | extended | hop
+        listener_masq = inbound | hop | {'security': {'type': 'masque', 'config': masq}}
+        node = outbound | extended | {
+            'quic': hop['quic'] | {'hop-interval': 5, 'enable-zero-rtt': False},
+            'tls': outbound['tls'] | {'pin-sha256': secrets.token_hex(32)}}
         validate(dict(config, inbounds=[config['inbounds'][0], listener_obfs], outbounds=[node]), True)
         validate(dict(config, inbounds=[config['inbounds'][0], listener_masq], outbounds=[node]), True)
         validate(dict(config, inbounds=[config['inbounds'][0], listener_obfs | {'masquerade': masq}], outbounds=[node]), False)
         validate(dict(config, inbounds=[config['inbounds'][0], listener_masq | {'obfs': extended['security']['config']}], outbounds=[node]), False)
         validate(dict(config, inbounds=[config['inbounds'][0], listener_obfs], outbounds=[node | {'security': {'type': 'masque'}}]), False)
-        for invalid in [{'disable-cert-verify': True}, {'hop-interval': 10}, {'pin-sha256': 'invalid'},
+        for invalid in [{'tls': outbound['tls'] | {'disable-cert-verify': True}}, {'quic': {'hop-interval': 10}},
+                        {'tls': {'pin-sha256': 'invalid'}}, {'sni': 'localhost'},
                         {'version': 1}, {'version': 2}, {'quic': {'congestion': 'reno', 'bbr-profile': 'aggressive'}},
                         {'quic': {'congestion': 'brutal'}}, {'quic': {'brutal': {'up': '10 Mbps'}}},
                         {'quic': {'congestion': 'brutal', 'brutal-up': '10 Mbps'}},
@@ -392,7 +395,7 @@ def native_hy2():
             validate(dict(config, outbounds=[outbound | invalid]), False)
         verify_account(entry, config)
         for profile in ('standard', 'aggressive', 'brutal', 'force-brutal'):
-            inbound['enable-zero-rtt'] = outbound['enable-zero-rtt'] = profile == 'standard'
+            shared['quic']['enable-zero-rtt'] = profile == 'standard'
             if profile in ('brutal', 'force-brutal'):
                 shared['quic'].pop('bbr-profile', None)
                 shared['quic'].update({'congestion': profile,

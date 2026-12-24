@@ -24,7 +24,7 @@ impl Dialers {
                     node.name
                 );
             }
-            if has_dialer && node.kind == "hy2" && node.option("ports").is_some() {
+            if has_dialer && node.hop_ports().is_some() {
                 anyhow::bail!("HY2 port hopping needs a direct UDP socket");
             }
             if member != DIRECT && node.uses_external_sip003_transport() {
@@ -206,9 +206,7 @@ impl Dialers {
                 .allowed_dialer_group
                 .as_ref()
                 .is_some_and(Vec::is_empty)
-            || (node.kind == "hy2"
-                && node.option("ports").is_some()
-                && !self.has_any_direct_handler())
+            || (node.hop_ports().is_some() && !self.has_any_direct_handler())
     }
 
     fn is_compatible_hop(&self, node: &Node, candidate: &str) -> bool {
@@ -220,7 +218,7 @@ impl Dialers {
         if node.runs_over_udp() && is_proxy && !self.nodes[candidate].udp_enabled() {
             return false;
         }
-        if has_dialer && node.kind == "hy2" && node.option("ports").is_some() {
+        if has_dialer && node.hop_ports().is_some() {
             return false;
         }
         if candidate != DIRECT && node.uses_external_sip003_transport() {

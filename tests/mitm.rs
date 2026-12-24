@@ -310,7 +310,7 @@ mitm:
   enable: true
   hosts: ['mitm.test', '*.mitm.test']
   excluded-hosts: ['passthrough.test']
-  skip-cert-verify: true
+  disable-cert-verify: true
   rewrite-rules:
     - '^https?://mitm\.test/ads/.* - reject-dict'
     - '^https?://mitm\.test/old/(.*) https://mitm.test/new/$1 302'
@@ -739,7 +739,7 @@ inbounds:
 mitm:
   enable: true
   hosts: [{hosts}]
-  skip-cert-verify: true
+  disable-cert-verify: true
   rewrite-rules:
     - 'http-request ^https?://mitm\.test/echo header-add X-Debug ViaOpenTcp'
 capture:
@@ -955,7 +955,7 @@ inbounds:
 mitm:
   enable: true
   hosts: ['mitm.test']
-  skip-cert-verify: true
+  disable-cert-verify: true
 capture:
   enable: true
   max-entries: 100

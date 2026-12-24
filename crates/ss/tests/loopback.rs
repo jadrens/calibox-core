@@ -564,7 +564,7 @@ async fn v2ray_plugin_ws_and_wss() -> Result<()> {
                     "tls": true,
                     "host": "ws.example.test",
                     "path": "/ss-ws",
-                    "skip-cert-verify": true,
+                    "disable-cert-verify": true,
                 })
             } else {
                 json!({

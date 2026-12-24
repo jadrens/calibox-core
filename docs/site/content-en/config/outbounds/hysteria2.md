@@ -17,20 +17,17 @@ outbounds:
     password: '<auth password>'                 # Required without user
     # user: alice                               # Instead of password, refers to the top-level users
     # enable-udp: true                          # Default: true
-    # enable-zero-rtt: false                    # Send data in the first packet. Default: false
-    # ports: '443,20000-20010'                  # Ports for port hopping. Default: only port
-    # hop-interval: 30                          # Seconds, at least 5, only with ports. Default: 30
-    # sni: hy2.example.org                      # SNI and name to verify. Default: server
-    # alpn: [h3]                                # Default: [h3]
-    # disable-cert-verify: false                # Accept any certificate. Default: false
-    # ca: ./certs/ca.pem                        # Replaces the built-in roots
-    # pin-sha256: '<SHA-256 in hex>'            # Also check this fingerprint. Default: none
-    # client-cert-file: ./certs/client.pem      # mTLS certificate, or client-cert: PEM text
-    # client-key-file: ./certs/client.key       # Its private key, or client-key: PEM text
-    # ech-config: '<Base64 ECHConfigList>'      # Encrypts the ClientHello. Default: none
     <!-- quote: yaml-hy2-quic -->
     #   disable-chrome-parrot: false            # Do not imitate Chrome. Default: false
+    #   enable-zero-rtt: false                  # Send data in the first packet. Default: false
+    #   # hop-ports: '443,20000-20010'          # Ports for port hopping. Default: only port
+    #   # hop-interval: 30                      # Seconds, at least 5, only with hop-ports. Default: 30
     <!-- quote: yaml-dial -->
+
+    # tls:
+    #   <!-- quote: yaml-tls-client -->
+    #   # pin-sha256: '<SHA-256 in hex>'            # Also check this fingerprint. Default: none
+    #   # alpn: [h3]                                # Default: [h3]
 
     # security:                                 # Default: type none
     #   type: none                              # none | obfs
@@ -91,17 +88,37 @@ The authentication password. Required unless `user` is set.
 
 A reference to an entry in the top-level [`users`](/docs/config/users/), whose `password` is used. Optional. Cannot be used with `password`.
 
-**`sni`**: `string`
+**`tls`**: [`object`](#tls)
 
-The TLS SNI. If not specified, the default is `server`.
+The TLS settings. Optional.
 
-**`alpn`**: `list of strings`
+**`security`**: [`object`](#security)
 
-The TLS ALPN list. Default value is `[h3]`.
+The obfuscation settings, which must match the server. Optional. If not specified, packets are not obfuscated.
 
-**`ca`**: `string`
+**`enable-udp`**: `boolean`
 
-The path of a custom root CA in PEM format. It replaces the built-in roots. Optional. Cannot be used with `disable-cert-verify: true`.
+Whether to enable UDP. Default value is `true`.
+
+**`quic`**: [`object`](#quic)
+
+The QUIC congestion control and window settings. Optional.
+
+## `tls`
+
+```yaml
+tls:
+  server-name: hy2.example.org
+  ca-file: ./certs/ca.pem
+```
+
+**`server-name`**: `string`
+
+The SNI, also used to verify the certificate. If not specified, the default is `server`.
+
+**`ca-file` / `ca`**: `string` / `list of strings`
+
+A custom CA, as a file path or as inline PEM lines. It replaces the built-in roots. Optional. Only one of the two fields can be set, and not with `disable-cert-verify: true`.
 
 **`disable-cert-verify`**: `boolean`
 
@@ -111,39 +128,17 @@ Whether to skip verification of the server certificate. Default value is `false`
 
 The SHA-256 fingerprint of the server leaf certificate, in hex. It is checked in addition to the normal verification. Optional.
 
+**`alpn`**: `list of strings`
+
+The TLS ALPN list. Default value is `[h3]`.
+
 **`client-cert-file` / `client-key-file`**: `string`
 
-The client certificate and key for mTLS. Optional. They must be set together. `client-cert` and `client-key` take inline PEM instead.
+The client certificate and key for mTLS. Optional. They must be set together. `client-cert` and `client-key` take inline PEM lines instead.
 
 **`ech-config`**: `string`
 
 The ECHConfigList in Base64. Optional. Setting it disables Chrome Parrot.
-
-**`security`**: [`object`](#security)
-
-The obfuscation settings, which must match the server. Optional. If not specified, packets are not obfuscated.
-
-**`ports`**: `string`
-
-The target ports for port hopping, such as `'443,20000-20010'`. Optional. Cannot be used with `dialer-proxy`.
-
-**`hop-interval`**: `integer`
-
-The interval between hops, in seconds. Default value is `30`. Must be `>= 5`. This option is only valid when `ports` is set.
-
-**`enable-udp`**: `boolean`
-
-Whether to enable UDP. Default value is `true`.
-
-**`enable-zero-rtt`**: `boolean`
-
-Whether to enable 0-RTT. Default value is `false`. Enabling it disables Chrome Parrot.
-
-With a session ticket, the client sends the authentication request and the first data together with the `ClientHello`. If the server rejects the early data, up to `64 KiB` is sent again once after the full handshake.
-
-**`quic`**: [`object`](#quic)
-
-The QUIC congestion control and window settings. Optional.
 
 ## `security`
 
@@ -159,3 +154,17 @@ The QUIC congestion control and window settings. Optional.
 **`disable-chrome-parrot`**: `boolean`
 
 Whether to stop imitating the QUIC fingerprint of Chrome. Default value is `false`.
+
+**`enable-zero-rtt`**: `boolean`
+
+Whether to enable 0-RTT. Default value is `false`. Enabling it disables Chrome Parrot.
+
+With a session ticket, the client sends the authentication request and the first data together with the `ClientHello`. If the server rejects the early data, up to `64 KiB` is sent again once after the full handshake.
+
+**`hop-ports`**: `string`
+
+The target ports for port hopping, such as `'443,20000-20010'`. Optional. Cannot be used with `dialer-proxy`.
+
+**`hop-interval`**: `integer`
+
+The interval between hops, in seconds. Default value is `30`. Must be `>= 5`. This option is only valid when `hop-ports` is set.
