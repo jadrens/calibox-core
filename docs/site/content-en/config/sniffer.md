@@ -106,6 +106,12 @@ A TCP connection only carries data after the handshake. calibox therefore accept
 
 The port does not matter. The core compares the first bytes that the client sends with a fixed pattern. These names can be used in [`PROTOCOL`](/docs/config/route/#protocol-detection) rules.
 
+![TCP: how the protocol is recognized](/diagrams/en/sniffer-detect-tcp.svg)
+
+![UDP: how the protocol is recognized](/diagrams/en/sniffer-detect-udp.svg)
+
+The domain of `tls`, `http` and `quic` is only read on the ports in [`sniffer.sniff`](#sniffer-sniff).
+
 | Protocol | Over | The first data must be | First bytes |
 | --- | --- | --- | --- |
 | `tls` | TCP | A handshake record with a `ClientHello` | `16 03 ?? ?? ?? 01` |
