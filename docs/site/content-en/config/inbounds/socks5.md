@@ -10,10 +10,10 @@ tag: inbounds
 
 ```yaml
 inbounds:
-  - name: local-socks
-    type: socks5
-    listen: '127.0.0.1:17891'
-    # interface-name: eth0  # bind to one interface
+  - name: local-socks                   # Unique name. Required
+    type: socks5                        # Required
+    listen: '127.0.0.1:17891'           # IP:port or a list. Required
+    # interface-name: eth0              # Bind to one interface. Default: not bound
     <!-- quote: yaml-users -->
 ```
 
@@ -37,7 +37,7 @@ The interface to bind to with `SO_BINDTODEVICE`. The name must be `1–15` bytes
 
 **`users`**: [`list of objects`](#users)
 
-The users for RFC 1929 authentication. Optional. `username` and `password` must be `1–255` bytes long.
+The users for RFC 1929 authentication. Optional. If set, the list must not be empty. Usernames must be unique. `username` and `password` must be `1–255` bytes long.
 
 ## `users`
 
@@ -53,12 +53,12 @@ inbounds:
 
 **`username`**: `string`
 
-The username, written inline. Cannot be used with `user`.
+The username. Cannot be used with `user`.
 
 **`password`**: `string`
 
-The password, written inline. Cannot be used with `user`.
+The password. Must not be empty. Cannot be used with `user`.
 
 **`user`**: `string` | `{ name: string }` | `{ id: string | integer }`
 
-A reference to an entry in the top-level `users`.
+A reference to an entry in the top-level [`users`](/docs/config/users/). Its `username` and `short-password` are used. Without them, `name` and `password` are used.

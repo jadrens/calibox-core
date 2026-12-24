@@ -29,7 +29,26 @@ tag: API
   "persisted-overrides-count": 0,
   "warnings-count": 0,
   "stats": { "persist": false, "users": true, "connections": true, "apps": true },
-  "tun": { "enable": false },
+  "tun": {
+    "enable": true,
+    "device": "calibox0",
+    "stack": "smoltcp",
+    "mtu": 1500,
+    "addresses": ["172.19.0.1/30"],
+    "auto-route": true,
+    "auto-redirect": false,
+    "strict-route": false,
+    "auto-route-lan": false,
+    "route-exclude-address": [],
+    "exclude-interface": [],
+    "exclude-uid": [],
+    "exclude-uid-range": [],
+    "routing-mark": 2026,
+    "endpoint-independent-nat": false,
+    "forward-icmp": "blackhole",
+    "max-tcp-sessions": 8192,
+    "max-udp-sessions": 2048
+  },
   "dns": {
     "enable": true,
     "mode": "fake-ip",
@@ -42,26 +61,91 @@ tag: API
     "update-ns": [],
     "cache": { "algorithm": "reject", "capacity": 65536, "retention": 86400, "sliding": true, "ttl": 60 },
     "fake-ip": { "ipv4-range": ["198.18.0.0/15"], "ipv6-range": ["2001:2::/64"], "mode": "random" },
-    "hosts": { "enable": true, "use-config": true, "use-system": false }
+    "hosts": { "enable": false, "use-config": true, "use-system": false }
   },
-  "on-unprivileged": { "default": "error", "tun": "error", "tproxy": "error" },
-  "perf": { "profile": "client", "ip-matcher": "binary-search", "worker-threads": 0 }
+  "on-unprivileged": {
+    "default": "error",
+    "privileged-port": { "mode": "error" },
+    "adtp-ftcp-mimic": { "action": "error" },
+    "adtp-ftcp-tun": { "action": "error" },
+    "tun": "error",
+    "tproxy": "error",
+    "socket-bind": "error",
+    "icmp": "error",
+    "tcp-cc": "error"
+  },
+  "perf": {
+    "profile": "client",
+    "ip-matcher": "binary-search",
+    "domain-matcher": "compact",
+    "dir24-8-min-ranges": 64,
+    "huge-pages": false,
+    "geoip-load-mode": "standard",
+    "geosite-load-mode": "standard",
+    "route-cache-min": 512,
+    "route-cache-max": 512,
+    "route-cache-ttl-secs": 300,
+    "dynamic-scaling": false,
+    "dynamic-tick-secs": 30,
+    "dynamic-shrink-idle-secs": 120,
+    "dns-answer-cache-min": 1024,
+    "dns-answer-cache-max": 1024,
+    "dns-message-cache-min": 2048,
+    "dns-message-cache-max": 2048,
+    "dns-max-concurrent": 1024,
+    "worker-threads": 0,
+    "max-blocking-threads": 32,
+    "thread-stack-bytes": 4194304,
+    "tokio-event-interval": 61,
+    "tokio-global-queue-interval": 31,
+    "allocator-arenas": 4,
+    "allocator-trim": true,
+    "relay-buffer-bytes": 65536,
+    "tcp-splice": true,
+    "splice-pipe-bytes": 262144,
+    "tcp-nodelay": true,
+    "tcp-listen-backlog": 1024,
+    "tcp-keepalive-secs": 0,
+    "tcp-recv-buffer-bytes": 0,
+    "tcp-send-buffer-bytes": 0,
+    "udp-recv-buffer-bytes": 524288,
+    "udp-send-buffer-bytes": 524288,
+    "udp-session-idle-secs": 60,
+    "udp-channel-capacity": 64,
+    "fullcone-max-bindings": 2048,
+    "tun-tcp-buffer-bytes": 65536,
+    "tun-icmp-concurrency": 256,
+    "icmp-mux-pool-size": 8,
+    "icmp-mux-idle-secs": 30,
+    "probe-concurrency": 16,
+    "stats-batch-kb": 64,
+    "stats-batch-ops": 32,
+    "stats-max-buckets": 1024,
+    "sqlite-cache-kb": 256,
+    "checksum": "simd",
+    "gf256-fec": "simd",
+    "salamander-xor": "simd",
+    "adtp-conn-window-bytes": 4194304,
+    "adtp-stream-window-bytes": 1048576,
+    "adtp-fec-max-window": 32,
+    "adtp-replay-window": 2048,
+    "adtp-slab-pool-bytes": 2097152
+  }
 }
 ```
 
-示例有删减：`on-unprivileged` 和 `perf` 还有其他字段．
-
 | 字段 | 说明 |
 | --- | --- |
+| `mode`、`log-level`、`find-process`、`sniffing`、`unified-delay`、`stats` | 见 [`PATCH /configs`](#patch-configs) |
 | `mode-list` | `mode` 的可用值 |
-| `port`、`socks-port`、`mixed-port`、`tproxy-port` | `http`、`socks5`、`mixed`、`tproxy` 入站的端口．没有这类入站时不返回．同类有多个时，取最后一个没有 `users` 的入站 |
+| `port`、`socks-port`、`mixed-port`、`tproxy-port` | `http`、`socks5`、`mixed`、`tproxy` 入站的端口．没有这类入站时不返回．同类有多个时，取最后一个没有 `users` 的入站．都有 `users` 时取最后一个 |
 | `allow-lan` | 本地代理入站是否接受其他设备．没有 `http`、`https`、`socks5`、`mixed` 入站时不返回 |
 | `persist-runtime-config` | 是否把修改保存到 `config.db` |
 | `persisted-overrides-count` | 已保存的修改数，见 [`GET /configs/overrides`](#get-configs-overrides) |
 | `warnings-count` | [`GET /warnings`](/docs/other/webapi/system/#get-warnings) 的条目数 |
-| `tun` | [TUN 选项](/docs/config/tun/)和 `enable`．从未配置 TUN 时只有 `enable` |
-| `dns` | 主要的 [DNS 选项](/docs/config/dns/)．上游 URL 只保留协议、主机和端口 |
-| `on-unprivileged`、`perf` | 套用默认值后实际生效的值 |
+| `tun` | [TUN 选项](/docs/config/tun/)和 `enable`．选项名不带 `enable-` 前缀．从未配置 TUN 时只有 `enable` |
+| `dns` | 主要的 [DNS 选项](/docs/config/dns/)．上游 URL 只保留协议、主机和端口．不列出 `lab://` 和 `ts://` 上游 |
+| `on-unprivileged`、`perf` | 套用默认值后实际生效的值．`perf` 不含 [`perf.route`](/docs/config/perf/#perf-route) 和 [`perf.sniff`](/docs/config/perf/#perf-sniff)．缓冲区等大小以字节为单位 |
 
 ## `PATCH /configs`
 
@@ -88,7 +172,7 @@ curl -X PATCH -H "Authorization: Bearer $CALIBOX_SECRET" \
 
 | `tun` 中的键 | 类型 | 可用值 |
 | --- | --- | --- |
-| `enable` | boolean | 开关 TUN |
+| `enable` | boolean | 开关 TUN，见[没有配置 TUN 时](#mei-you-pei-zhi-tun-shi) |
 | `stack` | string | `smoltcp`、`system`、`mixed` |
 | `mtu` | integer | `576` 到 `65535` |
 | `auto-route`、`auto-redirect`、`strict-route`、`endpoint-independent-nat` | boolean | |
@@ -104,7 +188,7 @@ curl -X PATCH -H "Authorization: Bearer $CALIBOX_SECRET" \
 | `fake-ip.ipv4-range`、`fake-ip.ipv6-range` | list of strings | CIDR 形式的地址池 |
 | `fake-ip.mode` | string | `random`、`sequential` |
 
-点号表示嵌套的对象：`{"dns":{"cache":{"algorithm":"lru"}}}`．空对象会报错．YAML 中以 `enable-` 开头的布尔键，也可以按那种写法发送．
+点号表示嵌套的对象：`{"dns":{"cache":{"algorithm":"lru"}}}`．空对象会报错．YAML 中以 `enable-` 开头的布尔键，也可以按那种写法发送．TUN 关闭时也可以发送 `tun` 的其他键，开启后生效．
 
 | 状态码 | 含义 |
 | --- | --- |
@@ -126,6 +210,17 @@ curl -X PATCH -H "Authorization: Bearer $CALIBOX_SECRET" \
 `allow-lan` 把 `http`、`https`、`socks5`、`mixed` 入站在回环地址和所有网卡之间切换，端口不变．开启时，已绑定具体局域网地址的入站不变．`tproxy` 和 VLESS 等服务端入站不受影响．没有合适的入站时返回 `400`．
 
 > 警告：开启后，能访问这个端口的设备都可以使用代理．公网机器应先给入站设置 `users`，或用防火墙限制来源．
+
+### 没有配置 TUN 时
+
+YAML 文件中没有 `proxy.tun` 时，`tun.enable: true` 使用以下值：
+
+| 选项 | 值 |
+| --- | --- |
+| 入站 | 第一个 `mixed` 入站，没有时依次为 `socks5`、`http`、`tproxy`．都没有时返回 `400` |
+| `stack` | `mixed` |
+| `auto-route`、`endpoint-independent-nat` | `true` |
+| `addresses` | `172.19.0.1/30`，DNS 启用 IPv6 时还有 `fdfe:dcba:9876::1/126` |
 
 ## `PUT /configs`
 
@@ -152,7 +247,8 @@ curl -X PUT -H "Authorization: Bearer $CALIBOX_SECRET" http://127.0.0.1:19090/co
 
 - [重建监听](/docs/other/webapi/requests/#chong-jian-jian-ting-de-cao-zuo)，断开所有连接．
 - 流量累计从零开始，除非开启了 [`stats.persist`](/docs/config/stats/)．
-- `payload` 不写入磁盘，下次重载仍读取启动文件．它还会丢弃运行时对 `allow-lan`、`tun` 和 `dns` 的修改．其他已保存的修改仍会叠加在它上面．
+- `payload` 不写入磁盘，下次重载仍读取启动文件．
+- 使用 `payload` 时，运行时对 `allow-lan`、`tun` 和 `dns` 的修改不生效．其中已保存的仍留在 `config.db` 中，重启后再次生效．其他已保存的修改会叠加在 `payload` 上．
 
 ## `GET /configs/overrides`
 
@@ -188,6 +284,7 @@ curl -X PUT -H "Authorization: Bearer $CALIBOX_SECRET" http://127.0.0.1:19090/co
 | --- | --- |
 | `persist_enabled` | 当前是否保存修改 |
 | `yaml_default` | YAML 文件中的 `config.persist.runtime-config` |
+| `count` | `items` 的条目数 |
 | `items[].key` | 修改过的选项．嵌套的选项用点号连接，如 `dns.cache.algorithm` |
 | `items[].category` | `general`、`stats`、`tun` 或 `dns` |
 | `items[].value` | 保存的值．DNS 上游 URL 只保留协议、主机和端口 |

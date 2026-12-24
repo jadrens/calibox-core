@@ -10,51 +10,53 @@ tag: inbounds
 
 ```yaml
 inbounds:
-  - name: local-hy2
-    type: hy2
-    listen: '0.0.0.0:443'
-    # interface-name: eth0      # 绑定网卡
-    users:
-      - auth: user_1
-      # - user: alice           # 或引用顶层 users
-    enable-udp: true
-    udp-idle-timeout: 60
-    enable-zero-rtt: false
-    # hop-ports: '20000-20010'  # 端口跳跃
-    tls:
+  - name: local-hy2                             # 名称，不能重复．必填
+    type: hy2                                   # 必填
+    listen: '0.0.0.0:443'                       # IP:port 或列表，UDP．必填
+    # interface-name: eth0                      # 绑定网卡．默认：不绑定
+    users:                                      # 至少一个
+      - auth: '<auth password>'                 # 客户端的口令
+      # - user: alice                           # 或引用顶层 users
+    # enable-udp: true                          # 转发 UDP．默认：true
+    # udp-idle-timeout: 60                      # 秒，2-600．默认：60
+    # enable-zero-rtt: false                    # 接受首包中的数据．默认：false
+    # hop-ports: '20000-20010'                  # 端口跳跃的附加端口．默认：无
+    <!-- quote: yaml-hy2-quic -->
+    #   disable-chrome-parrot: true             # 仅用于客户端，因此只能为 true．默认：true
+
+    tls:                                          # 必填
       <!-- quote: yaml-tls-server -->
+      # alpn: [h3]                                # 默认：[h3]
 
-    security:
-      type: none
+    # security:                                 # 默认：type 为 none
+    #   type: none                              # none | obfs | masque
 
-    # --- 或混淆 ---
-    # security:
+    # security:                                 # 混淆．security 只能选择一种
     #   type: obfs
     #   config:
-    #     type: salamander
-    #     password: '<obfs password>'
-    #     max-packet-size: 1350
+    #     type: salamander                      # 唯一可用的值．必填
+    #     password: '<obfs password>'           # 4-4096 字节，与客户端相同．必填
+    #     # max-packet-size: 1400               # 1208-65507．默认：不限制
 
-    # --- 或伪装成网站 ---
-    # security:
+    # security:                                 # 对其他访问者表现为网站
     #   type: masque
     #   config:
-    #     type: string
-    #     content: Hello
-    #     status-code: 200
-    #     headers: { content-type: text/plain }
-    #   # config: { type: '404' }
-    #   # config: { type: file, dir: ./www }
-    #   # config: { type: proxy, url: 'http://127.0.0.1:8080', enable-rewrite-host: false, enable-x-forwarded: false, disable-cert-verify: false }
-
-    <!-- quote: yaml-hy2-quic -->
+    #     type: string                          # '404' | string | file | proxy．默认：'404'
+    #     content: Hello                        # 用于 string．默认：空
+    #     status-code: 200                      # 用于 string，200-599，233 除外．默认：200
+    #     # headers: { X-Custom: value }        # 用于 string．默认：无
+    #     # dir: ./www                          # 用于 file，必填
+    #     # url: 'http://127.0.0.1:8080'        # 用于 proxy：http、https 或 unix，必填
+    #     # enable-rewrite-host: false          # 用于 proxy，发送 url 的 Host．默认：false
+    #     # enable-x-forwarded: false           # 用于 proxy，添加 X-Forwarded-*．默认：false
+    #     # disable-cert-verify: false          # 用于 proxy．默认：false
 ```
 
 Hysteria 2 入站，基于 QUIC / HTTP3，监听 UDP 端口．协议细节见 [Hysteria 2](/docs/protocols/hysteria2/)．
 
 **`name`**: `string`
 
-入站名称．必填，不能重复．供 `IN-NAME`、`proxy.tun.inbound` 和 `proxy.system-proxy.inbound` 引用．
+入站名称．必填，不能重复．供 `IN-NAME` 和 `proxy.tun.inbound` 引用．
 
 **`type`**: `string`
 
@@ -70,7 +72,7 @@ Hysteria 2 入站，基于 QUIC / HTTP3，监听 UDP 端口．协议细节见 [H
 
 **`users`**: `对象列表`
 
-认证用户列表．必填，不能为空．每一项填写内联的 `auth: string`，或者用 `user` 引用顶层 `users`．
+认证用户列表．必填，不能为空．每一项填写 `auth: string`，或者用 `user` 引用顶层 [`users`](/docs/config/users/)，使用其 `password`．
 
 **`enable-udp`**: `boolean`
 
@@ -150,12 +152,12 @@ security:
     url: 'http://127.0.0.1:8080'
 ```
 
-`config.type` 决定访问者看到的内容：
+`config.type` 决定访问者看到的内容．省略 `config` 时为 `'404'`：
 
 | `config.type` | 访问者看到 | 其他字段 |
 | --- | --- | --- |
 | `'404'` | 404 页面 | |
-| `string` | 固定文本 | `content`、`status-code`（默认为 `200`）、`headers` |
+| `string` | 固定文本 | `content`、`status-code`（`200–599`，不能为 `233`，默认为 `200`）、`headers`（不能包含 `connection`、`transfer-encoding` 和 `content-length`） |
 | `file` | 静态网站 | `dir` |
 | `proxy` | 另一个网站 | `url`（支持 `http://`、`https://` 和 `unix:`）、`enable-rewrite-host`、`enable-x-forwarded`、`disable-cert-verify` |
 

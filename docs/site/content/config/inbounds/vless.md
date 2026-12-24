@@ -10,77 +10,83 @@ tag: inbounds
 
 ```yaml
 inbounds:
-  - name: local-vless
-    type: vless
-    listen: '0.0.0.0:443'
-    # interface-name: eth0                 # 绑定网卡
-    users:
-      - uuid: '<UUID>'
-        # transconf-override:              # 仅用于 REALITY
-        #   flow: xtls-rprx-vision
-        #   vision-seed: { packets: 2 }
-      # - user: alice                      # 或引用顶层 users
-    decryption: none                       # 或 mlkem768x25519plus...
-    enable-udp: true
-    enable-tfo: false
+  - name: local-vless                           # 名称，不能重复．必填
+    type: vless                                 # 必填
+    listen: '0.0.0.0:443'                       # IP:port 或列表．必填
+    # interface-name: eth0                      # 绑定网卡．默认：不绑定
+    users:                                      # 至少一个
+      - uuid: '<UUID>'                          # 不能重复
+        # transconf-override:                   # 仅对该用户生效，仅用于 REALITY．默认：无
+        #   flow: xtls-rprx-vision              # 默认：同 config
+        #   vision-seed: { packets: 2 }         # 默认：同 config
+      # - user: alice                           # 或引用顶层 users
+    # decryption: none                          # none | mlkem768x25519plus 字符串．默认：none
+    # enable-udp: true                          # 默认：true
+    # enable-tfo: false                         # TCP Fast Open．默认：false
 
-    # --- 以下传输方式任选其一 ---
-    transport:
-      type: dirtls-reality-vision          # 或 reality-vision，此时删除 splice-secret
+    transport:                                  # 只能选择一种．默认：type 为 tcp
+      type: dirtls-reality-vision               # 或 reality-vision，不填写 splice-secret
       config:
-        server-names: [cover.example.org]  # 或 server-name
-        target: 'cover.example.org:443'
-        private-key: '<X25519 private key>'
-        splice-secret: '<shared splice secret>'
-        short-ids: ['<short id>']          # 或 short-id
-        flow: xtls-rprx-vision
-        # mldsa65-seed: '<ML-DSA-65 seed>'
-        # max-time-diff: 60000
-        # ver-limit: { enable: true, min: '1.8.0', max: '26.3.27' }
-        xver: 0                            # 0 | 1 | 2
-        # fallbacks:
-        #   - name: cover.example.org
-        #     alpn: h2
-        #     path: /
-        #     dest: '127.0.0.1:8443'
-        #     xver: 0
-        #     rxcap: { after: 64 KiB, rate: 1 MiB/s, burst-rate: 2 MiB/s }
-        #     txcap: { after: 64 KiB, rate: 16 Mbps, burst-rate: 32 Mbps }
-        <!-- quote: yaml-vision-tcp -->
+        server-names: [cover.example.org]       # target 的 SNI，只有一个时可用 server-name．必填
+        target: 'cover.example.org:443'         # 其他访问者看到的网站．必填
+        private-key: '<X25519 private key>'     # 必填
+        splice-secret: '<splice secret>'        # 与客户端相同．必填
+        short-ids: ['<short id>']               # 只有一个时可用 short-id．默认：一个空标识
+        # flow: xtls-rprx-vision                # 唯一可用的值
+        # mldsa65-seed: '<ML-DSA-65 seed>'      # 后量子签名．默认：无
+        # max-time-diff: 60000                  # 允许的时钟偏差毫秒数，0 表示不限制．默认：60000
+        # ver-limit:                            # 允许的客户端版本．默认：全部
+        #   enable: true                        # 默认：true
+        #   min: '1.8.0'                        # 默认：不限制
+        #   max: '26.3.27'                      # 默认：不限制
+        # xver: 0                               # 发往 target 的 PROXY protocol：0 | 1 | 2．默认：0
+        # fallbacks:                            # 匹配的连接使用其他目标．默认：[]
+        #   - dest: '127.0.0.1:8443'            # 写法同 target．必填
+        #     name: cover.example.org           # SNI．默认：不限
+        #     alpn: h2                          # 默认：不限
+        #     path: /                           # HTTP 路径的开头．默认：不限
+        #     xver: 0                           # 0 | 1 | 2．默认：0
+        #     rxcap:                            # 来自访问者方向的限速．默认：无
+        #       after: 64 KiB                   # 此前不限速．默认：0
+        #       rate: 1 MiB/s                   # 默认：不限速
+        #       burst-rate: 2 MiB/s             # 默认：同 rate
+        #     txcap: { rate: 16 Mbps }          # 发往访问者方向的限速．默认：无
+        <!-- quote: yaml-vision-seed -->
+        # tcp-congestion:                       # 默认：dirtls-reality-vision 为以下值，否则为系统设置
+        #   algorithm: bbr                      # bbr | brutal | system．默认：bbr
+        <!-- quote: yaml-tcp-congestion -->
 
-
-    # --- 或 TLS ---
-    # transport:
+    # transport:                                      # 使用自己证书的 TLS
     #   type: tls
     #   config:
     #     <!-- quote: yaml-tls-server -->
+    #     # alpn: [h2, http/1.1]                      # 默认：无
 
-    # --- 或 WebSocket ---
-    # transport:
-    #   type: wss                          # 或 ws，此时删除 tls
+    # transport:                                        # WebSocket
+    #   type: wss                                       # 或 ws，不填写 tls
     #   config:
     #     <!-- quote: yaml-ws -->
-    #     tls:
+    #     tls:                                          # wss 必填
     #       <!-- quote: yaml-tls-server -->
+    #       # alpn: [http/1.1]                          # 默认：无
 
-    # --- 或 XHTTP ---
-    # transport:
+    # transport:                                        # XHTTP
     #   type: xhttp
     #   config:
     #     <!-- quote: yaml-xhttp-common -->
     #     <!-- quote: yaml-xhttp-server -->
-    #     tls:                             # 省略则使用明文 HTTP
+    #     tls:                                          # 默认：无，使用明文 HTTP
     #       <!-- quote: yaml-tls-server -->
+    #       alpn: [h2, http/1.1]                        # 默认：[h2, http/1.1]
 
-    # --- 或 ADTP ---
-    # transport:
-    #   type: adtp-udp                     # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun
+    # transport:                                # ADTP，用于丢包的线路
+    #   type: adtp-udp                          # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun
     #   config:
+    #     cipher: none                          # none | auto | auto-fast | 其他套件．默认：none
     #     <!-- quote: yaml-adtp-common -->
     #     <!-- quote: yaml-adtp-server -->
 
-    # --- 或原始 TCP ---
-    # transport:
+    # transport:                                # 裸 TCP．默认值
     #   type: tcp
 ```
 
@@ -88,7 +94,7 @@ VLESS 入站，支持 DirTLS、标准 REALITY、TLS、WS、WSS、XHTTP、裸 TCP
 
 **`name`**: `string`
 
-入站名称．必填，不能重复．供 `IN-NAME`、`proxy.tun.inbound` 和 `proxy.system-proxy.inbound` 引用．
+入站名称．必填，不能重复．供 `IN-NAME` 和 `proxy.tun.inbound` 引用．
 
 **`type`**: `string`
 
@@ -100,11 +106,11 @@ VLESS 入站，支持 DirTLS、标准 REALITY、TLS、WS、WSS、XHTTP、裸 TCP
 
 **`interface-name`**: `string`
 
-监听套接字绑定的网卡名，长度为 `1–15` 字节．可选．通过 `SO_BINDTODEVICE` 绑定，需要 `CAP_NET_RAW`．绑定不同网卡的入站可以使用相同端口．
+监听套接字绑定的网卡名，长度为 `1–15` 字节．可选．通过 `SO_BINDTODEVICE` 绑定，需要 `CAP_NET_RAW`．绑定不同网卡的入站可以使用相同端口．使用 `adtp-ftcp-*` 时改用 `ebpf-iface` 或 `tun-name`．
 
 **`users`**: `对象列表`
 
-用户列表．必填，不能为空．每一项填写 `uuid`，或者用 `user` 引用顶层用户．
+用户列表．必填，不能为空．每一项填写 `uuid`，或者用 `user` 引用顶层 [`users`](/docs/config/users/)，使用其 `uuid`．
 
 `transconf-override` 可选，用于按用户覆盖 `flow` 与 `vision-seed`，仅对 REALITY 类传输有效．
 
@@ -112,7 +118,11 @@ VLESS 入站，支持 DirTLS、标准 REALITY、TLS、WS、WSS、XHTTP、裸 TCP
 
 VLESS 内层加密方式．默认为 `none`．
 
-使用后量子内层加密时，格式为 `mlkem768x25519plus.<native|xorpub|random>....`．启用后不再使用 DirTLS 拼接与 `splice(2)`．
+使用后量子加密时，格式为 `mlkem768x25519plus.<方式>.<票据>.<密钥>`．启用后不再使用 DirTLS 拼接与 `splice(2)`．
+
+- `<方式>`：`native`、`xorpub` 或 `random`，与客户端一致．
+- `<票据>`：客户端可以用 0-RTT 恢复的时长，如 `600s` 或 `100-500s`．
+- `<密钥>`：X25519 私钥或 ML-KEM-768 种子，使用 Base64URL 编码．多个密钥用 `.` 分隔．
 
 **`enable-udp`**: `boolean`
 
@@ -178,7 +188,7 @@ DirTLS 的共享拼接密钥．使用 `dirtls-reality-vision` 时必填，使用
 
 **`short-id` / `short-ids`**: `string` / `字符串列表`
 
-允许的短标识，两者只能选择一项．由偶数位十六进制字符组成，长度为 `0–16` 字符，最多 `16` 项．
+允许的短标识，两者只能选择一项．由偶数位十六进制字符组成，长度为 `0–16` 字符．默认为一个空标识．两者都省略时，自动加入所引用用户的 `short-id`，否则该 `short-id` 必须在列表中．
 
 **`flow`**: `string`
 
@@ -190,11 +200,11 @@ VLESS 流控方式．可选，只能为 `xtls-rprx-vision`．
 
 **`max-time-diff`**: `integer`
 
-允许的客户端时间戳最大偏差，单位为 ms．可选．
+允许的客户端时间戳最大偏差，单位为 ms．默认为 `60000`，`0` 表示不检查．
 
 **`ver-limit`**: `{ enable, min, max }`
 
-允许接入的客户端版本范围．可选．不满足要求的连接回落到 `target`．
+允许接入的客户端版本范围．可选．版本的格式如 `26.3.27`．`enable` 默认为 `true`．不满足要求的连接回落到 `target`．
 
 **`xver`**: `integer`
 
@@ -202,9 +212,12 @@ VLESS 流控方式．可选，只能为 `xtls-rprx-vision`．
 
 **`fallbacks`**: `对象列表`
 
-按条件选择的回落目标列表．可选．匹配条件为 `name`（SNI）、`alpn` 和 `path`，目标由 `dest` 和 `xver` 指定．
+非合法客户端连接的回落目标．可选．匹配最具体的一项优先，都不匹配时使用 `target`．每一项的字段如下：
 
-`rxcap` 和 `txcap` 可选，用于限速，字段为 `after`、`rate` 和 `burst-rate`．
+- `name`、`alpn` 和 `path`：匹配 SNI、ALPN 和 HTTP 路径的开头．可选．`path` 必须以 `/` 开头．
+- `dest`：回落目标，写法与 `target` 相同．必填．
+- `xver`：PROXY protocol 版本．默认为 `0`．
+- `rxcap` 和 `txcap`：对来自访问者和发往访问者的数据限速．可选．字段为 `after`（传输多少数据后开始限速）、`rate` 和 `burst-rate`（默认与 `rate` 相同）．速率写成 `10 Mbps` 或 `1 MiB/s`，纯整数的单位为字节每秒．
 
 **`vision-seed`**: [`object`](#transport-config-vision-seed)
 
@@ -275,15 +288,15 @@ transport:
 
 **`headers`**: `object`
 
-附加的 HTTP 头．可选．
+请求必须携带的 HTTP 头．缺少时返回 `400`，值不同时返回 `403`．可选．
 
 **`max-early-data`**: `integer`
 
-随握手请求发送的早期数据上限，单位为字节．取值范围为 `1–65536`．省略时关闭．
+随握手请求接受的早期数据上限，单位为字节．取值范围为 `1–65536`．默认为 `65536`．
 
 **`early-data-header-name`**: `string`
 
-携带早期数据的 HTTP 头．默认为 `Sec-WebSocket-Protocol`．
+携带早期数据的 HTTP 头．默认为 `Sec-WebSocket-Protocol`．设置 `max-early-data` 时，不能同时写在 `headers` 中．
 
 ### `type: wss`
 
@@ -332,7 +345,7 @@ transport:
 
 **`tls`**: [`object`](#type-tls)
 
-TLS 参数．可选，字段与 [`type: tls`](#type-tls) 的 `config` 相同．`alpn` 默认为 `[h2, http/1.1]`．省略 `tls` 时使用明文 HTTP，可以放在反向代理之后．
+TLS 参数．可选，字段与 [`type: tls`](#type-tls) 的 `config` 相同．`alpn` 默认为 `[h2, http/1.1]`，不支持 `h3`．省略 `tls` 时使用明文 HTTP，可以放在反向代理之后．
 
 <!-- quote: xhttp-common -->
 

@@ -42,11 +42,11 @@ Calibox also provides the following low-CPU ciphers:
 
 **Default limits** are as follows:
 
-- An inbound accepts at most `1024` TCP connections and `512` UDP sessions. Each UDP session queues up to `8` packets.
+- An inbound accepts at most `1024` TCP connections and `512` UDP sessions. Each UDP session queues up to `256` packets, or `8` with UoT. New packets are dropped when the queue is full.
 - The largest ciphertext datagram is `65507B`.
 - Handshake, dial, and send time out after `10s`.
 - Idle TCP connections are evicted after `600s`, and idle UDP sessions after `120s`.
 
-**Interoperability**: the standard SIP004/SIP022 ciphers are verified against `shadowsocks-rust` 1.24.0. The external `tcp-plug-sip003` does not support `interface-name`, `bind-address`, or `dialer-proxy`.
+**Interoperability**: the standard SIP004/SIP022 ciphers are verified against `shadowsocks-rust` 1.24.0. The external `tcp-plug-sip003` does not support `interface-name`, `bind-address`, `routing-mark`, or `dialer-proxy`.
 
 See [Overview](/docs/config/overview/), [inbounds](/docs/config/inbounds/), and [outbounds](/docs/config/outbounds/) for YAML syntax.

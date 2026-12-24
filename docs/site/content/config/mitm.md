@@ -7,29 +7,29 @@ sidebar_position: 12
 
 ```yaml
 mitm:
-  enable: false
-  persist: true
-  ca-cert: ./mitm-ca.crt
-  ca-key: ./mitm-ca.key
-  cert-db: ./mitm-certs.db
-  hosts: ['api.example.com', '*.debug.example.org']
-  excluded-hosts: ['pin.debug.example.org']
-  skip-cert-verify: false
-  max-body-size: 4194304
-  rewrites:
-    - name: inject-debug-header
-      kind: request-header
-      pattern: '^https?://api\.example\.com/'
-      action: add
-      target: X-Debug
-      value: Calibox
-  rewrite-rules:
-    - '^https?://ads\.example\.com/.* - reject-dict'
-    - 'http-response ^https?://api\.example\.com/ "flag":false "flag":true'
-  module-files: []
+  enable: true                                  # 解密 HTTPS 并重写请求．默认：false
+  hosts: ['api.example.org', '*.example.net']   # 需要解密的主机．默认：[]
+  # excluded-hosts: ['pin.example.net']         # 不解密的主机，优先于 hosts．默认：[]
+  # persist: true                               # 保存通过 API 添加的主机和规则．默认：true
+  # cert-db: ./mitm-certs.db                    # 保存自动生成的 CA．默认：<data-dir>/cert.db
+  # ca-cert: ./mitm-ca.crt                      # 自备的 CA，取代 cert-db．需要 ca-key．默认：无
+  # ca-key: ./mitm-ca.key                       # ca-cert 的私钥．默认：无
+  # skip-cert-verify: false                     # 不校验服务器的证书．默认：false
+  # max-body-size: 4194304                      # 可改写的正文上限，字节，1-67108864．默认：4194304
+  # rewrites:                                   # 对象形式的重写规则．默认：[]
+  #   - name: inject-debug-header               # 默认：无
+  #     kind: request-header                    # url | request-header/response-header | request-body/response-body．必填
+  #     pattern: '^https://api\.example\.org/'  # 匹配 URL 的正则表达式．必填
+  #     action: add                             # 头部可用 add | replace | del，其他见下文．必填
+  #     target: X-Debug                         # 头部名、重定向 URL 或要替换的文本．reject 不使用
+  #     value: Calibox                          # 新的值．默认：空
+  # rewrite-rules:                              # Surge、Loon 或 QX 语法的规则．默认：[]
+  #   - '^https?://ads\.example\.org/.* - reject-dict'
+  #   - 'http-response ^https?://api\.example\.org/ "flag":false "flag":true'
+  # module-files: ['./debug.sgmodule']          # .sgmodule 或 .conf 文件．默认：[]
 ```
 
-在本地解密 HTTPS，并重写 HTTP(S) 报文．MITM 与 [capture / 抓包](/docs/config/capture/) 都关闭时，TCP 仍走零拷贝直通．
+在本地解密 HTTPS，并重写 HTTP 和 HTTPS 的请求与响应．`mitm` 和 [capture](/docs/config/capture/) 都关闭时没有额外开销．
 
 **`enable`**: `boolean`
 
@@ -41,7 +41,7 @@ mitm:
 
 **`ca-cert` / `ca-key`**: `string`
 
-CA 证书和私钥的路径．可选，两者必须同时配置．省略时在 `data-dir` 下自动生成有效期为 10 年的 ECDSA P-256 CA，文件权限为 `0600`．
+CA 证书和私钥的路径．可选，两者必须同时配置．省略时自动生成有效期为 10 年的 ECDSA P-256 CA，保存到 `cert-db`．
 
 **`cert-db`**: `string`
 
@@ -51,7 +51,7 @@ CA 证书和私钥的路径．可选，两者必须同时配置．省略时在 `
 
 **`hosts`**: `字符串列表`
 
-需要解密的主机列表．默认为 `[]`．支持精确域名、`*.`、`*suffix`、`*` 和 IP．通配符不能出现在中间，例如 `a*.example.com`．
+需要解密的主机列表．默认为 `[]`．支持精确域名、`*.`、`*suffix`、`*` 和 IP．`*` 只能位于开头．以 `-` 开头的条目表示排除，如 `-pin.example.net`．
 
 **`excluded-hosts`**: `字符串列表`
 
@@ -63,7 +63,7 @@ CA 证书和私钥的路径．可选，两者必须同时配置．省略时在 `
 
 **`max-body-size`**: `integer`
 
-可改写的正文大小上限．默认为 `4194304`（4 MiB），取值范围为 `1 to 64 MiB`．超出上限的正文直接流式转发，不改写．
+可改写的正文大小上限．默认为 `4194304`（4 MiB），取值范围为 `1–67108864`（64 MiB）．超出上限的正文原样转发．
 
 **`rewrites`**: [`对象列表`](#mitm-rewrites)
 
@@ -75,7 +75,7 @@ CA 证书和私钥的路径．可选，两者必须同时配置．省略时在 `
 
 **`module-files`**: `字符串列表`
 
-外部模块文件的路径列表，支持 `.sgmodule` 和 `.conf`．默认为 `[]`．
+外部模块文件的路径，支持 `.sgmodule` 和 `.conf`，每个文件不超过 4 MiB．默认为 `[]`．`[MITM]` 一节中的主机会加入 `hosts`．相对路径以 YAML 文件所在目录为基准．
 
 ## `mitm.rewrites`
 
@@ -106,17 +106,17 @@ mitm:
 
 命中后执行的动作．必填．可选值取决于 `kind`：
 
-- `url`：`302`、`307`、`reject`、`reject-200`、`reject-img`、`reject-dict` 和 `reject-array`．
+- `url`：`302` 和 `307` 重定向到 `target`．其余动作不访问服务器，直接应答：`reject` 返回 `403`；`reject-200`（空内容）、`reject-img`（1x1 GIF）、`reject-dict`（`{}`）和 `reject-array`（`[]`）返回 `200`．
 - `*-header`：`add`、`replace` 和 `del`．
 - `*-body`：`replace`．
 
 **`target`**: `string`
 
-目标头名、重定向 URL 或正文搜索正则．可选．
+头部名称、重定向 URL，或匹配正文中待替换文本的正则表达式．除 `reject` 类动作外必填．
 
 **`value`**: `string`
 
-写入的值或替换文本．可选．
+头部的新值或替换文本．默认为空．
 
 ## 编码与超时
 

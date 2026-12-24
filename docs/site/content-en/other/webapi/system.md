@@ -62,13 +62,37 @@ Lists functions that were turned off or changed because the core lacks a privile
 
 | Field | Description |
 | --- | --- |
-| `code` | Fixed identifier of the warning |
+| `code` | Fixed identifier of the warning, see below |
 | `severity` | Always `warning` |
-| `feature`, `target` | The function, and the inbound or node it concerns |
-| `required-caps` | Linux capabilities that would solve it |
-| `action` | What the core did |
+| `feature` | `privileged-port`, `tproxy`, `tun`, `system-proxy`, `socket-bind`, `icmp`, `tcp-cc`, `adtp-ftcp-mimic` or `adtp-ftcp-tun` |
+| `target` | What it concerns: `inbound:<name>`, `outbound:<name>`, `api`, `dns` or an option such as `proxy.tun` |
+| `required-caps` | Linux capabilities that would solve it, or `/dev/net/tun`. Can be empty |
+| `action` | What the core did, such as `remap`, `skip`, `disable`, `ignore` or `fallback-udp` |
 | `from`, `to` | Value before and after. Only if something was replaced |
-| `capabilities` | What the core may do on this system |
+| `message` | Description as text |
+
+| `code` | Meaning |
+| --- | --- |
+| `priv.port.remap` | A listener moved from a port below `1024` to another port |
+| `priv.port.skip`, `priv.port.conflict_skip` | A listener was left out, because of `skip` or because the new port is in use by another listener |
+| `priv.tproxy.skip` | A `tproxy` inbound was left out |
+| `priv.tun.disable`, `priv.tun.strip_route` | TUN was turned off, or runs without its routing options |
+| `priv.tun.inbound_removed`, `priv.system_proxy.inbound_removed` | TUN or the system proxy was turned off, because its inbound was left out |
+| `priv.adtp_ftcp.fallback_udp`, `priv.adtp_ftcp.fallback_tcp` | A node or inbound uses `adtp-udp` or plain TCP instead |
+| `priv.adtp_ftcp.fallback_tcp_blocked` | `fallback-tcp` would have sent plain text, so the node or inbound was turned off |
+| `priv.adtp_ftcp.disable` | A node or inbound was turned off |
+| `priv.socket_bind.ignore_interface`, `priv.socket_bind.ignore_mark` | `interface-name` or `routing-mark` is ignored |
+| `priv.icmp.local`, `priv.icmp.blackhole` | ICMP is answered locally or dropped |
+| `priv.tcp_cc.kernel_default` | `tcp-congestion` is ignored on this platform |
+| `tcp_cc.not_loaded` | The eBPF congestion control could not be loaded |
+
+| Field in `capabilities` | Description |
+| --- | --- |
+| `net-bind-service`, `net-admin`, `net-raw`, `bpf` | Whether the core has this Linux capability |
+| `tun-device` | Whether `/dev/net/tun` can be used |
+| `linux-kernel-ebpf`, `linux-tcp-cc`, `linux-ftcp-tun` | Whether the platform supports eBPF, congestion control per connection, and `adtp-ftcp-tun` |
+| `icmp-dgram` | Whether ICMP works without `CAP_NET_RAW` |
+| `inherited-tun-fd` | Whether the TUN device comes from the host system |
 
 ## `POST /restart`
 
@@ -104,11 +128,11 @@ The new file must fit the platform and accept the current configuration. If the 
 
 ## `POST /upgrade/geo`
 
-Downloads `geoip.dat`, `geosite.dat` and `ASN.mmdb`, as far as their sources are set, and loads them into the rules. At least one source must be set. Connections stay open. If the new files cannot be loaded, the old ones are restored. The status codes are those of `POST /upgrade`.
+Downloads `geoip.dat`, `geosite.dat` and `ASN.mmdb`, as far as their sources are set, and loads them into the rules. At least one source must be set. Connections stay open. If the new files cannot be loaded, the old ones are restored. The status codes are those of `POST /upgrade`, but it also works when the TUN device comes from the host system.
 
 ## `POST /upgrade/ui`
 
-Downloads the dashboard as a ZIP file and replaces the dashboard directory. The status codes are those of `POST /upgrade`.
+Downloads the dashboard as a ZIP file and replaces the dashboard directory. The status codes are those of `POST /upgrade/geo`.
 
 ## `GET /ui`
 

@@ -10,67 +10,67 @@ tag: outbounds
 
 ```yaml
 outbounds:
-  - name: upstream-vless
-    type: vless
-    server: vless.example.org
-    port: 443
-    uuid: '<UUID>'
-    # user: alice                      # instead of uuid, refers to the top-level users
-    encryption: none                   # or mlkem768x25519plus...
-    enable-udp: true
-    enable-tfo: false
-    xudp-reuse-mode: source            # source | multi-session
-    # xudp-max-sessions: 16            # only with multi-session
+  - name: upstream-vless                        # Unique name. Required
+    type: vless                                 # Required
+    server: vless.example.org                   # Domain or IP. Required
+    port: 443                                   # 1-65535. Required
+    uuid: '<UUID>'                              # Required without user
+    # user: alice                               # Instead of uuid, refers to the top-level users
+    # encryption: none                          # none | mlkem768x25519plus string. Default: none
+    # enable-udp: true                          # Default: true
+    # enable-tfo: false                         # TCP Fast Open. Default: false
+    # xudp-reuse-mode: source                   # source | multi-session. Default: source
+    # xudp-max-sessions: 16                     # Only with multi-session, 1-65535. Default: 16
     <!-- quote: yaml-dial -->
 
-    # --- pick one of the transports below ---
-    transport:
-      type: dirtls-reality-vision      # or reality-vision, without splice-secret
+    transport:                                  # Only one transport is possible. Default: type tcp
+      type: dirtls-reality-vision               # Or reality-vision, without splice-secret
       config:
-        server-name: cover.example.org
-        public-key: '<X25519 public key>'
-        short-id: '<short id>'
-        splice-secret: '<shared splice secret>'
-        flow: xtls-rprx-vision-udp443  # or xtls-rprx-vision
-        enable-x25519mlkem768: false
-        # mldsa65-verify: '<ML-DSA-65 public key>'
-        client-fingerprint: chrome
-        # client-ver: '26.3.27'
-        <!-- quote: yaml-vision-tcp -->
+        server-name: cover.example.org          # One of the server-names of the server. Required
+        public-key: '<X25519 public key>'       # Of the server. Required
+        splice-secret: '<splice secret>'        # Same as on the server
+        short-id: '<short id>'                  # One of the short-ids of the server. Default: empty
+        # flow: xtls-rprx-vision-udp443         # Or xtls-rprx-vision, blocks UDP 443. Default: xtls-rprx-vision-udp443
+        # enable-x25519mlkem768: true           # Post-quantum key exchange. Default: true
+        # mldsa65-verify: '<ML-DSA-65 key>'     # Check the post-quantum signature. Default: none
+        # client-fingerprint: chrome            # The only value. Default: chrome
+        # client-ver: '26.3.27'                 # Checked by ver-limit of the server. Default: 26.3.27
+        <!-- quote: yaml-vision-seed -->
+        # tcp-congestion:                       # Default: these values with dirtls-reality-vision, else the OS setting
+        #   algorithm: bbr                      # bbr | brutal | system. Default: bbr
+        <!-- quote: yaml-tcp-congestion -->
 
-
-    # --- or TLS ---
-    # transport:
+    # transport:                                      # TLS
     #   type: tls
     #   config:
     #     <!-- quote: yaml-tls-client -->
+    #     # alpn: [h2, http/1.1]                      # Default: none
 
-    # --- or WebSocket ---
-    # transport:
-    #   type: wss                      # or ws, without the tls block
+    # transport:                                        # WebSocket
+    #   type: wss                                       # Or ws, without the tls block
     #   config:
     #     <!-- quote: yaml-ws -->
-    #     tls:
+    #     tls:                                          # Default: {}
     #       <!-- quote: yaml-tls-client -->
+    #       # alpn: [http/1.1]                          # Default: none
 
-    # --- or XHTTP ---
-    # transport:
+    # transport:                                        # XHTTP
     #   type: xhttp
     #   config:
     #     <!-- quote: yaml-xhttp-common -->
     #     <!-- quote: yaml-xhttp-client -->
-    #     tls:                         # omit for plain HTTP
+    #     tls:                                          # Default: none, plain HTTP
     #       <!-- quote: yaml-tls-client -->
+    #       alpn: [h2, http/1.1]                        # Default: [h2, http/1.1]
 
-    # --- or ADTP ---
-    # transport:
-    #   type: adtp-udp                 # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun
+    # transport:                                # ADTP, for lossy links. Not with dialer-proxy
+    #   type: adtp-udp                          # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun
     #   config:
+    #     cipher: none                          # none | auto | auto-fast | other ciphers. Default: none
     #     <!-- quote: yaml-adtp-common -->
     #     <!-- quote: yaml-adtp-client -->
 
-    # --- or raw TCP ---
-    # transport:
+    # transport:                                # Raw TCP. The default
     #   type: tcp
 ```
 
@@ -112,7 +112,7 @@ The upstream outbound or `dialer` group used to reach this outbound. Optional. `
 
 **`allowed-dialer-group`**: `list of strings`
 
-The `dialer` groups that `PUT /dialers/{name}` may select for this outbound. Optional. `[]` forbids runtime overrides, and `null` is not allowed.
+The `dialer` groups that `PUT /dialers/{name}` may select for this outbound. If not specified, all `dialer` groups are allowed. `[]` forbids runtime overrides, and `null` is not allowed. Not available with `adtp-*` transports.
 
 **`uuid`**: `string`
 
@@ -120,11 +120,15 @@ The user ID. Required unless `user` is set.
 
 **`user`**: `string` | `object`
 
-A reference to an entry in the top-level `users`. Optional. Cannot be used with `uuid`.
+A reference to an entry in the top-level [`users`](/docs/config/users/), whose `uuid` is used. Optional. Cannot be used with `uuid`.
 
 **`encryption`**: `string`
 
-The inner encryption. Default value is `none`. Set it to `mlkem768x25519plus.<native|xorpub|random>....` for post-quantum encryption.
+The inner encryption. Default value is `none`. For post-quantum encryption, set it to `mlkem768x25519plus.<mode>.<rtt>.<key>`.
+
+- `<mode>`: `native`, `xorpub` or `random`. Same as on the server.
+- `<rtt>`: `1rtt`, or `0rtt` to resume with 0-RTT.
+- `<key>`: the X25519 public key or the ML-KEM-768 encapsulation key of the server, in Base64URL. Several keys are separated by `.`.
 
 **`xudp-reuse-mode`**: `string`
 
@@ -192,11 +196,11 @@ The X25519 public key of the server, in Base64URL. Required.
 
 **`short-id`**: `string`
 
-A hex string of even length with `0–16` characters.
+A hex string of even length with `0–16` characters. The default is empty.
 
 **`splice-secret`**: `string`
 
-The shared splice secret. Required for `dirtls-reality-vision`. It must be omitted for `reality-vision`.
+The shared splice secret. It must be the same as on the server. Without it, connections use ordinary REALITY and are not spliced. It must be omitted for `reality-vision`.
 
 **`flow`**: `string`
 
@@ -207,7 +211,7 @@ The flow control mode. Default value is `xtls-rprx-vision-udp443`. Available val
 
 **`enable-x25519mlkem768`**: `boolean`
 
-Whether to offer the X25519MLKEM768 hybrid key exchange first in the ClientHello. Default value is `false`.
+Whether to offer the X25519MLKEM768 hybrid key exchange first in the ClientHello. Default value is `true`.
 
 **`mldsa65-verify`**: `string`
 
@@ -219,7 +223,7 @@ The TLS fingerprint of the client. The only available value is `chrome`, which i
 
 **`client-ver`**: `string`
 
-The client version written into the SessionId. The server checks it against `ver-limit`. Optional.
+The client version written into the SessionId. The server checks it against `ver-limit`. Default value is `26.3.27`.
 
 **`vision-seed`**: [`object`](#transport-config-vision-seed)
 
@@ -260,7 +264,7 @@ The SNI, also used to verify the certificate. If not specified, the default is `
 
 **`ca-file` / `ca`**: `string` / `list of strings`
 
-A custom CA, as a file path or as inline PEM lines. Optional.
+A custom CA, as a file path or as inline PEM lines. It replaces the built-in roots. Optional. Only one of the two fields can be set, and not with `disable-cert-verify: true`.
 
 **`disable-cert-verify`**: `boolean`
 
@@ -301,7 +305,7 @@ The maximum early data sent with the handshake request, in bytes. The valid rang
 
 **`early-data-header-name`**: `string`
 
-The HTTP header that carries early data. Default value is `Sec-WebSocket-Protocol`.
+The HTTP header that carries early data. Default value is `Sec-WebSocket-Protocol`. With `max-early-data`, it cannot also be in `headers`.
 
 ### `type: wss`
 
@@ -346,7 +350,7 @@ How uploads are sent. Available values: `auto`, `packet-up`, `stream-up`, `strea
 
 **`tls`**: [`object`](#type-tls)
 
-The TLS settings. Optional. The fields are the same as `config` of [`type: tls`](#type-tls). `alpn` defaults to `[h2, http/1.1]`.
+The TLS settings. Optional. The fields are the same as `config` of [`type: tls`](#type-tls). `alpn` defaults to `[h2, http/1.1]`. HTTP/2 is used unless `alpn` is only `[http/1.1]`, and `h3` is not supported. Without `tls`, plain HTTP/1.1 is used.
 
 <!-- quote: xhttp-common -->
 
@@ -366,7 +370,7 @@ transport:
 - `adtp-ftcp-mimic`: Fake-TCP with eBPF TCX/XDP. Requires `CAP_BPF`, `CAP_NET_ADMIN` and Linux 5.10+.
 - `adtp-ftcp-tun`: Fake-TCP with a userspace TUN and `nf_tables` NAT. Requires `CAP_NET_ADMIN`.
 
-All three take the same `config`. See [ADTP](/docs/protocols/adtp/) for protocol details. They do not support `dialer-proxy`.
+All three take the same `config`. See [ADTP](/docs/protocols/adtp/) for protocol details. They support neither `dialer-proxy` nor `allowed-dialer-group`.
 
 <!-- quote: adtp-common -->
 

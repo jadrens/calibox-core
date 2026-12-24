@@ -10,25 +10,26 @@ tag: outbounds
 
 ```yaml
 outbounds:
-  - name: tailnet
-    type: tailscale
-    hostname: calibox
-    auth-key: '<auth key>'
-    # control-url: https://headscale.example.org
-    # state-dir: tailscale/tailnet
-    # exit-node: home-server             # or an IP, or auto:any
-    enable-accept-routes: true
-    enable-ephemeral: false
-    # dns: ['tls://1.1.1.1']             # resolve public domains through the exit node
-    # ca: ca.pem                         # for a Headscale server with a private CA
-    enable-udp: true
+  - name: tailnet                                      # Unique name. Required
+    type: tailscale                                    # Required
+    auth-key: '<auth key>'                             # Default: log in with the web address in the log
+    # hostname: calibox                                # Name of this device. Default: calibox
+    # control-url: https://controlplane.tailscale.com  # Set it for Headscale. Default: the server of Tailscale
+    # state-dir: ./tailscale/tailnet                   # Keys of this device. Default: tailscale/<name> in data-dir
+    # exit-node: home-server                           # Name | IP | auto:any. Default: none
+    # enable-accept-routes: true                       # Use the subnet routes of other devices. Default: true
+    # enable-ephemeral: false                          # Delete this device soon after it goes offline. Default: false
+    # dns: ['tls://198.51.100.53']                     # For domains outside the tailnet. Default: see dns below
+    # ca: ./certs/ca.pem                               # CA besides the built-in roots, for Headscale. Default: none
+    # enable-udp: true                                 # Default: true
+
     <!-- quote: yaml-dial -->
 
 route:
-  - DOMAIN-SUFFIX,ts.net,tailnet
-  - DST-IP-CIDR,100.64.0.0/10,tailnet
-  - DST-IP-CIDR,fd7a:115c:a1e0::/48,tailnet
-  - MATCH,DIRECT
+  - DOMAIN-SUFFIX,ts.net,tailnet             # MagicDNS names
+  - DST-IP-CIDR,100.64.0.0/10,tailnet        # IPv4 addresses of the devices
+  - DST-IP-CIDR,fd7a:115c:a1e0::/48,tailnet  # IPv6 addresses of the devices
+  - MATCH,DIRECT                             # Everything else
 ```
 
 Joins a network of [Tailscale](https://tailscale.com) or [Headscale](https://headscale.net) as a device of its own. It has its own TCP/IP stack, so it needs no root, network interface or system route, and the Tailscale app does not have to be installed.
@@ -143,4 +144,4 @@ All traffic then takes relays over TCP and there are no direct connections, so t
 
 **`allowed-dialer-group`**: `list of strings`
 
-The `dialer` groups that `PUT /dialers/{name}` may select for this outbound. Optional. `[]` forbids runtime overrides, and `null` is not allowed.
+The `dialer` groups that `PUT /dialers/{name}` may select for this outbound. If not specified, all `dialer` groups are allowed. `[]` forbids runtime overrides, and `null` is not allowed.

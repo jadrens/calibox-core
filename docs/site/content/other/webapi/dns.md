@@ -39,7 +39,7 @@ curl -H "Authorization: Bearer $CALIBOX_SECRET" 'http://127.0.0.1:19090/dns/quer
 | `Status` | DNS 响应码：`0` 为成功，`2` 为解析失败，`3` 为域名不存在 |
 | `TC`、`RD`、`RA`、`AD`、`CD` | DNS 报文的标志 |
 | `Question` | 查询内容，`type` 为数字 |
-| `Answer`、`Authority`、`Additional` | 记录．为空的部分不返回 |
+| `Answer`、`Authority`、`Additional` | 记录，字段相同：名称、数字类型、`TTL`（秒）和内容．为空的部分不返回 |
 
 `fake-ip` 模式下返回 Fake-IP，如示例所示．`dns.enable: false` 时返回通过 `ns` 解析的真实地址．
 

@@ -7,13 +7,13 @@ sidebar_position: 13
 
 ```yaml
 capture:
-  enable: false
-  persist: true
-  max-entries: 500
-  max-body-size: 65536
+  enable: true            # 记录 HTTP 和已解密的 HTTPS 流量．默认：false
+  # persist: true         # 保存到 capture.db．false：仅在内存中．默认：true
+  # max-entries: 500      # 保留的记录数，1-10000．默认：500
+  # max-body-size: 65536  # 每个正文保留的字节数，0-4194304．0：不保存正文．默认：65536
 ```
 
-抓取 HTTP 报文和经 MITM 解密的 HTTPS 报文，存入环形缓冲．抓包与 `mitm` 都关闭时，TCP 仍走零拷贝直通．
+记录 HTTP 流量，以及经 [`mitm`](/docs/config/mitm/) 解密的 HTTPS 流量．`capture` 和 `mitm` 都关闭时没有额外开销．
 
 **`enable`**: `boolean`
 
@@ -25,11 +25,11 @@ capture:
 
 **`max-entries`**: `integer`
 
-内存环形缓存和持久化库最多保留的会话条数．默认为 `500`，取值范围为 `1–10000`．
+内存和 `capture.db` 中最多保留的记录数，超出时先丢弃最旧的记录．默认为 `500`，取值范围为 `1–10000`．
 
 **`max-body-size`**: `integer`
 
-保存报文正文的字节数上限．默认为 `65536`（64 KiB），取值范围为 `0–4194304`（4 MiB）．设为 `0` 时不保存正文．
+每个正文最多保存的字节数．默认为 `65536`（64 KiB），取值范围为 `0–4194304`（4 MiB）．设为 `0` 时不保存正文．
 
 ## 存储与订阅
 

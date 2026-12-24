@@ -10,55 +10,52 @@ tag: outbounds
 
 ```yaml
 outbounds:
-  - name: upstream-ss
-    type: ss                        # 或 ss2022
-    server: ss.example.org
-    port: 8388
-    cipher: chacha20-ietf-poly1305  # ss2022 使用 2022-blake3-aes-256-gcm 等
-    password: '<password>'          # ss2022 填写 Base64 密钥
-    # user: alice                   # 代替 password，引用顶层 users
-    enable-udp: true
-    enable-tfo: false
-    # udp-over-tcp: true            # true | 1 | 2 | { enabled, version }，默认为 false
-    # udp-over-tcp-version: 2       # 与 udp-over-tcp: true 搭配
+  - name: upstream-ss                           # 名称，不能重复．必填
+    type: ss                                    # ss | ss2022．必填
+    server: ss.example.org                      # 域名或 IP．必填
+    port: 8388                                  # 1-65535．必填
+    cipher: chacha20-ietf-poly1305              # 见下文 cipher．必填
+    password: '<password>'                      # ss2022 填写 Base64 密钥
+    # user: alice                               # 代替 password，引用顶层 users
+    # enable-udp: true                          # 默认：true
+    # enable-tfo: false                         # TCP Fast Open．默认：false
+    # udp-over-tcp: false                       # false | true | 1 | 2 | { enabled, version }．默认：false，ADTP 为 true
+    # udp-over-tcp-version: 2                   # 1 | 2，与 udp-over-tcp 同用．默认：2
     <!-- quote: yaml-dial -->
 
-    # --- 传输方式默认为 TCP，也可以使用 simple-obfs ---
-    # transport:
+    # transport:                                # 默认：type 为 tcp
+    #   type: tcp                               # 原生 TCP，没有 config
+
+    # transport:                                # simple-obfs．transport 只能选择一种
     #   type: tcp-plug-obfs
     #   config:
-    #     mode: http                # http | tls
-    #     host: cover.example.org
-    #     uri: /
+    #     mode: http                            # http | tls．默认：http
+    #     host: cover.example.org               # 伪装的域名．默认：server
+    #     uri: /                                # 用于 http 的路径．默认：/
 
-    # --- 或 v2ray-plugin ---
-    # transport:
+    # transport:                                # v2ray-plugin
     #   type: ws-plug-v2ray
     #   config:
-    #     host: ws.example.org
-    #     path: /ws
-    #     tls: true
-    #     # headers: { X-Custom: value }
-    #     skip-cert-verify: false
-    #     mux: false
+    #     host: ws.example.org                  # Host 和 SNI．默认：server
+    #     path: /ws                             # 与服务端相同．默认：/
+    #     mode: websocket                       # 唯一可用的值．默认：websocket
+    #     mux: false                            # 唯一可用的值．默认：false
+    #     tls: false                            # 默认：false
+    #     skip-cert-verify: false               # 接受任何证书．默认：false
+    #     # headers: { X-Custom: value }        # 附加的 HTTP 头．默认：无
 
-    # --- 或外部 SIP003 插件 ---
-    # transport:
+    # transport:                                # 外部 SIP003 插件
     #   type: tcp-plug-sip003
     #   config:
-    #     plugin: /usr/local/bin/my-plugin
-    #     opts: 'mode=example'
+    #     plugin: /usr/local/bin/my-plugin      # 可执行文件．必填
+    #     # opts: 'mode=example'                # 插件的参数．默认：无
 
-    # --- 或 ADTP ---
-    # transport:
-    #   type: adtp-udp              # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun
+    # transport:                                # ADTP，用于丢包的线路．不能与 dialer-proxy 同用
+    #   type: adtp-udp                          # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun
     #   config:
+    #     cipher: none                          # none | auto | auto-fast | 其他套件．默认：none
     #     <!-- quote: yaml-adtp-common -->
     #     <!-- quote: yaml-adtp-client -->
-
-    # --- 或显式写明 TCP ---
-    # transport:
-    #   type: tcp
 ```
 
 `ss` 对应 SIP004 AEAD，`ss2022` 对应 SIP022，两者字段相同．协议细节见 [Shadowsocks](/docs/protocols/shadowsocks/)．
@@ -101,7 +98,7 @@ outbounds:
 
 **`allowed-dialer-group`**: `字符串列表`
 
-允许 `PUT /dialers/{name}` 切换到的 `dialer` 组白名单．可选，省略时允许全部 `dialer` 组．设为 `[]` 时禁止动态覆盖．不能填写 `null`．
+允许 `PUT /dialers/{name}` 切换到的 `dialer` 组白名单．可选，省略时允许全部 `dialer` 组．设为 `[]` 时禁止动态覆盖．不能填写 `null`．使用 `adtp-*` 传输时不能设置该字段．
 
 **`cipher`**: `string`
 
@@ -109,14 +106,14 @@ outbounds:
 
 - `ss` 的标准套件为 `aes-128-gcm`、`aes-256-gcm` 和 `chacha20-ietf-poly1305`．
 - `ss` 的 Calibox 专有套件为 `none`、`plain`、`chacha8-lite`、`chacha8-ietf-poly1305` 和 `chacha12-ietf-poly1305`．
-- `ss2022` 的标准套件为 `2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm` 和 `2022-blake3-chacha20-poly1305`．
-- `ss2022` 的 Calibox 专有套件为 `2022-blake3-none`、`2022-blake3-chacha8-lite`、`2022-blake3-chacha8-poly1305` 和 `2022-blake3-chacha12-poly1305`．
+- `ss2022` 的标准套件为 `2022-blake3-aes-128-gcm`（16B 密钥）、`2022-blake3-aes-256-gcm`（32B 密钥）和 `2022-blake3-chacha20-poly1305`（32B 密钥）．
+- `ss2022` 的 Calibox 专有套件为 `2022-blake3-none`、`2022-blake3-chacha8-lite`、`2022-blake3-chacha8-poly1305` 和 `2022-blake3-chacha12-poly1305`，密钥可以为 16B 或 32B．
 
 > 注意：Calibox 专有套件只能在两端都是 Calibox 时使用．`ss2022` 要求两端时钟同步．
 
 **`password`**: `string`
 
-共享口令或主密钥．`ss` 使用共享口令，`ss2022` 使用 Base64 编码的主密钥．不能与 `user` 同时使用．
+共享口令或主密钥．`ss` 使用共享口令，`ss2022` 使用 Base64 编码的主密钥．不能与 `user` 同时使用．服务端使用身份密钥时，`ss2022` 也可以填写用 `:` 连接的多个密钥．
 
 使用 `ss2022` 时，服务端与客户端的密钥相同，可以用以下命令生成（`aes-128` 方式用 `16`，其他方式用 `32`）：
 
@@ -126,7 +123,7 @@ openssl rand -base64 16
 
 **`user`**: `string` | `object`
 
-引用顶层 `users` 中的用户．可选．不能与 `password` 同时使用．
+引用顶层 [`users`](/docs/config/users/) 中的用户，使用其 `password`．可选．不能与 `password` 同时使用．
 
 **`enable-udp`**: `boolean`
 
@@ -142,7 +139,7 @@ openssl rand -base64 16
 
 **`udp-over-tcp-version`**: `integer`
 
-UoT 版本，与 `udp-over-tcp: true` 搭配使用．可选值为 `1` 和 `2`．默认为 `2`．
+UoT 版本，优先于 `udp-over-tcp` 中的版本．未启用 UoT 时不生效．可选值为 `1` 和 `2`．默认为 `2`．
 
 **`transport`**: [`object`](#transport)
 
@@ -180,15 +177,15 @@ transport:
 
 **`mode`**: `string`
 
-伪装方式．可选值为 `http` 和 `tls`．
+伪装方式．可选值为 `http` 和 `tls`．默认为 `http`．
 
 **`host`**: `string`
 
-伪装使用的域名．
+伪装使用的域名．省略时使用 `server`．
 
 **`uri`**: `string`
 
-`http` 方式的请求路径．
+`http` 方式的请求路径．默认为 `/`．
 
 ### `type: ws-plug-v2ray`
 
@@ -203,15 +200,15 @@ transport:
 
 **`host`**: `string`
 
-WebSocket 请求的域名．
+WebSocket 请求的域名，同时用作 SNI．省略时使用 `server`．
 
 **`path`**: `string`
 
-WebSocket 路径，两端一致．
+WebSocket 路径，两端一致．默认为 `/`．
 
 **`tls`**: `boolean`
 
-是否使用 TLS．
+是否使用 TLS．默认为 `false`．
 
 **`headers`**: `object`
 
@@ -220,6 +217,10 @@ WebSocket 路径，两端一致．
 **`skip-cert-verify`**: `boolean`
 
 是否跳过证书校验．默认为 `false`．
+
+**`mode`**: `string`
+
+固定为 `websocket`，可以省略．
 
 **`mux`**: `boolean`
 
@@ -243,7 +244,7 @@ transport:
 
 插件参数，通过 `SS_PLUGIN_OPTIONS` 传给插件．可选．
 
-> 注意：该传输不支持 `interface-name`、`bind-address` 和 `dialer-proxy`．
+> 注意：该传输不支持 `interface-name`、`bind-address`、`routing-mark` 和 `dialer-proxy`．
 
 ### `type: adtp-*`
 
@@ -259,7 +260,7 @@ transport:
 - `adtp-ftcp-mimic`：用 eBPF TCX/XDP 构造 Fake-TCP．需要 `CAP_BPF` 和 `CAP_NET_ADMIN`，以及 Linux 5.10+．
 - `adtp-ftcp-tun`：用用户态 TUN 和 `nf_tables` NAT 构造 Fake-TCP．需要 `CAP_NET_ADMIN`．
 
-三者的 `config` 字段相同．协议细节见 [ADTP](/docs/protocols/adtp/)．不支持 `dialer-proxy`．
+三者的 `config` 字段相同．协议细节见 [ADTP](/docs/protocols/adtp/)．不支持 `dialer-proxy` 和 `allowed-dialer-group`．
 
 <!-- quote: adtp-common -->
 

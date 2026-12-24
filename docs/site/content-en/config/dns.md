@@ -29,34 +29,44 @@ dns:
   # ns-fallback-timeout: 2000                 # Milliseconds, for fallback only. Default: 2000
   # dns-filter:                               # Rules that reject an answer. Default: []
   #   - 'AND,((DOMAIN-SUFFIX,example.com),(DST-GEOIP,CN))'
-  #   - 'DST-IP-CIDR,0.0.0.0/8,REFUSED'           # Optional response code at the end. Default: NXDOMAIN
+  #   - 'DST-IP-CIDR,0.0.0.0/8,REFUSED'       # Optional response code at the end. Default: NXDOMAIN
   # fake-ip:
   #   ipv4-range: ['198.18.0.0/15']           # Default: ['198.18.0.0/15']
   #   ipv6-range: ['2001:2::/64']             # Default: ['2001:2::/64']
   #   mode: random                            # random | sequential. Default: random
   # cache:
   #   algorithm: reject                       # reject | fifo | lru | lfu. Default: reject
-  #   ttl: 60                                 # Seconds. Default: 60
-  #   retention: 86400                        # Seconds. Default: 86400
+  #   ttl: 60                                 # TTL of answers in seconds. Default: 60
+  #   retention: 86400                        # Seconds to keep a mapping, at least ttl. Default: 86400
   #   enable-sliding: true                    # Renew a mapping when it is used. Default: true
   #   capacity: 65536                         # Maximum number of domains. Default: 65536
-  #   restart-ttl: 60                         # Seconds. Default: 60
+  #   restart-ttl: 60                         # Seconds to keep mappings after an exit. Default: 60
   #   database: ./fake-ip.sqlite              # Keep mappings in this file. Default: in memory
   # hosts:
-  #   enable: false                           # Default: false
+  #   enable: false                           # Use the hosts table. Default: false
   #   enable-system: false                    # Also use the system hosts file. Default: false
   #   enable-config: true                     # Use entries. Default: true
   #   entries:                                # Default: {}
   #     router.example.org: '198.51.100.1'
   # lab:                                      # Only for lab:// servers in ns
-  #   strategy: split-labels-pointer          # Default: split-labels-pointer
+  #   strategy: split-labels-pointer          # How a query is written, see below. Default: split-labels-pointer
+  #   pointer-chain-depth: 20                 # 18-64. Default: 20
+  #   padding-bytes: 32                       # 1-256. Default: 32
+  #   fake-qdcount: 2                         # 2-16. Default: 2
+  #   q2-type: AAAA                           # AAAA | TXT | ANY. Default: AAAA
+  #   decoy-domain: example.com               # Default: example.com
+  #   flags-z: true                           # Default: true
+  #   flags-tc: false                         # Default: false
+  #   fake-ancount: 1                         # 0-65535. Default: 1
+  #   fake-nscount: 0                         # 0-65535. Default: 0
+  #   fake-arcount: 0                         # 0-65535. Default: 0
 ```
 
-The built-in Fake-IP DNS server. It listens on TCP and UDP at the same address. The number of TCP sessions and of concurrent queries is limited to `perf.dns-max-concurrent` each.
+The built-in DNS server. It listens on TCP and UDP at the same address. The number of TCP sessions and of concurrent queries is limited to `perf.dns-max-concurrent` each.
 
 **`enable`**: `boolean`
 
-Whether to enable the built-in DNS listener and Fake-IP allocation. Default value is `true`.
+Whether to enable the DNS listener, Fake-IP allocation and `hosts`. Default value is `true`. `ns`, `base-ns`, `proxy-ns`, `update-ns` and `enable-dns-hijack` also work without it, see [the table](#enable-dns-hijack-matrix).
 
 **`listen`**: `IP:port`
 
@@ -79,7 +89,7 @@ In both modes, the core remembers the domain of each real address it gave to a c
 
 **`prefer`**: `string`
 
-The preferred address family, which affects how `DIRECT` sorts addresses. Available values: `default`, `ipv4`, `ipv6`. Default value is `default`.
+Which addresses the core tries first when it connects to a domain itself, for `DIRECT` and for proxy servers. Available values: `default` (the order of the answer), `ipv4`, `ipv6`. Default value is `default`. Answers to clients are not changed.
 
 **`enable-dns-hijack`**: `boolean`
 
@@ -148,7 +158,7 @@ Details:
 
 **`proxy-ns`**: `list of strings`
 
-Upstreams that resolve the `server` hostname of HY2, VLESS and ADTP nodes that are dialed directly. Defaults to `ns`. This option works regardless of `dns.enable`.
+Upstreams that resolve the `server` hostname of outbounds that the core connects to directly. Defaults to `ns`. This option works regardless of `dns.enable`.
 
 **`update-ns`**: `list of strings`
 
@@ -209,7 +219,7 @@ dns:
     mode: random
 ```
 
-The first 2 addresses and the last address of each CIDR are reserved. The longest allowed prefix is `/30` for IPv4 and `/126` for IPv6.
+The first 2 addresses and the last address of each CIDR are reserved. The longest allowed prefix is `/30` for IPv4 and `/126` for IPv6. At least one of the two lists must not be empty.
 
 **`ipv4-range`**: `list of strings`
 
@@ -237,11 +247,14 @@ dns:
     database: ./fake-ip.sqlite
 ```
 
-A domain can hold 1 IPv4 and 1 IPv6 address. Both count as one entry in `capacity`.
+A domain can hold 1 IPv4 and 1 IPv6 address. Both count as one entry in `capacity`. A connection to a Fake-IP whose mapping has expired fails, unless the [sniffer](/docs/config/sniffer/) finds the domain.
 
 **`algorithm`**: `string`
 
-The eviction policy when the cache is full. Available values: `reject`, `fifo`, `lru`, `lfu`. Default value is `reject`.
+What happens to new domains when `capacity` is reached. Default value is `reject`.
+
+- `reject`: they get no address until old mappings expire.
+- `fifo`, `lru`, `lfu`: they replace the oldest, the least recently used or the least often used mapping.
 
 **`ttl`**: `integer`
 
@@ -265,7 +278,7 @@ How long after an exit or reload the addresses saved in [`fakeip.db`](/docs/conf
 
 **`database`**: `string`
 
-The path of the SQLite file, which uses WAL mode. Relative paths are resolved from the directory of the YAML file. Optional.
+The path of the SQLite file, which uses WAL mode. Relative paths are resolved from the directory of the YAML file. Optional. Use a new file when you change `ipv4-range` or `ipv6-range`; with other ranges, the old one is an error.
 
 ### `dns.hosts`
 
@@ -286,7 +299,7 @@ Whether to enable the hosts table. Default value is `false`. When enabled, it ta
 
 **`enable-system`**: `boolean`
 
-Whether to load `/etc/hosts` at startup. On Android the file is `/system/etc/hosts`. Default value is `false`.
+Whether to load `/etc/hosts` at startup and on reload. On Android the file is `/system/etc/hosts`. Default value is `false`.
 
 **`enable-config`**: `boolean`
 
@@ -294,7 +307,7 @@ Whether to use `entries`. Default value is `true`. They override system hosts wi
 
 **`entries`**: `object`
 
-Static mappings from names to IPs. Default value is `{}`. The IPs must not fall in an active Fake-IP pool.
+Static mappings from a name to an IP or a list of IPs. Default value is `{}`. The IPs must not fall in an active Fake-IP pool.
 
 ## Upstream URLs
 
@@ -307,9 +320,11 @@ Static mappings from names to IPs. Default value is `{}`. The IPs must not fall 
 | `quic://host[:port]` | `853` | DoQ (ALPN `doq`) |
 | `ts://outbound` | — | DNS of a [Tailscale outbound](/docs/config/outbounds/tailscale/), only in `ns`. See [below](#ts) |
 | `lab://host[:port]` | `53` | UDP queries in an [unusual form](#lab), experimental |
-| `system` | — | OS resolver, IN A/AAAA only |
+| `system` or `local` | — | OS resolver, A and AAAA only |
 
-TLS upstreams accept the parameters `?sni=<host>&ca=<path>&skip-cert-verify=true`. [`ns-concurrency-policy`](#ns-concurrency-policy) decides how several upstreams are queried. `SERVFAIL`, `REFUSED`, `FORMERR` and `NOTIMP` count as failures. Outbound DNS sockets carry `routing-mark` automatically.
+`tls://`, `https://` and `quic://` accept the parameters `?sni=<host>&ca=<path>&skip-cert-verify=true`. A relative `ca` path is resolved from the directory of the YAML file. Other parameters of `https://` and `http://` are sent to the server.
+
+[`ns-concurrency-policy`](#ns-concurrency-policy) decides how several upstreams are queried. `SERVFAIL`, `REFUSED`, `FORMERR` and `NOTIMP` count as failures. The addresses that the core looks up for `DIRECT` are cached for at most `30s`.
 
 ### `ts://`
 
@@ -425,4 +440,4 @@ On Linux, the core configures `systemd-resolved` when all of these conditions ar
 - `dns.enable: true` is set.
 - `/etc/resolv.conf` points to `127.0.0.53` or `127.0.0.54`.
 
-The core sets the link DNS and the `~.` domain through `/run/dbus/system_bus_socket`. It uses SASL EXTERNAL and does not call `resolvectl`. The settings are applied again when `systemd-resolved` restarts. On a clean exit the core calls `RevertLink`.
+All lookups of the system then go to the built-in DNS server. The core sets this over D-Bus and does not need `resolvectl`. It applies the settings again when `systemd-resolved` restarts, and reverts them on a clean exit.

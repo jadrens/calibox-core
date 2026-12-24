@@ -10,77 +10,83 @@ tag: inbounds
 
 ```yaml
 inbounds:
-  - name: local-vless
-    type: vless
-    listen: '0.0.0.0:443'
-    # interface-name: eth0                 # bind to one interface
-    users:
-      - uuid: '<UUID>'
-        # transconf-override:              # only with REALITY
-        #   flow: xtls-rprx-vision
-        #   vision-seed: { packets: 2 }
-      # - user: alice                      # or refer to the top-level users
-    decryption: none                       # or mlkem768x25519plus...
-    enable-udp: true
-    enable-tfo: false
+  - name: local-vless                           # Unique name. Required
+    type: vless                                 # Required
+    listen: '0.0.0.0:443'                       # IP:port or a list. Required
+    # interface-name: eth0                      # Bind to one interface. Default: not bound
+    users:                                      # At least one
+      - uuid: '<UUID>'                          # Must be unique
+        # transconf-override:                   # For this user, only with REALITY. Default: none
+        #   flow: xtls-rprx-vision              # Default: same as config
+        #   vision-seed: { packets: 2 }         # Default: same as config
+      # - user: alice                           # Or refer to the top-level users
+    # decryption: none                          # none | mlkem768x25519plus string. Default: none
+    # enable-udp: true                          # Default: true
+    # enable-tfo: false                         # TCP Fast Open. Default: false
 
-    # --- pick one of the transports below ---
-    transport:
-      type: dirtls-reality-vision          # or reality-vision, without splice-secret
+    transport:                                  # Only one transport is possible. Default: type tcp
+      type: dirtls-reality-vision               # Or reality-vision, without splice-secret
       config:
-        server-names: [cover.example.org]  # or server-name
-        target: 'cover.example.org:443'
-        private-key: '<X25519 private key>'
-        splice-secret: '<shared splice secret>'
-        short-ids: ['<short id>']          # or short-id
-        flow: xtls-rprx-vision
-        # mldsa65-seed: '<ML-DSA-65 seed>'
-        # max-time-diff: 60000
-        # ver-limit: { enable: true, min: '1.8.0', max: '26.3.27' }
-        xver: 0                            # 0 | 1 | 2
-        # fallbacks:
-        #   - name: cover.example.org
-        #     alpn: h2
-        #     path: /
-        #     dest: '127.0.0.1:8443'
-        #     xver: 0
-        #     rxcap: { after: 64 KiB, rate: 1 MiB/s, burst-rate: 2 MiB/s }
-        #     txcap: { after: 64 KiB, rate: 16 Mbps, burst-rate: 32 Mbps }
-        <!-- quote: yaml-vision-tcp -->
+        server-names: [cover.example.org]       # SNIs of the target, or server-name for one. Required
+        target: 'cover.example.org:443'         # Website shown to others. Required
+        private-key: '<X25519 private key>'     # Required
+        splice-secret: '<splice secret>'        # Same as in the client. Required
+        short-ids: ['<short id>']               # Or short-id for one. Default: one empty ID
+        # flow: xtls-rprx-vision                # The only value
+        # mldsa65-seed: '<ML-DSA-65 seed>'      # Post-quantum signature. Default: none
+        # max-time-diff: 60000                  # Allowed clock difference in ms, 0 is no limit. Default: 60000
+        # ver-limit:                            # Client versions to accept. Default: all
+        #   enable: true                        # Default: true
+        #   min: '1.8.0'                        # Default: no limit
+        #   max: '26.3.27'                      # Default: no limit
+        # xver: 0                               # PROXY protocol to target: 0 | 1 | 2. Default: 0
+        # fallbacks:                            # Other targets for matching connections. Default: []
+        #   - dest: '127.0.0.1:8443'            # Like target. Required
+        #     name: cover.example.org           # SNI. Default: any
+        #     alpn: h2                          # Default: any
+        #     path: /                           # Start of the HTTP path. Default: any
+        #     xver: 0                           # 0 | 1 | 2. Default: 0
+        #     rxcap:                            # Limit for data from the visitor. Default: none
+        #       after: 64 KiB                   # Not limited up to here. Default: 0
+        #       rate: 1 MiB/s                   # Default: no limit
+        #       burst-rate: 2 MiB/s             # Default: same as rate
+        #     txcap: { rate: 16 Mbps }          # Limit for data to the visitor. Default: none
+        <!-- quote: yaml-vision-seed -->
+        # tcp-congestion:                       # Default: these values with dirtls-reality-vision, else the OS setting
+        #   algorithm: bbr                      # bbr | brutal | system. Default: bbr
+        <!-- quote: yaml-tcp-congestion -->
 
-
-    # --- or TLS ---
-    # transport:
+    # transport:                                      # TLS with your own certificate
     #   type: tls
     #   config:
     #     <!-- quote: yaml-tls-server -->
+    #     # alpn: [h2, http/1.1]                      # Default: none
 
-    # --- or WebSocket ---
-    # transport:
-    #   type: wss                          # or ws, without the tls block
+    # transport:                                        # WebSocket
+    #   type: wss                                       # Or ws, without the tls block
     #   config:
     #     <!-- quote: yaml-ws -->
-    #     tls:
+    #     tls:                                          # Required with wss
     #       <!-- quote: yaml-tls-server -->
+    #       # alpn: [http/1.1]                          # Default: none
 
-    # --- or XHTTP ---
-    # transport:
+    # transport:                                        # XHTTP
     #   type: xhttp
     #   config:
     #     <!-- quote: yaml-xhttp-common -->
     #     <!-- quote: yaml-xhttp-server -->
-    #     tls:                             # omit for plain HTTP
+    #     tls:                                          # Default: none, plain HTTP
     #       <!-- quote: yaml-tls-server -->
+    #       alpn: [h2, http/1.1]                        # Default: [h2, http/1.1]
 
-    # --- or ADTP ---
-    # transport:
-    #   type: adtp-udp                     # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun
+    # transport:                                # ADTP, for lossy links
+    #   type: adtp-udp                          # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun
     #   config:
+    #     cipher: none                          # none | auto | auto-fast | other ciphers. Default: none
     #     <!-- quote: yaml-adtp-common -->
     #     <!-- quote: yaml-adtp-server -->
 
-    # --- or raw TCP ---
-    # transport:
+    # transport:                                # Raw TCP. The default
     #   type: tcp
 ```
 
@@ -88,7 +94,7 @@ A VLESS inbound. It supports the DirTLS, standard REALITY, TLS, WS, WSS, XHTTP, 
 
 **`name`**: `string`
 
-The name of the inbound. Required. It must be unique. It is referenced by `IN-NAME`, `proxy.tun.inbound` and `proxy.system-proxy.inbound`.
+The name of the inbound. Required. It must be unique. It is referenced by `IN-NAME` and `proxy.tun.inbound`.
 
 **`type`**: `string`
 
@@ -100,17 +106,21 @@ The address to listen on, written as `IP:port`. Required. [Several ports](/docs/
 
 **`interface-name`**: `string`
 
-The interface to bind to with `SO_BINDTODEVICE`. The name must be `1–15` bytes long. Optional. Requires `CAP_NET_RAW`. Inbounds on different interfaces can use the same port.
+The interface to bind to with `SO_BINDTODEVICE`. The name must be `1–15` bytes long. Optional. Requires `CAP_NET_RAW`. Inbounds on different interfaces can use the same port. With `adtp-ftcp-*`, use `ebpf-iface` or `tun-name` instead.
 
 **`users`**: `list of objects`
 
-The users allowed to connect. Required. Must not be empty. Each item is either a `uuid` or a `user` reference.
+The users allowed to connect. Required. Must not be empty. Each item is either a `uuid` or a `user` reference to the top-level [`users`](/docs/config/users/), whose `uuid` is used.
 
 With REALITY transports, an item can also set `transconf-override` to override `flow` and `vision-seed` for that user.
 
 **`decryption`**: `string`
 
-The inner encryption. Default value is `none`. Set it to `mlkem768x25519plus.<native|xorpub|random>....` for post-quantum encryption. In that case DirTLS splicing and `splice(2)` are not used.
+The inner encryption. Default value is `none`. For post-quantum encryption, set it to `mlkem768x25519plus.<mode>.<ticket>.<key>`. DirTLS splicing and `splice(2)` are then not used.
+
+- `<mode>`: `native`, `xorpub` or `random`. Same as in the client.
+- `<ticket>`: how long clients can resume with 0-RTT, such as `600s` or `100-500s`.
+- `<key>`: an X25519 private key or an ML-KEM-768 seed, in Base64URL. Several keys are separated by `.`.
 
 **`enable-udp`**: `boolean`
 
@@ -176,7 +186,7 @@ The shared splice secret. Required for `dirtls-reality-vision`. It must be omitt
 
 **`short-id` / `short-ids`**: `string` / `list of strings`
 
-The short IDs that clients may use. Only one of the two fields can be set. Each is a hex string of even length with `0–16` characters. At most `16` items are allowed.
+The short IDs that clients may use. Only one of the two fields can be set. Each is a hex string of even length with `0–16` characters. The default is one empty ID. If neither field is set, the `short-id` of the referenced users is added. Otherwise it must be in the list.
 
 **`flow`**: `string`
 
@@ -188,11 +198,11 @@ The 32-byte ML-DSA-65 seed, in Base64URL. Optional. It must differ from `private
 
 **`max-time-diff`**: `integer`
 
-The maximum difference between the client timestamp and the server time, in milliseconds. Optional.
+The maximum difference between the client timestamp and the server time, in milliseconds. Default value is `60000`. `0` turns the check off.
 
 **`ver-limit`**: `{ enable, min, max }`
 
-The range of client versions to accept. Optional. Clients outside the range fall back to `target`.
+The range of client versions to accept. Optional. Versions look like `26.3.27`. `enable` defaults to `true`. Clients outside the range fall back to `target`.
 
 **`xver`**: `integer`
 
@@ -200,7 +210,12 @@ The PROXY protocol version used when falling back to `target`. Available values:
 
 **`fallbacks`**: `list of objects`
 
-Fallback targets selected by `name` (SNI), `alpn` and `path`. Optional. Each item also accepts `dest`, `xver`, and the rate limits `rxcap` and `txcap`. A rate limit contains `after`, `rate` and `burst-rate`.
+Fallback targets for connections that are not valid clients. Optional. The most specific match wins, and `target` is used if nothing matches. Each item accepts:
+
+- `name`, `alpn`, `path`: match the SNI, the ALPN and the start of the HTTP path. Optional. `path` must start with `/`.
+- `dest`: the target, written like `target`. Required.
+- `xver`: the PROXY protocol version. Default value is `0`.
+- `rxcap`, `txcap`: the rate limits for data from the visitor and to the visitor. Optional. Each contains `after` (how much is sent before the limit applies), `rate` and `burst-rate` (default: same as `rate`). Rates look like `10 Mbps` or `1 MiB/s`. A plain integer is bytes per second.
 
 **`vision-seed`**: [`object`](#transport-config-vision-seed)
 
@@ -269,15 +284,15 @@ The request path. It must start with `/` and match on both ends. Default value i
 
 **`headers`**: `object`
 
-Extra HTTP headers. Optional.
+Headers that a request must have. A missing header gets `400`, and a different value gets `403`. Optional.
 
 **`max-early-data`**: `integer`
 
-The maximum early data sent with the handshake request, in bytes. The valid range is `1–65536`. Off if not specified.
+The most early data to accept with the handshake request, in bytes. The valid range is `1–65536`. Default value is `65536`.
 
 **`early-data-header-name`**: `string`
 
-The HTTP header that carries early data. Default value is `Sec-WebSocket-Protocol`.
+The HTTP header that carries early data. Default value is `Sec-WebSocket-Protocol`. With `max-early-data`, it cannot also be in `headers`.
 
 ### `type: wss`
 
@@ -326,7 +341,7 @@ How uploads are sent. Available values: `auto`, `packet-up`, `stream-up`, `strea
 
 **`tls`**: [`object`](#type-tls)
 
-The TLS settings. Optional. The fields are the same as `config` of [`type: tls`](#type-tls). `alpn` defaults to `[h2, http/1.1]`. Without `tls` the inbound uses plain HTTP, which is suitable behind a reverse proxy.
+The TLS settings. Optional. The fields are the same as `config` of [`type: tls`](#type-tls). `alpn` defaults to `[h2, http/1.1]`, and `h3` is not supported. Without `tls` the inbound uses plain HTTP, which is suitable behind a reverse proxy.
 
 <!-- quote: xhttp-common -->
 

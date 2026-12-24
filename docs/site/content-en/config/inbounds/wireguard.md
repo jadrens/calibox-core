@@ -10,19 +10,19 @@ tag: inbounds
 
 ```yaml
 inbounds:
-  - name: local-wg
-    type: wireguard
-    listen: '0.0.0.0:51820'
-    # interface-name: eth0                # bind to one interface
-    private-key: '<server private key>'
-    mtu: 1420
-    forward-icmp: blackhole
-    enable-endpoint-independent-nat: false
-    peers:
-      - public-key: '<client public key>'
-        allowed-ips: [10.0.0.2/32, 'fd00::2/128']
-        # preshared-key: '<Base64 key>'
-        # persistent-keepalive: 0
+  - name: local-wg                                 # Unique name. Required
+    type: wireguard                                # Required
+    listen: '0.0.0.0:51820'                        # IP:port or a list, UDP. Required
+    # interface-name: eth0                         # Bind to one interface. Default: not bound
+    private-key: '<server private key>'            # From wg genkey. Required
+    # mtu: 1420                                    # Largest packet in the tunnel, 1280-9000. Default: 1420
+    # forward-icmp: blackhole                      # blackhole | local | proxy | direct | interface. Default: blackhole
+    # enable-endpoint-independent-nat: false       # Fullcone NAT for direct UDP. Default: false
+    peers:                                         # The clients. At least one
+      - public-key: '<client public key>'          # Must be unique. Required
+        allowed-ips: [10.0.0.2/32, 'fd00::2/128']  # Tunnel addresses of the client. Required
+        # preshared-key: '<Base64 key>'            # Same as in the client. Default: none
+        # persistent-keepalive: 0                  # Seconds between keepalives. Default: 0, off
 ```
 
 A WireGuard server. Any WireGuard client can connect. It runs in user space, so it needs no root, network interface or system route. It listens on UDP.
@@ -33,7 +33,7 @@ The traffic is not tied to a user of `users`. To tell clients apart in `route`, 
 
 **`name`**: `string`
 
-The name of the inbound. Required. It must be unique. It is referenced by `IN-NAME`.
+The name of the inbound. Required. It must be unique. It is referenced by `IN-NAME` and `proxy.tun.inbound`.
 
 **`type`**: `string`
 

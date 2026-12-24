@@ -29,34 +29,44 @@ dns:
   # ns-fallback-timeout: 2000                 # 毫秒，仅用于 fallback．默认：2000
   # dns-filter:                               # 拒绝应答的规则．默认：[]
   #   - 'AND,((DOMAIN-SUFFIX,example.com),(DST-GEOIP,CN))'
-  #   - 'DST-IP-CIDR,0.0.0.0/8,REFUSED'           # 末尾可选响应码．默认：NXDOMAIN
+  #   - 'DST-IP-CIDR,0.0.0.0/8,REFUSED'       # 末尾可选响应码．默认：NXDOMAIN
   # fake-ip:
   #   ipv4-range: ['198.18.0.0/15']           # 默认：['198.18.0.0/15']
   #   ipv6-range: ['2001:2::/64']             # 默认：['2001:2::/64']
   #   mode: random                            # random | sequential．默认：random
   # cache:
   #   algorithm: reject                       # reject | fifo | lru | lfu．默认：reject
-  #   ttl: 60                                 # 秒．默认：60
-  #   retention: 86400                        # 秒．默认：86400
+  #   ttl: 60                                 # 应答的 TTL，单位为秒．默认：60
+  #   retention: 86400                        # 映射保留的秒数，不小于 ttl．默认：86400
   #   enable-sliding: true                    # 使用时续期映射．默认：true
   #   capacity: 65536                         # 域名数量上限．默认：65536
-  #   restart-ttl: 60                         # 秒．默认：60
+  #   restart-ttl: 60                         # 退出后映射保留的秒数．默认：60
   #   database: ./fake-ip.sqlite              # 将映射保存到该文件．默认：仅在内存中
   # hosts:
-  #   enable: false                           # 默认：false
+  #   enable: false                           # 使用 hosts 表．默认：false
   #   enable-system: false                    # 同时使用系统 hosts 文件．默认：false
   #   enable-config: true                     # 使用 entries．默认：true
   #   entries:                                # 默认：{}
   #     router.example.org: '198.51.100.1'
   # lab:                                      # 仅用于 ns 中的 lab:// 服务器
-  #   strategy: split-labels-pointer          # 默认：split-labels-pointer
+  #   strategy: split-labels-pointer          # 查询的写法，见下文．默认：split-labels-pointer
+  #   pointer-chain-depth: 20                 # 18-64．默认：20
+  #   padding-bytes: 32                       # 1-256．默认：32
+  #   fake-qdcount: 2                         # 2-16．默认：2
+  #   q2-type: AAAA                           # AAAA | TXT | ANY．默认：AAAA
+  #   decoy-domain: example.com               # 默认：example.com
+  #   flags-z: true                           # 默认：true
+  #   flags-tc: false                         # 默认：false
+  #   fake-ancount: 1                         # 0-65535．默认：1
+  #   fake-nscount: 0                         # 0-65535．默认：0
+  #   fake-arcount: 0                         # 0-65535．默认：0
 ```
 
-内置的 Fake-IP DNS 服务，在同一地址上监听 TCP 和 UDP．TCP 会话数和并发查询数的上限均为 `perf.dns-max-concurrent`．
+内置的 DNS 服务，在同一地址上监听 TCP 和 UDP．TCP 会话数和并发查询数的上限均为 `perf.dns-max-concurrent`．
 
 **`enable`**: `boolean`
 
-是否启用内置 DNS 监听和 Fake-IP 分配．默认为 `true`．
+是否启用 DNS 监听、Fake-IP 分配和 `hosts`．默认为 `true`．`ns`、`base-ns`、`proxy-ns`、`update-ns` 和 `enable-dns-hijack` 不依赖该字段，见[下表](#enable-dns-hijack-zu-he)．
 
 **`listen`**: `IP:port`
 
@@ -79,7 +89,7 @@ TCP 和 UDP 的监听地址．默认为 `127.0.0.1:1053`．不能与入站或 AP
 
 **`prefer`**: `string`
 
-`DIRECT` 连接时地址的排序偏好．可选值为 `default`、`ipv4` 和 `ipv6`．默认为 `default`．
+内核自身连接域名时优先尝试哪种地址，用于 `DIRECT` 和代理服务器．可选值为 `default`（按应答中的顺序）、`ipv4` 和 `ipv6`．默认为 `default`．不影响返回给客户端的应答．
 
 **`enable-dns-hijack`**: `boolean`
 
@@ -148,7 +158,7 @@ dns:
 
 **`proxy-ns`**: `字符串列表`
 
-直接拨号时，解析 HY2、VLESS 和 ADTP 节点 `server` 域名所用的上游．默认为 `ns`．该字段不受 `dns.enable` 影响．
+解析出站 `server` 域名所用的上游，用于内核直接连接的代理服务器．默认为 `ns`．该字段不受 `dns.enable` 影响．
 
 **`update-ns`**: `字符串列表`
 
@@ -209,15 +219,15 @@ dns:
     mode: random
 ```
 
-每个网段保留开头 2 个地址和末尾 1 个地址，因此 IPv4 前缀最长为 `/30`，IPv6 前缀最长为 `/126`．至少要有一个非空的地址池．
+每个网段保留开头 2 个地址和末尾 1 个地址，因此 IPv4 前缀最长为 `/30`，IPv6 前缀最长为 `/126`．两个列表至少有一个不为空．
 
 **`ipv4-range`**: `字符串列表`
 
-IPv4 地址池，由互不重叠的 CIDR 组成．默认为 `['198.18.0.0/15']`．前缀最长为 `/30`．设为空数组时停用 IPv4 Fake-IP．
+IPv4 地址池，由互不重叠的 CIDR 组成．默认为 `['198.18.0.0/15']`．设为空数组时停用 IPv4 Fake-IP．
 
 **`ipv6-range`**: `字符串列表`
 
-IPv6 地址池，由互不重叠的 CIDR 组成．默认为 `['2001:2::/64']`．前缀最长为 `/126`，不能使用 IPv4-mapped 地址．
+IPv6 地址池，由互不重叠的 CIDR 组成．默认为 `['2001:2::/64']`．不能使用 IPv4-mapped 地址．
 
 **`mode`**: `string`
 
@@ -237,11 +247,14 @@ dns:
     database: ./fake-ip.sqlite
 ```
 
-同一域名可以同时持有 1 个 IPv4 地址和 1 个 IPv6 地址，两者只占用 `capacity` 中的 1 个名额．连接的目标落在地址池内但没有有效租约时，`restore` 会报错．
+同一域名可以同时持有 1 个 IPv4 地址和 1 个 IPv6 地址，两者只占用 `capacity` 中的 1 个名额．连接到映射已过期的 Fake-IP 时会失败，除非[嗅探](/docs/config/sniffer/)得到了域名．
 
 **`algorithm`**: `string`
 
-地址池已满时的淘汰策略．可选值为 `reject`、`fifo`、`lru` 和 `lfu`．默认为 `reject`．
+达到 `capacity` 时如何处理新域名．默认为 `reject`．
+
+- `reject`：不分配地址，直到旧映射过期．
+- `fifo`、`lru`、`lfu`：取代最早创建、最久未使用或使用次数最少的映射．
 
 **`ttl`**: `integer`
 
@@ -267,7 +280,7 @@ DNS 应答的 TTL，单位为秒．默认为 `60`，必须 `> 0`．
 
 SQLite 持久化文件的路径，使用 WAL 模式．可选，省略时只保存在内存中．相对路径以 YAML 文件所在目录为基准．
 
-更换 `ipv4-range` 或已有的 `ipv6-range` 时，必须同时更换数据库文件．
+修改 `ipv4-range` 或 `ipv6-range` 时请使用新文件，旧文件的地址范围不同，会报错．
 
 ### `dns.hosts`
 
@@ -288,7 +301,7 @@ dns:
 
 **`enable-system`**: `boolean`
 
-启动时是否读取系统 Hosts 文件．默认为 `false`．文件路径为 `/etc/hosts`，在 Android 上为 `/system/etc/hosts`．
+启动和重载时是否读取系统 Hosts 文件．默认为 `false`．文件路径为 `/etc/hosts`，在 Android 上为 `/system/etc/hosts`．
 
 **`enable-config`**: `boolean`
 
@@ -305,17 +318,15 @@ dns:
 | `udp://host[:port]` 或 `IP[:port]` | `53` | 收到 `TC=1` 时自动改用 TCP |
 | `tcp://host[:port]` | `53` | RFC 1035 两字节长度前缀 |
 | `tls://host[:port]` | `853` | DoT（ALPN `dot`） |
-| `https://host[:port][/path]` / `http://...` | `443` / `80` | DoH（HTTP/1.1 `POST`，默认 `/dns-query`） |
+| `https://host[:port][/path]` / `http://...` | `443` / `80` | DoH（`POST`，默认 `/dns-query`） |
 | `quic://host[:port]` | `853` | DoQ（ALPN `doq`） |
 | `ts://出站名` | — | [Tailscale 出站](/docs/config/outbounds/tailscale/)的 DNS，仅用于 `ns`，见[下文](#ts) |
 | `lab://host[:port]` | `53` | [特殊写法](#lab)的 UDP 查询，实验性 |
-| `system` | — | 系统解析器（仅支持 IN 类 A/AAAA） |
+| `system` 或 `local` | — | 系统解析器，仅支持 A 和 AAAA |
 
-TLS 上游支持查询参数 `?sni=<host>&ca=<path>&skip-cert-verify=true`．多个上游的查询方式由 [`ns-concurrency-policy`](#ns-concurrency-policy) 决定．`SERVFAIL`、`REFUSED`、`FORMERR` 和 `NOTIMP` 视为失败．
+`tls://`、`https://` 和 `quic://` 支持参数 `?sni=<host>&ca=<path>&skip-cert-verify=true`．`ca` 为相对路径时，以 YAML 文件所在目录为基准．`https://` 和 `http://` 的其他参数会发送给服务器．
 
-`DIRECT` 的解析结果最多缓存 `30s`．出站 DNS 套接字会自动带上 `routing-mark`．
-
-调用 `POST /cache/fakeip/flush` 会立即解除域名绑定．旧 IP 会一直隔离到原定的 `expires`．
+多个上游的查询方式由 [`ns-concurrency-policy`](#ns-concurrency-policy) 决定．`SERVFAIL`、`REFUSED`、`FORMERR` 和 `NOTIMP` 视为失败．内核为 `DIRECT` 解析的地址最多缓存 `30s`．
 
 ### `ts://`
 
@@ -431,4 +442,4 @@ dns:
 - `dns.enable: true`．
 - `/etc/resolv.conf` 指向 `127.0.0.53` 或 `127.0.0.54`．
 
-内核通过 `/run/dbus/system_bus_socket` 为 TUN link 注册 DNS 和路由域 `~.`，认证方式为 SASL EXTERNAL，不依赖 `resolvectl`．`systemd-resolved` 重启后会自动重新注册．正常退出时调用 `RevertLink` 还原．
+之后系统的所有查询都会发送到内置 DNS．内核通过 D-Bus 完成设置，不需要 `resolvectl`．`systemd-resolved` 重启后会重新设置，正常退出时还原．

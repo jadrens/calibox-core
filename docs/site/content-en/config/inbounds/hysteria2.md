@@ -10,51 +10,53 @@ tag: inbounds
 
 ```yaml
 inbounds:
-  - name: local-hy2
-    type: hy2
-    listen: '0.0.0.0:443'
-    # interface-name: eth0      # bind to one interface
-    users:
-      - auth: user_1
-      # - user: alice           # or refer to the top-level users
-    enable-udp: true
-    udp-idle-timeout: 60
-    enable-zero-rtt: false
-    # hop-ports: '20000-20010'  # port hopping
-    tls:
+  - name: local-hy2                             # Unique name. Required
+    type: hy2                                   # Required
+    listen: '0.0.0.0:443'                       # IP:port or a list, UDP. Required
+    # interface-name: eth0                      # Bind to one interface. Default: not bound
+    users:                                      # At least one
+      - auth: '<auth password>'                 # Password of the client
+      # - user: alice                           # Or refer to the top-level users
+    # enable-udp: true                          # Relay UDP. Default: true
+    # udp-idle-timeout: 60                      # Seconds, 2-600. Default: 60
+    # enable-zero-rtt: false                    # Accept data in the first packet. Default: false
+    # hop-ports: '20000-20010'                  # More ports for port hopping. Default: none
+    <!-- quote: yaml-hy2-quic -->
+    #   disable-chrome-parrot: true             # Only for clients, so only true is possible. Default: true
+
+    tls:                                          # Required
       <!-- quote: yaml-tls-server -->
+      # alpn: [h3]                                # Default: [h3]
 
-    security:
-      type: none
+    # security:                                 # Default: type none
+    #   type: none                              # none | obfs | masque
 
-    # --- or obfuscation ---
-    # security:
+    # security:                                 # Obfuscation. Only one security is possible
     #   type: obfs
     #   config:
-    #     type: salamander
-    #     password: '<obfs password>'
-    #     max-packet-size: 1350
+    #     type: salamander                      # The only value. Required
+    #     password: '<obfs password>'           # 4-4096 bytes, same as in the client. Required
+    #     # max-packet-size: 1400               # 1208-65507. Default: no limit
 
-    # --- or look like a website ---
-    # security:
+    # security:                                 # Look like a website to others
     #   type: masque
     #   config:
-    #     type: string
-    #     content: Hello
-    #     status-code: 200
-    #     headers: { content-type: text/plain }
-    #   # config: { type: '404' }
-    #   # config: { type: file, dir: ./www }
-    #   # config: { type: proxy, url: 'http://127.0.0.1:8080', enable-rewrite-host: false, enable-x-forwarded: false, disable-cert-verify: false }
-
-    <!-- quote: yaml-hy2-quic -->
+    #     type: string                          # '404' | string | file | proxy. Default: '404'
+    #     content: Hello                        # For string. Default: empty
+    #     status-code: 200                      # For string, 200-599 except 233. Default: 200
+    #     # headers: { X-Custom: value }        # For string. Default: none
+    #     # dir: ./www                          # For file. Required there
+    #     # url: 'http://127.0.0.1:8080'        # For proxy: http, https or unix. Required there
+    #     # enable-rewrite-host: false          # For proxy. Send the Host of url. Default: false
+    #     # enable-x-forwarded: false           # For proxy. Add X-Forwarded-*. Default: false
+    #     # disable-cert-verify: false          # For proxy. Default: false
 ```
 
 A Hysteria 2 inbound, based on QUIC and HTTP3. It listens on UDP. See [Hysteria 2](/docs/protocols/hysteria2/) for protocol details.
 
 **`name`**: `string`
 
-The name of the inbound. Required. It must be unique. It is referenced by `IN-NAME`, `proxy.tun.inbound` and `proxy.system-proxy.inbound`.
+The name of the inbound. Required. It must be unique. It is referenced by `IN-NAME` and `proxy.tun.inbound`.
 
 **`type`**: `string`
 
@@ -70,7 +72,7 @@ The interface to bind to with `SO_BINDTODEVICE`. The name must be `1–15` bytes
 
 **`users`**: `list of objects`
 
-The users allowed to connect. Required. Must not be empty. Each item is either an inline `auth: string` or a `user` reference to the top-level `users`.
+The users allowed to connect. Required. Must not be empty. Each item is either `auth: string` or a `user` reference to the top-level [`users`](/docs/config/users/), whose `password` is used.
 
 **`enable-udp`**: `boolean`
 
@@ -150,12 +152,12 @@ security:
     url: 'http://127.0.0.1:8080'
 ```
 
-`config.type` decides what visitors see:
+`config.type` decides what visitors see. Without `config` it is `'404'`:
 
 | `config.type` | Visitors get | Other fields |
 | --- | --- | --- |
 | `'404'` | A 404 page | |
-| `string` | Fixed text | `content`, `status-code` (default `200`), `headers` |
+| `string` | Fixed text | `content`, `status-code` (`200–599` except `233`, default `200`), `headers` (not `connection`, `transfer-encoding` or `content-length`) |
 | `file` | A static website | `dir` |
 | `proxy` | Another website | `url` (`http://`, `https://` or `unix:`), `enable-rewrite-host`, `enable-x-forwarded`, `disable-cert-verify` |
 

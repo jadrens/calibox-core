@@ -14,9 +14,9 @@
 
 HTTP/2 服务端参数．可选．
 
-- `max-concurrent-streams`：单个连接的并发流上限．
-- `max-read-frame-size`：接收的最大帧，单位为字节．
-- `max-receive-buffer-per-connection` 和 `max-receive-buffer-per-stream`：连接级与流级接收窗口，单位为字节．
-- `send-ping-timeout`：每隔多少秒发送一次 PING．
-- `ping-timeout`：多少秒未收到 PING 响应时断开连接．
+- `max-concurrent-streams`：单个连接的并发流上限．默认为 `200`．
+- `max-read-frame-size`：接收的最大帧，单位为字节．默认为 `16384`，取值范围为 `16384–16777215`．
+- `max-receive-buffer-per-connection` 和 `max-receive-buffer-per-stream`：连接级与流级接收窗口，单位为字节．默认均为 `1048576`．
+- `send-ping-timeout`：每隔多少秒发送一次 PING．默认为 `0`，表示不发送．
+- `ping-timeout`：多少秒未收到 PING 响应时断开连接．默认为 `20`．
 - `max-decoder-header-table-size`、`max-encoder-header-table-size`、`write-byte-timeout` 和 `permit-prohibited-cipher-suites`：仅为兼容 Xray 配置而接受，不生效．

@@ -53,7 +53,7 @@ curl -X PATCH -H "Authorization: Bearer $CALIBOX_SECRET" \
 | `capture_enabled` | boolean | 记录请求 |
 | `mitm_enabled` | boolean | 解密和重写．没有 CA 时会创建 |
 
-至少需要一个字段．返回 `200` 和新的状态，字段未知或类型错误时返回 `400`．修改不会保存：重载或重启后恢复为 YAML 中的值．
+至少需要一个字段．返回 `200` 和新的状态，字段未知或类型错误时返回 `400`，无法创建 CA 时返回 `500`．修改不会保存：重载或重启后恢复为 YAML 中的值．
 
 ## `GET /capture/requests`
 
@@ -113,13 +113,29 @@ curl -H "Authorization: Bearer $CALIBOX_SECRET" \
 
 | 字段 | 说明 |
 | --- | --- |
+| `id` | 记录的编号，越新越大 |
+| `timestamp` | 请求开始的时间 |
+| `protocol` | 与筛选条件 `protocol` 相同 |
+| `method`、`scheme`、`host`、`url`、`status` | 来自请求和响应．端口不是默认值时，`host` 包含端口．非 HTTP 协议的 `method` 为 `STREAM`，`status` 为 `0`，`url` 形如 `ssh://host.example.org:22` |
 | `duration_ms` | 耗时，单位为毫秒 |
 | `mitm` | 是否解密了 HTTPS |
 | `rewritten`、`matched_rules` | 是否经过重写，以及使用的规则 |
 | `request_size`、`response_size` | 正文大小，单位为字节 |
 | `frame_count` | 记录的[帧](#get-capture-requests-id-frames)数 |
-| `metadata` | 连接的路由和来源．字段因协议而异 |
+| `metadata` | 连接的路由和来源，见下表 |
 | `error` | 错误信息，或 `null` |
+
+| `metadata` 中的字段 | 说明 |
+| --- | --- |
+| `inbound`、`outbound` | 入站和节点的名称 |
+| `chains`、`rule` | 从节点到策略组的路径，以及命中的规则 |
+| `process`、`uid`、`source` | 发起连接的应用，以及客户端的地址 |
+| `upgrade` | WebSocket 为 `websocket` |
+| `port` | 目标端口，仅非 HTTP 协议 |
+| `sni`、`alpn`、`tls_version` | 仅未解密的 TLS |
+| `client_banner`、`server_banner` | 仅 SSH |
+
+不适用的字段不返回，未知的值也可能为 `null`．`stats.connections` 和 `stats.apps` 都关闭时，路由字段中只有 `outbound`．
 
 ## `DELETE /capture/requests`
 
@@ -127,13 +143,25 @@ curl -H "Authorization: Bearer $CALIBOX_SECRET" \
 
 ## `GET /capture/requests/{id}`
 
-返回一条记录，包含请求头、响应头和正文．列表中的字段也会返回，示例中省略了大部分．
+返回一条记录，包含请求头、响应头和正文．除列表中的所有字段外，还有以下字段．
 
 ```json
 {
   "id": 16,
+  "timestamp": "2026-12-23T07:30:29.567761761Z",
+  "protocol": "http",
+  "method": "GET",
+  "scheme": "http",
+  "host": "api.example.org",
   "url": "http://api.example.org/hello",
   "status": 200,
+  "duration_ms": 21,
+  "mitm": false,
+  "rewritten": true,
+  "matched_rules": ["debug-header"],
+  "request_size": 0,
+  "response_size": 11,
+  "frame_count": 0,
   "request_headers": [["host", "api.example.org"], ["user-agent", "curl/8.24.0"], ["accept", "*/*"]],
   "request_body": null,
   "request_body_encoding": "none",
@@ -150,7 +178,17 @@ curl -H "Authorization: Bearer $CALIBOX_SECRET" \
       ["accept", "*/*"],
       ["X-Debug", "1"]
     ]
-  }
+  },
+  "metadata": {
+    "inbound": "local-mixed",
+    "outbound": "DIRECT",
+    "chains": ["DIRECT", "default"],
+    "rule": "DOMAIN-SUFFIX:example.org",
+    "process": "curl",
+    "uid": 1000,
+    "source": "127.0.0.1:47590"
+  },
+  "error": null
 }
 ```
 
@@ -161,6 +199,8 @@ curl -H "Authorization: Bearer $CALIBOX_SECRET" \
 | `*_body_encoding` | `utf8` 为文本，`base64` 为二进制，`none` 为没有记录正文 |
 | `*_body_truncated` | 正文是否超过 `max-body-size` |
 | `rewrite_diff` | 重写前后的值．仅重写过的请求返回 |
+
+`rewrite_diff` 中的名称为 `original_` 或 `rewritten_`，后接 `url`、`request_headers`、`request_body`、`response_headers` 或 `response_body`．只列出有改动的部分．
 
 ID 不存在时返回 `404`，ID 不是数字时返回 `400`．
 
@@ -199,12 +239,14 @@ ID 不存在时返回 `404`，ID 不是数字时返回 `400`．
 
 | 字段 | 说明 |
 | --- | --- |
-| `total` | 这条记录的帧数 |
+| `total` | 这条记录保留的帧数，最多 `2048`．记录中的 `frame_count` 计入所有帧 |
 | `seq` | 在记录中的序号，从 1 开始 |
 | `direction` | `c2s` 为客户端到服务器，`s2c` 为服务器到客户端 |
 | `timestamp_ms` | Unix 毫秒 |
 | `protocol_tag` | `websocket`、`tls`、`ssh` 或 `tcp` |
-| `opcode`、`fin` | WebSocket 帧类型和结束标志，其他协议为 `null` |
+| `opcode` | 仅 WebSocket：`text`、`binary`、`continuation`、`close`、`ping`、`pong` 或 `reserved` |
+| `fin` | 仅 WebSocket：是否为消息的最后一帧 |
+| `summary` | 简短的说明 |
 | `length` | 原始长度，单位为字节 |
 | `payload_base64` | 记录的数据，可能比 `length` 短 |
 | `text_preview` | 数据开头的文本，或 `null` |
@@ -221,12 +263,10 @@ ID 不存在时返回 `404`，ID 不是数字时返回 `400`．
 | `token` | string | 见[鉴权](/docs/other/webapi/requests/#jian-quan) |
 
 ```json
-{"type":"exchange","data":{"id":15,"protocol":"ws","url":"http://api.example.org/chat","status":101,"frame_count":0}}
-{"type":"frame","exchange_id":15,"data":{"exchange_id":15,"seq":1,"direction":"c2s","opcode":"text","text_preview":"hello"}}
+{"type":"exchange","data":{"id":15,"timestamp":"2026-12-23T07:29:54.779007552Z","protocol":"ws","method":"GET","scheme":"http","host":"api.example.org","url":"http://api.example.org/chat","status":101,"duration_ms":2,"mitm":false,"rewritten":false,"matched_rules":[],"request_size":0,"response_size":0,"frame_count":0,"metadata":{"inbound":"local-mixed","outbound":"DIRECT","chains":["DIRECT","default"],"rule":"DOMAIN-SUFFIX:example.org","process":"curl","uid":1000,"source":"127.0.0.1:47590","upgrade":"websocket"},"error":null}}
+{"type":"frame","exchange_id":15,"data":{"exchange_id":15,"seq":1,"direction":"c2s","timestamp_ms":1798010994780,"protocol_tag":"websocket","opcode":"text","fin":true,"summary":"WS text (5 B)","length":5,"payload_base64":"aGVsbG8=","text_preview":"hello"}}
 {"type":"lagged","skipped":12}
 ```
-
-示例中的对象有删减．
 
 | `type` | 内容 |
 | --- | --- |

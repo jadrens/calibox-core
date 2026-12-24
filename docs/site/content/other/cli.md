@@ -7,9 +7,10 @@ sidebar_position: 1
 
 ```sh
 calibox-core [-c config.yaml] [-d workdir] [-ext-ctl addr] [--check]
+calibox-core convert [options] [input]
 ```
 
-不带选项时，`calibox-core` 在前台运行，读取当前目录下的 `config.yaml`．
+不带选项时，`calibox-core` 在前台运行，读取当前目录下的 `config.yaml`．`convert` 见[转换配置](#zhuan-huan-pei-zhi)．
 
 ## 选项
 
@@ -23,6 +24,11 @@ calibox-core [-c config.yaml] [-d workdir] [-ext-ctl addr] [--check]
 | `-h`、`--help` | 输出用法后退出． |
 
 选项和值要分开写．不支持 `--config=config.yaml`，也不支持合并短选项．
+
+| 退出码 | 含义 |
+| --- | --- |
+| `0` | 正常退出，`--check` 通过，或 `convert` 成功 |
+| `1` | 任何错误，例如选项未知、配置无效或启动失败 |
 
 ### `-d`
 
@@ -56,7 +62,14 @@ calibox-core --check -c config.yaml
 配置有效时输出 `configuration valid`，退出码为 `0`．否则将错误输出到 stderr，退出码为 `1`：
 
 ```text
-Error: invalid YAML configuration at line 2, column 41: inbounds[0].listen: invalid socket address syntax
+Error: invalid YAML configuration at line 2, column 9: config.mode: unknown variant `glob`, expected one of `rule`, `global`, `direct`
+```
+
+校验也会检查配置所需的权限，因此请使用与服务相同的用户和能力运行．缺少权限时的结果取决于 [`on-unprivileged`](/docs/config/config/#config-on-unprivileged)：设为 `error` 时校验失败，设为其他处理方式时输出告警，退出码仍为 `0`：
+
+```text
+Warnings (1 privilege degradation(s)):
+  [WARN priv.port.remap] inbound:web: inbound 'web' remapped from privileged port 127.0.0.1:443 to 127.0.0.1:28443
 ```
 
 > 注意：`--check` 不会监听端口，因此端口被占用的问题要到启动时才会报错．
@@ -67,24 +80,35 @@ Error: invalid YAML configuration at line 2, column 41: inbounds[0].listen: inva
 calibox-core convert -o config.yaml profile.json
 ```
 
-转换 Clash（Mihomo）、Xray 或 sing-box 配置，自动识别格式。输入为文件；省略或写 `-` 时读取标准输入。结果通过校验后才会写出，输出文件仅所有者可读。
+转换 Clash（Mihomo）、Xray 或 sing-box 配置，自动识别格式．输入为一个文件，省略或写 `-` 时读取标准输入．结果通过校验后才会写出．已有的输出文件会被替换，仅所有者可读．
 
 | 选项 | 说明 |
 | --- | --- |
-| `-o`、`--output <path>` | 写入文件，而不是标准输出。 |
-| `--from <format>` | `clash`、`xray`、`sing-box` 或 `calibox`。默认自动识别。 |
-| `--work-dir <dir>` | 查找 `RULE-SET` 和 `LUA` 文件的目录。不指定时会略过这些规则。 |
-| `--vpn` | 用于 Android VPN 下的免 Root 运行：不使用 `1024` 以下端口和 TPROXY。 |
-| `--no-defaults` | 不补全缺少的控制器、DNS 服务器和分组。 |
-| `--no-ipv6` | 关闭 DNS 的 IPv6。 |
+| `-o`、`--output <path>` | 写入文件，而不是标准输出． |
+| `--from <format>` | `auto`、`clash`、`xray`、`sing-box` 或 `calibox`．默认为 `auto`，即自动识别． |
+| `--work-dir <dir>` | 查找 `RULE-SET` 和 `LUA` 文件的目录．不指定时会略过这些规则． |
+| `--vpn` | 用于 Android VPN 下的免 Root 运行：不使用 `1024` 以下端口和 TPROXY． |
+| `--no-defaults` | 不补全缺少的控制器、DNS 服务器和分组． |
+| `--no-ipv6` | 关闭 DNS 的 IPv6． |
+| `-h`、`--help` | 输出用法后退出． |
 
-内核不支持的内容会被略过，并在 stderr 中以 `warning:` 行列出，例如 VMess、Trojan、TUIC 节点、gRPC 传输，以及未启用 Vision 的 REALITY。如果节点的前置代理被略过，该节点也会被略过，不会改为直连。自动分组（`url-test`、`urltest`、负载均衡器）会变成 `select` 分组。TUN 设置不会转换。
+部分内容会有变化：
+
+| 输入 | 结果 |
+| --- | --- |
+| VMess、Trojan、TUIC 节点，gRPC 传输，以及核心不支持的其他内容 | 略过 |
+| Xray 和 sing-box 配置中未启用 Vision 的 REALITY | 略过 |
+| 前置代理被略过的节点 | 同样略过，不会改为直连 |
+| 自动分组（`url-test`、`urltest`、负载均衡器） | 变成 `select` 分组 |
+| TUN 设置 | 不转换 |
+
+略过的内容在 stderr 中以 `warning:` 行列出．没有剩下任何支持的节点时，不会写出结果，退出码为 `1`．
 
 ## 信号
 
 | 信号 | 作用 |
 | --- | --- |
-| `SIGHUP` | 重新加载配置文件（仅 Unix）．新配置无效时记录错误，继续使用当前配置． |
+| `SIGHUP` | 重新加载配置文件（仅 Unix）．新配置无效时记录错误，继续使用当前配置．TUN 设备由宿主系统提供时忽略此信号． |
 | `SIGTERM`、`SIGINT`（`Ctrl+C`） | 退出． |
 
 ```sh
@@ -93,8 +117,9 @@ kill -HUP "$(pidof calibox-core)"
 
 ## 环境变量
 
-**`RUST_LOG`**
-
-终端日志的过滤规则，例如 `debug` 或 `info,calibox=debug`．设置后覆盖 [`config.log-level`](/docs/config/config/)．
+| 变量 | 说明 |
+| --- | --- |
+| `RUST_LOG` | 终端日志的过滤规则，例如 `debug` 或 `info,calibox=debug`．设置后代替 [`config.log-level`](/docs/config/config/)．不影响 [`GET /logs`](/docs/other/webapi/streams/#get-logs)． |
+| `CALIBOX_TUN_FD` | 已打开的 TUN 设备的文件描述符．设置后代替 [`file-descriptor`](/docs/config/tun/)，需要有 `proxy.tun`． |
 
 以服务方式运行时，参考 [systemd 服务模板](/docs/other/architecture/#systemd-fu-wu-mu-ban)．

@@ -57,11 +57,14 @@ Returns the active connections and the traffic totals. A normal HTTP request get
 | `uploadTotal`, `downloadTotal` | Traffic of active and closed connections |
 | `inbounds`, `outbounds` | The same traffic by inbound and by node |
 | `id` | Number as a string, unique while the core runs |
+| `start` | Time when the connection was opened |
+| `upload`, `download` | Traffic of this connection |
 | `chains` | The path from node to group: the first entry is the node, the last one the group named in the rule |
 | `rule`, `rulePayload` | The rule that matched. Empty if none did, for example in `global` mode |
 | `metadata.network` | `tcp`, `udp` or `icmp` |
 | `metadata.type`, `metadata.inboundName` | Name of the inbound |
-| `metadata.host` | Destination, a domain or an IP |
+| `metadata.sourceIP`, `sourcePort` | Address of the client |
+| `metadata.host`, `destinationPort` | Destination, a domain or an IP, and its port |
 | `metadata.destinationIP` | Destination if `host` is an IP, otherwise empty |
 | `metadata.sniffHost` | Domain found by the [sniffer](/docs/config/sniffer/), otherwise empty |
 | `metadata.process`, `processPath`, `uid` | The app that opened the connection. Empty or `null` if unknown or [not looked up](/docs/config/perf/#perf-route) |
@@ -113,9 +116,10 @@ Returns traffic by node, inbound, user, domain and app. The Clash API has no suc
 | `uploadTotal`, `downloadTotal` | Traffic of active and closed connections |
 | `activeConnections`, `closedConnections`, `totalConnections` | Number of connections |
 | `outbounds`, `inbounds`, `users`, `domains`, `apps` | Lists sorted by traffic, highest first |
-| `key` | Name of the entry |
+| `key` | Name of the entry. In `domains` also an IP, if no domain is known. In `apps` it is `unknown` if the app is not known |
+| `upload`, `download` | Traffic of the entry |
 | `connections`, `active` | All connections of the entry, and those still open |
-| `uid`, `process` | Only in `apps`. `uid` is `null` if unknown |
+| `process`, `uid` | Only in `apps`. If unknown, `process` is empty and `uid` is `null` |
 
 `users`, `domains` and `apps` hold up to [`stats-max-buckets`](/docs/config/perf/) entries each. Traffic beyond that is counted under `(other)`.
 
@@ -154,7 +158,9 @@ Returns the usage of the global [users](/docs/config/users/). The Clash API has 
 
 | Field | Description |
 | --- | --- |
+| `name` | Name of the user |
 | `id` | `id` from the configuration as a string, or `null` |
+| `upload`, `download` | Traffic of the user |
 | `limit` | `traffic-limit` in bytes, or `null` |
 | `remaining` | Bytes left, or `null` without a limit |
 | `active` | Open sessions |

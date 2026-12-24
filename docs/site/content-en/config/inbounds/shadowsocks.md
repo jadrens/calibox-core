@@ -10,59 +10,54 @@ tag: inbounds
 
 ```yaml
 inbounds:
-  - name: local-ss
-    type: ss                # or ss2022
-    listen: '127.0.0.1:17895'
-    # interface-name: eth0  # bind to one interface
-    cipher: aes-128-gcm     # 2022-blake3-aes-128-gcm and others for ss2022
-    password: '<password>'  # a Base64 key for ss2022
-    # user: alice           # instead of password, refers to the top-level users
-    enable-udp: true
-    enable-tfo: false
+  - name: local-ss                              # Unique name. Required
+    type: ss                                    # ss | ss2022. Required
+    listen: '127.0.0.1:17895'                   # IP:port or a list. Required
+    # interface-name: eth0                      # Bind to one interface. Default: not bound
+    cipher: aes-128-gcm                         # See cipher below. Required
+    password: '<password>'                      # A Base64 key for ss2022
+    # user: alice                               # Instead of password, refers to the top-level users
+    # enable-udp: true                          # Native UDP and UoT. Default: true
+    # enable-tfo: false                         # TCP Fast Open. Default: false
 
-    # --- the transport is TCP by default, or simple-obfs ---
-    # transport:
+    # transport:                                # Default: type tcp
+    #   type: tcp                               # Plain TCP, no config
+
+    # transport:                                # simple-obfs. Only one transport is possible
     #   type: tcp-plug-obfs
     #   config:
-    #     mode: http        # http | tls
-    #     host: cover.example.org
-    #     uri: /
+    #     mode: http                            # http | tls. Default: http
 
-    # --- or v2ray-plugin ---
-    # transport:
+    # transport:                                # v2ray-plugin
     #   type: ws-plug-v2ray
     #   config:
-    #     host: ws.example.org
-    #     path: /ws
-    #     tls: true
-    #     certificate: ./certs/fullchain.pem
-    #     private-key: ./certs/key.pem
-    #     mode: websocket
+    #     host: ws.example.org                  # Only accept this Host. Default: any
+    #     path: /ws                             # Same as in the client. Default: /, any path
+    #     mode: websocket                       # The only value. Default: websocket
+    #     mux: false                            # The only value. Default: false
+    #     tls: false                            # Default: false
+    #     # certificate: ./certs/fullchain.pem  # File or PEM text. Required with tls: true
+    #     # private-key: ./certs/key.pem        # File or PEM text. Required with tls: true
 
-    # --- or an external SIP003 plugin ---
-    # transport:
+    # transport:                                # External SIP003 plugin
     #   type: tcp-plug-sip003
     #   config:
-    #     plugin: /usr/local/bin/my-plugin
-    #     opts: 'mode=example'
+    #     plugin: /usr/local/bin/my-plugin      # Executable. Required
+    #     # opts: 'mode=example'                # Options for the plugin. Default: none
 
-    # --- or ADTP ---
-    # transport:
-    #   type: adtp-udp      # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun
+    # transport:                                # ADTP, for lossy links
+    #   type: adtp-udp                          # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun
     #   config:
+    #     cipher: none                          # none | auto | auto-fast | other ciphers. Default: none
     #     <!-- quote: yaml-adtp-common -->
     #     <!-- quote: yaml-adtp-server -->
-
-    # --- or plain TCP, written out ---
-    # transport:
-    #   type: tcp
 ```
 
 `ss` is SIP004 AEAD and `ss2022` is SIP022. Both use the same fields. They differ only in the values of `cipher` and the format of `password`. See [Shadowsocks](/docs/protocols/shadowsocks/) for protocol details.
 
 **`name`**: `string`
 
-The name of the inbound. Required. It must be unique. It is referenced by `IN-NAME`, `proxy.tun.inbound` and `proxy.system-proxy.inbound`.
+The name of the inbound. Required. It must be unique. It is referenced by `IN-NAME` and `proxy.tun.inbound`.
 
 **`type`**: `string`
 
@@ -74,7 +69,7 @@ The address to listen on, written as `IP:port`. Required. [Several ports](/docs/
 
 **`interface-name`**: `string`
 
-The interface to bind to with `SO_BINDTODEVICE`. The name must be `1–15` bytes long. Optional. Requires `CAP_NET_RAW`. Inbounds on different interfaces can use the same port.
+The interface to bind to with `SO_BINDTODEVICE`. The name must be `1–15` bytes long. Optional. Requires `CAP_NET_RAW`. Inbounds on different interfaces can use the same port. With `adtp-ftcp-*`, use `ebpf-iface` or `tun-name` instead.
 
 **`cipher`**: `string`
 
@@ -101,7 +96,7 @@ openssl rand -base64 16
 
 **`user`**: `string` | `object`
 
-A reference to an entry in the top-level `users`. Optional. Cannot be used with `password`.
+A reference to an entry in the top-level [`users`](/docs/config/users/), whose `password` is used. Optional. Cannot be used with `password`.
 
 **`enable-udp`**: `boolean`
 
@@ -143,21 +138,11 @@ transport:
   type: tcp-plug-obfs
   config:
     mode: http
-    host: cover.example.org
-    uri: /
 ```
 
 **`mode`**: `string`
 
-What the traffic looks like. Available values: `http`, `tls`. Default value is `http`.
-
-**`host`**: `string`
-
-The domain used for the disguise.
-
-**`uri`**: `string`
-
-The request path in `http` mode. Default value is `/`.
+What the traffic looks like. Must be the same as in the client. Available values: `http`, `tls`. Default value is `http`.
 
 ### `type: ws-plug-v2ray`
 
@@ -174,11 +159,11 @@ transport:
 
 **`host`**: `string`
 
-The domain of the WebSocket request.
+Only accept requests for this `Host`. Others get `404`. Optional. If not specified, every `Host` is accepted.
 
 **`path`**: `string`
 
-The WebSocket path. It must match on both ends. Default value is `/`.
+The WebSocket path. It must match on both ends. Default value is `/`, which accepts every path.
 
 **`tls`**: `boolean`
 
@@ -191,6 +176,10 @@ The certificate and private key, as file paths or inline PEM. Required with `tls
 **`mode`**: `string`
 
 Always `websocket`. Can be omitted.
+
+**`mux`**: `boolean`
+
+Can only be `false`. Can be omitted.
 
 ### `type: tcp-plug-sip003`
 

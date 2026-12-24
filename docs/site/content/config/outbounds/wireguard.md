@@ -10,19 +10,19 @@ tag: outbounds
 
 ```yaml
 outbounds:
-  - name: upstream-wg
-    type: wireguard
-    server: wg.example.org
-    port: 51820
-    private-key: '<客户端私钥>'
-    public-key: '<服务端公钥>'
-    # preshared-key: '<Base64 密钥>'
-    addresses: [10.0.0.2/32, 'fd00::2/128']
-    # dns: ['tls://1.1.1.1']            # 通过隧道解析域名
-    mtu: 1420
-    persistent-keepalive: 0
-    reserved: [0, 0, 0]
-    enable-udp: true
+  - name: upstream-wg                           # 名称，不能重复．必填
+    type: wireguard                             # 必填
+    server: wg.example.org                      # 域名或 IP．必填
+    port: 51820                                 # 1-65535．必填
+    private-key: '<client private key>'         # 由 wg genkey 生成．必填
+    public-key: '<server public key>'           # 必填
+    # preshared-key: '<Base64 key>'             # 与服务端相同．默认：无
+    addresses: [10.0.0.2/32, 'fd00::2/128']     # 最多一个 IPv4 和一个 IPv6．必填
+    # dns: ['tls://198.51.100.53']              # 通过隧道查询．默认：隧道外的 dns.proxy-ns
+    # mtu: 1420                                 # 隧道内的最大包长，1280-9000．默认：1420
+    # persistent-keepalive: 0                   # 保活间隔秒数．默认：0，不发送
+    # reserved: [0, 0, 0]                       # 三个字节，仅在服务商要求时填写．默认：[0, 0, 0]
+    # enable-udp: true                          # 默认：true
     <!-- quote: yaml-dial -->
 ```
 

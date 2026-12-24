@@ -10,14 +10,14 @@ tag: outbounds
 
 ```yaml
 outbounds:
-  - name: corp-http
-    type: http
-    server: proxy.example.org
-    port: 8080
-    auth:          # omit for no authentication
-      username: app
-      password: '<password>'
-    # user: alice  # instead of auth, refers to the top-level users
+  - name: corp-http                             # Unique name. Required
+    type: http                                  # Required
+    server: proxy.example.org                   # Domain or IP. Required
+    port: 8080                                  # 1-65535. Required
+    # auth:                                     # Default: no authentication
+    #   username: app                           # Required
+    #   password: '<password>'                  # Required
+    # user: alice                               # Instead of auth, refers to the top-level users
     <!-- quote: yaml-dial -->
 ```
 
@@ -59,7 +59,7 @@ The upstream outbound or `dialer` group used to reach this outbound. Optional. `
 
 **`allowed-dialer-group`**: `list of strings`
 
-The `dialer` groups that `PUT /dialers/{name}` may select for this outbound. Optional. `[]` forbids runtime overrides, and `null` is not allowed.
+The `dialer` groups that `PUT /dialers/{name}` may select for this outbound. If not specified, all `dialer` groups are allowed. `[]` forbids runtime overrides, and `null` is not allowed.
 
 **`auth`**: [`object`](#auth)
 
@@ -67,7 +67,7 @@ The credentials for Basic authentication. Optional. Cannot be used with `user`.
 
 **`user`**: `string` | `object`
 
-A reference to an entry in the top-level `users`. Optional.
+A reference to an entry in the top-level [`users`](/docs/config/users/). Optional. Cannot be used with `auth`. Its `username` and `short-password` are used. Without them, `name` and `password` are used.
 
 ## `auth`
 
@@ -79,7 +79,7 @@ auth:
 
 **`username`**: `string`
 
-The username. Required.
+The username. Required. Cannot contain `:`.
 
 **`password`**: `string`
 
