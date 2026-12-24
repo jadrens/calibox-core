@@ -31,6 +31,31 @@ const snifferDetectTcp: Diagram = {
           detail: { zh: "或 HTTP/2 前言 PRI * HTTP/2.0", en: "or the HTTP/2 preface PRI * HTTP/2.0" },
         },
         {
+          name: "bittorrent",
+          test: { zh: "以 13 BitTorrent protocol 开头？", en: "Starts with 13 BitTorrent protocol?" },
+          detail: { zh: "节点之间的握手", en: "the handshake of a peer" },
+        },
+        {
+          name: "rdp",
+          test: { zh: "以 03 00 开头，第 5 字节为 E0？", en: "Starts with 03 00, and byte 5 is E0?" },
+          detail: { zh: "远程桌面的连接请求", en: "a connection request of Remote Desktop" },
+        },
+        {
+          name: "smb",
+          test: { zh: "第 4 字节起为 FF SMB 或 FE SMB？", en: "FF SMB or FE SMB at byte 4?" },
+          detail: { zh: "第一条消息", en: "the first message" },
+        },
+        {
+          name: "mqtt",
+          test: { zh: "以 10 开头，长度之后为 MQTT？", en: "Starts with 10, and MQTT after the length?" },
+          detail: { zh: "CONNECT 包", en: "a CONNECT packet" },
+        },
+        {
+          name: "postgres",
+          test: { zh: "加密请求，或版本 3 的会话？", en: "A request for encryption, or a session of version 3?" },
+          detail: { zh: "第 4 字节起为 04 D2 16 2F 或 00 03 00", en: "04 D2 16 2F or 00 03 00 at byte 4" },
+        },
+        {
           name: "stun",
           test: { zh: "第 4 字节起为 21 12 A4 42？", en: "21 12 A4 42 at byte 4?" },
           detail: { zh: "并且长度是 4 的倍数", en: "and a length that is a multiple of 4" },
