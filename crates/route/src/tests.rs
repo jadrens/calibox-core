@@ -566,7 +566,7 @@ fn route_cache_hits_and_misses_and_dns_not_cached() {
 }
 
 #[test]
-fn route_cache_disabled_for_lua_and_src_port() {
+fn route_cache_leaves_out_lua_and_src_port() {
     let dir = tempfile::tempdir().unwrap();
     let perf = RoutePerf {
         route_cache_min: 4,
@@ -601,12 +601,12 @@ fn route_cache_disabled_for_lua_and_src_port() {
         perf,
     )
     .unwrap();
-    assert!(lua_router.cache.is_none());
     assert_eq!(
         lua_router.select(&ctx_with("example.com", None, "127.0.0.1:1000")),
         Some("LUA_TARGET".into())
     );
-    assert_eq!(lua_router.cache_metrics(), (0, 0, 0, 0));
+    // What a script decides is not cached.
+    assert_eq!(lua_router.cache_metrics().0, 0);
 }
 
 #[test]

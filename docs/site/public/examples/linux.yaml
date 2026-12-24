@@ -8,11 +8,14 @@
 
 # perf:                                         # [可选] 性能档位、匹配算法、缓存与 SIMD 加速配置（字段默认为 profile，即跟随所选档位）
 #   profile: client                             # 性能预设档位：low-mem（别名 low-memory）| low-compute | client-lite | client（默认，别名 balanced）| client-heavy | server-lite | server | server-heavy | max-throughput | dynamic
-#   route:                                      # 何时查询规则需要的信息：on-demand（默认，连接匹配到需要的规则时）| always | off
-#     find-process: on-demand                   # 进程名和路径（查询其他用户的进程名需 root 或 CAP_SYS_PTRACE）
-#     find-uid: on-demand                       # UID
-#     find-gid: on-demand                       # GID
-#     find-geoasn: on-demand                    # ASN 数据库（off 时忽略含 IP-ASN 的规则）
+#   route:                                      # 何时查询或加载规则需要的信息：on-demand（默认，连接匹配到需要的规则时）| always | off
+#     find-socket: on-demand                    # UID，套接字标记；find-process 也需要它
+#     find-process: on-demand                   # 进程名、路径和 GID（查询其他用户的进程名需 root 或 CAP_SYS_PTRACE）
+#     load-asndata: on-demand                   # ASN 数据库（off 时忽略含 IP-ASN 的规则）
+#     load-geoip: on-demand                     # GeoIP 数据（off 时忽略含 DST-GEOIP、SRC-GEOIP 的规则）
+#     load-geosite: on-demand                   # GeoSite 数据（off 时忽略含 GEOSITE 的规则）
+#     geoip-load-mode: profile                  # GeoIP 数据占用内存的方式：standard | low-mem
+#     geosite-load-mode: profile                # GeoSite 数据占用内存的方式：standard | low-mem
 #   sniff:                                      # 何时识别连接的协议（PROTOCOL 规则支持的所有协议，需 sniffer.enable）
 #     find-server-first-protocol: on-demand     # on-demand（默认，连接匹配到 PROTOCOL 或 LUA 规则时，服务端先发送数据时可能需要等待）| always | off
 #   ip-matcher: profile                         # IP 规则匹配器：binary-search | dir24-8

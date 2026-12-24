@@ -20,7 +20,7 @@ use regex::{RegexSet, RegexSetBuilder};
 use crate::cache::{RouteCacheKey, coarse_now};
 use crate::domain_set::{Labels, hash_name};
 use crate::predicate::prepare_flow;
-use crate::{Context, Entry, Flow, MatchOutcome, OwnerLookup, Pattern, Predicate, Router, Rule, RuleInfo};
+use crate::{Context, Entry, Flow, Load, MatchOutcome, OwnerLookup, Pattern, Predicate, Router, Rule, RuleInfo};
 
 /// No rule.
 const NONE: usize = usize::MAX;
@@ -207,6 +207,8 @@ pub enum Step {
     Owner(OwnerLookup),
     /// Detect the application protocol, then call [`Evaluation::set_protocol`].
     Protocol,
+    /// Run this, then go on. It only happens once for each data.
+    Load(Load),
     /// Look the domain up, then call [`Evaluation::set_ip`].
     Resolve,
     /// No rule matches.
@@ -222,6 +224,9 @@ pub struct Evaluation<'a> {
     ip: Option<IpAddr>,
     resolved: bool,
     asn: Cell<Option<Option<u32>>>,
+    load: Cell<Option<Load>>,
+    /// A script decided something, and its decisions are not cached.
+    scripted: bool,
     owner: Owner,
     known: OwnerLookup,
     protocol: Option<Option<&'static str>>,
@@ -257,6 +262,8 @@ impl Router {
             ip,
             resolved: false,
             asn: Cell::new(None),
+            load: Cell::new(None),
+            scripted: false,
             owner,
             known,
             protocol: ctx.origin.protocol.map(Some),
@@ -336,6 +343,7 @@ impl<'a> Evaluation<'a> {
             ip: self.ip,
             resolved: self.resolved,
             asn: &self.asn,
+            load: &self.load,
         };
         let enter = |block: &'a Block| Position {
             block,
@@ -374,13 +382,18 @@ impl<'a> Evaluation<'a> {
             let (rule, info) = &block.entries[first];
             if first == next {
                 if let Rule::Static(condition) | Rule::Sub(condition, _) = rule {
+                    flow.load.take();
                     match condition.eval(&flow, true) {
                         MatchOutcome::Matched => {}
                         MatchOutcome::NotMatched => {
                             at.next += 1;
                             continue;
                         }
-                        // The same rule is checked again afterwards.
+                        // The same rule is checked again afterwards. Data comes first, because it is
+                        // only loaded once and can make the rest unnecessary.
+                        MatchOutcome::Need(need) if need.data => {
+                            return Ok(Step::Load(flow.load.take().context("no data to load")?));
+                        }
                         MatchOutcome::Need(need) if need.owner.any() => {
                             return Ok(Step::Owner(need.owner));
                         }
@@ -398,6 +411,7 @@ impl<'a> Evaluation<'a> {
                         return Ok(Step::Protocol);
                     }
                     at.next += 1;
+                    self.scripted = true;
                     let scripts = router.scripts.as_ref().context("missing Lua runtime")?;
                     if let Some(target) = scripts.select(function, &flow, &info.target)? {
                         return Ok(Step::Matched(target, info.clone()));
@@ -411,7 +425,10 @@ impl<'a> Evaluation<'a> {
                     continue;
                 }
             }
-            if let (Some(cache), Some((key, now))) = (&router.cache, self.cache_key.take()) {
+            // Without a script, the same rules decide every connection with this key.
+            if let (Some(cache), Some((key, now))) = (&router.cache, self.cache_key.take())
+                && !self.scripted
+            {
                 cache.insert(key, &info.target, info.clone(), now);
             }
             return Ok(Step::Matched(info.target.clone(), info.clone()));
@@ -566,6 +583,7 @@ mod tests {
                     owner: &owner,
                     known: OwnerLookup::ALL,
                     protocol: Some(protocol),
+                    load: &Cell::new(None),
                     labels: &domain.as_deref().map(Labels::new).unwrap_or_default(),
                     domain: domain.as_deref(),
                     ip,
@@ -592,6 +610,7 @@ mod tests {
                             assert!(!std::mem::replace(&mut detected, true), "detected twice");
                             evaluation.set_protocol(protocol);
                         }
+                        Step::Load(load) => load.run().unwrap(),
                         Step::Resolve => {
                             assert!(!std::mem::replace(&mut resolved, true), "resolved twice");
                             evaluation.set_ip(answer);
@@ -649,6 +668,7 @@ mod tests {
                         steps += "protocol ";
                         evaluation.set_protocol(protocol);
                     }
+                    Step::Load(_) => unreachable!(),
                     Step::Resolve => {
                         steps += "dns ";
                         evaluation.set_ip("192.0.2.1".parse().ok());

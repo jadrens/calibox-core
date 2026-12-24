@@ -7,10 +7,10 @@ use anyhow::{Context, Result, bail, ensure};
 use calibox_qos::RuleQos;
 use regex::RegexBuilder;
 
-use crate::geo::{Asn, Database, GeoData, asn_numbers};
+use crate::geo::{Asn, GeoData, asn_numbers};
 use crate::ruleset::RuleSet;
 use crate::predicate::{IpTest, OriginTest, ip_bits};
-use crate::{OwnerLookup, Pattern, Predicate, RoutePerf};
+use crate::{Ignored, LoadTime, OwnerLookup, Pattern, Predicate, RoutePerf};
 
 pub(super) struct Parser<'a> {
     pub(super) lookup: OwnerLookup,
@@ -19,9 +19,9 @@ pub(super) struct Parser<'a> {
     pub(super) ingress: bool,
     /// Whether a rule needs the application protocol.
     pub(super) protocol: bool,
-    pub(super) ignored: Vec<String>,
-    /// Whether the rule being read needs the ASN database although it is not used.
-    needs_ignored_asn: bool,
+    pub(super) ignored: Vec<Ignored>,
+    /// The setting that switched off some data of the rule being read.
+    switched_off: Option<&'static str>,
     data_dir: &'a Path,
     geo: GeoData,
     sets: HashMap<String, Arc<RuleSet>>,
@@ -36,7 +36,7 @@ impl<'a> Parser<'a> {
             ingress: false,
             protocol: false,
             ignored: Vec::new(),
-            needs_ignored_asn: false,
+            switched_off: None,
             geo: GeoData::new(perf),
             sets: HashMap::new(),
         }
@@ -55,25 +55,25 @@ impl<'a> Parser<'a> {
     /// `None` if the entry is ignored.
     pub(super) fn set_entry(&mut self, line: &str) -> Result<Option<Predicate>> {
         // The set can be a part of a rule that is ignored itself.
-        let outer = std::mem::take(&mut self.needs_ignored_asn);
+        let outer = self.switched_off.take();
         let (rule, _) = self.parse(line, false, 0, true)?;
         let ignored = self.take_ignored(line);
-        self.needs_ignored_asn = outer;
+        self.switched_off = outer;
         Ok((!ignored).then_some(rule))
     }
 
     /// Whether the rule just read has to be left out. Only a whole rule can be: without the
     /// condition, the rest of it would match something else.
     pub(super) fn take_ignored(&mut self, line: &str) -> bool {
-        let ignored = std::mem::take(&mut self.needs_ignored_asn);
-        if ignored {
-            self.ignored.push(line.to_owned());
-        }
-        ignored
+        let setting = self.switched_off.take();
+        self.ignored.extend(setting.map(|setting| Ignored { rule: line.to_owned(), setting }));
+        setting.is_some()
     }
 
-    pub(super) fn asn_database(&mut self) -> Result<Arc<Database>> {
-        self.geo.asn_database(self.data_dir)
+    /// Stands for a condition without its data. Its rule is left out.
+    fn switch_off(&mut self, setting: &'static str) -> Predicate {
+        self.switched_off = Some(setting);
+        Predicate::Any(Vec::new())
     }
 
     fn parse<'s>(
@@ -149,11 +149,10 @@ impl<'a> Parser<'a> {
             }
             "IP-ASN" | "SRC-IP-ASN" => {
                 let numbers = asn_numbers(value)?;
-                if self.perf.ignore_asn {
-                    self.needs_ignored_asn = true;
-                    Predicate::Any(Vec::new())
+                if self.perf.load_asndata == LoadTime::Off {
+                    self.switch_off("load-asndata")
                 } else {
-                    let db = self.asn_database()?;
+                    let db = self.geo.asn_database(self.data_dir)?;
                     Predicate::Ip {
                         test: IpTest::Asn(Asn { db, numbers }),
                         source,
@@ -204,11 +203,19 @@ impl<'a> Parser<'a> {
                 );
                 Predicate::Protocol(names)
             }
+            // `lan` needs no file.
+            "DST-GEOIP" | "SRC-GEOIP"
+                if self.perf.load_geoip == LoadTime::Off
+                    && !value.trim_start_matches('!').eq_ignore_ascii_case("lan") =>
+            {
+                self.switch_off("load-geoip")
+            }
             "DST-GEOIP" | "SRC-GEOIP" => Predicate::GeoIp {
                 matcher: self.geo.ip(self.data_dir, value)?,
                 source,
                 no_resolve,
             },
+            "GEOSITE" if self.perf.load_geosite == LoadTime::Off => self.switch_off("load-geosite"),
             "GEOSITE" => {
                 let (set, invert) = self.geo.site(self.data_dir, value)?;
                 Predicate::GeoSite(set, invert)

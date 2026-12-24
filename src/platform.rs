@@ -95,6 +95,15 @@ pub fn notify_stopping() {
     sd_notify("STOPPING=1\nSTATUS=Shutting down\n");
 }
 
+/// What to find out besides the socket itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Inspect {
+    Nothing,
+    /// Known without the process if eBPF recorded it.
+    Gid,
+    Process,
+}
+
 pub trait Platform: Send + Sync {
     fn system_hosts(&self) -> Result<String>;
     fn owner(
@@ -102,7 +111,7 @@ pub trait Platform: Send + Sync {
         source: SocketAddr,
         target: Option<SocketAddr>,
         network: &str,
-        inspect_process: bool,
+        inspect: Inspect,
     ) -> Option<SocketOwner>;
     /// The same if it is known within microseconds, so that no other thread has to do it.
     fn owner_quick(
@@ -110,7 +119,7 @@ pub trait Platform: Send + Sync {
         _source: SocketAddr,
         _target: Option<SocketAddr>,
         _network: &str,
-        _inspect_process: bool,
+        _inspect: Inspect,
     ) -> Option<SocketOwner> {
         None
     }
@@ -138,16 +147,17 @@ impl Platform for Native {
         source: SocketAddr,
         target: Option<SocketAddr>,
         network: &str,
-        inspect_process: bool,
+        inspect: Inspect,
     ) -> Option<SocketOwner> {
         #[cfg(target_os = "linux")]
         {
-            let owner = calibox_sock_owner::lookup(source, target, network, inspect_process);
+            let process = inspect == Inspect::Process;
+            let owner = calibox_sock_owner::lookup(source, target, network, process);
             if owner.is_some() {
                 return owner;
             }
         }
-        calibox_linux::socket_owner(source, target, network, inspect_process)
+        calibox_linux::socket_owner(source, target, network, inspect != Inspect::Nothing)
     }
     #[cfg(target_os = "linux")]
     fn owner_quick(
@@ -155,10 +165,11 @@ impl Platform for Native {
         source: SocketAddr,
         target: Option<SocketAddr>,
         network: &str,
-        inspect_process: bool,
+        inspect: Inspect,
     ) -> Option<SocketOwner> {
-        calibox_sock_owner::lookup(source, target, network, inspect_process).or_else(|| {
-            calibox_linux::socket_owner_quick(source, target?, network, inspect_process)
+        let process = inspect == Inspect::Process;
+        calibox_sock_owner::lookup(source, target, network, process).or_else(|| {
+            calibox_linux::socket_owner_quick(source, target?, network, inspect != Inspect::Nothing)
         })
     }
     fn system_proxy(&self, kind: &str, address: SocketAddr) -> Result<Box<dyn Send>> {
@@ -188,7 +199,7 @@ impl Platform for Native {
         _: SocketAddr,
         _: Option<SocketAddr>,
         _: &str,
-        _: bool,
+        _: Inspect,
     ) -> Option<SocketOwner> {
         None
     }
