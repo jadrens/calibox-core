@@ -1,4 +1,5 @@
-// Adapted from shoes 0.3.2 (MIT), see ../LICENSE.
+// SPDX-License-Identifier: MIT
+// Adapted from cfal/shoes 0.3.2, Copyright (c) 2021-2023 Alex Lau. See ../LICENSE.
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::agreement;
 use aws_lc_rs::hkdf::{HKDF_SHA256, Salt};
