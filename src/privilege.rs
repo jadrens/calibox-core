@@ -907,6 +907,8 @@ pub(crate) fn apply_unprivileged_policy(
                 }
             }
         } else if !caps.can_open_tun() {
+            // Wrong options are an error even if TUN is then left out.
+            tun.options.addresses()?;
             match policy.tun {
                 TunPrivilegePolicy::Error | TunPrivilegePolicy::StripRoute => {
                     bail!(
@@ -1020,36 +1022,6 @@ pub(crate) fn apply_unprivileged_policy(
                     None,
                     format!(
                         "dns ignored interface-name '{iface}' because CAP_NET_RAW is unavailable"
-                    ),
-                ));
-            }
-        }
-    }
-    if let Some(tun) = &mut cfg.proxy.tun
-        && tun.options.routing_mark != 0
-        && !caps.net_admin
-    {
-        match policy.socket_bind {
-            SocketBindPrivilegePolicy::Error => {
-                bail!(
-                    "proxy.tun routing-mark {} requires CAP_NET_ADMIN; set config.on-unprivileged.socket-bind: ignore",
-                    tun.options.routing_mark
-                );
-            }
-            SocketBindPrivilegePolicy::Ignore => {
-                mutated = true;
-                let old = tun.options.routing_mark;
-                tun.options.routing_mark = 0;
-                warnings.push(RuntimeWarning::privilege(
-                    "priv.socket_bind.ignore_mark",
-                    "socket-bind",
-                    "proxy.tun",
-                    ["CAP_NET_ADMIN"],
-                    "ignore",
-                    Some(format!("routing-mark={old}")),
-                    Some("0".to_owned()),
-                    format!(
-                        "proxy.tun ignored routing-mark {old} because CAP_NET_ADMIN is unavailable"
                     ),
                 ));
             }
@@ -1568,7 +1540,7 @@ route: ['MATCH,vless-out']
             3
         );
 
-        // 2. dns.interface-name + L4b tun.routing_mark (with auto-route: false!) under !caps.net_admin.
+        // 2. dns.interface-name is ignored. The unused TUN routing-mark needs no privilege.
         let mut cfg_l4b = parse_cfg(
             r#"
 config:
@@ -1594,13 +1566,25 @@ route: ['MATCH,DIRECT']
         let l4b_warns =
             apply_unprivileged_policy(&mut cfg_l4b, &Capabilities::unprivileged(true)).unwrap();
         assert!(cfg_l4b.dns.interface_name.is_none());
-        assert_eq!(cfg_l4b.proxy.tun.as_ref().unwrap().options.routing_mark, 0);
+        assert!(cfg_l4b.proxy.tun.is_some());
         assert!(l4b_warns
             .iter()
             .any(|w| w.code == "priv.socket_bind.ignore_interface" && w.target == "dns"));
-        assert!(l4b_warns
-            .iter()
-            .any(|w| w.code == "priv.socket_bind.ignore_mark" && w.target == "proxy.tun"));
+        assert!(l4b_warns.iter().all(|w| w.target != "proxy.tun"));
+
+        // Wrong TUN options are reported even if TUN would be left out.
+        for (options, valid) in [("stack: mixed", true), ("stack: mixed, addresses: []", false)] {
+            let mut cfg = parse_cfg(&format!(
+                r#"
+config: {{ on-unprivileged: {{ tun: disable }} }}
+inbounds: [{{ name: app, type: mixed, listen: '127.0.0.1:7890' }}]
+proxy: {{ tun: {{ inbound: app, {options} }} }}
+route: ['MATCH,DIRECT']
+"#
+            ));
+            let result = apply_unprivileged_policy(&mut cfg, &Capabilities::unprivileged(false));
+            assert_eq!(result.is_ok(), valid, "{options}");
+        }
 
         // 3. Removed inbound referenced by proxy.tun and proxy.system-proxy disables both cleanly.
         let mut cfg_dangling = parse_cfg(
