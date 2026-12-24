@@ -263,8 +263,8 @@ pub(crate) fn prepare_adtp_server_config_with_mark(
     cfg.listen_addr = address;
     if let Some(iface) = interface {
         ensure!(
-            cfg.carrier == calibox_adtp::CarrierKind::Udp,
-            "VLESS ADTP Fake-TCP transport uses ebpf-iface or tun-name instead of interface-name"
+            cfg.carrier.supports_interface_name(),
+            "VLESS ADTP eBPF and TUN Fake-TCP transports use ebpf-iface or tun-name instead of interface-name"
         );
         cfg.bind = cfg.bind.with_interface(Some(iface));
     }

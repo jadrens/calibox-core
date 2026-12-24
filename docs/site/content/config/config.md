@@ -23,6 +23,7 @@ config:
   #     action: fallback-udp                     # 必填
   #     port: 'x + 1000'                         # 新端口．默认：端口不变
   #   adtp-ftcp-tun: fallback-tcp                # 同上．默认：同 adtp-ftcp
+  #   adtp-ftcp-raw: fallback-udp                # 同上．默认：同 adtp-ftcp
   #   tun: error                                 # error | strip-route | disable．默认：同 default
   #   tproxy: error                              # error | skip．默认：同 default
   #   socket-bind: error                         # error | ignore．默认：同 default
@@ -161,6 +162,7 @@ config:
       action: fallback-udp
       port: "x + 1000"
     adtp-ftcp-tun: fallback-tcp
+    adtp-ftcp-raw: fallback-udp
     tun: disable
     tproxy: skip
     socket-bind: ignore
@@ -190,9 +192,9 @@ config:
 
 `on-conflict` 决定新端口在配置中已被使用时如何处理：`error`（默认）或 `skip`．
 
-**`adtp-ftcp` / `adtp-ftcp-mimic` / `adtp-ftcp-tun`**: `string` | `object`
+**`adtp-ftcp` / `adtp-ftcp-mimic` / `adtp-ftcp-tun` / `adtp-ftcp-raw`**: `string` | `object`
 
-缺少 `CAP_BPF`、`CAP_NET_ADMIN` 或 `/dev/net/tun`，或运行在非 Linux 平台时，如何处理 ADTP Fake-TCP．`adtp-ftcp` 是另外两项共同的默认值．
+缺少 `CAP_BPF`、`CAP_NET_ADMIN`、`CAP_NET_RAW` 或 `/dev/net/tun`，或运行在非 Linux 平台时，如何处理 ADTP Fake-TCP．`adtp-ftcp` 是另外三项共同的默认值．
 
 可选值：
 

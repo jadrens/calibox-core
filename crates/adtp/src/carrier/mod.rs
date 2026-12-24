@@ -1,7 +1,9 @@
-//! Outer packet carriers (`adtp-udp`, `adtp-ftcp-mimic`, `adtp-ftcp-tun`) exposing a
-//! 100% uniform ADTP inner packet byte stream.
+//! Outer packet carriers (`adtp-udp`, `adtp-ftcp-mimic`, `adtp-ftcp-tun`,
+//! `adtp-ftcp-raw`) exposing a 100% uniform ADTP inner packet byte stream.
 
 pub mod mimic;
+#[cfg(target_os = "linux")]
+pub mod raw;
 pub mod tun;
 #[cfg(target_os = "linux")]
 pub mod tun_nft;
@@ -68,6 +70,14 @@ pub async fn bind_carrier_with_context(
         )),
         CarrierKind::FtcpMimic => Ok(Arc::new(
             mimic::MimicCarrier::bind_with_role(bind_addr, is_server, peer_hint, opts).await?,
+        )),
+        #[cfg(target_os = "linux")]
+        CarrierKind::FtcpRaw => Ok(Arc::new(raw::RawCarrier::bind_with_role(
+            bind_addr, is_server, peer_hint, opts,
+        )?)),
+        #[cfg(not(target_os = "linux"))]
+        CarrierKind::FtcpRaw => Err(crate::error::AdtpError::Unsupported(
+            "adtp-ftcp-raw is only supported on Linux".into(),
         )),
     }
 }
