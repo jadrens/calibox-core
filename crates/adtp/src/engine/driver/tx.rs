@@ -192,7 +192,7 @@ impl ConnDriver {
                 &mut self.tx_wire_buf,
             ) {
                 tracing::debug!(cid = self.cid, error = %e, "adtp batch seal failed");
-                self.requeue_unsent(vec![frame]);
+                self.requeue_unsent(vec![frame], 0);
                 break;
             }
             let bytes = self.tx_wire_buf.len();
@@ -204,6 +204,7 @@ impl ConnDriver {
                 ack_eliciting: true,
                 is_pmtud_probe: false,
                 is_fec_repair: false,
+                retx_gen: 0,
                 frames: vec![frame],
             });
             if bytes != segment {
@@ -237,9 +238,9 @@ impl ConnDriver {
                 {
                     self.on_send_error(&e, Instant::now());
                     for unsent in remaining.rev() {
-                        self.requeue_unsent(unsent.frames);
+                        self.requeue_unsent(unsent.frames, unsent.retx_gen);
                     }
-                    self.requeue_unsent(packet.frames);
+                    self.requeue_unsent(packet.frames, packet.retx_gen);
                     break;
                 }
                 self.record_sent(packet, true, true, pacing_bps);
@@ -300,6 +301,7 @@ impl ConnDriver {
             let mut has_data_frame = false;
             let mut has_new_data = false;
             let mut has_datagram = false;
+            let mut pkt_retx_gen = 0u8;
 
             // 1) Control frames (always allowed immediately regardless of cwnd or pacer)
             while let Some(f) = self.ctrl_queue.front() {
@@ -333,7 +335,7 @@ impl ConnDriver {
 
             if pacer_ready {
                 if allow_retx {
-                    while let Some(f) = self.retransmit_queue.front() {
+                    while let Some((f, gen)) = self.retransmit_queue.front() {
                         self.tx_tmp_buf.clear();
                         f.encode(&mut self.tx_tmp_buf);
                         if self.tx_plain_buf.len() + self.tx_tmp_buf.len() > budget
@@ -347,16 +349,17 @@ impl ConnDriver {
                             let overhead = self.tx_tmp_buf.len() - data.len();
                             let max_data = budget.saturating_sub(overhead + 8);
                             if max_data > 0 && max_data < data.len() {
-                                let whole = self.retransmit_queue.pop_front().unwrap();
+                                let (whole, gen) = self.retransmit_queue.pop_front().unwrap();
                                 let (head, tail) = split_stream_frame(whole, max_data);
                                 if let Some(tail) = tail {
-                                    self.retransmit_queue.push_front(tail);
+                                    self.retransmit_queue.push_front((tail, gen));
                                 }
-                                self.retransmit_queue.push_front(head);
+                                self.retransmit_queue.push_front((head, gen));
                                 continue;
                             }
                         }
-                        let f = self.retransmit_queue.pop_front().unwrap();
+                        let (f, gen) = self.retransmit_queue.pop_front().unwrap();
+                        pkt_retx_gen = pkt_retx_gen.max(gen);
                         ack_eliciting |= f.is_ack_eliciting();
                         has_data_frame = true;
                         self.tx_plain_buf.extend_from_slice(&self.tx_tmp_buf);
@@ -449,7 +452,7 @@ impl ConnDriver {
                 &mut self.tx_wire_buf,
             ) {
                 tracing::debug!(cid = self.cid, error = %e, "adtp packet seal failed");
-                self.requeue_unsent(frames);
+                self.requeue_unsent(frames, pkt_retx_gen);
                 break;
             }
             let wire_len = self.tx_wire_buf.len();
@@ -461,6 +464,7 @@ impl ConnDriver {
                 ack_eliciting,
                 is_pmtud_probe: false,
                 is_fec_repair: false,
+                retx_gen: pkt_retx_gen,
                 frames,
             };
             if self.batch_enabled
@@ -488,10 +492,56 @@ impl ConnDriver {
                 .await
             {
                 self.on_send_error(&e, Instant::now());
-                self.requeue_unsent(packet.frames);
+                self.requeue_unsent(packet.frames, packet.retx_gen);
                 break;
             }
             self.record_sent(packet, has_data_frame, has_new_data, pacing_bps);
+
+            // On high-loss paths or stream tails, send one companion copy of a twice-lost
+            // retransmit frame (empty `frames` prevents exponential requeue amplification).
+            if pkt_retx_gen >= 2
+                && !has_new_data
+                && (self.arq.total_lost.saturating_mul(12) >= self.arq.total_phys_acked.max(1)
+                    || !self.mux.has_sendable_data())
+            {
+                let dup_pn = self.arq.alloc_pn();
+                if seal_short_packet_into(
+                    &self.tx_keys,
+                    self.cid,
+                    dup_pn,
+                    flags,
+                    &self.tx_plain_buf,
+                    &mut self.tx_wire_buf,
+                )
+                .is_ok()
+                {
+                    let dup_wire_len = self.tx_wire_buf.len();
+                    if let Err(e) = self
+                        .carrier
+                        .send_inner(self.peer_addr, &self.tx_wire_buf)
+                        .await
+                    {
+                        self.on_send_error(&e, Instant::now());
+                        break;
+                    }
+                    self.record_sent(
+                        SentPacket {
+                            pn: dup_pn,
+                            sent_at: pacer_now,
+                            bytes: dup_wire_len,
+                            ack_eliciting,
+                            is_pmtud_probe: false,
+                            is_fec_repair: false,
+                            retx_gen: 0,
+                            frames: Vec::new(),
+                        },
+                        true,
+                        false,
+                        pacing_bps,
+                    );
+                    burst_sent += 1;
+                }
+            }
 
             if protected
                 && let ModeController::Fec {
@@ -597,6 +647,7 @@ impl ConnDriver {
                 ack_eliciting: false,
                 is_pmtud_probe: false,
                 is_fec_repair: true,
+                retx_gen: 0,
                 frames: Vec::new(),
             });
         }

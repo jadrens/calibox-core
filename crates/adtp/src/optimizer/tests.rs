@@ -1593,3 +1593,31 @@ fn shallow_fifo_15ms_tail_drop_exits_startup_and_suppresses_fec() {
         opt.y()
     );
 }
+
+#[test]
+fn probe_rtt_prevents_standing_queue_from_poisoning_d0_and_adopts_real_shift() {
+    let mut opt = UtilityOptimizer::new(0, 1300, 16);
+    opt.observe_min_rtt(120_000.0);
+    for _ in 0..4 {
+        opt.on_observation(window(120.0, 12_500_000.0, 0, 200));
+    }
+    opt.phase = OptPhase::Steady;
+
+    // 1) Expired min_rtt jump to 135ms triggers ProbeRTT drain instead of shifting d0_us.
+    opt.observe_min_rtt(135_000.0);
+    assert_eq!(opt.probe_rtt_rtts, 2);
+    assert!((opt.d0_us() - 120_000.0).abs() < 1e-3);
+    // Draining reveals the true 120ms base RTT -> clears ProbeRTT and keeps d0_us at 120ms.
+    opt.on_observation(window(120.5, 8_000_000.0, 0, 120));
+    assert_eq!(opt.probe_rtt_rtts, 0);
+    assert!(opt.d0_us() <= 121_000.0);
+
+    // 2) If RTT stays genuinely elevated across the 2-window drain, adopt the route shift.
+    opt.observe_min_rtt(160_000.0);
+    assert_eq!(opt.probe_rtt_rtts, 2);
+    opt.on_observation(window(160.0, 8_000_000.0, 0, 120));
+    assert_eq!(opt.probe_rtt_rtts, 1);
+    opt.on_observation(window(160.0, 8_000_000.0, 0, 120));
+    assert_eq!(opt.probe_rtt_rtts, 0);
+    assert!(opt.d0_us() >= 158_000.0, "expected real route shift adoption, got {}", opt.d0_us());
+}

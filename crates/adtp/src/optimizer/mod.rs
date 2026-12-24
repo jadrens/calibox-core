@@ -113,6 +113,8 @@ pub struct UtilityOptimizer {
     pub(super) startup_growth_gain: f64,
     pub(super) sustained_q_rtts: u8,
     draining_queue: bool,
+    pub(super) probe_rtt_rtts: u8,
+    smoothed_raw_rate_bps: f64,
     /// Standing delay above `d0` that did not respond to a full drain episode (path jitter /
     /// cross-traffic offset, not our own queue). Subtracted from the queue estimate.
     pub(super) exo_delay_us: f64,
@@ -250,6 +252,8 @@ impl UtilityOptimizer {
             startup_growth_gain: Startup::Normal.growth_quarters() as f64 / 4.0,
             sustained_q_rtts: 0,
             draining_queue: false,
+            probe_rtt_rtts: 0,
+            smoothed_raw_rate_bps: 0.0,
             exo_delay_us: 0.0,
             drain_rtts: 0,
             drain_budget_us: 0.0,
@@ -401,12 +405,24 @@ impl UtilityOptimizer {
             return;
         }
         let rtt = min_rtt_us.max(200.0);
-        if !self.has_min_rtt || rtt < self.d0_us || rtt > self.d0_us * 1.05 + 1_000.0 {
+        if !self.has_min_rtt || rtt < self.d0_us {
             self.d0_us = rtt;
             self.has_min_rtt = true;
+            self.probe_rtt_rtts = 0;
             self.d0_win_curr_min = rtt;
             self.d0_win_prev_min = rtt;
             self.d0_win_rtts = 0;
+        } else if rtt > self.d0_us * 1.05 + 1_000.0 {
+            if self.phase == OptPhase::ColdStart || self.is_ultra_low_rtt() {
+                self.d0_us = rtt;
+                self.d0_win_curr_min = rtt;
+                self.d0_win_prev_min = rtt;
+                self.d0_win_rtts = 0;
+            } else if self.probe_rtt_rtts == 0 {
+                // Verify whether the expired min_rtt jump is our own standing queue
+                // (e.g. a 15ms shallow FIFO) or a genuine upward route shift.
+                self.probe_rtt_rtts = 2;
+            }
         }
     }
 
@@ -564,6 +580,33 @@ impl UtilityOptimizer {
         let raw_rate_sample = obs.delivery_rate_bps.max(obs.goodput_bps);
         let instant_q_us = (obs.rtt_us - self.d0_us - exo_us).max(0.0);
         let is_app_lim = raw_app_lim && eff_q_us < (8_000.0_f64).max(0.10 * self.d0_us);
+        if self.probe_rtt_rtts > 0 {
+            if obs.rtt_us <= self.d0_us * 1.04 + 1_500.0 {
+                self.d0_us = self.d0_us.min(obs.rtt_us.max(200.0));
+                self.probe_rtt_rtts = 0;
+            } else {
+                self.probe_rtt_rtts -= 1;
+                if self.probe_rtt_rtts == 0 {
+                    // Drain completed and RTT remained elevated: genuine upward route shift.
+                    self.d0_us = standing_rtt_us.min(obs.rtt_us).max(200.0);
+                    self.d0_win_curr_min = self.d0_us;
+                    self.d0_win_prev_min = self.d0_us;
+                    self.d0_win_rtts = 0;
+                    self.sustained_q_rtts = 0;
+                }
+            }
+        }
+        if !is_app_lim && raw_rate_sample > 1000.0 {
+            self.smoothed_raw_rate_bps = if self.smoothed_raw_rate_bps <= 1000.0
+                || self.phase == OptPhase::ColdStart
+                || self.probing_bw
+                || self.probe_pending > 0
+            {
+                raw_rate_sample
+            } else {
+                0.50 * self.smoothed_raw_rate_bps + 0.50 * raw_rate_sample
+            };
+        }
         if !v2
             || self.is_ultra_low_rtt()
             || self.phase != OptPhase::ColdStart
@@ -605,10 +648,23 @@ impl UtilityOptimizer {
                 let comp = loss_pre.min(max_comp);
                 raw_rate_sample / (1.0 - comp)
             } else if unqueued && base_p >= 0.02 && (!is_high_jitter || base_p >= 0.03) {
-                let comp = loss_pre
-                    .clamp(p_comp * 0.80, (p_comp * 1.05 + 0.01).min(0.50))
-                    .min(loss_pre.max(p_comp));
-                raw_rate_sample / (1.0 - comp)
+                let steady_raw = if base_p >= 0.08
+                    && !self.probing_bw
+                    && self.probe_pending == 0
+                    && self.smoothed_raw_rate_bps > 1000.0
+                {
+                    raw_rate_sample.min(self.smoothed_raw_rate_bps * 1.015)
+                } else {
+                    raw_rate_sample
+                };
+                let comp = if base_p >= 0.08 {
+                    p_comp
+                } else {
+                    loss_pre
+                        .clamp(p_comp * 0.80, (p_comp * 1.05 + 0.01).min(0.50))
+                        .min(loss_pre.max(p_comp))
+                };
+                steady_raw / (1.0 - comp)
             } else if base_p >= 0.03 && raw_excess_us <= (15_000.0_f64).max(0.15 * self.d0_us) {
                 let comp = loss_pre.min(p_comp * 0.95);
                 raw_rate_sample / (1.0 - comp)
@@ -1068,7 +1124,11 @@ impl UtilityOptimizer {
             } else {
                 self.startup_min_loss.unwrap_or(0.05)
             };
-            let loss_ceiling = (1.5 * base_min_loss + 0.05).max(0.12);
+            let loss_ceiling = if base_min_loss >= 0.08 {
+                (1.85 * base_min_loss + 0.12).min(0.50)
+            } else {
+                (1.5 * base_min_loss + 0.05).max(0.12)
+            };
             self.startup_loss_random = rate_grew
                 && eff_q_us < 4_000.0
                 && instant_q_us < 6_000.0

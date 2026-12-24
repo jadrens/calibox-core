@@ -194,6 +194,8 @@ pub struct SentPacket {
     pub is_pmtud_probe: bool,
     /// True for FEC repair packets (not retransmitted by ARQ).
     pub is_fec_repair: bool,
+    /// Retransmission generation (`0` = original transmission, incremented on each recovery).
+    pub retx_gen: u8,
     /// Retransmittable frames carried in this packet.
     pub frames: Vec<Frame>,
 }
@@ -1160,6 +1162,7 @@ mod tests {
                 ack_eliciting: true,
                 is_pmtud_probe: false,
                 is_fec_repair: false,
+                retx_gen: 0,
                 frames: vec![Frame::Ping],
             });
         }
@@ -1198,6 +1201,7 @@ mod tests {
                 ack_eliciting: true,
                 is_pmtud_probe: false,
                 is_fec_repair: false,
+                retx_gen: 0,
                 frames: vec![Frame::Ping],
             });
         }
@@ -1248,6 +1252,7 @@ mod tests {
                 ack_eliciting: true,
                 is_pmtud_probe: false,
                 is_fec_repair: false,
+                retx_gen: 0,
                 frames: vec![Frame::Ping],
             });
         }
@@ -1283,6 +1288,7 @@ mod tests {
                 ack_eliciting: true,
                 is_pmtud_probe: false,
                 is_fec_repair: false,
+                retx_gen: 0,
                 frames: vec![Frame::Ping],
             });
         }
@@ -1299,6 +1305,7 @@ mod tests {
                 ack_eliciting: true,
                 is_pmtud_probe: false,
                 is_fec_repair: false,
+                retx_gen: 0,
                 frames: vec![Frame::Ping],
             });
         }
@@ -1342,6 +1349,7 @@ mod tests {
                 ack_eliciting: true,
                 is_pmtud_probe: false,
                 is_fec_repair: false,
+                retx_gen: 0,
                 frames: vec![Frame::Ping],
             });
         }
@@ -1373,6 +1381,7 @@ mod tests {
                 ack_eliciting: true,
                 is_pmtud_probe: false,
                 is_fec_repair: false,
+                retx_gen: 0,
                 frames: vec![Frame::Ping],
             });
         }

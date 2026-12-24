@@ -491,6 +491,12 @@ impl UtilityOptimizer {
                     pacing = pacing.min(cap_pacing);
                     cwnd_f = cwnd_f.min(cap_cwnd);
                 }
+                if self.probe_rtt_rtts > 0 {
+                    let drain_pace = (0.68 * self.bw_est_bps * 1.035).max((self.mss * 10) as f64);
+                    let drain_cwnd = (0.85 * bdp_bytes).max(min_cwnd);
+                    pacing = pacing.min(drain_pace);
+                    cwnd_f = cwnd_f.min(drain_cwnd);
+                }
                 (cwnd_f as usize, pacing)
             }
         };

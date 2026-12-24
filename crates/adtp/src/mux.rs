@@ -69,11 +69,13 @@ pub struct StreamState {
 impl StreamState {
     pub fn new(stream_id: u64, local_stream_window: u64, peer_stream_window: u64) -> Self {
         let local_win = local_stream_window.max(16 * 1024);
-        let scale = if local_win >= 1024 * 1024 { 8 } else { 4 };
-        let max_local_win = (local_win.saturating_mul(scale))
-            .min(8 * 1024 * 1024)
-            .max(local_win);
-        let send_limit = (peer_stream_window as usize).clamp(32 * 1024, 8 * 1024 * 1024);
+        let max_local_win = if local_win >= 1024 * 1024 {
+            local_win.saturating_mul(32).min(32 * 1024 * 1024)
+        } else {
+            local_win.saturating_mul(4).min(8 * 1024 * 1024)
+        }
+        .max(local_win);
+        let send_limit = (peer_stream_window as usize).clamp(32 * 1024, 32 * 1024 * 1024);
         Self {
             stream_id,
             recv_buf: VecDeque::new(),
@@ -255,6 +257,24 @@ impl StreamState {
                 self.recv_buf.extend(slice);
                 self.recv_next_offset += slice.len() as u64;
                 added += slice.len();
+            }
+        }
+
+        if !self.handle_dropped
+            && !self.reorder.is_empty()
+            && self.recv_buf.len() <= 128 * 1024
+            && self.max_recv_window >= 8 * 1024 * 1024
+        {
+            let avail_headroom = self.recv_max_offset.saturating_sub(self.recv_highwater);
+            if avail_headroom <= self.recv_window / 2 {
+                if self.recv_window < self.max_recv_window {
+                    self.recv_window = (self.recv_window * 2).min(self.max_recv_window);
+                }
+                let new_max = self.recv_consumed.saturating_add(self.recv_window);
+                if new_max > self.recv_max_offset {
+                    self.recv_max_offset = new_max;
+                    self.pending_window_update = Some(new_max);
+                }
             }
         }
 
@@ -645,9 +665,12 @@ impl StreamMuxer {
         accept_tx: mpsc::UnboundedSender<AdtpStream>,
     ) -> Self {
         let conn_win = local_conn_window.max(64 * 1024);
-        let max_conn_win = (conn_win.saturating_mul(4))
-            .min(16 * 1024 * 1024)
-            .max(conn_win);
+        let max_conn_win = if conn_win >= 4 * 1024 * 1024 {
+            conn_win.saturating_mul(16).min(64 * 1024 * 1024)
+        } else {
+            conn_win.saturating_mul(4).min(16 * 1024 * 1024)
+        }
+        .max(conn_win);
         let init_threshold = conn_win / 4;
         Self {
             is_client,
@@ -918,9 +941,19 @@ impl StreamMuxer {
         let mut st = state.lock().unwrap();
         let (added, discarded, growth) =
             st.on_incoming_data_limited(offset, fin, data, conn_budget);
+        let has_stream_wu = st.pending_window_update.is_some();
         drop(st);
         self.conn_recv_total += growth;
         self.credit_conn_window(discarded);
+        let conn_reorder_low = self.max_conn_window >= 16 * 1024 * 1024
+            && self.conn_recv_max_offset.saturating_sub(self.conn_recv_total)
+                <= self.local_conn_window / 2;
+        if has_stream_wu || conn_reorder_low {
+            if has_stream_wu {
+                self.ready.control_dirty.store(true, Ordering::Release);
+            }
+            self.tx_notify.notify_one();
+        }
         added
     }
 
@@ -968,7 +1001,7 @@ impl StreamMuxer {
                 let advertised = max_offset.saturating_sub(st.send_next_offset) as usize;
                 st.send_buf_limit = st
                     .send_buf_limit
-                    .max(advertised.clamp(32 * 1024, 8 * 1024 * 1024));
+                    .max(advertised.clamp(32 * 1024, 32 * 1024 * 1024));
                 if let Some(w) = st.write_waker.take() {
                     w.wake();
                 }
@@ -981,8 +1014,15 @@ impl StreamMuxer {
     pub fn take_window_updates(&mut self) -> Vec<Frame> {
         let mut updates = Vec::new();
         let consumed = self.conn_recv_consumed.load(Ordering::Relaxed);
-        if self.conn_recv_max_offset.saturating_sub(consumed) <= (self.local_conn_window * 3) / 4 {
-            if self.local_conn_window < self.max_conn_window && consumed >= self.local_conn_window / 2
+        let reorder_conn_low = self.max_conn_window >= 16 * 1024 * 1024
+            && self.conn_recv_max_offset.saturating_sub(self.conn_recv_total)
+                <= self.local_conn_window / 2
+            && self.conn_recv_total.saturating_sub(consumed) < self.max_conn_window;
+        if self.conn_recv_max_offset.saturating_sub(consumed) <= (self.local_conn_window * 3) / 4
+            || reorder_conn_low
+        {
+            if self.local_conn_window < self.max_conn_window
+                && (consumed >= self.local_conn_window / 2 || reorder_conn_low)
             {
                 self.local_conn_window = (self.local_conn_window * 2).min(self.max_conn_window);
             }
@@ -1449,5 +1489,25 @@ mod tests {
         mux.on_stream_frame(2, 0, true, Bytes::from_static(b"late"));
         assert_eq!(mux.active_stream_count(), 0);
         assert!(accept_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn high_bdp_reorder_head_of_line_autoscales_window_within_bound() {
+        let (mut mux, mut accept_rx) = test_mux(4 * 1024 * 1024, 1024 * 1024);
+        // First 64 KiB missing (simulated ARQ hole); deliver 700 KiB out of order.
+        let chunk = Bytes::from(vec![0x5Au8; 64 * 1024]);
+        for i in 1..=11u64 {
+            mux.on_stream_frame(2, i * 64 * 1024, false, chunk.clone());
+        }
+        let s2 = accept_rx.try_recv().unwrap();
+        let updates = mux.take_window_updates();
+        assert!(
+            updates.iter().any(|f| matches!(f, Frame::WindowUpdate { stream_id: 2, max_offset } if *max_offset > 1024 * 1024)),
+            "expected stream WindowUpdate autoscaling during reorder stall, got {:?}",
+            updates
+        );
+        let st = s2.state.lock().unwrap();
+        assert!(st.recv_window > 1024 * 1024);
+        assert!(st.recv_max_offset <= st.recv_consumed + st.max_recv_window);
     }
 }

@@ -336,7 +336,7 @@ impl ConnDriver {
             }
             lost_bytes += lost.bytes as u64;
             lost_pkts += 1;
-            self.recover_lost(lost.frames);
+            self.recover_lost(lost.frames, lost.retx_gen.saturating_add(1));
         }
 
         let rtt_us = self.arq.rtt.latest_rtt_us;

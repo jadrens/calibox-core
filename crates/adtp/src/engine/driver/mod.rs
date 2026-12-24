@@ -73,7 +73,7 @@ pub(super) struct ConnDriver {
     pub(super) pacer_deadline: Option<Instant>,
     pub(super) ctrl: ModeController,
     pub(super) ctrl_queue: VecDeque<Frame>,
-    pub(super) retransmit_queue: VecDeque<Frame>,
+    pub(super) retransmit_queue: VecDeque<(Frame, u8)>,
     pub(super) pending_repairs: VecDeque<crate::fec::FecRepair>,
     pub(super) datagram_queue: VecDeque<Bytes>,
     pub(super) stats: Arc<RwLock<ConnectionStats>>,
@@ -369,7 +369,8 @@ impl ConnDriver {
     }
 
     /// Queue what must be sent again from a lost packet.
-    pub(super) fn recover_lost(&mut self, frames: Vec<Frame>) {
+    pub(super) fn recover_lost(&mut self, frames: Vec<Frame>, next_gen: u8) {
+        let gen = next_gen.clamp(1, 15);
         for f in frames {
             match f {
                 Frame::Datagram { .. }
@@ -381,7 +382,7 @@ impl ConnDriver {
                 | Frame::FecSource { .. }
                 | Frame::FecFeedback { .. } => {}
                 f => {
-                    self.retransmit_queue.push_back(f);
+                    self.retransmit_queue.push_back((f, gen));
                     self.retransmissions += 1;
                 }
             }
@@ -474,7 +475,8 @@ impl ConnDriver {
     /// or handed to the carrier. Stream offsets already advanced, so reliable frames go to
     /// the front of the retransmit queue (they carry explicit offsets); datagrams go back to
     /// their queue; ACK / PING / PADDING are regenerated on demand and can be dropped.
-    pub(super) fn requeue_unsent(&mut self, frames: Vec<Frame>) {
+    pub(super) fn requeue_unsent(&mut self, frames: Vec<Frame>, retx_gen: u8) {
+        let gen = if retx_gen > 0 { retx_gen } else { 1 };
         for f in frames.into_iter().rev() {
             match f {
                 Frame::Datagram { data } => self.datagram_queue.push_front(data),
@@ -485,7 +487,7 @@ impl ConnDriver {
                 | Frame::FecRepair(_)
                 | Frame::FecSource { .. }
                 | Frame::FecFeedback { .. } => {}
-                other => self.retransmit_queue.push_front(other),
+                other => self.retransmit_queue.push_front((other, gen)),
             }
         }
     }
@@ -631,7 +633,7 @@ impl ConnDriver {
                 if !pkt.is_pmtud_probe {
                     self.note_large_packet_loss(pkt.bytes, now);
                 }
-                self.recover_lost(pkt.frames);
+                self.recover_lost(pkt.frames, pkt.retx_gen.saturating_add(1));
             }
         }
         // Delayed ACK flush
@@ -696,6 +698,7 @@ impl ConnDriver {
                             ack_eliciting: true,
                             is_pmtud_probe: true,
                             is_fec_repair: false,
+                            retx_gen: 0,
                             frames: vec![Frame::Ping],
                         });
                         self.pmtud_probe_pn = Some((pn, probe_mtu));
@@ -932,6 +935,7 @@ mod tests {
             ack_eliciting: true,
             is_pmtud_probe: false,
             is_fec_repair: false,
+            retx_gen: 0,
             frames: Vec::new(),
         });
         // Establish 100ms min_rtt and trigger Resume revert via loss (or delay).
@@ -946,6 +950,7 @@ mod tests {
             ack_eliciting: true,
             is_pmtud_probe: false,
             is_fec_repair: false,
+            retx_gen: 0,
             frames: Vec::new(),
         });
         drv.on_ack(p1, 0, &[(p1, 1)], &[], 0, 0, 0, start + Duration::from_millis(140));
@@ -974,6 +979,7 @@ mod tests {
             ack_eliciting: true,
             is_pmtud_probe: false,
             is_fec_repair: false,
+            retx_gen: 0,
             frames: Vec::new(),
         });
         drv.on_ack(p2, 0, &[(p2, 1)], &[], 0, 0, 0, start + Duration::from_millis(275));
@@ -999,6 +1005,7 @@ mod tests {
                 ack_eliciting: true,
                 is_pmtud_probe: false,
                 is_fec_repair: false,
+                retx_gen: 0,
                 frames: Vec::new(),
             };
             drv.record_sent(packet, true, has_new_data, u64::MAX);
@@ -1035,6 +1042,7 @@ mod tests {
                 ack_eliciting: true,
                 is_pmtud_probe: false,
                 is_fec_repair: false,
+                retx_gen: 0,
                 frames: Vec::new(),
             });
             drv.on_ack(pn, 0, &[(pn, 1)], &[], 0, 0, 0, ack_at);
