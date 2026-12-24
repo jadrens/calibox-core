@@ -6,7 +6,7 @@ use crate::{
         CachedTemplate, TargetTemplateCache, finish_server_flight1, read_probe_server_hello,
         server_hello,
     },
-    relay::{copy_bidirectional_half_close, relay_tls},
+    relay::{close_gracefully, copy_bidirectional_half_close, relay_tls},
     splice::Identity,
     tls,
     transport::{self, Connection},
@@ -637,8 +637,14 @@ impl Server {
         .await??;
         match cmd {
             vless::StandardCommand::Tcp(flow) => {
-                let (mut upstream, close) = handler.open_tcp(flow).await?;
                 let mut client_stream = vstream.into_raw()?;
+                let (mut upstream, close) = match handler.open_tcp(flow).await {
+                    Ok(session) => session,
+                    Err(error) => {
+                        close_gracefully(client_stream).await;
+                        return Err(error);
+                    }
+                };
                 close
                     .run_until_cancelled(copy_bidirectional_half_close(
                         &mut client_stream,
@@ -650,7 +656,12 @@ impl Server {
                 Ok(())
             }
             vless::StandardCommand::Udp(flow) => {
-                vless::serve_udp_stream(vstream.into_raw()?, flow, handler).await
+                let mut stream = vstream.into_raw()?;
+                let result = vless::serve_udp_stream(&mut stream, flow, handler).await;
+                if result.is_err() {
+                    close_gracefully(stream).await;
+                }
+                result
             }
             vless::StandardCommand::Mux => {
                 vless::Xudp::new_raw(vstream, false)
@@ -703,7 +714,7 @@ impl Server {
                 && let Ok(opened) = identity.open(hello_bytes, &r.private, &r.tags)
                 && Self::remember(r, opened.ephemeral).is_ok()
             {
-                let (mut stream, close) = handler
+                let session = handler
                     .open_tcp(Flow {
                         user: Some(opened.user),
                         source,
@@ -712,7 +723,14 @@ impl Server {
                         port: opened.port,
                         ingress: Default::default(),
                     })
-                    .await?;
+                    .await;
+                let (mut stream, close) = match session {
+                    Ok(session) => session,
+                    Err(error) => {
+                        close_gracefully(client).await;
+                        return Err(error);
+                    }
+                };
                 let seed = self
                     .users
                     .values()
@@ -780,7 +798,13 @@ impl Server {
                     {
                         vless::AcceptOutcome::Vless(id, _user, seed, Some(flow)) => {
                             let seed = *seed;
-                            let (upstream, close) = handler.open_tcp(flow).await?;
+                            let (upstream, close) = match handler.open_tcp(flow).await {
+                                Ok(session) => session,
+                                Err(error) => {
+                                    close_gracefully(stream).await;
+                                    return Err(error);
+                                }
+                            };
                             close
                                 .run_until_cancelled(async {
                                     match stream {

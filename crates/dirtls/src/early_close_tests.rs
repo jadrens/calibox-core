@@ -1,12 +1,14 @@
 //! Connections that end early: targets that close without a byte or that the
 //! server cannot reach.
 use crate::{
-    Outbound,
+    Outbound, Server,
     config::{Id, sample},
+    relay::{DRAIN_LIMIT, DRAIN_TIMEOUT, close_gracefully},
     vision::Reader,
 };
-use anyhow::Result;
-use calibox_transport::{Flow, Handler, Stream};
+use anyhow::{Result, bail};
+use calibox_transport::{Flow, Handler, Stream, udp::Association};
+use serde_json::json;
 use std::{
     net::SocketAddr,
     sync::{
@@ -17,7 +19,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, duplex},
     net::{TcpListener, TcpStream},
-    time::{Duration, sleep, timeout},
+    time::{Duration, Instant, sleep, timeout},
 };
 
 const WAIT: Duration = Duration::from_secs(8);
@@ -30,6 +32,26 @@ fn to(port: u16) -> Flow {
         host: "origin.example".into(),
         port,
         ingress: Default::default(),
+    }
+}
+
+/// A resolver failure that arrives after the client's first data.
+#[derive(Default)]
+struct Unreachable(AtomicUsize);
+impl Unreachable {
+    async fn fail<T>(&self) -> Result<T> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        sleep(Duration::from_millis(200)).await;
+        bail!("no such host")
+    }
+}
+#[async_trait::async_trait]
+impl Handler for Unreachable {
+    async fn connect(&self, _flow: Flow) -> Result<Stream> {
+        self.fail().await
+    }
+    async fn associate(&self, _flow: Flow) -> Result<Option<Association>> {
+        self.fail().await
     }
 }
 
@@ -268,4 +290,72 @@ async fn target_closing_without_data_is_a_clean_end() -> Result<()> {
     let (outbound, _, tap, _) = reality(Arc::new(To(address))).await?;
     assert!(relay_socket(outbound, 80, b"").await?.is_empty());
     assert_orderly(&tap, 1).await
+}
+
+#[tokio::test]
+async fn failed_target_does_not_reset_reality() -> Result<()> {
+    let handler = Arc::new(Unreachable::default());
+    let (outbound, _, tap, _) = reality(handler.clone()).await?;
+    let mut app = outbound.connect(to(80)).await?;
+    // Sent while the server waits for the target, so it stays in the socket.
+    sleep(Duration::from_millis(100)).await;
+    app.write_all(&[7; 2048]).await?;
+    assert!(read_to_end(&mut app).await?.is_empty());
+    drop(app);
+    assert_orderly(&tap, 1).await?;
+    assert_eq!(handler.0.load(Ordering::SeqCst), 1);
+    // The VLESS response, then close_notify.
+    assert!(records(&tap.lock().unwrap()[0].server).ends_with(&[24, 24]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_target_does_not_reset_standard_vless() -> Result<()> {
+    let uuid = uuid::Uuid::from_bytes(rand::random());
+    for command in [1, 2] {
+        let server = Server::new(serde_json::from_value(json!({
+            "users": [{ "uuid": uuid.to_string() }],
+            "transport": { "type": "tcp" }
+        }))?)?;
+        let inbound = server.bind("127.0.0.1:0".parse()?).await?;
+        let (address, tap) = tap(inbound.local_addr()?).await?;
+        tokio::spawn(server.serve(inbound, "in".into(), Arc::new(Unreachable::default())));
+        let mut client = TcpStream::connect(address).await?;
+        let mut request = vec![0];
+        request.extend(crate::config::user_id(&uuid.to_string())?);
+        request.extend([0, command, 0, 53, 1, 127, 0, 0, 1]);
+        client.write_all(&request).await?;
+        client.write_all(&[7; 2048]).await?;
+        assert_eq!(read_to_end(&mut client).await?, [0, 0]);
+        drop(client);
+        assert_orderly(&tap, 1).await?;
+    }
+    Ok(())
+}
+
+/// Neither a silent peer nor a flooding one can hold a refused connection.
+#[tokio::test]
+async fn draining_a_refused_connection_is_bounded() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mut silent = TcpStream::connect(listener.local_addr()?).await?;
+    let (socket, _) = listener.accept().await?;
+    let start = Instant::now();
+    timeout(DRAIN_TIMEOUT * 2, close_gracefully(socket)).await?;
+    assert!(start.elapsed() >= DRAIN_TIMEOUT);
+    assert!(read_to_end(&mut silent).await?.is_empty());
+
+    let (mut peer, stream) = duplex(4096);
+    let flood = tokio::spawn(async move {
+        let mut sent = 0;
+        while peer.write_all(&[7; 1024]).await.is_ok() {
+            sent += 1024;
+        }
+        sent
+    });
+    let start = Instant::now();
+    close_gracefully(stream).await;
+    assert!(start.elapsed() < DRAIN_TIMEOUT);
+    let sent = timeout(WAIT, flood).await??;
+    assert!((DRAIN_LIMIT..DRAIN_LIMIT + 16384).contains(&sent), "{sent}");
+    Ok(())
 }
