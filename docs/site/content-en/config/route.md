@@ -149,12 +149,12 @@ The first matching rule decides. Information is only looked up when a connection
 | `GEOSITE` | `none`, after `load-geosite` | The first connection loads the data |
 | `DST-GEOIP`, `SRC-GEOIP` | `none`, after `load-geoip` | The first connection loads the data |
 | `IP-ASN`, `SRC-IP-ASN` | `none`, after `load-asndata` | The first connection loads the data |
-| `PROTOCOL`, if the client speaks first: `tls`, `http`, `ssh`, `quic`, `dtls`, `dns`, `stun` | `none` | Reads the first data, which the client sends anyway |
-| `PROTOCOL`, if the [server speaks first](#who-speaks-first): FTP, SMTP, MySQL and others | `find-server-first-protocol` | Waits for data that the client does not send, then does not match |
+| `PROTOCOL`, if the client speaks first: `tls`, `http`, `ssh`, `quic`, `dtls`, `dns`, `stun` | `sniff` | Reads the first data, which the client sends anyway |
+| `PROTOCOL`, if the [server speaks first](#who-speaks-first): FTP, SMTP, MySQL and others | `sniff`, `find-server-first-protocol` | Waits for data that the client does not send, then does not match |
 | `LUA` | As `PROTOCOL`. With `uid` also `find-socket`, with `process` also `find-process` | Runs the script |
 | Destination IPs without `no-resolve` | DNS | Looks up the IP, if the destination is a domain |
 
-`none` means that nothing is looked up. The other names are options in [`perf.route`](/docs/config/perf/#perf-route) and [`perf.sniff`](/docs/config/perf/#perf-sniff), which can change when each lookup is made.
+`none` means that nothing is looked up. `sniff` means that the [sniffer](/docs/config/sniffer/#how-protocols-are-recognized) reads the first data of the client, which needs `sniffer.enable`. The other names are options in [`perf.route`](/docs/config/perf/#perf-route) and [`perf.sniff`](/docs/config/perf/#perf-sniff), which can change when each lookup is made.
 
 Whether a `PROTOCOL` rule waits depends on the connection, not on the protocols in the rule: `PROTOCOL,tls` also waits on an SMTP connection, because calibox cannot know that the client stays silent. With `find-server-first-protocol: off`, there is no wait, but `PROTOCOL` rules never match.
 
