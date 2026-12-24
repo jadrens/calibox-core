@@ -344,9 +344,12 @@ impl Pool {
              );
              CREATE TABLE IF NOT EXISTS leases(
                 slot INTEGER PRIMARY KEY, domain TEXT UNIQUE, expires INTEGER NOT NULL,
-                ipv4 TEXT, ipv6 TEXT
+                ipv4 TEXT, ipv6 TEXT,
+                last_used INTEGER NOT NULL DEFAULT 0, hits INTEGER NOT NULL DEFAULT 0
              );
              CREATE INDEX IF NOT EXISTS expiry ON leases(expires);
+             CREATE INDEX IF NOT EXISTS recent ON leases(last_used);
+             CREATE INDEX IF NOT EXISTS frequent ON leases(hits,last_used) WHERE domain IS NOT NULL;
              CREATE TABLE IF NOT EXISTS usage(id INTEGER PRIMARY KEY, active INTEGER, occupied INTEGER);
              INSERT OR REPLACE INTO usage SELECT 1,count(domain),count(*) FROM leases;
              CREATE TRIGGER IF NOT EXISTS allocated AFTER INSERT ON leases BEGIN
@@ -362,15 +365,6 @@ impl Pool {
         )?;
         // Preserve the exact subnet order. Changing only the allocator is safe.
         let prefix = serde_json::to_string(&cfg.fake_ip.ranges().collect::<Vec<_>>())?;
-        let legacy: bool = tx.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM pragma_table_info('pool') WHERE name='cursor6')",
-            [],
-            |r| r.get(0),
-        )?;
-        if legacy {
-            Self::migrate(&tx)?;
-        }
-        Cache::initialize(&tx)?;
         tx.execute_batch(
             "CREATE UNIQUE INDEX IF NOT EXISTS lease_v4 ON leases(ipv4);
              CREATE UNIQUE INDEX IF NOT EXISTS lease_v6 ON leases(ipv6);",
@@ -472,45 +466,6 @@ impl Pool {
                 access_seq: AtomicU64::new(initial_seq),
             }),
         })
-    }
-
-    // The previous schema used one integer slot for both families. Convert all
-    // rows, including quarantined addresses, in the same transaction as the DDL.
-    fn migrate(tx: &rusqlite::Transaction<'_>) -> Result<()> {
-        let old: String = tx.query_row("SELECT prefix FROM pool WHERE id=1", [], |r| r.get(0))?;
-        let (ipv4, ipv6) = old.split_once(':').context("invalid legacy pool")?;
-        let mut ranges = vec![ipnet::IpNet::V4(ipv4.parse()?)];
-        if ipv6 != "None" {
-            let net = ipv6
-                .strip_prefix("Some(")
-                .and_then(|s| s.strip_suffix(')'))
-                .context("invalid legacy IPv6 pool")?;
-            ranges.push(ipnet::IpNet::V6(net.parse()?));
-        }
-        let prefix = serde_json::to_string(&ranges)?;
-        let (v4, v6) = FakeIp::from_ranges(ranges).spaces()?;
-        tx.execute_batch(
-            "ALTER TABLE pool ADD COLUMN cursor6 TEXT NOT NULL DEFAULT '0';
-            ALTER TABLE leases ADD COLUMN ipv4 TEXT;
-            ALTER TABLE leases ADD COLUMN ipv6 TEXT;",
-        )?;
-        let mut slots = tx.prepare("SELECT slot FROM leases ORDER BY slot")?;
-        let mut update = tx.prepare("UPDATE leases SET ipv4=?1, ipv6=?2 WHERE slot=?3")?;
-        for slot in slots.query_map([], |r| r.get::<_, i64>(0))? {
-            let slot = slot?;
-            let index = u128::try_from(slot)?;
-            ensure!(
-                index < v4.size && (v6.size == 0 || index < v6.size),
-                "invalid legacy slot"
-            );
-            let ipv6 = (v6.size > 0).then(|| v6.at(index).to_string());
-            update.execute(params![v4.at(index).to_string(), ipv6, slot])?;
-        }
-        tx.execute(
-            "UPDATE pool SET prefix=?1, cursor6=CAST(cursor AS TEXT) WHERE id=1",
-            [prefix],
-        )?;
-        Ok(())
     }
 
     pub fn contains(&self, ip: IpAddr) -> bool {
@@ -1337,38 +1292,27 @@ mod tests {
     }
 
     #[test]
-    fn migrate_and_switch_modes() -> Result<()> {
-        let path = std::env::temp_dir().join(format!("calibox-old-{}.sqlite", std::process::id()));
-        let db = Connection::open(&path)?;
-        db.execute_batch("CREATE TABLE pool(id INTEGER PRIMARY KEY, prefix TEXT NOT NULL, cursor INTEGER NOT NULL);
-            CREATE TABLE leases(slot INTEGER PRIMARY KEY, domain TEXT UNIQUE, expires INTEGER NOT NULL);
-            INSERT INTO pool VALUES(1,'198.18.0.0/29:Some(2001:2::/64)',2);
-            INSERT INTO leases VALUES(0,'old.test',4102444800),(1,NULL,4102444800);")?;
-        drop(db);
+    fn reopen_and_switch_modes() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("calibox-reopen-{}.sqlite", std::process::id()));
         let mut cfg = config(
             &["198.18.0.0/29", "2001:2::/64"],
             AllocationMode::Sequential,
         );
         cfg.cache.database = Some(path.clone());
+        let pool = Pool::open(cfg.clone())?;
+        let old = pool.lease("old.test", now()?, true)?;
+        drop(pool);
         let mut wrong = cfg.clone();
         wrong.fake_ip.ipv4_range[0] = "198.19.0.0/29".parse()?;
         assert!(Pool::open(wrong).is_err());
         let pool = Pool::open(cfg.clone())?;
-        assert_eq!(pool.restore("198.18.0.2")?, "old.test");
-        assert_eq!(pool.restore("2001:2::2")?, "old.test");
-        assert!(pool.restore("198.18.0.3").is_err());
-        assert_eq!(
-            pool.lease("new.test", now()?, false)?.to_string(),
-            "198.18.0.4"
-        );
+        assert_eq!(pool.restore(&old.to_string())?, "old.test");
+        let new = pool.lease("new.test", now()?, false)?;
         drop(pool);
         cfg.fake_ip.mode = AllocationMode::Random;
         let pool = Pool::open(cfg)?;
-        assert_eq!(pool.restore("198.18.0.4")?, "new.test");
-        assert_eq!(
-            pool.lease("old.test", now()?, true)?.to_string(),
-            "2001:2::2"
-        );
+        assert_eq!(pool.restore(&new.to_string())?, "new.test");
+        assert_eq!(pool.lease("old.test", now()?, true)?, old);
         drop(pool);
         std::fs::remove_file(path)?;
         Ok(())

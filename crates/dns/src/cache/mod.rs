@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{Result, bail, ensure};
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
 pub(crate) use response::{
@@ -65,23 +65,6 @@ impl Cache {
             self.ttl > 0 && self.retention >= self.ttl && self.capacity > 0,
             "invalid DNS cache ttl/retention/capacity"
         );
-        Ok(())
-    }
-
-    pub(super) fn initialize(tx: &Transaction<'_>) -> Result<()> {
-        let missing: bool = tx.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM pragma_table_info('leases') WHERE name='last_used')",
-            [],
-            |row| row.get(0),
-        )?;
-        if missing {
-            tx.execute_batch(
-                "ALTER TABLE leases ADD COLUMN last_used INTEGER NOT NULL DEFAULT 0;
-                ALTER TABLE leases ADD COLUMN hits INTEGER NOT NULL DEFAULT 0;",
-            )?;
-        }
-        tx.execute_batch("CREATE INDEX IF NOT EXISTS recent ON leases(last_used);
-            CREATE INDEX IF NOT EXISTS frequent ON leases(hits,last_used) WHERE domain IS NOT NULL;")?;
         Ok(())
     }
 
