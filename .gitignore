@@ -23,6 +23,10 @@
 /docs/site/build
 /docs/site/.docusaurus
 /docs/site/tsconfig.tsbuildinfo
+# Written by next dev and next build
+/docs/site/next-env.d.ts
+/docs/site/AGENTS.md
+/docs/site/CLAUDE.md
 /dashboard/node_modules
 /dashboard/public
 /dashboard/pkg
@@ -34,3 +38,4 @@ __pycache__/
 .env
 .env.*
 !.env.example
+.playwright-mcp/
