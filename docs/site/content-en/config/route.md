@@ -107,6 +107,8 @@ Any top-level rule can carry a bandwidth weight and a rate limit after `TARGET`,
 
 Rules are checked once per connection, not for every packet. All later packets use the same outbound.
 
+![How a TCP connection and a UDP session start and end](/diagrams/en/route-sessions.svg)
+
 | | TCP connection | UDP session |
 | --- | --- | --- |
 | Identified by | Source IP and port, destination IP and port | The same |
