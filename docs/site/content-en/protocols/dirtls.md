@@ -45,7 +45,7 @@ Plaintext ports (21/22/23/25/80/110/143/587/3306/5432/6379/11211/27017) and know
 
 `transport.config.tcp-congestion` sets congestion control per socket and does not modify the global `sysctl`. It is supported by `dirtls-reality-vision` and `reality-vision`. If omitted, the former uses `algorithm: bbr` and the latter uses the OS default.
 
-- `cb_bbr*` provides four BBRv3 profiles: `conservative`, `standard`, `aggressive`, and `insane`. Each path warm-starts from its send and receive peaks, keyed by `(scope, net_gen, peer IP)`. `prefer` sets whether `ebpf` or the kernel `bbr` is tried first.
+- `cb_bbr*` provides four BBRv3 profiles: `conservative`, `standard`, `aggressive`, and `insane`. Each path warm-starts from its send and receive peaks, kept for each node name, network and peer IP. `prefer` sets whether `ebpf` or the kernel `bbr` is tried first.
 - `cb_brutal` is a fixed-rate Brutal with loss-compensated pacing. It and the kernel `tcp-brutal` fall back to each other.
 - `bbr-overrides` applies to a single socket. The values are written to `BPF_MAP_TYPE_SK_STORAGE` (`cbcc_tune`) through the extended `CBCC_OPT` and snapshotted at init. Shared profile tables are not changed, and later `ctl.py set` calls have no effect on the socket.
 

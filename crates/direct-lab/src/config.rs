@@ -74,6 +74,12 @@ pub struct DirectLabCongestion {
 }
 
 impl DirectLabCongestion {
+    /// Keeps the path history of the node `name` across reloads and restarts.
+    pub fn with_name(mut self, name: &str) -> Self {
+        self.scope = calibox_transport::net::congestion_scope("outbound", name);
+        self
+    }
+
     pub fn apply(&self, socket: &TcpStream) -> Option<&'static str> {
         calibox_transport::net::apply_tcp_congestion(socket, &self.cc, self.scope)
     }
