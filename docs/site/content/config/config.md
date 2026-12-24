@@ -209,7 +209,7 @@ config:
 
 - `error`：报错．
 - `strip-route`：仅用于 Android `VpnService` 打开的设备，此时路由由应用管理，因此去掉路由选项．没有这种设备时与 `error` 相同．
-- `disable`：不启动 TUN．使用 `VpnService` 的设备时与 `strip-route` 相同．
+- `disable`：不启动 TUN，但 TUN 选项有误时仍会报错．使用 `VpnService` 的设备时与 `strip-route` 相同．
 
 **`tproxy`**: `string`
 
@@ -217,7 +217,7 @@ config:
 
 **`socket-bind`**: `string`
 
-缺少 `CAP_NET_RAW` 时如何处理 `interface-name`，以及缺少 `CAP_NET_ADMIN` 时如何处理 `routing-mark`，包括 `dns` 和 `proxy.tun` 中的字段．可选值为 `error` 和 `ignore`，后者忽略这两个字段．
+缺少 `CAP_NET_RAW` 时如何处理 `interface-name`，以及缺少 `CAP_NET_ADMIN` 时如何处理 `routing-mark`，包括 `dns.interface-name`．可选值为 `error` 和 `ignore`，后者忽略这两个字段．
 
 **`icmp`**: `string`
 

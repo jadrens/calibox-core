@@ -18,15 +18,17 @@ inbounds:
     password: '<password>'                      # A Base64 key for ss2022
     # user: alice                               # Instead of password, refers to the top-level users
     # enable-udp: true                          # Native UDP and UoT. Default: true
-    # enable-tfo: false                         # TCP Fast Open. Default: false
 
     # transport:                                # Default: type tcp
-    #   type: tcp                               # Plain TCP, no config
+    #   type: tcp                               # Plain TCP
+    #   config:
+    #     # enable-tfo: false                   # TCP Fast Open, Linux and Android. Default: false
 
     # transport:                                # simple-obfs. Only one transport is possible
     #   type: tcp-plug-obfs
     #   config:
     #     mode: http                            # http | tls. Default: http
+    #     # enable-tfo: false                   # TCP Fast Open, Linux and Android. Default: false
 
     # transport:                                # v2ray-plugin
     #   type: ws-plug-v2ray
@@ -38,6 +40,7 @@ inbounds:
     #     tls: false                            # Default: false
     #     # certificate: ./certs/fullchain.pem  # File or PEM text. Required with tls: true
     #     # private-key: ./certs/key.pem        # File or PEM text. Required with tls: true
+    #     # enable-tfo: false                   # TCP Fast Open, Linux and Android. Default: false
 
     # transport:                                # External SIP003 plugin
     #   type: tcp-plug-sip003
@@ -102,10 +105,6 @@ A reference to an entry in the top-level [`users`](/docs/config/users/), whose `
 
 Whether to enable UDP. Default value is `true`. When enabled, the inbound listens for native UDP on the same port and accepts UoT (UDP-over-TCP).
 
-**`enable-tfo`**: `boolean`
-
-Whether to enable TCP Fast Open. Default value is `false`.
-
 **`transport`**: [`object`](#transport)
 
 The transport or plugin. Optional. If not specified, the default is `tcp`.
@@ -123,13 +122,19 @@ Pick a `type`, then fill in `config` from its section below. Both ends must use 
 
 | `type` | Use |
 | --- | --- |
-| `tcp` | Plain TCP, with no `config`. The default |
+| `tcp` | Plain TCP. The default |
 | [`tcp-plug-obfs`](#type-tcp-plug-obfs) | Built-in simple-obfs. Looks like HTTP or TLS |
 | [`ws-plug-v2ray`](#type-ws-plug-v2ray) | Built-in v2ray-plugin. Uses WebSocket |
 | [`tcp-plug-sip003`](#type-tcp-plug-sip003) | An external SIP003 plugin |
 | [`adtp-*`](#type-adtp) | ADTP, for lossy links or links that throttle UDP |
 
 For plugins, `config` can also be a SIP003 string separated by semicolons.
+
+This field goes into the `config` of every type except `adtp-*` and `tcp-plug-sip003`:
+
+**`enable-tfo`**: `boolean`
+
+Whether to enable TCP Fast Open. Only supported on Linux and Android. Default value is `false`.
 
 ### `type: tcp-plug-obfs`
 

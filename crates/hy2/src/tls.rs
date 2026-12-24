@@ -275,7 +275,7 @@ pub fn server(config: &Inbound) -> Result<quinn::ServerConfig> {
     };
     let mut tls = builder.with_cert_resolver(resolver);
     tls.alpn_protocols = resolve_alpn(config.tls.alpn.as_deref())?;
-    if config.enable_zero_rtt {
+    if config.quic.enable_zero_rtt {
         // Uses rustls's default stateless Ticketer without single-use anti-replay tracking,
         // matching Xray's 0-RTT baseline.
         tls.max_early_data_size = u32::MAX;
@@ -283,50 +283,53 @@ pub fn server(config: &Inbound) -> Result<quinn::ServerConfig> {
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
     server.transport_config(config.quic.transport(
         false,
-        config.enable_zero_rtt,
+        config.quic.enable_zero_rtt,
         config.obfs().map(Obfs::max_packet_size),
     )?);
     Ok(server)
 }
 
 pub fn client(config: &Proxy) -> Result<quinn::ClientConfig> {
-    ServerName::try_from(config.sni.as_ref().unwrap_or(&config.server).as_str())
+    let options = &config.tls;
+    ServerName::try_from(options.server_name.as_ref().unwrap_or(&config.server).as_str())
         .context("invalid HY2 TLS server name")?;
-    let has_client_cert = config.client_cert_file.is_some() || config.client_cert.is_some();
-    let has_client_key = config.client_key_file.is_some() || config.client_key.is_some();
+    let has_client_cert = options.client_cert_file.is_some() || options.client_cert.is_some();
+    let has_client_key = options.client_key_file.is_some() || options.client_key.is_some();
     let client_auth = if !has_client_cert && !has_client_key {
         None
     } else {
         ensure!(
-            (config.client_cert_file.is_some() ^ config.client_cert.is_some())
-                && (config.client_key_file.is_some() ^ config.client_key.is_some()),
+            (options.client_cert_file.is_some() ^ options.client_cert.is_some())
+                && (options.client_key_file.is_some() ^ options.client_key.is_some()),
             "HY2 client mTLS requires one certificate source and one key source"
         );
         Some((
             load_cert_source(
-                config.client_cert_file.as_deref(),
-                config.client_cert.as_deref(),
+                options.client_cert_file.as_deref(),
+                options.client_cert.as_deref(),
                 "client certificate",
             )?,
             load_key_source(
-                config.client_key_file.as_deref(),
-                config.client_key.as_deref(),
+                options.client_key_file.as_deref(),
+                options.client_key.as_deref(),
                 "client key",
             )?,
         ))
     };
     let provider = Arc::new(aws_lc_rs::default_provider());
-    let pin = config.pin_sha256.as_deref().map(pin).transpose()?;
-    let verifier: Arc<dyn ServerCertVerifier> = if config.skip_cert_verify {
+    let pin = options.pin_sha256.as_deref().map(pin).transpose()?;
+    let verifier: Arc<dyn ServerCertVerifier> = if options.skip_cert_verify {
         ensure!(
-            config.ca.is_none(),
-            "HY2 ca has no effect with disable-cert-verify"
+            options.ca_file.is_none() && options.ca.is_none(),
+            "HY2 ca-file and ca have no effect with disable-cert-verify"
         );
         Arc::new(Unverified(provider.clone()))
     } else {
         let mut roots = RootCertStore::empty();
-        if let Some(path) = &config.ca {
-            for cert in certificates(path).context("reading HY2 CA bundle")? {
+        let ca = load_optional_cert_source(options.ca_file.as_deref(), options.ca.as_deref(), "ca")
+            .context("reading HY2 CA bundle")?;
+        if let Some(ca) = ca {
+            for cert in ca {
                 roots.add(cert)?;
             }
         } else {
@@ -343,7 +346,7 @@ pub fn client(config: &Proxy) -> Result<quinn::ClientConfig> {
         None => verifier,
     };
     let builder = rustls::ClientConfig::builder_with_provider(provider);
-    let builder = if let Some(raw_ech) = &config.ech_config {
+    let builder = if let Some(raw_ech) = &options.ech_config {
         let cleaned: String = raw_ech
             .chars()
             .filter(|c| !c.is_ascii_whitespace())
@@ -366,9 +369,9 @@ pub fn client(config: &Proxy) -> Result<quinn::ClientConfig> {
         Some((certs, key)) => builder.with_client_auth_cert(certs, key)?,
         None => builder.with_no_client_auth(),
     };
-    tls.alpn_protocols = resolve_alpn(config.alpn.as_deref())?;
-    tls.enable_early_data = config.enable_zero_rtt;
-    let chrome = config.quic.chrome(config.enable_zero_rtt) && config.ech_config.is_none();
+    tls.alpn_protocols = resolve_alpn(options.alpn.as_deref())?;
+    tls.enable_early_data = config.quic.enable_zero_rtt;
+    let chrome = config.quic.chrome(config.quic.enable_zero_rtt) && options.ech_config.is_none();
     if chrome {
         tls.resumption = rustls::client::Resumption::disabled();
         tls.cert_decompressors
@@ -414,7 +417,7 @@ fn sha256(provider: &CryptoProvider, data: &[u8]) -> Result<Vec<u8>, rustls::Err
         .ok_or_else(|| rustls::Error::General("SHA-256 unavailable".into()))
 }
 
-/// `skip-cert-verify`: accepts any certificate chain and name. The handshake
+/// `disable-cert-verify`: accepts any certificate chain and name. The handshake
 /// signature is still checked, so the peer holds the key of what it presents.
 #[derive(Debug)]
 struct Unverified(Arc<CryptoProvider>);

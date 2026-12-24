@@ -266,8 +266,9 @@ inbounds:                                       # 入站监听器列表（至少
   #   # users:                                  # [可选] Basic 认证用户列表
   #   #   - { username: '<用户名>', password: '<口令>' } # 内联用户名与口令
   #   tls:                                      # HTTPS 服务端证书配置（必填）
-  #     cert: ./certs/fullchain.pem             # 服务端 PEM 证书链路径（相对配置文件解析）
-  #     key: ./certs/key.pem                    # 服务端 PEM 私钥路径（相对配置文件解析）
+  #     certs:
+  #       - cert-file: ./certs/fullchain.pem    # 服务端 PEM 证书链路径（相对配置文件解析）
+  #         key-file: ./certs/key.pem           # 服务端 PEM 私钥路径（相对配置文件解析）
 
   - name: local-ss                              # 入站唯一名称
     type: ss                                    # 入站协议类型：ss（Shadowsocks AEAD 及 Calibox 弱 CPU 专有高速算法）
@@ -277,9 +278,10 @@ inbounds:                                       # 入站监听器列表（至少
     password: 'passwd'                          # 预共享口令（none/plain 可留空；与 user 引用二选一）
     # user: alice                               # [变体] 引用全局 users 中的用户口令（须删除上方 password）
     enable-udp: true                            # 是否同时启用原生 UDP 监听与 UoT（UDP-over-TCP）支持（默认 true）
-    enable-tfo: false                           # 是否启用 TCP Fast Open（默认 false）
     # transport:                                # [可选] 统一传输层与插件封装（省略时默认 type: tcp）
     #   type: tcp                               # [变体 1] 原生 TCP（默认；enable-udp: true 时同时监听同端口原生 UDP）
+    #   config:
+    #     enable-tfo: false                     # 是否启用 TCP Fast Open（默认 false）
     # transport:                                # [变体 2] 内置 simple-obfs HTTP/TLS 流量混淆传输
     #   type: tcp-plug-obfs                     # 传输类型：tcp-plug-obfs
     #   config:                                 # simple-obfs 服务端参数（支持键值对象或 SIP003 分号字符串）
@@ -385,7 +387,6 @@ inbounds:                                       # 入站监听器列表（至少
   #   cipher: 2022-blake3-aes-128-gcm           # 算法：标准 2022-blake3-aes-128-gcm(16B) | 2022-blake3-aes-256-gcm(32B) | 2022-blake3-chacha20-poly1305(32B)；Calibox 专有(16B/32B 均可) 2022-blake3-none | 2022-blake3-chacha8-lite | 2022-blake3-chacha8-poly1305 | 2022-blake3-chacha12-poly1305
   #   password: '<Base64 密钥>'                  # 单个 Base64 编码主密钥（也可改用 user: alice 引用全局用户）
   #   enable-udp: true                          # 是否启用原生 UDP 与 UoT（默认 true）
-  #   enable-tfo: false                         # 是否启用 TCP Fast Open（默认 false）
   #   # transport:                              # [可选] 统一传输层（tcp | tcp-plug-obfs | ws-plug-v2ray | tcp-plug-sip003 | adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun，字段同 local-ss）
 
   # - name: local-hy2                           # [可选] Hysteria 2（QUIC/HTTP3）入站
@@ -397,8 +398,6 @@ inbounds:                                       # 入站监听器列表（至少
   #     # - user: alice                         # [变体] 引用全局 users 中的用户 password
   #   enable-udp: true                          # 是否允许 QUIC Datagram 转发 UDP 流量（默认 true）
   #   udp-idle-timeout: 60                      # 入站 UDP 会话空闲超时秒数（2..=600，0 取默认 60）
-  #   enable-zero-rtt: false                    # 是否允许 QUIC 0-RTT 握手（默认 false）
-  #   # hop-ports: '20000-20010'                # [可选] 端口跳跃附加监听 UDP 端口集合（最多展开 256 个套接字） [含 < 1024 端口时需 root / CAP_NET_BIND_SERVICE]
   #   tls:                                      # 服务端 TLS 证书与可选双向认证配置
   #     # alpn: [h3]                            # [可选] 自定义 ALPN 列表（默认 [h3]）
   #     # client-ca-file: ./certs/client-ca.pem # [可选] 开启客户端证书校验（mTLS）的 CA 文件路径（与 client-ca 互斥）
@@ -437,6 +436,8 @@ inbounds:                                       # 入站监听器列表（至少
   #   #   #   enable-x-forwarded: false         # 是否注入 X-Forwarded-For / Proto 头（默认 false）
   #   #   #   disable-cert-verify: false        # HTTPS 上游源站是否跳过证书校验（默认 false）
   #   quic:                                     # QUIC 传输与拥塞控制参数
+  #     enable-zero-rtt: false                  # 是否允许 QUIC 0-RTT 握手（默认 false）
+  #     # hop-ports: '20000-20010'              # [可选] 端口跳跃附加监听 UDP 端口集合（最多展开 256 个套接字） [含 < 1024 端口时需 root / CAP_NET_BIND_SERVICE]
   #     congestion: bbr                         # 拥塞算法：bbr（默认）| cubic | reno | brutal | force-brutal
   #     bbr-profile: standard                   # BBR 调优档位（仅 congestion: bbr 有效）：standard（默认）| aggressive | conservative
   #     # congestion: brutal                    # [变体] 恒定速率 Brutal（或 force-brutal 忽略对端下行上限；须删除上方 congestion/bbr-profile，且不可配 cwnd）
@@ -474,7 +475,6 @@ inbounds:                                       # 入站监听器列表（至少
   #   type: vless                               # 入站协议类型：vless
   #   listen: '127.0.0.1:17894'                 # 监听地址与端口（adtp-udp 为 UDP，adtp-ftcp-mimic / adtp-ftcp-tun 为 Fake-TCP，其余为 TCP） [端口 < 1024 需 root / CAP_NET_BIND_SERVICE]
   #   # interface-name: eth0                    # [可选] 绑定监听套接字到指定网卡 [需 root / CAP_NET_RAW]
-  #   enable-tfo: false                         # 是否启用 TCP Fast Open（默认 false）
   #   decryption: none                          # VLESS 内层解密：none（默认）或 mlkem768x25519plus.native.600s.<服务端私钥...> 后量子加密
   #   enable-udp: true                          # 是否允许 XUDP / VLESS Mux 转发 UDP（默认 true）
   #   users:                                    # 授权用户列表（至少一项）
@@ -487,6 +487,7 @@ inbounds:                                       # 入站监听器列表（至少
   #   transport:                                # 传输层配置（省略时默认裸 tcp）
   #     type: dirtls-reality-vision             # 传输类型：dirtls-reality-vision（含零拷贝 splice-secret；若用标准 Xray REALITY 则改为 reality-vision 并删去 splice-secret）
   #     config:                                 # REALITY + Vision 服务端参数
+  #       enable-tfo: false                     # 是否启用 TCP Fast Open（默认 false）
   #       flow: xtls-rprx-vision                # 流控模式：xtls-rprx-vision（可选，省略或填该值）
   #       server-name: cover.example.org        # 允许的单个借用 SNI 域名（与 server-names 二选一）
   #       # server-names: [cover.example.org, alt.example.org] # [变体] 允许的多个借用 SNI 域名列表（须删除 server-name）
@@ -710,7 +711,6 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   cipher: chacha20-ietf-poly1305            # 算法：标准 aes-128-gcm | aes-256-gcm | chacha20-ietf-poly1305；Calibox 专有 none | plain | chacha8-lite | chacha8-ietf-poly1305 | chacha12-ietf-poly1305
   #   password: '<口令>'                        # 共享口令（none/plain 可留空；或改用 user: alice）
   #   enable-udp: true                          # 是否启用 UDP 转发（默认 true）
-  #   enable-tfo: false                         # 是否启用 TCP Fast Open（默认 false）
   #   udp-over-tcp: false                       # 是否走 UoT 封装 UDP：false（默认）| true | 1 | 2 | { enabled: true, version: 2 }（启用 adtp-* 传输时自动走 UoT v2）
   #   # udp-over-tcp-version: 2                 # [可选] 配合 udp-over-tcp: true 指定协议版本：1 | 2（默认 2）
   #   # transport:                              # [可选] 统一客户端传输层（省略时默认 type: tcp）
@@ -724,7 +724,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #     path: /ws                           # WebSocket 路径（默认 /）
   #   #     tls: true                           # 是否启用 WSS（默认 false）
   #   #     headers: {}                         # 自定义附加 HTTP 请求头映射
-  #   #     skip-cert-verify: false             # 是否跳过服务端证书校验（默认 false）
+  #   #     disable-cert-verify: false          # 是否跳过服务端证书校验（默认 false）
   #   #     mux: false                          # 是否启用插件 mux（内置实现仅支持并默认 false）
   #   # transport:                              # [变体] 外部独立进程 SIP003 客户端插件传输（与 dialer-proxy、bind-address/interface-name 互斥）
   #   #   type: tcp-plug-sip003                 # 传输类型：tcp-plug-sip003
@@ -805,7 +805,6 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   cipher: 2022-blake3-aes-256-gcm           # 算法：标准 2022-blake3-aes-128-gcm | 2022-blake3-aes-256-gcm | 2022-blake3-chacha20-poly1305；Calibox 专有 2022-blake3-none | 2022-blake3-chacha8-lite | 2022-blake3-chacha8-poly1305 | 2022-blake3-chacha12-poly1305
   #   password: '<Base64 密钥>'                  # 单个 Base64 主密钥（或改用 user: alice）
   #   enable-udp: true                          # 是否启用 UDP 转发（默认 true）
-  #   enable-tfo: false                         # 是否启用 TCP Fast Open（默认 false）
   #   # udp-over-tcp / transport:               # [可选] UoT 与统一传输层（tcp | tcp-plug-obfs | ws-plug-v2ray | tcp-plug-sip003 | adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun，字段同 upstream-ss）
 
   # - name: upstream-hy2                        # [可选] Hysteria 2 出站
@@ -813,27 +812,28 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   server: hy2.example.org                   # 上游服务器域名或 IP
   #   port: 443                                 # 上游主 UDP 端口
   #   password: '<认证口令>'                    # 认证口令（或改用 user: alice 引用全局用户）
-  #   sni: hy2.example.org                      # TLS SNI 主机名（可选，省略时取 server）
-  #   # ca: ./certs/ca.pem                      # [可选] 自定义服务端根证书 PEM 路径（与 disable-cert-verify: true 互斥）
-  #   # alpn: [h3]                              # [可选] 自定义 TLS ALPN 列表（默认 [h3]）
-  #   # client-cert-file: ./certs/client.pem    # [可选] mTLS 客户端证书文件路径（须与 client-key-file 成对，或用内联 client-cert / client-key）
-  #   # client-key-file: ./certs/client.key     # [可选] mTLS 客户端私钥文件路径
-  #   # client-cert: ['<客户端证书 PEM 行>']    # [变体] 内联 mTLS 客户端证书 PEM 各行（与 client-cert-file 互斥）
-  #   # client-key: ['<客户端私钥 PEM 行>']     # [变体] 内联 mTLS 客户端私钥 PEM 各行（与 client-key-file 互斥）
-  #   # ech-config: '<Base64 ECHConfigList>'    # [可选] TLS Encrypted Client Hello 配置（启用后自动停用 Chrome Parrot）
-  #   # disable-cert-verify: false              # [可选] 是否跳过服务端证书校验（默认 false，true 与 ca 互斥）
-  #   # pin-sha256: '<叶证书 SHA-256 摘要>'     # [可选] 附加校验服务端叶证书 DER 的 SHA-256 十六进制指纹
+  #   tls:                                      # 到服务器的 TLS 设置（可选）
+  #     server-name: hy2.example.org            # TLS SNI 主机名（可选，省略时取 server）
+  #     # ca-file: ./certs/ca.pem               # [可选] 自定义服务端根证书 PEM 路径（与 disable-cert-verify: true 互斥）
+  #     # alpn: [h3]                            # [可选] 自定义 TLS ALPN 列表（默认 [h3]）
+  #     # client-cert-file: ./certs/client.pem  # [可选] mTLS 客户端证书文件路径（须与 client-key-file 成对，或用内联 client-cert / client-key）
+  #     # client-key-file: ./certs/client.key   # [可选] mTLS 客户端私钥文件路径
+  #     # client-cert: ['<客户端证书 PEM 行>']  # [变体] 内联 mTLS 客户端证书 PEM 各行（与 client-cert-file 互斥）
+  #     # client-key: ['<客户端私钥 PEM 行>']   # [变体] 内联 mTLS 客户端私钥 PEM 各行（与 client-key-file 互斥）
+  #     # ech-config: '<Base64 ECHConfigList>'  # [可选] TLS Encrypted Client Hello 配置（启用后自动停用 Chrome Parrot）
+  #     # disable-cert-verify: false            # [可选] 是否跳过服务端证书校验（默认 false，true 与 ca 互斥）
+  #     # pin-sha256: '<叶证书 SHA-256 摘要>'   # [可选] 附加校验服务端叶证书 DER 的 SHA-256 十六进制指纹
   #   # security:                               # [可选] UDP 混淆配置（默认 { type: none }）
   #   #   type: obfs                            # 启用 Salamander 混淆
   #   #   config:                               # Salamander 参数
   #   #     type: salamander                    # 混淆算法：固定 salamander
   #   #     password: '<混淆口令>'              # 4..=4096 字节共享混淆口令
   #   #     max-packet-size: 1350               # 可选外层最大 UDP 包长（1208..=65507）
-  #   # ports: '443,20000-20010'                # [可选] 客户端端口跳跃目标端口集合
-  #   # hop-interval: 30                        # [可选] 端口跳跃切换间隔秒数（>= 5，默认 30，须配合 ports）
   #   enable-udp: true                          # 是否启用 QUIC Datagram 转发 UDP（默认 true）
-  #   enable-zero-rtt: false                    # 是否启用 QUIC 0-RTT（默认 false；开启后自动关闭 Chrome Parrot）
   #   quic:                                     # QUIC 拥塞与窗口调优（完整字段与范围同入站 local-hy2.quic）
+  #     enable-zero-rtt: false                  # 是否启用 QUIC 0-RTT（默认 false；开启后自动关闭 Chrome Parrot）
+  #     # hop-ports: '443,20000-20010'          # [可选] 客户端端口跳跃目标端口集合
+  #     # hop-interval: 30                      # [可选] 端口跳跃切换间隔秒数（>= 5，默认 30，须配合 hop-ports）
   #     congestion: bbr                         # 拥塞算法：bbr（默认）| cubic | reno | brutal | force-brutal
   #     bbr-profile: aggressive                 # BBR 档位：standard（默认）| aggressive | conservative
   #     init-stream-receive-window: 1048576     # 单流初始接收窗口字节数
@@ -871,7 +871,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   enable-accept-routes: true                # 是否使用其他设备提供的子网路由（默认 true）
   #   enable-ephemeral: false                   # 离线后是否由服务器删除本设备（默认 false）
   #   dns: ['tls://1.1.1.1']                    # 解析 tailnet 以外域名的 DNS，语法同 dns.ns（可选）
-  #   ca: ca.pem                                # [可选] 私有 Headscale 服务器的附加 CA
+  #   ca-file: ca.pem                           # [可选] 私有 Headscale 服务器的附加 CA
   #   enable-udp: true                          # 是否允许 UDP（默认 true）
 
   # - name: upstream-vless                      # [可选] VLESS 出站
@@ -879,7 +879,6 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   server: vless.example.org                 # 上游服务器域名或 IP
   #   port: 443                                 # 上游服务器端口
   #   uuid: '<用户 UUID>'                       # VLESS 用户 UUID（或改用 user: alice 引用全局用户）
-  #   enable-tfo: false                         # 是否启用 TCP Fast Open（默认 false）
   #   encryption: none                          # VLESS 内层加密：none（默认）或 mlkem768x25519plus.native.0rtt.<服务端公钥...> 后量子加密
   #   xudp-reuse-mode: source                   # XUDP 隧道复用策略：source（默认，按源复用）| multi-session（多会话 Mux 池化）
   #   # xudp-max-sessions: 16                   # [可选] multi-session 模式单连接最大并发 UDP 会话数（1..=65535，默认 16）
@@ -887,6 +886,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   transport:                                # 传输层配置（省略时默认裸 tcp）
   #     type: dirtls-reality-vision             # 传输类型：dirtls-reality-vision（标准 Xray 服务端请改用 reality-vision 并删去 splice-secret）
   #     config:                                 # REALITY + Vision 客户端参数
+  #       enable-tfo: false                     # 是否启用 TCP Fast Open（默认 false）
   #       flow: xtls-rprx-vision-udp443         # 流控模式：xtls-rprx-vision-udp443（默认，放行 UDP/443）| xtls-rprx-vision（拦截 UDP/443）
   #       server-name: cover.example.org        # 伪装借用的目标 SNI 域名
   #       public-key: '<X25519 服务端公钥>'     # REALITY 服务端 X25519 公钥（Base64URL）
@@ -1009,7 +1009,7 @@ dns:                                            # 内置 Fake-IP DNS 服务与�
   # fake-ip-filter: ['localhost', '*.home.arpa', '+.lan', 'GEOSITE,private'] # [可选] 免除 Fake-IP 分配并返回真实 IP 的域名模式（* 匹配单级，+. 匹配根域及所有子域），或不带目标的域名规则
   # base-ns:                                    # [可选] 用于解析域名格式上游 DNS 服务器的引导 DNS（仅允许 IP、local 或 system；默认取 ns 中的这类条目）
   #   - '223.5.5.5'                             # UDP 引导 DNS IP（默认端口 53）
-  # ns:                                         # [可选] 直连与 fake-ip-filter 域名使用的上游 DNS（支持 local/system、IP[:port]、udp://、tcp://、tls://、https://、http://、quic://、ts://<Tailscale 出站名>、lab://；TLS 类支持 ?sni=&ca=&skip-cert-verify=）
+  # ns:                                         # [可选] 直连与 fake-ip-filter 域名使用的上游 DNS（支持 local/system、IP[:port]、udp://、tcp://、tls://、https://、http://、quic://、ts://<Tailscale 出站名>、lab://；TLS 类支持 ?sni=&ca-file=&disable-cert-verify=）
   #   - local                                   # 调用系统解析器（仅支持 A/AAAA）
   # dns-route: follow-route                     # [可选] ns 查询经由的出站：follow-route（默认，与该域名的 route 结果相同）| 带目标的域名规则列表
   # proxy-ns:                                   # [可选] 代理控制面或规则需要远程/防污染解析时的上游 DNS 列表（默认为 ns）
@@ -1072,7 +1072,7 @@ dns:                                            # 内置 Fake-IP DNS 服务与�
 #   # cert-db: ./mitm-certs.db                  # [可选] 保存自动生成的 CA 及其私钥的数据库路径（默认 <data-dir>/cert.db）
 #   hosts: ['api.example.com', '*.debug.example.org'] # 需要执行 TLS MITM 解密的主机名列表（支持精确名、*.子域、*后缀、*、IP）
 #   excluded-hosts: ['pin.debug.example.org']   # 豁免 MITM 解密的主机列表（优先级高于 hosts）
-#   skip-cert-verify: false                     # MITM 连接上游源站时是否跳过证书校验（默认 false）
+#   disable-cert-verify: false                  # MITM 连接上游源站时是否跳过证书校验（默认 false）
 #   max-body-size: 4194304                      # 单次请求/响应体改写最大缓冲字节数（1..=67108864，默认 4 MiB，超出流式透传）
 #   # rewrites:                                 # [可选] 结构化重写规则列表（可与 rewrite-rules 同时使用）
 #   #   - name: add-debug-header                # 可选规则名称

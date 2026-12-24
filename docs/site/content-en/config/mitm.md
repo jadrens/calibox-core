@@ -14,7 +14,7 @@ mitm:
   # cert-db: ./mitm-certs.db                    # File for the generated CA. Default: <data-dir>/cert.db
   # ca-cert: ./mitm-ca.crt                      # Your own CA, instead of cert-db. Needs ca-key. Default: none
   # ca-key: ./mitm-ca.key                       # Private key of ca-cert. Default: none
-  # skip-cert-verify: false                     # Do not check the certificate of the server. Default: false
+  # disable-cert-verify: false                  # Do not check the certificate of the server. Default: false
   # max-body-size: 4194304                      # Largest body to rewrite in bytes, 1-67108864. Default: 4194304
   # rewrites:                                   # Rewrite rules as objects. Default: []
   #   - name: inject-debug-header               # Default: none
@@ -57,7 +57,7 @@ The hosts to decrypt. Default value is `[]`. Supports exact names, `*.`, `*suffi
 
 The hosts that are never decrypted. Default value is `[]`. This list takes precedence over `hosts`.
 
-**`skip-cert-verify`**: `boolean`
+**`disable-cert-verify`**: `boolean`
 
 Whether to skip TLS certificate verification of the origin server. Default value is `false`.
 

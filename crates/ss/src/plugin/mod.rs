@@ -262,8 +262,7 @@ pub(crate) fn build_client_v2ray(
             "host",
             "path",
             "tls",
-            "skip-cert-verify",
-            "skip_cert_verify",
+            "disable-cert-verify",
             "headers",
         ],
         "ws-plug-v2ray",
@@ -289,8 +288,7 @@ pub(crate) fn build_client_v2ray(
         .unwrap_or_else(|| server_host.to_owned());
     let path = get_str(&map, &["path"]).unwrap_or_else(|| "/".to_owned());
     let tls = get_bool(&map, &["tls"])?.unwrap_or(false);
-    let skip_cert_verify =
-        get_bool(&map, &["skip-cert-verify", "skip_cert_verify"])?.unwrap_or(false);
+    let skip_cert_verify = get_bool(&map, &["disable-cert-verify"])?.unwrap_or(false);
     Ok(ClientPlugin::V2ray(V2rayConfig::build_client(
         host,
         path,

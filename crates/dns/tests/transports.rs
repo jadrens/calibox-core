@@ -425,8 +425,8 @@ fn config_validation_rejects_invalid_upstreams() -> Result<()> {
         "tls://1.1.1.1:853/path",
         "udp://1.1.1.1:53?sni=a.test",
         "tls://1.1.1.1:853?unknown=1",
-        "tls://1.1.1.1:853?skip-cert-verify=maybe",
-        "tls://1.1.1.1:853?ca=/nonexistent/calibox-ca-missing.pem",
+        "tls://1.1.1.1:853?disable-cert-verify=maybe",
+        "tls://1.1.1.1:853?ca-file=/nonexistent/calibox-ca-missing.pem",
         "https://user:pass@1.1.1.1/dns-query",
         "not-a-valid-ip-or-url",
     ] {
@@ -634,7 +634,7 @@ async fn dot_roundtrip_with_ca_and_skip_verify() -> Result<()> {
     // Verified with custom CA.
     let with_ca = resolver_with(
         vec![format!(
-            "tls://{addr}?sni=dns.example.test&ca={}",
+            "tls://{addr}?sni=dns.example.test&ca-file={}",
             ca_path.display()
         )],
         vec![],
@@ -643,10 +643,10 @@ async fn dot_roundtrip_with_ca_and_skip_verify() -> Result<()> {
     let addrs = with_ca.direct_addresses("app.example.test", 443).await?;
     ensure!(addrs.contains(&"203.0.113.10:443".parse()?));
 
-    // Verified with skip-cert-verify=true.
+    // Verified with disable-cert-verify=true.
     let skip_verify = resolver_with(
         vec![format!(
-            "tls://{addr}?sni=dns.example.test&skip-cert-verify=true"
+            "tls://{addr}?sni=dns.example.test&disable-cert-verify=true"
         )],
         vec![],
         true,
@@ -661,7 +661,7 @@ async fn dot_roundtrip_with_ca_and_skip_verify() -> Result<()> {
         "203.0.113.10"
     );
 
-    // Without CA or skip-cert-verify, self-signed cert must be rejected.
+    // Without CA or disable-cert-verify, self-signed cert must be rejected.
     let strict = resolver_with(
         vec![format!("tls://{addr}?sni=dns.example.test")],
         vec![],
@@ -676,7 +676,7 @@ async fn dot_roundtrip_with_ca_and_skip_verify() -> Result<()> {
 
     let used = through_outbound(
         format!(
-            "tls://dns.invalid:{}?sni=dns.example.test&ca={}",
+            "tls://dns.invalid:{}?sni=dns.example.test&ca-file={}",
             addr.port(),
             ca_path.display()
         ),
@@ -754,7 +754,7 @@ async fn doh_https_and_http_roundtrip() -> Result<()> {
     // HTTPS DoH with custom path + CA verification.
     let doh_https = resolver_with(
         vec![format!(
-            "https://{https_addr}/custom-dns?sni=doh.example.test&ca={}",
+            "https://{https_addr}/custom-dns?sni=doh.example.test&ca-file={}",
             ca_path.display()
         )],
         vec![],
@@ -778,7 +778,7 @@ async fn doh_https_and_http_roundtrip() -> Result<()> {
     // The outbound connection is reused for all three queries.
     let used = through_outbound(
         format!(
-            "https://dns.invalid:{}/custom-dns?sni=doh.example.test&ca={}",
+            "https://dns.invalid:{}/custom-dns?sni=doh.example.test&ca-file={}",
             https_addr.port(),
             ca_path.display()
         ),
@@ -831,7 +831,7 @@ async fn doq_roundtrip() -> Result<()> {
 
     let resolver = resolver_with(
         vec![format!(
-            "quic://{addr}?sni=doq.example.test&ca={}",
+            "quic://{addr}?sni=doq.example.test&ca-file={}",
             ca_path.display()
         )],
         vec![],
@@ -850,7 +850,7 @@ async fn doq_roundtrip() -> Result<()> {
     // The outbound connection is reused for all three queries.
     let used = through_outbound(
         format!(
-            "quic://dns.invalid:{}?sni=doq.example.test&ca={}",
+            "quic://dns.invalid:{}?sni=doq.example.test&ca-file={}",
             addr.port(),
             ca_path.display()
         ),
@@ -941,7 +941,7 @@ async fn bootstrap_default_nameserver_and_failover() -> Result<()> {
     let resolver = resolver_with(
         vec![
             format!("tcp://{bad_addr}"),
-            format!("tls://dot.example.test:{dot_port}?ca={}", ca_path.display()),
+            format!("tls://dot.example.test:{dot_port}?ca-file={}", ca_path.display()),
         ],
         vec![format!("udp://{boot_addr}")],
         true,

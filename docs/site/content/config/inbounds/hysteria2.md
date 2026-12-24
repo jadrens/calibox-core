@@ -19,10 +19,10 @@ inbounds:
       # - user: alice                           # 或引用顶层 users
     # enable-udp: true                          # 转发 UDP．默认：true
     # udp-idle-timeout: 60                      # 秒，2-600．默认：60
-    # enable-zero-rtt: false                    # 接受首包中的数据．默认：false
-    # hop-ports: '20000-20010'                  # 端口跳跃的附加端口．默认：无
     <!-- quote: yaml-hy2-quic -->
     #   disable-chrome-parrot: true             # 仅用于客户端，因此只能为 true．默认：true
+    #   enable-zero-rtt: false                  # 接受首包中的数据．默认：false
+    #   # hop-ports: '20000-20010'              # 端口跳跃的附加端口．默认：无
 
     tls:                                          # 必填
       <!-- quote: yaml-tls-server -->
@@ -81,14 +81,6 @@ Hysteria 2 入站，基于 QUIC / HTTP3，监听 UDP 端口．协议细节见 [H
 **`udp-idle-timeout`**: `integer`
 
 UDP 会话的空闲超时，单位为秒．默认为 `60`，取值范围为 `2–600`．设为 `0` 时使用默认值．
-
-**`enable-zero-rtt`**: `boolean`
-
-是否允许客户端使用 0-RTT．默认为 `false`．开启后，持有会话票据的客户端可以随 `ClientHello` 发送认证请求和首包数据．
-
-**`hop-ports`**: `string`
-
-端口跳跃使用的附加监听端口，如 `'20000-20010'`．可选．最多展开为 `256` 个套接字．
 
 **`tls`**: [`object`](#tls)
 
@@ -166,3 +158,11 @@ security:
 **`disable-chrome-parrot`**: `boolean`
 
 是否关闭 Chrome 指纹模拟．该功能只能在客户端使用，因此服务端必须设为 `true` 或省略．
+
+**`enable-zero-rtt`**: `boolean`
+
+是否允许客户端使用 0-RTT．默认为 `false`．开启后，持有会话票据的客户端可以随 `ClientHello` 发送认证请求和首包数据．
+
+**`hop-ports`**: `string`
+
+端口跳跃使用的附加监听端口，如 `'20000-20010'`．可选．最多展开为 `256` 个套接字．

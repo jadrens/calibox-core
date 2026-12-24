@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use calibox_inbound::Listener;
 use calibox_transport::{CancellationToken, Flow, Handler, Stream, TcpSession};
@@ -181,29 +181,59 @@ async fn tproxy_tcp_and_udp_in_isolated_netns() -> Result<()> {
     let listener = Listener::new(&cfg)?;
     let task = tokio::spawn(listener.start(handler.clone()).await?);
 
-    // TCP connect directly to 127.0.0.1:17899 (or any TPROXY-redirected address).
-    let target: SocketAddr = std::env::var("TPROXY_TEST_TARGET")
-        .unwrap_or_else(|_| tproxy_addr.to_string())
-        .parse()?;
+    // Send packets for `target` back in through `lo`, where TPROXY hands them to the listener.
+    let target: SocketAddr = "192.0.2.1:4433".parse()?;
+    let rules = format!(
+        "table ip tproxy_test {{
+            chain out {{
+                type route hook output priority mangle
+                ip daddr {ip} meta mark set 1
+            }}
+            chain pre {{
+                type filter hook prerouting priority mangle
+                ip daddr {ip} meta l4proto {{ tcp, udp }} tproxy to {tproxy_addr} accept
+            }}
+        }}",
+        ip = target.ip()
+    );
+    for command in [
+        "ip link set lo up",
+        "ip addr add 198.51.100.1/32 dev lo",
+        "ip route add default dev lo src 198.51.100.1",
+        "ip rule add fwmark 1 lookup 100",
+        "ip route add local default dev lo table 100",
+        &format!("nft '{rules}'"),
+    ] {
+        let output = std::process::Command::new("sh").args(["-c", command]).output()?;
+        anyhow::ensure!(output.status.success(), "{command}: {output:?}");
+    }
 
     // Verify TCP + cancellation token
     let cancel = CancellationToken::new();
     *handler.cancel_next.lock().unwrap() = Some(cancel.clone());
-    let mut tcp = timeout(Duration::from_secs(3), TcpStream::connect(target)).await??;
+    let mut tcp = timeout(Duration::from_secs(3), TcpStream::connect(target))
+        .await
+        .context("TCP connect")??;
     tcp.write_all(b"hello-tproxy").await?;
     let mut buf = [0u8; 12];
-    timeout(Duration::from_secs(3), tcp.read_exact(&mut buf)).await??;
+    timeout(Duration::from_secs(3), tcp.read_exact(&mut buf))
+        .await
+        .context("TCP echo")??;
     assert_eq!(&buf, b"hello-tproxy");
     cancel.cancel();
     let mut eof = [0u8; 1];
-    let n = timeout(Duration::from_secs(3), tcp.read(&mut eof)).await??;
+    let n = timeout(Duration::from_secs(3), tcp.read(&mut eof))
+        .await
+        .context("TCP close")??;
     assert_eq!(n, 0);
 
     // Verify UDP TPROXY with original destination preservation
     let udp = UdpSocket::bind("0.0.0.0:0").await?;
     udp.send_to(b"abcd", target).await?;
     let mut ubuf = [0u8; 16];
-    let (n, peer) = timeout(Duration::from_secs(3), udp.recv_from(&mut ubuf)).await??;
+    let (n, peer) = timeout(Duration::from_secs(3), udp.recv_from(&mut ubuf))
+        .await
+        .context("UDP echo")??;
     assert_eq!(&ubuf[..n], b"dcba");
     assert_eq!(peer, target);
 

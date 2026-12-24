@@ -41,6 +41,7 @@ pub struct MitmConfig {
     pub cert_db: Option<PathBuf>,
     pub hosts: Vec<String>,
     pub excluded_hosts: Vec<String>,
+    #[serde(rename = "disable-cert-verify")]
     pub skip_cert_verify: bool,
     pub max_body_size: Option<usize>,
     pub rewrites: Vec<RewriteRuleConfig>,

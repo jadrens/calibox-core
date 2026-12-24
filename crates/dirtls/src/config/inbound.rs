@@ -16,7 +16,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use calibox_reality::RealityServerConfig;
-use calibox_transport::net::TcpCongestionConfig;
+use calibox_transport::net::{TcpCongestionConfig, WithTfo};
 use serde::Deserialize;
 use std::{collections::HashMap, sync::Mutex};
 use x25519_dalek::StaticSecret;
@@ -158,11 +158,9 @@ pub struct Fallback {
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Inbound {
-    #[serde(default, rename = "enable-tfo")]
-    pub(super) tfo: bool,
     pub(super) users: Vec<User>,
     #[serde(default)]
-    pub(super) transport: InboundTransport,
+    pub(super) transport: WithTfo<InboundTransport>,
     pub(super) decryption: Option<String>,
     #[serde(default = "enabled", rename = "enable-udp")]
     pub(super) udp: bool,
@@ -183,14 +181,14 @@ impl Server {
 
     pub fn new_with_perf(c: Inbound, adtp_perf: Option<calibox_adtp::AdtpPerf>) -> Result<Self> {
         ensure!(
-            !c.tfo || cfg!(any(target_os = "linux", target_os = "android")),
-            "tfo requires Linux or Android"
+            !c.transport.tfo || cfg!(any(target_os = "linux", target_os = "android")),
+            "transport.config.enable-tfo requires Linux or Android"
         );
         let decryption = ServerInstance::parse(c.decryption.as_deref().unwrap_or("none"))?;
         ensure!(!c.users.is_empty(), "expected nonempty users");
 
-        let with_splice = matches!(c.transport, InboundTransport::DirtlsRealityVision { .. });
-        match c.transport {
+        let with_splice = matches!(c.transport.kind, InboundTransport::DirtlsRealityVision { .. });
+        match c.transport.kind {
             InboundTransport::DirtlsRealityVision { config: sec }
             | InboundTransport::RealityVision { config: sec } => {
                 let label = if with_splice {
@@ -356,7 +354,7 @@ impl Server {
                     users,
                     decryption,
                     udp: c.udp,
-                    tfo: c.tfo,
+                    tfo: c.transport.tfo,
                     mode: ServerMode::Reality(Box::new(RealityServer {
                         tcp_cc: tcp_congestion(sec.tcp_congestion, with_splice)?,
                         cc_scope: rand::random(),
@@ -456,7 +454,7 @@ impl Server {
                     users,
                     decryption,
                     udp: c.udp,
-                    tfo: c.tfo,
+                    tfo: c.transport.tfo,
                     mode: ServerMode::Standard(Box::new(StandardServer {
                         tls,
                         ws,

@@ -18,7 +18,6 @@ outbounds:
     # user: alice                               # 代替 uuid，引用顶层 users
     # encryption: none                          # none | mlkem768x25519plus 字符串．默认：none
     # enable-udp: true                          # 默认：true
-    # enable-tfo: false                         # TCP Fast Open．默认：false
     # xudp-reuse-mode: source                   # source | multi-session．默认：source
     # xudp-max-sessions: 16                     # 仅用于 multi-session，1-65535．默认：16
     <!-- quote: yaml-dial -->
@@ -36,6 +35,7 @@ outbounds:
         # client-fingerprint: chrome            # 唯一可用的值．默认：chrome
         # client-ver: '26.3.27'                 # 供服务端的 ver-limit 检查．默认：26.3.27
         <!-- quote: yaml-vision-seed -->
+        # enable-tfo: false                     # TCP Fast Open，仅 Linux 和 Android．默认：false
         # tcp-congestion:                       # 默认：dirtls-reality-vision 为以下值，否则为系统设置
         #   algorithm: bbr                      # bbr | brutal | system．默认：bbr
         <!-- quote: yaml-tcp-congestion -->
@@ -45,11 +45,13 @@ outbounds:
     #   config:
     #     <!-- quote: yaml-tls-client -->
     #     # alpn: [h2, http/1.1]                      # 默认：无
+    #     # enable-tfo: false                         # TCP Fast Open，仅 Linux 和 Android．默认：false
 
     # transport:                                        # WebSocket
     #   type: wss                                       # 或 ws，不填写 tls
     #   config:
     #     <!-- quote: yaml-ws -->
+    #     # enable-tfo: false                           # TCP Fast Open，仅 Linux 和 Android．默认：false
     #     tls:                                          # 默认：{}
     #       <!-- quote: yaml-tls-client -->
     #       # alpn: [http/1.1]                          # 默认：无
@@ -59,6 +61,7 @@ outbounds:
     #   config:
     #     <!-- quote: yaml-xhttp-common -->
     #     <!-- quote: yaml-xhttp-client -->
+    #     # enable-tfo: false                           # TCP Fast Open，仅 Linux 和 Android．默认：false
     #     tls:                                          # 默认：无，使用明文 HTTP
     #       <!-- quote: yaml-tls-client -->
     #       alpn: [h2, http/1.1]                        # 默认：[h2, http/1.1]
@@ -72,6 +75,8 @@ outbounds:
 
     # transport:                                # 裸 TCP．默认值
     #   type: tcp
+    #   config:
+    #     # enable-tfo: false                   # TCP Fast Open，仅 Linux 和 Android．默认：false
 ```
 
 VLESS 出站．协议细节见 [VLESS / DirTLS](/docs/protocols/dirtls/)．
@@ -144,10 +149,6 @@ XUDP 隧道的复用方式．可选值为 `source` 和 `multi-session`．默认�
 
 是否支持转发 UDP．默认为 `true`．
 
-**`enable-tfo`**: `boolean`
-
-是否启用 TCP Fast Open．默认为 `false`．
-
 **`transport`**: [`object`](#transport)
 
 传输方式及其参数．可选，省略时为裸 `tcp`．
@@ -170,8 +171,14 @@ transport:
 | [`ws`](#type-ws) | WebSocket，不加密 |
 | [`wss`](#type-wss) | WebSocket 加 TLS |
 | [`xhttp`](#type-xhttp) | 用普通 HTTP 请求承载，与 Xray 的 XHTTP 对应 |
-| `tcp` | 裸 TCP，没有 `config`．省略 `transport` 时的默认值 |
+| `tcp` | 裸 TCP．省略 `transport` 时的默认值 |
 | [`adtp-*`](#type-adtp) | ADTP，用于高丢包或 UDP 限速的线路 |
+
+以下字段可用于除 `adtp-*` 以外所有类型的 `config`：
+
+**`enable-tfo`**: `boolean`
+
+是否启用 TCP Fast Open．仅支持 Linux 和 Android．默认为 `false`．
 
 ### `type: dirtls-reality-vision`
 
