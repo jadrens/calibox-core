@@ -21,6 +21,9 @@ pub(super) struct DnsRoute {
     pub(super) nodes: Arc<HashMap<String, Arc<dyn Handler>>>,
     pub(super) direct_binds: Arc<HashMap<String, BindOptions>>,
     pub(super) reject_nodes: Arc<HashSet<String>>,
+    /// The `direct-lab` outbounds with `prefer-quic`.
+    pub(super) quic_nodes: HashSet<String>,
+    pub(super) mitm: Option<Arc<calibox_mitm::MitmRuntime>>,
     pub(super) routing: Arc<AtomicRouting>,
 }
 
@@ -36,6 +39,25 @@ impl DnsRoute {
             groups.resolve(&target).context("dns.dns-route")?;
         }
         Ok(router)
+    }
+
+    /// The outbound of connections to `domain` if clients are told to use QUIC there.
+    pub(super) fn prefer_quic(&self, domain: &str) -> Option<QueryNode> {
+        let target = match self.routing.load().mode {
+            Mode::Direct => return None,
+            Mode::Global => "GLOBAL".to_owned(),
+            Mode::Rule => self.router.read().domain_target(domain)?.to_owned(),
+        };
+        let node = self.groups.resolve(&target).ok()?;
+        // Requests over QUIC cannot be decrypted.
+        let decrypts = |mitm: &Arc<calibox_mitm::MitmRuntime>| {
+            mitm.is_active() && mitm.should_intercept(domain)
+        };
+        if !self.quic_nodes.contains(&node) || self.mitm.as_ref().is_some_and(decrypts) {
+            return None;
+        }
+        let handler = self.nodes.get(&node)?.clone();
+        Some(QueryNode { name: node.into(), handler, remote_dns: false })
     }
 
     pub(super) fn route(&self, domain: &str, origin: QueryOrigin) -> Result<QueryRoute> {

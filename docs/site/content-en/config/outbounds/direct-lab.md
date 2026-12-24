@@ -43,6 +43,9 @@ outbounds:
     #   offset: 4096                            # 1-65535. Default: 4096
     #   length: 32                              # 1-256. Default: 32
     #   padding: 16                             # 0-256. Default: 16
+    # prefer-quic:                              # Let clients use HTTP/3. true | false | object. Default: false
+    #   enable: true                            # Default: true
+    #   tcp-delay-ms: 200                       # Head start of QUIC, 0-2000. Default: 200
     # syn-bait:                                 # Linux, needs privileges. true | false | object. Default: false
     #   enable: true                            # Default: true
     #   payload: tls                            # tls | random | hex:<digits>. Default: tls
@@ -105,6 +108,10 @@ Adds data to the TCP SYN packet. Default value is `false`. Linux only.
 **`quic-crypto-split`**, **`quic-crypto-bogus-frame`**
 
 Change QUIC Initial packets, see [QUIC](#quic).
+
+**`prefer-quic`**: `boolean` | [`object`](#prefer-quic)
+
+Lets browsers and apps connect with QUIC instead of TCP where the site supports it. Default value is `false`.
 
 ## Compatibility
 
@@ -307,6 +314,37 @@ Splits the ClientHello into several CRYPTO frames within the packet. `position` 
 **`quic-crypto-bogus-frame`**: `boolean` | `object`
 
 Adds a CRYPTO frame of zeros far behind the ClientHello. `offset` is its position in the stream, by default `4096`, within `1–65535`. `length` is its size, by default `32`, within `1–256`. `padding` is the number of padding bytes after it, by default `16`, up to `256`.
+
+## `prefer-quic`
+
+```yaml
+prefer-quic:
+  enable: true
+  tcp-delay-ms: 200
+```
+
+The client decides between TCP and QUIC. This option tells it before the connection that a site accepts HTTP/3, with the HTTPS record in DNS:
+
+1. A client asks for the HTTPS record of a domain that the rules send to this outbound.
+2. calibox tries an HTTP/3 handshake with the site through this outbound, with its QUIC options.
+3. If it succeeds, the answer contains `h3`. If the site has an HTTPS record of its own, that one is used.
+4. TCP connections to port 443 of the site start later, so that QUIC is ready first. If QUIC fails, the client uses TCP.
+
+The result is used for 10 minutes and then checked again in the background. A failure is used for 2 minutes. The first answer for a new site often comes before the result, so its first connection can still use TCP.
+
+It has no effect on:
+
+- Programs that do not ask for HTTPS records, or that do not support HTTP/3. Chrome does both.
+- Clients that do not use the DNS of calibox, for example with Secure DNS in the browser.
+- Domains whose outbound depends on more than the domain, such as the process or the address. Such rules are skipped here.
+- Hosts that [`mitm`](/docs/config/mitm/) decrypts, because it cannot read QUIC.
+- An outbound that is only used as a `dialer-proxy`.
+
+Rules that reject UDP port 443 still apply. Remove them for these domains, because clients otherwise try QUIC first and lose up to a few seconds before they use TCP.
+
+**`tcp-delay-ms`**: `integer`
+
+How many milliseconds later TCP connections start, `0–2000`. Default value is `200`. It only applies to sites that a client was told about in the last 5 minutes, but then to every program that connects to them.
 
 ## With a proxy server
 

@@ -1666,3 +1666,19 @@ async fn syn_bait_fail_open_connects_over_loopback() {
     let strict_dialer = DirectLabDialer::new(None, strict_opts, BindOptions::default());
     assert!(strict_dialer.connect(flow).await.is_err());
 }
+
+#[test]
+fn prefer_quic_options() {
+    let parse = |json: &str| serde_json::from_str::<DirectLabOptions>(json);
+    let options = |json| {
+        let options = parse(json).unwrap();
+        options.validate().map(|()| (options.prefer_quic.enable, options.prefer_quic.tcp_delay_ms))
+    };
+    assert_eq!(options("{}").unwrap(), (false, 200));
+    assert_eq!(options(r#"{"prefer-quic": true}"#).unwrap(), (true, 200));
+    assert_eq!(options(r#"{"prefer-quic": {}}"#).unwrap(), (true, 200));
+    assert_eq!(options(r#"{"prefer-quic": {"tcp-delay-ms": 0}}"#).unwrap(), (true, 0));
+    assert_eq!(options(r#"{"prefer-quic": {"enable": false}}"#).unwrap(), (false, 200));
+    assert!(options(r#"{"prefer-quic": {"tcp-delay-ms": 2001}}"#).is_err());
+    assert!(parse(r#"{"prefer-quic": {"delay": 1}}"#).is_err());
+}
