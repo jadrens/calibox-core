@@ -84,6 +84,24 @@ The ports to sniff. Each item is an integer or a range written as `'start-end'`.
 
 Overrides the top-level setting for this protocol. Optional.
 
+## How It Works
+
+A TCP connection only carries data after the handshake. calibox therefore accepts the connection of the app itself, reads the first data, and only then connects to the server. These are two separate TCP connections.
+
+![How a TCP connection is sniffed](/diagrams/en/sniffer-tcp.svg)
+
+| Protocol | The domain is read from | Why it is readable |
+| --- | --- | --- |
+| HTTP | The `Host` header | HTTP is not encrypted |
+| TLS | The SNI in the `ClientHello` | It is sent before the encryption starts |
+| QUIC | The SNI in the first packets | Their key can be derived from the packet itself |
+
+- QUIC uses UDP, so there is no handshake to accept. The first packets are held back, read and then forwarded.
+- An app that uses calibox as an HTTP or SOCKS5 proxy only sends data after a success reply. For a sniffed connection, calibox sends that reply before it connects to the server.
+- If the server of a sniffed connection cannot be reached, the app therefore sees a connection that opens and then closes, not an error reply.
+- If no domain is found before `timeout`, the connection continues with the address the app used.
+- With ECH, the real domain is encrypted. The sniffer only finds the public name in the outer `ClientHello`.
+
 ## Defaults & Order
 
 | Protocol | Default Ports | Buffer Limit | Notes |
