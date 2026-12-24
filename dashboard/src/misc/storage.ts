@@ -1,11 +1,10 @@
 // manage localStorage
 
 const StorageKey = 'calibox.dashboard';
-const LegacyStorageKey = 'yacd.metacubex.one';
 
 function loadState() {
   try {
-    const serialized = localStorage.getItem(StorageKey) ?? localStorage.getItem(LegacyStorageKey);
+    const serialized = localStorage.getItem(StorageKey);
     if (!serialized) return undefined;
     return JSON.parse(serialized);
   } catch (err) {
@@ -25,7 +24,6 @@ function saveState(state: unknown) {
 function clearState() {
   try {
     localStorage.removeItem(StorageKey);
-    localStorage.removeItem(LegacyStorageKey);
   } catch (err) {
     // ignore
   }
