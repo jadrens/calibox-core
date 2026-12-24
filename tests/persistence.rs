@@ -1,3 +1,5 @@
+mod common;
+
 use anyhow::{Context, Result, ensure};
 use reqwest::{Client, Method};
 use serde_json::{Value, json};
@@ -26,7 +28,7 @@ impl Drop for ChildGuard {
 }
 
 async fn reserve_port() -> Result<SocketAddr> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let listener = common::listen().await?;
     Ok(listener.local_addr()?)
 }
 
@@ -97,7 +99,7 @@ async fn api_json(
 }
 
 async fn spawn_http_204_server() -> Result<SocketAddr> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let listener = common::listen().await?;
     let addr = listener.local_addr()?;
     tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
@@ -115,7 +117,7 @@ async fn spawn_http_204_server() -> Result<SocketAddr> {
 }
 
 async fn spawn_socks5_forwarder(target: SocketAddr) -> Result<SocketAddr> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let listener = common::listen().await?;
     let addr = listener.local_addr()?;
     tokio::spawn(async move {
         while let Ok((mut client, _)) = listener.accept().await {

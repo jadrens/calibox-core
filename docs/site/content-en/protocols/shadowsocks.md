@@ -33,7 +33,7 @@ Calibox also provides the following low-CPU ciphers:
 ![Shadowsocks unified transport and UoT](/diagrams/en/ss-transport-uot.svg)
 
 1. The connection is established over `transport.type`: `tcp` (default), `tcp-plug-obfs`, `ws-plug-v2ray`, the external `tcp-plug-sip003`, or `adtp-*`.
-2. TCP supports server-first data, half-close, and TFO on Linux/Android (`enable-tfo`).
+2. TCP supports server-first data, half-close, and TFO on Linux/Android (`transport.config.enable-tfo`).
 3. When `transport.type: tcp` is used, UDP goes through native sockets or UoT. UoT v1 uses `sp.udp-over-tcp.arpa:0` and v2 uses `sp.v2.udp-over-tcp.arpa:0`. Over `adtp-*`, `enable-udp: true` automatically enables UoT v2.
 
 ## Core Mechanisms

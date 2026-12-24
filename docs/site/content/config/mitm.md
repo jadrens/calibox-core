@@ -14,7 +14,7 @@ mitm:
   # cert-db: ./mitm-certs.db                    # 保存自动生成的 CA．默认：<data-dir>/cert.db
   # ca-cert: ./mitm-ca.crt                      # 自备的 CA，取代 cert-db．需要 ca-key．默认：无
   # ca-key: ./mitm-ca.key                       # ca-cert 的私钥．默认：无
-  # skip-cert-verify: false                     # 不校验服务器的证书．默认：false
+  # disable-cert-verify: false                  # 不校验服务器的证书．默认：false
   # max-body-size: 4194304                      # 可改写的正文上限，字节，1-67108864．默认：4194304
   # rewrites:                                   # 对象形式的重写规则．默认：[]
   #   - name: inject-debug-header               # 默认：无
@@ -57,7 +57,7 @@ CA 证书和私钥的路径．可选，两者必须同时配置．省略时自�
 
 不解密的主机列表．默认为 `[]`．优先级高于 `hosts`．
 
-**`skip-cert-verify`**: `boolean`
+**`disable-cert-verify`**: `boolean`
 
 连接上游源站时是否跳过 TLS 证书校验．默认为 `false`．
 

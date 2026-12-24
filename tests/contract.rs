@@ -1,4 +1,6 @@
 //! Cross-crate check through the actual CLI, DNS sockets, SOCKS5 and controller.
+mod common;
+
 use anyhow::{Result, ensure};
 use hickory_proto::{
     op::{Message, Query},
@@ -20,7 +22,7 @@ use tokio::{
 static STARTUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn reserve() -> Result<TcpListener> {
-    Ok(TcpListener::bind("127.0.0.1:0").await?)
+    Ok(common::listen().await?)
 }
 // DNS needs both transports on the same port. A free TCP port can be busy on UDP.
 async fn reserve_dns() -> Result<(TcpListener, UdpSocket)> {
@@ -134,7 +136,7 @@ outbounds:
   - {{name: a, type: socks5, server: 127.0.0.1, port: {}}}
   - {{name: b, type: socks5, server: 127.0.0.1, port: {}}}
 groups:
-  - {{name: pick, type: select, proxies: [a,b]}}
+  - {{name: pick, type: select, switch-behavior: keep-conn, proxies: [a,b]}}
 route:
   - AND,((DOMAIN-SUFFIX,example.test),(IN-NAME,app),(DST-PORT,443),(NETWORK,TCP)),pick
   - MATCH,REJECT
@@ -367,8 +369,15 @@ async fn check_tun_stack_before_opening_device() -> Result<()> {
             false,
         ),
     ] {
+        // Tests run without privileges. An inherited device needs none.
+        let policy = if stack.contains("file-descriptor") {
+            "error"
+        } else {
+            "disable"
+        };
         let yaml = format!(
-            r#"inbounds: [{{name: app, type: socks5, listen: '127.0.0.1:17890'}}]
+            r#"config: {{on-unprivileged: {{tun: {policy}}}}}
+inbounds: [{{name: app, type: socks5, listen: '127.0.0.1:17890'}}]
 proxy: {{tun: {{inbound: app{stack}}}}}
 route: ["MATCH,DIRECT"]
 "#
@@ -380,7 +389,9 @@ route: ["MATCH,DIRECT"]
             .arg(&cfg)
             .output()
             .await?;
-        assert_eq!(result.status.success(), valid, "stack options {stack}");
+        let stderr = String::from_utf8(result.stderr)?;
+        assert_eq!(result.status.success(), valid, "TUN options {stack}: {stderr}");
+        assert!(valid || !stderr.contains("CAP_NET_ADMIN"), "{stack}: {stderr}");
     }
     Ok(())
 }
@@ -816,7 +827,7 @@ async fn automatic_updates_run_on_interval_and_reload_schedule_with_fixed_source
         let dir = tempfile::tempdir()?;
         let payload = Arc::new(parking_lot::Mutex::new(build_ui_zip(b"<h1>auto-v1</h1>")));
         let hits = Arc::new(AtomicUsize::new(0));
-        let update_srv = TcpListener::bind("127.0.0.1:0").await?;
+        let update_srv = common::listen().await?;
         let update_addr = update_srv.local_addr()?;
         let srv_payload = payload.clone();
         let srv_hits = hits.clone();

@@ -96,7 +96,7 @@ async fn tunnel_roundtrip(protocol: &str) -> Result<()> {
         let key = dir.path().join("key.pem");
         std::fs::write(&cert, tls.cert.pem())?;
         std::fs::write(&key, tls.key_pair.serialize_pem())?;
-        inbound["tls"] = json!({"cert":cert, "key":key});
+        inbound["tls"] = json!({"certs":[{"cert-file":cert, "key-file":key}]});
         proxy["tls"] = json!({"ca-file":cert, "server-name":"proxy.invalid"});
     }
     let recorder = Arc::new(Recorder::default());
@@ -434,7 +434,7 @@ async fn mixed_serves_http_and_socks5_with_shared_auth() -> Result<()> {
         }
         let with_tls: Inbound = from_value(json!({
             "type": "mixed",
-            "tls": {"cert": "c.pem", "key": "k.pem"}
+            "tls": {"certs": [{"cert-file": "c.pem", "key-file": "k.pem"}]}
         }))?;
         assert!(with_tls.check().is_err());
         let mixed_out: Proxy = from_value(json!({

@@ -1,3 +1,5 @@
+mod common;
+
 use anyhow::{Result, ensure};
 use reqwest::Client;
 use rustls::{
@@ -76,7 +78,7 @@ async fn spawn_tls_server_and_observer(
             .with_no_client_auth(),
     );
 
-    let tls_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let tls_listener = common::listen().await?;
     let tls_addr = tls_listener.local_addr()?;
     let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
     let server_task = tokio::spawn(async move {
@@ -90,7 +92,7 @@ async fn spawn_tls_server_and_observer(
         Ok(())
     });
 
-    let observer_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let observer_listener = common::listen().await?;
     let observer_addr = observer_listener.local_addr()?;
     let observer_task = tokio::spawn(async move {
         let (mut inbound, _) = observer_listener.accept().await.unwrap();
@@ -123,8 +125,8 @@ async fn spawn_tls_server_and_observer(
 
 #[tokio::test]
 async fn direct_lab_splits_tls_clienthello_and_exposes_api_type() -> Result<()> {
-    let socks_l = TcpListener::bind("127.0.0.1:0").await?;
-    let api_l = TcpListener::bind("127.0.0.1:0").await?;
+    let socks_l = common::listen().await?;
+    let api_l = common::listen().await?;
     let socks_addr = socks_l.local_addr()?;
     let api_addr = api_l.local_addr()?;
     drop((socks_l, api_l));
@@ -221,10 +223,10 @@ route:
 
 #[tokio::test]
 async fn direct_lab_works_as_dialer_proxy_for_socks5_outbound() -> Result<()> {
-    let socks_in_l = TcpListener::bind("127.0.0.1:0").await?;
-    let upstream_socks_l = TcpListener::bind("127.0.0.1:0").await?;
-    let target_l = TcpListener::bind("127.0.0.1:0").await?;
-    let api_l = TcpListener::bind("127.0.0.1:0").await?;
+    let socks_in_l = common::listen().await?;
+    let upstream_socks_l = common::listen().await?;
+    let target_l = common::listen().await?;
+    let api_l = common::listen().await?;
 
     let socks_in_addr = socks_in_l.local_addr()?;
     let upstream_socks_addr = upstream_socks_l.local_addr()?;
@@ -421,9 +423,9 @@ async fn direct_lab_keeps_the_sni_when_splitting_clienthello() -> Result<()> {
         client_cfg: Arc<ClientConfig>,
         lab_yaml: &str,
     ) -> Result<Vec<u8>> {
-        let socks_l = TcpListener::bind("127.0.0.1:0").await?;
-        let api_l = TcpListener::bind("127.0.0.1:0").await?;
-        let target_l = TcpListener::bind("127.0.0.1:0").await?;
+        let socks_l = common::listen().await?;
+        let api_l = common::listen().await?;
+        let target_l = common::listen().await?;
         let socks_addr = socks_l.local_addr()?;
         let api_addr = api_l.local_addr()?;
         let target_port = target_l.local_addr()?.port();
@@ -603,8 +605,8 @@ fn build_quic_v1_initial(dcid: &[u8], pn: u64, payload: &[u8]) -> Vec<u8> {
 
 #[tokio::test]
 async fn direct_lab_splits_quic_client_hello_via_socks5_udp() -> Result<()> {
-    let socks_l = TcpListener::bind("127.0.0.1:0").await?;
-    let api_l = TcpListener::bind("127.0.0.1:0").await?;
+    let socks_l = common::listen().await?;
+    let api_l = common::listen().await?;
     let socks_addr = socks_l.local_addr()?;
     let api_addr = api_l.local_addr()?;
     drop((socks_l, api_l));
@@ -725,40 +727,31 @@ route:
 #[tokio::test]
 async fn direct_lab_applies_http_evasion_and_tcp_split_against_local_server() -> Result<()> {
     async fn capture_http_request(lab_yaml: &str, request: &[u8]) -> Result<Vec<u8>> {
-        let socks_l = TcpListener::bind("127.0.0.1:0").await?;
-        let api_l = TcpListener::bind("127.0.0.1:0").await?;
-        let target_l = TcpListener::bind("127.0.0.1:0").await?;
+        let socks_l = common::listen().await?;
+        let api_l = common::listen().await?;
+        let target_l = common::listen().await?;
         let socks_addr = socks_l.local_addr()?;
         let api_addr = api_l.local_addr()?;
         let target_port = target_l.local_addr()?.port();
         drop((socks_l, api_l));
 
-        let server_task = tokio::spawn(async move {
-            let (mut s, _) = target_l.accept().await?;
+        // Blocking reads, because a read stops at the out-of-band byte. Tokio takes such a short
+        // read as the end of the available data and waits for more to arrive.
+        let target_l = target_l.into_std()?;
+        target_l.set_nonblocking(false)?;
+        let server_task = tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Write};
+            let (mut s, _) = target_l.accept()?;
+            s.set_read_timeout(Some(Duration::from_secs(2)))?;
             let mut captured = Vec::new();
             let mut tmp = [0u8; 2048];
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-            while tokio::time::Instant::now() < deadline {
-                match timeout(Duration::from_millis(150), s.read(&mut tmp)).await {
-                    Ok(Ok(0)) => break,
-                    Ok(Ok(n)) => {
-                        captured.extend_from_slice(&tmp[..n]);
-                        if captured.windows(4).any(|w| w == b"\r\n\r\n")
-                            || captured.windows(2).any(|w| w == b"\n\n")
-                        {
-                            break;
-                        }
-                    }
-                    Ok(Err(_)) | Err(_) => {
-                        if !captured.is_empty() {
-                            break;
-                        }
-                    }
+            while !captured.ends_with(b"\r\n\r\n") {
+                match s.read(&mut tmp)? {
+                    0 => break,
+                    n => captured.extend_from_slice(&tmp[..n]),
                 }
             }
-            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
-                .await?;
-            let _ = s.shutdown().await;
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")?;
             Ok::<Vec<u8>, anyhow::Error>(captured)
         });
 

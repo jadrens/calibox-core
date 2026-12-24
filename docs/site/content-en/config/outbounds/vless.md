@@ -18,7 +18,6 @@ outbounds:
     # user: alice                               # Instead of uuid, refers to the top-level users
     # encryption: none                          # none | mlkem768x25519plus string. Default: none
     # enable-udp: true                          # Default: true
-    # enable-tfo: false                         # TCP Fast Open. Default: false
     # xudp-reuse-mode: source                   # source | multi-session. Default: source
     # xudp-max-sessions: 16                     # Only with multi-session, 1-65535. Default: 16
     <!-- quote: yaml-dial -->
@@ -36,6 +35,7 @@ outbounds:
         # client-fingerprint: chrome            # The only value. Default: chrome
         # client-ver: '26.3.27'                 # Checked by ver-limit of the server. Default: 26.3.27
         <!-- quote: yaml-vision-seed -->
+        # enable-tfo: false                     # TCP Fast Open, Linux and Android. Default: false
         # tcp-congestion:                       # Default: these values with dirtls-reality-vision, else the OS setting
         #   algorithm: bbr                      # bbr | brutal | system. Default: bbr
         <!-- quote: yaml-tcp-congestion -->
@@ -45,11 +45,13 @@ outbounds:
     #   config:
     #     <!-- quote: yaml-tls-client -->
     #     # alpn: [h2, http/1.1]                      # Default: none
+    #     # enable-tfo: false                         # TCP Fast Open, Linux and Android. Default: false
 
     # transport:                                        # WebSocket
     #   type: wss                                       # Or ws, without the tls block
     #   config:
     #     <!-- quote: yaml-ws -->
+    #     # enable-tfo: false                           # TCP Fast Open, Linux and Android. Default: false
     #     tls:                                          # Default: {}
     #       <!-- quote: yaml-tls-client -->
     #       # alpn: [http/1.1]                          # Default: none
@@ -59,6 +61,7 @@ outbounds:
     #   config:
     #     <!-- quote: yaml-xhttp-common -->
     #     <!-- quote: yaml-xhttp-client -->
+    #     # enable-tfo: false                           # TCP Fast Open, Linux and Android. Default: false
     #     tls:                                          # Default: none, plain HTTP
     #       <!-- quote: yaml-tls-client -->
     #       alpn: [h2, http/1.1]                        # Default: [h2, http/1.1]
@@ -72,6 +75,8 @@ outbounds:
 
     # transport:                                # Raw TCP. The default
     #   type: tcp
+    #   config:
+    #     # enable-tfo: false                   # TCP Fast Open, Linux and Android. Default: false
 ```
 
 Connects to a VLESS server. See [VLESS / DirTLS](/docs/protocols/dirtls/) for protocol details.
@@ -145,10 +150,6 @@ The maximum number of XUDP sessions. Default value is `16`. The valid range is `
 
 Whether to enable UDP. Default value is `true`.
 
-**`enable-tfo`**: `boolean`
-
-Whether to enable TCP Fast Open. Default value is `false`.
-
 **`transport`**: [`object`](#transport)
 
 How the connection is carried. Optional. If not specified, the default is raw `tcp`.
@@ -171,8 +172,14 @@ Pick a `type`, then fill in `config` from its section below. Both ends must use 
 | [`ws`](#type-ws) | WebSocket without TLS |
 | [`wss`](#type-wss) | WebSocket over TLS |
 | [`xhttp`](#type-xhttp) | Carried in ordinary HTTP requests, like XHTTP in Xray |
-| `tcp` | Raw TCP, with no `config`. The default when `transport` is omitted |
+| `tcp` | Raw TCP. The default when `transport` is omitted |
 | [`adtp-*`](#type-adtp) | ADTP, for lossy links or links that throttle UDP |
+
+This field goes into the `config` of every type except `adtp-*`:
+
+**`enable-tfo`**: `boolean`
+
+Whether to enable TCP Fast Open. Only supported on Linux and Android. Default value is `false`.
 
 ### `type: dirtls-reality-vision`
 

@@ -2,6 +2,8 @@
 //! HTTP/HTTPS packet capture, URL/Header/Body rewrites, and WebAPI endpoints.
 #![cfg(target_os = "linux")]
 
+mod common;
+
 use anyhow::{Context, Result, ensure};
 use flate2::{Compression, write::GzEncoder};
 use rustls::{
@@ -183,7 +185,7 @@ async fn spawn_tls_upstream() -> Result<(SocketAddr, Vec<u8>, Arc<AtomicUsize>)>
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)),
     )?;
     let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let listener = common::listen().await?;
     let addr = listener.local_addr()?;
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_bg = Arc::clone(&hits);
@@ -271,9 +273,9 @@ async fn mitm_https_capture_rewrite_and_webapi_e2e() -> Result<()> {
 
     let (upstream_addr, upstream_cert_der, upstream_hits) = spawn_tls_upstream().await?;
 
-    let socks = TcpListener::bind("127.0.0.1:0").await?;
-    let api_listener = TcpListener::bind("127.0.0.1:0").await?;
-    let dns_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let socks = common::listen().await?;
+    let api_listener = common::listen().await?;
+    let dns_listener = common::listen().await?;
     let socks_addr = socks.local_addr()?;
     let controller = api_listener.local_addr()?;
     let dns_addr = dns_listener.local_addr()?;
@@ -310,7 +312,7 @@ mitm:
   enable: true
   hosts: ['mitm.test', '*.mitm.test']
   excluded-hosts: ['passthrough.test']
-  skip-cert-verify: true
+  disable-cert-verify: true
   rewrite-rules:
     - '^https?://mitm\.test/ads/.* - reject-dict'
     - '^https?://mitm\.test/old/(.*) https://mitm.test/new/$1 302'
@@ -682,7 +684,7 @@ async fn mitm_open_tcp_http_proxy_server_speaks_first_and_hot_reload() -> Result
     let (upstream_addr, upstream_cert_der, _) = spawn_tls_upstream().await?;
 
     // Server-speaks-first mock server (like SSH/SMTP): sends banner immediately before reading.
-    let banner_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let banner_listener = common::listen().await?;
     let banner_addr = banner_listener.local_addr()?;
     tokio::spawn(async move {
         loop {
@@ -702,9 +704,9 @@ async fn mitm_open_tcp_http_proxy_server_speaks_first_and_hot_reload() -> Result
         }
     });
 
-    let mixed_listener = TcpListener::bind("127.0.0.1:0").await?;
-    let api_listener = TcpListener::bind("127.0.0.1:0").await?;
-    let dns_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mixed_listener = common::listen().await?;
+    let api_listener = common::listen().await?;
+    let dns_listener = common::listen().await?;
     let mixed_addr = mixed_listener.local_addr()?;
     let controller = api_listener.local_addr()?;
     let dns_addr = dns_listener.local_addr()?;
@@ -739,7 +741,7 @@ inbounds:
 mitm:
   enable: true
   hosts: [{hosts}]
-  skip-cert-verify: true
+  disable-cert-verify: true
   rewrite-rules:
     - 'http-request ^https?://mitm\.test/echo header-add X-Debug ViaOpenTcp'
 capture:
@@ -896,7 +898,7 @@ async fn dynamic_mitm_ca_capture_frames_and_route_slots_e2e() -> Result<()> {
     let (upstream_addr, _upstream_cert_der, _) = spawn_tls_upstream().await?;
 
     // Server-speaks-first SSH mock for SSH protocol capture & frames test.
-    let ssh_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let ssh_listener = common::listen().await?;
     let ssh_addr = ssh_listener.local_addr()?;
     tokio::spawn(async move {
         loop {
@@ -916,9 +918,9 @@ async fn dynamic_mitm_ca_capture_frames_and_route_slots_e2e() -> Result<()> {
         }
     });
 
-    let socks_listener = TcpListener::bind("127.0.0.1:0").await?;
-    let api_listener = TcpListener::bind("127.0.0.1:0").await?;
-    let dns_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let socks_listener = common::listen().await?;
+    let api_listener = common::listen().await?;
+    let dns_listener = common::listen().await?;
     let socks_addr = socks_listener.local_addr()?;
     let controller = api_listener.local_addr()?;
     let dns_addr = dns_listener.local_addr()?;
@@ -955,7 +957,7 @@ inbounds:
 mitm:
   enable: true
   hosts: ['mitm.test']
-  skip-cert-verify: true
+  disable-cert-verify: true
 capture:
   enable: true
   max-entries: 100

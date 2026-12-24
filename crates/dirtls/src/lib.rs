@@ -42,6 +42,7 @@ use std::time::Duration;
 pub use config::{Inbound, Proxy};
 pub use outbound::Outbound;
 pub use server::{BoundListener, Server};
+pub use tls::{ServerTls, server_acceptor};
 
 pub(crate) const HANDSHAKE: Duration = Duration::from_secs(8);
 

@@ -1,22 +1,22 @@
-use crate::{ClientTls, ServerTls};
+use crate::ClientTls;
 use anyhow::{Context, Result, ensure};
+use calibox_dirtls::{ServerTls, server_acceptor};
 use calibox_transport::Stream;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
+use rustls_pki_types::{CertificateDer, ServerName, pem::PemObject};
 use std::sync::Arc;
 
 use tokio_rustls::{
     TlsAcceptor, TlsConnector,
-    rustls::{ClientConfig, RootCertStore, ServerConfig, crypto::aws_lc_rs},
+    rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs},
 };
 
 pub fn acceptor(tls: ServerTls) -> Result<TlsAcceptor> {
-    let certs = CertificateDer::pem_file_iter(tls.cert)?.collect::<Result<Vec<_>, _>>()?;
-    let key = PrivateKeyDer::from_pem_file(tls.key)?;
-    let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-        .with_safe_default_protocol_versions()?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)?;
-    Ok(TlsAcceptor::from(Arc::new(config)))
+    let http1 = |alpn: &Vec<String>| alpn.iter().all(|protocol| protocol == "http/1.1");
+    ensure!(
+        tls.alpn.as_ref().is_none_or(http1),
+        "the HTTPS inbound only supports alpn: [http/1.1]"
+    );
+    server_acceptor(&tls)
 }
 
 pub struct Client {

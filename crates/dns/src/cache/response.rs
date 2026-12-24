@@ -41,6 +41,7 @@ struct CacheState {
     hits: u64,
     misses: u64,
     entries: HashMap<String, CacheEntry>,
+    allocated: usize,
     in_flight: HashMap<String, (u64, watch::Receiver<InFlightResult>)>,
 }
 
@@ -54,6 +55,7 @@ impl CacheState {
             hits: 0,
             misses: 0,
             entries: HashMap::new(),
+            allocated: 0,
             in_flight: HashMap::new(),
         }
     }
@@ -175,6 +177,7 @@ impl AnswerCache {
         let mut state = self.lock_state();
         state.entries.clear();
         state.entries.shrink_to_fit();
+        state.allocated = state.entries.capacity();
         state.in_flight.clear();
         state.hits = 0;
         state.misses = 0;
@@ -221,7 +224,7 @@ impl AnswerCache {
 
         let state = &mut *state;
         decay_counters(&mut state.hits, &mut state.misses);
-        shrink_map_if_excess(&mut state.entries)
+        shrink_map_if_excess(&mut state.entries, &mut state.allocated)
     }
 
     #[cfg(test)]
@@ -388,6 +391,7 @@ impl AnswerCache {
                 seq,
             },
         );
+        state.allocated = state.allocated.max(state.entries.capacity());
     }
 }
 
@@ -423,6 +427,7 @@ struct MessageCacheState {
     hits: u64,
     misses: u64,
     entries: HashMap<MessageCacheKey, CachedMessage>,
+    allocated: usize,
     in_flight: HashMap<MessageCacheKey, (u64, watch::Receiver<MsgInFlightResult>)>,
 }
 
@@ -436,6 +441,7 @@ impl MessageCacheState {
             hits: 0,
             misses: 0,
             entries: HashMap::new(),
+            allocated: 0,
             in_flight: HashMap::new(),
         }
     }
@@ -506,6 +512,7 @@ impl MessageCache {
         let mut state = self.lock_state();
         state.entries.clear();
         state.entries.shrink_to_fit();
+        state.allocated = state.entries.capacity();
         state.in_flight.clear();
         state.hits = 0;
         state.misses = 0;
@@ -552,7 +559,7 @@ impl MessageCache {
 
         let state = &mut *state;
         decay_counters(&mut state.hits, &mut state.misses);
-        shrink_map_if_excess(&mut state.entries)
+        shrink_map_if_excess(&mut state.entries, &mut state.allocated)
     }
 
     pub(crate) async fn lookup_or_exchange<F, Fut>(
@@ -702,6 +709,7 @@ impl MessageCache {
                 seq,
             },
         );
+        state.allocated = state.allocated.max(state.entries.capacity());
     }
 }
 

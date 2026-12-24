@@ -22,7 +22,6 @@ inbounds:
       # - user: alice                           # Or refer to the top-level users
     # decryption: none                          # none | mlkem768x25519plus string. Default: none
     # enable-udp: true                          # Default: true
-    # enable-tfo: false                         # TCP Fast Open. Default: false
 
     transport:                                  # Only one transport is possible. Default: type tcp
       type: dirtls-reality-vision               # Or reality-vision, without splice-secret
@@ -52,6 +51,7 @@ inbounds:
         #       burst-rate: 2 MiB/s             # Default: same as rate
         #     txcap: { rate: 16 Mbps }          # Limit for data to the visitor. Default: none
         <!-- quote: yaml-vision-seed -->
+        # enable-tfo: false                     # TCP Fast Open, Linux and Android. Default: false
         # tcp-congestion:                       # Default: these values with dirtls-reality-vision, else the OS setting
         #   algorithm: bbr                      # bbr | brutal | system. Default: bbr
         <!-- quote: yaml-tcp-congestion -->
@@ -61,11 +61,13 @@ inbounds:
     #   config:
     #     <!-- quote: yaml-tls-server -->
     #     # alpn: [h2, http/1.1]                      # Default: none
+    #     # enable-tfo: false                         # TCP Fast Open, Linux and Android. Default: false
 
     # transport:                                        # WebSocket
     #   type: wss                                       # Or ws, without the tls block
     #   config:
     #     <!-- quote: yaml-ws -->
+    #     # enable-tfo: false                           # TCP Fast Open, Linux and Android. Default: false
     #     tls:                                          # Required with wss
     #       <!-- quote: yaml-tls-server -->
     #       # alpn: [http/1.1]                          # Default: none
@@ -75,6 +77,7 @@ inbounds:
     #   config:
     #     <!-- quote: yaml-xhttp-common -->
     #     <!-- quote: yaml-xhttp-server -->
+    #     # enable-tfo: false                           # TCP Fast Open, Linux and Android. Default: false
     #     tls:                                          # Default: none, plain HTTP
     #       <!-- quote: yaml-tls-server -->
     #       alpn: [h2, http/1.1]                        # Default: [h2, http/1.1]
@@ -88,6 +91,8 @@ inbounds:
 
     # transport:                                # Raw TCP. The default
     #   type: tcp
+    #   config:
+    #     # enable-tfo: false                   # TCP Fast Open, Linux and Android. Default: false
 ```
 
 A VLESS inbound. It supports the DirTLS, standard REALITY, TLS, WS, WSS, XHTTP, raw TCP and ADTP transports. See [VLESS / DirTLS](/docs/protocols/dirtls/) for protocol details.
@@ -126,10 +131,6 @@ The inner encryption. Default value is `none`. For post-quantum encryption, set 
 
 Whether to accept UDP over XUDP. Default value is `true`.
 
-**`enable-tfo`**: `boolean`
-
-Whether to enable TCP Fast Open. Default value is `false`.
-
 **`transport`**: [`object`](#transport)
 
 How the connection is carried. Optional. If not specified, the default is raw `tcp`.
@@ -152,8 +153,14 @@ Pick a `type`, then fill in `config` from its section below. Both ends must use 
 | [`ws`](#type-ws) | WebSocket without TLS, for use behind a reverse proxy or CDN |
 | [`wss`](#type-wss) | WebSocket over TLS |
 | [`xhttp`](#type-xhttp) | Carried in ordinary HTTP requests, like XHTTP in Xray |
-| `tcp` | Raw TCP, with no `config`. The default when `transport` is omitted |
+| `tcp` | Raw TCP. The default when `transport` is omitted |
 | [`adtp-*`](#type-adtp) | ADTP, for lossy links or links that throttle UDP |
+
+This field goes into the `config` of every type except `adtp-*`:
+
+**`enable-tfo`**: `boolean`
+
+Whether to enable TCP Fast Open. Only supported on Linux and Android. Default value is `false`.
 
 ### `type: dirtls-reality-vision`
 

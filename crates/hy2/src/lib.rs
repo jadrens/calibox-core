@@ -11,7 +11,7 @@ mod hop;
 mod masquerade;
 mod obfs;
 mod options;
-use options::{Masquerade, Quic, ServerTls, User};
+use options::{ClientTls, Masquerade, Quic, ServerTls, User};
 mod client;
 mod server;
 mod tls;
@@ -19,7 +19,7 @@ mod tunnel;
 mod udp;
 mod wire;
 
-use std::{path::PathBuf, time::Duration};
+use std::time::Duration;
 
 pub use client::Outbound;
 use serde::Deserialize;
@@ -40,10 +40,6 @@ pub struct Inbound {
     pub udp: bool,
     #[serde(default)]
     quic: Quic,
-    #[serde(default)]
-    enable_zero_rtt: bool,
-    /// Extra UDP ports on the listen address, for clients that hop.
-    hop_ports: Option<String>,
     #[serde(skip)]
     pub(crate) salamander_simd: Option<bool>,
 }
@@ -54,38 +50,14 @@ pub struct Proxy {
     pub server: String,
     pub port: u16,
     pub password: String,
-    pub sni: Option<String>,
-    /// Optional PEM trust bundle, replacing the built-in public roots.
-    pub ca: Option<PathBuf>,
+    #[serde(default)]
+    pub tls: ClientTls,
     #[serde(default = "enabled", rename = "enable-udp")]
     pub udp: bool,
     #[serde(default)]
     quic: Quic,
     #[serde(default)]
-    enable_zero_rtt: bool,
-    /// Accept any certificate chain and name. Off unless set.
-    #[serde(default, rename = "disable-cert-verify")]
-    skip_cert_verify: bool,
-    /// SHA-256 of the server's leaf certificate, checked in addition.
-    pin_sha256: Option<String>,
-    #[serde(default)]
     security: options::OutboundSecurity,
-    /// Ports to hop between, such as `20000-20100,443`.
-    ports: Option<String>,
-    /// Seconds between hops, 30 unless set.
-    hop_interval: Option<u64>,
-    /// Custom TLS ALPN protocol list; defaults to `["h3"]`.
-    pub alpn: Option<Vec<String>>,
-    /// Client certificate PEM file for mTLS.
-    pub client_cert_file: Option<PathBuf>,
-    /// Client private key PEM file for mTLS.
-    pub client_key_file: Option<PathBuf>,
-    /// Inline PEM client certificate lines for mTLS.
-    pub client_cert: Option<Vec<String>>,
-    /// Inline PEM client private key lines for mTLS.
-    pub client_key: Option<Vec<String>>,
-    /// Base64-encoded TLS ECHConfigList for Encrypted Client Hello.
-    pub ech_config: Option<String>,
     #[serde(skip)]
     pub(crate) salamander_simd: Option<bool>,
 }
@@ -105,11 +77,11 @@ impl Proxy {
     }
 
     pub(crate) fn chrome_enabled(&self) -> bool {
-        self.quic.chrome(self.enable_zero_rtt) && self.ech_config.is_none()
+        self.quic.chrome(self.quic.enable_zero_rtt) && self.tls.ech_config.is_none()
     }
 
     pub(crate) fn chrome_suppressed(&self) -> bool {
-        self.enable_zero_rtt || self.ech_config.is_some()
+        self.quic.enable_zero_rtt || self.tls.ech_config.is_some()
     }
 }
 
@@ -139,7 +111,7 @@ impl Inbound {
     }
 
     fn hop_ports(&self) -> anyhow::Result<Option<hop::Ports>> {
-        let Some(spec) = &self.hop_ports else {
+        let Some(spec) = &self.quic.hop_ports else {
             return Ok(None);
         };
         let ports = hop::Ports::parse(spec)?;
@@ -167,10 +139,14 @@ impl Inbound {
             masquerade.site()?;
         }
         self.hop_ports()?;
+        anyhow::ensure!(
+            self.quic.hop_interval.is_none(),
+            "quic.hop-interval is only for HY2 clients"
+        );
         if let Some(obfs) = self.obfs() {
             obfs.salamander()?;
         }
-        self.quic.tuning(false, self.enable_zero_rtt)?;
+        self.quic.tuning(false, self.quic.enable_zero_rtt)?;
         Ok(())
     }
     pub fn check(&self) -> anyhow::Result<()> {

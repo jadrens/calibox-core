@@ -31,6 +31,28 @@ pub struct Certificate {
 }
 
 #[derive(Clone, Default, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ClientTls {
+    pub server_name: Option<String>,
+    /// Custom ALPN protocol list; defaults to `["h3"]`.
+    pub alpn: Option<Vec<String>>,
+    /// Accept any certificate chain and name. Off unless set.
+    #[serde(default, rename = "disable-cert-verify")]
+    pub skip_cert_verify: bool,
+    /// PEM trust bundle, replacing the built-in public roots.
+    pub ca_file: Option<PathBuf>,
+    pub ca: Option<Vec<String>>,
+    /// SHA-256 of the server's leaf certificate, checked in addition.
+    pub pin_sha256: Option<String>,
+    pub client_cert_file: Option<PathBuf>,
+    pub client_key_file: Option<PathBuf>,
+    pub client_cert: Option<Vec<String>>,
+    pub client_key: Option<Vec<String>>,
+    /// Base64-encoded TLS ECHConfigList for Encrypted Client Hello.
+    pub ech_config: Option<String>,
+}
+
+#[derive(Clone, Default, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum Masquerade {
     #[default]
@@ -158,6 +180,11 @@ struct Brutal {
 #[derive(Clone, Deserialize, Default)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Quic {
+    pub enable_zero_rtt: bool,
+    /// Ports to hop between, such as `20000-20100,443`. The server listens on them too.
+    pub hop_ports: Option<String>,
+    /// Seconds between hops, 30 unless set. Only for clients.
+    pub hop_interval: Option<u64>,
     congestion: Option<String>,
     bbr_profile: Option<String>,
     brutal: Option<Brutal>,
