@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use calibox_inbound::Listener;
 use calibox_transport::{CancellationToken, Flow, Handler, Stream, TcpSession};
@@ -198,7 +198,8 @@ async fn tproxy_tcp_and_udp_in_isolated_netns() -> Result<()> {
     );
     for command in [
         "ip link set lo up",
-        "ip route add default dev lo",
+        "ip addr add 198.51.100.1/32 dev lo",
+        "ip route add default dev lo src 198.51.100.1",
         "ip rule add fwmark 1 lookup 100",
         "ip route add local default dev lo table 100",
         &format!("nft '{rules}'"),
@@ -210,21 +211,29 @@ async fn tproxy_tcp_and_udp_in_isolated_netns() -> Result<()> {
     // Verify TCP + cancellation token
     let cancel = CancellationToken::new();
     *handler.cancel_next.lock().unwrap() = Some(cancel.clone());
-    let mut tcp = timeout(Duration::from_secs(3), TcpStream::connect(target)).await??;
+    let mut tcp = timeout(Duration::from_secs(3), TcpStream::connect(target))
+        .await
+        .context("TCP connect")??;
     tcp.write_all(b"hello-tproxy").await?;
     let mut buf = [0u8; 12];
-    timeout(Duration::from_secs(3), tcp.read_exact(&mut buf)).await??;
+    timeout(Duration::from_secs(3), tcp.read_exact(&mut buf))
+        .await
+        .context("TCP echo")??;
     assert_eq!(&buf, b"hello-tproxy");
     cancel.cancel();
     let mut eof = [0u8; 1];
-    let n = timeout(Duration::from_secs(3), tcp.read(&mut eof)).await??;
+    let n = timeout(Duration::from_secs(3), tcp.read(&mut eof))
+        .await
+        .context("TCP close")??;
     assert_eq!(n, 0);
 
     // Verify UDP TPROXY with original destination preservation
     let udp = UdpSocket::bind("0.0.0.0:0").await?;
     udp.send_to(b"abcd", target).await?;
     let mut ubuf = [0u8; 16];
-    let (n, peer) = timeout(Duration::from_secs(3), udp.recv_from(&mut ubuf)).await??;
+    let (n, peer) = timeout(Duration::from_secs(3), udp.recv_from(&mut ubuf))
+        .await
+        .context("UDP echo")??;
     assert_eq!(&ubuf[..n], b"dcba");
     assert_eq!(peer, target);
 
