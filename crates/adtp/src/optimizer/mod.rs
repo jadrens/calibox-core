@@ -105,6 +105,9 @@ pub struct UtilityOptimizer {
     pub(super) startup_loss_random: bool,
     /// Least loss of any startup window so far: what the path loses at a low rate.
     startup_min_loss: Option<f64>,
+    startup_sampled_pkts: u64,
+    startup_lost_pkts: u64,
+    last_datagram_at: Option<Instant>,
     pub(super) startup_cwnd_bytes: f64,
     /// Self-learned ACK-clocked exponential growth factor during ColdStart (`+1.75` -> `2.75x/RTT`).
     pub(super) startup_growth_gain: f64,
@@ -239,6 +242,9 @@ impl UtilityOptimizer {
             startup_queued: false,
             startup_loss_random: false,
             startup_min_loss: None,
+            startup_sampled_pkts: 0,
+            startup_lost_pkts: 0,
+            last_datagram_at: None,
             startup_cwnd_bytes: 0.0,
             startup_growth_gain: Startup::Normal.growth_quarters() as f64 / 4.0,
             sustained_q_rtts: 0,
@@ -563,23 +569,38 @@ impl UtilityOptimizer {
         {
             self.rtt_count = self.rtt_count.saturating_add(1);
         }
-        let raw_standing_q_us = raw_excess_us;
-        let truly_unqueued_for_comp = raw_standing_q_us < 4_000.0
-            && !is_high_jitter
-            && self.p_slow.max(self.p_base) >= 0.04;
-        // Compensate non-congestive random WAN loss when queueing delay is genuinely absent.
-        // High-loss compensation (> 18%) is gated on raw (unfiltered) standing queue, no policer
-        // history, and smoothed baseline loss so drop-tail congestion bursts can never amplify bw_est.
+        let base_p = self
+            .p_base
+            .max(self.p_slow * 0.90)
+            .max(if self.startup_loss_random {
+                self.startup_min_loss.unwrap_or(0.0)
+            } else {
+                0.0
+            });
+        // Compensate non-congestive random WAN loss continuously across the transition to a
+        // small bottleneck queue so touching bottleneck rate never drops bw_window by (1 - p).
         let rate_sample = if v2
-            && truly_unqueued_for_comp
             && self.policer_cooldown == 0
             && self.w_max_ratio.is_none()
             && loss_pre > 0.0
             && loss_pre < 0.60
         {
-            let max_comp = (self.p_slow.max(self.p_base) * 1.35 + 0.06).min(0.50);
-            let comp = loss_pre.min(max_comp);
-            raw_rate_sample / (1.0 - comp)
+            if unqueued && (!is_high_jitter || base_p >= 0.03) {
+                let startup_allow = if self.phase == OptPhase::ColdStart && raw_excess_us < 6_000.0
+                {
+                    0.45
+                } else {
+                    0.14
+                };
+                let max_comp = (base_p * 1.45 + 0.08).max(startup_allow).min(0.55);
+                let comp = loss_pre.min(max_comp);
+                raw_rate_sample / (1.0 - comp)
+            } else if base_p >= 0.02 && eff_q_us <= (15_000.0_f64).max(0.20 * self.d0_us) {
+                let comp = loss_pre.min(base_p.min(0.50));
+                raw_rate_sample / (1.0 - comp)
+            } else {
+                raw_rate_sample
+            }
         } else if unqueued && loss_pre > 0.0 && loss_pre < 0.18 {
             let comp = if loss_pre <= 0.10 {
                 loss_pre
@@ -665,7 +686,7 @@ impl UtilityOptimizer {
                     } else {
                         self.low_bw_rtts = 0;
                         let in_deep_backoff = (self.exo_filter || v2) && self.x < 0.92;
-                        if self.x >= 0.98
+                        if (self.x >= 1.00 && self.prev_rtt_x >= 1.00)
                             || (!unqueued
                                 && (!in_deep_backoff
                                     || raw_rate_sample < 0.94 * self.x * self.bw_est_bps))
@@ -737,7 +758,13 @@ impl UtilityOptimizer {
                             && eff_wire_load > 1.02
                             && instant_loss > 0.04))));
 
+        let startup_random_high = eff_q_us < 4_000.0
+            && rate_growing
+            && (self.p_base >= 0.015
+                || self.l_burst >= 1.8
+                || self.startup_min_loss.is_some_and(|m| m >= 0.02));
         let cold_start_ceiling_hit = !is_ultra_low_rtt
+            && !startup_random_high
             && (self.phase == OptPhase::ColdStart || was_cold_start_prev)
             && self.rtt_count >= 3
             && total_pkts >= 48
@@ -752,7 +779,13 @@ impl UtilityOptimizer {
                 // slowly. A backlogged sender must forget fast, or the losses of its own queue
                 // overflow linger as "random loss" and keep it pushing into the full queue.
                 self.clean_pkts = self.clean_pkts.saturating_add(total_pkts);
-                let w = (total_pkts as f64 / (total_pkts as f64 + 40.0)).clamp(0.05, 0.85);
+                let burst_hold = if self.l_burst >= 1.8 {
+                    self.l_burst.clamp(1.0, 6.0)
+                } else {
+                    1.0
+                };
+                let w = (total_pkts as f64 / (total_pkts as f64 + 40.0)).clamp(0.05, 0.85)
+                    / burst_hold;
                 self.p_fast *= 1.0 - 0.60 * w;
                 self.p_slow *= 1.0 - (if self.clean_rtts >= 2 { 0.38 } else { 0.22 }) * w;
                 self.p_base *= 1.0 - (if self.clean_rtts >= 2 { 0.45 } else { 0.25 }) * w;
@@ -975,6 +1008,21 @@ impl UtilityOptimizer {
                 self.cold_start_plateau = 0;
             }
             self.last_goodput_bps = self.last_goodput_bps.max(rate_sample);
+            self.startup_sampled_pkts = self.startup_sampled_pkts.saturating_add(total_pkts);
+            self.startup_lost_pkts = self.startup_lost_pkts.saturating_add(obs.phys_lost);
+            if self.startup_min_loss.is_none() && total_pkts >= 12 {
+                if total_pkts >= 64 || instant_loss > 0.0 {
+                    self.startup_min_loss = Some(instant_loss);
+                }
+            } else if total_pkts >= 64 {
+                let min = self.startup_min_loss.unwrap_or(1.0);
+                let floor = if self.l_burst >= 1.8 && self.startup_sampled_pkts > 0 {
+                    (self.startup_lost_pkts as f64 / self.startup_sampled_pkts as f64) * 0.5
+                } else {
+                    0.0
+                };
+                self.startup_min_loss = Some(min.min(instant_loss.max(floor)));
+            }
             // A shallow queue or policer drops what exceeds its rate, so delivery stops
             // following. Loss that leaves delivery growing is the path's own: repair it,
             // but keep opening up as on a clean path.
@@ -982,10 +1030,6 @@ impl UtilityOptimizer {
             let loss_ceiling = self.startup_min_loss.map_or(0.12, |min| (1.5 * min + 0.05).max(0.12));
             self.startup_loss_random =
                 rate_grew && eff_q_us < 4_000.0 && instant_loss < loss_ceiling;
-            if total_pkts >= 32 {
-                let min = self.startup_min_loss.unwrap_or(1.0);
-                self.startup_min_loss = Some(min.min(instant_loss));
-            }
 
             let p_eff = self.effective_loss();
             self.y = analytic_redundancy(p_eff, self.l_burst, self.window_k, self.dial);
@@ -1009,7 +1053,10 @@ impl UtilityOptimizer {
             if rate_grew && eff_q_us < 4_000.0 && instant_loss < 0.02 {
                 self.startup_growth_gain = (self.startup_growth_gain + 0.08).min(preset_gain);
                 self.probe_aggressiveness = (self.probe_aggressiveness * 1.06).min(1.40);
-            } else if instant_loss >= 0.03 && !self.startup_loss_random {
+            } else if instant_loss >= 0.03
+                && !self.startup_loss_random
+                && !(self.rtt_count <= 1 && eff_q_us < 4_000.0)
+            {
                 self.startup_growth_gain =
                     (self.startup_growth_gain * 0.75).max(0.85_f64.min(preset_gain));
             }
@@ -1234,9 +1281,11 @@ impl UtilityOptimizer {
                 self.spsa_cooldown = 4;
             }
             if self.probing_bw || self.probe_pending > 0 {
+                let y_wire = self.output_y();
+                let growth_bar = if self.p_base >= 0.04 { 1.06 } else { 1.08 };
                 let probe_loss_ok = obs.phys_lost == 0
                     || (self.p_base >= 0.015 && instant_loss <= self.p_base * 1.8 + 0.05);
-                if rate_sample > prev_bw * 1.08 && probe_loss_ok {
+                if rate_sample > prev_bw * growth_bar && probe_loss_ok {
                     self.probe_streak = self.probe_streak.saturating_add(1).min(5);
                     self.probe_fail_streak = 0;
                     self.probe_aggressiveness = (self.probe_aggressiveness * 1.35).min(2.50);
@@ -1246,7 +1295,7 @@ impl UtilityOptimizer {
                         * self.probe_aggressiveness
                         * 2.0_f64.powi(i32::from(self.probe_streak.min(3)));
                     let x_hi = if self.p_base >= 0.02 {
-                        (1.60 / (1.0 + self.y)).clamp(1.18, 1.45)
+                        (1.85 / (1.0 + y_wire)).clamp(1.22, 1.75)
                     } else {
                         2.10
                     };
@@ -1301,9 +1350,15 @@ impl UtilityOptimizer {
                         self.x = (1.0 + base_step * self.probe_aggressiveness.min(1.20))
                             .clamp(1.05, 1.12);
                     } else {
-                        let base_step = if self.dial > 0 { 0.18 } else { 0.15 };
-                        self.x = (1.0 + base_step * self.probe_aggressiveness.min(1.20))
-                            .clamp(1.15, 1.30);
+                        let y_wire = self.output_y();
+                        if self.p_base >= 0.04 && y_wire == 0.0 {
+                            self.x = (1.0 + 0.22 * self.probe_aggressiveness.min(1.20))
+                                .clamp(1.20, 1.35);
+                        } else {
+                            let base_step = if self.dial > 0 { 0.18 } else { 0.15 };
+                            self.x = (1.0 + base_step * self.probe_aggressiveness.min(1.20))
+                                .clamp(1.15, 1.30);
+                        }
                     }
                     return self.decision();
                 }

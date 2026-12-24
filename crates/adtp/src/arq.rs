@@ -283,6 +283,11 @@ pub struct ArqSender {
     pub total_lost: u64,
     pub total_spurious_losses: u64,
     pub bytes_in_flight: u64,
+    /// Consecutive lost packet run tracking across ACKs so Gilbert-Elliott bursts
+    /// peeled off 1–2 packets per ACK still report their true burst length.
+    cur_loss_last_pn: Option<u64>,
+    cur_loss_run: u32,
+    last_detect_max_run: u32,
 }
 
 impl ArqSender {
@@ -311,7 +316,21 @@ impl ArqSender {
             total_lost: 0,
             total_spurious_losses: 0,
             bytes_in_flight: 0,
+            cur_loss_last_pn: None,
+            cur_loss_run: 0,
+            last_detect_max_run: 0,
         }
+    }
+
+    #[inline]
+    fn note_lost_pn(&mut self, pn: u64) -> u32 {
+        if self.cur_loss_last_pn.is_some_and(|prev| pn == prev + 1) {
+            self.cur_loss_run = self.cur_loss_run.saturating_add(1);
+        } else {
+            self.cur_loss_run = 1;
+        }
+        self.cur_loss_last_pn = Some(pn);
+        self.cur_loss_run
     }
 
     /// Mark the sender as application-limited until all currently in-flight bytes are delivered.
@@ -574,6 +593,7 @@ impl ArqSender {
         // 2) Process FEC-recovered ranges (`FEC_RECOVERED`, RFC 9265).
         let mut fec_burst_sum = 0u64;
         let mut fec_burst_cnt = 0u64;
+        let mut max_run = 0u32;
         for &(start, len) in fec_ranges {
             if len == 0 {
                 continue;
@@ -595,6 +615,7 @@ impl ArqSender {
                         self.recently_lost.insert(pn, now);
                         outcome.fec_recovered_packets += 1;
                         self.total_fec_recovered += 1;
+                        max_run = max_run.max(self.note_lost_pn(pn));
                     }
                 }
             }
@@ -611,6 +632,7 @@ impl ArqSender {
 
         // 3) Detect losses via RACK-TLP (+ T_fec_grace in FEC mode, 0 in Retransmit mode).
         let lost = self.detect_losses(now);
+        max_run = max_run.max(self.last_detect_max_run);
         let lost_burst = estimate_burst_len_from_pns(&lost);
         outcome.burst_len_sample = if fec_burst_cnt > 0 && lost.is_empty() {
             (fec_burst_sum as f64 / fec_burst_cnt as f64).max(1.0)
@@ -619,12 +641,14 @@ impl ArqSender {
         } else {
             1.0
         };
+        outcome.burst_len_sample = outcome.burst_len_sample.max(f64::from(max_run));
         outcome.lost_packets = lost;
         outcome
     }
 
     /// Detect lost packets using RFC 9002 / RACK time threshold (+ `T_fec_grace` when FEC active).
     pub fn detect_losses(&mut self, now: Instant) -> Vec<SentPacket> {
+        self.last_detect_max_run = 0;
         let Some(largest) = self.largest_acked else {
             return Vec::new();
         };
@@ -684,6 +708,8 @@ impl ArqSender {
                 if !pkt.is_pmtud_probe && !pkt.is_fec_repair {
                     self.total_lost += 1;
                     self.recently_lost.insert(pn, now);
+                    let run = self.note_lost_pn(pn);
+                    self.last_detect_max_run = self.last_detect_max_run.max(run);
                 }
                 lost.push(pkt);
             }

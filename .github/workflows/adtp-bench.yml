@@ -15,6 +15,9 @@ on:
       seeds:
         description: Lab seeds per scenario
         default: '30'
+      mode:
+        description: 'Suite to run: pathbench, full, or all'
+        default: 'full'
 
 permissions:
   contents: read
@@ -36,6 +39,7 @@ defaults:
 jobs:
   # Wall-clock benchmarks: both revisions alternate on one runner.
   loopback:
+    if: github.event_name != 'workflow_dispatch' || inputs.mode != 'pathbench'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -119,3 +123,73 @@ jobs:
         with:
           name: comparison
           path: lab/new.vs-*.md
+
+  # Real calibox-core + adtp_path_probe over emulated lossy links (tools/adtp_pathbench).
+  pathbench:
+    if: github.event_name == 'workflow_dispatch' && (inputs.mode == 'pathbench' || inputs.mode == 'all')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install 1.96.0 --profile minimal && rustup default 1.96.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bench-release
+          save-if: false
+      - name: Prepare namespaces and TUN
+        run: |
+          sudo modprobe tun tcp_bbr || true
+          sudo chmod 0666 /dev/net/tun || true
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo sysctl -w kernel.unprivileged_userns_clone=1 || true
+          sudo sysctl -w net.ipv4.ping_group_range="0 2147483647" || true
+      - name: Build pathbench, new, and base
+        run: |
+          mkdir -p out bin
+          go build -C tools/adtp_pathbench -o /tmp/pathbench .
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE_REF"
+          cargo build --release --locked --bin calibox-core
+          cargo build --release --locked -p calibox-adtp --example adtp_path_probe --example fec_codec_bench
+          cp target/release/calibox-core bin/core_new
+          cp target/release/examples/adtp_path_probe bin/probe_new
+          cp target/release/examples/fec_codec_bench bin/fec_codec_bench
+          (cd "$RUNNER_TEMP/base" && CARGO_TARGET_DIR="$RUNNER_TEMP/base-target" cargo build --release --locked --bin calibox-core && CARGO_TARGET_DIR="$RUNNER_TEMP/base-target" cargo build --release --locked -p calibox-adtp --example adtp_path_probe)
+          cp "$RUNNER_TEMP/base-target/release/calibox-core" bin/core_base
+          cp "$RUNNER_TEMP/base-target/release/examples/adtp_path_probe" bin/probe_base
+          echo "base $(git rev-parse "$BASE_REF^{commit}")  new $GITHUB_SHA" | tee out/revisions.txt
+      - name: Codec bench and emulator validation
+        run: |
+          { echo "## FEC codec bench"; ./bin/fec_codec_bench; echo; } | tee out/fec_codec_bench.md >> "$GITHUB_STEP_SUMMARY"
+          { echo "## Emulator validation"; python3 tools/adtp_pathbench/validate.py /tmp/pathbench; echo; } | tee out/validate.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Run pathbench suites
+        run: |
+          python3 tools/adtp_pathbench/run.py --suite download \
+            --pathbench /tmp/pathbench \
+            --core new=bin/core_new --core base=bin/core_base \
+            --paths loss0,loss5,loss10,loss20,loss30,burst5,burst10,shallow \
+            --stacks adtp-fec --seeds 2 --secs 15 --jobs 2 \
+            --out out/pathbench.jsonl.gz
+          python3 tools/adtp_pathbench/run.py --suite fetch \
+            --pathbench /tmp/pathbench \
+            --core new=bin/core_new --core base=bin/core_base \
+            --paths loss5,loss20 --stacks adtp-fec --seeds 2 --jobs 2 \
+            --out out/pathbench.jsonl.gz
+          python3 tools/adtp_pathbench/run.py --suite udp200 \
+            --pathbench /tmp/pathbench \
+            --core new=bin/core_new --core base=bin/core_base \
+            --probe new=bin/probe_new --probe base=bin/probe_base \
+            --paths loss0,loss5,loss20,burst5 \
+            --stacks adtp-fec,dgram-analytic --seeds 2 --secs 18 --jobs 2 \
+            --out out/pathbench.jsonl.gz
+      - name: Report
+        run: |
+          { echo "## pathbench (base -> new)"; cat out/revisions.txt; echo; python3 tools/adtp_pathbench/report.py out/pathbench.jsonl.gz; } | tee out/report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pathbench
+          path: out

@@ -177,6 +177,14 @@ fn write_symbol(pn: u64, plain: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(&(pn as u32).to_be_bytes());
 }
 
+const ENCODER_HISTORY_LEN: usize = 256;
+
+#[derive(Clone, Default)]
+struct HistorySlot {
+    sn: Option<u64>,
+    symbol: Vec<u8>,
+}
+
 struct Source {
     sent: Instant,
     symbol: Vec<u8>,
@@ -186,6 +194,8 @@ struct Source {
 pub struct FecEncoder {
     mul_add: MulAddFn,
     window: VecDeque<Source>,
+    history: Vec<HistorySlot>,
+    feedback_inflight: VecDeque<(u64, u64, u8, Instant)>,
     pool: Vec<Vec<u8>>,
     next_sn: u64,
     next_seed: u16,
@@ -208,6 +218,8 @@ impl FecEncoder {
         Self {
             mul_add: select_mul_add_fn(simd),
             window: VecDeque::with_capacity(MAX_FEC_WINDOW),
+            history: vec![HistorySlot::default(); ENCODER_HISTORY_LEN],
+            feedback_inflight: VecDeque::new(),
             pool: Vec::new(),
             next_sn: 0,
             next_seed: 1,
@@ -254,6 +266,10 @@ impl FecEncoder {
         }
         let mut symbol = self.pool.pop().unwrap_or_default();
         write_symbol(pn, plain, &mut symbol);
+        let slot = &mut self.history[(self.next_sn as usize) & (ENCODER_HISTORY_LEN - 1)];
+        slot.sn = Some(self.next_sn);
+        slot.symbol.clear();
+        slot.symbol.extend_from_slice(&symbol);
         self.window.push_back(Source { sent: now, symbol });
         self.next_sn += 1;
         self.fresh += 1;
@@ -320,6 +336,88 @@ impl FecEncoder {
             payload: Bytes::from(payload),
         })
     }
+
+    /// Targeted repairs for a receiver-reported deficit over `first_sn .. first_sn + len`.
+    /// Deduplicates overlapping requests for `hold` (about 1.25 RTT) so consecutive ACKs do
+    /// not re-request repairs already on the wire.
+    pub fn on_feedback(
+        &mut self,
+        first_sn: u64,
+        len: u8,
+        needed: u8,
+        loss_rate: f64,
+        hold: Duration,
+        now: Instant,
+    ) -> Vec<FecRepair> {
+        while self.feedback_inflight.front().is_some_and(|e| e.3 <= now) {
+            self.feedback_inflight.pop_front();
+        }
+        if len == 0 || usize::from(len) > MAX_FEC_WINDOW || needed == 0 {
+            return Vec::new();
+        }
+        let end_sn = first_sn.saturating_add(u64::from(len)).min(self.next_sn);
+        let mut start = first_sn;
+        while start < end_sn
+            && self.history[(start as usize) & (ENCODER_HISTORY_LEN - 1)].sn != Some(start)
+        {
+            start += 1;
+        }
+        if start >= end_sn || end_sn - start > MAX_FEC_WINDOW as u64 {
+            return Vec::new();
+        }
+        if (start..end_sn)
+            .any(|sn| self.history[(sn as usize) & (ENCODER_HISTORY_LEN - 1)].sn != Some(sn))
+        {
+            return Vec::new();
+        }
+        let already: u16 = self
+            .feedback_inflight
+            .iter()
+            .filter(|&&(f, e, _, _)| f < end_sn && e > start)
+            .map(|&(_, _, c, _)| u16::from(c))
+            .sum();
+        let owed = u16::from(needed).saturating_sub(already).min(u16::from(len)) as u8;
+        if owed == 0 {
+            return Vec::new();
+        }
+        let p = if loss_rate.is_finite() {
+            loss_rate.clamp(0.0, 0.40)
+        } else {
+            0.0
+        };
+        let to_send = ((f64::from(owed) / (1.0 - p) + 0.35).floor() as usize)
+            .clamp(usize::from(owed), 16);
+        let win_len = (end_sn - start) as usize;
+        let Some(size) = (start..end_sn)
+            .map(|sn| self.history[(sn as usize) & (ENCODER_HISTORY_LEN - 1)].symbol.len())
+            .max()
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(to_send);
+        let mut coeffs = [0u8; MAX_FEC_WINDOW];
+        for _ in 0..to_send {
+            let seed = self.next_seed;
+            self.next_seed = seed.wrapping_add(1).max(1);
+            TinyMt32::fill_nonzero_coeffs(u32::from(seed), &mut coeffs[..win_len]);
+            let mut payload = vec![0u8; size];
+            for (sn, &coeff) in (start..end_sn).zip(&coeffs[..win_len]) {
+                let sym = &self.history[(sn as usize) & (ENCODER_HISTORY_LEN - 1)].symbol;
+                (self.mul_add)(&mut payload[..sym.len()], sym, coeff);
+            }
+            out.push(FecRepair {
+                first_sn: start,
+                len: win_len as u8,
+                seed,
+                payload: Bytes::from(payload),
+            });
+        }
+        if self.feedback_inflight.len() >= 64 {
+            self.feedback_inflight.pop_front();
+        }
+        self.feedback_inflight.push_back((start, end_sn, owed, now + hold));
+        out
+    }
 }
 
 const KNOWN_RING_LEN: usize = 256;
@@ -348,6 +446,9 @@ pub struct FecDecoder {
     /// Reusable iterative cascade-substitution worklist.
     worklist: VecDeque<u64>,
     highest_sn: u64,
+    seen_any: bool,
+    feedback_dirty: bool,
+    last_fb: Option<(u64, u8, u64)>,
     pub recovered_count: u64,
     pub unrecoverable_count: u64,
 }
@@ -360,6 +461,9 @@ impl FecDecoder {
             pivots: BTreeMap::new(),
             worklist: VecDeque::new(),
             highest_sn: 0,
+            seen_any: false,
+            feedback_dirty: false,
+            last_fb: None,
             recovered_count: 0,
             unrecoverable_count: 0,
         }
@@ -411,6 +515,8 @@ impl FecDecoder {
             self.drain_worklist(&mut recovered);
         }
         self.advance(sn);
+        self.seen_any = true;
+        self.feedback_dirty = true;
         recovered
     }
 
@@ -449,7 +555,57 @@ impl FecDecoder {
         self.advance(last_sn);
         self.reduce_and_insert_pivot(eq);
         self.drain_worklist(&mut recovered);
+        self.seen_any = true;
+        self.feedback_dirty = true;
         recovered
+    }
+
+    /// Return `(first_sn, len, needed)` when missing packets inside the active window exceed
+    /// the independent repair equations held so far.
+    pub fn take_feedback(&mut self) -> Option<(u64, u8, u8)> {
+        if !self.seen_any || !self.feedback_dirty {
+            return None;
+        }
+        self.feedback_dirty = false;
+        let low = self
+            .highest_sn
+            .saturating_sub(MAX_FEC_WINDOW as u64 - 1)
+            .max(self.cutoff_sn());
+        let in_pivots = |sn: u64| self.pivots.range(..=sn).any(|(_, eq)| eq.coeffs.contains_key(&sn));
+        let Some(first_sn) = (low..=self.highest_sn)
+            .find(|&sn| !self.has_known(sn) && (sn + 2 <= self.highest_sn || in_pivots(sn)))
+        else {
+            self.last_fb = None;
+            return None;
+        };
+        let end_sn = self.highest_sn.min(first_sn + MAX_FEC_WINDOW as u64 - 1);
+        let missing = (first_sn..=end_sn)
+            .filter(|&sn| !self.has_known(sn) && (sn < self.highest_sn || in_pivots(sn)))
+            .count();
+        let pivots_in_win = self
+            .pivots
+            .range(first_sn..=end_sn)
+            .filter(|(_, eq)| eq.coeffs.keys().next_back().is_some_and(|&last| last <= end_sn))
+            .count();
+        let deficit = missing.saturating_sub(pivots_in_win);
+        if deficit == 0 {
+            self.last_fb = None;
+            return None;
+        }
+        if self.pivots.is_empty() && missing < 2 && self.highest_sn < first_sn + 8 {
+            return None;
+        }
+        let span = (end_sn - first_sn + 1) as u8;
+        let needed = deficit.min(usize::from(span)) as u8;
+        if let Some((prev_first, prev_need, prev_hi)) = self.last_fb
+            && prev_first == first_sn
+            && needed <= prev_need
+            && self.highest_sn < prev_hi.saturating_add(12)
+        {
+            return None;
+        }
+        self.last_fb = Some((first_sn, needed, self.highest_sn));
+        Some((first_sn, span, needed))
     }
 
     fn reduce_and_insert_pivot(&mut self, mut eq: Equation) {
@@ -742,5 +898,53 @@ mod tests {
         }
         dec.on_repair(&repair(1_010, 2));
         assert_eq!(dec.pivots.len(), 1);
+    }
+
+    #[test]
+    fn feedback_recovers_large_burst_and_tail_deficit() {
+        let start = Instant::now();
+        let hold = Duration::from_millis(150);
+
+        // 1) 12-packet mid-stream burst with zero proactive repairs
+        let mut enc = FecEncoder::new(64, 0, SimdMode::Auto);
+        let mut dec = FecDecoder::new(SimdMode::Auto);
+        for i in 0..40u64 {
+            enc.push(pn(i), &packet(i), start + Duration::from_millis(5 * i));
+            if !(10..22).contains(&i) {
+                dec.on_source(i, pn(i), &packet(i));
+            }
+        }
+        let (first, len, needed) = dec.take_feedback().expect("burst deficit expected");
+        assert_eq!((first, needed), (10, 12));
+        // Duplicate request inside `hold` produces no duplicate repairs.
+        let repairs = enc.on_feedback(first, len, needed, 0.0, hold, start + Duration::from_millis(200));
+        assert_eq!(repairs.len(), 12);
+        assert!(enc.on_feedback(first, len, needed, 0.0, hold, start + Duration::from_millis(210)).is_empty());
+        let mut got = Vec::new();
+        for r in &repairs {
+            got.extend(check(&dec.on_repair(r)));
+        }
+        got.sort_unstable();
+        assert_eq!(got, (10..22).collect::<Vec<_>>());
+        assert!(dec.take_feedback().is_none());
+
+        // 2) 2-packet tail loss after 1 proactive repair leaves deficit 1
+        let mut enc2 = FecEncoder::new(64, 1_000, SimdMode::Auto);
+        let mut dec2 = FecDecoder::new(SimdMode::Auto);
+        for i in 0..12u64 {
+            enc2.push(pn(i), &packet(i), start + Duration::from_millis(5 * i));
+            if i < 10 {
+                dec2.on_source(i, pn(i), &packet(i));
+            }
+        }
+        let tail = enc2.repair().unwrap();
+        assert!(dec2.on_repair(&tail).is_empty());
+        let (first2, len2, needed2) = dec2.take_feedback().expect("tail deficit expected");
+        assert_eq!((first2, needed2), (10, 1));
+        let extra = enc2.on_feedback(first2, len2, needed2, 0.0, hold, start + Duration::from_millis(100));
+        assert_eq!(extra.len(), 1);
+        let mut tail_got = check(&dec2.on_repair(&extra[0]));
+        tail_got.sort_unstable();
+        assert_eq!(tail_got, [10, 11]);
     }
 }

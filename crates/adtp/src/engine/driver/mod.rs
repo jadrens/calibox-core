@@ -332,6 +332,30 @@ impl ConnDriver {
         matches!(&self.ctrl, ModeController::Fec { fec_enc, .. } if fec_enc.active())
     }
 
+    pub(super) fn auto_fec_enabled(&self) -> bool {
+        matches!(
+            &self.ctrl,
+            ModeController::Fec {
+                fec_policy: FecPolicy::Auto,
+                ..
+            }
+        )
+    }
+
+    pub(super) fn take_fec_feedback_frame(&mut self) -> Option<Frame> {
+        if let ModeController::Fec { fec_dec, .. } = &mut self.ctrl
+            && let Some((first_sn, len, needed)) = fec_dec.take_feedback()
+        {
+            Some(Frame::FecFeedback {
+                first_sn,
+                len,
+                needed,
+            })
+        } else {
+            None
+        }
+    }
+
     fn fec_tail_at(&self) -> Option<Instant> {
         match &self.ctrl {
             ModeController::Fec { fec_enc, .. } => fec_enc.tail_at(),
@@ -349,7 +373,8 @@ impl ConnDriver {
                 | Frame::RetxAck { .. }
                 | Frame::FecAck { .. }
                 | Frame::FecRepair(_)
-                | Frame::FecSource { .. } => {}
+                | Frame::FecSource { .. }
+                | Frame::FecFeedback { .. } => {}
                 f => {
                     self.retransmit_queue.push_back(f);
                     self.retransmissions += 1;
@@ -453,7 +478,8 @@ impl ConnDriver {
                 | Frame::RetxAck { .. }
                 | Frame::FecAck { .. }
                 | Frame::FecRepair(_)
-                | Frame::FecSource { .. } => {}
+                | Frame::FecSource { .. }
+                | Frame::FecFeedback { .. } => {}
                 other => self.retransmit_queue.push_front(other),
             }
         }
@@ -600,6 +626,9 @@ impl ConnDriver {
         if self.ack_rx.has_pending_ack()
             && let Some(ack) = self.build_ack_frame(now)
         {
+            if let Some(fb) = self.take_fec_feedback_frame() {
+                self.ctrl_queue.push_back(fb);
+            }
             self.ctrl_queue.push_back(ack);
         }
         // Keepalive PING
@@ -666,13 +695,13 @@ impl ConnDriver {
         self.mux.gc_closed_streams();
         let budget = self.max_frame_budget();
         let cwnd = self.ctrl.cwnd_bytes().max((budget * 4) as u64);
-        if self.arq.bytes_in_flight < cwnd / 2
+        if self.arq.bytes_in_flight < cwnd
+            && self.ctrl_queue.is_empty()
             && self.pending_repairs.is_empty()
             && self.retransmit_queue.is_empty()
             && self.datagram_queue.is_empty()
             && !self.mux.has_sendable_data()
             && self.pacer_deadline.is_none()
-            && now.saturating_duration_since(self.last_send) >= Duration::from_millis(2)
         {
             self.arq.mark_app_limited();
         }

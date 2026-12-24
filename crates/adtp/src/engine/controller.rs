@@ -60,9 +60,10 @@ impl ModeController {
         } else {
             0 // Mandatory zero-loss start: 0% redundancy until loss is observed
         };
-        let fec_enc = Box::new(FecEncoder::new(fec_max_window, init_bps, simd));
+        let mut fec_enc = Box::new(FecEncoder::new(fec_max_window, init_bps, simd));
+        fec_enc.set_span(Duration::from_millis(150));
         let fec_dec = Box::new(FecDecoder::new(simd));
-        let mut optimizer = Box::new(UtilityOptimizer::new(dial, mss, fec_max_window.min(32)));
+        let mut optimizer = Box::new(UtilityOptimizer::new(dial, mss, fec_max_window.min(48)));
         optimizer.set_recovery(recovery.0, recovery.1, recovery.2);
         Self::Fec {
             optimizer,

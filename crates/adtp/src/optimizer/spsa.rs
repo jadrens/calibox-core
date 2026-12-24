@@ -197,16 +197,28 @@ impl UtilityOptimizer {
     ) {
         let clean_cruise = p_eff == 0.0 && unqueued && self.policer_cooldown == 0;
         let turbo_unqueued = self.dial >= 100 && unqueued && self.policer_cooldown == 0;
-        let x_min = if turbo_unqueued && p_eff > 0.0 {
-            // At dial=100 (0% FEC BBR-turbo) on an unqueued link with random loss, ARQ
-            // retransmissions consume ~p/(1-p) wire share; floor `x_min` at `1.03` so
+        let y_wire = self.output_y();
+        let arq_bulk_unqueued = self.dial >= 0
+            && unqueued
+            && self.policer_cooldown == 0
+            && self.w_max_ratio.is_none()
+            && y_wire == 0.0;
+        let x_min = if (turbo_unqueued || arq_bulk_unqueued) && p_eff > 0.0 {
+            // On an unqueued link with random loss and 0% FEC (dial=100 or ARQ-only bulk),
+            // ARQ retransmissions consume ~p/(1-p) wire share; floor `x_min` at `1.03` so
             // steady-state wire pacing matches BBRv3 without dipping below bottleneck rate.
             1.03
-        } else if (clean_cruise && self.dial >= 0) || turbo_unqueued {
+        } else if (clean_cruise && self.dial >= 0) || turbo_unqueued || arq_bulk_unqueued {
             // All non-negative dials (`dial ∈ [0, 100]`) on clean 0%-loss links — and
-            // `dial == 100` (BBR-turbo) on non-congestive unqueued links — must sustain
+            // ARQ-only bulk / BBR-turbo on non-congestive unqueued links — must sustain
             // full BBR-grade line-rate throughput.
             1.00
+        } else if unqueued
+            && self.policer_cooldown == 0
+            && self.w_max_ratio.is_none()
+            && self.dial >= 0
+        {
+            0.98
         } else {
             0.55
         };
@@ -228,6 +240,11 @@ impl UtilityOptimizer {
         if !is_ultra_low_rtt && matches!(self.spsa_state, SpsaState::Idle) && self.rtt_count >= 2 {
             let d0 = self.d0_us.max(100.0);
             let cap_ref = self.bw_est_bps.max(obs.goodput_bps).max(1.0);
+            let y_for_ml = if self.model_active() {
+                y_wire
+            } else {
+                y_analytic
+            };
             let feats = [
                 (f64::from(self.dial) / 100.0).clamp(-1.0, 1.0) as f32,
                 (self.p_fast * 2.0).clamp(0.0, 1.0) as f32,
@@ -241,12 +258,12 @@ impl UtilityOptimizer {
                 ((obs.goodput_bps / cap_ref) / 1.25).clamp(0.0, 1.0) as f32,
                 ((self.d0_us.max(200.0).log10() - 2.30103) / 3.2).clamp(0.0, 1.0) as f32,
                 ((self.x - 1.0) / 0.8).clamp(-1.0, 1.0) as f32,
-                (y_analytic / 0.60).clamp(0.0, 1.0) as f32,
+                (y_for_ml / 0.60).clamp(0.0, 1.0) as f32,
             ];
             self.last_feats = Some(feats);
             let (x_ml, y_ml) =
-                crate::ml_residual::apply_residual(self.x, y_analytic, &feats, self.dial, p_eff);
-            let x_ml_eff = if turbo_unqueued {
+                crate::ml_residual::apply_residual(self.x, y_for_ml, &feats, self.dial, p_eff);
+            let x_ml_eff = if turbo_unqueued || arq_bulk_unqueued {
                 x_ml.max(self.x)
             } else {
                 x_ml

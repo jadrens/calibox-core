@@ -90,6 +90,14 @@ impl ConnDriver {
         for frame in frames {
             self.handle_frame(frame, now);
         }
+        if let Some(fb) = self.take_fec_feedback_frame() {
+            self.ctrl_queue.push_back(fb);
+            if self.ack_rx.has_pending_ack()
+                && let Some(ack) = self.build_ack_frame(now)
+            {
+                self.ctrl_queue.push_back(ack);
+            }
+        }
     }
 
     fn process_fec_recovered(&mut self, recovered: Vec<crate::fec::RecoveredPacket>, now: Instant) {
@@ -200,6 +208,34 @@ impl ConnDriver {
                 );
             }
             Frame::FecSource { .. } => {}
+            Frame::FecFeedback {
+                first_sn,
+                len,
+                needed,
+            } => {
+                if let ModeController::Fec {
+                    fec_enc,
+                    optimizer,
+                    ..
+                } = &mut self.ctrl
+                {
+                    let hold = Duration::from_micros(
+                        (self.arq.rtt.srtt_us.saturating_mul(5) / 4).clamp(25_000, 600_000),
+                    );
+                    let repairs = fec_enc.on_feedback(
+                        first_sn,
+                        len,
+                        needed,
+                        optimizer.effective_loss(),
+                        hold,
+                        now,
+                    );
+                    if !repairs.is_empty() {
+                        self.pending_repairs.extend(repairs);
+                        self.tx_notify.notify_one();
+                    }
+                }
+            }
             Frame::FecRepair(repair) => {
                 let recovered = if let ModeController::Fec { fec_dec, .. } = &mut self.ctrl {
                     fec_dec.on_repair(&repair)
@@ -527,8 +563,10 @@ impl ConnDriver {
                     apply_decision = Some(optimizer.decision());
                 }
                 if apply_decision.is_some() {
-                    // A repair helps until the packet is resent, about a round trip later.
-                    fec_enc.set_span(Duration::from_micros((srtt_us / 2).clamp(20_000, 150_000)));
+                    // Cover up to ~1.25 RTT so overlapping repairs span real bursts before ARQ.
+                    fec_enc.set_span(Duration::from_micros(
+                        (srtt_us.saturating_mul(5) / 4).clamp(40_000, 250_000),
+                    ));
                     let covered = fec_enc.window_len().clamp(8, usize::from(*fec_max_window).max(8));
                     optimizer.set_window_k(covered as u8);
 

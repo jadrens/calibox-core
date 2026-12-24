@@ -86,6 +86,12 @@ impl UtilityOptimizer {
         self.short_pkts = self.short_pkts.saturating_add(1);
     }
 
+    /// Record that an unreliable datagram was sent so `capacity_limited()` keeps FEC armed
+    /// when the connection is below bottleneck capacity.
+    pub fn note_datagram_sent(&mut self, now: Instant) {
+        self.last_datagram_at = Some(now);
+    }
+
     /// Mark whether the current RTT observation interval was purely application-limited.
     pub fn set_interval_app_limited(&mut self, app_limited: bool) {
         self.interval_app_limited = app_limited;
@@ -157,9 +163,21 @@ impl UtilityOptimizer {
     pub(super) fn capacity_limited(&self) -> bool {
         // A stream that keeps sending less than a packet at a time is latency-sensitive
         // traffic sharing the connection: its tail delay, not bulk goodput, sets the policy.
-        let v2 = self.recovery != RecoveryPolicy::Legacy;
-        if self.app_limited_ema >= 0.5 || (!v2 && self.thin_ema >= 0.5) {
+        if self.app_limited_ema >= 0.5 || self.thin_ema >= 0.5 {
             return false;
+        }
+        let datagrams_active = match (self.last_datagram_at, self.traffic_start) {
+            (Some(d_at), Some(t_at)) => {
+                t_at.saturating_duration_since(d_at) < std::time::Duration::from_secs(1)
+            }
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if datagrams_active {
+            let cap = self.bw_est_bps * (1.0 - self.effective_loss()).max(0.2);
+            if !self.has_bw_sample || self.src_byte_rate < 0.75 * cap {
+                return false;
+            }
         }
         let t_arq = 1.25 * self.recent_median_rtt_us().max(self.d0_us) / 1_000_000.0;
         self.busy_secs >= RENT_FACTOR * t_arq / self.y.max(0.02)

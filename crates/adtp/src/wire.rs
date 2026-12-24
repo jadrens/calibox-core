@@ -1213,6 +1213,12 @@ pub enum Frame {
     FecSource {
         sn: u64,
     },
+    /// Receiver asks for `needed` fresh repair combinations over `first_sn .. first_sn + len` (`0x0E`).
+    FecFeedback {
+        first_sn: u64,
+        len: u8,
+        needed: u8,
+    },
     /// Lightweight runtime dial update (`dial ∈ [-100, 100]`).
     DialUpdate {
         seq: u32,
@@ -1225,7 +1231,10 @@ impl Frame {
     pub fn is_ack_eliciting(&self) -> bool {
         !matches!(
             self,
-            Frame::Padding | Frame::RetxAck { .. } | Frame::FecAck { .. }
+            Frame::Padding
+                | Frame::RetxAck { .. }
+                | Frame::FecAck { .. }
+                | Frame::FecFeedback { .. }
         )
     }
 
@@ -1233,7 +1242,10 @@ impl Frame {
     pub fn is_fec_only(&self) -> bool {
         matches!(
             self,
-            Frame::FecAck { .. } | Frame::FecRepair(_) | Frame::DialUpdate { .. }
+            Frame::FecAck { .. }
+                | Frame::FecRepair(_)
+                | Frame::FecFeedback { .. }
+                | Frame::DialUpdate { .. }
         )
     }
 
@@ -1348,6 +1360,16 @@ impl Frame {
             Frame::FecSource { sn } => {
                 out.push(0x11);
                 encode_varint(*sn, out);
+            }
+            Frame::FecFeedback {
+                first_sn,
+                len,
+                needed,
+            } => {
+                out.push(0x0E);
+                encode_varint(*first_sn, out);
+                out.push(*len);
+                out.push(*needed);
             }
             Frame::DialUpdate { seq, dial } => {
                 out.push(0x0C);
@@ -1494,6 +1516,19 @@ impl Frame {
             0x11 => Ok(Frame::FecSource {
                 sn: read_varint_at(buf, pos)?,
             }),
+            0x0E => {
+                let first_sn = read_varint_at(buf, pos)?;
+                let len = read_u8(buf, pos)?;
+                let needed = read_u8(buf, pos)?;
+                if len == 0 || usize::from(len) > MAX_FEC_WINDOW || needed == 0 || needed > len {
+                    return Err(AdtpError::Wire("invalid FecFeedback".into()));
+                }
+                Ok(Frame::FecFeedback {
+                    first_sn,
+                    len,
+                    needed,
+                })
+            }
             0x0C => {
                 let seq = read_u32(buf, pos)?;
                 let dial = read_u8(buf, pos)? as i8;
@@ -1752,6 +1787,11 @@ mod tests {
                 payload: vec![9; 16].into(),
             }),
             Frame::FecSource { sn: 1 << 20 },
+            Frame::FecFeedback {
+                first_sn: 42,
+                len: 12,
+                needed: 3,
+            },
             Frame::DialUpdate { seq: 3, dial: -75 },
             Frame::StopSending {
                 stream_id: 6,
@@ -1765,5 +1805,13 @@ mod tests {
         buf.extend_from_slice(&[0x00, 0x00, 0x00]); // trailing Padding
         let decoded = decode_frames(&buf).unwrap();
         assert_eq!(decoded, frames);
+    }
+
+    #[test]
+    fn malformed_fec_feedback_is_rejected() {
+        for (len, needed) in [(0u8, 1u8), (65, 1), (8, 0), (8, 9)] {
+            let wire = [0x0E, 10, len, needed];
+            assert!(Frame::decode_one(&wire, &mut 0).is_err(), "len={len} needed={needed}");
+        }
     }
 }

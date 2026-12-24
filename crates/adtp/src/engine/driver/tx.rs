@@ -267,6 +267,9 @@ impl ConnDriver {
             && let Some(ack) = self.build_ack_frame(now)
         {
             self.ctrl_queue.push_front(ack);
+            if let Some(fb) = self.take_fec_feedback_frame() {
+                self.ctrl_queue.push_front(fb);
+            }
         }
 
         if let ModeController::Fec { fec_enc, .. } = &mut self.ctrl
@@ -276,7 +279,7 @@ impl ConnDriver {
         }
         let repair_pacer_deadline = self.send_due_repairs().await;
 
-        let budget = if self.protects() {
+        let budget = if self.protects() || (!self.datagram_queue.is_empty() && self.auto_fec_enabled()) {
             self.protected_budget()
         } else {
             self.max_frame_budget()
@@ -290,6 +293,7 @@ impl ConnDriver {
             let mut ack_eliciting = false;
             let mut has_data_frame = false;
             let mut has_new_data = false;
+            let mut has_datagram = false;
 
             // 1) Control frames (always allowed immediately regardless of cwnd or pacer)
             while let Some(f) = self.ctrl_queue.front() {
@@ -365,6 +369,7 @@ impl ConnDriver {
                         ack_eliciting = true;
                         has_data_frame = true;
                         has_new_data = true;
+                        has_datagram = true;
                         let df = Frame::Datagram { data: dg };
                         df.encode(&mut self.tx_plain_buf);
                         frames.push(df);
@@ -414,9 +419,14 @@ impl ConnDriver {
             } else {
                 0
             };
-            let protected = selective > 0 || (ack_eliciting && self.protects());
+            let protected = selective > 0
+                || (ack_eliciting
+                    && (self.protects() || (has_datagram && self.auto_fec_enabled())));
             if protected && let ModeController::Fec { fec_enc, .. } = &self.ctrl {
                 Frame::FecSource { sn: fec_enc.next_sn() }.encode(&mut self.tx_plain_buf);
+            }
+            if has_datagram && let ModeController::Fec { optimizer, .. } = &mut self.ctrl {
+                optimizer.note_datagram_sent(pacer_now);
             }
 
             let pn = self.arq.alloc_pn();
@@ -517,14 +527,13 @@ impl ConnDriver {
         }
 
         let cwnd = self.ctrl.cwnd_bytes().max((budget * 4) as u64);
-        if burst_sent == 0
-            && self.arq.bytes_in_flight < cwnd / 2
+        if self.arq.bytes_in_flight < cwnd
+            && self.ctrl_queue.is_empty()
             && self.pending_repairs.is_empty()
             && self.retransmit_queue.is_empty()
             && self.datagram_queue.is_empty()
             && !self.mux.has_sendable_data()
             && self.pacer_deadline.is_none()
-            && now.saturating_duration_since(self.last_send) >= Duration::from_millis(2)
         {
             self.arq.mark_app_limited();
         }
