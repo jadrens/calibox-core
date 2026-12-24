@@ -103,6 +103,8 @@ pub struct UtilityOptimizer {
     pub(super) startup_queued: bool,
     /// Startup loss comes without a queue and without slowing delivery: not our doing.
     pub(super) startup_loss_random: bool,
+    /// Least loss of any startup window so far: what the path loses at a low rate.
+    startup_min_loss: Option<f64>,
     pub(super) startup_cwnd_bytes: f64,
     /// Self-learned ACK-clocked exponential growth factor during ColdStart (`+1.75` -> `2.75x/RTT`).
     pub(super) startup_growth_gain: f64,
@@ -236,6 +238,7 @@ impl UtilityOptimizer {
             ack_delay: Duration::ZERO,
             startup_queued: false,
             startup_loss_random: false,
+            startup_min_loss: None,
             startup_cwnd_bytes: 0.0,
             startup_growth_gain: Startup::Normal.growth_quarters() as f64 / 4.0,
             sustained_q_rtts: 0,
@@ -972,14 +975,17 @@ impl UtilityOptimizer {
                 self.cold_start_plateau = 0;
             }
             self.last_goodput_bps = self.last_goodput_bps.max(rate_sample);
-            if !is_app_lim && eff_q_us < 4_000.0 && instant_loss < 0.12 {
-                self.initial_train.confirm((rate_sample * 1.035) as u64);
-            }
-
             // A shallow queue or policer drops what exceeds its rate, so delivery stops
             // following. Loss that leaves delivery growing is the path's own: repair it,
             // but keep opening up as on a clean path.
-            self.startup_loss_random = rate_grew && eff_q_us < 4_000.0 && instant_loss < 0.12;
+            // However high it is, as long as it was there at a lower rate already.
+            let loss_ceiling = self.startup_min_loss.map_or(0.12, |min| (1.5 * min + 0.05).max(0.12));
+            self.startup_loss_random =
+                rate_grew && eff_q_us < 4_000.0 && instant_loss < loss_ceiling;
+            if total_pkts >= 32 {
+                let min = self.startup_min_loss.unwrap_or(1.0);
+                self.startup_min_loss = Some(min.min(instant_loss));
+            }
 
             let p_eff = self.effective_loss();
             self.y = analytic_redundancy(p_eff, self.l_burst, self.window_k, self.dial);
@@ -1013,7 +1019,7 @@ impl UtilityOptimizer {
                     && total_pkts >= 64
                     && prev_bw >= 1_200_000.0
                     && !rate_grew
-                    && instant_loss > 0.15);
+                    && instant_loss > loss_ceiling.max(0.15));
 
             let resume_plateau = self.resume_pacing_limit.is_some()
                 && (instant_loss > 0.0 || !unqueued || (self.rtt_count >= 3 && !rate_growing));
@@ -1240,7 +1246,7 @@ impl UtilityOptimizer {
                         * self.probe_aggressiveness
                         * 2.0_f64.powi(i32::from(self.probe_streak.min(3)));
                     let x_hi = if self.p_base >= 0.02 {
-                        (1.60 / (1.0 + self.y)).clamp(1.18, 1.45)
+                        (2.0 / (1.0 + self.y)).clamp(1.25, 1.80)
                     } else {
                         2.10
                     };

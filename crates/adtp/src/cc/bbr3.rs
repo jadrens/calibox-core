@@ -110,8 +110,75 @@ impl PeakProbe {
     }
 }
 
+/// Loss that remains while we send below the measured rate. A policer or a full queue stops
+/// dropping then; random loss does not.
+#[derive(Debug, Default)]
+pub(super) struct PathLoss {
+    /// In 1/10000, at most `MAX_BPS`. Zero while the path is not known to be that lossy.
+    pub(super) bps: u64,
+    /// When the results of the current slow phase arrive.
+    span: Option<(Instant, Instant)>,
+    delivered: u64,
+    lost: u64,
+    ended_startup: bool,
+}
+
+impl PathLoss {
+    const MAX_BPS: u64 = 5_000;
+    /// About 70 packets, enough to tell 20% from a policer that has stopped dropping.
+    const MIN_BYTES: u64 = 96 * 1024;
+
+    /// `slow_since` is set during a slow phase. Returns whether startup should go on, because
+    /// it ended on loss that turned out to be the path's own.
+    pub(super) fn on_ack(
+        &mut self,
+        delivered: u64,
+        lost: u64,
+        slow_since: Option<Instant>,
+        rtt: Duration,
+        now: Instant,
+    ) -> bool {
+        if let Some((from, to)) = self.span {
+            if now < from {
+                return false;
+            }
+            if now < to {
+                self.delivered = self.delivered.saturating_add(delivered);
+                self.lost = self.lost.saturating_add(lost);
+                return false;
+            }
+            self.span = None;
+            let total = self.delivered.saturating_add(self.lost);
+            if total < Self::MIN_BYTES {
+                return false;
+            }
+            let seen = (self.lost.saturating_mul(10_000) / total).min(Self::MAX_BPS);
+            (self.delivered, self.lost) = (0, 0);
+            let news = self.bps == 0 && seen >= 1_000;
+            // Up slowly, down at once: too high a value would hide a policer.
+            self.bps = if seen < 1_000 {
+                0
+            } else if self.bps == 0 {
+                seen
+            } else {
+                seen.min((3 * self.bps + seen) / 4)
+            };
+            // Only once: with the loss known, a later end of startup is a real limit.
+            return std::mem::take(&mut self.ended_startup) && news;
+        }
+        if let Some(start) = slow_since {
+            let from = start + rtt * 3 / 2;
+            if from > now {
+                self.span = Some((from, from + rtt));
+            }
+        }
+        false
+    }
+}
+
 /// BBRv3 congestion controller (Startup + ProbeBW + lightweight ProbeRTT + 12-RTT max-bw filter).
 pub struct Bbr3 {
+    path_loss: PathLoss,
     pub(super) cwnd: u64,
     pub(super) pacing_rate: u64,
     pub(super) btl_bw: u64,
@@ -187,6 +254,7 @@ impl Bbr3 {
             probe_phase: 0,
             probe_up_rounds: 0,
             policer_cliff_rounds: 0,
+            path_loss: PathLoss::default(),
             phase_start: now,
             delivered_in_window: 0,
             lost_in_window: 0,
@@ -512,6 +580,17 @@ impl CongestionController for Bbr3 {
             .lost_in_window
             .saturating_add(lost_bytes.saturating_add(fec_recovered_bytes));
 
+        let slow = !self.in_startup && !self.in_probe_rtt && self.probe_phase == 1;
+        let rtt = Duration::from_micros(self.srtt_us);
+        let lost = lost_bytes.saturating_add(fec_recovered_bytes);
+        let slow_since = slow.then_some(self.phase_start);
+        if self.path_loss.on_ack(phys_acked_bytes, lost, slow_since, rtt, now) {
+            // Startup ended on loss that a lower rate did not cure: the path has more room.
+            self.in_startup = true;
+            self.startup_stall_rounds = 0;
+            self.prev_round_bw = 0;
+        }
+
         let elapsed = now.saturating_duration_since(self.window_start);
         // Require a meaningful delivery sample before closing a bandwidth window so the very
         // first partial ACK arriving after an idle/handshake gap does not poison btl_bw or
@@ -535,6 +614,9 @@ impl CongestionController for Bbr3 {
             } else {
                 0
             };
+            // Loss that stays when we slow down belongs to the path, however high it is.
+            let path_loss = self.path_loss.bps;
+            let cliff_bps = 1_500.max(path_loss + 1_000);
             let bulk = !self.in_probe_rtt
                 && self.window_has_non_app_limited
                 && (2_000..=500_000).contains(&self.min_rtt_us)
@@ -587,16 +669,12 @@ impl CongestionController for Bbr3 {
             let bw = if !congested_now && loss_bps > 0 && loss_bps <= 1200 {
                 let eff_den = u128::from(10_000 - loss_bps.min(1100));
                 ((u128::from(bw_l2) * 10_000) / eff_den).min(u128::from(u64::MAX)) as u64
+            } else if !congested_now && loss_bps > 1200 && path_loss > 0 {
+                let eff_den = u128::from(10_000 - loss_bps.min(path_loss));
+                ((u128::from(bw_l2) * 10_000) / eff_den).min(u128::from(u64::MAX)) as u64
             } else {
                 bw_l2
             };
-
-            if self.in_startup
-                && !window_app_limited
-                && queueing_delay_us < (self.min_rtt_us / 16).clamp(4_000, 10_000)
-            {
-                self.train.confirm(fallback_bw_l2);
-            }
 
             if !self.in_probe_rtt {
                 if window_app_limited {
@@ -615,7 +693,7 @@ impl CongestionController for Bbr3 {
                     }
                     if self.in_startup
                         && ((loss_bps > 200 && congested_now)
-                            || (loss_bps > 1500 && win_total >= 48 * 1024))
+                            || (loss_bps > cliff_bps && win_total >= 48 * 1024))
                     {
                         self.scale_bw_ceiling(92, 100, 256 * 1024);
                         self.in_startup = false;
@@ -697,7 +775,7 @@ impl CongestionController for Bbr3 {
                             self.scale_bw_ceiling(88, 100, 512 * 1024);
                             self.in_startup = false;
                             self.policer_cliff_rounds = 0;
-                        } else if loss_bps > 1500 && stalled_bw {
+                        } else if loss_bps > cliff_bps && stalled_bw {
                             // Require either a statistically significant sample (>=96 KiB, ~70 pkts)
                             // or 2 consecutive high-loss stalled rounds so binomial variance on a
                             // small 20-pkt STARTUP RTT under 5% random loss never kills STARTUP early.
@@ -705,6 +783,7 @@ impl CongestionController for Bbr3 {
                                 self.policer_cliff_rounds.saturating_add(1);
                             if win_total >= 96 * 1024 || self.policer_cliff_rounds >= 2 {
                                 if self.in_startup {
+                                    self.path_loss.ended_startup = true;
                                     self.scale_bw_ceiling(92, 100, 256 * 1024);
                                     self.in_startup = false;
                                 } else {

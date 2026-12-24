@@ -42,6 +42,10 @@
 <rect x="442" y="148" width="3" height="28" rx="1.5" fill="#5fb894" stroke="none" stroke-width="1"/>
 <text x="456" y="159" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="600" text-anchor="start" fill="#2c7f5c">adtp-ftcp-tun</text>
 <text x="456" y="176" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">TUN · UoT v2</text>
+<rect x="605" y="138" width="155" height="48" rx="6" fill="#f7f9fc" stroke="#d5dce8" stroke-width="1"/>
+<rect x="605" y="148" width="3" height="28" rx="1.5" fill="#5fb894" stroke="none" stroke-width="1"/>
+<text x="619" y="159" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="600" text-anchor="start" fill="#2c7f5c">adtp-ftcp-raw</text>
+<text x="619" y="176" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">raw socket · UoT v2</text>
 <text x="0" y="224" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="650" text-anchor="start" fill="#2f3644">原生 UDP</text>
 <text x="0" y="241" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="start" fill="#6d778a">enable-udp</text>
 <rect x="116" y="206" width="644" height="40" rx="6" fill="#f4f6fa" stroke="#c3ccda" stroke-width="1" stroke-dasharray="4 3"/>

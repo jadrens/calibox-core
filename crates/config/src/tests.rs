@@ -572,6 +572,22 @@ route: ['MATCH,DIRECT']
         .is_ok()
     );
 
+    // adtp-ftcp-raw takes the TCP port only: HY2 may share it, HTTP may not
+    for (other, ok) in [("hy2", true), ("http", false)] {
+        let parsed = parse(&format!(
+            r#"
+inbounds:
+  - {{ name: other-in, type: {other}, listen: '127.0.0.1:54450' }}
+  - name: ss-ftcp-raw
+    type: ss2022
+    listen: '127.0.0.1:54450'
+    transport: {{ type: adtp-ftcp-raw }}
+route: ['MATCH,DIRECT']
+"#
+        ));
+        assert_eq!(parsed.is_ok(), ok, "{other}");
+    }
+
     // VLESS over adtp-udp conflicts with HY2 on the same UDP port
     assert!(
         parse(

@@ -6,6 +6,7 @@ use crate::arq::DeliveryRateSample;
 use crate::config::{CcAlgo, Startup, StartupOverrides};
 
 use super::*;
+use super::bbr3::PathLoss;
 
 fn trial_path(now: Instant) -> RetxPath {
     RetxPath {
@@ -741,15 +742,6 @@ fn delayed_ack_does_not_lower_the_startup_ceiling() {
 }
 
 #[test]
-fn startup_ceiling_rises_only_when_a_full_window_reaches_it() {
-    let mut train = InitialTrain { limit: Some(4_000_000), ..InitialTrain::default() };
-    train.confirm(3_000_000);
-    assert_eq!(train.limit, Some(4_000_000));
-    train.confirm(3_600_000);
-    assert!(train.limit.unwrap() > 4_800_000);
-}
-
-#[test]
 fn rate_cap_is_shared_and_never_raises_a_rate() {
     let start = Instant::now();
     let cap = RateCap::new(1_000_000);
@@ -774,4 +766,77 @@ fn rate_cap_is_shared_and_never_raises_a_rate() {
     assert!((1_990_000..=2_010_000).contains(&total), "{sent:?}");
     assert!(RateCap::new(0).is_none());
     assert_eq!(CappedPacer::new(1500, None).rate(7), 7);
+}
+
+/// Sends at the controller's pace over a 100 ms path with room for 100 ms of queue, and loses
+/// each packet with chance `loss`. Returns the mean delivery rate of the last quarter.
+fn drive(secs: u64, capacity: f64, loss: f64, seed: u64) -> f64 {
+    const STEP: f64 = 0.01;
+    const PACKET: f64 = 1_300.0;
+    let mut cc = Bbr3::from_snapshot(&Default::default());
+    let mut now = Instant::now();
+    let mut state = seed;
+    let mut flight = std::collections::VecDeque::from(vec![(0u64, 0u64, 0u64); 10]);
+    let (mut queue, mut carry, mut inflight, mut good) = (0.0f64, 0.0, 0.0, 0.0);
+    let steps = secs * 100;
+    for step in 0..steps {
+        carry += (cc.pacing_rate as f64 * STEP).min((cc.cwnd as f64 - inflight).max(0.0));
+        let sent = (carry / PACKET).floor() * PACKET;
+        carry -= sent;
+        inflight += sent;
+        let over = (queue + sent - capacity * (0.1 + STEP)).max(0.0);
+        queue += sent - over;
+        let out = queue.min(capacity * STEP);
+        queue -= out;
+        let mut lost = 0.0;
+        for _ in 0..(out / PACKET) as u64 {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            if ((state >> 33) as f64) < loss * (1u64 << 31) as f64 {
+                lost += PACKET;
+            }
+        }
+        let delay = (queue / capacity * 1e6) as u64;
+        flight.push_back(((out - lost) as u64, (lost + over) as u64, delay));
+        let (got, lost, delay) = flight.pop_front().unwrap();
+        inflight -= (got + lost) as f64;
+        now += Duration::from_millis(10);
+        if step >= steps * 3 / 4 {
+            good += got as f64;
+        }
+        if got + lost > 0 {
+            cc.on_ack(got, 0, lost, 100_000 + delay, 100_000, delay, now);
+        }
+    }
+    good / (secs as f64 / 4.0)
+}
+
+#[test]
+fn high_random_loss_does_not_collapse_the_rate() {
+    const CAPACITY: f64 = 12_500_000.0;
+    for loss in [0.0, 0.05, 0.12, 0.2, 0.3] {
+        for seed in 1..=5 {
+            let share = drive(20, CAPACITY, loss, seed) / (CAPACITY * (1.0 - loss));
+            assert!(share > 0.8, "loss {loss} seed {seed}: {share}");
+        }
+    }
+}
+
+/// A policer drops what exceeds its rate at once. That loss goes away below the rate, so it
+/// must not pass for the path's own.
+#[test]
+fn policer_loss_is_not_taken_for_path_loss() {
+    let mut path = PathLoss::default();
+    let start = Instant::now();
+    let rtt = Duration::from_millis(100);
+    let mut round = |at: u64, percent: u64| {
+        let start = start + Duration::from_millis(at);
+        path.on_ack(0, 0, Some(start), rtt, start);
+        path.on_ack(100_000 * (100 - percent) / 100, 100_000 * percent / 100, None, rtt, start + rtt * 2);
+        path.on_ack(0, 0, None, rtt, start + rtt * 3);
+        path.bps
+    };
+    assert_eq!(round(0, 2), 0);
+    assert_eq!(round(1_000, 20), 2_000);
+    assert_eq!(round(2_000, 40), 2_500);
+    assert_eq!(round(3_000, 0), 0);
 }

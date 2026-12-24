@@ -165,17 +165,6 @@ impl InitialTrain {
             self.limit = Some(est);
         }
     }
-
-    // A full window delivered near the ceiling without a queue means the short train
-    // underestimated the path, so look higher. On a path that really is this narrow the
-    // next step queues, and the delay signal stops the growth.
-    pub(crate) fn confirm(&mut self, delivered: u64) {
-        if let Some(limit) = self.limit
-            && u128::from(delivered) * 100 >= u128::from(limit) * 85
-        {
-            self.limit = Some(limit.max(delivered).saturating_mul(3) / 2);
-        }
-    }
 }
 
 /// Construct a concrete `CongestionController` from a `CcStateSnapshot`.
