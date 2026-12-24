@@ -399,7 +399,6 @@ async fn run_server_demux(
             tx_keys,
             rx_keys,
             fec_cfg: config.fec,
-            stream_recovery: config.stream_recovery,
             startup: config.startup,
             startup_overrides: config.startup_overrides,
             cc_cfg: config.congestion,

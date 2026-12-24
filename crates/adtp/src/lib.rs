@@ -17,7 +17,6 @@ pub mod arq;
 pub mod carrier;
 pub mod cc;
 pub mod clock;
-pub mod coded;
 pub mod config;
 pub mod crypto;
 pub mod engine;
@@ -35,7 +34,7 @@ pub use carrier::{PacketCarrier, bind_carrier};
 pub use config::{
     AdtpMode, AdtpPerf, CarrierKind, CarrierOptions, CcAlgo, CipherSuite, ClientConfig,
     CongestionConfig, EbpfObject, FecConfig, FecPolicy, MtuConfig, PerfProfile,
-    ServerConfig, SimdMode, Startup, StartupOverrides, StreamRecovery, TunIpCidr,
+    ServerConfig, SimdMode, Startup, StartupOverrides, TunIpCidr,
 };
 pub use crypto::{ADTP_SHORT_VER, ADTP_VERSION, ADTP_VERSION_NEGOTIATION, BASE_HDR_LEN};
 pub use engine::{

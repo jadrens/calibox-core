@@ -109,17 +109,6 @@ impl ConnDriver {
         }
     }
 
-    /// Source symbols are encoded `STREAM` frames; anything else in one is ignored.
-    fn accept_coded(&mut self, symbols: Vec<Bytes>, now: Instant) {
-        for symbol in symbols {
-            for frame in decode_frames_bytes(&symbol).unwrap_or_default() {
-                if matches!(frame, Frame::Stream { .. }) {
-                    self.handle_frame(frame, now);
-                }
-            }
-        }
-    }
-
     fn observe_rx(&mut self, bytes: usize, now: Instant) {
         if let Some(rx) = &mut self.rx_sampler
             && rx.record(bytes, now)
@@ -219,34 +208,6 @@ impl ConnDriver {
                 };
                 self.process_fec_recovered(recovered, now);
             }
-            Frame::Coded {
-                stripe,
-                index,
-                last,
-                payload,
-            } => {
-                if let Some(c) = &mut self.coded {
-                    let frames = c.rx.on_source(stripe, index, last, payload);
-                    self.accept_coded(frames, now);
-                }
-            }
-            Frame::CodedRepair {
-                stripe,
-                sources,
-                closed,
-                seed,
-                payload,
-            } => {
-                if let Some(c) = &mut self.coded {
-                    let frames = c.rx.on_repair(stripe, sources, closed, seed, &payload);
-                    self.accept_coded(frames, now);
-                }
-            }
-            Frame::StripeReport { base, end, ranks } => {
-                if let Some(c) = &mut self.coded {
-                    c.tx.on_report(base, end, &ranks);
-                }
-            }
             Frame::DialUpdate { seq, dial } => {
                 if let ModeController::Fec {
                     optimizer,
@@ -325,19 +286,6 @@ impl ConnDriver {
             lost_bytes += lost.bytes as u64;
             lost_pkts += 1;
             self.recover_lost(lost.frames);
-        }
-        if let Some(c) = &mut self.coded {
-            for stripe in outcome.acked_stripes {
-                c.tx.on_acked(stripe);
-            }
-            let rtt = &self.arq.rtt;
-            let queued = rtt.queueing_delay_us() > (rtt.min_rtt_us / 8).max(8_000);
-            c.loss.record(
-                outcome.physical_acked_packets,
-                lost_pkts,
-                outcome.spurious_losses,
-                queued,
-            );
         }
 
         let rtt_us = self.arq.rtt.latest_rtt_us;

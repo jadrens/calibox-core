@@ -423,19 +423,3 @@ fn max_rate_defaults_off_and_is_validated_in_both_modes() {
         }
     }
 }
-
-#[test]
-fn stream_recovery_defaults_to_arq_and_works_in_both_modes() {
-    assert_eq!(ClientConfig::default().stream_recovery, StreamRecovery::Arq);
-    assert_eq!(ServerConfig::default().stream_recovery, StreamRecovery::Arq);
-    for mode in ["fec", "retransmit"] {
-        let json = serde_json::json!({"stream-recovery": "coded", "mode": mode});
-        let client: ClientConfig = serde_json::from_value(json.clone()).unwrap();
-        let server: ServerConfig = serde_json::from_value(json).unwrap();
-        assert_eq!(client.stream_recovery, StreamRecovery::Coded);
-        assert_eq!(server.stream_recovery, StreamRecovery::Coded);
-        client.validate().unwrap();
-        server.validate().unwrap();
-    }
-    assert!(serde_json::from_str::<ClientConfig>(r#"{"stream-recovery":"fec"}"#).is_err());
-}

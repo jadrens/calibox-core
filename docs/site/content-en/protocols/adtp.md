@@ -84,7 +84,6 @@ The startup policy applies only to the local sender and is not negotiated on the
 - `congestion.ml-startup` defaults to `false`. When enabled, `ml-startup` requires `auto`/`bbr3`.
 - `startup-overrides` accepts 22 keys: 5 common, 8 FEC-only, and 9 retransmit-only. Omitted keys keep the value of the selected `startup` preset. Overrides require `auto`/`bbr3` and `ml-startup: false`.
 - `max-rate-bps` limits the sending rate in both modes. All connections of the node share it. There is no limit by default.
-- `stream-recovery: coded` is experimental. It works in both modes and must be set on both ends. When the sender goes idle it sends repair packets at once, so short responses and interactive data usually do not wait another round trip after a loss. Light traffic then uses about twice the bytes. Bulk downloads do not get faster, and are slightly slower under high loss.
 
 When packets are lost during startup, the sender checks for a queue and whether delivery still grows with the sending rate. If there is no queue and delivery keeps growing, the loss belongs to the path, so the sender keeps accelerating and repairs the loss. Otherwise it slows down.
 

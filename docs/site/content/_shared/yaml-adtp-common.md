@@ -40,7 +40,6 @@ fec:                                  # 仅用于 mode: fec
 #   down-bps: 26214400                # 字节每秒，用于 brutal*．默认：26214400
 #   guard-delay-ms: 45                # 用于 brutal-guarded，1-5000．默认：45
 max-rate-bps: 0                       # 发送速率上限，字节每秒，0 表示不限制．默认：0
-stream-recovery: arq                  # arq 或 coded（实验功能，两端都要设置）．默认：arq
 mtu:                                  # ADTP 的包长
   initial: 1380                       # 至少 1200．默认：1380
   max: 1460                           # 最大 9000．默认：1460

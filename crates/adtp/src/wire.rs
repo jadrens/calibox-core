@@ -381,13 +381,7 @@ pub struct Capabilities {
     pub cipher_suites: Vec<u8>,
     pub mode: AdtpMode,
     pub dial: i8,
-    /// Optional features (`FEATURE_*`), each used only when both ends offer it. A trailing
-    /// byte that older peers skip, and that is left out when no feature is on.
-    pub features: u8,
 }
-
-/// `Capabilities::features`: stream data may be sent as coded stripes.
-pub const FEATURE_CODED_STREAMS: u8 = 1 << 0;
 
 impl Default for Capabilities {
     fn default() -> Self {
@@ -404,7 +398,6 @@ impl Default for Capabilities {
             cipher_suites: vec![0x00],
             mode: AdtpMode::Fec,
             dial: 0,
-            features: 0,
         }
     }
 }
@@ -427,9 +420,6 @@ impl Capabilities {
         out.extend_from_slice(&self.cipher_suites);
         out.push(self.mode.as_u8());
         out.push(self.dial as u8);
-        if self.features != 0 {
-            out.push(self.features);
-        }
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
@@ -464,11 +454,6 @@ impl Capabilities {
         } else {
             0
         };
-        let features = if pos < buf.len() {
-            read_u8(buf, &mut pos)?
-        } else {
-            0
-        };
         Ok(Self {
             fec_policy,
             fec_max_window,
@@ -482,7 +467,6 @@ impl Capabilities {
             cipher_suites,
             mode,
             dial,
-            features,
         })
     }
 }
@@ -1165,8 +1149,6 @@ pub fn open_short_packet(
 /// - 9 common base frames (`0x00..=0x08`)
 /// - 1 Retransmit-only frame (`0x09`: `RetxAck`)
 /// - 3 FEC-only frames (`0x0A`: `FecAck`, `0x0B`: `FecRepair`, `0x0C`: `DialUpdate`)
-/// - 3 coded stream frames (`0x0E`: `Coded`, `0x0F`: `CodedRepair`, `0x10`: `StripeReport`),
-///   only after both ends offered `FEATURE_CODED_STREAMS`
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Frame {
     // --- 9 Common Base Frames ---
@@ -1236,32 +1218,6 @@ pub enum Frame {
         seq: u32,
         dial: i8,
     },
-
-    // --- Coded streams, in both modes ---
-    /// Source symbol `index` of a stripe: one encoded `STREAM` frame (`0x0E`).
-    Coded {
-        stripe: u64,
-        index: u8,
-        /// No further sources follow in this stripe.
-        last: bool,
-        payload: Bytes,
-    },
-    /// Random linear combination of the first `sources` symbols of a stripe (`0x0F`).
-    CodedRepair {
-        stripe: u64,
-        sources: u8,
-        /// The stripe has exactly `sources` symbols.
-        closed: bool,
-        seed: u16,
-        payload: Bytes,
-    },
-    /// Stripes in `base..end` that are not complete, with the rank held of each. Everything
-    /// else below `end` is complete (`0x10`).
-    StripeReport {
-        base: u64,
-        end: u64,
-        ranks: Vec<(u64, u8)>,
-    },
 }
 
 impl Frame {
@@ -1269,10 +1225,7 @@ impl Frame {
     pub fn is_ack_eliciting(&self) -> bool {
         !matches!(
             self,
-            Frame::Padding
-                | Frame::RetxAck { .. }
-                | Frame::FecAck { .. }
-                | Frame::StripeReport { .. }
+            Frame::Padding | Frame::RetxAck { .. } | Frame::FecAck { .. }
         )
     }
 
@@ -1287,14 +1240,6 @@ impl Frame {
     #[inline]
     pub fn is_retx_only(&self) -> bool {
         matches!(self, Frame::RetxAck { .. })
-    }
-
-    /// The record kept for a sent symbol: its stripe holds the bytes.
-    pub(crate) fn without_payload(mut self) -> Self {
-        if let Frame::Coded { payload, .. } | Frame::CodedRepair { payload, .. } = &mut self {
-            *payload = Bytes::new();
-        }
-        self
     }
 
     pub fn encode(&self, out: &mut Vec<u8>) {
@@ -1416,44 +1361,6 @@ impl Frame {
                 out.push(0x0D);
                 encode_varint(*stream_id, out);
                 encode_varint(*error_code, out);
-            }
-            Frame::Coded {
-                stripe,
-                index,
-                last,
-                payload,
-            } => {
-                out.push(0x0E);
-                encode_varint(*stripe, out);
-                out.push(index & 0x3F | u8::from(*last) << 7);
-                encode_varint(payload.len() as u64, out);
-                out.extend_from_slice(payload);
-            }
-            Frame::CodedRepair {
-                stripe,
-                sources,
-                closed,
-                seed,
-                payload,
-            } => {
-                out.push(0x0F);
-                encode_varint(*stripe, out);
-                out.push(sources & 0x7F | u8::from(*closed) << 7);
-                out.extend_from_slice(&seed.to_be_bytes());
-                encode_varint(payload.len() as u64, out);
-                out.extend_from_slice(payload);
-            }
-            Frame::StripeReport { base, end, ranks } => {
-                out.push(0x10);
-                encode_varint(*base, out);
-                encode_varint(end - base, out);
-                encode_varint(ranks.len() as u64, out);
-                let mut next = *base;
-                for (id, rank) in ranks {
-                    encode_varint(id - next, out);
-                    out.push(*rank);
-                    next = id + 1;
-                }
             }
         }
     }
@@ -1599,51 +1506,6 @@ impl Frame {
                     stream_id,
                     error_code,
                 })
-            }
-            0x0E => {
-                let stripe = read_varint_at(buf, pos)?;
-                let b = read_u8(buf, pos)?;
-                let len = read_varint_at(buf, pos)? as usize;
-                let payload = Bytes::copy_from_slice(read_bytes(buf, pos, len)?);
-                Ok(Frame::Coded {
-                    stripe,
-                    index: b & 0x3F,
-                    last: b & 0x80 != 0,
-                    payload,
-                })
-            }
-            0x0F => {
-                let stripe = read_varint_at(buf, pos)?;
-                let b = read_u8(buf, pos)?;
-                let seed = read_u16(buf, pos)?;
-                let len = read_varint_at(buf, pos)? as usize;
-                let payload = Bytes::copy_from_slice(read_bytes(buf, pos, len)?);
-                Ok(Frame::CodedRepair {
-                    stripe,
-                    sources: b & 0x7F,
-                    closed: b & 0x80 != 0,
-                    seed,
-                    payload,
-                })
-            }
-            0x10 => {
-                let base = read_varint_at(buf, pos)?;
-                let end = base + read_varint_at(buf, pos)?;
-                let n = read_varint_at(buf, pos)? as usize;
-                if n > crate::coded::MAX_REPORT {
-                    return Err(AdtpError::Wire("too many stripes in StripeReport".into()));
-                }
-                let mut ranks = Vec::with_capacity(n);
-                let mut next = base;
-                for _ in 0..n {
-                    let id = next + read_varint_at(buf, pos)?;
-                    if id >= end {
-                        return Err(AdtpError::Wire("StripeReport entry past its end".into()));
-                    }
-                    ranks.push((id, read_u8(buf, pos)?));
-                    next = id + 1;
-                }
-                Ok(Frame::StripeReport { base, end, ranks })
             }
             other => Err(AdtpError::Wire(format!("unknown frame type 0x{other:02x}"))),
         }
@@ -1903,33 +1765,5 @@ mod tests {
         buf.extend_from_slice(&[0x00, 0x00, 0x00]); // trailing Padding
         let decoded = decode_frames(&buf).unwrap();
         assert_eq!(decoded, frames);
-    }
-
-    /// An older peer reads the fields it knows and stops. With every feature off the bytes
-    /// are the same as before features existed.
-    #[test]
-    fn features_are_a_trailing_byte_older_peers_skip() {
-        let mut plain = Vec::new();
-        Capabilities::default().encode(&mut plain);
-        let coded = Capabilities {
-            features: FEATURE_CODED_STREAMS,
-            ..Capabilities::default()
-        };
-        let mut bytes = Vec::new();
-        coded.encode(&mut bytes);
-        assert_eq!(bytes[..plain.len()], plain[..]);
-        assert_eq!(bytes.len(), plain.len() + 1);
-        assert_eq!(Capabilities::decode(&bytes).unwrap(), coded);
-        assert_eq!(Capabilities::decode(&plain).unwrap().features, 0);
-    }
-
-    #[test]
-    fn malformed_stripe_reports_are_rejected() {
-        let mut huge = vec![0x10, 0, 1];
-        encode_varint(1 << 40, &mut huge);
-        assert!(Frame::decode_one(&huge, &mut 0).is_err());
-        let mut past_end = Vec::new();
-        Frame::StripeReport { base: 5, end: 7, ranks: vec![(5, 1), (9, 1)] }.encode(&mut past_end);
-        assert!(Frame::decode_one(&past_end, &mut 0).is_err());
     }
 }

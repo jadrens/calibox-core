@@ -67,13 +67,6 @@ The congestion control settings. Optional. This option is only valid in `retrans
 
 The ceiling of the local sending rate in bytes per second, including headers, retransmissions and repair packets. Optional. The default `0` means no ceiling. Other values are `16384–400000000`.
 
-**`stream-recovery`**: `string`
-
-How lost stream data is recovered. Optional. The default is `arq`.
-
-- `arq`: send the lost data again.
-- `coded`: experimental. Data is coded in stripes. The receiver can rebuild a stripe from any sufficient number of its packets, and the sender adds as many new repair packets as are missing. It is used only when both ends set `coded`; otherwise they use `arq`. It replaces the per-packet repairs of the `fec` block.
-
 It works in both modes and is shared by all connections of the node. It only lowers the rate, and congestion control keeps working. The client value limits upload and the server value limits download. On a rate-limited line, a value slightly below the limit avoids queueing and loss.
 
 **`mtu`**: `{ initial, max }`
