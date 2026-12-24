@@ -1,0 +1,17 @@
+# GitGuardian (ggshield) configuration: https://docs.gitguardian.com/ggshield-docs/configuration
+# Note: GitGuardian Dashboard / GitHub App internal monitoring does not read this file;
+# configure matching Filepath Exclusions in the GitGuardian Dashboard for email/dashboard alerts.
+version: 2
+
+secret:
+  ignored_paths:
+    # Integration and unit test directories/files containing dummy credentials
+    - 'tests/**/*'
+    - '**/tests/**/*'
+    - '**/test/**/*'
+    - '**/tests.rs'
+    - '**/*_tests.rs'
+    - '**/*_test.*'
+    # Example configuration files with placeholder passwords
+    - 'docs/site/public/examples/**/*'
+    - '**/examples/**/*'
