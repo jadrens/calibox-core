@@ -31,6 +31,7 @@ const ssTransportUot: Diagram = {
       { name: "adtp-udp", sub: "UDP · UoT v2", tone: "green" },
       { name: "adtp-ftcp-mimic", sub: "eBPF · UoT v2", tone: "green" },
       { name: "adtp-ftcp-tun", sub: "TUN · UoT v2", tone: "green" },
+      { name: "adtp-ftcp-raw", sub: "raw socket · UoT v2", tone: "green" },
     ]);
     y += 20;
 

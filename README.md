@@ -220,7 +220,7 @@ cd dashboard && bun install --frozen-lockfile && bun run build
 ADTP 是自研的多路复用传输协议，用于丢包高，或运营商对 UDP 限速的线路，例如中转服务器之间。
 
 - **两种抗丢包模式**：前向纠错（FEC，冗余量随丢包自动调整）和重传
-- **三种承载方式**：普通 UDP（`adtp-udp`，无需特权）；伪装成 TCP 的 `adtp-ftcp-tun`（需要 `CAP_NET_ADMIN`）和基于 eBPF 的 `adtp-ftcp-mimic`（另需 `CAP_BPF`）
+- **四种承载方式**：普通 UDP（`adtp-udp`，无需特权）；伪装成 TCP 的 `adtp-ftcp-tun`（需要 `CAP_NET_ADMIN`）、基于原始套接字的 `adtp-ftcp-raw`（另需 `CAP_NET_RAW`）和基于 eBPF 的 `adtp-ftcp-mimic`（另需 `CAP_BPF`）
 - **默认不加密**：用来承载 VLESS、SS2022 等协议，避免重复加密。VLESS 本身不加密，经过不可信网络时应设置 ADTP 的 `cipher` 和 `psks`，或改用 SS2022
 
 协议细节见 [ADTP](https://jadrens.github.io/calibox-core/zh/docs/protocols/adtp/)，测试数据见[性能基准](https://jadrens.github.io/calibox-core/zh/docs/other/benchmarks/)。

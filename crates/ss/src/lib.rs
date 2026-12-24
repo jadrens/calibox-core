@@ -121,6 +121,10 @@ pub enum SsTransport<T> {
         #[serde(default)]
         config: Box<T>,
     },
+    AdtpFtcpRaw {
+        #[serde(default)]
+        config: Box<T>,
+    },
 }
 
 impl<T> Default for SsTransport<T> {
@@ -137,6 +141,7 @@ impl<T> SsTransport<T> {
             Self::AdtpUdp { .. } => Some(calibox_adtp::CarrierKind::Udp),
             Self::AdtpFtcpMimic { .. } => Some(calibox_adtp::CarrierKind::FtcpMimic),
             Self::AdtpFtcpTun { .. } => Some(calibox_adtp::CarrierKind::FtcpTun),
+            Self::AdtpFtcpRaw { .. } => Some(calibox_adtp::CarrierKind::FtcpRaw),
             _ => None,
         }
     }
@@ -251,7 +256,8 @@ pub fn validate(kind: &str, config: &Inbound) -> Result<()> {
         }
         SsTransport::AdtpUdp { config: adtp_cfg }
         | SsTransport::AdtpFtcpMimic { config: adtp_cfg }
-        | SsTransport::AdtpFtcpTun { config: adtp_cfg } => {
+        | SsTransport::AdtpFtcpTun { config: adtp_cfg }
+        | SsTransport::AdtpFtcpRaw { config: adtp_cfg } => {
             let mut cfg = (**adtp_cfg).clone();
             cfg.carrier = config.transport.kind.adtp_carrier().unwrap();
             cfg.validate()?;
@@ -325,8 +331,8 @@ fn prepare_adtp_client_config(
         }
         if bind.interface.is_some() {
             ensure!(
-                adtp_cfg.carrier == calibox_adtp::CarrierKind::Udp,
-                "Shadowsocks ADTP Fake-TCP transport uses ebpf-iface or tun-name instead of interface-name"
+                adtp_cfg.carrier.supports_interface_name(),
+                "Shadowsocks ADTP eBPF and TUN Fake-TCP transports use ebpf-iface or tun-name instead of interface-name"
             );
         }
     }
@@ -347,8 +353,8 @@ fn prepare_adtp_server_config_with_mark(
     }
     if let Some(iface) = interface {
         ensure!(
-            adtp_cfg.carrier == calibox_adtp::CarrierKind::Udp,
-            "Shadowsocks ADTP Fake-TCP transport uses ebpf-iface or tun-name instead of interface-name"
+            adtp_cfg.carrier.supports_interface_name(),
+            "Shadowsocks ADTP eBPF and TUN Fake-TCP transports use ebpf-iface or tun-name instead of interface-name"
         );
         adtp_cfg.bind = adtp_cfg.bind.with_interface(Some(iface));
     }
@@ -600,6 +606,10 @@ pub async fn prepare_with_options(
             cfg.carrier = calibox_adtp::CarrierKind::FtcpTun;
             (plugin::ServerPlugin::None, Some(cfg))
         }
+        SsTransport::AdtpFtcpRaw { config: mut cfg } => {
+            cfg.carrier = calibox_adtp::CarrierKind::FtcpRaw;
+            (plugin::ServerPlugin::None, Some(cfg))
+        }
     };
     ensure!(
         !server_plugin.is_external() || interface.is_none(),
@@ -806,6 +816,10 @@ fn build_client(
             cfg.carrier = calibox_adtp::CarrierKind::FtcpTun;
             (plugin::ClientPlugin::None, Some(cfg))
         }
+        SsTransport::AdtpFtcpRaw { config: mut cfg } => {
+            cfg.carrier = calibox_adtp::CarrierKind::FtcpRaw;
+            (plugin::ClientPlugin::None, Some(cfg))
+        }
     };
     ensure!(
         !client_plugin.is_external() || bind.is_empty(),
@@ -835,8 +849,8 @@ fn build_client(
             } else {
                 if bind.interface.is_some() {
                     ensure!(
-                        adtp_cfg.carrier == calibox_adtp::CarrierKind::Udp,
-                        "Shadowsocks ADTP Fake-TCP transport uses ebpf-iface or tun-name instead of interface-name"
+                        adtp_cfg.carrier.supports_interface_name(),
+                        "Shadowsocks ADTP eBPF and TUN Fake-TCP transports use ebpf-iface or tun-name instead of interface-name"
                     );
                 }
                 let mut check_cfg = (*adtp_cfg).clone();
@@ -1194,6 +1208,22 @@ mod tests {
         assert_eq!(
             prepared_mimic_srv.carrier_options().bind.routing_mark,
             Some(0x7777)
+        );
+
+        // The raw-socket carrier has no device option of its own and takes interface-name
+        let transport: SsTransport<calibox_adtp::ClientConfig> =
+            serde_json::from_value(serde_json::json!({ "type": "adtp-ftcp-raw" }))?;
+        assert_eq!(
+            transport.adtp_carrier(),
+            Some(calibox_adtp::CarrierKind::FtcpRaw)
+        );
+        let mut raw_srv = calibox_adtp::ServerConfig::default();
+        raw_srv.carrier = calibox_adtp::CarrierKind::FtcpRaw;
+        let prepared_raw_srv =
+            prepare_adtp_server_config_with_mark(raw_srv, listen, Some("eth0"), None, 0)?;
+        assert_eq!(
+            prepared_raw_srv.carrier_options().bind.interface.as_deref(),
+            Some("eth0")
         );
         Ok(())
     }

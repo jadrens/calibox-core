@@ -113,6 +113,10 @@ pub(super) enum OutboundTransport {
         #[serde(default)]
         config: Box<calibox_adtp::ClientConfig>,
     },
+    AdtpFtcpRaw {
+        #[serde(default)]
+        config: Box<calibox_adtp::ClientConfig>,
+    },
 }
 
 fn xhttp_target(
@@ -366,7 +370,8 @@ impl Outbound {
             ),
             transport @ (OutboundTransport::AdtpUdp { .. }
             | OutboundTransport::AdtpFtcpMimic { .. }
-            | OutboundTransport::AdtpFtcpTun { .. }) => {
+            | OutboundTransport::AdtpFtcpTun { .. }
+            | OutboundTransport::AdtpFtcpRaw { .. }) => {
                 let (carrier, mut config) = match transport {
                     OutboundTransport::AdtpUdp { config } => {
                         (calibox_adtp::CarrierKind::Udp, config)
@@ -376,6 +381,9 @@ impl Outbound {
                     }
                     OutboundTransport::AdtpFtcpTun { config } => {
                         (calibox_adtp::CarrierKind::FtcpTun, config)
+                    }
+                    OutboundTransport::AdtpFtcpRaw { config } => {
+                        (calibox_adtp::CarrierKind::FtcpRaw, config)
                     }
                     _ => unreachable!(),
                 };
