@@ -41,7 +41,7 @@ export async function fetchConfigOverrides(
     const res = await fetch(url + overridesEndpoint, init);
     if (res.ok) return (await res.json()) as RuntimeOverridesResponse;
   } catch {
-    // Older core without /configs/overrides
+    // The page also works without the overrides
   }
   return null;
 }

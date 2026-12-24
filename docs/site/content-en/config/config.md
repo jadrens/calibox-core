@@ -177,8 +177,8 @@ Formulas are evaluated on integers. They support `x` (alias `port`), `+ - * / %`
 How to handle ADTP Fake-TCP when `CAP_BPF`, `CAP_NET_ADMIN`, `/dev/net/tun` or Linux support is missing. `adtp-ftcp` sets the default for both carriers. Available values:
 
 - `error`
-- `fallback-udp`, with the aliases `adtp-udp` and `udp`
-- `fallback-tcp`, with the alias `tcp`
+- `fallback-udp`
+- `fallback-tcp`
 - `disable`
 
 The object form is `{ action, port }`. `port` is an optional formula for the fallback port, and its result must be in `1–65535`.

@@ -474,7 +474,6 @@ export async function deleteRouteRule(apiConfig: ClashAPIConfig, id: number): Pr
 export type CaptureWsHandlers = {
   onExchange?: (item: CaptureSummary) => void;
   onFrame?: (exchangeId: number, frame: CapturedFrame) => void;
-  onMessage?: (item: CaptureSummary) => void;
   onOpen?: () => void;
   onClose?: () => void;
   onError?: () => void;
@@ -497,11 +496,6 @@ export function connectCaptureWs(
       clearTimeout(reconnectTimer);
       reconnectTimer = undefined;
     }
-  };
-
-  const emitExchange = (item: CaptureSummary) => {
-    handlers.onExchange?.(item);
-    handlers.onMessage?.(item);
   };
 
   const open = () => {
@@ -536,7 +530,7 @@ export function connectCaptureWs(
         if (parsed.type === 'exchange' && parsed.data && typeof parsed.data === 'object') {
           const data = parsed.data as CaptureSummary;
           if (typeof data.id === 'number') {
-            emitExchange(data);
+            handlers.onExchange?.(data);
           }
           return;
         }
@@ -553,12 +547,6 @@ export function connectCaptureWs(
           if (exchangeId !== null && typeof frame.seq === 'number') {
             handlers.onFrame?.(exchangeId, frame);
           }
-          return;
-        }
-
-        // Legacy untyped CaptureSummary fallback
-        if (typeof parsed.id === 'number') {
-          emitExchange(parsed as unknown as CaptureSummary);
         }
       } catch (err) {
         console.error('Failed to parse /capture/ws payload', err);

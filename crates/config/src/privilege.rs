@@ -501,9 +501,7 @@ impl<'de> Deserialize<'de> for PrivilegedPortPolicy {
 #[serde(rename_all = "kebab-case")]
 pub enum AdtpFtcpAction {
     Error,
-    #[serde(alias = "adtp-udp", alias = "udp")]
     FallbackUdp,
-    #[serde(alias = "tcp")]
     FallbackTcp,
     Disable,
 }

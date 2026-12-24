@@ -31,7 +31,7 @@ Data directory, logging, process lookup, persistence and updates.
 
 **`perf`**: [`object`](/docs/config/perf/)
 
-Performance profile, IP and domain matchers, cache sizes, allocator settings and SIMD selection. The default is `profile: client` (alias `balanced`).
+Performance profile, IP and domain matchers, cache sizes, allocator settings and SIMD selection. The default is `profile: client`.
 
 **`stats`**: [`object`](/docs/config/stats/)
 
@@ -109,7 +109,7 @@ The example mirrors `examples/linux.yaml`. It includes all 15 top-level blocks a
 #   apps: true                                  # Per-app/UID/process traffic stats (default follows api.enable)
 
 # perf:                                         # [optional] Performance profile, matchers, caches, allocator and SIMD acceleration (fields set to `profile`, the default, follow the profile)
-#   profile: client                             # Performance preset: low-mem (alias low-memory) | low-compute | client-lite | client (default, alias balanced) | client-heavy | server-lite | server | server-heavy | max-throughput | dynamic
+#   profile: client                             # Performance preset: low-mem | low-compute | client-lite | client (default) | client-heavy | server-lite | server | server-heavy | max-throughput | dynamic
 #   route:                                      # When to look up or load what the rules need: on-demand (default, when a connection reaches a rule that needs it) | always | off
 #     find-socket: on-demand                    # UID and mark of the socket, also needed by find-process
 #     find-process: on-demand                   # Process name, path and GID (names of other users' processes need root or CAP_SYS_PTRACE)
@@ -278,7 +278,7 @@ inbounds:                                       # Inbound listener list (at leas
     # user: alice                               # [variant] Reference a global users password (remove password above)
     enable-udp: true                            # Enable native UDP listener and UoT (UDP-over-TCP) support (default true)
     enable-tfo: false                           # Enable TCP Fast Open (default false)
-    # transport:                                # [optional] Unified transport layer and plugin wrapping (default type: tcp when omitted; fully replaces the old top-level plugin / plugin-opts)
+    # transport:                                # [optional] Unified transport layer and plugin wrapping (default type: tcp when omitted)
     #   type: tcp                               # [variant 1] Native TCP (default; with enable-udp: true also listens on native UDP on the same port)
     # transport:                                # [variant 2] Built-in simple-obfs HTTP/TLS traffic obfuscation transport
     #   type: tcp-plug-obfs                     # Transport type: tcp-plug-obfs
@@ -713,7 +713,7 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   enable-tfo: false                         # Enable TCP Fast Open (default false)
   #   udp-over-tcp: false                       # Wrap UDP in UoT: false (default) | true | 1 | 2 | { enabled: true, version: 2 } (adtp-* transports automatically use UoT v2)
   #   # udp-over-tcp-version: 2                 # [optional] Protocol version with udp-over-tcp: true: 1 | 2 (default 2)
-  #   # transport:                              # [optional] Unified client transport (defaults to type: tcp; fully replaces the legacy top-level plugin / plugin-opts)
+  #   # transport:                              # [optional] Unified client transport (defaults to type: tcp)
   #   #   type: tcp-plug-obfs                   # [variant] Built-in simple-obfs client obfuscation transport
   #   #   config: { mode: http, host: cover.example.org, uri: / } # simple-obfs client parameters (mode: http | tls)
   #   # transport:                              # [variant] Built-in v2ray-plugin WebSocket / WSS client transport
@@ -1097,7 +1097,7 @@ dns:                                            # Built-in Fake-IP DNS service a
 groups:                                         # Policy group list (first entry is the default; nested references allowed; circular dependencies forbidden)
   - name: default                               # Group name (referenced by route rules or other groups)
     type: select                                # Group type: select (manual/API-switched group; persisted state stored in select.db)
-    switch-behavior: reset-conn                 # Existing connection handling on switch (alias switch-behaviour): reset-conn (default, close old) | keep-conn (keep old) | trans-conn (attempt smooth transfer)
+    switch-behavior: reset-conn                 # Existing connection handling on switch: reset-conn (default, close old) | keep-conn (keep old) | trans-conn (attempt smooth transfer)
     proxies: [DIRECT, REJECT]                   # Candidate outbounds or sub-groups (non-empty)
   # - name: pool                                # [optional] Pre-dial dialer group (for outbound dialer-proxy and switching chains via the /dialers API)
   #   type: dialer                              # Group type: dialer (name must not be GLOBAL)

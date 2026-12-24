@@ -197,7 +197,7 @@ fn perf_profiles_resolve_defaults_and_simd_fallback() {
 }
 
 #[test]
-fn perf_all_ten_profiles_and_aliases() {
+fn perf_all_ten_profiles() {
     let cases = [
         (
             "low-mem",
@@ -393,14 +393,6 @@ fn perf_all_ten_profiles_and_aliases() {
             "alloc {name}"
         );
         assert_eq!(r.dynamic_scaling, dynamic, "dynamic {name}");
-    }
-
-    for (alias, expected) in [
-        ("low-memory", PerfProfile::LowMem),
-        ("balanced", PerfProfile::Client),
-    ] {
-        let cfg = parse_with_perf(&format!("perf:\n  profile: {alias}\n")).unwrap();
-        assert_eq!(cfg.perf.profile, expected, "alias {alias}");
     }
 }
 

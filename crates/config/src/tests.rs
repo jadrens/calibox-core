@@ -1464,11 +1464,11 @@ route: ['MATCH,DIRECT']
         );
     }
 
-    // Valid node profiles (low-memory, low-mem, balanced, max-throughput) and null perf pass.
+    // Valid node profiles (low-memory, balanced, max-throughput) and null perf pass.
     for ok_perf in [
         "perf: null",
         "perf: { profile: low-memory }",
-        "perf: { profile: low-mem, conn-window: 524288 }",
+        "perf: { profile: low-memory, conn-window: 524288 }",
         "perf: { profile: balanced, gf256-fec: simd, checksum: scalar }",
         "perf: { profile: max-throughput, fec-max-window: 64, replay-window-packets: 64 }",
     ] {
