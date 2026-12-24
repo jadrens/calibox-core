@@ -1021,7 +1021,7 @@ impl SynBaitOptions {
 pub struct DirectLabOptions {
     #[serde(default, rename = "enable-tfo")]
     pub tfo: bool,
-    #[serde(default, alias = "syn-balt", alias = "syndata")]
+    #[serde(default)]
     pub syn_bait: SynBaitOptions,
     #[serde(default)]
     pub happy_eyeballs: HappyEyeballsOptions,
@@ -1040,7 +1040,7 @@ pub struct DirectLabOptions {
     pub http_host_evasion: Option<HttpHostEvasionOptions>,
     #[serde(default)]
     pub quic_crypto_split: QuicCryptoSplitOptions,
-    #[serde(default, alias = "quic-crypto-bongus-frame")]
+    #[serde(default)]
     pub quic_crypto_bogus_frame: QuicCryptoBogusFrameOptions,
 }
 

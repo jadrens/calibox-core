@@ -656,11 +656,10 @@ fn make_quic_client_hello_initial(version: u32, hostname: &str) -> (Vec<u8>, Vec
 }
 
 #[test]
-fn quic_extended_options_config_parsing_aliases_and_mutual_exclusion() {
-    // All aliases and bool shorthands parse cleanly.
+fn quic_extended_options_config_parsing_and_mutual_exclusion() {
     let parsed: DirectLabOptions = serde_json::from_str(
         r#"{
-            "quic-crypto-bongus-frame": { "offset": 8192, "length": 16, "padding": 8 }
+            "quic-crypto-bogus-frame": { "offset": 8192, "length": 16, "padding": 8 }
         }"#,
     )
     .unwrap();
@@ -690,15 +689,6 @@ fn quic_extended_options_config_parsing_aliases_and_mutual_exclusion() {
     )
     .unwrap();
     assert!(conflict.validate().is_err());
-
-    let conflict_alias: DirectLabOptions = serde_json::from_str(
-        r#"{
-            "quic-crypto-split": { "enable": true, "position": 2 },
-            "quic-crypto-bongus-frame": { "enable": true }
-        }"#,
-    )
-    .unwrap();
-    assert!(conflict_alias.validate().is_err());
 }
 
 #[test]
@@ -858,8 +848,11 @@ fn quic_transform_leaves_other_datagrams_alone() {
 
 /// TLS and QUIC detect these changes, so no connection could succeed.
 #[test]
-fn options_that_break_every_connection_do_not_exist() {
+fn removed_options_and_second_names_are_refused() {
     for option in [
+        r#"{"syn-balt":true}"#,
+        r#"{"syndata":true}"#,
+        r#"{"quic-crypto-bongus-frame":true}"#,
         r#"{"tls-server-name":{"type":"remove"}}"#,
         r#"{"quic-reserved-bits":"11"}"#,
         r#"{"quic-ack-prefix":true}"#,
@@ -1428,7 +1421,7 @@ async fn tcp_oob_sends_urgent_byte_on_unix_loopback_without_corrupting_stream() 
 }
 
 #[test]
-fn syn_bait_config_parsing_aliases_and_mutex_with_tfo() {
+fn syn_bait_config_parsing_and_mutex_with_tfo() {
     use crate::{MAX_SYN_BAIT_LEN, SynBaitPayload};
 
     let def = DirectLabOptions::default();
@@ -1447,23 +1440,19 @@ fn syn_bait_config_parsing_aliases_and_mutex_with_tfo() {
     bool_off.validate().unwrap();
     assert!(!bool_off.syn_bait.enable);
 
-    let alias_balt: DirectLabOptions = serde_json::from_str(r#"{"syn-balt":true}"#).unwrap();
-    alias_balt.validate().unwrap();
-    assert!(alias_balt.syn_bait.enable);
-
-    let alias_syndata: DirectLabOptions = serde_json::from_str(
-        r#"{"syndata":{"ebpf-iface":"eth0","payload":"hex:16030100","length":16,"fail-open":true}}"#,
+    let object: DirectLabOptions = serde_json::from_str(
+        r#"{"syn-bait":{"ebpf-iface":"eth0","payload":"hex:16030100","length":16,"fail-open":true}}"#,
     )
     .unwrap();
-    alias_syndata.validate().unwrap();
-    assert!(alias_syndata.syn_bait.enable);
-    assert_eq!(alias_syndata.syn_bait.ebpf_iface.as_deref(), Some("eth0"));
+    object.validate().unwrap();
+    assert!(object.syn_bait.enable);
+    assert_eq!(object.syn_bait.ebpf_iface.as_deref(), Some("eth0"));
     assert_eq!(
-        alias_syndata.syn_bait.payload,
+        object.syn_bait.payload,
         SynBaitPayload::Hex(vec![0x16, 0x03, 0x01, 0x00])
     );
-    assert_eq!(alias_syndata.syn_bait.length, 16);
-    assert!(alias_syndata.syn_bait.fail_open);
+    assert_eq!(object.syn_bait.length, 16);
+    assert!(object.syn_bait.fail_open);
 
     let random_cfg: DirectLabOptions =
         serde_json::from_str(r#"{"syn-bait":{"payload":"random","length":64}}"#).unwrap();

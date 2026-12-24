@@ -389,7 +389,7 @@ outbounds:
     quic-crypto-split:
       enable: true
       position: sni-mid
-    quic-crypto-bongus-frame: true
+    quic-crypto-bogus-frame: true
 route:
   - MATCH,LAB
 "#,
