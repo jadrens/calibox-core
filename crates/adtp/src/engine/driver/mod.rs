@@ -909,6 +909,26 @@ mod tests {
     }
 
     #[test]
+    fn resent_window_update_does_not_start_data() {
+        let cache = Arc::new(PathProfileCache::default());
+        let (mut drv, _s_rx, _d_rx) =
+            make_retx_driver("198.51.100.31:443".parse().unwrap(), cache);
+        for (has_new_data, started) in [(false, false), (true, true), (false, true)] {
+            let packet = SentPacket {
+                pn: drv.arq.alloc_pn(),
+                sent_at: Instant::now(),
+                bytes: 100,
+                ack_eliciting: true,
+                is_pmtud_probe: false,
+                is_fec_repair: false,
+                frames: Vec::new(),
+            };
+            drv.record_sent(packet, true, has_new_data, u64::MAX);
+            assert_eq!(drv.rx_sampler.as_ref().unwrap().tx_started, started);
+        }
+    }
+
+    #[test]
     fn retx_16_rtt_periodic_save_publishes_learned_path_before_close() {
         let peer: SocketAddr = "198.51.100.30:443".parse().unwrap();
         let ip = peer.ip();
