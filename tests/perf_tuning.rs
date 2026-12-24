@@ -80,8 +80,6 @@ perf:
   dns-max-concurrent: 512
   probe-concurrency: 12
   tun-icmp-concurrency: 64
-  icmp-mux-pool-size: 4
-  icmp-mux-idle-secs: 20
   adtp-conn-window-kb: 2048
   adtp-stream-window-kb: 512
   adtp-fec-max-window: 24
@@ -159,8 +157,6 @@ route:
     assert_eq!(perf["dns-max-concurrent"], 512);
     assert_eq!(perf["probe-concurrency"], 12);
     assert_eq!(perf["tun-icmp-concurrency"], 64);
-    assert_eq!(perf["icmp-mux-pool-size"], 4);
-    assert_eq!(perf["icmp-mux-idle-secs"], 20);
     assert_eq!(perf["adtp-conn-window-bytes"], 2048 * 1024);
     assert_eq!(perf["adtp-stream-window-bytes"], 512 * 1024);
     assert_eq!(perf["adtp-fec-max-window"], 24);
@@ -239,8 +235,6 @@ perf:
   dns-max-concurrent: 1024
   probe-concurrency: 16
   tun-icmp-concurrency: 256
-  icmp-mux-pool-size: 8
-  icmp-mux-idle-secs: 30
   stats-batch-kb: 64
   stats-batch-ops: 32
   stats-max-buckets: 2048

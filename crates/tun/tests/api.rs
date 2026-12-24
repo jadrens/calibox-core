@@ -175,7 +175,6 @@ fn supported_stacks_and_validation() {
         ("none", ForwardIcmp::Blackhole),
         ("NONE", ForwardIcmp::Blackhole),
         ("local", ForwardIcmp::Local),
-        ("proxy", ForwardIcmp::Proxy),
         ("direct", ForwardIcmp::Direct),
         ("wlan0", ForwardIcmp::Device("wlan0".into())),
         ("eth0.10", ForwardIcmp::Device("eth0.10".into())),

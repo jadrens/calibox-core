@@ -24,7 +24,7 @@ proxy:
     # exclude-uid-range: ['2000:2999']                # Ranges of users that bypass TUN. Default: []
     # routing-mark: 2026                              # Mark of the core's own sockets, 1-2147483647. Default: 2026
     # enable-endpoint-independent-nat: false          # Full cone NAT for UDP through DIRECT. Default: false
-    # forward-icmp: blackhole                         # blackhole | local | proxy | direct | an interface. Default: blackhole
+    # forward-icmp: blackhole                         # blackhole | local | direct | an interface. Default: blackhole
     # max-tcp-sessions: 8192                          # 0: unlimited. Default: 8192
     # max-udp-sessions: 2048                          # 0: unlimited. Default: 2048
   # system-proxy:                                     # GNOME only. Default: not set
@@ -105,12 +105,11 @@ Whether to use Fullcone NAT for UDP flows routed to `DIRECT`. Default value is `
 
 **`forward-icmp`**: `string`
 
-What happens to pings (ICMP echo requests). Default value is `blackhole`.
+What happens to pings (ICMP echo requests). They never go through an outbound and do not check [`route`](/docs/config/route/), because most proxy protocols cannot carry ICMP. Default value is `blackhole`.
 
 - `blackhole` (alias `none`): they are dropped.
 - `local`: the core answers them itself, whether the target is reachable or not.
-- `proxy`: they follow `route`. A proxy server sends them on from its side.
-- `direct`: they are sent directly, bypassing TUN.
+- `direct`: they are sent directly, bypassing TUN. The target sees the IP address of this device.
 - The name of an interface: they are sent directly through this interface. Requires `CAP_NET_RAW`.
 
 **`max-tcp-sessions`**: `integer`

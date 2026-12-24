@@ -61,7 +61,7 @@ Returns the active connections and the traffic totals. A normal HTTP request get
 | `upload`, `download` | Traffic of this connection |
 | `chains` | The path from node to group: the first entry is the node, the last one the group named in the rule |
 | `rule`, `rulePayload` | The rule that matched. Empty if none did, for example in `global` mode |
-| `metadata.network` | `tcp`, `udp` or `icmp` |
+| `metadata.network` | `tcp` or `udp` |
 | `metadata.type`, `metadata.inboundName` | Name of the inbound |
 | `metadata.sourceIP`, `sourcePort` | Address of the client |
 | `metadata.host`, `destinationPort` | Destination, a domain or an IP, and its port |

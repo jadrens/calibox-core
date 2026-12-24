@@ -61,7 +61,7 @@ tag: API
 | `upload`、`download` | 这个连接的流量 |
 | `chains` | 从节点到策略组的路径：第一项是节点，最后一项是规则指定的策略组 |
 | `rule`、`rulePayload` | 命中的规则．没有命中时为空，例如 `global` 模式 |
-| `metadata.network` | `tcp`、`udp` 或 `icmp` |
+| `metadata.network` | `tcp` 或 `udp` |
 | `metadata.type`、`metadata.inboundName` | 入站名称 |
 | `metadata.sourceIP`、`sourcePort` | 客户端的地址 |
 | `metadata.host`、`destinationPort` | 目标的域名或 IP，以及端口 |

@@ -234,10 +234,7 @@ impl Handler for Engine {
         // so Smoltcp TUN (Android VpnService), HTTP/HTTPS proxy inbounds, quota-limited
         // accounts, and non-Linux platforms all receive full MITM/capture support.
         // Zero-overhead fast path: skipped completely when both MITM and capture are off.
-        if !flow
-            .host
-            .eq_ignore_ascii_case(calibox_transport::icmp::TUNNEL_HOST)
-            && let Some(mitm) = self.mitm.as_ref().filter(|m| m.is_active()).cloned()
+        if let Some(mitm) = self.mitm.as_ref().filter(|m| m.is_active()).cloned()
         {
             let (client_end, bridge) = tokio::io::duplex(64 * 1024);
             let task_close = close.clone();
@@ -439,52 +436,8 @@ impl Handler for Engine {
 
         for stage in pipe.tcp_intercept {
             let outcome = match stage {
-                TcpInterceptStage::IcmpTunnel => {
-                    let is_tunnel = flow.as_ref().is_some_and(|f| {
-                        f.host
-                            .eq_ignore_ascii_case(calibox_transport::icmp::TUNNEL_HOST)
-                    });
-                    if is_direct && is_tunnel {
-                        let mut c = client.take().expect("client available");
-                        let f = flow.take().expect("flow available");
-                        let mut upstream = dispatcher.spawn_icmp_tunnel_exit(f);
-                        if !pending_reply.ok.is_empty() {
-                            c.write_all(pending_reply.ok).await?;
-                        }
-                        if !prefix.is_empty() {
-                            upstream.write_all(&prefix).await?;
-                            upstream.flush().await?;
-                            if let Some(m) = meter.as_ref() {
-                                m.upload(prefix.len());
-                            }
-                        }
-                        let mut tracked = match meter.take() {
-                            Some(m) => self.stats.wrap_with_meter(upstream, m),
-                            None => upstream,
-                        };
-                        let buf = self.relay_buffer_size;
-                        close
-                            .run_until_cancelled(tokio::io::copy_bidirectional_with_sizes(
-                                &mut c,
-                                &mut tracked,
-                                buf,
-                                buf,
-                            ))
-                            .await
-                            .transpose()?;
-                        StageOutcome::Handled
-                    } else {
-                        StageOutcome::Continue
-                    }
-                }
                 TcpInterceptStage::MitmCapture => {
-                    let is_tunnel = flow.as_ref().is_some_and(|f| {
-                        f.host
-                            .eq_ignore_ascii_case(calibox_transport::icmp::TUNNEL_HOST)
-                    });
-                    if !is_tunnel
-                        && let Some(mitm) = self.mitm.as_ref().filter(|m| m.is_active())
-                    {
+                    if let Some(mitm) = self.mitm.as_ref().filter(|m| m.is_active()) {
                         let c = client.as_mut().expect("client available");
                         if !pending_reply.ok.is_empty() {
                             c.write_all(pending_reply.ok).await?;

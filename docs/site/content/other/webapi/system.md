@@ -111,7 +111,7 @@ curl -X POST -H "Authorization: Bearer $CALIBOX_SECRET" http://127.0.0.1:19090/r
 
 ## `POST /network/changed`
 
-通知核心设备的网络已变化，例如从 Wi-Fi 切换到移动数据．核心会清空 DNS 缓存，重新连接 DNS 服务器，并丢弃连接池中的连接、UDP 会话和 ICMP 会话．已有的 TCP 连接保持不变．请求体为空，返回 `204`．
+通知核心设备的网络已变化，例如从 Wi-Fi 切换到移动数据．核心会清空 DNS 缓存，重新连接 DNS 服务器，并丢弃连接池中的连接和 UDP 会话．已有的 TCP 连接保持不变．请求体为空，返回 `204`．
 
 ## `POST /upgrade`
 
