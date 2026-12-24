@@ -1,4 +1,5 @@
-// Adapted from shoes 0.3.2 (MIT), see ../LICENSE.
+// SPDX-License-Identifier: MIT
+// Adapted from cfal/shoes 0.3.2, Copyright (c) 2021-2023 Alex Lau. See ../LICENSE.
 // TLS constants and utilities for REALITY client/server implementations
 
 use std::io::{self, Error, ErrorKind};

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+// Adapted from hyperium/h3 (h3-quinn), Copyright (c) 2020 h3 authors. See ../LICENSE-MIT-h3.
 //! HTTP/3 QUIC connection/stream wrapper supporting prefix-preserving 0-RTT dispatch.
 use std::{
     future::Future,
