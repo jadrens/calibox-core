@@ -1,0 +1,1031 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+//! High-level QUIC mimic handshake dialer, acceptor, and active-probe relay
+//! matching `internal/mimic/{carrier,acceptor,probe}.go` and `PROTOCOL.md` §8.
+
+use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, ensure};
+use parking_lot::Mutex;
+use rand::RngCore;
+use rand::rngs::OsRng;
+use tokio::net::UdpSocket;
+
+use crate::crypto::{Psk, ReplayCache, Session};
+use crate::mimic::clienthello::{
+    ECH_NONCE_LEN, ECH_PAYLOAD_LENS, ParsedClientHello, build_client_hello, build_server_hello,
+    check_server_hello, choose_suite, chrome_transport_params, parse_client_hello,
+    parse_server_hello,
+};
+use crate::mimic::quic::{
+    AEAD_TAG_LEN, CryptoAssembler, QuicFrame, SHORT_CONN_ID_LEN, ShortHeader, append_ack_frame,
+    append_crypto_frame, assemble_client_initial, conn_id_for, derive_initial_secrets,
+    handshake_header_len, handshake_hp, initial_header_overhead, initial_packet, long_header_cids,
+    open_handshake_packet, parse_frames, parse_handshake_header, parse_initial_header,
+    seal_handshake_packet,
+};
+use crate::pq::{self, HybridInit, HybridInitiator, HybridReply};
+
+/// Default Chrome QUIC Initial datagram size in bytes.
+pub const DEFAULT_DATAGRAM_SIZE: usize = 1250;
+
+const MAX_HELD_INITIALS: usize = 8;
+const MAX_HELD_HANDSHAKE: usize = 16;
+const MAX_HELLO_LEN: usize = 8 * 1024;
+const MIN_REPLY_SEALED_LEN: usize = 8 + 4 + 16; // ts + sid + GCM tag
+
+const HELLO_TAIL_LEN: usize = 64;
+const ACCEPTOR_MAX_FLIGHTS: usize = 1024;
+const ACCEPTOR_MAX_PACKETS: usize = 8;
+const ACCEPTOR_REMEMBER: Duration = Duration::from_secs(10);
+
+fn hello_tail_mask(psk: &Psk, eph_c: &[u8; 32]) -> Result<[u8; HELLO_TAIL_LEN]> {
+    use hkdf::Hkdf;
+    use sha2::Sha256;
+    let hk = Hkdf::<Sha256>::from_prk(psk.as_bytes())
+        .map_err(|_| anyhow::anyhow!("mimic: invalid PRK for hello tail"))?;
+    let mut info = Vec::with_capacity(19 + 32);
+    info.extend_from_slice(b"tsubasa hello tail|");
+    info.extend_from_slice(eph_c);
+    let mut mask = [0u8; HELLO_TAIL_LEN];
+    hk.expand(&info, &mut mask)
+        .map_err(|_| anyhow::anyhow!("mimic: hello tail expand failed"))?;
+    Ok(mask)
+}
+
+const AMPLIFICATION_FACTOR: u64 = 3;
+const PROBE_IDLE: Duration = Duration::from_secs(30);
+const PROBE_MAX_FLOWS: usize = 1024;
+const PROBE_MAX_HELD: usize = 64 * 1024;
+const PROBE_MAX_READ_ERRORS: usize = 16;
+const MIN_VALIDATING_CID: usize = 8;
+const PROBE_MAX_CIDS: usize = 4;
+
+/// Shaping parameters for a QUIC mimic handshake flight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shape {
+    /// Target size of every handshake datagram (minimum 1200 bytes; Chrome uses 1250).
+    pub datagram: usize,
+    /// Number of extra dummy Handshake datagrams appended after the server reply.
+    pub filler: usize,
+}
+
+impl Default for Shape {
+    fn default() -> Self {
+        Self {
+            datagram: DEFAULT_DATAGRAM_SIZE,
+            filler: 0,
+        }
+    }
+}
+
+/// Errors returned by [`MimicAcceptor::on_datagram`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum MimicError {
+    #[error("mimic: packet is not a tsubasa mimic handshake")]
+    NotOurs,
+    #[error("mimic: ClientHello is incomplete")]
+    Incomplete,
+    #[error("mimic: handshake authentication failed")]
+    AuthFailed,
+    #[error("mimic: malformed mimic handshake")]
+    Malformed,
+}
+
+fn push_bounded_unique(list: &mut Vec<Vec<u8>>, pkt: &[u8], bound: usize) {
+    if list.iter().any(|existing| existing.as_slice() == pkt) {
+        return;
+    }
+    if list.len() >= bound {
+        list.remove(0);
+    }
+    list.push(pkt.to_vec());
+}
+
+/// Client-side state machine for a 1-RTT QUIC mimic hybrid handshake.
+pub struct MimicDialer {
+    psk: Psk,
+    shape: Shape,
+    dcid: [u8; SHORT_CONN_ID_LEN],
+    hello: Vec<u8>,
+    ch: ParsedClientHello,
+    x25519: [u8; 32],
+    hybrid: Option<HybridInitiator>,
+    next_pn: u64,
+    inits: Vec<Vec<u8>>,
+    hs: Vec<Vec<u8>>,
+}
+
+impl MimicDialer {
+    /// Prepares a new mimic handshake targeting `look_name` with the given `shape`.
+    pub fn new(psk: &Psk, caps: u64, look_name: &str, shape: Shape) -> Result<Self> {
+        ensure!(
+            shape.datagram >= 1200,
+            "mimic: datagram size {} below QUIC minimum of 1200",
+            shape.datagram
+        );
+        let payload_len = ECH_PAYLOAD_LENS[(OsRng.next_u32() as usize) % ECH_PAYLOAD_LENS.len()];
+        let (hybrid, init) = HybridInitiator::new_with_len(psk, caps, payload_len - ECH_NONCE_LEN)?;
+
+        let mut dcid = [0u8; SHORT_CONN_ID_LEN];
+        OsRng.fill_bytes(&mut dcid);
+
+        let mut ech_payload = Vec::with_capacity(payload_len);
+        ech_payload.extend_from_slice(&init.nonce);
+        ech_payload.extend_from_slice(&init.sealed);
+
+        let params = chrome_transport_params();
+        let hello = build_client_hello(look_name, &init.kem_key, &init.x25519, &ech_payload, &params)?;
+        let (ch, _) = parse_client_hello(&hello)?;
+
+        Ok(Self {
+            psk: psk.clone(),
+            shape,
+            dcid,
+            hello,
+            ch,
+            x25519: init.x25519,
+            hybrid: Some(hybrid),
+            next_pn: 1,
+            inits: Vec::new(),
+            hs: Vec::new(),
+        })
+    }
+
+    /// Builds the client's QUIC Initial flight carrying the ClientHello.
+    ///
+    /// May be called again to retransmit with incremented packet numbers.
+    pub fn initial_datagrams(&mut self) -> Result<Vec<Vec<u8>>> {
+        let secrets = derive_initial_secrets(&self.dcid)?;
+        let flight = assemble_client_initial(
+            &secrets.client,
+            &self.dcid,
+            &[],
+            &self.hello,
+            self.shape.datagram,
+            self.next_pn,
+        )?;
+        self.next_pn += flight.len() as u64;
+        Ok(flight)
+    }
+
+    /// Feeds one received UDP datagram from the server (in any order, duplicates allowed).
+    ///
+    /// Returns `Ok(Some((session, short_header)))` once both the ServerHello Initial
+    /// and the authenticated Handshake reply have been received.
+    pub fn on_datagram(&mut self, pkt: &[u8]) -> Result<Option<(Session, ShortHeader)>> {
+        if self.hybrid.is_none() {
+            return Ok(None);
+        }
+        let mut added = false;
+        let mut rem = pkt;
+        while !rem.is_empty() {
+            let end = match rem[0] & 0xf0 {
+                0xc0 => match parse_initial_header(rem) {
+                    Ok(h) => {
+                        push_bounded_unique(&mut self.inits, &rem[..h.end], MAX_HELD_INITIALS);
+                        h.end
+                    }
+                    Err(_) => 0,
+                },
+                0xe0 => match parse_handshake_header(rem) {
+                    Ok((_, _, _, e)) => {
+                        push_bounded_unique(&mut self.hs, &rem[..e], MAX_HELD_HANDSHAKE);
+                        e
+                    }
+                    Err(_) => 0,
+                },
+                _ => 0,
+            };
+            if end == 0 {
+                break;
+            }
+            added = true;
+            rem = &rem[end..];
+        }
+        if !added || self.inits.is_empty() || self.hs.is_empty() {
+            return Ok(None);
+        }
+
+        let secrets = derive_initial_secrets(&self.dcid)?;
+        let mut kept_inits = Vec::with_capacity(self.inits.len());
+        let mut matched: Option<HybridReply> = None;
+
+        for init_pkt in &self.inits {
+            let Ok(h) = parse_initial_header(init_pkt) else {
+                continue;
+            };
+            let Ok((_, _, payload)) = secrets.server.open(init_pkt, h.pn_offset, -1) else {
+                continue;
+            };
+            let Ok(frames) = parse_frames(&payload) else {
+                continue;
+            };
+            let mut cs = CryptoAssembler::new();
+            for f in frames {
+                if let QuicFrame::Crypto { offset, data } = f {
+                    cs.add(offset, data);
+                }
+            }
+            let stream = cs.contiguous();
+            if stream.len() < 4 || stream[0] != 2 {
+                continue;
+            }
+            let declared_len = 4
+                + ((stream[1] as usize) << 16 | (stream[2] as usize) << 8 | (stream[3] as usize));
+            let missing = declared_len as isize - stream.len() as isize;
+            if missing < 0 || missing > HELLO_TAIL_LEN as isize {
+                continue;
+            }
+            let missing = missing as usize;
+            let Ok(mask) = hello_tail_mask(&self.psk, &self.x25519) else {
+                continue;
+            };
+            let mut found = None;
+            for hs_pkt in &self.hs {
+                if hs_pkt.len() < HELLO_TAIL_LEN {
+                    continue;
+                }
+                // Recover any trailing bytes of a split ServerHello from the masked tail.
+                let mut hello = stream.clone();
+                if missing > 0 {
+                    let tail_start = hs_pkt.len() - HELLO_TAIL_LEN;
+                    for i in (HELLO_TAIL_LEN - missing)..HELLO_TAIL_LEN {
+                        hello.push(hs_pkt[tail_start + i] ^ mask[i]);
+                    }
+                }
+                let Ok((sh, consumed)) = parse_server_hello(&hello) else {
+                    continue;
+                };
+                if consumed != hello.len() || check_server_hello(&self.ch, &sh).is_err() {
+                    continue;
+                }
+                let Some((kem_cipher, eph_s)) = sh.hybrid_share() else {
+                    continue;
+                };
+                let Ok(hp) = handshake_hp(&self.psk, &self.x25519, &eph_s) else {
+                    continue;
+                };
+                let Ok((pn, body)) = open_handshake_packet(&hp, hs_pkt) else {
+                    continue;
+                };
+                if pn != 0 || body.len() < ECH_NONCE_LEN + MIN_REPLY_SEALED_LEN + HELLO_TAIL_LEN {
+                    continue;
+                }
+                let sealed_end = body.len() - HELLO_TAIL_LEN;
+                let mut nonce = [0u8; ECH_NONCE_LEN];
+                nonce.copy_from_slice(&body[..ECH_NONCE_LEN]);
+                found = Some(HybridReply {
+                    x25519: eph_s,
+                    kem_cipher: kem_cipher.clone(),
+                    nonce,
+                    sealed: body[ECH_NONCE_LEN..sealed_end].to_vec(),
+                });
+                break;
+            }
+            if let Some(reply) = found {
+                matched = Some(reply);
+                break;
+            }
+            kept_inits.push(init_pkt.clone());
+        }
+        self.inits = kept_inits;
+
+        if let Some(reply) = matched {
+            let hybrid = self.hybrid.take().expect("checked non-none at entry");
+            let session = hybrid.finish(&reply)?;
+            let short_header = ShortHeader::new(&self.psk, true);
+            return Ok(Some((session, short_header)));
+        }
+        Ok(None)
+    }
+}
+
+/// Completed server-side handshake returned by [`MimicAcceptor::on_datagram`].
+pub struct AcceptOutcome {
+    pub user_idx: usize,
+    pub session: Session,
+    pub short_header: ShortHeader,
+    pub reply_datagrams: Vec<Vec<u8>>,
+    pub dcid: Vec<u8>,
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct FlightKey {
+    peer: SocketAddr,
+    dcid: [u8; 20],
+    dcid_len: u8,
+}
+
+impl FlightKey {
+    fn new(peer: SocketAddr, dcid: &[u8]) -> Self {
+        let mut buf = [0u8; 20];
+        let len = dcid.len().min(20);
+        buf[..len].copy_from_slice(&dcid[..len]);
+        Self {
+            peer,
+            dcid: buf,
+            dcid_len: len as u8,
+        }
+    }
+}
+
+struct FlightState {
+    born: Instant,
+    assembler: CryptoAssembler,
+    largest_pn: u64,
+    packets_seen: usize,
+    received_bytes: u64,
+    sent_bytes: u64,
+    answered: bool,
+    not_ours: bool,
+}
+
+struct AcceptorState {
+    flights: HashMap<FlightKey, FlightState>,
+    issued: HashMap<[u8; SHORT_CONN_ID_LEN], Instant>,
+}
+
+impl AcceptorState {
+    fn sweep(&mut self, now: Instant) {
+        self.flights
+            .retain(|_, f| now.duration_since(f.born) <= ACCEPTOR_REMEMBER);
+        self.issued
+            .retain(|_, at| now.duration_since(*at) <= ACCEPTOR_REMEMBER);
+    }
+
+    fn ensure_room(&mut self, now: Instant) -> bool {
+        if self.flights.len() < ACCEPTOR_MAX_FLIGHTS {
+            return true;
+        }
+        self.sweep(now);
+        if self.flights.len() < ACCEPTOR_MAX_FLIGHTS {
+            return true;
+        }
+        let oldest = self
+            .flights
+            .iter()
+            .filter(|(_, f)| !f.answered)
+            .min_by_key(|(_, f)| f.born)
+            .map(|(k, _)| k.clone());
+        if let Some(key) = oldest {
+            self.flights.remove(&key);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Server-side reassembler and validator for QUIC mimic hybrid handshakes.
+pub struct MimicAcceptor {
+    psks: Vec<Psk>,
+    server_caps: u64,
+    shape: Shape,
+    cache: ReplayCache,
+    state: Mutex<AcceptorState>,
+}
+
+impl MimicAcceptor {
+    /// Creates an acceptor accepting handshakes authenticated by any PSK in `psks`.
+    pub fn new(psks: Vec<Psk>, server_caps: u64, shape: Shape) -> Self {
+        Self {
+            psks,
+            server_caps,
+            shape,
+            cache: ReplayCache::new(),
+            state: Mutex::new(AcceptorState {
+                flights: HashMap::new(),
+                issued: HashMap::new(),
+            }),
+        }
+    }
+
+    /// Processes a single incoming UDP datagram from `peer`.
+    ///
+    /// - Returns `Ok(None)` while more Initial packets are needed, or for duplicates of
+    ///   an already-answered handshake.
+    /// - Returns `Ok(Some(outcome))` once a valid hybrid init authenticates.
+    /// - Returns `Err(MimicError::NotOurs)` for any non-mimic packet so the caller can
+    ///   hand it to [`ProbeRelay`].
+    pub fn on_datagram(
+        &self,
+        peer: SocketAddr,
+        pkt: &[u8],
+    ) -> std::result::Result<Option<AcceptOutcome>, MimicError> {
+        let now = Instant::now();
+
+        // Silently swallow client follow-up long-header packets addressed to an issued SCID.
+        if let Some((dcid, _)) = long_header_cids(pkt)
+            && dcid.len() == SHORT_CONN_ID_LEN
+        {
+            let mut cid = [0u8; SHORT_CONN_ID_LEN];
+            cid.copy_from_slice(dcid);
+            let st = self.state.lock();
+            if st
+                .issued
+                .get(&cid)
+                .is_some_and(|at| now.duration_since(*at) <= ACCEPTOR_REMEMBER)
+            {
+                return Ok(None);
+            }
+        }
+
+        let hdr = parse_initial_header(pkt).map_err(|_| MimicError::NotOurs)?;
+        let secrets = derive_initial_secrets(hdr.dcid).map_err(|_| MimicError::NotOurs)?;
+        let (_, pn, payload) = secrets
+            .client
+            .open(&pkt[..hdr.end], hdr.pn_offset, -1)
+            .map_err(|_| MimicError::NotOurs)?;
+        let frames = parse_frames(&payload).map_err(|_| MimicError::NotOurs)?;
+
+        let key = FlightKey::new(peer, hdr.dcid);
+        let (stream, largest_pn, received_bytes) = {
+            let mut st = self.state.lock();
+            if st
+                .flights
+                .get(&key)
+                .is_some_and(|f| now.duration_since(f.born) > ACCEPTOR_REMEMBER)
+            {
+                st.flights.remove(&key);
+            }
+            if !st.flights.contains_key(&key) {
+                if !st.ensure_room(now) {
+                    return Ok(None);
+                }
+                st.flights.insert(
+                    key.clone(),
+                    FlightState {
+                        born: now,
+                        assembler: CryptoAssembler::new(),
+                        largest_pn: 0,
+                        packets_seen: 0,
+                        received_bytes: 0,
+                        sent_bytes: 0,
+                        answered: false,
+                        not_ours: false,
+                    },
+                );
+            }
+            let f = st.flights.get_mut(&key).expect("flight inserted above");
+            f.received_bytes += pkt.len() as u64;
+            if f.not_ours {
+                return Err(MimicError::NotOurs);
+            }
+            if f.answered {
+                return Ok(None);
+            }
+            f.packets_seen += 1;
+            if f.packets_seen > ACCEPTOR_MAX_PACKETS {
+                f.not_ours = true;
+                return Err(MimicError::NotOurs);
+            }
+            f.largest_pn = f.largest_pn.max(pn);
+            for frame in frames {
+                if let QuicFrame::Crypto { offset, data } = frame
+                    && !f.assembler.add(offset, data)
+                {
+                    f.not_ours = true;
+                    return Err(MimicError::NotOurs);
+                }
+            }
+            (f.assembler.contiguous(), f.largest_pn, f.received_bytes)
+        };
+
+        let mark_not_ours = || {
+            let mut st = self.state.lock();
+            if let Some(f) = st.flights.get_mut(&key) {
+                f.not_ours = true;
+            }
+        };
+
+        if stream.is_empty() {
+            return Ok(None);
+        }
+        if stream[0] != 0x01 {
+            mark_not_ours();
+            return Err(MimicError::NotOurs);
+        }
+        if stream.len() < 4 {
+            return Ok(None);
+        }
+        let need = 4
+            + ((usize::from(stream[1]) << 16)
+                | (usize::from(stream[2]) << 8)
+                | usize::from(stream[3]));
+        if need > MAX_HELLO_LEN || stream.len() > need {
+            mark_not_ours();
+            return Err(MimicError::NotOurs);
+        }
+        if stream.len() < need {
+            return Ok(None);
+        }
+
+        let (ch, _) = parse_client_hello(&stream[..need]).map_err(|_| {
+            mark_not_ours();
+            MimicError::NotOurs
+        })?;
+        let Some(suite) = choose_suite(&ch.cipher_suites) else {
+            mark_not_ours();
+            return Err(MimicError::NotOurs);
+        };
+        let Some((x25519, kem_key, ech_payload, _)) = ch.extract_mimic_fields() else {
+            mark_not_ours();
+            return Err(MimicError::NotOurs);
+        };
+        let mut init_nonce = [0u8; ECH_NONCE_LEN];
+        init_nonce.copy_from_slice(&ech_payload[..ECH_NONCE_LEN]);
+        let init = HybridInit {
+            x25519,
+            kem_key,
+            nonce: init_nonce,
+            sealed: ech_payload[ECH_NONCE_LEN..].to_vec(),
+        };
+
+        let server_scid_placeholder = [0u8; SHORT_CONN_ID_LEN];
+        let hs_hdr_len = handshake_header_len(hdr.scid, &server_scid_placeholder);
+        let reply_body_len = self
+            .shape
+            .datagram
+            .saturating_sub(hs_hdr_len)
+            .saturating_sub(HELLO_TAIL_LEN);
+        if self.shape.datagram < 1200 || reply_body_len < ECH_NONCE_LEN + MIN_REPLY_SEALED_LEN {
+            mark_not_ours();
+            return Err(MimicError::Malformed);
+        }
+        let reply_sealed_len = reply_body_len - ECH_NONCE_LEN;
+
+        let (user_idx, reply, session) = pq::accept_hybrid_init_multi(
+            &self.cache,
+            &self.psks,
+            &init,
+            self.server_caps,
+            reply_sealed_len,
+        )
+        .map_err(|_| {
+            mark_not_ours();
+            MimicError::NotOurs
+        })?;
+
+        let server_psk = &self.psks[user_idx];
+        let server_scid = conn_id_for(server_psk, session.id(), 0);
+
+        let sh = build_server_hello(&ch.session_id, suite, &reply.kem_cipher, &reply.x25519)
+            .map_err(|_| MimicError::Malformed)?;
+        let mut init_frames = Vec::with_capacity(sh.len() + 16);
+        append_ack_frame(&mut init_frames, largest_pn);
+        append_crypto_frame(&mut init_frames, 0, &sh, 0, 2);
+
+        let init_overhead = initial_header_overhead(hdr.scid, &server_scid);
+        let min_init_size = init_overhead + init_frames.len().max(4) + AEAD_TAG_LEN;
+        let init_size = self.shape.datagram.max(min_init_size);
+        let init_pkt = initial_packet(&secrets.server, hdr.scid, &server_scid, 0, &init_frames, init_size)
+            .map_err(|_| MimicError::Malformed)?;
+
+        let hp = handshake_hp(server_psk, &init.x25519, &reply.x25519)
+            .map_err(|_| MimicError::Malformed)?;
+        let mask = hello_tail_mask(server_psk, &init.x25519).map_err(|_| MimicError::Malformed)?;
+        let mut reply_body =
+            Vec::with_capacity(ECH_NONCE_LEN + reply.sealed.len() + HELLO_TAIL_LEN);
+        reply_body.extend_from_slice(&reply.nonce);
+        reply_body.extend_from_slice(&reply.sealed);
+        if sh.len() < HELLO_TAIL_LEN {
+            return Err(MimicError::Malformed);
+        }
+        let sh_tail = &sh[sh.len() - HELLO_TAIL_LEN..];
+        for (i, &b) in sh_tail.iter().enumerate() {
+            reply_body.push(b ^ mask[i]);
+        }
+        let hs_pkt = seal_handshake_packet(
+            &hp,
+            hdr.scid,
+            &server_scid,
+            0,
+            &reply_body,
+            self.shape.datagram,
+        )
+        .map_err(|_| MimicError::Malformed)?;
+
+        let mut planned = Vec::with_capacity(2 + self.shape.filler);
+        planned.push(init_pkt);
+        planned.push(hs_pkt);
+        for i in 0..self.shape.filler {
+            let mut filler_body = vec![0u8; reply_body_len];
+            OsRng.fill_bytes(&mut filler_body);
+            let filler_pkt = seal_handshake_packet(
+                &hp,
+                hdr.scid,
+                &server_scid,
+                (i + 1) as u32,
+                &filler_body,
+                self.shape.datagram,
+            )
+            .map_err(|_| MimicError::Malformed)?;
+            planned.push(filler_pkt);
+        }
+
+        // Enforce 3x anti-amplification budget on emitted datagrams.
+        let budget = AMPLIFICATION_FACTOR * received_bytes;
+        let mut sent = 0u64;
+        let mut reply_datagrams = Vec::with_capacity(planned.len());
+        for d in planned {
+            if sent + d.len() as u64 > budget {
+                break;
+            }
+            sent += d.len() as u64;
+            reply_datagrams.push(d);
+        }
+
+        {
+            let mut st = self.state.lock();
+            if let Some(f) = st.flights.get_mut(&key) {
+                f.answered = true;
+                f.sent_bytes += sent;
+            }
+            st.issued.insert(server_scid, now);
+        }
+
+        Ok(Some(AcceptOutcome {
+            user_idx,
+            session,
+            short_header: ShortHeader::new(server_psk, false),
+            reply_datagrams,
+            dcid: hdr.dcid.to_vec(),
+        }))
+    }
+}
+
+struct ProbeFlowState {
+    received: u64,
+    sent: u64,
+    held: VecDeque<Vec<u8>>,
+    held_bytes: usize,
+    last: Instant,
+    validated: bool,
+    site_cids: Vec<Vec<u8>>,
+    own_cids: Vec<Vec<u8>>,
+    too_many_cids: bool,
+}
+
+impl ProbeFlowState {
+    fn new(now: Instant) -> Self {
+        Self {
+            received: 0,
+            sent: 0,
+            held: VecDeque::new(),
+            held_bytes: 0,
+            last: now,
+            validated: false,
+            site_cids: Vec::new(),
+            own_cids: Vec::new(),
+            too_many_cids: false,
+        }
+    }
+
+    fn room(&self) -> u64 {
+        (AMPLIFICATION_FACTOR * self.received).saturating_sub(self.sent)
+    }
+
+    fn can_send(&mut self, n: usize) -> bool {
+        if self.validated {
+            self.sent += n as u64;
+            return true;
+        }
+        if (n as u64) <= self.room() {
+            self.sent += n as u64;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn on_prober_packet(&mut self, b: &[u8]) -> bool {
+        if b.is_empty() {
+            return false;
+        }
+        if (b[0] & 0x80) == 0 {
+            return self
+                .site_cids
+                .iter()
+                .any(|c| b.len() > c.len() && &b[1..1 + c.len()] == c.as_slice());
+        }
+        let Some((dcid, _)) = long_header_cids(b) else {
+            return false;
+        };
+        if self.site_cids.iter().any(|c| c.as_slice() == dcid) {
+            return true;
+        }
+        if !self.own_cids.iter().any(|c| c.as_slice() == dcid) {
+            if self.own_cids.len() >= PROBE_MAX_CIDS {
+                self.too_many_cids = true;
+                return false;
+            }
+            self.own_cids.push(dcid.to_vec());
+        }
+        false
+    }
+
+    fn on_site_packet(&mut self, b: &[u8]) {
+        if self.too_many_cids {
+            return;
+        }
+        let Some((_, scid)) = long_header_cids(b) else {
+            return;
+        };
+        if scid.len() < MIN_VALIDATING_CID {
+            return;
+        }
+        if self.own_cids.iter().any(|c| c.as_slice() == scid)
+            || self.site_cids.iter().any(|c| c.as_slice() == scid)
+            || self.site_cids.len() >= PROBE_MAX_CIDS
+        {
+            return;
+        }
+        self.site_cids.push(scid.to_vec());
+    }
+
+    fn drain_allowed(&mut self) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        while let Some(front) = self.held.front() {
+            if !self.validated && (front.len() as u64) > self.room() {
+                break;
+            }
+            let pkt = self.held.pop_front().expect("checked front");
+            self.held_bytes -= pkt.len();
+            self.sent += pkt.len() as u64;
+            out.push(pkt);
+        }
+        out
+    }
+}
+
+struct ProbeFlow {
+    upstream: Arc<UdpSocket>,
+    state: Mutex<ProbeFlowState>,
+}
+
+/// Forwards non-mimic UDP datagrams to a real HTTP/3 `look_site` with a strict
+/// 3× RFC 9000 §8.1 anti-amplification budget per unvalidated client address.
+pub struct ProbeRelay {
+    look_site: SocketAddr,
+    flows: Arc<Mutex<HashMap<SocketAddr, Arc<ProbeFlow>>>>,
+}
+
+impl ProbeRelay {
+    /// Creates a relay forwarding unknown QUIC traffic to `look_site`.
+    pub fn new(look_site: SocketAddr) -> Self {
+        Self {
+            look_site,
+            flows: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Forwards a single non-mimic datagram from `client_addr` to `look_site`,
+    /// relaying replies back over `reply_sock`.
+    pub async fn forward(
+        &self,
+        client_addr: SocketAddr,
+        pkt: &[u8],
+        reply_sock: Arc<UdpSocket>,
+    ) {
+        let now = Instant::now();
+        let existing = {
+            let mut map = self.flows.lock();
+            map.retain(|_, f| now.duration_since(f.state.lock().last) <= PROBE_IDLE);
+            map.get(&client_addr).cloned()
+        };
+
+        let flow = match existing {
+            Some(f) => f,
+            None => {
+                if self.flows.lock().len() >= PROBE_MAX_FLOWS {
+                    tracing::debug!(%client_addr, "mimic probe relay full; dropping packet");
+                    return;
+                }
+                let bind_addr = if self.look_site.is_ipv6() {
+                    "[::]:0"
+                } else {
+                    "0.0.0.0:0"
+                };
+                let Ok(upstream) = UdpSocket::bind(bind_addr).await else {
+                    return;
+                };
+                if upstream.connect(self.look_site).await.is_err() {
+                    return;
+                }
+                let upstream = Arc::new(upstream);
+                let flow = Arc::new(ProbeFlow {
+                    upstream: Arc::clone(&upstream),
+                    state: Mutex::new(ProbeFlowState::new(now)),
+                });
+                let mut inserted = false;
+                let chosen = {
+                    let mut map = self.flows.lock();
+                    if let Some(prev) = map.get(&client_addr) {
+                        Arc::clone(prev)
+                    } else if map.len() < PROBE_MAX_FLOWS {
+                        map.insert(client_addr, Arc::clone(&flow));
+                        inserted = true;
+                        Arc::clone(&flow)
+                    } else {
+                        return;
+                    }
+                };
+                if inserted {
+                    let flows_map = Arc::clone(&self.flows);
+                    let flow_ref = Arc::clone(&chosen);
+                    let reply_sock = Arc::clone(&reply_sock);
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 65535];
+                        let mut read_errs = 0usize;
+                        loop {
+                            match tokio::time::timeout(PROBE_IDLE, upstream.recv(&mut buf)).await {
+                                Ok(Ok(n)) => {
+                                    read_errs = 0;
+                                    let send_now = {
+                                        let mut st = flow_ref.state.lock();
+                                        st.last = Instant::now();
+                                        if !st.validated {
+                                            st.on_site_packet(&buf[..n]);
+                                        }
+                                        if st.can_send(n) {
+                                            true
+                                        } else if st.held_bytes + n <= PROBE_MAX_HELD {
+                                            st.held_bytes += n;
+                                            st.held.push_back(buf[..n].to_vec());
+                                            false
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    if send_now {
+                                        let _ = reply_sock.send_to(&buf[..n], client_addr).await;
+                                    }
+                                }
+                                Ok(Err(_)) => {
+                                    read_errs += 1;
+                                    if read_errs > PROBE_MAX_READ_ERRORS {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let mut map = flows_map.lock();
+                        if map
+                            .get(&client_addr)
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &flow_ref))
+                        {
+                            map.remove(&client_addr);
+                        }
+                    });
+                }
+                chosen
+            }
+        };
+
+        let drained = {
+            let mut st = flow.state.lock();
+            st.received += pkt.len() as u64;
+            st.last = Instant::now();
+            if !st.validated && st.on_prober_packet(pkt) {
+                st.validated = true;
+                st.site_cids.clear();
+                st.own_cids.clear();
+            }
+            st.drain_allowed()
+        };
+        for d in drained {
+            let _ = reply_sock.send_to(&d, client_addr).await;
+        }
+        let _ = flow.upstream.send(pkt).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::CAPABILITIES;
+
+    #[test]
+    fn mimic_dialer_acceptor_1rtt_round_trip_and_short_header() {
+        let psk = Psk::from_raw([0x31; 32]);
+        let peer: SocketAddr = "127.0.0.1:40001".parse().unwrap();
+        let shape = Shape::default();
+
+        let mut dialer = MimicDialer::new(&psk, CAPABILITIES, "cdn.example.com", shape).unwrap();
+        let acceptor = MimicAcceptor::new(vec![psk.clone()], CAPABILITIES, shape);
+
+        let flight = dialer.initial_datagrams().unwrap();
+        assert_eq!(flight.len(), 2);
+        for d in &flight {
+            assert_eq!(d.len(), DEFAULT_DATAGRAM_SIZE);
+        }
+
+        let mut accepted = None;
+        for d in &flight {
+            if let Some(out) = acceptor.on_datagram(peer, d).unwrap() {
+                accepted = Some(out);
+            }
+        }
+        let outcome = accepted.expect("acceptor should finish after ClientHello flight");
+        assert_eq!(outcome.user_idx, 0);
+        assert_eq!(outcome.reply_datagrams.len(), 2);
+        for d in &outcome.reply_datagrams {
+            assert_eq!(d.len(), DEFAULT_DATAGRAM_SIZE);
+        }
+
+        let mut client_done = None;
+        for d in &outcome.reply_datagrams {
+            if let Some(pair) = dialer.on_datagram(d).unwrap() {
+                client_done = Some(pair);
+            }
+        }
+        let (client_sess, client_sh) = client_done.expect("dialer should finish handshake");
+        let server_sess = outcome.session;
+        let server_sh = outcome.short_header;
+
+        assert_eq!(client_sess.id(), server_sess.id());
+
+        // C -> S data packet wrapped in QUIC short header (+9 bytes).
+        let (_, sealed_c2s) = client_sess.seal(0, b"hello via quic mimic").unwrap();
+        let wire_c2s = client_sh.wrap(&sealed_c2s);
+        assert_eq!(wire_c2s.len(), sealed_c2s.len() + 9);
+        assert!(ShortHeader::is_short_header(&wire_c2s));
+        let unwrapped_c2s = server_sh.unwrap(&wire_c2s).unwrap();
+        assert_eq!(
+            server_sess.open(&unwrapped_c2s).unwrap().2,
+            b"hello via quic mimic"
+        );
+
+        // S -> C data packet wrapped in QUIC short header (+1 byte).
+        let (_, sealed_s2c) = server_sess.seal(0, b"reply via quic mimic").unwrap();
+        let wire_s2c = server_sh.wrap(&sealed_s2c);
+        assert_eq!(wire_s2c.len(), sealed_s2c.len() + 1);
+        let unwrapped_s2c = client_sh.unwrap(&wire_s2c).unwrap();
+        assert_eq!(
+            client_sess.open(&unwrapped_s2c).unwrap().2,
+            b"reply via quic mimic"
+        );
+    }
+
+    #[test]
+    fn mimic_reordered_and_duplicated_initial_packets() {
+        let psk = Psk::from_raw([0x42; 32]);
+        let peer: SocketAddr = "127.0.0.1:40002".parse().unwrap();
+        let shape = Shape::default();
+
+        let mut dialer = MimicDialer::new(&psk, CAPABILITIES, "static.example.net", shape).unwrap();
+        let acceptor = MimicAcceptor::new(vec![psk], CAPABILITIES, shape);
+
+        let flight = dialer.initial_datagrams().unwrap();
+        assert_eq!(flight.len(), 2);
+
+        // Deliver second packet first and duplicate it.
+        assert!(acceptor.on_datagram(peer, &flight[1]).unwrap().is_none());
+        assert!(acceptor.on_datagram(peer, &flight[1]).unwrap().is_none());
+        // First packet completes the ClientHello.
+        let outcome = acceptor
+            .on_datagram(peer, &flight[0])
+            .unwrap()
+            .expect("second unique packet completes flight");
+        // Duplicate after completion is silently ignored.
+        assert!(acceptor.on_datagram(peer, &flight[0]).unwrap().is_none());
+
+        // Deliver server reply in reverse order (Handshake packet before ServerHello Initial).
+        assert!(dialer.on_datagram(&outcome.reply_datagrams[1]).unwrap().is_none());
+        let (client_sess, _) = dialer
+            .on_datagram(&outcome.reply_datagrams[0])
+            .unwrap()
+            .expect("ServerHello completes dialer handshake");
+        assert_eq!(client_sess.id(), outcome.session.id());
+    }
+
+    #[test]
+    fn mimic_stranger_packet_returns_not_ours() {
+        let psk = Psk::from_raw([0x51; 32]);
+        let wrong_psk = Psk::from_raw([0x52; 32]);
+        let peer: SocketAddr = "127.0.0.1:40003".parse().unwrap();
+        let shape = Shape::default();
+        let acceptor = MimicAcceptor::new(vec![psk], CAPABILITIES, shape);
+
+        // Random garbage UDP packet.
+        assert_eq!(
+            acceptor.on_datagram(peer, b"not a quic packet").err(),
+            Some(MimicError::NotOurs)
+        );
+
+        // Valid mimic ClientHello flight signed under the wrong PSK.
+        let mut stranger =
+            MimicDialer::new(&wrong_psk, CAPABILITIES, "probe.example.com", shape).unwrap();
+        let flight = stranger.initial_datagrams().unwrap();
+        let mut last_res = Ok(None);
+        for d in &flight {
+            last_res = acceptor.on_datagram(peer, d);
+        }
+        assert_eq!(last_res.err(), Some(MimicError::NotOurs));
+    }
+}

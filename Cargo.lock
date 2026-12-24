@@ -1001,13 +1001,17 @@ dependencies = [
 name = "calibox-tsubasa"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "aes-gcm",
  "anyhow",
  "argon2",
  "async-trait",
+ "aws-lc-rs",
  "bytes",
  "calibox-transport",
+ "ctr",
  "hkdf",
+ "libc",
  "parking_lot",
  "rand 0.8.8",
  "serde",

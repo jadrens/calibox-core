@@ -203,6 +203,10 @@ pub fn parse_counter(ctr: u64) -> (bool, u8, u64) {
     (upgraded, path, number)
 }
 
+pub(crate) fn unix_now_secs() -> u64 {
+    unix_now()
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -230,6 +234,13 @@ fn nonce_for(ctr: u64) -> [u8; NONCE_SIZE] {
     n
 }
 
+pub(crate) fn handshake_key_with_label(psk: &Psk, label: &[u8], context: &[u8]) -> [u8; PSK_SIZE] {
+    let mut bind = Vec::with_capacity(label.len() + context.len());
+    bind.extend_from_slice(label);
+    bind.extend_from_slice(context);
+    handshake_key(psk, &bind)
+}
+
 fn handshake_key(psk: &Psk, bind: &[u8]) -> [u8; PSK_SIZE] {
     let mut info = Vec::with_capacity(21 + bind.len());
     info.extend_from_slice(b"tsubasa-handshake-v1|");
@@ -243,6 +254,19 @@ fn handshake_key(psk: &Psk, bind: &[u8]) -> [u8; PSK_SIZE] {
 
 fn new_gcm(key: &[u8; PSK_SIZE]) -> Aes256Gcm {
     Aes256Gcm::new_from_slice(key).expect("32-byte key selects AES-256-GCM")
+}
+
+pub(crate) fn append_hs_fields(out: &mut Vec<u8>, versions: &[u8], caps: u64) {
+    out.push(FIELD_VERSIONS);
+    out.push(versions.len() as u8);
+    out.extend_from_slice(versions);
+    out.push(FIELD_CAPS);
+    out.push(8);
+    out.extend_from_slice(&caps.to_le_bytes());
+}
+
+pub(crate) fn parse_hs_fields(data: &[u8]) -> Option<(Vec<u8>, u64)> {
+    parse_fields(data).map(|(versions, caps)| (versions.to_vec(), caps))
 }
 
 fn put_fields(buf: &mut [u8], versions: &[u8], caps: u64) {
@@ -311,6 +335,23 @@ fn derive_directional_keys(prk: &[u8], context: &[u8], initiator: bool) -> Phase
         send: new_gcm(send_key),
         recv: new_gcm(recv_key),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn new_session_from_dh(
+    psk: &Psk,
+    dh: &[u8; 32],
+    eph_c: &[u8; PUB_SIZE],
+    eph_s: &[u8; PUB_SIZE],
+    sid: u32,
+    initiator: bool,
+    version: u8,
+    mine: u64,
+    peer: u64,
+) -> Result<Session> {
+    Ok(build_session(
+        psk, dh, eph_c, eph_s, sid, initiator, version, mine, peer,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -586,6 +627,20 @@ impl ReplayCache {
         self.accept_init_versions(psks, pkt, server_caps, MIN_VERSION, VERSION, now_unix)
     }
 
+    pub(crate) fn check_and_record_eph_c(
+        &self,
+        eph_c: [u8; PUB_SIZE],
+        now_unix: u64,
+    ) -> Result<()> {
+        let mut seen = self.seen.lock();
+        seen.retain(|_, t| now_unix.saturating_sub(*t) <= REPLAY_CACHE_TTL_SECS);
+        if seen.contains_key(&eph_c) {
+            return Err(CryptoError::Replay.into());
+        }
+        seen.insert(eph_c, now_unix);
+        Ok(())
+    }
+
     fn accept_init_versions(
         &self,
         psks: &[Psk],
@@ -636,14 +691,7 @@ impl ReplayCache {
         }
 
         // Check and record ephC in the replay cache only after full authentication and validation.
-        {
-            let mut seen = self.seen.lock();
-            seen.retain(|_, t| now_unix.saturating_sub(*t) <= REPLAY_CACHE_TTL_SECS);
-            if seen.contains_key(&eph_c) {
-                return Err(CryptoError::Replay.into());
-            }
-            seen.insert(eph_c, now_unix);
-        }
+        self.check_and_record_eph_c(eph_c, now_unix)?;
 
         let version = versions[1].min(max_version);
         if version < versions[0] || version < min_version {
@@ -917,6 +965,11 @@ impl Session {
     /// Reports whether the session has been upgraded to phase-1 keys.
     pub fn is_upgraded(&self) -> bool {
         self.state.lock().upgraded
+    }
+
+    /// Clears phase-0 keys so packets under initial handshake keys can no longer be sealed or opened.
+    pub(crate) fn clear_phase0(&self) {
+        self.state.lock().phases[0] = None;
     }
 }
 

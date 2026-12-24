@@ -23,6 +23,41 @@ struct GfTables {
     exp: [u8; 512],
     log: [u8; 256],
     mul: Box<[[u8; 256]; 256]>,
+    lo_nib: Box<[[u8; 16]; 256]>,
+    hi_nib: Box<[[u8; 16]; 256]>,
+}
+
+#[derive(Clone, Copy)]
+enum SimdLevel {
+    Scalar,
+    #[cfg(target_arch = "x86_64")]
+    Ssse3,
+    #[cfg(target_arch = "x86_64")]
+    Avx2,
+    #[cfg(target_arch = "aarch64")]
+    Neon,
+}
+
+fn simd_level() -> SimdLevel {
+    static LEVEL: OnceLock<SimdLevel> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                return SimdLevel::Avx2;
+            }
+            if std::arch::is_x86_feature_detected!("ssse3") {
+                return SimdLevel::Ssse3;
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                return SimdLevel::Neon;
+            }
+        }
+        SimdLevel::Scalar
+    })
 }
 
 fn gf_tables() -> &'static GfTables {
@@ -43,13 +78,25 @@ fn gf_tables() -> &'static GfTables {
             exp[i] = exp[i - 255];
         }
         let mut mul = Box::new([[0u8; 256]; 256]);
+        let mut lo_nib = Box::new([[0u8; 16]; 256]);
+        let mut hi_nib = Box::new([[0u8; 16]; 256]);
         for c in 1..256 {
             let lc = log[c] as usize;
             for y in 1..256 {
                 mul[c][y] = exp[lc + log[y] as usize];
             }
+            for n in 0..16 {
+                lo_nib[c][n] = mul[c][n];
+                hi_nib[c][n] = mul[c][n << 4];
+            }
         }
-        GfTables { exp, log, mul }
+        GfTables {
+            exp,
+            log,
+            mul,
+            lo_nib,
+            hi_nib,
+        }
     })
 }
 
@@ -73,19 +120,399 @@ pub fn gf_inv(a: u8) -> u8 {
 
 /// Computes `dst[i] ^= src[i] * c` over GF(2^8) for `i` in `0..dst.len()`.
 pub fn add_mul(dst: &mut [u8], src: &[u8], c: u8) {
-    if c == 0 {
+    if c == 0 || dst.is_empty() {
+        return;
+    }
+    let src = &src[..dst.len()];
+    match simd_level() {
+        #[cfg(target_arch = "x86_64")]
+        SimdLevel::Avx2 => unsafe { add_mul_avx2(dst, src, c) },
+        #[cfg(target_arch = "x86_64")]
+        SimdLevel::Ssse3 => unsafe { add_mul_ssse3(dst, src, c) },
+        #[cfg(target_arch = "aarch64")]
+        SimdLevel::Neon => unsafe { add_mul_neon(dst, src, c) },
+        SimdLevel::Scalar => add_mul_scalar(dst, src, c),
+    }
+}
+
+fn add_mul_scalar(dst: &mut [u8], src: &[u8], c: u8) {
+    if c == 0 || dst.is_empty() {
         return;
     }
     let src = &src[..dst.len()];
     if c == 1 {
-        for (d, &s) in dst.iter_mut().zip(src.iter()) {
-            *d ^= s;
+        let len = dst.len();
+        let mut i = 0;
+        while i + 8 <= len {
+            let d = u64::from_ne_bytes(dst[i..i + 8].try_into().unwrap());
+            let s = u64::from_ne_bytes(src[i..i + 8].try_into().unwrap());
+            dst[i..i + 8].copy_from_slice(&(d ^ s).to_ne_bytes());
+            i += 8;
+        }
+        while i < len {
+            dst[i] ^= src[i];
+            i += 1;
         }
         return;
     }
     let row = &gf_tables().mul[c as usize];
-    for (d, &s) in dst.iter_mut().zip(src.iter()) {
-        *d ^= row[s as usize];
+    let len = dst.len();
+    let mut i = 0;
+    while i + 4 <= len {
+        dst[i] ^= row[src[i] as usize];
+        dst[i + 1] ^= row[src[i + 1] as usize];
+        dst[i + 2] ^= row[src[i + 2] as usize];
+        dst[i + 3] ^= row[src[i + 3] as usize];
+        i += 4;
+    }
+    while i < len {
+        dst[i] ^= row[src[i] as usize];
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn add_mul_ssse3(dst: &mut [u8], src: &[u8], c: u8) {
+    use std::arch::x86_64::*;
+
+    let len = dst.len().min(src.len());
+    if c == 0 || len == 0 {
+        return;
+    }
+    if c == 1 {
+        let mut i = 0;
+        while i + 16 <= len {
+            unsafe {
+                let d = _mm_loadu_si128(dst.as_ptr().add(i).cast());
+                let s = _mm_loadu_si128(src.as_ptr().add(i).cast());
+                _mm_storeu_si128(dst.as_mut_ptr().add(i).cast(), _mm_xor_si128(d, s));
+            }
+            i += 16;
+        }
+        if i < len {
+            add_mul_scalar(&mut dst[i..len], &src[i..len], 1);
+        }
+        return;
+    }
+    let t = gf_tables();
+    let lo_tbl = &t.lo_nib[usize::from(c)];
+    let hi_tbl = &t.hi_nib[usize::from(c)];
+    let (lo_v, hi_v, mask_0f) = unsafe {
+        (
+            _mm_loadu_si128(lo_tbl.as_ptr().cast()),
+            _mm_loadu_si128(hi_tbl.as_ptr().cast()),
+            _mm_set1_epi8(0x0F),
+        )
+    };
+    let mut i = 0;
+    while i + 16 <= len {
+        unsafe {
+            let v = _mm_loadu_si128(src.as_ptr().add(i).cast());
+            let d = _mm_loadu_si128(dst.as_ptr().add(i).cast());
+            let lo = _mm_and_si128(v, mask_0f);
+            let hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask_0f);
+            let prod = _mm_xor_si128(_mm_shuffle_epi8(lo_v, lo), _mm_shuffle_epi8(hi_v, hi));
+            _mm_storeu_si128(dst.as_mut_ptr().add(i).cast(), _mm_xor_si128(d, prod));
+        }
+        i += 16;
+    }
+    if i < len {
+        add_mul_scalar(&mut dst[i..len], &src[i..len], c);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn add_mul_avx2(dst: &mut [u8], src: &[u8], c: u8) {
+    use std::arch::x86_64::*;
+
+    let len = dst.len().min(src.len());
+    if c == 0 || len == 0 {
+        return;
+    }
+    if c == 1 {
+        let mut i = 0;
+        while i + 32 <= len {
+            unsafe {
+                let d = _mm256_loadu_si256(dst.as_ptr().add(i).cast());
+                let s = _mm256_loadu_si256(src.as_ptr().add(i).cast());
+                _mm256_storeu_si256(dst.as_mut_ptr().add(i).cast(), _mm256_xor_si256(d, s));
+            }
+            i += 32;
+        }
+        if i < len {
+            unsafe { add_mul_ssse3(&mut dst[i..len], &src[i..len], 1) };
+        }
+        return;
+    }
+    let t = gf_tables();
+    let lo_tbl = &t.lo_nib[usize::from(c)];
+    let hi_tbl = &t.hi_nib[usize::from(c)];
+    let (lo_v, hi_v, mask_0f) = unsafe {
+        let lo128 = _mm_loadu_si128(lo_tbl.as_ptr().cast());
+        let hi128 = _mm_loadu_si128(hi_tbl.as_ptr().cast());
+        (
+            _mm256_broadcastsi128_si256(lo128),
+            _mm256_broadcastsi128_si256(hi128),
+            _mm256_set1_epi8(0x0F),
+        )
+    };
+    let mut i = 0;
+    while i + 32 <= len {
+        unsafe {
+            let v = _mm256_loadu_si256(src.as_ptr().add(i).cast());
+            let d = _mm256_loadu_si256(dst.as_ptr().add(i).cast());
+            let lo = _mm256_and_si256(v, mask_0f);
+            let hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask_0f);
+            let prod = _mm256_xor_si256(
+                _mm256_shuffle_epi8(lo_v, lo),
+                _mm256_shuffle_epi8(hi_v, hi),
+            );
+            _mm256_storeu_si256(dst.as_mut_ptr().add(i).cast(), _mm256_xor_si256(d, prod));
+        }
+        i += 32;
+    }
+    if i < len {
+        unsafe { add_mul_ssse3(&mut dst[i..len], &src[i..len], c) };
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn add_mul_neon(dst: &mut [u8], src: &[u8], c: u8) {
+    use std::arch::aarch64::*;
+
+    let len = dst.len().min(src.len());
+    if c == 0 || len == 0 {
+        return;
+    }
+    if c == 1 {
+        let mut i = 0;
+        while i + 16 <= len {
+            unsafe {
+                let d = vld1q_u8(dst.as_ptr().add(i));
+                let s = vld1q_u8(src.as_ptr().add(i));
+                vst1q_u8(dst.as_mut_ptr().add(i), veorq_u8(d, s));
+            }
+            i += 16;
+        }
+        if i < len {
+            add_mul_scalar(&mut dst[i..len], &src[i..len], 1);
+        }
+        return;
+    }
+    let t = gf_tables();
+    let lo_tbl = &t.lo_nib[usize::from(c)];
+    let hi_tbl = &t.hi_nib[usize::from(c)];
+    let (lo_v, hi_v, mask_0f) = unsafe {
+        (
+            vld1q_u8(lo_tbl.as_ptr()),
+            vld1q_u8(hi_tbl.as_ptr()),
+            vdupq_n_u8(0x0F),
+        )
+    };
+    let mut i = 0;
+    while i + 16 <= len {
+        unsafe {
+            let v = vld1q_u8(src.as_ptr().add(i));
+            let d = vld1q_u8(dst.as_ptr().add(i));
+            let lo = vandq_u8(v, mask_0f);
+            let hi = vshrq_n_u8(v, 4);
+            let prod = veorq_u8(vqtbl1q_u8(lo_v, lo), vqtbl1q_u8(hi_v, hi));
+            vst1q_u8(dst.as_mut_ptr().add(i), veorq_u8(d, prod));
+        }
+        i += 16;
+    }
+    if i < len {
+        add_mul_scalar(&mut dst[i..len], &src[i..len], c);
+    }
+}
+
+fn add_sum_n_scalar<const N: usize>(mut dsts: [&mut [u8]; N], src: &[u8], coeffs: [u8; N]) {
+    let mul = &gf_tables().mul;
+    let len = src.len();
+    for (d, &c) in dsts.iter_mut().zip(coeffs.iter()) {
+        if c == 0 {
+            continue;
+        }
+        if c == 1 {
+            for (dst_b, &src_b) in d[..len].iter_mut().zip(src.iter()) {
+                *dst_b ^= src_b;
+            }
+            continue;
+        }
+        let row = &mul[usize::from(c)];
+        for (dst_b, &src_b) in d[..len].iter_mut().zip(src.iter()) {
+            *dst_b ^= row[usize::from(src_b)];
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn add_sum_n_ssse3<const N: usize>(mut dsts: [&mut [u8]; N], src: &[u8], coeffs: [u8; N]) {
+    use std::arch::x86_64::*;
+
+    let len = src.len();
+    if len == 0 || coeffs.iter().all(|&c| c == 0) {
+        return;
+    }
+    let t = gf_tables();
+    let (zero, mask_0f) = (_mm_setzero_si128(), _mm_set1_epi8(0x0F));
+    let mut lo_v = [zero; N];
+    let mut hi_v = [zero; N];
+    for ((lv, hv), &c) in lo_v.iter_mut().zip(hi_v.iter_mut()).zip(coeffs.iter()) {
+        let idx = usize::from(c);
+        unsafe {
+            *lv = _mm_loadu_si128(t.lo_nib[idx].as_ptr().cast());
+            *hv = _mm_loadu_si128(t.hi_nib[idx].as_ptr().cast());
+        }
+    }
+    let mut i = 0;
+    while i + 16 <= len {
+        unsafe {
+            let v = _mm_loadu_si128(src.as_ptr().add(i).cast());
+            let lo = _mm_and_si128(v, mask_0f);
+            let hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask_0f);
+            for (d, (lv, hv)) in dsts.iter_mut().zip(lo_v.iter().zip(hi_v.iter())) {
+                let dp = d.as_mut_ptr().add(i);
+                let cur = _mm_loadu_si128(dp.cast());
+                let prod = _mm_xor_si128(_mm_shuffle_epi8(*lv, lo), _mm_shuffle_epi8(*hv, hi));
+                _mm_storeu_si128(dp.cast(), _mm_xor_si128(cur, prod));
+            }
+        }
+        i += 16;
+    }
+    if i < len {
+        let tail = &src[i..len];
+        for (d, &c) in dsts.iter_mut().zip(coeffs.iter()) {
+            add_mul_scalar(&mut d[i..len], tail, c);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn add_sum_n_avx2<const N: usize>(mut dsts: [&mut [u8]; N], src: &[u8], coeffs: [u8; N]) {
+    use std::arch::x86_64::*;
+
+    let len = src.len();
+    if len == 0 || coeffs.iter().all(|&c| c == 0) {
+        return;
+    }
+    let t = gf_tables();
+    let (zero, mask_0f) = (_mm256_setzero_si256(), _mm256_set1_epi8(0x0F));
+    let mut lo_v = [zero; N];
+    let mut hi_v = [zero; N];
+    for ((lv, hv), &c) in lo_v.iter_mut().zip(hi_v.iter_mut()).zip(coeffs.iter()) {
+        let idx = usize::from(c);
+        unsafe {
+            let lo128 = _mm_loadu_si128(t.lo_nib[idx].as_ptr().cast());
+            let hi128 = _mm_loadu_si128(t.hi_nib[idx].as_ptr().cast());
+            *lv = _mm256_broadcastsi128_si256(lo128);
+            *hv = _mm256_broadcastsi128_si256(hi128);
+        }
+    }
+    let mut i = 0;
+    while i + 32 <= len {
+        unsafe {
+            let v = _mm256_loadu_si256(src.as_ptr().add(i).cast());
+            let lo = _mm256_and_si256(v, mask_0f);
+            let hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask_0f);
+            for (d, (lv, hv)) in dsts.iter_mut().zip(lo_v.iter().zip(hi_v.iter())) {
+                let dp = d.as_mut_ptr().add(i);
+                let cur = _mm256_loadu_si256(dp.cast());
+                let prod = _mm256_xor_si256(
+                    _mm256_shuffle_epi8(*lv, lo),
+                    _mm256_shuffle_epi8(*hv, hi),
+                );
+                _mm256_storeu_si256(dp.cast(), _mm256_xor_si256(cur, prod));
+            }
+        }
+        i += 32;
+    }
+    if i + 16 <= len {
+        unsafe {
+            let mask128 = _mm256_castsi256_si128(mask_0f);
+            let v = _mm_loadu_si128(src.as_ptr().add(i).cast());
+            let lo = _mm_and_si128(v, mask128);
+            let hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask128);
+            for (d, (lv, hv)) in dsts.iter_mut().zip(lo_v.iter().zip(hi_v.iter())) {
+                let dp = d.as_mut_ptr().add(i);
+                let cur = _mm_loadu_si128(dp.cast());
+                let prod = _mm_xor_si128(
+                    _mm_shuffle_epi8(_mm256_castsi256_si128(*lv), lo),
+                    _mm_shuffle_epi8(_mm256_castsi256_si128(*hv), hi),
+                );
+                _mm_storeu_si128(dp.cast(), _mm_xor_si128(cur, prod));
+            }
+        }
+        i += 16;
+    }
+    if i < len {
+        let tail = &src[i..len];
+        for (d, &c) in dsts.iter_mut().zip(coeffs.iter()) {
+            add_mul_scalar(&mut d[i..len], tail, c);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn add_sum_n_neon<const N: usize>(mut dsts: [&mut [u8]; N], src: &[u8], coeffs: [u8; N]) {
+    use std::arch::aarch64::*;
+
+    let len = src.len();
+    if len == 0 || coeffs.iter().all(|&c| c == 0) {
+        return;
+    }
+    let t = gf_tables();
+    let (zero, mask_0f) = unsafe { (vdupq_n_u8(0), vdupq_n_u8(0x0F)) };
+    let mut lo_v = [zero; N];
+    let mut hi_v = [zero; N];
+    for ((lv, hv), &c) in lo_v.iter_mut().zip(hi_v.iter_mut()).zip(coeffs.iter()) {
+        let idx = usize::from(c);
+        unsafe {
+            *lv = vld1q_u8(t.lo_nib[idx].as_ptr());
+            *hv = vld1q_u8(t.hi_nib[idx].as_ptr());
+        }
+    }
+    let mut i = 0;
+    while i + 16 <= len {
+        unsafe {
+            let v = vld1q_u8(src.as_ptr().add(i));
+            let lo = vandq_u8(v, mask_0f);
+            let hi = vshrq_n_u8(v, 4);
+            for (d, (lv, hv)) in dsts.iter_mut().zip(lo_v.iter().zip(hi_v.iter())) {
+                let dp = d.as_mut_ptr().add(i);
+                let cur = vld1q_u8(dp);
+                let prod = veorq_u8(vqtbl1q_u8(*lv, lo), vqtbl1q_u8(*hv, hi));
+                vst1q_u8(dp, veorq_u8(cur, prod));
+            }
+        }
+        i += 16;
+    }
+    if i < len {
+        let tail = &src[i..len];
+        for (d, &c) in dsts.iter_mut().zip(coeffs.iter()) {
+            add_mul_scalar(&mut d[i..len], tail, c);
+        }
+    }
+}
+
+fn add_sum_n<const N: usize>(dsts: [&mut [u8]; N], src: &[u8], coeffs: [u8; N]) {
+    if src.is_empty() || coeffs.iter().all(|&c| c == 0) {
+        return;
+    }
+    match simd_level() {
+        #[cfg(target_arch = "x86_64")]
+        SimdLevel::Avx2 => unsafe { add_sum_n_avx2(dsts, src, coeffs) },
+        #[cfg(target_arch = "x86_64")]
+        SimdLevel::Ssse3 => unsafe { add_sum_n_ssse3(dsts, src, coeffs) },
+        #[cfg(target_arch = "aarch64")]
+        SimdLevel::Neon => unsafe { add_sum_n_neon(dsts, src, coeffs) },
+        SimdLevel::Scalar => add_sum_n_scalar(dsts, src, coeffs),
     }
 }
 
@@ -110,7 +537,6 @@ pub fn add_sum(dsts: &mut [&mut [u8]], srcs: &[&[u8]], coeffs: &[&[u8]]) {
     if dsts.is_empty() || srcs.is_empty() {
         return;
     }
-    let mul = &gf_tables().mul;
     let mut base = 0usize;
     while base < dsts.len() {
         let count = (dsts.len() - base).min(4);
@@ -129,19 +555,16 @@ pub fn add_sum(dsts: &mut [&mut [u8]], srcs: &[&[u8]], coeffs: &[&[u8]]) {
                 let len = d0.len();
                 for (i, &src) in srcs.iter().enumerate() {
                     let s = &src[..len];
-                    let (r0, r1, r2, r3) = (
-                        &mul[c0[i] as usize],
-                        &mul[c1[i] as usize],
-                        &mul[c2[i] as usize],
-                        &mul[c3[i] as usize],
+                    add_sum_n(
+                        [
+                            &mut d0[..len],
+                            &mut d1[..len],
+                            &mut d2[..len],
+                            &mut d3[..len],
+                        ],
+                        s,
+                        [c0[i], c1[i], c2[i], c3[i]],
                     );
-                    for p in 0..len {
-                        let b = s[p] as usize;
-                        d0[p] ^= r0[b];
-                        d1[p] ^= r1[b];
-                        d2[p] ^= r2[b];
-                        d3[p] ^= r3[b];
-                    }
                 }
             }
             3 => {
@@ -152,17 +575,11 @@ pub fn add_sum(dsts: &mut [&mut [u8]], srcs: &[&[u8]], coeffs: &[&[u8]]) {
                 let len = d0.len();
                 for (i, &src) in srcs.iter().enumerate() {
                     let s = &src[..len];
-                    let (r0, r1, r2) = (
-                        &mul[c0[i] as usize],
-                        &mul[c1[i] as usize],
-                        &mul[c2[i] as usize],
+                    add_sum_n(
+                        [&mut d0[..len], &mut d1[..len], &mut d2[..len]],
+                        s,
+                        [c0[i], c1[i], c2[i]],
                     );
-                    for p in 0..len {
-                        let b = s[p] as usize;
-                        d0[p] ^= r0[b];
-                        d1[p] ^= r1[b];
-                        d2[p] ^= r2[b];
-                    }
                 }
             }
             2 => {
@@ -172,12 +589,7 @@ pub fn add_sum(dsts: &mut [&mut [u8]], srcs: &[&[u8]], coeffs: &[&[u8]]) {
                 let len = d0.len();
                 for (i, &src) in srcs.iter().enumerate() {
                     let s = &src[..len];
-                    let (r0, r1) = (&mul[c0[i] as usize], &mul[c1[i] as usize]);
-                    for p in 0..len {
-                        let b = s[p] as usize;
-                        d0[p] ^= r0[b];
-                        d1[p] ^= r1[b];
-                    }
+                    add_sum_n([&mut d0[..len], &mut d1[..len]], s, [c0[i], c1[i]]);
                 }
             }
             _ => {
@@ -190,6 +602,48 @@ pub fn add_sum(dsts: &mut [&mut [u8]], srcs: &[&[u8]], coeffs: &[&[u8]]) {
         }
         base += count;
     }
+}
+
+/// Encodes `sources` into `n_repairs` rateless repair symbols starting at index 0
+/// using splitmix64 coefficients (`fill_coeffs_mixed`, matching `internal/fec/block.go`).
+pub fn encode_symbols(sources: &[&[u8]], n_repairs: usize) -> Vec<Repair> {
+    let owned: Vec<Vec<u8>> = sources.iter().map(|s| s.to_vec()).collect();
+    Block::new(owned).repairs(0, n_repairs)
+}
+
+/// Encodes `sources` into `n_repairs` rateless repair symbols starting at index 0
+/// using xorshift coefficients (`fill_coeffs_xorshift`, matching `fec.Encoder` with
+/// `Mixed = false` used by `link/pq.go`).
+pub fn encode_symbols_xorshift(sources: &[&[u8]], n_repairs: usize) -> Vec<Repair> {
+    if sources.is_empty() || n_repairs == 0 {
+        return Vec::new();
+    }
+    let k = sources.len();
+    let e = symbol_size(sources);
+    let mut padded = vec![0u8; k * e];
+    for (i, &src) in sources.iter().enumerate() {
+        let off = i * e;
+        let len_bytes = (src.len() as u16).to_be_bytes();
+        padded[off..off + SYM_LEN_HDR].copy_from_slice(&len_bytes);
+        padded[off + SYM_LEN_HDR..off + SYM_LEN_HDR + src.len()].copy_from_slice(src);
+    }
+    let src_slices: Vec<&[u8]> = (0..k).map(|i| &padded[i * e..(i + 1) * e]).collect();
+    let mut coded_bufs: Vec<Vec<u8>> = (0..n_repairs).map(|_| vec![0u8; e]).collect();
+    let mut seeds = Vec::with_capacity(n_repairs);
+    let mut coeffs_bufs: Vec<Vec<u8>> = (0..n_repairs).map(|_| vec![0u8; k]).collect();
+    for (r, coeff_buf) in coeffs_bufs.iter_mut().enumerate() {
+        let seed = repair_seed(0, r);
+        fill_coeffs_xorshift(coeff_buf, seed);
+        seeds.push(seed);
+    }
+    let coeff_refs: Vec<&[u8]> = coeffs_bufs.iter().map(|c| c.as_slice()).collect();
+    let mut dst_refs: Vec<&mut [u8]> = coded_bufs.iter_mut().map(|b| b.as_mut_slice()).collect();
+    add_sum(&mut dst_refs, &src_slices, &coeff_refs);
+    seeds
+        .into_iter()
+        .zip(coded_bufs)
+        .map(|(seed, coded)| Repair { seed, coded })
+        .collect()
 }
 
 /// Derives the deterministic coefficient seed for repair index `r` of generation `gen_id`.
@@ -365,6 +819,24 @@ pub fn rebuild(
     repairs: &[Repair],
     e: usize,
 ) -> Option<Vec<(usize, Vec<u8>)>> {
+    rebuild_with_mode(have, repairs, e, true)
+}
+
+/// Same as [`rebuild`], using xorshift coefficients (`Mixed = false` in Go `internal/fec`).
+pub fn rebuild_xorshift(
+    have: &[Option<&[u8]>],
+    repairs: &[Repair],
+    e: usize,
+) -> Option<Vec<(usize, Vec<u8>)>> {
+    rebuild_with_mode(have, repairs, e, false)
+}
+
+fn rebuild_with_mode(
+    have: &[Option<&[u8]>],
+    repairs: &[Repair],
+    e: usize,
+    mixed: bool,
+) -> Option<Vec<(usize, Vec<u8>)>> {
     let k = have.len();
     if k == 0 || k > MAX_GEN_K || !(SYM_LEN_HDR..=MAX_SYM_E).contains(&e) {
         return None;
@@ -399,7 +871,11 @@ pub fn rebuild(
             continue;
         }
         let mut c = vec![0u8; k];
-        fill_coeffs_mixed(&mut c, rp.seed);
+        if mixed {
+            fill_coeffs_mixed(&mut c, rp.seed);
+        } else {
+            fill_coeffs_xorshift(&mut c, rp.seed);
+        }
 
         let mut red = vec![0u8; m];
         for (t, &idx) in missing.iter().enumerate() {
@@ -624,6 +1100,113 @@ mod tests {
         assert_eq!(batch.len(), 7);
         for (i, rep) in batch.iter().enumerate() {
             assert_eq!(rep, &blk.repair(5 + i));
+        }
+    }
+
+    #[test]
+    fn simd_add_mul_and_add_sum_match_scalar() {
+        let max_len = 4096 + 37;
+        let src_full = make_payload(101, max_len + 16);
+        let init_full = make_payload(202, max_len + 16);
+
+        // Unaligned, short, odd, boundary, and large (>4096B) lengths.
+        let lengths = [
+            0usize, 1, 2, 3, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 91, 255, 1024, 1499, 4096,
+            4097, 4133,
+        ];
+        let offsets = [0usize, 1, 3, 7];
+
+        for &len in &lengths {
+            for &off in &offsets {
+                let src = &src_full[off..off + len];
+                for coeff in [0u8, 1, 2, 0x1d, 0x53, 0x80, 0xfe, 0xff] {
+                    let mut dst_simd = init_full[off..off + len].to_vec();
+                    let mut dst_scalar = dst_simd.clone();
+                    add_mul(&mut dst_simd, src, coeff);
+                    add_mul_scalar(&mut dst_scalar, src, coeff);
+                    assert_eq!(
+                        dst_simd, dst_scalar,
+                        "add_mul mismatch at len={len}, off={off}, coeff={coeff}"
+                    );
+                }
+            }
+        }
+
+        // Check every coeff 0..=255 on odd/unaligned 127B and large 4109B slices.
+        for &len in &[127usize, 4109] {
+            let src = &src_full[1..1 + len];
+            for coeff in 0u8..=255 {
+                let mut dst_simd = init_full[3..3 + len].to_vec();
+                let mut dst_scalar = dst_simd.clone();
+                add_mul(&mut dst_simd, src, coeff);
+                add_mul_scalar(&mut dst_scalar, src, coeff);
+                assert_eq!(dst_simd, dst_scalar, "add_mul coeff={coeff} len={len}");
+            }
+        }
+
+        // Verify explicit SSSE3 path when available on x86_64.
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("ssse3") {
+            let len = 4109usize;
+            let src = &src_full[1..1 + len];
+            for coeff in 0u8..=255 {
+                let mut dst_ssse3 = init_full[3..3 + len].to_vec();
+                let mut dst_scalar = dst_ssse3.clone();
+                unsafe { add_mul_ssse3(&mut dst_ssse3, src, coeff) };
+                add_mul_scalar(&mut dst_scalar, src, coeff);
+                assert_eq!(dst_ssse3, dst_scalar, "ssse3 add_mul coeff={coeff}");
+            }
+        }
+
+        // Verify multi-dest add_sum across 1, 2, 3, 4, 6 destinations (exercises 4+2 split too).
+        let srcs_owned: Vec<Vec<u8>> = (0..5).map(|i| make_payload(300 + i, max_len + 8)).collect();
+        for &n_dst in &[1usize, 2, 3, 4, 6] {
+            for &len in &[0usize, 1, 15, 16, 17, 31, 32, 33, 91, 4096, 4111] {
+                let coeffs_owned: Vec<Vec<u8>> = (0..n_dst)
+                    .map(|j| {
+                        (0..srcs_owned.len())
+                            .map(|i| {
+                                if (i + j) % 7 == 0 {
+                                    0
+                                } else if (i + j) % 5 == 0 {
+                                    1
+                                } else {
+                                    ((j * 37 + i * 91 + 13) & 0xFF) as u8
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let src_refs: Vec<&[u8]> = srcs_owned.iter().map(|s| &s[1..1 + len]).collect();
+                let coeff_refs: Vec<&[u8]> = coeffs_owned.iter().map(|c| c.as_slice()).collect();
+
+                let mut simd_bufs: Vec<Vec<u8>> = (0..n_dst)
+                    .map(|j| make_payload(400 + j, len))
+                    .collect();
+                let mut scalar_bufs = simd_bufs.clone();
+
+                let mut simd_dst_refs: Vec<&mut [u8]> =
+                    simd_bufs.iter_mut().map(|b| b.as_mut_slice()).collect();
+                add_sum(&mut simd_dst_refs, &src_refs, &coeff_refs);
+
+                let mul = &gf_tables().mul;
+                for (j, buf) in scalar_bufs.iter_mut().enumerate() {
+                    for (i, &src) in src_refs.iter().enumerate() {
+                        let c = coeff_refs[j][i];
+                        if c == 0 {
+                            continue;
+                        }
+                        let row = &mul[usize::from(c)];
+                        for (db, &sb) in buf.iter_mut().zip(src.iter()) {
+                            *db ^= row[usize::from(sb)];
+                        }
+                    }
+                }
+                assert_eq!(
+                    simd_bufs, scalar_bufs,
+                    "add_sum mismatch at n_dst={n_dst}, len={len}"
+                );
+            }
         }
     }
 }

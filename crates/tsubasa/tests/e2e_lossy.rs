@@ -442,14 +442,11 @@ async fn run_udp_loopback(obfs: bool) {
 
     let inbound = Inbound {
         password: Some("test-secret-password".into()),
-        users: Vec::new(),
         obfs,
         tail_repair: true,
         enable_udp: true,
-        max_rate: None,
-        conn_window: None,
-        stream_window: None,
         idle_timeout: Some(30),
+        ..Default::default()
     };
     let handler: Arc<dyn Handler> = Arc::new(LoopbackHandler {
         udp_echo_addr: udp_addr,
@@ -465,10 +462,8 @@ async fn run_udp_loopback(obfs: bool) {
         obfs,
         tail_repair: true,
         enable_udp: true,
-        max_rate: None,
-        conn_window: None,
-        stream_window: None,
         idle_timeout: Some(30),
+        ..Default::default()
     };
     let outbound = Arc::new(Outbound::new(proxy).expect("outbound new"));
 
