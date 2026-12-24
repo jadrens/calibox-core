@@ -15,8 +15,7 @@ inbounds:
     listen: '127.0.0.1:17892'           # IP:port or a list. Required
     # interface-name: eth0              # Bind to one interface. Default: not bound
     tls:                                # Required
-      cert: ./certs/fullchain.pem       # PEM certificate chain. Required
-      key: ./certs/key.pem              # PEM private key. Required
+      <!-- quote: yaml-tls-server -->
     <!-- quote: yaml-users -->
 ```
 
@@ -50,17 +49,26 @@ The users for Basic authentication. Optional. If set, the list must not be empty
 
 ```yaml
 tls:
-  cert: ./certs/fullchain.pem
-  key: ./certs/key.pem
+  certs:
+    - cert-file: ./certs/fullchain.pem
+      key-file: ./certs/key.pem
 ```
 
-**`cert`**: `string`
+**`certs`**: `list of objects`
 
-The path of the PEM certificate chain. Required. Relative paths are resolved from the directory of the YAML file.
+The certificates of the server. Required. Must not be empty. Each item accepts:
 
-**`key`**: `string`
+- `cert-file`: the certificate file. `cert` takes inline PEM lines instead.
+- `key-file`: the private key file. `key` takes inline PEM lines instead.
+- `server-names`: the domains this certificate is used for. Optional. If not specified, the SAN or CN of the certificate is used.
 
-The path of the PEM private key. Required. Relative paths are resolved from the directory of the YAML file.
+**`client-ca-file` / `client-ca`**: `string` / `list of strings`
+
+The CA used to verify client certificates. Optional. Only one of the two fields can be set. Setting it enables mTLS.
+
+**`alpn`**: `list of strings`
+
+The TLS ALPN list. Optional. Only `[http/1.1]` is possible. If not specified, ALPN is not negotiated.
 
 ## `users`
 

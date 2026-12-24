@@ -3181,7 +3181,7 @@ mod tests {
         let resp_str = String::from_utf8_lossy(&resp);
         assert!(
             resp_str.starts_with("HTTP/1.1 502 Bad Gateway"),
-            "skip-cert-verify=false must reject self-signed upstream with 502, got: {resp_str}"
+            "disable-cert-verify=false must reject self-signed upstream with 502, got: {resp_str}"
         );
         assert!(proxy_task.await.unwrap().is_err());
         let _ = up_task.await;

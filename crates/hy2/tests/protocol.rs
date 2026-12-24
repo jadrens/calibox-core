@@ -119,8 +119,10 @@ impl Fixture {
 
     fn proxy(&self, extra: Value) -> Result<Proxy> {
         let mut config = json!({
-            "server": "127.0.0.1", "port": self.port, "password": self.password,
-            "sni": "localhost", "ca": self.cert(),
+            "server": "127.0.0.1",
+            "port": self.port,
+            "password": self.password,
+            "tls": {"server-name": "localhost", "ca-file": self.cert()},
         });
         merge(&mut config, extra);
         Ok(serde_json::from_value(config)?)
@@ -143,12 +145,13 @@ impl Fixture {
 }
 
 fn merge(config: &mut Value, extra: Value) {
-    for (key, value) in extra.as_object().cloned().unwrap_or_default() {
-        if value.is_null() {
-            config.as_object_mut().unwrap().remove(&key);
-        } else {
-            config[key] = value;
+    match (config, extra) {
+        (Value::Object(config), Value::Object(extra)) => {
+            for (key, value) in extra {
+                merge(config.entry(key).or_insert(Value::Null), value);
+            }
         }
+        (config, extra) => *config = extra,
     }
 }
 
@@ -223,11 +226,14 @@ async fn resumable(
     client: Value,
 ) -> Result<(Fixture, Outbound, Arc<Seen>, JoinHandle<Result<()>>)> {
     let fixture = Fixture::new()?;
-    let quic = json!({"max-idle-timeout": 4, "disable-path-mtu-discovery": true});
-    let (seen, server) =
-        fixture.serve(fixture.inbound(json!({"enable-zero-rtt": true, "quic": quic.clone()}))?);
+    let quic = json!({
+        "enable-zero-rtt": true,
+        "max-idle-timeout": 4,
+        "disable-path-mtu-discovery": true,
+    });
+    let (seen, server) = fixture.serve(fixture.inbound(json!({"quic": quic.clone()}))?);
     let link = delayed_link(fixture.port, ONE_WAY).await?;
-    let mut config = json!({"port": link, "enable-zero-rtt": true, "quic": quic});
+    let mut config = json!({"port": link, "quic": quic});
     merge(&mut config, client);
     let outbound = Outbound::new(fixture.proxy(config)?)?;
     Ok((fixture, outbound, seen, server))
@@ -282,7 +288,7 @@ async fn zero_rtt_rejected_replays_early_data_exactly_once() -> Result<()> {
     while UdpSocket::bind(("127.0.0.1", fixture.port)).is_err() {
         sleep(Duration::from_millis(50)).await;
     }
-    let (seen, _server) = fixture.serve(fixture.inbound(json!({"enable-zero-rtt": true}))?);
+    let (seen, _server) = fixture.serve(fixture.inbound(json!({"quic": {"enable-zero-rtt": true}}))?);
     sleep(Duration::from_millis(4600)).await;
 
     let start = Instant::now();
@@ -416,13 +422,13 @@ fn rejects_invalid_windows_and_options() -> Result<()> {
         assert!(fixture.inbound(json!({"quic": quic}))?.check().is_err());
     }
     for extra in [
-        json!({"disable-cert-verify": true}),
-        json!({"pin-sha256": "abcd"}),
-        json!({"pin-sha256": "zz".repeat(32)}),
+        json!({"tls": {"disable-cert-verify": true}}),
+        json!({"tls": {"pin-sha256": "abcd"}}),
+        json!({"tls": {"pin-sha256": "zz".repeat(32)}}),
         json!({"security": {"type": "obfs", "config": {"type": "salamander", "password": "abc"}}}),
-        json!({"hop-interval": 30}),
-        json!({"ports": "20000-20010", "hop-interval": 4}),
-        json!({"ports": "20010-20000"}),
+        json!({"quic": {"hop-interval": 30}}),
+        json!({"quic": {"hop-ports": "20000-20010", "hop-interval": 4}}),
+        json!({"quic": {"hop-ports": "20010-20000"}}),
     ] {
         assert!(
             Outbound::new(fixture.proxy(extra.clone())?).is_err(),
@@ -432,8 +438,9 @@ fn rejects_invalid_windows_and_options() -> Result<()> {
     for extra in [
         json!({"users": []}),
         json!({"security": {"type": "obfs", "config": {"type": "salamander", "password": "abc"}}}),
-        json!({"hop-ports": "20000-20256"}),
-        json!({"hop-ports": "0"}),
+        json!({"quic": {"hop-ports": "20000-20256"}}),
+        json!({"quic": {"hop-ports": "0"}}),
+        json!({"quic": {"hop-interval": 30}}),
         json!({"security": {"type": "masque", "config": {"type": "proxy", "url": "ftp://127.0.0.1"}}}),
         json!({"security": {"type": "masque", "config": {"type": "proxy", "url": "http://127.0.0.1:1/?a=b"}}}),
         json!({"security": {"type": "masque", "config": {"type": "proxy", "url": "http://127.0.0.1:1", "disable-cert-verify": true}}}),
@@ -453,11 +460,12 @@ fn rejects_invalid_windows_and_options() -> Result<()> {
         json!({"security": {"type": "obfs", "config": {"type": "salamander", "password": "abcd", "salt": 1}}}),
         json!({"security": {"type": "masque", "config": {"type": "proxy"}}}),
         json!({"security": {"type": "masque", "config": {"type": "proxy", "url": "http://127.0.0.1:1", "content": ""}}}),
-        json!({"disable-cert-verify": true}),
+        json!({"tls": {"disable-cert-verify": true}}),
     ] {
         assert!(fixture.inbound(extra.clone()).is_err(), "{extra}");
     }
     for bad_proxy in [
+        json!({"sni": "localhost"}),
         json!({"obfs": {"type": "salamander", "password": "abcd"}}),
         json!({"masquerade": {"type": "404"}}),
         json!({"security": {"type": "masque"}}),
@@ -470,9 +478,9 @@ fn rejects_invalid_windows_and_options() -> Result<()> {
     assert!(fixture.inbound(json!({"security": {"type": "none"}}))?.check().is_ok());
     assert!(fixture.inbound(json!({"security": {"type": "masque"}}))?.check().is_ok());
     assert!(Outbound::new(fixture.proxy(json!({"security": {"type": "none"}}))?).is_ok());
-    assert!(fixture.proxy(json!({"skip-cert-verify": true})).is_err());
+    assert!(fixture.proxy(json!({"tls": {"skip-cert-verify": true}})).is_err());
     assert!(fixture.proxy(json!({"insecure": true})).is_err());
-    assert!(fixture.proxy(json!({"disable-cert-verify": "true"})).is_err());
+    assert!(fixture.proxy(json!({"tls": {"disable-cert-verify": "true"}})).is_err());
     Ok(())
 }
 
@@ -491,31 +499,33 @@ async fn certificate_is_verified_unless_told_otherwise() -> Result<()> {
         .map(|p| String::from_utf8_lossy(p).to_uppercase());
     let colons = colons.collect::<Vec<_>>().join(":");
     let wrong = "00".repeat(32);
+    let inline = fs::read_to_string(fixture.cert())?;
     let skip = json!(true);
     let cases = [
         // Verification is the default, and an explicit false is the same.
-        (json!({"ca": null}), false),
-        (json!({"ca": null, "disable-cert-verify": false}), false),
+        (json!({"tls": {"ca-file": null}}), false),
+        (json!({"tls": {"ca-file": null, "ca": [inline]}}), true),
+        (json!({"tls": {"ca-file": null, "disable-cert-verify": false}}), false),
         (
-            json!({"sni": "wrong.invalid", "disable-cert-verify": false}),
+            json!({"tls": {"server-name": "wrong.invalid", "disable-cert-verify": false}}),
             false,
         ),
-        (json!({"ca": null, "disable-cert-verify": skip}), true),
+        (json!({"tls": {"ca-file": null, "disable-cert-verify": skip}}), true),
         (
-            json!({"ca": null, "sni": "wrong.invalid", "disable-cert-verify": skip}),
+            json!({"tls": {"ca-file": null, "server-name": "wrong.invalid", "disable-cert-verify": skip}}),
             true,
         ),
         // A pin narrows either mode.
-        (json!({"pin-sha256": pin}), true),
-        (json!({"pin-sha256": colons}), true),
-        (json!({"pin-sha256": wrong}), false),
-        (json!({"ca": null, "pin-sha256": pin}), false),
+        (json!({"tls": {"pin-sha256": pin}}), true),
+        (json!({"tls": {"pin-sha256": colons}}), true),
+        (json!({"tls": {"pin-sha256": wrong}}), false),
+        (json!({"tls": {"ca-file": null, "pin-sha256": pin}}), false),
         (
-            json!({"ca": null, "disable-cert-verify": skip, "pin-sha256": pin}),
+            json!({"tls": {"ca-file": null, "disable-cert-verify": skip, "pin-sha256": pin}}),
             true,
         ),
         (
-            json!({"ca": null, "disable-cert-verify": skip, "pin-sha256": wrong}),
+            json!({"tls": {"ca-file": null, "disable-cert-verify": skip, "pin-sha256": wrong}}),
             false,
         ),
     ];
@@ -602,7 +612,7 @@ async fn client_hops_between_the_configured_ports_only() -> Result<()> {
         .map(|s| s.local_addr().unwrap().port())
         .collect();
     let outbound =
-        Outbound::new(fixture.proxy(json!({"ports": port_list(&ports), "hop-interval": 5}))?)?;
+        Outbound::new(fixture.proxy(json!({"quic": {"hop-ports": port_list(&ports), "hop-interval": 5}}))?)?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     for socket in sockets.into_iter().chain([canonical]) {
         let tx = tx.clone();
@@ -652,10 +662,10 @@ async fn hopping_loopback_with_salamander() -> Result<()> {
     let ports: Vec<u16> = (0..5).map(|_| free_port()).collect();
     let obfs = json!({"type": "obfs", "config": {"type": "salamander", "password": "hop and hide"}});
     let (seen, _server) = fixture
-        .serve(fixture.inbound(json!({"hop-ports": port_list(&ports), "security": obfs.clone()}))?);
+        .serve(fixture.inbound(json!({"security": obfs.clone(), "quic": {"hop-ports": port_list(&ports)}}))?);
     // The listen port is not in the set: only the hop ports carry traffic.
     let outbound = Outbound::new(
-        fixture.proxy(json!({"ports": port_list(&ports), "hop-interval": 5, "security": obfs}))?,
+        fixture.proxy(json!({"security": obfs, "quic": {"hop-ports": port_list(&ports), "hop-interval": 5}}))?,
     )?;
     let mut stream = outbound.connect(flow("echo.invalid")).await?;
     let mut udp = outbound.associate(flow("192.0.2.1")).await?.unwrap();
@@ -1319,7 +1329,7 @@ async fn client_resolves_server_domain_via_transport_resolver() -> Result<()> {
 
     let outbound = Outbound::new(fixture.proxy(json!({
         "server": "hy2-server.invalid",
-        "sni": "localhost",
+        "tls": {"server-name": "localhost"},
     }))?)?
     .with_resolver(Some(resolver));
     echo(&outbound, b"resolved-via-hook").await?;
@@ -1339,7 +1349,7 @@ async fn read_varint(recv: &mut quinn::RecvStream) -> Result<u64> {
 #[tokio::test]
 async fn zero_rtt_out_of_order_early_tcp_stream_before_auth_succeeds() -> Result<()> {
     let fixture = Fixture::new()?;
-    let (seen, _server) = fixture.serve(fixture.inbound(json!({"enable-zero-rtt": true}))?);
+    let (seen, _server) = fixture.serve(fixture.inbound(json!({"quic": {"enable-zero-rtt": true}}))?);
 
     // 1. Authenticated connection where a `0x401` TCP stream arrives BEFORE `POST /auth`.
     let (endpoint, conn) = Browser::connect_raw(&fixture).await?;
@@ -1495,21 +1505,19 @@ async fn selects_certificate_by_sni_exact_wildcard_and_default() -> Result<()> {
     };
 
     // Exact match: alpha -> Cert A (passes with CA A, fails with CA B)
-    dial(json!({"sni": "alpha.example.test", "ca": &ca_a})).await?;
-    assert!(dial(json!({"sni": "alpha.example.test", "ca": &ca_b})).await.is_err());
+    dial(json!({"tls": {"server-name": "alpha.example.test", "ca-file": &ca_a}})).await?;
+    assert!(dial(json!({"tls": {"server-name": "alpha.example.test", "ca-file": &ca_b}})).await.is_err());
 
     // Case-insensitive exact match (inline PEM): BETA -> Cert B
-    dial(json!({"sni": "BETA.EXAMPLE.TEST", "ca": &ca_b})).await?;
-    assert!(dial(json!({"sni": "BETA.EXAMPLE.TEST", "ca": &ca_a})).await.is_err());
+    dial(json!({"tls": {"server-name": "BETA.EXAMPLE.TEST", "ca-file": &ca_b}})).await?;
+    assert!(dial(json!({"tls": {"server-name": "BETA.EXAMPLE.TEST", "ca-file": &ca_a}})).await.is_err());
 
     // Single-label wildcard match: sub.wild.example.test -> Cert C
-    dial(json!({"sni": "sub.wild.example.test", "ca": &ca_c})).await?;
+    dial(json!({"tls": {"server-name": "sub.wild.example.test", "ca-file": &ca_c}})).await?;
 
     // Explicit `server-names` override: override.example.test -> Cert D
     dial(json!({
-        "sni": "override.example.test",
-        "disable-cert-verify": true,
-        "pin-sha256": pin_d,
+        "tls": {"server-name": "override.example.test", "disable-cert-verify": true, "pin-sha256": pin_d},
     }))
     .await?;
 
@@ -1517,16 +1525,12 @@ async fn selects_certificate_by_sni_exact_wildcard_and_default() -> Result<()> {
     // Unknown SNI also falls back to default Cert A.
     for fallback_sni in ["deep.sub.wild.example.test", "unknown.example.test"] {
         dial(json!({
-            "sni": fallback_sni,
-            "disable-cert-verify": true,
-            "pin-sha256": &pin_a,
+            "tls": {"server-name": fallback_sni, "disable-cert-verify": true, "pin-sha256": &pin_a},
         }))
         .await?;
         assert!(
             dial(json!({
-                "sni": fallback_sni,
-                "disable-cert-verify": true,
-                "pin-sha256": &pin_c,
+                "tls": {"server-name": fallback_sni, "disable-cert-verify": true, "pin-sha256": &pin_c},
             }))
             .await
             .is_err(),
@@ -1664,7 +1668,7 @@ async fn custom_alpn_negotiation_and_validation() -> Result<()> {
         inbound.tls.alpn = serde_json::from_value(bad_alpn.clone())?;
         assert!(inbound.check().is_err(), "{bad_alpn}");
         assert!(
-            Outbound::new(fixture.proxy(json!({"alpn": bad_alpn}))?).is_err(),
+            Outbound::new(fixture.proxy(json!({"tls": {"alpn": bad_alpn}}))?).is_err(),
             "client alpn"
         );
     }
@@ -1679,7 +1683,7 @@ async fn custom_alpn_negotiation_and_validation() -> Result<()> {
     assert!(default_client.connect(flow("echo.invalid")).await.is_err());
 
     for alpn in [json!(["hy2-custom"]), json!(["other", "hy2-custom"])] {
-        let outbound = Outbound::new(fixture.proxy(json!({"alpn": alpn}))?)?;
+        let outbound = Outbound::new(fixture.proxy(json!({"tls": {"alpn": alpn}}))?)?;
         echo(&outbound, b"alpn-ok").await?;
     }
     Ok(())
@@ -1725,19 +1729,15 @@ async fn mtls_client_authentication() -> Result<()> {
     assert!(empty_ca.check().is_err());
 
     for bad_client in [
-        json!({"client-cert-file": &cert_a_path}),
-        json!({"client-key-file": &key_a_path}),
-        json!({"client-cert": &cert_a_lines}),
-        json!({"client-key": &key_a_lines}),
+        json!({"tls": {"client-cert-file": &cert_a_path}}),
+        json!({"tls": {"client-key-file": &key_a_path}}),
+        json!({"tls": {"client-cert": &cert_a_lines}}),
+        json!({"tls": {"client-key": &key_a_lines}}),
         json!({
-            "client-cert-file": &cert_a_path,
-            "client-cert": &cert_a_lines,
-            "client-key-file": &key_a_path,
+            "tls": {"client-cert-file": &cert_a_path, "client-cert": &cert_a_lines, "client-key-file": &key_a_path},
         }),
         json!({
-            "client-cert-file": &cert_a_path,
-            "client-key-file": &key_a_path,
-            "client-key": &key_a_lines,
+            "tls": {"client-cert-file": &cert_a_path, "client-key-file": &key_a_path, "client-key": &key_a_lines},
         }),
     ] {
         assert!(
@@ -1762,8 +1762,7 @@ async fn mtls_client_authentication() -> Result<()> {
     // With wrong client cert -> rejected.
     assert!(
         Outbound::new(fixture.proxy(json!({
-            "client-cert-file": &cert_b_path,
-            "client-key-file": &key_b_path,
+            "tls": {"client-cert-file": &cert_b_path, "client-key-file": &key_b_path},
         }))?)?
         .connect(flow("echo.invalid"))
         .await
@@ -1771,8 +1770,7 @@ async fn mtls_client_authentication() -> Result<()> {
     );
     // With matching file-based client cert -> accepted.
     let file_client = Outbound::new(fixture.proxy(json!({
-        "client-cert-file": &cert_a_path,
-        "client-key-file": &key_a_path,
+        "tls": {"client-cert-file": &cert_a_path, "client-key-file": &key_a_path},
     }))?)?;
     echo(&file_client, b"mtls-file-ok").await?;
 
@@ -1783,8 +1781,7 @@ async fn mtls_client_authentication() -> Result<()> {
     inline_inbound.check()?;
     let _inline_server = inline_fixture.serve(inline_inbound);
     let inline_client = Outbound::new(inline_fixture.proxy(json!({
-        "client-cert": cert_a_lines,
-        "client-key": key_a_lines,
+        "tls": {"client-cert": cert_a_lines, "client-key": key_a_lines},
     }))?)?;
     echo(&inline_client, b"mtls-inline-ok").await?;
     Ok(())
@@ -1805,7 +1802,7 @@ fn ech_config_validation() -> Result<()> {
         empty_ech.as_str(),
     ] {
         assert!(
-            Outbound::new(fixture.proxy(json!({"ech-config": bad}))?).is_err(),
+            Outbound::new(fixture.proxy(json!({"tls": {"ech-config": bad}}))?).is_err(),
             "{bad:?}"
         );
     }
@@ -1836,6 +1833,6 @@ fn ech_config_validation() -> Result<()> {
 
     let encoded = base64::engine::general_purpose::STANDARD.encode(&ech_list);
     let with_whitespace = format!("  {}\n{}  ", &encoded[..12], &encoded[12..]);
-    assert!(Outbound::new(fixture.proxy(json!({"ech-config": with_whitespace}))?).is_ok());
+    assert!(Outbound::new(fixture.proxy(json!({"tls": {"ech-config": with_whitespace}}))?).is_ok());
     Ok(())
 }

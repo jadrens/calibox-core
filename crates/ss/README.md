@@ -37,7 +37,7 @@ SS2022 使用单一预共享密钥，两端系统时钟需同步。下面的占�
 
 - `tcp`（默认）：原生 TCP（`enable-udp: true` 时入站同时监听同端口原生 UDP）。
 - `tcp-plug-obfs`：进程内 `simple-obfs` 混淆传输，`transport.config` 支持对象或 SIP003 字符串（`mode`/`obfs`: `http` | `tls`，默认 `http`；`host`/`obfs-host`；`uri`/`obfs-uri`，默认 `/`）。
-- `ws-plug-v2ray`：进程内 `v2ray-plugin` WebSocket / WSS 传输，`transport.config` 支持 `mode`（固定 `websocket`）、`tls`（布尔值）、`host`、`path`（默认 `/`）、`headers`（对象）、`skip-cert-verify`（布尔值）；服务端开启 `tls` 时提供 `certificate` 与 `private-key`（PEM 路径或内联 PEM）。
+- `ws-plug-v2ray`：进程内 `v2ray-plugin` WebSocket / WSS 传输，`transport.config` 支持 `mode`（固定 `websocket`）、`tls`（布尔值）、`host`、`path`（默认 `/`）、`headers`（对象）、`disable-cert-verify`（布尔值）；服务端开启 `tls` 时提供 `certificate` 与 `private-key`（PEM 路径或内联 PEM）。
 - `tcp-plug-sip003`：通用外部独立进程 SIP003 插件，`transport.config` 为 `{ "plugin": "<可执行程序>", "opts": "<可选参数或对象>" }`，传递标准 `SS_REMOTE_HOST`、`SS_REMOTE_PORT`、`SS_LOCAL_HOST`、`SS_LOCAL_PORT`、`SS_PLUGIN_OPTIONS`（不支持 `interface-name`、`bind-address` 或 `dialer-proxy`）。
 - `adtp-udp` / `adtp-ftcp-mimic` / `adtp-ftcp-tun`：承载在 ADTP（Adaptive Datagram Transport Protocol）多流抗丢包传输层之上（出站不可与 `dialer-proxy` 同时使用）：
   - **外层封装变体**：`adtp-udp`（标准 UDP 封装，跨平台免特权）、`adtp-ftcp-mimic`（Linux 内置 eBPF TCX/XDP 零拷贝 Fake-TCP，可选 `ebpf-iface` 与 `ebpf-object: built-in | <自定义.o路径>`）、`adtp-ftcp-tun`（Linux 内置点对点 TUN + Netlink `nf_tables` NAT Fake-TCP，可选 `tun-name` 与 `tun-ip: IP/prefix` CIDR）。

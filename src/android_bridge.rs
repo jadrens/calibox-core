@@ -2960,6 +2960,7 @@ append-rules:
         assert_eq!(hy2_sec["config"]["type"], json!("salamander"));
         assert_eq!(hy2_sec["config"]["password"], json!("test-obfs-password"));
         assert!(hy2_node.option("obfs").is_none());
+        assert_eq!(hy2_node.option("tls").unwrap()["server-name"], json!("hy.example.com"));
         assert_eq!(
             cfg.outbounds
                 .iter()

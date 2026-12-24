@@ -17,20 +17,17 @@ outbounds:
     password: '<auth password>'                 # 没有 user 时必填
     # user: alice                               # 代替 password，引用顶层 users
     # enable-udp: true                          # 默认：true
-    # enable-zero-rtt: false                    # 在首包中发送数据．默认：false
-    # ports: '443,20000-20010'                  # 端口跳跃的端口．默认：仅 port
-    # hop-interval: 30                          # 秒，至少 5，仅用于 ports．默认：30
-    # sni: hy2.example.org                      # SNI，也用于校验证书．默认：server
-    # alpn: [h3]                                # 默认：[h3]
-    # disable-cert-verify: false                # 接受任何证书．默认：false
-    # ca: ./certs/ca.pem                        # 代替内置根证书
-    # pin-sha256: '<SHA-256 in hex>'            # 同时校验该证书指纹．默认：无
-    # client-cert-file: ./certs/client.pem      # mTLS 证书，或 client-cert: PEM 文本
-    # client-key-file: ./certs/client.key       # 对应的私钥，或 client-key: PEM 文本
-    # ech-config: '<Base64 ECHConfigList>'      # 加密 ClientHello．默认：无
     <!-- quote: yaml-hy2-quic -->
     #   disable-chrome-parrot: false            # 不模拟 Chrome．默认：false
+    #   enable-zero-rtt: false                  # 在首包中发送数据．默认：false
+    #   # hop-ports: '443,20000-20010'          # 端口跳跃的端口．默认：仅 port
+    #   # hop-interval: 30                      # 秒，至少 5，仅用于 hop-ports．默认：30
     <!-- quote: yaml-dial -->
+
+    # tls:
+    #   <!-- quote: yaml-tls-client -->
+    #   # pin-sha256: '<SHA-256 in hex>'            # 同时校验该证书指纹．默认：无
+    #   # alpn: [h3]                                # 默认：[h3]
 
     # security:                                 # 默认：type 为 none
     #   type: none                              # none | obfs
@@ -93,17 +90,37 @@ Hysteria 2 出站．协议细节见 [Hysteria 2](/docs/protocols/hysteria2/)．
 
 引用顶层 [`users`](/docs/config/users/) 中的用户，使用其 `password`．可选．不能与 `password` 同时使用．
 
-**`sni`**: `string`
+**`tls`**: [`object`](#tls)
 
-TLS SNI．可选，省略时使用 `server`．
+TLS 设置．可选．
 
-**`alpn`**: `字符串列表`
+**`security`**: [`object`](#security)
 
-TLS ALPN 列表．默认为 `[h3]`．
+混淆配置，必须与服务端一致．可选，省略时不混淆．
 
-**`ca`**: `string`
+**`enable-udp`**: `boolean`
 
-自定义根证书的 PEM 文件路径．可选．填写后不再使用内置的根证书．不能与 `disable-cert-verify: true` 同时使用．
+是否支持转发 UDP．默认为 `true`．
+
+**`quic`**: [`object`](#quic)
+
+QUIC 拥塞控制与窗口参数．可选．
+
+## `tls`
+
+```yaml
+tls:
+  server-name: hy2.example.org
+  ca-file: ./certs/ca.pem
+```
+
+**`server-name`**: `string`
+
+证书校验使用的名称，也用于 SNI．可选，省略时使用 `server`．
+
+**`ca-file` / `ca`**: `string` / `字符串列表`
+
+自定义 CA，可以是文件路径或内联 PEM 行．填写后不再使用内置的根证书．可选，两者只能选择一项，且不能与 `disable-cert-verify: true` 同时使用．
 
 **`disable-cert-verify`**: `boolean`
 
@@ -113,39 +130,17 @@ TLS ALPN 列表．默认为 `[h3]`．
 
 服务端叶证书的 SHA-256 指纹，用十六进制表示．可选．设置后会额外校验该指纹．
 
+**`alpn`**: `字符串列表`
+
+TLS ALPN 列表．默认为 `[h3]`．
+
 **`client-cert-file` / `client-key-file`**: `string`
 
-mTLS 客户端证书和私钥的文件路径．可选，两者必须同时配置．也可以用 `client-cert` 和 `client-key` 填写 PEM 文本．
+mTLS 客户端证书和私钥的文件路径．可选，两者必须同时配置．也可以用 `client-cert` 和 `client-key` 填写 PEM 文本行的数组．
 
 **`ech-config`**: `string`
 
 Base64 编码的 ECHConfigList．可选．启用后停用 Chrome Parrot．
-
-**`security`**: [`object`](#security)
-
-混淆配置，必须与服务端一致．可选，省略时不混淆．
-
-**`ports`**: `string`
-
-端口跳跃的目标端口集合，如 `'443,20000-20010'`．可选．不能与 `dialer-proxy` 同时使用．
-
-**`hop-interval`**: `integer`
-
-端口跳跃的间隔，单位为秒．默认为 `30`，必须 `>= 5`．需要与 `ports` 搭配使用．
-
-**`enable-udp`**: `boolean`
-
-是否支持转发 UDP．默认为 `true`．
-
-**`enable-zero-rtt`**: `boolean`
-
-是否使用 0-RTT．默认为 `false`．开启后，持有会话票据时，认证请求与首包数据会随 `ClientHello` 发出．
-
-早期数据被拒绝时，会在完整握手后自动重发一次，上限为 `64 KiB`．开启该字段会自动停用 Chrome Parrot．
-
-**`quic`**: [`object`](#quic)
-
-QUIC 拥塞控制与窗口参数．可选．
 
 ## `security`
 
@@ -161,3 +156,17 @@ QUIC 拥塞控制与窗口参数．可选．
 **`disable-chrome-parrot`**: `boolean`
 
 是否关闭 Chrome QUIC 指纹模拟．默认为 `false`．
+
+**`enable-zero-rtt`**: `boolean`
+
+是否使用 0-RTT．默认为 `false`．开启后，持有会话票据时，认证请求与首包数据会随 `ClientHello` 发出．
+
+早期数据被拒绝时，会在完整握手后自动重发一次，上限为 `64 KiB`．开启该字段会自动停用 Chrome Parrot．
+
+**`hop-ports`**: `string`
+
+端口跳跃的目标端口集合，如 `'443,20000-20010'`．可选．不能与 `dialer-proxy` 同时使用．
+
+**`hop-interval`**: `integer`
+
+端口跳跃的间隔，单位为秒．默认为 `30`，必须 `>= 5`．需要与 `hop-ports` 搭配使用．

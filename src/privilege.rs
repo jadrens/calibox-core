@@ -70,10 +70,7 @@ fn inbound_transports(inbound: &Inbound) -> (bool, bool) {
 }
 
 fn parse_hy2_hop_ranges(inbound: &Inbound) -> Vec<(u16, u16)> {
-    if inbound.node.kind != "hy2" {
-        return Vec::new();
-    }
-    let Some(spec) = inbound.node.option("hop-ports").and_then(Value::as_str) else {
+    let Some(spec) = inbound.node.hop_ports() else {
         return Vec::new();
     };
     let mut ranges = Vec::new();

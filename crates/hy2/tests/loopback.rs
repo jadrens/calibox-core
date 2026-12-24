@@ -89,9 +89,11 @@ fn pair(
         "users": [{"auth": password}],
         "quic": server_quic
     }))?;
+    let mut quic = quic;
+    quic["enable-zero-rtt"] = json!(early);
     let proxy = serde_json::from_value(json!({
         "server": "127.0.0.1", "port": port, "password": password,
-        "sni": "localhost", "ca": cert, "quic":quic, "enable-zero-rtt":early
+        "tls": {"server-name": "localhost", "ca-file": cert}, "quic": quic
     }))?;
     Ok((dir, inbound, proxy))
 }
@@ -149,9 +151,9 @@ async fn rejects_invalid_tls_and_auth_and_honors_udp_policy() -> Result<()> {
     inbound.udp = false;
     start(inbound, proxy.port);
     let mut wrong_name = proxy.clone();
-    wrong_name.sni = Some("wrong.invalid".into());
+    wrong_name.tls.server_name = Some("wrong.invalid".into());
     let mut unknown_ca = proxy.clone();
-    unknown_ca.ca = None;
+    unknown_ca.tls.ca_file = None;
     let mut wrong_password = proxy.clone();
     wrong_password.password.push('x');
     for config in [wrong_name, unknown_ca, wrong_password] {
@@ -268,7 +270,7 @@ fn rejects_field_aliases() {
         }))
         .is_err()
     );
-    for key in ["version", "auth", "server-name"] {
+    for key in ["version", "auth", "server-name", "sni"] {
         assert!(
             serde_json::from_value::<Proxy>(
                 json!({"server":"localhost","port":443,"password":"",(key):null})

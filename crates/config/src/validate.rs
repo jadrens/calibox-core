@@ -133,9 +133,7 @@ impl Config {
                     i.listen
                 );
             }
-            if i.node.kind == "hy2"
-                && let Some(spec) = i.node.option("hop-ports").and_then(Value::as_str)
-            {
+            if let Some(spec) = i.node.hop_ports() {
                 for (first, last) in parse_hop_port_ranges(spec)? {
                     let listen_port = i.listen.port();
                     if first <= listen_port && listen_port <= last {

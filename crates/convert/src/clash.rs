@@ -1045,17 +1045,18 @@ fn convert_hy2_proxy(
     dst.insert("port".to_owned(), json!(port));
     dst.insert("password".to_owned(), json!(password));
 
+    let text = |key: &str| {
+        let value = src.get(key).and_then(scalar_as_string);
+        value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+    };
+    let mut tls = Map::new();
     let skip_cert = yaml_bool(src.get("skip-cert-verify"));
-    for key in ["sni", "ca", "ports", "ech-config"] {
+    for (key, own) in [("sni", "server-name"), ("ca", "ca-file"), ("ech-config", "ech-config")] {
         if key == "ca" && skip_cert == Some(true) {
             continue;
         }
-        if let Some(val) = src
-            .get(key)
-            .and_then(scalar_as_string)
-            .filter(|s| !s.trim().is_empty())
-        {
-            dst.insert(key.to_owned(), json!(val.trim()));
+        if let Some(value) = text(key) {
+            tls.insert(own.to_owned(), json!(value));
         }
     }
     if let Some(raw_pin) = src
@@ -1065,7 +1066,7 @@ fn convert_hy2_proxy(
         .filter(|s| !s.is_empty())
     {
         if let Some(pin) = normalize_hy2_pin(raw_pin) {
-            dst.insert("pin-sha256".to_owned(), json!(pin));
+            tls.insert("pin-sha256".to_owned(), json!(pin));
         } else {
             warnings.push(format!("proxy {name:?}: ignored a certificate pin that is not SHA-256"));
         }
@@ -1074,13 +1075,7 @@ fn convert_hy2_proxy(
         dst.insert("enable-udp".to_owned(), json!(udp));
     }
     if let Some(skip) = skip_cert {
-        dst.insert("disable-cert-verify".to_owned(), json!(skip));
-    }
-    if dst.contains_key("ports")
-        && let Some(hop) = src.get("hop-interval").and_then(Value::as_u64)
-        && hop >= 5
-    {
-        dst.insert("hop-interval".to_owned(), json!(hop));
+        tls.insert("disable-cert-verify".to_owned(), json!(skip));
     }
     if let Some(alpn) = src.get("alpn").and_then(Value::as_array) {
         let items: Vec<Value> = alpn
@@ -1088,8 +1083,11 @@ fn convert_hy2_proxy(
             .filter_map(|v| v.as_str().map(|s| json!(s)))
             .collect();
         if !items.is_empty() {
-            dst.insert("alpn".to_owned(), Value::Array(items));
+            tls.insert("alpn".to_owned(), Value::Array(items));
         }
+    }
+    if !tls.is_empty() {
+        dst.insert("tls".to_owned(), Value::Object(tls));
     }
     if let Some(Value::Object(sec)) = src.get("security") {
         dst.insert("security".to_owned(), Value::Object(sec.clone()));
@@ -1126,13 +1124,13 @@ fn convert_hy2_proxy(
         }
     }
 
-    if let Some(Value::Object(quic)) = src.get("quic") {
-        dst.insert("quic".to_owned(), Value::Object(quic.clone()));
+    let mut quic = Map::new();
+    if let Some(Value::Object(own)) = src.get("quic") {
+        quic = own.clone();
     } else {
         let up = src.get("up").and_then(normalize_hy2_bandwidth);
         let down = src.get("down").and_then(normalize_hy2_bandwidth);
         if up.is_some() || down.is_some() {
-            let mut quic = Map::new();
             let mut brutal = Map::new();
             quic.insert("congestion".to_owned(), json!("brutal"));
             if let Some(u) = up {
@@ -1142,8 +1140,18 @@ fn convert_hy2_proxy(
                 brutal.insert("down".to_owned(), json!(d));
             }
             quic.insert("brutal".to_owned(), Value::Object(brutal));
-            dst.insert("quic".to_owned(), Value::Object(quic));
         }
+    }
+    if let Some(ports) = text("ports") {
+        quic.insert("hop-ports".to_owned(), json!(ports));
+        if let Some(hop) = src.get("hop-interval").and_then(Value::as_u64)
+            && hop >= 5
+        {
+            quic.insert("hop-interval".to_owned(), json!(hop));
+        }
+    }
+    if !quic.is_empty() {
+        dst.insert("quic".to_owned(), Value::Object(quic));
     }
 
     copy_common_dialer(src, &mut dst);
@@ -1216,8 +1224,15 @@ fn convert_ss_proxy(
                 Some(opts) => json!({ "type": "tcp-plug-obfs", "config": opts }),
                 None => json!({ "type": "tcp-plug-obfs" }),
             },
-            "v2ray-plugin" => match src.get("plugin-opts") {
-                Some(opts) => json!({ "type": "ws-plug-v2ray", "config": opts }),
+            "v2ray-plugin" => match src.get("plugin-opts").cloned() {
+                Some(mut opts) => {
+                    if let Some(map) = opts.as_object_mut()
+                        && let Some(skip) = map.remove("skip-cert-verify")
+                    {
+                        map.insert("disable-cert-verify".to_owned(), skip);
+                    }
+                    json!({ "type": "ws-plug-v2ray", "config": opts })
+                }
                 None => json!({ "type": "ws-plug-v2ray" }),
             },
             other => {

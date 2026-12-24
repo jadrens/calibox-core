@@ -160,7 +160,7 @@ async fn exercise() -> Result<()> {
     let http = listen(json!({"type":"http","name":"http"}), bridge).await?;
     let socks = listen(json!({"type":"socks5","name":"edge"}), Arc::new(Echo)).await?;
     let https = listen(
-        json!({"type":"https","name":"https","tls":{"cert":ca,"key":key}}),
+        json!({"type":"https","name":"https","tls":{"certs":[{"cert-file":ca,"key-file":key}]}}),
         Arc::new(Echo),
     )
     .await?;
@@ -193,7 +193,7 @@ async fn exercise() -> Result<()> {
             {"name":"edge","type":"socks5","server":"edge.invalid","port":socks,"dialer-proxy":"pool","allowed-dialer-group":["pool"]},
             {"name":"local","type":"socks5","server":"127.0.0.1","port":socks},
             {"name":"https","type":"https","server":"edge.invalid","port":https,"tls":{"ca-file":ca,"server-name":"localhost"},"dialer-proxy":"pool"},
-            {"name":"hy","type":"hy2","server":"edge.invalid","port":hy,"password":api.secret,"ca":ca,"sni":"localhost","dialer-proxy":"a"},
+            {"name":"hy","type":"hy2","server":"edge.invalid","port":hy,"password":api.secret,"tls":{"ca-file":ca,"server-name":"localhost"},"dialer-proxy":"a"},
             {"name":"ss","type":"ss","server":"edge.invalid","port":ss,"cipher":"aes-128-gcm","password":api.secret,"dialer-proxy":"a"},
             {"name":"uot","type":"ss","server":"edge.invalid","port":ss,"cipher":"aes-128-gcm","password":api.secret,"udp-over-tcp":true,"dialer-proxy":"http"}
         ],
