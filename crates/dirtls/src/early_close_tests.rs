@@ -7,6 +7,7 @@ use crate::{
     vision::Reader,
 };
 use anyhow::{Result, bail};
+use calibox_reality::{RealityClientConfig, RealityClientConnection};
 use calibox_transport::{Flow, Handler, Stream, udp::Association};
 use serde_json::json;
 use std::{
@@ -182,6 +183,20 @@ fn records(mut data: &[u8]) -> Vec<usize> {
     sizes
 }
 
+fn client_hello() -> Result<Vec<u8>> {
+    let mut hello = Vec::new();
+    RealityClientConnection::new(RealityClientConfig {
+        public_key: [9; 32],
+        short_id: [0; 8],
+        server_name: "origin.example".into(),
+        cipher_suites: vec![],
+        mldsa65_verify: None,
+        client_version: calibox_reality::DEFAULT_CLIENT_VERSION,
+    })?
+    .write_tls(&mut hello)?;
+    Ok(hello)
+}
+
 /// Outbound -> tap -> inbound. The REALITY target counts its connections.
 async fn reality(
     handler: Arc<dyn Handler>,
@@ -330,6 +345,42 @@ async fn failed_target_does_not_reset_standard_vless() -> Result<()> {
         drop(client);
         assert_orderly(&tap, 1).await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_target_ends_a_splice_attempt_in_place() -> Result<()> {
+    let handler = Arc::new(Unreachable::default());
+    let (outbound, server, tap, target) = reality(handler.clone()).await?;
+    for round in 1..=2 {
+        let mut app = outbound.connect(to(443)).await?;
+        app.write_all(&client_hello()?).await?;
+        assert!(read_to_end(&mut app).await?.is_empty());
+        drop(app);
+        // One connection each: no redial, and no backoff for the next flow.
+        assert_orderly(&tap, round).await?;
+        assert_eq!(handler.0.load(Ordering::SeqCst), round);
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let got = relay_socket(outbound, 443, &client_hello()?).await?;
+        assert!(got.is_empty());
+        assert_orderly(&tap, 3).await?;
+        assert_eq!(handler.0.load(Ordering::SeqCst), 3);
+    }
+    assert_eq!(target.load(Ordering::SeqCst), 0);
+
+    // A replayed ClientHello still only reaches the REALITY target.
+    let hello = {
+        let seen = &tap.lock().unwrap()[0].client;
+        seen[..records(seen)[0]].to_vec()
+    };
+    let opened = handler.0.load(Ordering::SeqCst);
+    let mut probe = TcpStream::connect(server).await?;
+    probe.write_all(&hello).await?;
+    assert!(read_to_end(&mut probe).await?.is_empty());
+    assert_eq!(target.load(Ordering::SeqCst), 1);
+    assert_eq!(handler.0.load(Ordering::SeqCst), opened);
     Ok(())
 }
 
