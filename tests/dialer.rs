@@ -1,4 +1,6 @@
 //! Real CLI and protocol listeners. Only the dialers can resolve edge.invalid.
+mod common;
+
 use anyhow::{Context, Result, ensure};
 use calibox_transport::{
     Flow, Handler, Stream,
@@ -57,7 +59,7 @@ impl Handler for Echo {
 
 async fn listen(mut config: Value, handler: Arc<dyn Handler>) -> Result<u16> {
     loop {
-        let addr = TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
+        let addr = common::listen().await?.local_addr()?;
         config["listen"] = json!(addr);
         let listener = calibox_inbound::Listener::new(&serde_json::from_value(config.clone())?)?;
         match listener.start(handler.clone()).await {
@@ -174,8 +176,8 @@ async fn exercise() -> Result<()> {
         Arc::new(Echo),
     )
     .await?;
-    let input = TcpListener::bind("127.0.0.1:0").await?;
-    let control = TcpListener::bind("127.0.0.1:0").await?;
+    let input = common::listen().await?;
+    let control = common::listen().await?;
     let addr = input.local_addr()?;
     let api = Controller {
         addr: control.local_addr()?,

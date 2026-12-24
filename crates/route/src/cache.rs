@@ -224,6 +224,9 @@ struct CacheState {
     dynamic_scaling: bool,
     mask: CacheKeyMask,
     entries: HashMap<RouteCacheKey, CacheEntry>,
+    /// Size of `entries`, its highest `capacity()` after an insert. `capacity()` alone leaves out
+    /// slots of removed entries that are not reusable yet, depending on the random hash seed.
+    allocated: usize,
     order: VecDeque<(RouteCacheKey, u64)>,
     next_seq: u64,
     hits: u64,
@@ -367,6 +370,7 @@ impl AdaptiveRouteCache {
                 dynamic_scaling,
                 mask,
                 entries: HashMap::new(),
+                allocated: 0,
                 order: VecDeque::new(),
                 next_seq: 0,
                 hits: 0,
@@ -463,6 +467,7 @@ impl AdaptiveRouteCache {
                 seq,
             },
         );
+        state.allocated = state.allocated.max(state.entries.capacity());
         if state.order.len() > state.entries.len().saturating_mul(2).saturating_add(64) {
             state.compact_order();
         }
@@ -514,15 +519,13 @@ impl AdaptiveRouteCache {
         state.misses >>= 1;
 
         let threshold = state.entries.len().max(state.min_cap).saturating_mul(2);
-        if state.entries.capacity() > threshold {
-            let entries_cap_before = state.entries.capacity();
-            let order_cap_before = state.order.capacity();
-            state.entries.shrink_to_fit();
-            state.order.shrink_to_fit();
-            return state.entries.capacity() < entries_cap_before
-                || state.order.capacity() < order_cap_before;
+        if state.allocated <= threshold {
+            return false;
         }
-        false
+        state.entries.shrink_to_fit();
+        state.order.shrink_to_fit();
+        state.allocated = state.entries.capacity();
+        true
     }
 
     /// Return `(entries, current_cap, hits, misses)`.
