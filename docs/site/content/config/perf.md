@@ -322,7 +322,8 @@ perf:
 | `UID`、`FWMARK`（数据包自身带有标记时除外） | `find-socket` |
 | `GID` | `find-socket`，不使用 eBPF 时还需要 `find-process` |
 | `PROCESS-NAME`、`PROCESS-NAME-REGEX`、`PROCESS-PATH`、`PROCESS-PATH-REGEX` | `find-socket` 和 `find-process` |
-| `LUA` | `find-socket` 和 `find-process` |
+| 带 `uid` 的 `LUA` | `find-socket` |
+| 带 `process` 的 `LUA` | `find-socket` 和 `find-process` |
 | `IP-ASN`、`SRC-IP-ASN` | `load-asndata` |
 | `DST-GEOIP`、`SRC-GEOIP`，`lan` 除外 | `load-geoip` |
 | `GEOSITE` | `load-geosite` |

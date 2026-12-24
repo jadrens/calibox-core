@@ -322,7 +322,8 @@ These rules need them, also inside `AND`, `OR`, `NOT`, `RULE-SET` and `SUB-RULE`
 | `UID`, `FWMARK` (unless the packet itself has a mark) | `find-socket` |
 | `GID` | `find-socket`, and without eBPF also `find-process` |
 | `PROCESS-NAME`, `PROCESS-NAME-REGEX`, `PROCESS-PATH`, `PROCESS-PATH-REGEX` | `find-socket` and `find-process` |
-| `LUA` | `find-socket` and `find-process` |
+| `LUA` with `uid` | `find-socket` |
+| `LUA` with `process` | `find-socket` and `find-process` |
 | `IP-ASN`, `SRC-IP-ASN` | `load-asndata` |
 | `DST-GEOIP`, `SRC-GEOIP`, except `lan` | `load-geoip` |
 | `GEOSITE` | `load-geosite` |

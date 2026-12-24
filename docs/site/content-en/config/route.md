@@ -140,18 +140,40 @@ If a rule is changed through the API, open connections keep their outbound. If a
 
 The first matching rule decides. Information is only looked up when a connection reaches a rule that needs it, so put rules without a lookup first:
 
-| Rules | Lookup |
-| --- | --- |
-| Domains, ports, inbounds, `RULE-SET` with domains, destination IPs with `no-resolve` | None |
-| `UID`, `FWMARK` | The local socket |
-| `PROCESS-*`, `GID` | The local socket, then its process |
-| `GEOSITE`, `DST-GEOIP`, `IP-ASN` | None, but the first connection loads the data |
-| `PROTOCOL`, `LUA` | The first data of the client, if `sniffer.enable` is set |
-| Destination IPs without `no-resolve` | DNS, if the destination is a domain |
+| Rules | Lookup | What happens |
+| --- | --- | --- |
+| Domains, ports, inbounds, `RULE-SET` with domains, destination IPs with `no-resolve` | `none` | Only compares what is already known |
+| `UID`, `FWMARK` | `find-socket` | Finds the local socket |
+| `GID` | `find-socket`, and without eBPF also `find-process` | Finds the socket, then its process if needed |
+| `PROCESS-*` | `find-socket`, `find-process` | Finds the socket, then its process |
+| `GEOSITE` | `none`, after `load-geosite` | The first connection loads the data |
+| `DST-GEOIP`, `SRC-GEOIP` | `none`, after `load-geoip` | The first connection loads the data |
+| `IP-ASN`, `SRC-IP-ASN` | `none`, after `load-asndata` | The first connection loads the data |
+| `PROTOCOL` | `find-server-first-protocol` | Reads the first data of the client. Waits if the [server speaks first](#who-speaks-first) |
+| `LUA` | `find-server-first-protocol`. With `uid` also `find-socket`, with `process` also `find-process` | As above, then runs the script |
+| Destination IPs without `no-resolve` | DNS | Looks up the IP, if the destination is a domain |
+
+`none` means that nothing is looked up. The other names are options in [`perf.route`](/docs/config/perf/#perf-route) and [`perf.sniff`](/docs/config/perf/#perf-sniff), which can change when each lookup is made.
 
 Within a logical rule the order does not matter: `AND,((PROCESS-NAME,curl),(DST-PORT,443))` looks up the process only for port 443. Many `DOMAIN`, `DOMAIN-SUFFIX` or `PROCESS-*` rules are about as fast as one.
 
-[`perf.route`](/docs/config/perf/#perf-route) lists what each rule looks up or loads, and can change it.
+### Socket and process lookup
+
+On Linux, both lookups are faster with eBPF:
+
+| | Without eBPF | With eBPF |
+| --- | --- | --- |
+| `find-socket` | Asks the kernel over netlink. Gives the UID and the mark | Reads what the eBPF program recorded when the socket was opened. Gives the UID, the GID and the mark |
+| `find-process` | Searches `/proc` for the process that has the socket open. Gives the name, the path and the GID | The process is already in the record. Its name and path are read from `/proc` once, then remembered |
+| Time for both | About `10`–`16` ms | About `2`–`4` µs |
+
+calibox loads the eBPF program by itself when a lookup is needed. The slower way is used if:
+
+- the kernel or the permissions do not allow it, see [the requirements](/docs/config/perf/#ebpf-process-lookup);
+- the socket was opened before the program was loaded;
+- calibox runs in a container with its own PID namespace.
+
+Android asks the system instead and does not use eBPF. On macOS and Windows, neither lookup is available, so `UID`, `GID` and `PROCESS-*` rules never match.
 
 ### Caching
 
@@ -202,8 +224,20 @@ A file can contain further `SUB-RULE` rules, but not `SLOT`.
 
 - The first data of a connection is checked when it reaches such a rule or a `LUA` rule, on all ports. [`perf.sniff`](/docs/config/perf/#perf-sniff) can change that. `sniffer.sniff` only limits where domains are read. `skip-src-address` and `skip-dst-address` still apply.
 - `tls`, `http`, `ssh` and `dns` are recognized over TCP, `quic`, `dtls` and `dns` over UDP, and `stun` over both. See [how they are recognized](/docs/config/sniffer/#how-protocols-are-recognized). Protocols in which the server speaks first, such as FTP and SMTP, are not recognized.
-- If the server speaks first, a connection that reaches the rule waits. It waits about `10` ms on the [usual ports](/docs/config/sniffer/#defaults-order) of such protocols, and `sniffer.timeout` (`100` ms by default) on other ports. SSH clients usually send first and do not wait. To avoid the wait, decide the connection with an earlier rule such as `DST-PORT,25/3306,DIRECT`.
 - DNS queries that the core answers itself (`dns.enable-dns-hijack`) never reach `route`.
+
+### Who speaks first
+
+calibox can only read what the client sends before the server is connected. If the client waits for the server, there is nothing to read:
+
+| First to speak | Protocols | At a `PROTOCOL` or `LUA` rule |
+| --- | --- | --- |
+| Client | `tls`, `http`, `quic`, `dtls`, `dns`, `stun` | Recognized without a wait |
+| Both | `ssh` | Recognized without a wait. The server sends its version first in many cases, but usual clients send theirs without waiting for it |
+| Server | FTP (`21`), Telnet (`23`), SMTP (`25`, `587`, `2525`), POP3 (`110`), NNTP (`119`), IMAP (`143`), MySQL (`3306`), VNC (`5900–5909`) | Not recognized. Waits about `10` ms |
+| Server, on any other port | The same protocols | Not recognized. Waits for `sniffer.timeout`, `100` ms by default |
+
+To avoid the wait, decide these connections with an earlier rule, such as `DST-PORT,21/25/3306,DIRECT`.
 
 ## ASN Database
 
