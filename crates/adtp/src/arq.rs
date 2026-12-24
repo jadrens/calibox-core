@@ -1334,6 +1334,7 @@ mod tests {
             ack_eliciting: true,
             is_pmtud_probe: false,
             is_fec_repair: false,
+            retx_gen: 0,
             frames: vec![Frame::Ping],
         });
         sender.mark_app_limited();
