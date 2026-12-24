@@ -167,8 +167,7 @@ impl ClientConfig {
         self.congestion.validate()?;
         validate_max_rate(self.max_rate_bps)?;
         self.startup.validate(self.congestion)?;
-        self.startup_overrides
-            .validate(self.startup, self.mode, self.congestion)?;
+        self.startup_overrides.validate(self.startup, self.mode, self.congestion)?;
         self.mtu.validate()?;
         self.perf.validate()?;
         if self.max_streams == 0 {
@@ -362,8 +361,7 @@ impl ServerConfig {
         self.congestion.validate()?;
         validate_max_rate(self.max_rate_bps)?;
         self.startup.validate(self.congestion)?;
-        self.startup_overrides
-            .validate(self.startup, self.mode, self.congestion)?;
+        self.startup_overrides.validate(self.startup, self.mode, self.congestion)?;
         self.mtu.validate()?;
         self.perf.validate()?;
         if self.max_streams == 0 {

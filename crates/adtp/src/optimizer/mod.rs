@@ -489,7 +489,9 @@ impl UtilityOptimizer {
         self.d_p95_us = 0.65 * self.d_p95_us + 0.35 * cur_p95;
 
         // Track wireless/Wi-Fi jitter spread `(D95 - D50)` for adaptive deadband elevation
-        let spread_sample = (win_p95 - win_p50).max(cur_p95 - cur_avg).max(0.0);
+        let spread_sample = (win_p95 - win_p50)
+            .max(cur_p95 - cur_avg)
+            .max(0.0);
         if self.rtt_count <= 2 {
             self.jitter_spread_ema_us = spread_sample;
         } else {
@@ -503,12 +505,9 @@ impl UtilityOptimizer {
         // standing-RTT shift (distinguishes zero-mean Wi-Fi jitter / isolated spikes from a
         // 2-RTT step increase in standing bufferbloat).
         let standing_rtt_us = self.recent_median_rtt_us();
-        let recent_shift_us = (standing_rtt_us - self.d0_us).max(win_p50 - self.d0_us)
-            - if self.exo_filter {
-                self.exo_delay_us
-            } else {
-                0.0
-            };
+        let recent_shift_us =
+            (standing_rtt_us - self.d0_us).max(win_p50 - self.d0_us)
+                - if self.exo_filter { self.exo_delay_us } else { 0.0 };
         let jitter_thresh = (5_000.0_f64).max(0.15 * self.d0_us);
         let is_high_jitter = !is_ultra_low_rtt
             && self.jitter_spread_ema_us > jitter_thresh
@@ -532,12 +531,9 @@ impl UtilityOptimizer {
             // The exogenous offset can only shrink as fast as the path shows it did.
             self.exo_delay_us = 0.95 * self.exo_delay_us + 0.05 * raw_excess_us;
         }
-        let exo_us = if self.exo_filter {
-            self.exo_delay_us
-        } else {
-            0.0
-        };
-        let standing_q_us = (standing_rtt_us - self.d0_us - exo_us - adaptive_deadband_us).max(0.0);
+        let exo_us = if self.exo_filter { self.exo_delay_us } else { 0.0 };
+        let standing_q_us =
+            (standing_rtt_us - self.d0_us - exo_us - adaptive_deadband_us).max(0.0);
         let p50_q_us = (win_p50 - self.d0_us - exo_us - adaptive_deadband_us).max(0.0);
         let eff_q_us = standing_q_us.max(p50_q_us);
         // Sub-queue tolerance (4 ms or 8% of D0): absorbs userspace pacing / delayed-ACK jitter
@@ -565,8 +561,9 @@ impl UtilityOptimizer {
             self.rtt_count = self.rtt_count.saturating_add(1);
         }
         let raw_standing_q_us = raw_excess_us;
-        let truly_unqueued_for_comp =
-            raw_standing_q_us < 4_000.0 && !is_high_jitter && self.p_slow.max(self.p_base) >= 0.04;
+        let truly_unqueued_for_comp = raw_standing_q_us < 4_000.0
+            && !is_high_jitter
+            && self.p_slow.max(self.p_base) >= 0.04;
         // Compensate non-congestive random WAN loss when queueing delay is genuinely absent.
         // High-loss compensation (> 18%) is gated on raw (unfiltered) standing queue, no policer
         // history, and smoothed baseline loss so drop-tail congestion bursts can never amplify bw_est.
@@ -633,7 +630,10 @@ impl UtilityOptimizer {
                 if rate_sample >= self.bw_est_bps {
                     self.low_bw_rtts = 0;
                     self.push_bw_sample(rate_sample);
-                } else if !is_ultra_low_rtt && !self.probing_bw && (self.x >= 0.90 || !unqueued) {
+                } else if !is_ultra_low_rtt
+                    && !self.probing_bw
+                    && (self.x >= 0.90 || !unqueued)
+                {
                     let drop_cond = if v2 {
                         !is_high_jitter
                             && raw_rate_sample < self.bw_est_bps * 0.65
@@ -655,8 +655,8 @@ impl UtilityOptimizer {
                         if trigger {
                             let bw_floor = (self.g_max_bps * 0.18).max(128.0 * 1024.0);
                             let w = if v2 { 0.60 } else { 0.30 };
-                            let lowered =
-                                ((1.0 - w) * self.bw_est_bps + w * raw_rate_sample).max(bw_floor);
+                            let lowered = ((1.0 - w) * self.bw_est_bps + w * raw_rate_sample)
+                                .max(bw_floor);
                             self.clamp_bw_window(lowered);
                         }
                     } else {
@@ -823,8 +823,12 @@ impl UtilityOptimizer {
 
         // Evaluate utility using LOSS-SIMULATED delivery delay `(d_avg_sim, d_p95_sim)` rather
         // than raw link-layer RTT P95, so uncontrollable Wi-Fi jitter never distorts `U(x, y)`.
-        let p_cur_fail =
-            fec_block_fail_prob(self.effective_loss(), self.l_burst, self.window_k, self.y);
+        let p_cur_fail = fec_block_fail_prob(
+            self.effective_loss(),
+            self.l_burst,
+            self.window_k,
+            self.y,
+        );
         let q_model_now_us = if is_high_jitter && self.dial >= 0 {
             self.d0_us * (wire_load - 1.0).max(0.0)
         } else {
@@ -892,11 +896,7 @@ impl UtilityOptimizer {
                     let updated_bw = 0.50 * self.bw_est_bps + 0.50 * self.g_max_bps;
                     self.push_bw_sample(updated_bw);
                 }
-                self.x = if self.w_max_ratio.is_some() {
-                    0.98
-                } else {
-                    1.05
-                };
+                self.x = if self.w_max_ratio.is_some() { 0.98 } else { 1.05 };
                 self.probe_bw_cooldown = 2;
                 return self.decision();
             }
@@ -1034,8 +1034,7 @@ impl UtilityOptimizer {
                 || queue_exit
                 || loss_exit
                 || (!is_app_lim
-                    && (self.cold_start_plateau >= plateau_limit
-                        || self.rtt_count >= u64::from(max_rounds)))
+                    && (self.cold_start_plateau >= plateau_limit || self.rtt_count >= u64::from(max_rounds)))
             {
                 if loss_exit && rate_sample > 1000.0 {
                     self.clamp_bw_window(rate_sample.max(prev_bw * 0.94));
@@ -1108,10 +1107,8 @@ impl UtilityOptimizer {
             self.sustained_q_rtts = 0;
         }
 
-        let sudden_severe_queue = !is_ultra_low_rtt
-            && !is_high_jitter
-            && standing_q_us > q_thresh_us * 2.0
-            && !rate_growing;
+        let sudden_severe_queue =
+            !is_ultra_low_rtt && !is_high_jitter && standing_q_us > q_thresh_us * 2.0 && !rate_growing;
         let congestive_loss_surge =
             !is_ultra_low_rtt && instant_loss > 0.15 && eff_q_us > q_thresh_us;
         let delay_backoff = if is_high_jitter && self.dial >= 0 {
@@ -1139,7 +1136,8 @@ impl UtilityOptimizer {
             // have responded to the backoff.
             let window_us = standing_rtt_us.min(OBS_WINDOW_MAX_US);
             self.drain_budget_us += (1.0 - cur_x) * window_us.min(self.d0_us);
-            let drained_rtts = f64::from(self.drain_rtts) * window_us / standing_rtt_us.max(1.0);
+            let drained_rtts =
+                f64::from(self.drain_rtts) * window_us / standing_rtt_us.max(1.0);
             self.drain_sent_bps += cur_x * prev_bw;
             self.drain_rate_bps += raw_rate_sample;
             self.drain_min_excess_us = self.drain_min_excess_us.min(raw_excess_us);

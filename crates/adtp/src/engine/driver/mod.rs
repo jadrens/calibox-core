@@ -525,8 +525,7 @@ impl ConnDriver {
                 self.update_peer_addr(new_peer);
                 let mut token = [0u8; 8];
                 rand::thread_rng().fill_bytes(&mut token);
-                self.ctrl_queue
-                    .push_back(Frame::PathChallenge { data: token });
+                self.ctrl_queue.push_back(Frame::PathChallenge { data: token });
                 self.sync_stats();
             }
             ConnCommand::Close { code, reason } => {
@@ -611,11 +610,7 @@ impl ConnDriver {
             .is_ok()
             {
                 let wire_len = self.tx_wire_buf.len();
-                match self
-                    .carrier
-                    .send_inner(self.peer_addr, &self.tx_wire_buf)
-                    .await
-                {
+                match self.carrier.send_inner(self.peer_addr, &self.tx_wire_buf).await {
                     Ok(()) => {
                         self.arq.on_packet_sent(SentPacket {
                             pn,
@@ -767,7 +762,9 @@ mod tests {
             Box::pin(async { Ok(()) })
         }
         fn recv_inner<'a>(&'a self, _buf: &'a mut [u8]) -> CarrierFuture<'a, (usize, SocketAddr)> {
-            Box::pin(async { std::future::pending::<std::io::Result<(usize, SocketAddr)>>().await })
+            Box::pin(async {
+                std::future::pending::<std::io::Result<(usize, SocketAddr)>>().await
+            })
         }
     }
 
@@ -877,26 +874,11 @@ mod tests {
             is_fec_repair: false,
             frames: Vec::new(),
         });
-        drv.on_ack(
-            p1,
-            0,
-            &[(p1, 1)],
-            &[],
-            0,
-            0,
-            0,
-            start + Duration::from_millis(140),
-        );
+        drv.on_ack(p1, 0, &[(p1, 1)], &[], 0, 0, 0, start + Duration::from_millis(140));
 
         // 1) Resume finished (reverted by 35ms queue): retx_peak Arc lease MUST be released NOW!
-        assert!(
-            drv.retx_peak.is_none(),
-            "retx_peak lease must be released when Resume ends"
-        );
-        assert!(
-            drv.retx_peak_weak.is_some(),
-            "retx_peak_weak identity token must stay alive"
-        );
+        assert!(drv.retx_peak.is_none(), "retx_peak lease must be released when Resume ends");
+        assert!(drv.retx_peak_weak.is_some(), "retx_peak_weak identity token must stay alive");
         // Concurrent pool connection can IMMEDIATELY borrow_retx!
         let concurrent_lease = cache
             .borrow_retx(ip, generation)
@@ -920,16 +902,7 @@ mod tests {
             is_fec_repair: false,
             frames: Vec::new(),
         });
-        drv.on_ack(
-            p2,
-            0,
-            &[(p2, 1)],
-            &[],
-            0,
-            0,
-            0,
-            start + Duration::from_millis(275),
-        );
+        drv.on_ack(p2, 0, &[(p2, 1)], &[], 0, 0, 0, start + Duration::from_millis(275));
 
         let downgraded = cache.borrow_retx(ip, generation).unwrap();
         assert!(
