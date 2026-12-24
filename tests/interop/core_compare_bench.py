@@ -723,7 +723,7 @@ def make_configs(work, engine, scenario, ctx_data):
                 "inbounds": [{"name": "s", "type": "socks5", "listen": f"{HOST}:{cp}"}],
                 "outbounds": [{
                     "name": "out", "type": "hy2", "server": HOST, "port": sp, "password": auth,
-                    "sni": "localhost", "ca": str(ctx_data["cert"]), "enable-udp": True,
+                    "tls": {"server-name": "localhost", "ca-file": str(ctx_data["cert"])}, "enable-udp": True,
                     "quic": {"congestion": "bbr"},
                 }],
                 "route": ["MATCH,out"],

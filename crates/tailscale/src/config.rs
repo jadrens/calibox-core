@@ -36,7 +36,7 @@ pub struct Config {
     #[serde(default)]
     pub(crate) dns: Vec<String>,
     #[serde(default)]
-    pub(crate) ca: Option<PathBuf>,
+    pub(crate) ca_file: Option<PathBuf>,
     #[serde(default = "enabled", rename = "enable-udp")]
     pub(crate) udp: bool,
 }

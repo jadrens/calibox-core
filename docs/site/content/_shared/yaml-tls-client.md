@@ -1,4 +1,4 @@
-server-name: vless.example.org              # SNI，也用于校验证书．默认：server
+server-name: proxy.example.org              # SNI，也用于校验证书．默认：server
 disable-cert-verify: false                  # 接受任何证书．默认：false
 # ca-file: ./certs/ca.pem                   # 代替内置根证书，或 ca: [PEM 行]
 # client-cert-file: ./certs/client.pem      # mTLS 证书，或 client-cert: [PEM 行]

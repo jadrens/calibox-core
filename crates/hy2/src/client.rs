@@ -181,9 +181,9 @@ impl Outbound {
             .map(|o| o.salamander_with_simd(use_simd))
             .transpose()?;
         let tls = tls::client(&config)?;
-        let hop = match &config.ports {
+        let hop = match &config.quic.hop_ports {
             Some(spec) => {
-                let interval = config.hop_interval.unwrap_or(hop::DEFAULT_INTERVAL);
+                let interval = config.quic.hop_interval.unwrap_or(hop::DEFAULT_INTERVAL);
                 ensure!(
                     interval >= hop::MIN_INTERVAL,
                     "HY2 hop-interval must be at least 5 seconds"
@@ -191,14 +191,17 @@ impl Outbound {
                 Some((Ports::parse(spec)?, Duration::from_secs(interval)))
             }
             None => {
-                ensure!(config.hop_interval.is_none(), "hop-interval requires ports");
+                ensure!(
+                    config.quic.hop_interval.is_none(),
+                    "hop-interval requires hop-ports"
+                );
                 None
             }
         };
-        if config.skip_cert_verify {
+        if config.tls.skip_cert_verify {
             tracing::warn!(
                 server = %config.server,
-                pinned = config.pin_sha256.is_some(),
+                pinned = config.tls.pin_sha256.is_some(),
                 "HY2 disable-cert-verify: the server certificate chain and name are not verified"
             );
         }
@@ -222,12 +225,12 @@ impl Outbound {
         Ok(Self {
             config: Arc::new(DialConfig {
                 tls,
-                sni: config.sni.unwrap_or_else(|| config.server.clone()),
+                sni: config.tls.server_name.unwrap_or_else(|| config.server.clone()),
                 server: config.server,
                 port: config.port,
                 password: auth::credential(&config.password)?,
                 udp: config.udp,
-                early: config.enable_zero_rtt,
+                early: config.quic.enable_zero_rtt,
                 brutal: config.quic.brutal()?,
                 tuning: config.quic.tuning(true, chrome_suppressed)?,
                 chrome,

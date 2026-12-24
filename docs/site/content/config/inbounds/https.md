@@ -15,8 +15,7 @@ inbounds:
     listen: '127.0.0.1:17892'           # IP:port 或列表．必填
     # interface-name: eth0              # 绑定网卡．默认：不绑定
     tls:                                # 必填
-      cert: ./certs/fullchain.pem       # PEM 证书链．必填
-      key: ./certs/key.pem              # PEM 私钥．必填
+      <!-- quote: yaml-tls-server -->
     <!-- quote: yaml-users -->
 ```
 
@@ -50,17 +49,26 @@ Basic 认证用户列表．可选，填写时不能为空列表．用户名不�
 
 ```yaml
 tls:
-  cert: ./certs/fullchain.pem
-  key: ./certs/key.pem
+  certs:
+    - cert-file: ./certs/fullchain.pem
+      key-file: ./certs/key.pem
 ```
 
-**`cert`**: `string`
+**`certs`**: `对象列表`
 
-服务端证书链的 PEM 文件路径．必填．相对路径以 YAML 文件所在目录为基准．
+服务端证书列表．必填，不能为空．每一项的字段如下：
 
-**`key`**: `string`
+- `cert-file`：证书文件．也可以用 `cert` 填写 PEM 文本行的数组．
+- `key-file`：私钥文件．也可以用 `key` 填写 PEM 文本行的数组．
+- `server-names`：该证书用于哪些域名．可选，省略时读取证书的 SAN 或 CN．
 
-服务端私钥的 PEM 文件路径．必填．相对路径以 YAML 文件所在目录为基准．
+**`client-ca-file` / `client-ca`**: `string` / `字符串列表`
+
+校验客户端证书的 CA．可选，两者只能选择一项．填写后启用 mTLS．
+
+**`alpn`**: `字符串列表`
+
+TLS ALPN 列表．可选，只能为 `[http/1.1]`．省略时不协商 ALPN．
 
 ## `users`
 

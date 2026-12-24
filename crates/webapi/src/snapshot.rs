@@ -10,7 +10,7 @@ fn strings(value: &Value) -> bool {
         .is_some_and(|values| values.iter().all(Value::is_string))
 }
 
-// DoH paths and queries can contain private identifiers, and ca= is a local path.
+// DoH paths and queries can contain private identifiers, and ca-file= is a local path.
 fn public_nameserver(value: &Value) -> Option<Value> {
     let raw = value.as_str()?.trim();
     if raw.eq_ignore_ascii_case("local")

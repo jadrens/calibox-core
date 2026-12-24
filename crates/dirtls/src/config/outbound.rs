@@ -15,7 +15,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use calibox_reality::{RealityClientConfig, fingerprint::Fingerprint};
-use calibox_transport::net::TcpCongestionConfig;
+use calibox_transport::net::{TcpCongestionConfig, WithTfo};
 use serde::Deserialize;
 use std::sync::Arc;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -166,11 +166,9 @@ impl Default for OutboundTransport {
 pub struct Proxy {
     pub(super) server: String,
     pub(super) port: u16,
-    #[serde(default, rename = "enable-tfo")]
-    pub(super) tfo: bool,
     pub(super) uuid: String,
     #[serde(default)]
-    pub(super) transport: OutboundTransport,
+    pub(super) transport: WithTfo<OutboundTransport>,
     #[serde(default = "enabled", rename = "enable-udp")]
     pub(super) udp: bool,
     pub(super) encryption: Option<String>,
@@ -197,8 +195,8 @@ impl Outbound {
 
     pub fn new_with_perf(c: Proxy, adtp_perf: Option<calibox_adtp::AdtpPerf>) -> Result<Self> {
         ensure!(
-            !c.tfo || cfg!(any(target_os = "linux", target_os = "android")),
-            "tfo requires Linux or Android"
+            !c.transport.tfo || cfg!(any(target_os = "linux", target_os = "android")),
+            "transport.config.enable-tfo requires Linux or Android"
         );
         ensure!(
             !c.server.is_empty() && c.port > 0,
@@ -221,8 +219,8 @@ impl Outbound {
             }
         };
 
-        let with_splice = matches!(c.transport, OutboundTransport::DirtlsRealityVision { .. });
-        let (udp443, mode) = match c.transport {
+        let with_splice = matches!(c.transport.kind, OutboundTransport::DirtlsRealityVision { .. });
+        let (udp443, mode) = match c.transport.kind {
             OutboundTransport::DirtlsRealityVision { config: sec }
             | OutboundTransport::RealityVision { config: sec } => {
                 let label = if with_splice {
@@ -426,7 +424,7 @@ impl Outbound {
             port: c.port,
             id,
             udp: c.udp,
-            tfo: c.tfo,
+            tfo: c.transport.tfo,
             udp443,
             encryption,
             tunnels: Arc::new(XudpPool::new(c.xudp_reuse_mode, max_sessions)),

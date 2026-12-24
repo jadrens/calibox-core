@@ -384,8 +384,8 @@ async fn supports_encrypted_dns_and_server_names() {
     });
     for (server, port) in [
         ("tcp://10.7.0.1", 53),
-        ("tls://10.7.0.1?skip-cert-verify=true", 853),
-        ("tls://dns.test?skip-cert-verify=true", 853),
+        ("tls://10.7.0.1?disable-cert-verify=true", 853),
+        ("tls://dns.test?disable-cert-verify=true", 853),
         ("http://10.7.0.1:8053/dns-query", 8053),
     ] {
         setup.internet.flows.lock().unwrap().clear();

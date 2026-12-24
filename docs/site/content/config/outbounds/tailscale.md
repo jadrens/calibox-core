@@ -20,7 +20,7 @@ outbounds:
     # enable-accept-routes: true                       # 使用其他设备的子网路由．默认：true
     # enable-ephemeral: false                          # 离线后很快删除本设备．默认：false
     # dns: ['tls://198.51.100.53']                     # 用于 tailnet 以外的域名．默认：见下文 dns
-    # ca: ./certs/ca.pem                               # 内置根证书之外的 CA，用于 Headscale．默认：无
+    # ca-file: ./certs/ca.pem                          # 内置根证书之外的 CA，用于 Headscale．默认：无
     # enable-udp: true                                 # 默认：true
 
     <!-- quote: yaml-dial -->
@@ -114,7 +114,7 @@ route:
 
 以上解析的前提是内核把域名而不是 IP 交给该出站．`fake-ip` 模式即是如此，`fake-ip-filter` 中的域名除外．使用 `redir-host` 时，请在 `dns.ns` 中加入 [`ts://<name>`](/docs/config/dns/#ts)，客户端就能得到设备的真实地址．
 
-**`ca`**: `string`
+**`ca-file`**: `string`
 
 PEM 文件，包含用于 `control-url` 及其中继的附加 CA，相对于配置文件．可选．仅在 Headscale 使用私有 CA 签发的证书时需要．
 
