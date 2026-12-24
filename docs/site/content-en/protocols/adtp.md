@@ -81,6 +81,9 @@ The startup policy applies only to the local sender and is not negotiated on the
 - `congestion.warm-start: true` starts from the local send history. `congestion.rx-warm-start: true` uses the reverse receive history as a hint. Both are enabled by default.
 - `congestion.ml-startup` defaults to `false`. When enabled, `ml-startup` requires `auto`/`bbr3`.
 - `startup-overrides` accepts 22 keys: 5 common, 8 FEC-only, and 9 retransmit-only. Omitted keys keep the value of the selected `startup` preset. Overrides require `auto`/`bbr3` and `ml-startup: false`.
+- `max-rate-bps` limits the sending rate in both modes. All connections of the node share it. There is no limit by default.
+
+When packets are lost during startup, the sender checks for a queue and whether delivery still grows with the sending rate. If there is no queue and delivery keeps growing, the loss belongs to the path, so the sender keeps accelerating and repairs the loss. Otherwise it slows down.
 
 See [Configuration](#configuration) for all keys and bounds.
 

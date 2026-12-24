@@ -591,13 +591,6 @@ impl CongestionController for Bbr3 {
                 bw_l2
             };
 
-            if self.in_startup
-                && !window_app_limited
-                && queueing_delay_us < (self.min_rtt_us / 16).clamp(4_000, 10_000)
-            {
-                self.train.confirm(fallback_bw_l2);
-            }
-
             if !self.in_probe_rtt {
                 if window_app_limited {
                     // App-limited window (e.g. intermittent web/RPC bursts): never erode

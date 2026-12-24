@@ -741,15 +741,6 @@ fn delayed_ack_does_not_lower_the_startup_ceiling() {
 }
 
 #[test]
-fn startup_ceiling_rises_only_when_a_full_window_reaches_it() {
-    let mut train = InitialTrain { limit: Some(4_000_000), ..InitialTrain::default() };
-    train.confirm(3_000_000);
-    assert_eq!(train.limit, Some(4_000_000));
-    train.confirm(3_600_000);
-    assert!(train.limit.unwrap() > 4_800_000);
-}
-
-#[test]
 fn rate_cap_is_shared_and_never_raises_a_rate() {
     let start = Instant::now();
     let cap = RateCap::new(1_000_000);

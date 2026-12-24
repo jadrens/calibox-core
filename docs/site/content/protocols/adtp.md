@@ -102,6 +102,9 @@ NAT 规则由 Rust 代码经 `NETLINK_NETFILTER` 直接下发：服务端使用 
 - `congestion.warm-start: true` 根据本端的发送历史热启动，`congestion.rx-warm-start: true` 根据反向的接收历史给出保守提示．两者默认开启．
 - `congestion.ml-startup` 默认为 `false`，仅适用于 `auto`/`bbr3`．
 - `startup-overrides` 可单独覆盖 22 项参数，包括通用 5 项、FEC 专用 8 项和纯重传专用 9 项．省略的项沿用所选的 `startup` 档位．使用时要求算法为 `auto`/`bbr3` 且 `ml-startup: false`，不能与 `ml-startup` 同时启用．
+- `max-rate-bps` 给发送速率设上限，两种模式都适用，由同一节点的所有连接共用．默认不限制．
+
+起速阶段出现丢包时，发送端看两件事：有没有排队，以及送达速率是否还跟着发送速率增长．两者都正常时按线路自身的随机丢包处理，继续加速并补发．出现排队或送达速率不再增长时才减速．
 
 完整参数与校验约束见[配置](#pei-zhi)．
 

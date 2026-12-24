@@ -1487,3 +1487,39 @@ fn steady_probe_waits_for_its_own_acknowledgements() {
         );
     }
 }
+
+/// Five percent loss that leaves delivery growing is the path's own and must not slow
+/// startup down. The same loss once delivery stops following the sender is an overload.
+#[test]
+fn startup_opens_up_under_random_loss_but_not_under_overload() {
+    let window = |opt: &mut UtilityOptimizer, rate: f64| {
+        let pkts = (rate * 0.1 / 1300.0) as u64;
+        opt.on_observation(UtilityObservation {
+            rtt_us: 100_000.0,
+            d_avg_us: 100_000.0,
+            d_p95_us: 100_000.0,
+            goodput_bps: rate,
+            delivery_rate_bps: rate,
+            phys_lost: pkts / 20,
+            phys_received: pkts - pkts / 20,
+            burst_len: 1.0,
+            rank_deficit: 0,
+        });
+    };
+    let growth = |opt: &mut UtilityOptimizer| {
+        let before = opt.startup_cwnd_bytes;
+        opt.on_ack_progress(10_000);
+        (opt.startup_cwnd_bytes - before) / 10_000.0
+    };
+    let mut opt = UtilityOptimizer::new(0, 1300, 16);
+    opt.observe_min_rtt(100_000.0);
+    for rate in [1e6, 2e6, 4e6] {
+        window(&mut opt, rate);
+        assert!(opt.startup_loss_random);
+    }
+    assert!(growth(&mut opt) > 1.5);
+    assert!(opt.x() * (1.0 + opt.y()) > 2.3, "x={} y={}", opt.x(), opt.y());
+    window(&mut opt, 4e6);
+    assert!(!opt.startup_loss_random);
+    assert!(growth(&mut opt) <= 1.0);
+}

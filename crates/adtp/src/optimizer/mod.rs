@@ -972,10 +972,6 @@ impl UtilityOptimizer {
                 self.cold_start_plateau = 0;
             }
             self.last_goodput_bps = self.last_goodput_bps.max(rate_sample);
-            if !is_app_lim && eff_q_us < 4_000.0 && instant_loss < 0.12 {
-                self.initial_train.confirm((rate_sample * 1.035) as u64);
-            }
-
             // A shallow queue or policer drops what exceeds its rate, so delivery stops
             // following. Loss that leaves delivery growing is the path's own: repair it,
             // but keep opening up as on a clean path.
