@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail, ensure};
+use calibox_sniffer::ProtocolSet;
 
 use crate::domain_set::Labels;
 use crate::parser::Parser;
@@ -131,9 +132,12 @@ fn with_flow<T>(host: &str, ip: Option<IpAddr>, f: impl Fn(&Flow<'_>) -> T) -> T
     let load = Cell::new(None);
     let flow = Flow {
         ctx: &ctx,
+        host: &ctx.host,
         owner: &Owner::default(),
         known: OwnerLookup::ALL,
-        protocol: Some(None),
+        detected: ProtocolSet::ALL,
+        protocol: ProtocolSet::NONE,
+        domain_pending: false,
         labels: &domain.as_deref().map(Labels::new).unwrap_or_default(),
         domain: domain.as_deref(),
         ip,

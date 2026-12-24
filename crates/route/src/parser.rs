@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use calibox_qos::RuleQos;
+use calibox_sniffer::{Protocol, ProtocolSet};
 use regex::RegexBuilder;
 
 use crate::geo::{Asn, GeoData, asn_numbers};
@@ -17,8 +18,8 @@ pub(super) struct Parser<'a> {
     pub(super) perf: RoutePerf,
     /// Whether a rule needs the interface, the DSCP or the mark of a connection.
     pub(super) ingress: bool,
-    /// Whether a rule needs the application protocol.
-    pub(super) protocol: bool,
+    /// The application protocols that some rule asks for.
+    pub(super) protocols: ProtocolSet,
     pub(super) ignored: Vec<Ignored>,
     /// The setting that switched off some data of the rule being read.
     switched_off: Option<&'static str>,
@@ -34,7 +35,7 @@ impl<'a> Parser<'a> {
             lookup: OwnerLookup::default(),
             perf,
             ingress: false,
-            protocol: false,
+            protocols: ProtocolSet::NONE,
             ignored: Vec::new(),
             switched_off: None,
             geo: GeoData::new(perf),
@@ -195,13 +196,12 @@ impl<'a> Parser<'a> {
                 Predicate::Origin(OriginTest::Gid(ranges(value)?))
             }
             "PROTOCOL" => {
-                self.protocol = true;
-                let names = names(&value.to_ascii_lowercase())?;
-                ensure!(
-                    names.iter().all(|name| PROTOCOLS.contains(&name.as_str())),
-                    "unknown protocol"
-                );
-                Predicate::Protocol(names)
+                let protocols = names(&value.to_ascii_lowercase())?
+                    .iter()
+                    .map(|name| Protocol::parse(name).context("unknown protocol"))
+                    .collect::<Result<ProtocolSet>>()?;
+                self.protocols = self.protocols | protocols;
+                Predicate::Protocol(protocols)
             }
             // `lan` needs no file.
             "DST-GEOIP" | "SRC-GEOIP"
@@ -311,9 +311,6 @@ impl<'a> Parser<'a> {
         Ok((rule, target))
     }
 }
-
-/// What the sniffer can report.
-const PROTOCOLS: [&str; 7] = ["tls", "dtls", "quic", "http", "ssh", "dns", "stun"];
 
 fn names(value: &str) -> Result<Vec<String>> {
     let names: Vec<_> = value.split('/').map(|s| s.trim().to_owned()).collect();

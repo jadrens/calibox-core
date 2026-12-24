@@ -8,6 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use calibox_sniffer::Protocol;
 use mlua::{ChunkMode, Function, HookTriggers, Lua, LuaOptions, StdLib, Table, Value, VmState};
 
 use crate::{Flow, OwnerLookup};
@@ -145,7 +146,7 @@ impl Scripts {
         let _guard = self.call_lock.lock().unwrap_or_else(|e| e.into_inner());
         let ctx = flow.ctx;
         let metadata = self.lua.create_table_with_capacity(0, 19)?;
-        metadata.set("host", ctx.host.as_str())?;
+        metadata.set("host", flow.host)?;
         metadata.set("ip", flow.ip.map(|ip| ip.to_string()))?;
         metadata.set("port", ctx.port)?;
         metadata.set("source_ip", ctx.source.ip().to_canonical().to_string())?;
@@ -160,7 +161,7 @@ impl Scripts {
         metadata.set("in_interface", ctx.origin.interface.as_deref())?;
         metadata.set("dscp", ctx.origin.dscp)?;
         metadata.set("fwmark", ctx.origin.mark.or(flow.owner.mark))?;
-        metadata.set("protocol", flow.protocol.flatten())?;
+        metadata.set("protocol", flow.protocol.first().map(Protocol::as_str))?;
         metadata.set("process_name", flow.owner.name.as_deref())?;
         metadata.set(
             "process_path",
@@ -239,7 +240,10 @@ mod tests {
             ctx: &ctx,
             owner: &crate::Owner::default(),
             known: OwnerLookup::ALL,
-            protocol: Some(None),
+            detected: calibox_sniffer::ProtocolSet::ALL,
+            protocol: Default::default(),
+            domain_pending: false,
+            host: &ctx.host,
             load: &Default::default(),
             domain: Some("example.org"),
             labels: &crate::domain_set::Labels::new("example.org"),

@@ -551,13 +551,11 @@ impl Engine {
         let initial_sniffing = saved_runtime
             .sniffing
             .unwrap_or_else(|| sniffer.enabled_by_default());
-        if router.uses_protocol() && !router.has_lua() {
+        if !router.protocols().is_empty() && !router.has_lua() {
             if !initial_sniffing {
                 tracing::warn!("PROTOCOL rules match nothing while the sniffer is disabled");
-            } else if perf.sniff.find_server_first_protocol == FindMode::Off {
-                tracing::warn!(
-                    "PROTOCOL rules match nothing while perf.sniff.find-server-first-protocol is off"
-                );
+            } else if perf.route.find_protocol == FindMode::Off {
+                tracing::warn!("PROTOCOL rules match nothing while perf.route.find-protocol is off");
             }
         }
         let initial_stats_active =

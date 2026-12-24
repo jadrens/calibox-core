@@ -719,7 +719,7 @@ fn every_field_defaults_to_profile() {
     let defaults = serde_json::to_value(PerfConfig::default()).unwrap();
     let mut yaml = String::from("perf:\n  profile: server\n");
     for (field, value) in defaults.as_object().unwrap() {
-        if !["profile", "route", "sniff"].contains(&field.as_str()) {
+        if !["profile", "route"].contains(&field.as_str()) {
             assert_eq!(value, "profile", "{field}");
             yaml += &format!("  {field}: profile\n");
         }
@@ -753,23 +753,25 @@ fn fields_take_profile_or_a_value() {
 
 #[test]
 fn the_protocol_is_detected_on_demand_by_default() {
-    let mode = |yaml: &str| {
-        parse_with_perf(yaml).map(|c| c.perf.resolve().sniff.find_server_first_protocol)
+    let modes = |yaml: &str| {
+        parse_with_perf(yaml).map(|c| {
+            let route = c.perf.resolve().route;
+            (route.find_protocol, route.find_server_first_protocol)
+        })
     };
+    use FindMode::{Always, Off, OnDemand};
     for profile in ["low-mem", "client", "server", "dynamic"] {
         let yaml = format!("perf: {{ profile: {profile} }}");
-        assert_eq!(mode(&yaml).unwrap(), FindMode::OnDemand, "{profile}");
+        assert_eq!(modes(&yaml).unwrap(), (OnDemand, OnDemand), "{profile}");
     }
-    for (value, expected) in [
-        ("always", FindMode::Always),
-        ("on-demand", FindMode::OnDemand),
-        ("off", FindMode::Off),
-    ] {
-        let yaml = format!("perf: {{ sniff: {{ find-server-first-protocol: {value} }} }}");
-        assert_eq!(mode(&yaml).unwrap(), expected);
+    for (value, expected) in [("always", Always), ("on-demand", OnDemand), ("off", Off)] {
+        let yaml = format!("perf: {{ route: {{ find-protocol: {value} }} }}");
+        assert_eq!(modes(&yaml).unwrap(), (expected, OnDemand));
+        let yaml = format!("perf: {{ route: {{ find-server-first-protocol: {value} }} }}");
+        assert_eq!(modes(&yaml).unwrap(), (OnDemand, expected));
     }
-    assert!(mode("perf: { sniff: { find-server-first-protocol: true } }").is_err());
-    assert!(mode("perf: { sniff: { find-protocol: off } }").is_err());
+    assert!(modes("perf: { route: { find-protocol: true } }").is_err());
+    assert!(modes("perf: { sniff: { find-server-first-protocol: off } }").is_err());
 }
 
 #[test]

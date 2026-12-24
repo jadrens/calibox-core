@@ -46,6 +46,9 @@ sniffer:
 
 是否用嗅探到的域名覆盖实际出站目标．默认为 `true`．
 
+- `true`：在匹配规则之前读取每个被嗅探连接的首段数据，因为它决定连接目标．
+- `false`：域名只用于规则，因此连接匹配到需要域名的规则时才读取．已由前面的规则决定的连接不会等待，在 Web 面板中也没有嗅探到的域名．设置 [`perf.route.find-protocol: always`](/docs/config/perf/#perf-route) 后每次都读取．
+
 **`timeout`**: `integer`
 
 首包嗅探的总时限，单位为 ms．默认为 `100`，取值范围为 `1–10000`．
@@ -90,6 +93,8 @@ TCP 连接在握手完成后才能传输数据．因此 calibox 先接受应用�
 
 ![嗅探 TCP 连接的过程](/diagrams/sniffer-tcp.svg)
 
+图中为 `enable-override-destination: true` 的情况．设为 `false` 时先开始匹配 `route`，规则需要域名时才读取．
+
 | 协议 | 域名来源 | 可以读取的原因 |
 | --- | --- | --- |
 | HTTP | `Host` 请求头 | HTTP 不加密 |
@@ -104,7 +109,7 @@ TCP 连接在握手完成后才能传输数据．因此 calibox 先接受应用�
 
 ## 协议识别方式
 
-识别与端口无关．内核将客户端最先发送的字节与固定特征比较．以下名称可用于 [`PROTOCOL`](/docs/config/route/#xie-yi-shi-bie) 规则．
+识别与端口无关．内核将客户端最先发送的字节与固定特征比较．只检查规则中写出的协议，各协议单独检查．以下名称可用于 [`PROTOCOL`](/docs/config/route/#xie-yi-shi-bie) 规则．
 
 ![TCP：识别协议的过程](/diagrams/sniffer-detect-tcp.svg)
 
@@ -122,9 +127,9 @@ TCP 连接在握手完成后才能传输数据．因此 calibox 先接受应用�
 | `quic` | UDP | 版本 1 或 2 的 Initial 包，至少 `1200` 字节 | 第 1 字节起为 `00 00 00 01` 或 `6B 33 43 CF` |
 | `dtls` | UDP | 包含 `ClientHello` 的握手记录 | `16 FE FD` 或 `16 FE FF` |
 
-`??` 表示任意值，字节从 0 开始计数．TCP 按表中顺序检查．UDP 的顺序为 `quic`、`stun`、`dtls`、`dns`，且只检查第一个数据包．
+`??` 表示任意值，字节从 0 开始计数．UDP 只检查第一个数据包．
 
-- 已收到的字节符合某个特征但长度不足时，内核继续等待，最长为 `timeout`．都不符合时立即结束．
+- 已收到的字节符合某个待检查协议的特征但长度不足时，内核继续等待，最长为 `timeout`．都不符合时立即结束．
 - 只能识别最外层协议．HTTPS、WSS、DNS over TLS 和 TLS 中的 SSH 都是 `tls`，HTTP/3 是 `quic`．
 - 模仿 TLS 的代理协议也识别为 `tls`，例如 REALITY．
 
@@ -138,8 +143,8 @@ FTP、SMTP、POP3、IMAP、Telnet、MySQL 和 VNC 无法识别．这些协议由
 | `tls` | `[443, 8443]` | 16 KiB | `ClientHello` 中的 SNI，支持单条或多条记录 |
 | `quic` | `[443, 8443]` | 4 个数据报 | 解密 QUIC v1/v2 Initial，读取 `CRYPTO` 帧中的 SNI |
 
-每个连接依次经过 DNS 劫持、Fake-IP 反查、`skip-*` 过滤、嗅探决策和 `route` 匹配．
+每个连接依次经过 DNS 劫持、Fake-IP 反查、`skip-*` 过滤、嗅探决策和 `route` 匹配．`enable-override-destination: false` 时，嗅探在匹配 `route` 的过程中进行，即规则需要域名时．
 
 - `route` 中的 [`PROTOCOL`](/docs/config/route/#xie-yi-shi-bie) 规则检查所有端口，不限于上表的端口，还可识别不含域名的 `dtls`、`ssh`、`dns` 和 `stun`．
-- 对于由服务端先发送数据的协议，如果端口在嗅探范围内，或连接匹配到 `PROTOCOL` 或 `LUA` 规则，则等待一次 `timeout`．在此类协议的常用端口上，等待首批数据的时间只有约 `10` 毫秒：`21`、`23`、`25`、`110`、`119`、`143`、`587`、`2525`、`3306` 和 `5900–5909`．何时识别协议由 [`perf.sniff`](/docs/config/perf/#perf-sniff) 控制．
+- 对于由服务端先发送数据的协议，读取首段数据时会等待一次 `timeout`．在此类协议的常用端口上，等待首批数据的时间只有约 `10` 毫秒：`21`、`23`、`25`、`110`、`119`、`143`、`587`、`2525`、`3306` 和 `5900–5909`．何时读取由 [`perf.route`](/docs/config/perf/#perf-route) 控制．
 - 在 `GET /connections` 的返回中，`metadata.host` 为出站目标，`metadata.sniffHost` 为嗅探结果．

@@ -9,15 +9,15 @@ sidebar_position: 3
 perf:
   profile: client                            # The preset that sets everything below. See Profiles. Default: client
   # route:
-  #   find-socket: on-demand                 # Look up the user of a connection. on-demand | always | off. Default: on-demand
+  #   find-socket: on-demand                 # Look up the user. on-demand | always | off. Default: on-demand
   #   find-process: on-demand                # Look up the program. on-demand | always | off. Default: on-demand
+  #   find-protocol: on-demand               # Detect the protocol. on-demand | always | off. Default: on-demand
+  #   find-server-first-protocol: on-demand  # Same, for SMTP etc. on-demand | always | off. Default: on-demand
   #   load-asndata: on-demand                # ASN data. on-demand | always | off. Default: on-demand
   #   load-geoip: on-demand                  # GeoIP data. on-demand | always | off. Default: on-demand
   #   load-geosite: on-demand                # GeoSite data. on-demand | always | off. Default: on-demand
   #   geoip-load-mode: profile               # standard | low-mem. Default: profile
   #   geosite-load-mode: profile             # standard | low-mem. Default: profile
-  # sniff:
-  #   find-server-first-protocol: on-demand  # Detect protocols. on-demand | always | off. Default: on-demand
   # ip-matcher: profile                      # binary-search | dir24-8. Default: profile
   # domain-matcher: profile                  # compact | fast. Default: profile
   # checksum: profile                        # auto | scalar | simd. Default: profile
@@ -71,7 +71,7 @@ perf:
 
 Settings for lookup tables, buffers, caches, threads and sockets. All fields are optional.
 
-The default value of every field except `profile`, `route` and `sniff` is `profile`, which means that the selected `profile` decides. The values of each profile are listed in [Profiles](#profiles). Set a value to override the profile for that field.
+The default value of every field except `profile` and `route` is `profile`, which means that the selected `profile` decides. The values of each profile are listed in [Profiles](#profiles). Set a value to override the profile for that field.
 
 **`profile`**: `string`
 
@@ -80,8 +80,6 @@ The preset that provides the defaults. Default value is `client`. The 10 availab
 **`route`**: [`object`](#perf-route)
 
 What is looked up for the routing rules. The defaults are the same for every `profile`.
-
-**`sniff`**: [`object`](#perf-sniff)
 
 When the protocol of a connection is detected. The default is the same for every `profile`.
 
@@ -302,6 +300,8 @@ perf:
   route:
     find-socket: on-demand
     find-process: on-demand
+    find-protocol: on-demand
+    find-server-first-protocol: on-demand
     load-asndata: on-demand
     load-geoip: on-demand
     load-geosite: on-demand
@@ -322,6 +322,7 @@ These rules need them, also inside `AND`, `OR`, `NOT`, `RULE-SET` and `SUB-RULE`
 | `UID`, `FWMARK` (unless the packet itself has a mark) | `find-socket` |
 | `GID` | `find-socket`, and without eBPF also `find-process` |
 | `PROCESS-NAME`, `PROCESS-NAME-REGEX`, `PROCESS-PATH`, `PROCESS-PATH-REGEX` | `find-socket` and `find-process` |
+| `PROTOCOL`, `LUA` | `find-protocol`, on ports where the server speaks first `find-server-first-protocol` |
 | `LUA` with `uid` | `find-socket` |
 | `LUA` with `process` | `find-socket` and `find-process` |
 | `IP-ASN`, `SRC-IP-ASN` | `load-asndata` |
@@ -337,6 +338,32 @@ Asks the kernel for the local socket of the connection. This gives the user ID a
 Searches the process that owns the socket. This gives its name, path and group ID, and is much slower than `find-socket` without eBPF. Rules of the modes `global` and `direct` are not used, so `on-demand` finds nothing there. If it is not looked up, the name and path are empty and `PROCESS-*` rules do not match. It can be changed at runtime with [`PATCH /configs`](/docs/other/webapi/configs/). Default value is `on-demand`.
 
 [`stats.apps`](/docs/config/stats/) only lists apps whose process or UID was looked up. Set `always` to list all of them.
+
+**`find-protocol`**: `string`
+
+When to read the first data of a connection for [`PROTOCOL`](/docs/config/route/#protocol-detection) rules and `LUA` scripts. Default value is `on-demand`.
+
+- `on-demand`: when a connection reaches such a rule. Only the protocols that some rule names are checked, and only those that exist over TCP or UDP. With `PROTOCOL,tls/ssh/dtls`, a TCP connection is checked for `tls` and `ssh`, and a UDP session for `dtls`. With `LUA`, all of them are checked.
+- `always`: for every connection, before the rules, and for all protocols. A connection on which the client stays silent waits for [`sniffer.timeout`](/docs/config/sniffer/).
+- `off`: never. `PROTOCOL` rules do not match, and `protocol` is `nil` in `LUA` scripts. This also switches `find-server-first-protocol` off.
+
+It also decides when the [sniffer](/docs/config/sniffer/) reads a domain:
+
+| `enable-override-destination` | `find-protocol` | The domain is read |
+| --- | --- | --- |
+| `true` | Any | Before the rules, because it replaces the destination |
+| `false` | `on-demand`, `off` | When a connection reaches a rule that needs the domain |
+| `false` | `always` | Before the rules |
+
+- The data is read once. The domain and the protocol both come from it, so a connection never waits twice.
+- A connection to a [Fake-IP](/docs/config/dns/) whose domain is no longer known is always read before the rules.
+- With `sniffer.enable: false`, nothing is read, whatever the value is.
+- Rules are not used in the modes `global` and `direct`, so `on-demand` detects nothing there.
+- The protocol is written to the log with `log-level: debug`. The web UI and API do not show it.
+
+**`find-server-first-protocol`**: `string`
+
+The same for TCP connections to ports where the server usually speaks first: `21`, `23`, `25`, `110`, `119`, `143`, `587`, `2525`, `3306` and `5900–5909`. The client sends nothing there until the server has, so detection waits about `10` ms in vain. With `off`, these connections do not wait, and `PROTOCOL` rules do not match them. They still match on all other ports. Default value is `on-demand`.
 
 **`load-asndata`**: `string`
 
@@ -380,29 +407,6 @@ Default value is `profile`, as above. Both modes also apply to the rules of `dns
 On Linux, an eBPF program that records which process opens a socket makes the lookup take microseconds instead of milliseconds. It is loaded automatically when lookups are needed, and removed when calibox exits. It needs Linux 5.15 or later with BTF and cgroup v2, and `CAP_BPF`, `CAP_PERFMON` and `CAP_NET_ADMIN`. It is not used in a container with its own PID namespace. Without it, and for sockets that were opened before it was loaded, calibox searches `/proc`; the result is the same.
 
 Unless calibox runs as `root` with all capabilities, finding the names of processes of other users needs `CAP_SYS_PTRACE`, and without eBPF also `CAP_DAC_READ_SEARCH`.
-
-## `perf.sniff`
-
-```yaml
-perf:
-  sniff:
-    find-server-first-protocol: on-demand
-```
-
-**`find-server-first-protocol`**: `string`
-
-When to detect the protocol of a connection for [`PROTOCOL`](/docs/config/route/#protocol-detection) rules. Detection costs time only if the server speaks first, as in SMTP or MySQL: the connection then waits for data from the client that does not come. Despite its name, the option applies to all protocols. Default value is `on-demand`.
-
-- `on-demand`: only when a connection reaches a `PROTOCOL` or `LUA` rule. A connection decided by an earlier rule does not wait.
-- `always`: for every connection, before the rules and also without such a rule. Every connection where the server speaks first waits.
-- `off`: never. `PROTOCOL` rules do not match, and `protocol` is `nil` in `LUA` scripts.
-
-The protocol is recognized from the first data that the client sends. If the client sends nothing, the connection waits for [`sniffer.timeout`](/docs/config/sniffer/) at most.
-
-- With `sniffer.enable: false`, nothing is detected, whatever the value is.
-- Reading domains does not depend on this setting. If the first data was already read for the domain, the protocol is taken from it, without another wait.
-- Rules are not used in the modes `global` and `direct`, so `on-demand` detects nothing there.
-- The protocol is written to the log with `log-level: debug`. The web UI and API do not show it.
 
 ## Profiles
 

@@ -92,17 +92,19 @@ impl RuleSet {
     }
 
     pub(super) fn eval(&self, flow: &Flow<'_>, allow_resolve: bool) -> MatchOutcome {
-        if flow.domain.is_some_and(|d| self.domains.matches(d, flow.labels)) {
+        let mut missing = Need::default();
+        if flow.domain_pending {
+            missing.detection = !self.domains.is_empty();
+        } else if flow.domain.is_some_and(|d| self.domains.matches(d, flow.labels)) {
             return MatchOutcome::Matched;
         }
-        let mut missing = Need::default();
         if let Some(ip) = flow.ip {
             let ip = ip.to_canonical();
             if self.addresses.contains(ip) || self.no_resolve_addresses.contains(ip) {
                 return MatchOutcome::Matched;
             }
         } else if allow_resolve && flow.can_resolve() && !self.addresses.is_empty() {
-            missing.address = true;
+            missing.add(flow.address_need());
         }
         for rule in &self.classical {
             match rule.eval(flow, allow_resolve) {

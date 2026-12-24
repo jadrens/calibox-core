@@ -103,7 +103,7 @@ impl SniffingTcpStream {
         Self::buffering(sniffer, plan, Box::new(connect))
     }
 
-    /// `connect` waits for the protocol as the `answer`.
+    /// `connect` waits for the result as the `answer`.
     pub(crate) fn detecting(
         sniffer: Arc<Sniffer>,
         plan: TcpPlan,
@@ -111,7 +111,7 @@ impl SniffingTcpStream {
         answer: Answer,
     ) -> Self {
         let connect = move |sniffed: Option<SniffResult>| {
-            let _ = answer.send(sniffed.map(|s| s.protocol));
+            let _ = answer.send(sniffed);
             connect
         };
         Self::buffering(sniffer, plan, Box::new(connect))
@@ -403,7 +403,7 @@ impl SniffingUdp {
         Self::pending(sniffer, plan, Box::new(establish))
     }
 
-    /// `establish` waits for the protocol as the `answer`.
+    /// `establish` waits for the result as the `answer`.
     pub(crate) fn detecting(
         sniffer: Arc<Sniffer>,
         plan: UdpPlan,
@@ -411,7 +411,7 @@ impl SniffingUdp {
         answer: Answer,
     ) -> Self {
         let establish = move |sniffed: Option<SniffResult>| {
-            let _ = answer.send(sniffed.map(|s| s.protocol));
+            let _ = answer.send(sniffed);
             establish
         };
         Self::pending(sniffer, plan, Box::new(establish))
