@@ -6,7 +6,7 @@ int printf(const char *fmt, ...);
 int fflush(void *f);
 void *memset(void *s, int c, unsigned long n);
 
-struct sim_pkt { u32 sent_us, prior_delivered; u64 prior_mstamp, first_tx; bool ce, lost; };
+struct sim_pkt { u32 sent_us, prior_delivered; u64 prior_mstamp, first_tx; bool ce, lost, app_limited; };
 struct sim_cfg {
 	const char *name;
 	u32 rate;      /* packets per ms */
@@ -15,8 +15,10 @@ struct sim_cfg {
 	u32 loss_ppm;
 	bool accecn;
 	u32 profile;
+	u32 on_ms, off_ms; /* bursts with pauses, 0 = unlimited data */
+	u32 ms;            /* length, 0 = SIM_MS */
 };
-struct sim_result { double util, queue, startup_bw; u32 lost, marked; };
+struct sim_result { double util, queue, startup_bw, probe_rtt; u32 lost, marked, max_min_rtt; };
 
 #define SIM_N (1U << 20)
 #define SIM_US 100
@@ -34,7 +36,8 @@ static struct sim_result simulate(const struct sim_cfg *c)
 	struct sim_result r = {};
 	u32 qh = 0, qt = 0, wh = 0, wt = 0, ece_until = 0, cwr_end = 0, seed = 1;
 	double credit = 0, tokens = 0, qsum = 0;
-	u64 done = 0, samples = 0, first_tx = 0;
+	u64 done = 0, samples = 0, first_tx = 0, busy = 0, probing = 0;
+	u32 ms = c->ms ? c->ms : SIM_MS;
 
 	memset(&mem, 0, sizeof(mem));
 	memset(ext_mem, 0, sizeof(ext_mem));
@@ -54,7 +57,7 @@ static struct sim_result simulate(const struct sim_cfg *c)
 		tp->ecn_flags = TCP_ECN_OK | (c->accecn ? TCP_ECN_ACCECN : 0);
 	bbr_init(sk, c->profile);
 
-	for (u32 t = 0; t < SIM_MS * 1000 / SIM_US; t++) {
+	for (u32 t = 0; t < ms * 1000 / SIM_US; t++) {
 		u64 now = tp->tcp_mstamp += SIM_US;
 		tp->tcp_clock_cache = now * 1000;
 		/* Bottleneck. */
@@ -94,6 +97,8 @@ static struct sim_result simulate(const struct sim_cfg *c)
 			tp->packets_out -= acked + lost;
 			tp->delivered += acked;
 			tp->lost += lost;
+			if (tp->app_limited && after(tp->delivered, tp->app_limited))
+				tp->app_limited = 0;
 			tp->delivered_ce += c->accecn ? marks : ece && c->mark_at ? acked : 0;
 			if (acked) {
 				tp->srtt_us = tp->srtt_us ? tp->srtt_us - (tp->srtt_us >> 3) + rtt : rtt << 3;
@@ -130,6 +135,7 @@ static struct sim_result simulate(const struct sim_cfg *c)
 				rs.delivered = tp->delivered - last.prior_delivered;
 				rs.interval_us = max_u64(snd, ack);
 				rs.rtt_us = rtt;
+				rs.is_app_limited = last.app_limited;
 			}
 #ifdef CBCC_NO_CC
 			struct cbcc_ext *e = (void *)ext_mem;
@@ -161,15 +167,23 @@ static struct sim_result simulate(const struct sim_cfg *c)
 #ifdef CBCC_NO_CC
 		restore_cwnd(sk); /* min_tso_segs */
 #endif
-		/* Paced sender with unlimited data. */
+		/* Paced sender. */
+		bool data = !c->on_ms || t * SIM_US / 1000 % (c->on_ms + c->off_ms) < c->on_ms;
+		if (data && !tp->packets_out) { /* tcp_event_data_sent() */
+			first_tx = tp->delivered_mstamp = now;
+			bbr_tx_start(sk, p);
+		} else if (!data && !tp->app_limited) {
+			tp->app_limited = max_u32(tp->delivered + tp->packets_out, 1);
+		}
 		credit += (double)min_u64(sk->sk_pacing_rate, 1ULL << 40) * SIM_US / 1e6 / tp->mss_cache;
 		if (credit > 64)
 			credit = 64;
-		while (credit >= 1 && tp->packets_out < tp->snd_cwnd) {
+		while (data && credit >= 1 && tp->packets_out < tp->snd_cwnd) {
 			struct sim_pkt k = {
 				.sent_us = now, .prior_delivered = tp->delivered,
 				.prior_mstamp = tp->delivered_mstamp ? tp->delivered_mstamp : now,
 				.first_tx = first_tx ? first_tx : now,
+				.app_limited = tp->app_limited,
 			};
 			seed = seed * 1664525 + 1013904223;
 			k.lost = qt - qh >= c->buffer || (seed >> 8) % 1000000 < c->loss_ppm;
@@ -190,12 +204,17 @@ static struct sim_result simulate(const struct sim_cfg *c)
 			done += acked;
 			qsum += qt - qh;
 			samples++;
+			struct cbbr *b = ca_priv(sk);
+			busy += data;
+			probing += data && b->mode == BBR_PROBE_RTT;
+			r.max_min_rtt = max_u32(r.max_min_rtt, b->min_rtt_us);
 		}
 	}
-	r.util = (double)done / ((double)c->rate * (SIM_MS - 2000));
+	r.util = (double)done / ((double)c->rate * (ms - 2000));
+	r.probe_rtt = (double)probing / busy;
 	r.queue = qsum / samples;
-	printf("  %-22s startup %3.0f%%  util %5.1f%%  queue %6.1f pkts  lost %5u  marked %6u\n",
-	       c->name, r.startup_bw * 100, r.util * 100, r.queue, r.lost, r.marked);
+	printf("  %-22s startup %3.0f%%  util %5.1f%%  queue %6.1f pkts  lost %5u  marked %6u  min_rtt <= %u  probe_rtt %4.1f%%\n",
+	       c->name, r.startup_bw * 100, r.util * 100, r.queue, r.lost, r.marked, r.max_min_rtt, r.probe_rtt * 100);
 	fflush(0);
 	return r;
 }
@@ -217,6 +236,12 @@ static void run_sims(void)
 	assert(simulate(&lossy).util > 0.70);
 	struct sim_result a = simulate(&ecn);
 	assert(a.util > 0.80 && a.marked && !a.lost);
+	struct sim_cfg longer = { "clean 40ms, 60 s", 10, 40000, 4000, .ms = 60000 };
+	struct sim_cfg bursts = { "1 s bursts every 7 s", 10, 40000, 4000, .on_ms = 1000, .off_ms = 6000, .ms = 60000 };
+	/* The minimum RTT must not expire into a sample with a queue. */
+	assert(simulate(&longer).max_min_rtt < 40400);
+	/* A pause drains the path, so a burst must not begin with ProbeRTT. */
+	assert(simulate(&bursts).probe_rtt < 0.01);
 	const char *names[] = { 0, "  conservative", "  aggressive", "  insane" };
 	for (u32 i = 1; i < CBCC_PROFILES; i++) {
 		ecn.name = names[i];
@@ -228,4 +253,5 @@ static void run_sims(void)
 	}
 	struct sim_result x = simulate(&acc), y = simulate(&noecn);
 	assert(x.util > 0.80 && x.marked && x.queue <= y.queue);
+	assert(y.max_min_rtt < 1300);
 }

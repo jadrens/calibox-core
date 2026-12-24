@@ -17,7 +17,7 @@
 
 - Startup 以 25% 带宽增长为门槛。单轮至少 8 次携带丢包的 ACK 且丢包占比超过 2% 也会退出，关闭历史学习仍然生效。
 - Drain 后进入 ProbeBW，按 DOWN、CRUISE、REFILL、UP 循环。两个探测周期的峰值估计带宽，每 2–3 秒或按 BDP 对应的轮数（最多 63 轮）发起探测。非探测期丢包时，若丢包率不超过阈值且 srtt 不高于最小 RTT 的 112.5%，跳过该轮短期降速；其余情况用本轮交付样本和原估计的 70% 中较大者限制带宽和在途量，REFILL 解除短期限制。UP 丢包超过 2% 时建立在途量上界，CRUISE 留出 15% 余量。受上界限制时按轮加速扩大探测。
-- 最小 RTT 窗口默认 10 秒，半个窗口无刷新时尝试 ProbeRTT，降至半个 BDP（至少 4 包），保持至少 200 ms 并经过一轮。
+- 最小 RTT 与 BBRv3 一样用两级窗口。短窗口为 5 秒（`min_rtt_win_ms` 的一半），无刷新时尝试 ProbeRTT。空闲后的首个样本会刷新它，突发流量不会一开始就进入 ProbeRTT。长窗口默认 10 秒，过期时取短窗口的结果，不取带排队的样本。ProbeRTT 降至半个 BDP（至少 4 包），保持至少 200 ms 并经过一轮。
 - ECN 反馈按轮处理，见下节。
 - 通用内核缺少 Google 补丁的逐包丢包快照，使用 TCP 计数器与 ACK 交付样本按轮近似。未移植逐包损失归因。控制状态放在 104 字节的 TCP 私有区内，跨连接只复用历史速率。
 
@@ -129,14 +129,14 @@ tcp-congestion:
 
 钩子 `hook.bpf.c` 处理两个 TCP 层 setsockopt。
 
-- `CBCC_OPT`（0x4342）：`struct cbcc_opt`（32 字节），含节点作用域、网络代次、Brutal 速率与增益、热启动开关，见 `cbcc.h`。calibox 在设置 `TCP_CONGESTION` 之前发出，init 即可读到。带 `bbr-overrides` 时发送 136 字节的 `struct cbcc_opt_v2`（`cbcc_opt` + `cbcc_override { profile, mask, values }`），按位掩码写入逐连接固定的 `BPF_MAP_TYPE_SK_STORAGE`（`cbcc_tune`，`unload.sh --purge` 会一并删除 `/sys/fs/bpf/cbcc_tune`），在 `TCP_CONGESTION` 初始化时与所选档位合并为该套接字快照，之后不受 `ctl.py set` 影响，也不改动共享档位表。重新发送 32 字节 `cbcc_opt` 会清除该套接字待生效的覆盖项。
+- `CBCC_OPT`（0x4342）：`struct cbcc_opt`（32 字节），含节点作用域、网络标识、Brutal 速率与增益、热启动开关，见 `cbcc.h`。calibox 在设置 `TCP_CONGESTION` 之前发出，init 即可读到。带 `bbr-overrides` 时发送 136 字节的 `struct cbcc_opt_v2`（`cbcc_opt` + `cbcc_override { profile, mask, values }`），按位掩码写入逐连接固定的 `BPF_MAP_TYPE_SK_STORAGE`（`cbcc_tune`，`unload.sh --purge` 会一并删除 `/sys/fs/bpf/cbcc_tune`），在 `TCP_CONGESTION` 初始化时与所选档位合并为该套接字快照，之后不受 `ctl.py set` 影响，也不改动共享档位表。重新发送 32 字节 `cbcc_opt` 会清除该套接字待生效的覆盖项。
 - `TCP_BRUTAL_PARAMS`（23301）：tcp-brutal 的 `{u64 rate; u32 cwnd_gain}`，也接受 v2 的 20 字节结构但要求 `group_id` 为 0。只在套接字正在使用 `cb_brutal` 时消费，否则透传，内核 tcp-brutal 模块照常工作。
 
 编译时 `make BRUTAL_NAME=brutal` 可让 `cb_brutal` 以 `brutal` 名义注册，sing-box、mihomo 的 TCP Brutal 不装内核模块也能用。此时不要同时加载 tcp-brutal 模块。
 
 ## 热启动
 
-- 按（节点作用域、网络代次、对端 IP）记录峰值，默认最多 128 条，按 LRU 淘汰，不设过期。
+- 按（节点作用域、网络标识、对端 IP）记录峰值，节点作用域由入站或出站的节点名得出，网络标识由启动时的网络状态与之后的变化次数得出，网络不变时重启或重载仍能沿用。默认最多 128 条，按 LRU 淘汰，不设过期。
 - srtt 在 2–500 ms 时，以发送峰值为 P。仅有接收历史时取接收峰值的 1/4。P 受套接字最大 pacing 限制。起始 pacing 和窗口分别按 P × `warm_pacing_pct` / 100 和 P × srtt × `warm_bdp_pct` / 100 / MSS 推算，只提高初值。两项百分比独立。发送上限 `warm_cwnd_cap=0` 仍遵守 TCP 的 cwnd clamp，接收历史单独限幅。同一路径每两个 RTT 只允许一条连接试发。
 - 丢包、超时、排队（srtt 超过最小 RTT 的 125% 加 2 ms）、Startup 结束或经过 `warm_rounds` 轮后，pacing 交回模型。
 - 每轮开始时用 BBR 最大带宽估计只升不降地更新发送峰值。连接关闭时用接收自动调优的估计更新接收峰值。
@@ -169,3 +169,5 @@ x86-64 隔离 VM（主线 5.15、5.19、6.1、6.6、6.12，100 Mbit/s、20 ms �
 上表在按档位区分 ECN 参数之前测得，standard 的参数未变。之后修复了 5.15 版冷启动时多计一轮的问题（conservative 会提前退出 Startup，只有约 30–36 Mbit/s），清空历史后四次冷启动均为 90–92 Mbit/s，与 6.12 一致。`ecn: off` 时 `fq_codel` 下 RTT 由约 23 ms 升至 41–44 ms，吞吐没有提高。
 
 7.3 用 CachyOS 7.3.9 和主线 7.3.10 在 VM 中实测：无丢包 95.5 Mbit/s，1% 丢包 55–87 Mbit/s（`cubic` 8–9），经典 ECN 下 standard 88–89 Mbit/s 且无重传，限速和 Brutal 与上表一致。1 ms 路径上 AccECN 协商成功，四档均约 95 Mbit/s 且无重传。`ctl.py` 在 5.15、6.1、6.12 和两个 7.3 内核上验证过修改会影响流量。此前 7.x 上加载器找不到参数表（映射名为 `cc.data`），`ctl.py` 不可用，现已修复。arm64 未测。未在公网测试。升级时先用旧版 unload.sh 卸载并保留历史，再加载新版。调参表已扩至四档，`lt_bw` 替换为 `loss_thresh_pct`，需配套更新 ctl.py。
+
+改用两级最小 RTT 窗口后，在 5.15、5.19、6.1、6.6、6.12、7.3.10 的 VM 中用内置加载器从旧版替换到新版并复测。每 6.5 秒发送 1 秒的 `cb_bbr` 连接，旧版 18 次突发（不计首次）中有 11 次窗口减半，约 84–86 Mbit/s；新版没有出现，约 95 Mbit/s。持续传输 12 秒为 92.1–92.6 Mbit/s，Brutal 与限速不变。
