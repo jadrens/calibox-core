@@ -641,7 +641,7 @@ pub async fn accept_standard(
 }
 
 pub async fn serve_udp_stream(
-    mut stream: calibox_transport::Stream,
+    stream: &mut calibox_transport::Stream,
     flow: Flow,
     handler: Arc<dyn Handler>,
 ) -> Result<()> {

@@ -15,6 +15,8 @@ use tokio::{
 };
 
 pub(crate) const HALF_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const DRAIN_LIMIT: usize = 256 * 1024;
 
 #[derive(Clone, Default)]
 pub(crate) struct HalfCloseActivity(Arc<AtomicU64>);
@@ -135,6 +137,26 @@ where
             wait_half_close_idle(first, &activity).await
         }
     }
+}
+
+/// Ends a connection that will not be relayed. Dropping it while the peer is
+/// still sending makes the kernel answer with a bare RST, so what arrives
+/// after our FIN is read and discarded, up to a fixed time and size.
+pub(crate) async fn close_gracefully(mut stream: impl AsyncRead + AsyncWrite + Unpin) {
+    let _ = timeout(DRAIN_TIMEOUT, async {
+        stream.shutdown().await?;
+        let mut data = vec![0; 8192];
+        let mut left = DRAIN_LIMIT;
+        while left > 0 {
+            let n = stream.read(&mut data).await?;
+            if n == 0 {
+                break;
+            }
+            left = left.saturating_sub(n);
+        }
+        std::io::Result::Ok(())
+    })
+    .await;
 }
 
 async fn copy_half(
