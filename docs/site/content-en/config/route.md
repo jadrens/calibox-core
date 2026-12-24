@@ -111,9 +111,9 @@ Rules are checked once per connection, not for every packet. All later packets u
 
 | | TCP connection | UDP session |
 | --- | --- | --- |
-| Identified by | Source IP and port, destination IP and port | The same |
-| Starts with | The TCP handshake | The first packet with new addresses |
-| Ends with | The connection is closed | No packets in either direction for [`udp-session-idle-secs`](/docs/config/perf/#udp-session-idle-secs) |
+| Identified by | `Source IP` `Source port` `Destination IP` `Destination port` | `Source IP` `Source port` `Destination IP` `Destination port` |
+| Starts with | `SYN` | The first packet with a new combination of these |
+| Ends with | `FIN` from both sides, or `RST` | No packets in either direction for [`udp-session-idle-secs`](/docs/config/perf/#udp-session-idle-secs) |
 
 An app that sends UDP to three servers from one port has three sessions. Each is checked on its own and can use a different outbound. With `DIRECT`, they normally still share one outgoing port (FullCone NAT).
 

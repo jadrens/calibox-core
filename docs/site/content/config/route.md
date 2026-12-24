@@ -111,9 +111,9 @@ route:
 
 | | TCP 连接 | UDP 会话 |
 | --- | --- | --- |
-| 识别依据 | 源 IP 和端口、目标 IP 和端口 | 相同 |
-| 开始 | TCP 握手 | 第一个使用新地址组合的数据包 |
-| 结束 | 连接关闭 | 双向都没有数据包的时间达到 [`udp-session-idle-secs`](/docs/config/perf/#udp-session-idle-secs) |
+| 识别依据 | `源 IP` `源端口` `目标 IP` `目标端口` | `源 IP` `源端口` `目标 IP` `目标端口` |
+| 开始 | `SYN` | 第一个使用新组合的数据包 |
+| 结束 | 双方发送 `FIN`，或任意一方发送 `RST` | 双向都没有数据包的时间达到 [`udp-session-idle-secs`](/docs/config/perf/#udp-session-idle-secs) |
 
 应用从同一端口向三台服务器发送 UDP 时，会有三个会话．每个会话单独检查规则，可以使用不同的出站．使用 `DIRECT` 时，它们通常仍共用一个对外端口（FullCone NAT）．
 
