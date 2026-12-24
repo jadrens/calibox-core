@@ -103,6 +103,37 @@ On Android, `PROCESS-PATH` and `PROCESS-PATH-REGEX` are accepted but never match
 
 Any top-level rule can carry a bandwidth weight and a rate limit after `TARGET`, e.g. `DOMAIN,api.example.org,proxy,p100:l100MiB2`. See [qos](/docs/config/qos/).
 
+## When Rules Are Checked
+
+Rules are checked once per connection, not for every packet. All later packets use the same outbound.
+
+| | TCP connection | UDP session |
+| --- | --- | --- |
+| Identified by | Source IP and port, destination IP and port | The same |
+| Starts with | The TCP handshake | The first packet with new addresses |
+| Ends with | The connection is closed | No packets in either direction for [`udp-session-idle-secs`](/docs/config/perf/#udp-session-idle-secs) |
+
+An app that sends UDP to three servers from one port has three sessions. Each is checked on its own and can use a different outbound. With `DIRECT`, they normally still share one outgoing port (FullCone NAT).
+
+Pings through TUN are checked one by one, if [`forward-icmp`](/docs/config/tun/#forward-icmp) is `proxy`.
+
+### Reused UDP ports
+
+UDP has no signal for the start or the end of a session. Two cases can therefore not be told apart:
+
+- An app closes a port, and another app uses the same port for the same destination before the session has expired. Its packets join the old session and keep its outbound.
+- Two sockets share a port with `SO_REUSEPORT` and send to the same destination. They are one session. On Linux, the process is unknown if several sockets fit, so `PROCESS-*`, `UID` and `GID` rules do not match.
+
+Different destinations are never mixed up. In `hy2`, the client also sends a session ID, so two apps with the same port stay separate.
+
+### What never reaches `route`
+
+- Traffic that bypasses TUN, such as `route-exclude-address`, `exclude-uid` and, by default, the local network.
+- DNS queries that the core answers itself, see [`enable-dns-hijack`](/docs/config/dns/). Its own queries to `ns` follow [`dns-route`](/docs/config/dns/#dns-route).
+- Connections of the core itself, such as those to proxy servers.
+
+If a rule is changed through the API, open connections keep their outbound. If another outbound is selected in a group, [`switch-behavior`](/docs/config/group/) decides what happens to them.
+
 ## Order and Speed
 
 The first matching rule decides. Information is only looked up when a connection reaches a rule that needs it, so put rules without a lookup first:
