@@ -1,27 +1,123 @@
 name: CI
 
+# main and dev run everything. Other branches run what they changed compared to main.
+# Run a test many times on a runner to look for random failures:
+#   gh workflow run ci.yml --ref <branch> -f repeat=<test name> -f package=calibox-dns
 on:
   push:
-    branches: [main, dev]
+    branches-ignore: ['bench/**']
   pull_request:
-    branches: [main, dev]
   workflow_dispatch:
+    inputs:
+      repeat:
+        description: Only run the tests with this name, many times
+        default: ''
+      package:
+        description: Package of these tests
+        default: calibox-core
+      count:
+        description: Number of runs
+        default: '100'
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name }}-${{ github.ref }}-${{ inputs.repeat }}
+  cancel-in-progress: ${{ github.ref_name != 'main' && github.ref_name != 'dev' }}
 
 env:
   RUST_VERSION: 1.96.0
   CARGO_TERM_COLOR: never
+  # Smaller and faster to build. Panics still show file and line.
+  CARGO_PROFILE_DEV_DEBUG: '0'
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  workspace:
+  changes:
+    # Branches of this repository already run on push.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.diff.outputs.rust }}
+      dashboard: ${{ steps.diff.outputs.dashboard }}
+      docs: ${{ steps.diff.outputs.docs }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - id: diff
+        env:
+          REPEAT: ${{ inputs.repeat }}
+          ALL: ${{ github.event_name == 'workflow_dispatch' || github.ref_name == 'main' || github.ref_name == 'dev' }}
+        run: |
+          rust=false dashboard=false docs=false
+          if [ -n "$REPEAT" ]; then
+            :
+          elif [ "$ALL" = true ]; then
+            rust=true dashboard=true docs=true
+          else
+            files=$(git diff --name-only origin/main...HEAD)
+            echo "$files"
+            changed() { grep -qE "$1" <<< "$files"; }
+            if changed '^\.github/workflows/ci\.yml$'; then rust=true dashboard=true docs=true; fi
+            if changed '^dashboard/'; then dashboard=true; fi
+            if changed '^docs/'; then docs=true; fi
+            # The complete example is documentation, but the core checks it.
+            if changed '^docs/site/public/examples/' || grep -qvE '^(docs|dashboard|\.github)/|\.md$|^$' <<< "$files"; then rust=true; fi
+          fi
+          printf '%s\n' "rust=$rust" "dashboard=$dashboard" "docs=$docs" | tee -a "$GITHUB_OUTPUT"
+
+  # Builds that no test covers: benches, examples, the optional feature and the Android app's core.
+  check:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target aarch64-linux-android
+          rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@v2
+      - name: All targets
+        run: cargo check --workspace --all-targets --locked
+      - name: Flight recorder
+        run: cargo check --features flight-recorder --locked
+      - name: Android
+        run: |
+          bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          export CC_aarch64_linux_android="$bin/aarch64-linux-android26-clang"
+          export CXX_aarch64_linux_android="$bin/aarch64-linux-android26-clang++"
+          export AR_aarch64_linux_android="$bin/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+          cargo check --target aarch64-linux-android --locked
+
+  # Every test counts. Fix a test that fails at random instead of repeating or skipping it.
+  test:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    name: test (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: core, packages: '-p calibox-core' }
+          - { name: crates, packages: '--workspace --exclude calibox-core --exclude calibox-adtp' }
+          # The end-to-end tests measure timing, so they run one by one.
+          - { name: adtp, packages: '-p calibox-adtp', serial: adtp_e2e }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,20 +125,32 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
       - uses: Swatinem/rust-cache@v2
-      - name: Check all targets
-        run: cargo check --workspace --all-targets --locked
+        with:
+          key: ${{ matrix.name }}
       # The ICMP tests open unprivileged ping sockets, which the runner image disables.
       - name: Allow unprivileged ICMP sockets
         run: sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
-      - name: Test (all crates except ADTP)
-        run: cargo test --workspace --exclude calibox-adtp --locked --no-fail-fast
+      - name: Build
+        run: cargo test ${{ matrix.packages }} --locked --no-run
+      - name: Test
+        if: ${{ !matrix.serial }}
+        run: cargo test ${{ matrix.packages }} --locked --no-fail-fast
+      - name: Complete example
+        if: ${{ !cancelled() && matrix.name == 'core' }}
+        run: target/debug/calibox-core --check -c examples/linux.yaml
+      - name: Unit tests
+        if: ${{ matrix.serial }}
+        run: cargo test ${{ matrix.packages }} --lib --locked --no-fail-fast
+      - name: End-to-end tests
+        if: ${{ !cancelled() && matrix.serial }}
+        run: cargo test ${{ matrix.packages }} --test ${{ matrix.serial }} --locked --no-fail-fast -- --test-threads=1
 
-  adtp:
+  # Ignored tests that need root and their own network: TUN routes, nftables and TPROXY.
+  netns:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      # Timing-sensitive; passes about two runs in three, before and after recovery v2.
-      FLAKY: e2e_retransmit_rx_hint_on_reply_and_reconnect
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -50,19 +158,57 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
       - uses: Swatinem/rust-cache@v2
-      - name: Unit tests
-        run: cargo test -p calibox-adtp --lib --locked
-      - name: End-to-end tests (serial)
-        run: cargo test -p calibox-adtp --test adtp_e2e --locked -- --test-threads=1 --skip "$FLAKY"
-      - name: Flaky end-to-end test (up to 5 attempts)
+      - name: Build
         run: |
-          for i in 1 2 3 4 5; do
-            cargo test -p calibox-adtp --test adtp_e2e --locked -- "$FLAKY" && exit 0
-            echo "::warning::$FLAKY failed on attempt $i"
+          cargo test -p calibox-tun --test netns -p calibox-inbound --test inbound --locked --no-run --message-format=json |
+            jq -r 'select(.executable != null) | .executable' > tests.txt
+          cat tests.txt
+          [ "$(wc -l < tests.txt)" = 2 ]
+      - name: Test
+        run: |
+          failed=0
+          while read -r test; do
+            for name in $("$test" --ignored --list --format terse | sed -n 's/: test$//p'); do
+              sudo unshare --net sh -c 'ip link set lo up && exec "$@"' sh "$test" --ignored --exact "$name" || failed=1
+            done
+          done < tests.txt
+          exit $failed
+
+  repeat:
+    if: inputs.repeat != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      REPEAT: ${{ inputs.repeat }}
+      PACKAGE: ${{ inputs.package }}
+      COUNT: ${{ inputs.count }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      - name: Repeat
+        run: |
+          sudo sysctl -qw net.ipv4.ping_group_range="0 2147483647"
+          cargo test -p "$PACKAGE" --locked --no-run
+          failed=0
+          for i in $(seq "$COUNT"); do
+            if ! cargo test -q -p "$PACKAGE" --locked -- "$REPEAT" > run.txt 2>&1; then
+              failed=$((failed + 1))
+              [ $failed -gt 3 ] || cat run.txt
+            fi
           done
-          exit 1
+          grep -E "^test result: .* [1-9][0-9]* passed|FAILED" run.txt || { echo "no test is named $REPEAT"; exit 1; }
+          echo "$REPEAT failed $failed of $COUNT runs" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ $failed = 0 ]
 
   dashboard:
+    needs: changes
+    if: needs.changes.outputs.dashboard == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
@@ -76,4 +222,22 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
       - run: bun run lint
+      - run: bun run build
+
+  docs:
+    needs: changes
+    # Deploy Docs builds main.
+    if: needs.changes.outputs.docs == 'true' && github.ref_name != 'main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: docs/site
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
       - run: bun run build
