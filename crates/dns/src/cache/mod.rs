@@ -231,17 +231,18 @@ where
     before - entries.len()
 }
 
-/// Shrink `entries` backing allocation when capacity is significantly larger than length.
-/// Returns `true` only if `shrink_to_fit()` actually reduced backing capacity.
-pub(super) fn shrink_map_if_excess<K, V>(entries: &mut HashMap<K, V>) -> bool
+/// Shrinks the allocation of `entries` if it is much larger than needed. `allocated` is its
+/// size, the highest `capacity()` after an insert. `capacity()` alone does not tell: it leaves
+/// out slots of removed entries that are not reusable yet, depending on the random hash seed.
+/// Returns whether memory was released.
+pub(super) fn shrink_map_if_excess<K, V>(entries: &mut HashMap<K, V>, allocated: &mut usize) -> bool
 where
     K: Eq + Hash,
 {
-    let threshold = entries.len().saturating_mul(2).saturating_add(8);
-    if entries.capacity() > threshold {
-        let cap_before = entries.capacity();
-        entries.shrink_to_fit();
-        return entries.capacity() < cap_before;
+    if *allocated <= entries.len().saturating_mul(2).saturating_add(8) {
+        return false;
     }
-    false
+    entries.shrink_to_fit();
+    *allocated = entries.capacity();
+    true
 }

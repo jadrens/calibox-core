@@ -1,4 +1,5 @@
-// Adapted from shoes 0.3.2 (MIT), see ../LICENSE.
+// SPDX-License-Identifier: MIT
+// Adapted from cfal/shoes 0.3.2, Copyright (c) 2021-2023 Alex Lau. See ../LICENSE.
 // TLS 1.3 AEAD encryption/decryption using aws-lc-rs.
 // Record framing is handled by reality_records.rs.
 

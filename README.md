@@ -247,6 +247,11 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 
 本地反复调试优化版时用 `cargo build --profile release-fast --locked`，它关闭 LTO 并启用增量编译，改动后重编快得多。二进制略大，性能未做对比，发布和跑基准仍用 `--release`。产物在 `target/release-fast/calibox-core`。
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://jadrens.github.io/calibox-core/code-lines-dark.svg">
+  <img src="https://jadrens.github.io/calibox-core/code-lines-light.svg" width="720" alt="代码行数随提交历史的变化">
+</picture>
+
 ## 许可证
 
 Copyright 2026 Jadren
@@ -255,10 +260,12 @@ Copyright 2026 Jadren
 
 | 路径 | 许可证 |
 | --- | --- |
-| `crates/reality/` | [MIT](crates/reality/LICENSE) |
+| `crates/reality/`，其中改编自 [shoes](https://github.com/cfal/shoes) 的文件见 [THIRD-PARTY.md](crates/reality/THIRD-PARTY.md) | [MIT](crates/reality/LICENSE) |
 | `crates/dirtls/` | [MPL-2.0](crates/dirtls/LICENSE) |
-| `crates/hy2/` 中标注 MPL-2.0 的文件 | [MPL-2.0](crates/hy2/LICENSE-MPL-2.0) |
+| `crates/hy2/` 中的拥塞控制和 `chrome.rs`，改编自 [xray-rust](https://github.com/aimalygin/xray-rust)，见 [THIRD-PARTY.md](crates/hy2/THIRD-PARTY.md) | [MPL-2.0](crates/hy2/LICENSE-MPL-2.0) |
+| `crates/hy2/src/dispatch.rs`，改编自 [h3-quinn](https://github.com/hyperium/h3) | [MIT](crates/hy2/LICENSE-MIT-h3) |
 | `crates/adtp/bpf/` | GPL-2.0 或 MIT |
 | `tools/tcp-cc/` 中的 eBPF 代码，及其编译产物 `crates/tcp-cc/bpf/` | GPL-2.0 |
 | `tools/sock-owner/` 中的 eBPF 代码，及其编译产物 `crates/sock-owner/bpf/` | GPL-2.0 |
-| `dashboard/` | MIT |
+| `dashboard/`，基于 [Yacd](https://github.com/haishanh/yacd) | [MIT](dashboard/LICENSE) |
+| `tools/code-lines/PatrickHandSC.woff2`，[Patrick Hand SC](https://fonts.google.com/specimen/Patrick+Hand+SC) 字体的子集 | [OFL-1.1](tools/code-lines/OFL.txt) |

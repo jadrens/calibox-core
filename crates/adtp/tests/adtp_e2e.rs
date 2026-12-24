@@ -1500,42 +1500,84 @@ async fn segmented_fallback_requeues_partial_send() {
     srv.abort();
 }
 
-/// Delay server feedback without serializing the forward data path.
-#[tokio::test]
+type Timed = (tokio::time::Instant, Vec<u8>);
+
+/// One end of an in-memory link of 8 MB/s and 20 ms each way. With a paused clock the speed of
+/// the computer does not matter.
+struct LinkEnd {
+    local: SocketAddr,
+    peer: SocketAddr,
+    busy_until: Mutex<tokio::time::Instant>,
+    tx: mpsc::UnboundedSender<Timed>,
+    rx: tokio::sync::Mutex<(mpsc::UnboundedReceiver<Timed>, Option<Timed>)>,
+}
+
+impl LinkEnd {
+    fn pair(a: SocketAddr, b: SocketAddr) -> (Arc<Self>, Arc<Self>) {
+        let (to_b, from_a) = mpsc::unbounded_channel();
+        let (to_a, from_b) = mpsc::unbounded_channel();
+        let end = |local, peer, tx, rx| {
+            Arc::new(Self {
+                local,
+                peer,
+                busy_until: Mutex::new(tokio::time::Instant::now()),
+                tx,
+                rx: tokio::sync::Mutex::new((rx, None)),
+            })
+        };
+        (end(a, b, to_b, from_b), end(b, a, to_a, from_a))
+    }
+}
+
+impl PacketCarrier for LinkEnd {
+    fn max_inner_payload(&self, link_mtu: usize, _is_ipv6: bool) -> usize {
+        link_mtu - 28
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        Ok(self.local)
+    }
+
+    fn send_inner<'a>(&'a self, _dst: SocketAddr, packet: &'a [u8]) -> CarrierFuture<'a, ()> {
+        let mut busy_until = self.busy_until.lock().unwrap();
+        *busy_until = tokio::time::Instant::now().max(*busy_until)
+            + Duration::from_nanos(packet.len() as u64 * 125);
+        let _ = self.tx.send((*busy_until + Duration::from_millis(20), packet.to_vec()));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn recv_inner<'a>(&'a self, buf: &'a mut [u8]) -> CarrierFuture<'a, (usize, SocketAddr)> {
+        Box::pin(async move {
+            let mut guard = self.rx.lock().await;
+            let (rx, next) = &mut *guard;
+            if next.is_none() {
+                *next = Some(rx.recv().await.ok_or(io::ErrorKind::BrokenPipe)?);
+            }
+            // The packet stays in `next` if this future is dropped while waiting.
+            tokio::time::sleep_until(next.as_ref().unwrap().0).await;
+            let (_, packet) = next.take().unwrap();
+            buf[..packet.len()].copy_from_slice(&packet);
+            Ok((packet.len(), self.peer))
+        })
+    }
+}
+
+/// The receiver of a request learns its rate and starts the reply with it.
+#[tokio::test(start_paused = true)]
 async fn e2e_retransmit_rx_hint_on_reply_and_reconnect() {
     tokio::time::timeout(Duration::from_secs(15), async {
-        let mut server = base_server_config("127.0.0.1:0".parse().unwrap());
+        let (client_addr, addr) = (
+            "10.0.0.1:1000".parse().unwrap(),
+            "10.0.0.2:2000".parse().unwrap(),
+        );
+        let (client_link, server_link) = LinkEnd::pair(client_addr, addr);
+        let mut server = base_server_config(addr);
         server.mode = AdtpMode::Retransmit;
-        let listener = AdtpListener::bind(server).await.unwrap();
-        let addr = listener.local_addr();
-        let relay = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let mut client = base_client_config(relay.local_addr().unwrap());
+        let listener = AdtpListener::with_carrier(server, server_link).unwrap();
+        let mut client = base_client_config(addr);
         client.mode = AdtpMode::Retransmit;
         client.congestion.rx_warm_start = false;
-        let pool = AdtpClientPool::new(client).unwrap();
-        let (tx, mut rx) = mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>, SocketAddr)>();
-        let send = relay.clone();
-        let delayed = tokio::spawn(async move {
-            while let Some((deadline, pkt, peer)) = rx.recv().await {
-                tokio::time::sleep_until(deadline).await;
-                send.send_to(&pkt[..], peer).await.unwrap();
-            }
-        });
-        let forward = tokio::spawn(async move {
-            let mut buf = [0u8; 2048];
-            let mut peer = None;
-            loop {
-                let (n, src) = relay.recv_from(&mut buf).await.unwrap();
-                if src == addr {
-                    let deadline = tokio::time::Instant::now() + Duration::from_millis(40);
-                    tx.send((deadline, buf[..n].to_vec(), peer.unwrap()))
-                        .unwrap();
-                } else {
-                    peer = Some(src);
-                    relay.send_to(&buf[..n], addr).await.unwrap();
-                }
-            }
-        });
+        let pool = AdtpClientPool::with_carrier(client, client_link).unwrap();
         let conn = pool.connect().await.unwrap();
         let remote = listener.accept().await.unwrap();
         assert!(!remote.stats().rx_warm_started);
@@ -1569,8 +1611,6 @@ async fn e2e_retransmit_rx_hint_on_reply_and_reconnect() {
         assert!(remote.stats().path_cache_hit && remote.stats().rx_warm_started);
         assert!(!again.stats().rx_warm_started);
         again.close(0, "done");
-        forward.abort();
-        delayed.abort();
     })
     .await
     .unwrap();

@@ -6,6 +6,7 @@ mod monitor;
 mod socket;
 mod tcp_cc;
 mod tcp_cc_config;
+mod tfo_config;
 #[cfg(test)]
 mod tests;
 
@@ -34,3 +35,4 @@ pub use tcp_cc::{
     apply_tcp_congestion, congestion_scope,
 };
 pub use tcp_cc_config::TcpCongestionConfig;
+pub use tfo_config::WithTfo;

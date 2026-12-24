@@ -1,12 +1,14 @@
 //! End-to-end verification of `perf` runtime/socket/datapath tuning options and `/configs` snapshot exposure.
 #![cfg(target_os = "linux")]
 
+mod common;
+
 use anyhow::{Result, ensure};
 use serde_json::Value;
 use std::{net::SocketAddr, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     process::Command,
     sync::Mutex,
     time::timeout,
@@ -34,9 +36,9 @@ async fn get_configs_json(address: SocketAddr) -> Result<Value> {
 
 #[tokio::test]
 async fn perf_tuning_options_expose_in_configs_and_disable_tcp_splice_cleanly() -> Result<()> {
-    let socks_probe = TcpListener::bind("127.0.0.1:0").await?;
-    let api_probe = TcpListener::bind("127.0.0.1:0").await?;
-    let echo = TcpListener::bind("127.0.0.1:0").await?;
+    let socks_probe = common::reserve()?;
+    let api_probe = common::reserve()?;
+    let echo = common::listen().await?;
     let socks_addr = socks_probe.local_addr()?;
     let api_addr = api_probe.local_addr()?;
     let echo_addr = echo.local_addr()?;

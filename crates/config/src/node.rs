@@ -158,6 +158,12 @@ impl Node {
         self.options.get(key)
     }
 
+    /// The ports a Hysteria 2 node hops between.
+    pub fn hop_ports(&self) -> Option<&str> {
+        let quic = self.options.get("quic").filter(|_| self.kind == "hy2")?;
+        quic.get("hop-ports").and_then(Value::as_str)
+    }
+
     pub fn transport_type(&self) -> Option<&str> {
         self.options
             .get("transport")

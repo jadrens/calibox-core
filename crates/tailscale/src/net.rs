@@ -31,7 +31,7 @@ pub(crate) struct Net {
 impl Net {
     pub(crate) fn new(config: &Config) -> Result<Self> {
         let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        if let Some(path) = &config.ca {
+        if let Some(path) = &config.ca_file {
             let before = roots.len();
             let read = || CertificateDer::pem_file_iter(path);
             for cert in read().with_context(|| format!("cannot read {}", path.display()))? {

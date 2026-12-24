@@ -382,8 +382,7 @@ inbounds:
     type: https
     listen: '127.0.0.1:17892'
     tls:
-      cert: ""
-      key: ""
+      certs: [{ cert-file: "", key-file: ./a.key }]
   - name: ss-in
     type: ss
     listen: '127.0.0.1:17895'
@@ -403,8 +402,8 @@ route:
     .unwrap();
     assert_eq!(cfg.config.data_dir, Some(PathBuf::from(".")));
     let tls = cfg.inbounds[0].node.options["tls"].as_object().unwrap();
-    assert_eq!(tls["cert"], "");
-    assert_eq!(tls["key"], "");
+    assert_eq!(tls["certs"][0]["cert-file"], "");
+    assert_eq!(tls["certs"][0]["key-file"], "././a.key");
     let plugin_opts = cfg.inbounds[1].node.options["transport"]["config"]
         .as_object()
         .unwrap();
@@ -445,7 +444,7 @@ route: ['MATCH,DIRECT']
         parse(
             r#"
 inbounds:
-  - { name: hy2-in, type: hy2, listen: '0.0.0.0:54443', hop-ports: '20000-20010,54443' }
+  - { name: hy2-in, type: hy2, listen: '0.0.0.0:54443', quic: { hop-ports: '20000-20010,54443' } }
   - { name: ss-in, type: ss2022, listen: '127.0.0.1:20005', enable-udp: true }
 route: ['MATCH,DIRECT']
 "#
@@ -457,7 +456,7 @@ route: ['MATCH,DIRECT']
         parse(
             r#"
 inbounds:
-  - { name: hy2-in, type: hy2, listen: '0.0.0.0:54443', hop-ports: '20000-20010,54443' }
+  - { name: hy2-in, type: hy2, listen: '0.0.0.0:54443', quic: { hop-ports: '20000-20010,54443' } }
 route: ['MATCH,DIRECT']
 "#
         )

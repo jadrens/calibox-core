@@ -56,7 +56,7 @@ impl Control for Mock {
         json!({"mode":"rule","mixed-port":7890,"secret":String::new(),
                "persist-runtime-config":true,"persisted-overrides-count":2,
                "dns": {
-                   "ns":["https://dns.example.test/private?ca=local.pem", "system", "tls://[::1]:853?sni=dns.test", "invalid"],
+                   "ns":["https://dns.example.test/private?ca-file=local.pem", "system", "tls://[::1]:853?sni=dns.test", "invalid"],
                    "base-ns":["local", "127.0.0.1:5353", "::1", null],
                    "proxy-ns":["https://dns.example.test/proxy?sni=dns.test", "1.1.1.1"],
                    "update-ns":["tls://223.5.5.5:853", null]
@@ -81,7 +81,7 @@ impl Control for Mock {
                 {
                     "key": "dns.ns",
                     "category": "dns",
-                    "value": ["https://dns.example.test/secret-token?ca=local.pem", "1.1.1.1"],
+                    "value": ["https://dns.example.test/secret-token?ca-file=local.pem", "1.1.1.1"],
                     "base_value": ["https://base.example.test/private?foo=1"],
                     "active": true,
                     "updated_at": 1700000001

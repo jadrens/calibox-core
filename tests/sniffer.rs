@@ -1,4 +1,6 @@
 //! End-to-end sniffer verification through the actual CLI, SOCKS5 TCP/UDP, and controller API.
+mod common;
+
 use aes::Aes128;
 use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
 use aes_gcm::{AeadInPlace, Aes128Gcm, Nonce};
@@ -17,7 +19,7 @@ use tokio::{
 };
 
 async fn reserve() -> Result<TcpListener> {
-    Ok(TcpListener::bind("127.0.0.1:0").await?)
+    Ok(common::listen().await?)
 }
 
 async fn api(address: SocketAddr, method: &str, path: &str, body: &str) -> Result<String> {
@@ -277,8 +279,8 @@ async fn sniffer_tls_http_quic_timeout_and_api_toggle() -> Result<()> {
 }
 
 async fn exercise() -> Result<()> {
-    let socks = reserve().await?;
-    let api_listener = reserve().await?;
+    let socks = common::reserve()?;
+    let api_listener = common::reserve()?;
     let up_tls = reserve().await?;
     let up_http = reserve().await?;
     let up_fallback = reserve().await?;

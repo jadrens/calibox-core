@@ -93,7 +93,10 @@ impl ConnDriver {
 
         match &mut self.ctrl {
             ModeController::Retransmit { cc, .. } => {
-                if has_data_frame {
+                // Resent window updates do not start the data. They come while still receiving,
+                // before the rate is known.
+                let started = self.rx_sampler.as_ref().is_none_or(|rx| rx.tx_started);
+                if has_new_data || (has_data_frame && started) {
                     if let Some(rx) = &mut self.rx_sampler
                         && !rx.tx_started
                     {

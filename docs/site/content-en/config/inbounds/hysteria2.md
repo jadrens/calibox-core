@@ -19,10 +19,10 @@ inbounds:
       # - user: alice                           # Or refer to the top-level users
     # enable-udp: true                          # Relay UDP. Default: true
     # udp-idle-timeout: 60                      # Seconds, 2-600. Default: 60
-    # enable-zero-rtt: false                    # Accept data in the first packet. Default: false
-    # hop-ports: '20000-20010'                  # More ports for port hopping. Default: none
     <!-- quote: yaml-hy2-quic -->
     #   disable-chrome-parrot: true             # Only for clients, so only true is possible. Default: true
+    #   enable-zero-rtt: false                  # Accept data in the first packet. Default: false
+    #   # hop-ports: '20000-20010'              # More ports for port hopping. Default: none
 
     tls:                                          # Required
       <!-- quote: yaml-tls-server -->
@@ -81,14 +81,6 @@ Whether to relay UDP over QUIC Datagrams. Default value is `true`.
 **`udp-idle-timeout`**: `integer`
 
 The idle timeout of UDP sessions, in seconds. Default value is `60`. The valid range is `2–600`. `0` uses the default.
-
-**`enable-zero-rtt`**: `boolean`
-
-Whether to accept 0-RTT from clients. Default value is `false`. When enabled, a client that holds a session ticket can send authentication and its first data together with the `ClientHello`.
-
-**`hop-ports`**: `string`
-
-Additional ports to listen on for port hopping, such as `'20000-20010'`. Optional. At most `256` sockets are allowed.
 
 **`tls`**: [`object`](#tls)
 
@@ -166,3 +158,11 @@ security:
 **`disable-chrome-parrot`**: `boolean`
 
 Whether to disable the Chrome fingerprint. On the server it must be `true` or omitted, because the fingerprint only applies to clients.
+
+**`enable-zero-rtt`**: `boolean`
+
+Whether to accept 0-RTT from clients. Default value is `false`. When enabled, a client that holds a session ticket can send authentication and its first data together with the `ClientHello`.
+
+**`hop-ports`**: `string`
+
+Additional ports to listen on for port hopping, such as `'20000-20010'`. Optional. At most `256` sockets are allowed.
