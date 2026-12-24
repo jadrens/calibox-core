@@ -9,11 +9,11 @@ use crate::{
     relay::{close_gracefully, copy_bidirectional_half_close, relay_tls},
     splice::Identity,
     tls,
-    transport::{self, Connection},
+    transport::{self, Connection, Transport},
     vision::Seed,
     vless, ws, xhttp,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use calibox_reality::{RealityServerConfig, RealityServerConnection, in_place::InPlace};
 use calibox_transport::{Flow, Handler, Stream};
 use std::{
@@ -25,10 +25,13 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    time::timeout,
+    time::{timeout, timeout_at},
 };
 use x25519_dalek::StaticSecret;
 
+/// How long a splice attempt waits for its target before the server answers by
+/// itself. Clients redial after 10 s, counted from when they sent the hello.
+const SPLICE_ANSWER: Duration = Duration::from_secs(7);
 const TARGET_CACHE_TTL: Duration = Duration::from_secs(300);
 const TARGET_CACHE_ERROR_TTL: Duration = Duration::from_secs(30);
 const TARGET_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
@@ -283,6 +286,14 @@ pub(crate) fn prepare_adtp_server_config(
         interface,
         calibox_transport::net::routing_mark(),
     )
+}
+
+/// Returns once the client has closed its connection. A client waiting for a
+/// ServerHello sends nothing, so there is no data in front of the end.
+async fn client_left(client: &TcpStream) {
+    if let Ok(1..) = client.peek(&mut [0]).await {
+        std::future::pending().await
+    }
 }
 
 impl Server {
@@ -691,24 +702,28 @@ impl Server {
         }
     }
 
-    /// Tells the client that its target cannot be reached. A connection closed
-    /// without a ServerHello looks like a broken splice and makes the client
-    /// redial, so finish the in-place handshake and end the stream inside it.
-    async fn refuse_splice(
+    /// Answers a splice attempt with this server's own handshake. The client
+    /// then reads the origin, or the end of the stream, through REALITY. A
+    /// connection closed without a ServerHello would make it redial instead.
+    async fn upgrade_in_place(
         client: TcpStream,
         hello: &[u8],
         ephemeral: [u8; 32],
         keys: Option<InPlace>,
-    ) {
-        let conn = keys.map(|keys| RealityServerConnection::in_place(hello, ephemeral, keys));
-        let Some(Ok(conn)) = conn else {
-            return close_gracefully(client).await;
+    ) -> Result<Transport> {
+        let conn = keys
+            .context("client offers no in-place upgrade")
+            .and_then(|keys| Ok(RealityServerConnection::in_place(hello, ephemeral, keys)?));
+        let conn = match conn {
+            Ok(conn) => conn,
+            Err(error) => {
+                close_gracefully(client).await;
+                return Err(error);
+            }
         };
-        if let Ok(Ok(stream)) =
-            timeout(HANDSHAKE, Connection::Server(conn).handshake(client)).await
-        {
-            close_gracefully(stream).await;
-        }
+        let transport = timeout(HANDSHAKE, Connection::Server(conn).handshake(client)).await??;
+        tracing::debug!("dirtls upgraded in place to REALITY");
+        Ok(transport)
     }
 
     async fn accept_reality(
@@ -734,22 +749,20 @@ impl Server {
                 && let Ok(opened) = identity.open(hello_bytes, &r.private, &r.tags)
                 && Self::remember(r, opened.ephemeral).is_ok()
             {
-                let session = handler
-                    .open_tcp(Flow {
-                        user: Some(opened.user),
-                        source,
-                        inbound,
-                        host: opened.host,
-                        port: opened.port,
-                        ingress: Default::default(),
-                    })
-                    .await;
-                let (mut stream, close) = match session {
-                    Ok(session) => session,
-                    Err(error) => {
-                        Self::refuse_splice(client, hello_bytes, opened.ephemeral, opened.upgrade)
-                            .await;
-                        return Err(error);
+                let deadline = tokio::time::Instant::now() + SPLICE_ANSWER;
+                let mut open = handler.open_tcp(Flow {
+                    user: Some(opened.user),
+                    source,
+                    inbound,
+                    host: opened.host,
+                    port: opened.port,
+                    ingress: Default::default(),
+                });
+                let session = tokio::select! {
+                    session = timeout_at(deadline, &mut open) => session,
+                    () = client_left(&client) => {
+                        tracing::debug!("client left before its target answered");
+                        return Ok(());
                     }
                 };
                 let seed = self
@@ -757,42 +770,64 @@ impl Server {
                     .values()
                     .find(|(user, _)| *user == opened.user)
                     .map(|(_, seed)| seed.clone());
+                let (id, keys, seed) = match (opened.upgrade, seed) {
+                    (Some(keys), Some(seed)) => (keys.vision, Some(keys), seed),
+                    _ => (Id::default(), None, Seed::default()),
+                };
+                let (mut stream, close) = match session {
+                    Ok(Ok(session)) => session,
+                    // The target failed, or it is still being dialed.
+                    session => {
+                        let transport =
+                            Self::upgrade_in_place(client, hello_bytes, opened.ephemeral, keys)
+                                .await;
+                        let (session, transport) = match (session, transport) {
+                            (Ok(session), transport) => (session, transport),
+                            (Err(_), Ok(transport)) => (open.await, Ok(transport)),
+                            (Err(_), Err(error)) => return Err(error),
+                        };
+                        let (mut stream, close) = match session {
+                            Ok(session) => session,
+                            Err(error) => {
+                                if let Ok(transport) = transport {
+                                    close_gracefully(transport).await;
+                                }
+                                return Err(error);
+                            }
+                        };
+                        let transport = transport?;
+                        return close
+                            .run_until_cancelled(async {
+                                stream.write_all(&opened.original).await?;
+                                vless::upgraded(transport, stream, id, seed, false, &[]).await
+                            })
+                            .await
+                            .unwrap_or(Ok(()));
+                    }
+                };
                 return close
                     .run_until_cancelled(async {
-                        let (Some(keys), Some(seed)) = (opened.upgrade, seed) else {
-                            stream.write_all(&opened.original).await?;
-                            let response =
-                                timeout(Duration::from_secs(6), server_hello(&mut stream))
-                                    .await??;
+                        stream.write_all(&opened.original).await?;
+                        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        let (mut response, kind) = tokio::select! {
+                            answer = read_probe_server_hello(&mut stream, left) => answer,
+                            () = client_left(&client) => {
+                                tracing::debug!("client left before its target answered");
+                                return Ok(());
+                            }
+                        };
+                        if kind == guard::Kind::Tls13 {
+                            finish_server_flight1(&mut stream, &mut response).await;
                             client.write_all(&response).await?;
                             return relay_tls(&mut client, &mut stream, handler.as_ref()).await;
-                        };
-                        stream.write_all(&opened.original).await?;
-                        let (mut response, kind) =
-                            read_probe_server_hello(&mut stream, Duration::from_secs(6)).await;
-                        match kind {
-                            guard::Kind::Tls13 => {
-                                finish_server_flight1(&mut stream, &mut response).await;
-                                client.write_all(&response).await?;
-                                relay_tls(&mut client, &mut stream, handler.as_ref()).await
-                            }
-                            // The origin connection and its first bytes are kept:
-                            // the client reads them through REALITY and Vision.
-                            guard::Kind::Retry | guard::Kind::Other => {
-                                let id = keys.vision;
-                                let conn = RealityServerConnection::in_place(
-                                    hello_bytes,
-                                    opened.ephemeral,
-                                    keys,
-                                )?;
-                                let transport =
-                                    timeout(HANDSHAKE, Connection::Server(conn).handshake(client))
-                                        .await??;
-                                tracing::debug!("dirtls upgraded in place to REALITY");
-                                vless::upgraded(transport, stream, id, seed, false, &response).await
-                            }
-                            _ => anyhow::bail!("origin sent no usable ServerHello"),
                         }
+                        // The origin connection and its first bytes are kept, also when
+                        // it sent an alert or nothing: a second connection would get the
+                        // same answer, and the client reads this one through Vision.
+                        let transport =
+                            Self::upgrade_in_place(client, hello_bytes, opened.ephemeral, keys)
+                                .await?;
+                        vless::upgraded(transport, stream, id, seed, false, &response).await
                     })
                     .await
                     .unwrap_or(Ok(()));
