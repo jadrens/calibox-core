@@ -820,6 +820,7 @@ fn open_capture_db(db_path: &Path) -> Result<Connection> {
             format!("failed to create capture.db dir {}", parent.display())
         })?;
     }
+    calibox_transport::protect_database(db_path);
     let conn = Connection::open(db_path)
         .with_context(|| format!("failed to open {}", db_path.display()))?;
     conn.execute_batch(

@@ -6,7 +6,9 @@ mod ingress;
 pub use ingress::{interface_name, packet_info};
 pub use ingress::{Ingress, Tagged};
 pub mod net;
+mod private_file;
 pub mod privilege;
+pub use private_file::protect_database;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod splice;
 pub mod udp;
