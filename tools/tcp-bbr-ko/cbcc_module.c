@@ -180,6 +180,14 @@ static void *cbcc_peak_lookup(const void *key)
 	return val;
 }
 
+/* Lowest goes first: free, then paths without a scope, then calibox's. Every app
+ * creates the former when one of ours is the system default, and would push out
+ * the paths of long-lived calibox connections. */
+static u64 peak_rank(int i)
+{
+	return peaks[i].used | (peaks[i].used && peaks[i].key.scope ? BIT_ULL(63) : 0);
+}
+
 static void cbcc_peak_insert(const void *key)
 {
 	int i, victim = 0;
@@ -187,7 +195,7 @@ static void cbcc_peak_insert(const void *key)
 	spin_lock_bh(&peak_lock);
 	if (peak_index(key) < 0) {
 		for (i = 1; i < PEAK_CAPACITY; i++)
-			if (peaks[i].used < peaks[victim].used)
+			if (peak_rank(i) < peak_rank(victim))
 				victim = i;
 		peaks[victim].key = *(const struct cbcc_path *)key;
 		memset(&peaks[victim].val, 0, sizeof(peaks[victim].val));

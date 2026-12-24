@@ -16,7 +16,7 @@ arm64 在 6.0 之前没有 BPF 跳板，无法加载 [tcp-cc](../tcp-cc/README.m
 | 设置后切换算法仍保留 | 保留到下次初始化使用一次，再次切换前需重新设置，calibox 每次都会设置 |
 | `ctl.py` | `/proc/calibox_cc`，仅 root |
 | 其他程序的 `TCP_BRUTAL_PARAMS` | 不支持，Brutal 速率只能由 `CBCC_OPT` 设置 |
-| 固定的历史表 | 卸载模块即清空 |
+| 固定的历史表 | 卸载模块即清空。表满时先淘汰没有节点作用域的路径，即其他应用的连接，再淘汰 calibox 的 |
 
 ```sh
 cat /proc/calibox_cc                                     # 各档位参数和历史峰值，不含地址
@@ -56,18 +56,21 @@ REF_KO=<手机上任一 .ko> BTF=<手机的 /sys/kernel/btf/vmlinux> ./build.sh 
 ```sh
 export IMAGE=<Image> CC=<NDK 的 aarch64-linux-android33-clang>
 ./test/run.sh          # tcp_bbr.ko
-./test/run.sh cbcc     # tcp_cbcc.ko，functional、network、stress 三台虚拟机并行，约 35 秒
+./test/run.sh cbcc     # tcp_cbcc.ko，functional、network、paths、stress 四台虚拟机并行，约 45 秒
 ```
 
 2026-12-23 全部通过，无 CFI 失败、Oops、KFENCE 或 WARNING。`cbcc` 的覆盖范围和结果：
 
 - functional：四个档位的 IPv4/IPv6 传输、参数覆盖、重启模型、清除设置、错误输入、非特权使用、在线调参。
 - network：netem 100 Mbit/s、20 ms。无丢包 11.2 MB/s；1% 丢包 `cb_bbr` 10.0、`cubic` 2.8 MB/s；`cb_brutal` 目标 5 MB/s 实际 4.82；热启动首窗 181 包；2% 随机 ECN 标记时 1.2 MB/s，关闭响应后 11.9 MB/s。随机标记不反映真实队列，只用来确认响应生效。
+- paths（2026-12-24 新增）：每 6.5 秒发送 1 秒数据时不以 ProbeRTT 开始；其他应用的 200 个目标填满历史表后，calibox 路径仍能热启动。2026-12-23 构建的模块两项都不通过。
 - stress：24 个进程反复建连、切换算法、重置和断开，同时调参，共 6 轮加载和卸载。
+
+2026-12-24 起包含 `cc.bpf.c` 的两级最小 RTT 窗口，四组全部通过。1% 丢包下新旧模块各测 48 次，`cb_bbr` 平均 8.3 和 8.4 MB/s，单次在 4.7–10.3 MB/s 之间，没有差别。`network` 的 ECN 对比受随机标记影响，旧模块 3 次中有 1 次未通过，新模块 4 次都通过。
 
 ## 真机测试
 
-2026-12-23 在 Redmi K60 Pro 上，两个模块均完成加载、16 MiB 回环传输和卸载，`tcp_cbcc.ko` 覆盖四个 BBR 档位，手机未重启，默认算法保持 `cubic`。测试程序为 `test/transfer.c`。未测长时间运行。
+2026-12-23 在 Redmi K60 Pro 上，两个模块均完成加载、16 MiB 回环传输和卸载，`tcp_cbcc.ko` 覆盖四个 BBR 档位，手机未重启，默认算法保持 `cubic`。测试程序为 `test/transfer.c`。未测长时间运行。2026-12-24 的构建尚未在真机加载。
 
 ## 加载
 
