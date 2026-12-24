@@ -43,6 +43,9 @@ outbounds:
     #   offset: 4096                            # 1-65535．默认：4096
     #   length: 32                              # 1-256．默认：32
     #   padding: 16                             # 0-256．默认：16
+    # prefer-quic:                              # 让客户端使用 HTTP/3．true | false | 对象．默认：false
+    #   enable: true                            # 默认：true
+    #   tcp-delay-ms: 200                       # QUIC 领先的毫秒数，0-2000．默认：200
     # syn-bait:                                 # 仅 Linux，需要特权．true | false | 对象．默认：false
     #   enable: true                            # 默认：true
     #   payload: tls                            # tls | random | hex:<十六进制>．默认：tls
@@ -105,6 +108,10 @@ route:
 **`quic-crypto-split`**、**`quic-crypto-bogus-frame`**
 
 修改 QUIC Initial 包，见 [QUIC](#quic)．
+
+**`prefer-quic`**: `boolean` | [`object`](#prefer-quic)
+
+让浏览器和应用在网站支持时使用 QUIC 而不是 TCP．默认为 `false`．
 
 ## 兼容性
 
@@ -307,6 +314,37 @@ quic-crypto-bogus-frame: false
 **`quic-crypto-bogus-frame`**: `boolean` | `object`
 
 添加一个内容为零的 CRYPTO 帧，位置远在 ClientHello 之后．`offset` 为其在流中的位置，默认为 `4096`，取值范围为 `1–65535`．`length` 为其长度，默认为 `32`，取值范围为 `1–256`．`padding` 为其后的填充字节数，默认为 `16`，最大为 `256`．
+
+## `prefer-quic`
+
+```yaml
+prefer-quic:
+  enable: true
+  tcp-delay-ms: 200
+```
+
+使用 TCP 还是 QUIC 由客户端决定．此选项通过 DNS 的 HTTPS 记录，在连接之前告诉客户端网站支持 HTTP/3：
+
+1. 客户端查询某个域名的 HTTPS 记录，且规则将该域名交给此出站．
+2. calibox 经由此出站及其 QUIC 选项，尝试与网站完成 HTTP/3 握手．
+3. 握手成功时，应答中包含 `h3`．网站自己有 HTTPS 记录时，使用网站的记录．
+4. 到该网站 443 端口的 TCP 连接推迟开始，使 QUIC 先就绪．QUIC 失败时，客户端使用 TCP．
+
+结果使用 10 分钟，之后在后台重新检查．失败的结果使用 2 分钟．首次查询新网站时，应答通常早于检查结果，因此第一个连接仍可能使用 TCP．
+
+以下情况不起作用：
+
+- 程序不查询 HTTPS 记录，或不支持 HTTP/3．Chrome 两者都支持．
+- 客户端不使用 calibox 的 DNS，例如浏览器启用了安全 DNS．
+- 域名的出站还取决于进程或地址等其他条件．此处会跳过这类规则．
+- 由 [`mitm`](/docs/config/mitm/) 解密的主机，因为它无法读取 QUIC．
+- 出站仅用作 `dialer-proxy`．
+
+拒绝 UDP 443 端口的规则仍然有效，需要为这些域名移除．否则客户端会先尝试 QUIC，最多多花几秒才改用 TCP．
+
+**`tcp-delay-ms`**: `integer`
+
+TCP 连接推迟的毫秒数，取值范围为 `0–2000`．默认为 `200`．仅作用于最近 5 分钟内告诉过客户端的网站，但对连接这些网站的所有程序生效．
 
 ## 与代理服务器配合
 

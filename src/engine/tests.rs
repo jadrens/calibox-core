@@ -1833,6 +1833,57 @@ mod dns_route_tests {
     }
 
     #[tokio::test]
+    async fn prefer_quic_follows_the_route() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let build = |mitm: &str| {
+            let yaml = format!(
+                "config: {{data-dir: '{}'}}\n\
+                 inbounds: [{{name: local, type: socks5, listen: '127.0.0.1:1080'}}]\n\
+                 outbounds:\n\
+                 - {{name: LAB, type: direct-lab, prefer-quic: true}}\n\
+                 - {{name: PLAIN, type: direct-lab}}\n\
+                 groups: [{{name: PICK, type: select, proxies: [LAB, PLAIN]}}]\n\
+                 dns: {{ns: ['127.0.0.1:1'], dns-route: ['MATCH,LAB']}}\n\
+                 {mitm}\n\
+                 route:\n\
+                 - AND,((DOMAIN,port.example),(DST-PORT,80)),DIRECT\n\
+                 - DOMAIN,lab.example,LAB\n\
+                 - DOMAIN,plain.example,PLAIN\n\
+                 - DOMAIN,group.example,PICK\n\
+                 - DOMAIN,port.example,LAB\n\
+                 - MATCH,DIRECT\n",
+                dir.path().display(),
+            );
+            let cfg = Config::parse(&dir.path().join("test.yaml"), &yaml)?;
+            Engine::build(&cfg, Arc::new(Native), false, None)
+        };
+        let engine = build("")?;
+        let prefers = |engine: &Engine, name: &str| engine.dns_route.prefer_quic(name).is_some();
+        for (name, expected) in [
+            ("lab.example", true),
+            ("group.example", true),
+            ("port.example", true),
+            ("plain.example", false),
+            ("other.example", false),
+        ] {
+            assert_eq!(prefers(&engine, name), expected, "{name}");
+        }
+        engine.groups.select("PICK", "PLAIN")?;
+        assert!(!prefers(&engine, "group.example"));
+        engine.routing.store(Routing { mode: Mode::Direct, ..engine.routing.load() });
+        assert!(!prefers(&engine, "lab.example"));
+
+        // Sites that are decrypted stay on TCP.
+        let engine = build("mitm: {enable: true, hosts: ['lab.example']}")?;
+        assert!(!prefers(&engine, "lab.example"));
+        assert!(prefers(&engine, "group.example"));
+        let route = Arc::downgrade(&engine.dns_route);
+        drop(engine);
+        assert!(route.upgrade().is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn own_rules_come_first_except_for_proxy_servers() -> Result<()> {
         let setup = Setup::new().await?;
         let engine = setup.build(

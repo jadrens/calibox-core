@@ -1,6 +1,7 @@
 use super::{
     dial::{QueryNode, QueryOrigin, QueryRoute, RouteQuery},
     mapping::Mapping,
+    quic::QuicSites,
     *,
 };
 use hickory_proto::{
@@ -38,6 +39,7 @@ pub struct Resolver {
     mapping: Option<Arc<Mapping>>,
     proxy_relookup: bool,
     route: Arc<OnceLock<Box<RouteQuery>>>,
+    pub(crate) quic: Arc<QuicSites>,
     /// The TTL of answers from `hosts`.
     ttl: u32,
     ipv6: bool,
@@ -150,6 +152,7 @@ impl Resolver {
             mapping,
             proxy_relookup,
             route: Arc::default(),
+            quic: Arc::default(),
             ttl,
             ipv6,
             prefer,
@@ -212,6 +215,16 @@ impl Resolver {
         self.upstream.set_outbounds(find);
     }
 
+    /// Sets which domains get HTTPS records for HTTP/3.
+    pub fn set_prefer_quic(&self, find: Box<crate::PreferQuic>) {
+        self.quic.set_find(find);
+    }
+
+    /// Whether a client was told shortly before that this site accepts HTTP/3.
+    pub fn told_quic(&self, host: &str) -> bool {
+        self.quic.told(host)
+    }
+
     fn route(&self, name: &str, origin: QueryOrigin) -> Result<QueryRoute> {
         match self.route.get() {
             Some(route) => route(name, origin),
@@ -245,6 +258,11 @@ impl Resolver {
     }
 
     pub fn flush_dns(&self) {
+        self.quic.flush();
+        self.flush_answers();
+    }
+
+    fn flush_answers(&self) {
         self.answers.flush();
         self.messages.flush();
         self.upstream.flush();
@@ -266,7 +284,8 @@ impl Resolver {
     /// Evict upstream DNS socket pools (DoQ QUIC, DoH HTTP, DoT/TCP) and cached A/AAAA answers
     /// after a physical network switch or sleep-wake without discarding Fake-IP leases.
     pub fn on_network_changed(&self) {
-        self.flush_dns();
+        self.quic.expire();
+        self.flush_answers();
     }
 
     fn usable(&self, ip: IpAddr) -> bool {
@@ -487,66 +506,75 @@ impl Resolver {
             let _permit = permit;
             let request = Message::from_vec(data)?;
             let limit = udp.then(|| usize::from(request.max_payload()).min(65507));
-            if let Some(local) = local_answer_async(&resolver, &request).await? {
-                resolver.record(&local);
-                return encode_response(local, limit);
-            }
-            let name = request.queries()[0].name().to_ascii();
-            let node = match resolver.route(&name, QueryOrigin::Client)? {
-                QueryRoute::Direct => None,
-                QueryRoute::Node(node) => Some(node),
-                QueryRoute::Reject => {
-                    let mut response = servfail(&request);
-                    response.set_response_code(ResponseCode::NXDomain);
-                    return encode_response(response, limit);
-                }
-            };
-            if !resolver.upstream.is_configured() {
-                let response = system_answer_async(&resolver, &request).await?;
-                resolver.record(&response);
-                return encode_response(response, limit);
-            }
-            let mut response = match resolver
-                .messages
-                .lookup_or_exchange(&request, node.as_ref().map(|node| &node.name), || {
-                    let r = resolver.clone();
-                    let mut req = request.clone();
-                    let node = node.clone();
-                    let edns = req.extensions_mut().get_or_insert_default();
-                    if edns.max_payload() < 4096 {
-                        edns.set_max_payload(4096);
-                    }
-                    async move {
-                        let r_usable = r.clone();
-                        let answer = r
-                            .upstream
-                            .exchange(&req, r.ipv6, move |ip| r_usable.usable(ip), node.as_ref())
-                            .await;
-                        let mut resp = match answer {
-                            Err(error) => return rejected_response(&req, error),
-                            Ok(resp) => resp,
-                        };
-                        sanitize_upstream_response(&r, &mut resp);
-                        Ok(resp)
-                    }
-                })
-                .await
-            {
-                Ok(resp) => resp,
-                Err(error) => {
-                    tracing::warn!(%error, "DNS upstream exchange failed");
-                    servfail(&request)
-                }
-            };
-            resolver.record(&response);
-            if request.extensions().is_none() {
-                *response.extensions_mut() = None;
+            let mut response = resolver.respond(&request).await?;
+            let name = request.queries().first().map(|query| query.name().to_ascii());
+            if name.is_some_and(|name| resolver.answer_filter.blocks(&name).is_none()) {
+                resolver.quic.complete(&request, &mut response).await;
             }
             encode_response(response, limit)
         };
         timeout(self.upstream.total_timeout().max(EXCHANGE_TIMEOUT), fut)
             .await
             .context("DNS exchange timed out")?
+    }
+
+    async fn respond(&self, request: &Message) -> Result<Message> {
+        if let Some(local) = local_answer_async(self, request).await? {
+            self.record(&local);
+            return Ok(local);
+        }
+        let name = request.queries()[0].name().to_ascii();
+        let node = match self.route(&name, QueryOrigin::Client)? {
+            QueryRoute::Direct => None,
+            QueryRoute::Node(node) => Some(node),
+            QueryRoute::Reject => {
+                let mut response = servfail(request);
+                response.set_response_code(ResponseCode::NXDomain);
+                return Ok(response);
+            }
+        };
+        if !self.upstream.is_configured() {
+            let response = system_answer_async(self, request).await?;
+            self.record(&response);
+            return Ok(response);
+        }
+        let mut response = match self
+            .messages
+            .lookup_or_exchange(request, node.as_ref().map(|node| &node.name), || {
+                let r = self.clone();
+                let mut req = request.clone();
+                let node = node.clone();
+                let edns = req.extensions_mut().get_or_insert_default();
+                if edns.max_payload() < 4096 {
+                    edns.set_max_payload(4096);
+                }
+                async move {
+                    let r_usable = r.clone();
+                    let answer = r
+                        .upstream
+                        .exchange(&req, r.ipv6, move |ip| r_usable.usable(ip), node.as_ref())
+                        .await;
+                    let mut resp = match answer {
+                        Err(error) => return rejected_response(&req, error),
+                        Ok(resp) => resp,
+                    };
+                    sanitize_upstream_response(&r, &mut resp);
+                    Ok(resp)
+                }
+            })
+            .await
+        {
+            Ok(resp) => resp,
+            Err(error) => {
+                tracing::warn!(%error, "DNS upstream exchange failed");
+                servfail(request)
+            }
+        };
+        self.record(&response);
+        if request.extensions().is_none() {
+            *response.extensions_mut() = None;
+        }
+        Ok(response)
     }
 
     fn record(&self, response: &Message) {

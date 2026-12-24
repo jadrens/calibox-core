@@ -1569,7 +1569,7 @@ fn validate_server_name(name: &str) -> Result<ServerName<'static>> {
     ServerName::try_from(name.to_owned()).map_err(|_| anyhow!("invalid TLS server name {name:?}"))
 }
 
-fn build_tls_config(
+pub(crate) fn build_tls_config(
     ca: Option<&Path>,
     skip_cert_verify: bool,
     alpn: Vec<Vec<u8>>,
