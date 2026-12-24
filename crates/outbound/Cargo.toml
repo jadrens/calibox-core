@@ -3,6 +3,9 @@ name = "calibox-outbound"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+flight-recorder = ["calibox-dirtls/flight-recorder"]
+
 [dependencies]
 calibox-ss = { path = "../ss" }
 anyhow = "1"

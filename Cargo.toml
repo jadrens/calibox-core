@@ -11,6 +11,9 @@ license = "Apache-2.0"
 [lib]
 name = "calibox"
 
+[features]
+flight-recorder = ["calibox-outbound/flight-recorder"]
+
 [dependencies]
 calibox-route = { path = "crates/route" }
 calibox-qos = { path = "crates/qos" }
