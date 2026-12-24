@@ -60,8 +60,6 @@ perf:
   # dns-max-concurrent: profile              # DNS queries at the same time, 16-65536. Default: profile
   # probe-concurrency: profile               # Delay tests at the same time, 1-256. Default: profile
   # tun-icmp-concurrency: profile            # Pings at the same time in TUN, 4-4096. Default: profile
-  # icmp-mux-pool-size: profile              # ICMP tunnels kept for each outbound, 0-128. Default: profile
-  # icmp-mux-idle-secs: profile              # 5-600. Default: profile
   # adtp-conn-window-kb: profile             # Receive window of a connection, 64-65536. Default: profile
   # adtp-stream-window-kb: profile           # Receive window of a stream, 16-65536. Default: profile
   # adtp-fec-max-window: profile             # 1-64. Default: profile
@@ -247,7 +245,7 @@ The capacity of the packet channel of each UDP session. The valid range is `8–
 
 The maximum number of cached FullCone NAT port bindings. The valid range is `0–65536`. With `0`, bindings are released immediately and not cached. Default value is `profile`.
 
-### Concurrency & Warm ICMP Mux Pool
+### Concurrency
 
 **`dns-max-concurrent`**: `integer`
 
@@ -260,14 +258,6 @@ The maximum number of concurrent health and latency probes for outbounds. The va
 **`tun-icmp-concurrency`**: `integer`
 
 The maximum number of concurrent ICMP echo tasks in TUN. The valid range is `4–4096`. Default value is `profile`.
-
-**`icmp-mux-pool-size`**: `integer`
-
-The maximum number of warm ICMP mux tunnels cached for each outbound. The valid range is `0–128`. `0` disables the pool. Default value is `profile`.
-
-**`icmp-mux-idle-secs`**: `integer`
-
-How long a cached warm ICMP mux tunnel can be idle, in seconds. The valid range is `5–600`. Default value is `profile`.
 
 ### ADTP Global Transport Defaults
 
@@ -452,8 +442,6 @@ The following values are the same on all profiles and are not listed in the tabl
 | `dns-max-concurrent` | `128` | `256` | `256` | `1024` | `2048` | `1024` | `4096` | `8192` | `8192` | `1024` |
 | `probe-concurrency` | `8` | `8` | `12` | `16` | `32` | `16` | `32` | `32` | `32` | `16` |
 | `tun-icmp-concurrency` | `32` | `64` | `64` | `256` | `512` | `256` | `512` | `512` | `512` | `256` |
-| `icmp-mux-pool-size` | `2` | `4` | `4` | `8` | `16` | `8` | `16` | `16` | `16` | `8` |
-| `icmp-mux-idle-secs` | `15` | `30` | `30` | `30` | `60` | `30` | `60` | `60` | `60` | `30` |
 | `adtp-conn-window-kb` | `1024` | `1024` | `1024` | `4096` | `16384` | `1024` | `4096` | `16384` | `16384` | `4096` |
 | `adtp-stream-window-kb` | `256` | `256` | `256` | `1024` | `4096` | `256` | `1024` | `4096` | `4096` | `1024` |
 | `adtp-fec-max-window` | `16` | `16` | `16` | `32` | `64` | `16` | `32` | `64` | `64` | `32` |

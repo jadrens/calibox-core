@@ -154,12 +154,10 @@ pub struct PerfConfig {
     pub udp_session_idle_secs: ProfileOr<u64>,
     pub udp_channel_capacity: ProfileOr<usize>,
     pub fullcone_max_bindings: ProfileOr<usize>,
-    // Concurrency & warm tunnel pools
+    // Concurrency
     pub dns_max_concurrent: ProfileOr<usize>,
     pub probe_concurrency: ProfileOr<usize>,
     pub tun_icmp_concurrency: ProfileOr<usize>,
-    pub icmp_mux_pool_size: ProfileOr<usize>,
-    pub icmp_mux_idle_secs: ProfileOr<u64>,
     // Global ADTP transport defaults (inheritable by per-node `transport.config.perf`)
     pub adtp_conn_window_kb: ProfileOr<usize>,
     pub adtp_stream_window_kb: ProfileOr<usize>,
@@ -220,12 +218,10 @@ pub struct ResolvedPerf {
     pub udp_session_idle_secs: u64,
     pub udp_channel_capacity: usize,
     pub fullcone_max_bindings: usize,
-    // Concurrency & warm tunnel pools
+    // Concurrency
     pub dns_max_concurrent: usize,
     pub probe_concurrency: usize,
     pub tun_icmp_concurrency: usize,
-    pub icmp_mux_pool_size: usize,
-    pub icmp_mux_idle_secs: u64,
     // Global ADTP transport defaults
     pub adtp_conn_window_bytes: usize,
     pub adtp_stream_window_bytes: usize,
@@ -470,18 +466,6 @@ impl PerfConfig {
                 "perf.tun-icmp-concurrency must be between 4 and 4096"
             );
         }
-        if let Set(pool) = self.icmp_mux_pool_size {
-            ensure!(
-                pool <= 128,
-                "perf.icmp-mux-pool-size must be between 0 and 128"
-            );
-        }
-        if let Set(secs) = self.icmp_mux_idle_secs {
-            ensure!(
-                (5..=600).contains(&secs),
-                "perf.icmp-mux-idle-secs must be between 5 and 600"
-            );
-        }
         if let Set(kb) = self.adtp_conn_window_kb {
             ensure!(
                 (64..=65536).contains(&kb),
@@ -630,8 +614,6 @@ impl PerfConfig {
             dns_max_concurrent: self.dns_max_concurrent.unwrap_or(d.dns_max_concurrent),
             probe_concurrency: self.probe_concurrency.unwrap_or(d.probe_concurrency),
             tun_icmp_concurrency: self.tun_icmp_concurrency.unwrap_or(d.tun_icmp_concurrency),
-            icmp_mux_pool_size: self.icmp_mux_pool_size.unwrap_or(d.icmp_mux_pool_size),
-            icmp_mux_idle_secs: self.icmp_mux_idle_secs.unwrap_or(d.icmp_mux_idle_secs),
             adtp_conn_window_bytes: adtp_conn_window_kb * 1024,
             adtp_stream_window_bytes: adtp_stream_window_kb * 1024,
             adtp_fec_max_window: self.adtp_fec_max_window.unwrap_or(d.adtp_fec_max_window),

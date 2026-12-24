@@ -16,7 +16,7 @@ inbounds:
     # interface-name: eth0                         # 绑定网卡．默认：不绑定
     private-key: '<server private key>'            # 由 wg genkey 生成．必填
     # mtu: 1420                                    # 隧道内的最大包长，1280-9000．默认：1420
-    # forward-icmp: blackhole                      # ping：blackhole | local | proxy | direct | 网卡名．默认：blackhole
+    # forward-icmp: blackhole                      # ping：blackhole | local | direct | 网卡名．默认：blackhole
     # enable-endpoint-independent-nat: false       # 直连 UDP 使用 Fullcone NAT．默认：false
     peers:                                         # 客户端，至少一个
       - public-key: '<client public key>'          # 不能重复．必填

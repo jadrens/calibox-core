@@ -111,7 +111,7 @@ All connections and streams close. The process replaces itself and keeps its pro
 
 ## `POST /network/changed`
 
-Tells the core that the network of the device changed, for example from Wi-Fi to mobile data. The core clears the DNS cache, reconnects to its DNS servers and drops pooled connections, UDP sessions and ICMP sessions. Open TCP connections stay. The body is empty and the answer is `204`.
+Tells the core that the network of the device changed, for example from Wi-Fi to mobile data. The core clears the DNS cache, reconnects to its DNS servers and drops pooled connections and UDP sessions. Open TCP connections stay. The body is empty and the answer is `204`.
 
 ## `POST /upgrade`
 

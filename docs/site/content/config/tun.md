@@ -24,7 +24,7 @@ proxy:
     # exclude-uid-range: ['2000:2999']                # 不经过 TUN 的用户范围．默认：[]
     # routing-mark: 2026                              # 内核自身套接字的标记，1-2147483647．默认：2026
     # enable-endpoint-independent-nat: false          # 经 DIRECT 的 UDP 使用 Fullcone NAT．默认：false
-    # forward-icmp: blackhole                         # blackhole | local | proxy | direct | 网卡名．默认：blackhole
+    # forward-icmp: blackhole                         # blackhole | local | direct | 网卡名．默认：blackhole
     # max-tcp-sessions: 8192                          # 0：不限．默认：8192
     # max-udp-sessions: 2048                          # 0：不限．默认：2048
   # system-proxy:                                     # 仅支持 GNOME．默认：不设置
@@ -107,12 +107,11 @@ TUN 网卡的地址，由单播 CIDR 组成．默认为 `['172.19.0.1/32']`．�
 
 **`forward-icmp`**: `string`
 
-ping（ICMP Echo 请求）的处理方式．默认为 `blackhole`．
+ping（ICMP Echo 请求）的处理方式．大多数代理协议无法传输 ICMP，因此 ping 不经过任何出站，也不检查 [`route`](/docs/config/route/)．默认为 `blackhole`．
 
 - `blackhole`（别名 `none`）：丢弃．
 - `local`：由内核直接应答，无论目标是否可达．
-- `proxy`：按 `route` 分流．经由代理时，由代理服务器发出．
-- `direct`：绕过 TUN 直接发送．
+- `direct`：绕过 TUN 直接发送．目标会看到本设备的 IP 地址．
 - 网卡名：通过该网卡直接发送，需要 `CAP_NET_RAW`．
 
 **`max-tcp-sessions`**: `integer`

@@ -60,8 +60,6 @@ perf:
   # dns-max-concurrent: profile              # 同时进行的 DNS 查询数，16-65536．默认：profile
   # probe-concurrency: profile               # 同时进行的测速数，1-256．默认：profile
   # tun-icmp-concurrency: profile            # TUN 中同时处理的 ping 数，4-4096．默认：profile
-  # icmp-mux-pool-size: profile              # 每个出站保留的 ICMP 隧道数，0-128．默认：profile
-  # icmp-mux-idle-secs: profile              # 5-600．默认：profile
   # adtp-conn-window-kb: profile             # 连接的接收窗口，64-65536．默认：profile
   # adtp-stream-window-kb: profile           # 流的接收窗口，16-65536．默认：profile
   # adtp-fec-max-window: profile             # 1-64．默认：profile
@@ -247,7 +245,7 @@ UDP 会话空闲多少秒后回收．取值范围为 `5–3600`．默认为 `pro
 
 FullCone NAT 端口绑定缓存的条目上限．取值范围为 `0–65536`，`0` 表示不缓存并立即释放．默认为 `profile`．
 
-### 并发控制与 ICMP 复用池
+### 并发控制
 
 **`dns-max-concurrent`**: `integer`
 
@@ -260,14 +258,6 @@ FullCone NAT 端口绑定缓存的条目上限．取值范围为 `0–65536`，`
 **`tun-icmp-concurrency`**: `integer`
 
 TUN 中并发处理 ICMP echo 的任务上限．取值范围为 `4–4096`．默认为 `profile`．
-
-**`icmp-mux-pool-size`**: `integer`
-
-每个出站缓存的预热 ICMP 多路复用隧道数上限．取值范围为 `0–128`，`0` 表示禁用预热池．默认为 `profile`．
-
-**`icmp-mux-idle-secs`**: `integer`
-
-预热 ICMP 多路复用隧道的空闲存活时间，单位为秒．取值范围为 `5–600`．默认为 `profile`．
 
 ### ADTP 全局传输默认值
 
@@ -452,8 +442,6 @@ GeoSite 分组中的域名在内存中的保存方式：
 | `dns-max-concurrent` | `128` | `256` | `256` | `1024` | `2048` | `1024` | `4096` | `8192` | `8192` | `1024` |
 | `probe-concurrency` | `8` | `8` | `12` | `16` | `32` | `16` | `32` | `32` | `32` | `16` |
 | `tun-icmp-concurrency` | `32` | `64` | `64` | `256` | `512` | `256` | `512` | `512` | `512` | `256` |
-| `icmp-mux-pool-size` | `2` | `4` | `4` | `8` | `16` | `8` | `16` | `16` | `16` | `8` |
-| `icmp-mux-idle-secs` | `15` | `30` | `30` | `30` | `60` | `30` | `60` | `60` | `60` | `30` |
 | `adtp-conn-window-kb` | `1024` | `1024` | `1024` | `4096` | `16384` | `1024` | `4096` | `16384` | `16384` | `4096` |
 | `adtp-stream-window-kb` | `256` | `256` | `256` | `1024` | `4096` | `256` | `1024` | `4096` | `4096` | `1024` |
 | `adtp-fec-max-window` | `16` | `16` | `16` | `32` | `64` | `16` | `32` | `64` | `64` | `32` |

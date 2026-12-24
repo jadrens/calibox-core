@@ -394,7 +394,7 @@ pub(super) async fn run(
                         id,
                         seq,
                         data,
-                        mode,
+                        interface,
                     }) => {
                         dispatcher.icmp_forward(
                             &icmp_tx,
@@ -403,7 +403,7 @@ pub(super) async fn run(
                             id,
                             seq,
                             data.to_vec(),
-                            mode,
+                            interface,
                         );
                         continue;
                     }

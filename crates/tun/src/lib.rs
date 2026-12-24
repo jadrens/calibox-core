@@ -55,8 +55,6 @@ pub enum ForwardIcmp {
     Blackhole,
     /// Synthesize Echo Replies in-stack with `ttl = 64` (`"local"`).
     Local,
-    /// Forward via `Handler` routing (`DIRECT` locally, `REJECT` dropped, proxy nodes via remote ICMP tunnel).
-    Proxy,
     /// Send real ICMP Echo directly from local host (bypassing TUN via `routing-mark`, unmapping Fake-IPs).
     Direct,
     /// Send real ICMP Echo directly bound to the named network interface (`SO_BINDTODEVICE`).
@@ -78,15 +76,13 @@ impl ForwardIcmp {
             Ok(Self::Blackhole)
         } else if raw.eq_ignore_ascii_case("local") {
             Ok(Self::Local)
-        } else if raw.eq_ignore_ascii_case("proxy") {
-            Ok(Self::Proxy)
         } else if raw.eq_ignore_ascii_case("direct") {
             Ok(Self::Direct)
         } else if valid_icmp_interface_name(raw) {
             Ok(Self::Device(raw.to_owned()))
         } else {
             Err(format!(
-                "invalid forward-icmp {raw:?} (expected blackhole, none, local, proxy, direct, or a valid interface name)"
+                "invalid forward-icmp {raw:?} (expected blackhole, none, local, direct, or a valid interface name)"
             ))
         }
     }
@@ -95,7 +91,6 @@ impl ForwardIcmp {
         match self {
             Self::Blackhole => "blackhole",
             Self::Local => "local",
-            Self::Proxy => "proxy",
             Self::Direct => "direct",
             Self::Device(dev) => dev.as_str(),
         }
@@ -165,7 +160,7 @@ pub struct Config {
     /// Enable Endpoint-Independent NAT (Fullcone) reply peer rewriting on TUN UDP sessions.
     #[serde(rename(deserialize = "enable-endpoint-independent-nat"))]
     pub endpoint_independent_nat: bool,
-    /// How TUN handles ICMPv4/ICMPv6 Echo Requests (`blackhole`/`none`, `local`, `proxy`, `direct`, or `<device>`).
+    /// How TUN handles ICMPv4/ICMPv6 Echo Requests (`blackhole`/`none`, `local`, `direct`, or `<device>`).
     pub forward_icmp: ForwardIcmp,
     /// Maximum concurrent TCP sessions (0 = unlimited; default 8192).
     pub max_tcp_sessions: usize,

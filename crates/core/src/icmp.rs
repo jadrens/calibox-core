@@ -1,4 +1,4 @@
-//! Native ICMPv4/ICMPv6 Echo execution and internal proxy tunnel framing.
+//! Native ICMPv4/ICMPv6 Echo execution.
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -6,25 +6,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::net::BindOptions;
 
-/// Internal magic target used to tunnel ICMP Echo requests over any stream-capable outbound
-/// (`vless`, `dirtls`, `hy2`, `ss`, `ss2022+adtp`, `socks5`, `http`, including multi-hop relays)
-/// to a `calibox-core` exit node.
-pub const TUNNEL_HOST: &str = "sp.v1.icmp.calibox.internal";
-pub const TUNNEL_PORT: u16 = 1;
-
-const WIRE_VERSION: u8 = 1;
-const MAX_HOST_LEN: usize = 255;
 pub const MAX_ICMP_PAYLOAD: usize = 65_507;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum IcmpTargetMode {
-    Proxy,
-    Direct { interface: Option<String> },
-}
 
 #[derive(Clone, Debug)]
 pub struct IcmpEchoRequest {
@@ -34,7 +19,8 @@ pub struct IcmpEchoRequest {
     pub id: u16,
     pub seq: u16,
     pub payload: Vec<u8>,
-    pub mode: IcmpTargetMode,
+    /// Sends the ping through this interface.
+    pub interface: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,160 +29,6 @@ pub struct IcmpEchoReply {
     pub seq: u16,
     pub ttl: u8,
     pub payload: Vec<u8>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TunnelEchoRequest {
-    pub host: String,
-    pub prefer_v6: bool,
-    pub id: u16,
-    pub seq: u16,
-    pub payload: Vec<u8>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TunnelEchoResponse {
-    pub ok: bool,
-    pub ttl: u8,
-    pub id: u16,
-    pub seq: u16,
-    pub payload: Vec<u8>,
-}
-
-pub async fn write_tunnel_request<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    req: &TunnelEchoRequest,
-) -> io::Result<()> {
-    let host_bytes = req.host.as_bytes();
-    if host_bytes.is_empty() || host_bytes.len() > MAX_HOST_LEN {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid ICMP tunnel host length",
-        ));
-    }
-    if req.payload.len() > MAX_ICMP_PAYLOAD {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "ICMP payload exceeds maximum datagram size",
-        ));
-    }
-    let mut header = Vec::with_capacity(1 + 2 + host_bytes.len() + 1 + 2 + 2 + 2);
-    header.push(WIRE_VERSION);
-    header.extend_from_slice(&(host_bytes.len() as u16).to_be_bytes());
-    header.extend_from_slice(host_bytes);
-    header.push(u8::from(req.prefer_v6));
-    header.extend_from_slice(&req.id.to_be_bytes());
-    header.extend_from_slice(&req.seq.to_be_bytes());
-    header.extend_from_slice(&(req.payload.len() as u16).to_be_bytes());
-    writer.write_all(&header).await?;
-    if !req.payload.is_empty() {
-        writer.write_all(&req.payload).await?;
-    }
-    writer.flush().await
-}
-
-pub async fn read_tunnel_request<R: AsyncRead + Unpin>(
-    reader: &mut R,
-) -> io::Result<Option<TunnelEchoRequest>> {
-    let mut ver = [0u8; 1];
-    match reader.read_exact(&mut ver).await {
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(err) => return Err(err),
-    }
-    if ver[0] != WIRE_VERSION {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("unsupported ICMP tunnel version {}", ver[0]),
-        ));
-    }
-    let host_len = reader.read_u16().await? as usize;
-    if host_len == 0 || host_len > MAX_HOST_LEN {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid ICMP tunnel host length",
-        ));
-    }
-    let mut host_buf = vec![0u8; host_len];
-    reader.read_exact(&mut host_buf).await?;
-    let host = String::from_utf8(host_buf).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 in ICMP tunnel host")
-    })?;
-    let mut tail = [0u8; 7];
-    reader.read_exact(&mut tail).await?;
-    let prefer_v6 = tail[0] != 0;
-    let id = u16::from_be_bytes([tail[1], tail[2]]);
-    let seq = u16::from_be_bytes([tail[3], tail[4]]);
-    let payload_len = u16::from_be_bytes([tail[5], tail[6]]) as usize;
-    if payload_len > MAX_ICMP_PAYLOAD {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "ICMP tunnel payload too large",
-        ));
-    }
-    let mut payload = vec![0u8; payload_len];
-    if payload_len > 0 {
-        reader.read_exact(&mut payload).await?;
-    }
-    Ok(Some(TunnelEchoRequest {
-        host,
-        prefer_v6,
-        id,
-        seq,
-        payload,
-    }))
-}
-
-pub async fn write_tunnel_response<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    resp: &TunnelEchoResponse,
-) -> io::Result<()> {
-    if resp.payload.len() > MAX_ICMP_PAYLOAD {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "ICMP reply payload too large",
-        ));
-    }
-    let mut header = [0u8; 8];
-    header[0] = if resp.ok { 0 } else { 1 };
-    header[1] = resp.ttl;
-    header[2..4].copy_from_slice(&resp.id.to_be_bytes());
-    header[4..6].copy_from_slice(&resp.seq.to_be_bytes());
-    header[6..8].copy_from_slice(&(resp.payload.len() as u16).to_be_bytes());
-    writer.write_all(&header).await?;
-    if !resp.payload.is_empty() {
-        writer.write_all(&resp.payload).await?;
-    }
-    writer.flush().await
-}
-
-pub async fn read_tunnel_response<R: AsyncRead + Unpin>(
-    reader: &mut R,
-) -> io::Result<TunnelEchoResponse> {
-    let mut header = [0u8; 8];
-    reader.read_exact(&mut header).await?;
-    let ok = header[0] == 0;
-    let ttl = header[1];
-    let id = u16::from_be_bytes([header[2], header[3]]);
-    let seq = u16::from_be_bytes([header[4], header[5]]);
-    let payload_len = u16::from_be_bytes([header[6], header[7]]) as usize;
-    if payload_len > MAX_ICMP_PAYLOAD {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "ICMP tunnel reply payload too large",
-        ));
-    }
-    let mut payload = vec![0u8; payload_len];
-    if payload_len > 0 {
-        reader.read_exact(&mut payload).await?;
-    }
-    Ok(TunnelEchoResponse {
-        ok,
-        ttl,
-        id,
-        seq,
-        payload,
-    })
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -482,32 +314,6 @@ pub async fn send_icmp_echo(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn tunnel_framing_roundtrips_multiple_frames() {
-        let (mut client, mut server) = tokio::io::duplex(4096);
-        let req1 = TunnelEchoRequest {
-            host: "example.com".into(),
-            prefer_v6: false,
-            id: 0x1234,
-            seq: 1,
-            payload: b"hello".to_vec(),
-        };
-        let req2 = TunnelEchoRequest {
-            host: "2001:4860:4860::8888".into(),
-            prefer_v6: true,
-            id: 0x1234,
-            seq: 2,
-            payload: Vec::new(),
-        };
-        write_tunnel_request(&mut client, &req1).await.unwrap();
-        write_tunnel_request(&mut client, &req2).await.unwrap();
-        drop(client);
-
-        assert_eq!(read_tunnel_request(&mut server).await.unwrap(), Some(req1));
-        assert_eq!(read_tunnel_request(&mut server).await.unwrap(), Some(req2));
-        assert_eq!(read_tunnel_request(&mut server).await.unwrap(), None);
-    }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]

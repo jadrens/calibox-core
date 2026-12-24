@@ -396,7 +396,7 @@ mod patch_tests {
         assert_eq!(saved, crate::state::SavedRuntimeConfig::default());
 
         let (next, saved, tun) = parse_config_patch(
-            &json!({"mode": "global", "tun": {"enable": true, "stack": "mixed", "forward-icmp": "proxy", "mtu": 1400}}),
+            &json!({"mode": "global", "tun": {"enable": true, "stack": "mixed", "forward-icmp": "direct", "mtu": 1400}}),
             base,
         )
         .unwrap();
@@ -405,7 +405,7 @@ mod patch_tests {
         assert_eq!(tun, Some(true));
         let tp = saved.tun_patch.unwrap();
         assert_eq!(tp.stack, Some(calibox_tun::Stack::Mixed));
-        assert_eq!(tp.forward_icmp, Some(calibox_tun::ForwardIcmp::Proxy));
+        assert_eq!(tp.forward_icmp, Some(calibox_tun::ForwardIcmp::Direct));
         assert_eq!(tp.mtu, Some(1400));
 
         let (_, saved, _) = parse_config_patch(
@@ -485,17 +485,13 @@ mod icmp_e2e_tests {
 
     use anyhow::Result;
     use calibox_config::Config;
-    use calibox_inbound::Listener;
-    use calibox_transport::{
-        Handler,
-        icmp::{IcmpEchoRequest, IcmpTargetMode},
-    };
+    use calibox_transport::{Handler, icmp::IcmpEchoRequest};
     use hickory_proto::{
-        op::{Message, Query},
-        rr::{Name, RData, RecordType},
+        op::{Message, MessageType, Query},
+        rr::{Name, RData, Record, RecordType},
     };
     use tokio::{
-        net::{TcpListener, TcpStream, UdpSocket},
+        net::{TcpListener, UdpSocket},
         time::timeout,
     };
 
@@ -505,7 +501,7 @@ mod icmp_e2e_tests {
     struct TestPlatform;
     impl Platform for TestPlatform {
         fn system_hosts(&self) -> Result<String> {
-            Ok("127.0.0.1 remote.example.test local.example.test forbidden.example.test\n".into())
+            Ok(String::new())
         }
         fn owner(
             &self,
@@ -521,11 +517,6 @@ mod icmp_e2e_tests {
         }
     }
 
-    async fn free_tcp_port() -> Result<u16> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        Ok(listener.local_addr()?.port())
-    }
-
     async fn free_dns_addr() -> Result<SocketAddr> {
         loop {
             let tcp = TcpListener::bind("127.0.0.1:0").await?;
@@ -536,6 +527,26 @@ mod icmp_e2e_tests {
                 return Ok(addr);
             }
         }
+    }
+
+    /// A nameserver that has `127.0.0.1` for every name.
+    async fn loopback_ns() -> Result<SocketAddr> {
+        let socket = UdpSocket::bind("127.0.0.1:0").await?;
+        let addr = socket.local_addr()?;
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
+                let mut msg = Message::from_vec(&buf[..n]).unwrap();
+                msg.set_message_type(MessageType::Response);
+                let query = msg.queries()[0].clone();
+                if query.query_type() == RecordType::A {
+                    let data = RData::A(Ipv4Addr::LOCALHOST.into());
+                    msg.add_answer(Record::from_rdata(query.name().clone(), 60, data));
+                }
+                let _ = socket.send_to(&msg.to_vec().unwrap(), peer).await;
+            }
+        });
+        Ok(addr)
     }
 
     async fn resolve_fake_ip(dns_addr: SocketAddr, domain: &str) -> Result<Ipv4Addr> {
@@ -558,197 +569,55 @@ mod icmp_e2e_tests {
     }
 
     #[tokio::test]
-    async fn multihop_proxy_direct_fake_ip_and_reject_icmp_e2e() -> Result<()> {
-        let exit_dir = tempfile::tempdir()?;
-        let transit_dir = tempfile::tempdir()?;
-        let client_dir = tempfile::tempdir()?;
-
-        let exit_port = free_tcp_port().await?;
-        let exit_dns_addr = free_dns_addr().await?;
-        let transit_port = free_tcp_port().await?;
-        let client_in_port = free_tcp_port().await?;
+    async fn direct_ping_restores_fake_ip_and_ignores_the_rules() -> Result<()> {
+        let dir = tempfile::tempdir()?;
         let dns_addr = free_dns_addr().await?;
-
-        let exit_yaml = format!(
-            r#"config:
-  data-dir: '{}'
-inbounds:
-  - name: exit-in
-    type: socks5
-    listen: '127.0.0.1:{exit_port}'
-dns:
-  enable: true
-  listen: '{exit_dns_addr}'
-  hosts:
-    enable: true
-    enable-system: true
-  ns:
-    - '127.0.0.1:53'
-route:
-  - DOMAIN,forbidden.example.test,REJECT
-  - MATCH,DIRECT
-"#,
-            exit_dir.path().display()
-        );
-        let exit_cfg = Config::parse(&exit_dir.path().join("exit.yaml"), &exit_yaml)?;
-        let exit_engine = Arc::new(Engine::build(&exit_cfg, Arc::new(TestPlatform), false, None)?);
-        let exit_svc = Listener::new(&exit_cfg.inbounds[0])?
-            .start(exit_engine.clone())
-            .await?;
-        let _exit_task = tokio::spawn(exit_svc);
-
-        let transit_yaml = format!(
-            r#"config:
-  data-dir: '{}'
-inbounds:
-  - name: transit-in
-    type: socks5
-    listen: '127.0.0.1:{transit_port}'
-outbounds:
-  - name: exit-out
-    type: socks5
-    server: 127.0.0.1
-    port: {exit_port}
-route:
-  - MATCH,exit-out
-"#,
-            transit_dir.path().display()
-        );
-        let transit_cfg = Config::parse(&transit_dir.path().join("transit.yaml"), &transit_yaml)?;
-        let transit_engine =
-            Arc::new(Engine::build(&transit_cfg, Arc::new(TestPlatform), false, None)?);
-        let transit_svc = Listener::new(&transit_cfg.inbounds[0])?
-            .start(transit_engine.clone())
-            .await?;
-        let _transit_task = tokio::spawn(transit_svc);
-
-        let client_yaml = format!(
+        let ns_addr = loopback_ns().await?;
+        let yaml = format!(
             r#"config:
   data-dir: '{}'
 inbounds:
   - name: mixed-in
     type: mixed
-    listen: '127.0.0.1:{client_in_port}'
-outbounds:
-  - name: transit-out
-    type: socks5
-    server: 127.0.0.1
-    port: {transit_port}
+    listen: '127.0.0.1:1080'
 dns:
   enable: true
   listen: '{dns_addr}'
   mode: fake-ip
-  hosts:
-    enable: false
   ns:
-    - '127.0.0.1:53'
+    - '{ns_addr}'
 route:
-  - DST-IP-CIDR,127.0.0.1/32,DIRECT
-  - DOMAIN,client-blocked.example.test,REJECT
-  - NETWORK,tcp,REJECT
-  - NETWORK,icmp,transit-out
   - MATCH,REJECT
 "#,
-            client_dir.path().display()
+            dir.path().display()
         );
-        let client_cfg = Config::parse(&client_dir.path().join("client.yaml"), &client_yaml)?;
-        let client_engine =
-            Arc::new(Engine::build(&client_cfg, Arc::new(TestPlatform), false, None)?);
-        let dns_svc =
-            calibox_dns::prepare(client_engine.dns.clone(), client_cfg.dns.listen).await?;
+        let cfg = Config::parse(&dir.path().join("client.yaml"), &yaml)?;
+        let engine = Arc::new(Engine::build(&cfg, Arc::new(TestPlatform), false, None)?);
+        let dns_svc = calibox_dns::prepare(engine.dns.clone(), cfg.dns.listen).await?;
         let _dns_task = tokio::spawn(dns_svc);
 
-        for port in [exit_port, transit_port] {
-            timeout(Duration::from_secs(3), async {
-                while TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)))
-                    .await
-                    .is_err()
-                {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
+        let fake = resolve_fake_ip(dns_addr, "remote.example.test").await?;
+        assert_eq!(fake.octets()[0], 198);
+        let ping = |target: Ipv4Addr, seq: u16| {
+            engine.ping_icmp(IcmpEchoRequest {
+                inbound: "tun".into(),
+                source: IpAddr::V4(Ipv4Addr::new(172, 17, 20, 101)),
+                target: IpAddr::V4(target),
+                id: 0x2233,
+                seq,
+                payload: b"direct".to_vec(),
+                interface: None,
             })
-            .await?;
-        }
-
-        let fake_remote = resolve_fake_ip(dns_addr, "remote.example.test").await?;
-        assert_eq!(fake_remote.octets()[0], 198);
-        for seq in 1..=3u16 {
-            let payload = format!("multihop-seq-{seq}").into_bytes();
-            let rep = client_engine
-                .ping_icmp(IcmpEchoRequest {
-                    inbound: "mixed-in".into(),
-                    source: IpAddr::V4(Ipv4Addr::new(172, 17, 20, 101)),
-                    target: IpAddr::V4(fake_remote),
-                    id: 0x2233,
-                    seq,
-                    payload: payload.clone(),
-                    mode: IcmpTargetMode::Proxy,
-                })
-                .await?;
-            assert_eq!(rep.id, 0x2233);
-            assert_eq!(rep.seq, seq);
+        };
+        for (seq, target) in [(1, fake), (2, Ipv4Addr::LOCALHOST)] {
+            let rep = ping(target, seq).await?;
+            assert_eq!((rep.id, rep.seq), (0x2233, seq));
             assert!(rep.ttl > 0);
-            assert_eq!(rep.payload, payload);
+            assert_eq!(rep.payload, b"direct");
         }
-
-        let rep_local = client_engine
-            .ping_icmp(IcmpEchoRequest {
-                inbound: "mixed-in".into(),
-                source: IpAddr::V4(Ipv4Addr::new(172, 17, 20, 101)),
-                target: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                id: 0x1111,
-                seq: 1,
-                payload: b"direct-route".to_vec(),
-                mode: IcmpTargetMode::Proxy,
-            })
-            .await?;
-        assert_eq!(rep_local.payload, b"direct-route");
-
-        let rep_direct_mode = client_engine
-            .ping_icmp(IcmpEchoRequest {
-                inbound: "mixed-in".into(),
-                source: IpAddr::V4(Ipv4Addr::new(172, 17, 20, 101)),
-                target: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                id: 0x9999,
-                seq: 2,
-                payload: b"forced-direct".to_vec(),
-                mode: IcmpTargetMode::Direct { interface: None },
-            })
-            .await?;
-        assert_eq!(rep_direct_mode.payload, b"forced-direct");
-
-        let fake_client_rej = resolve_fake_ip(dns_addr, "client-blocked.example.test").await?;
-        assert!(
-            client_engine
-                .ping_icmp(IcmpEchoRequest {
-                    inbound: "mixed-in".into(),
-                    source: IpAddr::V4(Ipv4Addr::new(172, 17, 20, 101)),
-                    target: IpAddr::V4(fake_client_rej),
-                    id: 1,
-                    seq: 1,
-                    payload: b"drop-client".to_vec(),
-                    mode: IcmpTargetMode::Proxy,
-                })
-                .await
-                .is_err()
-        );
-
-        let fake_srv_rej = resolve_fake_ip(dns_addr, "forbidden.example.test").await?;
-        assert!(
-            client_engine
-                .ping_icmp(IcmpEchoRequest {
-                    inbound: "mixed-in".into(),
-                    source: IpAddr::V4(Ipv4Addr::new(172, 17, 20, 101)),
-                    target: IpAddr::V4(fake_srv_rej),
-                    id: 2,
-                    seq: 1,
-                    payload: b"drop-exit".to_vec(),
-                    mode: IcmpTargetMode::Proxy,
-                })
-                .await
-                .is_err()
-        );
-
+        // No domain has this address.
+        let unmapped = Ipv4Addr::from(u32::from(fake) + 100);
+        assert!(ping(unmapped, 3).await.is_err());
         Ok(())
     }
 }
@@ -1471,8 +1340,7 @@ route:
     }
 
     #[tokio::test]
-    async fn m8_set_dialer_honors_hidden_group_behavior_transitive_icmp_and_noop_select()
-    -> Result<()> {
+    async fn m8_set_dialer_honors_hidden_group_behavior_and_noop_select() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let tcp_srv = TcpListener::bind("127.0.0.1:0").await?;
         let tcp_port = tcp_srv.local_addr()?.port();
@@ -1538,32 +1406,12 @@ route:
             "no-op select of already-active member must not trigger on_switch"
         );
 
-        // 3. Seed warm ICMP tunnels for `reset-mid` AND its transitive dependent `reset-leaf`,
-        //    plus unrelated `keep-edge`; switching `reset-mid` (reset-conn) must evict BOTH
-        //    `reset-mid` and `reset-leaf`, while keeping `keep-edge`!
-        {
-            let mut pool = engine.icmp_tunnels.lock();
-            for key in ["reset-mid", "reset-leaf", "keep-edge"] {
-                let (a, _b) = tokio::io::duplex(16);
-                pool.insert(
-                    key.to_owned(),
-                    vec![WarmIcmpTunnel {
-                        stream: Box::new(a),
-                        last_used: std::time::Instant::now(),
-                    }],
-                );
-            }
-        }
+        // 3. Switching `reset-mid` (reset-conn) must also close flows of `reset-leaf`, which dials through it.
+        Control::select(&*engine, "sel", "reset-leaf").unwrap();
+        let (_s, close) = Handler::open_tcp(&*engine, test_flow("127.0.0.1", tcp_port)).await?;
+        assert!(!close.is_cancelled());
         Control::set_dialer(&*engine, "reset-mid", Some("hop-2")).unwrap();
-        {
-            let pool = engine.icmp_tunnels.lock();
-            assert!(!pool.contains_key("reset-mid"));
-            assert!(
-                !pool.contains_key("reset-leaf"),
-                "transitive dependent warm ICMP tunnel must be evicted on dialer switch"
-            );
-            assert!(pool.contains_key("keep-edge"));
-        }
+        assert!(close.is_cancelled(), "transitive dependents must be reset on a dialer switch");
         Ok(())
     }
 }
@@ -2523,7 +2371,7 @@ mod protocol_tests {
             Ok(Self { _dir: dir, engine, entry, target, trap })
         }
 
-        async fn connect(&self) -> Result<Stream> {
+        async fn connect(&self) -> Result<calibox_transport::Stream> {
             let target = self.target.local_addr()?;
             let mut flow = Flow {
                 user: None,

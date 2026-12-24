@@ -184,10 +184,6 @@ fn targets(view: &View, ips: &[IpAddr], port: u16) -> Vec<Target> {
 #[async_trait::async_trait]
 impl Handler for Outbound {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
-        ensure!(
-            flow.host != calibox_transport::icmp::TUNNEL_HOST,
-            "Tailscale outbounds do not forward ping"
-        );
         let view = self.view().await?;
         let targets = self.targets(&view, &flow).await?;
         calibox_wireguard::connect(&view.stack, targets).await

@@ -167,8 +167,6 @@ impl SwitchRegistry {
     }
 
     /// Apply a group or dialer switch to all registered active and in-flight flows.
-    /// Returns the set of leaf outbounds whose active tunnels changed so warm ICMP
-    /// streams cached for those outbounds can be evicted.
     pub(crate) fn on_switch(
         &self,
         switched_group: Option<&str>,
@@ -176,8 +174,7 @@ impl SwitchRegistry {
         behavior: SwitchBehavior,
         groups: &Groups,
         dialers: &Dialers,
-    ) -> HashSet<String> {
-        let mut evicted_outbounds = HashSet::new();
+    ) {
         if behavior == SwitchBehavior::KeepConn {
             // Keep existing flows pinned, but refresh `dialer_entry_id` for any retained flow
             // whose leaf was affected by this dialer switch so subsequent switches never
@@ -196,7 +193,7 @@ impl SwitchRegistry {
                     }
                 }
             }
-            return evicted_outbounds;
+            return;
         }
 
         for shard_mutex in &self.0.shards {
@@ -232,7 +229,6 @@ impl SwitchRegistry {
                         handle.set(new_chains);
                         continue;
                     }
-                    evicted_outbounds.insert(st.leaf.clone());
                     match &flow.action {
                         FlowAction::Tcp { close } => {
                             drop(st);
@@ -260,7 +256,6 @@ impl SwitchRegistry {
                 if affected_dialer_outbounds.is_some_and(|set| set.contains(&st.leaf)) {
                     let current_entry_id = dialers.entry_id(&st.leaf);
                     if current_entry_id != st.dialer_entry_id {
-                        evicted_outbounds.insert(st.leaf.clone());
                         match &flow.action {
                             FlowAction::Tcp { close } => {
                                 drop(st);
@@ -285,7 +280,6 @@ impl SwitchRegistry {
                 }
             }
         }
-        evicted_outbounds
     }
 }
 
