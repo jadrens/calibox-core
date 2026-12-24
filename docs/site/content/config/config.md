@@ -178,7 +178,7 @@ config:
 
 缺少 `CAP_BPF`、`CAP_NET_ADMIN` 或 `/dev/net/tun`，或运行在非 Linux 平台时，如何处理 ADTP Fake-TCP．`adtp-ftcp` 是另外两项共同的默认值．
 
-可选值为 `error`、`fallback-udp`（别名 `adtp-udp` 和 `udp`）、`fallback-tcp`（别名 `tcp`）和 `disable`．也可以写成对象 `{ action, port }`，其中 `port` 是可选的回落端口公式，结果必须落在 `1–65535` 内．
+可选值为 `error`、`fallback-udp`、`fallback-tcp`和 `disable`．也可以写成对象 `{ action, port }`，其中 `port` 是可选的回落端口公式，结果必须落在 `1–65535` 内．
 
 **`tun`**: `string`
 

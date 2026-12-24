@@ -1350,7 +1350,6 @@ fn convert_groups(
         };
         let switch_behavior = group
             .get("switch-behavior")
-            .or_else(|| group.get("switch-behaviour"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| matches!(*s, "reset-conn" | "keep-conn" | "trans-conn"))

@@ -14,12 +14,10 @@ pub use value::ProfileOr;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PerfProfile {
-    #[serde(alias = "low-memory")]
     LowMem,
     LowCompute,
     ClientLite,
     #[default]
-    #[serde(alias = "balanced")]
     Client,
     ClientHeavy,
     ServerLite,

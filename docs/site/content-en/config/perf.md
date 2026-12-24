@@ -77,7 +77,7 @@ CPU features are detected once at startup (AVX2 or SSE2 on x86_64, NEON on aarch
 
 **`profile`**: `string`
 
-The preset that provides the defaults. Default value is `client`, with the compatibility alias `balanced`. The 10 available values are `low-mem` (alias `low-memory`), `low-compute`, `client-lite`, `client`, `client-heavy`, `server-lite`, `server`, `server-heavy`, `max-throughput` and `dynamic`.
+The preset that provides the defaults. Default value is `client`. The 10 available values are `low-mem`, `low-compute`, `client-lite`, `client`, `client-heavy`, `server-lite`, `server`, `server-heavy`, `max-throughput` and `dynamic`.
 
 **`route`**: [`object`](#perf-route)
 

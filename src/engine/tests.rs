@@ -858,7 +858,7 @@ groups:
     proxies: [node-a, node-b]
   - name: trans-group
     type: select
-    switch-behaviour: trans-conn
+    switch-behavior: trans-conn
     proxies: [node-a, node-b]
   - name: transit-dialers
     type: dialer
