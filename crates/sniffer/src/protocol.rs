@@ -6,22 +6,36 @@ pub enum Protocol {
     Tls,
     Ssh,
     Http,
+    BitTorrent,
+    Rdp,
+    Smb,
+    Mqtt,
+    Postgres,
     Quic,
     Stun,
     Dtls,
+    WireGuard,
     Dns,
+    Ntp,
 }
 
 impl Protocol {
-    pub const COUNT: usize = 7;
+    pub const COUNT: usize = 14;
     pub const ALL: [Self; Self::COUNT] = [
         Self::Tls,
         Self::Ssh,
         Self::Http,
+        Self::BitTorrent,
+        Self::Rdp,
+        Self::Smb,
+        Self::Mqtt,
+        Self::Postgres,
         Self::Quic,
         Self::Stun,
         Self::Dtls,
+        Self::WireGuard,
         Self::Dns,
+        Self::Ntp,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -29,10 +43,17 @@ impl Protocol {
             Self::Tls => "tls",
             Self::Ssh => "ssh",
             Self::Http => "http",
+            Self::BitTorrent => "bittorrent",
+            Self::Rdp => "rdp",
+            Self::Smb => "smb",
+            Self::Mqtt => "mqtt",
+            Self::Postgres => "postgres",
             Self::Quic => "quic",
             Self::Stun => "stun",
             Self::Dtls => "dtls",
+            Self::WireGuard => "wireguard",
             Self::Dns => "dns",
+            Self::Ntp => "ntp",
         }
     }
 
@@ -43,7 +64,7 @@ impl Protocol {
 
 /// One bit for each protocol.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct ProtocolSet(u8);
+pub struct ProtocolSet(u16);
 
 impl ProtocolSet {
     pub const NONE: Self = Self(0);
@@ -53,11 +74,24 @@ impl ProtocolSet {
         Protocol::Tls,
         Protocol::Ssh,
         Protocol::Http,
+        Protocol::BitTorrent,
+        Protocol::Rdp,
+        Protocol::Smb,
+        Protocol::Mqtt,
+        Protocol::Postgres,
         Protocol::Stun,
         Protocol::Dns,
     ]);
     /// Those that can be recognized in a UDP session.
-    pub const UDP: Self = Self::of(&[Protocol::Quic, Protocol::Stun, Protocol::Dtls, Protocol::Dns]);
+    pub const UDP: Self = Self::of(&[
+        Protocol::BitTorrent,
+        Protocol::Quic,
+        Protocol::Stun,
+        Protocol::Dtls,
+        Protocol::WireGuard,
+        Protocol::Dns,
+        Protocol::Ntp,
+    ]);
 
     const fn of(protocols: &[Protocol]) -> Self {
         let (mut set, mut index) = (0, 0);

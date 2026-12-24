@@ -122,16 +122,26 @@ TCP 连接在握手完成后才能传输数据．因此 calibox 先接受应用�
 | `tls` | TCP | 包含 `ClientHello` 的握手记录 | `16 03 ?? ?? ?? 01` |
 | `ssh` | TCP | 客户端的版本行 | `SSH-` |
 | `http` | TCP | 请求方法加空格，或 HTTP/2 前言 | `GET `、`POST `、`PRI * HTTP/2.0` |
+| `bittorrent` | TCP、UDP | 节点之间的握手．UDP 中为 DHT 查询、对 tracker 的请求，或 uTP 连接的开始 | `13 BitTorrent protocol`、`d1:ad`、`00 00 04 17 27 10 19 80`、`41` |
+| `rdp` | TCP | 远程桌面的连接请求，且长度相符 | `03 00 ?? ?? ?? E0 00 00` |
+| `smb` | TCP | 第一条消息，不限版本 | 第 4 字节起为 `FF SMB` 或 `FE SMB` |
+| `mqtt` | TCP | `CONNECT` 包 | `10`、长度，然后是 `00 04 MQTT` 或 `00 06 MQIsdp` |
+| `postgres` | TCP | 加密请求，或会话的开始 | `00 00 00 08 04 D2 16 2F`，或第 4 字节起为 `00 03 00` |
 | `stun` | TCP、UDP | 20 字节头部，第 4 字节起为 magic cookie，且长度相符 | 第 4 字节起为 `21 12 A4 42` |
 | `dns` | TCP、UDP | 只含一个问题的标准查询．TCP 中前面还有 2 字节长度 | 无固定值 |
 | `quic` | UDP | 版本 1 或 2 的 Initial 包，至少 `1200` 字节 | 第 1 字节起为 `00 00 00 01` 或 `6B 33 43 CF` |
 | `dtls` | UDP | 包含 `ClientHello` 的握手记录 | `16 FE FD` 或 `16 FE FF` |
+| `wireguard` | UDP | 握手的第一条消息，正好 `148` 字节 | `01 00 00 00` |
+| `ntp` | UDP | 版本 3 或 4 的客户端请求，长度为 `48`、`68` 或 `72` 字节 | `1B` 或 `23`，最高 2 位可以不同 |
 
 `??` 表示任意值，字节从 0 开始计数．UDP 只检查第一个数据包．
 
 - 已收到的字节符合某个待检查协议的特征但长度不足时，内核继续等待，最长为 `timeout`．都不符合时立即结束．
 - 只能识别最外层协议．HTTPS、WSS、DNS over TLS 和 TLS 中的 SSH 都是 `tls`，HTTP/3 是 `quic`．
 - 模仿 TLS 的代理协议也识别为 `tls`，例如 REALITY．
+- `bittorrent` 只能识别未加密的连接．多数客户端可以加密节点之间的 TCP 连接，tracker 也常使用 HTTPS，因此不能依靠它拦截全部此类流量．
+- `ntp` 几乎没有固定字节，长度相同的其他数据包也可能命中，因此应与端口一起使用：`AND,((PROTOCOL,ntp),(DST-PORT,123))`．
+- `wireguard` 不匹配修改了前 4 个字节的变体，例如 Cloudflare WARP 和 AmneziaWG．
 
 FTP、SMTP、POP3、IMAP、Telnet、MySQL 和 VNC 无法识别．这些协议由服务器先发送数据，而内核必须在连接服务器之前选定出站．请改用端口，例如 `DST-PORT,21,DIRECT`．直接以 TLS 开始的变体识别为 `tls`，例如端口 `990` 上的 FTPS．
 
@@ -145,6 +155,6 @@ FTP、SMTP、POP3、IMAP、Telnet、MySQL 和 VNC 无法识别．这些协议由
 
 每个连接依次经过 DNS 劫持、Fake-IP 反查、`skip-*` 过滤、嗅探决策和 `route` 匹配．`enable-override-destination: false` 时，嗅探在匹配 `route` 的过程中进行，即规则需要域名时．
 
-- `route` 中的 [`PROTOCOL`](/docs/config/route/#xie-yi-shi-bie) 规则检查所有端口，不限于上表的端口，还可识别不含域名的 `dtls`、`ssh`、`dns` 和 `stun`．
+- `route` 中的 [`PROTOCOL`](/docs/config/route/#xie-yi-shi-bie) 规则检查所有端口，不限于上表的端口，其中只有 `http`、`tls` 和 `quic` 含有域名．
 - 对于由服务端先发送数据的协议，读取首段数据时会等待一次 `timeout`．在此类协议的常用端口上，等待首批数据的时间只有约 `10` 毫秒：`21`、`23`、`25`、`110`、`119`、`143`、`587`、`2525`、`3306` 和 `5900–5909`．何时读取由 [`perf.route`](/docs/config/perf/#perf-route) 控制．
 - 在 `GET /connections` 的返回中，`metadata.host` 为出站目标，`metadata.sniffHost` 为嗅探结果．

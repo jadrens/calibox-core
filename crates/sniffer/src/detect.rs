@@ -42,6 +42,15 @@ const METHODS: [Method; Protocol::COUNT] = [
     Method { protocol: Protocol::Tls, tcp: Some(tls), udp: None },
     Method { protocol: Protocol::Ssh, tcp: Some(|data| prefix(data, b"SSH-")), udp: None },
     Method { protocol: Protocol::Http, tcp: Some(http), udp: None },
+    Method {
+        protocol: Protocol::BitTorrent,
+        tcp: Some(|data| prefix(data, b"\x13BitTorrent protocol")),
+        udp: Some(bittorrent),
+    },
+    Method { protocol: Protocol::Rdp, tcp: Some(rdp), udp: None },
+    Method { protocol: Protocol::Smb, tcp: Some(smb), udp: None },
+    Method { protocol: Protocol::Mqtt, tcp: Some(mqtt), udp: None },
+    Method { protocol: Protocol::Postgres, tcp: Some(postgres), udp: None },
     Method { protocol: Protocol::Quic, tcp: None, udp: Some(quic) },
     Method {
         protocol: Protocol::Stun,
@@ -49,7 +58,9 @@ const METHODS: [Method; Protocol::COUNT] = [
         udp: Some(|packet| stun(packet, true) == Match::Yes),
     },
     Method { protocol: Protocol::Dtls, tcp: None, udp: Some(dtls) },
+    Method { protocol: Protocol::WireGuard, tcp: None, udp: Some(wireguard) },
     Method { protocol: Protocol::Dns, tcp: Some(dns_over_tcp), udp: Some(dns) },
+    Method { protocol: Protocol::Ntp, tcp: None, udp: Some(ntp) },
 ];
 
 fn methods(wanted: ProtocolSet) -> impl Iterator<Item = &'static Method> {
@@ -94,9 +105,8 @@ fn prefix(data: &[u8], expected: &[u8]) -> Match {
     }
 }
 
-/// A handshake record that starts with a ClientHello.
-fn tls(data: &[u8]) -> Match {
-    let expected = [Some(0x16), Some(3), None, None, None, Some(1)];
+/// `None` stands for any byte.
+fn pattern(data: &[u8], expected: &[Option<u8>]) -> Match {
     let fits = data
         .iter()
         .zip(expected)
@@ -106,6 +116,101 @@ fn tls(data: &[u8]) -> Match {
         (true, true) => Match::Yes,
         (true, false) => Match::Maybe,
     }
+}
+
+/// The first match, or whether one is still possible.
+fn any(results: impl IntoIterator<Item = Match>) -> Match {
+    let mut best = Match::No;
+    for result in results {
+        match result {
+            Match::Yes => return Match::Yes,
+            Match::Maybe => best = Match::Maybe,
+            Match::No => {}
+        }
+    }
+    best
+}
+
+/// A handshake record that starts with a ClientHello.
+fn tls(data: &[u8]) -> Match {
+    pattern(data, &[Some(0x16), Some(3), None, None, None, Some(1)])
+}
+
+/// A connection request of X.224 in a TPKT header.
+fn rdp(data: &[u8]) -> Match {
+    let header = [Some(3), Some(0), None, None, None, Some(0xe0), Some(0), Some(0)];
+    match pattern(data, &header) {
+        // Both lengths count the same request.
+        Match::Yes if u16::from_be_bytes([data[2], data[3]]) != u16::from(data[4]) + 5 => Match::No,
+        result => result,
+    }
+}
+
+/// The first message of version 1, or of version 2 and later.
+fn smb(data: &[u8]) -> Match {
+    any([0xff, 0xfe].map(|version| {
+        let name = [Some(version), Some(b'S'), Some(b'M'), Some(b'B')];
+        pattern(data, &[&[Some(0), None, None, None], &name[..]].concat())
+    }))
+}
+
+/// A CONNECT packet: its length in 1 to 4 bytes, then the name of the protocol.
+fn mqtt(data: &[u8]) -> Match {
+    match data.split_first() {
+        None => return Match::Maybe,
+        Some((0x10, _)) => {}
+        Some(_) => return Match::No,
+    }
+    let len = data[1..].iter().take(4).position(|byte| byte & 0x80 == 0);
+    match len {
+        Some(last) => {
+            let name = &data[last + 2..];
+            any([prefix(name, b"\0\x04MQTT"), prefix(name, b"\0\x06MQIsdp")])
+        }
+        None if data.len() < 5 => Match::Maybe,
+        None => Match::No,
+    }
+}
+
+/// A request for encryption, or the start of a session with version 3 of the protocol.
+fn postgres(data: &[u8]) -> Match {
+    let start = [Some(0), Some(0), None, None, Some(0), Some(3), Some(0), None];
+    any([
+        prefix(data, &[0, 0, 0, 8, 4, 210, 22, 47]),
+        prefix(data, &[0, 0, 0, 8, 4, 210, 22, 48]),
+        pattern(data, &start),
+    ])
+}
+
+/// A DHT query, a request to a tracker, or the start of a uTP connection.
+fn bittorrent(packet: &[u8]) -> bool {
+    if packet.starts_with(b"d1:ad") {
+        return packet.ends_with(b"1:y1:qe");
+    }
+    if packet.starts_with(&[0, 0, 4, 0x17, 0x27, 0x10, 0x19, 0x80, 0, 0, 0, 0]) {
+        return packet.len() >= 16;
+    }
+    // Type SYN, version 1. Nothing was received yet, so there is no delay and nothing to confirm.
+    packet.len() >= 20
+        && packet[0] == 0x41
+        && packet[8..12] == [0; 4]
+        && packet[18..20] == [0; 2]
+        && match packet[1] {
+            0 => packet.len() == 20,
+            // The list of extensions, with one entry of 8 bytes.
+            2 => packet.len() == 30 && packet[20..22] == [0, 8],
+            _ => false,
+        }
+}
+
+/// The first message of a handshake has a fixed size.
+fn wireguard(packet: &[u8]) -> bool {
+    packet.len() == 148 && packet[..4] == [1, 0, 0, 0]
+}
+
+/// A request of a client with version 3 or 4, also with an MD5 or SHA-1 signature.
+fn ntp(packet: &[u8]) -> bool {
+    matches!(packet.len(), 48 | 68 | 72) && matches!(packet[0] & 0x3f, 0x1b | 0x23)
 }
 
 fn dtls(packet: &[u8]) -> bool {
@@ -228,6 +333,14 @@ mod tests {
             (b"SSH-2.0-OpenSSH_9.9\r\n", Protocol::Ssh, 4),
             (b"PUT /x HTTP/1.1\r\n", Protocol::Http, 4),
             (b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", Protocol::Http, 16),
+            (b"\x13BitTorrent protocol\0\0", Protocol::BitTorrent, 20),
+            (b"\x03\0\0\x13\x0e\xe0\0\0\0\0\0\x01\0\x08\0\x03\0\0\0", Protocol::Rdp, 8),
+            (b"\0\0\0\x45\xffSMBr", Protocol::Smb, 8),
+            (b"\0\0\x01\x08\xfeSMB@", Protocol::Smb, 8),
+            (b"\x10\x10\0\x04MQTT\x04\x02", Protocol::Mqtt, 8),
+            (b"\x10\x90\x01\0\x06MQIsdp\x03", Protocol::Mqtt, 11),
+            (b"\0\0\0\x08\x04\xd2\x16\x2f", Protocol::Postgres, 8),
+            (b"\0\0\0\x29\0\x03\0\0user\0", Protocol::Postgres, 8),
             (&stun_request(), Protocol::Stun, 20),
             (&dns, Protocol::Dns, dns.len()),
         ] {
@@ -237,7 +350,7 @@ mod tests {
             assert_eq!(tcp(&data[..enough]), Detected::Yes(protocol));
             assert_eq!(tcp(data), Detected::Yes(protocol));
         }
-        for other in [&b"EHLO example.org\r\n"[..], b"\x13BitTorrent protocol", b"PUSH", &[255; 9]] {
+        for other in [&b"EHLO example.org\r\n"[..], b"\x13BitTorrent?", b"PUSH", b"\x03\0\0\x13\x0f\xe0\0\0", b"\x10\xff\xff\xff\xff", &[255; 9]] {
             assert_eq!(tcp(other), Detected::No, "{other:?}");
         }
         // The server's half of a TLS handshake.
@@ -250,6 +363,27 @@ mod tests {
         dtls.extend([0; 19]);
         let mut quic = vec![0xc3, 0, 0, 0, 1, 8];
         quic.resize(1200, 0);
+        let mut handshake = vec![1, 0, 0, 0];
+        handshake.resize(148, 9);
+        let mut time = vec![0x23, 0, 6, 0xec];
+        time.resize(48, 0);
+        let mut utp = vec![0x41, 0, 0x12, 0x34, 9, 9, 9, 9, 0, 0, 0, 0, 0, 16, 0, 0, 0x56, 0x78, 0, 0];
+        let tracker = [0, 0, 4, 0x17, 0x27, 0x10, 0x19, 0x80, 0, 0, 0, 0, 1, 2, 3, 4];
+        let ping = b"d1:ad2:id20:abcdefghij0123456789e1:q4:ping1:t2:aa1:y1:qe";
+        assert_eq!(udp(&handshake), Some(Protocol::WireGuard));
+        assert_eq!(udp(&handshake[..147]), None);
+        assert_eq!(udp(&time), Some(Protocol::Ntp));
+        time[0] = 0x24; // Server
+        assert_eq!(udp(&time), None);
+        assert_eq!(udp(&utp), Some(Protocol::BitTorrent));
+        utp[1] = 2;
+        utp.extend([0, 8, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(udp(&utp), Some(Protocol::BitTorrent));
+        utp[19] = 1; // Confirms something
+        assert_eq!(udp(&utp), None);
+        assert_eq!(udp(&tracker), Some(Protocol::BitTorrent));
+        assert_eq!(udp(ping), Some(Protocol::BitTorrent));
+        assert_eq!(udp(b"d1:ad2:id20:"), None);
         assert_eq!(udp(DNS), Some(Protocol::Dns));
         assert_eq!(udp(&stun_request()), Some(Protocol::Stun));
         assert_eq!(udp(&dtls), Some(Protocol::Dtls));
