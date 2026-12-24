@@ -18,15 +18,17 @@ inbounds:
     password: '<password>'                      # ss2022 填写 Base64 密钥
     # user: alice                               # 代替 password，引用顶层 users
     # enable-udp: true                          # 原生 UDP 和 UoT．默认：true
-    # enable-tfo: false                         # TCP Fast Open．默认：false
 
     # transport:                                # 默认：type 为 tcp
-    #   type: tcp                               # 原生 TCP，没有 config
+    #   type: tcp                               # 原生 TCP
+    #   config:
+    #     # enable-tfo: false                   # TCP Fast Open，仅 Linux 和 Android．默认：false
 
     # transport:                                # simple-obfs．transport 只能选择一种
     #   type: tcp-plug-obfs
     #   config:
     #     mode: http                            # http | tls．默认：http
+    #     # enable-tfo: false                   # TCP Fast Open，仅 Linux 和 Android．默认：false
 
     # transport:                                # v2ray-plugin
     #   type: ws-plug-v2ray
@@ -38,6 +40,7 @@ inbounds:
     #     tls: false                            # 默认：false
     #     # certificate: ./certs/fullchain.pem  # 文件或 PEM 文本．tls: true 时必填
     #     # private-key: ./certs/key.pem        # 文件或 PEM 文本．tls: true 时必填
+    #     # enable-tfo: false                   # TCP Fast Open，仅 Linux 和 Android．默认：false
 
     # transport:                                # 外部 SIP003 插件
     #   type: tcp-plug-sip003
@@ -103,10 +106,6 @@ openssl rand -base64 16
 
 是否在同一端口监听原生 UDP，并接受 UoT（UDP-over-TCP）．默认为 `true`．
 
-**`enable-tfo`**: `boolean`
-
-是否启用 TCP Fast Open．默认为 `false`．
-
 **`transport`**: [`object`](#transport)
 
 传输方式与插件．可选，省略时为 `tcp`．
@@ -124,13 +123,19 @@ transport:
 
 | `type` | 用途 |
 | --- | --- |
-| `tcp` | 原生 TCP，没有 `config`．默认值 |
+| `tcp` | 原生 TCP．默认值 |
 | [`tcp-plug-obfs`](#type-tcp-plug-obfs) | 内置的 simple-obfs，伪装成 HTTP 或 TLS |
 | [`ws-plug-v2ray`](#type-ws-plug-v2ray) | 内置的 v2ray-plugin，使用 WebSocket |
 | [`tcp-plug-sip003`](#type-tcp-plug-sip003) | 外部 SIP003 插件 |
 | [`adtp-*`](#type-adtp) | ADTP，用于高丢包或 UDP 限速的线路 |
 
 插件的 `config` 也可以写成以分号分隔的 SIP003 字符串．
+
+以下字段可用于除 `adtp-*` 和 `tcp-plug-sip003` 以外所有类型的 `config`：
+
+**`enable-tfo`**: `boolean`
+
+是否启用 TCP Fast Open．仅支持 Linux 和 Android．默认为 `false`．
 
 ### `type: tcp-plug-obfs`
 

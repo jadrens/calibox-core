@@ -1,4 +1,6 @@
 //! Real CLI and protocol listeners. Only the dialers can resolve edge.invalid.
+mod common;
+
 use anyhow::{Context, Result, ensure};
 use calibox_transport::{
     Flow, Handler, Stream,
@@ -57,7 +59,7 @@ impl Handler for Echo {
 
 async fn listen(mut config: Value, handler: Arc<dyn Handler>) -> Result<u16> {
     loop {
-        let addr = TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
+        let addr = common::listen().await?.local_addr()?;
         config["listen"] = json!(addr);
         let listener = calibox_inbound::Listener::new(&serde_json::from_value(config.clone())?)?;
         match listener.start(handler.clone()).await {
@@ -160,7 +162,7 @@ async fn exercise() -> Result<()> {
     let http = listen(json!({"type":"http","name":"http"}), bridge).await?;
     let socks = listen(json!({"type":"socks5","name":"edge"}), Arc::new(Echo)).await?;
     let https = listen(
-        json!({"type":"https","name":"https","tls":{"cert":ca,"key":key}}),
+        json!({"type":"https","name":"https","tls":{"certs":[{"cert-file":ca,"key-file":key}]}}),
         Arc::new(Echo),
     )
     .await?;
@@ -174,8 +176,8 @@ async fn exercise() -> Result<()> {
         Arc::new(Echo),
     )
     .await?;
-    let input = TcpListener::bind("127.0.0.1:0").await?;
-    let control = TcpListener::bind("127.0.0.1:0").await?;
+    let input = common::listen().await?;
+    let control = common::listen().await?;
     let addr = input.local_addr()?;
     let api = Controller {
         addr: control.local_addr()?,
@@ -193,14 +195,14 @@ async fn exercise() -> Result<()> {
             {"name":"edge","type":"socks5","server":"edge.invalid","port":socks,"dialer-proxy":"pool","allowed-dialer-group":["pool"]},
             {"name":"local","type":"socks5","server":"127.0.0.1","port":socks},
             {"name":"https","type":"https","server":"edge.invalid","port":https,"tls":{"ca-file":ca,"server-name":"localhost"},"dialer-proxy":"pool"},
-            {"name":"hy","type":"hy2","server":"edge.invalid","port":hy,"password":api.secret,"ca":ca,"sni":"localhost","dialer-proxy":"a"},
+            {"name":"hy","type":"hy2","server":"edge.invalid","port":hy,"password":api.secret,"tls":{"ca-file":ca,"server-name":"localhost"},"dialer-proxy":"a"},
             {"name":"ss","type":"ss","server":"edge.invalid","port":ss,"cipher":"aes-128-gcm","password":api.secret,"dialer-proxy":"a"},
             {"name":"uot","type":"ss","server":"edge.invalid","port":ss,"cipher":"aes-128-gcm","password":api.secret,"udp-over-tcp":true,"dialer-proxy":"http"}
         ],
         "groups":[
-            {"name":"pool","type":"dialer","proxies":["a","b"]},
+            {"name":"pool","type":"dialer","switch-behavior":"keep-conn","proxies":["a","b"]},
             {"name":"others","type":"dialer","proxies":["edge","http"]},
-            {"name":"shown","type":"dialer","proxies":["a","b"],"enable-hidden":false}
+            {"name":"shown","type":"dialer","switch-behavior":"keep-conn","proxies":["a","b"],"enable-hidden":false}
         ],
         "route":["DST-PORT,9001,edge","DST-PORT,9002,hy","DST-PORT,9003,ss","DST-PORT,9004,uot","DST-PORT,9005,local","DST-PORT,9006,https","MATCH,REJECT"]
     });
@@ -322,7 +324,8 @@ async fn exercise() -> Result<()> {
     let mut direct = client.connect(flow(9005)).await?;
     api.set("local", "a", 204).await?;
     assert!(client.connect(flow(9005)).await.is_err());
-    tcp(&mut direct).await?;
+    // No group sets keep-conn for this node, so its old connection is reset.
+    assert!(tcp(&mut direct).await.is_err());
     tcp(&mut another).await?;
     child.kill().await?;
     Ok(())

@@ -16,6 +16,7 @@ use std::{
 use anyhow::{Result, anyhow, bail, ensure};
 use async_trait::async_trait;
 use calibox_transport::{Flow, Handler, Stream, udp::Association};
+use calibox_transport::net::WithTfo;
 use serde::Deserialize;
 use shadowsocks::{
     ServerAddr, ServerConfig,
@@ -161,15 +162,13 @@ pub struct Inbound {
     pub password: String,
     #[serde(default = "default_udp", rename = "enable-udp")]
     pub udp: bool,
-    #[serde(default, rename = "enable-tfo")]
-    pub tfo: bool,
     #[serde(default)]
-    pub transport: SsTransport<calibox_adtp::ServerConfig>,
+    pub transport: WithTfo<SsTransport<calibox_adtp::ServerConfig>>,
 }
 
 impl Inbound {
     pub fn uses_external_sip003(&self) -> bool {
-        self.transport.is_external_sip003()
+        self.transport.kind.is_external_sip003()
     }
 }
 
@@ -182,10 +181,8 @@ pub struct Proxy {
     pub password: String,
     #[serde(default = "default_udp", rename = "enable-udp")]
     pub udp: bool,
-    #[serde(default, rename = "enable-tfo")]
-    pub tfo: bool,
     #[serde(default)]
-    pub transport: SsTransport<calibox_adtp::ClientConfig>,
+    pub transport: WithTfo<SsTransport<calibox_adtp::ClientConfig>>,
     #[serde(default)]
     pub udp_over_tcp: UdpOverTcp,
     #[serde(default)]
@@ -244,7 +241,7 @@ fn server_config(
 pub fn validate(kind: &str, config: &Inbound) -> Result<()> {
     let placeholder = SocketAddr::from(([127, 0, 0, 1], 0));
     server_config(kind, placeholder.into(), &config.cipher, &config.password, false)?;
-    match &config.transport {
+    match &config.transport.kind {
         SsTransport::Tcp {
             config: EmptyTransportConfig {},
         } => {}
@@ -262,7 +259,7 @@ pub fn validate(kind: &str, config: &Inbound) -> Result<()> {
         | SsTransport::AdtpFtcpTun { config: adtp_cfg }
         | SsTransport::AdtpFtcpRaw { config: adtp_cfg } => {
             let mut cfg = (**adtp_cfg).clone();
-            cfg.carrier = config.transport.adtp_carrier().unwrap();
+            cfg.carrier = config.transport.kind.adtp_carrier().unwrap();
             cfg.validate()?;
         }
     }
@@ -583,7 +580,7 @@ pub async fn prepare_with_options(
 ) -> Result<impl Future<Output = Result<()>> + Send + use<>> {
     let (server, custom_cipher) =
         server_config(kind, listen.into(), &config.cipher, &config.password, false)?;
-    let (server_plugin, adtp_inbound_cfg) = match config.transport {
+    let (server_plugin, adtp_inbound_cfg) = match config.transport.kind {
         SsTransport::Tcp {
             config: EmptyTransportConfig {},
         } => (plugin::ServerPlugin::None, None),
@@ -622,7 +619,7 @@ pub async fn prepare_with_options(
         ServerType::Server,
         server,
         custom_cipher,
-        config.tfo,
+        config.transport.tfo,
         plugin::ClientPlugin::None,
         None,
         None,
@@ -651,12 +648,12 @@ pub async fn prepare_with_options(
         None => {
             let (listener, udp_bind_addr, external_guard) = if server_plugin.is_external() {
                 let internal_listen = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-                let listener = tfo::bind_listener(internal_listen, config.tfo, None).await?;
+                let listener = tfo::bind_listener(internal_listen, config.transport.tfo, None).await?;
                 let internal_addr = listener.local_addr()?;
                 let guard = server_plugin.spawn_external(listen, internal_addr)?;
                 (listener, listen, guard)
             } else {
-                let listener = tfo::bind_listener(listen, config.tfo, interface).await?;
+                let listener = tfo::bind_listener(listen, config.transport.tfo, interface).await?;
                 let addr = listener.local_addr()?;
                 (listener, addr, None)
             };
@@ -757,7 +754,7 @@ fn build_client(
     bind: calibox_transport::net::BindOptions,
 ) -> Result<Client> {
     check_target(&config.server, config.port)?;
-    let uses_adtp = config.transport.is_adtp();
+    let uses_adtp = config.transport.kind.is_adtp();
     if uses_adtp {
         ensure!(
             dialer.is_none(),
@@ -785,7 +782,7 @@ fn build_client(
     } else {
         config.udp_over_tcp.resolve(config.udp_over_tcp_version)?
     };
-    let (client_plugin, adtp_outbound_cfg) = match config.transport {
+    let (client_plugin, adtp_outbound_cfg) = match config.transport.kind {
         SsTransport::Tcp {
             config: EmptyTransportConfig {},
         } => (plugin::ClientPlugin::None, None),
@@ -876,7 +873,7 @@ fn build_client(
             ServerType::Local,
             server,
             custom_cipher,
-            config.tfo,
+            config.transport.tfo,
             client_plugin,
             adtp,
             dialer,

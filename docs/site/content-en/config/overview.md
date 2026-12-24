@@ -265,8 +265,9 @@ inbounds:                                       # Inbound listener list (at leas
   #   # users:                                  # [optional] Basic auth user list
   #   #   - { username: '<user>', password: '<pass>' } # Inline username and password
   #   tls:                                      # HTTPS server certificate config (required)
-  #     cert: ./certs/fullchain.pem             # Server PEM certificate chain path (resolved relative to the config file)
-  #     key: ./certs/key.pem                    # Server PEM private key path (resolved relative to the config file)
+  #     certs:
+  #       - cert-file: ./certs/fullchain.pem    # Server PEM certificate chain path (resolved relative to the config file)
+  #         key-file: ./certs/key.pem           # Server PEM private key path (resolved relative to the config file)
 
   - name: local-ss                              # Unique inbound name
     type: ss                                    # Inbound type: ss (Shadowsocks AEAD plus Calibox proprietary fast ciphers for low-end CPUs)
@@ -276,9 +277,10 @@ inbounds:                                       # Inbound listener list (at leas
     password: 'passwd'                          # Pre-shared password (may be empty for none/plain; mutually exclusive with user reference)
     # user: alice                               # [variant] Reference a global users password (remove password above)
     enable-udp: true                            # Enable native UDP listener and UoT (UDP-over-TCP) support (default true)
-    enable-tfo: false                           # Enable TCP Fast Open (default false)
     # transport:                                # [optional] Unified transport layer and plugin wrapping (default type: tcp when omitted)
     #   type: tcp                               # [variant 1] Native TCP (default; with enable-udp: true also listens on native UDP on the same port)
+    #   config:
+    #     enable-tfo: false                     # Enable TCP Fast Open (default false)
     # transport:                                # [variant 2] Built-in simple-obfs HTTP/TLS traffic obfuscation transport
     #   type: tcp-plug-obfs                     # Transport type: tcp-plug-obfs
     #   config:                                 # simple-obfs server parameters (key-value object or SIP003 semicolon string)
@@ -384,7 +386,6 @@ inbounds:                                       # Inbound listener list (at leas
   #   cipher: 2022-blake3-aes-128-gcm           # Cipher: standard 2022-blake3-aes-128-gcm(16B) | 2022-blake3-aes-256-gcm(32B) | 2022-blake3-chacha20-poly1305(32B); Calibox proprietary (16B/32B both allowed) 2022-blake3-none | 2022-blake3-chacha8-lite | 2022-blake3-chacha8-poly1305 | 2022-blake3-chacha12-poly1305
   #   password: '<Base64 key>'                  # Single Base64-encoded master key (or use user: alice to reference a global user)
   #   enable-udp: true                          # Enable native UDP and UoT (default true)
-  #   enable-tfo: false                         # Enable TCP Fast Open (default false)
   #   # transport:                              # [optional] Unified transport layer (tcp | tcp-plug-obfs | ws-plug-v2ray | tcp-plug-sip003 | adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun | adtp-ftcp-raw; fields as in local-ss)
 
   # - name: local-hy2                           # [optional] Hysteria 2 (QUIC/HTTP3) inbound
@@ -396,8 +397,6 @@ inbounds:                                       # Inbound listener list (at leas
   #     # - user: alice                         # [variant] Reference a global users password
   #   enable-udp: true                          # Allow UDP traffic forwarding over QUIC Datagram (default true)
   #   udp-idle-timeout: 60                      # Inbound UDP session idle timeout in seconds (2..=600, 0 uses default 60)
-  #   enable-zero-rtt: false                    # Allow QUIC 0-RTT handshake (default false)
-  #   # hop-ports: '20000-20010'                # [optional] Port-hopping extra UDP listen port set (expands to at most 256 sockets) [needs root / CAP_NET_BIND_SERVICE if it includes ports < 1024]
   #   tls:                                      # Server TLS certificates and optional mutual auth config
   #     # alpn: [h3]                            # [optional] Custom ALPN list (default [h3])
   #     # client-ca-file: ./certs/client-ca.pem # [optional] CA file path enabling client certificate verification (mTLS; mutually exclusive with client-ca)
@@ -436,6 +435,8 @@ inbounds:                                       # Inbound listener list (at leas
   #   #   #   enable-x-forwarded: false         # Inject X-Forwarded-For / Proto headers (default false)
   #   #   #   disable-cert-verify: false        # Skip certificate verification for an HTTPS upstream origin (default false)
   #   quic:                                     # QUIC transport and congestion control parameters
+  #     enable-zero-rtt: false                  # Allow QUIC 0-RTT handshake (default false)
+  #     # hop-ports: '20000-20010'              # [optional] Port-hopping extra UDP listen port set (expands to at most 256 sockets) [needs root / CAP_NET_BIND_SERVICE if it includes ports < 1024]
   #     congestion: bbr                         # Congestion algorithm: bbr (default) | cubic | reno | brutal | force-brutal
   #     bbr-profile: standard                   # BBR tuning profile (only with congestion: bbr): standard (default) | aggressive | conservative
   #     # congestion: brutal                    # [variant] Constant-rate Brutal (or force-brutal, which ignores the peer downlink cap; remove congestion/bbr-profile above, and cwnd cannot be set)
@@ -473,7 +474,6 @@ inbounds:                                       # Inbound listener list (at leas
   #   type: vless                               # Inbound type: vless
   #   listen: '127.0.0.1:17894'                 # Listen address and port (UDP for adtp-udp, Fake-TCP for adtp-ftcp-mimic / adtp-ftcp-tun / adtp-ftcp-raw, TCP otherwise) [port < 1024 needs root / CAP_NET_BIND_SERVICE]
   #   # interface-name: eth0                    # [optional] Bind the listen socket to a NIC [requires root / CAP_NET_RAW]
-  #   enable-tfo: false                         # Enable TCP Fast Open (default false)
   #   decryption: none                          # VLESS inner decryption: none (default) or post-quantum mlkem768x25519plus.native.600s.<server private key...>
   #   enable-udp: true                          # Allow UDP forwarding via XUDP / VLESS Mux (default true)
   #   users:                                    # Authorized user list (at least one)
@@ -486,6 +486,7 @@ inbounds:                                       # Inbound listener list (at leas
   #   transport:                                # Transport layer config (plain tcp when omitted)
   #     type: dirtls-reality-vision             # Transport type: dirtls-reality-vision (with zero-copy splice-secret; for standard Xray REALITY use reality-vision and remove splice-secret)
   #     config:                                 # REALITY + Vision server parameters
+  #       enable-tfo: false                     # Enable TCP Fast Open (default false)
   #       flow: xtls-rprx-vision                # Flow control mode: xtls-rprx-vision (optional, omit or set to this value)
   #       server-name: cover.example.org        # Single allowed borrowed SNI domain (mutually exclusive with server-names)
   #       # server-names: [cover.example.org, alt.example.org] # [variant] List of allowed borrowed SNI domains (remove server-name)
@@ -709,7 +710,6 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   cipher: chacha20-ietf-poly1305            # Cipher: standard aes-128-gcm | aes-256-gcm | chacha20-ietf-poly1305; Calibox-specific none | plain | chacha8-lite | chacha8-ietf-poly1305 | chacha12-ietf-poly1305
   #   password: '<pass>'                        # Shared password (may be empty for none/plain; or use user: alice)
   #   enable-udp: true                          # Enable UDP forwarding (default true)
-  #   enable-tfo: false                         # Enable TCP Fast Open (default false)
   #   udp-over-tcp: false                       # Wrap UDP in UoT: false (default) | true | 1 | 2 | { enabled: true, version: 2 } (adtp-* transports automatically use UoT v2)
   #   # udp-over-tcp-version: 2                 # [optional] Protocol version with udp-over-tcp: true: 1 | 2 (default 2)
   #   # transport:                              # [optional] Unified client transport (defaults to type: tcp)
@@ -723,7 +723,7 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #     path: /ws                           # WebSocket path (default /)
   #   #     tls: true                           # Enable WSS (default false)
   #   #     headers: {}                         # Map of extra custom HTTP request headers
-  #   #     skip-cert-verify: false             # Skip server certificate verification (default false)
+  #   #     disable-cert-verify: false          # Skip server certificate verification (default false)
   #   #     mux: false                          # Enable plugin mux (built-in implementation supports only false, the default)
   #   # transport:                              # [variant] External standalone-process SIP003 client plugin transport (mutually exclusive with dialer-proxy, bind-address/interface-name)
   #   #   type: tcp-plug-sip003                 # Transport type: tcp-plug-sip003
@@ -804,7 +804,6 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   cipher: 2022-blake3-aes-256-gcm           # Cipher: standard 2022-blake3-aes-128-gcm | 2022-blake3-aes-256-gcm | 2022-blake3-chacha20-poly1305; Calibox-specific 2022-blake3-none | 2022-blake3-chacha8-lite | 2022-blake3-chacha8-poly1305 | 2022-blake3-chacha12-poly1305
   #   password: '<Base64 key>'                  # Single Base64 master key (or use user: alice)
   #   enable-udp: true                          # Enable UDP forwarding (default true)
-  #   enable-tfo: false                         # Enable TCP Fast Open (default false)
   #   # udp-over-tcp / transport:               # [optional] UoT and unified transport (tcp | tcp-plug-obfs | ws-plug-v2ray | tcp-plug-sip003 | adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun | adtp-ftcp-raw; fields as in upstream-ss)
 
   # - name: upstream-hy2                        # [optional] Hysteria 2 outbound
@@ -812,27 +811,28 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   server: hy2.example.org                   # Upstream server domain or IP
   #   port: 443                                 # Upstream primary UDP port
   #   password: '<auth password>'               # Auth password (or use user: alice to reference a global user)
-  #   sni: hy2.example.org                      # TLS SNI hostname (optional, defaults to server)
-  #   # ca: ./certs/ca.pem                      # [optional] Custom server root certificate PEM path (mutually exclusive with disable-cert-verify: true)
-  #   # alpn: [h3]                              # [optional] Custom TLS ALPN list (default [h3])
-  #   # client-cert-file: ./certs/client.pem    # [optional] mTLS client certificate file path (must pair with client-key-file, or use inline client-cert / client-key)
-  #   # client-key-file: ./certs/client.key     # [optional] mTLS client private key file path
-  #   # client-cert: ['<cert PEM line>']  # [variant] Inline mTLS client certificate PEM lines (mutually exclusive with client-cert-file)
-  #   # client-key: ['<key PEM line>']    # [variant] Inline mTLS client private key PEM lines (mutually exclusive with client-key-file)
-  #   # ech-config: '<Base64 ECHConfigList>'    # [optional] TLS Encrypted Client Hello config (Chrome Parrot is disabled automatically when enabled)
-  #   # disable-cert-verify: false              # [optional] Skip server certificate verification (default false; true is mutually exclusive with ca)
-  #   # pin-sha256: '<leaf cert SHA-256>'  # [optional] Additional check of the server leaf certificate DER SHA-256 hex fingerprint
+  #   tls:                                      # TLS settings (optional)
+  #     server-name: hy2.example.org            # TLS SNI hostname (optional, defaults to server)
+  #     # ca-file: ./certs/ca.pem               # [optional] Custom server root certificate PEM path (mutually exclusive with disable-cert-verify: true)
+  #     # alpn: [h3]                            # [optional] Custom TLS ALPN list (default [h3])
+  #     # client-cert-file: ./certs/client.pem  # [optional] mTLS client certificate file path (must pair with client-key-file, or use inline client-cert / client-key)
+  #     # client-key-file: ./certs/client.key   # [optional] mTLS client private key file path
+  #     # client-cert: ['<cert PEM line>']      # [variant] Inline mTLS client certificate PEM lines (mutually exclusive with client-cert-file)
+  #     # client-key: ['<key PEM line>']        # [variant] Inline mTLS client private key PEM lines (mutually exclusive with client-key-file)
+  #     # ech-config: '<Base64 ECHConfigList>'  # [optional] TLS Encrypted Client Hello config (Chrome Parrot is disabled automatically when enabled)
+  #     # disable-cert-verify: false            # [optional] Skip server certificate verification (default false; true is mutually exclusive with ca)
+  #     # pin-sha256: '<leaf cert SHA-256>'     # [optional] Additional check of the server leaf certificate DER SHA-256 hex fingerprint
   #   # security:                               # [optional] UDP obfuscation config (default { type: none })
   #   #   type: obfs                            # Enable Salamander obfuscation
   #   #   config:                               # Salamander parameters
   #   #     type: salamander                    # Obfuscation algorithm: salamander only
   #   #     password: '<obfs password>'     # Shared obfuscation password, 4..=4096 bytes
   #   #     max-packet-size: 1350               # Optional max outer UDP packet size (1208..=65507)
-  #   # ports: '443,20000-20010'                # [optional] Client port-hopping target port set
-  #   # hop-interval: 30                        # [optional] Port-hop interval in seconds (>= 5, default 30, requires ports)
   #   enable-udp: true                          # Relay UDP over QUIC Datagram (default true)
-  #   enable-zero-rtt: false                    # Enable QUIC 0-RTT (default false; Chrome Parrot is disabled automatically when enabled)
   #   quic:                                     # QUIC congestion and window tuning (fields and ranges as for inbound local-hy2.quic)
+  #     enable-zero-rtt: false                  # Enable QUIC 0-RTT (default false; Chrome Parrot is disabled automatically when enabled)
+  #     # hop-ports: '443,20000-20010'          # [optional] Client port-hopping target port set
+  #     # hop-interval: 30                      # [optional] Port-hop interval in seconds (>= 5, default 30, requires hop-ports)
   #     congestion: bbr                         # Congestion algorithm: bbr (default) | cubic | reno | brutal | force-brutal
   #     bbr-profile: aggressive                 # BBR profile: standard (default) | aggressive | conservative
   #     init-stream-receive-window: 1048576     # Initial per-stream receive window in bytes
@@ -870,7 +870,7 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   enable-accept-routes: true                # Whether to use the subnet routes of other devices (default true)
   #   enable-ephemeral: false                   # Whether the server deletes this device once it is offline (default false)
   #   dns: ['tls://1.1.1.1']                    # DNS for domains outside the tailnet, written like dns.ns (optional)
-  #   ca: ca.pem                                # [optional] Additional CA for a private Headscale server
+  #   ca-file: ca.pem                           # [optional] Additional CA for a private Headscale server
   #   enable-udp: true                          # Whether to enable UDP (default true)
 
   # - name: upstream-vless                      # [optional] VLESS outbound
@@ -878,7 +878,6 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   server: vless.example.org                 # Upstream server domain or IP
   #   port: 443                                 # Upstream server port
   #   uuid: '<user UUID>'                       # VLESS user UUID (or use user: alice to reference a global user)
-  #   enable-tfo: false                         # Enable TCP Fast Open (default false)
   #   encryption: none                          # VLESS inner encryption: none (default) or mlkem768x25519plus.native.0rtt.<server public key...> post-quantum encryption
   #   xudp-reuse-mode: source                   # XUDP tunnel reuse policy: source (default, reuse per source) | multi-session (pooled multi-session Mux)
   #   # xudp-max-sessions: 16                   # [optional] Max concurrent UDP sessions per connection in multi-session mode (1..=65535, default 16)
@@ -886,6 +885,7 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   transport:                                # Transport configuration (defaults to bare tcp if omitted)
   #     type: dirtls-reality-vision             # Transport type: dirtls-reality-vision (for a standard Xray server use reality-vision instead and remove splice-secret)
   #     config:                                 # REALITY + Vision client parameters
+  #       enable-tfo: false                     # Enable TCP Fast Open (default false)
   #       flow: xtls-rprx-vision-udp443         # Flow control: xtls-rprx-vision-udp443 (default, allows UDP/443) | xtls-rprx-vision (blocks UDP/443)
   #       server-name: cover.example.org        # Camouflage target SNI domain to borrow
   #       public-key: '<X25519 server public key>' # REALITY server X25519 public key (Base64URL)
@@ -1008,7 +1008,7 @@ dns:                                            # Built-in Fake-IP DNS service a
   # fake-ip-filter: ['localhost', '*.home.arpa', '+.lan', 'GEOSITE,private'] # [optional] Domain patterns exempt from Fake-IP that return real IPs (* matches one label, +. matches the apex and all subdomains), or domain rules without a target
   # base-ns:                                    # [optional] Bootstrap DNS for resolving domain-form upstream DNS servers (IP, local or system only; defaults to such entries of ns)
   #   - '223.5.5.5'                             # UDP bootstrap DNS IP (default port 53)
-  # ns:                                         # [optional] Upstream DNS for direct and fake-ip-filter domains (supports local/system, IP[:port], udp://, tcp://, tls://, https://, http://, quic://, ts://<Tailscale outbound>, lab://; TLS types accept ?sni=&ca=&skip-cert-verify=)
+  # ns:                                         # [optional] Upstream DNS for direct and fake-ip-filter domains (supports local/system, IP[:port], udp://, tcp://, tls://, https://, http://, quic://, ts://<Tailscale outbound>, lab://; TLS types accept ?sni=&ca-file=&disable-cert-verify=)
   #   - local                                   # Use the system resolver (A/AAAA only)
   # dns-route: follow-route                     # [optional] Outbound that carries ns queries: follow-route (default, same as route for the domain) | list of domain rules with a target
   # proxy-ns:                                   # [optional] Upstream DNS list for when the proxy control plane or rules need remote / pollution-resistant resolution (defaults to ns)
@@ -1071,7 +1071,7 @@ dns:                                            # Built-in Fake-IP DNS service a
 #   # cert-db: ./mitm-certs.db                  # [optional] Database path for the generated CA and its private key (default <data-dir>/cert.db)
 #   hosts: ['api.example.com', '*.debug.example.org'] # Hostnames to decrypt via TLS MITM (exact names, *.subdomain, *suffix, *, IP)
 #   excluded-hosts: ['pin.debug.example.org']   # Hosts exempt from MITM decryption (takes precedence over hosts)
-#   skip-cert-verify: false                     # Skip certificate verification when MITM connects to the upstream origin (default false)
+#   disable-cert-verify: false                  # Skip certificate verification when MITM connects to the upstream origin (default false)
 #   max-body-size: 4194304                      # Max buffered bytes for rewriting a single request/response body (1..=67108864, default 4 MiB; larger bodies are streamed through)
 #   # rewrites:                                 # [optional] Structured rewrite rule list (may be combined with rewrite-rules)
 #   #   - name: add-debug-header                # Optional rule name

@@ -324,7 +324,7 @@ dns:
 | `lab://host[:port]` | `53` | [特殊写法](#lab)的 UDP 查询，实验性 |
 | `system` 或 `local` | — | 系统解析器，仅支持 A 和 AAAA |
 
-`tls://`、`https://` 和 `quic://` 支持参数 `?sni=<host>&ca=<path>&skip-cert-verify=true`．`ca` 为相对路径时，以 YAML 文件所在目录为基准．`https://` 和 `http://` 的其他参数会发送给服务器．
+`tls://`、`https://` 和 `quic://` 支持参数 `?sni=<host>&ca-file=<path>&disable-cert-verify=true`．`ca-file` 为相对路径时，以 YAML 文件所在目录为基准．`https://` 和 `http://` 的其他参数会发送给服务器．
 
 多个上游的查询方式由 [`ns-concurrency-policy`](#ns-concurrency-policy) 决定．`SERVFAIL`、`REFUSED`、`FORMERR` 和 `NOTIMP` 视为失败．内核为 `DIRECT` 解析的地址最多缓存 `30s`．
 
