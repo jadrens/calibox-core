@@ -733,7 +733,7 @@ impl ArqSender {
             return None;
         }
         let last_sent = self.last_ack_eliciting_sent?;
-        let backoff = 1u32 << self.pto_count.min(3);
+        let backoff = 1u32 << self.pto_count.min(2);
         let pto = self.rtt.pto() * backoff + self.fec_grace;
         if now.saturating_duration_since(last_sent) < pto {
             return None;
@@ -953,8 +953,8 @@ impl AckReceiver {
             .largest_recv_at
             .map(|t| now.saturating_duration_since(t).as_micros() as u64)
             .unwrap_or(0);
-        let recv_ranges = compress_ranges(&self.phys_received, 64);
-        let fec_ranges = compress_ranges(&self.fec_recovered, 32);
+        let recv_ranges = compress_ranges(&self.phys_received, 128);
+        let fec_ranges = compress_ranges(&self.fec_recovered, 48);
         self.ack_pending = false;
         self.ack_immediate = false;
         self.ack_eliciting_since_ack = 0;

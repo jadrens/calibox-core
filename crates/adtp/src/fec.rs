@@ -376,6 +376,7 @@ impl FecEncoder {
             .filter(|&&(f, e, _, _)| f < end_sn && e > start)
             .map(|&(_, _, c, _)| u16::from(c))
             .sum();
+        const MAX_FB_REPAIRS: usize = 24;
         let owed = u16::from(needed).saturating_sub(already).min(u16::from(len)) as u8;
         if owed == 0 {
             return Vec::new();
@@ -385,8 +386,9 @@ impl FecEncoder {
         } else {
             0.0
         };
+        let min_send = usize::from(owed).min(MAX_FB_REPAIRS);
         let to_send = ((f64::from(owed) / (1.0 - p) + 0.35).floor() as usize)
-            .clamp(usize::from(owed), 16);
+            .clamp(min_send, MAX_FB_REPAIRS);
         let win_len = (end_sn - start) as usize;
         let Some(size) = (start..end_sn)
             .map(|sn| self.history[(sn as usize) & (ENCODER_HISTORY_LEN - 1)].symbol.len())
@@ -415,7 +417,8 @@ impl FecEncoder {
         if self.feedback_inflight.len() >= 64 {
             self.feedback_inflight.pop_front();
         }
-        self.feedback_inflight.push_back((start, end_sn, owed, now + hold));
+        let credited = owed.min(MAX_FB_REPAIRS as u8);
+        self.feedback_inflight.push_back((start, end_sn, credited, now + hold));
         out
     }
 }
@@ -946,5 +949,15 @@ mod tests {
         let mut tail_got = check(&dec2.on_repair(&extra[0]));
         tail_got.sort_unstable();
         assert_eq!(tail_got, [10, 11]);
+
+        // 3) Burst larger than per-request repair cap must never panic
+        let mut enc3 = FecEncoder::new(64, 0, SimdMode::Auto);
+        for i in 0..32u64 {
+            enc3.push(pn(i), &packet(i), start + Duration::from_millis(5 * i));
+        }
+        let capped = enc3.on_feedback(0, 32, 28, 0.20, hold, start + Duration::from_millis(200));
+        assert_eq!(capped.len(), 24);
+        let follow_up = enc3.on_feedback(0, 32, 28, 0.20, hold, start + Duration::from_millis(210));
+        assert_eq!(follow_up.len(), 5);
     }
 }

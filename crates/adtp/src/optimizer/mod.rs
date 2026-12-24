@@ -577,26 +577,33 @@ impl UtilityOptimizer {
             } else {
                 0.0
             });
-        // Compensate non-congestive random WAN loss continuously across the transition to a
-        // small bottleneck queue so touching bottleneck rate never drops bw_window by (1 - p).
+        // Compensate non-congestive random WAN loss only when queueing is absent (or bounded
+        // strictly to established baseline random loss `base_p` under a mild queue), so shallow
+        // tail-drop queues never inflate `bw_est_bps` and high-loss links cruise smoothly without
+        // sawing between 20 and 115 Mbit/s.
         let rate_sample = if v2
             && self.policer_cooldown == 0
             && self.w_max_ratio.is_none()
             && loss_pre > 0.0
             && loss_pre < 0.60
         {
-            if unqueued && (!is_high_jitter || base_p >= 0.03) {
-                let startup_allow = if self.phase == OptPhase::ColdStart && raw_excess_us < 6_000.0
-                {
-                    0.45
-                } else {
-                    0.14
-                };
-                let max_comp = (base_p * 1.45 + 0.08).max(startup_allow).min(0.55);
+            if self.phase == OptPhase::ColdStart && raw_excess_us < 6_000.0 && !is_high_jitter {
+                let max_comp = (base_p * 1.45 + 0.08).max(0.45).min(0.55);
                 let comp = loss_pre.min(max_comp);
                 raw_rate_sample / (1.0 - comp)
-            } else if base_p >= 0.02 && eff_q_us <= (15_000.0_f64).max(0.20 * self.d0_us) {
+            } else if unqueued && base_p >= 0.02 && (!is_high_jitter || base_p >= 0.03) {
+                let max_comp = (base_p * 1.35 + 0.06).min(0.55);
+                let comp = loss_pre.min(max_comp);
+                raw_rate_sample / (1.0 - comp)
+            } else if base_p >= 0.03 && raw_excess_us <= (15_000.0_f64).max(0.15 * self.d0_us) {
                 let comp = loss_pre.min(base_p.min(0.50));
+                raw_rate_sample / (1.0 - comp)
+            } else if unqueued && loss_pre < 0.12 && base_p < 0.02 && raw_excess_us < 4_000.0 {
+                let comp = if loss_pre <= 0.06 {
+                    loss_pre
+                } else {
+                    0.06 * ((0.12 - loss_pre) / 0.06)
+                };
                 raw_rate_sample / (1.0 - comp)
             } else {
                 raw_rate_sample
