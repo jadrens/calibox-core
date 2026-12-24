@@ -1,12 +1,11 @@
 use crate::{
     ClientHelloLayout, ClientHelloSplitPosition, DirectLabOptions, DirectLabTcpStream,
-    HttpHostEvasionMode, HttpHostEvasionOptions, MAX_HTTP_HEADER_LEN, QuicReservedBits,
-    QuicTransformAssociation, SplitPoint, TcpOobOptions, TcpPipelineConfig, TcpSplitOptions,
-    TlsRecordClientHelloSplitOptions, TlsRecordSplitStream, TlsServerNameType,
-    apply_http_crlf_prefix, apply_http_host_evasion, encode_punycode_hex_sni,
-    find_http_host_range, inspect_quic_initial_header, resolve_tcp_cut_points,
-    rewrite_client_hello_sni, rewrite_quic_initial_reserved_bits, split_client_hello_record,
-    transform_client_hello_record, transform_http_request, transform_quic_initial_datagram,
+    HttpHostEvasionMode, HttpHostEvasionOptions, MAX_HTTP_HEADER_LEN, QuicCryptoBogusFrameOptions,
+    QuicCryptoSplitOptions, QuicTransformAssociation, QuicTransformConfig, SplitPoint,
+    TcpOobOptions, TcpPipelineConfig, TcpSplitOptions, TlsRecordClientHelloSplitOptions,
+    TlsRecordSplitStream, apply_http_crlf_prefix, apply_http_host_evasion, decrypt_quic_initial,
+    find_http_host_range, resolve_tcp_cut_points, split_client_hello_record,
+    transform_http_request, transform_quic_initial_datagram,
 };
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -444,234 +443,9 @@ async fn real_tls13_handshake_succeeds_with_split_records_on_wire() {
     assert_eq!(hs_records[2].0, [0x03, 0x01]);
 }
 
-#[test]
-fn tls_server_name_config_parsing_and_validation() {
-    let append: DirectLabOptions =
-        serde_json::from_str(r#"{"tls-server-name":{"type":"append-point"}}"#).unwrap();
-    append.validate().unwrap();
-    assert_eq!(
-        append.active_tls_server_name(),
-        Some(TlsServerNameType::AppendPoint)
-    );
-
-    let remove: DirectLabOptions =
-        serde_json::from_str(r#"{"tls-server-name":{"type":"remove"}}"#).unwrap();
-    remove.validate().unwrap();
-    assert_eq!(remove.active_tls_server_name(), Some(TlsServerNameType::Remove));
-
-    let disabled: DirectLabOptions = serde_json::from_str(
-        r#"{"tls-server-name":{"enable":false,"type":"append-point"}}"#,
-    )
-    .unwrap();
-    disabled.validate().unwrap();
-    assert_eq!(disabled.active_tls_server_name(), None);
-
-    let disabled_no_type: DirectLabOptions =
-        serde_json::from_str(r#"{"tls-server-name":{"enable":false}}"#).unwrap();
-    disabled_no_type.validate().unwrap();
-    assert_eq!(disabled_no_type.active_tls_server_name(), None);
-
-    let both: DirectLabOptions = serde_json::from_str(
-        r#"{
-            "tls-server-name": {"type": "append-point"},
-            "tls-record-clienthello-split": {"enable": true, "position": "sni-mid"}
-        }"#,
-    )
-    .unwrap();
-    both.validate().unwrap();
-    assert_eq!(
-        both.active_tls_server_name(),
-        Some(TlsServerNameType::AppendPoint)
-    );
-    assert!(both.tls_record_clienthello_split.enable);
-
-    // Missing type while enabled must fail validation.
-    for missing in [
-        r#"{"tls-server-name":{}}"#,
-        r#"{"tls-server-name":{"enable":true}}"#,
-    ] {
-        let parsed: DirectLabOptions = serde_json::from_str(missing).unwrap();
-        assert!(parsed.validate().is_err(), "{missing}");
-    }
-
-    for bad in [
-        r#"{"tls-server-name":{"type":"bogus"}}"#,
-        r#"{"tls-server-name":{"type":"remove","extra":1}}"#,
-    ] {
-        assert!(serde_json::from_str::<DirectLabOptions>(bad).is_err(), "{bad}");
-    }
-}
-
-#[test]
-fn rewrite_sni_append_point_remove_and_priority_before_split() {
-    let record = build_synthetic_client_hello("www.cloudflare.com");
-    let orig_rec_len = u16::from_be_bytes([record[3], record[4]]) as usize;
-    let orig_hs_len = u32::from_be_bytes([0, record[6], record[7], record[8]]) as usize;
-    let orig_layout = ClientHelloLayout::parse(&record[5..]).unwrap();
-    let orig_ext_off = orig_layout.extensions_len_offset.unwrap();
-    let orig_exts_len =
-        u16::from_be_bytes([record[5 + orig_ext_off], record[5 + orig_ext_off + 1]]) as usize;
-    let orig_sni_ext = orig_layout.sni_ext_range.clone().unwrap();
-    let orig_sni_ext_len = u16::from_be_bytes([
-        record[5 + orig_sni_ext.start + 2],
-        record[5 + orig_sni_ext.start + 3],
-    ]) as usize;
-    let orig_list_off = orig_layout.sni_list_len_offset.unwrap();
-    let orig_list_len =
-        u16::from_be_bytes([record[5 + orig_list_off], record[5 + orig_list_off + 1]]) as usize;
-    let orig_host_off = orig_layout.sni_host_len_offset.unwrap();
-    let orig_host_len =
-        u16::from_be_bytes([record[5 + orig_host_off], record[5 + orig_host_off + 1]]) as usize;
-
-    // 1. append-point increments all 6 length fields by 1 and is idempotent.
-    let appended = rewrite_client_hello_sni(&record, TlsServerNameType::AppendPoint);
-    assert_eq!(appended.len(), record.len() + 1);
-    assert_eq!(
-        u16::from_be_bytes([appended[3], appended[4]]) as usize,
-        orig_rec_len + 1
-    );
-    assert_eq!(
-        u32::from_be_bytes([0, appended[6], appended[7], appended[8]]) as usize,
-        orig_hs_len + 1
-    );
-    assert_eq!(
-        u16::from_be_bytes([appended[5 + orig_ext_off], appended[5 + orig_ext_off + 1]]) as usize,
-        orig_exts_len + 1
-    );
-    assert_eq!(
-        u16::from_be_bytes([
-            appended[5 + orig_sni_ext.start + 2],
-            appended[5 + orig_sni_ext.start + 3]
-        ]) as usize,
-        orig_sni_ext_len + 1
-    );
-    assert_eq!(
-        u16::from_be_bytes([appended[5 + orig_list_off], appended[5 + orig_list_off + 1]]) as usize,
-        orig_list_len + 1
-    );
-    assert_eq!(
-        u16::from_be_bytes([appended[5 + orig_host_off], appended[5 + orig_host_off + 1]]) as usize,
-        orig_host_len + 1
-    );
-    let appended_layout = ClientHelloLayout::parse(&appended[5..]).unwrap();
-    assert_eq!(
-        &appended[5..][appended_layout.sni_range.clone().unwrap()],
-        b"www.cloudflare.com."
-    );
-    assert_eq!(
-        rewrite_client_hello_sni(&appended, TlsServerNameType::AppendPoint),
-        appended
-    );
-
-    // 2. remove drops the entire SNI extension and leaves supported_versions intact.
-    let removed = rewrite_client_hello_sni(&record, TlsServerNameType::Remove);
-    let removed_len = orig_sni_ext.len();
-    assert_eq!(removed.len(), record.len() - removed_len);
-    assert_eq!(
-        u16::from_be_bytes([removed[3], removed[4]]) as usize,
-        orig_rec_len - removed_len
-    );
-    assert_eq!(
-        u32::from_be_bytes([0, removed[6], removed[7], removed[8]]) as usize,
-        orig_hs_len - removed_len
-    );
-    assert_eq!(
-        u16::from_be_bytes([removed[5 + orig_ext_off], removed[5 + orig_ext_off + 1]]) as usize,
-        orig_exts_len - removed_len
-    );
-    let removed_layout = ClientHelloLayout::parse(&removed[5..]).unwrap();
-    assert_eq!(removed_layout.sni_range, None);
-    assert_eq!(removed_layout.sni_ext_range, None);
-    // Remaining extension is supported_versions (0x002b, len=3, [2, 3, 4]).
-    assert_eq!(
-        &removed[5 + orig_ext_off + 2..],
-        &[0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04]
-    );
-
-    // 3. Priority: append-point executes BEFORE sni-mid split (cut computed on new SNI length).
-    let split_opts = TlsRecordClientHelloSplitOptions {
-        enable: true,
-        position: ClientHelloSplitPosition::Single(SplitPoint::SniMid),
-        heterogeneous_version: false,
-        split_write: true,
-        write_delay_ms: 0,
-    };
-    let segs = transform_client_hello_record(
-        &record,
-        Some(TlsServerNameType::AppendPoint),
-        &split_opts,
-    );
-    let recs = parse_records(&segs.concat());
-    assert_eq!(recs.len(), 2);
-    let reassembled: Vec<u8> = recs.iter().flat_map(|r| r.1.clone()).collect();
-    assert_eq!(reassembled, &appended[5..]);
-    let sni_r = appended_layout.sni_range.unwrap();
-    assert_eq!(recs[0].1.len(), sni_r.start + sni_r.len() / 2);
-
-    // 4. Priority: remove executes BEFORE sni-mid split (falls back cleanly to payload midpoint).
-    let segs = transform_client_hello_record(
-        &record,
-        Some(TlsServerNameType::Remove),
-        &split_opts,
-    );
-    let recs = parse_records(&segs.concat());
-    assert_eq!(recs.len(), 2);
-    let reassembled: Vec<u8> = recs.iter().flat_map(|r| r.1.clone()).collect();
-    assert_eq!(reassembled, &removed[5..]);
-    assert_eq!(recs[0].1.len(), reassembled.len() / 2);
-}
-
-#[tokio::test]
-async fn rustls_acceptor_parses_removed_sni_client_hello() {
-    use rustls::{ClientConfig, RootCertStore, pki_types::ServerName, server::Acceptor};
-    use tokio_rustls::TlsConnector;
-
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let client_cfg = ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_root_certificates(RootCertStore::empty())
-        .with_no_client_auth();
-
-    let (client, mut server) = tokio::io::duplex(8192);
-    let wrapped = TlsRecordSplitStream::with_transforms(
-        client,
-        Some(TlsServerNameType::Remove),
-        TlsRecordClientHelloSplitOptions {
-            enable: true,
-            position: ClientHelloSplitPosition::Single(SplitPoint::Extensions),
-            ..Default::default()
-        },
-    );
-    let connector = TlsConnector::from(Arc::new(client_cfg));
-    let client_task = tokio::spawn(async move {
-        let _ = connector
-            .connect(ServerName::try_from("lab.example.com").unwrap(), wrapped)
-            .await;
-    });
-
-    let mut raw = Vec::new();
-    let mut buf = [0u8; 2048];
-    let accepted = loop {
-        let n = server.read(&mut buf).await.unwrap();
-        assert!(n > 0, "unexpected EOF before ClientHello accepted");
-        raw.extend_from_slice(&buf[..n]);
-        let mut acceptor = Acceptor::default();
-        let mut cursor = std::io::Cursor::new(&raw);
-        acceptor.read_tls(&mut cursor).unwrap();
-        if let Some(acc) = acceptor.accept().unwrap() {
-            break acc;
-        }
-    };
-    assert_eq!(accepted.client_hello().server_name(), None);
-    drop(server);
-    let _ = client_task.await;
-}
-
 fn build_synthetic_quic_initial(
     version: u32,
     dcid: &[u8],
-    reserved_bits: u8,
     pn: u64,
     plaintext_payload: &[u8],
 ) -> Vec<u8> {
@@ -717,7 +491,7 @@ fn build_synthetic_quic_initial(
     expand(&client, hl, &mut hp_key);
 
     let pn_len = 2usize; // pn encoded in 2 bytes
-    let first = 0xc0 | (pkt_type << 4) | ((reserved_bits & 0x03) << 2) | ((pn_len as u8) - 1);
+    let first = 0xc0 | (pkt_type << 4) | ((pn_len as u8) - 1);
     let payload_len = pn_len + plaintext_payload.len() + 16;
     assert!(payload_len < 16384);
 
@@ -762,88 +536,6 @@ fn build_synthetic_quic_initial(
     pkt
 }
 
-#[test]
-fn quic_reserved_bits_config_parsing_and_validation() {
-    let def = DirectLabOptions::default();
-    assert_eq!(def.quic_reserved_bits, None);
-    assert!(!def.has_udp_transforms());
-
-    for (json_val, expected) in [
-        (r#""00""#, QuicReservedBits::B00),
-        (r#""01""#, QuicReservedBits::B01),
-        (r#""10""#, QuicReservedBits::B10),
-        (r#""11""#, QuicReservedBits::B11),
-        ("0", QuicReservedBits::B00),
-        ("1", QuicReservedBits::B01),
-        ("10", QuicReservedBits::B10),
-        ("11", QuicReservedBits::B11),
-    ] {
-        let json = format!(r#"{{"quic-reserved-bits":{json_val}}}"#);
-        let parsed: DirectLabOptions = serde_json::from_str(&json).unwrap();
-        parsed.validate().unwrap();
-        assert_eq!(parsed.quic_reserved_bits, Some(expected), "{json_val}");
-        assert!(parsed.has_udp_transforms());
-    }
-
-    for bad in ["2", "3", "12", "-1", r#""22""#, r#""111""#, r#""""#] {
-        let json = format!(r#"{{"quic-reserved-bits":{bad}}}"#);
-        assert!(serde_json::from_str::<DirectLabOptions>(&json).is_err(), "{bad}");
-    }
-}
-
-#[test]
-fn quic_initial_reserved_bits_rewrite_roundtrip_v1_v2_and_coalesced() {
-    let dcid = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
-    let payload = [0x06, 0x00, 0x08, b'T', b'E', b'S', b'T', b'D', b'A', b'T', b'A', 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-
-    for version in [0x0000_0001u32, 0x6b33_43cfu32] {
-        let orig = build_synthetic_quic_initial(version, &dcid, 0b00, 42, &payload);
-        assert_eq!(inspect_quic_initial_header(&orig), Some((0b00, payload.to_vec())));
-
-        for bits in [
-            QuicReservedBits::B11,
-            QuicReservedBits::B10,
-            QuicReservedBits::B01,
-            QuicReservedBits::B00,
-        ] {
-            let rewritten = rewrite_quic_initial_reserved_bits(&orig, bits);
-            assert_eq!(rewritten.len(), orig.len());
-            assert_eq!(
-                inspect_quic_initial_header(&rewritten),
-                Some((bits.bits(), payload.to_vec()))
-            );
-        }
-    }
-
-    // Coalesced datagram: Initial + synthetic non-Initial long header packet.
-    let initial = build_synthetic_quic_initial(0x0000_0001, &dcid, 0b00, 7, &payload);
-    let mut handshake = vec![0xe0, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x05];
-    handshake.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee]);
-    let mut coalesced = initial.clone();
-    coalesced.extend_from_slice(&handshake);
-
-    let rewritten = rewrite_quic_initial_reserved_bits(&coalesced, QuicReservedBits::B11);
-    assert_eq!(rewritten.len(), coalesced.len());
-    assert_eq!(
-        inspect_quic_initial_header(&rewritten[..initial.len()]),
-        Some((0b11, payload.to_vec()))
-    );
-    assert_eq!(&rewritten[initial.len()..], handshake.as_slice());
-
-    // Non-QUIC UDP and corrupted tag pass through untouched.
-    let dns_like = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00";
-    assert_eq!(
-        rewrite_quic_initial_reserved_bits(dns_like, QuicReservedBits::B11),
-        dns_like
-    );
-    let mut corrupted = initial.clone();
-    *corrupted.last_mut().unwrap() ^= 0xff;
-    assert_eq!(
-        rewrite_quic_initial_reserved_bits(&corrupted, QuicReservedBits::B11),
-        corrupted
-    );
-}
-
 #[tokio::test]
 async fn quic_transform_association_rewrites_on_loopback_udp() {
     use calibox_transport::udp::{Connected, Datagram};
@@ -854,18 +546,20 @@ async fn quic_transform_association_rewrites_on_loopback_udp() {
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     client.connect(peer_addr).await.unwrap();
 
-    let mut assoc = QuicTransformAssociation::new(Box::new(Connected(client)), QuicReservedBits::B11);
-    let dcid = [1, 2, 3, 4, 5, 6, 7, 8];
-    let payload = [0x06, 0x00, 0x04, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    let orig = build_synthetic_quic_initial(0x0000_0001, &dcid, 0b00, 1, &payload);
+    let mut assoc = QuicTransformAssociation::with_config(
+        Box::new(Connected(client)),
+        crypto_split(ClientHelloSplitPosition::Single(SplitPoint::SniMid)),
+    );
+    let (orig, client_hello) = make_quic_client_hello_initial(0x0000_0001, "lab.example.com");
 
     assoc.send(orig).await.unwrap();
     let mut buf = [0u8; 2048];
     let (n, src) = peer.recv_from(&mut buf).await.unwrap();
-    assert_eq!(
-        inspect_quic_initial_header(&buf[..n]),
-        Some((0b11, payload.to_vec()))
-    );
+    let frames = parse_test_initial_frames(&decrypt_quic_initial(&buf[..n]).unwrap());
+    let parts = crypto_frames(&frames);
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[1].0 as usize, parts[0].1.len());
+    assert_eq!([parts[0].1, parts[1].1].concat(), client_hello);
     peer.send_to(b"ACK", src).await.unwrap();
     assert_eq!(assoc.recv().await.unwrap(), b"ACK");
 }
@@ -957,26 +651,16 @@ fn make_quic_client_hello_initial(version: u32, hostname: &str) -> (Vec<u8>, Vec
         payload.resize(target_payload, 0x00);
     }
     let dcid = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
-    let pkt = build_synthetic_quic_initial(version, &dcid, 0b00, 1, &payload);
+    let pkt = build_synthetic_quic_initial(version, &dcid, 1, &payload);
     (pkt, ch)
 }
 
 #[test]
 fn quic_extended_options_config_parsing_aliases_and_mutual_exclusion() {
-    assert_eq!(
-        encode_punycode_hex_sni("cloudflare.com"),
-        "xn--636c6f7564666c6172652e636f6d"
-    );
-    assert_eq!(encode_punycode_hex_sni("xn--already"), "xn--already");
-
     // All aliases and bool shorthands parse cleanly.
     let parsed: DirectLabOptions = serde_json::from_str(
         r#"{
-            "quic-reserved-bits": 11,
-            "quic-crypto-bongus-frame": { "offset": 8192, "length": 16, "padding": 8 },
-            "quic-dualsni": true,
-            "quic-punycode-hex": true,
-            "quic-ack-perfix": true
+            "quic-crypto-bongus-frame": { "offset": 8192, "length": 16, "padding": 8 }
         }"#,
     )
     .unwrap();
@@ -986,25 +670,16 @@ fn quic_extended_options_config_parsing_aliases_and_mutual_exclusion() {
     assert_eq!(parsed.quic_crypto_bogus_frame.offset, 8192);
     assert_eq!(parsed.quic_crypto_bogus_frame.length, 16);
     assert_eq!(parsed.quic_crypto_bogus_frame.padding, 8);
-    assert!(parsed.quic_dualsni.enable);
-    assert!(parsed.quic_sni_punycode_hex.enable);
-    assert!(parsed.quic_ack_prefix.enable);
 
     // Object forms and quic-crypto-split.
     let split: DirectLabOptions = serde_json::from_str(
         r#"{
-            "quic-crypto-split": { "enable": true, "position": ["sub-header", "1+s"], "leading-padding": 24 },
-            "quic-dualsni": { "leading-padding": 16, "gap": 12 },
-            "quic-sni-punycode-hex": { "enable": true },
-            "quic-ack-prefix": { "largest-acked": 5000 }
+            "quic-crypto-split": { "enable": true, "position": ["sub-header", "1+s"], "leading-padding": 24 }
         }"#,
     )
     .unwrap();
     split.validate().unwrap();
     assert_eq!(split.quic_crypto_split.leading_padding, 24);
-    assert_eq!(split.quic_dualsni.leading_padding, 16);
-    assert_eq!(split.quic_dualsni.gap, 12);
-    assert_eq!(split.quic_ack_prefix.largest_acked, 5000);
 
     // Mutual exclusion: quic-crypto-split and quic-crypto-bogus-frame cannot both be enabled.
     let conflict: DirectLabOptions = serde_json::from_str(
@@ -1027,7 +702,7 @@ fn quic_extended_options_config_parsing_aliases_and_mutual_exclusion() {
 }
 
 #[test]
-fn quic_crypto_split_bogus_dualsni_punycode_and_ack_prefix_transforms() {
+fn quic_crypto_split_and_bogus_frame() {
     let (orig_pkt, orig_ch) = make_quic_client_hello_initial(0x0000_0001, "cloudflare.com");
     assert!(orig_pkt.len() >= 1200);
 
@@ -1038,7 +713,7 @@ fn quic_crypto_split_bogus_dualsni_punycode_and_ack_prefix_transforms() {
     .unwrap();
     let transformed = transform_quic_initial_datagram(&orig_pkt, &opts.quic_transform_config());
     assert!(transformed.len() >= orig_pkt.len());
-    let (_, pt) = inspect_quic_initial_header(&transformed).expect("valid AEAD");
+    let pt = decrypt_quic_initial(&transformed).expect("valid AEAD");
     let frames = parse_test_initial_frames(&pt);
     assert_eq!(frames[0], ParsedFrame::Padding(8));
     let cryptos: Vec<_> = frames
@@ -1062,7 +737,7 @@ fn quic_crypto_split_bogus_dualsni_punycode_and_ack_prefix_transforms() {
     let opts: DirectLabOptions =
         serde_json::from_str(r#"{"quic-crypto-bogus-frame":true}"#).unwrap();
     let transformed = transform_quic_initial_datagram(&orig_pkt, &opts.quic_transform_config());
-    let (_, pt) = inspect_quic_initial_header(&transformed).expect("valid AEAD");
+    let pt = decrypt_quic_initial(&transformed).expect("valid AEAD");
     let frames = parse_test_initial_frames(&pt);
     assert_eq!(
         frames[0],
@@ -1079,89 +754,120 @@ fn quic_crypto_split_bogus_dualsni_punycode_and_ack_prefix_transforms() {
             data: orig_ch.clone()
         }
     );
+}
 
-    // 3. quic-sni-punycode-hex standalone
-    let opts: DirectLabOptions =
-        serde_json::from_str(r#"{"quic-sni-punycode-hex":true}"#).unwrap();
-    let transformed = transform_quic_initial_datagram(&orig_pkt, &opts.quic_transform_config());
-    let (_, pt) = inspect_quic_initial_header(&transformed).expect("valid AEAD");
-    let frames = parse_test_initial_frames(&pt);
-    let ParsedFrame::Crypto { offset: 0, data } = &frames[0] else {
-        panic!("expected single crypto frame at 0");
-    };
-    let layout = ClientHelloLayout::parse(data).unwrap();
-    assert_eq!(
-        &data[layout.sni_range.unwrap()],
-        b"xn--636c6f7564666c6172652e636f6d"
-    );
+fn crypto_split(position: ClientHelloSplitPosition) -> QuicTransformConfig {
+    QuicTransformConfig {
+        crypto_split: QuicCryptoSplitOptions { enable: true, position, leading_padding: 0 },
+        ..Default::default()
+    }
+}
 
-    // 4. quic-dualsni standalone (first has no SNI, second has original SNI)
-    let opts: DirectLabOptions = serde_json::from_str(r#"{"quic-dualsni":true}"#).unwrap();
-    let transformed = transform_quic_initial_datagram(&orig_pkt, &opts.quic_transform_config());
-    let (_, pt) = inspect_quic_initial_header(&transformed).expect("valid AEAD");
-    let frames = parse_test_initial_frames(&pt);
-    assert_eq!(frames[0], ParsedFrame::Padding(12));
-    let ParsedFrame::Crypto { offset: 0, data: ch1 } = &frames[1] else {
-        panic!("expected ch1");
-    };
-    assert_eq!(ClientHelloLayout::parse(ch1).unwrap().sni_range, None);
-    assert_eq!(frames[2], ParsedFrame::Padding(10));
-    let ParsedFrame::Crypto { offset: off2, data: ch2 } = &frames[3] else {
-        panic!("expected ch2");
-    };
-    assert_eq!(*off2 as usize, ch1.len() + 10);
-    let l2 = ClientHelloLayout::parse(ch2).unwrap();
-    assert_eq!(&ch2[l2.sni_range.unwrap()], b"cloudflare.com");
-
-    // 5. Combined: ack-prefix + reserved-bits 11 + dualsni + punycode-hex (modifies SECOND) + crypto-split
-    let opts: DirectLabOptions = serde_json::from_str(
-        r#"{
-            "quic-reserved-bits": 11,
-            "quic-ack-prefix": true,
-            "quic-dualsni": true,
-            "quic-sni-punycode-hex": true,
-            "quic-crypto-split": { "enable": true, "position": "sni-mid" }
-        }"#,
-    )
-    .unwrap();
-    opts.validate().unwrap();
-    let transformed = transform_quic_initial_datagram(&orig_pkt, &opts.quic_transform_config());
-    assert!(transformed.len() >= 1200);
-    let (rb, pt) = inspect_quic_initial_header(&transformed).expect("valid AEAD");
-    assert_eq!(rb, 0b11);
-    let frames = parse_test_initial_frames(&pt);
-    assert_eq!(
-        frames[0],
-        ParsedFrame::Ack {
-            largest: 10_000_000
-        }
-    );
-    assert_eq!(frames[1], ParsedFrame::Padding(12));
-    let ParsedFrame::Crypto { offset: 0, data: ch1 } = &frames[2] else {
-        panic!("expected ch1");
-    };
-    assert_eq!(ClientHelloLayout::parse(ch1).unwrap().sni_range, None);
-    assert_eq!(frames[3], ParsedFrame::Padding(10));
-
-    let base2 = (ch1.len() + 10) as u64;
-    let ch2_parts: Vec<_> = frames[4..]
+fn crypto_frames(frames: &[ParsedFrame]) -> Vec<(u64, &[u8])> {
+    frames
         .iter()
-        .filter_map(|f| match f {
+        .filter_map(|frame| match frame {
             ParsedFrame::Crypto { offset, data } => Some((*offset, data.as_slice())),
             _ => None,
         })
-        .collect();
-    assert_eq!(ch2_parts.len(), 2);
-    let mut ch2 = Vec::new();
-    for (off, data) in ch2_parts {
-        assert_eq!(off, base2 + ch2.len() as u64);
-        ch2.extend_from_slice(data);
+        .collect()
+}
+
+/// A ClientHello that needs two packets, in pieces that do not follow each other.
+#[test]
+fn quic_client_hello_with_gaps_keeps_every_byte() {
+    let mut hello = build_synthetic_client_hello("lab.example.com")[5..].to_vec();
+    let sni_end = ClientHelloLayout::parse(&hello).unwrap().sni_range.unwrap().end;
+    let body: Vec<u8> = (0..1500).map(|i| i as u8).collect();
+    hello.extend_from_slice(&body);
+    let len = (hello.len() - 4) as u32;
+    hello[1..4].copy_from_slice(&len.to_be_bytes()[1..]);
+
+    let packet = |pn: u64, pieces: &[std::ops::Range<usize>]| {
+        let mut payload = vec![0x01]; // PING
+        for piece in pieces {
+            payload.push(0x06);
+            payload.extend_from_slice(&(piece.start as u16 | 0x4000).to_be_bytes());
+            payload.extend_from_slice(&(piece.len() as u16 | 0x4000).to_be_bytes());
+            payload.extend_from_slice(&hello[piece.clone()]);
+        }
+        payload.resize(1160.max(payload.len()), 0);
+        build_synthetic_quic_initial(0x0000_0001, &[1, 2, 3, 4, 5, 6, 7, 8], pn, &payload)
+    };
+    let end = hello.len();
+    let first_end = sni_end + 20;
+    // Not in order, and with an overlap of 10 bytes.
+    let pieces = [1300..end, 0..first_end, first_end - 10..first_end + 30, 400..700];
+    let first = packet(1, &pieces);
+    let second = packet(2, &[first_end + 30..400, 700..1300]);
+
+    let bogus = QuicTransformConfig {
+        bogus_frame: QuicCryptoBogusFrameOptions { enable: true, ..Default::default() },
+        ..Default::default()
+    };
+    let split = crypto_split(ClientHelloSplitPosition::Single(SplitPoint::SniMid));
+    for (name, cfg, starts) in [("split", split, 2), ("bogus", bogus, 1)] {
+        let mut stream = vec![None; end];
+        for datagram in [&first, &second] {
+            let sent = transform_quic_initial_datagram(datagram, &cfg);
+            assert!(sent.len() >= datagram.len(), "{name}");
+            let payload = decrypt_quic_initial(&sent).unwrap();
+            assert_eq!(payload[0], 0x01, "{name}: PING is kept");
+            for (offset, data) in crypto_frames(&parse_test_initial_frames(&payload[1..])) {
+                if offset == 4096 {
+                    continue;
+                }
+                stream[offset as usize..][..data.len()].copy_from_slice(
+                    &data.iter().copied().map(Some).collect::<Vec<_>>(),
+                );
+            }
+        }
+        let stream: Option<Vec<u8>> = stream.into_iter().collect();
+        assert_eq!(stream.as_deref(), Some(&hello[..]), "{name}");
+
+        let payload = decrypt_quic_initial(&transform_quic_initial_datagram(&first, &cfg)).unwrap();
+        let frames = parse_test_initial_frames(&payload[1..]);
+        let head = crypto_frames(&frames).iter().filter(|(at, _)| (*at as usize) < 400).count();
+        assert_eq!(head, starts, "{name}");
+        // Without the start of the ClientHello there is nothing to change.
+        assert_eq!(transform_quic_initial_datagram(&second, &cfg), second, "{name}");
     }
-    let l2 = ClientHelloLayout::parse(&ch2).unwrap();
-    assert_eq!(
-        &ch2[l2.sni_range.unwrap()],
-        b"xn--636c6f7564666c6172652e636f6d"
-    );
+}
+
+#[test]
+fn quic_transform_leaves_other_datagrams_alone() {
+    let cfg = crypto_split(ClientHelloSplitPosition::Single(SplitPoint::SniMid));
+    for version in [0x0000_0001, 0x6b33_43cf] {
+        let (initial, hello) = make_quic_client_hello_initial(version, "lab.example.com");
+        // Another long header packet in the same datagram.
+        let mut other = vec![if version == 1 { 0xe0 } else { 0xf0 }];
+        other.extend_from_slice(&version.to_be_bytes());
+        other.extend_from_slice(&[0x00, 0x00, 0x05, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]);
+        let sent = transform_quic_initial_datagram(&[&initial[..], &other].concat(), &cfg);
+        assert!(sent.ends_with(&other));
+        let frames = parse_test_initial_frames(&decrypt_quic_initial(&sent).unwrap());
+        assert_eq!(crypto_frames(&frames).iter().flat_map(|f| f.1).copied().collect::<Vec<_>>(), hello);
+
+        let mut corrupted = initial.clone();
+        *corrupted.last_mut().unwrap() ^= 0xff;
+        assert_eq!(transform_quic_initial_datagram(&corrupted, &cfg), corrupted);
+    }
+    let dns = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00";
+    assert_eq!(transform_quic_initial_datagram(dns, &cfg), dns);
+}
+
+/// TLS and QUIC detect these changes, so no connection could succeed.
+#[test]
+fn options_that_break_every_connection_do_not_exist() {
+    for option in [
+        r#"{"tls-server-name":{"type":"remove"}}"#,
+        r#"{"quic-reserved-bits":"11"}"#,
+        r#"{"quic-ack-prefix":true}"#,
+        r#"{"quic-dualsni":true}"#,
+        r#"{"quic-sni-punycode-hex":true}"#,
+    ] {
+        assert!(serde_json::from_str::<DirectLabOptions>(option).is_err(), "{option}");
+    }
 }
 
 #[test]
@@ -1545,7 +1251,6 @@ async fn tcp_split_segments_http_tls_other_and_poll_read_drives_delayed_drain() 
 async fn tcp_split_composes_orthogonally_after_tls_record_split() {
     let record = build_synthetic_client_hello("www.cloudflare.com");
     let cfg = TcpPipelineConfig {
-        tls_server_name: Some(TlsServerNameType::AppendPoint),
         tls_record_split: TlsRecordClientHelloSplitOptions {
             enable: true,
             position: ClientHelloSplitPosition::Single(SplitPoint::SubHeader),
@@ -1582,7 +1287,7 @@ async fn tcp_split_composes_orthogonally_after_tls_record_split() {
     assert_eq!(recs[1].0, [0x03, 0x01]);
     let reassembled: Vec<u8> = recs.iter().flat_map(|r| r.1.clone()).collect();
     let layout = ClientHelloLayout::parse(&reassembled).unwrap();
-    assert_eq!(&reassembled[layout.sni_range.unwrap()], b"www.cloudflare.com.");
+    assert_eq!(&reassembled[layout.sni_range.unwrap()], b"www.cloudflare.com");
 
     // Verify write boundaries: offset 2 (inside rec0), rec0/rec1 boundary (7), and sni-mid (inside rec1).
     let recorded = writes.lock().unwrap().clone();
