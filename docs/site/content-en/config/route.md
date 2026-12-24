@@ -7,17 +7,53 @@ sidebar_position: 9
 
 ```yaml
 route:
-  - 'SLOT,default'
-  - 'LUA,choose.lua,process,DIRECT'
-  - 'AND,((DOMAIN,localhost),(NETWORK,TCP)),default'
-  - 'DST-IP-CIDR,127.0.0.0/8,DIRECT,no-resolve'
-  - 'DST-GEOIP,LAN,DIRECT,no-resolve'
-  - 'GEOSITE,cn,DIRECT'
-  - 'RULE-SET,lists/media.yaml,default,no-resolve'
-  - 'MATCH,default'
+  - 'SLOT,default'                                           # Rules added at runtime are inserted here
+  - 'NETWORK,ICMP,DIRECT'                                    # TCP | UDP | ICMP
+  - 'DST-PORT,80/443/8000-8100,default'                      # Ports and ranges, separated by /
+  - 'SRC-PORT,50000-51000,default'                           # Port of the client. Turns the decision cache off
+  - 'IN-PORT,1080/2000-2010,default'                         # Port of the inbound
+  - 'IN-NAME,local-http/local-socks,default'                 # Name of the inbound
+  - 'IN-USER,alice/bob,default'                              # Name of the authenticated user
+  - 'IN-USER-ID,7/beta,default'                              # users[].id of the authenticated user
+  - 'IN-INTERFACE,br-lan/eth0,default'                       # Interface the connection arrived on
+  - 'DSCP,46/8-10,default'                                   # 0-63, first packet
+  - 'DOMAIN,api.example.org,default,p100:l100MiB2'           # Exact domain. The end is optional: weight and rate limit
+  - 'DOMAIN-SUFFIX,example.org,default'                      # The domain and its subdomains
+  - 'DOMAIN-KEYWORD,tracker,REJECT'                          # Text anywhere in the domain
+  - 'DOMAIN-WILDCARD,*.cdn-?.example.org,default'            # * is any text, ? is one character
+  - 'DOMAIN-REGEX,^cdn[0-9]+\.example\.org$,default'         # Regular expression, ignores case
+  - 'GEOSITE,category-games@cn,DIRECT'                       # List in geosite.dat. @cn: only entries with this attribute
+  - 'SRC-IP-CIDR,192.0.2.0/24,default'                       # Source IPv4 range
+  - 'SRC-IP-CIDR6,2001:db8:1::/48,default'                   # Source IPv6 range
+  - 'SRC-IP-SUFFIX,::aaaa:bbbb:cccc:dddd/64,default'         # Last bits of the source IP
+  - 'SRC-IP-ASN,64496,default'                               # Network of the source IP. Needs ASN.mmdb
+  - 'SRC-GEOIP,LAN,default'                                  # Country or group of the source IP
+  - 'DST-IP-CIDR,127.0.0.0/8,DIRECT,no-resolve'              # no-resolve: do not look up a domain for this rule
+  - 'DST-IP-CIDR6,2001:db8::/32,default,no-resolve'          # Destination IPv6 range
+  - 'IP-SUFFIX,::aaaa:bbbb:cccc:dddd/64,default,no-resolve'  # Last bits of the destination IP
+  - 'IP-VERSION,v6,default,no-resolve'                       # v4 | v6
+  - 'IP-ASN,64496/64500,default,no-resolve'                  # Network of the destination IP. Needs ASN.mmdb
+  - 'DST-GEOIP,LAN,DIRECT,no-resolve'                        # LAN or a country such as CN. ! negates
+  - 'UID,1000/2000-2005,default'                             # User of the local program
+  - 'FWMARK,0x10/100-110,default'                            # Firewall mark, decimal or hex
+  - 'GID,1000/2000-2005,default'                             # Group of the local program
+  - 'PROCESS-NAME,curl,default'                              # Program name, or package name on Android
+  - 'PROCESS-NAME-REGEX,^(curl|wget)$,default'               # Regular expression, ignores case
+  - 'PROCESS-PATH,/usr/bin/firefox,default'                  # Full path of the program
+  - 'PROCESS-PATH-REGEX,^/opt/tools/.*$,default'             # Regular expression, ignores case
+  - 'AND,((NETWORK,UDP),(DST-PORT,443)),REJECT'              # All conditions match
+  - 'OR,((DOMAIN,one.test),(DOMAIN,two.test)),default'       # At least one condition matches
+  - 'NOT,((NETWORK,TCP)),default'                            # The condition does not match
+  - 'RULE-SET,lists/media.yaml,default,no-resolve'           # File with conditions, all for this target
+  - 'SUB-RULE,(IN-USER,alice),rules/alice.yaml'              # File with complete rules, used if the condition matches
+  - 'PROTOCOL,ssh/stun,DIRECT'                               # tls | dtls | quic | http | ssh | dns | stun. Needs sniffer
+  - 'LUA,choose.lua,process,default'                         # Script. uid or process adds fields, optional
+  - 'MATCH,default'                                          # Everything else. Put it last
 ```
 
-A list of routing rules, checked from top to bottom. The first match decides the outbound, and traffic that matches no rule is rejected. The list is required and must not be empty. Geo data and `RULE-SET` files are compiled when the configuration loads, so matching does no file I/O.
+A list of routing rules, checked from top to bottom. The first match decides the outbound, and traffic that matches no rule is rejected. The list is required and must not be empty. The example shows every rule type once; a real list needs only a few of them.
+
+`RULE-SET` and `SUB-RULE` files and scripts are read at startup. GeoIP, GeoSite and ASN data is loaded when a connection first needs it, unless [`perf.route`](/docs/config/perf/#perf-route) says otherwise.
 
 ## Rule Syntax
 
@@ -37,7 +73,7 @@ The format is `TYPE,PAYLOAD,TARGET[,options]`. `MATCH` has no payload. Sub-rules
 | `IP-ASN` / `SRC-IP-ASN` | `IP-ASN,13335/15169,proxy,no-resolve` | Autonomous system; needs an [ASN database](#asn-database) |
 | `DST-GEOIP` | `DST-GEOIP,CN,DIRECT,no-resolve` | `geoip.dat` or MMDB; `LAN` is built in; `!` negates |
 | `SRC-GEOIP` | `SRC-GEOIP,LAN,DIRECT` | GeoIP group of the source IP |
-| `GEOSITE` | `GEOSITE,video@cn@!ads,proxy` | `geosite.dat`; supports `@attr`, `@!attr` and `!` |
+| `GEOSITE` | `GEOSITE,category-games@cn,proxy` | `geosite.dat`; supports `@attr`, `@!attr` and `!` |
 | `DST-PORT` / `SRC-PORT` | `DST-PORT,80/443/8000-8100,proxy` | Ports and ranges, separated by `/` |
 | `IN-PORT` | `IN-PORT,1080/2000-2010,proxy` | Port of the inbound. An inbound can listen on [several ports](/docs/config/inbounds/#several-ports) |
 | `IN-INTERFACE` | `IN-INTERFACE,br-lan/eth0,proxy` | Network interface on which the connection arrived. See [Connection origin](#connection-origin) |
@@ -58,6 +94,10 @@ The format is `TYPE,PAYLOAD,TARGET[,options]`. `MATCH` has no payload. Sub-rules
 | `LUA` | `LUA,choose.lua[,uid\|process],TARGET` | Sandboxed LuaJIT script |
 | `SLOT` | `SLOT,default` | Position for dynamic rules from `route.db` (`^[A-Za-z0-9_.-]{1,64}$`) |
 | `MATCH` | `MATCH,DIRECT` | Matches everything; top level only |
+
+If the destination is a domain, also one restored from a Fake-IP, rules for the destination IP such as `DST-GEOIP` and `DST-IP-CIDR` look it up first, at most once per connection. A rule does not match if the lookup fails, or if it has `no-resolve` and the real IP is not known yet.
+
+`DST-GEOIP` and `SRC-GEOIP` look for the group in `geoip.dat` in `data-dir`. If it is not there, they use the first of these files that exists: `Country.mmdb`, `GeoLite2-Country.mmdb`, `GeoIP2-Country.mmdb`, `geoip.mmdb`.
 
 On Android, `PROCESS-PATH` and `PROCESS-PATH-REGEX` are accepted but never match.
 

@@ -58,7 +58,7 @@ SS2022 校验握手时间戳（`±30s`），并为每个发送端会话维护大
 | 限制项 | 默认值 |
 | --- | --- |
 | 入站最大并发 TCP 连接 | `1024` |
-| 入站最大并发 UDP 会话 | `512`（每会话排队 `8` 包，队列满时丢弃新包） |
+| 入站最大并发 UDP 会话 | `512`（每会话排队 `256` 包，UoT 为 `8` 包，队列满时丢弃新包） |
 | 密文 UDP 数据报上限 | `65507B` |
 | 握手 / 建连 / UDP 发送 / 单次交换超时 | `10s` |
 | 空闲回收 | TCP `600s` / UDP `120s` |
@@ -66,6 +66,6 @@ SS2022 校验握手时间戳（`±30s`），并为每个发送端会话维护大
 ### 互通边界
 
 - 标准套件 `aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305` 和 `2022-blake3-{aes-128-gcm,aes-256-gcm,chacha20-poly1305}` 已通过与 `shadowsocks-rust` 1.24.0 的互通验证．
-- 外部 `tcp-plug-sip003` 不支持 `interface-name`、`bind-address` 与 `dialer-proxy`．
+- 外部 `tcp-plug-sip003` 不支持 `interface-name`、`bind-address`、`routing-mark` 与 `dialer-proxy`．
 
 完整 YAML 参数见 [配置概览](/docs/config/overview/) 与 [inbounds](/docs/config/inbounds/) / [outbounds](/docs/config/outbounds/)．

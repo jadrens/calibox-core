@@ -7,25 +7,25 @@ sidebar_position: 11
 
 ```yaml
 sniffer:
-  enable: true
-  enable-parse-pure-ip: true
-  enable-force-dns-mapping: true
-  enable-override-destination: true
-  timeout: 100
-  sniff:
-    http:
-      ports: [80, '8080-8880']
-      enable-override-destination: false
-    tls:
-      ports: [443, 8443]
-      enable-override-destination: true
-    quic:
-      ports: [443, 8443]
-      enable-override-destination: true
-  force-domain: ['+.example.org']
-  skip-domain: ['*.push.example.com']
-  skip-src-address: ['192.168.0.3/32']
-  skip-dst-address: ['192.168.0.4/32']
+  enable: true                             # 从首批数据包中读取域名．默认：false
+  # enable-override-destination: true      # 连接到嗅探到的域名，而不是 IP．默认：true
+  # enable-parse-pure-ip: true             # 嗅探目标为 IP 且域名未知的连接．默认：true
+  # enable-force-dns-mapping: true         # 内置 DNS 已知域名时仍嗅探．默认：true
+  # timeout: 100                           # 等待数据的毫秒数，1-10000．默认：100
+  # sniff:                                 # 仅嗅探此处列出的协议．默认：以下三种
+  #   http:
+  #     ports: [80, '8080-8880']           # 默认：[80, '8080-8880']
+  #     enable-override-destination: true  # 默认：同上层设置
+  #   tls:
+  #     ports: [443, 8443]                 # 默认：[443, 8443]
+  #     enable-override-destination: true  # 默认：同上层设置
+  #   quic:
+  #     ports: [443, 8443]                 # 默认：[443, 8443]
+  #     enable-override-destination: true  # 默认：同上层设置
+  # force-domain: ['+.example.org']        # 始终嗅探这些域名．默认：[]
+  # skip-domain: ['*.push.example.com']    # 不嗅探、不采用这些域名．默认：[]
+  # skip-src-address: ['192.0.2.3/32']     # 不嗅探的客户端地址．默认：[]
+  # skip-dst-address: ['198.51.100.4/32']  # 不嗅探的目标地址．默认：[]
 ```
 
 从新建 TCP 连接和 UDP 会话的首包中提取域名，来源为 HTTP `Host`、TLS SNI 和 QUIC Initial SNI．提取的域名用于路由匹配，也可以覆盖连接目标．
@@ -52,15 +52,15 @@ sniffer:
 
 **`sniff`**: `{ http?, tls?, quic? }`
 
-各协议的嗅探配置．可选．`enable: true` 且省略该字段时，按默认端口启用三种协议．显式声明时，只启用已声明且 `ports` 非空的协议．
+需要嗅探的协议．可选．省略时使用下文的默认值．设置后，只嗅探列出的且 `ports` 非空的协议．
 
 **`force-domain`**: `字符串列表`
 
-需要强制重新嗅探的域名列表．默认为 `[]`．支持精确域名、匹配单层子域的 `*.` 和匹配后缀的 `+.`．
+始终嗅探的域名，不受 `enable-parse-pure-ip` 和 `enable-force-dns-mapping` 影响．也包括应用自己发送域名的连接，如通过 SOCKS5，这类连接通常不嗅探．端口和 `skip-*` 选项仍然有效．默认为 `[]`．支持精确域名、匹配单层子域的 `*.` 和匹配后缀的 `+.`．
 
 **`skip-domain`**: `字符串列表`
 
-需要跳过的域名列表，对入站域名和嗅探结果都生效．默认为 `[]`．
+不嗅探的域名．嗅探到这些域名时，不采用结果．默认为 `[]`．写法同上．
 
 **`skip-src-address` / `skip-dst-address`**: `字符串列表`
 

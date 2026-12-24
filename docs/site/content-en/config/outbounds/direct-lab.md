@@ -10,40 +10,54 @@ tag: outbounds
 
 ```yaml
 outbounds:
-  - name: LAB
-    type: direct-lab
-    tls-record-clienthello-split:
-      enable: true
-      position: [sub-header, sni-mid]
-      heterogeneous-version: false
-      split-write: true
-      write-delay-ms: 0
-    tcp-split:
-      position: sni-mid
-      write-delay-ms: 0
-    # tcp-oob:
-    #   position: 1
-    #   byte: 97
-    # http-host-evasion:
-    #   mode: host-tab
-    #   decoy-host: example.com
-    # http-crlf-prefix: false
-    # quic-crypto-split:
-    #   enable: true
-    #   position: sni-mid
-    #   leading-padding: 0
-    # quic-crypto-bogus-frame:  # not together with quic-crypto-split
-    #   offset: 4096
-    #   length: 32
-    #   padding: 16
-    # syn-bait:                 # Linux, needs privileges
-    #   payload: tls
-    #   length: 32
-    #   fail-open: false
+  - name: LAB                                   # Unique name. Required
+    type: direct-lab                            # Required
+    <!-- quote: yaml-bind -->
+    # enable-tfo: false                         # TCP Fast Open, not with syn-bait. Default: false
+    <!-- quote: yaml-happy-eyeballs -->
+    tls-record-clienthello-split:               # Several TLS records
+      enable: true                              # Default: false
+      # position: sni-mid                       # Position or list of them. Default: sni-mid
+      # heterogeneous-version: false            # Different version in the record headers. Default: false
+      # split-write: true                       # Send each record on its own. Default: true
+      # write-delay-ms: 0                       # Pause between records, 0-500. Default: 0
+    # tcp-split:                                # Several TCP segments. true | false | object. Default: false
+    #   enable: true                            # Default: true
+    #   position: sni-mid                       # Position or list of them. Default: sni-mid
+    #   write-delay-ms: 0                       # Pause between segments, 0-500. Default: 0
+    # tcp-oob:                                  # One urgent byte. true | false | object. Default: false
+    #   enable: true                            # Default: true
+    #   position: 1                             # One position. Default: 1
+    #   byte: 97                                # Its value, 0-255. Default: 97
+    # http-host-evasion:                        # Rewrites plaintext HTTP requests. Default: none
+    #   enable: true                            # Default: true
+    #   mode: host-tab                          # See the table below. Required
+    #   decoy-host: example.com                 # For absolute-uri-decoy. Default: example.com
+    # http-crlf-prefix: false                   # Empty line before an HTTP request. Default: false
+    # quic-crypto-split:                        # Not with quic-crypto-bogus-frame
+    #   enable: false                           # Default: false
+    #   position: sni-mid                       # Position or list of them. Default: sni-mid
+    #   leading-padding: 0                      # Bytes, 0-512. Default: 0
+    # quic-crypto-bogus-frame:                  # true | false | object. Default: false
+    #   enable: true                            # Default: true
+    #   offset: 4096                            # 1-65535. Default: 4096
+    #   length: 32                              # 1-256. Default: 32
+    #   padding: 16                             # 0-256. Default: 16
+    # syn-bait:                                 # Linux, needs privileges. true | false | object. Default: false
+    #   enable: true                            # Default: true
+    #   payload: tls                            # tls | random | hex:<digits>. Default: tls
+    #   length: 32                              # For tls and random, 1-64. Default: 32
+    #   fail-open: false                        # Connect without it if it cannot be used. Default: false
+    #   # ebpf-iface: eth0                      # Default: interface of the connection
+    #   # ebpf-object: ./syn_bait.o             # Default: the built-in one
+
+    # tcp-congestion:                       # Default: the OS setting
+    #   algorithm: bbr                      # bbr | brutal | system. Default: bbr
+    <!-- quote: yaml-tcp-congestion -->
 
 route:
-  - DOMAIN-SUFFIX,blocked.example,LAB
-  - MATCH,DIRECT
+  - DOMAIN-SUFFIX,blocked.example,LAB           # Use it for these domains
+  - MATCH,DIRECT                                # Everything else
 ```
 
 An experimental direct connection for networks that block sites by reading the first packets (DPI). It connects to the target itself, like [`direct`](/docs/config/outbounds/direct/), but changes how the first message of a connection is sent. No proxy server is involved, so it does not help if the IP address itself is blocked.

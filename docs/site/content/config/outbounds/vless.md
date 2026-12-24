@@ -10,67 +10,67 @@ tag: outbounds
 
 ```yaml
 outbounds:
-  - name: upstream-vless
-    type: vless
-    server: vless.example.org
-    port: 443
-    uuid: '<UUID>'
-    # user: alice                      # 代替 uuid，引用顶层 users
-    encryption: none                   # 或 mlkem768x25519plus...
-    enable-udp: true
-    enable-tfo: false
-    xudp-reuse-mode: source            # source | multi-session
-    # xudp-max-sessions: 16            # 仅用于 multi-session
+  - name: upstream-vless                        # 名称，不能重复．必填
+    type: vless                                 # 必填
+    server: vless.example.org                   # 域名或 IP．必填
+    port: 443                                   # 1-65535．必填
+    uuid: '<UUID>'                              # 没有 user 时必填
+    # user: alice                               # 代替 uuid，引用顶层 users
+    # encryption: none                          # none | mlkem768x25519plus 字符串．默认：none
+    # enable-udp: true                          # 默认：true
+    # enable-tfo: false                         # TCP Fast Open．默认：false
+    # xudp-reuse-mode: source                   # source | multi-session．默认：source
+    # xudp-max-sessions: 16                     # 仅用于 multi-session，1-65535．默认：16
     <!-- quote: yaml-dial -->
 
-    # --- 以下传输方式任选其一 ---
-    transport:
-      type: dirtls-reality-vision      # 或 reality-vision，此时删除 splice-secret
+    transport:                                  # 只能选择一种．默认：type 为 tcp
+      type: dirtls-reality-vision               # 或 reality-vision，不填写 splice-secret
       config:
-        server-name: cover.example.org
-        public-key: '<X25519 public key>'
-        short-id: '<short id>'
-        splice-secret: '<shared splice secret>'
-        flow: xtls-rprx-vision-udp443  # 或 xtls-rprx-vision
-        enable-x25519mlkem768: false
-        # mldsa65-verify: '<ML-DSA-65 public key>'
-        client-fingerprint: chrome
-        # client-ver: '26.3.27'
-        <!-- quote: yaml-vision-tcp -->
+        server-name: cover.example.org          # 服务端 server-names 中的一项．必填
+        public-key: '<X25519 public key>'       # 服务端的公钥．必填
+        splice-secret: '<splice secret>'        # 与服务端相同
+        short-id: '<short id>'                  # 服务端 short-ids 中的一项．默认：空
+        # flow: xtls-rprx-vision-udp443         # 或 xtls-rprx-vision，拦截 UDP 443．默认：xtls-rprx-vision-udp443
+        # enable-x25519mlkem768: true           # 后量子密钥交换．默认：true
+        # mldsa65-verify: '<ML-DSA-65 key>'     # 校验后量子签名．默认：无
+        # client-fingerprint: chrome            # 唯一可用的值．默认：chrome
+        # client-ver: '26.3.27'                 # 供服务端的 ver-limit 检查．默认：26.3.27
+        <!-- quote: yaml-vision-seed -->
+        # tcp-congestion:                       # 默认：dirtls-reality-vision 为以下值，否则为系统设置
+        #   algorithm: bbr                      # bbr | brutal | system．默认：bbr
+        <!-- quote: yaml-tcp-congestion -->
 
-
-    # --- 或 TLS ---
-    # transport:
+    # transport:                                      # TLS
     #   type: tls
     #   config:
     #     <!-- quote: yaml-tls-client -->
+    #     # alpn: [h2, http/1.1]                      # 默认：无
 
-    # --- 或 WebSocket ---
-    # transport:
-    #   type: wss                      # 或 ws，此时删除 tls
+    # transport:                                        # WebSocket
+    #   type: wss                                       # 或 ws，不填写 tls
     #   config:
     #     <!-- quote: yaml-ws -->
-    #     tls:
+    #     tls:                                          # 默认：{}
     #       <!-- quote: yaml-tls-client -->
+    #       # alpn: [http/1.1]                          # 默认：无
 
-    # --- 或 XHTTP ---
-    # transport:
+    # transport:                                        # XHTTP
     #   type: xhttp
     #   config:
     #     <!-- quote: yaml-xhttp-common -->
     #     <!-- quote: yaml-xhttp-client -->
-    #     tls:                         # 省略则使用明文 HTTP
+    #     tls:                                          # 默认：无，使用明文 HTTP
     #       <!-- quote: yaml-tls-client -->
+    #       alpn: [h2, http/1.1]                        # 默认：[h2, http/1.1]
 
-    # --- 或 ADTP ---
-    # transport:
-    #   type: adtp-udp                 # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun
+    # transport:                                # ADTP，用于丢包的线路．不能与 dialer-proxy 同用
+    #   type: adtp-udp                          # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun
     #   config:
+    #     cipher: none                          # none | auto | auto-fast | 其他套件．默认：none
     #     <!-- quote: yaml-adtp-common -->
     #     <!-- quote: yaml-adtp-client -->
 
-    # --- 或原始 TCP ---
-    # transport:
+    # transport:                                # 裸 TCP．默认值
     #   type: tcp
 ```
 
@@ -114,7 +114,7 @@ VLESS 出站．协议细节见 [VLESS / DirTLS](/docs/protocols/dirtls/)．
 
 **`allowed-dialer-group`**: `字符串列表`
 
-允许 `PUT /dialers/{name}` 切换到的 `dialer` 组白名单．可选，省略时允许全部 `dialer` 组．设为 `[]` 时禁止动态覆盖．不能填写 `null`．
+允许 `PUT /dialers/{name}` 切换到的 `dialer` 组白名单．可选，省略时允许全部 `dialer` 组．设为 `[]` 时禁止动态覆盖．不能填写 `null`．使用 `adtp-*` 传输时不能设置该字段．
 
 **`uuid`**: `string`
 
@@ -122,11 +122,15 @@ VLESS 用户的 UUID．必填，也可以改用 `user` 引用用户．
 
 **`user`**: `string` | `object`
 
-引用顶层 `users` 中的用户．可选．不能与 `uuid` 同时使用．
+引用顶层 [`users`](/docs/config/users/) 中的用户，使用其 `uuid`．可选．不能与 `uuid` 同时使用．
 
 **`encryption`**: `string`
 
-VLESS 内层加密方式．默认为 `none`．使用后量子内层加密时，格式为 `mlkem768x25519plus.<native|xorpub|random>....`．
+VLESS 内层加密方式．默认为 `none`．使用后量子加密时，格式为 `mlkem768x25519plus.<方式>.<RTT>.<密钥>`．
+
+- `<方式>`：`native`、`xorpub` 或 `random`，与服务端一致．
+- `<RTT>`：`1rtt`，或用 `0rtt` 以 0-RTT 恢复．
+- `<密钥>`：服务端的 X25519 公钥或 ML-KEM-768 封装密钥，使用 Base64URL 编码．多个密钥用 `.` 分隔．
 
 **`xudp-reuse-mode`**: `string`
 
@@ -191,11 +195,11 @@ transport:
 
 **`short-id`**: `string`
 
-短标识．由偶数位十六进制字符组成，长度为 `0–16` 字符．
+短标识．由偶数位十六进制字符组成，长度为 `0–16` 字符．默认为空．
 
 **`splice-secret`**: `string`
 
-DirTLS 的共享拼接密钥．使用 `dirtls-reality-vision` 时必填，使用 `reality-vision` 时必须省略．
+DirTLS 的共享拼接密钥，与服务端一致．省略时使用普通的 REALITY 连接，不拼接．使用 `reality-vision` 时必须省略．
 
 **`flow`**: `string`
 
@@ -203,7 +207,7 @@ VLESS 流控方式．默认为 `xtls-rprx-vision-udp443`，放行 UDP/443．设�
 
 **`enable-x25519mlkem768`**: `boolean`
 
-是否在 ClientHello 中优先提供 X25519MLKEM768 混合密钥交换．默认为 `false`．
+是否在 ClientHello 中优先提供 X25519MLKEM768 混合密钥交换．默认为 `true`．
 
 **`mldsa65-verify`**: `string`
 
@@ -215,7 +219,7 @@ ML-DSA-65 公钥，使用 Base64URL 编码，用于校验服务端的后量子�
 
 **`client-ver`**: `string`
 
-写入 SessionId 的客户端版本，供服务端的 `ver-limit` 校验．可选．
+写入 SessionId 的客户端版本，供服务端的 `ver-limit` 校验．默认为 `26.3.27`．
 
 **`vision-seed`**: [`object`](#transport-config-vision-seed)
 
@@ -256,7 +260,7 @@ SNI，同时用于校验证书．省略时使用 `server`．
 
 **`ca-file` / `ca`**: `string` / `字符串列表`
 
-自定义 CA：文件路径，或 PEM 文本行的数组．可选．
+自定义 CA：文件路径，或 PEM 文本行的数组．可选．填写后不再使用内置的根证书．两者只能选择一项，不能与 `disable-cert-verify: true` 同时使用．
 
 **`disable-cert-verify`**: `boolean`
 
@@ -297,7 +301,7 @@ transport:
 
 **`early-data-header-name`**: `string`
 
-携带早期数据的 HTTP 头．默认为 `Sec-WebSocket-Protocol`．
+携带早期数据的 HTTP 头．默认为 `Sec-WebSocket-Protocol`．设置 `max-early-data` 时，不能同时写在 `headers` 中．
 
 ### `type: wss`
 
@@ -342,7 +346,7 @@ transport:
 
 **`tls`**: [`object`](#type-tls)
 
-TLS 参数．可选，字段与 [`type: tls`](#type-tls) 的 `config` 相同．`alpn` 默认为 `[h2, http/1.1]`．
+TLS 参数．可选，字段与 [`type: tls`](#type-tls) 的 `config` 相同．`alpn` 默认为 `[h2, http/1.1]`．除非 `alpn` 只有 `[http/1.1]`，否则使用 HTTP/2．不支持 `h3`．省略 `tls` 时使用明文 HTTP/1.1．
 
 <!-- quote: xhttp-common -->
 
@@ -362,7 +366,7 @@ transport:
 - `adtp-ftcp-mimic`：用 eBPF TCX/XDP 构造 Fake-TCP．需要 `CAP_BPF` 和 `CAP_NET_ADMIN`，以及 Linux 5.10+．
 - `adtp-ftcp-tun`：用用户态 TUN 和 `nf_tables` NAT 构造 Fake-TCP．需要 `CAP_NET_ADMIN`．
 
-三者的 `config` 字段相同．协议细节见 [ADTP](/docs/protocols/adtp/)．不支持 `dialer-proxy`．
+三者的 `config` 字段相同．协议细节见 [ADTP](/docs/protocols/adtp/)．不支持 `dialer-proxy` 和 `allowed-dialer-group`．
 
 <!-- quote: adtp-common -->
 

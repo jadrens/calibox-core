@@ -10,19 +10,19 @@ tag: outbounds
 
 ```yaml
 outbounds:
-  - name: upstream-wg
-    type: wireguard
-    server: wg.example.org
-    port: 51820
-    private-key: '<client private key>'
-    public-key: '<server public key>'
-    # preshared-key: '<Base64 key>'
-    addresses: [10.0.0.2/32, 'fd00::2/128']
-    # dns: ['tls://1.1.1.1']              # resolve domains through the tunnel
-    mtu: 1420
-    persistent-keepalive: 0
-    reserved: [0, 0, 0]
-    enable-udp: true
+  - name: upstream-wg                           # Unique name. Required
+    type: wireguard                             # Required
+    server: wg.example.org                      # Domain or IP. Required
+    port: 51820                                 # 1-65535. Required
+    private-key: '<client private key>'         # From wg genkey. Required
+    public-key: '<server public key>'           # Required
+    # preshared-key: '<Base64 key>'             # Same as on the server. Default: none
+    addresses: [10.0.0.2/32, 'fd00::2/128']     # Up to one IPv4 and one IPv6. Required
+    # dns: ['tls://198.51.100.53']              # Asked through the tunnel. Default: dns.proxy-ns, outside it
+    # mtu: 1420                                 # Largest packet in the tunnel, 1280-9000. Default: 1420
+    # persistent-keepalive: 0                   # Seconds between keepalives. Default: 0, off
+    # reserved: [0, 0, 0]                       # Three bytes, if the provider asks for it. Default: [0, 0, 0]
+    # enable-udp: true                          # Default: true
     <!-- quote: yaml-dial -->
 ```
 
@@ -66,7 +66,7 @@ The upstream outbound or `dialer` group used to reach this outbound. Optional. `
 
 **`allowed-dialer-group`**: `list of strings`
 
-The `dialer` groups that `PUT /dialers/{name}` may select for this outbound. Optional. `[]` forbids runtime overrides, and `null` is not allowed.
+The `dialer` groups that `PUT /dialers/{name}` may select for this outbound. If not specified, all `dialer` groups are allowed. `[]` forbids runtime overrides, and `null` is not allowed.
 
 **`private-key`**: `string`
 

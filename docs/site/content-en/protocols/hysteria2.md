@@ -33,7 +33,7 @@ Hysteria 2 (`calibox-hy2`) is a proxy protocol over QUIC / HTTP/3, built on `xra
 
 - `brutal` paces at `min(local up, peer down)`. If a rate is missing, auto, or 0, it falls back to BBR.
 - `force-brutal` ignores the peer `down`.
-- Loss compensation uses 5×1s buckets. It needs `>= 50` samples and is capped at `+25%`.
+- Loss compensation uses 5×1s buckets. It needs `>= 50` samples and raises the rate to at most `2.5x`, which makes up for `60%` loss.
 
 **Chrome Parrot** advertises the transport parameters of Chrome: `6 MiB` stream window, `15 MiB` connection window, `30s` idle timeout, `100` bidi / `103` uni streams, `1250B` Initial, and `8B` CID. It is disabled automatically when `enable-zero-rtt: true`, `ech-config`, or `disable-chrome-parrot: true` is set.
 

@@ -10,17 +10,17 @@ tag: outbounds
 
 ```yaml
 outbounds:
-  - name: corp-https
-    type: https
-    server: proxy.example.org
-    port: 8443
-    auth:                             # omit for no authentication
-      username: app
-      password: '<password>'
-    # user: alice                     # instead of auth, refers to the top-level users
-    tls:
-      server-name: proxy.example.org  # defaults to server
-      # ca-file: ./certs/ca.pem
+  - name: corp-https                            # Unique name. Required
+    type: https                                 # Required
+    server: proxy.example.org                   # Domain or IP. Required
+    port: 8443                                  # 1-65535. Required
+    # auth:                                     # Default: no authentication
+    #   username: app                           # Required
+    #   password: '<password>'                  # Required
+    # user: alice                               # Instead of auth, refers to the top-level users
+    # tls:                                      # TLS to the server
+    #   server-name: proxy.example.org          # SNI and name to verify. Default: server
+    #   # ca-file: ./certs/ca.pem               # CA besides the built-in roots. Default: none
     <!-- quote: yaml-dial -->
 ```
 
@@ -62,15 +62,15 @@ The upstream outbound or `dialer` group used to reach this outbound. Optional. `
 
 **`allowed-dialer-group`**: `list of strings`
 
-The `dialer` groups that `PUT /dialers/{name}` may select for this outbound. Optional. `[]` forbids runtime overrides, and `null` is not allowed.
+The `dialer` groups that `PUT /dialers/{name}` may select for this outbound. If not specified, all `dialer` groups are allowed. `[]` forbids runtime overrides, and `null` is not allowed.
 
 **`auth`**: [`object`](#auth)
 
-The credentials for Basic authentication. Optional.
+The credentials for Basic authentication. Optional. Cannot be used with `user`.
 
 **`user`**: `string` | `object`
 
-A reference to an entry in the top-level `users`. Optional.
+A reference to an entry in the top-level [`users`](/docs/config/users/). Optional. Cannot be used with `auth`. Its `username` and `short-password` are used. Without them, `name` and `password` are used.
 
 **`tls`**: [`object`](#tls)
 
@@ -90,7 +90,7 @@ The hostname used for SNI and certificate verification. If not specified, the de
 
 **`ca-file`**: `string`
 
-The path of a PEM CA file. It is added to the built-in WebPKI roots. Optional.
+The path of a PEM CA file. It is added to the built-in WebPKI roots. Optional. Relative paths are resolved from the directory of the YAML file.
 
 ## `auth`
 
@@ -102,7 +102,7 @@ auth:
 
 **`username`**: `string`
 
-The username. Required.
+The username. Required. Cannot contain `:`.
 
 **`password`**: `string`
 

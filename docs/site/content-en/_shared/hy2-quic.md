@@ -18,7 +18,10 @@ The BBR profile. This option is only valid when `congestion` is set to `bbr`. Av
 
 **`brutal`**: `object`
 
-The Brutal settings. This option is only valid when `congestion` is set to `brutal` or `force-brutal`. Accepts `up`, `down` (such as `64 Mbps`) and `disable-loss-compensation` (default `false`). `force-brutal` requires `up`.
+The Brutal settings. This option is only valid when `congestion` is set to `brutal` or `force-brutal`. Fields:
+
+- `up`, `down`: the rates, such as `64 Mbps`. At least one is required, and `force-brutal` requires `up`. The minimum is `0.5 Mbps`.
+- `disable-loss-compensation`: whether to stop sending faster to make up for loss. Default value is `false`.
 
 **`cwnd`**: `integer`
 
@@ -30,19 +33,19 @@ The UDP MTU. Optional. The valid range is `1200–1452`. With Salamander, the up
 
 **`init-stream-receive-window` / `max-stream-receive-window` / `init-connection-receive-window` / `max-connection-receive-window`**: `integer`
 
-The initial and maximum receive windows of streams and connections, in bytes. Optional. `0` uses the default. Any other value must be `>= 16384`.
+The initial and maximum receive windows of streams and connections, in bytes. Optional. `0` uses the default: 8 MiB per stream and 20 MiB per connection, or 6 MiB and 15 MiB with Chrome Parrot. Any other value must be `>= 16384`. The initial window cannot be larger than the maximum.
 
 **`max-idle-timeout`**: `integer`
 
-The idle timeout of the connection, in seconds. Default value is `30`. The valid range is `4–120`.
+The idle timeout of the connection, in seconds. Default value is `30`. The valid range is `4–120`. A client with Chrome Parrot always uses `30`.
 
 **`keep-alive-period`**: `integer`
 
-The keep-alive interval, in seconds. Default value is `10`. The valid range is `2–60`. `0` disables keep-alive.
+The keep-alive interval, in seconds. Default value is `0`, which sends none. Any other value must be in the range `2–60`.
 
 **`max-incoming-streams`**: `integer`
 
-The maximum number of concurrent bidirectional streams the peer can open. Default value is `128`.
+The maximum number of concurrent bidirectional streams the peer can open. Default value is `100`. Must be `>= 8`.
 
 **`disable-path-mtu-discovery` / `disable-gso`**: `boolean`
 

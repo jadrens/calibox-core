@@ -1,6 +1,5 @@
-certs:
-  - cert-file: ./certs/fullchain.pem     # or cert: [PEM lines]
-    key-file: ./certs/key.pem            # or key: [PEM lines]
-    # server-names: [a.example.org]      # taken from the certificate by default
-# alpn: [h2, http/1.1]
-# client-ca-file: ./certs/client-ca.pem  # turns on mTLS; or client-ca: [PEM lines]
+certs:                                      # Required
+  - cert-file: ./certs/fullchain.pem        # Certificate chain, or cert: [PEM lines]
+    key-file: ./certs/key.pem               # Private key, or key: [PEM lines]
+    # server-names: [a.example.org]         # Domains of this certificate. Default: read from it
+# client-ca-file: ./certs/client-ca.pem     # Require client certificates (mTLS), or client-ca: [PEM lines]

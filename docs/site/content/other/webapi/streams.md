@@ -25,7 +25,7 @@ curl -N -H "Authorization: Bearer $CALIBOX_SECRET" 'http://127.0.0.1:19090/traff
 - 客户端发来的消息会被忽略．
 - WebSocket 客户端 10 秒内不接收数据，会被断开．
 
-另外两个数据流在其他页面：[`GET /connections`](/docs/other/webapi/connections/#get-connections) 和 [`GET /capture/ws`](/docs/other/webapi/capture/#get-capture-ws)．它们只通过 WebSocket 持续发送．
+另外两个数据流在其他页面：[`GET /connections`](/docs/other/webapi/connections/#get-connections) 和 [`GET /capture/ws`](/docs/other/webapi/capture/#get-capture-ws)．它们只通过 WebSocket 持续发送．普通请求在前者得到一次快照，在后者得到 `400`．
 
 ## `GET /traffic`
 
@@ -63,7 +63,7 @@ curl -N -H "Authorization: Bearer $CALIBOX_SECRET" 'http://127.0.0.1:19090/traff
 | `type` | `debug`、`info`、`warning` 或 `error` |
 | `payload` | 日志内容，最多 1024 字节 |
 
-客户端太慢时会丢失部分日志，并收到一条注明数量的 `warning`．开启 [`redact-logs`](/docs/config/api/) 时隐去密码和密钥．
+`RUST_LOG` 只过滤终端输出，不影响 `level`．客户端太慢时会丢失部分日志，并收到一条 `warning`，例如 `skipped 12 log entries (slow consumer)`．开启 [`redact-logs`](/docs/config/api/) 时隐去密码和密钥．
 
 ## `GET /memory`
 

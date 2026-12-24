@@ -7,18 +7,20 @@ sidebar_position: 10
 
 ```yaml
 groups:
-  - name: default
-    type: select
-    switch-behavior: reset-conn
-    proxies: [edge, DIRECT, REJECT]
-  - name: pool
-    type: dialer
-    enable-hidden: true
-    switch-behavior: reset-conn
-    proxies: [hop-a, DIRECT]
+  - name: default                    # 必填，不能重复．在 route 中用作目标
+    type: select                     # select | dialer．必填
+    proxies: [edge, DIRECT, REJECT]  # 出站或其他组，默认选中第一项．必填
+    # switch-behavior: reset-conn    # reset-conn | keep-conn | trans-conn．默认：reset-conn
+  - name: pool                       # 用作出站的 dialer-proxy
+    type: dialer                     # 选择链式代理的前置跳
+    proxies: [hop-a, DIRECT]         # 只能是出站，不能是组．必填
+    # switch-behavior: reset-conn    # 同上．默认：reset-conn
+    # enable-hidden: true            # 不在 /proxies 中列出．仅用于 dialer．默认：true
 ```
 
-定义策略组和前置拨号组．`mode: global` 使用名为 `GLOBAL` 的组．
+出站的分组．`select` 组决定命中的流量使用哪个出站，`dialer` 组决定链式代理的前置跳．
+
+`mode: global` 时，所有流量都使用 `GLOBAL` 组．没有定义该组时会自动创建，包含所有组、所有出站、`DIRECT` 和 `REJECT`．
 
 **`name`**: `string`
 
@@ -29,7 +31,7 @@ groups:
 组的类型．必填．
 
 - `select`：选择组，默认选中第一项．可以嵌套其他组，加载时会检查是否成环．切换结果写入 `<data-dir>/select.db`．
-- `dialer`：前置拨号组，不能嵌套其他组．
+- `dialer`：前置拨号组，默认选中第一项．可以包含 `DIRECT` 和出站，不能包含其他组或 `reject` 出站．
 
 **`proxies`**: `字符串列表`
 
@@ -65,12 +67,12 @@ outbounds:
 
 **`allowed-dialer-group`**: `字符串列表`
 
-允许 `PUT /dialers/{name}` 切换到的 `dialer` 组白名单．可选，不能为 `null`．省略时允许全部 `dialer` 组，设为 `[]` 时禁止覆盖．
+`PUT /dialers/{name}` 可以为该出站选择的 `dialer` 组，可以选择组本身或其中的成员．可选，不能为 `null`．省略时，可以选择任何 `dialer` 组和任何能作为前置跳的出站．设为 `[]` 时禁止在运行时修改．
 
 链式代理有以下限制：
 
-- `direct`、`reject` 与 `adtp-*` 出站不能设置 `dialer-proxy`，但可以作为前置跳．
+- `direct`、`direct-lab`、`reject` 和 `adtp-*` 出站不能设置 `dialer-proxy`．除 `reject` 外都可以作为前置跳．
 - `http` 和 `https` 只支持 TCP．
 - `socks5` 的 UDP 以及 `ss`、`ss2022` 的原生 UDP 要求前置跳支持 UDP．
-- `hy2` 在链式代理下不支持用 `ports` 跳端口．
-- `tcp-plug-sip003` 不支持链式代理．
+- 设置了 `ports` 的 `hy2` 不能用于链式代理，因为端口跳跃需要自己的 UDP 套接字．
+- `tcp-plug-sip003` 的前置跳只能是 `DIRECT`．

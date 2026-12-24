@@ -1,6 +1,10 @@
 **`psk`**: `string`
 
-The 32-byte pre-shared key. Required when `cipher` is not `none`, and optional otherwise.
+The 32-byte pre-shared key, written as 64 hex characters or Base64. Required when `cipher` is not `none`, and optional otherwise.
+
+**`server-addr`**: `string`
+
+Connects to this `IP:port` instead of `server` and `port`. Optional.
 
 **`bind-addr`**: `string`
 

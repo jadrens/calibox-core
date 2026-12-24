@@ -10,38 +10,37 @@ tag: outbounds
 
 ```yaml
 outbounds:
-  - name: upstream-hy2
-    type: hy2
-    server: hy2.example.org
-    port: 443
-    password: '<auth password>'             # 或 user: alice
-    sni: hy2.example.org                    # 默认为 server
-    enable-udp: true
-    enable-zero-rtt: false
-    # ports: '443,20000-20010'              # 端口跳跃
-    # hop-interval: 30
-    # alpn: [h3]
-    # ca: ./certs/ca.pem
-    disable-cert-verify: false
-    # pin-sha256: '<leaf cert SHA-256>'
-    # client-cert-file: ./certs/client.pem  # mTLS，与 client-key-file 成对填写
-    # client-key-file: ./certs/client.key
-    # ech-config: '<Base64 ECHConfigList>'
+  - name: upstream-hy2                          # 名称，不能重复．必填
+    type: hy2                                   # 必填
+    server: hy2.example.org                     # 域名或 IP．必填
+    port: 443                                   # 1-65535．必填
+    password: '<auth password>'                 # 没有 user 时必填
+    # user: alice                               # 代替 password，引用顶层 users
+    # enable-udp: true                          # 默认：true
+    # enable-zero-rtt: false                    # 在首包中发送数据．默认：false
+    # ports: '443,20000-20010'                  # 端口跳跃的端口．默认：仅 port
+    # hop-interval: 30                          # 秒，至少 5，仅用于 ports．默认：30
+    # sni: hy2.example.org                      # SNI，也用于校验证书．默认：server
+    # alpn: [h3]                                # 默认：[h3]
+    # disable-cert-verify: false                # 接受任何证书．默认：false
+    # ca: ./certs/ca.pem                        # 代替内置根证书
+    # pin-sha256: '<SHA-256 in hex>'            # 同时校验该证书指纹．默认：无
+    # client-cert-file: ./certs/client.pem      # mTLS 证书，或 client-cert: PEM 文本
+    # client-key-file: ./certs/client.key       # 对应的私钥，或 client-key: PEM 文本
+    # ech-config: '<Base64 ECHConfigList>'      # 加密 ClientHello．默认：无
+    <!-- quote: yaml-hy2-quic -->
+    #   disable-chrome-parrot: false            # 不模拟 Chrome．默认：false
+    <!-- quote: yaml-dial -->
 
-    security:
-      type: none
+    # security:                                 # 默认：type 为 none
+    #   type: none                              # none | obfs
 
-    # --- 或混淆 ---
-    # security:
+    # security:                                 # 混淆．security 只能选择一种
     #   type: obfs
     #   config:
-    #     type: salamander
-    #     password: '<obfs password>'
-    #     max-packet-size: 1350
-
-    <!-- quote: yaml-hy2-quic -->
-      disable-chrome-parrot: false
-    <!-- quote: yaml-dial -->
+    #     type: salamander                      # 唯一可用的值．必填
+    #     password: '<obfs password>'           # 4-4096 字节，与服务端相同．必填
+    #     # max-packet-size: 1400               # 1208-65507．默认：不限制
 ```
 
 Hysteria 2 出站．协议细节见 [Hysteria 2](/docs/protocols/hysteria2/)．
@@ -80,7 +79,7 @@ Hysteria 2 出站．协议细节见 [Hysteria 2](/docs/protocols/hysteria2/)．
 
 前置出站名或 `dialer` 组名．可选，省略时由本机直接拨号．不能填写 `null`．
 
-详见 [groups / 组](/docs/config/group/#dialer-proxy-yu-allowed-dialer-group)．
+前置节点必须支持 UDP．不能与 `ports` 同时使用．详见 [groups / 组](/docs/config/group/#dialer-proxy-yu-allowed-dialer-group)．
 
 **`allowed-dialer-group`**: `字符串列表`
 
@@ -88,7 +87,11 @@ Hysteria 2 出站．协议细节见 [Hysteria 2](/docs/protocols/hysteria2/)．
 
 **`password`**: `string`
 
-认证口令．必填，也可以改用 `user` 引用用户．
+认证口令．必填，也可以改用 `user`．
+
+**`user`**: `string` | `object`
+
+引用顶层 [`users`](/docs/config/users/) 中的用户，使用其 `password`．可选．不能与 `password` 同时使用．
 
 **`sni`**: `string`
 
@@ -100,7 +103,7 @@ TLS ALPN 列表．默认为 `[h3]`．
 
 **`ca`**: `string`
 
-自定义根证书的 PEM 文件路径．可选．不能与 `disable-cert-verify: true` 同时使用．
+自定义根证书的 PEM 文件路径．可选．填写后不再使用内置的根证书．不能与 `disable-cert-verify: true` 同时使用．
 
 **`disable-cert-verify`**: `boolean`
 
@@ -112,7 +115,7 @@ TLS ALPN 列表．默认为 `[h3]`．
 
 **`client-cert-file` / `client-key-file`**: `string`
 
-mTLS 客户端证书和私钥的文件路径．可选，两者必须同时配置．也可以使用内联的 `client-cert` 和 `client-key`．
+mTLS 客户端证书和私钥的文件路径．可选，两者必须同时配置．也可以用 `client-cert` 和 `client-key` 填写 PEM 文本．
 
 **`ech-config`**: `string`
 
@@ -124,7 +127,7 @@ Base64 编码的 ECHConfigList．可选．启用后停用 Chrome Parrot．
 
 **`ports`**: `string`
 
-端口跳跃的目标端口集合，如 `'443,20000-20010'`．可选．
+端口跳跃的目标端口集合，如 `'443,20000-20010'`．可选．不能与 `dialer-proxy` 同时使用．
 
 **`hop-interval`**: `integer`
 

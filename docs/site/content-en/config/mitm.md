@@ -7,26 +7,26 @@ sidebar_position: 12
 
 ```yaml
 mitm:
-  enable: false
-  persist: true
-  ca-cert: ./mitm-ca.crt
-  ca-key: ./mitm-ca.key
-  cert-db: ./mitm-certs.db
-  hosts: ['api.example.com', '*.debug.example.org']
-  excluded-hosts: ['pin.debug.example.org']
-  skip-cert-verify: false
-  max-body-size: 4194304
-  rewrites:
-    - name: inject-debug-header
-      kind: request-header
-      pattern: '^https?://api\.example\.com/'
-      action: add
-      target: X-Debug
-      value: Calibox
-  rewrite-rules:
-    - '^https?://ads\.example\.com/.* - reject-dict'
-    - 'http-response ^https?://api\.example\.com/ "flag":false "flag":true'
-  module-files: []
+  enable: true                                  # Decrypt HTTPS and rewrite requests. Default: false
+  hosts: ['api.example.org', '*.example.net']   # Hosts to decrypt. Default: []
+  # excluded-hosts: ['pin.example.net']         # Never decrypted, even if in hosts. Default: []
+  # persist: true                               # Save hosts and rules added through the API. Default: true
+  # cert-db: ./mitm-certs.db                    # File for the generated CA. Default: <data-dir>/cert.db
+  # ca-cert: ./mitm-ca.crt                      # Your own CA, instead of cert-db. Needs ca-key. Default: none
+  # ca-key: ./mitm-ca.key                       # Private key of ca-cert. Default: none
+  # skip-cert-verify: false                     # Do not check the certificate of the server. Default: false
+  # max-body-size: 4194304                      # Largest body to rewrite in bytes, 1-67108864. Default: 4194304
+  # rewrites:                                   # Rewrite rules as objects. Default: []
+  #   - name: inject-debug-header               # Default: none
+  #     kind: request-header                    # url | request- or response-header | request- or response-body. Required
+  #     pattern: '^https://api\.example\.org/'  # Regular expression for the URL. Required
+  #     action: add                             # add | replace | del for headers, others see below. Required
+  #     target: X-Debug                         # Header, redirect URL or text to replace. Not for reject
+  #     value: Calibox                          # New value. Default: empty
+  # rewrite-rules:                              # Rules in the syntax of Surge, Loon or QX. Default: []
+  #   - '^https?://ads\.example\.org/.* - reject-dict'
+  #   - 'http-response ^https?://api\.example\.org/ "flag":false "flag":true'
+  # module-files: ['./debug.sgmodule']          # .sgmodule or .conf files. Default: []
 ```
 
 Decrypts HTTPS locally and rewrites HTTP and HTTPS requests and responses. It adds no overhead when both `mitm` and [capture](/docs/config/capture/) are disabled.
@@ -41,7 +41,7 @@ Whether to save hosts and rules added through the [API](/docs/other/webapi/mitm/
 
 **`ca-cert` / `ca-key`**: `string`
 
-The paths of the CA certificate and private key. They must be set together. If not specified, a 10-year ECDSA P-256 CA is generated under `data-dir` with file mode `0600`.
+The paths of the CA certificate and private key. They must be set together. If not specified, an ECDSA P-256 CA that is valid for 10 years is generated and saved to `cert-db`.
 
 **`cert-db`**: `string`
 
@@ -51,7 +51,7 @@ Leaf certificates are valid for 365 days. Up to `512` are kept in memory.
 
 **`hosts`**: `list of strings`
 
-The hosts to decrypt. Default value is `[]`. Supports exact names, `*.`, `*suffix`, `*` and IP addresses. Wildcards in the middle of a label are rejected.
+The hosts to decrypt. Default value is `[]`. Supports exact names, `*.`, `*suffix`, `*` and IP addresses. A `*` is only possible at the start. An entry with `-` in front, such as `-pin.example.net`, is excluded.
 
 **`excluded-hosts`**: `list of strings`
 
@@ -63,7 +63,7 @@ Whether to skip TLS certificate verification of the origin server. Default value
 
 **`max-body-size`**: `integer`
 
-The maximum body size that can be rewritten, in bytes. Default value is `4194304` (4 MiB). The valid range is `1 to 64 MiB`. Larger bodies are streamed through unmodified.
+The maximum body size that can be rewritten, in bytes. Default value is `4194304` (4 MiB). The valid range is `1–67108864` (64 MiB). Larger bodies are passed on unmodified.
 
 **`rewrites`**: [`list of objects`](#mitm-rewrites)
 
@@ -75,7 +75,7 @@ Single-line rewrite rules in Surge, Loon or QX syntax. Default value is `[]`.
 
 **`module-files`**: `list of strings`
 
-External `.sgmodule` or `.conf` files to load. Default value is `[]`.
+External `.sgmodule` or `.conf` files to load, of at most 4 MiB each. Default value is `[]`. The hosts in their `[MITM]` section are added to `hosts`. Relative paths are resolved from the directory of the YAML file.
 
 ## `mitm.rewrites`
 
@@ -106,17 +106,17 @@ The regular expression matched against the URL. Required.
 
 The action to perform. Required. The available values depend on `kind`:
 
-- `url`: `302`, `307`, `reject`, `reject-200`, `reject-img`, `reject-dict`, `reject-array`.
+- `url`: `302` and `307` redirect to `target`. The others answer without asking the server: `reject` with `403`, and with `200` `reject-200` (empty), `reject-img` (a 1x1 GIF), `reject-dict` (`{}`) and `reject-array` (`[]`).
 - `*-header`: `add`, `replace`, `del`.
 - `*-body`: `replace`.
 
 **`target`**: `string`
 
-The header name, redirect URL or body regular expression, depending on the rule. Optional.
+The name of the header, the redirect URL, or the regular expression for the text to replace in the body. Required, except for the `reject` actions.
 
 **`value`**: `string`
 
-The replacement value. Optional.
+The new value of the header, or the replacement text. Default value is empty.
 
 ## Encoding & Timeouts
 

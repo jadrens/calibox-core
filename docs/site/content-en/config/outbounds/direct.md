@@ -10,25 +10,20 @@ tag: outbounds
 
 ```yaml
 outbounds:
-  - name: DIRECT
-    type: direct
-    # interface-name: eth0      # bind to one interface
-    # bind-address: 192.0.2.10  # or [ipv4, ipv6]
-    # routing-mark: 100         # SO_MARK
-    enable-tfo: false
-    happy-eyeballs:
-      enable: true
-      try-delay-ms: 250
-      enable-prioritize-ipv6: true
-      interleave: 1
-      max-concurrent-try: 4
-    # tcp-congestion:           # congestion control of direct TCP
-    #   algorithm: bbr
-    #   bbr-profile: aggressive
-    #   warm-start: false
+  - name: DIRECT                                # Unique name. DIRECT replaces the built-in one. Required
+    type: direct                                # Required
+    <!-- quote: yaml-bind -->
+    # enable-tfo: false                         # TCP Fast Open, Linux and Android. Default: false
+    <!-- quote: yaml-happy-eyeballs -->
+
+    # tcp-congestion:                       # Default: the OS setting
+    #   algorithm: bbr                      # bbr | brutal | system. Default: bbr
+    <!-- quote: yaml-tcp-congestion -->
 ```
 
 Connects to the target directly through physical sockets. Domains are looked up in `dns.hosts` first, then resolved with `dns.ns` or the system resolver. Addresses in the Fake-IP ranges are filtered out.
+
+Replacing `DIRECT` with a proxy node causes no loop: outbounds without `dialer-proxy` still dial directly.
 
 **`name`**: `string`
 
@@ -58,7 +53,7 @@ Whether to enable `TCP_FASTOPEN_CONNECT`. Default value is `false`. Linux and An
 
 **`happy-eyeballs`**: [`object`](#happy-eyeballs)
 
-Dual-stack connection racing as described in RFC 8305. Optional.
+Dual-stack connection racing as described in RFC 8305. Optional. Enabled by default.
 
 **`tcp-congestion`**: [`object`](#tcp-congestion)
 

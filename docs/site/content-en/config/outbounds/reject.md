@@ -10,11 +10,11 @@ tag: outbounds
 
 ```yaml
 outbounds:
-  - name: REJECT
-    type: reject
+  - name: REJECT  # Unique name. REJECT replaces the built-in one. Required
+    type: reject  # Required. There are no other fields
 ```
 
-Drops all TCP and UDP flows with the error `route rejected`. Binding options and protocol-specific fields are not accepted.
+Drops all TCP and UDP flows with the error `route rejected`. No other fields are accepted.
 
 **`name`**: `string`
 

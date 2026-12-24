@@ -10,59 +10,54 @@ tag: inbounds
 
 ```yaml
 inbounds:
-  - name: local-ss
-    type: ss                # 或 ss2022
-    listen: '127.0.0.1:17895'
-    # interface-name: eth0  # 绑定网卡
-    cipher: aes-128-gcm     # ss2022 使用 2022-blake3-aes-128-gcm 等
-    password: '<password>'  # ss2022 填写 Base64 密钥
-    # user: alice           # 代替 password，引用顶层 users
-    enable-udp: true
-    enable-tfo: false
+  - name: local-ss                              # 名称，不能重复．必填
+    type: ss                                    # ss | ss2022．必填
+    listen: '127.0.0.1:17895'                   # IP:port 或列表．必填
+    # interface-name: eth0                      # 绑定网卡．默认：不绑定
+    cipher: aes-128-gcm                         # 见下文 cipher．必填
+    password: '<password>'                      # ss2022 填写 Base64 密钥
+    # user: alice                               # 代替 password，引用顶层 users
+    # enable-udp: true                          # 原生 UDP 和 UoT．默认：true
+    # enable-tfo: false                         # TCP Fast Open．默认：false
 
-    # --- 传输方式默认为 TCP，也可以使用 simple-obfs ---
-    # transport:
+    # transport:                                # 默认：type 为 tcp
+    #   type: tcp                               # 原生 TCP，没有 config
+
+    # transport:                                # simple-obfs．transport 只能选择一种
     #   type: tcp-plug-obfs
     #   config:
-    #     mode: http        # http | tls
-    #     host: cover.example.org
-    #     uri: /
+    #     mode: http                            # http | tls．默认：http
 
-    # --- 或 v2ray-plugin ---
-    # transport:
+    # transport:                                # v2ray-plugin
     #   type: ws-plug-v2ray
     #   config:
-    #     host: ws.example.org
-    #     path: /ws
-    #     tls: true
-    #     certificate: ./certs/fullchain.pem
-    #     private-key: ./certs/key.pem
-    #     mode: websocket
+    #     host: ws.example.org                  # 只接受该 Host．默认：不限
+    #     path: /ws                             # 与客户端相同．默认：/，不限路径
+    #     mode: websocket                       # 唯一可用的值．默认：websocket
+    #     mux: false                            # 唯一可用的值．默认：false
+    #     tls: false                            # 默认：false
+    #     # certificate: ./certs/fullchain.pem  # 文件或 PEM 文本．tls: true 时必填
+    #     # private-key: ./certs/key.pem        # 文件或 PEM 文本．tls: true 时必填
 
-    # --- 或外部 SIP003 插件 ---
-    # transport:
+    # transport:                                # 外部 SIP003 插件
     #   type: tcp-plug-sip003
     #   config:
-    #     plugin: /usr/local/bin/my-plugin
-    #     opts: 'mode=example'
+    #     plugin: /usr/local/bin/my-plugin      # 可执行文件．必填
+    #     # opts: 'mode=example'                # 插件的参数．默认：无
 
-    # --- 或 ADTP ---
-    # transport:
-    #   type: adtp-udp      # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun
+    # transport:                                # ADTP，用于丢包的线路
+    #   type: adtp-udp                          # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun
     #   config:
+    #     cipher: none                          # none | auto | auto-fast | 其他套件．默认：none
     #     <!-- quote: yaml-adtp-common -->
     #     <!-- quote: yaml-adtp-server -->
-
-    # --- 或显式写明 TCP ---
-    # transport:
-    #   type: tcp
 ```
 
 `ss` 对应 SIP004 AEAD，`ss2022` 对应 SIP022．两者字段相同，只有 `cipher` 的取值和 `password` 的格式不同．协议细节见 [Shadowsocks](/docs/protocols/shadowsocks/)．
 
 **`name`**: `string`
 
-入站名称．必填，不能重复．供 `IN-NAME`、`proxy.tun.inbound` 和 `proxy.system-proxy.inbound` 引用．
+入站名称．必填，不能重复．供 `IN-NAME` 和 `proxy.tun.inbound` 引用．
 
 **`type`**: `string`
 
@@ -74,7 +69,7 @@ inbounds:
 
 **`interface-name`**: `string`
 
-监听套接字绑定的网卡名，长度为 `1–15` 字节．可选．通过 `SO_BINDTODEVICE` 绑定，需要 `CAP_NET_RAW`．绑定不同网卡的入站可以使用相同端口．
+监听套接字绑定的网卡名，长度为 `1–15` 字节．可选．通过 `SO_BINDTODEVICE` 绑定，需要 `CAP_NET_RAW`．绑定不同网卡的入站可以使用相同端口．使用 `adtp-ftcp-*` 时改用 `ebpf-iface` 或 `tun-name`．
 
 **`cipher`**: `string`
 
@@ -102,7 +97,7 @@ openssl rand -base64 16
 
 **`user`**: `string` | `object`
 
-引用顶层 `users` 中的用户口令．可选．不能与 `password` 同时使用．
+引用顶层 [`users`](/docs/config/users/) 中的用户，使用其 `password`．可选．不能与 `password` 同时使用．
 
 **`enable-udp`**: `boolean`
 
@@ -144,21 +139,11 @@ transport:
   type: tcp-plug-obfs
   config:
     mode: http
-    host: cover.example.org
-    uri: /
 ```
 
 **`mode`**: `string`
 
-伪装方式．可选值为 `http` 和 `tls`．默认为 `http`．
-
-**`host`**: `string`
-
-伪装使用的域名．
-
-**`uri`**: `string`
-
-`http` 方式的请求路径．默认为 `/`．
+伪装方式，与客户端一致．可选值为 `http` 和 `tls`．默认为 `http`．
 
 ### `type: ws-plug-v2ray`
 
@@ -175,11 +160,11 @@ transport:
 
 **`host`**: `string`
 
-WebSocket 请求的域名．
+只接受该 `Host` 的请求，其他请求返回 `404`．可选，省略时接受任意 `Host`．
 
 **`path`**: `string`
 
-WebSocket 路径，两端一致．默认为 `/`．
+WebSocket 路径，两端一致．默认为 `/`，接受任意路径．
 
 **`tls`**: `boolean`
 
@@ -192,6 +177,10 @@ WebSocket 路径，两端一致．默认为 `/`．
 **`mode`**: `string`
 
 固定为 `websocket`，可以省略．
+
+**`mux`**: `boolean`
+
+只能为 `false`，可以省略．
 
 ### `type: tcp-plug-sip003`
 

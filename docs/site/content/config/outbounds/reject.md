@@ -10,11 +10,11 @@ tag: outbounds
 
 ```yaml
 outbounds:
-  - name: REJECT
-    type: reject
+  - name: REJECT  # 名称，不能重复，REJECT 覆盖内置节点．必填
+    type: reject  # 必填，没有其他字段
 ```
 
-拒绝连接．TCP 和 UDP 都直接返回 `route rejected`．不接受任何私有字段或绑定字段．
+拒绝连接．TCP 和 UDP 都直接返回 `route rejected`．不接受其他字段．
 
 **`name`**: `string`
 

@@ -7,77 +7,75 @@ sidebar_position: 3
 
 ```yaml
 perf:
-  profile: client
-  route:
-    find-socket: on-demand
-    find-process: on-demand
-    load-asndata: on-demand
-    load-geoip: on-demand
-    load-geosite: on-demand
-    geoip-load-mode: profile
-    geosite-load-mode: profile
-  sniff:
-    find-server-first-protocol: on-demand
-  ip-matcher: profile
-  domain-matcher: profile
-  checksum: profile
-  salamander-xor: profile
-  gf256-fec: profile
-  relay-buffer-kb: profile
-  splice-pipe-kb: profile
-  tun-tcp-buffer-kb: profile
-  dir24-8-min-ranges: profile
-  huge-pages: profile
-  route-cache-size: profile
-  route-cache-ttl-secs: profile
-  dns-answer-cache-size: profile
-  dns-message-cache-size: profile
-  stats-batch-kb: profile
-  stats-batch-ops: profile
-  stats-max-buckets: profile
-  allocator-arenas: profile
-  allocator-trim: profile
-  sqlite-cache-kb: profile
-  dynamic-scaling: profile
-  dynamic-shrink-idle-secs: profile
-  dynamic-tick-secs: profile
-  worker-threads: profile
-  max-blocking-threads: profile
-  thread-stack-kb: profile
-  tokio-event-interval: profile
-  tokio-global-queue-interval: profile
-  tcp-splice: profile
-  tcp-nodelay: profile
-  tcp-listen-backlog: profile
-  tcp-keepalive-secs: profile
-  tcp-recv-buffer-kb: profile
-  tcp-send-buffer-kb: profile
-  udp-recv-buffer-kb: profile
-  udp-send-buffer-kb: profile
-  udp-session-idle-secs: profile
-  udp-channel-capacity: profile
-  fullcone-max-bindings: profile
-  dns-max-concurrent: profile
-  probe-concurrency: profile
-  tun-icmp-concurrency: profile
-  icmp-mux-pool-size: profile
-  icmp-mux-idle-secs: profile
-  adtp-conn-window-kb: profile
-  adtp-stream-window-kb: profile
-  adtp-fec-max-window: profile
-  adtp-replay-window: profile
-  adtp-slab-pool-kb: profile
+  profile: client                            # 决定以下各项的预设，见预设档位对比．默认：client
+  # route:
+  #   find-socket: on-demand                 # 查询连接的用户．on-demand | always | off．默认：on-demand
+  #   find-process: on-demand                # 查询连接的程序．on-demand | always | off．默认：on-demand
+  #   load-asndata: on-demand                # ASN 数据．on-demand | always | off．默认：on-demand
+  #   load-geoip: on-demand                  # GeoIP 数据．on-demand | always | off．默认：on-demand
+  #   load-geosite: on-demand                # GeoSite 数据．on-demand | always | off．默认：on-demand
+  #   geoip-load-mode: profile               # standard | low-mem．默认：profile
+  #   geosite-load-mode: profile             # standard | low-mem．默认：profile
+  # sniff:
+  #   find-server-first-protocol: on-demand  # 识别协议．on-demand | always | off．默认：on-demand
+  # ip-matcher: profile                      # binary-search | dir24-8．默认：profile
+  # domain-matcher: profile                  # compact | fast．默认：profile
+  # checksum: profile                        # auto | scalar | simd．默认：profile
+  # salamander-xor: profile                  # auto | scalar | simd．默认：profile
+  # gf256-fec: profile                       # auto | scalar | simd．默认：profile
+  # relay-buffer-kb: profile                 # 连接的拷贝缓冲区，4-1024．默认：profile
+  # splice-pipe-kb: profile                  # splice(2) 的管道，16-1024．默认：profile
+  # tun-tcp-buffer-kb: profile               # smoltcp 连接的缓冲区，8-256．默认：profile
+  # dir24-8-min-ranges: profile              # 使用 dir24-8 的最少网段数，1-65536．默认：profile
+  # huge-pages: profile                      # true | false．大型查找表使用大页．默认：profile
+  # route-cache-size: profile                # 缓存的路由结果数，0-65536．默认：profile
+  # route-cache-ttl-secs: profile            # 5-3600．默认：profile
+  # dns-answer-cache-size: profile           # 缓存的 DNS 解析结果数，0-65536．默认：profile
+  # dns-message-cache-size: profile          # 缓存的 DNS 报文数，0-65536．默认：profile
+  # stats-batch-kb: profile                  # 两次更新计数器之间的流量，4-1024．默认：profile
+  # stats-batch-ops: profile                 # 两次更新之间的读写次数，1-512．默认：profile
+  # stats-max-buckets: profile               # 统计的域名、应用和连接数，64-65536．默认：profile
+  # allocator-arenas: profile                # 0-128．0：由分配器决定．默认：profile
+  # allocator-trim: profile                  # true | false．定期归还未使用的内存．默认：profile
+  # sqlite-cache-kb: profile                 # 每个数据库的缓存，64-16384．默认：profile
+  # dynamic-scaling: profile                 # true | false．缓存容量随负载变化．默认：profile
+  # dynamic-shrink-idle-secs: profile        # 缓存收缩前的空闲时间，15-3600．默认：profile
+  # dynamic-tick-secs: profile               # 检查间隔，5-600．默认：profile
+  # worker-threads: profile                  # 0-256．0：按 CPU 核数决定．默认：profile
+  # max-blocking-threads: profile            # 1-512．默认：profile
+  # thread-stack-kb: profile                 # 256-16384．默认：profile
+  # tokio-event-interval: profile            # 1-1024．默认：profile
+  # tokio-global-queue-interval: profile     # 1-1024．默认：profile
+  # tcp-splice: profile                      # true | false．零拷贝转发，仅 Linux．默认：profile
+  # tcp-nodelay: profile                     # true | false．默认：profile
+  # tcp-listen-backlog: profile              # 16-65535．默认：profile
+  # tcp-keepalive-secs: profile              # 0-7200．0：关闭．默认：profile
+  # tcp-recv-buffer-kb: profile              # 0 或 4-16384．0：由系统决定．默认：profile
+  # tcp-send-buffer-kb: profile              # 0 或 4-16384．0：由系统决定．默认：profile
+  # udp-recv-buffer-kb: profile              # 0 或 16-32768．0：由系统决定．默认：profile
+  # udp-send-buffer-kb: profile              # 0 或 16-32768．0：由系统决定．默认：profile
+  # udp-session-idle-secs: profile           # UDP 会话关闭前的空闲时间，5-3600．默认：profile
+  # udp-channel-capacity: profile            # 每个 UDP 会话排队的包数，8-4096．默认：profile
+  # fullcone-max-bindings: profile           # 0-65536．0：不缓存．默认：profile
+  # dns-max-concurrent: profile              # 同时进行的 DNS 查询数，16-65536．默认：profile
+  # probe-concurrency: profile               # 同时进行的测速数，1-256．默认：profile
+  # tun-icmp-concurrency: profile            # TUN 中同时处理的 ping 数，4-4096．默认：profile
+  # icmp-mux-pool-size: profile              # 每个出站保留的 ICMP 隧道数，0-128．默认：profile
+  # icmp-mux-idle-secs: profile              # 5-600．默认：profile
+  # adtp-conn-window-kb: profile             # 连接的接收窗口，64-65536．默认：profile
+  # adtp-stream-window-kb: profile           # 流的接收窗口，16-65536．默认：profile
+  # adtp-fec-max-window: profile             # 1-64．默认：profile
+  # adtp-replay-window: profile              # 包数，64-65536．默认：profile
+  # adtp-slab-pool-kb: profile               # 0-65536．0：关闭．默认：profile
 ```
 
-调整匹配器、缓存、缓冲区和运行时参数．启动时按 CPU 特性（x86_64 的 AVX2/SSE2、aarch64 的 NEON）选定函数指针，转发过程中不再判断配置．
+调整匹配器、缓冲区、缓存、线程和套接字．所有字段均可选．
 
-所有字段均可选．除 `profile`、`route` 和 `sniff` 外，每个字段的默认值都是 `profile`，表示由所选的 `profile` 决定．各档位的取值见[预设档位对比](#yu-she-dang-wei-dui-bi)．设为具体的值时，该字段不再跟随档位．
+除 `profile`、`route` 和 `sniff` 外，每个字段的默认值都是 `profile`，表示由所选的 `profile` 决定．各档位的取值见[预设档位对比](#yu-she-dang-wei-dui-bi)．设为具体的值时，该字段不再跟随档位．
 
 **`profile`**: `string`
 
-性能预设档位．默认为 `client`．各档位的取值见本页末尾的表格．
-
-共有 10 个档位：`low-mem`、`low-compute`、`client-lite`、`client`、`client-heavy`、`server-lite`、`server`、`server-heavy`、`max-throughput` 和 `dynamic`．
+性能预设档位，决定其他字段的默认值．默认为 `client`．共有 10 个档位：`low-mem`、`low-compute`、`client-lite`、`client`、`client-heavy`、`server-lite`、`server`、`server-heavy`、`max-throughput` 和 `dynamic`．
 
 **`route`**: [`object`](#perf-route)
 
@@ -157,19 +155,19 @@ Linux `splice(2)` 管道缓冲区的大小．取值范围为 `16–1024` KiB．�
 
 **`allocator-arenas`**: `integer`
 
-向内存分配器提示的 arena 数．取值范围为 `0–128`，`0` 表示使用分配器的默认值．默认为 `profile`．
+内存分配器的 arena 数上限．仅用于使用 glibc 的 Linux，且只在启动时读取．取值范围为 `0–128`，`0` 表示使用分配器的默认值．默认为 `profile`．
 
 **`allocator-trim`**: `boolean`
 
-是否定期回收堆内存（如调用 `malloc_trim`），以降低常驻内存 RSS．默认为 `profile`．
+是否定期用 `malloc_trim` 将未使用的内存归还系统．仅用于使用 glibc 的 Linux．默认为 `profile`．
 
 **`sqlite-cache-kb`**: `integer`
 
-运行态 SQLite 数据库的页缓存上限，对 `stat.db`、`select.db`、`fake-ip` 等生效．取值范围为 `64–16384` KiB．默认为 `profile`．
+`select.db`、`config.db`、`stat.db` 和 `history.db` 各自的页缓存上限．取值范围为 `64–16384` KiB．默认为 `profile`．
 
 **`dynamic-scaling`**: `boolean`
 
-是否允许路由缓存和 DNS 缓存随负载在 `min..max` 之间调整容量．默认为 `profile`．
+路由缓存和 DNS 缓存的容量是否随负载变化．启用时，为缓存设置的大小是其上限．默认为 `profile`．
 
 **`dynamic-shrink-idle-secs`**: `integer`
 
@@ -181,7 +179,7 @@ Linux `splice(2)` 管道缓冲区的大小．取值范围为 `16–1024` KiB．�
 
 ### Tokio 运行时与调度
 
-以下 5 个字段在创建 Tokio 运行时之前读取，不支持热重载．修改后需要重启进程．
+以下 5 个字段只在启动时读取，修改后需要重启．
 
 **`worker-threads`**: `integer`
 
@@ -392,7 +390,7 @@ perf:
 
 **`find-server-first-protocol`**: `string`
 
-何时识别连接的协议，适用于 [`PROTOCOL`](/docs/config/route/#xie-yi-shi-bie) 支持的所有协议；可以避免的开销是 SMTP、MySQL 等由服务端先发送数据的连接的等待．默认为 `on-demand`．
+何时为 [`PROTOCOL`](/docs/config/route/#xie-yi-shi-bie) 规则识别连接的协议．只有 SMTP、MySQL 等由服务端先发送数据的连接会因识别而变慢：内核会等待客户端的数据，而客户端并不发送．虽然名称如此，该字段对所有协议生效．默认为 `on-demand`．
 
 - `on-demand`：仅当连接匹配到 `PROTOCOL` 或 `LUA` 规则时识别．已由前面的规则决定的连接不会等待．
 - `always`：在匹配规则之前识别每个连接，没有此类规则时也是如此．所有由服务端先发送数据的连接都会等待．

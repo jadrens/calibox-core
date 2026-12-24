@@ -10,14 +10,14 @@ tag: outbounds
 
 ```yaml
 outbounds:
-  - name: corp-socks
-    type: socks5
-    server: proxy.example.org
-    port: 1080
-    auth:          # 省略则不验证
-      username: app
-      password: '<password>'
-    # user: alice  # 代替 auth，引用顶层 users
+  - name: corp-socks                            # 名称，不能重复．必填
+    type: socks5                                # 必填
+    server: proxy.example.org                   # 域名或 IP．必填
+    port: 1080                                  # 1-65535．必填
+    # auth:                                     # 默认：不验证
+    #   username: app                           # 必填
+    #   password: '<password>'                  # 必填
+    # user: alice                               # 代替 auth，引用顶层 users
     <!-- quote: yaml-dial -->
 ```
 
@@ -69,7 +69,7 @@ RFC 1929 认证凭据．可选．不能与 `user` 同时使用．
 
 **`user`**: `string` | `object`
 
-引用顶层 `users` 中的用户．可选．不能与 `auth` 同时使用．
+引用顶层 [`users`](/docs/config/users/) 中的用户．可选．不能与 `auth` 同时使用．使用其 `username` 和 `short-password`，没有设置时使用 `name` 和 `password`．
 
 ## `auth`
 
@@ -81,8 +81,8 @@ auth:
 
 **`username`**: `string`
 
-认证用户名．必填．
+认证用户名，长度为 `1–255` 字节．必填．
 
 **`password`**: `string`
 
-认证口令．必填．
+认证口令，长度为 `1–255` 字节．必填．

@@ -57,11 +57,14 @@ tag: API
 | `uploadTotal`、`downloadTotal` | 活跃连接和已关闭连接的流量 |
 | `inbounds`、`outbounds` | 同样的流量，按入站和节点划分 |
 | `id` | 字符串形式的数字，核心运行期间唯一 |
+| `start` | 连接建立的时间 |
+| `upload`、`download` | 这个连接的流量 |
 | `chains` | 从节点到策略组的路径：第一项是节点，最后一项是规则指定的策略组 |
 | `rule`、`rulePayload` | 命中的规则．没有命中时为空，例如 `global` 模式 |
 | `metadata.network` | `tcp`、`udp` 或 `icmp` |
 | `metadata.type`、`metadata.inboundName` | 入站名称 |
-| `metadata.host` | 目标，域名或 IP |
+| `metadata.sourceIP`、`sourcePort` | 客户端的地址 |
+| `metadata.host`、`destinationPort` | 目标的域名或 IP，以及端口 |
 | `metadata.destinationIP` | `host` 是 IP 时为目标地址，否则为空 |
 | `metadata.sniffHost` | [嗅探](/docs/config/sniffer/)得到的域名，没有时为空 |
 | `metadata.process`、`processPath`、`uid` | 发起连接的应用．未知或[未查询](/docs/config/perf/#perf-route)时为空或 `null` |
@@ -113,9 +116,10 @@ curl -X DELETE -H "Authorization: Bearer $CALIBOX_SECRET" http://127.0.0.1:19090
 | `uploadTotal`、`downloadTotal` | 活跃连接和已关闭连接的流量 |
 | `activeConnections`、`closedConnections`、`totalConnections` | 连接数 |
 | `outbounds`、`inbounds`、`users`、`domains`、`apps` | 按流量从高到低排列的列表 |
-| `key` | 条目的名称 |
+| `key` | 条目的名称．`domains` 中没有域名时为 IP．`apps` 中应用未知时为 `unknown` |
+| `upload`、`download` | 该条目的流量 |
 | `connections`、`active` | 该条目的全部连接数，以及仍打开的连接数 |
-| `uid`、`process` | 仅在 `apps` 中．`uid` 未知时为 `null` |
+| `process`、`uid` | 仅在 `apps` 中．未知时 `process` 为空，`uid` 为 `null` |
 
 `users`、`domains` 和 `apps` 各自最多 [`stats-max-buckets`](/docs/config/perf/) 项，超出部分的流量计入 `(other)`．
 
@@ -154,7 +158,9 @@ curl -X DELETE -H "Authorization: Bearer $CALIBOX_SECRET" http://127.0.0.1:19090
 
 | 字段 | 说明 |
 | --- | --- |
+| `name` | 用户名 |
 | `id` | 配置中的 `id`，字符串形式，或 `null` |
+| `upload`、`download` | 该用户的流量 |
 | `limit` | `traffic-limit`，单位为字节，或 `null` |
 | `remaining` | 剩余字节数，没有限额时为 `null` |
 | `active` | 打开的会话数 |

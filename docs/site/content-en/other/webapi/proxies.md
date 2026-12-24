@@ -40,7 +40,7 @@ Returns all nodes and groups by name, including the built-in `DIRECT`, `REJECT` 
 
 | Field | Description |
 | --- | --- |
-| `type` | `Selector` for a group. For a node `Direct`, `Reject`, `Http`, `Socks5`, `Hysteria2`, `VLESS` or the `type` from the configuration |
+| `type` | `Selector` for a group. For a node `Direct`, `DirectLab`, `Reject`, `Http` (also for `https`), `Socks5`, `Hysteria2`, `VLESS`, `WireGuard`, `Tailscale`, otherwise the `type` from the configuration |
 | `now`, `all` | Groups only: selected member and all members |
 | `switch-behavior` | Groups only: what happens to connections on a switch, see [groups](/docs/config/group/) |
 | `udp` | Whether the node carries UDP. Absent for groups and `REJECT` |
@@ -87,7 +87,7 @@ curl -G -H "Authorization: Bearer $CALIBOX_SECRET" \
 | --- | --- | --- | --- |
 | `url` | string | Required | `http://` or `https://`, without credentials |
 | `timeout` | integer | `5000` | Milliseconds, `1` to `60000` |
-| `expected` | string | Any status | Accepted status codes: `204`, `200-299`, or several separated by `/` or `,` |
+| `expected` | string | Any status | Accepted status codes: `204`, `200-299`, or several separated by `/` or `,`. `*` accepts any |
 | `unified` | boolean | `unified-delay` in the [configuration](/docs/other/webapi/configs/#patch-configs) | `true` measures only one HTTP round trip; `false` also counts connecting and TLS |
 
 ```json
@@ -118,7 +118,8 @@ Returns only the groups, as a list. The entries are the same as in `/proxies`.
       "now": "DIRECT",
       "all": ["DIRECT", "edge", "edge-2"],
       "switch-behavior": "reset-conn",
-      "history": []
+      "alive": true,
+      "history": [{ "time": "2026-12-23T07:28:44.779007552Z", "delay": 21 }]
     }
   ]
 }
@@ -136,7 +137,24 @@ The answer has the delay of each member. A failed member is listed with `0`, so 
 
 ## `GET /dialers`
 
-Shows how each node reaches its server: directly or through another node. The Clash API has no such endpoint. The answer is `{"dialers": {...}}` with one entry per proxy node. `DIRECT` and `REJECT` are not listed.
+Shows how each node reaches its server: directly or through another node. The Clash API has no such endpoint. The answer has one entry per proxy node. Nodes of the types `direct`, `direct-lab` and `reject` are not listed, but can be `candidates`. The example shows one entry.
+
+```json
+{
+  "dialers": {
+    "edge": {
+      "name": "edge",
+      "default": "DIRECT",
+      "override": null,
+      "selected": "DIRECT",
+      "now": "DIRECT",
+      "locked": false,
+      "groups": [{ "name": "pool", "all": ["DIRECT", "hop-a"], "now": "DIRECT" }],
+      "candidates": ["DIRECT", "edge-2", "hop-a"]
+    }
+  }
+}
+```
 
 ## `GET /dialers/{name}`
 
@@ -163,7 +181,7 @@ Returns the entry of one node, or `404`.
 | `now` | The hop in use. If `selected` is a group, this is its current member |
 | `locked` | Whether the node allows no override |
 | `groups` | `dialer` groups this node may use |
-| `candidates` | Nodes this node may use as a hop |
+| `candidates` | Nodes this node may use as a hop. A node that would form a loop is listed too, but `PUT` refuses it |
 
 ## `PUT /dialers/{name}`
 

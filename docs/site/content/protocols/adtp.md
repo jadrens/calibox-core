@@ -96,8 +96,6 @@ NAT 规则由 Rust 代码经 `NETLINK_NETFILTER` 直接下发：服务端使用 
 
 基础 RTT 超过 360 ms 时，非 `legacy` 的 FEC 控制器会延长默认起速观察期并收紧稳态排队阈值．显式设置的 `fec-max-rounds` 仍然优先．
 
-完整 YAML 参数与双端示例见 [配置概览](/docs/config/overview/) 与 [ADTP 参数说明](/docs/config/overview/#wan-zheng-pei-zhi-quan-liang-xuan-xiang-yaml)．
-
 ## 配置
 
 ADTP 不是独立的入站或出站类型，而是 `ss`、`ss2022` 和 `vless` 的一种 `transport`，参数写在 `transport.config` 中．
@@ -107,17 +105,16 @@ ADTP 不是独立的入站或出站类型，而是 `ss`、`ss2022` 和 `vless` �
 ```yaml
 inbounds:
   - name: vless-adtp
-    type: vless
+    type: vless                                 # 或 ss、ss2022
     listen: '0.0.0.0:8443'
     users:
       - uuid: '<UUID>'
     transport:
-      type: adtp-ftcp-mimic
+      type: adtp-udp                            # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun
       config:
-        cipher: none
-        mode: fec
-        dial: 0
-        startup: normal
+        cipher: none                            # none | auto | auto-fast | 其他套件．默认：none
+        # <!-- quote: yaml-adtp-common -->
+        # <!-- quote: yaml-adtp-server -->
 ```
 
 **`transport.type`**: `string`
@@ -137,20 +134,19 @@ ADTP 的承载方式．
 ```yaml
 outbounds:
   - name: vless-adtp
-    type: vless
+    type: vless                                 # 或 ss、ss2022
     server: relay.example.org
     port: 8443
     uuid: '<UUID>'
     transport:
-      type: adtp-ftcp-mimic
+      type: adtp-udp                            # 与服务端相同
       config:
-        cipher: none
-        mode: fec
-        dial: 0
-        startup: normal
+        cipher: none                            # 与服务端相同．默认：none
+        # <!-- quote: yaml-adtp-common -->
+        # <!-- quote: yaml-adtp-client -->
 ```
 
-ADTP 出站不支持 `dialer-proxy`．
+ADTP 出站不支持 `dialer-proxy` 和 `allowed-dialer-group`．
 
 <!-- quote: adtp-common -->
 

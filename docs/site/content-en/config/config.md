@@ -7,42 +7,44 @@ sidebar_position: 2
 
 ```yaml
 config:
-  data-dir: .
-  mode: rule
-  log-level: info
-  persist:
-    test-history: false
-    runtime-config: false
-    route: true
-  enable-unified-delay: false
-  on-unprivileged:
-    default: error
-    privileged-port: "x + 10000"
-    adtp-ftcp-mimic:
-      action: fallback-udp
-      port: "x + 1000"
-    adtp-ftcp-tun: fallback-tcp
-    tun: disable
-    tproxy: skip
-    socket-bind: ignore
-    icmp: local
-    tcp-cc: kernel-default
-  updates:
-    enable-auto: true
-    core:
-      url: 'https://updates.example.org/calibox-core'
-      enable-auto: false
-    geoip:
-      url: 'https://updates.example.org/GeoIP.dat'
-    geosite:
-      url: 'https://updates.example.org/GeoSite.dat'
-    asn:
-      url: 'https://updates.example.org/ASN.mmdb'
-    ui:
-      url: 'https://updates.example.org/ui.zip'
+  data-dir: .                                    # Directory for databases, Geo data, rule files and scripts. Default: .
+  mode: rule                                     # rule | global | direct. Default: rule
+  log-level: info                                # debug | info | warning | error | silent. Default: info
+  # enable-unified-delay: false                  # Delay tests leave out the handshakes. Default: false
+  # persist:
+  #   test-history: false                        # Save delay test results. Default: false
+  #   runtime-config: false                      # Save changes from PATCH /configs. Default: false
+  #   route: true                                # Save route rules added through the API. Default: true
+  # on-unprivileged:                             # If a privilege is missing: this object, error or degrade. Default: error
+  #   default: error                             # error | degrade. For the fields below that are not set. Default: error
+  #   privileged-port: error                     # error | skip | 'x + 10000' | object. Default: same as default
+  #   adtp-ftcp: error                           # error | fallback-udp | fallback-tcp | disable. Default: same as default
+  #   adtp-ftcp-mimic:                           # This object or a value as above. Default: same as adtp-ftcp
+  #     action: fallback-udp                     # Required
+  #     port: 'x + 1000'                         # New port. Default: the same port
+  #   adtp-ftcp-tun: fallback-tcp                # As above. Default: same as adtp-ftcp
+  #   tun: error                                 # error | strip-route | disable. Default: same as default
+  #   tproxy: error                              # error | skip. Default: same as default
+  #   socket-bind: error                         # error | ignore. Default: same as default
+  #   icmp: error                                # error | local | blackhole. Default: same as default
+  #   tcp-cc: error                              # error | kernel-default. Default: same as default
+  # updates:
+  #   enable-auto: false                         # Update in the background. Default: false
+  #   core:                                      # The core itself. Default for each source: not updated
+  #     url: 'https://example.org/calibox-core'  # HTTPS, or HTTP on a loopback address. Required
+  #     enable-auto: false                       # For this source only. Default: same as updates.enable-auto
+  #     interval: 24h                            # 1s-365d, or a number of seconds. Default: 24h
+  #   geoip:                                     # geoip.dat. Same fields as core
+  #     url: 'https://example.org/GeoIP.dat'
+  #   geosite:                                   # geosite.dat. Same fields as core
+  #     url: 'https://example.org/GeoSite.dat'
+  #   asn:                                       # ASN.mmdb. Same fields as core
+  #     url: 'https://example.org/ASN.mmdb'
+  #   ui:                                        # Web dashboard. Same fields as core
+  #     url: 'https://example.org/ui.zip'
 ```
 
-Global settings for the data directory, logging, persistence and online updates.
+Global settings for the data directory, logging, persistence, missing privileges and online updates. All fields are optional.
 
 **`data-dir`**: `string`
 
@@ -60,7 +62,7 @@ The routing mode. Default value is `rule`. Available values:
 
 **`log-level`**: `string`
 
-The log level. Default value is `info`. Available values: `debug`, `info`, `warning` (alias `warn`), `error`, `silent`. The `RUST_LOG` environment variable overrides this option.
+The log level. Default value is `info`. Available values: `debug`, `info`, `warning` (alias `warn`), `error`, `silent`. The environment variable `RUST_LOG` replaces it for the output on the console, but not for the log in the API.
 
 **`persist`**: [`object`](#config-persist)
 
@@ -72,12 +74,12 @@ Whether delay tests exclude the TCP and TLS handshakes and count only the HTTP r
 
 **`on-unprivileged`**: `string` | [`object`](#config-on-unprivileged)
 
-What to do when a required Linux capability or `/dev/net/tun` is not available, for example on non-root Android or for an unprivileged desktop user. Default value is `error`.
+What to do when a required Linux capability or `/dev/net/tun` is not available, for example on Android without root or for a normal desktop user. Default value is `error`.
 
 The value is either an object or one of these strings:
 
-- `error`: startup fails.
-- `degrade`: safe fallbacks are applied and structured warnings are reported.
+- `error`: calibox does not start.
+- `degrade`: calibox starts without the features that need the privilege, or with a replacement, and reports a warning for each. See [the list](#config-on-unprivileged).
 
 **`updates`**: [`object`](#config-updates)
 
@@ -99,7 +101,7 @@ Whether to save delay test results to `<data-dir>/history.db`. Up to 10 entries 
 
 **`runtime-config`**: `boolean`
 
-Whether to save changes made through `PATCH /configs` to `<data-dir>/config.db`. Default value is `false`.
+Whether to save changes made through [`PATCH /configs`](/docs/other/webapi/configs/) to `<data-dir>/config.db`. Default value is `false`. Saved changes take precedence over the YAML file.
 
 **`route`**: `boolean`
 
@@ -116,7 +118,7 @@ Runtime data is kept in SQLite files in [`data-dir`](#data-dir). They are create
 | `config.db` | Changes made through [`PATCH /configs`](/docs/other/webapi/configs/) | With [`persist.runtime-config`](#config-persist) | The YAML file applies again |
 | `history.db` | Results of delay tests | With [`persist.test-history`](#config-persist) | The history is empty |
 | `stat.db` | Traffic totals, also of users with a `traffic-limit` | With [`stats.persist`](/docs/config/stats/) | Totals and used quotas start at 0 |
-| `fakeip.db` | Fake-IP addresses, saved on exit and reload | With [`fake-ip`](/docs/config/dns/), unless `dns.cache.database` is set or `restart-ttl` is `0` | Clients that still use an old address have to look it up again |
+| `fakeip.db` | Fake-IP addresses, saved on exit and reload. Removed once they are loaded | With [`fake-ip`](/docs/config/dns/), unless `dns.cache.database` is set or `restart-ttl` is `0` | Clients that still use an old address have to look it up again |
 | `mitm.db` | MITM hosts and rules added through the [API](/docs/other/webapi/mitm/) | With [`mitm.persist`](/docs/config/mitm/), if `api`, `mitm` or `capture` is enabled | These hosts and rules are gone |
 | `cert.db` | The generated MITM CA with its private key | With `mitm` enabled, unless `ca-cert` and `ca-key` are set | A new CA is created, and every device has to trust it again |
 | `capture.db` | Recorded requests, only while [`capture`](/docs/config/capture/) is on | With [`capture.persist`](/docs/config/capture/), if `api`, `mitm` or `capture` is enabled | The records are gone |
@@ -129,7 +131,7 @@ Stop calibox before you copy or delete a file. While it runs, a database also ha
 
 #### Private data
 
-On Linux and Android, only the user that runs calibox can read these files. This also applies to files that an older version made readable for others, once calibox opens them. On Windows, they have the permissions of the directory.
+On Linux and Android, only the user that runs calibox can read these files. If others can read an existing file, calibox changes its permissions when it opens the file. On Windows, they have the permissions of the directory.
 
 `cert.db` and `tailscale.json` contain private keys, `capture.db` can contain passwords and cookies, and `stat.db` and `fakeip.db` show which domains were visited. Keep this in mind for copies and backups. With `capture.persist: false`, recorded requests are never written to disk.
 
@@ -141,7 +143,8 @@ On Linux and Android, only the user that runs calibox can read these files. This
 | `mitm.db` | A warning. Hosts and rules from the API are off |
 | `capture.db` | A warning. Records are kept in memory only |
 | `cert.db` | A warning. [`mitm`](/docs/config/mitm/) is off, so HTTPS is neither decrypted nor rewritten. Restore the file, or delete it to get a new CA |
-| `route.db` | Calibox does not start. Restore the file or delete it |
+| `route.db`, `dns.cache.database` | Calibox does not start. Restore the file or delete it |
+| `fakeip.db` | A warning. The saved addresses are not used |
 
 ## `config.on-unprivileged`
 
@@ -167,28 +170,42 @@ config:
 
 **`default`**: `string`
 
-The behavior of fields that are not set. Available values: `error`, `degrade`. Default value is `error`.
+The behavior of fields that are not set. Available values: `error`, `degrade`. Default value is `error`. With `degrade`, these values are used:
+
+| Field | Value with `degrade` |
+| --- | --- |
+| `privileged-port` | `53` becomes `1053`, `80` becomes `8080`, `443` becomes `8443`, other ports `x + 10000` |
+| `adtp-ftcp` | `fallback-udp` |
+| `tun` | `disable` |
+| `tproxy` | `skip` |
+| `socket-bind` | `ignore` |
+| `icmp` | `local` |
+| `tcp-cc` | `kernel-default` |
 
 **`privileged-port`**: `string` | `object`
 
-How to handle listen ports `< 1024` in `api`, `dns` and `inbounds` without `CAP_NET_BIND_SERVICE`. Accepts `error`, `skip`, a formula string such as `"x + 10000"`, or an object `{ overrides, formula, on-conflict }`.
+How to handle listen ports `< 1024` in `api`, `dns` and `inbounds` without `CAP_NET_BIND_SERVICE`. Accepts `error`, `skip`, a formula string such as `"x + 10000"`, or an object `{ overrides, formula, on-conflict }` with at least one of `overrides` and `formula`. `overrides` lists new ports for single ports; the formula is used for all others.
 
-Formulas are evaluated on integers. They support `x` (alias `port`), `+ - * / %`, parentheses and ternary comparisons (`< <= > >= == != ? :`). The result must be in `1024–65535`. `on-conflict` accepts `error` (default) or `skip`.
+Formulas are evaluated on integers. They support `x` (alias `port`), `+ - * / %`, parentheses and ternary comparisons (`< <= > >= == != ? :`). The new port must be in `1024–65535`. `on-conflict` decides what happens if it is already used in the configuration: `error` (default) or `skip`.
 
 **`adtp-ftcp` / `adtp-ftcp-mimic` / `adtp-ftcp-tun`**: `string` | `object`
 
 How to handle ADTP Fake-TCP when `CAP_BPF`, `CAP_NET_ADMIN`, `/dev/net/tun` or Linux support is missing. `adtp-ftcp` sets the default for both carriers. Available values:
 
 - `error`
-- `fallback-udp`
-- `fallback-tcp`
-- `disable`
+- `fallback-udp`: uses ADTP over UDP.
+- `fallback-tcp`: uses a normal TCP connection. A node without encryption of its own is disabled instead, so that nothing is sent in plaintext.
+- `disable`: leaves out the inbound or disables the outbound.
 
-The object form is `{ action, port }`. `port` is an optional formula for the fallback port, and its result must be in `1–65535`.
+The object form is `{ action, port }`. `port` is an optional formula for the port of `fallback-udp` or `fallback-tcp`, and its result must be in `1–65535`.
 
 **`tun`**: `string`
 
-How to handle TUN when privileges are missing. Available values: `error`, `strip-route`, `disable`. `strip-route` removes the routing options that the host manages when `tun_fd` is inherited from a `VpnService`.
+How to handle TUN when privileges are missing. Available values:
+
+- `error`
+- `strip-route`: only for a device opened by an Android `VpnService`, where the app manages the routes. The route options are removed. Without such a device, it is the same as `error`.
+- `disable`: starts without TUN. With a device from `VpnService`, it is the same as `strip-route`.
 
 **`tproxy`**: `string`
 
@@ -196,17 +213,17 @@ How to handle TPROXY inbounds when privileges are missing. Available values: `er
 
 **`socket-bind`**: `string`
 
-How to handle socket binding options when `CAP_NET_RAW`/`CAP_NET_ADMIN` is missing. Available values: `error`, `ignore`. `ignore` drops `interface-name` and `routing-mark`.
+How to handle `interface-name` without `CAP_NET_RAW` and `routing-mark` without `CAP_NET_ADMIN`, including those of `dns` and `proxy.tun`. Available values: `error`, `ignore`. `ignore` leaves out the option.
 
 **`icmp`**: `string`
 
-How to handle ICMP when privileges are missing. Available values: `error`, `local`, `blackhole`.
+How to handle [`proxy.tun.forward-icmp`](/docs/config/tun/) when privileges are missing. Available values: `error`, `local`, `blackhole`. The last two replace the value of `forward-icmp`.
 
 **`tcp-cc`**: `string`
 
 How to handle `tcp-congestion` on platforms without per-connection TCP congestion control. Available values: `error`, `kernel-default`. Linux and Android support it and fall back when a connection is set up if the algorithm is missing, so this option does not affect them.
 
-> Note: Each fallback produces a structured `RuntimeWarning`. It is printed to stderr during startup and `--check`, logged through `tracing::warn!` (visible in `/logs`), and listed by `GET /warnings`. `GET /configs` also returns `on-unprivileged` and `warnings-count`.
+> Note: Each fallback produces a warning. It is written to the log, printed by `--check` and listed by `GET /warnings`.
 
 ## `config.updates`
 
@@ -242,16 +259,16 @@ The update sources. All are optional and independent of each other.
 
 | Source | Updates |
 | --- | --- |
-| `core` | The core binary |
+| `core` | The core binary. The new one is tested with `--check` first |
 | `geoip` | `geoip.dat` in `data-dir` |
 | `geosite` | `geosite.dat` in `data-dir` |
 | `asn` | `ASN.mmdb` in `data-dir`, for [`IP-ASN`](/docs/config/route/#asn-database) rules. The file must be an uncompressed `.mmdb` |
-| `ui` | The web UI, from a ZIP file |
+| `ui` | The web dashboard in [`api.ui`](/docs/config/api/), from a ZIP file. The directory is replaced, so it must not contain anything else |
 
-- `url`: Required. Must use HTTPS, or HTTP on a loopback address. At most 10 redirects are followed.
+- `url`: Required. Must use HTTPS, or HTTP on a loopback address, and must not contain a user name or password. At most 10 redirects are followed.
 - `enable-auto`: Overrides `updates.enable-auto` for this source.
-- `interval`: The time between updates of this source. Default value is `24h`. Accepts integer seconds or a string with the unit `s`, `m`, `h`, `d` or `w`. The valid range is `1s–365d`.
+- `interval`: The time between updates of this source. Default value is `24h`. Accepts integer seconds or a string with the units `s`, `m`, `h`, `d` and `w`, such as `12h` or `1d12h`. The valid range is `1s–365d`.
 
 A database is checked before it replaces the old file, and the rules are reloaded without closing connections. If a rule needs a database, the file must already exist when the core starts.
 
-> Warning: A hot reload (`PUT /configs`, `POST /restart` or `SIGHUP`) can change `enable-auto` and `interval`. It cannot change the `url` of an active entry.
+> Warning: A hot reload (`PUT /configs`, `POST /restart` or `SIGHUP`) can change `enable-auto` and `interval`. It cannot change a `url`, or add or remove a source; this requires a restart.
