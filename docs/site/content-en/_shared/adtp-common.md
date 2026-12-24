@@ -43,8 +43,8 @@ The FEC settings. Optional. This option is only valid in `fec` mode. Fields:
 - `codec`: `rlc-gf256`, `rs-block`, `xor-tail` or `none`. Default value is `rlc-gf256`.
 - `policy`: `auto`, `fixed` or `off`. Default value is `auto`.
 - `max-window`: the valid range is `1–64`. Default value is `32`.
-- `fixed-redundancy-bps`: default value is `2000`.
-- `fixed-k` / `fixed-m`: only valid when `codec` is `rs-block` and `policy` is `fixed`.
+- `fixed-redundancy-bps`: the redundancy with `policy: fixed`, in hundredths of a percent. The valid range is `0–10000`. Default value is `2000`, which is 20%.
+- `fixed-k` / `fixed-m`: the data and repair packets of each block, for `codec: rs-block` with `policy: fixed`. The defaults are `10` and `3`. Their sum is at most `64`.
 - `recovery`: how redundancy is decided when `policy` is `auto`. Default value is `analytic`. Available values:
   - `analytic`: retransmission only while the sender is backlogged, and the `legacy` rule otherwise.
   - `legacy`: redundancy based on `dial` and the measured loss.
@@ -62,12 +62,12 @@ The congestion control settings. Optional. This option is only valid in `retrans
 - `warm-start`: whether to warm start from the local send history. Default value is `true`.
 - `rx-warm-start`: whether to use the receive history of the reverse direction as a warm start hint. Default value is `true`.
 - `ml-startup`: whether an ML model selects the startup tier dynamically. Default value is `false`. It is only valid with `auto`/`bbr3`, and it disables `startup-overrides`.
-- `up-bps`, `down-bps`: the upload and download rates.
+- `up-bps`, `down-bps`: the upload and download rates for `brutal` and `brutal-guarded`, in bytes per second. The defaults are `13107200` and `26214400`, which is 100 and 200 Mbps in 1024-based units.
 - `guard-delay-ms`: the valid range is `1–5000`. Default value is `45`.
 
 **`mtu`**: `{ initial, max }`
 
-The initial and maximum MTU. Default value is `{ initial: 1380, max: 1460 }`.
+The initial and maximum MTU. Default value is `{ initial: 1380, max: 1460 }`. `initial` is at least `1200`, and `max` at most `9000`.
 
 **`ebpf-iface` / `ebpf-object`**: `string`
 
@@ -87,11 +87,11 @@ The maximum datagram size. Default value is `1200`.
 
 **`keepalive-interval-sec` / `idle-timeout-sec`**: `integer`
 
-The keepalive interval and the idle timeout, in seconds. The defaults are `15` and `120`.
+The keepalive interval and the idle timeout, in seconds. The defaults are `15` and `120`. The interval is `5–120`, and the timeout cannot be shorter than the interval.
 
 **`path-cache-capacity` / `path-cache-ttl-secs`**: `integer`
 
-The capacity and TTL of the path profile cache, which is keyed by peer IP. The TTL is in seconds. The defaults are `256` and `1800`. FEC profiles expire after the TTL.
+The capacity and TTL of the path profile cache, which is keyed by peer IP. The TTL is in seconds. The defaults are `256` and `1800`. A capacity of `0` turns the cache off. FEC profiles expire after the TTL.
 
 **`algo-switch-caps`**: `integer`
 

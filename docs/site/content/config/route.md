@@ -7,17 +7,53 @@ sidebar_position: 9
 
 ```yaml
 route:
-  - 'SLOT,default'
-  - 'LUA,choose.lua,process,DIRECT'
-  - 'AND,((DOMAIN,localhost),(NETWORK,TCP)),default'
-  - 'DST-IP-CIDR,127.0.0.0/8,DIRECT,no-resolve'
-  - 'DST-GEOIP,LAN,DIRECT,no-resolve'
-  - 'GEOSITE,cn,DIRECT'
-  - 'RULE-SET,lists/media.yaml,default,no-resolve'
-  - 'MATCH,default'
+  - 'SLOT,default'                                           # 运行时添加的规则插入此处
+  - 'NETWORK,ICMP,DIRECT'                                    # TCP | UDP | ICMP
+  - 'DST-PORT,80/443/8000-8100,default'                      # 端口与端口段，用 / 分隔
+  - 'SRC-PORT,50000-51000,default'                           # 客户端端口．使用后不再缓存路由结果
+  - 'IN-PORT,1080/2000-2010,default'                         # 入站端口
+  - 'IN-NAME,local-http/local-socks,default'                 # 入站名称
+  - 'IN-USER,alice/bob,default'                              # 已认证用户的名称
+  - 'IN-USER-ID,7/beta,default'                              # 已认证用户的 users[].id
+  - 'IN-INTERFACE,br-lan/eth0,default'                       # 连接进入的网卡
+  - 'DSCP,46/8-10,default'                                   # 0-63，取首个数据包
+  - 'DOMAIN,api.example.org,default,p100:l100MiB2'           # 完整域名．末尾可选：带宽权重与限速
+  - 'DOMAIN-SUFFIX,example.org,default'                      # 域名及其子域名
+  - 'DOMAIN-KEYWORD,tracker,REJECT'                          # 域名中包含的文本
+  - 'DOMAIN-WILDCARD,*.cdn-?.example.org,default'            # * 为任意文本，? 为一个字符
+  - 'DOMAIN-REGEX,^cdn[0-9]+\.example\.org$,default'         # 正则表达式，忽略大小写
+  - 'GEOSITE,category-games@cn,DIRECT'                       # geosite.dat 中的列表．@cn：仅含带此属性的条目
+  - 'SRC-IP-CIDR,192.0.2.0/24,default'                       # 来源 IPv4 网段
+  - 'SRC-IP-CIDR6,2001:db8:1::/48,default'                   # 来源 IPv6 网段
+  - 'SRC-IP-SUFFIX,::aaaa:bbbb:cccc:dddd/64,default'         # 来源 IP 的末尾若干位
+  - 'SRC-IP-ASN,64496,default'                               # 来源 IP 的自治系统．需要 ASN.mmdb
+  - 'SRC-GEOIP,LAN,default'                                  # 来源 IP 的国家或分组
+  - 'DST-IP-CIDR,127.0.0.0/8,DIRECT,no-resolve'              # no-resolve：不为此规则解析域名
+  - 'DST-IP-CIDR6,2001:db8::/32,default,no-resolve'          # 目标 IPv6 网段
+  - 'IP-SUFFIX,::aaaa:bbbb:cccc:dddd/64,default,no-resolve'  # 目标 IP 的末尾若干位
+  - 'IP-VERSION,v6,default,no-resolve'                       # v4 | v6
+  - 'IP-ASN,64496/64500,default,no-resolve'                  # 目标 IP 的自治系统．需要 ASN.mmdb
+  - 'DST-GEOIP,LAN,DIRECT,no-resolve'                        # LAN 或国家代码，如 CN．! 取反
+  - 'UID,1000/2000-2005,default'                             # 本机程序所属用户
+  - 'FWMARK,0x10/100-110,default'                            # 防火墙标记，十进制或十六进制
+  - 'GID,1000/2000-2005,default'                             # 本机程序所属用户组
+  - 'PROCESS-NAME,curl,default'                              # 进程名，Android 上为包名
+  - 'PROCESS-NAME-REGEX,^(curl|wget)$,default'               # 正则表达式，忽略大小写
+  - 'PROCESS-PATH,/usr/bin/firefox,default'                  # 程序的完整路径
+  - 'PROCESS-PATH-REGEX,^/opt/tools/.*$,default'             # 正则表达式，忽略大小写
+  - 'AND,((NETWORK,UDP),(DST-PORT,443)),REJECT'              # 所有条件都命中
+  - 'OR,((DOMAIN,one.test),(DOMAIN,two.test)),default'       # 至少一个条件命中
+  - 'NOT,((NETWORK,TCP)),default'                            # 条件未命中
+  - 'RULE-SET,lists/media.yaml,default,no-resolve'           # 条件文件，全部使用此目标
+  - 'SUB-RULE,(IN-USER,alice),rules/alice.yaml'              # 完整规则文件，条件命中时使用
+  - 'PROTOCOL,ssh/stun,DIRECT'                               # tls | dtls | quic | http | ssh | dns | stun．需要 sniffer
+  - 'LUA,choose.lua,process,default'                         # 脚本．uid 或 process 提供更多字段，可省略
+  - 'MATCH,default'                                          # 其余所有连接．放在最后
 ```
 
-`route` 是必填的非空数组．规则按声明顺序匹配，采用首条命中的规则．全部未命中时拒绝连接．本地 Geo 数据与 `RULE-SET` 在编译规则时载入，匹配过程不读取磁盘．
+`route` 是必填的非空数组．规则按声明顺序匹配，采用首条命中的规则．全部未命中时拒绝连接．示例列出了全部规则类型，实际使用时只需写入需要的几条．
+
+`RULE-SET`、`SUB-RULE` 文件和脚本在启动时读取．GeoIP、GeoSite 和 ASN 数据默认在连接首次用到时载入，可通过 [`perf.route`](/docs/config/perf/#perf-route) 修改．
 
 ## 规则语法
 
@@ -37,7 +73,7 @@ route:
 | `IP-ASN` / `SRC-IP-ASN` | `IP-ASN,13335/15169,proxy,no-resolve` | 自治系统号；需要 [ASN 数据库](#asn-shu-ju-ku) |
 | `DST-GEOIP` | `DST-GEOIP,CN,DIRECT,no-resolve` | 内置 `LAN`；其余查 `geoip.dat` / MMDB；`!` 取反 |
 | `SRC-GEOIP` | `SRC-GEOIP,LAN,DIRECT` | 源 IP 分组 |
-| `GEOSITE` | `GEOSITE,video@cn@!ads,proxy` | `geosite.dat`；支持 `@attr`/`@!attr` 与 `!` 取反 |
+| `GEOSITE` | `GEOSITE,category-games@cn,proxy` | `geosite.dat`；支持 `@attr`/`@!attr` 与 `!` 取反 |
 | `DST-PORT` / `SRC-PORT` | `DST-PORT,80/443/8000-8100,proxy` | 单端口、闭区间、`/` 分隔 |
 | `IN-PORT` | `IN-PORT,1080/2000-2010,proxy` | 入站端口．一个入站可以监听[多个端口](/docs/config/inbounds/#duo-ge-duan-kou) |
 | `IN-INTERFACE` | `IN-INTERFACE,br-lan/eth0,proxy` | 连接进入的网卡．见[连接来源](#lian-jie-lai-yuan) |
@@ -59,30 +95,88 @@ route:
 | `SLOT` | `SLOT,default` | `route.db` 动态规则插入锚点（`^[A-Za-z0-9_.-]{1,64}$`） |
 | `MATCH` | `MATCH,DIRECT` | 顶层兜底规则 |
 
-还原 Fake-IP 后如果没有真实 IP，`DST-GEOIP` 和 `DST-IP-CIDR` 不会命中，也不会触发额外的 DNS 解析．
+目标是域名时（包括由 Fake-IP 还原的域名），`DST-GEOIP`、`DST-IP-CIDR` 等目标 IP 规则会先解析该域名，每个连接最多解析一次．解析失败，或规则带有 `no-resolve` 且尚无真实 IP 时，规则不会命中．
 
-`DST-GEOIP` 依次查找 `geoip.dat`、`Country.mmdb`、`GeoLite2-Country.mmdb`、`GeoIP2-Country.mmdb` 和 `geoip.mmdb`．
+`DST-GEOIP` 和 `SRC-GEOIP` 先在 `data-dir` 的 `geoip.dat` 中查找分组，找不到时使用以下文件中第一个存在的：`Country.mmdb`、`GeoLite2-Country.mmdb`、`GeoIP2-Country.mmdb`、`geoip.mmdb`．
 
 `PROCESS-PATH` 和 `PROCESS-PATH-REGEX` 在 Android 上可以写入配置，但不会命中．
 
 任意顶层规则可在 `TARGET` 后附加带宽权重与限速，例如 `DOMAIN,api.example.org,proxy,p100:l100MiB2`，见 [qos / 带宽调度](/docs/config/qos/)。
 
+## 何时检查规则
+
+每个连接只检查一次规则，而不是每个数据包都检查．之后的数据包都使用同一出站．
+
+![TCP 连接与 UDP 会话的开始和结束](/diagrams/route-sessions.svg)
+
+| | TCP 连接 | UDP 会话 |
+| --- | --- | --- |
+| 识别依据 | `源 IP` `源端口` `目标 IP` `目标端口` | `源 IP` `源端口` `目标 IP` `目标端口` |
+| 开始 | `SYN` | 第一个使用新组合的数据包 |
+| 结束 | 双方发送 `FIN`，或任意一方发送 `RST` | 双向都没有数据包的时间达到 [`udp-session-idle-secs`](/docs/config/perf/#udp-session-idle-secs) |
+
+应用从同一端口向三台服务器发送 UDP 时，会有三个会话．每个会话单独检查规则，可以使用不同的出站．使用 `DIRECT` 时，它们通常仍共用一个对外端口（FullCone NAT）．
+
+[`forward-icmp`](/docs/config/tun/#forward-icmp) 为 `proxy` 时，经过 TUN 的每个 ping 都会检查规则．
+
+### UDP 端口复用
+
+UDP 没有表示会话开始或结束的信号，因此以下两种情况无法区分：
+
+- 应用关闭端口后，另一个应用在会话过期前用同一端口访问同一目标．其数据包会进入旧会话，并沿用旧会话的出站．
+- 两个套接字通过 `SO_REUSEPORT` 共用端口，并访问同一目标．它们属于同一会话．在 Linux 上，有多个套接字符合时进程视为未知，因此 `PROCESS-*`、`UID` 和 `GID` 规则不会命中．
+
+目标不同时不会混淆．在 `hy2` 中，客户端还会发送会话 ID，因此端口相同的两个应用也能区分．
+
+### 不经过 `route` 的流量
+
+- 绕过 TUN 的流量，例如 `route-exclude-address`、`exclude-uid`，以及默认情况下的局域网流量．
+- 由内核直接应答的 DNS 查询，参见 [`enable-dns-hijack`](/docs/config/dns/)．内核自身向 `ns` 发出的查询由 [`dns-route`](/docs/config/dns/#dns-route) 决定出站．
+- 内核自身的连接，例如到代理服务器的连接．
+
+通过 API 修改规则后，已有连接保持原来的出站．在组中选择其他出站时，已有连接的处理方式由 [`switch-behavior`](/docs/config/group/) 决定．
+
 ## 顺序与速度
 
 第一条命中的规则决定结果．只有当连接匹配到需要某项信息的规则时，才会查询该信息，因此应将不需要查询的规则放在前面：
 
-| 规则 | 查询 |
-| --- | --- |
-| 域名、端口、入站、只含域名的 `RULE-SET`、带 `no-resolve` 的目标 IP | 无 |
-| `UID`、`FWMARK` | 本机套接字 |
-| `PROCESS-*`、`GID` | 本机套接字，然后是其进程 |
-| `GEOSITE`、`DST-GEOIP`、`IP-ASN` | 无，但第一个连接会加载数据 |
-| `PROTOCOL`、`LUA` | 客户端的首批数据（启用 `sniffer.enable` 时） |
-| 不带 `no-resolve` 的目标 IP | DNS（目标为域名时） |
+| 规则 | 查询 | 过程 |
+| --- | --- | --- |
+| 域名、端口、入站、只含域名的 `RULE-SET`、带 `no-resolve` 的目标 IP | `none` | 只比较已知信息 |
+| `UID`、`FWMARK` | `find-socket` | 查找本机套接字 |
+| `GID` | `find-socket`，不使用 eBPF 时还需要 `find-process` | 查找套接字，必要时再查找其进程 |
+| `PROCESS-*` | `find-socket`、`find-process` | 查找套接字，然后查找其进程 |
+| `GEOSITE` | `none`，需先 `load-geosite` | 第一个连接会加载数据 |
+| `DST-GEOIP`、`SRC-GEOIP` | `none`，需先 `load-geoip` | 第一个连接会加载数据 |
+| `IP-ASN`、`SRC-IP-ASN` | `none`，需先 `load-asndata` | 第一个连接会加载数据 |
+| `PROTOCOL`，客户端先发送数据：`tls`、`http`、`ssh`、`quic`、`dtls`、`dns`、`stun` | `sniff` | 读取客户端本来就会发送的首段数据 |
+| `PROTOCOL`，[服务器先发送数据](#shui-xian-fa-song-shu-ju)：FTP、SMTP、MySQL 等 | `sniff`、`find-server-first-protocol` | 等待客户端并不会发送的数据，然后不命中 |
+| `LUA` | 与 `PROTOCOL` 相同．带 `uid` 时还需要 `find-socket`，带 `process` 时还需要 `find-process` | 运行脚本 |
+| 不带 `no-resolve` 的目标 IP | DNS | 目标为域名时查询其 IP |
+
+`none` 表示不查询．`sniff` 表示由[嗅探器](/docs/config/sniffer/#xie-yi-shi-bie-fang-shi)读取客户端的首段数据，需要启用 `sniffer.enable`．其他名称是 [`perf.route`](/docs/config/perf/#perf-route) 和 [`perf.sniff`](/docs/config/perf/#perf-sniff) 中的选项，可以修改各项查询的时机．
+
+`PROTOCOL` 规则是否等待取决于连接，而不是规则中的协议：`PROTOCOL,tls` 在 SMTP 连接上也会等待，因为 calibox 无法预知客户端不会发送数据．设置 `find-server-first-protocol: off` 后不再等待，但 `PROTOCOL` 规则永远不会命中．
 
 逻辑规则内部的顺序没有影响：`AND,((PROCESS-NAME,curl),(DST-PORT,443))` 只在端口为 443 时查询进程．大量的 `DOMAIN`、`DOMAIN-SUFFIX` 或 `PROCESS-*` 规则与单条规则速度相近．
 
-[`perf.route`](/docs/config/perf/#perf-route) 列出了每种规则需要查询或加载的信息，并可以修改．
+### 套接字与进程查找
+
+在 Linux 上，使用 eBPF 时两种查找都更快：
+
+| | 不使用 eBPF | 使用 eBPF |
+| --- | --- | --- |
+| `find-socket` | 通过 netlink 询问系统内核，得到 UID 和标记 | 读取 eBPF 程序在套接字打开时的记录，得到 UID、GID 和标记 |
+| `find-process` | 在 `/proc` 中搜索打开该套接字的进程，得到名称、路径和 GID | 记录中已有进程．名称和路径只从 `/proc` 读取一次，之后直接使用 |
+| 两者合计耗时 | 约 `10`–`16` 毫秒 | 约 `2`–`4` 微秒 |
+
+需要查找时，calibox 会自动加载 eBPF 程序．以下情况使用较慢的方式：
+
+- 系统内核或权限不满足[要求](/docs/config/perf/#ebpf-jin-cheng-cha-zhao)；
+- 套接字在程序加载之前已经打开；
+- calibox 运行在有独立 PID 命名空间的容器中．
+
+Android 改为询问系统，不使用 eBPF．macOS 和 Windows 不支持这两种查找，因此 `UID`、`GID` 和 `PROCESS-*` 规则永远不会命中．
 
 ### 缓存
 
@@ -132,9 +226,21 @@ payload:
 `PROTOCOL` 需要启用 [`sniffer.enable`](/docs/config/sniffer/)，否则永远不会命中．
 
 - 连接匹配到此类规则或 `LUA` 规则时，会检查其首批数据，不限端口．可以通过 [`perf.sniff`](/docs/config/perf/#perf-sniff) 修改．`sniffer.sniff` 只限制在哪些端口读取域名．`skip-src-address` 和 `skip-dst-address` 仍然生效．
-- TCP 可识别 `tls`、`http`、`ssh` 和 `dns`，UDP 可识别 `quic`、`dtls` 和 `dns`，两者都可识别 `stun`．
-- 由服务端先发送数据的连接匹配到此类规则时需要等待．在此类协议的[常用端口](/docs/config/sniffer/#mo-ren-xie-yi-yu-zhi-xing-shun-xu)上约等待 `10` 毫秒，在其他端口上等待 `sniffer.timeout`（默认 `100` 毫秒）．SSH 客户端通常先发送数据，不需要等待．要避免等待，可以用前面的规则决定这些连接，例如 `DST-PORT,25/3306,DIRECT`．
+- TCP 可识别 `tls`、`http`、`ssh` 和 `dns`，UDP 可识别 `quic`、`dtls` 和 `dns`，两者都可识别 `stun`．参见[协议识别方式](/docs/config/sniffer/#xie-yi-shi-bie-fang-shi)．由服务器先发送数据的协议无法识别，例如 FTP 和 SMTP．
 - 由内核直接应答的 DNS 查询（`dns.enable-dns-hijack`）不会进入 `route`．
+
+### 谁先发送数据
+
+在连接服务器之前，calibox 只能读取客户端发送的数据．如果客户端在等待服务器，就没有数据可读：
+
+| 先发送的一方 | 协议 | 匹配到 `PROTOCOL` 或 `LUA` 规则时 |
+| --- | --- | --- |
+| 客户端 | `tls`、`http`、`quic`、`dtls`、`dns`、`stun` | 可以识别，无需等待 |
+| 双方 | `ssh` | 可以识别，无需等待．服务器往往先发送版本行，但常见客户端不等待它就会发送自己的版本行 |
+| 服务器 | FTP（`21`）、Telnet（`23`）、SMTP（`25`、`587`、`2525`）、POP3（`110`）、NNTP（`119`）、IMAP（`143`）、MySQL（`3306`）、VNC（`5900–5909`） | 无法识别，等待约 `10` 毫秒 |
+| 服务器，使用其他端口 | 同上 | 无法识别，等待 `sniffer.timeout`，默认 `100` 毫秒 |
+
+要避免等待，可以用前面的规则决定这些连接，例如 `DST-PORT,21/25/3306,DIRECT`．
 
 ## ASN 数据库
 

@@ -6,17 +6,17 @@ sidebar_position: 14
 # inbounds / 入站
 
 ```yaml
-inbounds:
-  - name: local-mixed
-    type: mixed
-    listen: '127.0.0.1:17897'
-    interface-name: eth0
-    users:
-      - username: my-username
-        password: my-password
+inbounds:                        # 必填，至少一个入站
+  - name: local-mixed            # 名称，不能重复，供 IN-NAME 规则引用．必填
+    type: mixed                  # 下表中的一种类型．必填
+    listen: '127.0.0.1:17897'    # IP:port 或列表，可以写多个端口．必填
+    # interface-name: eth0       # 绑定网卡．默认：不绑定
+    # users:                     # 允许连接的用户，字段取决于类型
+    #   - username: my-username  # 用于 http、https、socks5 和 mixed
+    #     password: my-password  # 不能为空
 ```
 
-`inbounds` 是必填的非空数组，定义所有入站监听器．遇到未知字段会报错，并且不接受 `bind-address`．
+入站监听器列表．必填，不能为空．遇到未知字段会报错．`bind-address`、`routing-mark` 和 `dialer-proxy` 只能用于出站．
 
 | `type` | 文档 |
 | --- | --- |

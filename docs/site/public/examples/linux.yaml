@@ -1025,9 +1025,11 @@ route:                                          # 路由规则列表（从上到
   # - 'DST-IP-CIDR6,2001:db8::/32,default,no-resolve' # [可选] 目标 IPv6 CIDR 匹配
   # - 'SRC-IP-CIDR,192.0.2.0/24,default'        # [可选] 客户端源 IPv4 CIDR 匹配
   # - 'SRC-IP-CIDR6,fd00::/8,default'           # [可选] 客户端源 IPv6 CIDR 匹配
-  # - 'IP-SUFFIX,::aaaa:bbbb:cccc:dddd/64,default' # [可选] 目标 IP 末尾若干位匹配（源 IP 用 SRC-IP-SUFFIX）
+  # - 'IP-SUFFIX,::aaaa:bbbb:cccc:dddd/64,default' # [可选] 目标 IP 末尾若干位匹配
+  # - 'SRC-IP-SUFFIX,::aaaa:bbbb:cccc:dddd/64,default' # [可选] 客户端源 IP 末尾若干位匹配
   # - 'IP-VERSION,v6,default,no-resolve'        # [可选] 目标 IP 版本匹配：v4 | v6
-  # - 'IP-ASN,13335/15169,default,no-resolve'   # [可选] 自治系统号匹配（data-dir 中需要 ASN.mmdb；源 IP 用 SRC-IP-ASN）
+  # - 'IP-ASN,13335/15169,default,no-resolve'   # [可选] 自治系统号匹配（data-dir 中需要 ASN.mmdb）
+  # - 'SRC-IP-ASN,13335,default'                # [可选] 客户端源 IP 的自治系统号匹配（data-dir 中需要 ASN.mmdb）
   # - 'UID,1000/2000-2005,default'              # [可选] 本地套接字所属 UID 匹配（支持单值、闭区间与 / 分隔列表；原始 TUN ICMP 无法反查 UID）
   # - 'GID,1000/2000-2005,default'              # [可选] 本机进程用户组匹配 [hidepid 下跨 UID 需 root]
   # - 'PROCESS-NAME,curl,default'               # [可选] 本地进程名精确匹配 [hidepid 下跨 UID 需 root]
@@ -1049,7 +1051,7 @@ route:                                          # 路由规则列表（从上到
   # - 'NOT,((NETWORK,TCP)),default'             # [可选] 逻辑非规则（仅允许单个子条件）
   # - 'DST-GEOIP,LAN,DIRECT,no-resolve'             # [可选] 目标 IP 地理/内网分组匹配（LAN 内置，国家码需 GeoIP.dat 或 MMDB，前缀 ! 取反）
   # - 'SRC-GEOIP,LAN,default'                   # [可选] 客户端源 IP 地理/内网分组匹配
-  # - 'GEOSITE,video@cn@!ads,default'           # [可选] GeoSite 域名集匹配（需 GeoSite.dat，支持 @属性 与 @!排除属性，前缀 ! 整体取反）
+  # - 'GEOSITE,category-games@cn,default'       # [可选] GeoSite 域名集匹配（需 GeoSite.dat，支持 @属性 与 @!排除属性，前缀 ! 整体取反）
   # - 'RULE-SET,lists/media.yaml,default,no-resolve' # [可选] 外部规则集文件匹配（相对 data-dir，文件支持 payload: [...]、YAML 数组或纯文本行，禁止嵌套 RULE-SET）
   # - 'SUB-RULE,(IN-USER,alice),rules/alice.yaml' # [可选] 条件命中时匹配文件中的完整规则（相对 data-dir）；全部未命中则继续向下
   - 'MATCH,default'                             # 兜底全匹配规则（置于末尾；省略且未命中任何规则时连接将被拒绝）

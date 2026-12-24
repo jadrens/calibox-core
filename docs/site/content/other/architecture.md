@@ -5,7 +5,7 @@ sidebar_position: 4
 
 # 架构与构建
 
-`calibox-core` 使用 Rust 2024 Edition 编写，由 24 个独立 crate（`crates/*`）与 1 个根装配包（`src/`）组成．各 crate 共用的 ABI 定义在 `crates/core/src/lib.rs` 中，包括 `Flow`、`Stream` 和 `Handler`．
+`calibox-core` 使用 Rust 2024 Edition 编写，由 `crates/` 下的 26 个 crate 和 `src/` 中的根 crate 组成．各 crate 共用的类型（`Flow`、`Stream`、`Handler`）定义在 `crates/core/src/lib.rs` 中．
 
 ## 数据流
 
@@ -16,21 +16,32 @@ Client / Kernel
        ▼
      Engine
        1. Fake-IP or redir-host restore
-       2. Sniffer (HTTP / TLS / QUIC)
-       3. UID / process lookup (strict / always)
-       4. Route / LuaJIT (first-match)
-       5. Group resolve (select / dialer)
-       6. MITM (matched hosts only)
+       2. Sniffer: domain (HTTP / TLS / QUIC)
+       3. Route rules / LuaJIT, first match, with lookups on demand
+       4. Group resolve (select)
+       5. MITM / capture, if turned on
+       6. Dial, through the dialer-proxy chain; QoS, quota and traffic counters
        ▼
-     DIRECT (SO_MARK=2026) | REJECT | Proxy Outbounds (ss/ss2022/hy2/vless/wireguard/tailscale)
+     DIRECT | REJECT | Outbounds (http(s) / socks5 / ss / ss2022 / hy2 / vless / adtp / wireguard / tailscale / direct-lab)
 ```
+
+第 3 步中，只有连接走到需要某项信息的规则时，才会去查询：
+
+| 规则需要 | 处理 |
+| --- | --- |
+| 进程、UID、GID 或 mark | 通过 eBPF 或 `/proc` 查找 |
+| GeoIP、GeoSite 或 ASN 数据 | 从文件载入，只载入一次 |
+| 协议 | 从客户端最先发送的数据中识别 |
+| 域名的 IP | DNS 查询，最长 5 秒 |
+
+可以用 [`perf.route`](/docs/config/perf/#perf-route) 和 [`perf.sniff`](/docs/config/perf/#perf-sniff) 修改．`global` 和 `direct` 模式不使用规则．
 
 ## Crate 分层
 
 | 层级 | Crates | 说明 |
 | --- | --- | --- |
-| L0 契约与独立内核 | `calibox-transport` (`crates/core`), `calibox-reality`, `calibox-group`, `calibox-sniffer`, `calibox-route`, `calibox-qos`, `calibox-mitm`, `calibox-webapi` | 共享 ABI、REALITY、策略组、嗅探、规则/LuaJIT、MITM、控制器 |
-| L1 平台与基础传输 | `calibox-linux`, `calibox-tun`, `calibox-proxy`, `calibox-dns`, `calibox-hy2`, `calibox-adtp`, `calibox-wireguard`, `calibox-tailscale`, `calibox-bpf`, `calibox-tcp-cc`, `calibox-sock-owner` | Linux 能力、TUN/Netlink、本地代理、DNS、HY2、ADTP、WireGuard、Tailscale、eBPF |
+| L0 共享类型与独立模块 | `calibox-transport` (`crates/core`), `calibox-reality`, `calibox-group`, `calibox-sniffer`, `calibox-route`, `calibox-qos`, `calibox-mitm`, `calibox-webapi`, `calibox-convert` | 共享类型、REALITY、策略组、嗅探、规则与 LuaJIT、带宽与优先级、MITM 与抓包、WebAPI、转换 Clash、Xray 和 sing-box 配置 |
+| L1 平台与基础传输 | `calibox-linux`, `calibox-tun`, `calibox-proxy`, `calibox-dns`, `calibox-hy2`, `calibox-adtp`, `calibox-wireguard`, `calibox-tailscale`, `calibox-bpf`, `calibox-tcp-cc`, `calibox-sock-owner`, `calibox-direct-lab` | Linux 套接字与能力、TUN、HTTP 与 SOCKS5、DNS、HY2、ADTP、WireGuard、Tailscale、eBPF 加载、拥塞控制与进程查找、`direct-lab` |
 | L2 配置与复合协议 | `calibox-config`, `calibox-dirtls`, `calibox-ss` | 15 块 YAML 模型、VLESS/DirTLS/XHTTP、SS/SS2022 |
 | L3 协议装配 | `calibox-inbound`, `calibox-outbound` | 入站监听工厂（含 `tproxy`）、出站构造与拨号链注入 |
 | L4 根运行时 | `calibox-core` (`src/`) | 引擎、热重载、拨号调度、计量、SQLite 状态、CLI、Android C ABI |
@@ -38,9 +49,10 @@ Client / Kernel
 运行时遵循以下规则：
 
 - 代理拨号失败时不会回退到 `DIRECT`．
-- `dialer-proxy` 链路的最大长度为 `16`．转发时读取快照，不加锁．重载时只复用路径未变的节点．
-- 在 Unix 上遇到 `EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM` 时，进入 250 ms 的退避窗口．已有连接不受影响．
-- 在 Linux 上，裸 `DIRECT` TCP 与符合条件的 DirTLS 流使用 `splice(2)` 零拷贝转发．
+- `dialer-proxy` 链路最多 `16` 个节点．转发时读取快照，不加锁．重载时只复用链路未变的节点．
+- 在 Unix 上遇到 `EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM` 时，暂停接受和建立新连接 250 ms．已有连接不受影响．
+- 在 Linux 上，普通的 `DIRECT` TCP 和符合条件的 DirTLS 连接用 `splice(2)` 转发，不复制数据．
+- 开启 TUN 的 `auto-route` 或 `auto-redirect` 时，核心的所有套接字都带有标记 `2026`（`routing-mark`），使自身流量不会再次进入 TUN．
 
 ## Linux Capabilities 矩阵
 
@@ -52,7 +64,7 @@ Client / Kernel
 | `routing-mark`（`SO_MARK`） | `CAP_NET_ADMIN` 或 `CAP_NET_RAW` |
 | `proxy.tun` 自建设备 / `auto-route` / `auto-redirect` / `tproxy` / `adtp-ftcp-tun` | `CAP_NET_ADMIN` |
 | `adtp-ftcp-mimic`（eBPF `TCX`/`XDP`） | `CAP_BPF` + `CAP_NET_ADMIN`（+ `CAP_NET_RAW`） |
-| `cb_bbr*` / `cb_brutal` (eBPF `struct_ops`) | root, `CAP_BPF` + `CAP_PERFMON` + `CAP_NET_ADMIN` |
+| `cb_bbr*` / `cb_brutal`（eBPF `struct_ops`） | `CAP_BPF` + `CAP_PERFMON` + `CAP_NET_ADMIN` |
 | eBPF 进程查找（[`perf.route`](/docs/config/perf/#perf-route)） | `CAP_BPF` + `CAP_PERFMON` + `CAP_NET_ADMIN` |
 | 其他用户的进程名 | `CAP_SYS_PTRACE`（无 eBPF 时另需 `CAP_DAC_READ_SEARCH`） |
 
@@ -65,9 +77,10 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
 ExecStartPre=/usr/local/bin/calibox-core --check -c /etc/calibox/config.yaml
 ExecStart=/usr/local/bin/calibox-core -c /etc/calibox/config.yaml
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_BPF CAP_PERFMON
@@ -78,12 +91,16 @@ LimitNOFILE=1048576
 WantedBy=multi-user.target
 ```
 
+- 使用 `Type=notify` 时，核心会通知 systemd 自己已就绪、正在重载或正在退出．
+- `systemctl reload` 重新读取配置文件．重载和 [`POST /restart`](/docs/other/webapi/system/#post-restart) 之后，进程 ID 不变．
+- 如果规则或统计需要其他用户的进程名，在两行能力设置中都加上 `CAP_SYS_PTRACE`．
+
 ## 构建
 
-根 `Cargo.toml` 的 release profile 设置了 `lto = "thin"`、`codegen-units = 1` 和 `strip = "symbols"`．
+release profile 设置了 `lto = "thin"`、`codegen-units = 1` 和 `strip = "symbols"`．本地测试可以用 `--profile release-fast`，它不做 LTO，编译更快．
 
 ```sh
-# 静态 Linux x86-64 musl（无 glibc 版本依赖）
+# 静态 Linux x86-64 musl，不依赖 glibc
 rustup target add x86_64-unknown-linux-musl
 systemd-run --user --scope -p CPUQuota=1280% -p MemoryHigh=75% -p MemoryMax=80% \
   env REALGCC=/usr/bin/gcc CC_x86_64_unknown_linux_musl=musl-gcc \

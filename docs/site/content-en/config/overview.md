@@ -1127,9 +1127,11 @@ route:                                          # Route rule list (first match f
   # - 'DST-IP-CIDR6,2001:db8::/32,default,no-resolve' # [optional] Destination IPv6 CIDR match
   # - 'SRC-IP-CIDR,192.0.2.0/24,default'        # [optional] Client source IPv4 CIDR match
   # - 'SRC-IP-CIDR6,fd00::/8,default'           # [optional] Client source IPv6 CIDR match
-  # - 'IP-SUFFIX,::aaaa:bbbb:cccc:dddd/64,default' # [optional] Match on the last bits of the destination IP (also SRC-IP-SUFFIX)
+  # - 'IP-SUFFIX,::aaaa:bbbb:cccc:dddd/64,default' # [optional] Match on the last bits of the destination IP
+  # - 'SRC-IP-SUFFIX,::aaaa:bbbb:cccc:dddd/64,default' # [optional] Match on the last bits of the client source IP
   # - 'IP-VERSION,v6,default,no-resolve'        # [optional] Destination IP version match: v4 | v6
-  # - 'IP-ASN,13335/15169,default,no-resolve'   # [optional] Autonomous system match (needs ASN.mmdb in data-dir; also SRC-IP-ASN)
+  # - 'IP-ASN,13335/15169,default,no-resolve'   # [optional] Autonomous system match (needs ASN.mmdb in data-dir)
+  # - 'SRC-IP-ASN,13335,default'                # [optional] Autonomous system match of the client source IP (needs ASN.mmdb in data-dir)
   # - 'UID,1000/2000-2005,default'              # [optional] Local socket owner UID match (single values, inclusive ranges and /-separated lists; UID cannot be looked up for raw TUN ICMP)
   # - 'GID,1000/2000-2005,default'              # [optional] Group match of the local process [cross-UID under hidepid requires root]
   # - 'PROCESS-NAME,curl,default'               # [optional] Exact local process name match [cross-UID under hidepid requires root]
@@ -1151,7 +1153,7 @@ route:                                          # Route rule list (first match f
   # - 'NOT,((NETWORK,TCP)),default'             # [optional] Logical NOT rule (exactly one sub-condition allowed)
   # - 'DST-GEOIP,LAN,DIRECT,no-resolve'             # [optional] Destination IP geo / private-network group match (LAN built in; country codes need GeoIP.dat or MMDB; prefix ! negates)
   # - 'SRC-GEOIP,LAN,default'                   # [optional] Client source IP geo / private-network group match
-  # - 'GEOSITE,video@cn@!ads,default'           # [optional] GeoSite domain set match (needs GeoSite.dat; supports @attr and @!excluded-attr; prefix ! negates the whole)
+  # - 'GEOSITE,category-games@cn,default'       # [optional] GeoSite domain set match (needs GeoSite.dat; supports @attr and @!excluded-attr; prefix ! negates the whole)
   # - 'RULE-SET,lists/media.yaml,default,no-resolve' # [optional] External rule-set file match (relative to data-dir; file may be payload: [...], a YAML array or plain-text lines; nested RULE-SET not allowed)
   # - 'SUB-RULE,(IN-USER,alice),rules/alice.yaml' # [optional] If the condition matches, check the complete rules in a file (relative to data-dir); continues below if none matches
   - 'MATCH,default'                             # Catch-all rule (place last; if omitted and nothing matches, the connection is rejected)

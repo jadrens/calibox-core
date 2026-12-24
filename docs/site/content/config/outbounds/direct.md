@@ -10,22 +10,15 @@ tag: outbounds
 
 ```yaml
 outbounds:
-  - name: DIRECT
-    type: direct
-    # interface-name: eth0      # 绑定网卡
-    # bind-address: 192.0.2.10  # 或 [ipv4, ipv6]
-    # routing-mark: 100         # SO_MARK
-    enable-tfo: false
-    happy-eyeballs:
-      enable: true
-      try-delay-ms: 250
-      enable-prioritize-ipv6: true
-      interleave: 1
-      max-concurrent-try: 4
-    # tcp-congestion:           # 直连 TCP 的拥塞控制
-    #   algorithm: bbr
-    #   bbr-profile: aggressive
-    #   warm-start: false
+  - name: DIRECT                                # 名称，不能重复，DIRECT 覆盖内置节点．必填
+    type: direct                                # 必填
+    <!-- quote: yaml-bind -->
+    # enable-tfo: false                         # TCP Fast Open，仅 Linux 和 Android．默认：false
+    <!-- quote: yaml-happy-eyeballs -->
+
+    # tcp-congestion:                       # 默认：系统设置
+    #   algorithm: bbr                      # bbr | brutal | system．默认：bbr
+    <!-- quote: yaml-tcp-congestion -->
 ```
 
 使用物理套接字直接连接目标．解析域名时先查 `dns.hosts`，再查 `dns.ns`．`dns.ns` 为空时使用系统解析器．解析结果中的 Fake-IP 网段地址会被过滤．

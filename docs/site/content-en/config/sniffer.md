@@ -7,25 +7,25 @@ sidebar_position: 11
 
 ```yaml
 sniffer:
-  enable: true
-  enable-parse-pure-ip: true
-  enable-force-dns-mapping: true
-  enable-override-destination: true
-  timeout: 100
-  sniff:
-    http:
-      ports: [80, '8080-8880']
-      enable-override-destination: false
-    tls:
-      ports: [443, 8443]
-      enable-override-destination: true
-    quic:
-      ports: [443, 8443]
-      enable-override-destination: true
-  force-domain: ['+.example.org']
-  skip-domain: ['*.push.example.com']
-  skip-src-address: ['192.168.0.3/32']
-  skip-dst-address: ['192.168.0.4/32']
+  enable: true                             # Read domains from the first packets. Default: false
+  # enable-override-destination: true      # Connect to the domain found, not to the IP. Default: true
+  # enable-parse-pure-ip: true             # Sniff connections to an IP without a known domain. Default: true
+  # enable-force-dns-mapping: true         # Sniff even if the built-in DNS knows the domain. Default: true
+  # timeout: 100                           # Milliseconds to wait for data, 1-10000. Default: 100
+  # sniff:                                 # Only the protocols listed here. Default: these three
+  #   http:
+  #     ports: [80, '8080-8880']           # Default: [80, '8080-8880']
+  #     enable-override-destination: true  # Default: same as above
+  #   tls:
+  #     ports: [443, 8443]                 # Default: [443, 8443]
+  #     enable-override-destination: true  # Default: same as above
+  #   quic:
+  #     ports: [443, 8443]                 # Default: [443, 8443]
+  #     enable-override-destination: true  # Default: same as above
+  # force-domain: ['+.example.org']        # Always sniff these domains. Default: []
+  # skip-domain: ['*.push.example.com']    # Never sniff or use these domains. Default: []
+  # skip-src-address: ['192.0.2.3/32']     # Clients that are not sniffed. Default: []
+  # skip-dst-address: ['198.51.100.4/32']  # Destinations that are not sniffed. Default: []
 ```
 
 Reads the domain name from the first packets of a TCP or UDP flow. The sources are the HTTP `Host` header, the TLS SNI and the QUIC Initial SNI. The domain is used for routing and can also replace the destination.
@@ -56,11 +56,11 @@ The protocols to sniff. Optional. If not specified, the defaults below are used.
 
 **`force-domain`**: `list of strings`
 
-Domains that are always sniffed. Default value is `[]`. Supports exact names, `*.` and `+.` patterns.
+Domains that are always sniffed, whatever `enable-parse-pure-ip` and `enable-force-dns-mapping` are. This includes connections for which the app itself sent the domain, for example through SOCKS5; these are not sniffed otherwise. The ports and the `skip-*` options still apply. Default value is `[]`. Supports exact names, `*.` and `+.` patterns.
 
 **`skip-domain`**: `list of strings`
 
-Domains excluded from sniffing and destination override. Default value is `[]`.
+Domains excluded from sniffing. If the sniffer finds one of them, the result is not used. Default value is `[]`. The patterns are the same.
 
 **`skip-src-address` / `skip-dst-address`**: `list of strings`
 
@@ -83,6 +83,52 @@ The ports to sniff. Each item is an integer or a range written as `'start-end'`.
 **`enable-override-destination`**: `boolean`
 
 Overrides the top-level setting for this protocol. Optional.
+
+## How It Works
+
+A TCP connection only carries data after the handshake. calibox therefore accepts the connection of the app itself, reads the first data, and only then connects to the server. These are two separate TCP connections.
+
+![How a TCP connection is sniffed](/diagrams/en/sniffer-tcp.svg)
+
+| Protocol | The domain is read from | Why it is readable |
+| --- | --- | --- |
+| HTTP | The `Host` header | HTTP is not encrypted |
+| TLS | The SNI in the `ClientHello` | It is sent before the encryption starts |
+| QUIC | The SNI in the first packets | Their key can be derived from the packet itself |
+
+- QUIC uses UDP, so there is no handshake to accept. The first packets are held back, read and then forwarded.
+- An app that uses calibox as an HTTP or SOCKS5 proxy only sends data after a success reply. For a sniffed connection, calibox sends that reply before it connects to the server.
+- If the server of a sniffed connection cannot be reached, the app therefore sees a connection that opens and then closes, not an error reply.
+- If no domain is found before `timeout`, the connection continues with the address the app used.
+- With ECH, the real domain is encrypted. The sniffer only finds the public name in the outer `ClientHello`.
+
+## How Protocols Are Recognized
+
+The port does not matter. The core compares the first bytes that the client sends with a fixed pattern. These names can be used in [`PROTOCOL`](/docs/config/route/#protocol-detection) rules.
+
+![TCP: how the protocol is recognized](/diagrams/en/sniffer-detect-tcp.svg)
+
+![UDP: how the protocol is recognized](/diagrams/en/sniffer-detect-udp.svg)
+
+The domain of `tls`, `http` and `quic` is only read on the ports in [`sniffer.sniff`](#sniffer-sniff).
+
+| Protocol | Over | The first data must be | First bytes |
+| --- | --- | --- | --- |
+| `tls` | TCP | A handshake record with a `ClientHello` | `16 03 ?? ?? ?? 01` |
+| `ssh` | TCP | The version line of the client | `SSH-` |
+| `http` | TCP | A method and a space, or the HTTP/2 preface | `GET `, `POST `, `PRI * HTTP/2.0` |
+| `stun` | TCP, UDP | A 20-byte header with the magic cookie at byte 4, and a length that fits | `21 12 A4 42` at byte 4 |
+| `dns` | TCP, UDP | A standard query with exactly one question. Over TCP, a 2-byte length comes first | No fixed value |
+| `quic` | UDP | An Initial packet of version 1 or 2, at least `1200` bytes | `00 00 00 01` or `6B 33 43 CF` at byte 1 |
+| `dtls` | UDP | A handshake record with a `ClientHello` | `16 FE FD` or `16 FE FF` |
+
+`??` can be any value. Bytes are counted from 0. TCP data is checked in the order of the table. For UDP, the order is `quic`, `stun`, `dtls`, `dns`, and only the first packet counts.
+
+- If the bytes received so far fit a pattern but are too short, the core waits for more, up to `timeout`. If nothing fits, it stops at once.
+- Only the outermost protocol is seen. HTTPS, WSS, DNS over TLS and SSH inside TLS are all `tls`. HTTP/3 is `quic`.
+- A proxy protocol that imitates TLS, such as REALITY, is also `tls`.
+
+FTP, SMTP, POP3, IMAP, Telnet, MySQL and VNC are not recognized. In these protocols, the server sends first, but the core has to choose the outbound before it connects to the server. Use the port instead, such as `DST-PORT,21,DIRECT`. Their variants that start with TLS, such as FTPS on port `990`, are recognized as `tls`.
 
 ## Defaults & Order
 

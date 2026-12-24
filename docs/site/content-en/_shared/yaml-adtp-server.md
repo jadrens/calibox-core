@@ -1,5 +1,5 @@
-# psks: ['<PSK>']            # required unless cipher is none
-allow-zero-rtt: true
-replay-window-ms: 30000
-replay-cache-capacity: 65536
-# allow-udp-fallback: false  # only with adtp-ftcp-*
+# psks: ['<PSK>']                     # 32 bytes in hex or Base64. Required unless cipher is none
+allow-zero-rtt: true                  # Accept data in the first packet. Default: true
+replay-window-ms: 30000               # Allowed clock difference, 1-300000. Default: 30000
+replay-cache-capacity: 65536          # Remembered handshakes, at least 16. Default: 65536
+# allow-udp-fallback: false           # Also accept adtp-udp, only adtp-ftcp-mimic. Default: false

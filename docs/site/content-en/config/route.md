@@ -7,17 +7,53 @@ sidebar_position: 9
 
 ```yaml
 route:
-  - 'SLOT,default'
-  - 'LUA,choose.lua,process,DIRECT'
-  - 'AND,((DOMAIN,localhost),(NETWORK,TCP)),default'
-  - 'DST-IP-CIDR,127.0.0.0/8,DIRECT,no-resolve'
-  - 'DST-GEOIP,LAN,DIRECT,no-resolve'
-  - 'GEOSITE,cn,DIRECT'
-  - 'RULE-SET,lists/media.yaml,default,no-resolve'
-  - 'MATCH,default'
+  - 'SLOT,default'                                           # Rules added at runtime are inserted here
+  - 'NETWORK,ICMP,DIRECT'                                    # TCP | UDP | ICMP
+  - 'DST-PORT,80/443/8000-8100,default'                      # Ports and ranges, separated by /
+  - 'SRC-PORT,50000-51000,default'                           # Port of the client. Turns the decision cache off
+  - 'IN-PORT,1080/2000-2010,default'                         # Port of the inbound
+  - 'IN-NAME,local-http/local-socks,default'                 # Name of the inbound
+  - 'IN-USER,alice/bob,default'                              # Name of the authenticated user
+  - 'IN-USER-ID,7/beta,default'                              # users[].id of the authenticated user
+  - 'IN-INTERFACE,br-lan/eth0,default'                       # Interface the connection arrived on
+  - 'DSCP,46/8-10,default'                                   # 0-63, first packet
+  - 'DOMAIN,api.example.org,default,p100:l100MiB2'           # Exact domain. The end is optional: weight and rate limit
+  - 'DOMAIN-SUFFIX,example.org,default'                      # The domain and its subdomains
+  - 'DOMAIN-KEYWORD,tracker,REJECT'                          # Text anywhere in the domain
+  - 'DOMAIN-WILDCARD,*.cdn-?.example.org,default'            # * is any text, ? is one character
+  - 'DOMAIN-REGEX,^cdn[0-9]+\.example\.org$,default'         # Regular expression, ignores case
+  - 'GEOSITE,category-games@cn,DIRECT'                       # List in geosite.dat. @cn: only entries with this attribute
+  - 'SRC-IP-CIDR,192.0.2.0/24,default'                       # Source IPv4 range
+  - 'SRC-IP-CIDR6,2001:db8:1::/48,default'                   # Source IPv6 range
+  - 'SRC-IP-SUFFIX,::aaaa:bbbb:cccc:dddd/64,default'         # Last bits of the source IP
+  - 'SRC-IP-ASN,64496,default'                               # Network of the source IP. Needs ASN.mmdb
+  - 'SRC-GEOIP,LAN,default'                                  # Country or group of the source IP
+  - 'DST-IP-CIDR,127.0.0.0/8,DIRECT,no-resolve'              # no-resolve: do not look up a domain for this rule
+  - 'DST-IP-CIDR6,2001:db8::/32,default,no-resolve'          # Destination IPv6 range
+  - 'IP-SUFFIX,::aaaa:bbbb:cccc:dddd/64,default,no-resolve'  # Last bits of the destination IP
+  - 'IP-VERSION,v6,default,no-resolve'                       # v4 | v6
+  - 'IP-ASN,64496/64500,default,no-resolve'                  # Network of the destination IP. Needs ASN.mmdb
+  - 'DST-GEOIP,LAN,DIRECT,no-resolve'                        # LAN or a country such as CN. ! negates
+  - 'UID,1000/2000-2005,default'                             # User of the local program
+  - 'FWMARK,0x10/100-110,default'                            # Firewall mark, decimal or hex
+  - 'GID,1000/2000-2005,default'                             # Group of the local program
+  - 'PROCESS-NAME,curl,default'                              # Program name, or package name on Android
+  - 'PROCESS-NAME-REGEX,^(curl|wget)$,default'               # Regular expression, ignores case
+  - 'PROCESS-PATH,/usr/bin/firefox,default'                  # Full path of the program
+  - 'PROCESS-PATH-REGEX,^/opt/tools/.*$,default'             # Regular expression, ignores case
+  - 'AND,((NETWORK,UDP),(DST-PORT,443)),REJECT'              # All conditions match
+  - 'OR,((DOMAIN,one.test),(DOMAIN,two.test)),default'       # At least one condition matches
+  - 'NOT,((NETWORK,TCP)),default'                            # The condition does not match
+  - 'RULE-SET,lists/media.yaml,default,no-resolve'           # File with conditions, all for this target
+  - 'SUB-RULE,(IN-USER,alice),rules/alice.yaml'              # File with complete rules, used if the condition matches
+  - 'PROTOCOL,ssh/stun,DIRECT'                               # tls | dtls | quic | http | ssh | dns | stun. Needs sniffer
+  - 'LUA,choose.lua,process,default'                         # Script. uid or process adds fields, optional
+  - 'MATCH,default'                                          # Everything else. Put it last
 ```
 
-A list of routing rules, checked from top to bottom. The first match decides the outbound, and traffic that matches no rule is rejected. The list is required and must not be empty. Geo data and `RULE-SET` files are compiled when the configuration loads, so matching does no file I/O.
+A list of routing rules, checked from top to bottom. The first match decides the outbound, and traffic that matches no rule is rejected. The list is required and must not be empty. The example shows every rule type once; a real list needs only a few of them.
+
+`RULE-SET` and `SUB-RULE` files and scripts are read at startup. GeoIP, GeoSite and ASN data is loaded when a connection first needs it, unless [`perf.route`](/docs/config/perf/#perf-route) says otherwise.
 
 ## Rule Syntax
 
@@ -37,7 +73,7 @@ The format is `TYPE,PAYLOAD,TARGET[,options]`. `MATCH` has no payload. Sub-rules
 | `IP-ASN` / `SRC-IP-ASN` | `IP-ASN,13335/15169,proxy,no-resolve` | Autonomous system; needs an [ASN database](#asn-database) |
 | `DST-GEOIP` | `DST-GEOIP,CN,DIRECT,no-resolve` | `geoip.dat` or MMDB; `LAN` is built in; `!` negates |
 | `SRC-GEOIP` | `SRC-GEOIP,LAN,DIRECT` | GeoIP group of the source IP |
-| `GEOSITE` | `GEOSITE,video@cn@!ads,proxy` | `geosite.dat`; supports `@attr`, `@!attr` and `!` |
+| `GEOSITE` | `GEOSITE,category-games@cn,proxy` | `geosite.dat`; supports `@attr`, `@!attr` and `!` |
 | `DST-PORT` / `SRC-PORT` | `DST-PORT,80/443/8000-8100,proxy` | Ports and ranges, separated by `/` |
 | `IN-PORT` | `IN-PORT,1080/2000-2010,proxy` | Port of the inbound. An inbound can listen on [several ports](/docs/config/inbounds/#several-ports) |
 | `IN-INTERFACE` | `IN-INTERFACE,br-lan/eth0,proxy` | Network interface on which the connection arrived. See [Connection origin](#connection-origin) |
@@ -59,26 +95,88 @@ The format is `TYPE,PAYLOAD,TARGET[,options]`. `MATCH` has no payload. Sub-rules
 | `SLOT` | `SLOT,default` | Position for dynamic rules from `route.db` (`^[A-Za-z0-9_.-]{1,64}$`) |
 | `MATCH` | `MATCH,DIRECT` | Matches everything; top level only |
 
+If the destination is a domain, also one restored from a Fake-IP, rules for the destination IP such as `DST-GEOIP` and `DST-IP-CIDR` look it up first, at most once per connection. A rule does not match if the lookup fails, or if it has `no-resolve` and the real IP is not known yet.
+
+`DST-GEOIP` and `SRC-GEOIP` look for the group in `geoip.dat` in `data-dir`. If it is not there, they use the first of these files that exists: `Country.mmdb`, `GeoLite2-Country.mmdb`, `GeoIP2-Country.mmdb`, `geoip.mmdb`.
+
 On Android, `PROCESS-PATH` and `PROCESS-PATH-REGEX` are accepted but never match.
 
 Any top-level rule can carry a bandwidth weight and a rate limit after `TARGET`, e.g. `DOMAIN,api.example.org,proxy,p100:l100MiB2`. See [qos](/docs/config/qos/).
+
+## When Rules Are Checked
+
+Rules are checked once per connection, not for every packet. All later packets use the same outbound.
+
+![How a TCP connection and a UDP session start and end](/diagrams/en/route-sessions.svg)
+
+| | TCP connection | UDP session |
+| --- | --- | --- |
+| Identified by | `Source IP` `Source port` `Destination IP` `Destination port` | `Source IP` `Source port` `Destination IP` `Destination port` |
+| Starts with | `SYN` | The first packet with a new combination of these |
+| Ends with | `FIN` from both sides, or `RST` | No packets in either direction for [`udp-session-idle-secs`](/docs/config/perf/#udp-session-idle-secs) |
+
+An app that sends UDP to three servers from one port has three sessions. Each is checked on its own and can use a different outbound. With `DIRECT`, they normally still share one outgoing port (FullCone NAT).
+
+Pings through TUN are checked one by one, if [`forward-icmp`](/docs/config/tun/#forward-icmp) is `proxy`.
+
+### Reused UDP ports
+
+UDP has no signal for the start or the end of a session. Two cases can therefore not be told apart:
+
+- An app closes a port, and another app uses the same port for the same destination before the session has expired. Its packets join the old session and keep its outbound.
+- Two sockets share a port with `SO_REUSEPORT` and send to the same destination. They are one session. On Linux, the process is unknown if several sockets fit, so `PROCESS-*`, `UID` and `GID` rules do not match.
+
+Different destinations are never mixed up. In `hy2`, the client also sends a session ID, so two apps with the same port stay separate.
+
+### What never reaches `route`
+
+- Traffic that bypasses TUN, such as `route-exclude-address`, `exclude-uid` and, by default, the local network.
+- DNS queries that the core answers itself, see [`enable-dns-hijack`](/docs/config/dns/). Its own queries to `ns` follow [`dns-route`](/docs/config/dns/#dns-route).
+- Connections of the core itself, such as those to proxy servers.
+
+If a rule is changed through the API, open connections keep their outbound. If another outbound is selected in a group, [`switch-behavior`](/docs/config/group/) decides what happens to them.
 
 ## Order and Speed
 
 The first matching rule decides. Information is only looked up when a connection reaches a rule that needs it, so put rules without a lookup first:
 
-| Rules | Lookup |
-| --- | --- |
-| Domains, ports, inbounds, `RULE-SET` with domains, destination IPs with `no-resolve` | None |
-| `UID`, `FWMARK` | The local socket |
-| `PROCESS-*`, `GID` | The local socket, then its process |
-| `GEOSITE`, `DST-GEOIP`, `IP-ASN` | None, but the first connection loads the data |
-| `PROTOCOL`, `LUA` | The first data of the client, if `sniffer.enable` is set |
-| Destination IPs without `no-resolve` | DNS, if the destination is a domain |
+| Rules | Lookup | What happens |
+| --- | --- | --- |
+| Domains, ports, inbounds, `RULE-SET` with domains, destination IPs with `no-resolve` | `none` | Only compares what is already known |
+| `UID`, `FWMARK` | `find-socket` | Finds the local socket |
+| `GID` | `find-socket`, and without eBPF also `find-process` | Finds the socket, then its process if needed |
+| `PROCESS-*` | `find-socket`, `find-process` | Finds the socket, then its process |
+| `GEOSITE` | `none`, after `load-geosite` | The first connection loads the data |
+| `DST-GEOIP`, `SRC-GEOIP` | `none`, after `load-geoip` | The first connection loads the data |
+| `IP-ASN`, `SRC-IP-ASN` | `none`, after `load-asndata` | The first connection loads the data |
+| `PROTOCOL`, if the client speaks first: `tls`, `http`, `ssh`, `quic`, `dtls`, `dns`, `stun` | `sniff` | Reads the first data, which the client sends anyway |
+| `PROTOCOL`, if the [server speaks first](#who-speaks-first): FTP, SMTP, MySQL and others | `sniff`, `find-server-first-protocol` | Waits for data that the client does not send, then does not match |
+| `LUA` | As `PROTOCOL`. With `uid` also `find-socket`, with `process` also `find-process` | Runs the script |
+| Destination IPs without `no-resolve` | DNS | Looks up the IP, if the destination is a domain |
+
+`none` means that nothing is looked up. `sniff` means that the [sniffer](/docs/config/sniffer/#how-protocols-are-recognized) reads the first data of the client, which needs `sniffer.enable`. The other names are options in [`perf.route`](/docs/config/perf/#perf-route) and [`perf.sniff`](/docs/config/perf/#perf-sniff), which can change when each lookup is made.
+
+Whether a `PROTOCOL` rule waits depends on the connection, not on the protocols in the rule: `PROTOCOL,tls` also waits on an SMTP connection, because calibox cannot know that the client stays silent. With `find-server-first-protocol: off`, there is no wait, but `PROTOCOL` rules never match.
 
 Within a logical rule the order does not matter: `AND,((PROCESS-NAME,curl),(DST-PORT,443))` looks up the process only for port 443. Many `DOMAIN`, `DOMAIN-SUFFIX` or `PROCESS-*` rules are about as fast as one.
 
-[`perf.route`](/docs/config/perf/#perf-route) lists what each rule looks up or loads, and can change it.
+### Socket and process lookup
+
+On Linux, both lookups are faster with eBPF:
+
+| | Without eBPF | With eBPF |
+| --- | --- | --- |
+| `find-socket` | Asks the kernel over netlink. Gives the UID and the mark | Reads what the eBPF program recorded when the socket was opened. Gives the UID, the GID and the mark |
+| `find-process` | Searches `/proc` for the process that has the socket open. Gives the name, the path and the GID | The process is already in the record. Its name and path are read from `/proc` once, then remembered |
+| Time for both | About `10`–`16` ms | About `2`–`4` µs |
+
+calibox loads the eBPF program by itself when a lookup is needed. The slower way is used if:
+
+- the kernel or the permissions do not allow it, see [the requirements](/docs/config/perf/#ebpf-process-lookup);
+- the socket was opened before the program was loaded;
+- calibox runs in a container with its own PID namespace.
+
+Android asks the system instead and does not use eBPF. On macOS and Windows, neither lookup is available, so `UID`, `GID` and `PROCESS-*` rules never match.
 
 ### Caching
 
@@ -128,9 +226,21 @@ A file can contain further `SUB-RULE` rules, but not `SLOT`.
 `PROTOCOL` needs [`sniffer.enable`](/docs/config/sniffer/). Without it, the rule never matches.
 
 - The first data of a connection is checked when it reaches such a rule or a `LUA` rule, on all ports. [`perf.sniff`](/docs/config/perf/#perf-sniff) can change that. `sniffer.sniff` only limits where domains are read. `skip-src-address` and `skip-dst-address` still apply.
-- `tls`, `http`, `ssh` and `dns` are recognized over TCP, `quic`, `dtls` and `dns` over UDP, and `stun` over both.
-- If the server speaks first, a connection that reaches the rule waits. It waits about `10` ms on the [usual ports](/docs/config/sniffer/#defaults-order) of such protocols, and `sniffer.timeout` (`100` ms by default) on other ports. SSH clients usually send first and do not wait. To avoid the wait, decide the connection with an earlier rule such as `DST-PORT,25/3306,DIRECT`.
+- `tls`, `http`, `ssh` and `dns` are recognized over TCP, `quic`, `dtls` and `dns` over UDP, and `stun` over both. See [how they are recognized](/docs/config/sniffer/#how-protocols-are-recognized). Protocols in which the server speaks first, such as FTP and SMTP, are not recognized.
 - DNS queries that the core answers itself (`dns.enable-dns-hijack`) never reach `route`.
+
+### Who speaks first
+
+calibox can only read what the client sends before the server is connected. If the client waits for the server, there is nothing to read:
+
+| First to speak | Protocols | At a `PROTOCOL` or `LUA` rule |
+| --- | --- | --- |
+| Client | `tls`, `http`, `quic`, `dtls`, `dns`, `stun` | Recognized without a wait |
+| Both | `ssh` | Recognized without a wait. The server sends its version first in many cases, but usual clients send theirs without waiting for it |
+| Server | FTP (`21`), Telnet (`23`), SMTP (`25`, `587`, `2525`), POP3 (`110`), NNTP (`119`), IMAP (`143`), MySQL (`3306`), VNC (`5900–5909`) | Not recognized. Waits about `10` ms |
+| Server, on any other port | The same protocols | Not recognized. Waits for `sniffer.timeout`, `100` ms by default |
+
+To avoid the wait, decide these connections with an earlier rule, such as `DST-PORT,21/25/3306,DIRECT`.
 
 ## ASN Database
 

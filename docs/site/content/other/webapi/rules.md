@@ -8,7 +8,7 @@ tag: API
 
 # 路由规则接口
 
-静态规则来自 YAML 文件的 [`route`](/docs/config/route/)．动态规则通过接口添加，保存在 `route.db` 中，并插入到指定的槽位．Clash API 没有 `/route` 接口．
+静态规则来自 YAML 文件的 [`route`](/docs/config/route/)．动态规则通过接口添加，插入到指定的槽位，并保存在 `route.db` 中．设置 [`persist.route: false`](/docs/config/config/#config-persist) 时，只保留到核心退出．Clash API 没有 `/route` 接口．
 
 ## `GET /rules`
 
@@ -24,7 +24,7 @@ tag: API
 }
 ```
 
-`proxy` 是规则的目标．
+`type` 是规则类型，`payload` 是匹配的值，`MATCH` 的为空．`proxy` 是规则的目标，`SUB-RULE` 的为文件名．
 
 ## `GET /route/slots`
 
@@ -34,7 +34,7 @@ tag: API
 { "slots": ["default", "work", "bottom"] }
 ```
 
-槽位用 `route` 中的 `SLOT,<name>` 行声明．有两个槽位始终存在：`default` 在第一条规则之前，`bottom` 在最后一条 `MATCH` 之前，也可以声明在其他位置．
+槽位用 `route` 中的 `SLOT,<name>` 行声明．有两个槽位始终存在：`default` 在第一条规则之前，`bottom` 在最后一条 `MATCH` 之前，没有 `MATCH` 时在末尾．也可以声明在其他位置．
 
 ## `GET /route/rules`
 
@@ -65,7 +65,7 @@ tag: API
 | --- | --- |
 | `slots` | 与 `GET /route/slots` 相同 |
 | `created_at`、`updated_at` | Unix 秒 |
-| `inactive` | 已启用但目前不能使用的规则和原因．原因消除后会生效 |
+| `inactive` | 已启用但目前不能使用的规则和原因，例如槽位不存在，或 `unknown target edge`（目标不存在）．原因消除后会生效 |
 
 其他字段见 [`POST /route/rules`](#post-route-rules)．
 
@@ -104,13 +104,15 @@ curl -X POST -H "Authorization: Bearer $CALIBOX_SECRET" \
 | --- | --- |
 | `201` | 已添加．响应体为新规则 |
 | `400` | 规则无效，或目标、槽位不存在，或规则需要的数据在 [`perf.route`](/docs/config/perf/#perf-route) 中设为 `off` |
-| `501` | 启动时无法打开 `route.db` |
+| `501` | 启动时无法创建 `route.db` |
 
-规则立即用于新连接，已有连接的路由不变．没有 `route.db` 时，`/route/rules` 的其他接口也返回 `501`．
+规则立即用于新连接，已有连接的路由不变．没有 `route.db` 时，`PATCH` 和 `DELETE` 也返回 `501`，`GET` 返回空列表．
 
 ## `PATCH /route/rules/{id}`
 
-修改规则．只需发送上表中要改的字段．`note` 为空字符串时删除备注．
+修改规则．只需发送上表中要改的字段．`note` 为空字符串时删除备注．值为 `null` 的字段不变．
+
+修改时会重新检查整条规则．如果规则的目标已不存在，只修改 `enabled` 会返回 `400`，需要发送新的 `rule` 或删除该规则．
 
 | 状态码 | 含义 |
 | --- | --- |

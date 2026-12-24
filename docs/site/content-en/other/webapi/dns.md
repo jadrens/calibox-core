@@ -39,7 +39,7 @@ curl -H "Authorization: Bearer $CALIBOX_SECRET" 'http://127.0.0.1:19090/dns/quer
 | `Status` | DNS response code: `0` for success, `2` for a failed lookup, `3` for a name that does not exist |
 | `TC`, `RD`, `RA`, `AD`, `CD` | Flags of the DNS message |
 | `Question` | The question, with `type` as a number |
-| `Answer`, `Authority`, `Additional` | Records. An empty section is left out |
+| `Answer`, `Authority`, `Additional` | Records with the same fields: name, type as a number, `TTL` in seconds, and content. An empty section is left out |
 
 In `fake-ip` mode the answer is a Fake-IP, as in the example. With `dns.enable: false`, it is a real address, looked up with `ns`.
 

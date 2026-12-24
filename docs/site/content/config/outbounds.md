@@ -6,19 +6,15 @@ sidebar_position: 15
 # outbounds / 出站
 
 ```yaml
-outbounds:
-  - name: corp-socks
-    type: socks5
-    server: proxy.example.org
-    port: 1080
-    interface-name: eth0
-    bind-address: ['198.51.100.2', '2001:db8::2']
-    routing-mark: 2026
-    dialer-proxy: DIRECT
-    allowed-dialer-group: [pool]
+outbounds:                                      # 默认：[]，只有 DIRECT 和 REJECT
+  - name: corp-socks                            # 名称，不能重复，供规则和组引用．必填
+    type: socks5                                # 下表中的一种类型．必填
+    server: proxy.example.org                   # 服务器的域名或 IP．除部分类型外必填
+    port: 1080                                  # 服务器的端口，1-65535
+    <!-- quote: yaml-dial -->
 ```
 
-`outbounds` 定义出站节点列表．`DIRECT` 与 `REJECT` 始终内置，省略时仍可以被规则、策略组或 `dialer-proxy` 引用，也可以用同名节点覆盖．
+出站节点列表．`DIRECT` 与 `REJECT` 为内置节点，始终可以被规则、策略组和 `dialer-proxy` 引用．同名节点会覆盖它们．
 
 | `type` | 文档 |
 | --- | --- |

@@ -8,8 +8,8 @@ Whether to accept 0-RTT first packets from clients. Default value is `true`.
 
 **`replay-window-ms` / `replay-cache-capacity`**: `integer`
 
-The time window and cache size for handshake replay protection. The defaults are `30000` and `65536`.
+The time window and cache size for handshake replay protection. The defaults are `30000` and `65536`. The time window is `1–300000` milliseconds, and the cache holds at least `16` entries.
 
 **`allow-udp-fallback`**: `boolean`
 
-Whether to also accept native `adtp-udp` packets on the same port. Default value is `false`. This option is only valid for `adtp-ftcp-*`.
+Whether to also accept native `adtp-udp` packets on the same port. Default value is `false`. This option is only valid for `adtp-ftcp-mimic`.

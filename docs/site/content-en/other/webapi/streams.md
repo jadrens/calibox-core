@@ -25,7 +25,7 @@ Rules for all streams:
 - Messages from the client are ignored.
 - A WebSocket client that accepts no data for 10 seconds is disconnected.
 
-Two streams are described on other pages: [`GET /connections`](/docs/other/webapi/connections/#get-connections) and [`GET /capture/ws`](/docs/other/webapi/capture/#get-capture-ws). They stream over WebSocket only.
+Two streams are described on other pages: [`GET /connections`](/docs/other/webapi/connections/#get-connections) and [`GET /capture/ws`](/docs/other/webapi/capture/#get-capture-ws). They stream over WebSocket only. A normal request gets one snapshot from the first and `400` from the second.
 
 ## `GET /traffic`
 
@@ -63,7 +63,7 @@ Sends new log entries as they are written. Earlier entries are not repeated.
 | `type` | `debug`, `info`, `warning` or `error` |
 | `payload` | Text of the entry, up to 1024 bytes |
 
-A client that is too slow loses entries and gets a `warning` with their number. Passwords and keys are hidden when [`redact-logs`](/docs/config/api/) is on.
+`level` does not depend on `RUST_LOG`, which only filters the terminal output. A client that is too slow loses entries and gets a `warning` such as `skipped 12 log entries (slow consumer)`. Passwords and keys are hidden when [`redact-logs`](/docs/config/api/) is on.
 
 ## `GET /memory`
 

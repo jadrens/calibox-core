@@ -7,13 +7,13 @@ sidebar_position: 13
 
 ```yaml
 capture:
-  enable: false
-  persist: true
-  max-entries: 500
-  max-body-size: 65536
+  enable: true            # Record HTTP and decrypted HTTPS traffic. Default: false
+  # persist: true         # Save records to capture.db. false: memory only. Default: true
+  # max-entries: 500      # Number of records to keep, 1-10000. Default: 500
+  # max-body-size: 65536  # Bytes to keep of each body, 0-4194304. 0: no bodies. Default: 65536
 ```
 
-Records HTTP traffic, and HTTPS traffic decrypted by MITM, in a ring buffer. It adds no overhead when both capture and `mitm` are disabled.
+Records HTTP traffic, and HTTPS traffic decrypted by [`mitm`](/docs/config/mitm/). It adds no overhead when both `capture` and `mitm` are disabled.
 
 **`enable`**: `boolean`
 
@@ -25,11 +25,11 @@ Whether to save records to `<data-dir>/capture.db`. Default value is `true`. Whe
 
 **`max-entries`**: `integer`
 
-The maximum number of exchanges kept in memory and in SQLite. Default value is `500`. The valid range is `1–10000`.
+The maximum number of records kept, in memory and in `capture.db`. The oldest ones are dropped first. Default value is `500`. The valid range is `1–10000`.
 
 **`max-body-size`**: `integer`
 
-The maximum body size to record, in bytes. Default value is `65536` (64 KiB). The valid range is `0 to 4 MiB`. When set to `0`, bodies are not recorded.
+The maximum body size to record, in bytes. Default value is `65536` (64 KiB). The valid range is `0–4194304` (4 MiB). When set to `0`, bodies are not recorded.
 
 ## Storage & Streaming
 

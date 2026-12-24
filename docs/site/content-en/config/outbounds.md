@@ -6,19 +6,15 @@ sidebar_position: 15
 # outbounds
 
 ```yaml
-outbounds:
-  - name: corp-socks
-    type: socks5
-    server: proxy.example.org
-    port: 1080
-    interface-name: eth0
-    bind-address: ['198.51.100.2', '2001:db8::2']
-    routing-mark: 2026
-    dialer-proxy: DIRECT
-    allowed-dialer-group: [pool]
+outbounds:                                      # Default: [], only DIRECT and REJECT
+  - name: corp-socks                            # Unique name, used in rules and groups. Required
+    type: socks5                                # One of the types below. Required
+    server: proxy.example.org                   # Domain or IP of the server. Required, except for some types
+    port: 1080                                  # Port of the server, 1-65535
+    <!-- quote: yaml-dial -->
 ```
 
-A list of outbound nodes. `DIRECT` and `REJECT` are always built in and can be overridden by name.
+A list of outbound nodes. `DIRECT` and `REJECT` are built in and always available to rules, groups and `dialer-proxy`. A node with the same name replaces them.
 
 | `type` | Reference |
 | --- | --- |

@@ -8,8 +8,8 @@
 
 **`replay-window-ms` / `replay-cache-capacity`**: `integer`
 
-握手防重放的时间窗口与缓存容量．默认分别为 `30000` 和 `65536`．
+握手防重放的时间窗口与缓存容量．默认分别为 `30000` 和 `65536`．时间窗口的取值范围为 `1–300000` 毫秒，缓存至少为 `16` 条．
 
 **`allow-udp-fallback`**: `boolean`
 
-是否在同一端口上兼收原生 `adtp-udp` 报文．默认为 `false`．仅用于 `adtp-ftcp-*`．
+是否在同一端口上兼收原生 `adtp-udp` 报文．默认为 `false`．仅用于 `adtp-ftcp-mimic`．

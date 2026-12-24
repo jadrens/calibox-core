@@ -7,10 +7,10 @@ sidebar_position: 4
 
 ```yaml
 stats:
-  persist: false
-  users: true
-  connections: true
-  apps: true
+  persist: true        # 将累计值保存到 stat.db．默认：false
+  # users: true        # 按用户统计．默认：启用 API 且存在用户时为 true
+  # connections: true  # 按连接、入站、出站和域名统计．默认：同 api.enable
+  # apps: true         # 按应用和进程统计．默认：同 api.enable
 ```
 
 设置需要统计哪些流量．关闭的项目不会产生统计开销．
@@ -21,7 +21,7 @@ stats:
 
 **`users`**: `boolean`
 
-是否按用户统计流量．默认值为 `api.enable && 存在认证用户`．`traffic-limit` 配额不受该开关影响，始终生效．
+是否按用户统计流量．`api.enable` 为 `true`，且 [`users`](/docs/config/users/) 或入站中存在用户时，默认为 `true`．`traffic-limit` 配额不受该开关影响，始终生效．
 
 **`connections`**: `boolean`
 

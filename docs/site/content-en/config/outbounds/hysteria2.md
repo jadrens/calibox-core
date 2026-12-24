@@ -10,38 +10,37 @@ tag: outbounds
 
 ```yaml
 outbounds:
-  - name: upstream-hy2
-    type: hy2
-    server: hy2.example.org
-    port: 443
-    password: '<auth password>'             # or user: alice
-    sni: hy2.example.org                    # defaults to server
-    enable-udp: true
-    enable-zero-rtt: false
-    # ports: '443,20000-20010'              # port hopping
-    # hop-interval: 30
-    # alpn: [h3]
-    # ca: ./certs/ca.pem
-    disable-cert-verify: false
-    # pin-sha256: '<leaf cert SHA-256>'
-    # client-cert-file: ./certs/client.pem  # mTLS, set together with client-key-file
-    # client-key-file: ./certs/client.key
-    # ech-config: '<Base64 ECHConfigList>'
+  - name: upstream-hy2                          # Unique name. Required
+    type: hy2                                   # Required
+    server: hy2.example.org                     # Domain or IP. Required
+    port: 443                                   # 1-65535. Required
+    password: '<auth password>'                 # Required without user
+    # user: alice                               # Instead of password, refers to the top-level users
+    # enable-udp: true                          # Default: true
+    # enable-zero-rtt: false                    # Send data in the first packet. Default: false
+    # ports: '443,20000-20010'                  # Ports for port hopping. Default: only port
+    # hop-interval: 30                          # Seconds, at least 5, only with ports. Default: 30
+    # sni: hy2.example.org                      # SNI and name to verify. Default: server
+    # alpn: [h3]                                # Default: [h3]
+    # disable-cert-verify: false                # Accept any certificate. Default: false
+    # ca: ./certs/ca.pem                        # Replaces the built-in roots
+    # pin-sha256: '<SHA-256 in hex>'            # Also check this fingerprint. Default: none
+    # client-cert-file: ./certs/client.pem      # mTLS certificate, or client-cert: PEM text
+    # client-key-file: ./certs/client.key       # Its private key, or client-key: PEM text
+    # ech-config: '<Base64 ECHConfigList>'      # Encrypts the ClientHello. Default: none
+    <!-- quote: yaml-hy2-quic -->
+    #   disable-chrome-parrot: false            # Do not imitate Chrome. Default: false
+    <!-- quote: yaml-dial -->
 
-    security:
-      type: none
+    # security:                                 # Default: type none
+    #   type: none                              # none | obfs
 
-    # --- or obfuscation ---
-    # security:
+    # security:                                 # Obfuscation. Only one security is possible
     #   type: obfs
     #   config:
-    #     type: salamander
-    #     password: '<obfs password>'
-    #     max-packet-size: 1350
-
-    <!-- quote: yaml-hy2-quic -->
-      disable-chrome-parrot: false
-    <!-- quote: yaml-dial -->
+    #     type: salamander                      # The only value. Required
+    #     password: '<obfs password>'           # 4-4096 bytes, same as on the server. Required
+    #     # max-packet-size: 1400               # 1208-65507. Default: no limit
 ```
 
 Connects to a Hysteria 2 server. See [Hysteria 2](/docs/protocols/hysteria2/) for protocol details.
@@ -78,15 +77,19 @@ The `SO_MARK` of this outbound, which overrides the process-level mark. Optional
 
 **`dialer-proxy`**: `string`
 
-The upstream outbound or `dialer` group used to reach this outbound. Optional. `null` is not allowed. See [groups](/docs/config/group/#dialer-proxy-allowed-dialer-group).
+The upstream outbound or `dialer` group used to reach this outbound. Optional. `null` is not allowed. The dialer must support UDP. Cannot be used with `ports`. See [groups](/docs/config/group/#dialer-proxy-allowed-dialer-group).
 
 **`allowed-dialer-group`**: `list of strings`
 
-The `dialer` groups that `PUT /dialers/{name}` may select for this outbound. Optional. `[]` forbids runtime overrides, and `null` is not allowed.
+The `dialer` groups that `PUT /dialers/{name}` may select for this outbound. If not specified, all `dialer` groups are allowed. `[]` forbids runtime overrides, and `null` is not allowed.
 
 **`password`**: `string`
 
 The authentication password. Required unless `user` is set.
+
+**`user`**: `string` | `object`
+
+A reference to an entry in the top-level [`users`](/docs/config/users/), whose `password` is used. Optional. Cannot be used with `password`.
 
 **`sni`**: `string`
 
@@ -98,7 +101,7 @@ The TLS ALPN list. Default value is `[h3]`.
 
 **`ca`**: `string`
 
-The path of a custom root CA in PEM format. Optional. Cannot be used with `disable-cert-verify: true`.
+The path of a custom root CA in PEM format. It replaces the built-in roots. Optional. Cannot be used with `disable-cert-verify: true`.
 
 **`disable-cert-verify`**: `boolean`
 
@@ -110,7 +113,7 @@ The SHA-256 fingerprint of the server leaf certificate, in hex. It is checked in
 
 **`client-cert-file` / `client-key-file`**: `string`
 
-The client certificate and key for mTLS. Optional. They must be set together. The inline forms `client-cert` and `client-key` are also accepted.
+The client certificate and key for mTLS. Optional. They must be set together. `client-cert` and `client-key` take inline PEM instead.
 
 **`ech-config`**: `string`
 
@@ -122,7 +125,7 @@ The obfuscation settings, which must match the server. Optional. If not specifie
 
 **`ports`**: `string`
 
-The target ports for port hopping, such as `'443,20000-20010'`. Optional.
+The target ports for port hopping, such as `'443,20000-20010'`. Optional. Cannot be used with `dialer-proxy`.
 
 **`hop-interval`**: `integer`
 

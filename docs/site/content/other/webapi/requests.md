@@ -54,6 +54,7 @@ ws://127.0.0.1:19090/traffic?token=<api-secret>
 ## 请求体与响应
 
 - 请求体是 JSON 对象，最大 2 MiB．不检查 `Content-Type`．
+- `/configs` 和 `/capture/status` 遇到未知字段会报错．其他接口会忽略未知字段，请注意拼写．
 - 除非接口另有说明，响应都是 JSON．`204` 没有响应体．
 - 路径中的名称要做百分号编码，例如 `/proxies/My%20Group`．
 - 流量单位为字节，速度单位为字节每秒．时间为 UTC，RFC 3339 格式．`created_at` 和 `updated_at` 为 Unix 秒．

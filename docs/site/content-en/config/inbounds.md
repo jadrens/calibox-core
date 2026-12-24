@@ -6,17 +6,17 @@ sidebar_position: 14
 # inbounds
 
 ```yaml
-inbounds:
-  - name: local-mixed
-    type: mixed
-    listen: '127.0.0.1:17897'
-    interface-name: eth0
-    users:
-      - username: my-username
-        password: my-password
+inbounds:                        # Required. At least one inbound
+  - name: local-mixed            # Unique name, for IN-NAME rules. Required
+    type: mixed                  # One of the types below. Required
+    listen: '127.0.0.1:17897'    # IP:port, or a list. Several ports are possible. Required
+    # interface-name: eth0       # Bind to one interface. Default: not bound
+    # users:                     # Who may connect. The fields depend on the type
+    #   - username: my-username  # For http, https, socks5 and mixed
+    #     password: my-password  # Must not be empty
 ```
 
-A list of inbound listeners. Required. Must not be empty. Unknown fields are rejected. `bind-address` is not allowed.
+A list of inbound listeners. Required. Must not be empty. Unknown fields are rejected. `bind-address`, `routing-mark` and `dialer-proxy` are only for outbounds.
 
 | `type` | Reference |
 | --- | --- |

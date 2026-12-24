@@ -69,8 +69,8 @@ FEC 参数．可选．仅用于 `fec` 模式．
 - `codec`：编码方式．可选值为 `rlc-gf256`、`rs-block`、`xor-tail` 和 `none`．默认为 `rlc-gf256`．
 - `policy`：冗余策略．可选值为 `auto`、`fixed` 和 `off`．默认为 `auto`．
 - `max-window`：窗口上限．默认为 `32`，取值范围为 `1–64`．
-- `fixed-redundancy-bps`：默认为 `2000`．
-- `fixed-k` 和 `fixed-m`：与 `rs-block` 和 `fixed` 搭配使用．
+- `fixed-redundancy-bps`：`policy: fixed` 时的冗余率，单位为万分之一．取值范围为 `0–10000`．默认为 `2000`，即 20%．
+- `fixed-k` 和 `fixed-m`：每个块的数据包数和修复包数，与 `codec: rs-block` 和 `policy: fixed` 搭配使用．默认分别为 `10` 和 `3`，两者之和不超过 `64`．
 - `recovery`：`policy` 为 `auto` 时的冗余决策方式．默认为 `analytic`．可选值：
   - `analytic`：发送端有积压时只用重传，其他情况下沿用 `legacy` 的规则．
   - `legacy`：根据 `dial` 和实测丢包率计算冗余．
@@ -88,12 +88,12 @@ FEC 参数．可选．仅用于 `fec` 模式．
 - `warm-start`：是否用本端的发送历史热启动．默认为 `true`．
 - `rx-warm-start`：是否用反向的接收历史提示热启动．默认为 `true`．
 - `ml-startup`：是否用 ML 动态选择启动档位．默认为 `false`．仅支持 `auto`/`bbr3`，开启时不能使用 `startup-overrides`．
-- `up-bps` 和 `down-bps`：上下行速率．
+- `up-bps` 和 `down-bps`：`brutal` 和 `brutal-guarded` 的上下行速率，单位为字节每秒．默认分别为 `13107200` 和 `26214400`，按 1024 进制即 100 和 200 Mbps．
 - `guard-delay-ms`：默认为 `45`，取值范围为 `1–5000`．
 
 **`mtu`**: `{ initial, max }`
 
-ADTP 的初始 MTU 与最大 MTU．默认为 `{ initial: 1380, max: 1460 }`．
+ADTP 的初始 MTU 与最大 MTU．默认为 `{ initial: 1380, max: 1460 }`．`initial` 至少为 `1200`，`max` 最大为 `9000`．
 
 **`ebpf-iface` / `ebpf-object`**: `string`
 
@@ -113,11 +113,11 @@ eBPF 挂载的网卡与 eBPF 对象．可选．仅用于 `adtp-ftcp-mimic`．省
 
 **`keepalive-interval-sec` / `idle-timeout-sec`**: `integer`
 
-保活间隔与空闲超时，单位为秒．默认分别为 `15` 和 `120`．
+保活间隔与空闲超时，单位为秒．默认分别为 `15` 和 `120`．保活间隔的取值范围为 `5–120`，空闲超时不能小于保活间隔．
 
 **`path-cache-capacity` / `path-cache-ttl-secs`**: `integer`
 
-路径画像缓存的容量与 TTL．默认分别为 `256` 和 `1800`，TTL 的单位为秒．路径画像按对端 IP 缓存，其中 FEC 路径缓存按 TTL 过期．
+路径画像缓存的容量与 TTL．默认分别为 `256` 和 `1800`，TTL 的单位为秒．容量为 `0` 时关闭缓存．路径画像按对端 IP 缓存，其中 FEC 路径缓存按 TTL 过期．
 
 **`algo-switch-caps`**: `integer`
 
