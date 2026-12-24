@@ -103,6 +103,37 @@ route:
 
 任意顶层规则可在 `TARGET` 后附加带宽权重与限速，例如 `DOMAIN,api.example.org,proxy,p100:l100MiB2`，见 [qos / 带宽调度](/docs/config/qos/)。
 
+## 何时检查规则
+
+每个连接只检查一次规则，而不是每个数据包都检查．之后的数据包都使用同一出站．
+
+| | TCP 连接 | UDP 会话 |
+| --- | --- | --- |
+| 识别依据 | 源 IP 和端口、目标 IP 和端口 | 相同 |
+| 开始 | TCP 握手 | 第一个使用新地址组合的数据包 |
+| 结束 | 连接关闭 | 双向都没有数据包的时间达到 [`udp-session-idle-secs`](/docs/config/perf/#udp-session-idle-secs) |
+
+应用从同一端口向三台服务器发送 UDP 时，会有三个会话．每个会话单独检查规则，可以使用不同的出站．使用 `DIRECT` 时，它们通常仍共用一个对外端口（FullCone NAT）．
+
+[`forward-icmp`](/docs/config/tun/#forward-icmp) 为 `proxy` 时，经过 TUN 的每个 ping 都会检查规则．
+
+### UDP 端口复用
+
+UDP 没有表示会话开始或结束的信号，因此以下两种情况无法区分：
+
+- 应用关闭端口后，另一个应用在会话过期前用同一端口访问同一目标．其数据包会进入旧会话，并沿用旧会话的出站．
+- 两个套接字通过 `SO_REUSEPORT` 共用端口，并访问同一目标．它们属于同一会话．在 Linux 上，有多个套接字符合时进程视为未知，因此 `PROCESS-*`、`UID` 和 `GID` 规则不会命中．
+
+目标不同时不会混淆．在 `hy2` 中，客户端还会发送会话 ID，因此端口相同的两个应用也能区分．
+
+### 不经过 `route` 的流量
+
+- 绕过 TUN 的流量，例如 `route-exclude-address`、`exclude-uid`，以及默认情况下的局域网流量．
+- 由内核直接应答的 DNS 查询，参见 [`enable-dns-hijack`](/docs/config/dns/)．内核自身向 `ns` 发出的查询由 [`dns-route`](/docs/config/dns/#dns-route) 决定出站．
+- 内核自身的连接，例如到代理服务器的连接．
+
+通过 API 修改规则后，已有连接保持原来的出站．在组中选择其他出站时，已有连接的处理方式由 [`switch-behavior`](/docs/config/group/) 决定．
+
 ## 顺序与速度
 
 第一条命中的规则决定结果．只有当连接匹配到需要某项信息的规则时，才会查询该信息，因此应将不需要查询的规则放在前面：
