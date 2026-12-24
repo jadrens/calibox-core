@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream, UdpSocket},
+    net::{TcpStream, UdpSocket},
     process::Command,
     sync::mpsc,
     time::timeout,
@@ -176,8 +176,8 @@ async fn exercise() -> Result<()> {
         Arc::new(Echo),
     )
     .await?;
-    let input = common::listen().await?;
-    let control = common::listen().await?;
+    let input = common::reserve()?;
+    let control = common::reserve()?;
     let addr = input.local_addr()?;
     let api = Controller {
         addr: control.local_addr()?,

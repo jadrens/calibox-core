@@ -35,6 +35,7 @@ Fake-TCP data packets always use `Data Offset = 5`, a 20B header without the TCP
 | `adtp-udp` | UDP (`17`) | `28B / 48B` | Unprivileged, cross-platform | The kernel TCP stack is not involved |
 | `adtp-ftcp-mimic` | Fake-TCP (`6`) | `42B / 62B` | `CAP_BPF` + `CAP_NET_ADMIN`, Linux 5.10+ | `XDP`/`TCX` rewrites packets back to UDP before the stack |
 | `adtp-ftcp-tun` | Fake-TCP (`6`) | `42B` (IPv4) | `CAP_NET_ADMIN` + `/dev/net/tun`, Linux | Isolated `/30` + `nf_tables` NAT |
+| `adtp-ftcp-raw` | Fake-TCP (`6`) | `42B / 62B` | `CAP_NET_RAW` + `CAP_NET_ADMIN`, Linux 5.12+ | An `nf_tables` rule drops the RSTs that the kernel sends from this port |
 
 ## Handshake & Lifecycle
 
@@ -43,7 +44,7 @@ Fake-TCP data packets always use `Data Offset = 5`, a 20B header without the TCP
 1. `adtp-ftcp-*` starts with a Fake-TCP 3-way handshake. `SYN` and `SYN+ACK` are 32B each and carry no TS. The final `ACK|PSH` has a 20B header and piggybacks the 0-RTT `CLIENT_HELLO`.
 2. The server checks 0-RTT data for replays. It verifies `|server_now_ms - client_ts_ms| <= replay-window-ms` (default `30000 ms`) and deduplicates `client_nonce`. A replay receives a stateless `RETRY`, and the handshake completes in 1-RTT.
 3. `PING` frames advance `tcp.seq`/`ack` after `keepalive-interval-sec` (default `15s`). An out-of-window RST triggers `PATH_CHALLENGE` or a rebuild of the outer 4-tuple. `conn_id` is preserved.
-4. Kernel state is cleaned up after a crash. `adtp-ftcp-mimic` detaches through its `BPF_LINK_CREATE` fd (Linux 6.6+). `adtp-ftcp-tun` drops its table through `NFT_TABLE_F_OWNER`.
+4. Kernel state is cleaned up after a crash. `adtp-ftcp-mimic` detaches through its `BPF_LINK_CREATE` fd (Linux 6.6+). `adtp-ftcp-tun` and `adtp-ftcp-raw` drop their tables through `NFT_TABLE_F_OWNER`.
 
 ## Core Mechanisms
 
@@ -54,6 +55,18 @@ Fake-TCP data packets always use `Data Offset = 5`, a 20B header without the TCP
 **`adtp-ftcp-mimic`** rewrites headers in place with eBPF. Because `8B udphdr + 12B mimic_hdr == 20B tcphdr`, `bpf_skb_adjust_room` is not needed. This carrier forces `SO_NO_CHECK` and `IP_PMTUDISC_PROBE` (`DF=1`).
 
 **`adtp-ftcp-tun`** creates a `/30` TUN (`100.127.x.1/30`). `.1` belongs to the kernel and `.2` to the userspace Fake-TCP stack. `DNAT`/`MASQUERADE` rules are applied over Netlink with `nf_conntrack_tcp_be_liberal = 1`.
+
+**`adtp-ftcp-raw`** sends and receives complete TCP packets in userspace. It loads no eBPF program, creates no interface and changes no sysctl.
+
+- Packets are sent with `DF=1` through a raw socket that includes the IP header. They are received through a raw socket with a BPF port filter. Both directions are batched.
+- A TCP socket that does not listen reserves the local port.
+- The kernel has no matching TCP connection and answers with an `RST`. One `nf_tables` rule drops only the RSTs sent from this port. On a client, it is also limited to the peer address. Existing firewall rules are not changed.
+- Packets pass the host firewall first, so the `INPUT` rules of a server must allow the TCP port.
+- Only an `RST` with exactly the expected sequence number closes a connection. One that is merely inside the window receives a challenge ACK. All others are ignored.
+
+With `interface-name`, both directions are bound to that interface.
+
+All `adtp-ftcp-*` carriers use the same wire format. `adtp-ftcp-raw` is tested in both directions with `adtp-ftcp-tun`, but not yet with `adtp-ftcp-mimic`.
 
 **Unprivileged fallback** is configured on each side:
 
@@ -91,7 +104,7 @@ inbounds:
     users:
       - uuid: '<UUID>'
     transport:
-      type: adtp-udp                            # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun
+      type: adtp-udp                            # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun | adtp-ftcp-raw
       config:
         cipher: none                            # none | auto | auto-fast | other ciphers. Default: none
         # <!-- quote: yaml-adtp-common -->
@@ -105,6 +118,7 @@ The carrier used by ADTP. Available values:
 - `adtp-udp`: plain UDP. No privileges are required.
 - `adtp-ftcp-mimic`: Fake-TCP with eBPF TCX/XDP. Requires `CAP_BPF`, `CAP_NET_ADMIN` and Linux 5.10+.
 - `adtp-ftcp-tun`: Fake-TCP with a userspace TUN and `nf_tables` NAT. Requires `CAP_NET_ADMIN`.
+- `adtp-ftcp-raw`: Fake-TCP over raw sockets, for IPv4 and IPv6. Requires `CAP_NET_RAW`, `CAP_NET_ADMIN` and Linux 5.12+.
 
 <!-- quote: adtp-common -->
 

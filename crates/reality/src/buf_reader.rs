@@ -1,4 +1,5 @@
-// Adapted from shoes 0.3.2 (MIT), see ../LICENSE.
+// SPDX-License-Identifier: MIT
+// Adapted from cfal/shoes 0.3.2, Copyright (c) 2021-2023 Alex Lau. See ../LICENSE.
 /// Read slices similar to std::io::Cursor with byteorder extension
 pub struct BufReader<'a> {
     buf: &'a [u8],

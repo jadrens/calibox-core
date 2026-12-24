@@ -23,7 +23,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     process::Command,
     time::timeout,
 };
@@ -273,9 +273,9 @@ async fn mitm_https_capture_rewrite_and_webapi_e2e() -> Result<()> {
 
     let (upstream_addr, upstream_cert_der, upstream_hits) = spawn_tls_upstream().await?;
 
-    let socks = common::listen().await?;
-    let api_listener = common::listen().await?;
-    let dns_listener = common::listen().await?;
+    let socks = common::reserve()?;
+    let api_listener = common::reserve()?;
+    let dns_listener = common::reserve()?;
     let socks_addr = socks.local_addr()?;
     let controller = api_listener.local_addr()?;
     let dns_addr = dns_listener.local_addr()?;
@@ -704,9 +704,9 @@ async fn mitm_open_tcp_http_proxy_server_speaks_first_and_hot_reload() -> Result
         }
     });
 
-    let mixed_listener = common::listen().await?;
-    let api_listener = common::listen().await?;
-    let dns_listener = common::listen().await?;
+    let mixed_listener = common::reserve()?;
+    let api_listener = common::reserve()?;
+    let dns_listener = common::reserve()?;
     let mixed_addr = mixed_listener.local_addr()?;
     let controller = api_listener.local_addr()?;
     let dns_addr = dns_listener.local_addr()?;
@@ -918,9 +918,9 @@ async fn dynamic_mitm_ca_capture_frames_and_route_slots_e2e() -> Result<()> {
         }
     });
 
-    let socks_listener = common::listen().await?;
-    let api_listener = common::listen().await?;
-    let dns_listener = common::listen().await?;
+    let socks_listener = common::reserve()?;
+    let api_listener = common::reserve()?;
+    let dns_listener = common::reserve()?;
     let socks_addr = socks_listener.local_addr()?;
     let controller = api_listener.local_addr()?;
     let dns_addr = dns_listener.local_addr()?;

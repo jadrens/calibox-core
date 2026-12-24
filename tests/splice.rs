@@ -15,7 +15,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream, UdpSocket},
+    net::{TcpStream, UdpSocket},
     process::Command,
     time::timeout,
 };
@@ -47,8 +47,8 @@ async fn eof(socket: &mut TcpStream) -> Result<()> {
 
 #[tokio::test]
 async fn socks5_connect_reaches_raw_vless_relay_and_api_close_cancels_it() -> Result<()> {
-    let socks = common::listen().await?;
-    let api_listener = common::listen().await?;
+    let socks = common::reserve()?;
+    let api_listener = common::reserve()?;
     let server = common::listen().await?;
     let dns = UdpSocket::bind("127.0.0.1:0").await?;
     let dns_addr = dns.local_addr()?;

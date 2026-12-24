@@ -1,4 +1,5 @@
-// Adapted from shoes 0.3.2 (MIT), see ../LICENSE.
+// SPDX-License-Identifier: MIT
+// Adapted from cfal/shoes 0.3.2, Copyright (c) 2021-2023 Alex Lau. See ../LICENSE.
 use super::reality_cipher_suite::CipherSuite;
 use crate::buf_reader::BufReader;
 pub fn extract_client_random(client_hello: &[u8]) -> Result<[u8; 32], std::io::Error> {

@@ -1,6 +1,7 @@
 name: CI
 
 # main and dev run everything. Other branches run what they changed compared to main.
+# Only main saves build caches. The other branches start from them.
 # Run a test many times on a runner to look for random failures:
 #   gh workflow run ci.yml --ref <branch> -f repeat=<test name> -f package=calibox-dns
 on:
@@ -74,8 +75,28 @@ jobs:
           fi
           printf '%s\n' "rust=$rust" "dashboard=$dashboard" "docs=$docs" | tee -a "$GITHUB_OUTPUT"
 
-  # Builds that no test covers: benches, examples, the optional feature and the Android app's core.
+  # Builds that no test covers: benches, examples and the optional feature.
   check:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref_name == 'main' }}
+      - name: All targets
+        run: cargo check --workspace --all-targets --locked
+      - name: Flight recorder
+        run: cargo check --features flight-recorder --locked
+
+  # The core of the Android app.
+  android:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
@@ -89,11 +110,9 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal --target aarch64-linux-android
           rustup default "$RUST_VERSION"
       - uses: Swatinem/rust-cache@v2
-      - name: All targets
-        run: cargo check --workspace --all-targets --locked
-      - name: Flight recorder
-        run: cargo check --features flight-recorder --locked
-      - name: Android
+        with:
+          save-if: ${{ github.ref_name == 'main' }}
+      - name: Check
         run: |
           bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
@@ -115,7 +134,13 @@ jobs:
       matrix:
         include:
           - { name: core, packages: '-p calibox-core' }
-          - { name: crates, packages: '--workspace --exclude calibox-core --exclude calibox-adtp' }
+          # The packages with the slowest tests get their own jobs, and `crates` runs all the others.
+          - { name: hy2, packages: '-p calibox-hy2' }
+          - { name: dirtls, packages: '-p calibox-dirtls' }
+          - name: crates
+            packages: >-
+              --workspace --exclude calibox-core --exclude calibox-hy2
+              --exclude calibox-dirtls --exclude calibox-adtp
           # The end-to-end tests measure timing, so they run one by one.
           - { name: adtp, packages: '-p calibox-adtp', serial: adtp_e2e }
     steps:
@@ -127,6 +152,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.name }}
+          save-if: ${{ github.ref_name == 'main' }}
       # The ICMP tests open unprivileged ping sockets, which the runner image disables.
       - name: Allow unprivileged ICMP sockets
         run: sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
@@ -158,6 +184,8 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref_name == 'main' }}
       - name: Build
         run: |
           cargo test -p calibox-tun --test netns -p calibox-inbound --test inbound --locked --no-run --message-format=json |

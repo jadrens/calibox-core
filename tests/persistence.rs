@@ -10,7 +10,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     process::{Child, Command},
     sync::Mutex,
     time::timeout,
@@ -28,8 +28,7 @@ impl Drop for ChildGuard {
 }
 
 async fn reserve_port() -> Result<SocketAddr> {
-    let listener = common::listen().await?;
-    Ok(listener.local_addr()?)
+    Ok(common::reserve()?.local_addr()?)
 }
 
 async fn start_core(
@@ -69,6 +68,7 @@ async fn stop_core(mut guard: ChildGuard) -> Result<()> {
     Ok(())
 }
 
+/// Use a new `client` for every core. An old one can still try the connections of the last core.
 async fn api_json(
     client: &Client,
     addr: SocketAddr,
@@ -222,10 +222,10 @@ async fn select_db_persists_group_and_dialer_and_respects_opt_in_dbs() -> Result
         });
         std::fs::write(&cfg_path, cfg.to_string())?;
 
-        let client = Client::builder().no_proxy().build()?;
 
         // Run 1: mutate group selection, dialer override, runtime config, and probe delay.
         let child1 = start_core(&cfg_path, socks_addr, controller_addr).await?;
+        let client = Client::builder().no_proxy().build()?;
         api_json(
             &client,
             controller_addr,
@@ -266,6 +266,7 @@ async fn select_db_persists_group_and_dialer_and_respects_opt_in_dbs() -> Result
 
         // Run 2: group selection and dialer override survive restart; runtime config and history do not.
         let child2 = start_core(&cfg_path, socks_addr, controller_addr).await?;
+        let client = Client::builder().no_proxy().build()?;
         let pick = api_json(
             &client,
             controller_addr,
@@ -318,6 +319,7 @@ async fn select_db_persists_group_and_dialer_and_respects_opt_in_dbs() -> Result
         stop_core(child2).await?;
 
         let child3 = start_core(&cfg_path, socks_addr, controller_addr).await?;
+        let client = Client::builder().no_proxy().build()?;
         let edge3 = api_json(
             &client,
             controller_addr,
@@ -369,8 +371,8 @@ async fn opt_in_config_db_and_history_db_persist_across_restart() -> Result<()> 
         });
         std::fs::write(&cfg_path, cfg.to_string())?;
 
-        let client = Client::builder().no_proxy().build()?;
         let child1 = start_core(&cfg_path, socks_addr, controller_addr).await?;
+        let client = Client::builder().no_proxy().build()?;
         api_json(
             &client,
             controller_addr,
@@ -415,6 +417,7 @@ async fn opt_in_config_db_and_history_db_persist_across_restart() -> Result<()> 
         stop_core(child1).await?;
 
         let child2 = start_core(&cfg_path, socks_addr, controller_addr).await?;
+        let client = Client::builder().no_proxy().build()?;
         let configs =
             api_json(&client, controller_addr, Method::GET, "/configs", None, 200).await?;
         assert_eq!(configs["mode"], "global");
@@ -557,8 +560,8 @@ async fn stat_db_persists_traffic_across_restart_and_honors_selective_switches()
         });
         std::fs::write(&cfg_path, cfg.to_string())?;
 
-        let client = Client::builder().no_proxy().build()?;
         let child1 = start_core(&cfg_path, socks_addr, controller_addr).await?;
+        let client = Client::builder().no_proxy().build()?;
         send_socks5_http_request(
             socks_addr,
             Some(("alice", "secret")),
@@ -582,6 +585,7 @@ async fn stat_db_persists_traffic_across_restart_and_honors_selective_switches()
 
         // Run 2: verify stat.db restored 100% of traffic & user stats, then disable all metering switches.
         let child2 = start_core(&cfg_path, socks_addr, controller_addr).await?;
+        let client = Client::builder().no_proxy().build()?;
         let stats2 = api_json(&client, controller_addr, Method::GET, "/stats", None, 200).await?;
         assert_eq!(stats2["uploadTotal"].as_u64(), Some(up1));
         assert_eq!(stats2["downloadTotal"].as_u64(), Some(down1));
@@ -645,6 +649,7 @@ async fn stat_db_persists_traffic_across_restart_and_honors_selective_switches()
         stop_core_graceful(child2).await?;
 
         let child3 = start_core(&cfg_path, socks_addr, controller_addr).await?;
+        let client = Client::builder().no_proxy().build()?;
         let stats3 = api_json(&client, controller_addr, Method::GET, "/stats", None, 200).await?;
         assert_eq!(stats3["uploadTotal"].as_u64(), Some(0));
         assert_eq!(stats3["downloadTotal"].as_u64(), Some(0));
@@ -699,8 +704,8 @@ async fn dynamic_persist_toggle_and_overrides_management_work_across_restarts() 
         });
         std::fs::write(&cfg_path, cfg.to_string())?;
 
-        let client = Client::builder().no_proxy().build()?;
         let child1 = start_core(&cfg_path, socks_addr, controller_addr).await?;
+        let client = Client::builder().no_proxy().build()?;
 
         // Initially disabled; GET /configs/overrides must not create config.db on disk.
         let initial_cfg =
@@ -764,6 +769,7 @@ async fn dynamic_persist_toggle_and_overrides_management_work_across_restarts() 
 
         // Restart even though YAML still says persist.runtime-config: false!
         let child2 = start_core(&cfg_path, socks_addr, controller_addr).await?;
+        let client = Client::builder().no_proxy().build()?;
         let cfg2 = api_json(&client, controller_addr, Method::GET, "/configs", None, 200).await?;
         assert_eq!(cfg2["persist-runtime-config"], json!(true));
         assert_eq!(cfg2["persisted-overrides-count"], json!(4));
@@ -843,12 +849,12 @@ async fn allow_lan_rebinds_local_proxies_and_survives_restart() -> Result<()> {
             "route": ["MATCH,DIRECT"]
         });
         std::fs::write(&cfg_path, cfg.to_string())?;
-        let client = Client::builder().no_proxy().build()?;
         let other = |addr: SocketAddr| SocketAddr::from(([127, 0, 0, 2], addr.port()));
         let reachable = |addr: SocketAddr| async move { TcpStream::connect(addr).await.is_ok() };
         let configs = "/configs";
 
         let child = start_core(&cfg_path, proxy_addr, controller_addr).await?;
+        let client = Client::builder().no_proxy().build()?;
         let state = api_json(&client, controller_addr, Method::GET, configs, None, 200).await?;
         assert_eq!(state["allow-lan"], false);
         assert!(!reachable(other(proxy_addr)).await);
@@ -885,6 +891,7 @@ async fn allow_lan_rebinds_local_proxies_and_survives_restart() -> Result<()> {
         stop_core(child).await?;
 
         let child = start_core(&cfg_path, proxy_addr, controller_addr).await?;
+        let client = Client::builder().no_proxy().build()?;
         assert!(reachable(other(proxy_addr)).await);
         let path = "/configs/overrides";
         let list = api_json(&client, controller_addr, Method::GET, path, None, 200).await?;
