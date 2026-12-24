@@ -75,9 +75,9 @@ perf:
 
 **`profile`**: `string`
 
-性能预设档位．默认为 `client`（兼容别名 `balanced`）．各档位的取值见本页末尾的表格．
+性能预设档位．默认为 `client`．各档位的取值见本页末尾的表格．
 
-共有 10 个档位：`low-mem`（别名 `low-memory`）、`low-compute`、`client-lite`、`client`、`client-heavy`、`server-lite`、`server`、`server-heavy`、`max-throughput` 和 `dynamic`．
+共有 10 个档位：`low-mem`、`low-compute`、`client-lite`、`client`、`client-heavy`、`server-lite`、`server`、`server-heavy`、`max-throughput` 和 `dynamic`．
 
 **`route`**: [`object`](#perf-route)
 

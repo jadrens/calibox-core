@@ -243,7 +243,6 @@ impl Config {
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum AdtpNodePerfProfile {
-    #[serde(alias = "low-mem")]
     LowMemory,
     Balanced,
     MaxThroughput,

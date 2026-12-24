@@ -33,7 +33,7 @@ proxy: {}
 
 **`perf`**: [`object`](/docs/config/perf/)
 
-性能参数，包括预设档位、IP 和域名匹配器、缓存大小、内存分配器与 SIMD．默认为 `profile: client`（兼容别名 `balanced`）．
+性能参数，包括预设档位、IP 和域名匹配器、缓存大小、内存分配器与 SIMD．默认为 `profile: client`．
 
 **`stats`**: [`object`](/docs/config/stats/)
 
@@ -111,7 +111,7 @@ calibox-core -d /etc/calibox -c config.yaml  # 指定工作目录
 #   apps: true                                  # 是否按应用/UID/进程统计流量（默认跟随 api.enable）
 
 # perf:                                         # [可选] 性能档位、匹配算法、缓存与 SIMD 加速配置（字段默认为 profile，即跟随所选档位）
-#   profile: client                             # 性能预设档位：low-mem（别名 low-memory）| low-compute | client-lite | client（默认，别名 balanced）| client-heavy | server-lite | server | server-heavy | max-throughput | dynamic
+#   profile: client                             # 性能预设档位：low-mem | low-compute | client-lite | client（默认）| client-heavy | server-lite | server | server-heavy | max-throughput | dynamic
 #   route:                                      # 何时查询或加载规则需要的信息：on-demand（默认，连接匹配到需要的规则时）| always | off
 #     find-socket: on-demand                    # UID，套接字标记；find-process 也需要它
 #     find-process: on-demand                   # 进程名、路径和 GID（查询其他用户的进程名需 root 或 CAP_SYS_PTRACE）
@@ -280,7 +280,7 @@ inbounds:                                       # 入站监听器列表（至少
     # user: alice                               # [变体] 引用全局 users 中的用户口令（须删除上方 password）
     enable-udp: true                            # 是否同时启用原生 UDP 监听与 UoT（UDP-over-TCP）支持（默认 true）
     enable-tfo: false                           # 是否启用 TCP Fast Open（默认 false）
-    # transport:                                # [可选] 统一传输层与插件封装（省略时默认 type: tcp；彻底取代旧顶层 plugin / plugin-opts）
+    # transport:                                # [可选] 统一传输层与插件封装（省略时默认 type: tcp）
     #   type: tcp                               # [变体 1] 原生 TCP（默认；enable-udp: true 时同时监听同端口原生 UDP）
     # transport:                                # [变体 2] 内置 simple-obfs HTTP/TLS 流量混淆传输
     #   type: tcp-plug-obfs                     # 传输类型：tcp-plug-obfs
@@ -715,7 +715,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   enable-tfo: false                         # 是否启用 TCP Fast Open（默认 false）
   #   udp-over-tcp: false                       # 是否走 UoT 封装 UDP：false（默认）| true | 1 | 2 | { enabled: true, version: 2 }（启用 adtp-* 传输时自动走 UoT v2）
   #   # udp-over-tcp-version: 2                 # [可选] 配合 udp-over-tcp: true 指定协议版本：1 | 2（默认 2）
-  #   # transport:                              # [可选] 统一客户端传输层（省略时默认 type: tcp；彻底取代旧顶层 plugin / plugin-opts）
+  #   # transport:                              # [可选] 统一客户端传输层（省略时默认 type: tcp）
   #   #   type: tcp-plug-obfs                   # [变体] 内置 simple-obfs 客户端混淆传输
   #   #   config: { mode: http, host: cover.example.org, uri: / } # simple-obfs 客户端参数（mode 可选 http | tls）
   #   # transport:                              # [变体] 内置 v2ray-plugin WebSocket / WSS 客户端传输
@@ -1099,7 +1099,7 @@ dns:                                            # 内置 Fake-IP DNS 服务与�
 groups:                                         # 策略组列表（默认选首项，支持嵌套引用，禁止循环依赖）
   - name: default                               # 策略组名称（供 route 规则或其他策略组引用）
     type: select                                # 策略组类型：select（手动/API 切换选择组，持久态存入 select.db）
-    switch-behavior: reset-conn                 # 切换节点时的连接处理策略（别名 switch-behaviour）：reset-conn（默认，断开旧连接）| keep-conn（保留旧连接）| trans-conn（尝试平滑迁移）
+    switch-behavior: reset-conn                 # 切换节点时的连接处理策略：reset-conn（默认，断开旧连接）| keep-conn（保留旧连接）| trans-conn（尝试平滑迁移）
     proxies: [DIRECT, REJECT]                   # 候选出站或子策略组列表（非空）
   # - name: pool                                # [可选] 前置拨号器组（供出站 dialer-proxy 与 /dialers 接口切换链路）
   #   type: dialer                              # 策略组类型：dialer（名称禁止为 GLOBAL）

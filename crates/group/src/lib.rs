@@ -33,7 +33,7 @@ pub struct Group {
     pub proxies: Vec<String>,
     #[serde(rename = "enable-hidden")]
     pub hidden: Option<bool>,
-    #[serde(default, rename = "switch-behavior", alias = "switch-behaviour")]
+    #[serde(default, rename = "switch-behavior")]
     pub switch_behavior: SwitchBehavior,
 }
 
@@ -234,7 +234,7 @@ fn builtin_direct_and_reject_can_be_overridden_without_duplicates() {
 }
 
 #[test]
-fn switch_behavior_defaults_to_reset_and_supports_aliases() {
+fn switch_behavior_defaults_to_reset() {
     let def: Group = serde_json::from_value(serde_json::json!({
         "name": "g1",
         "type": "select",
@@ -256,7 +256,7 @@ fn switch_behavior_defaults_to_reset_and_supports_aliases() {
     let trans: Group = serde_json::from_value(serde_json::json!({
         "name": "g3",
         "type": "select",
-        "switch-behaviour": "trans-conn",
+        "switch-behavior": "trans-conn",
         "proxies": ["DIRECT"]
     }))
     .unwrap();

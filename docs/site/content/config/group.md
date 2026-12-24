@@ -41,7 +41,7 @@ groups:
 
 **`switch-behavior`**: `string`
 
-切换该组选中的节点时，如何处理已建立的活跃连接．默认为 `reset-conn`．字段名也可以写作 `switch-behaviour`．
+切换该组选中的节点时，如何处理已建立的活跃连接．默认为 `reset-conn`．
 
 - `reset-conn`：立即中断依赖该组的活跃连接，客户端随后在新节点上重新建立连接．
 - `keep-conn`：已有的活跃连接继续使用旧节点，新建的连接使用新节点．
