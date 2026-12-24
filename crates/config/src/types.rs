@@ -2,7 +2,7 @@ use std::{net::SocketAddr, path::PathBuf};
 
 use serde::Deserialize;
 
-use crate::{Node, OnUnprivilegedConfig, PerfConfig, User};
+use crate::{FindMode, Node, OnUnprivilegedConfig, PerfConfig, RoutePerfConfig, User};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UpdateInterval(u64);
@@ -509,12 +509,19 @@ impl Default for ResolvedStatsConfig {
 }
 
 impl StatsConfig {
-    pub fn resolve(self, api_enabled: bool, has_users: bool) -> ResolvedStatsConfig {
+    pub fn resolve(
+        self,
+        api_enabled: bool,
+        has_users: bool,
+        find: RoutePerfConfig,
+    ) -> ResolvedStatsConfig {
+        // Counting apps needs the process of every connection, so this alone does not start it.
+        let finds_all = find.find_process == FindMode::Always && find.find_socket != FindMode::Off;
         ResolvedStatsConfig {
             persist: self.persist,
             users: self.users.unwrap_or(api_enabled && has_users),
             connections: self.connections.unwrap_or(api_enabled),
-            apps: self.apps.unwrap_or(api_enabled),
+            apps: self.apps.unwrap_or(api_enabled && finds_all),
         }
     }
 }

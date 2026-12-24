@@ -479,7 +479,7 @@ impl Engine {
             (None, crate::state::SavedRuntimeConfig::default())
         };
         let has_any_users = !cfg.users.is_empty() || !inbound_users.is_empty();
-        let mut resolved_stats = cfg.stats.resolve(cfg.api.enable, has_any_users);
+        let mut resolved_stats = cfg.stats.resolve(cfg.api.enable, has_any_users, cfg.perf.route);
         if let Some(p) = saved_runtime.stats_persist {
             resolved_stats.persist = p;
         }
@@ -558,6 +558,14 @@ impl Engine {
                 tracing::warn!("PROTOCOL rules match nothing while perf.route.find-protocol is off");
             }
         }
+        let process = saved_runtime.find_process.unwrap_or(perf.route.find_process);
+        if resolved_stats.apps
+            && (process == FindMode::Off || perf.route.find_socket == FindMode::Off)
+        {
+            tracing::warn!(
+                "stats.apps looks up the process of every connection, although find-process or find-socket is off"
+            );
+        }
         let initial_stats_active =
             resolved_stats.connections || resolved_stats.apps || resolved_stats.users;
         let initial_mitm_active = mitm.as_ref().is_some_and(|m| m.is_active());
@@ -572,7 +580,7 @@ impl Engine {
         let routing = Arc::new(AtomicRouting::new(Routing {
             mode: saved_runtime.mode.unwrap_or(cfg.config.mode),
             log_level: saved_runtime.log_level.unwrap_or(cfg.config.log_level),
-            process: saved_runtime.find_process.unwrap_or(perf.route.find_process),
+            process,
             sniffing: initial_sniffing,
             unified_delay: saved_runtime.unified_delay.unwrap_or(cfg.config.unified_delay),
         }));

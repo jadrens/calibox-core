@@ -4,7 +4,7 @@
 #   persist: false                              # 是否将累计流量持久化到 <data-dir>/stat.db（默认 false）
 #   users: true                                 # 是否按用户统计流量（默认跟随 api.enable && 存在认证用户；traffic-limit 配额始终生效）
 #   connections: true                           # 是否按活跃连接、入站、出站与域名统计流量（默认跟随 api.enable）
-#   apps: true                                  # 是否按应用/UID/进程统计流量（默认跟随 api.enable）
+#   apps: true                                  # 是否按应用/UID/进程统计流量，会查找每个连接的进程（api.enable 且 find-process: always 时默认为 true）
 
 # perf:                                         # [可选] 性能档位、匹配算法、缓存与 SIMD 加速配置（字段默认为 profile，即跟随所选档位）
 #   profile: client                             # 性能预设档位：low-mem | low-compute | client-lite | client（默认）| client-heavy | server-lite | server | server-heavy | max-throughput | dynamic

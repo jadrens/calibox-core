@@ -1573,3 +1573,26 @@ fn an_inbound_can_listen_on_several_ports() {
     assert!(parse(list, ", {name: a, type: mixed, listen: '127.0.0.1:9'}").is_err());
     assert!(parse(list, ", {name: b, type: mixed, listen: '127.0.0.1:2001'}").is_err());
 }
+
+#[test]
+fn app_statistics_are_on_by_default_only_if_every_process_is_found() {
+    let find = |find_socket, find_process| RoutePerfConfig {
+        find_socket,
+        find_process,
+        ..Default::default()
+    };
+    let default = StatsConfig::default();
+    for (api, find, apps) in [
+        (true, find(FindMode::OnDemand, FindMode::Always), true),
+        (false, find(FindMode::OnDemand, FindMode::Always), false),
+        (true, find(FindMode::OnDemand, FindMode::OnDemand), false),
+        (true, find(FindMode::OnDemand, FindMode::Off), false),
+        (true, find(FindMode::Off, FindMode::Always), false),
+    ] {
+        assert_eq!(default.resolve(api, false, find).apps, apps, "{api} {find:?}");
+        for wanted in [true, false] {
+            let stats = StatsConfig { apps: Some(wanted), ..default };
+            assert_eq!(stats.resolve(api, false, find).apps, wanted);
+        }
+    }
+}

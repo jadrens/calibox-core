@@ -2272,6 +2272,26 @@ mod find_tests {
     }
 
     #[tokio::test]
+    async fn app_statistics_look_up_every_process() -> Result<()> {
+        for find in ["{}", "{find-process: off}", "{find-socket: off}"] {
+            let s = setup(find, &["MATCH,DIRECT"])?;
+            assert_eq!(s.connect().await, ("DIRECT".into(), None, None, 0), "{find}");
+            let mut flags = s.engine.stats.flags();
+            assert!(!flags.apps);
+            flags.apps = true;
+            s.engine.stats.set_flags(flags);
+            let found = ("DIRECT".into(), Some("curl".into()), Some(1000), 1);
+            assert_eq!(s.connect().await, found, "{find}");
+            // Also where no rules are used.
+            let (next, ..) =
+                parse_config_patch(&json!({"mode": "direct"}), s.engine.routing.load()).unwrap();
+            s.engine.routing.store(next);
+            assert_eq!(s.connect().await, found, "{find}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn dynamic_rules_follow_the_data_settings() -> Result<()> {
         let rule = "IP-ASN,64500,hit";
         // The file is only looked for once there is such a rule.

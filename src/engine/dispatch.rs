@@ -257,13 +257,18 @@ impl Dispatcher {
 
     /// `needed` as far as it is not switched off, and what is always looked up.
     fn lookup_wanted(&self, needed: OwnerLookup) -> OwnerLookup {
-        let socket = self.find.find_socket;
+        let (socket, process) = if self.stats.flags().apps {
+            // Each connection is counted for its app.
+            (FindMode::Always, FindMode::Always)
+        } else {
+            (self.find.find_socket, self.routing.load().process)
+        };
         // The search for the process starts with the socket.
         if socket == FindMode::Off {
             return OwnerLookup::default();
         }
         OwnerLookup {
-            process: self.routing.load().process.wanted(needed.process),
+            process: process.wanted(needed.process),
             uid: socket.wanted(needed.uid),
             gid: needed.gid,
             mark: socket.wanted(needed.mark),

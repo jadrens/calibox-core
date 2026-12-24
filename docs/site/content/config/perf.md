@@ -327,7 +327,7 @@ perf:
 
 查找套接字所属的进程，得到进程名、路径和组 ID．不使用 eBPF 时比 `find-socket` 慢得多．`global` 和 `direct` 模式不使用规则，因此 `on-demand` 在这两种模式下不会查询．未查询时进程名和路径为空，`PROCESS-*` 规则不会命中．可以在运行时通过 [`PATCH /configs`](/docs/other/webapi/configs/) 修改．默认为 `on-demand`．
 
-[`stats.apps`](/docs/config/stats/) 只列出查询过进程或 UID 的应用．要列出全部应用，请设为 `always`．
+开启 [`stats.apps`](/docs/config/stats/) 时，每个连接的流量都要计入对应的应用，因此 `find-socket` 和 `find-process` 都等同于 `always`．
 
 **`find-protocol`**: `string`
 
