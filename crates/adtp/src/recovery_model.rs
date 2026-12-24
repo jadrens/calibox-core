@@ -2,7 +2,7 @@
 //!
 //! Decides, from the sender's channel estimate, how much forward redundancy to send, over
 //! which block length, and how long ARQ should wait for it. Derivation and measured results:
-//! `docs/adtp_adaptive_recovery_report.md`.
+//! `adtp_adaptive_recovery_report.md`.
 //!
 //! Model. Erasure channel with loss rate `p` and mean burst length `L`; feedback arrives one
 //! RTT later. A lost packet is repaired either by ARQ after `T_arq` (RTT + reorder window +

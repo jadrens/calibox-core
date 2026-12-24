@@ -8,7 +8,7 @@ sidebar_position: 2
 Except for the DirTLS section, all results are for ADTP and come from two versions. Recovery v2 is the FEC and retransmission logic added in commit `3ba8cdb`, now in `main`. The methods are SIMD microbenchmarks, real loopback, CPU time of decisions, and simulation with a virtual clock. Results from different sources or methods cannot be compared directly.
 
 - **Before v2**: measured before that commit.
-- **Recovery v2**: from `docs/adtp_research_v2_report.md` (`adtp_lab` v2 and `recovery_bench`).
+- **Recovery v2**: from `adtp_research_v2_report.md` (`adtp_lab` v2 and `recovery_bench`).
 
 ## DirTLS
 

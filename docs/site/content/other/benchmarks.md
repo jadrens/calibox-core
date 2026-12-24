@@ -8,7 +8,7 @@ sidebar_position: 2
 除 DirTLS 一节外，以下均为 ADTP 数据，来自两个版本．恢复 v2 指提交 `3ba8cdb` 引入的 FEC 与重传逻辑，已合入 `main`．数据按测试方法分为 SIMD 微基准、真实回环、CPU 决策耗时和虚拟时钟仿真．不同来源、不同方法的结果不能直接比较．
 
 - **v2 之前**：在该提交之前测得．
-- **恢复 v2**：来自研究报告 `docs/adtp_research_v2_report.md`，含 `adtp_lab` v2 与 `recovery_bench` 的结果．
+- **恢复 v2**：来自研究报告 `adtp_research_v2_report.md`，含 `adtp_lab` v2 与 `recovery_bench` 的结果．
 
 ## DirTLS
 
