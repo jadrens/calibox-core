@@ -370,7 +370,7 @@ impl ConnDriver {
 
     /// Queue what must be sent again from a lost packet.
     pub(super) fn recover_lost(&mut self, frames: Vec<Frame>, next_gen: u8) {
-        let gen = next_gen.clamp(1, 15);
+        let rgen = next_gen.clamp(1, 15);
         for f in frames {
             match f {
                 Frame::Datagram { .. }
@@ -382,7 +382,7 @@ impl ConnDriver {
                 | Frame::FecSource { .. }
                 | Frame::FecFeedback { .. } => {}
                 f => {
-                    self.retransmit_queue.push_back((f, gen));
+                    self.retransmit_queue.push_back((f, rgen));
                     self.retransmissions += 1;
                 }
             }
@@ -476,7 +476,7 @@ impl ConnDriver {
     /// the front of the retransmit queue (they carry explicit offsets); datagrams go back to
     /// their queue; ACK / PING / PADDING are regenerated on demand and can be dropped.
     pub(super) fn requeue_unsent(&mut self, frames: Vec<Frame>, retx_gen: u8) {
-        let gen = if retx_gen > 0 { retx_gen } else { 1 };
+        let rgen = if retx_gen > 0 { retx_gen } else { 1 };
         for f in frames.into_iter().rev() {
             match f {
                 Frame::Datagram { data } => self.datagram_queue.push_front(data),
@@ -487,7 +487,7 @@ impl ConnDriver {
                 | Frame::FecRepair(_)
                 | Frame::FecSource { .. }
                 | Frame::FecFeedback { .. } => {}
-                other => self.retransmit_queue.push_front((other, gen)),
+                other => self.retransmit_queue.push_front((other, rgen)),
             }
         }
     }

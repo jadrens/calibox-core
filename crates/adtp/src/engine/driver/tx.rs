@@ -335,7 +335,7 @@ impl ConnDriver {
 
             if pacer_ready {
                 if allow_retx {
-                    while let Some((f, gen)) = self.retransmit_queue.front() {
+                    while let Some((f, _)) = self.retransmit_queue.front() {
                         self.tx_tmp_buf.clear();
                         f.encode(&mut self.tx_tmp_buf);
                         if self.tx_plain_buf.len() + self.tx_tmp_buf.len() > budget
@@ -349,17 +349,17 @@ impl ConnDriver {
                             let overhead = self.tx_tmp_buf.len() - data.len();
                             let max_data = budget.saturating_sub(overhead + 8);
                             if max_data > 0 && max_data < data.len() {
-                                let (whole, gen) = self.retransmit_queue.pop_front().unwrap();
+                                let (whole, rgen) = self.retransmit_queue.pop_front().unwrap();
                                 let (head, tail) = split_stream_frame(whole, max_data);
                                 if let Some(tail) = tail {
-                                    self.retransmit_queue.push_front((tail, gen));
+                                    self.retransmit_queue.push_front((tail, rgen));
                                 }
-                                self.retransmit_queue.push_front((head, gen));
+                                self.retransmit_queue.push_front((head, rgen));
                                 continue;
                             }
                         }
-                        let (f, gen) = self.retransmit_queue.pop_front().unwrap();
-                        pkt_retx_gen = pkt_retx_gen.max(gen);
+                        let (f, rgen) = self.retransmit_queue.pop_front().unwrap();
+                        pkt_retx_gen = pkt_retx_gen.max(rgen);
                         ack_eliciting |= f.is_ack_eliciting();
                         has_data_frame = true;
                         self.tx_plain_buf.extend_from_slice(&self.tx_tmp_buf);
