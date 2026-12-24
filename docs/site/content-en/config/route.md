@@ -46,7 +46,7 @@ route:
   - 'NOT,((NETWORK,TCP)),default'                            # The condition does not match
   - 'RULE-SET,lists/media.yaml,default,no-resolve'           # File with conditions, all for this target
   - 'SUB-RULE,(IN-USER,alice),rules/alice.yaml'              # File with complete rules, used if the condition matches
-  - 'PROTOCOL,ssh/stun,DIRECT'                               # tls | dtls | quic | http | ssh | dns | stun. Needs sniffer
+  - 'PROTOCOL,ssh/stun,DIRECT'                               # tls | http | quic | bittorrent and others. Needs sniffer
   - 'LUA,choose.lua,process,default'                         # Script. uid or process adds fields, optional
   - 'MATCH,default'                                          # Everything else. Put it last
 ```
@@ -79,7 +79,7 @@ The format is `TYPE,PAYLOAD,TARGET[,options]`. `MATCH` has no payload. Sub-rules
 | `IN-INTERFACE` | `IN-INTERFACE,br-lan/eth0,proxy` | Network interface on which the connection arrived. See [Connection origin](#connection-origin) |
 | `DSCP` | `DSCP,46/8-10,proxy` | DSCP of the first packet, `0–63` |
 | `FWMARK` | `FWMARK,0x10/100-110,proxy` | Firewall mark, decimal or `0x` hex |
-| `PROTOCOL` | `PROTOCOL,ssh/stun,DIRECT` | `tls`, `dtls`, `quic`, `http`, `ssh`, `dns` or `stun`. See [Protocol detection](#protocol-detection) |
+| `PROTOCOL` | `PROTOCOL,ssh/stun,DIRECT` | One or more of [14 names](#protocol-detection), such as `tls`, `quic` or `bittorrent` |
 | `NETWORK` | `NETWORK,UDP,proxy` | `TCP` / `UDP` / `ICMP` |
 | `IN-NAME` | `IN-NAME,local-http/local-socks,proxy` | List of inbound names |
 | `IN-USER` / `IN-USER-ID` | `IN-USER,alice/bob,vip` | Authenticated username / global `users[].id` |
@@ -150,7 +150,7 @@ The first matching rule decides. Information is only looked up when a connection
 | `GEOSITE` | `none`, after `load-geosite` | The first connection loads the data |
 | `DST-GEOIP`, `SRC-GEOIP` | `none`, after `load-geoip` | The first connection loads the data |
 | `IP-ASN`, `SRC-IP-ASN` | `none`, after `load-asndata` | The first connection loads the data |
-| `PROTOCOL`, if the client speaks first: `tls`, `http`, `ssh`, `quic`, `dtls`, `dns`, `stun` | `sniff`, `find-protocol` | Reads the first data, which the client sends anyway |
+| `PROTOCOL`, if the client speaks first, as in all [supported protocols](#protocol-detection) | `sniff`, `find-protocol` | Reads the first data, which the client sends anyway |
 | `PROTOCOL`, if the [server speaks first](#who-speaks-first): FTP, SMTP, MySQL and others | `sniff`, on their usual ports `find-server-first-protocol` | Waits for data that the client does not send, then does not match |
 | `LUA` | As `PROTOCOL`. With `uid` also `find-socket`, with `process` also `find-process` | Runs the script |
 | Destination IPs without `no-resolve` | DNS | Looks up the IP, if the destination is a domain |
@@ -227,7 +227,7 @@ A file can contain further `SUB-RULE` rules, but not `SLOT`.
 `PROTOCOL` needs [`sniffer.enable`](/docs/config/sniffer/). Without it, the rule never matches.
 
 - The first data of a connection is checked when it reaches such a rule or a `LUA` rule, on all ports. Only the protocols that your rules name are checked. [`perf.route.find-protocol`](/docs/config/perf/#perf-route) can change when. `sniffer.sniff` only limits where domains are read. `skip-src-address` and `skip-dst-address` still apply.
-- `tls`, `http`, `ssh` and `dns` are recognized over TCP, `quic`, `dtls` and `dns` over UDP, and `stun` over both. See [how they are recognized](/docs/config/sniffer/#how-protocols-are-recognized). Protocols in which the server speaks first, such as FTP and SMTP, are not recognized.
+- Over TCP: `tls`, `ssh`, `http`, `rdp`, `smb`, `mqtt` and `postgres`. Over UDP: `quic`, `dtls`, `wireguard` and `ntp`. Over both: `bittorrent`, `stun` and `dns`. See [how they are recognized](/docs/config/sniffer/#how-protocols-are-recognized). Protocols in which the server speaks first, such as FTP and SMTP, are not recognized.
 - DNS queries that the core answers itself (`dns.enable-dns-hijack`) never reach `route`.
 
 ### Who speaks first
@@ -236,7 +236,7 @@ calibox can only read what the client sends before the server is connected. If t
 
 | First to speak | Protocols | At a `PROTOCOL` or `LUA` rule |
 | --- | --- | --- |
-| Client | `tls`, `http`, `quic`, `dtls`, `dns`, `stun` | Recognized without a wait |
+| Client | All supported protocols except `ssh` | Recognized without a wait |
 | Both | `ssh` | Recognized without a wait. The server sends its version first in many cases, but usual clients send theirs without waiting for it |
 | Server | FTP (`21`), Telnet (`23`), SMTP (`25`, `587`, `2525`), POP3 (`110`), NNTP (`119`), IMAP (`143`), MySQL (`3306`), VNC (`5900–5909`) | Not recognized. Waits about `10` ms |
 | Server, on any other port | The same protocols | Not recognized. Waits for `sniffer.timeout`, `100` ms by default |

@@ -127,8 +127,8 @@ export function detection(c: Canvas, start: Pick<Node, "text" | "sub">, methods:
       dash: !method.wanted,
     });
     c.text(x + 24, y + 25, method.name, { size: 13, weight: 600, fill: method.wanted ? tone.text : c.p.muted });
-    c.text(x + 92, y + 17, method.test, { size: 12.5, fill: method.wanted ? tone.text : c.p.muted, maxWidth: 440 });
-    c.text(x + 92, y + 32, method.detail, { size: 11, fill: c.p.muted, maxWidth: 440 });
+    c.text(x + 104, y + 17, method.test, { size: 12.5, fill: method.wanted ? tone.text : c.p.muted, maxWidth: 450 });
+    c.text(x + 104, y + 32, method.detail, { size: 11, fill: c.p.muted, maxWidth: 450 });
     c.text(x + w - 24, y + 25, method.wanted ? { zh: "检查", en: "checked" } : { zh: "跳过", en: "skipped" }, {
       size: 12,
       anchor: "end",

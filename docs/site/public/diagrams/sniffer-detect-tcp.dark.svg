@@ -1,43 +1,68 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 790 715" width="790" height="715" role="img" aria-label="TCP：识别协议的过程">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 790 945" width="790" height="945" role="img" aria-label="TCP：识别协议的过程">
 <defs><marker id="a0" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 1 L10 5 L0 9 z" fill="#7d828c"/></marker></defs>
 <path d="M270 228 V262" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
-<path d="M160 526 V569" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
-<path d="M395 526 V569" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
-<path d="M630 526 V569" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
-<rect x="60" y="262" width="670" height="264" rx="6" fill="#2c2d30" stroke="#55585f" stroke-width="1"/>
+<path d="M160 756 V799" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M395 756 V799" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M630 756 V799" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
+<rect x="60" y="262" width="670" height="494" rx="6" fill="#2c2d30" stroke="#55585f" stroke-width="1"/>
 <text x="76" y="284" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" font-weight="600" text-anchor="start" fill="#e8e4df">方法表：只检查规则中写出的协议</text>
 <rect x="68" y="296" width="654" height="40" rx="5" fill="#22322b" stroke="#4f9e7d" stroke-width="1"/>
 <text x="84" y="321" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#86d0ad">tls</text>
-<text x="152" y="313" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#86d0ad">以 16 03 开头，第 5 字节为 01？</text>
-<text x="152" y="328" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11" text-anchor="start" fill="#a9adb5">包含 ClientHello 的握手记录</text>
+<text x="164" y="313" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#86d0ad">以 16 03 开头，第 5 字节为 01？</text>
+<text x="164" y="328" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11" text-anchor="start" fill="#a9adb5">包含 ClientHello 的握手记录</text>
 <text x="706" y="321" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="end" fill="#86d0ad">检查</text>
 <rect x="68" y="342" width="654" height="40" rx="5" fill="#22322b" stroke="#4f9e7d" stroke-width="1"/>
 <text x="84" y="367" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#86d0ad">ssh</text>
-<text x="152" y="359" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#86d0ad">以 SSH- 开头？</text>
-<text x="152" y="374" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11" text-anchor="start" fill="#a9adb5">客户端的版本行</text>
+<text x="164" y="359" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#86d0ad">以 SSH- 开头？</text>
+<text x="164" y="374" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11" text-anchor="start" fill="#a9adb5">客户端的版本行</text>
 <text x="706" y="367" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="end" fill="#86d0ad">检查</text>
 <rect x="68" y="388" width="654" height="40" rx="5" fill="none" stroke="#55585f" stroke-width="1" stroke-dasharray="4 3"/>
 <text x="84" y="413" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#a9adb5">http</text>
-<text x="152" y="405" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#a9adb5">以 GET、POST 等方法开头？</text>
-<text x="152" y="420" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11" text-anchor="start" fill="#a9adb5">或 HTTP/2 前言 PRI * HTTP/2.0</text>
+<text x="164" y="405" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#a9adb5">以 GET、POST 等方法开头？</text>
+<text x="164" y="420" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11" text-anchor="start" fill="#a9adb5">或 HTTP/2 前言 PRI * HTTP/2.0</text>
 <text x="706" y="413" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="end" fill="#a9adb5">跳过</text>
 <rect x="68" y="434" width="654" height="40" rx="5" fill="none" stroke="#55585f" stroke-width="1" stroke-dasharray="4 3"/>
-<text x="84" y="459" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#a9adb5">stun</text>
-<text x="152" y="451" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#a9adb5">第 4 字节起为 21 12 A4 42？</text>
-<text x="152" y="466" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11" text-anchor="start" fill="#a9adb5">并且长度是 4 的倍数</text>
+<text x="84" y="459" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#a9adb5">bittorrent</text>
+<text x="164" y="451" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#a9adb5">以 13 BitTorrent protocol 开头？</text>
+<text x="164" y="466" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11" text-anchor="start" fill="#a9adb5">节点之间的握手</text>
 <text x="706" y="459" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="end" fill="#a9adb5">跳过</text>
 <rect x="68" y="480" width="654" height="40" rx="5" fill="none" stroke="#55585f" stroke-width="1" stroke-dasharray="4 3"/>
-<text x="84" y="505" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#a9adb5">dns</text>
-<text x="152" y="497" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#a9adb5">是有效的 DNS 查询？</text>
-<text x="152" y="512" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11" text-anchor="start" fill="#a9adb5">2 字节长度之后，只含一个问题</text>
+<text x="84" y="505" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#a9adb5">rdp</text>
+<text x="164" y="497" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#a9adb5">以 03 00 开头，第 5 字节为 E0？</text>
+<text x="164" y="512" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11" text-anchor="start" fill="#a9adb5">远程桌面的连接请求</text>
 <text x="706" y="505" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="end" fill="#a9adb5">跳过</text>
+<rect x="68" y="526" width="654" height="40" rx="5" fill="none" stroke="#55585f" stroke-width="1" stroke-dasharray="4 3"/>
+<text x="84" y="551" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#a9adb5">smb</text>
+<text x="164" y="543" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#a9adb5">第 4 字节起为 FF SMB 或 FE SMB？</text>
+<text x="164" y="558" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11" text-anchor="start" fill="#a9adb5">第一条消息</text>
+<text x="706" y="551" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="end" fill="#a9adb5">跳过</text>
+<rect x="68" y="572" width="654" height="40" rx="5" fill="none" stroke="#55585f" stroke-width="1" stroke-dasharray="4 3"/>
+<text x="84" y="597" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#a9adb5">mqtt</text>
+<text x="164" y="589" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#a9adb5">以 10 开头，长度之后为 MQTT？</text>
+<text x="164" y="604" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11" text-anchor="start" fill="#a9adb5">CONNECT 包</text>
+<text x="706" y="597" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="end" fill="#a9adb5">跳过</text>
+<rect x="68" y="618" width="654" height="40" rx="5" fill="none" stroke="#55585f" stroke-width="1" stroke-dasharray="4 3"/>
+<text x="84" y="643" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#a9adb5">postgres</text>
+<text x="164" y="635" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#a9adb5">加密请求，或版本 3 的会话？</text>
+<text x="164" y="650" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11" text-anchor="start" fill="#a9adb5">第 4 字节起为 04 D2 16 2F 或 00 03 00</text>
+<text x="706" y="643" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="end" fill="#a9adb5">跳过</text>
+<rect x="68" y="664" width="654" height="40" rx="5" fill="none" stroke="#55585f" stroke-width="1" stroke-dasharray="4 3"/>
+<text x="84" y="689" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#a9adb5">stun</text>
+<text x="164" y="681" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#a9adb5">第 4 字节起为 21 12 A4 42？</text>
+<text x="164" y="696" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11" text-anchor="start" fill="#a9adb5">并且长度是 4 的倍数</text>
+<text x="706" y="689" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="end" fill="#a9adb5">跳过</text>
+<rect x="68" y="710" width="654" height="40" rx="5" fill="none" stroke="#55585f" stroke-width="1" stroke-dasharray="4 3"/>
+<text x="84" y="735" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#a9adb5">dns</text>
+<text x="164" y="727" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#a9adb5">是有效的 DNS 查询？</text>
+<text x="164" y="742" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11" text-anchor="start" fill="#a9adb5">2 字节长度之后，只含一个问题</text>
+<text x="706" y="735" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="end" fill="#a9adb5">跳过</text>
 <path d="M270 56 C270 74 270 70 270 88" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
 <path d="M460 115 C505 115 505 115 550 115" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
 <path d="M270 142 C270 160 270 156 270 174" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
-<path d="M395 623 C395 641 395 641 395 659" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
-<path d="M630 623 C630 641 545 641 545 659" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
-<path d="M60 596 H54 Q40 596 40 582 V215 Q40 201 54 201 H80" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
-<path d="M460 201 H752 Q766 201 766 215 V582 Q766 596 752 596 H730" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M395 853 C395 871 395 871 395 889" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M630 853 C630 871 545 871 545 889" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M60 826 H54 Q40 826 40 812 V215 Q40 201 54 201 H80" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M460 201 H752 Q766 201 766 215 V812 Q766 826 752 826 H730" fill="none" stroke="#7d828c" stroke-width="1.2" marker-end="url(#a0)"/>
 <rect x="80" y="2" width="380" height="54" rx="6" fill="#26303d" stroke="#7d9cc6" stroke-width="1"/>
 <text x="270" y="25" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#a9c3e6">连接匹配到 PROTOCOL 规则</text>
 <text x="270" y="43" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">示例：规则中有 tls、ssh 和 dtls</text>
@@ -50,18 +75,18 @@
 <rect x="80" y="174" width="380" height="54" rx="6" fill="#352d22" stroke="#b89466" stroke-width="1"/>
 <text x="270" y="197" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#dcbb8f">读取客户端的首段数据</text>
 <text x="270" y="215" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">最多等待 timeout</text>
-<rect x="295" y="569" width="200" height="54" rx="6" fill="#22322b" stroke="#4f9e7d" stroke-width="1"/>
-<text x="395" y="592" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#86d0ad">有一个符合</text>
-<text x="395" y="610" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">结果 = 该协议</text>
-<rect x="530" y="569" width="200" height="54" rx="6" fill="#3a2626" stroke="#c07070" stroke-width="1"/>
-<text x="630" y="592" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#eba6a6">都不符合</text>
-<text x="630" y="610" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">结果 = 空</text>
-<rect x="185" y="659" width="420" height="54" rx="6" fill="#26303d" stroke="#7d9cc6" stroke-width="1"/>
-<text x="395" y="682" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#a9c3e6">记为已检查，规则与结果比较</text>
-<text x="395" y="700" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">之后的规则使用同一结果，不再读取</text>
-<rect x="60" y="569" width="200" height="54" rx="6" fill="#2e2a3a" stroke="#9581c2" stroke-width="1"/>
-<text x="160" y="592" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#c3b2ea">数据不足以判断</text>
-<text x="160" y="610" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">数据更多时可能符合</text>
+<rect x="295" y="799" width="200" height="54" rx="6" fill="#22322b" stroke="#4f9e7d" stroke-width="1"/>
+<text x="395" y="822" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#86d0ad">有一个符合</text>
+<text x="395" y="840" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">结果 = 该协议</text>
+<rect x="530" y="799" width="200" height="54" rx="6" fill="#3a2626" stroke="#c07070" stroke-width="1"/>
+<text x="630" y="822" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#eba6a6">都不符合</text>
+<text x="630" y="840" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">结果 = 空</text>
+<rect x="185" y="889" width="420" height="54" rx="6" fill="#26303d" stroke="#7d9cc6" stroke-width="1"/>
+<text x="395" y="912" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#a9c3e6">记为已检查，规则与结果比较</text>
+<text x="395" y="930" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">之后的规则使用同一结果，不再读取</text>
+<rect x="60" y="799" width="200" height="54" rx="6" fill="#2e2a3a" stroke="#9581c2" stroke-width="1"/>
+<text x="160" y="822" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#c3b2ea">数据不足以判断</text>
+<text x="160" y="840" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">数据更多时可能符合</text>
 <rect x="493.3" y="105" width="23.5" height="20" rx="4" fill="#232323" stroke="#45474d" stroke-width="1"/>
 <text x="505" y="119" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#a9adb5">是</text>
 <rect x="258.3" y="148" width="23.5" height="20" rx="4" fill="#232323" stroke="#45474d" stroke-width="1"/>

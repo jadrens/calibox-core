@@ -46,7 +46,7 @@ route:
   - 'NOT,((NETWORK,TCP)),default'                            # 条件未命中
   - 'RULE-SET,lists/media.yaml,default,no-resolve'           # 条件文件，全部使用此目标
   - 'SUB-RULE,(IN-USER,alice),rules/alice.yaml'              # 完整规则文件，条件命中时使用
-  - 'PROTOCOL,ssh/stun,DIRECT'                               # tls | dtls | quic | http | ssh | dns | stun．需要 sniffer
+  - 'PROTOCOL,ssh/stun,DIRECT'                               # tls | http | quic | bittorrent 等．需要 sniffer
   - 'LUA,choose.lua,process,default'                         # 脚本．uid 或 process 提供更多字段，可省略
   - 'MATCH,default'                                          # 其余所有连接．放在最后
 ```
@@ -79,7 +79,7 @@ route:
 | `IN-INTERFACE` | `IN-INTERFACE,br-lan/eth0,proxy` | 连接进入的网卡．见[连接来源](#lian-jie-lai-yuan) |
 | `DSCP` | `DSCP,46/8-10,proxy` | 首个数据包的 DSCP，`0–63` |
 | `FWMARK` | `FWMARK,0x10/100-110,proxy` | 防火墙标记，十进制或 `0x` 十六进制 |
-| `PROTOCOL` | `PROTOCOL,ssh/stun,DIRECT` | `tls`、`dtls`、`quic`、`http`、`ssh`、`dns` 或 `stun`．见[协议识别](#xie-yi-shi-bie) |
+| `PROTOCOL` | `PROTOCOL,ssh/stun,DIRECT` | [14 种名称](#xie-yi-shi-bie)中的一个或多个，例如 `tls`、`quic`、`bittorrent` |
 | `NETWORK` | `NETWORK,UDP,proxy` | `TCP` / `UDP` / `ICMP` |
 | `IN-NAME` | `IN-NAME,local-http/local-socks,proxy` | 入站名，`/` 分隔 |
 | `IN-USER` / `IN-USER-ID` | `IN-USER,alice/bob,vip` | 认证用户名 / 全局 `users[].id` |
@@ -150,7 +150,7 @@ UDP 没有表示会话开始或结束的信号，因此以下两种情况无法�
 | `GEOSITE` | `none`，需先 `load-geosite` | 第一个连接会加载数据 |
 | `DST-GEOIP`、`SRC-GEOIP` | `none`，需先 `load-geoip` | 第一个连接会加载数据 |
 | `IP-ASN`、`SRC-IP-ASN` | `none`，需先 `load-asndata` | 第一个连接会加载数据 |
-| `PROTOCOL`，客户端先发送数据：`tls`、`http`、`ssh`、`quic`、`dtls`、`dns`、`stun` | `sniff`、`find-protocol` | 读取客户端本来就会发送的首段数据 |
+| `PROTOCOL`，客户端先发送数据，即所有[支持的协议](#xie-yi-shi-bie) | `sniff`、`find-protocol` | 读取客户端本来就会发送的首段数据 |
 | `PROTOCOL`，[服务器先发送数据](#shui-xian-fa-song-shu-ju)：FTP、SMTP、MySQL 等 | `sniff`，在其常用端口上为 `find-server-first-protocol` | 等待客户端并不会发送的数据，然后不命中 |
 | `LUA` | 与 `PROTOCOL` 相同．带 `uid` 时还需要 `find-socket`，带 `process` 时还需要 `find-process` | 运行脚本 |
 | 不带 `no-resolve` 的目标 IP | DNS | 目标为域名时查询其 IP |
@@ -227,7 +227,7 @@ payload:
 `PROTOCOL` 需要启用 [`sniffer.enable`](/docs/config/sniffer/)，否则永远不会命中．
 
 - 连接匹配到此类规则或 `LUA` 规则时，会检查其首批数据，不限端口，且只检查规则中写出的协议．可以通过 [`perf.route.find-protocol`](/docs/config/perf/#perf-route) 修改识别时机．`sniffer.sniff` 只限制在哪些端口读取域名．`skip-src-address` 和 `skip-dst-address` 仍然生效．
-- TCP 可识别 `tls`、`http`、`ssh` 和 `dns`，UDP 可识别 `quic`、`dtls` 和 `dns`，两者都可识别 `stun`．参见[协议识别方式](/docs/config/sniffer/#xie-yi-shi-bie-fang-shi)．由服务器先发送数据的协议无法识别，例如 FTP 和 SMTP．
+- TCP 可识别 `tls`、`ssh`、`http`、`rdp`、`smb`、`mqtt` 和 `postgres`，UDP 可识别 `quic`、`dtls`、`wireguard` 和 `ntp`，两者都可识别 `bittorrent`、`stun` 和 `dns`．参见[协议识别方式](/docs/config/sniffer/#xie-yi-shi-bie-fang-shi)．由服务器先发送数据的协议无法识别，例如 FTP 和 SMTP．
 - 由内核直接应答的 DNS 查询（`dns.enable-dns-hijack`）不会进入 `route`．
 
 ### 谁先发送数据
@@ -236,7 +236,7 @@ payload:
 
 | 先发送的一方 | 协议 | 匹配到 `PROTOCOL` 或 `LUA` 规则时 |
 | --- | --- | --- |
-| 客户端 | `tls`、`http`、`quic`、`dtls`、`dns`、`stun` | 可以识别，无需等待 |
+| 客户端 | 除 `ssh` 外所有支持的协议 | 可以识别，无需等待 |
 | 双方 | `ssh` | 可以识别，无需等待．服务器往往先发送版本行，但常见客户端不等待它就会发送自己的版本行 |
 | 服务器 | FTP（`21`）、Telnet（`23`）、SMTP（`25`、`587`、`2525`）、POP3（`110`）、NNTP（`119`）、IMAP（`143`）、MySQL（`3306`）、VNC（`5900–5909`） | 无法识别，等待约 `10` 毫秒 |
 | 服务器，使用其他端口 | 同上 | 无法识别，等待 `sniffer.timeout`，默认 `100` 毫秒 |

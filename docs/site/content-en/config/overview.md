@@ -1143,7 +1143,7 @@ route:                                          # Route rule list (first match f
   # - 'IN-INTERFACE,br-lan/eth0,default'        # [optional] Match on the network interface on which the connection arrived
   # - 'DSCP,46/8-10,default'                    # [optional] DSCP match (0-63)
   # - 'FWMARK,0x10/100-110,default'             # [optional] Firewall mark match [the mark of local sockets requires CAP_NET_ADMIN]
-  # - 'PROTOCOL,ssh/stun,default'               # [optional] Sniffed protocol match: tls | dtls | quic | http | ssh | dns | stun (needs sniffer.enable)
+  # - 'PROTOCOL,ssh/stun,default'               # [optional] Sniffed protocol match: tls | http | quic | ssh | dns | stun | dtls | bittorrent | rdp | smb | mqtt | postgres | wireguard | ntp (needs sniffer.enable)
   # - 'IN-USER,alice/bob,default'               # [optional] Inbound authenticated username match (global users[].name or inline username)
   # - 'IN-USER-ID,7/beta,default'               # [optional] Inbound global user users[].id match
   # - 'NETWORK,UDP,default'                     # [optional] Transport protocol match: TCP | UDP | ICMP (ICMP requires proxy.tun.forward-icmp: proxy)

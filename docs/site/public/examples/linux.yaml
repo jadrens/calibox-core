@@ -1041,7 +1041,7 @@ route:                                          # 路由规则列表（从上到
   # - 'IN-INTERFACE,br-lan/eth0,default'        # [可选] 连接进入的网卡匹配
   # - 'DSCP,46/8-10,default'                    # [可选] DSCP 匹配（0-63）
   # - 'FWMARK,0x10/100-110,default'             # [可选] 防火墙标记匹配 [本机套接字的标记需 CAP_NET_ADMIN]
-  # - 'PROTOCOL,ssh/stun,default'               # [可选] 嗅探协议匹配：tls | dtls | quic | http | ssh | dns | stun（需 sniffer.enable）
+  # - 'PROTOCOL,ssh/stun,default'               # [可选] 嗅探协议匹配：tls | http | quic | ssh | dns | stun | dtls | bittorrent | rdp | smb | mqtt | postgres | wireguard | ntp（需 sniffer.enable）
   # - 'IN-USER,alice/bob,default'               # [可选] 入站认证用户名匹配（全局 users[].name 或内联 username）
   # - 'IN-USER-ID,7/beta,default'               # [可选] 入站全局用户 users[].id 匹配
   # - 'NETWORK,UDP,default'                     # [可选] 传输层协议匹配：TCP | UDP | ICMP（ICMP 需配合 proxy.tun.forward-icmp: proxy）
