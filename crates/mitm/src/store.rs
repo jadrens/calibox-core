@@ -28,10 +28,10 @@ fn kind_to_str(kind: &RewriteKindConfig) -> &'static str {
 fn str_to_kind(s: &str) -> Result<RewriteKindConfig> {
     match s.trim().to_ascii_lowercase().as_str() {
         "url" => Ok(RewriteKindConfig::Url),
-        "request-header" | "request_header" => Ok(RewriteKindConfig::RequestHeader),
-        "response-header" | "response_header" => Ok(RewriteKindConfig::ResponseHeader),
-        "request-body" | "request_body" => Ok(RewriteKindConfig::RequestBody),
-        "response-body" | "response_body" => Ok(RewriteKindConfig::ResponseBody),
+        "request-header" => Ok(RewriteKindConfig::RequestHeader),
+        "response-header" => Ok(RewriteKindConfig::ResponseHeader),
+        "request-body" => Ok(RewriteKindConfig::RequestBody),
+        "response-body" => Ok(RewriteKindConfig::ResponseBody),
         other => bail!("unsupported rewrite kind: {other}"),
     }
 }
