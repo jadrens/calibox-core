@@ -109,7 +109,7 @@ The diagram shows `enable-override-destination: true`. With `false`, `route` sta
 
 ## How Protocols Are Recognized
 
-The port does not matter. The core compares the first bytes that the client sends with a fixed pattern. Only the protocols that your rules name are checked. The diagrams show all of them. These names can be used in [`PROTOCOL`](/docs/config/route/#protocol-detection) rules.
+The port does not matter. The core compares the first bytes that the client sends with a fixed pattern. Only the protocols that your rules name are checked, each on its own. These names can be used in [`PROTOCOL`](/docs/config/route/#protocol-detection) rules.
 
 ![TCP: how the protocol is recognized](/diagrams/en/sniffer-detect-tcp.svg)
 
@@ -127,9 +127,9 @@ The domain of `tls`, `http` and `quic` is only read on the ports in [`sniffer.sn
 | `quic` | UDP | An Initial packet of version 1 or 2, at least `1200` bytes | `00 00 00 01` or `6B 33 43 CF` at byte 1 |
 | `dtls` | UDP | A handshake record with a `ClientHello` | `16 FE FD` or `16 FE FF` |
 
-`??` can be any value. Bytes are counted from 0. TCP data is checked in the order of the table. For UDP, the order is `quic`, `stun`, `dtls`, `dns`, and only the first packet counts.
+`??` can be any value. Bytes are counted from 0. For UDP, only the first packet counts.
 
-- If the bytes received so far fit a pattern but are too short, the core waits for more, up to `timeout`. If nothing fits, it stops at once.
+- If the bytes received so far fit the pattern of a checked protocol but are too short, the core waits for more, up to `timeout`. If nothing fits, it stops at once.
 - Only the outermost protocol is seen. HTTPS, WSS, DNS over TLS and SSH inside TLS are all `tls`. HTTP/3 is `quic`.
 - A proxy protocol that imitates TLS, such as REALITY, is also `tls`.
 

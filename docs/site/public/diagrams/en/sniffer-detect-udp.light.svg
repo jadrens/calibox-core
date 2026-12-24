@@ -1,58 +1,58 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 790 498" width="790" height="498" role="img" aria-label="UDP: how the protocol is recognized">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 790 669" width="790" height="669" role="img" aria-label="UDP: how the protocol is recognized">
 <defs><marker id="a0" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 1 L10 5 L0 9 z" fill="#9aa3b2"/></marker></defs>
-<path d="M440 117 C483.5 117 483.5 117 527 117" fill="none" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
-<path d="M270 56 C270 74 270 72 270 90" fill="none" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
-<path d="M440 205 C483.5 205 483.5 205 527 205" fill="none" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
-<path d="M270 144 C270 162 270 160 270 178" fill="none" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
-<path d="M440 293 C483.5 293 483.5 293 527 293" fill="none" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
-<path d="M270 232 C270 250 270 248 270 266" fill="none" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
-<path d="M440 381 C483.5 381 483.5 381 527 381" fill="none" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
-<path d="M270 320 C270 338 270 336 270 354" fill="none" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
-<path d="M270 408 C270 426 270 424 270 442" fill="none" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
-<rect x="100" y="2" width="340" height="54" rx="6" fill="#fbf3ea" stroke="#d4a87a" stroke-width="1"/>
-<text x="270" y="25" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#99683a">Read the first packet</text>
-<text x="270" y="43" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">it is complete, so there is no wait</text>
-<rect x="527" y="90" width="210" height="54" rx="6" fill="#eaf6f0" stroke="#5fb894" stroke-width="1"/>
-<text x="632" y="113" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#2c7f5c">quic</text>
-<text x="632" y="131" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">domain from the SNI</text>
-<rect x="100" y="90" width="340" height="54" rx="6" fill="#f4f6fa" stroke="#c3ccda" stroke-width="1"/>
-<text x="270" y="113" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#3a4150">An Initial packet of version 1 or 2?</text>
-<text x="270" y="131" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">1200 bytes or more, version at byte 1</text>
-<rect x="527" y="178" width="210" height="54" rx="6" fill="#eaf6f0" stroke="#5fb894" stroke-width="1"/>
-<text x="632" y="201" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#2c7f5c">stun</text>
-<text x="632" y="219" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">no domain</text>
-<rect x="100" y="178" width="340" height="54" rx="6" fill="#f4f6fa" stroke="#c3ccda" stroke-width="1"/>
-<text x="270" y="201" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#3a4150">21 12 A4 42 at byte 4?</text>
-<text x="270" y="219" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">and the length fits the packet</text>
-<rect x="527" y="266" width="210" height="54" rx="6" fill="#eaf6f0" stroke="#5fb894" stroke-width="1"/>
-<text x="632" y="289" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#2c7f5c">dtls</text>
-<text x="632" y="307" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">no domain</text>
-<rect x="100" y="266" width="340" height="54" rx="6" fill="#f4f6fa" stroke="#c3ccda" stroke-width="1"/>
-<text x="270" y="289" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#3a4150">Starts with 16 FE FD or 16 FE FF?</text>
-<text x="270" y="307" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">and byte 13 is 01: a ClientHello</text>
-<rect x="527" y="354" width="210" height="54" rx="6" fill="#eaf6f0" stroke="#5fb894" stroke-width="1"/>
-<text x="632" y="377" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#2c7f5c">dns</text>
-<text x="632" y="395" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">no domain</text>
-<rect x="100" y="354" width="340" height="54" rx="6" fill="#f4f6fa" stroke="#c3ccda" stroke-width="1"/>
-<text x="270" y="377" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#3a4150">A valid DNS query?</text>
-<text x="270" y="395" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">with one question</text>
-<rect x="100" y="442" width="340" height="54" rx="6" fill="#fcefef" stroke="#e08a8a" stroke-width="1"/>
-<text x="270" y="465" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#b04545">Unknown</text>
-<text x="270" y="483" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">PROTOCOL rules do not match</text>
-<rect x="467.8" y="107" width="31.3" height="20" rx="4" fill="#f7f9fc" stroke="#d5dce8" stroke-width="1"/>
-<text x="483.5" y="121" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">Yes</text>
-<rect x="467.8" y="195" width="31.3" height="20" rx="4" fill="#f7f9fc" stroke="#d5dce8" stroke-width="1"/>
-<text x="483.5" y="209" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">Yes</text>
-<rect x="257.6" y="151" width="24.9" height="20" rx="4" fill="#f7f9fc" stroke="#d5dce8" stroke-width="1"/>
-<text x="270" y="165" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">No</text>
-<rect x="467.8" y="283" width="31.3" height="20" rx="4" fill="#f7f9fc" stroke="#d5dce8" stroke-width="1"/>
-<text x="483.5" y="297" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">Yes</text>
-<rect x="257.6" y="239" width="24.9" height="20" rx="4" fill="#f7f9fc" stroke="#d5dce8" stroke-width="1"/>
-<text x="270" y="253" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">No</text>
-<rect x="467.8" y="371" width="31.3" height="20" rx="4" fill="#f7f9fc" stroke="#d5dce8" stroke-width="1"/>
-<text x="483.5" y="385" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">Yes</text>
-<rect x="257.6" y="327" width="24.9" height="20" rx="4" fill="#f7f9fc" stroke="#d5dce8" stroke-width="1"/>
-<text x="270" y="341" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">No</text>
-<rect x="257.6" y="415" width="24.9" height="20" rx="4" fill="#f7f9fc" stroke="#d5dce8" stroke-width="1"/>
-<text x="270" y="429" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">No</text>
+<path d="M270 228 V262" fill="none" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M270 480 V523" fill="none" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M520 480 V523" fill="none" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<rect x="60" y="262" width="670" height="218" rx="6" fill="#f4f6fa" stroke="#c3ccda" stroke-width="1"/>
+<text x="76" y="284" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" font-weight="600" text-anchor="start" fill="#3a4150">Method table: only the protocols that rules name are checked</text>
+<rect x="68" y="296" width="654" height="40" rx="5" fill="none" stroke="#c3ccda" stroke-width="1" stroke-dasharray="4 3"/>
+<text x="84" y="321" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#6d778a">quic</text>
+<text x="152" y="313" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#6d778a">An Initial packet of version 1 or 2?</text>
+<text x="152" y="328" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11" text-anchor="start" fill="#6d778a">1200 bytes or more, version at byte 1</text>
+<text x="706" y="321" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="end" fill="#6d778a">skipped</text>
+<rect x="68" y="342" width="654" height="40" rx="5" fill="none" stroke="#c3ccda" stroke-width="1" stroke-dasharray="4 3"/>
+<text x="84" y="367" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#6d778a">stun</text>
+<text x="152" y="359" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#6d778a">21 12 A4 42 at byte 4?</text>
+<text x="152" y="374" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11" text-anchor="start" fill="#6d778a">and the length fits the packet</text>
+<text x="706" y="367" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="end" fill="#6d778a">skipped</text>
+<rect x="68" y="388" width="654" height="40" rx="5" fill="#eaf6f0" stroke="#5fb894" stroke-width="1"/>
+<text x="84" y="413" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#2c7f5c">dtls</text>
+<text x="152" y="405" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#2c7f5c">Starts with 16 FE FD or 16 FE FF?</text>
+<text x="152" y="420" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11" text-anchor="start" fill="#6d778a">and byte 13 is 01: a ClientHello</text>
+<text x="706" y="413" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="end" fill="#2c7f5c">checked</text>
+<rect x="68" y="434" width="654" height="40" rx="5" fill="none" stroke="#c3ccda" stroke-width="1" stroke-dasharray="4 3"/>
+<text x="84" y="459" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#6d778a">dns</text>
+<text x="152" y="451" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" text-anchor="start" fill="#6d778a">A valid DNS query?</text>
+<text x="152" y="466" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11" text-anchor="start" fill="#6d778a">with one question</text>
+<text x="706" y="459" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" text-anchor="end" fill="#6d778a">skipped</text>
+<path d="M270 56 C270 74 270 70 270 88" fill="none" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M460 115 C505 115 505 115 550 115" fill="none" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M270 142 C270 160 270 156 270 174" fill="none" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M270 577 C270 595 270 595 270 613" fill="none" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M520 577 C520 595 520 595 520 613" fill="none" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<rect x="80" y="2" width="380" height="54" rx="6" fill="#edf3fb" stroke="#7ba4d9" stroke-width="1"/>
+<text x="270" y="25" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#3f6ea8">A connection reaches a PROTOCOL rule</text>
+<text x="270" y="43" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">example: the rules name tls, ssh and dtls</text>
+<rect x="80" y="88" width="380" height="54" rx="6" fill="#f4f6fa" stroke="#c3ccda" stroke-width="1"/>
+<text x="270" y="111" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#3a4150">Are the protocols of this rule already checked?</text>
+<text x="270" y="129" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">each connection has two lists: checked, result</text>
+<rect x="550" y="88" width="180" height="54" rx="6" fill="#eaf6f0" stroke="#5fb894" stroke-width="1"/>
+<text x="640" y="111" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#2c7f5c">Answer at once</text>
+<text x="640" y="129" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">nothing is read</text>
+<rect x="80" y="174" width="380" height="54" rx="6" fill="#fbf3ea" stroke="#d4a87a" stroke-width="1"/>
+<text x="270" y="197" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#99683a">Read the first packet</text>
+<text x="270" y="215" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">it is complete, so there is no wait</text>
+<rect x="170" y="523" width="200" height="54" rx="6" fill="#eaf6f0" stroke="#5fb894" stroke-width="1"/>
+<text x="270" y="546" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#2c7f5c">One fits</text>
+<text x="270" y="564" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">result = this protocol</text>
+<rect x="420" y="523" width="200" height="54" rx="6" fill="#fcefef" stroke="#e08a8a" stroke-width="1"/>
+<text x="520" y="546" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#b04545">None fits</text>
+<text x="520" y="564" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">result = empty</text>
+<rect x="185" y="613" width="420" height="54" rx="6" fill="#edf3fb" stroke="#7ba4d9" stroke-width="1"/>
+<text x="395" y="636" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#3f6ea8">Mark as checked, compare the rule with the result</text>
+<text x="395" y="654" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">later rules use the same result and read nothing</text>
+<rect x="489.3" y="105" width="31.3" height="20" rx="4" fill="#f7f9fc" stroke="#d5dce8" stroke-width="1"/>
+<text x="505" y="119" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">Yes</text>
+<rect x="257.6" y="148" width="24.9" height="20" rx="4" fill="#f7f9fc" stroke="#d5dce8" stroke-width="1"/>
+<text x="270" y="162" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">No</text>
 </svg>

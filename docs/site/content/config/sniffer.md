@@ -109,7 +109,7 @@ TCP 连接在握手完成后才能传输数据．因此 calibox 先接受应用�
 
 ## 协议识别方式
 
-识别与端口无关．内核将客户端最先发送的字节与固定特征比较．只检查规则中写出的协议，图中列出了全部协议．以下名称可用于 [`PROTOCOL`](/docs/config/route/#xie-yi-shi-bie) 规则．
+识别与端口无关．内核将客户端最先发送的字节与固定特征比较．只检查规则中写出的协议，各协议单独检查．以下名称可用于 [`PROTOCOL`](/docs/config/route/#xie-yi-shi-bie) 规则．
 
 ![TCP：识别协议的过程](/diagrams/sniffer-detect-tcp.svg)
 
@@ -127,9 +127,9 @@ TCP 连接在握手完成后才能传输数据．因此 calibox 先接受应用�
 | `quic` | UDP | 版本 1 或 2 的 Initial 包，至少 `1200` 字节 | 第 1 字节起为 `00 00 00 01` 或 `6B 33 43 CF` |
 | `dtls` | UDP | 包含 `ClientHello` 的握手记录 | `16 FE FD` 或 `16 FE FF` |
 
-`??` 表示任意值，字节从 0 开始计数．TCP 按表中顺序检查．UDP 的顺序为 `quic`、`stun`、`dtls`、`dns`，且只检查第一个数据包．
+`??` 表示任意值，字节从 0 开始计数．UDP 只检查第一个数据包．
 
-- 已收到的字节符合某个特征但长度不足时，内核继续等待，最长为 `timeout`．都不符合时立即结束．
+- 已收到的字节符合某个待检查协议的特征但长度不足时，内核继续等待，最长为 `timeout`．都不符合时立即结束．
 - 只能识别最外层协议．HTTPS、WSS、DNS over TLS 和 TLS 中的 SSH 都是 `tls`，HTTP/3 是 `quic`．
 - 模仿 TLS 的代理协议也识别为 `tls`，例如 REALITY．
 
