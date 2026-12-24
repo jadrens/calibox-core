@@ -200,6 +200,7 @@ impl Engine {
         let reject_handler: Arc<dyn Handler> = Arc::new(calibox_outbound::Reject);
         let mut direct_nodes = HashSet::from(["DIRECT".to_owned()]);
         let mut direct_udp_transform_nodes = HashSet::new();
+        let mut quic_nodes = HashSet::new();
         let mut direct_binds = HashMap::from([(
             "DIRECT".to_owned(),
             calibox_transport::net::BindOptions::default(),
@@ -251,6 +252,9 @@ impl Engine {
                         calibox_transport::net::validate_interface_name(iface)?;
                     }
                     direct_nodes.insert(node.name.clone());
+                    if options.prefer_quic.enable {
+                        quic_nodes.insert(node.name.clone());
+                    }
                     if options.has_udp_transforms() {
                         direct_udp_transform_nodes.insert(node.name.clone());
                     } else {
@@ -608,6 +612,8 @@ impl Engine {
             nodes: nodes.clone(),
             direct_binds: direct_binds.clone(),
             reject_nodes: reject_nodes.clone(),
+            quic_nodes,
+            mitm: mitm.clone(),
             routing: routing.clone(),
         });
         // The nodes hold the resolver, so it must not keep them alive.
@@ -615,6 +621,10 @@ impl Engine {
         dns.set_route(Box::new(move |domain, origin| {
             weak.upgrade().ok_or(calibox_dns::Retired)?.route(domain, origin)
         }));
+        if !dns_route.quic_nodes.is_empty() {
+            let weak = Arc::downgrade(&dns_route);
+            dns.set_prefer_quic(Box::new(move |domain| weak.upgrade()?.prefer_quic(domain)));
+        }
         for name in cfg.dns.ns.iter().filter_map(|raw| calibox_dns::outbound_server(raw)) {
             anyhow::ensure!(
                 cfg.outbounds.iter().any(|node| node.name == name && node.kind == "tailscale"),

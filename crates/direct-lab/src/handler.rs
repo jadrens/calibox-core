@@ -153,12 +153,22 @@ impl DirectLab {
     pub fn options(&self) -> &DirectLabOptions {
         &self.options
     }
+
+    /// Lets QUIC win the race when the client was told to use it. TCP remains the fallback.
+    async fn delay_tcp(&self, flow: &Flow) {
+        let options = &self.options.prefer_quic;
+        if options.enable && flow.port == 443 && self.resolver.told_quic(&flow.host) {
+            tokio::time::sleep(std::time::Duration::from_millis(options.tcp_delay_ms)).await;
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl Handler for DirectLab {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
-        let addresses = self.resolver.direct_addresses(&flow.host, flow.port).await?;
+        let addresses = self.resolver.direct_addresses(&flow.host, flow.port);
+        let (addresses, ()) = tokio::join!(addresses, self.delay_tcp(&flow));
+        let addresses = addresses?;
         connect_addresses(
             addresses.as_slice(),
             &self.options,

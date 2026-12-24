@@ -72,6 +72,7 @@ Accepts a single position or a non-empty list of up to 16 positions (`tcp-oob` t
 
 ### QUIC Options
 - `quic-crypto-split`: `{ enable (default false), position (default sni-mid), leading-padding (0..=512) }`
+- `prefer-quic`: `bool` or `{ enable, tcp-delay-ms (0..=2000, default 200) }`. The HTTP/3 check and the HTTPS record are in `crates/dns/src/quic.rs`
 - `quic-crypto-bogus-frame`: `bool` or `{ enable, offset (1..=65535, default 4096), length (1..=256, default 32), padding (0..=256, default 16) }`
 
 ---
