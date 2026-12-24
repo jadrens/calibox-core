@@ -328,6 +328,7 @@ impl Pool {
         let (v4, v6) = cfg.fake_ip.spaces()?;
         let mut db = match &cfg.cache.database {
             Some(path) => {
+                calibox_transport::protect_database(path);
                 let conn = Connection::open(path)?;
                 conn.execute_batch(
                     "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;",
@@ -565,10 +566,7 @@ impl Pool {
             ".fakeip-snap-{}-{nanos}.db",
             std::process::id()
         ));
-        let _ = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staged_path)?;
+        calibox_transport::protect_database(&staged_path);
         let mut cleanup = TempPathCleanup(Some(staged_path.clone()));
         {
             let mut out = Connection::open(&staged_path)?;

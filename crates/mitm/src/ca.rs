@@ -479,16 +479,7 @@ fn open_cert_db(db_path: &Path) -> Result<Connection> {
             format!("failed to create MITM cert.db directory {}", parent.display())
         })?;
     }
-    // Pre-create the file with 0600 permissions before SQLite writes any key material.
-    #[cfg(unix)]
-    if !db_path.exists() {
-        use std::os::unix::fs::OpenOptionsExt;
-        let _ = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(db_path);
-    }
+    calibox_transport::protect_database(db_path);
     let conn = Connection::open(db_path)
         .with_context(|| format!("failed to open MITM cert.db at {}", db_path.display()))?;
     conn.execute_batch(

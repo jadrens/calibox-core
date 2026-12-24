@@ -223,6 +223,7 @@ impl RouteStore {
         std::fs::create_dir_all(data_dir)
             .with_context(|| format!("failed to create data dir {}", data_dir.display()))?;
         let db_path = data_dir.join("route.db");
+        calibox_transport::protect_database(&db_path);
         let conn = Connection::open(&db_path)
             .with_context(|| format!("failed to open route db {}", db_path.display()))?;
         Self::init(conn, false)

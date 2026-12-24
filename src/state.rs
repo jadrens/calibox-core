@@ -59,6 +59,7 @@ fn try_open_and_init_db(
     sync_mode: &str,
     schema_sql: &str,
 ) -> rusqlite::Result<Connection> {
+    calibox_transport::protect_database(path);
     let conn = Connection::open(path)?;
     let cache_kb = SQLITE_CACHE_KB
         .load(std::sync::atomic::Ordering::Relaxed)

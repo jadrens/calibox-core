@@ -129,7 +129,9 @@ config:
 
 #### 隐私数据
 
-`cert.db` 和 `tailscale.json` 含有私钥，仅所有者可以读取．其他文件使用系统的默认权限，本机的其他用户通常也能读取．`capture.db` 可能含有密码和 Cookie，`stat.db` 和 `fakeip.db` 会显示访问过的域名．如需保护，请限制目录的访问权限，例如使用 `chmod 700`．设置 `capture.persist: false` 后，抓包记录不会写入磁盘．
+在 Linux 和 Android 上，只有运行 calibox 的用户可以读取这些文件．旧版本创建的文件如果可以被其他用户读取，calibox 打开后也会收紧权限．在 Windows 上，文件使用所在目录的权限．
+
+`cert.db` 和 `tailscale.json` 含有私钥，`capture.db` 可能含有密码和 Cookie，`stat.db` 和 `fakeip.db` 会显示访问过的域名．复制和备份时请注意．设置 `capture.persist: false` 后，抓包记录不会写入磁盘．
 
 #### 文件损坏
 
@@ -138,7 +140,8 @@ config:
 | `select.db`、`config.db`、`history.db`、`stat.db` | 原文件改名为 `<文件名>.corrupt`，并创建新文件 |
 | `mitm.db` | 发出警告，通过接口添加的主机和规则不生效 |
 | `capture.db` | 发出警告，记录仅保存在内存中 |
-| `route.db`、`cert.db` | calibox 不会启动．请恢复或删除该文件 |
+| `cert.db` | 发出警告．[`mitm`](/docs/config/mitm/) 关闭，HTTPS 不会被解密或改写．请恢复该文件，或删除后生成新的 CA |
+| `route.db` | calibox 不会启动．请恢复或删除该文件 |
 
 ## `config.on-unprivileged`
 
