@@ -76,10 +76,6 @@ route:
 
 在第一条消息中插入 1 字节 TCP 紧急数据．默认为 `false`．
 
-**`tls-server-name`**: [`object`](#tls-server-name)
-
-修改 TLS ClientHello 中的服务器名．会[破坏 TLS](#jian-rong-xing)．
-
 **`http-host-evasion`**: [`object`](#http-host-evasion)
 
 改写明文 HTTP 请求中的主机名．
@@ -92,27 +88,19 @@ route:
 
 在 TCP SYN 包中附加数据．默认为 `false`．仅支持 Linux．
 
-**`quic-crypto-split`**、**`quic-crypto-bogus-frame`**、**`quic-reserved-bits`**、**`quic-ack-prefix`**、**`quic-dualsni`**、**`quic-sni-punycode-hex`**
+**`quic-crypto-split`**、**`quic-crypto-bogus-frame`**
 
 修改 QUIC Initial 包，见 [QUIC](#quic)．
 
 ## 兼容性
 
-TLS 和 QUIC 能发现消息被修改．部分选项的改动超出了遵循标准的服务器所能接受的范围，经过该出站的 TLS 或 QUIC 连接会全部失败．下表为使用 curl、OpenSSL 和 calibox 的 QUIC 服务端测试的结果．
+TLS 和 QUIC 能发现消息被修改，因此这些选项只改变消息的拆分和发送方式，不改变其内容．HTTP 请求则会被实际改写．下表为使用 curl、OpenSSL 和 calibox 的 QUIC 服务端测试的结果．
 
 | 选项 | 能否连接 |
 | --- | --- |
-| `tls-record-clienthello-split` | 能，TLS 1.2 和 1.3 |
-| `tcp-split` | 能，TLS 1.2 和 1.3 |
-| `tcp-oob` | 能，TLS 1.2 和 1.3 |
+| `tls-record-clienthello-split`、`tcp-split`、`tcp-oob` | 能，TLS 1.2 和 1.3 |
+| `quic-crypto-split`、`quic-crypto-bogus-frame` | 能，包括 calibox 的 Hysteria 2 出站 |
 | `http-host-evasion`、`http-crlf-prefix` | 取决于 Web 服务器 |
-| `tls-server-name` | 不能．两端都会校验 ClientHello，握手失败 |
-| `quic-crypto-split`、`quic-crypto-bogus-frame` | 能，[部分客户端](#quic)除外 |
-| `quic-reserved-bits` | 仅 `00`．服务器必须拒绝其他值 |
-| `quic-ack-prefix` | 不能．它确认了服务器从未发送的包 |
-| `quic-dualsni`、`quic-sni-punycode-hex` | 不能．与 `tls-server-name` 一样修改了 ClientHello |
-
-表中不能连接的选项，只适合与接受这些改动的服务器一起做实验．
 
 ## 拆分位置
 
@@ -213,24 +201,6 @@ tcp-oob:
 
 该字节的值．默认为 `97`，即字母 `a`．取值范围为 `0–255`．
 
-## `tls-server-name`
-
-```yaml
-tls-server-name:
-  enable: true
-  type: append-point
-```
-
-修改 ClientHello 中的 SNI．启用后 TLS 握手[会失败](#jian-rong-xing)．
-
-**`enable`**: `boolean`
-
-填写对象时默认为 `true`．
-
-**`type`**: `string`
-
-启用时必填．`append-point` 在名称末尾添加 `.`，`remove` 移除 SNI．
-
 ## `http-host-evasion`
 
 ```yaml
@@ -314,7 +284,7 @@ quic-crypto-bogus-frame: false
 
 这些选项修改承载 ClientHello 的 QUIC v1 和 v2 Initial 包，不改变其他 UDP 流量．填写对象而省略 `enable` 时视为启用，`quic-crypto-split` 除外．
 
-使用后量子密钥交换的客户端，其 ClientHello 无法放入一个包．如果客户端在同一个包中发送不连续的片段，除 `quic-reserved-bits` 外的 QUIC 选项都会丢失数据，导致连接失败．calibox 的 Hysteria 2 出站即属于这种情况．主机名在第二个包中时，拆分位置不会落在主机名内．
+使用后量子密钥交换的客户端，其 ClientHello 无法放入一个包．只有第一个包包含从 ClientHello 开头到主机名的全部内容时，拆分位置才会落在主机名内．
 
 **`quic-crypto-split`**: `object`
 
@@ -323,22 +293,6 @@ quic-crypto-bogus-frame: false
 **`quic-crypto-bogus-frame`**: `boolean` | `object`
 
 添加一个内容为零的 CRYPTO 帧，位置远在 ClientHello 之后．`offset` 为其在流中的位置，默认为 `4096`，取值范围为 `1–65535`．`length` 为其长度，默认为 `32`，取值范围为 `1–256`．`padding` 为其后的填充字节数，默认为 `16`，最大为 `256`．
-
-**`quic-reserved-bits`**: `string`
-
-设置包头中的两个保留位：`"00"`、`"01"`、`"10"` 或 `"11"`，需要加引号．除 `"00"` 外，[服务器都会拒绝](#jian-rong-xing)．
-
-**`quic-ack-prefix`**: `boolean` | `object`
-
-在包的开头添加 ACK 帧．`largest-acked` 为所确认的包号，默认为 `10000000`．启用后[连接会失败](#jian-rong-xing)．
-
-**`quic-dualsni`**: `boolean` | `object`
-
-移除 ClientHello 中的 SNI，并添加第二个只含 SNI 的 ClientHello．`leading-padding`（默认为 `12`）和 `gap`（默认为 `10`）为两者之前和之间的填充字节数，最大为 `256`．启用后[连接会失败](#jian-rong-xing)．
-
-**`quic-sni-punycode-hex`**: `boolean`
-
-将 SNI 写为 `xn--` 加十六进制形式．与 `quic-dualsni` 同时使用时，作用于第二个 ClientHello．启用后[连接会失败](#jian-rong-xing)．
 
 ## 与代理服务器配合
 

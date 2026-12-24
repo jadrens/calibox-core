@@ -383,129 +383,10 @@ impl TlsRecordClientHelloSplitOptions {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum TlsServerNameType {
-    #[serde(alias = "append-dot")]
-    AppendPoint,
-    Remove,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
-pub struct TlsServerNameOptions {
-    #[serde(default = "default_true")]
-    pub enable: bool,
-    #[serde(rename = "type")]
-    pub kind: Option<TlsServerNameType>,
-}
-
-impl Default for TlsServerNameOptions {
-    fn default() -> Self {
-        Self {
-            enable: true,
-            kind: None,
-        }
-    }
-}
-
-impl TlsServerNameOptions {
-    pub fn validate(&self) -> Result<()> {
-        if self.enable {
-            ensure!(
-                self.kind.is_some(),
-                "tls-server-name.type is required when tls-server-name is enabled"
-            );
-        }
-        Ok(())
-    }
-
-    pub fn active_type(&self) -> Option<TlsServerNameType> {
-        self.enable.then_some(self.kind).flatten()
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum QuicReservedBits {
-    B00,
-    B01,
-    B10,
-    B11,
-}
-
-impl QuicReservedBits {
-    pub fn bits(self) -> u8 {
-        match self {
-            Self::B00 => 0b00,
-            Self::B01 => 0b01,
-            Self::B10 => 0b10,
-            Self::B11 => 0b11,
-        }
-    }
-
-    pub fn header_mask(self) -> u8 {
-        (self.bits() & 0x03) << 2
-    }
-
-    pub fn parse_str(raw: &str) -> std::result::Result<Self, String> {
-        match raw.trim() {
-            "00" => Ok(Self::B00),
-            "01" => Ok(Self::B01),
-            "10" => Ok(Self::B10),
-            "11" => Ok(Self::B11),
-            _ => Err("quic-reserved-bits must be one of 00, 01, 10, 11".to_owned()),
-        }
-    }
-
-    pub fn from_u64(val: u64) -> std::result::Result<Self, String> {
-        match val {
-            0 => Ok(Self::B00),
-            1 => Ok(Self::B01),
-            10 => Ok(Self::B10),
-            11 => Ok(Self::B11),
-            _ => Err("quic-reserved-bits must be one of 00, 01, 10, 11".to_owned()),
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for QuicReservedBits {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        struct QuicReservedBitsVisitor;
-
-        impl<'de> Visitor<'de> for QuicReservedBitsVisitor {
-            type Value = QuicReservedBits;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-                formatter.write_str("one of 00, 01, 10, 11")
-            }
-
-            fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
-                QuicReservedBits::from_u64(v).map_err(E::custom)
-            }
-
-            fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
-                if v < 0 {
-                    return Err(E::custom(
-                        "quic-reserved-bits must be one of 00, 01, 10, 11",
-                    ));
-                }
-                QuicReservedBits::from_u64(v as u64).map_err(E::custom)
-            }
-
-            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
-                QuicReservedBits::parse_str(v).map_err(E::custom)
-            }
-        }
-
-        deserializer.deserialize_any(QuicReservedBitsVisitor)
-    }
-}
-
 const MAX_LEADING_PADDING: usize = 512;
 const MAX_BOGUS_OFFSET: u64 = 65535;
 const MAX_BOGUS_LENGTH: usize = 256;
-const MAX_DUAL_GAP: usize = 256;
-const MAX_QUIC_VARINT: u64 = (1u64 << 62) - 1;
+const MAX_BOGUS_PADDING: usize = 256;
 
 fn deserialize_bool_or_struct<'de, D, T, M>(deserializer: D) -> std::result::Result<T, D::Error>
 where
@@ -650,200 +531,8 @@ impl QuicCryptoBogusFrameOptions {
             "quic-crypto-bogus-frame.length must be between 1 and {MAX_BOGUS_LENGTH}"
         );
         ensure!(
-            self.padding <= MAX_DUAL_GAP,
-            "quic-crypto-bogus-frame.padding must be <= {MAX_DUAL_GAP}"
-        );
-        Ok(())
-    }
-}
-
-fn default_dual_leading_padding() -> usize {
-    12
-}
-
-fn default_dual_gap() -> usize {
-    10
-}
-
-#[derive(Clone, Debug)]
-pub struct QuicDualSniOptions {
-    pub enable: bool,
-    pub leading_padding: usize,
-    pub gap: usize,
-}
-
-impl Default for QuicDualSniOptions {
-    fn default() -> Self {
-        Self {
-            enable: false,
-            leading_padding: default_dual_leading_padding(),
-            gap: default_dual_gap(),
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
-struct QuicDualSniMap {
-    #[serde(default = "default_true")]
-    enable: bool,
-    #[serde(default = "default_dual_leading_padding")]
-    leading_padding: usize,
-    #[serde(default = "default_dual_gap")]
-    gap: usize,
-}
-
-impl Default for QuicDualSniMap {
-    fn default() -> Self {
-        Self {
-            enable: true,
-            leading_padding: default_dual_leading_padding(),
-            gap: default_dual_gap(),
-        }
-    }
-}
-
-impl From<bool> for QuicDualSniOptions {
-    fn from(enable: bool) -> Self {
-        Self {
-            enable,
-            ..Self::default()
-        }
-    }
-}
-
-impl From<QuicDualSniMap> for QuicDualSniOptions {
-    fn from(m: QuicDualSniMap) -> Self {
-        Self {
-            enable: m.enable,
-            leading_padding: m.leading_padding,
-            gap: m.gap,
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for QuicDualSniOptions {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        deserialize_bool_or_struct::<D, Self, QuicDualSniMap>(deserializer)
-    }
-}
-
-impl QuicDualSniOptions {
-    pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.leading_padding <= MAX_DUAL_GAP,
-            "quic-dualsni.leading-padding must be <= {MAX_DUAL_GAP}"
-        );
-        ensure!(
-            self.gap <= MAX_DUAL_GAP,
-            "quic-dualsni.gap must be <= {MAX_DUAL_GAP}"
-        );
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct QuicSniPunycodeHexOptions {
-    pub enable: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
-struct QuicSniPunycodeHexMap {
-    #[serde(default = "default_true")]
-    enable: bool,
-}
-
-impl Default for QuicSniPunycodeHexMap {
-    fn default() -> Self {
-        Self { enable: true }
-    }
-}
-
-impl From<bool> for QuicSniPunycodeHexOptions {
-    fn from(enable: bool) -> Self {
-        Self { enable }
-    }
-}
-
-impl From<QuicSniPunycodeHexMap> for QuicSniPunycodeHexOptions {
-    fn from(m: QuicSniPunycodeHexMap) -> Self {
-        Self { enable: m.enable }
-    }
-}
-
-impl<'de> Deserialize<'de> for QuicSniPunycodeHexOptions {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        deserialize_bool_or_struct::<D, Self, QuicSniPunycodeHexMap>(deserializer)
-    }
-}
-
-fn default_ack_largest() -> u64 {
-    10_000_000
-}
-
-#[derive(Clone, Debug)]
-pub struct QuicAckPrefixOptions {
-    pub enable: bool,
-    pub largest_acked: u64,
-}
-
-impl Default for QuicAckPrefixOptions {
-    fn default() -> Self {
-        Self {
-            enable: false,
-            largest_acked: default_ack_largest(),
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
-struct QuicAckPrefixMap {
-    #[serde(default = "default_true")]
-    enable: bool,
-    #[serde(default = "default_ack_largest")]
-    largest_acked: u64,
-}
-
-impl Default for QuicAckPrefixMap {
-    fn default() -> Self {
-        Self {
-            enable: true,
-            largest_acked: default_ack_largest(),
-        }
-    }
-}
-
-impl From<bool> for QuicAckPrefixOptions {
-    fn from(enable: bool) -> Self {
-        Self {
-            enable,
-            ..Self::default()
-        }
-    }
-}
-
-impl From<QuicAckPrefixMap> for QuicAckPrefixOptions {
-    fn from(m: QuicAckPrefixMap) -> Self {
-        Self {
-            enable: m.enable,
-            largest_acked: m.largest_acked,
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for QuicAckPrefixOptions {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        deserialize_bool_or_struct::<D, Self, QuicAckPrefixMap>(deserializer)
-    }
-}
-
-impl QuicAckPrefixOptions {
-    pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.largest_acked <= MAX_QUIC_VARINT,
-            "quic-ack-prefix.largest-acked must be <= {MAX_QUIC_VARINT}"
+            self.padding <= MAX_BOGUS_PADDING,
+            "quic-crypto-bogus-frame.padding must be <= {MAX_BOGUS_PADDING}"
         );
         Ok(())
     }
@@ -1103,7 +792,6 @@ impl HttpHostEvasionOptions {
 
 #[derive(Clone, Debug, Default)]
 pub struct TcpPipelineConfig {
-    pub tls_server_name: Option<TlsServerNameType>,
     pub tls_record_split: TlsRecordClientHelloSplitOptions,
     pub http_crlf_prefix: bool,
     pub http_host_evasion: Option<HttpHostEvasionOptions>,
@@ -1119,8 +807,7 @@ impl TcpPipelineConfig {
     }
 
     pub fn is_active(&self) -> bool {
-        self.tls_server_name.is_some()
-            || self.tls_record_split.enable
+        self.tls_record_split.enable
             || self.http_crlf_prefix
             || self.active_http_host_evasion().is_some()
             || self.tcp_split.enable
@@ -1134,8 +821,7 @@ impl TcpPipelineConfig {
     }
 
     pub(crate) fn inspects_tls(&self) -> bool {
-        self.tls_server_name.is_some()
-            || self.tls_record_split.enable
+        self.tls_record_split.enable
             || self.tcp_split.uses_tls_layout()
             || self.tcp_oob.uses_tls_layout()
     }
@@ -1150,25 +836,13 @@ impl TcpPipelineConfig {
 
 #[derive(Clone, Debug, Default)]
 pub struct QuicTransformConfig {
-    pub reserved_bits: Option<QuicReservedBits>,
     pub crypto_split: QuicCryptoSplitOptions,
     pub bogus_frame: QuicCryptoBogusFrameOptions,
-    pub dualsni: QuicDualSniOptions,
-    pub sni_punycode_hex: QuicSniPunycodeHexOptions,
-    pub ack_prefix: QuicAckPrefixOptions,
 }
 
 impl QuicTransformConfig {
-    pub fn has_frame_transforms(&self) -> bool {
-        self.crypto_split.enable
-            || self.bogus_frame.enable
-            || self.dualsni.enable
-            || self.sni_punycode_hex.enable
-            || self.ack_prefix.enable
-    }
-
     pub fn is_active(&self) -> bool {
-        self.reserved_bits.is_some() || self.has_frame_transforms()
+        self.crypto_split.enable || self.bogus_frame.enable
     }
 }
 
@@ -1355,8 +1029,6 @@ pub struct DirectLabOptions {
     #[serde(default, deserialize_with = "deserialize_tcp_congestion")]
     pub tcp_congestion: Option<TcpCongestion>,
     #[serde(default)]
-    pub tls_server_name: Option<TlsServerNameOptions>,
-    #[serde(default)]
     pub tls_record_clienthello_split: TlsRecordClientHelloSplitOptions,
     #[serde(default)]
     pub tcp_split: TcpSplitOptions,
@@ -1367,21 +1039,9 @@ pub struct DirectLabOptions {
     #[serde(default)]
     pub http_host_evasion: Option<HttpHostEvasionOptions>,
     #[serde(default)]
-    pub quic_reserved_bits: Option<QuicReservedBits>,
-    #[serde(default)]
     pub quic_crypto_split: QuicCryptoSplitOptions,
     #[serde(default, alias = "quic-crypto-bongus-frame")]
     pub quic_crypto_bogus_frame: QuicCryptoBogusFrameOptions,
-    #[serde(default, alias = "quic-dual-sni")]
-    pub quic_dualsni: QuicDualSniOptions,
-    #[serde(
-        default,
-        alias = "quic-punycode-hex",
-        alias = "punycode-hex"
-    )]
-    pub quic_sni_punycode_hex: QuicSniPunycodeHexOptions,
-    #[serde(default, alias = "quic-ack-perfix")]
-    pub quic_ack_prefix: QuicAckPrefixOptions,
 }
 
 impl DirectLabOptions {
@@ -1400,9 +1060,6 @@ impl DirectLabOptions {
                 "happy-eyeballs.max-concurrent-try must be between 1 and 16"
             );
         }
-        if let Some(sni) = &self.tls_server_name {
-            sni.validate()?;
-        }
         self.tls_record_clienthello_split.validate()?;
         self.tcp_split.validate()?;
         self.tcp_oob.validate()?;
@@ -1411,8 +1068,6 @@ impl DirectLabOptions {
         }
         self.quic_crypto_split.validate()?;
         self.quic_crypto_bogus_frame.validate()?;
-        self.quic_dualsni.validate()?;
-        self.quic_ack_prefix.validate()?;
         self.syn_bait.validate()?;
         ensure!(
             !(self.syn_bait.enable && self.tfo),
@@ -1425,12 +1080,6 @@ impl DirectLabOptions {
         Ok(())
     }
 
-    pub fn active_tls_server_name(&self) -> Option<TlsServerNameType> {
-        self.tls_server_name
-            .as_ref()
-            .and_then(TlsServerNameOptions::active_type)
-    }
-
     pub fn active_http_host_evasion(&self) -> Option<&HttpHostEvasionOptions> {
         self.http_host_evasion
             .as_ref()
@@ -1439,7 +1088,6 @@ impl DirectLabOptions {
 
     pub fn tcp_pipeline_config(&self) -> TcpPipelineConfig {
         TcpPipelineConfig {
-            tls_server_name: self.active_tls_server_name(),
             tls_record_split: self.tls_record_clienthello_split.clone(),
             http_crlf_prefix: self.http_crlf_prefix.enable,
             http_host_evasion: self.http_host_evasion.clone(),
@@ -1449,8 +1097,7 @@ impl DirectLabOptions {
     }
 
     pub fn has_tcp_transforms(&self) -> bool {
-        self.active_tls_server_name().is_some()
-            || self.tls_record_clienthello_split.enable
+        self.tls_record_clienthello_split.enable
             || self.http_crlf_prefix.enable
             || self.active_http_host_evasion().is_some()
             || self.tcp_split.enable
@@ -1459,22 +1106,13 @@ impl DirectLabOptions {
 
     pub fn quic_transform_config(&self) -> QuicTransformConfig {
         QuicTransformConfig {
-            reserved_bits: self.quic_reserved_bits,
             crypto_split: self.quic_crypto_split.clone(),
             bogus_frame: self.quic_crypto_bogus_frame.clone(),
-            dualsni: self.quic_dualsni.clone(),
-            sni_punycode_hex: self.quic_sni_punycode_hex.clone(),
-            ack_prefix: self.quic_ack_prefix.clone(),
         }
     }
 
     pub fn has_udp_transforms(&self) -> bool {
-        self.quic_reserved_bits.is_some()
-            || self.quic_crypto_split.enable
-            || self.quic_crypto_bogus_frame.enable
-            || self.quic_dualsni.enable
-            || self.quic_sni_punycode_hex.enable
-            || self.quic_ack_prefix.enable
+        self.quic_crypto_split.enable || self.quic_crypto_bogus_frame.enable
     }
 
     pub fn congestion(&self) -> Option<DirectLabCongestion> {
