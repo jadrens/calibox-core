@@ -1,6 +1,6 @@
 use super::{Dispatcher, PreSniff};
 use crate::accounting::Account;
-use crate::platform::Platform;
+use crate::platform::{Inspect, Platform};
 use crate::stats::{Decision, Relookup};
 use anyhow::{Context as _, Result, ensure};
 use calibox_config::{FindMode, Mode};
@@ -51,31 +51,46 @@ struct OwnerSearch {
     allowed: OwnerLookup,
 }
 
+/// The kernel tells these about a socket without a search for the process.
+const SOCKET: OwnerLookup = OwnerLookup { process: false, uid: true, gid: false, mark: true };
+
 impl OwnerSearch {
-    async fn find(&self, wanted: OwnerLookup) -> Result<Owner> {
-        let wanted = wanted & self.allowed;
-        if !wanted.any() {
-            return Ok(Owner::default());
-        }
+    /// Returns everything that was found on the way, and what is known now.
+    async fn find(&self, wanted: OwnerLookup) -> Result<(OwnerLookup, Owner)> {
+        let allowed = self.allowed;
+        let inspect = match wanted & allowed {
+            wanted if !wanted.any() => return Ok((wanted, Owner::default())),
+            OwnerLookup { process: true, .. } => Inspect::Process,
+            // Without the process, only eBPF knows it.
+            OwnerLookup { gid: true, .. } if allowed.process => Inspect::Gid,
+            _ => Inspect::Nothing,
+        };
         let (source, peer, network) = (self.source, self.peer, self.network);
-        // `/proc` only shows the GID of a process, not that of a socket.
-        let need_process = wanted.process || wanted.gid;
-        let mut found = self.platform.owner_quick(source, peer, network, need_process);
+        let mut found = self.platform.owner_quick(source, peer, network, inspect);
         if found.is_none() {
             let platform = self.platform.clone();
             found = tokio::task::spawn_blocking(move || {
-                platform.owner(source, peer, network, need_process)
+                platform.owner(source, peer, network, inspect)
             })
             .await?;
         }
-        // Some of it is found along the way.
-        Ok(found.map_or_else(Owner::default, |found| Owner {
-            name: found.name.filter(|_| wanted.process),
-            path: found.path.filter(|_| wanted.process),
-            uid: Some(found.uid).filter(|_| wanted.uid),
-            gid: found.gid.filter(|_| wanted.gid),
-            mark: found.mark.filter(|_| wanted.mark),
-        }))
+        let Some(found) = found else {
+            // Another search for the same socket would not find it either.
+            return Ok((OwnerLookup::ALL, Owner::default()));
+        };
+        let known = OwnerLookup {
+            process: found.name.is_some() || found.path.is_some(),
+            gid: found.gid.is_some(),
+            ..SOCKET
+        };
+        let owner = Owner {
+            name: found.name.filter(|_| allowed.process),
+            path: found.path.filter(|_| allowed.process),
+            uid: Some(found.uid).filter(|_| allowed.uid),
+            gid: found.gid.filter(|_| allowed.gid),
+            mark: found.mark.filter(|_| allowed.mark),
+        };
+        Ok((known | wanted, owner))
     }
 }
 
@@ -105,8 +120,10 @@ async fn route(
                     // Each search asks the system service, which takes longer than the rest.
                     need = need | router.owner_lookup().without(known);
                 }
-                evaluation.set_owner(need, search.find(need).await?);
+                let (known, owner) = search.find(need).await?;
+                evaluation.set_owner(known | need, owner);
             }
+            Step::Load(load) => tokio::task::spawn_blocking(move || load.run()).await??,
             Step::Protocol => {
                 let protocol = match detection.take() {
                     Some(detection) => detection.await?,
@@ -209,11 +226,16 @@ impl Dispatcher {
 
     /// `needed` as far as it is not switched off, and what is always looked up.
     fn lookup_wanted(&self, needed: OwnerLookup) -> OwnerLookup {
+        let socket = self.find.find_socket;
+        // The search for the process starts with the socket.
+        if socket == FindMode::Off {
+            return OwnerLookup::default();
+        }
         OwnerLookup {
             process: self.routing.load().process.wanted(needed.process),
-            uid: self.find.find_uid.wanted(needed.uid),
-            gid: self.find.find_gid.wanted(needed.gid),
-            mark: needed.mark,
+            uid: socket.wanted(needed.uid),
+            gid: needed.gid,
+            mark: socket.wanted(needed.mark),
         }
     }
 
@@ -355,13 +377,8 @@ impl Dispatcher {
             network,
             allowed: self.lookup_wanted(OwnerLookup::ALL),
         };
-        // The rest is looked up when a rule asks for it. One search finds everything.
-        let known = if self.lookup_wanted(OwnerLookup::default()).any() {
-            self.owner_lookup()
-        } else {
-            OwnerLookup::default()
-        };
-        let owner = search.find(known).await?;
+        // The rest is looked up when a rule asks for it.
+        let (known, owner) = search.find(self.lookup_wanted(OwnerLookup::default())).await?;
         let ctx = Context {
             ip: route_ip,
             host: route_host,

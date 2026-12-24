@@ -110,11 +110,14 @@ The example mirrors `examples/linux.yaml`. It includes all 15 top-level blocks a
 
 # perf:                                         # [optional] Performance profile, matchers, caches, allocator and SIMD acceleration (fields set to `profile`, the default, follow the profile)
 #   profile: client                             # Performance preset: low-mem (alias low-memory) | low-compute | client-lite | client (default, alias balanced) | client-heavy | server-lite | server | server-heavy | max-throughput | dynamic
-#   route:                                      # When to look up what the rules need: on-demand (default, when a connection reaches a rule that needs it) | always | off
-#     find-process: on-demand                   # Process name and path (names of other users' processes need root or CAP_SYS_PTRACE)
-#     find-uid: on-demand                       # UID
-#     find-gid: on-demand                       # GID
-#     find-geoasn: on-demand                    # ASN database (off: rules with IP-ASN are ignored)
+#   route:                                      # When to look up or load what the rules need: on-demand (default, when a connection reaches a rule that needs it) | always | off
+#     find-socket: on-demand                    # UID and mark of the socket, also needed by find-process
+#     find-process: on-demand                   # Process name, path and GID (names of other users' processes need root or CAP_SYS_PTRACE)
+#     load-asndata: on-demand                   # ASN database (off: rules with IP-ASN are ignored)
+#     load-geoip: on-demand                     # GeoIP data (off: rules with DST-GEOIP and SRC-GEOIP are ignored)
+#     load-geosite: on-demand                   # GeoSite data (off: rules with GEOSITE are ignored)
+#     geoip-load-mode: profile                  # Memory use of GeoIP data: standard | low-mem
+#     geosite-load-mode: profile                # Memory use of GeoSite data: standard | low-mem
 #   sniff:                                      # When to detect the protocol of a connection (all protocols of PROTOCOL rules, needs sniffer.enable)
 #     find-server-first-protocol: on-demand     # on-demand (default, when a connection reaches a PROTOCOL or LUA rule; may wait if the server speaks first) | always | off
 #   ip-matcher: profile                         # IP rule matcher: binary-search | dir24-8

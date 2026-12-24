@@ -1326,7 +1326,7 @@ pub(crate) fn request_host_vpn_tun(
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod owner {
     use super::unix_abstract;
-    use crate::platform::{Native, Platform};
+    use crate::platform::{Inspect, Native, Platform};
     use anyhow::Result;
     use calibox_linux::SocketOwner;
     use std::{
@@ -1443,8 +1443,9 @@ mod owner {
             source: SocketAddr,
             target: Option<SocketAddr>,
             network: &str,
-            inspect_process: bool,
+            inspect: Inspect,
         ) -> Option<SocketOwner> {
+            let inspect_process = inspect != Inspect::Nothing;
             if let Some(mut info) =
                 self.owner
                     .resolve_connection(network, source, target, inspect_process)
@@ -3495,7 +3496,7 @@ rules:
                 atomic::{AtomicUsize, Ordering},
             },
         };
-        use crate::platform::Platform;
+        use crate::platform::{Inspect, Platform};
 
         fn bind_abstract(name: &str) -> OwnedFd {
             let (addr, len) = unix_abstract::sockaddr(name).unwrap();
@@ -3646,7 +3647,7 @@ rules:
         // Platform fallback: op=1 returns 0 (miss), falls back to local /proc socket_owner.
         let platform = owner::AndroidBridgePlatform::new(sock_name);
         let fallback_owner = platform
-            .owner(fallback_src, Some(fallback_dst), "tcp", true)
+            .owner(fallback_src, Some(fallback_dst), "tcp", Inspect::Process)
             .unwrap();
         assert_eq!(fallback_owner.path.is_some(), !cfg!(target_os = "android"));
         assert!(fallback_owner.name.is_some());

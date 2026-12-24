@@ -188,7 +188,7 @@ config:
         "config:\n  enable-persist-runtime-config: true",
         "config:\n  enable-save-test-history: true",
         "perf:\n  route: {find-process: strict}",
-        "perf:\n  route: {find-uid: true}",
+        "perf:\n  route: {find-socket: true}",
         "perf:\n  find-process: always",
         "updates: {}",
         "unknown-top-key: 1",
@@ -489,7 +489,7 @@ route: ['MATCH,DIRECT']
 config:
   log-level: warn
 perf:
-  route: { find-process: off, find-uid: always, find-geoasn: on-demand }
+  route: { find-process: off, find-socket: always, load-geoip: off, geosite-load-mode: low-mem }
 inbounds:
   - { name: local, type: socks5, listen: '127.0.0.1:17891' }
 route: ['MATCH,DIRECT']
@@ -498,9 +498,10 @@ route: ['MATCH,DIRECT']
     .unwrap();
     let expected = RoutePerfConfig {
         find_process: FindMode::Off,
-        find_uid: FindMode::Always,
-        find_gid: FindMode::OnDemand,
-        find_geoasn: FindMode::OnDemand,
+        find_socket: FindMode::Always,
+        load_geoip: FindMode::Off,
+        geosite_load_mode: ProfileOr::Set(LoadMode::LowMem),
+        ..Default::default()
     };
     assert_eq!(core_cfg.perf.route, expected);
     assert_eq!(core_cfg.perf.resolve().route, expected);

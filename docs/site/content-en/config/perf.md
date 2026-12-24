@@ -9,10 +9,13 @@ sidebar_position: 3
 perf:
   profile: client
   route:
+    find-socket: on-demand
     find-process: on-demand
-    find-uid: on-demand
-    find-gid: on-demand
-    find-geoasn: on-demand
+    load-asndata: on-demand
+    load-geoip: on-demand
+    load-geosite: on-demand
+    geoip-load-mode: profile
+    geosite-load-mode: profile
   sniff:
     find-server-first-protocol: on-demand
   ip-matcher: profile
@@ -299,35 +302,79 @@ The memory budget of the ADTP slab buffer pool, in KiB. The valid range is `0–
 ```yaml
 perf:
   route:
+    find-socket: on-demand
     find-process: on-demand
-    find-uid: on-demand
-    find-gid: on-demand
-    find-geoasn: on-demand
+    load-asndata: on-demand
+    load-geoip: on-demand
+    load-geosite: on-demand
+    geoip-load-mode: profile
+    geosite-load-mode: profile
 ```
 
-Each field is one of:
+The `find-*` and `load-*` fields are one of:
 
 - `on-demand`: only when a connection reaches a rule that needs it, including rules added at runtime at a `SLOT`. This is the default. A connection decided by an earlier rule is not looked up, so it has no process in the web UI.
-- `always`: for every connection, for example to see the process of every connection in the web UI.
+- `always`: `find-*` looks up every connection, for example to see the process of every connection in the web UI. `load-*` loads the data at startup.
 - `off`: never.
+
+These rules need them, also inside `AND`, `OR`, `NOT`, `RULE-SET` and `SUB-RULE`:
+
+| Rules | Field |
+| --- | --- |
+| `UID`, `FWMARK` (unless the packet itself has a mark) | `find-socket` |
+| `GID` | `find-socket`, and without eBPF also `find-process` |
+| `PROCESS-NAME`, `PROCESS-NAME-REGEX`, `PROCESS-PATH`, `PROCESS-PATH-REGEX` | `find-socket` and `find-process` |
+| `LUA` | `find-socket` and `find-process` |
+| `IP-ASN`, `SRC-IP-ASN` | `load-asndata` |
+| `DST-GEOIP`, `SRC-GEOIP`, except `lan` | `load-geoip` |
+| `GEOSITE` | `load-geosite` |
+
+**`find-socket`**: `string`
+
+Asks the kernel for the local socket of the connection. This gives the user ID and the mark of the socket, and with [eBPF](#ebpf-process-lookup) also the group ID. It is fast, and also the first step of the process lookup: with `off`, no process is found either, and none of the rules above that need it match. Default value is `on-demand`.
 
 **`find-process`**: `string`
 
-The name and path of the process that opened a connection, for `PROCESS-*` and `LUA` rules. Rules of the modes `global` and `direct` are not used, so `on-demand` finds nothing there. If it is not looked up, the name and path are empty and `PROCESS-*` rules do not match. It can be changed at runtime with [`PATCH /configs`](/docs/other/webapi/configs/).
+Searches the process that owns the socket. This gives its name, path and group ID, and is much slower than `find-socket` without eBPF. Rules of the modes `global` and `direct` are not used, so `on-demand` finds nothing there. If it is not looked up, the name and path are empty and `PROCESS-*` rules do not match. It can be changed at runtime with [`PATCH /configs`](/docs/other/webapi/configs/). Default value is `on-demand`.
 
 [`stats.apps`](/docs/config/stats/) only lists apps whose process or UID was looked up. Set `always` to list all of them.
 
-**`find-uid`**: `string`
+**`load-asndata`**: `string`
 
-The user ID, for `UID` and `LUA` rules. If it is not looked up, the UID is unknown and `UID` rules do not match.
+When to load the [ASN database](/docs/config/route/#asn-database). Default value is `on-demand`.
 
-**`find-gid`**: `string`
+**`load-geoip`**: `string`
 
-The group ID, for `GID` rules. If it is not looked up, the GID is unknown and `GID` rules do not match.
+When to load the countries in the rules. Default value is `on-demand`.
 
-**`find-geoasn`**: `string`
+**`load-geosite`**: `string`
 
-The [ASN database](/docs/config/route/#asn-database), for `IP-ASN` and `SRC-IP-ASN` rules. `always` loads it at startup even without such a rule, and the file must exist. With `off`, it is never loaded, every rule with such a condition is left out, and new ones are refused at runtime. In a `RULE-SET` or `SUB-RULE` file, only the line with the condition is left out. The setting does not apply to `dns-filter`.
+When to load the groups in the rules. Default value is `on-demand`.
+
+For all `load-*` fields:
+
+- Only what the rules use is loaded. It is loaded once, stays in memory, and is shared by all rules.
+- With `on-demand`, the first connection that needs the data waits until it is loaded, usually around `0.1` s on a PC. A missing file or group is still an error at startup. If the data turns out to be damaged, connections that need it fail.
+- With `off`, every rule with such a condition is left out, and new ones are refused at runtime. In a `RULE-SET` or `SUB-RULE` file, only the line with the condition is left out.
+- They do not apply to `fake-ip-filter`, `dns-filter` and `dns-route`, which load their data at startup.
+
+**`geoip-load-mode`**: `string`
+
+How to keep GeoIP data in memory:
+
+- `standard`: with an MMDB file, the whole file. With `geoip.dat`, the networks of each country, with the matcher of `ip-matcher`.
+- `low-mem`: only the networks of the countries in the rules, always with `binary-search`. An MMDB file takes longer to load.
+
+Default value is `profile`: `low-mem` with the profile `low-mem`, otherwise `standard`.
+
+**`geosite-load-mode`**: `string`
+
+How to keep the domains of GeoSite groups in memory:
+
+- `standard`: the domains.
+- `low-mem`: an 8-byte hash of each domain. It takes about a third of the memory. Matching takes longer, about `1` to `2` µs for each connection.
+
+Default value is `profile`, as above. Both modes also apply to the rules of `dns`.
 
 ### eBPF Process Lookup
 
@@ -371,6 +418,7 @@ The following values are the same on all profiles and are not listed in the tabl
 | Field | `low-mem` | `low-compute` | `client-lite` | `client` (default) | `client-heavy` | `server-lite` | `server` | `server-heavy` | `max-throughput` | `dynamic` |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | `ip-matcher` | `binary-search` | `binary-search` | `binary-search` | `binary-search` | `dir24-8` | `binary-search` | `dir24-8` | `dir24-8` | `dir24-8` | `binary-search` |
+| `geoip-load-mode`, `geosite-load-mode` | `low-mem` | `standard` | `standard` | `standard` | `standard` | `standard` | `standard` | `standard` | `standard` | `standard` |
 | `domain-matcher` | `compact` | `compact` | `compact` | `compact` | `fast` | `compact` | `fast` | `fast` | `fast` | `compact` |
 | `huge-pages` | `false` | `false` | `false` | `false` | `true` | `false` | `true` | `true` | `true` | `false` |
 | `relay-buffer-kb` | `16` | `32` | `32` | `64` | `128` | `32` | `64` | `32` | `128` | `64` |

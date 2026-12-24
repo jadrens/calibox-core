@@ -779,3 +779,16 @@ fn the_protocol_is_detected_on_demand_by_default() {
     assert!(mode("perf: { sniff: { find-server-first-protocol: true } }").is_err());
     assert!(mode("perf: { sniff: { find-protocol: off } }").is_err());
 }
+
+#[test]
+fn geo_data_takes_less_memory_with_the_low_mem_profile() {
+    let modes = |yaml: &str| {
+        let perf = parse_with_perf(yaml).unwrap().perf.resolve();
+        (perf.geoip_load_mode, perf.geosite_load_mode)
+    };
+    use LoadMode::{LowMem, Standard};
+    assert_eq!(modes("perf: {}"), (Standard, Standard));
+    assert_eq!(modes("perf: { profile: low-mem }"), (LowMem, LowMem));
+    let yaml = "perf: { profile: low-mem, route: { geoip-load-mode: standard, geosite-load-mode: profile } }";
+    assert_eq!(modes(yaml), (Standard, LowMem));
+}

@@ -24,8 +24,9 @@ pub fn dns_matcher(
     rules: &[String],
     data_dir: &Path,
     domain_only: bool,
+    perf: RoutePerf,
 ) -> Result<Arc<dyn Fn(&str, Option<IpAddr>) -> Option<usize> + Send + Sync>> {
-    let mut parser = Parser::new(data_dir, RoutePerf::default());
+    let mut parser = Parser::new(data_dir, dns_perf(perf));
     let rules = rules
         .iter()
         .enumerate()
@@ -48,11 +49,20 @@ pub fn dns_matcher(
     }))
 }
 
+/// The first queries need the data anyway, so it is loaded at the start.
+fn dns_perf(perf: RoutePerf) -> RoutePerf {
+    RoutePerf {
+        geoip_low_mem: perf.geoip_low_mem,
+        geosite_low_mem: perf.geosite_low_mem,
+        ..RoutePerf::default()
+    }
+}
+
 /// Compile the rules of `dns-route`: route rules that only have domain conditions, and `MATCH`.
-pub fn dns_router(rules: &[String], data_dir: &Path) -> Result<Router> {
+pub fn dns_router(rules: &[String], data_dir: &Path, perf: RoutePerf) -> Result<Router> {
     let perf = RoutePerf {
         route_cache_max: 0,
-        ..RoutePerf::default()
+        ..dns_perf(perf)
     };
     let router = Router::new_with_perf(rules, data_dir, perf)?;
     ensure!(
@@ -103,7 +113,8 @@ impl Router {
     }
 }
 
-fn with_flow<T>(host: &str, ip: Option<IpAddr>, f: impl FnOnce(&Flow<'_>) -> T) -> T {
+/// Loads data in place when it is needed for the first time.
+fn with_flow<T>(host: &str, ip: Option<IpAddr>, f: impl Fn(&Flow<'_>) -> T) -> T {
     let ctx = Context {
         host: host.to_owned(),
         ip,
@@ -117,7 +128,8 @@ fn with_flow<T>(host: &str, ip: Option<IpAddr>, f: impl FnOnce(&Flow<'_>) -> T) 
         origin: Default::default(),
     };
     let (domain, ip) = prepare_flow(&ctx);
-    f(&Flow {
+    let load = Cell::new(None);
+    let flow = Flow {
         ctx: &ctx,
         owner: &Owner::default(),
         known: OwnerLookup::ALL,
@@ -127,7 +139,18 @@ fn with_flow<T>(host: &str, ip: Option<IpAddr>, f: impl FnOnce(&Flow<'_>) -> T) 
         ip,
         resolved: true,
         asn: &Cell::new(None),
-    })
+        load: &load,
+    };
+    loop {
+        let result = f(&flow);
+        let Some(needed) = load.take() else {
+            return result;
+        };
+        if let Err(error) = needed.run() {
+            tracing::warn!(error = %format!("{error:#}"), "rules for DNS do not match");
+            return result;
+        }
+    }
 }
 
 fn check(rule: &Predicate, domain_only: bool) -> Result<()> {
@@ -161,7 +184,7 @@ mod tests {
 
     fn compile(rules: &[&str], dir: &Path) -> Result<impl Fn(&str, &str) -> bool + use<>> {
         let rules: Vec<_> = rules.iter().map(|s| s.to_string()).collect();
-        let matcher = dns_matcher(&rules, dir, false)?;
+        let matcher = dns_matcher(&rules, dir, false, RoutePerf::default())?;
         Ok(move |host: &str, ip: &str| matcher(host, Some(ip.parse().unwrap())).is_some())
     }
 
@@ -213,7 +236,7 @@ mod tests {
             "RULE-SET,mixed.yaml",
         ]
         .map(str::to_owned);
-        let matcher = dns_matcher(&rules, dir.path(), false).unwrap();
+        let matcher = dns_matcher(&rules, dir.path(), false, RoutePerf::default()).unwrap();
         for (host, rule) in [
             ("ad.example.", Some(5)),
             ("or.example.", Some(6)),
@@ -316,7 +339,7 @@ mod tests {
     #[test]
     fn dns_router_only_accepts_domain_rules() {
         let dir = tempfile::tempdir().unwrap();
-        let compile = |rule: &str| dns_router(&[rule.to_owned()], dir.path());
+        let compile = |rule: &str| dns_router(&[rule.to_owned()], dir.path(), RoutePerf::default());
         for rule in ["DOMAIN-SUFFIX,cn,DIRECT", "NOT,((DOMAIN,a.example)),x", "MATCH,x"] {
             assert!(compile(rule).is_ok(), "{rule}");
         }
@@ -341,7 +364,7 @@ mod tests {
         std::fs::write(dir.path().join("names.yaml"), "payload: ['+.cn.example']").unwrap();
         std::fs::write(dir.path().join("mixed.yaml"), "payload: ['a.example', '10.0.0.0/8']")
             .unwrap();
-        let compile = |rule: &str| dns_matcher(&[rule.to_owned()], dir.path(), true);
+        let compile = |rule: &str| dns_matcher(&[rule.to_owned()], dir.path(), true, RoutePerf::default());
         for rule in [
             "DOMAIN,www.cn.example",
             "DOMAIN-SUFFIX,cn.example",

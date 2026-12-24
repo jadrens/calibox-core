@@ -183,10 +183,11 @@ pub(crate) struct Dispatcher {
 /// Compiles the rules of `dns.fake-ip-filter` and `dns.dns-filter`.
 fn dns_rules(
     data_dir: &std::path::Path,
+    perf: calibox_route::RoutePerf,
 ) -> impl Fn(calibox_dns::RuleScope, &[String]) -> Result<calibox_dns::RuleMatcher> + '_ {
     move |scope, rules| {
         let domain_only = scope == calibox_dns::RuleScope::Domain;
-        calibox_route::dns_matcher(rules, data_dir, domain_only)
+        calibox_route::dns_matcher(rules, data_dir, domain_only, perf)
     }
 }
 
@@ -760,8 +761,13 @@ impl Engine {
             &self.groups,
         )?;
         let dns_router =
-            dns_route::DnsRoute::compile(&self.dns_route.rules, &self.data_dir, &self.groups)?;
-        self.dns.reload_filters(&dns_rules(&self.data_dir))?;
+            dns_route::DnsRoute::compile(
+                &self.dns_route.rules,
+                &self.data_dir,
+                self.route_perf,
+                &self.groups,
+            )?;
+        self.dns.reload_filters(&dns_rules(&self.data_dir, self.route_perf))?;
         *self.dns_route.own.write() = dns_router;
         if let Some(qos) = &self.qos {
             qos.set_sharing(router.has_qos_weight());
@@ -829,8 +835,8 @@ impl Engine {
     /// Compiles one rule to check it. Fails if the rule would be left out.
     fn probe_route_rule(&self, rule: &str) -> Result<Router, ControlError> {
         let perf = calibox_route::RoutePerf {
-            ignore_asn: self.route_perf.ignore_asn,
-            ..Default::default()
+            route_cache_max: 0,
+            ..self.route_perf
         };
         Router::new_with_perf(&[rule.to_owned()], &self.data_dir, perf)
             .ok()

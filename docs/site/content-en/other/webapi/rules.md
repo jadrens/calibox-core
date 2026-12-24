@@ -103,7 +103,7 @@ curl -X POST -H "Authorization: Bearer $CALIBOX_SECRET" \
 | Status | Meaning |
 | --- | --- |
 | `201` | Added. The body is the new rule |
-| `400` | Invalid rule, unknown target or unknown slot, or an ASN rule with [`find-geoasn: off`](/docs/config/perf/#perf-route) |
+| `400` | Invalid rule, unknown target or unknown slot, or a rule whose data is `off` in [`perf.route`](/docs/config/perf/#perf-route) |
 | `501` | `route.db` could not be opened at start |
 
 The rule applies to new connections at once. Open connections keep their route. The other endpoints for `/route/rules` also return `501` without `route.db`.

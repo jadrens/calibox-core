@@ -1,7 +1,7 @@
 //! Blocking VpnService entry point. See include/calibox.h for the ownership contract.
 use crate::{
     VpnFds,
-    platform::{Native, Platform},
+    platform::{Inspect, Native, Platform},
 };
 use anyhow::{Result, bail, ensure};
 use calibox_config::Config;
@@ -55,8 +55,9 @@ impl Platform for Host {
         source: SocketAddr,
         target: Option<SocketAddr>,
         network: &str,
-        inspect_process: bool,
+        inspect: Inspect,
     ) -> Option<SocketOwner> {
+        let inspect_process = inspect != Inspect::Nothing;
         let protocol = match network {
             "tcp" => 6,
             "udp" => 17,

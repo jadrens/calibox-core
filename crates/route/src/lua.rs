@@ -240,6 +240,7 @@ mod tests {
             owner: &crate::Owner::default(),
             known: OwnerLookup::ALL,
             protocol: Some(None),
+            load: &Default::default(),
             domain: Some("example.org"),
             labels: &crate::domain_set::Labels::new("example.org"),
             ip: None,
