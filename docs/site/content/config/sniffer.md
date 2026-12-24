@@ -106,6 +106,12 @@ TCP 连接在握手完成后才能传输数据．因此 calibox 先接受应用�
 
 识别与端口无关．内核将客户端最先发送的字节与固定特征比较．以下名称可用于 [`PROTOCOL`](/docs/config/route/#xie-yi-shi-bie) 规则．
 
+![TCP：识别协议的过程](/diagrams/sniffer-detect-tcp.svg)
+
+![UDP：识别协议的过程](/diagrams/sniffer-detect-udp.svg)
+
+只在 [`sniffer.sniff`](#sniffer-sniff) 中的端口上读取 `tls`、`http` 和 `quic` 的域名．
+
 | 协议 | 传输层 | 首段数据必须是 | 起始字节 |
 | --- | --- | --- | --- |
 | `tls` | TCP | 包含 `ClientHello` 的握手记录 | `16 03 ?? ?? ?? 01` |
