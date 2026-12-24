@@ -205,7 +205,7 @@ How to handle TUN when privileges are missing. Available values:
 
 - `error`
 - `strip-route`: only for a device opened by an Android `VpnService`, where the app manages the routes. The route options are removed. Without such a device, it is the same as `error`.
-- `disable`: starts without TUN. With a device from `VpnService`, it is the same as `strip-route`.
+- `disable`: starts without TUN. Wrong TUN options are still an error. With a device from `VpnService`, it is the same as `strip-route`.
 
 **`tproxy`**: `string`
 
@@ -213,7 +213,7 @@ How to handle TPROXY inbounds when privileges are missing. Available values: `er
 
 **`socket-bind`**: `string`
 
-How to handle `interface-name` without `CAP_NET_RAW` and `routing-mark` without `CAP_NET_ADMIN`, including those of `dns` and `proxy.tun`. Available values: `error`, `ignore`. `ignore` leaves out the option.
+How to handle `interface-name` without `CAP_NET_RAW` and `routing-mark` without `CAP_NET_ADMIN`, including `dns.interface-name`. Available values: `error`, `ignore`. `ignore` leaves out the option.
 
 **`icmp`**: `string`
 

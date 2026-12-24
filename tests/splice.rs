@@ -1,6 +1,8 @@
 //! Client TCP splice wiring through the actual CLI: SOCKS5 inbound, engine routing and
 //! the per-node dialer wrapper, up to the raw-socket VLESS outbound.
 #![cfg(target_os = "linux")]
+mod common;
+
 use anyhow::{Result, ensure};
 use hickory_proto::{
     op::{Message, MessageType},
@@ -45,9 +47,9 @@ async fn eof(socket: &mut TcpStream) -> Result<()> {
 
 #[tokio::test]
 async fn socks5_connect_reaches_raw_vless_relay_and_api_close_cancels_it() -> Result<()> {
-    let socks = TcpListener::bind("127.0.0.1:0").await?;
-    let api_listener = TcpListener::bind("127.0.0.1:0").await?;
-    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let socks = common::listen().await?;
+    let api_listener = common::listen().await?;
+    let server = common::listen().await?;
     let dns = UdpSocket::bind("127.0.0.1:0").await?;
     let dns_addr = dns.local_addr()?;
     let socks_addr = socks.local_addr()?;
