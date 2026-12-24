@@ -3,6 +3,8 @@
 mod config;
 #[cfg(test)]
 mod direct_tests;
+#[cfg(test)]
+mod early_close_tests;
 mod encryption;
 #[cfg(test)]
 mod encryption_tests;
