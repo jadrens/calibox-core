@@ -100,13 +100,16 @@ async fn spawn_tls_server(
                         }
                     }
                 } else {
-                    let mut req = [0u8; 256];
-                    if let Ok(n) = sock.read(&mut req).await {
-                        let mut resp = b"FALLBACK:".to_vec();
-                        resp.extend_from_slice(&req[..n]);
-                        let _ = sock.write_all(&resp).await;
-                        let _ = sock.shutdown().await;
+                    // The relay can deliver the request in pieces.
+                    let mut resp = b"FALLBACK:".to_vec();
+                    while !resp.ends_with(b"\r\n\r\n") {
+                        match sock.read_buf(&mut resp).await {
+                            Ok(n) if n > 0 => {}
+                            _ => return,
+                        }
                     }
+                    let _ = sock.write_all(&resp).await;
+                    let _ = sock.shutdown().await;
                 }
             });
         }
