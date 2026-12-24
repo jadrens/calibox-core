@@ -93,6 +93,8 @@ A TCP connection only carries data after the handshake. calibox therefore accept
 
 ![How a TCP connection is sniffed](/diagrams/en/sniffer-tcp.svg)
 
+The diagram shows `enable-override-destination: true`. With `false`, `route` starts first, and the domain is read when a rule needs it.
+
 | Protocol | The domain is read from | Why it is readable |
 | --- | --- | --- |
 | HTTP | The `Host` header | HTTP is not encrypted |
@@ -144,4 +146,4 @@ FTP, SMTP, POP3, IMAP, Telnet, MySQL and VNC are not recognized. In these protoc
 - [`PROTOCOL`](/docs/config/route/#protocol-detection) rules in `route` check every port, not only the ports above. They also recognize `dtls`, `ssh`, `dns` and `stun`, which carry no domain.
 - If the server speaks first, the connection waits for `timeout` when its first data is read, but only once. On ports where this is usual, it waits only about `10` ms for the first data: `21`, `23`, `25`, `110`, `119`, `143`, `587`, `2525`, `3306` and `5900–5909`. [`perf.route`](/docs/config/perf/#perf-route) controls when the data is read.
 
-Each connection goes through DNS hijack, Fake-IP restore, the `skip-*` filters, sniffing and `route`, in this order.
+Each connection goes through DNS hijack, Fake-IP restore, the `skip-*` filters, sniffing and `route`, in this order. With `enable-override-destination: false`, sniffing happens inside `route`, when a rule needs the domain.
