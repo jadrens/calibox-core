@@ -147,6 +147,7 @@ impl MitmStore {
         std::fs::create_dir_all(data_dir)
             .with_context(|| format!("failed to create mitm.db dir {}", data_dir.display()))?;
         let path = data_dir.join("mitm.db");
+        calibox_transport::protect_database(&path);
         let conn = Connection::open(&path)
             .with_context(|| format!("failed to open {}", path.display()))?;
         Self::init(conn, false)

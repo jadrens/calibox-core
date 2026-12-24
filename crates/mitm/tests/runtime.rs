@@ -25,6 +25,31 @@ fn broken_optional_databases_do_not_prevent_startup() {
 }
 
 #[test]
+fn mitm_is_off_when_cert_db_is_damaged() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cert.db");
+    std::fs::write(&path, b"this is not a sqlite database").unwrap();
+    let enabled = MitmConfig { enable: true, hosts: vec!["*".into()], ..Default::default() };
+    let start = |cfg: &MitmConfig| MitmRuntime::new(cfg, &capture_cfg(), dir.path(), false, None);
+
+    let runtime = start(&enabled).expect("runtime must start without cert.db");
+    assert!(!runtime.is_mitm_enabled());
+    assert!(!runtime.should_intercept("example.com"));
+    assert!(runtime.set_mitm_enabled(true).is_err());
+    assert!(!runtime.is_mitm_enabled());
+    // The file may still be repaired, so it is not replaced.
+    assert_eq!(std::fs::read(&path).unwrap(), b"this is not a sqlite database");
+
+    std::fs::remove_file(&path).unwrap();
+    runtime.set_mitm_enabled(true).unwrap();
+    assert!(runtime.should_intercept("example.com"));
+
+    // CA files from the configuration must work.
+    let missing = Some(dir.path().join("missing.pem"));
+    assert!(start(&MitmConfig { ca_cert: missing.clone(), ca_key: missing, ..enabled }).is_err());
+}
+
+#[test]
 fn one_bad_stored_rule_is_skipped_and_can_be_deleted() {
     let dir = tempfile::tempdir().unwrap();
     {

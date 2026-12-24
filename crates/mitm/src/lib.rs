@@ -133,18 +133,31 @@ impl MitmRuntime {
         });
 
         let ca = if mitm_cfg.enable && !check {
-            Some(Arc::new(CertificateAuthority::load_or_generate_with_db(
+            match CertificateAuthority::load_or_generate_with_db(
                 mitm_cfg.ca_cert.as_deref(),
                 mitm_cfg.ca_key.as_deref(),
                 mitm_cfg.cert_db.as_deref(),
                 data_dir,
-            )?))
+            ) {
+                Ok(ca) => Some(Arc::new(ca)),
+                // A mistake in the configuration.
+                Err(error) if mitm_cfg.ca_cert.is_some() || mitm_cfg.ca_key.is_some() => {
+                    return Err(error);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "cert.db is unavailable; MITM is off, so HTTPS is neither decrypted nor rewritten"
+                    );
+                    None
+                }
+            }
         } else {
             None
         };
 
         Ok(Self {
-            mitm_enabled: AtomicBool::new(mitm_cfg.enable),
+            mitm_enabled: AtomicBool::new(mitm_cfg.enable && (check || ca.is_some())),
             ca: RwLock::new(ca),
             ca_cert_path: mitm_cfg.ca_cert.clone(),
             ca_key_path: mitm_cfg.ca_key.clone(),
