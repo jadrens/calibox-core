@@ -16,7 +16,7 @@ inbounds:
     # interface-name: eth0                         # Bind to one interface. Default: not bound
     private-key: '<server private key>'            # From wg genkey. Required
     # mtu: 1420                                    # Largest packet in the tunnel, 1280-9000. Default: 1420
-    # forward-icmp: blackhole                      # blackhole | local | proxy | direct | interface. Default: blackhole
+    # forward-icmp: blackhole                      # blackhole | local | direct | interface. Default: blackhole
     # enable-endpoint-independent-nat: false       # Fullcone NAT for direct UDP. Default: false
     peers:                                         # The clients. At least one
       - public-key: '<client public key>'          # Must be unique. Required

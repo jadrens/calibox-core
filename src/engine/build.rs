@@ -619,7 +619,6 @@ impl Engine {
                 perf.fullcone_max_bindings,
                 Duration::from_secs(perf.udp_session_idle_secs),
             ),
-            icmp_tunnels: Default::default(),
             accounts,
             bindings,
             inbound_users: Arc::new(inbound_users),

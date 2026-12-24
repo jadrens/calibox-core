@@ -414,17 +414,13 @@ impl Control for Engine {
         let behavior = self.dialers.behavior_for_change(name, choice);
         let affected = self.dialers.change(name, choice)?;
         if !affected.is_empty() {
-            let mut evicted = self.switches.on_switch(
+            self.switches.on_switch(
                 None,
                 Some(&affected),
                 behavior,
                 &self.groups,
                 &self.dialers,
             );
-            if behavior != calibox_group::SwitchBehavior::KeepConn {
-                evicted.extend(affected);
-                self.evict_icmp_tunnels(&evicted);
-            }
         }
         Ok(())
     }
@@ -454,7 +450,6 @@ impl Control for Engine {
         if current_direct.as_deref() == Some(name) {
             return Ok(());
         }
-        let prev_leaf = self.groups.resolve(group).ok();
         let affected_dialers = self.dialers.select(&self.groups, group, name)?;
         let behavior = self
             .groups
@@ -462,22 +457,13 @@ impl Control for Engine {
             .or_else(|| self.dialers.group_behavior(group))
             .unwrap_or_default();
         let affected_opt = self.dialers.has_group(group).then_some(&affected_dialers);
-        let mut evicted = self.switches.on_switch(
+        self.switches.on_switch(
             Some(group),
             affected_opt,
             behavior,
             &self.groups,
             &self.dialers,
         );
-        if behavior != calibox_group::SwitchBehavior::KeepConn {
-            if let Some(prev) = prev_leaf
-                && self.groups.resolve(group).ok().as_deref() != Some(prev.as_str())
-            {
-                evicted.insert(prev);
-            }
-            evicted.extend(affected_dialers);
-            self.evict_icmp_tunnels(&evicted);
-        }
         Ok(())
     }
     fn flush_fakeip(&self) -> Result<(), ControlError> {

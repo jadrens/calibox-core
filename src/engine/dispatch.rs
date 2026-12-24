@@ -577,21 +577,13 @@ impl Dispatcher {
         let is_direct_node = self.direct_nodes.contains(&decision.chains[0]);
         let user_name = decision.user_name.clone();
         let node = self.tcp_outbound(&decision);
-        let stream = if is_direct_node
-            && flow
-                .host
-                .eq_ignore_ascii_case(calibox_transport::icmp::TUNNEL_HOST)
-        {
-            self.spawn_icmp_tunnel_exit(flow.clone())
-        } else {
-            close
-                .run_until_cancelled(timeout(
-                    Duration::from_secs(15),
-                    node.connect(flow.clone()),
-                ))
-                .await
-                .context("TCP connection cancelled")???
-        };
+        let stream = close
+            .run_until_cancelled(timeout(
+                Duration::from_secs(15),
+                node.connect(flow.clone()),
+            ))
+            .await
+            .context("TCP connection cancelled")???;
         let (stream, unlimited_guard, can_direct_splice) = match account {
             Some(a) if a.is_unlimited() => {
                 let guard = a.enter_unlimited_opt();

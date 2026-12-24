@@ -162,8 +162,6 @@ The example mirrors `examples/linux.yaml`. It includes all 15 top-level blocks a
 #   dns-max-concurrent: profile                 # Max concurrent DNS queries (16..=65536)
 #   probe-concurrency: profile                  # Max concurrent outbound health/latency probes (1..=256)
 #   tun-icmp-concurrency: profile               # Max concurrent TUN ICMP echo tasks (4..=4096)
-#   icmp-mux-pool-size: profile                 # Warm ICMP mux tunnel cache cap per outbound (0..=128, 0 disables)
-#   icmp-mux-idle-secs: profile                 # Warm ICMP mux tunnel idle TTL (seconds, 5..=600)
 #   adtp-conn-window-kb: profile                # Default ADTP connection-level receive window (KiB, 64..=65536; overridable per node)
 #   adtp-stream-window-kb: profile              # Default ADTP per-stream receive window (KiB, 16..=65536, <= conn-window)
 #   adtp-fec-max-window: profile                # Default ADTP FEC data shard window cap (1..=64)
@@ -462,7 +460,7 @@ inbounds:                                       # Inbound listener list (at leas
   #   listen: '0.0.0.0:51820'                   # Listen address (UDP)
   #   private-key: '<server private key>'       # Server private key (wg genkey)
   #   mtu: 1420                                 # Tunnel MTU (1280..=9000, default 1420)
-  #   forward-icmp: blackhole                   # Ping handling: blackhole (default) | local | proxy | direct | <interface>
+  #   forward-icmp: blackhole                   # Ping handling: blackhole (default) | local | direct | <interface>
   #   enable-endpoint-independent-nat: false    # Whether to use Fullcone NAT (default false)
   #   peers:                                    # Clients (at least one)
   #     - public-key: '<client public key>'     # Client public key
@@ -1132,7 +1130,7 @@ route:                                          # Route rule list (first match f
   # - 'IP-VERSION,v6,default,no-resolve'        # [optional] Destination IP version match: v4 | v6
   # - 'IP-ASN,13335/15169,default,no-resolve'   # [optional] Autonomous system match (needs ASN.mmdb in data-dir)
   # - 'SRC-IP-ASN,13335,default'                # [optional] Autonomous system match of the client source IP (needs ASN.mmdb in data-dir)
-  # - 'UID,1000/2000-2005,default'              # [optional] Local socket owner UID match (single values, inclusive ranges and /-separated lists; UID cannot be looked up for raw TUN ICMP)
+  # - 'UID,1000/2000-2005,default'              # [optional] Local socket owner UID match (single values, inclusive ranges and /-separated lists)
   # - 'GID,1000/2000-2005,default'              # [optional] Group match of the local process [cross-UID under hidepid requires root]
   # - 'PROCESS-NAME,curl,default'               # [optional] Exact local process name match [cross-UID under hidepid requires root]
   # - 'PROCESS-PATH,/usr/bin/firefox,default'   # [optional] Local process executable absolute path match [cross-UID under hidepid requires root]
@@ -1146,7 +1144,7 @@ route:                                          # Route rule list (first match f
   # - 'PROTOCOL,ssh/stun,default'               # [optional] Sniffed protocol match: tls | http | quic | ssh | dns | stun | dtls | bittorrent | rdp | smb | mqtt | postgres | wireguard | ntp (needs sniffer.enable)
   # - 'IN-USER,alice/bob,default'               # [optional] Inbound authenticated username match (global users[].name or inline username)
   # - 'IN-USER-ID,7/beta,default'               # [optional] Inbound global user users[].id match
-  # - 'NETWORK,UDP,default'                     # [optional] Transport protocol match: TCP | UDP | ICMP (ICMP requires proxy.tun.forward-icmp: proxy)
+  # - 'NETWORK,UDP,default'                     # [optional] Transport protocol match: TCP | UDP
   # - 'SRC-PORT,50000-51000,default'            # [optional] Client source port match (single values, inclusive ranges and / lists)
   # - 'DST-PORT,80/443/8000-8100,default'       # [optional] Destination port match
   # - 'OR,((DOMAIN,one.test),(DOMAIN,two.test)),default' # [optional] Compound OR rule (matches if any sub-condition holds)
@@ -1166,7 +1164,7 @@ route:                                          # Route rule list (first match f
 #     stack: mixed                              # Protocol stack: smoltcp (default) | mixed (kernel TCP + userspace UDP) | system (full kernel TCP stack)
 #     mtu: 1420                                 # TUN interface MTU (default 1500; minimum 576 for IPv4 only, 1280 when IPv6 is included)
 #     addresses: [172.19.0.1/30, 'fdfe:dcba:9876::1/126'] # TUN interface CIDR address list (non-loopback addresses required for mixed/system or when enable-auto-route is on) [writing the device address without file-descriptor requires root / CAP_NET_ADMIN]
-#     forward-icmp: blackhole                   # Policy for TUN inbound ICMP Echo: blackhole (default, none is equivalent to drop) | local (reply directly in-stack) | proxy (proxied or direct per route rules) | direct (send from this host; needs root / CAP_NET_RAW when ping_group_range is not opened up and it falls back to SOCK_RAW) | <NIC name e.g. eth0> (send directly bound to that NIC) [specifying a <NIC name> requires root / CAP_NET_RAW]
+#     forward-icmp: blackhole                   # Policy for TUN inbound ICMP Echo: blackhole (default, none is equivalent to drop) | local (reply directly in-stack) | direct (send from this host; needs root / CAP_NET_RAW when ping_group_range is not opened up and it falls back to SOCK_RAW) | <NIC name e.g. eth0> (send directly bound to that NIC) [specifying a <NIC name> requires root / CAP_NET_RAW]
 #     max-tcp-sessions: 8192                    # Max concurrent TUN TCP sessions (default 8192, 0 = unlimited)
 #     max-udp-sessions: 2048                    # Max concurrent TUN UDP sessions (default 2048, 0 = unlimited)
 #     enable-endpoint-independent-nat: false    # Enable Fullcone endpoint-independent NAT for UDP sessions to direct-connect IP targets over TUN (default false)

@@ -1062,7 +1062,7 @@ pub(crate) fn apply_unprivileged_policy(
     // 6. ICMP forwarding (`forward-icmp`).
     if let Some(tun) = &mut cfg.proxy.tun {
         let missing: Option<(String, Vec<&'static str>)> = match &tun.options.forward_icmp {
-            ForwardIcmp::Direct | ForwardIcmp::Proxy if !caps.can_icmp_direct() => {
+            ForwardIcmp::Direct if !caps.can_icmp_direct() => {
                 Some((tun.options.forward_icmp.as_str().to_owned(), vec!["CAP_NET_RAW"]))
             }
             ForwardIcmp::Device(_) if !caps.net_raw => {

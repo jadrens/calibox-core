@@ -197,10 +197,6 @@ pub async fn connect(stack: &Arc<Stack>, targets: Vec<Target>) -> Result<Stream>
 #[async_trait::async_trait]
 impl Handler for Outbound {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
-        ensure!(
-            flow.host != calibox_transport::icmp::TUNNEL_HOST,
-            "WireGuard outbounds do not forward ping"
-        );
         let open = self.tunnel().await?;
         let targets = self.targets(&open, &flow).await?;
         connect(&open.tunnel.stack, targets).await

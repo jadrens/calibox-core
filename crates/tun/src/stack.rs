@@ -12,7 +12,7 @@ use crate::{Config, ForwardIcmp, Stack};
 use anyhow::{Context, Result, bail, ensure};
 use calibox_transport::{
     Flow, Handler,
-    icmp::{IcmpEchoRequest, IcmpTargetMode},
+    icmp::IcmpEchoRequest,
 };
 use etherparse::{IpNumber, IpSlice, PacketBuilder, TcpSlice, UdpSlice};
 use futures_util::{Sink, StreamExt};
@@ -91,7 +91,7 @@ pub(super) enum Incoming<'a> {
         id: u16,
         seq: u16,
         data: &'a [u8],
-        mode: IcmpTargetMode,
+        interface: Option<String>,
     },
 }
 
@@ -176,17 +176,6 @@ fn parse<'a>(
                 let reply = icmp::echo_reply(source, target, payload.payload)?;
                 Some(Incoming::IcmpLocal { reply })
             }
-            ForwardIcmp::Proxy => {
-                let (id, seq, data) = icmp::parse_echo_request(source.is_ipv4(), payload.payload)?;
-                Some(Incoming::IcmpForward {
-                    source,
-                    target,
-                    id,
-                    seq,
-                    data,
-                    mode: IcmpTargetMode::Proxy,
-                })
-            }
             ForwardIcmp::Direct => {
                 let (id, seq, data) = icmp::parse_echo_request(source.is_ipv4(), payload.payload)?;
                 Some(Incoming::IcmpForward {
@@ -195,7 +184,7 @@ fn parse<'a>(
                     id,
                     seq,
                     data,
-                    mode: IcmpTargetMode::Direct { interface: None },
+                    interface: None,
                 })
             }
             ForwardIcmp::Device(iface) => {
@@ -206,9 +195,7 @@ fn parse<'a>(
                     id,
                     seq,
                     data,
-                    mode: IcmpTargetMode::Direct {
-                        interface: Some(iface.clone()),
-                    },
+                    interface: Some(iface.clone()),
                 })
             }
         },
@@ -383,7 +370,7 @@ impl Dispatcher {
         id: u16,
         seq: u16,
         payload: Vec<u8>,
-        mode: IcmpTargetMode,
+        interface: Option<String>,
     ) {
         let Ok(permit) = self.icmp_slots.clone().try_acquire_owned() else {
             debug!("dropping inbound TUN ICMP echo: inflight queue full");
@@ -401,7 +388,7 @@ impl Dispatcher {
                 id,
                 seq,
                 payload,
-                mode,
+                interface,
             };
             match handler.ping_icmp(req).await {
                 Ok(rep) => {
@@ -671,7 +658,7 @@ async fn run_with_mode(
                             id,
                             seq,
                             data,
-                            mode,
+                            interface,
                         }) => {
                             dispatcher.icmp_forward(
                                 &icmp_tx,
@@ -680,7 +667,7 @@ async fn run_with_mode(
                                 id,
                                 seq,
                                 data.to_vec(),
-                                mode,
+                                interface,
                             );
                         }
                         _ => {}

@@ -40,7 +40,7 @@ proxy:
 - `exclude-interface`（仅 Linux，需配合 `enable-auto-route` 或 `enable-auto-redirect`）：为热点/下游接口添加 `iif`/`oif <iface> lookup main` 策略规则并在 `enable-auto-redirect` 中跳过。
 - `exclude-uid` 与 `exclude-uid-range`（仅 Linux，需配合 `enable-auto-route` 或 `enable-auto-redirect`，范围格式 `start:end` 或 `start-end`）：安装 `uidrange <start>-<end> lookup main` 规则并在 `enable-auto-redirect` 的 `output` 链按 `skuid` / `--uid-owner` 跳过。
 - `enable-endpoint-independent-nat` 默认关闭。三栈均支持 TUN DIRECT 数字目标共享外部端口。保留每个目标的路由与计量，按实际来源构造 UDP 回包。
-- `forward-icmp`（默认 `blackhole`，别名 `none` 同样表示静默丢弃）：控制 TUN 入向 IPv4/IPv6 ICMP Echo Request 处理策略。可选 `blackhole`/`none`（丢弃）、`local`（栈内直接合成 `ttl=64` 回包）、`proxy`（还原 Fake-IP 后按路由规则走远端 `calibox-core` ICMP 隧道或本地 `DIRECT`）、`direct`（还原 Fake-IP 后本机带 `routing-mark` 直发）、或填具体网卡名如 `wlan0`（本机绑定指定设备直发）。
+- `forward-icmp`（默认 `blackhole`，别名 `none` 同样表示静默丢弃）：控制 TUN 入向 IPv4/IPv6 ICMP Echo Request 处理策略。可选 `blackhole`/`none`（丢弃）、`local`（栈内直接合成 `ttl=64` 回包）、`direct`（还原 Fake-IP 后本机带 `routing-mark` 直发）、或填具体网卡名如 `wlan0`（本机绑定指定设备直发）。
 - `max-tcp-sessions`（默认 `8192`）与 `max-udp-sessions`（默认 `2048`）：分别控制 TCP 与 UDP 并发会话上限，设为 `0` 表示不设硬上限。
 
 ```rust
