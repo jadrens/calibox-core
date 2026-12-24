@@ -229,6 +229,8 @@ pub struct AckOutcome {
     pub fec_recovered_packets: u64,
     /// Packets newly declared lost (for ARQ retransmission & CC / optimizer loss signal).
     pub lost_packets: Vec<SentPacket>,
+    /// Stripes of the coded symbols in newly acknowledged packets, one entry per symbol.
+    pub acked_stripes: Vec<u64>,
     /// Packets previously declared lost or FEC-recovered that subsequently arrived physically
     /// (confirmed reordering / spurious loss, NOT physical drop).
     pub spurious_losses: u64,
@@ -444,6 +446,11 @@ impl ArqSender {
                 if let Some(entry) = self.in_flight.remove(&pn) {
                     newly_acked = true;
                     let pkt = entry.pkt;
+                    for f in &pkt.frames {
+                        if let Frame::Coded { stripe, .. } | Frame::CodedRepair { stripe, .. } = f {
+                            outcome.acked_stripes.push(*stripe);
+                        }
+                    }
                     if !pkt.is_pmtud_probe {
                         self.bytes_in_flight = self.bytes_in_flight.saturating_sub(pkt.bytes as u64);
                         outcome.physical_acked_wire_bytes += pkt.bytes as u64;

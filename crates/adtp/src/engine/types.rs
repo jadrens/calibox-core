@@ -3,11 +3,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 
-use crate::config::{AdtpMode, CcAlgo, CipherSuite, ClientConfig, FecCodec, FecPolicy, ServerConfig};
+use crate::config::{
+    AdtpMode, CcAlgo, CipherSuite, ClientConfig, FecCodec, FecPolicy, ServerConfig, StreamRecovery,
+};
 use crate::crypto::ADTP_VERSION_1;
 use crate::error::Result;
 use crate::mux::AdtpStream;
-use crate::wire::{Capabilities, Frame};
+use crate::wire::{Capabilities, FEATURE_CODED_STREAMS, Frame};
 
 pub(super) fn now_ms() -> u64 {
     SystemTime::now()
@@ -45,6 +47,9 @@ pub struct ConnectionStats {
     pub fec_recovered_peer: u64,
     pub retransmissions: u64,
     pub fec_frames_rejected: u64,
+    /// Both ends agreed on `stream-recovery: coded`.
+    pub coded_streams: bool,
+    pub coded_repairs_sent: u64,
     pub zero_rtt_accepted: bool,
     pub path_cache_hit: bool,
     /// Measured peak or reverse estimate before scaling, in bytes/sec (0 if absent).
@@ -85,6 +90,8 @@ impl Default for ConnectionStats {
             fec_recovered_peer: 0,
             retransmissions: 0,
             fec_frames_rejected: 0,
+            coded_streams: false,
+            coded_repairs_sent: 0,
             zero_rtt_accepted: false,
             path_cache_hit: false,
             warm_start_peak_bps: 0,
@@ -199,6 +206,13 @@ pub(super) enum ConnCommand {
     },
 }
 
+fn features(streams: StreamRecovery) -> u8 {
+    match streams {
+        StreamRecovery::Arq => 0,
+        StreamRecovery::Coded => FEATURE_CODED_STREAMS,
+    }
+}
+
 pub(super) fn client_capabilities(cfg: &ClientConfig) -> Capabilities {
     Capabilities {
         fec_codecs: if cfg.mode.is_retransmit() {
@@ -227,6 +241,7 @@ pub(super) fn client_capabilities(cfg: &ClientConfig) -> Capabilities {
         cipher_suites: cfg.cipher.preferred_list(),
         mode: cfg.mode,
         dial: cfg.dial,
+        features: features(cfg.stream_recovery),
     }
 }
 
@@ -258,6 +273,7 @@ pub(super) fn server_capabilities(cfg: &ServerConfig, mode: AdtpMode, dial: i8) 
         cipher_suites: cfg.cipher.preferred_list(),
         mode,
         dial,
+        features: features(cfg.stream_recovery),
     }
 }
 

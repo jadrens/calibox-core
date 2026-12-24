@@ -484,6 +484,7 @@ impl AdtpClientPool {
                             tx_keys,
                             rx_keys,
                             fec_cfg: self.config.fec,
+                            stream_recovery: self.config.stream_recovery,
                             startup: self.config.startup,
                             startup_overrides: self.config.startup_overrides,
                             cc_cfg: self.config.congestion,

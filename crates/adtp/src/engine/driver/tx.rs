@@ -267,6 +267,10 @@ impl ConnDriver {
             && let Some(ack) = self.build_ack_frame(now)
         {
             self.ctrl_queue.push_front(ack);
+            // In front of the ACK, so the sender counts stripes with both.
+            if let Some(report) = self.coded.as_mut().and_then(|c| c.rx.take_report()) {
+                self.ctrl_queue.push_front(report);
+            }
         }
 
         let mut repair_pacer_deadline = None;
@@ -361,8 +365,21 @@ impl ConnDriver {
                     }
                 }
 
+                // Repair symbols fill a packet of their own, before any new data.
+                let repair_due = self.coded_repair_due();
+                if repair_due
+                    && allow_retx
+                    && frames.is_empty()
+                    && let Some(f) = self.coded.as_mut().and_then(|c| c.tx.next_repair())
+                {
+                    ack_eliciting = true;
+                    has_data_frame = true;
+                    f.encode(&mut self.tx_plain_buf);
+                    frames.push(f.without_payload());
+                }
+
                 // 3) New Stream / Datagram frames strictly subject to cwnd
-                if can_send_data {
+                if can_send_data && !repair_due {
                     while let Some(dg) = self.datagram_queue.front() {
                         let need = 1 + 4 + dg.len();
                         if self.tx_plain_buf.len() + need > budget && !frames.is_empty() {
@@ -377,7 +394,24 @@ impl ConnDriver {
                         frames.push(df);
                     }
 
-                    if self.tx_plain_buf.len() + 24 < budget
+                    let coded_budget = self.coded_frame_budget();
+                    if let Some(c) = &mut self.coded {
+                        if self.tx_plain_buf.len() + 128 < coded_budget
+                            && c.tx.has_room()
+                            && let Some(sf) = self
+                                .mux
+                                .pop_next_stream_frame(coded_budget - self.tx_plain_buf.len() - 24)
+                        {
+                            ack_eliciting = true;
+                            has_data_frame = true;
+                            has_new_data = true;
+                            self.tx_tmp_buf.clear();
+                            sf.encode(&mut self.tx_tmp_buf);
+                            let f = c.tx.push_source(&self.tx_tmp_buf, c.loss.rate());
+                            f.encode(&mut self.tx_plain_buf);
+                            frames.push(f.without_payload());
+                        }
+                    } else if self.tx_plain_buf.len() + 24 < budget
                         && let Some(sf) = self
                             .mux
                             .pop_next_stream_frame(budget - self.tx_plain_buf.len() - 16)
@@ -394,7 +428,8 @@ impl ConnDriver {
                         }
                     }
                 }
-            } else if (allow_retx && !self.retransmit_queue.is_empty())
+            } else if (allow_retx
+                && (!self.retransmit_queue.is_empty() || self.coded_repair_due()))
                 || (can_send_data
                     && (!self.datagram_queue.is_empty() || self.mux.has_sendable_data()))
             {
@@ -461,6 +496,14 @@ impl ConnDriver {
                 self.requeue_unsent(packet.frames);
                 break;
             }
+            if let Some(c) = &mut self.coded {
+                c.spare.on_sent(packet.bytes, pacing_bps, pacer_now);
+                for f in &packet.frames {
+                    if let Frame::Coded { stripe, .. } | Frame::CodedRepair { stripe, .. } = f {
+                        c.tx.on_sent(*stripe);
+                    }
+                }
+            }
             self.record_sent(packet, has_data_frame, has_new_data, pacing_bps);
 
             let mut repairs = if let ModeController::Fec { fec_enc, .. } = &mut self.ctrl
@@ -526,7 +569,16 @@ impl ConnDriver {
                 && self.pending_repairs.is_empty()
                 && self.retransmit_queue.is_empty()
                 && self.datagram_queue.is_empty()
-                && !self.mux.has_sendable_data();
+                && !self.mux.has_sendable_data()
+                && !self.coded_repair_due();
+            if truly_draining && let Some(c) = &mut self.coded {
+                let size = usize::from(self.initial_mtu);
+                let ahead = c.tx.on_idle(c.loss.rate(), c.spare.packets(size));
+                c.spare.spend(ahead * size);
+                if c.tx.has_repair_due() {
+                    self.tx_notify.notify_one();
+                }
+            }
             let tail_repairs = if truly_draining
                 && let ModeController::Fec { fec_enc, .. } = &mut self.ctrl
             {
@@ -557,6 +609,7 @@ impl ConnDriver {
                 || !self.retransmit_queue.is_empty()
                 || !self.datagram_queue.is_empty()
                 || !self.pending_repairs.is_empty()
+                || self.coded_repair_due()
                 || self.mux.has_sendable_data();
             if burst_sent >= 64 && self.arq.bytes_in_flight < cwnd && has_more_tx {
                 self.tx_notify.notify_one();
@@ -570,6 +623,7 @@ impl ConnDriver {
             && self.retransmit_queue.is_empty()
             && self.datagram_queue.is_empty()
             && !self.mux.has_sendable_data()
+            && !self.coded_repair_due()
             && self.pacer_deadline.is_none()
             && now.saturating_duration_since(self.last_send) >= Duration::from_millis(2)
         {

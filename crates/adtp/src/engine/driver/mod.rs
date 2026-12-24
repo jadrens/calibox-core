@@ -15,13 +15,14 @@ use tokio::sync::{Notify, mpsc};
 use crate::arq::{AckReceiver, ArqSender, SentPacket};
 use crate::carrier::PacketCarrier;
 use crate::cc::{CappedPacer, RateCap};
-use crate::config::{AdtpMode, CcAlgo, FecCodec, FecPolicy};
+use crate::coded::CodedStreams;
+use crate::config::{AdtpMode, CcAlgo, FecCodec, FecPolicy, StreamRecovery};
 use crate::crypto::{BASE_HDR_LEN, DirectionKeys, PacketReplayWindow};
 use crate::error::AdtpError;
 use crate::mux::{AdtpStream, StreamMuxer};
 use crate::optimizer::PathProfileCache;
 use crate::wire::{
-    Capabilities, FLAG_ACK_ELICITING, FLAG_SPIN, Frame, encode_pmtud_ping_padding,
+    Capabilities, FEATURE_CODED_STREAMS, FLAG_ACK_ELICITING, FLAG_SPIN, Frame, encode_pmtud_ping_padding,
     seal_short_packet_into,
 };
 
@@ -37,6 +38,7 @@ pub(super) struct ConnInitParams {
     pub(super) carrier: Arc<dyn PacketCarrier>,
     pub(super) tx_keys: DirectionKeys,
     pub(super) rx_keys: DirectionKeys,
+    pub(super) stream_recovery: StreamRecovery,
     pub(super) fec_cfg: crate::config::FecConfig,
     pub(super) startup: crate::config::Startup,
     pub(super) startup_overrides: crate::config::StartupOverrides,
@@ -72,6 +74,8 @@ pub(super) struct ConnDriver {
     pub(super) pacer: CappedPacer,
     pub(super) pacer_deadline: Option<Instant>,
     pub(super) ctrl: ModeController,
+    /// Present when both ends agreed on coded streams.
+    pub(super) coded: Option<Box<CodedStreams>>,
     pub(super) ctrl_queue: VecDeque<Frame>,
     pub(super) retransmit_queue: VecDeque<Frame>,
     pub(super) pending_repairs: VecDeque<crate::fec::FecRepairOutput>,
@@ -147,12 +151,23 @@ impl ConnDriver {
         let effective_initial_mtu = p.mtu_cfg.initial.min(effective_max_mtu);
         let max_payload = usize::from(effective_initial_mtu)
             .saturating_sub(BASE_HDR_LEN + p.tx_keys.suite.tag_len());
+        let coded = (p.stream_recovery == StreamRecovery::Coded
+            && p.peer_caps.features & FEATURE_CODED_STREAMS != 0)
+            .then(|| {
+                Box::new(CodedStreams::new(
+                    usize::from(p.fec_cfg.max_window.min(p.perf.fec_max_window)),
+                    p.peer_caps.max_data,
+                    p.perf.conn_window as u64,
+                    p.perf.gf256_fec,
+                ))
+            });
         let mut ctrl = match p.mode {
             AdtpMode::Fec => ModeController::new_fec(
                 p.dial,
                 max_payload,
                 p.fec_cfg.codec,
-                p.fec_cfg.policy,
+                // The stripes carry the redundancy.
+                if coded.is_some() { FecPolicy::Off } else { p.fec_cfg.policy },
                 p.fec_cfg.max_window.min(p.perf.fec_max_window),
                 p.fec_cfg.fixed_redundancy_bps,
                 p.fec_cfg.fixed_k,
@@ -264,6 +279,7 @@ impl ConnDriver {
             pacer: CappedPacer::new(24 * 1024, p.rate_cap),
             pacer_deadline: None,
             ctrl,
+            coded,
             ctrl_queue: VecDeque::new(),
             retransmit_queue: VecDeque::new(),
             pending_repairs: VecDeque::new(),
@@ -324,6 +340,40 @@ impl ConnDriver {
         usize::from(self.current_mtu)
             .saturating_sub(BASE_HDR_LEN + self.tx_keys.suite.tag_len())
             .max(256)
+    }
+
+    /// Largest encoded `STREAM` frame that still fits a packet as a source and as a repair
+    /// symbol. Symbols keep their size for good, so they must also fit the base MTU, to
+    /// which the connection may have to fall back.
+    pub(super) fn coded_frame_budget(&self) -> usize {
+        const REPAIR_OVERHEAD: usize = 1 + 8 + 1 + 2 + 4 + 2;
+        (usize::from(self.current_mtu.min(self.initial_mtu)))
+            .saturating_sub(BASE_HDR_LEN + self.tx_keys.suite.tag_len() + REPAIR_OVERHEAD)
+            .max(256)
+    }
+
+    /// Queue what must be sent again from a lost packet.
+    pub(super) fn recover_lost(&mut self, frames: Vec<Frame>) {
+        for f in frames {
+            match f {
+                Frame::Datagram { .. }
+                | Frame::Padding
+                | Frame::Ping
+                | Frame::RetxAck { .. }
+                | Frame::FecAck { .. }
+                | Frame::FecRepair { .. }
+                | Frame::StripeReport { .. } => {}
+                Frame::Coded { stripe, .. } | Frame::CodedRepair { stripe, .. } => {
+                    if let Some(c) = &mut self.coded {
+                        c.tx.on_lost(stripe);
+                    }
+                }
+                f => {
+                    self.retransmit_queue.push_back(f);
+                    self.retransmissions += 1;
+                }
+            }
+        }
     }
 
     /// Persist the current learned path profile to `path_cache` for `ip` if valid.
@@ -420,7 +470,13 @@ impl ConnDriver {
                 | Frame::Ping
                 | Frame::RetxAck { .. }
                 | Frame::FecAck { .. }
-                | Frame::FecRepair { .. } => {}
+                | Frame::FecRepair { .. }
+                | Frame::StripeReport { .. } => {}
+                Frame::Coded { stripe, .. } | Frame::CodedRepair { stripe, .. } => {
+                    if let Some(c) = &mut self.coded {
+                        c.tx.on_unsent(stripe);
+                    }
+                }
                 other => self.retransmit_queue.push_front(other),
             }
         }
@@ -554,26 +610,16 @@ impl ConnDriver {
                 if !pkt.is_pmtud_probe {
                     self.note_large_packet_loss(pkt.bytes, now);
                 }
-                for f in pkt.frames {
-                    if !matches!(
-                        f,
-                        Frame::Datagram { .. }
-                            | Frame::Padding
-                            | Frame::Ping
-                            | Frame::RetxAck { .. }
-                            | Frame::FecAck { .. }
-                            | Frame::FecRepair { .. }
-                    ) {
-                        self.retransmit_queue.push_back(f);
-                        self.retransmissions += 1;
-                    }
-                }
+                self.recover_lost(pkt.frames);
             }
         }
         // Delayed ACK flush
         if self.ack_rx.has_pending_ack()
             && let Some(ack) = self.build_ack_frame(now)
         {
+            if let Some(report) = self.coded.as_mut().and_then(|c| c.rx.take_report()) {
+                self.ctrl_queue.push_back(report);
+            }
             self.ctrl_queue.push_back(ack);
         }
         // Keepalive PING
@@ -645,12 +691,17 @@ impl ConnDriver {
             && self.retransmit_queue.is_empty()
             && self.datagram_queue.is_empty()
             && !self.mux.has_sendable_data()
+            && !self.coded_repair_due()
             && self.pacer_deadline.is_none()
             && now.saturating_duration_since(self.last_send) >= Duration::from_millis(2)
         {
             self.arq.mark_app_limited();
         }
         self.sync_stats();
+    }
+
+    pub(super) fn coded_repair_due(&mut self) -> bool {
+        self.coded.as_mut().is_some_and(|c| c.tx.has_repair_due())
     }
 
     pub(super) fn build_ack_frame(&mut self, now: Instant) -> Option<Frame> {
@@ -694,6 +745,11 @@ impl ConnDriver {
         st.packets_sent = self.packets_sent;
         st.packets_recv = self.packets_recv;
         st.fec_recovered = self.fec_recovered;
+        if let Some(c) = &self.coded {
+            st.fec_recovered += c.rx.recovered;
+            st.coded_streams = true;
+            st.coded_repairs_sent = c.tx.repairs_sent;
+        }
         st.fec_recovered_peer = self.arq.total_fec_recovered;
         st.retransmissions = self.retransmissions;
         st.fec_frames_rejected = self.fec_frames_rejected;
@@ -807,6 +863,7 @@ mod tests {
             on_close: None,
             path_cache: Some(cache),
             rate_cap: None,
+            stream_recovery: StreamRecovery::Arq,
         });
         (drv, accept_stream_rx, datagram_rx)
     }

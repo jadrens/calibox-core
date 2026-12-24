@@ -43,6 +43,7 @@ fec:                                  # Only with mode: fec
 #   down-bps: 26214400                # Bytes per second, for brutal*. Default: 26214400
 #   guard-delay-ms: 45                # For brutal-guarded, 1-5000. Default: 45
 max-rate-bps: 0                       # Ceiling of the sending rate in bytes per second, 0 is none. Default: 0
+stream-recovery: arq                  # arq, or coded (experimental, needs both ends). Default: arq
 mtu:                                  # Packet size of ADTP
   initial: 1380                       # At least 1200. Default: 1380
   max: 1460                           # Up to 9000. Default: 1460

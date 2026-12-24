@@ -2,6 +2,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{AdtpError, Result};
 
+/// How lost stream data is recovered. Used only when both ends ask for `coded`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StreamRecovery {
+    /// Send the lost frames again.
+    #[default]
+    Arq,
+    /// Code stream data in stripes and replace any lost packet by any fresh repair symbol.
+    Coded,
+}
+
 /// ADTP transport mode selected by `cid & 1` and handshake extension.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

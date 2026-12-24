@@ -17,7 +17,7 @@ pub use carrier::{CarrierKind, CarrierOptions, EbpfObject, TunIpCidr};
 pub use perf::{AdtpPerf, PerfProfile, SimdMode};
 pub use protocol::{
     AdtpMode, CcAlgo, CipherSuite, CongestionConfig, FecCodec, FecConfig, FecPolicy, MtuConfig,
-    RecoveryPolicy,
+    RecoveryPolicy, StreamRecovery,
 };
 pub use startup::{Startup, StartupOverrides};
 
@@ -52,6 +52,8 @@ pub struct ClientConfig {
     pub startup: Startup,
     #[serde(skip_serializing_if = "StartupOverrides::is_empty")]
     pub startup_overrides: StartupOverrides,
+    /// Recovery of stream data; `coded` needs both ends.
+    pub stream_recovery: StreamRecovery,
     pub fec: FecConfig,
     pub congestion: CongestionConfig,
     /// Sending ceiling in wire bytes/sec, shared by every connection (`0`: none).
@@ -93,6 +95,7 @@ impl Default for ClientConfig {
             dial: 0,
             startup: Startup::Normal,
             startup_overrides: StartupOverrides::default(),
+            stream_recovery: StreamRecovery::Arq,
             fec: FecConfig::default(),
             congestion: CongestionConfig::default(),
             max_rate_bps: 0,
@@ -245,6 +248,8 @@ pub struct ServerConfig {
     pub startup: Startup,
     #[serde(skip_serializing_if = "StartupOverrides::is_empty")]
     pub startup_overrides: StartupOverrides,
+    /// Recovery of stream data; `coded` needs both ends.
+    pub stream_recovery: StreamRecovery,
     pub fec: FecConfig,
     pub congestion: CongestionConfig,
     /// Sending ceiling in wire bytes/sec, shared by every connection (`0`: none).
@@ -283,6 +288,7 @@ impl Default for ServerConfig {
             dial: 0,
             startup: Startup::Normal,
             startup_overrides: StartupOverrides::default(),
+            stream_recovery: StreamRecovery::Arq,
             fec: FecConfig::default(),
             congestion: CongestionConfig::default(),
             max_rate_bps: 0,

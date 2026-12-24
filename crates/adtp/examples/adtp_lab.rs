@@ -31,7 +31,7 @@ use anyhow::Result;
 use calibox_adtp::carrier::{CarrierFuture, PacketCarrier};
 use calibox_adtp::{
     AdtpClientPool, AdtpListener, AdtpMode, AdtpStream, CarrierKind, CcAlgo, CipherSuite,
-    ClientConfig, FecPolicy, ServerConfig,
+    ClientConfig, FecPolicy, ServerConfig, StreamRecovery,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc};
@@ -930,12 +930,19 @@ fn apply_variant(name: &str, c: &mut ClientConfig, s: &mut ServerConfig) -> Resu
             s.congestion.algo = CcAlgo::Bbr3;
         }
         "retx-auto" => set(AdtpMode::Retransmit, 0),
+        "coded" | "coded-retx" => {
+            if name == "coded-retx" {
+                set(AdtpMode::Retransmit, 0);
+            }
+            c.stream_recovery = StreamRecovery::Coded;
+            s.stream_recovery = StreamRecovery::Coded;
+        }
         other => anyhow::bail!("unknown variant '{other}'"),
     }
     Ok(())
 }
 
-const VARIANTS: &[&str] = &["default", "fec-dial-50", "fec-dial+50", "fec-fixed20", "fec-off", "legacy", "legacy+exo", "analytic", "analytic-noexo", "delay-model", "online", "neural", "retx-bbr3", "retx-auto"];
+const VARIANTS: &[&str] = &["default", "fec-dial-50", "fec-dial+50", "fec-fixed20", "fec-off", "legacy", "legacy+exo", "analytic", "analytic-noexo", "delay-model", "online", "neural", "retx-bbr3", "retx-auto", "coded", "coded-retx"];
 
 // ------------------------------------------------------------------------------------------
 // Theoretical bounds (fluid erasure channel)
