@@ -1464,6 +1464,9 @@ async fn e2e_retransmit_rx_hint_on_reply_and_reconnect() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let mut server = base_server_config("127.0.0.1:0".parse().unwrap());
         server.mode = AdtpMode::Retransmit;
+        // The hint is used only if it beats the start window. With the default 24 KiB that
+        // takes 2.2 MB/s at this delay, about the speed of the request below.
+        server.startup_overrides.initial_cwnd_kib = Some(6);
         let listener = AdtpListener::bind(server).await.unwrap();
         let addr = listener.local_addr();
         let relay = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
