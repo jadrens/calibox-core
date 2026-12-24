@@ -65,7 +65,6 @@ pub enum TcpPreStage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 pub enum TcpInterceptStage {
-    IcmpTunnel,
     MitmCapture,
 }
 
@@ -125,9 +124,9 @@ impl DatapathPipeline {
             &[]
         };
         let tcp_intercept: &'static [&'static str] = if self.flags.mitm_active {
-            &["icmp_tunnel", "mitm_capture"]
+            &["mitm_capture"]
         } else {
-            &["icmp_tunnel"]
+            &[]
         };
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let tcp_transport: &'static [&'static str] = if self.flags.tcp_splice {
@@ -164,12 +163,9 @@ const fn build_pipeline(index: u8) -> DatapathPipeline {
         &[]
     };
     let tcp_intercept: &'static [TcpInterceptStage] = if flags.mitm_active {
-        &[
-            TcpInterceptStage::IcmpTunnel,
-            TcpInterceptStage::MitmCapture,
-        ]
+        &[TcpInterceptStage::MitmCapture]
     } else {
-        &[TcpInterceptStage::IcmpTunnel]
+        &[]
     };
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let tcp_transport: &'static [TcpTransportStage] = if flags.tcp_splice {
@@ -324,26 +320,12 @@ mod tests {
             }
 
             // MitmCapture omitted completely when disabled.
-            assert!(pipe.tcp_intercept.contains(&TcpInterceptStage::IcmpTunnel));
-            assert_eq!(
-                pipe.tcp_intercept.contains(&TcpInterceptStage::MitmCapture),
-                flags.mitm_active
-            );
             if flags.mitm_active {
-                assert_eq!(
-                    pipe.tcp_intercept,
-                    &[
-                        TcpInterceptStage::IcmpTunnel,
-                        TcpInterceptStage::MitmCapture,
-                    ]
-                );
-                assert_eq!(
-                    pipe.stage_names().tcp_intercept,
-                    &["icmp_tunnel", "mitm_capture"]
-                );
+                assert_eq!(pipe.tcp_intercept, &[TcpInterceptStage::MitmCapture]);
+                assert_eq!(pipe.stage_names().tcp_intercept, &["mitm_capture"]);
             } else {
-                assert_eq!(pipe.tcp_intercept, &[TcpInterceptStage::IcmpTunnel]);
-                assert_eq!(pipe.stage_names().tcp_intercept, &["icmp_tunnel"]);
+                assert!(pipe.tcp_intercept.is_empty());
+                assert!(pipe.stage_names().tcp_intercept.is_empty());
             }
 
             // Transport list respects tcp_splice flag.

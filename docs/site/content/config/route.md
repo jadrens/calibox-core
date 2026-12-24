@@ -8,7 +8,7 @@ sidebar_position: 9
 ```yaml
 route:
   - 'SLOT,default'                                           # 运行时添加的规则插入此处
-  - 'NETWORK,ICMP,DIRECT'                                    # TCP | UDP | ICMP
+  - 'NETWORK,UDP,default'                                    # TCP | UDP
   - 'DST-PORT,80/443/8000-8100,default'                      # 端口与端口段，用 / 分隔
   - 'SRC-PORT,50000-51000,default'                           # 客户端端口．使用后不再缓存路由结果
   - 'IN-PORT,1080/2000-2010,default'                         # 入站端口
@@ -80,10 +80,10 @@ route:
 | `DSCP` | `DSCP,46/8-10,proxy` | 首个数据包的 DSCP，`0–63` |
 | `FWMARK` | `FWMARK,0x10/100-110,proxy` | 防火墙标记，十进制或 `0x` 十六进制 |
 | `PROTOCOL` | `PROTOCOL,ssh/stun,DIRECT` | [14 种名称](#xie-yi-shi-bie)中的一个或多个，例如 `tls`、`quic`、`bittorrent` |
-| `NETWORK` | `NETWORK,UDP,proxy` | `TCP` / `UDP` / `ICMP` |
+| `NETWORK` | `NETWORK,UDP,proxy` | `TCP` / `UDP` |
 | `IN-NAME` | `IN-NAME,local-http/local-socks,proxy` | 入站名，`/` 分隔 |
 | `IN-USER` / `IN-USER-ID` | `IN-USER,alice/bob,vip` | 认证用户名 / 全局 `users[].id` |
-| `UID` | `UID,1000/2000-2005,proxy` | 套接字 UID（TUN 原始 ICMP 没有 UID） |
+| `UID` | `UID,1000/2000-2005,proxy` | 套接字 UID |
 | `GID` | `GID,1000/2000-2005,proxy` | 本机进程的用户组 |
 | `PROCESS-NAME` / `PROCESS-PATH` | `PROCESS-NAME,curl,proxy` | 进程名（Android 为包名）/ 绝对路径 |
 | `PROCESS-NAME-REGEX` / `PROCESS-PATH-REGEX` | `PROCESS-NAME-REGEX,^(curl\|wget)$,proxy` | 正则匹配，忽略大小写 |
@@ -117,7 +117,7 @@ route:
 
 应用从同一端口向三台服务器发送 UDP 时，会有三个会话．每个会话单独检查规则，可以使用不同的出站．使用 `DIRECT` 时，它们通常仍共用一个对外端口（FullCone NAT）．
 
-[`forward-icmp`](/docs/config/tun/#forward-icmp) 为 `proxy` 时，经过 TUN 的每个 ping 都会检查规则．
+ping 不检查规则，由 [`forward-icmp`](/docs/config/tun/#forward-icmp) 决定如何处理．
 
 ### UDP 端口复用
 

@@ -499,22 +499,10 @@ impl Handler for MockIcmpForwarder {
 }
 
 #[tokio::test]
-async fn forward_icmp_proxy_direct_and_device_delegate_with_ttl() {
-    for (mode, expected_target_mode) in [
-        (
-            crate::ForwardIcmp::Proxy,
-            calibox_transport::icmp::IcmpTargetMode::Proxy,
-        ),
-        (
-            crate::ForwardIcmp::Direct,
-            calibox_transport::icmp::IcmpTargetMode::Direct { interface: None },
-        ),
-        (
-            crate::ForwardIcmp::Device("wlan0".into()),
-            calibox_transport::icmp::IcmpTargetMode::Direct {
-                interface: Some("wlan0".into()),
-            },
-        ),
+async fn forward_icmp_direct_and_device_delegate_with_ttl() {
+    for (mode, interface) in [
+        (crate::ForwardIcmp::Direct, None),
+        (crate::ForwardIcmp::Device("wlan0".into()), Some("wlan0")),
     ] {
         let (host, device) = UnixDatagram::pair().unwrap();
         let mock = Arc::new(MockIcmpForwarder {
@@ -549,7 +537,7 @@ async fn forward_icmp_proxy_direct_and_device_delegate_with_ttl() {
         }
         let seen = mock.seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0].mode, expected_target_mode);
+        assert_eq!(seen[0].interface.as_deref(), interface);
         assert_eq!(seen[0].target.to_string(), "8.210.189.160");
     }
 }

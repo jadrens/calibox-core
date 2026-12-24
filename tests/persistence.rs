@@ -387,7 +387,7 @@ async fn opt_in_config_db_and_history_db_persist_across_restart() -> Result<()> 
                 "tun": {
                     "stack": "smoltcp",
                     "mtu": 1400,
-                    "forward-icmp": "proxy"
+                    "forward-icmp": "local"
                 }
             })),
             204,
@@ -401,7 +401,7 @@ async fn opt_in_config_db_and_history_db_persist_across_restart() -> Result<()> 
         assert_eq!(live_configs["dns"]["fake-ip"]["mode"], "sequential");
         assert_eq!(live_configs["tun"]["stack"], "smoltcp");
         assert_eq!(live_configs["tun"]["mtu"], 1400);
-        assert_eq!(live_configs["tun"]["forward-icmp"], "proxy");
+        assert_eq!(live_configs["tun"]["forward-icmp"], "local");
         let probe_url = format!(
             "/proxies/a/delay?url=http://{probe_origin}/generate_204&timeout=2000&expected=204"
         );
@@ -424,7 +424,7 @@ async fn opt_in_config_db_and_history_db_persist_across_restart() -> Result<()> 
         assert_eq!(configs["dns"]["fake-ip"]["mode"], "sequential");
         assert_eq!(configs["tun"]["stack"], "smoltcp");
         assert_eq!(configs["tun"]["mtu"], 1400);
-        assert_eq!(configs["tun"]["forward-icmp"], "proxy");
+        assert_eq!(configs["tun"]["forward-icmp"], "local");
 
         let a_proxy = api_json(
             &client,

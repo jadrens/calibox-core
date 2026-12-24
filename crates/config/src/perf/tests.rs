@@ -80,11 +80,9 @@ fn perf_profiles_resolve_defaults_and_simd_fallback() {
         (
             r.dns_max_concurrent,
             r.probe_concurrency,
-            r.tun_icmp_concurrency,
-            r.icmp_mux_pool_size,
-            r.icmp_mux_idle_secs
+            r.tun_icmp_concurrency
         ),
-        (1024, 16, 256, 8, 30)
+        (1024, 16, 256)
     );
     assert_eq!(
         (
@@ -537,8 +535,6 @@ perf:
   dns-max-concurrent: 2048
   probe-concurrency: 48
   tun-icmp-concurrency: 128
-  icmp-mux-pool-size: 12
-  icmp-mux-idle-secs: 90
   adtp-conn-window-kb: 8192
   adtp-stream-window-kb: 2048
   adtp-fec-max-window: 48
@@ -613,11 +609,9 @@ perf:
         (
             rc.dns_max_concurrent,
             rc.probe_concurrency,
-            rc.tun_icmp_concurrency,
-            rc.icmp_mux_pool_size,
-            rc.icmp_mux_idle_secs
+            rc.tun_icmp_concurrency
         ),
-        (2048, 48, 128, 12, 90)
+        (2048, 48, 128)
     );
     assert_eq!(
         (
@@ -693,9 +687,6 @@ perf:
         "perf:\n  probe-concurrency: 257",
         "perf:\n  tun-icmp-concurrency: 3",
         "perf:\n  tun-icmp-concurrency: 4097",
-        "perf:\n  icmp-mux-pool-size: 129",
-        "perf:\n  icmp-mux-idle-secs: 4",
-        "perf:\n  icmp-mux-idle-secs: 601",
         "perf:\n  adtp-conn-window-kb: 63",
         "perf:\n  adtp-stream-window-kb: 15",
         "perf:\n  adtp-conn-window-kb: 512\n  adtp-stream-window-kb: 1024",

@@ -76,7 +76,6 @@ export const TUN_STACK_OPTIONS: SelectOption[] = [
 export const TUN_FORWARD_ICMP_PRESETS: SelectOption[] = [
   ['blackhole', 'Blackhole'],
   ['local', 'Local'],
-  ['proxy', 'Proxy'],
   ['direct', 'Direct'],
 ];
 

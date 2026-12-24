@@ -115,8 +115,6 @@ Returns the running configuration without secrets, users, nodes and rules.
     "fullcone-max-bindings": 2048,
     "tun-tcp-buffer-bytes": 65536,
     "tun-icmp-concurrency": 256,
-    "icmp-mux-pool-size": 8,
-    "icmp-mux-idle-secs": 30,
     "probe-concurrency": 16,
     "stats-batch-kb": 64,
     "stats-batch-ops": 32,
@@ -176,7 +174,7 @@ curl -X PATCH -H "Authorization: Bearer $CALIBOX_SECRET" \
 | `stack` | string | `smoltcp`, `system`, `mixed` |
 | `mtu` | integer | `576` to `65535` |
 | `auto-route`, `auto-redirect`, `strict-route`, `endpoint-independent-nat` | boolean | |
-| `forward-icmp` | string | `blackhole`, `none`, `local`, `proxy`, `direct` or an interface name |
+| `forward-icmp` | string | `blackhole`, `none`, `local`, `direct` or an interface name |
 
 | Key in `dns` | Type | Values |
 | --- | --- | --- |

@@ -15,7 +15,7 @@ use calibox_config::{Config, FindMode, LogLevel, Mode};
 use calibox_dns::Resolver;
 use calibox_group::Groups;
 use calibox_route::Router;
-use calibox_transport::{Flow, Handler, Stream};
+use calibox_transport::{Flow, Handler};
 use calibox_webapi::ControlError;
 use serde_json::{Value, json};
 use std::{
@@ -142,13 +142,6 @@ struct UserIdentity {
     id: Option<Arc<str>>,
 }
 
-struct WarmIcmpTunnel {
-    stream: Stream,
-    last_used: std::time::Instant,
-}
-
-type IcmpTunnelPool = Arc<parking_lot::Mutex<HashMap<String, Vec<WarmIcmpTunnel>>>>;
-
 #[derive(Clone)]
 pub(crate) struct Dispatcher {
     /// The resolver only has a weak reference to it.
@@ -174,9 +167,6 @@ pub(crate) struct Dispatcher {
     pipeline: Arc<crate::pipeline::CompiledPipeline>,
     pub(crate) sniffer: Arc<calibox_sniffer::Sniffer>,
     relay_buffer_size: usize,
-    icmp_tunnels: IcmpTunnelPool,
-    icmp_mux_pool_size: usize,
-    icmp_mux_idle: Duration,
 }
 
 /// Compiles the rules of `dns.fake-ip-filter` and `dns.dns-filter`.
@@ -197,7 +187,6 @@ pub struct Engine {
     inbound_users: Arc<HashMap<String, Vec<Option<UserIdentity>>>>,
     tproxy_inbounds: Arc<HashSet<String>>,
     pub(crate) udp_endpoints: crate::fullcone::Mappings,
-    icmp_tunnels: IcmpTunnelPool,
     platform: Arc<dyn Platform>,
     pub dns: Resolver,
     dns_enabled: bool,
@@ -269,19 +258,9 @@ impl Engine {
     pub fn on_network_changed(&self) {
         self.dns.on_network_changed();
         self.udp_endpoints.clear();
-        self.icmp_tunnels.lock().clear();
         self.dialers.on_network_changed();
         for node in self.nodes.values() {
             node.on_network_changed();
-        }
-    }
-    fn evict_icmp_tunnels(&self, names: &HashSet<String>) {
-        if names.is_empty() {
-            return;
-        }
-        let mut pool = self.icmp_tunnels.lock();
-        for name in names {
-            pool.remove(name);
         }
     }
     pub(crate) fn set_inactive_tun_template(&mut self, options: &calibox_tun::Config) {
@@ -868,9 +847,6 @@ impl Engine {
             pipeline: self.pipeline.clone(),
             sniffer: self.sniffer.clone(),
             relay_buffer_size: self.relay_buffer_size,
-            icmp_tunnels: self.icmp_tunnels.clone(),
-            icmp_mux_pool_size: self.perf.icmp_mux_pool_size,
-            icmp_mux_idle: Duration::from_secs(self.perf.icmp_mux_idle_secs),
         }
     }
 
