@@ -448,10 +448,11 @@ impl<R: AsyncRead + Unpin> Reader<R> {
             self.response = false;
         }
         if let Some(id) = self.id {
-            ensure!(
-                self.fill(16).await? && self.buffer[..16] == id,
-                "invalid Vision header"
-            );
+            // The peer ended the stream without sending any data.
+            if !self.fill(16).await? {
+                return Ok(None);
+            }
+            ensure!(self.buffer[..16] == id, "invalid Vision header");
             self.buffer.advance(16);
             self.id = None;
         }

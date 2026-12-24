@@ -6,7 +6,7 @@ use crate::{
         CachedTemplate, TargetTemplateCache, finish_server_flight1, read_probe_server_hello,
         server_hello,
     },
-    relay::{copy_bidirectional_half_close, relay_tls},
+    relay::{close_gracefully, copy_bidirectional_half_close, relay_tls},
     splice::Identity,
     tls,
     transport::{self, Connection},
@@ -14,7 +14,7 @@ use crate::{
     vless, ws, xhttp,
 };
 use anyhow::{Result, ensure};
-use calibox_reality::{RealityServerConfig, RealityServerConnection};
+use calibox_reality::{RealityServerConfig, RealityServerConnection, in_place::InPlace};
 use calibox_transport::{Flow, Handler, Stream};
 use std::{
     collections::HashMap,
@@ -637,8 +637,14 @@ impl Server {
         .await??;
         match cmd {
             vless::StandardCommand::Tcp(flow) => {
-                let (mut upstream, close) = handler.open_tcp(flow).await?;
                 let mut client_stream = vstream.into_raw()?;
+                let (mut upstream, close) = match handler.open_tcp(flow).await {
+                    Ok(session) => session,
+                    Err(error) => {
+                        close_gracefully(client_stream).await;
+                        return Err(error);
+                    }
+                };
                 close
                     .run_until_cancelled(copy_bidirectional_half_close(
                         &mut client_stream,
@@ -650,7 +656,12 @@ impl Server {
                 Ok(())
             }
             vless::StandardCommand::Udp(flow) => {
-                vless::serve_udp_stream(vstream.into_raw()?, flow, handler).await
+                let mut stream = vstream.into_raw()?;
+                let result = vless::serve_udp_stream(&mut stream, flow, handler).await;
+                if result.is_err() {
+                    close_gracefully(stream).await;
+                }
+                result
             }
             vless::StandardCommand::Mux => {
                 vless::Xudp::new_raw(vstream, false)
@@ -680,6 +691,26 @@ impl Server {
         }
     }
 
+    /// Tells the client that its target cannot be reached. A connection closed
+    /// without a ServerHello looks like a broken splice and makes the client
+    /// redial, so finish the in-place handshake and end the stream inside it.
+    async fn refuse_splice(
+        client: TcpStream,
+        hello: &[u8],
+        ephemeral: [u8; 32],
+        keys: Option<InPlace>,
+    ) {
+        let conn = keys.map(|keys| RealityServerConnection::in_place(hello, ephemeral, keys));
+        let Some(Ok(conn)) = conn else {
+            return close_gracefully(client).await;
+        };
+        if let Ok(Ok(stream)) =
+            timeout(HANDSHAKE, Connection::Server(conn).handshake(client)).await
+        {
+            close_gracefully(stream).await;
+        }
+    }
+
     async fn accept_reality(
         &self,
         r: &RealityServer,
@@ -703,7 +734,7 @@ impl Server {
                 && let Ok(opened) = identity.open(hello_bytes, &r.private, &r.tags)
                 && Self::remember(r, opened.ephemeral).is_ok()
             {
-                let (mut stream, close) = handler
+                let session = handler
                     .open_tcp(Flow {
                         user: Some(opened.user),
                         source,
@@ -712,7 +743,15 @@ impl Server {
                         port: opened.port,
                         ingress: Default::default(),
                     })
-                    .await?;
+                    .await;
+                let (mut stream, close) = match session {
+                    Ok(session) => session,
+                    Err(error) => {
+                        Self::refuse_splice(client, hello_bytes, opened.ephemeral, opened.upgrade)
+                            .await;
+                        return Err(error);
+                    }
+                };
                 let seed = self
                     .users
                     .values()
@@ -780,7 +819,13 @@ impl Server {
                     {
                         vless::AcceptOutcome::Vless(id, _user, seed, Some(flow)) => {
                             let seed = *seed;
-                            let (upstream, close) = handler.open_tcp(flow).await?;
+                            let (upstream, close) = match handler.open_tcp(flow).await {
+                                Ok(session) => session,
+                                Err(error) => {
+                                    close_gracefully(stream).await;
+                                    return Err(error);
+                                }
+                            };
                             close
                                 .run_until_cancelled(async {
                                     match stream {
