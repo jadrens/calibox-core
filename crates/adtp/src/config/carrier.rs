@@ -5,13 +5,22 @@ use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use crate::error::{AdtpError, Result};
 
 /// Outer transport carrier variant determined directly by `transport.type`
-/// (`adtp-udp`, `adtp-ftcp-mimic`, or `adtp-ftcp-tun`).
+/// (`adtp-udp`, `adtp-ftcp-mimic`, `adtp-ftcp-tun`, or `adtp-ftcp-raw`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CarrierKind {
     #[default]
     Udp,
     FtcpMimic,
     FtcpTun,
+    FtcpRaw,
+}
+
+impl CarrierKind {
+    /// Whether `interface-name` applies. The eBPF and TUN carriers name their device in
+    /// `ebpf-iface` and `tun-name` instead.
+    pub fn supports_interface_name(self) -> bool {
+        matches!(self, Self::Udp | Self::FtcpRaw)
+    }
 }
 
 /// eBPF object source for `adtp-ftcp-mimic`: `"built-in"` (default) or a custom `.o` file path.

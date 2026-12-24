@@ -14,32 +14,32 @@ use std::sync::atomic::{AtomicU32, Ordering};
 const NLMSG_ERROR: u16 = 0x2;
 const NLMSG_DONE: u16 = 0x3;
 
-const NLM_F_REQUEST: u16 = 0x0001;
-const NLM_F_ACK: u16 = 0x0004;
-const NLM_F_CREATE: u16 = 0x0400;
+pub(super) const NLM_F_REQUEST: u16 = 0x0001;
+pub(super) const NLM_F_ACK: u16 = 0x0004;
+pub(super) const NLM_F_CREATE: u16 = 0x0400;
 const NLM_F_APPEND: u16 = 0x0800;
 const NLA_F_NESTED: u16 = 0x8000;
 
-const NFNL_MSG_BATCH_BEGIN: u16 = 0x10;
-const NFNL_MSG_BATCH_END: u16 = 0x11;
+pub(super) const NFNL_MSG_BATCH_BEGIN: u16 = 0x10;
+pub(super) const NFNL_MSG_BATCH_END: u16 = 0x11;
 const NFNL_SUBSYS_NFTABLES: u16 = 10;
 
-const NFT_MSG_NEWTABLE: u16 = NFNL_SUBSYS_NFTABLES << 8;
-const NFT_MSG_DELTABLE: u16 = (NFNL_SUBSYS_NFTABLES << 8) | 2;
+pub(super) const NFT_MSG_NEWTABLE: u16 = NFNL_SUBSYS_NFTABLES << 8;
+pub(super) const NFT_MSG_DELTABLE: u16 = (NFNL_SUBSYS_NFTABLES << 8) | 2;
 const NFT_MSG_NEWCHAIN: u16 = (NFNL_SUBSYS_NFTABLES << 8) | 3;
 const NFT_MSG_NEWRULE: u16 = (NFNL_SUBSYS_NFTABLES << 8) | 6;
 
-const NFPROTO_IPV4: u8 = 2;
+pub(super) const NFPROTO_IPV4: u8 = 2;
 
 const NF_INET_PRE_ROUTING: u32 = 0;
 const NF_INET_FORWARD: u32 = 2;
 const NF_INET_POST_ROUTING: u32 = 4;
 const NF_ACCEPT: u32 = 1;
 
-const NFT_TABLE_F_OWNER: u32 = 0x2;
+pub(super) const NFT_TABLE_F_OWNER: u32 = 0x2;
 
-const NFTA_TABLE_NAME: u16 = 1;
-const NFTA_TABLE_FLAGS: u16 = 2;
+pub(super) const NFTA_TABLE_NAME: u16 = 1;
+pub(super) const NFTA_TABLE_FLAGS: u16 = 2;
 
 const NFTA_CHAIN_TABLE: u16 = 1;
 const NFTA_CHAIN_NAME: u16 = 3;
@@ -58,12 +58,12 @@ const NFTA_LIST_ELEM: u16 = 1;
 const NFTA_EXPR_NAME: u16 = 1;
 const NFTA_EXPR_DATA: u16 = 2;
 
-const NFTA_DATA_VALUE: u16 = 1;
-const NFTA_DATA_VERDICT: u16 = 2;
-const NFTA_VERDICT_CODE: u16 = 1;
+pub(super) const NFTA_DATA_VALUE: u16 = 1;
+pub(super) const NFTA_DATA_VERDICT: u16 = 2;
+pub(super) const NFTA_VERDICT_CODE: u16 = 1;
 
-const NFTA_IMMEDIATE_DREG: u16 = 1;
-const NFTA_IMMEDIATE_DATA: u16 = 2;
+pub(super) const NFTA_IMMEDIATE_DREG: u16 = 1;
+pub(super) const NFTA_IMMEDIATE_DATA: u16 = 2;
 
 const NFTA_META_DREG: u16 = 1;
 const NFTA_META_KEY: u16 = 2;
@@ -72,20 +72,20 @@ const NFTA_META_SREG: u16 = 3;
 const NFT_META_MARK: u32 = 3;
 const NFT_META_IIFNAME: u32 = 6;
 const NFT_META_OIFNAME: u32 = 7;
-const NFT_META_L4PROTO: u32 = 16;
+pub(super) const NFT_META_L4PROTO: u32 = 16;
 
 const NFTA_CMP_SREG: u16 = 1;
 const NFTA_CMP_OP: u16 = 2;
 const NFTA_CMP_DATA: u16 = 3;
-const NFT_CMP_EQ: u32 = 0;
-const NFT_CMP_NEQ: u32 = 1;
+pub(super) const NFT_CMP_EQ: u32 = 0;
+pub(super) const NFT_CMP_NEQ: u32 = 1;
 
 const NFTA_PAYLOAD_DREG: u16 = 1;
 const NFTA_PAYLOAD_BASE: u16 = 2;
 const NFTA_PAYLOAD_OFFSET: u16 = 3;
 const NFTA_PAYLOAD_LEN: u16 = 4;
-const NFT_PAYLOAD_NETWORK_HEADER: u32 = 1;
-const NFT_PAYLOAD_TRANSPORT_HEADER: u32 = 2;
+pub(super) const NFT_PAYLOAD_NETWORK_HEADER: u32 = 1;
+pub(super) const NFT_PAYLOAD_TRANSPORT_HEADER: u32 = 2;
 
 const NFTA_NAT_TYPE: u16 = 1;
 const NFTA_NAT_FAMILY: u16 = 2;
@@ -100,17 +100,17 @@ const NFTA_FIB_FLAGS: u16 = 3;
 const NFT_FIB_RESULT_ADDRTYPE: u32 = 3;
 const NFT_FIB_F_DADDR: u32 = 1 << 1;
 
-const NFT_REG_VERDICT: u32 = 0;
-const NFT_REG_1: u32 = 1;
+pub(super) const NFT_REG_VERDICT: u32 = 0;
+pub(super) const NFT_REG_1: u32 = 1;
 
-static TUN_NFT_SEQ: AtomicU32 = AtomicU32::new(10_000);
+pub(super) static TUN_NFT_SEQ: AtomicU32 = AtomicU32::new(10_000);
 
 #[inline]
 const fn align4(len: usize) -> usize {
     (len + 3) & !3
 }
 
-fn attr(buf: &mut Vec<u8>, kind: u16, payload: &[u8]) {
+pub(super) fn attr(buf: &mut Vec<u8>, kind: u16, payload: &[u8]) {
     let len = (4 + payload.len()) as u16;
     buf.extend_from_slice(&len.to_ne_bytes());
     buf.extend_from_slice(&kind.to_ne_bytes());
@@ -121,22 +121,22 @@ fn attr(buf: &mut Vec<u8>, kind: u16, payload: &[u8]) {
     }
 }
 
-fn attr_str(buf: &mut Vec<u8>, kind: u16, s: &str) {
+pub(super) fn attr_str(buf: &mut Vec<u8>, kind: u16, s: &str) {
     let mut b = Vec::with_capacity(s.len() + 1);
     b.extend_from_slice(s.as_bytes());
     b.push(0);
     attr(buf, kind, &b);
 }
 
-fn attr_u32_be(buf: &mut Vec<u8>, kind: u16, val: u32) {
+pub(super) fn attr_u32_be(buf: &mut Vec<u8>, kind: u16, val: u32) {
     attr(buf, kind, &val.to_be_bytes());
 }
 
-fn attr_i32_be(buf: &mut Vec<u8>, kind: u16, val: i32) {
+pub(super) fn attr_i32_be(buf: &mut Vec<u8>, kind: u16, val: i32) {
     attr(buf, kind, &val.to_be_bytes());
 }
 
-fn nested<F: FnOnce(&mut Vec<u8>)>(buf: &mut Vec<u8>, kind: u16, f: F) {
+pub(super) fn nested<F: FnOnce(&mut Vec<u8>)>(buf: &mut Vec<u8>, kind: u16, f: F) {
     let start = buf.len();
     buf.extend_from_slice(&0u16.to_ne_bytes());
     buf.extend_from_slice(&(kind | NLA_F_NESTED).to_ne_bytes());
@@ -145,7 +145,7 @@ fn nested<F: FnOnce(&mut Vec<u8>)>(buf: &mut Vec<u8>, kind: u16, f: F) {
     buf[start..start + 2].copy_from_slice(&total.to_ne_bytes());
 }
 
-fn push_nlmsg<F: FnOnce(&mut Vec<u8>)>(
+pub(super) fn push_nlmsg<F: FnOnce(&mut Vec<u8>)>(
     batch: &mut Vec<u8>,
     nl_type: u16,
     flags: u16,
@@ -171,14 +171,14 @@ fn push_nlmsg<F: FnOnce(&mut Vec<u8>)>(
     batch[start..start + 4].copy_from_slice(&total.to_ne_bytes());
 }
 
-fn expr<F: FnOnce(&mut Vec<u8>)>(exprs: &mut Vec<u8>, name: &str, f: F) {
+pub(super) fn expr<F: FnOnce(&mut Vec<u8>)>(exprs: &mut Vec<u8>, name: &str, f: F) {
     nested(exprs, NFTA_LIST_ELEM, |elem| {
         attr_str(elem, NFTA_EXPR_NAME, name);
         nested(elem, NFTA_EXPR_DATA, f);
     });
 }
 
-fn expr_meta_load(exprs: &mut Vec<u8>, key: u32, dreg: u32) {
+pub(super) fn expr_meta_load(exprs: &mut Vec<u8>, key: u32, dreg: u32) {
     expr(exprs, "meta", |d| {
         attr_u32_be(d, NFTA_META_KEY, key);
         attr_u32_be(d, NFTA_META_DREG, dreg);
@@ -192,7 +192,7 @@ fn expr_meta_set(exprs: &mut Vec<u8>, key: u32, sreg: u32) {
     });
 }
 
-fn expr_cmp(exprs: &mut Vec<u8>, sreg: u32, op: u32, value: &[u8]) {
+pub(super) fn expr_cmp(exprs: &mut Vec<u8>, sreg: u32, op: u32, value: &[u8]) {
     expr(exprs, "cmp", |d| {
         attr_u32_be(d, NFTA_CMP_SREG, sreg);
         attr_u32_be(d, NFTA_CMP_OP, op);
@@ -202,7 +202,7 @@ fn expr_cmp(exprs: &mut Vec<u8>, sreg: u32, op: u32, value: &[u8]) {
     });
 }
 
-fn expr_payload_load(exprs: &mut Vec<u8>, dreg: u32, base: u32, offset: u32, len: u32) {
+pub(super) fn expr_payload_load(exprs: &mut Vec<u8>, dreg: u32, base: u32, offset: u32, len: u32) {
     expr(exprs, "payload", |d| {
         attr_u32_be(d, NFTA_PAYLOAD_DREG, dreg);
         attr_u32_be(d, NFTA_PAYLOAD_BASE, base);
@@ -246,8 +246,9 @@ fn ifname_padded(name: &str) -> [u8; 16] {
     out
 }
 
-fn add_chain(
+pub(super) fn add_chain(
     batch: &mut Vec<u8>,
+    family: u8,
     table: &str,
     chain: &str,
     chain_type: &str,
@@ -259,7 +260,7 @@ fn add_chain(
         NFT_MSG_NEWCHAIN,
         NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE,
         TUN_NFT_SEQ.fetch_add(1, Ordering::Relaxed),
-        NFPROTO_IPV4,
+        family,
         0,
         |b| {
             attr_str(b, NFTA_CHAIN_TABLE, table);
@@ -274,13 +275,19 @@ fn add_chain(
     );
 }
 
-fn add_rule<F: FnOnce(&mut Vec<u8>)>(batch: &mut Vec<u8>, table: &str, chain: &str, f: F) {
+pub(super) fn add_rule<F: FnOnce(&mut Vec<u8>)>(
+    batch: &mut Vec<u8>,
+    family: u8,
+    table: &str,
+    chain: &str,
+    f: F,
+) {
     push_nlmsg(
         batch,
         NFT_MSG_NEWRULE,
         NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_APPEND,
         TUN_NFT_SEQ.fetch_add(1, Ordering::Relaxed),
-        NFPROTO_IPV4,
+        family,
         0,
         |b| {
             attr_str(b, NFTA_RULE_TABLE, table);
@@ -290,17 +297,22 @@ fn add_rule<F: FnOnce(&mut Vec<u8>)>(batch: &mut Vec<u8>, table: &str, chain: &s
     );
 }
 
-fn build_delete_batch(table_name: &str) -> Vec<u8> {
-    let mut batch = Vec::with_capacity(256);
+/// `NFNL_MSG_BATCH_BEGIN` / `NFNL_MSG_BATCH_END` delimiter of one atomic nf_tables transaction.
+pub(super) fn push_batch_marker(batch: &mut Vec<u8>, kind: u16) {
     push_nlmsg(
-        &mut batch,
-        NFNL_MSG_BATCH_BEGIN,
+        batch,
+        kind,
         NLM_F_REQUEST,
         TUN_NFT_SEQ.fetch_add(1, Ordering::Relaxed),
         0,
         NFNL_SUBSYS_NFTABLES,
         |_| {},
     );
+}
+
+fn build_delete_batch(table_name: &str) -> Vec<u8> {
+    let mut batch = Vec::with_capacity(256);
+    push_batch_marker(&mut batch, NFNL_MSG_BATCH_BEGIN);
     push_nlmsg(
         &mut batch,
         NFT_MSG_DELTABLE,
@@ -310,15 +322,7 @@ fn build_delete_batch(table_name: &str) -> Vec<u8> {
         0,
         |b| attr_str(b, NFTA_TABLE_NAME, table_name),
     );
-    push_nlmsg(
-        &mut batch,
-        NFNL_MSG_BATCH_END,
-        NLM_F_REQUEST,
-        TUN_NFT_SEQ.fetch_add(1, Ordering::Relaxed),
-        0,
-        NFNL_SUBSYS_NFTABLES,
-        |_| {},
-    );
+    push_batch_marker(&mut batch, NFNL_MSG_BATCH_END);
     batch
 }
 
@@ -346,15 +350,7 @@ fn build_tun_nat_batch(
     let mut batch = Vec::with_capacity(4096);
     let ifpad = ifname_padded(tun_ifname);
 
-    push_nlmsg(
-        &mut batch,
-        NFNL_MSG_BATCH_BEGIN,
-        NLM_F_REQUEST,
-        TUN_NFT_SEQ.fetch_add(1, Ordering::Relaxed),
-        0,
-        NFNL_SUBSYS_NFTABLES,
-        |_| {},
-    );
+    push_batch_marker(&mut batch, NFNL_MSG_BATCH_BEGIN);
 
     push_nlmsg(
         &mut batch,
@@ -388,13 +384,14 @@ fn build_tun_nat_batch(
         // for both client outbound and server reply traffic.
         add_chain(
             &mut batch,
+            NFPROTO_IPV4,
             table_name,
             "prerouting_mark",
             "filter",
             NF_INET_PRE_ROUTING,
             -150,
         );
-        add_rule(&mut batch, table_name, "prerouting_mark", |e| {
+        add_rule(&mut batch, NFPROTO_IPV4, table_name, "prerouting_mark", |e| {
             expr_meta_load(e, NFT_META_IIFNAME, NFT_REG_1);
             expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &ifpad);
             expr_immediate_bytes(e, NFT_REG_1, &mark.to_ne_bytes());
@@ -407,13 +404,14 @@ fn build_tun_nat_batch(
         // when `enable-auto-route-lan` or DNS port-53 hijack is enabled.
         add_chain(
             &mut batch,
+            NFPROTO_IPV4,
             table_name,
             "prerouting_dst",
             "filter",
             NF_INET_PRE_ROUTING,
             -50,
         );
-        add_rule(&mut batch, table_name, "prerouting_dst", |e| {
+        add_rule(&mut batch, NFPROTO_IPV4, table_name, "prerouting_dst", |e| {
             expr_payload_load(e, NFT_REG_1, NFT_PAYLOAD_NETWORK_HEADER, 16, 4);
             expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &peer_ip.octets());
             expr_immediate_bytes(e, NFT_REG_1, &mark.to_ne_bytes());
@@ -427,8 +425,8 @@ fn build_tun_nat_batch(
             snat_fallback_ip,
             ..
         } => {
-            add_chain(&mut batch, table_name, "postrouting", "nat", NF_INET_POST_ROUTING, 100);
-            add_rule(&mut batch, table_name, "postrouting", |e| {
+            add_chain(&mut batch, NFPROTO_IPV4, table_name, "postrouting", "nat", NF_INET_POST_ROUTING, 100);
+            add_rule(&mut batch, NFPROTO_IPV4, table_name, "postrouting", |e| {
                 expr_payload_load(e, NFT_REG_1, NFT_PAYLOAD_NETWORK_HEADER, 12, 4);
                 expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &peer_ip.octets());
                 expr_meta_load(e, NFT_META_OIFNAME, NFT_REG_1);
@@ -451,8 +449,8 @@ fn build_tun_nat_batch(
             listen_port,
             ..
         } => {
-            add_chain(&mut batch, table_name, "prerouting", "nat", NF_INET_PRE_ROUTING, -100);
-            add_rule(&mut batch, table_name, "prerouting", |e| {
+            add_chain(&mut batch, NFPROTO_IPV4, table_name, "prerouting", "nat", NF_INET_PRE_ROUTING, -100);
+            add_rule(&mut batch, NFPROTO_IPV4, table_name, "prerouting", |e| {
                 expr_meta_load(e, NFT_META_IIFNAME, NFT_REG_1);
                 expr_cmp(e, NFT_REG_1, NFT_CMP_NEQ, &ifpad);
                 if let Some(ip) = listen_ip {
@@ -483,27 +481,19 @@ fn build_tun_nat_batch(
 
     // Explicitly permit forwarding across the dedicated Fake-TCP TUN device even when host
     // Docker / UFW / firewalld sets default FORWARD policy to DROP.
-    add_chain(&mut batch, table_name, "forward", "filter", NF_INET_FORWARD, -10);
-    add_rule(&mut batch, table_name, "forward", |e| {
+    add_chain(&mut batch, NFPROTO_IPV4, table_name, "forward", "filter", NF_INET_FORWARD, -10);
+    add_rule(&mut batch, NFPROTO_IPV4, table_name, "forward", |e| {
         expr_meta_load(e, NFT_META_IIFNAME, NFT_REG_1);
         expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &ifpad);
         expr_accept(e);
     });
-    add_rule(&mut batch, table_name, "forward", |e| {
+    add_rule(&mut batch, NFPROTO_IPV4, table_name, "forward", |e| {
         expr_meta_load(e, NFT_META_OIFNAME, NFT_REG_1);
         expr_cmp(e, NFT_REG_1, NFT_CMP_EQ, &ifpad);
         expr_accept(e);
     });
 
-    push_nlmsg(
-        &mut batch,
-        NFNL_MSG_BATCH_END,
-        NLM_F_REQUEST,
-        TUN_NFT_SEQ.fetch_add(1, Ordering::Relaxed),
-        0,
-        NFNL_SUBSYS_NFTABLES,
-        |_| {},
-    );
+    push_batch_marker(&mut batch, NFNL_MSG_BATCH_END);
     batch
 }
 
@@ -513,7 +503,7 @@ pub struct TunNftGuard {
 }
 
 impl TunNftGuard {
-    fn open_socket() -> io::Result<OwnedFd> {
+    pub(super) fn open_socket() -> io::Result<OwnedFd> {
         let raw = unsafe {
             libc::socket(
                 libc::AF_NETLINK,
@@ -557,7 +547,7 @@ impl TunNftGuard {
         acks
     }
 
-    fn send_batch(fd: &OwnedFd, batch: &[u8]) -> io::Result<()> {
+    pub(super) fn send_batch(fd: &OwnedFd, batch: &[u8]) -> io::Result<()> {
         let expected_acks = Self::count_expected_acks(batch);
         let mut kernel: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
         kernel.nl_family = libc::AF_NETLINK as libc::sa_family_t;
