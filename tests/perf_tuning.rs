@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::{net::SocketAddr, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     process::Command,
     sync::Mutex,
     time::timeout,
@@ -36,8 +36,8 @@ async fn get_configs_json(address: SocketAddr) -> Result<Value> {
 
 #[tokio::test]
 async fn perf_tuning_options_expose_in_configs_and_disable_tcp_splice_cleanly() -> Result<()> {
-    let socks_probe = common::listen().await?;
-    let api_probe = common::listen().await?;
+    let socks_probe = common::reserve()?;
+    let api_probe = common::reserve()?;
     let echo = common::listen().await?;
     let socks_addr = socks_probe.local_addr()?;
     let api_addr = api_probe.local_addr()?;

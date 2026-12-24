@@ -5,13 +5,13 @@ use anyhow::{Context, Result, ensure};
 use std::{net::SocketAddr, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream, UdpSocket},
+    net::{TcpStream, UdpSocket},
     process::Command,
     time::timeout,
 };
 
 async fn port() -> Result<u16> {
-    Ok(common::listen().await?.local_addr()?.port())
+    Ok(common::reserve()?.local_addr()?.port())
 }
 
 async fn socks(proxy: SocketAddr, user: Option<&str>, target: SocketAddr) -> Result<TcpStream> {
