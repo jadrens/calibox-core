@@ -71,7 +71,7 @@ perf:
 
 Settings for lookup tables, buffers, caches, threads and sockets. All fields are optional.
 
-The default value of every field except `profile`, `route` and `sniff` is `profile`, which means that the selected `profile` decides. The values of each profile are listed in [Profiles](#profiles). Set a value to override the profile for that field.
+The default value of every field except `profile` and `route` is `profile`, which means that the selected `profile` decides. The values of each profile are listed in [Profiles](#profiles). Set a value to override the profile for that field.
 
 **`profile`**: `string`
 

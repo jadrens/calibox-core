@@ -71,7 +71,7 @@ perf:
 
 调整匹配器、缓冲区、缓存、线程和套接字．所有字段均可选．
 
-除 `profile`、`route` 和 `sniff` 外，每个字段的默认值都是 `profile`，表示由所选的 `profile` 决定．各档位的取值见[预设档位对比](#yu-she-dang-wei-dui-bi)．设为具体的值时，该字段不再跟随档位．
+除 `profile` 和 `route` 外，每个字段的默认值都是 `profile`，表示由所选的 `profile` 决定．各档位的取值见[预设档位对比](#yu-she-dang-wei-dui-bi)．设为具体的值时，该字段不再跟随档位．
 
 **`profile`**: `string`
 
