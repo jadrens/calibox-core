@@ -3,6 +3,7 @@ use std::net::IpAddr;
 mod monitor {
     use std::{
         collections::HashSet,
+        hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState},
         net::{IpAddr, Ipv4Addr, Ipv6Addr},
         sync::{
             OnceLock, RwLock,
@@ -14,6 +15,8 @@ mod monitor {
     pub(super) struct NetMonitor {
         local_ips: RwLock<HashSet<IpAddr>>,
         generation: AtomicU64,
+        /// A hash of the network state at the start, random if it is unknown.
+        network: u64,
         tx: watch::Sender<u64>,
     }
 
@@ -22,11 +25,12 @@ mod monitor {
     impl NetMonitor {
         pub(super) fn get() -> &'static Self {
             MONITOR.get_or_init(|| {
-                let initial_ips = collect_initial_local_ips();
+                let (initial_ips, network) = collect_initial_state();
                 let (tx, _rx) = watch::channel(0u64);
                 let monitor = Self {
                     local_ips: RwLock::new(initial_ips),
                     generation: AtomicU64::new(0),
+                    network: network.unwrap_or_else(|| RandomState::new().hash_one(0)),
                     tx,
                 };
                 spawn_platform_watcher();
@@ -53,6 +57,10 @@ mod monitor {
 
         pub(super) fn generation(&self) -> u64 {
             self.generation.load(Ordering::Acquire)
+        }
+
+        pub(super) fn network_key(&self) -> u64 {
+            hash(&(self.network, self.generation()))
         }
 
         pub(super) fn notify_changed(&self, reason: &'static str) -> u64 {
@@ -117,22 +125,29 @@ mod monitor {
         out
     }
 
-    fn collect_initial_local_ips() -> HashSet<IpAddr> {
+    /// The local addresses, and a hash of the network state.
+    fn collect_initial_state() -> (HashSet<IpAddr>, Option<u64>) {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            if let Some((ips, _)) = linux_watch::snapshot_kernel_state() {
-                return ips;
+            if let Some((ips, fp)) = linux_watch::snapshot_kernel_state() {
+                return (ips, Some(hash(&fp)));
             }
-            return collect_ifaddrs_ips();
+            return (collect_ifaddrs_ips(), None);
         }
         #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
         {
-            return collect_ifaddrs_ips();
+            return (collect_ifaddrs_ips(), None);
         }
         #[cfg(not(unix))]
         {
-            base_loopback_ips()
+            (base_loopback_ips(), None)
         }
+    }
+
+    fn hash(value: &impl Hash) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        value.hash(&mut hasher);
+        hasher.finish()
     }
 
     fn spawn_platform_watcher() {
@@ -208,7 +223,7 @@ mod monitor {
         const IDLE_POLL_MS: libc::c_int = 2000;
         const SUSPEND_JUMP_MS: i64 = 5000;
 
-        #[derive(Clone, Debug, Default, PartialEq, Eq)]
+        #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
         pub(super) struct PhysicalFingerprint {
             links: BTreeMap<u32, u32>,
             addrs: BTreeSet<(u32, IpAddr, u8)>,
@@ -772,6 +787,13 @@ pub fn subscribe_network_changes() -> tokio::sync::watch::Receiver<u64> {
 /// Current monotonic physical network generation counter.
 pub fn network_generation() -> u64 {
     monitor::NetMonitor::get().generation()
+}
+
+/// Identifies the current network, also across restarts: the same after a restart on an unchanged
+/// network, another one after every change.
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+pub(super) fn network_key() -> u64 {
+    monitor::NetMonitor::get().network_key()
 }
 
 /// Explicitly broadcast a physical network change (e.g. from Android `ConnectivityManager`).

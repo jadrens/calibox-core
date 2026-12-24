@@ -227,11 +227,14 @@ impl Engine {
                     reject_nodes.remove(&node.name);
                     nodes.insert(
                         node.name.clone(),
-                        Arc::new(calibox_outbound::Direct::with_options_and_bind(
-                            dns.clone(),
-                            options,
-                            bind,
-                        )),
+                        Arc::new(
+                            calibox_outbound::Direct::with_options_and_bind(
+                                dns.clone(),
+                                options,
+                                bind,
+                            )
+                            .with_name(&node.name),
+                        ),
                     );
                     public_nodes[&node.name] = json!({
                         "name": node.name,
@@ -257,11 +260,14 @@ impl Engine {
                     reject_nodes.remove(&node.name);
                     nodes.insert(
                         node.name.clone(),
-                        Arc::new(calibox_outbound::DirectLab::with_options_and_bind(
-                            dns.clone(),
-                            options,
-                            bind,
-                        )),
+                        Arc::new(
+                            calibox_outbound::DirectLab::with_options_and_bind(
+                                dns.clone(),
+                                options,
+                                bind,
+                            )
+                            .with_name(&node.name),
+                        ),
                     );
                     public_nodes[&node.name] = json!({
                         "name": node.name,

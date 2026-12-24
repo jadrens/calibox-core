@@ -28,8 +28,8 @@
 #define BRUTAL_INIT_GAIN 20
 
 struct cbcc_opt {
-	__u64 scope;      /* random per calibox node, separates inbound/outbound history */
-	__u64 generation; /* calibox network generation, history resets when it changes */
+	__u64 scope;      /* hash of the calibox node, separates inbound/outbound history */
+	__u64 generation; /* identifies the network, history resets when it changes */
 	__u64 brutal_rate; /* bytes per second, 0 keeps the current value */
 	__u32 brutal_gain; /* tenths, 0 keeps the current value */
 	__u32 flags;      /* CBCC_F_* */

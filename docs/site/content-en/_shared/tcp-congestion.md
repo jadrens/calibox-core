@@ -33,7 +33,7 @@ Congestion control only affects data that the local host sends. Each leg is conf
 
 The target website → proxy server direction is decided by the website and cannot be controlled locally.
 
-The eBPF module is built into calibox. If a node in the configuration uses it, calibox loads it at startup or reload. It stays loaded after calibox exits, so a restart keeps the learned bandwidth. A newer calibox replaces it, and open connections keep the version they started with.
+The eBPF module is built into calibox. If a node in the configuration uses it, calibox loads it at startup or reload. It stays loaded after calibox exits, so a restart on the same network keeps the learned bandwidth. A newer calibox replaces it, and open connections keep the version they started with.
 
 Loading needs root and Linux 5.15 or later (6.0 or later on arm64). Under systemd with a restricted `CapabilityBoundingSet`, it needs `CAP_BPF`, `CAP_PERFMON` and `CAP_NET_ADMIN`. If it cannot be loaded, connections use the fallback described under `prefer`, and [`GET /warnings`](/docs/other/webapi/system/#get-warnings) gives the reason. A module loaded by hand with `tools/tcp-cc/load.sh` is left as it is. See `tools/tcp-cc/README.md` for unloading and runtime tuning.
 
@@ -73,7 +73,7 @@ The BBR profile. This option is only valid with `algorithm: bbr`. Available valu
 
 **`warm-start`**: `boolean`
 
-Whether to start from the peak rate learned from earlier connections. Default value is `true`. This option is only valid with `algorithm: bbr` on eBPF. Learned peaks are keyed by `(scope, net_gen, peer IP)`.
+Whether to start from the peak rate learned from earlier connections. Default value is `true`. This option is only valid with `algorithm: bbr` on eBPF. Learned peaks are kept for each node name, network and peer IP.
 
 **`ecn`**: `string`
 
