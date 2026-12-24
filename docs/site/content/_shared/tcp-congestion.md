@@ -33,7 +33,7 @@ tcp-congestion:
 
 目标网站 → 代理服务器方向由目标网站决定，本机无法控制．
 
-eBPF 模块内置于 calibox．配置中有节点使用它时，calibox 在启动或重载时自动加载．退出后模块仍保持加载，重启不会丢失学到的带宽．更新 calibox 后会替换为新版本，已有连接继续使用原来的版本．
+eBPF 模块内置于 calibox．配置中有节点使用它时，calibox 在启动或重载时自动加载．退出后模块仍保持加载，网络不变时，重启不会丢失学到的带宽．更新 calibox 后会替换为新版本，已有连接继续使用原来的版本．
 
 加载需要 root 和 Linux 5.15 及以上（arm64 需 6.0 及以上）．在 systemd 中限制了 `CapabilityBoundingSet` 时，需要包含 `CAP_BPF`、`CAP_PERFMON` 和 `CAP_NET_ADMIN`．无法加载时，连接按 `prefer` 中说明的顺序回退，原因见 [`GET /warnings`](/docs/other/webapi/system/#get-warnings)．用 `tools/tcp-cc/load.sh` 手动加载的模块不会被替换．卸载方法和运行参数见 `tools/tcp-cc/README.md`．
 
@@ -67,7 +67,7 @@ BBR 档位．可选值为 `conservative`、`standard`、`aggressive` 和 `insane
 
 **`warm-start`**: `boolean`
 
-是否根据学习到的历史峰值热启动．默认为 `true`．仅当使用 `algorithm: bbr` 和 eBPF 实现时有效．历史峰值按节点作用域、网络代次和对端 IP 分别记录．
+是否根据学习到的历史峰值热启动．默认为 `true`．仅当使用 `algorithm: bbr` 和 eBPF 实现时有效．历史峰值按节点名、网络和对端 IP 分别记录．
 
 **`ecn`**: `string`
 

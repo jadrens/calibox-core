@@ -80,6 +80,12 @@ pub struct DirectCongestion {
 }
 
 impl DirectCongestion {
+    /// Keeps the path history of the node `name` across reloads and restarts.
+    pub fn with_name(mut self, name: &str) -> Self {
+        self.scope = calibox_transport::net::congestion_scope("outbound", name);
+        self
+    }
+
     pub fn apply(&self, socket: &TcpStream) -> Option<&'static str> {
         calibox_transport::net::apply_tcp_congestion(socket, &self.cc, self.scope)
     }
@@ -196,6 +202,12 @@ impl Direct {
             congestion,
             bind,
         }
+    }
+
+    /// Keeps the path history of the node `name` across reloads and restarts.
+    pub fn with_name(mut self, name: &str) -> Self {
+        self.congestion = self.congestion.map(|c| c.with_name(name));
+        self
     }
 }
 
@@ -381,6 +393,7 @@ pub fn build_with_perf(
         }
         "vless" => Ok(Arc::new(
             calibox_dirtls::Outbound::new_with_perf(node.decode()?, Some(adtp_perf))?
+                .with_name(&node.name)
                 .with_resolver(resolver)
                 .with_bind(bind)?
                 .with_dialer(dialer),
@@ -470,11 +483,10 @@ mod tests {
         assert_eq!((overrides.mask, overrides.values[15]), (1 << 15, 768));
         assert!(*warm_start);
         assert_eq!(*prefer, CcImpl::Ebpf);
-        // Each node keeps its own path history.
-        assert_ne!(
-            bbr.congestion().unwrap().scope,
-            bbr.congestion().unwrap().scope
-        );
+        // Each node keeps its own path history, also after a restart.
+        let scope = |name| bbr.congestion().unwrap().with_name(name).scope;
+        assert_eq!(scope("a"), scope("a"));
+        assert_ne!(scope("a"), scope("b"));
 
         for bad in [
             r#"{"tcp-congestion":{"algorithm":"brutal"}}"#,

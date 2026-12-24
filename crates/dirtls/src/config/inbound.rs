@@ -173,6 +173,14 @@ impl Server {
         Self::new_with_perf(c, None)
     }
 
+    /// Keeps the path history of the node `name` across reloads and restarts.
+    pub fn with_name(mut self, name: &str) -> Self {
+        if let ServerMode::Reality(r) = &mut self.mode {
+            r.cc_scope = calibox_transport::net::congestion_scope("inbound", name);
+        }
+        self
+    }
+
     pub fn new_with_perf(c: Inbound, adtp_perf: Option<calibox_adtp::AdtpPerf>) -> Result<Self> {
         ensure!(
             !c.tfo || cfg!(any(target_os = "linux", target_os = "android")),

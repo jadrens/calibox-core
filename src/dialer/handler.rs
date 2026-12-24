@@ -43,6 +43,11 @@ impl DirectDialer {
             bind,
         }
     }
+
+    pub(super) fn with_name(mut self, name: &str) -> Self {
+        self.congestion = self.congestion.map(|c| c.with_name(name));
+        self
+    }
 }
 
 #[async_trait::async_trait]

@@ -63,7 +63,7 @@ DirTLS 与标准 Xray-core 的 REALITY、Vision、XHTTP、PQ 加密和 XUDP 互�
 
 `dirtls-reality-vision` 与 `reality-vision` 可以在 `transport.config.tcp-congestion` 中为每条连接选择拥塞控制，不修改全局 `sysctl`．省略该字段时，前者使用 `algorithm: bbr`，后者保留系统默认值．
 
-- BBRv3（`cb_bbr*`）有四档：`conservative`、`standard`、`aggressive` 和 `insane`．热启动使用按 `(scope, net_gen, peer IP)` 记录的发送与接收历史峰值．`prefer` 指定优先使用 `ebpf` 还是内核 `bbr`，两者互为回退．
+- BBRv3（`cb_bbr*`）有四档：`conservative`、`standard`、`aggressive` 和 `insane`．热启动使用按节点名、网络和对端 IP 记录的发送与接收历史峰值．`prefer` 指定优先使用 `ebpf` 还是内核 `bbr`，两者互为回退．
 - 固定速率 Brutal（`cb_brutal`）支持丢包补偿，可与内核 `tcp-brutal` 互为回退．
 - `bbr-overrides` 逐连接覆盖参数．参数经 `CBCC_OPT` 扩展结构写入每个套接字的 `BPF_MAP_TYPE_SK_STORAGE`（`cbcc_tune`），并在初始化时固化为快照．覆盖不会修改共享档位表，也不受后续 `ctl.py set` 影响．
 

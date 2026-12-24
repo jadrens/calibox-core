@@ -127,7 +127,10 @@ impl Dialers {
                     direct_lab_handlers.remove(&node.name);
                     direct_handlers.insert(
                         node.name.clone(),
-                        Arc::new(DirectDialer::new(resolver.clone(), direct_options, bind)),
+                        Arc::new(
+                            DirectDialer::new(resolver.clone(), direct_options, bind)
+                                .with_name(&node.name),
+                        ),
                     );
                 }
                 "direct-lab" => {
@@ -146,11 +149,14 @@ impl Dialers {
                     direct_handlers.remove(&node.name);
                     direct_lab_handlers.insert(
                         node.name.clone(),
-                        Arc::new(calibox_outbound::DirectLabDialer::new(
-                            resolver.clone(),
-                            lab_options,
-                            bind,
-                        )),
+                        Arc::new(
+                            calibox_outbound::DirectLabDialer::new(
+                                resolver.clone(),
+                                lab_options,
+                                bind,
+                            )
+                            .with_name(&node.name),
+                        ),
                     );
                 }
                 "reject" => {

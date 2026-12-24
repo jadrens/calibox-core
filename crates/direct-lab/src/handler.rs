@@ -144,6 +144,12 @@ impl DirectLab {
         }
     }
 
+    /// Keeps the path history of the node `name` across reloads and restarts.
+    pub fn with_name(mut self, name: &str) -> Self {
+        self.congestion = self.congestion.map(|c| c.with_name(name));
+        self
+    }
+
     pub fn options(&self) -> &DirectLabOptions {
         &self.options
     }
@@ -207,6 +213,12 @@ impl DirectLabDialer {
             bind,
             syn_bait,
         }
+    }
+
+    /// Keeps the path history of the node `name` across reloads and restarts.
+    pub fn with_name(mut self, name: &str) -> Self {
+        self.congestion = self.congestion.map(|c| c.with_name(name));
+        self
     }
 
     pub fn options(&self) -> &DirectLabOptions {

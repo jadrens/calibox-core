@@ -31,6 +31,6 @@ pub use socket::{
 };
 pub use tcp_cc::{
     BRUTAL_GAIN_RANGE, BRUTAL_RATE_RANGE, BbrOverrides, BbrProfile, CcImpl, TcpCongestion,
-    apply_tcp_congestion,
+    apply_tcp_congestion, congestion_scope,
 };
 pub use tcp_cc_config::TcpCongestionConfig;

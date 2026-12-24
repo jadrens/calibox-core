@@ -72,10 +72,10 @@ impl Listener {
                 let hy2: calibox_hy2::Inbound = node.decode()?;
                 Protocol::Hy2(Box::new(hy2.with_salamander_simd(salamander_simd)))
             }
-            "vless" => Protocol::Vless(Box::new(calibox_dirtls::Server::new_with_perf(
-                node.decode()?,
-                Some(adtp_perf),
-            )?)),
+            "vless" => Protocol::Vless(Box::new(
+                calibox_dirtls::Server::new_with_perf(node.decode()?, Some(adtp_perf))?
+                    .with_name(&node.name),
+            )),
             "wireguard" => Protocol::Wireguard(
                 Box::new(node.decode()?),
                 calibox_wireguard::tcp_buffer(perf.tun_tcp_buffer_bytes),
