@@ -1,4 +1,6 @@
 //! Cross-crate check through the actual CLI, DNS sockets, SOCKS5 and controller.
+mod common;
+
 use anyhow::{Result, ensure};
 use hickory_proto::{
     op::{Message, Query},
@@ -20,7 +22,7 @@ use tokio::{
 static STARTUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn reserve() -> Result<TcpListener> {
-    Ok(TcpListener::bind("127.0.0.1:0").await?)
+    Ok(common::listen().await?)
 }
 // DNS needs both transports on the same port. A free TCP port can be busy on UDP.
 async fn reserve_dns() -> Result<(TcpListener, UdpSocket)> {
@@ -825,7 +827,7 @@ async fn automatic_updates_run_on_interval_and_reload_schedule_with_fixed_source
         let dir = tempfile::tempdir()?;
         let payload = Arc::new(parking_lot::Mutex::new(build_ui_zip(b"<h1>auto-v1</h1>")));
         let hits = Arc::new(AtomicUsize::new(0));
-        let update_srv = TcpListener::bind("127.0.0.1:0").await?;
+        let update_srv = common::listen().await?;
         let update_addr = update_srv.local_addr()?;
         let srv_payload = payload.clone();
         let srv_hits = hits.clone();

@@ -1,4 +1,6 @@
 //! End-to-end sniffer verification through the actual CLI, SOCKS5 TCP/UDP, and controller API.
+mod common;
+
 use aes::Aes128;
 use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
 use aes_gcm::{AeadInPlace, Aes128Gcm, Nonce};
@@ -17,7 +19,7 @@ use tokio::{
 };
 
 async fn reserve() -> Result<TcpListener> {
-    Ok(TcpListener::bind("127.0.0.1:0").await?)
+    Ok(common::listen().await?)
 }
 
 async fn api(address: SocketAddr, method: &str, path: &str, body: &str) -> Result<String> {

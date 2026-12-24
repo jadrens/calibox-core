@@ -1,4 +1,6 @@
 //! Rules on where a connection came from and on its protocol, through a running core.
+mod common;
+
 use anyhow::{Context, Result, ensure};
 use std::{net::SocketAddr, time::Duration};
 use tokio::{
@@ -9,7 +11,7 @@ use tokio::{
 };
 
 async fn port() -> Result<u16> {
-    Ok(TcpListener::bind("127.0.0.1:0").await?.local_addr()?.port())
+    Ok(common::listen().await?.local_addr()?.port())
 }
 
 async fn socks(proxy: SocketAddr, user: Option<&str>, target: SocketAddr) -> Result<TcpStream> {
@@ -56,7 +58,7 @@ async fn routes_by_origin_and_protocol() -> Result<()> {
 async fn exercise() -> Result<()> {
     let (first, second, auth, api) = (port().await?, port().await?, port().await?, port().await?);
     let local = |port| SocketAddr::from(([127, 0, 0, 1], port));
-    let echo = TcpListener::bind("127.0.0.1:0").await?;
+    let echo = common::listen().await?;
     let target = echo.local_addr()?;
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = echo.accept().await {
