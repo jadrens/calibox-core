@@ -129,7 +129,9 @@ Stop calibox before you copy or delete a file. While it runs, a database also ha
 
 #### Private data
 
-`cert.db` and `tailscale.json` contain private keys, and only their owner can read them. The other files get the default permissions of the system, so other users of the computer can often read them. `capture.db` can contain passwords and cookies, and `stat.db` and `fakeip.db` show which domains were visited. To protect them, limit access to the directory, for example with `chmod 700`. With `capture.persist: false`, recorded requests are never written to disk.
+On Linux and Android, only the user that runs calibox can read these files. This also applies to files that an older version made readable for others, once calibox opens them. On Windows, they have the permissions of the directory.
+
+`cert.db` and `tailscale.json` contain private keys, `capture.db` can contain passwords and cookies, and `stat.db` and `fakeip.db` show which domains were visited. Keep this in mind for copies and backups. With `capture.persist: false`, recorded requests are never written to disk.
 
 #### Damaged files
 
@@ -138,7 +140,8 @@ Stop calibox before you copy or delete a file. While it runs, a database also ha
 | `select.db`, `config.db`, `history.db`, `stat.db` | The file is renamed to `<name>.corrupt` and a new one is created |
 | `mitm.db` | A warning. Hosts and rules from the API are off |
 | `capture.db` | A warning. Records are kept in memory only |
-| `route.db`, `cert.db` | Calibox does not start. Restore the file or delete it |
+| `cert.db` | A warning. [`mitm`](/docs/config/mitm/) is off, so HTTPS is neither decrypted nor rewritten. Restore the file, or delete it to get a new CA |
+| `route.db` | Calibox does not start. Restore the file or delete it |
 
 ## `config.on-unprivileged`
 
