@@ -30,7 +30,7 @@ From the innermost layer outwards:
 Plaintext ports (21/22/23/25/80/110/143/587/3306/5432/6379/11211/27017) and known server-first targets go straight to REALITY/Vision. Other flows wait up to `350 ms` for the `ClientHello` of the application, then take one of three paths:
 
 1. **Path A, direct splice.** The origin returns a TLS 1.3 `ServerHello`. The existing TCP connections are spliced directly, and the REALITY `target` is not dialed.
-2. **Path B, `UpgradeTag` in-place upgrade.** The origin returns a TLS 1.2 `ServerHello` or a `HelloRetryRequest`. The server sends a synthetic tagged `ServerHello` and upgrades the connection to REALITY TLS 1.3 in place. If the upgrade fails, REALITY is redialed.
+2. **Path B, `UpgradeTag` in-place upgrade.** The origin returns a TLS 1.2 `ServerHello` or a `HelloRetryRequest`. The server sends a synthetic tagged `ServerHello` and upgrades the connection to REALITY TLS 1.3 in place. If the upgrade fails, REALITY is redialed. If the server cannot reach the origin at all, it also upgrades in place and then ends the stream, so the client does not redial.
 3. **Path C, fallback and probing defense.** Valid clients open a Chrome 155 REALITY handshake. For invalid probes, the raw initial fragments are replayed to `target` or to a matching entry in `fallbacks`. PROXY protocol v1/v2 and `rxcap`/`txcap` rate caps are optional.
 
 ## Core Mechanisms

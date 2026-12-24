@@ -14,7 +14,7 @@ use crate::{
     vless, ws, xhttp,
 };
 use anyhow::{Result, ensure};
-use calibox_reality::{RealityServerConfig, RealityServerConnection};
+use calibox_reality::{RealityServerConfig, RealityServerConnection, in_place::InPlace};
 use calibox_transport::{Flow, Handler, Stream};
 use std::{
     collections::HashMap,
@@ -691,6 +691,26 @@ impl Server {
         }
     }
 
+    /// Tells the client that its target cannot be reached. A connection closed
+    /// without a ServerHello looks like a broken splice and makes the client
+    /// redial, so finish the in-place handshake and end the stream inside it.
+    async fn refuse_splice(
+        client: TcpStream,
+        hello: &[u8],
+        ephemeral: [u8; 32],
+        keys: Option<InPlace>,
+    ) {
+        let conn = keys.map(|keys| RealityServerConnection::in_place(hello, ephemeral, keys));
+        let Some(Ok(conn)) = conn else {
+            return close_gracefully(client).await;
+        };
+        if let Ok(Ok(stream)) =
+            timeout(HANDSHAKE, Connection::Server(conn).handshake(client)).await
+        {
+            close_gracefully(stream).await;
+        }
+    }
+
     async fn accept_reality(
         &self,
         r: &RealityServer,
@@ -727,7 +747,8 @@ impl Server {
                 let (mut stream, close) = match session {
                     Ok(session) => session,
                     Err(error) => {
-                        close_gracefully(client).await;
+                        Self::refuse_splice(client, hello_bytes, opened.ephemeral, opened.upgrade)
+                            .await;
                         return Err(error);
                     }
                 };
