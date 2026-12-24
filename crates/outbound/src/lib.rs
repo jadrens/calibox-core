@@ -2,15 +2,12 @@ use anyhow::{Result, bail, ensure};
 pub use calibox_direct_lab::{
     ClientHelloLayout, ClientHelloSplitPosition, DirectLab, DirectLabDialer, DirectLabOptions,
     DirectLabTcpStream, HttpCrlfPrefixOptions, HttpHostEvasionMode, HttpHostEvasionOptions,
-    MAX_HTTP_HEADER_LEN, MAX_SYN_BAIT_LEN, OobSendFn, QuicAckPrefixOptions,
-    QuicCryptoBogusFrameOptions, QuicCryptoSplitOptions, QuicDualSniOptions, QuicReservedBits,
-    QuicSniPunycodeHexOptions, QuicTransformAssociation, QuicTransformConfig, SplitPoint,
+    MAX_HTTP_HEADER_LEN, MAX_SYN_BAIT_LEN, OobSendFn, QuicCryptoBogusFrameOptions,
+    QuicCryptoSplitOptions, QuicTransformAssociation, QuicTransformConfig, SplitPoint,
     SynBaitOptions, SynBaitPayload, TcpOobOptions, TcpPipelineConfig, TcpSplitOptions,
-    TlsRecordClientHelloSplitOptions, TlsRecordSplitStream, TlsServerNameOptions,
-    TlsServerNameType, apply_http_crlf_prefix, apply_http_host_evasion, encode_punycode_hex_sni,
-    find_http_host_range, inspect_quic_initial_header, is_http_request, is_http_request_prefix,
-    resolve_tcp_cut_points, rewrite_client_hello_sni, rewrite_quic_initial_reserved_bits,
-    syn_bait, transform_client_hello_record, transform_http_request,
+    TlsRecordClientHelloSplitOptions, TlsRecordSplitStream, apply_http_crlf_prefix,
+    apply_http_host_evasion, decrypt_quic_initial, find_http_host_range, is_http_request,
+    is_http_request_prefix, resolve_tcp_cut_points, syn_bait, transform_http_request,
     transform_quic_initial_datagram,
 };
 use calibox_transport::{

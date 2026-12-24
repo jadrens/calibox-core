@@ -10,7 +10,7 @@ use crate::{
     },
     tls_split::{
         ClientHelloLayout, TlsRecordSplitStream, apply_offset, midsld_cut,
-        transform_client_hello_record,
+        split_client_hello_record,
     },
 };
 use rand::Rng;
@@ -285,8 +285,8 @@ fn build_drain_items(
 }
 
 fn plan_tls_client_hello(record: &[u8], cfg: &TcpPipelineConfig) -> Vec<DrainItem> {
-    let base_segments = if cfg.tls_server_name.is_some() || cfg.tls_record_split.enable {
-        transform_client_hello_record(record, cfg.tls_server_name, &cfg.tls_record_split)
+    let base_segments = if cfg.tls_record_split.enable {
+        split_client_hello_record(record, &cfg.tls_record_split)
     } else {
         vec![record.to_vec()]
     };
@@ -363,7 +363,7 @@ enum PipelineState {
 /// Unified userspace initial-payload DPI-evasion pipeline for TCP streams.
 ///
 /// Pipeline execution order:
-/// - TLS ClientHello: `tls-server-name` -> `tls-record-clienthello-split` -> `tcp-split` / `tcp-oob`
+/// - TLS ClientHello: `tls-record-clienthello-split` -> `tcp-split` / `tcp-oob`
 /// - Plaintext HTTP/1.x: `http-host-evasion` -> `http-crlf-prefix` -> `tcp-split` / `tcp-oob`
 /// - Other TCP: `tcp-split` (numeric/mid/random) / `tcp-oob` on the initial write chunk
 ///

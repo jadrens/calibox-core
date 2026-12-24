@@ -1,9 +1,6 @@
 use crate::{
-    config::{QuicReservedBits, QuicTransformConfig},
-    tls_split::{
-        ClientHelloLayout, build_sni_only_client_hello, encode_punycode_hex_sni,
-        remove_sni_from_handshake, resolve_cut_points, rewrite_sni_hostname_in_handshake,
-    },
+    config::QuicTransformConfig,
+    tls_split::{ClientHelloLayout, resolve_cut_points},
 };
 use aes::Aes128;
 use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
@@ -143,22 +140,6 @@ fn encode_crypto_frame(offset: u64, data: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(data);
 }
 
-fn encode_ack_frame(largest_acked: u64, out: &mut Vec<u8>) {
-    out.push(0x02);
-    encode_varint(largest_acked, out);
-    encode_varint(0, out); // ack_delay
-    if largest_acked >= 2 {
-        // Two single-packet ranges matching CCS26 kazakhstan strategy (RFC 9000 §19.3.1).
-        encode_varint(1, out); // ack_range_count
-        encode_varint(0, out); // first_ack_range
-        encode_varint(0, out); // gap
-        encode_varint(0, out); // ack_range_len
-    } else {
-        encode_varint(0, out); // ack_range_count
-        encode_varint(0, out); // first_ack_range
-    }
-}
-
 fn hp_mask(hp_key: &[u8; 16], sample: &[u8]) -> Option<[u8; 16]> {
     if sample.len() != 16 {
         return None;
@@ -273,7 +254,12 @@ fn parse_long_header(slice: &[u8]) -> Option<ParsedLong> {
     })
 }
 
-fn split_initial_frames(plaintext: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+/// Consecutive bytes of the CRYPTO stream and their offset.
+type CryptoRun = (usize, Vec<u8>);
+
+/// Returns the CRYPTO data and all other frames except PADDING. `None` if the packet does not have
+/// the start of a ClientHello.
+fn split_initial_frames(plaintext: &[u8]) -> Option<(Vec<CryptoRun>, Vec<u8>)> {
     let mut segments: Vec<(usize, &[u8])> = Vec::new();
     let mut other_frames = Vec::new();
     let mut pos = 0;
@@ -351,122 +337,103 @@ fn split_initial_frames(plaintext: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
         }
     }
 
-    if segments.is_empty() {
-        return None;
-    }
     segments.sort_by_key(|(offset, _)| *offset);
-    let mut crypto_stream = Vec::new();
+    // A ClientHello that does not fit into one packet can have gaps in each of them.
+    let mut runs: Vec<CryptoRun> = Vec::new();
     for (offset, data) in segments {
-        if offset > crypto_stream.len() {
-            break;
-        }
-        let end = offset + data.len();
-        if end > crypto_stream.len() {
-            let skip = crypto_stream.len() - offset;
-            crypto_stream.extend_from_slice(&data[skip..]);
+        match runs.last_mut() {
+            Some((start, run)) if offset <= *start + run.len() => {
+                let known = *start + run.len() - offset;
+                run.extend_from_slice(data.get(known..).unwrap_or_default());
+            }
+            _ => runs.push((offset, data.to_vec())),
         }
     }
-    if crypto_stream.is_empty() || crypto_stream[0] != 0x01 {
-        return None;
-    }
-    Some((crypto_stream, other_frames))
+    let (offset, start) = runs.first()?;
+    (*offset == 0 && start.first() == Some(&0x01)).then_some((runs, other_frames))
 }
 
-fn emit_crypto_with_optional_split(
-    base_offset: u64,
-    data: &[u8],
-    cfg: &QuicTransformConfig,
-    out: &mut Vec<u8>,
-) {
-    if cfg.crypto_split.enable {
+fn emit_client_hello(data: &[u8], cfg: &QuicTransformConfig, out: &mut Vec<u8>) {
+    let cuts = if cfg.crypto_split.enable {
         let layout = ClientHelloLayout::parse(data);
-        let cuts = resolve_cut_points(data, layout.as_ref(), &cfg.crypto_split.position);
-        if !cuts.is_empty() {
-            let mut start = 0usize;
-            for end in cuts.into_iter().chain(std::iter::once(data.len())) {
-                encode_crypto_frame(base_offset + start as u64, &data[start..end], out);
-                start = end;
-            }
-            return;
-        }
+        resolve_cut_points(data, layout.as_ref(), &cfg.crypto_split.position)
+    } else {
+        Vec::new()
+    };
+    let mut start = 0;
+    for end in cuts.into_iter().chain([data.len()]) {
+        encode_crypto_frame(start as u64, &data[start..end], out);
+        start = end;
     }
-    encode_crypto_frame(base_offset, data, out);
 }
 
 fn rebuild_initial_payload(plaintext: &[u8], cfg: &QuicTransformConfig) -> Option<Vec<u8>> {
-    if !cfg.has_frame_transforms() {
-        return None;
-    }
-    let (crypto_stream, other_frames) = split_initial_frames(plaintext)?;
-
+    let (runs, other_frames) = split_initial_frames(plaintext)?;
     let mut out = Vec::with_capacity(plaintext.len() + 128);
-
-    // 1. Optional ACK prefix frame
-    if cfg.ack_prefix.enable {
-        encode_ack_frame(cfg.ack_prefix.largest_acked, &mut out);
-    }
-
-    // 2. Preserved non-CRYPTO / non-PADDING frames
     out.extend_from_slice(&other_frames);
 
-    // 3. Optional leading PADDING
-    let leading_pad = if cfg.dualsni.enable {
-        cfg.dualsni.leading_padding.max(cfg.crypto_split.leading_padding)
-    } else if cfg.crypto_split.enable {
-        cfg.crypto_split.leading_padding
-    } else {
-        0
-    };
-    if leading_pad > 0 {
-        out.resize(out.len() + leading_pad, 0x00);
+    if cfg.crypto_split.enable {
+        out.resize(out.len() + cfg.crypto_split.leading_padding, 0x00);
     }
-
-    // 4. Optional bogus high-offset CRYPTO frame (mutually exclusive with crypto-split)
+    // Not together with crypto-split.
     if cfg.bogus_frame.enable {
         let zeros = vec![0u8; cfg.bogus_frame.length];
         encode_crypto_frame(cfg.bogus_frame.offset, &zeros, &mut out);
-        if cfg.bogus_frame.padding > 0 {
-            out.resize(out.len() + cfg.bogus_frame.padding, 0x00);
-        }
+        out.resize(out.len() + cfg.bogus_frame.padding, 0x00);
     }
 
-    // 5. Primary CRYPTO frame(s)
-    if cfg.dualsni.enable {
-        if let Some((ch_no_sni, orig_sni)) = remove_sni_from_handshake(&crypto_stream) {
-            encode_crypto_frame(0, &ch_no_sni, &mut out);
-            if cfg.dualsni.gap > 0 {
-                out.resize(out.len() + cfg.dualsni.gap, 0x00);
-            }
-            // When both dualsni and punycode-hex are enabled, rewrite the SECOND ClientHello's SNI.
-            let second_sni = if cfg.sni_punycode_hex.enable {
-                encode_punycode_hex_sni(&orig_sni)
-            } else {
-                orig_sni
-            };
-            let ch_second = build_sni_only_client_hello(&second_sni);
-            let base_offset = (ch_no_sni.len() + cfg.dualsni.gap) as u64;
-            emit_crypto_with_optional_split(base_offset, &ch_second, cfg, &mut out);
-        } else {
-            // Fallback if original ClientHello has no SNI extension.
-            emit_crypto_with_optional_split(0, &crypto_stream, cfg, &mut out);
-        }
-    } else {
-        let ch = if cfg.sni_punycode_hex.enable {
-            ClientHelloLayout::parse(&crypto_stream)
-                .and_then(|l| l.sni_range)
-                .and_then(|r| std::str::from_utf8(crypto_stream.get(r)?).ok().map(str::to_owned))
-                .and_then(|orig| {
-                    let encoded = encode_punycode_hex_sni(&orig);
-                    rewrite_sni_hostname_in_handshake(&crypto_stream, &encoded)
-                })
-                .unwrap_or(crypto_stream)
-        } else {
-            crypto_stream
-        };
-        emit_crypto_with_optional_split(0, &ch, cfg, &mut out);
+    let ((_, start), rest) = runs.split_first()?;
+    emit_client_hello(start, cfg, &mut out);
+    for (offset, data) in rest {
+        encode_crypto_frame(*offset as u64, data, &mut out);
     }
-
     Some(out)
+}
+
+/// An Initial packet without its protection.
+struct Opened {
+    first: u8,
+    pn_bytes: [u8; 4],
+    pn_len: usize,
+    nonce: [u8; 12],
+    aead: Aes128Gcm,
+    plaintext: Vec<u8>,
+}
+
+/// `None` if the packet is not a valid client Initial.
+fn open_initial(packet: &[u8], pn_offset: usize, keys: &InitialKeys) -> Option<Opened> {
+    let sample_start = pn_offset.checked_add(4)?;
+    let mask = hp_mask(&keys.hp_key, packet.get(sample_start..sample_start.checked_add(16)?)?)?;
+    let first = packet[0] ^ (mask[0] & 0x0f);
+    let pn_len = usize::from(first & 0x03) + 1;
+    let ciphertext_start = pn_offset + pn_len;
+    if ciphertext_start + AEAD_TAG_LEN > packet.len() {
+        return None;
+    }
+
+    let mut header = packet[..ciphertext_start].to_vec();
+    header[0] = first;
+    let mut pn_bytes = [0u8; 4];
+    let mut pn = 0u64;
+    for i in 0..pn_len {
+        let byte = packet[pn_offset + i] ^ mask[1 + i];
+        header[pn_offset + i] = byte;
+        pn_bytes[i] = byte;
+        pn = (pn << 8) | u64::from(byte);
+    }
+
+    let nonce = build_nonce(&keys.iv, pn);
+    let (ciphertext, tag) = packet[ciphertext_start..].split_at(packet.len() - ciphertext_start - AEAD_TAG_LEN);
+    let mut plaintext = ciphertext.to_vec();
+    let aead = Aes128Gcm::new_from_slice(&keys.key).ok()?;
+    aead.decrypt_in_place_detached(
+        Nonce::from_slice(&nonce),
+        &header,
+        &mut plaintext,
+        Tag::from_slice(tag),
+    )
+    .ok()?;
+    Some(Opened { first, pn_bytes, pn_len, nonce, aead, plaintext })
 }
 
 fn transform_single_initial(
@@ -476,92 +443,35 @@ fn transform_single_initial(
     keys: &InitialKeys,
     cfg: &QuicTransformConfig,
 ) -> Option<Vec<u8>> {
-    let sample_start = pn_offset.checked_add(4)?;
-    let sample_end = sample_start.checked_add(16)?;
-    let mask = hp_mask(&keys.hp_key, packet.get(sample_start..sample_end)?)?;
+    let Opened { first, pn_bytes, pn_len, nonce, aead, plaintext } =
+        open_initial(packet, pn_offset, keys)?;
+    let mut new_payload = rebuild_initial_payload(&plaintext, cfg)?;
 
-    let unmasked_first = packet[0] ^ (mask[0] & 0x0f);
-    let pn_len = ((unmasked_first & 0x03) as usize) + 1;
-    if pn_offset + pn_len + AEAD_TAG_LEN > packet.len() {
-        return None;
-    }
-
-    let desired_first = match cfg.reserved_bits {
-        Some(bits) => (unmasked_first & !0x0c) | bits.header_mask(),
-        None => unmasked_first,
-    };
-    let reserved_changed = desired_first != unmasked_first;
-    if !reserved_changed && !cfg.has_frame_transforms() {
-        return None;
-    }
-
-    let mut orig_header = packet[..pn_offset + pn_len].to_vec();
-    orig_header[0] = unmasked_first;
-    let mut pn_bytes = [0u8; 4];
-    let mut pn: u64 = 0;
-    for i in 0..pn_len {
-        let b = packet[pn_offset + i] ^ mask[1 + i];
-        orig_header[pn_offset + i] = b;
-        pn_bytes[i] = b;
-        pn = (pn << 8) | u64::from(b);
-    }
-
-    let nonce = build_nonce(&keys.iv, pn);
-    let ciphertext_start = pn_offset + pn_len;
-    let tag_start = packet.len() - AEAD_TAG_LEN;
-    let mut orig_plaintext = packet[ciphertext_start..tag_start].to_vec();
-    let tag = Tag::from_slice(&packet[tag_start..]);
-
-    let aead = Aes128Gcm::new_from_slice(&keys.key).ok()?;
-    aead.decrypt_in_place_detached(
-        Nonce::from_slice(&nonce),
-        &orig_header,
-        &mut orig_plaintext,
-        tag,
-    )
-    .ok()?;
-
-    let rebuilt = rebuild_initial_payload(&orig_plaintext, cfg);
-    if !reserved_changed && rebuilt.is_none() {
-        return None;
-    }
-
-    let (mut new_payload, new_header, new_pn_offset) = match rebuilt {
-        None => {
-            // Only reserved bits changed: keep the exact original Length varint and payload bytes.
-            let mut header = orig_header;
-            header[0] = desired_first;
-            (orig_plaintext, header, pn_offset)
+    // Pad trailing zeroes when shorter than the original packet (e.g. preserving 1200B minimum).
+    let field_len = (pn_len + new_payload.len() + AEAD_TAG_LEN) as u64;
+    let total = len_varint_offset + varint_len(field_len) + field_len as usize;
+    if total < packet.len() {
+        let needed = packet.len() - total;
+        new_payload.resize(new_payload.len() + needed, 0x00);
+        // Re-check once in case varint length grew (e.g. 1 -> 2 bytes).
+        let new_field_len = (pn_len + new_payload.len() + AEAD_TAG_LEN) as u64;
+        let new_total =
+            len_varint_offset + varint_len(new_field_len) + new_field_len as usize;
+        if new_total > packet.len() {
+            let trim = new_total - packet.len();
+            let keep = new_payload.len().saturating_sub(trim);
+            new_payload.truncate(keep);
         }
-        Some(mut new_payload) => {
-            // Pad trailing zeroes when shorter than the original packet (e.g. preserving 1200B minimum).
-            let field_len = (pn_len + new_payload.len() + AEAD_TAG_LEN) as u64;
-            let total = len_varint_offset + varint_len(field_len) + field_len as usize;
-            if total < packet.len() {
-                let needed = packet.len() - total;
-                new_payload.resize(new_payload.len() + needed, 0x00);
-                // Re-check once in case varint length grew (e.g. 1 -> 2 bytes).
-                let new_field_len = (pn_len + new_payload.len() + AEAD_TAG_LEN) as u64;
-                let new_total =
-                    len_varint_offset + varint_len(new_field_len) + new_field_len as usize;
-                if new_total > packet.len() {
-                    let trim = new_total - packet.len();
-                    let keep = new_payload.len().saturating_sub(trim);
-                    new_payload.truncate(keep);
-                }
-            }
+    }
 
-            let new_field_len = (pn_len + new_payload.len() + AEAD_TAG_LEN) as u64;
-            let mut header =
-                Vec::with_capacity(len_varint_offset + varint_len(new_field_len) + pn_len);
-            header.extend_from_slice(&packet[..len_varint_offset]);
-            header[0] = desired_first;
-            encode_varint(new_field_len, &mut header);
-            let pn_off = header.len();
-            header.extend_from_slice(&pn_bytes[..pn_len]);
-            (new_payload, header, pn_off)
-        }
-    };
+    let new_field_len = (pn_len + new_payload.len() + AEAD_TAG_LEN) as u64;
+    let mut new_header =
+        Vec::with_capacity(len_varint_offset + varint_len(new_field_len) + pn_len);
+    new_header.extend_from_slice(&packet[..len_varint_offset]);
+    new_header[0] = first;
+    encode_varint(new_field_len, &mut new_header);
+    let new_pn_offset = new_header.len();
+    new_header.extend_from_slice(&pn_bytes[..pn_len]);
 
     let new_tag = aead
         .encrypt_in_place_detached(Nonce::from_slice(&nonce), &new_header, &mut new_payload)
@@ -582,7 +492,7 @@ fn transform_single_initial(
     Some(out)
 }
 
-/// Applies all enabled QUIC Initial transformations (frame layout + reserved bits) to every valid
+/// Applies all enabled QUIC Initial transformations to every valid
 /// client QUIC v1/v2 Initial packet in `datagram` (including coalesced datagrams).
 pub fn transform_quic_initial_datagram(datagram: &[u8], cfg: &QuicTransformConfig) -> Vec<u8> {
     if !cfg.is_active() {
@@ -646,59 +556,12 @@ pub fn transform_quic_initial_datagram(datagram: &[u8], cfg: &QuicTransformConfi
     }
 }
 
-/// Convenience helper that only rewrites the 2 reserved bits (`0x0c`) in client QUIC v1/v2 Initial packets.
-pub fn rewrite_quic_initial_reserved_bits(datagram: &[u8], bits: QuicReservedBits) -> Vec<u8> {
-    let cfg = QuicTransformConfig {
-        reserved_bits: Some(bits),
-        ..Default::default()
-    };
-    transform_quic_initial_datagram(datagram, &cfg)
-}
-
-/// Removes header protection and verifies the AEAD tag of a client QUIC v1/v2 Initial packet,
-/// returning its 2-bit reserved field (`0..=3`) and decrypted payload.
-pub fn inspect_quic_initial_header(packet: &[u8]) -> Option<(u8, Vec<u8>)> {
-    let ParsedLong::Initial {
-        packet_end,
-        pn_offset,
-        keys,
-        ..
-    } = parse_long_header(packet)?
-    else {
+/// The frames of a client QUIC v1/v2 Initial packet, if its AEAD tag is valid.
+pub fn decrypt_quic_initial(packet: &[u8]) -> Option<Vec<u8>> {
+    let ParsedLong::Initial { packet_end, pn_offset, keys, .. } = parse_long_header(packet)? else {
         return None;
     };
-    let pkt = &packet[..packet_end];
-    let sample_start = pn_offset.checked_add(4)?;
-    let sample_end = sample_start.checked_add(16)?;
-    let mask = hp_mask(&keys.hp_key, pkt.get(sample_start..sample_end)?)?;
-
-    let unmasked_first = pkt[0] ^ (mask[0] & 0x0f);
-    let pn_len = ((unmasked_first & 0x03) as usize) + 1;
-    if pn_offset + pn_len + AEAD_TAG_LEN > pkt.len() {
-        return None;
-    }
-
-    let mut header = pkt[..pn_offset + pn_len].to_vec();
-    header[0] = unmasked_first;
-    let mut pn: u64 = 0;
-    for i in 0..pn_len {
-        let b = pkt[pn_offset + i] ^ mask[1 + i];
-        header[pn_offset + i] = b;
-        pn = (pn << 8) | u64::from(b);
-    }
-
-    let nonce = build_nonce(&keys.iv, pn);
-    let ciphertext_start = pn_offset + pn_len;
-    let tag_start = pkt.len() - AEAD_TAG_LEN;
-    let mut plaintext = pkt[ciphertext_start..tag_start].to_vec();
-    let tag = Tag::from_slice(&pkt[tag_start..]);
-
-    let aead = Aes128Gcm::new_from_slice(&keys.key).ok()?;
-    aead.decrypt_in_place_detached(Nonce::from_slice(&nonce), &header, &mut plaintext, tag)
-        .ok()?;
-
-    let reserved_bits = (unmasked_first & 0x0c) >> 2;
-    Some((reserved_bits, plaintext))
+    Some(open_initial(&packet[..packet_end], pn_offset, &keys)?.plaintext)
 }
 
 struct QuicTransformSend {
@@ -721,16 +584,6 @@ pub struct QuicTransformAssociation {
 }
 
 impl QuicTransformAssociation {
-    pub fn new(inner: Association, reserved_bits: QuicReservedBits) -> Self {
-        Self::with_config(
-            inner,
-            QuicTransformConfig {
-                reserved_bits: Some(reserved_bits),
-                ..Default::default()
-            },
-        )
-    }
-
     pub fn with_config(inner: Association, cfg: QuicTransformConfig) -> Self {
         Self { inner, cfg }
     }

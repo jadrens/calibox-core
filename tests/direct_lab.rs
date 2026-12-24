@@ -375,77 +375,6 @@ route:
         .await?;
     ensure!(!status.success(), "expected bogus split position to fail");
 
-    let missing_sni_type = dir.path().join("missing_sni_type.yaml");
-    std::fs::write(
-        &missing_sni_type,
-        r#"
-inbounds:
-  - name: local
-    type: socks5
-    listen: '127.0.0.1:18080'
-outbounds:
-  - name: LAB
-    type: direct-lab
-    tls-server-name:
-      enable: true
-route:
-  - MATCH,LAB
-"#,
-    )?;
-    let status = Command::new(env!("CARGO_BIN_EXE_calibox-core"))
-        .args(["--check", "-c"])
-        .arg(&missing_sni_type)
-        .status()
-        .await?;
-    ensure!(!status.success(), "expected missing tls-server-name.type to fail");
-
-    let invalid_sni_type = dir.path().join("invalid_sni_type.yaml");
-    std::fs::write(
-        &invalid_sni_type,
-        r#"
-inbounds:
-  - name: local
-    type: socks5
-    listen: '127.0.0.1:18080'
-outbounds:
-  - name: LAB
-    type: direct-lab
-    tls-server-name:
-      type: invalid
-route:
-  - MATCH,LAB
-"#,
-    )?;
-    let status = Command::new(env!("CARGO_BIN_EXE_calibox-core"))
-        .args(["--check", "-c"])
-        .arg(&invalid_sni_type)
-        .status()
-        .await?;
-    ensure!(!status.success(), "expected invalid tls-server-name.type to fail");
-
-    let invalid_quic_bits = dir.path().join("invalid_quic_bits.yaml");
-    std::fs::write(
-        &invalid_quic_bits,
-        r#"
-inbounds:
-  - name: local
-    type: socks5
-    listen: '127.0.0.1:18080'
-outbounds:
-  - name: LAB
-    type: direct-lab
-    quic-reserved-bits: 22
-route:
-  - MATCH,LAB
-"#,
-    )?;
-    let status = Command::new(env!("CARGO_BIN_EXE_calibox-core"))
-        .args(["--check", "-c"])
-        .arg(&invalid_quic_bits)
-        .status()
-        .await?;
-    ensure!(!status.success(), "expected invalid quic-reserved-bits to fail");
-
     let mutex_quic = dir.path().join("mutex_quic.yaml");
     std::fs::write(
         &mutex_quic,
@@ -478,7 +407,7 @@ route:
 }
 
 #[tokio::test]
-async fn direct_lab_rewrites_sni_before_splitting_clienthello_on_wire() -> Result<()> {
+async fn direct_lab_keeps_the_sni_when_splitting_clienthello() -> Result<()> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let client_cfg = Arc::new(
         ClientConfig::builder_with_provider(provider)
@@ -569,21 +498,21 @@ route:
         res
     }
 
-    // 1. append-point + sni-mid split: >= 2 records and reassembled SNI ends with '.'
-    let captured_append = capture_client_hello(
-        client_cfg.clone(),
-        "    tls-server-name:\n      type: append-point\n    tls-record-clienthello-split:\n      enable: true\n      position: sni-mid",
+    // At least 2 records with the same ClientHello.
+    let captured = capture_client_hello(
+        client_cfg,
+        "    tls-record-clienthello-split:\n      enable: true\n      position: sni-mid",
     )
     .await?;
     let mut pos = 0;
     let mut rec_count = 0;
     let mut reassembled = Vec::new();
-    while pos + 5 <= captured_append.len() && captured_append[pos] == 0x16 {
-        let len = u16::from_be_bytes([captured_append[pos + 3], captured_append[pos + 4]]) as usize;
-        if pos + 5 + len > captured_append.len() {
+    while pos + 5 <= captured.len() && captured[pos] == 0x16 {
+        let len = u16::from_be_bytes([captured[pos + 3], captured[pos + 4]]) as usize;
+        if pos + 5 + len > captured.len() {
             break;
         }
-        reassembled.extend_from_slice(&captured_append[pos + 5..pos + 5 + len]);
+        reassembled.extend_from_slice(&captured[pos + 5..pos + 5 + len]);
         rec_count += 1;
         pos += 5 + len;
     }
@@ -592,30 +521,15 @@ route:
         .ok_or_else(|| anyhow::anyhow!("failed to parse reassembled ClientHello"))?;
     let sni_range = layout
         .sni_range
-        .ok_or_else(|| anyhow::anyhow!("missing SNI after append-point"))?;
+        .ok_or_else(|| anyhow::anyhow!("missing SNI"))?;
     ensure!(
-        &reassembled[sni_range] == b"lab.example.com.",
-        "expected trailing-dot SNI after rewrite+split"
+        &reassembled[sni_range] == b"lab.example.com",
+        "the SNI should not change"
     );
-
-    // 2. remove only: rustls Acceptor parses ClientHello with server_name() == None
-    let captured_remove = capture_client_hello(
-        client_cfg,
-        "    tls-server-name:\n      type: remove",
-    )
-    .await?;
-    let mut acceptor = rustls::server::Acceptor::default();
-    let mut cursor = std::io::Cursor::new(&captured_remove);
-    acceptor.read_tls(&mut cursor)?;
-    let accepted = acceptor
-        .accept()
-        .map_err(|(e, _)| e)?
-        .ok_or_else(|| anyhow::anyhow!("incomplete ClientHello"))?;
-    assert_eq!(accepted.client_hello().server_name(), None);
     Ok(())
 }
 
-fn build_quic_v1_initial(dcid: &[u8], reserved_bits: u8, pn: u64, payload: &[u8]) -> Vec<u8> {
+fn build_quic_v1_initial(dcid: &[u8], pn: u64, payload: &[u8]) -> Vec<u8> {
     use aes::Aes128;
     use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
     use aes_gcm::{AeadInPlace, Aes128Gcm, Nonce};
@@ -647,7 +561,7 @@ fn build_quic_v1_initial(dcid: &[u8], reserved_bits: u8, pn: u64, payload: &[u8]
     expand(&client, b"quic hp", &mut hp_key);
 
     let pn_len = 2usize;
-    let first = 0xc0 | ((reserved_bits & 0x03) << 2) | ((pn_len as u8) - 1);
+    let first = 0xc0 | ((pn_len as u8) - 1);
     let payload_len = pn_len + payload.len() + 16;
     let mut header = Vec::new();
     header.push(first);
@@ -688,7 +602,7 @@ fn build_quic_v1_initial(dcid: &[u8], reserved_bits: u8, pn: u64, payload: &[u8]
 }
 
 #[tokio::test]
-async fn direct_lab_rewrites_quic_initial_reserved_bits_via_socks5_udp() -> Result<()> {
+async fn direct_lab_splits_quic_client_hello_via_socks5_udp() -> Result<()> {
     let socks_l = TcpListener::bind("127.0.0.1:0").await?;
     let api_l = TcpListener::bind("127.0.0.1:0").await?;
     let socks_addr = socks_l.local_addr()?;
@@ -716,98 +630,6 @@ inbounds:
 outbounds:
   - name: LAB
     type: direct-lab
-    quic-reserved-bits: 11
-route:
-  - MATCH,LAB
-"#
-        ),
-    )?;
-
-    let mut child = Command::new(env!("CARGO_BIN_EXE_calibox-core"))
-        .arg("-c")
-        .arg(&config_path)
-        .kill_on_drop(true)
-        .spawn()?;
-
-    let res: Result<()> = timeout(WAIT, async {
-        wait_for_api(api_addr).await?;
-
-        // Establish SOCKS5 UDP ASSOCIATE.
-        let mut ctl = TcpStream::connect(socks_addr).await?;
-        ctl.write_all(&[0x05, 0x01, 0x00]).await?;
-        let mut auth = [0u8; 2];
-        ctl.read_exact(&mut auth).await?;
-        ensure!(auth == [0x05, 0x00]);
-        ctl.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-            .await?;
-        let mut resp = [0u8; 10];
-        ctl.read_exact(&mut resp).await?;
-        ensure!(resp[0] == 0x05 && resp[1] == 0x00);
-        let relay_ip = std::net::Ipv4Addr::new(resp[4], resp[5], resp[6], resp[7]);
-        let relay_port = u16::from_be_bytes([resp[8], resp[9]]);
-        let relay_addr = SocketAddr::from((relay_ip, relay_port));
-
-        let client_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
-        let dcid = [0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11];
-        let payload = [0x06, 0x00, 0x05, b'h', b'e', b'l', b'l', b'o', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        let initial = build_quic_v1_initial(&dcid, 0b00, 9, &payload);
-
-        let mut frame = vec![0x00, 0x00, 0x00, 0x01, 127, 0, 0, 1];
-        frame.extend_from_slice(&target_port.to_be_bytes());
-        frame.extend_from_slice(&initial);
-        client_udp.send_to(&frame, relay_addr).await?;
-
-        let mut rx_buf = [0u8; 2048];
-        let (n, src) = target.recv_from(&mut rx_buf).await?;
-        let (bits, decoded) = calibox_outbound::inspect_quic_initial_header(&rx_buf[..n])
-            .ok_or_else(|| anyhow::anyhow!("target failed to verify rewritten QUIC Initial"))?;
-        assert_eq!(bits, 0b11);
-        assert_eq!(decoded, payload);
-
-        target.send_to(b"PONG", src).await?;
-        let (rn, _) = client_udp.recv_from(&mut rx_buf).await?;
-        ensure!(&rx_buf[10..rn] == b"PONG", "unexpected UDP reply");
-        Ok(())
-    })
-    .await?;
-
-    let _ = child.kill().await;
-    res
-}
-
-#[tokio::test]
-async fn direct_lab_applies_combined_quic_frame_transforms_via_socks5_udp() -> Result<()> {
-    let socks_l = TcpListener::bind("127.0.0.1:0").await?;
-    let api_l = TcpListener::bind("127.0.0.1:0").await?;
-    let socks_addr = socks_l.local_addr()?;
-    let api_addr = api_l.local_addr()?;
-    drop((socks_l, api_l));
-
-    let target = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
-    let target_port = target.local_addr()?.port();
-
-    let dir = tempfile::tempdir()?;
-    let config_path = dir.path().join("config.yaml");
-    std::fs::write(
-        &config_path,
-        format!(
-            r#"
-api:
-  enable: true
-  listen: {api_addr}
-dns:
-  enable: false
-inbounds:
-  - name: local
-    type: socks5
-    listen: {socks_addr}
-outbounds:
-  - name: LAB
-    type: direct-lab
-    quic-reserved-bits: 11
-    quic-ack-perfix: true
-    quic-dualsni: true
-    quic-sni-punycode-hex: true
     quic-crypto-split:
       enable: true
       position: sni-mid
@@ -870,7 +692,7 @@ route:
         payload.resize(1170, 0x00);
 
         let dcid = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
-        let initial = build_quic_v1_initial(&dcid, 0b00, 3, &payload);
+        let initial = build_quic_v1_initial(&dcid, 3, &payload);
 
         let client_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
         let mut frame = vec![0x00, 0x00, 0x00, 0x01, 127, 0, 0, 1];
@@ -880,22 +702,17 @@ route:
 
         let mut rx_buf = [0u8; 4096];
         let (n, _) = target.recv_from(&mut rx_buf).await?;
-        let (bits, pt) = calibox_outbound::inspect_quic_initial_header(&rx_buf[..n])
+        let pt = calibox_outbound::decrypt_quic_initial(&rx_buf[..n])
             .ok_or_else(|| anyhow::anyhow!("target failed to verify transformed QUIC Initial"))?;
-        assert_eq!(bits, 0b11);
-        assert_eq!(pt[0], 0x02); // ACK prefix frame first
-        let encoded_sni = b"xn--636c6f7564666c6172652e636f6d";
         ensure!(
-            pt.windows(b"cloudflare.com".len()).all(|w| w != b"cloudflare.com"),
-            "plaintext SNI should not appear after dualsni + punycode-hex"
+            pt.windows(host.len()).all(|w| w != host),
+            "the SNI should not appear in one piece"
         );
-        // The second ClientHello is split at sni-mid, so the encoded SNI spans two CRYPTO frames.
-        let half1 = &encoded_sni[..encoded_sni.len() / 2];
-        let half2 = &encoded_sni[encoded_sni.len() / 2..];
+        let (half1, half2) = host.split_at(host.len() / 2);
         ensure!(
             pt.windows(half1.len()).any(|w| w == half1)
                 && pt.windows(half2.len()).any(|w| w == half2),
-            "expected punycode-hex SNI split across CRYPTO frames"
+            "expected both halves of the SNI"
         );
         Ok(())
     })
