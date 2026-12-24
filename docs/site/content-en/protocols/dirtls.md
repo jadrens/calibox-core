@@ -49,6 +49,6 @@ Plaintext ports (21/22/23/25/80/110/143/587/3306/5432/6379/11211/27017) and know
 - `cb_brutal` is a fixed-rate Brutal with loss-compensated pacing. It and the kernel `tcp-brutal` fall back to each other.
 - `bbr-overrides` applies to a single socket. The values are written to `BPF_MAP_TYPE_SK_STORAGE` (`cbcc_tune`) through the extended `CBCC_OPT` and snapshotted at init. Shared profile tables are not changed, and later `ctl.py set` calls have no effect on the socket.
 
-See [`tcp-congestion`](/docs/config/inbounds/vless/#transport-config-tcp-congestion) and `tools/tcp-cc/README.md` for all fields and the 20 override keys.
+See [`tcp-congestion`](/docs/config/inbounds/vless/#transport-config-tcp-congestion) and `tools/tcp-cc/README.md` for all fields and the 23 override keys.
 
 See [Overview](/docs/config/overview/), [inbounds](/docs/config/inbounds/), and [outbounds](/docs/config/outbounds/) for YAML syntax.

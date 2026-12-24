@@ -7,9 +7,10 @@ sidebar_position: 1
 
 ```sh
 calibox-core [-c config.yaml] [-d workdir] [-ext-ctl addr] [--check]
+calibox-core convert [options] [input]
 ```
 
-Without options, `calibox-core` runs in the foreground and reads `config.yaml` from the current directory.
+Without options, `calibox-core` runs in the foreground and reads `config.yaml` from the current directory. `convert` is described [below](#converting-a-configuration).
 
 ## Options
 
@@ -23,6 +24,11 @@ Without options, `calibox-core` runs in the foreground and reads `config.yaml` f
 | `-h`, `--help` | Print the usage and exit. |
 
 Write each option and its value as separate arguments. `--config=config.yaml` and combined short options are rejected.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Normal stop, valid configuration with `--check`, or successful `convert` |
+| `1` | Any error, such as an unknown option, an invalid configuration or a failed start |
 
 ### `-d`
 
@@ -56,7 +62,14 @@ calibox-core --check -c config.yaml
 A valid configuration prints `configuration valid` and exits with `0`. Otherwise the error is printed to stderr and the exit code is `1`:
 
 ```text
-Error: invalid YAML configuration at line 2, column 41: inbounds[0].listen: invalid socket address syntax
+Error: invalid YAML configuration at line 2, column 9: config.mode: unknown variant `glob`, expected one of `rule`, `global`, `direct`
+```
+
+The check also tests the privileges that the configuration needs, so run it as the same user and with the same capabilities as the service. What happens if one is missing depends on [`on-unprivileged`](/docs/config/config/#config-on-unprivileged): with `error`, the check fails; with a fallback, the change is printed as a warning and the exit code stays `0`:
+
+```text
+Warnings (1 privilege degradation(s)):
+  [WARN priv.port.remap] inbound:web: inbound 'web' remapped from privileged port 127.0.0.1:443 to 127.0.0.1:28443
 ```
 
 > Note: `--check` does not open listening ports, so a port that is already in use is only reported at startup.
@@ -67,24 +80,35 @@ Error: invalid YAML configuration at line 2, column 41: inbounds[0].listen: inva
 calibox-core convert -o config.yaml profile.json
 ```
 
-Converts a Clash (Mihomo), Xray or sing-box configuration, detecting the format. The input is a file, or standard input if it is missing or `-`. The result is validated before it is written, and an output file is readable only by its owner.
+Converts a Clash (Mihomo), Xray or sing-box configuration, detecting the format. The input is one file, or standard input if it is missing or `-`. The result is validated before it is written. An existing output file is replaced, and only its owner can read it.
 
 | Option | Description |
 | --- | --- |
 | `-o`, `--output <path>` | Write to a file instead of standard output. |
-| `--from <format>` | `clash`, `xray`, `sing-box` or `calibox`. Detected by default. |
+| `--from <format>` | `auto`, `clash`, `xray`, `sing-box` or `calibox`. Default: `auto`, which detects the format. |
 | `--work-dir <dir>` | Where `RULE-SET` and `LUA` files are looked up. Without it these rules are left out. |
 | `--vpn` | For unprivileged use behind an Android VPN: no ports below `1024` and no TPROXY. |
 | `--no-defaults` | Do not add a missing controller, DNS servers or groups. |
 | `--no-ipv6` | Turn off IPv6 in DNS. |
+| `-h`, `--help` | Print the usage and exit. |
 
-Anything the core does not support is left out and reported on stderr as a `warning:` line, for example VMess, Trojan and TUIC nodes, gRPC transports, and REALITY without Vision. A node whose upstream hop is left out is left out too, rather than dialed directly. Automatic groups (`url-test`, `urltest`, balancers) become `select` groups. TUN settings are not converted.
+Some parts of the input change:
+
+| Input | Result |
+| --- | --- |
+| VMess, Trojan and TUIC nodes, gRPC transports, and other things the core does not support | Left out |
+| REALITY without Vision, in Xray and sing-box files | Left out |
+| A node whose upstream hop is left out | Left out too, not dialed directly |
+| Automatic groups (`url-test`, `urltest`, balancers) | `select` groups |
+| TUN settings | Not converted |
+
+What is left out is reported on stderr in `warning:` lines. If no supported node remains, nothing is written and the exit code is `1`.
 
 ## Signals
 
 | Signal | Action |
 | --- | --- |
-| `SIGHUP` | Reload the configuration file (Unix only). If the new file is invalid, the error is logged and the current configuration stays in use. |
+| `SIGHUP` | Reload the configuration file (Unix only). If the new file is invalid, the error is logged and the current configuration stays in use. Ignored if the TUN device comes from the host system. |
 | `SIGTERM`, `SIGINT` (`Ctrl+C`) | Shut down. |
 
 ```sh
@@ -93,8 +117,9 @@ kill -HUP "$(pidof calibox-core)"
 
 ## Environment Variables
 
-**`RUST_LOG`**
-
-Log filter for terminal output, such as `debug` or `info,calibox=debug`. It overrides [`config.log-level`](/docs/config/config/).
+| Variable | Description |
+| --- | --- |
+| `RUST_LOG` | Log filter for terminal output, such as `debug` or `info,calibox=debug`. It is used instead of [`config.log-level`](/docs/config/config/). [`GET /logs`](/docs/other/webapi/streams/#get-logs) is not affected. |
+| `CALIBOX_TUN_FD` | File descriptor of an open TUN device. It is used instead of [`file-descriptor`](/docs/config/tun/) and requires `proxy.tun`. |
 
 To run `calibox-core` as a service, see the [systemd unit](/docs/other/architecture/#systemd-unit).

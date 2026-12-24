@@ -10,6 +10,8 @@ tag: API
 
 Manages HTTPS decryption and rewriting; see [`mitm`](/docs/config/mitm/) for how it works. Turn it on or off with [`PATCH /capture/status`](/docs/other/webapi/capture/#patch-capture-status). The Clash API has none of these endpoints.
 
+Hosts and rules set here are saved in `mitm.db`. With [`mitm.persist: false`](/docs/config/mitm/) they are kept until the core exits.
+
 ## `GET /mitm/ca.crt`
 
 Downloads the CA certificate in PEM format, as `application/x-x509-ca-cert`. If there is no CA yet, one is created. The private key is never returned.
@@ -39,13 +41,15 @@ Returns information about the CA. It does not create one.
 | --- | --- |
 | `source` | `cert.db` for a generated CA, `file` for `ca-cert` and `ca-key` from the configuration |
 | `ready` | Whether a CA exists. If not, `fingerprint` and the dates are `null` |
+| `common_name` | Name of the CA |
 | `fingerprint` | SHA-256 of the certificate |
+| `not_before`, `not_after` | Period in which the certificate is valid |
 
 ## `POST /mitm/ca/regenerate`
 
 Creates a new CA and stores it in `cert.db`. The body is empty and the response is that of `GET /mitm/ca`.
 
-Devices must install and trust the new certificate. The answer is `400` if the CA comes from files.
+Devices must install and trust the new certificate. The answer is `400` if the CA comes from files or `cert.db` cannot be written.
 
 ## `GET /mitm/hosts`
 
@@ -62,8 +66,8 @@ Returns which hosts are decrypted.
 
 | Field | Description |
 | --- | --- |
-| `hosts`, `excluded_hosts` | Lists set through the API, stored in `mitm.db` with [`mitm.persist`](/docs/config/mitm/) |
-| `static_hosts`, `static_excluded_hosts` | Lists from the configuration, read-only here |
+| `hosts`, `excluded_hosts` | Lists set through the API |
+| `static_hosts`, `static_excluded_hosts` | Lists from the configuration, read-only here. `static_hosts` includes the hosts named in module files |
 
 ## `PUT /mitm/hosts`
 
@@ -138,13 +142,34 @@ curl -X POST -H "Authorization: Bearer $CALIBOX_SECRET" \
 | Body field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `rule` | string | | One line in the syntax of [`rewrite-rules`](/docs/config/mitm/) |
-| `kind`, `pattern`, `action`, `target`, `value` | string | | The fields of [`mitm.rewrites`](/docs/config/mitm/#mitm-rewrites) |
+| `kind` | string | | `url`, `request-header`, `response-header`, `request-body` or `response-body` |
+| `pattern`, `action`, `target`, `value` | string | | As in [`mitm.rewrites`](/docs/config/mitm/#mitm-rewrites) |
 | `name` | string | `dynamic-rule-<time>` | Name, shown in `matched_rules` of captured requests |
 | `enabled` | boolean | `true` | Whether the rule is used |
 | `priority` | integer | `0` | Order, lowest first |
 | `note` | string | `null` | Free text |
 
-The answer is `201` with the new rule, or `400` if the rule is invalid. The rule is stored in `mitm.db` and used at once while MITM is on.
+The answer is `201` with the new rule, or `400` if the rule is invalid.
+
+```json
+{
+  "id": 2,
+  "name": "dynamic-rule-1798010950",
+  "rule": "^https?://ads\\.example\\.com/.* - reject-dict",
+  "kind": null,
+  "pattern": null,
+  "action": null,
+  "target": null,
+  "value": null,
+  "enabled": true,
+  "priority": 5,
+  "note": "Ads",
+  "created_at": 1798010950,
+  "updated_at": 1798010950
+}
+```
+
+The rule is used at once, but only while MITM is on. This also applies to plain HTTP requests.
 
 ## `PATCH /mitm/rules/{id}`
 

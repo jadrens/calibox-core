@@ -40,7 +40,7 @@ tag: API
 
 | 字段 | 说明 |
 | --- | --- |
-| `type` | 策略组为 `Selector`．节点为 `Direct`、`Reject`、`Http`、`Socks5`、`Hysteria2`、`VLESS`，或配置中的 `type` |
+| `type` | 策略组为 `Selector`．节点为 `Direct`、`DirectLab`、`Reject`、`Http`（含 `https`）、`Socks5`、`Hysteria2`、`VLESS`、`WireGuard`、`Tailscale`，其他为配置中的 `type` |
 | `now`、`all` | 仅策略组：选中的成员和所有成员 |
 | `switch-behavior` | 仅策略组：切换时如何处理连接，见[策略组](/docs/config/group/) |
 | `udp` | 节点是否支持 UDP．策略组和 `REJECT` 不返回 |
@@ -87,7 +87,7 @@ curl -G -H "Authorization: Bearer $CALIBOX_SECRET" \
 | --- | --- | --- | --- |
 | `url` | string | 必填 | `http://` 或 `https://`，不能包含用户名和密码 |
 | `timeout` | integer | `5000` | 毫秒，`1` 到 `60000` |
-| `expected` | string | 任意状态码 | 接受的状态码：`204`、`200-299`，或用 `/`、`,` 分隔的多个值 |
+| `expected` | string | 任意状态码 | 接受的状态码：`204`、`200-299`，或用 `/`、`,` 分隔的多个值．`*` 表示任意 |
 | `unified` | boolean | [配置](/docs/other/webapi/configs/#patch-configs)中的 `unified-delay` | `true` 只计一次 HTTP 往返，`false` 还包含连接和 TLS 的时间 |
 
 ```json
@@ -118,7 +118,8 @@ curl -G -H "Authorization: Bearer $CALIBOX_SECRET" \
       "now": "DIRECT",
       "all": ["DIRECT", "edge", "edge-2"],
       "switch-behavior": "reset-conn",
-      "history": []
+      "alive": true,
+      "history": [{ "time": "2026-12-23T07:28:44.779007552Z", "delay": 21 }]
     }
   ]
 }
@@ -136,7 +137,24 @@ curl -G -H "Authorization: Bearer $CALIBOX_SECRET" \
 
 ## `GET /dialers`
 
-查看各节点如何连接服务器：直连，或经过另一个节点．Clash API 没有这个接口．响应为 `{"dialers": {...}}`，每个代理节点一项，不含 `DIRECT` 和 `REJECT`．
+查看各节点如何连接服务器：直连，或经过另一个节点．Clash API 没有这个接口．每个代理节点一项．不列出 `direct`、`direct-lab` 和 `reject` 类型的节点，但它们可以出现在 `candidates` 中．示例中只有一项．
+
+```json
+{
+  "dialers": {
+    "edge": {
+      "name": "edge",
+      "default": "DIRECT",
+      "override": null,
+      "selected": "DIRECT",
+      "now": "DIRECT",
+      "locked": false,
+      "groups": [{ "name": "pool", "all": ["DIRECT", "hop-a"], "now": "DIRECT" }],
+      "candidates": ["DIRECT", "edge-2", "hop-a"]
+    }
+  }
+}
+```
 
 ## `GET /dialers/{name}`
 
@@ -163,7 +181,7 @@ curl -G -H "Authorization: Bearer $CALIBOX_SECRET" \
 | `now` | 实际使用的前置节点．`selected` 是组时，为该组当前的成员 |
 | `locked` | 节点是否不允许修改 |
 | `groups` | 这个节点可用的 `dialer` 组 |
-| `candidates` | 这个节点可用作前置的节点 |
+| `candidates` | 这个节点可用作前置的节点．会形成环路的节点也会列出，但 `PUT` 会拒绝 |
 
 ## `PUT /dialers/{name}`
 

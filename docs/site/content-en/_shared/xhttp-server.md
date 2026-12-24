@@ -14,9 +14,9 @@ How often the server sends padding to keep a `stream-up` connection alive, in se
 
 HTTP/2 server settings. Optional.
 
-- `max-concurrent-streams`: the most streams per connection.
-- `max-read-frame-size`: the largest frame to receive, in bytes.
-- `max-receive-buffer-per-connection` and `max-receive-buffer-per-stream`: the receive windows, in bytes.
-- `send-ping-timeout`: how often to send a PING, in seconds.
-- `ping-timeout`: how long to wait for the PING reply before closing the connection, in seconds.
+- `max-concurrent-streams`: the most streams per connection. Default value is `200`.
+- `max-read-frame-size`: the largest frame to receive, in bytes. Default value is `16384`. The valid range is `16384–16777215`.
+- `max-receive-buffer-per-connection` and `max-receive-buffer-per-stream`: the receive windows, in bytes. Default value is `1048576` for both.
+- `send-ping-timeout`: how often to send a PING, in seconds. Default value is `0`, which sends none.
+- `ping-timeout`: how long to wait for the PING reply before closing the connection, in seconds. Default value is `20`.
 - `max-decoder-header-table-size`, `max-encoder-header-table-size`, `write-byte-timeout` and `permit-prohibited-cipher-suites`: accepted so that Xray settings carry over, but have no effect.

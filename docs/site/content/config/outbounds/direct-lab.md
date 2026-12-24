@@ -10,40 +10,54 @@ tag: outbounds
 
 ```yaml
 outbounds:
-  - name: LAB
-    type: direct-lab
-    tls-record-clienthello-split:
-      enable: true
-      position: [sub-header, sni-mid]
-      heterogeneous-version: false
-      split-write: true
-      write-delay-ms: 0
-    tcp-split:
-      position: sni-mid
-      write-delay-ms: 0
-    # tcp-oob:
-    #   position: 1
-    #   byte: 97
-    # http-host-evasion:
-    #   mode: host-tab
-    #   decoy-host: example.com
-    # http-crlf-prefix: false
-    # quic-crypto-split:
-    #   enable: true
-    #   position: sni-mid
-    #   leading-padding: 0
-    # quic-crypto-bogus-frame:  # 不能与 quic-crypto-split 同时使用
-    #   offset: 4096
-    #   length: 32
-    #   padding: 16
-    # syn-bait:                 # 仅 Linux，需要特权
-    #   payload: tls
-    #   length: 32
-    #   fail-open: false
+  - name: LAB                                   # 名称，不能重复．必填
+    type: direct-lab                            # 必填
+    <!-- quote: yaml-bind -->
+    # enable-tfo: false                         # TCP Fast Open，不能与 syn-bait 同用．默认：false
+    <!-- quote: yaml-happy-eyeballs -->
+    tls-record-clienthello-split:               # 多个 TLS 记录
+      enable: true                              # 默认：false
+      # position: sni-mid                       # 位置或位置列表．默认：sni-mid
+      # heterogeneous-version: false            # 各记录头使用不同版本号．默认：false
+      # split-write: true                       # 逐个发送记录．默认：true
+      # write-delay-ms: 0                       # 记录之间的间隔，0-500．默认：0
+    # tcp-split:                                # 多个 TCP 段．true | false | 对象．默认：false
+    #   enable: true                            # 默认：true
+    #   position: sni-mid                       # 位置或位置列表．默认：sni-mid
+    #   write-delay-ms: 0                       # 各段之间的间隔，0-500．默认：0
+    # tcp-oob:                                  # 一个紧急字节．true | false | 对象．默认：false
+    #   enable: true                            # 默认：true
+    #   position: 1                             # 一个位置．默认：1
+    #   byte: 97                                # 字节的值，0-255．默认：97
+    # http-host-evasion:                        # 改写明文 HTTP 请求．默认：无
+    #   enable: true                            # 默认：true
+    #   mode: host-tab                          # 见下表．必填
+    #   decoy-host: example.com                 # 用于 absolute-uri-decoy．默认：example.com
+    # http-crlf-prefix: false                   # HTTP 请求前的空行．默认：false
+    # quic-crypto-split:                        # 不能与 quic-crypto-bogus-frame 同用
+    #   enable: false                           # 默认：false
+    #   position: sni-mid                       # 位置或位置列表．默认：sni-mid
+    #   leading-padding: 0                      # 字节，0-512．默认：0
+    # quic-crypto-bogus-frame:                  # true | false | 对象．默认：false
+    #   enable: true                            # 默认：true
+    #   offset: 4096                            # 1-65535．默认：4096
+    #   length: 32                              # 1-256．默认：32
+    #   padding: 16                             # 0-256．默认：16
+    # syn-bait:                                 # 仅 Linux，需要特权．true | false | 对象．默认：false
+    #   enable: true                            # 默认：true
+    #   payload: tls                            # tls | random | hex:<十六进制>．默认：tls
+    #   length: 32                              # 用于 tls 和 random，1-64．默认：32
+    #   fail-open: false                        # 无法使用时照常连接．默认：false
+    #   # ebpf-iface: eth0                      # 默认：该连接使用的网卡
+    #   # ebpf-object: ./syn_bait.o             # 默认：内置文件
+
+    # tcp-congestion:                       # 默认：系统设置
+    #   algorithm: bbr                      # bbr | brutal | system．默认：bbr
+    <!-- quote: yaml-tcp-congestion -->
 
 route:
-  - DOMAIN-SUFFIX,blocked.example,LAB
-  - MATCH,DIRECT
+  - DOMAIN-SUFFIX,blocked.example,LAB           # 这些域名使用该出站
+  - MATCH,DIRECT                                # 其余连接
 ```
 
 实验性的直连出站，用于通过检查最初几个数据包（DPI）来封锁网站的网络．与 [`direct`](/docs/config/outbounds/direct/) 一样由本机直接连接目标，但会改变连接中第一条消息的发送方式．不经过代理服务器，因此目标 IP 本身被封锁时无效．

@@ -5,10 +5,38 @@ sidebar_position: 2
 
 # Benchmarks
 
-Results are grouped by measurement method and by version. Recovery v2 is the FEC and retransmission logic added in commit `3ba8cdb`, now in `main`.
+Except for the DirTLS section, all results are for ADTP and come from two versions. Recovery v2 is the FEC and retransmission logic added in commit `3ba8cdb`, now in `main`. The methods are SIMD microbenchmarks, real loopback, CPU time of decisions, and simulation with a virtual clock. Results from different sources or methods cannot be compared directly.
 
 - **Before v2**: measured before that commit.
 - **Recovery v2**: from `docs/adtp_research_v2_report.md` (`adtp_lab` v2 and `recovery_bench`).
+
+## DirTLS
+
+Commit `32e90fe` on `main`, 2026-12-22, `tests/interop/dirtls_bench.py`. The table shows the median of 5 rounds, with minimum–maximum in parentheses.
+
+| Metric | Direct | `dirtls-reality-vision` | `reality-vision` | Xray REALITY + Vision |
+| --- | :---: | :---: | :---: | :---: |
+| First byte on a new connection, 50 ms RTT (ms) | 155.5 (153.9–158.5) | **159.5** (156.9–166.6) | 211.9 (209.6–215.9) | 214.0 (211.1–222.6) |
+| Download, 1 connection (Gbps) | 10.4 (9.1–10.6) | 9.1 (8.3–9.3) | 10.1 (8.6–10.3) | 8.8 (7.8–9.4) |
+| Download, 4 connections (Gbps) | 30.3 (28.3–32.3) | 22.7 (18.5–24.2) | 20.5 (13.9–22.1) | 23.4 (19.3–23.9) |
+| Upload, 4 connections (Gbps) | 29.2 (26.5–32.7) | **23.9** (21.2–25.1) | 18.6 (13.0–22.8) | 9.8 (9.3–10.7) |
+| Download CPU, 1 connection (s/GiB) | — | **0.68** (0.59–1.00) | 1.66 (1.63–1.84) | 0.92 (0.73–1.83) |
+| Download CPU, 4 connections (s/GiB) | — | **0.85** (0.77–0.93) | 2.10 (1.86–2.95) | 0.95 (0.81–1.15) |
+| Upload CPU, 4 connections (s/GiB) | — | **0.90** (0.82–0.93) | 2.22 (1.91–3.16) | 5.24 (5.13–6.44) |
+| Peak RSS of one process (MiB) | — | 22.7 | 24.5 | 38.7 |
+
+- **System**: AMD Ryzen 7 4800U, Linux 7.3.6, `performance` governor. A desktop with background load (load average about 4–6, 16 threads).
+- **Compared with**: Xray 26.11.9, a local branch build (`6b40aad-dirty`) with ECH splicing off. All three use the system congestion control `bbr`, not the eBPF one.
+- **Load**: SOCKS5 inbound, inner TLS 1.3, 1 GiB per test and round. Origin and load generator are separate processes. CPU is the sum of client and server process.
+- **Path**: the debug log confirms that the DirTLS connections use TLS 1.3 splicing on the original connection, with `splice(2)` in both directions.
+- **First byte**: from connecting to the local proxy to the first byte of application data, 10 times per round. A user-space relay simulates the delay, and the TCP handshake counts as one RTT. DirTLS and direct need 3 round trips, REALITY needs 4.
+- **Limits**: loopback results say nothing about throughput on the internet. The differences in download throughput are as large as the variation between rounds, so they do not show which one is faster. The in-place upgrade with TLS 1.2, real network cards and lossy links were not tested.
+
+```sh
+cargo build --release --locked --bin calibox-core
+python3 tests/interop/dirtls_bench.py --calibox target/release/calibox-core \
+  --xray /path/to/xray --rounds 5 --mib 1024 --log-dir /tmp/dirtls-bench --out result.json
+```
 
 ## 1. GF(2⁸) SIMD (`mul_add_slice`)
 
@@ -36,6 +64,7 @@ Results are grouped by measurement method and by version. Recovery v2 is the FEC
 
 - Proxy loopback (32 MiB, default FEC): `VLESS-over-ADTP` reaches `258.95 Mbps` and `SS2022-over-ADTP` reaches `307.37 Mbps`.
 - Wi-Fi jitter: `fec(dial=0)` reaches `27.39 Mbps` with `5` retx. `retx(bbr3)` reaches `25.36 Mbps` with `17` retx.
+- Step change: redundancy rises to `34.3%` within `7.0 RTT` and returns to zero `27 ms` after the link recovers.
 - Short and medium flows: `fec(dial=0)` is slower than `retx(bbr3)` in the three scenarios below.
   - Clean, 16 MiB: `199.05` vs `288.77 Mbps`.
   - 3% loss, 2 MiB: `12.78` vs `21.40 Mbps`.
@@ -61,18 +90,19 @@ Results are grouped by measurement method and by version. Recovery v2 is the FEC
 | Shared mean `qdrop` | `141` | `1970` | `280` | `314` | `1128` |
 | Shared mean Jain | `0.949` | `0.964` | `0.972` | `0.969` | `0.969` |
 
-Before v2, the 42-point `adtp_sim` grid has a mean efficiency of `94.85%` and a minimum of `87.72%`.
+Before v2, `adtp_sim` has a mean efficiency of `94.85%` and a minimum of `87.72%` on a grid of 42 points (`C = 50 Mbps, D_0 = 40 ms, K = 16`).
 
 ## 5. Known Gaps
 
 - `fec(dial=0)` is slower than `retx(bbr3)` on short and medium flows. These results predate commit `c8a8253`, which fixes a slow FEC start, and have not been measured again.
 - `delay-model` adds `+0.088` overhead and is not the default.
-- The `qdrop` trade-offs at high RTT (300–600 ms) are unresolved. Results have not been cross-checked against `tc netem` on a real kernel.
+- The `qdrop` trade-offs at high RTT (300–600 ms) are unresolved. For the short flow `x-flows-20k-rtt300-rand3`, p99 is `877 ms`, against `163 ms` for the oracle.
+- The results have not been checked against `tc netem` on a real kernel.
 
 ## 6. Reproducing
 
 ```sh
-# Add `git checkout 3ba8cdb^` first to test the version before v2
+# To test the version before v2, run git checkout 3ba8cdb^ first
 cargo run --release -p calibox-adtp --example adtp_sim --offline
 cargo run --release -p calibox-adtp --example adtp_bench --offline
 

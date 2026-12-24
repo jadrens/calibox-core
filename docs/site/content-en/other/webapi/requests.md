@@ -54,6 +54,7 @@ Responses allow every origin (`Access-Control-Allow-Origin: *`), the methods `GE
 ## Bodies
 
 - Request bodies are JSON objects, up to 2 MiB. `Content-Type` is not checked.
+- `/configs` and `/capture/status` reject unknown fields. Other endpoints ignore them, so check the spelling.
 - Responses are JSON unless the endpoint says otherwise. `204` has no body.
 - Percent-encode names in the path, for example `/proxies/My%20Group`.
 - Traffic is counted in bytes and speed in bytes per second. Times are UTC in RFC 3339 format. `created_at` and `updated_at` are Unix seconds.

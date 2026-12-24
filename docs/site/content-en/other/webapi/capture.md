@@ -53,7 +53,7 @@ curl -X PATCH -H "Authorization: Bearer $CALIBOX_SECRET" \
 | `capture_enabled` | boolean | Record requests |
 | `mitm_enabled` | boolean | Decrypt and rewrite. Creates the CA if there is none |
 
-At least one field is required. The answer is `200` with the new status, or `400` for an unknown field or wrong type. The change is not saved: a reload or restart uses the YAML values again.
+At least one field is required. The answer is `200` with the new status, `400` for an unknown field or wrong type, or `500` if the CA cannot be created. The change is not saved: a reload or restart uses the YAML values again.
 
 ## `GET /capture/requests`
 
@@ -113,13 +113,29 @@ All filters must match. Empty values are ignored. An invalid value gives `400`.
 
 | Field | Description |
 | --- | --- |
+| `id` | Number of the record, higher for newer ones |
+| `timestamp` | Start of the request |
+| `protocol` | As in the filter `protocol` |
+| `method`, `scheme`, `host`, `url`, `status` | From the request and response. `host` includes a port that is not the default. For a protocol other than HTTP, `method` is `STREAM`, `status` is `0`, and `url` looks like `ssh://host.example.org:22` |
 | `duration_ms` | Duration in milliseconds |
 | `mitm` | Whether HTTPS was decrypted |
 | `rewritten`, `matched_rules` | Whether the request was rewritten, and by which rules |
 | `request_size`, `response_size` | Body size in bytes |
 | `frame_count` | Number of recorded [frames](#get-capture-requests-id-frames) |
-| `metadata` | Route and source of the connection. The fields depend on the protocol |
+| `metadata` | Route and source of the connection, see below |
 | `error` | Error text, or `null` |
+
+| Field in `metadata` | Description |
+| --- | --- |
+| `inbound`, `outbound` | Names of the inbound and the node |
+| `chains`, `rule` | Path from node to group, and the rule that matched |
+| `process`, `uid`, `source` | App that opened the connection, and address of the client |
+| `upgrade` | `websocket` for WebSocket |
+| `port` | Destination port, for protocols other than HTTP |
+| `sni`, `alpn`, `tls_version` | For TLS that is not decrypted |
+| `client_banner`, `server_banner` | For SSH |
+
+Fields that do not apply are left out, and an unknown value can also be `null`. With both `stats.connections` and `stats.apps` off, only `outbound` of the route fields is known.
 
 ## `DELETE /capture/requests`
 
@@ -127,13 +143,25 @@ Deletes all records from memory and from `capture.db`. The answer is `204`.
 
 ## `GET /capture/requests/{id}`
 
-Returns one record with headers and bodies. The fields of the list are included; most are left out here.
+Returns one record with headers and bodies. It has all fields of the list, and the following ones.
 
 ```json
 {
   "id": 16,
+  "timestamp": "2026-12-23T07:30:29.567761761Z",
+  "protocol": "http",
+  "method": "GET",
+  "scheme": "http",
+  "host": "api.example.org",
   "url": "http://api.example.org/hello",
   "status": 200,
+  "duration_ms": 21,
+  "mitm": false,
+  "rewritten": true,
+  "matched_rules": ["debug-header"],
+  "request_size": 0,
+  "response_size": 11,
+  "frame_count": 0,
   "request_headers": [["host", "api.example.org"], ["user-agent", "curl/8.24.0"], ["accept", "*/*"]],
   "request_body": null,
   "request_body_encoding": "none",
@@ -150,7 +178,17 @@ Returns one record with headers and bodies. The fields of the list are included;
       ["accept", "*/*"],
       ["X-Debug", "1"]
     ]
-  }
+  },
+  "metadata": {
+    "inbound": "local-mixed",
+    "outbound": "DIRECT",
+    "chains": ["DIRECT", "default"],
+    "rule": "DOMAIN-SUFFIX:example.org",
+    "process": "curl",
+    "uid": 1000,
+    "source": "127.0.0.1:47590"
+  },
+  "error": null
 }
 ```
 
@@ -161,6 +199,8 @@ Returns one record with headers and bodies. The fields of the list are included;
 | `*_body_encoding` | `utf8` for text, `base64` for binary data, `none` without a recorded body |
 | `*_body_truncated` | Whether the body was longer than `max-body-size` |
 | `rewrite_diff` | Values before and after rewriting. Only for rewritten requests |
+
+The names in `rewrite_diff` are `original_` and `rewritten_`, followed by `url`, `request_headers`, `request_body`, `response_headers` or `response_body`. Only what was changed is listed.
 
 An unknown ID gives `404`, and an ID that is not a number `400`.
 
@@ -199,12 +239,14 @@ Returns the WebSocket messages or raw data blocks of one record.
 
 | Field | Description |
 | --- | --- |
-| `total` | Number of frames of this record |
+| `total` | Number of frames kept for this record, at most `2048`. `frame_count` of the record counts all |
 | `seq` | Number within the record, from 1 |
 | `direction` | `c2s` for client to server, `s2c` for server to client |
 | `timestamp_ms` | Unix time in milliseconds |
 | `protocol_tag` | `websocket`, `tls`, `ssh` or `tcp` |
-| `opcode`, `fin` | WebSocket frame type and end flag, otherwise `null` |
+| `opcode` | WebSocket only: `text`, `binary`, `continuation`, `close`, `ping`, `pong` or `reserved` |
+| `fin` | WebSocket only: whether this is the last frame of the message |
+| `summary` | Short description |
 | `length` | Original length in bytes |
 | `payload_base64` | Recorded data, which can be shorter than `length` |
 | `text_preview` | Start of the data as text, or `null` |
@@ -221,12 +263,10 @@ Sends new records and frames over WebSocket. A normal HTTP request gets `400`. E
 | `token` | string | See [Authentication](/docs/other/webapi/requests/#authentication) |
 
 ```json
-{"type":"exchange","data":{"id":15,"protocol":"ws","url":"http://api.example.org/chat","status":101,"frame_count":0}}
-{"type":"frame","exchange_id":15,"data":{"exchange_id":15,"seq":1,"direction":"c2s","opcode":"text","text_preview":"hello"}}
+{"type":"exchange","data":{"id":15,"timestamp":"2026-12-23T07:29:54.779007552Z","protocol":"ws","method":"GET","scheme":"http","host":"api.example.org","url":"http://api.example.org/chat","status":101,"duration_ms":2,"mitm":false,"rewritten":false,"matched_rules":[],"request_size":0,"response_size":0,"frame_count":0,"metadata":{"inbound":"local-mixed","outbound":"DIRECT","chains":["DIRECT","default"],"rule":"DOMAIN-SUFFIX:example.org","process":"curl","uid":1000,"source":"127.0.0.1:47590","upgrade":"websocket"},"error":null}}
+{"type":"frame","exchange_id":15,"data":{"exchange_id":15,"seq":1,"direction":"c2s","timestamp_ms":1798010994780,"protocol_tag":"websocket","opcode":"text","fin":true,"summary":"WS text (5 B)","length":5,"payload_base64":"aGVsbG8=","text_preview":"hello"}}
 {"type":"lagged","skipped":12}
 ```
-
-The objects in the example are shortened.
 
 | `type` | Content |
 | --- | --- |

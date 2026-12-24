@@ -10,55 +10,52 @@ tag: outbounds
 
 ```yaml
 outbounds:
-  - name: upstream-ss
-    type: ss                        # or ss2022
-    server: ss.example.org
-    port: 8388
-    cipher: chacha20-ietf-poly1305  # 2022-blake3-aes-256-gcm and others for ss2022
-    password: '<password>'          # a Base64 key for ss2022
-    # user: alice                   # instead of password, refers to the top-level users
-    enable-udp: true
-    enable-tfo: false
-    # udp-over-tcp: true            # true | 1 | 2 | { enabled, version }, false by default
-    # udp-over-tcp-version: 2       # with udp-over-tcp: true
+  - name: upstream-ss                           # Unique name. Required
+    type: ss                                    # ss | ss2022. Required
+    server: ss.example.org                      # Domain or IP. Required
+    port: 8388                                  # 1-65535. Required
+    cipher: chacha20-ietf-poly1305              # See cipher below. Required
+    password: '<password>'                      # A Base64 key for ss2022
+    # user: alice                               # Instead of password, refers to the top-level users
+    # enable-udp: true                          # Default: true
+    # enable-tfo: false                         # TCP Fast Open. Default: false
+    # udp-over-tcp: false                       # false | true | 1 | 2 | { enabled, version }. Default: false, true with ADTP
+    # udp-over-tcp-version: 2                   # 1 | 2, with udp-over-tcp. Default: 2
     <!-- quote: yaml-dial -->
 
-    # --- the transport is TCP by default, or simple-obfs ---
-    # transport:
+    # transport:                                # Default: type tcp
+    #   type: tcp                               # Plain TCP, no config
+
+    # transport:                                # simple-obfs. Only one transport is possible
     #   type: tcp-plug-obfs
     #   config:
-    #     mode: http                # http | tls
-    #     host: cover.example.org
-    #     uri: /
+    #     mode: http                            # http | tls. Default: http
+    #     host: cover.example.org               # Domain to show. Default: server
+    #     uri: /                                # Path for http. Default: /
 
-    # --- or v2ray-plugin ---
-    # transport:
+    # transport:                                # v2ray-plugin
     #   type: ws-plug-v2ray
     #   config:
-    #     host: ws.example.org
-    #     path: /ws
-    #     tls: true
-    #     # headers: { X-Custom: value }
-    #     skip-cert-verify: false
-    #     mux: false
+    #     host: ws.example.org                  # Host and SNI. Default: server
+    #     path: /ws                             # Same as on the server. Default: /
+    #     mode: websocket                       # The only value. Default: websocket
+    #     mux: false                            # The only value. Default: false
+    #     tls: false                            # Default: false
+    #     skip-cert-verify: false               # Accept any certificate. Default: false
+    #     # headers: { X-Custom: value }        # Extra HTTP headers. Default: none
 
-    # --- or an external SIP003 plugin ---
-    # transport:
+    # transport:                                # External SIP003 plugin
     #   type: tcp-plug-sip003
     #   config:
-    #     plugin: /usr/local/bin/my-plugin
-    #     opts: 'mode=example'
+    #     plugin: /usr/local/bin/my-plugin      # Executable. Required
+    #     # opts: 'mode=example'                # Options for the plugin. Default: none
 
-    # --- or ADTP ---
-    # transport:
-    #   type: adtp-udp              # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun
+    # transport:                                # ADTP, for lossy links. Not with dialer-proxy
+    #   type: adtp-udp                          # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun
     #   config:
+    #     cipher: none                          # none | auto | auto-fast | other ciphers. Default: none
     #     <!-- quote: yaml-adtp-common -->
     #     <!-- quote: yaml-adtp-client -->
-
-    # --- or plain TCP, written out ---
-    # transport:
-    #   type: tcp
 ```
 
 `ss` is SIP004 AEAD and `ss2022` is SIP022. Both use the same fields. See [Shadowsocks](/docs/protocols/shadowsocks/) for protocol details.
@@ -99,7 +96,7 @@ The upstream outbound or `dialer` group used to reach this outbound. Optional. `
 
 **`allowed-dialer-group`**: `list of strings`
 
-The `dialer` groups that `PUT /dialers/{name}` may select for this outbound. Optional. `[]` forbids runtime overrides, and `null` is not allowed.
+The `dialer` groups that `PUT /dialers/{name}` may select for this outbound. If not specified, all `dialer` groups are allowed. `[]` forbids runtime overrides, and `null` is not allowed. Not available with `adtp-*` transports.
 
 **`cipher`**: `string`
 
@@ -107,14 +104,14 @@ The encryption method. Required. The available values are the same as for the in
 
 - `ss` standard ciphers: `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`.
 - `ss` ciphers specific to Calibox: `none`, `plain`, `chacha8-lite`, `chacha8-ietf-poly1305`, `chacha12-ietf-poly1305`.
-- `ss2022` standard ciphers: `2022-blake3-aes-128-gcm`, `2022-blake3-aes-256-gcm`, `2022-blake3-chacha20-poly1305`.
-- `ss2022` ciphers specific to Calibox: `2022-blake3-none`, `2022-blake3-chacha8-lite`, `2022-blake3-chacha8-poly1305`, `2022-blake3-chacha12-poly1305`.
+- `ss2022` standard ciphers: `2022-blake3-aes-128-gcm` (16B key), `2022-blake3-aes-256-gcm` (32B key), `2022-blake3-chacha20-poly1305` (32B key).
+- `ss2022` ciphers specific to Calibox, with a 16B or 32B key: `2022-blake3-none`, `2022-blake3-chacha8-lite`, `2022-blake3-chacha8-poly1305`, `2022-blake3-chacha12-poly1305`.
 
 > Note: Ciphers specific to Calibox only work between two Calibox endpoints. `ss2022` requires synchronized clocks on both sides.
 
 **`password`**: `string`
 
-The shared password for `ss`, or the Base64 master key for `ss2022`. Cannot be used with `user`.
+The shared password for `ss`, or the Base64 master key for `ss2022`. Cannot be used with `user`. For servers with identity keys, `ss2022` also accepts several keys joined with `:`.
 
 With `ss2022`, both ends use the same key. Generate one with this command (`16` for `aes-128` ciphers, `32` for the others):
 
@@ -124,7 +121,7 @@ openssl rand -base64 16
 
 **`user`**: `string` | `object`
 
-A reference to an entry in the top-level `users`. Optional. Cannot be used with `password`.
+A reference to an entry in the top-level [`users`](/docs/config/users/), whose `password` is used. Optional. Cannot be used with `password`.
 
 **`enable-udp`**: `boolean`
 
@@ -140,7 +137,7 @@ Whether to carry UDP over TCP (UoT). Default value is `false`. Accepts `true`, `
 
 **`udp-over-tcp-version`**: `integer`
 
-The UoT version. This option is only valid with `udp-over-tcp: true`. Available values: `1`, `2`. Default value is `2`.
+The UoT version. Takes precedence over the version in `udp-over-tcp`. Has no effect while UoT is off. Available values: `1`, `2`. Default value is `2`.
 
 **`transport`**: [`object`](#transport)
 
@@ -178,15 +175,15 @@ transport:
 
 **`mode`**: `string`
 
-What the traffic looks like. Available values: `http`, `tls`.
+What the traffic looks like. Available values: `http`, `tls`. Default value is `http`.
 
 **`host`**: `string`
 
-The domain used for the disguise.
+The domain used for the disguise. If not specified, the default is `server`.
 
 **`uri`**: `string`
 
-The request path in `http` mode.
+The request path in `http` mode. Default value is `/`.
 
 ### `type: ws-plug-v2ray`
 
@@ -201,15 +198,15 @@ transport:
 
 **`host`**: `string`
 
-The domain of the WebSocket request.
+The domain of the WebSocket request, also used as the SNI. If not specified, the default is `server`.
 
 **`path`**: `string`
 
-The WebSocket path. It must match on both ends.
+The WebSocket path. It must match on both ends. Default value is `/`.
 
 **`tls`**: `boolean`
 
-Whether to use TLS.
+Whether to use TLS. Default value is `false`.
 
 **`headers`**: `object`
 
@@ -218,6 +215,10 @@ Extra HTTP headers. Optional.
 **`skip-cert-verify`**: `boolean`
 
 Whether to skip certificate verification. Default value is `false`.
+
+**`mode`**: `string`
+
+Always `websocket`. Can be omitted.
 
 **`mux`**: `boolean`
 
@@ -241,7 +242,7 @@ The plugin executable. Required.
 
 The plugin options, passed through `SS_PLUGIN_OPTIONS`. Optional.
 
-> Note: This transport does not support `interface-name`, `bind-address` or `dialer-proxy`.
+> Note: This transport does not support `interface-name`, `bind-address`, `routing-mark` or `dialer-proxy`.
 
 ### `type: adtp-*`
 
@@ -257,7 +258,7 @@ transport:
 - `adtp-ftcp-mimic`: Fake-TCP with eBPF TCX/XDP. Requires `CAP_BPF`, `CAP_NET_ADMIN` and Linux 5.10+.
 - `adtp-ftcp-tun`: Fake-TCP with a userspace TUN and `nf_tables` NAT. Requires `CAP_NET_ADMIN`.
 
-All three take the same `config`. See [ADTP](/docs/protocols/adtp/) for protocol details. They do not support `dialer-proxy`.
+All three take the same `config`. See [ADTP](/docs/protocols/adtp/) for protocol details. They support neither `dialer-proxy` nor `allowed-dialer-group`.
 
 <!-- quote: adtp-common -->
 

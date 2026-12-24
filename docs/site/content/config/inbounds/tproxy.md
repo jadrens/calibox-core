@@ -10,25 +10,29 @@ tag: inbounds
 
 ```yaml
 inbounds:
-  - name: local-tproxy
-    type: tproxy
-    listen: '127.0.0.1:17899'
-    # interface-name: eth0  # 绑定网卡
-    enable-tcp: true
-    enable-udp: true
-    max-udp-sessions: 2048
-    enable-endpoint-independent-nat: false
+  - name: local-tproxy                        # 名称，不能重复．必填
+    type: tproxy                              # 必填
+    listen: '127.0.0.1:17899'                 # IP:port 或列表．必填
+    # interface-name: eth0                    # 绑定网卡．默认：不绑定
+    # enable-tcp: true                        # TCP 和 UDP 至少开启一项．默认：true
+    # enable-udp: true                        # 默认：true
+    # max-udp-sessions: 2048                  # 至少 1．默认：2048
+    # enable-endpoint-independent-nat: false  # 直连 UDP 使用 Fullcone NAT．默认：false
 ```
 
 TCP 和 UDP 透明代理，仅支持 Linux 和 Android，需要 `CAP_NET_ADMIN`．在其他平台上，`--check` 会直接报错．
 
 该入站会启用套接字选项 `IP_TRANSPARENT`、`IPV6_TRANSPARENT`、`IP_RECVORIGDSTADDR` 和 `IPV6_RECVORIGDSTADDR`．
 
-> 注意：配合 `nftables` 使用时，需要自行维护 `ip rule`、`ip route local 0.0.0.0/0 dev lo` 和 `tproxy` 规则，并放行匹配 `routing-mark` 的出站流量．
+> 注意：配合 `nftables` 使用时，需要自行维护 `ip rule`、`ip route local 0.0.0.0/0 dev lo` 和 `tproxy` 规则，并放行带有 `routing-mark` 标记的出站流量．
+
+目标是监听端自身的连接会被判为自环并拒绝，即目标端口等于监听端口，且目标 IP 为监听地址、回环地址、未指定地址或本机地址．
+
+连接命中 `DIRECT` 或 `dirtls-reality-vision`，且没有 `dialer-proxy` 时，使用 `splice(2)` 零拷贝转发．
 
 **`name`**: `string`
 
-入站名称．必填，不能重复．供 `IN-NAME`、`proxy.tun.inbound` 和 `proxy.system-proxy.inbound` 引用．
+入站名称．必填，不能重复．供 `IN-NAME` 和 `proxy.tun.inbound` 引用．
 
 **`type`**: `string`
 
@@ -57,7 +61,3 @@ TCP 和 UDP 透明代理，仅支持 Linux 和 Android，需要 `CAP_NET_ADMIN`�
 **`enable-endpoint-independent-nat`**: `boolean`
 
 是否为直连 IP 目标的 UDP 会话启用 Fullcone NAT．默认为 `false`．
-
-目标端口等于监听端口，且目标 IP 为监听地址、回环地址、未指定地址或本机地址时，连接会被判为自环并拒绝．
-
-命中 `DIRECT` 或 `dirtls-reality-vision`，且没有配额和 `dialer-proxy` 时，使用 Linux `splice(2)` 零拷贝转发．

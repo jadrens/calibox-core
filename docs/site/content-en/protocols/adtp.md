@@ -57,7 +57,7 @@ Fake-TCP data packets always use `Data Offset = 5`, a 20B header without the TCP
 
 **Unprivileged fallback** is configured on each side:
 
-- When `transport.config.allow-udp-fallback: true` is set, the server also accepts and answers raw `adtp-udp` packets on the same port. Default value is `false`.
+- With `transport.config.allow-udp-fallback: true`, an `adtp-ftcp-mimic` server also accepts and answers raw `adtp-udp` packets on the same port. Default value is `false`.
 - Unprivileged clients choose `error`, `fallback-udp`, `fallback-tcp`, or `disable` in [`config.on-unprivileged`](/docs/config/config/#config-on-unprivileged). A port formula is optional.
 
 ### Startup Presets, Warm Start & Per-Sender Overrides
@@ -77,8 +77,6 @@ Automatic FEC starts without repairs. With `analytic` and `dial: 0`, the sender 
 
 Above a base RTT of 360 ms, non-legacy FEC controllers allow more time for feedback during startup and lower the steady-state queue threshold. An explicit `fec-max-rounds` still takes precedence.
 
-See [Overview](/docs/config/overview/) for the full YAML configuration.
-
 ## Configuration
 
 ADTP is not an inbound or outbound type. It is a `transport` for `ss`, `ss2022` and `vless`, configured in `transport.config`.
@@ -88,17 +86,16 @@ ADTP is not an inbound or outbound type. It is a `transport` for `ss`, `ss2022` 
 ```yaml
 inbounds:
   - name: vless-adtp
-    type: vless
+    type: vless                                 # Or ss, ss2022
     listen: '0.0.0.0:8443'
     users:
       - uuid: '<UUID>'
     transport:
-      type: adtp-ftcp-mimic
+      type: adtp-udp                            # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun
       config:
-        cipher: none
-        mode: fec
-        dial: 0
-        startup: normal
+        cipher: none                            # none | auto | auto-fast | other ciphers. Default: none
+        # <!-- quote: yaml-adtp-common -->
+        # <!-- quote: yaml-adtp-server -->
 ```
 
 **`transport.type`**: `string`
@@ -118,20 +115,19 @@ The carrier used by ADTP. Available values:
 ```yaml
 outbounds:
   - name: vless-adtp
-    type: vless
+    type: vless                                 # Or ss, ss2022
     server: relay.example.org
     port: 8443
     uuid: '<UUID>'
     transport:
-      type: adtp-ftcp-mimic
+      type: adtp-udp                            # Same as on the server
       config:
-        cipher: none
-        mode: fec
-        dial: 0
-        startup: normal
+        cipher: none                            # Same as on the server. Default: none
+        # <!-- quote: yaml-adtp-common -->
+        # <!-- quote: yaml-adtp-client -->
 ```
 
-ADTP outbounds do not support `dialer-proxy`.
+ADTP outbounds support neither `dialer-proxy` nor `allowed-dialer-group`.
 
 <!-- quote: adtp-common -->
 

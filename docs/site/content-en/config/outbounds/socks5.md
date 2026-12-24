@@ -10,18 +10,18 @@ tag: outbounds
 
 ```yaml
 outbounds:
-  - name: corp-socks
-    type: socks5
-    server: proxy.example.org
-    port: 1080
-    auth:          # omit for no authentication
-      username: app
-      password: '<password>'
-    # user: alice  # instead of auth, refers to the top-level users
+  - name: corp-socks                            # Unique name. Required
+    type: socks5                                # Required
+    server: proxy.example.org                   # Domain or IP. Required
+    port: 1080                                  # 1-65535. Required
+    # auth:                                     # Default: no authentication
+    #   username: app                           # Required
+    #   password: '<password>'                  # Required
+    # user: alice                               # Instead of auth, refers to the top-level users
     <!-- quote: yaml-dial -->
 ```
 
-Connects through an upstream SOCKS5 proxy. Supports TCP `CONNECT` and `UDP ASSOCIATE`.
+Connects through an upstream SOCKS5 proxy. Supports TCP `CONNECT` and `UDP ASSOCIATE`. With `dialer-proxy`, UDP only works if that outbound supports UDP.
 
 **`name`**: `string`
 
@@ -59,15 +59,15 @@ The upstream outbound or `dialer` group used to reach this outbound. Optional. `
 
 **`allowed-dialer-group`**: `list of strings`
 
-The `dialer` groups that `PUT /dialers/{name}` may select for this outbound. Optional. `[]` forbids runtime overrides, and `null` is not allowed.
+The `dialer` groups that `PUT /dialers/{name}` may select for this outbound. If not specified, all `dialer` groups are allowed. `[]` forbids runtime overrides, and `null` is not allowed.
 
 **`auth`**: [`object`](#auth)
 
-The credentials for RFC 1929 authentication. Optional.
+The credentials for RFC 1929 authentication. Optional. Cannot be used with `user`.
 
 **`user`**: `string` | `object`
 
-A reference to an entry in the top-level `users`. Optional.
+A reference to an entry in the top-level [`users`](/docs/config/users/). Optional. Cannot be used with `auth`. Its `username` and `short-password` are used. Without them, `name` and `password` are used.
 
 ## `auth`
 
@@ -79,8 +79,8 @@ auth:
 
 **`username`**: `string`
 
-The username. Required.
+The username, `1–255` bytes long. Required.
 
 **`password`**: `string`
 
-The password. Required.
+The password, `1–255` bytes long. Required.

@@ -7,14 +7,14 @@ sidebar_position: 5
 
 ```yaml
 users:
-  - name: alice
-    id: 7
-    traffic-limit: 10GiB
-    username: alice-basic
-    short-password: '<short-password>'
-    password: '<password>'
-    uuid: '<vless-uuid>'
-    short-id: 'a1b2'
+  - name: alice                           # Required, unique
+    # id: 7                               # Text or number for IN-USER-ID, unique. Default: none
+    # traffic-limit: 10GiB                # Quota in bytes or with a unit, B-PB or KiB-PiB. Default: unlimited
+    # username: alice-basic               # For HTTP(S), SOCKS5 and Mixed. Default: same as name
+    # short-password: '<short-password>'  # For HTTP(S), SOCKS5 and Mixed. Default: same as password
+    password: '<password>'                # For HY2, SS and SS2022. Default: none
+    # uuid: '<vless-uuid>'                # For VLESS. Default: none
+    # short-id: 'a1b2'                    # For VLESS, 0-16 hex digits, even length. Needs uuid. Default: none
 ```
 
 Global users. They can be referenced by inbounds for authentication and by outbounds for credentials, and they carry a shared traffic quota.
@@ -25,11 +25,11 @@ The name of the user. Required. It must be unique. It is referenced by `IN-USER`
 
 **`id`**: `string` | `integer`
 
-The ID of the user. Optional. It must be unique. It is referenced by `IN-USER-ID` and `user: { id: ... }`.
+The ID of the user. Optional. It must be unique. A number must not be negative. It is referenced by `IN-USER-ID` and `user: { id: ... }`.
 
 **`traffic-limit`**: `integer` | `string`
 
-The traffic quota. Accepts a positive number of bytes or a string with an SI or IEC unit (`B..PB`, `KiB..PiB`). If not specified, traffic is unlimited.
+The traffic quota, as a number of bytes or a string with a unit, for example `10GiB` or `1.5TB`. It must be above `0`. `KB` to `PB` are powers of 1000; `KiB` to `PiB`, or `K` to `P`, are powers of 1024. If not specified, traffic is unlimited. Totals start at `0` when calibox starts, unless [`stats.persist`](/docs/config/stats/) is `true`.
 
 **`username`**: `string`
 

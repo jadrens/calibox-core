@@ -10,10 +10,10 @@ tag: inbounds
 
 ```yaml
 inbounds:
-  - name: local-mixed
-    type: mixed
-    listen: '127.0.0.1:17897'
-    # interface-name: eth0  # bind to one interface
+  - name: local-mixed                   # Unique name. Required
+    type: mixed                         # Required
+    listen: '127.0.0.1:17897'           # IP:port or a list. Required
+    # interface-name: eth0              # Bind to one interface. Default: not bound
     <!-- quote: yaml-users -->
 ```
 
@@ -37,7 +37,7 @@ The interface to bind to with `SO_BINDTODEVICE`. The name must be `1–15` bytes
 
 **`users`**: [`list of objects`](#users)
 
-The users allowed to connect. Optional. `username` must be `1–255` bytes long and cannot contain `:`.
+The users allowed to connect. Optional. If set, the list must not be empty. Usernames must be unique and cannot contain `:`. `username` and `password` must be `1–255` bytes long.
 
 ## `users`
 
@@ -53,12 +53,12 @@ inbounds:
 
 **`username`**: `string`
 
-The username, written inline. Cannot be used with `user`.
+The username. Cannot be used with `user`.
 
 **`password`**: `string`
 
-The password, written inline. Cannot be used with `user`.
+The password. Must not be empty. Cannot be used with `user`.
 
 **`user`**: `string` | `{ name: string }` | `{ id: string | integer }`
 
-A reference to an entry in the top-level `users`.
+A reference to an entry in the top-level [`users`](/docs/config/users/). Its `username` and `short-password` are used. Without them, `name` and `password` are used.

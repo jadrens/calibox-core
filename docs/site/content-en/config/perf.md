@@ -7,73 +7,71 @@ sidebar_position: 3
 
 ```yaml
 perf:
-  profile: client
-  route:
-    find-socket: on-demand
-    find-process: on-demand
-    load-asndata: on-demand
-    load-geoip: on-demand
-    load-geosite: on-demand
-    geoip-load-mode: profile
-    geosite-load-mode: profile
-  sniff:
-    find-server-first-protocol: on-demand
-  ip-matcher: profile
-  domain-matcher: profile
-  checksum: profile
-  salamander-xor: profile
-  gf256-fec: profile
-  relay-buffer-kb: profile
-  splice-pipe-kb: profile
-  tun-tcp-buffer-kb: profile
-  dir24-8-min-ranges: profile
-  huge-pages: profile
-  route-cache-size: profile
-  route-cache-ttl-secs: profile
-  dns-answer-cache-size: profile
-  dns-message-cache-size: profile
-  stats-batch-kb: profile
-  stats-batch-ops: profile
-  stats-max-buckets: profile
-  allocator-arenas: profile
-  allocator-trim: profile
-  sqlite-cache-kb: profile
-  dynamic-scaling: profile
-  dynamic-shrink-idle-secs: profile
-  dynamic-tick-secs: profile
-  worker-threads: profile
-  max-blocking-threads: profile
-  thread-stack-kb: profile
-  tokio-event-interval: profile
-  tokio-global-queue-interval: profile
-  tcp-splice: profile
-  tcp-nodelay: profile
-  tcp-listen-backlog: profile
-  tcp-keepalive-secs: profile
-  tcp-recv-buffer-kb: profile
-  tcp-send-buffer-kb: profile
-  udp-recv-buffer-kb: profile
-  udp-send-buffer-kb: profile
-  udp-session-idle-secs: profile
-  udp-channel-capacity: profile
-  fullcone-max-bindings: profile
-  dns-max-concurrent: profile
-  probe-concurrency: profile
-  tun-icmp-concurrency: profile
-  icmp-mux-pool-size: profile
-  icmp-mux-idle-secs: profile
-  adtp-conn-window-kb: profile
-  adtp-stream-window-kb: profile
-  adtp-fec-max-window: profile
-  adtp-replay-window: profile
-  adtp-slab-pool-kb: profile
+  profile: client                            # The preset that sets everything below. See Profiles. Default: client
+  # route:
+  #   find-socket: on-demand                 # Look up the user of a connection. on-demand | always | off. Default: on-demand
+  #   find-process: on-demand                # Look up the program. on-demand | always | off. Default: on-demand
+  #   load-asndata: on-demand                # ASN data. on-demand | always | off. Default: on-demand
+  #   load-geoip: on-demand                  # GeoIP data. on-demand | always | off. Default: on-demand
+  #   load-geosite: on-demand                # GeoSite data. on-demand | always | off. Default: on-demand
+  #   geoip-load-mode: profile               # standard | low-mem. Default: profile
+  #   geosite-load-mode: profile             # standard | low-mem. Default: profile
+  # sniff:
+  #   find-server-first-protocol: on-demand  # Detect protocols. on-demand | always | off. Default: on-demand
+  # ip-matcher: profile                      # binary-search | dir24-8. Default: profile
+  # domain-matcher: profile                  # compact | fast. Default: profile
+  # checksum: profile                        # auto | scalar | simd. Default: profile
+  # salamander-xor: profile                  # auto | scalar | simd. Default: profile
+  # gf256-fec: profile                       # auto | scalar | simd. Default: profile
+  # relay-buffer-kb: profile                 # Copy buffer of a connection, 4-1024. Default: profile
+  # splice-pipe-kb: profile                  # Pipe for splice(2), 16-1024. Default: profile
+  # tun-tcp-buffer-kb: profile               # Buffer of a smoltcp connection, 8-256. Default: profile
+  # dir24-8-min-ranges: profile              # Smallest list for dir24-8, 1-65536. Default: profile
+  # huge-pages: profile                      # true | false. Huge pages for large tables. Default: profile
+  # route-cache-size: profile                # Route decisions to cache, 0-65536. Default: profile
+  # route-cache-ttl-secs: profile            # 5-3600. Default: profile
+  # dns-answer-cache-size: profile           # DNS answers to cache, 0-65536. Default: profile
+  # dns-message-cache-size: profile          # DNS messages to cache, 0-65536. Default: profile
+  # stats-batch-kb: profile                  # Traffic between two counter updates, 4-1024. Default: profile
+  # stats-batch-ops: profile                 # Reads and writes between two updates, 1-512. Default: profile
+  # stats-max-buckets: profile               # Domains, apps and connections to count, 64-65536. Default: profile
+  # allocator-arenas: profile                # 0-128. 0: chosen by the allocator. Default: profile
+  # allocator-trim: profile                  # true | false. Return unused memory regularly. Default: profile
+  # sqlite-cache-kb: profile                 # Cache of each database, 64-16384. Default: profile
+  # dynamic-scaling: profile                 # true | false. Resize caches with the load. Default: profile
+  # dynamic-shrink-idle-secs: profile        # Idle time before a cache shrinks, 15-3600. Default: profile
+  # dynamic-tick-secs: profile               # Time between checks, 5-600. Default: profile
+  # worker-threads: profile                  # 0-256. 0: from the number of CPU cores. Default: profile
+  # max-blocking-threads: profile            # 1-512. Default: profile
+  # thread-stack-kb: profile                 # 256-16384. Default: profile
+  # tokio-event-interval: profile            # 1-1024. Default: profile
+  # tokio-global-queue-interval: profile     # 1-1024. Default: profile
+  # tcp-splice: profile                      # true | false. Forward without copying, Linux only. Default: profile
+  # tcp-nodelay: profile                     # true | false. Default: profile
+  # tcp-listen-backlog: profile              # 16-65535. Default: profile
+  # tcp-keepalive-secs: profile              # 0-7200. 0: off. Default: profile
+  # tcp-recv-buffer-kb: profile              # 0 or 4-16384. 0: set by the kernel. Default: profile
+  # tcp-send-buffer-kb: profile              # 0 or 4-16384. 0: set by the kernel. Default: profile
+  # udp-recv-buffer-kb: profile              # 0 or 16-32768. 0: set by the kernel. Default: profile
+  # udp-send-buffer-kb: profile              # 0 or 16-32768. 0: set by the kernel. Default: profile
+  # udp-session-idle-secs: profile           # Idle time before a UDP session is closed, 5-3600. Default: profile
+  # udp-channel-capacity: profile            # Packets queued in each UDP session, 8-4096. Default: profile
+  # fullcone-max-bindings: profile           # 0-65536. 0: not cached. Default: profile
+  # dns-max-concurrent: profile              # DNS queries at the same time, 16-65536. Default: profile
+  # probe-concurrency: profile               # Delay tests at the same time, 1-256. Default: profile
+  # tun-icmp-concurrency: profile            # Pings at the same time in TUN, 4-4096. Default: profile
+  # icmp-mux-pool-size: profile              # ICMP tunnels kept for each outbound, 0-128. Default: profile
+  # icmp-mux-idle-secs: profile              # 5-600. Default: profile
+  # adtp-conn-window-kb: profile             # Receive window of a connection, 64-65536. Default: profile
+  # adtp-stream-window-kb: profile           # Receive window of a stream, 16-65536. Default: profile
+  # adtp-fec-max-window: profile             # 1-64. Default: profile
+  # adtp-replay-window: profile              # Packets, 64-65536. Default: profile
+  # adtp-slab-pool-kb: profile               # 0-65536. 0: off. Default: profile
 ```
 
 Settings for lookup tables, buffers, caches, threads and sockets. All fields are optional.
 
 The default value of every field except `profile`, `route` and `sniff` is `profile`, which means that the selected `profile` decides. The values of each profile are listed in [Profiles](#profiles). Set a value to override the profile for that field.
-
-CPU features are detected once at startup (AVX2 or SSE2 on x86_64, NEON on aarch64). The matching functions are then stored as function pointers, so no detection happens while traffic is forwarded.
 
 **`profile`**: `string`
 
@@ -157,19 +155,19 @@ The maximum number of statistics buckets for domains, apps and connections. The 
 
 **`allocator-arenas`**: `integer`
 
-A hint for the number of memory allocator arenas. The valid range is `0–128`. `0` uses the default of the allocator. Default value is `profile`.
+The maximum number of arenas of the memory allocator. Only used on Linux with glibc, and only read when calibox starts. The valid range is `0–128`. `0` uses the default of the allocator. Default value is `profile`.
 
 **`allocator-trim`**: `boolean`
 
-Whether to return unused heap memory periodically, for example with `malloc_trim`, to keep RSS low. Default value is `profile`.
+Whether to return unused memory to the system regularly with `malloc_trim`. Only used on Linux with glibc. Default value is `profile`.
 
 **`sqlite-cache-kb`**: `integer`
 
-The maximum page cache of the runtime SQLite databases, in KiB. This includes `stat.db`, `select.db` and the Fake-IP store. The valid range is `64–16384`. Default value is `profile`.
+The maximum page cache of each of the databases `select.db`, `config.db`, `stat.db` and `history.db`, in KiB. The valid range is `64–16384`. Default value is `profile`.
 
 **`dynamic-scaling`**: `boolean`
 
-Whether the route and DNS caches grow and shrink with load, within their `min..max` bounds. Default value is `profile`.
+Whether the route and DNS caches grow and shrink with the load. A size set for a cache is then its maximum. Default value is `profile`.
 
 **`dynamic-shrink-idle-secs`**: `integer`
 
@@ -181,7 +179,7 @@ How often the background task checks whether dynamic caches should shrink, in se
 
 ### Tokio Runtime & Scheduler
 
-The following 5 fields are applied at process startup, before the Tokio runtime is created. Changing them requires a restart. Hot reload does not apply them.
+These 5 fields are only read when calibox starts. Changing them requires a restart.
 
 **`worker-threads`**: `integer`
 
@@ -392,7 +390,7 @@ perf:
 
 **`find-server-first-protocol`**: `string`
 
-When to detect the protocol of a connection, for every protocol that [`PROTOCOL`](/docs/config/route/#protocol-detection) knows; what this can avoid is the wait on connections where the server speaks first, as in SMTP or MySQL. Default value is `on-demand`.
+When to detect the protocol of a connection for [`PROTOCOL`](/docs/config/route/#protocol-detection) rules. Detection costs time only if the server speaks first, as in SMTP or MySQL: the connection then waits for data from the client that does not come. Despite its name, the option applies to all protocols. Default value is `on-demand`.
 
 - `on-demand`: only when a connection reaches a `PROTOCOL` or `LUA` rule. A connection decided by an earlier rule does not wait.
 - `always`: for every connection, before the rules and also without such a rule. Every connection where the server speaks first waits.

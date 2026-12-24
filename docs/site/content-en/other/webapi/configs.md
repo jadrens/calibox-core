@@ -29,7 +29,26 @@ Returns the running configuration without secrets, users, nodes and rules.
   "persisted-overrides-count": 0,
   "warnings-count": 0,
   "stats": { "persist": false, "users": true, "connections": true, "apps": true },
-  "tun": { "enable": false },
+  "tun": {
+    "enable": true,
+    "device": "calibox0",
+    "stack": "smoltcp",
+    "mtu": 1500,
+    "addresses": ["172.19.0.1/30"],
+    "auto-route": true,
+    "auto-redirect": false,
+    "strict-route": false,
+    "auto-route-lan": false,
+    "route-exclude-address": [],
+    "exclude-interface": [],
+    "exclude-uid": [],
+    "exclude-uid-range": [],
+    "routing-mark": 2026,
+    "endpoint-independent-nat": false,
+    "forward-icmp": "blackhole",
+    "max-tcp-sessions": 8192,
+    "max-udp-sessions": 2048
+  },
   "dns": {
     "enable": true,
     "mode": "fake-ip",
@@ -42,26 +61,91 @@ Returns the running configuration without secrets, users, nodes and rules.
     "update-ns": [],
     "cache": { "algorithm": "reject", "capacity": 65536, "retention": 86400, "sliding": true, "ttl": 60 },
     "fake-ip": { "ipv4-range": ["198.18.0.0/15"], "ipv6-range": ["2001:2::/64"], "mode": "random" },
-    "hosts": { "enable": true, "use-config": true, "use-system": false }
+    "hosts": { "enable": false, "use-config": true, "use-system": false }
   },
-  "on-unprivileged": { "default": "error", "tun": "error", "tproxy": "error" },
-  "perf": { "profile": "client", "ip-matcher": "binary-search", "worker-threads": 0 }
+  "on-unprivileged": {
+    "default": "error",
+    "privileged-port": { "mode": "error" },
+    "adtp-ftcp-mimic": { "action": "error" },
+    "adtp-ftcp-tun": { "action": "error" },
+    "tun": "error",
+    "tproxy": "error",
+    "socket-bind": "error",
+    "icmp": "error",
+    "tcp-cc": "error"
+  },
+  "perf": {
+    "profile": "client",
+    "ip-matcher": "binary-search",
+    "domain-matcher": "compact",
+    "dir24-8-min-ranges": 64,
+    "huge-pages": false,
+    "geoip-load-mode": "standard",
+    "geosite-load-mode": "standard",
+    "route-cache-min": 512,
+    "route-cache-max": 512,
+    "route-cache-ttl-secs": 300,
+    "dynamic-scaling": false,
+    "dynamic-tick-secs": 30,
+    "dynamic-shrink-idle-secs": 120,
+    "dns-answer-cache-min": 1024,
+    "dns-answer-cache-max": 1024,
+    "dns-message-cache-min": 2048,
+    "dns-message-cache-max": 2048,
+    "dns-max-concurrent": 1024,
+    "worker-threads": 0,
+    "max-blocking-threads": 32,
+    "thread-stack-bytes": 4194304,
+    "tokio-event-interval": 61,
+    "tokio-global-queue-interval": 31,
+    "allocator-arenas": 4,
+    "allocator-trim": true,
+    "relay-buffer-bytes": 65536,
+    "tcp-splice": true,
+    "splice-pipe-bytes": 262144,
+    "tcp-nodelay": true,
+    "tcp-listen-backlog": 1024,
+    "tcp-keepalive-secs": 0,
+    "tcp-recv-buffer-bytes": 0,
+    "tcp-send-buffer-bytes": 0,
+    "udp-recv-buffer-bytes": 524288,
+    "udp-send-buffer-bytes": 524288,
+    "udp-session-idle-secs": 60,
+    "udp-channel-capacity": 64,
+    "fullcone-max-bindings": 2048,
+    "tun-tcp-buffer-bytes": 65536,
+    "tun-icmp-concurrency": 256,
+    "icmp-mux-pool-size": 8,
+    "icmp-mux-idle-secs": 30,
+    "probe-concurrency": 16,
+    "stats-batch-kb": 64,
+    "stats-batch-ops": 32,
+    "stats-max-buckets": 1024,
+    "sqlite-cache-kb": 256,
+    "checksum": "simd",
+    "gf256-fec": "simd",
+    "salamander-xor": "simd",
+    "adtp-conn-window-bytes": 4194304,
+    "adtp-stream-window-bytes": 1048576,
+    "adtp-fec-max-window": 32,
+    "adtp-replay-window": 2048,
+    "adtp-slab-pool-bytes": 2097152
+  }
 }
 ```
 
-The example is shortened: `on-unprivileged` and `perf` have more fields.
-
 | Field | Description |
 | --- | --- |
+| `mode`, `log-level`, `find-process`, `sniffing`, `unified-delay`, `stats` | See [`PATCH /configs`](#patch-configs) |
 | `mode-list` | Available values of `mode` |
-| `port`, `socks-port`, `mixed-port`, `tproxy-port` | Port of an `http`, `socks5`, `mixed` or `tproxy` inbound. Absent if there is none. With several of one type, the last one without `users` is shown |
+| `port`, `socks-port`, `mixed-port`, `tproxy-port` | Port of an `http`, `socks5`, `mixed` or `tproxy` inbound. Absent if there is none. With several of one type, the last one without `users` is shown, or the last one if all have `users` |
 | `allow-lan` | Whether a local proxy inbound accepts other devices. Absent if there is no `http`, `https`, `socks5` or `mixed` inbound |
 | `persist-runtime-config` | Whether changes are saved to `config.db` |
 | `persisted-overrides-count` | Number of saved changes, see [`GET /configs/overrides`](#get-configs-overrides) |
 | `warnings-count` | Number of entries in [`GET /warnings`](/docs/other/webapi/system/#get-warnings) |
-| `tun` | The [TUN options](/docs/config/tun/) with `enable`. Only `enable` if TUN was never configured |
-| `dns` | The main [DNS options](/docs/config/dns/). Upstream URLs are cut to scheme, host and port |
-| `on-unprivileged`, `perf` | The values in effect after defaults are applied |
+| `tun` | The [TUN options](/docs/config/tun/) with `enable`, named without the prefix `enable-`. Only `enable` if TUN was never configured |
+| `dns` | The main [DNS options](/docs/config/dns/). Upstream URLs are cut to scheme, host and port. `lab://` and `ts://` upstreams are not listed |
+| `on-unprivileged`, `perf` | The values in effect after defaults are applied. `perf` does not include [`perf.route`](/docs/config/perf/#perf-route) and [`perf.sniff`](/docs/config/perf/#perf-sniff). Sizes are in bytes |
 
 ## `PATCH /configs`
 
@@ -88,7 +172,7 @@ curl -X PATCH -H "Authorization: Bearer $CALIBOX_SECRET" \
 
 | Key in `tun` | Type | Values |
 | --- | --- | --- |
-| `enable` | boolean | Turns TUN on or off |
+| `enable` | boolean | Turns TUN on or off, see [TUN without a configuration](#tun-without-a-configuration) |
 | `stack` | string | `smoltcp`, `system`, `mixed` |
 | `mtu` | integer | `576` to `65535` |
 | `auto-route`, `auto-redirect`, `strict-route`, `endpoint-independent-nat` | boolean | |
@@ -104,7 +188,7 @@ curl -X PATCH -H "Authorization: Bearer $CALIBOX_SECRET" \
 | `fake-ip.ipv4-range`, `fake-ip.ipv6-range` | list of strings | Address pools in CIDR form |
 | `fake-ip.mode` | string | `random`, `sequential` |
 
-A dot means a nested object: `{"dns":{"cache":{"algorithm":"lru"}}}`. An empty object is an error. Boolean keys that start with `enable-` in the YAML file are accepted in that form too.
+A dot means a nested object: `{"dns":{"cache":{"algorithm":"lru"}}}`. An empty object is an error. Boolean keys that start with `enable-` in the YAML file are accepted in that form too. Other `tun` keys can be sent while TUN is off. They are used once it is turned on.
 
 | Status | Meaning |
 | --- | --- |
@@ -126,6 +210,17 @@ Unlike in Clash, ports cannot be changed here, and unknown keys are errors.
 `allow-lan` moves `http`, `https`, `socks5` and `mixed` inbounds between loopback and all interfaces. The port stays the same. When it is turned on, an inbound on a specific LAN address stays where it is. `tproxy` and server inbounds such as VLESS are not affected. Without a suitable inbound, the answer is `400`.
 
 > Warning: Once it is on, every device that can reach the port can use the proxy. On a public host, set `users` on the inbound or restrict the sources with a firewall first.
+
+### TUN without a configuration
+
+If the YAML file has no `proxy.tun`, `tun.enable: true` uses these values:
+
+| Option | Value |
+| --- | --- |
+| Inbound | The first `mixed` inbound, otherwise the first `socks5`, `http` or `tproxy` one. Without any, the answer is `400` |
+| `stack` | `mixed` |
+| `auto-route`, `endpoint-independent-nat` | `true` |
+| `addresses` | `172.19.0.1/30`, and `fdfe:dcba:9876::1/126` if the DNS answers IPv6 |
 
 ## `PUT /configs`
 
@@ -152,7 +247,8 @@ curl -X PUT -H "Authorization: Bearer $CALIBOX_SECRET" http://127.0.0.1:19090/co
 
 - The [listeners are rebuilt](/docs/other/webapi/requests/#changes-that-rebuild-the-listeners) and all connections close.
 - Traffic totals start from zero unless [`stats.persist`](/docs/config/stats/) is on.
-- `payload` is not written to disk. The next reload reads the startup file. A payload also drops runtime changes to `allow-lan`, `tun` and `dns`. Other saved changes still apply on top of it.
+- `payload` is not written to disk. The next reload reads the startup file.
+- A `payload` is used without the runtime changes to `allow-lan`, `tun` and `dns`. The saved ones stay in `config.db` and apply again after a restart. Other saved changes apply on top of the `payload`.
 
 ## `GET /configs/overrides`
 
@@ -188,6 +284,7 @@ Lists the changes saved in `config.db`.
 | --- | --- |
 | `persist_enabled` | Whether changes are being saved now |
 | `yaml_default` | `config.persist.runtime-config` from the YAML file |
+| `count` | Number of `items` |
 | `items[].key` | Changed option. Nested options use dots, such as `dns.cache.algorithm` |
 | `items[].category` | `general`, `stats`, `tun` or `dns` |
 | `items[].value` | Saved value. DNS upstream URLs are cut to scheme, host and port |

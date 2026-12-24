@@ -7,42 +7,44 @@ sidebar_position: 2
 
 ```yaml
 config:
-  data-dir: .
-  mode: rule
-  log-level: info
-  persist:
-    test-history: false
-    runtime-config: false
-    route: true
-  enable-unified-delay: false
-  on-unprivileged:
-    default: error
-    privileged-port: "x + 10000"
-    adtp-ftcp-mimic:
-      action: fallback-udp
-      port: "x + 1000"
-    adtp-ftcp-tun: fallback-tcp
-    tun: disable
-    tproxy: skip
-    socket-bind: ignore
-    icmp: local
-    tcp-cc: kernel-default
-  updates:
-    enable-auto: true
-    core:
-      url: 'https://updates.example.org/calibox-core'
-      enable-auto: false
-    geoip:
-      url: 'https://updates.example.org/GeoIP.dat'
-    geosite:
-      url: 'https://updates.example.org/GeoSite.dat'
-    asn:
-      url: 'https://updates.example.org/ASN.mmdb'
-    ui:
-      url: 'https://updates.example.org/ui.zip'
+  data-dir: .                                    # 存放数据库、Geo 数据、规则文件和脚本的目录．默认：.
+  mode: rule                                     # rule | global | direct．默认：rule
+  log-level: info                                # debug | info | warning | error | silent．默认：info
+  # enable-unified-delay: false                  # 测速时不计握手耗时．默认：false
+  # persist:
+  #   test-history: false                        # 保存测速结果．默认：false
+  #   runtime-config: false                      # 保存通过 PATCH /configs 做的修改．默认：false
+  #   route: true                                # 保存通过 API 添加的路由规则．默认：true
+  # on-unprivileged:                             # 缺少权限时的处理：此对象、error 或 degrade．默认：error
+  #   default: error                             # error | degrade．用于以下未设置的字段．默认：error
+  #   privileged-port: error                     # error | skip | 'x + 10000' | 对象．默认：同 default
+  #   adtp-ftcp: error                           # error | fallback-udp | fallback-tcp | disable．默认：同 default
+  #   adtp-ftcp-mimic:                           # 此对象，或上一行的值．默认：同 adtp-ftcp
+  #     action: fallback-udp                     # 必填
+  #     port: 'x + 1000'                         # 新端口．默认：端口不变
+  #   adtp-ftcp-tun: fallback-tcp                # 同上．默认：同 adtp-ftcp
+  #   tun: error                                 # error | strip-route | disable．默认：同 default
+  #   tproxy: error                              # error | skip．默认：同 default
+  #   socket-bind: error                         # error | ignore．默认：同 default
+  #   icmp: error                                # error | local | blackhole．默认：同 default
+  #   tcp-cc: error                              # error | kernel-default．默认：同 default
+  # updates:
+  #   enable-auto: false                         # 在后台自动更新．默认：false
+  #   core:                                      # 内核本身．各更新源默认：不更新
+  #     url: 'https://example.org/calibox-core'  # HTTPS，或回环地址上的 HTTP．必填
+  #     enable-auto: false                       # 仅用于该更新源．默认：同 updates.enable-auto
+  #     interval: 24h                            # 1s-365d，或秒数．默认：24h
+  #   geoip:                                     # geoip.dat．字段同 core
+  #     url: 'https://example.org/GeoIP.dat'
+  #   geosite:                                   # geosite.dat．字段同 core
+  #     url: 'https://example.org/GeoSite.dat'
+  #   asn:                                       # ASN.mmdb．字段同 core
+  #     url: 'https://example.org/ASN.mmdb'
+  #   ui:                                        # Web 面板．字段同 core
+  #     url: 'https://example.org/ui.zip'
 ```
 
-设置内核的全局参数，包括数据目录、日志级别、进程查询、运行态持久化和在线更新．
+数据目录、日志、持久化、权限不足时的处理和在线更新等全局设置．所有字段均可选．
 
 **`data-dir`**: `string`
 
@@ -60,7 +62,7 @@ config:
 
 **`log-level`**: `string`
 
-日志级别．默认为 `info`．可选值为 `debug`、`info`、`warning`（别名 `warn`）、`error` 和 `silent`．设置了环境变量 `RUST_LOG` 时，以环境变量为准．
+日志级别．默认为 `info`．可选值为 `debug`、`info`、`warning`（别名 `warn`）、`error` 和 `silent`．设置环境变量 `RUST_LOG` 时，控制台输出以该变量为准，API 中的日志不受影响．
 
 **`persist`**: [`object`](#config-persist)
 
@@ -72,12 +74,12 @@ config:
 
 **`on-unprivileged`**: `string` | [`object`](#config-on-unprivileged)
 
-缺少 Linux Capabilities 或 `/dev/net/tun` 权限时的回落策略，常见于 Android 非 root 环境和普通用户．默认为 `error`．
+缺少所需的 Linux capability 或 `/dev/net/tun` 时如何处理，常见于没有 root 的 Android 和普通桌面用户．默认为 `error`．
 
-可以填写以下简写，也可以填写完整的对象：
+可以填写对象，也可以填写以下字符串：
 
-- `error`：报错并拒绝启动．
-- `degrade`：启用内置的降级策略，并输出结构化告警．
+- `error`：calibox 不会启动．
+- `degrade`：停用或替换需要特权的功能后启动，并逐项发出警告．见[列表](#config-on-unprivileged)．
 
 **`updates`**: [`object`](#config-updates)
 
@@ -99,7 +101,7 @@ config:
 
 **`runtime-config`**: `boolean`
 
-是否将 `PATCH /configs` 修改的运行态覆盖项保存到 `<data-dir>/config.db`．默认为 `false`．
+是否将通过 [`PATCH /configs`](/docs/other/webapi/configs/) 做的修改保存到 `<data-dir>/config.db`．默认为 `false`．已保存的修改优先于 YAML 文件．
 
 **`route`**: `boolean`
 
@@ -116,7 +118,7 @@ config:
 | `config.db` | 通过 [`PATCH /configs`](/docs/other/webapi/configs/) 做的修改 | 启用 [`persist.runtime-config`](#config-persist) | 恢复为 YAML 中的配置 |
 | `history.db` | 测速结果 | 启用 [`persist.test-history`](#config-persist) | 历史为空 |
 | `stat.db` | 流量累计，包括有 `traffic-limit` 的用户 | 启用 [`stats.persist`](/docs/config/stats/) | 累计值和已用配额从 0 开始 |
-| `fakeip.db` | Fake-IP 地址，在退出和重载时保存 | 使用 [`fake-ip`](/docs/config/dns/)，且未设置 `dns.cache.database`、`restart-ttl` 不为 `0` | 仍在使用旧地址的客户端需要重新解析 |
+| `fakeip.db` | Fake-IP 地址，在退出和重载时保存，载入后删除 | 使用 [`fake-ip`](/docs/config/dns/)，且未设置 `dns.cache.database`、`restart-ttl` 不为 `0` | 仍在使用旧地址的客户端需要重新解析 |
 | `mitm.db` | 通过[接口](/docs/other/webapi/mitm/)添加的 MITM 主机和规则 | 启用 [`mitm.persist`](/docs/config/mitm/)，且启用 `api`、`mitm` 或 `capture` | 这些主机和规则丢失 |
 | `cert.db` | 自动生成的 MITM CA，含私钥 | 启用 `mitm`，且未设置 `ca-cert` 和 `ca-key` | 生成新的 CA，所有设备需要重新信任 |
 | `capture.db` | 抓包记录，仅在 [`capture`](/docs/config/capture/) 开启时写入 | 启用 [`capture.persist`](/docs/config/capture/)，且启用 `api`、`mitm` 或 `capture` | 记录丢失 |
@@ -129,7 +131,7 @@ config:
 
 #### 隐私数据
 
-在 Linux 和 Android 上，只有运行 calibox 的用户可以读取这些文件．旧版本创建的文件如果可以被其他用户读取，calibox 打开后也会收紧权限．在 Windows 上，文件使用所在目录的权限．
+在 Linux 和 Android 上，只有运行 calibox 的用户可以读取这些文件．如果已有文件可以被其他用户读取，calibox 打开时会修改其权限．在 Windows 上，文件使用所在目录的权限．
 
 `cert.db` 和 `tailscale.json` 含有私钥，`capture.db` 可能含有密码和 Cookie，`stat.db` 和 `fakeip.db` 会显示访问过的域名．复制和备份时请注意．设置 `capture.persist: false` 后，抓包记录不会写入磁盘．
 
@@ -141,7 +143,8 @@ config:
 | `mitm.db` | 发出警告，通过接口添加的主机和规则不生效 |
 | `capture.db` | 发出警告，记录仅保存在内存中 |
 | `cert.db` | 发出警告．[`mitm`](/docs/config/mitm/) 关闭，HTTPS 不会被解密或改写．请恢复该文件，或删除后生成新的 CA |
-| `route.db` | calibox 不会启动．请恢复或删除该文件 |
+| `route.db`、`dns.cache.database` | calibox 不会启动．请恢复或删除该文件 |
+| `fakeip.db` | 发出警告，不使用保存的地址 |
 
 ## `config.on-unprivileged`
 
@@ -167,29 +170,46 @@ config:
 
 **`default`**: `string`
 
-子项未显式配置时采用的行为．可选值为 `error` 和 `degrade`．默认为 `error`．
+未设置的字段采用的行为．可选值为 `error` 和 `degrade`．默认为 `error`．设为 `degrade` 时使用以下值：
+
+| 字段 | `degrade` 时的值 |
+| --- | --- |
+| `privileged-port` | `53` 改为 `1053`，`80` 改为 `8080`，`443` 改为 `8443`，其他端口为 `x + 10000` |
+| `adtp-ftcp` | `fallback-udp` |
+| `tun` | `disable` |
+| `tproxy` | `skip` |
+| `socket-bind` | `ignore` |
+| `icmp` | `local` |
+| `tcp-cc` | `kernel-default` |
 
 **`privileged-port`**: `string` | `object`
 
-缺少 `CAP_NET_BIND_SERVICE` 时，如何处理 `< 1024` 的监听端口．对 `api`、`dns` 和 `inbounds` 生效．可选值为 `error`、`skip`、公式字符串（如 `"x + 10000"`）和对象 `{ overrides, formula, on-conflict }`．
+缺少 `CAP_NET_BIND_SERVICE` 时，如何处理 `< 1024` 的监听端口．对 `api`、`dns` 和 `inbounds` 生效．可选值为 `error`、`skip`、公式字符串（如 `"x + 10000"`）和对象 `{ overrides, formula, on-conflict }`．对象中至少要有 `overrides` 和 `formula` 之一．`overrides` 为单个端口指定新端口，其余端口使用公式．
 
-公式是整数表达式，变量为 `x`（别名 `port`）．支持 `+ - * / %`、括号和三元比较（`< <= > >= == != ? :`）．映射结果必须落在 `1024–65535` 内．
+公式是整数表达式，变量为 `x`（别名 `port`）．支持 `+ - * / %`、括号和三元比较（`< <= > >= == != ? :`）．新端口必须在 `1024–65535` 内．
 
-`on-conflict` 的可选值为 `error` 和 `skip`，默认为 `error`．
+`on-conflict` 决定新端口在配置中已被使用时如何处理：`error`（默认）或 `skip`．
 
 **`adtp-ftcp` / `adtp-ftcp-mimic` / `adtp-ftcp-tun`**: `string` | `object`
 
 缺少 `CAP_BPF`、`CAP_NET_ADMIN` 或 `/dev/net/tun`，或运行在非 Linux 平台时，如何处理 ADTP Fake-TCP．`adtp-ftcp` 是另外两项共同的默认值．
 
-可选值为 `error`、`fallback-udp`、`fallback-tcp`和 `disable`．也可以写成对象 `{ action, port }`，其中 `port` 是可选的回落端口公式，结果必须落在 `1–65535` 内．
+可选值：
+
+- `error`：报错．
+- `fallback-udp`：改用基于 UDP 的 ADTP．
+- `fallback-tcp`：改用普通 TCP 连接．自身没有加密的节点会被停用，以免发送明文．
+- `disable`：跳过入站或停用出站．
+
+也可以写成对象 `{ action, port }`，其中 `port` 是 `fallback-udp` 或 `fallback-tcp` 的端口公式，可选，结果必须在 `1–65535` 内．
 
 **`tun`**: `string`
 
 缺少权限时如何处理 TUN．
 
 - `error`：报错．
-- `strip-route`：继承 `VpnService` 的 `tun_fd` 时，去掉内核自动路由项．
-- `disable`：没有 `tun_fd` 时不启动 TUN．
+- `strip-route`：仅用于 Android `VpnService` 打开的设备，此时路由由应用管理，因此去掉路由选项．没有这种设备时与 `error` 相同．
+- `disable`：不启动 TUN．使用 `VpnService` 的设备时与 `strip-route` 相同．
 
 **`tproxy`**: `string`
 
@@ -197,17 +217,17 @@ config:
 
 **`socket-bind`**: `string`
 
-缺少 `CAP_NET_RAW` 或 `CAP_NET_ADMIN` 时，如何处理 `interface-name` 与 `routing-mark`．可选值为 `error` 和 `ignore`，后者忽略这两个字段．
+缺少 `CAP_NET_RAW` 时如何处理 `interface-name`，以及缺少 `CAP_NET_ADMIN` 时如何处理 `routing-mark`，包括 `dns` 和 `proxy.tun` 中的字段．可选值为 `error` 和 `ignore`，后者忽略这两个字段．
 
 **`icmp`**: `string`
 
-缺少权限时如何处理 ICMP．可选值为 `error`、`local` 和 `blackhole`．`local` 表示在栈内模拟 Echo 回包．
+缺少权限时如何处理 [`proxy.tun.forward-icmp`](/docs/config/tun/)．可选值为 `error`、`local` 和 `blackhole`．后两者会取代 `forward-icmp` 的值．
 
 **`tcp-cc`**: `string`
 
 平台不支持按连接设置 TCP 拥塞控制时如何处理 `tcp-congestion`．可选值为 `error` 和 `kernel-default`．Linux 和 Android 支持按连接设置，算法缺失时在连接建立时回退，不受此项影响．
 
-> 提示：每次降级都会产生一条结构化的 `RuntimeWarning`．启动时和执行 `--check` 时，告警打印到 stderr，并写入 `tracing::warn!`，可以在 `/logs` 中看到．也可以通过 `GET /warnings` 查询．`GET /configs` 会返回 `on-unprivileged` 与 `warnings-count`．
+> 提示：每次降级都会产生一条警告．警告会写入日志，由 `--check` 打印，也可以通过 `GET /warnings` 查询．
 
 ## `config.updates`
 
@@ -243,16 +263,16 @@ config:
 
 | 更新源 | 更新内容 |
 | --- | --- |
-| `core` | 内核二进制文件 |
+| `core` | 内核二进制文件．替换前先用 `--check` 测试新文件 |
 | `geoip` | `data-dir` 中的 `geoip.dat` |
 | `geosite` | `data-dir` 中的 `geosite.dat` |
 | `asn` | `data-dir` 中的 `ASN.mmdb`，供 [`IP-ASN`](/docs/config/route/#asn-shu-ju-ku) 规则使用．必须是未压缩的 `.mmdb` 文件 |
-| `ui` | Web 面板，格式为 ZIP |
+| `ui` | [`api.ui`](/docs/config/api/) 中的 Web 面板，格式为 ZIP．整个目录会被替换，因此其中不能存放其他文件 |
 
-- `url`：必填．只允许 HTTPS 或回环地址上的 HTTP，最多跟随 10 次重定向．
+- `url`：必填．只允许 HTTPS 或回环地址上的 HTTP，不能包含用户名或密码．最多跟随 10 次重定向．
 - `enable-auto`：单独覆盖 `updates.enable-auto`．
-- `interval`：该更新源的更新间隔．默认为 `24h`，取值范围为 `1s–365d`．可以填写正整数秒，也可以使用带 `s`、`m`、`h`、`d` 或 `w` 单位的时长．
+- `interval`：该更新源的更新间隔．默认为 `24h`，取值范围为 `1s–365d`．可以填写正整数秒，也可以使用带 `s`、`m`、`h`、`d` 和 `w` 单位的时长，如 `12h` 或 `1d12h`．
 
 数据库通过检查后才会替换旧文件，随后重新载入规则，不断开连接．如果有规则使用某个数据库，启动内核时该文件必须已经存在．
 
-> 注意：热重载（`PUT /configs`、`POST /restart` 或 `SIGHUP`）可以更新 `enable-auto` 与 `interval`，但不能修改已启动条目的 `url`．
+> 注意：热重载（`PUT /configs`、`POST /restart` 或 `SIGHUP`）可以修改 `enable-auto` 和 `interval`，但不能修改 `url`，也不能增减更新源，这些修改需要重启．

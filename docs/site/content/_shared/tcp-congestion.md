@@ -8,8 +8,11 @@ tcp-congestion:
   bbr-overrides:
     warm-cwnd-cap: 768
     warm-rounds: 1
+```
 
-# 或 fixed-rate Brutal
+使用固定速率：
+
+```yaml
 tcp-congestion:
   algorithm: brutal
   prefer: ebpf
@@ -40,7 +43,7 @@ Android 上只选用内核已注册的算法．GKI 内核通常不带 BBR，需�
 
 **`algorithm`**: `string`
 
-拥塞控制算法．可选值为 `bbr`、`brutal` 和 `system`．使用 `dirtls-reality-vision` 时默认为 `bbr`．`system` 表示不覆盖系统设置，此时不接受其他字段．
+拥塞控制算法．可选值为 `bbr`、`brutal` 和 `system`．默认为 `bbr`．`brutal` 以固定速率发送．`system` 表示不覆盖系统设置，此时只能同时填写 `prefer`．
 
 **`prefer`**: `string`
 
@@ -81,7 +84,7 @@ eBPF BBR 如何响应 ECN 拥塞标记．可选值为 `auto` 和 `off`．默认�
 
 **`brutal-rate`**: `string` | `integer`
 
-目标发送速率．使用 `algorithm: brutal` 时必填，其他算法不可用．取值范围为 `500 Kbps ~ 1 Tbps`．
+目标发送速率．使用 `algorithm: brutal` 时必填，其他算法不可用．取值范围为 `500 Kbps ~ 1 Tbps`．纯整数的单位为字节每秒．
 
 **`brutal-cwnd-gain`**: `number`
 

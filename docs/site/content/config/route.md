@@ -7,17 +7,53 @@ sidebar_position: 9
 
 ```yaml
 route:
-  - 'SLOT,default'
-  - 'LUA,choose.lua,process,DIRECT'
-  - 'AND,((DOMAIN,localhost),(NETWORK,TCP)),default'
-  - 'DST-IP-CIDR,127.0.0.0/8,DIRECT,no-resolve'
-  - 'DST-GEOIP,LAN,DIRECT,no-resolve'
-  - 'GEOSITE,cn,DIRECT'
-  - 'RULE-SET,lists/media.yaml,default,no-resolve'
-  - 'MATCH,default'
+  - 'SLOT,default'                                           # 运行时添加的规则插入此处
+  - 'NETWORK,ICMP,DIRECT'                                    # TCP | UDP | ICMP
+  - 'DST-PORT,80/443/8000-8100,default'                      # 端口与端口段，用 / 分隔
+  - 'SRC-PORT,50000-51000,default'                           # 客户端端口．使用后不再缓存路由结果
+  - 'IN-PORT,1080/2000-2010,default'                         # 入站端口
+  - 'IN-NAME,local-http/local-socks,default'                 # 入站名称
+  - 'IN-USER,alice/bob,default'                              # 已认证用户的名称
+  - 'IN-USER-ID,7/beta,default'                              # 已认证用户的 users[].id
+  - 'IN-INTERFACE,br-lan/eth0,default'                       # 连接进入的网卡
+  - 'DSCP,46/8-10,default'                                   # 0-63，取首个数据包
+  - 'DOMAIN,api.example.org,default,p100:l100MiB2'           # 完整域名．末尾可选：带宽权重与限速
+  - 'DOMAIN-SUFFIX,example.org,default'                      # 域名及其子域名
+  - 'DOMAIN-KEYWORD,tracker,REJECT'                          # 域名中包含的文本
+  - 'DOMAIN-WILDCARD,*.cdn-?.example.org,default'            # * 为任意文本，? 为一个字符
+  - 'DOMAIN-REGEX,^cdn[0-9]+\.example\.org$,default'         # 正则表达式，忽略大小写
+  - 'GEOSITE,category-games@cn,DIRECT'                       # geosite.dat 中的列表．@cn：仅含带此属性的条目
+  - 'SRC-IP-CIDR,192.0.2.0/24,default'                       # 来源 IPv4 网段
+  - 'SRC-IP-CIDR6,2001:db8:1::/48,default'                   # 来源 IPv6 网段
+  - 'SRC-IP-SUFFIX,::aaaa:bbbb:cccc:dddd/64,default'         # 来源 IP 的末尾若干位
+  - 'SRC-IP-ASN,64496,default'                               # 来源 IP 的自治系统．需要 ASN.mmdb
+  - 'SRC-GEOIP,LAN,default'                                  # 来源 IP 的国家或分组
+  - 'DST-IP-CIDR,127.0.0.0/8,DIRECT,no-resolve'              # no-resolve：不为此规则解析域名
+  - 'DST-IP-CIDR6,2001:db8::/32,default,no-resolve'          # 目标 IPv6 网段
+  - 'IP-SUFFIX,::aaaa:bbbb:cccc:dddd/64,default,no-resolve'  # 目标 IP 的末尾若干位
+  - 'IP-VERSION,v6,default,no-resolve'                       # v4 | v6
+  - 'IP-ASN,64496/64500,default,no-resolve'                  # 目标 IP 的自治系统．需要 ASN.mmdb
+  - 'DST-GEOIP,LAN,DIRECT,no-resolve'                        # LAN 或国家代码，如 CN．! 取反
+  - 'UID,1000/2000-2005,default'                             # 本机程序所属用户
+  - 'FWMARK,0x10/100-110,default'                            # 防火墙标记，十进制或十六进制
+  - 'GID,1000/2000-2005,default'                             # 本机程序所属用户组
+  - 'PROCESS-NAME,curl,default'                              # 进程名，Android 上为包名
+  - 'PROCESS-NAME-REGEX,^(curl|wget)$,default'               # 正则表达式，忽略大小写
+  - 'PROCESS-PATH,/usr/bin/firefox,default'                  # 程序的完整路径
+  - 'PROCESS-PATH-REGEX,^/opt/tools/.*$,default'             # 正则表达式，忽略大小写
+  - 'AND,((NETWORK,UDP),(DST-PORT,443)),REJECT'              # 所有条件都命中
+  - 'OR,((DOMAIN,one.test),(DOMAIN,two.test)),default'       # 至少一个条件命中
+  - 'NOT,((NETWORK,TCP)),default'                            # 条件未命中
+  - 'RULE-SET,lists/media.yaml,default,no-resolve'           # 条件文件，全部使用此目标
+  - 'SUB-RULE,(IN-USER,alice),rules/alice.yaml'              # 完整规则文件，条件命中时使用
+  - 'PROTOCOL,ssh/stun,DIRECT'                               # tls | dtls | quic | http | ssh | dns | stun．需要 sniffer
+  - 'LUA,choose.lua,process,default'                         # 脚本．uid 或 process 提供更多字段，可省略
+  - 'MATCH,default'                                          # 其余所有连接．放在最后
 ```
 
-`route` 是必填的非空数组．规则按声明顺序匹配，采用首条命中的规则．全部未命中时拒绝连接．本地 Geo 数据与 `RULE-SET` 在编译规则时载入，匹配过程不读取磁盘．
+`route` 是必填的非空数组．规则按声明顺序匹配，采用首条命中的规则．全部未命中时拒绝连接．示例列出了全部规则类型，实际使用时只需写入需要的几条．
+
+`RULE-SET`、`SUB-RULE` 文件和脚本在启动时读取．GeoIP、GeoSite 和 ASN 数据默认在连接首次用到时载入，可通过 [`perf.route`](/docs/config/perf/#perf-route) 修改．
 
 ## 规则语法
 
@@ -37,7 +73,7 @@ route:
 | `IP-ASN` / `SRC-IP-ASN` | `IP-ASN,13335/15169,proxy,no-resolve` | 自治系统号；需要 [ASN 数据库](#asn-shu-ju-ku) |
 | `DST-GEOIP` | `DST-GEOIP,CN,DIRECT,no-resolve` | 内置 `LAN`；其余查 `geoip.dat` / MMDB；`!` 取反 |
 | `SRC-GEOIP` | `SRC-GEOIP,LAN,DIRECT` | 源 IP 分组 |
-| `GEOSITE` | `GEOSITE,video@cn@!ads,proxy` | `geosite.dat`；支持 `@attr`/`@!attr` 与 `!` 取反 |
+| `GEOSITE` | `GEOSITE,category-games@cn,proxy` | `geosite.dat`；支持 `@attr`/`@!attr` 与 `!` 取反 |
 | `DST-PORT` / `SRC-PORT` | `DST-PORT,80/443/8000-8100,proxy` | 单端口、闭区间、`/` 分隔 |
 | `IN-PORT` | `IN-PORT,1080/2000-2010,proxy` | 入站端口．一个入站可以监听[多个端口](/docs/config/inbounds/#duo-ge-duan-kou) |
 | `IN-INTERFACE` | `IN-INTERFACE,br-lan/eth0,proxy` | 连接进入的网卡．见[连接来源](#lian-jie-lai-yuan) |
@@ -59,9 +95,9 @@ route:
 | `SLOT` | `SLOT,default` | `route.db` 动态规则插入锚点（`^[A-Za-z0-9_.-]{1,64}$`） |
 | `MATCH` | `MATCH,DIRECT` | 顶层兜底规则 |
 
-还原 Fake-IP 后如果没有真实 IP，`DST-GEOIP` 和 `DST-IP-CIDR` 不会命中，也不会触发额外的 DNS 解析．
+目标是域名时（包括由 Fake-IP 还原的域名），`DST-GEOIP`、`DST-IP-CIDR` 等目标 IP 规则会先解析该域名，每个连接最多解析一次．解析失败，或规则带有 `no-resolve` 且尚无真实 IP 时，规则不会命中．
 
-`DST-GEOIP` 依次查找 `geoip.dat`、`Country.mmdb`、`GeoLite2-Country.mmdb`、`GeoIP2-Country.mmdb` 和 `geoip.mmdb`．
+`DST-GEOIP` 和 `SRC-GEOIP` 先在 `data-dir` 的 `geoip.dat` 中查找分组，找不到时使用以下文件中第一个存在的：`Country.mmdb`、`GeoLite2-Country.mmdb`、`GeoIP2-Country.mmdb`、`geoip.mmdb`．
 
 `PROCESS-PATH` 和 `PROCESS-PATH-REGEX` 在 Android 上可以写入配置，但不会命中．
 

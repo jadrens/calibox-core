@@ -10,10 +10,10 @@ tag: inbounds
 
 ```yaml
 inbounds:
-  - name: local-mixed
-    type: mixed
-    listen: '127.0.0.1:17897'
-    # interface-name: eth0  # 绑定网卡
+  - name: local-mixed                   # 名称，不能重复．必填
+    type: mixed                         # 必填
+    listen: '127.0.0.1:17897'           # IP:port 或列表．必填
+    # interface-name: eth0              # 绑定网卡．默认：不绑定
     <!-- quote: yaml-users -->
 ```
 
@@ -37,7 +37,7 @@ inbounds:
 
 **`users`**: [`对象列表`](#users)
 
-认证用户列表．可选．内联的 `username` 不能包含 `:`．`username` 与 `password` 的长度均为 `1–255` 字节．
+认证用户列表．可选，填写时不能为空列表．用户名不能重复，也不能包含 `:`．`username` 与 `password` 的长度均为 `1–255` 字节．
 
 ## `users`
 
@@ -47,19 +47,18 @@ inbounds:
     users:
       - username: my-username
         password: my-password
-      # 或引用全局 users
       - user: alice
       - user: { id: 7 }
 ```
 
 **`username`**: `string`
 
-内联认证的用户名．不能与 `user` 同时使用．
+用户名．不能与 `user` 同时使用．
 
 **`password`**: `string`
 
-内联认证的口令．不能与 `user` 同时使用．
+口令．不能为空，也不能与 `user` 同时使用．
 
 **`user`**: `string` | `{ name: string }` | `{ id: string | integer }`
 
-引用顶层 `users` 中已定义的用户．
+引用顶层 [`users`](/docs/config/users/) 中的用户．使用其 `username` 和 `short-password`，没有设置时使用 `name` 和 `password`．

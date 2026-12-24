@@ -1,6 +1,10 @@
 **`psk`**: `string`
 
-32 字节的预共享密钥．`cipher` 不为 `none` 时必填，其余情况可选．
+32 字节的预共享密钥，使用 64 位十六进制或 Base64 编码．`cipher` 不为 `none` 时必填，其余情况可选．
+
+**`server-addr`**: `string`
+
+连接到该 `IP:port`，不使用 `server` 和 `port`．可选．
 
 **`bind-addr`**: `string`
 

@@ -8,7 +8,7 @@
 
 **`session-id-table`**: `string`
 
-生成会话 ID 使用的字符．可选，省略时使用随机 UUID．可以填写字符本身，或预设名 `ALPHABET`、`Alphabet`、`alphabet`、`BASE36`、`base36`、`Base62`、`HEX`、`hex` 和 `number`．
+生成会话 ID 使用的字符．可选，省略时使用随机 UUID．可以填写字符本身（只能使用 URL 安全的字符），或预设名 `ALPHABET`、`Alphabet`、`alphabet`、`BASE36`、`base36`、`Base62`、`HEX`、`hex` 和 `number`．
 
 **`session-id-length`**: `integer` | `string`
 
@@ -28,7 +28,7 @@
 
 **`xmux`**: `object`
 
-连接复用．可选．完全省略时使用 `max-connections: 3`、`h-max-request-times: 600-900` 和 `h-max-reusable-secs: 1800-3000`．除最后一项外，各字段填写整数或 `'最小-最大'` 形式的范围，`0` 表示不限制．
+连接复用．可选．省略时使用 `max-connections: 3`、`h-max-request-times: 600-900` 和 `h-max-reusable-secs: 1800-3000`．只要填写了任意一项，其余各项就默认为不限制．除最后一项外，各字段填写整数或 `'最小-最大'` 形式的范围，`0` 表示不限制．
 
 - `max-concurrency`：每个连接同时承载的代理连接数．不能与 `max-connections` 同时使用．
 - `max-connections`：最多打开多少个连接．
@@ -39,4 +39,4 @@
 
 **`download-settings`**: `{ server, port, config }`
 
-让下载走另一个地址．可选．`config` 接受 `type: xhttp` 的字段，不能再嵌套 `download-settings`．
+让下载走另一个地址．可选．`server` 和 `port` 必填．`config` 接受 `type: xhttp` 的字段，不能再嵌套 `download-settings`．

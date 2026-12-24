@@ -7,25 +7,25 @@ sidebar_position: 11
 
 ```yaml
 sniffer:
-  enable: true
-  enable-parse-pure-ip: true
-  enable-force-dns-mapping: true
-  enable-override-destination: true
-  timeout: 100
-  sniff:
-    http:
-      ports: [80, '8080-8880']
-      enable-override-destination: false
-    tls:
-      ports: [443, 8443]
-      enable-override-destination: true
-    quic:
-      ports: [443, 8443]
-      enable-override-destination: true
-  force-domain: ['+.example.org']
-  skip-domain: ['*.push.example.com']
-  skip-src-address: ['192.168.0.3/32']
-  skip-dst-address: ['192.168.0.4/32']
+  enable: true                             # Read domains from the first packets. Default: false
+  # enable-override-destination: true      # Connect to the domain found, not to the IP. Default: true
+  # enable-parse-pure-ip: true             # Sniff connections to an IP without a known domain. Default: true
+  # enable-force-dns-mapping: true         # Sniff even if the built-in DNS knows the domain. Default: true
+  # timeout: 100                           # Milliseconds to wait for data, 1-10000. Default: 100
+  # sniff:                                 # Only the protocols listed here. Default: these three
+  #   http:
+  #     ports: [80, '8080-8880']           # Default: [80, '8080-8880']
+  #     enable-override-destination: true  # Default: same as above
+  #   tls:
+  #     ports: [443, 8443]                 # Default: [443, 8443]
+  #     enable-override-destination: true  # Default: same as above
+  #   quic:
+  #     ports: [443, 8443]                 # Default: [443, 8443]
+  #     enable-override-destination: true  # Default: same as above
+  # force-domain: ['+.example.org']        # Always sniff these domains. Default: []
+  # skip-domain: ['*.push.example.com']    # Never sniff or use these domains. Default: []
+  # skip-src-address: ['192.0.2.3/32']     # Clients that are not sniffed. Default: []
+  # skip-dst-address: ['198.51.100.4/32']  # Destinations that are not sniffed. Default: []
 ```
 
 Reads the domain name from the first packets of a TCP or UDP flow. The sources are the HTTP `Host` header, the TLS SNI and the QUIC Initial SNI. The domain is used for routing and can also replace the destination.
@@ -56,11 +56,11 @@ The protocols to sniff. Optional. If not specified, the defaults below are used.
 
 **`force-domain`**: `list of strings`
 
-Domains that are always sniffed. Default value is `[]`. Supports exact names, `*.` and `+.` patterns.
+Domains that are always sniffed, whatever `enable-parse-pure-ip` and `enable-force-dns-mapping` are. This includes connections for which the app itself sent the domain, for example through SOCKS5; these are not sniffed otherwise. The ports and the `skip-*` options still apply. Default value is `[]`. Supports exact names, `*.` and `+.` patterns.
 
 **`skip-domain`**: `list of strings`
 
-Domains excluded from sniffing and destination override. Default value is `[]`.
+Domains excluded from sniffing. If the sniffer finds one of them, the result is not used. Default value is `[]`. The patterns are the same.
 
 **`skip-src-address` / `skip-dst-address`**: `list of strings`
 

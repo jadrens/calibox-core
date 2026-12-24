@@ -10,23 +10,27 @@ tag: inbounds
 
 ```yaml
 inbounds:
-  - name: local-tproxy
-    type: tproxy
-    listen: '127.0.0.1:17899'
-    # interface-name: eth0  # bind to one interface
-    enable-tcp: true
-    enable-udp: true
-    max-udp-sessions: 2048
-    enable-endpoint-independent-nat: false
+  - name: local-tproxy                        # Unique name. Required
+    type: tproxy                              # Required
+    listen: '127.0.0.1:17899'                 # IP:port or a list. Required
+    # interface-name: eth0                    # Bind to one interface. Default: not bound
+    # enable-tcp: true                        # At least one of TCP and UDP is needed. Default: true
+    # enable-udp: true                        # Default: true
+    # max-udp-sessions: 2048                  # At least 1. Default: 2048
+    # enable-endpoint-independent-nat: false  # Fullcone NAT for direct UDP. Default: false
 ```
 
-A transparent proxy that uses `IP_TRANSPARENT` / `IPV6_TRANSPARENT` and `IP_RECVORIGDSTADDR`. Linux and Android only. Requires `CAP_NET_ADMIN`.
+A transparent proxy that uses `IP_TRANSPARENT` / `IPV6_TRANSPARENT` and `IP_RECVORIGDSTADDR`. Linux and Android only. Requires `CAP_NET_ADMIN`. On other platforms `--check` fails.
 
-> Note: The core does not create the matching `ip rule`, `ip route local 0.0.0.0/0 dev lo` and `nftables` `tproxy` rules. They must be maintained externally and must bypass `routing-mark`.
+> Note: The core does not create the matching `ip rule`, `ip route local 0.0.0.0/0 dev lo` and `nftables` `tproxy` rules. They must be maintained externally and must let outbound traffic that carries `routing-mark` through.
+
+A connection whose target is the listener itself is rejected as a loop. That is the case when the target port is the listen port, and the target IP is the listen address, a loopback or unspecified address, or an address of the local host.
+
+Connections that go to `DIRECT` or `dirtls-reality-vision` without `dialer-proxy` are forwarded with `splice(2)`, without copying the data to user space.
 
 **`name`**: `string`
 
-The name of the inbound. Required. It must be unique. It is referenced by `IN-NAME`, `proxy.tun.inbound` and `proxy.system-proxy.inbound`.
+The name of the inbound. Required. It must be unique. It is referenced by `IN-NAME` and `proxy.tun.inbound`.
 
 **`type`**: `string`
 

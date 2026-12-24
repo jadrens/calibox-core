@@ -10,19 +10,19 @@ tag: inbounds
 
 ```yaml
 inbounds:
-  - name: local-wg
-    type: wireguard
-    listen: '0.0.0.0:51820'
-    # interface-name: eth0              # 只监听一张网卡
-    private-key: '<服务端私钥>'
-    mtu: 1420
-    forward-icmp: blackhole
-    enable-endpoint-independent-nat: false
-    peers:
-      - public-key: '<客户端公钥>'
-        allowed-ips: [10.0.0.2/32, 'fd00::2/128']
-        # preshared-key: '<Base64 密钥>'
-        # persistent-keepalive: 0
+  - name: local-wg                                 # 名称，不能重复．必填
+    type: wireguard                                # 必填
+    listen: '0.0.0.0:51820'                        # IP:port 或列表，UDP．必填
+    # interface-name: eth0                         # 绑定网卡．默认：不绑定
+    private-key: '<server private key>'            # 由 wg genkey 生成．必填
+    # mtu: 1420                                    # 隧道内的最大包长，1280-9000．默认：1420
+    # forward-icmp: blackhole                      # ping：blackhole | local | proxy | direct | 网卡名．默认：blackhole
+    # enable-endpoint-independent-nat: false       # 直连 UDP 使用 Fullcone NAT．默认：false
+    peers:                                         # 客户端，至少一个
+      - public-key: '<client public key>'          # 不能重复．必填
+        allowed-ips: [10.0.0.2/32, 'fd00::2/128']  # 客户端的隧道地址．必填
+        # preshared-key: '<Base64 key>'            # 与客户端相同．默认：无
+        # persistent-keepalive: 0                  # 保活间隔秒数．默认：0，不发送
 ```
 
 WireGuard 服务端，任何 WireGuard 客户端都可以连接．它在用户态运行，不需要 root，也不创建网卡或修改系统路由．监听 UDP 端口．
@@ -33,7 +33,7 @@ WireGuard 服务端，任何 WireGuard 客户端都可以连接．它在用户�
 
 **`name`**: `string`
 
-入站名称．必填，不能重复．供 `IN-NAME` 引用．
+入站名称．必填，不能重复．供 `IN-NAME` 和 `proxy.tun.inbound` 引用．
 
 **`type`**: `string`
 

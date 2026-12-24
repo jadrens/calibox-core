@@ -10,25 +10,26 @@ tag: outbounds
 
 ```yaml
 outbounds:
-  - name: tailnet
-    type: tailscale
-    hostname: calibox
-    auth-key: '<认证密钥>'
-    # control-url: https://headscale.example.org
-    # state-dir: tailscale/tailnet
-    # exit-node: home-server             # 也可以填写 IP 或 auto:any
-    enable-accept-routes: true
-    enable-ephemeral: false
-    # dns: ['tls://1.1.1.1']             # 通过出口节点解析公网域名
-    # ca: ca.pem                         # 用于使用私有 CA 的 Headscale
-    enable-udp: true
+  - name: tailnet                                      # 名称，不能重复．必填
+    type: tailscale                                    # 必填
+    auth-key: '<auth key>'                             # 默认：打开日志中的网址登录
+    # hostname: calibox                                # 本设备的名称．默认：calibox
+    # control-url: https://controlplane.tailscale.com  # 使用 Headscale 时填写．默认：Tailscale 的服务器
+    # state-dir: ./tailscale/tailnet                   # 保存本设备的密钥．默认：data-dir 下的 tailscale/<name>
+    # exit-node: home-server                           # 名称 | IP | auto:any．默认：无
+    # enable-accept-routes: true                       # 使用其他设备的子网路由．默认：true
+    # enable-ephemeral: false                          # 离线后很快删除本设备．默认：false
+    # dns: ['tls://198.51.100.53']                     # 用于 tailnet 以外的域名．默认：见下文 dns
+    # ca: ./certs/ca.pem                               # 内置根证书之外的 CA，用于 Headscale．默认：无
+    # enable-udp: true                                 # 默认：true
+
     <!-- quote: yaml-dial -->
 
 route:
-  - DOMAIN-SUFFIX,ts.net,tailnet
-  - DST-IP-CIDR,100.64.0.0/10,tailnet
-  - DST-IP-CIDR,fd7a:115c:a1e0::/48,tailnet
-  - MATCH,DIRECT
+  - DOMAIN-SUFFIX,ts.net,tailnet             # MagicDNS 名称
+  - DST-IP-CIDR,100.64.0.0/10,tailnet        # 设备的 IPv4 地址
+  - DST-IP-CIDR,fd7a:115c:a1e0::/48,tailnet  # 设备的 IPv6 地址
+  - MATCH,DIRECT                             # 其余连接
 ```
 
 作为一台独立设备加入 [Tailscale](https://tailscale.com) 或 [Headscale](https://headscale.net) 网络．它自带 TCP/IP 协议栈，不需要 root，不创建网卡或修改系统路由，也不需要安装 Tailscale 客户端．
