@@ -151,13 +151,13 @@ The first matching rule decides. Information is only looked up when a connection
 | `DST-GEOIP`, `SRC-GEOIP` | `none`, after `load-geoip` | The first connection loads the data |
 | `IP-ASN`, `SRC-IP-ASN` | `none`, after `load-asndata` | The first connection loads the data |
 | `PROTOCOL`, if the client speaks first, as in all [supported protocols](#protocol-detection) | `sniff`, `find-protocol` | Reads the first data, which the client sends anyway |
-| `PROTOCOL`, if the [server speaks first](#who-speaks-first): FTP, SMTP, MySQL and others | `sniff`, on their usual ports `find-server-first-protocol` | Waits for data that the client does not send, then does not match |
+| `PROTOCOL`, if the [server speaks first](#who-speaks-first) | `sniff`, `find-protocol`, on [usual ports](/docs/config/perf/#perf-route) `find-server-first-protocol` | Waits for data that the client does not send, then does not match |
 | `LUA` | As `PROTOCOL`. With `uid` also `find-socket`, with `process` also `find-process` | Runs the script |
 | Destination IPs without `no-resolve` | DNS | Looks up the IP, if the destination is a domain |
 
 `none` means that nothing is looked up. `sniff` means that the [sniffer](/docs/config/sniffer/#how-protocols-are-recognized) reads the first data of the client, which needs `sniffer.enable`. The other names are options in [`perf.route`](/docs/config/perf/#perf-route), which can change when each lookup is made.
 
-Whether a `PROTOCOL` rule waits depends on the connection, not on the protocols in the rule: `PROTOCOL,tls` also waits on an SMTP connection, because calibox cannot know that the client stays silent. With `find-server-first-protocol: off`, there is no wait on the usual ports of these protocols, and `PROTOCOL` rules do not match there. An exception is a rule whose protocols do not exist over TCP, such as `PROTOCOL,quic`: a TCP connection skips it without reading anything.
+Whether a `PROTOCOL` rule waits depends on the connection, not on the protocols in the rule: `PROTOCOL,tls` also waits on an SMTP connection, because calibox cannot know that the client stays silent. With `find-server-first-protocol: off`, there is no wait on the ports where the server usually speaks first, and `PROTOCOL` rules do not match there. An exception is a rule whose protocols do not exist over TCP, such as `PROTOCOL,quic`: a TCP connection skips it without reading anything.
 
 Within a logical rule the order does not matter: `AND,((PROCESS-NAME,curl),(DST-PORT,443))` looks up the process only for port 443. Many `DOMAIN`, `DOMAIN-SUFFIX` or `PROCESS-*` rules are about as fast as one.
 
@@ -232,16 +232,14 @@ A file can contain further `SUB-RULE` rules, but not `SLOT`.
 
 ### Who speaks first
 
-calibox can only read what the client sends before the server is connected. If the client waits for the server, there is nothing to read:
+calibox can only read what the client sends before the server is connected. If the client waits for the server, there is nothing to read. In all protocols that `PROTOCOL` supports, the client does not wait:
 
 | First to speak | Protocols | At a `PROTOCOL` or `LUA` rule |
 | --- | --- | --- |
-| Client | All supported protocols except `ssh` | Recognized without a wait |
+| Client | `tls`, `http`, `bittorrent`, `rdp`, `smb`, `mqtt`, `postgres`, `quic`, `stun`, `dtls`, `wireguard`, `dns`, `ntp` | Recognized without a wait |
 | Both | `ssh` | Recognized without a wait. The server sends its version first in many cases, but usual clients send theirs without waiting for it |
-| Server | FTP (`21`), Telnet (`23`), SMTP (`25`, `587`, `2525`), POP3 (`110`), NNTP (`119`), IMAP (`143`), MySQL (`3306`), VNC (`5900–5909`) | Not recognized. Waits about `10` ms |
-| Server, on any other port | The same protocols | Not recognized. Waits for `sniffer.timeout`, `100` ms by default |
 
-To avoid the wait, decide these connections with an earlier rule, such as `DST-PORT,21/25/3306,DIRECT`.
+If the server speaks first, no protocol is recognized. The connection waits about `10` ms on the [ports where this is usual](/docs/config/perf/#perf-route), and `sniffer.timeout` (`100` ms by default) on any other port. To avoid the wait, decide these connections with an earlier rule, such as `DST-PORT,21/25/3306,DIRECT`.
 
 ## ASN Database
 

@@ -151,13 +151,13 @@ UDP 没有表示会话开始或结束的信号，因此以下两种情况无法�
 | `DST-GEOIP`、`SRC-GEOIP` | `none`，需先 `load-geoip` | 第一个连接会加载数据 |
 | `IP-ASN`、`SRC-IP-ASN` | `none`，需先 `load-asndata` | 第一个连接会加载数据 |
 | `PROTOCOL`，客户端先发送数据，即所有[支持的协议](#xie-yi-shi-bie) | `sniff`、`find-protocol` | 读取客户端本来就会发送的首段数据 |
-| `PROTOCOL`，[服务器先发送数据](#shui-xian-fa-song-shu-ju)：FTP、SMTP、MySQL 等 | `sniff`，在其常用端口上为 `find-server-first-protocol` | 等待客户端并不会发送的数据，然后不命中 |
+| `PROTOCOL`，[服务器先发送数据](#shui-xian-fa-song-shu-ju) | `sniff`、`find-protocol`，在[常用端口](/docs/config/perf/#perf-route)上为 `find-server-first-protocol` | 等待客户端并不会发送的数据，然后不命中 |
 | `LUA` | 与 `PROTOCOL` 相同．带 `uid` 时还需要 `find-socket`，带 `process` 时还需要 `find-process` | 运行脚本 |
 | 不带 `no-resolve` 的目标 IP | DNS | 目标为域名时查询其 IP |
 
 `none` 表示不查询．`sniff` 表示由[嗅探器](/docs/config/sniffer/#xie-yi-shi-bie-fang-shi)读取客户端的首段数据，需要启用 `sniffer.enable`．其他名称是 [`perf.route`](/docs/config/perf/#perf-route) 中的选项，可以修改各项查询的时机．
 
-`PROTOCOL` 规则是否等待取决于连接，而不是规则中的协议：`PROTOCOL,tls` 在 SMTP 连接上也会等待，因为 calibox 无法预知客户端不会发送数据．设置 `find-server-first-protocol: off` 后，在这些协议的常用端口上不再等待，`PROTOCOL` 规则在这些端口上也不会命中．例外是规则中的协议都不会出现在 TCP 中，例如 `PROTOCOL,quic`：TCP 连接会直接跳过它，不读取任何数据．
+`PROTOCOL` 规则是否等待取决于连接，而不是规则中的协议：`PROTOCOL,tls` 在 SMTP 连接上也会等待，因为 calibox 无法预知客户端不会发送数据．设置 `find-server-first-protocol: off` 后，在通常由服务器先发送数据的端口上不再等待，`PROTOCOL` 规则在这些端口上也不会命中．例外是规则中的协议都不会出现在 TCP 中，例如 `PROTOCOL,quic`：TCP 连接会直接跳过它，不读取任何数据．
 
 逻辑规则内部的顺序没有影响：`AND,((PROCESS-NAME,curl),(DST-PORT,443))` 只在端口为 443 时查询进程．大量的 `DOMAIN`、`DOMAIN-SUFFIX` 或 `PROCESS-*` 规则与单条规则速度相近．
 
@@ -232,16 +232,14 @@ payload:
 
 ### 谁先发送数据
 
-在连接服务器之前，calibox 只能读取客户端发送的数据．如果客户端在等待服务器，就没有数据可读：
+在连接服务器之前，calibox 只能读取客户端发送的数据．如果客户端在等待服务器，就没有数据可读．`PROTOCOL` 支持的所有协议中，客户端都不会等待：
 
 | 先发送的一方 | 协议 | 匹配到 `PROTOCOL` 或 `LUA` 规则时 |
 | --- | --- | --- |
-| 客户端 | 除 `ssh` 外所有支持的协议 | 可以识别，无需等待 |
+| 客户端 | `tls`、`http`、`bittorrent`、`rdp`、`smb`、`mqtt`、`postgres`、`quic`、`stun`、`dtls`、`wireguard`、`dns`、`ntp` | 可以识别，无需等待 |
 | 双方 | `ssh` | 可以识别，无需等待．服务器往往先发送版本行，但常见客户端不等待它就会发送自己的版本行 |
-| 服务器 | FTP（`21`）、Telnet（`23`）、SMTP（`25`、`587`、`2525`）、POP3（`110`）、NNTP（`119`）、IMAP（`143`）、MySQL（`3306`）、VNC（`5900–5909`） | 无法识别，等待约 `10` 毫秒 |
-| 服务器，使用其他端口 | 同上 | 无法识别，等待 `sniffer.timeout`，默认 `100` 毫秒 |
 
-要避免等待，可以用前面的规则决定这些连接，例如 `DST-PORT,21/25/3306,DIRECT`．
+如果由服务器先发送数据，则无法识别任何协议．在[此类连接的常用端口](/docs/config/perf/#perf-route)上等待约 `10` 毫秒，在其他端口上等待 `sniffer.timeout`（默认 `100` 毫秒）．要避免等待，可以用前面的规则决定这些连接，例如 `DST-PORT,21/25/3306,DIRECT`．
 
 ## ASN 数据库
 
