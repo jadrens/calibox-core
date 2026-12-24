@@ -1246,7 +1246,7 @@ impl UtilityOptimizer {
                         * self.probe_aggressiveness
                         * 2.0_f64.powi(i32::from(self.probe_streak.min(3)));
                     let x_hi = if self.p_base >= 0.02 {
-                        (1.60 / (1.0 + self.y)).clamp(1.18, 1.45)
+                        (2.0 / (1.0 + self.y)).clamp(1.25, 1.80)
                     } else {
                         2.10
                     };
