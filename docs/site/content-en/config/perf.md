@@ -327,7 +327,7 @@ Asks the kernel for the local socket of the connection. This gives the user ID a
 
 Searches the process that owns the socket. This gives its name, path and group ID, and is much slower than `find-socket` without eBPF. Rules of the modes `global` and `direct` are not used, so `on-demand` finds nothing there. If it is not looked up, the name and path are empty and `PROCESS-*` rules do not match. It can be changed at runtime with [`PATCH /configs`](/docs/other/webapi/configs/). Default value is `on-demand`.
 
-[`stats.apps`](/docs/config/stats/) only lists apps whose process or UID was looked up. Set `always` to list all of them.
+While [`stats.apps`](/docs/config/stats/) is on, `find-socket` and `find-process` both work like `always`, because the traffic of each connection is counted for its app.
 
 **`find-protocol`**: `string`
 

@@ -28,7 +28,7 @@ Returns the running configuration without secrets, users, nodes and rules.
   "persist-runtime-config": true,
   "persisted-overrides-count": 0,
   "warnings-count": 0,
-  "stats": { "persist": false, "users": true, "connections": true, "apps": true },
+  "stats": { "persist": false, "users": true, "connections": true, "apps": false },
   "tun": {
     "enable": true,
     "device": "calibox0",
@@ -163,7 +163,7 @@ curl -X PATCH -H "Authorization: Bearer $CALIBOX_SECRET" \
 | `sniffing` | boolean | Turns the [sniffer](/docs/config/sniffer/) on or off |
 | `unified-delay` | boolean | Default for `unified` in [delay tests](/docs/other/webapi/proxies/#get-proxies-name-delay) |
 | `persist-runtime-config` | boolean | Saves changes to `config.db` |
-| `stats` | object | `persist`, `users`, `connections`, `apps`; all boolean |
+| `stats` | object | `persist`, `users`, `connections`, `apps`; all boolean. `apps` also looks up the process of every connection |
 | `allow-lan` | boolean | See [Allow LAN](#allow-lan) |
 | `tun` | object | See below |
 | `dns` | object | See below |
