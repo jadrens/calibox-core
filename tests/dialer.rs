@@ -198,9 +198,9 @@ async fn exercise() -> Result<()> {
             {"name":"uot","type":"ss","server":"edge.invalid","port":ss,"cipher":"aes-128-gcm","password":api.secret,"udp-over-tcp":true,"dialer-proxy":"http"}
         ],
         "groups":[
-            {"name":"pool","type":"dialer","proxies":["a","b"]},
+            {"name":"pool","type":"dialer","switch-behavior":"keep-conn","proxies":["a","b"]},
             {"name":"others","type":"dialer","proxies":["edge","http"]},
-            {"name":"shown","type":"dialer","proxies":["a","b"],"enable-hidden":false}
+            {"name":"shown","type":"dialer","switch-behavior":"keep-conn","proxies":["a","b"],"enable-hidden":false}
         ],
         "route":["DST-PORT,9001,edge","DST-PORT,9002,hy","DST-PORT,9003,ss","DST-PORT,9004,uot","DST-PORT,9005,local","DST-PORT,9006,https","MATCH,REJECT"]
     });
@@ -322,7 +322,8 @@ async fn exercise() -> Result<()> {
     let mut direct = client.connect(flow(9005)).await?;
     api.set("local", "a", 204).await?;
     assert!(client.connect(flow(9005)).await.is_err());
-    tcp(&mut direct).await?;
+    // No group sets keep-conn for this node, so its old connection is reset.
+    assert!(tcp(&mut direct).await.is_err());
     tcp(&mut another).await?;
     child.kill().await?;
     Ok(())

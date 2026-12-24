@@ -134,7 +134,7 @@ outbounds:
   - {{name: a, type: socks5, server: 127.0.0.1, port: {}}}
   - {{name: b, type: socks5, server: 127.0.0.1, port: {}}}
 groups:
-  - {{name: pick, type: select, proxies: [a,b]}}
+  - {{name: pick, type: select, switch-behavior: keep-conn, proxies: [a,b]}}
 route:
   - AND,((DOMAIN-SUFFIX,example.test),(IN-NAME,app),(DST-PORT,443),(NETWORK,TCP)),pick
   - MATCH,REJECT
@@ -367,8 +367,15 @@ async fn check_tun_stack_before_opening_device() -> Result<()> {
             false,
         ),
     ] {
+        // Tests run without privileges. An inherited device needs none.
+        let policy = if stack.contains("file-descriptor") {
+            "error"
+        } else {
+            "disable"
+        };
         let yaml = format!(
-            r#"inbounds: [{{name: app, type: socks5, listen: '127.0.0.1:17890'}}]
+            r#"config: {{on-unprivileged: {{tun: {policy}}}}}
+inbounds: [{{name: app, type: socks5, listen: '127.0.0.1:17890'}}]
 proxy: {{tun: {{inbound: app{stack}}}}}
 route: ["MATCH,DIRECT"]
 "#
@@ -380,7 +387,9 @@ route: ["MATCH,DIRECT"]
             .arg(&cfg)
             .output()
             .await?;
-        assert_eq!(result.status.success(), valid, "stack options {stack}");
+        let stderr = String::from_utf8(result.stderr)?;
+        assert_eq!(result.status.success(), valid, "TUN options {stack}: {stderr}");
+        assert!(valid || !stderr.contains("CAP_NET_ADMIN"), "{stack}: {stderr}");
     }
     Ok(())
 }
