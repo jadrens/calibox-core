@@ -496,6 +496,39 @@ fn honours_interface_source_address_and_mark() {
     });
 }
 
+/// `interface-name` of an inbound: Fake-TCP on that interface, and nothing on the others.
+#[test]
+fn a_server_listens_on_one_interface() {
+    if !namespaced("a_server_listens_on_one_interface") {
+        return;
+    }
+    let on = |interface| BindOptions::default().with_interface(Some(interface));
+    let server = move |ready| async move {
+        let listen = |listen, interface| ServerConfig {
+            bind: on(interface),
+            ..server_cfg(CarrierKind::FtcpRaw, listen)
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(echo_server(listen("0.0.0.0:4434", "lo"), tx));
+        rx.await.unwrap();
+        echo_server(listen("0.0.0.0:4433", "path0"), ready).await;
+    };
+    let wire = Arc::new(Wire::default());
+    joined(&wire, server, async {
+        for (server, heard) in [("10.77.0.2:4433", true), ("10.77.0.2:4434", false)] {
+            let syns = wire.syn.load(Ordering::Relaxed);
+            let pool = AdtpClientPool::new(ClientConfig {
+                bind: on("path0"),
+                ..client_cfg(CarrierKind::FtcpRaw, server, AdtpMode::Fec)
+            })
+            .unwrap();
+            let echoed = tokio::time::timeout(Duration::from_secs(2), echo(&pool, 1 << 20, 5));
+            assert_eq!(echoed.await.is_ok(), heard, "{server}");
+            assert!(wire.syn.load(Ordering::Relaxed) > syns, "not Fake-TCP");
+        }
+    });
+}
+
 fn connect(port: u16) -> std::io::Result<TcpStream> {
     TcpStream::connect_timeout(
         &SocketAddr::from(([127, 0, 0, 1], port)),
