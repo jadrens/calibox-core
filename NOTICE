@@ -1,1 +1,24 @@
-Required Notice: Copyright 2026 Jadren (https://github.com/jadrens/calibox-core)
+calibox-core
+Copyright 2026 Jadren (https://github.com/jadrens/calibox-core)
+
+calibox-core is free software: you can redistribute it and/or modify it under the terms of the
+GNU General Public License as published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version. It comes without any warranty. See LICENSE.
+
+README.md lists the directories that have a license of their own.
+
+
+Optional feature `tsubasa`: no commercial use
+
+crates/tsubasa is adapted from https://github.com/AFK-in-RL/tsubasa and is not covered by the GNU
+General Public License. Its license is the PolyForm Noncommercial License 1.0.0, see
+crates/tsubasa/LICENSE and crates/tsubasa/NOTICE. Normal builds do not contain it.
+
+A build with `--features tsubasa` contains that code, so it must not be used for any commercial
+purpose, including paid services, without permission from the author of tsubasa.
+
+Additional permission under section 7 of the GNU General Public License, version 3: you may
+combine calibox-core with crates/tsubasa, or a modified version of it, and convey the resulting
+work. The GNU General Public License still applies to all parts of that work other than
+crates/tsubasa, and the license of crates/tsubasa applies to that part. You may remove this
+permission from your copy.

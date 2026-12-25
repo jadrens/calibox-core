@@ -2,10 +2,10 @@
 name = "calibox-outbound"
 version = "0.1.0"
 edition = "2024"
-license = "PolyForm-Noncommercial-1.0.0"
+license = "GPL-3.0-or-later"
 
 [features]
-# Commercial use needs permission from the author of tsubasa, so normal builds leave it out.
+# Not under the GPL: builds with this feature must not be used commercially. See NOTICE.
 tsubasa = ["dep:calibox-tsubasa"]
 flight-recorder = ["calibox-dirtls/flight-recorder"]
 
