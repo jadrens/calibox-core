@@ -171,43 +171,17 @@ tag: outbounds
       <!-- quote: adtp/yaml-udp-quic-client -->
 ```
 
-```yaml typical adtp-ftcp-raw
+```yaml typical adtp-ftcp
 <!-- quote: yaml-vless-outbound-typical -->
     transport:
-      <!-- quote: adtp/yaml-ftcp-raw-client-typical -->
+      <!-- quote: adtp/yaml-ftcp-client-typical -->
 ```
 
-```yaml full adtp-ftcp-raw
+```yaml full adtp-ftcp
 <!-- quote: yaml-vless-outbound -->
 
     transport:                              # Not with dialer-proxy
-      <!-- quote: adtp/yaml-ftcp-raw-client -->
-```
-
-```yaml typical adtp-ftcp-driver
-<!-- quote: yaml-vless-outbound-typical -->
-    transport:
-      <!-- quote: adtp/yaml-ftcp-driver-client-typical -->
-```
-
-```yaml full adtp-ftcp-driver
-<!-- quote: yaml-vless-outbound -->
-
-    transport:                              # Not with dialer-proxy
-      <!-- quote: adtp/yaml-ftcp-driver-client -->
-```
-
-```yaml typical adtp-ftcp-tun
-<!-- quote: yaml-vless-outbound-typical -->
-    transport:
-      <!-- quote: adtp/yaml-ftcp-tun-client-typical -->
-```
-
-```yaml full adtp-ftcp-tun
-<!-- quote: yaml-vless-outbound -->
-
-    transport:                              # Not with dialer-proxy
-      <!-- quote: adtp/yaml-ftcp-tun-client -->
+      <!-- quote: adtp/yaml-ftcp-client -->
 ```
 
 ```yaml typical tcp

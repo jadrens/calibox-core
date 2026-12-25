@@ -1,5 +1,5 @@
 //! Linux routing, `/30` subnet pool allocation, device naming, and sysctl guards
-//! for `adtp-ftcp-tun`.
+//! for `ftcp-mode: tun`.
 
 #![cfg(target_os = "linux")]
 
@@ -184,7 +184,7 @@ fn allocate_point_to_point_v4_subnet_against(
 
     Err(io::Error::new(
         io::ErrorKind::AddrNotAvailable,
-        "all adtp-ftcp-tun /30 address pools (100.127/16, 198.18/16, 172.31/16) are exhausted; configure explicit tun-ip",
+        "all /30 address pools (100.127/16, 198.18/16, 172.31/16) are exhausted; configure explicit tun-ip",
     ))
 }
 

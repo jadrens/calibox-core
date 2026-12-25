@@ -74,7 +74,7 @@ pub(super) fn reserve_port(
     sock.bind(&addr.into()).map_err(|e| {
         io::Error::new(
             e.kind(),
-            format!("adtp-ftcp-raw: reserving TCP port {addr} failed: {e}"),
+            format!("raw Fake-TCP: reserving TCP port {addr} failed: {e}"),
         )
     })?;
     let local = sock
@@ -220,7 +220,7 @@ impl RawPair {
             .map_err(|e| {
                 io::Error::new(
                     e.kind(),
-                    format!("adtp-ftcp-raw: raw socket (needs CAP_NET_RAW): {e}"),
+                    format!("raw Fake-TCP: raw socket (needs CAP_NET_RAW): {e}"),
                 )
             })
         };

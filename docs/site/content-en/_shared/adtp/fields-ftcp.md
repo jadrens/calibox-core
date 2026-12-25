@@ -1,3 +1,15 @@
+**`ftcp-mode`**: `string` | `string[]`
+
+How to send and receive the Fake-TCP packets. Default value is `auto`.
+
+- `auto`: tries `raw`, `driver` and `tun` in this order and uses the first that works.
+- `raw`, `driver` or `tun`: uses only this mode and fails if it is not available.
+- A list such as `[driver, raw]`: tried from first to last. It must not be empty, repeat a mode or contain `auto`.
+
+The next mode is tried only if one is not available because of the system, the kernel version, the privileges or the interface. Configuration errors, such as a port in use, are reported at once. If every mode fails, the error gives the reason for each. The chosen mode is logged at `info` level.
+
+With `driver` alone or in a list, an inbound also occupies the UDP port of the same number. With `auto`, `driver` is left out if another inbound, such as `hy2`, is configured on that UDP port. With `interface-name`, only `raw` can be used.
+
 **`enable-tfo`**: `boolean`
 
-Whether to send the handshake and the first data inside the `SYN`, which saves one round trip on a new connection. Only for `adtp-ftcp-*`, and needed on both ends. See [TCP Fast Open](/docs/protocols/adtp/#tcp-fast-open) for how it works and its limits. Default value is `false`.
+Whether to send the handshake and the first data inside the `SYN`, which saves one round trip on a new connection. Only for `adtp-ftcp`, and needed on both ends. See [TCP Fast Open](/docs/protocols/adtp/#tcp-fast-open) for how it works and its limits. Default value is `false`.

@@ -1,8 +1,8 @@
 //! ADTP connections, shared by every protocol that runs over `adtp-*`.
 use anyhow::{Result, ensure};
 use calibox_adtp::{
-    AdtpConnection, AdtpPerf, AdtpStream, CarrierKind, ClientConfig, ClientPool, Listener,
-    ServerConfig, SimdMode,
+    AdtpConnection, AdtpPerf, AdtpStream, ClientConfig, ClientPool, Listener, ServerConfig,
+    SimdMode,
 };
 use calibox_config::{PerfProfile, ResolvedPerf, ResolvedSimd};
 use calibox_transport::{Upstream, net::BindOptions};
@@ -88,7 +88,7 @@ impl Client {
             config.perf.validate()?;
         }
         if upstream.bind.interface.is_some() {
-            check_interface(config.carrier)?;
+            check_interface(config.supports_interface_name())?;
         }
         config.bind = upstream.bind.clone();
         let fixed = if config.server_addr != ClientConfig::default().server_addr {
@@ -201,10 +201,10 @@ impl Client {
     }
 }
 
-fn check_interface(carrier: CarrierKind) -> Result<()> {
+fn check_interface(supported: bool) -> Result<()> {
     ensure!(
-        carrier.supports_interface_name(),
-        "ADTP eBPF and TUN Fake-TCP transports use driver-iface or tun-name instead of interface-name"
+        supported,
+        "interface-name needs ftcp-mode raw; the other modes use driver-iface and tun-name"
     );
     Ok(())
 }
@@ -250,9 +250,10 @@ fn for_listener(
     mark: u32,
 ) -> Result<ServerConfig> {
     config.listen_addr = listen;
+    let supports_interface_name = config.supports_interface_name();
     let mut bind: BindOptions = config.bind;
     if interface.is_some() {
-        check_interface(config.carrier)?;
+        check_interface(supports_interface_name)?;
         bind = bind.with_interface(interface);
     }
     if bind.routing_mark.is_none_or(|m| m == 0) {
@@ -338,10 +339,19 @@ impl Streams {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use calibox_adtp::CarrierKind;
 
-    fn client(server: &str, carrier: CarrierKind, bind: &BindOptions) -> Result<Client> {
+    /// A carrier, and `ftcp-mode` for `adtp-ftcp`.
+    type Carrier = (CarrierKind, &'static str);
+    const UDP: Carrier = (CarrierKind::Udp, "auto");
+    const DRIVER: Carrier = (CarrierKind::Ftcp, "driver");
+    const RAW: Carrier = (CarrierKind::Ftcp, "raw");
+    const AUTO: Carrier = (CarrierKind::Ftcp, "auto");
+
+    fn client(server: &str, (carrier, mode): Carrier, bind: &BindOptions) -> Result<Client> {
         let mut config: ClientConfig = serde_json::from_value(serde_json::json!({
-            "psk": "22".repeat(32)
+            "psk": "22".repeat(32),
+            "ftcp-mode": mode,
         }))?;
         config.carrier = carrier;
         let upstream = Upstream {
@@ -358,10 +368,11 @@ mod tests {
         let device = mark.clone().with_interface(Some("eth0"));
         let ip = mark.clone().with_ips(Some(Ipv4Addr::LOCALHOST), None);
         for (server, carrier, bind) in [
-            ("127.0.0.1", CarrierKind::Udp, &mark),
-            ("127.0.0.1", CarrierKind::FtcpDriver, &ip),
-            ("127.0.0.1", CarrierKind::FtcpRaw, &device),
-            ("adtp.example.test", CarrierKind::Udp, &device),
+            ("127.0.0.1", UDP, &mark),
+            ("127.0.0.1", DRIVER, &ip),
+            ("127.0.0.1", RAW, &device),
+            ("127.0.0.1", AUTO, &device),
+            ("adtp.example.test", UDP, &device),
         ] {
             let client = client(server, carrier, bind)?;
             let config = for_server(client.config(), addr)?;
@@ -372,11 +383,11 @@ mod tests {
             assert_eq!(fixed, server == "127.0.0.1");
         }
         for server in ["127.0.0.1", "adtp.example.test"] {
-            assert!(client(server, CarrierKind::FtcpDriver, &device).is_err());
+            assert!(client(server, DRIVER, &device).is_err());
         }
 
         // Another upstream replaces all of it.
-        let moved = client("127.0.0.1", CarrierKind::Udp, &ip)?.with_upstream(Upstream {
+        let moved = client("127.0.0.1", UDP, &ip)?.with_upstream(Upstream {
             bind: mark.clone(),
             ..Default::default()
         })?;
@@ -388,22 +399,23 @@ mod tests {
     #[test]
     fn listeners_take_the_interface_and_the_mark() -> Result<()> {
         let listen: SocketAddr = "127.0.0.1:8443".parse()?;
-        let bind = |carrier, interface, mark| -> Result<BindOptions> {
-            let mut config = ServerConfig::default();
+        let bind = |(carrier, mode): Carrier, interface, mark| -> Result<BindOptions> {
+            let mut config: ServerConfig =
+                serde_json::from_value(serde_json::json!({ "ftcp-mode": mode }))?;
             config.carrier = carrier;
             let config = for_listener(config, listen, interface, mark)?;
             assert_eq!(config.listen_addr, listen);
             Ok(config.carrier_options().bind)
         };
-        for carrier in [CarrierKind::Udp, CarrierKind::FtcpRaw] {
+        for carrier in [UDP, RAW, AUTO] {
             let options = bind(carrier, Some("eth0"), 0x4242)?;
             assert_eq!(options.interface.as_deref(), Some("eth0"));
             assert_eq!(options.routing_mark, Some(0x4242));
         }
-        let options = bind(CarrierKind::Udp, None, 0)?;
+        let options = bind(UDP, None, 0)?;
         assert_eq!((options.interface, options.routing_mark), (None, None));
-        assert!(bind(CarrierKind::FtcpDriver, Some("eth0"), 0).is_err());
-        let options = bind(CarrierKind::FtcpDriver, None, 0x7777)?;
+        assert!(bind(DRIVER, Some("eth0"), 0).is_err());
+        let options = bind(DRIVER, None, 0x7777)?;
         assert_eq!(options.routing_mark, Some(0x7777));
         Ok(())
     }

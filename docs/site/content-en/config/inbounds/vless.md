@@ -179,43 +179,17 @@ tag: inbounds
       <!-- quote: adtp/yaml-udp-quic-server -->
 ```
 
-```yaml typical adtp-ftcp-raw
+```yaml typical adtp-ftcp
 <!-- quote: yaml-vless-inbound-typical -->
     transport:
-      <!-- quote: adtp/yaml-ftcp-raw-server-typical -->
+      <!-- quote: adtp/yaml-ftcp-server-typical -->
 ```
 
-```yaml full adtp-ftcp-raw
+```yaml full adtp-ftcp
 <!-- quote: yaml-vless-inbound -->
 
     transport:
-      <!-- quote: adtp/yaml-ftcp-raw-server -->
-```
-
-```yaml typical adtp-ftcp-driver
-<!-- quote: yaml-vless-inbound-typical -->
-    transport:
-      <!-- quote: adtp/yaml-ftcp-driver-server-typical -->
-```
-
-```yaml full adtp-ftcp-driver
-<!-- quote: yaml-vless-inbound -->
-
-    transport:
-      <!-- quote: adtp/yaml-ftcp-driver-server -->
-```
-
-```yaml typical adtp-ftcp-tun
-<!-- quote: yaml-vless-inbound-typical -->
-    transport:
-      <!-- quote: adtp/yaml-ftcp-tun-server-typical -->
-```
-
-```yaml full adtp-ftcp-tun
-<!-- quote: yaml-vless-inbound -->
-
-    transport:
-      <!-- quote: adtp/yaml-ftcp-tun-server -->
+      <!-- quote: adtp/yaml-ftcp-server -->
 ```
 
 ```yaml typical tcp
@@ -249,7 +223,7 @@ The address to listen on, written as `IP:port`. Required. [Several ports](/docs/
 
 **`interface-name`**: `string`
 
-The interface to bind to with `SO_BINDTODEVICE`. The name must be `1–15` bytes long. Optional. Requires `CAP_NET_RAW`. Inbounds on different interfaces can use the same port. With `adtp-ftcp-*`, use `driver-iface` or `tun-name` instead.
+The interface to bind to with `SO_BINDTODEVICE`. The name must be `1–15` bytes long. Optional. Requires `CAP_NET_RAW`. Inbounds on different interfaces can use the same port. With `adtp-ftcp`, only the `raw` mode supports it.
 
 **`users`**: `list of objects`
 

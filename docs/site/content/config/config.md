@@ -25,12 +25,9 @@ config:
   # on-unprivileged:                             # 缺少权限时的处理：此对象、error 或 degrade．默认：error
   #   default: error                             # error | degrade．用于以下未设置的字段．默认：error
   #   privileged-port: error                     # error | skip | 'x + 10000' | 对象．默认：同 default
-  #   adtp-ftcp: error                           # error | fallback-udp | fallback-tcp | disable．默认：同 default
-  #   adtp-ftcp-driver:                          # 此对象，或上一行的值．默认：同 adtp-ftcp
+  #   adtp-ftcp:                                 # 此对象，或 error | fallback-udp | fallback-tcp | disable．默认：同 default
   #     action: fallback-udp                     # 必填
   #     port: 'x + 1000'                         # 新端口．默认：端口不变
-  #   adtp-ftcp-tun: fallback-tcp                # 同上．默认：同 adtp-ftcp
-  #   adtp-ftcp-raw: fallback-udp                # 同上．默认：同 adtp-ftcp
   #   tun: error                                 # error | strip-route | disable．默认：同 default
   #   tproxy: error                              # error | skip．默认：同 default
   #   socket-bind: error                         # error | ignore．默认：同 default
@@ -164,12 +161,9 @@ config:
       overrides: { 53: 1053, 80: 8080, 443: 8443 }
       formula: "x < 100 ? x + 10000 : x + 1000"
       on-conflict: error
-    adtp-ftcp: fallback-udp
-    adtp-ftcp-driver:
+    adtp-ftcp:
       action: fallback-udp
       port: "x + 1000"
-    adtp-ftcp-tun: fallback-tcp
-    adtp-ftcp-raw: fallback-udp
     tun: disable
     tproxy: skip
     socket-bind: ignore
@@ -199,9 +193,9 @@ config:
 
 `on-conflict` 决定新端口在配置中已被使用时如何处理：`error`（默认）或 `skip`．
 
-**`adtp-ftcp` / `adtp-ftcp-driver` / `adtp-ftcp-tun` / `adtp-ftcp-raw`**: `string` | `object`
+**`adtp-ftcp`**: `string` | `object`
 
-缺少 `CAP_BPF`、`CAP_NET_ADMIN`、`CAP_NET_RAW` 或 `/dev/net/tun`，或运行在非 Linux 平台时，如何处理 ADTP Fake-TCP．`adtp-ftcp` 是另外三项共同的默认值．
+[`ftcp-mode`](/docs/config/outbounds/vless/#type-adtp-ftcp) 允许的方式因系统或权限而全部不可用时，如何处理 `adtp-ftcp`．只要有一种可用，就使用它，不采用该设置．Windows 和 macOS 不支持任何一种，因此该设置总是生效．
 
 可选值：
 

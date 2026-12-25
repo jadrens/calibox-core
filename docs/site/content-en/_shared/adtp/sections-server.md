@@ -54,60 +54,30 @@ Takes the fields of [`adtp-udp`](#type-adtp-udp) and those below. `psks` is requ
 
 <!-- quote: adtp/fields-target -->
 
-### `type: adtp-ftcp-raw`
+### `type: adtp-ftcp`
 
-`adtp-ftcp-*` puts a TCP header on each packet, so the network takes it for a TCP connection. This is called Fake-TCP. The packets do not go through the system's TCP, so one lost packet does not hold up the data behind it. It only works on Linux and needs root or the capabilities listed. A firewall outside the server, such as a cloud security group, must allow TCP on the port, not UDP.
+Puts a TCP header on each packet, so the network takes it for a TCP connection. This is called Fake-TCP. The packets do not go through the system's TCP, so one lost packet does not hold up the data behind it. It only works on Linux and needs root or the capabilities below. A firewall outside the server, such as a cloud security group, must allow TCP on the port, not UDP. With `raw`, the server's own firewall must allow it too.
 
-With `adtp-ftcp-raw`, calibox handles the TCP packets itself. It loads no kernel program and creates no network interface. Requires Linux 5.12+, `CAP_NET_RAW` and `CAP_NET_ADMIN`.
+There are three ways to handle these packets, chosen with `ftcp-mode`. They look the same on the network, and the two ends need not use the same one.
+
+<!-- quote: adtp/ftcp-modes -->
 
 ```yaml typical
 transport:
-  <!-- quote: adtp/yaml-ftcp-raw-server-typical -->
+  <!-- quote: adtp/yaml-ftcp-server-typical -->
 ```
 
 ```yaml full
 transport:
-  <!-- quote: adtp/yaml-ftcp-raw-server -->
+  <!-- quote: adtp/yaml-ftcp-server -->
 ```
 
-Takes the fields of [`adtp-udp`](#type-adtp-udp) and those below.
+Takes the fields of [`adtp-udp`](#type-adtp-udp) and those below. A field that belongs to one mode is only allowed if `ftcp-mode` can choose that mode. `auto` can choose any of them.
 
 <!-- quote: adtp/fields-ftcp -->
-
-### `type: adtp-ftcp-driver`
-
-calibox uses UDP, and an eBPF program in the kernel turns it into TCP packets. Requires Linux 5.10+, `CAP_BPF` and `CAP_NET_ADMIN`. It does not work on interfaces without an Ethernet header, such as WireGuard and PPP.
-
-```yaml typical
-transport:
-  <!-- quote: adtp/yaml-ftcp-driver-server-typical -->
-```
-
-```yaml full
-transport:
-  <!-- quote: adtp/yaml-ftcp-driver-server -->
-```
-
-Takes the fields of [`adtp-udp`](#type-adtp-udp), `enable-tfo` of [`adtp-ftcp-raw`](#type-adtp-ftcp-raw) and those below.
 
 <!-- quote: adtp/fields-driver -->
 
 <!-- quote: adtp/fields-udp-fallback -->
-
-### `type: adtp-ftcp-tun`
-
-Sends and receives TCP packets through a dedicated virtual interface and NAT. Requires `/dev/net/tun` and `CAP_NET_ADMIN`. IPv4 only.
-
-```yaml typical
-transport:
-  <!-- quote: adtp/yaml-ftcp-tun-server-typical -->
-```
-
-```yaml full
-transport:
-  <!-- quote: adtp/yaml-ftcp-tun-server -->
-```
-
-Takes the fields of [`adtp-udp`](#type-adtp-udp), `enable-tfo` of [`adtp-ftcp-raw`](#type-adtp-ftcp-raw) and those below.
 
 <!-- quote: adtp/fields-tun -->

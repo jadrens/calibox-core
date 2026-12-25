@@ -54,60 +54,30 @@ transport:
 
 <!-- quote: adtp/fields-sni -->
 
-### `type: adtp-ftcp-raw`
+### `type: adtp-ftcp`
 
-`adtp-ftcp-*` 给报文加上 TCP 头，让网络以为这是 TCP 连接，这种做法称为 Fake-TCP．报文不经过系统的 TCP，因此丢一个包不会卡住后面的数据．它只支持 Linux，需要 root 或列出的权限．服务器外部的防火墙（例如云服务商的安全组）要放行该端口的 TCP，而不是 UDP．
+给报文加上 TCP 头，让网络以为这是 TCP 连接，这种做法称为 Fake-TCP．报文不经过系统的 TCP，因此丢一个包不会卡住后面的数据．它只支持 Linux，需要 root 或下表中的权限．服务器外部的防火墙（例如云服务商的安全组）要放行该端口的 TCP，而不是 UDP．使用 `raw` 时，服务器自身的防火墙也要放行．
 
-`adtp-ftcp-raw` 由 calibox 直接收发 TCP 报文，不加载内核程序，也不新建网卡．需要 Linux 5.12+、`CAP_NET_RAW` 和 `CAP_NET_ADMIN`．
+收发这种报文有三种方式，用 `ftcp-mode` 选择．它们在线路上的格式相同，两端不必一致．
+
+<!-- quote: adtp/ftcp-modes -->
 
 ```yaml typical
 transport:
-  <!-- quote: adtp/yaml-ftcp-raw-client-typical -->
+  <!-- quote: adtp/yaml-ftcp-client-typical -->
 ```
 
 ```yaml full
 transport:
-  <!-- quote: adtp/yaml-ftcp-raw-client -->
+  <!-- quote: adtp/yaml-ftcp-client -->
 ```
 
-除以下字段外，与 [`adtp-udp`](#type-adtp-udp) 相同．
+除以下字段外，与 [`adtp-udp`](#type-adtp-udp) 相同．只属于某种方式的字段，仅在 `ftcp-mode` 可能选中该方式时才能设置，`auto` 可能选中任何一种．
 
 <!-- quote: adtp/fields-ftcp -->
 
-<!-- quote: adtp/unprivileged -->
-
-### `type: adtp-ftcp-driver`
-
-calibox 收发 UDP，由内核中的 eBPF 程序改写成 TCP 报文．需要 Linux 5.10+、`CAP_BPF` 和 `CAP_NET_ADMIN`．不能用于 WireGuard、PPP 等没有以太网头的网卡．
-
-```yaml typical
-transport:
-  <!-- quote: adtp/yaml-ftcp-driver-client-typical -->
-```
-
-```yaml full
-transport:
-  <!-- quote: adtp/yaml-ftcp-driver-client -->
-```
-
-除以下字段外，与 [`adtp-udp`](#type-adtp-udp) 相同．还可以使用 [`adtp-ftcp-raw`](#type-adtp-ftcp-raw) 的 `enable-tfo`．
-
 <!-- quote: adtp/fields-driver -->
 
-### `type: adtp-ftcp-tun`
-
-经过一块专用的虚拟网卡和 NAT 收发 TCP 报文．需要 `/dev/net/tun` 和 `CAP_NET_ADMIN`，仅支持 IPv4．
-
-```yaml typical
-transport:
-  <!-- quote: adtp/yaml-ftcp-tun-client-typical -->
-```
-
-```yaml full
-transport:
-  <!-- quote: adtp/yaml-ftcp-tun-client -->
-```
-
-除以下字段外，与 [`adtp-udp`](#type-adtp-udp) 相同．还可以使用 [`adtp-ftcp-raw`](#type-adtp-ftcp-raw) 的 `enable-tfo`．
-
 <!-- quote: adtp/fields-tun -->
+
+<!-- quote: adtp/unprivileged -->

@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use calibox_transport::ftcp::{FtcpMode, FtcpModes};
 use rand::Rng;
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
@@ -7,35 +8,17 @@ use super::protocol::CipherSuite;
 use crate::error::{AdtpError, Result};
 
 /// Outer transport carrier variant determined directly by `transport.type`
-/// (`adtp-udp`, `adtp-udp-obfs`, `adtp-udp-quic`, `adtp-ftcp-driver`, `adtp-ftcp-tun`, or
-/// `adtp-ftcp-raw`).
+/// (`adtp-udp`, `adtp-udp-obfs`, `adtp-udp-quic`, or `adtp-ftcp`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CarrierKind {
     #[default]
     Udp,
     UdpQuic,
     UdpObfs,
-    FtcpDriver,
-    FtcpTun,
-    FtcpRaw,
+    Ftcp,
 }
 
-impl CarrierKind {
-    pub fn is_fake_tcp(self) -> bool {
-        matches!(self, Self::FtcpDriver | Self::FtcpTun | Self::FtcpRaw)
-    }
-
-    /// Whether `interface-name` applies. The eBPF and TUN carriers name their device in
-    /// `driver-iface` and `tun-name` instead.
-    pub fn supports_interface_name(self) -> bool {
-        matches!(
-            self,
-            Self::Udp | Self::UdpObfs | Self::UdpQuic | Self::FtcpRaw
-        )
-    }
-}
-
-/// Kernel driver of `adtp-ftcp-driver`. `Default` picks the best one available, eBPF today.
+/// Kernel driver of `ftcp-mode: driver`. `Default` picks the best one available, eBPF today.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DriverType {
@@ -44,7 +27,7 @@ pub enum DriverType {
     Ebpf,
 }
 
-/// eBPF object source for `adtp-ftcp-driver`: `"built-in"` (default) or a custom `.o` file path.
+/// eBPF object source for `ftcp-mode: driver`: `"built-in"` (default) or a custom `.o` file path.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum EbpfObject {
     #[default]
@@ -96,7 +79,7 @@ impl<'de> Deserialize<'de> for EbpfObject {
 
 /// Dedicated TUN interface IP + prefix length in CIDR notation (`IP/prefix`, e.g. `100.127.250.1/30`).
 ///
-/// On Linux `adtp-ftcp-tun`, `addr` is assigned to the kernel-side TUN device (e.g. `.1`), while
+/// With `ftcp-mode: tun`, `addr` is assigned to the kernel-side TUN device (e.g. `.1`), while
 /// the adjacent host IP in the subnet (e.g. `.2`) is used by the user-space ADTP Fake-TCP stack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TunIpCidr {
@@ -199,8 +182,7 @@ impl<'de> Deserialize<'de> for TunIpCidr {
     }
 }
 
-/// Carrier-specific options for `adtp-udp-obfs`, `adtp-udp-quic`, `adtp-ftcp-driver` and
-/// `adtp-ftcp-tun`.
+/// Carrier-specific options for `adtp-udp-obfs`, `adtp-udp-quic` and `adtp-ftcp`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 pub struct CarrierOptions {
@@ -216,17 +198,19 @@ pub struct CarrierOptions {
     pub psks: Vec<[u8; 32]>,
     /// Password that scrambles the datagrams of `adtp-udp-obfs`, the same on both ends.
     pub obfs_password: Option<String>,
-    /// Kernel driver of `adtp-ftcp-driver`.
+    /// The ways to make Fake-TCP that `adtp-ftcp` may use, tried in this order.
+    pub ftcp_mode: FtcpModes,
+    /// Kernel driver of `ftcp-mode: driver`.
     pub driver_type: DriverType,
-    /// Physical NIC name for `adtp-ftcp-driver` eBPF TC/XDP attachment (auto-detected if `None`).
+    /// Physical NIC name for the eBPF TC/XDP attachment of `ftcp-mode: driver` (auto-detected if `None`).
     pub driver_iface: Option<String>,
-    /// eBPF object for `adtp-ftcp-driver`: `"built-in"` (default) or a custom `.o` file path.
+    /// eBPF object for `ftcp-mode: driver`: `"built-in"` (default) or a custom `.o` file path.
     pub ebpf_object: EbpfObject,
-    /// Dedicated TUN device name for `adtp-ftcp-tun` (optional, auto-assigned if `None`).
+    /// Dedicated TUN device name for `ftcp-mode: tun` (optional, auto-assigned if `None`).
     pub tun_name: Option<String>,
-    /// Dedicated TUN CIDR (`IP/prefix`, e.g. `100.127.250.1/30`) for `adtp-ftcp-tun` (auto-allocated if `None`).
+    /// Dedicated TUN CIDR (`IP/prefix`, e.g. `100.127.250.1/30`) for `ftcp-mode: tun` (auto-allocated if `None`).
     pub tun_ip: Option<TunIpCidr>,
-    /// Allow a server-side `adtp-ftcp-driver` listener to also accept plain `adtp-udp` packets on the same port.
+    /// Allow a server-side `ftcp-mode: driver` listener to also accept plain `adtp-udp` packets on the same port.
     pub allow_udp_fallback: bool,
     /// TCP Fast Open for the Fake-TCP carriers: the first packets travel in the SYN.
     pub enable_tfo: bool,
@@ -285,55 +269,58 @@ impl CarrierOptions {
             _ => {}
         }
 
-        if self.enable_tfo && !carrier.is_fake_tcp() {
-            return Err(AdtpError::InvalidConfig(
-                "enable-tfo is only valid on adtp-ftcp-* transports".into(),
-            ));
+        if carrier != CarrierKind::Ftcp {
+            for (name, set) in [
+                ("ftcp-mode", self.ftcp_mode != FtcpModes::Auto),
+                ("enable-tfo", self.enable_tfo),
+            ] {
+                if set {
+                    return Err(AdtpError::InvalidConfig(format!(
+                        "{name} is only valid on adtp-ftcp transport"
+                    )));
+                }
+            }
         }
-        if carrier != CarrierKind::FtcpDriver {
-            if self.driver_type != DriverType::Default {
-                return Err(AdtpError::InvalidConfig(
-                    "driver-type is only valid on adtp-ftcp-driver transport".into(),
-                ));
+        for (name, set, mode) in [
+            (
+                "driver-type",
+                self.driver_type != DriverType::Default,
+                FtcpMode::Driver,
+            ),
+            (
+                "driver-iface",
+                self.driver_iface.is_some(),
+                FtcpMode::Driver,
+            ),
+            (
+                "ebpf-object",
+                !self.ebpf_object.is_built_in(),
+                FtcpMode::Driver,
+            ),
+            ("tun-name", self.tun_name.is_some(), FtcpMode::Tun),
+            ("tun-ip", self.tun_ip.is_some(), FtcpMode::Tun),
+        ] {
+            if set && !(carrier == CarrierKind::Ftcp && self.ftcp_mode.contains(mode)) {
+                return Err(AdtpError::InvalidConfig(format!(
+                    "{name} is only valid on adtp-ftcp transport whose ftcp-mode can be {mode}"
+                )));
             }
-            if self.driver_iface.is_some() {
-                return Err(AdtpError::InvalidConfig(
-                    "driver-iface is only valid on adtp-ftcp-driver transport".into(),
-                ));
-            }
-            if !self.ebpf_object.is_built_in() {
-                return Err(AdtpError::InvalidConfig(
-                    "ebpf-object is only valid on adtp-ftcp-driver transport".into(),
-                ));
-            }
-            if self.allow_udp_fallback {
-                return Err(AdtpError::InvalidConfig(
-                    "allow-udp-fallback is only valid on adtp-ftcp-driver transport".into(),
-                ));
-            }
-        } else if let Some(ref iface) = self.driver_iface
-            && iface.trim().is_empty()
+        }
+        if self.allow_udp_fallback
+            && !(carrier == CarrierKind::Ftcp && self.ftcp_mode.is_only(FtcpMode::Driver))
         {
             return Err(AdtpError::InvalidConfig(
-                "driver-iface cannot be empty".into(),
+                "allow-udp-fallback is only valid on adtp-ftcp transport with ftcp-mode: driver"
+                    .into(),
             ));
         }
-
-        if carrier != CarrierKind::FtcpTun {
-            if self.tun_name.is_some() {
-                return Err(AdtpError::InvalidConfig(
-                    "tun-name is only valid on adtp-ftcp-tun transport".into(),
-                ));
+        for (name, value) in [
+            ("driver-iface", &self.driver_iface),
+            ("tun-name", &self.tun_name),
+        ] {
+            if value.as_ref().is_some_and(|v| v.trim().is_empty()) {
+                return Err(AdtpError::InvalidConfig(format!("{name} cannot be empty")));
             }
-            if self.tun_ip.is_some() {
-                return Err(AdtpError::InvalidConfig(
-                    "tun-ip is only valid on adtp-ftcp-tun transport".into(),
-                ));
-            }
-        } else if let Some(ref name) = self.tun_name
-            && name.trim().is_empty()
-        {
-            return Err(AdtpError::InvalidConfig("tun-name cannot be empty".into()));
         }
         Ok(())
     }
@@ -364,7 +351,7 @@ fn is_host_name(name: &str) -> bool {
 }
 
 /// Destination port set for ADTP port-hopping (comma-separated ports or `start-end` ranges,
-/// e.g. `"8443,20000-20100"`). Works with both `adtp-udp` and `adtp-ftcp-*` carriers.
+/// e.g. `"8443,20000-20100"`). Works with both `adtp-udp` and `adtp-ftcp` carriers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HopPorts {
     ranges: Vec<(u16, u16)>,

@@ -8,7 +8,7 @@
 #   Shadowsocks/SS2022, WireGuard, Tailscale, ADTP-UDP, direct-lab split/QUIC evasion),
 #   proxy groups, Fake-IP DNS, LuaJIT rules, WinINET system-proxy, PROCESS-NAME/PATH
 #   lookups, and unprivileged ICMP echo work natively on Windows.
-# - Linux-only kernel features (eBPF per-socket tcp-congestion, adtp-ftcp-driver/tun/raw,
+# - Linux-only kernel features (eBPF per-socket tcp-congestion, adtp-ftcp,
 #   direct-lab syn-bait, tproxy, TUN mixed/system stacks, enable-auto-redirect, SO_MARK,
 #   UID/GID rules) are unavailable on Windows; see `config.on-unprivileged` if sharing a
 #   configuration file across Linux and Windows.

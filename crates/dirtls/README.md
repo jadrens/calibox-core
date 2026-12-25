@@ -1,6 +1,6 @@
 # calibox-dirtls
 
-VLESS 入站和出站统一通过 `transport` 配置传输与安全模式：`transport.type` 支持 `dirtls-reality-vision`、`reality-vision`、`tls`、`ws`、`wss`、`xhttp`、`adtp-udp`、`adtp-udp-quic`、`adtp-ftcp-driver`、`adtp-ftcp-tun`、`adtp-ftcp-raw` 与 `tcp`（省略 `transport` 时默认 `tcp`），对应参数集中在 `transport.config` 下，完整层级见[配置说明](../../docs/configuration.md#协议后端)。
+VLESS 入站和出站统一通过 `transport` 配置传输与安全模式：`transport.type` 支持 `dirtls-reality-vision`、`reality-vision`、`tls`、`ws`、`wss`、`xhttp`、`adtp-udp`、`adtp-udp-quic`、`adtp-ftcp` 与 `tcp`（省略 `transport` 时默认 `tcp`），对应参数集中在 `transport.config` 下，完整层级见[配置说明](../../docs/configuration.md#协议后端)。
 
 ```yaml
 type: vless
@@ -17,7 +17,7 @@ transport:
 
 | 字段 | 作用域 | 说明 |
 | --- | --- | --- |
-| `transport.type` | 入站 / 出站 | `dirtls-reality-vision`（REALITY + DirTLS 拼接 + Vision）、`reality-vision`（标准 REALITY + Vision）、`tls`（标准 TLS 1.2/1.3）、`ws`（WebSocket）、`wss`（TLS + WebSocket）、`xhttp`（Xray XHTTP）、`adtp-udp` / `adtp-udp-quic` / `adtp-ftcp-driver` / `adtp-ftcp-tun` / `adtp-ftcp-raw`（ADTP 抗丢包多流复用传输）或 `tcp`（裸 TCP，默认） |
+| `transport.type` | 入站 / 出站 | `dirtls-reality-vision`（REALITY + DirTLS 拼接 + Vision）、`reality-vision`（标准 REALITY + Vision）、`tls`（标准 TLS 1.2/1.3）、`ws`（WebSocket）、`wss`（TLS + WebSocket）、`xhttp`（Xray XHTTP）、`adtp-udp` / `adtp-udp-quic` / `adtp-ftcp`（ADTP 抗丢包多流复用传输）或 `tcp`（裸 TCP，默认） |
 | `transport.config` | 入站 / 出站 | 随 `transport.type` 变化；`tcp` 模式下须省略或为空 |
 | `encryption` / `decryption` | 出站 / 入站 | Xray v26 VLESS 后量子加密字符串 `mlkem768x25519plus.<native|xorpub|random>...` 或 `none`，支持全部传输模式 |
 
@@ -71,14 +71,15 @@ transport:
 - 可与 VLESS PQ `encryption` / `decryption` 及 XUDP 组合；禁止 `flow`。
 - 暂不支持：HTTP/3（`alpn: [h3]` 报错）、REALITY 承载、入站 `download-settings`。
 
-### ADTP 多流抗丢包传输（`adtp-udp` / `adtp-udp-quic` / `adtp-ftcp-driver` / `adtp-ftcp-tun` / `adtp-ftcp-raw`）
+### ADTP 多流抗丢包传输（`adtp-udp` / `adtp-udp-quic` / `adtp-ftcp`）
 
 - **三种传输类型**：
   - `adtp-udp`：标准 UDP 封装，跨平台免特权，仅监听/连接 UDP 端口。
   - `adtp-udp-quic`：外形为 QUIC v1 的 UDP，免特权。出站必须设置 `sni` 和 `psk`，入站必须设置 `psks`，`cipher` 不能为 `none`。
-  - `adtp-ftcp-driver`：Linux 内置 eBPF `TCX`/`XDP`（5.10–6.5 自动回退 `tc clsact`）零拷贝 20B Fake-TCP 封装（需 `root` 或 `CAP_BPF + CAP_NET_ADMIN`）。支持可选 `driver-iface`（默认按路由自动探测，显式指定时绑定 `SO_BINDTODEVICE`）与 `ebpf-object`（默认 `built-in` 使用内嵌 `adtp_mimic.o`，或指定相对配置文件解析的自定义 `.o` 路径）。
-  - `adtp-ftcp-tun`：Linux 内置点对点 `/30` `tun-rs` 虚拟网卡 + 纯 Rust `NETLINK_NETFILTER` `nf_tables` 状态 NAT Fake-TCP 封装（需 `root` 或 `CAP_NET_ADMIN`）。支持可选 `tun-name` 与 `tun-ip`（CIDR `'IP/xx'` 如 `'100.127.250.1/30'`，禁止 `0.0.0.0` 及网络/广播地址；斜杠前主机 IP 赋给内核 TUN 网卡，相邻主机 IP 由 ADTP 用户态 Fake-TCP 栈使用；省略自动分配 `100.127.x.1/30`）。
-  - `adtp-ftcp-raw`：Linux 5.12+ 原始套接字用户态 Fake-TCP，支持 IPv4 / IPv6（需 `root` 或 `CAP_NET_RAW + CAP_NET_ADMIN`）。没有专用选项，绑定网卡使用 `interface-name`；服务端防火墙须放行该 TCP 端口。
+  - `adtp-ftcp`：Fake-TCP，仅支持 Linux。`ftcp-mode` 可选 `auto`（默认，依次尝试 `raw`、`driver`、`tun`）、其中一种，或从前到后尝试的数组。各方式线路格式相同，两端不必一致：
+    - `driver`：Linux 内置 eBPF `TCX`/`XDP`（5.10–6.5 自动回退 `tc clsact`）零拷贝 20B Fake-TCP 封装（需 `root` 或 `CAP_BPF + CAP_NET_ADMIN`）。支持可选 `driver-iface`（默认按路由自动探测，显式指定时绑定 `SO_BINDTODEVICE`）与 `ebpf-object`（默认 `built-in` 使用内嵌 `adtp_mimic.o`，或指定相对配置文件解析的自定义 `.o` 路径）。
+    - `tun`：Linux 内置点对点 `/30` `tun-rs` 虚拟网卡 + 纯 Rust `NETLINK_NETFILTER` `nf_tables` 状态 NAT Fake-TCP 封装（需 `root` 或 `CAP_NET_ADMIN`）。支持可选 `tun-name` 与 `tun-ip`（CIDR `'IP/xx'` 如 `'100.127.250.1/30'`，禁止 `0.0.0.0` 及网络/广播地址；斜杠前主机 IP 赋给内核 TUN 网卡，相邻主机 IP 由 ADTP 用户态 Fake-TCP 栈使用；省略自动分配 `100.127.x.1/30`）。
+    - `raw`：Linux 5.12+ 原始套接字用户态 Fake-TCP，支持 IPv4 / IPv6（需 `root` 或 `CAP_NET_RAW + CAP_NET_ADMIN`）。没有专用选项，绑定网卡使用 `interface-name`；服务端防火墙须放行该 TCP 端口。
 - **域名动态解析与 XUDP 承载**：出站 `server` 为域名时自动调用引擎 `dns.proxy-ns` 解析，按 30 秒 TTL 缓存 `ClientPool` 并在连接异常时立即重解析；VLESS 的 TCP 与 XUDP（`source` 或 `multi-session`）流量统一复用在 ADTP 多路复用流上转发，支持 0-RTT 首包与全局 `perf` 单节点字段级覆盖（详见 [ADTP 规范](../../docs/adtp.md)）。ADTP 出站自身不支持 `dialer-proxy`。
 
 ## 配置（`dirtls-reality-vision`）

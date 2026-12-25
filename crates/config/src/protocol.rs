@@ -3,10 +3,9 @@
 use std::path::Path;
 
 use anyhow::Result;
-use calibox_transport::privilege::Capabilities;
 use serde_json::{Map, Value};
 
-use crate::{AdtpFtcpPolicy, ResolvedOnUnprivileged, paths, users::Login};
+use crate::{paths, users::Login};
 
 type Options = Map<String, Value>;
 
@@ -177,63 +176,20 @@ impl Protocol {
 pub struct AdtpTransport {
     /// The value of `transport.type`.
     pub name: &'static str,
-    /// Which ports a listener occupies.
-    pub tcp: bool,
-    pub udp: bool,
-    pub privilege: Option<Privilege>,
+    /// Whether the packets look like TCP. Then `ftcp-mode` says how, and whether a listener
+    /// also occupies the UDP port.
+    pub fake_tcp: bool,
 }
 
-pub struct Privilege {
-    /// Shown to the user.
-    pub needs: &'static [&'static str],
-    pub available: fn(&Capabilities) -> bool,
-    /// What to do when it is not available.
-    pub policy: fn(&ResolvedOnUnprivileged) -> &AdtpFtcpPolicy,
-}
-
-const fn over_udp(name: &'static str) -> AdtpTransport {
-    AdtpTransport {
-        name,
-        tcp: false,
-        udp: true,
-        privilege: None,
-    }
+const fn adtp(name: &'static str, fake_tcp: bool) -> AdtpTransport {
+    AdtpTransport { name, fake_tcp }
 }
 
 pub static ADTP: &[AdtpTransport] = &[
-    over_udp("adtp-udp"),
-    over_udp("adtp-udp-obfs"),
-    over_udp("adtp-udp-quic"),
-    AdtpTransport {
-        name: "adtp-ftcp-driver",
-        tcp: true,
-        udp: true,
-        privilege: Some(Privilege {
-            needs: &["CAP_BPF", "CAP_NET_ADMIN"],
-            available: Capabilities::can_adtp_ftcp_driver,
-            policy: |policy| &policy.adtp_ftcp_driver,
-        }),
-    },
-    AdtpTransport {
-        name: "adtp-ftcp-tun",
-        tcp: true,
-        udp: false,
-        privilege: Some(Privilege {
-            needs: &["CAP_NET_ADMIN", "/dev/net/tun"],
-            available: Capabilities::can_adtp_ftcp_tun,
-            policy: |policy| &policy.adtp_ftcp_tun,
-        }),
-    },
-    AdtpTransport {
-        name: "adtp-ftcp-raw",
-        tcp: true,
-        udp: false,
-        privilege: Some(Privilege {
-            needs: &["CAP_NET_RAW", "CAP_NET_ADMIN"],
-            available: Capabilities::can_adtp_ftcp_raw,
-            policy: |policy| &policy.adtp_ftcp_raw,
-        }),
-    },
+    adtp("adtp-udp", false),
+    adtp("adtp-udp-obfs", false),
+    adtp("adtp-udp-quic", false),
+    adtp("adtp-ftcp", true),
 ];
 
 impl AdtpTransport {

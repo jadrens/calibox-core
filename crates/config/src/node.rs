@@ -3,7 +3,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
+use calibox_transport::ftcp::{FtcpMode, FtcpModes};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
@@ -121,6 +122,15 @@ fn tcp_congestion_value_requires_ebpf(v: &Value) -> bool {
     }
 }
 
+/// The settings in `transport.config` that belong to one mode of `adtp-ftcp`.
+const FTCP_MODE_KEYS: &[(&str, FtcpMode)] = &[
+    ("driver-type", FtcpMode::Driver),
+    ("driver-iface", FtcpMode::Driver),
+    ("ebpf-object", FtcpMode::Driver),
+    ("tun-name", FtcpMode::Tun),
+    ("tun-ip", FtcpMode::Tun),
+];
+
 impl Node {
     pub fn protocol(&self) -> Option<&'static Protocol> {
         Protocol::find(&self.kind)
@@ -138,7 +148,12 @@ impl Node {
     /// Whether a listener of this node occupies TCP and UDP ports.
     pub fn listen_networks(&self) -> (bool, bool) {
         if let Some(adtp) = self.adtp_transport() {
-            return (adtp.tcp, adtp.udp);
+            // The driver needs the UDP port too. `auto` goes without it if that port is taken.
+            let driver = matches!(
+                self.ftcp_modes(),
+                Ok(Some(FtcpModes::List(modes))) if modes.contains(&FtcpMode::Driver)
+            );
+            return (adtp.fake_tcp, !adtp.fake_tcp || driver);
         }
         match self.protocol().map_or(Network::Tcp, |p| p.network) {
             Network::Tcp => (true, false),
@@ -210,6 +225,63 @@ impl Node {
         self.adtp_transport().is_some()
     }
 
+    fn transport_config(&self) -> Option<&Map<String, Value>> {
+        self.options.get("transport")?.get("config")?.as_object()
+    }
+
+    /// How `adtp-ftcp` may make its Fake-TCP. `None` for all other transports.
+    pub fn ftcp_modes(&self) -> Result<Option<FtcpModes>> {
+        if self.adtp_transport().is_none_or(|t| !t.fake_tcp) {
+            return Ok(None);
+        }
+        match self.transport_config().and_then(|c| c.get("ftcp-mode")) {
+            None => Ok(Some(FtcpModes::Auto)),
+            Some(modes) => Ok(Some(FtcpModes::deserialize(modes)?)),
+        }
+    }
+
+    /// Leaves only `modes`, and drops the settings of those that it takes away.
+    pub(crate) fn keep_ftcp_modes(&mut self, modes: &[FtcpMode]) {
+        let Some(Value::Object(transport)) = self.options.get_mut("transport") else {
+            return;
+        };
+        let config = transport
+            .entry("config")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Value::Object(config) = config {
+            for &(key, mode) in FTCP_MODE_KEYS {
+                if !modes.contains(&mode) {
+                    config.remove(key);
+                }
+            }
+            let names = modes.iter().map(|m| m.name().into()).collect();
+            config.insert("ftcp-mode".into(), Value::Array(names));
+        }
+    }
+
+    /// Settings of a mode that will never be used are mistakes.
+    pub(crate) fn validate_ftcp_modes(&self) -> Result<()> {
+        let Some(modes) = self.ftcp_modes()? else {
+            return Ok(());
+        };
+        let Some(config) = self.transport_config() else {
+            return Ok(());
+        };
+        let set = |key: &str| config.get(key).is_some_and(|v| !v.is_null());
+        for &(key, mode) in FTCP_MODE_KEYS {
+            ensure!(
+                !set(key) || modes.contains(mode),
+                "{key} needs an ftcp-mode that can be {mode}"
+            );
+        }
+        ensure!(
+            config.get("allow-udp-fallback") != Some(&Value::Bool(true))
+                || modes.is_only(FtcpMode::Driver),
+            "allow-udp-fallback needs ftcp-mode: driver"
+        );
+        Ok(())
+    }
+
     pub fn uses_external_sip003_transport(&self) -> bool {
         self.transport_type() == Some("tcp-plug-sip003")
     }
@@ -220,15 +292,10 @@ impl Node {
         };
         transport.insert("type".into(), Value::String("adtp-udp".into()));
         if let Some(Value::Object(cfg)) = transport.get_mut("config") {
-            for key in [
-                "driver-type",
-                "driver-iface",
-                "ebpf-object",
-                "tun-name",
-                "tun-ip",
-                "enable-tfo",
-                "allow-udp-fallback",
-            ] {
+            for (key, _) in FTCP_MODE_KEYS {
+                cfg.remove(*key);
+            }
+            for key in ["ftcp-mode", "enable-tfo", "allow-udp-fallback"] {
                 cfg.remove(key);
             }
         }

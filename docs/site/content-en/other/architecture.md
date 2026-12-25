@@ -47,9 +47,9 @@ A new `adtp-*` transport needs a row in `ADTP` in the same file and one in `CARR
 | Ports `< 1024` | `CAP_NET_BIND_SERVICE` |
 | `interface-name` (`SO_BINDTODEVICE`) | `CAP_NET_RAW` |
 | `routing-mark` (`SO_MARK`) | `CAP_NET_ADMIN` or `CAP_NET_RAW` |
-| `proxy.tun` device / `auto-route` / `auto-redirect` / `tproxy` / `adtp-ftcp-tun` | `CAP_NET_ADMIN` |
-| `adtp-ftcp-driver` (eBPF `TCX`/`XDP`) | `CAP_BPF` + `CAP_NET_ADMIN` (+ `CAP_NET_RAW`) |
-| `adtp-ftcp-raw` (raw sockets + `nf_tables`) | `CAP_NET_RAW` + `CAP_NET_ADMIN` |
+| `proxy.tun` device / `auto-route` / `auto-redirect` / `tproxy` / `adtp-ftcp` in `tun` mode | `CAP_NET_ADMIN` |
+| `adtp-ftcp` in `driver` mode (eBPF `TCX`/`XDP`) | `CAP_BPF` + `CAP_NET_ADMIN` (+ `CAP_NET_RAW`) |
+| `adtp-ftcp` in `raw` mode (raw sockets + `nf_tables`) | `CAP_NET_RAW` + `CAP_NET_ADMIN` |
 | `cb_bbr*` / `cb_brutal` (eBPF `struct_ops`) | `CAP_BPF` + `CAP_PERFMON` + `CAP_NET_ADMIN` |
 | eBPF process lookup ([`perf.route`](/docs/config/perf/#perf-route)) | `CAP_BPF` + `CAP_PERFMON` + `CAP_NET_ADMIN` |
 | Process names of other users | `CAP_SYS_PTRACE` (+ `CAP_DAC_READ_SEARCH` without eBPF) |
@@ -87,7 +87,7 @@ WantedBy=multi-user.target
 | --- | --- |
 | Normal inbounds (including ports `< 1024`), `interface-name` (friendly aliases like `"WLAN"`), `forward-icmp: direct`, `proxy.system-proxy`, `PROCESS-NAME`/`PROCESS-PATH` (own processes), HY2 and ADTP userspace UDP BBR/Brutal | Unprivileged |
 | `proxy.tun` (Wintun + `iphlpapi` + dynamic WFP port-53 guard), processes of other users/system | Administrator (plus `wintun.dll`) |
-| Per-socket TCP `tcp-congestion`, `adtp-ftcp-{driver,tun,raw}`, `direct-lab` `syn-bait`, `tproxy`, `stack: mixed/system`, `enable-auto-redirect`, `routing-mark`/`FWMARK`, `UID`/`GID` | Linux/Android only; controlled via `config.on-unprivileged` (`syn-bait` warns during `--check`) |
+| Per-socket TCP `tcp-congestion`, `adtp-ftcp`, `direct-lab` `syn-bait`, `tproxy`, `stack: mixed/system`, `enable-auto-redirect`, `routing-mark`/`FWMARK`, `UID`/`GID` | Linux/Android only; controlled via `config.on-unprivileged` (`syn-bait` warns during `--check`) |
 
 Windows Service (SCM) example:
 

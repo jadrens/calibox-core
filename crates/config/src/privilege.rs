@@ -634,12 +634,6 @@ pub struct OnUnprivilegedConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adtp_ftcp: Option<AdtpFtcpPolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub adtp_ftcp_driver: Option<AdtpFtcpPolicy>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub adtp_ftcp_tun: Option<AdtpFtcpPolicy>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub adtp_ftcp_raw: Option<AdtpFtcpPolicy>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub tun: Option<TunPrivilegePolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tproxy: Option<TproxyPrivilegePolicy>,
@@ -657,9 +651,6 @@ impl OnUnprivilegedConfig {
             default: UnprivilegedDefault::Degrade,
             privileged_port: None,
             adtp_ftcp: None,
-            adtp_ftcp_driver: None,
-            adtp_ftcp_tun: None,
-            adtp_ftcp_raw: None,
             tun: None,
             tproxy: None,
             socket_bind: None,
@@ -675,7 +666,6 @@ impl OnUnprivilegedConfig {
         } else {
             AdtpFtcpPolicy::error()
         };
-        let shared_ftcp = self.adtp_ftcp.clone().unwrap_or(default_ftcp);
         ResolvedOnUnprivileged {
             default: self.default,
             privileged_port: self.privileged_port.clone().unwrap_or_else(|| {
@@ -685,15 +675,7 @@ impl OnUnprivilegedConfig {
                     PrivilegedPortPolicy::Error
                 }
             }),
-            adtp_ftcp_driver: self
-                .adtp_ftcp_driver
-                .clone()
-                .unwrap_or_else(|| shared_ftcp.clone()),
-            adtp_ftcp_tun: self
-                .adtp_ftcp_tun
-                .clone()
-                .unwrap_or_else(|| shared_ftcp.clone()),
-            adtp_ftcp_raw: self.adtp_ftcp_raw.clone().unwrap_or(shared_ftcp),
+            adtp_ftcp: self.adtp_ftcp.clone().unwrap_or(default_ftcp),
             tun: self.tun.unwrap_or(if is_degrade {
                 TunPrivilegePolicy::Disable
             } else {
@@ -731,9 +713,6 @@ impl<'de> Deserialize<'de> for OnUnprivilegedConfig {
             default: UnprivilegedDefault,
             privileged_port: Option<PrivilegedPortPolicy>,
             adtp_ftcp: Option<AdtpFtcpPolicy>,
-            adtp_ftcp_driver: Option<AdtpFtcpPolicy>,
-            adtp_ftcp_tun: Option<AdtpFtcpPolicy>,
-            adtp_ftcp_raw: Option<AdtpFtcpPolicy>,
             tun: Option<TunPrivilegePolicy>,
             tproxy: Option<TproxyPrivilegePolicy>,
             socket_bind: Option<SocketBindPrivilegePolicy>,
@@ -756,9 +735,6 @@ impl<'de> Deserialize<'de> for OnUnprivilegedConfig {
                     default: obj.default,
                     privileged_port: obj.privileged_port,
                     adtp_ftcp: obj.adtp_ftcp,
-                    adtp_ftcp_driver: obj.adtp_ftcp_driver,
-                    adtp_ftcp_tun: obj.adtp_ftcp_tun,
-                    adtp_ftcp_raw: obj.adtp_ftcp_raw,
                     tun: obj.tun,
                     tproxy: obj.tproxy,
                     socket_bind: obj.socket_bind,
@@ -779,9 +755,7 @@ impl<'de> Deserialize<'de> for OnUnprivilegedConfig {
 pub struct ResolvedOnUnprivileged {
     pub default: UnprivilegedDefault,
     pub privileged_port: PrivilegedPortPolicy,
-    pub adtp_ftcp_driver: AdtpFtcpPolicy,
-    pub adtp_ftcp_tun: AdtpFtcpPolicy,
-    pub adtp_ftcp_raw: AdtpFtcpPolicy,
+    pub adtp_ftcp: AdtpFtcpPolicy,
     pub tun: TunPrivilegePolicy,
     pub tproxy: TproxyPrivilegePolicy,
     pub socket_bind: SocketBindPrivilegePolicy,
@@ -823,18 +797,13 @@ mod tests {
         let resolved = err_cfg.resolve();
         assert_eq!(resolved.default, UnprivilegedDefault::Error);
         assert_eq!(resolved.privileged_port, PrivilegedPortPolicy::Error);
-        assert_eq!(resolved.adtp_ftcp_driver, AdtpFtcpPolicy::error());
+        assert_eq!(resolved.adtp_ftcp, AdtpFtcpPolicy::error());
         assert_eq!(resolved.tun, TunPrivilegePolicy::Error);
 
         let deg_cfg: OnUnprivilegedConfig = serde_json::from_value(json!("degrade")).unwrap();
         let resolved_deg = deg_cfg.resolve();
         assert_eq!(resolved_deg.default, UnprivilegedDefault::Degrade);
-        assert_eq!(
-            resolved_deg.adtp_ftcp_driver,
-            AdtpFtcpPolicy::fallback_udp()
-        );
-        assert_eq!(resolved_deg.adtp_ftcp_tun, AdtpFtcpPolicy::fallback_udp());
-        assert_eq!(resolved_deg.adtp_ftcp_raw, AdtpFtcpPolicy::fallback_udp());
+        assert_eq!(resolved_deg.adtp_ftcp, AdtpFtcpPolicy::fallback_udp());
         assert_eq!(resolved_deg.tun, TunPrivilegePolicy::Disable);
         assert_eq!(resolved_deg.tproxy, TproxyPrivilegePolicy::Skip);
         assert_eq!(resolved_deg.socket_bind, SocketBindPrivilegePolicy::Ignore);
@@ -844,36 +813,25 @@ mod tests {
         let custom: OnUnprivilegedConfig = serde_json::from_value(json!({
             "default": "error",
             "privileged-port": "x + 10000",
-            "adtp-ftcp": "fallback-udp",
-            "adtp-ftcp-driver": {
+            "adtp-ftcp": {
                 "action": "fallback-tcp",
                 "port": "x + 1000"
             },
-            "adtp-ftcp-raw": "disable",
             "tun": "strip-route",
             "tproxy": "skip"
         }))
         .unwrap();
         let rc = custom.resolve();
-        assert_eq!(rc.adtp_ftcp_tun, AdtpFtcpPolicy::fallback_udp());
-        assert_eq!(rc.adtp_ftcp_driver.action, AdtpFtcpAction::FallbackTcp);
-        assert_eq!(rc.adtp_ftcp_raw.action, AdtpFtcpAction::Disable);
-        assert_eq!(
-            rc.adtp_ftcp_driver
-                .port
-                .as_ref()
-                .unwrap()
-                .eval_port(443)
-                .unwrap(),
-            1443
-        );
+        assert_eq!(rc.adtp_ftcp.action, AdtpFtcpAction::FallbackTcp);
+        let port = rc.adtp_ftcp.port.unwrap();
+        assert_eq!(port.eval_port(443).unwrap(), 1443);
         assert_eq!(rc.tun, TunPrivilegePolicy::StripRoute);
         assert_eq!(rc.tproxy, TproxyPrivilegePolicy::Skip);
         assert_eq!(rc.socket_bind, SocketBindPrivilegePolicy::Error);
 
         assert!(
             serde_json::from_value::<OnUnprivilegedConfig>(json!({
-                "adtp-ftcp-driver": { "action": "error", "port": "x + 1000" }
+                "adtp-ftcp": { "action": "error", "port": "x + 1000" }
             }))
             .is_err()
         );

@@ -25,12 +25,9 @@ config:
   # on-unprivileged:                             # If a privilege is missing: this object, error or degrade. Default: error
   #   default: error                             # error | degrade. For the fields below that are not set. Default: error
   #   privileged-port: error                     # error | skip | 'x + 10000' | object. Default: same as default
-  #   adtp-ftcp: error                           # error | fallback-udp | fallback-tcp | disable. Default: same as default
-  #   adtp-ftcp-driver:                          # This object or a value as above. Default: same as adtp-ftcp
+  #   adtp-ftcp:                                 # This object or error | fallback-udp | fallback-tcp | disable. Default: same as default
   #     action: fallback-udp                     # Required
-  #     port: 'x + 1000'                         # New port. Default: the same port
-  #   adtp-ftcp-tun: fallback-tcp                # As above. Default: same as adtp-ftcp
-  #   adtp-ftcp-raw: fallback-udp                # As above. Default: same as adtp-ftcp
+  #     port: 'x + 1000'                         # New port. Default: port unchanged
   #   tun: error                                 # error | strip-route | disable. Default: same as default
   #   tproxy: error                              # error | skip. Default: same as default
   #   socket-bind: error                         # error | ignore. Default: same as default
@@ -164,12 +161,9 @@ config:
       overrides: { 53: 1053, 80: 8080, 443: 8443 }
       formula: "x < 100 ? x + 10000 : x + 1000"
       on-conflict: error
-    adtp-ftcp: fallback-udp
-    adtp-ftcp-driver:
+    adtp-ftcp:
       action: fallback-udp
       port: "x + 1000"
-    adtp-ftcp-tun: fallback-tcp
-    adtp-ftcp-raw: fallback-udp
     tun: disable
     tproxy: skip
     socket-bind: ignore
@@ -197,9 +191,9 @@ How to handle listen ports `< 1024` in `api`, `dns` and `inbounds` without `CAP_
 
 Formulas are evaluated on integers. They support `x` (alias `port`), `+ - * / %`, parentheses and ternary comparisons (`< <= > >= == != ? :`). The new port must be in `1024–65535`. `on-conflict` decides what happens if it is already used in the configuration: `error` (default) or `skip`.
 
-**`adtp-ftcp` / `adtp-ftcp-driver` / `adtp-ftcp-tun` / `adtp-ftcp-raw`**: `string` | `object`
+**`adtp-ftcp`**: `string` | `object`
 
-How to handle ADTP Fake-TCP when `CAP_BPF`, `CAP_NET_ADMIN`, `CAP_NET_RAW`, `/dev/net/tun` or Linux support is missing. `adtp-ftcp` sets the default for the other three keys. Available values:
+How to handle `adtp-ftcp` when the system or missing privileges rule out every mode that [`ftcp-mode`](/docs/config/outbounds/vless/#type-adtp-ftcp) allows. If one mode is available, it is used and this setting has no effect. Windows and macOS support none of them, so the setting always applies there. Available values:
 
 - `error`
 - `fallback-udp`: uses ADTP over UDP.

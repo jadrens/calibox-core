@@ -29,9 +29,9 @@ const ssTransportUot: Diagram = {
       { name: "ws-plug-v2ray", sub: "WS / WSS", tone: "blue" },
       { name: "tcp-plug-sip003", sub: { zh: "外部子进程", en: "external process" }, tone: "blue" },
       { name: "adtp-udp", sub: "UDP · UoT v2", tone: "green" },
-      { name: "adtp-ftcp-driver", sub: "eBPF · UoT v2", tone: "green" },
-      { name: "adtp-ftcp-tun", sub: "TUN · UoT v2", tone: "green" },
-      { name: "adtp-ftcp-raw", sub: "raw socket · UoT v2", tone: "green" },
+      { name: "adtp-udp-obfs", sub: "UDP · UoT v2", tone: "green" },
+      { name: "adtp-udp-quic", sub: "QUIC · UoT v2", tone: "green" },
+      { name: "adtp-ftcp", sub: "Fake-TCP · UoT v2", tone: "green" },
     ]);
     y += 20;
 

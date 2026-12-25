@@ -128,43 +128,17 @@ tag: outbounds
       <!-- quote: adtp/yaml-udp-quic-client -->
 ```
 
-```yaml typical adtp-ftcp-raw
+```yaml typical adtp-ftcp
 <!-- quote: yaml-ss-outbound-typical -->
     transport:
-      <!-- quote: adtp/yaml-ftcp-raw-client-typical -->
+      <!-- quote: adtp/yaml-ftcp-client-typical -->
 ```
 
-```yaml full adtp-ftcp-raw
+```yaml full adtp-ftcp
 <!-- quote: yaml-ss-outbound -->
 
     transport:                              # Not with dialer-proxy
-      <!-- quote: adtp/yaml-ftcp-raw-client -->
-```
-
-```yaml typical adtp-ftcp-driver
-<!-- quote: yaml-ss-outbound-typical -->
-    transport:
-      <!-- quote: adtp/yaml-ftcp-driver-client-typical -->
-```
-
-```yaml full adtp-ftcp-driver
-<!-- quote: yaml-ss-outbound -->
-
-    transport:                              # Not with dialer-proxy
-      <!-- quote: adtp/yaml-ftcp-driver-client -->
-```
-
-```yaml typical adtp-ftcp-tun
-<!-- quote: yaml-ss-outbound-typical -->
-    transport:
-      <!-- quote: adtp/yaml-ftcp-tun-client-typical -->
-```
-
-```yaml full adtp-ftcp-tun
-<!-- quote: yaml-ss-outbound -->
-
-    transport:                              # Not with dialer-proxy
-      <!-- quote: adtp/yaml-ftcp-tun-client -->
+      <!-- quote: adtp/yaml-ftcp-client -->
 ```
 
 `ss` is SIP004 AEAD and `ss2022` is SIP022. Both use the same fields. See [Shadowsocks](/docs/protocols/shadowsocks/) for protocol details.
