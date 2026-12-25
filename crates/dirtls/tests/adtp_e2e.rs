@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::Result;
 use async_trait::async_trait;
 use calibox_dirtls::{Inbound, Outbound, Proxy, Server};
-use calibox_transport::{Flow, Handler, Stream};
+use calibox_transport::{Flow, Handler, Origin, Stream, Target};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
@@ -15,12 +15,12 @@ struct DirectLoopback;
 #[async_trait]
 impl Handler for DirectLoopback {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
-        let addr: SocketAddr = format!("{}:{}", flow.host, flow.port).parse()?;
+        let addr: SocketAddr = format!("{}:{}", flow.target.host, flow.target.port).parse()?;
         Ok(Box::new(TcpStream::connect(addr).await?))
     }
 
     async fn associate(&self, flow: Flow) -> Result<Option<calibox_transport::udp::Association>> {
-        let addr: SocketAddr = format!("{}:{}", flow.host, flow.port).parse()?;
+        let addr: SocketAddr = format!("{}:{}", flow.target.host, flow.target.port).parse()?;
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
         socket.connect(addr).await?;
         Ok(Some(Box::new(calibox_transport::udp::Connected(socket))))
@@ -117,14 +117,10 @@ async fn vless_over_adtp_forwarding_half_close_0rtt_and_concurrent_streams() -> 
     let payload = vec![0x5Au8; 24 * 1024];
     let mut stream = timeout(
         Duration::from_secs(5),
-        outbound.connect(Flow {
-            user: Some(0),
-            inbound: "test".into(),
-            host: echo_addr.ip().to_string(),
-            port: echo_addr.port(),
-            source: "127.0.0.1:10000".parse()?,
-            ingress: Default::default(),
-        }),
+        outbound.connect(Flow::new(
+            Target::new(echo_addr.ip().to_string(), echo_addr.port()),
+            Origin::new("test", "127.0.0.1:10000".parse()?).user(0),
+        )),
     )
     .await??;
     stream.write_all(&payload).await?;
@@ -144,14 +140,10 @@ async fn vless_over_adtp_forwarding_half_close_0rtt_and_concurrent_streams() -> 
             let msg = format!("vless-adtp-stream-{idx}-{}", "x".repeat(4096));
             let mut s = timeout(
                 Duration::from_secs(5),
-                out.connect(Flow {
-                    user: Some(0),
-                    inbound: "test".into(),
-                    host: echo_addr.ip().to_string(),
-                    port: echo_addr.port(),
-                    source: "127.0.0.1:10001".parse().unwrap(),
-                    ingress: Default::default(),
-                }),
+                out.connect(Flow::new(
+                    Target::new(echo_addr.ip().to_string(), echo_addr.port()),
+                    Origin::new("test", "127.0.0.1:10001".parse().unwrap()).user(0),
+                )),
             )
             .await??;
             s.write_all(msg.as_bytes()).await?;
@@ -211,14 +203,10 @@ async fn vless_over_adtp_resolves_hostname_server() -> Result<()> {
 
     let mut stream = timeout(
         Duration::from_secs(5),
-        outbound.connect(Flow {
-            user: Some(0),
-            inbound: "test".into(),
-            host: echo_addr.ip().to_string(),
-            port: echo_addr.port(),
-            source: "127.0.0.1:10002".parse()?,
-            ingress: Default::default(),
-        }),
+        outbound.connect(Flow::new(
+            Target::new(echo_addr.ip().to_string(), echo_addr.port()),
+            Origin::new("test", "127.0.0.1:10002".parse()?).user(0),
+        )),
     )
     .await??;
     stream.write_all(b"dns-resolved-vless-adtp").await?;
@@ -254,14 +242,10 @@ async fn vless_over_adtp_native_datagram_udp_and_fragmentation() -> Result<()> {
     // 1. Small single-fragment UDP echo over native ADTP datagrams
     let mut assoc = timeout(
         Duration::from_secs(5),
-        outbound.associate(Flow {
-            user: Some(0),
-            inbound: "test".into(),
-            host: udp_addr.ip().to_string(),
-            port: udp_addr.port(),
-            source: "127.0.0.1:12000".parse()?,
-            ingress: Default::default(),
-        }),
+        outbound.associate(Flow::new(
+            Target::new(udp_addr.ip().to_string(), udp_addr.port()),
+            Origin::new("test", "127.0.0.1:12000".parse()?).user(0),
+        )),
     )
     .await??
     .expect("UDP association enabled");
@@ -286,14 +270,10 @@ async fn vless_over_adtp_native_datagram_udp_and_fragmentation() -> Result<()> {
     )?;
     let mut bad_assoc = timeout(
         Duration::from_secs(5),
-        bad_outbound.associate(Flow {
-            user: Some(0),
-            inbound: "test".into(),
-            host: udp_addr.ip().to_string(),
-            port: udp_addr.port(),
-            source: "127.0.0.1:12001".parse()?,
-            ingress: Default::default(),
-        }),
+        bad_outbound.associate(Flow::new(
+            Target::new(udp_addr.ip().to_string(), udp_addr.port()),
+            Origin::new("test", "127.0.0.1:12001".parse()?).user(0),
+        )),
     )
     .await??
     .expect("UDP association enabled");
@@ -317,14 +297,10 @@ async fn vless_over_adtp_udp_quic_with_one_and_several_sockets() -> Result<()> {
     let (echo_addr, echo_task) = spawn_half_close_echo_server().await?;
     let (udp_echo_addr, udp_echo_task) = spawn_udp_echo_server().await?;
     let flow = |target: SocketAddr| -> Result<Flow> {
-        Ok(Flow {
-            user: Some(0),
-            inbound: "test".into(),
-            host: target.ip().to_string(),
-            port: target.port(),
-            source: "127.0.0.1:10000".parse()?,
-            ingress: Default::default(),
-        })
+        Ok(Flow::new(
+            Target::new(target.ip().to_string(), target.port()),
+            Origin::new("test", "127.0.0.1:10000".parse()?).user(0),
+        ))
     };
     for sockets in [1, 4] {
         let inbound: Inbound = serde_json::from_value(serde_json::json!({
@@ -439,14 +415,10 @@ fn vless_obfs_outbound(port: u16, uuid: &str, password: &str, sockets: u8) -> Re
 
 async fn echo_once(outbound: &Outbound, echo: SocketAddr, payload: &[u8]) -> Result<Vec<u8>> {
     let mut stream = outbound
-        .connect(Flow {
-            user: Some(0),
-            inbound: "test".into(),
-            host: echo.ip().to_string(),
-            port: echo.port(),
-            source: "127.0.0.1:10003".parse()?,
-            ingress: Default::default(),
-        })
+        .connect(Flow::new(
+            Target::new(echo.ip().to_string(), echo.port()),
+            Origin::new("test", "127.0.0.1:10003".parse()?).user(0),
+        ))
         .await?;
     stream.write_all(payload).await?;
     stream.shutdown().await?;
@@ -606,13 +578,11 @@ async fn spawn_one_way(server: SocketAddr) -> Result<SocketAddr> {
 
 /// What reaches the target although the client never hears from the server.
 async fn assert_early_data(make: impl Fn() -> Result<Outbound>) -> Result<()> {
-    let flow = |target: SocketAddr| Flow {
-        user: Some(0),
-        inbound: "test".into(),
-        host: target.ip().to_string(),
-        port: target.port(),
-        source: "127.0.0.1:12345".parse().unwrap(),
-        ingress: Default::default(),
+    let flow = |target: SocketAddr| {
+        Flow::new(
+            Target::new(target.ip().to_string(), target.port()),
+            Origin::new("test", "127.0.0.1:12345".parse().unwrap()).user(0),
+        )
     };
     let mut hello = vec![22, 3, 1, 6, 251, 1, 0, 6, 247, 3, 3];
     hello.resize(1792, 0x5a);
@@ -727,14 +697,10 @@ async fn an_inbound_on_one_interface_keeps_its_disguise() -> Result<()> {
             "transport": { "type": kind, "config": client_side }
         }))?;
         let outbound = Outbound::new_with_perf(proxy, None)?;
-        let connect = outbound.connect(Flow {
-            user: Some(0),
-            inbound: "test".into(),
-            host: echo_addr.ip().to_string(),
-            port: echo_addr.port(),
-            source: "127.0.0.1:10000".parse()?,
-            ingress: Default::default(),
-        });
+        let connect = outbound.connect(Flow::new(
+            Target::new(echo_addr.ip().to_string(), echo_addr.port()),
+            Origin::new("test", "127.0.0.1:10000".parse()?).user(0),
+        ));
         let mut stream = timeout(Duration::from_secs(10), connect).await??;
         stream.write_all(b"hello").await?;
         stream.shutdown().await?;

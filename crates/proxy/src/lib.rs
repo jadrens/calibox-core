@@ -6,7 +6,7 @@ mod tls;
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use calibox_dirtls::ServerTls;
-use calibox_transport::{Flow, Handler, Stream};
+use calibox_transport::{Flow, Handler, Origin, Stream, Target};
 use serde::Deserialize;
 use std::{fmt, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
@@ -100,30 +100,23 @@ struct Session {
 }
 
 impl Session {
-    fn flow(&self, host: String, port: u16) -> Flow {
-        Flow {
-            user: self.user,
-            inbound: self.name.to_string(),
-            source: self.peer,
-            host,
-            port,
-            ingress: Default::default(),
-        }
+    fn flow(&self, target: Target) -> Flow {
+        let origin = Origin::new(&*self.name, self.peer).user(self.user);
+        Flow::new(target, origin)
     }
 
-    async fn connect(&self, host: String, port: u16) -> Result<calibox_transport::TcpSession> {
-        timeout(HANDSHAKE, self.handler.open_tcp(self.flow(host, port))).await?
+    async fn connect(&self, target: Target) -> Result<calibox_transport::TcpSession> {
+        timeout(HANDSHAKE, self.handler.open_tcp(self.flow(target))).await?
     }
 
     async fn relay_tcp(
         &self,
         socket: TcpStream,
-        host: String,
-        port: u16,
+        target: Target,
         reply: calibox_transport::TcpReply<'_>,
     ) -> Result<()> {
         self.handler
-            .relay_tcp(socket, self.flow(host, port), reply)
+            .relay_tcp(socket, self.flow(target), reply)
             .await
     }
 }
@@ -283,7 +276,7 @@ impl Outbound {
 #[async_trait]
 impl Handler for Outbound {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
-        ensure!(flow.port != 0, "invalid destination port");
+        ensure!(flow.target.port != 0, "invalid destination port");
         timeout(HANDSHAKE, async {
             let socket: Stream = match &self.dialer {
                 Some(dialer) => dialer.tcp(&self.config.server, self.config.port).await?,
@@ -311,7 +304,7 @@ impl Handler for Outbound {
             self.config.protocol == Protocol::Socks5,
             "UDP requires SOCKS5"
         );
-        ensure!(flow.port != 0, "invalid destination port");
+        ensure!(flow.target.port != 0, "invalid destination port");
         timeout(HANDSHAKE, async {
             socks::associate(self, flow).await.map(Some)
         })

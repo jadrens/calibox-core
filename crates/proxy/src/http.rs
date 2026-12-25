@@ -1,9 +1,9 @@
-use std::{convert::Infallible, net::Ipv6Addr, time::Duration};
+use std::{convert::Infallible, net::IpAddr, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use calibox_transport::{Flow, Stream};
+use calibox_transport::{Flow, Host, Stream, Target};
 use http_body_util::{Either, Empty};
 use hyper::{
     HeaderMap, Method, Request, Response, StatusCode, Uri,
@@ -92,7 +92,7 @@ fn strip_hop_headers(headers: &mut HeaderMap, keep_upgrade: bool) {
     }
 }
 
-fn destination(authority: &Authority, default: Option<u16>) -> Result<(String, u16)> {
+fn destination(authority: &Authority, default: Option<u16>) -> Result<Target> {
     let host = authority.host();
     ensure!(
         !host.is_empty() && !authority.as_str().contains('@'),
@@ -104,23 +104,22 @@ fn destination(authority: &Authority, default: Option<u16>) -> Result<(String, u
         authority.port_u16().context("invalid HTTP port")?
     };
     ensure!(port != 0, "invalid HTTP port");
-    let host = if let Some(address) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        address.parse::<Ipv6Addr>()?.to_string()
-    } else {
-        host.to_owned()
+    let host = match host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        Some(address) => IpAddr::V6(address.parse()?).into(),
+        None => Host::from(host),
     };
-    Ok((host, port))
+    Ok(Target { host, port })
 }
 
-fn target(req: &mut Request<Incoming>) -> Result<(String, u16, bool)> {
+fn target(req: &mut Request<Incoming>) -> Result<(Target, bool)> {
     let uri = req.uri();
     if req.method() == Method::CONNECT {
         ensure!(
             uri.scheme().is_none() && uri.path_and_query().is_none(),
             "expected authority form"
         );
-        let (host, port) = destination(uri.authority().context("missing CONNECT target")?, None)?;
-        return Ok((host, port, false));
+        let target = destination(uri.authority().context("missing CONNECT target")?, None)?;
+        return Ok((target, false));
     }
     let authority = if let Some(scheme) = uri.scheme_str() {
         ensure!(scheme.eq_ignore_ascii_case("http"), "expected http URI");
@@ -133,7 +132,7 @@ fn target(req: &mut Request<Incoming>) -> Result<(String, u16, bool)> {
             .to_str()?
             .parse()?
     };
-    let (host, port) = destination(&authority, Some(80))?;
+    let target = destination(&authority, Some(80))?;
     let path = uri
         .path_and_query()
         .cloned()
@@ -143,7 +142,7 @@ fn target(req: &mut Request<Incoming>) -> Result<(String, u16, bool)> {
     strip_hop_headers(req.headers_mut(), keep_upgrade);
     req.headers_mut()
         .insert(header::HOST, authority.as_str().parse()?);
-    Ok((host, port, keep_upgrade))
+    Ok((target, keep_upgrade))
 }
 
 async fn forward(mut req: Request<Incoming>, mut session: Session) -> Result<Reply> {
@@ -159,10 +158,10 @@ async fn forward(mut req: Request<Incoming>, mut session: Session) -> Result<Rep
         );
         return Ok(reply);
     }
-    let Ok((host, port, keep_upgrade)) = target(&mut req) else {
+    let Ok((destination, keep_upgrade)) = target(&mut req) else {
         return Ok(status(StatusCode::BAD_REQUEST));
     };
-    let (mut stream, close) = timeout(UPSTREAM_TIMEOUT, session.connect(host, port)).await??;
+    let (mut stream, close) = timeout(UPSTREAM_TIMEOUT, session.connect(destination)).await??;
     if req.method() == Method::CONNECT {
         // The upgrade retains any tunnel bytes read alongside the CONNECT headers.
         let pending = upgrade::on(req);
@@ -255,14 +254,10 @@ pub async fn serve(
 }
 
 pub async fn connect(stream: Stream, auth: Option<&Auth>, flow: Flow) -> Result<Stream> {
-    let authority = if flow.host.parse::<Ipv6Addr>().is_ok() {
-        format!("[{}]:{}", flow.host, flow.port)
-    } else {
-        format!("{}:{}", flow.host, flow.port)
-    };
+    let authority = flow.target.to_string();
     let parsed: Authority = authority.parse()?;
     ensure!(
-        !authority.contains('@') && !flow.host.is_empty(),
+        !authority.contains('@') && !flow.target.host.is_empty(),
         "invalid tunnel address"
     );
     let mut req = Request::builder()
@@ -337,8 +332,7 @@ mod tests {
             uri.scheme_str()
                 .is_some_and(|s| s.eq_ignore_ascii_case("http"))
         );
-        let (host, port) = destination(uri.authority().unwrap(), Some(80)).unwrap();
-        assert_eq!(host, "example.com");
-        assert_eq!(port, 8080);
+        let target = destination(uri.authority().unwrap(), Some(80)).unwrap();
+        assert_eq!(target, Target::new("example.com", 8080));
     }
 }

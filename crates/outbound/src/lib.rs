@@ -230,7 +230,7 @@ impl Handler for Direct {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
         let addresses = self
             .resolver
-            .direct_addresses(&flow.host, flow.port)
+            .direct_addresses(&flow.target.host.text(), flow.target.port)
             .await?;
         let socket = calibox_transport::net::connect_addresses_with_bind(
             addresses.as_slice(),
@@ -247,7 +247,7 @@ impl Handler for Direct {
     async fn associate(&self, flow: Flow) -> Result<Option<calibox_transport::udp::Association>> {
         let addresses = self
             .resolver
-            .direct_addresses(&flow.host, flow.port)
+            .direct_addresses(&flow.target.host.text(), flow.target.port)
             .await?;
         let addresses = self.bind.filter_addresses(addresses.as_slice())?;
         let addresses = order_udp_addresses(addresses.as_slice(), self.happy_eyeballs.as_ref());
@@ -271,7 +271,7 @@ impl Handler for Direct {
         }
         match last_error {
             Some(error) => Err(error.into()),
-            None => bail!("no resolved UDP address for {}", flow.host),
+            None => bail!("no resolved UDP address for {}", flow.target.host),
         }
     }
 }

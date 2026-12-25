@@ -102,10 +102,10 @@ async fn relay_inspected_tcp(
                 .clone()
                 .filter(|s| !s.is_empty())
                 .or_else(|| decision_sniff_host.clone())
-                .unwrap_or_else(|| flow.host.clone());
+                .unwrap_or_else(|| flow.target.host.to_string());
             if mitm.should_intercept(&target_host) {
                 let conn_meta = meter.capture_metadata();
-                let port = flow.port;
+                let port = flow.target.port;
                 let stats_wrap = stats_ref.clone();
                 let upstream_fn = move || async move {
                     let mut stream = timeout(Duration::from_secs(15), node.connect(flow)).await??;
@@ -130,8 +130,8 @@ async fn relay_inspected_tcp(
         }
         calibox_mitm::DetectedProtocol::Http if mitm.should_capture_http() => {
             let conn_meta = meter.capture_metadata();
-            let target_host = decision_sniff_host.unwrap_or_else(|| flow.host.clone());
-            let port = flow.port;
+            let target_host = decision_sniff_host.unwrap_or_else(|| flow.target.host.to_string());
+            let port = flow.target.port;
             let stats_wrap = stats_ref.clone();
             let upstream_fn = move || async move {
                 let mut stream = timeout(Duration::from_secs(15), node.connect(flow)).await??;
@@ -156,8 +156,8 @@ async fn relay_inspected_tcp(
         _ => {}
     }
 
-    let target_host = decision_sniff_host.unwrap_or_else(|| flow.host.clone());
-    let port = flow.port;
+    let target_host = decision_sniff_host.unwrap_or_else(|| flow.target.host.to_string());
+    let port = flow.target.port;
     let mut stream = timeout(Duration::from_secs(15), node.connect(flow)).await??;
     if let Some(acc) = limited {
         stream = acc.stream(stream);
@@ -459,7 +459,11 @@ impl Handler for Engine {
                                     .filter(|s| !s.is_empty())
                                     .or_else(|| decision_sniff_host.clone())
                                     .unwrap_or_else(|| {
-                                        flow.as_ref().expect("flow available").host.clone()
+                                        flow.as_ref()
+                                            .expect("flow available")
+                                            .target
+                                            .host
+                                            .to_string()
                                     });
                                 if mitm.should_intercept(&target_host) {
                                     let c = client.take().expect("client available");
@@ -471,7 +475,7 @@ impl Handler for Engine {
                                         .as_ref()
                                         .map(|m| m.capture_metadata())
                                         .unwrap_or_else(|| json!({}));
-                                    let port = f.port;
+                                    let port = f.target.port;
                                     let stats_wrap = self.stats.clone();
                                     let upstream_fn = move || async move {
                                         let stream = timeout(Duration::from_secs(15), n.connect(f))
@@ -510,9 +514,10 @@ impl Handler for Engine {
                                     .as_ref()
                                     .map(|m| m.capture_metadata())
                                     .unwrap_or_else(|| json!({}));
-                                let target_host =
-                                    decision_sniff_host.take().unwrap_or_else(|| f.host.clone());
-                                let port = f.port;
+                                let target_host = decision_sniff_host
+                                    .take()
+                                    .unwrap_or_else(|| f.target.host.to_string());
+                                let port = f.target.port;
                                 let stats_wrap = self.stats.clone();
                                 let upstream_fn = move || async move {
                                     let stream =
@@ -548,9 +553,10 @@ impl Handler for Engine {
                             let n = node.take().expect("node available");
                             let m = meter.take();
                             let mitm = mitm.clone();
-                            let target_host =
-                                decision_sniff_host.take().unwrap_or_else(|| f.host.clone());
-                            let port = f.port;
+                            let target_host = decision_sniff_host
+                                .take()
+                                .unwrap_or_else(|| f.target.host.to_string());
+                            let port = f.target.port;
                             let Some(connect_res) = close
                                 .run_until_cancelled(timeout(Duration::from_secs(15), n.connect(f)))
                                 .await

@@ -129,11 +129,13 @@ impl Outbound {
     }
 
     async fn targets(&self, open: &Open, flow: &Flow) -> Result<Vec<Target>> {
-        let ips = if self.config.dns.is_empty() || flow.host.parse::<IpAddr>().is_ok() {
+        let ips = if self.config.dns.is_empty() || flow.target.host.ip().is_some() {
             resolve_outside(flow, self.resolver.as_deref()).await?
         } else {
             let ipv6 = self.config.addresses.iter().any(IpAddr::is_ipv6);
-            self.names.lookup(&flow.host, &open.dns, ipv6).await?
+            self.names
+                .lookup(&flow.target.host.text(), &open.dns, ipv6)
+                .await?
         };
         targets(&self.config, ips, flow)
     }
@@ -153,10 +155,12 @@ pub(crate) async fn resolve_outside(
     flow: &Flow,
     resolver: Option<&HostResolver>,
 ) -> Result<Vec<IpAddr>> {
-    if let Ok(ip) = flow.host.parse() {
+    if let Some(ip) = flow.target.host.ip() {
         return Ok(vec![ip]);
     }
-    let addresses = calibox_transport::net::resolve_host(&flow.host, flow.port, resolver).await?;
+    let addresses =
+        calibox_transport::net::resolve_host(&flow.target.host.text(), flow.target.port, resolver)
+            .await?;
     Ok(addresses.iter().map(SocketAddr::ip).collect())
 }
 
@@ -169,13 +173,13 @@ pub(crate) fn targets(
     let targets: Vec<_> = ips
         .into_iter()
         .map(|ip| ip.to_canonical())
-        .filter_map(|ip| Some((config.source(ip)?, SocketAddr::new(ip, flow.port))))
+        .filter_map(|ip| Some((config.source(ip)?, SocketAddr::new(ip, flow.target.port))))
         .take(MAX_TARGETS)
         .collect();
     ensure!(
         !targets.is_empty(),
         "addresses has no address of the family of {}",
-        flow.host
+        flow.target.host
     );
     Ok(targets)
 }

@@ -14,7 +14,7 @@ use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use bytes::{Buf, Bytes};
 use calibox_hy2::{Inbound, Outbound, Proxy, serve};
-use calibox_transport::{Flow, Handler, Stream};
+use calibox_transport::{Flow, Handler, Origin, Stream};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::{
@@ -37,13 +37,13 @@ struct Target(Arc<Seen>);
 impl Handler for Target {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
         ensure!(
-            flow.user == Some(0) && flow.port == 443,
+            flow.origin.client.user == Some(0) && flow.target.port == 443,
             "blocked by test handler"
         );
         self.0.connects.fetch_add(1, Ordering::SeqCst);
         let (client, server) = tokio::io::duplex(4096);
         let seen = self.0.clone();
-        let flood = flow.host == "flood.invalid";
+        let flood = flow.target.host == "flood.invalid";
         tokio::spawn(async move {
             let (mut read, mut write) = tokio::io::split(server);
             if flood {
@@ -156,14 +156,10 @@ fn merge(config: &mut Value, extra: Value) {
 }
 
 fn flow(host: &str) -> Flow {
-    Flow {
-        user: None,
-        inbound: "client".into(),
-        source: SocketAddr::from(([192, 0, 2, 42], 5555)),
-        host: host.into(),
-        port: 443,
-        ingress: Default::default(),
-    }
+    Flow::new(
+        calibox_transport::Target::new(host, 443),
+        Origin::new("client", SocketAddr::from(([192, 0, 2, 42], 5555))),
+    )
 }
 
 async fn echo(outbound: &Outbound, payload: &[u8]) -> Result<()> {
@@ -271,7 +267,7 @@ async fn zero_rtt_accepted_carries_request_and_payload_in_first_flight() -> Resu
     assert_eq!(seen.received.load(Ordering::SeqCst), 5 + 13 + 200_000);
     // An unreachable target only shows once the response is read.
     let mut refused = flow("echo.invalid");
-    refused.port = 80;
+    refused.target.port = 80;
     assert!(outbound.connect(refused).await.is_err());
     Ok(())
 }
@@ -1048,7 +1044,8 @@ async fn udp_fullcone_shares_endpoint_and_preserves_third_party_reply_peer() -> 
             anyhow::bail!("tcp unused")
         }
         async fn associate(&self, flow: Flow) -> Result<Option<Association>> {
-            let target: SocketAddr = format!("{}:{}", flow.host, flow.port).parse()?;
+            let target: SocketAddr =
+                format!("{}:{}", flow.target.host, flow.target.port).parse()?;
             let (tx, rx) = mpsc::channel(16);
             self.shared.peers.lock().unwrap().insert(target, tx);
             Ok(Some(Box::new(FullconeAssoc {
@@ -1118,14 +1115,10 @@ async fn udp_fullcone_shares_endpoint_and_preserves_third_party_reply_peer() -> 
 
     let outbound = Outbound::new(fixture.proxy(json!({}))?)?;
     let mut assoc = outbound
-        .associate(Flow {
-            user: None,
-            inbound: "client".into(),
-            source: SocketAddr::from(([192, 0, 2, 42], 5555)),
-            host: addr_a.ip().to_string(),
-            port: addr_a.port(),
-            ingress: Default::default(),
-        })
+        .associate(Flow::new(
+            calibox_transport::Target::new(addr_a.ip().to_string(), addr_a.port()),
+            Origin::new("client", SocketAddr::from(([192, 0, 2, 42], 5555))),
+        ))
         .await?
         .context("missing UDP association")?;
 
@@ -1152,13 +1145,11 @@ async fn udp_fullcone_shares_endpoint_and_preserves_third_party_reply_peer() -> 
     assert_eq!(assoc.reply_peer(), Some(addr_c));
 
     // A second target of the same local endpoint keeps the server-side mapping.
-    let local = |source: u16, target: SocketAddr| Flow {
-        user: None,
-        inbound: "client".into(),
-        source: SocketAddr::from(([192, 0, 2, 42], source)),
-        host: target.ip().to_string(),
-        port: target.port(),
-        ingress: Default::default(),
+    let local = |source: u16, target: SocketAddr| {
+        Flow::new(
+            calibox_transport::Target::new(target.ip().to_string(), target.port()),
+            Origin::new("client", SocketAddr::from(([192, 0, 2, 42], source))),
+        )
     };
     let mut second = outbound
         .associate(local(5555, addr_c))
@@ -1514,14 +1505,10 @@ async fn selects_certificate_by_sni_exact_wildcard_and_default() -> Result<()> {
         Arc::new(Target(seen)),
     ));
 
-    let flow = Flow {
-        user: None,
-        inbound: "client".into(),
-        source: SocketAddr::from(([192, 0, 2, 10], 40000)),
-        host: "echo.invalid".into(),
-        port: 443,
-        ingress: Default::default(),
-    };
+    let flow = Flow::new(
+        calibox_transport::Target::new("echo.invalid", 443),
+        Origin::new("client", SocketAddr::from(([192, 0, 2, 10], 40000))),
+    );
     let dial = |extra: Value| {
         let flow = flow.clone();
         async move {

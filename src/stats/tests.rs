@@ -1,6 +1,7 @@
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use super::wrappers::direct_tcp;
 use super::*;
+use calibox_transport::{Origin, Target};
 use std::{pin::Pin, task::Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 
@@ -17,14 +18,10 @@ fn decision(name: &str) -> Decision {
     }
 }
 fn flow() -> Flow {
-    Flow {
-        user: None,
-        inbound: "local".into(),
-        host: "echo.test".into(),
-        source: "127.0.0.1:2345".parse().unwrap(),
-        port: 443,
-        ingress: Default::default(),
-    }
+    Flow::new(
+        Target::new("echo.test", 443),
+        Origin::new("local", "127.0.0.1:2345".parse().unwrap()),
+    )
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -125,8 +122,8 @@ async fn partial_writes_failed_writes_and_closed_totals() {
 fn detailed_stats_aggregates_apps_domains_and_resets_closed() {
     let stats = Arc::new(Stats::default());
     let mut f1 = flow();
-    f1.inbound = "tun".into();
-    f1.host = "198.18.0.5".into();
+    f1.origin.client.inbound = "tun".into();
+    f1.target.host = "198.18.0.5".into();
     let d1 = Decision {
         chains: vec!["hk-01".into(), "Proxy".into()],
         rule: None,
@@ -154,8 +151,8 @@ fn detailed_stats_aggregates_apps_domains_and_resets_closed() {
     drop(m1);
 
     let mut f2 = flow();
-    f2.inbound = "mixed".into();
-    f2.host = "example.org".into();
+    f2.origin.client.inbound = "mixed".into();
+    f2.target.host = "example.org".into();
     let d2 = Decision {
         chains: vec!["DIRECT".into()],
         rule: None,
@@ -515,7 +512,7 @@ async fn custom_stats_tuning_overrides_batch_thresholds_and_bucket_cap() {
     // Verify custom max_buckets == 2 keeps echo.test + a.test and collapses b/c/d into "(other)".
     for host in ["a.test", "b.test", "c.test", "d.test"] {
         let mut f = flow();
-        f.host = host.into();
+        f.target.host = host.into();
         let m = stats.open(f, decision("edge"), "tcp");
         m.upload(10);
         drop(m);

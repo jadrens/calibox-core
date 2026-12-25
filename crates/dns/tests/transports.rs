@@ -142,8 +142,8 @@ impl Handler for Outbound {
         self.targets
             .lock()
             .unwrap()
-            .push(format!("tcp {}", flow.host));
-        let stream = tokio::net::TcpStream::connect(("127.0.0.1", flow.port)).await?;
+            .push(format!("tcp {}", flow.target.host));
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", flow.target.port)).await?;
         Ok(Box::new(stream))
     }
 
@@ -154,9 +154,9 @@ impl Handler for Outbound {
         self.targets
             .lock()
             .unwrap()
-            .push(format!("udp {}", flow.host));
+            .push(format!("udp {}", flow.target.host));
         let socket = UdpSocket::bind("127.0.0.1:0").await?;
-        socket.connect(("127.0.0.1", flow.port)).await?;
+        socket.connect(("127.0.0.1", flow.target.port)).await?;
         Ok(Some(Box::new(calibox_transport::udp::Connected(socket))))
     }
 }

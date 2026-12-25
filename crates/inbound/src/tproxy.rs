@@ -80,7 +80,7 @@ pub fn prepare_with_interface(
 mod linux {
     use super::Config;
     use anyhow::{Context, Result};
-    use calibox_transport::{Flow, Handler, Ingress, Tagged};
+    use calibox_transport::{Flow, Handler, Ingress, Origin, Tagged, Target};
     use socket2::{Domain, Protocol, Socket, Type};
     use std::{
         collections::HashMap,
@@ -370,14 +370,10 @@ mod linux {
             debug!(%source, %target, "rejecting TPROXY TCP self-loop");
             return Ok(());
         }
-        let flow = Flow {
-            user: None,
-            inbound: inbound.to_string(),
-            source,
-            host: target.ip().to_string(),
-            port: target.port(),
-            ingress: Default::default(),
-        };
+        let flow = Flow::new(
+            Target::new(target.ip().to_string(), target.port()),
+            Origin::new(inbound.to_string(), source),
+        );
         handler
             .relay_tcp(stream, flow, calibox_transport::TcpReply::default())
             .await
@@ -479,14 +475,7 @@ mod linux {
                         debug!(%source, %target, "dropping TPROXY UDP self-loop");
                         continue;
                     }
-                    let flow = Flow {
-                        user: None,
-                        inbound: inbound.to_string(),
-                        source,
-                        host: target.ip().to_string(),
-                        port: target.port(),
-                        ingress,
-                    };
+                    let flow = Flow::new(Target::new(target.ip().to_string(), target.port()), Origin { ingress: ingress, ..Origin::new(inbound.to_string(), source) });
                     sessions.send(Endpoints { source, target }, &handler, flow, buf[..n].to_vec());
                 }
             }

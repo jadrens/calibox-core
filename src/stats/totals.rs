@@ -95,7 +95,7 @@ impl Totals {
             }
             Self::record_bucket(
                 &mut self.inbounds,
-                c.flow.inbound.as_str(),
+                c.flow.origin.client.inbound.as_str(),
                 None,
                 upload,
                 download,
@@ -117,12 +117,13 @@ impl Totals {
             );
             drop(chains);
 
+            let host = c.flow.target.host.text();
             let raw_domain = c
                 .route
                 .sniff_host
                 .as_deref()
                 .filter(|s| !s.is_empty())
-                .or_else(|| (!c.flow.host.is_empty()).then_some(c.flow.host.as_str()))
+                .or_else(|| (!host.is_empty()).then_some(&*host))
                 .unwrap_or("unknown");
             let domain_lower = raw_domain.trim().trim_end_matches('.').to_ascii_lowercase();
             let domain_key = if domain_lower.is_empty() {

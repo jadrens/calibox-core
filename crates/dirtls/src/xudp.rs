@@ -6,7 +6,7 @@ use super::{
 };
 use anyhow::{Context, Result, ensure};
 use calibox_transport::{
-    CancellationToken, Flow,
+    CancellationToken, Client, Flow,
     udp::{Association, Datagram, same_reply_family},
 };
 use hmac::{Hmac, Mac};
@@ -42,18 +42,11 @@ pub(crate) enum XudpReuseMode {
     MultiSession,
 }
 
-#[derive(Clone, Hash, Eq, PartialEq)]
-struct Key {
-    inbound: String,
-    user: Option<usize>,
-    source: SocketAddr,
-}
-
 pub(super) struct Pool {
     secret: [u8; 32],
     mode: XudpReuseMode,
     max_sessions: usize,
-    tunnels: Mutex<HashMap<Key, Weak<Tunnel>>>,
+    tunnels: Mutex<HashMap<Client, Weak<Tunnel>>>,
     multi: Mutex<Vec<Weak<MultiTunnel>>>,
     active_globals: Mutex<HashSet<[u8; 8]>>,
 }
@@ -78,10 +71,10 @@ impl Pool {
 
     fn global_id(&self, flow: &Flow) -> [u8; 8] {
         let mut hash = Hmac::<Sha256>::new_from_slice(&self.secret).expect("HMAC key");
-        hash.update(&flow.user.unwrap_or(usize::MAX).to_be_bytes());
-        hash.update(flow.source.to_string().as_bytes());
+        hash.update(&flow.origin.client.user.unwrap_or(usize::MAX).to_be_bytes());
+        hash.update(flow.origin.client.source.to_string().as_bytes());
         hash.update(&[0]);
-        hash.update(flow.inbound.as_bytes());
+        hash.update(flow.origin.client.inbound.as_bytes());
         let mut global = [0; 8];
         global.copy_from_slice(&hash.finalize().into_bytes()[..8]);
         global
@@ -130,11 +123,7 @@ impl Pool {
     }
 
     fn tunnel(self: &Arc<Self>, flow: &Flow) -> (Arc<Tunnel>, [u8; 8]) {
-        let key = Key {
-            inbound: flow.inbound.clone(),
-            user: flow.user,
-            source: flow.source,
-        };
+        let key = flow.origin.client.clone();
         let global = self.global_id(flow);
         let mut tunnels = self.tunnels.lock().unwrap();
         let entry = tunnels.entry(key.clone()).or_default();
@@ -159,12 +148,8 @@ impl Pool {
         node: &Outbound,
         flow: Flow,
     ) -> Result<Association> {
-        let target = vless::address(&flow)?;
-        let peer = flow
-            .host
-            .parse()
-            .ok()
-            .map(|ip| SocketAddr::new(ip, flow.port));
+        let target = vless::address(&flow.target)?;
+        let peer = flow.target.addr();
         let (reply, rx) = mpsc::channel(32);
 
         // IP targets and the first active domain target share the per-source tunnel
@@ -195,7 +180,7 @@ impl Pool {
                 }
             } else if let Entry::Vacant(slot) = peers_ref.queues.entry(None) {
                 slot.insert(reply);
-                peers_ref.domain_port = flow.port;
+                peers_ref.domain_port = flow.target.port;
                 drop(peers);
                 break (shared, Some(id));
             } else {
@@ -204,7 +189,7 @@ impl Pool {
                 {
                     let mut peers = private.peers.lock().unwrap();
                     peers.queues.insert(None, reply);
-                    peers.domain_port = flow.port;
+                    peers.domain_port = flow.target.port;
                 }
                 break (private, None);
             }
@@ -221,14 +206,15 @@ impl Pool {
         let tunnel = &session.tunnel;
         let cancel = tunnel.cancel.clone();
 
-        let mut rec = FlowRecorder::new_udp(&flow.host, flow.port);
+        let mut rec = FlowRecorder::new_udp(&flow.target.host.text(), flow.target.port);
         let init = tunnel
             .tx
             .get_or_try_init(|| async {
                 let transport = open_xudp(node).await?;
                 let (tx, rx) = mpsc::channel(64);
                 let peers = tunnel.peers.clone();
-                let mut pump_rec = FlowRecorder::new_udp(&flow.host, flow.port);
+                let mut pump_rec =
+                    FlowRecorder::new_udp(&flow.target.host.text(), flow.target.port);
                 pump_rec.event("xudp_pump_start", || "source".into());
                 tokio::spawn(async move {
                     if let Err(err) = pump(transport, global, rx, &peers, cancel).await {
@@ -295,12 +281,8 @@ impl Pool {
     }
 
     async fn associate_multi(self: &Arc<Self>, node: &Outbound, flow: Flow) -> Result<Association> {
-        let target = vless::address(&flow)?;
-        let peer = flow
-            .host
-            .parse()
-            .ok()
-            .map(|ip| SocketAddr::new(ip, flow.port));
+        let target = vless::address(&flow.target)?;
+        let peer = flow.target.addr();
         let (reply, rx) = mpsc::channel(32);
         let (tunnel, sid) = self.alloc_multi_slot(reply);
         // Dropping the session on cancellation or failure frees the slot and GlobalID.
@@ -404,7 +386,7 @@ struct Tunnel {
     peers: Peers,
     cancel: CancellationToken,
     closed: AtomicBool,
-    owner: Option<(Weak<Pool>, Key)>,
+    owner: Option<(Weak<Pool>, Client)>,
 }
 
 impl Tunnel {
@@ -688,6 +670,7 @@ mod tests {
     use super::*;
     use crate::config::{sample_with_xudp, sample_with_xudp_encryption};
     use calibox_transport::{Handler, Stream};
+    use calibox_transport::{Origin, Target};
     use std::{
         sync::atomic::{AtomicUsize, Ordering},
         time::Duration,
@@ -780,34 +763,23 @@ mod tests {
     #[test]
     fn tunnel_and_global_id_follow_the_authenticated_source() {
         let pool = Arc::new(Pool::default());
-        let mut flow = Flow {
-            inbound: "app".into(),
-            user: Some(0),
-            source: "127.0.0.1:31000".parse().unwrap(),
-            host: "192.0.2.1".into(),
-            port: 443,
-            ingress: Default::default(),
-        };
+        let mut flow = Flow::new(
+            Target::new("192.0.2.1", 443),
+            Origin::new("app", "127.0.0.1:31000".parse().unwrap()).user(0),
+        );
         let (first, id) = pool.tunnel(&flow);
-        flow.host = "192.0.2.2".into();
-        flow.port = 53;
+        flow.target.host = "192.0.2.2".into();
+        flow.target.port = 53;
         let (second, same_id) = pool.tunnel(&flow);
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(same_id, id);
-        for other in [
-            Flow {
-                user: Some(1),
-                ..flow.clone()
-            },
-            Flow {
-                inbound: "lan".into(),
-                ..flow.clone()
-            },
-            Flow {
-                source: "127.0.0.1:31001".parse().unwrap(),
-                ..flow.clone()
-            },
+        for change in [
+            |client: &mut Client| client.user = Some(1),
+            |client: &mut Client| client.inbound = "lan".into(),
+            |client: &mut Client| client.source.set_port(31001),
         ] {
+            let mut other = flow.clone();
+            change(&mut other.origin.client);
             let (separate, other_id) = pool.tunnel(&other);
             assert!(!Arc::ptr_eq(&first, &separate));
             assert_ne!(other_id, id);
@@ -863,14 +835,10 @@ mod tests {
     #[test]
     fn multi_session_claim_global_deduplicates_active_source_ids() {
         let pool = Pool::new(XudpReuseMode::MultiSession, 4);
-        let flow = Flow {
-            inbound: "tun".into(),
-            user: Some(0),
-            source: "10.0.0.2:40000".parse().unwrap(),
-            host: "a.example".into(),
-            port: 443,
-            ingress: Default::default(),
-        };
+        let flow = Flow::new(
+            Target::new("a.example", 443),
+            Origin::new("tun", "10.0.0.2:40000".parse().unwrap()).user(0),
+        );
         let first = pool.claim_global(&flow);
         assert!(first.is_some());
         // Second concurrent session from same source must not reuse the active GlobalID
@@ -919,13 +887,12 @@ mod tests {
         async fn associate(&self, flow: Flow) -> Result<Option<Association>> {
             let (tx, rx) = mpsc::channel(64);
             let peer = flow
-                .host
-                .parse()
-                .map(|ip| SocketAddr::new(ip, flow.port))
-                .unwrap_or_else(|_| SocketAddr::from(([198, 51, 100, 1], flow.port)));
+                .target
+                .addr()
+                .unwrap_or_else(|| SocketAddr::from(([198, 51, 100, 1], flow.target.port)));
             Ok(Some(Box::new(TaggedUdp {
                 copies: self.copies,
-                tag: format!("{}:{}", flow.host, flow.port),
+                tag: flow.target.to_string(),
                 peer,
                 rx,
                 tx,
@@ -1037,14 +1004,10 @@ mod tests {
 
         let src: SocketAddr = "10.0.0.10:50001".parse().unwrap();
         let mut ip_assoc = outbound
-            .associate(Flow {
-                inbound: "tun".into(),
-                user: Some(0),
-                source: src,
-                host: "192.0.2.10".into(),
-                port: 53,
-                ingress: Default::default(),
-            })
+            .associate(Flow::new(
+                Target::new("192.0.2.10", 53),
+                Origin::new("tun", src).user(0),
+            ))
             .await
             .unwrap()
             .unwrap();
@@ -1058,14 +1021,10 @@ mod tests {
 
         // First active domain from the same source shares the tunnel.
         let mut dom1 = outbound
-            .associate(Flow {
-                inbound: "tun".into(),
-                user: Some(0),
-                source: src,
-                host: "alpha.example".into(),
-                port: 443,
-                ingress: Default::default(),
-            })
+            .associate(Flow::new(
+                Target::new("alpha.example", 443),
+                Origin::new("tun", src).user(0),
+            ))
             .await
             .unwrap()
             .unwrap();
@@ -1080,14 +1039,10 @@ mod tests {
 
         // Second concurrent domain from the same source opens a private tunnel (no GlobalID).
         let mut dom2 = outbound
-            .associate(Flow {
-                inbound: "tun".into(),
-                user: Some(0),
-                source: src,
-                host: "beta.example".into(),
-                port: 443,
-                ingress: Default::default(),
-            })
+            .associate(Flow::new(
+                Target::new("beta.example", 443),
+                Origin::new("tun", src).user(0),
+            ))
             .await
             .unwrap()
             .unwrap();
@@ -1104,14 +1059,10 @@ mod tests {
         // Dropping dom1 frees the shared domain slot for a subsequent domain.
         drop(dom1);
         let mut dom3 = outbound
-            .associate(Flow {
-                inbound: "tun".into(),
-                user: Some(0),
-                source: src,
-                host: "gamma.example".into(),
-                port: 443,
-                ingress: Default::default(),
-            })
+            .associate(Flow::new(
+                Target::new("gamma.example", 443),
+                Origin::new("tun", src).user(0),
+            ))
             .await
             .unwrap()
             .unwrap();
@@ -1136,26 +1087,18 @@ mod tests {
 
         // Session 1 & Session 2 (different domains & different sources) share Tunnel 1.
         let mut s1 = outbound
-            .associate(Flow {
-                inbound: "tun".into(),
-                user: Some(0),
-                source: "10.0.0.1:41001".parse().unwrap(),
-                host: "one.example".into(),
-                port: 443,
-                ingress: Default::default(),
-            })
+            .associate(Flow::new(
+                Target::new("one.example", 443),
+                Origin::new("tun", "10.0.0.1:41001".parse().unwrap()).user(0),
+            ))
             .await
             .unwrap()
             .unwrap();
         let mut s2 = outbound
-            .associate(Flow {
-                inbound: "tun".into(),
-                user: Some(0),
-                source: "10.0.0.2:41002".parse().unwrap(),
-                host: "two.example".into(),
-                port: 443,
-                ingress: Default::default(),
-            })
+            .associate(Flow::new(
+                Target::new("two.example", 443),
+                Origin::new("tun", "10.0.0.2:41002".parse().unwrap()).user(0),
+            ))
             .await
             .unwrap()
             .unwrap();
@@ -1180,14 +1123,10 @@ mod tests {
 
         // Session 3 exceeds xudp-max-sessions=2 -> opens Tunnel 2.
         let mut s3 = outbound
-            .associate(Flow {
-                inbound: "tun".into(),
-                user: Some(0),
-                source: "10.0.0.3:41003".parse().unwrap(),
-                host: "three.example".into(),
-                port: 443,
-                ingress: Default::default(),
-            })
+            .associate(Flow::new(
+                Target::new("three.example", 443),
+                Origin::new("tun", "10.0.0.3:41003".parse().unwrap()).user(0),
+            ))
             .await
             .unwrap()
             .unwrap();
@@ -1204,14 +1143,10 @@ mod tests {
         // Drop Session 1 -> sends End frame and frees a slot on Tunnel 1.
         drop(s1);
         let mut s4 = outbound
-            .associate(Flow {
-                inbound: "tun".into(),
-                user: Some(0),
-                source: "10.0.0.4:41004".parse().unwrap(),
-                host: "four.example".into(),
-                port: 443,
-                ingress: Default::default(),
-            })
+            .associate(Flow::new(
+                Target::new("four.example", 443),
+                Origin::new("tun", "10.0.0.4:41004".parse().unwrap()).user(0),
+            ))
             .await
             .unwrap()
             .unwrap();
@@ -1241,14 +1176,10 @@ mod tests {
     }
 
     fn flow(source: &str, host: &str, port: u16) -> Flow {
-        Flow {
-            inbound: "tun".into(),
-            user: Some(0),
-            source: source.parse().unwrap(),
-            host: host.into(),
-            port,
-            ingress: Default::default(),
-        }
+        Flow::new(
+            Target::new(host, port),
+            Origin::new("tun", source.parse().unwrap()).user(0),
+        )
     }
 
     /// A node whose server accepts TCP and never answers the handshake.

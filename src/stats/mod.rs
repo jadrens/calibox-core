@@ -171,25 +171,26 @@ impl Connection {
         let chains = self.chains.read().clone();
         let destination_ip = self
             .flow
+            .target
             .host
-            .parse::<std::net::IpAddr>()
-            .map_or_else(|_| String::new(), |ip| ip.to_string());
+            .ip()
+            .map_or_else(String::new, |ip| ip.to_string());
         json!({
             "id": id.to_string(),
             "start": self.start,
             "metadata": {
                 "network": self.network,
-                "type": self.flow.inbound,
+                "type": self.flow.origin.client.inbound,
                 "process": self.route.process.as_deref().unwrap_or_default(),
                 "processPath": self.route.path.as_ref().and_then(|p| p.to_str()).unwrap_or_default(),
                 "uid": self.route.uid,
-                "inboundName": self.flow.inbound,
-                "host": self.flow.host,
+                "inboundName": self.flow.origin.client.inbound,
+                "host": self.flow.target.host.text(),
                 "destinationIP": destination_ip,
                 "sniffHost": self.route.sniff_host.as_deref().unwrap_or_default(),
-                "sourceIP": self.flow.source.ip(),
-                "sourcePort": self.flow.source.port().to_string(),
-                "destinationPort": self.flow.port.to_string()
+                "sourceIP": self.flow.origin.client.source.ip(),
+                "sourcePort": self.flow.origin.client.source.port().to_string(),
+                "destinationPort": self.flow.target.port.to_string()
             },
             "chains": chains,
             "rule": self.route.rule.as_ref().map_or("", |rule| rule.kind.as_str()),
@@ -774,7 +775,7 @@ impl Meter {
                 let c = &s.connection;
                 let chains = c.chains.read();
                 let mut obj = serde_json::Map::with_capacity(8);
-                obj.insert("inbound".into(), json!(c.flow.inbound));
+                obj.insert("inbound".into(), json!(c.flow.origin.client.inbound));
                 if let Some(leaf) = chains.first() {
                     obj.insert("outbound".into(), json!(leaf));
                 }
@@ -798,7 +799,10 @@ impl Meter {
                         );
                     }
                 }
-                obj.insert("source".into(), json!(c.flow.source.to_string()));
+                obj.insert(
+                    "source".into(),
+                    json!(c.flow.origin.client.source.to_string()),
+                );
                 Value::Object(obj)
             }
             MeterInner::UserOnly(s) => json!({

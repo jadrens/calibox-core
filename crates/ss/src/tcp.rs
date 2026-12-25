@@ -30,7 +30,7 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-use crate::{Endpoint, SETUP_TIMEOUT, inbound_flow, plugin::ServerPlugin, uot};
+use crate::{Endpoint, SETUP_TIMEOUT, from_address, inbound_flow, plugin::ServerPlugin, uot};
 
 const MAX_CONNECTIONS: usize = 1024;
 const IDLE: Duration = Duration::from_secs(600);
@@ -189,11 +189,12 @@ async fn handle_server_stream(
             ),
         )
         .await??;
+        let target = from_address(&target);
         if let Some(uot_version) = uot::magic_version(&target) {
             ensure!(udp_enabled, "Shadowsocks UDP disabled");
             return uot::serve_stream(client, uot_version, &name, source, handler).await;
         }
-        let flow = inbound_flow(&name, source, &target)?;
+        let flow = inbound_flow(&name, source, target)?;
         let (upstream, close) = timeout_at(deadline, handler.open_tcp(flow)).await??;
         let max_chunk = client.max_chunk();
         return close
@@ -209,12 +210,12 @@ async fn handle_server_stream(
         method,
         endpoint.config.key(),
     );
-    let target = timeout_at(deadline, client.handshake()).await??;
+    let target = from_address(&timeout_at(deadline, client.handshake()).await??);
     if let Some(uot_version) = uot::magic_version(&target) {
         ensure!(udp_enabled, "Shadowsocks UDP disabled");
         return uot::serve_stream(client, uot_version, &name, source, handler).await;
     }
-    let flow = inbound_flow(&name, source, &target)?;
+    let flow = inbound_flow(&name, source, target)?;
     let (upstream, close) = timeout_at(deadline, handler.open_tcp(flow)).await??;
     let server_stream = ServerStream::new(client, method);
     let max_chunk = server_stream.max_chunk;

@@ -14,11 +14,12 @@ use calibox_config::{Config, FindMode, LogLevel, Mode};
 use calibox_dns::Resolver;
 use calibox_group::Groups;
 use calibox_route::Router;
-use calibox_transport::{Flow, Handler};
+use calibox_transport::{Flow, Handler, Host};
 use calibox_webapi::ControlError;
 pub(crate) use dispatch::{Answer, Detection, remote_detection};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     sync::{
         Arc,
@@ -121,14 +122,16 @@ impl PreSniff {
     }
 
     /// What the sniffer matches `force-domain` and `skip-domain` against.
-    pub(crate) fn known_host(&self) -> &str {
-        self.mapped_domain.as_deref().unwrap_or(&self.restored_host)
+    pub(crate) fn known_host(&self) -> Cow<'_, str> {
+        self.mapped_domain
+            .as_deref()
+            .map_or_else(|| self.restored_host.text(), Cow::Borrowed)
     }
 }
 
 pub(crate) struct PreSniff {
     pub(crate) original: Option<std::net::SocketAddr>,
-    pub(crate) restored_host: String,
+    pub(crate) restored_host: Host,
     pub(crate) is_fake_ip: bool,
     pub(crate) unmapped_fake_ip: bool,
     /// The domain the client got this real address for. Only rules use it; the
@@ -889,13 +892,14 @@ impl Engine {
         Ok(())
     }
     fn intercepts_dns(&self, flow: &Flow) -> bool {
-        self.dns.intercepts(flow.port)
+        self.dns.intercepts(flow.target.port)
             || (self.dns_enabled
-                && flow.port == 53
+                && flow.target.port == 53
                 && flow
+                    .target
                     .host
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| self.tun_dns_ips.contains(&ip.to_canonical())))
+                    .ip()
+                    .is_some_and(|ip| self.tun_dns_ips.contains(&ip.to_canonical())))
     }
     pub(crate) fn reload_router(&self) -> Result<()> {
         let dynamic = match &self.route_store {
@@ -969,7 +973,10 @@ impl Engine {
     }
     fn account(&self, flow: &Flow) -> Result<Option<&Arc<Account>>> {
         ensure!(!self.stats.retired.is_cancelled(), "retired generation");
-        let (Some(index), Some(list)) = (flow.user, self.bindings.get(&flow.inbound)) else {
+        let (Some(index), Some(list)) = (
+            flow.origin.client.user,
+            self.bindings.get(&flow.origin.client.inbound),
+        ) else {
             return Ok(None);
         };
         let account = list

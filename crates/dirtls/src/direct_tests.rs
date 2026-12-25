@@ -404,24 +404,20 @@ async fn writer_emits_direct_only_on_a_record_boundary() -> Result<()> {
 /// XUDP framing as written by Xray's xudp.PacketWriter and mux server.
 #[tokio::test]
 async fn xudp_matches_xray_frames() -> Result<()> {
-    use calibox_transport::Flow;
+    use calibox_transport::{Flow, Origin, Target};
     let (client, mut server, _, _) = tunnel().await?;
     let id: Id = rand::random();
-    let flow = Flow {
-        user: None,
-        inbound: String::new(),
-        source: "127.0.0.1:1".parse()?,
-        host: "dns.example".into(),
-        port: 53,
-        ingress: Default::default(),
-    };
+    let flow = Flow::new(
+        Target::new("dns.example", 53),
+        Origin::new(String::new(), "127.0.0.1:1".parse()?),
+    );
     let mut xudp = vless::Xudp::new(
         vless::VlessStream::plain(client),
         id,
         Seed::standard(),
         true,
     );
-    let target = vless::address(&flow)?;
+    let target = vless::address(&flow.target)?;
     xudp.send_to(&target, b"one".to_vec(), Some([5; 8])).await?;
     xudp.send_to(&target, b"two".to_vec(), Some([5; 8])).await?;
     let mut peer = Reader::new(&mut server, id, false);

@@ -15,7 +15,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use calibox_reality::{RealityServerConfig, RealityServerConnection, in_place::InPlace};
-use calibox_transport::{Flow, Handler, Stream};
+use calibox_transport::{Flow, Handler, Origin, Stream, Target};
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -742,14 +742,10 @@ impl Server {
                 && Self::remember(r, opened.ephemeral).is_ok()
             {
                 let deadline = tokio::time::Instant::now() + SPLICE_ANSWER;
-                let mut open = handler.open_tcp(Flow {
-                    user: Some(opened.user),
-                    source,
-                    inbound,
-                    host: opened.host,
-                    port: opened.port,
-                    ingress: Default::default(),
-                });
+                let mut open = handler.open_tcp(Flow::new(
+                    Target::new(opened.host, opened.port),
+                    Origin::new(inbound, source).user(opened.user),
+                ));
                 let session = tokio::select! {
                     session = timeout_at(deadline, &mut open) => session,
                     () = client_left(&client) => {

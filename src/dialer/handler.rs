@@ -61,9 +61,12 @@ impl DirectDialer {
 #[async_trait::async_trait]
 impl Handler for DirectDialer {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
-        let addresses =
-            calibox_transport::net::resolve_host(&flow.host, flow.port, self.resolver.as_deref())
-                .await?;
+        let addresses = calibox_transport::net::resolve_host(
+            &flow.target.host.text(),
+            flow.target.port,
+            self.resolver.as_deref(),
+        )
+        .await?;
         let socket = calibox_transport::net::connect_addresses_with_bind(
             addresses.as_slice(),
             self.options.tfo,
@@ -78,9 +81,12 @@ impl Handler for DirectDialer {
     }
 
     async fn associate(&self, flow: Flow) -> Result<Option<Association>> {
-        let addresses =
-            calibox_transport::net::resolve_host(&flow.host, flow.port, self.resolver.as_deref())
-                .await?;
+        let addresses = calibox_transport::net::resolve_host(
+            &flow.target.host.text(),
+            flow.target.port,
+            self.resolver.as_deref(),
+        )
+        .await?;
         let addresses = self.bind.filter_addresses(&addresses)?;
         let ordered = if let Some(he) = &self.happy_eyeballs {
             calibox_transport::net::interleave_addresses(

@@ -1,12 +1,12 @@
 use anyhow::{Result, bail, ensure};
-use calibox_transport::Flow;
+use calibox_transport::{AddressFormat, Flow, Host, Target};
 use std::net::{IpAddr, SocketAddr};
 use tokio::{
     io::AsyncReadExt,
     net::{TcpStream, UdpSocket},
 };
 
-use super::{UDP_ASSOCIATE, address, command, put_address, reply};
+use super::{UDP_ASSOCIATE, command, read_target, reply};
 use crate::{Outbound, Session};
 
 const MAX_DATAGRAM: usize = 65535;
@@ -45,15 +45,15 @@ fn is_transient_udp_error(error: &std::io::Error) -> bool {
     false
 }
 
-async fn unpack(mut packet: &[u8]) -> Result<(String, u16, &[u8])> {
+async fn unpack(mut packet: &[u8]) -> Result<(Target, &[u8])> {
     ensure!(
         packet.starts_with(&[0, 0, 0]),
         "invalid or fragmented SOCKS5 UDP datagram"
     );
     packet = &packet[3..];
-    let (host, port) = address(&mut packet).await?;
-    ensure!(port != 0, "invalid SOCKS5 UDP port");
-    Ok((host, port, packet))
+    let target = read_target(&mut packet).await?;
+    ensure!(target.port != 0, "invalid SOCKS5 UDP port");
+    Ok((target, packet))
 }
 
 fn source_allowed(source: SocketAddr, client_ip: IpAddr, expected_port: u16) -> bool {
@@ -79,7 +79,9 @@ pub(super) async fn serve(mut control: TcpStream, session: Session, mut port: u1
     let mut sessions = calibox_transport::udp::Sessions::<(SocketAddr, Vec<u8>)>::new(MAX_PENDING);
     sessions.set_reply_peer(|(_, header), peer| {
         header.truncate(3);
-        put_address(header, &peer.ip().to_canonical().to_string(), peer.port())
+        let peer = Target::new(peer.ip().to_canonical(), peer.port());
+        AddressFormat::SOCKS
+            .put(header, &peer)
             .expect("valid UDP peer");
     });
     loop {
@@ -105,16 +107,14 @@ pub(super) async fn serve(mut control: TcpStream, session: Session, mut port: u1
         if !source_allowed(source, client_ip, port) {
             continue;
         }
-        let Ok((host, target_port, data)) = unpack(&buffer[..len]).await else {
+        let Ok((target, data)) = unpack(&buffer[..len]).await else {
             continue;
         };
         if port == 0 {
             port = source.port();
         }
-        let flow = Flow {
-            source,
-            ..session.flow(host, target_port)
-        };
+        let mut flow = session.flow(target);
+        flow.origin.client.source = source;
         let header = buffer[..len - data.len()].to_vec();
         sessions.send((source, header), &session.handler, flow, data.to_vec());
     }
@@ -152,17 +152,17 @@ pub async fn associate(
     } else {
         "0.0.0.0"
     };
-    let (relay, port) = command(
+    let relay = command(
         &mut control,
         config.auth.as_ref(),
         UDP_ASSOCIATE,
-        unspecified,
-        0,
+        &Target::new(unspecified, 0),
     )
     .await?;
+    let port = relay.port;
     ensure!(port != 0, "invalid SOCKS5 relay port");
-    let host = match relay.parse::<IpAddr>() {
-        Ok(ip) => {
+    let host = match relay.host {
+        Host::Ip(ip) => {
             let ip = ip.to_canonical();
             if ip.is_unspecified() {
                 peer
@@ -170,7 +170,7 @@ pub async fn associate(
                 ip.to_string()
             }
         }
-        Err(_) => relay,
+        Host::Domain(name) => name,
     };
     let socket: calibox_transport::udp::Association = if let Some(dialer) = &outbound.dialer {
         dialer.udp(&host, port).await?
@@ -214,7 +214,7 @@ pub async fn associate(
         Box::new(calibox_transport::udp::Connected(socket))
     };
     let mut header = vec![0, 0, 0];
-    put_address(&mut header, &flow.host, flow.port)?;
+    AddressFormat::SOCKS.put(&mut header, &flow.target)?;
     Ok(Box::new(Associate {
         control,
         socket,
@@ -236,7 +236,7 @@ impl calibox_transport::udp::Datagram for Associate {
                 _ = self.control.read_u8() => bail!("SOCKS5 UDP association closed"),
                 result = self.socket.recv() => result?,
             };
-            if let Ok((_, _, data)) = unpack(&packet).await {
+            if let Ok((_, data)) = unpack(&packet).await {
                 let header_len = packet.len() - data.len();
                 packet.drain(..header_len);
                 return Ok(packet);

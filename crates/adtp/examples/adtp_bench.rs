@@ -23,7 +23,7 @@ use calibox_ss::{
     Inbound as SsInbound, Proxy as SsProxy, outbound_with_perf as ss_outbound_with_perf,
     prepare_with_perf as ss_prepare_with_perf,
 };
-use calibox_transport::{Flow, Handler, Stream};
+use calibox_transport::{Flow, Handler, Origin, Stream, Target};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Notify, mpsc};
@@ -651,7 +651,7 @@ struct DirectLoopback;
 #[async_trait]
 impl Handler for DirectLoopback {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
-        let addr: SocketAddr = format!("{}:{}", flow.host, flow.port).parse()?;
+        let addr: SocketAddr = format!("{}:{}", flow.target.host, flow.target.port).parse()?;
         let sock = TcpStream::connect(addr).await?;
         let _ = sock.set_nodelay(true);
         Ok(Box::new(sock))
@@ -727,14 +727,10 @@ async fn bench_vless_over_adtp(
     let outbound = VlessOutbound::new_with_perf(proxy, Some(AdtpPerf::default()))?;
 
     let mut stream = outbound
-        .connect(Flow {
-            user: Some(0),
-            inbound: "bench".into(),
-            host: sink_addr.ip().to_string(),
-            port: sink_addr.port(),
-            source: "127.0.0.1:30000".parse()?,
-            ingress: Default::default(),
-        })
+        .connect(Flow::new(
+            Target::new(sink_addr.ip().to_string(), sink_addr.port()),
+            Origin::new("bench", "127.0.0.1:30000".parse()?).user(0),
+        ))
         .await?;
 
     let chunk = vec![0x5Au8; 64 * 1024];
@@ -807,14 +803,10 @@ async fn bench_ss2022_over_adtp(
     let outbound = ss_outbound_with_perf("ss2022", proxy, None, None, Some(AdtpPerf::default()))?;
 
     let mut stream = outbound
-        .connect(Flow {
-            user: Some(0),
-            inbound: "bench".into(),
-            host: sink_addr.ip().to_string(),
-            port: sink_addr.port(),
-            source: "127.0.0.1:30001".parse()?,
-            ingress: Default::default(),
-        })
+        .connect(Flow::new(
+            Target::new(sink_addr.ip().to_string(), sink_addr.port()),
+            Origin::new("bench", "127.0.0.1:30001".parse()?).user(0),
+        ))
         .await?;
 
     let chunk = vec![0x3Cu8; 64 * 1024];

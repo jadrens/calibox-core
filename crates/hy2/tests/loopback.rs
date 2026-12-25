@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use calibox_hy2::{Inbound, Outbound, Proxy, serve};
-use calibox_transport::{Flow, Handler, Stream};
+use calibox_transport::{Flow, Handler, Origin, Stream, Target};
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::{
@@ -32,13 +32,13 @@ fn public_api() {
 struct Echo;
 
 fn check_flow(flow: &Flow) -> Result<()> {
-    ensure!(flow.inbound == "test-in");
-    ensure!(flow.source.ip().is_loopback() && flow.source.port() != 0);
+    ensure!(flow.origin.client.inbound == "test-in");
+    ensure!(flow.origin.client.source.ip().is_loopback() && flow.origin.client.source.port() != 0);
     ensure!(matches!(
-        flow.host.as_str(),
+        &*flow.target.host.text(),
         "target.invalid" | "2001:db8::1" | "192.0.2.1"
     ));
-    ensure!(flow.port == 443, "blocked by test handler");
+    ensure!(flow.target.port == 443, "blocked by test handler");
     Ok(())
 }
 
@@ -108,14 +108,10 @@ fn start(inbound: Inbound, port: u16) {
 }
 
 fn flow(host: &str) -> Flow {
-    Flow {
-        user: None,
-        inbound: "client".into(),
-        source: SocketAddr::from(([192, 0, 2, 42], 5555)),
-        host: host.into(),
-        port: 443,
-        ingress: Default::default(),
-    }
+    Flow::new(
+        Target::new(host, 443),
+        Origin::new("client", SocketAddr::from(([192, 0, 2, 42], 5555))),
+    )
 }
 
 #[tokio::test]
@@ -133,7 +129,7 @@ async fn multiplexed_loopback() -> Result<()> {
     assert_eq!(udp, vec![9]);
     assert_eq!(fragmented, payload);
     let mut rejected = flow("target.invalid");
-    rejected.port = 80;
+    rejected.target.port = 80;
     assert!(outbound.connect(rejected).await.is_err());
     drop(outbound);
     let mut tcp = tcp;

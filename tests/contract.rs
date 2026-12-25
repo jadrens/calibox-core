@@ -293,14 +293,10 @@ route:
         let proxy = calibox_outbound::build(&serde_json::from_value(serde_json::json!({
             "name":"test", "type":"socks5", "server":"127.0.0.1", "port":listener.port()
         }))?)?;
-        let flow = calibox_transport::Flow {
-            user: None,
-            inbound: "test".into(),
-            source: listener,
-            host: destination.to_string(),
-            port: 53,
-            ingress: Default::default(),
-        };
+        let flow = calibox_transport::Flow::new(
+            calibox_transport::Target::new(destination.to_string(), 53),
+            calibox_transport::Origin::new("test", listener),
+        );
         for id in [7, 8] {
             let mut request = Message::new();
             request

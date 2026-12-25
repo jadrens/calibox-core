@@ -3,8 +3,8 @@ mod udp;
 
 use crate::{Auth, HANDSHAKE, Session};
 use anyhow::{Result, bail, ensure};
-use calibox_transport::{Flow, Stream};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use calibox_transport::{AddressFormat, Flow, Stream, Target};
+use std::net::SocketAddr;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -24,37 +24,10 @@ async fn field(input: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-async fn address(input: &mut (impl AsyncRead + Unpin)) -> Result<(String, u16)> {
-    let host = match input.read_u8().await? {
-        1 => Ipv4Addr::from(input.read_u32().await?).to_string(),
-        3 => String::from_utf8(field(input).await?)?,
-        4 => Ipv6Addr::from(input.read_u128().await?).to_string(),
-        _ => bail!("invalid SOCKS5 address type"),
-    };
-    Ok((host, input.read_u16().await?))
-}
-
-fn put_address(buf: &mut Vec<u8>, host: &str, port: u16) -> Result<()> {
-    match host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(ip)) => {
-            buf.push(1);
-            buf.extend(ip.octets());
-        }
-        Ok(IpAddr::V6(ip)) => {
-            buf.push(4);
-            buf.extend(ip.octets());
-        }
-        Err(_) => {
-            ensure!(
-                (1..=255).contains(&host.len()),
-                "invalid SOCKS5 hostname length"
-            );
-            buf.extend([3, host.len() as u8]);
-            buf.extend(host.as_bytes());
-        }
-    }
-    buf.extend(port.to_be_bytes());
-    Ok(())
+async fn read_target(input: &mut (impl AsyncRead + Unpin)) -> Result<Target> {
+    let target = AddressFormat::SOCKS.read(input).await?;
+    ensure!(!target.host.is_empty(), "empty SOCKS5 host name");
+    Ok(target)
 }
 
 async fn authenticate(socket: &mut TcpStream, session: &mut Session) -> Result<()> {
@@ -83,7 +56,7 @@ async fn authenticate(socket: &mut TcpStream, session: &mut Session) -> Result<(
 async fn reply(socket: &mut TcpStream, code: u8, bound: Option<SocketAddr>) -> Result<()> {
     let mut bytes = vec![5, code, 0];
     if let Some(addr) = bound {
-        put_address(&mut bytes, &addr.ip().to_string(), addr.port())?;
+        AddressFormat::SOCKS.put(&mut bytes, &addr.into())?;
     } else {
         bytes.extend([1, 0, 0, 0, 0, 0, 0]);
     }
@@ -91,13 +64,13 @@ async fn reply(socket: &mut TcpStream, code: u8, bound: Option<SocketAddr>) -> R
     Ok(())
 }
 
-async fn request(socket: &mut TcpStream, session: &mut Session) -> Result<(u8, String, u16)> {
+async fn request(socket: &mut TcpStream, session: &mut Session) -> Result<(u8, Target)> {
     authenticate(socket, session).await?;
     let mut header = [0; 3];
     socket.read_exact(&mut header).await?;
     ensure!(header[0] == 5 && header[2] == 0, "invalid SOCKS5 request");
-    match address(socket).await {
-        Ok((host, port)) => Ok((header[1], host, port)),
+    match read_target(socket).await {
+        Ok(target) => Ok((header[1], target)),
         Err(error) => {
             reply(socket, 8, None).await?;
             Err(error)
@@ -106,21 +79,20 @@ async fn request(socket: &mut TcpStream, session: &mut Session) -> Result<(u8, S
 }
 
 pub async fn serve(mut socket: TcpStream, mut session: Session) -> Result<()> {
-    let (command, host, port) = timeout(HANDSHAKE, request(&mut socket, &mut session)).await??;
+    let (command, target) = timeout(HANDSHAKE, request(&mut socket, &mut session)).await??;
     match command {
-        CONNECT if port != 0 => {
+        CONNECT if target.port != 0 => {
             const OK: [u8; 10] = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
             const ERR: [u8; 10] = [5, 1, 0, 1, 0, 0, 0, 0, 0, 0];
             session
                 .relay_tcp(
                     socket,
-                    host,
-                    port,
+                    target,
                     calibox_transport::TcpReply { ok: &OK, err: &ERR },
                 )
                 .await
         }
-        UDP_ASSOCIATE => udp::serve(socket, session, port).await,
+        UDP_ASSOCIATE => udp::serve(socket, session, target.port).await,
         CONNECT => reply(&mut socket, 1, None).await,
         _ => reply(&mut socket, 7, None).await,
     }
@@ -130,9 +102,8 @@ async fn command(
     socket: &mut Stream,
     auth: Option<&Auth>,
     cmd: u8,
-    host: &str,
-    port: u16,
-) -> Result<(String, u16)> {
+    target: &Target,
+) -> Result<Target> {
     let method = if auth.is_some() { 2 } else { 0 };
     socket.write_all(&[5, 1, method]).await?;
     let mut response = [0; 2];
@@ -148,16 +119,16 @@ async fn command(
         ensure!(response == [1, 0], "SOCKS5 authentication rejected");
     }
     let mut bytes = vec![5, cmd, 0];
-    put_address(&mut bytes, host, port)?;
+    AddressFormat::SOCKS.put(&mut bytes, target)?;
     socket.write_all(&bytes).await?;
     let mut header = [0; 3];
     socket.read_exact(&mut header).await?;
     ensure!(header[0] == 5 && header[2] == 0, "invalid SOCKS5 reply");
     ensure!(header[1] == 0, "SOCKS5 command failed (REP={})", header[1]);
-    address(socket).await
+    read_target(socket).await
 }
 
 pub async fn connect(mut socket: Stream, auth: Option<&Auth>, flow: Flow) -> Result<Stream> {
-    command(&mut socket, auth, CONNECT, &flow.host, flow.port).await?;
+    command(&mut socket, auth, CONNECT, &flow.target).await?;
     Ok(socket)
 }

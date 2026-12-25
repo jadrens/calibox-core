@@ -189,9 +189,9 @@ async fn linux_tun_mtu_1420_strict_route_exclusions_and_auto_redirect() -> Resul
     {
         let flows = redirect_handler.flows.lock().unwrap();
         assert_eq!(flows.len(), 1);
-        assert_eq!(flows[0].inbound, "redir-in");
-        assert_eq!(flows[0].host, "198.51.100.88");
-        assert_eq!(flows[0].port, 443);
+        assert_eq!(flows[0].origin.client.inbound, "redir-in");
+        assert_eq!(flows[0].target.host, "198.51.100.88");
+        assert_eq!(flows[0].target.port, 443);
     }
 
     task2.abort();
@@ -348,27 +348,27 @@ async fn inherited_fd_mixed_and_system_stacks_work_without_bind_device() -> Resu
         {
             let flows = handler.flows.lock().unwrap();
             assert!(
-                flows
-                    .iter()
-                    .any(|f| f.inbound == "vpn-in" && f.host == "198.51.100.7" && f.port == 443),
+                flows.iter().any(|f| f.origin.client.inbound == "vpn-in"
+                    && f.target.host == "198.51.100.7"
+                    && f.target.port == 443),
                 "missing IPv4 TCP flow for {stack:?}: {flows:?}"
             );
             assert!(
-                flows
-                    .iter()
-                    .any(|f| f.inbound == "vpn-in" && f.host == "2001:db8::7" && f.port == 443),
+                flows.iter().any(|f| f.origin.client.inbound == "vpn-in"
+                    && f.target.host == "2001:db8::7"
+                    && f.target.port == 443),
                 "missing IPv6 TCP flow for {stack:?}: {flows:?}"
             );
             assert!(
-                flows
-                    .iter()
-                    .any(|f| f.inbound == "vpn-in" && f.host == "198.51.100.7" && f.port == 53),
+                flows.iter().any(|f| f.origin.client.inbound == "vpn-in"
+                    && f.target.host == "198.51.100.7"
+                    && f.target.port == 53),
                 "missing IPv4 UDP flow for {stack:?}: {flows:?}"
             );
             assert!(
-                flows
-                    .iter()
-                    .any(|f| f.inbound == "vpn-in" && f.host == "2001:db8::7" && f.port == 53),
+                flows.iter().any(|f| f.origin.client.inbound == "vpn-in"
+                    && f.target.host == "2001:db8::7"
+                    && f.target.port == 53),
                 "missing IPv6 UDP flow for {stack:?}: {flows:?}"
             );
         }

@@ -537,6 +537,7 @@ mod tests {
     use super::*;
     use crate::{Config, Engine, platform::Native};
     use calibox_transport::Handler;
+    use calibox_transport::{Origin, Target};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -557,14 +558,10 @@ route:
         );
         let cfg = Config::parse("test.yaml".as_ref(), &yaml)?;
         let engine = Engine::build(&cfg, Arc::new(Native), true, None)?;
-        let flow = Flow {
-            inbound: "local".into(),
-            user: None,
-            source: "127.0.0.1:12345".parse()?,
-            host: target.ip().to_string(),
-            port: target.port(),
-            ingress: Default::default(),
-        };
+        let flow = Flow::new(
+            Target::new(target.ip().to_string(), target.port()),
+            Origin::new("local", "127.0.0.1:12345".parse()?),
+        );
         let mut stream = engine.connect(flow).await?;
         let request = b"GET / HTTP/1.1\r\nHost: late.test\r\n\r\n";
         stream.write_all(&request[..3]).await?;
@@ -630,19 +627,15 @@ route:
         );
         let cfg = Config::parse("test.yaml".as_ref(), &yaml)?;
         let engine = Engine::build(&cfg, Arc::new(Native), true, None)?;
-        let flow = Flow {
-            inbound: "local".into(),
-            user: None,
-            source: "127.0.0.1:12345".parse()?,
-            host: "slow.test".into(),
-            port,
-            ingress: Default::default(),
-        };
+        let flow = Flow::new(
+            Target::new("slow.test", port),
+            Origin::new("local", "127.0.0.1:12345".parse()?),
+        );
         let dispatcher = engine.dispatcher();
         let pre = dispatcher.prepare(&flow).await?;
         let plan = dispatcher
             .sniffer
-            .udp_plan(flow.source, None, "slow.test", port, false)
+            .udp_plan(flow.origin.client.source, None, "slow.test", port, false)
             .expect("QUIC sniffing applies to this flow");
         let mut udp = SniffingUdp::new(dispatcher, flow, pre, None, None, plan);
         // One packet is buffered and sniffing still wants more when the timeout fires.
@@ -715,14 +708,10 @@ route:
         );
         let cfg = Config::parse("test.yaml".as_ref(), &yaml)?;
         let engine = Arc::new(Engine::build(&cfg, Arc::new(Native), true, None)?);
-        let flow = Flow {
-            inbound: "local".into(),
-            user: None,
-            source: "127.0.0.1:12345".parse()?,
-            host: "192.0.2.1".into(),
-            port,
-            ingress: Default::default(),
-        };
+        let flow = Flow::new(
+            Target::new("192.0.2.1", port),
+            Origin::new("local", "127.0.0.1:12345".parse()?),
+        );
         let target = tokio::spawn(greeting_proxy(proxy));
         let start = std::time::Instant::now();
         let client: Stream = if spliced {

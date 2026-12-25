@@ -2,7 +2,7 @@ use crate::{Outbound, Server, encryption_tests::gen_mlkem_pair};
 use anyhow::{Result, anyhow};
 use base64::Engine as _;
 use calibox_transport::{
-    Flow, Handler, Stream,
+    Flow, Handler, Origin, Stream, Target,
     udp::{Association, Datagram},
 };
 use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, KeyUsagePurpose};
@@ -119,14 +119,10 @@ fn build_ech_config_list(kem_id: u16, kdf_id: u16, aead_id: u16) -> Vec<u8> {
 }
 
 fn test_flow(host: &str, port: u16) -> Flow {
-    Flow {
-        user: None,
-        inbound: "test-in".into(),
-        source: "127.0.0.1:40000".parse().unwrap(),
-        host: host.into(),
-        port,
-        ingress: Default::default(),
-    }
+    Flow::new(
+        Target::new(host, port),
+        Origin::new("test-in", "127.0.0.1:40000".parse().unwrap()),
+    )
 }
 
 async fn roundtrip_tcp(outbound: &Outbound, msg: &[u8]) -> Result<()> {
