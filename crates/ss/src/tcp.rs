@@ -537,6 +537,7 @@ async fn relay<C: AsyncRead + AsyncWrite + Unpin>(
 pub(super) async fn connect(endpoint: &Endpoint, target: Address) -> Result<Stream> {
     let config = &endpoint.config;
     let addr = config.addr();
+    let mut early = None;
     let socket: Stream = if endpoint.adtp.is_some() {
         ensure!(
             endpoint.dialer.is_none(),
@@ -546,6 +547,7 @@ pub(super) async fn connect(endpoint: &Endpoint, target: Address) -> Result<Stre
             .open_adtp_stream()
             .await?
             .ok_or_else(|| anyhow::anyhow!("missing ADTP outbound pool"))?;
+        early = Some(stream.early_gate());
         Box::new(stream)
     } else {
         endpoint
@@ -569,7 +571,7 @@ pub(super) async fn connect(endpoint: &Endpoint, target: Address) -> Result<Stre
             target,
         )
         .await?;
-        return Ok(Box::new(client));
+        return Ok(watch_early(client, early));
     }
     let socket = wrap_header_buffer(socket, config.method(), StreamType::Client);
     let stream = CryptoStream::from_stream_with_identity(
@@ -603,7 +605,17 @@ pub(super) async fn connect(endpoint: &Endpoint, target: Address) -> Result<Stre
     }
     client.write_all(&header).await?;
     client.flush().await?;
-    Ok(Box::new(client))
+    Ok(watch_early(client, early))
+}
+
+fn watch_early<S>(stream: S, gate: Option<calibox_adtp::EarlyGate>) -> Stream
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    match gate {
+        Some(gate) => Box::new(gate.watch(stream)),
+        None => Box::new(stream),
+    }
 }
 
 struct ClientStream {

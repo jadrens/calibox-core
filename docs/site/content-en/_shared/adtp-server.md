@@ -4,7 +4,7 @@ The 32-byte pre-shared keys, written as 64 hex characters or Base64. At least on
 
 **`allow-zero-rtt`**: `boolean`
 
-Whether to accept 0-RTT first packets from clients. Default value is `true`.
+Whether to accept data that clients send before the handshake is complete. If not, they send it again afterwards, which takes one more RTT. Default value is `true`.
 
 **`replay-window-ms` / `replay-cache-capacity`**: `integer`
 

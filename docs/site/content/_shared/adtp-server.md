@@ -4,7 +4,7 @@
 
 **`allow-zero-rtt`**: `boolean`
 
-是否允许客户端发送 0-RTT 首包．默认为 `true`．
+是否接受客户端在握手完成前发送的数据．关闭后客户端在握手后重发，多用一个 RTT．默认为 `true`．
 
 **`replay-window-ms` / `replay-cache-capacity`**: `integer`
 

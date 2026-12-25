@@ -14,6 +14,7 @@ mod driver;
 mod handshake;
 mod listener;
 mod liveness;
+mod opening;
 mod pool;
 mod types;
 

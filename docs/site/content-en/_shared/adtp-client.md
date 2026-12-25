@@ -16,7 +16,7 @@ The local address and source port to bind to. Optional.
 
 **`enable-zero-rtt`**: `boolean`
 
-Whether to send data in 0-RTT first packets. Default value is `true`.
+Whether to send data before the handshake is complete, which saves a new connection one RTT. This only applies to streams that start with a TLS `ClientHello` and to UDP datagrams, see [Data in the First Flight](/docs/protocols/adtp/#data-in-the-first-flight-0-rtt). Default value is `true`.
 
 **`max-pool-connections`**: `integer`
 

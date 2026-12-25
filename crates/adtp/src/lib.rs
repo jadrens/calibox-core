@@ -20,6 +20,7 @@ pub mod clock;
 pub mod config;
 pub mod crypto;
 pub mod dgram_mux;
+pub mod early;
 pub mod engine;
 pub mod error;
 pub mod fec;
@@ -38,6 +39,7 @@ pub use config::{
     PerfProfile, ServerConfig, SimdMode, Startup, StartupOverrides, TunIpCidr,
 };
 pub use crypto::{ADTP_SHORT_VER, ADTP_VERSION, ADTP_VERSION_NEGOTIATION, BASE_HDR_LEN};
+pub use early::EarlyGate;
 pub use engine::{
     AdtpClientPool, AdtpClientPool as ClientPool, AdtpConnection, AdtpListener,
     AdtpListener as Listener, CarrierFactory, ConnectionStats,

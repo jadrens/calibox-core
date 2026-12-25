@@ -644,3 +644,105 @@ async fn ss2022_over_adtp_resolves_hostname_server() -> Result<()> {
     echo_task.abort();
     Ok(())
 }
+
+/// A path that loses everything the server sends.
+async fn spawn_one_way(server: SocketAddr) -> Result<SocketAddr> {
+    let front = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let back = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let addr = front.local_addr()?;
+    tokio::spawn(async move {
+        let mut buf = [0u8; 65_535];
+        while let Ok((n, _)) = front.recv_from(&mut buf).await {
+            let _ = back.send_to(&buf[..n], server).await;
+        }
+    });
+    Ok(addr)
+}
+
+/// What reaches the target although the client never hears from the server.
+async fn assert_early_data(make: impl Fn() -> Result<Arc<dyn Handler>>) -> Result<()> {
+    let flow = |target: SocketAddr| Flow {
+        user: Some(0),
+        inbound: "test".into(),
+        host: target.ip().to_string(),
+        port: target.port(),
+        source: "127.0.0.1:12345".parse().unwrap(),
+        ingress: Default::default(),
+    };
+    let mut hello = vec![22, 3, 1, 6, 251, 1, 0, 6, 247, 3, 3];
+    hello.resize(1792, 0x5a);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    for (data, early) in [(hello, true), (b"GET / HTTP/1.1\r\n\r\n".to_vec(), false)] {
+        let outbound = make()?;
+        let mut stream = outbound.connect(flow(listener.local_addr()?)).await?;
+        stream.write_all(&data).await?;
+        stream.flush().await?;
+        let arrives = async {
+            let mut got = vec![0; data.len()];
+            listener.accept().await?.0.read_exact(&mut got).await?;
+            anyhow::Ok(got)
+        };
+        if early {
+            assert_eq!(timeout(Duration::from_secs(10), arrives).await??, data);
+        } else {
+            assert!(timeout(Duration::from_secs(1), arrives).await.is_err());
+        }
+    }
+    let target = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let outbound = make()?;
+    let mut udp = outbound
+        .associate(flow(target.local_addr()?))
+        .await?
+        .unwrap();
+    udp.send(b"question".to_vec()).await?;
+    let mut buf = [0; 64];
+    let n = timeout(Duration::from_secs(10), target.recv(&mut buf)).await??;
+    assert_eq!(&buf[..n], b"question");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ss_first_flight_carries_a_client_hello_and_datagrams() -> Result<()> {
+    let key = base64::engine::general_purpose::STANDARD.encode([0x11u8; 16]);
+    for (kind, cipher, password) in [
+        ("ss2022", "2022-blake3-aes-128-gcm", key.as_str()),
+        ("ss", "aes-128-gcm", "a test password"),
+    ] {
+        let listen = pick_free_udp_addr().await?;
+        // The server only trusts first flights once it runs for longer than the replay window.
+        let inbound: Inbound = serde_json::from_value(serde_json::json!({
+            "cipher": cipher,
+            "password": password,
+            "enable-udp": true,
+            "transport": { "type": "adtp-udp", "config": { "replay-window-ms": 500 } }
+        }))?;
+        let serve = prepare_with_perf(
+            listen,
+            "ss-early-in".into(),
+            kind,
+            inbound,
+            Arc::new(DirectLoopback),
+            None,
+        )
+        .await?;
+        let serving = tokio::spawn(async move {
+            let _ = serve.await;
+        });
+        let path = spawn_one_way(listen).await?;
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert_early_data(|| {
+            let proxy: Proxy = serde_json::from_value(serde_json::json!({
+                "server": "127.0.0.1",
+                "port": path.port(),
+                "cipher": cipher,
+                "password": password,
+                "enable-udp": true,
+                "transport": { "type": "adtp-udp" }
+            }))?;
+            Ok(outbound_with_perf(kind, proxy, None, None, None)?)
+        })
+        .await?;
+        serving.abort();
+    }
+    Ok(())
+}

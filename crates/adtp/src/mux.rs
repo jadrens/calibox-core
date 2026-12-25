@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
@@ -16,6 +16,7 @@ use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, mpsc};
 
+use crate::early::EarlyGate;
 use crate::wire::Frame;
 
 /// `error_code` carried by the `STOP_SENDING` a dropped handle emits for an unfinished stream.
@@ -198,6 +199,8 @@ pub struct StreamState {
     pub send_fin_requested: bool,
     pub send_fin_sent: bool,
     pub flush_requested: bool,
+    /// May be sent before the handshake is complete, see `EarlyGate`.
+    pub early: bool,
     /// Peer sent `STOP_SENDING`: the send direction was aborted with this error code.
     pub send_stopped: Option<u64>,
     pub write_waker: Option<Waker>,
@@ -243,6 +246,7 @@ impl StreamState {
             send_fin_requested: false,
             send_fin_sent: false,
             flush_requested: false,
+            early: false,
             send_stopped: None,
             write_waker: None,
             reset_error: None,
@@ -537,7 +541,23 @@ pub struct AdtpStream {
     tx_notify: Arc<Notify>,
     conn_recv_consumed: Arc<AtomicU64>,
     conn_recv_update_threshold: Arc<AtomicU64>,
-    live_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    lease: Option<Lease>,
+}
+
+/// Counts a stream on its connection for as long as it is alive.
+pub(crate) struct Lease(Arc<AtomicUsize>);
+
+impl Lease {
+    pub(crate) fn new(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter.clone())
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl AdtpStream {
@@ -556,13 +576,17 @@ impl AdtpStream {
             tx_notify,
             conn_recv_consumed,
             conn_recv_update_threshold,
-            live_counter: None,
+            lease: None,
         }
     }
 
-    pub(crate) fn attach_live_counter(&mut self, counter: Arc<std::sync::atomic::AtomicUsize>) {
-        counter.fetch_add(1, Ordering::Relaxed);
-        self.live_counter = Some(counter);
+    pub(crate) fn hold(&mut self, lease: Lease) {
+        self.lease = Some(lease);
+    }
+
+    /// Decides later whether the first data can go out with the handshake of the connection.
+    pub fn early_gate(&self) -> EarlyGate {
+        EarlyGate::new(self.state.clone())
     }
 
     pub fn stream_id(&self) -> u64 {
@@ -572,9 +596,6 @@ impl AdtpStream {
 
 impl Drop for AdtpStream {
     fn drop(&mut self) {
-        if let Some(counter) = self.live_counter.take() {
-            counter.fetch_sub(1, Ordering::Relaxed);
-        }
         let mut should_notify = false;
         if let Ok(mut st) = self.state.lock() {
             st.handle_dropped = true;
@@ -1011,6 +1032,8 @@ impl StreamMuxer {
             let mut st = st_arc.lock().unwrap();
             if st.send_peer_max_offset < self.peer_stream_window {
                 st.send_peer_max_offset = self.peer_stream_window;
+                let limit = (stream_window as usize).clamp(32 * 1024, 32 * 1024 * 1024);
+                st.send_buf_limit = st.send_buf_limit.max(limit);
                 if let Some(w) = st.write_waker.take() {
                     w.wake();
                 }
@@ -1036,41 +1059,6 @@ impl StreamMuxer {
             self.conn_recv_consumed.clone(),
             self.conn_recv_update_threshold.clone(),
         )
-    }
-
-    /// Open a new locally initiated stream pre-populated with 0-RTT initial bytes,
-    /// returning `(AdtpStream, Frame::Stream)` to piggyback inside `CLIENT_HELLO`.
-    pub fn open_stream_with_early_data(
-        &mut self,
-        initial_data: Bytes,
-        fin: bool,
-    ) -> (AdtpStream, Frame) {
-        let id = self.next_local_stream_id;
-        self.next_local_stream_id += 2;
-        let mut st = StreamState::new(id, self.local_stream_window, self.peer_stream_window);
-        st.send_next_offset = initial_data.len() as u64;
-        if fin {
-            st.send_fin_requested = true;
-            st.send_fin_sent = true;
-        }
-        self.conn_send_offset += initial_data.len() as u64;
-        let state = Arc::new(Mutex::new(st));
-        self.insert_stream(id, state.clone());
-        let stream = AdtpStream::new(
-            id,
-            self.ready.clone(),
-            state,
-            self.tx_notify.clone(),
-            self.conn_recv_consumed.clone(),
-            self.conn_recv_update_threshold.clone(),
-        );
-        let frame = Frame::Stream {
-            stream_id: id,
-            offset: 0,
-            fin,
-            data: initial_data,
-        };
-        (stream, frame)
     }
 
     /// Handle an incoming `STREAM` frame, auto-creating peer-initiated streams.
@@ -1298,6 +1286,20 @@ impl StreamMuxer {
             }
         }
         None
+    }
+
+    /// Like [`Self::pop_next_stream_frame`], for streams that may send before the handshake.
+    pub(crate) fn pop_early_frame(&mut self, max_data_len: usize) -> Option<Frame> {
+        self.ready.drain_into(&mut self.drr_queue);
+        let next = self.drr_queue.iter().position(|id| {
+            self.streams.get(id).is_some_and(|s| {
+                let st = s.lock().unwrap();
+                st.early && (st.sendable_bytes() > 0 || st.has_pending_fin())
+            })
+        })?;
+        let id = self.drr_queue.remove(next)?;
+        self.drr_queue.push_front(id);
+        self.pop_next_stream_frame(max_data_len)
     }
 
     /// True if any active or staged stream has sendable bytes or a pending FIN.

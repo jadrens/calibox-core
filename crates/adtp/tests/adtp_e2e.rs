@@ -582,8 +582,18 @@ async fn e2e_antireplay_retry_cipher_none_and_aead() {
     let hdr1 = PacketHeader::decode(&rx_buf[..n1]).unwrap();
     assert!(hdr1.is_server_hello());
 
-    // Exact replay of same client_nonce -> Retry!
+    // The same packet again, as if the answer was lost -> the same answer
+    let first = rx_buf[..n1].to_vec();
     raw_sock.send_inner(srv_addr, &ch_pkt).await.unwrap();
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), raw_sock.recv_inner(&mut rx_buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rx_buf[..n], first);
+
+    // The same client_nonce for another connection -> Retry!
+    let again = seal_client_hello(0x2002, &ch, Some(&early_keys.c2s_early), None).unwrap();
+    raw_sock.send_inner(srv_addr, &again).await.unwrap();
     let (n2, _) = tokio::time::timeout(Duration::from_secs(2), raw_sock.recv_inner(&mut rx_buf))
         .await
         .unwrap()
@@ -630,7 +640,8 @@ async fn e2e_antireplay_retry_cipher_none_and_aead() {
             .is_server_hello()
     );
 
-    raw_sock.send_inner(none_addr, &ch2_pkt).await.unwrap();
+    let again = seal_client_hello(0x3002, &ch2, None, Some(&c2s_mac)).unwrap();
+    raw_sock.send_inner(none_addr, &again).await.unwrap();
     let (m2, _) = tokio::time::timeout(Duration::from_secs(2), raw_sock.recv_inner(&mut rx_buf))
         .await
         .unwrap()
@@ -1437,6 +1448,8 @@ async fn e2e_pool_does_not_serialize_callers_behind_a_failing_handshake() {
     let (client_carrier, _server_carrier, server_addr) = fault_pair(42031);
     let mut cfg = base_client_config(server_addr);
     cfg.handshake_timeout_ms = 1_000;
+    // Otherwise the first caller gets a stream at once.
+    cfg.enable_zero_rtt = false;
     let pool = Arc::new(AdtpClientPool::with_carrier(cfg, client_carrier).unwrap());
 
     let t0 = std::time::Instant::now();
