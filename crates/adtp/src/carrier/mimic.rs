@@ -37,10 +37,10 @@ use crate::error::{AdtpError, Result};
 
 #[cfg(target_os = "linux")]
 use super::ftcp::{
-    Stack, Tfo,
+    Stack,
+    envelope::{datagram, parse_datagram},
     flow::{Endpoint, Outgoing, Role, Segment},
-    parse_options,
-    segment::{Header, SYN, Tcp, handshake_options, next_frame},
+    segment::next_frame,
 };
 use super::{CarrierFuture, PacketCarrier};
 
@@ -327,7 +327,7 @@ impl MimicCarrier {
         {
             let _ = (bind_addr, is_server, peer_hint, opts);
             Err(AdtpError::Unsupported(
-                "ftcp-mode driver is only supported on Linux".into(),
+                "ftcp-mode driver is only supported on Linux and Windows".into(),
             ))
         }
     }
@@ -906,57 +906,6 @@ impl Default for Rx {
     }
 }
 
-/// Marks a datagram for the egress program, in the byte with the header length. Without it, two
-/// ends whose programs do nothing would understand each other, in plain sight as UDP.
-#[cfg(target_os = "linux")]
-const TO_CONVERT: u8 = 0x80;
-
-/// The datagram that the egress program turns into this segment. The payload of a SYN brings its
-/// own length prefixes.
-#[cfg(target_os = "linux")]
-fn datagram(h: &Header, inner: &[u8]) -> Vec<u8> {
-    let syn = h.flags & SYN != 0;
-    let (options, options_len) = if syn {
-        handshake_options(h)
-    } else {
-        ([0; 24], 0)
-    };
-    let mut out = Vec::with_capacity(12 + options_len + 2 + inner.len());
-    out.extend_from_slice(&[b'M', b'M', TO_CONVERT | (20 + options_len as u8), h.flags]);
-    out.extend_from_slice(&h.seq.to_be_bytes());
-    out.extend_from_slice(&h.ack.to_be_bytes());
-    out.extend_from_slice(&options[..options_len]);
-    if !inner.is_empty() && !syn {
-        out.extend_from_slice(&(inner.len() as u16).to_be_bytes());
-    }
-    out.extend_from_slice(inner);
-    out
-}
-
-/// The TCP header and the payload that the ingress program put into a datagram.
-#[cfg(target_os = "linux")]
-fn parse_datagram(data: &[u8], src_port: u16, dst_port: u16) -> Option<(Tcp, &[u8])> {
-    let h = data
-        .first_chunk::<12>()
-        .filter(|h| h.starts_with(b"MM") && h[2] & TO_CONVERT == 0)?;
-    let header_len = usize::from(h[2]).max(20);
-    let (mss, tfo) = match h[3] & SYN {
-        0 => (None, Tfo::None),
-        _ => parse_options(data.get(12..header_len - 8)?),
-    };
-    let tcp = Tcp {
-        src_port,
-        dst_port,
-        seq: u32::from_be_bytes([h[4], h[5], h[6], h[7]]),
-        ack: u32::from_be_bytes([h[8], h[9], h[10], h[11]]),
-        flags: h[3],
-        header_len,
-        mss,
-        tfo,
-    };
-    Some((tcp, data.get(header_len - 8..)?))
-}
-
 #[cfg(target_os = "linux")]
 fn single_frame(payload: &[u8]) -> Option<&[u8]> {
     let (prefix, inner) = payload.split_first_chunk::<2>()?;
@@ -1151,7 +1100,11 @@ impl PacketCarrier for MimicCarrier {
 mod tests {
     use std::time::Duration;
 
-    use super::super::ftcp::segment::{ACK, PSH};
+    use super::super::ftcp::{
+        Tfo,
+        envelope::TO_CONVERT,
+        segment::{ACK, Header, PSH, SYN},
+    };
     use super::*;
 
     /// Minimal 64-bit LE ELF: header, `.shstrtab` data, 8 bytes of "code", 3 section headers.

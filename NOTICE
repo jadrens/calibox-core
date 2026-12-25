@@ -23,3 +23,11 @@ combine calibox-core with crates/tsubasa, or a modified version of it, and conve
 work. The GNU General Public License still applies to all parts of that work other than
 crates/tsubasa, and the license of crates/tsubasa applies to that part. You may remove this
 permission from your copy.
+
+
+WinDivert in Windows packages
+
+Packages for Windows contain WinDivert.dll and WinDivert64.sys, unmodified, from
+https://github.com/basil00/WinDivert (version 2.2.2, where its source code is available as well).
+WinDivert is Copyright (C) basil and licensed under the GNU Lesser General Public License, version
+3, or the GNU General Public License, version 2. See WinDivert-LICENSE.txt in the package.

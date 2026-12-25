@@ -73,7 +73,7 @@ pub fn congestion_scope(kind: &str, name: &str) -> u64 {
     hasher.finish()
 }
 
-/// Apply `cc` to this TCP leg only and return the algorithm now in effect, or
+/// Apply `cc` to this TCP leg only, on Linux and Android, and return the algorithm now in effect, or
 /// `None` when every candidate failed and the system default remains.
 /// `scope` separates this node's path history from other nodes.
 pub fn apply_tcp_congestion(
@@ -88,7 +88,8 @@ pub fn apply_tcp_congestion(
         let _ = (socket, scope);
         (None, false)
     };
-    if should_warn_overrides_ignored(cc, active, overrides_applied) {
+    // On Windows all of it happened before the connection was made.
+    if cfg!(not(windows)) && should_warn_overrides_ignored(cc, active, overrides_applied) {
         static WARN: std::sync::Once = std::sync::Once::new();
         WARN.call_once(|| {
             tracing::warn!(
@@ -101,33 +102,28 @@ pub fn apply_tcp_congestion(
     active
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
-mod tcp_cc {
-    use super::{BbrOverrides, BbrProfile, CcImpl, TcpCongestion};
-    use crate::net::monitor::network_key;
-    use std::os::fd::AsRawFd;
-    use tokio::net::TcpStream;
+/// Options of `cb_bbr*` and `cb_brutal`, as in `tools/kernel/ebpf/tcp-cc/cbcc.h`.
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
+mod abi {
+    use super::BbrOverrides;
 
-    // ABI of tools/kernel/ebpf/tcp-cc/cbcc.h and tcp-brutal.
-    const CBCC_OPT: libc::c_int = 0x4342;
-    const TCP_BRUTAL_PARAMS: libc::c_int = 23301;
-    const CBCC_F_WARM: u32 = 1;
+    pub(super) const CBCC_F_WARM: u32 = 1;
 
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct CbccOpt {
-        scope: u64,
-        generation: u64,
-        brutal_rate: u64,
-        brutal_gain: u32,
-        flags: u32,
+    pub(super) struct CbccOpt {
+        pub(super) scope: u64,
+        pub(super) generation: u64,
+        pub(super) brutal_rate: u64,
+        pub(super) brutal_gain: u32,
+        pub(super) flags: u32,
     }
 
     #[repr(C)]
-    struct CbccExtended {
-        base: CbccOpt,
-        profile: u32,
-        overrides: BbrOverrides,
+    pub(super) struct CbccExtended {
+        pub(super) base: CbccOpt,
+        pub(super) profile: u32,
+        pub(super) overrides: BbrOverrides,
     }
 
     const _: () = {
@@ -135,6 +131,228 @@ mod tcp_cc {
         assert!(size_of::<CbccExtended>() == 136);
         assert!(std::mem::offset_of!(CbccExtended, overrides) == 36);
     };
+}
+
+/// On Windows, `tcp-cc-win.sys` takes over a connection when it sees its SYN, so it has to know
+/// about it before.
+#[cfg(windows)]
+pub(super) mod windows {
+    use std::io;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::os::windows::io::{AsRawHandle, OwnedHandle};
+    use std::sync::{Arc, Once, RwLock};
+
+    use tokio::net::TcpSocket;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    use super::abi::{CBCC_F_WARM, CbccExtended, CbccOpt};
+    use super::{BbrProfile, TcpCongestion};
+    use crate::net::monitor::network_key;
+
+    const ABI_VERSION: u32 = 1;
+    /// `IOCTL_CBCC_SET_SOCKET`
+    const SET_SOCKET: u32 = 0x0012_2000;
+    const BRUTAL: u32 = 4;
+    const HAS_OVERRIDES: u16 = 1;
+    const ONE_SHOT: u16 = 2;
+
+    static DRIVER: RwLock<Option<Arc<OwnedHandle>>> = RwLock::new(None);
+
+    /// `struct cbcc_win_socket_req` in `tools/kernel/windows/tcp-cc/include/cbcc_win_ioctl.h`.
+    #[repr(C)]
+    struct SocketRequest {
+        version: u32,
+        algorithm: u32,
+        family: u16,
+        local_port: u16,
+        remote_port: u16,
+        flags: u16,
+        local_addr: [u8; 16],
+        remote_addr: [u8; 16],
+        max_pacing_rate: u64,
+        options: CbccExtended,
+    }
+
+    const _: () = assert!(size_of::<SocketRequest>() == 192);
+
+    /// Uses this open `tcp-cc-win.sys` from now on. `None` closes it. Returns whether there was
+    /// one before.
+    pub fn set_congestion_driver(driver: Option<OwnedHandle>) -> bool {
+        let mut current = DRIVER.write().unwrap();
+        std::mem::replace(&mut *current, driver.map(Arc::new)).is_some()
+    }
+
+    fn request(
+        cc: &TcpCongestion,
+        scope: u64,
+        local_port: u16,
+        remote: SocketAddr,
+    ) -> SocketRequest {
+        let mut remote_addr = [0; 16];
+        let family = match remote.ip() {
+            IpAddr::V4(ip) => {
+                remote_addr[..4].copy_from_slice(&ip.octets());
+                2
+            }
+            IpAddr::V6(ip) => {
+                remote_addr = ip.octets();
+                23
+            }
+        };
+        let mut request = SocketRequest {
+            version: ABI_VERSION,
+            algorithm: BRUTAL,
+            family,
+            local_port,
+            remote_port: remote.port(),
+            flags: ONE_SHOT,
+            local_addr: [0; 16],
+            remote_addr,
+            max_pacing_rate: 0,
+            options: CbccExtended {
+                base: CbccOpt {
+                    scope,
+                    generation: network_key(),
+                    brutal_rate: 0,
+                    brutal_gain: 0,
+                    flags: 0,
+                },
+                profile: BbrProfile::Standard as u32,
+                overrides: Default::default(),
+            },
+        };
+        match cc {
+            TcpCongestion::Bbr {
+                profile,
+                overrides,
+                warm_start,
+                ..
+            } => {
+                // The algorithms have the numbers of their profiles.
+                request.algorithm = *profile as u32;
+                request.options.profile = *profile as u32;
+                request.options.overrides = *overrides;
+                request.options.base.flags = if *warm_start { CBCC_F_WARM } else { 0 };
+                if overrides.mask != 0 {
+                    request.flags |= HAS_OVERRIDES;
+                }
+            }
+            TcpCongestion::Brutal {
+                rate, cwnd_gain, ..
+            } => {
+                request.options.base.brutal_rate = *rate;
+                request.options.base.brutal_gain = *cwnd_gain;
+            }
+        }
+        request
+    }
+
+    /// Has the driver take over the connection that `socket` is about to open. Without the
+    /// driver, or if it refuses, the connection keeps the congestion control of Windows.
+    pub(crate) fn prepare(socket: &TcpSocket, remote: SocketAddr, cc: &TcpCongestion, scope: u64) {
+        let Some(driver) = DRIVER.read().unwrap().clone() else {
+            return;
+        };
+        if let Err(error) = register(&driver, socket, remote, cc, scope) {
+            static WARN: Once = Once::new();
+            WARN.call_once(|| {
+                tracing::warn!("tcp-cc-win.sys refused a connection, it uses the default: {error}")
+            });
+        }
+    }
+
+    fn register(
+        driver: &OwnedHandle,
+        socket: &TcpSocket,
+        remote: SocketAddr,
+        cc: &TcpCongestion,
+        scope: u64,
+    ) -> io::Result<()> {
+        // Only the port tells our connections to one server apart, so choose it now.
+        let local = match socket.local_addr() {
+            Ok(local) if local.port() != 0 => local,
+            _ => {
+                let any: IpAddr = match remote {
+                    SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+                    SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+                };
+                socket.bind(SocketAddr::new(any, 0))?;
+                socket.local_addr()?
+            }
+        };
+        let request = request(cc, scope, local.port(), remote);
+        let mut returned = 0;
+        // SAFETY: the driver is open and copies `request`, which it does not change.
+        let done = unsafe {
+            DeviceIoControl(
+                driver.as_raw_handle(),
+                SET_SOCKET,
+                (&raw const request).cast(),
+                size_of::<SocketRequest>() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if done == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::super::{BbrOverrides, CcImpl};
+        use super::*;
+
+        #[test]
+        fn requests_describe_the_connection_and_the_algorithm() {
+            let bbr = TcpCongestion::Bbr {
+                profile: BbrProfile::Aggressive,
+                overrides: BbrOverrides::default(),
+                warm_start: true,
+                prefer: CcImpl::Ebpf,
+            };
+            let got = request(&bbr, 7, 50_000, "192.0.2.1:443".parse().unwrap());
+            assert_eq!((got.algorithm, got.options.profile), (2, 2));
+            assert_eq!((got.family, got.flags), (2, ONE_SHOT));
+            assert_eq!((got.local_port, got.remote_port), (50_000, 443));
+            assert_eq!(got.remote_addr[..5], [192, 0, 2, 1, 0]);
+            assert_eq!((got.options.base.scope, got.options.base.flags), (7, 1));
+
+            let mut tuned = bbr;
+            if let TcpCongestion::Bbr { overrides, .. } = &mut tuned {
+                overrides.mask = 1 << 3;
+            }
+            let got = request(&tuned, 7, 1, "[2001:db8::1]:443".parse().unwrap());
+            assert_eq!((got.family, got.flags), (23, ONE_SHOT | HAS_OVERRIDES));
+            assert_eq!(got.remote_addr[..4], [0x20, 1, 0x0d, 0xb8]);
+
+            let brutal = TcpCongestion::Brutal {
+                rate: 5_000_000,
+                cwnd_gain: 20,
+                prefer: CcImpl::Kernel,
+            };
+            let got = request(&brutal, 7, 1, "192.0.2.1:443".parse().unwrap());
+            assert_eq!(got.algorithm, BRUTAL);
+            let base = got.options.base;
+            assert_eq!((base.brutal_rate, base.brutal_gain), (5_000_000, 20));
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod tcp_cc {
+    use super::abi::{CBCC_F_WARM, CbccExtended, CbccOpt};
+    use super::{BbrProfile, CcImpl, TcpCongestion};
+    use crate::net::monitor::network_key;
+    use std::os::fd::AsRawFd;
+    use tokio::net::TcpStream;
+
+    // ABI of tools/kernel/ebpf/tcp-cc/cbcc.h and tcp-brutal.
+    const CBCC_OPT: libc::c_int = 0x4342;
+    const TCP_BRUTAL_PARAMS: libc::c_int = 23301;
 
     const fn zero_cbcc_opt() -> CbccOpt {
         CbccOpt {
@@ -458,6 +676,7 @@ mod tcp_cc {
 
     #[test]
     fn sparse_options_retry_legacy_only_when_needed() {
+        use super::BbrOverrides;
         let base = CbccOpt {
             scope: 7,
             generation: 8,
@@ -503,6 +722,7 @@ mod tcp_cc {
 
     #[test]
     fn enoprotoopt_skips_legacy_retry_and_reports_error() {
+        use super::BbrOverrides;
         let base = CbccOpt {
             scope: 7,
             generation: 8,

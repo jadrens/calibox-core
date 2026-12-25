@@ -22,9 +22,9 @@ pub use bind::{
 };
 pub use io::{
     accept, bind_udp, bind_udp_with_interface, check_capacity, connect, connect_addresses,
-    connect_addresses_with_bind, connect_with_tfo, connect_with_tfo_and_bind,
-    listen_tcp_with_interface, listen_tfo, std_udp_listener_with_interface, tune_udp_socket,
-    udp_socket, udp_socket_with_bind,
+    connect_addresses_with_bind, connect_addresses_with_congestion, connect_with_tfo,
+    connect_with_tfo_and_bind, listen_tcp_with_interface, listen_tfo,
+    std_udp_listener_with_interface, tune_udp_socket, udp_socket, udp_socket_with_bind,
 };
 pub use monitor::{
     is_local_ip, network_generation, notify_network_changed, subscribe_network_changes,
@@ -37,6 +37,8 @@ pub use socket::{
     configure_socket_tuning, mark, mark_with_bind, routing_mark, set_outbound_interface,
     set_routing_mark, socket_tuning,
 };
+#[cfg(windows)]
+pub use tcp_cc::windows::set_congestion_driver;
 pub use tcp_cc::{
     BRUTAL_GAIN_RANGE, BRUTAL_RATE_RANGE, BbrOverrides, BbrProfile, CcImpl, TcpCongestion,
 };

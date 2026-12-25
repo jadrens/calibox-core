@@ -1,0 +1,331 @@
+//! WinDivert, a signed driver with which an administrator takes packets off the network and sends
+//! packets of any kind. `WinDivert.dll` loads the driver next to it by itself.
+//!
+//! <https://reqrypt.org/windivert-doc.html>
+
+use std::ffi::{CString, c_void};
+use std::io;
+use std::path::Path;
+use std::sync::{Arc, Mutex, Weak};
+
+use windows_sys::Win32::{
+    Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_DRIVER_BLOCKED, ERROR_DRIVER_FAILED_PRIOR_UNLOAD,
+        ERROR_FILE_NOT_FOUND, ERROR_INVALID_IMAGE_HASH, ERROR_NO_DATA, HANDLE,
+        INVALID_HANDLE_VALUE,
+    },
+    System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+};
+
+use crate::driver::{Known, Trusted, context, trusted};
+use crate::wide;
+
+/// Most packets that one call receives or sends.
+pub const MAX_BATCH: usize = 255;
+
+const LAYER_NETWORK: i32 = 0;
+const FLAG_RECV_ONLY: u64 = 0x4;
+const FLAG_SEND_ONLY: u64 = 0x8;
+const PARAM_QUEUE_LENGTH: i32 = 0;
+const PARAM_QUEUE_SIZE: i32 = 2;
+const SHUTDOWN_RECV: i32 = 1;
+/// Handles do not see packets sent by one with a lower priority, so that of the sender is the
+/// highest. Otherwise two ends on one computer could not hear each other.
+const PRIORITY_SEND: i16 = 30_000;
+
+const OUTBOUND: u32 = 1 << 17;
+const IP_CHECKSUM: u32 = 1 << 21;
+const TCP_CHECKSUM: u32 = 1 << 22;
+
+/// `WINDIVERT_ADDRESS`: where a packet came from or goes to.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Address {
+    timestamp: i64,
+    bits: u32,
+    reserved: u32,
+    layer_data: [u32; 16],
+}
+
+impl Address {
+    /// For a packet that leaves this computer, with all checksums filled in.
+    pub const OUTBOUND: Self = Self {
+        timestamp: 0,
+        bits: OUTBOUND | IP_CHECKSUM | TCP_CHECKSUM,
+        reserved: 0,
+        layer_data: [0; 16],
+    };
+
+    /// The system or the network adapter has verified the TCP checksum.
+    pub fn tcp_checksum_verified(&self) -> bool {
+        self.bits & TCP_CHECKSUM != 0
+    }
+}
+
+type Open = unsafe extern "C" fn(*const u8, i32, i16, u64) -> HANDLE;
+type RecvEx = unsafe extern "C" fn(
+    HANDLE,
+    *mut c_void,
+    u32,
+    *mut u32,
+    u64,
+    *mut Address,
+    *mut u32,
+    *mut c_void,
+) -> i32;
+type SendEx = unsafe extern "C" fn(
+    HANDLE,
+    *const c_void,
+    u32,
+    *mut u32,
+    u64,
+    *const Address,
+    u32,
+    *mut c_void,
+) -> i32;
+type Shutdown = unsafe extern "C" fn(HANDLE, i32) -> i32;
+type SetParam = unsafe extern "C" fn(HANDLE, i32, u64) -> i32;
+type Close = unsafe extern "C" fn(HANDLE) -> i32;
+
+#[derive(Clone, Copy)]
+struct Library {
+    open: Open,
+    recv: RecvEx,
+    send: SendEx,
+    shutdown: Shutdown,
+    set_param: SetParam,
+    close: Close,
+}
+
+/// Version 2.2.2. `tools/package-windows.py` downloads the same files.
+const DLL: Known = Known::File("c1e060ee19444a259b2162f8af0f3fe8c4428a1c6f694dce20de194ac8d7d9a2");
+const SYS: Known = Known::File("8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2");
+
+/// The files stay open as long as the library is used, as it loads the driver whenever it is not
+/// loaded.
+struct Loaded {
+    library: Library,
+    _files: [Trusted; 2],
+}
+
+impl Library {
+    fn get() -> io::Result<Self> {
+        static LOADED: Mutex<Option<Loaded>> = Mutex::new(None);
+        let mut loaded = LOADED.lock().unwrap();
+        if let Some(loaded) = &*loaded {
+            return Ok(loaded.library);
+        }
+        let files = [
+            trusted("WinDivert.dll", DLL)?,
+            trusted("WinDivert64.sys", SYS)?,
+        ];
+        let library = Self::load(&files[0].path)?;
+        *loaded = Some(Loaded {
+            library,
+            _files: files,
+        });
+        Ok(library)
+    }
+
+    fn load(path: &Path) -> io::Result<Self> {
+        let path = wide(path.as_os_str());
+        // SAFETY: `path` is NUL-terminated and absolute. What the library needs comes from Windows.
+        let module = unsafe {
+            LoadLibraryExW(
+                path.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if module.is_null() {
+            return Err(context(
+                "loading WinDivert.dll failed",
+                io::Error::last_os_error(),
+            ));
+        }
+        macro_rules! function {
+            ($name:literal) => {{
+                // SAFETY: the module stays loaded, and the name is NUL-terminated.
+                let address = unsafe { GetProcAddress(module, $name.as_ptr().cast()) };
+                let address = address.ok_or_else(|| {
+                    io::Error::other(format!(
+                        "WinDivert.dll lacks {}; version 2.2 is needed",
+                        $name.to_str().unwrap_or_default()
+                    ))
+                })?;
+                // SAFETY: the signatures are those of windivert.h 2.2.
+                unsafe { std::mem::transmute(address) }
+            }};
+        }
+        Ok(Self {
+            open: function!(c"WinDivertOpen"),
+            recv: function!(c"WinDivertRecvEx"),
+            send: function!(c"WinDivertSendEx"),
+            shutdown: function!(c"WinDivertShutdown"),
+            set_param: function!(c"WinDivertSetParam"),
+            close: function!(c"WinDivertClose"),
+        })
+    }
+}
+
+struct Handle {
+    library: Library,
+    raw: HANDLE,
+}
+
+// SAFETY: WinDivert handles may be used from any thread, also at the same time.
+unsafe impl Send for Handle {}
+unsafe impl Sync for Handle {}
+
+impl Handle {
+    fn open(filter: &str, priority: i16, flags: u64) -> io::Result<Self> {
+        let library = Library::get()?;
+        let text = CString::new(filter)?;
+        // SAFETY: `text` is NUL-terminated.
+        let raw = unsafe { (library.open)(text.as_ptr().cast(), LAYER_NETWORK, priority, flags) };
+        if raw == INVALID_HANDLE_VALUE {
+            return Err(explain(io::Error::last_os_error()));
+        }
+        Ok(Self { library, raw })
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // SAFETY: the handle is open, and nobody uses it any more.
+        unsafe { (self.library.close)(self.raw) };
+    }
+}
+
+fn explain(error: io::Error) -> io::Error {
+    let code = error.raw_os_error().unwrap_or_default() as u32;
+    let why = match code {
+        ERROR_ACCESS_DENIED => "administrator rights are needed",
+        ERROR_FILE_NOT_FOUND => "WinDivert64.sys was not found",
+        ERROR_INVALID_IMAGE_HASH => "Windows does not accept the signature of the driver",
+        ERROR_DRIVER_BLOCKED => {
+            "Windows or security software blocks the driver (Windows Driver Policy)"
+        }
+        ERROR_DRIVER_FAILED_PRIOR_UNLOAD => "another version of WinDivert is loaded",
+        _ => "",
+    };
+    let text = if why.is_empty() {
+        format!("opening WinDivert failed: {error}")
+    } else {
+        format!("opening WinDivert failed: {why} (error {code})")
+    };
+    io::Error::new(error.kind(), text)
+}
+
+/// Takes the packets that match a filter off the network.
+pub struct Receiver(Handle);
+
+impl Receiver {
+    pub fn open(filter: &str) -> io::Result<Self> {
+        let handle = Handle::open(filter, 0, FLAG_RECV_ONLY)?;
+        for (param, value) in [(PARAM_QUEUE_LENGTH, 16_384), (PARAM_QUEUE_SIZE, 32 << 20)] {
+            // SAFETY: the handle is open. Without it the queue is only shorter.
+            unsafe { (handle.library.set_param)(handle.raw, param, value) };
+        }
+        Ok(Self(handle))
+    }
+
+    /// Waits for packets, which come one behind the other. Returns their length and number, or
+    /// `None` after [`Self::shutdown`].
+    pub fn recv(
+        &self,
+        buf: &mut [u8],
+        addresses: &mut [Address],
+    ) -> io::Result<Option<(usize, usize)>> {
+        let mut bytes = 0;
+        let mut size = size_of_val(&addresses[..addresses.len().min(MAX_BATCH)]) as u32;
+        // SAFETY: both buffers are writable for the lengths given here.
+        let done = unsafe {
+            (self.0.library.recv)(
+                self.0.raw,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &mut bytes,
+                0,
+                addresses.as_mut_ptr(),
+                &mut size,
+                std::ptr::null_mut(),
+            )
+        };
+        if done != 0 {
+            return Ok(Some((bytes as usize, size as usize / size_of::<Address>())));
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_NO_DATA as i32) {
+            return Ok(None);
+        }
+        Err(error)
+    }
+
+    /// Lets packets pass from now on, and wakes [`Self::recv`].
+    pub fn shutdown(&self) {
+        // SAFETY: the handle is open.
+        unsafe { (self.0.library.shutdown)(self.0.raw, SHUTDOWN_RECV) };
+    }
+}
+
+/// Sends packets, past the network stack.
+pub struct Sender(Handle);
+
+impl Sender {
+    /// The one that the whole process shares.
+    pub fn shared() -> io::Result<Arc<Self>> {
+        static SHARED: Mutex<Weak<Sender>> = Mutex::new(Weak::new());
+        let mut shared = SHARED.lock().unwrap();
+        if let Some(sender) = shared.upgrade() {
+            return Ok(sender);
+        }
+        let sender = Arc::new(Self(Handle::open("false", PRIORITY_SEND, FLAG_SEND_ONLY)?));
+        *shared = Arc::downgrade(&sender);
+        Ok(sender)
+    }
+
+    /// Sends `count` IP packets that lie one behind the other in `packets`.
+    pub fn send(&self, packets: &[u8], count: usize) -> io::Result<()> {
+        const ADDRESSES: [Address; MAX_BATCH] = [Address::OUTBOUND; MAX_BATCH];
+        static OUTGOING: [Address; MAX_BATCH] = ADDRESSES;
+        let addresses = &OUTGOING[..count];
+        // SAFETY: both buffers are readable for the lengths given here.
+        let done = unsafe {
+            (self.0.library.send)(
+                self.0.raw,
+                packets.as_ptr().cast(),
+                packets.len() as u32,
+                std::ptr::null_mut(),
+                0,
+                addresses.as_ptr(),
+                size_of_val(addresses) as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if done == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_have_the_layout_of_windivert_h() {
+        assert_eq!(size_of::<Address>(), 80);
+        assert_eq!(std::mem::offset_of!(Address, layer_data), 16);
+    }
+
+    #[test]
+    fn errors_say_what_to_do() {
+        let denied = explain(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32));
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+        assert!(denied.to_string().contains("administrator"), "{denied}");
+        let blocked = explain(io::Error::from_raw_os_error(ERROR_DRIVER_BLOCKED as i32));
+        assert!(blocked.to_string().contains("1275"), "{blocked}");
+    }
+}

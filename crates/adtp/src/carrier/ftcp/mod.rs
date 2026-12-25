@@ -4,23 +4,40 @@
 //! carrier only moves segments between this and the network.
 
 mod dial;
-mod fastopen;
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) mod envelope;
+pub(crate) mod fastopen;
 pub(crate) mod flow;
 pub(crate) mod segment;
 
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use tokio::sync::Notify;
 
 use fastopen::Cookies;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use fastopen::Tfo;
 pub(crate) use fastopen::forget_losses;
-#[cfg(target_os = "linux")]
-pub(crate) use fastopen::{Tfo, parse_options};
 use flow::{Endpoint, Flow, Outgoing, Peers, Role, Segment, Verdict};
 use segment::Header;
+
+/// How often a sending client checks that its source address is still the right one.
+pub(crate) const ROUTE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// IPv4 addresses as such, and IPv6 ones without flow information.
+pub(crate) fn canonical(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(a) => match a.ip().to_ipv4_mapped() {
+            Some(ip) => SocketAddr::new(ip.into(), a.port()),
+            None => std::net::SocketAddrV6::new(*a.ip(), a.port(), 0, a.scope_id()).into(),
+        },
+        v4 => v4,
+    }
+}
 
 /// Every Fake-TCP flow of one carrier.
 pub(crate) struct Stack {
@@ -69,6 +86,48 @@ impl Stack {
             return None;
         }
         dial::room(dst, self.endpoint.mss(dst), Instant::now())
+    }
+
+    /// The flow to `dst`. A client creates it and follows changes of its source address, which
+    /// `source_to` looks up; a server has none until the peer has been heard from.
+    pub(crate) fn flow<'a>(
+        &self,
+        peers: &'a mut Peers,
+        dst: SocketAddr,
+        now: Instant,
+        source_to: impl FnOnce(SocketAddr) -> io::Result<IpAddr>,
+    ) -> io::Result<Option<&'a mut Flow>> {
+        if self.endpoint.role == Role::Server {
+            return Ok(peers.get(&dst));
+        }
+        let due = peers
+            .get(&dst)
+            .is_none_or(|f| now.saturating_duration_since(f.route_checked) >= ROUTE_CHECK_INTERVAL);
+        if due {
+            let ip = source_to(dst)?;
+            if peers.get(&dst).is_none() {
+                peers.insert_trusted(dst, self.dial(ip, dst, now));
+            }
+            if let Some(flow) = peers.get(&dst) {
+                flow.route_checked = now;
+                if flow.local_ip != ip {
+                    // A new address is a new 4-tuple: middleboxes there want a handshake.
+                    tracing::debug!(old = %flow.local_ip, new = %ip, "Fake-TCP source changed");
+                    flow.local_ip = ip;
+                    flow.restart();
+                }
+            }
+        }
+        Ok(peers.get(&dst))
+    }
+
+    /// The source address of `dst` may be gone: look again before the next packet.
+    pub(crate) fn recheck_route(&self, dst: SocketAddr, now: Instant) {
+        if let Some(past) = now.checked_sub(ROUTE_CHECK_INTERVAL)
+            && let Some(flow) = self.peers().get(&dst)
+        {
+            flow.route_checked = past;
+        }
     }
 
     /// Account for packets to `dst`, see [`Flow::send`]. Without a flow a client opens one from `local_ip`; a server has to hear from the peer first.

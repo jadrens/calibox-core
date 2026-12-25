@@ -45,7 +45,7 @@ ADTP（Adaptive Datagram Transport Protocol，`calibox-adtp`）是一种低延�
 | `adtp-udp` | UDP（`17`） | `28B / 48B` | 无需特权，全平台双栈 | 不涉及内核 TCP 栈 |
 | `adtp-udp-obfs` | UDP（`17`） | `40B / 60B` | 无需特权，全平台双栈 | 不涉及内核 TCP 栈 |
 | `adtp-udp-quic` | UDP（`17`） | 上行 `37B / 57B`，下行 `29B / 49B` | 无需特权，全平台双栈 | 不涉及内核 TCP 栈 |
-| `adtp-ftcp`，`driver` | Fake-TCP（`6`） | `42B / 62B` | `CAP_BPF` + `CAP_NET_ADMIN`，Linux 5.10+ | `XDP` / `TCX ingress` 在报文进入 TCP 栈前将其原地改回 UDP |
+| `adtp-ftcp`，`driver` | Fake-TCP（`6`） | `42B / 62B` | `CAP_BPF` + `CAP_NET_ADMIN`，Linux 5.10+；或 Windows 管理员 | `XDP` / `TCX ingress` 在报文进入 TCP 栈前将其原地改回 UDP．Windows 见 [Windows 驱动](#windows-qu-dong) |
 | `adtp-ftcp`，`tun` | Fake-TCP（`6`） | `42B`（IPv4） | `CAP_NET_ADMIN` + `/dev/net/tun`，Linux | 独立 `/30` 对端 IP + `nf_tables` 状态 NAT |
 | `adtp-ftcp`，`raw` | Fake-TCP（`6`） | `42B / 62B` | `CAP_NET_RAW` + `CAP_NET_ADMIN`，Linux 5.12+ | `nf_tables` 规则丢弃内核从本端口发出的 `RST` |
 
@@ -226,6 +226,23 @@ NAT 规则由 Rust 代码经 `NETLINK_NETFILTER` 直接下发：服务端使用 
 - 只有序号与预期完全一致的 `RST` 才会断开连接．序号仅落在窗口内时回复 challenge ACK，其他情况直接忽略．
 
 设置 `interface-name` 时，收发都绑定到该网卡．
+
+### Windows 驱动
+
+Windows 不允许程序自行发送 TCP 报文，因此只支持 `ftcp-mode: driver`，并且需要管理员权限．calibox 在 `calibox-core.exe` 所在的目录中查找驱动，不查找其他目录：
+
+| 顺序 | 文件 | 做法 | 签名 |
+| --- | --- | --- | --- |
+| 1 | `WinDivert.dll` 和 `WinDivert64.sys` | calibox 直接收发 TCP 报文，在 Windows 处理之前取走对端的报文 | 已签名．Windows 的发布包自带，也可以从 [WinDivert](https://github.com/basil00/WinDivert/releases/tag/v2.2.2) 2.2.2-A 的 `x64` 目录中取得 |
+| 2 | `ftcp-win.sys` | 收发 UDP，由驱动改写成 TCP 报文，与 Linux 的 `driver` 相同 | 没有微软签名，只能在[测试模式](https://learn.microsoft.com/windows-hardware/drivers/install/the-testsigning-boot-configuration-option)下加载．从 [`tools/kernel/windows`](https://github.com/jadrens/calibox-core/tree/main/tools/kernel/windows) 编译 |
+
+WinDivert 不存在或无法使用时，才会尝试 `ftcp-win.sys`．
+
+- 加载前会核对文件的 SHA-256，只加载 calibox 编译时已知的版本，核对后到加载完成前文件不能被替换．WinDivert 必须是 2.2.2-A 的原文件．自行编译 `ftcp-win.sys` 后，需要更新哈希并重新编译 calibox，见 `tools/kernel/windows/README.md`．
+- `calibox-core.exe` 所在的目录应只允许管理员写入，否则其他程序可以替换 `calibox-core.exe` 本身．
+- 驱动在首次使用时自动加载，不需要手动安装．calibox 退出后它仍留在内存中，但不再处理报文．要删除或更新文件，先运行 `sc stop WinDivert` 或 `sc stop CaliboxFtcp`．
+- 使用 `ftcp-win.sys` 的服务端要在 Windows 防火墙中放行同号的 UDP 端口．使用 WinDivert 时不经过 Windows 防火墙，无需放行．
+- 杀毒软件和游戏的反作弊程序可能会拦截 WinDivert．
 
 三种方式在线路上的格式相同，两端不必一致．`raw` 与 `tun`、`driver` 之间的互通都经过双向测试．
 

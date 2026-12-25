@@ -87,7 +87,9 @@ WantedBy=multi-user.target
 | --- | --- |
 | Normal inbounds (including ports `< 1024`), `interface-name` (friendly aliases like `"WLAN"`), `forward-icmp: direct`, `proxy.system-proxy`, `PROCESS-NAME`/`PROCESS-PATH` (own processes), HY2 and ADTP userspace UDP BBR/Brutal, [`perf.win`](/docs/config/perf/#perf-win) | Unprivileged |
 | `proxy.tun` (Wintun + `iphlpapi` + dynamic WFP port-53 guard), processes of other users/system | Administrator (plus `wintun.dll`) |
-| Per-socket TCP `tcp-congestion`, `adtp-ftcp`, `direct-lab` `syn-bait`, `tproxy`, `stack: mixed/system`, `enable-auto-redirect`, `routing-mark`/`FWMARK`, `UID`/`GID` | Linux/Android only; controlled via `config.on-unprivileged` (`syn-bait` warns during `--check`) |
+| [`adtp-ftcp`](/docs/protocols/adtp/#windows-driver) | Administrator, plus WinDivert or `ftcp-win.sys` in the directory of `calibox-core.exe` |
+| [`tcp-congestion`](/docs/config/outbounds/direct/#tcp-congestion) of outbounds | Administrator, plus `tcp-cc-win.sys` in the directory of `calibox-core.exe` |
+| `tcp-congestion` of inbounds, `direct-lab` `syn-bait`, `tproxy`, `stack: mixed/system`, `enable-auto-redirect`, `routing-mark`/`FWMARK`, `UID`/`GID` | Linux/Android only; controlled via `config.on-unprivileged` (`syn-bait` warns during `--check`) |
 
 Windows Service (SCM) example:
 
@@ -118,6 +120,9 @@ cargo build --release --locked --bin calibox-core
 rustup target add x86_64-pc-windows-gnu
 systemd-run --user --scope -p CPUQuota=1280% -p MemoryHigh=75% -p MemoryMax=80% \
   cargo build --release --locked --target x86_64-pc-windows-gnu --bin calibox-core -j 12
+
+# Package it, with the WinDivert files that adtp-ftcp needs
+tools/package-windows.py target/x86_64-pc-windows-gnu/release/calibox-core.exe calibox-core-windows-x86_64.zip
 ```
 
 ```sh

@@ -2,7 +2,7 @@
 use crate::{
     Dialer, Stream,
     net::{
-        BindOptions, Congestion, HappyEyeballs, HostResolver, connect_addresses_with_bind,
+        BindOptions, Congestion, HappyEyeballs, HostResolver, connect_addresses_with_congestion,
         interleave_addresses, resolve_host, tune_udp_socket, udp_socket_with_bind,
     },
     udp::{Association, Connected},
@@ -94,8 +94,11 @@ impl Upstream {
         options: &ConnectOptions,
     ) -> io::Result<TcpStream> {
         let race = options.happy_eyeballs.as_ref();
-        let socket = connect_addresses_with_bind(addresses, options.tfo, race, &self.bind).await?;
-        if let Some(congestion) = &options.congestion {
+        let congestion = options.congestion.as_ref();
+        let connect =
+            connect_addresses_with_congestion(addresses, options.tfo, race, &self.bind, congestion);
+        let socket = connect.await?;
+        if let Some(congestion) = congestion {
             congestion.apply(&socket);
         }
         Ok(socket)

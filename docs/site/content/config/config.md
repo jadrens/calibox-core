@@ -195,7 +195,7 @@ config:
 
 **`adtp-ftcp`**: `string` | `object`
 
-[`ftcp-mode`](/docs/config/outbounds/vless/#type-adtp-ftcp) 允许的方式因系统或权限而全部不可用时，如何处理 `adtp-ftcp`．只要有一种可用，就使用它，不采用该设置．Windows 和 macOS 不支持任何一种，因此该设置总是生效．
+[`ftcp-mode`](/docs/config/outbounds/vless/#type-adtp-ftcp) 允许的方式因系统或权限而全部不可用时，如何处理 `adtp-ftcp`．只要有一种可用，就使用它，不采用该设置．在 Windows 上，没有管理员权限、缺少驱动文件或系统拒绝加载驱动时，该设置生效．macOS 不支持任何一种，因此该设置总是生效．
 
 可选值：
 
@@ -228,7 +228,7 @@ config:
 
 **`tcp-cc`**: `string`
 
-平台不支持按连接设置 TCP 拥塞控制时如何处理 `tcp-congestion`．可选值为 `error` 和 `kernel-default`．Linux 和 Android 支持按连接设置，算法缺失时在连接建立时回退，不受此项影响．
+平台不支持按连接设置 TCP 拥塞控制时如何处理 `tcp-congestion`．可选值为 `error` 和 `kernel-default`．Linux 和 Android 支持按连接设置，算法缺失时在连接建立时回退，不受此项影响．Windows 的出站需要管理员权限和 [`tcp-cc-win.sys`](/docs/config/outbounds/direct/#tcp-congestion)，入站总是受此项影响．
 
 > 提示：每次降级都会产生一条警告．警告会写入日志，由 `--check` 打印，也可以通过 `GET /warnings` 查询．
 

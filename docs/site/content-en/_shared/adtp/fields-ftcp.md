@@ -8,7 +8,9 @@ How to send and receive the Fake-TCP packets. Default value is `auto`.
 
 The next mode is tried only if one is not available because of the system, the kernel version, the privileges or the interface. Configuration errors, such as a port in use, are reported at once. If every mode fails, the error gives the reason for each. The chosen mode is logged at `info` level.
 
-With `driver` alone or in a list, an inbound also occupies the UDP port of the same number. With `auto`, `driver` is left out if another inbound, such as `hy2`, is configured on that UDP port. With `interface-name`, only `raw` can be used.
+Windows supports only `driver` for now, and `auto` selects it.
+
+With `driver` alone or in a list, an inbound also occupies the UDP port of the same number. With `auto`, `driver` is left out if another inbound, such as `hy2`, is configured on that UDP port. With `interface-name`, only `raw` can be used on Linux.
 
 **`enable-tfo`**: `boolean`
 

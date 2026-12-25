@@ -193,7 +193,7 @@ Formulas are evaluated on integers. They support `x` (alias `port`), `+ - * / %`
 
 **`adtp-ftcp`**: `string` | `object`
 
-How to handle `adtp-ftcp` when the system or missing privileges rule out every mode that [`ftcp-mode`](/docs/config/outbounds/vless/#type-adtp-ftcp) allows. If one mode is available, it is used and this setting has no effect. Windows and macOS support none of them, so the setting always applies there. Available values:
+How to handle `adtp-ftcp` when the system or missing privileges rule out every mode that [`ftcp-mode`](/docs/config/outbounds/vless/#type-adtp-ftcp) allows. If one mode is available, it is used and this setting has no effect. On Windows it applies without administrator rights, without the driver files, or if the system refuses the driver. macOS supports none of the modes, so it always applies there. Available values:
 
 - `error`
 - `fallback-udp`: uses ADTP over UDP.
@@ -224,7 +224,7 @@ How to handle [`proxy.tun.forward-icmp`](/docs/config/tun/) when privileges are 
 
 **`tcp-cc`**: `string`
 
-How to handle `tcp-congestion` on platforms without per-connection TCP congestion control. Available values: `error`, `kernel-default`. Linux and Android support it and fall back when a connection is set up if the algorithm is missing, so this option does not affect them.
+How to handle `tcp-congestion` on platforms without per-connection TCP congestion control. Available values: `error`, `kernel-default`. Linux and Android support it and fall back when a connection is set up if the algorithm is missing, so this option does not affect them. On Windows, outbounds need administrator rights and [`tcp-cc-win.sys`](/docs/config/outbounds/direct/#tcp-congestion), and this option always applies to inbounds.
 
 > Note: Each fallback produces a warning. It is written to the log, printed by `--check` and listed by `GET /warnings`.
 

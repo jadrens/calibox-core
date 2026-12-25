@@ -149,20 +149,57 @@ fn no_fake_tcp(node: &Node, caps: &Capabilities) -> Result<Option<NoFakeTcp>> {
         return Ok(None);
     }
     let transport = transport.name;
-    if !caps.linux_ftcp_tun {
+    if !caps.linux_ftcp_tun && !caps.windows_ftcp {
         return Ok(Some(NoFakeTcp {
             transport,
             needs: vec!["linux"],
-            reason: "is only supported on Linux".to_owned(),
+            reason: "is only supported on Linux and Windows".to_owned(),
         }));
     }
-    let needs = |mode: &FtcpMode| format!("{mode} needs {}", mode.needs().join(" and "));
+    let needs = |mode: &FtcpMode| format!("{mode} needs {}", mode.needs(caps).join(" and "));
     let reasons: Vec<String> = modes.iter().map(needs).collect();
     Ok(Some(NoFakeTcp {
         transport,
-        needs: modes[0].needs().to_vec(),
-        reason: format!("lacks privileges ({})", reasons.join("; ")),
+        needs: modes[0].needs(caps).to_vec(),
+        reason: format!("cannot run here ({})", reasons.join("; ")),
     }))
+}
+
+/// Loads the drivers that the nodes need now, because only then it shows whether Windows lets them
+/// run. If it does not, `config.on-unprivileged` applies.
+#[cfg(windows)]
+pub(crate) fn probe_windows_drivers(cfg: &Config, caps: &mut Capabilities) -> Result<()> {
+    let mut wants_ftcp = false;
+    for node in (cfg.inbounds.iter().map(|i| &i.node)).chain(&cfg.outbounds) {
+        let modes = node.ftcp_modes()?;
+        wants_ftcp |= modes.is_some_and(|modes| modes.contains(FtcpMode::Driver));
+    }
+    if wants_ftcp
+        && caps.can_adtp_ftcp_driver()
+        && let Err(error) = calibox_windows::probe_ftcp_driver()
+    {
+        tracing::warn!("no driver for adtp-ftcp: {error}");
+        caps.windows_ftcp_driver = false;
+    }
+
+    let asks = cfg.outbounds.iter().any(Node::has_tcp_congestion);
+    // The default of `dirtls-reality-vision`, which is no reason to complain.
+    let likes = cfg.outbounds.iter().any(Node::uses_ebpf_congestion);
+    if caps.windows_tcp_cc_driver && (asks || likes) {
+        match calibox_windows::tcp_cc_driver::open() {
+            Ok(driver) => {
+                calibox_transport::net::set_congestion_driver(Some(driver.into_handle()));
+                tracing::info!("tcp-cc-win.sys controls the congestion of outbound connections");
+            }
+            Err(error) => {
+                if asks || error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!("no driver for tcp-congestion: {error}");
+                }
+                caps.windows_tcp_cc_driver = false;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn has_host_managed_tun_routing(opts: &calibox_tun::Config) -> bool {
@@ -1048,7 +1085,8 @@ pub(crate) fn apply_unprivileged_policy(
     }
 
     // 7. `tcp-congestion` needs per-socket TCP_CONGESTION (Linux and Android). There a
-    // missing eBPF or kernel algorithm falls back at connect time, so keep the setting.
+    // missing eBPF or kernel algorithm falls back at connect time, so keep the setting. On
+    // Windows a driver does it, for connections that we open.
     if !caps.linux_tcp_cc {
         for (scope, node) in cfg
             .inbounds
@@ -1056,13 +1094,19 @@ pub(crate) fn apply_unprivileged_policy(
             .map(|i| ("inbound", &mut i.node))
             .chain(cfg.outbounds.iter_mut().map(|o| ("outbound", o)))
         {
-            if !node.has_tcp_congestion() {
+            if !node.has_tcp_congestion() || (scope == "outbound" && caps.windows_tcp_cc_driver) {
                 continue;
             }
             match policy.tcp_cc {
                 TcpCcPrivilegePolicy::Error => {
+                    let needs = match scope {
+                        _ if !caps.windows_ftcp => "Linux, Android or Windows",
+                        "inbound" => "Linux or Android, as Windows supports it on outbounds only",
+                        _ if caps.net_admin => "tcp-cc-win.sys next to calibox-core.exe",
+                        _ => "administrator rights and tcp-cc-win.sys next to calibox-core.exe",
+                    };
                     bail!(
-                        "{scope} '{}' configures per-socket tcp-congestion which requires Linux/Android TCP_CONGESTION support; set config.on-unprivileged.tcp-cc: kernel-default",
+                        "{scope} '{}' configures tcp-congestion, which needs {needs}; set config.on-unprivileged.tcp-cc: kernel-default",
                         node.name
                     );
                 }
@@ -1278,7 +1322,7 @@ route: ['MATCH,node']
             linux_ftcp_tun: true,
             ..Capabilities::unprivileged(false)
         };
-        let error = |modes, caps| {
+        let error = |modes: &str, caps: &Capabilities| {
             let error = apply_unprivileged_policy(&mut with_modes(modes), caps).unwrap_err();
             error.to_string()
         };
@@ -1293,12 +1337,41 @@ route: ['MATCH,node']
             "{raw}"
         );
         // Another system: more privileges would not help.
-        let windows = Capabilities::from_windows_elevation(true, false);
-        let windows = error("auto", &windows);
+        let other = Capabilities::conservative(false);
+        let other = error("auto", &other);
         assert!(
-            windows.contains("only supported on Linux") && !windows.contains("CAP_"),
-            "{windows}"
+            other.contains("only supported on Linux") && !other.contains("CAP_"),
+            "{other}"
         );
+        // Windows has the driver only, and an administrator may still lack its files.
+        let elevated = Capabilities::from_windows_elevation(true, false);
+        let mut cfg = with_modes("auto");
+        assert!(
+            apply_unprivileged_policy(&mut cfg, &elevated)
+                .unwrap()
+                .is_empty()
+        );
+        let modes = cfg.outbounds[0].ftcp_modes().unwrap().unwrap();
+        assert_eq!(modes, FtcpMode::Driver.into());
+        for (modes, caps, needs) in [
+            ("raw", elevated, "raw needs Linux"),
+            (
+                "driver",
+                Capabilities::from_windows_elevation(false, false),
+                "driver needs administrator rights",
+            ),
+            (
+                "auto",
+                Capabilities {
+                    windows_ftcp_driver: false,
+                    ..elevated
+                },
+                "driver needs WinDivert or ftcp-win.sys",
+            ),
+        ] {
+            let error = error(modes, &caps);
+            assert!(error.contains(needs) && !error.contains("CAP_"), "{error}");
+        }
 
         // One usable mode is enough.
         let only_tun = Capabilities {
@@ -1854,12 +1927,30 @@ outbounds:
     tcp-congestion: { algorithm: bbr, prefer: kernel }
 route: ['MATCH,direct-cc']
 "#;
-        assert!(apply_unprivileged_policy(&mut parse_cfg(cc_yaml), &win_admin).is_err());
+        // With the driver, outbounds keep it.
+        let mut cfg_cc = parse_cfg(cc_yaml);
+        assert!(
+            apply_unprivileged_policy(&mut cfg_cc, &win_admin)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(cfg_cc.outbounds[0].has_tcp_congestion());
+        let no_driver = Capabilities {
+            windows_tcp_cc_driver: false,
+            ..win_admin
+        };
+        for (caps, needs) in [
+            (&no_driver, "needs tcp-cc-win.sys"),
+            (&win_user, "needs administrator rights"),
+        ] {
+            let error = apply_unprivileged_policy(&mut parse_cfg(cc_yaml), caps).unwrap_err();
+            assert!(error.to_string().contains(needs), "{error}");
+        }
         let mut cfg_cc_ok = parse_cfg(&cc_yaml.replace(
             "inbounds:",
             "config: { on-unprivileged: { tcp-cc: kernel-default } }\ninbounds:",
         ));
-        let cc_warns = apply_unprivileged_policy(&mut cfg_cc_ok, &win_admin).unwrap();
+        let cc_warns = apply_unprivileged_policy(&mut cfg_cc_ok, &no_driver).unwrap();
         assert!(!cfg_cc_ok.outbounds[0].has_tcp_congestion());
         assert!(
             cc_warns

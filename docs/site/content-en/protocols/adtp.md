@@ -35,7 +35,7 @@ Fake-TCP data packets always use `Data Offset = 5`, a 20B header without the TCP
 | `adtp-udp` | UDP (`17`) | `28B / 48B` | Unprivileged, cross-platform | The kernel TCP stack is not involved |
 | `adtp-udp-obfs` | UDP (`17`) | `40B / 60B` | Unprivileged, cross-platform | The kernel TCP stack is not involved |
 | `adtp-udp-quic` | UDP (`17`) | Up `37B / 57B`, down `29B / 49B` | Unprivileged, cross-platform | The kernel TCP stack is not involved |
-| `adtp-ftcp`, `driver` | Fake-TCP (`6`) | `42B / 62B` | `CAP_BPF` + `CAP_NET_ADMIN`, Linux 5.10+ | `XDP`/`TCX` rewrites packets back to UDP before the stack |
+| `adtp-ftcp`, `driver` | Fake-TCP (`6`) | `42B / 62B` | `CAP_BPF` + `CAP_NET_ADMIN`, Linux 5.10+; or a Windows administrator | `XDP`/`TCX` rewrites packets back to UDP before the stack. For Windows see [Windows driver](#windows-driver) |
 | `adtp-ftcp`, `tun` | Fake-TCP (`6`) | `42B` (IPv4) | `CAP_NET_ADMIN` + `/dev/net/tun`, Linux | Isolated `/30` + `nf_tables` NAT |
 | `adtp-ftcp`, `raw` | Fake-TCP (`6`) | `42B / 62B` | `CAP_NET_RAW` + `CAP_NET_ADMIN`, Linux 5.12+ | An `nf_tables` rule drops the RSTs that the kernel sends from this port |
 
@@ -205,6 +205,23 @@ Replay protection has these requirements:
 - The website is measured once an hour, so the size of the handshake stays the same for that time. With a real website, an ECDSA signature varies by 1 or 2 bytes. If a certificate chain makes the answer larger than about 7 KB, the rest is not sent.
 - The timing of retransmissions, the acknowledgements, and the packet sizes and traffic pattern after the handshake differ from a browser. A browser uses a new port for every connection. This client starts a new connection on the same port after 2 seconds without an answer.
 - A network that throttles or blocks QUIC does the same to this carrier.
+
+### Windows Driver
+
+Windows does not let programs send TCP packets of their own. Only `ftcp-mode: driver` is supported there, and it needs administrator rights. calibox looks for a driver in the directory of `calibox-core.exe` and nowhere else:
+
+| Order | Files | How it works | Signature |
+| --- | --- | --- | --- |
+| 1 | `WinDivert.dll` and `WinDivert64.sys` | calibox handles the TCP packets itself, and takes those of the peer before Windows sees them | Signed. Part of the Windows packages, or take them from the `x64` directory of [WinDivert](https://github.com/basil00/WinDivert/releases/tag/v2.2.2) 2.2.2-A |
+| 2 | `ftcp-win.sys` | calibox uses UDP, and the driver turns it into TCP packets, like `driver` on Linux | Not signed by Microsoft, so it only loads in [test mode](https://learn.microsoft.com/windows-hardware/drivers/install/the-testsigning-boot-configuration-option). Built from [`tools/kernel/windows`](https://github.com/jadrens/calibox-core/tree/main/tools/kernel/windows) |
+
+`ftcp-win.sys` is only tried if WinDivert is missing or does not work.
+
+- calibox checks the SHA-256 of the files first. It only loads the versions that it was compiled for, and nobody can replace a file between the check and the loading. WinDivert has to be the original 2.2.2-A. After building `ftcp-win.sys` yourself, update its hash and rebuild calibox, see `tools/kernel/windows/README.md`.
+- Only administrators should be able to write to the directory of `calibox-core.exe`. Otherwise other programs could replace `calibox-core.exe` itself.
+- The driver loads by itself on first use and needs no installation. It stays in memory after calibox exits, but no longer handles packets. To delete or update the files, run `sc stop WinDivert` or `sc stop CaliboxFtcp` first.
+- A server with `ftcp-win.sys` needs the UDP port of the same number open in the Windows firewall. WinDivert works in front of the firewall and needs no rule.
+- Antivirus software and the anti-cheat programs of games may block WinDivert.
 
 ### Startup Presets, Warm Start & Per-Sender Overrides
 
