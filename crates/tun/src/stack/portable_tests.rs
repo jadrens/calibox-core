@@ -2,7 +2,7 @@ use std::{
     io,
     sync::{
         Arc,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
     },
     time::Duration,
 };
@@ -243,17 +243,24 @@ async fn time_jump_10_minutes_keeps_established_tcp_and_expires_half_open_syn() 
     }
 }
 
+/// Sends the whole payload on the first connection and `later` bytes of it on every other one.
 struct BulkPayloadHandler {
     payload: Arc<Vec<u8>>,
+    later: usize,
+    served: AtomicBool,
 }
 
 #[async_trait]
 impl Handler for BulkPayloadHandler {
     async fn connect(&self, _flow: Flow) -> Result<Stream> {
         let data = self.payload.clone();
+        let len = match self.served.swap(true, Ordering::SeqCst) {
+            true => self.later,
+            false => data.len(),
+        };
         let (client, mut remote) = duplex(16 * 1024);
         tokio::spawn(async move {
-            let _ = remote.write_all(&data).await;
+            let _ = remote.write_all(&data[..len]).await;
             let _ = remote.shutdown().await;
         });
         Ok(Box::new(client))
@@ -283,6 +290,8 @@ async fn slow_reader_completes_after_long_pause_and_abandoned_close_emits_rst() 
             "vpn".into(),
             Arc::new(BulkPayloadHandler {
                 payload: expected.clone(),
+                later: 16 * 1024,
+                served: AtomicBool::new(false),
             }),
             config.max_tcp_sessions,
         )
@@ -309,14 +318,22 @@ async fn slow_reader_completes_after_long_pause_and_abandoned_close_emits_rst() 
         let syn_ack = TcpSlice::from_slice(ip.payload().payload).unwrap();
         assert!(syn_ack.syn() && syn_ack.ack());
         let mut expected_seq = syn_ack.sequence_number().wrapping_add(1);
-        let cli_seq = 2001u32;
 
+        // The client half-closes at once, so the relay ends as soon as upstream does.
         pkt.clear();
-        build(42000, cli_seq, 16384)
+        build(42000, 2001, 16384)
             .ack(expected_seq)
             .write(&mut pkt, &[])
             .unwrap();
         host_tx.send(pkt.clone()).unwrap();
+        pkt.clear();
+        build(42000, 2001, 16384)
+            .ack(expected_seq)
+            .fin()
+            .write(&mut pkt, &[])
+            .unwrap();
+        host_tx.send(pkt.clone()).unwrap();
+        let cli_seq = 2002u32;
 
         let mut received = Vec::with_capacity(TOTAL_LEN);
         let mut saw_fin = false;
@@ -419,6 +436,10 @@ async fn slow_reader_completes_after_long_pause_and_abandoned_close_emits_rst() 
             .unwrap();
         host_tx.send(pkt.clone()).unwrap();
 
+        // In LAST-ACK smoltcp learns about the window only from the answer to its next probe.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        clock_ctl.advance(Duration::from_secs(60));
+
         while !saw_fin {
             let seg_pkt = host_rx.recv().await.unwrap();
             assert_eq!(
@@ -467,6 +488,13 @@ async fn slow_reader_completes_after_long_pause_and_abandoned_close_emits_rst() 
         pkt.clear();
         build(42001, 9001, 0)
             .ack(expected_seq2)
+            .write(&mut pkt, &[])
+            .unwrap();
+        host_tx.send(pkt.clone()).unwrap();
+        pkt.clear();
+        build(42001, 9001, 0)
+            .ack(expected_seq2)
+            .fin()
             .write(&mut pkt, &[])
             .unwrap();
         host_tx.send(pkt.clone()).unwrap();
