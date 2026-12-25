@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use crate::clock::Instant;
 
-use bytes::Bytes;
 use rand::RngCore;
 use tokio::sync::{Notify, mpsc, watch};
 

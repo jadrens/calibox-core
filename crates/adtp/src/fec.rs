@@ -170,8 +170,6 @@ impl RecoveredPacket {
 }
 
 /// What repairs are computed over: length, packet, low half of its packet number.
-#[cfg(test)]
-#[allow(dead_code)]
 fn write_symbol(pn: u64, plain: &[u8], out: &mut Vec<u8>) {
     out.clear();
     out.extend_from_slice(&(plain.len() as u16 + 4).to_be_bytes());
