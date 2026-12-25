@@ -49,6 +49,7 @@ mtu:                                  # ADTP 的包长
 # ebpf-object: built-in               # 仅用于 adtp-ftcp-driver．默认：built-in
 # tun-name: adtp0                     # 仅用于 adtp-ftcp-tun．默认：自动选择
 # tun-ip: '100.127.250.1/30'          # 仅用于 adtp-ftcp-tun．默认：空闲的 100.127.x.1/30
+# enable-tfo: false                   # TCP Fast Open，仅用于 adtp-ftcp-*，两端都要开启．默认：false
 max-streams: 256                      # 每个连接的流数．默认：256
 max-datagram-size: 1200               # 字节．默认：1200
 keepalive-interval-sec: 15            # 5-120．默认：15

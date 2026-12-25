@@ -615,6 +615,7 @@ mod tests {
                     ip_id: 0,
                     flow_label: 0,
                     mss: 0,
+                    tfo: Default::default(),
                 },
                 b"",
             );

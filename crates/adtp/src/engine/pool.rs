@@ -282,6 +282,7 @@ impl AdtpClientPool {
     /// The network of this device changed, or it woke up. Find out at once which connections
     /// still work.
     pub fn on_network_changed(&self) {
+        crate::carrier::ftcp::forget_losses();
         for pooled in &self.inner.state.lock().unwrap().conns {
             pooled.conn.probe();
         }

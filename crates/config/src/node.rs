@@ -215,6 +215,7 @@ impl Node {
                 "ebpf-object",
                 "tun-name",
                 "tun-ip",
+                "enable-tfo",
                 "allow-udp-fallback",
             ] {
                 cfg.remove(key);

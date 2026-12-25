@@ -194,7 +194,7 @@ impl TunCarrier {
                 reported_addr,
                 stack_addr,
                 mtu: 1500,
-                stack: stack(is_server, stack_addr.port(), 1500),
+                stack: stack(is_server, stack_addr.port(), 1500, opts.enable_tfo),
                 rx: rx(),
                 dev,
                 _nft_guard: Some(nft_guard),
@@ -233,7 +233,7 @@ impl TunCarrier {
                 reported_addr: stack_addr,
                 stack_addr,
                 mtu: 1460,
-                stack: stack(is_server, stack_addr.port(), 1460),
+                stack: stack(is_server, stack_addr.port(), 1460, opts.enable_tfo),
                 rx: rx(),
                 dev,
             })
@@ -271,6 +271,32 @@ impl TunCarrier {
     }
 }
 
+impl TunCarrier {
+    /// Send a packet, or several that shall share the SYN of a new connection.
+    async fn send_packets(&self, dst: SocketAddr, mut packets: &[&[u8]]) -> io::Result<()> {
+        if packets
+            .iter()
+            .any(|p| p.is_empty() || p.len() > usize::from(u16::MAX))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid adtp-ftcp-tun inner packet length",
+            ));
+        }
+        while let [first, rest @ ..] = packets {
+            match self.stack.send(self.stack_addr.ip(), dst, packets) {
+                Outgoing::Data(h) => self.device_send(&packet(&h, first)).await?,
+                Outgoing::Syn(h, payload) => {
+                    return self.device_send(&packet(&h, &payload)).await;
+                }
+                Outgoing::Queued => return Ok(()),
+            }
+            packets = rest;
+        }
+        Ok(())
+    }
+}
+
 impl PacketCarrier for TunCarrier {
     fn max_inner_payload(&self, link_mtu: usize, is_ipv6: bool) -> usize {
         // IPv4(20) + Fake-TCP(20) + 2B length prefix = 42; IPv6(40) + Fake-TCP(20) + 2B = 62.
@@ -286,21 +312,16 @@ impl PacketCarrier for TunCarrier {
         self.stack.peers().trust(&peer);
     }
 
-    fn send_inner<'a>(&'a self, dst: SocketAddr, inner: &'a [u8]) -> CarrierFuture<'a, ()> {
-        Box::pin(async move {
-            if inner.is_empty() || inner.len() > usize::from(u16::MAX) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "invalid adtp-ftcp-tun inner packet length",
-                ));
-            }
-            let pkt = match self.stack.send(self.stack_addr.ip(), dst, inner) {
-                Outgoing::Data(h) => packet(&h, inner),
-                Outgoing::Syn(h) => packet(&h, b""),
-                Outgoing::Queued => return Ok(()),
-            };
-            self.device_send(&pkt).await
-        })
+    fn send_inner<'a>(&'a self, dst: SocketAddr, packet: &'a [u8]) -> CarrierFuture<'a, ()> {
+        Box::pin(async move { self.send_packets(dst, &[packet]).await })
+    }
+
+    fn syn_room(&self, dst: SocketAddr) -> Option<usize> {
+        self.stack.syn_room(dst)
+    }
+
+    fn send_first<'a>(&'a self, dst: SocketAddr, packets: &'a [&'a [u8]]) -> CarrierFuture<'a, ()> {
+        Box::pin(self.send_packets(dst, packets))
     }
 
     fn recv_inner<'a>(&'a self, buf: &'a mut [u8]) -> CarrierFuture<'a, (usize, SocketAddr)> {
@@ -316,8 +337,8 @@ impl PacketCarrier for TunCarrier {
                 let n = tokio::select! {
                     received = self.device_recv(&mut rx.buf) => received?,
                     due = self.stack.due_syns() => {
-                        for h in &due {
-                            let _ = self.device_send(&packet(h, b"")).await;
+                        for (h, payload) in &due {
+                            let _ = self.device_send(&packet(h, payload)).await;
                         }
                         continue;
                     }
@@ -350,17 +371,20 @@ impl PacketCarrier for TunCarrier {
     }
 }
 
-fn stack(is_server: bool, port: u16, mtu: u16) -> Stack {
-    Stack::new(Endpoint {
-        role: if is_server {
-            Role::Server
-        } else {
-            Role::Client
+fn stack(is_server: bool, port: u16, mtu: u16, fast_open: bool) -> Stack {
+    Stack::new(
+        Endpoint {
+            role: if is_server {
+                Role::Server
+            } else {
+                Role::Client
+            },
+            port,
+            mtu_v4: mtu,
+            mtu_v6: mtu,
         },
-        port,
-        mtu_v4: mtu,
-        mtu_v6: mtu,
-    })
+        fast_open,
+    )
 }
 
 fn rx() -> tokio::sync::Mutex<Rx> {

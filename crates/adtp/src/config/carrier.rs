@@ -18,6 +18,10 @@ pub enum CarrierKind {
 }
 
 impl CarrierKind {
+    pub fn is_fake_tcp(self) -> bool {
+        matches!(self, Self::FtcpDriver | Self::FtcpTun | Self::FtcpRaw)
+    }
+
     /// Whether `interface-name` applies. The eBPF and TUN carriers name their device in
     /// `driver-iface` and `tun-name` instead.
     pub fn supports_interface_name(self) -> bool {
@@ -207,6 +211,8 @@ pub struct CarrierOptions {
     pub tun_ip: Option<TunIpCidr>,
     /// Allow a server-side `adtp-ftcp-driver` listener to also accept plain `adtp-udp` packets on the same port.
     pub allow_udp_fallback: bool,
+    /// TCP Fast Open for the Fake-TCP carriers: the first packets travel in the SYN.
+    pub enable_tfo: bool,
     /// Optional socket/egress binding (interface, source IP, routing mark).
     #[serde(skip)]
     pub bind: calibox_transport::net::BindOptions,
@@ -233,6 +239,11 @@ impl CarrierOptions {
             _ => {}
         }
 
+        if self.enable_tfo && !carrier.is_fake_tcp() {
+            return Err(AdtpError::InvalidConfig(
+                "enable-tfo is only valid on adtp-ftcp-* transports".into(),
+            ));
+        }
         if carrier != CarrierKind::FtcpDriver {
             if self.driver_type != DriverType::Default {
                 return Err(AdtpError::InvalidConfig(

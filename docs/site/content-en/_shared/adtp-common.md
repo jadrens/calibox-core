@@ -89,6 +89,10 @@ The interface to attach to and the eBPF object to load. Optional. These options 
 
 The name of the dedicated TUN interface and its point-to-point CIDR. Optional. These options are only valid for `adtp-ftcp-tun`. If not specified, `100.127.x.1/30` is assigned automatically.
 
+**`enable-tfo`**: `boolean`
+
+Whether to send the handshake and the first data inside the `SYN`, which saves one round trip on a new connection. Only for `adtp-ftcp-*`, and needed on both ends. See [TCP Fast Open](/docs/protocols/adtp/#tcp-fast-open) for how it works and its limits. Default value is `false`.
+
 **`max-streams`**: `integer`
 
 The maximum number of concurrent streams per connection. Default value is `256`.

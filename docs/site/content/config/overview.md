@@ -316,6 +316,7 @@ inbounds:                                       # 入站监听器列表（至少
     #     max-paths: 8                          # 单连接最多允许的已验证路径数（1..=8，默认 8；设为 1 禁用多套接字/端口跳跃）
     #     # tun-name: adtp0                     # [可选，仅 adtp-ftcp-tun] ADTP 专用 TUN 虚拟网卡名（省略时自动生成如 adtps<port>）[需 root / CAP_NET_ADMIN]
     #     # tun-ip: '100.127.250.1/30'          # [可选，仅 adtp-ftcp-tun] 专用 TUN 点对点网段 CIDR（形如 IP/xx，禁止填 0.0.0.0：/xx 为 IPv4 子网前缀长度 1..=30，斜杠前主机 IP 如 .1 赋给内核侧 TUN 网卡，同子网相邻主机 IP 如 .2 由 ADTP 用户态 Fake-TCP 栈使用；省略时自动分配无冲突的 100.127.x.1/30）[需 root / CAP_NET_ADMIN]
+    #     # enable-tfo: false                   # [可选，仅 adtp-ftcp-*] TCP Fast Open，把握手和首包数据放进 SYN，两端都要开启（默认 false）
     #     allow-zero-rtt: true                  # 是否允许客户端 0-RTT 携带首包数据（默认 true）
     #     replay-window-ms: 30000               # 握手防重放时间窗口毫秒数（1..=300000，默认 30000）
     #     replay-cache-capacity: 65536          # 防重放缓存容量条数（>= 16，默认 65536）
@@ -742,6 +743,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #     # ebpf-object: built-in             # [可选，仅 adtp-ftcp-driver] eBPF 对象：built-in（默认，内置 adtp_mimic.o）或自定义 .o 路径 [需 root]
   #   #     # tun-name: adtp0                   # [可选，仅 adtp-ftcp-tun] ADTP 专用 TUN 网卡名（省略时自动生成）[需 root]
   #   #     # tun-ip: '100.127.250.1/30'        # [可选，仅 adtp-ftcp-tun] 专用 TUN 点对点 CIDR（IP/xx，禁止 0.0.0.0：斜杠前赋给内核 TUN，相邻主机 IP 供用户态 Fake-TCP 栈使用；省略自动分配）[需 root]
+  #   #     # enable-tfo: false                   # [可选，仅 adtp-ftcp-*] TCP Fast Open，把握手和首包数据放进 SYN，两端都要开启（默认 false）
   #   #     enable-zero-rtt: true               # 是否启用客户端 0-RTT 首包发送（默认 true）
   #   #     mode: fec                           # 传输模式：fec（默认）| retransmit
   #   #     dial: 0                             # FEC 效用旋钮（-100..=100，默认 0；仅 mode: fec 允许非 0）

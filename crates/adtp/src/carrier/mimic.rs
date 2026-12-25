@@ -9,7 +9,7 @@
 //!   Includes automatic fallback to `tc filter replace ... bpf da` on pre-6.6 Linux kernels.
 //! - Disables kernel TX UDP `CHECKSUM_PARTIAL` (`SO_NO_CHECK` / `UDP_NO_CHECK6_TX` + `RX`) so NIC
 //!   hardware never writes at UDP `csum_offset = 6` (`tcph.seq`), while `tc/egress` overwrites
-//!   `[8B udphdr + 12B mimic_hdr]` -> `20B tcphdr` (or `32B` on `SYN` / `SYN+ACK`) in place with
+//!   `[8B udphdr + 12B mimic_hdr]` -> `20B tcphdr` in place with
 //!   zero `bpf_skb_adjust_room` and exact RFC 793 / RFC 8200 TCP checksums.
 
 use std::collections::{HashMap, VecDeque};
@@ -34,8 +34,9 @@ use crate::error::{AdtpError, Result};
 
 #[cfg(target_os = "linux")]
 use super::ftcp::{
-    Stack,
+    Stack, Tfo,
     flow::{Endpoint, Outgoing, Role, Segment},
+    parse_options,
     segment::{Header, SYN, Tcp, handshake_options, next_frame},
 };
 use super::{CarrierFuture, PacketCarrier};
@@ -300,16 +301,19 @@ impl MimicCarrier {
                 local_addr,
                 iface,
                 iface_mtu,
-                stack: Stack::new(Endpoint {
-                    role: if is_server {
-                        Role::Server
-                    } else {
-                        Role::Client
+                stack: Stack::new(
+                    Endpoint {
+                        role: if is_server {
+                            Role::Server
+                        } else {
+                            Role::Client
+                        },
+                        port: local_port,
+                        mtu_v4: iface_mtu,
+                        mtu_v6: iface_mtu,
                     },
-                    port: local_port,
-                    mtu_v4: iface_mtu,
-                    mtu_v6: iface_mtu,
-                }),
+                    opts.enable_tfo,
+                ),
                 allow_udp_fallback: is_server && opts.allow_udp_fallback,
                 raw_udp_peers: Mutex::new(RawUdpFallbackPeers::new(MAX_FALLBACK_PEERS)),
                 rx: tokio::sync::Mutex::new(Rx::default()),
@@ -595,7 +599,7 @@ fn count_port_patch_sites(buf: &[u8]) -> usize {
     let mut hits = 0usize;
     let mut i = 0usize;
     while i + 16 <= buf.len() {
-        if buf[i + 6..i + 8] == [0xfe, 0xca] && &buf[i + 12..i + 16] == b"CMIM" {
+        if buf[i + 6..i + 8] == [0xfe, 0xca] && &buf[i + 12..i + 16] == b"MIM2" {
             hits += 1;
         }
         i += 2;
@@ -610,7 +614,7 @@ fn patch_port_in_bytes(buf: &mut [u8], port_host: u16, expected_sites: usize) ->
     let mut hits = 0usize;
     let mut i = 0usize;
     while i + 16 <= buf.len() {
-        if buf[i + 6..i + 8] == [0xfe, 0xca] && &buf[i + 12..i + 16] == b"CMIM" {
+        if buf[i + 6..i + 8] == [0xfe, 0xca] && &buf[i + 12..i + 16] == b"MIM2" {
             buf[i + 4..i + 6].copy_from_slice(&patch_le);
             hits += 1;
         }
@@ -870,21 +874,25 @@ impl Default for Rx {
     }
 }
 
-/// The datagram that the egress program turns into this segment.
+/// The datagram that the egress program turns into this segment. The payload of a SYN brings its
+/// own length prefixes.
 #[cfg(target_os = "linux")]
 fn datagram(h: &Header, inner: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(24 + inner.len());
-    out.extend_from_slice(b"MMC");
-    out.push(h.flags);
+    let syn = h.flags & SYN != 0;
+    let (options, options_len) = if syn {
+        handshake_options(h)
+    } else {
+        ([0; 24], 0)
+    };
+    let mut out = Vec::with_capacity(12 + options_len + 2 + inner.len());
+    out.extend_from_slice(&[b'M', b'M', 20 + options_len as u8, h.flags]);
     out.extend_from_slice(&h.seq.to_be_bytes());
     out.extend_from_slice(&h.ack.to_be_bytes());
-    if h.flags & SYN != 0 {
-        out.extend_from_slice(&handshake_options(h.mss));
-    }
-    if !inner.is_empty() {
+    out.extend_from_slice(&options[..options_len]);
+    if !inner.is_empty() && !syn {
         out.extend_from_slice(&(inner.len() as u16).to_be_bytes());
-        out.extend_from_slice(inner);
     }
+    out.extend_from_slice(inner);
     out
 }
 
@@ -893,6 +901,10 @@ fn datagram(h: &Header, inner: &[u8]) -> Vec<u8> {
 fn parse_datagram(data: &[u8], src_port: u16, dst_port: u16) -> Option<(Tcp, &[u8])> {
     let h = data.first_chunk::<12>().filter(|h| h.starts_with(b"MM"))?;
     let header_len = usize::from(h[2]).max(20);
+    let (mss, tfo) = match h[3] & SYN {
+        0 => (None, Tfo::None),
+        _ => parse_options(data.get(12..header_len - 8)?),
+    };
     let tcp = Tcp {
         src_port,
         dst_port,
@@ -900,6 +912,8 @@ fn parse_datagram(data: &[u8], src_port: u16, dst_port: u16) -> Option<(Tcp, &[u
         ack: u32::from_be_bytes([h[8], h[9], h[10], h[11]]),
         flags: h[3],
         header_len,
+        mss,
+        tfo,
     };
     Some((tcp, data.get(header_len - 8..)?))
 }
@@ -908,6 +922,52 @@ fn parse_datagram(data: &[u8], src_port: u16, dst_port: u16) -> Option<(Tcp, &[u
 fn single_frame(payload: &[u8]) -> Option<&[u8]> {
     let (prefix, inner) = payload.split_first_chunk::<2>()?;
     (!inner.is_empty() && usize::from(u16::from_be_bytes(*prefix)) == inner.len()).then_some(inner)
+}
+
+impl MimicCarrier {
+    /// Send a packet, or several that shall share the SYN of a new connection.
+    async fn send_packets(&self, dst: SocketAddr, mut packets: &[&[u8]]) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            if packets
+                .iter()
+                .any(|p| p.is_empty() || p.len() > usize::from(u16::MAX))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid mimic inner packet length",
+                ));
+            }
+            let use_raw_udp = self.allow_udp_fallback && {
+                let mut flows = self.stack.peers();
+                flows.get(&dst).is_none() && self.raw_udp_peers.lock().unwrap().contains(&dst)
+            };
+            if use_raw_udp {
+                for packet in packets {
+                    self.socket.send_to(packet, dst).await?;
+                }
+                return Ok(());
+            }
+            while let [first, rest @ ..] = packets {
+                let (wire, done) = match self.stack.send(self.local_addr.ip(), dst, packets) {
+                    Outgoing::Data(h) => (datagram(&h, first), false),
+                    Outgoing::Syn(h, payload) => (datagram(&h, &payload), true),
+                    Outgoing::Queued => return Ok(()),
+                };
+                self.socket.send_to(&wire, dst).await?;
+                packets = if done { &[] } else { rest };
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (dst, packets);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "mimic unsupported",
+            ))
+        }
+    }
 }
 
 impl PacketCarrier for MimicCarrier {
@@ -959,40 +1019,16 @@ impl PacketCarrier for MimicCarrier {
     }
 
     fn send_inner<'a>(&'a self, dst: SocketAddr, packet: &'a [u8]) -> CarrierFuture<'a, ()> {
-        Box::pin(async move {
-            #[cfg(target_os = "linux")]
-            {
-                if packet.is_empty() || packet.len() > u16::MAX as usize {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "invalid mimic inner packet length",
-                    ));
-                }
-                let use_raw_udp = self.allow_udp_fallback && {
-                    let mut flows = self.stack.peers();
-                    flows.get(&dst).is_none() && self.raw_udp_peers.lock().unwrap().contains(&dst)
-                };
-                if use_raw_udp {
-                    self.socket.send_to(packet, dst).await?;
-                    return Ok(());
-                }
-                let wire = match self.stack.send(self.local_addr.ip(), dst, packet) {
-                    Outgoing::Data(h) => datagram(&h, packet),
-                    Outgoing::Syn(h) => datagram(&h, b""),
-                    Outgoing::Queued => return Ok(()),
-                };
-                self.socket.send_to(&wire, dst).await?;
-                Ok(())
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = (dst, packet);
-                Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "mimic unsupported",
-                ))
-            }
-        })
+        Box::pin(async move { self.send_packets(dst, &[packet]).await })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn syn_room(&self, dst: SocketAddr) -> Option<usize> {
+        self.stack.syn_room(dst)
+    }
+
+    fn send_first<'a>(&'a self, dst: SocketAddr, packets: &'a [&'a [u8]]) -> CarrierFuture<'a, ()> {
+        Box::pin(self.send_packets(dst, packets))
     }
 
     fn recv_inner<'a>(&'a self, buf: &'a mut [u8]) -> CarrierFuture<'a, (usize, SocketAddr)> {
@@ -1010,8 +1046,8 @@ impl PacketCarrier for MimicCarrier {
                     let (n, src) = tokio::select! {
                         received = self.socket.recv_from(&mut rx.buf) => received?,
                         due = self.stack.due_syns() => {
-                            for h in &due {
-                                let _ = self.socket.send_to(&datagram(h, b""), h.dst).await;
+                            for (h, payload) in &due {
+                                let _ = self.socket.send_to(&datagram(h, payload), h.dst).await;
                             }
                             continue;
                         }
@@ -1149,12 +1185,15 @@ mod tests {
             local_addr,
             iface: "lo".into(),
             iface_mtu: 65535,
-            stack: Stack::new(Endpoint {
-                role: Role::Server,
-                port: local_addr.port(),
-                mtu_v4: 1500,
-                mtu_v6: 1500,
-            }),
+            stack: Stack::new(
+                Endpoint {
+                    role: Role::Server,
+                    port: local_addr.port(),
+                    mtu_v4: 1500,
+                    mtu_v6: 1500,
+                },
+                true,
+            ),
             allow_udp_fallback,
             raw_udp_peers: Mutex::new(RawUdpFallbackPeers::new(MAX_FALLBACK_PEERS)),
             rx: tokio::sync::Mutex::new(Rx::default()),
@@ -1174,10 +1213,10 @@ mod tests {
             ip_id: 0,
             flow_label: 0,
             mss: 1460,
+            tfo: Tfo::None,
         };
-        let mut out = datagram(&header, inner);
-        out[2] = if flags & SYN != 0 { 32 } else { 20 };
-        out
+        // Both directions have the same layout.
+        datagram(&header, inner)
     }
 
     #[test]
@@ -1262,10 +1301,10 @@ mod tests {
         carrier.confirm_authenticated_peer(client_addr);
         assert!(!carrier.raw_udp_peers.lock().unwrap().contains(&client_addr));
 
-        // 3) Replies to client_addr still use Mimic framing ("MMC"), NOT raw UDP.
+        // 3) Replies to client_addr still use Mimic framing ("MM"), NOT raw UDP.
         carrier.send_inner(client_addr, b"reply").await.unwrap();
         let (rn, _) = client_sock.recv_from(&mut tmp).await.unwrap();
-        assert!(rn >= 12 && &tmp[0..3] == b"MMC");
+        assert!(rn >= 12 && &tmp[..3] == b"MM\x14");
     }
 
     #[tokio::test]

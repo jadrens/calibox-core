@@ -5,13 +5,13 @@
 // - User-space socket sets SO_NO_CHECK=1 (IPv4) / UDP_NO_CHECK6_TX=1 & UDP_NO_CHECK6_RX=1 (IPv6)
 //   so outgoing skbs carry CHECKSUM_NONE (preventing hardware csum_offset=6 corruption).
 // - Outgoing UDP payload starts with 12-byte control header:
-//     bytes[0..3] = "MMC"
+//     bytes[0..2] = "MM"
+//     bytes[2]    = length of the TCP header in bytes (20, more with options on SYN and SYN|ACK)
 //     bytes[3]    = tcp_flags (SYN=0x02, ACK=0x10, PSH|ACK=0x18, SYN|ACK=0x12, FIN|ACK=0x11)
 //     bytes[4..8] = seq (__be32)
 //     bytes[8..12]= ack_seq (__be32)
 //   Because sizeof(udphdr) [8B] + 12B = 20B == sizeof(tcphdr), tc/egress overwrites those 20 bytes
-//   in-place with a valid 20B TCP header (or 32B doff=8 header when SYN bit 0x02 is set and 12B
-//   options follow at bytes[12..24]) and computes the exact RFC 793 / RFC 8200 TCP checksum.
+//   in-place with a valid TCP header, whose options follow at bytes[12..], and computes the exact RFC 793 / RFC 8200 TCP checksum.
 // - Incoming TCP packets matching target_port_be have their first 20 L4 bytes overwritten in-place
 //   with [8B udphdr (check=0)][12B mimic_rx_hdr: 'M','M', doff_bytes, tcp_flags, seq, ack_seq],
 //   intercepting SYN / SYN+ACK / ACK / PSH|ACK / FIN / RST before the host TCP stack ever sees them
@@ -35,8 +35,8 @@
 static __always_inline __u16 target_port_be(void)
 {
     /* Patched in ELF .text LD_IMM64 before load:
-     * high32 = 0x4D494D43 ("CMIM" LE), low32 = 0xCAFE0000 | port_be_u16 */
-    __u64 v = 0x4D494D43CAFEFFFFULL;
+     * high32 = 0x324D494D ("MIM2" LE), low32 = 0xCAFE0000 | port_be_u16 */
+    __u64 v = 0x324D494DCAFEFFFFULL;
     asm volatile("" : "+r"(v));
     return (__u16)(v & 0xFFFFULL);
 }
@@ -145,21 +145,20 @@ int adtp_mimic_egress(struct __sk_buff *skb)
         __u8 *l4 = (__u8 *)(iph + 1);
         if ((void *)(l4 + 20) > data_end)
             return TC_ACT_UNSPEC;
-        if (l4[8] != 'M' || l4[9] != 'M' || l4[10] != 'C')
+        if (l4[8] != 'M' || l4[9] != 'M')
             return TC_ACT_UNSPEC;
 
+        __u8 header_len = l4[10];
         __u8 tcp_flags = l4[11];
-        __u8 doff = 5;
-        if (tcp_flags & 0x02) {
-            if ((void *)(l4 + 32) > data_end)
-                return TC_ACT_UNSPEC;
-            doff = 8;
-        }
+        if (header_len < 20 || header_len > 60)
+            return TC_ACT_UNSPEC;
 
         __u16 tot_len = bpf_ntohs(iph->tot_len);
         if (tot_len < 40 || tot_len > pkt_len)
             return TC_ACT_UNSPEC;
         __u16 l4_len = tot_len - 20;
+        if (header_len > l4_len)
+            return TC_ACT_UNSPEC;
 
         __be16 sport = ((struct udphdr *)l4)->source;
         __be16 dport = ((struct udphdr *)l4)->dest;
@@ -176,7 +175,7 @@ int adtp_mimic_egress(struct __sk_buff *skb)
         tcph.dest = dport;
         tcph.seq = seq_be;
         tcph.ack_seq = ack_be;
-        tcph.doff = doff;
+        tcph.doff = header_len / 4;
         tcph.fin = (tcp_flags & 0x01) ? 1 : 0;
         tcph.syn = (tcp_flags & 0x02) ? 1 : 0;
         tcph.rst = (tcp_flags & 0x04) ? 1 : 0;
@@ -224,19 +223,16 @@ int adtp_mimic_egress(struct __sk_buff *skb)
         __u8 *l4 = (__u8 *)(ip6h + 1);
         if ((void *)(l4 + 20) > data_end)
             return TC_ACT_UNSPEC;
-        if (l4[8] != 'M' || l4[9] != 'M' || l4[10] != 'C')
+        if (l4[8] != 'M' || l4[9] != 'M')
             return TC_ACT_UNSPEC;
 
+        __u8 header_len = l4[10];
         __u8 tcp_flags = l4[11];
-        __u8 doff = 5;
-        if (tcp_flags & 0x02) {
-            if ((void *)(l4 + 32) > data_end)
-                return TC_ACT_UNSPEC;
-            doff = 8;
-        }
+        if (header_len < 20 || header_len > 60)
+            return TC_ACT_UNSPEC;
 
         __u16 l4_len = bpf_ntohs(ip6h->payload_len);
-        if (l4_len < 20 || (__u32)l4_len + 54 > pkt_len)
+        if (l4_len < header_len || (__u32)l4_len + 54 > pkt_len)
             return TC_ACT_UNSPEC;
 
         __be16 sport = ((struct udphdr *)l4)->source;
@@ -252,7 +248,7 @@ int adtp_mimic_egress(struct __sk_buff *skb)
         tcph.dest = dport;
         tcph.seq = seq_be;
         tcph.ack_seq = ack_be;
-        tcph.doff = doff;
+        tcph.doff = header_len / 4;
         tcph.fin = (tcp_flags & 0x01) ? 1 : 0;
         tcph.syn = (tcp_flags & 0x02) ? 1 : 0;
         tcph.rst = (tcp_flags & 0x04) ? 1 : 0;

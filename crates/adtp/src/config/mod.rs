@@ -42,6 +42,8 @@ pub struct ClientConfig {
     pub ebpf_object: EbpfObject,
     pub tun_name: Option<String>,
     pub tun_ip: Option<TunIpCidr>,
+    /// TCP Fast Open for `adtp-ftcp-*`. Needed on both ends.
+    pub enable_tfo: bool,
     pub enable_zero_rtt: bool,
     pub cipher: CipherSuite,
     /// Transport mode (`fec` default, `retransmit` explicit zero-FEC path).
@@ -102,6 +104,7 @@ impl Default for ClientConfig {
             ebpf_object: EbpfObject::BuiltIn,
             tun_name: None,
             tun_ip: None,
+            enable_tfo: false,
             enable_zero_rtt: true,
             cipher: CipherSuite::None,
             mode: AdtpMode::Fec,
@@ -140,6 +143,7 @@ impl ClientConfig {
             ebpf_object: self.ebpf_object.clone(),
             tun_name: self.tun_name.clone(),
             tun_ip: self.tun_ip,
+            enable_tfo: self.enable_tfo,
             allow_udp_fallback: false,
             bind: self.bind.clone(),
         }
@@ -285,6 +289,8 @@ pub struct ServerConfig {
     pub ebpf_object: EbpfObject,
     pub tun_name: Option<String>,
     pub tun_ip: Option<TunIpCidr>,
+    /// TCP Fast Open for `adtp-ftcp-*`. Needed on both ends.
+    pub enable_tfo: bool,
     /// Accept plain `adtp-udp` packets alongside `adtp-ftcp-driver` on the same UDP port.
     pub allow_udp_fallback: bool,
     pub allow_zero_rtt: bool,
@@ -332,6 +338,7 @@ impl Default for ServerConfig {
             ebpf_object: EbpfObject::BuiltIn,
             tun_name: None,
             tun_ip: None,
+            enable_tfo: false,
             allow_udp_fallback: false,
             allow_zero_rtt: true,
             replay_window_ms: 30_000,
@@ -368,6 +375,7 @@ impl ServerConfig {
             ebpf_object: self.ebpf_object.clone(),
             tun_name: self.tun_name.clone(),
             tun_ip: self.tun_ip,
+            enable_tfo: self.enable_tfo,
             allow_udp_fallback: self.allow_udp_fallback,
             bind: self.bind.clone(),
         }

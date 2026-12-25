@@ -2,6 +2,8 @@
 
 use std::net::{IpAddr, SocketAddr};
 
+use super::fastopen::{COOKIE_OPTION_LEN, Tfo, parse_options};
+
 const IPPROTO_TCP: u8 = 6;
 /// Window scale of SYN and SYN-ACK: 65535 << 9, about 32 MiB.
 pub(crate) const WINDOW_SCALE: u8 = 9;
@@ -11,8 +13,8 @@ pub(crate) const RST: u8 = 0x04;
 pub(crate) const PSH: u8 = 0x08;
 pub(crate) const ACK: u8 = 0x10;
 
-/// Largest header: IPv6 (40) + TCP with SYN options (32).
-const MAX_HEADER: usize = 72;
+/// Largest header: IPv6 (40) + TCP with SYN options (44).
+const MAX_HEADER: usize = 84;
 
 pub(crate) const fn ip_header_len(v6: bool) -> usize {
     if v6 { 40 } else { 20 }
@@ -35,8 +37,9 @@ pub(crate) struct Header {
     pub(crate) ip_id: u16,
     /// IPv6 flow label.
     pub(crate) flow_label: u32,
-    /// MSS option, sent on SYN and SYN-ACK only.
+    /// Options, sent on SYN and SYN-ACK only.
     pub(crate) mss: u16,
+    pub(crate) tfo: Tfo,
 }
 
 /// Encoded headers, to be sent in front of the inner packet.
@@ -87,22 +90,31 @@ fn pseudo_sum(src: IpAddr, dst: IpAddr, tcp_len: usize) -> u64 {
     }
 }
 
-/// MSS, SACK permitted, three NOPs and window scale. Without timestamps, because PAWS would drop
-/// reordered packets.
-pub(crate) fn handshake_options(mss: u16) -> [u8; 12] {
-    let [hi, lo] = mss.to_be_bytes();
-    [2, 4, hi, lo, 4, 2, 1, 1, 1, 3, 3, WINDOW_SCALE]
+/// Options of a SYN or SYN-ACK: MSS, SACK permitted, three NOPs, window scale and Fast Open.
+/// Without timestamps, because PAWS would drop reordered packets.
+pub(crate) fn handshake_options(h: &Header) -> ([u8; 12 + COOKIE_OPTION_LEN], usize) {
+    let [hi, lo] = h.mss.to_be_bytes();
+    let mut out = [0; 12 + COOKIE_OPTION_LEN];
+    out[..12].copy_from_slice(&[2, 4, hi, lo, 4, 2, 1, 1, 1, 3, 3, WINDOW_SCALE]);
+    let (tfo, len) = h.tfo.encode();
+    out[12..].copy_from_slice(&tfo);
+    (out, 12 + len)
 }
 
-/// Encode the headers for `inner` (empty for SYN, SYN-ACK and bare ACK), including the length
-/// prefix and the full TCP checksum. The IPv4 header checksum is left to the kernel, which
+/// Encode the headers for `inner` (empty for SYN-ACK and bare ACK), including the length prefix
+/// (the payload of a SYN brings its own) and the full TCP checksum. The IPv4 header checksum is left to the kernel, which
 /// always writes it for header-included raw sockets.
 pub(crate) fn encode(h: &Header, inner: &[u8]) -> Encoded {
     let mut buf = [0u8; MAX_HEADER];
     let ip = ip_header_len(h.dst.is_ipv6());
     let syn = h.flags & SYN != 0;
-    let tcp_header = if syn { 32 } else { 20 };
-    let prefix = if inner.is_empty() { 0 } else { 2 };
+    let (options, options_len) = if syn {
+        handshake_options(h)
+    } else {
+        ([0; 24], 0)
+    };
+    let tcp_header = 20 + options_len;
+    let prefix = if inner.is_empty() || syn { 0 } else { 2 };
     let tcp_len = tcp_header + prefix + inner.len();
 
     match (h.src.ip(), h.dst.ip()) {
@@ -135,9 +147,7 @@ pub(crate) fn encode(h: &Header, inner: &[u8]) -> Encoded {
     tcp[12] = ((tcp_header / 4) as u8) << 4;
     tcp[13] = h.flags;
     tcp[14..16].copy_from_slice(&u16::MAX.to_be_bytes());
-    if syn {
-        tcp[20..32].copy_from_slice(&handshake_options(h.mss));
-    }
+    tcp[20..tcp_header].copy_from_slice(&options[..options_len]);
     if prefix != 0 {
         tcp[tcp_header..].copy_from_slice(&(inner.len() as u16).to_be_bytes());
     }
@@ -168,6 +178,8 @@ pub(crate) struct Tcp {
     pub(crate) ack: u32,
     pub(crate) flags: u8,
     pub(crate) header_len: usize,
+    pub(crate) mss: Option<u16>,
+    pub(crate) tfo: Tfo,
 }
 
 pub(crate) fn parse_tcp(seg: &[u8]) -> Option<Tcp> {
@@ -176,6 +188,10 @@ pub(crate) fn parse_tcp(seg: &[u8]) -> Option<Tcp> {
     if header_len < 20 || header_len > seg.len() {
         return None;
     }
+    let (mss, tfo) = match h[13] & SYN {
+        0 => (None, Tfo::None),
+        _ => parse_options(&seg[20..header_len]),
+    };
     Some(Tcp {
         src_port: u16::from_be_bytes([h[0], h[1]]),
         dst_port: u16::from_be_bytes([h[2], h[3]]),
@@ -183,6 +199,8 @@ pub(crate) fn parse_tcp(seg: &[u8]) -> Option<Tcp> {
         ack: u32::from_be_bytes([h[8], h[9], h[10], h[11]]),
         flags: h[13],
         header_len,
+        mss,
+        tfo,
     })
 }
 
@@ -254,6 +272,7 @@ mod tests {
             ip_id: 0,
             flow_label: 0,
             mss: if v6 { 1440 } else { 1460 },
+            tfo: Tfo::None,
         }
     }
 
@@ -266,7 +285,8 @@ mod tests {
         };
         let mut tcp = ip.tcp(h.src.port(), h.dst.port(), h.seq, u16::MAX);
         if h.flags & SYN != 0 {
-            tcp = tcp.syn().options_raw(&handshake_options(h.mss)).unwrap();
+            let (options, len) = handshake_options(h);
+            tcp = tcp.syn().options_raw(&options[..len]).unwrap();
         }
         if h.flags & ACK != 0 {
             tcp = tcp.ack(h.ack);
@@ -309,6 +329,25 @@ mod tests {
                     assert_eq!(&tcp[at..], framed);
                     assert!(parse_ip(&ours[..ours.len() - 1]).is_none());
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_syn_carries_the_cookie_and_framed_packets() {
+        for v6 in [false, true] {
+            for tfo in [Tfo::Request, Tfo::Cookie(*b"cookies!")] {
+                let mut h = header(v6, SYN);
+                (h.ack, h.tfo) = (0, tfo);
+                let payload = b"\0\x03one\0\x05three";
+                let ours = packet(&h, payload);
+                assert_eq!(ours, reference(&h, payload));
+                let (_, _, segment) = parse_ip(&ours).unwrap();
+                let tcp = parse_tcp(segment).unwrap();
+                assert_eq!((tcp.mss, tcp.tfo), (Some(h.mss), tfo));
+                let (first, rest) = next_frame(&segment[tcp.header_len..]).unwrap();
+                assert_eq!(first, b"one");
+                assert_eq!(next_frame(rest), Some((&b"three"[..], &b""[..])));
             }
         }
     }

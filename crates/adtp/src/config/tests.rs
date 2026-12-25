@@ -539,3 +539,24 @@ fn multi_socket_and_hop_ports_validation() {
     s.max_paths = 4;
     assert!(s.validate().is_ok());
 }
+
+#[test]
+fn fast_open_belongs_to_fake_tcp() {
+    for (carrier, ok) in [
+        (CarrierKind::FtcpRaw, true),
+        (CarrierKind::FtcpTun, true),
+        (CarrierKind::FtcpDriver, true),
+        (CarrierKind::Udp, false),
+        (CarrierKind::UdpObfs, false),
+    ] {
+        let options = serde_json::json!({ "enable-tfo": true });
+        let mut client: ClientConfig = serde_json::from_value(options.clone()).unwrap();
+        let mut server: ServerConfig = serde_json::from_value(options).unwrap();
+        (client.carrier, server.carrier) = (carrier, carrier);
+        client.obfs_password = (carrier == CarrierKind::UdpObfs).then(|| "x".repeat(16));
+        server.obfs_password = client.obfs_password.clone();
+        assert_eq!(client.validate().is_ok(), ok, "{carrier:?}");
+        assert_eq!(server.validate().is_ok(), ok, "{carrier:?}");
+    }
+    assert!(!ClientConfig::default().enable_tfo && !ServerConfig::default().enable_tfo);
+}

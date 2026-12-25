@@ -49,6 +49,7 @@ mtu:                                  # Packet size of ADTP
 # ebpf-object: built-in               # Only adtp-ftcp-driver. Default: built-in
 # tun-name: adtp0                     # Only adtp-ftcp-tun. Default: chosen automatically
 # tun-ip: '100.127.250.1/30'          # Only adtp-ftcp-tun. Default: a free 100.127.x.1/30
+# enable-tfo: false                   # TCP Fast Open, only adtp-ftcp-*, needed on both ends. Default: false
 max-streams: 256                      # Streams per connection. Default: 256
 max-datagram-size: 1200               # Bytes. Default: 1200
 keepalive-interval-sec: 15            # 5-120. Default: 15

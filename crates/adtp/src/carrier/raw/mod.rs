@@ -146,7 +146,7 @@ impl RawCarrier {
             v6,
             _port: port_fd,
             local_addr,
-            stack: Stack::new(endpoint),
+            stack: Stack::new(endpoint, opts.enable_tfo),
             server,
             source,
             bind,
@@ -192,7 +192,7 @@ impl RawCarrier {
         if due {
             let (ip, _) = sock::probe_route(dst, self.source, &self.bind)?;
             if peers.get(&dst).is_none() {
-                peers.insert_trusted(dst, Flow::client(ip, now));
+                peers.insert_trusted(dst, self.stack.dial(ip, dst, now));
             }
             if let Some(flow) = peers.get(&dst) {
                 flow.route_checked = now;
@@ -251,36 +251,46 @@ impl RawCarrier {
         None
     }
 
-    async fn send_packet(&self, dst: SocketAddr, packet: &[u8]) -> io::Result<()> {
+    /// Send a packet, or several that shall share the SYN of a new connection.
+    async fn send_packets(&self, dst: SocketAddr, mut packets: &[&[u8]]) -> io::Result<()> {
         let dst = canonical(dst);
-        self.check_len(dst, packet.len())?;
-        let now = Instant::now();
-        let outgoing = {
-            let mut peers = self.stack.peers();
-            match self.flow(&mut peers, dst, now)? {
-                Some(flow) => self.stack.send_on(flow, dst, packet, now),
-                // Reset or evicted; the peer's next segment brings the flow back.
-                None => return Ok(()),
-            }
-        };
-        let (h, inner) = match outgoing {
-            Outgoing::Data(h) => (h, packet),
-            Outgoing::Syn(h) => (h, &[][..]),
-            Outgoing::Queued => return Ok(()),
-        };
-        let sent = self
-            .pair(dst)?
-            .send(h.src.ip(), dst, &encode(&h, inner), inner)
-            .await;
-        if let Err(ref e) = sent
-            && e.raw_os_error() != Some(libc::EMSGSIZE)
-            && let Some(flow) = self.stack.peers().get(&dst)
-            && let Some(past) = now.checked_sub(ROUTE_CHECK_INTERVAL)
-        {
-            // The source address may be gone: look again before the next packet.
-            flow.route_checked = past;
+        for packet in packets {
+            self.check_len(dst, packet.len())?;
         }
-        sent
+        while let [first, rest @ ..] = packets {
+            let now = Instant::now();
+            let outgoing = {
+                let mut peers = self.stack.peers();
+                match self.flow(&mut peers, dst, now)? {
+                    Some(flow) => self.stack.send_on(flow, dst, packets, now),
+                    // Reset or evicted; the peer's next segment brings the flow back.
+                    None => return Ok(()),
+                }
+            };
+            let (h, inner) = match &outgoing {
+                Outgoing::Data(h) => (h, *first),
+                Outgoing::Syn(h, payload) => (h, &payload[..]),
+                Outgoing::Queued => return Ok(()),
+            };
+            let sent = self
+                .pair(dst)?
+                .send(h.src.ip(), dst, &encode(h, inner), inner)
+                .await;
+            if let Err(ref e) = sent
+                && e.raw_os_error() != Some(libc::EMSGSIZE)
+                && let Some(flow) = self.stack.peers().get(&dst)
+                && let Some(past) = now.checked_sub(ROUTE_CHECK_INTERVAL)
+            {
+                // The source address may be gone: look again before the next packet.
+                flow.route_checked = past;
+            }
+            sent?;
+            if matches!(outgoing, Outgoing::Syn(..)) {
+                break;
+            }
+            packets = rest;
+        }
+        Ok(())
     }
 
     fn send_segments(&self, dst: SocketAddr, data: &[u8], segment: usize) -> io::Result<()> {
@@ -366,8 +376,8 @@ impl RawCarrier {
                 r = readable(&self.v4) => r?,
                 r = readable(&self.v6) => r?,
                 due = self.stack.due_syns() => {
-                    for h in &due {
-                        self.send_now(h.src.ip(), h.dst, &[(encode(h, b""), b"")]);
+                    for (h, payload) in &due {
+                        self.send_now(h.src.ip(), h.dst, &[(encode(h, payload), payload)]);
                     }
                 }
             }
@@ -437,7 +447,15 @@ impl PacketCarrier for RawCarrier {
     }
 
     fn send_inner<'a>(&'a self, dst: SocketAddr, packet: &'a [u8]) -> CarrierFuture<'a, ()> {
-        Box::pin(self.send_packet(dst, packet))
+        Box::pin(async move { self.send_packets(dst, &[packet]).await })
+    }
+
+    fn syn_room(&self, dst: SocketAddr) -> Option<usize> {
+        self.stack.syn_room(canonical(dst))
+    }
+
+    fn send_first<'a>(&'a self, dst: SocketAddr, packets: &'a [&'a [u8]]) -> CarrierFuture<'a, ()> {
+        Box::pin(self.send_packets(dst, packets))
     }
 
     fn recv_inner<'a>(&'a self, buf: &'a mut [u8]) -> CarrierFuture<'a, (usize, SocketAddr)> {
