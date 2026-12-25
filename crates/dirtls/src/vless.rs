@@ -1500,8 +1500,9 @@ mod addons_tests {
         }
         .validate(false)?;
 
+        let srv_opts = ws_opts.clone();
         let server_task = tokio::spawn(async move {
-            let mut ws_srv = crate::ws::accept_ws(s_raw, &ws_opts).await?;
+            let mut ws_srv = crate::ws::accept_ws(s_raw, &srv_opts).await?;
             let mut got_hdr = vec![0u8; header.len()];
             ws_srv.read_exact(&mut got_hdr).await?;
             assert_eq!(got_hdr, header);

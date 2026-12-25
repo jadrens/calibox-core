@@ -538,6 +538,15 @@ def assert_tcp_suite(socks_port: int, origins: Origins, stream_bytes: int = 2621
             pass
 
 
+def assert_server_first_only(socks_port: int, origins: Origins) -> None:
+    with socks5_tcp(socks_port, HOST, origins.server_first_port) as conn:
+        banner = recv_exact(conn, 28)
+        assert banner == b"220-calibox-interop-banner\r\n", f"bad server-first banner: {banner!r}"
+        probe = b"HELO-probe"
+        conn.sendall(probe)
+        assert recv_exact(conn, 14) == b"ACK:" + probe
+
+
 def assert_vision_tls_suite(socks_port: int, origins: Origins) -> None:
     # 1. Inner TLS 1.3 multi-record echo (128 KiB -> exercises Vision 0x00/0x01 -> 0x02 direct splice).
     blob = os.urandom(131072)
@@ -918,6 +927,7 @@ def execute_pair(
     origins: Origins,
     *,
     tcp: bool = True,
+    server_first_only_tcp: bool = False,
     vision_tls: bool = False,
     udp: bool = True,
     xudp_cone: bool = False,
@@ -927,7 +937,9 @@ def execute_pair(
         _, srv_log = stack.enter_context(run_daemon(srv_spec))
         _, cli_log = stack.enter_context(run_daemon(cli_spec))
         try:
-            if tcp:
+            if server_first_only_tcp:
+                assert_server_first_only(socks_port, origins)
+            elif tcp:
                 assert_tcp_suite(socks_port, origins)
             if vision_tls:
                 assert_vision_tls_suite(socks_port, origins)
@@ -1807,7 +1819,19 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                         if d == "calibox->peer"
                         else (calibox_server(cb, work, sp, cb_in, "udp"), mihomo_client(mh, work, cp, mh_out))
                     )
-                    execute_pair(srv, cli, cp, origins, udp=True)
+                    # Note: mihomo v1.19.36 listeners[].type=hysteria2 omits ReportHandshakeSuccess
+                    # on DIRECT TCP dials (delaying the HY2 0x00 TCP response frame until the origin
+                    # writes downlink bytes, which also deadlocks official HyNetworks/hysteria client
+                    # on client-first TCP). Exercise server-first TCP + full QUIC Datagram UDP when
+                    # mihomo is the HY2 server, and the full TCP + UDP suite when calibox is server.
+                    execute_pair(
+                        srv,
+                        cli,
+                        cp,
+                        origins,
+                        server_first_only_tcp=(d == "calibox->peer"),
+                        udp=True,
+                    )
 
                 return _run
 

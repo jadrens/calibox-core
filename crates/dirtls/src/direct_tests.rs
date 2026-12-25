@@ -302,6 +302,39 @@ async fn reader_enforces_direct_boundary() -> Result<()> {
             .await
             .is_err()
     );
+
+    // Interop with sing-box / Mihomo (sing-vmess): once TLS 1.3 XTLS has been
+    // negotiated via ServerHello on the shared Traffic state, the peer may emit
+    // CommandPaddingDirect right after ClientHello + CCS (or as an empty DIRECT
+    // frame) and send its first ApplicationData (type 23) record raw.
+    let shared_traffic = Traffic::shared();
+    {
+        let mut sink = Vec::new();
+        let mut down_writer = Writer::with(
+            &mut sink,
+            id,
+            Seed::standard(),
+            shared_traffic.clone(),
+            Some(Arc::new(Switch::default())),
+        );
+        down_writer.send(&server_hello(0x1301, true)).await?;
+    }
+    let (mut client, server, _, _) = tunnel().await?;
+    let srv_switch = server.switch();
+    let mut reader = Reader::with(server, id, false, shared_traffic, Some(srv_switch.clone()));
+    let ch = client_hello();
+    client
+        .write_all(&frame(Some(id), CONTINUE, &ch, 16))
+        .await?;
+    client.write_all(&frame(None, DIRECT, &CCS, 8)).await?;
+    client.flush().await?;
+    assert_eq!(reader.read().await?.unwrap(), ch);
+    assert_eq!(reader.read().await?.unwrap(), CCS);
+    assert!(reader.direct() && srv_switch.read.load(Ordering::Acquire));
+    client.switch().write.store(true, Ordering::Release);
+    let raw_finished = record(23, &random(64));
+    client.write_all(&raw_finished).await?;
+    assert_eq!(reader.read().await?.unwrap(), raw_finished);
     Ok(())
 }
 

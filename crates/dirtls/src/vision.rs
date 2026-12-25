@@ -187,6 +187,7 @@ pub struct Records {
     header: [u8; 5],
     have: usize,
     body: usize,
+    seen: bool,
     app: bool,
     invalid: bool,
 }
@@ -216,6 +217,7 @@ impl Records {
             {
                 self.invalid = true;
             }
+            self.seen = true;
             self.app |= kind == 23;
         }
     }
@@ -223,6 +225,13 @@ impl Records {
     /// encrypted records, so the next byte starts TLS 1.3 ciphertext.
     pub fn boundary(&self) -> bool {
         !self.invalid && self.app && self.have == 0 && self.body == 0
+    }
+    /// Whole TLS handshake/CCS records have been parsed up to an exact record
+    /// boundary. Used when a sing-vmess peer (sing-box / Mihomo) emits
+    /// `CommandPaddingDirect` right before its first TLS 1.3 ApplicationData
+    /// record once TLS 1.3 XTLS has already been negotiated.
+    pub fn handshake_boundary(&self) -> bool {
+        !self.invalid && self.seen && self.have == 0 && self.body == 0
     }
 }
 
@@ -479,18 +488,26 @@ impl<R: AsyncRead + Unpin> Reader<R> {
             self.buffer.advance(5);
             let content = self.buffer.split_to(len);
             self.buffer.advance(pad);
-            self.traffic.lock().unwrap().inspect(&content);
+            let xtls = {
+                let mut traffic = self.traffic.lock().unwrap();
+                traffic.inspect(&content);
+                traffic.xtls
+            };
             self.records.scan(&content, false);
             self.padded = command == CONTINUE;
             if command == DIRECT {
                 // The frame must be the last outer plaintext and the inner
-                // stream must sit exactly between two ciphertext records.
+                // stream must sit on a clean TLS record boundary (either after
+                // the first type-23 record as in Xray, or right before the
+                // first type-23 record once TLS 1.3 XTLS is negotiated as in
+                // sing-box and Mihomo).
                 let switch = self
                     .switch
                     .as_ref()
                     .context("Vision direct copy rejected when XTLS is disabled")?;
                 ensure!(
-                    self.buffer.is_empty() && self.records.boundary(),
+                    self.buffer.is_empty()
+                        && (self.records.boundary() || (xtls && self.records.handshake_boundary())),
                     "Vision direct copy outside a TLS record boundary"
                 );
                 switch.read.store(true, Ordering::Release);
