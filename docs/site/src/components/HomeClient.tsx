@@ -20,6 +20,7 @@ const FEATURED_SLUGS = new Set([
   "other/cli",
   "other/benchmarks",
   "other/webapi",
+  "other/flow",
   "other/architecture",
 ]);
 

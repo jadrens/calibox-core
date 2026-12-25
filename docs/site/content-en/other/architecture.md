@@ -1,40 +1,13 @@
 ---
 title: Architecture & Build
-sidebar_position: 4
+sidebar_position: 5
 ---
 
 # Architecture & Build
 
 `calibox-core` is written in Rust 2024 Edition. It consists of 28 crates in `crates/` and the root crate in `src/`. The types that all crates share (`Flow`, `Target`, `Stream`, `Handler`, `Upstream`) are defined in `crates/core`.
 
-## Data Flow
-
-```text
-Client / Kernel
-  ├─ TCP/UDP 53 (enable-dns-hijack) ─► calibox-dns (Fake-IP 198.18.0.0/15, 2001:2::/64)
-  └─ Inbounds / proxy.tun
-       ▼
-     Engine
-       1. Fake-IP or redir-host restore
-       2. Sniffer: domain (HTTP / TLS / QUIC)
-       3. Route rules / LuaJIT, first match, with lookups on demand
-       4. Group resolve (select)
-       5. MITM / capture, if turned on
-       6. Dial, through the dialer-proxy chain; QoS, quota and traffic counters
-       ▼
-     DIRECT | REJECT | Outbounds (http(s) / socks5 / ss / ss2022 / hy2 / vless / adtp / wireguard / tailscale / direct-lab)
-```
-
-In step 3, the engine looks something up only when a connection reaches a rule that needs it:
-
-| Rule needs | What happens |
-| --- | --- |
-| Process, UID, GID or mark | Lookup with eBPF, or in `/proc` |
-| GeoIP, GeoSite or ASN data | Loaded from the file, once |
-| Protocol, or a domain from the sniffer | Detected from the first data of the client |
-| IP of a domain | DNS query, up to 5 s |
-
-[`perf.route`](/docs/config/perf/#perf-route) changes this. The sniffer reads a domain that replaces the destination before step 3. The modes `global` and `direct` skip the rules.
+For the steps of startup, and what connections and DNS queries go through, see [Startup and Traffic Order](/docs/other/flow/).
 
 ## Crate Layering
 

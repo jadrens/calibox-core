@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 380" width="760" height="380" role="img" aria-label="How traffic enters the core">
+<defs><marker id="a0" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 1 L10 5 L0 9 z" fill="#9aa3b2"/></marker></defs>
+<path d="M125 55 C125 79 125 79 125 103" fill="none" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M380 55 C380 82.5 380 82.5 380 110" fill="none" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M635 55 C635 79 635 79 635 103" fill="none" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M125 157 C125 184 163 184 163 211" fill="none" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M380 150 C380 180.5 313 180.5 313 211" fill="none" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M565 157 L565 178 Q565 192 551 192 L504 192 Q490 192 490 206 L490 224 Q490 238 476 238 L418 238" fill="none" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M635 157 C635 184 635 184 635 211" fill="none" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M183 265 C183 294 125 294 125 323" fill="none" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M323 265 C323 294 380 294 380 323" fill="none" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<path d="M635 265 C635 294 635 294 635 323" fill="none" stroke="#9aa3b2" stroke-width="1.2" marker-end="url(#a0)"/>
+<rect x="15" y="1" width="220" height="54" rx="6" fill="#edf3fb" stroke="#7ba4d9" stroke-width="1"/>
+<text x="125" y="24" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#3f6ea8">Proxy inbounds</text>
+<text x="125" y="42" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">SOCKS5, HTTP, SS, VLESS…</text>
+<rect x="270" y="1" width="220" height="54" rx="6" fill="#edf3fb" stroke="#7ba4d9" stroke-width="1"/>
+<text x="380" y="24" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#3f6ea8">tproxy / auto-redirect</text>
+<text x="380" y="42" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">from the Linux firewall</text>
+<rect x="525" y="1" width="220" height="54" rx="6" fill="#edf3fb" stroke="#7ba4d9" stroke-width="1"/>
+<text x="635" y="24" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#3f6ea8">TUN device</text>
+<text x="635" y="42" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">receives IP packets</text>
+<rect x="15" y="103" width="220" height="54" rx="6" fill="#f4f6fa" stroke="#c3ccda" stroke-width="1"/>
+<text x="125" y="126" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#3a4150">Check the user, decrypt</text>
+<text x="125" y="144" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">then read the destination</text>
+<rect x="270" y="110" width="220" height="40" rx="6" fill="#f4f6fa" stroke="#c3ccda" stroke-width="1"/>
+<text x="380" y="134.5" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#3a4150">Get the original destination</text>
+<rect x="525" y="103" width="220" height="54" rx="6" fill="#f4f6fa" stroke="#c3ccda" stroke-width="1"/>
+<text x="635" y="126" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#3a4150">Network stack</text>
+<text x="635" y="144" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">turns packets into connections</text>
+<rect x="88" y="211" width="330" height="54" rx="6" fill="#f3effb" stroke="#a993d8" stroke-width="1"/>
+<text x="253" y="234" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#6b52a8">TCP connection or UDP session</text>
+<text x="253" y="252" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">source, destination, inbound, user</text>
+<rect x="525" y="211" width="220" height="54" rx="6" fill="#f4f6fa" stroke="#c3ccda" stroke-width="1"/>
+<text x="635" y="234" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#3a4150">ICMP ping</text>
+<text x="635" y="252" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">no rules, no proxy</text>
+<rect x="15" y="323" width="220" height="54" rx="6" fill="#fbf3ea" stroke="#d4a87a" stroke-width="1"/>
+<text x="125" y="346" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#99683a">DNS</text>
+<text x="125" y="364" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">see “DNS queries”</text>
+<rect x="270" y="323" width="220" height="54" rx="6" fill="#eaf6f0" stroke="#5fb894" stroke-width="1"/>
+<text x="380" y="346" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#2c7f5c">Engine</text>
+<text x="380" y="364" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">see “Connections”</text>
+<rect x="525" y="323" width="220" height="54" rx="6" fill="#f4f6fa" stroke="#c3ccda" stroke-width="1"/>
+<text x="635" y="346" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="middle" fill="#3a4150">Drop, answer or send</text>
+<text x="635" y="364" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">forward-icmp</text>
+<rect x="495" y="182" width="70" height="20" rx="4" fill="#f7f9fc" stroke="#d5dce8" stroke-width="1"/>
+<text x="530" y="196" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">TCP / UDP</text>
+<rect x="616.1" y="174" width="37.8" height="20" rx="4" fill="#f7f9fc" stroke="#d5dce8" stroke-width="1"/>
+<text x="635" y="188" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">ICMP</text>
+<rect x="125.5" y="284" width="57.1" height="20" rx="4" fill="#f7f9fc" stroke="#d5dce8" stroke-width="1"/>
+<text x="154" y="298" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">port 53</text>
+<rect x="326.2" y="284" width="50.6" height="20" rx="4" fill="#f7f9fc" stroke="#d5dce8" stroke-width="1"/>
+<text x="351.5" y="298" font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" text-anchor="middle" fill="#6d778a">others</text>
+</svg>
