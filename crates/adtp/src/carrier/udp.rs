@@ -118,7 +118,7 @@ impl UdpCarrier {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(super) async fn recv_batch(
         &self,
-        take: impl Fn(&[u8], &mut BytesMut) -> Option<Bytes>,
+        take: impl Fn(&[u8], SocketAddr, &mut BytesMut) -> Option<Bytes>,
     ) -> io::Result<(Bytes, SocketAddr)> {
         if let Some(item) = self.rx_ready.lock().unwrap().pop_front() {
             return Ok(item);
@@ -249,7 +249,7 @@ impl PacketCarrier for UdpCarrier {
         &'a self,
         _buf: &'a mut [u8],
     ) -> CarrierFuture<'a, (Bytes, SocketAddr)> {
-        Box::pin(self.recv_batch(|datagram, slab| {
+        Box::pin(self.recv_batch(|datagram, _, slab| {
             slab.extend_from_slice(datagram);
             Some(slab.split().freeze())
         }))
@@ -330,7 +330,7 @@ fn send_mmsg_segments(
 fn recv_mmsg_batch(
     socket: &UdpSocket,
     batch: &mut UdpRxBatch,
-    take: impl Fn(&[u8], &mut BytesMut) -> Option<Bytes>,
+    take: impl Fn(&[u8], SocketAddr, &mut BytesMut) -> Option<Bytes>,
 ) -> io::Result<Vec<(Bytes, SocketAddr)>> {
     use std::mem::size_of;
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
@@ -396,7 +396,7 @@ fn recv_mmsg_batch(
             batch.slab.reserve(65_536.max(len));
         }
         let start = i * UDP_SLOT;
-        if let Some(packet) = take(&batch.data[start..start + len], &mut batch.slab) {
+        if let Some(packet) = take(&batch.data[start..start + len], addr, &mut batch.slab) {
             out.push((packet, addr));
         }
     }

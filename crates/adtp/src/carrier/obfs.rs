@@ -206,7 +206,7 @@ impl PacketCarrier for ObfsCarrier {
     ) -> CarrierFuture<'a, (Bytes, SocketAddr)> {
         Box::pin(
             self.udp
-                .recv_batch(|datagram, slab| self.codec.open_into(datagram, slab)),
+                .recv_batch(|datagram, _, slab| self.codec.open_into(datagram, slab)),
         )
     }
 }
