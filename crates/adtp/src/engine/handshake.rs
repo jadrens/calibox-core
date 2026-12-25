@@ -5,9 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rand::RngCore;
+use tokio::sync::{mpsc, watch};
 
-use super::pool::PoolInner;
-use super::types::{client_capabilities, now_ms};
+use super::opening::Opening;
+use super::pool::{PoolInner, spawn_client_rx_loop};
+use super::types::{InboundPkt, client_capabilities, now_ms};
 use crate::carrier::PacketCarrier;
 use crate::clock::Instant;
 use crate::config::{CipherSuite, HopPorts};
@@ -23,17 +25,21 @@ use crate::wire::{
 
 /// What the server agreed to, and the carrier it answered on.
 pub(super) struct Handshake {
-    pub(super) cid: u32,
     pub(super) server_hello: ServerHello,
+    pub(super) early_accepted: bool,
     pub(super) peer_addr: SocketAddr,
     pub(super) carrier: Arc<dyn PacketCarrier>,
     pub(super) tx_keys: DirectionKeys,
     pub(super) rx_keys: DirectionKeys,
     pub(super) hop_ports: Option<HopPorts>,
+    /// Feeds the packets of the carrier to the connection.
+    pub(super) inbound_tx: mpsc::UnboundedSender<InboundPkt>,
+    pub(super) inbound_rx: mpsc::UnboundedReceiver<InboundPkt>,
+    pub(super) stop_tx: watch::Sender<bool>,
 }
 
 /// A `CLIENT_HELLO` on its way, with what it takes to read the answer.
-struct Attempt {
+pub(super) struct Attempt {
     cid: u32,
     c_sk: x25519_dalek::StaticSecret,
     early_keys: Option<EarlyKeys>,
@@ -42,6 +48,11 @@ struct Attempt {
 }
 
 impl Attempt {
+    /// The key of early packets. `None` if they are not encrypted.
+    pub(super) fn early_tx(&self) -> Option<&DirectionKeys> {
+        self.early_keys.as_ref().map(|k| &k.c2s_early)
+    }
+
     /// `None` if the packet does not answer this attempt.
     fn open(
         &self,
@@ -78,9 +89,15 @@ impl Attempt {
 }
 
 impl PoolInner {
-    /// Open a carrier and shake hands over it. With `check`, only ask whether the server still
-    /// knows the connection with that ID: it answers if not, and keeps silent if it does.
-    pub(super) async fn handshake(&self, check: Option<u32>) -> Result<Handshake> {
+    /// Open a carrier and shake hands over it, for a connection or for a mere question.
+    ///
+    /// Without `opening` it only asks whether the server still knows the connection with this
+    /// ID. The server answers if not, and keeps silent if it does.
+    pub(super) async fn handshake(
+        &self,
+        cid: u32,
+        mut opening: Option<&mut Opening>,
+    ) -> Result<Handshake> {
         let config = &self.config;
         let hop_ports = config
             .hop_ports
@@ -94,75 +111,135 @@ impl PoolInner {
             ),
             None => config.server_addr,
         };
-        let carrier = self.open_carrier(target).await?;
+        let carrier = match &mut opening {
+            Some(o) => o.during(self.open_carrier(target)).await?,
+            None => self.open_carrier(target).await?,
+        };
+        let packet_size = usize::from(config.mtu.initial)
+            .min(carrier.max_inner_payload(1500, target.is_ipv6()))
+            .saturating_sub(BASE_HDR_LEN);
+        let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        spawn_client_rx_loop(Arc::clone(&carrier), 0, cid, inbound_tx.clone(), stop_rx);
 
         let mut version = config.protocol_version;
         let mut retry_token = Vec::new();
         let mut clock_offset_ms = 0i64;
         let deadline = Instant::now() + config.handshake_timeout();
-        let mut buf = vec![0u8; 65_535];
-        let mut attempts: Vec<Attempt> = Vec::new();
+        // The same packet is sent again if no answer comes, so that the server recognizes it.
+        let mut attempts = vec![self.hello(cid, opening.is_none(), version, 0, &[])?];
+        let mut too_early = Vec::new();
 
         for wait_ms in [200, 350, 600, 900, 1200, 1600, 2000] {
             if Instant::now() >= deadline {
                 break;
             }
-            let attempt = self.hello(check, version, clock_offset_ms, &retry_token)?;
+            let attempt = attempts.last().unwrap();
             carrier.send_inner(target, &attempt.pkt).await?;
-            attempts.push(attempt);
+            if let Some(o) = &mut opening {
+                o.resend(&carrier, target).await?;
+                o.send(attempt, &carrier, target, packet_size).await?;
+            }
 
             let next = (Instant::now() + Duration::from_millis(wait_ms)).min(deadline);
-            while let Ok(Ok((n, src))) =
-                tokio::time::timeout_at(next, carrier.recv_inner(&mut buf)).await
-            {
-                let pkt = &buf[..n];
+            loop {
+                let more = async {
+                    match &mut opening {
+                        Some(o) => o.wait().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let inbound = tokio::select! {
+                    biased;
+                    received = tokio::time::timeout_at(next, inbound_rx.recv()) => match received {
+                        Ok(Some(inbound)) => inbound,
+                        _ => break,
+                    },
+                    served = more => {
+                        served?;
+                        if let Some(o) = &mut opening {
+                            o.send(attempts.last().unwrap(), &carrier, target, packet_size)
+                                .await?;
+                        }
+                        continue;
+                    }
+                };
+                let pkt = &inbound.pkt[..];
                 let Ok(hdr) = PacketHeader::decode(pkt) else {
                     continue;
                 };
-                if !attempts.iter().any(|a| a.cid == hdr.cid) {
+                if hdr.cid != cid {
                     continue;
                 }
                 match hdr.pkt_type {
                     PacketType::VersionNeg => {
-                        if let Ok((_, offer)) = open_version_negotiation(pkt) {
-                            let common = config
-                                .supported_versions
-                                .iter()
-                                .find(|v| offer.supported_versions.contains(v));
-                            version = match common {
-                                Some(v) => *v,
-                                None => {
-                                    return Err(AdtpError::VersionNegotiation(
-                                        offer.supported_versions,
-                                    ));
-                                }
-                            };
-                            break;
+                        let Ok((_, offer)) = open_version_negotiation(pkt) else {
+                            continue;
+                        };
+                        let common = config
+                            .supported_versions
+                            .iter()
+                            .find(|v| offer.supported_versions.contains(v));
+                        match common {
+                            // The answer to an earlier packet.
+                            Some(v) if *v == version => continue,
+                            Some(v) => version = *v,
+                            None => {
+                                return Err(AdtpError::VersionNegotiation(
+                                    offer.supported_versions,
+                                ));
+                            }
                         }
                     }
-                    PacketType::Retry => {
-                        if let Ok((_, retry)) = open_retry_packet(pkt) {
-                            retry_token = retry.retry_token;
-                            clock_offset_ms = retry.server_timestamp_ms as i64 - now_ms() as i64;
-                            break;
-                        }
+                    PacketType::Retry if retry_token.is_empty() => {
+                        let Ok((_, retry)) = open_retry_packet(pkt) else {
+                            continue;
+                        };
+                        retry_token = retry.retry_token;
+                        clock_offset_ms = retry.server_timestamp_ms as i64 - now_ms() as i64;
                     }
                     PacketType::Init if hdr.is_server_hello() => {
-                        let opened = attempts.iter().rev().find_map(|a| a.open(pkt, config.psk));
-                        if let Some((server_hello, tx_keys, rx_keys)) = opened {
-                            return Ok(Handshake {
-                                cid: hdr.cid,
-                                server_hello,
-                                peer_addr: src,
-                                carrier,
-                                tx_keys,
-                                rx_keys,
-                                hop_ports,
-                            });
+                        let opened = attempts
+                            .iter()
+                            .enumerate()
+                            .find_map(|(i, a)| Some((i, a.open(pkt, config.psk)?)));
+                        let Some((index, (server_hello, tx_keys, rx_keys))) = opened else {
+                            continue;
+                        };
+                        for early in too_early {
+                            let _ = inbound_tx.send(early);
                         }
+                        return Ok(Handshake {
+                            // The early packets are sealed for the last one.
+                            early_accepted: server_hello.zero_rtt_accepted
+                                && index + 1 == attempts.len(),
+                            server_hello,
+                            peer_addr: inbound.src,
+                            carrier,
+                            tx_keys,
+                            rx_keys,
+                            hop_ports,
+                            inbound_tx,
+                            inbound_rx,
+                            stop_tx,
+                        });
                     }
-                    _ => {}
+                    // Overtook the SERVER_HELLO.
+                    PacketType::Short if too_early.len() < 64 => {
+                        too_early.push(inbound);
+                        continue;
+                    }
+                    _ => continue,
                 }
+                // The server wants another CLIENT_HELLO.
+                let check_only = opening.is_none();
+                let attempt =
+                    self.hello(cid, check_only, version, clock_offset_ms, &retry_token)?;
+                if let Some(o) = &mut opening {
+                    o.rekey(&attempt)?;
+                }
+                attempts.push(attempt);
+                break;
             }
         }
         Err(AdtpError::HandshakeTimeout)
@@ -170,16 +247,13 @@ impl PoolInner {
 
     fn hello(
         &self,
-        check: Option<u32>,
+        cid: u32,
+        check_only: bool,
         version: u16,
         clock_offset_ms: i64,
         retry_token: &[u8],
     ) -> Result<Attempt> {
         let config = &self.config;
-        let cid = check.unwrap_or_else(|| {
-            let random = rand::thread_rng().next_u32().max(2);
-            config.mode.apply_to_cid(random)
-        });
         let mut client_nonce = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut client_nonce);
         let (c_sk, c_pk) = generate_x25519_keypair();
@@ -193,7 +267,7 @@ impl PoolInner {
             mode: config.mode,
             capabilities: client_capabilities(config),
             retry_token: retry_token.to_vec(),
-            check_only: check.is_some(),
+            check_only,
             early_frames: Vec::new(),
         };
         let plain = config.cipher == CipherSuite::None;

@@ -617,6 +617,14 @@ impl EarlyReplayGuard {
         }
     }
 
+    /// Whether a nonce that was not seen before cannot be recorded because others take the room.
+    pub fn is_full_for(&self, nonce: &[u8; 16]) -> bool {
+        self.current.len() >= self.capacity
+            && !self.current.contains(nonce)
+            && !self.prev1.contains(nonce)
+            && !self.prev2.contains(nonce)
+    }
+
     /// Check timestamp & nonce uniqueness. Returns `Ok(())` if fresh, `Err(AdtpError::Replay)` otherwise.
     pub fn check_and_record(
         &mut self,

@@ -99,6 +99,14 @@ pub(crate) enum VlessAdtpOutbound {
     },
 }
 
+/// A connection to a standard VLESS server, before the stream that the application uses.
+struct RawStandard {
+    stream: Stream,
+    pending_write: Vec<u8>,
+    is_0rtt: bool,
+    early: Option<calibox_adtp::EarlyGate>,
+}
+
 impl VlessAdtpOutbound {
     fn on_network_changed(&self) {
         match self {
@@ -966,7 +974,8 @@ impl Outbound {
         std: &StandardOutbound,
         tcp: Option<&Flow>,
         defer_vless_header: bool,
-    ) -> Result<(Stream, Vec<u8>, bool)> {
+    ) -> Result<RawStandard> {
+        let mut early = None;
         let mut stream: Stream = if let Some(xhttp) = &std.xhttp {
             xhttp
                 .open(Arc::new(XhttpDial {
@@ -981,7 +990,9 @@ impl Outbound {
                 self.dialer.is_none(),
                 "ADTP outbound does not support dialer-proxy"
             );
-            Box::new(self.open_vless_adtp_stream(adtp).await?)
+            let stream = self.open_vless_adtp_stream(adtp).await?;
+            early = Some(stream.early_gate());
+            Box::new(stream)
         } else {
             self.dial().await?
         };
@@ -1001,11 +1012,21 @@ impl Outbound {
         }
         if defer_vless_header {
             let header = vless::encode_request_standard(self.id, tcp)?;
-            return Ok((stream, header, is_0rtt));
+            return Ok(RawStandard {
+                stream,
+                pending_write: header,
+                is_0rtt,
+                early,
+            });
         }
         let mut vstream = vless::VlessStream::raw(stream);
         vless::request_standard(&mut vstream, self.id, tcp).await?;
-        Ok((vstream.into_raw()?, Vec::new(), is_0rtt))
+        Ok(RawStandard {
+            stream: vstream.into_raw()?,
+            pending_write: Vec::new(),
+            is_0rtt,
+            early,
+        })
     }
 
     async fn open_standard_stream(
@@ -1013,8 +1034,8 @@ impl Outbound {
         std: &StandardOutbound,
         tcp: Option<&Flow>,
     ) -> Result<vless::VlessStream> {
-        let (stream, _, _) = self.open_standard_raw(std, tcp, false).await?;
-        Ok(vless::VlessStream::raw(stream))
+        let raw = self.open_standard_raw(std, tcp, false).await?;
+        Ok(vless::VlessStream::raw(raw.stream))
     }
 
     pub(crate) async fn open_mux(&self) -> Result<(vless::VlessStream, Option<Seed>)> {
@@ -1290,30 +1311,31 @@ impl Handler for Outbound {
             }
             OutboundMode::Standard(std) => {
                 let defer = std.ws.as_ref().is_some_and(|w| w.max_early_data > 0);
-                let (stream, pending_write, is_0rtt) =
+                let raw =
                     timeout(HANDSHAKE, self.open_standard_raw(std, Some(&flow), defer)).await??;
-                let retry: Option<vless::StandardRetryFn> = if is_0rtt {
+                let retry: Option<vless::StandardRetryFn> = if raw.is_0rtt {
                     let node = self.clone();
                     let std_cloned = std.clone();
                     let flow_cloned = flow.clone();
                     Some(Box::new(move || {
                         Box::pin(async move {
-                            let (stream, _, _) = timeout(
+                            let raw = timeout(
                                 HANDSHAKE,
                                 node.open_standard_raw(&std_cloned, Some(&flow_cloned), false),
                             )
                             .await??;
-                            Ok(stream)
+                            Ok(raw.stream)
                         })
                     }))
                 } else {
                     None
                 };
-                Ok(Box::new(vless::StandardClientStream::with_options(
-                    stream,
-                    pending_write,
-                    retry,
-                )))
+                let stream =
+                    vless::StandardClientStream::with_options(raw.stream, raw.pending_write, retry);
+                Ok(match raw.early {
+                    Some(gate) => Box::new(gate.watch(stream)),
+                    None => Box::new(stream),
+                })
             }
         }
     }

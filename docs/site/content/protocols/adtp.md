@@ -52,8 +52,8 @@ ADTP（Adaptive Datagram Transport Protocol，`calibox-adtp`）是一种低延�
 
 ![ADTP 握手时序与双模式硬隔离](/diagrams/adtp-lifecycle.svg)
 
-1. Fake-TCP 三次握手，仅用于 `adtp-ftcp-*`．客户端发送 32B 的 `SYN`，携带 MSS、SACK Permitted 和 Window Scale 选项，不含 Timestamp．服务端以相同的选项回复 `SYN+ACK`．客户端随后发送 20B 的 `ACK|PSH`，同时捎带 ADTP 0-RTT `CLIENT_HELLO`．
-2. 0-RTT 防重放校验．服务端检查 `|server_now_ms - client_ts_ms| <= replay-window-ms`（默认为 `30000 ms`），并对 `client_nonce` 查重．命中重放或时钟超差时，服务端丢弃早期帧．此时若 PSK 合法，则返回含 `retry_token` 的无状态 `RETRY`，要求客户端以 1-RTT 重试．
+1. Fake-TCP 三次握手，仅用于 `adtp-ftcp-*`．客户端发送 32B 的 `SYN`，携带 MSS、SACK Permitted 和 Window Scale 选项，不含 Timestamp．服务端以相同的选项回复 `SYN+ACK`．客户端随后发送 20B 的 `ACK|PSH`，同时捎带 ADTP `CLIENT_HELLO`．
+2. 防重放校验．服务端检查 `|server_now_ms - client_ts_ms| <= replay-window-ms`（默认为 `30000 ms`），并对 `client_nonce` 查重．命中重放、时钟超差或查重缓存已满时，服务端返回含 `retry_token` 的无状态 `RETRY`，客户端多用一个 RTT 重试．同一 `CLIENT_HELLO` 因丢包重发时，服务端重发相同的 `SERVER_HELLO`．
 3. 保活与异常 RST．连接空闲超过 `keepalive-interval-sec`（默认为 `15s`）时，发送最小的 `PING` 帧以推进 `tcp.seq`/`ack`．收到窗口外的异常 `RST` 时不会立即销毁会话，而是触发 `PATH_CHALLENGE` 探活，或沿用原 `conn_id` 重建外层四元组．
 4. 进程被强制终止后的回收．在 Linux 6.6+ 上，`adtp-ftcp-driver` 通过 `BPF_LINK_CREATE` 将 eBPF 程序绑定到 fd，fd 关闭时自动卸载．`adtp-ftcp-tun` 使用 `NFT_TABLE_F_OWNER`，Netlink fd 关闭时自动删表．`adtp-ftcp-raw` 同样如此．
 
@@ -68,6 +68,26 @@ ADTP（Adaptive Datagram Transport Protocol，`calibox-adtp`）是一种低延�
 服务端完全不可达时不会关闭连接，因此几秒的中断不影响已打开的流，直到 `idle-timeout-sec` 为止．设备的网络发生变化时，客户端立即检查所有连接．
 
 `adtp-ftcp-tun` 指定了网卡名或地址时只能有一条连接，此时在 10 秒无回应后关闭．
+
+### 首包数据（0-RTT）
+
+需要新建连接时，流不等握手完成就加入该连接，多个流共用同一次握手．部分数据紧跟 `CLIENT_HELLO` 发出，因此首次访问网站与使用已有连接的 RTT 数相同：
+
+| 首次访问，到收到目标的第一个回复 | 无首包数据 | 有首包数据 |
+| --- | :---: | :---: |
+| `adtp-udp`、`adtp-udp-obfs` | 2 RTT | 1 RTT |
+| `adtp-ftcp-*`（含 Fake-TCP 握手） | 3 RTT | 2 RTT |
+
+首包数据可能被录下并重放，因此只有以下内容可以提前发出，总共不超过 10 个包：
+
+- 以 TLS `ClientHello` 开头的流．重放者无法继续该 TLS 握手．
+- UDP 数据报．UDP 应用本来就要处理重复的数据报．
+
+其他数据等握手完成后再发送，例如 HTTP 明文请求．等待服务端先说话的协议（SSH、SMTP）不受影响．
+
+服务端按 `client_nonce` 拒绝重放．重启后它不知道之前收到过什么，因此在启动后的 `replay-window-ms` 内不接受首包数据，由客户端在握手后重发，不会丢失或重复．多台服务器共用同一个 PSK 时彼此不知道对方收到的 nonce，录下的首包可以在另一台上重放一次．不能接受时请在服务端关闭 [`allow-zero-rtt`](#fu-wu-duan-pei-zhi)．
+
+客户端在握手完成前就向应用报告连接成功．服务器无法访问时，应用看到的是连接中断；此后的流会等待握手结果，直到恢复．
 
 ## 核心机制
 

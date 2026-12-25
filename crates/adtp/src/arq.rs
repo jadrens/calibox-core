@@ -461,6 +461,18 @@ impl ArqSender {
         pn
     }
 
+    /// Continue the numbers of packets that were sent before this sender existed.
+    pub fn start_at_pn(&mut self, pn: u64) {
+        self.next_pn = pn;
+    }
+
+    /// Wait for the answer from `now` on, not from when the last packet was sent.
+    pub fn restart_tlp(&mut self, now: Instant) {
+        if self.last_ack_eliciting_sent.is_some() {
+            self.last_ack_eliciting_sent = Some(now);
+        }
+    }
+
     pub fn next_pn(&self) -> u64 {
         self.next_pn
     }

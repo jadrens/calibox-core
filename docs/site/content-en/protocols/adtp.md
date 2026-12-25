@@ -42,8 +42,8 @@ Fake-TCP data packets always use `Data Offset = 5`, a 20B header without the TCP
 
 ![ADTP handshake and dual-mode isolation](/diagrams/en/adtp-lifecycle.svg)
 
-1. `adtp-ftcp-*` starts with a Fake-TCP 3-way handshake. `SYN` and `SYN+ACK` are 32B each and carry no TS. The final `ACK|PSH` has a 20B header and piggybacks the 0-RTT `CLIENT_HELLO`.
-2. The server checks 0-RTT data for replays. It verifies `|server_now_ms - client_ts_ms| <= replay-window-ms` (default `30000 ms`) and deduplicates `client_nonce`. A replay receives a stateless `RETRY`, and the handshake completes in 1-RTT.
+1. `adtp-ftcp-*` starts with a Fake-TCP 3-way handshake. `SYN` and `SYN+ACK` are 32B each and carry no TS. The final `ACK|PSH` has a 20B header and carries the `CLIENT_HELLO`.
+2. The server checks for replays. It verifies `|server_now_ms - client_ts_ms| <= replay-window-ms` (default `30000 ms`) and deduplicates `client_nonce`. After a replay, a clock difference or with a full nonce cache, it answers with a stateless `RETRY`, and the client tries again, which takes one more RTT. If a lost `CLIENT_HELLO` is sent again, the server repeats the same `SERVER_HELLO`.
 3. `PING` frames advance `tcp.seq`/`ack` after `keepalive-interval-sec` (default `15s`). An out-of-window RST triggers `PATH_CHALLENGE` or a rebuild of the outer 4-tuple. `conn_id` is preserved.
 4. Kernel state is cleaned up after a crash. `adtp-ftcp-driver` detaches through its `BPF_LINK_CREATE` fd (Linux 6.6+). `adtp-ftcp-tun` and `adtp-ftcp-raw` drop their tables through `NFT_TABLE_F_OWNER`.
 
@@ -58,6 +58,26 @@ A server that restarted does not know its old connections and silently drops the
 While the server cannot be reached at all, nothing is closed. An outage of a few seconds therefore does not affect open streams, until `idle-timeout-sec` ends them. When the network of the device changes, the client checks all connections at once.
 
 An `adtp-ftcp-tun` client with a fixed interface name or address can only have one connection. It closes that connection after 10 seconds without an answer.
+
+### Data in the First Flight (0-RTT)
+
+When a new connection is needed, a flow joins it before the handshake is complete, and several flows share one handshake. Some data goes out right behind the `CLIENT_HELLO`, so the first visit to a website takes as many round trips as one over an open connection:
+
+| First visit, until the first answer of the target | Without early data | With early data |
+| --- | :---: | :---: |
+| `adtp-udp`, `adtp-udp-obfs` | 2 RTT | 1 RTT |
+| `adtp-ftcp-*` (with the Fake-TCP handshake) | 3 RTT | 2 RTT |
+
+Someone could record this data and send it again, so only the following goes out early, in at most 10 packets:
+
+- Streams that start with a TLS `ClientHello`. Whoever repeats one cannot continue that TLS handshake.
+- UDP datagrams. UDP applications have to cope with duplicates anyway.
+
+Everything else waits for the handshake, such as a plain HTTP request. Protocols in which the server speaks first (SSH, SMTP) are not affected.
+
+The server recognizes replays by their `client_nonce`. After a restart it does not know what it received before, so it refuses early data for `replay-window-ms`. The client then sends it again after the handshake. Nothing is lost or duplicated. Servers that share a PSK do not know each other's nonces, so a recorded first flight can be replayed once to another one. If you cannot accept that, turn off [`allow-zero-rtt`](#server-configuration) on the servers.
+
+The client tells applications that they are connected before the handshake is complete. If the server cannot be reached, they see a connection that breaks. Later flows wait for the result of the handshake until it works again.
 
 ## Core Mechanisms
 
