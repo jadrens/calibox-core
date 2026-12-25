@@ -37,10 +37,11 @@ async fn run_controller(
 | `fn set_dialer(&self, name: &str, choice: Option<&str>) -> Result<(), ControlError>` | 设置单个出站的上游，传 None 恢复配置默认值 |
 | `fn flush_fakeip(&self) -> Result<(), ControlError>` | 通知运行时清空 Fake-IP 映射 |
 
-以下两个可选方法由根引擎实现。
+以下可选方法有默认实现（默认返回 Unsupported），由根引擎按需覆盖：
 
 - `fn patch_configs(&self, patch: Value) -> Result<(), ControlError>` 接收 JSON 对象。用 `serde_json::from_value` 转成派生 `Deserialize` 且标注 `#[serde(rename_all = "kebab-case")]` 的局部配置类型，校验后整体应用。
 - `fn close_connections(&self, id: Option<&str>) -> Result<(), ControlError>` 接收单条连接 ID，`None` 表示全部。
+- `fn unselect(&self, group: &str) -> Result<(), ControlError>` 解除自动策略组（url-test / fallback）的手动固定选择（fixed），恢复自动选路。
 
 `Value` 是 `serde_json::Value`，`Result` 是标准库类型。配置及节点快照仅提供面板公开字段。控制器对两者再按字段和类型过滤，包括 tun 和 history 内的字段。规则、连接和流量快照由主程序直接生成公开数据。主程序负责域名保留、Fake-IP 还原、路由匹配和出站选择。本模块不依赖平台进程查询接口。
 
@@ -57,7 +58,7 @@ async fn run_controller(
 | `PUT /dialers/{name}`、`DELETE /dialers/{name}` | 发送 `{"name":"组名或授权成员"}` 覆盖上游，DELETE 恢复默认值 |
 | `PUT /proxies/{name}`、`DELETE /proxies/{name}` | 用 `{"name":"DIRECT"}` 选择成员（对 `Selector` 持久化，对 `URLTest`/`Fallback` 固定成员，对 `LoadBalance` 返回 400）；`DELETE` 解除 `URLTest`/`Fallback` 的手动固定。组不存在返回 404，成员无效返回 400。路径段按 UTF-8 百分号编码，斜杠编码为 `%2F` |
 | `GET /users` | 全局用户公开统计、额度、活动会话数 |
-| `GET /proxies/{name}/delay`、`GET /group/{name}/delay` | `url` 必填，`timeout` 默认 5000 ms，范围 1–60000，`expected` 可指定状态码或区间。保留最近十次 history，失败记 0；测组时同步写入解析后的叶节点 |
+| `GET /proxies/{name}/delay`、`GET /group/{name}/delay` | 单节点和非自动组的 `url` 必填；自动策略组（`URLTest`/`Fallback`/`LoadBalance`）调 `/group/{name}/delay` 时可省略 `url` 以复用组配置的 `url`、`timeout` 与 `expected-status`（并对 `URLTest`/`Fallback` 解除 `fixed`）。`timeout` 默认 5000 ms，范围 1–60000，`expected` 可指定状态码或区间。保留最近十次 history，失败记 0；测组时同步写入解析后的叶节点 |
 | `GET /logs`、`GET /memory` | HTTP 流或 WebSocket。日志支持 `level` 过滤（省略时默认取当前运行态 `log-level`），内存提供 `inuse` 和 `oslimit` |
 | `GET /dns/query?name=localhost&type=A`、`POST /cache/dns/flush` | 查询内置解析器、清普通解析和引导缓存，保留 Fake-IP 租约 |
 | `PUT /configs`、`POST /restart` | 加载配置、进程内重启（响应附带 `Connection: close`） |
