@@ -103,6 +103,9 @@ impl ConnDriver {
             self.largest_rx_pn = full_pn;
         }
         self.last_activity = now;
+        if let Some(live) = &mut self.liveness {
+            live.heard();
+        }
         if !self.paths.is_enabled() && src != self.peer_addr {
             self.update_peer_addr(src);
         }
@@ -277,6 +280,7 @@ impl ConnDriver {
                 }
             }
             Frame::Close { .. } => {
+                self.close_reason = "closed by the peer";
                 self.closed = true;
             }
             Frame::RetxAck {

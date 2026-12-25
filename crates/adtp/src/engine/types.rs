@@ -201,6 +201,10 @@ pub(super) enum ConnCommand {
     SendDatagram(Bytes),
     SetDial(i8),
     MigratePeer(SocketAddr),
+    /// Make the peer answer, to learn whether it is still there.
+    Probe,
+    /// End a connection the peer does not have any more, without telling it.
+    Abandon(&'static str),
     Close {
         code: u64,
         reason: String,

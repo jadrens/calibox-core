@@ -99,6 +99,22 @@ pub(crate) enum VlessAdtpOutbound {
     },
 }
 
+impl VlessAdtpOutbound {
+    fn on_network_changed(&self) {
+        match self {
+            Self::Static { pool, .. } => pool.on_network_changed(),
+            // Being resolved right now: its pool is new, or about to be used.
+            Self::Dynamic { cached, .. } => {
+                if let Ok(entry) = cached.try_lock()
+                    && let Some(entry) = &*entry
+                {
+                    entry.pool.on_network_changed();
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn prepare_vless_adtp_client_config(
     mut cfg: calibox_adtp::ClientConfig,
     server_addr: SocketAddr,
@@ -122,32 +138,13 @@ pub(crate) fn prepare_vless_adtp_client_config(
     Ok(cfg)
 }
 
-fn build_vless_adtp_pool_for_prepared(
-    cfg: calibox_adtp::ClientConfig,
-    bind: &calibox_transport::net::BindOptions,
-) -> Result<Arc<calibox_adtp::ClientPool>> {
-    if !bind.is_empty() && cfg.carrier == calibox_adtp::CarrierKind::Udp {
-        let raw = calibox_transport::net::udp_socket_with_bind(cfg.server_addr.is_ipv4(), bind)?;
-        if cfg.sockets <= 1 && cfg.hop_interval_sec == 0 && cfg.max_pool_connections <= 1 {
-            calibox_transport::net::tune_udp_socket(&raw, 2 * 1024 * 1024);
-            let socket = tokio::net::UdpSocket::from_std(raw)?;
-            let carrier = Arc::new(calibox_adtp::carrier::udp::UdpCarrier::from_socket(socket));
-            return Ok(Arc::new(calibox_adtp::ClientPool::with_carrier(
-                cfg, carrier,
-            )?));
-        }
-        drop(raw);
-    }
-    Ok(Arc::new(calibox_adtp::ClientPool::new(cfg)?))
-}
-
 fn build_vless_adtp_pool_for_addr(
     cfg: calibox_adtp::ClientConfig,
     server_addr: SocketAddr,
     bind: &calibox_transport::net::BindOptions,
 ) -> Result<Arc<calibox_adtp::ClientPool>> {
     let prepared = prepare_vless_adtp_client_config(cfg, server_addr, bind)?;
-    build_vless_adtp_pool_for_prepared(prepared, bind)
+    Ok(Arc::new(calibox_adtp::ClientPool::new(prepared)?))
 }
 
 #[derive(Clone)]
@@ -360,7 +357,7 @@ impl Outbound {
                         let target = cfg.server_addr;
                         let prepared =
                             prepare_vless_adtp_client_config(cfg.clone(), target, &bind)?;
-                        *pool = build_vless_adtp_pool_for_prepared(prepared.clone(), &bind)?;
+                        *pool = Arc::new(calibox_adtp::ClientPool::new(prepared.clone())?);
                         *cfg = prepared;
                     } else {
                         cfg.bind = bind.clone();
@@ -1414,5 +1411,10 @@ impl Handler for Outbound {
     fn on_network_changed(&self) {
         self.tunnels.evict_all();
         self.adtp_udp.evict_all();
+        if let OutboundMode::Standard(std) = &self.mode
+            && let Some(adtp) = &std.adtp
+        {
+            adtp.on_network_changed();
+        }
     }
 }

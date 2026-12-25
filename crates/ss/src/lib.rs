@@ -337,6 +337,22 @@ pub(crate) enum AdtpOutbound {
     },
 }
 
+impl AdtpOutbound {
+    fn on_network_changed(&self) {
+        match self {
+            Self::Static(pool) => pool.on_network_changed(),
+            // Being resolved right now: its pool is new, or about to be used.
+            Self::Dynamic { cached, .. } => {
+                if let Ok(entry) = cached.try_lock()
+                    && let Some(entry) = &*entry
+                {
+                    entry.pool.on_network_changed();
+                }
+            }
+        }
+    }
+}
+
 fn prepare_adtp_client_config(
     mut adtp_cfg: calibox_adtp::ClientConfig,
     server_addr: SocketAddr,
@@ -407,25 +423,7 @@ fn build_adtp_pool_for_addr(
     bind: &calibox_transport::net::BindOptions,
 ) -> Result<Arc<calibox_adtp::ClientPool>> {
     let adtp_cfg = prepare_adtp_client_config(adtp_cfg, server_addr, bind)?;
-    let pool = if !bind.is_empty() && adtp_cfg.carrier == calibox_adtp::CarrierKind::Udp {
-        let raw =
-            calibox_transport::net::udp_socket_with_bind(adtp_cfg.server_addr.is_ipv4(), bind)?;
-        if adtp_cfg.sockets <= 1
-            && adtp_cfg.hop_interval_sec == 0
-            && adtp_cfg.max_pool_connections <= 1
-        {
-            calibox_transport::net::tune_udp_socket(&raw, 2 * 1024 * 1024);
-            let socket = tokio::net::UdpSocket::from_std(raw)?;
-            let carrier = Arc::new(calibox_adtp::carrier::udp::UdpCarrier::from_socket(socket));
-            calibox_adtp::ClientPool::with_carrier(adtp_cfg, carrier)?
-        } else {
-            drop(raw);
-            calibox_adtp::ClientPool::new(adtp_cfg)?
-        }
-    } else {
-        calibox_adtp::ClientPool::new(adtp_cfg)?
-    };
-    Ok(Arc::new(pool))
+    Ok(Arc::new(calibox_adtp::ClientPool::new(adtp_cfg)?))
 }
 
 struct Endpoint {
@@ -996,6 +994,12 @@ impl Handler for Client {
         };
         Ok(Some(session))
     }
+
+    fn on_network_changed(&self) {
+        if let Some(adtp) = &self.endpoint.adtp {
+            adtp.on_network_changed();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1160,7 +1164,7 @@ mod tests {
         )?;
         assert_eq!(prepared_static.carrier_options().bind, udp_bind);
 
-        // 2. Static sync outbound (UDP with ONLY routing_mark, interface = None) must invoke udp_socket_with_bind
+        // 2. Static sync outbound (UDP with only a routing mark)
         let static_udp_proxy: Proxy = serde_json::from_value(serde_json::json!({
             "server": "127.0.0.1",
             "port": 443,
@@ -1172,26 +1176,11 @@ mod tests {
             }
         }))?;
         let mark_only = BindOptions::default().with_routing_mark(Some(0x1234));
-        match build_client(
-            "ss2022",
-            static_udp_proxy,
-            None,
-            None,
-            None,
-            mark_only.clone(),
-        ) {
-            Ok(_) => {}
-            Err(err) => {
-                // Unprivileged Linux returns EPERM from SO_MARK inside udp_socket_with_bind,
-                // confirming udp_socket_with_bind was invoked even with interface = None.
-                let io_err = err.downcast_ref::<std::io::Error>();
-                assert_eq!(
-                    io_err.map(std::io::Error::kind),
-                    Some(std::io::ErrorKind::PermissionDenied),
-                    "unexpected error when binding SS ADTP UDP with routing_mark only: {err:#}"
-                );
-            }
-        }
+        let client_udp = build_client("ss2022", static_udp_proxy, None, None, None, mark_only)?;
+        assert!(matches!(
+            client_udp.endpoint.adtp,
+            Some(AdtpOutbound::Static(_))
+        ));
 
         // 3. Static sync outbound (Fake-TCP mimic with routing_mark + ipv4) succeeds and preserves bind
         let static_mimic_proxy: Proxy = serde_json::from_value(serde_json::json!({

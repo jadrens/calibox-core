@@ -204,6 +204,8 @@ pub struct StreamState {
     // Lifecycle
     pub reset_error: Option<u64>,
     pub conn_closed: bool,
+    /// Why, for the error that readers and writers get.
+    pub close_reason: &'static str,
     pub handle_dropped: bool,
     pub deficit: usize,
 }
@@ -245,6 +247,7 @@ impl StreamState {
             write_waker: None,
             reset_error: None,
             conn_closed: false,
+            close_reason: "",
             handle_dropped: false,
             deficit: 0,
         }
@@ -676,8 +679,8 @@ impl AsyncRead for AdtpStream {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
                 format!(
-                    "adtp connection closed before stream {} finished",
-                    st.stream_id
+                    "adtp connection closed before stream {} finished: {}",
+                    st.stream_id, st.close_reason
                 ),
             )));
         }
@@ -699,7 +702,7 @@ impl AsyncWrite for AdtpStream {
         if st.conn_closed {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
-                "adtp connection closed",
+                format!("adtp connection closed: {}", st.close_reason),
             )));
         }
         if let Some(code) = st.reset_error {
@@ -742,7 +745,7 @@ impl AsyncWrite for AdtpStream {
         if st.conn_closed {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
-                "adtp connection closed",
+                format!("adtp connection closed: {}", st.close_reason),
             )));
         }
         st.flush_requested = true;
@@ -1321,10 +1324,11 @@ impl StreamMuxer {
     }
 
     /// Mark all streams as closed and wake all pending readers/writers.
-    pub fn close_all(&mut self) {
+    pub fn close_all(&mut self, reason: &'static str) {
         for s in self.streams.values() {
             let mut st = s.lock().unwrap();
             st.conn_closed = true;
+            st.close_reason = reason;
             if let Some(w) = st.read_waker.take() {
                 w.wake();
             }
@@ -1604,7 +1608,7 @@ mod tests {
         mux.on_stream_frame(4, 0, true, Bytes::from_static(b"complete"));
         let mut cut = accept_rx.try_recv().unwrap();
         let mut done = accept_rx.try_recv().unwrap();
-        mux.close_all();
+        mux.close_all("test");
 
         let mut buf = Vec::new();
         let err = cut.read_to_end(&mut buf).await.unwrap_err();

@@ -304,6 +304,8 @@ pub const EXT_RETRY_TOKEN: u16 = 0x0009;
 pub const EXT_SERVER_PARAMS: u16 = 0x000A;
 pub const EXT_ECHO_VERSION: u16 = 0x000B;
 pub const EXT_CLIENT_VERSION: u16 = 0x000C;
+/// Empty. The `CLIENT_HELLO` opens nothing, see `ClientHello::check_only`.
+pub const EXT_CHECK_ONLY: u16 = 0x000D;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExtTlv {
@@ -501,6 +503,8 @@ pub struct ClientHello {
     pub mode: AdtpMode,
     pub capabilities: Capabilities,
     pub retry_token: Vec<u8>,
+    /// Only asks whether the server still knows the connection ID. It answers if it does not.
+    pub check_only: bool,
     pub early_frames: Vec<Frame>,
 }
 
@@ -565,6 +569,9 @@ fn build_client_hello_tlvs(ch: &ClientHello) -> Vec<ExtTlv> {
     tlvs.push(ExtTlv::new(EXT_CAPABILITIES, cap_bytes));
     if !ch.retry_token.is_empty() {
         tlvs.push(ExtTlv::new(EXT_RETRY_TOKEN, ch.retry_token.clone()));
+    }
+    if ch.check_only {
+        tlvs.push(ExtTlv::new(EXT_CHECK_ONLY, Vec::new()));
     }
     tlvs
 }
@@ -730,6 +737,7 @@ pub fn open_client_hello(
             mode,
             capabilities,
             retry_token,
+            check_only: find_ext(&tlvs, EXT_CHECK_ONLY).is_some(),
             early_frames,
         },
     ))
@@ -1754,6 +1762,7 @@ mod tests {
             mode: AdtpMode::Fec,
             capabilities: Capabilities::default(),
             retry_token: Vec::new(),
+            check_only: true,
             early_frames: vec![Frame::Ping],
         };
         // cipher=none + PSK MAC

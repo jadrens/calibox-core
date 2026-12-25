@@ -48,6 +48,18 @@ Fake-TCP data packets always use `Data Offset = 5`, a 20B header without the TCP
 3. `PING` frames advance `tcp.seq`/`ack` after `keepalive-interval-sec` (default `15s`). An out-of-window RST triggers `PATH_CHALLENGE` or a rebuild of the outer 4-tuple. `conn_id` is preserved.
 4. Kernel state is cleaned up after a crash. `adtp-ftcp-driver` detaches through its `BPF_LINK_CREATE` fd (Linux 6.6+). `adtp-ftcp-tun` and `adtp-ftcp-raw` drop their tables through `NFT_TABLE_F_OWNER`.
 
+### Detecting a Dead Connection
+
+A server that restarted does not know its old connections and silently drops their packets, because any answer would show a prober that something listens there. The client finds out by asking:
+
+1. When its packets get no answer, the client sends two more `PING` frames within about 1 second. On paths with a high RTT it waits longer, up to 5 seconds.
+2. If there is still no answer, new streams use a new connection. The client also sends a `CLIENT_HELLO` with the old connection ID and the `CHECK_ONLY` extension. It passes the same authentication and replay checks as any handshake. The server stays silent if it knows the ID. Otherwise it answers, without opening a connection.
+3. The answer closes the old connection, and its streams fail at once. The old connection is also closed if a new one works while the old one still gets no answer.
+
+While the server cannot be reached at all, nothing is closed. An outage of a few seconds therefore does not affect open streams, until `idle-timeout-sec` ends them. When the network of the device changes, the client checks all connections at once.
+
+An `adtp-ftcp-tun` client with a fixed interface name or address can only have one connection. It closes that connection after 10 seconds without an answer.
+
 ## Core Mechanisms
 
 **FEC mode** (`cid & 1 == 0`) is driven by `UtilityOptimizer(x, y, dial)` and uses a sliding window of random linear codes over GF(2⁸). `FEC_ACK` reports physically received ranges and FEC-recovered ranges separately. Streams also use low-rate ARQ, while `DATAGRAM` is never retransmitted. On links that stay clean, redundancy converges to `~0%`, even at `dial: -100`.

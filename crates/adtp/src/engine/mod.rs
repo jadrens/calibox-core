@@ -11,7 +11,9 @@
 mod connection;
 mod controller;
 mod driver;
+mod handshake;
 mod listener;
+mod liveness;
 mod pool;
 mod types;
 

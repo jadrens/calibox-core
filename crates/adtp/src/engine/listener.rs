@@ -352,6 +352,10 @@ async fn run_server_demux(
         };
 
         let _ = carrier.send_inner(src, &sh_pkt).await;
+        if ch.check_only {
+            // The answer already tells that the connection is unknown.
+            continue;
+        }
         if recent_server_hellos.len() >= 256 {
             let now_inst = Instant::now();
             recent_server_hellos
@@ -446,6 +450,7 @@ async fn run_server_demux(
             hop_interval: None,
             hop_ports: None,
             local_max_paths: config.max_paths,
+            doubt: None,
         });
         tokio::spawn(driver.run(inbound_rx, cmd_rx));
 
