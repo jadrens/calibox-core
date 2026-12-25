@@ -1105,6 +1105,8 @@ groups:                                         # 策略组列表（支持嵌套
   - name: default                               # 策略组名称（供 route 规则或其他策略组引用）
     type: select                                # 策略组类型：select | url-test | fallback | load-balance | dialer
     switch-behavior: reset-conn                 # 切换节点时的连接处理策略：reset-conn（默认，断开旧连接）| keep-conn（保留旧连接）| trans-conn（尝试平滑迁移）
+    # enable-hidden: false                      # [可选] 是否在面板中隐藏（非 dialer 组默认 false，设为 true 时 /proxies 返回 hidden: true）
+    # icon: 'https://example.org/icon.png'      # [可选] 面板显示的图标 URL（仅非 dialer 组支持）
     proxies: [DIRECT, REJECT]                   # 候选出站或子策略组列表（非空）
   # - name: auto                                # [可选] 自动测速选择组（定期测速并选中延迟最低的可用成员）
   #   type: url-test

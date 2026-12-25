@@ -1103,6 +1103,8 @@ groups:                                         # Policy group list (nested refe
   - name: default                               # Group name (referenced by route rules or other groups)
     type: select                                # Group type: select | url-test | fallback | load-balance | dialer
     switch-behavior: reset-conn                 # Existing connection handling on switch: reset-conn (default, close old) | keep-conn (keep old) | trans-conn (attempt smooth transfer)
+    # enable-hidden: false                      # [optional] Hide in dashboards (default false for non-dialer groups; adds hidden: true in /proxies)
+    # icon: 'https://example.org/icon.png'      # [optional] Icon URL shown in dashboards (non-dialer groups only)
     proxies: [DIRECT, REJECT]                   # Candidate outbounds or sub-groups (non-empty)
   # - name: auto                                # [optional] Automatic latency-based selection group
   #   type: url-test
