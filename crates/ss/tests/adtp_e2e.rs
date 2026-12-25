@@ -51,7 +51,7 @@ async fn spawn_udp_echo_server() -> Result<(SocketAddr, tokio::task::JoinHandle<
     let socket = UdpSocket::bind("127.0.0.1:0").await?;
     let addr = socket.local_addr()?;
     let handle = tokio::spawn(async move {
-        let mut buf = [0u8; 4096];
+        let mut buf = [0u8; 65_535];
         while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
             let mut reply = b"UDP:".to_vec();
             reply.extend_from_slice(&buf[..n]);

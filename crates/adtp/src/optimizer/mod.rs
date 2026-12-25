@@ -596,6 +596,7 @@ impl UtilityOptimizer {
                 }
             }
         }
+        let prev_smoothed_raw = self.smoothed_raw_rate_bps;
         if !is_app_lim && raw_rate_sample > 1000.0 {
             self.smoothed_raw_rate_bps = if self.smoothed_raw_rate_bps <= 1000.0
                 || self.phase == OptPhase::ColdStart
@@ -850,6 +851,19 @@ impl UtilityOptimizer {
                         || (self.w_max_ratio.is_some()
                             && eff_wire_load > 1.02
                             && instant_loss > 0.04))));
+        let raw_wall_cliff = !is_ultra_low_rtt
+            && !raw_app_lim
+            && self.has_bw_sample
+            && self.rtt_count >= 3
+            && self.l_burst < 1.85
+            && obs.burst_len < 2.0
+            && eff_q_us < 4_500.0
+            && eff_wire_load > 1.14
+            && self.startup_min_loss.is_some_and(|m| m < 0.045)
+            && instant_loss > (self.startup_min_loss.unwrap_or(0.0) * 3.0 + 0.08).max(0.14)
+            && prev_smoothed_raw > 1_200_000.0
+            && raw_rate_sample <= prev_smoothed_raw * 1.03;
+        let policer_cliff = policer_cliff || raw_wall_cliff;
 
         let startup_random_high = eff_q_us < 4_000.0
             && rate_growing
@@ -928,20 +942,24 @@ impl UtilityOptimizer {
                     self.p_fast = 0.65 * self.p_fast + 0.35 * loss_for_fec;
                 }
                 self.p_slow = 0.85 * self.p_slow + 0.15 * loss_for_fec;
-                if (eff_wire_load <= 1.08
+                if self.w_max_ratio.is_some() {
+                    if eff_wire_load <= 0.94 && self.policer_cooldown <= 4 {
+                        self.p_base = 0.65 * self.p_base + 0.35 * loss_for_fec;
+                        if self.p_base >= 0.025 {
+                            self.w_max_ratio = None;
+                            self.overload_slope = 0.0;
+                            self.policer_bw_cap_bps = None;
+                            self.policer_cap_rtts = 0;
+                            self.policer_cooldown = 0;
+                        }
+                    }
+                } else if (eff_wire_load <= 1.08
                     || (self.phase == OptPhase::ColdStart
                         && !cold_start_ceiling_hit
                         && prev_bw < 1_500_000.0))
                     && self.policer_cooldown <= 4
                 {
                     self.p_base = 0.65 * self.p_base + 0.35 * loss_for_fec;
-                    if self.p_base >= 0.020 && self.w_max_ratio.is_some() {
-                        self.w_max_ratio = None;
-                        self.overload_slope = 0.0;
-                        self.policer_bw_cap_bps = None;
-                        self.policer_cap_rtts = 0;
-                        self.policer_cooldown = 0;
-                    }
                 } else if self.policer_cooldown == 0 {
                     self.p_base = 0.88 * self.p_base + 0.12 * loss_for_fec;
                 }
@@ -1033,11 +1051,21 @@ impl UtilityOptimizer {
 
         if policer_cliff {
             self.phase = OptPhase::Steady;
+            if raw_wall_cliff {
+                self.p_base *= 0.25;
+                self.p_slow *= 0.35;
+                self.p_fast *= 0.35;
+            }
             if rate_sample > 1000.0 {
-                let cap = (rate_sample * 0.99).max(prev_bw * 0.94);
+                let base_delivery = if raw_rate_sample > 1000.0 {
+                    raw_rate_sample
+                } else {
+                    rate_sample
+                };
+                let cap = (base_delivery * 0.992).max(prev_bw * 0.85);
                 self.clamp_bw_window(cap);
                 self.policer_bw_cap_bps = Some(cap);
-                self.policer_cap_rtts = 16;
+                self.policer_cap_rtts = 40;
             }
             let learned_wmax = (wire_load * 0.94).clamp(0.98, 1.25);
             self.w_max_ratio = Some(
@@ -1080,8 +1108,8 @@ impl UtilityOptimizer {
                     let lifted = (cap * 1.35).min(self.g_max_bps);
                     self.policer_bw_cap_bps = Some(lifted);
                     self.bw_est_bps = self.bw_est_bps.max(lifted);
-                } else if self.clean_rtts.is_multiple_of(3) {
-                    let nudged = cap * 1.03;
+                } else if self.clean_rtts.is_multiple_of(6) {
+                    let nudged = cap * 1.015;
                     self.policer_bw_cap_bps = Some(nudged);
                     self.bw_est_bps = self.bw_est_bps.max(nudged);
                     self.prev_rtt_wire_load = self.prev_rtt_wire_load.max(1.04);
@@ -1421,7 +1449,14 @@ impl UtilityOptimizer {
                 let growth_bar = if self.p_base >= 0.04 { 1.06 } else { 1.08 };
                 let probe_loss_ok = obs.phys_lost == 0
                     || (self.p_base >= 0.015 && instant_loss <= self.p_base * 1.8 + 0.05);
-                if rate_sample > prev_bw * growth_bar && probe_loss_ok {
+                let exp_prev_raw = if prev_smoothed_raw > 1000.0 {
+                    prev_smoothed_raw.min(prev_bw * (1.0 - p_comp.min(0.45)))
+                } else {
+                    prev_bw * (1.0 - p_comp.min(0.45))
+                };
+                let raw_probe_grew =
+                    obs.phys_lost == 0 || raw_rate_sample > exp_prev_raw * 1.045;
+                if rate_sample > prev_bw * growth_bar && raw_probe_grew && probe_loss_ok {
                     self.probe_streak = self.probe_streak.saturating_add(1).min(5);
                     self.probe_fail_streak = 0;
                     self.probe_aggressiveness = (self.probe_aggressiveness * 1.35).min(2.50);
@@ -1482,9 +1517,9 @@ impl UtilityOptimizer {
                         self.bw_est_bps = (self.bw_est_bps * 1.65).min(self.g_max_bps);
                         self.x = (1.0 + 0.35 * self.probe_aggressiveness).clamp(1.25, 2.40);
                     } else if self.w_max_ratio.is_some() {
-                        let base_step = 0.06;
-                        self.x = (1.0 + base_step * self.probe_aggressiveness.min(1.20))
-                            .clamp(1.05, 1.12);
+                        let base_step = 0.04;
+                        self.x = (1.0 + base_step * self.probe_aggressiveness.min(1.10))
+                            .clamp(1.03, 1.07);
                     } else {
                         let y_wire = self.output_y();
                         if self.p_base >= 0.04 && y_wire == 0.0 {
