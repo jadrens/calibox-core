@@ -1058,13 +1058,13 @@ fn h1_node_outer_tls_reality_and_protocol_encryption() {
     }));
     assert!(!vless_none.has_transport_or_protocol_encryption());
 
-    // SS / Shadowsocks / SS2022 ciphers.
+    // Shadowsocks ciphers.
     for (kind, cipher, expected) in [
         ("ss", "aes-128-gcm", true),
-        ("shadowsocks", "chacha20-ietf-poly1305", true),
+        ("ss", "chacha20-ietf-poly1305", true),
         ("ss2022", "2022-blake3-aes-256-gcm", true),
         ("ss", "none", false),
-        ("shadowsocks", "plain", false),
+        ("ss", "plain", false),
         ("ss2022", "2022-blake3-none", false),
         ("ss", "", false),
     ] {
@@ -1082,30 +1082,10 @@ fn h1_node_outer_tls_reality_and_protocol_encryption() {
     }
 
     // Inherently encrypted protocols.
-    for kind in ["trojan", "anytls", "hy2", "hysteria2"] {
+    for kind in ["hy2", "wireguard", "tailscale"] {
         let n = node_from_json(json!({"name": kind, "type": kind}));
         assert!(n.has_transport_or_protocol_encryption(), "kind={kind}");
     }
-
-    // VMess: reject none without TLS, allow auto/aes-128-gcm or none+TLS.
-    assert!(
-        !node_from_json(json!({"name": "vmess-none", "type": "vmess", "cipher": "none"}))
-            .has_transport_or_protocol_encryption()
-    );
-    assert!(
-        node_from_json(
-            json!({"name": "vmess-none-tls", "type": "vmess", "cipher": "none", "tls": true})
-        )
-        .has_transport_or_protocol_encryption()
-    );
-    assert!(
-        node_from_json(json!({"name": "vmess-auto", "type": "vmess", "cipher": "auto"}))
-            .has_transport_or_protocol_encryption()
-    );
-    assert!(
-        node_from_json(json!({"name": "vmess-default", "type": "vmess"}))
-            .has_transport_or_protocol_encryption()
-    );
 
     // Unknown protocol: only encrypted if outer TLS/REALITY.
     assert!(

@@ -54,6 +54,18 @@ The runtime follows these rules:
 - On Linux, plain `DIRECT` TCP and suitable DirTLS connections are forwarded with `splice(2)`, without copying the data.
 - With TUN `auto-route` or `auto-redirect`, all sockets of the core carry the mark `2026` (`routing-mark`), so that its own traffic does not enter the TUN again.
 
+## Adding a Protocol
+
+| Where | What |
+| --- | --- |
+| `crates/<protocol>` | The protocol itself. Outbounds and inbounds use `Handler`, `Flow` and `Target`. An outbound connects to its server with `Upstream` |
+| `crates/config/src/protocol.rs` | A row in `PROTOCOLS`: the name, whether it occupies TCP or UDP ports, whether it can carry UDP, the user credentials, and the file paths in its settings |
+| `crates/outbound/src/lib.rs`, `crates/inbound/src/lib.rs` | A build function in each, and a line in the `match` |
+
+The checks for port conflicts and `dialer-proxy`, the fallback without privileges, the dashboard and `users` read this from `PROTOCOLS` and need no change.
+
+A new `adtp-*` transport needs a row in `ADTP` in the same file and one in `CARRIERS` in `crates/link/src/config.rs`. VLESS and Shadowsocks can then both use it.
+
 ## Linux Capabilities
 
 | Feature | Capability |

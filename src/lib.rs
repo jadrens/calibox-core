@@ -1244,12 +1244,11 @@ impl reload::Generation for Services {
         }
         let perf = cfg.perf.resolve();
         for inbound in &cfg.inbounds {
-            let use_nat = matches!(inbound.node.kind.as_str(), "tproxy" | "wireguard")
-                && inbound
-                    .node
-                    .option("enable-endpoint-independent-nat")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
+            let use_nat = inbound
+                .node
+                .option("enable-endpoint-independent-nat")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
             let service = Listener::new_with_perf(inbound, perf)?
                 .start(packet_handler(engine.clone(), use_nat))
                 .await?;

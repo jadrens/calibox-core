@@ -54,6 +54,18 @@ Client / Kernel
 - 在 Linux 上，普通的 `DIRECT` TCP 和符合条件的 DirTLS 连接用 `splice(2)` 转发，不复制数据．
 - 开启 TUN 的 `auto-route` 或 `auto-redirect` 时，核心的所有套接字都带有标记 `2026`（`routing-mark`），使自身流量不会再次进入 TUN．
 
+## 添加协议
+
+| 位置 | 内容 |
+| --- | --- |
+| `crates/<协议>` | 协议本身．出站和入站都使用 `Handler`、`Flow` 和 `Target`，出站通过 `Upstream` 连接服务器 |
+| `crates/config/src/protocol.rs` | 在 `PROTOCOLS` 中加一行：名称、占用 TCP 还是 UDP 端口、能否转发 UDP、用户凭据、配置中的文件路径 |
+| `crates/outbound/src/lib.rs`、`crates/inbound/src/lib.rs` | 各加一个构造函数，并在 `match` 中加一行 |
+
+端口冲突检查、`dialer-proxy` 检查、权限降级、面板和 `users` 都从 `PROTOCOLS` 读取这些信息，不需要修改．
+
+新的 `adtp-*` 传输在同一文件的 `ADTP` 和 `crates/link/src/config.rs` 的 `CARRIERS` 中各加一行，VLESS 和 Shadowsocks 就都可以使用．
+
 ## Linux Capabilities 矩阵
 
 | 功能 | 权限 |

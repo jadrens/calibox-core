@@ -19,8 +19,8 @@ pub type ServerTransport = OrAdtp<StreamTransport<ServerTls>, ServerConfig>;
 
 const CARRIERS: [(&str, CarrierKind); 6] = [
     ("adtp-udp", CarrierKind::Udp),
-    ("adtp-udp-quic", CarrierKind::UdpQuic),
     ("adtp-udp-obfs", CarrierKind::UdpObfs),
+    ("adtp-udp-quic", CarrierKind::UdpQuic),
     ("adtp-ftcp-driver", CarrierKind::FtcpDriver),
     ("adtp-ftcp-tun", CarrierKind::FtcpTun),
     ("adtp-ftcp-raw", CarrierKind::FtcpRaw),
@@ -160,6 +160,8 @@ mod tests {
     #[test]
     fn every_adtp_type_sets_its_carrier() {
         let parse = |value| serde_json::from_value::<ClientTransport>(value);
+        let known = calibox_config::ADTP.iter().map(|t| t.name);
+        assert!(known.eq(CARRIERS.map(|(name, _)| name)));
         for (name, carrier) in CARRIERS {
             let Ok(OrAdtp::Adtp(config)) = parse(json!({ "type": name })) else {
                 panic!("{name}");

@@ -1,4 +1,5 @@
 use anyhow::{Result, bail, ensure};
+use calibox_config::{Node, ResolvedPerf, ResolvedSimd};
 pub use calibox_direct_lab::{
     ClientHelloLayout, ClientHelloSplitPosition, DirectLab, DirectLabOptions, DirectLabTcpStream,
     HttpCrlfPrefixOptions, HttpHostEvasionMode, HttpHostEvasionOptions, MAX_HTTP_HEADER_LEN,
@@ -51,7 +52,7 @@ impl Handler for Reject {
     }
 }
 
-pub fn node_bind_options(node: &calibox_config::Node) -> calibox_transport::net::BindOptions {
+pub fn node_bind_options(node: &Node) -> calibox_transport::net::BindOptions {
     let (ipv4, ipv6) = node
         .bind_address
         .map(|b| (b.ipv4, b.ipv6))
@@ -98,7 +99,7 @@ impl Handler for Direct {
 
 /// A `direct` or `direct-lab` node. `dns` is what the clients use, if this node serves them.
 pub fn build_direct(
-    node: &calibox_config::Node,
+    node: &Node,
     mut upstream: Upstream,
     dns: Option<&calibox_dns::Resolver>,
 ) -> Result<Arc<dyn Handler>> {
@@ -118,7 +119,7 @@ pub fn build_direct(
     })
 }
 
-fn checked_bind_options(node: &calibox_config::Node) -> Result<BindOptions> {
+fn checked_bind_options(node: &Node) -> Result<BindOptions> {
     let bind = node_bind_options(node);
     if let Some(iface) = bind.interface.as_deref() {
         calibox_transport::net::validate_interface_name(iface)?;
@@ -126,7 +127,7 @@ fn checked_bind_options(node: &calibox_config::Node) -> Result<BindOptions> {
     Ok(bind)
 }
 
-pub fn build(node: &calibox_config::Node) -> Result<Arc<dyn Handler>> {
+pub fn build(node: &Node) -> Result<Arc<dyn Handler>> {
     anyhow::ensure!(
         node.dialer_proxy.is_none(),
         "dialer-proxy needs a resolved graph"
@@ -135,41 +136,13 @@ pub fn build(node: &calibox_config::Node) -> Result<Arc<dyn Handler>> {
     build_with_perf(node, None, None, perf)
 }
 
-fn map_adtp_perf(perf: calibox_config::ResolvedPerf) -> calibox_adtp::AdtpPerf {
-    let profile = match perf.profile {
-        calibox_config::PerfProfile::LowMem
-        | calibox_config::PerfProfile::LowCompute
-        | calibox_config::PerfProfile::ClientLite
-        | calibox_config::PerfProfile::ServerLite => calibox_adtp::PerfProfile::LowMemory,
-        calibox_config::PerfProfile::Client
-        | calibox_config::PerfProfile::Server
-        | calibox_config::PerfProfile::Dynamic => calibox_adtp::PerfProfile::Balanced,
-        calibox_config::PerfProfile::ClientHeavy
-        | calibox_config::PerfProfile::ServerHeavy
-        | calibox_config::PerfProfile::MaxThroughput => calibox_adtp::PerfProfile::MaxThroughput,
-    };
-    let mut adtp_perf = calibox_adtp::AdtpPerf::from_profile(profile);
-    adtp_perf.gf256_fec = match perf.gf256_fec {
-        calibox_config::ResolvedSimd::Scalar => calibox_adtp::SimdMode::Scalar,
-        calibox_config::ResolvedSimd::Simd => calibox_adtp::SimdMode::Simd,
-    };
-    adtp_perf.checksum = match perf.checksum {
-        calibox_config::ResolvedSimd::Scalar => calibox_adtp::SimdMode::Scalar,
-        calibox_config::ResolvedSimd::Simd => calibox_adtp::SimdMode::Simd,
-    };
-    adtp_perf.conn_window = perf.adtp_conn_window_bytes;
-    adtp_perf.stream_window = perf.adtp_stream_window_bytes;
-    adtp_perf.fec_max_window = perf.adtp_fec_max_window;
-    adtp_perf.replay_window_packets = perf.adtp_replay_window;
-    adtp_perf.slab_pool_bytes = perf.adtp_slab_pool_bytes;
-    adtp_perf
-}
-
+/// Any other protocol. A new one needs a row in `calibox_config::PROTOCOLS`, a function here and a
+/// line in this `match`.
 pub fn build_with_perf(
-    node: &calibox_config::Node,
+    node: &Node,
     dialer: Option<Dialer>,
     resolver: Option<Arc<HostResolver>>,
-    perf: calibox_config::ResolvedPerf,
+    perf: ResolvedPerf,
 ) -> Result<Arc<dyn Handler>> {
     if node.uses_adtp_transport() {
         ensure!(
@@ -184,43 +157,51 @@ pub fn build_with_perf(
         bind: checked_bind_options(node)?,
         ..Default::default()
     };
-    let salamander_simd = perf.salamander_xor == calibox_config::ResolvedSimd::Simd;
-    let adtp_perf = map_adtp_perf(perf);
     match node.kind.as_str() {
-        "http" | "https" | "socks5" => Ok(Arc::new(
-            calibox_proxy::Outbound::new(node.decode()?)?.with_upstream(upstream),
-        )),
-        "ss" | "ss2022" => {
-            calibox_ss::outbound_with(&node.kind, node.decode()?, upstream, Some(adtp_perf))
-        }
-        "hy2" => {
-            let proxy: calibox_hy2::Proxy = node.decode()?;
-            Ok(Arc::new(
-                calibox_hy2::Outbound::new(proxy.with_salamander_simd(salamander_simd))?
-                    .with_upstream(upstream)?,
-            ))
-        }
-        "wireguard" => {
-            let tcp_buffer = calibox_wireguard::tcp_buffer(perf.tun_tcp_buffer_bytes) as usize;
-            Ok(Arc::new(
-                calibox_wireguard::Outbound::new(node.decode()?, tcp_buffer)?
-                    .with_upstream(upstream),
-            ))
-        }
-        "tailscale" => {
-            let tcp_buffer = calibox_wireguard::tcp_buffer(perf.tun_tcp_buffer_bytes) as usize;
-            Ok(Arc::new(
-                calibox_tailscale::Outbound::new(node.decode()?, tcp_buffer)?
-                    .with_upstream(upstream),
-            ))
-        }
-        "vless" => Ok(Arc::new(
-            calibox_dirtls::Outbound::new_with_perf(node.decode()?, Some(adtp_perf))?
-                .with_name(&node.name)
-                .with_upstream(upstream)?,
-        )),
+        "http" | "https" | "socks5" => proxy(node, upstream),
+        "ss" | "ss2022" => shadowsocks(node, upstream, perf),
+        "vless" => vless(node, upstream, perf),
+        "hy2" => hy2(node, upstream, perf),
+        "wireguard" => wireguard(node, upstream, perf),
+        "tailscale" => tailscale(node, upstream, perf),
         other => bail!("unknown outbound type {other}"),
     }
+}
+
+fn proxy(node: &Node, upstream: Upstream) -> Result<Arc<dyn Handler>> {
+    let outbound = calibox_proxy::Outbound::new(node.decode()?)?;
+    Ok(Arc::new(outbound.with_upstream(upstream)))
+}
+
+fn shadowsocks(node: &Node, upstream: Upstream, perf: ResolvedPerf) -> Result<Arc<dyn Handler>> {
+    let perf = calibox_link::adtp::perf(perf);
+    calibox_ss::outbound_with(&node.kind, node.decode()?, upstream, Some(perf))
+}
+
+fn vless(node: &Node, upstream: Upstream, perf: ResolvedPerf) -> Result<Arc<dyn Handler>> {
+    let perf = calibox_link::adtp::perf(perf);
+    let outbound = calibox_dirtls::Outbound::new_with_perf(node.decode()?, Some(perf))?;
+    let outbound = outbound.with_name(&node.name).with_upstream(upstream)?;
+    Ok(Arc::new(outbound))
+}
+
+fn hy2(node: &Node, upstream: Upstream, perf: ResolvedPerf) -> Result<Arc<dyn Handler>> {
+    let config: calibox_hy2::Proxy = node.decode()?;
+    let config = config.with_salamander_simd(perf.salamander_xor == ResolvedSimd::Simd);
+    let outbound = calibox_hy2::Outbound::new(config)?;
+    Ok(Arc::new(outbound.with_upstream(upstream)?))
+}
+
+fn wireguard(node: &Node, upstream: Upstream, perf: ResolvedPerf) -> Result<Arc<dyn Handler>> {
+    let tcp_buffer = calibox_wireguard::tcp_buffer(perf.tun_tcp_buffer_bytes) as usize;
+    let outbound = calibox_wireguard::Outbound::new(node.decode()?, tcp_buffer)?;
+    Ok(Arc::new(outbound.with_upstream(upstream)))
+}
+
+fn tailscale(node: &Node, upstream: Upstream, perf: ResolvedPerf) -> Result<Arc<dyn Handler>> {
+    let tcp_buffer = calibox_wireguard::tcp_buffer(perf.tun_tcp_buffer_bytes) as usize;
+    let outbound = calibox_tailscale::Outbound::new(node.decode()?, tcp_buffer)?;
+    Ok(Arc::new(outbound.with_upstream(upstream)))
 }
 
 #[cfg(test)]
@@ -312,51 +293,5 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
-    }
-
-    #[test]
-    fn map_adtp_perf_propagates_global_tuning_and_preserves_node_overrides() {
-        let cfg = calibox_config::PerfConfig {
-            profile: calibox_config::PerfProfile::Client,
-            adtp_conn_window_kb: calibox_config::ProfileOr::Set(8192),
-            adtp_stream_window_kb: calibox_config::ProfileOr::Set(2048),
-            adtp_fec_max_window: calibox_config::ProfileOr::Set(48),
-            adtp_replay_window: calibox_config::ProfileOr::Set(4096),
-            adtp_slab_pool_kb: calibox_config::ProfileOr::Set(1024),
-            ..Default::default()
-        };
-        let resolved = cfg.resolve();
-        let global_adtp = map_adtp_perf(resolved);
-        assert_eq!(global_adtp.conn_window, 8192 * 1024);
-        assert_eq!(global_adtp.stream_window, 2048 * 1024);
-        assert_eq!(global_adtp.fec_max_window, 48);
-        assert_eq!(global_adtp.replay_window_packets, 4096);
-        assert_eq!(global_adtp.slab_pool_bytes, 1024 * 1024);
-
-        // Node omitting perf inherits all global ADTP tuning parameters.
-        let mut inherited = calibox_adtp::AdtpPerf::default();
-        inherited.inherit_defaults_from(global_adtp);
-        assert_eq!(inherited, global_adtp);
-
-        // Node explicitly overriding stream-window keeps its override while inheriting global conn-window.
-        let parsed = calibox_config::Config::parse(
-            std::path::Path::new("test.yaml"),
-            r#"
-inbounds:
-  - { name: in, type: socks5, listen: '127.0.0.1:1080' }
-outbounds:
-  - name: custom
-    type: vless
-    stream-window: 524288
-route:
-  - MATCH,DIRECT
-"#,
-        )
-        .unwrap();
-        let mut partial: calibox_adtp::AdtpPerf = parsed.outbounds[0].decode().unwrap();
-        partial.inherit_defaults_from(global_adtp);
-        assert_eq!(partial.conn_window, 8192 * 1024);
-        assert_eq!(partial.stream_window, 524288);
-        assert_eq!(partial.fec_max_window, 48);
     }
 }

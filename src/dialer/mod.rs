@@ -5,7 +5,7 @@ mod handler;
 mod tests;
 
 use anyhow::{Context, Result, ensure};
-use calibox_config::{Config, Node};
+use calibox_config::{Config, Node, Role};
 use calibox_group::{Group, Groups, SwitchBehavior};
 use calibox_transport::Handler;
 use calibox_webapi::ControlError;
@@ -109,8 +109,8 @@ impl Dialers {
         let mut nodes = BTreeMap::new();
         let mut state_dirs = HashSet::new();
         for node in &cfg.outbounds {
-            match node.kind.as_str() {
-                "direct" | "direct-lab" => {
+            match node.role() {
+                Role::Direct => {
                     ensure!(
                         node.dialer_proxy.is_none() && node.allowed_dialer_group.is_none(),
                         "{} outbound {} cannot configure dialer-proxy or allowed-dialer-group",
@@ -125,7 +125,7 @@ impl Dialers {
                     direct_names.insert(node.name.clone());
                     direct_handlers.insert(node.name.clone(), handler);
                 }
-                "reject" => {
+                Role::Reject => {
                     ensure!(
                         node.dialer_proxy.is_none() && node.allowed_dialer_group.is_none(),
                         "reject outbound {} cannot configure dialer-proxy or allowed-dialer-group",
@@ -135,7 +135,7 @@ impl Dialers {
                     direct_names.remove(&node.name);
                     direct_handlers.remove(&node.name);
                 }
-                _ => {
+                Role::Proxy => {
                     direct_names.remove(&node.name);
                     direct_handlers.remove(&node.name);
                     let mut node = node.clone();

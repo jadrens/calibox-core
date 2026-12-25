@@ -15,7 +15,7 @@ calibox-proxy = { path = "../proxy" }
 calibox-hy2 = { path = "../hy2" }
 calibox-wireguard = { path = "../wireguard" }
 calibox-dirtls = { path = "../dirtls" }
-calibox-adtp = { path = "../adtp" }
+calibox-link = { path = "../link" }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc = "0.2"

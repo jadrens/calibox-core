@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{Config, Inbound, Node, ResolvedPerf, SimdMode, Tun};
+use crate::{Config, Inbound, Node, ResolvedPerf, Role, SimdMode, Tun};
 
 pub(crate) fn validate_interface_name(name: &str) -> Result<()> {
     ensure!(
@@ -23,10 +23,7 @@ pub(crate) fn validate_interface_name(name: &str) -> Result<()> {
 
 /// Client-facing proxy listeners. Server protocols and tproxy keep their configured address.
 fn is_local_proxy(inbound: &Inbound) -> bool {
-    matches!(
-        inbound.node.kind.as_str(),
-        "http" | "https" | "socks5" | "mixed"
-    )
+    inbound.node.protocol().is_some_and(|p| p.local_proxy)
 }
 
 impl Config {
@@ -106,7 +103,7 @@ impl Config {
                 i.listen
             );
             let iface = i.node.interface_name.as_deref();
-            let (uses_tcp, uses_udp) = inbound_transports(i);
+            let (uses_tcp, uses_udp) = i.node.listen_networks();
             if uses_tcp {
                 ensure!(
                     reserve_port_range(
@@ -189,7 +186,7 @@ impl Config {
                     "invalid outbound routing-mark {mark}"
                 );
             }
-            if o.kind == "reject" {
+            if o.role() == Role::Reject {
                 ensure!(
                     o.interface_name.is_none()
                         && o.bind_address.is_none()
@@ -279,7 +276,7 @@ fn validate_adtp_node_perf(
         .map(|i| ("inbound", &i.node))
         .chain(outbounds.iter().map(|o| ("outbound", o)));
     for (role, node) in adtp_nodes {
-        if node.adtp_transport_type().is_none() {
+        if !node.uses_adtp_transport() {
             continue;
         }
         let Some(tcfg) = node
@@ -424,7 +421,10 @@ fn validate_adtp_ftcp_tun_conflicts(
         .map(|i| ("inbound", &i.node))
         .chain(outbounds.iter().map(|o| ("outbound", o)));
     for (role, node) in adtp_nodes {
-        if node.adtp_transport_type() != Some("adtp-ftcp-tun") {
+        if node
+            .adtp_transport()
+            .is_none_or(|t| t.name != "adtp-ftcp-tun")
+        {
             continue;
         }
         let Some(tcfg) = node
@@ -559,39 +559,4 @@ fn parse_hop_port_ranges(spec: &str) -> Result<Vec<(u16, u16)>> {
         ensure!(pair[0].1 < pair[1].0, "overlapping HY2 hop port ranges");
     }
     Ok(ranges)
-}
-
-fn inbound_transports(inbound: &Inbound) -> (bool, bool) {
-    match inbound.node.adtp_transport_type() {
-        Some("adtp-udp") => return (false, true),
-        Some("adtp-udp-obfs") => return (false, true),
-        Some("adtp-udp-quic") => return (false, true),
-        Some("adtp-ftcp-driver") => return (true, true),
-        Some("adtp-ftcp-tun" | "adtp-ftcp-raw") => return (true, false),
-        _ => {}
-    }
-    match inbound.node.kind.as_str() {
-        "hy2" | "wireguard" => (false, true),
-        "ss" | "ss2022" => (
-            true,
-            inbound
-                .node
-                .option("enable-udp")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
-        ),
-        "tproxy" => (
-            inbound
-                .node
-                .option("enable-tcp")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
-            inbound
-                .node
-                .option("enable-udp")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
-        ),
-        _ => (true, false),
-    }
 }

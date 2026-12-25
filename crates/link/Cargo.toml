@@ -8,6 +8,7 @@ anyhow = "1"
 base64 = "0.22"
 bytes = "1"
 calibox-adtp = { path = "../adtp" }
+calibox-config = { path = "../config" }
 calibox-transport = { path = "../core" }
 futures-util = "0.3"
 http = "1"

@@ -21,7 +21,7 @@ calibox-hy2 = { path = "../hy2" }
 calibox-tailscale = { path = "../tailscale" }
 calibox-wireguard = { path = "../wireguard" }
 calibox-dirtls = { path = "../dirtls" }
-calibox-adtp = { path = "../adtp" }
+calibox-link = { path = "../link" }
 
 [dev-dependencies]
 serde_json = "1"

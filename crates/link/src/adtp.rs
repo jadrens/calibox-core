@@ -2,8 +2,9 @@
 use anyhow::{Result, ensure};
 use calibox_adtp::{
     AdtpConnection, AdtpPerf, AdtpStream, CarrierKind, ClientConfig, ClientPool, Listener,
-    ServerConfig,
+    ServerConfig, SimdMode,
 };
+use calibox_config::{PerfProfile, ResolvedPerf, ResolvedSimd};
 use calibox_transport::{Upstream, net::BindOptions};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -18,6 +19,35 @@ use tokio::{
 
 const DNS_TTL: Duration = Duration::from_secs(30);
 const WAITING_STREAMS: usize = 256;
+
+/// The tuning that `perf` of the core gives to every connection.
+pub fn perf(perf: ResolvedPerf) -> AdtpPerf {
+    let profile = match perf.profile {
+        PerfProfile::LowMem
+        | PerfProfile::LowCompute
+        | PerfProfile::ClientLite
+        | PerfProfile::ServerLite => calibox_adtp::PerfProfile::LowMemory,
+        PerfProfile::Client | PerfProfile::Server | PerfProfile::Dynamic => {
+            calibox_adtp::PerfProfile::Balanced
+        }
+        PerfProfile::ClientHeavy | PerfProfile::ServerHeavy | PerfProfile::MaxThroughput => {
+            calibox_adtp::PerfProfile::MaxThroughput
+        }
+    };
+    let simd = |mode| match mode {
+        ResolvedSimd::Scalar => SimdMode::Scalar,
+        ResolvedSimd::Simd => SimdMode::Simd,
+    };
+    let mut adtp = AdtpPerf::from_profile(profile);
+    adtp.gf256_fec = simd(perf.gf256_fec);
+    adtp.checksum = simd(perf.checksum);
+    adtp.conn_window = perf.adtp_conn_window_bytes;
+    adtp.stream_window = perf.adtp_stream_window_bytes;
+    adtp.fec_max_window = perf.adtp_fec_max_window;
+    adtp.replay_window_packets = perf.adtp_replay_window;
+    adtp.slab_pool_bytes = perf.adtp_slab_pool_bytes;
+    adtp
+}
 
 /// The connections to one server.
 pub struct Client {
@@ -376,5 +406,51 @@ mod tests {
         let options = bind(CarrierKind::FtcpDriver, None, 0x7777)?;
         assert_eq!(options.routing_mark, Some(0x7777));
         Ok(())
+    }
+
+    #[test]
+    fn perf_propagates_global_tuning_and_preserves_node_overrides() {
+        let cfg = calibox_config::PerfConfig {
+            profile: calibox_config::PerfProfile::Client,
+            adtp_conn_window_kb: calibox_config::ProfileOr::Set(8192),
+            adtp_stream_window_kb: calibox_config::ProfileOr::Set(2048),
+            adtp_fec_max_window: calibox_config::ProfileOr::Set(48),
+            adtp_replay_window: calibox_config::ProfileOr::Set(4096),
+            adtp_slab_pool_kb: calibox_config::ProfileOr::Set(1024),
+            ..Default::default()
+        };
+        let resolved = cfg.resolve();
+        let global_adtp = perf(resolved);
+        assert_eq!(global_adtp.conn_window, 8192 * 1024);
+        assert_eq!(global_adtp.stream_window, 2048 * 1024);
+        assert_eq!(global_adtp.fec_max_window, 48);
+        assert_eq!(global_adtp.replay_window_packets, 4096);
+        assert_eq!(global_adtp.slab_pool_bytes, 1024 * 1024);
+
+        // Node omitting perf inherits all global ADTP tuning parameters.
+        let mut inherited = calibox_adtp::AdtpPerf::default();
+        inherited.inherit_defaults_from(global_adtp);
+        assert_eq!(inherited, global_adtp);
+
+        // Node explicitly overriding stream-window keeps its override while inheriting global conn-window.
+        let parsed = calibox_config::Config::parse(
+            std::path::Path::new("test.yaml"),
+            r#"
+inbounds:
+  - { name: in, type: socks5, listen: '127.0.0.1:1080' }
+outbounds:
+  - name: custom
+    type: vless
+    stream-window: 524288
+route:
+  - MATCH,DIRECT
+"#,
+        )
+        .unwrap();
+        let mut partial: calibox_adtp::AdtpPerf = parsed.outbounds[0].decode().unwrap();
+        partial.inherit_defaults_from(global_adtp);
+        assert_eq!(partial.conn_window, 8192 * 1024);
+        assert_eq!(partial.stream_window, 524288);
+        assert_eq!(partial.fec_max_window, 48);
     }
 }

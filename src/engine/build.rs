@@ -2,7 +2,7 @@ use super::dns_route::DnsRoute;
 use super::{AtomicRouting, Bindings, Engine, Routing, UserIdentity};
 use crate::{accounting::Account, platform::Platform, stats::Stats};
 use anyhow::{Context as _, Result};
-use calibox_config::{Config, FindMode, LoadMode};
+use calibox_config::{Config, FindMode, LoadMode, Role};
 use calibox_dns::Resolver;
 use calibox_group::Groups;
 use calibox_route::Router;
@@ -234,8 +234,9 @@ impl Engine {
             "REJECT": {"name":"REJECT", "type":"Reject", "history":[]}
         });
         for node in &cfg.outbounds {
-            match node.kind.as_str() {
-                "direct" | "direct-lab" => {
+            let label = node.protocol().map_or(node.kind.as_str(), |p| p.label);
+            match node.role() {
+                Role::Direct => {
                     let upstream = dns.direct_upstream();
                     let handler = calibox_outbound::build_direct(node, upstream, Some(&dns))?;
                     nodes.insert(node.name.clone(), handler);
@@ -244,9 +245,7 @@ impl Engine {
                     direct_binds
                         .insert(node.name.clone(), calibox_outbound::node_bind_options(node));
                     direct_udp_transform_nodes.remove(&node.name);
-                    let mut kind = "Direct";
                     if node.kind == "direct-lab" {
-                        kind = "DirectLab";
                         let options: calibox_outbound::DirectLabOptions = node.decode()?;
                         if options.prefer_quic.enable {
                             quic_nodes.insert(node.name.clone());
@@ -257,12 +256,12 @@ impl Engine {
                     }
                     public_nodes[&node.name] = json!({
                         "name": node.name,
-                        "type": kind,
+                        "type": label,
                         "udp": true,
                         "history": []
                     });
                 }
-                "reject" => {
+                Role::Reject => {
                     reject_nodes.insert(node.name.clone());
                     direct_nodes.remove(&node.name);
                     direct_udp_transform_nodes.remove(&node.name);
@@ -274,25 +273,16 @@ impl Engine {
                         "history": []
                     });
                 }
-                other => {
+                Role::Proxy => {
                     direct_nodes.remove(&node.name);
                     direct_udp_transform_nodes.remove(&node.name);
                     direct_binds.remove(&node.name);
                     reject_nodes.remove(&node.name);
                     let outbound = dialers.handler(&node.name);
                     nodes.insert(node.name.clone(), outbound);
-                    let kind = match other {
-                        "http" | "https" => "Http",
-                        "socks5" => "Socks5",
-                        "hy2" => "Hysteria2",
-                        "wireguard" => "WireGuard",
-                        "tailscale" => "Tailscale",
-                        "vless" => "VLESS",
-                        k => k,
-                    };
                     let mut entry = json!({
                         "name": node.name,
-                        "type": kind,
+                        "type": label,
                         "udp": node.udp_enabled(),
                         "history": []
                     });
@@ -338,12 +328,8 @@ impl Engine {
         }
         let mut unauth_ports = HashSet::new();
         for listener in cfg.inbounds.iter().filter(|inbound| !inbound.extra) {
-            let key = match listener.node.kind.as_str() {
-                "mixed" => "mixed-port",
-                "tproxy" => "tproxy-port",
-                "http" => "port",
-                "socks5" => "socks-port",
-                _ => continue,
+            let Some(key) = listener.node.protocol().and_then(|p| p.port_key) else {
+                continue;
             };
             let has_auth = listener
                 .node
@@ -405,10 +391,11 @@ impl Engine {
             .iter()
             .filter_map(|i| {
                 let node = &i.node;
-                let inline_users =
-                    matches!(node.kind.as_str(), "http" | "https" | "socks5" | "mixed")
-                        .then(|| node.option("users").and_then(Value::as_array))
-                        .flatten();
+                let inline_users = node
+                    .protocol()
+                    .is_some_and(|p| p.local_proxy)
+                    .then(|| node.option("users").and_then(Value::as_array))
+                    .flatten();
                 let len = node.accounts.len().max(inline_users.map_or(0, Vec::len));
                 let list: Vec<_> = (0..len)
                     .map(|index| {
