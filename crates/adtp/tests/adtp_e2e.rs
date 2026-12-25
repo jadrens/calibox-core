@@ -1833,3 +1833,128 @@ async fn port_hopping_prevalidates_faketcp_and_udp_paths_with_zero_loss() {
     conn.close(0, "done");
     remote.closed().await;
 }
+
+fn quic_configs(server_addr: SocketAddr) -> (ServerConfig, ClientConfig) {
+    let mut server = base_server_config(server_addr);
+    server.carrier = CarrierKind::UdpQuic;
+    let mut client = base_client_config(server_addr);
+    client.carrier = CarrierKind::UdpQuic;
+    client.sni = Some("www.example.com".into());
+    (server, client)
+}
+
+/// Echoes the first stream of every connection. A client that misses the answer to its handshake
+/// repeats it under a new connection ID, which leaves an unused connection behind.
+async fn echo_all(listener: AdtpListener) {
+    while let Ok(conn) = listener.accept().await {
+        tokio::spawn(async move {
+            let Ok(mut stream) = conn.accept_stream().await else {
+                return;
+            };
+            let mut data = Vec::new();
+            stream.read_to_end(&mut data).await.unwrap();
+            stream.write_all(&data).await.unwrap();
+            stream.shutdown().await.unwrap();
+            conn.closed().await;
+        });
+    }
+}
+
+/// Loses one datagram of the opening in either direction, or none. ADTP repeats its handshake, and
+/// the data must arrive whole whatever the disguise has lost.
+#[tokio::test]
+async fn udp_quic_survives_the_loss_of_any_opening_datagram() {
+    for (lost_up, lost_down) in [(9, 9), (0, 9), (1, 9), (2, 9), (3, 9), (9, 0), (9, 1)] {
+        let (server_cfg, mut client_cfg) = quic_configs("127.0.0.1:0".parse().unwrap());
+        let listener = AdtpListener::bind(server_cfg).await.unwrap();
+        let server_addr = listener.local_addr();
+        let echo = tokio::spawn(echo_all(listener));
+
+        let front = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let back = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client_cfg.server_addr = front.local_addr().unwrap();
+        let relay = tokio::spawn(async move {
+            let (mut up, mut down) = (0, 0);
+            let mut client = None;
+            let (mut a, mut b) = (vec![0; 65_535], vec![0; 65_535]);
+            loop {
+                tokio::select! {
+                    got = front.recv_from(&mut a) => {
+                        let (n, src) = got.unwrap();
+                        client = Some(src);
+                        if up != lost_up {
+                            back.send_to(&a[..n], server_addr).await.unwrap();
+                        }
+                        up += 1;
+                    }
+                    got = back.recv_from(&mut b) => {
+                        let (n, _) = got.unwrap();
+                        if down != lost_down {
+                            front.send_to(&b[..n], client.unwrap()).await.unwrap();
+                        }
+                        down += 1;
+                    }
+                }
+            }
+        });
+
+        let pool = AdtpClientPool::new(client_cfg).unwrap();
+        let conn = pool.connect().await.unwrap();
+        let payload = pattern(200_000);
+        let mut stream = conn.open_stream().await.unwrap();
+        stream.write_all(&payload).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        stream.read_to_end(&mut got).await.unwrap();
+        assert!(got == payload, "lost {lost_up} up, {lost_down} down");
+        conn.close(0, "done");
+        echo.abort();
+        relay.abort();
+    }
+}
+
+#[tokio::test]
+async fn udp_quic_opens_every_path_of_a_multi_socket_connection() {
+    for mode in [AdtpMode::Fec, AdtpMode::Retransmit] {
+        let (mut server_cfg, mut client_cfg) = quic_configs("127.0.0.1:0".parse().unwrap());
+        server_cfg.mode = mode;
+        client_cfg.mode = mode;
+        client_cfg.sockets = 4;
+        let listener = AdtpListener::bind(server_cfg).await.unwrap();
+        client_cfg.server_addr = listener.local_addr();
+        let echo = tokio::spawn(echo_all(listener));
+        let conn = AdtpClientPool::new(client_cfg)
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let all_paths = async {
+            while conn.stats().active_paths < 4 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), all_paths)
+            .await
+            .expect("four validated paths");
+        let payload = pattern(512 * 1024 + 13);
+        let mut stream = conn.open_stream().await.unwrap();
+        stream.write_all(&payload).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        stream.read_to_end(&mut got).await.unwrap();
+        assert!(got == payload, "{mode:?}");
+        conn.close(0, "done");
+        echo.abort();
+    }
+}
+
+#[tokio::test]
+async fn udp_quic_ignores_a_client_with_the_wrong_key() {
+    let (server_cfg, mut client_cfg) = quic_configs("127.0.0.1:0".parse().unwrap());
+    let listener = AdtpListener::bind(server_cfg).await.unwrap();
+    client_cfg.server_addr = listener.local_addr();
+    client_cfg.psk = Some([0x99; 32]);
+    client_cfg.handshake_timeout_ms = 450;
+    let pool = AdtpClientPool::new(client_cfg).unwrap();
+    assert!(pool.connect().await.is_err());
+}

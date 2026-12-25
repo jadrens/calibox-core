@@ -11,7 +11,7 @@
 //!     zero `T_fec_grace`, driven by RACK-TLP + `BBRv3` / `Copa`
 //! - Default `cipher: none` (0B tag) with optional PSK BLAKE3 MAC handshake auth, plus explicit AEAD options
 //! - `AdtpClientPool`, `AdtpListener`, `AdtpStream` (`AsyncRead + AsyncWrite + Send + Unpin`),
-//!   DPLPMTUD (`PING + PADDING`), and dedicated outer transport variants (`adtp-udp`, `adtp-ftcp-mimic`, `adtp-ftcp-tun`, `adtp-ftcp-raw`)
+//!   DPLPMTUD (`PING + PADDING`), and dedicated outer transport variants (`adtp-udp`, `adtp-udp-quic`, `adtp-ftcp-mimic`, `adtp-ftcp-tun`, `adtp-ftcp-raw`)
 
 pub mod arq;
 pub mod carrier;

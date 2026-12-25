@@ -105,6 +105,10 @@ pub(super) enum InboundTransport {
         #[serde(default)]
         config: Box<calibox_adtp::ServerConfig>,
     },
+    AdtpUdpQuic {
+        #[serde(default)]
+        config: Box<calibox_adtp::ServerConfig>,
+    },
     AdtpFtcpMimic {
         #[serde(default)]
         config: Box<calibox_adtp::ServerConfig>,
@@ -426,12 +430,16 @@ impl Server {
                         config: EmptyConfig {},
                     } => (None, None, None),
                     transport @ (InboundTransport::AdtpUdp { .. }
+                    | InboundTransport::AdtpUdpQuic { .. }
                     | InboundTransport::AdtpFtcpMimic { .. }
                     | InboundTransport::AdtpFtcpTun { .. }
                     | InboundTransport::AdtpFtcpRaw { .. }) => {
                         let (carrier, mut config) = match transport {
                             InboundTransport::AdtpUdp { config } => {
                                 (calibox_adtp::CarrierKind::Udp, config)
+                            }
+                            InboundTransport::AdtpUdpQuic { config } => {
+                                (calibox_adtp::CarrierKind::UdpQuic, config)
                             }
                             InboundTransport::AdtpFtcpMimic { config } => {
                                 (calibox_adtp::CarrierKind::FtcpMimic, config)

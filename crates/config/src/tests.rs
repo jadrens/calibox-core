@@ -596,6 +596,22 @@ route: ['MATCH,DIRECT']
         assert_eq!(parsed.is_ok(), ok, "{other}");
     }
 
+    // adtp-udp-quic takes the UDP port only
+    for (other, ok) in [("hy2", false), ("http", true)] {
+        let parsed = parse(&format!(
+            r#"
+inbounds:
+  - {{ name: other-in, type: {other}, listen: '127.0.0.1:54451' }}
+  - name: vless-quic
+    type: vless
+    listen: '127.0.0.1:54451'
+    transport: {{ type: adtp-udp-quic }}
+route: ['MATCH,DIRECT']
+"#
+        ));
+        assert_eq!(parsed.is_ok(), ok, "{other}");
+    }
+
     // VLESS over adtp-udp conflicts with HY2 on the same UDP port
     assert!(
         parse(

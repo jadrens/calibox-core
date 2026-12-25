@@ -113,6 +113,10 @@ pub enum SsTransport<T> {
         #[serde(default)]
         config: Box<T>,
     },
+    AdtpUdpQuic {
+        #[serde(default)]
+        config: Box<T>,
+    },
     AdtpFtcpMimic {
         #[serde(default)]
         config: Box<T>,
@@ -139,6 +143,7 @@ impl<T> SsTransport<T> {
     pub fn adtp_carrier(&self) -> Option<calibox_adtp::CarrierKind> {
         match self {
             Self::AdtpUdp { .. } => Some(calibox_adtp::CarrierKind::Udp),
+            Self::AdtpUdpQuic { .. } => Some(calibox_adtp::CarrierKind::UdpQuic),
             Self::AdtpFtcpMimic { .. } => Some(calibox_adtp::CarrierKind::FtcpMimic),
             Self::AdtpFtcpTun { .. } => Some(calibox_adtp::CarrierKind::FtcpTun),
             Self::AdtpFtcpRaw { .. } => Some(calibox_adtp::CarrierKind::FtcpRaw),
@@ -264,6 +269,7 @@ pub fn validate(kind: &str, config: &Inbound) -> Result<()> {
             plugin::build_server_sip003(&sip.plugin, sip.opts.as_ref())?;
         }
         SsTransport::AdtpUdp { config: adtp_cfg }
+        | SsTransport::AdtpUdpQuic { config: adtp_cfg }
         | SsTransport::AdtpFtcpMimic { config: adtp_cfg }
         | SsTransport::AdtpFtcpTun { config: adtp_cfg }
         | SsTransport::AdtpFtcpRaw { config: adtp_cfg } => {
@@ -648,6 +654,10 @@ pub async fn prepare_with_options(
             cfg.carrier = calibox_adtp::CarrierKind::Udp;
             (plugin::ServerPlugin::None, Some(cfg))
         }
+        SsTransport::AdtpUdpQuic { config: mut cfg } => {
+            cfg.carrier = calibox_adtp::CarrierKind::UdpQuic;
+            (plugin::ServerPlugin::None, Some(cfg))
+        }
         SsTransport::AdtpFtcpMimic { config: mut cfg } => {
             cfg.carrier = calibox_adtp::CarrierKind::FtcpMimic;
             (plugin::ServerPlugin::None, Some(cfg))
@@ -853,6 +863,10 @@ fn build_client(
         ),
         SsTransport::AdtpUdp { config: mut cfg } => {
             cfg.carrier = calibox_adtp::CarrierKind::Udp;
+            (plugin::ClientPlugin::None, Some(cfg))
+        }
+        SsTransport::AdtpUdpQuic { config: mut cfg } => {
+            cfg.carrier = calibox_adtp::CarrierKind::UdpQuic;
             (plugin::ClientPlugin::None, Some(cfg))
         }
         SsTransport::AdtpFtcpMimic { config: mut cfg } => {

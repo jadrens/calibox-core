@@ -105,6 +105,10 @@ pub(super) enum OutboundTransport {
         #[serde(default)]
         config: Box<calibox_adtp::ClientConfig>,
     },
+    AdtpUdpQuic {
+        #[serde(default)]
+        config: Box<calibox_adtp::ClientConfig>,
+    },
     AdtpFtcpMimic {
         #[serde(default)]
         config: Box<calibox_adtp::ClientConfig>,
@@ -369,12 +373,16 @@ impl Outbound {
                 })),
             ),
             transport @ (OutboundTransport::AdtpUdp { .. }
+            | OutboundTransport::AdtpUdpQuic { .. }
             | OutboundTransport::AdtpFtcpMimic { .. }
             | OutboundTransport::AdtpFtcpTun { .. }
             | OutboundTransport::AdtpFtcpRaw { .. }) => {
                 let (carrier, mut config) = match transport {
                     OutboundTransport::AdtpUdp { config } => {
                         (calibox_adtp::CarrierKind::Udp, config)
+                    }
+                    OutboundTransport::AdtpUdpQuic { config } => {
+                        (calibox_adtp::CarrierKind::UdpQuic, config)
                     }
                     OutboundTransport::AdtpFtcpMimic { config } => {
                         (calibox_adtp::CarrierKind::FtcpMimic, config)

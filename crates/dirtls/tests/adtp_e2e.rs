@@ -309,3 +309,77 @@ async fn vless_over_adtp_native_datagram_udp_and_fragmentation() -> Result<()> {
     udp_task.abort();
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vless_over_adtp_udp_quic_with_one_and_several_sockets() -> Result<()> {
+    let uuid = "33333333-4444-5555-6666-777777777777";
+    let psk_hex = "5a".repeat(32);
+    let (echo_addr, echo_task) = spawn_half_close_echo_server().await?;
+    let (udp_echo_addr, udp_echo_task) = spawn_udp_echo_server().await?;
+    let flow = |target: SocketAddr| -> Result<Flow> {
+        Ok(Flow {
+            user: Some(0),
+            inbound: "test".into(),
+            host: target.ip().to_string(),
+            port: target.port(),
+            source: "127.0.0.1:10000".parse()?,
+            ingress: Default::default(),
+        })
+    };
+    for sockets in [1, 4] {
+        let inbound: Inbound = serde_json::from_value(serde_json::json!({
+            "users": [{ "uuid": uuid }],
+            "transport": {
+                "type": "adtp-udp-quic",
+                "config": { "psks": [psk_hex], "cipher": "auto" }
+            }
+        }))?;
+        let server = Server::new_with_perf(inbound, Some(calibox_adtp::AdtpPerf::default()))?;
+        let bound = server.bind("127.0.0.1:0".parse()?).await?;
+        let port = bound.local_addr()?.port();
+        let serve_task = tokio::spawn(async move {
+            let _ = server
+                .serve(bound, "vless-quic-in".into(), Arc::new(DirectLoopback))
+                .await;
+        });
+        let proxy: Proxy = serde_json::from_value(serde_json::json!({
+            "server": "127.0.0.1",
+            "port": port,
+            "uuid": uuid,
+            "transport": {
+                "type": "adtp-udp-quic",
+                "config": {
+                    "psk": psk_hex,
+                    "cipher": "auto",
+                    "sni": "www.example.com",
+                    "sockets": sockets
+                }
+            }
+        }))?;
+        let outbound = Outbound::new_with_perf(proxy, Some(calibox_adtp::AdtpPerf::default()))?;
+
+        for round in 0..3u8 {
+            let payload = vec![round; 300_000];
+            let mut stream =
+                timeout(Duration::from_secs(5), outbound.connect(flow(echo_addr)?)).await??;
+            stream.write_all(&payload).await?;
+            stream.shutdown().await?;
+            let mut received = Vec::new();
+            timeout(Duration::from_secs(20), stream.read_to_end(&mut received)).await??;
+            assert_eq!(&received[..5], b"ECHO:");
+            assert!(received[5..] == payload, "{sockets} sockets");
+        }
+
+        let mut datagrams = outbound
+            .associate(flow(udp_echo_addr)?)
+            .await?
+            .expect("UDP association");
+        datagrams.send(b"over-quic".to_vec()).await?;
+        let reply = timeout(Duration::from_secs(5), datagrams.recv()).await??;
+        assert_eq!(reply, b"UDP:over-quic");
+        serve_task.abort();
+    }
+    echo_task.abort();
+    udp_echo_task.abort();
+    Ok(())
+}
