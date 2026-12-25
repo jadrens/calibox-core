@@ -121,7 +121,7 @@ systemd-run --user --scope -p CPUQuota=1280% -p MemoryHigh=75% -p MemoryMax=80% 
   cargo build --release --locked --target x86_64-pc-windows-gnu --bin calibox-core -j 12
 
 # 打包，并附带 adtp-ftcp 需要的 WinDivert
-tools/package-windows.sh target/x86_64-pc-windows-gnu/release/calibox-core.exe calibox-core-windows-x86_64.zip
+tools/package-windows.py target/x86_64-pc-windows-gnu/release/calibox-core.exe calibox-core-windows-x86_64.zip
 ```
 
 ```sh
