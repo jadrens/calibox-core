@@ -27,7 +27,7 @@ use crate::wire::{
 };
 
 use super::controller::{ModeController, RxSampler};
-use super::liveness::Liveness;
+use super::liveness::{Liveness, patience};
 use super::pool::{CarrierFactory, spawn_client_rx_loop};
 use super::types::{
     ConnCommand, ConnectionStats, InboundPkt, MTU_BLACKHOLE_LOSSES, is_msg_too_big,
@@ -891,8 +891,12 @@ impl ConnDriver {
             self.closed = true;
             return;
         }
-        let pto = self.arq.rtt.pto();
-        if self.liveness.as_mut().is_some_and(|l| l.tick(now, pto)) {
+        let patience = patience(&self.arq.rtt);
+        if self
+            .liveness
+            .as_mut()
+            .is_some_and(|l| l.tick(now, patience))
+        {
             self.ctrl_queue.push_back(Frame::Ping);
         }
         // TLP / PTO tail-loss check
