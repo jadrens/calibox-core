@@ -570,6 +570,7 @@ dependencies = [
  "calibox-transport",
  "calibox-tun",
  "calibox-webapi",
+ "calibox-windows",
  "flate2",
  "futures-util",
  "hickory-proto",
@@ -1114,6 +1115,19 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "calibox-windows"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

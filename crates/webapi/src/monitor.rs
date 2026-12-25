@@ -959,7 +959,25 @@ fn read_process_rss_bytes() -> u64 {
     getrusage_rss_bytes().unwrap_or(0)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn read_process_rss_bytes() -> u64 {
+    use windows_sys::Win32::System::{
+        ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+        Threading::GetCurrentProcess,
+    };
+    let mut counters = std::mem::MaybeUninit::<PROCESS_MEMORY_COUNTERS>::zeroed();
+    let cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    // SAFETY: GetCurrentProcess returns a valid pseudo-handle and `counters` is writable.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), counters.as_mut_ptr(), cb) };
+    if ok == 0 {
+        return 0;
+    }
+    // SAFETY: initialized on non-zero return.
+    let counters = unsafe { counters.assume_init() };
+    counters.WorkingSetSize as u64
+}
+
+#[cfg(not(any(unix, windows)))]
 fn read_process_rss_bytes() -> u64 {
     0
 }
@@ -1062,9 +1080,74 @@ fn read_os_memory_limit_bytes() -> u64 {
     read_rlimit_as_bytes().unwrap_or(0)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn read_os_memory_limit_bytes() -> u64 {
+    use windows_sys::Win32::System::{
+        JobObjects::{
+            JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            QueryInformationJobObject,
+        },
+        SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
+    };
+    let mut job_info = std::mem::MaybeUninit::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>::zeroed();
+    let mut ret_len: u32 = 0;
+    // SAFETY: null hJob queries the current process's job object if assigned.
+    if unsafe {
+        QueryInformationJobObject(
+            std::ptr::null_mut(),
+            JobObjectExtendedLimitInformation,
+            job_info.as_mut_ptr().cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            &mut ret_len,
+        )
+    } != 0
+    {
+        // SAFETY: initialized on non-zero return.
+        let info = unsafe { job_info.assume_init() };
+        let flags = info.BasicLimitInformation.LimitFlags;
+        let mut limit = 0u64;
+        if (flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY) != 0 && info.ProcessMemoryLimit > 0 {
+            limit = info.ProcessMemoryLimit as u64;
+        }
+        if (flags & JOB_OBJECT_LIMIT_JOB_MEMORY) != 0 && info.JobMemoryLimit > 0 {
+            let jl = info.JobMemoryLimit as u64;
+            limit = if limit == 0 { jl } else { limit.min(jl) };
+        }
+        if limit > 0 {
+            return limit;
+        }
+    }
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        dwMemoryLoad: 0,
+        ullTotalPhys: 0,
+        ullAvailPhys: 0,
+        ullTotalPageFile: 0,
+        ullAvailPageFile: 0,
+        ullTotalVirtual: 0,
+        ullAvailVirtual: 0,
+        ullAvailExtendedVirtual: 0,
+    };
+    // SAFETY: dwLength is initialized and `status` is valid writable memory.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
+        status.ullTotalPhys
+    } else {
+        0
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn read_os_memory_limit_bytes() -> u64 {
     0
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_memory_snapshot_is_nonzero() {
+    let snap = read_memory_snapshot();
+    assert!(snap.inuse > 0, "expected WorkingSetSize > 0");
+    assert!(snap.oslimit > 0, "expected os memory limit > 0");
 }
 
 #[cfg(unix)]

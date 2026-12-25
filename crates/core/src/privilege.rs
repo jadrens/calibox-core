@@ -128,7 +128,8 @@ impl Capabilities {
             linux_so_mark: false,
             // Winsock `IP_UNICAST_IF` / `IPV6_UNICAST_IF` does not require Administrator.
             can_bind_interface: true,
-            icmp_dgram: false,
+            // `IcmpSendEcho2Ex` / `Icmp6SendEcho2` works without Administrator on Windows.
+            icmp_dgram: true,
             inherited_tun_fd,
         }
     }
@@ -465,9 +466,9 @@ mod tests {
         assert!(standard.can_bind_interface);
         assert!(!standard.can_tproxy());
         assert!(!standard.can_routing_mark());
-        assert!(!standard.icmp_dgram);
+        assert!(standard.icmp_dgram);
         assert!(!standard.can_open_tun());
-        assert!(!standard.can_icmp_direct());
+        assert!(standard.can_icmp_direct());
 
         let elevated = Capabilities::from_windows_elevation(true, false);
         assert!(elevated.net_bind_service);
