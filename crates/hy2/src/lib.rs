@@ -11,6 +11,8 @@ mod hop;
 mod masquerade;
 mod obfs;
 mod options;
+#[cfg(windows)]
+mod runtime;
 use options::{ClientTls, Masquerade, Quic, ServerTls, User};
 mod client;
 mod server;
@@ -22,6 +24,10 @@ mod wire;
 use std::time::Duration;
 
 pub use client::Outbound;
+#[cfg(not(windows))]
+use quinn::TokioRuntime as QuicRuntime;
+#[cfg(windows)]
+use runtime::QuicRuntime;
 use serde::Deserialize;
 pub use server::{prepare, prepare_with_interface, serve};
 

@@ -164,7 +164,7 @@ pub(super) fn configs(mut value: Value) -> Result<Value, ControlError> {
             let primitive =
                 |value: &Value| value.is_string() || value.is_boolean() || value.is_number();
             perf.retain(|key, value| match value.as_object_mut() {
-                Some(fields) if key == "linux" => {
+                Some(fields) if key == "linux" || key == "win" => {
                     fields.retain(|_, value| primitive(value));
                     true
                 }
@@ -284,6 +284,7 @@ mod tests {
             "perf": {
                 "profile": "client",
                 "linux": { "huge-pages": true, "nested": {} },
+                "win": { "precise-timer": true, "list": [] },
                 "route-cache-max": 512,
                 "nested": { "secret": "strip-me" },
                 "list": ["a", "b"],
@@ -294,6 +295,7 @@ mod tests {
         let out = configs(input).unwrap();
         assert_eq!(out["perf"]["profile"], "client");
         assert_eq!(out["perf"]["linux"], json!({ "huge-pages": true }));
+        assert_eq!(out["perf"]["win"], json!({ "precise-timer": true }));
         assert_eq!(out["perf"]["route-cache-max"], 512);
         assert!(out["perf"].get("nested").is_none());
         assert!(out["perf"].get("list").is_none());

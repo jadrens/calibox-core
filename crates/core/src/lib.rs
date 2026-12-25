@@ -15,6 +15,7 @@ pub use private_file::protect_database;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod splice;
 mod target;
+pub mod timer;
 pub use target::{AddressFormat, Host, Target};
 pub mod udp;
 mod upstream;

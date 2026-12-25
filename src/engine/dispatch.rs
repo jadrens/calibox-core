@@ -1,6 +1,6 @@
 use super::{Dispatcher, PreSniff};
 use crate::accounting::Account;
-use crate::platform::{Inspect, Platform};
+use crate::platform::{Inspect, Platform, SOCKETS_HAVE_IDS};
 use crate::stats::{Decision, Relookup};
 use anyhow::{Context as _, Result, ensure};
 use calibox_config::{FindMode, Mode};
@@ -278,9 +278,9 @@ impl Dispatcher {
         }
         OwnerLookup {
             process: process.wanted(needed.process),
-            uid: socket.wanted(needed.uid),
-            gid: needed.gid,
-            mark: socket.wanted(needed.mark),
+            uid: SOCKETS_HAVE_IDS && socket.wanted(needed.uid),
+            gid: SOCKETS_HAVE_IDS && needed.gid,
+            mark: SOCKETS_HAVE_IDS && socket.wanted(needed.mark),
         }
     }
 

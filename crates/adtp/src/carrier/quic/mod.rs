@@ -43,7 +43,6 @@ use std::net::SocketAddr;
 use std::ops::Range;
 use std::sync::Arc;
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
 use bytes::{Buf, Bytes};
 
 pub(crate) use self::relay::Target;
@@ -314,12 +313,10 @@ impl PacketCarrier for QuicCarrier {
         })
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn try_recv_packet_bytes(&self) -> Option<(Bytes, SocketAddr)> {
         self.udp.try_recv_packet_bytes()
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn recv_packet_bytes<'a>(
         &'a self,
         _buf: &'a mut [u8],

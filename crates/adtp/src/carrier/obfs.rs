@@ -18,7 +18,6 @@ use std::net::SocketAddr;
 
 use aws_lc_rs::cipher::{AES_128, EncryptingKey, EncryptionContext, UnboundCipherKey};
 use bytes::Bytes;
-#[cfg(any(target_os = "linux", target_os = "android", test))]
 use bytes::{Buf, BytesMut};
 use rand::RngCore;
 
@@ -70,7 +69,6 @@ impl Codec {
     }
 
     /// Copy the packet of `datagram` into `slab` and split it off, or leave `slab` empty.
-    #[cfg(any(target_os = "linux", target_os = "android", test))]
     fn open_into(&self, datagram: &[u8], slab: &mut BytesMut) -> Option<Bytes> {
         let (salt, data) = datagram.split_at_checked(SALT_LEN)?;
         slab.extend_from_slice(data);
@@ -199,7 +197,6 @@ impl PacketCarrier for ObfsCarrier {
         self.udp.try_recv_packet_bytes()
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn recv_packet_bytes<'a>(
         &'a self,
         _buf: &'a mut [u8],
@@ -354,7 +351,6 @@ mod tests {
         assert_eq!((&buf[..n], src), (&b"second"[..], tx.local_addr().unwrap()));
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
     async fn segments_arrive_as_separate_packets() {
         let (tx, rx) = (carrier(PASSWORD).await, carrier(PASSWORD).await);
@@ -374,7 +370,6 @@ mod tests {
     }
 
     /// A batch that is only too long with the overhead is sent in part, not refused.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
     async fn oversized_batch_is_sent_in_part() {
         let (tx, rx) = (carrier(PASSWORD).await, carrier(PASSWORD).await);

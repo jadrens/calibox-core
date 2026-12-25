@@ -24,6 +24,12 @@ config:
   #   tcp-cc: kernel-default
   #   adtp-ftcp: fallback-udp
 
+# perf:
+#   win:                       # Only has an effect on Windows, ignored elsewhere
+#     precise-timer: profile     # Timers of 1 ms while ADTP and HY2 pace what they send
+#     udp-segmentation: profile  # adtp-udp sends many packets with one call (USO)
+#     udp-coalescing: profile    # adtp-udp receives many packets with one call (URO)
+
 api:
   enable: true
   listen: 127.0.0.1:9090

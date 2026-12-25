@@ -647,6 +647,9 @@ impl ConnDriver {
             self.flush_tx().await;
             let fec_tail = self.paths().filter_map(Path::fec_tail_at).min();
             let pacer_deadline = self.paths().filter_map(|p| p.pacer_deadline).min();
+            if fec_tail.is_some() || pacer_deadline.is_some() {
+                calibox_transport::timer::expect_short_sleep();
+            }
 
             tokio::select! {
                 biased;

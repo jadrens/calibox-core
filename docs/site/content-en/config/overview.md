@@ -126,6 +126,10 @@ The example mirrors `examples/linux.yaml`. It includes all 15 top-level blocks a
 #     huge-pages: profile                       # Enable MADV_HUGEPAGE hints for large lookup tables
 #     allocator-arenas: profile                 # Allocator arena count (0..=128, 0 uses the allocator default; glibc only)
 #     allocator-trim: profile                   # Return unused memory regularly (glibc only)
+#   win:                                        # Only has an effect on Windows, ignored elsewhere
+#     precise-timer: profile                    # Timers of 1 ms while ADTP and HY2 pace what they send
+#     udp-segmentation: profile                 # adtp-udp sends many packets with one call (USO)
+#     udp-coalescing: profile                   # adtp-udp receives many packets with one call (URO)
 #   ip-matcher: profile                         # IP rule matcher: binary-search | dir24-8
 #   domain-matcher: profile                     # Domain rule matcher: compact | fast
 #   checksum: profile                           # Checksum implementation: auto (detect CPU) | scalar | simd

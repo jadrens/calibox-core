@@ -43,6 +43,8 @@ pub fn apply_runtime_perf(perf: &calibox_config::ResolvedPerf) {
         udp_recv_buffer_bytes: perf.udp_recv_buffer_bytes,
         udp_send_buffer_bytes: perf.udp_send_buffer_bytes,
     });
+    calibox_transport::net::configure_udp_batch(perf.win.udp_segmentation, perf.win.udp_coalescing);
+    calibox_transport::timer::allow_precise(perf.win.precise_timer);
     calibox_transport::udp::configure_udp_session_defaults(
         std::time::Duration::from_secs(perf.udp_session_idle_secs),
         perf.udp_channel_capacity,

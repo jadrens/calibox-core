@@ -112,6 +112,10 @@ pub enum Inspect {
     Process,
 }
 
+/// Whether sockets belong to a user and can carry a mark. Otherwise `UID`, `GID` and `FWMARK` rules
+/// never match, and nothing is searched for them.
+pub const SOCKETS_HAVE_IDS: bool = !cfg!(windows);
+
 pub trait Platform: Send + Sync {
     fn system_hosts(&self) -> Result<String>;
     fn owner(
@@ -254,9 +258,9 @@ impl Platform for Native {
         source: SocketAddr,
         target: Option<SocketAddr>,
         network: &str,
-        inspect: Inspect,
+        _: Inspect,
     ) -> Option<SocketOwner> {
-        calibox_windows::socket_owner(source, target, network, inspect == Inspect::Process)
+        calibox_windows::socket_owner(source, target, network)
     }
 
     fn system_proxy(&self, kind: &str, address: SocketAddr) -> Result<Box<dyn Send>> {

@@ -23,3 +23,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Services",
     "Win32_System_Threading",
 ] }
+
+[target.'cfg(windows)'.dev-dependencies]
+socket2 = "0.6"

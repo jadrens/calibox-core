@@ -29,6 +29,10 @@ perf:
   #   huge-pages: profile                    # true | false. Huge pages for large tables. Default: profile
   #   allocator-arenas: profile              # 0-128. 0: chosen by the allocator. Default: profile
   #   allocator-trim: profile                # true | false. Return unused memory regularly. Default: profile
+  # win:                                     # Only has an effect on Windows
+  #   precise-timer: profile                 # true | false. Timers of 1 ms for paced sending. Default: profile
+  #   udp-segmentation: profile              # true | false. Send many UDP packets with one call. Default: profile
+  #   udp-coalescing: profile                # true | false. Receive many UDP packets with one call. Default: profile
   # ip-matcher: profile                      # binary-search | dir24-8. Default: profile
   # domain-matcher: profile                  # compact | fast. Default: profile
   # checksum: profile                        # auto | scalar | simd. Default: profile
@@ -90,6 +94,10 @@ When the protocol of a connection is detected. The default is the same for every
 **`linux`**: [`object`](#perf-linux)
 
 Options that only have an effect on Linux and Android.
+
+**`win`**: [`object`](#perf-win)
+
+Options that only have an effect on Windows.
 
 **`ip-matcher`**: `string`
 
@@ -311,11 +319,11 @@ These rules need them, also inside `AND`, `OR`, `NOT`, `RULE-SET` and `SUB-RULE`
 
 **`find-socket`**: `string`
 
-Asks the kernel for the local socket of the connection. This gives the user ID and the mark of the socket, and with [eBPF](#ebpf-process-lookup) also the group ID. It is fast, and also the first step of the process lookup: with `off`, no process is found either, and none of the rules above that need it match. Default value is `on-demand`.
+Asks the kernel for the local socket of the connection. This gives the user ID and the mark of the socket, and with [eBPF](#ebpf-process-lookup) also the group ID. Sockets on Windows have none of these, only the process that owns them. It is fast, and also the first step of the process lookup: with `off`, no process is found either, and none of the rules above that need it match. Default value is `on-demand`.
 
 **`find-process`**: `string`
 
-Searches the process that owns the socket. This gives its name, path and group ID, and is much slower than `find-socket` without eBPF. Rules of the modes `global` and `direct` are not used, so `on-demand` finds nothing there. If it is not looked up, the name and path are empty and `PROCESS-*` rules do not match. It can be changed at runtime with [`PATCH /configs`](/docs/other/webapi/configs/). Default value is `on-demand`.
+Searches the process that owns the socket. This gives its name, path and group ID, and on Linux without eBPF is much slower than `find-socket`. On Windows it adds almost nothing. Rules of the modes `global` and `direct` are not used, so `on-demand` finds nothing there. If it is not looked up, the name and path are empty and `PROCESS-*` rules do not match. It can be changed at runtime with [`PATCH /configs`](/docs/other/webapi/configs/). Default value is `on-demand`.
 
 While [`stats.apps`](/docs/config/stats/) is on, `find-socket` and `find-process` both work like `always`, because the traffic of each connection is counted for its app.
 
@@ -422,6 +430,30 @@ The maximum number of arenas of the memory allocator. Only has an effect with gl
 
 Whether to return unused memory to the system regularly with `malloc_trim`. Only has an effect with glibc. Default value is `profile`.
 
+## `perf.win`
+
+```yaml
+perf:
+  win:
+    precise-timer: true
+    udp-segmentation: true
+    udp-coalescing: false
+```
+
+These options use features of Windows. On other systems they are accepted but do nothing.
+
+**`precise-timer`**: `boolean`
+
+Whether timers are precise to 1 ms instead of 15.6 ms while [ADTP](/docs/protocols/adtp/) and [Hysteria 2](/docs/protocols/hysteria2/) pace what they send. Without it, paths with a very low latency, such as a local network, may stay far below the rate they should reach. From a latency of about 10 ms the difference is small. It is only on while needed, until about 1 second after, and uses more battery during that time. Default value is `profile`.
+
+**`udp-segmentation`**: `boolean`
+
+Whether `adtp-udp` hands many UDP packets to the system with one call (USO), which uses less CPU. Needs Windows 10 2004 or later. If the system does not support it, packets are sent one by one. Applies to sockets that are opened afterwards. Default value is `profile`.
+
+**`udp-coalescing`**: `boolean`
+
+Whether the system may join UDP packets that `adtp-udp` receives and deliver them with one call (URO). Needs Windows 10 2004 or later. On some computers the system joins packets without telling their size, and that batch is lost. calibox then turns it off for the socket. Applies to sockets that are opened afterwards. Default value is `profile`.
+
 ## Profiles
 
 The following values are the same on all profiles and are not listed in the table:
@@ -430,6 +462,7 @@ The following values are the same on all profiles and are not listed in the tabl
 - `dir24-8-min-ranges` is `64`.
 - `route-cache-ttl-secs` is `300`, `dynamic-shrink-idle-secs` is `120` and `dynamic-tick-secs` is `30`.
 - `linux.tcp-splice` and `tcp-nodelay` are `true`.
+- `win.precise-timer` and `win.udp-segmentation` are `true`.
 - `tcp-recv-buffer-kb` and `tcp-send-buffer-kb` are `0`.
 
 | Field | `low-mem` | `low-compute` | `client-lite` | `client` (default) | `client-heavy` | `server-lite` | `server` | `server-heavy` | `max-throughput` | `dynamic` |
@@ -449,6 +482,7 @@ The following values are the same on all profiles and are not listed in the tabl
 | `stats-max-buckets` | `256` | `512` | `512` | `1024` | `2048` | `512` | `2048` | `4096` | `2048` | `2048` |
 | `linux.allocator-arenas` | `2` | `2` | `2` | `4` | `4` | `4` | `8` | `0` | `8` | `4` |
 | `linux.allocator-trim` | `true` | `true` | `true` | `true` | `true` | `true` | `false` | `false` | `false` | `true` |
+| `win.udp-coalescing` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `true` | `false` |
 | `sqlite-cache-kb` | `128` | `256` | `256` | `256` | `512` | `256` | `512` | `1024` | `1024` | `256` |
 | `dynamic-scaling` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `true` |
 | `worker-threads` | `2` | `2` | `2` | `0` | `0` | `0` | `0` | `0` | `0` | `0` |

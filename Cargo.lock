@@ -1037,6 +1037,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "bytes",
  "libc",
  "serde",
  "serde_json",
@@ -1127,6 +1128,7 @@ dependencies = [
  "parking_lot",
  "serde",
  "serde_json",
+ "socket2",
  "tracing",
  "windows-sys 0.61.2",
 ]
