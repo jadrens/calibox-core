@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 安全漏洞 / Security vulnerability
+    url: https://github.com/jadrens/calibox-core/security/advisories/new
+    about: 请私下报告，不要在公开 Issue 中贴出崩溃报文或 PoC。Please report privately, and do not post crashes or proofs of concept in public issues.

@@ -254,6 +254,12 @@ Rust 代码统一用 `cargo fmt --all` 格式化，规范见 [`rustfmt.toml`](ru
   <img src="https://jadrens.github.io/calibox-core/code-lines-light.svg" width="720" alt="代码行数随提交历史的变化">
 </picture>
 
+## 参与贡献
+
+提交代码前请先阅读[参与贡献](CONTRIBUTING.md)。只有接受[贡献者许可协议](CLA.zh.md)后，贡献才会被合并。
+
+发现安全漏洞时，请按[安全策略](SECURITY.md)私下报告，不要提交公开 Issue。
+
 ## 许可证
 
 Copyright 2026 Jadren
