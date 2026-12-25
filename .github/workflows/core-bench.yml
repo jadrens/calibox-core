@@ -1,0 +1,87 @@
+name: Core Benchmark
+
+# Compares the CPU time that two revisions of the core need for the same work, for each protocol.
+# Either push to a core-bench/** branch (base: main), or run it by hand:
+#   gh workflow run core-bench.yml --ref <branch> -f base=main
+on:
+  push:
+    branches:
+      - 'core-bench/**'
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Branch, tag or commit to compare against
+        default: main
+      rounds:
+        description: Alternating rounds
+        default: '9'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: core-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: build (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - { name: base, ref: "${{ inputs.base || 'main' }}" }
+          - { name: new, ref: '' }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref || github.sha }}
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install 1.96.0 --profile minimal && rustup default 1.96.0
+      - name: Build
+        run: |
+          cargo build --release --locked --bin calibox-core
+          mkdir bin
+          cp target/release/calibox-core "bin/${{ matrix.name }}"
+          git rev-parse HEAD > "bin/${{ matrix.name }}.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: core-${{ matrix.name }}
+          path: bin
+
+  compare:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: core-*
+          path: bin
+          merge-multiple: true
+      - name: Compare
+        env:
+          ROUNDS: ${{ inputs.rounds || '9' }}
+        run: |
+          chmod +x bin/base bin/new
+          # The tracked connections of a few rounds fill the default table, and then packets are lost.
+          sudo sysctl -w net.netfilter.nf_conntrack_max=2097152
+          {
+            echo "base $(cat bin/base.txt), new $(cat bin/new.txt)"
+            echo
+            python3 tools/core_bench.py base=bin/base new=bin/new --rounds "$ROUNDS"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          cat /proc/sys/net/netfilter/nf_conntrack_count
+          sudo dmesg | grep -i conntrack || true

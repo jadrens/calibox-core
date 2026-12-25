@@ -6,7 +6,7 @@ name: CI
 #   gh workflow run ci.yml --ref <branch> -f repeat=<test name> -f package=calibox-dns
 on:
   push:
-    branches-ignore: ['bench/**']
+    branches-ignore: ['bench/**', 'core-bench/**']
   pull_request:
   workflow_dispatch:
     inputs:
