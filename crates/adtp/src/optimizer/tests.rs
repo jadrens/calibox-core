@@ -1750,3 +1750,64 @@ fn steady_uniform_zero_queue_wall_triggers_raw_wall_cliff_and_holds_cap() {
     assert!(opt.policer_bw_cap_bps.is_some() && opt.policer_cap_rtts > 0);
     assert!(cap_before.unwrap() <= 12_100_000.0);
 }
+
+/// Startup may take more rounds on a lossy path, as long as the rate still rises.
+#[test]
+fn startup_keeps_opening_while_the_rate_rises_without_a_queue() {
+    let phase_after = |rounds: u32, growth: f64, rtt_ms: f64| {
+        let mut opt = UtilityOptimizer::new(0, 1300, 16);
+        opt.observe_min_rtt(100_000.0);
+        let mut rate = 300_000.0;
+        for round in 0..rounds {
+            let rtt_ms = if round < 3 { 100.0 } else { rtt_ms };
+            opt.on_observation(window(rtt_ms, rate, 20, 80));
+            rate *= growth;
+        }
+        opt.phase
+    };
+    assert_eq!(phase_after(14, 1.2, 100.0), OptPhase::ColdStart);
+    assert_eq!(phase_after(14, 1.0, 100.0), OptPhase::Steady);
+    assert_eq!(phase_after(14, 1.2, 125.0), OptPhase::Steady);
+    assert_eq!(phase_after(21, 1.2, 100.0), OptPhase::Steady);
+}
+
+/// Repairs that are planned but not sent must not pass for overload: the loss estimate
+/// would stay low and the rate would no longer make up for the loss.
+#[test]
+fn held_back_repairs_do_not_hide_the_loss_rate_of_the_path() {
+    let mut opt = UtilityOptimizer::new(0, 1300, 16);
+    opt.observe_min_rtt(120_000.0);
+    opt.phase = OptPhase::Steady;
+    opt.has_bw_sample = true;
+    opt.rtt_count = 20;
+    opt.startup_min_loss = Some(0.25);
+    opt.bw_est_bps = 3_000_000.0;
+    opt.g_max_bps = 3_000_000.0;
+    opt.p_base = 0.08;
+    opt.p_fast = 0.08;
+    opt.p_slow = 0.08;
+    for _ in 0..12 {
+        opt.x = 1.0;
+        opt.y = 0.4;
+        opt.plan.y = 0.0;
+        opt.on_observation(window(120.0, 2_100_000.0, 60, 140));
+    }
+    assert!(opt.p_base > 0.25, "p_base={}", opt.p_base);
+}
+
+/// A few late arrivals among many real losses are no proof that the path only reorders.
+#[test]
+fn spurious_losses_count_by_their_share_of_all_losses() {
+    let p_base_after = |lost: u64, spurious: u64| {
+        let mut opt = UtilityOptimizer::new(0, 1300, 16);
+        opt.p_base = 0.3;
+        opt.p_fast = 0.3;
+        opt.p_slow = 0.3;
+        opt.recent_lost = lost as f64;
+        opt.on_spurious_losses(spurious);
+        opt.p_base
+    };
+    assert!(p_base_after(60, 4) > 0.25);
+    assert!(p_base_after(4, 4) < 0.08);
+    assert!(p_base_after(0, 6) < 0.04);
+}

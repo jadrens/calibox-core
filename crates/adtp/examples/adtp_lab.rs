@@ -683,7 +683,129 @@ fn scenarios() -> Vec<Scenario> {
         bg_up_mbps: 0.0,
     };
     let base = Link::new(20.0, 20.0);
+    let path = Link::new(100.0, 60.0).queue(120.0);
     let mut v = vec![
+        // --- the paths of tools/adtp_pathbench: 100 Mbit/s, 120 ms; short runs show the startup ---
+        sym(
+            "path-loss0-start",
+            "path-start",
+            path,
+            vec![bulk_down(10 * MB)],
+        ),
+        sym(
+            "path-loss5-start",
+            "path-start",
+            path.loss(0.05),
+            vec![bulk_down(10 * MB)],
+        ),
+        sym(
+            "path-loss10-start",
+            "path-start",
+            path.loss(0.10),
+            vec![bulk_down(10 * MB)],
+        ),
+        sym(
+            "path-loss20-start",
+            "path-start",
+            path.loss(0.20),
+            vec![bulk_down(10 * MB)],
+        ),
+        sym(
+            "path-loss30-start",
+            "path-start",
+            path.loss(0.30),
+            vec![bulk_down(10 * MB)],
+        ),
+        sym(
+            "path-burst5-start",
+            "path-start",
+            path.ge(0.05 / 0.95 / 5.0, 1.0 / 5.0),
+            vec![bulk_down(10 * MB)],
+        ),
+        sym(
+            "path-burst10-start",
+            "path-start",
+            path.ge(0.10 / 0.90 / 8.0, 1.0 / 8.0),
+            vec![bulk_down(10 * MB)],
+        ),
+        sym(
+            "path-shallow-start",
+            "path-start",
+            path.queue(15.0),
+            vec![bulk_down(10 * MB)],
+        ),
+        sym(
+            "path-policer-start",
+            "path-start",
+            path.queue(2.0).policer(75_000.0),
+            vec![bulk_down(10 * MB)],
+        ),
+        sym(
+            "path-jitter5-start",
+            "path-start",
+            path.loss(0.05).jitter(12.0),
+            vec![bulk_down(10 * MB)],
+        ),
+        sym(
+            "path-loss0-long",
+            "path-long",
+            path,
+            vec![bulk_down(100 * MB)],
+        ),
+        sym(
+            "path-loss5-long",
+            "path-long",
+            path.loss(0.05),
+            vec![bulk_down(100 * MB)],
+        ),
+        sym(
+            "path-loss10-long",
+            "path-long",
+            path.loss(0.10),
+            vec![bulk_down(100 * MB)],
+        ),
+        sym(
+            "path-loss20-long",
+            "path-long",
+            path.loss(0.20),
+            vec![bulk_down(100 * MB)],
+        ),
+        sym(
+            "path-loss30-long",
+            "path-long",
+            path.loss(0.30),
+            vec![bulk_down(100 * MB)],
+        ),
+        sym(
+            "path-burst5-long",
+            "path-long",
+            path.ge(0.05 / 0.95 / 5.0, 1.0 / 5.0),
+            vec![bulk_down(100 * MB)],
+        ),
+        sym(
+            "path-burst10-long",
+            "path-long",
+            path.ge(0.10 / 0.90 / 8.0, 1.0 / 8.0),
+            vec![bulk_down(100 * MB)],
+        ),
+        sym(
+            "path-shallow-long",
+            "path-long",
+            path.queue(15.0),
+            vec![bulk_down(100 * MB)],
+        ),
+        sym(
+            "path-policer-long",
+            "path-long",
+            path.queue(2.0).policer(75_000.0),
+            vec![bulk_down(100 * MB)],
+        ),
+        sym(
+            "path-jitter5-long",
+            "path-long",
+            path.loss(0.05).jitter(12.0),
+            vec![bulk_down(100 * MB)],
+        ),
         // --- clean reference ---
         sym("clean-bulk", "clean", base, vec![bulk(8 * MB)]),
         sym("clean-interactive", "clean", base, vec![interactive(20.0)]),
