@@ -27,6 +27,7 @@ use crate::wire::{
 };
 
 use super::controller::{ModeController, RxSampler};
+use super::liveness::Liveness;
 use super::pool::{CarrierFactory, spawn_client_rx_loop};
 use super::types::{
     ConnCommand, ConnectionStats, InboundPkt, MTU_BLACKHOLE_LOSSES, is_msg_too_big,
@@ -87,6 +88,8 @@ pub(super) struct ConnInitParams {
     pub(super) hop_interval: Option<Duration>,
     pub(super) hop_ports: Option<HopPorts>,
     pub(super) local_max_paths: u8,
+    /// Where a client tells that its server is silent.
+    pub(super) doubt: Option<watch::Sender<Option<Duration>>>,
 }
 
 pub(super) struct ConnDriver {
@@ -136,6 +139,8 @@ pub(super) struct ConnDriver {
     pub(super) spin_bit: bool,
     pub(super) peer_spin: bool,
     pub(super) closed: bool,
+    pub(super) close_reason: &'static str,
+    pub(super) liveness: Option<Liveness>,
     pub(super) datagram_tx: mpsc::Sender<Bytes>,
     pub(super) on_close: Option<Box<dyn FnOnce(u32) + Send>>,
     pub(super) path_cache: Option<Arc<PathProfileCache>>,
@@ -359,6 +364,8 @@ impl ConnDriver {
             spin_bit: false,
             peer_spin: false,
             closed: false,
+            close_reason: "closed",
+            liveness: p.doubt.map(Liveness::new),
             datagram_tx: p.datagram_tx,
             on_close: p.on_close,
             path_cache: p.path_cache,
@@ -817,7 +824,7 @@ impl ConnDriver {
 
         self.paths.stop_all();
         self.sync_stats();
-        self.mux.close_all();
+        self.mux.close_all(self.close_reason);
         if let Some(cb) = self.on_close.take() {
             cb(self.cid);
         }
@@ -861,6 +868,12 @@ impl ConnDriver {
                     .push_back(Frame::PathChallenge { data: token });
                 self.sync_stats();
             }
+            ConnCommand::Probe => self.ctrl_queue.push_back(Frame::Ping),
+            ConnCommand::Abandon(reason) => {
+                self.ctrl_queue.clear();
+                self.close_reason = reason;
+                self.closed = true;
+            }
             ConnCommand::Close { code, reason } => {
                 self.ctrl_queue.push_back(Frame::Close {
                     error_code: code,
@@ -874,8 +887,13 @@ impl ConnDriver {
     async fn on_timer(&mut self) {
         let now = Instant::now();
         if now.saturating_duration_since(self.last_activity) >= self.idle_timeout {
+            self.close_reason = "idle timeout";
             self.closed = true;
             return;
+        }
+        let pto = self.arq.rtt.pto();
+        if self.liveness.as_mut().is_some_and(|l| l.tick(now, pto)) {
+            self.ctrl_queue.push_back(Frame::Ping);
         }
         // TLP / PTO tail-loss check
         if let Some(probes) = self.arq.check_tlp_timeout(now) {
@@ -1173,6 +1191,7 @@ mod tests {
             hop_interval: None,
             hop_ports: None,
             local_max_paths: 8,
+            doubt: None,
         });
         (drv, accept_stream_rx, datagram_rx)
     }

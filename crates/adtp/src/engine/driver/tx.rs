@@ -83,6 +83,9 @@ impl ConnDriver {
         let ack_eliciting = packet.ack_eliciting;
         let sent_at = Instant::now();
         self.last_send = sent_at;
+        if ack_eliciting && let Some(live) = &mut self.liveness {
+            live.sent(sent_at);
+        }
 
         // Charge data/retransmit L2 wire bytes (UDP payload + 42B Eth/IP/UDP headers)
         // to the non-blocking EDT pacer so pacing matches actual wire-rate policers.
