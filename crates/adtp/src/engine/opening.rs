@@ -153,7 +153,7 @@ impl Opening {
                 break;
             }
             // Whatever waits has to go elsewhere.
-            if self.mux.has_sendable_data() || !self.datagrams.is_empty() {
+            if self.mux.has_sendable_data(0) || !self.datagrams.is_empty() {
                 break;
             }
             match tokio::time::timeout_at(until, self.wait()).await {
