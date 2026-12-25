@@ -141,16 +141,16 @@ async fn an_outage_of_seconds_ends_nothing() {
         let cid = pool.get_connection().await.unwrap().cid();
         for outage in [2, 4, 8] {
             net.set_rule(|_, _, _| None);
-            let waiting = async {
-                echo(&mut stream).await.unwrap();
-                // One that starts in the middle of it gets through as well.
-                visit(&pool).await;
+            let open = async { echo(&mut stream).await.unwrap() };
+            let new = async {
+                sleep(SEC * 3 / 2).await;
+                drop(visit(&pool).await);
             };
             let network = async {
                 sleep(SEC * outage).await;
                 net.lossless();
             };
-            tokio::join!(waiting, network);
+            tokio::join!(open, new, network);
             sleep(SEC * 5).await;
             assert_eq!(pool.get_connection().await.unwrap().cid(), cid);
         }
