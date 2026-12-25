@@ -8,7 +8,7 @@ use base64::Engine as _;
 use calibox_ss::{
     Inbound, Proxy, outbound_with_perf, prepare_with_options, prepare_with_perf, validate,
 };
-use calibox_transport::{Flow, Handler, Stream};
+use calibox_transport::{Flow, Handler, Origin, Stream, Target};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::timeout;
@@ -18,12 +18,12 @@ struct DirectLoopback;
 #[async_trait]
 impl Handler for DirectLoopback {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
-        let addr: SocketAddr = format!("{}:{}", flow.host, flow.port).parse()?;
+        let addr: SocketAddr = format!("{}:{}", flow.target.host, flow.target.port).parse()?;
         Ok(Box::new(TcpStream::connect(addr).await?))
     }
 
     async fn associate(&self, flow: Flow) -> Result<Option<calibox_transport::udp::Association>> {
-        let addr: SocketAddr = format!("{}:{}", flow.host, flow.port).parse()?;
+        let addr: SocketAddr = format!("{}:{}", flow.target.host, flow.target.port).parse()?;
         let socket = UdpSocket::bind("127.0.0.1:0").await?;
         socket.connect(addr).await?;
         Ok(Some(Box::new(calibox_transport::udp::Connected(socket))))
@@ -132,14 +132,10 @@ async fn ss2022_over_adtp_forwarding_half_close_0rtt_concurrency_and_uot() -> Re
     let payload = vec![0x3Cu8; 20 * 1024];
     let mut stream = timeout(
         Duration::from_secs(5),
-        outbound.connect(Flow {
-            user: Some(0),
-            inbound: "test".into(),
-            host: echo_addr.ip().to_string(),
-            port: echo_addr.port(),
-            source: "127.0.0.1:20000".parse()?,
-            ingress: Default::default(),
-        }),
+        outbound.connect(Flow::new(
+            Target::new(echo_addr.ip().to_string(), echo_addr.port()),
+            Origin::new("test", "127.0.0.1:20000".parse()?).user(0),
+        )),
     )
     .await??;
     stream.write_all(&payload).await?;
@@ -159,14 +155,10 @@ async fn ss2022_over_adtp_forwarding_half_close_0rtt_concurrency_and_uot() -> Re
             let msg = format!("ss2022-adtp-stream-{idx}-{}", "y".repeat(4096));
             let mut s = timeout(
                 Duration::from_secs(5),
-                out.connect(Flow {
-                    user: Some(0),
-                    inbound: "test".into(),
-                    host: echo_addr.ip().to_string(),
-                    port: echo_addr.port(),
-                    source: "127.0.0.1:20001".parse().unwrap(),
-                    ingress: Default::default(),
-                }),
+                out.connect(Flow::new(
+                    Target::new(echo_addr.ip().to_string(), echo_addr.port()),
+                    Origin::new("test", "127.0.0.1:20001".parse().unwrap()).user(0),
+                )),
             )
             .await??;
             s.write_all(msg.as_bytes()).await?;
@@ -185,14 +177,10 @@ async fn ss2022_over_adtp_forwarding_half_close_0rtt_concurrency_and_uot() -> Re
     // 3. Default native ADTP datagram UDP (small + 8 KiB fragmented)
     let mut assoc = timeout(
         Duration::from_secs(5),
-        outbound.associate(Flow {
-            user: Some(0),
-            inbound: "test".into(),
-            host: udp_echo_addr.ip().to_string(),
-            port: udp_echo_addr.port(),
-            source: "127.0.0.1:20002".parse()?,
-            ingress: Default::default(),
-        }),
+        outbound.associate(Flow::new(
+            Target::new(udp_echo_addr.ip().to_string(), udp_echo_addr.port()),
+            Origin::new("test", "127.0.0.1:20002".parse()?).user(0),
+        )),
     )
     .await??
     .expect("ADTP datagram UDP enabled");
@@ -233,14 +221,10 @@ async fn ss2022_over_adtp_forwarding_half_close_0rtt_concurrency_and_uot() -> Re
     let reply = timeout(
         Duration::from_secs(5),
         uot_outbound.exchange(
-            Flow {
-                user: Some(0),
-                inbound: "test".into(),
-                host: udp_echo_addr.ip().to_string(),
-                port: udp_echo_addr.port(),
-                source: "127.0.0.1:20003".parse()?,
-                ingress: Default::default(),
-            },
+            Flow::new(
+                Target::new(udp_echo_addr.ip().to_string(), udp_echo_addr.port()),
+                Origin::new("test", "127.0.0.1:20003".parse()?).user(0),
+            ),
             b"ping-uot-adtp".to_vec(),
         ),
     )
@@ -414,14 +398,10 @@ async fn software_fast_ciphers_tcp_udp_and_adtp_roundtrip() -> Result<()> {
         let payload = vec![0x5Au8; 72 * 1024];
         let mut s = timeout(
             Duration::from_secs(5),
-            outbound.connect(Flow {
-                user: Some(0),
-                inbound: "test".into(),
-                host: echo_addr.ip().to_string(),
-                port: echo_addr.port(),
-                source: "127.0.0.1:21000".parse()?,
-                ingress: Default::default(),
-            }),
+            outbound.connect(Flow::new(
+                Target::new(echo_addr.ip().to_string(), echo_addr.port()),
+                Origin::new("test", "127.0.0.1:21000".parse()?).user(0),
+            )),
         )
         .await??;
         s.write_all(&payload).await?;
@@ -436,14 +416,10 @@ async fn software_fast_ciphers_tcp_udp_and_adtp_roundtrip() -> Result<()> {
         let udp_reply = timeout(
             Duration::from_secs(5),
             outbound.exchange(
-                Flow {
-                    user: Some(0),
-                    inbound: "test".into(),
-                    host: udp_echo_addr.ip().to_string(),
-                    port: udp_echo_addr.port(),
-                    source: "127.0.0.1:21001".parse()?,
-                    ingress: Default::default(),
-                },
+                Flow::new(
+                    Target::new(udp_echo_addr.ip().to_string(), udp_echo_addr.port()),
+                    Origin::new("test", "127.0.0.1:21001".parse()?).user(0),
+                ),
                 format!("udp-{cipher}").into_bytes(),
             ),
         )
@@ -520,14 +496,10 @@ async fn software_fast_ciphers_tcp_udp_and_adtp_roundtrip() -> Result<()> {
         )?;
         let mut s = timeout(
             Duration::from_secs(5),
-            outbound.connect(Flow {
-                user: Some(0),
-                inbound: "test".into(),
-                host: echo_addr.ip().to_string(),
-                port: echo_addr.port(),
-                source: "127.0.0.1:21002".parse()?,
-                ingress: Default::default(),
-            }),
+            outbound.connect(Flow::new(
+                Target::new(echo_addr.ip().to_string(), echo_addr.port()),
+                Origin::new("test", "127.0.0.1:21002".parse()?).user(0),
+            )),
         )
         .await??;
         let msg = vec![0x7Eu8; 40 * 1024];
@@ -546,14 +518,10 @@ async fn software_fast_ciphers_tcp_udp_and_adtp_roundtrip() -> Result<()> {
         let uot_reply = timeout(
             Duration::from_secs(5),
             outbound.exchange(
-                Flow {
-                    user: Some(0),
-                    inbound: "test".into(),
-                    host: udp_echo_addr.ip().to_string(),
-                    port: udp_echo_addr.port(),
-                    source: "127.0.0.1:21003".parse()?,
-                    ingress: Default::default(),
-                },
+                Flow::new(
+                    Target::new(udp_echo_addr.ip().to_string(), udp_echo_addr.port()),
+                    Origin::new("test", "127.0.0.1:21003".parse()?).user(0),
+                ),
                 b"uot-fast-cipher".to_vec(),
             ),
         )
@@ -626,14 +594,10 @@ async fn ss2022_over_adtp_resolves_hostname_server() -> Result<()> {
 
     let mut s = timeout(
         Duration::from_secs(5),
-        outbound.connect(Flow {
-            user: Some(0),
-            inbound: "test".into(),
-            host: echo_addr.ip().to_string(),
-            port: echo_addr.port(),
-            source: "127.0.0.1:21100".parse()?,
-            ingress: Default::default(),
-        }),
+        outbound.connect(Flow::new(
+            Target::new(echo_addr.ip().to_string(), echo_addr.port()),
+            Origin::new("test", "127.0.0.1:21100".parse()?).user(0),
+        )),
     )
     .await??;
     s.write_all(b"ddns-hostname-ok").await?;
@@ -663,13 +627,11 @@ async fn spawn_one_way(server: SocketAddr) -> Result<SocketAddr> {
 
 /// What reaches the target although the client never hears from the server.
 async fn assert_early_data(make: impl Fn() -> Result<Arc<dyn Handler>>) -> Result<()> {
-    let flow = |target: SocketAddr| Flow {
-        user: Some(0),
-        inbound: "test".into(),
-        host: target.ip().to_string(),
-        port: target.port(),
-        source: "127.0.0.1:12345".parse().unwrap(),
-        ingress: Default::default(),
+    let flow = |target: SocketAddr| {
+        Flow::new(
+            Target::new(target.ip().to_string(), target.port()),
+            Origin::new("test", "127.0.0.1:12345".parse().unwrap()).user(0),
+        )
     };
     let mut hello = vec![22, 3, 1, 6, 251, 1, 0, 6, 247, 3, 3];
     hello.resize(1792, 0x5a);
@@ -786,14 +748,10 @@ async fn an_inbound_on_one_interface_keeps_its_disguise() -> Result<()> {
         }
     }))?;
     let outbound = outbound_with_perf("ss2022", proxy, None, None, None)?;
-    let connect = outbound.connect(Flow {
-        user: Some(0),
-        inbound: "test".into(),
-        host: echo_addr.ip().to_string(),
-        port: echo_addr.port(),
-        source: "127.0.0.1:20000".parse()?,
-        ingress: Default::default(),
-    });
+    let connect = outbound.connect(Flow::new(
+        Target::new(echo_addr.ip().to_string(), echo_addr.port()),
+        Origin::new("test", "127.0.0.1:20000".parse()?).user(0),
+    ));
     let mut stream = timeout(Duration::from_secs(10), connect).await??;
     stream.write_all(b"hello").await?;
     stream.shutdown().await?;

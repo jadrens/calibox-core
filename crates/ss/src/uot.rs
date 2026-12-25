@@ -1,15 +1,10 @@
-use std::{
-    collections::HashMap,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Result, anyhow, bail, ensure};
 use async_trait::async_trait;
 use bytes::{Buf, BytesMut};
 use calibox_transport::{
-    Handler, Stream,
+    AddressFormat, Handler, Stream, Target,
     udp::{Association, Datagram},
 };
 use shadowsocks::relay::Address;
@@ -30,22 +25,18 @@ const MAX_SESSIONS: usize = 512;
 const QUEUE_DEPTH: usize = 8;
 const MAX_PACKET: usize = u16::MAX as usize;
 
-// UoT per-packet address family bytes (sing/common/uot AddrParser):
-// 0x00 = IPv4, 0x01 = IPv6, 0x02 = Domain.
-const UOT_ATYP_IPV4: u8 = 0x00;
-const UOT_ATYP_IPV6: u8 = 0x01;
-const UOT_ATYP_DOMAIN: u8 = 0x02;
+/// The address of each packet (sing/common/uot AddrParser). The v2 request has a SOCKS5 one.
+const PACKET_ADDRESS: AddressFormat = AddressFormat {
+    ipv4: 0,
+    ipv6: 1,
+    domain: 2,
+    port_first: false,
+};
 
-// Standard SOCKS5 address family bytes used in UoT v2 Request header:
-// 0x01 = IPv4, 0x03 = Domain, 0x04 = IPv6.
-const SOCKS_ATYP_IPV4: u8 = 0x01;
-const SOCKS_ATYP_DOMAIN: u8 = 0x03;
-const SOCKS_ATYP_IPV6: u8 = 0x04;
-
-pub(crate) fn magic_version(addr: &Address) -> Option<u8> {
-    match addr {
-        Address::DomainNameAddress(domain, _) if domain == MAGIC_V2 => Some(2),
-        Address::DomainNameAddress(domain, _) if domain == MAGIC_V1 => Some(1),
+pub(crate) fn magic_version(target: &Target) -> Option<u8> {
+    match target.host.domain()? {
+        MAGIC_V2 => Some(2),
+        MAGIC_V1 => Some(1),
         _ => None,
     }
 }
@@ -55,94 +46,15 @@ fn magic_address(version: u8) -> Address {
     Address::DomainNameAddress(host.to_owned(), 0)
 }
 
-fn write_socks_addr(buf: &mut Vec<u8>, addr: &Address) -> Result<()> {
-    match addr {
-        Address::SocketAddress(SocketAddr::V4(v4)) => {
-            buf.push(SOCKS_ATYP_IPV4);
-            buf.extend_from_slice(&v4.ip().octets());
-            buf.extend_from_slice(&v4.port().to_be_bytes());
-        }
-        Address::SocketAddress(SocketAddr::V6(v6)) => {
-            buf.push(SOCKS_ATYP_IPV6);
-            buf.extend_from_slice(&v6.ip().octets());
-            buf.extend_from_slice(&v6.port().to_be_bytes());
-        }
-        Address::DomainNameAddress(domain, port) => {
-            let len = u8::try_from(domain.len()).map_err(|_| anyhow!("UoT domain too long"))?;
-            buf.push(SOCKS_ATYP_DOMAIN);
-            buf.push(len);
-            buf.extend_from_slice(domain.as_bytes());
-            buf.extend_from_slice(&port.to_be_bytes());
-        }
-    }
-    Ok(())
-}
-
-async fn read_socks_addr<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Address> {
-    let atyp = reader.read_u8().await?;
-    match atyp {
-        SOCKS_ATYP_IPV4 => {
-            let mut ip = [0u8; 4];
-            reader.read_exact(&mut ip).await?;
-            let port = reader.read_u16().await?;
-            Ok(Address::SocketAddress(SocketAddr::from((
-                Ipv4Addr::from(ip),
-                port,
-            ))))
-        }
-        SOCKS_ATYP_IPV6 => {
-            let mut ip = [0u8; 16];
-            reader.read_exact(&mut ip).await?;
-            let port = reader.read_u16().await?;
-            Ok(Address::SocketAddress(SocketAddr::from((
-                Ipv6Addr::from(ip),
-                port,
-            ))))
-        }
-        SOCKS_ATYP_DOMAIN => {
-            let len = usize::from(reader.read_u8().await?);
-            let mut domain = vec![0u8; len];
-            reader.read_exact(&mut domain).await?;
-            let domain = String::from_utf8(domain).map_err(|_| anyhow!("invalid UoT domain"))?;
-            let port = reader.read_u16().await?;
-            Ok(Address::DomainNameAddress(domain, port))
-        }
-        other => bail!("invalid UoT v2 request ATYP: {other}"),
-    }
-}
-
-fn write_uot_addr(buf: &mut Vec<u8>, addr: &Address) -> Result<()> {
-    match addr {
-        Address::SocketAddress(SocketAddr::V4(v4)) => {
-            buf.push(UOT_ATYP_IPV4);
-            buf.extend_from_slice(&v4.ip().octets());
-            buf.extend_from_slice(&v4.port().to_be_bytes());
-        }
-        Address::SocketAddress(SocketAddr::V6(v6)) => {
-            buf.push(UOT_ATYP_IPV6);
-            buf.extend_from_slice(&v6.ip().octets());
-            buf.extend_from_slice(&v6.port().to_be_bytes());
-        }
-        Address::DomainNameAddress(domain, port) => {
-            let len = u8::try_from(domain.len()).map_err(|_| anyhow!("UoT domain too long"))?;
-            buf.push(UOT_ATYP_DOMAIN);
-            buf.push(len);
-            buf.extend_from_slice(domain.as_bytes());
-            buf.extend_from_slice(&port.to_be_bytes());
-        }
-    }
-    Ok(())
-}
-
 async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
-    addr: Option<&Address>,
+    addr: Option<&Target>,
     data: &[u8],
 ) -> Result<()> {
     ensure!(data.len() <= MAX_PACKET, "oversized UoT UDP payload");
     let mut header = Vec::with_capacity(64);
     if let Some(addr) = addr {
-        write_uot_addr(&mut header, addr)?;
+        PACKET_ADDRESS.put(&mut header, addr)?;
     }
     header.extend_from_slice(&(data.len() as u16).to_be_bytes());
     writer.write_all(&header).await?;
@@ -168,7 +80,7 @@ impl FrameReader {
         &mut self,
         reader: &mut R,
         with_addr: bool,
-    ) -> Result<(Option<Address>, Vec<u8>)> {
+    ) -> Result<(Option<Target>, Vec<u8>)> {
         loop {
             if let Some((consumed, addr, data)) = try_parse_frame(&self.buf, with_addr)? {
                 self.buf.advance(consumed);
@@ -181,83 +93,30 @@ impl FrameReader {
     }
 }
 
-type ParsedFrame = (usize, Option<Address>, Vec<u8>);
+type ParsedFrame = (usize, Option<Target>, Vec<u8>);
 
 fn try_parse_frame(buf: &[u8], with_addr: bool) -> Result<Option<ParsedFrame>> {
-    let mut offset = 0usize;
-    let addr = if with_addr {
-        let Some(&atyp) = buf.get(offset) else {
+    let (addr, rest) = if with_addr {
+        let Some((addr, rest)) = PACKET_ADDRESS.split(buf)? else {
             return Ok(None);
         };
-        offset += 1;
-        match atyp {
-            UOT_ATYP_IPV4 => {
-                if buf.len() < offset + 6 {
-                    return Ok(None);
-                }
-                let ip = Ipv4Addr::new(
-                    buf[offset],
-                    buf[offset + 1],
-                    buf[offset + 2],
-                    buf[offset + 3],
-                );
-                let port = u16::from_be_bytes([buf[offset + 4], buf[offset + 5]]);
-                offset += 6;
-                Some(Address::SocketAddress(SocketAddr::from((ip, port))))
-            }
-            UOT_ATYP_IPV6 => {
-                if buf.len() < offset + 18 {
-                    return Ok(None);
-                }
-                let mut ip = [0u8; 16];
-                ip.copy_from_slice(&buf[offset..offset + 16]);
-                let port = u16::from_be_bytes([buf[offset + 16], buf[offset + 17]]);
-                offset += 18;
-                Some(Address::SocketAddress(SocketAddr::from((
-                    Ipv6Addr::from(ip),
-                    port,
-                ))))
-            }
-            UOT_ATYP_DOMAIN => {
-                let Some(&dlen) = buf.get(offset) else {
-                    return Ok(None);
-                };
-                offset += 1;
-                let dlen = usize::from(dlen);
-                if buf.len() < offset + dlen + 2 {
-                    return Ok(None);
-                }
-                let domain = std::str::from_utf8(&buf[offset..offset + dlen])
-                    .map_err(|_| anyhow!("invalid UoT domain"))?
-                    .to_owned();
-                offset += dlen;
-                let port = u16::from_be_bytes([buf[offset], buf[offset + 1]]);
-                offset += 2;
-                Some(Address::DomainNameAddress(domain, port))
-            }
-            other => bail!("invalid UoT packet ATYP: {other}"),
-        }
+        (Some(addr), rest)
     } else {
-        None
+        (None, buf)
     };
-
-    if buf.len() < offset + 2 {
+    let Some((len, rest)) = rest.split_first_chunk() else {
         return Ok(None);
-    }
-    let len = usize::from(u16::from_be_bytes([buf[offset], buf[offset + 1]]));
-    offset += 2;
-    if buf.len() < offset + len {
+    };
+    let Some((data, rest)) = rest.split_at_checked(u16::from_be_bytes(*len).into()) else {
         return Ok(None);
-    }
-    let data = buf[offset..offset + len].to_vec();
-    offset += len;
-    Ok(Some((offset, addr, data)))
+    };
+    Ok(Some((buf.len() - rest.len(), addr, data.to_vec())))
 }
 
 struct Client {
     stream: Stream,
     reader: FrameReader,
-    target: Address,
+    target: Target,
     is_connect: bool,
     reply_peer: Option<SocketAddr>,
 }
@@ -265,15 +124,15 @@ struct Client {
 /// Open a UDP-over-TCP outbound association (v1 or v2) over the Shadowsocks TCP transport.
 pub(crate) async fn connect(
     endpoint: &Endpoint,
-    target: Address,
+    target: Target,
     version: u8,
 ) -> Result<Association> {
     let mut stream = tcp::connect(endpoint, magic_address(version)).await?;
     let is_connect = version == 2;
     if is_connect {
-        let mut req = Vec::with_capacity(target.serialized_len() + 1);
+        let mut req = Vec::with_capacity(64);
         req.push(1u8); // isConnect = true
-        write_socks_addr(&mut req, &target)?;
+        AddressFormat::SOCKS.put(&mut req, &target)?;
         stream.write_all(&req).await?;
         stream.flush().await?;
     }
@@ -303,10 +162,7 @@ impl Datagram for Client {
         } = self;
         timeout(IDLE, async {
             let (addr, data) = reader.read_frame(stream, !*is_connect).await?;
-            *reply_peer = match addr {
-                Some(Address::SocketAddress(peer)) => Some(peer),
-                _ => None,
-            };
+            *reply_peer = addr.and_then(|addr| addr.addr());
             Ok(data)
         })
         .await?
@@ -330,7 +186,7 @@ where
 {
     let (is_connect, fixed_target) = if version == 2 {
         let is_connect = timeout(SETUP_TIMEOUT, stream.read_u8()).await?? != 0;
-        let dest = timeout(SETUP_TIMEOUT, read_socks_addr(&mut stream)).await??;
+        let dest = timeout(SETUP_TIMEOUT, AddressFormat::SOCKS.read(&mut stream)).await??;
         (is_connect, if is_connect { Some(dest) } else { None })
     } else {
         (false, None)
@@ -348,13 +204,13 @@ async fn serve_connect<S>(
     stream: S,
     name: &str,
     source: SocketAddr,
-    target: Address,
+    target: Target,
     handler: Arc<dyn Handler>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let flow = inbound_flow(name, source, &target)?;
+    let flow = inbound_flow(name, source, target)?;
     let (mut reader, mut writer) = tokio::io::split(stream);
     let mut frame_reader = FrameReader::new();
     let upstream = timeout(SETUP_TIMEOUT, handler.associate(flow.clone())).await??;
@@ -396,9 +252,9 @@ where
 {
     let (mut reader, mut writer) = tokio::io::split(stream);
     let mut frame_reader = FrameReader::new();
-    let (reply_tx, mut reply_rx) = mpsc::channel::<(Address, Vec<u8>)>(QUEUE_DEPTH * 8);
-    let mut routes: HashMap<Address, mpsc::Sender<Vec<u8>>> = HashMap::new();
-    let mut tasks: JoinSet<Address> = JoinSet::new();
+    let (reply_tx, mut reply_rx) = mpsc::channel::<(Target, Vec<u8>)>(QUEUE_DEPTH * 8);
+    let mut routes: HashMap<Target, mpsc::Sender<Vec<u8>>> = HashMap::new();
+    let mut tasks: JoinSet<Target> = JoinSet::new();
 
     loop {
         tokio::select! {
@@ -431,7 +287,7 @@ where
                 if tasks.len() >= MAX_SESSIONS {
                     continue;
                 }
-                let Ok(flow) = inbound_flow(name, source, &addr) else {
+                let Ok(flow) = inbound_flow(name, source, addr.clone()) else {
                     continue;
                 };
                 let (tx, mut rx) = mpsc::channel(QUEUE_DEPTH);
@@ -453,7 +309,7 @@ where
                                         let data = reply?;
                                         let source = session
                                             .reply_peer()
-                                            .map(Address::SocketAddress)
+                                            .map(Target::from)
                                             .unwrap_or_else(|| addr.clone());
                                         if reply_tx.send((source, data)).await.is_err() {
                                             return Ok(());

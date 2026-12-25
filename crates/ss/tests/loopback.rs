@@ -8,7 +8,7 @@ use calibox_ss::{
     validate,
 };
 use calibox_transport::{
-    Flow, Handler, Stream,
+    Flow, Handler, Origin, Stream, Target,
     udp::{Association, Datagram},
 };
 use rand::Rng;
@@ -45,14 +45,10 @@ fn key(len: usize) -> String {
 }
 
 fn flow(host: &str, port: u16) -> Flow {
-    Flow {
-        user: None,
-        inbound: "test".into(),
-        host: host.into(),
-        port,
-        source: LOCAL.parse().unwrap(),
-        ingress: Default::default(),
-    }
+    Flow::new(
+        Target::new(host, port),
+        Origin::new("test", LOCAL.parse().unwrap()),
+    )
 }
 
 fn configs(cipher: &str, len: usize) -> (Inbound, Proxy) {
@@ -256,26 +252,30 @@ impl Datagram for Peer {
 impl Handler for Direct {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
         ensure!(
-            flow.host == "echo.test" && flow.inbound == "ss-in" && flow.source.ip().is_loopback()
+            flow.target.host == "echo.test"
+                && flow.origin.client.inbound == "ss-in"
+                && flow.origin.client.source.ip().is_loopback()
         );
         Ok(Box::new(
-            TcpStream::connect(("127.0.0.1", flow.port)).await?,
+            TcpStream::connect(("127.0.0.1", flow.target.port)).await?,
         ))
     }
 
     async fn exchange(&self, flow: Flow, data: Vec<u8>) -> Result<Vec<u8>> {
-        ensure!(flow.host == "::1");
+        ensure!(flow.target.host == "::1");
         Ok(data)
     }
 
     async fn associate(&self, flow: Flow) -> Result<Option<Association>> {
-        ensure!(flow.inbound == "ss-in" && flow.source.ip().is_loopback());
-        if flow.host == "::1" {
+        ensure!(
+            flow.origin.client.inbound == "ss-in" && flow.origin.client.source.ip().is_loopback()
+        );
+        if flow.target.host == "::1" {
             return Ok(None);
         }
-        ensure!(flow.host == "127.0.0.1");
+        ensure!(flow.target.host == "127.0.0.1");
         let socket = UdpSocket::bind(LOCAL).await?;
-        socket.connect(("127.0.0.1", flow.port)).await?;
+        socket.connect(("127.0.0.1", flow.target.port)).await?;
         Ok(Some(Box::new(Peer(socket))))
     }
 }
@@ -396,12 +396,12 @@ async fn ss2022_via_dialer() -> Result<()> {
     #[async_trait]
     impl Handler for Relay {
         async fn connect(&self, flow: Flow) -> Result<Stream> {
-            ensure!(flow.host == "ss.invalid" && flow.port == self.0.port());
+            ensure!(flow.target.host == "ss.invalid" && flow.target.port == self.0.port());
             Ok(Box::new(TcpStream::connect(self.0).await?))
         }
 
         async fn associate(&self, flow: Flow) -> Result<Option<Association>> {
-            ensure!(flow.host == "ss.invalid" && flow.port == self.0.port());
+            ensure!(flow.target.host == "ss.invalid" && flow.target.port == self.0.port());
             let socket = UdpSocket::bind(LOCAL).await?;
             socket.connect(self.0).await?;
             Ok(Some(Box::new(Peer(socket))))

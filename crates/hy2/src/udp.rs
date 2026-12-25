@@ -10,6 +10,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use calibox_transport::Client as Source;
 use quinn::Connection;
 use tokio::sync::mpsc;
 
@@ -256,8 +257,6 @@ impl Receiver {
 }
 
 type Reply = (String, Vec<u8>);
-/// Local flows that may share one HY2 session: inbound name, account and client endpoint.
-pub type Source = (String, Option<usize>, SocketAddr);
 
 enum Route {
     Single(mpsc::Sender<Reply>),
@@ -565,11 +564,8 @@ mod tests {
         let mut table = Table::default();
         let next = AtomicU32::new(1);
         let source = |port| {
-            (
-                "in".to_owned(),
-                None,
-                SocketAddr::from(([192, 0, 2, 1], port)),
-            )
+            let source = SocketAddr::from(([192, 0, 2, 1], port));
+            calibox_transport::Origin::new("in", source).client
         };
         let target = |port| Some(SocketAddr::from(([198, 51, 100, 1], port)));
         let tx = || mpsc::channel(1).0;

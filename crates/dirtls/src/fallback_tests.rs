@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::Result;
 use calibox_reality::{RealityClientConfig, RealityClientConnection};
-use calibox_transport::{Flow, Handler, Stream};
+use calibox_transport::{Flow, Handler, Origin, Stream, Target};
 use std::{
     sync::{
         Arc,
@@ -280,14 +280,10 @@ async fn authorized_reality_borrows_target_with_xver_v1() -> Result<()> {
     // Plaintext port 80 forces the outbound straight onto REALITY/Vision (no dirtls splice),
     // exercising Server::finish_reality borrowing from xver=1 target.
     let mut stream = outbound
-        .connect(Flow {
-            user: None,
-            source: "127.0.0.1:12345".parse()?,
-            inbound: "test".into(),
-            host: "example.com".into(),
-            port: 80,
-            ingress: Default::default(),
-        })
+        .connect(Flow::new(
+            Target::new("example.com", 80),
+            Origin::new("test", "127.0.0.1:12345".parse()?),
+        ))
         .await?;
     let msg = b"hello through reality with xver=1";
     stream.write_all(msg).await?;
@@ -387,14 +383,10 @@ async fn reality_caches_target_template_across_connections() -> Result<()> {
 
     for i in 0..3 {
         let mut stream = outbound
-            .connect(Flow {
-                user: None,
-                source: "127.0.0.1:12345".parse()?,
-                inbound: "test".into(),
-                host: "example.com".into(),
-                port: 80,
-                ingress: Default::default(),
-            })
+            .connect(Flow::new(
+                Target::new("example.com", 80),
+                Origin::new("test", "127.0.0.1:12345".parse()?),
+            ))
             .await?;
         let msg = format!("cached-reality-{i}");
         stream.write_all(msg.as_bytes()).await?;
@@ -443,14 +435,10 @@ async fn reality_succeeds_when_target_returns_hrr_or_is_unreachable() -> Result<
         tokio::spawn(server.serve(server_listener, "vless-in".into(), Arc::new(EchoHandler)));
 
     let mut stream = outbound
-        .connect(Flow {
-            user: None,
-            source: "127.0.0.1:12345".parse()?,
-            inbound: "test".into(),
-            host: "example.com".into(),
-            port: 80,
-            ingress: Default::default(),
-        })
+        .connect(Flow::new(
+            Target::new("example.com", 80),
+            Origin::new("test", "127.0.0.1:12345".parse()?),
+        ))
         .await?;
     let msg = b"hrr-resilient-reality";
     stream.write_all(msg).await?;
@@ -473,14 +461,10 @@ async fn reality_succeeds_when_target_returns_hrr_or_is_unreachable() -> Result<
         tokio::spawn(server.serve(server_listener, "vless-in".into(), Arc::new(EchoHandler)));
 
     let mut stream = outbound
-        .connect(Flow {
-            user: None,
-            source: "127.0.0.1:12346".parse()?,
-            inbound: "test".into(),
-            host: "example.com".into(),
-            port: 80,
-            ingress: Default::default(),
-        })
+        .connect(Flow::new(
+            Target::new("example.com", 80),
+            Origin::new("test", "127.0.0.1:12346".parse()?),
+        ))
         .await?;
     let msg = b"unreachable-target-resilient-reality";
     stream.write_all(msg).await?;
@@ -567,14 +551,10 @@ async fn reality_target_probe_collects_multiple_separate_encrypted_records() -> 
         tokio::spawn(server2.serve(server_listener2, "vless-in".into(), Arc::new(EchoHandler)));
 
     let mut stream = outbound2
-        .connect(Flow {
-            user: None,
-            source: "127.0.0.1:12347".parse()?,
-            inbound: "test".into(),
-            host: "example.com".into(),
-            port: 80,
-            ingress: Default::default(),
-        })
+        .connect(Flow::new(
+            Target::new("example.com", 80),
+            Origin::new("test", "127.0.0.1:12347".parse()?),
+        ))
         .await?;
     let msg = b"multi-record-separate-template";
     stream.write_all(msg).await?;
@@ -641,14 +621,10 @@ async fn fragmented_reality_client_hello_authenticates() -> Result<()> {
         tokio::spawn(server.serve(server_listener, "vless-in".into(), Arc::new(EchoHandler)));
 
     let mut stream = outbound
-        .connect(Flow {
-            user: None,
-            source: "127.0.0.1:12350".parse()?,
-            inbound: "test".into(),
-            host: "example.com".into(),
-            port: 80,
-            ingress: Default::default(),
-        })
+        .connect(Flow::new(
+            Target::new("example.com", 80),
+            Origin::new("test", "127.0.0.1:12350".parse()?),
+        ))
         .await?;
     let msg = b"fragmented-reality-client-hello-ok";
     stream.write_all(msg).await?;

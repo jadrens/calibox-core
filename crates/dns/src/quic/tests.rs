@@ -17,7 +17,7 @@ impl Handler for To {
     }
 
     async fn associate(&self, flow: Flow) -> Result<Option<Association>> {
-        assert_eq!(flow.port, 443);
+        assert_eq!(flow.target.port, 443);
         self.1.fetch_add(1, Relaxed);
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
         socket.connect(self.0).await?;

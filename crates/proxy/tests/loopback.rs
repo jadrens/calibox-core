@@ -1,7 +1,7 @@
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use calibox_proxy::{Inbound, Outbound, Proxy, serve};
-use calibox_transport::{Flow, Handler, Stream};
+use calibox_transport::{Flow, Handler, Origin, Stream, Target};
 use serde_json::{Value, from_value, json};
 use std::{
     net::SocketAddr,
@@ -42,7 +42,7 @@ struct Recorder {
 #[async_trait]
 impl Handler for Recorder {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
-        if flow.host == "blocked.invalid" {
+        if flow.target.host == "blocked.invalid" {
             bail!("denied");
         }
         self.flows.lock().unwrap().push(flow);
@@ -63,14 +63,10 @@ impl Handler for Recorder {
 }
 
 fn flow(host: &str) -> Flow {
-    Flow {
-        user: None,
-        inbound: "test".into(),
-        source: "127.0.0.1:12345".parse().unwrap(),
-        host: host.into(),
-        port: 8443,
-        ingress: Default::default(),
-    }
+    Flow::new(
+        Target::new(host, 8443),
+        Origin::new("test", "127.0.0.1:12345".parse().unwrap()),
+    )
 }
 
 async fn listen(config: Value, handler: Arc<dyn Handler>) -> Result<SocketAddr> {
@@ -110,18 +106,18 @@ async fn tunnel_roundtrip(protocol: &str) -> Result<()> {
         stream.read_exact(&mut data).await?;
         assert_eq!(&data, b"hello");
         let last = recorder.flows.lock().unwrap().pop().unwrap();
-        assert_eq!(last.host, host);
-        assert_eq!(last.port, 8443);
-        assert_eq!(last.inbound, "local");
-        assert!(last.source.ip().is_loopback());
+        assert_eq!(last.target.host, host);
+        assert_eq!(last.target.port, 8443);
+        assert_eq!(last.origin.client.inbound, "local");
+        assert!(last.origin.client.source.ip().is_loopback());
     }
     assert!(outbound.connect(flow("blocked.invalid")).await.is_err());
     if protocol == "socks5" {
         let bytes = outbound.exchange(flow(HOST), vec![1, 2, 3]).await?;
         assert_eq!(bytes, [3, 2, 1]);
         let last = recorder.flows.lock().unwrap().pop().unwrap();
-        assert_eq!(last.host, HOST);
-        assert_eq!(last.port, 8443);
+        assert_eq!(last.target.host, HOST);
+        assert_eq!(last.target.port, 8443);
     } else {
         assert!(outbound.exchange(flow(HOST), vec![1]).await.is_err());
     }
@@ -191,9 +187,9 @@ async fn plain_http_forwards_body_and_rewrites_headers() -> Result<()> {
         client.read_to_string(&mut response).await?;
         assert!(response.ends_with("\r\n\r\nok"));
         let last = recorder.flows.lock().unwrap().pop().unwrap();
-        assert_eq!(last.host, HOST);
-        assert_eq!(last.port, 8080);
-        assert_eq!(last.source, client.local_addr()?);
+        assert_eq!(last.target.host, HOST);
+        assert_eq!(last.target.port, 8080);
+        assert_eq!(last.origin.client.source, client.local_addr()?);
         Ok(())
     })
     .await?
@@ -229,10 +225,13 @@ async fn plain_http_routes_each_keep_alive_request() -> Result<()> {
         assert_eq!(response.matches("HTTP/1.1 204").count(), 2);
         let flows = recorder.flows.lock().unwrap();
         assert_eq!(flows.len(), 2);
-        assert_eq!((flows[0].host.as_str(), flows[0].port), ("one.invalid", 80));
         assert_eq!(
-            (flows[1].host.as_str(), flows[1].port),
-            ("two.invalid", 8888)
+            (flows[0].target.host.to_string(), flows[0].target.port),
+            ("one.invalid".to_owned(), 80)
+        );
+        assert_eq!(
+            (flows[1].target.host.to_string(), flows[1].target.port),
+            ("two.invalid".to_owned(), 8888)
         );
         Ok(())
     })
@@ -291,9 +290,9 @@ async fn socks_udp_pins_source_and_discards_fragments() -> Result<()> {
         let flows = recorder.flows.lock().unwrap();
         assert_eq!(flows.len(), 2);
         for flow in flows.iter() {
-            assert_eq!(flow.source, socket.local_addr()?);
-            assert_eq!(flow.host, "192.0.2.3");
-            assert_eq!(flow.port, 53);
+            assert_eq!(flow.origin.client.source, socket.local_addr()?);
+            assert_eq!(flow.target.host, "192.0.2.3");
+            assert_eq!(flow.target.port, 53);
         }
         Ok(())
     })
@@ -341,8 +340,12 @@ async fn mixed_serves_http_and_socks5_with_shared_auth() -> Result<()> {
         assert!(resp.ends_with("\r\n\r\nok"));
         let last = recorder.flows.lock().unwrap().pop().unwrap();
         assert_eq!(
-            (last.host.as_str(), last.port, last.user),
-            ("plain.invalid", 80, Some(0))
+            (
+                last.target.host.to_string(),
+                last.target.port,
+                last.origin.client.user
+            ),
+            ("plain.invalid".to_owned(), 80, Some(0))
         );
 
         // 2. HTTP CONNECT via mixed port using bob (user index 1)
@@ -365,8 +368,12 @@ async fn mixed_serves_http_and_socks5_with_shared_auth() -> Result<()> {
         assert_eq!(&buf, b"http");
         let last = echo_recorder.flows.lock().unwrap().pop().unwrap();
         assert_eq!(
-            (last.host.as_str(), last.port, last.user),
-            (HOST, 8443, Some(1))
+            (
+                last.target.host.to_string(),
+                last.target.port,
+                last.origin.client.user
+            ),
+            (HOST.to_owned(), 8443, Some(1))
         );
 
         // 3. SOCKS5 CONNECT + UDP via same mixed port using alice (user index 0)
@@ -382,16 +389,24 @@ async fn mixed_serves_http_and_socks5_with_shared_auth() -> Result<()> {
         assert_eq!(&buf, b"sock");
         let last = echo_recorder.flows.lock().unwrap().pop().unwrap();
         assert_eq!(
-            (last.host.as_str(), last.port, last.user),
-            (HOST, 8443, Some(0))
+            (
+                last.target.host.to_string(),
+                last.target.port,
+                last.origin.client.user
+            ),
+            (HOST.to_owned(), 8443, Some(0))
         );
 
         let udp = socks_out.exchange(flow(HOST), vec![1, 2, 3]).await?;
         assert_eq!(udp, [3, 2, 1]);
         let last = echo_recorder.flows.lock().unwrap().pop().unwrap();
         assert_eq!(
-            (last.host.as_str(), last.port, last.user),
-            (HOST, 8443, Some(0))
+            (
+                last.target.host.to_string(),
+                last.target.port,
+                last.origin.client.user
+            ),
+            (HOST.to_owned(), 8443, Some(0))
         );
 
         // 4. Bad credentials rejected on both HTTP and SOCKS5

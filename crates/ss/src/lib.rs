@@ -16,7 +16,7 @@ use std::{
 use anyhow::{Result, anyhow, bail, ensure};
 use async_trait::async_trait;
 use calibox_transport::net::WithTfo;
-use calibox_transport::{Flow, Handler, Stream, udp::Association};
+use calibox_transport::{Flow, Handler, Host, Origin, Stream, Target, udp::Association};
 use serde::Deserialize;
 use shadowsocks::{
     ServerAddr, ServerConfig,
@@ -297,26 +297,27 @@ fn check_target(host: &str, port: u16) -> Result<()> {
     Ok(())
 }
 
-fn destination(flow: Flow) -> Result<Address> {
-    check_target(&flow.host, flow.port)?;
-    Ok(match flow.host.parse::<IpAddr>() {
-        Ok(ip) => Address::SocketAddress(SocketAddr::new(ip, flow.port)),
-        Err(_) => Address::DomainNameAddress(flow.host, flow.port),
-    })
+fn check(target: &Target) -> Result<()> {
+    check_target(&target.host.text(), target.port)
 }
 
-fn inbound_flow(name: &str, source: SocketAddr, target: &Address) -> Result<Flow> {
-    let host = target.host();
-    let port = target.port();
-    check_target(&host, port)?;
-    Ok(Flow {
-        user: Some(0),
-        inbound: name.to_owned(),
-        host,
-        port,
-        source,
-        ingress: Default::default(),
-    })
+fn to_address(target: Target) -> Address {
+    match target.host {
+        Host::Ip(ip) => Address::SocketAddress((ip, target.port).into()),
+        Host::Domain(name) => Address::DomainNameAddress(name, target.port),
+    }
+}
+
+fn from_address(address: &Address) -> Target {
+    match address {
+        Address::SocketAddress(address) => (*address).into(),
+        Address::DomainNameAddress(name, port) => Target::new(name.as_str(), *port),
+    }
+}
+
+fn inbound_flow(name: &str, source: SocketAddr, target: Target) -> Result<Flow> {
+    check(&target)?;
+    Ok(Flow::new(target, Origin::new(name, source).user(0)))
 }
 
 const ADTP_DNS_TTL: Duration = Duration::from_secs(30);
@@ -951,7 +952,8 @@ fn build_client(
 #[async_trait]
 impl Handler for Client {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
-        let addr = destination(flow)?;
+        check(&flow.target)?;
+        let addr = to_address(flow.target);
         timeout(SETUP_TIMEOUT, tcp::connect(&self.endpoint, addr)).await?
     }
 
@@ -969,14 +971,15 @@ impl Handler for Client {
 
     async fn associate(&self, flow: Flow) -> Result<Option<Association>> {
         ensure!(self.udp, "Shadowsocks UDP disabled");
-        let source = (flow.inbound.clone(), flow.user, flow.source);
-        let addr = destination(flow)?;
+        let Flow { target, origin } = flow;
+        check(&target)?;
         let session = if let Some(version) = self.uot_version {
-            timeout(SETUP_TIMEOUT, uot::connect(&self.endpoint, addr, version)).await??
+            timeout(SETUP_TIMEOUT, uot::connect(&self.endpoint, target, version)).await??
         } else {
             timeout(
                 SETUP_TIMEOUT,
-                self.udp_pool.associate(self.endpoint.clone(), source, addr),
+                self.udp_pool
+                    .associate(self.endpoint.clone(), origin.client, to_address(target)),
             )
             .await??
         };

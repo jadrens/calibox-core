@@ -157,7 +157,10 @@ impl DirectLab {
     /// Lets QUIC win the race when the client was told to use it. TCP remains the fallback.
     async fn delay_tcp(&self, flow: &Flow) {
         let options = &self.options.prefer_quic;
-        if options.enable && flow.port == 443 && self.resolver.told_quic(&flow.host) {
+        if options.enable
+            && flow.target.port == 443
+            && self.resolver.told_quic(&flow.target.host.text())
+        {
             tokio::time::sleep(std::time::Duration::from_millis(options.tcp_delay_ms)).await;
         }
     }
@@ -166,7 +169,8 @@ impl DirectLab {
 #[async_trait::async_trait]
 impl Handler for DirectLab {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
-        let addresses = self.resolver.direct_addresses(&flow.host, flow.port);
+        let host = flow.target.host.text();
+        let addresses = self.resolver.direct_addresses(&host, flow.target.port);
         let (addresses, ()) = tokio::join!(addresses, self.delay_tcp(&flow));
         let addresses = addresses?;
         connect_addresses(
@@ -183,10 +187,10 @@ impl Handler for DirectLab {
     async fn associate(&self, flow: Flow) -> Result<Option<Association>> {
         let addresses = self
             .resolver
-            .direct_addresses(&flow.host, flow.port)
+            .direct_addresses(&flow.target.host.text(), flow.target.port)
             .await?;
         associate_addresses(
-            &flow.host,
+            &flow.target.host.text(),
             addresses.as_slice(),
             &self.options,
             self.happy_eyeballs.as_ref(),
@@ -242,9 +246,12 @@ impl DirectLabDialer {
 #[async_trait::async_trait]
 impl Handler for DirectLabDialer {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
-        let addresses =
-            calibox_transport::net::resolve_host(&flow.host, flow.port, self.resolver.as_deref())
-                .await?;
+        let addresses = calibox_transport::net::resolve_host(
+            &flow.target.host.text(),
+            flow.target.port,
+            self.resolver.as_deref(),
+        )
+        .await?;
         connect_addresses(
             addresses.as_slice(),
             &self.options,
@@ -257,11 +264,14 @@ impl Handler for DirectLabDialer {
     }
 
     async fn associate(&self, flow: Flow) -> Result<Option<Association>> {
-        let addresses =
-            calibox_transport::net::resolve_host(&flow.host, flow.port, self.resolver.as_deref())
-                .await?;
+        let addresses = calibox_transport::net::resolve_host(
+            &flow.target.host.text(),
+            flow.target.port,
+            self.resolver.as_deref(),
+        )
+        .await?;
         associate_addresses(
-            &flow.host,
+            &flow.target.host.text(),
             addresses.as_slice(),
             &self.options,
             self.happy_eyeballs.as_ref(),

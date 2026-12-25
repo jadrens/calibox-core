@@ -9,7 +9,7 @@ use crate::{
 };
 use anyhow::{Result, bail};
 use calibox_reality::{RealityClientConfig, RealityClientConnection};
-use calibox_transport::{Flow, Handler, Stream, udp::Association};
+use calibox_transport::{Flow, Handler, Origin, Stream, Target, udp::Association};
 use serde_json::json;
 use std::{
     net::SocketAddr,
@@ -27,14 +27,10 @@ use tokio::{
 const WAIT: Duration = Duration::from_secs(8);
 
 fn to(port: u16) -> Flow {
-    Flow {
-        user: None,
-        inbound: "test".into(),
-        source: "127.0.0.1:9".parse().unwrap(),
-        host: "origin.example".into(),
-        port,
-        ingress: Default::default(),
-    }
+    Flow::new(
+        Target::new("origin.example", port),
+        Origin::new("test", "127.0.0.1:9".parse().unwrap()),
+    )
 }
 
 /// A resolver failure that arrives after the client's first data.

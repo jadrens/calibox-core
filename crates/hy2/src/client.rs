@@ -595,7 +595,7 @@ impl AsyncRead for Reader {
 #[async_trait]
 impl Handler for Outbound {
     async fn connect(&self, flow: Flow) -> Result<Stream> {
-        let address = wire::target(&flow)?;
+        let address = wire::target(&flow.target)?;
         for attempt in 0..2 {
             let mut active: Option<(Arc<Session>, bool)> = None;
             // Leave headroom above the server's dial TIMEOUT so a rejection frame arrives cleanly.
@@ -658,8 +658,8 @@ impl Handler for Outbound {
 
     async fn associate(&self, flow: Flow) -> Result<Option<calibox_transport::udp::Association>> {
         ensure!(self.config.udp, "HY2 UDP disabled");
-        let address = wire::target(&flow)?;
-        let source = (flow.inbound, flow.user, flow.source);
+        let address = wire::target(&flow.target)?;
+        let source = flow.origin.client;
         let mut active: Option<Arc<Session>> = None;
         let result = timeout(TIMEOUT, async {
             let (session, _) = self.session().await?;

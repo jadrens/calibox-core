@@ -181,11 +181,14 @@ impl PacketHandler {
     ) -> Result<Association> {
         let source = match self.endpoint {
             Some(id) => Source::Tunnel(
-                flow.inbound.clone(),
-                flow.user.context("missing authenticated user")?,
+                flow.origin.client.inbound.clone(),
+                flow.origin
+                    .client
+                    .user
+                    .context("missing authenticated user")?,
                 id,
             ),
-            None => Source::Local(flow.source),
+            None => Source::Local(flow.origin.client.source),
         };
         self.mappings.associate(source, target, preserve_dest, bind)
     }

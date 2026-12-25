@@ -185,7 +185,7 @@ impl Tagged {
     }
 
     fn tag(&self, mut flow: Flow) -> Flow {
-        flow.ingress = flow.ingress.or(&self.ingress);
+        flow.origin.ingress = flow.origin.ingress.or(&self.ingress);
         flow
     }
 }

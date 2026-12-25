@@ -25,7 +25,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use calibox_reality::{RealityClientConfig, RealityClientConnection, fingerprint::Fingerprint};
-use calibox_transport::{Flow, Handler, Stream};
+use calibox_transport::{Flow, Handler, Stream, Target};
 use std::{
     net::SocketAddr,
     sync::{
@@ -695,8 +695,11 @@ impl Outbound {
         // Server-first, plaintext, non-splice REALITY, and VLESS-encrypted connections skip the dirtls splice probe.
         let wait = if r.identity.is_none()
             || self.encryption.is_some()
-            || guard::PLAINTEXT.contains(&flow.port)
-            || r.guards.skip.lookup(&flow.host, flow.port, Instant::now()) == Some(true)
+            || guard::PLAINTEXT.contains(&flow.target.port)
+            || r.guards
+                .skip
+                .lookup(&flow.target.host.text(), flow.target.port, Instant::now())
+                == Some(true)
         {
             Duration::ZERO
         } else {
@@ -707,7 +710,8 @@ impl Outbound {
         {
             result?;
         }
-        let (host, port) = (flow.host.as_str(), flow.port);
+        let host = &*flow.target.host.text();
+        let port = flow.target.port;
         let mut rec = FlowRecorder::new_tcp(host, port);
         let guards = &r.guards;
         let now = Instant::now();
@@ -796,9 +800,11 @@ impl Outbound {
                         rec.event("in_place_upgrade", || "failed".into());
                         let direct = guards.legacy.lookup(host, port, Instant::now()).is_none();
                         let upstream = timeout(DIAL, self.dial()).await??;
-                        let stream =
-                            timeout(HANDSHAKE, self.fallback_reality(r, upstream, Some(&flow)))
-                                .await??;
+                        let stream = timeout(
+                            HANDSHAKE,
+                            self.fallback_reality(r, upstream, Some(&flow.target)),
+                        )
+                        .await??;
                         if let Some(m) = meter
                             && !original.is_empty()
                         {
@@ -856,7 +862,7 @@ impl Outbound {
         let direct = guards.legacy.lookup(host, port, Instant::now()).is_none();
         let stream = match timeout(
             HANDSHAKE,
-            self.fallback_reality(r, Box::new(upstream), Some(&flow)),
+            self.fallback_reality(r, Box::new(upstream), Some(&flow.target)),
         )
         .await
         {
@@ -922,7 +928,7 @@ impl Outbound {
                     let upstream = timeout(DIAL, self.dial_tcp()).await??;
                     let stream = timeout(
                         HANDSHAKE,
-                        self.fallback_reality(r, Box::new(upstream), Some(&flow)),
+                        self.fallback_reality(r, Box::new(upstream), Some(&flow.target)),
                     )
                     .await??;
                     let res = vless::relay(
@@ -972,7 +978,7 @@ impl Outbound {
     async fn open_standard_raw(
         &self,
         std: &StandardOutbound,
-        tcp: Option<&Flow>,
+        tcp: Option<&Target>,
         defer_vless_header: bool,
     ) -> Result<RawStandard> {
         let mut early = None;
@@ -1032,7 +1038,7 @@ impl Outbound {
     async fn open_standard_stream(
         &self,
         std: &StandardOutbound,
-        tcp: Option<&Flow>,
+        tcp: Option<&Target>,
     ) -> Result<vless::VlessStream> {
         let raw = self.open_standard_raw(std, tcp, false).await?;
         Ok(vless::VlessStream::raw(raw.stream))
@@ -1055,7 +1061,7 @@ impl Outbound {
         &self,
         r: &RealityOutbound,
         socket: Stream,
-        tcp: Option<&Flow>,
+        tcp: Option<&Target>,
     ) -> Result<vless::VlessStream> {
         let conn = Connection::Client(RealityClientConnection::with_fingerprint(
             r.reality.clone(),
@@ -1083,8 +1089,11 @@ impl Outbound {
         // Server-first, plaintext, non-splice REALITY, and VLESS-encrypted connections skip the dirtls splice probe.
         let wait = if r.identity.is_none()
             || self.encryption.is_some()
-            || guard::PLAINTEXT.contains(&flow.port)
-            || r.guards.skip.lookup(&flow.host, flow.port, Instant::now()) == Some(true)
+            || guard::PLAINTEXT.contains(&flow.target.port)
+            || r.guards
+                .skip
+                .lookup(&flow.target.host.text(), flow.target.port, Instant::now())
+                == Some(true)
         {
             Duration::ZERO
         } else {
@@ -1095,7 +1104,8 @@ impl Outbound {
         {
             result?;
         }
-        let (host, port) = (flow.host.as_str(), flow.port);
+        let host = &*flow.target.host.text();
+        let port = flow.target.port;
         let mut rec = FlowRecorder::new_tcp(host, port);
         let guards = &r.guards;
         let now = Instant::now();
@@ -1177,9 +1187,11 @@ impl Outbound {
                         rec.event("in_place_upgrade", || "failed".into());
                         let direct = guards.legacy.lookup(host, port, Instant::now()).is_none();
                         let upstream = timeout(DIAL, self.dial()).await??;
-                        let stream =
-                            timeout(HANDSHAKE, self.fallback_reality(r, upstream, Some(&flow)))
-                                .await??;
+                        let stream = timeout(
+                            HANDSHAKE,
+                            self.fallback_reality(r, upstream, Some(&flow.target)),
+                        )
+                        .await??;
                         let res = vless::relay(
                             stream,
                             app,
@@ -1223,7 +1235,11 @@ impl Outbound {
         }
         rec.set_path("fallback");
         let direct = guards.legacy.lookup(host, port, Instant::now()).is_none();
-        let stream = match timeout(HANDSHAKE, self.fallback_reality(r, upstream, Some(&flow))).await
+        let stream = match timeout(
+            HANDSHAKE,
+            self.fallback_reality(r, upstream, Some(&flow.target)),
+        )
+        .await
         {
             Ok(Ok(s)) => s,
             Ok(Err(err)) => {
@@ -1260,9 +1276,11 @@ impl Outbound {
                     let mut replay = original;
                     replay.extend_from_slice(&tracked.sent);
                     let upstream = timeout(DIAL, self.dial()).await??;
-                    let stream =
-                        timeout(HANDSHAKE, self.fallback_reality(r, upstream, Some(&flow)))
-                            .await??;
+                    let stream = timeout(
+                        HANDSHAKE,
+                        self.fallback_reality(r, upstream, Some(&flow.target)),
+                    )
+                    .await??;
                     let res =
                         vless::relay(stream, app, self.id, r.seed.clone(), true, direct, &replay)
                             .await;
@@ -1311,8 +1329,11 @@ impl Handler for Outbound {
             }
             OutboundMode::Standard(std) => {
                 let defer = std.ws.as_ref().is_some_and(|w| w.max_early_data > 0);
-                let raw =
-                    timeout(HANDSHAKE, self.open_standard_raw(std, Some(&flow), defer)).await??;
+                let raw = timeout(
+                    HANDSHAKE,
+                    self.open_standard_raw(std, Some(&flow.target), defer),
+                )
+                .await??;
                 let retry: Option<vless::StandardRetryFn> = if raw.is_0rtt {
                     let node = self.clone();
                     let std_cloned = std.clone();
@@ -1321,7 +1342,11 @@ impl Handler for Outbound {
                         Box::pin(async move {
                             let raw = timeout(
                                 HANDSHAKE,
-                                node.open_standard_raw(&std_cloned, Some(&flow_cloned), false),
+                                node.open_standard_raw(
+                                    &std_cloned,
+                                    Some(&flow_cloned.target),
+                                    false,
+                                ),
                             )
                             .await??;
                             Ok(raw.stream)
@@ -1417,7 +1442,7 @@ impl Handler for Outbound {
 
     async fn associate(&self, flow: Flow) -> Result<Option<calibox_transport::udp::Association>> {
         ensure!(
-            self.udp && (self.udp443 || flow.port != 443),
+            self.udp && (self.udp443 || flow.target.port != 443),
             "VLESS UDP disabled"
         );
         if self.encryption.is_none()

@@ -330,7 +330,7 @@ impl calibox_transport::Handler for EchoDirectHandler {
 
 #[tokio::test]
 async fn m4_dirtls_respects_socket_tuning_tcp_nodelay_false_on_dial_and_serve() -> Result<()> {
-    use calibox_transport::{Flow, Handler};
+    use calibox_transport::{Flow, Handler, Origin, Target};
     use tokio::io::AsyncReadExt;
 
     let _guard = SocketTuningGuard(calibox_transport::net::socket_tuning());
@@ -426,14 +426,10 @@ async fn m4_dirtls_respects_socket_tuning_tcp_nodelay_false_on_dial_and_serve() 
     let outbound_serve = crate::Outbound::new(proxy_serve)?;
     let mut stream = timeout(
         Duration::from_secs(5),
-        outbound_serve.connect(Flow {
-            user: Some(0),
-            inbound: "test".into(),
-            host: "echo.example".into(),
-            port: 80,
-            source: "127.0.0.1:12345".parse()?,
-            ingress: Default::default(),
-        }),
+        outbound_serve.connect(Flow::new(
+            Target::new("echo.example", 80),
+            Origin::new("test", "127.0.0.1:12345".parse()?).user(0),
+        )),
     )
     .await??;
     stream.write_all(b"m4-nodelay-false").await?;

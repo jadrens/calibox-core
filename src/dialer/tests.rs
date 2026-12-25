@@ -1,5 +1,5 @@
 use super::*;
-use calibox_transport::Flow;
+use calibox_transport::{Flow, Origin, Target};
 
 fn load(extra: &str, members: &str) -> Result<Arc<Dialers>> {
     let cfg = Config::parse(
@@ -309,13 +309,11 @@ route: [ 'MATCH,v' ]
     )?;
     let dialers = Dialers::new(&cfg, &groups, None, None)?;
     let node = dialers.handler("v");
-    let flow = || Flow {
-        user: None,
-        inbound: "app".into(),
-        source: "127.0.0.1:1".parse().unwrap(),
-        host: "example.org".into(),
-        port: 443,
-        ingress: Default::default(),
+    let flow = || {
+        Flow::new(
+            Target::new("example.org", 443),
+            Origin::new("app", "127.0.0.1:1".parse().unwrap()),
+        )
     };
     let reply = calibox_transport::TcpReply {
         ok: b"OK",
@@ -490,27 +488,19 @@ route: ['MATCH,a']
         std::io::Result::Ok(buf)
     });
     let mut stream = direct_v6
-        .connect(Flow {
-            user: None,
-            inbound: "dialer/0".into(),
-            source: "127.0.0.1:0".parse().unwrap(),
-            host: "tcp.test".into(),
-            port: tcp_addr.port(),
-            ingress: Default::default(),
-        })
+        .connect(Flow::new(
+            Target::new("tcp.test", tcp_addr.port()),
+            Origin::new("dialer/0", "127.0.0.1:0".parse().unwrap()),
+        ))
         .await?;
     stream.write_all(b"hi").await?;
     assert_eq!(&accept.await??, b"hi");
 
     let mut assoc = direct_v6
-        .associate(Flow {
-            user: None,
-            inbound: "dialer/1".into(),
-            source: "127.0.0.1:0".parse().unwrap(),
-            host: "udp.test".into(),
-            port: udp_addr.port(),
-            ingress: Default::default(),
-        })
+        .associate(Flow::new(
+            Target::new("udp.test", udp_addr.port()),
+            Origin::new("dialer/1", "127.0.0.1:0".parse().unwrap()),
+        ))
         .await?
         .expect("direct dialer must support UDP");
     assoc.send(b"ping".to_vec()).await?;
@@ -713,13 +703,11 @@ route: ['MATCH,DIRECT']
     )?;
     let dialers = Dialers::new(&cfg, &groups, None, None)?;
 
-    let mk_flow = || Flow {
-        user: None,
-        inbound: "app".into(),
-        source: "127.0.0.1:12345".parse().unwrap(),
-        host: "127.0.0.1".into(),
-        port: 80,
-        ingress: Default::default(),
+    let mk_flow = || {
+        Flow::new(
+            Target::new("127.0.0.1", 80),
+            Origin::new("app", "127.0.0.1:12345".parse().unwrap()),
+        )
     };
 
     // 1. Proxy outbound with its own bind-address: 127.0.0.4
@@ -847,14 +835,10 @@ async fn direct_tcp_congestion_applies_to_each_dialed_socket() -> Result<()> {
         ];
         for handler in handlers {
             let stream = handler
-                .connect(Flow {
-                    user: None,
-                    inbound: "test".into(),
-                    source: addr,
-                    host: addr.ip().to_string(),
-                    port: addr.port(),
-                    ingress: Default::default(),
-                })
+                .connect(Flow::new(
+                    Target::new(addr.ip().to_string(), addr.port()),
+                    Origin::new("test", addr),
+                ))
                 .await?;
             let stream = (stream.as_ref() as &dyn std::any::Any)
                 .downcast_ref::<tokio::net::TcpStream>()

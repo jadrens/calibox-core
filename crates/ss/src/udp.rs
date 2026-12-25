@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use async_trait::async_trait;
 use bytes::BytesMut;
 use calibox_transport::{
-    Flow, Handler,
+    Client as Source, Flow, Handler,
     udp::{Association, Datagram, same_reply_family},
 };
 use shadowsocks::relay::{
@@ -31,7 +31,7 @@ use tokio::{
     time::{Instant, interval, timeout},
 };
 
-use crate::{Endpoint, SETUP_TIMEOUT, inbound_flow};
+use crate::{Endpoint, SETUP_TIMEOUT, from_address, inbound_flow};
 
 const MAX_SESSIONS: usize = 512;
 const QUEUE_DEPTH: usize = 256;
@@ -230,8 +230,6 @@ impl Endpoint {
         Some(result)
     }
 }
-
-pub(super) type Source = (String, Option<usize>, SocketAddr);
 
 struct Reply {
     sender: Option<SocketAddr>,
@@ -872,7 +870,7 @@ pub(crate) async fn serve_adtp(
                 if tasks.len() >= MAX_SESSIONS {
                     continue;
                 }
-                let Ok(flow) = inbound_flow(&name, peer, &route.target) else { continue };
+                let Ok(flow) = inbound_flow(&name, peer, from_address(&route.target)) else { continue };
                 let (server_session_id, server_packet_id) = match session {
                     Some(cid) => server_sessions
                         .entry(cid)
@@ -1071,7 +1069,7 @@ pub(super) async fn serve(
                 if tasks.len() >= MAX_SESSIONS {
                     continue;
                 }
-                let Ok(flow) = inbound_flow(name, peer, &route.target) else { continue };
+                let Ok(flow) = inbound_flow(name, peer, from_address(&route.target)) else { continue };
                 let (server_session_id, server_packet_id) = match session {
                     Some(cid) => server_sessions
                         .entry(cid)
@@ -1248,16 +1246,12 @@ mod tests {
             None,
         );
         let pool = Arc::new(Pool::default());
-        let src_a: Source = (
-            "socks".into(),
-            None,
-            SocketAddr::from(([127, 0, 0, 1], 40001)),
-        );
-        let src_b: Source = (
-            "socks".into(),
-            None,
-            SocketAddr::from(([127, 0, 0, 1], 40002)),
-        );
+        let src_a =
+            calibox_transport::Origin::new("socks", SocketAddr::from(([127, 0, 0, 1], 40001)))
+                .client;
+        let src_b =
+            calibox_transport::Origin::new("socks", SocketAddr::from(([127, 0, 0, 1], 40002)))
+                .client;
 
         let stun_cf = Address::DomainNameAddress("stun.cloudflare.com".into(), 3478);
         let stun_google = Address::DomainNameAddress("stun.l.google.com".into(), 19302);
@@ -1368,11 +1362,9 @@ mod tests {
             None,
         );
         let pool = Arc::new(Pool::default());
-        let src_a: Source = (
-            "socks".into(),
-            None,
-            SocketAddr::from(([127, 0, 0, 1], 40001)),
-        );
+        let src_a =
+            calibox_transport::Origin::new("socks", SocketAddr::from(([127, 0, 0, 1], 40001)))
+                .client;
 
         let stun1 = Address::DomainNameAddress("stun1.example.com".into(), 3478);
         let stun2 = Address::DomainNameAddress("stun2.example.com".into(), 3478);

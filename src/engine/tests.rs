@@ -1,5 +1,6 @@
 use super::control::parse_config_patch;
 use super::*;
+use calibox_transport::{Origin, Target};
 use calibox_webapi::Control;
 use tokio::time::timeout;
 
@@ -50,14 +51,10 @@ mod happy_path_tests {
         let engine = build(dir.path(), "", &["MATCH,DIRECT"])?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let client = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
-        let flow = Flow {
-            inbound: "local".into(),
-            user: None,
-            source: client.local_addr()?,
-            host: "127.0.0.1".into(),
-            port: 1,
-            ingress: Default::default(),
-        };
+        let flow = Flow::new(
+            Target::new("127.0.0.1", 1),
+            Origin::new("local", client.local_addr()?),
+        );
         let relay = engine.relay_tcp(client, flow, Default::default());
         let size = std::mem::size_of_val(&*relay);
         assert!(size < 16 * 1024, "the relay future has {size} bytes");
@@ -704,14 +701,10 @@ route:
     }
 
     fn test_flow(host: &str, port: u16) -> Flow {
-        Flow {
-            user: None,
-            inbound: "client-in".into(),
-            source: "127.0.0.1:40000".parse().unwrap(),
-            host: host.into(),
-            port,
-            ingress: Default::default(),
-        }
+        Flow::new(
+            Target::new(host, port),
+            Origin::new("client-in", "127.0.0.1:40000".parse().unwrap()),
+        )
     }
 
     #[tokio::test]
@@ -1606,14 +1599,10 @@ mod qos_tests {
     }
 
     fn flow(host: &str, port: u16) -> Flow {
-        Flow {
-            user: None,
-            inbound: "local".into(),
-            source: "127.0.0.1:50000".parse().unwrap(),
-            host: host.into(),
-            port,
-            ingress: Default::default(),
-        }
+        Flow::new(
+            Target::new(host, port),
+            Origin::new("local", "127.0.0.1:50000".parse().unwrap()),
+        )
     }
 
     /// Whether the outbound of a flow to `host` is wrapped by the shaper.
@@ -1641,8 +1630,8 @@ mod qos_tests {
         let original = Some("192.0.2.1:443".parse()?);
         let peer = |inbound: &str, port, original| {
             let mut flow = flow("192.0.2.1", 443);
-            flow.inbound = inbound.into();
-            flow.ingress.port = port;
+            flow.origin.client.inbound = inbound.into();
+            flow.origin.ingress.port = port;
             dispatcher.client_peer(&flow, original)
         };
         let listener = Some("127.0.0.1:1080".parse()?);
@@ -1994,20 +1983,16 @@ mod dns_route_tests {
             engine = setup.build(&dns, Some(&engine))?;
 
             let dispatch = async |engine: &Engine, ip: &str| {
-                let mut flow = Flow {
-                    user: None,
-                    inbound: "local".into(),
-                    source: "127.0.0.1:50000".parse().unwrap(),
-                    host: ip.into(),
-                    port: 443,
-                    ingress: Default::default(),
-                };
+                let mut flow = Flow::new(
+                    Target::new(ip, 443),
+                    Origin::new("local", "127.0.0.1:50000".parse().unwrap()),
+                );
                 let dispatcher = engine.dispatcher();
                 let pre = dispatcher.prepare(&flow).await?;
                 let decision = dispatcher
                     .dispatch(&mut flow, pre, "tcp", None, None)
                     .await?;
-                assert_eq!(flow.host, ip);
+                assert_eq!(flow.target.host, ip);
                 Result::<_>::Ok((decision.chains[0].clone(), decision.sniff_host))
             };
             let direct = |domain: &str| ("DIRECT".to_owned(), Some(domain.to_owned()));
@@ -2031,14 +2016,10 @@ mod dns_route_tests {
     async fn proxy_relookup_sends_the_domain_to_proxies() -> Result<()> {
         let setup = Setup::new().await?;
         let dispatch = async |engine: &Engine, ip: &str, sniffed: Option<&str>| {
-            let mut flow = Flow {
-                user: None,
-                inbound: "local".into(),
-                source: "127.0.0.1:50000".parse().unwrap(),
-                host: ip.into(),
-                port: 443,
-                ingress: Default::default(),
-            };
+            let mut flow = Flow::new(
+                Target::new(ip, 443),
+                Origin::new("local", "127.0.0.1:50000".parse().unwrap()),
+            );
             let dispatcher = engine.dispatcher();
             let pre = dispatcher.prepare(&flow).await?;
             let sniffed = sniffed.map(|domain| calibox_sniffer::SniffResult {
@@ -2049,7 +2030,7 @@ mod dns_route_tests {
             let decision = dispatcher
                 .dispatch(&mut flow, pre, "tcp", sniffed, None)
                 .await?;
-            Result::<_>::Ok((decision.chains[0].clone(), flow.host))
+            Result::<_>::Ok((decision.chains[0].clone(), flow.target.host.to_string()))
         };
         let exit = |host: &str| ("exit".to_owned(), host.to_owned());
         let hosts = "hosts: {enable: true, entries: {nas.other.example: 192.0.2.7}}";
@@ -2120,14 +2101,10 @@ mod dns_route_tests {
         let engine = setup.build("mode: redir-host, proxy-relookup: true", None)?;
         let (routed, later) = ("a.other.example", "b.other.example");
         assert_eq!(query(&engine, routed).await, EXIT);
-        let mut flow = Flow {
-            user: None,
-            inbound: "local".into(),
-            source: "127.0.0.1:50000".parse()?,
-            host: EXIT.into(),
-            port: 443,
-            ingress: Default::default(),
-        };
+        let mut flow = Flow::new(
+            Target::new(EXIT, 443),
+            Origin::new("local", "127.0.0.1:50000".parse()?),
+        );
         let dispatcher = engine.dispatcher();
         let pre = dispatcher.prepare(&flow).await?;
         assert_eq!(query(&engine, later).await, EXIT);
@@ -2135,7 +2112,7 @@ mod dns_route_tests {
             .dispatch(&mut flow, pre, "tcp", None, None)
             .await?;
         assert_eq!(decision.sniff_host.as_deref(), Some(routed));
-        assert_eq!(flow.host, routed);
+        assert_eq!(flow.target.host, routed);
         Ok(())
     }
 
@@ -2224,14 +2201,10 @@ mod dns_route_tests {
         moved.store(true, std::sync::atomic::Ordering::SeqCst);
         engine.dns.flush_dns();
 
-        let flow = Flow {
-            user: None,
-            inbound: "local".into(),
-            source: "127.0.0.1:50000".parse()?,
-            host: "127.0.0.1".into(),
-            port: target.local_addr()?.port(),
-            ingress: Default::default(),
-        };
+        let flow = Flow::new(
+            Target::new("127.0.0.1", target.local_addr()?.port()),
+            Origin::new("local", "127.0.0.1:50000".parse()?),
+        );
         let mut udp = Handler::associate(&*engine, flow).await?.unwrap();
         udp.send(b"one".to_vec()).await?;
         let wait = Duration::from_secs(3);
@@ -2336,14 +2309,10 @@ mod find_tests {
         async fn connect(&self) -> (String, Option<String>, Option<u32>, usize) {
             let before = self.platform.0.load(Ordering::Relaxed);
             let dispatcher = self.engine.dispatcher();
-            let mut flow = Flow {
-                user: None,
-                inbound: "local".into(),
-                source: "127.0.0.1:50000".parse().unwrap(),
-                host: "a.test".into(),
-                port: 80,
-                ingress: Default::default(),
-            };
+            let mut flow = Flow::new(
+                Target::new("a.test", 80),
+                Origin::new("local", "127.0.0.1:50000".parse().unwrap()),
+            );
             let pre = dispatcher.prepare(&flow).await.unwrap();
             let decision = dispatcher
                 .dispatch(&mut flow, pre, "tcp", None, None)
@@ -2664,21 +2633,17 @@ mod protocol_tests {
 
         async fn connect(&self) -> Result<calibox_transport::Stream> {
             let target = self.target.local_addr()?;
-            let mut flow = Flow {
-                user: None,
-                inbound: "local".into(),
-                source: "127.0.0.1:50000".parse()?,
-                host: target.ip().to_string(),
-                port: target.port(),
-                ingress: Default::default(),
-            };
+            let mut flow = Flow::new(
+                Target::new(target.ip().to_string(), target.port()),
+                Origin::new("local", "127.0.0.1:50000".parse()?),
+            );
             if self.entry != Entry::Socket {
                 return Ok(self.engine.open_tcp(flow).await?.0);
             }
             let inbound = listen().await;
             let client = TcpStream::connect(inbound.local_addr()?).await?;
             let (socket, source) = inbound.accept().await?;
-            flow.source = source;
+            flow.origin.client.source = source;
             let engine = self.engine.clone();
             tokio::spawn(async move {
                 let reply = TcpReply {
@@ -2918,14 +2883,10 @@ mod protocol_tests {
             let setup = Setup::new(Entry::Stream, &options, rules).await?;
             let port = setup.target.local_addr()?.port();
             let target = UdpSocket::bind(("127.0.0.1", port)).await?;
-            let flow = Flow {
-                user: None,
-                inbound: "local".into(),
-                source: "127.0.0.1:50000".parse()?,
-                host: "127.0.0.1".into(),
-                port,
-                ingress: Default::default(),
-            };
+            let flow = Flow::new(
+                Target::new("127.0.0.1", port),
+                Origin::new("local", "127.0.0.1:50000".parse()?),
+            );
             let session = setup.engine.associate(flow).await;
             assert_eq!(session.is_ok(), opens, "{case}");
             let Ok(Some(mut session)) = session else {

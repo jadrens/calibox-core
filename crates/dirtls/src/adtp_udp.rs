@@ -5,7 +5,7 @@
 //! - Server -> Client: `[0x00 (1B)][port: 2B BE][atype: 1/2/3][host][udp_payload]`
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::atomic::AtomicU16;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,7 +16,7 @@ use calibox_adtp::dgram_mux::{DgramSendHalf, FragmentAssembler, next_packet_id, 
 use calibox_transport::udp::{
     Association, Datagram, DatagramRecv, DatagramSend, same_reply_family,
 };
-use calibox_transport::{Flow, Handler};
+use calibox_transport::{AddressFormat, Client, Flow, Handler, Origin, Target};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
@@ -29,8 +29,8 @@ const MAX_SERVER_SESSIONS: usize = 512;
 const QUEUE_DEPTH: usize = 256;
 const UDP_IDLE: Duration = Duration::from_secs(60);
 
-type SourceKey = (u32, String, Option<usize>, SocketAddr);
-type Reply = (String, Vec<u8>);
+type SourceKey = (u32, Client);
+type Reply = (Target, Vec<u8>);
 
 enum Route {
     Single(mpsc::Sender<Reply>),
@@ -38,11 +38,11 @@ enum Route {
 }
 
 impl Route {
-    fn sender(&self, address: &str) -> Option<&mpsc::Sender<Reply>> {
+    fn sender(&self, sender: &Target) -> Option<&mpsc::Sender<Reply>> {
         match self {
             Self::Single(tx) => Some(tx),
             Self::Shared(peers) => {
-                let sender = address.parse::<SocketAddr>().ok()?;
+                let sender = sender.addr()?;
                 peers.get(&sender).or_else(|| {
                     peers
                         .iter()
@@ -85,11 +85,9 @@ impl ClientPool {
         id: Id,
         flow: Flow,
     ) -> Result<Association> {
-        let target_ip = format!("{}:{}", flow.host, flow.port)
-            .parse::<SocketAddr>()
-            .ok();
-        let addr_bytes = vless::address(&flow)?;
-        let source_key: SourceKey = (conn.cid(), flow.inbound.clone(), flow.user, flow.source);
+        let target_ip = flow.target.addr();
+        let addr_bytes = vless::address(&flow.target)?;
+        let source_key: SourceKey = (conn.cid(), flow.origin.client);
         let (tx, rx) = mpsc::channel(QUEUE_DEPTH);
 
         let (shared_session, sid, shared_key) = {
@@ -138,12 +136,12 @@ impl ClientPool {
                 let table_cleanup = Arc::clone(&self.table);
                 tokio::spawn(async move {
                     while let Ok(body) = recv_half.recv().await {
-                        let Some((address, payload)) = decode_reply(&body) else {
+                        let Some((sender, payload)) = decode_reply(&body) else {
                             continue;
                         };
-                        let sender = route.lock().unwrap().sender(&address).cloned();
-                        if let Some(tx) = sender {
-                            let _ = tx.try_send((address, payload));
+                        let tx = route.lock().unwrap().sender(&sender).cloned();
+                        if let Some(tx) = tx {
+                            let _ = tx.try_send((sender, payload));
                         }
                     }
                     let mut table = table_cleanup.lock().unwrap();
@@ -241,22 +239,16 @@ struct ClientRecvHalf {
 impl DatagramRecv for ClientRecvHalf {
     async fn recv(&mut self) -> Result<Vec<u8>> {
         loop {
-            let (address, payload) = self
+            let (sender, payload) = self
                 .rx
                 .recv()
                 .await
                 .context("VLESS ADTP UDP connection closed")?;
-            if let Some(target) = self.target_ip {
-                if let Ok(sender) = address.parse::<SocketAddr>() {
-                    if !same_reply_family(target, sender) {
-                        continue;
-                    }
-                    self.reply_peer = Some(sender);
-                } else {
-                    self.reply_peer = None;
-                }
-            } else {
-                self.reply_peer = None;
+            self.reply_peer = self.target_ip.and(sender.addr());
+            if let (Some(target), Some(sender)) = (self.target_ip, self.reply_peer)
+                && !same_reply_family(target, sender)
+            {
+                continue;
             }
             return Ok(payload);
         }
@@ -305,80 +297,16 @@ impl Datagram for ClientAssoc {
     }
 }
 
-fn parse_addr(data: &[u8]) -> Option<(String, u16, &[u8])> {
-    if data.len() < 3 {
-        return None;
-    }
-    let port = u16::from_be_bytes([data[0], data[1]]);
-    let atype = data[2];
-    let rest = &data[3..];
-    match atype {
-        1 => {
-            if rest.len() < 4 {
-                return None;
-            }
-            let ip = Ipv4Addr::new(rest[0], rest[1], rest[2], rest[3]);
-            Some((ip.to_string(), port, &rest[4..]))
-        }
-        3 => {
-            if rest.len() < 16 {
-                return None;
-            }
-            let octets: [u8; 16] = rest[..16].try_into().ok()?;
-            let ip = Ipv6Addr::from(octets);
-            Some((ip.to_string(), port, &rest[16..]))
-        }
-        2 => {
-            let len = usize::from(*rest.first()?);
-            let rest = &rest[1..];
-            if rest.len() < len {
-                return None;
-            }
-            let host = std::str::from_utf8(&rest[..len]).ok()?.to_owned();
-            Some((host, port, &rest[len..]))
-        }
-        _ => None,
-    }
+fn parse_target(data: &[u8]) -> Option<(Target, &[u8])> {
+    AddressFormat::VLESS.split(data).ok().flatten()
 }
 
-fn encode_addr_str(addr: &str, out: &mut Vec<u8>) -> Result<()> {
-    let (host, port) = if let Ok(sa) = addr.parse::<SocketAddr>() {
-        (sa.ip().to_string(), sa.port())
-    } else if let Some((h, p)) = addr.rsplit_once(':') {
-        (h.trim_matches(['[', ']']).to_owned(), p.parse::<u16>()?)
-    } else {
-        anyhow::bail!("invalid reply address: {addr}");
-    };
-    out.extend_from_slice(&port.to_be_bytes());
-    match host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(ip)) => {
-            out.push(1);
-            out.extend_from_slice(&ip.octets());
-        }
-        Ok(IpAddr::V6(ip)) => {
-            out.push(3);
-            out.extend_from_slice(&ip.octets());
-        }
-        Err(_) => {
-            ensure!(host.len() <= u8::MAX as usize, "reply host too long");
-            out.push(2);
-            out.push(host.len() as u8);
-            out.extend_from_slice(host.as_bytes());
-        }
-    }
-    Ok(())
-}
-
-fn decode_reply(body: &[u8]) -> Option<(String, Vec<u8>)> {
+fn decode_reply(body: &[u8]) -> Option<Reply> {
     if body.first().copied()? != PROTO_VERSION {
         return None;
     }
-    let (host, port, payload) = parse_addr(&body[1..])?;
-    let address = match host.parse::<IpAddr>() {
-        Ok(ip) => SocketAddr::new(ip, port).to_string(),
-        Err(_) => format!("{host}:{port}"),
-    };
-    Some((address, payload.to_vec()))
+    let (sender, payload) = parse_target(&body[1..])?;
+    Some((sender, payload.to_vec()))
 }
 
 pub(crate) async fn serve_connection(
@@ -389,7 +317,7 @@ pub(crate) async fn serve_connection(
     handler: Arc<dyn Handler>,
 ) {
     let mut assembler = FragmentAssembler::default();
-    let mut sessions: HashMap<u32, mpsc::Sender<(Flow, String, Vec<u8>)>> = HashMap::new();
+    let mut sessions: HashMap<u32, mpsc::Sender<(Flow, Vec<u8>)>> = HashMap::new();
     let mut tasks = JoinSet::new();
     let pkt_ids = Arc::new(AtomicU16::new(0));
     let conn_id: u32 = rand::random();
@@ -408,25 +336,14 @@ pub(crate) async fn serve_connection(
                 let Some(&(user, _)) = server.users.get(&id) else {
                     continue;
                 };
-                let Some((host, port, payload)) = parse_addr(&body[17..]) else {
+                let Some((target, payload)) = parse_target(&body[17..]) else {
                     continue;
                 };
-                if splice::validate(&host, port).is_err() {
+                if splice::validate(&target.host.text(), target.port).is_err() {
                     continue;
                 }
-                let address = match host.parse::<IpAddr>() {
-                    Ok(ip) => SocketAddr::new(ip, port).to_string(),
-                    Err(_) => format!("{host}:{port}"),
-                };
-                let flow = Flow {
-                    user: Some(user),
-                    inbound: inbound.clone(),
-                    host,
-                    port,
-                    source: peer,
-                    ingress: Default::default(),
-                };
-                let item = (flow, address, payload.to_vec());
+                let flow = Flow::new(target, Origin::new(inbound.clone(), peer).user(user));
+                let item = (flow, payload.to_vec());
                 let item = match sessions.get(&session_id) {
                     Some(tx) => match tx.try_send(item) {
                         Ok(()) => continue,
@@ -447,31 +364,31 @@ pub(crate) async fn serve_connection(
                     .clone()
                     .udp_endpoint(endpoint_id)
                     .unwrap_or_else(|| handler.clone());
-                let (tx, mut rx) = mpsc::channel::<(Flow, String, Vec<u8>)>(QUEUE_DEPTH);
+                let (tx, mut rx) = mpsc::channel::<(Flow, Vec<u8>)>(QUEUE_DEPTH);
                 let _ = tx.try_send(item);
                 sessions.insert(session_id, tx);
                 let reply_conn = conn.clone();
                 let reply_ids = Arc::clone(&pkt_ids);
                 tasks.spawn(async move {
                     let mut upstream =
-                        calibox_transport::udp::Sessions::<String>::new(MAX_SERVER_SESSIONS);
+                        calibox_transport::udp::Sessions::<Target>::new(MAX_SERVER_SESSIONS);
                     upstream.set_idle(UDP_IDLE);
-                    upstream.set_reply_peer(|addr, p| *addr = p.to_string());
+                    upstream.set_reply_peer(|sender, peer| *sender = peer.into());
                     let deadline = tokio::time::sleep(UDP_IDLE);
                     tokio::pin!(deadline);
                     loop {
                         tokio::select! {
                             _ = &mut deadline => break,
                             pkt = rx.recv() => {
-                                let Some((flow, address, payload)) = pkt else { break };
+                                let Some((flow, payload)) = pkt else { break };
                                 deadline.as_mut().reset(tokio::time::Instant::now() + UDP_IDLE);
-                                upstream.send(address, &session_handler, flow, payload);
+                                upstream.send(flow.target.clone(), &session_handler, flow, payload);
                             }
-                            (address, reply) = upstream.recv() => {
+                            (sender, reply) = upstream.recv() => {
                                 deadline.as_mut().reset(tokio::time::Instant::now() + UDP_IDLE);
                                 let mut out = Vec::with_capacity(1 + 32 + reply.len());
                                 out.push(PROTO_VERSION);
-                                if encode_addr_str(&address, &mut out).is_err() {
+                                if AddressFormat::VLESS.put(&mut out, &sender).is_err() {
                                     continue;
                                 }
                                 out.extend_from_slice(&reply);
