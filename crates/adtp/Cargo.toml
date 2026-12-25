@@ -10,6 +10,7 @@ retx-ml-lab = []
 [dependencies]
 aes = "0.8"
 aes-gcm = "0.10"
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.22"
 blake3 = "1"
 bytes = "1"

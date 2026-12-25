@@ -1,3 +1,4 @@
+# obfs-password: '<password>'         # 4-4096 bytes, the same on both ends. Required by adtp-udp-obfs only
 mode: fec                             # fec | retransmit. Default: fec
 dial: 0                               # -100 less loss, 100 more speed, fec only. Default: 0
 startup: normal                       # conservative | normal | aggressive | insane. Default: normal

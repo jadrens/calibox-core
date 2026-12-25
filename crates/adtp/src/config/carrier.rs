@@ -6,11 +6,12 @@ use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use crate::error::{AdtpError, Result};
 
 /// Outer transport carrier variant determined directly by `transport.type`
-/// (`adtp-udp`, `adtp-ftcp-mimic`, `adtp-ftcp-tun`, or `adtp-ftcp-raw`).
+/// (`adtp-udp`, `adtp-udp-obfs`, `adtp-ftcp-mimic`, `adtp-ftcp-tun`, or `adtp-ftcp-raw`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CarrierKind {
     #[default]
     Udp,
+    UdpObfs,
     FtcpMimic,
     FtcpTun,
     FtcpRaw,
@@ -20,7 +21,7 @@ impl CarrierKind {
     /// Whether `interface-name` applies. The eBPF and TUN carriers name their device in
     /// `ebpf-iface` and `tun-name` instead.
     pub fn supports_interface_name(self) -> bool {
-        matches!(self, Self::Udp | Self::FtcpRaw)
+        matches!(self, Self::Udp | Self::UdpObfs | Self::FtcpRaw)
     }
 }
 
@@ -179,10 +180,12 @@ impl<'de> Deserialize<'de> for TunIpCidr {
     }
 }
 
-/// Carrier-specific options for `adtp-ftcp-mimic` and `adtp-ftcp-tun`.
+/// Carrier-specific options for `adtp-udp-obfs`, `adtp-ftcp-mimic` and `adtp-ftcp-tun`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 pub struct CarrierOptions {
+    /// Password that scrambles the datagrams of `adtp-udp-obfs`, the same on both ends.
+    pub obfs_password: Option<String>,
     /// Physical NIC name for `adtp-ftcp-mimic` eBPF TC/XDP attachment (auto-detected if `None`).
     pub ebpf_iface: Option<String>,
     /// eBPF object for `adtp-ftcp-mimic`: `"built-in"` (default) or a custom `.o` file path.
@@ -200,6 +203,25 @@ pub struct CarrierOptions {
 
 impl CarrierOptions {
     pub fn validate_for_carrier(&self, carrier: CarrierKind) -> Result<()> {
+        match &self.obfs_password {
+            Some(_) if carrier != CarrierKind::UdpObfs => {
+                return Err(AdtpError::InvalidConfig(
+                    "obfs-password is only valid on adtp-udp-obfs transport".into(),
+                ));
+            }
+            None if carrier == CarrierKind::UdpObfs => {
+                return Err(AdtpError::InvalidConfig(
+                    "adtp-udp-obfs transport requires obfs-password".into(),
+                ));
+            }
+            Some(password) if !(4..=4096).contains(&password.len()) => {
+                return Err(AdtpError::InvalidConfig(
+                    "obfs-password must be 4 to 4096 bytes".into(),
+                ));
+            }
+            _ => {}
+        }
+
         if carrier != CarrierKind::FtcpMimic {
             if self.ebpf_iface.is_some() {
                 return Err(AdtpError::InvalidConfig(

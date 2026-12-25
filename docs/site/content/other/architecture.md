@@ -58,7 +58,7 @@ Client / Kernel
 
 | 功能 | 权限 |
 | --- | --- |
-| 高位端口普通入站、`adtp-udp`、`proxy.tun.file-descriptor` | 无需特权 |
+| 高位端口普通入站、`adtp-udp`、`adtp-udp-obfs`、`proxy.tun.file-descriptor` | 无需特权 |
 | 低位端口（`< 1024`） | `CAP_NET_BIND_SERVICE` |
 | `interface-name`（`SO_BINDTODEVICE`） | `CAP_NET_RAW` |
 | `routing-mark`（`SO_MARK`） | `CAP_NET_ADMIN` 或 `CAP_NET_RAW` |

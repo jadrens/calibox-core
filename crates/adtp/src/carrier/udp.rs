@@ -112,6 +112,37 @@ impl UdpCarrier {
     pub fn inner_socket(&self) -> &UdpSocket {
         &self.socket
     }
+
+    /// Receive a batch and queue all packets but the first. `take` copies a datagram into the
+    /// empty slab and splits it off, or drops it with `None`.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(super) async fn recv_batch(
+        &self,
+        take: impl Fn(&[u8], SocketAddr, &mut BytesMut) -> Option<Bytes>,
+    ) -> io::Result<(Bytes, SocketAddr)> {
+        if let Some(item) = self.rx_ready.lock().unwrap().pop_front() {
+            return Ok(item);
+        }
+        let mut guard = self.rx_state.lock().await;
+        if let Some(item) = self.rx_ready.lock().unwrap().pop_front() {
+            return Ok(item);
+        }
+        let batch = guard.get_or_insert_with(|| Box::new(UdpRxBatch::new()));
+        loop {
+            let items = self
+                .socket
+                .async_io(tokio::io::Interest::READABLE, || {
+                    recv_mmsg_batch(&self.socket, batch, &take)
+                })
+                .await?;
+            let mut iter = items.into_iter();
+            if let Some(first) = iter.next() {
+                let mut q = self.rx_ready.lock().unwrap();
+                q.extend(iter);
+                return Ok(first);
+            }
+        }
+    }
 }
 
 impl PacketCarrier for UdpCarrier {
@@ -218,30 +249,10 @@ impl PacketCarrier for UdpCarrier {
         &'a self,
         _buf: &'a mut [u8],
     ) -> CarrierFuture<'a, (Bytes, SocketAddr)> {
-        Box::pin(async move {
-            if let Some(item) = self.rx_ready.lock().unwrap().pop_front() {
-                return Ok(item);
-            }
-            let mut guard = self.rx_state.lock().await;
-            if let Some(item) = self.rx_ready.lock().unwrap().pop_front() {
-                return Ok(item);
-            }
-            let batch = guard.get_or_insert_with(|| Box::new(UdpRxBatch::new()));
-            loop {
-                let items = self
-                    .socket
-                    .async_io(tokio::io::Interest::READABLE, || {
-                        recv_mmsg_batch(&self.socket, batch)
-                    })
-                    .await?;
-                let mut iter = items.into_iter();
-                if let Some(first) = iter.next() {
-                    let mut q = self.rx_ready.lock().unwrap();
-                    q.extend(iter);
-                    return Ok(first);
-                }
-            }
-        })
+        Box::pin(self.recv_batch(|datagram, _, slab| {
+            slab.extend_from_slice(datagram);
+            Some(slab.split().freeze())
+        }))
     }
 }
 
@@ -319,6 +330,7 @@ fn send_mmsg_segments(
 fn recv_mmsg_batch(
     socket: &UdpSocket,
     batch: &mut UdpRxBatch,
+    take: impl Fn(&[u8], SocketAddr, &mut BytesMut) -> Option<Bytes>,
 ) -> io::Result<Vec<(Bytes, SocketAddr)>> {
     use std::mem::size_of;
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
@@ -384,10 +396,9 @@ fn recv_mmsg_batch(
             batch.slab.reserve(65_536.max(len));
         }
         let start = i * UDP_SLOT;
-        batch
-            .slab
-            .extend_from_slice(&batch.data[start..start + len]);
-        out.push((batch.slab.split().freeze(), addr));
+        if let Some(packet) = take(&batch.data[start..start + len], addr, &mut batch.slab) {
+            out.push((packet, addr));
+        }
     }
     Ok(out)
 }

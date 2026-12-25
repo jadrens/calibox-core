@@ -1,3 +1,4 @@
+# obfs-password: '<口令>'             # 4-4096 字节，两端一致．adtp-udp-obfs 必填，不用于其他传输
 mode: fec                             # fec | retransmit．默认：fec
 dial: 0                               # -100 减少丢包，100 提高速度，仅用于 fec．默认：0
 startup: normal                       # conservative | normal | aggressive | insane．默认：normal

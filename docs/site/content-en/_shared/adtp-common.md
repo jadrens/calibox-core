@@ -2,6 +2,10 @@
 
 The encryption method of ADTP. Default value is `none`, which avoids encrypting twice when the upper layer is already encrypted. Other available values: `auto`, `auto-fast`, `chacha20-poly1305`, `aes-128-gcm`, `chacha8-poly1305`, `chacha12-poly1305`, `chacha8-lite`.
 
+**`obfs-password`**: `string`
+
+The scrambling password of `adtp-udp-obfs`, `4–4096` bytes long and the same on both ends. Required for `adtp-udp-obfs` and not valid for other transports. Use a long random one. It only hides what the packets look like and does not replace `cipher`.
+
 **`mode`**: `string`
 
 How lost packets are recovered. Default value is `fec`. Available values:

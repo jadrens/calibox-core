@@ -33,6 +33,7 @@ Fake-TCP data packets always use `Data Offset = 5`, a 20B header without the TCP
 | Carrier | Outer Proto | Overhead (v4 / v6) | Privileges & Platform | RST Prevention |
 | --- | --- | :---: | --- | --- |
 | `adtp-udp` | UDP (`17`) | `28B / 48B` | Unprivileged, cross-platform | The kernel TCP stack is not involved |
+| `adtp-udp-obfs` | UDP (`17`) | `40B / 60B` | Unprivileged, cross-platform | The kernel TCP stack is not involved |
 | `adtp-ftcp-mimic` | Fake-TCP (`6`) | `42B / 62B` | `CAP_BPF` + `CAP_NET_ADMIN`, Linux 5.10+ | `XDP`/`TCX` rewrites packets back to UDP before the stack |
 | `adtp-ftcp-tun` | Fake-TCP (`6`) | `42B` (IPv4) | `CAP_NET_ADMIN` + `/dev/net/tun`, Linux | Isolated `/30` + `nf_tables` NAT |
 | `adtp-ftcp-raw` | Fake-TCP (`6`) | `42B / 62B` | `CAP_NET_RAW` + `CAP_NET_ADMIN`, Linux 5.12+ | An `nf_tables` rule drops the RSTs that the kernel sends from this port |
@@ -53,6 +54,24 @@ Fake-TCP data packets always use `Data Offset = 5`, a 20B header without the TCP
 Every protected packet has its own sequence number in each direction. It starts at 0, rises by one, and is sent in the encrypted part. A repair packet combines a run of these packets and states its first number and length in full, so reordering, duplicates and lost repairs cannot shift the window. Sending a repair does not clear the window. Repairs overlap, so a loss that one cannot cover can be recovered by the next. The window holds about half a round trip of packets, between 8 and 64. When the flow pauses, a short timer sends a repair for the last packets. The long-term share of repairs stays within the configured redundancy.
 
 **Retransmit mode** (`cid & 1 == 1`) allocates no FEC state. It uses `RETX_ACK` and RACK-TLP. Available congestion controllers: `bbr3`, `copa`, `brutal-guarded`, `brutal`.
+
+**`adtp-udp-obfs`** scrambles the whole datagram with `obfs-password`. Plain `adtp-udp` shows the ADTP header, which is easy to recognise. ADTP and the protocol inside it do not change.
+
+| Field | Length | Description |
+| --- | :---: | --- |
+| `salt` | `8B` | Random for every datagram |
+| `check` | `4B` | Zeros before encryption. Shows whether the sender knows the password |
+| ADTP packet | unchanged | Encrypted together with `check` by AES-128-CTR. The key is derived from the password, and the first counter block is `salt` and 8 zero bytes |
+
+Each datagram grows by 12B, and the usable MTU shrinks by the same amount.
+
+- No byte of the datagram is constant, and the ADTP header cannot be seen without the password.
+- Random data and datagrams made with a wrong password are dropped. The server does not answer them.
+- The server may still answer someone who records a real handshake and sends it again.
+- Packet sizes, timing, ports and traffic volume are not hidden. A fully random UDP flow is itself unusual, and some networks slow it down or block it.
+- Scrambling does not detect tampering, and all users share the password. Set `cipher` or use an inner protocol with its own encryption when you need secrecy.
+
+The format is not compatible with Salamander of Hysteria 2. Salamander repeats a 32B key inside a datagram, so equal parts of the content still show a pattern.
 
 **`adtp-ftcp-mimic`** rewrites headers in place with eBPF. Because `8B udphdr + 12B mimic_hdr == 20B tcphdr`, `bpf_skb_adjust_room` is not needed. This carrier forces `SO_NO_CHECK` and `IP_PMTUDISC_PROBE` (`DF=1`).
 
@@ -99,7 +118,7 @@ Above a base RTT of 360 ms, non-legacy FEC controllers allow more time for feedb
 
 ### Optional Multi-Socket & Port Hopping
 
-Clients can opt into `sockets` (`1–8`, default `1`) and `hop-interval-sec` (`0` off, or `5–3600` seconds; optionally paired with `hop-ports`), while servers bound accepted validated paths with `max-paths` (`1–8`, default `8`). Both `adtp-udp` and all `adtp-ftcp-*` (`mimic`, `tun`, `raw`) carriers are supported:
+Clients can opt into `sockets` (`1–8`, default `1`) and `hop-interval-sec` (`0` off, or `5–3600` seconds; optionally paired with `hop-ports`), while servers bound accepted validated paths with `max-paths` (`1–8`, default `8`). `adtp-udp`, `adtp-udp-obfs` and all `adtp-ftcp-*` (`mimic`, `tun`, `raw`) carriers are supported:
 
 - **Zero overhead by default**: with `sockets: 1` and `hop-interval-sec: 0`, no extra capability byte is sent and no background task is spawned.
 - **Make-before-break validation**: new or hopped sockets bind in the background, complete any Fake-TCP 3-way handshake and encrypted `PathChallenge`/`PathResponse` exchange (with a 3× server anti-amplification budget before validation), promote to `Active`, and only then send `PathAbandon` (`0x0F`) and drain the retiring path for zero-loss cutover.
@@ -119,7 +138,7 @@ inbounds:
     users:
       - uuid: '<UUID>'
     transport:
-      type: adtp-udp                            # adtp-udp | adtp-ftcp-mimic | adtp-ftcp-tun | adtp-ftcp-raw
+      type: adtp-udp                            # adtp-udp | adtp-udp-obfs | adtp-ftcp-mimic | adtp-ftcp-tun | adtp-ftcp-raw
       config:
         cipher: none                            # none | auto | auto-fast | other ciphers. Default: none
         # <!-- quote: yaml-adtp-common -->
@@ -131,6 +150,7 @@ inbounds:
 The carrier used by ADTP. Available values:
 
 - `adtp-udp`: plain UDP. No privileges are required.
+- `adtp-udp-obfs`: UDP with every datagram scrambled by `obfs-password`. No privileges are required.
 - `adtp-ftcp-mimic`: Fake-TCP with eBPF TCX/XDP. Requires `CAP_BPF`, `CAP_NET_ADMIN` and Linux 5.10+.
 - `adtp-ftcp-tun`: Fake-TCP with a userspace TUN and `nf_tables` NAT. Requires `CAP_NET_ADMIN`.
 - `adtp-ftcp-raw`: Fake-TCP over raw sockets, for IPv4 and IPv6. Requires `CAP_NET_RAW`, `CAP_NET_ADMIN` and Linux 5.12+.

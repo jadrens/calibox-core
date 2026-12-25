@@ -4,6 +4,10 @@ ADTP 层的加密套件．默认为 `none`，以免与上层协议重复加密�
 
 可选值为 `none`、`auto`、`auto-fast`、`chacha20-poly1305`、`aes-128-gcm`、`chacha8-poly1305`、`chacha12-poly1305` 和 `chacha8-lite`．
 
+**`obfs-password`**: `string`
+
+`adtp-udp-obfs` 的加扰口令，长度为 `4–4096` 字节，两端必须一致．使用 `adtp-udp-obfs` 时必填，不能用于其他传输．建议使用随机生成的长口令．它只用来隐藏报文特征，不能代替 `cipher`．
+
 **`mode`**: `string`
 
 丢包恢复方式．可选值为 `fec`（前向纠错）和 `retransmit`（纯重传）．默认为 `fec`．
