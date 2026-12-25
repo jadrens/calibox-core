@@ -8,7 +8,7 @@
   <a href="https://github.com/jadrens/calibox-core/actions/workflows/deploy-docs.yml"><img src="https://github.com/jadrens/calibox-core/actions/workflows/deploy-docs.yml/badge.svg?branch=main" alt="Deploy Docs"></a>
   <img src="https://img.shields.io/badge/Rust-2024%20Edition-DEA584?logo=rust&logoColor=white" alt="Rust 2024">
   <img src="https://img.shields.io/badge/Platforms-Linux%20%7C%20Android%20arm64-3DDC84" alt="Linux | Android arm64">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue" alt="License: Apache-2.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-blue" alt="License: PolyForm Noncommercial 1.0.0"></a>
 </p>
 
 calibox-core 是用 Rust 编写的网络代理内核，运行在 Linux 和 Android（arm64）上。它在本机接管网络流量，按你写的规则决定每条连接直连、拦截，还是经由代理服务器转发。同一个程序既可以做客户端，也可以做服务端。
@@ -258,7 +258,11 @@ Rust 代码统一用 `cargo fmt --all` 格式化，规范见 [`rustfmt.toml`](ru
 
 Copyright 2026 Jadren
 
-本项目采用 [Apache License 2.0](LICENSE)。以下部分沿用各自的许可证：
+本项目采用 [PolyForm Noncommercial License 1.0.0](LICENSE)：可以为非商业目的使用、修改和分发，不可用于商业用途。分发时须附上许可证和 [NOTICE](NOTICE)。源码公开，但这不是开源许可证。
+
+换用这个许可证之前的提交以 Apache License 2.0 发布，那些版本仍可按原许可证使用。
+
+以下部分不受上述限制，沿用各自的许可证：
 
 | 路径 | 许可证 |
 | --- | --- |
@@ -271,5 +275,9 @@ Copyright 2026 Jadren
 | `crates/adtp/bpf/` | GPL-2.0 或 MIT |
 | `tools/tcp-cc/` 中的 eBPF 代码，及其编译产物 `crates/tcp-cc/bpf/` | GPL-2.0 |
 | `tools/sock-owner/` 中的 eBPF 代码，及其编译产物 `crates/sock-owner/bpf/` | GPL-2.0 |
+| `tools/tcp-bbr-ko/` 中的内核模块 | GPL-2.0 |
+| `crates/direct-lab/bpf/` | GPL-2.0 或 MIT |
 | `dashboard/`，基于 [Yacd](https://github.com/haishanh/yacd) | [MIT](dashboard/LICENSE) |
 | `tools/code-lines/PatrickHandSC.woff2`，[Patrick Hand SC](https://fonts.google.com/specimen/Patrick+Hand+SC) 字体的子集 | [OFL-1.1](tools/code-lines/OFL.txt) |
+
+GPL-2.0 的 eBPF 程序和内核模块是独立的程序，由内核加载运行。核心附带它们编译好的文件，对应的源码就在上表的目录中。
