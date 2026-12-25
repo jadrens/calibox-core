@@ -11,15 +11,14 @@ blake3 = "1"
 bytes = "1"
 calibox-transport = { path = "../core" }
 calibox-adtp = { path = "../adtp" }
+calibox-link = { path = "../link" }
 chacha20 = "0.9"
 cipher = "0.4"
-futures-util = "0.3"
 hkdf = "0.12"
 http = "1"
 md-5 = "0.10"
 poly1305 = "0.8"
 rand = "0.9"
-rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.10"
@@ -27,10 +26,7 @@ shadowsocks = { version = "=1.24.0", default-features = false, features = ["aead
 socket2 = "0.6"
 subtle = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
-tokio-tungstenite = "0.29"
 tracing = "0.1"
-webpki-roots = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

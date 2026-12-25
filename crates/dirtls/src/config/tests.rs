@@ -8,6 +8,7 @@ use super::{
 use crate::{Outbound, Server, ServerMode, xudp::XudpReuseMode};
 use anyhow::Result;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use calibox_link::OrAdtp;
 use calibox_transport::net::{BbrOverrides, TcpCongestion};
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -1079,7 +1080,7 @@ fn enable_tfo_belongs_to_the_transport() {
     assert!(!raw.tfo);
     assert!(matches!(
         raw.kind,
-        OutboundTransport::AdtpFtcpRaw { config } if config.enable_tfo
+        OutboundTransport::Link(OrAdtp::Adtp(config)) if config.enable_tfo
     ));
     let ws = serde_json::json!({ "type": "ws", "config": { "path": "/a", "enable-tfo": false } });
     assert!(!proxy(ws).unwrap().transport.tfo);

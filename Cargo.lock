@@ -617,6 +617,7 @@ dependencies = [
  "blake3",
  "bytes",
  "calibox-adtp",
+ "calibox-link",
  "calibox-reality",
  "calibox-transport",
  "chacha20poly1305",
@@ -625,9 +626,6 @@ dependencies = [
  "hkdf",
  "hmac",
  "http",
- "http-body-util",
- "hyper",
- "hyper-util",
  "rand 0.8.8",
  "rcgen 0.13.2",
  "rustls",
@@ -640,9 +638,7 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "uuid",
- "webpki-roots",
  "x25519-dalek",
- "x509-parser",
 ]
 
 [[package]]
@@ -744,6 +740,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "calibox-link"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "bytes",
+ "calibox-adtp",
+ "calibox-transport",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rand 0.8.8",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tracing",
+ "uuid",
+ "webpki-roots",
+ "x509-parser",
+]
+
+[[package]]
 name = "calibox-linux"
 version = "0.1.0"
 dependencies = [
@@ -808,7 +831,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bytes",
- "calibox-dirtls",
+ "calibox-link",
  "calibox-transport",
  "http-body-util",
  "hyper",
@@ -913,10 +936,10 @@ dependencies = [
  "blake3",
  "bytes",
  "calibox-adtp",
+ "calibox-link",
  "calibox-transport",
  "chacha20 0.9.1",
  "cipher",
- "futures-util",
  "hkdf",
  "http",
  "libc",
@@ -924,7 +947,6 @@ dependencies = [
  "poly1305",
  "rand 0.9.5",
  "rcgen 0.13.2",
- "rustls",
  "serde",
  "serde_json",
  "sha1",
@@ -932,10 +954,7 @@ dependencies = [
  "socket2",
  "subtle",
  "tokio",
- "tokio-rustls",
- "tokio-tungstenite",
  "tracing",
- "webpki-roots",
 ]
 
 [[package]]

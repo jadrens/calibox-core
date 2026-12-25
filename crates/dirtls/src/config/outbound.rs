@@ -1,19 +1,17 @@
 use super::{
-    parsers::{
-        EmptyConfig, client_version, enabled, mldsa65_verify, short_id, user_id, xhttp_alpn,
-    },
+    parsers::{client_version, enabled, mldsa65_verify, short_id, user_id},
     tcp_cc::tcp_congestion,
+    transport::Transport,
 };
 use crate::{
-    Guards, Outbound, OutboundMode, RealityOutbound, StandardOutbound,
+    Guards, Outbound, OutboundMode, RealityOutbound,
     encryption::ClientInstance,
     splice::{Identity, key},
-    tls,
     vision::Seed,
-    ws,
     xudp::{DEFAULT_MULTI_SESSION_MAX, Pool as XudpPool, XudpReuseMode},
 };
 use anyhow::{Context, Result, ensure};
+use calibox_link::{Client as Link, ClientTransport};
 use calibox_reality::{RealityClientConfig, fingerprint::Fingerprint};
 use calibox_transport::ConnectOptions;
 use calibox_transport::net::{TcpCongestionConfig, WithTfo};
@@ -43,136 +41,7 @@ pub(super) struct OutboundRealityConfig {
     pub(super) vision_seed: Option<Seed>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub(super) struct OutboundWssConfig {
-    #[serde(default)]
-    path: Option<String>,
-    #[serde(default)]
-    headers: std::collections::BTreeMap<String, String>,
-    #[serde(default)]
-    max_early_data: Option<usize>,
-    #[serde(default)]
-    early_data_header_name: Option<String>,
-    #[serde(default)]
-    tls: tls::ClientTls,
-}
-
-impl OutboundWssConfig {
-    fn ws_config(&self) -> ws::WsConfig {
-        ws::WsConfig {
-            path: self.path.clone(),
-            headers: self.headers.clone(),
-            max_early_data: self.max_early_data,
-            early_data_header_name: self.early_data_header_name.clone(),
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
-pub(super) enum OutboundTransport {
-    #[serde(rename = "dirtls-reality-vision")]
-    DirtlsRealityVision {
-        #[serde(default)]
-        config: Box<OutboundRealityConfig>,
-    },
-    #[serde(rename = "reality-vision")]
-    RealityVision {
-        #[serde(default)]
-        config: Box<OutboundRealityConfig>,
-    },
-    Tls {
-        #[serde(default)]
-        config: Box<tls::ClientTls>,
-    },
-    Ws {
-        #[serde(default)]
-        config: ws::WsConfig,
-    },
-    Wss {
-        #[serde(default)]
-        config: Box<OutboundWssConfig>,
-    },
-    Xhttp {
-        #[serde(default)]
-        config: Box<crate::xhttp::XhttpConfig<tls::ClientTls>>,
-    },
-    Tcp {
-        #[serde(default)]
-        config: EmptyConfig,
-    },
-    AdtpUdp {
-        #[serde(default)]
-        config: Box<calibox_adtp::ClientConfig>,
-    },
-    AdtpUdpQuic {
-        #[serde(default)]
-        config: Box<calibox_adtp::ClientConfig>,
-    },
-    AdtpUdpObfs {
-        #[serde(default)]
-        config: Box<calibox_adtp::ClientConfig>,
-    },
-    AdtpFtcpDriver {
-        #[serde(default)]
-        config: Box<calibox_adtp::ClientConfig>,
-    },
-    AdtpFtcpTun {
-        #[serde(default)]
-        config: Box<calibox_adtp::ClientConfig>,
-    },
-    AdtpFtcpRaw {
-        #[serde(default)]
-        config: Box<calibox_adtp::ClientConfig>,
-    },
-}
-
-fn xhttp_target(
-    server: &str,
-    port: u16,
-    settings: crate::xhttp::Settings,
-    client_tls: Option<tls::ClientTls>,
-) -> Result<crate::xhttp::ClientTarget> {
-    let http = crate::xhttp::HttpVersion::decide(
-        client_tls.is_some(),
-        client_tls.as_ref().and_then(|t| t.alpn.as_deref()),
-    )?;
-    let mut tls_server_name = None;
-    let tls = match client_tls {
-        Some(mut client_tls) => {
-            client_tls.alpn.get_or_insert_with(xhttp_alpn);
-            let connector = tls::build_connector(&client_tls, server)?;
-            tls_server_name = Some(connector.server_name().into_owned());
-            let wrap: crate::xhttp::TlsWrap = Arc::new(move |stream| {
-                let connector = connector.clone();
-                Box::pin(async move {
-                    let stream = connector.connect(stream).await?;
-                    http.check_alpn(stream.get_ref().1.alpn_protocol())?;
-                    Ok(Box::new(stream) as calibox_transport::Stream)
-                })
-            });
-            Some(wrap)
-        }
-        None => None,
-    };
-    Ok(crate::xhttp::ClientTarget {
-        server: server.to_owned(),
-        port,
-        settings,
-        tls,
-        tls_server_name,
-        http,
-    })
-}
-
-impl Default for OutboundTransport {
-    fn default() -> Self {
-        Self::Tcp {
-            config: EmptyConfig {},
-        }
-    }
-}
+pub(super) type OutboundTransport = Transport<OutboundRealityConfig, ClientTransport>;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -314,132 +183,9 @@ impl Outbound {
                 }));
                 (udp443, mode)
             }
-            OutboundTransport::Tls { config } => {
-                let tls = Some(tls::build_connector(&config, &c.server)?);
-                (
-                    true,
-                    OutboundMode::Standard(Box::new(StandardOutbound {
-                        tls,
-                        ws: None,
-                        adtp: None,
-                        xhttp: None,
-                    })),
-                )
-            }
-            OutboundTransport::Ws { config } => {
-                let ws = Some(config.validate(false)?);
-                (
-                    true,
-                    OutboundMode::Standard(Box::new(StandardOutbound {
-                        tls: None,
-                        ws,
-                        adtp: None,
-                        xhttp: None,
-                    })),
-                )
-            }
-            OutboundTransport::Wss { config } => {
-                let ws = Some(config.ws_config().validate(false)?);
-                let tls = Some(tls::build_connector(&config.tls, &c.server)?);
-                (
-                    true,
-                    OutboundMode::Standard(Box::new(StandardOutbound {
-                        tls,
-                        ws,
-                        adtp: None,
-                        xhttp: None,
-                    })),
-                )
-            }
-            OutboundTransport::Xhttp { config } => {
-                let v = config.validate()?;
-                let up = xhttp_target(&c.server, c.port, v.settings, v.tls)?;
-                let down = v
-                    .download
-                    .map(|(server, port, settings, tls)| xhttp_target(&server, port, settings, tls))
-                    .transpose()?;
-                (
-                    true,
-                    OutboundMode::Standard(Box::new(StandardOutbound {
-                        tls: None,
-                        ws: None,
-                        adtp: None,
-                        xhttp: Some(Arc::new(crate::xhttp::Client::new(up, down))),
-                    })),
-                )
-            }
-            OutboundTransport::Tcp {
-                config: EmptyConfig {},
-            } => (
-                true,
-                OutboundMode::Standard(Box::new(StandardOutbound {
-                    tls: None,
-                    ws: None,
-                    adtp: None,
-                    xhttp: None,
-                })),
-            ),
-            transport @ (OutboundTransport::AdtpUdp { .. }
-            | OutboundTransport::AdtpUdpQuic { .. }
-            | OutboundTransport::AdtpUdpObfs { .. }
-            | OutboundTransport::AdtpFtcpDriver { .. }
-            | OutboundTransport::AdtpFtcpTun { .. }
-            | OutboundTransport::AdtpFtcpRaw { .. }) => {
-                let (carrier, mut config) = match transport {
-                    OutboundTransport::AdtpUdp { config } => {
-                        (calibox_adtp::CarrierKind::Udp, config)
-                    }
-                    OutboundTransport::AdtpUdpQuic { config } => {
-                        (calibox_adtp::CarrierKind::UdpQuic, config)
-                    }
-                    OutboundTransport::AdtpUdpObfs { config } => {
-                        (calibox_adtp::CarrierKind::UdpObfs, config)
-                    }
-                    OutboundTransport::AdtpFtcpDriver { config } => {
-                        (calibox_adtp::CarrierKind::FtcpDriver, config)
-                    }
-                    OutboundTransport::AdtpFtcpTun { config } => {
-                        (calibox_adtp::CarrierKind::FtcpTun, config)
-                    }
-                    OutboundTransport::AdtpFtcpRaw { config } => {
-                        (calibox_adtp::CarrierKind::FtcpRaw, config)
-                    }
-                    _ => unreachable!(),
-                };
-                config.carrier = carrier;
-                if let Some(perf) = adtp_perf {
-                    config.perf.inherit_defaults_from(perf);
-                    config.perf.validate()?;
-                }
-                let default_addr = calibox_adtp::ClientConfig::default().server_addr;
-                let adtp_out = if config.server_addr != default_addr {
-                    let raw_cfg = (*config).clone();
-                    let pool = Arc::new(calibox_adtp::ClientPool::new(*config)?);
-                    crate::VlessAdtpOutbound::Static { pool, cfg: raw_cfg }
-                } else if let Ok(ip) = c.server.parse::<std::net::IpAddr>() {
-                    config.server_addr = std::net::SocketAddr::new(ip, c.port);
-                    let raw_cfg = (*config).clone();
-                    let pool = Arc::new(calibox_adtp::ClientPool::new(*config)?);
-                    crate::VlessAdtpOutbound::Static { pool, cfg: raw_cfg }
-                } else {
-                    let mut check_cfg = (*config).clone();
-                    check_cfg.server_addr =
-                        std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, c.port));
-                    check_cfg.validate()?;
-                    crate::VlessAdtpOutbound::Dynamic {
-                        base_cfg: *config,
-                        cached: Arc::new(tokio::sync::Mutex::new(None)),
-                    }
-                };
-                (
-                    true,
-                    OutboundMode::Standard(Box::new(StandardOutbound {
-                        tls: None,
-                        ws: None,
-                        adtp: Some(adtp_out),
-                        xhttp: None,
-                    })),
-                )
+            OutboundTransport::Link(transport) => {
+                let link = Link::new(&c.server, c.port, transport, options.clone(), adtp_perf)?;
+                (true, OutboundMode::Standard(Box::new(link)))
             }
         };
 

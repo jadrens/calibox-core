@@ -5,6 +5,7 @@ mod parsers;
 mod tcp_cc;
 #[cfg(test)]
 mod tests;
+mod transport;
 
 pub use inbound::Inbound;
 pub use outbound::Proxy;

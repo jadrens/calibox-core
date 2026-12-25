@@ -842,7 +842,7 @@ async fn standard_inbound_supports_single_stream_command_udp() -> Result<()> {
 
 #[tokio::test]
 async fn ws_server_ignores_standard_sec_websocket_protocol_early_data() -> Result<()> {
-    use crate::ws::{WsConfig, accept_ws};
+    use calibox_link::ws::{WsConfig, accept};
     use tokio_tungstenite::{client_async, tungstenite::client::IntoClientRequest};
 
     for max_early_data in [None, Some(2048)] {
@@ -851,10 +851,10 @@ async fn ws_server_ignores_standard_sec_websocket_protocol_early_data() -> Resul
             max_early_data,
             ..Default::default()
         }
-        .validate(true)?;
+        .validate()?;
 
         let (c_io, s_io) = duplex(32 * 1024);
-        let server_task = tokio::spawn(async move { accept_ws(s_io, &opts).await });
+        let server_task = tokio::spawn(async move { accept(Box::new(s_io), &opts).await });
 
         let mut req = "ws://example.test/ws".into_client_request()?;
         req.headers_mut().insert(

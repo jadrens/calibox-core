@@ -10,6 +10,7 @@ use std::{
 };
 
 use anyhow::{Result, bail, ensure};
+use calibox_link::adtp::Streams;
 use calibox_transport::{Handler, Stream};
 use rand::Rng;
 use shadowsocks::{
@@ -265,50 +266,20 @@ pub(super) async fn serve(
         }
         SsListener::Adtp(listener) => {
             let mut tasks = JoinSet::new();
-            let mut conn_tasks = JoinSet::new();
-            let (stream_tx, mut stream_rx) =
-                tokio::sync::mpsc::channel::<(calibox_adtp::AdtpStream, std::net::SocketAddr)>(256);
+            let mut streams = Streams::new(listener);
+            if udp_enabled {
+                let (endpoint, handler) = (endpoint.clone(), handler.clone());
+                let name = name.to_owned();
+                streams = streams.with_datagrams(move |connection, peer| {
+                    let (endpoint, handler) = (endpoint.clone(), handler.clone());
+                    crate::udp::serve_adtp(connection, peer, name.clone(), endpoint, handler)
+                });
+            }
             loop {
                 tokio::select! {
                     Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
-                    Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
-                    accepted = listener.accept() => {
-                        let conn = accepted?;
-                        let peer = conn.peer_addr();
-                        if udp_enabled {
-                            let dgram_conn = conn.clone();
-                            let dgram_ep = endpoint.clone();
-                            let dgram_handler = handler.clone();
-                            let dgram_name = name.to_owned();
-                            conn_tasks.spawn(async move {
-                                crate::udp::serve_adtp(
-                                    dgram_conn,
-                                    peer,
-                                    dgram_name,
-                                    dgram_ep,
-                                    dgram_handler,
-                                )
-                                .await;
-                            });
-                        }
-                        let tx = stream_tx.clone();
-                        conn_tasks.spawn(async move {
-                            loop {
-                                match conn.accept_stream().await {
-                                    Ok(stream) => {
-                                        if tx.send((stream, peer)).await.is_err() {
-                                            break;
-                                        }
-                                    }
-                                    Err(error) => {
-                                        tracing::debug!(%error, %peer, "SS ADTP connection closed");
-                                        break;
-                                    }
-                                }
-                            }
-                        });
-                    }
-                    Some((stream, source)) = stream_rx.recv(), if tasks.len() < MAX_CONNECTIONS => {
+                    accepted = streams.next(), if tasks.len() < MAX_CONNECTIONS => {
+                        let (stream, source) = accepted?;
                         let endpoint = endpoint.clone();
                         let handler = handler.clone();
                         let name = name.to_owned();
@@ -539,15 +510,8 @@ pub(super) async fn connect(endpoint: &Endpoint, target: Address) -> Result<Stre
     let config = &endpoint.config;
     let addr = config.addr();
     let mut early = None;
-    let socket: Stream = if endpoint.adtp.is_some() {
-        ensure!(
-            endpoint.upstream.dialer.is_none(),
-            "Shadowsocks over ADTP does not support dialer-proxy"
-        );
-        let stream = endpoint
-            .open_adtp_stream()
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("missing ADTP outbound pool"))?;
+    let socket: Stream = if let Some(adtp) = &endpoint.adtp {
+        let stream = adtp.stream().await?;
         early = Some(stream.early_gate());
         Box::new(stream)
     } else {
