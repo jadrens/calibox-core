@@ -199,7 +199,7 @@ impl Handler for Engine {
         &self,
         stream: &'a mut Stream,
     ) -> Option<calibox_transport::splice::Direct<'a>> {
-        if !self.perf.tcp_splice {
+        if !self.perf.linux.tcp_splice {
             return None;
         }
         crate::stats::direct_tcp_if(stream, |name| self.direct_nodes.contains(name))

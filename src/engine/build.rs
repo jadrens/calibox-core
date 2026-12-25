@@ -118,7 +118,7 @@ impl Engine {
                 calibox_config::ResolvedDomainMatcher::Fast => calibox_route::DomainMatcher::Fast,
             },
             dir24_8_min_ranges: perf.dir24_8_min_ranges,
-            huge_pages: perf.huge_pages,
+            huge_pages: perf.linux.huge_pages,
             route_cache_min: perf.route_cache_min,
             route_cache_max: perf.route_cache_max,
             route_cache_ttl: Duration::from_secs(perf.route_cache_ttl_secs),
@@ -557,7 +557,7 @@ impl Engine {
                 sniffing: initial_sniffing,
                 mitm_active: initial_mitm_active,
                 stats_active: initial_stats_active,
-                tcp_splice: perf.tcp_splice,
+                tcp_splice: perf.linux.tcp_splice,
             },
         ));
         let routing = Arc::new(AtomicRouting::new(Routing {
@@ -650,7 +650,7 @@ impl Engine {
             data_dir: data_dir.to_path_buf(),
             perf,
             relay_buffer_size: perf.relay_buffer_bytes,
-            splice_pipe_size: perf.splice_pipe_bytes,
+            splice_pipe_size: perf.linux.splice_pipe_bytes,
             groups,
             nodes,
             direct_nodes: Arc::new(direct_nodes),
@@ -686,7 +686,7 @@ impl Engine {
             capabilities: calibox_transport::privilege::Capabilities::all(),
             warnings: Vec::new(),
         };
-        if engine.perf.allocator_trim {
+        if engine.perf.linux.allocator_trim {
             crate::mem::trim_heap();
         }
         Ok(engine)

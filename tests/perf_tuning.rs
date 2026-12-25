@@ -66,7 +66,8 @@ perf:
   thread-stack-kb: 2048
   tokio-event-interval: 45
   tokio-global-queue-interval: 23
-  tcp-splice: false
+  linux:
+    tcp-splice: false
   tcp-nodelay: true
   tcp-listen-backlog: 512
   tcp-keepalive-secs: 90
@@ -146,7 +147,7 @@ route:
     assert_eq!(perf["thread-stack-bytes"], 2048 * 1024);
     assert_eq!(perf["tokio-event-interval"], 45);
     assert_eq!(perf["tokio-global-queue-interval"], 23);
-    assert_eq!(perf["tcp-splice"], false);
+    assert_eq!(perf["linux"]["tcp-splice"], false);
     assert_eq!(perf["tcp-nodelay"], true);
     assert_eq!(perf["tcp-listen-backlog"], 512);
     assert_eq!(perf["tcp-keepalive-secs"], 90);
@@ -188,7 +189,7 @@ route:
     let logs = captured_logs.lock().await;
     ensure!(
         !logs.iter().any(|l| l.contains("client DIRECT TCP splice")),
-        "expected DIRECT TCP splice to be omitted when enable-tcp-splice: false"
+        "expected DIRECT TCP splice to be omitted when perf.linux.tcp-splice: false"
     );
     let _ = child.kill().await;
 
@@ -203,7 +204,6 @@ perf:
   ip-matcher: profile
   domain-matcher: profile
   dir24-8-min-ranges: 512
-  huge-pages: false
   checksum: auto
   salamander-xor: auto
   gf256-fec: auto
@@ -212,11 +212,13 @@ perf:
   thread-stack-kb: 4096
   tokio-event-interval: 61
   tokio-global-queue-interval: 31
-  allocator-arenas: 2
-  allocator-trim: true
-  tcp-splice: true
   relay-buffer-kb: 64
-  splice-pipe-kb: 64
+  linux:
+    tcp-splice: true
+    splice-pipe-kb: 64
+    huge-pages: false
+    allocator-arenas: 2
+    allocator-trim: true
   tun-tcp-buffer-kb: 64
   tcp-nodelay: true
   tcp-listen-backlog: 1024

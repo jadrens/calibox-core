@@ -161,7 +161,15 @@ pub(super) fn configs(mut value: Value) -> Result<Value, ControlError> {
             let Some(perf) = value.as_object_mut() else {
                 return false;
             };
-            perf.retain(|_, value| value.is_string() || value.is_boolean() || value.is_number());
+            let primitive =
+                |value: &Value| value.is_string() || value.is_boolean() || value.is_number();
+            perf.retain(|key, value| match value.as_object_mut() {
+                Some(fields) if key == "linux" => {
+                    fields.retain(|_, value| primitive(value));
+                    true
+                }
+                _ => primitive(value),
+            });
             true
         }
         "on-unprivileged" => value.is_object(),
@@ -275,7 +283,7 @@ mod tests {
         let input = json!({
             "perf": {
                 "profile": "client",
-                "huge-pages": true,
+                "linux": { "huge-pages": true, "nested": {} },
                 "route-cache-max": 512,
                 "nested": { "secret": "strip-me" },
                 "list": ["a", "b"],
@@ -285,7 +293,7 @@ mod tests {
         });
         let out = configs(input).unwrap();
         assert_eq!(out["perf"]["profile"], "client");
-        assert_eq!(out["perf"]["huge-pages"], true);
+        assert_eq!(out["perf"]["linux"], json!({ "huge-pages": true }));
         assert_eq!(out["perf"]["route-cache-max"], 512);
         assert!(out["perf"].get("nested").is_none());
         assert!(out["perf"].get("list").is_none());
