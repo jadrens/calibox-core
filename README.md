@@ -254,6 +254,12 @@ Rust 代码统一用 `cargo fmt --all` 格式化，规范见 [`rustfmt.toml`](ru
   <img src="https://jadrens.github.io/calibox-core/code-lines-light.svg" width="720" alt="代码行数随提交历史的变化">
 </picture>
 
+## 参与贡献
+
+提交代码前请先阅读[参与贡献](CONTRIBUTING.md)。只有接受[贡献者许可协议](CLA.zh.md)后，贡献才会被合并。
+
+发现安全漏洞时，请按[安全策略](SECURITY.md)私下报告，不要提交公开 Issue。
+
 ## 许可证
 
 Copyright 2026 Jadren
@@ -264,8 +270,6 @@ Copyright 2026 Jadren
 > **编译可选功能 `tsubasa` 后不可商用。** `crates/tsubasa/` 改编自 [tsubasa](https://github.com/AFK-in-RL/tsubasa)，不适用 GPL，而是采用 [PolyForm Noncommercial License 1.0.0](crates/tsubasa/LICENSE)。它默认不编译。使用 `--features tsubasa` 编译出的程序不得用于任何商业用途，包括收费服务，除非另行取得 tsubasa 原作者的授权。本项目允许将 GPL 部分与它组合并分发，条款见 [NOTICE](NOTICE)。
 
 由内核加载的代码在 [`tools/kernel/`](tools/kernel) 中：`ebpf/tcp-cc/` 和 `ebpf/sock-owner/` 采用 GPL-2.0-or-later，`ebpf/adtp-mimic/` 和 `ebpf/syn-bait/` 采用 GPL-2.0 或 MIT，`module/` 中的内核模块采用 GPL-2.0。
-
-提交代码前请先阅读[参与贡献](CONTRIBUTING.md)。只有接受[贡献者许可协议](CLA.zh.md)后，贡献才会被合并。
 
 ### 第三方代码与参考
 

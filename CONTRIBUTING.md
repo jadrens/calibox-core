@@ -2,6 +2,8 @@
 
 ## 中文
 
+发现安全漏洞时，请按[安全策略](SECURITY.md)私下报告，不要提交公开 Issue。
+
 1. 从 `main` 新建分支，一个 pull request 只做一件事。
 2. 提交 Rust 代码前运行 `cargo fmt --all`，CI 会拒绝未格式化的代码。
 3. 行为或配置有变化时，同步修改 `docs/site/` 中的中英文文档。
@@ -11,6 +13,8 @@
 版权仍归你所有。除了按本项目的许可证（通常是 GPL）公开，协议还允许 Jadren 按其他条款免费、非商业地分发你的贡献，例如上架应用商店，或与 `crates/tsubasa/` 一起发布。
 
 ## English
+
+Report security vulnerabilities privately, as described in the [security policy](SECURITY.md), not in a public issue.
 
 1. Branch from `main`, and keep each pull request to one change.
 2. Run `cargo fmt --all` before you commit Rust code. CI rejects unformatted code.
