@@ -149,7 +149,7 @@ export const UI_STRINGS: Record<Locale, UiStrings> = {
       full: "全部配置",
     },
     home: {
-      subtitle: "用 Rust 编写的网络代理内核，运行于 Linux 和 Android（arm64）．",
+      subtitle: "用 Rust 编写的多平台网络代理内核．",
       start: "配置概览",
       browseAll: "全部文档",
       dashboardDemo: "面板演示",
@@ -231,7 +231,7 @@ export const UI_STRINGS: Record<Locale, UiStrings> = {
       full: "All options",
     },
     home: {
-      subtitle: "A network proxy core written in Rust. Runs on Linux and Android (arm64).",
+      subtitle: "A cross-platform network proxy core written in Rust.",
       start: "Configuration overview",
       browseAll: "All pages",
       dashboardDemo: "Dashboard demo",
