@@ -187,6 +187,7 @@ pub struct Records {
     header: [u8; 5],
     have: usize,
     body: usize,
+    kind: u8,
     seen: bool,
     app: bool,
     invalid: bool,
@@ -208,6 +209,7 @@ impl Records {
             }
             self.have = 0;
             let [kind, major, minor, a, b] = self.header;
+            self.kind = kind;
             self.body = u16::from_be_bytes([a, b]) as usize;
             let kinds = if ciphertext { 23..=23 } else { 20..=23 };
             if !kinds.contains(&kind)
@@ -226,12 +228,19 @@ impl Records {
     pub fn boundary(&self) -> bool {
         !self.invalid && self.app && self.have == 0 && self.body == 0
     }
-    /// Whole TLS handshake/CCS records have been parsed up to an exact record
-    /// boundary. Used when a sing-vmess peer (sing-box / Mihomo) emits
-    /// `CommandPaddingDirect` right before its first TLS 1.3 ApplicationData
-    /// record once TLS 1.3 XTLS has already been negotiated.
-    pub fn handshake_boundary(&self) -> bool {
-        !self.invalid && self.seen && self.have == 0 && self.body == 0
+    /// Whether a peer's `CommandPaddingDirect` frame is valid at this point:
+    /// - `boundary()`: exact record boundary after a type-23 record (Xray).
+    /// - `self.app && self.kind == 23` (`have == 0`): sing-vmess (sing-box /
+    ///   Mihomo) reads from a 4096-byte buffer and emits `DIRECT` on the first
+    ///   4096-byte chunk of a >4 KiB TLS 1.3 ApplicationData record, sending
+    ///   the remaining `self.body` bytes of that record raw immediately after.
+    /// - `xtls && self.seen && self.body == 0`: exact handshake/CCS boundary
+    ///   once TLS 1.3 XTLS has been negotiated on shared `Traffic`.
+    pub fn direct_switch_ok(&self, xtls: bool) -> bool {
+        !self.invalid
+            && self.have == 0
+            && ((self.app && (self.body == 0 || self.kind == 23))
+                || (xtls && self.seen && self.body == 0))
     }
 }
 
@@ -468,6 +477,12 @@ impl<R: AsyncRead + Unpin> Reader<R> {
         loop {
             if !self.padded {
                 if !self.fill(1).await? {
+                    ensure!(
+                        !(self.direct
+                            && self.uplink
+                            && (self.records.have != 0 || self.records.body != 0)),
+                        "truncated Vision direct TLS record"
+                    );
                     return Ok(None);
                 }
                 let data = self.buffer.split();
@@ -496,24 +511,19 @@ impl<R: AsyncRead + Unpin> Reader<R> {
             self.records.scan(&content, false);
             self.padded = command == CONTINUE;
             if command == DIRECT {
-                // The frame must be the last outer plaintext and the inner
-                // stream must sit on a clean TLS record boundary (either after
-                // the first type-23 record as in Xray, or right before the
-                // first type-23 record once TLS 1.3 XTLS is negotiated as in
-                // sing-box and Mihomo).
                 let switch = self
                     .switch
                     .as_ref()
                     .context("Vision direct copy rejected when XTLS is disabled")?;
                 ensure!(
-                    self.buffer.is_empty()
-                        && (self.records.boundary() || (xtls && self.records.handshake_boundary())),
+                    self.buffer.is_empty() && self.records.direct_switch_ok(xtls),
                     "Vision direct copy outside a TLS record boundary"
                 );
                 switch.read.store(true, Ordering::Release);
                 self.direct = true;
-                // Raw bytes start a fresh ciphertext record.
-                self.records = Records::default();
+                // Keep `self.records` (preserving any remaining `body` of an
+                // in-flight type-23 record split at 4096 B by sing-vmess) so
+                // raw uplink validation stays record-synchronized.
             }
             if len > 0 {
                 return Ok(Some(content));

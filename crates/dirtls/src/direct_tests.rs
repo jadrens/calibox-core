@@ -329,12 +329,43 @@ async fn reader_enforces_direct_boundary() -> Result<()> {
     client.write_all(&frame(None, DIRECT, &CCS, 8)).await?;
     client.flush().await?;
     assert_eq!(reader.read().await?.unwrap(), ch);
-    assert_eq!(reader.read().await?.unwrap(), CCS);
+    assert_eq!(reader.read().await?.unwrap(), &CCS[..]);
     assert!(reader.direct() && srv_switch.read.load(Ordering::Acquire));
     client.switch().write.store(true, Ordering::Release);
     let raw_finished = record(23, &random(64));
     client.write_all(&raw_finished).await?;
     assert_eq!(reader.read().await?.unwrap(), raw_finished);
+
+    // Interop with sing-vmess 4096-byte buffer split: a 16 KiB TLS 1.3
+    // ApplicationData record has its first 4096 bytes wrapped in DIRECT and
+    // its remaining 12,310 bytes + subsequent records sent raw.
+    let (mut client2, server2, _, _) = tunnel().await?;
+    let srv_switch2 = server2.switch();
+    let mut reader2 = Reader::with(server2, id, false, Traffic::shared(), Some(srv_switch2));
+    let big_app = record(23, &random(16401));
+    let next_app = record(23, &random(256));
+    client2
+        .write_all(&frame(Some(id), CONTINUE, &CCS, 16))
+        .await?;
+    client2
+        .write_all(&frame(None, DIRECT, &big_app[..4096], 3))
+        .await?;
+    client2.flush().await?;
+    assert_eq!(reader2.read().await?.unwrap(), &CCS[..]);
+    let mut got_big = reader2.read().await?.unwrap().to_vec();
+    assert!(reader2.direct());
+    client2.switch().write.store(true, Ordering::Release);
+    client2.write_all(&big_app[4096..]).await?;
+    client2.write_all(&next_app).await?;
+    client2.flush().await?;
+    while got_big.len() < big_app.len() + next_app.len() {
+        got_big.extend_from_slice(&reader2.read().await?.unwrap());
+    }
+    assert_eq!(&got_big[..big_app.len()], &big_app[..]);
+    assert_eq!(&got_big[big_app.len()..], &next_app[..]);
+    // Non-ApplicationData after the split record finishes is still rejected!
+    client2.write_all(b"\x16\x03\x03\x00\x05hello").await?;
+    assert!(reader2.read().await.is_err());
     Ok(())
 }
 
