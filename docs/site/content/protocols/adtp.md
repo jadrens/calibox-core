@@ -148,7 +148,7 @@ FEC 模式（`cid & 1 == 0`）为默认模式．该模式关闭 BBR/Copa，由�
 
 ### `adtp-ftcp-driver` 原地改写
 
-用户态 UDP 套接字开启 `SO_NO_CHECK`（IPv6 为 `UDP_NO_CHECK6_TX`/`RX`），并在载荷前写入 12B 控制头（`"MM"` + TCP 头长度 + `flags` + `seq` + `ack_seq`）．由于 `8B udphdr + 12B mimic_hdr == 20B tcphdr`，`tc/egress` 与 `xdp`/`tc/ingress` 可以原地完成 UDP 与 Fake-TCP 的互相转换，无需调用 `bpf_skb_adjust_room`．在 Linux 上强制使用 `IP_PMTUDISC_PROBE`（`DF=1`），防止 IP 分片绕过 XDP．
+用户态 UDP 套接字开启 `SO_NO_CHECK`（IPv6 为 `UDP_NO_CHECK6_TX`/`RX`），并在载荷前写入 12B 控制头（`"MM"` + TCP 头长度 + `flags` + `seq` + `ack_seq`）．由于 `8B udphdr + 12B mimic_hdr == 20B tcphdr`，`tc/egress` 与 `xdp`/`tc/ingress` 可以原地完成 UDP 与 Fake-TCP 的互相转换，无需调用 `bpf_skb_adjust_room`．网卡必须有以太网头，在 TUN、WireGuard 和 PPP 网卡上无法启动，请改用 `adtp-ftcp-raw`．在 Linux 上强制使用 `IP_PMTUDISC_PROBE`（`DF=1`），防止 IP 分片绕过 XDP．
 
 服务端可以设置 `transport.config.allow-udp-fallback: true`（默认为 `false`），在同一 UDP 端口上兼收原生 `adtp-udp` 报文并直接回复．客户端没有特权时的行为由 [`config.on-unprivileged`](/docs/config/config/#config-on-unprivileged) 决定，可选值为 `error`、`fallback-udp`、`fallback-tcp` 和 `disable`，均支持可选的回落端口公式．
 
@@ -170,7 +170,7 @@ NAT 规则由 Rust 代码经 `NETLINK_NETFILTER` 直接下发：服务端使用 
 
 设置 `interface-name` 时，收发都绑定到该网卡．
 
-三种 `adtp-ftcp-*` 载体在线路上的格式相同．`adtp-ftcp-raw` 与 `adtp-ftcp-tun` 之间的互通经过双向测试，与 `adtp-ftcp-driver` 的互通尚未测试．
+三种 `adtp-ftcp-*` 载体在线路上的格式相同．`adtp-ftcp-raw` 与 `adtp-ftcp-tun`、`adtp-ftcp-driver` 之间的互通都经过双向测试．
 
 ### 启动档位、热启动与单端覆盖
 

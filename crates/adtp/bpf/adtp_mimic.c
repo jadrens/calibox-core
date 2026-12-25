@@ -6,7 +6,8 @@
 //   so outgoing skbs carry CHECKSUM_NONE (preventing hardware csum_offset=6 corruption).
 // - Outgoing UDP payload starts with 12-byte control header:
 //     bytes[0..2] = "MM"
-//     bytes[2]    = length of the TCP header in bytes (20, more with options on SYN and SYN|ACK)
+//     bytes[2]    = 0x80 | length of the TCP header in bytes (20, more with options on SYN and
+//                   SYN|ACK). Received packets have it without 0x80.
 //     bytes[3]    = tcp_flags (SYN=0x02, ACK=0x10, PSH|ACK=0x18, SYN|ACK=0x12, FIN|ACK=0x11)
 //     bytes[4..8] = seq (__be32)
 //     bytes[8..12]= ack_seq (__be32)
@@ -145,10 +146,10 @@ int adtp_mimic_egress(struct __sk_buff *skb)
         __u8 *l4 = (__u8 *)(iph + 1);
         if ((void *)(l4 + 20) > data_end)
             return TC_ACT_UNSPEC;
-        if (l4[8] != 'M' || l4[9] != 'M')
+        if (l4[8] != 'M' || l4[9] != 'M' || !(l4[10] & 0x80))
             return TC_ACT_UNSPEC;
 
-        __u8 header_len = l4[10];
+        __u8 header_len = l4[10] & 0x7f;
         __u8 tcp_flags = l4[11];
         if (header_len < 20 || header_len > 60)
             return TC_ACT_UNSPEC;
@@ -223,10 +224,10 @@ int adtp_mimic_egress(struct __sk_buff *skb)
         __u8 *l4 = (__u8 *)(ip6h + 1);
         if ((void *)(l4 + 20) > data_end)
             return TC_ACT_UNSPEC;
-        if (l4[8] != 'M' || l4[9] != 'M')
+        if (l4[8] != 'M' || l4[9] != 'M' || !(l4[10] & 0x80))
             return TC_ACT_UNSPEC;
 
-        __u8 header_len = l4[10];
+        __u8 header_len = l4[10] & 0x7f;
         __u8 tcp_flags = l4[11];
         if (header_len < 20 || header_len > 60)
             return TC_ACT_UNSPEC;

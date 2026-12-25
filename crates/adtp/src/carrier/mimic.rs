@@ -707,6 +707,29 @@ fn bpf_link_create(prog_fd: libc::c_int, ifindex: u32, attach_type: u32) -> io::
     Ok(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
 }
 
+/// The programs look for the IP header behind an Ethernet header. On a TUN, WireGuard or PPP
+/// interface there is none, and they would leave every packet as it is.
+#[cfg(target_os = "linux")]
+fn has_ethernet_header(iface: &str) -> io::Result<bool> {
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?;
+    // SAFETY: ifreq is plain data, for which zeros are valid.
+    let mut req: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (to, from) in req.ifr_name[..libc::IFNAMSIZ - 1]
+        .iter_mut()
+        .zip(iface.bytes())
+    {
+        *to = from as libc::c_char;
+    }
+    // SAFETY: the kernel fills the request, which outlives the call.
+    let kind = unsafe {
+        if libc::ioctl(socket.as_raw_fd(), libc::SIOCGIFHWADDR as _, &mut req) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        req.ifr_ifru.ifru_hwaddr.sa_family
+    };
+    Ok(matches!(kind, libc::ARPHRD_ETHER | libc::ARPHRD_LOOPBACK))
+}
+
 #[cfg(target_os = "linux")]
 fn attach_mimic_bpf(
     iface: &str,
@@ -719,6 +742,12 @@ fn attach_mimic_bpf(
     if ifindex == 0 {
         return Err(AdtpError::InvalidConfig(format!(
             "network interface {iface} does not exist"
+        )));
+    }
+    if !has_ethernet_header(iface)? {
+        return Err(AdtpError::Unsupported(format!(
+            "adtp-ftcp-driver needs an interface with Ethernet headers, which {iface} does not have; \
+             use adtp-ftcp-raw there"
         )));
     }
 
@@ -874,6 +903,11 @@ impl Default for Rx {
     }
 }
 
+/// Marks a datagram for the egress program, in the byte with the header length. Without it, two
+/// ends whose programs do nothing would understand each other, in plain sight as UDP.
+#[cfg(target_os = "linux")]
+const TO_CONVERT: u8 = 0x80;
+
 /// The datagram that the egress program turns into this segment. The payload of a SYN brings its
 /// own length prefixes.
 #[cfg(target_os = "linux")]
@@ -885,7 +919,7 @@ fn datagram(h: &Header, inner: &[u8]) -> Vec<u8> {
         ([0; 24], 0)
     };
     let mut out = Vec::with_capacity(12 + options_len + 2 + inner.len());
-    out.extend_from_slice(&[b'M', b'M', 20 + options_len as u8, h.flags]);
+    out.extend_from_slice(&[b'M', b'M', TO_CONVERT | (20 + options_len as u8), h.flags]);
     out.extend_from_slice(&h.seq.to_be_bytes());
     out.extend_from_slice(&h.ack.to_be_bytes());
     out.extend_from_slice(&options[..options_len]);
@@ -899,7 +933,9 @@ fn datagram(h: &Header, inner: &[u8]) -> Vec<u8> {
 /// The TCP header and the payload that the ingress program put into a datagram.
 #[cfg(target_os = "linux")]
 fn parse_datagram(data: &[u8], src_port: u16, dst_port: u16) -> Option<(Tcp, &[u8])> {
-    let h = data.first_chunk::<12>().filter(|h| h.starts_with(b"MM"))?;
+    let h = data
+        .first_chunk::<12>()
+        .filter(|h| h.starts_with(b"MM") && h[2] & TO_CONVERT == 0)?;
     let header_len = usize::from(h[2]).max(20);
     let (mss, tfo) = match h[3] & SYN {
         0 => (None, Tfo::None),
@@ -1215,8 +1251,10 @@ mod tests {
             mss: 1460,
             tfo: Tfo::None,
         };
-        // Both directions have the same layout.
-        datagram(&header, inner)
+        // Apart from this mark both directions have the same layout.
+        let mut data = datagram(&header, inner);
+        data[2] &= !TO_CONVERT;
+        data
     }
 
     #[test]
@@ -1304,7 +1342,7 @@ mod tests {
         // 3) Replies to client_addr still use Mimic framing ("MM"), NOT raw UDP.
         carrier.send_inner(client_addr, b"reply").await.unwrap();
         let (rn, _) = client_sock.recv_from(&mut tmp).await.unwrap();
-        assert!(rn >= 12 && &tmp[..3] == b"MM\x14");
+        assert!(rn >= 12 && &tmp[..3] == b"MM\x94");
     }
 
     #[tokio::test]

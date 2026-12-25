@@ -128,7 +128,7 @@ Each datagram grows by 12B, and the usable MTU shrinks by the same amount.
 
 The format is not compatible with Salamander of Hysteria 2. Salamander repeats a 32B key inside a datagram, so equal parts of the content still show a pattern.
 
-**`adtp-ftcp-driver`** rewrites headers in place with eBPF. Because `8B udphdr + 12B mimic_hdr == 20B tcphdr`, `bpf_skb_adjust_room` is not needed. This carrier forces `SO_NO_CHECK` and `IP_PMTUDISC_PROBE` (`DF=1`).
+**`adtp-ftcp-driver`** rewrites headers in place with eBPF. Because `8B udphdr + 12B mimic_hdr == 20B tcphdr`, `bpf_skb_adjust_room` is not needed. The network interface must have Ethernet headers. On TUN, WireGuard and PPP interfaces the carrier refuses to start; use `adtp-ftcp-raw` there. This carrier forces `SO_NO_CHECK` and `IP_PMTUDISC_PROBE` (`DF=1`).
 
 **`adtp-ftcp-tun`** creates a `/30` TUN (`100.127.x.1/30`). `.1` belongs to the kernel and `.2` to the userspace Fake-TCP stack. `DNAT`/`MASQUERADE` rules are applied over Netlink with `nf_conntrack_tcp_be_liberal = 1`.
 
@@ -142,7 +142,7 @@ The format is not compatible with Salamander of Hysteria 2. Salamander repeats a
 
 With `interface-name`, both directions are bound to that interface.
 
-All `adtp-ftcp-*` carriers use the same wire format. `adtp-ftcp-raw` is tested in both directions with `adtp-ftcp-tun`, but not yet with `adtp-ftcp-driver`.
+All `adtp-ftcp-*` carriers use the same wire format. `adtp-ftcp-raw` is tested in both directions with `adtp-ftcp-tun` and `adtp-ftcp-driver`.
 
 **Unprivileged fallback** is configured on each side:
 
