@@ -478,14 +478,14 @@ impl Engine {
             sniffing: prev_routing.sniffing,
             mitm_active: self.mitm.as_ref().is_some_and(|m| m.is_active()),
             stats_active: prev_flags.connections || prev_flags.apps || prev_flags.users,
-            tcp_splice: self.perf.tcp_splice,
+            tcp_splice: self.perf.linux.tcp_splice,
         });
         if !prev_flags.users {
             for acc in self.accounts.values() {
                 acc.set_unlimited_enabled(false);
             }
         }
-        if self.perf.allocator_trim {
+        if self.perf.linux.allocator_trim {
             crate::mem::trim_heap();
         }
     }
@@ -706,7 +706,7 @@ impl Engine {
                 let idle = Duration::from_secs(self.perf.dynamic_shrink_idle_secs);
                 let router_shrank = self.router.read().maintain_cache(idle);
                 let dns_shrank = self.dns.maintain_caches(idle);
-                if (router_shrank || dns_shrank) && self.perf.allocator_trim {
+                if (router_shrank || dns_shrank) && self.perf.linux.allocator_trim {
                     let _ = tokio::task::spawn_blocking(crate::mem::trim_heap).await;
                 }
             }

@@ -69,7 +69,7 @@ pub fn startup_perf_for_config(path: &std::path::Path) -> calibox_config::Resolv
 /// thresholds before Tokio spawns worker threads. Falls back to default tuning on error.
 pub fn configure_allocator_for_config(path: &std::path::Path) {
     let perf = startup_perf_for_config(path);
-    mem::configure_allocator_with(perf.allocator_arenas, perf.allocator_trim);
+    mem::configure_allocator_with(perf.linux.allocator_arenas, perf.linux.allocator_trim);
 }
 
 pub fn maybe_handle_env_commands() -> Result<bool> {

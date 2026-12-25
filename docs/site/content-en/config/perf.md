@@ -23,16 +23,20 @@ perf:
   #   load-geosite: on-demand                # GeoSite data. on-demand | always | off. Default: on-demand
   #   geoip-load-mode: profile               # standard | low-mem. Default: profile
   #   geosite-load-mode: profile             # standard | low-mem. Default: profile
+  # linux:                                   # Only has an effect on Linux and Android
+  #   tcp-splice: profile                    # true | false. The kernel forwards, without copying. Default: profile
+  #   splice-pipe-kb: profile                # Pipe for tcp-splice, 16-1024. Default: profile
+  #   huge-pages: profile                    # true | false. Huge pages for large tables. Default: profile
+  #   allocator-arenas: profile              # 0-128. 0: chosen by the allocator. Default: profile
+  #   allocator-trim: profile                # true | false. Return unused memory regularly. Default: profile
   # ip-matcher: profile                      # binary-search | dir24-8. Default: profile
   # domain-matcher: profile                  # compact | fast. Default: profile
   # checksum: profile                        # auto | scalar | simd. Default: profile
   # salamander-xor: profile                  # auto | scalar | simd. Default: profile
   # gf256-fec: profile                       # auto | scalar | simd. Default: profile
   # relay-buffer-kb: profile                 # Copy buffer of a connection, 4-1024. Default: profile
-  # splice-pipe-kb: profile                  # Pipe for splice(2), 16-1024. Default: profile
   # tun-tcp-buffer-kb: profile               # Buffer of a smoltcp connection, 8-256. Default: profile
   # dir24-8-min-ranges: profile              # Smallest list for dir24-8, 1-65536. Default: profile
-  # huge-pages: profile                      # true | false. Huge pages for large tables. Default: profile
   # route-cache-size: profile                # Route decisions to cache, 0-65536. Default: profile
   # route-cache-ttl-secs: profile            # 5-3600. Default: profile
   # dns-answer-cache-size: profile           # DNS answers to cache, 0-65536. Default: profile
@@ -40,8 +44,6 @@ perf:
   # stats-batch-kb: profile                  # Traffic between two counter updates, 4-1024. Default: profile
   # stats-batch-ops: profile                 # Reads and writes between two updates, 1-512. Default: profile
   # stats-max-buckets: profile               # Domains, apps and connections to count, 64-65536. Default: profile
-  # allocator-arenas: profile                # 0-128. 0: chosen by the allocator. Default: profile
-  # allocator-trim: profile                  # true | false. Return unused memory regularly. Default: profile
   # sqlite-cache-kb: profile                 # Cache of each database, 64-16384. Default: profile
   # dynamic-scaling: profile                 # true | false. Resize caches with the load. Default: profile
   # dynamic-shrink-idle-secs: profile        # Idle time before a cache shrinks, 15-3600. Default: profile
@@ -51,7 +53,6 @@ perf:
   # thread-stack-kb: profile                 # 256-16384. Default: profile
   # tokio-event-interval: profile            # 1-1024. Default: profile
   # tokio-global-queue-interval: profile     # 1-1024. Default: profile
-  # tcp-splice: profile                      # true | false. Forward without copying, Linux only. Default: profile
   # tcp-nodelay: profile                     # true | false. Default: profile
   # tcp-listen-backlog: profile              # 16-65535. Default: profile
   # tcp-keepalive-secs: profile              # 0-7200. 0: off. Default: profile
@@ -86,6 +87,10 @@ What is looked up for the routing rules. The defaults are the same for every `pr
 
 When the protocol of a connection is detected. The default is the same for every `profile`.
 
+**`linux`**: [`object`](#perf-linux)
+
+Options that only have an effect on Linux and Android.
+
 **`ip-matcher`**: `string`
 
 The algorithm for matching CIDRs. Available values: `binary-search`, `dir24-8`. `dir24-8` uses a 2 MiB `/24` bitmap and an overflow table. Default value is `profile`.
@@ -110,10 +115,6 @@ The implementation of the ADTP GF(2⁸) FEC codec. Available values: `auto`, `sc
 
 The size of the relay copy buffer, in KiB. The valid range is `4–1024`. Default value is `profile`.
 
-**`splice-pipe-kb`**: `integer`
-
-The size of the pipe used by Linux `splice(2)`, in KiB. The valid range is `16–1024`. Default value is `profile`.
-
 **`tun-tcp-buffer-kb`**: `integer`
 
 The size of each buffer of a `smoltcp` TCP connection, in KiB. The valid range is `8–256`. Default value is `profile`.
@@ -121,10 +122,6 @@ The size of each buffer of a `smoltcp` TCP connection, in KiB. The valid range i
 **`dir24-8-min-ranges`**: `integer`
 
 The minimum number of IPv4 CIDR ranges needed to build the 2 MiB `dir24-8` table. Smaller sets use binary search. The valid range is `1–65536`. Default value is `profile`.
-
-**`huge-pages`**: `boolean`
-
-Whether to apply the Linux `MADV_HUGEPAGE` hint to large lookup tables such as `dir24-8`. Default value is `profile`.
 
 **`route-cache-size`**: `integer`
 
@@ -153,14 +150,6 @@ The number of reads and writes a connection accumulates before it updates the gl
 **`stats-max-buckets`**: `integer`
 
 The maximum number of statistics buckets for domains, apps and connections. The valid range is `64–65536`. Default value is `profile`.
-
-**`allocator-arenas`**: `integer`
-
-The maximum number of arenas of the memory allocator. Only used on Linux with glibc, and only read when calibox starts. The valid range is `0–128`. `0` uses the default of the allocator. Default value is `profile`.
-
-**`allocator-trim`**: `boolean`
-
-Whether to return unused memory to the system regularly with `malloc_trim`. Only used on Linux with glibc. Default value is `profile`.
 
 **`sqlite-cache-kb`**: `integer`
 
@@ -202,11 +191,7 @@ The number of task ticks between polls of the I/O and timer drivers. The valid r
 
 The number of task ticks between checks of the global run queue. The valid range is `1–1024`. Default value is `profile`.
 
-### Kernel Socket & Zero-Copy Datapath
-
-**`tcp-splice`**: `boolean`
-
-Whether to forward TCP to TCP with Linux `splice(2)`, which avoids copying data to userspace. When set to `false`, data is copied in userspace. Default value is `profile`.
+### Sockets
 
 **`tcp-nodelay`**: `boolean`
 
@@ -403,6 +388,40 @@ On Linux, an eBPF program that records which process opens a socket makes the lo
 
 Unless calibox runs as `root` with all capabilities, finding the names of processes of other users needs `CAP_SYS_PTRACE`, and without eBPF also `CAP_DAC_READ_SEARCH`.
 
+## `perf.linux`
+
+```yaml
+perf:
+  linux:
+    tcp-splice: true
+    splice-pipe-kb: 256
+    huge-pages: false
+    allocator-arenas: 4
+    allocator-trim: true
+```
+
+These options use features of the Linux kernel or glibc. On Windows and macOS they are accepted but do nothing, so all your devices can share one configuration.
+
+**`tcp-splice`**: `boolean`
+
+Whether the kernel forwards plain `DIRECT` TCP and suitable DirTLS connections with `splice(2)`, without copying the data to userspace. Default value is `profile`.
+
+**`splice-pipe-kb`**: `integer`
+
+The size of the pipe that `tcp-splice` uses, in KiB. The valid range is `16–1024`. Default value is `profile`.
+
+**`huge-pages`**: `boolean`
+
+Whether to ask the kernel for huge pages (`MADV_HUGEPAGE`) for large lookup tables such as `dir24-8`. Default value is `profile`.
+
+**`allocator-arenas`**: `integer`
+
+The maximum number of arenas of the memory allocator. Only has an effect with glibc, so not in the static musl build and not on Android. Only read when calibox starts. The valid range is `0–128`. `0` uses the default of the allocator. Default value is `profile`.
+
+**`allocator-trim`**: `boolean`
+
+Whether to return unused memory to the system regularly with `malloc_trim`. Only has an effect with glibc. Default value is `profile`.
+
 ## Profiles
 
 The following values are the same on all profiles and are not listed in the table:
@@ -410,7 +429,7 @@ The following values are the same on all profiles and are not listed in the tabl
 - `checksum`, `salamander-xor` and `gf256-fec` are `auto`. This selects `simd` when AVX2, SSE2 or NEON is detected, and `scalar` otherwise.
 - `dir24-8-min-ranges` is `64`.
 - `route-cache-ttl-secs` is `300`, `dynamic-shrink-idle-secs` is `120` and `dynamic-tick-secs` is `30`.
-- `tcp-splice` and `tcp-nodelay` are `true`.
+- `linux.tcp-splice` and `tcp-nodelay` are `true`.
 - `tcp-recv-buffer-kb` and `tcp-send-buffer-kb` are `0`.
 
 | Field | `low-mem` | `low-compute` | `client-lite` | `client` (default) | `client-heavy` | `server-lite` | `server` | `server-heavy` | `max-throughput` | `dynamic` |
@@ -418,9 +437,9 @@ The following values are the same on all profiles and are not listed in the tabl
 | `ip-matcher` | `binary-search` | `binary-search` | `binary-search` | `binary-search` | `dir24-8` | `binary-search` | `dir24-8` | `dir24-8` | `dir24-8` | `binary-search` |
 | `geoip-load-mode`, `geosite-load-mode` | `low-mem` | `standard` | `standard` | `standard` | `standard` | `standard` | `standard` | `standard` | `standard` | `standard` |
 | `domain-matcher` | `compact` | `compact` | `compact` | `compact` | `fast` | `compact` | `fast` | `fast` | `fast` | `compact` |
-| `huge-pages` | `false` | `false` | `false` | `false` | `true` | `false` | `true` | `true` | `true` | `false` |
+| `linux.huge-pages` | `false` | `false` | `false` | `false` | `true` | `false` | `true` | `true` | `true` | `false` |
 | `relay-buffer-kb` | `16` | `32` | `32` | `64` | `128` | `32` | `64` | `32` | `128` | `64` |
-| `splice-pipe-kb` | `64` | `128` | `128` | `256` | `256` | `128` | `128` | `128` | `256` | `256` |
+| `linux.splice-pipe-kb` | `64` | `128` | `128` | `256` | `256` | `128` | `128` | `128` | `256` | `256` |
 | `tun-tcp-buffer-kb` | `16` | `32` | `32` | `64` | `128` | `32` | `64` | `64` | `128` | `64` |
 | `route-cache-size` | `128` | `1024` | `256` | `512` | `2048` | `0` | `0` | `0` | `1024` | `64..4096` |
 | `dns-answer-cache-size` | `256` | `1024` | `512` | `1024` | `2048` | `512` | `4096` | `16384` | `4096` | `256..8192` |
@@ -428,8 +447,8 @@ The following values are the same on all profiles and are not listed in the tabl
 | `stats-batch-kb` | `32` | `128` | `64` | `64` | `128` | `128` | `256` | `512` | `256` | `64` |
 | `stats-batch-ops` | `16` | `64` | `32` | `32` | `48` | `48` | `64` | `128` | `64` | `32` |
 | `stats-max-buckets` | `256` | `512` | `512` | `1024` | `2048` | `512` | `2048` | `4096` | `2048` | `2048` |
-| `allocator-arenas` | `2` | `2` | `2` | `4` | `4` | `4` | `8` | `0` | `8` | `4` |
-| `allocator-trim` | `true` | `true` | `true` | `true` | `true` | `true` | `false` | `false` | `false` | `true` |
+| `linux.allocator-arenas` | `2` | `2` | `2` | `4` | `4` | `4` | `8` | `0` | `8` | `4` |
+| `linux.allocator-trim` | `true` | `true` | `true` | `true` | `true` | `true` | `false` | `false` | `false` | `true` |
 | `sqlite-cache-kb` | `128` | `256` | `256` | `256` | `512` | `256` | `512` | `1024` | `1024` | `256` |
 | `dynamic-scaling` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `true` |
 | `worker-threads` | `2` | `2` | `2` | `0` | `0` | `0` | `0` | `0` | `0` | `0` |

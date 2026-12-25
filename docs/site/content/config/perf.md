@@ -23,16 +23,20 @@ perf:
   #   load-geosite: on-demand                # GeoSite 数据．on-demand | always | off．默认：on-demand
   #   geoip-load-mode: profile               # standard | low-mem．默认：profile
   #   geosite-load-mode: profile             # standard | low-mem．默认：profile
+  # linux:                                   # 仅对 Linux 和 Android 有效
+  #   tcp-splice: profile                    # true | false．由内核直接转发，不拷贝数据．默认：profile
+  #   splice-pipe-kb: profile                # tcp-splice 的管道，16-1024．默认：profile
+  #   huge-pages: profile                    # true | false．大型查找表使用大页．默认：profile
+  #   allocator-arenas: profile              # 0-128．0：由分配器决定．默认：profile
+  #   allocator-trim: profile                # true | false．定期归还未使用的内存．默认：profile
   # ip-matcher: profile                      # binary-search | dir24-8．默认：profile
   # domain-matcher: profile                  # compact | fast．默认：profile
   # checksum: profile                        # auto | scalar | simd．默认：profile
   # salamander-xor: profile                  # auto | scalar | simd．默认：profile
   # gf256-fec: profile                       # auto | scalar | simd．默认：profile
   # relay-buffer-kb: profile                 # 连接的拷贝缓冲区，4-1024．默认：profile
-  # splice-pipe-kb: profile                  # splice(2) 的管道，16-1024．默认：profile
   # tun-tcp-buffer-kb: profile               # smoltcp 连接的缓冲区，8-256．默认：profile
   # dir24-8-min-ranges: profile              # 使用 dir24-8 的最少网段数，1-65536．默认：profile
-  # huge-pages: profile                      # true | false．大型查找表使用大页．默认：profile
   # route-cache-size: profile                # 缓存的路由结果数，0-65536．默认：profile
   # route-cache-ttl-secs: profile            # 5-3600．默认：profile
   # dns-answer-cache-size: profile           # 缓存的 DNS 解析结果数，0-65536．默认：profile
@@ -40,8 +44,6 @@ perf:
   # stats-batch-kb: profile                  # 两次更新计数器之间的流量，4-1024．默认：profile
   # stats-batch-ops: profile                 # 两次更新之间的读写次数，1-512．默认：profile
   # stats-max-buckets: profile               # 统计的域名、应用和连接数，64-65536．默认：profile
-  # allocator-arenas: profile                # 0-128．0：由分配器决定．默认：profile
-  # allocator-trim: profile                  # true | false．定期归还未使用的内存．默认：profile
   # sqlite-cache-kb: profile                 # 每个数据库的缓存，64-16384．默认：profile
   # dynamic-scaling: profile                 # true | false．缓存容量随负载变化．默认：profile
   # dynamic-shrink-idle-secs: profile        # 缓存收缩前的空闲时间，15-3600．默认：profile
@@ -51,7 +53,6 @@ perf:
   # thread-stack-kb: profile                 # 256-16384．默认：profile
   # tokio-event-interval: profile            # 1-1024．默认：profile
   # tokio-global-queue-interval: profile     # 1-1024．默认：profile
-  # tcp-splice: profile                      # true | false．零拷贝转发，仅 Linux．默认：profile
   # tcp-nodelay: profile                     # true | false．默认：profile
   # tcp-listen-backlog: profile              # 16-65535．默认：profile
   # tcp-keepalive-secs: profile              # 0-7200．0：关闭．默认：profile
@@ -86,6 +87,10 @@ perf:
 
 何时识别连接的协议．默认值与 `profile` 无关．
 
+**`linux`**: [`object`](#perf-linux)
+
+只对 Linux 和 Android 有效的选项．
+
 **`ip-matcher`**: `string`
 
 IP CIDR 规则的匹配器．可选值为 `binary-search` 和 `dir24-8`．`dir24-8` 使用 2 MiB 的 `/24` 位图和溢出表．默认为 `profile`．
@@ -110,10 +115,6 @@ ADTP GF(2⁸) FEC 的编解码方式．可选值为 `auto`、`scalar` 和 `simd`
 
 转发时拷贝缓冲区的大小．取值范围为 `4–1024` KiB．默认为 `profile`．
 
-**`splice-pipe-kb`**: `integer`
-
-Linux `splice(2)` 管道缓冲区的大小．取值范围为 `16–1024` KiB．默认为 `profile`．
-
 **`tun-tcp-buffer-kb`**: `integer`
 
 `smoltcp` 中单个 TCP 连接每个缓冲区的大小．取值范围为 `8–256` KiB．默认为 `profile`．
@@ -121,10 +122,6 @@ Linux `splice(2)` 管道缓冲区的大小．取值范围为 `16–1024` KiB．�
 **`dir24-8-min-ranges`**: `integer`
 
 使用 `dir24-8` 时，构建 2 MiB 查找表所需的最少 IPv4 CIDR 区间数．低于该值时改用二分查找．取值范围为 `1–65536`．默认为 `profile`．
-
-**`huge-pages`**: `boolean`
-
-是否对 `dir24-8` 等大块查找表发出 Linux `MADV_HUGEPAGE` 提示．默认为 `profile`．
 
 **`route-cache-size`**: `integer`
 
@@ -153,14 +150,6 @@ Linux `splice(2)` 管道缓冲区的大小．取值范围为 `16–1024` KiB．�
 **`stats-max-buckets`**: `integer`
 
 流量统计中域名、应用、连接等维度的桶数上限．取值范围为 `64–65536`．默认为 `profile`．
-
-**`allocator-arenas`**: `integer`
-
-内存分配器的 arena 数上限．仅用于使用 glibc 的 Linux，且只在启动时读取．取值范围为 `0–128`，`0` 表示使用分配器的默认值．默认为 `profile`．
-
-**`allocator-trim`**: `boolean`
-
-是否定期用 `malloc_trim` 将未使用的内存归还系统．仅用于使用 glibc 的 Linux．默认为 `profile`．
 
 **`sqlite-cache-kb`**: `integer`
 
@@ -202,11 +191,7 @@ Tokio 工作线程每执行多少个任务 tick，轮询一次 I/O 与定时器�
 
 Tokio 工作线程每执行多少个任务 tick，检查一次全局运行队列．取值范围为 `1–1024`．默认为 `profile`．
 
-### 内核套接字与零拷贝数据面
-
-**`tcp-splice`**: `boolean`
-
-是否用 Linux `splice(2)` 对 TCP 到 TCP 的转发做零拷贝．设为 `false` 时始终在用户态拷贝．默认为 `profile`．
+### 套接字
 
 **`tcp-nodelay`**: `boolean`
 
@@ -403,6 +388,40 @@ GeoSite 分组中的域名在内存中的保存方式：
 
 除非以拥有全部 capability 的 `root` 运行，否则查找其他用户的进程名需要 `CAP_SYS_PTRACE`，不使用 eBPF 时还需要 `CAP_DAC_READ_SEARCH`．
 
+## `perf.linux`
+
+```yaml
+perf:
+  linux:
+    tcp-splice: true
+    splice-pipe-kb: 256
+    huge-pages: false
+    allocator-arenas: 4
+    allocator-trim: true
+```
+
+这些选项使用 Linux 内核或 glibc 的功能．在 Windows 和 macOS 上可以写，但没有任何效果，因此各台设备可以共用一份配置．
+
+**`tcp-splice`**: `boolean`
+
+转发普通 `DIRECT` TCP 和符合条件的 DirTLS 连接时，是否用 `splice(2)` 由内核直接转发，不把数据拷贝到用户态．默认为 `profile`．
+
+**`splice-pipe-kb`**: `integer`
+
+`tcp-splice` 使用的管道缓冲区的大小．取值范围为 `16–1024` KiB．默认为 `profile`．
+
+**`huge-pages`**: `boolean`
+
+是否请求内核用大页（`MADV_HUGEPAGE`）存放 `dir24-8` 等大型查找表．默认为 `profile`．
+
+**`allocator-arenas`**: `integer`
+
+内存分配器的 arena 数上限．只在使用 glibc 时有效，因此对静态 musl 版本和 Android 无效．只在启动时读取．取值范围为 `0–128`，`0` 表示使用分配器的默认值．默认为 `profile`．
+
+**`allocator-trim`**: `boolean`
+
+是否定期用 `malloc_trim` 将未使用的内存归还系统．只在使用 glibc 时有效．默认为 `profile`．
+
 ## 预设档位对比
 
 以下字段在所有档位中取值相同，不列入表格：
@@ -410,7 +429,7 @@ GeoSite 分组中的域名在内存中的保存方式：
 - `checksum`、`salamander-xor` 和 `gf256-fec` 为 `auto`．CPU 支持 AVX2/SSE2/NEON 时使用 `simd`，否则使用 `scalar`．
 - `dir24-8-min-ranges` 为 `64`．
 - `route-cache-ttl-secs` 为 `300`，`dynamic-shrink-idle-secs` 为 `120`，`dynamic-tick-secs` 为 `30`．
-- `tcp-splice` 和 `tcp-nodelay` 为 `true`．
+- `linux.tcp-splice` 和 `tcp-nodelay` 为 `true`．
 - `tcp-recv-buffer-kb` 和 `tcp-send-buffer-kb` 为 `0`．
 
 | 字段 | `low-mem` | `low-compute` | `client-lite` | `client`（默认） | `client-heavy` | `server-lite` | `server` | `server-heavy` | `max-throughput` | `dynamic` |
@@ -418,9 +437,9 @@ GeoSite 分组中的域名在内存中的保存方式：
 | `ip-matcher` | `binary-search` | `binary-search` | `binary-search` | `binary-search` | `dir24-8` | `binary-search` | `dir24-8` | `dir24-8` | `dir24-8` | `binary-search` |
 | `geoip-load-mode`、`geosite-load-mode` | `low-mem` | `standard` | `standard` | `standard` | `standard` | `standard` | `standard` | `standard` | `standard` | `standard` |
 | `domain-matcher` | `compact` | `compact` | `compact` | `compact` | `fast` | `compact` | `fast` | `fast` | `fast` | `compact` |
-| `huge-pages` | `false` | `false` | `false` | `false` | `true` | `false` | `true` | `true` | `true` | `false` |
+| `linux.huge-pages` | `false` | `false` | `false` | `false` | `true` | `false` | `true` | `true` | `true` | `false` |
 | `relay-buffer-kb` | `16` | `32` | `32` | `64` | `128` | `32` | `64` | `32` | `128` | `64` |
-| `splice-pipe-kb` | `64` | `128` | `128` | `256` | `256` | `128` | `128` | `128` | `256` | `256` |
+| `linux.splice-pipe-kb` | `64` | `128` | `128` | `256` | `256` | `128` | `128` | `128` | `256` | `256` |
 | `tun-tcp-buffer-kb` | `16` | `32` | `32` | `64` | `128` | `32` | `64` | `64` | `128` | `64` |
 | `route-cache-size` | `128` | `1024` | `256` | `512` | `2048` | `0` | `0` | `0` | `1024` | `64..4096` |
 | `dns-answer-cache-size` | `256` | `1024` | `512` | `1024` | `2048` | `512` | `4096` | `16384` | `4096` | `256..8192` |
@@ -428,8 +447,8 @@ GeoSite 分组中的域名在内存中的保存方式：
 | `stats-batch-kb` | `32` | `128` | `64` | `64` | `128` | `128` | `256` | `512` | `256` | `64` |
 | `stats-batch-ops` | `16` | `64` | `32` | `32` | `48` | `48` | `64` | `128` | `64` | `32` |
 | `stats-max-buckets` | `256` | `512` | `512` | `1024` | `2048` | `512` | `2048` | `4096` | `2048` | `2048` |
-| `allocator-arenas` | `2` | `2` | `2` | `4` | `4` | `4` | `8` | `0` | `8` | `4` |
-| `allocator-trim` | `true` | `true` | `true` | `true` | `true` | `true` | `false` | `false` | `false` | `true` |
+| `linux.allocator-arenas` | `2` | `2` | `2` | `4` | `4` | `4` | `8` | `0` | `8` | `4` |
+| `linux.allocator-trim` | `true` | `true` | `true` | `true` | `true` | `true` | `false` | `false` | `false` | `true` |
 | `sqlite-cache-kb` | `128` | `256` | `256` | `256` | `512` | `256` | `512` | `1024` | `1024` | `256` |
 | `dynamic-scaling` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `true` |
 | `worker-threads` | `2` | `2` | `2` | `0` | `0` | `0` | `0` | `0` | `0` | `0` |

@@ -120,16 +120,20 @@ The example mirrors `examples/linux.yaml`. It includes all 15 top-level blocks a
 #     load-geosite: on-demand                   # GeoSite data (off: rules with GEOSITE are ignored)
 #     geoip-load-mode: profile                  # Memory use of GeoIP data: standard | low-mem
 #     geosite-load-mode: profile                # Memory use of GeoSite data: standard | low-mem
+#   linux:                                      # Only has an effect on Linux and Android, ignored elsewhere
+#     tcp-splice: profile                       # The kernel forwards plain TCP with splice(2) (false copies in userspace)
+#     splice-pipe-kb: profile                   # Splice pipe size (KiB, 16..=1024)
+#     huge-pages: profile                       # Enable MADV_HUGEPAGE hints for large lookup tables
+#     allocator-arenas: profile                 # Allocator arena count (0..=128, 0 uses the allocator default; glibc only)
+#     allocator-trim: profile                   # Return unused memory regularly (glibc only)
 #   ip-matcher: profile                         # IP rule matcher: binary-search | dir24-8
 #   domain-matcher: profile                     # Domain rule matcher: compact | fast
 #   checksum: profile                           # Checksum implementation: auto (detect CPU) | scalar | simd
 #   salamander-xor: profile                     # HY2 Salamander obfuscation implementation: auto (detect CPU) | scalar | simd
 #   gf256-fec: profile                          # ADTP GF(256) FEC codec implementation: auto (detect CPU) | scalar | simd
 #   relay-buffer-kb: profile                    # Relay buffer size (KiB, 4..=1024)
-#   splice-pipe-kb: profile                     # Linux splice pipe size (KiB, 16..=1024)
 #   tun-tcp-buffer-kb: profile                  # smoltcp per-TCP-connection buffer size (KiB, 8..=256)
 #   dir24-8-min-ranges: profile                 # Minimum IPv4 CIDR ranges to build a dir24-8 table (1..=65536)
-#   huge-pages: profile                         # Enable Linux MADV_HUGEPAGE hints for large lookup tables
 #   route-cache-size: profile                   # Route decision cache cap (0..=65536, 0 disables)
 #   route-cache-ttl-secs: profile               # Route decision cache entry TTL in seconds (5..=3600)
 #   dns-answer-cache-size: profile              # Upstream DNS answer cache cap (0..=65536, 0 disables)
@@ -137,8 +141,6 @@ The example mirrors `examples/linux.yaml`. It includes all 15 top-level blocks a
 #   stats-batch-kb: profile                     # Per-connection local stats flush byte threshold (KiB, 4..=1024)
 #   stats-batch-ops: profile                    # Per-connection local stats flush operation count threshold (1..=512)
 #   stats-max-buckets: profile                  # Max traffic stats dimension buckets (64..=65536)
-#   allocator-arenas: profile                   # Allocator arena count hint (0..=128, 0 uses allocator default)
-#   allocator-trim: profile                     # Periodically trim idle heap memory to reduce RSS
 #   sqlite-cache-kb: profile                    # Runtime SQLite page cache cap (KiB, 64..=16384)
 #   dynamic-scaling: profile                    # Enable dynamic cache scaling for route and DNS caches
 #   dynamic-shrink-idle-secs: profile           # Idle threshold in seconds before dynamic shrink (15..=3600)
@@ -148,7 +150,6 @@ The example mirrors `examples/linux.yaml`. It includes all 15 top-level blocks a
 #   thread-stack-kb: profile                    # Tokio worker thread stack size (KiB, 256..=16384; startup only)
 #   tokio-event-interval: profile               # Tokio I/O & timer driver poll interval ticks (1..=1024; startup only)
 #   tokio-global-queue-interval: profile        # Tokio global queue poll interval ticks (1..=1024; startup only)
-#   tcp-splice: profile                         # Enable Linux TCP-to-TCP splice(2) zero-copy (false forces userspace relay)
 #   tcp-nodelay: profile                        # Set TCP_NODELAY on TCP sockets
 #   tcp-listen-backlog: profile                 # TCP listener listen(2) backlog (16..=65535)
 #   tcp-keepalive-secs: profile                 # TCP keepalive idle probe interval (seconds, 0..=7200, 0 disables)

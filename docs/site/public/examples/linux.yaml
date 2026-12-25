@@ -18,16 +18,20 @@
 #     load-geosite: on-demand                   # GeoSite 数据（off 时忽略含 GEOSITE 的规则）
 #     geoip-load-mode: profile                  # GeoIP 数据占用内存的方式：standard | low-mem
 #     geosite-load-mode: profile                # GeoSite 数据占用内存的方式：standard | low-mem
+#   linux:                                      # 仅对 Linux 和 Android 有效，其他系统忽略
+#     tcp-splice: profile                       # 普通 TCP 由内核 splice(2) 直接转发（false 走用户态拷贝）
+#     splice-pipe-kb: profile                   # splice 管道大小（KiB，16..=1024）
+#     huge-pages: profile                       # 是否对大块查找表启用 MADV_HUGEPAGE 提示
+#     allocator-arenas: profile                 # 内存分配器 arena 数（0..=128，0 使用分配器默认；仅 glibc）
+#     allocator-trim: profile                   # 是否定期归还未使用的内存（仅 glibc）
 #   ip-matcher: profile                         # IP 规则匹配器：binary-search | dir24-8
 #   domain-matcher: profile                     # 域名规则匹配器：compact | fast
 #   checksum: profile                           # 校验和实现：auto（检测 CPU）| scalar | simd
 #   salamander-xor: profile                     # HY2 Salamander 混淆实现：auto（检测 CPU）| scalar | simd
 #   gf256-fec: profile                          # ADTP GF(256) FEC 编解码实现：auto（检测 CPU）| scalar | simd
 #   relay-buffer-kb: profile                    # 转发缓冲区大小（KiB，4..=1024）
-#   splice-pipe-kb: profile                     # Linux splice 管道大小（KiB，16..=1024）
 #   tun-tcp-buffer-kb: profile                  # smoltcp 单 TCP 连接收发缓冲大小（KiB，8..=256）
 #   dir24-8-min-ranges: profile                 # 构建 dir24-8 查表的最小 IPv4 CIDR 区间数（1..=65536）
-#   huge-pages: profile                         # 是否对大块查找表启用 Linux MADV_HUGEPAGE 提示
 #   route-cache-size: profile                   # 路由决策缓存上限（0..=65536，0 关闭）
 #   route-cache-ttl-secs: profile               # 路由决策缓存条目 TTL（秒，5..=3600）
 #   dns-answer-cache-size: profile              # 上游 DNS 解析结果缓存上限（0..=65536，0 关闭）
@@ -35,8 +39,6 @@
 #   stats-batch-kb: profile                     # 每连接本地统计刷新字节阈值（KiB，4..=1024）
 #   stats-batch-ops: profile                    # 每连接本地统计刷新操作次数阈值（1..=512）
 #   stats-max-buckets: profile                  # 流量统计维度桶上限（64..=65536）
-#   allocator-arenas: profile                   # 内存分配器 arena 数提示（0..=128，0 表示使用分配器默认）
-#   allocator-trim: profile                     # 是否周期性回收闲置堆内存以压低 RSS
 #   sqlite-cache-kb: profile                    # 运行态 SQLite 页缓存上限（KiB，64..=16384）
 #   dynamic-scaling: profile                    # 是否启用路由与 DNS 缓存动态缩扩容
 #   dynamic-shrink-idle-secs: profile           # 动态缩容触发空闲阈值（秒，15..=3600）
@@ -46,7 +48,6 @@
 #   thread-stack-kb: profile                    # Tokio 工作线程栈大小（KiB，256..=16384；仅启动期生效）
 #   tokio-event-interval: profile               # Tokio 轮询 I/O/定时器间隔 tick（1..=1024；仅启动期生效）
 #   tokio-global-queue-interval: profile        # Tokio 检查全局队列间隔 tick（1..=1024；仅启动期生效）
-#   tcp-splice: profile                         # 是否启用 Linux TCP-to-TCP splice(2) 零拷贝（false 走用户态拷贝）
 #   tcp-nodelay: profile                        # 是否启用 TCP_NODELAY
 #   tcp-listen-backlog: profile                 # TCP 监听 backlog 队列长度（16..=65535）
 #   tcp-keepalive-secs: profile                 # TCP keepalive 空闲探测阈值（秒，0..=7200，0 关闭）

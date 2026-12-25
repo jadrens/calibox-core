@@ -107,21 +107,32 @@ pub enum LoadMode {
     LowMem,
 }
 
+/// Only has an effect on Linux and Android. Accepted everywhere, so that devices can share a file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct LinuxPerfConfig {
+    pub tcp_splice: ProfileOr<bool>,
+    pub splice_pipe_kb: ProfileOr<usize>,
+    pub huge_pages: ProfileOr<bool>,
+    /// Like `allocator_trim`, only with glibc.
+    pub allocator_arenas: ProfileOr<usize>,
+    pub allocator_trim: ProfileOr<bool>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct PerfConfig {
     pub profile: PerfProfile,
     pub route: RoutePerfConfig,
+    pub linux: LinuxPerfConfig,
     pub ip_matcher: ProfileOr<ResolvedIpMatcher>,
     pub domain_matcher: ProfileOr<ResolvedDomainMatcher>,
     pub checksum: ProfileOr<SimdMode>,
     pub salamander_xor: ProfileOr<SimdMode>,
     pub gf256_fec: ProfileOr<SimdMode>,
     pub relay_buffer_kb: ProfileOr<usize>,
-    pub splice_pipe_kb: ProfileOr<usize>,
     pub tun_tcp_buffer_kb: ProfileOr<usize>,
     pub dir24_8_min_ranges: ProfileOr<usize>,
-    pub huge_pages: ProfileOr<bool>,
     pub route_cache_size: ProfileOr<usize>,
     pub route_cache_ttl_secs: ProfileOr<u64>,
     pub dns_answer_cache_size: ProfileOr<usize>,
@@ -129,8 +140,6 @@ pub struct PerfConfig {
     pub stats_batch_kb: ProfileOr<usize>,
     pub stats_batch_ops: ProfileOr<u16>,
     pub stats_max_buckets: ProfileOr<usize>,
-    pub allocator_arenas: ProfileOr<usize>,
-    pub allocator_trim: ProfileOr<bool>,
     pub sqlite_cache_kb: ProfileOr<usize>,
     pub dynamic_scaling: ProfileOr<bool>,
     pub dynamic_shrink_idle_secs: ProfileOr<u64>,
@@ -141,8 +150,7 @@ pub struct PerfConfig {
     pub thread_stack_kb: ProfileOr<usize>,
     pub tokio_event_interval: ProfileOr<u32>,
     pub tokio_global_queue_interval: ProfileOr<u32>,
-    // Kernel socket & zero-copy datapath tuning
-    pub tcp_splice: ProfileOr<bool>,
+    // Socket tuning
     pub tcp_nodelay: ProfileOr<bool>,
     pub tcp_listen_backlog: ProfileOr<u32>,
     pub tcp_keepalive_secs: ProfileOr<u32>,
@@ -168,9 +176,20 @@ pub struct PerfConfig {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
+pub struct ResolvedLinuxPerf {
+    pub tcp_splice: bool,
+    pub splice_pipe_bytes: usize,
+    pub huge_pages: bool,
+    pub allocator_arenas: usize,
+    pub allocator_trim: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub struct ResolvedPerf {
     pub profile: PerfProfile,
     pub route: RoutePerfConfig,
+    pub linux: ResolvedLinuxPerf,
     pub geoip_load_mode: LoadMode,
     pub geosite_load_mode: LoadMode,
     pub ip_matcher: ResolvedIpMatcher,
@@ -179,10 +198,8 @@ pub struct ResolvedPerf {
     pub salamander_xor: ResolvedSimd,
     pub gf256_fec: ResolvedSimd,
     pub relay_buffer_bytes: usize,
-    pub splice_pipe_bytes: usize,
     pub tun_tcp_buffer_bytes: u32,
     pub dir24_8_min_ranges: usize,
-    pub huge_pages: bool,
     pub route_cache_min: usize,
     pub route_cache_max: usize,
     pub route_cache_ttl_secs: u64,
@@ -193,8 +210,6 @@ pub struct ResolvedPerf {
     pub stats_batch_kb: usize,
     pub stats_batch_ops: u16,
     pub stats_max_buckets: usize,
-    pub allocator_arenas: usize,
-    pub allocator_trim: bool,
     pub sqlite_cache_kb: usize,
     pub dynamic_scaling: bool,
     pub dynamic_shrink_idle_secs: u64,
@@ -205,8 +220,7 @@ pub struct ResolvedPerf {
     pub thread_stack_bytes: usize,
     pub tokio_event_interval: u32,
     pub tokio_global_queue_interval: u32,
-    // Kernel socket & zero-copy datapath tuning
-    pub tcp_splice: bool,
+    // Socket tuning
     pub tcp_nodelay: bool,
     pub tcp_listen_backlog: u32,
     pub tcp_keepalive_secs: u32,
@@ -280,10 +294,10 @@ impl PerfConfig {
                 "perf.relay-buffer-kb must be between 4 and 1024"
             );
         }
-        if let Set(kb) = self.splice_pipe_kb {
+        if let Set(kb) = self.linux.splice_pipe_kb {
             ensure!(
                 (16..=1024).contains(&kb),
-                "perf.splice-pipe-kb must be between 16 and 1024"
+                "perf.linux.splice-pipe-kb must be between 16 and 1024"
             );
         }
         if let Set(kb) = self.tun_tcp_buffer_kb {
@@ -340,10 +354,10 @@ impl PerfConfig {
                 "perf.stats-max-buckets must be between 64 and 65536"
             );
         }
-        if let Set(arenas) = self.allocator_arenas {
+        if let Set(arenas) = self.linux.allocator_arenas {
             ensure!(
                 arenas <= 128,
-                "perf.allocator-arenas must be between 0 and 128"
+                "perf.linux.allocator-arenas must be between 0 and 128"
             );
         }
         if let Set(kb) = self.sqlite_cache_kb {
@@ -545,8 +559,8 @@ impl PerfConfig {
         } else {
             LoadMode::Standard
         };
+        let linux = self.linux;
         let relay_buffer_kb = self.relay_buffer_kb.unwrap_or(d.relay_buffer_kb);
-        let splice_pipe_kb = self.splice_pipe_kb.unwrap_or(d.splice_pipe_kb);
         let tun_tcp_buffer_kb = self.tun_tcp_buffer_kb.unwrap_or(d.tun_tcp_buffer_kb);
         let thread_stack_kb = self.thread_stack_kb.unwrap_or(d.thread_stack_kb);
         let tcp_recv_buffer_kb = self.tcp_recv_buffer_kb.unwrap_or(0);
@@ -561,6 +575,13 @@ impl PerfConfig {
         ResolvedPerf {
             profile: self.profile,
             route: self.route,
+            linux: ResolvedLinuxPerf {
+                tcp_splice: linux.tcp_splice.unwrap_or(true),
+                splice_pipe_bytes: linux.splice_pipe_kb.unwrap_or(d.splice_pipe_kb) * 1024,
+                huge_pages: linux.huge_pages.unwrap_or(d.huge_pages),
+                allocator_arenas: linux.allocator_arenas.unwrap_or(d.allocator_arenas),
+                allocator_trim: linux.allocator_trim.unwrap_or(d.allocator_trim),
+            },
             geoip_load_mode: self.route.geoip_load_mode.unwrap_or(load_mode),
             geosite_load_mode: self.route.geosite_load_mode.unwrap_or(load_mode),
             ip_matcher: self.ip_matcher.unwrap_or(d.ip_matcher),
@@ -569,10 +590,8 @@ impl PerfConfig {
             salamander_xor: simd(self.salamander_xor),
             gf256_fec: simd(self.gf256_fec),
             relay_buffer_bytes: relay_buffer_kb * 1024,
-            splice_pipe_bytes: splice_pipe_kb * 1024,
             tun_tcp_buffer_bytes: (tun_tcp_buffer_kb * 1024) as u32,
             dir24_8_min_ranges: self.dir24_8_min_ranges.unwrap_or(64),
-            huge_pages: self.huge_pages.unwrap_or(d.huge_pages),
             route_cache_min,
             route_cache_max,
             route_cache_ttl_secs: self.route_cache_ttl_secs.unwrap_or(300),
@@ -583,8 +602,6 @@ impl PerfConfig {
             stats_batch_kb: self.stats_batch_kb.unwrap_or(d.stats_batch_kb),
             stats_batch_ops: self.stats_batch_ops.unwrap_or(d.stats_batch_ops),
             stats_max_buckets: self.stats_max_buckets.unwrap_or(d.stats_max_buckets),
-            allocator_arenas: self.allocator_arenas.unwrap_or(d.allocator_arenas),
-            allocator_trim: self.allocator_trim.unwrap_or(d.allocator_trim),
             sqlite_cache_kb: self.sqlite_cache_kb.unwrap_or(d.sqlite_cache_kb),
             dynamic_scaling,
             dynamic_shrink_idle_secs: self.dynamic_shrink_idle_secs.unwrap_or(120),
@@ -596,7 +613,6 @@ impl PerfConfig {
             tokio_global_queue_interval: self
                 .tokio_global_queue_interval
                 .unwrap_or(d.tokio_global_queue_interval),
-            tcp_splice: self.tcp_splice.unwrap_or(true),
             tcp_nodelay: self.tcp_nodelay.unwrap_or(true),
             tcp_listen_backlog: self.tcp_listen_backlog.unwrap_or(d.tcp_listen_backlog),
             tcp_keepalive_secs: self.tcp_keepalive_secs.unwrap_or(d.tcp_keepalive_secs),

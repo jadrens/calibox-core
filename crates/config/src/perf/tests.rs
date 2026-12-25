@@ -24,10 +24,10 @@ fn perf_profiles_resolve_defaults_and_simd_fallback() {
     assert_eq!(r.salamander_xor, ResolvedSimd::Simd);
     assert_eq!(r.gf256_fec, ResolvedSimd::Simd);
     assert_eq!(r.relay_buffer_bytes, 64 * 1024);
-    assert_eq!(r.splice_pipe_bytes, 256 * 1024);
+    assert_eq!(r.linux.splice_pipe_bytes, 256 * 1024);
     assert_eq!(r.tun_tcp_buffer_bytes, 64 * 1024);
     assert_eq!(r.dir24_8_min_ranges, 64);
-    assert!(!r.huge_pages);
+    assert!(!r.linux.huge_pages);
     assert_eq!((r.route_cache_min, r.route_cache_max), (512, 512));
     assert_eq!(r.route_cache_ttl_secs, 300);
     assert_eq!(
@@ -43,7 +43,11 @@ fn perf_profiles_resolve_defaults_and_simd_fallback() {
         (64, 32, 1024)
     );
     assert_eq!(
-        (r.allocator_arenas, r.allocator_trim, r.sqlite_cache_kb),
+        (
+            r.linux.allocator_arenas,
+            r.linux.allocator_trim,
+            r.sqlite_cache_kb
+        ),
         (4, true, 256)
     );
     assert!(!r.dynamic_scaling);
@@ -60,7 +64,7 @@ fn perf_profiles_resolve_defaults_and_simd_fallback() {
         (r.tokio_event_interval, r.tokio_global_queue_interval),
         (61, 31)
     );
-    assert!(r.tcp_splice);
+    assert!(r.linux.tcp_splice);
     assert!(r.tcp_nodelay);
     assert_eq!((r.tcp_listen_backlog, r.tcp_keepalive_secs), (1024, 0));
     assert_eq!((r.tcp_recv_buffer_bytes, r.tcp_send_buffer_bytes), (0, 0));
@@ -104,9 +108,9 @@ fn perf_profiles_resolve_defaults_and_simd_fallback() {
     assert_eq!(rl.salamander_xor, ResolvedSimd::Scalar);
     assert_eq!(rl.gf256_fec, ResolvedSimd::Scalar);
     assert_eq!(rl.relay_buffer_bytes, 16 * 1024);
-    assert_eq!(rl.splice_pipe_bytes, 64 * 1024);
+    assert_eq!(rl.linux.splice_pipe_bytes, 64 * 1024);
     assert_eq!(rl.tun_tcp_buffer_bytes, 16 * 1024);
-    assert!(!rl.huge_pages);
+    assert!(!rl.linux.huge_pages);
     assert_eq!((rl.route_cache_min, rl.route_cache_max), (128, 128));
     assert_eq!(
         (rl.dns_answer_cache_min, rl.dns_answer_cache_max),
@@ -121,7 +125,11 @@ fn perf_profiles_resolve_defaults_and_simd_fallback() {
         (32, 16, 256)
     );
     assert_eq!(
-        (rl.allocator_arenas, rl.allocator_trim, rl.sqlite_cache_kb),
+        (
+            rl.linux.allocator_arenas,
+            rl.linux.allocator_trim,
+            rl.sqlite_cache_kb
+        ),
         (2, true, 128)
     );
     assert!(!rl.dynamic_scaling);
@@ -152,9 +160,9 @@ fn perf_profiles_resolve_defaults_and_simd_fallback() {
     assert_eq!(rm.salamander_xor, ResolvedSimd::Simd);
     assert_eq!(rm.gf256_fec, ResolvedSimd::Simd);
     assert_eq!(rm.relay_buffer_bytes, 128 * 1024);
-    assert_eq!(rm.splice_pipe_bytes, 256 * 1024);
+    assert_eq!(rm.linux.splice_pipe_bytes, 256 * 1024);
     assert_eq!(rm.tun_tcp_buffer_bytes, 128 * 1024);
-    assert!(rm.huge_pages);
+    assert!(rm.linux.huge_pages);
     assert_eq!((rm.route_cache_min, rm.route_cache_max), (1024, 1024));
     assert_eq!(
         (rm.dns_answer_cache_min, rm.dns_answer_cache_max),
@@ -169,7 +177,11 @@ fn perf_profiles_resolve_defaults_and_simd_fallback() {
         (256, 64, 2048)
     );
     assert_eq!(
-        (rm.allocator_arenas, rm.allocator_trim, rm.sqlite_cache_kb),
+        (
+            rm.linux.allocator_arenas,
+            rm.linux.allocator_trim,
+            rm.sqlite_cache_kb
+        ),
         (8, false, 1024)
     );
     assert!(!rm.dynamic_scaling);
@@ -347,7 +359,7 @@ fn perf_all_ten_profiles() {
         assert_eq!(r.profile, expected, "profile {name}");
         assert_eq!(r.ip_matcher, ip, "ip_matcher {name}");
         assert_eq!(r.domain_matcher, domain, "domain_matcher {name}");
-        assert_eq!(r.huge_pages, huge, "huge_pages {name}");
+        assert_eq!(r.linux.huge_pages, huge, "huge_pages {name}");
         assert_eq!(
             (r.route_cache_min, r.route_cache_max),
             route,
@@ -366,7 +378,7 @@ fn perf_all_ten_profiles() {
         assert_eq!(
             (
                 r.relay_buffer_bytes / 1024,
-                r.splice_pipe_bytes / 1024,
+                r.linux.splice_pipe_bytes / 1024,
                 (r.tun_tcp_buffer_bytes / 1024) as usize
             ),
             bufs,
@@ -378,7 +390,11 @@ fn perf_all_ten_profiles() {
             "stats {name}"
         );
         assert_eq!(
-            (r.allocator_arenas, r.allocator_trim, r.sqlite_cache_kb),
+            (
+                r.linux.allocator_arenas,
+                r.linux.allocator_trim,
+                r.sqlite_cache_kb
+            ),
             alloc,
             "alloc {name}"
         );
@@ -490,11 +506,15 @@ perf:
   checksum: scalar
   salamander-xor: simd
   gf256-fec: scalar
+  linux:
+    tcp-splice: false
+    splice-pipe-kb: 1024
+    huge-pages: true
+    allocator-arenas: 0
+    allocator-trim: false
   relay-buffer-kb: 4
-  splice-pipe-kb: 1024
   tun-tcp-buffer-kb: 256
   dir24-8-min-ranges: 128
-  huge-pages: true
   route-cache-size: 2048
   route-cache-ttl-secs: 600
   dns-answer-cache-size: 4096
@@ -502,8 +522,6 @@ perf:
   stats-batch-kb: 512
   stats-batch-ops: 256
   stats-max-buckets: 4096
-  allocator-arenas: 0
-  allocator-trim: false
   sqlite-cache-kb: 2048
   dynamic-scaling: false
   dynamic-shrink-idle-secs: 60
@@ -513,7 +531,6 @@ perf:
   thread-stack-kb: 2048
   tokio-event-interval: 45
   tokio-global-queue-interval: 21
-  tcp-splice: false
   tcp-nodelay: false
   tcp-listen-backlog: 4096
   tcp-keepalive-secs: 90
@@ -542,10 +559,10 @@ perf:
     assert_eq!(rc.salamander_xor, ResolvedSimd::Simd);
     assert_eq!(rc.gf256_fec, ResolvedSimd::Scalar);
     assert_eq!(rc.relay_buffer_bytes, 4 * 1024);
-    assert_eq!(rc.splice_pipe_bytes, 1024 * 1024);
+    assert_eq!(rc.linux.splice_pipe_bytes, 1024 * 1024);
     assert_eq!(rc.tun_tcp_buffer_bytes, 256 * 1024);
     assert_eq!(rc.dir24_8_min_ranges, 128);
-    assert!(rc.huge_pages);
+    assert!(rc.linux.huge_pages);
     assert_eq!((rc.route_cache_min, rc.route_cache_max), (2048, 2048));
     assert_eq!(rc.route_cache_ttl_secs, 600);
     assert_eq!(
@@ -561,7 +578,11 @@ perf:
         (512, 256, 4096)
     );
     assert_eq!(
-        (rc.allocator_arenas, rc.allocator_trim, rc.sqlite_cache_kb),
+        (
+            rc.linux.allocator_arenas,
+            rc.linux.allocator_trim,
+            rc.sqlite_cache_kb
+        ),
         (0, false, 2048)
     );
     assert!(!rc.dynamic_scaling);
@@ -581,7 +602,7 @@ perf:
         (rc.tokio_event_interval, rc.tokio_global_queue_interval),
         (45, 21)
     );
-    assert!(!rc.tcp_splice);
+    assert!(!rc.linux.tcp_splice);
     assert!(!rc.tcp_nodelay);
     assert_eq!((rc.tcp_listen_backlog, rc.tcp_keepalive_secs), (4096, 90));
     assert_eq!(
@@ -629,8 +650,8 @@ perf:
     for bad in [
         "perf:\n  relay-buffer-kb: 3",
         "perf:\n  relay-buffer-kb: 1025",
-        "perf:\n  splice-pipe-kb: 15",
-        "perf:\n  splice-pipe-kb: 1025",
+        "perf:\n  linux: { splice-pipe-kb: 15 }",
+        "perf:\n  linux: { splice-pipe-kb: 1025 }",
         "perf:\n  tun-tcp-buffer-kb: 7",
         "perf:\n  tun-tcp-buffer-kb: 257",
         "perf:\n  dir24-8-min-ranges: 0",
@@ -646,7 +667,7 @@ perf:
         "perf:\n  stats-batch-ops: 513",
         "perf:\n  stats-max-buckets: 63",
         "perf:\n  stats-max-buckets: 65537",
-        "perf:\n  allocator-arenas: 129",
+        "perf:\n  linux: { allocator-arenas: 129 }",
         "perf:\n  sqlite-cache-kb: 63",
         "perf:\n  sqlite-cache-kb: 16385",
         "perf:\n  dynamic-shrink-idle-secs: 14",
@@ -690,6 +711,8 @@ perf:
         "perf:\n  adtp-replay-window: 63",
         "perf:\n  adtp-slab-pool-kb: 65537",
         "perf:\n  unknown-field: true",
+        "perf:\n  tcp-splice: true",
+        "perf:\n  linux: { relay-buffer-kb: 64 }",
         "perf:\n  profile: turbo",
         "perf:\n  profile: max-throughout",
     ] {
@@ -704,12 +727,19 @@ perf:
 fn every_field_defaults_to_profile() {
     let defaults = serde_json::to_value(PerfConfig::default()).unwrap();
     let mut yaml = String::from("perf:\n  profile: server\n");
-    for (field, value) in defaults.as_object().unwrap() {
-        if !["profile", "route"].contains(&field.as_str()) {
-            assert_eq!(value, "profile", "{field}");
-            yaml += &format!("  {field}: profile\n");
-        }
-    }
+    let fields = |value: &serde_json::Value, indent: &str| -> String {
+        let fields = value.as_object().unwrap().iter();
+        fields
+            .filter(|(field, _)| !["profile", "route", "linux"].contains(&field.as_str()))
+            .map(|(field, value)| {
+                assert_eq!(value, "profile", "{field}");
+                format!("{indent}{field}: profile\n")
+            })
+            .collect()
+    };
+    yaml += &fields(&defaults, "  ");
+    yaml += "  linux:\n";
+    yaml += &fields(&defaults["linux"], "    ");
     let written = parse_with_perf(&yaml).unwrap().perf;
     let omitted = parse_with_perf("perf: { profile: server }").unwrap().perf;
     assert_eq!(written, omitted);
@@ -719,16 +749,21 @@ fn every_field_defaults_to_profile() {
 #[test]
 fn fields_take_profile_or_a_value() {
     let perf = |fields: &str| parse_with_perf(&format!("perf: {{ {fields} }}")).map(|c| c.perf);
-    let p =
-        perf("checksum: auto, ip-matcher: dir24-8, huge-pages: true, stats-batch-ops: 8").unwrap();
+    let p = perf(
+        "checksum: auto, ip-matcher: dir24-8, linux: { huge-pages: true }, stats-batch-ops: 8",
+    )
+    .unwrap();
     assert_eq!(p.checksum, Set(SimdMode::Auto));
     assert_eq!(p.ip_matcher, Set(ResolvedIpMatcher::Dir24_8));
-    assert_eq!((p.huge_pages, p.stats_batch_ops), (Set(true), Set(8)));
+    assert_eq!((p.linux.huge_pages, p.stats_batch_ops), (Set(true), Set(8)));
     assert_eq!(p.salamander_xor, ProfileOr::Profile);
     for (fields, expected) in [
         ("ip-matcher: auto", "unknown variant `auto`"),
         ("relay-buffer-kb: auto", "or `profile`"),
-        ("huge-pages: 1", "expected a boolean, or `profile`"),
+        (
+            "linux: { huge-pages: 1 }",
+            "expected a boolean, or `profile`",
+        ),
         ("relay-buffer-kb: -1", "or `profile`"),
         ("adtp-fec-max-window: 300", "or `profile`"),
         ("relay-buffer-kb: 2", "between 4 and 1024"),
