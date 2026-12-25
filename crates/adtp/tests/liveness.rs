@@ -85,7 +85,8 @@ async fn a_new_flow_does_not_wait_for_the_verdict() {
         (!asked).then_some(Duration::ZERO)
     });
     old.write_all(b"lost").await.unwrap();
-    sleep(SEC + Duration::from_millis(100)).await;
+    // The doubt comes after 1.2 seconds at this round trip time.
+    sleep(SEC * 3 / 2).await;
     let start = Instant::now();
     visit(&pool).await;
     assert!(start.elapsed() < RTT * 5 / 2, "{:?}", start.elapsed());
@@ -157,6 +158,43 @@ async fn heavy_loss_ends_nothing() {
     for _ in 0..200 {
         echo(&mut stream).await.unwrap();
     }
+}
+
+/// Between 0.2 and 1.8 seconds for every round trip, in any order.
+#[tokio::test(start_paused = true)]
+async fn jitter_ends_nothing() {
+    let net = Net::new(RTT / 2);
+    let (server, client) = plain();
+    net.serve(server);
+    let pool = AdtpClientPool::with_carrier_factory(client, net.factory()).unwrap();
+    let mut stream = visit(&pool).await;
+    let mut n = 0u32;
+    net.set_rule(move |_, _, _| {
+        n = n.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        Some(Duration::from_millis(u64::from((n >> 16) % 800)))
+    });
+    for i in 0..200 {
+        echo(&mut stream).await.unwrap();
+        sleep(SEC * (i % 4)).await;
+    }
+}
+
+/// Every answer takes longer than the usual patience.
+#[tokio::test(start_paused = true)]
+async fn a_very_slow_path_keeps_its_connection() {
+    let net = Net::new(SEC);
+    let (server, client) = plain();
+    let accepted = net.serve(server);
+    let pool = AdtpClientPool::with_carrier_factory(client, net.factory()).unwrap();
+    let mut stream = visit(&pool).await;
+    let cid = pool.get_connection().await.unwrap().cid();
+    let before = accepted.load(Ordering::Relaxed);
+    for i in 0..20 {
+        echo(&mut stream).await.unwrap();
+        sleep(SEC * (i % 4)).await;
+        assert_eq!(pool.get_connection().await.unwrap().cid(), cid);
+    }
+    assert_eq!(accepted.load(Ordering::Relaxed), before);
 }
 
 /// The server lives and knows the connection, but its 5-tuple is blocked.
