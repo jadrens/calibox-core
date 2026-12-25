@@ -11,6 +11,10 @@ mod tcp_cc_config;
 mod tests;
 mod tfo_config;
 
+/// Held by tests that connect, because one test makes new connections fail for a moment.
+#[cfg(test)]
+pub(crate) static PRESSURE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub use bind::{
     BindOptions, HappyEyeballs, HostResolver, LookupFuture, interleave_addresses, resolve_host,
     validate_interface_name,

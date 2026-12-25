@@ -147,6 +147,7 @@ mod tests {
 
     #[tokio::test]
     async fn connects_to_the_addresses_of_the_resolver() -> Result<()> {
+        let _guard = crate::net::PRESSURE_LOCK.lock().await;
         let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let udp = UdpSocket::bind("127.0.0.1:0").await?;
         let (tcp_addr, udp_addr) = (tcp.local_addr()?, udp.local_addr()?);
