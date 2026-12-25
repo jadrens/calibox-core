@@ -195,7 +195,7 @@ config:
 
 **`adtp-ftcp`**: `string` | `object`
 
-[`ftcp-mode`](/docs/config/outbounds/vless/#type-adtp-ftcp) 允许的方式因系统或权限而全部不可用时，如何处理 `adtp-ftcp`．只要有一种可用，就使用它，不采用该设置．Windows 和 macOS 不支持任何一种，因此该设置总是生效．
+[`ftcp-mode`](/docs/config/outbounds/vless/#type-adtp-ftcp) 允许的方式因系统或权限而全部不可用时，如何处理 `adtp-ftcp`．只要有一种可用，就使用它，不采用该设置．在 Windows 上，没有管理员权限、缺少驱动文件或系统拒绝加载驱动时，该设置生效．macOS 不支持任何一种，因此该设置总是生效．
 
 可选值：
 

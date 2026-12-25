@@ -8,7 +8,9 @@
 
 某种方式因系统、内核版本、权限或网卡而不可用时才会尝试下一种．端口被占用等配置错误会直接报错．所有方式都失败时，错误信息列出每种方式的原因．选中的方式写入 `info` 日志．
 
-只写 `driver` 或数组中包含 `driver` 时，入站还会占用同号的 UDP 端口．使用 `auto` 时，如果该 UDP 端口已分配给其他入站（例如 `hy2`），则不使用 `driver`．设置了 `interface-name` 时只能使用 `raw`．
+Windows 目前只支持 `driver`，`auto` 也会选择它．
+
+只写 `driver` 或数组中包含 `driver` 时，入站还会占用同号的 UDP 端口．使用 `auto` 时，如果该 UDP 端口已分配给其他入站（例如 `hy2`），则不使用 `driver`．设置了 `interface-name` 时在 Linux 上只能使用 `raw`．
 
 **`enable-tfo`**: `boolean`
 

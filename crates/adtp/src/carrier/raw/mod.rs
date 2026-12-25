@@ -20,22 +20,19 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use calibox_transport::net::BindOptions;
 
 use crate::config::CarrierOptions;
 use crate::error::{AdtpError, Result};
 
-use super::ftcp::Stack;
 use super::ftcp::flow::{Endpoint, Flow, Outgoing, Peers, Role, Segment};
 use super::ftcp::segment::{Encoded, Header, encode, overhead};
+use super::ftcp::{Stack, canonical};
 use super::{CarrierFuture, PacketCarrier};
 use nft::{RstGuard, RstScope};
 use sock::{BATCH, RawPair, Received, RxBatch};
-
-/// How often a sending client checks that its source address is still the right one.
-const ROUTE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Userspace Fake-TCP `PacketCarrier` over raw sockets.
 pub struct RawCarrier {
@@ -53,16 +50,6 @@ pub struct RawCarrier {
     bind: BindOptions,
     rx: tokio::sync::Mutex<RxBatch>,
     bad_checksums: AtomicU64,
-}
-
-fn canonical(addr: SocketAddr) -> SocketAddr {
-    match addr {
-        SocketAddr::V6(a) => match a.ip().to_ipv4_mapped() {
-            Some(ip) => SocketAddr::new(ip.into(), a.port()),
-            None => std::net::SocketAddrV6::new(*a.ip(), a.port(), 0, a.scope_id()).into(),
-        },
-        v4 => v4,
-    }
 }
 
 impl RawCarrier {
@@ -169,42 +156,22 @@ impl RawCarrier {
             })
     }
 
-    /// The flow to `dst`. A client creates it and follows changes of its source address; a
-    /// server has none until the peer has been heard from.
+    /// See [`Stack::flow`].
     fn flow<'a>(
         &self,
         peers: &'a mut Peers,
         dst: SocketAddr,
         now: Instant,
     ) -> io::Result<Option<&'a mut Flow>> {
-        if self.stack.endpoint.role == Role::Server {
-            return Ok(peers.get(&dst));
-        }
         if self.server.is_some_and(|s| s != dst) {
             return Err(io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
                 "raw Fake-TCP client carrier serves one server only",
             ));
         }
-        let due = peers
-            .get(&dst)
-            .is_none_or(|f| now.saturating_duration_since(f.route_checked) >= ROUTE_CHECK_INTERVAL);
-        if due {
-            let (ip, _) = sock::probe_route(dst, self.source, &self.bind)?;
-            if peers.get(&dst).is_none() {
-                peers.insert_trusted(dst, self.stack.dial(ip, dst, now));
-            }
-            if let Some(flow) = peers.get(&dst) {
-                flow.route_checked = now;
-                if flow.local_ip != ip {
-                    // A new address is a new 4-tuple: middleboxes there want a handshake.
-                    tracing::debug!(old = %flow.local_ip, new = %ip, "raw Fake-TCP source changed");
-                    flow.local_ip = ip;
-                    flow.restart();
-                }
-            }
-        }
-        Ok(peers.get(&dst))
+        self.stack.flow(peers, dst, now, |dst| {
+            sock::probe_route(dst, self.source, &self.bind).map(|(ip, _)| ip)
+        })
     }
 
     fn check_len(&self, dst: SocketAddr, len: usize) -> io::Result<()> {
@@ -278,11 +245,8 @@ impl RawCarrier {
                 .await;
             if let Err(ref e) = sent
                 && e.raw_os_error() != Some(libc::EMSGSIZE)
-                && let Some(flow) = self.stack.peers().get(&dst)
-                && let Some(past) = now.checked_sub(ROUTE_CHECK_INTERVAL)
             {
-                // The source address may be gone: look again before the next packet.
-                flow.route_checked = past;
+                self.stack.recheck_route(dst, now);
             }
             sent?;
             if matches!(outgoing, Outgoing::Syn(..)) {

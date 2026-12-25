@@ -284,8 +284,8 @@ impl Config {
             let kept: Vec<FtcpMode> = (modes.candidates().iter().copied())
                 .filter(|&mode| {
                     let reason = if !mode.available(caps) {
-                        format!("needs {}", mode.needs().join(" and "))
-                    } else if auto && mode == FtcpMode::Driver && udp_taken {
+                        format!("needs {}", mode.needs(caps).join(" and "))
+                    } else if auto && mode == FtcpMode::Driver && udp_taken && !caps.windows_ftcp {
                         "another listener has the UDP port".to_owned()
                     } else if auto && mode == FtcpMode::Tun && tun_taken.contains(&key) {
                         "tun-name or tun-ip is already in use".to_owned()
@@ -304,7 +304,10 @@ impl Config {
                 !kept.is_empty(),
                 "{role} {name}: no ftcp-mode can be used here: {skipped}"
             );
-            notes.push(format!("{role} {name}: adtp-ftcp goes without {skipped}"));
+            // Windows has one mode only, so there was no choice.
+            if !(auto && caps.windows_ftcp) {
+                notes.push(format!("{role} {name}: adtp-ftcp goes without {skipped}"));
+            }
             settled.push((key, kept));
         }
         for (key, kept) in settled {

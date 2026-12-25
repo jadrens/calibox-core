@@ -27,9 +27,14 @@ impl FtcpMode {
         }
     }
 
-    /// The Linux privileges it needs, as shown to the user.
-    pub const fn needs(self) -> &'static [&'static str] {
+    /// What it needs, as shown to the user.
+    pub const fn needs(self, caps: &Capabilities) -> &'static [&'static str] {
         match self {
+            Self::Driver if caps.windows_ftcp && caps.net_admin => {
+                &["ftcp-win.sys or WinDivert next to calibox-core.exe"]
+            }
+            Self::Driver if caps.windows_ftcp => &["administrator rights"],
+            _ if caps.windows_ftcp => &["Linux"],
             Self::Raw => &["CAP_NET_RAW", "CAP_NET_ADMIN"],
             Self::Driver => &["CAP_BPF", "CAP_NET_ADMIN"],
             Self::Tun => &["CAP_NET_ADMIN", "/dev/net/tun"],

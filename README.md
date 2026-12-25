@@ -220,7 +220,7 @@ cd dashboard && bun install --frozen-lockfile && bun run build
 ADTP 是自研的多路复用传输协议，用于丢包高，或运营商对 UDP 限速的线路，例如中转服务器之间。
 
 - **两种抗丢包模式**：前向纠错（FEC，冗余量随丢包自动调整）和重传
-- **四种承载方式**：普通 UDP（`adtp-udp`，无需特权）；加扰整个报文的 UDP（`adtp-udp-obfs`，无需特权）；伪装成 QUIC 的 `adtp-udp-quic`（无需特权）；伪装成 TCP 的 `adtp-ftcp`（仅支持 Linux，需要特权），可通过原始套接字、内核驱动（eBPF）或 TUN 收发报文，默认自动选择可用的方式
+- **四种承载方式**：普通 UDP（`adtp-udp`，无需特权）；加扰整个报文的 UDP（`adtp-udp-obfs`，无需特权）；伪装成 QUIC 的 `adtp-udp-quic`（无需特权）；伪装成 TCP 的 `adtp-ftcp`（支持 Linux 和 Windows，需要特权），在 Linux 上可通过原始套接字、内核驱动（eBPF）或 TUN 收发报文，在 Windows 上通过内核驱动，默认自动选择可用的方式
 - **默认不加密**：用来承载 VLESS、SS2022 等协议，避免重复加密。VLESS 本身不加密，经过不可信网络时应设置 ADTP 的 `cipher` 和 `psks`，或改用 SS2022
 
 协议细节见 [ADTP](https://jadrens.github.io/calibox-core/zh/docs/protocols/adtp/)，测试数据见[性能基准](https://jadrens.github.io/calibox-core/zh/docs/other/benchmarks/)。
@@ -269,7 +269,7 @@ Copyright 2026 Jadren
 > [!WARNING]
 > **编译可选功能 `tsubasa` 后不可商用。** `crates/tsubasa/` 改编自 [tsubasa](https://github.com/AFK-in-RL/tsubasa)，不适用 GPL，而是采用 [PolyForm Noncommercial License 1.0.0](crates/tsubasa/LICENSE)。它默认不编译。使用 `--features tsubasa` 编译出的程序不得用于任何商业用途，包括收费服务，除非另行取得 tsubasa 原作者的授权。本项目允许将 GPL 部分与它组合并分发，条款见 [NOTICE](NOTICE)。
 
-由内核加载的代码在 [`tools/kernel/`](tools/kernel) 中：`ebpf/tcp-cc/` 和 `ebpf/sock-owner/` 采用 GPL-2.0-or-later，`ebpf/adtp-mimic/` 和 `ebpf/syn-bait/` 采用 GPL-2.0 或 MIT，`module/` 中的内核模块采用 GPL-2.0。
+由内核加载的代码在 [`tools/kernel/`](tools/kernel) 中：`ebpf/tcp-cc/` 和 `ebpf/sock-owner/` 采用 GPL-2.0-or-later，`ebpf/adtp-mimic/` 和 `ebpf/syn-bait/` 采用 GPL-2.0 或 MIT，`module/` 中的内核模块采用 GPL-2.0，`windows/adtp-ftcp/` 采用 MIT 或 Apache-2.0。Windows 发布包附带未经修改的 [WinDivert](https://github.com/basil00/WinDivert)（LGPL-3.0 或 GPL-2.0）。
 
 ### 第三方代码与参考
 

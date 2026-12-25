@@ -1,7 +1,7 @@
 //! Outer packet carriers (`adtp-udp`, `adtp-udp-obfs`, `adtp-udp-quic`, `adtp-ftcp`)
 //! exposing a 100% uniform ADTP inner packet byte stream.
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 pub(crate) mod ftcp;
 pub mod mimic;
 pub mod obfs;
@@ -15,6 +15,8 @@ pub mod tun_nft;
 #[cfg(target_os = "linux")]
 mod tun_route;
 pub mod udp;
+#[cfg(windows)]
+pub mod windows;
 
 use std::future::Future;
 use std::io;
@@ -159,7 +161,8 @@ async fn bind_ftcp(
     peer_hint: Option<SocketAddr>,
     opts: &CarrierOptions,
 ) -> Result<Arc<dyn PacketCarrier>> {
-    if mode != FtcpMode::Raw && opts.bind.interface.is_some() {
+    let any_interface = mode == FtcpMode::Raw || (cfg!(windows) && mode == FtcpMode::Driver);
+    if !any_interface && opts.bind.interface.is_some() {
         return Err(AdtpError::Unsupported(format!(
             "interface-name does not apply to ftcp-mode {mode}"
         )));
@@ -168,6 +171,11 @@ async fn bind_ftcp(
         FtcpMode::Tun => Ok(Arc::new(
             tun::TunCarrier::bind_with_role(bind_addr, is_server, peer_hint, opts).await?,
         )),
+        #[cfg(windows)]
+        FtcpMode::Driver => Ok(Arc::new(windows::WindowsCarrier::bind_with_role(
+            bind_addr, is_server, peer_hint, opts,
+        )?)),
+        #[cfg(not(windows))]
         FtcpMode::Driver => Ok(Arc::new(
             mimic::MimicCarrier::bind_with_role(bind_addr, is_server, peer_hint, opts).await?,
         )),

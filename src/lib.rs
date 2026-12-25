@@ -498,7 +498,12 @@ impl Runtime {
                 .tun
                 .as_ref()
                 .is_some_and(|t| t.options.file_descriptor.is_some());
-        let caps = calibox_transport::privilege::Capabilities::detect(inherited_tun_mode);
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut caps = calibox_transport::privilege::Capabilities::detect(inherited_tun_mode);
+        #[cfg(windows)]
+        if !check {
+            privilege::probe_ftcp_driver(&cfg, &mut caps)?;
+        }
         let mut warnings = privilege::apply_unprivileged_policy(&mut cfg, &caps)?;
         for w in &warnings {
             tracing::warn!(

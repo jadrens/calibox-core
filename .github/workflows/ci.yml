@@ -166,6 +166,12 @@ jobs:
           -p calibox-dns
           -p calibox-proxy
           -p calibox-webapi
+      - name: Fake-TCP with WinDivert
+        shell: bash
+        run: |
+          mkdir -p target/debug/deps
+          tools/windivert.sh target/debug/deps
+          cargo test --lib --locked -p calibox-adtp -- --include-ignored carrier::windows carrier::ftcp
       - name: Windows example
         run: cargo run --bin calibox-core --locked -- --check -c examples/windows.yaml
 

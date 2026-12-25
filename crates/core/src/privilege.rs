@@ -21,6 +21,10 @@ pub struct Capabilities {
     /// Per-socket `TCP_CONGESTION` exists. Missing algorithms fall back per connection.
     pub linux_tcp_cc: bool,
     pub linux_ftcp_tun: bool,
+    /// This is Windows, where `driver` is the only `ftcp-mode`.
+    pub windows_ftcp: bool,
+    /// Windows can load a driver for it, as far as is known.
+    pub windows_ftcp_driver: bool,
     pub linux_tproxy: bool,
     pub linux_so_mark: bool,
     pub can_bind_interface: bool,
@@ -40,6 +44,8 @@ impl Capabilities {
             linux_kernel_ebpf: true,
             linux_tcp_cc: true,
             linux_ftcp_tun: true,
+            windows_ftcp: false,
+            windows_ftcp_driver: false,
             linux_tproxy: true,
             linux_so_mark: true,
             can_bind_interface: true,
@@ -59,6 +65,8 @@ impl Capabilities {
             linux_kernel_ebpf: cfg!(target_os = "linux"),
             linux_tcp_cc: cfg!(any(target_os = "linux", target_os = "android")),
             linux_ftcp_tun: cfg!(target_os = "linux"),
+            windows_ftcp: false,
+            windows_ftcp_driver: false,
             linux_tproxy: cfg!(any(target_os = "linux", target_os = "android")),
             linux_so_mark: cfg!(any(target_os = "linux", target_os = "android")),
             can_bind_interface: false,
@@ -83,6 +91,8 @@ impl Capabilities {
             linux_kernel_ebpf: cfg!(target_os = "linux"),
             linux_tcp_cc: cfg!(any(target_os = "linux", target_os = "android")),
             linux_ftcp_tun: cfg!(target_os = "linux"),
+            windows_ftcp: false,
+            windows_ftcp_driver: false,
             linux_tproxy: cfg!(any(target_os = "linux", target_os = "android")),
             linux_so_mark: cfg!(any(target_os = "linux", target_os = "android")),
             can_bind_interface: (mask & (1u64 << CAP_NET_RAW)) != 0,
@@ -103,6 +113,8 @@ impl Capabilities {
             linux_kernel_ebpf: false,
             linux_tcp_cc: false,
             linux_ftcp_tun: false,
+            windows_ftcp: false,
+            windows_ftcp_driver: false,
             linux_tproxy: false,
             linux_so_mark: false,
             can_bind_interface: is_root,
@@ -124,6 +136,8 @@ impl Capabilities {
             linux_kernel_ebpf: false,
             linux_tcp_cc: false,
             linux_ftcp_tun: false,
+            windows_ftcp: true,
+            windows_ftcp_driver: true,
             linux_tproxy: false,
             linux_so_mark: false,
             // Winsock `IP_UNICAST_IF` / `IPV6_UNICAST_IF` does not require Administrator.
@@ -145,6 +159,8 @@ impl Capabilities {
             linux_kernel_ebpf: false,
             linux_tcp_cc: false,
             linux_ftcp_tun: false,
+            windows_ftcp: false,
+            windows_ftcp_driver: false,
             linux_tproxy: false,
             linux_so_mark: false,
             can_bind_interface: false,
@@ -200,7 +216,7 @@ impl Capabilities {
     }
 
     pub const fn can_adtp_ftcp_driver(&self) -> bool {
-        self.linux_kernel_ebpf && self.bpf && self.net_admin
+        self.net_admin && ((self.linux_kernel_ebpf && self.bpf) || self.windows_ftcp_driver)
     }
 
     pub const fn can_adtp_ftcp_tun(&self) -> bool {
@@ -464,6 +480,7 @@ mod tests {
         assert!(!standard.linux_tproxy);
         assert!(!standard.linux_so_mark);
         assert!(standard.can_bind_interface);
+        assert!(!standard.can_adtp_ftcp_driver());
         assert!(!standard.can_tproxy());
         assert!(!standard.can_routing_mark());
         assert!(standard.icmp_dgram);
@@ -481,6 +498,9 @@ mod tests {
         assert!(!elevated.linux_tproxy);
         assert!(!elevated.linux_so_mark);
         assert!(elevated.can_bind_interface);
+        assert!(elevated.can_adtp_ftcp_driver());
+        assert!(!elevated.can_adtp_ftcp_raw());
+        assert!(!elevated.can_adtp_ftcp_tun());
         assert!(!elevated.can_tproxy());
         assert!(!elevated.can_routing_mark());
         assert!(elevated.can_open_tun());

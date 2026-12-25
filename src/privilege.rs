@@ -149,20 +149,41 @@ fn no_fake_tcp(node: &Node, caps: &Capabilities) -> Result<Option<NoFakeTcp>> {
         return Ok(None);
     }
     let transport = transport.name;
-    if !caps.linux_ftcp_tun {
+    if !caps.linux_ftcp_tun && !caps.windows_ftcp {
         return Ok(Some(NoFakeTcp {
             transport,
             needs: vec!["linux"],
-            reason: "is only supported on Linux".to_owned(),
+            reason: "is only supported on Linux and Windows".to_owned(),
         }));
     }
-    let needs = |mode: &FtcpMode| format!("{mode} needs {}", mode.needs().join(" and "));
+    let needs = |mode: &FtcpMode| format!("{mode} needs {}", mode.needs(caps).join(" and "));
     let reasons: Vec<String> = modes.iter().map(needs).collect();
     Ok(Some(NoFakeTcp {
         transport,
-        needs: modes[0].needs().to_vec(),
-        reason: format!("lacks privileges ({})", reasons.join("; ")),
+        needs: modes[0].needs(caps).to_vec(),
+        reason: format!("cannot run here ({})", reasons.join("; ")),
     }))
+}
+
+/// Loads the driver now if a node needs it, because only then it shows whether Windows lets it
+/// run. If it does not, `config.on-unprivileged` applies.
+#[cfg(windows)]
+pub(crate) fn probe_ftcp_driver(cfg: &Config, caps: &mut Capabilities) -> Result<()> {
+    if !caps.can_adtp_ftcp_driver() {
+        return Ok(());
+    }
+    for node in (cfg.inbounds.iter().map(|i| &i.node)).chain(&cfg.outbounds) {
+        if let Some(modes) = node.ftcp_modes()?
+            && modes.contains(FtcpMode::Driver)
+        {
+            if let Err(error) = calibox_windows::probe_ftcp_driver() {
+                tracing::warn!("no driver for adtp-ftcp: {error}");
+                caps.windows_ftcp_driver = false;
+            }
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn has_host_managed_tun_routing(opts: &calibox_tun::Config) -> bool {
@@ -1278,7 +1299,7 @@ route: ['MATCH,node']
             linux_ftcp_tun: true,
             ..Capabilities::unprivileged(false)
         };
-        let error = |modes, caps| {
+        let error = |modes: &str, caps: &Capabilities| {
             let error = apply_unprivileged_policy(&mut with_modes(modes), caps).unwrap_err();
             error.to_string()
         };
@@ -1293,12 +1314,41 @@ route: ['MATCH,node']
             "{raw}"
         );
         // Another system: more privileges would not help.
-        let windows = Capabilities::from_windows_elevation(true, false);
-        let windows = error("auto", &windows);
+        let other = Capabilities::conservative(false);
+        let other = error("auto", &other);
         assert!(
-            windows.contains("only supported on Linux") && !windows.contains("CAP_"),
-            "{windows}"
+            other.contains("only supported on Linux") && !other.contains("CAP_"),
+            "{other}"
         );
+        // Windows has the driver only, and an administrator may still lack its files.
+        let elevated = Capabilities::from_windows_elevation(true, false);
+        let mut cfg = with_modes("auto");
+        assert!(
+            apply_unprivileged_policy(&mut cfg, &elevated)
+                .unwrap()
+                .is_empty()
+        );
+        let modes = cfg.outbounds[0].ftcp_modes().unwrap().unwrap();
+        assert_eq!(modes, FtcpMode::Driver.into());
+        for (modes, caps, needs) in [
+            ("raw", elevated, "raw needs Linux"),
+            (
+                "driver",
+                Capabilities::from_windows_elevation(false, false),
+                "driver needs administrator rights",
+            ),
+            (
+                "auto",
+                Capabilities {
+                    windows_ftcp_driver: false,
+                    ..elevated
+                },
+                "driver needs ftcp-win.sys or WinDivert",
+            ),
+        ] {
+            let error = error(modes, &caps);
+            assert!(error.contains(needs) && !error.contains("CAP_"), "{error}");
+        }
 
         // One usable mode is enough.
         let only_tun = Capabilities {

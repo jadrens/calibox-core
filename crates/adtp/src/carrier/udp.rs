@@ -26,6 +26,14 @@ impl UdpCarrier {
         addr: SocketAddr,
         bind: &calibox_transport::net::BindOptions,
     ) -> io::Result<Self> {
+        let socket = Self::open_socket(addr, bind)?;
+        Ok(Self::from_socket(UdpSocket::from_std(socket.into())?))
+    }
+
+    pub(super) fn open_socket(
+        addr: SocketAddr,
+        bind: &calibox_transport::net::BindOptions,
+    ) -> io::Result<Socket> {
         let domain = if addr.is_ipv6() {
             Domain::IPV6
         } else {
@@ -58,9 +66,7 @@ impl UdpCarrier {
             addr
         };
         sock.bind(&effective_addr.into())?;
-        let std_udp: std::net::UdpSocket = sock.into();
-        let socket = UdpSocket::from_std(std_udp)?;
-        Ok(Self::from_socket(socket))
+        Ok(sock)
     }
 
     pub fn from_socket(socket: UdpSocket) -> Self {

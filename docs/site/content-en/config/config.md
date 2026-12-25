@@ -193,7 +193,7 @@ Formulas are evaluated on integers. They support `x` (alias `port`), `+ - * / %`
 
 **`adtp-ftcp`**: `string` | `object`
 
-How to handle `adtp-ftcp` when the system or missing privileges rule out every mode that [`ftcp-mode`](/docs/config/outbounds/vless/#type-adtp-ftcp) allows. If one mode is available, it is used and this setting has no effect. Windows and macOS support none of them, so the setting always applies there. Available values:
+How to handle `adtp-ftcp` when the system or missing privileges rule out every mode that [`ftcp-mode`](/docs/config/outbounds/vless/#type-adtp-ftcp) allows. If one mode is available, it is used and this setting has no effect. On Windows it applies without administrator rights, without the driver files, or if the system refuses the driver. macOS supports none of the modes, so it always applies there. Available values:
 
 - `error`
 - `fallback-udp`: uses ADTP over UDP.
