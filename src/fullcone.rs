@@ -156,6 +156,16 @@ async fn receive(socket: Arc<UdpSocket>, peers: Peers) {
                 }
             }
             Err(error) => {
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::HostUnreachable
+                        | std::io::ErrorKind::NetworkUnreachable
+                ) {
+                    tracing::debug!(%error, "ignoring transient fullcone UDP recv error");
+                    continue;
+                }
                 let fatal = matches!(
                     error.kind(),
                     std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::UnexpectedEof

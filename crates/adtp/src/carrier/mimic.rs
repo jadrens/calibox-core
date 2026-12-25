@@ -12,6 +12,7 @@
 //!   `[8B udphdr + 12B mimic_hdr]` -> `20B tcphdr` in place with
 //!   zero `bpf_skb_adjust_room` and exact RFC 793 / RFC 8200 TCP checksums.
 
+#[cfg(target_os = "linux")]
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
@@ -29,7 +30,9 @@ use socket2::{Domain, Protocol, Socket, Type};
 #[cfg(target_os = "linux")]
 use tokio::net::UdpSocket;
 
-use crate::config::{CarrierOptions, EbpfObject};
+use crate::config::CarrierOptions;
+#[cfg(target_os = "linux")]
+use crate::config::EbpfObject;
 use crate::error::{AdtpError, Result};
 
 #[cfg(target_os = "linux")]
@@ -962,6 +965,7 @@ fn single_frame(payload: &[u8]) -> Option<&[u8]> {
 
 impl MimicCarrier {
     /// Send a packet, or several that shall share the SYN of a new connection.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     async fn send_packets(&self, dst: SocketAddr, mut packets: &[&[u8]]) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         {

@@ -35,8 +35,8 @@ fn is_transient_udp_error(error: &std::io::Error) -> bool {
         return true;
     }
     #[cfg(windows)]
-    if matches!(error.raw_os_error(), Some(10040 | 10055)) {
-        // WSAEMSGSIZE | WSAENOBUFS
+    if matches!(error.raw_os_error(), Some(10040 | 10052 | 10054 | 10055)) {
+        // WSAEMSGSIZE | WSAENETRESET | WSAECONNRESET | WSAENOBUFS
         return true;
     }
     false

@@ -3,6 +3,7 @@ use crate::accounting::Account;
 use anyhow::{Result, ensure};
 use calibox_dns::Resolver;
 use calibox_transport::{Flow, Handler, Stream};
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
 use tokio::time::timeout;

@@ -8,7 +8,7 @@ use tokio::{
     task::JoinSet,
 };
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use super::socket::{udp_recv_buffer_bytes, udp_send_buffer_bytes};
 use super::{
     bind::{BindOptions, HappyEyeballs, interleave_addresses},
@@ -20,7 +20,7 @@ use super::{
 
 // Keep the retry deadline outside the future. A busy UDP branch may repeatedly
 // cancel a concurrent TCP accept in select!, even while the process is out of FDs.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) mod pressure {
     use std::{
         io,
@@ -53,10 +53,18 @@ pub(super) mod pressure {
     }
 
     pub fn record(error: &io::Error) -> bool {
-        if !matches!(
+        #[cfg(unix)]
+        let exhausted = matches!(
             error.raw_os_error(),
             Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
-        ) {
+        );
+        #[cfg(windows)]
+        let exhausted = matches!(
+            error.raw_os_error(),
+            // WSAEMFILE | WSAENOBUFS
+            Some(10024 | 10055)
+        ) || error.kind() == io::ErrorKind::OutOfMemory;
+        if !exhausted {
             return false;
         }
         if RETRY_MS.fetch_max(now_ms() + BACKOFF_MS, Ordering::Relaxed) == 0 {
@@ -70,13 +78,13 @@ pub async fn accept(
     listener: &tokio::net::TcpListener,
 ) -> io::Result<(TcpStream, std::net::SocketAddr)> {
     loop {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if let Some(delay) = pressure::remaining() {
             tokio::time::sleep(delay).await;
             continue;
         }
         match listener.accept().await {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Err(ref e) if pressure::record(e) => continue,
             Ok((stream, addr)) => {
                 apply_tcp_stream_options(&stream);
@@ -103,6 +111,11 @@ pub(super) fn accept_error_is_fatal(error: &io::Error) -> bool {
             libc::EBADF | libc::EINVAL | libc::ENOTSOCK | libc::EOPNOTSUPP | libc::EFAULT
         );
     }
+    #[cfg(windows)]
+    if let Some(code) = error.raw_os_error() {
+        // WSAEBADF | WSAEFAULT | WSAEINVAL | WSAENOTSOCK | WSAEOPNOTSUPP
+        return matches!(code, 10009 | 10014 | 10022 | 10038 | 10045);
+    }
     matches!(
         error.kind(),
         io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData | io::ErrorKind::Unsupported
@@ -110,7 +123,7 @@ pub(super) fn accept_error_is_fatal(error: &io::Error) -> bool {
 }
 
 pub fn check_capacity() -> io::Result<()> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if pressure::remaining().is_some() {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
@@ -199,7 +212,7 @@ pub fn listen_tcp_with_interface(
 }
 
 pub(super) fn record_result<T>(result: io::Result<T>) -> io::Result<T> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if let Err(ref e) = result {
         pressure::record(e);
     }
@@ -367,12 +380,11 @@ pub(super) const fn resolve_udp_buffer_size(configured: usize, preferred: usize)
 }
 
 /// Best-effort SO_RCVBUF / SO_SNDBUF tuning for high-throughput UDP endpoints (e.g. QUIC/HY2).
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn tune_udp_socket<S>(_socket: &S, _preferred: usize) {}
 
-#[cfg(unix)]
-fn tune_udp_buffer_pair(socket: &impl std::os::fd::AsFd, recv_bytes: usize, send_bytes: usize) {
-    let sock = socket2::SockRef::from(socket);
+#[cfg(any(unix, windows))]
+fn tune_udp_buffer_pair(sock: socket2::SockRef<'_>, recv_bytes: usize, send_bytes: usize) {
     if recv_bytes > 0 {
         for &size in &[
             recv_bytes,
@@ -409,24 +421,54 @@ fn tune_udp_buffer_pair(socket: &impl std::os::fd::AsFd, recv_bytes: usize, send
     }
 }
 
-#[cfg(unix)]
-fn apply_default_udp_buffers(socket: &impl std::os::fd::AsFd) {
+#[cfg(any(unix, windows))]
+fn apply_default_udp_buffers(socket: &impl AsSockRef) {
+    let sock = socket.as_sock_ref();
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        super::socket::disable_udp_connreset(sock.as_raw_socket());
+    }
     let rcv = udp_recv_buffer_bytes();
     let snd = udp_send_buffer_bytes();
     if rcv > 0 || snd > 0 {
-        tune_udp_buffer_pair(socket, rcv, snd);
+        tune_udp_buffer_pair(sock, rcv, snd);
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn apply_default_udp_buffers<S>(_socket: &S) {}
 
-/// Best-effort SO_RCVBUF / SO_SNDBUF tuning for high-throughput UDP endpoints (e.g. QUIC/HY2).
 #[cfg(unix)]
-pub fn tune_udp_socket(socket: &impl std::os::fd::AsFd, preferred: usize) {
+trait AsSockRef: std::os::fd::AsFd + Sized {
+    fn as_sock_ref(&self) -> socket2::SockRef<'_> {
+        socket2::SockRef::from(self)
+    }
+}
+#[cfg(unix)]
+impl<T: std::os::fd::AsFd> AsSockRef for T {}
+
+#[cfg(windows)]
+trait AsSockRef: std::os::windows::io::AsSocket + Sized {
+    fn as_sock_ref(&self) -> socket2::SockRef<'_> {
+        socket2::SockRef::from(self)
+    }
+}
+#[cfg(windows)]
+impl<T: std::os::windows::io::AsSocket> AsSockRef for T {}
+
+/// Best-effort SO_RCVBUF / SO_SNDBUF tuning for high-throughput UDP endpoints (e.g. QUIC/HY2).
+#[cfg(any(unix, windows))]
+pub fn tune_udp_socket<'s>(socket: impl Into<socket2::SockRef<'s>>, preferred: usize) {
+    let sock = socket.into();
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        super::socket::disable_udp_connreset(sock.as_raw_socket());
+    }
     let rcv = resolve_udp_buffer_size(udp_recv_buffer_bytes(), preferred);
     let snd = resolve_udp_buffer_size(udp_send_buffer_bytes(), preferred);
-    tune_udp_buffer_pair(socket, rcv, snd);
+    tune_udp_buffer_pair(sock, rcv, snd);
 }
 
 /// Create and protect an egress socket before connect or the first send.
@@ -443,7 +485,7 @@ pub fn udp_socket(bind: impl std::net::ToSocketAddrs) -> io::Result<std::net::Ud
 pub fn udp_socket_with_bind(is_ipv4: bool, bind: &BindOptions) -> io::Result<std::net::UdpSocket> {
     check_capacity()?;
     let local_addr = bind.local_udp_addr(is_ipv4)?;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let domain = if is_ipv4 {
             socket2::Domain::IPV4
@@ -464,7 +506,7 @@ pub fn udp_socket_with_bind(is_ipv4: bool, bind: &BindOptions) -> io::Result<std
         socket.set_nonblocking(true)?;
         Ok(socket.into())
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let socket = record_result(std::net::UdpSocket::bind(local_addr))?;
         mark_with_bind(&socket, bind)?;
@@ -484,7 +526,7 @@ pub fn std_udp_listener_with_interface(
     interface: Option<&str>,
 ) -> io::Result<std::net::UdpSocket> {
     check_capacity()?;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let domain = socket2::Domain::for_address(address);
         let socket = record_result(socket2::Socket::new(
@@ -503,7 +545,7 @@ pub fn std_udp_listener_with_interface(
         socket.set_nonblocking(true)?;
         Ok(socket.into())
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = reuse_addr;
         let socket = record_result(std::net::UdpSocket::bind(address))?;

@@ -46,7 +46,7 @@ mod monitor {
                 .contains(&ip)
         }
 
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(any(target_os = "linux", target_os = "android", windows))]
         pub(super) fn replace_local_ips(&self, ips: HashSet<IpAddr>) {
             *self.local_ips.write().unwrap_or_else(|e| e.into_inner()) = ips;
         }
@@ -69,6 +69,12 @@ mod monitor {
                 let refreshed = collect_ifaddrs_ips();
                 if !refreshed.is_empty() {
                     *self.local_ips.write().unwrap_or_else(|e| e.into_inner()) = refreshed;
+                }
+            }
+            #[cfg(windows)]
+            {
+                if let Some((refreshed, _)) = windows_watch::snapshot_windows_state() {
+                    self.replace_local_ips(refreshed);
                 }
             }
             let next = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
@@ -142,7 +148,14 @@ mod monitor {
         {
             return (collect_ifaddrs_ips(), None);
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            if let Some((ips, fp)) = windows_watch::snapshot_windows_state() {
+                return (ips, Some(hash(&fp)));
+            }
+            return (base_loopback_ips(), None);
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             (base_loopback_ips(), None)
         }
@@ -157,6 +170,379 @@ mod monitor {
     fn spawn_platform_watcher() {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         linux_watch::spawn();
+        #[cfg(windows)]
+        windows_watch::spawn();
+    }
+
+    #[cfg(windows)]
+    mod windows_watch {
+        use super::{NetMonitor, base_loopback_ips};
+        use std::{
+            collections::{BTreeMap, BTreeSet, HashSet},
+            ffi::c_void,
+            net::{IpAddr, Ipv4Addr, Ipv6Addr},
+            sync::{Condvar, Mutex},
+            time::{Duration, Instant},
+        };
+        use windows_sys::Win32::{
+            Foundation::{ERROR_BUFFER_OVERFLOW, HANDLE, NO_ERROR},
+            NetworkManagement::{
+                IpHelper::{
+                    FreeMibTable, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+                    GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, GetIpForwardTable2,
+                    IF_TYPE_SOFTWARE_LOOPBACK, IP_ADAPTER_ADDRESSES_LH, MIB_IPFORWARD_ROW2,
+                    MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE,
+                    MIB_UNICASTIPADDRESS_ROW, NotifyIpInterfaceChange, NotifyRouteChange2,
+                    NotifyUnicastIpAddressChange,
+                },
+                Ndis::IF_OPER_STATUS,
+            },
+            Networking::WinSock::{
+                AF_INET, AF_INET6, AF_UNSPEC, IpDadStatePreferred, SOCKADDR_IN, SOCKADDR_IN6,
+                SOCKADDR_INET,
+            },
+            System::{
+                SystemInformation::GetTickCount64, WindowsProgramming::QueryUnbiasedInterruptTime,
+            },
+        };
+
+        const DEBOUNCE: Duration = Duration::from_millis(150);
+        const IDLE_POLL: Duration = Duration::from_millis(2000);
+        const SUSPEND_JUMP_MS: i64 = 5000;
+
+        #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+        pub(super) struct PhysicalFingerprint {
+            links: BTreeMap<u32, i32>,
+            addrs: BTreeSet<(u32, IpAddr, u8)>,
+            routes: BTreeSet<(u16, u32, u8, Option<IpAddr>, Option<IpAddr>, u32)>,
+        }
+
+        struct MibTableGuard(*mut MIB_IPFORWARD_TABLE2);
+        impl Drop for MibTableGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: pointer was returned by GetIpForwardTable2.
+                    unsafe { FreeMibTable(self.0.cast()) };
+                }
+            }
+        }
+
+        fn wide_ptr_to_string(ptr: *const u16) -> String {
+            if ptr.is_null() {
+                return String::new();
+            }
+            let mut len = 0usize;
+            // SAFETY: Windows guarantees NUL-terminated UTF-16 strings in IP_ADAPTER_ADDRESSES_LH.
+            while unsafe { *ptr.add(len) } != 0 {
+                len += 1;
+            }
+            let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+            String::from_utf16_lossy(slice)
+        }
+
+        fn is_virtual_adapter(friendly_name: &str, description: &str) -> bool {
+            let desc_lower = description.to_ascii_lowercase();
+            if desc_lower.contains("wintun") {
+                return true;
+            }
+            let name_lower = friendly_name.to_ascii_lowercase();
+            name_lower.starts_with("calibox")
+                || name_lower.starts_with("wintun")
+                || name_lower.starts_with("utun")
+                || name_lower.starts_with("tun")
+        }
+
+        fn sockaddr_to_ip(
+            sa: *const windows_sys::Win32::Networking::WinSock::SOCKADDR,
+        ) -> Option<IpAddr> {
+            if sa.is_null() {
+                return None;
+            }
+            // SAFETY: `sa` points to a live SOCKADDR whose `sa_family` determines layout.
+            let family = unsafe { (*sa).sa_family };
+            match family {
+                AF_INET => {
+                    // SAFETY: AF_INET guarantees SOCKADDR_IN layout.
+                    let sin = unsafe { &*(sa.cast::<SOCKADDR_IN>()) };
+                    let addr = unsafe { sin.sin_addr.S_un.S_addr };
+                    Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(addr))))
+                }
+                AF_INET6 => {
+                    // SAFETY: AF_INET6 guarantees SOCKADDR_IN6 layout.
+                    let sin6 = unsafe { &*(sa.cast::<SOCKADDR_IN6>()) };
+                    let bytes = unsafe { sin6.sin6_addr.u.Byte };
+                    Some(IpAddr::V6(Ipv6Addr::from(bytes)).to_canonical())
+                }
+                _ => None,
+            }
+        }
+
+        fn sockaddr_inet_to_ip(si: &SOCKADDR_INET) -> Option<(u16, IpAddr)> {
+            // SAFETY: `si_family` identifies the active union variant.
+            let family = unsafe { si.si_family };
+            match family {
+                AF_INET => {
+                    let addr = unsafe { si.Ipv4.sin_addr.S_un.S_addr };
+                    Some((AF_INET, IpAddr::V4(Ipv4Addr::from(u32::from_be(addr)))))
+                }
+                AF_INET6 => {
+                    let bytes = unsafe { si.Ipv6.sin6_addr.u.Byte };
+                    Some((AF_INET6, IpAddr::V6(Ipv6Addr::from(bytes)).to_canonical()))
+                }
+                _ => None,
+            }
+        }
+
+        pub(super) fn snapshot_windows_state() -> Option<(HashSet<IpAddr>, PhysicalFingerprint)> {
+            let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+            let mut size: u32 = 16 * 1024;
+            for _ in 0..4 {
+                // Use u64 backing to satisfy pointer alignment for IP_ADAPTER_ADDRESSES_LH.
+                let mut aligned: Vec<u64> = vec![0u64; (size as usize).div_ceil(8)];
+                let ptr = aligned.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+                // SAFETY: `aligned` is 8-byte aligned and holds at least `size` writable bytes.
+                let status = unsafe {
+                    GetAdaptersAddresses(AF_UNSPEC as u32, flags, std::ptr::null(), ptr, &mut size)
+                };
+                if status == NO_ERROR {
+                    let mut ips = base_loopback_ips();
+                    let mut fp = PhysicalFingerprint::default();
+
+                    let mut cur = ptr as *const IP_ADAPTER_ADDRESSES_LH;
+                    while !cur.is_null() {
+                        // SAFETY: `cur` points into `aligned`, valid until end of this block.
+                        let adapter = unsafe { &*cur };
+                        let if_index = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
+                        let friendly = wide_ptr_to_string(adapter.FriendlyName);
+                        let desc = wide_ptr_to_string(adapter.Description);
+                        let is_physical = adapter.IfType != IF_TYPE_SOFTWARE_LOOPBACK
+                            && !is_virtual_adapter(&friendly, &desc)
+                            && if_index != 0;
+                        if is_physical {
+                            let status_val: IF_OPER_STATUS = adapter.OperStatus;
+                            fp.links.insert(if_index, status_val);
+                        }
+
+                        let mut ua: *const windows_sys::Win32::NetworkManagement::IpHelper::IP_ADAPTER_UNICAST_ADDRESS_LH =
+                            adapter.FirstUnicastAddress;
+                        while !ua.is_null() {
+                            // SAFETY: valid node in FirstUnicastAddress list.
+                            let node = unsafe { &*ua };
+                            if let Some(ip) = sockaddr_to_ip(node.Address.lpSockaddr) {
+                                ips.insert(ip);
+                                if is_physical && node.DadState == IpDadStatePreferred {
+                                    fp.addrs.insert((if_index, ip, node.OnLinkPrefixLength));
+                                }
+                            }
+                            ua = node.Next;
+                        }
+                        cur = adapter.Next as *const _;
+                    }
+
+                    // Query routing table for default/gateway routes on physical adapters.
+                    let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+                    // SAFETY: writes newly allocated table pointer on NO_ERROR.
+                    if unsafe { GetIpForwardTable2(AF_UNSPEC, &mut table) } == NO_ERROR
+                        && !table.is_null()
+                    {
+                        let _guard = MibTableGuard(table);
+                        // SAFETY: `table` contains `NumEntries` initialized MIB_IPFORWARD_ROW2 entries.
+                        let count = unsafe { (*table).NumEntries } as usize;
+                        let rows =
+                            unsafe { std::slice::from_raw_parts((*table).Table.as_ptr(), count) };
+                        for row in rows {
+                            if !fp.links.contains_key(&row.InterfaceIndex) {
+                                continue;
+                            }
+                            let prefix_len = row.DestinationPrefix.PrefixLength;
+                            let dst = sockaddr_inet_to_ip(&row.DestinationPrefix.Prefix);
+                            let gw = sockaddr_inet_to_ip(&row.NextHop)
+                                .map(|(_, ip)| ip)
+                                .filter(|ip| !ip.is_unspecified());
+                            if prefix_len == 0 || gw.is_some() {
+                                let (family, dst_ip) = match dst {
+                                    Some((f, ip)) => (f, Some(ip)),
+                                    None => (AF_UNSPEC, None),
+                                };
+                                fp.routes.insert((
+                                    family,
+                                    row.InterfaceIndex,
+                                    prefix_len,
+                                    dst_ip,
+                                    gw,
+                                    row.Metric,
+                                ));
+                            }
+                        }
+                    }
+
+                    return Some((ips, fp));
+                }
+                if status != ERROR_BUFFER_OVERFLOW {
+                    return None;
+                }
+            }
+            None
+        }
+
+        struct NotifySignal {
+            state: Mutex<(bool, bool)>,
+            cv: Condvar,
+        }
+
+        impl NotifySignal {
+            fn trigger(&self, addr_touched: bool, topo_candidate: bool) {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.0 |= addr_touched;
+                guard.1 |= topo_candidate;
+                self.cv.notify_one();
+            }
+        }
+
+        unsafe extern "system" fn on_iface_change(
+            ctx: *const c_void,
+            _row: *const MIB_IPINTERFACE_ROW,
+            _kind: MIB_NOTIFICATION_TYPE,
+        ) {
+            if !ctx.is_null() {
+                // SAFETY: `ctx` points to leaked static NotifySignal.
+                unsafe { &*(ctx.cast::<NotifySignal>()) }.trigger(true, true);
+            }
+        }
+
+        unsafe extern "system" fn on_addr_change(
+            ctx: *const c_void,
+            _row: *const MIB_UNICASTIPADDRESS_ROW,
+            _kind: MIB_NOTIFICATION_TYPE,
+        ) {
+            if !ctx.is_null() {
+                // SAFETY: `ctx` points to leaked static NotifySignal.
+                unsafe { &*(ctx.cast::<NotifySignal>()) }.trigger(true, true);
+            }
+        }
+
+        unsafe extern "system" fn on_route_change(
+            ctx: *const c_void,
+            _row: *const MIB_IPFORWARD_ROW2,
+            _kind: MIB_NOTIFICATION_TYPE,
+        ) {
+            if !ctx.is_null() {
+                // SAFETY: `ctx` points to leaked static NotifySignal.
+                unsafe { &*(ctx.cast::<NotifySignal>()) }.trigger(false, true);
+            }
+        }
+
+        fn suspend_offset_ms() -> i64 {
+            // SAFETY: GetTickCount64 is infallible.
+            let tick_ms = unsafe { GetTickCount64() } as i64;
+            let mut unbiased_100ns: u64 = 0;
+            // SAFETY: valid writable u64 pointer.
+            if unsafe { QueryUnbiasedInterruptTime(&mut unbiased_100ns) } != 0 {
+                let unbiased_ms = (unbiased_100ns / 10_000) as i64;
+                tick_ms.saturating_sub(unbiased_ms)
+            } else {
+                0
+            }
+        }
+
+        pub(super) fn spawn() {
+            let signal: &'static NotifySignal = Box::leak(Box::new(NotifySignal {
+                state: Mutex::new((false, false)),
+                cv: Condvar::new(),
+            }));
+            let ctx = std::ptr::from_ref(signal).cast::<c_void>();
+            let mut h_iface: HANDLE = std::ptr::null_mut();
+            let mut h_addr: HANDLE = std::ptr::null_mut();
+            let mut h_route: HANDLE = std::ptr::null_mut();
+            // SAFETY: callbacks and `ctx` live for the process lifetime; initialnotification=false.
+            let rc_iface = unsafe {
+                NotifyIpInterfaceChange(AF_UNSPEC, Some(on_iface_change), ctx, false, &mut h_iface)
+            };
+            let rc_addr = unsafe {
+                NotifyUnicastIpAddressChange(
+                    AF_UNSPEC,
+                    Some(on_addr_change),
+                    ctx,
+                    false,
+                    &mut h_addr,
+                )
+            };
+            let rc_route = unsafe {
+                NotifyRouteChange2(AF_UNSPEC, Some(on_route_change), ctx, false, &mut h_route)
+            };
+            if rc_iface != NO_ERROR || rc_addr != NO_ERROR || rc_route != NO_ERROR {
+                tracing::debug!(
+                    rc_iface,
+                    rc_addr,
+                    rc_route,
+                    "one or more iphlpapi network change notifications failed to register"
+                );
+            }
+            let _ = std::thread::Builder::new()
+                .name("calibox-net-watch".into())
+                .spawn(move || run_loop(signal));
+        }
+
+        fn run_loop(signal: &'static NotifySignal) {
+            let mut last_fp = snapshot_windows_state()
+                .map(|(ips, fp)| {
+                    NetMonitor::get().replace_local_ips(ips);
+                    fp
+                })
+                .unwrap_or_default();
+            let mut last_suspend_ms = suspend_offset_ms();
+            let mut debounce_until: Option<Instant> = None;
+
+            loop {
+                let wait_dur = match debounce_until {
+                    Some(deadline) => deadline
+                        .saturating_duration_since(Instant::now())
+                        .clamp(Duration::from_millis(1), IDLE_POLL),
+                    None => IDLE_POLL,
+                };
+                let (addr_touched, topo_candidate) = {
+                    let guard = signal.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let (mut guard, _) = signal
+                        .cv
+                        .wait_timeout_while(guard, wait_dur, |st| !st.0 && !st.1)
+                        .unwrap_or_else(|e| e.into_inner());
+                    let taken = *guard;
+                    *guard = (false, false);
+                    taken
+                };
+
+                if addr_touched && let Some((ips, _)) = snapshot_windows_state() {
+                    NetMonitor::get().replace_local_ips(ips);
+                }
+
+                if topo_candidate && debounce_until.is_none() {
+                    debounce_until = Some(Instant::now() + DEBOUNCE);
+                }
+
+                let now_suspend = suspend_offset_ms();
+                let slept = now_suspend.saturating_sub(last_suspend_ms) >= SUSPEND_JUMP_MS;
+                if slept {
+                    last_suspend_ms = now_suspend;
+                }
+
+                let debounce_ready = debounce_until.is_some_and(|d| Instant::now() >= d);
+                if slept || debounce_ready {
+                    debounce_until = None;
+                    if let Some((ips, next_fp)) = snapshot_windows_state() {
+                        NetMonitor::get().replace_local_ips(ips);
+                        if slept {
+                            last_fp = next_fp;
+                            NetMonitor::get().notify_changed("sleep-wake");
+                        } else if next_fp != last_fp {
+                            last_fp = next_fp;
+                            NetMonitor::get().notify_changed("topology-change");
+                        }
+                    } else if slept {
+                        NetMonitor::get().notify_changed("sleep-wake");
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]

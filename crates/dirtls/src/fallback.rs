@@ -2,10 +2,11 @@
 
 use crate::proxy_protocol;
 use anyhow::{Context, Result, ensure};
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::{
     io,
     net::SocketAddr,
-    path::PathBuf,
     pin::Pin,
     task::{Context as TaskContext, Poll},
     time::{Duration, Instant},

@@ -203,6 +203,7 @@ pub struct Engine {
     data_dir: std::path::PathBuf,
     perf: calibox_config::ResolvedPerf,
     relay_buffer_size: usize,
+    #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
     splice_pipe_size: usize,
     groups: Arc<Groups>,
     nodes: Arc<HashMap<String, Arc<dyn Handler>>>,

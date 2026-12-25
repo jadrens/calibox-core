@@ -170,15 +170,23 @@ pub(crate) fn apply_unprivileged_policy(
     let mut warnings = Vec::new();
     let mut mutated = false;
 
-    // 1. TPROXY inbounds require CAP_NET_ADMIN.
-    if !caps.net_admin {
+    // 1. TPROXY inbounds require Linux/Android kernel support and CAP_NET_ADMIN.
+    if !caps.can_tproxy() {
         let mut kept = Vec::with_capacity(cfg.inbounds.len());
         for inbound in cfg.inbounds.drain(..) {
             if inbound.node.kind == "tproxy" {
+                let (reason, req_cap) = if !caps.linux_tproxy {
+                    (
+                        "Linux/Android transparent socket support (IP_TRANSPARENT) is unavailable on this platform",
+                        "linux_tproxy",
+                    )
+                } else {
+                    ("CAP_NET_ADMIN is unavailable", "CAP_NET_ADMIN")
+                };
                 match policy.tproxy {
                     TproxyPrivilegePolicy::Error => {
                         bail!(
-                            "inbound '{}' uses type 'tproxy' which requires CAP_NET_ADMIN; run with privilege or set config.on-unprivileged.tproxy: skip",
+                            "inbound '{}' uses type 'tproxy' which cannot run here ({reason}); set config.on-unprivileged.tproxy: skip",
                             inbound.node.name
                         );
                     }
@@ -190,13 +198,11 @@ pub(crate) fn apply_unprivileged_policy(
                             "priv.tproxy.skip",
                             "tproxy",
                             format!("inbound:{name}"),
-                            ["CAP_NET_ADMIN"],
+                            [req_cap],
                             "skip",
                             Some(listen),
                             None,
-                            format!(
-                                "inbound '{name}' (tproxy) skipped because CAP_NET_ADMIN is unavailable"
-                            ),
+                            format!("inbound '{name}' (tproxy) skipped because {reason}"),
                         ));
                         continue;
                     }
@@ -864,7 +870,7 @@ pub(crate) fn apply_unprivileged_policy(
         }
     }
 
-    // 5. Socket binding (`interface-name` -> SO_BINDTODEVICE, `routing-mark` -> SO_MARK).
+    // 5. Socket binding (`interface-name` -> SO_BINDTODEVICE / IP_UNICAST_IF, `routing-mark` -> SO_MARK).
     for (scope, node) in cfg
         .inbounds
         .iter_mut()
@@ -872,7 +878,7 @@ pub(crate) fn apply_unprivileged_policy(
         .chain(cfg.outbounds.iter_mut().map(|o| ("outbound", o)))
     {
         if let Some(iface) = node.interface_name.clone()
-            && !caps.net_raw
+            && !caps.can_bind_interface
         {
             match policy.socket_bind {
                 SocketBindPrivilegePolicy::Error => {
@@ -902,12 +908,20 @@ pub(crate) fn apply_unprivileged_policy(
         }
         if let Some(mark) = node.routing_mark
             && mark != 0
-            && !caps.net_admin
+            && !caps.can_routing_mark()
         {
+            let (reason, req_cap) = if !caps.linux_so_mark {
+                (
+                    "SO_MARK is supported only on Linux and Android",
+                    "linux_so_mark",
+                )
+            } else {
+                ("CAP_NET_ADMIN is unavailable", "CAP_NET_ADMIN")
+            };
             match policy.socket_bind {
                 SocketBindPrivilegePolicy::Error => {
                     bail!(
-                        "{scope} '{}' sets routing-mark {mark} (SO_MARK) which requires CAP_NET_ADMIN; set config.on-unprivileged.socket-bind: ignore",
+                        "{scope} '{}' sets routing-mark {mark} which cannot be applied ({reason}); set config.on-unprivileged.socket-bind: ignore",
                         node.name
                     );
                 }
@@ -918,12 +932,12 @@ pub(crate) fn apply_unprivileged_policy(
                         "priv.socket_bind.ignore_mark",
                         "socket-bind",
                         format!("{scope}:{}", node.name),
-                        ["CAP_NET_ADMIN"],
+                        [req_cap],
                         "ignore",
                         Some(format!("routing-mark={mark}")),
                         None,
                         format!(
-                            "{scope} '{}' ignored routing-mark {mark} because CAP_NET_ADMIN is unavailable",
+                            "{scope} '{}' ignored routing-mark {mark} because {reason}",
                             node.name
                         ),
                     ));
@@ -932,7 +946,7 @@ pub(crate) fn apply_unprivileged_policy(
         }
     }
     if let Some(iface) = cfg.dns.interface_name.clone()
-        && !caps.net_raw
+        && !caps.can_bind_interface
     {
         match policy.socket_bind {
             SocketBindPrivilegePolicy::Error => {
@@ -1025,13 +1039,13 @@ pub(crate) fn apply_unprivileged_policy(
             .map(|i| ("inbound", &mut i.node))
             .chain(cfg.outbounds.iter_mut().map(|o| ("outbound", o)))
         {
-            if !node.tcp_congestion_requires_ebpf() {
+            if !node.has_tcp_congestion() {
                 continue;
             }
             match policy.tcp_cc {
                 TcpCcPrivilegePolicy::Error => {
                     bail!(
-                        "{scope} '{}' configures eBPF TCP congestion control which requires Linux kernel eBPF support; set config.on-unprivileged.tcp-cc: kernel-default",
+                        "{scope} '{}' configures per-socket tcp-congestion which requires Linux/Android TCP_CONGESTION support; set config.on-unprivileged.tcp-cc: kernel-default",
                         node.name
                     );
                 }
@@ -1042,17 +1056,56 @@ pub(crate) fn apply_unprivileged_policy(
                             "priv.tcp_cc.kernel_default",
                             "tcp-cc",
                             format!("{scope}:{}", node.name),
-                            ["linux_kernel_ebpf"],
+                            ["linux_tcp_cc"],
                             "kernel-default",
-                            Some("tcp-congestion (eBPF)".to_owned()),
+                            Some("tcp-congestion".to_owned()),
                             Some("kernel-default".to_owned()),
                             format!(
-                                "{scope} '{}' cleared eBPF tcp-congestion and fell back to kernel default because Linux kernel eBPF is unavailable",
+                                "{scope} '{}' cleared tcp-congestion and fell back to system default because per-socket TCP_CONGESTION is unavailable",
                                 node.name
                             ),
                         ));
                     }
                 }
+            }
+        }
+    }
+
+    // 8. Warn early on non-Linux hosts when `direct-lab` enables `syn-bait` with `fail-open: false`.
+    if !caps.linux_kernel_ebpf {
+        for node in &cfg.outbounds {
+            if node.kind != "direct-lab" {
+                continue;
+            }
+            let syn_bait_fail_closed = match node.option("syn-bait") {
+                Some(serde_json::Value::Bool(true)) => true,
+                Some(serde_json::Value::Object(map)) => {
+                    let enabled = map
+                        .get("enable")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(true);
+                    let fail_open = map
+                        .get("fail-open")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    enabled && !fail_open
+                }
+                _ => false,
+            };
+            if syn_bait_fail_closed {
+                warnings.push(RuntimeWarning::privilege(
+                    "priv.syn_bait.unsupported",
+                    "syn-bait",
+                    format!("outbound:{}", node.name),
+                    ["linux_kernel_ebpf"],
+                    "warn",
+                    Some("syn-bait (fail-open: false)".to_owned()),
+                    None,
+                    format!(
+                        "outbound '{}' enables direct-lab syn-bait (fail-open: false), which requires Linux eBPF and will fail at dial time on this platform",
+                        node.name
+                    ),
+                ));
             }
         }
     }
@@ -1671,6 +1724,113 @@ route: ['MATCH,DIRECT']
             h_warns
                 .iter()
                 .any(|w| w.code == "priv.port.conflict_skip" && w.target == "dns")
+        );
+    }
+
+    #[test]
+    fn windows_privilege_boundaries_tproxy_bind_mark_tcp_cc_and_syn_bait() {
+        let win_admin = Capabilities::from_windows_elevation(true, false);
+        let win_user = Capabilities::from_windows_elevation(false, false);
+
+        // Elevated Windows still skips Linux-only tproxy under degrade and errors under default error.
+        let tproxy_yaml = r#"
+config:
+  on-unprivileged:
+    default: degrade
+inbounds:
+  - { name: mixed-in, type: mixed, listen: 127.0.0.1:7890 }
+  - { name: tproxy-in, type: tproxy, listen: 127.0.0.1:7893 }
+route: ['MATCH,DIRECT']
+"#;
+        let mut cfg_tproxy_ok = parse_cfg(tproxy_yaml);
+        let warns = apply_unprivileged_policy(&mut cfg_tproxy_ok, &win_admin).unwrap();
+        assert_eq!(cfg_tproxy_ok.inbounds.len(), 1);
+        assert!(warns.iter().any(|w| w.code == "priv.tproxy.skip"));
+        let mut cfg_tproxy_err =
+            parse_cfg(&tproxy_yaml.replace("default: degrade", "default: error"));
+        assert!(apply_unprivileged_policy(&mut cfg_tproxy_err, &win_admin).is_err());
+
+        // Non-elevated Windows keeps interface-name (IP_UNICAST_IF needs no elevation),
+        // while elevated Windows rejects/degrades routing-mark (no SO_MARK on Windows).
+        let bind_yaml = r#"
+inbounds:
+  - { name: mixed-in, type: mixed, listen: 127.0.0.1:7890 }
+outbounds:
+  - { name: direct-wlan, type: direct, interface-name: "WLAN" }
+route: ['MATCH,direct-wlan']
+"#;
+        let mut cfg_wlan = parse_cfg(bind_yaml);
+        let wlan_warns = apply_unprivileged_policy(&mut cfg_wlan, &win_user).unwrap();
+        assert!(wlan_warns.is_empty());
+        assert_eq!(
+            cfg_wlan.outbounds[0].interface_name.as_deref(),
+            Some("WLAN")
+        );
+
+        let mark_yaml = r#"
+inbounds:
+  - { name: mixed-in, type: mixed, listen: 127.0.0.1:7890 }
+outbounds:
+  - { name: direct-mark, type: direct, routing-mark: 100 }
+route: ['MATCH,direct-mark']
+"#;
+        assert!(apply_unprivileged_policy(&mut parse_cfg(mark_yaml), &win_admin).is_err());
+        let mut cfg_mark_ok = parse_cfg(&mark_yaml.replace(
+            "inbounds:",
+            "config: { on-unprivileged: { socket-bind: ignore } }\ninbounds:",
+        ));
+        let mark_warns = apply_unprivileged_policy(&mut cfg_mark_ok, &win_admin).unwrap();
+        assert!(cfg_mark_ok.outbounds[0].routing_mark.is_none());
+        assert!(
+            mark_warns
+                .iter()
+                .any(|w| w.code == "priv.socket_bind.ignore_mark")
+        );
+
+        // Windows catches `prefer: kernel` tcp-congestion as well as eBPF.
+        let cc_yaml = r#"
+inbounds:
+  - { name: mixed-in, type: mixed, listen: 127.0.0.1:7890 }
+outbounds:
+  - name: direct-cc
+    type: direct
+    tcp-congestion: { algorithm: bbr, prefer: kernel }
+route: ['MATCH,direct-cc']
+"#;
+        assert!(apply_unprivileged_policy(&mut parse_cfg(cc_yaml), &win_admin).is_err());
+        let mut cfg_cc_ok = parse_cfg(&cc_yaml.replace(
+            "inbounds:",
+            "config: { on-unprivileged: { tcp-cc: kernel-default } }\ninbounds:",
+        ));
+        let cc_warns = apply_unprivileged_policy(&mut cfg_cc_ok, &win_admin).unwrap();
+        assert!(!cfg_cc_ok.outbounds[0].has_tcp_congestion());
+        assert!(
+            cc_warns
+                .iter()
+                .any(|w| w.code == "priv.tcp_cc.kernel_default")
+        );
+
+        // Windows emits a non-fatal warning for fail-closed direct-lab syn-bait.
+        let syn_bait_yaml = r#"
+inbounds:
+  - { name: mixed-in, type: mixed, listen: 127.0.0.1:7890 }
+outbounds:
+  - { name: lab, type: direct-lab, syn-bait: true }
+  - { name: lab-open, type: direct-lab, syn-bait: { fail-open: true } }
+route: ['MATCH,lab']
+"#;
+        let sb_warns = apply_unprivileged_policy(&mut parse_cfg(syn_bait_yaml), &win_user).unwrap();
+        assert_eq!(
+            sb_warns
+                .iter()
+                .filter(|w| w.code == "priv.syn_bait.unsupported")
+                .count(),
+            1
+        );
+        assert!(
+            sb_warns
+                .iter()
+                .any(|w| w.code == "priv.syn_bait.unsupported" && w.target == "outbound:lab")
         );
     }
 }

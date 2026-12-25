@@ -21,6 +21,9 @@ pub struct Capabilities {
     /// Per-socket `TCP_CONGESTION` exists. Missing algorithms fall back per connection.
     pub linux_tcp_cc: bool,
     pub linux_ftcp_tun: bool,
+    pub linux_tproxy: bool,
+    pub linux_so_mark: bool,
+    pub can_bind_interface: bool,
     pub icmp_dgram: bool,
     pub inherited_tun_fd: bool,
 }
@@ -37,6 +40,9 @@ impl Capabilities {
             linux_kernel_ebpf: true,
             linux_tcp_cc: true,
             linux_ftcp_tun: true,
+            linux_tproxy: true,
+            linux_so_mark: true,
+            can_bind_interface: true,
             icmp_dgram: true,
             inherited_tun_fd: false,
         }
@@ -53,6 +59,9 @@ impl Capabilities {
             linux_kernel_ebpf: cfg!(target_os = "linux"),
             linux_tcp_cc: cfg!(any(target_os = "linux", target_os = "android")),
             linux_ftcp_tun: cfg!(target_os = "linux"),
+            linux_tproxy: cfg!(any(target_os = "linux", target_os = "android")),
+            linux_so_mark: cfg!(any(target_os = "linux", target_os = "android")),
+            can_bind_interface: false,
             icmp_dgram: false,
             inherited_tun_fd,
         }
@@ -74,6 +83,9 @@ impl Capabilities {
             linux_kernel_ebpf: cfg!(target_os = "linux"),
             linux_tcp_cc: cfg!(any(target_os = "linux", target_os = "android")),
             linux_ftcp_tun: cfg!(target_os = "linux"),
+            linux_tproxy: cfg!(any(target_os = "linux", target_os = "android")),
+            linux_so_mark: cfg!(any(target_os = "linux", target_os = "android")),
+            can_bind_interface: (mask & (1u64 << CAP_NET_RAW)) != 0,
             icmp_dgram,
             inherited_tun_fd,
         }
@@ -91,6 +103,9 @@ impl Capabilities {
             linux_kernel_ebpf: false,
             linux_tcp_cc: false,
             linux_ftcp_tun: false,
+            linux_tproxy: false,
+            linux_so_mark: false,
+            can_bind_interface: is_root,
             icmp_dgram,
             inherited_tun_fd,
         }
@@ -109,6 +124,10 @@ impl Capabilities {
             linux_kernel_ebpf: false,
             linux_tcp_cc: false,
             linux_ftcp_tun: false,
+            linux_tproxy: false,
+            linux_so_mark: false,
+            // Winsock `IP_UNICAST_IF` / `IPV6_UNICAST_IF` does not require Administrator.
+            can_bind_interface: true,
             icmp_dgram: false,
             inherited_tun_fd,
         }
@@ -125,6 +144,9 @@ impl Capabilities {
             linux_kernel_ebpf: false,
             linux_tcp_cc: false,
             linux_ftcp_tun: false,
+            linux_tproxy: false,
+            linux_so_mark: false,
+            can_bind_interface: false,
             icmp_dgram: false,
             inherited_tun_fd,
         }
@@ -192,6 +214,14 @@ impl Capabilities {
 
     pub const fn can_open_tun(&self) -> bool {
         self.inherited_tun_fd || (self.net_admin && self.tun_device)
+    }
+
+    pub const fn can_tproxy(&self) -> bool {
+        self.linux_tproxy && self.net_admin
+    }
+
+    pub const fn can_routing_mark(&self) -> bool {
+        self.linux_so_mark && self.net_admin
     }
 
     pub const fn can_icmp_direct(&self) -> bool {
@@ -430,6 +460,11 @@ mod tests {
         assert!(!standard.tun_device);
         assert!(!standard.linux_kernel_ebpf);
         assert!(!standard.linux_ftcp_tun);
+        assert!(!standard.linux_tproxy);
+        assert!(!standard.linux_so_mark);
+        assert!(standard.can_bind_interface);
+        assert!(!standard.can_tproxy());
+        assert!(!standard.can_routing_mark());
         assert!(!standard.icmp_dgram);
         assert!(!standard.can_open_tun());
         assert!(!standard.can_icmp_direct());
@@ -442,6 +477,11 @@ mod tests {
         assert!(!elevated.bpf);
         assert!(!elevated.linux_kernel_ebpf);
         assert!(!elevated.linux_ftcp_tun);
+        assert!(!elevated.linux_tproxy);
+        assert!(!elevated.linux_so_mark);
+        assert!(elevated.can_bind_interface);
+        assert!(!elevated.can_tproxy());
+        assert!(!elevated.can_routing_mark());
         assert!(elevated.can_open_tun());
         assert!(elevated.can_icmp_direct());
 

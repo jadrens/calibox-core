@@ -16,7 +16,9 @@ use bytes::Bytes;
 use tokio::sync::Notify;
 
 use fastopen::Cookies;
-pub(crate) use fastopen::{Tfo, forget_losses, parse_options};
+pub(crate) use fastopen::forget_losses;
+#[cfg(target_os = "linux")]
+pub(crate) use fastopen::{Tfo, parse_options};
 use flow::{Endpoint, Flow, Outgoing, Peers, Role, Segment, Verdict};
 use segment::Header;
 
