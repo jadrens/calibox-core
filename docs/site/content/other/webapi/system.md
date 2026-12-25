@@ -64,7 +64,7 @@ Clash API 没有 `/warnings` 和 `/network/changed`．
 | --- | --- |
 | `code` | 告警的固定标识，见下表 |
 | `severity` | 始终为 `warning` |
-| `feature` | `privileged-port`、`tproxy`、`tun`、`system-proxy`、`socket-bind`、`icmp`、`tcp-cc`、`adtp-ftcp-mimic`、`adtp-ftcp-tun` 或 `adtp-ftcp-raw` |
+| `feature` | `privileged-port`、`tproxy`、`tun`、`system-proxy`、`socket-bind`、`icmp`、`tcp-cc`、`adtp-ftcp-driver`、`adtp-ftcp-tun` 或 `adtp-ftcp-raw` |
 | `target` | 涉及的对象：`inbound:<name>`、`outbound:<name>`、`api`、`dns`，或 `proxy.tun` 等选项 |
 | `required-caps` | 可以解决问题的 Linux 能力，或 `/dev/net/tun`．可能为空 |
 | `action` | 核心采取的处理，如 `remap`、`skip`、`disable`、`ignore` 或 `fallback-udp` |

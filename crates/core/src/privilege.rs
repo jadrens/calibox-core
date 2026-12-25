@@ -176,7 +176,7 @@ impl Capabilities {
         }
     }
 
-    pub const fn can_adtp_ftcp_mimic(&self) -> bool {
+    pub const fn can_adtp_ftcp_driver(&self) -> bool {
         self.linux_kernel_ebpf && self.bpf && self.net_admin
     }
 
@@ -366,7 +366,7 @@ mod tests {
     #[test]
     fn capability_helpers_distinguish_modes() {
         let mut caps = Capabilities::unprivileged(false);
-        assert!(!caps.can_adtp_ftcp_mimic());
+        assert!(!caps.can_adtp_ftcp_driver());
         assert!(!caps.can_adtp_ftcp_tun());
         assert!(!caps.can_open_tun());
         assert!(!caps.can_icmp_direct());
@@ -378,7 +378,7 @@ mod tests {
         assert!(caps.can_open_tun());
 
         let all = Capabilities::all();
-        assert!(all.can_adtp_ftcp_mimic());
+        assert!(all.can_adtp_ftcp_driver());
         assert!(all.can_adtp_ftcp_tun());
         assert!(all.can_adtp_ftcp_raw());
         assert!(all.can_open_tun());
@@ -415,7 +415,7 @@ mod tests {
         assert!(!root.linux_ftcp_tun);
         assert!(root.can_open_tun());
         assert!(root.can_icmp_direct());
-        assert!(!root.can_adtp_ftcp_mimic());
+        assert!(!root.can_adtp_ftcp_driver());
         assert!(!root.can_adtp_ftcp_tun());
         assert!(!root.can_adtp_ftcp_raw());
     }

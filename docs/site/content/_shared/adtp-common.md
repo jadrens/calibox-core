@@ -103,9 +103,13 @@ FEC 参数．可选．仅用于 `fec` 模式．
 
 ADTP 的初始 MTU 与最大 MTU．默认为 `{ initial: 1380, max: 1460 }`．`initial` 至少为 `1200`，`max` 最大为 `9000`．
 
-**`ebpf-iface` / `ebpf-object`**: `string`
+**`driver-type`**: `string`
 
-eBPF 挂载的网卡与 eBPF 对象．可选．仅用于 `adtp-ftcp-mimic`．省略网卡时按路由探测，eBPF 对象默认为 `built-in`．
+用哪种内核驱动构造 Fake-TCP．可选值为 `default` 和 `ebpf`．默认为 `default`，由 calibox 选择，目前即 `ebpf`．仅用于 `adtp-ftcp-driver`．
+
+**`driver-iface` / `ebpf-object`**: `string`
+
+驱动挂载的网卡与 eBPF 对象．可选．仅用于 `adtp-ftcp-driver`．省略网卡时按路由探测，eBPF 对象默认为 `built-in`．
 
 **`tun-name` / `tun-ip`**: `string`
 

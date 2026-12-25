@@ -44,8 +44,9 @@ max-rate-bps: 0                       # 发送速率上限，字节每秒，0 �
 mtu:                                  # ADTP 的包长
   initial: 1380                       # 至少 1200．默认：1380
   max: 1460                           # 最大 9000．默认：1460
-# ebpf-iface: eth0                    # 仅用于 adtp-ftcp-mimic．默认：按路由选择
-# ebpf-object: built-in               # 仅用于 adtp-ftcp-mimic．默认：built-in
+# driver-type: default                # 仅用于 adtp-ftcp-driver．default | ebpf．默认：default
+# driver-iface: eth0                  # 仅用于 adtp-ftcp-driver．默认：按路由选择
+# ebpf-object: built-in               # 仅用于 adtp-ftcp-driver．默认：built-in
 # tun-name: adtp0                     # 仅用于 adtp-ftcp-tun．默认：自动选择
 # tun-ip: '100.127.250.1/30'          # 仅用于 adtp-ftcp-tun．默认：空闲的 100.127.x.1/30
 max-streams: 256                      # 每个连接的流数．默认：256

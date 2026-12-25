@@ -19,7 +19,7 @@ config:
   #   default: error                             # error | degrade．用于以下未设置的字段．默认：error
   #   privileged-port: error                     # error | skip | 'x + 10000' | 对象．默认：同 default
   #   adtp-ftcp: error                           # error | fallback-udp | fallback-tcp | disable．默认：同 default
-  #   adtp-ftcp-mimic:                           # 此对象，或上一行的值．默认：同 adtp-ftcp
+  #   adtp-ftcp-driver:                          # 此对象，或上一行的值．默认：同 adtp-ftcp
   #     action: fallback-udp                     # 必填
   #     port: 'x + 1000'                         # 新端口．默认：端口不变
   #   adtp-ftcp-tun: fallback-tcp                # 同上．默认：同 adtp-ftcp
@@ -158,7 +158,7 @@ config:
       formula: "x < 100 ? x + 10000 : x + 1000"
       on-conflict: error
     adtp-ftcp: fallback-udp
-    adtp-ftcp-mimic:
+    adtp-ftcp-driver:
       action: fallback-udp
       port: "x + 1000"
     adtp-ftcp-tun: fallback-tcp
@@ -192,7 +192,7 @@ config:
 
 `on-conflict` 决定新端口在配置中已被使用时如何处理：`error`（默认）或 `skip`．
 
-**`adtp-ftcp` / `adtp-ftcp-mimic` / `adtp-ftcp-tun` / `adtp-ftcp-raw`**: `string` | `object`
+**`adtp-ftcp` / `adtp-ftcp-driver` / `adtp-ftcp-tun` / `adtp-ftcp-raw`**: `string` | `object`
 
 缺少 `CAP_BPF`、`CAP_NET_ADMIN`、`CAP_NET_RAW` 或 `/dev/net/tun`，或运行在非 Linux 平台时，如何处理 ADTP Fake-TCP．`adtp-ftcp` 是另外三项共同的默认值．
 

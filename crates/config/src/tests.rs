@@ -520,7 +520,7 @@ fn adtp_inbounds_reserve_carrier_ports_and_resolve_ebpf_object() {
     let parse = |yaml: &str| Config::parse(Path::new("/etc/calibox/cfg.yaml"), yaml);
 
     // VLESS over adtp-udp shares port with TCP VLESS (UDP vs TCP);
-    // adtp-ftcp-mimic resolves custom ebpf-object paths while preserving 'built-in'.
+    // adtp-ftcp-driver resolves custom ebpf-object paths while preserving 'built-in'.
     let ok = parse(
         r#"
 inbounds:
@@ -534,14 +534,14 @@ inbounds:
     type: vless
     listen: '[::]:54447'
     transport:
-      type: adtp-ftcp-mimic
+      type: adtp-ftcp-driver
       config:
         ebpf-object: ./bpf/adtp_mimic.o
   - name: vless-mimic-builtin
     type: vless
     listen: '[::]:54448'
     transport:
-      type: adtp-ftcp-mimic
+      type: adtp-ftcp-driver
       config:
         ebpf-object: built-in
 route: ['MATCH,DIRECT']
@@ -938,7 +938,7 @@ fn h1_node_server_port_and_host_if_missing() {
         "name": "adtp-only-addr",
         "type": "vless",
         "transport": {
-            "type": "adtp-ftcp-mimic",
+            "type": "adtp-ftcp-driver",
             "config": { "server-addr": "198.51.100.10:443" }
         }
     }));
@@ -984,7 +984,7 @@ fn h1_node_outer_tls_reality_and_protocol_encryption() {
         "name": "vless-adtp-inner-tls",
         "type": "vless",
         "transport": {
-            "type": "adtp-ftcp-mimic",
+            "type": "adtp-ftcp-driver",
             "config": { "tls": { "server-name": "example.com" }, "reality": true }
         }
     }));
@@ -998,7 +998,7 @@ fn h1_node_outer_tls_reality_and_protocol_encryption() {
         json!({"name": "c", "type": "vless", "transport": {"type": "reality-vision"}}),
         json!({"name": "d", "type": "vless", "transport": {"type": "dirtls-reality-vision"}}),
         json!({"name": "e", "type": "vless", "transport": {"type": "xhttp", "config": {"tls": {"server-name": "a.test"}}}}),
-        json!({"name": "f", "type": "vless", "tls": true, "transport": {"type": "adtp-ftcp-mimic"}}),
+        json!({"name": "f", "type": "vless", "tls": true, "transport": {"type": "adtp-ftcp-driver"}}),
         json!({"name": "g", "type": "vless", "security": {"type": "reality"}}),
     ] {
         let n = node_from_json(val);
@@ -1056,7 +1056,7 @@ fn h1_node_outer_tls_reality_and_protocol_encryption() {
             "name": format!("{kind}-{cipher}"),
             "type": kind,
             "cipher": cipher,
-            "transport": { "type": "adtp-ftcp-mimic" }
+            "transport": { "type": "adtp-ftcp-driver" }
         }));
         assert_eq!(
             n.has_transport_or_protocol_encryption(),
@@ -1434,7 +1434,7 @@ inbounds:
     type: ss2022
     listen: '0.0.0.0:8443'
     transport:
-      type: adtp-ftcp-mimic
+      type: adtp-ftcp-driver
       config:
         perf:
           stream-window: 2097152

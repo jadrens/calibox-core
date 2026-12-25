@@ -64,7 +64,7 @@ Lists functions that were turned off or changed because the core lacks a privile
 | --- | --- |
 | `code` | Fixed identifier of the warning, see below |
 | `severity` | Always `warning` |
-| `feature` | `privileged-port`, `tproxy`, `tun`, `system-proxy`, `socket-bind`, `icmp`, `tcp-cc`, `adtp-ftcp-mimic`, `adtp-ftcp-tun` or `adtp-ftcp-raw` |
+| `feature` | `privileged-port`, `tproxy`, `tun`, `system-proxy`, `socket-bind`, `icmp`, `tcp-cc`, `adtp-ftcp-driver`, `adtp-ftcp-tun` or `adtp-ftcp-raw` |
 | `target` | What it concerns: `inbound:<name>`, `outbound:<name>`, `api`, `dns` or an option such as `proxy.tun` |
 | `required-caps` | Linux capabilities that would solve it, or `/dev/net/tun`. Can be empty |
 | `action` | What the core did, such as `remap`, `skip`, `disable`, `ignore` or `fallback-udp` |

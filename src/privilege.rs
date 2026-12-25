@@ -40,7 +40,7 @@ fn inbound_transports(inbound: &Inbound) -> (bool, bool) {
     match inbound.node.adtp_transport_type() {
         Some("adtp-udp") => return (false, true),
         Some("adtp-udp-obfs") => return (false, true),
-        Some("adtp-ftcp-mimic") => return (true, true),
+        Some("adtp-ftcp-driver") => return (true, true),
         Some("adtp-ftcp-tun" | "adtp-ftcp-raw") => return (true, false),
         _ => {}
     }
@@ -174,7 +174,7 @@ fn remap_privileged_port(orig: u16, policy: &PrivilegedPortPolicy) -> Result<Opt
 
 fn adtp_required_caps(transport: &str) -> &'static [&'static str] {
     match transport {
-        "adtp-ftcp-mimic" => &["CAP_BPF", "CAP_NET_ADMIN"],
+        "adtp-ftcp-driver" => &["CAP_BPF", "CAP_NET_ADMIN"],
         "adtp-ftcp-tun" => &["CAP_NET_ADMIN", "/dev/net/tun"],
         "adtp-ftcp-raw" => &["CAP_NET_RAW", "CAP_NET_ADMIN"],
         _ => &[],
@@ -186,7 +186,7 @@ fn adtp_policy_for<'a>(
     policy: &'a ResolvedOnUnprivileged,
 ) -> Option<&'a AdtpFtcpPolicy> {
     match transport {
-        "adtp-ftcp-mimic" => Some(&policy.adtp_ftcp_mimic),
+        "adtp-ftcp-driver" => Some(&policy.adtp_ftcp_driver),
         "adtp-ftcp-tun" => Some(&policy.adtp_ftcp_tun),
         "adtp-ftcp-raw" => Some(&policy.adtp_ftcp_raw),
         _ => None,
@@ -195,7 +195,7 @@ fn adtp_policy_for<'a>(
 
 fn can_run_adtp_transport(transport: &str, caps: &Capabilities) -> bool {
     match transport {
-        "adtp-ftcp-mimic" => caps.can_adtp_ftcp_mimic(),
+        "adtp-ftcp-driver" => caps.can_adtp_ftcp_driver(),
         "adtp-ftcp-tun" => caps.can_adtp_ftcp_tun(),
         "adtp-ftcp-raw" => caps.can_adtp_ftcp_raw(),
         _ => true,
@@ -309,7 +309,7 @@ pub(crate) fn apply_unprivileged_policy(
         }
     }
 
-    // 2. ADTP Fake-TCP carriers (`adtp-ftcp-mimic` / `-tun` / `-raw`) on outbounds and inbounds.
+    // 2. ADTP Fake-TCP carriers (`adtp-ftcp-driver` / `-tun` / `-raw`) on outbounds and inbounds.
     for node in &mut cfg.outbounds {
         let Some(transport) = node.adtp_transport_type().map(str::to_owned) else {
             continue;
@@ -1169,14 +1169,14 @@ outbounds:
     port: 443
     uuid: 11111111-1111-1111-1111-111111111111
     transport:
-      type: adtp-ftcp-mimic
+      type: adtp-ftcp-driver
 route: ['MATCH,node-mimic']
 "#,
         );
         let err = apply_unprivileged_policy(&mut cfg, &Capabilities::unprivileged(false))
             .unwrap_err()
             .to_string();
-        assert!(err.contains("adtp-ftcp-mimic"));
+        assert!(err.contains("adtp-ftcp-driver"));
         assert!(err.contains("on-unprivileged"));
 
         // Full caps passes with zero warnings.
@@ -1194,7 +1194,7 @@ route: ['MATCH,node-mimic']
 config:
   on-unprivileged:
     default: error
-    adtp-ftcp-mimic:
+    adtp-ftcp-driver:
       action: fallback-udp
       port: "x + 1000"
 inbounds:
@@ -1206,9 +1206,9 @@ outbounds:
     port: 443
     uuid: 11111111-1111-1111-1111-111111111111
     transport:
-      type: adtp-ftcp-mimic
+      type: adtp-ftcp-driver
       config:
-        ebpf-iface: eth0
+        driver-iface: eth0
         ebpf-object: built-in
 route: ['MATCH,node-mimic']
 "#,
@@ -1280,7 +1280,7 @@ route: ['MATCH,node-raw']
         let mut cfg = raw("adtp-ftcp-raw: disable");
         apply_unprivileged_policy(&mut cfg, &caps).unwrap();
         assert!(cfg.outbounds[0].disabled_reason().is_some());
-        let err = apply_unprivileged_policy(&mut raw("adtp-ftcp-mimic: disable"), &caps)
+        let err = apply_unprivileged_policy(&mut raw("adtp-ftcp-driver: disable"), &caps)
             .unwrap_err()
             .to_string();
         assert!(
@@ -1303,7 +1303,7 @@ outbounds:
     cipher: aes-128-gcm
     password: secret
     transport:
-      type: adtp-ftcp-mimic
+      type: adtp-ftcp-driver
 route: ['MATCH,node-mimic']
 "#,
         );
@@ -1408,7 +1408,7 @@ route: ['MATCH,DIRECT']
             r#"
 config:
   on-unprivileged:
-    adtp-ftcp-mimic:
+    adtp-ftcp-driver:
       action: fallback-tcp
       port: "x + 1000"
 inbounds:
@@ -1419,7 +1419,7 @@ inbounds:
     users:
       - { name: u1, uuid: 11111111-1111-1111-1111-111111111111 }
     transport:
-      type: adtp-ftcp-mimic
+      type: adtp-ftcp-driver
 outbounds:
   - name: plain-vless-out
     type: vless
@@ -1427,7 +1427,7 @@ outbounds:
     port: 443
     uuid: 11111111-1111-1111-1111-111111111111
     transport:
-      type: adtp-ftcp-mimic
+      type: adtp-ftcp-driver
 route: ['MATCH,plain-vless-out']
 "#,
         );
@@ -1459,7 +1459,7 @@ route: ['MATCH,plain-vless-out']
             r#"
 config:
   on-unprivileged:
-    adtp-ftcp-mimic:
+    adtp-ftcp-driver:
       action: fallback-tcp
       port: "x + 1000"
 inbounds:
@@ -1470,7 +1470,7 @@ outbounds:
     cipher: aes-128-gcm
     password: secret
     transport:
-      type: adtp-ftcp-mimic
+      type: adtp-ftcp-driver
       config:
         server-addr: "198.51.100.7:8443"
 route: ['MATCH,ss-adtp']
@@ -1499,7 +1499,7 @@ config:
   on-unprivileged:
     default: degrade
     privileged-port: "x + 10000"
-    adtp-ftcp-mimic:
+    adtp-ftcp-driver:
       action: fallback-udp
       port: "x + 1000"
 inbounds:
@@ -1510,7 +1510,7 @@ inbounds:
     cipher: aes-128-gcm
     password: secret
     transport:
-      type: adtp-ftcp-mimic
+      type: adtp-ftcp-driver
 route: ['MATCH,DIRECT']
 "#,
         );
@@ -1539,7 +1539,7 @@ config:
     privileged-port:
       formula: "x + 10000"
       on-conflict: skip
-    adtp-ftcp-mimic:
+    adtp-ftcp-driver:
       action: fallback-udp
       port: "x + 7447"
 inbounds:
@@ -1550,7 +1550,7 @@ inbounds:
     cipher: aes-128-gcm
     password: secret
     transport:
-      type: adtp-ftcp-mimic
+      type: adtp-ftcp-driver
 route: ['MATCH,DIRECT']
 "#,
         );
