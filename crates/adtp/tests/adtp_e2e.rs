@@ -23,6 +23,9 @@ use calibox_adtp::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
+#[path = "adtp_e2e/multipath.rs"]
+mod multipath;
+
 const TEST_PSK: [u8; 32] = [0x42; 32];
 
 fn base_server_config(addr: SocketAddr) -> ServerConfig {
