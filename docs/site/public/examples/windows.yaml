@@ -1,0 +1,183 @@
+# calibox-core Windows 10/11 configuration example.
+#
+# Validate with:
+#   calibox-core.exe --check -c examples/windows.yaml
+#
+# Notes:
+# - All user-space protocols (VLESS/DirTLS/REALITY, Hysteria 2 with UDP BBR/Brutal,
+#   Shadowsocks/SS2022, WireGuard, Tailscale, ADTP-UDP, direct-lab split/QUIC evasion),
+#   proxy groups, Fake-IP DNS, LuaJIT rules, WinINET system-proxy, PROCESS-NAME/PATH
+#   lookups, and unprivileged ICMP echo work natively on Windows.
+# - Linux-only kernel features (eBPF per-socket tcp-congestion, adtp-ftcp-driver/tun/raw,
+#   direct-lab syn-bait, tproxy, TUN mixed/system stacks, enable-auto-redirect, SO_MARK,
+#   UID/GID rules) are unavailable on Windows; see `config.on-unprivileged` if sharing a
+#   configuration file across Linux and Windows.
+
+config:
+  mode: rule
+  log-level: info
+  # data-dir: C:\ProgramData\calibox
+  # on-unprivileged:
+  #   default: degrade
+  #   tproxy: skip
+  #   socket-bind: ignore
+  #   tcp-cc: kernel-default
+  #   adtp-ftcp: fallback-udp
+
+api:
+  enable: true
+  listen: 127.0.0.1:9090
+
+dns:
+  enable: true
+  listen: 127.0.0.1:1053
+  enable-ipv6: true
+  mode: fake-ip
+  # enable-dns-hijack: true
+  fake-ip:
+    mode: random
+    ipv4-range: ['198.18.0.0/15']
+    ipv6-range: ['fc00::/18']
+  fake-ip-filter:
+    - '+.lan'
+    - '+.local'
+    - 'localhost.ptlogin2.qq.com'
+  ns:
+    - 'https://1.1.1.1/dns-query'
+    - 'quic://dns.adguard-dns.com:853'
+
+inbounds:
+  - name: local-mixed
+    type: mixed
+    listen: 127.0.0.1:7890
+
+proxy:
+  # WinINET HKCU system proxy (automatically restored on exit or crash recovery).
+  system-proxy:
+    inbound: local-mixed
+
+  # Wintun Layer-3 TUN (requires Administrator privileges and official signed wintun.dll
+  # placed next to calibox-core.exe or in System32).
+  # Uses native iphlpapi routes (no netsh.exe), SetInterfaceDnsSettings (Win10 1809+),
+  # and a dynamic WFP session (FWPM_SESSION_FLAG_DYNAMIC) blocking non-Wintun port-53 leaks.
+  # tun:
+  #   inbound: local-mixed
+  #   device: calibox0
+  #   stack: smoltcp
+  #   mtu: 1500
+  #   addresses: ['172.19.0.1/30', 'fdfe:dcba:9876::1/126']
+  #   enable-auto-route: true
+  #   enable-strict-route: true
+  #   forward-icmp: direct
+  #   route-exclude-address:
+  #     - 192.168.0.0/16
+  #     - 10.0.0.0/8
+
+outbounds:
+  - name: DIRECT
+    type: direct
+    # Optional Windows friendly adapter alias (UTF-16 via ConvertInterfaceAliasToLuid):
+    # interface-name: "WLAN"
+
+  - name: REJECT
+    type: reject
+
+  - name: vless-reality
+    type: vless
+    server: example.com
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    transport:
+      type: reality-vision
+      config:
+        flow: xtls-rprx-vision-udp443
+        server-name: example.com
+        public-key: MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI
+        short-id: '01234567'
+
+  - name: hy2-node
+    type: hy2
+    server: example.com
+    port: 443
+    password: replace-with-your-password
+    tls:
+      server-name: example.com
+    # Userspace UDP BBR/Brutal works natively on Windows:
+    quic:
+      congestion: bbr
+      bbr-profile: aggressive
+
+  - name: ss-node
+    type: ss
+    server: example.com
+    port: 8388
+    cipher: aes-128-gcm
+    password: replace-with-your-password
+
+  - name: ss-adtp
+    type: ss
+    server: example.com
+    port: 8443
+    cipher: aes-128-gcm
+    password: replace-with-your-password
+    transport:
+      type: adtp-udp
+
+  - name: direct-split
+    type: direct-lab
+    tls-record-clienthello-split:
+      enable: true
+      position: sni-mid
+    quic-crypto-split:
+      enable: true
+      position: sni-mid
+
+groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - AUTO
+      - FALLBACK
+      - LB
+      - vless-reality
+      - hy2-node
+      - ss-node
+      - ss-adtp
+      - DIRECT
+
+  - name: AUTO
+    type: url-test
+    proxies:
+      - vless-reality
+      - hy2-node
+      - ss-node
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    tolerance: 50
+
+  - name: FALLBACK
+    type: fallback
+    proxies:
+      - vless-reality
+      - hy2-node
+      - ss-adtp
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+
+  - name: LB
+    type: load-balance
+    strategy: consistent-hashing
+    proxies:
+      - vless-reality
+      - hy2-node
+      - ss-node
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+
+route:
+  - PROCESS-NAME,chrome.exe,PROXY
+  - PROCESS-NAME,Code.exe,PROXY
+  - DOMAIN-SUFFIX,local,DIRECT
+  - DST-IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - DST-IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - MATCH,PROXY

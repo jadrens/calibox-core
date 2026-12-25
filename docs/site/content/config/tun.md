@@ -34,7 +34,7 @@ proxy:
     # forward-icmp: blackhole                         # blackhole | local | direct | 网卡名．默认：blackhole
     # max-tcp-sessions: 8192                          # 0：不限．默认：8192
     # max-udp-sessions: 2048                          # 0：不限．默认：2048
-  # system-proxy:                                     # 仅支持 GNOME．默认：不设置
+  # system-proxy:                                     # 支持 Linux (GNOME) 与 Windows (WinINET)．默认：不设置
   #   inbound: local-mixed                            # http、socks5 或 mixed 入站．必填
 ```
 
@@ -137,11 +137,18 @@ proxy:
     inbound: local-mixed
 ```
 
-通过 `gsettings` 设置 GNOME 的系统代理．仅支持 Linux，在其他系统上会报错．正常退出时恢复原设置．
+通过 `gsettings`（Linux GNOME）或 HKCU WinINET 注册表（Windows）设置系统代理．正常退出时自动恢复原设置；Windows 额外将原配置写入 `<data-dir>/.system-proxy-backup.json`，进程异常崩溃后下次启动自动恢复．
 
 **`inbound`**: `string`
 
 系统代理指向的本地入站名称．必填．入站类型只能是 `http`、`socks5` 或 `mixed`．
+
+## Windows Wintun 说明
+
+- 需以管理员权限运行，并将官方签名的 `wintun.dll` 放在 `calibox-core.exe` 同目录（回退查找 `%SystemRoot%\System32\wintun.dll`），不会从当前工作目录加载．
+- 仅支持 `stack: smoltcp`、`enable-auto-route`、`enable-strict-route` 和 `route-exclude-address`；路由与接口跃点数（`Metric=1`）直接通过 `iphlpapi` 管理，不调用 `netsh.exe`，启动时自动清扫上次崩溃残留的分流默认路由．
+- 启用 `dns.enable` 或 `dns.enable-dns-hijack` 时，通过动态加载的 `SetInterfaceDnsSettings`（Windows 10 1809+）配置 Wintun 网卡 DNS 并在退出时清除；启用 `enable-dns-hijack` 时还会开启 WFP 动态会话（`FWPM_SESSION_FLAG_DYNAMIC`），阻断非 Wintun 网卡的 53 端口 SMHNR 泄漏（进程崩溃时由内核自动销毁规则）．
+- `forward-icmp: direct` 通过 `IcmpSendEcho2Ex` / `Icmp6SendEcho2` 实现，无需管理员权限．
 
 ## 协议栈与路由表 2026
 

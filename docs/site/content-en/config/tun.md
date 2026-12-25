@@ -34,7 +34,7 @@ proxy:
     # forward-icmp: blackhole                         # blackhole | local | direct | an interface. Default: blackhole
     # max-tcp-sessions: 8192                          # 0: unlimited. Default: 8192
     # max-udp-sessions: 2048                          # 0: unlimited. Default: 2048
-  # system-proxy:                                     # GNOME only. Default: not set
+  # system-proxy:                                     # Linux (GNOME) and Windows (WinINET). Default: not set
   #   inbound: local-mixed                            # An http, socks5 or mixed inbound. Required
 ```
 
@@ -135,11 +135,18 @@ proxy:
     inbound: local-mixed
 ```
 
-Sets the GNOME system proxy through `gsettings`. Only available on Linux; other systems report an error. The previous settings are restored on a clean exit.
+Sets the system proxy through `gsettings` (Linux GNOME) or HKCU WinINET registry settings (Windows). Previous settings are restored on a clean exit. On Windows, the previous snapshot is also saved to `<data-dir>/.system-proxy-backup.json` and restored on the next startup after a crash.
 
 **`inbound`**: `string`
 
 The name of the inbound to use as the system proxy. Required. It must be an `http`, `socks5` or `mixed` inbound.
+
+## Windows Wintun Notes
+
+- Requires Administrator privileges and the official signed `wintun.dll` placed next to `calibox-core.exe` (falling back to `%SystemRoot%\System32\wintun.dll`); the current working directory is never searched.
+- Only `stack: smoltcp`, `enable-auto-route`, `enable-strict-route`, and `route-exclude-address` are supported. Routes and interface metric (`Metric=1`) are managed directly via `iphlpapi` without `netsh.exe`, and orphaned split-default routes from an unclean exit are swept on startup.
+- When `dns.enable` or `dns.enable-dns-hijack` is enabled, Wintun adapter DNS is configured via dynamically resolved `SetInterfaceDnsSettings` (Windows 10 1809+) and cleared on exit. With `enable-dns-hijack`, a dynamic WFP session (`FWPM_SESSION_FLAG_DYNAMIC`) blocks non-Wintun port-53 SMHNR leaks and is automatically removed by the kernel if the process exits or crashes.
+- `forward-icmp: direct` uses `IcmpSendEcho2Ex` / `Icmp6SendEcho2` and does not require Administrator privileges.
 
 ## Stacks & Table 2026
 

@@ -135,6 +135,40 @@ jobs:
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
           cargo check --target aarch64-linux-android --locked
 
+  # Native Windows MSVC build, cross-platform tests, and example check.
+  windows:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ilammy/setup-nasm@v1
+      - name: Install Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows
+          save-if: ${{ github.ref_name == 'main' }}
+      - name: Check
+        run: cargo check --bin calibox-core --features tsubasa,flight-recorder --locked
+      - name: Test
+        run: >-
+          cargo test --lib --locked
+          -p calibox-transport
+          -p calibox-windows
+          -p calibox-tun
+          -p calibox-config
+          -p calibox-route
+          -p calibox-group
+          -p calibox-dns
+          -p calibox-proxy
+          -p calibox-webapi
+      - name: Windows example
+        run: cargo run --bin calibox-core --locked -- --check -c examples/windows.yaml
+
   # Every test counts. Fix a test that fails at random instead of repeating or skipping it.
   test:
     needs: changes

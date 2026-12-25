@@ -6,7 +6,7 @@ sidebar_position: 1
 # Command Line
 
 ```sh
-calibox-core [-c config.yaml] [-d workdir] [-ext-ctl addr] [--check]
+calibox-core [-c config.yaml] [-d workdir] [-ext-ctl addr] [--check] [--service] [--service-name name]
 calibox-core convert [options] [input]
 ```
 
@@ -20,6 +20,8 @@ Without options, `calibox-core` runs in the foreground and reads `config.yaml` f
 | `-d <dir>` | Working directory. It must already exist. |
 | `-ext-ctl <addr>` | Address of the [WebAPI](/docs/other/webapi/). |
 | `-t`, `--check` | Validate the configuration and exit. |
+| `--service` | Run as a Windows Service via SCM (Windows only). |
+| `--service-name <name>` | Service name used with `--service`. Default value is `calibox-core`. |
 | `-v`, `-V`, `--version` | Print the version and exit. |
 | `-h`, `--help` | Print the usage and exit. |
 
@@ -108,7 +110,8 @@ What is left out is reported on stderr in `warning:` lines. If no supported node
 | Signal | Action |
 | --- | --- |
 | `SIGHUP` | Reload the configuration file (Unix only). If the new file is invalid, the error is logged and the current configuration stays in use. Ignored if the TUN device comes from the host system. |
-| `SIGTERM`, `SIGINT` (`Ctrl+C`) | Shut down. |
+| `PARAMCHANGE` | Reload the configuration file in Windows Service mode (`sc.exe control calibox-core paramchange`). |
+| `SIGTERM`, `SIGINT` (`Ctrl+C`) | Shut down. On Windows this also handles `Ctrl+Break`, console close, logoff, and shutdown events. |
 
 ```sh
 kill -HUP "$(pidof calibox-core)"
