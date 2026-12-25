@@ -993,14 +993,36 @@ dns:                                            # 内置 Fake-IP DNS 服务与�
 #   max-entries: 500                            # 内存/抓包库最多保留的会话条数（1..=10000，默认 500）
 #   max-body-size: 65536                        # 单条请求或响应体记录截断字节上限（0..=4194304，默认 64 KiB）
 
-groups:                                         # 策略组列表（默认选首项，支持嵌套引用，禁止循环依赖）
+groups:                                         # 策略组列表（支持嵌套引用，禁止循环依赖）
   - name: default                               # 策略组名称（供 route 规则或其他策略组引用）
-    type: select                                # 策略组类型：select（手动/API 切换选择组，持久态存入 select.db）
+    type: select                                # 策略组类型：select | url-test | fallback | load-balance | dialer
     switch-behavior: reset-conn                 # 切换节点时的连接处理策略：reset-conn（默认，断开旧连接）| keep-conn（保留旧连接）| trans-conn（尝试平滑迁移）
     proxies: [DIRECT, REJECT]                   # 候选出站或子策略组列表（非空）
+  # - name: auto                                # [可选] 自动测速选择组（定期测速并选中延迟最低的可用成员）
+  #   type: url-test
+  #   url: https://www.gstatic.com/generate_204 # 探针 URL（默认 https://www.gstatic.com/generate_204）
+  #   interval: 300                             # 测速间隔（秒或时长字符串如 5m，默认 300）
+  #   timeout: 5000                             # 探针超时毫秒（1..=60000，默认 5000）
+  #   tolerance: 50                             # 容差毫秒（默认 0）
+  #   enable-lazy: true                         # 仅在有流量经过时测速（默认 false）
+  #   expected-status: 204                      # 期望 HTTP 状态码或范围（如 200-299/302）
+  #   max-failed-times: 5                       # 连续拨号失败阈值（默认 5）
+  #   proxies: [DIRECT]
+  # - name: fb                                  # [可选] 故障转移回落组（按顺序选第一个可用成员）
+  #   type: fallback
+  #   url: https://www.gstatic.com/generate_204
+  #   interval: 300
+  #   proxies: [DIRECT]
+  # - name: lb                                  # [可选] 负载均衡组
+  #   type: load-balance
+  #   strategy: round-robin                     # round-robin | consistent-hashing | sticky-sessions（默认 round-robin）
+  #   # hash-key: in-user                       # 可选：in-user（仅 consistent-hashing 或 sticky-sessions 可用）
+  #   url: https://www.gstatic.com/generate_204
+  #   interval: 300
+  #   proxies: [DIRECT]
   # - name: pool                                # [可选] 前置拨号器组（供出站 dialer-proxy 与 /dialers 接口切换链路）
   #   type: dialer                              # 策略组类型：dialer（名称禁止为 GLOBAL）
-  #   enable-hidden: true                       # 是否在常规 /proxies 面板隐藏（仅 dialer 组支持，默认 true；false 则公开并参与 select.db 持久化）
+  #   enable-hidden: true                       # 是否在常规 /proxies 面板隐藏（dialer 组默认 true；false 则公开并参与 select.db 持久化）
   #   switch-behavior: reset-conn               # 切换前置拨号节点时的连接处理策略：reset-conn（默认）| keep-conn | trans-conn
   #   proxies: [upstream-socks, DIRECT]         # 候选前置出站节点列表
 

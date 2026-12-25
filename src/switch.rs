@@ -209,7 +209,20 @@ impl SwitchRegistry {
                 });
 
                 if let Some((idx, target_group)) = group_pos {
-                    let Ok(mut new_chains) = groups.chains(target_group) else {
+                    if groups.is_load_balance(target_group) {
+                        let chosen_member = &st.chains[idx - 1];
+                        if groups.is_member_alive(target_group, chosen_member) {
+                            continue;
+                        }
+                    }
+                    let chain_res = if groups.is_load_balance(target_group) {
+                        groups
+                            .chains_for_flow(target_group, calibox_group::FlowKey::default())
+                            .or_else(|_| groups.chains(target_group))
+                    } else {
+                        groups.chains(target_group)
+                    };
+                    let Ok(mut new_chains) = chain_res else {
                         continue;
                     };
                     if idx + 1 < st.chains.len() {

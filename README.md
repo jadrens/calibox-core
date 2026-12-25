@@ -37,7 +37,6 @@ flowchart LR
 **目前的限制**：
 
 - 尚无发布版，需要自行从源码构建
-- 策略组只能手动选择，没有自动测速切换、故障转移和负载均衡
 - 命令行版使用自己的配置格式，不能直接读取 Clash 配置或订阅链接；路由规则的写法与 Clash / mihomo 相近
 
 ## 功能
@@ -48,6 +47,7 @@ flowchart LR
 | **代理协议**（入站和出站） | [Shadowsocks / SS2022](https://jadrens.github.io/calibox-core/zh/docs/protocols/shadowsocks/)、[Hysteria 2](https://jadrens.github.io/calibox-core/zh/docs/protocols/hysteria2/)、[VLESS](https://jadrens.github.io/calibox-core/zh/docs/protocols/dirtls/)、[WireGuard](https://jadrens.github.io/calibox-core/zh/docs/config/outbounds/wireguard/) |
 | **组网**（仅出站） | [Tailscale / Headscale](https://jadrens.github.io/calibox-core/zh/docs/config/outbounds/tailscale/) |
 | **VLESS 传输** | DirTLS、REALITY + Vision（兼容 Xray）、TLS、WebSocket、XHTTP、ADTP |
+| **[策略组](https://jadrens.github.io/calibox-core/zh/docs/config/group/)** | `select`、`url-test`（自动测速）、`fallback`（故障转移）、`load-balance`（轮询 / 一致性哈希 / 粘性会话）、链式 `dialer` |
 | **[路由](https://jadrens.github.io/calibox-core/zh/docs/config/route/)** | 域名、IP、GeoIP / GeoSite、端口、进程、用户等规则，可用 `AND` / `OR` / `NOT` 组合，也可以写 Lua 脚本 |
 | **[DNS](https://jadrens.github.io/calibox-core/zh/docs/config/dns/)** | Fake-IP，上游支持 DoH、DoT、DoQ |
 | **[带宽调度](https://jadrens.github.io/calibox-core/zh/docs/config/qos/)** | 按路由规则分配带宽权重和限速 |

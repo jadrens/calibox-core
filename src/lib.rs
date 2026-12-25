@@ -1318,6 +1318,13 @@ impl reload::Generation for Services {
             stats_engine.run_stats_loop().await;
             Ok(())
         });
+        if engine.has_auto_groups() {
+            let hc_engine = engine.clone();
+            tasks.spawn_auxiliary("group-healthcheck", async move {
+                hc_engine.run_group_healthcheck_loop().await;
+                Ok(())
+            });
+        }
         for (name, server) in servers {
             tasks.spawn_critical(name, server);
         }

@@ -99,7 +99,6 @@ Some parts of the input change:
 | VMess, Trojan and TUIC nodes, gRPC transports, and other things the core does not support | Left out |
 | REALITY without Vision, in Xray and sing-box files | Left out |
 | A node whose upstream hop is left out | Left out too, not dialed directly |
-| Automatic groups (`url-test`, `urltest`, balancers) | `select` groups |
 | TUN settings | Not converted |
 
 What is left out is reported on stderr in `warning:` lines. If no supported node remains, nothing is written and the exit code is `1`.

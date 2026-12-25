@@ -56,6 +56,10 @@ pub trait Control: Send + Sync {
 
     /// 原子校验策略组、成员并切换。
     fn select(&self, group: &str, name: &str) -> Result<(), ControlError>;
+    /// 解除自动策略组（url-test / fallback）的手动固定选择，恢复自动选路。
+    fn unselect(&self, _group: &str) -> Result<(), ControlError> {
+        Err(ControlError::Unsupported)
+    }
     fn dialers(&self, _name: Option<&str>) -> Result<Value, ControlError> {
         Err(ControlError::Unsupported)
     }
@@ -457,6 +461,16 @@ async fn select(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn unselect(
+    State(app): State<App>,
+    Path(group): Path<String>,
+) -> Result<StatusCode, ControlError> {
+    tokio::task::spawn_blocking(move || app.control.unselect(&group))
+        .await
+        .map_err(|_| ControlError::Internal)??;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn dialers(State(app): State<App>) -> Result<Json<Value>, ControlError> {
     app.control.dialers(None).map(Json)
 }
@@ -513,6 +527,7 @@ async fn close_one(
 
 #[derive(Deserialize)]
 pub struct Delay {
+    #[serde(default)]
     pub url: String,
     pub timeout: Option<u64>,
     pub expected: Option<String>,
@@ -913,7 +928,7 @@ pub async fn serve_with_ui(
         .route("/proxies/{name}/delay", get(delay))
         .route("/group", get(groups))
         .route("/group/{name}/delay", get(delay))
-        .route("/proxies/{name}", get(proxy).put(select))
+        .route("/proxies/{name}", get(proxy).put(select).delete(unselect))
         .route(
             "/users",
             get(|State(app): State<App>| async move { Json(json!({"users":app.control.users()})) }),

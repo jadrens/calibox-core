@@ -55,7 +55,7 @@ Outbound nodes. `DIRECT` and `REJECT` are built in and can be overridden by name
 
 **`groups`**: [`list of objects`](/docs/config/group/)
 
-`select` groups for choosing outbounds and `dialer` groups for proxy chains. The default is an empty array.
+`select`, `url-test`, `fallback`, `load-balance`, and `dialer` groups. The default is an empty array.
 
 **`route`**: `list of strings`
 
@@ -1095,14 +1095,36 @@ dns:                                            # Built-in Fake-IP DNS service a
 #   max-entries: 500                            # Max sessions kept in memory / capture store (1..=10000, default 500)
 #   max-body-size: 65536                        # Truncation limit in bytes per recorded request or response body (0..=4194304, default 64 KiB)
 
-groups:                                         # Policy group list (first entry is the default; nested references allowed; circular dependencies forbidden)
+groups:                                         # Policy group list (nested references allowed; circular dependencies forbidden)
   - name: default                               # Group name (referenced by route rules or other groups)
-    type: select                                # Group type: select (manual/API-switched group; persisted state stored in select.db)
+    type: select                                # Group type: select | url-test | fallback | load-balance | dialer
     switch-behavior: reset-conn                 # Existing connection handling on switch: reset-conn (default, close old) | keep-conn (keep old) | trans-conn (attempt smooth transfer)
     proxies: [DIRECT, REJECT]                   # Candidate outbounds or sub-groups (non-empty)
+  # - name: auto                                # [optional] Automatic latency-based selection group
+  #   type: url-test
+  #   url: https://www.gstatic.com/generate_204 # Probe URL (default https://www.gstatic.com/generate_204)
+  #   interval: 300                             # Probe interval in seconds or duration string such as 5m (default 300)
+  #   timeout: 5000                             # Probe timeout in ms (1..=60000, default 5000)
+  #   tolerance: 50                             # Switching tolerance in ms (default 0)
+  #   enable-lazy: true                         # Only probe while traffic hits this group (default false)
+  #   expected-status: 204                      # Accepted HTTP status code or range (e.g. 200-299/302)
+  #   max-failed-times: 5                       # Consecutive dial failures before marking dead (default 5)
+  #   proxies: [DIRECT]
+  # - name: fb                                  # [optional] Failover group (uses the first alive member in order)
+  #   type: fallback
+  #   url: https://www.gstatic.com/generate_204
+  #   interval: 300
+  #   proxies: [DIRECT]
+  # - name: lb                                  # [optional] Load-balancing group
+  #   type: load-balance
+  #   strategy: round-robin                     # round-robin | consistent-hashing | sticky-sessions (default round-robin)
+  #   # hash-key: in-user                       # Optional: in-user (consistent-hashing or sticky-sessions only)
+  #   url: https://www.gstatic.com/generate_204
+  #   interval: 300
+  #   proxies: [DIRECT]
   # - name: pool                                # [optional] Pre-dial dialer group (for outbound dialer-proxy and switching chains via the /dialers API)
   #   type: dialer                              # Group type: dialer (name must not be GLOBAL)
-  #   enable-hidden: true                       # Hide from the regular /proxies panel (dialer groups only, default true; false makes it public and persisted in select.db)
+  #   enable-hidden: true                       # Hide from the regular /proxies panel (default true for dialer; false makes it public and persisted in select.db)
   #   switch-behavior: reset-conn               # Existing connection handling on dialer switch: reset-conn (default) | keep-conn | trans-conn
   #   proxies: [upstream-socks, DIRECT]         # Candidate pre-dial outbound nodes
 

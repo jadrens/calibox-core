@@ -48,7 +48,7 @@ impl DnsRoute {
             Mode::Global => "GLOBAL".to_owned(),
             Mode::Rule => self.router.read().domain_target(domain)?.to_owned(),
         };
-        let node = self.groups.resolve(&target).ok()?;
+        let node = self.groups.resolve_for_domain(&target, domain).ok()?;
         // Requests over QUIC cannot be decrypted.
         let decrypts = |mitm: &Arc<calibox_mitm::MitmRuntime>| {
             mitm.is_active() && mitm.should_intercept(domain)
@@ -88,7 +88,7 @@ impl DnsRoute {
                 }
             }
         };
-        let node = self.groups.resolve(&target)?;
+        let node = self.groups.resolve_for_domain(&target, domain)?;
         if self.reject_nodes.contains(&node) {
             return Ok(QueryRoute::Reject);
         }

@@ -55,7 +55,7 @@ async fn run_controller(
 | `GET /group` | `{"proxies":[...]}`，只列可见策略组 |
 | `GET /dialers`、`GET /dialers/{name}` | `{"dialers":{"出站名":{...}}}` 或单个出站的拨号选择对象 |
 | `PUT /dialers/{name}`、`DELETE /dialers/{name}` | 发送 `{"name":"组名或授权成员"}` 覆盖上游，DELETE 恢复默认值 |
-| `PUT /proxies/{name}` | 用 `{"name":"DIRECT"}` 选择成员（组不存在返回 404，成员无效返回 400）。路径段按 UTF-8 百分号编码，斜杠编码为 `%2F` |
+| `PUT /proxies/{name}`、`DELETE /proxies/{name}` | 用 `{"name":"DIRECT"}` 选择成员（对 `Selector` 持久化，对 `URLTest`/`Fallback` 固定成员，对 `LoadBalance` 返回 400）；`DELETE` 解除 `URLTest`/`Fallback` 的手动固定。组不存在返回 404，成员无效返回 400。路径段按 UTF-8 百分号编码，斜杠编码为 `%2F` |
 | `GET /users` | 全局用户公开统计、额度、活动会话数 |
 | `GET /proxies/{name}/delay`、`GET /group/{name}/delay` | `url` 必填，`timeout` 默认 5000 ms，范围 1–60000，`expected` 可指定状态码或区间。保留最近十次 history，失败记 0；测组时同步写入解析后的叶节点 |
 | `GET /logs`、`GET /memory` | HTTP 流或 WebSocket。日志支持 `level` 过滤（省略时默认取当前运行态 `log-level`），内存提供 `inuse` 和 `oslimit` |
