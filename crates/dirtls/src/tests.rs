@@ -368,7 +368,7 @@ async fn m4_dirtls_respects_socket_tuning_tcp_nodelay_false_on_dial_and_serve() 
     }))?;
     let server = crate::Server::new(inbound)?;
     let bound = server.bind("127.0.0.1:0".parse()?).await?;
-    let crate::BoundListener::Tcp(tcp_listener) = bound else {
+    let calibox_link::Listener::Tcp(tcp_listener) = bound else {
         panic!("expected TCP listener");
     };
     let srv_addr = tcp_listener.local_addr()?;
@@ -384,7 +384,7 @@ async fn m4_dirtls_respects_socket_tuning_tcp_nodelay_false_on_dial_and_serve() 
     assert!(probe_fd.nodelay()?);
     let accepted_rebuilt = TcpStream::from_std(std_sock)?;
     drop(client_conn);
-    let _ = server
+    let _ = std::sync::Arc::new(server)
         .accept(
             accepted_rebuilt,
             peer,
@@ -438,179 +438,5 @@ async fn m4_dirtls_respects_socket_tuning_tcp_nodelay_false_on_dial_and_serve() 
     timeout(Duration::from_secs(5), stream.read_to_end(&mut reply)).await??;
     assert_eq!(reply, b"m4-nodelay-false");
     serve_task.abort();
-    Ok(())
-}
-
-#[test]
-fn l2_dirtls_adtp_preserves_bind_options_across_static_dynamic_and_inbound() -> Result<()> {
-    use calibox_transport::net::BindOptions;
-    use std::net::{Ipv4Addr, SocketAddr};
-
-    let uuid = uuid::Uuid::from_bytes([0x66; 16]).to_string();
-    let psk = "22".repeat(32);
-
-    // 1. Static sync outbound (Fake-TCP mimic with routing_mark + ipv4)
-    let static_mimic_proxy: crate::Proxy = serde_json::from_value(serde_json::json!({
-        "server": "127.0.0.1",
-        "port": 443,
-        "uuid": uuid,
-        "transport": {
-            "type": "adtp-ftcp-driver",
-            "config": { "psk": psk }
-        }
-    }))?;
-    let static_bind = BindOptions::default()
-        .with_ips(Some(Ipv4Addr::LOCALHOST), None)
-        .with_routing_mark(Some(0x1357));
-    let outbound_static =
-        crate::Outbound::new(static_mimic_proxy)?.with_upstream(calibox_transport::Upstream {
-            bind: static_bind.clone(),
-            ..Default::default()
-        })?;
-    let crate::OutboundMode::Standard(std_out) = &outbound_static.mode else {
-        panic!("expected standard outbound");
-    };
-    let Some(crate::VlessAdtpOutbound::Static { cfg, .. }) = &std_out.adtp else {
-        panic!("expected static ADTP outbound");
-    };
-    assert_eq!(cfg.carrier_options().bind, static_bind);
-
-    // 2. Static sync outbound (UDP with interface + routing_mark via prepare helper)
-    let udp_bind = BindOptions::default()
-        .with_interface(Some("eth0"))
-        .with_routing_mark(Some(0x2468));
-    let mut udp_base = calibox_adtp::ClientConfig::default();
-    udp_base.carrier = calibox_adtp::CarrierKind::Udp;
-    let prepared_static = crate::outbound::prepare_vless_adtp_client_config(
-        udp_base,
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 443)),
-        &udp_bind,
-    )?;
-    assert_eq!(prepared_static.carrier_options().bind, udp_bind);
-
-    // 3. Static sync outbound (UDP with only a routing mark)
-    let static_udp_proxy: crate::Proxy = serde_json::from_value(serde_json::json!({
-        "server": "127.0.0.1",
-        "port": 443,
-        "uuid": uuid,
-        "transport": {
-            "type": "adtp-udp",
-            "config": { "psk": psk }
-        }
-    }))?;
-    let mark_only = BindOptions::default().with_routing_mark(Some(0x1234));
-    let out =
-        crate::Outbound::new(static_udp_proxy)?.with_upstream(calibox_transport::Upstream {
-            bind: mark_only.clone(),
-            ..Default::default()
-        })?;
-    let crate::OutboundMode::Standard(std_out) = &out.mode else {
-        panic!("expected standard outbound");
-    };
-    let Some(crate::VlessAdtpOutbound::Static { cfg, .. }) = &std_out.adtp else {
-        panic!("expected static ADTP outbound");
-    };
-    assert_eq!(cfg.carrier_options().bind, mark_only);
-
-    // 4. Dynamic async outbound (hostname + interface + routing_mark)
-    let dyn_udp_proxy: crate::Proxy = serde_json::from_value(serde_json::json!({
-        "server": "adtp.example.test",
-        "port": 443,
-        "uuid": uuid,
-        "transport": {
-            "type": "adtp-udp",
-            "config": { "psk": psk }
-        }
-    }))?;
-    let outbound_dyn =
-        crate::Outbound::new(dyn_udp_proxy)?.with_upstream(calibox_transport::Upstream {
-            bind: udp_bind.clone(),
-            ..Default::default()
-        })?;
-    let crate::OutboundMode::Standard(std_dyn) = &outbound_dyn.mode else {
-        panic!("expected standard outbound");
-    };
-    let Some(crate::VlessAdtpOutbound::Dynamic { base_cfg, .. }) = &std_dyn.adtp else {
-        panic!("expected dynamic ADTP outbound");
-    };
-    assert_eq!(base_cfg.carrier_options().bind, udp_bind);
-    let prepared_dyn = crate::outbound::prepare_vless_adtp_client_config(
-        base_cfg.clone(),
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 443)),
-        &outbound_dyn.upstream.bind,
-    )?;
-    assert_eq!(prepared_dyn.carrier_options().bind, udp_bind);
-
-    // 5. Inbound ServerConfig (interface + non-zero routing_mark fallback)
-    let mut srv_base = calibox_adtp::ServerConfig::default();
-    srv_base.carrier = calibox_adtp::CarrierKind::Udp;
-    let listen: SocketAddr = "127.0.0.1:8443".parse()?;
-    let prepared_srv = crate::server::prepare_adtp_server_config_with_mark(
-        &srv_base,
-        listen,
-        Some("eth0"),
-        0x4242,
-    )?;
-    assert_eq!(prepared_srv.listen_addr, listen);
-    assert_eq!(
-        prepared_srv.carrier_options().bind.interface.as_deref(),
-        Some("eth0")
-    );
-    assert_eq!(
-        prepared_srv.carrier_options().bind.routing_mark,
-        Some(0x4242)
-    );
-
-    let prepared_srv_zero =
-        crate::server::prepare_adtp_server_config_with_mark(&srv_base, listen, None, 0)?;
-    assert_eq!(prepared_srv_zero.carrier_options().bind.interface, None);
-    assert_eq!(prepared_srv_zero.carrier_options().bind.routing_mark, None);
-
-    // Fake-TCP inbound preserves fallback routing_mark and rejects interface-name
-    let mut mimic_srv = calibox_adtp::ServerConfig::default();
-    mimic_srv.carrier = calibox_adtp::CarrierKind::FtcpDriver;
-    assert!(
-        crate::server::prepare_adtp_server_config_with_mark(&mimic_srv, listen, Some("eth0"), 0)
-            .is_err()
-    );
-    let prepared_mimic_srv =
-        crate::server::prepare_adtp_server_config_with_mark(&mimic_srv, listen, None, 0x7777)?;
-    assert_eq!(
-        prepared_mimic_srv.carrier_options().bind.routing_mark,
-        Some(0x7777)
-    );
-
-    // The raw-socket carrier has no device option of its own and takes interface-name
-    let mut raw_srv = calibox_adtp::ServerConfig::default();
-    raw_srv.carrier = calibox_adtp::CarrierKind::FtcpRaw;
-    let prepared_raw_srv =
-        crate::server::prepare_adtp_server_config_with_mark(&raw_srv, listen, Some("eth0"), 0)?;
-    assert_eq!(
-        prepared_raw_srv.carrier_options().bind.interface.as_deref(),
-        Some("eth0")
-    );
-    let raw_proxy: crate::Proxy = serde_json::from_value(serde_json::json!({
-        "server": "127.0.0.1",
-        "port": 443,
-        "uuid": uuid,
-        "transport": { "type": "adtp-ftcp-raw", "config": { "psk": psk } }
-    }))?;
-    let raw_bind = BindOptions {
-        interface: Some("eth0".into()),
-        ..Default::default()
-    };
-    let raw_out = crate::Outbound::new(raw_proxy)?.with_upstream(calibox_transport::Upstream {
-        bind: raw_bind.clone(),
-        ..Default::default()
-    })?;
-    let crate::OutboundMode::Standard(raw_out) = &raw_out.mode else {
-        panic!("expected standard outbound");
-    };
-    let Some(crate::VlessAdtpOutbound::Static { cfg, .. }) = &raw_out.adtp else {
-        panic!("expected static ADTP outbound");
-    };
-    assert_eq!(cfg.carrier, calibox_adtp::CarrierKind::FtcpRaw);
-    assert_eq!(cfg.carrier_options().bind, raw_bind);
-
     Ok(())
 }

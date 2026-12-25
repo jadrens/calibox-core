@@ -533,11 +533,8 @@ impl Datagram for AdtpDgramAssoc {
 }
 
 async fn open_client_socket(endpoint: &Endpoint) -> Result<Association> {
-    if endpoint.adtp.is_some() {
-        let conn = endpoint
-            .get_adtp_connection()
-            .await?
-            .ok_or_else(|| anyhow!("missing ADTP outbound"))?;
+    if let Some(adtp) = &endpoint.adtp {
+        let conn = adtp.connection().await?;
         return Ok(Box::new(AdtpDgramAssoc(conn.open_datagram_session()?)));
     }
     let addr = endpoint.config.addr();

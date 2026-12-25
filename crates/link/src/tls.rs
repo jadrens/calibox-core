@@ -63,10 +63,10 @@ pub struct ClientTls {
 }
 
 #[derive(Clone)]
-pub(crate) struct TlsAcceptorWrap(TlsAcceptor);
+pub struct TlsAcceptorWrap(TlsAcceptor);
 
 impl TlsAcceptorWrap {
-    pub(crate) async fn accept<S>(&self, stream: S) -> Result<ServerTlsStream<S>>
+    pub async fn accept<S>(&self, stream: S) -> Result<ServerTlsStream<S>>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
@@ -75,21 +75,21 @@ impl TlsAcceptorWrap {
 }
 
 #[derive(Clone)]
-pub(crate) struct TlsConnectorWrap(TlsConnector, ServerName<'static>);
+pub struct TlsConnectorWrap(TlsConnector, ServerName<'static>);
 
 impl TlsConnectorWrap {
-    pub(crate) fn server_name(&self) -> std::borrow::Cow<'_, str> {
+    pub fn server_name(&self) -> std::borrow::Cow<'_, str> {
         self.1.to_str()
     }
 
-    pub(crate) async fn connect<S>(&self, stream: S) -> Result<ClientTlsStream<S>>
+    pub async fn connect<S>(&self, stream: S) -> Result<ClientTlsStream<S>>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
         self.connect_with_name(self.1.clone(), stream).await
     }
 
-    pub(crate) async fn connect_with_name<S>(
+    pub async fn connect_with_name<S>(
         &self,
         domain: ServerName<'static>,
         stream: S,
@@ -253,7 +253,7 @@ pub fn server_acceptor(tls: &ServerTls) -> Result<TlsAcceptor> {
     Ok(build_acceptor(tls)?.0)
 }
 
-pub(crate) fn build_acceptor(tls: &ServerTls) -> Result<TlsAcceptorWrap> {
+pub fn build_acceptor(tls: &ServerTls) -> Result<TlsAcceptorWrap> {
     ensure!(!tls.certs.is_empty(), "tls.certs cannot be empty");
     let provider = Arc::new(aws_lc_rs::default_provider());
     let mut default = None;
@@ -357,7 +357,7 @@ fn decode_ech_config(raw: &str) -> Result<EchConfig> {
     .context("invalid TLS ECHConfigList")
 }
 
-pub(crate) fn build_connector(tls: &ClientTls, default_server: &str) -> Result<TlsConnectorWrap> {
+pub fn build_connector(tls: &ClientTls, default_server: &str) -> Result<TlsConnectorWrap> {
     let sni = tls.server_name.as_deref().unwrap_or(default_server);
     let server_name = ServerName::try_from(sni.to_owned())
         .map_err(|_| anyhow::anyhow!("invalid TLS server-name"))?;

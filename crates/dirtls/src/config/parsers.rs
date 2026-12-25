@@ -74,14 +74,6 @@ pub struct VerLimit {
     pub max: Option<String>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct EmptyConfig {}
-
 pub(super) fn enabled() -> bool {
     true
-}
-
-pub(super) fn xhttp_alpn() -> Vec<String> {
-    vec!["h2".to_owned(), "http/1.1".to_owned()]
 }

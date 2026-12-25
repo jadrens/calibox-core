@@ -49,15 +49,24 @@ pub struct WsConfig {
 }
 
 #[derive(Clone)]
-pub(crate) struct WsOptions {
-    pub(crate) path: String,
-    pub(crate) headers: BTreeMap<String, String>,
-    pub(crate) max_early_data: usize,
-    pub(crate) early_data_header_name: String,
+pub struct WsOptions {
+    pub path: String,
+    pub headers: BTreeMap<String, String>,
+    pub max_early_data: usize,
+    pub early_data_header_name: String,
+}
+
+/// WebSocket cannot close only one direction.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Shutdown {
+    /// Tells the peer that we are done. It may then stop sending.
+    Close,
+    /// Keeps the connection open, so that the rest of a response still arrives.
+    Flush,
 }
 
 impl WsConfig {
-    pub(crate) fn validate(&self, _is_inbound: bool) -> Result<WsOptions> {
+    pub fn validate(&self) -> Result<WsOptions> {
         let Self {
             path,
             headers,
@@ -129,19 +138,21 @@ fn format_authority(server: &str) -> String {
     }
 }
 
-fn build_ws_request(
-    server: &str,
-    port: u16,
-    is_tls: bool,
-    opts: &WsOptions,
-    early_data: Option<&[u8]>,
-) -> Result<Request<()>> {
+/// The host and port of a request. The usual port is left out.
+pub fn authority(server: &str, port: u16, is_tls: bool) -> String {
     let default_port = if is_tls { 443 } else { 80 };
-    let authority = if port == default_port {
+    if port == default_port {
         format_authority(server)
     } else {
         format!("{}:{port}", format_authority(server))
-    };
+    }
+}
+
+pub fn build_request(
+    authority: &str,
+    opts: &WsOptions,
+    early_data: Option<&[u8]>,
+) -> Result<Request<()>> {
     let uri = format!("ws://{}{}", authority, opts.path);
     let mut req = uri.into_client_request()?;
     let headers = req.headers_mut();
@@ -261,35 +272,39 @@ where
     Ok(WebSocketStream::from_partially_read(stream, trailing, Role::Client, None).await)
 }
 
-pub(crate) async fn connect_ws<S>(
-    stream: S,
-    server: &str,
-    port: u16,
-    is_tls: bool,
-    opts: &WsOptions,
-) -> Result<Stream>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
+pub async fn connect(stream: Stream, authority: String, opts: &WsOptions) -> Result<Stream> {
     if opts.max_early_data == 0 {
-        let req = build_ws_request(server, port, is_tls, opts, None)?;
-        let (ws, _) = client_async(req, stream).await?;
-        Ok(Box::new(WsStream::ready(ws, Vec::new())))
+        let req = build_request(&authority, opts, None)?;
+        connect_with(stream, req, Shutdown::Close).await
     } else {
-        Ok(Box::new(WsStream::pending(
-            stream,
-            server.to_owned(),
-            port,
-            is_tls,
-            opts.clone(),
-        )))
+        Ok(Box::new(WsStream::pending(stream, authority, opts.clone())))
     }
 }
 
-pub(crate) async fn accept_ws<S>(stream: S, opts: &WsOptions) -> Result<Stream>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
+pub async fn connect_with(
+    stream: Stream,
+    request: Request<()>,
+    shutdown: Shutdown,
+) -> Result<Stream> {
+    let (ws, _) = client_async(request, stream).await?;
+    Ok(Box::new(WsStream::ready(ws, Vec::new(), shutdown)))
+}
+
+/// Accepts the requests that `check` agrees with. Early data is ignored.
+pub async fn accept_with(
+    stream: Stream,
+    shutdown: Shutdown,
+    check: impl Fn(&WsServerRequest) -> Result<(), StatusCode> + Unpin,
+) -> Result<Stream> {
+    let respond = |req: &WsServerRequest, resp| match check(req) {
+        Ok(()) => Ok(resp),
+        Err(status) => Err(reject_response(status, "not found")),
+    };
+    let ws = accept_hdr_async(stream, respond).await?;
+    Ok(Box::new(WsStream::ready(ws, Vec::new(), shutdown)))
+}
+
+pub async fn accept(stream: Stream, opts: &WsOptions) -> Result<Stream> {
     let expected_path = opts.path.split('?').next().unwrap_or(&opts.path).to_owned();
     let expected_headers = opts.headers.clone();
     let early_header = opts.early_data_header_name.clone();
@@ -402,6 +417,7 @@ where
     Ok(Box::new(WsStream::ready(
         ws,
         early_data.unwrap_or_default(),
+        Shutdown::Close,
     )))
 }
 
@@ -476,9 +492,7 @@ impl Wake for HandshakeWakers {
 enum WsState<S> {
     Pending {
         stream: Option<S>,
-        server: String,
-        port: u16,
-        is_tls: bool,
+        authority: String,
         opts: WsOptions,
     },
     Handshaking {
@@ -497,32 +511,33 @@ struct WsStream<S> {
     read_pos: usize,
     read_waker: Option<Waker>,
     write_closed: bool,
+    shutdown: Shutdown,
 }
 
 impl<S> WsStream<S> {
-    fn ready(ws: WebSocketStream<S>, early_data: Vec<u8>) -> Self {
+    fn ready(ws: WebSocketStream<S>, early_data: Vec<u8>, shutdown: Shutdown) -> Self {
         Self {
             state: WsState::Ready(ws),
             read_buf: early_data,
             read_pos: 0,
             read_waker: None,
             write_closed: false,
+            shutdown,
         }
     }
 
-    fn pending(stream: S, server: String, port: u16, is_tls: bool, opts: WsOptions) -> Self {
+    fn pending(stream: S, authority: String, opts: WsOptions) -> Self {
         Self {
             state: WsState::Pending {
                 stream: Some(stream),
-                server,
-                port,
-                is_tls,
+                authority,
                 opts,
             },
             read_buf: Vec::new(),
             read_pos: 0,
             read_waker: None,
             write_closed: false,
+            shutdown: Shutdown::Close,
         }
     }
 
@@ -665,18 +680,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for WsStream
             match &mut this.state {
                 WsState::Pending {
                     stream,
-                    server,
-                    port,
-                    is_tls,
+                    authority,
                     opts,
                 } => {
                     if buf.is_empty() {
                         return Poll::Ready(Ok(0));
                     }
                     let early_len = buf.len().min(opts.max_early_data);
-                    let req =
-                        build_ws_request(server, *port, *is_tls, opts, Some(&buf[..early_len]))
-                            .map_err(|e| io::Error::other(e.to_string()))?;
+                    let req = build_request(authority, opts, Some(&buf[..early_len]))
+                        .map_err(|e| io::Error::other(e.to_string()))?;
                     let s = stream
                         .take()
                         .ok_or_else(|| io::Error::other("missing WebSocket stream"))?;
@@ -754,6 +766,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for WsStream
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.shutdown == Shutdown::Flush {
+            return self.poll_flush(cx);
+        }
         let this = self.get_mut();
         if this.write_closed {
             return Poll::Ready(Ok(()));
@@ -812,9 +827,9 @@ mod tests {
         });
         let opts = WsOptions {
             max_early_data: 2048,
-            ..WsConfig::default().validate(false).unwrap()
+            ..WsConfig::default().validate().unwrap()
         };
-        let stream = WsStream::pending(client, "example.com".to_owned(), 80, false, opts);
+        let stream = WsStream::pending(client, "example.com".to_owned(), opts);
         let (mut reader, mut writer) = tokio::io::split(stream);
         let read = tokio::spawn(async move {
             let mut buf = [0u8; 16];
