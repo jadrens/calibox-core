@@ -162,6 +162,8 @@ pub fn build_with_perf(
         "ss" | "ss2022" => shadowsocks(node, upstream, perf),
         "vless" => vless(node, upstream, perf),
         "hy2" => hy2(node, upstream, perf),
+        #[cfg(feature = "tsubasa")]
+        "tsubasa" => tsubasa(node, upstream),
         "wireguard" => wireguard(node, upstream, perf),
         "tailscale" => tailscale(node, upstream, perf),
         other => bail!("unknown outbound type {other}"),
@@ -189,6 +191,12 @@ fn hy2(node: &Node, upstream: Upstream, perf: ResolvedPerf) -> Result<Arc<dyn Ha
     let config: calibox_hy2::Proxy = node.decode()?;
     let config = config.with_salamander_simd(perf.salamander_xor == ResolvedSimd::Simd);
     let outbound = calibox_hy2::Outbound::new(config)?;
+    Ok(Arc::new(outbound.with_upstream(upstream)?))
+}
+
+#[cfg(feature = "tsubasa")]
+fn tsubasa(node: &Node, upstream: Upstream) -> Result<Arc<dyn Handler>> {
+    let outbound = calibox_tsubasa::Outbound::new(node.decode()?)?;
     Ok(Arc::new(outbound.with_upstream(upstream)?))
 }
 

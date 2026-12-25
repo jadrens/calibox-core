@@ -146,7 +146,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: core, packages: '-p calibox-core' }
+          - { name: core, packages: '-p calibox-core --features tsubasa' }
           # The packages with the slowest tests get their own jobs, and `crates` runs all the others.
           - { name: hy2, packages: '-p calibox-hy2' }
           - { name: dirtls, packages: '-p calibox-dirtls' }

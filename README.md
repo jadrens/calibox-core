@@ -262,6 +262,8 @@ Copyright 2026 Jadren
 
 换用这个许可证之前的提交以 Apache License 2.0 发布，那些版本仍可按原许可证使用。
 
+`crates/tsubasa/` 改编自 [tsubasa](https://github.com/AFK-in-RL/tsubasa)，版权归原作者所有，同样采用 [PolyForm Noncommercial License 1.0.0](crates/tsubasa/LICENSE)，见 [NOTICE](crates/tsubasa/NOTICE)。基于它的商业用途（包括收费服务）须向原作者另行取得授权，因此只在使用 `--features tsubasa` 编译时包含。
+
 以下部分不受上述限制，沿用各自的许可证：
 
 | 路径 | 许可证 |

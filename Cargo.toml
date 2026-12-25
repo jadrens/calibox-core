@@ -12,6 +12,8 @@ license = "PolyForm-Noncommercial-1.0.0"
 name = "calibox"
 
 [features]
+# Commercial use needs permission from the author of tsubasa, so normal builds leave it out.
+tsubasa = ["calibox-inbound/tsubasa", "calibox-outbound/tsubasa"]
 flight-recorder = ["calibox-outbound/flight-recorder"]
 
 [dependencies]
@@ -86,3 +88,7 @@ inherits = "release"
 lto = "off"
 codegen-units = 256
 incremental = true
+
+[[test]]
+name = "tsubasa_e2e"
+required-features = ["tsubasa"]

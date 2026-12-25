@@ -153,6 +153,11 @@ pub static PROTOCOLS: &[Protocol] = &[
     Protocol {
         network: Network::Udp,
         encrypts: |_| true,
+        ..proxy("tsubasa", "Tsubasa")
+    },
+    Protocol {
+        network: Network::Udp,
+        encrypts: |_| true,
         resolve_paths: paths::dns,
         ..proxy("wireguard", "WireGuard")
     },
