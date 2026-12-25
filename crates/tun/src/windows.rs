@@ -1,17 +1,24 @@
 //! Windows Wintun device, pure-Rust `iphlpapi` routes, DNS settings, and dynamic WFP guard.
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     os::windows::ffi::OsStrExt,
-    path::{Path, PathBuf},
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Poll, Waker},
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use calibox_windows::driver::{self, Known, Trusted};
 use ipnet::IpNet;
-use tun_rs::{AsyncDevice, DeviceBuilder};
+use parking_lot::{Condvar, Mutex};
+use tun_rs::{DeviceBuilder, InterruptEvent, SyncDevice};
 use windows_sys::Win32::{
-    Foundation::{ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR},
+    Foundation::{ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, FreeLibrary, HMODULE, NO_ERROR},
     NetworkManagement::{
         IpHelper::{
             ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToGuid, CreateIpForwardEntry2,
@@ -26,18 +33,347 @@ use windows_sys::Win32::{
         ADDRESS_FAMILY, AF_INET, AF_INET6, IN_ADDR, IN_ADDR_0, IN6_ADDR, IN6_ADDR_0,
         MIB_IPPROTO_NETMGMT, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_IN6_0, SOCKADDR_INET,
     },
-    System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
+    System::LibraryLoader::{
+        GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    },
 };
 
 use crate::{Config, Stack, outbound::OutboundInterfaces, stack::PacketDevice, windows_wfp};
 
-impl PacketDevice for &AsyncDevice {
+const WINTUN_RING_CAPACITY: u32 = 0x40_0000;
+const RX_POOL_BUFFERS: usize = 192;
+const RX_DRAIN_BATCH: usize = 64;
+
+struct RxQueue {
+    ready: VecDeque<(Vec<u8>, usize)>,
+    free: Vec<Vec<u8>>,
+    waker: Option<Waker>,
+    error: Option<io::Error>,
+    closed: bool,
+}
+
+struct RxShared {
+    queue: Mutex<RxQueue>,
+    free_cv: Condvar,
+}
+
+pub(crate) struct Device {
+    dev: Arc<SyncDevice>,
+    if_index: u32,
+    buf_cap: usize,
+    rx: Arc<RxShared>,
+    interrupt: Arc<InterruptEvent>,
+    closed: Arc<AtomicBool>,
+    reader: Option<std::thread::JoinHandle<()>>,
+    _trusted: Trusted,
+}
+
+impl Device {
+    fn start(dev: SyncDevice, mtu: u16, trusted: Trusted) -> Result<Self> {
+        let if_index = dev.if_index()?;
+        let buf_cap = usize::from(mtu).max(1500) + 64;
+        let dev = Arc::new(dev);
+        let interrupt = Arc::new(InterruptEvent::new()?);
+        let closed = Arc::new(AtomicBool::new(false));
+        let free = (0..(RX_POOL_BUFFERS - RX_DRAIN_BATCH))
+            .map(|_| vec![0u8; buf_cap])
+            .collect();
+        let rx = Arc::new(RxShared {
+            queue: Mutex::new(RxQueue {
+                ready: VecDeque::with_capacity(RX_POOL_BUFFERS),
+                free,
+                waker: None,
+                error: None,
+                closed: false,
+            }),
+            free_cv: Condvar::new(),
+        });
+        let reader_dev = dev.clone();
+        let reader_rx = rx.clone();
+        let reader_intr = interrupt.clone();
+        let reader_closed = closed.clone();
+        let reader = std::thread::Builder::new()
+            .name("calibox-wintun-rx".into())
+            .spawn(move || {
+                wintun_reader_loop(reader_dev, reader_rx, reader_intr, reader_closed, buf_cap);
+            })
+            .context("spawn Wintun reader thread")?;
+        Ok(Self {
+            dev,
+            if_index,
+            buf_cap,
+            rx,
+            interrupt,
+            closed,
+            reader: Some(reader),
+            _trusted: trusted,
+        })
+    }
+
+    pub(crate) fn if_index(&self) -> u32 {
+        self.if_index
+    }
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        let _ = self.interrupt.trigger();
+        let _ = self.dev.shutdown();
+        let waker = {
+            let mut q = self.rx.queue.lock();
+            q.closed = true;
+            self.rx.free_cv.notify_all();
+            q.waker.take()
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct ReaderExitGuard<'a>(&'a RxShared);
+
+impl Drop for ReaderExitGuard<'_> {
+    fn drop(&mut self) {
+        let waker = {
+            let mut q = self.0.queue.lock();
+            q.closed = true;
+            q.waker.take()
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+}
+
+fn wintun_reader_loop(
+    dev: Arc<SyncDevice>,
+    rx: Arc<RxShared>,
+    interrupt: Arc<InterruptEvent>,
+    closed: Arc<AtomicBool>,
+    buf_cap: usize,
+) {
+    let _exit_guard = ReaderExitGuard(&rx);
+    let mut local: Vec<Vec<u8>> = (0..RX_DRAIN_BATCH).map(|_| vec![0u8; buf_cap]).collect();
+    let mut lens = [0usize; RX_DRAIN_BATCH];
+    let mut hot = false;
+
+    loop {
+        if closed.load(Ordering::Acquire) {
+            return;
+        }
+        if local.is_empty() {
+            let mut q = rx.queue.lock();
+            while !q.closed && q.free.is_empty() {
+                rx.free_cv.wait(&mut q);
+            }
+            if q.closed {
+                return;
+            }
+            while local.len() < RX_DRAIN_BATCH {
+                let Some(buf) = q.free.pop() else { break };
+                local.push(buf);
+            }
+            if local.is_empty() {
+                return;
+            }
+        }
+
+        let first_len = 'wait: loop {
+            if closed.load(Ordering::Acquire) {
+                return;
+            }
+            let spins = if hot { 32 } else { 1 };
+            hot = false;
+            for s in 0..spins {
+                match dev.try_recv(&mut local[0]) {
+                    Ok(n) => break 'wait Ok(n),
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                        if closed.load(Ordering::Acquire) {
+                            return;
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        if s + 1 < spins {
+                            std::hint::spin_loop();
+                        }
+                    }
+                    Err(err) => break 'wait Err(err),
+                }
+            }
+            if let Err(err) = dev.wait_readable_intr(&interrupt) {
+                if closed.load(Ordering::Acquire) {
+                    return;
+                }
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue 'wait;
+                }
+                rx.queue.lock().error = Some(err);
+                return;
+            }
+        };
+
+        let mut count = 0usize;
+        let mut fatal_err = None;
+        match first_len {
+            Ok(n) => {
+                hot = true;
+                lens[0] = n;
+                count = 1;
+                while count < local.len() {
+                    match dev.try_recv(&mut local[count]) {
+                        Ok(n) => {
+                            lens[count] = n;
+                            count += 1;
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                            if closed.load(Ordering::Acquire) {
+                                break;
+                            }
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(err) => {
+                            fatal_err = Some(err);
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(err) => fatal_err = Some(err),
+        }
+
+        let (waker, stop) = {
+            let mut q = rx.queue.lock();
+            if q.closed {
+                return;
+            }
+            for (buf, &len) in local.drain(..count).zip(&lens[..count]) {
+                q.ready.push_back((buf, len));
+            }
+            while local.len() < RX_DRAIN_BATCH {
+                let Some(buf) = q.free.pop() else { break };
+                local.push(buf);
+            }
+            if let Some(err) = fatal_err {
+                if !closed.load(Ordering::Acquire) {
+                    q.error = Some(err);
+                }
+                q.closed = true;
+            }
+            (q.waker.take(), q.closed)
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+        if stop {
+            return;
+        }
+    }
+}
+
+impl PacketDevice for &Device {
     async fn read_packet(&self, buf: &mut [u8]) -> io::Result<usize> {
-        self.recv(buf).await
+        std::future::poll_fn(|cx| {
+            let mut q = self.rx.queue.lock();
+            if let Some((pkt, n)) = q.ready.pop_front() {
+                if n > buf.len() {
+                    q.free.push(pkt);
+                    self.rx.free_cv.notify_one();
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "destination buffer too small",
+                    )));
+                }
+                buf[..n].copy_from_slice(&pkt[..n]);
+                q.free.push(pkt);
+                self.rx.free_cv.notify_one();
+                return Poll::Ready(Ok(n));
+            }
+            if let Some(err) = q.error.take() {
+                return Poll::Ready(Err(err));
+            }
+            if q.closed || self.closed.load(Ordering::Acquire) {
+                return Poll::Ready(Ok(0));
+            }
+            if !q.waker.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+                q.waker = Some(cx.waker().clone());
+            }
+            Poll::Pending
+        })
+        .await
+    }
+
+    async fn read_packet_vec(&self, buf: &mut Vec<u8>) -> io::Result<usize> {
+        std::future::poll_fn(|cx| {
+            let mut q = self.rx.queue.lock();
+            if let Some((mut pkt, n)) = q.ready.pop_front() {
+                if buf.len() < self.buf_cap {
+                    buf.resize(self.buf_cap, 0);
+                }
+                std::mem::swap(buf, &mut pkt);
+                q.free.push(pkt);
+                self.rx.free_cv.notify_one();
+                return Poll::Ready(Ok(n));
+            }
+            if let Some(err) = q.error.take() {
+                return Poll::Ready(Err(err));
+            }
+            if q.closed || self.closed.load(Ordering::Acquire) {
+                return Poll::Ready(Ok(0));
+            }
+            if !q.waker.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+                q.waker = Some(cx.waker().clone());
+            }
+            Poll::Pending
+        })
+        .await
+    }
+
+    fn try_read_packet_vec(&self, buf: &mut Vec<u8>) -> io::Result<Option<usize>> {
+        let mut q = self.rx.queue.lock();
+        if let Some((mut pkt, n)) = q.ready.pop_front() {
+            if buf.len() < self.buf_cap {
+                buf.resize(self.buf_cap, 0);
+            }
+            std::mem::swap(buf, &mut pkt);
+            q.free.push(pkt);
+            self.rx.free_cv.notify_one();
+            return Ok(Some(n));
+        }
+        if let Some(err) = q.error.take() {
+            return Err(err);
+        }
+        Ok(None)
+    }
+
+    fn try_write_packet(&self, packet: &[u8]) -> io::Result<bool> {
+        match self.dev.try_send(packet) {
+            Ok(n) if n == packet.len() => Ok(true),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "partial Wintun packet write",
+            )),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     async fn write_packet(&self, packet: &[u8]) -> io::Result<usize> {
-        self.send(packet).await
+        match self.dev.try_send(packet) {
+            Ok(n) => return Ok(n),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+            Err(err) => return Err(err),
+        }
+        let dev = self.dev.clone();
+        let interrupt = self.interrupt.clone();
+        let owned = packet.to_vec();
+        tokio::task::spawn_blocking(move || dev.send_intr(&owned, &interrupt))
+            .await
+            .map_err(io::Error::other)?
     }
 }
 
@@ -114,42 +450,94 @@ pub(crate) fn validate(config: &Config) -> Result<Vec<IpNet>> {
     Ok(addresses)
 }
 
-/// Resolve `wintun.dll` safely without searching the untrusted current working directory.
-fn resolve_wintun_dll_from(exe_dir: Option<&Path>, system_root: Option<&Path>) -> Option<PathBuf> {
-    if let Some(dir) = exe_dir {
-        let candidate = dir.join("wintun.dll");
-        if candidate.is_file() {
-            return Some(candidate);
+const WINTUN_VERSION: &str = "0.14.1 amd64";
+const WINTUN_SHA256: &str = "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce";
+const WINTUN_DLL: Known = Known::File(WINTUN_SHA256);
+
+struct ModuleGuard(HMODULE);
+
+impl Drop for ModuleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: valid HMODULE returned by LoadLibraryExW.
+            unsafe {
+                FreeLibrary(self.0);
+            }
         }
     }
-    if let Some(root) = system_root {
-        let candidate = root.join("System32").join("wintun.dll");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
 }
 
-fn resolve_wintun_dll() -> Result<PathBuf> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf));
-    let sys_root = std::env::var_os("SystemRoot").map(PathBuf::from);
-    resolve_wintun_dll_from(exe_dir.as_deref(), sys_root.as_deref()).ok_or_else(|| {
-        anyhow::anyhow!(
-            "wintun.dll not found next to the executable or in System32; place the official signed wintun.dll beside calibox-core.exe"
+fn trusted_wintun(dir: Option<&Path>) -> Result<Trusted> {
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = dir;
+        bail!("Windows Wintun requires an x86_64 build (official Wintun {WINTUN_VERSION})");
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let res = match dir {
+            Some(dir) => driver::trusted_in(dir, "wintun.dll", WINTUN_DLL),
+            None => driver::trusted("wintun.dll", WINTUN_DLL),
+        };
+        match res {
+            Ok(trusted) => Ok(trusted),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                bail!(
+                    "{err}; place the official Wintun {WINTUN_VERSION} wintun.dll next to calibox-core.exe"
+                )
+            }
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                bail!(
+                    "wintun.dll does not match official Wintun {WINTUN_VERSION} (expected SHA-256 {WINTUN_SHA256}); place the unmodified official wintun.dll next to calibox-core.exe"
+                )
+            }
+            Err(err) => Err(err).context("verify wintun.dll next to calibox-core.exe"),
+        }
+    }
+}
+
+fn preload_verified_wintun(trusted: &Trusted) -> Result<(String, ModuleGuard)> {
+    let path_str = trusted
+        .path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("wintun.dll final path is not valid UTF-8"))?
+        .to_owned();
+    let wide = to_wide_nul(&path_str);
+    // Pre-load the locked final path with LOAD_LIBRARY_SEARCH_SYSTEM32 so dependencies resolve
+    // only from System32 and tun-rs's subsequent LoadLibraryExW attaches to this exact module.
+    // SAFETY: `wide` is NUL-terminated and absolute.
+    let module = unsafe {
+        LoadLibraryExW(
+            wide.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
         )
-    })
+    };
+    if module.is_null() {
+        return Err(io::Error::last_os_error())
+            .with_context(|| format!("load verified {}", trusted.path.display()));
+    }
+    let guard = ModuleGuard(module);
+    // SAFETY: `wide` is NUL-terminated.
+    ensure!(
+        unsafe { GetModuleHandleW(wide.as_ptr()) } == module,
+        "loaded wintun.dll handle does not match verified final path"
+    );
+    Ok((path_str, guard))
 }
 
-pub(crate) async fn open(config: &Config) -> Result<AsyncDevice> {
+pub(crate) async fn open(config: &Config) -> Result<Device> {
     let addresses = validate(config)?;
-    let wintun_dll = resolve_wintun_dll()?;
+    let trusted = trusted_wintun(None)?;
+    let (wintun_path, preloaded) = preload_verified_wintun(&trusted)?;
+    let wide = to_wide_nul(&wintun_path);
     let mut builder = DeviceBuilder::new()
         .name(&config.device)
         .mtu(config.mtu)
-        .wintun_file(wintun_dll.to_string_lossy().into_owned())
+        .wintun_file(wintun_path)
+        .with(|b| {
+            b.ring_capacity(WINTUN_RING_CAPACITY);
+        })
         .enable(true);
     let mut primary_v4 = false;
     for net in &addresses {
@@ -164,13 +552,20 @@ pub(crate) async fn open(config: &Config) -> Result<AsyncDevice> {
             }
         }
     }
-    builder.build_async().with_context(|| {
+    let sync_dev = builder.build_sync().with_context(|| {
         format!(
             "open Windows Wintun adapter {} using {} (requires Administrator privileges)",
             config.device,
-            wintun_dll.display()
+            trusted.path.display()
         )
-    })
+    })?;
+    // SAFETY: `wide` is NUL-terminated; `trusted` and `preloaded` stayed alive across DLL loading.
+    ensure!(
+        unsafe { GetModuleHandleW(wide.as_ptr()) } == preloaded.0,
+        "tun-rs did not attach to verified wintun.dll"
+    );
+    drop(preloaded);
+    Device::start(sync_dev, config.mtu, trusted)
 }
 
 struct MibTableGuard(*mut MIB_IPFORWARD_TABLE2);
@@ -588,12 +983,12 @@ impl Routes {
         set_interface_metric(family, if_index, false, 1);
     }
 
-    pub(crate) fn install(config: &Config, device: &AsyncDevice) -> Result<Self> {
+    pub(crate) fn install(config: &Config, device: &Device) -> Result<Self> {
         let mut routes = Self::default();
         if !config.auto_route {
             return Ok(routes);
         }
-        let if_index = device.if_index()?;
+        let if_index = device.if_index();
         sweep_stale_split_routes(&config.device, if_index);
 
         let nets = validate(config)?;
@@ -724,30 +1119,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolve_wintun_dll_prefers_exe_sibling_then_system32() {
+    fn trusted_wintun_explains_missing_and_mismatched_dll() {
         let base = std::env::temp_dir().join(format!("calibox-wintun-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let exe_dir = base.join("bin");
-        let sys_root = base.join("Windows");
-        let sys32 = sys_root.join("System32");
+        let other_dir = base.join("other");
         std::fs::create_dir_all(&exe_dir).unwrap();
-        std::fs::create_dir_all(&sys32).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
 
-        assert!(resolve_wintun_dll_from(Some(&exe_dir), Some(&sys_root)).is_none());
+        std::fs::write(other_dir.join("wintun.dll"), b"elsewhere").unwrap();
+        let missing = trusted_wintun(Some(&exe_dir)).err().unwrap().to_string();
+        assert!(missing.contains("0.14.1 amd64"), "{missing}");
+        assert!(missing.contains("calibox-core.exe"), "{missing}");
 
-        let sys_dll = sys32.join("wintun.dll");
-        std::fs::write(&sys_dll, b"sys").unwrap();
-        assert_eq!(
-            resolve_wintun_dll_from(Some(&exe_dir), Some(&sys_root)),
-            Some(sys_dll)
-        );
-
-        let exe_dll = exe_dir.join("wintun.dll");
-        std::fs::write(&exe_dll, b"exe").unwrap();
-        assert_eq!(
-            resolve_wintun_dll_from(Some(&exe_dir), Some(&sys_root)),
-            Some(exe_dll)
-        );
+        std::fs::write(exe_dir.join("wintun.dll"), b"tampered").unwrap();
+        let mismatch = trusted_wintun(Some(&exe_dir)).err().unwrap().to_string();
+        assert!(mismatch.contains("0.14.1 amd64"), "{mismatch}");
+        assert!(mismatch.contains(WINTUN_SHA256), "{mismatch}");
         let _ = std::fs::remove_dir_all(&base);
     }
 

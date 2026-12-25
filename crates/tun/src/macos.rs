@@ -15,6 +15,26 @@ impl PacketDevice for &AsyncDevice {
     async fn write_packet(&self, packet: &[u8]) -> io::Result<usize> {
         self.send(packet).await
     }
+
+    fn try_read_packet_vec(&self, buf: &mut Vec<u8>) -> io::Result<Option<usize>> {
+        match self.try_recv(buf) {
+            Ok(n) => Ok(Some(n)),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn try_write_packet(&self, packet: &[u8]) -> io::Result<bool> {
+        match self.try_send(packet) {
+            Ok(n) if n == packet.len() => Ok(true),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "partial TUN packet write",
+            )),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
 }
 
 pub(crate) fn validate(config: &Config) -> Result<Vec<IpNet>> {

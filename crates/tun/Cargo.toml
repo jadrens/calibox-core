@@ -9,11 +9,12 @@ publish = false
 anyhow = "1"
 calibox-transport = { path = "../core" }
 etherparse = "0.21.1"
-futures-util = { version = "0.3", features = ["sink"] }
 ipnet = "2"
-netstack-smoltcp = "0.2.5"
+parking_lot = "0.12"
+rand = "0.8"
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "async", "assembler-max-segment-count-32"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tracing = "0.1"
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
@@ -23,9 +24,10 @@ serde_json = "1"
 socket2 = { version = "0.6", features = ["all"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
-tun-rs = { version = "2.8", default-features = false, features = ["async_tokio"] }
+tun-rs = { version = "2.8", default-features = false, features = ["async_tokio", "interruptible"] }
 
 [target.'cfg(windows)'.dependencies]
+calibox-windows = { path = "../windows" }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",

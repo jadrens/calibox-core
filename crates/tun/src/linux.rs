@@ -31,6 +31,34 @@ impl PacketDevice for &AsyncDevice {
             }
         }
     }
+
+    fn try_read_packet_vec(&self, buf: &mut Vec<u8>) -> io::Result<Option<usize>> {
+        loop {
+            match self.try_recv(buf) {
+                Ok(n) => return Ok(Some(n)),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn try_write_packet(&self, packet: &[u8]) -> io::Result<bool> {
+        loop {
+            match self.try_send(packet) {
+                Ok(n) if n == packet.len() => return Ok(true),
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "partial TUN packet write",
+                    ));
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(err) => return Err(err),
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -41,6 +69,14 @@ impl PacketDevice for Arc<AsyncDevice> {
 
     async fn write_packet(&self, packet: &[u8]) -> io::Result<usize> {
         (&**self).write_packet(packet).await
+    }
+
+    fn try_read_packet_vec(&self, buf: &mut Vec<u8>) -> io::Result<Option<usize>> {
+        (&**self).try_read_packet_vec(buf)
+    }
+
+    fn try_write_packet(&self, packet: &[u8]) -> io::Result<bool> {
+        (&**self).try_write_packet(packet)
     }
 }
 

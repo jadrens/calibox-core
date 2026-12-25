@@ -12,6 +12,8 @@
 #   direct-lab syn-bait, tproxy, TUN mixed/system stacks, enable-auto-redirect, SO_MARK,
 #   UID/GID rules) are unavailable on Windows; see `config.on-unprivileged` if sharing a
 #   configuration file across Linux and Windows.
+# - proxy.tun needs an administrator, and official Wintun 0.14.1 amd64 wintun.dll next to
+#   calibox-core.exe.
 # - adtp-ftcp needs an administrator, and the two files of WinDivert (WinDivert.dll,
 #   WinDivert64.sys) or ftcp-win.sys next to calibox-core.exe.
 # - tcp-congestion of outbounds needs an administrator, and tcp-cc-win.sys next to
@@ -66,8 +68,8 @@ proxy:
   system-proxy:
     inbound: local-mixed
 
-  # Wintun Layer-3 TUN (requires Administrator privileges and official signed wintun.dll
-  # placed next to calibox-core.exe or in System32).
+  # Wintun Layer-3 TUN (requires Administrator privileges and official Wintun 0.14.1 amd64
+  # wintun.dll placed next to calibox-core.exe; verified by SHA-256 before loading).
   # Uses native iphlpapi routes (no netsh.exe), SetInterfaceDnsSettings (Win10 1809+),
   # and a dynamic WFP session (FWPM_SESSION_FLAG_DYNAMIC) blocking non-Wintun port-53 leaks.
   # tun:

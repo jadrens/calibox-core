@@ -476,7 +476,7 @@ dependencies = [
  "calibox-windows",
  "chacha20 0.9.1",
  "chacha20poly1305",
- "etherparse 0.21.1",
+ "etherparse",
  "hkdf",
  "libc",
  "poly1305",
@@ -1085,14 +1085,16 @@ dependencies = [
  "anyhow",
  "async-trait",
  "calibox-transport",
- "etherparse 0.21.1",
- "futures-util",
+ "calibox-windows",
+ "etherparse",
  "ipnet",
  "libc",
- "netstack-smoltcp",
+ "parking_lot",
+ "rand 0.8.8",
  "rtnetlink",
  "serde",
  "serde_json",
+ "smoltcp",
  "socket2",
  "tokio",
  "tracing",
@@ -1579,15 +1581,6 @@ checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "etherparse"
-version = "0.16.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6675b9dd3d8cdc640df22790dd5a5154851cbab08bafac465a676cc71c164f77"
-dependencies = [
- "arrayvec",
 ]
 
 [[package]]
@@ -2610,22 +2603,6 @@ dependencies = [
  "bytes",
  "libc",
  "log",
-]
-
-[[package]]
-name = "netstack-smoltcp"
-version = "0.2.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5abcddf2ae2d1642c492c1043041548200a176a3b5c3db6e5169ab1ed8d62b8"
-dependencies = [
- "etherparse 0.16.1",
- "futures",
- "rand 0.8.8",
- "smoltcp",
- "spin 0.9.9",
- "tokio",
- "tokio-util",
- "tracing",
 ]
 
 [[package]]
@@ -3686,7 +3663,6 @@ dependencies = [
  "cfg-if",
  "defmt",
  "heapless",
- "log",
  "managed",
 ]
 

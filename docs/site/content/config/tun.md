@@ -145,7 +145,7 @@ proxy:
 
 ## Windows Wintun 说明
 
-- 需以管理员权限运行，并将官方签名的 `wintun.dll` 放在 `calibox-core.exe` 同目录（回退查找 `%SystemRoot%\System32\wintun.dll`），不会从当前工作目录加载．
+- 需以管理员权限运行，并将官方 Wintun `0.14.1` amd64 的 `wintun.dll` 放在 `calibox-core.exe` 同目录；加载前会核对文件 SHA-256，不会从 `System32`、`PATH` 或当前工作目录加载．
 - 仅支持 `stack: smoltcp`、`enable-auto-route`、`enable-strict-route` 和 `route-exclude-address`；路由与接口跃点数（`Metric=1`）直接通过 `iphlpapi` 管理，不调用 `netsh.exe`，启动时自动清扫上次崩溃残留的分流默认路由．
 - 启用 `dns.enable` 或 `dns.enable-dns-hijack` 时，通过动态加载的 `SetInterfaceDnsSettings`（Windows 10 1809+）配置 Wintun 网卡 DNS 并在退出时清除；启用 `enable-dns-hijack` 时还会开启 WFP 动态会话（`FWPM_SESSION_FLAG_DYNAMIC`），阻断非 Wintun 网卡的 53 端口 SMHNR 泄漏（进程崩溃时由内核自动销毁规则）．
 - `forward-icmp: direct` 通过 `IcmpSendEcho2Ex` / `Icmp6SendEcho2` 实现，无需管理员权限．
@@ -154,7 +154,7 @@ proxy:
 
 | `stack` | TCP | UDP | 约束 |
 | --- | --- | --- | --- |
-| `smoltcp`（默认） | 用户态 `netstack-smoltcp` | 用户态拆包和组包 | 全平台；受 `perf.tun-tcp-buffer-kb` 控制 |
+| `smoltcp`（默认） | 用户态 `smoltcp` | 用户态拆包和组包 | 全平台；受 `perf.tun-tcp-buffer-kb` 控制 |
 | `mixed` | 内核 TCP 套接字 | 用户态拆包和组包 | Linux / Android；需要非回环 TUN 地址 |
 | `system` | 内核 TCP 套接字 | 内核 UDP 套接字 | Linux / Android；需要非回环 TUN 地址 |
 

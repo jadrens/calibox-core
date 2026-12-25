@@ -125,7 +125,7 @@ The size of the relay copy buffer, in KiB. The valid range is `4–1024`. Defaul
 
 **`tun-tcp-buffer-kb`**: `integer`
 
-The size of each buffer of a `smoltcp` TCP connection, in KiB. The valid range is `8–256`. Default value is `profile`.
+Base buffer unit for a TUN `smoltcp` TCP connection, in KiB (receive and send buffers are 2× this value each, 4× in total). The valid range is `8–256`. Default value is `profile`.
 
 **`dir24-8-min-ranges`**: `integer`
 

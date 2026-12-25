@@ -547,3 +547,44 @@ async fn forward_icmp_direct_and_device_delegate_with_ttl() {
         assert_eq!(seen[0].target.to_string(), "8.210.189.160");
     }
 }
+
+#[tokio::test]
+async fn drops_tcp_packets_with_corrupted_ip_or_tcp_checksum() {
+    with_stack(async |host| {
+        let build_syn = || {
+            let mut pkt = Vec::new();
+            PacketBuilder::ipv4([192, 0, 2, 1], [198, 51, 100, 7], 64)
+                .tcp(32050, 443, 900, 65535)
+                .syn()
+                .write(&mut pkt, &[])
+                .unwrap();
+            pkt
+        };
+
+        // Bad IPv4 header checksum
+        let mut bad_ip = build_syn();
+        bad_ip[10] ^= 0xff;
+        host.send(&bad_ip).await.unwrap();
+
+        // Bad TCP checksum
+        let mut bad_tcp = build_syn();
+        bad_tcp[20 + 16] ^= 0xff;
+        host.send(&bad_tcp).await.unwrap();
+
+        let mut buf = [0u8; 256];
+        assert!(
+            timeout(Duration::from_millis(80), host.recv(&mut buf))
+                .await
+                .is_err()
+        );
+
+        // Valid SYN on the same 4-tuple still succeeds immediately
+        let good = build_syn();
+        host.send(&good).await.unwrap();
+        let n = host.recv(&mut buf).await.unwrap();
+        let ip = IpSlice::from_slice(&buf[..n]).unwrap();
+        let syn_ack = TcpSlice::from_slice(ip.payload().payload).unwrap();
+        assert!(syn_ack.syn() && syn_ack.ack());
+    })
+    .await;
+}

@@ -50,7 +50,7 @@ fn program_dir() -> io::Result<PathBuf> {
 
 /// What a file has to be.
 #[derive(Clone, Copy)]
-pub(crate) enum Known {
+pub enum Known {
     /// The SHA-256 of the whole file.
     File(&'static str),
     /// One of [`OWN_DRIVERS`]. Whoever builds them signs them, which changes the file but not this
@@ -59,17 +59,18 @@ pub(crate) enum Known {
 }
 
 /// A file with the expected content. Nobody can change, rename or delete it while this exists.
-pub(crate) struct Trusted {
-    pub(crate) path: PathBuf,
+pub struct Trusted {
+    pub path: PathBuf,
     _file: File,
 }
 
 /// Opens `name` in the directory of the program. The error is `NotFound` if there is none.
-pub(crate) fn trusted(name: &str, known: Known) -> io::Result<Trusted> {
+pub fn trusted(name: &str, known: Known) -> io::Result<Trusted> {
     trusted_in(&program_dir()?, name, known)
 }
 
-fn trusted_in(dir: &Path, name: &str, known: Known) -> io::Result<Trusted> {
+/// Opens `name` in `dir` and checks it against `known`.
+pub fn trusted_in(dir: &Path, name: &str, known: Known) -> io::Result<Trusted> {
     let path = dir.join(name);
     let mut file = OpenOptions::new()
         .read(true)

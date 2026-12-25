@@ -1,9 +1,7 @@
 use std::{
     borrow::Cow,
-    collections::{HashMap, VecDeque},
-    future::poll_fn,
     io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -12,8 +10,6 @@ use crate::{Config, ForwardIcmp, Stack};
 use anyhow::{Context, Result, bail, ensure};
 use calibox_transport::{Flow, Handler, Origin, Target, icmp::IcmpEchoRequest};
 use etherparse::{IpNumber, IpSlice, PacketBuilder, TcpSlice, UdpSlice};
-use futures_util::{Sink, StreamExt};
-use netstack_smoltcp::{IpFilters, StackBuilder};
 
 pub(crate) mod frag;
 mod icmp;
@@ -21,6 +17,7 @@ mod icmp;
 mod nat;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod system;
+mod tcp;
 
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
 struct Endpoints {
@@ -36,23 +33,37 @@ use tokio::{
 };
 use tracing::debug;
 
+#[cfg(test)]
+mod portable_tests;
 #[cfg(all(test, unix))]
 mod tests;
 
 pub(crate) const DEFAULT_MTU: u16 = 1500;
 pub(crate) const DEFAULT_MAX_TCP: usize = 8192;
 pub(crate) const DEFAULT_MAX_UDP: usize = 2048;
-/// Per-buffer size for netstack-smoltcp (which allocates 4 buffers per TCP socket:
-/// 2 in smoltcp + 2 in TcpSocketControl, so 64 KiB = 256 KiB total per connection).
+/// Per-buffer size for smoltcp (2 buffers per TCP socket: rx + tx).
 const SMOLTCP_TCP_BUFFER_SIZE: u32 = 64 * 1024;
 const DEFAULT_RELAY_BUFFER_SIZE: usize = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_PACKET_BATCH: usize = 64;
 
 /// Each operation transfers exactly one raw IP packet, without a TUN PI header.
 #[allow(async_fn_in_trait)]
 pub trait PacketDevice {
     async fn read_packet(&self, buf: &mut [u8]) -> io::Result<usize>;
     async fn write_packet(&self, packet: &[u8]) -> io::Result<usize>;
+
+    async fn read_packet_vec(&self, buf: &mut Vec<u8>) -> io::Result<usize> {
+        self.read_packet(buf).await
+    }
+
+    fn try_read_packet_vec(&self, _buf: &mut Vec<u8>) -> io::Result<Option<usize>> {
+        Ok(None)
+    }
+
+    fn try_write_packet(&self, _packet: &[u8]) -> io::Result<bool> {
+        Ok(false)
+    }
 }
 
 pub(crate) struct Dispatcher {
@@ -71,6 +82,8 @@ pub(super) enum Incoming<'a> {
         source: SocketAddr,
         target: SocketAddr,
         dscp: u8,
+        ip: IpSlice<'a>,
+        tcp_bytes: &'a [u8],
         segment: TcpSlice<'a>,
     },
     Udp {
@@ -131,15 +144,20 @@ fn defragment<'a>(bytes: &'a [u8], reassembler: &mut frag::Reassembler) -> Optio
     }
 }
 
-fn parse<'a>(
-    bytes: &'a [u8],
-    filters: &IpFilters<'_>,
-    forward_icmp: &ForwardIcmp,
-) -> Option<Incoming<'a>> {
+#[inline]
+pub(super) fn is_unicast_pair(src: IpAddr, dst: IpAddr) -> bool {
+    let ok = |ip: IpAddr| match ip {
+        IpAddr::V4(a) => !(a.is_broadcast() || a.is_multicast() || a.is_unspecified()),
+        IpAddr::V6(a) => !(a.is_multicast() || a.is_unspecified()),
+    };
+    ok(src) && ok(dst)
+}
+
+fn parse<'a>(bytes: &'a [u8], forward_icmp: &ForwardIcmp) -> Option<Incoming<'a>> {
     let ip = IpSlice::from_slice(bytes).ok()?;
     let source = ip.source_addr();
     let target = ip.destination_addr();
-    if ip.is_fragmenting_payload() || !filters.is_allowed(&source, &target) {
+    if ip.is_fragmenting_payload() || !is_unicast_pair(source, target) {
         return None;
     }
     let dscp = match &ip {
@@ -147,19 +165,23 @@ fn parse<'a>(
         IpSlice::Ipv6(ip) => ip.header().traffic_class() >> 2,
     };
     let payload = ip.payload();
-    match payload.ip_number {
+    let proto = payload.ip_number;
+    let l4_bytes = payload.payload;
+    match proto {
         IpNumber::TCP => {
-            let segment = TcpSlice::from_slice(payload.payload).ok()?;
+            let segment = TcpSlice::from_slice(l4_bytes).ok()?;
             Some(Incoming::Tcp {
                 source: SocketAddr::new(source, segment.source_port()),
                 target: SocketAddr::new(target, segment.destination_port()),
                 dscp,
+                ip,
+                tcp_bytes: l4_bytes,
                 segment,
             })
         }
         // Parse datagrams directly to preserve zero-length UDP payloads.
         IpNumber::UDP => {
-            let datagram = UdpSlice::from_slice(payload.payload).ok()?;
+            let datagram = UdpSlice::from_slice(l4_bytes).ok()?;
             Some(Incoming::Udp {
                 source: SocketAddr::new(source, datagram.source_port()),
                 target: SocketAddr::new(target, datagram.destination_port()),
@@ -170,11 +192,11 @@ fn parse<'a>(
         IpNumber::ICMP | IpNumber::IPV6_ICMP => match forward_icmp {
             ForwardIcmp::Blackhole => None,
             ForwardIcmp::Local => {
-                let reply = icmp::echo_reply(source, target, payload.payload)?;
+                let reply = icmp::echo_reply(source, target, l4_bytes)?;
                 Some(Incoming::IcmpLocal { reply })
             }
             ForwardIcmp::Direct => {
-                let (id, seq, data) = icmp::parse_echo_request(source.is_ipv4(), payload.payload)?;
+                let (id, seq, data) = icmp::parse_echo_request(source.is_ipv4(), l4_bytes)?;
                 Some(Incoming::IcmpForward {
                     source,
                     target,
@@ -185,7 +207,7 @@ fn parse<'a>(
                 })
             }
             ForwardIcmp::Device(iface) => {
-                let (id, seq, data) = icmp::parse_echo_request(source.is_ipv4(), payload.payload)?;
+                let (id, seq, data) = icmp::parse_echo_request(source.is_ipv4(), l4_bytes)?;
                 Some(Incoming::IcmpForward {
                     source,
                     target,
@@ -433,58 +455,6 @@ fn udp_packet(source: SocketAddr, target: SocketAddr, reply: &[u8]) -> Result<Ve
     Ok(packet)
 }
 
-fn tcp_next_seq(segment: &TcpSlice<'_>) -> u32 {
-    segment
-        .sequence_number()
-        .wrapping_add(segment.payload().len() as u32)
-        .wrapping_add(u32::from(segment.syn()))
-        .wrapping_add(u32::from(segment.fin()))
-}
-
-fn advance_seq(current: u32, candidate: u32) -> u32 {
-    if (candidate.wrapping_sub(current) as i32) > 0 {
-        candidate
-    } else {
-        current
-    }
-}
-
-fn tcp_rst_packet(
-    source: SocketAddr,
-    target: SocketAddr,
-    seq: u32,
-    ack: Option<u32>,
-) -> Result<Vec<u8>> {
-    let builder = packet_builder(source, target)?;
-    let tcp = builder.tcp(source.port(), target.port(), seq, 0).rst();
-    let mut packet = Vec::with_capacity(64);
-    match ack {
-        Some(ack_num) => tcp.ack(ack_num).write(&mut packet, &[])?,
-        None => tcp.write(&mut packet, &[])?,
-    }
-    Ok(packet)
-}
-
-struct TcpConnState {
-    dscp: u8,
-    pending_permit: Option<OwnedSemaphorePermit>,
-    client_next_seq: u32,
-    server_next_seq: Option<u32>,
-    last_seen: Instant,
-}
-
-struct TcpConnGuard {
-    endpoints: Endpoints,
-    failed: bool,
-    closed_tx: mpsc::UnboundedSender<(Endpoints, bool)>,
-}
-
-impl Drop for TcpConnGuard {
-    fn drop(&mut self) {
-        let _ = self.closed_tx.send((self.endpoints, self.failed));
-    }
-}
-
 /// Runs the stack on any source of IP packets. Only the `smoltcp` stack works without a real
 /// interface. Reads must be cancellation safe.
 pub async fn run(
@@ -506,7 +476,15 @@ pub(crate) async fn run_with_dispatcher(
     config: Config,
     dispatcher: Arc<Dispatcher>,
 ) -> Result<()> {
-    run_with_mode(device, config, dispatcher, false).await
+    run_with_mode(
+        device,
+        config,
+        dispatcher,
+        false,
+        tcp::Clock::Monotonic,
+        None,
+    )
+    .await
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -521,7 +499,15 @@ pub(crate) async fn run_inherited(
             .with_relay_buffer_size(config.relay_buffer_size)
             .with_icmp_concurrency(config.icmp_concurrency),
     );
-    run_with_mode(device, config, dispatcher, true).await
+    run_with_mode(
+        device,
+        config,
+        dispatcher,
+        true,
+        tcp::Clock::Monotonic,
+        None,
+    )
+    .await
 }
 
 async fn run_with_mode(
@@ -529,31 +515,35 @@ async fn run_with_mode(
     config: Config,
     dispatcher: Arc<Dispatcher>,
     inherited_fd: bool,
+    clock: tcp::Clock,
+    wake_rx: Option<tokio::sync::watch::Receiver<u64>>,
 ) -> Result<()> {
     if config.stack != Stack::Smoltcp {
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        return system::run(device, config, dispatcher, inherited_fd).await;
+        {
+            let _ = (clock, wake_rx);
+            return system::run(device, config, dispatcher, inherited_fd).await;
+        }
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         {
-            let _ = inherited_fd;
+            let _ = (inherited_fd, clock, wake_rx);
             bail!("system and mixed stacks are supported only on Linux and Android");
         }
     }
     let _ = inherited_fd;
+    let mut wake_rx = wake_rx;
     let mtu = config.mtu;
     let tcp_buf = config.tcp_buffer_size.unwrap_or(SMOLTCP_TCP_BUFFER_SIZE);
-    let (stack, runner, _, listener) = StackBuilder::default()
-        .mtu(mtu.into())
-        .enable_tcp(true)
-        .tcp_recv_buffer_size(tcp_buf)
-        .tcp_send_buffer_size(tcp_buf)
-        .build()?;
-    let (mut stack_tx, mut stack_rx) = StreamExt::split(stack);
-    let runner = runner.context("missing TCP runner")?;
-    let mut listener = listener.context("missing TCP listener")?;
+    let checksum_fn = config
+        .checksum_fn
+        .unwrap_or_else(|| crate::checksum::select_checksum_fn(true));
+    let tcp_stack = Arc::new(tcp::TcpStack::new_with_clock(
+        mtu,
+        tcp_buf,
+        checksum_fn,
+        clock,
+    ));
     let mut tcp = JoinSet::new();
-    let mut active_tcp: HashMap<Endpoints, TcpConnState> = HashMap::new();
-    let (closed_tx, mut closed_rx) = mpsc::unbounded_channel::<(Endpoints, bool)>();
     let (icmp_tx, mut icmp_rx) = mpsc::channel::<Vec<u8>>(dispatcher.icmp_concurrency());
     let mut udp = calibox_transport::udp::Sessions::<Endpoints>::new(udp_session_limit(
         config.max_udp_sessions,
@@ -564,250 +554,176 @@ async fn run_with_mode(
     let mut reassembler = frag::Reassembler::default();
     let mut frag_tick = interval(Duration::from_secs(10));
     let mut buf = vec![0; usize::from(mtu).max(1500) + 64];
-    let filters = IpFilters::with_non_broadcast();
-    let mut pending_tcp: VecDeque<Vec<u8>> = VecDeque::new();
-    let mut stack_needs_flush = false;
+    let mut egress_batch: Vec<Vec<u8>> = Vec::with_capacity(MAX_PACKET_BATCH);
 
-    // Poll the driver independently and decouple stack input from output so a
-    // full stack input queue never blocks draining outbound packets or accepts.
-    const MAX_PENDING_TCP: usize = 256;
-    let pump = async {
-        loop {
-            let has_pending = !pending_tcp.is_empty();
-            let packet = tokio::select! {
-                _ = frag_tick.tick() => {
-                    let now = Instant::now();
-                    reassembler.expire(now);
-                    active_tcp.retain(|_, state| {
-                        state.pending_permit.is_none()
-                            || now.saturating_duration_since(state.last_seen) < TIMEOUT
-                    });
-                    continue;
-                }
-                result = device.read_packet(&mut buf) => {
-                    let n = result.context("read TUN packet")?;
-                    ensure!(n != 0, "TUN device closed");
-                    let Some(bytes) = defragment(&buf[..n], &mut reassembler) else {
-                        continue;
-                    };
-                    match parse(&bytes, &filters, &config.forward_icmp) {
-                        Some(Incoming::Tcp {
-                            source,
-                            target,
-                            dscp,
-                            segment,
-                        }) => {
-                            let endpoints = Endpoints { source, target };
-                            let now = Instant::now();
-                            let next_seq = tcp_next_seq(&segment);
-                            if segment.syn() && !segment.ack() {
-                                if let Some(state) = active_tcp.get_mut(&endpoints) {
-                                    // Deduplicate SYN retransmissions: netstack-smoltcp allocates
-                                    // a new socket on every SYN, so ignore duplicates for active
-                                    // 4-tuples.
-                                    state.last_seen = now;
-                                    state.client_next_seq = next_seq;
-                                    continue;
-                                }
-                                if pending_tcp.len() >= MAX_PENDING_TCP {
-                                    debug!("dropping inbound TCP SYN: smoltcp queue full");
-                                    continue;
-                                }
-                                let Some(permit) = dispatcher.reserve_tcp() else {
-                                    continue;
-                                };
-                                active_tcp.insert(
-                                    endpoints,
-                                    TcpConnState {
-                                        pending_permit: Some(permit),
-                                        dscp,
-                                        client_next_seq: next_seq,
-                                        server_next_seq: None,
-                                        last_seen: now,
-                                    },
-                                );
-                                pending_tcp.push_back(bytes.into_owned());
-                            } else {
-                                if let Some(state) = active_tcp.get_mut(&endpoints) {
-                                    state.last_seen = now;
-                                    state.client_next_seq =
-                                        advance_seq(state.client_next_seq, next_seq);
-                                }
-                                if pending_tcp.len() < MAX_PENDING_TCP {
-                                    pending_tcp.push_back(bytes.into_owned());
-                                } else {
-                                    debug!("dropping inbound TCP packet: smoltcp queue full");
-                                }
-                            }
-                        }
-                        Some(Incoming::Udp { source, target, dscp, data }) => {
-                            dispatcher.udp(&mut udp, source, target, Some(dscp), data.to_vec());
-                        }
-                        Some(Incoming::IcmpLocal { reply }) => {
-                            if let Err(error) = write_fragmented(&device, reply, mtu).await {
-                                debug!(%error, "TUN ICMP reply write failed");
-                            }
-                        }
-                        Some(Incoming::IcmpForward {
-                            source,
-                            target,
-                            id,
-                            seq,
-                            data,
-                            interface,
-                        }) => {
-                            dispatcher.icmp_forward(
-                                &icmp_tx,
-                                source,
-                                target,
-                                id,
-                                seq,
-                                data.to_vec(),
-                                interface,
-                            );
-                        }
-                        _ => {}
-                    }
-                    continue;
-                }
-                res = poll_fn(|cx| {
-                    if has_pending {
-                        Pin::new(&mut stack_tx).poll_ready(cx)
-                    } else {
-                        Pin::new(&mut stack_tx).poll_flush(cx)
-                    }
-                }), if has_pending || stack_needs_flush => {
-                    res.context("TCP stack input failed")?;
-                    if let Some(pkt) = pending_tcp.pop_front() {
-                        Pin::new(&mut stack_tx)
-                            .start_send(pkt)
-                            .context("TCP stack input failed")?;
-                        stack_needs_flush = true;
-                    } else {
-                        stack_needs_flush = false;
-                    }
-                    continue;
-                }
-                connection = listener.next() => {
-                    let (stream, source, target) = connection.context("TCP listener stopped")?;
-                    let endpoints = Endpoints { source, target };
-                    let slot = active_tcp
-                        .get_mut(&endpoints)
-                        .and_then(|state| state.pending_permit.take())
-                        .or_else(|| dispatcher.reserve_tcp());
-                    let Some(slot) = slot else {
-                        if let Some(state) = active_tcp.remove(&endpoints) {
-                            if let Ok(smol_rst) =
-                                tcp_rst_packet(source, target, state.client_next_seq, None)
-                            {
-                                pending_tcp.push_front(smol_rst);
-                            }
-                            let srv_seq = state.server_next_seq.unwrap_or(0);
-                            if let Ok(client_rst) = tcp_rst_packet(
-                                target,
-                                source,
-                                srv_seq,
-                                Some(state.client_next_seq),
-                            ) && let Err(error) = write_fragmented(&device, client_rst, mtu).await
-                            {
-                                debug!(%error, "TUN TCP RST write failed");
-                            }
-                        }
-                        continue;
-                    };
-                    let dscp = active_tcp.get(&endpoints).map_or(0, |state| state.dscp);
-                    let dispatcher = dispatcher.clone();
-                    let closed_tx = closed_tx.clone();
-                    tcp.spawn(async move {
-                        let mut guard = TcpConnGuard {
-                            endpoints,
-                            failed: true,
-                            closed_tx,
-                        };
-                        let result = dispatcher.tcp(slot, stream, source, target, dscp).await;
-                        guard.failed = result.is_err();
-                        result
-                    });
-                    continue;
-                }
-                Some((endpoints, failed)) = closed_rx.recv() => {
-                    if let Some(state) = active_tcp.remove(&endpoints)
-                        && failed
-                    {
-                        // Abort the smoltcp socket immediately with a synthetic client->server
-                        // RST so it transitions to Closed instead of lingering in FIN_WAIT for
-                        // 7200s, and send a server->client RST to the local peer.
-                        if let Ok(smol_rst) = tcp_rst_packet(
-                            endpoints.source,
-                            endpoints.target,
-                            state.client_next_seq,
-                            None,
-                        ) {
-                            pending_tcp.push_front(smol_rst);
-                        }
-                        let srv_seq = state.server_next_seq.unwrap_or(0);
-                        if let Ok(client_rst) = tcp_rst_packet(
-                            endpoints.target,
-                            endpoints.source,
-                            srv_seq,
-                            Some(state.client_next_seq),
-                        ) && let Err(error) = write_fragmented(&device, client_rst, mtu).await
-                        {
-                            debug!(%error, "TUN TCP RST write failed");
-                        }
-                    }
-                    continue;
-                }
-                Some(result) = tcp.join_next() => {
-                    // The Handler may include sensitive context in its errors.
-                    match result {
-                        Ok(Err(_)) => debug!("TUN TCP connection failed"),
-                        Ok(Ok(())) => {}
-                        Err(err) => tracing::warn!(%err, "TUN TCP task panicked"),
-                    }
-                    continue;
-                }
-                (pair, reply) = udp.recv() => {
-                    let Ok(packet) = udp_packet(pair.target, pair.source, &reply) else { continue };
-                    packet
-                }
-                Some(packet) = icmp_rx.recv() => packet,
-                packet = stack_rx.next() => {
-                    let packet = packet.context("TCP stack stopped")??;
-                    if let Ok(ip) = IpSlice::from_slice(&packet)
-                        && ip.payload().ip_number == IpNumber::TCP
-                        && let Ok(seg) = TcpSlice::from_slice(ip.payload().payload)
-                    {
-                        let endpoints = Endpoints {
-                            source: SocketAddr::new(ip.destination_addr(), seg.destination_port()),
-                            target: SocketAddr::new(ip.source_addr(), seg.source_port()),
-                        };
-                        if let Some(state) = active_tcp.get_mut(&endpoints) {
-                            let srv_next = tcp_next_seq(&seg);
-                            state.server_next_seq = Some(match state.server_next_seq {
-                                Some(cur) => advance_seq(cur, srv_next),
-                                None => srv_next,
-                            });
-                        }
-                    }
-                    packet
-                }
-            };
+    loop {
+        let next_tcp_delay = tcp_stack.poll_egress(&mut egress_batch);
+        for packet in egress_batch.drain(..) {
             if let Err(error) = write_fragmented(&device, packet, mtu).await {
                 debug!(%error, "TUN packet write failed");
             }
         }
-    };
-    tokio::select! {
-        result = runner => {
-            result.context("TCP runner failed")?;
-            bail!("TCP runner stopped")
+
+        tokio::select! {
+            _ = frag_tick.tick() => {
+                reassembler.expire(Instant::now());
+            }
+            () = tcp_stack.work() => {}
+            _ = async {
+                match &mut wake_rx {
+                    Some(rx) => {
+                        let _ = rx.changed().await;
+                    }
+                    None => std::future::pending().await,
+                }
+            } => {}
+            () = async {
+                match next_tcp_delay {
+                    Some(d) if d.is_zero() => tokio::task::yield_now().await,
+                    Some(d) => tokio::time::sleep(d).await,
+                    None => std::future::pending().await,
+                }
+            } => {}
+            result = device.read_packet_vec(&mut buf) => {
+                let mut n = result.context("read TUN packet")?;
+                let mut processed = 0usize;
+                loop {
+                    ensure!(n != 0, "TUN device closed");
+                    handle_inbound_packet(
+                        &buf[..n],
+                        &config.forward_icmp,
+                        &mut reassembler,
+                        &tcp_stack,
+                        &dispatcher,
+                        &mut tcp,
+                        &mut udp,
+                        &icmp_tx,
+                        &mut egress_batch,
+                    );
+                    processed += 1;
+                    if processed >= MAX_PACKET_BATCH {
+                        break;
+                    }
+                    match device.try_read_packet_vec(&mut buf).context("read TUN packet")? {
+                        Some(next_n) => n = next_n,
+                        None => break,
+                    }
+                }
+            }
+            Some(result) = tcp.join_next() => {
+                match result {
+                    Ok(Err(_)) => debug!("TUN TCP connection failed"),
+                    Ok(Ok(())) => {}
+                    Err(err) => tracing::warn!(%err, "TUN TCP task panicked"),
+                }
+            }
+            (pair, reply) = udp.recv() => {
+                if let Ok(packet) = udp_packet(pair.target, pair.source, &reply) {
+                    egress_batch.push(packet);
+                }
+            }
+            Some(packet) = icmp_rx.recv() => {
+                egress_batch.push(packet);
+                while egress_batch.len() < MAX_PACKET_BATCH
+                    && let Ok(next_pkt) = icmp_rx.try_recv()
+                {
+                    egress_batch.push(next_pkt);
+                }
+            }
         }
-        result = pump => result,
+
+        for packet in egress_batch.drain(..) {
+            if let Err(error) = write_fragmented(&device, packet, mtu).await {
+                debug!(%error, "TUN packet write failed");
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_inbound_packet(
+    raw: &[u8],
+    forward_icmp: &ForwardIcmp,
+    reassembler: &mut frag::Reassembler,
+    tcp_stack: &Arc<tcp::TcpStack>,
+    dispatcher: &Arc<Dispatcher>,
+    tcp_tasks: &mut JoinSet<Result<()>>,
+    udp: &mut calibox_transport::udp::Sessions<Endpoints>,
+    icmp_tx: &mpsc::Sender<Vec<u8>>,
+    egress_batch: &mut Vec<Vec<u8>>,
+) {
+    let Some(bytes) = defragment(raw, reassembler) else {
+        return;
+    };
+    match parse(&bytes, forward_icmp) {
+        Some(Incoming::Tcp {
+            source,
+            target,
+            dscp,
+            ip,
+            tcp_bytes,
+            segment,
+        }) => {
+            if !tcp::verify_tcp_checksums(&ip, tcp_bytes, tcp_stack.checksum_fn()) {
+                return;
+            }
+            let is_pure_syn = segment.syn() && !segment.ack();
+            let is_rst = segment.rst();
+            if let Some(accepted) = tcp_stack.ingest(
+                source,
+                target,
+                dscp,
+                is_pure_syn,
+                is_rst,
+                &bytes,
+                dispatcher,
+            ) {
+                let dispatcher = dispatcher.clone();
+                tcp_tasks.spawn(async move {
+                    dispatcher
+                        .tcp(
+                            accepted.permit,
+                            accepted.stream,
+                            accepted.source,
+                            accepted.target,
+                            accepted.dscp,
+                        )
+                        .await
+                });
+            }
+        }
+        Some(Incoming::Udp {
+            source,
+            target,
+            dscp,
+            data,
+        }) => {
+            dispatcher.udp(udp, source, target, Some(dscp), data.to_vec());
+        }
+        Some(Incoming::IcmpLocal { reply }) => {
+            egress_batch.push(reply);
+        }
+        Some(Incoming::IcmpForward {
+            source,
+            target,
+            id,
+            seq,
+            data,
+            interface,
+        }) => {
+            dispatcher.icmp_forward(icmp_tx, source, target, id, seq, data.to_vec(), interface);
+        }
+        None => {}
     }
 }
 
 async fn write(device: &impl PacketDevice, packet: &[u8]) -> Result<()> {
+    if device
+        .try_write_packet(packet)
+        .context("write TUN packet")?
+    {
+        return Ok(());
+    }
     let n = device
         .write_packet(packet)
         .await

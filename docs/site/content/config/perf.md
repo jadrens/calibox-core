@@ -125,7 +125,7 @@ ADTP GF(2⁸) FEC 的编解码方式．可选值为 `auto`、`scalar` 和 `simd`
 
 **`tun-tcp-buffer-kb`**: `integer`
 
-`smoltcp` 中单个 TCP 连接每个缓冲区的大小．取值范围为 `8–256` KiB．默认为 `profile`．
+TUN 的 `smoltcp` 中单个 TCP 连接的缓冲基数（收发缓冲各为该值的 2 倍，总计 4 倍）．取值范围为 `8–256` KiB．默认为 `profile`．
 
 **`dir24-8-min-ranges`**: `integer`
 

@@ -168,7 +168,7 @@ pub struct Config {
     pub max_tcp_sessions: usize,
     /// Maximum concurrent UDP sessions (0 = unlimited; default 2048).
     pub max_udp_sessions: usize,
-    /// Startup-resolved smoltcp per-socket TCP buffer size in bytes (from `perf.tun-tcp-buffer-kb`).
+    /// Startup-resolved smoltcp TCP buffer unit in bytes (from `perf.tun-tcp-buffer-kb`; rx/tx allocate 2x each).
     #[serde(skip)]
     pub tcp_buffer_size: Option<u32>,
     /// Startup-resolved relay copy buffer size in bytes (from `perf.relay-buffer-kb`).

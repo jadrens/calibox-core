@@ -9,7 +9,6 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use ipnet::IpNet;
-use netstack_smoltcp::IpFilters;
 use tokio::{
     net::{TcpListener, TcpSocket, TcpStream, UdpSocket},
     sync::mpsc,
@@ -203,7 +202,6 @@ pub(super) async fn run(
     }
     let mut reassembler = Reassembler::default();
     let mut tick = interval(Duration::from_secs(10));
-    let filters = IpFilters::with_non_broadcast();
     let buf_len = usize::from(mtu).max(1500) + 64;
     let mut buf = vec![0; buf_len];
     let mut buf4 = vec![0; 65535];
@@ -280,12 +278,13 @@ pub(super) async fn run(
                 let Some(bytes) = defragment(&buf[..n], &mut reassembler) else {
                     continue;
                 };
-                let packet = match parse(&bytes, &filters, &config.forward_icmp) {
+                let packet = match parse(&bytes, &config.forward_icmp) {
                     Some(Incoming::Tcp {
                         source,
                         target,
                         dscp,
                         segment,
+                        ..
                     }) => {
                         let Some(socket) = relay(target) else {
                             continue;
