@@ -1,5 +1,5 @@
 use crate::{
-    HANDSHAKE,
+    HANDSHAKE, adtp_udp,
     config::Id,
     encryption,
     flight_recorder::FlowRecorder,
@@ -60,6 +60,7 @@ pub struct Outbound {
     pub(crate) udp443: bool,
     pub(crate) encryption: Option<Arc<encryption::ClientInstance>>,
     pub(crate) tunnels: Arc<xudp::Pool>,
+    pub(crate) adtp_udp: Arc<adtp_udp::ClientPool>,
     pub(crate) mode: OutboundMode,
 }
 
@@ -425,6 +426,33 @@ impl Outbound {
             pool: pool.clone(),
         });
         Ok(pool)
+    }
+
+    async fn get_vless_adtp_connection(
+        &self,
+        adtp: &VlessAdtpOutbound,
+    ) -> Result<calibox_adtp::AdtpConnection> {
+        match adtp {
+            VlessAdtpOutbound::Static { pool, .. } => Ok(pool.get_connection().await?),
+            VlessAdtpOutbound::Dynamic { base_cfg, cached } => {
+                let pool = self
+                    .resolve_vless_adtp_pool(base_cfg, cached, false)
+                    .await?;
+                match pool.get_connection().await {
+                    Ok(c) => Ok(c),
+                    Err(first_err) => {
+                        let refreshed = self
+                            .resolve_vless_adtp_pool(base_cfg, cached, true)
+                            .await?;
+                        if Arc::ptr_eq(&pool, &refreshed) {
+                            Err(first_err.into())
+                        } else {
+                            Ok(refreshed.get_connection().await?)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     async fn open_vless_adtp_stream(
@@ -1391,10 +1419,18 @@ impl Handler for Outbound {
             self.udp && (self.udp443 || flow.port != 443),
             "VLESS UDP disabled"
         );
+        if self.encryption.is_none()
+            && let OutboundMode::Standard(std) = &self.mode
+            && let Some(adtp) = &std.adtp
+        {
+            let conn = self.get_vless_adtp_connection(adtp).await?;
+            return Ok(Some(self.adtp_udp.associate(conn, self.id, flow)?));
+        }
         Ok(Some(self.tunnels.associate(self, flow).await?))
     }
 
     fn on_network_changed(&self) {
         self.tunnels.evict_all();
+        self.adtp_udp.evict_all();
     }
 }

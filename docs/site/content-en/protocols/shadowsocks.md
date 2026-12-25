@@ -34,7 +34,7 @@ Calibox also provides the following low-CPU ciphers:
 
 1. The connection is established over `transport.type`: `tcp` (default), `tcp-plug-obfs`, `ws-plug-v2ray`, the external `tcp-plug-sip003`, or `adtp-*`.
 2. TCP supports server-first data, half-close, and TFO on Linux/Android (`transport.config.enable-tfo`).
-3. When `transport.type: tcp` is used, UDP goes through native sockets or UoT. UoT v1 uses `sp.udp-over-tcp.arpa:0` and v2 uses `sp.v2.udp-over-tcp.arpa:0`. Over `adtp-*`, `enable-udp: true` automatically enables UoT v2.
+3. When `transport.type: tcp` is used, UDP goes through native sockets or UoT. UoT v1 uses `sp.udp-over-tcp.arpa:0` and v2 uses `sp.v2.udp-over-tcp.arpa:0`. Over `adtp-*`, `enable-udp: true` uses native ADTP datagrams by default (with automatic MTU fragmentation), while explicit `udp-over-tcp: true` selects UoT over ADTP streams.
 
 ## Core Mechanisms
 

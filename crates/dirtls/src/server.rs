@@ -1006,6 +1006,22 @@ impl Server {
                         accepted = listener.accept() => {
                             let conn = accepted?;
                             let peer = conn.peer_addr();
+                            if server.udp && server.decryption.is_none() {
+                                let dgram_conn = conn.clone();
+                                let dgram_server = server.clone();
+                                let dgram_handler = handler.clone();
+                                let dgram_name = name.clone();
+                                conn_tasks.spawn(async move {
+                                    crate::adtp_udp::serve_connection(
+                                        dgram_conn,
+                                        peer,
+                                        dgram_name,
+                                        dgram_server,
+                                        dgram_handler,
+                                    )
+                                    .await;
+                                });
+                            }
                             let tx = stream_tx.clone();
                             conn_tasks.spawn(async move {
                                 loop {

@@ -18,7 +18,7 @@ outbounds:
     password: '<password>'                      # ss2022 填写 Base64 密钥
     # user: alice                               # 代替 password，引用顶层 users
     # enable-udp: true                          # 默认：true
-    # udp-over-tcp: false                       # false | true | 1 | 2 | { enabled, version }．默认：false，ADTP 为 true
+    # udp-over-tcp: false                       # false | true | 1 | 2 | { enabled, version }．默认：false（adtp-* 默认走原生 ADTP Datagram）
     # udp-over-tcp-version: 2                   # 1 | 2，与 udp-over-tcp 同用．默认：2
     <!-- quote: yaml-dial -->
 
@@ -134,7 +134,7 @@ openssl rand -base64 16
 
 **`udp-over-tcp`**: `boolean` | `integer` | `object`
 
-是否通过 TCP 传输 UDP（UoT）．默认为 `false`．可以填写 `true`、版本号 `1` 或 `2`，也可以填写对象 `{ enabled: true, version: 2 }`．使用 `adtp-*` 传输时自动采用 UoT v2，此时不能设为 `false`，除非 `enable-udp` 为 `false`．
+是否通过 TCP 传输 UDP（UoT）．默认为 `false`．可以填写 `true`、版本号 `1` 或 `2`，也可以填写对象 `{ enabled: true, version: 2 }`．使用 `adtp-*` 传输时，默认（`false`）直接走带自动分片的原生 ADTP Datagram；显式设为 `true`、`1` 或 `2` 时仍走 ADTP 流内的 UoT．
 
 **`udp-over-tcp-version`**: `integer`
 

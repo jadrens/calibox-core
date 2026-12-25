@@ -180,16 +180,63 @@ async fn ss2022_over_adtp_forwarding_half_close_0rtt_concurrency_and_uot() -> Re
         h.await??;
     }
 
-    // 3. Auto-defaulted UoT over ADTP
+    // 3. Default native ADTP datagram UDP (small + 8 KiB fragmented)
+    let mut assoc = timeout(
+        Duration::from_secs(5),
+        outbound.associate(Flow {
+            user: Some(0),
+            inbound: "test".into(),
+            host: udp_echo_addr.ip().to_string(),
+            port: udp_echo_addr.port(),
+            source: "127.0.0.1:20002".parse()?,
+            ingress: Default::default(),
+        }),
+    )
+    .await??
+    .expect("ADTP datagram UDP enabled");
+    assoc.send(b"ping-dgram-adtp".to_vec()).await?;
+    let reply = timeout(Duration::from_secs(5), assoc.recv()).await??;
+    assert_eq!(reply, b"UDP:ping-dgram-adtp");
+
+    let large = (0..8192u32).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    assoc.send(large.clone()).await?;
+    let large_reply = timeout(Duration::from_secs(5), assoc.recv()).await??;
+    let mut expected_large = b"UDP:".to_vec();
+    expected_large.extend_from_slice(&large);
+    assert_eq!(large_reply, expected_large);
+
+    // 4. Explicit udp-over-tcp: true (UoT v2) still works over ADTP streams
+    let uot_proxy: Proxy = serde_json::from_value(serde_json::json!({
+        "server": "127.0.0.1",
+        "port": listen_addr.port(),
+        "cipher": "2022-blake3-aes-128-gcm",
+        "password": ss_key,
+        "enable-udp": true,
+        "udp-over-tcp": true,
+        "transport": {
+            "type": "adtp-udp",
+            "config": {
+                "psk": psk_hex,
+                "enable-zero-rtt": true
+            }
+        }
+    }))?;
+    let uot_outbound = outbound_with_perf(
+        "ss2022",
+        uot_proxy,
+        None,
+        None,
+        Some(calibox_adtp::AdtpPerf::default()),
+    )?;
     let reply = timeout(
         Duration::from_secs(5),
-        outbound.exchange(
+        uot_outbound.exchange(
             Flow {
                 user: Some(0),
                 inbound: "test".into(),
                 host: udp_echo_addr.ip().to_string(),
                 port: udp_echo_addr.port(),
-                source: "127.0.0.1:20002".parse()?,
+                source: "127.0.0.1:20003".parse()?,
                 ingress: Default::default(),
             },
             b"ping-uot-adtp".to_vec(),
@@ -235,8 +282,8 @@ fn ss_adtp_validation_rejects_legacy_plugin_and_explicit_uot_disable() {
     }))
     .is_err());
 
-    // Outbound: transport: adtp-udp + enable-udp: true + udp-over-tcp: false rejected
-    let bad_proxy_uot: Proxy = serde_json::from_value(serde_json::json!({
+    // Outbound: transport: adtp-udp + enable-udp: true + udp-over-tcp: false selects native ADTP datagrams
+    let native_dgram_proxy: Proxy = serde_json::from_value(serde_json::json!({
         "server": "127.0.0.1",
         "port": 443,
         "cipher": "2022-blake3-aes-128-gcm",
@@ -249,10 +296,23 @@ fn ss_adtp_validation_rejects_legacy_plugin_and_explicit_uot_disable() {
         }
     }))
     .unwrap();
-    let err = outbound_with_perf("ss2022", bad_proxy_uot, None, None, None)
-        .err()
-        .unwrap();
-    assert!(err.to_string().contains("requires udp-over-tcp"));
+    assert!(outbound_with_perf("ss2022", native_dgram_proxy, None, None, None).is_ok());
+
+    // Outbound: invalid udp-over-tcp-version is still rejected
+    let bad_uot_ver: Proxy = serde_json::from_value(serde_json::json!({
+        "server": "127.0.0.1",
+        "port": 443,
+        "cipher": "2022-blake3-aes-128-gcm",
+        "password": ss_key,
+        "enable-udp": true,
+        "udp-over-tcp-version": 3,
+        "transport": {
+            "type": "adtp-udp",
+            "config": { "psk": psk_hex }
+        }
+    }))
+    .unwrap();
+    assert!(outbound_with_perf("ss2022", bad_uot_ver, None, None, None).is_err());
 
     // ADTP mode-scoped validation via SS/SS2022 config:
     // 1. dial is FEC-only (rejected in retransmit mode)

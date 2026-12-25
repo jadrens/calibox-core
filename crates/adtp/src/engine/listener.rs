@@ -430,6 +430,7 @@ async fn run_server_demux(
             cmd_tx,
             accept_stream_rx: Arc::new(tokio::sync::Mutex::new(accept_stream_rx)),
             datagram_rx: Arc::new(tokio::sync::Mutex::new(datagram_rx)),
+            dgram_mux: Arc::new(std::sync::OnceLock::new()),
             stats,
         };
         if accept_tx.send(conn).is_err() {

@@ -4,7 +4,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -516,7 +516,28 @@ impl Pool {
     }
 }
 
+struct AdtpDgramAssoc(calibox_adtp::dgram_mux::DgramSession);
+
+#[async_trait]
+impl Datagram for AdtpDgramAssoc {
+    async fn send(&mut self, packet: Vec<u8>) -> Result<()> {
+        self.0.send(&packet).map_err(Into::into)
+    }
+
+    async fn recv(&mut self) -> Result<Vec<u8>> {
+        let body = self.0.recv().await?;
+        Ok(body.to_vec())
+    }
+}
+
 async fn open_client_socket(endpoint: &Endpoint) -> Result<Association> {
+    if endpoint.adtp.is_some() {
+        let conn = endpoint
+            .get_adtp_connection()
+            .await?
+            .ok_or_else(|| anyhow!("missing ADTP outbound"))?;
+        return Ok(Box::new(AdtpDgramAssoc(conn.open_datagram_session()?)));
+    }
     let addr = endpoint.config.addr();
     let host = addr.host();
     match &endpoint.dialer {
@@ -729,6 +750,7 @@ impl Datagram for ClientAssoc {
 #[derive(Clone, Eq, Hash, PartialEq)]
 enum RouteClient {
     Session(u64),
+    Dgram(u32),
     Peer(SocketAddr),
 }
 
@@ -742,7 +764,7 @@ impl Route {
     fn session(&self) -> Option<u64> {
         match self.client {
             RouteClient::Session(cid) => Some(cid),
-            RouteClient::Peer(_) => None,
+            RouteClient::Dgram(_) | RouteClient::Peer(_) => None,
         }
     }
 }
@@ -751,6 +773,194 @@ struct Server {
     socket: UdpSocket,
     endpoint: Arc<Endpoint>,
     handler: Arc<dyn Handler>,
+}
+
+pub(crate) async fn serve_adtp(
+    conn: calibox_adtp::AdtpConnection,
+    peer: SocketAddr,
+    name: String,
+    endpoint: Arc<Endpoint>,
+    handler: Arc<dyn Handler>,
+) {
+    let mut assembler = calibox_adtp::dgram_mux::FragmentAssembler::default();
+    let mut tasks = JoinSet::new();
+    let mut routes: HashMap<Route, mpsc::Sender<Vec<u8>>> = HashMap::new();
+    let mut server_sessions: HashMap<u64, (u64, Arc<AtomicU64>)> = HashMap::new();
+    let mut session_dgram_ids: HashMap<u64, Arc<AtomicU32>> = HashMap::new();
+    let mut requests = Sessions::default();
+    let mut sweep = interval(IDLE / 2);
+    let reply_pkt_ids = Arc::new(AtomicU16::new(0));
+    loop {
+        tokio::select! {
+            _ = sweep.tick() => requests.expire(),
+            Some(result) = tasks.join_next(), if !tasks.is_empty() => {
+                match result {
+                    Ok(route) => {
+                        if routes.get(&route).is_some_and(mpsc::Sender::is_closed) {
+                            routes.remove(&route);
+                            if let Some(cid) = route.session()
+                                && !routes.keys().any(|r| r.session() == Some(cid))
+                            {
+                                server_sessions.remove(&cid);
+                                session_dgram_ids.remove(&cid);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        routes.retain(|_, tx| !tx.is_closed());
+                        server_sessions.retain(|cid, _| {
+                            routes.keys().any(|r| r.session() == Some(*cid))
+                        });
+                        session_dgram_ids.retain(|cid, _| {
+                            routes.keys().any(|r| r.session() == Some(*cid))
+                        });
+                    }
+                }
+            }
+            received = conn.recv_datagram() => {
+                let Ok(frame) = received else { break };
+                let Some((dgram_sid, body)) = assembler.feed(frame) else { continue };
+                let mut buf = body.to_vec();
+                let Some((len, target, ctrl)) = endpoint.decode(Direction::Request, &mut buf) else {
+                    continue;
+                };
+                if let Some(control) = &ctrl
+                    && !requests.accept(control.client_session_id, control.packet_id, MAX_SESSIONS * 8)
+                {
+                    continue;
+                }
+                let session = ctrl.map(|c| c.client_session_id);
+                let reply_sid = if let Some(cid) = session {
+                    let slot = session_dgram_ids
+                        .entry(cid)
+                        .or_insert_with(|| Arc::new(AtomicU32::new(dgram_sid)))
+                        .clone();
+                    slot.store(dgram_sid, Ordering::Relaxed);
+                    slot
+                } else {
+                    Arc::new(AtomicU32::new(dgram_sid))
+                };
+                let route = Route {
+                    client: match session {
+                        Some(cid) => RouteClient::Session(cid),
+                        None => RouteClient::Dgram(dgram_sid),
+                    },
+                    target,
+                };
+                buf.truncate(len);
+                let first = match routes.get(&route) {
+                    Some(tx) => match tx.try_send(buf) {
+                        Ok(()) | Err(TrySendError::Full(_)) => continue,
+                        Err(TrySendError::Closed(data)) => data,
+                    },
+                    None => buf,
+                };
+                if tasks.len() >= MAX_SESSIONS {
+                    continue;
+                }
+                let Ok(flow) = inbound_flow(&name, peer, &route.target) else { continue };
+                let (server_session_id, server_packet_id) = match session {
+                    Some(cid) => server_sessions
+                        .entry(cid)
+                        .or_insert_with(|| (rand::random(), Arc::new(AtomicU64::new(0))))
+                        .clone(),
+                    None => (rand::random(), Arc::new(AtomicU64::new(0))),
+                };
+                let (tx, rx) = mpsc::channel(QUEUE_DEPTH);
+                routes.insert(route.clone(), tx);
+                let ep = endpoint.clone();
+                let h = handler.clone();
+                let reply_conn = conn.clone();
+                let reply_ids = Arc::clone(&reply_pkt_ids);
+                tasks.spawn(async move {
+                    let _ = relay_adtp(
+                        &ep,
+                        &h,
+                        &reply_conn,
+                        reply_sid,
+                        reply_ids,
+                        &route,
+                        flow,
+                        first,
+                        rx,
+                        server_session_id,
+                        server_packet_id,
+                    )
+                    .await;
+                    route
+                });
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn relay_adtp(
+    endpoint: &Endpoint,
+    base_handler: &Arc<dyn Handler>,
+    conn: &calibox_adtp::AdtpConnection,
+    reply_sid: Arc<AtomicU32>,
+    reply_ids: Arc<AtomicU16>,
+    route: &Route,
+    flow: Flow,
+    first: Vec<u8>,
+    mut packets: mpsc::Receiver<Vec<u8>>,
+    server_session_id: u64,
+    server_packet_id: Arc<AtomicU64>,
+) -> Result<()> {
+    let mut control = Control::default();
+    control.client_session_id = route.session().unwrap_or_default();
+    control.server_session_id = server_session_id;
+    let handler = match route.session() {
+        Some(cid) => base_handler
+            .clone()
+            .udp_endpoint(cid.to_be_bytes())
+            .unwrap_or_else(|| base_handler.clone()),
+        None => base_handler.clone(),
+    };
+    let send_reply = |source: &Address, ctrl: &mut Control, data: &[u8]| -> Result<()> {
+        ctrl.packet_id = next_packet_id(&server_packet_id)?;
+        let wire = endpoint.encode(Direction::Reply, source, ctrl, data)?;
+        calibox_adtp::dgram_mux::send_fragmented(
+            conn,
+            reply_sid.load(Ordering::Relaxed),
+            || calibox_adtp::dgram_mux::next_packet_id(&reply_ids),
+            &wire,
+        )?;
+        Ok(())
+    };
+    let upstream = timeout(SETUP_TIMEOUT, handler.associate(flow.clone())).await??;
+    if let Some(mut session) = upstream {
+        timeout(SETUP_TIMEOUT, session.send(first)).await??;
+        let deadline = tokio::time::sleep(IDLE);
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                packet = packets.recv() => {
+                    let Some(data) = packet else { return Ok(()) };
+                    deadline.as_mut().reset(Instant::now() + IDLE);
+                    timeout(SETUP_TIMEOUT, session.send(data)).await??;
+                }
+                reply = session.recv() => {
+                    deadline.as_mut().reset(Instant::now() + IDLE);
+                    let data = reply?;
+                    let source = session
+                        .reply_peer()
+                        .map(Address::SocketAddress)
+                        .unwrap_or_else(|| route.target.clone());
+                    send_reply(&source, &mut control, &data)?;
+                }
+                _ = &mut deadline => return Ok(()),
+            }
+        }
+    }
+    let mut packet = Some(first);
+    while let Some(data) = packet {
+        let reply = timeout(SETUP_TIMEOUT, handler.exchange(flow.clone(), data)).await??;
+        send_reply(&route.target, &mut control, &reply)?;
+        packet = timeout(IDLE, packets.recv()).await?;
+    }
+    Ok(())
 }
 
 pub(super) async fn serve(

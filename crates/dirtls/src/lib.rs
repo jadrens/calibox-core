@@ -1,5 +1,6 @@
 //! VLESS with dirtls splice and automatic REALITY/Vision fallback.
 #![forbid(unsafe_code)]
+mod adtp_udp;
 mod config;
 #[cfg(test)]
 mod direct_tests;

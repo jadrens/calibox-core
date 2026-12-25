@@ -536,6 +536,38 @@ impl Endpoint {
             }
         }
     }
+
+    pub(crate) async fn get_adtp_connection(&self) -> Result<Option<calibox_adtp::AdtpConnection>> {
+        let Some(adtp) = &self.adtp else {
+            return Ok(None);
+        };
+        match adtp {
+            AdtpOutbound::Static(pool) => Ok(Some(pool.get_connection().await?)),
+            AdtpOutbound::Dynamic {
+                host,
+                port,
+                base_cfg,
+                cached,
+            } => {
+                let pool = self
+                    .resolve_adtp_pool(host, *port, base_cfg, cached, false)
+                    .await?;
+                match pool.get_connection().await {
+                    Ok(c) => Ok(Some(c)),
+                    Err(first_err) => {
+                        let refreshed = self
+                            .resolve_adtp_pool(host, *port, base_cfg, cached, true)
+                            .await?;
+                        if Arc::ptr_eq(&pool, &refreshed) {
+                            Err(first_err.into())
+                        } else {
+                            Ok(Some(refreshed.get_connection().await?))
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub async fn serve(
@@ -768,15 +800,11 @@ fn build_client(
                     ensure!(matches!(ver, 1 | 2), "invalid udp-over-tcp version");
                     Some(ver)
                 } else {
-                    Some(2)
+                    None
                 }
             }
-            UdpOverTcp::Bool(false) => {
-                bail!("Shadowsocks over ADTP requires udp-over-tcp when enable-udp is true")
-            }
-            UdpOverTcp::Config(cfg) if !cfg.enabled => {
-                bail!("Shadowsocks over ADTP requires udp-over-tcp when enable-udp is true")
-            }
+            UdpOverTcp::Bool(false) => None,
+            UdpOverTcp::Config(cfg) if !cfg.enabled => None,
             _ => config.udp_over_tcp.resolve(config.udp_over_tcp_version)?,
         }
     } else {

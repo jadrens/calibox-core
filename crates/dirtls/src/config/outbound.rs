@@ -436,6 +436,7 @@ impl Outbound {
             udp443,
             encryption,
             tunnels: Arc::new(XudpPool::new(c.xudp_reuse_mode, max_sessions)),
+            adtp_udp: Arc::default(),
             mode,
         })
     }

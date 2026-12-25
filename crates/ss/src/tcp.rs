@@ -274,6 +274,22 @@ pub(super) async fn serve(
                     accepted = listener.accept() => {
                         let conn = accepted?;
                         let peer = conn.peer_addr();
+                        if udp_enabled {
+                            let dgram_conn = conn.clone();
+                            let dgram_ep = endpoint.clone();
+                            let dgram_handler = handler.clone();
+                            let dgram_name = name.to_owned();
+                            conn_tasks.spawn(async move {
+                                crate::udp::serve_adtp(
+                                    dgram_conn,
+                                    peer,
+                                    dgram_name,
+                                    dgram_ep,
+                                    dgram_handler,
+                                )
+                                .await;
+                            });
+                        }
                         let tx = stream_tx.clone();
                         conn_tasks.spawn(async move {
                             loop {

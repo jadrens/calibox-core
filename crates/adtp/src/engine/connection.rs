@@ -18,6 +18,7 @@ pub struct AdtpConnection {
     pub(super) cmd_tx: mpsc::UnboundedSender<ConnCommand>,
     pub(super) accept_stream_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<AdtpStream>>>,
     pub(super) datagram_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<Bytes>>>,
+    pub(super) dgram_mux: Arc<std::sync::OnceLock<Arc<crate::dgram_mux::ClientDgramMux>>>,
     pub(super) stats: Arc<RwLock<ConnectionStats>>,
 }
 
@@ -82,6 +83,25 @@ impl AdtpConnection {
             code: 0,
             reason: "connection closed".into(),
         })
+    }
+
+    pub fn max_datagram_payload(&self) -> usize {
+        usize::from(self.stats.read().unwrap().current_mtu)
+            .saturating_sub(64)
+            .max(512)
+    }
+
+    pub fn open_datagram_session(&self) -> Result<crate::dgram_mux::DgramSession> {
+        if self.is_closed() {
+            return Err(AdtpError::Closed {
+                code: 0,
+                reason: "connection closed".into(),
+            });
+        }
+        let mux = self
+            .dgram_mux
+            .get_or_init(|| crate::dgram_mux::ClientDgramMux::spawn(Arc::clone(&self.datagram_rx)));
+        Ok(mux.open_session(self.clone()))
     }
 
     /// Dynamically update the FEC `UtilityOptimizer` dial (`-100..=100`) and notify peer via `DIAL_UPDATE`.

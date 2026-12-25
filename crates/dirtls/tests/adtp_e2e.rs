@@ -19,9 +19,26 @@ impl Handler for DirectLoopback {
         Ok(Box::new(TcpStream::connect(addr).await?))
     }
 
-    async fn associate(&self, _flow: Flow) -> Result<Option<calibox_transport::udp::Association>> {
-        Ok(None)
+    async fn associate(&self, flow: Flow) -> Result<Option<calibox_transport::udp::Association>> {
+        let addr: SocketAddr = format!("{}:{}", flow.host, flow.port).parse()?;
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        socket.connect(addr).await?;
+        Ok(Some(Box::new(calibox_transport::udp::Connected(socket))))
     }
+}
+
+async fn spawn_udp_echo_server() -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let addr = socket.local_addr()?;
+    let handle = tokio::spawn(async move {
+        let mut buf = [0u8; 65_535];
+        while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
+            let mut reply = b"UDP:".to_vec();
+            reply.extend_from_slice(&buf[..n]);
+            let _ = socket.send_to(&reply, peer).await;
+        }
+    });
+    Ok((addr, handle))
 }
 
 async fn spawn_half_close_echo_server() -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
@@ -212,5 +229,83 @@ async fn vless_over_adtp_resolves_hostname_server() -> Result<()> {
 
     serve_task.abort();
     echo_task.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vless_over_adtp_native_datagram_udp_and_fragmentation() -> Result<()> {
+    let (udp_addr, udp_task) = spawn_udp_echo_server().await?;
+    let uuid = "33333333-4444-5555-6666-777777777777";
+    let psk_hex = "99".repeat(32);
+
+    let (_, server) = make_vless_adtp_pair(1, uuid, &psk_hex, true)?;
+    let bound = server.bind("127.0.0.1:0".parse()?).await?;
+    let listen_addr = bound.local_addr()?;
+
+    let serve_task = tokio::spawn(async move {
+        let _ = server
+            .serve(bound, "vless-adtp-udp-in".into(), Arc::new(DirectLoopback))
+            .await;
+    });
+
+    let (outbound, _) = make_vless_adtp_pair(listen_addr.port(), uuid, &psk_hex, true)?;
+    let outbound = Arc::new(outbound);
+
+    // 1. Small single-fragment UDP echo over native ADTP datagrams
+    let mut assoc = timeout(
+        Duration::from_secs(5),
+        outbound.associate(Flow {
+            user: Some(0),
+            inbound: "test".into(),
+            host: udp_addr.ip().to_string(),
+            port: udp_addr.port(),
+            source: "127.0.0.1:12000".parse()?,
+            ingress: Default::default(),
+        }),
+    )
+    .await??
+    .expect("UDP association enabled");
+    assoc.send(b"hello-native-dgram".to_vec()).await?;
+    let reply = timeout(Duration::from_secs(5), assoc.recv()).await??;
+    assert_eq!(reply, b"UDP:hello-native-dgram");
+
+    // 2. Oversized 8 KiB UDP payload (forces multi-fragment reassembly both ways)
+    let large = (0..8192u32).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    assoc.send(large.clone()).await?;
+    let large_reply = timeout(Duration::from_secs(5), assoc.recv()).await??;
+    let mut expected = b"UDP:".to_vec();
+    expected.extend_from_slice(&large);
+    assert_eq!(large_reply, expected);
+
+    // 3. Unknown VLESS UUID datagram is silently dropped
+    let (bad_outbound, _) = make_vless_adtp_pair(
+        listen_addr.port(),
+        "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        &psk_hex,
+        true,
+    )?;
+    let mut bad_assoc = timeout(
+        Duration::from_secs(5),
+        bad_outbound.associate(Flow {
+            user: Some(0),
+            inbound: "test".into(),
+            host: udp_addr.ip().to_string(),
+            port: udp_addr.port(),
+            source: "127.0.0.1:12001".parse()?,
+            ingress: Default::default(),
+        }),
+    )
+    .await??
+    .expect("UDP association enabled");
+    bad_assoc.send(b"unauth".to_vec()).await?;
+    assert!(
+        timeout(Duration::from_millis(300), bad_assoc.recv())
+            .await
+            .is_err(),
+        "unauthorized VLESS UUID must not receive UDP replies"
+    );
+
+    serve_task.abort();
+    udp_task.abort();
     Ok(())
 }

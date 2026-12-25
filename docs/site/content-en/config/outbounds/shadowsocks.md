@@ -18,7 +18,7 @@ outbounds:
     password: '<password>'                      # A Base64 key for ss2022
     # user: alice                               # Instead of password, refers to the top-level users
     # enable-udp: true                          # Default: true
-    # udp-over-tcp: false                       # false | true | 1 | 2 | { enabled, version }. Default: false, true with ADTP
+    # udp-over-tcp: false                       # false | true | 1 | 2 | { enabled, version }. Default: false (native ADTP datagrams when transport is adtp-*)
     # udp-over-tcp-version: 2                   # 1 | 2, with udp-over-tcp. Default: 2
     <!-- quote: yaml-dial -->
 
@@ -132,7 +132,7 @@ Whether to enable UDP. Default value is `true`.
 
 **`udp-over-tcp`**: `boolean` | `integer` | `object`
 
-Whether to carry UDP over TCP (UoT). Default value is `false`. Accepts `true`, `1`, `2` or `{ enabled: true, version: 2 }`. `adtp-*` transports always use UoT v2 and do not accept `false` unless `enable-udp` is `false`.
+Whether to carry UDP over TCP (UoT). Default value is `false`. Accepts `true`, `1`, `2` or `{ enabled: true, version: 2 }`. Over `adtp-*`, `false` (default) uses native ADTP datagrams with automatic fragmentation; explicit `true`/`1`/`2` uses UoT over ADTP streams.
 
 **`udp-over-tcp-version`**: `integer`
 

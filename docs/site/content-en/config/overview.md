@@ -707,7 +707,7 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   cipher: chacha20-ietf-poly1305            # Cipher: standard aes-128-gcm | aes-256-gcm | chacha20-ietf-poly1305; Calibox-specific none | plain | chacha8-lite | chacha8-ietf-poly1305 | chacha12-ietf-poly1305
   #   password: '<pass>'                        # Shared password (may be empty for none/plain; or use user: alice)
   #   enable-udp: true                          # Enable UDP forwarding (default true)
-  #   udp-over-tcp: false                       # Wrap UDP in UoT: false (default) | true | 1 | 2 | { enabled: true, version: 2 } (adtp-* transports automatically use UoT v2)
+  #   udp-over-tcp: false                       # Wrap UDP in UoT: false (default; native ADTP datagrams on adtp-*) | true | 1 | 2 | { enabled: true, version: 2 }
   #   # udp-over-tcp-version: 2                 # [optional] Protocol version with udp-over-tcp: true: 1 | 2 (default 2)
   #   # transport:                              # [optional] Unified client transport (defaults to type: tcp)
   #   #   type: tcp-plug-obfs                   # [variant] Built-in simple-obfs client obfuscation transport

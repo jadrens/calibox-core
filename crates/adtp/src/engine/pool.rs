@@ -118,6 +118,98 @@ impl AdtpClientPool {
         self.connect_with_early_frames(Vec::new()).await
     }
 
+    /// Return a live pooled connection (reusing an existing connection when available)
+    /// without opening a stream. Intended for multiplexed native datagram sessions.
+    pub async fn get_connection(&self) -> Result<AdtpConnection> {
+        let fixed_carrier_resource = self.custom_carrier.is_some()
+            || self.config.bind_addr.is_some_and(|a| a.port() != 0)
+            || (self.config.carrier == crate::config::CarrierKind::FtcpTun
+                && (self.config.tun_name.is_some() || self.config.tun_ip.is_some()));
+        let max_pool = if fixed_carrier_resource {
+            1
+        } else {
+            self.config.max_pool_connections.max(1)
+        };
+
+        for _ in 0..8 {
+            let notified = self.pool_changed.notified();
+            tokio::pin!(notified);
+            let pick = {
+                let mut st = self.pool.lock().unwrap();
+                st.conns.retain(|(c, _)| !c.is_closed());
+                if !st.conns.is_empty() {
+                    let n = st.conns.len();
+                    let start = self
+                        .next_rr
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        % n;
+                    let mut best_idx = start;
+                    let mut best_load = usize::MAX;
+                    for step in 0..n {
+                        let idx = (start + step) % n;
+                        let load = st.conns[idx].1.load(std::sync::atomic::Ordering::Relaxed);
+                        if load < best_load {
+                            best_load = load;
+                            best_idx = idx;
+                        }
+                    }
+                    PoolPick::Use(st.conns[best_idx].clone())
+                } else if st.connecting < max_pool {
+                    st.connecting += 1;
+                    PoolPick::Connect
+                } else {
+                    notified.as_mut().enable();
+                    PoolPick::Wait(st.failed_connects)
+                }
+            };
+
+            match pick {
+                PoolPick::Use((conn, _)) => {
+                    if !conn.is_closed() {
+                        return Ok(conn);
+                    }
+                }
+                PoolPick::Connect => {
+                    let guard = ConnectingGuard { pool: self };
+                    let conn = match self.connect().await {
+                        Ok(conn) => conn,
+                        Err(e) => {
+                            let mut st = self.pool.lock().unwrap();
+                            st.failed_connects += 1;
+                            st.last_connect_error = Some(e.to_string());
+                            drop(st);
+                            drop(guard);
+                            return Err(e);
+                        }
+                    };
+                    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    self.pool
+                        .lock()
+                        .unwrap()
+                        .conns
+                        .push((conn.clone(), counter));
+                    drop(guard);
+                    return Ok(conn);
+                }
+                PoolPick::Wait(seen_failures) => {
+                    notified.await;
+                    let st = self.pool.lock().unwrap();
+                    if st.failed_connects != seen_failures && st.conns.is_empty() {
+                        let reason = st.last_connect_error.clone().unwrap_or_default();
+                        return Err(AdtpError::Io(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionAborted,
+                            format!("adtp pooled connect failed: {reason}"),
+                        )));
+                    }
+                }
+            }
+        }
+        Err(AdtpError::Closed {
+            code: 0,
+            reason: "no usable pooled connection".into(),
+        })
+    }
+
     pub async fn open_stream(&self) -> Result<AdtpStream> {
         let fixed_carrier_resource = self.custom_carrier.is_some()
             || self.config.bind_addr.is_some_and(|a| a.port() != 0)
@@ -509,6 +601,7 @@ impl AdtpClientPool {
                             cmd_tx,
                             accept_stream_rx: Arc::new(tokio::sync::Mutex::new(accept_stream_rx)),
                             datagram_rx: Arc::new(tokio::sync::Mutex::new(datagram_rx)),
+                            dgram_mux: Arc::new(std::sync::OnceLock::new()),
                             stats,
                         });
                     }
