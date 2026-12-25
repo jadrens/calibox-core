@@ -17,7 +17,7 @@ ULDFLAGS := -lws2_32
 
 .PHONY: all clean
 
-all: $(BUILD)/calibox_ftcp.sys $(BUILD)/ftcp_ctl.exe $(BUILD)/ftcp_test.exe
+all: $(BUILD)/ftcp-win.sys $(BUILD)/ftcp_ctl.exe $(BUILD)/ftcp_test.exe
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -28,7 +28,7 @@ $(BUILD)/libfwpkclnt.a: fwpkclnt.def | $(BUILD)
 $(BUILD)/calibox_ftcp.o: calibox_ftcp.c wfp_shim.h include/cbftcp_ioctl.h | $(BUILD)
 	$(CC) $(KCFLAGS) -c $< -o $@
 
-$(BUILD)/calibox_ftcp.sys: $(BUILD)/calibox_ftcp.o $(BUILD)/libfwpkclnt.a
+$(BUILD)/ftcp-win.sys: $(BUILD)/calibox_ftcp.o $(BUILD)/libfwpkclnt.a
 	$(CC) $(KLDFLAGS) $< -o $@ -L$(BUILD) -lfwpkclnt -lndis -lntoskrnl
 
 $(BUILD)/ftcp_ctl.exe: ftcp_ctl.c include/cbftcp_ioctl.h | $(BUILD)

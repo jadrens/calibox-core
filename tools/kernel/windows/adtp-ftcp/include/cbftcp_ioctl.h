@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0
- * Shared user/kernel IOCTL ABI for Calibox Windows WFP Fake-TCP driver (calibox_ftcp.sys).
+ * Shared user/kernel IOCTL ABI for Calibox Windows WFP Fake-TCP driver (ftcp-win.sys).
  */
 
 #ifndef CBFTCP_IOCTL_H

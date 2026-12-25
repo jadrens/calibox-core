@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0
- * Calibox Windows x86_64 WFP Fake-TCP kernel callout driver (calibox_ftcp.sys).
+ * Calibox Windows x86_64 WFP Fake-TCP kernel callout driver (ftcp-win.sys).
  *
  * Wire & user-space envelope contract (100% compatible with Linux adtp_mimic.c):
  * - Outbound UDP on a registered local source port whose payload begins with:
@@ -1188,23 +1188,43 @@ static VOID handle_get_stats(CBFTCP_STATS *out)
     out->loopback_converted        = (UINT64)InterlockedOr64(&g_stat_loopback_converted, 0);
 }
 
-static NTSTATUS NTAPI cbftcp_dispatch_create_close(PDEVICE_OBJECT dev, PIRP irp)
+static NTSTATUS complete_irp(PIRP irp, NTSTATUS status)
 {
-    irp->IoStatus.Status = STATUS_SUCCESS;
+    irp->IoStatus.Status = status;
     irp->IoStatus.Information = 0;
     IoCompleteRequest(irp, IO_NO_INCREMENT);
-    return STATUS_SUCCESS;
+    return status;
+}
+
+/* Whoever may take over TCP ports of the whole system has to be an administrator. The default
+ * security descriptor of the device lets every user open it. */
+static NTSTATUS NTAPI cbftcp_dispatch_create(PDEVICE_OBJECT dev, PIRP irp)
+{
+    PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(irp);
+    PIO_SECURITY_CONTEXT security = irpSp->Parameters.Create.SecurityContext;
+    BOOLEAN admin = FALSE;
+
+    if (security != NULL && security->AccessState != NULL) {
+        PSECURITY_SUBJECT_CONTEXT subject = &security->AccessState->SubjectSecurityContext;
+        SeLockSubjectContext(subject);
+        PACCESS_TOKEN token = subject->ClientToken != NULL ? subject->ClientToken
+                                                           : subject->PrimaryToken;
+        admin = token != NULL && SeTokenIsAdmin(token);
+        SeUnlockSubjectContext(subject);
+    }
+    return complete_irp(irp, admin ? STATUS_SUCCESS : STATUS_ACCESS_DENIED);
+}
+
+static NTSTATUS NTAPI cbftcp_dispatch_close(PDEVICE_OBJECT dev, PIRP irp)
+{
+    return complete_irp(irp, STATUS_SUCCESS);
 }
 
 static NTSTATUS NTAPI cbftcp_dispatch_cleanup(PDEVICE_OBJECT dev, PIRP irp)
 {
     PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(irp);
     handle_cleanup_file_object(irpSp->FileObject);
-
-    irp->IoStatus.Status = STATUS_SUCCESS;
-    irp->IoStatus.Information = 0;
-    IoCompleteRequest(irp, IO_NO_INCREMENT);
-    return STATUS_SUCCESS;
+    return complete_irp(irp, STATUS_SUCCESS);
 }
 
 static NTSTATUS NTAPI cbftcp_dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp)
@@ -1435,8 +1455,8 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT driver_obj, PUNICODE_STRING registry_p
     }
     g_symlink_created = TRUE;
 
-    driver_obj->MajorFunction[IRP_MJ_CREATE]         = cbftcp_dispatch_create_close;
-    driver_obj->MajorFunction[IRP_MJ_CLOSE]          = cbftcp_dispatch_create_close;
+    driver_obj->MajorFunction[IRP_MJ_CREATE]         = cbftcp_dispatch_create;
+    driver_obj->MajorFunction[IRP_MJ_CLOSE]          = cbftcp_dispatch_close;
     driver_obj->MajorFunction[IRP_MJ_CLEANUP]        = cbftcp_dispatch_cleanup;
     driver_obj->MajorFunction[IRP_MJ_DEVICE_CONTROL] = cbftcp_dispatch_ioctl;
     driver_obj->DriverUnload                         = cbftcp_driver_unload;

@@ -139,6 +139,8 @@ _Static_assert(offsetof(NET_BUFFER_LIST, Status) == 132, "NBL.Status");
 typedef PMDL (NTAPI *NET_BUFFER_ALLOCATE_MDL_HANDLER)(ULONG DataSize);
 typedef VOID (NTAPI *NET_BUFFER_FREE_MDL_HANDLER)(PMDL Mdl);
 
+NTKERNELAPI BOOLEAN NTAPI SeTokenIsAdmin(PACCESS_TOKEN Token);
+
 DECLSPEC_IMPORT NDIS_HANDLE NTAPI NdisAllocateNetBufferListPool(
     NDIS_HANDLE                      NdisHandle,
     NET_BUFFER_LIST_POOL_PARAMETERS *Parameters

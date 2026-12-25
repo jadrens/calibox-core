@@ -1,6 +1,8 @@
-# Calibox Windows WFP Fake-TCP Driver (`calibox_ftcp.sys`)
+# Calibox Windows WFP Fake-TCP Driver (`ftcp-win.sys`)
 
 Standalone 64-bit (`x86_64`) Windows Filtering Platform (WFP) kernel callout driver, companion control CLI (`ftcp_ctl.exe`), and verification test suite (`ftcp_test.exe`) implementing the Calibox ADTP Mimic Fake-TCP wire contract.
+
+`calibox-core` uses this driver for `adtp-ftcp` when `ftcp-win.sys` lies next to `calibox-core.exe`: it creates and starts the service `CaliboxFtcp` by itself, and falls back to WinDivert if Windows does not load the driver. The driver has no signature from Microsoft, so it needs test signing and is not part of the release packages.
 
 ## Protocol Contract
 
@@ -19,7 +21,7 @@ Compatible with Linux `tools/kernel/ebpf/adtp-mimic/adtp_mimic.c` and `crates/ad
 ## Control Device & IOCTL ABI (`include/cbftcp_ioctl.h`)
 
 - Kernel device: `\Device\CaliboxFtcp` / `\DosDevices\CaliboxFtcp`
-- User-mode path: `\\.\CaliboxFtcp`
+- User-mode path: `\\.\CaliboxFtcp`, for administrators only
 - IOCTLs:
   - `IOCTL_CBFTCP_ADD_PORT`: `{ uint16_t port; uint16_t flags; }` (`CBFTCP_F_IPV4=1`, `CBFTCP_F_IPV6=2`, `CBFTCP_F_LOOPBACK=4`, `CBFTCP_F_PERSIST=8`, max 64 ports). Non-persistent ports are owned by the opening `FILE_OBJECT` and automatically removed on `IRP_MJ_CLEANUP` (even on process crash). Duplicate ports fail with `STATUS_ADDRESS_ALREADY_EXISTS`.
   - `IOCTL_CBFTCP_REMOVE_PORT`: `{ uint16_t port; uint16_t reserved; }`.
@@ -32,10 +34,10 @@ Compatible with Linux `tools/kernel/ebpf/adtp-mimic/adtp_mimic.c` and `crates/ad
 make
 ```
 
-> Note: `calibox_ftcp.sys` is intentionally linked as a non-PnP native kernel driver (`-Wl,--subsystem,native -Wl,--dynamicbase -Wl,--nxcompat`, without `-Wl,--wdmdriver`) so `ntoskrnl` marks it `DRVO_LEGACY_DRIVER` and `sc.exe stop CaliboxFtcp` cleanly invokes `DriverUnload`.
+> Note: `ftcp-win.sys` is intentionally linked as a non-PnP native kernel driver (`-Wl,--subsystem,native -Wl,--dynamicbase -Wl,--nxcompat`, without `-Wl,--wdmdriver`) so `ntoskrnl` marks it `DRVO_LEGACY_DRIVER` and `sc.exe stop CaliboxFtcp` cleanly invokes `DriverUnload`.
 
 Outputs in `build/`:
-- `build/calibox_ftcp.sys`
+- `build/ftcp-win.sys`
 - `build/ftcp_ctl.exe`
 - `build/ftcp_test.exe`
 
@@ -45,13 +47,13 @@ Outputs in `build/`:
    ```powershell
    bcdedit /set testsigning on
    ```
-2. Sign `calibox_ftcp.sys` (also updates the mandatory PE CheckSum):
+2. Sign `ftcp-win.sys` (also updates the mandatory PE CheckSum):
    ```powershell
-   Set-AuthenticodeSignature -FilePath C:\path\calibox_ftcp.sys -Certificate $cert -HashAlgorithm SHA256
+   Set-AuthenticodeSignature -FilePath C:\path\ftcp-win.sys -Certificate $cert -HashAlgorithm SHA256
    ```
 3. Install and start the kernel service:
    ```cmd
-   sc.exe create CaliboxFtcp type= kernel binPath= C:\path\calibox_ftcp.sys
+   sc.exe create CaliboxFtcp type= kernel binPath= C:\path\ftcp-win.sys
    sc.exe start CaliboxFtcp
    ```
 4. Control and test:
