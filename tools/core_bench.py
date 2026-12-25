@@ -133,19 +133,28 @@ def download(port, target, size):
 
 
 def datagrams(port, target, count, window=32):
+    """Returns how many datagrams came back."""
     control, relay = socks(port, 3, ("0.0.0.0", 0))
     header = b"\0\0\0\x01" + socket.inet_aton(target[0]) + struct.pack("!H", target[1])
     with control, socket.socket(type=socket.SOCK_DGRAM) as client:
-        client.settimeout(5)
+        client.settimeout(1)
         client.connect(("127.0.0.1", relay))
         packet = header + bytes(1000)
         client.send(packet)
         client.recv(2048)
+        received = 0
         for _ in range(count // window):
             for _ in range(window):
                 client.send(packet)
-            for _ in range(window):
-                client.recv(2048)
+            try:
+                for _ in range(window):
+                    client.recv(2048)
+                    received += 1
+            except TimeoutError:
+                pass
+        if received < count * 0.98:
+            raise RuntimeError(f"only {received} of {count} datagrams came back")
+        return received
 
 
 def cpu_seconds(pid):
@@ -170,7 +179,7 @@ def measure(core, path, clients, tcp, udp, scale):
                         if process.poll() is not None:
                             raise RuntimeError("the core stopped")
                         time.sleep(0.05)
-            connections, mib, packets = 4000 // scale, 2048 // scale, 48000 // scale
+            connections, mib, packets = 4000 // scale, 2048 // scale, 48000 // scale // 32 * 32
             for name, port in clients.items():
                 download(port, tcp, 1)
                 work = {
@@ -182,8 +191,12 @@ def measure(core, path, clients, tcp, udp, scale):
                 with ThreadPoolExecutor(16) as pool:
                     for unit, (count, run) in work.items():
                         before = cpu_seconds(process.pid)
-                        run()
-                        results[name, unit] = (cpu_seconds(process.pid) - before) * 1e6 / count
+                        done = run()
+                        used = cpu_seconds(process.pid) - before
+                        if unit == "datagram":
+                            results["lost", "datagrams"] = results.get(("lost", "datagrams"), 0) + count - done
+                            count = done
+                        results[name, unit] = used * 1e6 / count
         except Exception:
             log.seek(0)
             sys.stderr.write(log.read()[-4000:])
@@ -225,6 +238,8 @@ def main():
     print("| Path | CPU µs per | " + " | ".join(name for name, _ in cores) + " | Change |")
     print("|---" * (len(cores) + 3) + "|")
     for node, unit in dict.fromkeys(key[:2] for key in samples):
+        if node == "lost":
+            continue
         medians = [statistics.median(samples[node, unit, name]) for name, _ in cores]
         spread = max(
             (max(v) - min(v)) / max(statistics.median(v), 1e-9)
@@ -233,6 +248,8 @@ def main():
         change = (medians[-1] / medians[0] - 1) * 100 if medians[0] else 0
         cells = " | ".join(f"{m:.1f}" for m in medians)
         print(f"| {node} | {unit} | {cells} | {change:+.1f}% (spread {spread * 100:.0f}%) |")
+    lost = ", ".join(f"{sum(samples['lost', 'datagrams', name]):.0f} by `{name}`" for name, _ in cores)
+    print(f"\nDatagrams lost in all rounds: {lost}.")
     print(f"\nMedian of {args.rounds} alternating rounds. The change is relative to `{base}`.")
 
 
