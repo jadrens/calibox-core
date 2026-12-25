@@ -58,13 +58,13 @@ outbounds:
     # prefer-quic:                              # Let clients use HTTP/3. true | false | object. Default: false
     #   enable: true                            # Default: true
     #   tcp-delay-ms: 200                       # Head start of QUIC, 0-2000. Default: 200
-    # syn-bait:                                 # Linux, needs privileges. true | false | object. Default: false
+    # syn-bait:                                 # Linux and Windows, needs privileges. true | false | object. Default: false
     #   enable: true                            # Default: true
     #   payload: tls                            # tls | random | hex:<digits>. Default: tls
     #   length: 32                              # For tls and random, 1-64. Default: 32
     #   fail-open: false                        # Connect without it if it cannot be used. Default: false
-    #   # ebpf-iface: eth0                      # Default: interface of the connection
-    #   # ebpf-object: ./syn_bait.o             # Default: the built-in one
+    #   # ebpf-iface: eth0                      # Linux only. Default: interface of the connection
+    #   # ebpf-object: ./syn_bait.o             # Linux only. Default: the built-in one
 
     # tcp-congestion:                       # Default: the OS setting
     #   <!-- quote: yaml-tcp-congestion -->
@@ -114,7 +114,7 @@ Whether to send an empty line before a plaintext HTTP request. Default value is 
 
 **`syn-bait`**: `boolean` | [`object`](#syn-bait)
 
-Adds data to the TCP SYN packet. Default value is `false`. Linux only.
+Adds data to the TCP SYN packet. Default value is `false`. Linux and Windows only.
 
 **`quic-crypto-split`**, **`quic-crypto-bogus-frame`**
 
@@ -276,9 +276,10 @@ syn-bait:
   # ebpf-object: ./syn_bait.o
 ```
 
-Adds data to the TCP SYN packet with an eBPF program. Servers normally ignore data in a SYN packet, while a DPI may take it for the start of the connection.
+Adds data to the TCP SYN packet. Servers normally ignore data in a SYN packet, while a DPI may take it for the start of the connection. It cannot be combined with `enable-tfo`.
 
-It needs Linux with `CAP_BPF` and `CAP_NET_ADMIN`, and cannot be combined with `enable-tfo`. The program is loaded when it is first needed and removed on exit. It works on Ethernet and Wi-Fi interfaces, and has no effect on interfaces without Ethernet headers, such as TUN or PPP.
+- Linux: uses an eBPF program and needs `CAP_BPF` and `CAP_NET_ADMIN`. The program is loaded when it is first needed and removed on exit. It works on Ethernet and Wi-Fi interfaces, and has no effect on interfaces without Ethernet headers, such as TUN or PPP.
+- Windows: uses [WinDivert](/docs/protocols/adtp/#windows-driver) and needs administrator rights, with `WinDivert.dll` and `WinDivert64.sys` in the directory of `calibox-core.exe`. It intercepts only the outbound SYN packet of that connection and closes as soon as the handshake finishes, fails, times out or is cancelled, leaving other traffic untouched.
 
 **`enable`**: `boolean`
 
@@ -294,15 +295,15 @@ The number of bytes for `tls` and `random`. Default value is `32`. The valid ran
 
 **`fail-open`**: `boolean`
 
-Whether to connect without the data if the program cannot be used. Default value is `false`, which makes the connection fail.
+Whether to connect without the data if it cannot be used. Default value is `false`, which makes the connection fail.
 
 **`ebpf-iface`**: `string`
 
-The interface to attach the program to. If not specified, it is the interface that the connection uses.
+Linux only. The interface to attach the program to. If not specified, it is the interface that the connection uses.
 
 **`ebpf-object`**: `string`
 
-The path of another eBPF object file. If not specified, the built-in one is used.
+Linux only. The path of another eBPF object file. If not specified, the built-in one is used.
 
 ## QUIC
 

@@ -57,6 +57,7 @@ Clash API 没有 `/warnings` 和 `/network/changed`．
     "windows-ftcp": false,
     "windows-ftcp-driver": false,
     "windows-tcp-cc-driver": false,
+    "windows-windivert": false,
     "icmp-dgram": true,
     "inherited-tun-fd": false
   }
@@ -67,7 +68,7 @@ Clash API 没有 `/warnings` 和 `/network/changed`．
 | --- | --- |
 | `code` | 告警的固定标识，见下表 |
 | `severity` | 始终为 `warning` |
-| `feature` | `privileged-port`、`tproxy`、`tun`、`system-proxy`、`socket-bind`、`icmp`、`tcp-cc` 或 `adtp-ftcp` |
+| `feature` | `privileged-port`、`tproxy`、`tun`、`system-proxy`、`socket-bind`、`icmp`、`tcp-cc`、`adtp-ftcp` 或 `syn-bait` |
 | `target` | 涉及的对象：`inbound:<name>`、`outbound:<name>`、`api`、`dns`，或 `proxy.tun` 等选项 |
 | `required-caps` | 可以解决问题的 Linux 能力，或 `/dev/net/tun`．可能为空 |
 | `action` | 核心采取的处理，如 `remap`、`skip`、`disable`、`ignore` 或 `fallback-udp` |
@@ -87,6 +88,7 @@ Clash API 没有 `/warnings` 和 `/network/changed`．
 | `priv.socket_bind.ignore_interface`、`priv.socket_bind.ignore_mark` | 忽略 `interface-name` 或 `routing-mark` |
 | `priv.icmp.local`、`priv.icmp.blackhole` | ICMP 由本地应答，或被丢弃 |
 | `priv.tcp_cc.kernel_default` | 当前平台上忽略 `tcp-congestion` |
+| `priv.syn_bait.unsupported` | 当前平台或权限无法使用 `syn-bait`（`fail-open: false`） |
 | `tcp_cc.not_loaded` | 未能加载 eBPF 拥塞控制，或 Android 上内置的内核模块 |
 
 | `capabilities` 中的字段 | 说明 |
@@ -94,7 +96,7 @@ Clash API 没有 `/warnings` 和 `/network/changed`．
 | `net-bind-service`、`net-admin`、`net-raw`、`bpf` | 核心是否有这项 Linux 能力 |
 | `tun-device` | 是否可以使用 `/dev/net/tun` |
 | `linux-kernel-ebpf`、`linux-tcp-cc`、`linux-ftcp-tun` | 平台是否支持 eBPF、按连接设置拥塞控制和 `adtp-ftcp` 的 `raw`、`tun` |
-| `windows-ftcp`、`windows-ftcp-driver`、`windows-tcp-cc-driver` | 是否为 Windows，以及能否加载 `adtp-ftcp` 和 `tcp-congestion` 的驱动 |
+| `windows-ftcp`、`windows-ftcp-driver`、`windows-tcp-cc-driver`、`windows-windivert` | 是否为 Windows，以及能否加载 `adtp-ftcp`、`tcp-congestion` 和 `syn-bait`（WinDivert）的驱动 |
 | `icmp-dgram` | 没有 `CAP_NET_RAW` 时是否能使用 ICMP |
 | `inherited-tun-fd` | TUN 设备是否由宿主系统提供 |
 

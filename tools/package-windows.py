@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Packs a Windows release: calibox-core.exe with the files of WinDivert, which `adtp-ftcp` needs,
-in one directory.
+"""Packs a Windows release: calibox-core.exe with the files of WinDivert, which `adtp-ftcp` and
+`direct-lab` `syn-bait` need, in one directory.
 
   tools/package-windows.py <calibox-core.exe> <output.zip>
   tools/package-windows.py --windivert <directory>    puts only the files of WinDivert there

@@ -86,7 +86,7 @@ pub(super) fn udp_send_buffer_bytes() -> usize {
     UDP_SEND_BUFFER_BYTES.load(Ordering::Relaxed)
 }
 
-pub(super) fn apply_tcp_socket_buffers(socket: &TcpSocket) {
+pub fn apply_tcp_socket_buffers(socket: &TcpSocket) {
     let rcv = TCP_RECV_BUFFER_BYTES.load(Ordering::Relaxed);
     if rcv > 0 {
         let _ = socket.set_recv_buffer_size(rcv.min(u32::MAX as usize) as u32);

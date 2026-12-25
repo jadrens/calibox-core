@@ -1,5 +1,5 @@
 //! Windows-native process lookup (`iphlpapi`), WinINET system proxy, services and the drivers
-//! that `adtp-ftcp` uses.
+//! that `adtp-ftcp`, `tcp-congestion` and `syn-bait` use.
 #![cfg(windows)]
 
 use std::{ffi::OsStr, io, os::windows::ffi::OsStrExt};
@@ -33,6 +33,11 @@ pub fn probe_ftcp_driver() -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Err(windivert),
         Err(error) => Err(io::Error::other(format!("{windivert}; {error}"))),
     }
+}
+
+/// Loads WinDivert to verify that this process can open it.
+pub fn probe_windivert() -> io::Result<()> {
+    windivert::Sender::shared().map(|_| ())
 }
 
 /// NUL-terminated UTF-16.

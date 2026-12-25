@@ -33,9 +33,9 @@ pub use options::{Congestion, HappyEyeballsOptions, deserialize_congestion};
 #[cfg(unix)]
 pub use socket::install_protection;
 pub use socket::{
-    ANDROID_FWMARK_MASK, SocketTuning, android_fwmark, apply_tcp_stream_options, bind_interface,
-    configure_socket_tuning, mark, mark_with_bind, routing_mark, set_outbound_interface,
-    set_routing_mark, socket_tuning,
+    ANDROID_FWMARK_MASK, SocketTuning, android_fwmark, apply_tcp_socket_buffers,
+    apply_tcp_stream_options, bind_interface, configure_socket_tuning, mark, mark_with_bind,
+    routing_mark, set_outbound_interface, set_routing_mark, socket_tuning,
 };
 #[cfg(windows)]
 pub use tcp_cc::windows::set_congestion_driver;

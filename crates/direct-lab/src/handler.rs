@@ -77,10 +77,11 @@ impl Handler for DirectLab {
         let socket = match &self.syn_bait {
             Some(manager) => {
                 let race = self.connect.happy_eyeballs.as_ref();
+                let cc = self.connect.congestion.as_ref();
                 let (options, bind) = (&self.options.syn_bait, &self.upstream.bind);
                 let socket =
-                    connect_with_syn_bait(&addresses, options, race, bind, manager).await?;
-                if let Some(congestion) = &self.connect.congestion {
+                    connect_with_syn_bait(&addresses, options, race, bind, cc, manager).await?;
+                if let Some(congestion) = cc {
                     congestion.apply(&socket);
                 }
                 socket
