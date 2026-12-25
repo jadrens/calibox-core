@@ -160,18 +160,22 @@ jobs:
           -p calibox-transport
           -p calibox-windows
           -p calibox-tun
+          -p calibox-direct-lab
           -p calibox-config
           -p calibox-route
           -p calibox-group
           -p calibox-dns
           -p calibox-proxy
           -p calibox-webapi
+      - name: DirTLS config tests
+        run: cargo test --lib --locked -p calibox-dirtls config::tests
       - name: Fake-TCP with WinDivert
         shell: bash
         run: |
           mkdir -p target/debug/deps
           python tools/package-windows.py --windivert target/debug/deps
           cargo test --lib --locked -p calibox-adtp -- --include-ignored carrier::windows carrier::ftcp
+          cargo test --lib --locked -p calibox-direct-lab -- --include-ignored syn_bait
       - name: Windows example
         run: cargo run --bin calibox-core --locked -- --check -c examples/windows.yaml
 

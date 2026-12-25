@@ -64,12 +64,21 @@ pub enum ForwardIcmp {
 }
 
 pub(crate) fn valid_icmp_interface_name(name: &str) -> bool {
-    (1..=15).contains(&name.len())
-        && !matches!(name, "." | "..")
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-.@".contains(&b))
-        && !name.contains(char::is_whitespace)
+    #[cfg(unix)]
+    {
+        (1..=15).contains(&name.len())
+            && !matches!(name, "." | "..")
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-.@".contains(&b))
+            && !name.contains(char::is_whitespace)
+    }
+    #[cfg(not(unix))]
+    {
+        !matches!(name, "." | "..")
+            && !name.chars().any(char::is_control)
+            && calibox_transport::net::validate_interface_name(name).is_ok()
+    }
 }
 
 impl ForwardIcmp {
@@ -578,5 +587,34 @@ pub async fn prepare(
     {
         let _ = (config, inbound, handler);
         anyhow::bail!("TUN is supported on Linux, Android, macOS (utun), and Windows (Wintun)")
+    }
+}
+
+#[cfg(test)]
+mod forward_icmp_tests {
+    use super::ForwardIcmp;
+
+    #[test]
+    fn forward_icmp_accepts_platform_interface_names() {
+        assert_eq!(ForwardIcmp::parse_str("direct"), Ok(ForwardIcmp::Direct));
+        assert_eq!(ForwardIcmp::parse_str("local"), Ok(ForwardIcmp::Local));
+        assert_eq!(
+            ForwardIcmp::parse_str("blackhole"),
+            Ok(ForwardIcmp::Blackhole)
+        );
+        assert_eq!(
+            ForwardIcmp::parse_str("eth0"),
+            Ok(ForwardIcmp::Device("eth0".into()))
+        );
+        for bad in ["", ".", "..", " eth0", "eth/0", "bad\niface"] {
+            assert!(ForwardIcmp::parse_str(bad).is_err(), "{bad:?}");
+        }
+        #[cfg(not(unix))]
+        for alias in ["WLAN", "Ethernet 2", "以太网", "蓝牙网络连接"] {
+            assert_eq!(
+                ForwardIcmp::parse_str(alias),
+                Ok(ForwardIcmp::Device(alias.into()))
+            );
+        }
     }
 }

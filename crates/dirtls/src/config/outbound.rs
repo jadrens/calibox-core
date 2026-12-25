@@ -75,12 +75,8 @@ impl Outbound {
     }
 
     pub fn new_with_perf(c: Proxy, adtp_perf: Option<calibox_adtp::AdtpPerf>) -> Result<Self> {
-        ensure!(
-            !c.transport.tfo || cfg!(any(target_os = "linux", target_os = "android")),
-            "transport.config.enable-tfo requires Linux or Android"
-        );
         let mut options = ConnectOptions {
-            tfo: c.transport.tfo,
+            tfo: super::inbound::resolve_tfo(c.transport.tfo),
             ..Default::default()
         };
         ensure!(

@@ -86,6 +86,34 @@ pub struct Inbound {
     pub(super) udp: bool,
 }
 
+pub(super) fn resolve_tfo_for_platform(
+    requested: bool,
+    supported: bool,
+    warned: &std::sync::atomic::AtomicBool,
+) -> bool {
+    if !requested {
+        return false;
+    }
+    if supported {
+        return true;
+    }
+    if !warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            "transport.config.enable-tfo requires Linux or Android; falling back to plain TCP"
+        );
+    }
+    false
+}
+
+pub(super) fn resolve_tfo(requested: bool) -> bool {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    resolve_tfo_for_platform(
+        requested,
+        cfg!(any(target_os = "linux", target_os = "android")),
+        &WARNED,
+    )
+}
+
 impl Server {
     pub fn new(c: Inbound) -> Result<Self> {
         Self::new_with_perf(c, None)
@@ -100,10 +128,7 @@ impl Server {
     }
 
     pub fn new_with_perf(c: Inbound, adtp_perf: Option<calibox_adtp::AdtpPerf>) -> Result<Self> {
-        ensure!(
-            !c.transport.tfo || cfg!(any(target_os = "linux", target_os = "android")),
-            "transport.config.enable-tfo requires Linux or Android"
-        );
+        let tfo = resolve_tfo(c.transport.tfo);
         let decryption = ServerInstance::parse(c.decryption.as_deref().unwrap_or("none"))?;
         ensure!(!c.users.is_empty(), "expected nonempty users");
 
@@ -271,7 +296,7 @@ impl Server {
                     users,
                     decryption,
                     udp: c.udp,
-                    tfo: c.transport.tfo,
+                    tfo,
                     mode: ServerMode::Reality(Box::new(RealityServer {
                         congestion: tcp_congestion(sec.tcp_congestion, with_splice)?,
                         covers,
@@ -306,7 +331,7 @@ impl Server {
                     users,
                     decryption,
                     udp: c.udp,
-                    tfo: c.transport.tfo,
+                    tfo,
                     mode: ServerMode::Standard(Box::new(Link::new(transport, adtp_perf)?)),
                 })
             }

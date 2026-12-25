@@ -5,17 +5,19 @@
 #
 # Notes:
 # - All user-space protocols (VLESS/DirTLS/REALITY, Hysteria 2 with UDP BBR/Brutal,
-#   Shadowsocks/SS2022, WireGuard, Tailscale, ADTP-UDP, direct-lab split/QUIC evasion),
-#   proxy groups, Fake-IP DNS, LuaJIT rules, WinINET system-proxy, PROCESS-NAME/PATH
-#   lookups, and unprivileged ICMP echo work natively on Windows.
-# - Linux-only kernel features (tcp-congestion of inbounds,
-#   direct-lab syn-bait, tproxy, TUN mixed/system stacks, enable-auto-redirect, SO_MARK,
-#   UID/GID rules) are unavailable on Windows; see `config.on-unprivileged` if sharing a
-#   configuration file across Linux and Windows.
+#   Shadowsocks/SS2022, WireGuard, Tailscale, ADTP-UDP, direct-lab split/tcp-oob/QUIC evasion),
+#   proxy groups, Fake-IP DNS, LuaJIT rules, IN-INTERFACE rules (matched by local address),
+#   WinINET system-proxy, PROCESS-NAME/PATH lookups, and unprivileged ICMP echo work natively
+#   on Windows.
+# - Linux-only kernel features (tcp-congestion of inbounds, tproxy, TUN mixed/system
+#   stacks, enable-auto-redirect, SO_MARK, UID/GID rules) are unavailable on Windows; see
+#   `config.on-unprivileged` if sharing a configuration file across Linux and Windows.
 # - proxy.tun needs an administrator, and official Wintun 0.14.1 amd64 wintun.dll next to
 #   calibox-core.exe.
 # - adtp-ftcp needs an administrator, and the two files of WinDivert (WinDivert.dll,
 #   WinDivert64.sys) or ftcp-win.sys next to calibox-core.exe.
+# - direct-lab syn-bait needs an administrator, and WinDivert.dll and WinDivert64.sys
+#   next to calibox-core.exe.
 # - tcp-congestion of outbounds needs an administrator, and tcp-cc-win.sys next to
 #   calibox-core.exe.
 
@@ -80,7 +82,7 @@ proxy:
   #   addresses: ['172.19.0.1/30', 'fdfe:dcba:9876::1/126']
   #   enable-auto-route: true
   #   enable-strict-route: true
-  #   forward-icmp: direct
+  #   forward-icmp: direct                        # or an adapter alias such as "WLAN"
   #   route-exclude-address:
   #     - 192.168.0.0/16
   #     - 10.0.0.0/8
@@ -140,9 +142,15 @@ outbounds:
     tls-record-clienthello-split:
       enable: true
       position: sni-mid
+    # tcp-oob: true
     quic-crypto-split:
       enable: true
       position: sni-mid
+    # syn-bait:
+    #   enable: true
+    #   payload: tls
+    #   length: 32
+    #   fail-open: true
 
 groups:
   - name: PROXY
@@ -187,6 +195,7 @@ groups:
     interval: 300
 
 route:
+  # - IN-INTERFACE,WLAN/Ethernet,DIRECT
   - PROCESS-NAME,chrome.exe,PROXY
   - PROCESS-NAME,Code.exe,PROXY
   - DOMAIN-SUFFIX,local,DIRECT

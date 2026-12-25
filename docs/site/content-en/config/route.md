@@ -218,7 +218,7 @@ A file can contain further `SUB-RULE` rules, but not `SLOT`.
 
 ## Connection Origin
 
-`IN-INTERFACE`, `DSCP` and `FWMARK` are available on Linux and Android. An unknown value matches no rule.
+`IN-INTERFACE` is available on Linux, Android and Windows; `DSCP` and `FWMARK` are available on Linux and Android. An unknown value matches no rule. On Windows, normal inbounds match the adapter alias (such as `Ethernet` or `WLAN`) that owns the connection's local address.
 
 | Inbound | `IN-INTERFACE` | `DSCP` | `FWMARK` |
 | --- | --- | --- | --- |

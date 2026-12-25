@@ -27,6 +27,8 @@ pub struct Capabilities {
     pub windows_ftcp_driver: bool,
     /// Windows can load the driver for `tcp-congestion`, as far as is known.
     pub windows_tcp_cc_driver: bool,
+    /// Windows can load WinDivert, as far as is known.
+    pub windows_windivert: bool,
     pub linux_tproxy: bool,
     pub linux_so_mark: bool,
     pub can_bind_interface: bool,
@@ -49,6 +51,7 @@ impl Capabilities {
             windows_ftcp: false,
             windows_ftcp_driver: false,
             windows_tcp_cc_driver: false,
+            windows_windivert: false,
             linux_tproxy: true,
             linux_so_mark: true,
             can_bind_interface: true,
@@ -71,6 +74,7 @@ impl Capabilities {
             windows_ftcp: false,
             windows_ftcp_driver: false,
             windows_tcp_cc_driver: false,
+            windows_windivert: false,
             linux_tproxy: cfg!(any(target_os = "linux", target_os = "android")),
             linux_so_mark: cfg!(any(target_os = "linux", target_os = "android")),
             can_bind_interface: false,
@@ -98,6 +102,7 @@ impl Capabilities {
             windows_ftcp: false,
             windows_ftcp_driver: false,
             windows_tcp_cc_driver: false,
+            windows_windivert: false,
             linux_tproxy: cfg!(any(target_os = "linux", target_os = "android")),
             linux_so_mark: cfg!(any(target_os = "linux", target_os = "android")),
             can_bind_interface: (mask & (1u64 << CAP_NET_RAW)) != 0,
@@ -121,6 +126,7 @@ impl Capabilities {
             windows_ftcp: false,
             windows_ftcp_driver: false,
             windows_tcp_cc_driver: false,
+            windows_windivert: false,
             linux_tproxy: false,
             linux_so_mark: false,
             can_bind_interface: is_root,
@@ -145,6 +151,7 @@ impl Capabilities {
             windows_ftcp: true,
             windows_ftcp_driver: true,
             windows_tcp_cc_driver: is_elevated,
+            windows_windivert: true,
             linux_tproxy: false,
             linux_so_mark: false,
             // Winsock `IP_UNICAST_IF` / `IPV6_UNICAST_IF` does not require Administrator.
@@ -169,6 +176,7 @@ impl Capabilities {
             windows_ftcp: false,
             windows_ftcp_driver: false,
             windows_tcp_cc_driver: false,
+            windows_windivert: false,
             linux_tproxy: false,
             linux_so_mark: false,
             can_bind_interface: false,
@@ -225,6 +233,10 @@ impl Capabilities {
 
     pub const fn can_adtp_ftcp_driver(&self) -> bool {
         self.net_admin && ((self.linux_kernel_ebpf && self.bpf) || self.windows_ftcp_driver)
+    }
+
+    pub const fn can_syn_bait(&self) -> bool {
+        self.net_admin && ((self.linux_kernel_ebpf && self.bpf) || self.windows_windivert)
     }
 
     pub const fn can_adtp_ftcp_tun(&self) -> bool {
@@ -422,6 +434,7 @@ mod tests {
     fn capability_helpers_distinguish_modes() {
         let mut caps = Capabilities::unprivileged(false);
         assert!(!caps.can_adtp_ftcp_driver());
+        assert!(!caps.can_syn_bait());
         assert!(!caps.can_adtp_ftcp_tun());
         assert!(!caps.can_open_tun());
         assert!(!caps.can_icmp_direct());
@@ -434,6 +447,7 @@ mod tests {
 
         let all = Capabilities::all();
         assert!(all.can_adtp_ftcp_driver());
+        assert!(all.can_syn_bait());
         assert!(all.can_adtp_ftcp_tun());
         assert!(all.can_adtp_ftcp_raw());
         assert!(all.can_open_tun());
@@ -489,6 +503,7 @@ mod tests {
         assert!(!standard.linux_so_mark);
         assert!(standard.can_bind_interface);
         assert!(!standard.can_adtp_ftcp_driver());
+        assert!(!standard.can_syn_bait());
         assert!(!standard.windows_tcp_cc_driver);
         assert!(!standard.can_tproxy());
         assert!(!standard.can_routing_mark());
@@ -508,6 +523,7 @@ mod tests {
         assert!(!elevated.linux_so_mark);
         assert!(elevated.can_bind_interface);
         assert!(elevated.can_adtp_ftcp_driver());
+        assert!(elevated.can_syn_bait());
         assert!(elevated.windows_tcp_cc_driver);
         assert!(!elevated.can_adtp_ftcp_raw());
         assert!(!elevated.can_adtp_ftcp_tun());

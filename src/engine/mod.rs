@@ -264,6 +264,7 @@ impl Engine {
         self.groups.has_auto_groups()
     }
     pub fn on_network_changed(&self) {
+        calibox_transport::invalidate_ingress_cache();
         self.dns.on_network_changed();
         self.udp_endpoints.clear();
         self.dialers.on_network_changed();

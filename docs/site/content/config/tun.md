@@ -119,7 +119,7 @@ ping（ICMP Echo 请求）的处理方式．大多数代理协议无法传输 IC
 - `blackhole`（别名 `none`）：丢弃．
 - `local`：由内核直接应答，无论目标是否可达．
 - `direct`：绕过 TUN 直接发送．目标会看到本设备的 IP 地址．
-- 网卡名：通过该网卡直接发送，需要 `CAP_NET_RAW`．
+- 网卡名：通过该网卡直接发送．Linux 和 Android 需要 `CAP_NET_RAW`；Windows 可填网卡别名，无需管理员权限．
 
 **`max-tcp-sessions`**: `integer`
 
@@ -148,7 +148,7 @@ proxy:
 - 需以管理员权限运行，并将官方 Wintun `0.14.1` amd64 的 `wintun.dll` 放在 `calibox-core.exe` 同目录；加载前会核对文件 SHA-256，不会从 `System32`、`PATH` 或当前工作目录加载．
 - 仅支持 `stack: smoltcp`、`enable-auto-route`、`enable-strict-route` 和 `route-exclude-address`；路由与接口跃点数（`Metric=1`）直接通过 `iphlpapi` 管理，不调用 `netsh.exe`，启动时自动清扫上次崩溃残留的分流默认路由．
 - 启用 `dns.enable` 或 `dns.enable-dns-hijack` 时，通过动态加载的 `SetInterfaceDnsSettings`（Windows 10 1809+）配置 Wintun 网卡 DNS 并在退出时清除；启用 `enable-dns-hijack` 时还会开启 WFP 动态会话（`FWPM_SESSION_FLAG_DYNAMIC`），阻断非 Wintun 网卡的 53 端口 SMHNR 泄漏（进程崩溃时由内核自动销毁规则）．
-- `forward-icmp: direct` 通过 `IcmpSendEcho2Ex` / `Icmp6SendEcho2` 实现，无需管理员权限．
+- `forward-icmp: direct` 和 `forward-icmp: <网卡别名>` 通过 `IcmpSendEcho2Ex` / `Icmp6SendEcho2` 绑定对应网卡的源地址发送，无需管理员权限．
 
 ## 协议栈与路由表 2026
 

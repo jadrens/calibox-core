@@ -117,7 +117,7 @@ What happens to pings (ICMP echo requests). They never go through an outbound an
 - `blackhole` (alias `none`): they are dropped.
 - `local`: the core answers them itself, whether the target is reachable or not.
 - `direct`: they are sent directly, bypassing TUN. The target sees the IP address of this device.
-- The name of an interface: they are sent directly through this interface. Requires `CAP_NET_RAW`.
+- The name of an interface: they are sent directly through this interface. Requires `CAP_NET_RAW` on Linux and Android; on Windows, accepts adapter aliases without Administrator privileges.
 
 **`max-tcp-sessions`**: `integer`
 
@@ -146,7 +146,7 @@ The name of the inbound to use as the system proxy. Required. It must be an `htt
 - Requires Administrator privileges and the official Wintun `0.14.1` amd64 `wintun.dll` placed next to `calibox-core.exe`; its SHA-256 is verified before loading, and `System32`, `PATH`, and the current working directory are never searched.
 - Only `stack: smoltcp`, `enable-auto-route`, `enable-strict-route`, and `route-exclude-address` are supported. Routes and interface metric (`Metric=1`) are managed directly via `iphlpapi` without `netsh.exe`, and orphaned split-default routes from an unclean exit are swept on startup.
 - When `dns.enable` or `dns.enable-dns-hijack` is enabled, Wintun adapter DNS is configured via dynamically resolved `SetInterfaceDnsSettings` (Windows 10 1809+) and cleared on exit. With `enable-dns-hijack`, a dynamic WFP session (`FWPM_SESSION_FLAG_DYNAMIC`) blocks non-Wintun port-53 SMHNR leaks and is automatically removed by the kernel if the process exits or crashes.
-- `forward-icmp: direct` uses `IcmpSendEcho2Ex` / `Icmp6SendEcho2` and does not require Administrator privileges.
+- `forward-icmp: direct` and `forward-icmp: <adapter alias>` use `IcmpSendEcho2Ex` / `Icmp6SendEcho2` with the adapter's source address and do not require Administrator privileges.
 
 ## Stacks & Table 2026
 

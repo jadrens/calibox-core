@@ -85,11 +85,12 @@ WantedBy=multi-user.target
 
 | 功能 | Windows 行为 |
 | --- | --- |
-| 普通入站（含低位端口）、`interface-name`（支持 `"WLAN"` / `"以太网"` 等别名）、`forward-icmp: direct`、`proxy.system-proxy`、`PROCESS-NAME`/`PROCESS-PATH`（当前用户进程）、HY2 与 ADTP 用户态 UDP BBR/Brutal、[`perf.win`](/docs/config/perf/#perf-win) | 无需管理员 |
+| 普通入站（含低位端口）、`interface-name`（支持 `"WLAN"` / `"以太网"` 等别名）、`forward-icmp: direct` / `<网卡别名>`、`IN-INTERFACE`（按本地地址匹配网卡别名）、`direct-lab` `tcp-oob`、`proxy.system-proxy`、`PROCESS-NAME`/`PROCESS-PATH`（当前用户进程）、HY2 与 ADTP 用户态 UDP BBR/Brutal、[`perf.win`](/docs/config/perf/#perf-win) | 无需管理员 |
 | `proxy.tun`（Wintun + `iphlpapi` + 动态 WFP 53 端口防泄漏）、其他用户/系统进程名 | 需要管理员（TUN 另需 `calibox-core.exe` 同目录下的官方 `wintun.dll` 0.14.1） |
 | [`adtp-ftcp`](/docs/protocols/adtp/#windows-qu-dong) | 需要管理员，以及 `calibox-core.exe` 同目录下的 WinDivert 或 `ftcp-win.sys` |
+| `direct-lab` 的 [`syn-bait`](/docs/config/outbounds/direct-lab/#syn-bait) | 需要管理员，以及 `calibox-core.exe` 同目录下的 WinDivert |
 | 出站的 [`tcp-congestion`](/docs/config/outbounds/direct/#tcp-congestion) | 需要管理员，以及 `calibox-core.exe` 同目录下的 `tcp-cc-win.sys` |
-| 入站的 `tcp-congestion`、`direct-lab` `syn-bait`、`tproxy`、`stack: mixed/system`、`enable-auto-redirect`、`routing-mark`/`FWMARK`、`UID`/`GID` | 仅 Linux/Android；可通过 `config.on-unprivileged` 降级或告警（`syn-bait` 在 `--check` 期告警） |
+| 入站的 `tcp-congestion`、`tproxy`、`stack: mixed/system`、`enable-auto-redirect`、`routing-mark`/`FWMARK`、`UID`/`GID` | 仅 Linux/Android；可通过 `config.on-unprivileged` 降级 |
 
 Windows Service（SCM）示例：
 
@@ -121,7 +122,7 @@ rustup target add x86_64-pc-windows-gnu
 systemd-run --user --scope -p CPUQuota=1280% -p MemoryHigh=75% -p MemoryMax=80% \
   cargo build --release --locked --target x86_64-pc-windows-gnu --bin calibox-core -j 12
 
-# 打包，并附带 adtp-ftcp 需要的 WinDivert
+# 打包，并附带 adtp-ftcp 和 syn-bait 需要的 WinDivert
 tools/package-windows.py target/x86_64-pc-windows-gnu/release/calibox-core.exe calibox-core-windows-x86_64.zip
 ```
 

@@ -58,13 +58,13 @@ outbounds:
     # prefer-quic:                              # 让客户端使用 HTTP/3．true | false | 对象．默认：false
     #   enable: true                            # 默认：true
     #   tcp-delay-ms: 200                       # QUIC 领先的毫秒数，0-2000．默认：200
-    # syn-bait:                                 # 仅 Linux，需要特权．true | false | 对象．默认：false
+    # syn-bait:                                 # Linux 与 Windows，需要特权．true | false | 对象．默认：false
     #   enable: true                            # 默认：true
     #   payload: tls                            # tls | random | hex:<十六进制>．默认：tls
     #   length: 32                              # 用于 tls 和 random，1-64．默认：32
     #   fail-open: false                        # 无法使用时照常连接．默认：false
-    #   # ebpf-iface: eth0                      # 默认：该连接使用的网卡
-    #   # ebpf-object: ./syn_bait.o             # 默认：内置文件
+    #   # ebpf-iface: eth0                      # 仅 Linux．默认：该连接使用的网卡
+    #   # ebpf-object: ./syn_bait.o             # 仅 Linux．默认：内置文件
 
     # tcp-congestion:                       # 默认：系统设置
     #   <!-- quote: yaml-tcp-congestion -->
@@ -114,7 +114,7 @@ route:
 
 **`syn-bait`**: `boolean` | [`object`](#syn-bait)
 
-在 TCP SYN 包中附加数据．默认为 `false`．仅支持 Linux．
+在 TCP SYN 包中附加数据．默认为 `false`．支持 Linux 和 Windows．
 
 **`quic-crypto-split`**、**`quic-crypto-bogus-frame`**
 
@@ -219,7 +219,7 @@ tcp-oob:
   byte: 97
 ```
 
-在第一条消息中额外发送 1 字节 TCP 紧急数据（`MSG_OOB`）．服务器通常不会把紧急数据计入数据流，而 DPI 可能会把它当作消息的一部分．Windows 不支持，会跳过．
+在第一条消息中额外发送 1 字节 TCP 紧急数据（`MSG_OOB`）．服务器通常不会把紧急数据计入数据流，而 DPI 可能会把它当作消息的一部分．
 
 **`enable`**: `boolean`
 
@@ -276,9 +276,10 @@ syn-bait:
   # ebpf-object: ./syn_bait.o
 ```
 
-通过 eBPF 程序在 TCP SYN 包中附加数据．服务器通常会忽略 SYN 包中的数据，而 DPI 可能会把它当作连接的开头．
+在 TCP SYN 包中附加数据．服务器通常会忽略 SYN 包中的数据，而 DPI 可能会把它当作连接的开头．不能与 `enable-tfo` 同时使用．
 
-需要 Linux、`CAP_BPF` 和 `CAP_NET_ADMIN`，不能与 `enable-tfo` 同时使用．程序在首次需要时加载，退出时移除．适用于以太网和 Wi-Fi 网卡，对 TUN、PPP 等没有以太网头的网卡无效．
+- Linux：通过 eBPF 程序实现，需要 `CAP_BPF` 和 `CAP_NET_ADMIN`．程序在首次需要时加载，退出时移除．适用于以太网和 Wi-Fi 网卡，对 TUN、PPP 等没有以太网头的网卡无效．
+- Windows：通过 [WinDivert](/docs/protocols/adtp/#windows-qu-dong) 实现，需要管理员权限，以及 `calibox-core.exe` 同目录下的 `WinDivert.dll` 和 `WinDivert64.sys`．只在建立连接时截取这一条连接的出站 SYN 包，握手完成、失败、超时或取消后立即关闭，不影响其他流量．
 
 **`enable`**: `boolean`
 
@@ -294,15 +295,15 @@ syn-bait:
 
 **`fail-open`**: `boolean`
 
-无法使用该程序时，是否不附加数据继续连接．默认为 `false`，即连接失败．
+无法使用时，是否不附加数据继续连接．默认为 `false`，即连接失败．
 
 **`ebpf-iface`**: `string`
 
-挂载程序的网卡．省略时为该连接使用的网卡．
+仅用于 Linux．挂载程序的网卡，省略时为该连接使用的网卡．
 
 **`ebpf-object`**: `string`
 
-其他 eBPF 目标文件的路径．省略时使用内置文件．
+仅用于 Linux．其他 eBPF 目标文件的路径，省略时使用内置文件．
 
 ## QUIC
 

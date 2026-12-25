@@ -1099,3 +1099,87 @@ fn enable_tfo_belongs_to_the_transport() {
         .is_err()
     );
 }
+
+#[tokio::test]
+async fn enable_tfo_warns_once_and_falls_back_to_plain_tcp_when_unsupported() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    struct WarnCounter(Arc<AtomicUsize>);
+    impl tracing::Subscriber for WarnCounter {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::WARN
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let subscriber = WarnCounter(count.clone());
+    tracing::subscriber::with_default(subscriber, || {
+        let warned = AtomicBool::new(false);
+        assert!(!super::inbound::resolve_tfo_for_platform(
+            false, false, &warned
+        ));
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+
+        assert!(!super::inbound::resolve_tfo_for_platform(
+            true, false, &warned
+        ));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+
+        // Subsequent inbound/outbound nodes must not emit duplicate warnings.
+        assert!(!super::inbound::resolve_tfo_for_platform(
+            true, false, &warned
+        ));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+
+        let supported_warned = AtomicBool::new(false);
+        assert!(super::inbound::resolve_tfo_for_platform(
+            true,
+            true,
+            &supported_warned
+        ));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    });
+
+    let uuid = uuid::Uuid::from_bytes([2; 16]).to_string();
+    let inbound_cfg: Inbound = serde_json::from_value(serde_json::json!({
+        "users": [{ "uuid": uuid }],
+        "transport": { "type": "tcp", "config": { "enable-tfo": true } }
+    }))
+    .unwrap();
+    let proxy_cfg: Proxy = serde_json::from_value(serde_json::json!({
+        "server": "127.0.0.1",
+        "port": 443,
+        "uuid": uuid,
+        "transport": { "type": "tcp", "config": { "enable-tfo": true } }
+    }))
+    .unwrap();
+
+    let server = crate::Server::new(inbound_cfg).unwrap();
+    let outbound = crate::Outbound::new(proxy_cfg).unwrap();
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        assert!(!server.tfo);
+        assert!(!outbound.options.tfo);
+        let _listener = server.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        assert!(server.tfo);
+        assert!(outbound.options.tfo);
+    }
+}

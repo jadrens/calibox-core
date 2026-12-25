@@ -165,6 +165,27 @@ fn no_fake_tcp(node: &Node, caps: &Capabilities) -> Result<Option<NoFakeTcp>> {
     }))
 }
 
+fn syn_bait_fail_open(node: &Node) -> Option<bool> {
+    if node.kind != "direct-lab" {
+        return None;
+    }
+    match node.option("syn-bait") {
+        Some(serde_json::Value::Bool(true)) => Some(false),
+        Some(serde_json::Value::Object(map)) => {
+            let enabled = map
+                .get("enable")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            let fail_open = map
+                .get("fail-open")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            enabled.then_some(fail_open)
+        }
+        _ => None,
+    }
+}
+
 /// Loads the drivers that the nodes need now, because only then it shows whether Windows lets them
 /// run. If it does not, `config.on-unprivileged` applies.
 #[cfg(windows)]
@@ -180,6 +201,18 @@ pub(crate) fn probe_windows_drivers(cfg: &Config, caps: &mut Capabilities) -> Re
     {
         tracing::warn!("no driver for adtp-ftcp: {error}");
         caps.windows_ftcp_driver = false;
+    }
+
+    let wants_syn_bait = cfg
+        .outbounds
+        .iter()
+        .any(|node| syn_bait_fail_open(node).is_some());
+    if wants_syn_bait
+        && caps.can_syn_bait()
+        && let Err(error) = calibox_windows::probe_windivert()
+    {
+        tracing::debug!("no driver for syn-bait: {error}");
+        caps.windows_windivert = false;
     }
 
     let asks = cfg.outbounds.iter().any(Node::has_tcp_congestion);
@@ -1034,10 +1067,12 @@ pub(crate) fn apply_unprivileged_policy(
                 tun.options.forward_icmp.as_str().to_owned(),
                 vec!["CAP_NET_RAW"],
             )),
-            ForwardIcmp::Device(_) if !caps.net_raw => Some((
-                tun.options.forward_icmp.as_str().to_owned(),
-                vec!["CAP_NET_RAW"],
-            )),
+            ForwardIcmp::Device(_) if !(caps.can_icmp_direct() && caps.can_bind_interface) => {
+                Some((
+                    tun.options.forward_icmp.as_str().to_owned(),
+                    vec!["CAP_NET_RAW"],
+                ))
+            }
             _ => None,
         };
         if let Some((orig_mode, req_caps)) = missing {
@@ -1132,38 +1167,34 @@ pub(crate) fn apply_unprivileged_policy(
         }
     }
 
-    // 8. Warn early on non-Linux hosts when `direct-lab` enables `syn-bait` with `fail-open: false`.
-    if !caps.linux_kernel_ebpf {
-        for node in &cfg.outbounds {
-            if node.kind != "direct-lab" {
-                continue;
+    // 8. Warn early when `direct-lab` enables `syn-bait` (`fail-open: false`) without platform or driver support.
+    if !caps.can_syn_bait() {
+        let (req_caps, needs): (&[&str], &str) = match () {
+            _ if caps.windows_ftcp && caps.net_admin => (
+                &["windows_windivert"],
+                "WinDivert.dll and WinDivert64.sys next to calibox-core.exe",
+            ),
+            _ if caps.windows_ftcp => (
+                &["net_admin", "windows_windivert"],
+                "administrator rights and WinDivert.dll and WinDivert64.sys next to calibox-core.exe",
+            ),
+            _ if caps.linux_kernel_ebpf => {
+                (&["CAP_BPF", "CAP_NET_ADMIN"], "CAP_BPF and CAP_NET_ADMIN")
             }
-            let syn_bait_fail_closed = match node.option("syn-bait") {
-                Some(serde_json::Value::Bool(true)) => true,
-                Some(serde_json::Value::Object(map)) => {
-                    let enabled = map
-                        .get("enable")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(true);
-                    let fail_open = map
-                        .get("fail-open")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false);
-                    enabled && !fail_open
-                }
-                _ => false,
-            };
-            if syn_bait_fail_closed {
+            _ => (&["linux_kernel_ebpf"], "Linux eBPF or Windows WinDivert"),
+        };
+        for node in &cfg.outbounds {
+            if syn_bait_fail_open(node) == Some(false) {
                 warnings.push(RuntimeWarning::privilege(
                     "priv.syn_bait.unsupported",
                     "syn-bait",
                     format!("outbound:{}", node.name),
-                    ["linux_kernel_ebpf"],
+                    req_caps.iter().copied(),
                     "warn",
                     Some("syn-bait (fail-open: false)".to_owned()),
                     None,
                     format!(
-                        "outbound '{}' enables direct-lab syn-bait (fail-open: false), which requires Linux eBPF and will fail at dial time on this platform",
+                        "outbound '{}' enables direct-lab syn-bait (fail-open: false), which requires {needs} and will fail at dial time",
                         node.name
                     ),
                 ));
@@ -1958,7 +1989,8 @@ route: ['MATCH,direct-cc']
                 .any(|w| w.code == "priv.tcp_cc.kernel_default")
         );
 
-        // Windows emits a non-fatal warning for fail-closed direct-lab syn-bait.
+        // Elevated Windows with WinDivert suppresses priv.syn_bait.unsupported; missing WinDivert
+        // or missing elevation emits a targeted non-fatal warning for fail-closed syn-bait.
         let syn_bait_yaml = r#"
 inbounds:
   - { name: mixed-in, type: mixed, listen: 127.0.0.1:7890 }
@@ -1967,6 +1999,34 @@ outbounds:
   - { name: lab-open, type: direct-lab, syn-bait: { fail-open: true } }
 route: ['MATCH,lab']
 "#;
+        let admin_warns =
+            apply_unprivileged_policy(&mut parse_cfg(syn_bait_yaml), &win_admin).unwrap();
+        assert!(
+            admin_warns
+                .iter()
+                .all(|w| w.code != "priv.syn_bait.unsupported")
+        );
+
+        let no_windivert = Capabilities {
+            windows_windivert: false,
+            ..win_admin
+        };
+        let no_wd_warns =
+            apply_unprivileged_policy(&mut parse_cfg(syn_bait_yaml), &no_windivert).unwrap();
+        assert_eq!(
+            no_wd_warns
+                .iter()
+                .filter(|w| w.code == "priv.syn_bait.unsupported")
+                .count(),
+            1
+        );
+        assert!(no_wd_warns.iter().any(|w| {
+            w.code == "priv.syn_bait.unsupported"
+                && w.target == "outbound:lab"
+                && w.message.contains("WinDivert.dll")
+                && w.message.contains("WinDivert64.sys")
+        }));
+
         let sb_warns = apply_unprivileged_policy(&mut parse_cfg(syn_bait_yaml), &win_user).unwrap();
         assert_eq!(
             sb_warns
@@ -1975,10 +2035,11 @@ route: ['MATCH,lab']
                 .count(),
             1
         );
-        assert!(
-            sb_warns
-                .iter()
-                .any(|w| w.code == "priv.syn_bait.unsupported" && w.target == "outbound:lab")
-        );
+        assert!(sb_warns.iter().any(|w| {
+            w.code == "priv.syn_bait.unsupported"
+                && w.target == "outbound:lab"
+                && w.message.contains("administrator rights")
+                && w.message.contains("WinDivert.dll")
+        }));
     }
 }
